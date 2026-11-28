@@ -194,6 +194,10 @@ type Provider struct {
 	// disk's before a capture publishes it, and a cache volume's before its drive is
 	// replaced. A seam because a test's disks are no devices.
 	flushDisk func(device string) error
+	// rootFills reports whether a root clone's filesystem already fills its device
+	// (ext4FillsDevice), so a launch skips a resize2fs with nothing to do. A seam
+	// because a test's disks are no devices.
+	rootFills func(device string) (bool, error)
 	// slotHolds says whether a jail's cache slot node is the named host device
 	// (sameBlockDevice), and openDisk opens one to write it back (openDiskDevice).
 	// Seams because a test's slots hold no devices.
@@ -409,6 +413,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		return apiPeerExecutable(ctx, j.socket(), res.UID)
 	}
 	p.flushDisk = flushDevice
+	p.rootFills = ext4FillsDevice
 	p.slotHolds = sameBlockDevice
 	p.openDisk = openDiskDevice
 	p.diskSeq = readDiskSeq
@@ -861,7 +866,18 @@ func (p *Provider) launch(
 }
 
 // growRootFilesystem expands the unmounted ext4 filesystem to its mapped device.
+//
+// NOT WHEN IT ALREADY FILLS IT. A clone the size of its golden has nothing to grow,
+// and resize2fs still reads the filesystem's metadata over Ceph to find that out:
+// on the reference node on 2026-11-28, 14 of 18 running root clones were their
+// golden's 105 GiB, and the grow step took a mean of 2.4 to 3.5 s a launch across
+// 1,720 launches a day (#711). The superblock answers in one read. Could not tell
+// grows as before.
 func (p *Provider) growRootFilesystem(ctx context.Context, name, device string) error {
+	if fills, err := p.rootFills(device); err == nil && fills {
+		return nil
+	}
+
 	if _, err := p.run(ctx, resize2fsBinary, []string{device}); err != nil {
 		return fmt.Errorf("firecracker: grow the root filesystem of %s on %s before boot: %w",
 			name, device, err)
