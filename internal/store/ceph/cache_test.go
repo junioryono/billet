@@ -23,6 +23,8 @@ type cacheFake struct {
 	trash     map[string]string
 	// trashFailures makes `trash rm` of a handle answer its error.
 	trashFailures map[string]error
+	// failMetaRemove makes `image-meta remove` of that key fail.
+	failMetaRemove string
 	// trashMoving are trash entries, by id, whose move into the trash was
 	// interrupted: `trash rm` refuses them with EUCLEAN, and `trash mv` of their
 	// name, which the pool no longer holds, finishes the move (Ceph v20.2.0).
@@ -415,6 +417,9 @@ func (f *cacheFake) imageMeta(args []string, asJSON bool) ([]byte, error) {
 
 		return []byte(value + "\n"), nil
 	case "remove":
+		if args[2] == f.failMetaRemove {
+			return nil, errors.New("injected metadata removal failure")
+		}
 		f.removeLocked[args[2]] = f.lockCookie != ""
 		delete(f.metadata[image], args[2])
 
