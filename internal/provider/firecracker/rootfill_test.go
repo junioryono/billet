@@ -10,15 +10,19 @@ import (
 )
 
 // superblockOf builds the fields superblockFills reads.
+//
+// AT LITERAL OFFSETS, from the ext4 on-disk layout rather than the parser's own
+// constants, so a wrong constant fails here. A real image of the size a test can
+// make leaves the high word zero, so only this fixture holds it.
 func superblockOf(blocks uint64, logBlockSize uint32, sixtyFourBit bool) []byte {
-	sb := make([]byte, superblockSize)
-	binary.LittleEndian.PutUint16(sb[sbMagic:], ext4Magic)
-	binary.LittleEndian.PutUint32(sb[sbLogBlockSize:], logBlockSize)
-	binary.LittleEndian.PutUint32(sb[sbBlocksCountLo:], uint32(blocks))
+	sb := make([]byte, 1024)
+	binary.LittleEndian.PutUint16(sb[0x38:], 0xEF53)
+	binary.LittleEndian.PutUint32(sb[0x18:], logBlockSize)
+	binary.LittleEndian.PutUint32(sb[0x04:], uint32(blocks))
 
 	if sixtyFourBit {
-		binary.LittleEndian.PutUint32(sb[sbFeatureIncompat:], incompat64Bit)
-		binary.LittleEndian.PutUint32(sb[sbBlocksCountHi:], uint32(blocks>>32))
+		binary.LittleEndian.PutUint32(sb[0x60:], 0x80)
+		binary.LittleEndian.PutUint32(sb[0x150:], uint32(blocks>>32))
 	}
 
 	return sb
@@ -43,7 +47,7 @@ func TestASuperblockFillsOnlyADeviceOfItsBlockCount(t *testing.T) {
 		"high bits ignored without 64bit": {
 			sb: func() []byte {
 				sb := superblockOf(5, 2, false)
-				binary.LittleEndian.PutUint32(sb[sbBlocksCountHi:], 1)
+				binary.LittleEndian.PutUint32(sb[0x150:], 1)
 
 				return sb
 			}(), device: 5 * 4096, fills: true,
