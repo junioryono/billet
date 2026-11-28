@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,23 +80,95 @@ func TestACollectedKeysNextFenceIsNewer(t *testing.T) {
 	}
 }
 
-// A BATCH CUT SHORT HAS ALREADY RAISED THE COUNTER, so a key whose record went
-// before the failure still goes forward.
+// THE COUNTER COVERS A BATCH BEFORE ITS FIRST REMOVAL, so a batch cut short
+// after removing some records has already carried every key it removed forward.
 func TestTheCounterCoversABatchBeforeItsFirstRemoval(t *testing.T) {
 	t.Parallel()
 
 	f := newCacheFake()
 	c := cacheClient(t, f)
 	index := c.cacheIndex()
-	f.metadata[index] = map[string]string{fenceKey("a"): "5", fenceKey("b"): "8"}
-	f.failMetaRemove = fenceKey("b")
+	f.metadata[index] = map[string]string{fenceKey("a"): "5", fenceKey("b"): "8", fenceKey("c"): "3"}
 
-	if _, err := c.collectFences(t.Context(), time.Minute, time.Millisecond); err == nil {
-		t.Fatal("a failed removal was not reported")
+	var seen []string
+
+	// FENCE RECORDS ONLY: the lock's release removes its heartbeat from the index too.
+	f.onMetaRemove = func(key string) error {
+		if !strings.HasPrefix(key, cacheMetaPrefix+"fence.") {
+			return nil
+		}
+
+		seen = append(seen, f.metadata[index][fenceCounterKey])
+		if len(seen) == 2 {
+			return errors.New("injected metadata removal failure")
+		}
+
+		return nil
 	}
 
-	if got := f.metadata[index][fenceCounterKey]; got != "8" {
-		t.Errorf("the counter is %q after a batch over fences 5 and 8 failed part way, want 8", got)
+	n, err := c.collectFences(t.Context(), time.Minute, time.Millisecond)
+	if err == nil || n != 1 {
+		t.Fatalf("collectFences = %d, %v, want one record removed and the second removal reported", n, err)
+	}
+
+	if len(seen) != 2 || seen[0] != "8" || seen[1] != "8" {
+		t.Errorf("the counter read %v at the batch's removals, want 8 from the first", seen)
+	}
+}
+
+// A NODE OF AN EARLIER RELEASE WRITES A COLLECTED KEY'S RECORD AGAIN FROM ZERO,
+// and the key's next writer on this release still goes past the counter.
+func TestARecordAnEarlierReleaseWroteAgainDoesNotCarryTheFenceBack(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	c := cacheClient(t, f)
+	f.metadata[c.cacheIndex()] = map[string]string{
+		fenceCounterKey: "41",
+		fenceKey("key"): "1",
+	}
+
+	_, fence, err := c.AcquireWriter(t.Context(), "key", "node-a", time.Minute)
+	if err != nil {
+		t.Fatalf("AcquireWriter: %v", err)
+	}
+
+	if fence != 42 {
+		t.Errorf("a key at record 1 under counter 41 was issued %d, want 42", fence)
+	}
+}
+
+// ONE BATCH HOLDS THE LOCK FOR AT MOST fenceBatchHoldMax, however slow its
+// removals, and the rest go in the next.
+func TestABatchStopsAtItsHoldOfTheLock(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	c := cacheClient(t, f)
+	index := c.cacheIndex()
+	f.metadata[index] = map[string]string{}
+
+	for i := range 5 {
+		f.metadata[index][fenceKey(fmt.Sprintf("slow-%d", i))] = strconv.Itoa(i + 1)
+	}
+
+	clock := time.Now()
+	c.clock = func() time.Time { return clock }
+
+	f.onMetaRemove = func(string) error {
+		clock = clock.Add(fenceBatchHoldMax * 2 / 3)
+
+		return nil
+	}
+
+	n, err := c.collectFences(t.Context(), time.Hour, time.Millisecond)
+	if err != nil || n != 5 {
+		t.Fatalf("collectFences = %d, %v, want all five", n, err)
+	}
+
+	// Two removals a hold, the third past the bound: three holds and a look first.
+	if got := f.countCalls("image-meta", "list"); got != 4 {
+		t.Errorf("read the index %d times, want a look and three holds of two, two and one", got)
 	}
 }
 

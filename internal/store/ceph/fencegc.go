@@ -25,26 +25,35 @@ const (
 	// released between batches. About 3,000 a pass, every six hours, cleared the
 	// reference node's 21,912 in about two days.
 	fenceCollectBudget = 5 * time.Minute
+	// fenceBatchHoldMax bounds one batch's hold of the lock whatever its removals
+	// take, far inside cacheLockWaitLimit, the longest a writer waits for it.
+	fenceBatchHoldMax = 30 * time.Second
 )
 
-// issuedFence is the newest fence key has been issued: its own record's, or, for
-// a key with none, the counter the collector raised before removing records.
+// issuedFence is the newest fence key may have been issued: the higher of its own
+// record and the counter the collector raised before removing records.
+//
+// THE COUNTER ALWAYS, NOT ONLY FOR A KEY WITH NO RECORD. A node of an earlier
+// release reads a collected key's missing record as zero and writes it again at
+// fence 1, and a record preferred over the counter would carry every later writer
+// of that key on from there.
 func (c *Client) issuedFence(ctx context.Context, key string) (uint64, error) {
-	value, ok, err := c.metaGet(ctx, c.cacheIndex(), fenceKey(key))
+	counter, err := c.fenceCounter(ctx)
 	if err != nil {
 		return 0, err
 	}
 
-	if ok {
-		fence, err := strconv.ParseUint(value, 10, 64)
-		if err != nil {
-			return 0, fmt.Errorf("ceph: cache %q has an invalid fencing token", key)
-		}
-
-		return fence, nil
+	value, ok, err := c.metaGet(ctx, c.cacheIndex(), fenceKey(key))
+	if err != nil || !ok {
+		return counter, err
 	}
 
-	return c.fenceCounter(ctx)
+	fence, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("ceph: cache %q has an invalid fencing token", key)
+	}
+
+	return max(fence, counter), nil
 }
 
 // fenceCounter reads fenceCounterKey; an absent counter is zero, since nothing has
@@ -101,11 +110,14 @@ func (c *Client) collectFences(ctx context.Context, budget, retry time.Duration)
 			return removed, ctx.Err()
 		}
 
-		var batch int
+		var (
+			batch int
+			more  bool
+		)
 
 		err := c.withCacheLock(ctx, c.now(), func(time.Time) error {
 			var err error
-			batch, err = c.collectFenceBatch(ctx)
+			batch, more, err = c.collectFenceBatch(ctx)
 
 			return err
 		})
@@ -115,7 +127,7 @@ func (c *Client) collectFences(ctx context.Context, budget, retry time.Duration)
 			return removed, err
 		}
 
-		if batch < fenceCollectBatch {
+		if !more {
 			return removed, nil
 		}
 	}
@@ -170,25 +182,28 @@ func collectableFences(metadata map[string]string) []fenceRecord {
 }
 
 // collectFenceBatch removes up to fenceCollectBatch fence records nothing else in
-// the index names, under the cache lock its caller holds.
-func (c *Client) collectFenceBatch(ctx context.Context) (int, error) {
+// the index names, under the cache lock its caller holds, for at most
+// fenceBatchHoldMax, and reports whether any it could collect is left.
+func (c *Client) collectFenceBatch(ctx context.Context) (int, bool, error) {
+	held := c.now()
+
 	metadata, err := c.cacheIndexMetadata(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
-	collectable := collectableFences(metadata)
-	collectable = collectable[:min(len(collectable), fenceCollectBatch)]
+	all := collectableFences(metadata)
+	collectable := all[:min(len(all), fenceCollectBatch)]
 
 	if len(collectable) == 0 {
-		return 0, nil
+		return 0, false, nil
 	}
 
 	counter := uint64(0)
 	if value, ok := metadata[fenceCounterKey]; ok {
 		counter, err = strconv.ParseUint(value, 10, 64)
 		if err != nil {
-			return 0, errors.New("ceph: the cache index's fence counter is not a number")
+			return 0, false, errors.New("ceph: the cache index's fence counter is not a number")
 		}
 	}
 
@@ -199,19 +214,25 @@ func (c *Client) collectFenceBatch(ctx context.Context) (int, error) {
 
 	if highest > counter {
 		if err := c.metaSet(ctx, c.cacheIndex(), fenceCounterKey, strconv.FormatUint(highest, 10)); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 	}
 
 	removed := 0
 
 	for _, r := range collectable {
+		// BEFORE EACH REMOVAL, so one slow command cannot carry a batch past what a
+		// waiting writer is willing to wait.
+		if c.now().Sub(held) >= fenceBatchHoldMax {
+			return removed, true, nil
+		}
+
 		if err := c.metaRemove(ctx, c.cacheIndex(), r.key); err != nil {
-			return removed, fmt.Errorf("ceph: remove the fence record of a key nothing names: %w", err)
+			return removed, true, fmt.Errorf("ceph: remove the fence record of a key nothing names: %w", err)
 		}
 
 		removed++
 	}
 
-	return removed, nil
+	return removed, len(all) > removed, nil
 }
