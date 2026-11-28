@@ -488,6 +488,10 @@ type Listener struct {
 	sessionClosed   bool
 	closing         chan error
 	opening         chan openedSession
+
+	// unacknowledged counts the messages in a row whose acknowledgement GitHub
+	// refused, so a refusal that repeats backs off as a failing poll does.
+	unacknowledged int
 }
 
 // openedSession is what an open recoverSession started came back with.
@@ -1300,8 +1304,17 @@ func (l *Listener) Run(ctx context.Context) error {
 						continue
 					}
 
+					if recovered, stop, rerr := l.recoverUnacknowledged(ctx, pollCtx, draining, err); recovered {
+						if stop {
+							return rerr
+						}
+
+						continue
+					}
+
 					return stopping(ctx, err)
 				}
+				l.unacknowledged = 0
 				l.acknowledgeCompletions(pollCtx, &handled)
 				l.lastMessageID = msg.MessageID
 				l.log.Error("quarantining a deterministically invalid completion message after repeated refusals; its invalid completions were discarded and the listener remains live",
@@ -1321,9 +1334,21 @@ func (l *Listener) Run(ctx context.Context) error {
 				continue
 			}
 
+			// A REFUSED ACKNOWLEDGEMENT IS THIS TIER'S OWN TROUBLE WITH GITHUB, as
+			// a failed poll is: the work is done and GitHub redelivers the message,
+			// so the session is replaced and no other tier stops.
+			if recovered, stop, rerr := l.recoverUnacknowledged(ctx, pollCtx, draining, err); recovered {
+				if stop {
+					return rerr
+				}
+
+				continue
+			}
+
 			return stopping(ctx, err)
 		}
 
+		l.unacknowledged = 0
 		poisonMessageID = 0
 		poisonRefusals = 0
 		if !draining {
