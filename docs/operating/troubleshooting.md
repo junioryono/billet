@@ -36,6 +36,7 @@ The failure mode of this system is a job that queues rather than an error. Start
 | the state directory is on NFS or EFS | SQLite's write-ahead log is unsafe there; billet reads the setting back and refuses | put `server.state_dir` on local storage |
 | the identity directory disagrees with the ledger | the ledger records which deployment it belongs to | use the matching `identity_dir`, or restore the whole unit |
 | the control plane waits for its own message session after a crash | GitHub will not hand a session to a successor; it expires the abandoned one | nothing; queued jobs are not lost while it waits |
+| `GitHub opened a message session for this tier that cannot be polled` | GitHub's broker answered the open with a session that has no message queue URL or no token for it; measured within the 03:00 UTC hour on five days of November 2026 | nothing: billet closes it and opens another after 10 s, doubling to at most a minute, so the tier is back within a minute of GitHub's own recovery; queued jobs are not lost while it waits |
 
 ## A node will not register
 

@@ -754,6 +754,35 @@ var sessionRetryFor = 10 * time.Second
 var ErrSessionHeld = errors.New("server: this scale set already has an active message " +
 	"session, held by a control plane that did not close it")
 
+// ErrSessionUnusable means GitHub opened a message session that cannot be polled:
+// no message queue URL, or no token for it. The provisioner has closed it.
+//
+// A SENTINEL BECAUSE THE ANSWER IS TO OPEN ANOTHER, SOON. GitHub's broker handed
+// these out within the 03:00 UTC hour on 2026-11-08, 23, 24, 26 and 27, every
+// one failing its first poll within a second, and a fresh open is what got a
+// usable one. Accepted, each went through the poll recovery's backoff, which
+// doubles to five minutes, and kept one tier out for 30.8 minutes (#943).
+var ErrSessionUnusable = errors.New("server: GitHub opened a message session that cannot be polled")
+
+// sessionUnusableRetryMax caps the wait between opens while GitHub hands out
+// sessions that cannot be polled. The wait starts at sessionRetryFor and doubles:
+// a broken answer comes back within a second, so asking again costs one open and
+// one close, and the next usable session is at most this long after GitHub's.
+//
+// A VAR SO A TEST CAN DRIVE THE RETRY WITHOUT WAITING.
+var sessionUnusableRetryMax = time.Minute
+
+// unusableRetryFor is the wait before the next open after n unusable sessions in
+// a row.
+func unusableRetryFor(n int) time.Duration {
+	delay := sessionRetryFor
+	for i := 1; i < n && delay < sessionUnusableRetryMax; i++ {
+		delay *= 2
+	}
+
+	return min(delay, sessionUnusableRetryMax)
+}
+
 // poolLaunchBatchFor is how many pool members a tier starts at once: as many as a
 // Firecracker node launches together when that is the tier's only backend, and
 // one otherwise, because the other nodes still take one command at a time and a
@@ -825,6 +854,7 @@ func (s *Server) runTier(ctx context.Context, t *config.Tier, set *ScaleSet, pro
 // sleep, and why nothing here assumes the redelivery.
 func (s *Server) openSession(ctx context.Context, t *config.Tier, set *ScaleSet, prov Provisioner) (Session, error) {
 	began := time.Now()
+	unusable := 0
 
 	for attempt := 1; ; attempt++ {
 		// BEFORE EVERY ATTEMPT, because a listener's recovery waits here too, and
@@ -844,20 +874,32 @@ func (s *Server) openSession(ctx context.Context, t *config.Tier, set *ScaleSet,
 			return session, nil
 		}
 
-		if !errors.Is(err, ErrSessionHeld) {
+		wait := sessionRetryFor
+
+		switch {
+		case errors.Is(err, ErrSessionUnusable):
+			unusable++
+			wait = unusableRetryFor(unusable)
+
+			s.log.Error("GitHub opened a message session for this tier that cannot be polled, "+
+				"so GitHub is not assigning it work; it was closed and another is opened "+
+				"shortly. Queued jobs are not lost while this waits",
+				"tier", t.Label, "runs_on", t.ScaleSetName(), "attempt", attempt, "retry-in", wait,
+				"error", err)
+		case errors.Is(err, ErrSessionHeld):
+			s.log.Warn("this scale set still has the message session an earlier control "+
+				"plane left behind, so this one cannot open its own yet; waiting for GitHub "+
+				"to expire it. Queued jobs are not lost while this waits",
+				"tier", t.Label, "runs_on", t.ScaleSetName(), "attempt", attempt, "retry-in", wait)
+		default:
 			return nil, fmt.Errorf("server: open session for tier %s: %w", t.Label, err)
 		}
-
-		s.log.Warn("this scale set still has the message session an earlier control "+
-			"plane left behind, so this one cannot open its own yet; waiting for GitHub "+
-			"to expire it. Queued jobs are not lost while this waits",
-			"tier", t.Label, "runs_on", t.ScaleSetName(), "attempt", attempt, "retry-in", sessionRetryFor)
 
 		// A TIMER RATHER THAN time.After, WHICH THIS REPOSITORY BANS. `time.After`
 		// holds its timer until it fires whatever else the select does, so a control
 		// plane shut down while waiting keeps one alive for the rest of the pace. It
 		// is a small leak here and the rule is not worth a local exception.
-		timer := time.NewTimer(sessionRetryFor)
+		timer := time.NewTimer(wait)
 
 		select {
 		case <-ctx.Done():
