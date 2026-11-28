@@ -12,6 +12,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/dispatch"
 	"github.com/junioryono/billet/internal/state"
 )
 
@@ -724,5 +725,251 @@ func TestAFatalReopenDuringADrainIsReportedAsItself(t *testing.T) {
 
 	if got := g.opens.Load(); got != 1 {
 		t.Errorf("it opened %d sessions after a fatal answer, want none beyond it", got)
+	}
+}
+
+// errAcknowledgementRefused is the shape of the refusal that stopped the whole
+// control plane: GitHub answering one tier's DeleteMessage with an error.
+var errAcknowledgementRefused = errors.New("scaleset: delete message: status code 400")
+
+// refusingSession delivers message 7 on every poll and refuses its acknowledgement,
+// counting each DeleteMessage in deletes when it is not nil.
+func refusingSession(deletes *atomic.Int64) Session {
+	return &fakeSession{
+		onGet: func() (*Message, error) { return &Message{MessageID: 7}, nil },
+		onDelete: func(int64) error {
+			if deletes != nil {
+				deletes.Add(1)
+			}
+
+			return errAcknowledgementRefused
+		},
+	}
+}
+
+// A REFUSED ACKNOWLEDGEMENT IS ONE TIER'S TROUBLE, AS A FAILED POLL IS.
+//
+// The message's work is done when DeleteMessage is asked, and GitHub redelivers
+// what it was not told was handled, so the refusal is answered by replacing that
+// tier's session. It used to be returned from handle and stop every tier of the
+// deployment.
+func TestARefusedAcknowledgementReopensOnlyThatTiersSession(t *testing.T) {
+	fastSessionReopen(t)
+
+	b := newBrokenAndHealthy(nil)
+
+	var deletes atomic.Int64
+
+	healthy := b.prov.newSession
+	b.prov.newSession = func(label string) Session {
+		if label != b.tiers[0].ScaleSetName() {
+			return healthy(label)
+		}
+
+		b.brokenOpens.Add(1)
+
+		return refusingSession(&deletes)
+	}
+
+	a := newAllocator(t, alloc.Limits{MaxVCPU: 16, MaxMemory: 64 * config.GiB}, b.tiers)
+	logged := newCapturingHandler()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+
+	go func() {
+		defer close(finished)
+
+		done <- New(a, b.prov, b.tiers, "test-owner", slog.New(logged)).Run(ctx)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		<-finished
+	})
+
+	baseline := int64(-1)
+
+	for baseline < 0 || b.healthyPolls.Load() < baseline+3 {
+		if baseline < 0 && b.brokenOpens.Load() >= 4 {
+			baseline = b.healthyPolls.Load()
+		}
+
+		select {
+		case err := <-done:
+			t.Fatalf("the control plane stopped over one tier's refused acknowledgement: %v "+
+				"(broken tier opened %d sessions, healthy tier polled %d times)",
+				err, b.brokenOpens.Load(), b.healthyPolls.Load())
+		case <-ctx.Done():
+			t.Fatalf("gave up: broken tier opened %d sessions, healthy tier polled %d times "+
+				"(baseline %d)", b.brokenOpens.Load(), b.healthyPolls.Load(), baseline)
+		case <-b.healthyPolled:
+		}
+	}
+
+	if got := deletes.Load(); got < 3 {
+		t.Errorf("the broken tier asked DeleteMessage %d times over at least four sessions; "+
+			"each new session must be handed the message again and acknowledge it", got)
+	}
+
+	if got := logged.errorsFor(b.tiers[0].Label); got < 3 {
+		t.Errorf("the broken tier logged %d Error records over at least three refusals", got)
+	}
+
+	cancel()
+
+	if err := <-done; err != nil {
+		t.Errorf("Run after a clean stop = %v, want nil", err)
+	}
+}
+
+// A REFUSAL THAT REPEATS BACKS OFF. Every replacement session's poll answers, which
+// resets the count a failing poll backs off by, so without a count of its own a
+// refusal on every redelivery would reopen the session every sessionReopenFirst
+// for as long as it lasted.
+func TestARepeatedRefusalBacksOff(t *testing.T) {
+	fastSessionReopen(t)
+
+	tiers := []config.Tier{tier("billet-4vcpu-a")}
+	a := newAllocator(t, alloc.Limits{MaxVCPU: 8, MaxMemory: 64 * config.GiB}, tiers)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var opens atomic.Int64
+
+	l := NewListener(a, tiers[0].Label, refusingSession(nil),
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithSessionReopen(func(context.Context) (Session, error) {
+			if opens.Add(1) == 4 {
+				cancel()
+			}
+
+			return refusingSession(nil), nil
+		}))
+
+	if err := l.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v, want the refusals recovered until the stop", err)
+	}
+
+	if got := opens.Load(); got < 4 {
+		t.Fatalf("it reopened %d sessions before the stop, want four", got)
+	}
+
+	// Four refusals in a row, each one past a poll that answered.
+	if l.unacknowledged < 4 || l.sessionFailures < 4 {
+		t.Errorf("after four refusals in a row the backoff counts %d failures (%d refusals); "+
+			"a poll that answers must not reset it", l.sessionFailures, l.unacknowledged)
+	}
+}
+
+// AND THE REDELIVERY IS ACKNOWLEDGED ON THE NEW SESSION, which ends the backoff and
+// moves the cursor past it.
+func TestARefusedMessageIsAcknowledgedOnTheNextSession(t *testing.T) {
+	fastSessionReopen(t)
+
+	tiers := []config.Tier{tier("billet-4vcpu-a")}
+	a := newAllocator(t, alloc.Limits{MaxVCPU: 8, MaxMemory: 64 * config.GiB}, tiers)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var (
+		delivered atomic.Bool
+		acked     atomic.Int64
+	)
+
+	second := &fakeSession{
+		onGet: func() (*Message, error) {
+			if delivered.CompareAndSwap(false, true) {
+				return &Message{MessageID: 7}, nil
+			}
+
+			cancel()
+
+			return nil, ErrNoMessage
+		},
+		onDelete: func(id int64) error {
+			acked.Store(id)
+
+			return nil
+		},
+	}
+
+	l := NewListener(a, tiers[0].Label, refusingSession(nil),
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithSessionReopen(func(context.Context) (Session, error) { return second, nil }))
+
+	if err := l.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v, want the refusal recovered and the redelivery acknowledged", err)
+	}
+
+	if got := acked.Load(); got != 7 {
+		t.Fatalf("the new session acknowledged message %d, want the redelivered 7", got)
+	}
+
+	if l.lastMessageID != 7 || l.unacknowledged != 0 {
+		t.Errorf("after the acknowledgement the cursor is %d and %d refusals are counted, "+
+			"want 7 and none", l.lastMessageID, l.unacknowledged)
+	}
+}
+
+// A QUARANTINE'S REFUSED ACKNOWLEDGEMENT IS RECOVERED THE SAME WAY. Quarantine is
+// an acknowledgement too, so with a session to reopen through it replaces the
+// session rather than stopping, and the cursor is the new session's, never past a
+// message GitHub still owns.
+func TestARefusedQuarantineAcknowledgementReopensTheSession(t *testing.T) {
+	fastSessionReopen(t)
+
+	tiers := []config.Tier{tier("billet-4vcpu-a")}
+	a := newAllocator(t, alloc.Limits{MaxVCPU: 8, MaxMemory: 64 * config.GiB}, tiers)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	var deletes, opens atomic.Int64
+
+	poisoned := &fakeSession{
+		onGet: func() (*Message, error) {
+			return &Message{MessageID: 42, Completed: []dispatch.Job{{
+				RunnerName: "not-a-billet-runner",
+			}}}, nil
+		},
+		onDelete: func(int64) error {
+			deletes.Add(1)
+
+			return errAcknowledgementRefused
+		},
+	}
+
+	next := &fakeSession{onGet: func() (*Message, error) {
+		cancel()
+
+		return nil, ErrNoMessage
+	}}
+
+	l := NewListener(a, tiers[0].Label, poisoned,
+		WithLogger(slog.New(slog.DiscardHandler)),
+		WithDrainGrace(notDrainingHere), stopsWithoutWaiting(),
+		WithSessionReopen(func(context.Context) (Session, error) {
+			opens.Add(1)
+
+			return next, nil
+		}))
+
+	if err := l.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v, want the refused quarantine recovered", err)
+	}
+
+	if deletes.Load() != 1 || opens.Load() != 1 {
+		t.Errorf("%d quarantine acknowledgements and %d reopens, want one of each",
+			deletes.Load(), opens.Load())
+	}
+
+	if l.lastMessageID != 0 {
+		t.Errorf("cursor advanced to %d past a quarantine GitHub refused", l.lastMessageID)
 	}
 }
