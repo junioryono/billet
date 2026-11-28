@@ -223,7 +223,7 @@ func (c *Client) Session(ctx context.Context, scaleSetID int, owner string) (ser
 	}
 
 	if err := pollable(s.Session()); err != nil {
-		c.closeUnusable(ctx, s, scaleSetID)
+		c.closeUnusable(ctx, s.Close, scaleSetID)
 
 		return nil, fmt.Errorf("%w: scale set %d: %w", server.ErrSessionUnusable, scaleSetID, err)
 	}
@@ -231,22 +231,46 @@ func (c *Client) Session(ctx context.Context, scaleSetID int, owner string) (ser
 	return &session{gh: s, tokens: c.tokens}, nil
 }
 
-// unusableCloseFor bounds the close of a session that cannot be polled. The open
-// waits for it, and a close that does not land leaves the session for GitHub to
-// expire, which the next open waits out as a held session.
-const unusableCloseFor = 30 * time.Second
+// unusableCloseFor bounds how long an open waits for the close of a session that
+// cannot be polled. A close that does not land in time leaves the session for
+// GitHub to expire, which the next open waits out as a held session.
+//
+// A VAR SO A TEST CAN DRIVE THE BOUND WITHOUT WAITING.
+var unusableCloseFor = 30 * time.Second
 
 // closeUnusable closes a session GitHub opened that cannot be polled, so it does
 // not hold the scale set against the next open. A failure is logged, never
 // returned: the session was refused either way.
-func (c *Client) closeUnusable(ctx context.Context, s *gh.MessageSessionClient, scaleSetID int) {
+//
+// THE CLOSE RUNS ASIDE AND IS WAITED FOR ON A TIMER. The vendored close waits on
+// the target's shared mutex, which no context reaches, behind whatever another
+// tier's request on that target is retrying, so its own deadline does not bound
+// the open. One still running when the timer fires finishes, or fails, by itself.
+func (c *Client) closeUnusable(ctx context.Context, closeSession func(context.Context) error, scaleSetID int) {
 	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unusableCloseFor)
-	defer cancel()
+	closed := make(chan error, 1)
 
-	if err := s.Close(closeCtx); err != nil {
-		c.log.Warn("could not close a message session GitHub opened that cannot be polled; "+
-			"the next open waits for GitHub to expire it",
-			"scale_set", scaleSetID, "error", c.tokens.named(err))
+	go func() {
+		defer cancel()
+
+		closed <- closeSession(closeCtx)
+	}()
+
+	timer := time.NewTimer(unusableCloseFor)
+	defer timer.Stop()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			c.log.Warn("could not close a message session GitHub opened that cannot be polled; "+
+				"the next open waits for GitHub to expire it",
+				"scale_set", scaleSetID, "error", c.tokens.named(err))
+		}
+	case <-timer.C:
+		c.log.Warn("the close of a message session GitHub opened that cannot be polled is "+
+			"still in flight; opening another without waiting for it",
+			"scale_set", scaleSetID, "waited", unusableCloseFor)
+	case <-ctx.Done():
 	}
 }
 

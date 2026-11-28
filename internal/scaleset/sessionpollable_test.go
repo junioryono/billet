@@ -1,11 +1,14 @@
 package scaleset
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/server"
 )
@@ -161,5 +164,52 @@ func TestAPollOfASessionThatLostItsURLNamesTheCause(t *testing.T) {
 	if !errors.Is(err, server.ErrSessionUnusable) {
 		t.Fatalf("a poll of a session refreshed into one with no URL = %v, want it named "+
 			"ErrSessionUnusable", err)
+	}
+}
+
+// A CLOSE THAT DOES NOT ANSWER DOES NOT HOLD THE OPEN. The vendored close can wait
+// behind another tier's request on the target's shared mutex, which no context
+// reaches, so the close here ignores its context as that wait does. The open is
+// still given back within the bound, so the control plane can open another.
+//
+// NOT PARALLEL: it shortens a package variable.
+func TestAnUnusableSessionsCloseDoesNotHoldTheOpen(t *testing.T) {
+	original := unusableCloseFor
+	unusableCloseFor = 50 * time.Millisecond
+
+	t.Cleanup(func() { unusableCloseFor = original })
+
+	release := make(chan struct{})
+	defer close(release)
+
+	var called atomic.Bool
+
+	c := &Client{log: slog.New(slog.DiscardHandler), tokens: &tokenFailures{}}
+
+	returned := make(chan struct{})
+
+	go func() {
+		defer close(returned)
+
+		c.closeUnusable(t.Context(), func(context.Context) error {
+			called.Store(true)
+			<-release
+
+			return nil
+		}, 1)
+	}()
+
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case <-returned:
+	case <-timer.C:
+		t.Fatalf("the open waited past %v for a close that never answered, want about %v",
+			5*time.Second, unusableCloseFor)
+	}
+
+	if !called.Load() {
+		t.Error("the unusable session was never closed")
 	}
 }
