@@ -13,9 +13,12 @@ package scaleset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
+	"time"
 
 	gh "github.com/actions/scaleset"
 
@@ -219,7 +222,77 @@ func (c *Client) Session(ctx context.Context, scaleSetID int, owner string) (ser
 		return nil, fmt.Errorf("scaleset: open session for scale set %d: %w", scaleSetID, c.tokens.named(err))
 	}
 
+	if err := pollable(s.Session()); err != nil {
+		c.closeUnusable(ctx, s.Close, scaleSetID)
+
+		return nil, fmt.Errorf("%w: scale set %d: %w", server.ErrSessionUnusable, scaleSetID, err)
+	}
+
 	return &session{gh: s, tokens: c.tokens}, nil
+}
+
+// unusableCloseFor bounds how long an open waits for the close of a session that
+// cannot be polled. A close that does not land in time leaves the session for
+// GitHub to expire, which the next open waits out as a held session.
+//
+// A VAR SO A TEST CAN DRIVE THE BOUND WITHOUT WAITING.
+var unusableCloseFor = 30 * time.Second
+
+// closeUnusable closes a session GitHub opened that cannot be polled, so it does
+// not hold the scale set against the next open. A failure is logged, never
+// returned: the session was refused either way.
+//
+// THE CLOSE RUNS ASIDE AND IS WAITED FOR ON A TIMER. The vendored close waits on
+// the target's shared mutex, which no context reaches, behind whatever another
+// tier's request on that target is retrying, so its own deadline does not bound
+// the open. One still running when the timer fires finishes, or fails, by itself.
+func (c *Client) closeUnusable(ctx context.Context, closeSession func(context.Context) error, scaleSetID int) {
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unusableCloseFor)
+	closed := make(chan error, 1)
+
+	go func() {
+		defer cancel()
+
+		closed <- closeSession(closeCtx)
+	}()
+
+	timer := time.NewTimer(unusableCloseFor)
+	defer timer.Stop()
+
+	select {
+	case err := <-closed:
+		if err != nil {
+			c.log.Warn("could not close a message session GitHub opened that cannot be polled; "+
+				"the next open waits for GitHub to expire it",
+				"scale_set", scaleSetID, "error", c.tokens.named(err))
+		}
+	case <-timer.C:
+		c.log.Warn("the close of a message session GitHub opened that cannot be polled is "+
+			"still in flight; opening another without waiting for it",
+			"scale_set", scaleSetID, "waited", unusableCloseFor)
+	case <-ctx.Done():
+	}
+}
+
+// pollable reports why a session GitHub opened cannot be polled, or nil. It
+// quotes neither the URL nor the token: the token is a credential, and the URL is
+// GitHub's to change.
+//
+// The vendored client takes MessageQueueURL as it comes, and an empty one fails
+// every poll with `unsupported protocol scheme ""` (measured, 2026-11-27).
+func pollable(s gh.RunnerScaleSetSession) error {
+	u, err := url.Parse(s.MessageQueueURL)
+
+	switch {
+	case s.MessageQueueURL == "":
+		return errors.New("it has no message queue URL")
+	case err != nil || !u.IsAbs() || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http"):
+		return errors.New("its message queue URL is not an absolute http(s) URL")
+	case s.MessageQueueAccessToken == "":
+		return errors.New("it has no message queue token")
+	}
+
+	return nil
 }
 
 // sessionConflictStatus is the STRUCTURED status fragment the upstream client
@@ -295,6 +368,13 @@ func (s *session) Statistics() *server.Statistics {
 func (s *session) GetMessage(ctx context.Context, lastMessageID int64, maxCapacity int) (*server.Message, error) {
 	msg, err := s.gh.GetMessage(ctx, int(lastMessageID), maxCapacity)
 	if err != nil {
+		// A SESSION CAN LOSE ITS URL MID-LIFE: the vendored client replaces it with
+		// whatever a refresh returns. Named, the poll recovery's log says why.
+		if unusable := pollable(s.gh.Session()); unusable != nil {
+			return nil, fmt.Errorf("scaleset: get message: %w: %w: %w",
+				server.ErrSessionUnusable, unusable, s.tokens.named(err))
+		}
+
 		return nil, fmt.Errorf("scaleset: get message: %w", s.tokens.named(err))
 	}
 
