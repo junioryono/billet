@@ -51,9 +51,15 @@
       both='[{"devid":"FIRST","location":1,"wear_level":0.9},{"devid":"SECOND","location":[{"host":"h","dev":"nvme9n1"}],"wear_level":0.81}]'
       fresh='[{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E","location":[{"host":"ubuntu-01","dev":"nvme0n1","path":""}],"wear_level":0.42}]'
       nan='[{"devid":"ODD","location":[{"host":"h","dev":"d"}],"wear_level":NaN}]'
+      pair='[{"devid":"PAIR_A","location":[{"host":"h","dev":"a"}],"wear_level":0.9},{"devid":"PAIR_B","location":[{"host":"h","dev":"b"}],"wear_level":0.9}]'
+      half='[{"devid":"PAIR_B","location":[{"host":"h","dev":"b"}],"wear_level":0.9}]'
+      forged='[{"devid":"REAL","location":[{"host":"h\nFORGED\t","dev":"d"}],"wear_level":0.9}]'
+      later='[{"devid":"REAL","location":[{"host":"h","dev":"d"}],"wear_level":0.9},{"devid":"FORGED","location":[{"host":"h","dev":"e"}],"wear_level":0.9}]'
+      huge='[{"devid":"HUGE","location":[{"host":"h","dev":"d"}],"wear_level":1'"$(printf '0%.0s' $(seq 1 400))"'},{"devid":"SANE","location":[{"host":"h","dev":"e"}],"wear_level":0.95}]'
       wears() { grep -c 'Ceph drive wear' "${MAILLOG}" 2>/dev/null || true; }
       healths() { grep -c 'Ceph health' "${MAILLOG}" 2>/dev/null || true; }
       worn_state() { sed 1d "${root}/at80/wear.last" 2>/dev/null | tr '\n' ' '; }
+      health_state() { sed 1d "${root}/at80/ceph.last" 2>/dev/null | tr '\n' ' '; }
       step() {
           name=$1 script=$2 health=$3 devices=$4 want_wears=$5 want_healths=$6 want_state=$7
           printf '%s\n' "${health}" >"${HEALTH}"
@@ -77,8 +83,19 @@
       step "an outage beside a worn drive is mailed as health" at80 "${down}" "${worn}" 2 1 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
       step "recovery beside a worn drive clears health" at80 "${ok}" "${worn}" 2 1 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
       step "and the next outage is mailed again" at80 "${down}" "${worn}" 2 2 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      if [ "$(health_state)" != "OSD_DOWN " ]; then echo "the outage is not in the health state: [$(health_state)]" >&2; exit 1; fi
+      step "an ongoing outage is not mailed again" at80 "${down}" "${worn}" 2 2 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
       step "a NaN wear names no drive" at80 "${ok}" "${nan}" 2 2 ''
       step "an unreadable location still names its drive" at80 "${ok}" "${both}" 3 2 'FIRST SECOND '
+      step "a list naming none clears it for the pair" at80 "${ok}" "${fresh}" 3 2 ''
+      step "two drives worn are mailed together" at80 "${ok}" "${pair}" 4 2 'PAIR_A PAIR_B '
+      step "one dropping out of a reading stays mailed" at80 "${ok}" "${half}" 4 2 'PAIR_A PAIR_B '
+      step "so its return is not mailed again" at80 "${ok}" "${pair}" 4 2 'PAIR_A PAIR_B '
+      step "a list naming none clears them" at80 "${ok}" "${fresh}" 4 2 ''
+      step "a location cannot forge a recorded drive" at80 "${ok}" "${forged}" 5 2 'REAL '
+      step "so the drive it named is mailed when it wears" at80 "${ok}" "${later}" 6 2 'FORGED REAL '
+      step "a list naming none clears the forged case" at80 "${ok}" "${fresh}" 6 2 ''
+      step "an oversized reading does not silence the rest" at80 "${ok}" "${huge}" 7 2 'SANE '
       grep -q 'FIRST on an unreadable location is 90% worn' "${MAILLOG}.body"
       grep -q 'SECOND on h:nvme9n1 is 81% worn' "${MAILLOG}.body"
       grep -q 'S7KGNU0X940607E on ubuntu-01:nvme0n1 is 85% worn' "${MAILLOG}.body"
