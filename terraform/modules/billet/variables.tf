@@ -92,6 +92,12 @@ variable "control_plane_volume_gib" {
   default     = 20
 }
 
+variable "control_plane_root_volume_gib" {
+  description = "Size (GiB) of the controller's gp3 root volume, which holds the packaged backups and the host-upgrade transaction's recovery directories beside the OS. Growing it is an in-place change; EC2 refuses to shrink one."
+  type        = number
+  default     = 16
+}
+
 variable "control_plane_listen_port" {
   description = "The port billet server listens on for the node wire. Nodes dial it over mTLS; a non-loopback listen is required for a multi-host deployment."
   type        = number

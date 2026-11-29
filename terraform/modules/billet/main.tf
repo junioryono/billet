@@ -113,6 +113,7 @@ module "control_plane" {
   ami                     = var.control_plane_ami
   architecture            = var.control_plane_architecture
   volume_gib              = var.control_plane_volume_gib
+  root_volume_gib         = var.control_plane_root_volume_gib
   listen_port             = var.control_plane_listen_port
   node_ingress_cidrs      = var.node_ingress_cidrs
   bootstrap_port          = var.control_plane_bootstrap_port

@@ -86,7 +86,7 @@ run "standalone_creates_its_own_minimal_identity" {
   }
   assert {
     condition     = one(aws_instance.control_plane.root_block_device).volume_size == 16
-    error_message = "the instance root should be OS-only (16 GiB); the ledger lives on the dedicated volume"
+    error_message = "the instance root should default to 16 GiB, so a caller that names no size plans no change; the ledger lives on the dedicated volume"
   }
 
   # THE PREMISE EC2 AUTO-RECOVERY DEPENDS ON, asserted beside the volume rather
@@ -1006,4 +1006,70 @@ run "accepts_the_first_usable_address" {
     condition     = aws_instance.control_plane.private_ip == "10.0.0.4"
     error_message = "the first address AWS does not reserve must be accepted"
   }
+}
+
+# A CALLER GROWS THE ROOT, which holds the backups and the upgrade recoveries,
+# and the size reaches the instance; a fraction or a disk too small to boot is
+# refused at plan.
+run "the_root_volume_size_reaches_the_instance" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name              = "billet-test"
+    vpc_id            = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id         = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone = "us-east-1a"
+    vpc_cidr          = "10.0.0.0/16"
+    subnet_in_vpc_ok  = true
+    root_volume_gib   = 30
+  }
+
+  assert {
+    condition     = one(aws_instance.control_plane.root_block_device).volume_size == 30
+    error_message = "root_volume_gib should size the instance's root volume"
+  }
+}
+
+run "a_root_volume_too_small_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name              = "billet-test"
+    vpc_id            = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id         = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone = "us-east-1a"
+    vpc_cidr          = "10.0.0.0/16"
+    subnet_in_vpc_ok  = true
+    root_volume_gib   = 4
+  }
+
+  expect_failures = [var.root_volume_gib]
+}
+
+run "a_fractional_root_volume_is_refused" {
+  command = plan
+
+  module {
+    source = "./modules/control-plane-ec2-sqlite"
+  }
+
+  variables {
+    name              = "billet-test"
+    vpc_id            = "vpc-0f0f0f0f0f0f0f0f0"
+    subnet_id         = "subnet-0e0e0e0e0e0e0e0e0"
+    availability_zone = "us-east-1a"
+    vpc_cidr          = "10.0.0.0/16"
+    subnet_in_vpc_ok  = true
+    root_volume_gib   = 30.5
+  }
+
+  expect_failures = [var.root_volume_gib]
 }
