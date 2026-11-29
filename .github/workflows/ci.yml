@@ -645,6 +645,19 @@ jobs:
           restore-keys: |
             go-race-cover-${{ hashFiles('go.sum') }}-${{ github.job }}--${{ matrix.shard }}--
             go-race-cover-${{ hashFiles('go.sum') }}-
+      # WHAT HELD THE LOCK, NEXT TIME (#853). Twice a retirement transition here met a
+      # 55P03 lock timeout inspecting the ledger's schema, and nothing said what held
+      # the lock. The writer's lock_timeout is 50 ms, so a wait is logged from 20 ms
+      # (deadlock_timeout), with each DDL statement and its pid beside it; the server's
+      # log is printed only when a shard fails.
+      - name: Log the server's lock waits and DDL (#853)
+        run: |
+          for setting in "log_lock_waits = on" "deadlock_timeout = '20ms'" "log_statement = 'ddl'"; do
+            docker exec "${{ job.services.postgres.id }}" psql -U billet -d billet -v ON_ERROR_STOP=1 \
+              -qc "ALTER SYSTEM SET $setting"
+          done
+          docker exec "${{ job.services.postgres.id }}" psql -U billet -d billet -v ON_ERROR_STOP=1 \
+            -qc "SELECT pg_reload_conf()"
       - name: Test the retirement admission suite against PostgreSQL
         run: |
           set -o pipefail
@@ -662,6 +675,12 @@ jobs:
             ~/go/pkg/mod
           key: ${{ steps.race-cache.outputs.cache-primary-key }}
 
+      - name: Show the server's lock waits when the shard failed (#853)
+        if: failure()
+        run: |
+          docker logs "${{ job.services.postgres.id }}" 2>&1 \
+            | grep -E -B3 -A3 'still waiting|acquired .* after|lock timeout|deadlock detected' \
+            | tail -n 400 || true
       - name: Report the slowest retirement tests
         if: always()
         run: |
