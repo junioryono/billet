@@ -262,6 +262,10 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		liveHosts  int
 	)
 
+	// THE UPGRADE ROOT'S ROOM, ON EVERY HOST: the preflight asks it of a node and of
+	// a controller alike. ADVISORY, like the ledger's line below.
+	reportUpgradeRoom(env, cfg)
+
 	if cfg.Server != nil {
 		fmt.Fprintf(env.Stdout, "listen   %s\n", cfg.Server.Listen)
 

@@ -3,6 +3,9 @@ package host
 import (
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -352,5 +355,133 @@ func TestCheckWarnsWhenTheLedgersFilesystemIsShort(t *testing.T) {
 				t.Errorf("read the room of %q, want the ledger's directory %q", asked, tc.cfg.Server.IdentityDir)
 			}
 		})
+	}
+}
+
+// `billet check` ALSO READS THE UPGRADE ROOT, where the snapshot goes, against what
+// the next upgrade's preflight asks: the ledger and the margin, warning a ledger
+// before that and again below it, and reading the nearest directory above an
+// upgrade root not yet made.
+func TestCheckWarnsWhenTheUpgradeRootIsShort(t *testing.T) {
+	const db, wal = 3 << 20, 1 << 20
+
+	server := serverWithLedger(t, db, wal)
+	ledger := int64(db + wal)
+	need := ledger + upgradeRoomMargin
+
+	for _, tc := range []struct {
+		name    string
+		cfg     *config.Config
+		free    int64
+		readErr error
+		want    string
+	}{
+		{"room for the upgrade and another ledger", server, need + ledger, nil, "upgrades 520 MiB free under "},
+		{"a byte under that", server, need + ledger - 1, nil, "upgrades WARNING: " + upgradeRoot + " has 519 MiB free, under what"},
+		{"a byte under what the upgrade needs", server, need - 1, nil, "upgrades WARNING: " + upgradeRoot + " has 515 MiB free and the next upgrade needs 516 MiB"},
+		{"a reading that failed", server, 0, errors.New("statfs refused"), "upgrades UNCHECKED: "},
+		// THE MARGIN IS ASKED OF A HOST WITH NO SQLITE LEDGER TOO, a node or a
+		// PostgreSQL controller, as the preflight asks it.
+		{"a node with room for the margin", nodeConfig, upgradeRoomMargin, nil, "upgrades 512 MiB free under "},
+		{"a node short of the margin", nodeConfig, upgradeRoomMargin - 1, nil, "upgrades WARNING: " + upgradeRoot + " has 511 MiB free and the next upgrade needs 512 MiB"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+
+			withFreeBytes(t, func(path string) (int64, error) {
+				asked = append(asked, path)
+
+				return tc.free, tc.readErr
+			})
+
+			var out strings.Builder
+
+			reportUpgradeRoom(cli.Env{Stdout: &out, Stderr: &out}, tc.cfg)
+
+			got := out.String()
+			if !strings.HasPrefix(got, tc.want) {
+				t.Fatalf("reported %q, want it to begin %q", got, tc.want)
+			}
+
+			if len(asked) != 1 || asked[0] != upgradeRoot {
+				t.Errorf("read the room of %v, want only the upgrade root %q", asked, upgradeRoot)
+			}
+		})
+	}
+}
+
+// AN UPGRADE ROOT NOT YET MADE IS READ ON THE DIRECTORY ABOVE IT, the filesystem a
+// first transaction would make it on, and is not reported as unreadable.
+func TestCheckReadsTheDirectoryAboveAnUpgradeRootNotYetMade(t *testing.T) {
+	server := serverWithLedger(t, 1<<20, 0)
+
+	var asked []string
+
+	withFreeBytes(t, func(path string) (int64, error) {
+		asked = append(asked, path)
+		if path == upgradeRoot {
+			return 0, os.ErrNotExist
+		}
+
+		return 4 << 30, nil
+	})
+
+	var out strings.Builder
+
+	reportUpgradeRoom(cli.Env{Stdout: &out, Stderr: &out}, server)
+
+	if !strings.HasPrefix(out.String(), "upgrades 4096 MiB free under ") {
+		t.Fatalf("reported %q, want the room above the upgrade root", out.String())
+	}
+
+	if len(asked) != 2 || asked[1] != filepath.Dir(upgradeRoot) {
+		t.Errorf("read %v, want the upgrade root and then the directory above it", asked)
+	}
+}
+
+// `billet check` REPORTS THE UPGRADE ROOT'S ROOM ON EVERY HOST: one call, a
+// statement of runCheck's own body rather than inside a role's section, because
+// the preflight asks the margin of a node and of a controller alike.
+func TestBilletCheckReportsTheUpgradeRootsRoom(t *testing.T) {
+	t.Parallel()
+
+	file, err := parser.ParseFile(token.NewFileSet(), "check.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	calls, top := 0, 0
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "reportUpgradeRoom" {
+				calls++
+			}
+		}
+
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "runCheck" {
+			return true
+		}
+
+		for _, stmt := range fn.Body.List {
+			expr, ok := stmt.(*ast.ExprStmt)
+			if !ok {
+				continue
+			}
+
+			if call, ok := expr.X.(*ast.CallExpr); ok {
+				if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "reportUpgradeRoom" {
+					top++
+				}
+			}
+		}
+
+		return true
+	})
+
+	if calls != 1 || top != 1 {
+		t.Fatalf("check.go calls reportUpgradeRoom %d times, %d of them in runCheck's own body; want one, there",
+			calls, top)
 	}
 }

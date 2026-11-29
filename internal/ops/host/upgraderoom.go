@@ -151,3 +151,62 @@ func reportLedgerRoom(env cli.Env, cfg *config.Config) {
 
 	fmt.Fprintf(env.Stdout, "room     %s free beside a %s ledger\n", mib(free), mib(ledger))
 }
+
+// reportUpgradeRoom says how much room the upgrade root's filesystem has, against
+// what the next upgrade's preflight will ask of it, and warns while it holds under
+// that plus another ledger. ADVISORY, as reportLedgerRoom is; refuseShortOfRoom is
+// what refuses.
+//
+// NOT THE LEDGER'S FILESYSTEM. The snapshot that filled a controller's root on
+// 2026-11-08 is written under upgradeRoot, and on a deployment whose ledger has a
+// volume of its own that is a different filesystem from identity_dir, the one
+// reportLedgerRoom reads: on 2026-11-29 a controller's ledger volume had room to
+// spare while its 15 GiB root, holding seven local backups and three recovery
+// directories, was 78% full, and nothing in `billet check` said so.
+//
+// EVERY HOST, because the preflight asks the margin of every host: a node, or a
+// controller whose ledger is PostgreSQL, snapshots no ledger and is still refused
+// under upgradeRoomMargin.
+//
+// AN UPGRADE ROOT NOT YET MADE is read on the nearest directory above it, the
+// filesystem a first transaction would create it on.
+func reportUpgradeRoom(env cli.Env, cfg *config.Config) {
+	ledger, err := sqliteLedgerBytes(cfg)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "upgrades UNCHECKED: could not tell how large the ledger is, so not what the "+
+			"next upgrade needs under %s: %v\n", upgradeRoot, err)
+
+		return
+	}
+
+	where := upgradeRoot
+
+	free, err := freeBytes(where)
+	for errors.Is(err, os.ErrNotExist) && filepath.Dir(where) != where {
+		where = filepath.Dir(where)
+		free, err = freeBytes(where)
+	}
+
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "upgrades UNCHECKED: could not read how much room %s has: %v\n", upgradeRoot, err)
+
+		return
+	}
+
+	need := ledger + upgradeRoomMargin
+
+	switch {
+	case free < need:
+		fmt.Fprintf(env.Stdout, "upgrades WARNING: %s has %s free and the next upgrade needs %s there (the "+
+			"ledger's snapshot and %s for the binaries and the journal), so it will be refused before "+
+			"anything stops until room is freed on that filesystem (local backups the bucket holds, old "+
+			"recovery directories)\n", upgradeRoot, mib(free), mib(need), mib(upgradeRoomMargin))
+	case free < need+ledger:
+		fmt.Fprintf(env.Stdout, "upgrades WARNING: %s has %s free, under what the next upgrade needs there "+
+			"(%s) and another ledger's worth beside it, so one more backup or recovery directory on that "+
+			"filesystem refuses the upgrade\n", upgradeRoot, mib(free), mib(need))
+	default:
+		fmt.Fprintf(env.Stdout, "upgrades %s free under %s, where the next upgrade needs %s\n",
+			mib(free), upgradeRoot, mib(need))
+	}
+}
