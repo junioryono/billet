@@ -33,6 +33,11 @@
         - {name: OSD memory with a unit refused, values: {billet_ceph_osd_memory_target_gib: 16GiB}, refuses: billet_ceph_osd_memory_target_gib}
         - {name: OSD memory negative refused, values: {billet_ceph_osd_memory_target_gib: -1}, refuses: billet_ceph_osd_memory_target_gib}
         - {name: OSD memory as a switch refused, values: {billet_ceph_osd_memory_target_gib: true}, refuses: billet_ceph_osd_memory_target_gib}
+        - {name: wear alert at 80, values: {billet_ceph_wear_alert_percent: 80}, refuses: ''}
+        - {name: wear alert off, values: {billet_ceph_wear_alert_percent: 0}, refuses: ''}
+        - {name: wear alert with a sign refused, values: {billet_ceph_wear_alert_percent: '80%'}, refuses: billet_ceph_wear_alert_percent}
+        - {name: wear alert as a fraction refused, values: {billet_ceph_wear_alert_percent: 0.8}, refuses: billet_ceph_wear_alert_percent}
+        - {name: wear alert past 100 refused, values: {billet_ceph_wear_alert_percent: 101}, refuses: billet_ceph_wear_alert_percent}
         - {name: LVM filter switched off, values: {billet_lvm_rbd_filter: false}, refuses: ''}
         - {name: LVM filter as a string refused, values: {billet_lvm_rbd_filter: 'false'}, refuses: billet_lvm_rbd_filter}
         - {name: LVM directory relative refused, values: {billet_lvm_system_dir: etc/lvm}, refuses: billet_lvm_system_dir}
@@ -47,6 +52,7 @@
   vars:
     billet_alert_from: from@example.com
     billet_alert_email: to@example.com
+    billet_ceph_wear_alert_percent: 80
   tasks:
     - name: Allocate the health script witness directory
       ansible.builtin.tempfile:
@@ -132,6 +138,7 @@
   vars:
     billet_alert_from: from@example.com
     billet_alert_email: to@example.com
+    billet_ceph_wear_alert_percent: 80
   tasks:
     - name: Allocate the health script witness directory
       ansible.builtin.tempfile:

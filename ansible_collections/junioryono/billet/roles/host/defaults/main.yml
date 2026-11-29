@@ -388,6 +388,9 @@ billet_ceph_user: billet
 billet_ceph_keyring_path: /etc/ceph/ceph.client.billet.keyring
 
 billet_alert_email: ""
+# The wear, as a percentage of an OSD drive's rated endurance, at which the Ceph
+# health alert mails DEVICE_WEAR once (junioryono/billet#949); 0 turns it off.
+billet_ceph_wear_alert_percent: 80
 billet_alert_from: ""
 billet_smtp_host: email-smtp.us-west-2.amazonaws.com
 billet_smtp_port: 587

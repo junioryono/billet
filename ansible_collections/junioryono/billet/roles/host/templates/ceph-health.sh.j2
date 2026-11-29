@@ -99,6 +99,45 @@ if printf '%s\n' "${now}" | grep -qx POOL_NO_REDUNDANCY; then
     fi
 fi
 
+# A DRIVE'S WEAR IS NOT A CHECK CEPH RAISES FOR AN NVMe DRIVE. `ceph device ls`
+# reports each OSD drive's wear (an NVMe drive's percentage used), but Ceph warns
+# only from a predicted life expectancy, which its local predictor gives no NVMe
+# drive: on the reference node on 2026-11-28 both OSD drives read 42% and 45% worn
+# at about 8 TB written a day each, with no life expectancy and no warning
+# (junioryono/billet#949). So DEVICE_WEAR is raised here, from the same reading,
+# when a drive reaches the threshold, and mailed once like any other check. A
+# device list that cannot be read adds nothing: Ceph's own health is still read,
+# and an unreadable cluster is already CEPH_UNREADABLE.
+wear_alert={{ billet_ceph_wear_alert_percent | int }}
+if [ "${status}" != ERROR ] && [ "${wear_alert}" -gt 0 ]; then
+    if devices=$(ceph --connect-timeout 60 device ls --format json 2>/dev/null); then
+        worn=$(printf '%s' "${devices}" | python3 -c '
+import json
+import sys
+
+limit = float(sys.argv[1]) / 100
+try:
+    devices = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+if not isinstance(devices, list):
+    sys.exit(0)
+for device in devices:
+    if not isinstance(device, dict):
+        continue
+    wear = device.get("wear_level")
+    if isinstance(wear, bool) or not isinstance(wear, (int, float)) or wear < limit:
+        continue
+    where = ",".join("%s:%s" % (l.get("host"), l.get("dev")) for l in device.get("location") or [] if isinstance(l, dict))
+    print("  %s on %s is %.0f%% worn" % (device.get("devid"), where, wear * 100))
+' "${wear_alert}" 2>/dev/null || true)
+        if [ -n "${worn}" ]; then
+            now=$(printf '%s\nDEVICE_WEAR\n' "${now}" | grep -E '^[A-Z0-9_]+$' || true)
+            detail=$(printf '%s\n[WRN] DEVICE_WEAR: OSD drives at or past %s%% of their rated endurance\n%s\n' "${detail}" "${wear_alert}" "${worn}")
+        fi
+    fi
+fi
+
 new=""
 for check in ${now}; do
     if ! printf '%s\n' "${seen}" | grep -qxF -- "${check}"; then
@@ -106,10 +145,11 @@ for check in ${now}; do
     fi
 done
 
-# NOTHING LEFT TO REPORT CLEARS THE STATE AS HEALTH_OK DOES, or a cluster whose
-# only warning is a chosen single-copy pool would never clear it, and a problem
-# that came back after it had gone would never be mailed again.
-if [ "${status}" = "HEALTH_OK" ] || { [ "${status}" != ERROR ] && [ -z "${now}" ]; }; then
+# NOTHING LEFT TO REPORT CLEARS THE STATE, or a cluster whose only warning is a
+# chosen single-copy pool would never clear it, and a problem that came back after
+# it had gone would never be mailed again. NOT HEALTH_OK ALONE: a worn drive is
+# reported under HEALTH_OK, and clearing it there would mail it every hour.
+if [ "${status}" != ERROR ] && [ -z "${now}" ]; then
     record=""
 else
     record=$(printf '%s\n%s\n' "${seen}" "${now}" | grep -E '^[A-Z0-9_]+$' | sort -u || true)

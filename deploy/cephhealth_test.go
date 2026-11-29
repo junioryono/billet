@@ -24,10 +24,11 @@ func cephHealthScript(t *testing.T, stateDir string) string {
 
 	script := string(body)
 	for from, to := range map[string]string{
-		"{{ billet_alert_from | quote }}":  "from@example.com",
-		"{{ billet_alert_email | quote }}": "to@example.com",
-		"state_dir=/var/lib/billet/health": "state_dir='" + stateDir + "'",
-		cephHealthSingleCopyPools:          "'billet-cache'",
+		"{{ billet_alert_from | quote }}":            "from@example.com",
+		"{{ billet_alert_email | quote }}":           "to@example.com",
+		"{{ billet_ceph_wear_alert_percent | int }}": "80",
+		"state_dir=/var/lib/billet/health":           "state_dir='" + stateDir + "'",
+		cephHealthSingleCopyPools:                    "'billet-cache'",
 	} {
 		if !strings.Contains(script, from) {
 			t.Fatalf("the template no longer contains %q", from)
@@ -36,7 +37,9 @@ func cephHealthScript(t *testing.T, stateDir string) string {
 		script = strings.ReplaceAll(script, from, to)
 	}
 
-	stubs := `ceph() { cat "$HEALTH"; [ ! -e "$HEALTH.fail" ]; }
+	// A DEVICE LIST IS UNREADABLE HERE, which adds nothing to a health episode;
+	// tests/ceph-wear-alert.yml runs the wear check itself.
+	stubs := `ceph() { case " $* " in *" device "*) return 1 ;; esac; cat "$HEALTH"; [ ! -e "$HEALTH.fail" ]; }
 mail() { while [ $# -gt 0 ]; do if [ "$1" = -s ]; then printf '%s\n' "$2" >>"$MAILED"; fi; shift; done; cat >/dev/null; }
 hostname() { printf 'node-1\n'; }
 `

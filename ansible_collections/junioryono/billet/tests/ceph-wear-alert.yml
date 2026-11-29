@@ -1,0 +1,143 @@
+---
+# THE CEPH HEALTH ALERT MAILS A WORN OSD DRIVE ONCE (junioryono/billet#949). Ceph
+# reports an NVMe drive's wear in `ceph device ls` and raises nothing for it, so
+# the role's health script raises DEVICE_WEAR itself. This runs the rendered
+# script, with only `ceph` and `mail` stubbed and its state directory moved, in
+# the order a host meets them: worn, worn again an hour later, below the
+# threshold, an unreadable device list, the alert switched off, and a worn drive
+# beside a real Ceph warning.
+- name: The Ceph health alert mails a worn OSD drive once
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    billet_alert_from: from@example.com
+    billet_alert_email: to@example.com
+    billet_ceph_image_pool: billet-images
+    billet_ceph_pool_size: 2
+    billet_ceph_cache_pool: billet-cache
+    billet_ceph_cache_pool_size: 1
+    billet_wear_devices_worn: >-
+      [{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E","location":[{"host":"ubuntu-01","dev":"nvme0n1","path":""}],"daemons":["osd.0"],"wear_level":0.85},
+      {"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0XB00762T","location":[{"host":"ubuntu-01","dev":"nvme3n1","path":""}],"daemons":["osd.1"],"wear_level":0.45}]
+    billet_wear_devices_fresh: >-
+      [{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E","location":[{"host":"ubuntu-01","dev":"nvme0n1","path":""}],"daemons":["osd.0"],"wear_level":0.42}]
+    # Functions replace the two external commands. HEALTH and DEVICES are what
+    # `ceph health detail` and `ceph device ls` print; an empty DEVICES is a
+    # device list that cannot be read. Each mail is one line in MAILLOG, its
+    # subject, and its body is kept beside it.
+    billet_wear_stubs: |
+      ceph() {
+          case " $* " in
+          *" health "*) printf '%s\n' "${HEALTH}" ;;
+          *" device "*) [ -n "${DEVICES}" ] || return 1; printf '%s\n' "${DEVICES}" ;;
+          *) return 1 ;;
+          esac
+      }
+      mail() {
+          cat >>"${MAILLOG}.body"
+          printf '%s\n' "$*" >>"${MAILLOG}"
+      }
+  tasks:
+    - name: Allocate the wear alert's witness directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: billet-wear-alert-
+      register: billet_wear_root
+
+    - name: Exercise the wear alert
+      block:
+        - name: Render the health script at the default threshold and switched off
+          ansible.builtin.copy:
+            content: "{{ billet_wear_stubs ~ (lookup('ansible.builtin.template', playbook_dir + '/../roles/host/templates/ceph-health.sh.j2')
+              | replace('state_dir=/var/lib/billet/health', 'state_dir=' ~ ((billet_wear_root.path ~ '/' ~ item.name) | quote))) }}"
+            dest: "{{ billet_wear_root.path }}/{{ item.name }}.sh"
+            mode: '0700'
+          vars:
+            billet_ceph_wear_alert_percent: "{{ item.percent }}"
+          loop:
+            - {name: at80, percent: 80}
+            - {name: disabled, percent: 0}
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Read each rendered script's threshold
+          ansible.builtin.command:
+            argv: [grep, -x, "wear_alert={{ item.percent }}", "{{ billet_wear_root.path }}/{{ item.name }}.sh"]
+          changed_when: false
+          loop:
+            - {name: at80, percent: 80}
+            - {name: disabled, percent: 0}
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Run the script through the hours a host meets
+          ansible.builtin.command:
+            argv: [/bin/sh, "{{ billet_wear_root.path }}/{{ item.script }}.sh"]
+          environment:
+            HEALTH: "{{ item.health }}"
+            DEVICES: "{{ item.devices }}"
+            MAILLOG: "{{ billet_wear_root.path }}/{{ item.script }}.mail"
+          changed_when: false
+          loop:
+            - {script: at80, health: HEALTH_OK, devices: "{{ billet_wear_devices_worn }}"}
+            - {script: at80, health: HEALTH_OK, devices: "{{ billet_wear_devices_worn }}"}
+            - {script: at80, health: HEALTH_OK, devices: "{{ billet_wear_devices_fresh }}"}
+            - {script: at80, health: HEALTH_OK, devices: ""}
+            - {script: disabled, health: HEALTH_OK, devices: "{{ billet_wear_devices_worn }}"}
+          loop_control:
+            label: "{{ item.script }} {{ item.devices[:40] }}"
+
+        - name: Read what was mailed and the state the script kept
+          ansible.builtin.slurp:
+            src: "{{ billet_wear_root.path }}/{{ item }}"
+          register: billet_wear_read
+          loop: [at80.mail, at80.mail.body, at80/ceph.last]
+
+        - name: Check that the switched-off script mailed nothing
+          ansible.builtin.stat:
+            path: "{{ billet_wear_root.path }}/disabled.mail"
+          register: billet_wear_disabled
+
+        - name: Require one mail for the worn drive and none for the rest
+          ansible.builtin.assert:
+            that:
+              - (billet_wear_read.results[0].content | b64decode).splitlines() | length == 1
+              - "'HEALTH_OK: DEVICE_WEAR' in (billet_wear_read.results[0].content | b64decode)"
+              - "'S7KGNU0X940607E on ubuntu-01:nvme0n1 is 85% worn' in (billet_wear_read.results[1].content | b64decode)"
+              - "'S7KGNU0XB00762T' not in (billet_wear_read.results[1].content | b64decode)"
+              - (billet_wear_read.results[2].content | b64decode) == "# billet ceph health checks seen since the last HEALTH_OK\n"
+              - not billet_wear_disabled.stat.exists
+            fail_msg: >-
+              mails {{ billet_wear_read.results[0].content | b64decode }}, body
+              {{ billet_wear_read.results[1].content | b64decode }}, state
+              {{ billet_wear_read.results[2].content | b64decode }}, switched off mailed {{ billet_wear_disabled.stat.exists }}
+
+        - name: Run a worn drive beside a real Ceph warning, from a fresh state
+          ansible.builtin.command:
+            argv: [/bin/sh, "{{ billet_wear_root.path }}/at80.sh"]
+          environment:
+            HEALTH: |-
+              HEALTH_WARN 1 nearfull osd(s)
+              [WRN] OSD_NEARFULL: 1 nearfull osd(s)
+                  osd.1 is near full
+            DEVICES: "{{ billet_wear_devices_worn }}"
+            MAILLOG: "{{ billet_wear_root.path }}/both.mail"
+          changed_when: false
+
+        - name: Read the mail for both
+          ansible.builtin.slurp:
+            src: "{{ billet_wear_root.path }}/both.mail"
+          register: billet_wear_both
+
+        - name: Require one mail naming both checks
+          ansible.builtin.assert:
+            that:
+              - (billet_wear_both.content | b64decode).splitlines() | length == 1
+              - "'HEALTH_WARN: OSD_NEARFULL DEVICE_WEAR' in (billet_wear_both.content | b64decode)"
+            fail_msg: "mailed {{ billet_wear_both.content | b64decode }}"
+      always:
+        - name: Remove the wear alert's witness directory
+          ansible.builtin.file:
+            path: "{{ billet_wear_root.path }}"
+            state: absent
