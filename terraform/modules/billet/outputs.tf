@@ -155,7 +155,7 @@ output "cost_inputs" {
       control_plane_architecture  = var.control_plane_architecture
       # Two volumes, and they are not interchangeable: the root is disposable and
       # the ledger is retained, which is why recovery keeps the instance.
-      root_volume_gib   = 16
+      root_volume_gib   = var.control_plane_root_volume_gib
       ledger_volume_gib = var.control_plane_volume_gib
       ebs_volume_type   = "gp3"
     }

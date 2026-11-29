@@ -38,7 +38,7 @@ Every resource this child can own, mechanically complete — a resource absent h
 
 | Resource | Created when | Notes |
 |---|---|---|
-| `aws_instance.control_plane` | always | IMDSv2-only; ignores AMI drift; OS-only 16 GiB root |
+| `aws_instance.control_plane` | always | IMDSv2-only; ignores AMI drift; a `root_volume_gib` gp3 root (16 by default) that holds the OS, the packaged backups (seven daily archives) and the host-upgrade transaction's recovery directories, never the ledger. Growing it is an update in place, which `tfclass` still reports as `draining` because it classifies the controller as a whole |
 | `aws_cloudwatch_metric_alarm.control_plane_recover` | always | `StatusCheckFailed_System` → `ec2:recover` |
 | `aws_ebs_volume.ledger` + `aws_volume_attachment.ledger` | always | `prevent_destroy`; the SQLite ledger's home |
 | `aws_security_group.control_plane` + node-wire/SSH ingress + egress | always | Node wire from `node_ingress_cidrs` (VPC CIDR default) |
