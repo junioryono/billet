@@ -205,7 +205,7 @@ resource "aws_instance" "control_plane" {
   # not on this disposable root.
   root_block_device {
     volume_type           = "gp3"
-    volume_size           = 16
+    volume_size           = var.root_volume_gib
     encrypted             = true
     delete_on_termination = true
   }

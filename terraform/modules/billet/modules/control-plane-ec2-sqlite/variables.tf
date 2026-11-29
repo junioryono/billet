@@ -99,6 +99,17 @@ variable "volume_gib" {
   default     = 20
 }
 
+variable "root_volume_gib" {
+  description = "The instance's gp3 root volume size. The ledger is on its own volume, but the root holds the packaged backups (seven daily archives of the deployment) and the host-upgrade transaction's three newest recovery directories, about 7 GB of a 15 GiB root on the reference deployment on 2026-11-29. Growing it is an in-place change to a running controller; EC2 refuses to shrink one."
+  type        = number
+  default     = 16
+
+  validation {
+    condition     = var.root_volume_gib >= 8 && var.root_volume_gib <= 16384 && floor(var.root_volume_gib) == var.root_volume_gib
+    error_message = "root_volume_gib must be a whole number of GiB from 8 to 16384."
+  }
+}
+
 variable "listen_port" {
   description = "The node-wire port the control plane listens on."
   type        = number
