@@ -14,9 +14,11 @@ var deviceNumber = func(path string) (string, error) {
 		return "", err
 	}
 
+	// A BLOCK DEVICE, never a character one, whose numbers overlap a block device's
+	// (/dev/vcs and /dev/loop0 are both 7:0).
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || info.Mode()&os.ModeDevice == 0 {
-		return "", fmt.Errorf("%s is not a device", path)
+	if !ok || info.Mode()&os.ModeDevice == 0 || info.Mode()&os.ModeCharDevice != 0 {
+		return "", fmt.Errorf("%s is not a block device", path)
 	}
 
 	// The kernel's encoding of a dev_t (major in bits 8 to 19 and 32 to 43, minor in
