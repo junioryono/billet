@@ -111,8 +111,10 @@ func TestTheRealPool(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	// THE DATA DEVICE STARTS FULL OF OLD BYTES, as a drive a pool has used does, so a
+	// pool that did not zero new blocks would show them below.
 	meta := loop(t, dir, "meta", 64<<20, false)
-	data := loop(t, dir, "data", 1<<30, false)
+	data := loop(t, dir, "data", 256<<20, true)
 	origin := loop(t, dir, "origin", 64<<20, true)
 
 	name := fmt.Sprintf("billet-test-pool-%d", os.Getpid())
@@ -136,8 +138,14 @@ func TestTheRealPool(t *testing.T) {
 		t.Fatal("an active pool was formatted again")
 	}
 
+	// THE ACTIVE TABLE NAMES ITS DEVICES BY NUMBER, and activating again must find
+	// them to be this pool's.
+	if err := pool.Activate(t.Context()); err != nil {
+		t.Fatalf("Activate over the active pool: %v", err)
+	}
+
 	status, err := pool.Status(t.Context())
-	if err != nil || status.OutOfSpace || status.DataTotal != (1<<30)/(blockSectors*512) {
+	if err != nil || status.OutOfSpace || status.DataTotal != (256<<20)/(blockSectors*512) {
 		t.Fatalf("the new pool's status = %+v, %v", status, err)
 	}
 
@@ -180,6 +188,28 @@ func TestTheRealPool(t *testing.T) {
 
 	if got := readAt(t, "/dev/mapper/"+vols[0], 0, 1<<20); !bytes.Equal(got, written) {
 		t.Error("a write to a volume did not change it")
+	}
+
+	// A PARTIAL WRITE PAST THE ORIGIN'S END allocates a new block from the data device;
+	// the rest of that block must read zeros, never what the data device held.
+	g, err := os.OpenFile("/dev/mapper/"+vols[1], os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	block := int64(blockSectors * 512)
+	past := int64(80 << 20)
+
+	if _, err := g.WriteAt(bytes.Repeat([]byte{0x5A}, 4096), past); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := errors.Join(g.Sync(), g.Close()); err != nil {
+		t.Fatal(err)
+	}
+
+	if rest := readAt(t, "/dev/mapper/"+vols[1], past+4096, block-4096); !bytes.Equal(rest, make([]byte, block-4096)) {
+		t.Error("the rest of a block a partial write allocated reads old data, not zeros")
 	}
 
 	if got := readAt(t, "/dev/mapper/"+vols[1], 0, 1<<20); !bytes.Equal(got, want) {

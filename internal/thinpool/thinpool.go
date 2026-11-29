@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -89,7 +90,42 @@ func (p *Pool) Active(ctx context.Context) (bool, error) {
 		return false, fmt.Errorf("thinpool: %s exists and is not a thin pool", p.Name)
 	}
 
+	if err := p.isOurs(fields); err != nil {
+		return false, err
+	}
+
 	return true, nil
+}
+
+// isOurs refuses an active pool of the name that is not over this pool's devices
+// or not loaded as billet loads one: an active table names its devices by
+// major:minor, and a pool another tool or an older load made with
+// skip_block_zeroing, or queuing on a full pool, is not one volumes may be made in.
+//
+//	0 <sectors> thin-pool <metadata dev> <data dev> <block size> <low water> <n> <feature>...
+func (p *Pool) isOurs(fields []string) error {
+	if len(fields) < 8 {
+		return fmt.Errorf("thinpool: %s has a short thin-pool table", p.Name)
+	}
+
+	for i, device := range []string{p.Metadata, p.Data} {
+		want, err := deviceNumber(device)
+		if err != nil {
+			return fmt.Errorf("thinpool: read the device number of %s: %w", device, err)
+		}
+
+		if fields[3+i] != want {
+			return fmt.Errorf("thinpool: %s is active over %s, not over %s (%s)", p.Name, fields[3+i], device, want)
+		}
+	}
+
+	features := fields[8:]
+	if !slices.Contains(features, "error_if_no_space") || slices.Contains(features, "skip_block_zeroing") {
+		return fmt.Errorf("thinpool: %s is active with features %v; billet makes volumes only in a pool that "+
+			"zeroes new blocks and fails I/O when full", p.Name, features)
+	}
+
+	return nil
 }
 
 // Activate loads the pool's table over its devices if it is not already active.

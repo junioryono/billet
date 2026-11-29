@@ -25,6 +25,15 @@ type Volume struct {
 	Origin string `json:"origin"`
 }
 
+// maxThinID is the largest thin id dm-thin accepts: a device id is 24 bits.
+const maxThinID = 1<<24 - 1
+
+// registryFileState is the file as read, its members required.
+type registryFileState struct {
+	NextID  *uint32   `json:"next_id"`
+	Volumes *[]Volume `json:"volumes"`
+}
+
 // registryState is the file's contents.
 type registryState struct {
 	// NextID is the next thin id to hand out. Ids are never reused, so a volume a
@@ -60,14 +69,20 @@ func OpenRegistry(dir string) (*Registry, error) {
 		return nil, fmt.Errorf("thinpool: read the volume registry: %w", err)
 	}
 
-	if err := json.Unmarshal(data, &r.state); err != nil {
+	// BOTH MEMBERS REQUIRED: `{}` or `null` over a registry with volumes in it would
+	// otherwise read as an empty one, reclaim nothing and hand ids out again.
+	var file registryFileState
+	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("thinpool: the volume registry %s is not readable: %w",
 			filepath.Join(dir, registryFile), err)
 	}
 
-	if r.state.NextID == 0 {
-		return nil, errors.New("thinpool: the volume registry names no next thin id")
+	if file.NextID == nil || file.Volumes == nil || *file.NextID == 0 || *file.NextID > maxThinID+1 {
+		return nil, fmt.Errorf("thinpool: the volume registry %s names no usable next thin id or volume list",
+			filepath.Join(dir, registryFile))
 	}
+
+	r.state = registryState{NextID: *file.NextID, Volumes: *file.Volumes}
 
 	for _, v := range r.state.Volumes {
 		if v.ID >= r.state.NextID {
@@ -92,12 +107,19 @@ func (r *Registry) Reserve(name, origin string) (Volume, error) {
 				return Volume{}, fmt.Errorf("thinpool: %s is recorded over %s, not %s", name, v.Origin, origin)
 			}
 
+			// THE DIRECTORY FLUSHED AGAIN before a retry may make the volume: a process
+			// that died between the registry's rename and its directory's flush left a
+			// record a power loss could still take.
+			if err := (durablefile.Installer{}).SyncDirectory(r.dir); err != nil {
+				return Volume{}, fmt.Errorf("thinpool: flush the volume registry's directory: %w", err)
+			}
+
 			return v, nil
 		}
 	}
 
-	if r.state.NextID == ^uint32(0) {
-		return Volume{}, errors.New("thinpool: the pool has handed out every thin id")
+	if r.state.NextID > maxThinID {
+		return Volume{}, errors.New("thinpool: the pool has handed out every thin id dm-thin accepts")
 	}
 
 	next := r.state

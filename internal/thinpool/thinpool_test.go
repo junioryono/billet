@@ -77,6 +77,24 @@ func withHeader(t *testing.T, header []byte) {
 	t.Cleanup(func() { readHeader = read })
 }
 
+// withDeviceNumbers stands in the pool devices' major:minor numbers.
+func withDeviceNumbers(t *testing.T) {
+	t.Helper()
+
+	number := deviceNumber
+	deviceNumber = func(path string) (string, error) {
+		switch path {
+		case "/dev/disk/by-partlabel/billet-thin-meta":
+			return "259:5", nil
+		case "/dev/disk/by-partlabel/billet-thin-data":
+			return "259:6", nil
+		}
+
+		return "", errors.New("no such device")
+	}
+	t.Cleanup(func() { deviceNumber = number })
+}
+
 func poolHeader() []byte {
 	h := make([]byte, metadataHeaderBytes)
 	binary.LittleEndian.PutUint64(h[thinSuperblockOffset:], thinSuperblockMagic)
@@ -145,10 +163,11 @@ func TestActivateLoadsAnExistingPoolAndRefusesABlankDevice(t *testing.T) {
 		}
 	})
 
-	t.Run("already active", func(t *testing.T) {
+	t.Run("already active over its own devices", func(t *testing.T) {
 		h := newFakeHost()
-		h.devices["billet-roots"] = "0 1 thin-pool a b 128 32768 1 error_if_no_space"
+		h.devices["billet-roots"] = "0 1 thin-pool 259:5 259:6 128 32768 1 error_if_no_space"
 		withHeader(t, poolHeader())
+		withDeviceNumbers(t)
 
 		if err := testPool(t, h).Activate(t.Context()); err != nil {
 			t.Fatalf("Activate: %v", err)
@@ -158,6 +177,25 @@ func TestActivateLoadsAnExistingPoolAndRefusesABlankDevice(t *testing.T) {
 			t.Errorf("an active pool was loaded again:\n%s", h.commands())
 		}
 	})
+
+	// AN ACTIVE POOL OF THE NAME IS USED ONLY IF IT IS THIS ONE, LOADED AS BILLET LOADS IT.
+	for name, table := range map[string]string{
+		"over other devices":     "0 1 thin-pool 8:1 8:2 128 32768 1 error_if_no_space",
+		"with its data swapped":  "0 1 thin-pool 259:6 259:5 128 32768 1 error_if_no_space",
+		"not zeroing new blocks": "0 1 thin-pool 259:5 259:6 128 32768 2 skip_block_zeroing error_if_no_space",
+		"queuing when full":      "0 1 thin-pool 259:5 259:6 128 32768 0",
+	} {
+		t.Run("active "+name, func(t *testing.T) {
+			h := newFakeHost()
+			h.devices["billet-roots"] = table
+			withHeader(t, poolHeader())
+			withDeviceNumbers(t)
+
+			if err := testPool(t, h).Activate(t.Context()); err == nil {
+				t.Fatalf("an active pool %s was accepted", name)
+			}
+		})
+	}
 
 	t.Run("a device of the name that is no pool", func(t *testing.T) {
 		h := newFakeHost()
@@ -349,9 +387,13 @@ func TestAnUnreadableRegistryIsRefused(t *testing.T) {
 	t.Parallel()
 
 	for name, contents := range map[string]string{
-		"not JSON":           "{",
-		"no next id":         `{"next_id":0,"volumes":[]}`,
-		"an id past next id": `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"/dev/rbd1"}]}`,
+		"not JSON":               "{",
+		"an empty object":        "{}",
+		"null":                   "null",
+		"no volume list":         `{"next_id":3}`,
+		"a zero next id":         `{"next_id":0,"volumes":[]}`,
+		"a next id past 24 bits": `{"next_id":16777217,"volumes":[]}`,
+		"an id past next id":     `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"/dev/rbd1"}]}`,
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(contents), 0o600); err != nil {
@@ -361,5 +403,29 @@ func TestAnUnreadableRegistryIsRefused(t *testing.T) {
 		if _, err := OpenRegistry(dir); err == nil {
 			t.Errorf("%s: a registry billet cannot trust was opened", name)
 		}
+	}
+}
+
+// A THIN ID IS 24 BITS, AND THE REGISTRY STOPS AT THE LAST ONE dm-thin ACCEPTS.
+func TestTheRegistryStopsAtTheLastThinID(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(`{"next_id":16777215,"volumes":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	last, err := r.Reserve("billet-root-last", "/dev/rbd1")
+	if err != nil || last.ID != maxThinID {
+		t.Fatalf("the last id was %+v, %v; want %d", last, err, maxThinID)
+	}
+
+	if v, err := r.Reserve("billet-root-past", "/dev/rbd1"); err == nil {
+		t.Errorf("an id past 24 bits was handed out: %+v", v)
 	}
 }
