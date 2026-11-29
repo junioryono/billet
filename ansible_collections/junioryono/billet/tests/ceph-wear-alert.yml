@@ -1,0 +1,160 @@
+---
+# THE CEPH HEALTH ALERT MAILS A WORN OSD DRIVE ONCE, APART FROM CEPH'S HEALTH
+# (junioryono/billet#949). Ceph reports an NVMe drive's wear in `ceph device ls`
+# and raises nothing for it, so the role's health script keeps the drives past the
+# threshold in a state of its own and mails each when it first passes. This runs
+# the rendered script, with only `ceph`, `mail` and `hostname` stubbed and its
+# state directory moved, through a driver that checks the mails and both states
+# after every step.
+- name: The Ceph health alert mails a worn OSD drive once
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    billet_alert_from: from@example.com
+    billet_alert_email: to@example.com
+    billet_ceph_image_pool: billet-images
+    billet_ceph_pool_size: 2
+    billet_ceph_cache_pool: billet-cache
+    billet_ceph_cache_pool_size: 1
+    # HEALTH and DEVICES name files holding what `ceph health detail` and `ceph
+    # device ls` print; a missing DEVICES file is a list that cannot be read. Each
+    # mail's subject is one line in MAILLOG and its body is appended beside it.
+    billet_wear_stubs: |
+      ceph() {
+          case " $* " in
+          *" health "*) cat "${HEALTH}" ;;
+          *" device "*) cat "${DEVICES}" 2>/dev/null ;;
+          *) return 1 ;;
+          esac
+      }
+      mail() {
+          while [ $# -gt 0 ]; do if [ "$1" = -s ]; then printf '%s\n' "$2" >>"${MAILLOG}"; fi; shift; done
+          cat >>"${MAILLOG}.body"
+      }
+      hostname() { printf 'node-1\n'; }
+    billet_wear_driver: |
+      #!/bin/sh
+      # Runs the rendered scripts through the hours a host meets, checking the
+      # mails and both states after each. Exits non-zero naming the first step
+      # whose outcome is wrong.
+      set -eu
+      root=$1
+      cd "${root}"
+      HEALTH=${root}/health; DEVICES=${root}/devices; MAILLOG=${root}/mail
+      export HEALTH DEVICES MAILLOG
+      ok='HEALTH_OK'
+      down='HEALTH_WARN 1 osds down
+      [WRN] OSD_DOWN: 1 osds down
+          osd.1 is down'
+      worn='[{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E","location":[{"host":"ubuntu-01","dev":"nvme0n1","path":""}],"daemons":["osd.0"],"wear_level":0.85},{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0XB00762T","location":[{"host":"ubuntu-01","dev":"nvme3n1","path":""}],"daemons":["osd.1"],"wear_level":0.45}]'
+      both='[{"devid":"FIRST","location":1,"wear_level":0.9},{"devid":"SECOND","location":[{"host":"h","dev":"nvme9n1"}],"wear_level":0.81}]'
+      fresh='[{"devid":"Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E","location":[{"host":"ubuntu-01","dev":"nvme0n1","path":""}],"wear_level":0.42}]'
+      nan='[{"devid":"ODD","location":[{"host":"h","dev":"d"}],"wear_level":NaN}]'
+      pair='[{"devid":"PAIR_A","location":[{"host":"h","dev":"a"}],"wear_level":0.9},{"devid":"PAIR_B","location":[{"host":"h","dev":"b"}],"wear_level":0.9}]'
+      half='[{"devid":"PAIR_B","location":[{"host":"h","dev":"b"}],"wear_level":0.9}]'
+      forged='[{"devid":"REAL","location":[{"host":"h\nFORGED\t","dev":"d"}],"wear_level":0.9}]'
+      later='[{"devid":"REAL","location":[{"host":"h","dev":"d"}],"wear_level":0.9},{"devid":"FORGED","location":[{"host":"h","dev":"e"}],"wear_level":0.9}]'
+      huge='[{"devid":"HUGE","location":[{"host":"h","dev":"d"}],"wear_level":1'"$(printf '0%.0s' $(seq 1 400))"'},{"devid":"SANE","location":[{"host":"h","dev":"e"}],"wear_level":0.95}]'
+      wears() { grep -c 'Ceph drive wear' "${MAILLOG}" 2>/dev/null || true; }
+      healths() { grep -c 'Ceph health' "${MAILLOG}" 2>/dev/null || true; }
+      worn_state() { sed 1d "${root}/at80/wear.last" 2>/dev/null | tr '\n' ' '; }
+      health_state() { sed 1d "${root}/at80/ceph.last" 2>/dev/null | tr '\n' ' '; }
+      step() {
+          name=$1 script=$2 health=$3 devices=$4 want_wears=$5 want_healths=$6 want_state=$7
+          printf '%s\n' "${health}" >"${HEALTH}"
+          if [ "${devices}" = unreadable ]; then rm -f "${DEVICES}"; else printf '%s\n' "${devices}" >"${DEVICES}"; fi
+          sh "${root}/${script}.sh"
+          got="wears=$(wears) healths=$(healths) state=[$(worn_state)]"
+          want="wears=${want_wears} healths=${want_healths} state=[${want_state}]"
+          if [ "${got}" != "${want}" ]; then
+              printf 'step "%s": got %s, want %s\n' "${name}" "${got}" "${want}" >&2
+              exit 1
+          fi
+          printf 'step "%s": %s\n' "${name}" "${got}"
+      }
+      : >"${MAILLOG}"
+      step "a worn drive is mailed" at80 "${ok}" "${worn}" 1 0 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "and not again an hour later" at80 "${ok}" "${worn}" 1 0 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "an unreadable list keeps the state" at80 "${ok}" unreadable 1 0 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "so the same wear is not mailed again" at80 "${ok}" "${worn}" 1 0 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "a list naming none past it clears the state" at80 "${ok}" "${fresh}" 1 0 ''
+      step "a drive worn again is mailed again" at80 "${ok}" "${worn}" 2 0 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "an outage beside a worn drive is mailed as health" at80 "${down}" "${worn}" 2 1 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "recovery beside a worn drive clears health" at80 "${ok}" "${worn}" 2 1 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "and the next outage is mailed again" at80 "${down}" "${worn}" 2 2 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      if [ "$(health_state)" != "OSD_DOWN " ]; then echo "the outage is not in the health state: [$(health_state)]" >&2; exit 1; fi
+      step "an ongoing outage is not mailed again" at80 "${down}" "${worn}" 2 2 'Samsung_SSD_990_PRO_4TB_S7KGNU0X940607E '
+      step "a NaN wear names no drive" at80 "${ok}" "${nan}" 2 2 ''
+      step "an unreadable location still names its drive" at80 "${ok}" "${both}" 3 2 'FIRST SECOND '
+      step "a list naming none clears it for the pair" at80 "${ok}" "${fresh}" 3 2 ''
+      step "two drives worn are mailed together" at80 "${ok}" "${pair}" 4 2 'PAIR_A PAIR_B '
+      step "one dropping out of a reading stays mailed" at80 "${ok}" "${half}" 4 2 'PAIR_A PAIR_B '
+      step "so its return is not mailed again" at80 "${ok}" "${pair}" 4 2 'PAIR_A PAIR_B '
+      step "a list naming none clears them" at80 "${ok}" "${fresh}" 4 2 ''
+      step "a location cannot forge a recorded drive" at80 "${ok}" "${forged}" 5 2 'REAL '
+      step "so the drive it named is mailed when it wears" at80 "${ok}" "${later}" 6 2 'FORGED REAL '
+      step "a list naming none clears the forged case" at80 "${ok}" "${fresh}" 6 2 ''
+      step "an oversized reading does not silence the rest" at80 "${ok}" "${huge}" 7 2 'SANE '
+      grep -q 'FIRST on an unreadable location is 90% worn' "${MAILLOG}.body"
+      grep -q 'SECOND on h:nvme9n1 is 81% worn' "${MAILLOG}.body"
+      grep -q 'S7KGNU0X940607E on ubuntu-01:nvme0n1 is 85% worn' "${MAILLOG}.body"
+      if grep -q 'S7KGNU0XB00762T' "${MAILLOG}.body"; then echo 'a drive below the threshold was named' >&2; exit 1; fi
+      : >"${MAILLOG}"
+      printf '%s\n' "${ok}" >"${HEALTH}"; printf '%s\n' "${worn}" >"${DEVICES}"
+      sh "${root}/disabled.sh"
+      if [ -s "${MAILLOG}" ] || [ -e "${root}/disabled/wear.last" ]; then echo 'the switched-off alert mailed or kept a state' >&2; exit 1; fi
+      echo 'all steps passed'
+  tasks:
+    - name: Allocate the wear alert's witness directory
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: billet-wear-alert-
+      register: billet_wear_root
+
+    - name: Exercise the wear alert
+      block:
+        - name: Render the health script at the default threshold and switched off
+          ansible.builtin.copy:
+            content: "{{ billet_wear_stubs ~ (lookup('ansible.builtin.template', playbook_dir + '/../roles/host/templates/ceph-health.sh.j2')
+              | replace('state_dir=/var/lib/billet/health', 'state_dir=' ~ ((billet_wear_root.path ~ '/' ~ item.name) | quote))) }}"
+            dest: "{{ billet_wear_root.path }}/{{ item.name }}.sh"
+            mode: '0700'
+          vars:
+            billet_ceph_wear_alert_percent: "{{ item.percent }}"
+          loop:
+            - {name: at80, percent: 80}
+            - {name: disabled, percent: 0}
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Read each rendered script's threshold
+          ansible.builtin.command:
+            argv: [grep, -x, "wear_alert={{ item.percent }}", "{{ billet_wear_root.path }}/{{ item.name }}.sh"]
+          changed_when: false
+          loop:
+            - {name: at80, percent: 80}
+            - {name: disabled, percent: 0}
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Write the driver
+          ansible.builtin.copy:
+            content: "{{ billet_wear_driver }}"
+            dest: "{{ billet_wear_root.path }}/driver.sh"
+            mode: '0700'
+
+        - name: Run the scripts through the hours a host meets
+          ansible.builtin.command:
+            argv: [/bin/sh, "{{ billet_wear_root.path }}/driver.sh", "{{ billet_wear_root.path }}"]
+          changed_when: false
+          register: billet_wear_run
+
+        - name: Show the steps
+          ansible.builtin.debug:
+            var: billet_wear_run.stdout_lines
+      always:
+        - name: Remove the wear alert's witness directory
+          ansible.builtin.file:
+            path: "{{ billet_wear_root.path }}"
+            state: absent

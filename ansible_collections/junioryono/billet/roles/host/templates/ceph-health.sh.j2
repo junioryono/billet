@@ -134,3 +134,91 @@ fi
 
 mv -fT -- "${state_tmp}" "${state_file}"
 trap - EXIT HUP INT TERM
+
+# A WORN DRIVE IS MAILED ONCE, APART FROM CEPH'S HEALTH. `ceph device ls` reports
+# each OSD drive's wear (an NVMe drive's percentage used), but Ceph warns only from
+# a predicted life expectancy, which its local predictor gives no NVMe drive: on
+# the reference node on 2026-11-28 both OSD drives read 42% and 45% worn at about
+# 8 TB written a day each, with no life expectancy and no warning
+# (junioryono/billet#949). The drives past the threshold are kept in a state of
+# their own, so a worn drive never holds a health check as seen through the
+# recovery that should clear it. A drive is mailed when it first passes the
+# threshold; the state clears only on a list that names none past it; and a list
+# that cannot be read is no evidence either way and leaves the state as it was.
+wear_alert={{ billet_ceph_wear_alert_percent | int }}
+wear_file=${state_dir}/wear.last
+wear_marker='# billet OSD drives mailed as worn since none was'
+if [ "${status}" != ERROR ] && [ "${wear_alert}" -gt 0 ] &&
+    devices=$(ceph --connect-timeout 60 device ls --format json 2>/dev/null) &&
+    worn=$(printf '%s' "${devices}" | python3 -c '
+import json
+import math
+import re
+import sys
+
+# One line per drive past the limit: its identifier, a tab, and what to say,
+# neither able to hold a tab or a line break. Exit 3 for a list that cannot be
+# read; a device that cannot be read is skipped alone, and one whose location
+# cannot be read is still named.
+limit = float(sys.argv[1]) / 100
+try:
+    devices = json.loads(sys.stdin.read())
+except ValueError:
+    sys.exit(3)
+if not isinstance(devices, list):
+    sys.exit(3)
+for device in devices:
+    if not isinstance(device, dict):
+        continue
+    wear = device.get("wear_level")
+    if isinstance(wear, bool) or not isinstance(wear, (int, float)):
+        continue
+    try:
+        wear = float(wear)
+    except OverflowError:
+        continue
+    if not math.isfinite(wear) or wear < limit:
+        continue
+    devid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(device.get("devid") or "unnamed"))
+    try:
+        where = ",".join("%s:%s" % (l["host"], l["dev"]) for l in device["location"])
+    except (KeyError, TypeError):
+        where = "an unreadable location"
+    where = re.sub(r"[\x00-\x1f\x7f]", " ", where)
+    print("%s\t%s on %s is %.0f%% worn" % (devid, devid, where, wear * 100))
+' "${wear_alert}"); then
+    # THE IDENTIFIERS ARE SPLIT AS WORDS BELOW, so nothing in them may glob, and a
+    # state line that is not one is not read back.
+    set -f
+    wear_seen=""
+    if test -f "${wear_file}" && ! test -L "${wear_file}"; then
+        wear_seen=$(sed -n '2,$ { /^[A-Za-z0-9_.-]\{1,\}$/p; }' "${wear_file}")
+    fi
+    wear_now=$(printf '%s\n' "${worn}" | cut -f1 | sed '/^$/d')
+    # IDENTIFIERS ARE [A-Za-z0-9_.-] ALONE, so membership is a word test with no
+    # command whose failure could read as "not seen".
+    wear_new=""
+    for id in ${wear_now}; do
+        case " $(printf '%s ' ${wear_seen}) " in
+        *" ${id} "*) ;;
+        *) wear_new="${wear_new} ${id}" ;;
+        esac
+    done
+
+    wear_tmp=$(mktemp "${state_dir}/.wear.last.XXXXXXXX")
+    trap 'rm -f "${wear_tmp}"' EXIT HUP INT TERM
+    # EVERY DRIVE ALREADY MAILED STAYS until a list names none past the threshold,
+    # so one that drops out of a reading and comes back is not mailed again.
+    printf '%s\n' "${wear_marker}" >"${wear_tmp}"
+    if [ -n "${wear_now}" ]; then
+        printf '%s\n' ${wear_seen} ${wear_now} | sort -u >>"${wear_tmp}"
+    fi
+
+    if [ -n "${wear_new}" ]; then
+        printf 'OSD drives at or past %s%% of their rated endurance:\n%s\n' "${wear_alert}" "$(printf '%s\n' "${worn}" | cut -f2-)" |
+            mail -r {{ billet_alert_from | quote }} -s "billet Ceph drive wear on $(hostname):${wear_new}" {{ billet_alert_email | quote }}
+    fi
+
+    mv -fT -- "${wear_tmp}" "${wear_file}"
+    trap - EXIT HUP INT TERM
+fi

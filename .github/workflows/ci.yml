@@ -1052,6 +1052,10 @@ jobs:
         if: matrix.group == 'shape'
         run: scripts/gates/scenario.sh alert-lifecycle
 
+      - name: Exercise the Ceph health alert's drive wear check
+        if: matrix.group == 'shape'
+        run: scripts/gates/scenario.sh ceph-wear-alert
+
       - name: Exercise development-host check mode
         if: matrix.group == 'shape'
         run: scripts/gates/scenario.sh development-check-mode
