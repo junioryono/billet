@@ -13,6 +13,8 @@ Measured on the reference node on 2026-11-29 (#949, #710):
 
 A `dm-thin` volume on local storage, with the read-only golden as its external origin, keeps those writes on the node: unchanged blocks are read from the golden, and changed ones are written locally and vanish with the volume. The kernel documents the use (VM hosts running guests on thin volumes over a base image on another device). On 2026-11-04 a test on loop devices on the reference node proved the semantics (two volumes over one origin, a write changing only its own volume, a delete returning its blocks) and measured 73 ms to create a volume and 37 ms to delete one, against 0.7 s p50 and 4.3 s p90 for today's `rbd clone`.
 
+Prior art: Blacksmith reported the same pressure from a Ceph clone per job and moved its persistent disks to a per-VM proxy over local NVMe that destages to Ceph ([KVM Forum 2026](https://pretalx.com/kvm-forum-2026/talk/LVJBQ7/), recorded in [upstream references](../upstream-references.md)); a root disk persists nothing, so it needs no destage, and the kernel's thin target is enough.
+
 ADR-003 declined to run two snapshot implementations side by side for the same job. This reopens that rule for root disks alone, on the ground that they use nothing Ceph provides: not replication, not cross-node reads, not publication.
 
 ## Decision
