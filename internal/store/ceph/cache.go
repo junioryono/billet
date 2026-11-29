@@ -509,17 +509,9 @@ func (c *Client) acquireWriterAt(
 			}
 		}
 
-		value, ok, err := c.metaGet(ctx, c.cacheIndex(), fenceKey(key))
+		fence, err := c.issuedFence(ctx, key)
 		if err != nil {
 			return err
-		}
-
-		var fence uint64
-		if ok {
-			fence, err = strconv.ParseUint(value, 10, 64)
-			if err != nil {
-				return fmt.Errorf("ceph: cache %q has an invalid fencing token", key)
-			}
 		}
 
 		if fence == math.MaxUint64 {
@@ -1879,7 +1871,15 @@ func (c *Client) Evict(ctx context.Context, olderThan time.Duration) error {
 	sweep := c.sweepGenerationMaps(ctx, c.cfg.CachePool)
 	_, evicted := c.evictInRounds(ctx, olderThan, evictionLockBudget, evictExpired)
 
-	return errors.Join(sweep, evicted, c.evictVolumes(ctx, olderThan))
+	// AFTER THE ROUNDS, which remove the pointers and generation records that
+	// otherwise keep a key's fence record, and under a budget of its own; never
+	// after a release that may have left the lock held, which every writer waits on.
+	var fences error
+	if !errors.Is(evicted, errCacheLockMayBeHeld) {
+		_, fences = c.CollectFences(ctx)
+	}
+
+	return errors.Join(sweep, evicted, fences, c.evictVolumes(ctx, olderThan))
 }
 
 // EvictSuperseded removes the superseded generations alone, under the same rounds
@@ -2057,8 +2057,8 @@ func (c *Client) evictInRounds(
 		// A LOCK WHOSE RELEASE FAILED MAY STILL BE HELD, and every writer waits on it,
 		// so no further round runs; the lock's stale age recovers it.
 		if release != nil {
-			stopped = errors.Join(r.stop, fmt.Errorf("ceph: eviction stopped, the cache lock may "+
-				"still be held: %w", release))
+			stopped = errors.Join(r.stop, fmt.Errorf("ceph: eviction stopped, %w: %w",
+				errCacheLockMayBeHeld, release))
 
 			break
 		}
@@ -2074,6 +2074,10 @@ func (c *Client) evictInRounds(
 
 	return removed, errors.Join(stopped, failures.err())
 }
+
+// errCacheLockMayBeHeld means a release of the cache lock failed, so the lock may
+// still be held and nothing more of the pass takes it.
+var errCacheLockMayBeHeld = errors.New("the cache lock may still be held")
 
 // evictionRound is what one round of eviction did under the cache lock.
 type evictionRound struct {

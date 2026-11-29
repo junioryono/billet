@@ -17,6 +17,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 
 - **Storage is a property of the site, not of the compute backend.**
 - **A cache writer lease is not a capacity lease.**
+- **On Ceph, a key's fence record is collected once nothing else names the key, and a counter keeps its fences monotonic (#944).**
 - **A writer lease that will not publish is released, and a release is exact.**
 - **Ceph is driven through the `rbd` command, and every naming rule is pinned to what rbd does.**
 - **Clone v2 is a requirement, and two settings decide it.**

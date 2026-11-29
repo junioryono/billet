@@ -23,6 +23,9 @@ type cacheFake struct {
 	trash     map[string]string
 	// trashFailures makes `trash rm` of a handle answer its error.
 	trashFailures map[string]error
+	// onMetaRemove, when set, is asked before every `image-meta remove` of the
+	// cache index, and an error it returns is the removal's.
+	onMetaRemove func(key string) error
 	// trashTakenFirst are handles another purge deletes just before this one's
 	// `trash rm` of it, which then answers ENOENT by its exit status alone, as the
 	// runner reports rbd's last line, its progress line (#951).
@@ -436,6 +439,11 @@ func (f *cacheFake) imageMeta(args []string, asJSON bool) ([]byte, error) {
 
 		return []byte(value + "\n"), nil
 	case "remove":
+		if f.onMetaRemove != nil && strings.HasSuffix(image, cacheIndexName) {
+			if err := f.onMetaRemove(args[2]); err != nil {
+				return nil, err
+			}
+		}
 		f.removeLocked[args[2]] = f.lockCookie != ""
 		delete(f.metadata[image], args[2])
 
