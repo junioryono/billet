@@ -1,0 +1,365 @@
+package thinpool
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// fakeHost answers dmsetup and blockdev as a host with the given devices would.
+type fakeHost struct {
+	calls   [][]string
+	devices map[string]string // dm name -> table
+	fail    map[string]error  // first argument after the command -> error
+	size    string
+}
+
+func newFakeHost() *fakeHost {
+	return &fakeHost{devices: map[string]string{}, fail: map[string]error{}, size: "209715200\n"}
+}
+
+func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, error) {
+	h.calls = append(h.calls, append([]string{bin}, args...))
+
+	if err := h.fail[bin+" "+args[0]]; err != nil {
+		return nil, err
+	}
+
+	switch {
+	case bin == "blockdev":
+		return []byte(h.size), nil
+	case bin == "dmsetup" && args[0] == "table":
+		table, ok := h.devices[args[1]]
+		if !ok {
+			return nil, errors.New("device-mapper: table ioctl on " + args[1] + " failed: No such device or address")
+		}
+
+		return []byte(table + "\n"), nil
+	case bin == "dmsetup" && args[0] == "create":
+		h.devices[args[1]] = args[3]
+
+		return nil, nil
+	case bin == "dmsetup" && args[0] == "remove":
+		name := args[len(args)-1]
+		if _, ok := h.devices[name]; !ok {
+			return nil, errors.New("device-mapper: remove ioctl on " + name + " failed: No such device or address")
+		}
+
+		delete(h.devices, name)
+
+		return nil, nil
+	case bin == "dmsetup" && args[0] == "message":
+		return nil, nil
+	}
+
+	return nil, errors.New("unexpected command")
+}
+
+func (h *fakeHost) commands() string {
+	var lines []string
+	for _, c := range h.calls {
+		lines = append(lines, strings.Join(c, " "))
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// withHeader stands in a metadata device whose first block is header.
+func withHeader(t *testing.T, header []byte) {
+	t.Helper()
+
+	read := readHeader
+	readHeader = func(string) ([]byte, error) { return header, nil }
+	t.Cleanup(func() { readHeader = read })
+}
+
+func poolHeader() []byte {
+	h := make([]byte, metadataHeaderBytes)
+	binary.LittleEndian.PutUint64(h[thinSuperblockOffset:], thinSuperblockMagic)
+
+	return h
+}
+
+func testPool(t *testing.T, h *fakeHost) *Pool {
+	t.Helper()
+
+	p, err := New("billet-roots", "/dev/disk/by-partlabel/billet-thin-meta", "/dev/disk/by-partlabel/billet-thin-data", h.run)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return p
+}
+
+func TestNewRefusesWhatItCannotUseSafely(t *testing.T) {
+	t.Parallel()
+
+	run := newFakeHost().run
+	for name, args := range map[string][3]string{
+		"a name that needs quoting": {"billet roots", "/dev/a", "/dev/b"},
+		"a device outside /dev":     {"billet-roots", "/tmp/a", "/dev/b"},
+		"one device for both":       {"billet-roots", "/dev/a", "/dev/a"},
+	} {
+		if _, err := New(args[0], args[1], args[2], run); err == nil {
+			t.Errorf("%s was accepted", name)
+		}
+	}
+}
+
+// A START ACTIVATES A POOL THAT IS THERE, AND NEVER MAKES ONE.
+func TestActivateLoadsAnExistingPoolAndRefusesABlankDevice(t *testing.T) {
+	t.Run("an existing pool's metadata", func(t *testing.T) {
+		h := newFakeHost()
+		withHeader(t, poolHeader())
+
+		if err := testPool(t, h).Activate(t.Context()); err != nil {
+			t.Fatalf("Activate: %v", err)
+		}
+
+		table := h.devices["billet-roots"]
+		want := "0 209715200 thin-pool /dev/disk/by-partlabel/billet-thin-meta /dev/disk/by-partlabel/billet-thin-data 128 32768 1 error_if_no_space"
+		if table != want {
+			t.Errorf("loaded %q, want %q", table, want)
+		}
+
+		if strings.Contains(table, "skip_block_zeroing") {
+			t.Error("the pool skips zeroing new blocks, which shows a guest an earlier job's data")
+		}
+	})
+
+	t.Run("a blank metadata device", func(t *testing.T) {
+		h := newFakeHost()
+		withHeader(t, make([]byte, metadataHeaderBytes))
+
+		err := testPool(t, h).Activate(t.Context())
+		if err == nil || !strings.Contains(err.Error(), "never initialises") {
+			t.Fatalf("Activate over a blank device = %v, want a refusal", err)
+		}
+
+		if strings.Contains(h.commands(), "dmsetup create") {
+			t.Errorf("a start loaded a pool over a blank device, which formats it:\n%s", h.commands())
+		}
+	})
+
+	t.Run("already active", func(t *testing.T) {
+		h := newFakeHost()
+		h.devices["billet-roots"] = "0 1 thin-pool a b 128 32768 1 error_if_no_space"
+		withHeader(t, poolHeader())
+
+		if err := testPool(t, h).Activate(t.Context()); err != nil {
+			t.Fatalf("Activate: %v", err)
+		}
+
+		if strings.Contains(h.commands(), "dmsetup create") {
+			t.Errorf("an active pool was loaded again:\n%s", h.commands())
+		}
+	})
+
+	t.Run("a device of the name that is no pool", func(t *testing.T) {
+		h := newFakeHost()
+		h.devices["billet-roots"] = "0 1 linear /dev/sda 0"
+
+		if err := testPool(t, h).Activate(t.Context()); err == nil {
+			t.Fatal("a device of the pool's name that is no thin pool was accepted")
+		}
+	})
+}
+
+// A FORMAT ERASES ONLY A DEVICE WITH NO POOL ON IT.
+func TestFormatRefusesADeviceThatHoldsAPool(t *testing.T) {
+	h := newFakeHost()
+	withHeader(t, poolHeader())
+
+	zero := zeroHeader
+	zeroed := false
+	zeroHeader = func(string) error { zeroed = true; return nil }
+	t.Cleanup(func() { zeroHeader = zero })
+
+	if err := testPool(t, h).Format(t.Context()); err == nil {
+		t.Fatal("a metadata device holding a pool was formatted")
+	}
+
+	if zeroed {
+		t.Error("the refusal came after the header was zeroed")
+	}
+
+	withHeader(t, make([]byte, metadataHeaderBytes))
+
+	if err := testPool(t, h).Format(t.Context()); err != nil {
+		t.Fatalf("Format of a blank device: %v", err)
+	}
+
+	if !zeroed || h.devices["billet-roots"] == "" {
+		t.Error("a blank device was not zeroed and loaded")
+	}
+}
+
+func TestAVolumeIsMadeOverItsOriginAndAFailedDeviceGivesItsIDBack(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	p := testPool(t, h)
+
+	if err := p.CreateVolume(t.Context(), 7, "billet-root-abc", "/dev/rbd3", 41943040); err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+
+	if got := h.devices["billet-root-abc"]; got != "0 41943040 thin /dev/mapper/billet-roots 7 /dev/rbd3" {
+		t.Errorf("volume table %q", got)
+	}
+
+	h.fail["dmsetup create"] = errors.New("device-mapper: reload ioctl failed: Invalid argument")
+	before := len(h.calls)
+
+	if err := p.CreateVolume(t.Context(), 8, "billet-root-def", "/dev/rbd3", 41943040); err == nil {
+		t.Fatal("a volume whose device could not be made was reported made")
+	}
+
+	if !strings.Contains(strings.Join(h.calls[len(h.calls)-1], " "), "delete 8") || len(h.calls) != before+3 {
+		t.Errorf("the thin id of a volume never made was not deleted:\n%s", h.commands())
+	}
+}
+
+func TestRemovingAVolumeIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	p := testPool(t, h)
+	h.devices["billet-root-abc"] = "0 1 thin /dev/mapper/billet-roots 7 /dev/rbd3"
+
+	for range 2 {
+		if err := p.RemoveVolume(t.Context(), 7, "billet-root-abc"); err != nil {
+			t.Fatalf("RemoveVolume: %v", err)
+		}
+	}
+
+	h.fail["dmsetup message"] = errors.New("device-mapper: message ioctl failed: No data available")
+	if err := p.RemoveVolume(t.Context(), 7, "billet-root-abc"); err != nil {
+		t.Errorf("an id the pool no longer has was not done: %v", err)
+	}
+
+	h.fail["dmsetup message"] = errors.New("device-mapper: message ioctl failed: Input/output error")
+	if err := p.RemoveVolume(t.Context(), 7, "billet-root-abc"); err == nil {
+		t.Error("a deletion the pool refused for another reason was reported done")
+	}
+
+	if err := p.RemoveVolume(t.Context(), 7, "billet-roots"); err == nil {
+		t.Error("removing the pool's own device as a volume was accepted")
+	}
+}
+
+func TestParseStatus(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		line      string
+		want      Status
+		malformed bool
+	}{
+		"healthy": {line: "0 209715200 thin-pool 3 120/65536 4000/1638400 - rw no_discard_passdown error_if_no_space - 1024",
+			want: Status{MetadataUsed: 120, MetadataTotal: 65536, DataUsed: 4000, DataTotal: 1638400}},
+		"out of data space": {line: "0 1 thin-pool 3 120/65536 1638400/1638400 - out_of_data_space discard_passdown error_if_no_space - 1024",
+			want: Status{MetadataUsed: 120, MetadataTotal: 65536, DataUsed: 1638400, DataTotal: 1638400, OutOfSpace: true}},
+		"read-only and needing a check": {line: "0 1 thin-pool 3 65536/65536 10/20 - ro discard_passdown error_if_no_space needs_check 1024",
+			want: Status{MetadataUsed: 65536, MetadataTotal: 65536, DataUsed: 10, DataTotal: 20, OutOfSpace: true, NeedsCheck: true}},
+		"failed":        {line: "0 1 thin-pool Fail", want: Status{OutOfSpace: true, NeedsCheck: true}},
+		"not a pool":    {line: "0 1 linear 8:0 0", malformed: true},
+		"short":         {line: "0 1 thin-pool 3 1/2", malformed: true},
+		"used past all": {line: "0 1 thin-pool 3 3/2 1/2 - rw x y - 1", malformed: true},
+		"odd mode":      {line: "0 1 thin-pool 3 1/2 1/2 - maybe x y - 1", malformed: true},
+	} {
+		got, err := ParseStatus(tc.line)
+		if tc.malformed {
+			if err == nil {
+				t.Errorf("%s: parsed %q as %+v", name, tc.line, got)
+			}
+
+			continue
+		}
+
+		if err != nil || got != tc.want {
+			t.Errorf("%s: ParseStatus = %+v, %v; want %+v", name, got, err, tc.want)
+		}
+	}
+
+	if f := (Status{DataUsed: 1, DataTotal: 4}).DataFill(); f != 0.25 {
+		t.Errorf("DataFill = %v, want 0.25", f)
+	}
+
+	if f := (Status{}).MetadataFill(); f != 1 {
+		t.Errorf("a pool reporting no size reads %v full, want full", f)
+	}
+}
+
+// THE REGISTRY RECORDS BEFORE A VOLUME IS MADE, HANDS OUT AN ID ONCE, AND SURVIVES A
+// RESTART.
+func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a, err := r.Reserve("billet-root-a", "/dev/rbd1")
+	if err != nil || a.ID != 1 {
+		t.Fatalf("Reserve = %+v, %v", a, err)
+	}
+
+	again, err := r.Reserve("billet-root-a", "/dev/rbd1")
+	if err != nil || again != a {
+		t.Errorf("a retried reserve made %+v, %v; want the same volume %+v", again, err, a)
+	}
+
+	if _, err := r.Reserve("billet-root-a", "/dev/rbd9"); err == nil {
+		t.Error("a name reserved over another origin was accepted")
+	}
+
+	if err := r.Forget("billet-root-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := r.Reserve("billet-root-b", "/dev/rbd1")
+	if err != nil || b.ID != 2 {
+		t.Errorf("after a forget the next id was %+v, %v; want 2, never 1 again", b, err)
+	}
+
+	reopened, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if vols := reopened.Volumes(); len(vols) != 1 || vols[0] != b {
+		t.Errorf("after a restart the registry holds %+v, want only %+v", vols, b)
+	}
+
+	c, err := reopened.Reserve("billet-root-c", "/dev/rbd2")
+	if err != nil || c.ID != 3 {
+		t.Errorf("after a restart the next id was %+v, %v; want 3", c, err)
+	}
+}
+
+func TestAnUnreadableRegistryIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, contents := range map[string]string{
+		"not JSON":           "{",
+		"no next id":         `{"next_id":0,"volumes":[]}`,
+		"an id past next id": `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"/dev/rbd1"}]}`,
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := OpenRegistry(dir); err == nil {
+			t.Errorf("%s: a registry billet cannot trust was opened", name)
+		}
+	}
+}
