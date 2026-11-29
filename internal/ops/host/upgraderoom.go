@@ -164,13 +164,18 @@ func reportLedgerRoom(env cli.Env, cfg *config.Config) {
 // spare while its 15 GiB root, holding seven local backups and three recovery
 // directories, was 78% full, and nothing in `billet check` said so.
 //
+// EVERY HOST, because the preflight asks the margin of every host: a node, or a
+// controller whose ledger is PostgreSQL, snapshots no ledger and is still refused
+// under upgradeRoomMargin.
+//
 // AN UPGRADE ROOT NOT YET MADE is read on the nearest directory above it, the
 // filesystem a first transaction would create it on.
 func reportUpgradeRoom(env cli.Env, cfg *config.Config) {
 	ledger, err := sqliteLedgerBytes(cfg)
-	if err != nil || ledger == 0 {
-		// reportLedgerRoom has already said why the ledger could not be read, and a
-		// host with no SQLite ledger snapshots nothing here.
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "upgrades UNCHECKED: could not tell how large the ledger is, so not what the "+
+			"next upgrade needs under %s: %v\n", upgradeRoot, err)
+
 		return
 	}
 
