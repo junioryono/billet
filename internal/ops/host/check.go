@@ -349,6 +349,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		// here decides whether the deployment may run.
 		reportLocalBackupAge(ctx, env)
 		reportLedgerRoom(env, cfg)
+		reportUpgradeRoom(env, cfg)
 		reportBackupAge(ctx, env, cfg, skipNetworkProbes)
 		reportTimer(ctx, env, "updates", deploy.UpgradeTimerName,
 			"a recorded rollout waits on this host until somebody runs "+

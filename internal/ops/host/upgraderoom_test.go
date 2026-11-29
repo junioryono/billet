@@ -3,6 +3,9 @@ package host
 import (
 	"encoding/json"
 	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -352,5 +355,146 @@ func TestCheckWarnsWhenTheLedgersFilesystemIsShort(t *testing.T) {
 				t.Errorf("read the room of %q, want the ledger's directory %q", asked, tc.cfg.Server.IdentityDir)
 			}
 		})
+	}
+}
+
+// `billet check` ALSO READS THE UPGRADE ROOT, where the snapshot goes, against what
+// the next upgrade's preflight asks: the ledger and the margin, warning a ledger
+// before that and again below it, and reading the nearest directory above an
+// upgrade root not yet made.
+func TestCheckWarnsWhenTheUpgradeRootIsShort(t *testing.T) {
+	const db, wal = 3 << 20, 1 << 20
+
+	server := serverWithLedger(t, db, wal)
+	ledger := int64(db + wal)
+	need := ledger + upgradeRoomMargin
+
+	for _, tc := range []struct {
+		name    string
+		cfg     *config.Config
+		free    int64
+		readErr error
+		want    string
+	}{
+		{"room for the upgrade and another ledger", server, need + ledger, nil, "upgrades 520 MiB free under "},
+		{"a byte under that", server, need + ledger - 1, nil, "upgrades WARNING: " + upgradeRoot + " has 519 MiB free, under what"},
+		{"a byte under what the upgrade needs", server, need - 1, nil, "upgrades WARNING: " + upgradeRoot + " has 515 MiB free and the next upgrade needs 516 MiB"},
+		{"a reading that failed", server, 0, errors.New("statfs refused"), "upgrades UNCHECKED: "},
+		{"a host with no SQLite ledger", nodeConfig, 0, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked []string
+
+			withFreeBytes(t, func(path string) (int64, error) {
+				asked = append(asked, path)
+
+				return tc.free, tc.readErr
+			})
+
+			var out strings.Builder
+
+			reportUpgradeRoom(cli.Env{Stdout: &out, Stderr: &out}, tc.cfg)
+
+			got := out.String()
+			if tc.want == "" {
+				if got != "" || len(asked) != 0 {
+					t.Fatalf("a host with no SQLite ledger reported %q and read %v", got, asked)
+				}
+
+				return
+			}
+
+			if !strings.HasPrefix(got, tc.want) {
+				t.Fatalf("reported %q, want it to begin %q", got, tc.want)
+			}
+
+			if len(asked) != 1 || asked[0] != upgradeRoot {
+				t.Errorf("read the room of %v, want only the upgrade root %q", asked, upgradeRoot)
+			}
+		})
+	}
+}
+
+// AN UPGRADE ROOT NOT YET MADE IS READ ON THE DIRECTORY ABOVE IT, the filesystem a
+// first transaction would make it on, and is not reported as unreadable.
+func TestCheckReadsTheDirectoryAboveAnUpgradeRootNotYetMade(t *testing.T) {
+	server := serverWithLedger(t, 1<<20, 0)
+
+	var asked []string
+
+	withFreeBytes(t, func(path string) (int64, error) {
+		asked = append(asked, path)
+		if path == upgradeRoot {
+			return 0, os.ErrNotExist
+		}
+
+		return 4 << 30, nil
+	})
+
+	var out strings.Builder
+
+	reportUpgradeRoom(cli.Env{Stdout: &out, Stderr: &out}, server)
+
+	if !strings.HasPrefix(out.String(), "upgrades 4096 MiB free under ") {
+		t.Fatalf("reported %q, want the room above the upgrade root", out.String())
+	}
+
+	if len(asked) != 2 || asked[1] != filepath.Dir(upgradeRoot) {
+		t.Errorf("read %v, want the upgrade root and then the directory above it", asked)
+	}
+}
+
+// `billet check` REPORTS THE UPGRADE ROOT'S ROOM BESIDE THE LEDGER'S, as the
+// statement right after it, so the report that exists is one an operator sees.
+func TestBilletCheckReportsTheUpgradeRootsRoom(t *testing.T) {
+	t.Parallel()
+
+	file, err := parser.ParseFile(token.NewFileSet(), "check.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := func(stmt ast.Stmt) string {
+		expr, ok := stmt.(*ast.ExprStmt)
+		if !ok {
+			return ""
+		}
+
+		call, ok := expr.X.(*ast.CallExpr)
+		if !ok {
+			return ""
+		}
+
+		id, ok := call.Fun.(*ast.Ident)
+		if !ok {
+			return ""
+		}
+
+		return id.Name
+	}
+
+	found := 0
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		block, ok := n.(*ast.BlockStmt)
+		if !ok {
+			return true
+		}
+
+		for i, stmt := range block.List {
+			if name(stmt) == "reportLedgerRoom" {
+				if i+1 >= len(block.List) || name(block.List[i+1]) != "reportUpgradeRoom" {
+					t.Errorf("check.go reports the ledger's room without the upgrade root's right after it")
+				}
+
+				found++
+			}
+		}
+
+		return true
+	})
+
+	if found != 1 {
+		t.Fatalf("check.go calls reportLedgerRoom %d times as a statement, want once", found)
 	}
 }
