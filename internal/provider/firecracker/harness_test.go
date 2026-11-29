@@ -735,6 +735,8 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 	// and a flush is recorded rather than made.
 	h.p.slotHolds = func(string, string) bool { return true }
 	h.p.openDisk = func(string) (diskHandle, error) { return syncedDisk{}, nil }
+	// A CLONE TO GROW unless a test says it already fills its device.
+	h.p.rootFills = func(string) (bool, error) { return false, nil }
 	h.p.flushDisk = func(device string) error {
 		h.mu.Lock()
 		defer h.mu.Unlock()

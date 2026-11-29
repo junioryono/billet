@@ -54,6 +54,32 @@ func (l *Listener) recoverOrStop(ctx, pollCtx context.Context, draining bool, ca
 	return true, stopping(ctx, err)
 }
 
+// recoverUnacknowledged answers an acknowledgement GitHub refused by replacing the
+// session, as a failed poll is answered, and reports whether it did, then
+// recoverOrStop's two answers. It does nothing for any other error, for one that
+// must stop the deployment, or for a listener with nothing to reopen through.
+//
+// THE BACKOFF IS COUNTED ACROSS POLLS THAT ANSWER. A poll that answers resets
+// sessionFailures, and a refusal that repeats on every redelivery would otherwise
+// reopen the session every sessionReopenFirst for as long as it lasts.
+func (l *Listener) recoverUnacknowledged(ctx, pollCtx context.Context, draining bool, err error) (bool, bool, error) {
+	refused, ok := errors.AsType[*unacknowledgedError](err)
+	if !ok || sessionFatal(err) || l.reopen == nil {
+		return false, false, nil
+	}
+
+	if l.fenced() {
+		return true, true, l.fencedRecovery(refused)
+	}
+
+	l.unacknowledged++
+	l.sessionFailures = max(l.sessionFailures, l.unacknowledged-1)
+
+	stop, rerr := l.recoverOrStop(ctx, pollCtx, draining, refused)
+
+	return true, stop, rerr
+}
+
 // recoverSession replaces this listener's session after a poll failed past the
 // client's own retries, waiting with backoff before each attempt, until one opens,
 // a fatal error arrives, or ctx ends.
@@ -364,11 +390,26 @@ func (l *Listener) reportOrphanedBacklog() {
 		"tier", l.tier, "assigned", backlog)
 }
 
+// unacknowledgedError is a DeleteMessage that failed after the message's work was
+// done. The message is GitHub's to redeliver, to this session or a new one, and
+// handling it again is idempotent, so it is the session's trouble, not the
+// deployment's.
+type unacknowledgedError struct {
+	messageID int64
+	err       error
+}
+
+func (e *unacknowledgedError) Error() string {
+	return fmt.Sprintf("server: acknowledge message %d: %v", e.messageID, e.err)
+}
+
+func (e *unacknowledgedError) Unwrap() error { return e.err }
+
 // acknowledge tells GitHub the message was handled. An unacknowledged message is
 // redelivered, which is why everything above it has to be idempotent.
 func (l *Listener) acknowledge(ctx context.Context, msg *Message) error {
 	if err := l.session.DeleteMessage(ctx, msg.MessageID); err != nil {
-		return fmt.Errorf("server: acknowledge message %d: %w", msg.MessageID, err)
+		return &unacknowledgedError{messageID: msg.MessageID, err: err}
 	}
 	l.mu.Lock()
 	if l.heldMessageID != nil && *l.heldMessageID == msg.MessageID {

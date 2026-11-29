@@ -1473,7 +1473,7 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 		return 0, []error{fmt.Errorf("ceph: %s did not answer with a json trash list", c.bin)}
 	}
 
-	type deletion struct{ name, handle string }
+	type deletion = trashDeletion
 
 	var (
 		deletions []deletion
@@ -1521,6 +1521,10 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 		mu     sync.Mutex
 		purged int
 		wg     sync.WaitGroup
+		// vanished are deletions rbd answered ENOENT for by its exit status alone,
+		// asked about again once the pass's deletions are done.
+		vanished []deletion
+		absent   []error
 	)
 
 	next := make(chan deletion)
@@ -1560,6 +1564,10 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 					purged++
 				case isImageNotEmpty(err):
 					c.holdTrash(d.handle, trashHold{at: c.now(), removals: removals})
+				case exitedWith(err, enoent):
+					vanished = append(vanished, d)
+					absent = append(absent, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
+						d.name, d.handle, err))
 				default:
 					failures = append(failures, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
 						d.name, d.handle, err))
@@ -1580,11 +1588,70 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 	close(next)
 	wg.Wait()
 
+	gone, unproved := c.goneFromTrash(ctx, vanished, absent)
+	purged += gone
+	failures = append(failures, unproved...)
+
 	if err := ctx.Err(); err != nil {
 		failures = append(failures, err)
 	}
 
 	return purged, failures
+}
+
+// enoent is the exit status rbd answers ENOENT with.
+const enoent = 2
+
+// trashDeletion is one trash entry a purge deletes: its name and its handle.
+type trashDeletion struct{ name, handle string }
+
+// goneFromTrash counts the deletions rbd answered ENOENT for that the trash no
+// longer lists, and returns the failure of each it still lists or could not ask
+// about.
+//
+// THE EXIT STATUS ALONE, because the runner reports the last line rbd printed,
+// which is its progress line (`Removing image: 0% complete...failed.`), not the
+// `(2) No such file or directory` isNoSuchFile matches. On the reference node
+// in the 7 days to 2026-11-28, 763 entries failed this way, each once, and none
+// was listed afterwards (#951): another purge had deleted it first. A listing is
+// the proof, and one that cannot be read proves nothing.
+func (c *Client) goneFromTrash(
+	ctx context.Context, vanished []trashDeletion, failures []error,
+) (int, []error) {
+	if len(vanished) == 0 {
+		return 0, nil
+	}
+
+	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
+	if err != nil {
+		return 0, failures
+	}
+
+	var images []cacheTrashImage
+	if err := json.Unmarshal(out, &images); err != nil || images == nil {
+		return 0, failures
+	}
+
+	listed := make(map[string]bool, len(images))
+	for _, image := range images {
+		listed[c.cfg.CachePool+"/"+image.ID] = true
+	}
+
+	gone := 0
+
+	var unproved []error
+
+	for i, d := range vanished {
+		if listed[d.handle] {
+			unproved = append(unproved, failures[i])
+
+			continue
+		}
+
+		gone++
+	}
+
+	return gone, unproved
 }
 
 // finishHalfRemoved completes the removals of cache images an `rbd rm` left half

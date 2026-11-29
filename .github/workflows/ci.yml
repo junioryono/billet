@@ -94,8 +94,10 @@ jobs:
     # 848s, cmd/billet 640s, internal/replay 596s) and the job passed at 24m28s
     # three times in a row before one runner spent three minutes more and the
     # PostgreSQL step was cancelled after every test had passed; it is 40 now.
-    # Raise it again when the suite grows; do not trim tests to fit it.
-    timeout-minutes: 40
+    # Raise it again when the suite grows; do not trim tests to fit it. Over the
+    # 36 runs to 2026-11-28 it took 30.9 minutes at the median, 34.2 at p90 and
+    # 36.2 at most, under four minutes from the edge, so it is 50.
+    timeout-minutes: 50
 
     # NO DATABASE SERVICE HERE. The suites gated on BILLET_TEST_POSTGRES_DSN
     # (internal/state's backend tests, the capacity suite's ledger conformance,
@@ -825,10 +827,16 @@ jobs:
   # several times (74 builds a run); this builds them once and the groups verify
   # and use these files (gate-binaries.sh, and the gates' BILLET_*_BINARY
   # overrides). The artifact lives for this run only.
+  #
+  # ON THE 16 vCPU TIER, because every host-lifecycle group waits for it and the
+  # 8 vCPU tier is where the PostgreSQL matrices queue. Over the 36 runs to
+  # 2026-11-28 it waited 5.7 minutes for a runner at the median and 76 at p90 there,
+  # to run for 2.1, while the 16 vCPU tier, which runs only `test`, started a job
+  # in 1.4 minutes at the median and 14.8 at p90.
   gate-binaries:
     needs: changes
     if: needs.changes.outputs.host_lifecycle == 'true'
-    runs-on: billet-8vcpu-ubuntu-2404
+    runs-on: billet-16vcpu-ubuntu-2404
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6

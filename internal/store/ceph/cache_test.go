@@ -26,6 +26,14 @@ type cacheFake struct {
 	// onMetaRemove, when set, is asked before every `image-meta remove` of the
 	// cache index, and an error it returns is the removal's.
 	onMetaRemove func(key string) error
+	// trashTakenFirst are handles another purge deletes just before this one's
+	// `trash rm` of it, which then answers ENOENT by its exit status alone, as the
+	// runner reports rbd's last line, its progress line (#951).
+	trashTakenFirst map[string]bool
+	// trashListFailsFrom makes the nth `trash list` and every later one fail, and
+	// trashLists counts them.
+	trashListFailsFrom int
+	trashLists         int
 	// trashMoving are trash entries, by id, whose move into the trash was
 	// interrupted: `trash rm` refuses them with EUCLEAN, and `trash mv` of their
 	// name, which the pool no longer holds, finishes the move (Ceph v20.2.0).
@@ -239,6 +247,11 @@ func (f *cacheFake) trashCommand(args []string) ([]byte, error) {
 
 		return nil, nil
 	case "list":
+		f.trashLists++
+		if f.trashListFailsFrom > 0 && f.trashLists >= f.trashListFailsFrom {
+			return nil, errors.New("rbd: couldn't connect to the cluster!")
+		}
+
 		type entry struct {
 			ID   string `json:"id"`
 			Name string `json:"name"`
@@ -257,6 +270,14 @@ func (f *cacheFake) trashCommand(args []string) ([]byte, error) {
 		}
 		if err, ok := f.trashFailures[args[1]]; ok {
 			return nil, err
+		}
+		if f.trashTakenFirst[args[1]] {
+			_, id, _ := strings.Cut(args[1], "/")
+			delete(f.trash, id)
+
+			return nil, fmt.Errorf("exit status 2: %w", cacheExitError{
+				code: 2, message: "Removing image: 0% complete...failed.",
+			})
 		}
 
 		_, id, _ := strings.Cut(args[1], "/")
