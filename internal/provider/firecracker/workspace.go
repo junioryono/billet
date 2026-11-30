@@ -271,20 +271,19 @@ func (p *Provider) ensureHostRules(ctx context.Context) error {
 		return err
 	}
 
-	// THE GUARD'S STORAGE NETWORK, which its unmarked refusal keeps every guest from but
-	// by its own mark; the guard does not name a veth, so the host's rules here refuse it.
-	// Unreadable is could-not-tell, and refuses the host's rules.
-	var storage []string
-
+	// THE GUARD'S STORAGE NETWORK, which the role's guard keeps every veth from but by its
+	// own mark, in the transaction that writes the network, so it is never narrower than
+	// what a running workspace could reach. A guard that does not prove it, or cannot be
+	// read, refuses the host's rules, and those already in force stay as they are.
 	if p.egress != nil {
-		if storage, err = p.egress.GuardStorage(ctx); err != nil {
-			return fmt.Errorf("firecracker: could not tell what storage network to keep workspaces from: %w", err)
+		if err := p.egress.CheckWorkspaceStorage(ctx); err != nil {
+			return fmt.Errorf("firecracker: could not tell that the host's guard keeps workspaces off its "+
+				"storage network: %w", err)
 		}
 	}
 
 	script, err := workspacenet.HostScript(workspacenet.HostRules{
-		Pool: p.pool, StorageMark: egress.StorageMark, GuestNets: guests, Storage: storage,
-		StoragePorts: egress.StoragePorts,
+		Pool: p.pool, StorageMark: egress.StorageMark, GuestNets: guests,
 	})
 	if err != nil {
 		return err

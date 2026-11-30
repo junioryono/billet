@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -2413,38 +2414,76 @@ func TestTheHostRulesKeepWorkspacesOutOfTheBridges(t *testing.T) {
 		}
 	}
 
-	// AND THE GUARD'S STORAGE NETWORK, a public one included, closed to an unmarked packet.
-	w.kernel.mu.Lock()
-	w.kernel.storageSet = `{"nftables":[{"set":{"name":"storage_v4","elem":[` +
-		`{"prefix":{"addr":"198.51.100.0","len":24}}]}}]}`
-	w.kernel.mu.Unlock()
+	// A BRIDGE WHOSE SUBNET CANNOT BE READ refuses them, on a guard that proves the rest.
+	unreadable := func(string) (netip.Prefix, error) { return netip.Prefix{}, errors.New("no such device") }
+	readable := h.p.bridgeAddress
+	h.p.bridgeAddress = unreadable
+
+	if err := h.p.ensureHostRules(t.Context()); err == nil || !strings.Contains(err.Error(), "could not tell which guests") {
+		t.Errorf("ensureHostRules with a bridge it cannot read = %v, want could-not-tell of the bridge", err)
+	}
+
+	h.p.bridgeAddress = readable
+}
+
+// THE HOST'S RULES ARE MADE ONLY WHILE THE ROLE'S GUARD KEEPS EVERY VETH OFF ITS STORAGE
+// NETWORK BUT BY THE MARK, in the transaction that writes that network: a guard whose
+// set has no drop for the veths, and a guard table that is not there, which nft answers
+// as it answers a missing set, refuse them and leave the rules in force alone.
+func TestTheHostRulesWaitForTheGuardsDropForEveryVeth(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
 
 	if err := h.p.ensureHostRules(t.Context()); err != nil {
-		t.Fatalf("ensureHostRules with a storage network: %v", err)
+		t.Fatalf("ensureHostRules on a guard with no storage network: %v", err)
 	}
 
 	w.mu.Lock()
-	script = w.hostScript
+	applied := w.hostApplied
 	w.mu.Unlock()
 
-	want := "ip daddr { 198.51.100.0-198.51.100.255 } tcp dport { " + egress.StoragePorts + " } counter drop"
-	if !strings.Contains(script, want) {
-		t.Errorf("the host's rules do not refuse the guard's storage network to an unmarked packet (%q):\n%s",
-			want, script)
-	}
+	set := `{"set":{"family":"inet","name":"storage_v4","table":"billet_guard","elem":[` +
+		`{"prefix":{"addr":"198.51.100.0","len":24}}]}}`
+	table := `{"table":{"family":"inet","name":"billet_guard"}}`
+	drop := `{"rule":{"family":"inet","table":"billet_guard","chain":"forward","comment":"` +
+		egress.WorkspaceStorageUnmarkedComment + `","expr":[` +
+		`{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"` + workspacenet.LinkPrefix + `*"}},` +
+		`{"match":{"op":"!=","left":{"meta":{"key":"mark"}},"right":` + strconv.Itoa(int(egress.StorageMark)) + `}},` +
+		`{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"@storage_v4"}},` +
+		`{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},` +
+		`"right":{"set":[3300,6789,{"range":[6800,7568]}]}}},{"drop":null}]}}`
 
-	w.kernel.mu.Lock()
-	w.kernel.storageSet = `{"nftables":[]}`
-	w.kernel.mu.Unlock()
+	for _, c := range []struct {
+		name, listing, want string
+	}{
+		{"a storage network with its drop", `{"nftables":[` + table + `,` + set + `,` + drop + `]}`, ""},
+		{"a storage network without", `{"nftables":[` + table + `,` + set + `]}`, egress.WorkspaceStorageUnmarkedComment},
+		{"no guard table", "-", "could not read"},
+	} {
+		w.kernel.mu.Lock()
+		w.kernel.guardTable = c.listing
+		w.kernel.mu.Unlock()
 
-	if err := h.p.ensureHostRules(t.Context()); err == nil || !strings.Contains(err.Error(), "could not tell what storage") {
-		t.Errorf("ensureHostRules with a storage set it cannot read = %v, want could-not-tell", err)
-	}
+		err := h.p.ensureHostRules(t.Context())
 
-	h.p.bridgeAddress = func(string) (netip.Prefix, error) { return netip.Prefix{}, errors.New("no such device") }
+		w.mu.Lock()
+		now := w.hostApplied
+		w.mu.Unlock()
 
-	if err := h.p.ensureHostRules(t.Context()); err == nil || !strings.Contains(err.Error(), "could not tell") {
-		t.Errorf("ensureHostRules with a bridge it cannot read = %v, want could-not-tell", err)
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: ensureHostRules = %v", c.name, err)
+		case c.want == "" && now == applied:
+			t.Errorf("%s: the host's rules were not applied", c.name)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want) ||
+			!strings.Contains(err.Error(), "could not tell that the host's guard")):
+			t.Errorf("%s: ensureHostRules = %v, want a refusal naming %q", c.name, err, c.want)
+		case c.want != "" && now != applied:
+			t.Errorf("%s: the host's rules were applied on a guard that does not prove the veths' drop", c.name)
+		}
+
+		applied = now
 	}
 }
 

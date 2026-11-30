@@ -9,11 +9,21 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // StorageUnmarkedComment names the guard's rule that drops a guest's unmarked
 // packets to the storage network ahead of the accept of established flows.
 const StorageUnmarkedComment = "billet guest storage unmarked"
+
+// WorkspaceStorageUnmarkedComment names the guard's rule that drops unmarked packets
+// from every workspace's veth to the storage network (#510), which no other rule of
+// the guard judges.
+const WorkspaceStorageUnmarkedComment = "billet workspace storage unmarked"
+
+// workspaceLinks is the guard's match of every workspace's veth.
+const workspaceLinks = workspacenet.LinkPrefix + "*"
 
 // checkStorageGuard answers whether the host role's guard admits this guest's
 // storage network and nothing it must not. In both chains a guest's storage packets
@@ -29,21 +39,17 @@ const StorageUnmarkedComment = "billet guest storage unmarked"
 // THE RULES ARE READ, NOT ONLY THEIR COMMENTS: a guard converged with an older
 // collection carries the comment and lacks what a newer one added.
 //
-// A ROUTED GUEST'S PACKETS MEET NO RULE OF THE GUARD'S, whose chains judge only its
-// guest interfaces, the bridges: what keeps a workspace to its storage network and off
-// another's is the host's rules around every workspace (workspacenet.HostScript), made
-// from the guard's set and proved before any workspace is attached. For one, the guard
-// answers only what its storage network is, and asking its rules to exclude a veth's
-// /30 would refuse every workspace's storage.
+// A ROUTED GUEST IS JUDGED BY THE GUARD'S DROP FOR EVERY VETH
+// (checkWorkspaceStorageGuard), never by these rules, which match only the guard's
+// guest interfaces and whose exclusions no veth's /30 is in.
 func checkStorageGuard(ctx context.Context, run runFunc, kind Kind, storage []netip.Prefix,
 	guestNet netip.Prefix,
 ) error {
-	chains := []string{"input", "forward"}
 	if kind == Routed {
-		chains = nil
+		return checkWorkspaceStorageGuard(ctx, run, storage)
 	}
 
-	for _, chain := range chains {
+	for _, chain := range []string{"input", "forward"} {
 		out, err := run(ctx, "", "-j", "list", "chain", "inet", "billet_guard", chain)
 		if err != nil {
 			return fmt.Errorf("egress: could not read the host role's guest firewall chain %s, so whether it "+
@@ -97,6 +103,9 @@ type guardRule struct {
 	comment string
 	// markEq and markNe are a match of the mark equal, and unequal, to StorageMark.
 	markEq, markNe bool
+	// iface is the interface match: the guard's set of guest interfaces, or every
+	// workspace's veth.
+	iface string
 	// inSet is a match of the destination in @storage_v4.
 	inSet bool
 	// excluded is what a match of the destination unequal to excludes.
@@ -115,7 +124,7 @@ type guardRule struct {
 // admitsStorage answers whether r is the whole storage rule, its exclusion covering
 // guestNet. What else it matches only narrows what it admits.
 func (r guardRule) admitsStorage(guestNet netip.Prefix) bool {
-	return r.comment == StorageRuleComment && r.markEq && r.inSet && r.accept &&
+	return r.comment == StorageRuleComment && r.iface == "@guest_ifaces" && r.markEq && r.inSet && r.accept &&
 		slices.ContainsFunc(r.excluded, func(iv interval) bool { return iv.covers(guestNet) })
 }
 
@@ -126,7 +135,8 @@ func (r guardRule) admitsStorage(guestNet netip.Prefix) bool {
 // excludes too (guests), and none the whole of a storage network, which would exempt
 // that network's daemons from the drop.
 func (r guardRule) dropsUnmarked(storage []netip.Prefix, guests []interval) bool {
-	if r.comment != StorageUnmarkedComment || !r.markNe || !r.inSet || !r.ports || !r.drops || r.unread || r.passes {
+	if r.comment != StorageUnmarkedComment || r.iface != "@guest_ifaces" || !r.markNe || !r.inSet || !r.ports ||
+		!r.drops || r.unread || r.passes {
 		return false
 	}
 
@@ -138,6 +148,153 @@ func (r guardRule) dropsUnmarked(storage []netip.Prefix, guests []interval) bool
 	}
 
 	return true
+}
+
+// dropsWorkspaceUnmarked answers whether r is the whole drop of unmarked storage
+// traffic from every workspace's veth: the veths, the mark unequal, @storage_v4, every
+// storage port, a drop, and nothing that narrows it. Nothing is excluded: a workspace's
+// own namespace rules keep it off every guest network.
+func (r guardRule) dropsWorkspaceUnmarked() bool {
+	return r.comment == WorkspaceStorageUnmarkedComment && r.iface == workspaceLinks && r.markNe && r.inSet &&
+		r.ports && r.drops && !r.unread && !r.passes && len(r.excluded) == 0
+}
+
+// CheckWorkspaceStorage answers whether the host role's guard keeps every workspace's
+// veth off the storage network but by its own mark (checkWorkspaceStorageGuard); the
+// host's rules around workspaces are refused while it cannot say so.
+func (h *Host) CheckWorkspaceStorage(ctx context.Context) error {
+	return checkWorkspaceStorageGuard(ctx, h.nft, nil)
+}
+
+// checkWorkspaceStorageGuard answers it from one listing of the guard's table, so the
+// set and the rules are read as one transaction wrote them. No storage_v4 set is no
+// storage network, and nothing to keep a workspace from; a set is proved only by the
+// whole drop of unmarked traffic from every veth to it in forward, ahead of any rule
+// that could let a packet on, where the established flows a forged packet would join
+// are accepted; and storage, a workspace's own network, must be covered by the set.
+// A table that cannot be read is could-not-tell, never no storage network: nft
+// answers a missing table and a missing set alike (nftables 1.0.9, 2026-11-30).
+func checkWorkspaceStorageGuard(ctx context.Context, run runFunc, storage []netip.Prefix) error {
+	out, err := run(ctx, "", "-j", "list", "table", "inet", "billet_guard")
+	if err != nil {
+		return fmt.Errorf("egress: could not read the host role's guest firewall (table inet billet_guard), so "+
+			"whether it keeps a workspace off the storage network is not known: %w", err)
+	}
+
+	var doc nftDocument
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return fmt.Errorf("egress: the host role's guest firewall could not be read: %w", err)
+	}
+
+	held, found, err := guardTableStorage(doc)
+	if err != nil {
+		return err
+	}
+
+	if !found {
+		if len(storage) > 0 {
+			return errors.New("egress: the host role's guard holds no storage network, so this workspace's storage " +
+				"traffic there would not be kept to it; converge the host with the node's " +
+				"node.ceph.homes.public_network")
+		}
+
+		return nil
+	}
+
+	rules, err := rulesIn(doc, "forward")
+	if err != nil {
+		return fmt.Errorf("egress: the host role's guest firewall chain forward could not be read: %w", err)
+	}
+
+	if !workspaceUnmarkedDroppedFirst(rules) {
+		return fmt.Errorf("egress: the host role's guest firewall chain forward does not drop all unmarked "+
+			"storage traffic from a workspace's veth (%q) before a rule that accepts, so a workspace could reach "+
+			"the storage network or pass on another guest's storage connection; converge the host with the "+
+			"collection from this release", WorkspaceStorageUnmarkedComment)
+	}
+
+	for _, p := range storage {
+		if !slices.ContainsFunc(held, func(iv interval) bool { return iv.covers(p) }) {
+			return fmt.Errorf("egress: the host role's guard admits no storage network covering %s, so this "+
+				"workspace's storage traffic there would be dropped; converge the host with the node's "+
+				"node.ceph.homes.public_network", p)
+		}
+	}
+
+	return nil
+}
+
+// guardTableStorage reads the storage_v4 set out of a listing of the guard's table,
+// and whether it holds one; a listing with no billet_guard table in it is an error.
+func guardTableStorage(doc nftDocument) ([]interval, bool, error) {
+	table := false
+
+	var (
+		held  []interval
+		found bool
+	)
+
+	for _, entry := range doc.Nftables {
+		if raw, ok := entry["table"]; ok {
+			var t struct {
+				Family string `json:"family"`
+				Name   string `json:"name"`
+			}
+
+			table = table || (json.Unmarshal(raw, &t) == nil && t.Family == "inet" && t.Name == "billet_guard")
+		}
+
+		raw, ok := entry["set"]
+		if !ok {
+			continue
+		}
+
+		var set struct {
+			Name string            `json:"name"`
+			Elem []json.RawMessage `json:"elem"`
+		}
+		if err := json.Unmarshal(raw, &set); err != nil {
+			return nil, false, fmt.Errorf("egress: the host role's guest firewall could not be read: %w", err)
+		}
+
+		if set.Name != "storage_v4" {
+			continue
+		}
+
+		found = true
+
+		for _, e := range set.Elem {
+			iv, err := elementInterval(e)
+			if err != nil {
+				return nil, false, fmt.Errorf("egress: the host role's storage network could not be read: %w", err)
+			}
+
+			held = append(held, iv)
+		}
+	}
+
+	if !table {
+		return nil, false, errors.New("egress: nft's listing of the host role's guest firewall holds no table " +
+			"inet billet_guard, so whether it keeps a workspace off the storage network is not known")
+	}
+
+	return held, found, nil
+}
+
+// workspaceUnmarkedDroppedFirst answers whether rules drop unmarked storage traffic
+// from every workspace's veth before any rule could let a packet on.
+func workspaceUnmarkedDroppedFirst(rules []guardRule) bool {
+	for _, r := range rules {
+		if r.dropsWorkspaceUnmarked() {
+			return true
+		}
+
+		if r.passes {
+			return false
+		}
+	}
+
+	return false
 }
 
 // unmarkedDroppedFirst answers whether rules drop unmarked storage traffic before
@@ -178,6 +335,12 @@ func guardRules(out []byte) ([]guardRule, error) {
 		return nil, err
 	}
 
+	return rulesIn(doc, "")
+}
+
+// rulesIn reads the rules of a listing, in order: chain's alone when it is named, as a
+// table's listing holds every chain's.
+func rulesIn(doc nftDocument, chain string) ([]guardRule, error) {
 	var rules []guardRule
 
 	for _, entry := range doc.Nftables {
@@ -187,11 +350,16 @@ func guardRules(out []byte) ([]guardRule, error) {
 		}
 
 		var r struct {
+			Chain   string                       `json:"chain"`
 			Comment string                       `json:"comment"`
 			Expr    []map[string]json.RawMessage `json:"expr"`
 		}
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return nil, err
+		}
+
+		if chain != "" && r.Chain != chain {
+			continue
 		}
 
 		rule := guardRule{comment: r.Comment}
@@ -243,7 +411,14 @@ func readMatch(r *guardRule, m guardMatch) {
 		r.unread = r.unread || !ours || (m.Op != "==" && m.Op != "!=")
 	case m.Left.Meta != nil && m.Left.Meta.Key == "iifname":
 		var set string
-		r.unread = r.unread || m.Op != "==" || json.Unmarshal(m.Right, &set) != nil || set != "@guest_ifaces"
+
+		known := m.Op == "==" && json.Unmarshal(m.Right, &set) == nil &&
+			(set == "@guest_ifaces" || set == workspaceLinks)
+		if known && r.iface == "" {
+			r.iface = set
+		} else {
+			r.unread = true
+		}
 	case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "==":
 		var set string
 		if json.Unmarshal(m.Right, &set) == nil && set == "@storage_v4" {
@@ -473,38 +648,4 @@ func elementInterval(e json.RawMessage) (interval, error) {
 	default:
 		return interval{}, errors.New("an element is not one billet reads")
 	}
-}
-
-// GuardStorage is the host role's storage network as its guard holds it (the storage_v4
-// set in table inet billet_guard), each element written as nft reads it back (an address
-// or first-last), for rules of billet's own that keep the guard's word where the guard
-// does not judge: a workspace's veth, which the guard does not name. No such set is no
-// storage network; a set that cannot be read is could-not-tell.
-func (h *Host) GuardStorage(ctx context.Context) ([]string, error) {
-	out, err := h.nft(ctx, "", "-j", "list", "set", "inet", "billet_guard", "storage_v4")
-	if err != nil {
-		if strings.Contains(err.Error(), "No such file or directory") {
-			return nil, nil
-		}
-
-		return nil, fmt.Errorf("egress: could not read the host role's storage network (set storage_v4 in table "+
-			"inet billet_guard): %w", err)
-	}
-
-	held, err := setIntervals(out)
-	if err != nil {
-		return nil, fmt.Errorf("egress: the host role's storage network could not be read: %w", err)
-	}
-
-	ranges := make([]string, 0, len(held))
-
-	for _, iv := range held {
-		if iv.first == iv.last {
-			ranges = append(ranges, iv.first.String())
-		} else {
-			ranges = append(ranges, iv.first.String()+"-"+iv.last.String())
-		}
-	}
-
-	return ranges, nil
 }

@@ -43,7 +43,10 @@ type fakeNft struct {
 	// storageSet answers its storage_v4 set, which is absent when it is empty.
 	guardForward string
 	storageSet   string
-	guests       string
+	// guardTable answers a listing of the guard's whole table, which is absent when it
+	// is empty, as nft answers for a missing table.
+	guardTable string
+	guests     string
 	// routedGuests answers a listing of the routed table's guests map, when set.
 	routedGuests string
 	// owners and replies answer listings of those maps, with none empty.
@@ -99,6 +102,12 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte,
 		return []byte(f.guardForward), nil
 	case strings.Contains(call, "chain inet billet_guard input"), strings.Contains(call, "chain inet billet_guard forward"):
 		return []byte(f.guard), nil
+	case strings.Contains(call, "list table inet billet_guard"):
+		if f.guardTable == "" {
+			return nil, errors.New("Error: No such file or directory")
+		}
+
+		return []byte(f.guardTable), nil
 	case strings.Contains(call, "set inet billet_guard storage_v4"):
 		if f.storageSet == "" {
 			return nil, errors.New("Error: No such file or directory")

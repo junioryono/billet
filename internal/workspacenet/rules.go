@@ -40,19 +40,7 @@ type HostRules struct {
 	StorageMark uint32
 	// GuestNets are the node's bridges' subnets, which no workspace enters.
 	GuestNets []netip.Prefix
-	// Storage is the host role's storage network as its guard holds it (addresses or
-	// first-last ranges), and StoragePorts Ceph's ports in nft's syntax; no storage
-	// network renders no storage refusal.
-	Storage      []string
-	StoragePorts string
 }
-
-// storageRe and portsRe keep what is rendered into a script to the shapes the guard's set
-// and the egress package's port list have.
-var (
-	storageRe = regexp.MustCompile(`^[0-9.]+(-[0-9.]+)?$`)
-	portsRe   = regexp.MustCompile(`^[0-9]+(-[0-9]+)?(, [0-9]+(-[0-9]+)?)*$`)
-)
 
 // ifaceRe keeps what is rendered into a script to what is safe there: a device name
 // billet chose, checked against a shape rather than trusted to be careful.
@@ -228,24 +216,6 @@ func HostScript(r HostRules) (string, error) {
 	line("add rule %s forward iifname %s oifname %s counter drop", hostTable, links, links)
 	line("add rule %s forward oifname %s ct state new counter drop", hostTable, links)
 	line("add rule %s forward iifname %s ip daddr { %s } counter drop", hostTable, links, guestSet)
-	// THE GUARD'S UNMARKED STORAGE REFUSAL, for a storage network anywhere, a public one
-	// included, which the internal ranges' refusal does not reach: a workspace's list that
-	// names its address does not open its Ceph ports to it.
-	if len(r.Storage) > 0 {
-		for _, e := range r.Storage {
-			if !storageRe.MatchString(e) {
-				return "", fmt.Errorf("workspacenet: %q is not a storage network element", e)
-			}
-		}
-
-		if !portsRe.MatchString(r.StoragePorts) {
-			return "", fmt.Errorf("workspacenet: %q is not a list of storage ports", r.StoragePorts)
-		}
-
-		line("add rule %s forward iifname %s meta mark != %#x ip daddr { %s } tcp dport { %s } counter drop",
-			hostTable, links, storageMark, strings.Join(r.Storage, ", "), r.StoragePorts)
-	}
-
 	line("add rule %s forward iifname %s meta mark != %#x ip daddr { %s } counter drop", hostTable, links,
 		storageMark, strings.Join(internalRanges, ", "))
 	chain(hostTable, "input", "type filter hook input priority filter; policy accept;")
