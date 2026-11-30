@@ -469,3 +469,37 @@ func TestTheMountRecordNamesOnlyAPullsMountPoint(t *testing.T) {
 		t.Fatalf("a cleared record answered %v, %v", found, err)
 	}
 }
+
+// A RECORD THAT COULD NOT BE READ BACK IS NEVER WRITTEN: a state directory with a
+// newline in its name, or a record past the read's bound, refuses before the mount.
+func TestAMountRecordIsWrittenOnlyWhenItReadsBack(t *testing.T) {
+	odd := t.TempDir() + "/state\ndir"
+	if err := os.Mkdir(odd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := RecordMount(odd, "/srv/staging/pull-9/rootfs"); err == nil {
+		t.Error("a state directory with a newline in its name was recorded")
+	}
+
+	dir := t.TempDir()
+	long := "/" + strings.Repeat("s", mountLimit) + "/pull-9/rootfs"
+
+	if err := RecordMount(dir, long); err == nil {
+		t.Error("a record past the read's bound was written")
+	}
+
+	if _, found, err := PendingMount(dir); found || err != nil {
+		t.Fatalf("a refused record left %v, %v", found, err)
+	}
+
+	edge := "/" + strings.Repeat("s", mountLimit-len(dir)-len("/pull-9/rootfs")-3) + "/pull-9/rootfs"
+
+	if err := RecordMount(dir, edge); err != nil {
+		t.Fatalf("a record at the bound was refused: %v", err)
+	}
+
+	if got, found, err := PendingMount(dir); got != edge || !found || err != nil {
+		t.Fatalf("a record at the bound read back as %v, %v", found, err)
+	}
+}

@@ -548,8 +548,15 @@ func RecordMount(stateDir, mnt string) error {
 		return fmt.Errorf("cannot resolve %s: %w", stateDir, err)
 	}
 
+	// NOTHING IS RECORDED THAT COULD NOT BE READ BACK: a pull mounts only over a record
+	// the next one can act on.
+	payload := own + "\n" + mnt + "\n"
+	if strings.ContainsAny(own, "\n\x00") || len(payload) > mountLimit {
+		return fmt.Errorf("the state directory %q cannot be named in a mount's record", own)
+	}
+
 	_, err = durablefile.Installer{}.Install(stateDir, MountName, 0o600, func(w io.Writer) error {
-		_, err := io.WriteString(w, own+"\n"+mnt+"\n")
+		_, err := io.WriteString(w, payload)
 
 		return err
 	})
