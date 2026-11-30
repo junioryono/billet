@@ -1,0 +1,2701 @@
+{
+  "components": {
+    "schemas": {
+      "api.CacheSummary": {
+        "additionalProperties": false,
+        "description": "CacheSummary is what each cache did for the job, as the node observed it; an empty token was not observed.",
+        "properties": {
+          "actions": {
+            "type": "string"
+          },
+          "bazel": {
+            "type": "string"
+          },
+          "git": {
+            "type": "string"
+          },
+          "go": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "npm": {
+            "type": "string"
+          },
+          "sticky": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actions",
+          "bazel",
+          "git",
+          "go",
+          "image",
+          "npm",
+          "sticky"
+        ],
+        "type": "object"
+      },
+      "api.ErrorBody": {
+        "additionalProperties": false,
+        "description": "ErrorBody is what was refused and why. Code is one word a program reads; Message is billet's own words for a person, and never quotes what a request, GitHub or a guest wrote.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "api.ErrorResponse": {
+        "additionalProperties": false,
+        "description": "ErrorResponse is every refusal's body, the edge's and the API's alike.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/api.ErrorBody"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "api.JobList": {
+        "additionalProperties": false,
+        "description": "JobList is one page of the jobs the caller may see.",
+        "properties": {
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/api.JobSummary"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "next_cursor": {
+            "description": "NextCursor continues the list; empty when it is exhausted. A page shorter than the limit with a cursor is one whose scan reached its budget before it filled: there may be more.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "jobs",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "api.JobSummary": {
+        "additionalProperties": false,
+        "description": "JobSummary is one job as a list shows it. Every empty string and zero is \"not recorded\"; the times are the ledger's, RFC 3339 in UTC.",
+        "properties": {
+          "assigned_at": {
+            "type": "string"
+          },
+          "cache": {
+            "$ref": "#/components/schemas/api.CacheSummary"
+          },
+          "conclusion": {
+            "type": "string"
+          },
+          "disruption": {
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "string"
+          },
+          "job_name": {
+            "type": "string"
+          },
+          "lease": {
+            "type": "string"
+          },
+          "memory_bytes": {
+            "description": "MemoryBytes is the memory the job's lease was charged.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "queued_at": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          },
+          "result_at": {
+            "type": "string"
+          },
+          "run_attempt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "description": "RunID is the workflow run of the job that started; zero while none is known.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "tier": {
+            "type": "string"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/api.UsageSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Usage is what the host measured, null when no report was recorded."
+          },
+          "vcpu": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "workflow_ref": {
+            "description": "WorkflowRef is owner/name/path@ref, as GitHub gave it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "assigned_at",
+          "cache",
+          "conclusion",
+          "disruption",
+          "finished_at",
+          "job_name",
+          "lease",
+          "memory_bytes",
+          "node",
+          "queued_at",
+          "repository",
+          "result",
+          "result_at",
+          "run_attempt",
+          "run_id",
+          "started_at",
+          "tier",
+          "usage",
+          "vcpu",
+          "workflow_ref"
+        ],
+        "type": "object"
+      },
+      "api.ScopeResponse": {
+        "additionalProperties": false,
+        "description": "ScopeResponse is the organisations seen whole and the single repositories seen, each lower-cased.",
+        "properties": {
+          "owners": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "repositories": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "owners",
+          "repositories"
+        ],
+        "type": "object"
+      },
+      "api.SessionResponse": {
+        "additionalProperties": false,
+        "description": "SessionResponse is who a request is for and what they may see.",
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "expires_at": {
+            "description": "ExpiresAt is when the authentication ends, RFC 3339.",
+            "type": "string"
+          },
+          "issuer": {
+            "description": "Issuer is \"github\", or the issuer's identifier.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Kind is how they were authenticated: github or oidc.",
+            "type": "string"
+          },
+          "scope": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/api.ScopeResponse"
+              }
+            ],
+            "description": "Scope is what they may see now, which a recheck can narrow."
+          },
+          "session_id": {
+            "description": "SessionID names the session to its holder and to an operator; empty for a bearer token, which has none.",
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "display_name",
+          "expires_at",
+          "issuer",
+          "kind",
+          "scope",
+          "session_id",
+          "subject"
+        ],
+        "type": "object"
+      },
+      "api.UsageSummary": {
+        "additionalProperties": false,
+        "description": "UsageSummary is the part of a job's usage report a list shows. Unmeasured names the groups the host could not read, whose figures are not zeros.",
+        "properties": {
+          "cpu_system_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cpu_user_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "memory_peak_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unmeasured": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "window_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu_system_us",
+          "cpu_user_us",
+          "memory_peak_bytes",
+          "unmeasured",
+          "window_ms"
+        ],
+        "type": "object"
+      },
+      "guestreport.CaseResult": {
+        "additionalProperties": false,
+        "description": "CaseResult is one test case: its class and its name, what it came to, how long the result file says it took (nil where it does not say, never zero), and the message of its failure or error, cut to MaxCaseMessageBytes. THE MESSAGE IS WHAT THE JOB WROTE TO A FILE, PAST GITHUB'S MASKING. The runner masks what reaches the job's log and not what a test writes to disk, so a message can hold a secret a test printed: it is an operator's to read, and goes nowhere else.",
+        "properties": {
+          "duration_ms": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "guestreport.Dropped": {
+        "additionalProperties": false,
+        "description": "Dropped counts what a Report's bounds left out. FailedNames counts the names cut from suites that were kept; a dropped suite's names go with it.",
+        "properties": {
+          "failed_names": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "steps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suites": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "failed_names",
+          "steps",
+          "suites"
+        ],
+        "type": "object"
+      },
+      "guestreport.DroppedCases": {
+        "additionalProperties": false,
+        "description": "DroppedCases counts the suites and cases a job's results left out past the bounds, a dropped suite's cases with it.",
+        "properties": {
+          "cases": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "suites": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cases",
+          "suites"
+        ],
+        "type": "object"
+      },
+      "guestreport.Gap": {
+        "additionalProperties": false,
+        "description": "Gap is a run of sequence numbers, inclusive, that never arrived.",
+        "properties": {
+          "first_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last_seq": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "first_seq",
+          "last_seq"
+        ],
+        "type": "object"
+      },
+      "guestreport.ProcessRow": {
+        "additionalProperties": false,
+        "description": "ProcessRow is every process of one name: its comm, never its argv, which can hold a secret.",
+        "properties": {
+          "cpu_ticks": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "procs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "read_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rss_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "write_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu_ticks",
+          "name",
+          "procs",
+          "read_bytes",
+          "rss_bytes",
+          "write_bytes"
+        ],
+        "type": "object"
+      },
+      "guestreport.ProcessSample": {
+        "additionalProperties": false,
+        "description": "ProcessSample is the guest's processes over the ProcessInterval that ends at AtMillis, by name: the busiest KeepProcessesByName names in Rows, every other process summed in Other, and the CPU no live process was charged with (a process that exited inside the interval took its share with it) in ResidualCPUTicks.",
+        "properties": {
+          "at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "other": {
+            "$ref": "#/components/schemas/guestreport.ProcessUsage"
+          },
+          "residual_cpu_ticks": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/guestreport.ProcessRow"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "at_ms",
+          "other",
+          "residual_cpu_ticks"
+        ],
+        "type": "object"
+      },
+      "guestreport.ProcessUsage": {
+        "additionalProperties": false,
+        "description": "ProcessUsage is what some processes did over one interval. Procs and RSSBytes are levels at its end (the largest of them, once halved); the rest are what the interval added.",
+        "properties": {
+          "cpu_ticks": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "procs": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "read_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rss_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "write_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu_ticks",
+          "procs",
+          "read_bytes",
+          "rss_bytes",
+          "write_bytes"
+        ],
+        "type": "object"
+      },
+      "guestreport.Report": {
+        "additionalProperties": false,
+        "description": "Report is a job's batches merged in sequence order, as the node keeps it.",
+        "properties": {
+          "agent_cpu_ticks": {
+            "description": "AgentCPUTicks is the agent's own CPU as its last kept batch reported it.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "agent_version": {
+            "type": "string"
+          },
+          "batches": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "conflicts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dropped": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/guestreport.Dropped"
+              }
+            ],
+            "description": "Dropped counts what Merge left out past the report's bounds."
+          },
+          "duplicates": {
+            "description": "Duplicates counts a number received again with the same content, and Conflicts one received again with other content; the first received is kept.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "first_seq": {
+            "description": "FirstSeq and LastSeq are the lowest and highest sequence numbers received. Of the numbers between them, inclusive, Batches were kept, Refused were received and refused, and Missing never arrived; Gaps names the first MaxReportGaps runs of the missing ones. A batch the agent sent after LastSeq is one nobody can count.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/guestreport.Gap"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "last_seq": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "missing": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "processes": {
+            "items": {
+              "$ref": "#/components/schemas/guestreport.ProcessSample"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "refused": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/guestreport.Sample"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "saturated": {
+            "description": "Saturated counts the sums Downsample held at MaxValue because the guest's figures added past it; a process total is exact only while it is zero.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/guestreport.StepMark"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "stride": {
+            "description": "Stride is how many of the agent's samples one kept sample stands for: 1 until Downsample halves them.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "tests": {
+            "items": {
+              "$ref": "#/components/schemas/guestreport.SuiteResult"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "ticks_per_second": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "agent_cpu_ticks",
+          "agent_version",
+          "batches",
+          "conflicts",
+          "dropped",
+          "duplicates",
+          "first_seq",
+          "last_seq",
+          "missing",
+          "refused",
+          "saturated",
+          "stride",
+          "ticks_per_second"
+        ],
+        "type": "object"
+      },
+      "guestreport.Sample": {
+        "additionalProperties": false,
+        "description": "Sample is the guest's totals at one instant, every SampleInterval. Every field but the three memory levels is a counter since the guest booted, so the difference of two samples is what happened between them and dropping the samples between two loses resolution but never a total.",
+        "properties": {
+          "at_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cpu_busy_ticks": {
+            "description": "CPUBusyTicks and CPUTotalTicks are /proc/stat's cpu line: every column but idle and iowait, and every column.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "cpu_total_ticks": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "disk_read_bytes": {
+            "description": "Disk is vda's line of /proc/diskstats, and net is eth0's.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "disk_write_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "mem_available_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "mem_cached_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "mem_used_bytes": {
+            "description": "The memory levels are /proc/meminfo's: MemTotal less MemAvailable, then MemAvailable, then Cached.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_rx_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_tx_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "at_ms",
+          "cpu_busy_ticks",
+          "cpu_total_ticks",
+          "disk_read_bytes",
+          "disk_write_bytes",
+          "mem_available_bytes",
+          "mem_cached_bytes",
+          "mem_used_bytes",
+          "net_rx_bytes",
+          "net_tx_bytes"
+        ],
+        "type": "object"
+      },
+      "guestreport.StepMark": {
+        "additionalProperties": false,
+        "description": "StepMark is a step's start as the runner's diagnostic log records it: the step's display name as the log gives it, and the log line's time, which is whole seconds (Unix seconds on the guest's clock). The log numbers no step; GitHub's own record of the job's steps is the authority for numbers and conclusions.",
+        "properties": {
+          "at_s": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "at_s",
+          "name"
+        ],
+        "type": "object"
+      },
+      "guestreport.SuiteCases": {
+        "additionalProperties": false,
+        "description": "SuiteCases is one test suite's cases, which a batch of SchemaCases carries in the agent's last batch beside the suite counts of SchemaBase. Complete says Cases holds every case the suite counted, so a name the list does not hold did not run in it. Without it a name's absence says nothing.",
+        "properties": {
+          "cases": {
+            "description": "Cases are in the result file's order, or what is left of it.",
+            "items": {
+              "$ref": "#/components/schemas/guestreport.CaseResult"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "complete": {
+            "type": "boolean"
+          },
+          "errors": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failures": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "skipped": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tests": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "complete",
+          "errors",
+          "failures",
+          "name",
+          "skipped",
+          "tests"
+        ],
+        "type": "object"
+      },
+      "guestreport.SuiteResult": {
+        "additionalProperties": false,
+        "description": "SuiteResult is one test suite's result file. Failed names some of the failed and errored tests, at most MaxFailedNames, each cut to MaxFailedNameBytes.",
+        "properties": {
+          "errors": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "failed": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "failures": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "skipped": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "tests": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "errors",
+          "failures",
+          "name",
+          "skipped",
+          "tests"
+        ],
+        "type": "object"
+      },
+      "guestreport.TestResults": {
+        "additionalProperties": false,
+        "description": "TestResults is a job's suites and cases as the ledger keeps them, past the guest report's own retention. Dropped counts what the bounds left out.",
+        "properties": {
+          "dropped": {
+            "$ref": "#/components/schemas/guestreport.DroppedCases"
+          },
+          "suites": {
+            "items": {
+              "$ref": "#/components/schemas/guestreport.SuiteCases"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "dropped"
+        ],
+        "type": "object"
+      },
+      "jobrecord.Cache": {
+        "additionalProperties": false,
+        "description": "Cache is each cache's token for one job, verbatim.",
+        "properties": {
+          "actions": {
+            "type": "string"
+          },
+          "bazel": {
+            "type": "string"
+          },
+          "git": {
+            "type": "string"
+          },
+          "go": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "image_generation": {
+            "type": "string"
+          },
+          "npm": {
+            "type": "string"
+          },
+          "sticky": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "actions",
+          "bazel",
+          "git",
+          "go",
+          "image",
+          "image_generation",
+          "npm",
+          "sticky"
+        ],
+        "type": "object"
+      },
+      "jobrecord.EgressJSON": {
+        "additionalProperties": false,
+        "description": "EgressJSON is the job's network in its record.",
+        "properties": {
+          "denied": {
+            "items": {
+              "$ref": "#/components/schemas/lease.EgressDenial"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "denied_packets": {
+            "description": "DeniedPackets counts every IPv4 packet refused, OutsideResolverPackets the part of them that was DNS to another resolver, IPv6Packets every IPv6 packet refused, and Denied the destinations kept, most packets first.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "incomplete": {
+            "description": "Incomplete says these are a lower bound: the resolver did not watch the guest from its start, more was asked than is kept, or a count could not be read.",
+            "type": "boolean"
+          },
+          "ipv6_packets": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "listed": {
+            "description": "Listed says the job's tier had an allowlist; false is an open tier, whose names were recorded and whose packets were not judged.",
+            "type": "boolean"
+          },
+          "names": {
+            "description": "Names is what each address answered for.",
+            "items": {
+              "$ref": "#/components/schemas/lease.EgressNames"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "node": {
+            "type": "string"
+          },
+          "outside_resolver_packets": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "queries": {
+            "description": "Queries counts what the guest asked its resolver, RefusedQueries those a list refused without forwarding, and RefusedNames the ones kept, most asked first.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "recorded_at": {
+            "type": "string"
+          },
+          "refused_names": {
+            "items": {
+              "$ref": "#/components/schemas/lease.EgressRefusal"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "refused_queries": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "denied_packets",
+          "incomplete",
+          "ipv6_packets",
+          "listed",
+          "node",
+          "outside_resolver_packets",
+          "queries",
+          "recorded_at",
+          "refused_queries"
+        ],
+        "type": "object"
+      },
+      "jobrecord.EnergyEstimateJSON": {
+        "additionalProperties": false,
+        "description": "EnergyEstimateJSON is a job's estimate in its record: the figure, what the model was given, and its coefficients.",
+        "properties": {
+          "assumed_utilization": {
+            "type": "number"
+          },
+          "duration_seconds": {
+            "type": "number"
+          },
+          "joules": {
+            "type": "number"
+          },
+          "max_watts_per_vcpu": {
+            "type": "number"
+          },
+          "method": {
+            "type": "string"
+          },
+          "min_watts_per_vcpu": {
+            "type": "number"
+          },
+          "vcpu": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "assumed_utilization",
+          "duration_seconds",
+          "joules",
+          "max_watts_per_vcpu",
+          "method",
+          "min_watts_per_vcpu",
+          "vcpu"
+        ],
+        "type": "object"
+      },
+      "jobrecord.GapJSON": {
+        "additionalProperties": false,
+        "description": "GapJSON is one interval the series did not see.",
+        "properties": {
+          "cause": {
+            "type": "string"
+          },
+          "from": {
+            "type": "string"
+          },
+          "ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cause",
+          "from",
+          "ms",
+          "to"
+        ],
+        "type": "object"
+      },
+      "jobrecord.GuestChannelJSON": {
+        "additionalProperties": false,
+        "description": "GuestChannelJSON is the row's own fields. An empty time is one the node did not record.",
+        "properties": {
+          "accepted": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "agent_version": {
+            "type": "string"
+          },
+          "codec": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "dropped_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "encoded_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "final_seen": {
+            "type": "boolean"
+          },
+          "first_received": {
+            "type": "string"
+          },
+          "hello": {
+            "type": "boolean"
+          },
+          "last_received": {
+            "type": "string"
+          },
+          "node": {
+            "type": "string"
+          },
+          "node_restarted": {
+            "type": "boolean"
+          },
+          "recorded_at": {
+            "type": "string"
+          },
+          "refused": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "schema": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "accepted",
+          "agent_version",
+          "codec",
+          "dropped_bytes",
+          "encoded_bytes",
+          "final_seen",
+          "first_received",
+          "hello",
+          "last_received",
+          "node",
+          "node_restarted",
+          "recorded_at",
+          "refused",
+          "schema"
+        ],
+        "type": "object"
+      },
+      "jobrecord.GuestJSON": {
+        "additionalProperties": false,
+        "description": "GuestJSON is the guest member of a job's record: null when no row was recorded.",
+        "properties": {
+          "channel": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.GuestChannelJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Channel is what the node counted, null when the row could not be read."
+          },
+          "notice": {
+            "type": "string"
+          },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/guestreport.Report"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Report is the guest's decoded report, null when there is none to show."
+          },
+          "verdict": {
+            "type": "string"
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "channel",
+          "notice",
+          "report",
+          "verdict",
+          "why"
+        ],
+        "type": "object"
+      },
+      "jobrecord.PredictionJSON": {
+        "additionalProperties": false,
+        "description": "PredictionJSON is a job's prediction in its record. RuntimeSeconds and ErrorSeconds are null while the job has no runtime.",
+        "properties": {
+          "error_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "level": {
+            "type": "string"
+          },
+          "median_seconds": {
+            "type": "number"
+          },
+          "p90_seconds": {
+            "type": "number"
+          },
+          "runtime_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "samples": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "error_seconds",
+          "level",
+          "median_seconds",
+          "p90_seconds",
+          "runtime_seconds",
+          "samples"
+        ],
+        "type": "object"
+      },
+      "jobrecord.Record": {
+        "additionalProperties": false,
+        "description": "Record is one job's record, for a program. An empty string is a field the ledger has no value for.",
+        "properties": {
+          "assigned_at": {
+            "type": "string"
+          },
+          "bought_at": {
+            "type": "string"
+          },
+          "cache": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.Cache"
+              }
+            ],
+            "description": "Cache is what each cache did for the job, as the node observed it; an empty token was not observed."
+          },
+          "conclusion": {
+            "type": "string"
+          },
+          "custody_at": {
+            "type": "string"
+          },
+          "detail_retired_at": {
+            "description": "DetailRetiredAt is when the job's series, destinations and guest report were deleted past the deployment's retention, empty while they are kept.",
+            "type": "string"
+          },
+          "disrupted_at": {
+            "type": "string"
+          },
+          "disruption": {
+            "type": "string"
+          },
+          "egress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.EgressJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Egress is what the host saw of the job's network, null when no row was recorded, and EgressUnreadable why a row that was could not be read."
+          },
+          "egress_unreadable": {
+            "type": "string"
+          },
+          "energy_estimate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.EnergyEstimateJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "EnergyEstimate is the energy cloudenergy's model gives a job on a bought shape that no host measured, null for every other job. It is never a measurement and never part of Usage."
+          },
+          "event": {
+            "type": "string"
+          },
+          "failure_reason": {
+            "description": "FailureReason is why billet failed the lease, and Disruption what its own infrastructure did to the job, with when; empty when none was recorded.",
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "string"
+          },
+          "github_job_id": {
+            "type": "string"
+          },
+          "github_queued_at": {
+            "description": "GitHubQueuedAt, GitHubScaleSetAssignedAt and GitHubRunnerAssignedAt are GitHub's clock; BoughtAt is when billet bought the lease, on billet's.",
+            "type": "string"
+          },
+          "github_run_id": {
+            "description": "GitHubRunID is the run of the job that started, which for a pooled runner may differ from RunID, the run the lease was assigned; zero is not recorded.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "github_runner_assigned_at": {
+            "type": "string"
+          },
+          "github_scale_set_assigned_at": {
+            "type": "string"
+          },
+          "guest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.GuestJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Guest is what the job's own VM reported, null when no row was recorded."
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "head_sha": {
+            "description": "HeadSHA and HeadBranch are the commit and branch from GitHub's record of the job.",
+            "type": "string"
+          },
+          "holder_incarnation": {
+            "type": "string"
+          },
+          "job_name": {
+            "type": "string"
+          },
+          "launch_incarnation": {
+            "type": "string"
+          },
+          "launched_at": {
+            "description": "LaunchedAt, RegisteredAt, CustodyAt, TeardownAt and QuarantinedAt are when the lease first entered each part of its life, on billet's clock; an empty one was never entered or not recorded.",
+            "type": "string"
+          },
+          "lease": {
+            "type": "string"
+          },
+          "memory_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "prediction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.PredictionJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Prediction is what a controller refreshing hourly would have predicted the job's runtime to be when it started, beside the runtime and the error once it finished; null for a job that never started."
+          },
+          "prediction_unavailable": {
+            "description": "PredictionUnavailable is why there is no prediction when the history could not be read, and absent otherwise.",
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "quarantined_at": {
+            "type": "string"
+          },
+          "queued_at": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "request_id": {
+            "description": "RequestID is GitHub's runner request id, zero for a pooled lease, whose negative id is billet's own scheduler identity and nothing GitHub shows.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "rerun_attempt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rerun_decided_at": {
+            "type": "string"
+          },
+          "rerun_decision": {
+            "description": "RerunDecision is what became of the job's chance of a re-run, with when and against which attempt; empty and zero until one is decided.",
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          },
+          "run_attempt": {
+            "description": "RunAttempt is which attempt of that run the job was, from GitHub's REST record; zero is not recorded, never a first attempt.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "run_id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "runner_id": {
+            "description": "RunnerID is GitHub's id for the runner registered, zero when none was recorded; LaunchIncarnation is the node process that launched the job and HolderIncarnation the one the ledger last recorded holding its compute, which for a quarantined lease is the holder before the quarantine.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "teardown_at": {
+            "type": "string"
+          },
+          "tests": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.TestsJSON"
+              }
+            ],
+            "description": "Tests is the test suites and cases the job's own VM reported."
+          },
+          "tier": {
+            "type": "string"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.UsageJSON"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vcpu": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.WindowJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Window is present only when a window was asked for."
+          },
+          "workflow_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assigned_at",
+          "bought_at",
+          "cache",
+          "conclusion",
+          "custody_at",
+          "detail_retired_at",
+          "disrupted_at",
+          "disruption",
+          "egress",
+          "energy_estimate",
+          "event",
+          "failure_reason",
+          "finished_at",
+          "github_job_id",
+          "github_queued_at",
+          "github_run_id",
+          "github_runner_assigned_at",
+          "github_scale_set_assigned_at",
+          "guest",
+          "head_branch",
+          "head_sha",
+          "holder_incarnation",
+          "job_name",
+          "launch_incarnation",
+          "launched_at",
+          "lease",
+          "memory_bytes",
+          "node",
+          "prediction",
+          "provider",
+          "quarantined_at",
+          "queued_at",
+          "registered_at",
+          "repository",
+          "request_id",
+          "rerun_attempt",
+          "rerun_decided_at",
+          "rerun_decision",
+          "result",
+          "run_attempt",
+          "run_id",
+          "runner_id",
+          "started_at",
+          "teardown_at",
+          "tests",
+          "tier",
+          "usage",
+          "vcpu",
+          "workflow_ref"
+        ],
+        "type": "object"
+      },
+      "jobrecord.RecordForReader": {
+        "additionalProperties": false,
+        "description": "Record is one job's record, for a program. An empty string is a field the ledger has no value for.",
+        "properties": {
+          "assigned_at": {
+            "type": "string"
+          },
+          "bought_at": {
+            "type": "string"
+          },
+          "cache": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.Cache"
+              }
+            ],
+            "description": "Cache is what each cache did for the job, as the node observed it; an empty token was not observed."
+          },
+          "conclusion": {
+            "type": "string"
+          },
+          "custody_at": {
+            "type": "string"
+          },
+          "detail_retired_at": {
+            "description": "DetailRetiredAt is when the job's series, destinations and guest report were deleted past the deployment's retention, empty while they are kept.",
+            "type": "string"
+          },
+          "disrupted_at": {
+            "type": "string"
+          },
+          "disruption": {
+            "type": "string"
+          },
+          "egress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.EgressJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Egress is what the host saw of the job's network, null when no row was recorded, and EgressUnreadable why a row that was could not be read."
+          },
+          "egress_unreadable": {
+            "type": "string"
+          },
+          "energy_estimate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.EnergyEstimateJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "EnergyEstimate is the energy cloudenergy's model gives a job on a bought shape that no host measured, null for every other job. It is never a measurement and never part of Usage."
+          },
+          "event": {
+            "type": "string"
+          },
+          "failure_reason": {
+            "description": "FailureReason is why billet failed the lease, and Disruption what its own infrastructure did to the job, with when; empty when none was recorded.",
+            "type": "string"
+          },
+          "finished_at": {
+            "type": "string"
+          },
+          "github_job_id": {
+            "type": "string"
+          },
+          "github_queued_at": {
+            "description": "GitHubQueuedAt, GitHubScaleSetAssignedAt and GitHubRunnerAssignedAt are GitHub's clock; BoughtAt is when billet bought the lease, on billet's.",
+            "type": "string"
+          },
+          "github_run_id": {
+            "description": "GitHubRunID is the run of the job that started, which for a pooled runner may differ from RunID, the run the lease was assigned; zero is not recorded.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "github_runner_assigned_at": {
+            "type": "string"
+          },
+          "github_scale_set_assigned_at": {
+            "type": "string"
+          },
+          "guest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.GuestJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Guest is what the job's own VM reported, null when no row was recorded."
+          },
+          "head_branch": {
+            "type": "string"
+          },
+          "head_sha": {
+            "description": "HeadSHA and HeadBranch are the commit and branch from GitHub's record of the job.",
+            "type": "string"
+          },
+          "job_name": {
+            "type": "string"
+          },
+          "launched_at": {
+            "description": "LaunchedAt, RegisteredAt, CustodyAt, TeardownAt and QuarantinedAt are when the lease first entered each part of its life, on billet's clock; an empty one was never entered or not recorded.",
+            "type": "string"
+          },
+          "lease": {
+            "type": "string"
+          },
+          "memory_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "prediction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.PredictionJSON"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Prediction is what a controller refreshing hourly would have predicted the job's runtime to be when it started, beside the runtime and the error once it finished; null for a job that never started."
+          },
+          "prediction_unavailable": {
+            "description": "PredictionUnavailable is why there is no prediction when the history could not be read, and absent otherwise.",
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "quarantined_at": {
+            "type": "string"
+          },
+          "queued_at": {
+            "type": "string"
+          },
+          "registered_at": {
+            "type": "string"
+          },
+          "repository": {
+            "type": "string"
+          },
+          "rerun_attempt": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rerun_decided_at": {
+            "type": "string"
+          },
+          "rerun_decision": {
+            "description": "RerunDecision is what became of the job's chance of a re-run, with when and against which attempt; empty and zero until one is decided.",
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          },
+          "run_attempt": {
+            "description": "RunAttempt is which attempt of that run the job was, from GitHub's REST record; zero is not recorded, never a first attempt.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "runner_id": {
+            "description": "RunnerID is GitHub's id for the runner registered, zero when none was recorded; LaunchIncarnation is the node process that launched the job and HolderIncarnation the one the ledger last recorded holding its compute, which for a quarantined lease is the holder before the quarantine.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "started_at": {
+            "type": "string"
+          },
+          "teardown_at": {
+            "type": "string"
+          },
+          "tests": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.TestsJSON"
+              }
+            ],
+            "description": "Tests is the test suites and cases the job's own VM reported."
+          },
+          "tier": {
+            "type": "string"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.UsageJSON"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vcpu": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "workflow_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "assigned_at",
+          "bought_at",
+          "cache",
+          "conclusion",
+          "custody_at",
+          "detail_retired_at",
+          "disrupted_at",
+          "disruption",
+          "egress",
+          "energy_estimate",
+          "event",
+          "failure_reason",
+          "finished_at",
+          "github_job_id",
+          "github_queued_at",
+          "github_run_id",
+          "github_runner_assigned_at",
+          "github_scale_set_assigned_at",
+          "guest",
+          "head_branch",
+          "head_sha",
+          "job_name",
+          "launched_at",
+          "lease",
+          "memory_bytes",
+          "node",
+          "prediction",
+          "provider",
+          "quarantined_at",
+          "queued_at",
+          "registered_at",
+          "repository",
+          "rerun_attempt",
+          "rerun_decided_at",
+          "rerun_decision",
+          "result",
+          "run_attempt",
+          "runner_id",
+          "started_at",
+          "teardown_at",
+          "tests",
+          "tier",
+          "usage",
+          "vcpu",
+          "workflow_ref"
+        ],
+        "type": "object"
+      },
+      "jobrecord.SeriesJSON": {
+        "additionalProperties": false,
+        "description": "SeriesJSON is the series' account of its own sampling in a JSON record: its first and last sample on the host's clock, how many samples it holds, how long it did not see in all, and each interval it did not see, the first MaxGapsListed of them, with GapsMore the count past those.",
+        "properties": {
+          "first": {
+            "type": "string"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/jobrecord.GapJSON"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "gaps_more": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "last": {
+            "type": "string"
+          },
+          "samples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "unseen_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "first",
+          "gaps",
+          "gaps_more",
+          "last",
+          "samples",
+          "unseen_ms"
+        ],
+        "type": "object"
+      },
+      "jobrecord.TestsJSON": {
+        "additionalProperties": false,
+        "description": "TestsJSON is the tests member of a job's record: Results is null with Why saying why, and Notice labels them as the guest's.",
+        "properties": {
+          "notice": {
+            "type": "string"
+          },
+          "results": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/guestreport.TestResults"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "why": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "notice",
+          "results"
+        ],
+        "type": "object"
+      },
+      "jobrecord.UsageJSON": {
+        "additionalProperties": false,
+        "description": "UsageJSON is what the host measured. Groups answers for every group, with the OOM count unmeasured whenever memory is, so a reader never re-derives which zeros were read. Series is the per-sample series' account of its own sampling, null when none is on the host's clock, and SeriesUnavailable then says why: none was recorded, it has no clock, or it could not be read.",
+        "properties": {
+          "counters": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/lease.JobCounters"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Counters is what the CPU's hardware counters saw the job's vCPU threads do; nil when the host counted nothing (node.monitoring.perf off, a backend with no vCPU threads, or a plane below the wire that carries them)."
+          },
+          "cpu_full_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cpu_some_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cpu_system_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cpu_user_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "destinations": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/lease.JobDestinations"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Destinations is the job's traffic by destination; nil when the host did not total it (node.monitoring.flows off, a backend other than firecracker, a job whose flows could not be followed, or a plane below the wire that carries them), which is not a job that sent nothing."
+          },
+          "disk_read_bytes": {
+            "description": "Disk bytes are the cgroup's io.stat: IO that missed the host's page cache, plus writeback, not what the guest asked for.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "disk_write_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "energy_active_uj": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "energy_idle_uj": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "energy_source": {
+            "type": "string"
+          },
+          "guest_cpu_us": {
+            "description": "GuestCPUMicros is time the VMM's vCPU threads ran, and VMMCPUMicros the time its other threads did: emulation and IO, the virtualization's cost.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "interval_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "io_full_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "io_some_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "measured": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "memory_full_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "memory_peak_bytes": {
+            "description": "MemoryPeakBytes is the cgroup's memory.peak: for a microVM, the guest memory it touched plus the VMM and page cache, which does not fall when the guest frees memory.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "memory_some_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_rx_bytes": {
+            "description": "Net fields are the guest's view: received is what reached the guest.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_rx_packets": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_tx_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_tx_packets": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "node": {
+            "type": "string"
+          },
+          "oom_kills": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "recorded_at": {
+            "type": "string"
+          },
+          "samples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "series": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.SeriesJSON"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "series_unavailable": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "unmeasured": {
+            "description": "Unmeasured names the groups the host could not read, whose fields are zero for that reason rather than measured as zero.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "vmm_cpu_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "window_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cpu_full_us",
+          "cpu_some_us",
+          "cpu_system_us",
+          "cpu_user_us",
+          "disk_read_bytes",
+          "disk_write_bytes",
+          "energy_active_uj",
+          "energy_idle_uj",
+          "guest_cpu_us",
+          "interval_ms",
+          "io_full_us",
+          "io_some_us",
+          "measured",
+          "memory_full_us",
+          "memory_peak_bytes",
+          "memory_some_us",
+          "net_rx_bytes",
+          "net_rx_packets",
+          "net_tx_bytes",
+          "net_tx_packets",
+          "node",
+          "oom_kills",
+          "recorded_at",
+          "samples",
+          "series",
+          "source",
+          "vmm_cpu_us",
+          "window_ms"
+        ],
+        "type": "object"
+      },
+      "jobrecord.WindowJSON": {
+        "additionalProperties": false,
+        "description": "WindowJSON is what the lease's series shows in a window of wall time, integrated as a step's usage is. Usage is null when the series cannot say, and Unavailable says why: could-not-tell is never a row of zeros. USAGE SPLITS THE EDGE INTERVALS BY TIME, which is a guess about when inside an interval the counters moved: a burst inside one interval is given to the window in proportion to the overlap, whatever side of the edge it fell on. Inner and Outer are what the series knows for certain, the whole sample intervals inside the window and the whole ones overlapping it, so the true figure lies between them; either is null when no such span of samples exists. Gaps are the intervals inside the window the series did not see, cut to it, which is what keeps Usage's covered_ms short of its span_ms.",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "gaps": {
+            "items": {
+              "$ref": "#/components/schemas/jobrecord.GapJSON"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "gaps_more": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "inner": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.WindowSpanJSON"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "outer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.WindowSpanJSON"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to": {
+            "type": "string"
+          },
+          "unavailable": {
+            "type": "string"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/jobrecord.WindowUsageJSON"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "gaps",
+          "gaps_more",
+          "inner",
+          "outer",
+          "to",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "jobrecord.WindowSpanJSON": {
+        "additionalProperties": false,
+        "description": "WindowSpanJSON is a span of whole sample intervals and its usage.",
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "to": {
+            "type": "string"
+          },
+          "usage": {
+            "$ref": "#/components/schemas/jobrecord.WindowUsageJSON"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "usage"
+        ],
+        "type": "object"
+      },
+      "jobrecord.WindowUsageJSON": {
+        "additionalProperties": false,
+        "description": "WindowUsageJSON is the usage over the covered part of the window. Complete is true only when the series covers all of it; otherwise every quantity is over CoveredMillis, not the whole span.",
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "covered_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "cpu_us": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "disk_read_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "disk_write_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "energy_active_uj": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "memory_peak_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_rx_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "net_tx_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "samples": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "span_ms": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "complete",
+          "covered_ms",
+          "cpu_us",
+          "disk_read_bytes",
+          "disk_write_bytes",
+          "energy_active_uj",
+          "memory_peak_bytes",
+          "net_rx_bytes",
+          "net_tx_bytes",
+          "samples",
+          "span_ms"
+        ],
+        "type": "object"
+      },
+      "lease.DestinationOpening": {
+        "additionalProperties": false,
+        "description": "DestinationOpening is the traffic of the connections a job opened to one destination in one bucket of time.",
+        "properties": {
+          "connections": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "ordinal": {
+            "description": "Ordinal is the destination's index in Destinations, or MaxJobDestinations for the traffic beyond them, as the ledger numbers the rows.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "received_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sent_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "start": {
+            "description": "Start is the bucket's start, in Unix seconds, a multiple of the report's OpeningSeconds.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connections",
+          "ordinal",
+          "received_bytes",
+          "sent_bytes",
+          "start"
+        ],
+        "type": "object"
+      },
+      "lease.EgressDenial": {
+        "additionalProperties": false,
+        "description": "EgressDenial is a destination the host refused a guest, and how many packets.",
+        "properties": {
+          "addr": {
+            "type": "string"
+          },
+          "packets": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "port": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "protocol": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "addr",
+          "packets",
+          "port",
+          "protocol"
+        ],
+        "type": "object"
+      },
+      "lease.EgressNames": {
+        "additionalProperties": false,
+        "description": "EgressNames is what one address answered for.",
+        "properties": {
+          "addr": {
+            "type": "string"
+          },
+          "names": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "addr",
+          "names"
+        ],
+        "type": "object"
+      },
+      "lease.EgressRefusal": {
+        "additionalProperties": false,
+        "description": "EgressRefusal is a name a list refused a guest, and how many times.",
+        "properties": {
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "count",
+          "name"
+        ],
+        "type": "object"
+      },
+      "lease.JobCounters": {
+        "additionalProperties": false,
+        "description": "JobCounters is what the CPU's hardware counters saw a job's vCPU threads do, guest and host mode both, from when the node first saw each thread. A nil field is an event the host could not count on every vCPU thread for all of that time, never zero: a CPU without the event, a group the kernel never scheduled, a thread that could not be opened.",
+        "properties": {
+          "branch_misses": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cache_misses": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cache_references": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "cycles": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "frontend_stall_cycles": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "FrontendStallCycles are cycles the frontend issued nothing."
+          },
+          "instructions": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "lease.JobDestination": {
+        "additionalProperties": false,
+        "description": "JobDestination is the traffic a job exchanged with one remote address, from the guest's side.",
+        "properties": {
+          "addr": {
+            "type": "string"
+          },
+          "connections": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "received_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sent_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "slow_replies": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "slowest_reply_ms": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "timed_replies": {
+            "description": "TimedReplies is how many of the answered connections had their wait for a first reply timed, SlowReplies how many of those waited longer than SlowReplyMillis, and SlowestReplyMillis the longest of their waits. Kept only where the report's RepliesTimed says so.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "unanswered": {
+            "description": "Unanswered is how many of Connections the guest sent on and got no packet back from: a SYN nothing answered, or a datagram, a DNS query among them, with no reply. Counted only where the report's UnansweredCounted says so.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "connections",
+          "received_bytes",
+          "sent_bytes"
+        ],
+        "type": "object"
+      },
+      "lease.JobDestinations": {
+        "additionalProperties": false,
+        "description": "JobDestinations is what a job's traffic came to by destination, read from the host's connection tracker. ATTRIBUTED BY THE GUEST'S SOURCE ADDRESS, which a root guest can forge on a host that does not drop spoofed packets: the totals are for people to read, and nothing is decided from them.",
+        "properties": {
+          "destinations": {
+            "description": "Destinations, largest total first, at most MaxJobDestinations.",
+            "items": {
+              "$ref": "#/components/schemas/lease.JobDestination"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "incomplete": {
+            "description": "Incomplete says flows may have been missed, so every total is a lower bound.",
+            "type": "boolean"
+          },
+          "opening_seconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "openings": {
+            "description": "Openings is the same traffic split by when each connection opened: per destination, per bucket of OpeningSeconds, so a report can say which step of the job talked to which destination. Empty, with OpeningSeconds zero, from a node or a wire before VersionDestinationOpenings, which says nothing of when. BY WHEN A CONNECTION OPENED, NOT WHEN ITS BYTES MOVED: the host's tracker keeps a connection's totals and not their times, so a connection open across two steps is counted in the one it opened in.",
+            "items": {
+              "$ref": "#/components/schemas/lease.DestinationOpening"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "other": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/lease.JobDestination"
+              }
+            ],
+            "description": "Other is the traffic to every destination beyond the ones named; its Addr is empty."
+          },
+          "replies_timed": {
+            "description": "RepliesTimed says each destination's first replies were timed, so a zero SlowReplies there is a destination that answered within SlowReplyMillis every time it was timed; false, from a node or a wire before it or a job whose reply events were not all read, says nothing about how fast anything answered.",
+            "type": "boolean"
+          },
+          "tap": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/lease.TapTotals"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Tap is the guest's tap's own totals, read when the job's last sample was taken; nil when the tap was not read."
+          },
+          "unanswered_counted": {
+            "description": "UnansweredCounted says each destination's Unanswered was counted, so a zero there is a destination that answered everything; false, from a node or a wire before it, says nothing about what went unanswered.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "incomplete",
+          "other"
+        ],
+        "type": "object"
+      },
+      "lease.TapTotals": {
+        "additionalProperties": false,
+        "description": "TapTotals is what the guest's tap counted, from the guest's side, with each packet's Ethernet header taken off so it compares with what the connection tracker counts. A COMPARISON OF TWO COUNTERS READ A MOMENT APART, not a measurement of what was missed: the tap is read before the destroy and the flows after it.",
+        "properties": {
+          "received_bytes": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sent_bytes": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "received_bytes",
+          "sent_bytes"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "bearerFormat": "JWT",
+        "description": "a token from an OpenID Connect issuer the control plane is configured to trust",
+        "scheme": "bearer",
+        "type": "http"
+      },
+      "session": {
+        "description": "a browser's session, from signing in at /auth/github/start or /auth/oidc/{name}/start",
+        "in": "cookie",
+        "name": "__Host-billet-session",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "What the app, and programs acting for a person, read from a billet control plane (ADR-034). Every route answers only for the repositories the caller may see; a job in another is answered as one that does not exist.",
+    "title": "billet control plane API",
+    "version": "1"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/jobs": {
+      "get": {
+        "operationId": "listJobs",
+        "parameters": [
+          {
+            "description": "only this repository, owner/name, compared without case",
+            "in": "query",
+            "name": "repository",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "only this workflow, owner/name/path for every ref or with @ref for one; its owner and name compared without case",
+            "in": "query",
+            "name": "workflow",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "only this tier",
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "only jobs billet was assigned at or after this time; default seven days before until",
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "only jobs billet was assigned before this time; default now",
+            "in": "query",
+            "name": "until",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "at most this many jobs, 1 to 200; default 50",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "format": "int32",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "where the previous page's next_cursor says to continue",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.JobList"
+                }
+              }
+            },
+            "description": "The jobs the caller may see, newest assignment first"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "The jobs the caller may see, newest assignment first"
+      }
+    },
+    "/api/v1/jobs/{lease}": {
+      "get": {
+        "operationId": "getJob",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "lease",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/jobrecord.RecordForReader"
+                }
+              }
+            },
+            "description": "One job's record"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "nothing the caller may see is there"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "One job's record"
+      }
+    },
+    "/api/v1/session": {
+      "get": {
+        "operationId": "getSession",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.SessionResponse"
+                }
+              }
+            },
+            "description": "Who the request is for and what they may see"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "summary": "Who the request is for and what they may see"
+      }
+    }
+  },
+  "security": [
+    {
+      "session": []
+    },
+    {
+      "bearer": []
+    }
+  ]
+}
