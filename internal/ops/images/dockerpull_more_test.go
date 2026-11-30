@@ -1126,7 +1126,7 @@ func TestAStagingResolvesThroughAPartMadeMeanwhile(t *testing.T) {
 	// Made between the first resolve and the look at it.
 	lstatPath = func(path string) (os.FileInfo, error) {
 		if path == staging {
-			if err := os.Mkdir(staging, 0o700); err != nil {
+			if err := os.Mkdir(staging, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 				return nil, err
 			}
 		}
@@ -1171,5 +1171,37 @@ func TestAStagingResolvesThroughAPartMadeMeanwhile(t *testing.T) {
 
 	if got, err := resolveExisting(link); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("a link whose target could not be read resolved as %q, %v", got, err)
+	}
+
+	// A PARENT MADE A LINK MEANWHILE, to a place where the rest is a link already: the
+	// answer is worked out again, and keeps no link.
+	resolveLinks = resolve
+	target, final := filepath.Join(base, "target2"), filepath.Join(base, "final")
+
+	for _, dir := range []string{target, final} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.Symlink(final, filepath.Join(target, "staging")); err != nil {
+		t.Fatal(err)
+	}
+
+	parent := filepath.Join(base, "new")
+	lstatPath = func(path string) (os.FileInfo, error) {
+		if path == parent {
+			if _, err := lstat(parent); errors.Is(err, fs.ErrNotExist) {
+				if err := os.Symlink(target, parent); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		return lstat(path)
+	}
+
+	if got, err := resolveExisting(filepath.Join(parent, "staging")); err != nil || got != final {
+		t.Fatalf("a staging whose parent became a link meanwhile resolved as %q, %v, want %q", got, err, final)
 	}
 }

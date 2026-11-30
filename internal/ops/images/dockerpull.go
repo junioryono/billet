@@ -152,6 +152,59 @@ type dockerPullOptions struct {
 // keeps the rest as it is: a staging directory not made yet, which nothing may be made
 // before a pull is sure it will run, still resolves through its parents.
 func resolveExisting(path string) (string, error) {
+	// HELD TO WHAT IT PROMISES, whatever changed while it ran: an answer is kept only
+	// when its existing part resolves to itself, and is otherwise worked out again.
+	for range 3 {
+		out, err := resolveOnce(path)
+		if err != nil {
+			return "", err
+		}
+
+		clean, err := noLinkInExisting(out)
+		if err != nil {
+			return "", err
+		}
+
+		if clean {
+			return out, nil
+		}
+	}
+
+	return "", fmt.Errorf("%s changed while it was being resolved", path)
+}
+
+// noLinkInExisting reports whether the part of p that exists resolves to itself, so no
+// link is in it; the rest does not exist, so is no link either.
+func noLinkInExisting(p string) (bool, error) {
+	for dir := p; ; dir = filepath.Dir(dir) {
+		_, err := lstatPath(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			if filepath.Dir(dir) == dir {
+				return false, nil
+			}
+
+			continue
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("cannot read %s: %w", dir, err)
+		}
+
+		resolved, err := resolveLinks(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+
+		if err != nil {
+			return false, fmt.Errorf("cannot resolve %s: %w", dir, err)
+		}
+
+		return resolved == dir, nil
+	}
+}
+
+// resolveOnce is one pass of resolveExisting.
+func resolveOnce(path string) (string, error) {
 	var rest []string
 
 	for dir := path; ; dir = filepath.Dir(dir) {
