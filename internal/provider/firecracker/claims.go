@@ -474,6 +474,9 @@ type resources struct {
 	// Workspace is a workspace's network, nil for a guest on a bridge. Recorded before
 	// any of it is made; its veth is named after Tap's index, which Tap's claim reserves.
 	Workspace *workspaceRecord `json:"workspace,omitempty"`
+	// Checkout is a workspace's checkout volume, recorded before it is mapped here, so
+	// a teardown lets go of its mapping once the VMM is gone (#976).
+	Checkout string `json:"checkout,omitempty"`
 }
 
 // claimResources takes everything the host allocates for one microVM and records it

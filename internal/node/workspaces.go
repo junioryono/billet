@@ -423,18 +423,19 @@ func (r *Runner) workspaceLaunch(
 		return errors.New("a workspace starts from a golden, and the command names none")
 	}
 
-	if !started {
-		if r.power != nil {
-			r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
-		}
+	if !started && r.power != nil {
+		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
+	}
 
-		if _, err := host.LaunchWorkspace(ctx, workspaceSpec(name, cmd), cmd.Snapshot,
-			providerSnapshotEvidence(*cmd.Golden)); err != nil {
-			out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
-			out.NothingStarted = r.nothingStarted(ctx, name)
+	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
+	// and finishes what an earlier one did not: a restore whose checkout was never
+	// attached runs, and is no workspace until it is (#976).
+	if _, err := host.LaunchWorkspace(ctx, workspaceSpec(name, cmd), cmd.Snapshot,
+		providerSnapshotEvidence(*cmd.Golden)); err != nil {
+		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
+		out.NothingStarted = r.nothingStarted(ctx, name)
 
-			return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
-		}
+		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {

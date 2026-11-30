@@ -1,0 +1,497 @@
+package firecracker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/provider"
+)
+
+// The fake disk's workspace volumes: a volume is mapped at theCheckoutDevice.
+
+const (
+	theWorkspaceID    = "0123456789abcdef0123456789abcdef"
+	theCheckout       = workspaceVolumePrefix + theWorkspaceID
+	theCheckoutDevice = "/dev/rbd9"
+	theCheckoutBytes  = int64(32 << 30)
+)
+
+func (d *fakeDisk) volumeCall(call string, err error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.volumeCalls = append(d.volumeCalls, call)
+
+	return err
+}
+
+func (d *fakeDisk) calledVolumes() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return slices.Clone(d.volumeCalls)
+}
+
+func (d *fakeDisk) EnsureWorkspaceVolume(_ context.Context, name, deployment string, size int64) (string, error) {
+	d.mu.Lock()
+	err := d.ensureErr
+	d.mu.Unlock()
+
+	if err := d.volumeCall(fmt.Sprintf("ensure %s %s %d", name, deployment, size), err); err != nil {
+		return "", err
+	}
+
+	return theCheckoutDevice, nil
+}
+
+func (d *fakeDisk) UnmapWorkspaceVolume(_ context.Context, name string) error {
+	d.mu.Lock()
+	err, hook := d.unmapErr, d.onUnmap
+	d.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	return d.volumeCall("unmap "+name, err)
+}
+
+func (d *fakeDisk) DiscardWorkspaceVolume(_ context.Context, name, deployment string) error {
+	d.mu.Lock()
+	err := d.discardVolumeErr
+	d.mu.Unlock()
+
+	return d.volumeCall("discard "+name+" "+deployment, err)
+}
+
+// checkoutHarness is a workspace harness whose slots hold a device only once one is
+// placed in them (the fake mknod writes "device node", the placeholder is empty), and
+// whose checkout device is theCheckoutBytes.
+func checkoutHarness(t *testing.T) (*harness, *workspaceHost) {
+	t.Helper()
+
+	h, w, _ := workspaceHarness(t)
+
+	h.p.slotHolds = func(slot, _ string) bool {
+		raw, err := os.ReadFile(slot)
+
+		return err == nil && string(raw) == "device node"
+	}
+	h.p.deviceBytes = func(device string) (int64, error) {
+		if device != theCheckoutDevice {
+			return 0, fmt.Errorf("no such device %s", device)
+		}
+
+		return theCheckoutBytes, nil
+	}
+
+	return h, w
+}
+
+// aCheckoutSpec is a workspace launch with its own checkout that should succeed.
+func aCheckoutSpec(t *testing.T) provider.Spec {
+	t.Helper()
+
+	spec := aWorkspaceSpec(t)
+	spec.Workspace.WorkspaceID, spec.Workspace.Volume = theWorkspaceID, theCheckout
+	spec.Workspace.Owner, spec.Workspace.Organisation, spec.Workspace.Repository = "octo", "acme", "acme/widgets"
+
+	return spec
+}
+
+// launchWorkspace launches spec from gold-1 against a fake VMM, answering the VMM the
+// restore started (nil when none was).
+func launchWorkspace(t *testing.T, h *harness, spec provider.Spec, want provider.SnapshotEvidence) (*fakeVMM,
+	error,
+) {
+	t.Helper()
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { vmm = h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	_, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want)
+
+	return vmm, err
+}
+
+// patched lists each PATCH the VMM was sent, as "path key=value" for the keys a test
+// names, in order.
+func patched(v *fakeVMM) []recordedPut {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	var out []recordedPut
+
+	for _, p := range v.puts {
+		if p.method == "PATCH" {
+			out = append(out, p)
+		}
+	}
+
+	return out
+}
+
+// checkoutSignal is the checkout-bytes a PATCH of /mmds carried, "" for none.
+func checkoutSignal(p recordedPut) string {
+	latest, _ := p.body["latest"].(map[string]any)
+	meta, _ := latest["meta-data"].(map[string]any)
+	billet, _ := meta["billet"].(map[string]any)
+	value, _ := billet[checkoutBytesKey].(string)
+
+	return value
+}
+
+// A WORKSPACE IS RESTORED WITH NOTHING IN ITS SLOTS, AND ITS CHECKOUT ATTACHED ONCE IT
+// RUNS: recorded in its resources before it is mapped, mapped at the configured size for
+// this deployment, swapped into slot 0, and only then the guest told its size, read from
+// the device. Its own metadata says it is a workspace and carries nothing of a job's.
+func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var recordedFirst bool
+
+	h.disk.mu.Lock()
+	h.disk.ensureErr = nil
+	h.disk.mu.Unlock()
+
+	h.p.deviceBytes = func(device string) (int64, error) {
+		res, err := resourcesOf(h.p.jailFor(theInstance))
+		recordedFirst = err == nil && res.Checkout == theCheckout
+
+		return theCheckoutBytes, nil
+	}
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	if !recordedFirst {
+		t.Error("the checkout was mapped before the jail's resources named it")
+	}
+
+	if got, want := h.disk.calledVolumes(), []string{fmt.Sprintf("ensure %s %s %d", theCheckout, h.p.owner,
+		int64(h.p.cfg.WorkspaceVolume))}; !slices.Equal(got, want) {
+		t.Errorf("the store was asked %q, want %q", got, want)
+	}
+
+	// THE SLOT AFTER THE GUEST RUNS, AND THE SIGNAL AFTER THE SLOT.
+	var order []string
+
+	for _, p := range patched(vmm) {
+		switch {
+		case p.path == "/vm" && p.body["state"] == "Resumed":
+			order = append(order, "resumed")
+		case p.path == "/drives/cache0":
+			order = append(order, "cache0 "+fmt.Sprint(p.body["path_on_host"]))
+		case p.path == "/mmds" && checkoutSignal(p) != "":
+			order = append(order, "signal "+checkoutSignal(p))
+		}
+	}
+
+	if want := []string{"resumed", "cache0 /cache0", "signal 34359738368"}; !slices.Equal(order, want) {
+		t.Errorf("the checkout went in as %q, want %q", order, want)
+	}
+
+	raw, err := os.ReadFile(h.p.jailFor(theInstance).volumePath(checkoutSlot))
+	if err != nil || string(raw) != "device node" {
+		t.Errorf("slot 0 holds %q, %v, want the checkout's device node", raw, err)
+	}
+
+	// ITS OWN METADATA: a workspace, for whom, and nothing a job's agent would act on.
+	body, ok := vmm.bodyPut("/mmds")
+	if !ok {
+		t.Fatal("the restore placed no metadata")
+	}
+
+	billet := body["latest"].(map[string]any)["meta-data"].(map[string]any)["billet"].(map[string]any)
+	if billet["workload"] != "workspace" || billet["workspace"] != theWorkspaceID ||
+		billet["repository"] != "acme/widgets" {
+		t.Errorf("the workspace's metadata is %v, want it named a workspace and for whom", billet)
+	}
+
+	for _, key := range []string{"jit-config", "command", "cache-token", checkoutBytesKey} {
+		if _, has := billet[key]; has {
+			t.Errorf("the restore's metadata carries %s", key)
+		}
+	}
+}
+
+// A LAUNCH ASKED AGAIN FINISHES, never restores again: the fork is found, a slot that
+// already holds the checkout is not swapped under a guest that may have mounted it, and
+// the guest is told again.
+func TestALaunchAskedAgainFinishesWithoutRestoringOrSwapping(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	before := patched(vmm)
+
+	h.mu.Lock()
+	h.onJailer = func(string) { t.Error("a launch asked again started a jailer") }
+	h.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err != nil {
+		t.Fatalf("LaunchWorkspace asked again: %v", err)
+	}
+
+	var swaps, signals int
+
+	for _, p := range patched(vmm)[len(before):] {
+		switch {
+		case p.path == "/drives/cache0":
+			swaps++
+		case p.path == "/mmds" && checkoutSignal(p) == "34359738368":
+			signals++
+		}
+	}
+
+	if swaps != 0 || signals != 1 {
+		t.Errorf("asked again, it swapped the slot %d times and told the guest %d, want 0 and 1", swaps, signals)
+	}
+}
+
+// A FORK WHOSE CHECKOUT CANNOT BE ATTACHED IS ENDED, and the error says so: its VMM, its
+// namespace and its root disk go, the mapping it may have is let go of, and nothing is
+// left for a caller to mistake for a workspace.
+func TestAForkWhoseCheckoutCannotBeAttachedIsEnded(t *testing.T) {
+	t.Parallel()
+
+	for name, stage := range map[string]func(*harness){
+		"a volume the store refuses": func(h *harness) {
+			h.disk.mu.Lock()
+			h.disk.ensureErr = errors.New("ceph: the workspace volume is open elsewhere")
+			h.disk.mu.Unlock()
+		},
+		"a size that cannot be read": func(h *harness) {
+			h.p.deviceBytes = func(string) (int64, error) { return 0, errors.New("no size") }
+		},
+	} {
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+		stage(h)
+
+		_, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+		if err == nil || !strings.Contains(err.Error(), "was ended") {
+			t.Errorf("%s: LaunchWorkspace = %v, want the fork ended", name, err)
+		}
+
+		if _, found, ferr := h.p.Find(t.Context(), theInstance); found || ferr != nil {
+			t.Errorf("%s: after the refusal the fork is found %t, %v", name, found, ferr)
+		}
+
+		if calls := h.disk.calledVolumes(); !slices.Contains(calls, "unmap "+theCheckout) {
+			t.Errorf("%s: the ended fork's checkout was not let go of: %q", name, calls)
+		}
+
+		assertNothingClaimed(t, h)
+	}
+}
+
+// A LAUNCH THAT IS NOT A WORKSPACE'S WITH ITS OWN CHECKOUT IS REFUSED BEFORE ANYTHING IS
+// ASKED: a job, no workspace, an id that is not one, and a volume that is not the
+// workspace's own.
+func TestALaunchWithoutItsOwnCheckoutIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*provider.Spec){
+		"a job": func(s *provider.Spec) {
+			s.Workload, s.Workspace, s.JITConfig = provider.WorkloadJob, nil, "jit"
+		},
+		"no workspace":          func(s *provider.Spec) { s.Workspace = nil },
+		"an id that is not one": func(s *provider.Spec) { s.Workspace.WorkspaceID = "ws-1" },
+		"another's volume": func(s *provider.Spec) {
+			s.Workspace.Volume = workspaceVolumePrefix + "fedcba9876543210fedcba9876543210"
+		},
+		"no volume": func(s *provider.Spec) { s.Workspace.Volume = "" },
+	} {
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		spec := aCheckoutSpec(t)
+		change(&spec)
+
+		if _, err := launchWorkspace(t, h, spec, want); err == nil {
+			t.Errorf("%s: LaunchWorkspace succeeded", name)
+		}
+
+		if calls := h.disk.calledVolumes(); len(calls) != 0 {
+			t.Errorf("%s: the store was asked %q", name, calls)
+		}
+
+		assertNothingClaimed(t, h)
+	}
+}
+
+// A RESTORE ATTACHES NO CHECKOUT: a workspace spec naming one is refused by Restore,
+// which only LaunchWorkspace's restore, its volume cleared, gets past.
+func TestARestoreIsNeverAskedToAttachACheckout(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aCheckoutSpec(t), want); err == nil ||
+		!strings.Contains(err.Error(), "only LaunchWorkspace attaches") {
+		t.Errorf("Restore of a workspace with a volume = %v, want it refused", err)
+	}
+
+	assertNothingClaimed(t, h)
+}
+
+// A WORKSPACE'S DESTROY LETS GO OF ITS CHECKOUT ONLY ONCE ITS VMM IS GONE, AND KEEPS IT:
+// nothing is discarded, and a mapping that will not go keeps the jail, which names it,
+// and is no proof the microVM is gone.
+func TestDestroyingAWorkspaceLetsGoOfItsCheckoutAfterItsVMM(t *testing.T) {
+	t.Parallel()
+
+	h, w := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	// THE VETH GOES ONLY PAST THE STOP'S PROOF (Destroy), so one deleted by the time of
+	// the unmap says the unmap came after it too.
+	var vmmGoneFirst bool
+
+	h.disk.mu.Lock()
+	h.disk.unmapErr = errors.New("rbd: unmap failed: (16) Device or resource busy")
+	h.disk.onUnmap = func() { vmmGoneFirst = w.at("del bw-0") >= 0 }
+	h.disk.mu.Unlock()
+
+	teardown, err := h.p.Destroy(t.Context(), theInstance)
+	if err == nil || teardown != provider.TeardownRequested {
+		t.Fatalf("Destroy with a mapping that will not go = %v, %v, want no proof", teardown, err)
+	}
+
+	if !vmmGoneFirst {
+		t.Error("the checkout was unmapped before its VMM was proved gone")
+	}
+
+	if _, statErr := os.Stat(h.p.jailFor(theInstance).dir()); statErr != nil {
+		t.Errorf("the jail that names the checkout was removed: %v", statErr)
+	}
+
+	h.disk.mu.Lock()
+	h.disk.unmapErr = nil
+	h.disk.mu.Unlock()
+
+	if teardown, err := h.p.Destroy(t.Context(), theInstance); err != nil || teardown != provider.TeardownStopped {
+		t.Fatalf("Destroy asked again = %v, %v, want it stopped", teardown, err)
+	}
+
+	for _, call := range h.disk.calledVolumes() {
+		if strings.HasPrefix(call, "discard") {
+			t.Errorf("a destroy discarded the workspace's volume: %q", call)
+		}
+	}
+
+	assertNothingClaimed(t, h)
+}
+
+// A DISCARD REMOVES ONLY THE WORKSPACE'S OWN VOLUME, FOR THIS DEPLOYMENT, AND REFUSES
+// GENERATIONS IT CANNOT YET KEEP rather than leave them.
+func TestDiscardingAWorkspaceRemovesOnlyItsOwnVolume(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+
+	if err := h.p.DiscardWorkspace(t.Context(), theWorkspaceID, theCheckout, nil); err != nil {
+		t.Fatalf("DiscardWorkspace: %v", err)
+	}
+
+	if got := h.disk.calledVolumes(); !slices.Equal(got, []string{"discard " + theCheckout + " " + h.p.owner}) {
+		t.Errorf("the store was asked %q", got)
+	}
+
+	for name, call := range map[string]func() error{
+		"another's volume": func() error {
+			return h.p.DiscardWorkspace(t.Context(), theWorkspaceID, workspaceVolumePrefix+"ffff", nil)
+		},
+		"an id that is not one": func() error {
+			return h.p.DiscardWorkspace(t.Context(), "ws-1", workspaceVolumePrefix+"ws-1", nil)
+		},
+		"a generation": func() error {
+			return h.p.DiscardWorkspace(t.Context(), theWorkspaceID, theCheckout, []string{"g1"})
+		},
+	} {
+		if err := call(); err == nil {
+			t.Errorf("%s: DiscardWorkspace succeeded", name)
+		}
+	}
+
+	if got := h.disk.calledVolumes(); len(got) != 1 {
+		t.Errorf("a refused discard reached the store: %q", got)
+	}
+}
+
+// A NODE THAT CANNOT RUN A WORKSPACE SAYS WHY, AS ErrWorkspaceNotReady: no range for its
+// veths, or a disk that keeps no checkout volumes. One that can answers nil.
+func TestAWorkspaceIsReadyOnlyWhereEverythingItNeedsIs(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	if err := h.p.WorkspaceReady(); err != nil {
+		t.Fatalf("WorkspaceReady on a node with everything: %v", err)
+	}
+
+	noPool, _ := checkoutHarness(t)
+	noPool.p.pool = netip.Prefix{}
+
+	noVolumes, _ := checkoutHarness(t)
+	noVolumes.p.disk = struct {
+		RootDisk
+		GoldenRootDisk
+	}{noVolumes.disk, noVolumes.disk}
+
+	for name, h := range map[string]*harness{"no range": noPool, "no volumes": noVolumes} {
+		if err := h.p.WorkspaceReady(); !errors.Is(err, provider.ErrWorkspaceNotReady) {
+			t.Errorf("%s: WorkspaceReady = %v, want ErrWorkspaceNotReady", name, err)
+		}
+	}
+}
+
+// WHAT THIS BACKEND DOES NOT YET CARRY OUT IS REFUSED, NAMING THE ISSUE THAT WILL.
+func TestWhatIsNotYetCarriedOutIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	ctx := t.Context()
+
+	_, _, suspendErr := h.p.SuspendWorkspace(ctx, theInstance, "g")
+	_, resumeErr := h.p.ResumeWorkspace(ctx, aCheckoutSpec(t), provider.GenerationEvidence{})
+	_, viewErr := h.p.TakeView(ctx, theInstance, "v")
+
+	for name, tc := range map[string]struct {
+		err   error
+		issue string
+	}{
+		"suspend": {suspendErr, "#514"}, "resume": {resumeErr, "#514"}, "view": {viewErr, "#515"},
+		"release": {h.p.ReleaseView(ctx, provider.CheckoutView{}), "#515"},
+		"fork":    {h.p.ForkCheckout(ctx, theInstance, provider.CheckoutView{}, "b"), "#515"},
+	} {
+		if !errors.Is(tc.err, errNotYet) || !strings.Contains(tc.err.Error(), tc.issue) {
+			t.Errorf("%s = %v, want errNotYet naming %s", name, tc.err, tc.issue)
+		}
+	}
+}

@@ -359,6 +359,15 @@ type fakeDisk struct {
 	onShare  func()
 	// fetchErr fails FetchGoldenFiles after it is recorded.
 	fetchErr error
+
+	// volumeCalls records every workspace volume call as "verb name [deployment size]";
+	// ensureErr, unmapErr and discardVolumeErr fail them, and onUnmap runs inside an
+	// unmap, so a test can see what the host held at that moment.
+	volumeCalls      []string
+	ensureErr        error
+	unmapErr         error
+	discardVolumeErr error
+	onUnmap          func()
 }
 
 // fakeShare is one golden's files in the fake store.

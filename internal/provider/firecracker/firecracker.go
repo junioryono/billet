@@ -221,6 +221,9 @@ type Provider struct {
 	// Seams because a test's slots hold no devices.
 	slotHolds func(slot, device string) bool
 	openDisk  func(device string) (diskHandle, error)
+	// deviceBytes is a mapped block device's size (blockDeviceBytes), which a
+	// workspace's guest is told its checkout has. A seam for the same reason.
+	deviceBytes func(device string) (int64, error)
 	// flushing is each device's write-back in flight before a detach, closed when it
 	// ends (flushBefore), and unreported each device's lost writes no detach has been
 	// told yet; diskSeq reads a device's kernel disk sequence number (readDiskSeq),
@@ -490,6 +493,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	p.rootFills = ext4FillsDevice
 	p.slotHolds = sameBlockDevice
 	p.openDisk = openDiskDevice
+	p.deviceBytes = blockDeviceBytes
 	p.diskSeq = readDiskSeq
 	p.processStart = hostProcessStart
 	p.openHandle = openVMMHandle
@@ -1319,11 +1323,11 @@ func checkWorkspaceWorkload(spec provider.Spec) error {
 			"workspace's VMM never has", spec.Name)
 	}
 
-	// A VOLUME THIS BACKEND DOES NOT YET ATTACH (#976) is refused, never run without: a
-	// workspace started without its checkout would look running and hold none of it.
+	// A CHECKOUT IS ATTACHED ONLY BY LaunchWorkspace, after the restore, into a slot the
+	// golden left empty: a restore asked to take one would run the workspace without it.
 	if spec.Workspace.Volume != "" {
-		return fmt.Errorf("firecracker: %s is a workspace with a volume, which this backend does not attach "+
-			"yet", spec.Name)
+		return fmt.Errorf("firecracker: %s is a workspace with a volume, which only LaunchWorkspace attaches, "+
+			"after the restore", spec.Name)
 	}
 
 	return nil
@@ -1539,6 +1543,28 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 						"contract":         GuestContract,
 						"runner-name":      spec.Name,
 						"hold-for-capture": "1",
+					},
+				},
+			},
+		}, nil
+	}
+
+	// A WORKSPACE IS TOLD IT IS ONE, and nothing of a job's (ADR-017): its agent runs no
+	// runner and waits for its checkout (checkoutBytesKey), which the host adds once the
+	// slot holds it. An optional key, so not a contract change: an agent that predates it
+	// finds no registration and stops.
+	if spec.Workload == provider.WorkloadWorkspace && spec.Workspace != nil {
+		return map[string]any{
+			"latest": map[string]any{
+				"meta-data": map[string]any{
+					"billet": map[string]any{
+						"contract":     GuestContract,
+						"runner-name":  spec.Name,
+						"workload":     "workspace",
+						"workspace":    spec.Workspace.WorkspaceID,
+						"owner":        spec.Workspace.Owner,
+						"organisation": spec.Workspace.Organisation,
+						"repository":   spec.Workspace.Repository,
 					},
 				},
 			},
@@ -2053,6 +2079,15 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
+	}
+
+	// A WORKSPACE'S CHECKOUT IS LET GO OF, never discarded: the VMM that had it open is
+	// proved gone, and the volume is the workspace's until DiscardWorkspace. A mapping
+	// that would not go keeps the jail, which names it, for a later Destroy to retry.
+	if err := p.releaseCheckout(ctx, res); err != nil {
+		failures = append(failures, err)
+
+		return errors.Join(failures...)
 	}
 
 	// BEFORE REMOVING THE JAIL OR ITS CLAIMS. The jail is the durable evidence
