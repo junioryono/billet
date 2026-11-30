@@ -77,7 +77,7 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 	// restore test waits.
 	time.Sleep(5 * time.Second)
 
-	evidence, err := p.Capture(t.Context(), builder, snapshot)
+	evidence, err := p.Capture(t.Context(), builder, snapshot, theScope)
 	if err != nil {
 		t.Fatalf("Capture the golden: %v", err)
 	}

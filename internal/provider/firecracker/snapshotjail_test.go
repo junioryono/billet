@@ -41,8 +41,37 @@ func publish(t *testing.T, h *harness, name string, mode os.FileMode) string {
 }
 
 // writeCompatibility publishes the record a capture on this harness's host would
-// have written, changed by edit, read-only as billet publishes one.
-func writeCompatibility(t *testing.T, h *harness, dir string, edit func(*compatibility)) {
+// have written, changed by edit, read-only as billet publishes one, and answers the
+// evidence a capture that published exactly that record would have answered.
+//
+// THE FINGERPRINT IS WORKED OUT AFTER THE EDIT unless the edit names one, so a record
+// edited to describe another host is the record a capture there would have written,
+// and a test of a record whose fingerprint lies says so by setting it.
+func writeCompatibility(
+	t *testing.T, h *harness, dir string, edit func(*compatibility),
+) provider.SnapshotEvidence {
+	t.Helper()
+
+	record, encoded := h.stagedRecord(t, edit)
+
+	path := filepath.Join(dir, compatibilityFile)
+	if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("make the compatibility record writable again: %v", err)
+	}
+
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatalf("write the compatibility record: %v", err)
+	}
+
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatalf("chmod the compatibility record: %v", err)
+	}
+
+	return record.evidence(recordDigest(encoded))
+}
+
+// stagedRecord is the record publish stages, changed by edit, and its bytes.
+func (h *harness) stagedRecord(t *testing.T, edit func(*compatibility)) (compatibility, []byte) {
 	t.Helper()
 
 	guest, err := h.p.digests.of(h.p.cfg.KernelImage)
@@ -57,35 +86,31 @@ func writeCompatibility(t *testing.T, h *harness, dir string, edit func(*compati
 
 	record.VCPUs, record.Memory = aRestoreSpec().VCPU, int64(aRestoreSpec().Memory)
 	record.Image, record.Disk = aRestoreSpec().Image, testGoldenDisk
-	record.Deployment, record.Builder = h.p.owner, theBuilder
+	record.Deployment, record.Builder, record.Scope = h.p.owner, theBuilder, theScope
 	record.StateDigest = digestOf("captured " + snapshotStateFile)
 	record.MemoryDigest = digestOf("captured " + snapshotMemoryFile)
 
 	edit(&record)
+
+	if record.Fingerprint == "" {
+		record.Fingerprint = record.fingerprint()
+	}
 
 	encoded, err := json.Marshal(record)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	path := filepath.Join(dir, compatibilityFile)
-	if err := os.Chmod(path, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("make the compatibility record writable again: %v", err)
-	}
-
-	if err := os.WriteFile(path, encoded, 0o600); err != nil {
-		t.Fatalf("write the compatibility record: %v", err)
-	}
-
-	if err := os.Chmod(path, 0o444); err != nil {
-		t.Fatalf("chmod the compatibility record: %v", err)
-	}
+	return record, encoded
 }
 
 // theBuilder is the lease whose capture every staged snapshot is: another lease than
 // theLease, which a restore runs as, so a restored microVM captured again publishes
 // a disk of its own.
 const theBuilder = "4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0"
+
+// theScope is the scope every capture and staged snapshot is for.
+const theScope = "repository:acme/app"
 
 // testGoldenDisk is the system disk every staged snapshot names.
 const testGoldenDisk = goldenDiskPrefix + theBuilder + "@" + fakeGeneration
@@ -94,10 +119,30 @@ const testGoldenDisk = goldenDiskPrefix + theBuilder + "@" + fakeGeneration
 const capturedDisk = goldenDiskPrefix + theLease + "@" + fakeGeneration
 
 // capturedEvidence is what a capture of theInstance on this harness answers, worked
-// out from what the fake VMM writes and who captured it.
-func (h *harness) capturedEvidence() Evidence {
-	return Evidence{
-		Deployment: h.p.owner, Builder: theLease, Disk: capturedDisk,
+// out from what the fake VMM writes, who captured it and this host, with the record's
+// digest taken from the record the capture published as gold-1: that it answers the
+// digest of exactly those bytes is what is being asserted.
+func (h *harness) capturedEvidence(t *testing.T) provider.SnapshotEvidence {
+	t.Helper()
+
+	guest, err := h.p.digests.of(h.p.cfg.KernelImage)
+	if err != nil {
+		t.Fatalf("digest the stub kernel: %v", err)
+	}
+
+	host, err := h.p.hostCompatibility(guest)
+	if err != nil {
+		t.Fatalf("describe the harness host: %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(h.p.snapshotsDir(), "gold-1", compatibilityFile))
+	if err != nil {
+		t.Fatalf("read the published record: %v", err)
+	}
+
+	return provider.SnapshotEvidence{
+		Deployment: h.p.owner, Builder: theLease, Scope: theScope, Disk: capturedDisk,
+		Fingerprint: host.fingerprint(), Record: recordDigest(raw),
 		State:  digestOf("written by the VMM at /" + captureStateFile),
 		Memory: digestOf("written by the VMM at /" + captureMemoryFile),
 	}
@@ -111,13 +156,14 @@ func digestOf(content string) string {
 }
 
 // theEvidence is what a capture on this harness would have answered for a snapshot
-// publish wrote, worked out from what publish writes rather than read from the
+// publish wrote, worked out from the record publish stages rather than read from the
 // record a restore is checked against.
-func (h *harness) theEvidence() Evidence {
-	return Evidence{
-		Deployment: h.p.owner, Builder: theBuilder, Disk: testGoldenDisk,
-		State: digestOf("captured " + snapshotStateFile), Memory: digestOf("captured " + snapshotMemoryFile),
-	}
+func (h *harness) theEvidence(t *testing.T) provider.SnapshotEvidence {
+	t.Helper()
+
+	record, encoded := h.stagedRecord(t, func(*compatibility) {})
+
+	return record.evidence(recordDigest(encoded))
 }
 
 // aRestoreSpec is a restore that should succeed: a launch's spec with the disk size
@@ -133,12 +179,12 @@ func aRestoreSpec() provider.Spec {
 func (h *harness) restoreWith(t *testing.T, snapshot string) (*provider.Instance, *fakeVMM, error) {
 	t.Helper()
 
-	return h.restoreExpecting(t, snapshot, h.theEvidence())
+	return h.restoreExpecting(t, snapshot, h.theEvidence(t))
 }
 
 // restoreExpecting runs Restore against a fake VMM, expecting want, and returns it.
 func (h *harness) restoreExpecting(
-	t *testing.T, snapshot string, want Evidence,
+	t *testing.T, snapshot string, want provider.SnapshotEvidence,
 ) (*provider.Instance, *fakeVMM, error) {
 	t.Helper()
 
@@ -440,7 +486,7 @@ func TestARestoreRefusesToGrowTheRootDisk(t *testing.T) {
 	spec := aRestoreSpec()
 	spec.Disk = aSpec().Disk
 
-	if _, err := h.p.Restore(t.Context(), spec, "gold-1", h.theEvidence()); err == nil ||
+	if _, err := h.p.Restore(t.Context(), spec, "gold-1", h.theEvidence(t)); err == nil ||
 		!strings.Contains(err.Error(), "keeps the size the snapshot was taken at") {
 		t.Fatalf("Restore with a disk size = %v, want the refusal", err)
 	}
@@ -615,7 +661,7 @@ func TestARestoreRefusesALoadedGuestLargerThanItWasAdmittedFor(t *testing.T) {
 	}
 	h.mu.Unlock()
 
-	_, err := h.p.Restore(t.Context(), aRestoreSpec(), "gold-1", h.theEvidence())
+	_, err := h.p.Restore(t.Context(), aRestoreSpec(), "gold-1", h.theEvidence(t))
 	if !errors.Is(err, errNotRestorable) {
 		t.Fatalf("Restore of a guest larger than admitted = %v, want errNotRestorable", err)
 	}
