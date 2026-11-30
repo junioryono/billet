@@ -2004,7 +2004,7 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 	// that nothing can find, nothing can kill, and that List no longer reports, so
 	// its capacity is handed back and sold to another job. That is the exact failure
 	// this backend's inventory exists to prevent, reached through its teardown.
-	if err := p.stopVMM(ctx, j); err != nil {
+	if err := p.stopVMM(ctx, j, true); err != nil {
 		return err
 	}
 
@@ -2131,7 +2131,10 @@ func (p *Provider) discardWith(ctx context.Context, id string, failures []error)
 // jailer's `--id`, measured, so it is checked first and a pid that cannot be
 // verified is not signalled at all. Failing closed there costs a jail that has to
 // be cleaned up by hand; failing open costs an arbitrary process on the host.
-func (p *Provider) stopVMM(ctx context.Context, j jail) error {
+//
+// observe is a destroy's: a VMM proved gone without billet's signal is counted as a
+// guest that ended first (noteEndedFirst).
+func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
 	pid, err := p.vmmPID(j)
 	if err != nil {
 		return err
@@ -2140,6 +2143,10 @@ func (p *Provider) stopVMM(ctx context.Context, j jail) error {
 	if pid == 0 {
 		// No pid file, or no process answering to it. Either way there is nothing
 		// running — the idempotent case this runs into constantly.
+		if observe {
+			p.noteEndedFirst(j)
+		}
+
 		return nil
 	}
 
@@ -2157,6 +2164,10 @@ func (p *Provider) stopVMM(ctx context.Context, j jail) error {
 	}
 
 	if !alive {
+		if observe {
+			p.noteEndedFirst(j)
+		}
+
 		return nil
 	}
 
@@ -2172,12 +2183,20 @@ func (p *Provider) stopVMM(ctx context.Context, j jail) error {
 	}
 
 	if !owns {
+		if observe {
+			p.noteEndedFirst(j)
+		}
+
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("firecracker: stop the microVM %s was canceled before signalling it: %w",
 			j.id, err)
 	}
+
+	// BEFORE THE SIGNAL, so a destroy retried after this kill finds billet's mark and
+	// does not count the guest as having ended first.
+	p.markStopping(j)
 
 	// SIGKILL, AND NOTHING GENTLER FIRST. The jailer is always run with --new-pid-ns
 	// (jailerArgs), so the VMM is the init of its own pid namespace, and the kernel
@@ -2398,7 +2417,12 @@ func (p *Provider) unwind(
 
 	var failures []error
 
-	if err := p.stopVMM(ctx, j); err != nil {
+	// BILLET ENDS THIS ONE, whatever state its VMM is in: a launch that failed is not
+	// a guest that ended on its own, so a later destroy of a jail kept here does not
+	// count it (noteEndedFirst).
+	p.markStopping(j)
+
+	if err := p.stopVMM(ctx, j, false); err != nil {
 		// THE SAME GATE Destroy HAS, and for the same reason: everything below
 		// destroys the evidence needed to ever stop this VMM. A launch that failed
 		// after starting one is exactly the case where that matters.
