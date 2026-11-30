@@ -1,0 +1,123 @@
+package state
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"syscall"
+	"testing"
+)
+
+// A NODE STATE DIRECTORY HAS ONE HOLDER (#982), named by the sentinel a node's claim
+// and its declared unit paths read, and a released lock is free again.
+func TestANodeStateDirectoryHasOneHolder(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "node")
+
+	first, err := LockNodeStateDir(dir)
+	if err != nil {
+		t.Fatalf("the first lock: %v", err)
+	}
+
+	if first.Path() != NodeStateLockPath(dir) {
+		t.Errorf("the lock is at %s, not %s", first.Path(), NodeStateLockPath(dir))
+	}
+
+	if _, err := LockNodeStateDir(dir); !errors.Is(err, ErrNodeStateLocked) || !errors.Is(err, ErrLocked) {
+		t.Fatalf("a second holder was answered %v", err)
+	}
+
+	if held, err := LockHeld(NodeStateLockPath(dir)); err != nil || !held {
+		t.Fatalf("LockHeld beside a holder: %v %v", held, err)
+	}
+
+	if err := first.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	again, err := LockNodeStateDir(dir)
+	if err != nil {
+		t.Fatalf("a released lock could not be taken again: %v", err)
+	}
+
+	if err := again.Release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// NOT THE CONTROL PLANE'S LOCK: a host may give both roles one directory, and the
+// node must not be refused by the server beside it.
+func TestTheNodeStateLockIsNotTheControlPlanesLock(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	plane, err := LockStateDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = plane.Release() })
+
+	node, err := LockNodeStateDir(dir)
+	if err != nil {
+		t.Fatalf("a node sharing the control plane's directory was refused: %v", err)
+	}
+
+	if err := node.Release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// RUN AS ROOT, THE LOCK FILE IS HANDED TO ITS DIRECTORY'S OWNER: `billet node ending
+// acknowledge` takes it as root, and a root-owned 0600 file would refuse the node
+// service's next open, so the node would never start again. Only root can stage it.
+func TestARootCreatedNodeStateLockIsHandedToItsDirectorysOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root creates a lock file another account owns")
+	}
+
+	dir := filepath.Join(t.TempDir(), "node")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const nobody = 65534
+	if err := os.Chown(dir, nobody, nobody); err != nil {
+		t.Fatal(err)
+	}
+
+	lock, err := LockNodeStateDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = lock.Release() })
+
+	info, err := os.Stat(NodeStateLockPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != nobody || st.Gid != nobody {
+		t.Fatalf("the lock file root created is owned %d:%d, not by its directory's owner", st.Uid, st.Gid)
+	}
+}
+
+// THE HAND-BACK CHANGES NOTHING WHERE THE OWNERS ALREADY AGREE, so a root node whose
+// directory is root's own is not refused by it. The seam stands in for root.
+func TestTheHandBackLeavesAnAgreeingOwnerAlone(t *testing.T) {
+	nodeStateEUID = func() int { return 0 }
+	t.Cleanup(func() { nodeStateEUID = os.Geteuid })
+
+	lock, err := LockNodeStateDir(filepath.Join(t.TempDir(), "node"))
+	if err != nil {
+		t.Fatalf("an agreeing owner refused the lock: %v", err)
+	}
+
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
+}

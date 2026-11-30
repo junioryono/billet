@@ -12,6 +12,7 @@ import (
 	"github.com/junioryono/billet/deploy"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/unitpath"
 )
 
@@ -129,6 +130,54 @@ func TestTheNodeLockIsTheFileTheNodeLocks(t *testing.T) {
 
 	if !registration {
 		t.Error("the node does not declare the directory it publishes its registration record in")
+	}
+}
+
+// THE NODE DECLARES ITS STATE DIRECTORY'S OWN LOCK (#982), at the path the node locks,
+// and one a running node holds is reported as held rather than refused: the exercise
+// runs beside the node it describes.
+func TestTheNodeDeclaresItsStateDirectorysLock(t *testing.T) {
+	root := t.TempDir()
+	stateDir := filepath.Join(root, "node")
+
+	cfgPath := filepath.Join(root, "billet.yaml")
+	body := "github:\n  org: acme\n  app_id: 1\n  installation_id: 2\n  private_key_path: /etc/billet/app-private-key.pem\n" +
+		"node:\n  name: n1\n  server_addr: 127.0.0.1:7717\n  provider: docker\n  state_dir: " + stateDir +
+		"\n  lock_dir: " + filepath.Join(root, "locks") + "\n"
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var need *unitpath.Need
+
+	for _, n := range nodePaths(processEnv(), cfg, cfgPath) {
+		if n.Access == unitpath.Lock && n.Path == state.NodeStateLockPath(stateDir) {
+			need = &n
+		}
+	}
+
+	if need == nil {
+		t.Fatalf("the node does not declare %s", state.NodeStateLockPath(stateDir))
+	}
+
+	if _, err := unitpath.Exercise(t.Context(), *need, ""); err != nil {
+		t.Fatalf("the free lock could not be exercised: %v", err)
+	}
+
+	held, err := state.LockNodeStateDir(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = held.Release() })
+
+	if _, err := unitpath.Exercise(t.Context(), *need, ""); err != nil {
+		t.Fatalf("a lock the running node holds was reported as refused: %v", err)
 	}
 }
 

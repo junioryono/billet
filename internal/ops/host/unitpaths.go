@@ -209,6 +209,7 @@ func nodePaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need {
 
 	needs = append(needs,
 		nodeLockNeed(cfg),
+		nodeStateLockNeed(cfg),
 		unitpath.Need{Path: filepath.Dir(NodeRegistrationRecordPath("linux")), Access: unitpath.Write,
 			Why: "where the node publishes its registration record"})
 
@@ -218,6 +219,27 @@ func nodePaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need {
 	}
 
 	return unitpath.Unique(needs)
+}
+
+// nodeStateLockNeed is the node's own lock on its state directory (#982), which any two
+// node processes sharing the directory collide in whatever lock directory each was
+// given. A node already holding it is the running node, so the lock is reported as held
+// rather than refused.
+func nodeStateLockNeed(cfg *config.Config) unitpath.Need {
+	return unitpath.Need{Path: state.NodeStateLockPath(cfg.Node.StateDir), Access: unitpath.Lock,
+		Why: "the node's own lock on its state directory, which keeps two node processes off one directory",
+		Take: func(context.Context) (func() error, error) {
+			lock, err := state.LockNodeStateDir(cfg.Node.StateDir)
+			if errors.Is(err, state.ErrNodeStateLocked) {
+				return unitpath.NothingHeld, nil
+			}
+
+			if err != nil {
+				return nil, err
+			}
+
+			return nil, lock.Release()
+		}}
 }
 
 // nodeLockNeed is the host-wide lock on the node's identity, where
@@ -237,8 +259,10 @@ func nodeLockNeed(cfg *config.Config) unitpath.Need {
 				return nil, fmt.Errorf("the node would not load its certificate bundle: %w", err)
 			}
 
+			// THE CLAIM TAKES THE STATE DIRECTORY'S LOCK FIRST, so a running node is
+			// found holding either.
 			_, lock, err := app.ClaimNodeDeployment(cfg, bundle)
-			if errors.Is(err, state.ErrDeploymentLocked) {
+			if errors.Is(err, state.ErrDeploymentLocked) || errors.Is(err, state.ErrNodeStateLocked) {
 				return unitpath.NothingHeld, nil
 			}
 

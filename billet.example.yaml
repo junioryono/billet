@@ -507,6 +507,10 @@ node:
   #
   # A node whose file has NO server section (the ordinary multi-machine case)
   # gets its identity from its certificate instead.
+  #
+  # The node holds node.lock in this directory for its whole life, so two node
+  # processes on one state_dir are refused whatever lock_dir or HOME each was
+  # started with.
   state_dir: /var/lib/billet/node
 
   # Where this host takes the deployment lock, which stops two processes managing

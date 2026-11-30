@@ -1,0 +1,134 @@
+//go:build unix
+
+package state
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+// ErrNodeStateLocked means another node process holds this node state directory.
+var ErrNodeStateLocked = errors.New("state: another billet node is running on this node state directory")
+
+// nodeStateLockFile is the node's lock inside node.state_dir. NOT billet.lock, which is
+// the control plane's own lock on its directory: a host running both roles may give
+// them one directory, and the two roles must not exclude each other.
+const nodeStateLockFile = "node.lock"
+
+// NodeStateLockPath is where LockNodeStateDir puts its lock: the one spelling the node,
+// its declared unit paths and the acceptance check that it stopped all name.
+func NodeStateLockPath(stateDir string) string {
+	return filepath.Join(stateDir, nodeStateLockFile)
+}
+
+// NodeStateLock is an exclusive lock on a node state directory, held for the node
+// process's life (#982).
+//
+// THE DEPLOYMENT LOCK IS NOT ENOUGH ON ITS OWN. Its directory follows server.lock_dir
+// or, unset, the per-user default, which follows HOME or XDG_STATE_HOME: two node
+// processes started on one state directory with different environments each take a
+// deployment lock of their own and both run, managing the same compute under the same
+// identity, where either can adopt, sweep or destroy the other's live work. This lock
+// is in the state directory itself, so any two processes sharing it collide whatever
+// their environment. It is taken whatever node.allow_unlocked_deployment says: that
+// setting is about a host with nowhere to put the deployment lock, and a node writes
+// its state directory regardless.
+type NodeStateLock struct {
+	inner *dirLock
+	path  string
+}
+
+// LockNodeStateDir takes the node state directory's lock, creating the directory if
+// it does not exist. Contention is ErrNodeStateLocked, never a lock that is not one.
+//
+// RUN AS ROOT, the lock file is handed to the directory's owner by its descriptor.
+// `billet node ending acknowledge` runs as root under this lock, and a file it created
+// root-owned and 0600 would refuse the node service's next open, which would then
+// never start.
+func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
+	if stateDir == "" {
+		return nil, errors.New("state: a node state lock needs a directory")
+	}
+
+	stateDir = filepath.Clean(stateDir)
+
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, fmt.Errorf("state: create the node state directory %s: %w", stateDir, err)
+	}
+
+	path := NodeStateLockPath(stateDir)
+
+	inner, err := lockFile(path, false)
+	if err != nil {
+		if errors.Is(err, ErrLocked) {
+			// BOTH SENTINELS: ErrLocked is what every lock on a state directory answers, and
+			// ErrNodeStateLocked says which one.
+			return nil, fmt.Errorf("%w (%w). Two node processes on one state directory manage the same "+
+				"compute whatever lock directory each was given; stop the other before starting this one",
+				ErrNodeStateLocked, err)
+		}
+
+		return nil, fmt.Errorf("state: lock the node state directory: %w", err)
+	}
+
+	if nodeStateEUID() == 0 {
+		if err := giveToDirectoryOwner(inner.f, stateDir); err != nil {
+			return nil, errors.Join(fmt.Errorf("state: hand %s to its directory's owner: %w", path, err),
+				inner.release())
+		}
+	}
+
+	return &NodeStateLock{inner: inner, path: path}, nil
+}
+
+// nodeStateEUID is the effective uid the hand-back asks about, a seam for a test that
+// cannot run as root.
+var nodeStateEUID = os.Geteuid
+
+// giveToDirectoryOwner chowns the open lock file to the owner of the directory it is in,
+// by its descriptor, when they differ.
+func giveToDirectoryOwner(f *os.File, dir string) error {
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+
+	fileInfo, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	want, ok1 := dirInfo.Sys().(*syscall.Stat_t)
+	got, ok2 := fileInfo.Sys().(*syscall.Stat_t)
+
+	if !ok1 || !ok2 {
+		return errors.New("the platform did not report the owners")
+	}
+
+	if got.Uid == want.Uid && got.Gid == want.Gid {
+		return nil
+	}
+
+	return f.Chown(int(want.Uid), int(want.Gid))
+}
+
+// Path is where the lock is.
+func (l *NodeStateLock) Path() string {
+	if l == nil {
+		return ""
+	}
+
+	return l.path
+}
+
+// Release drops the lock. Safe on nil.
+func (l *NodeStateLock) Release() error {
+	if l == nil {
+		return nil
+	}
+
+	return l.inner.release()
+}
