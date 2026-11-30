@@ -69,13 +69,14 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 		}
 	}
 
-	if _, err := p.Launch(t.Context(), spec(builder)); err != nil {
+	// A GOLDEN BUILD, whose hold Capture waits for, which is also what proves the
+	// guest finished booting (see the single restore test).
+	golden := spec(builder)
+	golden.Command, golden.JITConfig, golden.Workload = nil, "", provider.WorkloadGoldenBuild
+
+	if _, err := p.Launch(t.Context(), golden); err != nil {
 		t.Fatalf("Launch the builder: %v", err)
 	}
-
-	// LONG ENOUGH FOR THE GUEST KERNEL TO FINISH BOOTING, for the reason the single
-	// restore test waits.
-	time.Sleep(5 * time.Second)
 
 	evidence, err := p.Capture(t.Context(), builder, snapshot, theScope)
 	if err != nil {

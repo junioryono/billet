@@ -122,3 +122,31 @@ Breaking the host's forward refusal once (a rule that matches nothing) failed th
 - the guard's caps on what guests send off the host, which do not yet cover a workspace's veth.
 
 **Under the node unit's sandbox:** the stand-in test ran inside a transient unit with the node unit's hardening (`ProtectSystem=strict`, `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`, `RestrictSUIDSGID`, `LockPersonality`, `SystemCallArchitectures=native`), with `/run/netns` writable only for its own stand-in namespaces, which billet's path never names.
+
+## Holding, sharing and removing a golden, 2026-11-30
+
+The rest of #508 measured on the same node (`ubuntu-01`, Ceph 20.2.0 client, Firecracker v1.16.1), beside its production guests. The golden generation was a session clone of `ubuntu-2404-x64@g20261117014811` carrying this change's agent and guest billet, labelled with the production generation's kernel, architecture and contract, and every image, snapshot and jail was named for the session and removed afterwards.
+
+**What rbd does, probed first with throwaway images:**
+- `rbd import` keeps a file's exact size (70,001 bytes, not a multiple of 512, came back 70,001), `rbd export` writes exactly that length, and both refuse a destination that exists (exit 17). 64 MiB imported in 0.52 s and exported in 0.14 s.
+- `image-meta set` on a golden that is mapped, held open and written by the kernel client holding its exclusive lock answered in 80 ms; the device stayed writable and no client was blocklisted.
+- `rbd children` of an image lists a clone of a generation already removed to the snapshot trash.
+- With a fork alive: `snap rm` of its generation succeeds, `rbd rm` of the golden is refused (exit 39), `trash mv` succeeds, and `trash rm` is refused (exit 39). Once the fork is gone, the trashed snapshot leaves by itself and `trash rm` succeeds. The fork stayed readable throughout.
+- `ceph fsid` answers as the node's cephx user.
+- A clone mapped by the kernel client puts no watcher on its parent: `rbd status` of the parent named none while the mapped clone named one. So a reclaim can refuse a golden its builder still maps without being refused for its forks.
+
+**Through billet's provider** (`TestRealGoldenIsHeldSharedFetchedRestoredAndReclaimed`; runs 1 and 2 on the first version, run 3 on the last, with the release answered by the hand-off, every share and reclaim under the share lock, and a reclaim refused while the builder still ran):
+
+| Step | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| Launch a 1 GiB golden build, wait for its hold, capture and publish | 11.1 s | 17.0 s | 11.4 s |
+| Share its files into the cache pool | 1.3 s | 2.4 s | 3.8 s |
+| Fetch them back under another name and digest them on arrival | 1.7 s | 1.7 s | 2.2 s |
+| Restore a fork and release it from the hold, each of three | 0.53 to 0.55 s | 0.54 to 0.64 s | 0.58 to 0.59 s |
+| Purge pass that deleted the reclaimed golden, over the whole pool's trash | | 3 min 54 s | 3 min 45 s |
+
+One run between them failed its cleanup: the forks' root disks and the reclaimed golden went in one purge pass, the golden's `trash rm` answered exit 39 while a fork's disk was still being deleted, and the golden was held until the hourly recheck. A purged root disk now makes a held golden due again, at most once a minute.
+
+All three runs removed the local copy and reclaimed the golden from the cluster while the three forks ran, and the forks went on running. `GoldenHolds` reported each fork and its clone. `TestRealFirecrackerRestoresAGoldenAsManyForks`, now restoring from a golden build at its hold, restored and released 1, 5 and 10 forks in 0.42, 0.56 and 0.80 s as batches (medians 0.42, 0.56 and 0.70 s). `TestRealFirecrackerRestoresACapturedMicroVM` captured a 1 GiB golden build in 8.1 s.
+
+**What this does not establish.** The share and the fetch ran on one node, which is the path a second node of the cluster takes but not a second node. The guests ran no job after their release, so the time a fork now spends on the agent's per-lease setup, which a golden captured at its hold no longer has done, is unmeasured (#939). Making a fork unique before it runs is #938's.

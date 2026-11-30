@@ -93,24 +93,18 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 		}
 	})
 
-	// A GUEST THAT SERVES HTTP ON THE PREVIEW PORT, started by the agent like any
-	// command, still serving when it is captured and in every fork after, and reporting
-	// there what only the guest can see (workspaceReporter).
+	// A GOLDEN BUILD, whose hold Capture waits for (#508): no command and no registration,
+	// since every fork resumes holding what the golden held. EACH FORK, released from that
+	// hold with its own metadata, runs its own command: an HTTP server on the preview port
+	// reporting there what only the guest can see (workspaceReporter).
 	serve := []string{"/bin/bash", "-c", workspaceReporter}
 
 	if _, err := p.Launch(t.Context(), provider.Spec{
-		Name: builder, Image: env.image, VCPU: 2, Memory: 1 * config.GiB, Command: serve,
-		Trust: provider.TrustTrusted, JITConfig: "not-a-real-registration",
+		Name: builder, Image: env.image, VCPU: 2, Memory: 1 * config.GiB,
+		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
 	}); err != nil {
 		t.Fatalf("Launch the builder: %v", err)
 	}
-
-	// LONG ENOUGH FOR THE AGENT TO HAVE STARTED THE SERVER, which nothing on the host can
-	// ask a guest on the bridge (the host role's guard answers nothing a host sends a
-	// guest there); a fork that is not serving fails the relay check below. 30 s was once
-	// too short on the reference node (2026-11-30: a fork's preview port refused), and a
-	// fork resumes whatever its golden had not yet started, so the relay check waits too.
-	time.Sleep(60 * time.Second)
 
 	evidence, err := p.Capture(t.Context(), builder, snapshot, "workspace:selftest")
 	if err != nil {
@@ -153,8 +147,10 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 			began := time.Now()
 			_, errs[i] = p.Restore(t.Context(), provider.Spec{
 				Name: name, Image: env.image, VCPU: 2, Memory: 1 * config.GiB, Command: serve,
-				Trust: provider.TrustTrusted, JITConfig: "not-a-real-registration", Egress: policy,
-				Workspace: &provider.WorkspaceSpec{PreviewPorts: []uint16{8080}},
+				Trust: provider.TrustTrusted, Egress: policy, Workload: provider.WorkloadWorkspace,
+				Workspace: &provider.WorkspaceSpec{
+					WorkspaceID: name, Volume: name + "-checkout", PreviewPorts: []uint16{8080},
+				},
 			}, snapshot, evidence)
 			took[i] = time.Since(began)
 		}()
@@ -379,8 +375,8 @@ done`
 
 // workspaceStatus reads /status from a fork's preview port through the relay.
 //
-// A FORK WHOSE LOOP HAS NOT WRITTEN IT YET answers 404: its golden may have been captured
-// before its first status, so a 404 is asked again, up to a bound that fails the test.
+// A FORK WHOSE LOOP HAS NOT WRITTEN IT YET answers 404: the loop starts at the fork's
+// release, so a 404 is asked again, up to a bound that fails the test.
 func workspaceStatus(t *testing.T, p *Provider, name string) map[string]string {
 	t.Helper()
 

@@ -16,6 +16,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestreport"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 // The bounds of one `billet tests stats`: the ledger is read a page of jobs at a time,
@@ -279,7 +280,7 @@ func (b *testStatsBuilder) noteLeg(job jobKey, attempt jobAttempt, lease string)
 func buildTestStats(ctx context.Context, a *alloc.Allocator, repo string, since time.Time, limit int,
 ) (testStats, error) {
 	b := testStatsBuilder{
-		out:   testStats{Notice: guestBanner, Since: since},
+		out:   testStats{Notice: jobrecord.GuestBanner, Since: since},
 		tests: map[testKey]*testTally{}, flaky: map[flakyKey]*flakyTally{}, cleanSuite: map[cleanKey][]seenIn{},
 		legs: map[jobKey]map[jobAttempt]string{}, ambiguous: map[jobKey]bool{},
 	}
@@ -618,39 +619,9 @@ func renderTestStats(w io.Writer, r testStats) {
 // shortCommit is a commit as a person reads one.
 func shortCommit(sha string) string { return sha[:min(len(sha), 12)] }
 
-// jobTests is what a job's kept test results say, already worded, or why there are
-// none.
-type jobTests struct {
-	Why     string
-	Results *guestreport.TestResults
-}
-
-// readJobTests reads and decodes a lease's kept test results. No row and one that
-// cannot be read each say so: neither is a job with no tests.
-func readJobTests(ctx context.Context, a *alloc.Allocator, leaseID string) jobTests {
-	rec, err := a.LeaseTestResults(ctx, leaseID)
-	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return jobTests{Why: "no test cases recorded (the agent found none, the node or its VM's image is older " +
-			"than this, or they were deleted past server.test_results_retention)"}
-	case err != nil:
-		return jobTests{Why: "could not tell: the ledger's row could not be read: " + strconv.Quote(err.Error())}
-	case rec.Codec != guestreport.Codec:
-		return jobTests{Why: fmt.Sprintf("could not tell: they are in codec %d, which this billet does not read", rec.Codec)}
-	}
-	results, err := guestreport.DecodeTestResults(rec.Data)
-	if err != nil {
-		// A REFUSAL QUOTES NOTHING THE GUEST WROTE: guestreport builds its text from its
-		// own field names.
-		return jobTests{Why: "could not tell: they could not be decoded (" + err.Error() + ")"}
-	}
-
-	return jobTests{Results: &results}
-}
-
 // renderJobTests writes a job's test cases: every failing one and the slowest of the
 // rest. The guest's text is quoted, so none can forge a line.
-func renderJobTests(w io.Writer, t jobTests) {
+func renderJobTests(w io.Writer, t jobrecord.Tests) {
 	const slowestShown = 10
 
 	fmt.Fprintln(w)
@@ -659,7 +630,7 @@ func renderJobTests(w io.Writer, t jobTests) {
 
 		return
 	}
-	fmt.Fprintf(w, "%-11s%s\n", "tests", guestBanner)
+	fmt.Fprintf(w, "%-11s%s\n", "tests", jobrecord.GuestBanner)
 	for i := range t.Results.Suites {
 		s := &t.Results.Suites[i]
 		cut := ""
@@ -709,17 +680,4 @@ func caseTime(c *guestreport.CaseResult) string {
 	}
 
 	return " " + spanMillis(*c.DurationMillis)
-}
-
-// testsJSON is the tests member of `billet jobs show --json`: Results is null with Why
-// saying why, and Notice labels them as the guest's.
-type testsJSON struct {
-	Notice  string                   `json:"notice"`
-	Why     string                   `json:"why,omitempty"`
-	Results *guestreport.TestResults `json:"results"`
-}
-
-// testsJSONOf is a job's tests member.
-func testsJSONOf(t jobTests) testsJSON {
-	return testsJSON{Notice: guestBanner, Why: t.Why, Results: t.Results}
 }

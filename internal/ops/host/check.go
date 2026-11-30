@@ -153,7 +153,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	checkGuard(env)
 
 	if runtime.GOOS == "linux" {
-		reportNeedrestart(env.Stdout, "/")
+		reportNeedrestart(ctx, env.Stdout, "/")
 	}
 
 	reportInstalledProvenance(env.Stdout, version.Version())
@@ -246,7 +246,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			default:
 				verdict = githubVerified
 				fmt.Fprintf(env.Stdout, "github   verified: installation %d on %s, permissions exactly as "+
-					"requested for a %s\n", inst.ID, target.Path(), target.Scope())
+					"requested for %s\n", inst.ID, target.Path(), cli.WithArticle(string(target.Scope())))
 			}
 		}
 
@@ -354,6 +354,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		reportLocalBackupAge(ctx, env)
 		reportLedgerRoom(env, cfg)
 		reportBackupAge(ctx, env, cfg, skipNetworkProbes)
+		reportBedrockPrincipal(ctx, env, cfg, skipNetworkProbes, bedrockWhoami)
 		reportTimer(ctx, env, "updates", deploy.UpgradeTimerName,
 			"a recorded rollout waits on this host until somebody runs "+
 				"billet host-upgrade --from-rollout")
@@ -733,6 +734,14 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 				fmt.Fprintf(env.Stdout, "           runner group UNVERIFIED: %v\n", err)
 				fmt.Fprintf(env.Stdout, "           (GitHub could not answer; this says nothing about the "+
 					"group, and nothing may treat it as a verdict)\n")
+
+				// BUT A CONTAINER POOL NOT PROVED PRIVATE IS ONE THE SERVER REFUSES
+				// (ADR-034), so could-not-tell fails the check here rather than passing
+				// it as advisory.
+				if config.SharesHostKernel(*t) && githubFailure == nil {
+					githubFailure = fmt.Errorf("tier %q runs untrusted work in a container, and GitHub "+
+						"could not be asked whether its pool keeps public repositories out: %w", t.Label, err)
+				}
 			case err != nil:
 				report.github = githubFailed
 				fmt.Fprintf(env.Stdout, "           runner group FAILED: %v\n", err)
@@ -747,12 +756,35 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 				fmt.Fprintf(env.Stdout, "           runner group not probed: a repository target has no runner "+
 					"groups, so the tier is untrusted and lands in the repository's own pool\n")
 			default:
-				fmt.Fprintf(env.Stdout, "           runner group %q verified\n", t.RunnerGroup)
+				group := fmt.Sprintf("runner group %q", t.RunnerGroup)
+				private := ", and GitHub keeps public repositories out of it"
+
+				switch {
+				case targetIsRepository(cfg, t):
+					group, private = "repository", ", and GitHub says it is private"
+				case t.RunnerGroup == "":
+					group = "default runner group"
+				}
+
+				if !config.SharesHostKernel(*t) {
+					private = ""
+				}
+
+				fmt.Fprintf(env.Stdout, "           %s verified%s\n", group, private)
 			}
 		} else if groupsUndecided {
 			fmt.Fprintf(env.Stdout, "           runner group not probed: GitHub could not answer an earlier "+
 				"lookup, so nothing was asked about this tier's group\n")
 		}
+	}
+
+	// A TIER THIS NODE REFUSES EVERY JOB OF, which loads and then queues forever.
+	dockerFailure := errors.Join(cfg.DockerUntrustedErrors()...)
+	if dockerFailure != nil {
+		fmt.Fprintf(env.Stdout, "docker   REFUSED: %v\n", dockerFailure)
+	} else if cfg.Node != nil && cfg.Node.Docker.AcceptsUntrusted() {
+		fmt.Fprintf(env.Stdout, "docker   untrusted work accepted on a shared kernel, for repositories "+
+			"GitHub proves private (node.docker.untrusted_isolation)\n")
 	}
 
 	printFinding(env, "npm", judgeNpmCache(cfg))
@@ -791,7 +823,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	// broken App — or with a cache store nothing can reach — is still a failed
 	// check. JOINED rather than ordered, because neither of them is the other's
 	// consequence and an operator with both has both to fix.
-	return report, errors.Join(githubFailure, cacheFailure)
+	return report, errors.Join(githubFailure, cacheFailure, dockerFailure)
 }
 
 // checkTierRunnerGroup reaches the verdict the server reaches at startup for a
@@ -822,8 +854,20 @@ func checkTierRunnerGroup(
 	// no group to restrict a pool with, and config has already refused a trusted
 	// tier or a named group under it — so there is nothing to ask, and the
 	// caller says so rather than printing "verified" over a probe never run.
+	//
+	// EXCEPT FOR A CONTAINER'S POOL, which the server refuses before every
+	// registration unless the repository is proved private (ADR-034).
 	if target.IsRepository() {
-		return true, nil
+		if !config.SharesHostKernel(*t) {
+			return true, nil
+		}
+
+		policy, err := checkPolicyClient(ctx, cfg, target)
+		if err != nil {
+			return false, err
+		}
+
+		return false, policy.ValidatePrivatePool(ctx, 0)
 	}
 
 	policy, err := checkPolicyClient(ctx, cfg, target)
@@ -861,14 +905,27 @@ func checkTierRunnerGroup(
 	// shares the default group, and a check that asked GitHub once per tier
 	// would spend a request per tier to learn the same fact — and report the
 	// same failure several times over.
-	if err, asked := reach[key2]; asked {
+	err, asked := reach[key2]
+	if !asked {
+		err = policy.ValidateRunnerGroupReach(ctx, id)
+		reach[key2] = err
+	}
+
+	if err != nil || !config.SharesHostKernel(*t) {
 		return false, err
 	}
 
-	err = policy.ValidateRunnerGroupReach(ctx, id)
-	reach[key2] = err
+	// A CONTAINER'S POOL IS PROVED PRIVATE, as the server proves it before every
+	// registration (ADR-034), asked per tier because only some tiers sharing a
+	// group run in a container.
+	return false, policy.ValidatePrivatePool(ctx, id)
+}
 
-	return false, err
+// targetIsRepository reports whether a tier's target is a repository.
+func targetIsRepository(cfg *config.Config, t *config.Tier) bool {
+	target, ok := cfg.TierTarget(t)
+
+	return ok && target.IsRepository()
 }
 
 // worseGitHubVerdict combines two targets' verdicts into the one the report
@@ -1043,7 +1100,7 @@ func printNodeMemory(env cli.Env, cfg *config.Config, c config.Contribution) {
 	}
 
 	fmt.Fprintf(env.Stdout, "memory   offers %s to guests: %s detected, node.max_memory %s, %s\n",
-		c.Memory, c.DetectedMemory, declared, reserved)
+		c.Memory.Approx(), c.DetectedMemory.Approx(), declared, reserved)
 
 	for _, w := range c.Warnings {
 		fmt.Fprintf(env.Stdout, "         warning: %s\n", w)

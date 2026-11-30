@@ -52,7 +52,7 @@ func TestALaunchAskingForAWorkspaceIsRefused(t *testing.T) {
 	spec := launchSpec(provider.InstanceName("abc123"))
 	spec.Workspace = &provider.WorkspaceSpec{}
 
-	if _, err := p.Launch(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "is a workspace") {
+	if _, err := p.Launch(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "runs only jobs") {
 		t.Fatalf("Launch = %v, want a refusal naming the workspace", err)
 	}
 }

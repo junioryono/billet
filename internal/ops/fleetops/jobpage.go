@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/usage"
 )
 
@@ -46,8 +47,13 @@ func inlineScript(s string) string {
 // inline style is allowed, and the one script runs only because its hash is
 // named here, so no string a workflow chose can become a script even if it
 // escaped its element.
-func jobPagePolicy() string {
-	sum := sha256.Sum256([]byte(jobPageScript))
+func jobPagePolicy() string { return inlineScriptPolicy(jobPageScript) }
+
+// inlineScriptPolicy is the Content-Security-Policy of a page whose one script
+// is script, inline: nothing may be fetched, inline style is allowed, and only
+// that script runs.
+func inlineScriptPolicy(script string) string {
+	sum := sha256.Sum256([]byte(script))
 
 	return "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" +
 		base64.StdEncoding.EncodeToString(sum[:]) + "'; base-uri 'none'; form-action 'none'"
@@ -163,15 +169,15 @@ type pageDestination struct {
 // steps readJobSteps learned. The series is the one the steps were placed on;
 // when no step was asked about, it is read here for the charts.
 func buildJobPage(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, measured *alloc.RecordedUsage,
-	steps jobSteps, guest *jobGuest, network jobEgress,
+	steps jobSteps, guest *jobrecord.Guest, network jobrecord.Egress,
 ) jobPage {
 	tl, unaligned := steps.timeline, steps.unaligned
 	if steps.none != "" {
-		tl, unaligned = jobTimeline(ctx, a, rec, measured)
+		tl, unaligned = jobrecord.Timeline(ctx, a, rec, measured)
 	}
 	page := jobPageOf(rec, measured, steps, tl, unaligned)
 	page.Guest = guestSection(guest, rec, measured, steps, page.Charts)
-	page.Destinations = destinationsSection(rec, measured, network.names())
+	page.Destinations = destinationsSection(rec, measured, network.Names())
 	page.Egress = egressFields(network, rec)
 
 	return page
@@ -179,12 +185,12 @@ func buildJobPage(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, 
 
 // guestSection is the page's guest section: the text report's, and the guest's
 // memory drawn on the host's charts' axis.
-func guestSection(guest *jobGuest, rec alloc.JobRecord, measured *alloc.RecordedUsage, steps jobSteps,
+func guestSection(guest *jobrecord.Guest, rec alloc.JobRecord, measured *alloc.RecordedUsage, steps jobSteps,
 	charts pageCharts,
 ) guestView {
 	v := retiredGuest(guestViewOf(guest, measured, steps), guest, rec)
 	if v.HasReport {
-		v.Chart = guestMemoryChart(charts, rec, measured, guest.report)
+		v.Chart = guestMemoryChart(charts, rec, measured, guest.Report)
 	}
 
 	return v
@@ -213,7 +219,7 @@ func jobPageOf(rec alloc.JobRecord, measured *alloc.RecordedUsage, steps jobStep
 	page.Identity = identityFields(rec)
 
 	page.Usage = usageSection(measured)
-	if e, ok := recordEnergyEstimate(rec, measured); ok {
+	if e, ok := jobrecord.RecordEnergyEstimate(rec, measured); ok {
 		label := "energy"
 		if measured != nil {
 			label = "estimated"
@@ -293,7 +299,7 @@ func orKept(rec alloc.JobRecord) string {
 		return "kept"
 	}
 
-	return detailRetired(rec)
+	return jobrecord.DetailRetired(rec)
 }
 
 // collect is a line function, as renderJob's sections take, that keeps each
@@ -485,7 +491,7 @@ func destinationsSection(rec alloc.JobRecord, m *alloc.RecordedUsage, names map[
 	case m == nil:
 		return pageDestinations{Why: "No usage report was recorded."}
 	case m.Destinations == nil && rec.DetailRetiredAt != "":
-		return pageDestinations{Why: "Destinations " + detailRetired(rec) + "."}
+		return pageDestinations{Why: "Destinations " + jobrecord.DetailRetired(rec) + "."}
 	case m.Destinations == nil:
 		return pageDestinations{Why: "Destinations not measured (node.monitoring.flows, on a firecracker node)."}
 	}
@@ -534,20 +540,40 @@ func destinationsSection(rec alloc.JobRecord, m *alloc.RecordedUsage, names map[
 	return out
 }
 
-// jobPageDocument is what the template renders: the page and its assets.
+// jobPageFrame is what a page says around the job: the link back to the site
+// it is part of, and what rendered it from what.
+type jobPageFrame struct {
+	// Back is the relative link to the site's index, empty for a page of its
+	// own, which links nowhere.
+	Back string
+	// Command is the command the footer names, and FromGitHub whether the page
+	// read GitHub's record of the run as well as the ledger.
+	Command    string
+	FromGitHub bool
+}
+
+// jobPageDocument is what the template renders: the page, its frame and its
+// assets.
 type jobPageDocument struct {
 	Page   jobPage
+	Frame  jobPageFrame
 	Policy string
 	Style  template.CSS
 	Script template.JS
 }
 
-// renderJobPage writes the page as one HTML document. Every string in it is
-// escaped by html/template for where it lands; the style sheet and the script
-// are the embedded ones, inserted as written so the script's hash holds.
+// renderJobPage writes the page as `billet jobs show --html` prints it.
 func renderJobPage(w io.Writer, page jobPage) error {
+	return renderJobPageIn(w, page, jobPageFrame{Command: "billet jobs show --html", FromGitHub: true})
+}
+
+// renderJobPageIn writes the page as one HTML document in its frame. Every
+// string in it is escaped by html/template for where it lands; the style sheet
+// and the script are the embedded ones, inserted as written so the script's
+// hash holds.
+func renderJobPageIn(w io.Writer, page jobPage, frame jobPageFrame) error {
 	if err := jobPageTemplate.Execute(w, jobPageDocument{
-		Page: page, Policy: jobPagePolicy(),
+		Page: page, Frame: frame, Policy: jobPagePolicy(),
 		Style:  template.CSS(jobPageStyle),
 		Script: template.JS(jobPageScript),
 	}); err != nil {

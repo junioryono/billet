@@ -160,8 +160,14 @@ func NamespaceScript(b Binding) (string, error) {
 // them too. Nothing a workspace needs goes there: its resolver is the host's input, its
 // DHCP and the relay are inside its namespace, and nothing internal opens one toward it.
 //
+// BUT ITS STORAGE NETWORK, by storageMark (the egress package's StorageMark, given here
+// because this package imports none of billet's but config): the guest's own chain sets
+// it only on a packet to its storage network on Ceph's ports, and a guest cannot set a
+// packet's mark. Such a packet passes the internal ranges' refusal, and reaches a daemon
+// on this host past the input chain's.
+//
 // THE MASQUERADE IS KEYED ON THE RANGE, and a workspace's veth is never its way out.
-func HostScript(pool netip.Prefix) (string, error) {
+func HostScript(pool netip.Prefix, storageMark uint32) (string, error) {
 	if !pool.IsValid() || !pool.Addr().Is4() || pool.Masked() != pool {
 		return "", fmt.Errorf("workspacenet: %s is not an IPv4 range", pool)
 	}
@@ -180,10 +186,11 @@ func HostScript(pool netip.Prefix) (string, error) {
 	chain(hostTable, "forward", "type filter hook forward priority filter; policy accept;")
 	line("add rule %s forward iifname %s oifname %s counter drop", hostTable, links, links)
 	line("add rule %s forward oifname %s ct state new counter drop", hostTable, links)
-	line("add rule %s forward iifname %s ip daddr { %s } counter drop", hostTable, links,
-		strings.Join(internalRanges, ", "))
+	line("add rule %s forward iifname %s meta mark != %#x ip daddr { %s } counter drop", hostTable, links,
+		storageMark, strings.Join(internalRanges, ", "))
 	chain(hostTable, "input", "type filter hook input priority filter; policy accept;")
 	line("add rule %s input iifname %s ct status dnat ct original proto-dst 53 accept", hostTable, links)
+	line("add rule %s input iifname %s meta mark %#x accept", hostTable, links, storageMark)
 	line("add rule %s input iifname %s counter drop", hostTable, links)
 	chain(hostTable, "output", "type filter hook output priority filter; policy accept;")
 	line("add rule %s output oifname %s ct state new counter drop", hostTable, links)

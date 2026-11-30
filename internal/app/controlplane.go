@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/supervise"
 	"github.com/junioryono/billet/internal/version"
+	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // Host is what a role needs from the process and the machine it runs on that
@@ -77,6 +79,15 @@ type Steering struct {
 	// Owner names this process to GitHub's message queue instead of the host
 	// name.
 	Owner string
+	// EdgeGitHub is where the edge's sign-in App asks GitHub, for a harness's
+	// stand-in; empty in a deployment, which asks github.com.
+	EdgeGitHub string
+	// EdgeListener, when set, is what the edge serves on instead of binding
+	// server.edge.listen: a harness binds it first and names its own port in the
+	// edge's public_url, so no other process can take the port between the two.
+	EdgeListener net.Listener
+	// Workspaces are options for the workspace controller, after its notifier.
+	Workspaces []workspacectl.Option
 }
 
 // ControlPlane is a control plane opened and not yet this deployment's
@@ -666,6 +677,20 @@ func (c *Controller) Schedule(
 		c.loops.Background("pool", poolLoop)
 	}
 
+	// AND THE WORKSPACES (ADR-017), which only the controller carries out, because
+	// two would each start, suspend and stop the same VMMs; a dry run starts none,
+	// as it accepts no job.
+	var workspaces *workspacectl.Controller
+	if !opts.DryRun {
+		workspaces, err = newWorkspaceController(cp.cfg, cp.allocator, wire.nodes, cp.deployment,
+			cp.steering.Workspaces)
+		if err != nil {
+			return nil, err
+		}
+
+		c.loops.Background("workspaces", workspaces.Run)
+	}
+
 	// THE REMOTE PLANE DRIVES ALL COMPUTE, and it is the only thing that can. A
 	// control plane without it serves the node wire, accepts registrations, and then
 	// never sends a single command.
@@ -738,15 +763,20 @@ func (c *Controller) Schedule(
 		return nil, fmt.Errorf("server readiness: %w", err)
 	}
 
-	return &Scheduler{plane: plane, db: cp.db}, nil
+	return &Scheduler{plane: plane, db: cp.db, workspaces: workspaces}, nil
 }
 
 // Scheduler is a controller's scheduling, assembled and announced, not yet
 // polling.
 type Scheduler struct {
-	plane *server.Server
-	db    *state.DB
+	plane      *server.Server
+	db         *state.DB
+	workspaces *workspacectl.Controller
 }
+
+// Workspaces is the workspace and golden controller this scheduler runs beside it,
+// nil for a dry run.
+func (s *Scheduler) Workspaces() *workspacectl.Controller { return s.workspaces }
 
 // Run polls GitHub and schedules until ctx ends. A controller fenced out of its
 // deployment returns state.ErrLeadershipLost, whatever else happened; any other

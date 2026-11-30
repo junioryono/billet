@@ -253,7 +253,7 @@ func TestLaunchRefusesAWorkspace(t *testing.T) {
 		Trust: provider.TrustTrusted, JITConfig: "jit", Command: []string{"./run.sh"},
 		Workspace: &provider.WorkspaceSpec{},
 	})
-	if err == nil || !strings.Contains(err.Error(), "is a workspace") {
+	if err == nil || !strings.Contains(err.Error(), "runs only jobs") {
 		t.Fatalf("Launch = %v, want a refusal naming the workspace", err)
 	}
 }
@@ -372,6 +372,28 @@ func TestUntrustedAndUnclassifiedWorkIsRefused(t *testing.T) {
 	// And nothing was started. A refusal that still launches is not a refusal.
 	if body, err := os.ReadFile(argvFile); err == nil && strings.Contains(string(body), "run") {
 		t.Errorf("a container was launched despite the refusal:\n%s", body)
+	}
+}
+
+// THE ACKNOWLEDGEMENT ADMITS UNTRUSTED WORK AND NOTHING ELSE (ADR-034): an
+// unclassified job is refused on an acknowledging node exactly as on any other.
+func TestTheSharedKernelAcknowledgementAdmitsOnlyUntrusted(t *testing.T) {
+	p := New("billet-test", WithUntrustedSharedKernel())
+
+	if err := p.Accepts(provider.TrustUntrusted); err != nil {
+		t.Errorf("an acknowledging node refused untrusted work: %v", err)
+	}
+	if err := p.Accepts(provider.TrustTrusted); err != nil {
+		t.Errorf("an acknowledging node refused trusted work: %v", err)
+	}
+	if err := p.Accepts(provider.TrustUnknown); err == nil {
+		t.Error("an acknowledging node admitted unclassified work")
+	}
+
+	if err := New("billet-test").Accepts(provider.TrustUntrusted); err == nil ||
+		!strings.Contains(err.Error(), "untrusted_isolation") {
+		t.Errorf("a node without the acknowledgement must refuse untrusted work and name the "+
+			"setting that admits it: %v", err)
 	}
 }
 

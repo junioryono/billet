@@ -126,7 +126,7 @@ func TestALaunchWithoutWhatItNeedsIsRefused(t *testing.T) {
 	}{
 		"no name":          {func(s *provider.Spec) { s.Name = "" }, "name"},
 		"a network policy": {func(s *provider.Spec) { s.Egress = egress.Observe() }, "network policy"},
-		"a workspace":      {func(s *provider.Spec) { s.Workspace = &provider.WorkspaceSpec{} }, "is a workspace"},
+		"a workspace":      {func(s *provider.Spec) { s.Workspace = &provider.WorkspaceSpec{} }, "through LaunchWorkspace"},
 		"no registration":  {func(s *provider.Spec) { s.JITConfig = "" }, "JIT config"},
 		"no command":       {func(s *provider.Spec) { s.Command = nil }, "RunFor"},
 		"another backend's command": {func(s *provider.Spec) {

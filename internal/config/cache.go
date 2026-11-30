@@ -92,8 +92,8 @@ type ActionsCache struct {
 // IT HAS NO SIZE OF ITS OWN: the store is the node's, shared by every tier on it,
 // because what it holds is what the registry gives anyone without a credential.
 type NpmCache struct {
-	// Enabled, when omitted, is on wherever the tier can have it, a firecracker
-	// Linux tier, as every other cache is; false turns it off for a tier whose
+	// Enabled, when omitted, is on wherever the tier can have it, a Linux tier on
+	// firecracker or ec2, as every other cache is; false turns it off for a tier whose
 	// jobs run a client the node's authority does not reach, which fails rather
 	// than missing (ADR-020).
 	Enabled *bool `yaml:"enabled,omitempty"`

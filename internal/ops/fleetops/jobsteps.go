@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/usage"
 )
@@ -41,10 +42,22 @@ type jobSteps struct {
 	measured  *alloc.RecordedUsage
 }
 
+// jobRecordsOpener opens the client one job's GitHub record is read with: the
+// App of the target that served a job of tier in repo.
+type jobRecordsOpener func(ctx context.Context, tier, repo string) (github.JobRecords, error)
+
+// configJobRecords opens each job's client afresh from the configuration, as
+// one report of one job does.
+func configJobRecords(cfgPath string) jobRecordsOpener {
+	return func(ctx context.Context, tier, repo string) (github.JobRecords, error) {
+		return app.OpenJobRecords(ctx, cfgPath, tier, repo)
+	}
+}
+
 // readJobSteps asks GitHub for the steps of the job a lease ran, and places
 // the lease's series on wall time for them. It fails nothing: what it could not
 // learn is in what it returns.
-func readJobSteps(ctx context.Context, cfgPath string, a *alloc.Allocator, rec alloc.JobRecord,
+func readJobSteps(ctx context.Context, records jobRecordsOpener, a *alloc.Allocator, rec alloc.JobRecord,
 	measured *alloc.RecordedUsage,
 ) jobSteps {
 	out := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID)}
@@ -61,46 +74,18 @@ func readJobSteps(ctx context.Context, cfgPath string, a *alloc.Allocator, rec a
 		return out
 	}
 
-	out.timeline, out.unaligned = jobTimeline(ctx, a, rec, measured)
+	out.timeline, out.unaligned = jobrecord.Timeline(ctx, a, rec, measured)
 
 	ctx, cancel := context.WithTimeout(ctx, stepsReadLimit)
 	defer cancel()
-	records, err := app.OpenJobRecords(ctx, cfgPath, rec.Tier, rec.Repo)
+	client, err := records(ctx, rec.Tier, rec.Repo)
 	if err != nil {
 		out.err = err
 		return out
 	}
-	out.job, out.err = records.RunnerJob(ctx, owner, repository, rec.StartedRun(), out.runner)
+	out.job, out.err = client.RunnerJob(ctx, owner, repository, rec.StartedRun(), out.runner)
 
 	return out
-}
-
-// jobTimeline is a lease's stored series on the host's clock, or why there is
-// none.
-func jobTimeline(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, measured *alloc.RecordedUsage,
-) (*usage.Timeline, string) {
-	if measured == nil {
-		return nil, "no usage report was recorded"
-	}
-	series, err := a.LeaseUsageSeries(ctx, rec.LeaseID)
-	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound) && rec.DetailRetiredAt != "":
-		return nil, detailRetired(rec)
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return nil, "the usage report came with no series"
-	case err != nil:
-		return nil, "the usage series could not be read: " + strconv.Quote(err.Error())
-	}
-	tl, err := usage.TimelineOf(series.Codec, series.Data)
-	switch {
-	case errors.Is(err, usage.ErrNoClock):
-		return nil, "the series was recorded without its start on the host's clock (by a node, or for a " +
-			"control plane, older than wire 28), so no step can be placed on it"
-	case err != nil:
-		return nil, "the usage series could not be decoded: " + strconv.Quote(err.Error())
-	}
-
-	return &tl, ""
 }
 
 // renderSteps writes the steps section of a job's report.

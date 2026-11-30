@@ -90,7 +90,7 @@ type Node struct {
 // first: a node JOINS a deployment, it does not found one. And the provider is
 // built only after the lock is held, because nothing may touch a container
 // before the right to manage containers under this identity is established.
-func OpenNode(cfg *config.Config, opts NodeOptions) (*Node, error) {
+func OpenNode(ctx context.Context, cfg *config.Config, opts NodeOptions) (*Node, error) {
 	// A CAP AN EARLIER PROCESS LEFT GOES FIRST, before anything below can refuse
 	// this start: a certificate that will not load or a deployment lock held
 	// elsewhere must not leave the host capped. Its own proof is the host's
@@ -134,7 +134,7 @@ func OpenNode(cfg *config.Config, opts NodeOptions) (*Node, error) {
 
 	n.ending = ending
 
-	if err := n.open(bundle); err != nil {
+	if err := n.open(ctx, bundle); err != nil {
 		n.endOnClose()
 
 		if rerr := lock.Release(); rerr != nil {
@@ -206,7 +206,7 @@ func (n *Node) endOnClose() {
 }
 
 // open builds what the node needs once it holds the identity.
-func (n *Node) open(bundle *wirecert.Bundle) error {
+func (n *Node) open(ctx context.Context, bundle *wirecert.Bundle) error {
 	cfg := n.cfg
 
 	// A ROTATING IDENTITY, so a renewal takes effect without a restart. The
@@ -246,7 +246,7 @@ func (n *Node) open(bundle *wirecert.Bundle) error {
 		return err
 	}
 
-	p, err := NewProvider(cfg, n.deployment)
+	p, err := nodeProvider(ctx, cfg, n.deployment)
 	if err != nil {
 		return err
 	}
@@ -460,6 +460,9 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		EC2Shapes:      RemoteShapes(cfg),
 		Architectures:  NodeArchitectures(cfg, runtime.GOARCH),
 		CodeBuildFleet: codeBuildFleet(cfg),
+		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend
+		// that runs none says nothing, and is placed none (ADR-017).
+		Workspaces: NodeWorkspaceCapability(ctx, n.provider, slog.Default()),
 
 		Registered: func() {
 			if cacheService != nil {
@@ -729,7 +732,12 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 		// machine share a hostname — and therefore a default node name — while
 		// keeping separate state directories, so a node-name label would let each
 		// enumerate the other's containers and destroy them as orphans.
-		return docker.New(deployment, docker.WithLogger(slog.Default())), nil
+		opts := []docker.Option{docker.WithLogger(slog.Default())}
+		if cfg.Node.Docker.AcceptsUntrusted() {
+			opts = append(opts, docker.WithUntrustedSharedKernel())
+		}
+
+		return docker.New(deployment, opts...), nil
 
 	case config.ProviderEC2:
 		// Config validation is what guarantees this is non-nil, and the constructor
@@ -791,7 +799,7 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 			return nil, err
 		}
 
-		return firecracker.New(deployment, *cfg.Node.Firecracker, store, FirecrackerOptions(cfg)...)
+		return firecracker.New(deployment, *cfg.Node.Firecracker, FirecrackerRootDisk(store), FirecrackerOptions(cfg)...)
 
 	case config.ProviderTart:
 		// Labelled with the DEPLOYMENT id for the docker backend's reason: two

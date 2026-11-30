@@ -7,7 +7,7 @@ Every operator command reaches the ledger without taking the exclusive lock the 
 ```text
 admission open
 capacity  2 of 8 vCPU, 8GiB of 32GiB, 1 open leases
-tier      billet-2vcpu
+tier      billet-2vcpu-ubuntu-2404
           discovery 1, pending 0, launching 0, idle 0, running 0, cleanup 0, unknown 0
           reserved floor 0, additional headroom 0
           advertisement last confirmed 1, sent 1, exchange confirmed (observed 2026-09-13T12:00:00.000000000Z)
@@ -76,7 +76,7 @@ Quarantine resolves itself in the ordinary case: the host destroys the compute a
 
 ## Reading many jobs back
 
-`billet jobs show` reads one lease. `billet jobs stats` answers which pipeline got slower this week, whether a job got flakier after it moved tier, and which repository uses the fleet, each group's figures beside the same window before it. A number leads to a job: each duration percentile names the lease that holds it. `billet jobs rightsize` says which jobs are idle on a large tier, CPU-bound on a small one, or near their memory limit, with the thresholds it used in its own output, and `billet migrate workflows --rightsize` applies what it recommends to the `runs-on` lines. The [CLI reference](../reference/cli.md) defines every figure.
+`billet jobs show` reads one lease. `billet jobs stats` answers which pipeline got slower this week, whether a job got flakier after it moved tier, and which repository uses the fleet, each group's figures beside the same window before it. A number leads to a job: each duration percentile names the lease that holds it. `billet jobs site --out DIR` writes the week's jobs as a directory of linked pages that opens from disk with networking off, to hand to someone or show where the control plane is out of reach: an index that sorts and filters in the page, each job's `billet jobs show --html` page, and the workflow, node and tier views of `billet jobs stats --html`, each group leading to its jobs ([an example](../_static/examples/jobs-site/index.html)). `billet jobs rightsize` says which jobs are idle on a large tier, CPU-bound on a small one, or near their memory limit, with the thresholds it used in its own output, and `billet migrate workflows --rightsize` applies what it recommends to the `runs-on` lines. The [CLI reference](../reference/cli.md) defines every figure.
 
 Each reads only what was recorded. Flakiness needs the run attempt, which the control plane reads from GitHub in the day after a job starts, so jobs from before it kept one, jobs of a run larger than it reads, and re-runs of a job that ran elsewhere are not judged, and the report counts them. A recommendation needs `node.monitoring`, and reads each run's per-sample series, so it is made from the runs within `server.job_detail_retention`: with none, a job gets no recommendation rather than one inferred from zeros. Its memory figure is what the job's own VM reported, with `node.monitoring.guest` on, because the host's peak counts the page cache; without the VM's report a job can be called idle only when even the host's peak is small. Neither report changes anything.
 
@@ -90,7 +90,7 @@ A tier can ask for more: `retry: {disrupted: 1}` lets billet ask GitHub to re-ru
 
 A job is re-run only when all of these are true:
 
-- The ledger recorded a disruption from the closed list while the job could still have been running: `reclaimed` or `guest-absent`. Not `node-forgotten`, because a host cut off by a partition goes on running the job. Not `held-past-limit`, because `node.max_custody` is a bound an operator chose and a job that hangs would meet it again. Not an operator's `billet force-destroy`, because a person chose that.
+- The ledger recorded a disruption from the closed list while the job could still have been running: `reclaimed`, `guest-absent`, or `root-pool-full` (its node stopped it because the pool its root disk was on ran out of space, which no job's own disk can do alone, [ADR-033](../reference/decisions/adr-033-root-disks-on-a-local-thin-pool.md)). Not `node-forgotten`, because a host cut off by a partition goes on running the job. Not `held-past-limit`, because `node.max_custody` is a bound an operator chose and a job that hangs would meet it again. Not an operator's `billet force-destroy`, because a person chose that.
 - The job ended after its tier started asking: a job already red when `retry.disrupted` was set is not re-run because the config changed.
 - GitHub's own record of the job shows its runner was lost: the job concluded `failure`, a step never finished, and no step concluded `failure`. A job that failed on its own never leaves that record, and neither does a runner stopped gracefully, which GitHub records exactly as a job's own failure, so such a job stays red.
 

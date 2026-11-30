@@ -264,6 +264,8 @@ linters:
               desc: "Providers must not import cmd/."
             - pkg: "github.com/junioryono/billet/internal/hostsource"
               desc: "A host source may use a provider's client; a provider never reaches up to a host source."
+            - pkg: "github.com/junioryono/billet/internal/thinroot"
+              desc: "A provider is handed its root disk (firecracker.RootDisk); it never builds one."
 
         # A host source rents the machine a node runs on (ADR-030). It answers the
         # pool and nothing above it, and it writes no ledger: the pool reads what a
@@ -351,6 +353,18 @@ linters:
           list-mode: strict
           files:
             - "${config-path}/internal/lease/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/config$
+
+        # A WORKSPACE'S WORDS ARE A LEAF, as a lease's are (ADR-017). The ledger
+        # writer, the node wire's controller and the node runtime all name a
+        # workspace through internal/workspace, so whatever it imported each of
+        # them would; it may use the standard library and internal/config.
+        workspace:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/workspace/**"
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/config$
@@ -455,6 +469,30 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/durablefile$
             - github.com/junioryono/billet/internal/regularfile$
+
+        # A NODE'S THIN POOL FOR ROOT DISKS IS A LEAF (ADR-033). The Firecracker
+        # provider and the node both drive it, and it reaches neither: the standard
+        # library and the one durable install its volume registry is written through.
+        thinpool:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/thinpool/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/durablefile$
+
+        # A Firecracker node's root disks as thin volumes over Ceph origins (ADR-033):
+        # the thin pool and the Ceph store's origin calls, composed below the
+        # provider, which is handed the disk and imports neither.
+        thinroot:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/thinroot/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/config$
+            - github.com/junioryono/billet/internal/store/ceph$
+            - github.com/junioryono/billet/internal/thinpool$
 
         # The node's record of its macOS limit: a leaf for the same reason (ADR-021).
         macoslimit:
@@ -776,9 +814,13 @@ linters:
         # of them also advising from it, labelled as the guest's (`billet jobs
         # rightsize`); the ledger and the plane carry the encoded report as opaque
         # bytes and never decode a guest number, so nothing they decide can rest on
-        # one. Tests may
-        # decode it anywhere. Measured at zero violations when it went in, with a
-        # denied import from internal/nodeplane and internal/state shown reported.
+        # one. internal/jobrecord decodes it too, because it builds the one job
+        # record `billet jobs show --json` prints and the control plane's API
+        # serves (ADR-035), and it shows the report labelled as the guest's and
+        # decides nothing from it; its own strict rule below keeps it to reads.
+        # Tests may decode it anywhere. Measured at zero violations when it went
+        # in, with a denied import from internal/nodeplane and internal/state
+        # shown reported.
         guestview:
           list-mode: lax
           files:
@@ -789,9 +831,155 @@ linters:
             - "!${config-path}/internal/node/**"
             - "!${config-path}/internal/ops/guest/**"
             - "!${config-path}/internal/ops/fleetops/**"
+            - "!${config-path}/internal/jobrecord/**"
           deny:
             - pkg: "github.com/junioryono/billet/internal/guestreport$"
               desc: "A guest report is the guest's own unverified view: only the agent, the node and the operator families that render it decode one; the ledger and the plane carry its bytes opaque."
+
+        # ONE JOB'S RECORD IS READ, NEVER WRITTEN. internal/jobrecord builds what
+        # `billet jobs show --json` prints and the control plane's API serves
+        # (ADR-035), from the allocator's reads, so it may name the allocator, the
+        # usage series, the guest's report it shows labelled as the guest's, the
+        # energy model and the one byte formatter, and nothing that could reach
+        # GitHub, a node or the command line.
+        jobrecord:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/jobrecord/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/alloc$
+            - github.com/junioryono/billet/internal/cloudenergy$
+            - github.com/junioryono/billet/internal/guestreport$
+            - github.com/junioryono/billet/internal/humanize$
+            - github.com/junioryono/billet/internal/usage$
+
+        # AND ONLY WHAT SHOWS A JOB READS ONE. jobrecord hands out the guest's
+        # decoded report, so a package that imported it would hold guest numbers
+        # guestview never saw it decode. The command family that prints a job and
+        # the API that serves it are the two that may; the API serialises the
+        # record and decides nothing from it.
+        jobrecordconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/jobrecord/**"
+            - "!${config-path}/internal/ops/fleetops/**"
+            - "!${config-path}/internal/api/**"
+            - "!${config-path}/internal/app/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/jobrecord$"
+              desc: "A job's record carries the guest's decoded report: only the command family that prints a job and the API that serves it read one (ADR-035)."
+
+        # THE EDGE'S WORDS ARE A LEAF (ADR-035, ADR-036). Who a request is for, what
+        # they may see, the secrets a browser holds and the checks on them: the edge,
+        # the API and the assembly all name them, so they import nothing of billet's
+        # and reach no network and no ledger.
+        webauth:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/webauth/**"
+          allow:
+            - $gostd
+
+        # TRUST IN AN ISSUER READS THE ISSUER AND NOTHING ELSE. internal/oidc fetches
+        # an issuer's discovery document and keys and verifies its tokens; what a
+        # verified subject may see is the edge's to decide, so it imports nothing of
+        # billet's, and the JWT library only here.
+        oidc:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/oidc/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sync/singleflight$
+            - github.com/golang-jwt/jwt/v4$
+
+        # THE API READS AND DECIDES NOTHING ELSE. It serves the jobs the allocator
+        # lists and the record jobrecord builds, to whom the request's grant says may
+        # see them; it opens no ledger, reaches no network and writes nothing.
+        api:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/api/*.go"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/alloc$
+            - github.com/junioryono/billet/internal/jobrecord$
+            - github.com/junioryono/billet/internal/webauth$
+
+        # THE EDGE IS HANDED WHAT IT REACHES. It authenticates through the sign-in
+        # App's client and the issuers, keeps sessions through a store the assembly
+        # gives it over the ledger, and mounts the API: those, and nothing that could
+        # schedule, dispatch or open the ledger itself.
+        edge:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/edge/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sync/singleflight$
+            - github.com/junioryono/billet/internal/api$
+            - github.com/junioryono/billet/internal/github$
+            - github.com/junioryono/billet/internal/oidc$
+            - github.com/junioryono/billet/internal/webauth$
+
+        # THE SCHEMA'S GENERATOR IS THE BUILD'S AND THE TESTS'. internal/openapi reads
+        # Go source with go/parser to describe the API, and nothing in the binary may
+        # carry it: only scripts/ and tests name it, or apischema, which wraps it.
+        openapiconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/openapi/**"
+            - "!${config-path}/internal/api/apischema/**"
+            - "!${config-path}/scripts/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/openapi$"
+              desc: "The OpenAPI generator is the build's and the tests' (scripts/openapigen); the binary embeds what it wrote."
+            - pkg: "github.com/junioryono/billet/internal/api/apischema$"
+              desc: "The OpenAPI generator is the build's and the tests' (scripts/openapigen); the binary embeds what it wrote."
+
+        # THE BYTE FORMATTER IS A LEAF. The command line and the job record both
+        # word a size through it: the standard library only.
+        humanize:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/humanize/**"
+          allow:
+            - $gostd
+
+        # A WORKSPACE AGENT'S AUTHENTICATION IS WORDS AND A GUEST'S HALF (#513).
+        # internal/agentauth is what the server, the provider, the node and the
+        # guest's commands share, so it holds no HTTP client and no mount: the
+        # standard library, the signer's credential type and the deployment id's
+        # rule. internal/agentguest reads the metadata service and mounts the home
+        # inside the guest, so only `billet guest` runs it.
+        agentauth:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/agentauth/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/awssig$
+            - github.com/junioryono/billet/internal/deploymentid$
+        agentguestuse:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/agentguest/**"
+            - "!${config-path}/internal/ops/guest/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/agentguest$"
+              desc: "The guest's half of a workspace agent's authentication runs in the guest: only `billet guest` (internal/ops/guest) imports it."
 
         # THE GUEST REPORT IS A LEAF. The agent in the guest, the node and the
         # operator commands all import it, so it imports nothing of billet's that
@@ -817,6 +1005,18 @@ linters:
             - github.com/junioryono/billet/internal/guestreport$
             - github.com/junioryono/billet/internal/joblog$
             - github.com/junioryono/billet/internal/regularfile$
+
+        # THE HOLD A GOLDEN'S GUEST WAITS AT IS SPOKEN BY THE GUEST AND BY THE NODE'S
+        # PROVIDER, so it carries nothing of either: the standard library, and x/sys/unix
+        # for the guest's vsock listener (#508).
+        guesthold:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guesthold/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
 
         # A CHUNK OF A JOB'S LOG IS READ BY THE AGENT, THE NODE, THE INDEX AND THE LOGS
         # COMMAND, and is the standard library's alone so none of them imports another
@@ -885,6 +1085,8 @@ linters:
               desc: "The pool asks host sources over the network; a ledger writer calls it never, and it calls the ledger through alloc."
             - pkg: "github.com/junioryono/billet/internal/store"
               desc: "The ledger is a lower layer than site storage; an rbd call inside a transaction holds the single writer slot."
+            - pkg: "github.com/junioryono/billet/internal/thinroot"
+              desc: "The ledger is a lower layer than a node's root disks; an rbd or dmsetup call inside a transaction holds the single writer slot."
             - pkg: "github.com/junioryono/billet/internal/tokenbroker"
               desc: "The ledger is a lower layer than the token broker; a token asked for inside a transaction holds the writer slot across a network round trip."
             - pkg: "github.com/junioryono/billet/internal/github"
@@ -981,6 +1183,8 @@ linters:
           msg: "Build the node client and its loop through internal/app (ADR-015)."
         - pattern: '^rollout\.NewCoordinator$'
           msg: "Build the rollout coordinator through internal/app (ADR-015)."
+        - pattern: '^workspacectl\.New$'
+          msg: "Build the workspace controller through internal/app (ADR-015)."
         - pattern: '^alloc\.New$'
           msg: "Build the allocator through internal/app (app.NewAllocator), which charges the control plane's own limits (ADR-015)."
         - pattern: '^state\.Open'
@@ -1097,6 +1301,11 @@ linters:
           - forbidigo
         text: 'forbidden because "Build the node runtime through internal/app'
 
+      - path: (^|/)internal/(app|workspacectl)/[^/]+\.go$
+        linters:
+          - forbidigo
+        text: 'forbidden because "Build the workspace controller through internal/app'
+
       - path: (^|/)internal/(app|nodeclient)/[^/]+\.go$
         linters:
           - forbidigo
@@ -1189,6 +1398,25 @@ linters:
       # the cache off; main's lint passed on the same two files). A directive
       # would be reported unused on a smaller build, as for the files above.
       - path: (^|/)internal/ops/host/(checkneedrestart|serverretire)\.go$
+        linters:
+          - gosec
+        text: G703
+
+      # THE SAME REACH, IN THE CEPH STORE. origin.go's holdOrigin reads the kernel's
+      # sysfs record of an origin's device and compares it with what it expects, and
+      # the bytes it reads go nowhere else. From the commit that added that read
+      # (2026-11-30), gosec's taint analysis reports four sinks it does not reach,
+      # each unchanged: the runner of every rbd and ceph command (the configured
+      # binaries and billet's own arguments), debugfs and e2fsck on a device the
+      # kernel's table names, and the writeback check's open of a device it was
+      # given. Removing only that one read makes all four reports go, and reading
+      # through os.Open, a function value or raw bytes did not. Excluded by file
+      # and rule, like the files above.
+      - path: (^|/)internal/store/ceph/(ceph|arch|generationcheck)\.go$
+        linters:
+          - gosec
+        text: G702
+      - path: (^|/)internal/store/ceph/writtenback\.go$
         linters:
           - gosec
         text: G703

@@ -26,6 +26,11 @@ type RunnerGroupPolicyClient interface {
 	// tier, including an untrusted one, which lives in the default group and was
 	// asked nothing.
 	ValidateRunnerGroupReach(ctx context.Context, groupID int) error
+	// ValidatePrivatePool proves GitHub keeps every public repository out of the
+	// pool: for an organization, that group groupID does not allow public
+	// repositories; for a repository target, that the repository is not public
+	// (groupID is ignored). It is what lets a docker tier take untrusted work.
+	ValidatePrivatePool(ctx context.Context, groupID int) error
 	InspectScaleSetRunner(ctx context.Context, runnerName string, runnerID int64) (RunnerRecovery, error)
 	// FindRunnerGroupID resolves a name so a caller holding only the App
 	// credentials can validate a group, which is what lets `billet check` reach
@@ -564,6 +569,77 @@ func (c *runnerGroupPolicyClient) checkRunnerGroupReach(
 	if granted == 0 {
 		return fmt.Errorf("github: runner group %d is visible to selected repositories and "+
 			"grants none, so GitHub can never assign it a job", groupID)
+	}
+
+	return nil
+}
+
+// ValidatePrivatePool refuses unless GitHub itself keeps public repositories
+// out of the pool a tier's runners join.
+//
+// A SHARED KERNEL IS ACCEPTED ONLY FOR CODE FROM PRIVATE REPOSITORIES, and the
+// proof is GitHub's setting, read before every registration, never the job's
+// event or a repository list in billet.yaml: a fork's pull request against a
+// public repository is anyone's code. An answer that does not carry the field
+// cannot tell, and could-not-tell refuses (ADR-034).
+func (c *runnerGroupPolicyClient) ValidatePrivatePool(ctx context.Context, groupID int) error {
+	if !c.configured() {
+		return fmt.Errorf("github: private-pool validation is not configured")
+	}
+
+	token, err := c.installationToken(ctx)
+	if err != nil {
+		return err
+	}
+
+	if c.target.Scope() == ScopeRepository {
+		body, err := c.get(ctx, token, c.target.restPrefix(c.base), "get repository visibility")
+		if err != nil {
+			return err
+		}
+
+		var repo struct {
+			Private    *bool  `json:"private"`
+			Visibility string `json:"visibility"`
+		}
+		if err := json.Unmarshal(body, &repo); err != nil {
+			return fmt.Errorf("github: decode repository: %w", err)
+		}
+
+		switch {
+		case repo.Private == nil:
+			return fmt.Errorf("github: repository %s did not say whether it is private, so billet "+
+				"cannot tell whether a public repository could reach a shared kernel", c.target)
+		case !*repo.Private || strings.EqualFold(repo.Visibility, "public"):
+			return fmt.Errorf("github: repository %s is public, and anyone's pull request against it "+
+				"would run in a container sharing this host's kernel", c.target)
+		}
+
+		return nil
+	}
+
+	endpoint := fmt.Sprintf("%s/%d", c.target.runnerGroupsEndpoint(c.base), groupID)
+
+	body, err := c.get(ctx, token, endpoint, "get runner group")
+	if err != nil {
+		return err
+	}
+
+	var group struct {
+		AllowsPublicRepositories *bool `json:"allows_public_repositories"`
+	}
+	if err := json.Unmarshal(body, &group); err != nil {
+		return fmt.Errorf("github: decode runner group: %w", err)
+	}
+
+	switch {
+	case group.AllowsPublicRepositories == nil:
+		return fmt.Errorf("github: runner group %d did not say whether it allows public repositories, "+
+			"so billet cannot tell whether a public repository could reach a shared kernel", groupID)
+	case *group.AllowsPublicRepositories:
+		return fmt.Errorf("github: runner group %d allows public repositories, and anyone's pull "+
+			"request against one would run in a container sharing this host's kernel; untick "+
+			"\"Allow public repositories\" on the group", groupID)
 	}
 
 	return nil

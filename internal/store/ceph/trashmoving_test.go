@@ -203,3 +203,80 @@ func TestAnInterruptedMoveOfAnotherNameIsLeftAlone(t *testing.T) {
 		t.Fatal("an image billet did not name was touched")
 	}
 }
+
+// AN ORIGIN'S INTERRUPTED MOVE IS FINISHED, because its name carries a random
+// suffix and no release or launch makes it again, as a cache volume's does not;
+// the node's own listing of its origins no longer finds a name a move took out of
+// the directory, so nothing else would.
+func TestAnInterruptedMoveOfAnOriginIsFinishedAndDeleted(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	f.trashMoving = map[string]bool{"id-origin": true}
+	f.trash["id-origin"] = "billet-origin-0123456789abcdef-0123456789abcdef01234567"
+	c := cacheClient(t, f)
+
+	purged, err := c.PurgeTrash(t.Context())
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeTrash = %d, %v; want the origin's interrupted move finished and deleted", purged, err)
+	}
+	if f.countCalls("trash", "mv", "billet-cache/billet-origin-0123456789abcdef-0123456789abcdef01234567") != 1 {
+		t.Fatal("the origin's interrupted move was not resumed by its name")
+	}
+}
+
+// A RECLAIMED GOLDEN WHOSE MOVE WAS INTERRUPTED IS FINISHED AND DELETED once nothing
+// holds it: a reclaim killed in its `trash mv` would otherwise leave it in the trash
+// for good, refused by every purge. Its name is made only by capturing its builder,
+// whose build is over once it is reclaimed, so it is finished on the same proof as a
+// cache volume's, and not while the pool names another image so.
+func TestAnInterruptedMoveOfAReclaimedGoldenIsFinishedAndDeleted(t *testing.T) {
+	t.Parallel()
+
+	const golden = "golden-0123456789abcdef0123456789abcdef"
+
+	f := newCacheFake()
+	f.trashMoving = map[string]bool{"id-golden": true}
+	f.trash["id-golden"] = golden
+	c := cacheClient(t, f)
+
+	purged, err := c.PurgeTrash(t.Context())
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeTrash = %d, %v; want the golden's interrupted move finished and deleted", purged, err)
+	}
+
+	if _, ok := f.trash["id-golden"]; ok || f.countCalls("trash", "mv", "billet-cache/"+golden) != 1 {
+		t.Fatal("the golden's interrupted move was not finished by its name and deleted")
+	}
+
+	live := newCacheFake()
+	live.trashMoving = map[string]bool{"id-golden": true}
+	live.trash["id-golden"] = golden
+	live.images["billet-cache/"+golden] = true
+	live.imageIDs = map[string]string{"billet-cache/" + golden: "id-other"}
+
+	if _, err := cacheClient(t, live).PurgeTrash(t.Context()); err == nil ||
+		!strings.Contains(err.Error(), "still in the pool as another image") {
+		t.Fatalf("PurgeTrash beside a live golden of the same name = %v, want it refused", err)
+	}
+
+	if !live.images["billet-cache/"+golden] || live.countCalls("trash", "mv") != 0 {
+		t.Fatal("a live golden of the same name was moved into the trash")
+	}
+
+	// NOR WHILE ITS BUILDER'S ROOT DISK IS IN THE POOL: a build launched again under its
+	// lease could capture and take the name between the proof and the move.
+	relaunched := newCacheFake()
+	relaunched.trashMoving = map[string]bool{"id-golden": true}
+	relaunched.trash["id-golden"] = golden
+	relaunched.images["billet-cache/billet-0123456789abcdef0123456789abcdef"] = true
+
+	if _, err := cacheClient(t, relaunched).PurgeTrash(t.Context()); err == nil ||
+		!strings.Contains(err.Error(), "build may publish again") {
+		t.Fatalf("PurgeTrash beside the golden's relaunched builder = %v, want the resume refused", err)
+	}
+
+	if relaunched.countCalls("trash", "mv") != 0 || !relaunched.trashMoving["id-golden"] {
+		t.Fatal("a golden's interrupted move was resumed while its builder's root disk is in the pool")
+	}
+}

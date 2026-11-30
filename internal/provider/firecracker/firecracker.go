@@ -122,6 +122,11 @@ type Provider struct {
 	cfg   config.FirecrackerConfig
 	disk  RootDisk
 
+	// poolStops is when each guest was last named for a full root pool, and
+	// listForStops lists the guests for it, nil meaning List; only a test sets it.
+	poolStops    poolStops
+	listForStops func(ctx context.Context) ([]*Instance, error)
+
 	// lifecycleGate stands in front of the host-wide flock inside this process: a
 	// launch or teardown takes one unit and List takes all of them. Its waiters are
 	// served in order, so a waiting List stops new launches, which flock alone does
@@ -192,6 +197,17 @@ type Provider struct {
 	// which may no longer be the file at the configured path. A seam because it
 	// needs the kernel's socket credentials and /proc/<pid>/exe.
 	runningVMM func(ctx context.Context, j jail, res resources) (*os.File, error)
+
+	// holdDialer reaches a guest's hold for a test; nil is the guest's own vsock
+	// (dialHold).
+	holdDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// holdBound and releaseBound bound waiting for a guest at its hold (holdTimeout,
+	// releaseTimeout); a test shortens them.
+	holdBound, releaseBound time.Duration
+
+	// nodeName is the node this provider runs on, written on every golden it publishes
+	// (WithNodeName); empty writes none.
+	nodeName string
 	// flushDisk writes a mapped device's dirty host pages back (flushDevice): a root
 	// disk's before a capture publishes it, and a cache volume's before its drive is
 	// replaced. A seam because a test's disks are no devices.
@@ -298,6 +314,13 @@ type Option func(*Provider)
 // WithLogger sets the logger. The default is slog.Default().
 func WithLogger(log *slog.Logger) Option {
 	return func(p *Provider) { p.log = log }
+}
+
+// WithNodeName names the node this provider runs on, which every golden it publishes
+// records beside the deployment, so a golden in a cache pool several nodes share says
+// which of them captured it.
+func WithNodeName(name string) Option {
+	return func(p *Provider) { p.nodeName = strings.TrimSpace(name) }
 }
 
 // withRunner replaces process execution. Unexported because its parameter is.
@@ -436,26 +459,28 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	}
 
 	p := &Provider{
-		log:         slog.Default(),
-		owner:       owner,
-		cfg:         cfg,
-		disk:        disk,
-		run:         execRunner,
-		lookPath:    exec.LookPath,
-		mknod:       mknodBlock,
-		chown:       chownTree,
-		chownOne:    os.Chown,
-		apiFor:      newVMMAPI,
-		apiAs:       newVMMAPIAs,
-		syncFile:    func(file *os.File) error { return file.Sync() },
-		syncDir:     syncDirectory,
-		pidOwner:    pidIsVMM,
-		tapOwner:    sysTapOwner,
-		cpuinfoPath: "/proc/cpuinfo",
-		hostKernel:  unameKernel,
-		goarch:      runtime.GOARCH,
-		jailWrote:   jailWritten,
-		bootWait:    DefaultBootWait,
+		log:          slog.Default(),
+		owner:        owner,
+		cfg:          cfg,
+		disk:         disk,
+		run:          execRunner,
+		lookPath:     exec.LookPath,
+		mknod:        mknodBlock,
+		chown:        chownTree,
+		chownOne:     os.Chown,
+		apiFor:       newVMMAPI,
+		apiAs:        newVMMAPIAs,
+		syncFile:     func(file *os.File) error { return file.Sync() },
+		syncDir:      syncDirectory,
+		pidOwner:     pidIsVMM,
+		tapOwner:     sysTapOwner,
+		cpuinfoPath:  "/proc/cpuinfo",
+		hostKernel:   unameKernel,
+		goarch:       runtime.GOARCH,
+		jailWrote:    jailWritten,
+		bootWait:     DefaultBootWait,
+		holdBound:    holdTimeout,
+		releaseBound: releaseTimeout,
 	}
 	p.removeCgroupFn = p.removeCgroup
 	p.runningVMM = func(ctx context.Context, j jail, res resources) (*os.File, error) {
@@ -509,6 +534,14 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	// arrived at after guarding one option while claiming the invariant.
 	if p.log == nil {
 		return nil, errors.New("firecracker: WithLogger was given no logger")
+	}
+
+	// A NODE NAME EVERY GOLDEN RECORDS, refused here rather than at a capture's end,
+	// after its guest was paused.
+	if p.nodeName != "" {
+		if err := checkLabel(p.nodeName, maxSnapshotName); err != nil {
+			return nil, fmt.Errorf("firecracker: WithNodeName: %w", err)
+		}
 	}
 
 	var err error
@@ -669,6 +702,27 @@ func (p *Provider) Restore(
 			errSnapshotNotPublished, spec.Name)
 	}
 
+	// TRUSTED WORK ONLY, until a fork is made unique before it runs (#938): every fork
+	// of a golden shares its machine id, its Docker identity and anything else its
+	// userspace held, and carries the vsock device its hold was asked over.
+	if spec.Trust != provider.TrustTrusted {
+		return nil, fmt.Errorf("firecracker: %s is %s work, and only trusted work is restored from a golden "+
+			"until a fork is made unique before it runs", spec.Name, spec.Trust)
+	}
+
+	if spec.Workload == provider.WorkloadGoldenBuild {
+		return nil, fmt.Errorf("firecracker: %s is a golden build, which boots its image, never a golden",
+			spec.Name)
+	}
+
+	// A FORK'S CACHES ATTACH AFTER IT RUNS (VolumeAttacher), into the empty slots its
+	// golden declared: a volume named before boot would be opened by the VMM under a
+	// guest kernel that believes the slot empty.
+	if len(spec.Volumes) != 0 {
+		return nil, fmt.Errorf("firecracker: %s names %d cache volumes before boot, and a fork attaches its "+
+			"caches once it runs", spec.Name, len(spec.Volumes))
+	}
+
 	// NEVER GROWN. A restored guest's kernel already has the root filesystem mounted
 	// at the size it had when the snapshot was taken; resizing it underneath would
 	// change a filesystem the guest believes it knows.
@@ -710,7 +764,7 @@ func (p *Provider) start(
 	// disk was cloned from, which pairs the restore with the guest's kernel.
 	var golden compatibility
 
-	var goldens goldenDisk
+	var goldens GoldenRootDisk
 
 	if snapshot != "" {
 		var err error
@@ -908,13 +962,24 @@ func (p *Provider) launch(
 	ctx context.Context, j jail, spec provider.Spec, device, kernel string, res resources, snapshot string,
 	want provider.SnapshotEvidence,
 ) (*Instance, error) {
-	if err := p.build(j, device, kernel, res, spec.Volumes, spec.CacheEndpoint != ""); err != nil {
+	// EVERY CACHE SLOT ON A GOLDEN AND ON EVERY FORK OF ONE: a golden build declares
+	// them all as empty placeholders, since a fork's cache attaches through slots the
+	// golden's devices already have, and a restored VMM reopens each by the path the
+	// state file names (ADR-017's unused drive slot).
+	slotted := everySlot(spec) || snapshot != ""
+
+	if err := p.build(j, device, kernel, res, spec.Volumes, slotted); err != nil {
 		return nil, err
 	}
 
 	// THE SIZE BILLET ASKED FOR, where the guest cannot rewrite it: what a capture of
 	// this microVM is bounded by, and what a restore from it must ask for again.
-	if err := p.writeShape(j, spec, device); err != nil {
+	var from *restoredFrom
+	if snapshot != "" {
+		from = &restoredFrom{Snapshot: snapshot, Builder: want.Builder}
+	}
+
+	if err := p.writeShape(j, spec, device, from); err != nil {
 		return nil, err
 	}
 
@@ -1061,9 +1126,19 @@ func checkSpec(spec provider.Spec) error {
 			"a golden image in the ceph image pool, written image@snapshot", spec.Name)
 	}
 
+	// A WORKSPACE IS ITS OWN KIND, never a job carrying one (provider.CheckJobOnly's
+	// rule), and only a restore makes one (checkWorkspace).
+	if spec.Workload != provider.WorkloadWorkspace && spec.Workspace != nil {
+		return fmt.Errorf("firecracker: %s carries a workspace but asks to run a %s", spec.Name, spec.Workload)
+	}
+
 	switch spec.Workload {
 	case provider.WorkloadJob:
 		if err := checkJob(spec); err != nil {
+			return err
+		}
+	case provider.WorkloadWorkspace:
+		if err := checkWorkspaceWorkload(spec); err != nil {
 			return err
 		}
 	case provider.WorkloadGoldenBuild:
@@ -1231,6 +1306,22 @@ func checkJob(spec provider.Spec) error {
 	return nil
 }
 
+// checkWorkspaceWorkload refuses a workspace's spec that is not one: one naming no
+// workspace, or one carrying a runner registration, which a workspace's VMM never has
+// (provider.WorkloadWorkspace).
+func checkWorkspaceWorkload(spec provider.Spec) error {
+	if spec.Workspace == nil {
+		return fmt.Errorf("firecracker: %s asks to run a workspace and names none", spec.Name)
+	}
+
+	if spec.JITConfig != "" {
+		return fmt.Errorf("firecracker: %s is a workspace and carries a runner registration, which a "+
+			"workspace's VMM never has", spec.Name)
+	}
+
+	return nil
+}
+
 // checkGoldenBuild refuses a golden build that would carry anything per-lease into
 // the golden.
 //
@@ -1361,10 +1452,7 @@ func (p *Provider) configure(
 		{"/mmds", md},
 	}
 
-	slots := len(spec.Volumes)
-	if spec.CacheEndpoint != "" {
-		slots = provider.MaxVolumes
-	}
+	slots := driveSlots(spec)
 
 	for slot := range slots {
 		id := provider.VolumeSlotID(slot)
@@ -1379,10 +1467,12 @@ func (p *Provider) configure(
 		}})
 	}
 
-	// A DEVICE ONLY WHERE THE TIER MAY BE ATTACHED TO, so every other guest has one thing fewer in
-	// its VMM. Nothing listens on it until the guest serves a terminal, and nothing outside the
-	// jail reaches it but this node.
-	if spec.GuestAttach {
+	// A DEVICE ONLY WHERE THE TIER MAY BE ATTACHED TO, so every other guest has one
+	// thing fewer in its VMM. Nothing listens on it until the guest serves a terminal,
+	// and nothing outside the jail reaches it but this node. AND ON A GOLDEN BUILD,
+	// whose hold a capture asks over it (guesthold), which every fork of the golden
+	// carries for its release.
+	if spec.GuestAttach || spec.Workload == provider.WorkloadGoldenBuild {
 		steps = append(steps, struct {
 			path string
 			body any
@@ -1429,6 +1519,25 @@ func (p *Provider) configure(
 // the tests walks this tree and fails on any leaf that is not a string, so a field
 // added later cannot reintroduce it.
 func metadata(spec provider.Spec) (map[string]any, error) {
+	// A GOLDEN BUILD IS TOLD ONLY TO HOLD (ADR-017): its agent holds for capture before
+	// it reads anything per-lease, and every fork of the golden reads its own document
+	// once it is released. An optional key, so not a contract change: an agent that
+	// predates it finds no registration and stops, and the capture that waits for its
+	// hold says so.
+	if spec.Workload == provider.WorkloadGoldenBuild {
+		return map[string]any{
+			"latest": map[string]any{
+				"meta-data": map[string]any{
+					"billet": map[string]any{
+						"contract":         GuestContract,
+						"runner-name":      spec.Name,
+						"hold-for-capture": "1",
+					},
+				},
+			},
+		}, nil
+	}
+
 	command, err := json.Marshal(spec.Command)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: encode command for %s: %w", spec.Name, err)

@@ -697,6 +697,10 @@ func (p *Provider) netFlags(trust provider.TrustClass) ([]string, error) {
 // an earlier Launch does not prove nothing started and retrying blindly is how
 // one job becomes two runners.
 func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, error) {
+	if err := provider.CheckJobOnly("tart", spec); err != nil {
+		return nil, err
+	}
+
 	if err := checkSpec(spec); err != nil {
 		return nil, err
 	}
@@ -712,11 +716,6 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 			"tap can carry", spec.Name)
 	}
 
-	if spec.Workspace != nil {
-		return nil, fmt.Errorf("tart: %s is a workspace, which only a firecracker guest in a network "+
-			"namespace of its own can be", spec.Name)
-	}
-
 	unlock := p.lockName(spec.Name)
 	defer unlock()
 
@@ -730,6 +729,14 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 			// records a successful launch for a runner that never registers.
 			// Redelivery is idempotent: the in-guest sentinel makes a second
 			// delivery a no-op when the first one landed.
+			//
+			// AND THE RUNNER IS FINISHED FIRST, since the attempt that booted this
+			// VM may have failed part-way through supplying it (#972); one already
+			// started is left alone.
+			if err := p.ensureCurrentRunner(ctx, spec); err != nil {
+				return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
+			}
+
 			if err := p.deliverRegistration(ctx, spec); err != nil {
 				return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
 			}
@@ -871,6 +878,13 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 	// that starts and then cannot resolve github.com has consumed it, and the
 	// retry that would fix the resolver has nothing left to register with.
 	if err := p.configureResolver(ctx, spec); err != nil {
+		return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
+	}
+
+	// A RUNNER GITHUB STILL SENDS JOBS TO, before the single-use registration
+	// (#972). Not for a `@verified` base, whose runner was judged at verification,
+	// which refuses one past its window: ensureCurrentRunner leaves those alone.
+	if err := p.ensureCurrentRunner(ctx, spec); err != nil {
 		return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
 	}
 

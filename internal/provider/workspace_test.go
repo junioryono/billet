@@ -23,14 +23,14 @@ func TestAWorkspaceNamesOnlyPortsARuleCanHold(t *testing.T) {
 		{"a repeat", []uint16{8080, 3000, 8080}, "8080 twice"},
 		{"too many", many, "more than 64"},
 	} {
-		err := WorkspaceSpec{PreviewPorts: tc.ports}.Check()
+		err := WorkspaceSpec{PreviewPorts: tc.ports}.CheckPreviewPorts()
 		if err == nil || !strings.Contains(err.Error(), tc.says) {
 			t.Errorf("%s: Check = %v, want an error saying %q", tc.name, err, tc.says)
 		}
 	}
 
 	w := WorkspaceSpec{PreviewPorts: []uint16{8080, 3000}}
-	if err := w.Check(); err != nil {
+	if err := w.CheckPreviewPorts(); err != nil {
 		t.Fatalf("Check = %v, want two distinct ports accepted", err)
 	}
 

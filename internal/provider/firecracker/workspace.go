@@ -99,7 +99,7 @@ func (r workspaceRecord) parse() (workspaceNetwork, error) {
 	}
 
 	previews := provider.WorkspaceSpec{PreviewPorts: slices.Clone(r.PreviewPorts)}
-	if err := previews.Check(); err != nil {
+	if err := previews.CheckPreviewPorts(); err != nil {
 		return workspaceNetwork{}, fmt.Errorf("firecracker: %w", err)
 	}
 
@@ -153,7 +153,7 @@ func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snaps
 		return goldenNetwork{}, fmt.Errorf("firecracker: %w: %s", errNotWorkspaceGolden, snapshot)
 	}
 
-	if err := spec.Workspace.Check(); err != nil {
+	if err := spec.Workspace.CheckPreviewPorts(); err != nil {
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s: %w", spec.Name, err)
 	}
 
@@ -243,7 +243,7 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 // counts as whole. The script flushes each chain and adds its rules in one transaction,
 // so applying it again leaves no moment without them.
 func (p *Provider) ensureHostRules(ctx context.Context) error {
-	script, err := workspacenet.HostScript(p.pool)
+	script, err := workspacenet.HostScript(p.pool, egress.StorageMark)
 	if err != nil {
 		return err
 	}
@@ -836,7 +836,7 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 	ns, err := p.namespaceOfVMM(j)
 	if err != nil {
 		if w != nil {
-			return nil, fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotReady, instance, err)
+			return nil, fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotRunning, instance, err)
 		}
 
 		return nil, err
@@ -848,7 +848,7 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 	// workspace's guest.
 	if w != nil {
 		if err := sameNamespace(ns, w.ns); err != nil {
-			return nil, fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotReady, instance, err)
+			return nil, fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotRunning, instance, err)
 		}
 	}
 

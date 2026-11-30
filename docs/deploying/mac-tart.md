@@ -103,6 +103,12 @@ Run `billet images verify` on the Mac as the node's account. A macOS guest needs
 
 What billet asserts is what it can prove from inside a booted guest: the runner, its window, and the toolchain entry points a job uses. It does not assert parity with GitHub's own images. A reference without `@verified` keeps working, and `billet check` names every tier that boots an image nobody verified. How many stopped copies of macOS a Mac may hold is your own position under the macOS licence, whose section 2B(iii) speaks of installing as well as running copies: a verified macOS image means two bases, a private copy while a verification runs, and a clone per running job. If you read it as counting stopped copies, do not name a macOS image `@verified`.
 
+### The runner in a third party's image
+
+GitHub stops sending jobs to a self-hosted runner about 30 days after a newer release, and the runners billet starts cannot update themselves. A published image is rebuilt on its publisher's schedule, not GitHub's: on 2026-11-30 the cirruslabs `ubuntu-runner-arm64` image still carried runner 2.336.0, which GitHub had stopped queueing to since late September, so a tier booting it registered and was never sent a job (#972).
+
+So for a reference without `@verified`, billet supplies its own pinned runner. `billet images pull` fetches the runner archive for each guest OS this node's tiers boot into `<node.state_dir>/runner-archives`, checked against the digest billet pins, and a launch whose guest answers an older version replaces the runner in place before the registration: its binaries, its dependencies and its scripts, about four seconds on an M-series Mac. A guest whose runner is current or newer is left alone, and so is a tier that names its own `command`. With no archive on the node the launch goes on with the image's own runner and the node logs a warning naming `billet images pull`. A `@verified` base is not changed: its verification refuses a runner past GitHub's window.
+
 ### macOS slots
 
 Apple's grant allows two macOS guests per Mac. Every macOS guest billet starts, a job's or a probe's, holds one of `nodes[].macos_vm_limit` slots for exactly as long as its process lives, through billet's own death or restart, and no elapsed time releases one. Every Linux guest billet starts carries a token instead. A start also counts each running `tart run` and `tart create --from-ipsw` that holds neither as a macOS guest, an operator's Linux VM included, and refuses past the limit or when it cannot read the host's processes. A Linux guest started by a billet from before this change carries no token, so expect it to count as macOS until its job ends after you upgrade.
@@ -172,20 +178,20 @@ nodes:
     macos_vm_limit: 2               # Apple's default; raising it is a statement about your licence
 
 tiers:
-  - label: billet-macos-6vcpu
+  - label: billet-6vcpu-macos-26
     provider: tart
     guest_os: macos
     node: mac-mini-1                # a macOS tier pins its host
     vcpu: 6
     memory: 24GiB                   # never below 4GiB; the hypervisor refuses
     image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
-  - label: billet-linux-arm64-4vcpu
+  - label: billet-4vcpu-ubuntu-2404-arm
     provider: tart
     guest_os: linux
     node: mac-mini-1
     vcpu: 4
     memory: 8GiB
-    image: ghcr.io/cirruslabs/ubuntu-runner-arm64:latest
+    image: ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04
 ```
 
 A moving image tag is resolved to its pulled digest before every clone, so what a job ran is always answerable. The published `ghcr.io/cirruslabs/ubuntu` base image carries neither the runner nor Docker; `ubuntu-runner-arm64` carries both. What is still open on a Mac: billet-built guest images with `@verified` promotion, and a cache (`node.cache` is refused there today).

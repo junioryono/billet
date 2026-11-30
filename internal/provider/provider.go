@@ -143,11 +143,6 @@ type Spec struct {
 	// and any other refuses it (EgressEnforcer); a backend that ignored it would
 	// run a listed tier's job open.
 	Egress *egress.Policy
-	// Workspace, when set, runs the guest in a network namespace of its own with the
-	// golden's address, its ingress denied but for the preview ports a relay opens
-	// from inside it (WorkspaceSpec). Only firecracker runs one; every other backend
-	// refuses it.
-	Workspace *WorkspaceSpec
 	// Arch is the architecture the tier's jobs run on, or empty for a tier that
 	// names none (ADR-022). A backend that can tell what a shape or an image runs
 	// on refuses another.
@@ -227,8 +222,11 @@ type Spec struct {
 	// route somewhere weak by omission rather than by decision.
 	Trust TrustClass
 
-	// Workload is what this spec runs: a job, the zero value, or a golden's build.
+	// Workload is what this spec runs: a job, the zero value, a golden's build, or a
+	// workspace's VMM.
 	Workload Workload
+	// Workspace is what a WorkloadWorkspace spec's VMM runs, and nil for any other.
+	Workspace *WorkspaceSpec
 
 	// JITConfig is the single-use runner registration.
 	//
@@ -287,6 +285,10 @@ type InterruptionNotice struct {
 	InstanceID string
 	Action     string
 	Receipt    string
+	// Reason, when set, is the failure reason billet records for the job, one of
+	// alloc's own (a host-backed provider stopping a guest for its own cause names
+	// it here); empty is an external party's warning, recorded from Action.
+	Reason string
 	// Problem is set when the queue delivered something that was not a usable
 	// interruption event. It is safe diagnostic prose, never the message body.
 	Problem string

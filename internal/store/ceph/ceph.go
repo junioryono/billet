@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -73,11 +74,17 @@ const mapRequestTimeout = 5 * time.Minute
 // cluster itself, and ceph-common ships both — so a host that has one has the
 // other, and a missing binary is one diagnostic rather than two.
 type Client struct {
-	cfg  config.CephConfig
-	bin  string // rbd
-	ceph string
-	run  runner
-	wait time.Duration
+	cfg config.CephConfig
+	// sysfs is where the kernel's tables are read, "" meaning /sys; only a test sets
+	// it (withSysfs).
+	sysfs string
+	// openDevice holds a device open, nil meaning os.Open; only a test sets it
+	// (withDeviceOpener).
+	openDevice func(path string) (io.Closer, error)
+	bin        string // rbd
+	ceph       string
+	run        runner
+	wait       time.Duration
 	// cacheLockRetry overrides the cache-index contention retry delay. Zero means
 	// the production delay; only a test sets it, for the reason withRunner exists.
 	cacheLockRetry time.Duration
@@ -132,6 +139,13 @@ type Client struct {
 	// cacheRemovals counts the cache images this client removed with `rbd rm`, the
 	// event that can free a trash entry a child held.
 	cacheRemovals atomic.Uint64
+	// rootPurges counts the root disks this client's purges deleted from the trash: a
+	// reclaimed golden's children are its forks' root disks, which leave that way.
+	rootPurges atomic.Uint64
+	// yield replaces the reap's pause between generations, and waitObserve its watch
+	// of a publication's waiting token; only a test sets them.
+	yield       func(context.Context) error
+	waitObserve func(context.Context) error
 	// purgeWorkers is how many trash deletions PurgeTrash runs at once.
 	purgeWorkers int
 	// ioPressure reads how starved the host is for IO, which each purge deletion
@@ -179,6 +193,14 @@ type Client struct {
 	// abandoned holds the lock cookies this process gave up on without knowing
 	// whether Ceph holds them, keyed by abandonKey, valued by when.
 	abandoned sync.Map
+
+	// undoBackoff is the wait before an undo of a half-done golden publication is
+	// tried again (undo); a test sets it to zero.
+	undoBackoff time.Duration
+
+	// stream runs rbd with its output written to a writer (execStreamer); a test
+	// stands in for it.
+	stream streamer
 }
 
 func (c *Client) now() time.Time {
@@ -233,6 +255,16 @@ func withRunner(r runner) Option {
 			c.ioPressure = nil
 		}
 	}
+}
+
+// withSysfs reads the kernel's tables under dir instead of /sys.
+func withSysfs(dir string) Option {
+	return func(c *Client) { c.sysfs = dir }
+}
+
+// withDeviceOpener holds devices open through open instead of os.Open.
+func withDeviceOpener(open func(path string) (io.Closer, error)) Option {
+	return func(c *Client) { c.openDevice = open }
 }
 
 // withIOPressure gives the purge a pressure reader and a pause of a test's own;
@@ -312,7 +344,8 @@ func New(cfg config.CephConfig, opts ...Option) (*Client, error) {
 	c := &Client{cfg: cfg, run: execRunner, wait: DefaultTimeout, verify: verifyWrittenBack,
 		purgeWorkers: trashPurgeWorkers, ioPressure: readHostIOPressure, pause: sleepFor,
 		purgeSlot: make(chan struct{}, 1), checkSlot: generationMapSlot, damaged: checkDamage,
-		machine: config.HostMachine(runtime.GOARCH), readProbe: readProbeWithDebugfs}
+		machine: config.HostMachine(runtime.GOARCH), readProbe: readProbeWithDebugfs,
+		undoBackoff: undoBackoff, stream: execStreamer}
 	for _, opt := range opts {
 		opt(c)
 	}

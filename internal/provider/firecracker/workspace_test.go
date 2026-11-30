@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspacenet"
 )
@@ -452,7 +453,10 @@ func aWorkspaceSpec(t *testing.T) provider.Spec {
 
 	spec := aRestoreSpec()
 	spec.Egress = aList(t)
-	spec.Workspace = &provider.WorkspaceSpec{PreviewPorts: []uint16{8080}}
+	spec.Workload, spec.JITConfig = provider.WorkloadWorkspace, ""
+	spec.Workspace = &provider.WorkspaceSpec{
+		WorkspaceID: "ws-1", Volume: "ws-1-checkout", PreviewPorts: []uint16{8080},
+	}
 
 	return spec
 }
@@ -608,11 +612,12 @@ func TestAWorkspaceThisNodeCannotRunIsRefusedBeforeAnythingIsMade(t *testing.T) 
 		"host rules that will not hold": {func(_ *testing.T, _ *harness, w *workspaceHost, _ *provider.Spec) {
 			w.shortHost = "inet billet_workspace forward"
 		}, "not in force"},
-		// UNTRUSTED ON A NODE THAT ACCEPTS UNTRUSTED WORK, so the refusal is the workspace's.
+		// UNTRUSTED ON A NODE THAT ACCEPTS UNTRUSTED WORK: refused by every restore's own
+		// rule before the workspace's is reached, and before anything is made either way.
 		"an untrusted spec": {func(_ *testing.T, h *harness, _ *workspaceHost, s *provider.Spec) {
 			h.p.cfg.UntrustedBridge = "br1"
 			s.Trust = provider.TrustUntrusted
-		}, "only where it is trusted"},
+		}, "untrusted work"},
 		// A ROUTE AN OVERLAY HOLDS IN A TABLE OF ITS OWN, through a device with one address.
 		"a route the range would shadow": {func(_ *testing.T, _ *harness, w *workspaceHost, _ *provider.Spec) {
 			w.routes = `[{"dst":"default","dev":"eth0"},{"dst":"127.0.0.0/16","dev":"mesh0","table":"65743"}]`
@@ -938,7 +943,7 @@ func TestACaptureRecordsTheGuestsNetwork(t *testing.T) {
 
 				return network, nil
 			}
-			h.launch(t)
+			h.launchGolden(t)
 
 			if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil {
 				t.Fatalf("Capture: %v", err)
@@ -1686,7 +1691,7 @@ func TestTheHostRulesArePutInPlaceAtEveryRestore(t *testing.T) {
 	h, w, _ := workspaceHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
-	script, err := workspacenet.HostScript(netip.MustParsePrefix("10.200.0.0/18"))
+	script, err := workspacenet.HostScript(netip.MustParsePrefix("10.200.0.0/18"), egress.StorageMark)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1902,7 +1907,7 @@ func TestANamespaceIsNotDialledUntilItsGuestRuns(t *testing.T) {
 		if err == nil {
 			_ = conn.Close()
 			early = errors.New("a dial went through before the guest ran")
-		} else if !errors.Is(err, provider.ErrWorkspaceNotReady) {
+		} else if !errors.Is(err, provider.ErrWorkspaceNotRunning) {
 			early = err
 		}
 	}
@@ -2019,7 +2024,7 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 
 	h.p.pidOwner = func(int, string) (bool, error) { return false, nil }
 
-	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotReady) {
+	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotRunning) {
 		t.Fatalf("DialWorkspace with no VMM proved = %v, want not ready", err)
 	}
 
@@ -2038,7 +2043,7 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 		h.p.openNS = func(int) (netNamespace, error) { return other, nil }
 
 		if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err,
-			provider.ErrWorkspaceNotReady) || !strings.Contains(err.Error(), says) {
+			provider.ErrWorkspaceNotRunning) || !strings.Contains(err.Error(), says) {
 			t.Fatalf("DialWorkspace into a namespace (%s) = %v, want not ready", says, err)
 		}
 
@@ -2053,7 +2058,7 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 	h.p.openNS = func(int) (netNamespace, error) { return vmms, nil }
 	held.idErr = errors.New("use of closed file")
 
-	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotReady) ||
+	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotRunning) ||
 		!strings.Contains(err.Error(), "from the one held") {
 		t.Fatalf("DialWorkspace with the held namespace unreadable = %v, want not ready", err)
 	}
@@ -2332,5 +2337,39 @@ func TestTheHostRulesProvedLastGateTheVMM(t *testing.T) {
 
 	if w.at("del bw-0") < 0 {
 		t.Errorf("the veth of a launch refused at the host's rules was left: %q", w.events)
+	}
+}
+
+// A WORKSPACE IS ITS OWN KIND (provider.WorkloadWorkspace), refused before anything is
+// made as a job that carries one, as a workspace that names none, and as one carrying a
+// runner registration, which a workspace's VMM never has.
+func TestAWorkspaceIsItsOwnKind(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		change func(*provider.Spec)
+		says   string
+	}{
+		"a job carrying one": {func(s *provider.Spec) {
+			s.Workload, s.JITConfig = provider.WorkloadJob, "jit"
+		}, "carries a workspace but asks to run a job"},
+		"one naming none":             {func(s *provider.Spec) { s.Workspace = nil }, "names none"},
+		"one carrying a registration": {func(s *provider.Spec) { s.JITConfig = "jit" }, "runner registration"},
+	} {
+		h, w, _ := workspaceHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		spec := aWorkspaceSpec(t)
+		tc.change(&spec)
+
+		if _, err := restoreWorkspace(t, h, spec, want); err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s: Restore = %v, want a refusal saying %q", name, err, tc.says)
+		}
+
+		assertNothingClaimed(t, h)
+
+		if w.at("veth") >= 0 {
+			t.Errorf("%s: a refused workspace made something: %q", name, w.events)
+		}
 	}
 }

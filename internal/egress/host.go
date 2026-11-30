@@ -83,6 +83,10 @@ type attached struct {
 	// unknown says nothing could tell whether these rules were a list, so the job's report says
 	// it had one and is incomplete, rather than nothing having been asked of it.
 	unknown bool
+	// storageOff says its rules are put back refusing its storage network, which the
+	// host's guard no longer proved when they were; read and written under the
+	// lifecycle lock.
+	storageOff bool
 
 	// fwd and rec are nil for rules found with no way to serve them.
 	fwd *forwarder
@@ -356,7 +360,8 @@ func checkHost(ctx context.Context, run runFunc) error {
 			key: fmt.Sprintf("readiness%d", i), iface: fmt.Sprintf("readiness%d", i), kind: kind,
 			gateway: netip.MustParsePrefix(fmt.Sprintf("192.0.%d.1/24", 2+i)), mark: markBase | uint32(1+i),
 			port: 1, listed: true, prefixes: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
-			local: []netip.Addr{netip.MustParseAddr("203.0.113.1")},
+			local:   []netip.Addr{netip.MustParseAddr("203.0.113.1")},
+			storage: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
 		})
 	}
 
@@ -605,7 +610,7 @@ func (h *Host) restoreRules(ctx context.Context, file attachmentFile) bool {
 			"now listens on its old resolver's port until they expire", "guest", file.Key, "error", err)
 	}
 
-	p, err := Compile(file.Allow)
+	p, err := policyOf(file)
 
 	var attachment Attachment
 	if err == nil {
@@ -693,6 +698,8 @@ func (h *Host) verify(ctx context.Context) {
 					}
 				case !held.enforces(a.binding(local)):
 					h.reinstall(ctx, a)
+				case a.storageOff:
+					h.reopenStorage(ctx, a, local)
 				}
 			}
 
@@ -704,12 +711,88 @@ func (h *Host) verify(ctx context.Context) {
 		"is not known; this is asked again at the next sweep", "error", err)
 }
 
+// reopenStorage gives a running guest whose rules refuse its storage network the
+// network back, once the host's guard proves it again: a converge after a flush, say.
+// Its rules are replaced in one transaction, so a failure leaves them refusing it.
+// The caller holds the lifecycle lock.
+func (h *Host) reopenStorage(ctx context.Context, a *attached, local []netip.Addr) {
+	if err := checkStorageGuard(ctx, h.nft, a.policy.Storage(), a.gateway.Masked()); err != nil {
+		return
+	}
+
+	a.storageOff = false
+
+	if _, err := h.nft(ctx, baseScript()+attachScript(a.binding(local)), "-f", "-"); err != nil {
+		a.storageOff = true
+
+		h.log.Error("the host's guard proves a running guest's storage network again, and its rules could not be "+
+			"given it back; this is tried again at the next sweep", "guest", a.Key, "error", err)
+
+		return
+	}
+
+	h.log.Info("a running guest's storage network is reached again, the host's guard proving it", "guest", a.Key)
+}
+
 // binding is what a served guest's rules are made from.
 func (a *attached) binding(local []netip.Addr) binding {
 	return binding{
 		key: a.Key, iface: a.Interface, kind: a.Kind, gateway: a.gateway, mark: a.mark, port: a.fwd.port,
-		listed: a.listed, prefixes: a.policy.prefixes, local: local,
+		listed: a.listed, prefixes: a.policy.prefixes, storage: a.policy.Storage(), storageClosed: a.storageOff,
+		local: local,
 	}
+}
+
+// storageHolds answers whether the host's guard still proves a running guest's
+// storage network. A guest's rules that go back by any path other than Attach (an
+// adoption, a restore, a reinstall) refuse the storage network on Ceph's ports when
+// it does not: the guest stays up, closed to it by its own rules, rather than marked
+// on a guard that no longer holds what the mark relies on.
+func (h *Host) storageHolds(ctx context.Context, key string, storage []netip.Prefix, guestNet netip.Prefix) bool {
+	if len(storage) == 0 {
+		return true
+	}
+
+	if err := checkStorageGuard(ctx, h.nft, storage, guestNet); err != nil {
+		h.log.Error("the host's guard does not prove a running guest's storage network, so its rules go back "+
+			"refusing it and its home is unreachable until a sweep finds the host converged",
+			"guest", key, "error", err)
+
+		return false
+	}
+
+	return true
+}
+
+// policyOf is the policy a guest's file records: its list, and the storage network
+// it reaches.
+func policyOf(file attachmentFile) (*Policy, error) {
+	p, err := Compile(file.Allow)
+	if err != nil || len(file.Storage) == 0 {
+		return p, err
+	}
+
+	prefixes := make([]netip.Prefix, 0, len(file.Storage))
+
+	for _, raw := range file.Storage {
+		pr, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return nil, fmt.Errorf("egress: the recorded storage network %q is not a prefix", raw)
+		}
+
+		prefixes = append(prefixes, pr)
+	}
+
+	return p.WithStorage(prefixes)
+}
+
+func prefixStrings(prefixes []netip.Prefix) []string {
+	out := make([]string, 0, len(prefixes))
+	for _, p := range prefixes {
+		out = append(out, p.String())
+	}
+
+	return out
 }
 
 // closeOff gives a guest whose policy nothing can read, and whose rules have gone, nothing.
@@ -795,6 +878,10 @@ func (h *Host) reinstall(ctx context.Context, a *attached) {
 
 	a.rec.incomplete()
 
+	if !a.storageOff {
+		a.storageOff = !h.storageHolds(ctx, a.Key, a.policy.Storage(), a.gateway.Masked())
+	}
+
 	// READ NOW: a guest on the other bridge reaches the node's cache across the host, on an
 	// address that may have changed since it was launched.
 	local, err := h.locals()
@@ -859,6 +946,19 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 		h.warnUnwatched(err)
 
 		return nil
+	}
+
+	if len(p.Storage()) > 0 {
+		// THIS GUEST'S OWN NETWORK, which the guard's exclusion must cover; one that
+		// cannot be read refuses, as the attach itself would.
+		gateway, err := h.addrOf(a.Network)
+		if err != nil {
+			return fmt.Errorf("egress: find the network of %s, which a storage network must not reach: %w", a.Key, err)
+		}
+
+		if err := checkStorageGuard(ctx, h.nft, p.Storage(), gateway.Masked()); err != nil {
+			return err
+		}
 	}
 
 	err := h.attach(ctx, a, p, 0)
@@ -1011,6 +1111,11 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 	guest := &attached{
 		Attachment: a, mark: mark, listed: p.Listed(), policy: p, gateway: gateway,
 		rec: newRecorder(p.Listed(), false), admitted: map[netip.Addr]struct{}{},
+	}
+
+	// ATTACH PROVED THE GUARD AND REFUSES WITHOUT IT; a restore has no launch to refuse.
+	if restoring {
+		guest.storageOff = !h.storageHolds(ctx, a.Key, p.Storage(), gateway.Masked())
 	}
 
 	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamOf(a, gateway), h.log.With("guest", a.Key),
@@ -1526,7 +1631,7 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		h.quarantine(ctx, a)
 	}
 
-	p, err := Compile(file.Allow)
+	p, err := policyOf(file)
 	if err != nil {
 		fail("read the list of", err)
 
@@ -1562,6 +1667,10 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		mark:       mark, listed: true, policy: p, gateway: gateway,
 		rec: newRecorder(true, true), admitted: map[netip.Addr]struct{}{},
 	}
+
+	// THE FILE KEEPS THE STORAGE NETWORK, so a guard converged since puts it back at
+	// the next start; the rules carry it only on a guard that proves it now.
+	guest.storageOff = !h.storageHolds(ctx, a.Key, p.Storage(), gateway.Masked())
 
 	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamOf(attachment, gateway), h.log.With("guest", a.Key),
 		func(ctx context.Context, addrs []netip.Addr) error { return h.admit(ctx, guest, addrs) })
@@ -1644,6 +1753,9 @@ type attachmentFile struct {
 	Network   string   `json:"network"`
 	Listed    bool     `json:"listed"`
 	Allow     []string `json:"allow,omitempty"`
+	// Storage is the storage network a listed guest reaches (#513). A file from
+	// before it says nothing, which is none.
+	Storage []string `json:"storage,omitempty"`
 	// Mark is what its connections carry, which the kernel's tracker keeps after a flush
 	// has taken the rules that would have said so.
 	Mark uint32 `json:"mark,omitempty"`
@@ -1686,7 +1798,7 @@ func (f attachmentFile) attachment() (Attachment, error) {
 func (h *Host) writeFile(a Attachment, p *Policy, mark uint32) error {
 	file := attachmentFile{
 		Schema: recordSchema, Key: a.Key, Interface: a.Interface, Kind: a.Kind, Network: a.Network,
-		Listed: p.Listed(), Allow: p.allow, Mark: mark,
+		Listed: p.Listed(), Allow: p.allow, Storage: prefixStrings(p.Storage()), Mark: mark,
 	}
 
 	if a.Gateway.IsValid() {

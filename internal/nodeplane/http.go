@@ -38,6 +38,13 @@ type trustedRunnerGroupValidator interface {
 	ValidateTrustedRunnerGroup(ctx context.Context, group string, wantWorkflows []string) error
 }
 
+// privatePoolValidator proves GitHub keeps public repositories out of an
+// untrusted pool a container may serve: the runner group scale set scaleSetID is
+// in, which is the pool the registration joins.
+type privatePoolValidator interface {
+	ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error
+}
+
 // JITSet is a scale set, as the wire needs it.
 type JITSet struct {
 	ID   int
@@ -403,6 +410,7 @@ func Handler(log *slog.Logger, p *Plane, store LeaseStore, jit JITSource, opts .
 	mux.HandleFunc("GET /v1/nodes/{node}/leases/{lease}", h.forOwnLease(h.lease))
 	mux.HandleFunc("GET /v1/nodes/{node}/leases/{lease}/cache-authority", h.forOwnLease(h.cacheAuthority))
 	mux.HandleFunc("GET /v1/nodes/{node}/launched", h.forNewWork(h.launched))
+	mux.HandleFunc("GET /v1/nodes/{node}/workspace-computes", h.forNode(h.openWorkspaceComputes))
 	mux.HandleFunc("POST /v1/nodes/{node}/describe", h.forNewWork(h.describe))
 	mux.HandleFunc("POST /v1/nodes/{node}/trusted-runner-group", h.forNewWork(h.validateTrustedRunnerGroup))
 	mux.HandleFunc("POST /v1/nodes/{node}/reconcile", h.forNewWork(h.reconcile))
@@ -2351,6 +2359,26 @@ func (h *handler) jitConfig(w http.ResponseWriter, r *http.Request) {
 				"node", r.PathValue("node"), "lease", leaseID, "tier", tier, "error", err)
 			writeErr(w, http.StatusForbidden, nodeapi.CodeRefused,
 				"trusted runner-group policy no longer matches billet.yaml")
+			return
+		}
+	}
+
+	// AN UNTRUSTED POOL A CONTAINER MAY SERVE is proved private before every
+	// registration, as a trusted pool's allowlist is: the proof is GitHub's
+	// setting, and it is read now because an owner can tick "Allow public
+	// repositories" between two jobs (ADR-034).
+	if config.SharesHostKernel(known) {
+		validator, ok := src.(privatePoolValidator)
+		if !ok {
+			writeErr(w, http.StatusForbidden, nodeapi.CodeRefused,
+				"a private pool cannot be verified before registration")
+			return
+		}
+		if err := validator.ValidatePrivatePool(r.Context(), known.RunnerGroup, setID); err != nil {
+			h.log.Error("refused a registration for a container pool that is not proved private",
+				"node", r.PathValue("node"), "lease", leaseID, "tier", tier, "error", err)
+			writeErr(w, http.StatusForbidden, nodeapi.CodeRefused,
+				"this untrusted docker tier's pool is not proved to exclude public repositories")
 			return
 		}
 	}

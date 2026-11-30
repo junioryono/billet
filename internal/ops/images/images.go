@@ -691,7 +691,9 @@ func PullTartImages(ctx context.Context, env cli.Env, cfg *config.Config, only s
 			strings.Join(gone, ", "), plural(len(gone), "is", "are"))
 	}
 
-	return nil
+	// AND THE RUNNER BILLET SUPPLIES TO A GUEST WHOSE IMAGE CARRIES AN OLDER ONE
+	// (#972), fetched here because a launch never reaches the network for it.
+	return fetchTartRunnerArchives(ctx, env, cfg)
 }
 
 // plural picks a verb form, so a diagnostic reads as a sentence.
@@ -1784,6 +1786,7 @@ type reapStore interface {
 	Generations(ctx context.Context, image string) ([]ceph.Generation, error)
 	VerifiedGenerations(ctx context.Context, image string) (map[string]bool, error)
 	GenerationGuestContracts(ctx context.Context, image string) (map[string]string, error)
+	GoldenGenerations(ctx context.Context, image string, all []ceph.Generation) ([]string, error)
 	Reap(
 		ctx context.Context,
 		image string,
@@ -1870,7 +1873,12 @@ func runImagesReap(
 		}
 	}
 
-	retention := ceph.Retention{Keep: keep, Pinned: pinned}
+	goldens, err := store.GoldenGenerations(ctx, image, all)
+	if err != nil {
+		return err
+	}
+
+	retention := ceph.Retention{Keep: keep, Pinned: pinned, Goldens: goldens}
 	plan := ceph.PlanReap(all, verified, contracts, retention)
 
 	for _, item := range plan {

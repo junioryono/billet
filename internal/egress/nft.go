@@ -33,6 +33,22 @@ const (
 	// reaches its socket through this rule. Readiness finds it by this comment.
 	GuardRuleComment = "billet egress resolver"
 
+	// StorageMark is the mark a guest's rules put on its packets to its storage
+	// network on Ceph's ports, and the one thing the host role's guard admits them
+	// by (#513): the guard drops every guest packet to an internal address, and a
+	// drop in one table cannot be overruled from another. OUTSIDE markBase's range,
+	// so it is never read as a guest's DNS mark. The workspace tables #510 adds
+	// admit it by this value too, so it does not change.
+	StorageMark = uint32(0xb1e80000)
+
+	// StoragePorts are Ceph's ports in nft's syntax, as StoragePort answers them.
+	StoragePorts = "3300, 6789, 6800-7568"
+
+	// StorageRuleComment names the guard's rule that admits StorageMark. A guest
+	// given a storage network is refused on a host whose guard has no such rule,
+	// because its mount would be dropped.
+	StorageRuleComment = "billet guest storage"
+
 	// markBase and the guest's slot make the mark on its DNS packets, which is
 	// how the bridge family's chain, which can only see the interface, tells the
 	// ip family's nat, which can only redirect, whose query this is. Measured
@@ -190,6 +206,12 @@ type binding struct {
 	port     uint16
 	listed   bool
 	prefixes []netip.Prefix
+	// storage is the storage network the guest reaches on Ceph's ports, marked for
+	// the role's guard; nil for none.
+	storage []netip.Prefix
+	// storageClosed refuses the storage network on Ceph's ports instead of marking
+	// it, for a guest whose guard no longer proves it.
+	storageClosed bool
 	// local is every address this host answers on.
 	local []netip.Addr
 }
@@ -304,7 +326,34 @@ func attachScript(b binding) string {
 		rule("job", "ip saddr != %s goto deny_%s", b.gateway.Masked(), b.key)
 		rule("job", "%s accept", markDNS)
 
-		// A WORKSPACE IS OFFERED NOTHING OF THE HOST'S BUT ITS RESOLVER. A bridge guest's
+		// BEFORE THE HOST'S OWN ADDRESSES ARE JUDGED, so a monitor or an OSD on this
+		// host is reached the way one on another is: by the mark, which the role's
+		// guard admits on Ceph's ports to its storage network and nothing else. NEVER
+		// THE GUEST'S OWN SUBNET, which a broad storage network can cover: its peers
+		// and its gateway stay judged by the rules below, and the guard excludes
+		// every guest network the same way.
+		if len(b.storage) > 0 {
+			nets := make([]string, 0, len(b.storage))
+			for _, p := range b.storage {
+				nets = append(nets, p.String())
+			}
+
+			// CLOSED, IT IS REFUSED HERE, ahead of every accept below: the list and the
+			// host's addresses would otherwise reach a daemon the guard no longer keeps
+			// apart, whatever that guard now holds.
+			// NOT THE LIST'S DENY CHAIN, whose set and counter report a list's refusals:
+			// a kernel client retrying its monitors would read as the job's.
+			if b.storageClosed {
+				rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } counter reject with tcp reset",
+					strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts)
+			} else {
+				rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } meta mark set %#x accept",
+					strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts, StorageMark)
+			}
+		}
+
+		// A WORKSPACE IS OFFERED NOTHING OF THE HOST'S BUT ITS RESOLVER, and its storage
+		// network's daemons by the mark above. A bridge guest's
 		// packets to the host are the role's guard's to judge by port, and the guard names
 		// bridges: a workspace's veth is no bridge, so nothing would judge them. Its gateway
 		// falls to the refusal of its own subnet below, and the host's other addresses are

@@ -49,7 +49,7 @@ func TestAnOpenNodeIsRecordedAndClosedWithAnEnding(t *testing.T) {
 			cfg := openNodeConfig(t, stateDir, lockDir)
 			cfg.Node.Provider = config.ProviderDocker
 
-			n, err := OpenNode(cfg, NodeOptions{Probe: tc.probe, InvocationID: "inv-7"})
+			n, err := OpenNode(t.Context(), cfg, NodeOptions{Probe: tc.probe, InvocationID: "inv-7"})
 			if err != nil {
 				t.Fatalf("OpenNode: %v", err)
 			}
@@ -80,7 +80,7 @@ func TestTheRecordIsWrittenBeforeTheProvider(t *testing.T) {
 
 	stateDir, lockDir := t.TempDir(), t.TempDir()
 
-	_, err := OpenNode(openNodeConfig(t, stateDir, lockDir), NodeOptions{InvocationID: "inv-1"})
+	_, err := OpenNode(t.Context(), openNodeConfig(t, stateDir, lockDir), NodeOptions{InvocationID: "inv-1"})
 	if err == nil || !strings.Contains(err.Error(), "test harness") {
 		t.Fatalf("OpenNode over the simulated backend = %v, want the provider's refusal", err)
 	}
@@ -241,7 +241,7 @@ func TestAnUnreadableRecordRefusesTheStart(t *testing.T) {
 	cfg := openNodeConfig(t, stateDir, lockDir)
 	cfg.Node.Provider = config.ProviderDocker
 
-	_, err := OpenNode(cfg, NodeOptions{})
+	_, err := OpenNode(t.Context(), cfg, NodeOptions{})
 	if err == nil || !strings.Contains(err.Error(), "ending record") {
 		t.Fatalf("OpenNode over an unreadable record = %v, want the record's refusal", err)
 	}

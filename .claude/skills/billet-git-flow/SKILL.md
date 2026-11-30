@@ -47,7 +47,7 @@ This is a standing requirement, not a suggestion for large changes. Publishing u
 Run it from the repo root, as a **background task** (~3–6 min), and wait for the completion notification rather than polling:
 
 ```bash
-codex exec -m gpt-6-astra -c model_reasoning_effort="high" \
+codex exec -m gpt-6.2-astra -c model_reasoning_effort="high" \
   --sandbox read-only \
   -o /tmp/codex-billet-<topic>.md \
   -C /path/to/billet \

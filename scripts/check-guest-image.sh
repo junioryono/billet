@@ -1263,6 +1263,17 @@ else
         build cold"
 fi
 
+# A GOLDEN BUILD HOLDS BEFORE IT READS ANYTHING PER-LEASE (ADR-017, #508), through
+# billet in the guest. An agent that cannot hold is a golden build its node can never
+# capture, and a fork that is never released.
+if [ -x "$GUEST_BILLET" ] && grep -Fq 'hold=$(fetch hold-for-capture)' "$AGENT" &&
+	grep -Fq '"${GUEST_BILLET:-/opt/billet/bin/billet}" guest hold' "$AGENT"; then
+	pass "the agent holds a golden build for its capture through billet guest hold"
+else
+	fail "the agent does not hold a golden build for its capture, or billet is not in the
+        guest to hold it; no golden could be captured from this image"
+fi
+
 buildx_plugin=""
 for candidate in \
 	usr/local/lib/docker/cli-plugins/docker-buildx \

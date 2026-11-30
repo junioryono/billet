@@ -68,6 +68,9 @@ type Provider struct {
 	// processStart reads a pid's start time; a seam so a test can stage a pid
 	// that changes hands while it is being read.
 	processStart func(pid int) (uint64, error)
+	// untrusted is the operator's node.docker.untrusted_isolation: shared-kernel,
+	// the one thing that admits untrusted work here (ADR-034).
+	untrusted bool
 }
 
 // Option configures a Provider.
@@ -81,6 +84,13 @@ func WithLogger(log *slog.Logger) Option {
 // WithBinary sets the container CLI to invoke, e.g. "podman".
 func WithBinary(path string) Option {
 	return func(p *Provider) { p.docker = path }
+}
+
+// WithUntrustedSharedKernel admits untrusted work, which then shares the host's
+// kernel: node.docker.untrusted_isolation: shared-kernel. The control plane
+// mints such a job's registration only for a pool GitHub proves private.
+func WithUntrustedSharedKernel() Option {
+	return func(p *Provider) { p.untrusted = true }
 }
 
 // New builds a docker provider. owner names this billet deployment and is
@@ -106,18 +116,33 @@ func (p *Provider) Kind() config.ProviderKind { return config.ProviderDocker }
 // alongside untrusted: a caller who has not classified a job has not established
 // it is safe to run here, and treating the zero value as probably-fine is how a
 // refusal gets bypassed by omission rather than by decision.
+//
+// UNTRUSTED IS ADMITTED ONLY BY THE OPERATOR'S ACKNOWLEDGEMENT, and unknown is
+// refused whatever it says.
 func (p *Provider) Accepts(trust provider.TrustClass) error {
-	if trust == provider.TrustTrusted {
+	switch {
+	case trust == provider.TrustTrusted:
 		return nil
+	case trust == provider.TrustUntrusted && p.untrusted:
+		return nil
+	case trust == provider.TrustUntrusted:
+		return fmt.Errorf(
+			"docker: refusing to run untrusted work in a container: this backend shares the host "+
+				"kernel, and this node has not accepted that (node.docker.untrusted_isolation: %s, "+
+				"for private repositories only)", config.IsolationSharedKernel)
+	default:
+		return fmt.Errorf(
+			"docker: refusing to run %s work in a container: this backend shares the host kernel, "+
+				"and work billet has not classified is not work it may run", trust)
 	}
-
-	return fmt.Errorf(
-		"docker: refusing to run %s work in a container: this backend shares the host kernel "+
-			"and is for trials and development, not for code billet cannot vouch for", trust)
 }
 
 // Launch starts one container running the job its JIT config names.
 func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.Instance, error) {
+	if err := provider.CheckJobOnly("docker", spec); err != nil {
+		return nil, err
+	}
+
 	if spec.Name == "" {
 		return nil, errors.New("docker: a spec needs a name")
 	}
@@ -139,11 +164,6 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	if spec.Egress != nil {
 		return nil, fmt.Errorf("docker: %s has a network policy, which only a firecracker guest's "+
 			"tap can carry", spec.Name)
-	}
-
-	if spec.Workspace != nil {
-		return nil, fmt.Errorf("docker: %s is a workspace, which only a firecracker guest in a network "+
-			"namespace of its own can be", spec.Name)
 	}
 
 	// REFUSED, not defaulted. Every stock runner image's default command is a

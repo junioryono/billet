@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -53,6 +54,7 @@ import (
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
 	"github.com/junioryono/billet/internal/wirecert"
+	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // A registered host in these tests is deliberately larger than any budget they
@@ -164,9 +166,13 @@ func (p *plane) route(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": 1, "name": testGroup, "isDefaultGroup": false}))
 
 	case strings.Contains(path, "/actions/runner-groups/1"):
+		// allows_public_repositories IS IN EVERY ANSWER GitHub gives (measured
+		// 2026-11-30 on a fresh organization's groups), and an untrusted docker
+		// tier is refused at startup without it (ADR-034).
 		fakeactions.WriteJSON(p.t, w, map[string]any{
-			"restricted_to_workflows": true,
-			"selected_workflows":      []string{"acme/test/.github/workflows/e2e.yml@refs/heads/main"},
+			"restricted_to_workflows":    true,
+			"selected_workflows":         []string{"acme/test/.github/workflows/e2e.yml@refs/heads/main"},
+			"allows_public_repositories": false,
 		})
 
 	case strings.Contains(path, "acquirejobs"):
@@ -206,6 +212,14 @@ func (p *plane) route(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		exists := p.exists
 		p.mu.Unlock()
+
+		// A SCALE SET READ BY ITS ID is one object, as GitHub answers it (the
+		// private-pool proof reads its runnerGroupId, ADR-034); a search is a list.
+		if exists && strings.HasSuffix(path, fmt.Sprintf("/runnerscalesets/%d", p.setID)) {
+			fakeactions.WriteJSON(p.t, w, p.scaleSet())
+
+			return
+		}
 
 		if !exists {
 			fakeactions.WriteJSON(p.t, w, fakeactions.ListJSON())
@@ -526,6 +540,11 @@ type stackOpt func(*stackConfig)
 type stackConfig struct {
 	wire      bool
 	untrusted bool
+	// edgeGitHub is where the edge's sign-in App asks GitHub: a test's stand-in.
+	edgeGitHub string
+	// edgeListener is what the edge serves on: a test binds it first so its port
+	// is the test's alone.
+	edgeListener net.Listener
 	// noFirstNode starts no node for a wire stack: its first node is the test's to
 	// start, through whatever is in front of the wire.
 	noFirstNode bool
@@ -587,7 +606,13 @@ type stackConfig struct {
 	// its guests' own reports (node.monitoring.guest), built as the node command
 	// builds it over a store that holds no volumes.
 	guestReports bool
+	// leaseTTL, when set, replaces the allocator's lease TTL, so a test can outlive
+	// it.
+	leaseTTL time.Duration
 }
+
+// withLeaseTTL gives the stack's allocator a lease TTL a test can outlive.
+func withLeaseTTL(d time.Duration) stackOpt { return func(c *stackConfig) { c.leaseTTL = d } }
 
 // secondTarget is a repository target beside the harness's organization.
 type secondTarget struct {
@@ -659,6 +684,16 @@ func withPlane(opts ...nodeplane.Option) stackOpt {
 // withConfigure adjusts the control plane's config before it is assembled.
 func withConfigure(fn func(*config.Config)) stackOpt {
 	return func(c *stackConfig) { c.configure = fn }
+}
+
+// withEdgeGitHub points the edge's sign-in App at a stand-in for GitHub.
+func withEdgeGitHub(url string) stackOpt {
+	return func(c *stackConfig) { c.edgeGitHub = url }
+}
+
+// withEdgeListener serves the edge on a listener the test bound.
+func withEdgeListener(ln net.Listener) stackOpt {
+	return func(c *stackConfig) { c.edgeListener = ln }
 }
 
 // withRetryDisrupted sets retry.disrupted on every tier.
@@ -848,8 +883,10 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	}
 
 	steering := &app.Steering{
-		Plane: sc.plane,
-		Owner: harnessOwner,
+		Plane:        sc.plane,
+		Owner:        harnessOwner,
+		EdgeGitHub:   sc.edgeGitHub,
+		EdgeListener: sc.edgeListener,
 		Server: []server.ControlPlaneOption{
 			// Fast, because the sweep rides this tick and a test that waits a minute
 			// for it is a test nobody runs.
@@ -877,6 +914,14 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	if sc.now != nil {
 		steering.Allocator = append(steering.Allocator, alloc.WithClock(sc.now))
 	}
+	if sc.leaseTTL > 0 {
+		steering.Allocator = append(steering.Allocator, alloc.WithLeaseTTL(sc.leaseTTL))
+	}
+	// A PACE A TEST CAN WAIT OUT for the workspace controller, which passes every
+	// few seconds in a deployment.
+	steering.Workspaces = append(steering.Workspaces,
+		workspacectl.WithInterval(100*time.Millisecond, 500*time.Millisecond),
+		workspacectl.WithAbsence(100*time.Millisecond, time.Second))
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))
 	}
@@ -967,7 +1012,8 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		// plane's own registration must write this row, so doing it there would
 		// hide a regression that stopped it — the node would bind happily against
 		// a row this harness had helpfully created.
-		if _, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{Name: host, Provider: kind, VCPU: testNodeVCPU, Memory: testNodeMemory}); err != nil {
+		if _, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{Name: host, Provider: kind,
+			VCPU: testNodeVCPU, Memory: testNodeMemory, Architectures: harnessArchitectures(kind, nil)}); err != nil {
 			t.Fatalf("RegisterNode: %v", err)
 		}
 
@@ -1112,8 +1158,15 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 			VCPU:      testNodeVCPU,
 			Memory:    testNodeMemory,
 			EC2Shapes: np.shapes,
-			Log:       log,
-			Backoff:   50 * time.Millisecond,
+			// WHAT IT CAN DO WITH WORKSPACES, read from its provider as `billet node`
+			// reads it: nothing on docker, goldens and workspaces on the simulated
+			// backend.
+			Workspaces: app.NodeWorkspaceCapability(ctx, np.provider, log),
+			// THE ARCHITECTURES A REAL NODE REPORTS (app.NodeArchitectures): a host-run
+			// backend's is the host's, so a generated tier naming its `arch` places.
+			Architectures: harnessArchitectures(np.kind, np.shapes),
+			Log:           log,
+			Backoff:       50 * time.Millisecond,
 			// The node's drain_timeout, when a scenario sets one; zero leaves the
 			// loop's own default.
 			DrainTimeout: np.drainTimeout,

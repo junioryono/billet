@@ -31,6 +31,8 @@ func (w Workload) String() string {
 		return "job"
 	case WorkloadGoldenBuild:
 		return "golden-build"
+	case WorkloadWorkspace:
+		return "workspace"
 	default:
 		return fmt.Sprintf("workload(%d)", int(w))
 	}
@@ -132,13 +134,23 @@ var (
 	// publication could not be made durable. A capture answers its evidence with it,
 	// because a restore can already find the golden.
 	ErrGoldenNotDurable = errors.New("the golden is published and not yet durable")
+	// ErrGoldenInUse is a golden a reclaim refused because its store sees it still in
+	// use: its disk open, or its build able to publish again. Asked again later; it is
+	// not an answer that could not tell.
+	ErrGoldenInUse = errors.New("the golden is still in use by its store")
+	// ErrGoldenRetired is a golden name its store retired when it reclaimed that
+	// builder's golden: it is never captured again, and the build is captured under a
+	// new lease. Asking again changes nothing.
+	ErrGoldenRetired = errors.New("the golden's name was retired by a reclaim")
 )
 
 // GoldenCapturer captures a running golden build (WorkloadGoldenBuild) and
 // publishes it as snapshot, for scope. The guest is left paused and never runs
 // again; Destroy is how it ends. It answers the evidence a later request names the
 // golden by, together with ErrGoldenNotDurable when the golden is visible but not
-// yet durable.
+// yet durable. It answers ErrGoldenRetired for a build whose lease's golden was
+// reclaimed, which asking again never changes (capture the build under a new lease),
+// and ErrGoldenInUse for a refusal worth asking again.
 type GoldenCapturer interface {
 	Capture(ctx context.Context, instance, snapshot, scope string) (SnapshotEvidence, error)
 }
@@ -176,8 +188,9 @@ type GoldenRemover interface {
 // golden, its system disk and anything shared beside it, and is asked only on the
 // ledger's proof that nothing names that golden and nothing will restore it: a node
 // judging from what it sees would be proving abandonment from absence. It refuses a
-// golden its deployment did not publish. A microVM already restored from it keeps
-// running, reading what the store keeps for it.
+// golden its deployment did not publish, and answers ErrGoldenInUse for one its store
+// still sees in use. A microVM already restored from it keeps running, reading what
+// the store keeps for it.
 type GoldenReclaimer interface {
 	GoldenDisks(ctx context.Context) ([]GoldenDisk, error)
 	ReclaimGolden(ctx context.Context, builder string) error
@@ -197,8 +210,17 @@ type GoldenDisk struct {
 	// read them.
 	Generations []string
 	Children    []string
-	// Shared reports whether the golden's files are shared beside it.
+	// Disk reports whether the golden's system disk is there, Shared whether its files
+	// are shared beside it whole, and Files whether any of them is: a golden with no
+	// disk and no files is gone, and one with files and no disk is a share or a reclaim
+	// that stopped partway.
+	Disk   bool
 	Shared bool
+	Files  bool
+	// Read reports that the store read everything this entry describes. False, its
+	// zero value, is could-not-tell: a golden the store lists but cannot open, whose
+	// empty fields (who published it, its generations and clones) mean nothing.
+	Read bool
 }
 
 // GoldenHolder reports what still runs from a golden: the instances on this node

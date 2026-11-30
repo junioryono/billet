@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/ops/host"
 
 	"github.com/junioryono/billet/internal/ops/setup"
+	opsworkspaces "github.com/junioryono/billet/internal/ops/workspaces"
 
 	"github.com/junioryono/billet/internal/ops/fleetops"
 
@@ -60,6 +61,9 @@ func commands(lc *cli.Lifecycle) []cli.Command {
 			Run: fleetops.CA},
 		{Name: "leases", Summary: "show capacity held for compute nobody has accounted for",
 			Run: fleetops.Leases},
+		{Name: "workspaces", Summary: "show the workspaces and goldens this control plane runs, and record an operator's " +
+			"request to suspend, resume or destroy one",
+			Run: opsworkspaces.Run},
 		{Name: "pool", Summary: "show the rented bare-metal hosts the pool ordered; close an uncertain order, release a held join or a host",
 			Run: fleetops.Pool},
 		{Name: "jobs", Summary: "show which GitHub job a lease, or every lease of a run, ran, how it lived and what it did to the host",
@@ -72,6 +76,8 @@ func commands(lc *cli.Lifecycle) []cli.Command {
 			Run: fleetops.Usage},
 		{Name: "alerts", Summary: "show what the alert rules have done, mute or unmute one, or send a destination a test notice",
 			Run: fleetops.Alerts},
+		{Name: "sessions", Summary: "show who is signed in at the edge, or revoke a session",
+			Run: fleetops.Sessions},
 		{Name: "cache", Summary: "manage transparent Actions caching and install its conformance gate",
 			Run: cache.Run},
 		{Name: "check", Summary: "validate the config and state directory, then exit",
@@ -193,6 +199,8 @@ func cmdNode(ctx context.Context, env cli.Env, lc *cli.Lifecycle, args []string)
 			return host.NodeEnding(ctx, env, args[1:])
 		case "config-change":
 			return host.NodeConfigChange(ctx, env, args[1:])
+		case "thin-pool":
+			return host.NodeThinPool(ctx, env, args[1:])
 		}
 	}
 
@@ -248,7 +256,7 @@ func cmdNode(ctx context.Context, env cli.Env, lc *cli.Lifecycle, args []string)
 	}
 
 	// THE IDENTITY, ITS LOCK AND THE PROVIDER, IN THAT ORDER: see app.OpenNode.
-	n, err := app.OpenNode(cfg, app.NodeOptions{
+	n, err := app.OpenNode(ctx, cfg, app.NodeOptions{
 		Upgrader: upgrader, Probe: *upgradeProbe,
 		// systemd's name for this process, which its ending is recorded under.
 		InvocationID: env.Getenv("INVOCATION_ID"),
@@ -274,7 +282,8 @@ func cmdNode(ctx context.Context, env cli.Env, lc *cli.Lifecycle, args []string)
 
 	// AFTER THE PROBE, which runs beside the service that holds the port.
 	served, err := app.ServeMetrics(ctx, "node", cfg.Node.Metrics,
-		n.UsageMetrics(), n.KernelMappingMetrics(), n.GitMetrics(), n.PowerMetrics(), n.CacheBreakerMetrics())
+		n.UsageMetrics(), n.KernelMappingMetrics(), n.GitMetrics(), n.PowerMetrics(), n.CacheBreakerMetrics(),
+		n.RootPoolMetrics())
 	if err != nil {
 		return err
 	}

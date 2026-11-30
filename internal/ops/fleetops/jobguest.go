@@ -2,8 +2,6 @@ package fleetops
 
 import (
 	"cmp"
-	"context"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -18,24 +16,16 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/guestreport"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
-
-// guestBanner is said wherever a number the job's guest reported is shown.
-const guestBanner = "Reported by the job's own VM. The job runs as root there and can change any " +
-	"of it; billet does not act on it."
-
-// guestNeverContacted is the verdict of a row that saw neither the agent's hello
-// nor any batch from it.
-const guestNeverContacted = "the guest never contacted the node (an image older than the agent, " +
-	"or an agent that did not start)"
 
 // retiredGuest is v for a job with no guest report row whose detail was
 // retired, which says so rather than that no report was recorded.
-func retiredGuest(v guestView, g *jobGuest, rec alloc.JobRecord) guestView {
+func retiredGuest(v guestView, g *jobrecord.Guest, rec alloc.JobRecord) guestView {
 	if g != nil || rec.DetailRetiredAt == "" {
 		return v
 	}
-	v.Verdict, v.Why = "retired", detailRetired(rec)
+	v.Verdict, v.Why = "retired", jobrecord.DetailRetired(rec)
 
 	return v
 }
@@ -46,138 +36,6 @@ const noGuestReport = "no report recorded (the node had node.monitoring.guest of
 
 // guestTopProcesses is how many process names a step shows; the rest are summed.
 const guestTopProcesses = 5
-
-// guestVerdict is what a lease's guest report row says, as one word a program
-// reads.
-type guestVerdict string
-
-// The verdicts. Every one but the last three is could-not-tell about the guest's
-// numbers, each for its own reason.
-const (
-	guestUnreadable      guestVerdict = "unreadable"
-	guestSilent          guestVerdict = "never_contacted"
-	guestNothingAccepted guestVerdict = "nothing_accepted"
-	guestNotKept         guestVerdict = "not_kept"
-	guestUndecodable     guestVerdict = "undecodable"
-	guestNodeRestarted   guestVerdict = "node_restarted"
-	guestPartial         guestVerdict = "partial"
-	guestComplete        guestVerdict = "complete"
-)
-
-// jobGuest is a lease's guest report row as read and judged. A lease with no row
-// has none (nil).
-type jobGuest struct {
-	// row is the ledger's row; unset when it could not be read.
-	row      alloc.RecordedGuestReport
-	readable bool
-	verdict  guestVerdict
-	why      string
-	// report is the guest's decoded report, nil unless the verdict is
-	// guestNodeRestarted, guestPartial or guestComplete.
-	report *guestreport.Report
-	// finalKept says the agent's last batch is in the report, so what only it
-	// carries (the test results) can be told.
-	finalKept bool
-}
-
-// readJobGuest reads and judges what a lease's guest reported. Nil is no row;
-// a row the ledger cannot read back is a verdict of its own, never no row.
-func readJobGuest(ctx context.Context, a *alloc.Allocator, leaseID string) *jobGuest {
-	row, err := a.LeaseGuestReport(ctx, leaseID)
-	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return nil
-	case err != nil:
-		return &jobGuest{verdict: guestUnreadable,
-			why: "the ledger's row could not be read: " + strconv.Quote(err.Error())}
-	}
-
-	return judgeGuest(row)
-}
-
-// judgeGuest is a readable row's verdict, and its report when it has one that
-// decodes.
-//
-// NOTHING ACCEPTED IS NEVER A REPORT OF ZEROS, and data that does not decode is
-// never an empty report: each says why there is nothing to show.
-func judgeGuest(row alloc.RecordedGuestReport) *jobGuest {
-	g := &jobGuest{row: row, readable: true}
-	switch {
-	case row.Accepted == 0 && !row.Hello:
-		g.verdict, g.why = guestSilent, guestNeverContacted
-		return g
-	case row.Accepted == 0:
-		g.verdict = guestNothingAccepted
-		g.why = fmt.Sprintf("the agent asked the node for its limits, and the node accepted none of its "+
-			"batches (%d refused), so there is no report to show", row.Refused)
-		return g
-	case len(row.Data) == 0:
-		g.verdict = guestNotKept
-		g.why = fmt.Sprintf("the node accepted %d batches and could not keep them (%s dropped), so there "+
-			"is no report to show", row.Accepted, cli.HumanBytes(row.DroppedBytes))
-		return g
-	case row.Codec != guestreport.Codec:
-		g.verdict = guestUndecodable
-		g.why = fmt.Sprintf("the report is in codec %d, which this billet does not read, so there is "+
-			"nothing to show", row.Codec)
-		return g
-	}
-	r, err := guestreport.Decode(row.Data)
-	if err != nil {
-		// A REFUSAL QUOTES NOTHING THE GUEST WROTE: guestreport builds its text
-		// from its own field names.
-		g.verdict = guestUndecodable
-		g.why = "the report could not be decoded (" + err.Error() + "), so there is nothing to show"
-		return g
-	}
-	g.report = &r
-
-	// THE LAST BATCH ARRIVING IS NOT ITS BEING KEPT: the node counts it final as
-	// it accepts it, and then can drop it past what it assembles, or the merge can
-	// refuse it. It is in the report only when every batch the node accepted is:
-	// the kept and the repeated account for all of them, since a batch the merge
-	// refused, a resend with other content and one dropped past the assembly each
-	// leave one unaccounted for.
-	whole := r.Batches+r.Duplicates == row.Accepted
-	g.finalKept = row.FinalSeen && whole
-	notKept := fmt.Sprintf("not every batch the node accepted is in the report (%d accepted, %d kept, %d "+
-		"refused by the merge), so it may end before the job did", row.Accepted, r.Batches, r.Refused)
-	missing := ""
-	if r.Missing > 0 {
-		missing = fmt.Sprintf("; %d of the agent's batch numbers between its first and last are carried by "+
-			"no batch the node merged", r.Missing)
-	}
-	// WHAT THE NODE RECORDED, NEVER WHAT THE AGENT DID: a last batch the node
-	// refused, or accepted before a restart, leaves no record of it, so its
-	// absence says the node did not accept it, not that it never arrived.
-	switch {
-	case row.NodeRestarted:
-		g.verdict = guestNodeRestarted
-		g.why = "node restarted: the node restarted while the job ran, so the batches it held before then " +
-			"were lost and the report starts after the restart"
-		switch {
-		case !row.FinalSeen:
-			g.why += "; the node has no record of accepting the agent's last batch either, so the report may " +
-				"end before the job did"
-		case !whole:
-			g.why += "; and " + notKept
-		}
-	case !row.FinalSeen:
-		g.verdict = guestPartial
-		g.why = "partial: the node has no record of accepting the agent's last batch, so the report may end " +
-			"before the job did"
-	case !whole:
-		g.verdict = guestPartial
-		g.why = "partial: the node accepted the agent's last batch, but " + notKept
-	default:
-		g.verdict = guestComplete
-		g.why = "complete: the node accepted the agent's last batch, the report holds every batch the node " +
-			"accepted, and the node did not restart while the job ran"
-	}
-	g.why += missing
-
-	return g
-}
 
 // guestView is the guest section, already worded: the text report and the page
 // both lay it out and decide nothing. Every string the guest wrote is quoted
@@ -246,31 +104,31 @@ type guestSuiteRow struct {
 // guestViewOf is the guest section of a job's record: the row's verdict, what
 // the node counted of the channel, and, with a report, the guest's own numbers
 // beside the host's and GitHub's.
-func guestViewOf(g *jobGuest, measured *alloc.RecordedUsage, steps jobSteps) guestView {
+func guestViewOf(g *jobrecord.Guest, measured *alloc.RecordedUsage, steps jobSteps) guestView {
 	if g == nil {
 		return guestView{Verdict: "none", Why: noGuestReport}
 	}
-	v := guestView{Verdict: string(g.verdict), Why: g.why}
-	if !g.readable {
+	v := guestView{Verdict: string(g.Verdict), Why: g.Why}
+	if !g.Readable {
 		return v
 	}
-	v.Channel = guestChannel(g.row)
-	if g.report == nil {
+	v.Channel = guestChannel(g.Row)
+	if g.Report == nil {
 		return v
 	}
-	r := g.report
-	v.HasReport, v.Banner = true, guestBanner
+	r := g.Report
+	v.HasReport, v.Banner = true, jobrecord.GuestBanner
 	v.Account = guestAccount(r)
-	v.Skew = guestSkew(g.row, r)
+	v.Skew = guestSkew(g.Row, r)
 	v.Memory = guestMemory(r, measured)
 	v.Checks = guestChecks(r, measured)
-	v.Agent = guestAgent(g.row, r)
+	v.Agent = guestAgent(g.Row, r)
 	var listed []github.JobStep
 	if steps.none == "" && steps.err == nil {
 		listed = steps.job.Steps
 	}
-	v.Steps = guestSteps(r, listed, placementCaveat(g.row, r))
-	v.Tests = guestTests(r, g.row.FinalSeen, g.finalKept)
+	v.Steps = guestSteps(r, listed, placementCaveat(g.Row, r))
+	v.Tests = guestTests(r, g.Row.FinalSeen, g.FinalKept)
 
 	return v
 }
@@ -801,60 +659,6 @@ func renderGuest(w io.Writer, v guestView) {
 	if t.Dropped != "" {
 		line("", "%s", t.Dropped)
 	}
-}
-
-// guestJSON is the guest member of `billet jobs show --json`: null when no row
-// was recorded.
-type guestJSON struct {
-	Notice  string `json:"notice"`
-	Verdict string `json:"verdict"`
-	Why     string `json:"why"`
-	// Channel is what the node counted, null when the row could not be read.
-	Channel *guestChannelJSON `json:"channel"`
-	// Report is the guest's decoded report, null when there is none to show.
-	Report *guestreport.Report `json:"report"`
-}
-
-// guestChannelJSON is the row's own fields. An empty time is one the node did
-// not record.
-type guestChannelJSON struct {
-	Node          string `json:"node"`
-	RecordedAt    string `json:"recorded_at"`
-	AgentVersion  string `json:"agent_version"`
-	Schema        int    `json:"schema"`
-	Codec         int    `json:"codec"`
-	EncodedBytes  int    `json:"encoded_bytes"`
-	Accepted      int64  `json:"accepted"`
-	Refused       int64  `json:"refused"`
-	DroppedBytes  int64  `json:"dropped_bytes"`
-	Hello         bool   `json:"hello"`
-	FinalSeen     bool   `json:"final_seen"`
-	NodeRestarted bool   `json:"node_restarted"`
-	FirstReceived string `json:"first_received"`
-	LastReceived  string `json:"last_received"`
-}
-
-// guestJSONOf is a lease's guest member: nil with no row.
-func guestJSONOf(g *jobGuest) *guestJSON {
-	if g == nil {
-		return nil
-	}
-	out := &guestJSON{Notice: guestBanner, Verdict: string(g.verdict), Why: g.why, Report: g.report}
-	if g.readable {
-		row := g.row
-		at := func(t time.Time) string {
-			if t.IsZero() {
-				return ""
-			}
-			return t.UTC().Format(time.RFC3339Nano)
-		}
-		out.Channel = &guestChannelJSON{Node: row.Node, RecordedAt: row.RecordedAt, AgentVersion: row.AgentVersion,
-			Schema: row.Schema, Codec: row.Codec, EncodedBytes: len(row.Data), Accepted: row.Accepted,
-			Refused: row.Refused, DroppedBytes: row.DroppedBytes, Hello: row.Hello, FinalSeen: row.FinalSeen,
-			NodeRestarted: row.NodeRestarted, FirstReceived: at(row.FirstReceived), LastReceived: at(row.LastReceived)}
-	}
-
-	return out
 }
 
 // stampMillis is a time to the millisecond, in UTC.

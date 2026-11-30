@@ -14,16 +14,16 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/provider"
-	"github.com/junioryono/billet/internal/usage"
 )
 
 // cmdJobs is the operator's view of what jobs did.
 func Jobs(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: billet jobs show <lease> | billet jobs show --run <run id> | billet jobs wait | " +
-			"billet jobs runtimes | billet jobs export | billet jobs stats | billet jobs rightsize | " +
-			"billet jobs attach <lease> | billet jobs release <lease>")
+			"billet jobs runtimes | billet jobs export | billet jobs stats | billet jobs site --out DIR | " +
+			"billet jobs rightsize | billet jobs attach <lease> | billet jobs release <lease>")
 	}
 	switch args[0] {
 	case "show":
@@ -40,11 +40,14 @@ func Jobs(ctx context.Context, env cli.Env, args []string) error {
 		return cmdJobsExport(ctx, env, args[1:])
 	case "stats":
 		return cmdJobsStats(ctx, env, args[1:])
+	case "site":
+		return cmdJobsSite(ctx, env, args[1:])
 	case "rightsize":
 		return cmdJobsRightsize(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown jobs command %q; try show, wait, runtimes, export, stats, rightsize, attach or release", args[0])
+	return fmt.Errorf("unknown jobs command %q; try show, wait, runtimes, export, stats, site, rightsize, attach "+
+		"or release", args[0])
 }
 
 // cmdJobsShow prints one job's history and what the host measured it do, or
@@ -82,12 +85,12 @@ func cmdJobsShow(ctx context.Context, env cli.Env, args []string) error {
 	case *asJSON && *asHTML:
 		return errors.New("billet jobs show: --json and --html each print the whole record; choose one")
 	}
-	var w *window
+	var w *jobrecord.Window
 	if windowGiven {
 		if !*asJSON {
 			return errors.New("billet jobs show: --window adds to the --json record; give --json too")
 		}
-		parsed, err := parseWindow(*windowFlag)
+		parsed, err := jobrecord.ParseWindow(*windowFlag)
 		if err != nil {
 			return fmt.Errorf("billet jobs show: %w", err)
 		}
@@ -104,8 +107,17 @@ func cmdJobsShow(ctx context.Context, env cli.Env, args []string) error {
 	// each job in turn, with the App's installation the control plane also
 	// polls through, and a wide matrix would spend a share of its budget.
 	priors := jobPriors(ctx, a)
+	opts := jobShow{asJSON: *asJSON, asHTML: *asHTML, window: w, command: "billet jobs show --html"}
+	if runGiven {
+		opts.noSteps = func(leaseID string) string {
+			return "not read for a run's jobs, which would ask GitHub once for each; `billet jobs show " +
+				leaseID + "` reads them"
+		}
+	} else {
+		opts.records = configJobRecords(*cfgPath)
+	}
 	show := func(leaseID string) ([]byte, error) {
-		return showJobOnce(ctx, a, priors, *cfgPath, leaseID, *asJSON, *asHTML, w, !runGiven)
+		return showJobOnce(ctx, a, priors, leaseID, opts)
 	}
 	if !runGiven {
 		out, err := show(fs.Arg(0))
@@ -173,41 +185,53 @@ func showRun(ctx context.Context, env cli.Env, a *alloc.Allocator, run int64, as
 	return nil
 }
 
-// showJobOnce builds one job's report in the form asked for.
+// jobShow is how one job's report is built: in which form, and where its steps
+// come from.
+type jobShow struct {
+	asJSON, asHTML bool
+	// window is --window's span, nil when none was asked for.
+	window *jobrecord.Window
+	// records opens the client a job's steps are read from GitHub with; nil reads
+	// none, and noSteps then says why for the lease.
+	records jobRecordsOpener
+	noSteps func(leaseID string) string
+	// back is the page's link to its site's index, empty for a page of its own;
+	// command is what the page names as its renderer.
+	back, command string
+}
+
+// showJobOnce builds one job's report in the form asked for, consistently with
+// a retirement that commits while it is read (jobrecord.Consistently).
 //
-// A RETIREMENT THAT COMMITS WHILE THE REPORT IS READ takes the detail and
-// writes its marker in one transaction, and the reads below are separate, so
-// the report is built first and the marker read again after: if it was written
-// meanwhile, the report is built once more, now with the marker, which is never
-// unset. A report is therefore never missing detail it does not say was
-// retired.
+// THE JSON RECORD IS THE LEDGER'S ALONE, asks GitHub nothing, and is the one
+// the control plane's API serves: jobrecord builds it for both.
 func showJobOnce(ctx context.Context, a *alloc.Allocator, priors func(time.Time) (*alloc.RuntimePriors, error),
-	cfgPath, leaseID string, asJSON, asHTML bool, w *window, readSteps bool,
+	leaseID string, o jobShow,
 ) ([]byte, error) {
-	show := func(out io.Writer) (string, error) {
-		return showJob(ctx, out, a, priors, cfgPath, leaseID, asJSON, asHTML, w, readSteps)
-	}
-	// A BUILD THAT FAILED is rebuilt too when the job is now retired: on
-	// PostgreSQL a usage summary and its destinations are two reads at read
-	// committed, and a retirement between them reads as a summary claiming rows
-	// it has not, which a rebuild over the retired job does not.
-	var out bytes.Buffer
-	retired, err := show(&out)
-	if afterJobShown != nil {
-		afterJobShown(a)
-	}
-	if retired == "" {
-		again, readErr := a.Job(ctx, leaseID)
-		switch {
-		case readErr != nil && err != nil:
-			return nil, err
-		case readErr != nil:
-			return nil, readErr
-		case again.DetailRetiredAt != "":
-			out.Reset()
-			_, err = show(&out)
+	between := func() {
+		if afterJobShown != nil {
+			afterJobShown(a)
 		}
 	}
+	var out bytes.Buffer
+	if o.asJSON {
+		rec, err := jobrecord.Read(ctx, a, leaseID, jobrecord.ReadOptions{Priors: priors, Window: o.window,
+			Between: between})
+		if err != nil {
+			return nil, err
+		}
+		if err := rec.Encode(&out); err != nil {
+			return nil, err
+		}
+
+		return out.Bytes(), nil
+	}
+
+	err := jobrecord.Consistently(ctx, a, leaseID, func() (string, error) {
+		out.Reset()
+
+		return showJob(ctx, &out, a, priors, leaseID, o)
+	}, between)
 	if err != nil {
 		return nil, err
 	}
@@ -220,12 +244,10 @@ func showJobOnce(ctx context.Context, a *alloc.Allocator, priors func(time.Time)
 // commits a retirement there.
 var afterJobShown func(a *alloc.Allocator)
 
-// showJob writes one job's report to out in the form asked for, and says the
-// retirement marker it was built with. readSteps is whether the text report
-// and the page read the job's steps from GitHub.
+// showJob writes one job's text report or page to out in the form asked for, and
+// says the retirement marker it was built with.
 func showJob(ctx context.Context, out io.Writer, a *alloc.Allocator,
-	priors func(time.Time) (*alloc.RuntimePriors, error), cfgPath, leaseID string,
-	asJSON, asHTML bool, w *window, readSteps bool,
+	priors func(time.Time) (*alloc.RuntimePriors, error), leaseID string, o jobShow,
 ) (string, error) {
 	rec, err := a.Job(ctx, leaseID)
 	if err != nil {
@@ -236,242 +258,40 @@ func showJob(ctx context.Context, out io.Writer, a *alloc.Allocator,
 	if err := alloc.PredictJob(&rec, priors); err != nil {
 		rec.NotPredicted = err.Error()
 	}
-	var measured *alloc.RecordedUsage
-	switch u, err := a.LeaseUsage(ctx, leaseID); {
-	case err == nil:
-		measured = &u
-	case !errors.Is(err, alloc.ErrLeaseNotFound):
+	measured, err := jobrecord.ReadUsage(ctx, a, leaseID)
+	if err != nil {
 		return "", err
 	}
 
-	guest := readJobGuest(ctx, a, leaseID)
-	network := readJobEgress(ctx, a, leaseID)
+	guest := jobrecord.ReadGuest(ctx, a, leaseID)
+	network := jobrecord.ReadEgress(ctx, a, leaseID)
 
-	// THE JSON RECORD IS THE LEDGER'S ALONE, and asks GitHub nothing.
-	if asJSON {
-		tl, unaligned := jobTimeline(ctx, a, rec, measured)
-		var wj *windowJSON
-		if w != nil {
-			wj = windowJSONOf(tl, unaligned, *w)
-		}
-
-		return rec.DetailRetiredAt, renderJobJSON(out, rec, measured, tl, unaligned, guest, network,
-			readJobTests(ctx, a, leaseID), wj)
+	steps := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID), none: "not read"}
+	switch {
+	case o.records != nil:
+		steps = readJobSteps(ctx, o.records, a, rec, measured)
+	case o.noSteps != nil:
+		steps.none = o.noSteps(rec.LeaseID)
 	}
-	steps := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID),
-		none: "not read for a run's jobs, which would ask GitHub once for each; `billet jobs show " +
-			rec.LeaseID + "` reads them"}
-	if readSteps {
-		steps = readJobSteps(ctx, cfgPath, a, rec, measured)
-	}
-	if asHTML {
-		return rec.DetailRetiredAt, renderJobPage(out, buildJobPage(ctx, a, rec, measured, steps, guest, network))
+	if o.asHTML {
+		// THE FOOTER CLAIMS GITHUB'S RECORD ONLY WHEN IT WAS READ.
+		read := steps.none == "" && steps.err == nil
+		return rec.DetailRetiredAt, renderJobPageIn(out, buildJobPage(ctx, a, rec, measured, steps, guest, network),
+			jobPageFrame{Back: o.back, Command: o.command, FromGitHub: read})
 	}
 	// THE SERIES THE STEPS WERE PLACED ON, read here when no step was asked about.
 	tl, unaligned := steps.timeline, steps.unaligned
 	if steps.none != "" {
-		tl, unaligned = jobTimeline(ctx, a, rec, measured)
+		tl, unaligned = jobrecord.Timeline(ctx, a, rec, measured)
 	}
-	renderJob(out, rec, measured, network.names())
+	renderJob(out, rec, measured, network.Names())
 	renderEgress(out, network, rec)
 	renderSeries(out, tl, unaligned, measured)
 	renderSteps(out, steps)
 	renderGuest(out, retiredGuest(guestViewOf(guest, measured, steps), guest, rec))
-	renderJobTests(out, readJobTests(ctx, a, leaseID))
+	renderJobTests(out, jobrecord.ReadTests(ctx, a, leaseID))
 
 	return rec.DetailRetiredAt, nil
-}
-
-// jobJSON is `billet jobs show --json`: the record renderJob prints, for a
-// program. An empty string is a field the ledger has no value for.
-type jobJSON struct {
-	Lease       string `json:"lease"`
-	Tier        string `json:"tier"`
-	Node        string `json:"node"`
-	Provider    string `json:"provider"`
-	VCPU        int64  `json:"vcpu"`
-	MemoryBytes int64  `json:"memory_bytes"`
-	GitHubJobID string `json:"github_job_id"`
-	RunID       int64  `json:"run_id"`
-	// GitHubRunID is the run of the job that started, which for a pooled runner
-	// may differ from RunID, the run the lease was assigned; zero is not
-	// recorded.
-	GitHubRunID int64 `json:"github_run_id"`
-	// RunAttempt is which attempt of that run the job was, from GitHub's REST
-	// record; zero is not recorded, never a first attempt.
-	RunAttempt int64 `json:"run_attempt"`
-	// RequestID is GitHub's runner request id, zero for a pooled lease, whose
-	// negative id is billet's own scheduler identity and nothing GitHub shows.
-	RequestID   int64  `json:"request_id"`
-	JobName     string `json:"job_name"`
-	Repository  string `json:"repository"`
-	WorkflowRef string `json:"workflow_ref"`
-	Event       string `json:"event"`
-	Result      string `json:"result"`
-	Conclusion  string `json:"conclusion"`
-	QueuedAt    string `json:"queued_at"`
-	AssignedAt  string `json:"assigned_at"`
-	StartedAt   string `json:"started_at"`
-	FinishedAt  string `json:"finished_at"`
-	// GitHubQueuedAt, GitHubScaleSetAssignedAt and GitHubRunnerAssignedAt are
-	// GitHub's clock; BoughtAt is when billet bought the lease, on billet's.
-	GitHubQueuedAt           string `json:"github_queued_at"`
-	GitHubScaleSetAssignedAt string `json:"github_scale_set_assigned_at"`
-	GitHubRunnerAssignedAt   string `json:"github_runner_assigned_at"`
-	BoughtAt                 string `json:"bought_at"`
-	// LaunchedAt, RegisteredAt, CustodyAt, TeardownAt and QuarantinedAt are
-	// when the lease first entered each part of its life, on billet's clock; an
-	// empty one was never entered or not recorded.
-	LaunchedAt    string `json:"launched_at"`
-	RegisteredAt  string `json:"registered_at"`
-	CustodyAt     string `json:"custody_at"`
-	TeardownAt    string `json:"teardown_at"`
-	QuarantinedAt string `json:"quarantined_at"`
-	// RunnerID is GitHub's id for the runner registered, zero when none was
-	// recorded; LaunchIncarnation is the node process that launched the job and
-	// HolderIncarnation the one the ledger last recorded holding its compute,
-	// which for a quarantined lease is the holder before the quarantine.
-	RunnerID          int64  `json:"runner_id"`
-	LaunchIncarnation string `json:"launch_incarnation"`
-	HolderIncarnation string `json:"holder_incarnation"`
-	// FailureReason is why billet failed the lease, and Disruption what its own
-	// infrastructure did to the job, with when; empty when none was recorded.
-	FailureReason string `json:"failure_reason"`
-	Disruption    string `json:"disruption"`
-	DisruptedAt   string `json:"disrupted_at"`
-	// RerunDecision is what became of the job's chance of a re-run, with when and
-	// against which attempt; empty and zero until one is decided.
-	RerunDecision  string `json:"rerun_decision"`
-	RerunDecidedAt string `json:"rerun_decided_at"`
-	RerunAttempt   int64  `json:"rerun_attempt"`
-	// Cache is what each cache did for the job, as the node observed it; an
-	// empty token was not observed.
-	Cache cacheJSON `json:"cache"`
-	// DetailRetiredAt is when the job's series, destinations and guest report
-	// were deleted past the deployment's retention, empty while they are kept.
-	DetailRetiredAt string     `json:"detail_retired_at"`
-	Usage           *usageJSON `json:"usage"`
-	// EnergyEstimate is the energy cloudenergy's model gives a job on a bought
-	// shape that no host measured, null for every other job. It is never a
-	// measurement and never part of Usage.
-	EnergyEstimate *energyEstimateJSON `json:"energy_estimate"`
-	// Prediction is what a controller refreshing hourly would have predicted
-	// the job's runtime to be when it started, beside the runtime and the
-	// error once it finished; null for a job that never started.
-	Prediction *predictionJSON `json:"prediction"`
-	// PredictionUnavailable is why there is no prediction when the history
-	// could not be read, and absent otherwise.
-	PredictionUnavailable string `json:"prediction_unavailable,omitempty"`
-	// Guest is what the job's own VM reported, null when no row was recorded.
-	Guest *guestJSON `json:"guest"`
-	// Egress is what the host saw of the job's network, null when no row was
-	// recorded, and EgressUnreadable why a row that was could not be read.
-	Egress           *egressJSON `json:"egress"`
-	EgressUnreadable string      `json:"egress_unreadable,omitempty"`
-	// Tests is the test suites and cases the job's own VM reported.
-	Tests testsJSON `json:"tests"`
-	// HeadSHA and HeadBranch are the commit and branch from GitHub's record of the job.
-	HeadSHA    string `json:"head_sha"`
-	HeadBranch string `json:"head_branch"`
-	// Window is present only when --window asked for one.
-	Window *windowJSON `json:"window,omitempty"`
-}
-
-// cacheJSON is each cache's token for one job, verbatim.
-type cacheJSON struct {
-	Image           string `json:"image"`
-	ImageGeneration string `json:"image_generation"`
-	Actions         string `json:"actions"`
-	Sticky          string `json:"sticky"`
-	Git             string `json:"git"`
-	Bazel           string `json:"bazel"`
-	Go              string `json:"go"`
-	Npm             string `json:"npm"`
-}
-
-// usageJSON is what the host measured. Groups answers for every group, with
-// the OOM count unmeasured whenever memory is, so a reader never re-derives
-// which zeros were read. Series is the per-sample series' account of its own
-// sampling, null when none is on the host's clock, and SeriesUnavailable then
-// says why: none was recorded, it has no clock, or it could not be read.
-type usageJSON struct {
-	Node              string          `json:"node"`
-	RecordedAt        string          `json:"recorded_at"`
-	Groups            map[string]bool `json:"measured"`
-	Series            *seriesJSON     `json:"series"`
-	SeriesUnavailable string          `json:"series_unavailable,omitempty"`
-	alloc.JobUsage
-}
-
-// usageGroups is every group a usage report answers for.
-var usageGroups = []string{alloc.UsageCPU, alloc.UsageThreads, alloc.UsageMemory, alloc.UsageOOM,
-	alloc.UsageIO, alloc.UsageNet, alloc.UsagePressure, alloc.UsageEnergy}
-
-// egressJSON is the job's network in `billet jobs show --json`.
-type egressJSON struct {
-	Node       string `json:"node"`
-	RecordedAt string `json:"recorded_at"`
-	alloc.JobEgress
-}
-
-// renderJobJSON writes one job's record as an indented JSON object. A job with
-// no usage report has a null usage, and one with no guest report a null guest,
-// never a report of zeros.
-func renderJobJSON(w io.Writer, rec alloc.JobRecord, u *alloc.RecordedUsage, tl *usage.Timeline, unaligned string,
-	g *jobGuest,
-	network jobEgress,
-	tests jobTests,
-	win *windowJSON,
-) error {
-	out := jobJSON{
-		Lease: rec.LeaseID, Tier: rec.Tier, Node: rec.Node, Provider: rec.ChosenProvider,
-		VCPU: rec.VCPU, MemoryBytes: rec.Memory, GitHubJobID: rec.Job.JobID, RunID: rec.RunID,
-		RequestID: max(rec.RequestID, 0), JobName: rec.Job.Name, Repository: rec.Repo,
-		WorkflowRef: rec.Job.WorkflowRef, Event: rec.Job.Event, Result: rec.Result,
-		Conclusion: rec.Conclusion, QueuedAt: rec.QueuedAt, AssignedAt: rec.AssignedAt,
-		StartedAt: rec.StartedAt, FinishedAt: rec.FinishedAt, Guest: guestJSONOf(g), Tests: testsJSONOf(tests),
-		Window: win, HeadSHA: rec.Job.HeadSHA, HeadBranch: rec.Job.HeadBranch,
-		Prediction: predictionJSONOf(rec), PredictionUnavailable: rec.NotPredicted,
-		GitHubQueuedAt: rec.GitHubQueuedAt, GitHubScaleSetAssignedAt: rec.GitHubScaleSetAssignedAt,
-		GitHubRunnerAssignedAt: rec.GitHubRunnerAssignedAt, BoughtAt: rec.BoughtAt,
-		DetailRetiredAt: rec.DetailRetiredAt,
-		GitHubRunID:     rec.GitHubRunID, RunAttempt: rec.Job.RunAttempt,
-		LaunchedAt: rec.LaunchedAt, RegisteredAt: rec.RegisteredAt,
-		CustodyAt: rec.CustodyAt, TeardownAt: rec.TeardownAt, QuarantinedAt: rec.QuarantinedAt,
-		RunnerID: rec.RunnerID, LaunchIncarnation: rec.LaunchIncarnation,
-		HolderIncarnation: rec.HolderIncarnation, FailureReason: rec.FailureReason,
-		Disruption: rec.Disruption, DisruptedAt: rec.DisruptedAt,
-		RerunDecision: string(rec.RerunDecision), RerunDecidedAt: rec.RerunDecidedAt, RerunAttempt: rec.RerunAttempt,
-		Cache: cacheJSON{
-			Image: string(rec.Caches.ImageCache), ImageGeneration: rec.Caches.CacheGeneration,
-			Actions: string(rec.Caches.ActionsCache), Sticky: string(rec.Caches.Sticky),
-			Git: string(rec.Caches.Git), Bazel: string(rec.Caches.Bazel), Go: string(rec.Caches.Go),
-			Npm: string(rec.Caches.Npm),
-		},
-	}
-	out.EnergyEstimate = energyEstimateJSONOf(recordEnergyEstimate(rec, u))
-	out.EgressUnreadable = network.unreadable
-	if r := network.row; r != nil {
-		out.Egress = &egressJSON{Node: r.Node, RecordedAt: r.RecordedAt, JobEgress: r.JobEgress}
-	}
-	if u != nil {
-		groups := make(map[string]bool, len(usageGroups))
-		for _, g := range usageGroups {
-			groups[g] = u.Measured(g)
-		}
-		out.Usage = &usageJSON{Node: u.Node, RecordedAt: u.RecordedAt, Groups: groups, Series: seriesJSONOf(tl),
-			SeriesUnavailable: seriesUnavailable(tl, unaligned),
-			JobUsage:          u.JobUsage}
-	}
-	body, err := json.MarshalIndent(out, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encode the job record: %w", err)
-	}
-	if _, err := fmt.Fprintf(w, "%s\n", body); err != nil {
-		return fmt.Errorf("write the job record: %w", err)
-	}
-
-	return nil
 }
 
 // renderJob writes one job's record.
@@ -519,7 +339,7 @@ func renderJob(w io.Writer, rec alloc.JobRecord, u *alloc.RecordedUsage, names m
 	line("waited", "%s", waitedLine(rec))
 	line("runtime", "%s", runtimeLine(rec))
 	if rec.DetailRetiredAt != "" {
-		line("detail", "%s", detailRetired(rec))
+		line("detail", "%s", jobrecord.DetailRetired(rec))
 	}
 	renderLifecycle(line, rec)
 
@@ -528,30 +348,23 @@ func renderJob(w io.Writer, rec alloc.JobRecord, u *alloc.RecordedUsage, names m
 		// NOT A REASON: a job still running has no report either, since the node
 		// sends one as its compute is destroyed.
 		line("usage", "%s", noUsageReport)
-		if e, ok := recordEnergyEstimate(rec, nil); ok {
+		if e, ok := jobrecord.RecordEnergyEstimate(rec, nil); ok {
 			line("energy", "%s", estimateText(e))
 		}
 		return
 	}
 	line("usage", "%s", measuredBy(u))
 	renderUsageGroups(line, u)
-	if e, ok := recordEnergyEstimate(rec, u); ok {
+	if e, ok := jobrecord.RecordEnergyEstimate(rec, u); ok {
 		line("estimated", "%s", estimateText(e))
 	}
 	renderCounters(line, u.Counters)
 	if u.Destinations == nil && rec.DetailRetiredAt != "" {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, "destinations "+detailRetired(rec))
+		fmt.Fprintln(w, "destinations "+jobrecord.DetailRetired(rec))
 		return
 	}
 	renderDestinations(w, u.Destinations, names)
-}
-
-// detailRetired says that a job's per-sample series, destinations and guest
-// report were deleted past the deployment's retention, and when.
-func detailRetired(rec alloc.JobRecord) string {
-	return "retired " + rec.DetailRetiredAt + ", past server.job_detail_retention: the per-sample series, " +
-		"the destinations, the egress report and the guest report are gone, and the usage summary is kept"
 }
 
 // noUsageReport is what a job with no usage report says in place of one.

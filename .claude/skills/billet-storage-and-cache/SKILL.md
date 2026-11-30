@@ -38,8 +38,10 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Storage background work yields to jobs (#394).**
 - **An intact orphan volume is reclaimed by an operator, on proof, through the trash (#301).**
 - **A kernel mapping no job accounts for is unmapped on proof, never forced, and counted (#494).**
-- **A golden's system disk is the builder's clone, renamed in place, and nothing that sweeps the cache pool takes it (#508).**
+- **A golden's system disk is the builder's clone, renamed in place and labelled, its files shared beside it, and only a reclaim its own deployment asks for removes it (#508).**
+- **A node's origin clone is one read-only map of one generation, proved that generation's before it is booted from, and the kernel refuses its release while a volume reads it (ADR-033).**
 - **A breaker per node and store stops jobs asking a store that has stopped answering, and decides nothing else (#531).**
+- **A credential home's key is handed out only once its caps read back exactly confined, and a home's storage is bounded by its pool's quota, never its own (#513).**
 
 ### A store of whole objects, on EC2: [references/objects.md](references/objects.md)
 

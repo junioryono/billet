@@ -104,6 +104,10 @@ func (*recoveryPolicy) ValidateTrustedRunnerGroup(context.Context, int, []string
 
 func (*recoveryPolicy) ValidateRunnerGroupReach(context.Context, int) error { return nil }
 
+func (*recoveryPolicy) ValidatePrivatePool(context.Context, int) error {
+	return errors.New("recoveryPolicy does not answer for a pool's privacy")
+}
+
 func (p *recoveryPolicy) InspectScaleSetRunner(
 	_ context.Context, name string, id int64,
 ) (billetgithub.RunnerRecovery, error) {
