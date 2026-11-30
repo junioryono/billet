@@ -117,8 +117,10 @@ type fakeGuest struct {
 	mu      sync.Mutex
 	windows [][2]uint16
 	flood   bool
-	// chunk is how many bytes each of the flood's writes carries, 32 KiB when zero.
+	// chunk is how many bytes each of the flood's writes carries, 32 KiB when zero; start,
+	// when set, is what the flood waits for.
 	chunk int
+	start chan struct{}
 	ended chan struct{}
 	// flooded is how many bytes the flood has written.
 	flooded atomic.Int64
@@ -157,6 +159,10 @@ func (g *fakeGuest) serve(conn net.Conn) {
 				flooding = true
 
 				go func() {
+					if g.start != nil {
+						<-g.start
+					}
+
 					chunk := bytes.Repeat([]byte("x"), cmp.Or(g.chunk, 32<<10))
 					for relay.WriteFrame(conn, relay.KindData, chunk) == nil {
 						g.flooded.Add(int64(len(chunk)))
@@ -818,7 +824,7 @@ func TestARefusalWaitsForTheShellsAnswer(t *testing.T) {
 		replies []string
 	)
 
-	terminal := newTerminalRequests()
+	terminal := newTerminalRequests(func() { t.Error("a client owed three replies was abandoned") })
 	terminal.reply = func(req *ssh.Request, ok bool) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -837,10 +843,11 @@ func TestARefusalWaitsForTheShellsAnswer(t *testing.T) {
 	requests := make(chan *ssh.Request)
 
 	go terminal.serve(requests)
+	go terminal.write()
 
 	requests <- &ssh.Request{Type: "shell", WantReply: true}
 
-	shell := <-terminal.shell
+	<-terminal.shell
 
 	requests <- &ssh.Request{Type: "env", WantReply: true}
 	requests <- &ssh.Request{Type: "exec", WantReply: true}
@@ -855,9 +862,9 @@ func TestARefusalWaitsForTheShellsAnswer(t *testing.T) {
 		t.Fatalf("answered %v before the shell", early)
 	}
 
-	terminal.answer(shell, true)
+	terminal.answer(true)
 
-	waitFor(t, "the held refusals to be sent", func() bool {
+	waitFor(t, "the refusals to be sent", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 
@@ -866,12 +873,43 @@ func TestARefusalWaitsForTheShellsAnswer(t *testing.T) {
 
 	close(requests)
 	<-terminal.ended
+	<-terminal.written
 
 	mu.Lock()
 	defer mu.Unlock()
 
 	if want := []string{"the shell's true", "a reply false", "a reply false"}; !slices.Equal(replies, want) {
 		t.Errorf("answered %v, want %v", replies, want)
+	}
+}
+
+// A CLIENT OWED TOO MANY REPLIES IS ABANDONED, and the reader never waits on the writer: a
+// client that stops taking what it is sent and goes on asking would otherwise be remembered
+// without end, or stop the reader behind the reply it cannot be sent.
+func TestAClientOwedTooManyRepliesIsAbandoned(t *testing.T) {
+	t.Parallel()
+
+	var abandoned atomic.Int32
+
+	terminal := newTerminalRequests(func() { abandoned.Add(1) })
+	requests := make(chan *ssh.Request)
+
+	// NO WRITER: every reply stays owed.
+	go terminal.serve(requests)
+
+	requests <- &ssh.Request{Type: "shell", WantReply: true}
+
+	<-terminal.shell
+
+	for range maxRepliesOwed + 5 {
+		requests <- &ssh.Request{Type: "env", WantReply: true}
+	}
+
+	close(requests)
+	<-terminal.ended
+
+	if n := abandoned.Load(); n != 1 {
+		t.Errorf("a client owed %d replies was abandoned %d times, want once", maxRepliesOwed+6, n)
 	}
 }
 
@@ -1186,13 +1224,19 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 		// library's own: a client that never answers one leaves the gateway's writes
 		// waiting on the library rather than on the socket, once the library holds as
 		// many packets back as it may, which writes of chunk bytes reach long before the
-		// client's window is spent.
+		// client's window is spent. The flood then starts only once the proxy has stopped
+		// the client answering, so the stall is the key exchange's and not the window's.
 		rekey uint64
 		chunk int
+		// deaf has the proxy pass what the client sends and discard what the gateway
+		// does, rather than freeze: the client never hears of the key exchange, and asks
+		// on, a reply it is owed among what it asks.
+		deaf bool
 	}{
-		{"it withholds its window", false, 0, 0},
-		{"it stops reading its socket", true, 0, 0},
-		{"it never finishes a key exchange", false, 4 << 10, 16},
+		{name: "it withholds its window"},
+		{name: "it stops reading its socket", stopRead: true},
+		{name: "it never finishes a key exchange", rekey: 4 << 10, chunk: 16},
+		{name: "it asks on through a key exchange it never finishes", rekey: 4 << 10, chunk: 16, deaf: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1206,6 +1250,10 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 			g.guest.chunk = tc.chunk
 			g.guest.ended = make(chan struct{}, 1)
 
+			if tc.rekey > 0 {
+				g.guest.start = make(chan struct{})
+			}
+
 			proxy := freezingProxy(t, g.addr)
 
 			client, err := dial(t, proxy.addr, testLease, signer)
@@ -1217,17 +1265,63 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 			session, _, _ := terminal(t, client, 24, 80)
 			defer session.Close()
 
-			proxy.freeze(tc.stopRead)
+			if tc.deaf {
+				proxy.deafen()
+			} else {
+				proxy.freeze(tc.stopRead)
+			}
+
+			if g.guest.start != nil {
+				close(g.guest.start)
+			}
 
 			// THE GUEST'S OUTPUT STALLS ONLY WHEN A WRITE TO THE CLIENT IS BLOCKED: past the
-			// window the client was given, or the socket buffers between, which on loopback
-			// can fill before a megabyte has passed.
+			// window the client was given, the socket buffers between, which on loopback can
+			// fill before a megabyte has passed, or the packets a key exchange holds back.
 			waitFor(t, "the guest's output to stall", func() bool {
 				before := g.guest.flooded.Load()
 				time.Sleep(300 * time.Millisecond)
 
 				return before > 0 && g.guest.flooded.Load() == before
 			})
+
+			if flooded := g.guest.flooded.Load(); tc.rekey > 0 && flooded > 256<<10 {
+				t.Fatalf("the output stalled after %d bytes, past what a key exchange holds back: the window's stall",
+					flooded)
+			}
+
+			if tc.deaf {
+				// A REPLY OWED, THEN REQUESTS PAST EVERY QUEUE THE LIBRARY HAS: had the reader
+				// waited on the reply, the transport would stop reading, and no deadline would
+				// end the terminal.
+				asked := make(chan struct{})
+
+				go func() {
+					defer close(asked)
+
+					//nolint:errcheck // its answer is never heard; it is asked to be owed
+					session.SendRequest("env", true, ssh.Marshal(struct{ Name, Value string }{"A", "b"}))
+				}()
+
+				resize := ssh.Marshal(struct{ Cols, Rows, Width, Height uint32 }{80, 24, 0, 0})
+
+				for range 200 {
+					if _, err := session.SendRequest("window-change", false, resize); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				t.Cleanup(func() {
+					client.Close()
+					<-asked
+				})
+			}
+
+			select {
+			case <-g.sessions.ended:
+				t.Fatal("the terminal ended before its admission was withdrawn")
+			default:
+			}
 
 			g.authority.set(Admission{Login: "mona", UserID: 9}, nil)
 
@@ -1257,7 +1351,12 @@ type proxy struct {
 	frozen   chan struct{}
 	stopRead atomic.Bool
 	once     sync.Once
+	// deaf, once set, has the proxy read what the gateway sends and pass none of it.
+	deaf atomic.Bool
 }
+
+// deafen has the proxy pass what the client sends and discard what the gateway sends.
+func (p *proxy) deafen() { p.deaf.Store(true) }
 
 func (p *proxy) freeze(stopRead bool) {
 	p.once.Do(func() {
@@ -1320,13 +1419,13 @@ func freezingProxy(t *testing.T, target string) *proxy {
 				defer closeBoth()
 				defer stop()
 
-				p.pass(ctx, down, up, p.stopRead.Load)
+				p.pass(ctx, down, up, p.stopRead.Load, p.deaf.Load)
 			})
 
 			wg.Go(func() {
 				defer closeBoth()
 
-				p.pass(ctx, up, down, func() bool { return true })
+				p.pass(ctx, up, down, func() bool { return true }, func() bool { return false })
 			})
 		}
 	})
@@ -1338,7 +1437,7 @@ func freezingProxy(t *testing.T, target string) *proxy {
 // and stops says so, waits for ctx. WHAT IT READS ONCE FROZEN IS DROPPED, not passed: a read
 // blocked when the freeze came returns the next packet, which may be the very one the freeze
 // is meant to withhold, a close's acknowledgement among them.
-func (p *proxy) pass(ctx context.Context, to, from net.Conn, stops func() bool) {
+func (p *proxy) pass(ctx context.Context, to, from net.Conn, stops, drops func() bool) {
 	buf := make([]byte, 32<<10)
 
 	frozen := func() bool {
@@ -1357,7 +1456,7 @@ func (p *proxy) pass(ctx context.Context, to, from net.Conn, stops func() bool) 
 			break
 		}
 
-		if n > 0 {
+		if n > 0 && !drops() {
 			if _, werr := to.Write(buf[:n]); werr != nil {
 				return
 			}

@@ -730,15 +730,16 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 	}
 	defer channel.Close()
 
-	terminal := newTerminalRequests()
+	terminal := newTerminalRequests(func() { _ = conn.Close() })
+	defer terminal.finish()
 
 	// ONE READER OWNS THE CHANNEL'S REQUESTS FROM HERE UNTIL THEY END, whichever way this
 	// returns: the library hands each one over by a blocking send into a short buffer, so a
 	// client that keeps resizing its window while its VM is reached, or after it could not
-	// be, would otherwise stop the connection's every goroutine for good.
+	// be, would otherwise stop the connection's every goroutine for good. One writer sends
+	// what it owes.
 	wg.Go(func() { terminal.serve(requests) })
-
-	var shell *ssh.Request
+	wg.Go(terminal.write)
 
 	// THE HANDSHAKE'S DEADLINE STILL HOLDS the connection, so a client that asks for nothing
 	// is closed by it.
@@ -747,7 +748,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 		return
 	case <-terminal.ended:
 		return
-	case shell = <-terminal.shell:
+	case <-terminal.shell:
 	}
 
 	size := terminal.size()
@@ -780,7 +781,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 
 	if err != nil {
 		s.cfg.Sessions.Ended(ctx, id.lease, false)
-		terminal.answer(shell, false)
+		terminal.answer(false)
 		s.cfg.Log.Warn("could not reach a job's VM for an SSH terminal", "lease", id.lease, "login", id.login,
 			"session", id.session, "error", err)
 		tell(channel, "billet: this job's VM could not be reached; it may have ended\r\n")
@@ -788,7 +789,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 		return
 	}
 
-	terminal.answer(shell, true)
+	terminal.answer(true)
 
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = guest.Close()
@@ -815,32 +816,73 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 // terminalRequests reads a session channel's requests for as long as it has any: a pty's
 // and a window's size, the one shell, and a refusal for everything else, exec, a
 // subsystem (sftp), an environment, X11, an agent and a second shell among them.
+//
+// THE READER NEVER WRITES. Every reply it owes goes, in the order asked, to one writer of
+// its own: a reply can wait on the client (a window it withholds, a key exchange it never
+// finishes), and a reader waiting with it would stop the library's every queue behind it,
+// down to the transport's read, which is then no longer reading and so is woken by no
+// deadline. A client owing more than maxRepliesOwed replies is abandoned.
+//
+// A REFUSAL NEVER OVERTAKES THE SHELL'S ANSWER: a channel's replies name no request, so a
+// client reads them in the order it asked, and the writer waits for the shell's answer
+// before anything asked after it.
 type terminalRequests struct {
 	mu     sync.Mutex
 	window window
 
 	// shell is the shell request, once; resized the newest window after it; ended is
-	// closed when the channel has no more requests; answered is closed once the shell has
-	// been answered.
-	shell    chan *ssh.Request
-	resized  chan window
-	ended    chan struct{}
-	answered chan struct{}
+	// closed when the channel has no more requests.
+	shell   chan *ssh.Request
+	resized chan window
+	ended   chan struct{}
 
-	// reply answers a request, replyTo but in a test.
-	reply func(*ssh.Request, bool)
+	// owed is the replies the reader owes, in order; shellOK is the shell's answer and
+	// shellSent closed once it is sent; written is closed when the writer has returned, and
+	// stopped when the terminal has.
+	owed      chan owedReply
+	shellOK   chan bool
+	shellSent chan struct{}
+	written   chan struct{}
+	stopped   chan struct{}
+	abandoned bool
+
+	// reply answers a request, replyTo but in a test; abandon ends the connection.
+	reply   func(*ssh.Request, bool)
+	abandon func()
 }
 
-func newTerminalRequests() *terminalRequests {
+// owedReply is one reply the reader owes: ok for req, or, for the shell, its answer.
+type owedReply struct {
+	req   *ssh.Request
+	ok    bool
+	shell bool
+}
+
+// maxRepliesOwed is how many replies a client may be owed at once. A client that stops
+// taking what it is sent and goes on asking is not answering, and is abandoned rather
+// than remembered.
+const maxRepliesOwed = 64
+
+func newTerminalRequests(abandon func()) *terminalRequests {
 	return &terminalRequests{shell: make(chan *ssh.Request, 1), resized: make(chan window, 1),
-		ended: make(chan struct{}), answered: make(chan struct{}), reply: replyTo}
+		ended: make(chan struct{}), owed: make(chan owedReply, maxRepliesOwed), shellOK: make(chan bool, 1),
+		shellSent: make(chan struct{}), written: make(chan struct{}), stopped: make(chan struct{}),
+		reply: replyTo, abandon: abandon}
 }
 
-// answer answers the shell, and lets the refusals of what followed it go after.
-func (t *terminalRequests) answer(shell *ssh.Request, ok bool) {
-	t.reply(shell, ok)
-	close(t.answered)
+// answer answers the shell, and returns once the answer is sent or the writer has gone:
+// what the terminal writes next must follow it.
+func (t *terminalRequests) answer(ok bool) {
+	t.shellOK <- ok
+
+	select {
+	case <-t.shellSent:
+	case <-t.written:
+	}
 }
+
+// finish says the terminal has ended, so the writer waits for no shell's answer.
+func (t *terminalRequests) finish() { close(t.stopped) }
 
 // size is the window the client asked for before its shell.
 func (t *terminalRequests) size() window {
@@ -850,62 +892,75 @@ func (t *terminalRequests) size() window {
 	return t.window
 }
 
-// serve reads requests until they end, never waiting on whoever reads what it hands on.
-//
-// A REFUSAL NEVER OVERTAKES THE SHELL'S ANSWER: a channel's replies name no request, so a
-// client reads them in the order it asked, and a refusal sent while the guest is reached
-// would be read as the shell's. The refusals of what came after the shell are counted
-// until it is answered, and sent then.
+// serve reads requests until they end, never waiting on whoever takes what it hands on.
 func (t *terminalRequests) serve(requests <-chan *ssh.Request) {
 	defer close(t.ended)
+	defer close(t.owed)
 
-	var (
-		shelled  bool
-		answered <-chan struct{}
-		held     *ssh.Request
-		holding  int
-	)
+	shelled := false
 
-	for {
-		select {
-		case <-answered:
-			for range holding {
-				t.reply(held, false)
+	for req := range requests {
+		switch {
+		case req.Type == "pty-req" && !shelled:
+			w, parsed := parsePty(req.Payload)
+			if parsed {
+				t.setWindow(w)
 			}
 
-			answered, held, holding = nil, nil, 0
-		case req, ok := <-requests:
-			if !ok {
-				return
-			}
+			t.owe(owedReply{req: req, ok: parsed})
+		case req.Type == "window-change":
+			w, parsed := parseWindow(req.Payload)
 
 			switch {
-			case req.Type == "pty-req" && !shelled:
-				w, parsed := parsePty(req.Payload)
-				if parsed {
-					t.setWindow(w)
-				}
-
-				t.reply(req, parsed)
-			case req.Type == "window-change":
-				w, parsed := parseWindow(req.Payload)
-
-				switch {
-				case !parsed:
-				case shelled:
-					t.resize(w)
-				default:
-					t.setWindow(w)
-				}
-			case req.Type == "shell" && !shelled:
-				shelled, answered = true, t.answered
-				t.shell <- req
-			case answered != nil && req.WantReply:
-				held = req
-				holding++
+			case !parsed:
+			case shelled:
+				t.resize(w)
 			default:
-				t.reply(req, false)
+				t.setWindow(w)
 			}
+		case req.Type == "shell" && !shelled:
+			shelled = true
+			t.owe(owedReply{req: req, shell: true})
+			t.shell <- req
+		default:
+			t.owe(owedReply{req: req})
+		}
+	}
+}
+
+// owe hands a reply to the writer, abandoning a client that is owed too many.
+func (t *terminalRequests) owe(r owedReply) {
+	if !r.req.WantReply && !r.shell {
+		return
+	}
+
+	select {
+	case t.owed <- r:
+	default:
+		if !t.abandoned {
+			t.abandoned = true
+			t.abandon()
+		}
+	}
+}
+
+// write sends the replies owed, in order, until there are no more.
+func (t *terminalRequests) write() {
+	defer close(t.written)
+
+	for r := range t.owed {
+		if !r.shell {
+			t.reply(r.req, r.ok)
+
+			continue
+		}
+
+		select {
+		case ok := <-t.shellOK:
+			t.reply(r.req, ok)
+			close(t.shellSent)
+		case <-t.stopped:
+			return
 		}
 	}
 }
@@ -1107,6 +1162,11 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 				return false
 			}
 
+			// THE STATUS HAS A NOTICE'S TIME, reads and writes alike, like every write that ends
+			// a terminal: a client that withholds its window or a key exchange's end would
+			// otherwise keep a shell that has exited, and its hold, open.
+			//nolint:errcheck // the terminal ends next whatever this answers; it only bounds the status's send
+			conn.SetDeadline(time.Now().Add(noticeWait))
 			//nolint:errcheck // a client that has gone hears no status; the shell's exit is the guest's word all the same.
 			channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(status)}))
 
