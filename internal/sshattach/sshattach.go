@@ -28,6 +28,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -105,6 +106,9 @@ type Config struct {
 	// keyExchange bounds a connection until it names a lease, keyExchangeTimeout but in a
 	// test.
 	keyExchange time.Duration
+	// rekeyThreshold is how many bytes are sent between key exchanges, the library's own
+	// default when zero; a test sets it low to stage one.
+	rekeyThreshold uint64
 }
 
 // Defaults for a Config field left zero.
@@ -252,6 +256,10 @@ func sourceOf(conn net.Conn) string {
 		return addr
 	}
 
+	// A LINK-LOCAL PEER'S ZONE is which of the host's interfaces it is on, not part of its
+	// address, and kept it would make the address unparsable and the /64 ungrouped.
+	host, _, _ = strings.Cut(host, "%")
+
 	ip := net.ParseIP(host)
 	if ip == nil || ip.To4() != nil {
 		return host
@@ -298,6 +306,7 @@ func (s *Server) sshConfig(ctx context.Context, raw net.Conn) *ssh.ServerConfig 
 		MaxAuthTries:  maxAuthTries,
 		ServerVersion: "SSH-2.0-billet",
 	}
+	c.RekeyThreshold = s.cfg.rekeyThreshold
 	c.AddHostKey(s.cfg.HostKey.signer)
 
 	return c
@@ -711,6 +720,10 @@ type window struct{ rows, cols uint16 }
 func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, newChannel ssh.NewChannel,
 	wg *sync.WaitGroup,
 ) {
+	// A FAILED ACCEPT IS THE LIBRARY'S TO DRAIN AND IT CANNOT: x/crypto v0.57.0 marks the
+	// channel established before it writes the confirmation and returns no requests when
+	// the write fails, so requests a client pipelined to it then have no reader. Only a
+	// client that has stopped reading its own connection can make that write fail.
 	channel, requests, err := newChannel.Accept()
 	if err != nil {
 		return
@@ -767,7 +780,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 
 	if err != nil {
 		s.cfg.Sessions.Ended(ctx, id.lease, false)
-		replyTo(shell, false)
+		terminal.answer(shell, false)
 		s.cfg.Log.Warn("could not reach a job's VM for an SSH terminal", "lease", id.lease, "login", id.login,
 			"session", id.session, "error", err)
 		tell(channel, "billet: this job's VM could not be reached; it may have ended\r\n")
@@ -775,7 +788,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 		return
 	}
 
-	replyTo(shell, true)
+	terminal.answer(shell, true)
 
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		_ = guest.Close()
@@ -807,15 +820,26 @@ type terminalRequests struct {
 	window window
 
 	// shell is the shell request, once; resized the newest window after it; ended is
-	// closed when the channel has no more requests.
-	shell   chan *ssh.Request
-	resized chan window
-	ended   chan struct{}
+	// closed when the channel has no more requests; answered is closed once the shell has
+	// been answered.
+	shell    chan *ssh.Request
+	resized  chan window
+	ended    chan struct{}
+	answered chan struct{}
+
+	// reply answers a request, replyTo but in a test.
+	reply func(*ssh.Request, bool)
 }
 
 func newTerminalRequests() *terminalRequests {
 	return &terminalRequests{shell: make(chan *ssh.Request, 1), resized: make(chan window, 1),
-		ended: make(chan struct{})}
+		ended: make(chan struct{}), answered: make(chan struct{}), reply: replyTo}
+}
+
+// answer answers the shell, and lets the refusals of what followed it go after.
+func (t *terminalRequests) answer(shell *ssh.Request, ok bool) {
+	t.reply(shell, ok)
+	close(t.answered)
 }
 
 // size is the window the client asked for before its shell.
@@ -827,35 +851,61 @@ func (t *terminalRequests) size() window {
 }
 
 // serve reads requests until they end, never waiting on whoever reads what it hands on.
+//
+// A REFUSAL NEVER OVERTAKES THE SHELL'S ANSWER: a channel's replies name no request, so a
+// client reads them in the order it asked, and a refusal sent while the guest is reached
+// would be read as the shell's. The refusals of what came after the shell are counted
+// until it is answered, and sent then.
 func (t *terminalRequests) serve(requests <-chan *ssh.Request) {
 	defer close(t.ended)
 
-	shelled := false
+	var (
+		shelled  bool
+		answered <-chan struct{}
+		held     *ssh.Request
+		holding  int
+	)
 
-	for req := range requests {
-		switch {
-		case req.Type == "pty-req" && !shelled:
-			w, parsed := parsePty(req.Payload)
-			if parsed {
-				t.setWindow(w)
+	for {
+		select {
+		case <-answered:
+			for range holding {
+				t.reply(held, false)
 			}
 
-			replyTo(req, parsed)
-		case req.Type == "window-change":
-			w, parsed := parseWindow(req.Payload)
+			answered, held, holding = nil, nil, 0
+		case req, ok := <-requests:
+			if !ok {
+				return
+			}
 
 			switch {
-			case !parsed:
-			case shelled:
-				t.resize(w)
+			case req.Type == "pty-req" && !shelled:
+				w, parsed := parsePty(req.Payload)
+				if parsed {
+					t.setWindow(w)
+				}
+
+				t.reply(req, parsed)
+			case req.Type == "window-change":
+				w, parsed := parseWindow(req.Payload)
+
+				switch {
+				case !parsed:
+				case shelled:
+					t.resize(w)
+				default:
+					t.setWindow(w)
+				}
+			case req.Type == "shell" && !shelled:
+				shelled, answered = true, t.answered
+				t.shell <- req
+			case answered != nil && req.WantReply:
+				held = req
+				holding++
 			default:
-				t.setWindow(w)
+				t.reply(req, false)
 			}
-		case req.Type == "shell" && !shelled:
-			shelled = true
-			t.shell <- req
-		default:
-			replyTo(req, false)
 		}
 	}
 }
@@ -916,8 +966,8 @@ func keyFingerprint(encoded string) string {
 // exited. It closes the guest, the channel and THE CONNECTION before it returns: closing a
 // channel only sends a message, a writer waiting on a client that withholds its window
 // wakes only when the connection goes, and one waiting on a client that stopped reading
-// its socket holds the transport's lock a channel's close needs. So the connection's
-// writes are given noticeWait to finish, the channel is closed (which a responsive client
+// its socket holds the transport's lock a channel's close needs. So the connection is given
+// noticeWait to finish, the channel is closed (which a responsive client
 // is told, after its shell's status), and then the connection. The goroutines it starts
 // end with the connection.
 func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel ssh.Channel,
@@ -931,8 +981,11 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 	closeBoth := func() {
 		closeOnce.Do(func() {
 			_ = guest.Close()
+			// THE WHOLE DEADLINE, NOT ONLY THE WRITES': a write held back while a key exchange
+			// the client never finishes is waiting on the library's condition, which no
+			// write deadline wakes; the read that then fails does.
 			//nolint:errcheck // the connection is closed below whatever this answers; it only bounds the wait before
-			conn.SetWriteDeadline(time.Now().Add(noticeWait))
+			conn.SetDeadline(time.Now().Add(noticeWait))
 			_ = channel.Close()
 			_ = conn.Close()
 		})

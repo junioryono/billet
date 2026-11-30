@@ -50,8 +50,14 @@ const (
 	attemptFor      = time.Hour
 	admissionFor    = time.Minute
 	couldNotTellFor = 10 * time.Second
-	// maxAdmissions bounds the answers of each kind kept.
+	// maxAdmissions bounds the keys pages and permissions kept. maxAttempts bounds the
+	// attempts kept, of which there is one for each running lease named in the past hour,
+	// and is far past the leases a deployment runs at once: an attempt pushed out while it
+	// holds is read again, and a stranger naming more running leases than the bound in
+	// turn would read every one of them each time round, an unbounded cost the attempt is
+	// kept for the lease's life to prevent.
 	maxAdmissions = 512
+	maxAttempts   = 1 << 16
 	// admitWait bounds one admission's reads, whoever is waiting on it.
 	admitWait = 20 * time.Second
 )
@@ -168,7 +174,7 @@ func (g *gatewayAuthority) begin() bool {
 // answers is kept for keepFor of it, and not kept when that is zero. The read runs under
 // the gateway's bound, never one caller's: a caller that gives up must not fail the others
 // waiting on it, and a gateway that stops ends it.
-func keptRead[T any](ctx context.Context, g *gatewayAuthority, m map[string]kept[T], key string,
+func keptRead[T any](ctx context.Context, g *gatewayAuthority, m map[string]kept[T], key string, bound int,
 	keepFor func(error) time.Duration, read func(context.Context) (T, error),
 ) (T, error) {
 	if k, ok := lookupKept(g, m, key); ok {
@@ -205,7 +211,7 @@ func keptRead[T any](ctx context.Context, g *gatewayAuthority, m map[string]kept
 
 		value, err := read(readCtx)
 		if d := keepFor(err); d > 0 {
-			keep(g, m, key, kept[T]{value: value, err: err, until: g.now().Add(d)})
+			keep(g, m, key, bound, kept[T]{value: value, err: err, until: g.now().Add(d)})
 		}
 
 		return value, err
@@ -233,13 +239,13 @@ func lookupKept[T any](g *gatewayAuthority, m map[string]kept[T], key string) (k
 	return k, ok && g.now().Before(k.until)
 }
 
-// keep holds an answer, dropping what has expired when full and then the one that would
-// expire first.
-func keep[T any](g *gatewayAuthority, m map[string]kept[T], key string, k kept[T]) {
+// keep holds an answer, dropping what has expired when m holds bound and then the one that
+// would expire first.
+func keep[T any](g *gatewayAuthority, m map[string]kept[T], key string, bound int, k kept[T]) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if _, present := m[key]; !present && len(m) >= maxAdmissions {
+	if _, present := m[key]; !present && len(m) >= bound {
 		now := g.now()
 
 		for id, a := range m {
@@ -248,7 +254,7 @@ func keep[T any](g *gatewayAuthority, m map[string]kept[T], key string, k kept[T
 			}
 		}
 
-		if len(m) >= maxAdmissions {
+		if len(m) >= bound {
 			oldest := ""
 			for id, a := range m {
 				if oldest == "" || a.until.Before(m[oldest].until) {
@@ -289,7 +295,7 @@ func (g *gatewayAuthority) Admit(ctx context.Context, leaseID string) (sshattach
 
 	login := attempt.actor.Login
 
-	keys, err := keptRead(ctx, g, g.keysOf, "keys/"+login, keepFor(admissionFor, couldNotTellFor),
+	keys, err := keptRead(ctx, g, g.keysOf, "keys/"+login, maxAdmissions, keepFor(admissionFor, couldNotTellFor),
 		func(ctx context.Context) ([]string, error) {
 			keys, err := g.keys.Keys(ctx, login)
 
@@ -329,7 +335,8 @@ func (g *gatewayAuthority) Authorize(ctx context.Context, leaseID string, admiss
 	// WRITE ACCESS NOW, whatever started the run: pull_request_target, issue_comment and
 	// workflow_run run the base repository's code for whoever triggered them, and an
 	// outside contributor typing into a trusted tier's VM is what attach refuses.
-	_, err = keptRead(ctx, g, g.permits, "permit/"+leaseID+"/"+login, keepFor(admissionFor, couldNotTellFor),
+	_, err = keptRead(ctx, g, g.permits, "permit/"+leaseID+"/"+login, maxAdmissions,
+		keepFor(admissionFor, couldNotTellFor),
 		func(ctx context.Context) (struct{}, error) {
 			if server.InReserve(records, g.now()) {
 				return struct{}{}, errReserve
@@ -385,7 +392,7 @@ func (g *gatewayAuthority) attempt(ctx context.Context, leaseID string) (*alloc.
 		return nil, attemptAnswer{}, err
 	}
 
-	answer, err := keptRead(ctx, g, g.attempts, "attempt/"+leaseID, keepFor(attemptFor, admissionFor),
+	answer, err := keptRead(ctx, g, g.attempts, "attempt/"+leaseID, maxAttempts, keepFor(attemptFor, admissionFor),
 		func(ctx context.Context) (attemptAnswer, error) {
 			if server.InReserve(records, g.now()) {
 				return attemptAnswer{}, errReserve

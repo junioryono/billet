@@ -65,7 +65,20 @@ func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
 
 	path := NodeStateLockPath(stateDir)
 
-	inner, created, err := lockNewOrExisting(path)
+	// HANDED BACK BEFORE IT IS LOCKED: a creator that then loses the lock to another root
+	// caller, which opened the file it made, would otherwise leave it root's for good, since
+	// neither would hand it back.
+	inner, err := lockNewOrExisting(path, func(f *os.File) error {
+		if nodeStateEUID() != 0 {
+			return nil
+		}
+
+		if err := giveToDirectoryOwner(f, stateDir); err != nil {
+			return fmt.Errorf("state: hand %s to its directory's owner: %w", path, err)
+		}
+
+		return nil
+	})
 	if err != nil {
 		if errors.Is(err, ErrLocked) {
 			// BOTH SENTINELS: ErrLocked is what every lock on a state directory answers, and
@@ -78,29 +91,31 @@ func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
 		return nil, fmt.Errorf("state: lock the node state directory: %w", err)
 	}
 
-	if created && nodeStateEUID() == 0 {
-		if err := giveToDirectoryOwner(inner.f, stateDir); err != nil {
-			return nil, errors.Join(fmt.Errorf("state: hand %s to its directory's owner: %w", path, err),
-				inner.release())
-		}
-	}
-
 	return &NodeStateLock{inner: inner, path: path}, nil
 }
 
 // nodeStateEUID is the effective uid the hand-back asks about, a seam for a test that
-// cannot run as root.
-var nodeStateEUID = os.Geteuid
+// cannot run as root. nodeStateOpened runs between the lock file's open and its lock, a
+// seam for a test that stages another caller taking the lock between the two.
+var (
+	nodeStateEUID   = os.Geteuid
+	nodeStateOpened = func() {}
+)
 
-// lockNewOrExisting opens and locks the lock file, saying whether this call created it:
-// first exclusively, and only if it is there already as it is, never following a link at
-// the name. A file removed between the two opens is created again.
-func lockNewOrExisting(path string) (*dirLock, bool, error) {
+// lockNewOrExisting opens and locks the lock file: first exclusively, and only if it is
+// there already as it is, never following a link at the name. A file this call created is
+// given to made before it is locked, whoever then wins the lock. A file removed between the
+// two opens is created again.
+func lockNewOrExisting(path string, made func(*os.File) error) (*dirLock, error) {
 	for range 3 {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
-		created := err == nil
 
-		if errors.Is(err, fs.ErrExist) {
+		switch {
+		case err == nil:
+			if merr := made(f); merr != nil {
+				return nil, errors.Join(merr, f.Close())
+			}
+		case errors.Is(err, fs.ErrExist):
 			f, err = os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
@@ -108,15 +123,15 @@ func lockNewOrExisting(path string) (*dirLock, bool, error) {
 		}
 
 		if err != nil {
-			return nil, false, fmt.Errorf("open lock file %s: %w", path, err)
+			return nil, fmt.Errorf("open lock file %s: %w", path, err)
 		}
 
-		lock, err := flockOwned(f, path, false, fileGroup{})
+		nodeStateOpened()
 
-		return lock, created, err
+		return flockOwned(f, path, false, fileGroup{})
 	}
 
-	return nil, false, fmt.Errorf("open lock file %s: it was removed each time it was opened", path)
+	return nil, fmt.Errorf("open lock file %s: it was removed each time it was opened", path)
 }
 
 // giveToDirectoryOwner chowns the lock file this call created to the owner of the

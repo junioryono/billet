@@ -180,6 +180,69 @@ func TestARootFileLinkedInAsTheLockIsNotHandedOver(t *testing.T) {
 	}
 }
 
+// A LOCK FILE ITS CREATOR LOSES TO ANOTHER ROOT CALLER IS STILL HANDED BACK: the creator
+// hands it back before it locks it, since the caller that wins the lock opened a file it did
+// not make and hands nothing back. Only root can stage it.
+func TestALockFileItsCreatorLosesIsStillHandedBack(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root's lock file is handed back")
+	}
+
+	dir := filepath.Join(t.TempDir(), "node")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const nobody = 65534
+	if err := os.Chown(dir, nobody, nobody); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE OTHER CALLER TAKES THE LOCK between the creator's open and its lock.
+	var other *NodeStateLock
+
+	nodeStateOpened = func() {
+		nodeStateOpened = func() {}
+
+		lock, err := LockNodeStateDir(dir)
+		if err != nil {
+			t.Errorf("the other caller: %v", err)
+
+			return
+		}
+
+		other = lock
+	}
+	t.Cleanup(func() { nodeStateOpened = func() {} })
+
+	if lock, err := LockNodeStateDir(dir); !errors.Is(err, ErrNodeStateLocked) {
+		if lock != nil {
+			if rerr := lock.Release(); rerr != nil {
+				t.Error(rerr)
+			}
+		}
+
+		t.Fatalf("the creator took a lock the other caller held: %v", err)
+	}
+
+	if other == nil {
+		t.Fatal("the other caller took no lock")
+	}
+
+	if err := other.Release(); err != nil {
+		t.Error(err)
+	}
+
+	info, err := os.Stat(NodeStateLockPath(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != nobody {
+		t.Errorf("the lock file is %d's, want the directory owner's", st.Uid)
+	}
+}
+
 // THE HAND-BACK CHANGES NOTHING WHERE THE OWNERS ALREADY AGREE, so a root node whose
 // directory is root's own is not refused by it. The seam stands in for root.
 func TestTheHandBackLeavesAnAgreeingOwnerAlone(t *testing.T) {

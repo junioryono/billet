@@ -489,6 +489,53 @@ func TestMadeUpLeasesDoNotPushOutARealOnesAnswer(t *testing.T) {
 	}
 }
 
+// liveLeases is a ledger in which every lease named is running, on an SSH tier, with the
+// same job: what a deployment running many jobs of one run looks like to the gateway.
+type liveLeases struct{}
+
+func (liveLeases) Lease(_ context.Context, leaseID string) (*alloc.Lease, error) {
+	return &alloc.Lease{ID: leaseID, Tier: "t", Node: "n1", Phase: alloc.PhaseLaunching}, nil
+}
+
+func (liveLeases) Job(_ context.Context, leaseID string) (alloc.JobRecord, error) {
+	return alloc.JobRecord{LeaseID: leaseID, Repo: "acme/api", GitHubRunID: 31,
+		Job: alloc.HistoryJob{JobID: "41", RunID: 31, RunAttempt: 2}}, nil
+}
+
+// NAMING MORE RUNNING LEASES THAN A SMALL CACHE HOLDS COSTS ONE READ EACH, however often
+// they are named in turn: an attempt is kept for its lease's life so that what a stranger
+// can make the gateway read is bounded, and one pushed out while it holds would be read
+// again every time round.
+func TestRunningLeasesNamedInTurnAreReadOnceEach(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 2)
+	g := newGatewayAuthority(c.ctx.Done(), c.cfg, liveLeases{}, []server.Target{{
+		Config: config.GitHubTarget{Name: "main"}, Provisioner: c.records}}, c.keys)
+
+	leases := maxAdmissions + 8
+
+	for range 2 {
+		for i := range leases {
+			if _, err := g.Admit(t.Context(), fmt.Sprintf("%032x", i+1)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	attempts := 0
+
+	for _, r := range c.records.readsSoFar() {
+		if strings.HasPrefix(r, "attempt") {
+			attempts++
+		}
+	}
+
+	if attempts != leases {
+		t.Errorf("%d running leases named twice each read %d attempts, want one each", leases, attempts)
+	}
+}
+
 // A READ IN FLIGHT ENDS WITH THE GATEWAY, not with the caller that started it and not only
 // at its own bound: a gateway that stops does not leave reads of the ledger and GitHub
 // running behind it.

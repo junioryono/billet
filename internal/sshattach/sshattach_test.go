@@ -2,6 +2,7 @@ package sshattach
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -116,7 +117,9 @@ type fakeGuest struct {
 	mu      sync.Mutex
 	windows [][2]uint16
 	flood   bool
-	ended   chan struct{}
+	// chunk is how many bytes each of the flood's writes carries, 32 KiB when zero.
+	chunk int
+	ended chan struct{}
 	// flooded is how many bytes the flood has written.
 	flooded atomic.Int64
 }
@@ -154,7 +157,7 @@ func (g *fakeGuest) serve(conn net.Conn) {
 				flooding = true
 
 				go func() {
-					chunk := bytes.Repeat([]byte("x"), 32<<10)
+					chunk := bytes.Repeat([]byte("x"), cmp.Or(g.chunk, 32<<10))
 					for relay.WriteFrame(conn, relay.KindData, chunk) == nil {
 						g.flooded.Add(int64(len(chunk)))
 					}
@@ -742,6 +745,25 @@ func TestAuthorizeIsAskedOnlyOfAProvedKey(t *testing.T) {
 	stranger, _ := newKey(t)
 	g := startGateway(t, []string{line}, nil)
 
+	// A LISTED KEY THE CLIENT CANNOT SIGN WITH is admitted when offered and never
+	// authorized: Admit answers the offer, and only a signature that verified is asked of
+	// Authorize.
+	unsigned := &unsigningSigner{Signer: signer}
+
+	if client, err := dial(t, g.addr, testLease, unsigned); err == nil {
+		client.Close()
+		t.Fatal("a key the client could not sign with was admitted")
+	}
+
+	if !unsigned.asked.Load() || g.authority.count() == 0 {
+		t.Fatalf("the listed key was not offered and admitted (signed %t, admitted %d times)", unsigned.asked.Load(),
+			g.authority.count())
+	}
+
+	if got := g.authority.authorizations(); len(got) != 0 {
+		t.Fatalf("Authorize was asked %d times for a key the client never signed with", len(got))
+	}
+
 	if client, err := dial(t, g.addr, testLease, stranger); err == nil {
 		client.Close()
 		t.Fatal("a key nobody lists was admitted")
@@ -770,6 +792,87 @@ func TestAuthorizeIsAskedOnlyOfAProvedKey(t *testing.T) {
 	}
 
 	waitFor(t, "the refusal to be logged", func() bool { return strings.Contains(g.logs.String(), "read access") })
+}
+
+// unsigningSigner offers a key and cannot sign with it.
+type unsigningSigner struct {
+	ssh.Signer
+
+	asked atomic.Bool
+}
+
+func (s *unsigningSigner) Sign(io.Reader, []byte) (*ssh.Signature, error) {
+	s.asked.Store(true)
+
+	return nil, errors.New("this key cannot sign")
+}
+
+// A REFUSAL NEVER OVERTAKES THE SHELL'S ANSWER: a channel's replies name no request, so one
+// sent while the guest is reached would be read as the shell's. Go's client never asks while
+// a reply is owed, so the order is held here, where a client that does is staged.
+func TestARefusalWaitsForTheShellsAnswer(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu      sync.Mutex
+		replies []string
+	)
+
+	terminal := newTerminalRequests()
+	terminal.reply = func(req *ssh.Request, ok bool) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		// A REPLY NAMES NO REQUEST: what the client reads is whether it is the shell's, which
+		// is the first, and what it says.
+		if req.Type != "shell" {
+			replies = append(replies, fmt.Sprintf("a reply %t", ok))
+
+			return
+		}
+
+		replies = append(replies, fmt.Sprintf("the shell's %t", ok))
+	}
+
+	requests := make(chan *ssh.Request)
+
+	go terminal.serve(requests)
+
+	requests <- &ssh.Request{Type: "shell", WantReply: true}
+
+	shell := <-terminal.shell
+
+	requests <- &ssh.Request{Type: "env", WantReply: true}
+	requests <- &ssh.Request{Type: "exec", WantReply: true}
+	// A REQUEST TAKEN SAYS THE ONE BEFORE IT WAS HANDLED.
+	requests <- &ssh.Request{Type: "window-change"}
+
+	mu.Lock()
+	early := slices.Clone(replies)
+	mu.Unlock()
+
+	if len(early) != 0 {
+		t.Fatalf("answered %v before the shell", early)
+	}
+
+	terminal.answer(shell, true)
+
+	waitFor(t, "the held refusals to be sent", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return len(replies) == 3
+	})
+
+	close(requests)
+	<-terminal.ended
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if want := []string{"the shell's true", "a reply false", "a reply false"}; !slices.Equal(replies, want) {
+		t.Errorf("answered %v, want %v", replies, want)
+	}
 }
 
 // THE BOUNDS HOLD: one VM takes no more terminals than its bound, and the gateway no
@@ -912,6 +1015,15 @@ func TestASourceIsAnAddressOrItsSlash64(t *testing.T) {
 
 		if got := sourceOf(fakeConn{remote: addr}); got != want {
 			t.Errorf("%s is source %q, want %q", remote, got, want)
+		}
+	}
+
+	// A LINK-LOCAL PEER'S ZONE IS NOT ITS ADDRESS: two addresses of one link-local /64 on one
+	// interface are one source.
+	for _, ip := range []string{"fe80::1:2:3:4", "fe80::aaaa:bbbb:cccc:dddd"} {
+		addr := &net.TCPAddr{IP: net.ParseIP(ip), Port: 22, Zone: "eth9"}
+		if got := sourceOf(fakeConn{remote: addr}); got != "fe80::/64" {
+			t.Errorf("%s is source %q, want fe80::/64", addr, got)
 		}
 	}
 }
@@ -1070,16 +1182,28 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		stopRead bool
+		// rekey is how many bytes the gateway sends between key exchanges, zero for the
+		// library's own: a client that never answers one leaves the gateway's writes
+		// waiting on the library rather than on the socket, once the library holds as
+		// many packets back as it may, which writes of chunk bytes reach long before the
+		// client's window is spent.
+		rekey uint64
+		chunk int
 	}{
-		{"it withholds its window", false},
-		{"it stops reading its socket", true},
+		{"it withholds its window", false, 0, 0},
+		{"it stops reading its socket", true, 0, 0},
+		{"it never finishes a key exchange", false, 4 << 10, 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			signer, line := newKey(t)
-			g := startGateway(t, []string{line}, func(c *Config) { c.Recheck = 50 * time.Millisecond })
+			g := startGateway(t, []string{line}, func(c *Config) {
+				c.Recheck = 50 * time.Millisecond
+				c.rekeyThreshold = tc.rekey
+			})
 			g.guest.flood = true
+			g.guest.chunk = tc.chunk
 			g.guest.ended = make(chan struct{}, 1)
 
 			proxy := freezingProxy(t, g.addr)
