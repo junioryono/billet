@@ -58,7 +58,11 @@ func TestTheNodeStateLockIsNotTheControlPlanesLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = plane.Release() })
+	t.Cleanup(func() {
+		if err := plane.Release(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	node, err := LockNodeStateDir(dir)
 	if err != nil {
@@ -93,7 +97,11 @@ func TestARootCreatedNodeStateLockIsHandedToItsDirectorysOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = lock.Release() })
+	t.Cleanup(func() {
+		if err := lock.Release(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	info, err := os.Stat(NodeStateLockPath(dir))
 	if err != nil {

@@ -1,0 +1,903 @@
+package sshattach
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/junioryono/billet/internal/relay"
+)
+
+const testLease = "0123456789abcdef0123456789abcdef"
+
+// newKey is a client key and the authorized_keys line its account would list.
+func newKey(t *testing.T) (ssh.Signer, string) {
+	t.Helper()
+
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return signer, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+}
+
+// fakeAuthority answers one admission, or an error, and counts what it was asked.
+type fakeAuthority struct {
+	mu        sync.Mutex
+	admission Admission
+	err       error
+	asked     int
+}
+
+func (a *fakeAuthority) Admit(_ context.Context, lease string) (Admission, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.asked++
+
+	if lease != testLease {
+		return Admission{}, fmt.Errorf("%w: no such lease", ErrRefused)
+	}
+
+	return a.admission, a.err
+}
+
+func (a *fakeAuthority) set(admission Admission, err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.admission, a.err = admission, err
+}
+
+func (a *fakeAuthority) count() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	return a.asked
+}
+
+// fakeGuest is a terminal server on the far end of a pipe: it echoes data, records each
+// window, and answers a line "exit N" with an exit frame of status N.
+type fakeGuest struct {
+	mu      sync.Mutex
+	windows [][2]uint16
+}
+
+func (g *fakeGuest) serve(conn net.Conn) {
+	defer conn.Close()
+
+	var line bytes.Buffer
+
+	for {
+		frame, err := relay.ReadFrame(conn)
+		if err != nil {
+			return
+		}
+
+		switch frame.Kind {
+		case relay.KindResize:
+			rows, cols, err := relay.ParseResize(frame.Payload)
+			if err != nil {
+				return
+			}
+
+			g.mu.Lock()
+			g.windows = append(g.windows, [2]uint16{rows, cols})
+			g.mu.Unlock()
+		case relay.KindData:
+			if err := relay.WriteFrame(conn, relay.KindData, frame.Payload); err != nil {
+				return
+			}
+
+			line.Write(frame.Payload)
+
+			if text := line.String(); strings.Contains(text, "\n") {
+				var status int
+				if _, err := fmt.Sscanf(strings.TrimSpace(text), "exit %d", &status); err == nil {
+					if err := relay.WriteFrame(conn, relay.KindExit, relay.ExitPayload(status)); err != nil {
+						return
+					}
+
+					return
+				}
+
+				line.Reset()
+			}
+		}
+	}
+}
+
+func (g *fakeGuest) seen() [][2]uint16 {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return append([][2]uint16(nil), g.windows...)
+}
+
+// fakeTerminals opens a fake guest, or fails.
+type fakeTerminals struct {
+	guest  *fakeGuest
+	err    error
+	opened chan string
+}
+
+func (f *fakeTerminals) Open(_ context.Context, lease string) (io.ReadWriteCloser, error) {
+	if f.opened != nil {
+		f.opened <- lease
+	}
+
+	if f.err != nil {
+		return nil, f.err
+	}
+
+	ours, theirs := net.Pipe()
+	go f.guest.serve(theirs)
+
+	return ours, nil
+}
+
+// fakeSessions records what the gateway told it.
+type fakeSessions struct {
+	mu    sync.Mutex
+	began []string
+	ended chan bool
+}
+
+func newFakeSessions() *fakeSessions { return &fakeSessions{ended: make(chan bool, 16)} }
+
+func (f *fakeSessions) Began(lease string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.began = append(f.began, lease)
+}
+
+func (f *fakeSessions) Ended(_ context.Context, _ string, exited bool) { f.ended <- exited }
+
+// gateway is a running gateway on loopback and what it was given.
+type gateway struct {
+	addr      string
+	authority *fakeAuthority
+	terminals *fakeTerminals
+	sessions  *fakeSessions
+	guest     *fakeGuest
+	logs      *lockedBuffer
+}
+
+// lockedBuffer is a log the gateway writes while the test reads.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+func startGateway(t *testing.T, keys []string, tune func(*Config)) *gateway {
+	t.Helper()
+
+	raw, err := NewHostKeyPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostKey, err := ParseHostKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g := &gateway{
+		authority: &fakeAuthority{admission: Admission{Login: "mona", UserID: 9, Keys: keys, Node: "n1", Tier: "t"}},
+		guest:     &fakeGuest{},
+		sessions:  newFakeSessions(),
+		logs:      &lockedBuffer{},
+	}
+	g.terminals = &fakeTerminals{guest: g.guest}
+
+	cfg := Config{HostKey: hostKey, Authority: g.authority, Terminals: g.terminals, Sessions: g.sessions,
+		Log: slog.New(slog.NewJSONHandler(g.logs, nil)), HandshakeTimeout: 5 * time.Second}
+	if tune != nil {
+		tune(&cfg)
+	}
+
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var listen net.ListenConfig
+
+	ln, err := listen.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	g.addr = ln.Addr().String()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+
+	go func() { done <- srv.Serve(ctx, ln) }()
+
+	t.Cleanup(func() {
+		cancel()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Serve: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("the gateway did not return once stopped")
+		}
+	})
+
+	return g
+}
+
+func dial(t *testing.T, addr, user string, signers ...ssh.Signer) (*ssh.Client, error) {
+	t.Helper()
+
+	return ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            user,
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signers...)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         10 * time.Second,
+	})
+}
+
+// terminal opens a pty and a shell, and answers what the guest writes back.
+func terminal(t *testing.T, client *ssh.Client, rows, cols int) (*ssh.Session, io.WriteCloser, io.Reader) {
+	t.Helper()
+
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	if err := session.RequestPty("xterm", rows, cols, ssh.TerminalModes{}); err != nil {
+		t.Fatalf("RequestPty: %v", err)
+	}
+
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.Shell(); err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+
+	return session, stdin, stdout
+}
+
+func readUntil(t *testing.T, r io.Reader, want string) {
+	t.Helper()
+
+	got := make(chan error, 1)
+
+	go func() {
+		var seen bytes.Buffer
+
+		buf := make([]byte, 256)
+
+		for !strings.Contains(seen.String(), want) {
+			n, err := r.Read(buf)
+			seen.Write(buf[:n])
+
+			if err != nil {
+				got <- fmt.Errorf("read %q, then %w", seen.String(), err)
+
+				return
+			}
+		}
+
+		got <- nil
+	}()
+
+	select {
+	case err := <-got:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("never read %q", want)
+	}
+}
+
+func waitEnded(t *testing.T, s *fakeSessions) bool {
+	t.Helper()
+
+	select {
+	case exited := <-s.ended:
+		return exited
+	case <-time.After(10 * time.Second):
+		t.Fatal("the gateway never said the terminal ended")
+
+		return false
+	}
+}
+
+// THE TRIGGERING USER'S KEY OPENS A TERMINAL: the window reaches the guest as a resize
+// frame, what is typed comes back, and the shell's status reaches the client and tells
+// Sessions the shell exited, which is what may end a hold.
+func TestTheTriggeringUsersKeyOpensATerminal(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{"ssh-rsa AAAAnotthisone", line}, nil)
+
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatalf("the listed key was refused: %v", err)
+	}
+	defer client.Close()
+
+	session, stdin, stdout := terminal(t, client, 33, 111)
+
+	if _, err := io.WriteString(stdin, "hello\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	readUntil(t, stdout, "hello")
+
+	if windows := g.guest.seen(); len(windows) == 0 || windows[0] != [2]uint16{33, 111} {
+		t.Errorf("the guest saw windows %v, want 33 rows by 111 first", windows)
+	}
+
+	if _, err := io.WriteString(stdin, "exit 7\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	err = session.Wait()
+	if exit, ok := errors.AsType[*ssh.ExitError](err); !ok || exit.ExitStatus() != 7 {
+		t.Errorf("the session ended %v, want the shell's status 7", err)
+	}
+
+	if !waitEnded(t, g.sessions) {
+		t.Error("a shell that exited was told to Sessions as one that did not")
+	}
+
+	logs := g.logs.String()
+	for _, want := range []string{`"login":"mona"`, `"github_user_id":"9"`, `"lease":"` + testLease + `"`,
+		`"key":"` + ssh.FingerprintSHA256(signer.PublicKey()) + `"`} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("the audit lines lack %s:\n%s", want, logs)
+		}
+	}
+
+	if strings.Contains(logs, "hello") {
+		t.Errorf("what the guest wrote reached the gateway's log:\n%s", logs)
+	}
+}
+
+// ANOTHER KEY IS REFUSED, and no terminal is opened for it.
+func TestAKeyTheUserDoesNotListIsRefused(t *testing.T) {
+	t.Parallel()
+
+	_, line := newKey(t)
+	stranger, _ := newKey(t)
+	g := startGateway(t, []string{line}, nil)
+	g.terminals.opened = make(chan string, 1)
+
+	if client, err := dial(t, g.addr, testLease, stranger); err == nil {
+		client.Close()
+		t.Fatal("a key the triggering user does not list was admitted")
+	}
+
+	if g.authority.count() == 0 {
+		t.Error("the authority was never asked, so the refusal was not its")
+	}
+
+	select {
+	case <-g.terminals.opened:
+		t.Error("a terminal was opened for a refused key")
+	default:
+	}
+}
+
+// A USER NAME THAT IS NOT A LEASE ASKS NOTHING: a scanner trying names costs no read.
+func TestAUserNameThatIsNotALeaseAsksNothing(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, nil)
+
+	for _, user := range []string{"root", strings.ToUpper(testLease), testLease + "0", "billet-" + testLease} {
+		if client, err := dial(t, g.addr, user, signer); err == nil {
+			client.Close()
+			t.Errorf("%q was admitted", user)
+		}
+	}
+
+	if n := g.authority.count(); n != 0 {
+		t.Errorf("the authority was asked %d times about names that are not leases", n)
+	}
+}
+
+// A REFUSAL AND A COULD-NOT-TELL BOTH REFUSE, and the log says which.
+func TestARefusalAndACouldNotTellBothRefuse(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+
+	for name, err := range map[string]error{
+		"refused":            fmt.Errorf("%w: the tier does not set debug.ssh", ErrRefused),
+		"could not tell why": errors.New("the ledger did not answer"),
+	} {
+		g := startGateway(t, []string{line}, nil)
+		g.authority.set(Admission{Login: "mona", UserID: 9, Keys: []string{line}}, err)
+
+		if client, derr := dial(t, g.addr, testLease, signer); derr == nil {
+			client.Close()
+			t.Errorf("%s: admitted", name)
+		}
+
+		deadline := time.Now().Add(5 * time.Second)
+		for !strings.Contains(g.logs.String(), "not admitted") && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		if logs := g.logs.String(); !strings.Contains(logs, err.Error()) {
+			t.Errorf("%s: the log does not say why:\n%s", name, logs)
+		}
+	}
+}
+
+// EVERYTHING BUT A TERMINAL IS REFUSED: a command, a subsystem, an environment, a port
+// forward either way.
+func TestEverythingButATerminalIsRefused(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, nil)
+
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if _, err := client.Dial("tcp", "127.0.0.1:22"); err == nil {
+		t.Error("a direct-tcpip channel was opened")
+	}
+
+	if ln, err := client.Listen("tcp", "127.0.0.1:0"); err == nil {
+		ln.Close()
+		t.Error("a remote port forward was accepted")
+	}
+
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.Setenv("LC_ALL", "C"); err == nil {
+		t.Error("an environment variable was accepted")
+	}
+
+	if err := session.RequestSubsystem("sftp"); err == nil {
+		t.Error("the sftp subsystem was accepted")
+	}
+
+	if err := session.Start("id"); err == nil {
+		t.Error("a command was run")
+	}
+}
+
+// THE IDENTITY IS THE PROVED KEY'S: a client that offers a key nobody lists, then one
+// the triggering user lists, is admitted as the second, and the audit names it.
+func TestTheIdentityIsTheKeyTheClientProved(t *testing.T) {
+	t.Parallel()
+
+	unlisted, _ := newKey(t)
+	listed, listedLine := newKey(t)
+	g := startGateway(t, []string{listedLine}, nil)
+
+	client, err := dial(t, g.addr, testLease, unlisted, listed)
+	if err != nil {
+		t.Fatalf("the listed key was refused: %v", err)
+	}
+	defer client.Close()
+
+	session, stdin, _ := terminal(t, client, 24, 80)
+	defer session.Close()
+
+	if _, err := io.WriteString(stdin, "exit 0\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.Wait(); err != nil {
+		t.Errorf("a shell that exited 0 ended %v", err)
+	}
+
+	waitEnded(t, g.sessions)
+
+	logs := g.logs.String()
+	if !strings.Contains(logs, `"key":"`+ssh.FingerprintSHA256(listed.PublicKey())+`"`) ||
+		strings.Contains(logs, ssh.FingerprintSHA256(unlisted.PublicKey())) {
+		t.Errorf("the audit names a key the client was not admitted with:\n%s", logs)
+	}
+}
+
+// PERMISSIONS ARE KEPT ONLY FOR THE KEY THEY WERE APPROVED FOR: the verified callback,
+// which runs only once a signature is proved, refuses any whose key is another's. A client
+// cannot stage this through the library, which binds them itself (a failed signature
+// ends the connection, measured with x/crypto v0.57.0), so the callback is asked directly.
+func TestPermissionsAreKeptOnlyForTheKeyTheyNamed(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	other, _ := newKey(t)
+
+	raw, err := NewHostKeyPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostKey, err := ParseHostKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := New(Config{HostKey: hostKey, Authority: &fakeAuthority{admission: Admission{Login: "mona",
+		UserID: 9, Keys: []string{line}}}, Terminals: &fakeTerminals{}, Sessions: newFakeSessions()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	perms, err := s.approve(t.Context(), fakeMeta{user: testLease}, signer.PublicKey())
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+
+	if _, err := s.verified(fakeMeta{user: testLease}, other.PublicKey(), perms, ""); err == nil {
+		t.Error("permissions approved for one key were kept for another")
+	}
+
+	if _, err := s.verified(fakeMeta{user: testLease}, signer.PublicKey(), nil, ""); err == nil {
+		t.Error("a key verified with no permissions was kept")
+	}
+
+	if got, err := s.verified(fakeMeta{user: testLease}, signer.PublicKey(), perms, ""); err != nil || got != perms {
+		t.Errorf("the key's own permissions were refused: %v", err)
+	}
+}
+
+// fakeMeta is a connection as the callbacks see it.
+type fakeMeta struct{ user string }
+
+func (m fakeMeta) User() string        { return m.user }
+func (fakeMeta) SessionID() []byte     { return []byte("session") }
+func (fakeMeta) ClientVersion() []byte { return []byte("SSH-2.0-test") }
+func (fakeMeta) ServerVersion() []byte { return []byte("SSH-2.0-billet") }
+func (fakeMeta) RemoteAddr() net.Addr  { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+func (fakeMeta) LocalAddr() net.Addr   { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 2} }
+
+// THE BOUNDS HOLD: one VM takes no more terminals than its bound, and the gateway no
+// more connections than its own.
+func TestTheBoundsHold(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+
+	perLease := startGateway(t, []string{line}, func(c *Config) { c.MaxPerLease = 1 })
+
+	first, err := dial(t, perLease.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+
+	terminal(t, first, 24, 80)
+
+	second, err := dial(t, perLease.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	if _, err := second.NewSession(); err == nil || !strings.Contains(err.Error(), "as many terminals") {
+		t.Errorf("a second terminal in a VM bound to one: %v", err)
+	}
+
+	whole := startGateway(t, []string{line}, func(c *Config) { c.MaxSessions = 1 })
+
+	held, err := dial(t, whole.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	terminal(t, held, 24, 80)
+
+	if more, err := dial(t, whole.addr, testLease, signer); err == nil {
+		_, serr := more.NewSession()
+		more.Close()
+
+		if serr == nil {
+			t.Error("a gateway bound to one connection opened a second terminal")
+		}
+	}
+}
+
+// A FULL HANDSHAKE QUEUE CLOSES THE NEXT CONNECTION at once, and a slot comes back when
+// a connection that held one goes.
+func TestAFullHandshakeQueueClosesTheNextConnection(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, func(c *Config) { c.MaxUnauthenticated = 1 })
+
+	var d net.Dialer
+
+	silent, err := d.DialContext(t.Context(), "tcp", g.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE SILENT CONNECTION HOLDS THE SLOT once the gateway has read the client's
+	// version, which it waits for: until then a dial may still be accepted.
+	if _, err := io.WriteString(silent, "SSH-2.0-silent\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	time.Sleep(100 * time.Millisecond)
+
+	if client, err := dial(t, g.addr, testLease, signer); err == nil {
+		client.Close()
+		t.Error("a connection past the handshake bound was served")
+	}
+
+	silent.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for {
+		client, err := dial(t, g.addr, testLease, signer)
+		if err == nil {
+			client.Close()
+
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the slot never came back: %v", err)
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// A HANDSHAKE THAT SAYS NOTHING IS CUT at its deadline.
+func TestAHandshakeThatSaysNothingIsCut(t *testing.T) {
+	t.Parallel()
+
+	_, line := newKey(t)
+	g := startGateway(t, []string{line}, func(c *Config) { c.HandshakeTimeout = 200 * time.Millisecond })
+
+	var d net.Dialer
+
+	conn, err := d.DialContext(t.Context(), "tcp", g.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Errorf("the connection was not closed by the gateway: %v", err)
+	}
+}
+
+// A TERMINAL WHOSE ADMISSION LAPSES IS ENDED, and its shell did not exit, so no hold ends
+// with it.
+func TestATerminalWhoseAdmissionLapsesIsEnded(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, func(c *Config) { c.Recheck = 50 * time.Millisecond })
+
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	session, _, _ := terminal(t, client, 24, 80)
+
+	g.authority.set(Admission{Login: "mona", UserID: 9}, nil)
+
+	done := make(chan error, 1)
+	go func() { done <- session.Wait() }()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a terminal whose key was removed stayed open")
+	}
+
+	if waitEnded(t, g.sessions) {
+		t.Error("a terminal ended for its admission was told as a shell that exited")
+	}
+}
+
+// A CLIENT THAT GOES ENDS NO HOLD: a dropped link says nothing of whether anyone has
+// finished looking.
+func TestAClientThatGoesEndsNoHold(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, nil)
+
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	terminal(t, client, 24, 80)
+	client.Close()
+
+	if waitEnded(t, g.sessions) {
+		t.Error("a client that went was told as a shell that exited")
+	}
+}
+
+// A VM THAT CANNOT BE REACHED REFUSES THE SHELL and says so, quoting nothing of why.
+func TestAnUnreachableVMRefusesTheShell(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, nil)
+	g.terminals.err = errors.New("node n1 could not reach the guest: secret-ish detail")
+
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	session.Stderr = &stderr
+
+	if err := session.Shell(); err == nil {
+		t.Error("a shell was granted with no VM behind it")
+	}
+
+	if err := session.Wait(); err == nil {
+		t.Error("a session with no VM behind it ended as a shell that exited 0")
+	}
+
+	if strings.Contains(stderr.String(), "secret-ish") {
+		t.Errorf("the client was told the node's error: %q", stderr.String())
+	}
+
+	select {
+	case <-g.sessions.ended:
+		t.Error("a terminal that never opened was told as ended")
+	default:
+	}
+}
+
+// A HOST KEY RENDERS AS ITS FINGERPRINT through every path, and a key that will not parse
+// is refused without quoting it.
+func TestAHostKeyRendersOnlyItsFingerprint(t *testing.T) {
+	t.Parallel()
+
+	raw, err := NewHostKeyPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key, err := ParseHostKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secret := strings.Split(string(raw), "\n")[1]
+
+	var logged bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "key", key)
+
+	encoded, err := json.Marshal(struct{ Key HostKey }{key})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, rendered := range map[string]string{
+		"%v": fmt.Sprintf("[%v]", key), "%+v": fmt.Sprintf("%+v", key), "%#v": fmt.Sprintf("%#v", key),
+		"%s": fmt.Sprintf("[%s]", key), "%q": fmt.Sprintf("%q", key), "a struct": fmt.Sprintf("%+v", struct{ K HostKey }{key}),
+		"json": string(encoded), "slog": logged.String(),
+	} {
+		if strings.Contains(rendered, secret[:16]) || !strings.Contains(rendered, key.Fingerprint()) {
+			t.Errorf("%s rendered %q", name, rendered)
+		}
+	}
+
+	if _, err := ParseHostKey([]byte("-----BEGIN PRIVATE KEY-----\nc2VjcmV0LWJ5dGVz\n-----END PRIVATE KEY-----\n")); err == nil ||
+		strings.Contains(err.Error(), "c2VjcmV0") {
+		t.Errorf("a key that will not parse: %v", err)
+	}
+
+	if !strings.HasPrefix(key.Fingerprint(), "SHA256:") {
+		t.Errorf("the fingerprint is %q, not OpenSSH's form", key.Fingerprint())
+	}
+}
+
+// A HOST KEY BEHIND A PASSPHRASE IS REFUSED BY NAME: a service cannot type one, and saying so
+// is what tells an operator which key to give it.
+func TestAPassphraseProtectedHostKeyIsRefused(t *testing.T) {
+	t.Parallel()
+
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(private, "", []byte("a passphrase"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ParseHostKey(pem.EncodeToMemory(block)); err == nil || !strings.Contains(err.Error(), "passphrase") {
+		t.Errorf("a key behind a passphrase: %v", err)
+	}
+}
+
+// A LEASE IS 32 LOWERCASE HEXADECIMAL DIGITS, and nothing else is asked about.
+func TestIsLease(t *testing.T) {
+	t.Parallel()
+
+	for name, want := range map[string]bool{
+		testLease: true, strings.ToUpper(testLease): false, testLease[:31]: false, testLease + "0": false,
+		"0123456789abcdef0123456789abcdeg": false, "": false, "root": false,
+	} {
+		if IsLease(name) != want {
+			t.Errorf("IsLease(%q) = %v", name, !want)
+		}
+	}
+}

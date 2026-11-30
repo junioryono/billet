@@ -317,6 +317,13 @@ func serverPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need 
 
 	dir := cfg.Server.IdentityDir
 
+	// THE SSH GATEWAY'S HOST KEY WHERE THE CONFIG NAMES ONE (#744); the one made when it
+	// names none is under the identity directory, which is written below.
+	if g := cfg.Server.SSHGateway; g != nil && g.HostKey != "" {
+		needs = append(needs, unitpath.Need{Path: g.HostKey, Access: unitpath.Read,
+			Why: "the SSH gateway's host key"})
+	}
+
 	return append(needs,
 		unitpath.Need{Path: retirement.GlobalLockPath(), Access: unitpath.Lock, Admits: true,
 			Why: "the authority exclusion the control plane takes before it touches its identity",

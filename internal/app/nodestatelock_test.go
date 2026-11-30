@@ -147,13 +147,21 @@ func TestNodeStateLockHelperProcess(t *testing.T) {
 		t.Fatalf("helper could not claim: %v", err)
 	}
 
-	defer func() { _ = lock.Release() }()
+	defer func() {
+		if err := lock.Release(); err != nil {
+			t.Errorf("helper could not release: %v", err)
+		}
+	}()
 
 	if _, err := os.Stdout.WriteString(nodeLockHelperReady + "\n"); err != nil {
 		t.Fatalf("helper could not announce: %v", err)
 	}
 
-	_, _ = os.Stdin.Read(make([]byte, 1))
+	// THE READ WAITS for the parent to close the pipe or kill this process; its end is
+	// the answer, whatever error it carries.
+	if _, err := os.Stdin.Read(make([]byte, 1)); err != nil {
+		return
+	}
 }
 
 // A REAL SECOND PROCESS WITH ANOTHER HOME IS REFUSED, AND THE LOCK DIES WITH IT (#982).
@@ -182,10 +190,18 @@ func TestANodeInAnotherProcessWithAnotherHomeIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// REAPED HOWEVER THE TEST ENDS. Each step fails once the test has killed the helper
+	// itself, so this reports and decides nothing: it makes sure no child outlives the run.
 	t.Cleanup(func() {
 		_ = stdin.Close()
-		_ = helper.Process.Kill()
-		_ = helper.Wait()
+
+		if err := helper.Process.Kill(); err != nil {
+			t.Logf("kill the helper: %v", err)
+		}
+
+		if err := helper.Wait(); err != nil {
+			t.Logf("reap the helper: %v", err)
+		}
 	})
 
 	ready := make(chan bool, 1)

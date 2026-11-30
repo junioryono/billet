@@ -142,7 +142,22 @@ var (
 	_ server.RunQueue        = Provisioner{}
 	_ server.RunRecovery     = Provisioner{}
 	_ server.RunJobSteps     = Provisioner{}
+	// WITHOUT IT EVERY SSH ATTACH IS COULD-NOT-TELL, since the gateway asserts it on the
+	// tier's target (#744).
+	_ billetgithub.AttachRecords = Provisioner{}
 )
+
+// RunAttempt reads one attempt of a run, for the SSH gateway.
+func (p Provisioner) RunAttempt(ctx context.Context, owner, repository string, runID, attempt int64,
+) (billetgithub.RunAttemptRecord, error) {
+	return p.Client.RunAttempt(ctx, owner, repository, runID, attempt)
+}
+
+// RepositoryPermission reads what an account may do to a repository now, for the SSH
+// gateway.
+func (p Provisioner) RepositoryPermission(ctx context.Context, owner, repository, login string) (string, error) {
+	return p.Client.RepositoryPermission(ctx, owner, repository, login)
+}
 
 // LatestAttempt reads the attempt a run is on, and its jobs once it is completed.
 func (p Provisioner) LatestAttempt(ctx context.Context, owner, repository string, runID int64,

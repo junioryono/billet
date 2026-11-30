@@ -174,7 +174,11 @@ func TestTheNodeDeclaresItsStateDirectorysLock(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = held.Release() })
+	t.Cleanup(func() {
+		if err := held.Release(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	if _, err := unitpath.Exercise(t.Context(), *need, ""); err != nil {
 		t.Fatalf("a lock the running node holds was reported as refused: %v", err)
@@ -333,5 +337,35 @@ func TestUnitPathsReportsWhatTheCommandTouches(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the backup's paths do not say %s:\n%s", want, out.String())
 		}
+	}
+}
+
+// THE SERVER DECLARES THE SSH GATEWAY'S HOST KEY WHERE THE CONFIG NAMES ONE (#744), so the
+// sandbox gate starts the server with it readable; the one made when none is named is under
+// the identity directory, which is declared already.
+func TestTheServerDeclaresANamedSSHHostKey(t *testing.T) {
+	t.Parallel()
+
+	named := &config.Config{Server: &config.ServerConfig{IdentityDir: "/var/lib/billet/server",
+		SSHGateway: &config.SSHGatewayConfig{HostKey: "/etc/billet/ssh_host_key"}}}
+	made := &config.Config{Server: &config.ServerConfig{IdentityDir: "/var/lib/billet/server",
+		SSHGateway: &config.SSHGatewayConfig{}}}
+
+	declares := func(cfg *config.Config, path string) bool {
+		for _, n := range serverPaths(processEnv(), cfg, "/etc/billet/billet.yaml") {
+			if n.Path == path && n.Access == unitpath.Read {
+				return true
+			}
+		}
+
+		return false
+	}
+
+	if !declares(named, "/etc/billet/ssh_host_key") {
+		t.Error("a named host key is not declared")
+	}
+
+	if declares(made, "") {
+		t.Error("a gateway naming no key declared an empty path")
 	}
 }

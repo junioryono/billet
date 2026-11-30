@@ -304,6 +304,11 @@ type ServerConfig struct {
 	// AgentAuth is how the control plane obtains a workspace agent's model
 	// credentials for a user without a subscription login (#513). Nil obtains none.
 	AgentAuth *AgentAuthConfig `yaml:"agent_auth,omitempty"`
+
+	// SSHGateway lets the user who triggered a job on a tier that sets debug.ssh reach
+	// its VM with their GitHub SSH key (#744, ADR-035). Absent, nothing listens. See
+	// sshgateway.go.
+	SSHGateway *SSHGatewayConfig `yaml:"ssh_gateway,omitempty"`
 }
 
 // MetricsConfig is one role's Prometheus endpoint: /metrics, and the Go
@@ -717,6 +722,7 @@ func (c *Config) validateServer() []error {
 
 	errs = append(errs, c.validateBootstrapListen()...)
 	errs = append(errs, c.validateTLSRouter()...)
+	errs = append(errs, c.validateSSHGateway()...)
 
 	if err := c.Server.Placement.Validate(); err != nil {
 		errs = append(errs, err)

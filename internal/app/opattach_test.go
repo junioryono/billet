@@ -74,7 +74,8 @@ func TestAnAttachIsRefusedBeforeANodeIsAsked(t *testing.T) {
 		"a VM in custody": {&attachLedger{lease: &alloc.Lease{Tier: "open", Node: "n1",
 			Phase: alloc.PhaseCustody}}, http.StatusServiceUnavailable},
 	} {
-		s := &operatorServer{jobs: tc.ledger, plane: plane, log: slog.New(slog.DiscardHandler)}
+		s := &operatorServer{jobs: tc.ledger, plane: plane, log: slog.New(slog.DiscardHandler),
+			book: newAttachSessions(tc.ledger, slog.New(slog.DiscardHandler))}
 
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, operatorAttachPath+"?lease=l1", nil)
 		rec := httptest.NewRecorder()
@@ -107,7 +108,7 @@ func TestALeaseAsALaunchLeavesItCanBeAttachedTo(t *testing.T) {
 
 	cfg := &config.Config{Tiers: []config.Tier{{Label: "t", Debug: &config.TierDebug{Attach: true}}}}
 	s := &operatorServer{jobs: a, plane: nodeplane.New(slog.New(slog.DiscardHandler), "deployment", time.Minute),
-		log: slog.New(slog.DiscardHandler)}
+		log: slog.New(slog.DiscardHandler), book: newAttachSessions(a, slog.New(slog.DiscardHandler))}
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, operatorAttachPath+"?lease="+leaseID, nil)
 	rec := httptest.NewRecorder()
@@ -126,7 +127,8 @@ func TestOnlyAShellExitingEndsAHold(t *testing.T) {
 	t.Parallel()
 
 	ledger := &attachLedger{}
-	s := &operatorServer{jobs: ledger, log: slog.New(slog.DiscardHandler)}
+	s := &operatorServer{jobs: ledger, log: slog.New(slog.DiscardHandler),
+		book: newAttachSessions(ledger, slog.New(slog.DiscardHandler))}
 
 	exited := func(lease string) {
 		t.Helper()
@@ -201,6 +203,39 @@ func TestOnlyAShellExitingEndsAHold(t *testing.T) {
 
 	if len(ledger.ended) != 2 {
 		t.Errorf("a stale word ended %v", ledger.ended)
+	}
+}
+
+// ONE BOOK FOR BOTH KINDS OF TERMINAL: a triggering user's SSH terminal whose shell exited does
+// not end a hold while an operator's terminal is still open in the same VM, and the operator's
+// closing after it does, since somebody finished and nobody is left (#744).
+func TestAnSSHTerminalAndAnOperatorsShareOneBook(t *testing.T) {
+	t.Parallel()
+
+	ledger := &attachLedger{}
+	book := newAttachSessions(ledger, slog.New(slog.DiscardHandler))
+	s := &operatorServer{jobs: ledger, log: slog.New(slog.DiscardHandler), book: book}
+
+	s.sessionBegan("held")
+	book.Began("held")
+	book.Ended(t.Context(), "held", true)
+
+	if len(ledger.ended) != 0 {
+		t.Fatalf("an SSH shell exiting ended %v while an operator's terminal was open", ledger.ended)
+	}
+
+	s.sessionEnded(t.Context(), "held")
+
+	if len(ledger.ended) != 1 || ledger.ended[0] != "held by "+alloc.HoldEndedBySession {
+		t.Errorf("the last terminal closing after an SSH shell exited ended %v", ledger.ended)
+	}
+
+	// AN SSH TERMINAL WHOSE CLIENT WENT ends nothing.
+	book.Began("dropped")
+	book.Ended(t.Context(), "dropped", false)
+
+	if len(ledger.ended) != 1 {
+		t.Errorf("a dropped SSH client ended %v", ledger.ended)
 	}
 }
 

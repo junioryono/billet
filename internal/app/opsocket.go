@@ -125,12 +125,8 @@ type operatorServer struct {
 	jobs  operatorLedger
 	plane *nodeplane.Plane
 	log   *slog.Logger
-
-	// mu guards sessions, the terminals open to each lease.
-	mu       sync.Mutex
-	sessions map[string]int
-	// exited are the leases one of whose sessions' shells has ended.
-	exited map[string]bool
+	// book is the terminals open to each lease's VM, which the SSH gateway shares.
+	book *attachSessions
 }
 
 // serveOperator serves the socket until ctx ends. A failure to listen is said and ends

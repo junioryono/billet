@@ -39,6 +39,7 @@ adr-031-job-logs
 adr-032-job-attach
 adr-033-root-disks-on-a-local-thin-pool
 adr-034-untrusted-docker-on-private-pools
+adr-035-ssh-attach
 ```
 
 | Record | Decides |
@@ -77,3 +78,4 @@ adr-034-untrusted-docker-on-private-pools
 | [ADR-032](adr-032-job-attach.md) | why a terminal reaches a job's VM over a stream the node dials back, and why a hold on a failed job's VM delays a destroy and never authorises one |
 | [ADR-033](adr-033-root-disks-on-a-local-thin-pool.md) | why a node may keep its guests' root disks on a dm-thin pool of its own, over the Ceph golden as a read-only origin, why that pool needs a drive of its own rather than the system mirror or an OSD, and why a capturing tier keeps RBD clones |
 | [ADR-034](adr-034-untrusted-docker-on-private-pools.md) | why a Docker node may run untrusted work when its operator accepts the shared kernel, and only for a pool GitHub proves private before every registration |
+| [ADR-035](adr-035-ssh-attach.md) | why the user who triggered a job reaches its VM over SSH with a key their GitHub account lists, through a gateway on the controller and the stream the node dials back; who may, read from GitHub's record of the run attempt the job ran in and their write access now; and why the gateway is an end of the terminal's frames |

@@ -436,6 +436,8 @@ type ServingWire struct {
 	// Schedule.
 	resizes  *resizeGate
 	servedBy *Controller
+	// SSHGatewayAddr is where the SSH gateway listens, empty with none (#744).
+	SSHGatewayAddr string
 }
 
 // Plane is the node plane this wire serves: who is registered, and the runner
@@ -492,6 +494,20 @@ func (c *Controller) ServeWire(ctx context.Context, fleet FleetForgotten, adopte
 		}
 	}
 
+	// THE SSH GATEWAY BEFORE THE PLANE (#744, ADR-035): its host key is read, or made once,
+	// and its port bound here, so a gateway that cannot serve stops this start rather than
+	// one a user finds out about, and every launch carries where it is to the job's log.
+	gateway, hostKey, err := openSSHGateway(ctx, cp.cfg, cp.host.ServerAccess)
+	if err != nil {
+		return nil, err
+	}
+
+	closeGateway := func() {
+		if gateway != nil {
+			_ = gateway.listener.Close()
+		}
+	}
+
 	planeOpts := append([]nodeplane.Option{
 		// What this control plane's index is, so a node ships what it keeps to one it has
 		// not reached.
@@ -518,30 +534,59 @@ func (c *Controller) ServeWire(ctx context.Context, fleet FleetForgotten, adopte
 		nodeplane.WithBarrierStore(cp.allocator),
 	}, cp.steering.Plane...)
 
+	if gateway != nil {
+		planeOpts = append(planeOpts, nodeplane.WithSSHAttach(gateway.attach))
+	}
+
 	nodes := nodeplane.New(slog.Default(), cp.deployment, cp.allocator.LeaseTTL(), planeOpts...)
 
 	// A FALLBACK'S LARGER SHAPE ASKS THE ADMISSION ORDER (#172), which Schedule
 	// binds to this once it has built the scheduler.
 	resizes := &resizeGate{alloc: cp.allocator}
 
-	wireOpts, err := poolWireOptions(cp.cfg, cp.allocator, cp.deployment, append(wireOpts, withResizer(resizes.resize))...)
+	wireOpts, err = poolWireOptions(cp.cfg, cp.allocator, cp.deployment, append(wireOpts, withResizer(resizes.resize))...)
 	if err != nil {
+		closeGateway()
+
 		return nil, err
 	}
 
 	wire, err := ServeNodeWire(ctx, cp.cfg, cp.host.ServerAccess, nodes, cp.allocator,
 		cp.planeJIT, cp.allocator, cp.allocator, cp.db, wireOpts...)
 	if err != nil {
+		closeGateway()
+
 		return nil, err
 	}
+
+	// ONE BOOK OF THE TERMINALS OPEN IN EACH VM, the operator socket's and the SSH
+	// gateway's, so a hold ends only when the last of either kind has closed.
+	book := newAttachSessions(cp.allocator, slog.Default())
 
 	// THE OPERATOR SOCKET, ONCE THERE IS A PLANE TO ANSWER FROM. An index or none, since
 	// what it serves grows beyond the logs.
 	c.loops.Background("operator socket", func(ctx context.Context) {
-		serveOperator(ctx, cp.cfg, &operatorServer{jobs: cp.allocator, plane: nodes, log: slog.Default()})
+		serveOperator(ctx, cp.cfg, &operatorServer{jobs: cp.allocator, plane: nodes, log: slog.Default(),
+			book: book})
 	})
 
-	return &ServingWire{ServedWire: wire, nodes: nodes, resizes: resizes, servedBy: c}, nil
+	// THE SSH GATEWAY, SHARING THE BOOK. A gateway that stops is said and costs users this
+	// way in, never the control plane: nothing that schedules goes through it.
+	if gateway != nil {
+		c.loops.Background("ssh gateway", func(ctx context.Context) {
+			if err := gateway.serve(ctx, cp.cfg, hostKey, cp.allocator, cp.targets, nodes, book); err != nil {
+				slog.Warn("the SSH gateway stopped serving, so no triggering user can reach a job's VM until "+
+					"this controller restarts", "error", err)
+			}
+		})
+	}
+
+	served := &ServingWire{ServedWire: wire, nodes: nodes, resizes: resizes, servedBy: c}
+	if gateway != nil {
+		served.SSHGatewayAddr = gateway.listener.Addr().String()
+	}
+
+	return served, nil
 }
 
 // PublishAuthority puts the authority this host serves with into the

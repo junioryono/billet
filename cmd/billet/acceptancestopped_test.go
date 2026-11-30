@@ -112,7 +112,11 @@ func TestStoppedIsProvedByTheServicesOwnLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = nodeState.Release() }()
+	defer func() {
+		if err := nodeState.Release(); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := acceptanceStopped(&loose, ws.DeploymentID); !errors.Is(err, errAcceptanceLive) {
 		t.Errorf("a node allowed to run unlocked, holding its state directory, answered %v, want it live", err)
 	}

@@ -1,0 +1,783 @@
+// Package sshattach is the SSH gateway (#744, ADR-035): an endpoint the user who
+// triggered a job reaches with a key listed on their GitHub account, which lands them in
+// that job's VM. It is the only importer of golang.org/x/crypto/ssh.
+//
+// THE GATEWAY IS AN END, as `billet jobs attach` is. It speaks internal/relay's frames to
+// the guest's terminal server, so it is the one part of the control plane's process that
+// reads a frame: a data frame's bytes go to the user's channel and nowhere else, and only
+// an exit frame decides anything (the session's status, and whether a hold may end).
+// Nothing the guest or the client sent is quoted into a log or an error. The plane and the
+// node in between still carry the stream unread.
+//
+// WHO MAY ATTACH IS NOT DECIDED HERE. An Authority answers, for the lease a user names as
+// their SSH user name, whose keys may open a terminal; this package proves the client
+// holds one of them, and carries the identity it proved only in the Permissions the
+// handshake returns for the key the client signed with, never in anything captured beside
+// it.
+package sshattach
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/junioryono/billet/internal/relay"
+)
+
+// ErrRefused is an Authority's answer that this lease may not be attached to by anyone it
+// could name. Any other error is could-not-tell; both refuse the connection, and the log
+// says which.
+var ErrRefused = errors.New("sshattach: refused")
+
+// Admission is who may open a terminal in one lease's VM.
+type Admission struct {
+	// Login and UserID are the GitHub account the keys are listed on.
+	Login  string
+	UserID int64
+	// Keys are the account's public keys as its page lists them, one authorized_keys
+	// line each.
+	Keys []string
+	// Node and Tier are for the audit line.
+	Node string
+	Tier string
+}
+
+// Authority answers who may attach to a lease.
+type Authority interface {
+	Admit(ctx context.Context, lease string) (Admission, error)
+}
+
+// Terminals opens the stream to a lease's guest terminal server.
+type Terminals interface {
+	Open(ctx context.Context, lease string) (io.ReadWriteCloser, error)
+}
+
+// Sessions is told when a terminal opens and when it ends, and whether its shell exited,
+// which is what may end a hold on a failed job's VM.
+type Sessions interface {
+	Began(lease string)
+	Ended(ctx context.Context, lease string, shellExited bool)
+}
+
+// Config is what a gateway is built from.
+type Config struct {
+	HostKey   HostKey
+	Authority Authority
+	Terminals Terminals
+	Sessions  Sessions
+	Log       *slog.Logger
+
+	// MaxSessions bounds authenticated connections across the gateway, and
+	// MaxPerLease the terminals open in one VM.
+	MaxSessions int
+	MaxPerLease int
+	// MaxUnauthenticated bounds connections still in their handshake: one past it is
+	// closed at once, so a stranger opening sockets cannot hold a user's way in.
+	MaxUnauthenticated int
+	// HandshakeTimeout bounds a handshake, the Authority's reads included, and the wait
+	// for an authenticated connection to ask for its terminal.
+	HandshakeTimeout time.Duration
+	// Recheck is how often an open terminal's admission is asked again: a user whose
+	// access was revoked, or whose key was removed, keeps no terminal past it.
+	Recheck time.Duration
+}
+
+// Defaults for a Config field left zero.
+const (
+	DefaultMaxSessions        = 32
+	DefaultMaxPerLease        = 4
+	DefaultMaxUnauthenticated = 16
+	DefaultHandshakeTimeout   = 30 * time.Second
+	DefaultRecheck            = 5 * time.Minute
+	// openTimeout bounds reaching the guest: a node dialling back through the plane.
+	openTimeout = 45 * time.Second
+	// maxAuthTries bounds the keys one connection may offer.
+	maxAuthTries = 6
+)
+
+// The Permissions extensions the handshake carries the proved identity in.
+const (
+	extLease  = "billet-lease"
+	extLogin  = "billet-login"
+	extUserID = "billet-user-id"
+	extKey    = "billet-key"
+	extNode   = "billet-node"
+	extTier   = "billet-tier"
+)
+
+// Server is a gateway.
+type Server struct {
+	cfg Config
+
+	unauthenticated chan struct{}
+
+	mu       sync.Mutex
+	sessions int
+	perLease map[string]int
+	// refusals holds why a connection's keys were refused, by its remote address, until
+	// its handshake ends and the reason is logged once.
+	refusals map[string]string
+}
+
+// New builds a gateway.
+func New(cfg Config) (*Server, error) {
+	if cfg.HostKey.signer == nil || cfg.Authority == nil || cfg.Terminals == nil || cfg.Sessions == nil {
+		return nil, errors.New("sshattach: a gateway needs a host key, an authority, terminals and sessions")
+	}
+
+	if cfg.Log == nil {
+		cfg.Log = slog.Default()
+	}
+
+	cfg.MaxSessions = positiveOr(cfg.MaxSessions, DefaultMaxSessions)
+	cfg.MaxPerLease = positiveOr(cfg.MaxPerLease, DefaultMaxPerLease)
+	cfg.MaxUnauthenticated = positiveOr(cfg.MaxUnauthenticated, DefaultMaxUnauthenticated)
+	cfg.HandshakeTimeout = positiveOr(cfg.HandshakeTimeout, DefaultHandshakeTimeout)
+	cfg.Recheck = positiveOr(cfg.Recheck, DefaultRecheck)
+
+	return &Server{cfg: cfg, unauthenticated: make(chan struct{}, cfg.MaxUnauthenticated),
+		perLease: map[string]int{}, refusals: map[string]string{}}, nil
+}
+
+// sshConfig is one connection's handshake, whose key callback reads under ctx.
+func (s *Server) sshConfig(ctx context.Context) *ssh.ServerConfig {
+	c := &ssh.ServerConfig{
+		// PUBLIC KEYS ONLY: no password, no keyboard-interactive, and never no
+		// authentication at all.
+		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			return s.approve(ctx, conn, key)
+		},
+		VerifiedPublicKeyCallback: s.verified,
+		MaxAuthTries:              maxAuthTries,
+		ServerVersion:             "SSH-2.0-billet",
+	}
+	c.AddHostKey(s.cfg.HostKey.signer)
+
+	return c
+}
+
+func positiveOr[T int | time.Duration](v, fallback T) T {
+	if v > 0 {
+		return v
+	}
+
+	return fallback
+}
+
+// IsLease reports whether name has a lease's shape, 32 lowercase hexadecimal digits: what
+// a user's SSH user name must be before anything is asked about it.
+func IsLease(name string) bool {
+	if len(name) != 32 {
+		return false
+	}
+
+	for _, c := range []byte(name) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+
+	return true
+}
+
+// approve answers whether key may be used for the user name a connection gave. It is
+// asked for every key a client offers, before the client proves it holds any; what it
+// returns is bound to the key by the library and handed back only for the key the client
+// then signs with.
+func (s *Server) approve(ctx context.Context, conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions,
+	error,
+) {
+	lease := conn.User()
+	if !IsLease(lease) {
+		s.refused(conn, "the SSH user name is not a lease")
+
+		return nil, errNotAdmitted
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
+	defer cancel()
+
+	admission, err := s.cfg.Authority.Admit(ctx, lease)
+	if err != nil {
+		if errors.Is(err, ErrRefused) {
+			s.refused(conn, err.Error())
+		} else {
+			s.refused(conn, "could not tell who may attach: "+err.Error())
+		}
+
+		return nil, errNotAdmitted
+	}
+
+	if !lists(admission.Keys, key.Marshal()) {
+		s.refused(conn, "the key offered is not one the job's triggering user lists on GitHub")
+
+		return nil, errNotAdmitted
+	}
+
+	return &ssh.Permissions{Extensions: map[string]string{
+		extLease: lease, extLogin: admission.Login, extUserID: strconv.FormatInt(admission.UserID, 10),
+		extKey: base64.StdEncoding.EncodeToString(key.Marshal()), extNode: admission.Node, extTier: admission.Tier,
+	}}, nil
+}
+
+// errNotAdmitted is what a client is told, whatever the reason: the reason is the log's.
+var errNotAdmitted = errors.New("not admitted")
+
+// lists reports whether any of the authorized_keys lines is the key in wire form.
+func lists(lines []string, key []byte) bool {
+	for _, line := range lines {
+		listed, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+		if err == nil && bytes.Equal(listed.Marshal(), key) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// verified runs once a client has proved it holds a key approve admitted, and keeps the
+// Permissions approve returned for that key. IT CHECKS THEY ARE THAT KEY'S: the library
+// binds them to the key that was approved, and this holds the identity to the key that
+// was proved even if that binding ever slipped, which is the class CVE-2024-45337 was.
+func (s *Server) verified(_ ssh.ConnMetadata, key ssh.PublicKey, permissions *ssh.Permissions, _ string,
+) (*ssh.Permissions, error) {
+	if permissions == nil || permissions.Extensions[extKey] != base64.StdEncoding.EncodeToString(key.Marshal()) {
+		return nil, errNotAdmitted
+	}
+
+	return permissions, nil
+}
+
+// refused keeps why a connection was refused, the last reason winning, for the one line
+// logged when its handshake ends. Keyed by the connection's remote address, which is all
+// a failed handshake leaves to find it by.
+func (s *Server) refused(conn ssh.ConnMetadata, why string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.refusals[conn.RemoteAddr().String()] = why
+}
+
+func (s *Server) takeRefusal(remote string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	why := s.refusals[remote]
+	delete(s.refusals, remote)
+
+	return why
+}
+
+// Serve accepts connections on ln until ctx ends, then closes ln and every connection
+// and returns once each has been joined.
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
+	defer stop()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+
+			if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+				continue
+			}
+
+			return fmt.Errorf("sshattach: accept: %w", err)
+		}
+
+		select {
+		case s.unauthenticated <- struct{}{}:
+		default:
+			// FULL: closed at once, so the slot goes to somebody who will finish.
+			_ = conn.Close()
+
+			continue
+		}
+
+		wg.Go(func() { s.serveConn(ctx, conn) })
+	}
+}
+
+// serveConn runs one connection: its handshake under the unauthenticated bound, then its
+// one terminal. Every goroutine it starts is joined after the connection is closed, which
+// is what ends them.
+func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer conn.Close()
+
+	closeOnStop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer closeOnStop()
+
+	remote := conn.RemoteAddr().String()
+
+	if err := conn.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout)); err != nil {
+		<-s.unauthenticated
+
+		return
+	}
+
+	sconn, channels, requests, err := ssh.NewServerConn(conn, s.sshConfig(ctx))
+	<-s.unauthenticated
+
+	why := s.takeRefusal(remote)
+
+	if err != nil {
+		if why != "" {
+			s.cfg.Log.Info("an SSH connection to the gateway was not admitted", "remote", remote, "reason", why)
+		}
+
+		return
+	}
+	defer sconn.Close()
+
+	// ONLY WHAT THE HANDSHAKE PROVED: the Permissions the library returns are those of the
+	// key the client signed with, whatever other keys it offered first.
+	ext := sconn.Permissions.Extensions
+	id := identity{lease: ext[extLease], login: ext[extLogin], userID: ext[extUserID], key: ext[extKey],
+		node: ext[extNode], tier: ext[extTier], remote: remote, session: newSessionID()}
+
+	if !IsLease(id.lease) || id.login == "" || id.key == "" || id.lease != sconn.User() {
+		s.cfg.Log.Error("an SSH connection authenticated without the identity its key was admitted with; closed",
+			"remote", remote)
+
+		return
+	}
+
+	if !s.reserve() {
+		s.cfg.Log.Info("an SSH connection to the gateway was turned away: the gateway holds as many as it may",
+			"lease", id.lease, "login", id.login, "remote", remote)
+
+		return
+	}
+	defer s.release()
+
+	// GLOBAL REQUESTS ARE REFUSED, a port forward among them.
+	wg.Go(func() { ssh.DiscardRequests(requests) })
+
+	s.serveChannels(ctx, conn, id, channels, &wg)
+}
+
+// identity is what one authenticated connection proved.
+type identity struct {
+	lease, login, userID, key, node, tier, remote, session string
+}
+
+func newSessionID() string {
+	b := make([]byte, 6)
+	_, _ = rand.Read(b)
+
+	return hex.EncodeToString(b)
+}
+
+func (s *Server) reserve() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.sessions >= s.cfg.MaxSessions {
+		return false
+	}
+
+	s.sessions++
+
+	return true
+}
+
+func (s *Server) release() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.sessions--
+}
+
+// takeLease counts a terminal into its VM, false past the bound.
+func (s *Server) takeLease(lease string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.perLease[lease] >= s.cfg.MaxPerLease {
+		return false
+	}
+
+	s.perLease[lease]++
+
+	return true
+}
+
+func (s *Server) giveLease(lease string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.perLease[lease]--
+	if s.perLease[lease] <= 0 {
+		delete(s.perLease, lease)
+	}
+}
+
+// serveChannels takes the connection's one session channel, which must come before the
+// handshake's deadline, and refuses every other.
+func (s *Server) serveChannels(ctx context.Context, conn net.Conn, id identity, channels <-chan ssh.NewChannel,
+	wg *sync.WaitGroup,
+) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case newChannel, ok := <-channels:
+			if !ok {
+				return
+			}
+
+			switch {
+			case newChannel.ChannelType() != "session":
+				reject(newChannel, ssh.Prohibited, "this gateway opens a terminal in a job's VM and nothing else")
+			case !s.takeLease(id.lease):
+				reject(newChannel, ssh.ResourceShortage, "this job's VM has as many terminals open as it may")
+			default:
+				// REFUSED FROM HERE ON, while the terminal runs: one a connection.
+				wg.Go(func() {
+					for other := range channels {
+						reject(other, ssh.ResourceShortage, "one terminal a connection")
+					}
+				})
+
+				s.serveSession(ctx, conn, id, newChannel, wg)
+				s.giveLease(id.lease)
+
+				return
+			}
+		}
+	}
+}
+
+// window is a terminal's size, rows then columns.
+type window struct{ rows, cols uint16 }
+
+// serveSession runs the connection's terminal: it waits for the client's pty and shell
+// requests, opens the guest, and bridges the two until either ends.
+func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, newChannel ssh.NewChannel,
+	wg *sync.WaitGroup,
+) {
+	channel, requests, err := newChannel.Accept()
+	if err != nil {
+		return
+	}
+	defer channel.Close()
+
+	var (
+		size  window
+		shell *ssh.Request
+	)
+
+	for shell == nil {
+		var (
+			req *ssh.Request
+			ok  bool
+		)
+
+		// THE HANDSHAKE'S DEADLINE STILL HOLDS the connection, so a client that asks for
+		// nothing is closed by it.
+		select {
+		case <-ctx.Done():
+			return
+		case req, ok = <-requests:
+			if !ok {
+				return
+			}
+		}
+
+		switch req.Type {
+		case "pty-req":
+			w, parsed := parsePty(req.Payload)
+			if parsed {
+				size = w
+			}
+
+			replyTo(req, parsed)
+		case "window-change":
+			if w, parsed := parseWindow(req.Payload); parsed {
+				size = w
+			}
+		case "shell":
+			shell = req
+		default:
+			// EXEC, A SUBSYSTEM (sftp), AN ENVIRONMENT, X11 OR AN AGENT: the gateway opens a
+			// terminal and nothing else.
+			replyTo(req, false)
+		}
+	}
+
+	openCtx, cancel := context.WithTimeout(ctx, openTimeout)
+	guest, err := s.cfg.Terminals.Open(openCtx, id.lease)
+
+	cancel()
+
+	if err != nil {
+		replyTo(shell, false)
+		s.cfg.Log.Warn("could not reach a job's VM for an SSH terminal", "lease", id.lease, "login", id.login,
+			"session", id.session, "error", err)
+		tell(channel, "billet: this job's VM could not be reached; it may have ended\r\n")
+
+		return
+	}
+
+	replyTo(shell, true)
+
+	// NO DEADLINE ONCE A TERMINAL IS OPEN: it lasts as long as the user and the VM do, and
+	// its admission is asked again on its own clock.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = guest.Close()
+
+		return
+	}
+
+	s.cfg.Sessions.Began(id.lease)
+
+	began := time.Now()
+	s.cfg.Log.Info("a GitHub user opened a terminal in a job's VM over SSH", "lease", id.lease, "node", id.node,
+		"tier", id.tier, "login", id.login, "github_user_id", id.userID, "key", keyFingerprint(id.key),
+		"remote", id.remote, "session", id.session)
+
+	exited := s.bridge(ctx, id, channel, requests, guest, size, wg)
+
+	s.cfg.Log.Info("a GitHub user's terminal in a job's VM ended", "lease", id.lease, "login", id.login,
+		"session", id.session, "duration", time.Since(began).Round(time.Second), "shell_exited", exited)
+
+	// THE SERVER'S OWN CONTEXT: Sessions tells a controller stopping from a shell that
+	// exited, and bounds its own write.
+	s.cfg.Sessions.Ended(ctx, id.lease, exited)
+}
+
+func replyTo(req *ssh.Request, ok bool) {
+	if req != nil && req.WantReply {
+		//nolint:errcheck // a reply that cannot be sent is a connection going, which its channel's end says next.
+		req.Reply(ok, nil)
+	}
+}
+
+// reject refuses a channel the client asked for.
+func reject(c ssh.NewChannel, reason ssh.RejectionReason, message string) {
+	//nolint:errcheck // a refusal that cannot be sent is a connection going, which the loop sees next.
+	c.Reject(reason, message)
+}
+
+// tell writes billet's own line to a terminal's stderr.
+func tell(channel ssh.Channel, line string) {
+	//nolint:errcheck // what billet says to a terminal that is ending is best effort; the end is the answer.
+	io.WriteString(channel.Stderr(), line)
+}
+
+func keyFingerprint(encoded string) string {
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return ""
+	}
+
+	key, err := ssh.ParsePublicKey(raw)
+	if err != nil {
+		return ""
+	}
+
+	return ssh.FingerprintSHA256(key)
+}
+
+// bridge joins a client's channel to the guest's frames until either ends, the context
+// does or the admission no longer holds, and reports whether the guest said its shell
+// exited. It closes both before it returns; the goroutines it starts end with the
+// connection, which its caller closes before joining them.
+func (s *Server) bridge(ctx context.Context, id identity, channel ssh.Channel, requests <-chan *ssh.Request,
+	guest io.ReadWriteCloser, size window, wg *sync.WaitGroup,
+) bool {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var closeOnce sync.Once
+
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = guest.Close()
+			_ = channel.Close()
+		})
+	}
+	defer closeBoth()
+
+	stop := context.AfterFunc(ctx, closeBoth)
+	defer stop()
+
+	var writing sync.Mutex
+
+	write := func(kind byte, payload []byte) error {
+		writing.Lock()
+		defer writing.Unlock()
+
+		return relay.WriteFrame(guest, kind, payload)
+	}
+
+	if size.rows > 0 && size.cols > 0 && write(relay.KindResize, relay.ResizePayload(size.rows, size.cols)) != nil {
+		return false
+	}
+
+	// THE CLIENT'S KEYS, as data frames. Its end of input says nothing of the shell.
+	wg.Go(func() {
+		buf := make([]byte, 16<<10)
+
+		for {
+			n, err := channel.Read(buf)
+			if n > 0 && write(relay.KindData, buf[:n]) != nil {
+				cancel()
+
+				return
+			}
+
+			if err != nil {
+				return
+			}
+		}
+	})
+
+	// THE CLIENT'S REQUESTS: a window that changes is a resize frame, and everything else
+	// is refused, a second shell among them. Their end is the channel's.
+	wg.Go(func() {
+		for req := range requests {
+			if req.Type == "window-change" {
+				if w, ok := parseWindow(req.Payload); ok && write(relay.KindResize, relay.ResizePayload(w.rows, w.cols)) != nil {
+					cancel()
+				}
+
+				continue
+			}
+
+			replyTo(req, false)
+		}
+
+		cancel()
+	})
+
+	// THE ADMISSION, AGAIN, on its own clock: revoked access, a removed key or an answer
+	// that cannot tell ends the terminal.
+	wg.Go(func() {
+		ticker := time.NewTicker(s.cfg.Recheck)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if why := s.stillAdmitted(ctx, id); why != "" {
+					s.cfg.Log.Info("ended an SSH terminal whose admission no longer holds", "lease", id.lease,
+						"login", id.login, "session", id.session, "reason", why)
+					tell(channel, "\r\nbillet: this terminal is no longer admitted\r\n")
+					cancel()
+
+					return
+				}
+			}
+		}
+	})
+
+	// THE GUEST'S FRAMES: data to the client unread, and an exit frame its status.
+	for {
+		frame, err := relay.ReadFrame(guest)
+		if err != nil {
+			return false
+		}
+
+		switch frame.Kind {
+		case relay.KindData:
+			if _, err := channel.Write(frame.Payload); err != nil {
+				return false
+			}
+		case relay.KindExit:
+			status, err := relay.ParseExit(frame.Payload)
+			if err != nil {
+				return false
+			}
+
+			//nolint:errcheck // a client that has gone hears no status; the shell's exit is the guest's word all the same.
+			channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(status)}))
+
+			return true
+		}
+	}
+}
+
+// stillAdmitted asks the Authority again and says why a terminal may no longer stay open,
+// empty while it may.
+func (s *Server) stillAdmitted(ctx context.Context, id identity) string {
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
+	defer cancel()
+
+	admission, err := s.cfg.Authority.Admit(ctx, id.lease)
+	if err != nil {
+		return err.Error()
+	}
+
+	if admission.Login != id.login || strconv.FormatInt(admission.UserID, 10) != id.userID {
+		return "the job's triggering user is somebody else now"
+	}
+
+	raw, err := base64.StdEncoding.DecodeString(id.key)
+	if err != nil || !lists(admission.Keys, raw) {
+		return "the key this terminal was opened with is no longer listed on the user's GitHub account"
+	}
+
+	return ""
+}
+
+// parsePty reads a pty-req's window: TERM, then columns, rows, pixels and modes.
+func parsePty(payload []byte) (window, bool) {
+	var req struct {
+		Term    string
+		Columns uint32
+		Rows    uint32
+		Width   uint32
+		Height  uint32
+		Modes   string
+	}
+	if ssh.Unmarshal(payload, &req) != nil {
+		return window{}, false
+	}
+
+	return clampWindow(req.Rows, req.Columns), true
+}
+
+// parseWindow reads a window-change's: columns, rows, and pixels.
+func parseWindow(payload []byte) (window, bool) {
+	var req struct {
+		Columns uint32
+		Rows    uint32
+		Width   uint32
+		Height  uint32
+	}
+	if ssh.Unmarshal(payload, &req) != nil {
+		return window{}, false
+	}
+
+	return clampWindow(req.Rows, req.Columns), true
+}
+
+func clampWindow(rows, cols uint32) window {
+	return window{rows: uint16(min(rows, 0xffff)), cols: uint16(min(cols, 0xffff))}
+}

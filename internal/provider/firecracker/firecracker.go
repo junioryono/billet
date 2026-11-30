@@ -1326,6 +1326,13 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 		if spec.GuestHold != "" {
 			billet["guest-attach-hold"] = spec.GuestHold
 		}
+		// AND WHERE THE TRIGGERING USER REACHES IT (#744), optional keys too: an image
+		// older than this prints the operator's way in alone.
+		if ssh := spec.GuestSSH; ssh != nil {
+			billet["guest-attach-ssh-host"] = ssh.Host
+			billet["guest-attach-ssh-port"] = strconv.Itoa(ssh.Port)
+			billet["guest-attach-ssh-host-key"] = ssh.HostKey
+		}
 	}
 	if spec.ActionsProxy != "" {
 		billet["actions-proxy"] = spec.ActionsProxy

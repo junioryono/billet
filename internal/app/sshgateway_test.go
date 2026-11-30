@@ -1,0 +1,492 @@
+package app
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
+	billetgithub "github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/server"
+	"github.com/junioryono/billet/internal/sshattach"
+	"github.com/junioryono/billet/internal/state/ledgertest"
+)
+
+// fakeRecords is a target's App client as the gateway reads it: one run's jobs, one
+// attempt's record, one permission, and the budget GitHub last stated.
+type fakeRecords struct {
+	server.Provisioner
+
+	mu         sync.Mutex
+	attempt    billetgithub.RunAttemptRecord
+	attemptErr error
+	jobs       map[string]server.RunJob
+	permission string
+	permErr    error
+	remaining  int64
+	reads      []string
+}
+
+func (f *fakeRecords) read(what string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.reads = append(f.reads, what)
+}
+
+func (f *fakeRecords) readsSoFar() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]string(nil), f.reads...)
+}
+
+func (f *fakeRecords) RunAttempt(_ context.Context, owner, repository string, runID, attempt int64,
+) (billetgithub.RunAttemptRecord, error) {
+	f.read("attempt " + owner + "/" + repository)
+
+	if f.attemptErr != nil {
+		return billetgithub.RunAttemptRecord{}, f.attemptErr
+	}
+
+	if runID != f.attempt.RunID || attempt != f.attempt.Attempt {
+		return billetgithub.RunAttemptRecord{}, errors.New("no such attempt")
+	}
+
+	return f.attempt, nil
+}
+
+func (f *fakeRecords) RepositoryPermission(_ context.Context, _, _, login string) (string, error) {
+	f.read("permission " + login)
+
+	return f.permission, f.permErr
+}
+
+func (f *fakeRecords) RunJobs(context.Context, string, string, int64) (map[string]server.RunJob, error) {
+	f.read("jobs")
+
+	return f.jobs, nil
+}
+
+func (f *fakeRecords) RESTHeadroom() (int64, int64, time.Time, bool) {
+	return f.remaining, 5000, time.Now().Add(time.Hour), true
+}
+
+// fakeKeys is an account's page of keys.
+type fakeKeys struct {
+	keys []string
+	err  error
+}
+
+func (f fakeKeys) Keys(context.Context, string) ([]string, error) { return f.keys, f.err }
+
+// gatewayCase is a lease running on an SSH tier, the GitHub records of its job, and the
+// gateway authority over them.
+type gatewayCase struct {
+	a       *alloc.Allocator
+	lease   string
+	cfg     *config.Config
+	records *fakeRecords
+	keys    *fakeKeys
+}
+
+func newGatewayCase(t *testing.T, attempt int64) *gatewayCase {
+	t.Helper()
+
+	a, leaseID := jobOn(t)
+
+	lease, err := a.Lease(t.Context(), leaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.Advance(t.Context(), leaseID, lease.Epoch, alloc.PhaseLaunching); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RecordJobIdentity(t.Context(), leaseID, alloc.HistoryJob{JobID: "j1", Owner: "acme",
+		Repository: "api", RunID: 31, RunAttempt: attempt}); err != nil {
+		t.Fatal(err)
+	}
+
+	return &gatewayCase{
+		a: a, lease: leaseID,
+		cfg: &config.Config{Targets: []config.GitHubConfig{{Name: "main", Org: "acme"}},
+			Tiers: []config.Tier{{Label: "t", Debug: &config.TierDebug{Attach: true, SSH: true}}}},
+		records: &fakeRecords{
+			attempt: billetgithub.RunAttemptRecord{RunID: 31, Attempt: 2, Event: "push", Repository: "acme/api",
+				HeadRepository: "acme/api", TriggeringActor: billetgithub.Actor{Login: "mona", ID: 9, Type: "User"}},
+			jobs:       map[string]server.RunJob{"billet-" + leaseID: {RunAttempt: 2}},
+			permission: billetgithub.PermissionWrite,
+			remaining:  4000,
+		},
+		keys: &fakeKeys{keys: []string{"ssh-ed25519 AAAAmona"}},
+	}
+}
+
+func (c *gatewayCase) authority() *gatewayAuthority {
+	return newGatewayAuthority(c.cfg, c.a, []server.Target{{Config: config.GitHubTarget{Name: "main"},
+		Provisioner: c.records}}, c.keys)
+}
+
+// THE ATTEMPT'S TRIGGERING USER IS ADMITTED WITH THEIR KEYS: the job's run from the ledger,
+// the attempt from the ledger where the queue-time sweep recorded it and from GitHub's list
+// by the runner's name where it has not.
+func TestTheTriggeringUserIsAdmittedWithTheirKeys(t *testing.T) {
+	t.Parallel()
+
+	for _, recorded := range []int64{2, 0} {
+		c := newGatewayCase(t, recorded)
+
+		got, err := c.authority().Admit(t.Context(), c.lease)
+		if err != nil {
+			t.Fatalf("attempt recorded %d: %v", recorded, err)
+		}
+
+		if got.Login != "mona" || got.UserID != 9 || len(got.Keys) != 1 || got.Node != "n1" || got.Tier != "t" {
+			t.Errorf("attempt recorded %d: admitted %+v", recorded, got)
+		}
+
+		listed := strings.Contains(strings.Join(c.records.readsSoFar(), ","), "jobs")
+		if listed != (recorded == 0) {
+			t.Errorf("attempt recorded %d: the run's jobs were read %t", recorded, listed)
+		}
+	}
+}
+
+// EVERY WAY THE CHAIN SAYS NO IS A REFUSAL, and every way it cannot tell is not one, though
+// both turn the connection away: a log that read could-not-tell as no would send an
+// operator looking at the wrong thing.
+func TestEveryStepOfTheChainRefusesOrCannotTell(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		change  func(c *gatewayCase)
+		refused bool
+		says    string
+	}{
+		"a tier that does not set debug.ssh": {func(c *gatewayCase) {
+			c.cfg.Tiers[0].Debug.SSH = false
+		}, true, "debug.ssh"},
+		"a tier this config has not": {func(c *gatewayCase) { c.cfg.Tiers[0].Label = "other" }, true, "debug.ssh"},
+		"a fork's pull request": {func(c *gatewayCase) {
+			c.records.attempt.HeadRepository = "outsider/api"
+		}, true, "a fork's"},
+		"a bot's attempt": {func(c *gatewayCase) { c.records.attempt.TriggeringActor.Type = "Bot" }, true, "Bot"},
+		"another repository's run": {func(c *gatewayCase) {
+			c.records.attempt.Repository, c.records.attempt.HeadRepository = "acme/web", "acme/web"
+		}, true, "acme/web"},
+		"read access":                    {func(c *gatewayCase) { c.records.permission = "read" }, true, "not write"},
+		"no access":                      {func(c *gatewayCase) { c.records.permission = "none" }, true, "not write"},
+		"no keys":                        {func(c *gatewayCase) { c.keys.keys = nil }, true, "no SSH keys"},
+		"no such account":                {func(c *gatewayCase) { c.keys.err = billetgithub.ErrNoSuchUser }, true, "no account"},
+		"the permission unread":          {func(c *gatewayCase) { c.records.permErr = errors.New("502") }, false, "permission"},
+		"the attempt unread":             {func(c *gatewayCase) { c.records.attemptErr = errors.New("502") }, false, "attempt"},
+		"the keys unread":                {func(c *gatewayCase) { c.keys.err = errors.New("timeout") }, false, "SSH keys"},
+		"the budget down to its reserve": {func(c *gatewayCase) { c.records.remaining = 100 }, false, "reserve"},
+	} {
+		c := newGatewayCase(t, 2)
+		tc.change(c)
+
+		_, err := c.authority().Admit(t.Context(), c.lease)
+		if err == nil {
+			t.Errorf("%s: admitted", name)
+
+			continue
+		}
+
+		if errors.Is(err, sshattach.ErrRefused) != tc.refused || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s: %v, want refused %t saying %q", name, err, tc.refused, tc.says)
+		}
+	}
+}
+
+// THE RESERVE IS SCHEDULING'S: a gateway whose installation is down to it reads nothing of
+// GitHub at all.
+func TestTheReserveReadsNothing(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 0)
+	c.records.remaining = 100
+
+	if _, err := c.authority().Admit(t.Context(), c.lease); err == nil {
+		t.Fatal("admitted on a budget down to its reserve")
+	}
+
+	if reads := c.records.readsSoFar(); len(reads) != 0 {
+		t.Errorf("read %v on a budget down to its reserve", reads)
+	}
+}
+
+// A LEASE WHOSE VM IS NOT THERE, OR WHOSE JOB HAS NOT STARTED, IS ASKED NOTHING OF GITHUB.
+func TestALeaseWithNothingToReachAsksGitHubNothing(t *testing.T) {
+	t.Parallel()
+
+	gone := newGatewayCase(t, 2)
+
+	_, err := gone.authority().Admit(t.Context(), "0123456789abcdef0123456789abcdef")
+	if !errors.Is(err, sshattach.ErrRefused) {
+		t.Errorf("a lease the ledger does not hold: %v", err)
+	}
+
+	unstarted := newGatewayCase(t, 2)
+
+	lease, err := unstarted.a.Lease(t.Context(), unstarted.lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := unstarted.a.Advance(t.Context(), unstarted.lease, lease.Epoch, alloc.PhaseTeardown); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := unstarted.authority().Admit(t.Context(), unstarted.lease); !errors.Is(err, sshattach.ErrRefused) ||
+		!strings.Contains(err.Error(), "not running") {
+		t.Errorf("a VM being torn down: %v", err)
+	}
+
+	for _, c := range []*gatewayCase{gone, unstarted} {
+		if reads := c.records.readsSoFar(); len(reads) != 0 {
+			t.Errorf("GitHub was read %v for a lease with nothing to reach", reads)
+		}
+	}
+}
+
+// AN ANSWER IS KEPT FOR A MINUTE, a refusal included, so a client retrying or a scanner
+// naming a lease costs one set of reads; one that could not tell is kept for seconds.
+func TestAnAnswerIsKeptForItsTime(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 2)
+	now := time.Now()
+	g := c.authority()
+	g.now = func() time.Time { return now }
+
+	for range 3 {
+		if _, err := g.Admit(t.Context(), c.lease); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if reads := len(c.records.readsSoFar()); reads != 2 {
+		t.Fatalf("three admissions within a minute made %d reads, want the one attempt and permission", reads)
+	}
+
+	now = now.Add(admissionFor + time.Second)
+
+	if _, err := g.Admit(t.Context(), c.lease); err != nil {
+		t.Fatal(err)
+	}
+
+	if reads := len(c.records.readsSoFar()); reads != 4 {
+		t.Errorf("an admission past its minute made %d reads in all, want 4", reads)
+	}
+
+	c.records.permErr = errors.New("502")
+	now = now.Add(admissionFor + time.Second)
+
+	if _, err := g.Admit(t.Context(), c.lease); err == nil || errors.Is(err, sshattach.ErrRefused) {
+		t.Fatalf("an unread permission answered %v, want could-not-tell", err)
+	}
+
+	c.records.permErr = nil
+	now = now.Add(couldNotTellFor + time.Second)
+
+	if _, err := g.Admit(t.Context(), c.lease); err != nil {
+		t.Errorf("a could-not-tell outlived its seconds: %v", err)
+	}
+}
+
+// AN ADMITTED LEASE'S TERMINAL IS ASKED OF ITS NODE, read again when it is opened: a VM that
+// went meanwhile is refused before any node is asked.
+func TestATerminalIsAskedOfTheLeasesNode(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 2)
+	terminals := gatewayTerminals{cfg: c.cfg, jobs: c.a,
+		plane: nodeplane.New(slog.New(slog.DiscardHandler), "deployment", time.Minute)}
+
+	if _, err := terminals.Open(t.Context(), c.lease); err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Errorf("the node was not asked: %v", err)
+	}
+
+	c.cfg.Tiers[0].Debug.SSH = false
+
+	if _, err := terminals.Open(t.Context(), c.lease); !errors.Is(err, sshattach.ErrRefused) {
+		t.Errorf("a tier that stopped letting users in: %v", err)
+	}
+}
+
+// THE HOST KEY IS MADE ONCE AND KEPT: a second start reads the one the first made, and a
+// key others can read is refused rather than served.
+func TestTheGatewaysHostKeyIsMadeOnceAndKept(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfg := &config.Config{Server: &config.ServerConfig{IdentityDir: dir,
+		SSHGateway: &config.SSHGatewayConfig{Listen: "127.0.0.1:0", Address: "ci.example.com:2222"}}}
+
+	var accessed int
+
+	access := func(context.Context, string) (func() error, error) {
+		accessed++
+
+		return func() error { return nil }, nil
+	}
+
+	first, err := loadSSHHostKey(t.Context(), cfg, access)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := loadSSHHostKey(t.Context(), cfg, access)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if first.Fingerprint() == "" || first.Fingerprint() != second.Fingerprint() {
+		t.Errorf("the second start read %s, the first made %s", second.Fingerprint(), first.Fingerprint())
+	}
+
+	if accessed != 1 {
+		t.Errorf("the identity directory's exclusion was taken %d times, want once, for the making", accessed)
+	}
+
+	path := filepath.Join(dir, sshHostKeyName)
+
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the key is %v (%v), want 0600", info, err)
+	}
+
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := loadSSHHostKey(t.Context(), cfg, access); err == nil || !strings.Contains(err.Error(), "readable by others") {
+		t.Errorf("a key others can read: %v", err)
+	}
+
+	cfg.Server.SSHGateway.HostKey = filepath.Join(dir, "absent")
+
+	if _, err := loadSSHHostKey(t.Context(), cfg, access); err == nil {
+		t.Error("a named key that is not there was made rather than refused")
+	}
+}
+
+// THE CONTROLLER SERVES THE GATEWAY IT IS CONFIGURED WITH, assembled the way the CLI
+// assembles it: the host key is made under identity_dir, the gateway answers an SSH
+// client with it, refuses a lease it does not know, and the plane carries where it is to
+// every launch's log.
+func TestTheControllerServesTheSSHGateway(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dir := ledgertest.Dir(t)
+
+	cfg := &config.Config{
+		Server: &config.ServerConfig{Listen: "127.0.0.1:0", IdentityDir: dir, MaxVCPU: 8, MaxMemory: 16 * config.GiB,
+			SSHGateway: &config.SSHGatewayConfig{Listen: "127.0.0.1:0", Address: "ci.example.com:2222"}},
+		Tiers: []config.Tier{{Label: "t", Provider: config.ProviderFirecracker, GuestOS: config.GuestLinux, VCPU: 2,
+			Memory: 8 * config.GiB, Trust: config.WorkloadTrusted, RunnerGroup: "trusted",
+			Workflows: []string{"acme/api/.github/workflows/ci.yml@refs/heads/main"},
+			Debug:     &config.TierDebug{Attach: true, SSH: true}}},
+	}
+
+	host := Host{ServerAccess: noIdentityAccess, AuthorityLock: noIdentityAccess,
+		Ready: func() error { return nil }, Status: func(string) error { return nil }, Out: io.Discard}
+
+	cp, err := OpenControlPlane(ctx, cfg, host, nil, ControlPlaneOptions{})
+	if err != nil {
+		t.Fatalf("OpenControlPlane: %v", err)
+	}
+
+	t.Cleanup(func() { _ = cp.Close() })
+
+	ctl, err := cp.BecomeController(ctx, func() {})
+	if err != nil {
+		t.Fatalf("BecomeController: %v", err)
+	}
+
+	defer ctl.Close()
+
+	adopted, err := ctl.AdoptAuthority(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fleet, err := ctl.ForgetFleet(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wire, err := ctl.ServeWire(ctx, fleet, adopted)
+	if err != nil {
+		t.Fatalf("ServeWire: %v", err)
+	}
+
+	defer wire.Stop()
+
+	raw, err := os.ReadFile(filepath.Join(dir, sshHostKeyName))
+	if err != nil {
+		t.Fatalf("the host key was not made under identity_dir: %v", err)
+	}
+
+	made, err := sshattach.ParseHostKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	carried, ok := wire.Plane().SSHGateway()
+	if !ok || carried.Host != "ci.example.com" || carried.Port != 2222 || carried.HostKey != made.Fingerprint() {
+		t.Errorf("the plane carries %+v (%v), want the gateway with the key it made", carried, ok)
+	}
+
+	_, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	signer, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var shown string
+
+	client, err := ssh.Dial("tcp", wire.SSHGatewayAddr, &ssh.ClientConfig{
+		User: "0123456789abcdef0123456789abcdef", Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			shown = ssh.FingerprintSHA256(key)
+
+			return nil
+		},
+		Timeout: 10 * time.Second,
+	})
+	if err == nil {
+		client.Close()
+		t.Fatal("a lease the ledger does not hold was admitted")
+	}
+
+	if !strings.Contains(err.Error(), "unable to authenticate") {
+		t.Errorf("the gateway did not answer as an SSH server refusing the key: %v", err)
+	}
+
+	if shown != made.Fingerprint() {
+		t.Errorf("the gateway showed host key %q, the one made is %q", shown, made.Fingerprint())
+	}
+}

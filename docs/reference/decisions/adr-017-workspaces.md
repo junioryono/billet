@@ -163,6 +163,8 @@ Only the start of sign-in is anonymous. Every other public request carries the a
 - the MCP endpoint;
 - attach, which requires control-plane authentication, workspace authorisation and an allowlisted control-plane `Origin`, and which a preview session can never authorise.
 
+One more public endpoint of the control plane stands beside these, permitted by [ADR-035](adr-035-ssh-attach.md) rather than by this record: the SSH gateway (`server.ssh_gateway`), off unless configured, through which the user who triggered a job on a tier with `debug.ssh` reaches that job's VM with a key their GitHub account lists. It authenticates every connection by that key and GitHub's record of the run attempt, serves a terminal and nothing else, and reaches the guest through the same stream a node dials back, so nodes stay outbound-only.
+
 Everything else stays where it is. A team that wants all five private puts the control plane behind its own network. An MCP client that connects from its own cloud cannot then reach the MCP endpoint, which the team accepts or exposes alone.
 
 **Workspaces are trusted-only and Firecracker-only.** The code in a workspace is written live by an agent and pulls dependencies from the internet, and a person attaches to it, so it needs the jailer's boundary and a trusted classification. A workspace is refused on a backend or tier that cannot give both. Attach is never offered on an untrusted tier, which is also #28's rule for SSH into a job.
