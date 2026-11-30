@@ -140,7 +140,7 @@ func (f *fakeTools) Inspect(_ context.Context, id string) (imageConfig, error) {
 	f.calls = append(f.calls, "inspect "+id)
 
 	if f.missing[id] {
-		return imageConfig{}, errors.New("docker image inspect: exit status 1: Error: No such image: " + id)
+		return imageConfig{}, fmt.Errorf("docker image inspect %s: %w", id, errNoSuchImage)
 	}
 
 	cfg := imageConfig{Labels: map[string]string{}}

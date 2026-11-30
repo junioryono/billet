@@ -130,20 +130,34 @@ func TestTheImportPipeJudgesBothEnds(t *testing.T) {
 	}
 }
 
-// A REMOVAL'S "No such image" IS ABSENCE, and any other refusal is not: an image a
-// container uses is kept.
+// A REMOVAL'S "No such image: <ref>" IS ABSENCE, and nothing else is: an image a
+// container uses is kept, and a daemon that could not be reached says nothing about the
+// image, whatever its socket's path says.
 func TestAnImageRemovalReadsAbsenceAndNothingElse(t *testing.T) {
-	stub, _ := stubDockerCLI(t)
-	h := hostContainerTools{docker: stub}
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "docker")
 
-	t.Setenv("RM_ANSWER", "gone")
+	for name, tc := range map[string]struct {
+		stderr string
+		gone   bool
+	}{
+		"docker's absence":          {stderr: "Error response from daemon: No such image: x", gone: true},
+		"another image's absence":   {stderr: "Error response from daemon: No such image: y"},
+		"an image a container uses": {stderr: "Error response from daemon: conflict: unable to remove repository reference \"x\" (must force) - container 0123 is using its referenced image"},
+		"an unreachable daemon": {stderr: "Cannot connect to the Docker daemon at unix:///run/No such image: x/docker.sock. " +
+			"Is the docker daemon running?"},
+	} {
+		writeStub(t, stub, "#!/bin/sh\ncat >&2 <<'EOF'\n"+tc.stderr+"\nEOF\nexit 1\n")
 
-	if gone, err := h.RemoveImage(t.Context(), "x"); !gone || err != nil {
-		t.Fatalf("an image docker does not have answered %v, %v", gone, err)
-	}
+		gone, err := (hostContainerTools{docker: stub}).RemoveImage(t.Context(), "x")
+		if gone != tc.gone || (err == nil) != tc.gone {
+			t.Errorf("%s: answered gone %v, %v", name, gone, err)
+		}
 
-	if imageGone(errors.New("conflict: unable to remove repository reference (must force) - container 0123 is using its referenced image")) {
-		t.Fatal("an image a container uses read as gone")
+		_, err = (hostContainerTools{docker: stub}).Inspect(t.Context(), "x")
+		if errors.Is(err, errNoSuchImage) != tc.gone {
+			t.Errorf("%s: inspect answered %v", name, err)
+		}
 	}
 }
 

@@ -787,3 +787,45 @@ func TestAReapOfOneNameLeavesAnothersWithdrawnImages(t *testing.T) {
 		t.Fatalf("a reap of ubuntu-2404-x64 removed %v", d.tools.removed)
 	}
 }
+
+// A COMPLETION'S BASE THAT COULD NOT BE REMOVED IS SWEPT LATER, though it shares its
+// generation with the completed image the record names: a base is never recorded, so
+// its generation is no evidence of a restore. An unlabelled image of that generation is.
+func TestABaseLeftByACompletionIsSweptLater(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261122060004", time.Now(), nil)
+
+	base := "sha256:" + strings.Repeat("b", 64)
+	twin := "sha256:" + strings.Repeat("c", 64)
+	d.tools.labelledImages = []string{base, twin}
+	d.tools.imageLabels = orphanLabels(base, "g20261122060004")
+	d.tools.imageLabels[base][labelImageBase] = "true"
+	maps.Copy(d.tools.imageLabels, orphanLabels(twin, "g20261122060004"))
+
+	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(d.tools.removed, []string{base}) {
+		t.Fatalf("the reap removed %v, want the base alone", d.tools.removed)
+	}
+}
+
+// AND THE PULL MARKS ITS BASE so: the import a completion starts from carries the base
+// label, and the completed image does not.
+func TestACompletionsBaseIsLabelledAsOne(t *testing.T) {
+	d := newDockerPull(t, "google-chrome", leavingOut)
+	d.tools.report = "installed=google-chrome 155.0.8059.84\n"
+
+	if err := d.pull(t); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Contains(d.tools.changes[fakeBaseID], `LABEL `+labelImageBase+`="true"`) {
+		t.Fatalf("the base was imported without its label: %v", d.tools.changes[fakeBaseID])
+	}
+
+	if slices.ContainsFunc(d.tools.changes[fakeFinalID], func(c string) bool { return strings.Contains(c, labelImageBase) }) {
+		t.Fatalf("the completed image carries the base's label: %v", d.tools.changes[fakeFinalID])
+	}
+}

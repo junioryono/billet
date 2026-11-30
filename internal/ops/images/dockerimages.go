@@ -414,7 +414,7 @@ func imagePresent(ctx context.Context, tools containerTools, id string) (bool, e
 	switch {
 	case err == nil:
 		return true, nil
-	case imageGone(err):
+	case errors.Is(err, errNoSuchImage):
 		return false, nil
 	default:
 		return false, err

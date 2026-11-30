@@ -13,8 +13,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/junioryono/billet/internal/provider/docker"
 )
 
 // hostContainerTools is containerTools on this host: mount(8), tar and the docker CLI.
@@ -279,9 +277,14 @@ func (h hostContainerTools) pipeIntoImport(ctx context.Context, producer *exec.C
 }
 
 func (h hostContainerTools) Inspect(ctx context.Context, id string) (imageConfig, error) {
-	out, err := h.run(h.command(ctx, h.docker, "image", "inspect", "--format", "{{json .Config}}", id),
-		1<<20, true)
+	cmd := h.command(ctx, h.docker, "image", "inspect", "--format", "{{json .Config}}", id)
+
+	out, stderr, err := h.runSaying(cmd, 1<<20)
 	if err != nil {
+		if says(stderr, "No such image: "+id) {
+			return imageConfig{}, fmt.Errorf("docker image inspect %s: %w", id, errNoSuchImage)
+		}
+
 		return imageConfig{}, err
 	}
 
@@ -303,8 +306,8 @@ func (h hostContainerTools) CopyOut(ctx context.Context, container, path string,
 }
 
 func (h hostContainerTools) RemoveContainer(ctx context.Context, name string) (bool, error) {
-	_, err := h.run(h.command(ctx, h.docker, "rm", "--force", "--volumes", name), 0, true)
-	if err == nil || docker.ContainerGone(err) {
+	_, stderr, err := h.runSaying(h.command(ctx, h.docker, "rm", "--force", "--volumes", name), 0)
+	if err == nil || says(stderr, "No such container: "+name) {
 		return true, nil
 	}
 
@@ -314,21 +317,64 @@ func (h hostContainerTools) RemoveContainer(ctx context.Context, name string) (b
 func (h hostContainerTools) RemoveImage(ctx context.Context, ref string) (bool, error) {
 	// NEVER --force: docker refuses an image a container still uses, which is the
 	// answer a reap wants.
-	_, err := h.run(h.command(ctx, h.docker, "image", "rm", ref), 0, true)
-	if err == nil || imageGone(err) {
+	_, stderr, err := h.runSaying(h.command(ctx, h.docker, "image", "rm", ref), 0)
+	if err == nil || says(stderr, "No such image: "+ref) {
 		return true, nil
 	}
 
 	return false, err
 }
 
-// imageGone reports whether a removal failed because there was no such image, in
-// docker's and podman's phrasings; anything else is not proof of absence.
-func imageGone(err error) bool {
-	msg := strings.ToLower(err.Error())
+// errNoSuchImage is docker's own word that an image is not there: the one answer read as
+// absence. Anything else, a daemon that cannot be reached among them, could not tell.
+var errNoSuchImage = errors.New("no such image")
 
-	for _, phrase := range []string{"no such image", "image not known"} {
-		if strings.Contains(msg, phrase) {
+// runSaying is run with the command's own diagnostics handed back, for the answers
+// read by their words.
+func (h hostContainerTools) runSaying(cmd *exec.Cmd, limit int64) ([]byte, *boundedBuffer, error) {
+	var stderr boundedBuffer
+
+	stderr.limit = maxToolStderr
+	stderr.truncate = true
+
+	var stdout boundedBuffer
+
+	stdout.limit = limit
+
+	if limit == 0 {
+		cmd.Stdout = io.Discard
+	} else {
+		cmd.Stdout = &stdout
+	}
+
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if stdout.over {
+		return nil, &stderr, fmt.Errorf("%s: %w", cmd.Args[0], errOutputTooLarge)
+	}
+
+	if err != nil {
+		return stdout.Bytes(), &stderr, fmt.Errorf("%s %s: %w: %s", cmd.Args[0], firstArg(cmd.Args), err,
+			strings.TrimSpace(stderr.String()))
+	}
+
+	return stdout.Bytes(), &stderr, nil
+}
+
+// says reports whether a diagnostic, read whole, has a line ending in what docker says
+// of the very reference it was asked about, `No such image: <ref>` and the like, in any
+// case. Never a search of the whole message, which also names paths and sockets a
+// daemon could not be reached on, and never a diagnostic that was cut off.
+func says(stderr *boundedBuffer, what string) bool {
+	if stderr == nil || stderr.cut {
+		return false
+	}
+
+	want := strings.ToLower(what)
+
+	for _, line := range strings.Split(strings.TrimSpace(stderr.String()), "\n") {
+		if strings.HasSuffix(strings.ToLower(strings.TrimSpace(line)), want) {
 			return true
 		}
 	}

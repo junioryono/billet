@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -129,8 +130,11 @@ const (
 	labelImageDeployment = "sh.billet.image.deployment"
 	labelImageName       = "sh.billet.image.name"
 	labelImageGeneration = "sh.billet.image.generation"
-	labelCompletion      = "sh.billet.completion"
-	labelProbe           = "sh.billet.probe"
+	// labelImageBase marks the image a completion starts from, which shares its
+	// generation with the completed image and is never recorded itself.
+	labelImageBase  = "sh.billet.image.base"
+	labelCompletion = "sh.billet.completion"
+	labelProbe      = "sh.billet.probe"
 )
 
 // dockerPullOptions are the flags a pull on a Docker node reads.
@@ -404,8 +408,12 @@ func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTool
 			continue
 		}
 
-		if newest, found := rec.NewestGeneration(name); rec.Deployment != deployment || !found ||
-			generation >= newest {
+		// A COMPLETION'S BASE OF THE NEWEST GENERATION IS SUPERSEDED TOO: the completed
+		// image of its generation is what was recorded, and a base is never recorded.
+		newest, found := rec.NewestGeneration(name)
+		superseded := found && (generation < newest || generation == newest && got.Labels[labelImageBase] == "true")
+
+		if rec.Deployment != deployment || !superseded {
 			fmt.Fprintf(env.Stdout, "kept %s (%s@%s), made by a pull this node's record does not name and no "+
 				"older than anything it records of %s (a restored state directory?); it goes once a newer one "+
 				"is recorded\n", shortID(id), name, generation, name)
@@ -509,16 +517,18 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 		}
 	}()
 
-	importTag := tag
+	importTag, importLabels := tag, labels
 	if len(plan.Install) > 0 {
 		importTag = tag + "-base"
+		importLabels = maps.Clone(labels)
+		importLabels[labelImageBase] = "true"
 	}
 
 	// OWED BEFORE THE IMPORT IS ASKED: docker may make the image and the CLI fail to
 	// say so.
 	made = append(made, importTag)
 
-	imageEnv, id, mounted, err := importRootfs(ctx, env, tools, raw, dir, labels, importTag)
+	imageEnv, id, mounted, err := importRootfs(ctx, env, tools, raw, dir, importLabels, importTag)
 	if mounted {
 		// A MOUNT THAT WOULD NOT COME DOWN KEEPS ITS STAGING: removing the tree under it
 		// would walk into the image.

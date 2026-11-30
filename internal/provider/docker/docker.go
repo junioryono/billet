@@ -555,18 +555,6 @@ func (p *Provider) run(ctx context.Context, args ...string) (string, error) {
 	return stdout.String(), nil
 }
 
-// isAlreadyGone reports whether a removal failed because there was nothing to
-// remove.
-//
-// Message matching, because neither docker nor podman distinguishes this by exit
-// code. Kept to the exact phrasings each is known to use rather than something
-// permissive: matching loosely would swallow real failures, and a teardown
-// failure that reads as success leaves a container running that nothing is
-// tracking.
-func isAlreadyGone(err error) bool {
-	return ContainerGone(err)
-}
-
 // imageMissing reports whether a run failed because the image it named is not on the
 // host, in docker's and podman's phrasings; anything else is not that.
 func imageMissing(err error) bool {
@@ -581,14 +569,15 @@ func imageMissing(err error) bool {
 	return false
 }
 
-// ContainerGone reports whether a container CLI's failed removal said there was no
-// such container: the one reading of a container's absence billet has, which
-// `billet images pull` shares for the containers it runs.
-func ContainerGone(err error) bool {
-	if err == nil {
-		return false
-	}
-
+// isAlreadyGone reports whether a removal failed because there was nothing to
+// remove.
+//
+// Message matching, because neither docker nor podman distinguishes this by exit
+// code. Kept to the exact phrasings each is known to use rather than something
+// permissive: matching loosely would swallow real failures, and a teardown
+// failure that reads as success leaves a container running that nothing is
+// tracking.
+func isAlreadyGone(err error) bool {
 	msg := strings.ToLower(err.Error())
 
 	for _, phrase := range []string{
