@@ -999,36 +999,27 @@ func TestADockerPullResolvesARelativeStagingDirectory(t *testing.T) {
 	}
 }
 
-// A MOUNT TAKEN ELSEWHERE IS JUDGED BY WHERE: one taken before this boot, or in a mount
-// namespace no process holds any more, went with it and its record is cleared without
-// asking docker's host to unmount anything; one in a namespace still held, out of this
-// process's reach, keeps its record and stops the pull, saying where to run the reap.
+// A MOUNT TAKEN ELSEWHERE IS JUDGED BY WHERE: one taken before this boot went with it,
+// and its record is cleared without asking anything to unmount; one taken in this boot
+// in another mount namespace, out of this process's reach, keeps its record and stops
+// the pull, saying what the operator can do, since nothing seen from here proves it
+// gone.
 func TestAMountTakenElsewhereIsJudgedByWhere(t *testing.T) {
 	left := filepath.Join(t.TempDir(), "pull-123", "rootfs")
 
 	for name, tc := range map[string]struct {
 		mount   containerimage.Mount
-		held    bool
 		cleared bool
-		says    string
 	}{
 		"another boot": {
 			mount:   containerimage.Mount{Point: left, Boot: "11111111-2222-3333-4444-555555555555", Namespace: hereNamespace},
-			held:    true,
 			cleared: true,
 		},
-		"a namespace nobody holds": {
-			mount:   containerimage.Mount{Point: left, Boot: hereBoot, Namespace: "mnt:[4026532999]"},
-			cleared: true,
-		},
-		"a namespace still held": {
+		"another namespace": {
 			mount: containerimage.Mount{Point: left, Boot: hereBoot, Namespace: "mnt:[4026532999]"},
-			held:  true,
-			says:  "run `sudo billet images reap` from a shell on the host",
 		},
 	} {
 		d := newDockerPull(t, "")
-		useMountOrigin(t, hereBoot, hereNamespace, tc.held)
 
 		if err := containerimage.RecordMount(d.node, tc.mount); err != nil {
 			t.Fatal(err)
@@ -1045,7 +1036,8 @@ func TestAMountTakenElsewhereIsJudgedByWhere(t *testing.T) {
 			if err != nil || found {
 				t.Errorf("%s: the pull answered %v with the record still there %v", name, err, found)
 			}
-		} else if err == nil || !strings.Contains(err.Error(), tc.says) || !found {
+		} else if err == nil || !found || !strings.Contains(err.Error(), "cannot be told from here") ||
+			!strings.Contains(err.Error(), "run `sudo billet images reap` from a shell on the host") {
 			t.Errorf("%s: the pull answered %v, the record kept %v", name, err, found)
 		}
 

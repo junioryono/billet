@@ -5,10 +5,8 @@ package images
 import (
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -96,35 +94,4 @@ var mountOrigin = func() (string, string, error) {
 	}
 
 	return strings.TrimSpace(string(boot)), namespace, nil
-}
-
-// namespaceHeld says whether any process is in the mount namespace ns. A process that
-// ended while it was read is not in it; any other failure to read one could not tell.
-// A seam, so a test answers it.
-var namespaceHeld = func(ns string) (bool, error) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return false, fmt.Errorf("cannot list processes: %w", err)
-	}
-
-	for _, entry := range entries {
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
-			continue
-		}
-
-		got, err := os.Readlink("/proc/" + entry.Name() + "/ns/mnt")
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ESRCH) {
-			continue
-		}
-
-		if err != nil {
-			return false, fmt.Errorf("cannot read process %s's mount namespace: %w", entry.Name(), err)
-		}
-
-		if got == ns {
-			return true, nil
-		}
-	}
-
-	return false, nil
 }

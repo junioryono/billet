@@ -750,10 +750,9 @@ func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun boo
 		return nil
 	}
 
-	gone, err := mountGoneElsewhere(left)
+	gone, err := mountGoneElsewhere(left, record)
 	if err != nil {
-		return fmt.Errorf("%s, which a pull that did not finish left, may still be mounted: %w; remove %s "+
-			"once it is not", mnt, err, record)
+		return fmt.Errorf("%s, which a pull that did not finish left, may still be mounted: %w", mnt, err)
 	}
 
 	if gone != "" {
@@ -783,13 +782,15 @@ func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun boo
 }
 
 // mountGoneElsewhere says whether a recorded mount was taken somewhere this process
-// cannot reach and is proved gone with it, naming how; "" with no error says it was
-// taken here, where ReclaimMount judges it. A MOUNT LIVES IN ITS NAMESPACE until the
-// host next boots: one taken before this boot is gone, and so is one whose namespace
-// no process holds any more (a refresh unit's PrivateTmp, ended with the unit). One
-// whose namespace a process still holds, the host's for a pull run from a shell, is
-// out of reach, and an error says where to run the reap.
-func mountGoneElsewhere(left containerimage.Mount) (string, error) {
+// cannot reach and is proved gone, naming how; "" with no error says it was taken
+// here, where ReclaimMount judges it. A REBOOT IS THE ONE PROOF: a mount lives in the
+// namespace that took it, and in any copy another namespace made of it, until the
+// host next boots. No process in its namespace proves nothing, since a descriptor or a
+// bind mount holds a namespace too, a pid namespace hides processes, and a copy
+// outlives it. So one taken in this boot in another namespace (a hand-run pull's on the
+// host, seen from the refresh unit's PrivateTmp, or a killed refresh's, seen from the
+// host) keeps its record, and an error says what the operator can do.
+func mountGoneElsewhere(left containerimage.Mount, record string) (string, error) {
 	boot, namespace, err := mountOrigin()
 	if err != nil {
 		return "", fmt.Errorf("cannot tell where this process is: %w", err)
@@ -803,17 +804,10 @@ func mountGoneElsewhere(left containerimage.Mount) (string, error) {
 		return "", nil
 	}
 
-	held, err := namespaceHeld(left.Namespace)
-	if err != nil {
-		return "", fmt.Errorf("cannot tell whether its mount namespace %s is still held: %w", left.Namespace, err)
-	}
-
-	if !held {
-		return "its mount namespace, which no process holds any more", nil
-	}
-
-	return "", fmt.Errorf("it was taken in mount namespace %s, which this process is not in; run `sudo billet "+
-		"images reap` from a shell on the host, where a pull run by hand takes its mount", left.Namespace)
+	return "", fmt.Errorf("it was taken in mount namespace %s, which this process is not in, so whether it is "+
+		"still mounted cannot be told from here: if a pull run by hand took it, run `sudo billet images reap` "+
+		"from a shell on the host; otherwise remove %s once no /proc/<pid>/mountinfo names it, or reboot",
+		left.Namespace, record)
 }
 
 // mountAndImport is importRootfs between its mount point and its unmount.

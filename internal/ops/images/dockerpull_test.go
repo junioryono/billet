@@ -359,7 +359,7 @@ images:
 	}
 
 	usePullSeams(t, fixture.publisher, durablefile.Installer{}, currentRunner)
-	useMountOrigin(t, hereBoot, hereNamespace, false)
+	useMountOrigin(t, hereBoot, hereNamespace)
 
 	tools := &fakeTools{
 		t: t, imageEnv: fakeImageEnv, completedEnv: fakeImageEnv + "CHROME_BIN=/usr/bin/google-chrome\n",
@@ -810,17 +810,15 @@ const (
 	hereNamespace = "mnt:[4026531841]"
 )
 
-// useMountOrigin makes this process's boot and mount namespace boot and ns, and
-// answers held for whether any other namespace is still held.
-func useMountOrigin(t *testing.T, boot, ns string, held bool) {
+// useMountOrigin makes this process's boot and mount namespace boot and ns.
+func useMountOrigin(t *testing.T, boot, ns string) {
 	t.Helper()
 
-	origin, holds := mountOrigin, namespaceHeld
+	origin := mountOrigin
 
-	t.Cleanup(func() { mountOrigin, namespaceHeld = origin, holds })
+	t.Cleanup(func() { mountOrigin = origin })
 
 	mountOrigin = func() (string, string, error) { return boot, ns, nil }
-	namespaceHeld = func(string) (bool, error) { return held, nil }
 }
 
 // leftHere is a mount at point, taken where the test's pull takes its own.

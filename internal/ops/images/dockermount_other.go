@@ -13,8 +13,3 @@ func reclaimRecordedMount(string) error {
 var mountOrigin = func() (string, string, error) {
 	return "", "", errors.New("only Linux mounts billet's guest image")
 }
-
-// namespaceHeld is Linux's alone.
-var namespaceHeld = func(string) (bool, error) {
-	return false, errors.New("only Linux mounts billet's guest image")
-}
