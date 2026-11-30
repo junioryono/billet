@@ -169,14 +169,16 @@ const shareLockStaleAfter = 2*(ShareTimeout+PurgeTimeout) + 10*time.Minute
 // until ctx ends. A holder that died is found stale and its lock broken by the lock's
 // own rules (takeLock, shareLockStaleAfter and the heartbeat).
 func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
-	return c.takeGoldenLock(ctx, c.cfg.CachePool+"/"+goldenShareLockName, shareLockStaleAfter)
+	return c.takeGoldenLock(ctx, c.cfg.CachePool+"/"+goldenShareLockName, shareLockStaleAfter, shareLockRetry,
+		shareLockRetryMax)
 }
 
 // takeGoldenLock takes the advisory lock on image, a pool/name spec, waiting for a
-// holder until ctx ends and breaking one silent past staleAfter (takeLock).
-func (c *Client) takeGoldenLock(ctx context.Context, image string, staleAfter time.Duration) (*PublishLock, error) {
-	retry := shareLockRetry
-
+// holder until ctx ends and breaking one silent past staleAfter (takeLock); it asks
+// again after retry, doubling to retryMax.
+func (c *Client) takeGoldenLock(
+	ctx context.Context, image string, staleAfter, retry, retryMax time.Duration,
+) (*PublishLock, error) {
 	for {
 		cookie, err := publishCookie(c.now())
 		if err != nil {
@@ -193,7 +195,7 @@ func (c *Client) takeGoldenLock(ctx context.Context, image string, staleAfter ti
 		}
 
 		wait := time.NewTimer(retry)
-		retry = min(2*retry, shareLockRetryMax)
+		retry = min(2*retry, retryMax)
 
 		select {
 		case <-ctx.Done():

@@ -99,7 +99,8 @@ func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release 
 	// THE WAIT IS BOUNDED, since the caller's guest is paused through it: a reap's
 	// removals take seconds, and one stuck past generationLockWait is not waited out.
 	lockCtx, cancelLock := context.WithTimeout(ctx, generationLockWait)
-	lock, err := c.takeGoldenLock(lockCtx, c.generationLock(), generationLockStaleAfter)
+	lock, err := c.takeGoldenLock(lockCtx, c.generationLock(), generationLockStaleAfter, generationLockRetry,
+		generationLockRetry)
 
 	cancelLock()
 
@@ -1123,6 +1124,15 @@ const generationLockStaleAfter = 10 * time.Minute
 // generationLockWait bounds how long a publication, whose guest is paused, waits for
 // the generation lock.
 const generationLockWait = 2 * time.Minute
+
+// generationLockRetry is how often a publication asks for the generation lock again,
+// never doubling, and generationLockYield how long a reap leaves it free between two
+// generations: several of a publication's asks fall in each gap, so a reap of many
+// generations never keeps a paused capture waiting past one removal.
+const (
+	generationLockRetry = 250 * time.Millisecond
+	generationLockYield = time.Second
+)
 
 // GoldenSourceLive answers nil only when the builder's root disk name is still a
 // clone of a live generation: what PublishRoot proves again under the generation

@@ -27,7 +27,9 @@ type importFake struct {
 	childrenFor func(spec string) string
 	// poolImages is what the image pool's listing answers, as json; none when empty.
 	poolImages string
-	otherLocks map[string]string
+	// failOtherLockLs fails every listing of a lock other than the publish lock's.
+	failOtherLockLs bool
+	otherLocks      map[string]string
 
 	// deadlines is parallel to calls: deadlines[i] is the bound the context of
 	// calls[i] carried, zero when it carried none. APPENDED IN THE ONE PLACE
@@ -375,6 +377,10 @@ func (f *importFake) lock(args []string) ([]byte, error) {
 
 			return []byte(""), nil
 		case "ls":
+			if f.failOtherLockLs {
+				return nil, errors.New("rbd: (110) Connection timed out")
+			}
+
 			if f.otherLocks[image] == "" {
 				return []byte("[]"), nil
 			}

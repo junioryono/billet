@@ -655,3 +655,79 @@ func TestAListedImageThatCannotOpenHasUnknownGenerations(t *testing.T) {
 		t.Errorf("Generations of an image the pool does not list = %v, %v, want none", all, err)
 	}
 }
+
+// A FAILED RELEASE OF THE GENERATION LOCK AFTER A REMOVAL FAILS NOTHING: the
+// generation's metadata still goes, which no later reap could find again.
+func TestAFailedGenerationLockReleaseStillRemovesTheMetadata(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{gen.Name}, failOtherLockLs: true}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil || len(removed) != 1 {
+		t.Fatalf("reap whose generation lock release failed = %v, %v, want the generation removed", removed, err)
+	}
+
+	if !f.ranWith("image-meta", "remove", "ubuntu-2404-x64", KernelKey+"."+gen.Name) {
+		t.Error("the generation's kernel pairing was left behind")
+	}
+}
+
+// A PUBLICATION ASKS FOR THE GENERATION LOCK SEVERAL TIMES IN EACH GAP A REAP LEAVES
+// between generations, so a reap of many never keeps a paused capture waiting past one
+// removal; and the reap leaves that gap between every two generations it removes.
+func TestAReapLeavesAPublicationRoomBetweenGenerations(t *testing.T) {
+	if generationLockYield < 3*generationLockRetry {
+		t.Fatalf("a reap leaves %s between generations and a publication asks every %s, want several asks per gap",
+			generationLockYield, generationLockRetry)
+	}
+
+	all := gens("g20260815000000", "g20260816000000", "g20260817000000")
+	plan := PlanReap(all, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{all[0].Name, all[1].Name, all[2].Name}}
+	c := importClient(t, f)
+
+	lock := "billet-images/" + GenerationLockName
+	yields := 0
+	c.yield = func(context.Context) error {
+		if f.otherLocks[lock] != "" {
+			t.Error("the reap paused between generations still holding the generation lock")
+		}
+
+		yields++
+
+		return nil
+	}
+
+	removed, err := c.Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil || len(removed) != 3 {
+		t.Fatalf("reap = %v, %v, want three generations removed", removed, err)
+	}
+
+	if yields != 2 {
+		t.Errorf("the reap left %d gaps between three generations, want 2", yields)
+	}
+}
+
+// A SNAPSHOT OR IMAGE LISTING OF JSON NULL IS NO ANSWER, never an empty one: a reap
+// reading either as empty would take a generation for gone.
+func TestANullListingIsNoAnswer(t *testing.T) {
+	t.Parallel()
+
+	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+		return []byte("null"), nil
+	}
+
+	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if snaps, err := c.snapshotList(t.Context(), "ubuntu"); err == nil {
+		t.Errorf("snapshotList of null = %v, want an error", snaps)
+	}
+
+	if images, err := c.Images(t.Context()); err == nil {
+		t.Errorf("Images of null = %v, want an error", images)
+	}
+}

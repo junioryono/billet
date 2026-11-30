@@ -135,6 +135,8 @@ type Client struct {
 	// rootPurges counts the root disks this client's purges deleted from the trash: a
 	// reclaimed golden's children are its forks' root disks, which leave that way.
 	rootPurges atomic.Uint64
+	// yield replaces the reap's pause between generations; only a test sets it.
+	yield func(context.Context) error
 	// purgeWorkers is how many trash deletions PurgeTrash runs at once.
 	purgeWorkers int
 	// ioPressure reads how starved the host is for IO, which each purge deletion

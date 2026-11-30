@@ -227,7 +227,8 @@ func (c *Client) snapshotList(ctx context.Context, image string) ([]snapshot, er
 
 				if slices.Contains(images, image) {
 					return nil, fmt.Errorf("ceph: %s/%s is listed but cannot be opened, so its snapshots are "+
-						"unknown", c.cfg.ImagePool, image)
+						"unknown; if it is a removal cut short, finish it with `rbd rm %s/%s` once nothing uses it",
+						c.cfg.ImagePool, image, c.cfg.ImagePool, image)
 				}
 
 				return nil, nil
@@ -242,7 +243,7 @@ func (c *Client) snapshotList(ctx context.Context, image string) ([]snapshot, er
 	}
 
 	var snaps []snapshot
-	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil {
+	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
 		return nil, fmt.Errorf("ceph: %s did not answer with a json snapshot list; is it the rbd command?", c.bin)
 	}
 
