@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1274,41 +1275,39 @@ func TestImportGenerationWillNotBreakALockWhoseHolderIsStillAlive(t *testing.T) 
 // lock is free for a waiter to take at once. One heartbeat read, before the window,
 // and none after it.
 func TestALockReleasedDuringTheObservationIsNoticedAtOnce(t *testing.T) {
-	raw, device := stageRaw(t, "content")
+	// IN A BUBBLE, so the window's own clock, not the scheduler, orders the first poll
+	// before the window's end; the real ninety seconds, which the bubble passes at once.
+	synctest.Test(t, func(t *testing.T) {
+		var reads int
 
-	var reads int
+		f := &importFake{
+			lockHeld: fmt.Sprintf("billet-build-slowhost-9-%d", importAt.Add(-100*StaleLockAfter).Unix()),
+		}
+		f.heartbeat = func() (string, bool) {
+			reads++
 
-	f := &importFake{
-		device: device,
-		lockHeld: fmt.Sprintf("billet-build-slowhost-9-%d",
-			importAt.Add(-100*StaleLockAfter).Unix()),
-	}
-	f.heartbeat = func() (string, bool) {
-		reads++
+			// THE HOLDER LETS GO RIGHT AFTER IT IS FIRST OBSERVED.
+			f.lockHeld = ""
 
-		// THE HOLDER LETS GO RIGHT AFTER IT IS FIRST OBSERVED.
-		f.lockHeld = ""
+			return "42", true
+		}
 
-		return "42", true
-	}
+		c := importClient(t, f)
+		c.observation = HeartbeatObservation
 
-	// A WINDOW LONG ENOUGH that the first poll, a ninth of a second in, always comes
-	// before its end, however the scheduler runs.
-	c := importClient(t, f)
-	c.observation = 2 * time.Second
+		_, err := c.TakePublishLock(t.Context(), importAt)
+		if err == nil || !strings.Contains(err.Error(), "released while its holder was observed") {
+			t.Fatalf("a lock whose holder let go during the observation = %v, want it noticed then", err)
+		}
 
-	_, err := c.ImportGeneration(t.Context(), "ubuntu-2404-x64", raw, "x86_64", "2.336.0", "", "7", importAt)
-	if err != nil && !strings.Contains(err.Error(), "released while its holder was observed") {
-		t.Fatalf("an import whose holder let go during the observation = %v", err)
-	}
+		if reads != 1 {
+			t.Errorf("the heartbeat was read %d times, want once: the release is noticed inside the window", reads)
+		}
 
-	if reads != 1 {
-		t.Errorf("the heartbeat was read %d times, want once: the release is noticed inside the window", reads)
-	}
-
-	if f.ranWith("lock", "rm", "billet-build-slowhost-9") {
-		t.Error("billet broke a lock its holder had let go")
-	}
+		if f.ranWith("lock", "rm", "billet-build-slowhost-9") {
+			t.Error("billet broke a lock its holder had let go")
+		}
+	})
 }
 
 // AND A HOLDER THAT HAS STOPPED COUNTING, past the bound, is still reclaimable --
