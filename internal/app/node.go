@@ -306,6 +306,14 @@ var _ nodeclient.HandingOver = (*node.Runner)(nil)
 // refused its own leases by a controller that replaced the one it knew (#685).
 var _ nodeclient.CustodyFollower = (*node.Runner)(nil)
 
+// AND WHAT A RELAY STREAM REACHES, and the terminal a command below the relay channel
+// reaches, so a signature that drifted would leave a node dialling a channel and
+// refusing every stream on it (#511), or answering no attach at all.
+var (
+	_ nodeclient.StreamOpener  = (*node.Runner)(nil)
+	_ nodeclient.GuestAttacher = (*node.Runner)(nil)
+)
+
 // NodeHost is what the node takes from this process and machine.
 type NodeHost struct {
 	// Ready tells the service manager this process is serving.

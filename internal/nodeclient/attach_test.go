@@ -9,6 +9,12 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeclient"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/relay/mux"
 )
 
 // guestTerminal is a Compute whose guest is one end of a pipe the test holds the other end of.
@@ -19,6 +25,7 @@ type guestTerminal struct {
 	guests []net.Conn
 	err    error
 	asked  []string
+	kinds  []nodeapi.StreamKind
 }
 
 func (g *guestTerminal) OpenGuestTerminal(_ context.Context, leaseID string) (io.ReadWriteCloser, error) {
@@ -36,6 +43,25 @@ func (g *guestTerminal) OpenGuestTerminal(_ context.Context, leaseID string) (io
 	return node, nil
 }
 
+// OpenStream answers a relay stream as node.Runner does for a job's terminal, with the
+// terminal's error as the refusal's reason so both paths can be held to one text.
+func (g *guestTerminal) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	g.mu.Lock()
+	g.kinds = append(g.kinds, open.Kind)
+	g.mu.Unlock()
+
+	if open.Kind != nodeapi.StreamJobTerminal {
+		return nil, &mux.Refusal{Code: nodeapi.StreamUnknownKind}
+	}
+
+	stream, err := g.OpenGuestTerminal(ctx, open.Lease)
+	if err != nil {
+		return nil, &mux.Refusal{Code: nodeapi.StreamUnavailable, Reason: err.Error()}
+	}
+
+	return stream, nil
+}
+
 func (g *guestTerminal) guest(t *testing.T) net.Conn {
 	t.Helper()
 
@@ -49,93 +75,144 @@ func (g *guestTerminal) guest(t *testing.T) net.Conn {
 	return g.guests[len(g.guests)-1]
 }
 
-// A TERMINAL REACHES ITS GUEST OVER A STREAM THE NODE DIALLED BACK, carrying bytes both ways, and
-// closing either end ends the other. Through a real plane, a real client and a real upgrade: the
-// connection is what net/http hands back, which a fake of it would not prove.
+func (g *guestTerminal) streamKinds() []nodeapi.StreamKind {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return append([]nodeapi.StreamKind(nil), g.kinds...)
+}
+
+// bothPaths are a node on the relay channel and one a version below it, which still dials one
+// connection back per terminal on command: the channel is what the newer pairing uses, and the
+// command is still what an older node gets.
+var bothPaths = map[string]int{
+	"on the relay channel":   nodeapi.VersionRelayChannel,
+	"by a command, below it": nodeapi.VersionRelayChannel - 1,
+}
+
+// A TERMINAL REACHES ITS GUEST, carrying bytes both ways, and closing either end ends the
+// other. Through a real plane, a real client and a real upgrade: the connection is what
+// net/http hands back, which a fake of it would not prove.
 func TestAStreamReachesTheGuest(t *testing.T) {
 	t.Parallel()
 
-	p, c := harnessWithCommandTimeout(t, 30*time.Second)
-	compute := &guestTerminal{fakeCompute: &fakeCompute{}}
-	runLoopWith(t, c, compute, 1)
-	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+	for name, ceiling := range bothPaths {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	stream, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-1")
-	if err != nil {
-		t.Fatalf("OpenGuestStream: %v", err)
-	}
-	defer stream.Close()
+			p, c := harnessWithCommandTimeout(t, 30*time.Second)
+			c.SetWireCeilingForTest(ceiling)
 
-	if compute.asked[0] != "lease-1" {
-		t.Errorf("the node opened %v", compute.asked)
-	}
+			compute := &guestTerminal{fakeCompute: &fakeCompute{}}
+			runLoopWith(t, c, compute, 1)
+			waitFor(t, func() bool { return len(p.Nodes()) == 1 })
 
-	guest := compute.guest(t)
-	deadline := time.Now().Add(30 * time.Second)
-	if err := guest.SetDeadline(deadline); err != nil {
-		t.Fatal(err)
-	}
+			if got := c.WireVersion(); got != ceiling {
+				t.Fatalf("the node registered at %d, want %d", got, ceiling)
+			}
 
-	sent := make(chan error, 1)
-	go func() {
-		_, err := stream.Write([]byte("from the operator"))
-		sent <- err
-	}()
+			stream, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-1")
+			if err != nil {
+				t.Fatalf("OpenGuestStream: %v", err)
+			}
+			defer stream.Close()
 
-	got := make([]byte, len("from the operator"))
-	if _, err := io.ReadFull(guest, got); err != nil || string(got) != "from the operator" {
-		t.Fatalf("the guest read %q, %v", got, err)
-	}
-	if err := <-sent; err != nil {
-		t.Fatalf("write: %v", err)
-	}
+			if compute.asked[0] != "lease-1" {
+				t.Errorf("the node opened %v", compute.asked)
+			}
 
-	go func() { _, _ = guest.Write([]byte("from the guest")) }() //nolint:errcheck // the read at the other end is what is checked
+			// THE PATH IS THE ONE THE VERSION SAYS: a stream on the channel names its kind, and a
+			// command reaches the terminal without one.
+			kinds := compute.streamKinds()
 
-	back := make([]byte, len("from the guest"))
-	if _, err := io.ReadFull(stream, back); err != nil || string(back) != "from the guest" {
-		t.Fatalf("the operator read %q, %v", back, err)
-	}
+			switch {
+			case ceiling >= nodeapi.VersionRelayChannel && (len(kinds) != 1 || kinds[0] != nodeapi.StreamJobTerminal):
+				t.Errorf("on the relay channel the node was asked for %v, want one job terminal", kinds)
+			case ceiling < nodeapi.VersionRelayChannel && len(kinds) != 0:
+				t.Errorf("below the relay channel the node was asked for relay streams %v", kinds)
+			}
 
-	// THE GUEST GOING IS THE STREAM ENDING: a VM destroyed under a session ends the session.
-	if err := guest.Close(); err != nil {
-		t.Fatal(err)
-	}
+			guest := compute.guest(t)
+			deadline := time.Now().Add(30 * time.Second)
+			if err := guest.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
 
-	ended := make(chan error, 1)
-	go func() {
-		_, err := stream.Read(make([]byte, 1))
-		ended <- err
-	}()
+			sent := make(chan error, 1)
+			go func() {
+				_, err := stream.Write([]byte("from the operator"))
+				sent <- err
+			}()
 
-	select {
-	case err := <-ended:
-		if err == nil {
-			t.Error("a stream read after its guest went answered no error")
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("the stream outlived its guest")
+			got := make([]byte, len("from the operator"))
+			if _, err := io.ReadFull(guest, got); err != nil || string(got) != "from the operator" {
+				t.Fatalf("the guest read %q, %v", got, err)
+			}
+			if err := <-sent; err != nil {
+				t.Fatalf("write: %v", err)
+			}
+
+			go func() { _, _ = guest.Write([]byte("from the guest")) }() //nolint:errcheck // the read at the other end is what is checked
+
+			back := make([]byte, len("from the guest"))
+			if _, err := io.ReadFull(stream, back); err != nil || string(back) != "from the guest" {
+				t.Fatalf("the operator read %q, %v", back, err)
+			}
+
+			// THE GUEST GOING IS THE STREAM ENDING: a VM destroyed under a session ends the session.
+			if err := guest.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			ended := make(chan error, 1)
+			go func() {
+				_, err := stream.Read(make([]byte, 1))
+				ended <- err
+			}()
+
+			select {
+			case err := <-ended:
+				if err == nil {
+					t.Error("a stream read after its guest went answered no error")
+				}
+			case <-time.After(30 * time.Second):
+				t.Fatal("the stream outlived its guest")
+			}
+		})
 	}
 }
 
-// WHAT THE NODE COULD NOT REACH IS THE ANSWER, and takes no slot for good.
+// WHAT THE NODE COULD NOT REACH IS THE ANSWER, and takes no slot for good: more refusals than
+// either path holds streams.
 func TestAGuestThatCannotBeReachedSaysSo(t *testing.T) {
 	t.Parallel()
 
-	p, c := harnessWithCommandTimeout(t, 30*time.Second)
-	compute := &guestTerminal{fakeCompute: &fakeCompute{}, err: errors.New("nothing is serving a terminal")}
-	runLoopWith(t, c, compute, 1)
-	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+	for name, ceiling := range bothPaths {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	for range 16 {
-		_, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-1")
-		if err == nil {
-			t.Fatal("a guest that could not be reached opened")
-		}
+			p, c := harnessWithCommandTimeout(t, 30*time.Second)
+			c.SetWireCeilingForTest(ceiling)
 
-		if !containsText(err, "nothing is serving a terminal") {
-			t.Fatalf("the answer was %v", err)
-		}
+			compute := &guestTerminal{fakeCompute: &fakeCompute{}, err: errors.New("nothing is serving a terminal")}
+			runLoopWith(t, c, compute, 1)
+			waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+
+			for range 16 {
+				_, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-1")
+				if err == nil {
+					t.Fatal("a guest that could not be reached opened")
+				}
+
+				if !containsText(err, "nothing is serving a terminal") {
+					t.Fatalf("the answer was %v", err)
+				}
+
+				if ceiling >= nodeapi.VersionRelayChannel && !errors.Is(err, nodeplane.ErrStreamUnavailable) {
+					t.Fatalf("on the relay channel the answer was %v, want ErrStreamUnavailable", err)
+				}
+			}
+		})
 	}
 }
 
@@ -143,16 +220,23 @@ func TestAGuestThatCannotBeReachedSaysSo(t *testing.T) {
 func TestANodeWithNoTerminalsSaysSo(t *testing.T) {
 	t.Parallel()
 
-	p, c := harnessWithCommandTimeout(t, 30*time.Second)
-	runLoopWith(t, c, &fakeCompute{}, 1)
-	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+	for name, ceiling := range bothPaths {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if _, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-1"); err == nil {
-		t.Error("a node with no terminals opened one")
-	}
+			p, c := harnessWithCommandTimeout(t, 30*time.Second)
+			c.SetWireCeilingForTest(ceiling)
+			runLoopWith(t, c, &fakeCompute{}, 1)
+			waitFor(t, func() bool { return len(p.Nodes()) == 1 })
 
-	if err := p.NewRunner().Destroy(t.Context(), 42); err != nil {
-		t.Errorf("the loop did not go on: %v", err)
+			if _, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-1"); err == nil {
+				t.Error("a node with no terminals opened one")
+			}
+
+			if err := p.NewRunner().Destroy(t.Context(), 42); err != nil {
+				t.Errorf("the loop did not go on: %v", err)
+			}
+		})
 	}
 }
 
@@ -168,5 +252,110 @@ func TestAStreamNobodyAskedForIsRefused(t *testing.T) {
 		t.Error("a stream no command asked for was taken")
 	}
 }
+
+// A NODE BELOW THE RELAY CHANNEL HAS NONE, and a stream that only a channel can carry says
+// so by its sentinel rather than waiting for one.
+func TestANodeBelowTheChannelHasNone(t *testing.T) {
+	t.Parallel()
+
+	p, c := harnessWithCommandTimeout(t, 30*time.Second)
+	c.SetWireCeilingForTest(nodeapi.VersionRelayChannel - 1)
+	runLoopWith(t, c, &guestTerminal{fakeCompute: &fakeCompute{}}, 1)
+	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+
+	began := time.Now()
+
+	_, err := p.OpenNodeStream(t.Context(), p.Nodes()[0], nodeapi.StreamOpen{Kind: nodeapi.StreamWorkspacePort,
+		Compute: strings.Repeat("a", 32), Port: 3000})
+	if !errors.Is(err, nodeplane.ErrChannelTooOld) || !errors.Is(err, nodeplane.ErrNoChannel) {
+		t.Fatalf("a stream to a node below the channel answered %v", err)
+	}
+
+	if waited := time.Since(began); waited > 2*time.Second {
+		t.Errorf("the answer waited %s for a channel that version never dials", waited)
+	}
+}
+
+// THE CHANNEL COMES BACK: a plane that closed every channel (a controller stopping, a
+// dropped connection) is dialled again, and the next terminal opens on the new one.
+func TestADroppedChannelIsDialledAgain(t *testing.T) {
+	t.Parallel()
+
+	p, c := harnessWithCommandTimeout(t, 30*time.Second)
+	compute := &guestTerminal{fakeCompute: &fakeCompute{}}
+	runLoopWith(t, c, compute, 1)
+	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+
+	first, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-1")
+	if err != nil {
+		t.Fatalf("the first terminal: %v", err)
+	}
+
+	p.CloseChannels()
+
+	// THE OPEN STREAM WENT WITH ITS CHANNEL.
+	if _, err := io.ReadAll(first); err == nil {
+		t.Error("a stream outlived its channel's close with no error")
+	}
+
+	second, err := p.OpenGuestStream(t.Context(), p.Nodes()[0], "lease-2")
+	if err != nil {
+		t.Fatalf("a terminal after the channel was dialled again: %v", err)
+	}
+	defer second.Close()
+
+	compute.mu.Lock()
+	asked := append([]string(nil), compute.asked...)
+	compute.mu.Unlock()
+
+	if len(asked) != 2 || asked[1] != "lease-2" {
+		t.Errorf("the node opened %v", asked)
+	}
+}
+
+// ONLY THE PROCESS REGISTERED NOW MAY DIAL A CHANNEL: every stream opened on one reaches
+// what that process holds, so a superseded process, which shares the node's name and its
+// certificate, is refused by the wire's fence before anything is taken.
+func TestASupersededProcessCannotDialAChannel(t *testing.T) {
+	t.Parallel()
+
+	p, c := harnessWithCommandTimeout(t, 30*time.Second)
+	runLoopWith(t, c, &guestTerminal{fakeCompute: &fakeCompute{}}, 1)
+	waitFor(t, func() bool { return len(p.Nodes()) == 1 })
+
+	successor, err := nodeclient.New(nodeclient.Options{Base: c.BaseForTest(), Node: "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := successor.Register(t.Context(), nodeclient.Registration{
+		Provider: config.ProviderDocker, Deployment: deployment, VCPU: testNodeVCPU, Memory: testNodeMemory,
+	}); err != nil {
+		t.Fatalf("the successor could not register: %v", err)
+	}
+
+	conn, err := c.DialChannel(t.Context(), nodeapi.ChannelInteractive)
+	if err == nil {
+		_ = conn.Close()
+		t.Fatal("a superseded process dialled a relay channel")
+	}
+
+	if !containsText(err, "409") {
+		t.Errorf("the refusal was %v, want the wire's superseded answer", err)
+	}
+
+	conn, err = successor.DialChannel(t.Context(), nodeapi.ChannelInteractive)
+	if err != nil {
+		t.Fatalf("the current process could not dial a relay channel: %v", err)
+	}
+
+	_ = conn.Close()
+
+	if _, err := successor.DialChannel(t.Context(), "screens-for-everyone"); err == nil || !containsText(err, "404") {
+		t.Errorf("a class nobody serves answered %v", err)
+	}
+}
+
+var _ nodeclient.StreamOpener = (*guestTerminal)(nil)
 
 func containsText(err error, text string) bool { return strings.Contains(err.Error(), text) }

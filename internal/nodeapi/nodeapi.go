@@ -185,7 +185,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 53
+	Version = 54
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -709,6 +709,20 @@ const (
 	// (alloc.DockerVerifiedWireVersion, which a test holds equal), and such a tier is
 	// refused to one at dispatch and again at delivery. MinVersion does not move.
 	VersionDockerVerified = 53
+
+	// VersionRelayChannel is the version from which a node dials a relay channel
+	// (POST /v1/nodes/{node}/channels/{class}, upgraded to ChannelProtocol) after it
+	// registers, on which the plane opens a stream to a guest with no command for each
+	// one (StreamOpen, internal/relay/mux): a job's terminal, a workspace's terminal or
+	// a workspace's preview port (#511, ADR-017 "Access").
+	//
+	// A FEATURE AN OLDER PEER CANNOT OFFER, reported rather than refused. GATED BY THE
+	// NODE, which dials only at this version, because an older plane answers the route
+	// with a bare 404; and BY THE PLANE where a stream is wanted: a node below it has no
+	// channel, so a job's terminal goes on through CommandAttach and a workspace's
+	// terminal and previews answer that they are not offered. Nothing is added to any
+	// body the older peers exchange. MinVersion does not move.
+	VersionRelayChannel = 54
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

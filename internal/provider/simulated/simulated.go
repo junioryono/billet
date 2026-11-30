@@ -101,6 +101,8 @@ type Host struct {
 	volumes     map[string]*volumeRecord
 	generations map[string]*generationRecord
 	views       map[string]map[string]string
+	// serving is what each guest's ports answer (relay.go).
+	serving map[guestKey]Serve
 }
 
 // NewHost builds an empty host.
@@ -126,6 +128,8 @@ type record struct {
 	workspace, volume string
 	// image is what it booted, which its host's fingerprint is for.
 	image string
+	// previews are a workspace VMM's preview ports, the only ones DialWorkspace reaches.
+	previews []uint16
 }
 
 // Provider is the simulated backend for one deployment.

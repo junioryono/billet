@@ -161,8 +161,10 @@ type Plane struct {
 	imagesAccept []string
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
-	// streams are the connections nodes dial back on command.
+	// streams are the connections nodes below VersionRelayChannel dial back on command.
 	streams streamBook
+	// channels are the relay channels nodes dial after they register (VersionRelayChannel).
+	channels channelBook
 	// macOSLimit is the macOS guests the deployment places on a named node, which a
 	// registration's answer carries; nil answers none, as a plane in a test does.
 	macOSLimit func(node string) int

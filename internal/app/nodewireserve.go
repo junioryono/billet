@@ -449,6 +449,10 @@ func ServeNodeWire(
 			// holding the ledger this process is about to close.
 			stopBootstrap()
 			stopServing(ctx, srv, "node listener")
+			// A RELAY CHANNEL IS A HIJACKED CONNECTION, which no Shutdown ends: closed
+			// here, with every terminal and preview on it, and each node dials the
+			// controller that serves next.
+			nodes.CloseChannels()
 		},
 	}, nil
 }

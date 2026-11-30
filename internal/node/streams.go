@@ -1,0 +1,136 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"io"
+	"syscall"
+
+	"github.com/junioryono/billet/internal/guestattach"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/relay/mux"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// OpenStream reaches what a relay stream's open names (#511): a job's terminal, a
+// workspace's terminal or a workspace's preview port. AN OPEN IS THE PLANE'S ASKING,
+// and this node answers it only for an instance it holds, of the kind the open says.
+//
+// A REFUSAL IS BILLET'S OWN WORDS: a code from nodeapi's closed vocabulary and a fixed
+// reason, never the provider's error, which can carry a path or an address the plane has
+// no business with. What went wrong is logged here. What comes back carries the guest's
+// bytes, which this process never reads.
+func (r *Runner) OpenStream(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	switch open.Kind {
+	case nodeapi.StreamJobTerminal:
+		return r.openJobTerminal(ctx, open)
+	case nodeapi.StreamWorkspaceTerminal:
+		return r.openWorkspaceTerminal(ctx, open)
+	case nodeapi.StreamWorkspacePort:
+		return r.openWorkspacePort(ctx, open)
+	default:
+		return nil, &mux.Refusal{Code: nodeapi.StreamUnknownKind, Reason: "this node does not open that kind of stream"}
+	}
+}
+
+func refuse(code, reason string) error { return &mux.Refusal{Code: code, Reason: reason} }
+
+func (r *Runner) openJobTerminal(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	if open.Lease == "" {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no lease")
+	}
+
+	stream, err := r.OpenGuestTerminal(ctx, open.Lease)
+	if err == nil {
+		return stream, nil
+	}
+
+	r.log.Info("could not open a job's terminal for a relay stream", "lease", open.Lease, "error", err)
+
+	if errors.Is(err, provider.ErrNoGuestListener) {
+		return nil, refuse(nodeapi.StreamNoListener, "nothing in this job's VM is serving a terminal")
+	}
+
+	return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the job's VM")
+}
+
+// openWorkspaceTerminal reaches the terminal server in a workspace's guest, only for a
+// compute the ledger charges to this node as a workspace: the open's kind is a promise
+// about what it reaches, and a job's terminal is offered only where its tier says so.
+func (r *Runner) openWorkspaceTerminal(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	instance, err := instanceOf(open.Compute)
+	if err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
+	}
+
+	computes, err := r.workspaceComputes(ctx)
+	if err != nil {
+		r.log.Warn("could not tell whether a relay stream names a workspace here", "compute", open.Compute,
+			"error", err)
+
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not tell which workspaces it runs")
+	}
+
+	if computes[open.Compute] != workspace.KindWorkspace {
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	}
+
+	dialer, ok := r.provider.(provider.GuestDialer)
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend cannot reach a guest's terminal")
+	}
+
+	stream, err := dialer.DialGuest(ctx, instance, guestattach.Port)
+	if err == nil {
+		return stream, nil
+	}
+
+	r.log.Info("could not open a workspace's terminal for a relay stream", "compute", open.Compute, "error", err)
+
+	if errors.Is(err, provider.ErrNoGuestListener) {
+		return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving a terminal")
+	}
+
+	return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+}
+
+// openWorkspacePort reaches one of a workspace's preview ports, from inside its own
+// network namespace: the provider refuses any port the workspace does not permit, and
+// the namespace's rules refuse it again whatever asks.
+func (r *Runner) openWorkspacePort(ctx context.Context, open nodeapi.StreamOpen) (io.ReadWriteCloser, error) {
+	instance, err := instanceOf(open.Compute)
+	if err != nil {
+		return nil, refuse(nodeapi.StreamNotFound, "the open names no compute")
+	}
+
+	if open.Port == 0 {
+		return nil, refuse(nodeapi.StreamNotPermitted, "the open names no port")
+	}
+
+	dialer, ok := r.provider.(provider.WorkspaceDialer)
+	if !ok {
+		return nil, refuse(nodeapi.StreamUnavailable, "this node's backend runs no workspace")
+	}
+
+	conn, err := dialer.DialWorkspace(ctx, instance, open.Port)
+	if err == nil {
+		return conn, nil
+	}
+
+	r.log.Info("could not open a workspace's preview port for a relay stream", "compute", open.Compute,
+		"port", open.Port, "error", err)
+
+	switch {
+	case errors.Is(err, provider.ErrPortNotPermitted):
+		return nil, refuse(nodeapi.StreamNotPermitted, "the workspace does not permit that port")
+	case errors.Is(err, provider.ErrNotWorkspace):
+		return nil, refuse(nodeapi.StreamNotFound, "this node runs no such workspace")
+	case errors.Is(err, provider.ErrWorkspaceNotRunning):
+		return nil, refuse(nodeapi.StreamNotRunning, "the workspace is not running yet")
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return nil, refuse(nodeapi.StreamNoListener, "nothing in the workspace is serving on that port")
+	default:
+		return nil, refuse(nodeapi.StreamUnavailable, "this node could not reach the workspace")
+	}
+}

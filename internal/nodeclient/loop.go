@@ -16,6 +16,7 @@ import (
 	"github.com/junioryono/billet/internal/macoslimit"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeending"
+	"github.com/junioryono/billet/internal/relay/mux"
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
@@ -1494,6 +1495,13 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 
 	sessionCtx, endSessions := context.WithCancel(ctx)
 	defer endSessions()
+
+	// THE RELAY CHANNEL LIVES AS LONG AS THIS REGISTRATION, as a session does: a node
+	// registered again dials one for its new registration, and a channel from a process
+	// the plane no longer knows is one it never opens a stream on (VersionRelayChannel).
+	if opener, ok := compute.(StreamOpener); ok && c.WireVersion() >= nodeapi.VersionRelayChannel {
+		sessions.Go(func() { keepChannel(sessionCtx, c, opener, log, mux.Options{}) })
+	}
 
 	reads := newLaunchSet(logReadsAtOnce)
 	defer reads.wait()

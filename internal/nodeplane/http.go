@@ -424,6 +424,9 @@ func Handler(log *slog.Logger, p *Plane, store LeaseStore, jit JITSource, opts .
 	mux.HandleFunc("POST /v1/nodes/{node}/renew", h.forNode(h.renew))
 	mux.HandleFunc("POST /v1/nodes/{node}/logs", h.forNode(h.logChunk))
 	mux.HandleFunc("POST /v1/nodes/{node}/streams/{stream}", h.forNode(h.stream))
+	// A RELAY CHANNEL IS NEW WORK: only the process registered now may dial one, since
+	// every stream opened on it reaches what that process holds.
+	mux.HandleFunc("POST /v1/nodes/{node}/channels/{class}", h.forNewWork(h.channel))
 	// forNode, BECAUSE THE PROCESS THAT ASKS HAS LOST THE NAME: it is a superseded
 	// process saying what it already holds, and this route gives it no name and no work.
 	mux.HandleFunc("POST /v1/nodes/{node}/custody", h.forNode(h.claimCustody))

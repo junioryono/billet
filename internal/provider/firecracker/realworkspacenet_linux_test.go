@@ -30,6 +30,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/relay/mux"
 	"github.com/junioryono/billet/internal/workspacenet"
 )
 
@@ -70,6 +71,13 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 	for _, w := range []*realWorkspace{a, b} {
 		if got := n.relay(t, w, 8080); got != w.tag {
 			t.Fatalf("the relay reached %q through %s's preview port, want %q", got, w.tag, w.tag)
+		}
+
+		// AND OVER A RELAY CHANNEL (#511), as the plane reaches it: a stream opened on a
+		// channel the node's side accepts by dialling the workspace, so the bytes cross
+		// the multiplexer as well as the namespace.
+		if got := n.relayOverChannel(t, w, 8080); got != w.tag {
+			t.Fatalf("a relay stream reached %q through %s's preview port, want %q", got, w.tag, w.tag)
 		}
 	}
 
@@ -709,6 +717,42 @@ func (n *realWorkspaceNet) relay(t *testing.T, w *realWorkspace, port uint16) st
 	got, err := io.ReadAll(conn)
 	if err != nil {
 		t.Fatalf("read from %s's port %d: %v", w.name, port, err)
+	}
+
+	return strings.TrimSpace(string(got))
+}
+
+// relayOverChannel reads what a stream on a relay channel says, opened by the plane's side and
+// accepted by the node's side through DialWorkspace, as the node runtime does.
+func (n *realWorkspaceNet) relayOverChannel(t *testing.T, w *realWorkspace, port uint16) string {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	planeEnd, nodeEnd := net.Pipe()
+
+	plane := mux.Open(ctx, planeEnd, mux.Options{})
+	node := mux.Accept(ctx, nodeEnd, mux.Options{}, func(ctx context.Context, open []byte) (io.ReadWriteCloser, error) {
+		if string(open) != w.name {
+			return nil, &mux.Refusal{Code: "not_found"}
+		}
+
+		return n.p.DialWorkspace(ctx, w.name, port)
+	})
+
+	defer node.Wait()
+	defer plane.Close()
+
+	stream, err := plane.Open(ctx, []byte(w.name))
+	if err != nil {
+		t.Fatalf("open a relay stream to %s's port %d: %v", w.name, port, err)
+	}
+	defer stream.Close()
+
+	got, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatalf("read a relay stream from %s's port %d: %v", w.name, port, err)
 	}
 
 	return strings.TrimSpace(string(got))
