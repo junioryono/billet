@@ -411,10 +411,13 @@ func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTool
 		// A COMPLETION'S BASE IS NEVER RECORDED AND NEVER RUN, so its label alone says it
 		// is a leftover, of whatever generation: the completed image is what was
 		// recorded, and may since have been withdrawn.
+		// A BASE GOES WHERE THE RECORD IS THIS DEPLOYMENT'S OR THERE IS NONE YET (a first
+		// pull killed after its import); never beside another deployment's record.
+		own := ok && rec.Deployment == deployment
 		newest, found := rec.NewestGeneration(name)
-		superseded := got.Labels[labelImageBase] == "true" || found && generation < newest
+		superseded := got.Labels[labelImageBase] == "true" && (own || !ok) || own && found && generation < newest
 
-		if rec.Deployment != deployment || !superseded {
+		if !superseded {
 			fmt.Fprintf(env.Stdout, "kept %s (%s@%s), made by a pull this node's record does not name and no "+
 				"older than anything it records of %s (a restored state directory?); it goes once a newer one "+
 				"is recorded\n", shortID(id), name, generation, name)

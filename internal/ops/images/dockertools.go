@@ -362,25 +362,24 @@ func (h hostContainerTools) runSaying(cmd *exec.Cmd, limit int64) ([]byte, *boun
 	return stdout.Bytes(), &stderr, nil
 }
 
-// says reports whether a diagnostic, read whole, has a line that is exactly one of the
-// forms docker gives what (`No such image: <ref>` for the very reference asked): the
-// daemon's answer relayed, `Error response from daemon: <what>`, or the CLI's own,
-// `Error: <what>` (measured on docker 29.9.2, 2026-11-30). Never a search of the message,
-// nor a suffix of a line: a diagnostic that could not reach the daemon names its socket,
-// whose path could hold the words. Never a diagnostic that was cut off.
+// says reports whether a diagnostic, read whole, is exactly one of the forms docker
+// gives what (`No such image: <ref>` for the very reference asked): the daemon's answer
+// relayed, `Error response from daemon: <what>`, or the CLI's own, `Error: <what>`
+// (measured on docker 29.9.2, 2026-11-30). THE WHOLE DIAGNOSTIC, never a line of it, a
+// suffix or a search: one that could not reach the daemon names its socket and echoes
+// its configured host, either of which can carry the words, a newline included. Never a
+// diagnostic that was cut off.
 func says(stderr *boundedBuffer, what string) bool {
 	if stderr == nil || stderr.cut {
 		return false
 	}
 
-	for _, line := range strings.Split(strings.TrimSpace(stderr.String()), "\n") {
-		switch strings.TrimSpace(line) {
-		case "Error response from daemon: " + what, "Error: " + what:
-			return true
-		}
+	switch strings.TrimSpace(stderr.String()) {
+	case "Error response from daemon: " + what, "Error: " + what:
+		return true
+	default:
+		return false
 	}
-
-	return false
 }
 
 func (h hostContainerTools) ImagesLabelled(ctx context.Context, label, value string) ([]string, error) {

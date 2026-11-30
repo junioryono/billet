@@ -149,6 +149,8 @@ func TestAnImageRemovalReadsAbsenceAndNothingElse(t *testing.T) {
 		"a socket whose path ends in the words": {stderr: "permission denied while trying to connect to the docker API " +
 			"at unix:///run/Error response from daemon: No such image: x"},
 		"the CLI's own words": {stderr: "Error: No such image: x", gone: true},
+		"the words injected on a line of their own": {stderr: "unable to parse docker host bogus://x\n" +
+			"Error: No such image: x"},
 	} {
 		writeStub(t, stub, "#!/bin/sh\ncat >&2 <<'EOF'\n"+tc.stderr+"\nEOF\nexit 1\n")
 

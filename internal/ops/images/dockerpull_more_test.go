@@ -739,21 +739,25 @@ func TestADockerReapRemovesAbandonedContainersBeforeTheirImages(t *testing.T) {
 	}
 }
 
-// WITH NO RECORD AT ALL, NOTHING IS SWEPT: a state directory restored from before the
-// first pull holds none, and the image every launch ran is not evidence of anything.
-func TestADockerSweepWithNoRecordRemovesNoImage(t *testing.T) {
+// WITH NO RECORD AT ALL, ONLY A BASE IS SWEPT: a state directory restored from before
+// the first pull holds none, and the image every launch ran is not evidence of anything,
+// while a base, left by a first pull killed after its import, is never run.
+func TestADockerSweepWithNoRecordRemovesOnlyABase(t *testing.T) {
 	d := newDockerPull(t, "")
 
 	orphan := "sha256:" + strings.Repeat("9", 64)
-	d.tools.labelledImages = []string{orphan}
+	base := "sha256:" + strings.Repeat("b", 64)
+	d.tools.labelledImages = []string{orphan, base}
 	d.tools.imageLabels = orphanLabels(orphan, "g20261101060001")
+	maps.Copy(d.tools.imageLabels, orphanLabels(base, "g20261101060001"))
+	d.tools.imageLabels[base][labelImageBase] = "true"
 
 	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(d.tools.removed) != 0 {
-		t.Fatalf("a node with no record removed %v", d.tools.removed)
+	if !slices.Equal(d.tools.removed, []string{base}) {
+		t.Fatalf("a node with no record removed %v, want the base alone", d.tools.removed)
 	}
 }
 
