@@ -87,7 +87,8 @@ func (s *Server) judgeUndeclaredScaleSets(
 
 	// EVERY TARGET, not only those with a tier left: removing the last tier of a
 	// target is the edit most likely to strand its scale set.
-	for _, target := range s.targets {
+	for i := range s.targets {
+		target := &s.targets[i]
 		path := target.Config.Path()
 
 		recorded, err := s.completionStore.ScaleSets(ctx, path)
@@ -162,7 +163,8 @@ func (s *Server) routedTo(declared map[string]map[scaleSetKey]struct{}, target c
 		return fmt.Sprintf("%q answers to on %s", label, path), true
 	}
 
-	for _, other := range s.targets {
+	for i := range s.targets {
+		other := &s.targets[i]
 		otherPath := other.Config.Path()
 		if strings.EqualFold(otherPath, path) {
 			continue
@@ -213,8 +215,8 @@ func claimedOn(declared map[scaleSetKey]struct{}, name string) (string, bool) {
 
 // serves reports whether this control plane serves the target at path.
 func (s *Server) serves(path string) bool {
-	for _, target := range s.targets {
-		if strings.EqualFold(target.Config.Path(), path) {
+	for i := range s.targets {
+		if strings.EqualFold(s.targets[i].Config.Path(), path) {
 			return true
 		}
 	}

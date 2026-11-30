@@ -64,13 +64,19 @@ func ResolveAppKey(ctx context.Context, cfg *config.Config, target config.GitHub
 			// NAMED, BECAUSE THE REMEDY IS A COMMAND. A deployment configured for the
 			// store and carrying no key has either never onboarded or is pointed at
 			// another deployment's prefix, and both are things an operator fixes
-			// rather than debugs.
+			// rather than debugs. The command names the App's holder, whose key a
+			// target sharing it reads.
+			holder := target.AppHolder
+			if holder == "" {
+				holder = target.Name
+			}
+
 			return nil, fmt.Errorf(
 				"this deployment keeps its GitHub App keys in Parameter Store and there is "+
 					"nothing at %s for target %s. Run `billet github-app create --target %s` to "+
 					"register an App and publish its key there, or check that "+
 					"server.identity.aws_ssm.prefix names this deployment's path",
-				path, target.Name, target.Name)
+				path, target.Name, holder)
 		}
 
 		return nil, err
