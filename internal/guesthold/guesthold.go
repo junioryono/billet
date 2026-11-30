@@ -9,6 +9,12 @@
 // goes on to read the fork's own metadata. A connection the snapshot cut is the guest
 // back at accept, so a fork always answers a new one.
 //
+// A RELEASE IS ANSWERED POSITIVELY, EVEN WHEN ITS ANSWER IS LOST. Once released, the
+// guest hands its listener to a process of its own that answers every connection
+// "released" for a while (ServeReleased), so a node that missed the first "released"
+// asks again and hears it, and never has to read a guest that stopped listening as one
+// that was released.
+//
 // WHAT THE GUEST SAYS DECIDES NOTHING BUT ITSELF. A guest that answers "held" when it
 // is not is a golden that holds what it ran, which is why only a trusted guest is
 // captured; a node never acts on any other word, and never quotes one.
@@ -79,13 +85,24 @@ func AwaitHeld(stream io.Reader) error {
 	return Expect(bufio.NewReader(stream), Held)
 }
 
-// ReleaseHeld reads a fork's "held", writes "release" and reads "released": the fork
-// has left its hold and goes on to read its own metadata.
+// ReleaseHeld releases a fork from its hold: a fork already released answers
+// "released" at once; one still held answers "held", is written "release" and answers
+// "released". Anything else is not a fork at its hold.
 func ReleaseHeld(stream io.ReadWriter) error {
 	r := bufio.NewReader(stream)
 
-	if err := Expect(r, Held); err != nil {
-		return err
+	first, err := ReadLine(r)
+	if err != nil {
+		return fmt.Errorf("guesthold: read %q: %w", Held, err)
+	}
+
+	if first == Released {
+		return nil
+	}
+
+	if first != Held {
+		// NEVER QUOTED: the line is the guest's.
+		return fmt.Errorf("%w: expected %q or %q", ErrNotHeld, Held, Released)
 	}
 
 	if _, err := io.WriteString(stream, Release+"\n"); err != nil {
@@ -93,6 +110,16 @@ func ReleaseHeld(stream io.ReadWriter) error {
 	}
 
 	return Expect(r, Released)
+}
+
+// AnswerReleased is a released guest's half of one connection: "released", and nothing
+// it is told changes that.
+func AnswerReleased(stream io.Writer) error {
+	if _, err := io.WriteString(stream, Released+"\n"); err != nil {
+		return fmt.Errorf("guesthold: write %q: %w", Released, err)
+	}
+
+	return nil
 }
 
 // Answer is the guest's half of one connection: it writes "held", then reads one line,

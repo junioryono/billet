@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -376,22 +374,18 @@ func TestAStoreIsNamedByItsClusterAndPool(t *testing.T) {
 	}
 }
 
-// goldenFiles writes a state and a memory file a share reads.
-func goldenFiles(t *testing.T) (string, string) {
+// The state and memory a share reads.
+var (
+	testState  = strings.Repeat("s", 70001)
+	testMemory = strings.Repeat("m", 4096)
+)
+
+// shareTest shares testState and testMemory, with record, through c.
+func shareTest(t *testing.T, c *Client, builder, deployment string, record []byte) error {
 	t.Helper()
 
-	dir := t.TempDir()
-	state, memory := filepath.Join(dir, "snapshot.state"), filepath.Join(dir, "snapshot.mem")
-
-	if err := os.WriteFile(state, []byte(strings.Repeat("s", 70001)), 0o444); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := os.WriteFile(memory, []byte(strings.Repeat("m", 4096)), 0o444); err != nil {
-		t.Fatal(err)
-	}
-
-	return state, memory
+	return c.ShareGoldenFiles(t.Context(), builder, deployment, strings.NewReader(testState), int64(len(testState)),
+		strings.NewReader(testMemory), int64(len(testMemory)), record)
 }
 
 var testRecord = []byte("{\"format\": 4}\n")
@@ -399,26 +393,40 @@ var testRecord = []byte("{\"format\": 4}\n")
 // ourDisk is the golden's disk, labelled as dep-1's, which a share must find first.
 const ourDisk = `{"billet.golden.deployment":"dep-1"}`
 
-// A SHARE IMPORTS THE MEMORY, THEN THE STATE, LABELLING EACH, THE STATE'S RECORD LAST
-// OF ALL: an interrupted share is one whose record was never written, which a fetch
-// takes for no share at all.
+// A SHARE IMPORTS THE MEMORY, THEN THE STATE, FROM WHAT IT WAS GIVEN TO READ, LABELLING
+// EACH, THE STATE'S RECORD LAST OF ALL: an interrupted share is one whose record was
+// never written, which a fetch takes for no share at all.
 func TestAGoldensFilesAreSharedWithTheRecordLast(t *testing.T) {
 	t.Parallel()
 
-	state, memory := goldenFiles(t)
-
 	f := newGoldenFake()
 	f.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+	c, imported := goldenStreamClient(t, f, nil)
 
-	if err := goldenFakeClient(t, f).ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory,
-		testRecord); err != nil {
+	if err := shareTest(t, c, testBuilder, "dep-1", testRecord); err != nil {
 		t.Fatalf("ShareGoldenFiles: %v", err)
 	}
 
-	imports := f.wordsOf("import")
-	if len(imports) != 2 || !slices.Equal(imports[0][1:], []string{memory, goldenPool + testGolden + "-memory"}) ||
-		!slices.Equal(imports[1][1:], []string{state, goldenPool + testGolden + "-state"}) {
-		t.Errorf("the share imported %v", imports)
+	var images []string
+
+	for _, call := range f.calls {
+		if slices.Contains(call, "import") {
+			// FROM STANDARD INPUT, with the object map a deletion needs.
+			if !slices.Equal(call[len(call)-4:len(call)-1], []string{"--image-feature", cacheImageFeatures, "-"}) {
+				t.Errorf("%v does not import from standard input with the cache features", call)
+			}
+
+			images = append(images, call[len(call)-1])
+		}
+	}
+
+	if !slices.Equal(images, []string{goldenPool + testGolden + "-memory", goldenPool + testGolden + "-state"}) {
+		t.Errorf("the share imported %v, want the memory and then the state", images)
+	}
+
+	if imported[goldenPool+testGolden+"-memory"] != testMemory || imported[goldenPool+testGolden+"-state"] != testState {
+		t.Errorf("the share imported %d and %d bytes, want the files it was given",
+			len(imported[goldenPool+testGolden+"-memory"]), len(imported[goldenPool+testGolden+"-state"]))
 	}
 
 	var labels []string
@@ -436,21 +444,37 @@ func TestAGoldensFilesAreSharedWithTheRecordLast(t *testing.T) {
 	if !slices.Equal(labels, want) {
 		t.Errorf("the share labelled %v, want %v", labels, want)
 	}
+}
 
-	for _, call := range f.calls {
-		if words := dropFlags(call); words[0] == "import" &&
-			!strings.Contains(strings.Join(call, " "), "--image-feature "+cacheImageFeatures) {
-			t.Errorf("%v imports without the object map a deletion needs", call)
-		}
+// A SHARE OF FEWER BYTES THAN IT WAS TOLD IS NOT WHOLE: the image is removed and no
+// label is written, so nothing reads it as a share.
+func TestAShareShorterThanItsSizeIsRemoved(t *testing.T) {
+	t.Parallel()
+
+	f := newGoldenFake()
+	f.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+	c, _ := goldenStreamClient(t, f, nil)
+
+	err := c.ShareGoldenFiles(t.Context(), testBuilder, "dep-1", strings.NewReader(testState),
+		int64(len(testState)), strings.NewReader(testMemory[:100]), int64(len(testMemory)), testRecord)
+	if err == nil || !strings.Contains(err.Error(), "100 bytes of the 4096") {
+		t.Fatalf("ShareGoldenFiles of a short memory = %v, want it refused", err)
+	}
+
+	if rm := f.wordsOf("rm"); len(rm) != 1 || rm[0][1] != goldenPool+testGolden+"-memory" {
+		t.Errorf("a short share removed %v, want its image", rm)
+	}
+
+	if labels := f.wordsOf("image-meta set"); len(labels) != 0 {
+		t.Errorf("a short share was labelled %v", labels)
 	}
 }
 
 // A SHARE ALREADY WHOLE IS LEFT AS IT IS, and one partly there, or of other bytes, is
-// removed and shared again.
+// removed and shared again; another deployment's is never replaced.
 func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 	t.Parallel()
 
-	state, memory := goldenFiles(t)
 	record := base64.StdEncoding.EncodeToString(testRecord)
 
 	whole := newGoldenFake()
@@ -460,9 +484,9 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 			`"billet.golden.record":"` + record + `"}`,
 		goldenPool + testGolden + "-memory": `{"billet.golden.size":"4096","billet.golden.deployment":"dep-1"}`,
 	})
+	wholeClient, _ := goldenStreamClient(t, whole, nil)
 
-	if err := goldenFakeClient(t, whole).ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory,
-		testRecord); err != nil {
+	if err := shareTest(t, wholeClient, testBuilder, "dep-1", testRecord); err != nil {
 		t.Fatalf("ShareGoldenFiles of a whole share: %v", err)
 	}
 
@@ -476,9 +500,9 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 		goldenPool + testGolden + "-state":  `{"billet.golden.size":"70001"}`,
 		goldenPool + testGolden + "-memory": `{"billet.golden.size":"4096","billet.golden.deployment":"dep-1"}`,
 	})
+	partialClient, imported := goldenStreamClient(t, partial, nil)
 
-	if err := goldenFakeClient(t, partial).ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory,
-		testRecord); err != nil {
+	if err := shareTest(t, partialClient, testBuilder, "dep-1", testRecord); err != nil {
 		t.Fatalf("ShareGoldenFiles of a partial share: %v", err)
 	}
 
@@ -486,8 +510,8 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 		t.Errorf("a partial share removed %v, want the state that has no record", rm)
 	}
 
-	if imports := partial.wordsOf("import"); len(imports) != 1 || imports[0][2] != goldenPool+testGolden+"-state" {
-		t.Errorf("a partial share imported %v, want the state again", imports)
+	if len(imported) != 1 || imported[goldenPool+testGolden+"-state"] != testState {
+		t.Errorf("a partial share imported %d images, want the state again", len(imported))
 	}
 
 	// ANOTHER DEPLOYMENT'S IS NEVER REPLACED, and nothing is shared beside a disk that
@@ -503,9 +527,9 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 	} {
 		f := newGoldenFake()
 		f.answer["image-meta list"] = byImage(meta)
+		c, _ := goldenStreamClient(t, f, nil)
 
-		if err := goldenFakeClient(t, f).ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory,
-			testRecord); err == nil {
+		if err := shareTest(t, c, testBuilder, "dep-1", testRecord); err == nil {
 			t.Errorf("a share beside %s succeeded", name)
 		}
 
@@ -516,23 +540,19 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 		}
 	}
 
-	for name, share := range map[string]func(*Client) error{
-		"no builder": func(c *Client) error {
-			return c.ShareGoldenFiles(t.Context(), "golden-app", "dep-1", state, memory, testRecord)
-		},
-		"no deployment": func(c *Client) error {
-			return c.ShareGoldenFiles(t.Context(), testBuilder, "", state, memory, testRecord)
-		},
-		"no record": func(c *Client) error {
-			return c.ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory, nil)
-		},
-		"a record too large": func(c *Client) error {
-			return c.ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory,
-				make([]byte, maxSharedRecord+1))
-		},
+	for name, tc := range map[string]struct {
+		builder, deployment string
+		record              []byte
+	}{
+		"no builder":         {"golden-app", "dep-1", testRecord},
+		"no deployment":      {testBuilder, "", testRecord},
+		"no record":          {testBuilder, "dep-1", nil},
+		"a record too large": {testBuilder, "dep-1", make([]byte, maxSharedRecord+1)},
 	} {
 		f := newGoldenFake()
-		if err := share(goldenFakeClient(t, f)); err == nil || len(f.calls) != 0 {
+		c, _ := goldenStreamClient(t, f, nil)
+
+		if err := shareTest(t, c, tc.builder, tc.deployment, tc.record); err == nil || len(f.calls) != 0 {
 			t.Errorf("a share with %s = %v, ran %v", name, err, f.calls)
 		}
 	}
@@ -610,7 +630,7 @@ func TestAGoldensFilesAreFetchedHeldToTheirSize(t *testing.T) {
 	}
 
 	f := newGoldenFake()
-	c := goldenStreamClient(t, f, shares)
+	c, _ := goldenStreamClient(t, f, shares)
 
 	var state, memory bytes.Buffer
 
@@ -637,10 +657,17 @@ func TestAGoldensFilesAreFetchedHeldToTheirSize(t *testing.T) {
 	} {
 		var state, memory bytes.Buffer
 
-		err := goldenStreamClient(t, newGoldenFake(), shares).FetchGoldenFiles(t.Context(), testBuilder, &state,
+		stream, _ := goldenStreamClient(t, newGoldenFake(), shares)
+
+		err := stream.FetchGoldenFiles(t.Context(), testBuilder, &state,
 			&memory, tc.stateSize, tc.memorySize)
 		if err == nil {
 			t.Errorf("FetchGoldenFiles with %s succeeded", name)
+		}
+
+		// THE CAP'S OWN REASON, though the stand-in, as rbd does, reports only a broken pipe.
+		if tc.memorySize == 4095 && !errors.Is(err, errOverBound) {
+			t.Errorf("FetchGoldenFiles with %s = %v, want it called larger than its share", name, err)
 		}
 
 		if int64(memory.Len()) > tc.memorySize || int64(state.Len()) > tc.stateSize {
@@ -650,27 +677,43 @@ func TestAGoldensFilesAreFetchedHeldToTheirSize(t *testing.T) {
 	}
 
 	var discard bytes.Buffer
-	if err := goldenStreamClient(t, newGoldenFake(), map[string]string{}).FetchGoldenFiles(t.Context(),
-		testBuilder, &discard, &discard, 1, 1); !errors.Is(err, ErrNoSuchGolden) {
+
+	gone, _ := goldenStreamClient(t, newGoldenFake(), map[string]string{})
+	if err := gone.FetchGoldenFiles(t.Context(), testBuilder, &discard, &discard, 1, 1); !errors.Is(err,
+		ErrNoSuchGolden) {
 		t.Errorf("FetchGoldenFiles of a share that is not there = %v, want ErrNoSuchGolden", err)
 	}
 }
 
-// goldenStreamClient is a goldenFake's client whose streamed exports write the share
-// named by the image, through the writer they are given, and are recorded as calls.
-func goldenStreamClient(t *testing.T, f *goldenFake, shares map[string]string) *Client {
+// goldenStreamClient is a goldenFake's client whose streamed commands are recorded as
+// calls: an export ("-" last) writes the share named by the image through the writer it
+// is given and, as rbd does, reports a broken pipe rather than the writer's own reason
+// when a write fails; an import ("-" before the image) reads its standard input whole
+// into the map it answers, by image.
+func goldenStreamClient(t *testing.T, f *goldenFake, shares map[string]string) (*Client, map[string]string) {
 	t.Helper()
 
+	imported := map[string]string{}
 	c := goldenFakeClient(t, f)
-	c.stream = func(ctx context.Context, _ string, args []string, w io.Writer) error {
+	c.stream = func(ctx context.Context, _ string, args []string, in io.Reader, out io.Writer) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
 		f.calls = append(f.calls, args)
 
-		words := dropFlags(args)
-		image := words[1]
+		if args[len(args)-1] != "-" {
+			body, err := io.ReadAll(in)
+			if err != nil {
+				return err
+			}
+
+			imported[args[len(args)-1]] = string(body)
+
+			return nil
+		}
+
+		image := args[len(args)-2]
 
 		content, ok := shares[image]
 		if !ok {
@@ -680,8 +723,8 @@ func goldenStreamClient(t *testing.T, f *goldenFake, shares map[string]string) *
 		// IN CHUNKS, as rbd writes, so a cap refuses partway.
 		for content != "" {
 			n := min(len(content), 1024)
-			if _, err := io.WriteString(w, content[:n]); err != nil {
-				return err
+			if _, err := io.WriteString(out, content[:n]); err != nil {
+				return errors.New("signal: broken pipe")
 			}
 
 			content = content[n:]
@@ -690,7 +733,7 @@ func goldenStreamClient(t *testing.T, f *goldenFake, shares map[string]string) *
 		return nil
 	}
 
-	return c
+	return c, imported
 }
 
 // NO SWEEP OF CACHE VOLUMES TAKES A GOLDEN'S IMAGES: the orphan report and the kernel

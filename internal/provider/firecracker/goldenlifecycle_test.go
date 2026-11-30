@@ -60,6 +60,14 @@ func TestAGoldenBuildIsToldOnlyToHold(t *testing.T) {
 		t.Errorf("a golden build's vsock was configured %v (%t), want its jail's own", body, ok)
 	}
 
+	// EVERY CACHE SLOT, empty, which a fork's caches attach through after it runs.
+	for slot := range provider.MaxVolumes {
+		id := provider.VolumeSlotID(slot)
+		if body, ok := vmm.bodyPut("/drives/" + id); !ok || body["path_on_host"] != "/"+id {
+			t.Errorf("a golden build's drive %s was configured %v (%t), want an empty slot", id, body, ok)
+		}
+	}
+
 	shape, err := shapeOf(h.p.jailFor(theInstance))
 	if err != nil || !shape.GoldenBuild {
 		t.Errorf("a golden build's shape record is %+v (%v), want it to say golden build", shape, err)
@@ -262,9 +270,8 @@ func TestAForkIsReleasedOnlyOnceItRunsWithItsOwnMetadata(t *testing.T) {
 	}
 }
 
-// A FORK WHOSE "released" IS LOST IS STILL RELEASED: once the release was written, a
-// guest that stops listening has gone on with the fork's metadata, and unwinding it
-// would destroy a runner that may already have registered.
+// A FORK WHOSE "released" IS LOST IS STILL RELEASED: asked again, it answers
+// "released", and unwinding it would destroy a runner that may already have registered.
 func TestAForkWhoseAnswerIsLostIsStillReleased(t *testing.T) {
 	t.Parallel()
 
@@ -281,6 +288,168 @@ func TestAForkWhoseAnswerIsLostIsStillReleased(t *testing.T) {
 
 	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); err != nil {
 		t.Errorf("the released fork's jail is gone: %v", err)
+	}
+}
+
+// A FORK WHOSE RELEASE IS NEVER RECEIVED IS UNWOUND, though "release" was written: a
+// guest that then stops listening proves nothing, and only a "released" is a release.
+func TestAForkWhoseReleaseIsNeverReceivedIsUnwound(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+	h.hold.mu.Lock()
+	h.hold.vanishOnRelease = true
+	h.hold.mu.Unlock()
+	h.p.releaseBound = 300 * time.Millisecond
+
+	if _, _, err := h.restoreWith(t, "gold-1"); err == nil || !strings.Contains(err.Error(), "not released") {
+		t.Fatalf("Restore of a fork that never received its release = %v, want it unwound", err)
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an unreleased fork's jail is still there: %v", err)
+	}
+}
+
+// A RELEASE IS ASKED ON A CONTEXT OF ITS OWN: a caller whose context ends while the
+// fork's answer is lost does not unwind a fork that was released, which says so when
+// it is asked again.
+func TestAReleaseOutlivesItsCallersContext(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	h.hold.mu.Lock()
+	h.hold.loseReleased = true
+	h.hold.beforeRelease = func(string) { cancel() }
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); err != nil {
+		t.Fatalf("Restore whose caller gave up after the release = %v, want the fork kept", err)
+	}
+
+	if events := h.hold.events(); !slices.Contains(events, "released again "+theInstance) {
+		t.Errorf("the guest was asked %v, want it asked again after the lost answer", events)
+	}
+}
+
+// A FORK'S CACHE SLOTS ARE THERE BEFORE ITS VMM OPENS THEM, and its caches attach after
+// it runs: a restore names no volume before boot.
+func TestAForksCacheSlotsAreItsGoldens(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	if _, _, err := h.restoreWith(t, "gold-1"); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	for slot := range provider.MaxVolumes {
+		if _, err := os.Lstat(h.p.jailFor(theInstance).volumePath(slot)); err != nil {
+			t.Errorf("the fork's cache slot %d is not there: %v", slot, err)
+		}
+	}
+
+	other := newHarness(t)
+	publish(t, other, "gold-1", 0o444)
+
+	spec := aRestoreSpec()
+	spec.Volumes = []provider.VolumeMount{{Device: "/dev/rbd3"}}
+
+	if _, err := other.p.Restore(t.Context(), spec, "gold-1", other.theEvidence(t)); err == nil ||
+		!strings.Contains(err.Error(), "before boot") {
+		t.Errorf("Restore naming a volume before boot = %v, want it refused", err)
+	}
+}
+
+// A SHARE CARRIES THE GOLDEN IT PROVED, though the name is published again before it
+// reads: what it reads is the descriptors it opened.
+func TestAShareCarriesTheGoldenItProvedThoughTheNameChanges(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	dir := publish(t, h, "gold-1", 0o444)
+	want := h.theEvidence(t)
+
+	h.disk.mu.Lock()
+	h.disk.onShare = func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Error(err)
+		}
+
+		for _, file := range []string{snapshotStateFile, snapshotMemoryFile} {
+			if err := os.WriteFile(filepath.Join(dir, file), []byte("another golden's "+file), 0o444); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	h.disk.mu.Unlock()
+
+	if err := h.p.ShareGolden(t.Context(), "gold-1", want); err != nil {
+		t.Fatalf("ShareGolden: %v", err)
+	}
+
+	h.disk.mu.Lock()
+	share := h.disk.shares[theBuilder]
+	h.disk.mu.Unlock()
+
+	if string(share.memory) != "captured "+snapshotMemoryFile || string(share.state) != "captured "+snapshotStateFile {
+		t.Errorf("the share carried %q and %q, want the golden it proved", share.state, share.memory)
+	}
+}
+
+// A FETCH THE STORE COULD NOT COMPLETE IS NOT A REFUSAL OF THE GOLDEN: a timeout or a
+// share removed mid-copy says nothing about whether it is the one the evidence names.
+func TestAFetchTheStoreCouldNotCompleteIsNoRefusal(t *testing.T) {
+	t.Parallel()
+
+	from, to := newHarness(t), newHarness(t)
+	want := sharedFrom(t, from, to)
+
+	to.disk.mu.Lock()
+	to.disk.fetchErr = context.DeadlineExceeded
+	to.disk.mu.Unlock()
+
+	err := to.p.FetchGolden(t.Context(), "gold-9", want)
+	if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, provider.ErrGoldenNotExpected) {
+		t.Fatalf("FetchGolden whose store timed out = %v, want the timeout and no refusal", err)
+	}
+
+	assertNoStaging(t, to)
+}
+
+// A NODE THAT ONLY FETCHES AND REMOVES STILL SWEEPS what a killed fetch left.
+func TestARemovalSweepsWhatAKilledFetchLeft(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	leftover := filepath.Join(h.p.snapshotsDir(), stagingPrefix+"killed")
+	if err := os.Mkdir(leftover, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.p.RemoveGolden(t.Context(), "gold-1", h.theEvidence(t)); err != nil {
+		t.Fatalf("RemoveGolden: %v", err)
+	}
+
+	if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the removal left what a killed fetch staged: %v", err)
 	}
 }
 

@@ -12,9 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestagent"
@@ -58,6 +61,8 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return attachServe(ctx, env, args[1:])
 		case "hold":
 			return hold(ctx, env, args[1:])
+		case "hold-released":
+			return holdReleased(ctx, env, args[1:])
 		}
 	}
 
@@ -68,6 +73,11 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 // anything per-lease (ADR-017): it waits on vsock for its capture, and a restored fork
 // of it for its node's release, and exits 0 only on that release. Any other ending is
 // an error, and the agent stops rather than run as the golden.
+//
+// THE RELEASE GOES ON BEING ANSWERED after this returns: the listener is handed to a
+// `billet guest hold-released` of its own session, which answers every connection
+// "released" for releasedLinger, so a node that lost the first answer hears it again
+// rather than finding nothing listening.
 func hold(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest hold", env.Stdout)
 	if err := cli.Parse(fs, args); err != nil {
@@ -77,11 +87,61 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	if err := guesthold.Serve(ctx, slog.New(slog.NewTextHandler(env.Stderr, nil))); err != nil {
+	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
+
+	listener, err := guesthold.Serve(ctx, log)
+	if err != nil {
 		return fmt.Errorf("billet guest hold: the guest was not released: %w", err)
+	}
+	defer listener.Close()
+
+	// RELEASED WHATEVER HAPPENS NEXT: the node was told so, and the fork's own metadata
+	// is in place. A hand-off that fails leaves a node that lost its answer to unwind
+	// the fork, which is what it does for a fork it cannot tell was released.
+	if err := handOffRelease(ctx, listener); err != nil {
+		log.Warn("the release will not be answered again", "error", err)
 	}
 
 	return nil
+}
+
+// releasedLinger is how long a released guest goes on answering "released": far more
+// than a node spends asking again (its release is bounded at a minute).
+const releasedLinger = 2 * time.Minute
+
+// handOffRelease starts `billet guest hold-released` with the listener as its fd 3, in
+// a session of its own so it outlives this process, and does not wait for it.
+func handOffRelease(ctx context.Context, listener *os.File) error {
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("find billet to hand the release to: %w", err)
+	}
+
+	// NEVER ENDED BY THIS PROCESS'S CONTEXT: the child outlives it by design.
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), self, "guest", "hold-released")
+	cmd.ExtraFiles = []*os.File{listener}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start billet guest hold-released: %w", err)
+	}
+
+	return cmd.Process.Release()
+}
+
+// holdReleased is `billet guest hold-released`, which hold starts on a release with
+// its listener as fd 3: it answers every connection "released" for releasedLinger, and
+// exits 0.
+func holdReleased(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest hold-released", env.Stdout)
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, releasedLinger)
+	defer cancel()
+
+	return guesthold.ServeReleased(ctx, os.NewFile(3, "vsock-hold"), slog.New(slog.NewTextHandler(env.Stderr, nil)))
 }
 
 // attachServe is `billet guest attach-serve`, the terminal server the image's unit starts on a tier

@@ -162,7 +162,7 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	// STILL AT ITS HOLD, now that the lease is locked: asked once more, briefly, so a
 	// guest that left it since (it never does but on a release) is never paused.
-	if err := p.askHold(ctx, id, holdRecheck, guesthold.AwaitHeld, nil); err != nil {
+	if err := p.askHold(ctx, id, holdRecheck, guesthold.AwaitHeld); err != nil {
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w",
 			errNeverHeld, id, err)
 	}
@@ -705,8 +705,10 @@ func (p *Provider) sweepStaging(store string) {
 		}
 
 		// A FETCH FILLS ITS STAGING WITHOUT THE PUBLISH LOCK, holding a lock on the
-		// directory itself instead (publishFetched): one this cannot take is in use.
-		if busy, err := stagingInUse(filepath.Join(store, entry.Name())); busy || err != nil {
+		// directory itself instead (publishFetched): one this cannot take is in use, and
+		// one it takes is held through its removal, so no fetch can begin filling it.
+		release, busy, err := lockStaging(filepath.Join(store, entry.Name()))
+		if busy || err != nil {
 			if err != nil {
 				p.log.Warn("could not tell whether snapshot staging is in use", "store", store,
 					"staging", entry.Name(), "error", err)
@@ -719,31 +721,35 @@ func (p *Provider) sweepStaging(store string) {
 			p.log.Warn("could not remove abandoned snapshot staging", "store", store,
 				"staging", entry.Name(), "error", err)
 		}
+
+		release()
 	}
 }
 
-// stagingInUse reports whether another holds the lock on a staging directory, which a
-// fetch holds while it fills one. A directory gone since it was listed is not in use.
-func stagingInUse(path string) (bool, error) {
+// lockStaging takes the lock on a staging directory, which a fetch holds while it
+// fills one, and answers how to let it go; busy when another holds it. A directory
+// gone since it was listed is busy, since there is nothing to remove.
+func lockStaging(path string) (func(), bool, error) {
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return false, nil
+			return nil, true, nil
 		}
 
-		return false, err
+		return nil, false, err
 	}
-	defer unix.Close(fd)
 
 	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		unix.Close(fd)
+
 		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return true, nil
+			return nil, true, nil
 		}
 
-		return false, err
+		return nil, false, err
 	}
 
-	return false, nil
+	return func() { _ = unix.Close(fd) }, false, nil
 }
 
 // jailWritten reports whether a file in a jail is owned by the account its VMM runs as.

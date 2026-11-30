@@ -129,3 +129,47 @@ func TestAGuestToldAnythingElseStaysHeld(t *testing.T) {
 		}
 	}
 }
+
+// A FORK ALREADY RELEASED IS RELEASED: its "released" at once is the answer, and it is
+// told nothing more.
+func TestAForkAlreadyReleasedIsReleased(t *testing.T) {
+	t.Parallel()
+
+	node, guest := net.Pipe()
+
+	told := make(chan string, 1)
+
+	go func() {
+		defer guest.Close()
+
+		if err := AnswerReleased(guest); err != nil {
+			t.Errorf("AnswerReleased: %v", err)
+		}
+
+		rest, err := io.ReadAll(guest)
+		if err != nil {
+			rest = []byte("unreadable: " + err.Error())
+		}
+
+		told <- string(rest)
+	}()
+
+	if err := ReleaseHeld(node); err != nil {
+		t.Fatalf("ReleaseHeld of a released fork: %v", err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if rest := <-told; rest != "" {
+		t.Errorf("a released fork was told %q", rest)
+	}
+
+	if err := ReleaseHeld(struct {
+		io.Reader
+		io.Writer
+	}{strings.NewReader("busy\n"), io.Discard}); !errors.Is(err, ErrNotHeld) {
+		t.Errorf("ReleaseHeld of a stranger = %v, want ErrNotHeld", err)
+	}
+}

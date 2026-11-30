@@ -57,6 +57,9 @@ func (p *Provider) RemoveGolden(ctx context.Context, snapshot string, want provi
 	}
 	defer held.close()
 
+	// WHAT A KILLED FETCH OR REMOVAL LEFT, on a node that may never capture to sweep it.
+	p.sweepStaging(held.path)
+
 	dirFD, err := openOwnedDir(held.fd, snapshot)
 	if err != nil {
 		if errors.Is(err, provider.ErrGoldenAbsent) {
@@ -247,12 +250,11 @@ func (p *Provider) ReclaimGolden(ctx context.Context, builder string) error {
 // want names, into the store beside its disk, so another node of the store can fetch
 // it.
 //
-// CHECKED UNDER THE PUBLISH LOCK, COPIED WITHOUT IT. The copy takes as long as the
-// guest's memory does, and a capture or a fetch waiting that long for the lock would
-// hold everything waiting behind it. A removal that runs during the copy renames the
-// directory away and unlinks its files, which either fails the copy or leaves rbd
-// reading the inode it opened, which is the golden's still; and a fetch digests what it
-// receives against the evidence either way.
+// CHECKED AND OPENED UNDER THE PUBLISH LOCK, COPIED WITHOUT IT. The copy takes as long
+// as the guest's memory does, and a capture or a fetch waiting that long for the lock
+// would hold everything waiting behind it. What is copied is read through the
+// descriptors opened while the golden was proved the one want names, so a removal or a
+// new publication under the name since changes nothing that is shared.
 func (p *Provider) ShareGolden(ctx context.Context, snapshot string, want provider.SnapshotEvidence) error {
 	if err := checkSnapshotName(snapshot); err != nil {
 		return err
@@ -263,28 +265,37 @@ func (p *Provider) ShareGolden(ctx context.Context, snapshot string, want provid
 		return err
 	}
 
-	statePath, memoryPath, raw, err := p.checkedForShare(ctx, snapshot, want)
+	state, memory, raw, err := p.openedForShare(ctx, snapshot, want)
 	if err != nil {
 		return err
 	}
+	defer state.f.Close()
+	defer memory.f.Close()
 
-	return store.ShareGoldenFiles(ctx, want.Builder, p.owner, statePath, memoryPath, raw)
+	return store.ShareGoldenFiles(ctx, want.Builder, p.owner, state.f, state.size, memory.f, memory.size, raw)
 }
 
-// checkedForShare proves, under the publish lock, that snapshot is the golden want
-// names and its files are published, and answers their paths and the record's bytes.
-func (p *Provider) checkedForShare(
+// sharedFile is a published file opened for a share, and its size.
+type sharedFile struct {
+	f    *os.File
+	size int64
+}
+
+// openedForShare proves, under the publish lock, that snapshot is the golden want names,
+// and opens its state and memory, each judged through its own descriptor as published
+// (regular, 0444, billet's), answering them with the record's bytes.
+func (p *Provider) openedForShare(
 	ctx context.Context, snapshot string, want provider.SnapshotEvidence,
-) (string, string, []byte, error) {
+) (sharedFile, sharedFile, []byte, error) {
 	held, err := p.openStore(ctx)
 	if err != nil {
-		return "", "", nil, err
+		return sharedFile{}, sharedFile{}, nil, err
 	}
 	defer held.close()
 
 	dirFD, err := openOwnedDir(held.fd, snapshot)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("firecracker: the snapshot %s: %w", snapshot, err)
+		return sharedFile{}, sharedFile{}, nil, fmt.Errorf("firecracker: the snapshot %s: %w", snapshot, err)
 	}
 
 	dir := os.NewFile(uintptr(dirFD), filepath.Join(held.path, snapshot))
@@ -292,23 +303,58 @@ func (p *Provider) checkedForShare(
 
 	record, raw, err := readCompatibilityBytes(dir, filepath.Join(dir.Name(), compatibilityFile))
 	if err != nil {
-		return "", "", nil, err
+		return sharedFile{}, sharedFile{}, nil, err
 	}
 
 	if err := record.expected(want, recordDigest(raw), p.owner, dir.Name()); err != nil {
-		return "", "", nil, err
+		return sharedFile{}, sharedFile{}, nil, err
 	}
 
-	// THE PATHS ARE IN BILLET'S STORE, in a directory nobody else can write
-	// (openOwnedDir), and each was judged read-only at its publication; rbd reads them
-	// by path.
+	opened := make([]sharedFile, 0, 2)
+
 	for _, file := range []string{snapshotStateFile, snapshotMemoryFile} {
-		if err := checkPublished(filepath.Join(dir.Name(), file)); err != nil {
-			return "", "", nil, err
+		f, err := openPublished(dir, file)
+		if err != nil {
+			for _, o := range opened {
+				o.f.Close()
+			}
+
+			return sharedFile{}, sharedFile{}, nil, err
 		}
+
+		opened = append(opened, f)
 	}
 
-	return filepath.Join(dir.Name(), snapshotStateFile), filepath.Join(dir.Name(), snapshotMemoryFile), raw, nil
+	return opened[0], opened[1], raw, nil
+}
+
+// openPublished opens one published file of a snapshot directory for reading, without
+// following a link or waiting on one that is not regular, and judges it through that
+// descriptor.
+func openPublished(dir *os.File, file string) (sharedFile, error) {
+	path := filepath.Join(dir.Name(), file)
+
+	fd, err := unix.Openat(int(dir.Fd()), file, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return sharedFile{}, refusalOrUnknown(int(dir.Fd()), file, path, err)
+	}
+
+	f := os.NewFile(uintptr(fd), path)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		f.Close()
+
+		return sharedFile{}, fmt.Errorf("firecracker: could not tell whether %s is published: %w", path, err)
+	}
+
+	if err := judgePublished(st, path); err != nil {
+		f.Close()
+
+		return sharedFile{}, err
+	}
+
+	return sharedFile{f: f, size: st.Size}, nil
 }
 
 // FetchGolden publishes here, as snapshot, the golden another node of this store
@@ -475,16 +521,13 @@ func (p *Provider) publishFetched(
 	}
 	defer unix.Close(storeFD)
 
-	staging, err := randomName(stagingPrefix)
+	staging, stagingFD, err := p.newFetchStaging(ctx, storeFD, snapshot)
 	if err != nil {
 		return err
 	}
+	defer unix.Close(stagingFD)
 
 	stagingPath := filepath.Join(storePath, staging)
-
-	if err := unix.Mkdirat(storeFD, staging, 0o700); err != nil {
-		return fmt.Errorf("firecracker: stage the fetched snapshot %s: %w", snapshot, err)
-	}
 
 	fail := func(err error) error {
 		if rmErr := os.RemoveAll(stagingPath); rmErr != nil {
@@ -492,18 +535,6 @@ func (p *Provider) publishFetched(
 		}
 
 		return err
-	}
-
-	stagingFD, err := unix.Openat(storeFD, staging, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fail(fmt.Errorf("firecracker: open the staged snapshot %s: %w", staging, err))
-	}
-	defer unix.Close(stagingFD)
-
-	// HELD UNTIL IT IS PUBLISHED OR REMOVED, so a sweep never takes a fetch that is
-	// still filling it; the descriptor's close releases it whatever happens.
-	if err := unix.Flock(stagingFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return fail(fmt.Errorf("firecracker: hold the staged snapshot %s: %w", staging, err))
 	}
 
 	if err := p.fetchInto(ctx, store, stagingFD, want, stateSize, memorySize); err != nil {
@@ -528,6 +559,10 @@ func (p *Provider) publishFetched(
 	}
 	defer held.close()
 
+	// WHAT A KILLED FETCH OR REMOVAL LEFT, on a node that may never capture to sweep
+	// it; this fetch's own staging is held, and passed over.
+	p.sweepStaging(held.path)
+
 	// ASKED AGAIN UNDER THE LOCK: a fetch of the same golden that took it first has
 	// published it by now, and this one is then already done.
 	if done, err := p.publishedAs(snapshot, want); done || err != nil {
@@ -548,6 +583,41 @@ func (p *Provider) publishFetched(
 	}
 
 	return nil
+}
+
+// newFetchStaging makes a staging directory for a fetch and takes its lock, both under
+// the store's publish lock, which it then lets go: a sweep (which runs only under that
+// lock) can never find the directory before it is held, and the fetch holds it, not the
+// publish lock, while it fills.
+func (p *Provider) newFetchStaging(ctx context.Context, storeFD int, snapshot string) (string, int, error) {
+	held, err := p.openStore(ctx)
+	if err != nil {
+		return "", -1, err
+	}
+	defer held.close()
+
+	staging, err := randomName(stagingPrefix)
+	if err != nil {
+		return "", -1, err
+	}
+
+	if err := unix.Mkdirat(storeFD, staging, 0o700); err != nil {
+		return "", -1, fmt.Errorf("firecracker: stage the fetched snapshot %s: %w", snapshot, err)
+	}
+
+	fd, err := unix.Openat(storeFD, staging, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return "", -1, errors.Join(fmt.Errorf("firecracker: open the staged snapshot %s: %w", staging, err),
+			os.RemoveAll(filepath.Join(held.path, staging)))
+	}
+
+	// HELD UNTIL IT IS PUBLISHED OR REMOVED; the descriptor's close lets it go.
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return "", -1, errors.Join(fmt.Errorf("firecracker: hold the staged snapshot %s: %w", staging, err),
+			unix.Close(fd), os.RemoveAll(filepath.Join(held.path, staging)))
+	}
+
+	return staging, fd, nil
 }
 
 // fetchInto copies a share's state and memory into new files in a staging directory,
@@ -588,7 +658,9 @@ func (p *Provider) fetchInto(
 
 	if err := store.FetchGoldenFiles(ctx, want.Builder, io.MultiWriter(files[0].file, files[0].hash),
 		io.MultiWriter(files[1].file, files[1].hash), stateSize, memorySize); err != nil {
-		return fmt.Errorf("firecracker: %w: fetch the golden %s: %w", errSnapshotNotExpected, want.Builder, err)
+		// NOT A REFUSAL OF THE GOLDEN: a store that timed out, a disk that filled or a
+		// share removed mid-copy says nothing about whether it is the golden named.
+		return fmt.Errorf("firecracker: fetch the golden %s: %w", want.Builder, err)
 	}
 
 	for _, f := range files {

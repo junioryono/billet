@@ -346,8 +346,12 @@ type fakeDisk struct {
 	// goldenList is what GoldenDisks answers.
 	goldenList []provider.GoldenDisk
 	// onShared runs inside SharedGolden, so a test can hold a fetch between reading a
-	// share and taking the store's lock.
+	// share and taking the store's lock, and onShare inside ShareGoldenFiles, before it
+	// reads, so a test can change the published golden under a share.
 	onShared func()
+	onShare  func()
+	// fetchErr fails FetchGoldenFiles after it is recorded.
+	fetchErr error
 }
 
 // fakeShare is one golden's files in the fake store.
@@ -382,18 +386,27 @@ func (d *fakeDisk) StoreID(context.Context) (string, error) {
 }
 
 func (d *fakeDisk) ShareGoldenFiles(
-	_ context.Context, builder, deployment, statePath, memoryPath string, record []byte,
+	_ context.Context, builder, deployment string, stateR io.Reader, stateSize int64, memoryR io.Reader,
+	memorySize int64, record []byte,
 ) error {
 	if err := d.storeCall("share", builder); err != nil {
 		return err
 	}
 
-	state, err := os.ReadFile(statePath)
+	d.mu.Lock()
+	hook := d.onShare
+	d.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	state, err := io.ReadAll(io.LimitReader(stateR, stateSize))
 	if err != nil {
 		return err
 	}
 
-	memory, err := os.ReadFile(memoryPath)
+	memory, err := io.ReadAll(io.LimitReader(memoryR, memorySize))
 	if err != nil {
 		return err
 	}
@@ -443,7 +456,12 @@ func (d *fakeDisk) FetchGoldenFiles(
 
 	d.mu.Lock()
 	share, ok := d.shares[builder]
+	fetchErr := d.fetchErr
 	d.mu.Unlock()
+
+	if fetchErr != nil {
+		return fetchErr
+	}
 
 	if !ok {
 		return fmt.Errorf("no share of %s", builder)
@@ -717,15 +735,18 @@ type fakeHold struct {
 	// at that moment.
 	beforeRelease func(instance string)
 	beforeHeld    func(instance string)
-	// loseReleased makes a released guest hang up without its "released", and then
-	// listen no more, as one whose answer was lost on the way.
-	loseReleased bool
-	released     bool
+	// loseReleased makes a released guest hang up without its "released", as one whose
+	// answer was lost on the way; vanishOnRelease makes the guest hang up on "release"
+	// without reading it and then listen no more, so nothing ever says it was released.
+	loseReleased    bool
+	vanishOnRelease bool
+	released        bool
+	vanished        bool
 }
 
 func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser, error) {
 	f.mu.Lock()
-	silent := f.silent || (f.loseReleased && f.released)
+	silent, released := f.silent || f.vanished, f.released
 	f.mu.Unlock()
 
 	if silent {
@@ -733,6 +754,23 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 	}
 
 	node, guest := net.Pipe()
+
+	// A RELEASED GUEST ANSWERS EVERY CONNECTION "released" (guesthold.ServeReleased).
+	if released {
+		go func() {
+			defer guest.Close()
+
+			// RECORDED BEFORE THE ANSWER, so a node that has read it has also been seen
+			// asking.
+			f.record("released again " + instance)
+
+			if err := guesthold.AnswerReleased(guest); err != nil {
+				f.record("unanswered " + instance)
+			}
+		}()
+
+		return node, nil
+	}
 
 	go func() {
 		defer guest.Close()
@@ -750,6 +788,18 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		}
 
 		f.record("held " + instance)
+
+		f.mu.Lock()
+		vanish := f.vanishOnRelease
+		f.mu.Unlock()
+
+		if vanish {
+			f.mu.Lock()
+			f.vanished = true
+			f.mu.Unlock()
+
+			return
+		}
 
 		line, err := guesthold.ReadLine(bufio.NewReader(guest))
 		if err != nil || line != guesthold.Release {

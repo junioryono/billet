@@ -26,23 +26,60 @@ const (
 )
 
 // Serve holds the guest: it answers every connection on vsock Port "held", one at a
-// time, and returns nil once one says "release". It returns ctx's error when ctx ends
-// first, and never returns early on what a connection said.
-func Serve(ctx context.Context, log *slog.Logger) error {
+// time, and once one says "release" returns the listener, still open, for its caller to
+// hand to ServeReleased. It returns ctx's error when ctx ends first, and never returns
+// early on what a connection said.
+func Serve(ctx context.Context, log *slog.Logger) (*os.File, error) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
-		return fmt.Errorf("guesthold: open a vsock socket: %w", err)
+		return nil, fmt.Errorf("guesthold: open a vsock socket: %w", err)
 	}
-	defer unix.Close(fd)
+
+	listener := os.NewFile(uintptr(fd), "vsock-hold")
 
 	if err := unix.Bind(fd, &unix.SockaddrVM{CID: unix.VMADDR_CID_ANY, Port: Port}); err != nil {
-		return fmt.Errorf("guesthold: bind vsock port %d: %w", Port, err)
+		return nil, errors.Join(fmt.Errorf("guesthold: bind vsock port %d: %w", Port, err), listener.Close())
 	}
 
 	if err := unix.Listen(fd, 1); err != nil {
-		return fmt.Errorf("guesthold: listen on vsock port %d: %w", Port, err)
+		return nil, errors.Join(fmt.Errorf("guesthold: listen on vsock port %d: %w", Port, err), listener.Close())
 	}
 
+	released, err := accepting(ctx, fd, log, func(stream *os.File) bool { return answerOne(stream, log) })
+	if err != nil || !released {
+		return nil, errors.Join(err, ctx.Err(), listener.Close())
+	}
+
+	return listener, nil
+}
+
+// ServeReleased answers every connection on a released guest's listener "released",
+// until ctx ends, so a node whose "released" was lost hears it when it asks again. It
+// closes the listener when it returns.
+func ServeReleased(ctx context.Context, listener *os.File, log *slog.Logger) error {
+	defer listener.Close()
+
+	_, err := accepting(ctx, int(listener.Fd()), log, func(stream *os.File) bool {
+		defer stream.Close()
+
+		if err := stream.SetDeadline(time.Now().Add(answerBound)); err == nil {
+			if err := AnswerReleased(stream); err != nil {
+				log.Info("a connection after the release ended early", "error", err)
+			}
+		}
+
+		return false
+	})
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return nil
+	}
+
+	return err
+}
+
+// accepting accepts connections on fd until ctx ends or answer reports true, handing
+// each to answer, and reports whether one did.
+func accepting(ctx context.Context, fd int, log *slog.Logger, answer func(*os.File) bool) (bool, error) {
 	for ctx.Err() == nil {
 		waiting := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 
@@ -52,7 +89,7 @@ func Serve(ctx context.Context, log *slog.Logger) error {
 		}
 
 		if err != nil {
-			return fmt.Errorf("guesthold: wait for a connection: %w", err)
+			return false, fmt.Errorf("guesthold: wait for a connection: %w", err)
 		}
 
 		// NON-BLOCKING, so the stream's deadline applies to its reads and writes.
@@ -76,12 +113,12 @@ func Serve(ctx context.Context, log *slog.Logger) error {
 			continue
 		}
 
-		if released := answerOne(os.NewFile(uintptr(conn), "vsock-hold"), log); released {
-			return nil
+		if answer(os.NewFile(uintptr(conn), "vsock-hold-connection")) {
+			return true, nil
 		}
 	}
 
-	return ctx.Err()
+	return false, ctx.Err()
 }
 
 // answerOne answers one connection, bounded, and reports whether it released the guest.

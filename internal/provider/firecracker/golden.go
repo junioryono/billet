@@ -40,9 +40,13 @@ type GoldenRootDisk interface {
 type GoldenFileStore interface {
 	// StoreID names the store.
 	StoreID(ctx context.Context) (string, error)
-	// ShareGoldenFiles copies a golden's published state and memory, with its record,
-	// into the store beside its disk; idempotent.
-	ShareGoldenFiles(ctx context.Context, builder, deployment, statePath, memoryPath string, record []byte) error
+	// ShareGoldenFiles copies a golden's state and memory, read from state and memory
+	// (exactly stateSize and memorySize bytes), with its record, into the store beside
+	// its disk; idempotent.
+	ShareGoldenFiles(
+		ctx context.Context, builder, deployment string, state io.Reader, stateSize int64, memory io.Reader,
+		memorySize int64, record []byte,
+	) error
 	// SharedGolden reads a share before anything is copied: its record, the deployment
 	// that shared it and the exact size of each file.
 	SharedGolden(ctx context.Context, builder string) ([]byte, string, int64, int64, error)

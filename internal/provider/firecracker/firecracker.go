@@ -618,6 +618,14 @@ func (p *Provider) Restore(
 			spec.Name)
 	}
 
+	// A FORK'S CACHES ATTACH AFTER IT RUNS (VolumeAttacher), into the empty slots its
+	// golden declared: a volume named before boot would be opened by the VMM under a
+	// guest kernel that believes the slot empty.
+	if len(spec.Volumes) != 0 {
+		return nil, fmt.Errorf("firecracker: %s names %d cache volumes before boot, and a fork attaches its "+
+			"caches once it runs", spec.Name, len(spec.Volumes))
+	}
+
 	// NEVER GROWN. A restored guest's kernel already has the root filesystem mounted
 	// at the size it had when the snapshot was taken; resizing it underneath would
 	// change a filesystem the guest believes it knows.
@@ -830,7 +838,13 @@ func (p *Provider) launch(
 	ctx context.Context, j jail, spec provider.Spec, device, kernel string, res resources, snapshot string,
 	want provider.SnapshotEvidence,
 ) (*Instance, error) {
-	if err := p.build(j, device, kernel, res, spec.Volumes, spec.CacheEndpoint != ""); err != nil {
+	// EVERY CACHE SLOT ON A GOLDEN AND ON EVERY FORK OF ONE: a golden build declares
+	// them all as empty placeholders, since a fork's cache attaches through slots the
+	// golden's devices already have, and a restored VMM reopens each by the path the
+	// state file names (ADR-017's unused drive slot).
+	slotted := spec.CacheEndpoint != "" || snapshot != "" || spec.Workload == provider.WorkloadGoldenBuild
+
+	if err := p.build(j, device, kernel, res, spec.Volumes, slotted); err != nil {
 		return nil, err
 	}
 
@@ -1258,7 +1272,7 @@ func (p *Provider) configure(
 	}
 
 	slots := len(spec.Volumes)
-	if spec.CacheEndpoint != "" {
+	if spec.CacheEndpoint != "" || spec.Workload == provider.WorkloadGoldenBuild {
 		slots = provider.MaxVolumes
 	}
 
