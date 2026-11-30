@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -1106,5 +1107,46 @@ func TestAStagingThroughALinkToNothingIsRefused(t *testing.T) {
 
 	if len(d.tools.calls) != 0 {
 		t.Fatalf("the pull acted before refusing: %v", d.tools.calls)
+	}
+}
+
+// A PART MADE WHILE THE STAGING IS RESOLVED resolves, and an answer about a part other
+// than "not there" is never read as a part still to be made.
+func TestAStagingResolvesThroughAPartMadeMeanwhile(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	staging := filepath.Join(base, "staging")
+	resolve, lstat := resolveLinks, lstatPath
+
+	t.Cleanup(func() { resolveLinks, lstatPath = resolve, lstat })
+
+	// Made between the first resolve and the look at it.
+	lstatPath = func(path string) (os.FileInfo, error) {
+		if path == staging {
+			if err := os.Mkdir(staging, 0o700); err != nil {
+				return nil, err
+			}
+		}
+
+		return lstat(path)
+	}
+
+	if got, err := resolveExisting(staging); err != nil || got != staging {
+		t.Fatalf("a staging made meanwhile resolved as %q, %v", got, err)
+	}
+
+	lstatPath = func(path string) (os.FileInfo, error) {
+		if path == filepath.Join(base, "unreadable") {
+			return nil, fs.ErrPermission
+		}
+
+		return lstat(path)
+	}
+
+	if got, err := resolveExisting(filepath.Join(base, "unreadable", "staging")); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("a part that could not be read resolved as %q, %v", got, err)
 	}
 }

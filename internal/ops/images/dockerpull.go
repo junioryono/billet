@@ -155,7 +155,7 @@ func resolveExisting(path string) (string, error) {
 	var rest []string
 
 	for dir := path; ; dir = filepath.Dir(dir) {
-		resolved, err := filepath.EvalSymlinks(dir)
+		resolved, err := resolveLinks(dir)
 		if err == nil {
 			return filepath.Join(append([]string{resolved}, rest...)...), nil
 		}
@@ -164,14 +164,39 @@ func resolveExisting(path string) (string, error) {
 			return "", err
 		}
 
-		// A LINK TO NOTHING is there, and is not a part still to be made.
-		if _, lerr := os.Lstat(dir); lerr == nil {
+		// ONLY A PART THAT IS NOT THERE is a part still to be made; any other answer
+		// about it could not tell.
+		info, lerr := lstatPath(dir)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			rest = append([]string{filepath.Base(dir)}, rest...)
+
+			continue
+		}
+
+		if lerr != nil {
+			return "", fmt.Errorf("cannot read %s: %w", dir, lerr)
+		}
+
+		// THERE AFTER ALL: made since it was resolved, which resolving again settles, or
+		// a link to nothing, which is refused.
+		if resolved, err := resolveLinks(dir); err == nil {
+			return filepath.Join(append([]string{resolved}, rest...)...), nil
+		}
+
+		if info.Mode()&fs.ModeSymlink != 0 {
 			return "", fmt.Errorf("%s is a link to something that is not there", dir)
 		}
 
-		rest = append([]string{filepath.Base(dir)}, rest...)
+		return "", fmt.Errorf("%s changed while it was being resolved", dir)
 	}
 }
+
+// resolveLinks and lstatPath are the two reads resolveExisting makes, seams so a test
+// can change the path between them.
+var (
+	resolveLinks = filepath.EvalSymlinks
+	lstatPath    = os.Lstat
+)
 
 // refuseFirecrackerFlags refuses the pull's flags that name a Firecracker generation's
 // handling, by name, rather than ignore them.
@@ -850,8 +875,8 @@ func mountGoneElsewhere(left containerimage.Mount, record string) (string, error
 
 	return "", fmt.Errorf("it was taken in mount namespace %s, which this process is not in, so whether it is "+
 		"still mounted cannot be told from here: if a pull run by hand took it, run `sudo billet images reap` "+
-		"from a shell on the host; if the refresh timer took it, only a reboot proves it gone, after which "+
-		"%s is cleared by itself", left.Namespace, record)
+		"from a shell on the host; if the refresh timer took it, only a reboot proves it gone, and the "+
+		"first pull or reap after it clears %s", left.Namespace, record)
 }
 
 // mountAndImport is importRootfs between its mount point and its unmount.
