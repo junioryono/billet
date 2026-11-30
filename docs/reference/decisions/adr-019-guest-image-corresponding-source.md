@@ -57,7 +57,7 @@ The first full fetch, on 2026-10-21, ran against the manifest of guest image bui
 
 **A written offer.** GPLv2's 3(b) allows it, and many vendors of embedded images use it. But it is a three-year promise by the maintainer to supply source on request. That source would have to be kept anyway, outliving the release it was offered for, so it is the same work with an obligation added.
 
-**Publishing no image, as GitHub does.** GitHub publishes only the Packer template and lets nobody download its image, and Blacksmith runs its images as a service and publishes none. Either way leaves no corresponding-source question. billet's design builds one image centrally rather than once per node, which ADR-005 and ADR-014 record. Each deployment rebuilding the image would cost every operator the hours-long build to avoid 3.4 GB of source per release.
+**Publishing no image, as GitHub does.** GitHub publishes only the Packer template and lets nobody download its image, which leaves no corresponding-source question. billet's design builds one image centrally rather than once per node, which ADR-005 and ADR-014 record. Each deployment rebuilding the image would cost every operator the hours-long build to avoid 3.4 GB of source per release.
 
 **Publishing source only for `gnu` rows.** A package with no copyright file could be under anything. Treating could-not-tell as not GNU is the collapse billet's checks refuse elsewhere.
 

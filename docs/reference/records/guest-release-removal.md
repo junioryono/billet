@@ -62,3 +62,5 @@ These 19 releases were deleted with `gh release delete` at about 20:20 UTC, minu
 ## Decided by
 
 The maintainer asked, on 2026-10-21, for #584 to be finished comprehensively, deciding open questions from research and from what GitHub and Blacksmith do. Neither GitHub nor Blacksmith publishes its runner image: GitHub publishes only the template, and its maintainers cite the licenses. Removing what billet may not redistribute, once a replacement that may be redistributed existed, follows from that.
+
+Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith.
