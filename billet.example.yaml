@@ -51,7 +51,7 @@
 # this one file:
 #
 #   billet server --config ./billet.yaml     # the control plane
-#   billet node   --config ./billet.yaml     # the compute host
+#   billet node --config ./billet.yaml       # the compute host
 #
 # They talk over the loopback address below. Nothing is exposed to the network
 # and no certificates are involved — a control plane listening only on loopback

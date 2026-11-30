@@ -33,7 +33,7 @@ Once billet is running and a tier carries what a job needs, the job moves over b
 
 ## Why billet
 
-- **Your machines first, the cloud for the rest.** A tier can list `[firecracker, ec2]`: billet fills your own machines, then starts EC2 instances under the same label. With the control plane in AWS, new jobs keep going to EC2 while your machines are down; a job that was running on them has to be re-run.
+- **Your machines first, the cloud for the rest.** A tier can list `[firecracker, ec2]`: billet fills your own machines first and starts EC2 instances under the same label for the rest, so a busy day spills into the cloud and your workflows stay the same.
 - **A fresh VM for every job.** Firecracker microVMs on Linux, tart VMs on Apple Silicon and one EC2 instance per job, each destroyed when the job ends.
 - **macOS on the Macs you already have.** tart runs macOS and arm64 Linux jobs; a real Xcode build has run in one. AWS CodeBuild's Mac fleet can run macOS jobs too, alone or behind your Macs.
 - **Caches next to the jobs.** On Firecracker hosts and EC2, Docker layers and images, sticky disks and `actions/cache` are served from storage at the same site. Workflows keep using `actions/cache` unchanged.
@@ -68,7 +68,7 @@ billet github-app create --org your-org --config ~/billet.yaml             # cre
 billet check --config ~/billet.yaml                                        # proves the credential and the config
 
 billet server --config ~/billet.yaml   # the control plane; and in a second terminal:
-billet node   --config ~/billet.yaml   # the machine that runs jobs
+billet node --config ~/billet.yaml     # the machine that runs jobs
 ```
 
 Then change one line in a workflow:
@@ -97,31 +97,34 @@ Pushes and pull requests run on your machine, in a fresh container each. `--acce
 
 ## Backends
 
-| Backend | Runs on | Boundary | Fork pull requests |
-|---|---|---|---|
-| `firecracker` | Linux with KVM and Ceph | a microVM under the jailer: its own kernel, chroot, uid, cgroup, seccomp | with a separate untrusted bridge |
-| `tart` | Apple Silicon | a VM under Apple's hypervisor; macOS or arm64 Linux guests | with softnet isolation |
-| `ec2` | AWS | one instance per job, destroyed with it | with a separate security group |
-| `codebuild` | AWS | one build per job on managed hosts, Linux or Apple Silicon | refused |
-| `docker` | anywhere with Docker | a container sharing the host kernel | refused; private repositories' pull requests only with `untrusted_isolation: shared-kernel` |
+| Backend | Runs on | Jobs at once | Boundary | Fork pull requests |
+|---|---|---|---|---|
+| `firecracker` | Linux with KVM and Ceph | as many as the host's vCPU and memory hold | a microVM under the jailer: its own kernel, chroot, uid, cgroup, seccomp | with a separate untrusted bridge |
+| `tart` | Apple Silicon | as many as the Mac's vCPU and memory hold; macOS guests also share the Mac's `macos_vm_limit` (default 2, Apple's licence) | a VM under Apple's hypervisor; macOS or arm64 Linux guests | with softnet isolation |
+| `docker` | anywhere with Docker | as many as the host's vCPU and memory hold | a container sharing the host kernel | refused; private repositories' pull requests only with `untrusted_isolation: shared-kernel` |
+| `ec2` | AWS | one instance per job | one instance per job, destroyed with it | with a separate security group |
+| `codebuild` | AWS | one build per job, within the fleet's capacity or the account's concurrency quota | one build per job on managed hosts, Linux or Apple Silicon | refused |
+
+On your own machines a job takes its tier's vCPU and memory from the host's budget, and billet starts another wherever that budget still fits one, so one server runs many jobs side by side. Every backend also holds each tier to its `max_concurrent` and the deployment's resource ceiling, and a job that is starting or being torn down still counts.
 
 Storage is a property of the site: a Ceph pool for Firecracker hosts, EBS snapshots with an S3 pointer for EC2. The ledger is SQLite on local disk by default, or PostgreSQL when the controller should be rebuildable rather than restored.
 
 ## How it works
 
 ```text
-                 GitHub  ◄── outbound long-poll only; nothing inbound
-                    ▲
-              ┌─────┴──────┐
-              │   server   │   scale-set listeners · capacity ledger · scheduler
-              └─────┬──────┘
-                    │  nodes dial OUT over mTLS (plain HTTP on loopback)
-        ┌───────────┼──────────────┬───────────────┐
-        ▼           ▼              ▼               ▼
-   ┌──────────┐ ┌──────────┐ ┌───────────┐ ┌────────────┐
-   │bare metal│ │ Apple Si │ │    EC2    │ │  CodeBuild │
-   │firecracker│ │   tart   │ │ per job   │ │  per job   │
-   └──────────┘ └──────────┘ └───────────┘ └────────────┘
+                                       GitHub  ◄── billet polls out; nothing inbound
+                                          ▲
+                                   ┌──────┴──────┐
+                                   │    server   │  listeners · ledger · scheduler
+                                   └──────┬──────┘
+                                          │  nodes dial out over mTLS (plain HTTP on loopback)
+          ┌───────────────┬───────────────┼───────────────┬───────────────┐
+          ▼               ▼               ▼               ▼               ▼
+   ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+   │ firecracker │ │     tart    │ │    docker   │ │     ec2     │ │  codebuild  │
+   │ Linux + KVM │ │Apple Silicon│ │   any host  │ │     AWS     │ │     AWS     │
+   │ many at once│ │ many at once│ │ many at once│ │ 1 VM per job│ │  1 per job  │
+   └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘
 ```
 
 One binary, two roles:

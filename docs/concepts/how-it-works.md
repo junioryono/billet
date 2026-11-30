@@ -3,18 +3,19 @@
 One binary, two roles, and a wire between them.
 
 ```text
-                 GitHub  ◄── outbound long-poll only; nothing inbound
-                    ▲
-              ┌─────┴──────┐
-              │   server   │   the control plane: scale-set listeners, capacity ledger, scheduler
-              └─────┬──────┘
-                    │  nodes dial OUT, over mTLS (plain HTTP on loopback)
-        ┌───────────┼──────────────┬───────────────┐
-        ▼           ▼              ▼               ▼
-   ┌──────────┐ ┌──────────┐ ┌───────────┐ ┌────────────┐
-   │bare metal│ │ Apple Si │ │    EC2    │ │  CodeBuild │
-   │firecracker│ │   tart   │ │ per job   │ │  per job   │
-   └──────────┘ └──────────┘ └───────────┘ └────────────┘
+                                       GitHub  ◄── billet polls out; nothing inbound
+                                          ▲
+                                   ┌──────┴──────┐
+                                   │    server   │  listeners · ledger · scheduler
+                                   └──────┬──────┘
+                                          │  nodes dial out over mTLS (plain HTTP on loopback)
+          ┌───────────────┬───────────────┼───────────────┬───────────────┐
+          ▼               ▼               ▼               ▼               ▼
+   ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
+   │ firecracker │ │     tart    │ │    docker   │ │     ec2     │ │  codebuild  │
+   │ Linux + KVM │ │Apple Silicon│ │   any host  │ │     AWS     │ │     AWS     │
+   │ many at once│ │ many at once│ │ many at once│ │ 1 VM per job│ │  1 per job  │
+   └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘ └─────────────┘
 ```
 
 ## The two roles
