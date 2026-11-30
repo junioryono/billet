@@ -848,37 +848,60 @@ type tier struct {
 	memory config.ByteSize
 }
 
-// ubuntuTierLabel names a generated Linux tier the way GitHub and hosted-runner
+// linuxTierLabel names a generated Linux tier the way GitHub and hosted-runner
 // vendors name theirs: the size, then the guest's OS and release, then `-arm` for
-// an arm64 guest (billet-4vcpu-ubuntu-2404, billet-4vcpu-ubuntu-2404-arm). Every
-// Linux guest init generates a tier for is Ubuntu 24.04: the published Firecracker
-// generations, the EC2 AMI and the default runner container.
-func ubuntuTierLabel(vcpu int, goarch string) string {
-	label := fmt.Sprintf("billet-%dvcpu-ubuntu-2404", vcpu)
-	if arch, _ := config.HostArch(goarch); arch == config.ArchARM64 {
+// an arm64 guest (billet-4vcpu-ubuntu-2404, billet-4vcpu-ubuntu-2404-arm).
+//
+// THE RELEASE IS CLAIMED ONLY FOR AN IMAGE KNOWN TO BE IT. A job picks a label to
+// get a release, so a custom image of unknown release is `linux`, never a guess.
+func linuxTierLabel(vcpu int, ubuntu2404 bool, arch config.Arch) string {
+	label := fmt.Sprintf("billet-%dvcpu-linux", vcpu)
+	if ubuntu2404 {
+		label = fmt.Sprintf("billet-%dvcpu-ubuntu-2404", vcpu)
+	}
+
+	if arch == config.ArchARM64 {
 		label += "-arm"
 	}
 
 	return label
 }
 
+// isUbuntu2404 reports whether a docker or firecracker tier's image is one billet
+// knows is Ubuntu 24.04: the default runner container, or one of billet's own
+// published guest images.
+func isUbuntu2404(provider config.ProviderKind, image string) bool {
+	switch provider {
+	case config.ProviderDocker:
+		return image == DefaultRunnerImage
+	case config.ProviderFirecracker:
+		return strings.HasPrefix(image, "ubuntu-2404-")
+	default:
+		return false
+	}
+}
+
 // tiers keeps every shape that could run on its own under the ceiling, labelled
-// for a guest of goarch (empty for this machine's).
+// for p's image on a guest of p's architecture.
 //
 // CATALOGUE ENTRIES SHARE CAPACITY AT ADMISSION. Summing their sizes here would
 // delete a runnable label merely because another label could use the same room.
 // A host below the ladder still gets one tier sized to its usable ceiling.
-func tiers(ceilVCPU int, ceilMemory config.ByteSize, goarch string) []tier {
+func tiers(ceilVCPU int, ceilMemory config.ByteSize, p Params) []tier {
+	goarch := p.GOARCH
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
+
+	arch, _ := config.HostArch(goarch)
+	ubuntu := isUbuntu2404(p.Provider, p.Image)
 
 	var fit []tier
 
 	for _, vcpu := range tierLadder {
 		memory := config.ByteSize(vcpu) * tierMemoryPerVCPU
 		if vcpu <= ceilVCPU && memory <= ceilMemory {
-			fit = append(fit, tier{label: ubuntuTierLabel(vcpu, goarch), vcpu: vcpu, memory: memory})
+			fit = append(fit, tier{label: linuxTierLabel(vcpu, ubuntu, arch), vcpu: vcpu, memory: memory})
 		}
 	}
 
@@ -887,7 +910,7 @@ func tiers(ceilVCPU int, ceilMemory config.ByteSize, goarch string) []tier {
 	}
 
 	return []tier{{
-		label:  ubuntuTierLabel(ceilVCPU, goarch),
+		label:  linuxTierLabel(ceilVCPU, ubuntu, arch),
 		vcpu:   ceilVCPU,
 		memory: min(ceilMemory, config.ByteSize(ceilVCPU)*tierMemoryPerVCPU),
 	}}
@@ -1224,7 +1247,7 @@ func renderConfig(p Params, trusted bool, appID, installationID int) string {
 		tierBlock = renderTartTiers(p.tartCatalogue, p, trusted)
 		tierIntro = tartTierIntro(trusted)
 	} else {
-		tierBlock = renderTiers(tiers(ceilVCPU, ceilMemory, p.GOARCH), p, trusted)
+		tierBlock = renderTiers(tiers(ceilVCPU, ceilMemory, p), p, trusted)
 	}
 
 	if p.Provider == config.ProviderFirecracker {
@@ -1415,9 +1438,24 @@ func (p Params) validateEC2(trusted bool) error {
 // shape). A shape larger than the ceiling is skipped rather than made into a tier
 // that validation would refuse. Shapes that share a vcpu count collapse to one
 // tier, because a tier label must be unique and the size is what a job asks for.
+//
+// The label is Ubuntu 24.04 because the AMI `billet ami build` makes is, and
+// `-arm` only when every declared shape is arm64: one AMI is one architecture,
+// and a label per shape would advertise an arm64 tier that placement could
+// satisfy with an x64 shape of the same size.
 func ec2Tiers(shapes []config.EC2InstanceType, ceilVCPU int, ceilMemory config.ByteSize) []tier {
+	arch := config.ArchX64
+	if len(shapes) > 0 {
+		arch = config.ArchARM64
+		for i := range shapes {
+			if shapes[i].Arch != config.ArchARM64 {
+				arch = config.ArchX64
+			}
+		}
+	}
+
 	return remoteTiers(shapes, ceilVCPU, ceilMemory, func(s config.RemoteShape) string {
-		return ubuntuTierLabel(s.VCPU, string(s.Arch))
+		return linuxTierLabel(s.VCPU, true, arch)
 	})
 }
 

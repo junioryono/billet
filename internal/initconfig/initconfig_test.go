@@ -19,6 +19,7 @@ func dockerParams() Params {
 		Org:         "acme",
 		Provider:    config.ProviderDocker,
 		Image:       DefaultRunnerImage,
+		GOARCH:      "amd64",
 		VCPU:        8,
 		Memory:      16 * config.GiB,
 		RunnerGroup: trialGroup,

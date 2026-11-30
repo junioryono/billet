@@ -179,13 +179,13 @@ tiers:
     vcpu: 6
     memory: 24GiB                   # never below 4GiB; the hypervisor refuses
     image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
-  - label: billet-4vcpu-linux-arm
+  - label: billet-4vcpu-ubuntu-2404-arm
     provider: tart
     guest_os: linux
     node: mac-mini-1
     vcpu: 4
     memory: 8GiB
-    image: ghcr.io/cirruslabs/ubuntu-runner-arm64:latest
+    image: ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04
 ```
 
 A moving image tag is resolved to its pulled digest before every clone, so what a job ran is always answerable. The published `ghcr.io/cirruslabs/ubuntu` base image carries neither the runner nor Docker; `ubuntu-runner-arm64` carries both. What is still open on a Mac: billet-built guest images with `@verified` promotion, and a cache (`node.cache` is refused there today).

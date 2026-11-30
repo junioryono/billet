@@ -41,8 +41,69 @@ const (
 	// tier do the two things a macOS guest on Apple's hypervisor cannot — build a
 	// container image, and reach a service container. 11.3GB compressed against a
 	// 40GB virtual disk.
-	DefaultTartLinuxImage = "ghcr.io/cirruslabs/ubuntu-runner-arm64:latest"
+	//
+	// PINNED TO A RELEASE, not :latest, so the tier's label can name the release
+	// it boots and keep naming it truthfully when cirruslabs moves :latest.
+	DefaultTartLinuxImage = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 )
+
+// macOSReleases is the macOS version each release codename names, as cirruslabs
+// spells it in an image's name (macos-tahoe-xcode) or tag (macos-runner:tahoe).
+var macOSReleases = map[string]string{
+	"golden-gate": "27",
+	"tahoe":       "26",
+	"sequoia":     "15",
+	"sonoma":      "14",
+	"ventura":     "13",
+	"monterey":    "12",
+}
+
+// imageNameAndTag splits an image reference's last path segment into its name
+// and tag, ignoring a digest.
+func imageNameAndTag(image string) (string, string) {
+	last := image[strings.LastIndex(image, "/")+1:]
+	last, _, _ = strings.Cut(last, "@")
+	name, tag, _ := strings.Cut(last, ":")
+
+	return name, tag
+}
+
+// tartMacOSLabel names a generated macOS tier the way GitHub names its runners:
+// the size, then `macos`, then the release when the image's name says it
+// (billet-4vcpu-macos-27). An image whose name does not claims no release.
+func tartMacOSLabel(vcpu int, image string) string {
+	name, tag := imageNameAndTag(image)
+	for codename, version := range macOSReleases {
+		if strings.HasPrefix(name, "macos-"+codename+"-") || name == "macos-"+codename || tag == codename {
+			return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, version)
+		}
+	}
+
+	return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
+}
+
+// tartLinuxLabel names a generated arm64 Linux tier: Ubuntu and its release when
+// the image is an Ubuntu image tagged with one (ubuntu-runner-arm64:24.04 is
+// billet-4vcpu-ubuntu-2404-arm), plain `linux` otherwise.
+func tartLinuxLabel(vcpu int, image string) string {
+	name, tag := imageNameAndTag(image)
+	if major, minor, ok := strings.Cut(tag, "."); ok && strings.HasPrefix(name, "ubuntu") &&
+		len(major) == 2 && len(minor) == 2 && isDigits(major) && isDigits(minor) {
+		return fmt.Sprintf("billet-%dvcpu-ubuntu-%s%s-arm", vcpu, major, minor)
+	}
+
+	return fmt.Sprintf("billet-%dvcpu-linux-arm", vcpu)
+}
+
+func isDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+
+	return s != ""
+}
 
 // TartParams is what an Apple-silicon config needs and billet cannot detect.
 type TartParams struct {
@@ -342,18 +403,6 @@ func tartNoRoomForLinux(vcpu int, memory config.ByteSize) error {
 		vcpu, memory)
 }
 
-// tartMacOSLabel names a generated macOS tier the way GitHub names its runners:
-// the size, then `macos`, then the release where init knows it, which is only for
-// the default image (billet-4vcpu-macos-26). An image the operator chose may be
-// any release, so its label claims none.
-func tartMacOSLabel(vcpu int, image string) string {
-	if image == DefaultTartMacOSImage {
-		return fmt.Sprintf("billet-%dvcpu-macos-26", vcpu)
-	}
-
-	return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
-}
-
 // tartMacOSTier keeps the generator's preferred Xcode shape when it fits alone.
 //
 // ONE DEFAULT SHAPE IS A GENERATOR CHOICE, not a partition of the host's slots.
@@ -414,7 +463,7 @@ func tartLinuxTiers(p Params, vcpuBudget int, memoryBudget config.ByteSize) []ta
 	build := func(vcpu int, memory config.ByteSize) tartTier {
 		return tartTier{
 			tier: tier{
-				label:  fmt.Sprintf("billet-%dvcpu-linux-arm", vcpu),
+				label:  tartLinuxLabel(vcpu, p.Tart.LinuxImage),
 				vcpu:   vcpu,
 				memory: memory,
 			},
