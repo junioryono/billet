@@ -777,6 +777,18 @@ node:
     #
     # cpu_placement: spread
 
+    # THE RANGE A WORKSPACE'S VETH TAKES A /30 OF (ADR-017, #510): each workspace
+    # runs in a network namespace of its own with its golden's address, joined to
+    # the host by a veth named bw-<n>. A /18 or wider; no default, because any
+    # range a default named might be yours or an overlay this host is reached on.
+    # Absent, this node runs no workspace. One that overlaps an address on this
+    # host refuses the node, and so does a device named bw-* that is not one of
+    # billet's veths. A route that takes the range from the veths refuses each
+    # workspace; whatever its list names, a workspace never reaches a private,
+    # shared or link-local range.
+    #
+    # workspace_network: 10.231.0.0/18
+
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on
     # this node's dm-thin pool over a read-only clone of its generation, so a
