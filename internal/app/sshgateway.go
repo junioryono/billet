@@ -37,14 +37,17 @@ const (
 	sshHostKeyName = "ssh_host_ed25519_key"
 	// maxSSHHostKey bounds reading one.
 	maxSSHHostKey = 64 << 10
-	// admissionFor is how long an answer that read GitHub is kept, a refusal included, so
-	// a client retrying or a stranger naming a running lease costs a few reads a minute at
-	// most; and couldNotTellFor how long one that could not tell is, which a moment may
-	// change. An answer the ledger alone gave is not kept: it cost no read of GitHub, and
-	// kept it would let names nobody holds push out the answers that did.
+	// attemptFor is how long what a run attempt says is kept: for the lease's life in
+	// practice, since the attempt a job ran in never changes. admissionFor is how long an
+	// account's keys and a user's permission are kept, a refusal included, and
+	// couldNotTellFor how long an answer that could not tell is, which a moment may change.
+	// The ledger's own answers are read afresh every time and never kept: they cost nothing
+	// billet spends elsewhere, and kept they would let names nobody holds push out the
+	// answers that read GitHub.
+	attemptFor      = time.Hour
 	admissionFor    = time.Minute
 	couldNotTellFor = 10 * time.Second
-	// maxAdmissions bounds the answers kept.
+	// maxAdmissions bounds the answers of each kind kept.
 	maxAdmissions = 512
 	// admitWait bounds one admission's reads, whoever is waiting on it.
 	admitWait = 20 * time.Second
@@ -73,6 +76,14 @@ type accountKeys interface {
 // gatewayAuthority decides who may open a terminal in a lease's VM: the GitHub user who
 // triggered the run attempt the job ran in, with write access to its repository now, on a
 // trusted tier that sets debug.ssh. EVERY STEP THAT CANNOT TELL REFUSES.
+//
+// WHAT A STRANGER CAN MAKE IT READ IS BOUNDED. Admit is asked before a client proves it holds
+// any key, so a stranger who names a running lease from a public job's log can make it ask
+// as often as they like: it reads the ledger, which costs nothing billet spends elsewhere,
+// the run attempt once for the lease's life, since the attempt a job ran in never changes,
+// and the account's keys page, which is GitHub's web host and draws nothing from the
+// installation's budget. The permission, a REST read every minute, is Authorize's, which is
+// asked only of a client that has proved it holds one of those keys.
 type gatewayAuthority struct {
 	// stop ends the reads in flight: they live as long as the gateway, never as one
 	// caller does.
@@ -83,17 +94,28 @@ type gatewayAuthority struct {
 	keys    accountKeys
 	now     func() time.Time
 
-	flight singleflight.Group
+	flight   singleflight.Group
+	inflight sync.WaitGroup
 
-	mu      sync.Mutex
-	answers map[string]admissionAnswer
+	mu       sync.Mutex
+	attempts map[string]kept[attemptAnswer]
+	keysOf   map[string]kept[[]string]
+	permits  map[string]kept[struct{}]
 }
 
-// admissionAnswer is one kept answer and until when it holds.
-type admissionAnswer struct {
-	admission sshattach.Admission
-	err       error
-	until     time.Time
+// kept is one answer a read gave and until when it holds.
+type kept[T any] struct {
+	value T
+	err   error
+	until time.Time
+}
+
+// attemptAnswer is what the run attempt a lease's job ran in says of it, and the App client
+// of the target it was read through.
+type attemptAnswer struct {
+	owner, repository string
+	actor             billetgithub.Actor
+	records           attachRecords
 }
 
 func newGatewayAuthority(stop <-chan struct{}, cfg *config.Config, jobs gatewayLedger, targets []server.Target,
@@ -105,24 +127,33 @@ func newGatewayAuthority(stop <-chan struct{}, cfg *config.Config, jobs gatewayL
 	}
 
 	return &gatewayAuthority{stop: stop, cfg: cfg, jobs: jobs, targets: byName, keys: keys, now: time.Now,
-		answers: map[string]admissionAnswer{}}
+		attempts: map[string]kept[attemptAnswer]{}, keysOf: map[string]kept[[]string]{},
+		permits: map[string]kept[struct{}]{}}
 }
 
-// Admit answers whose keys may open a terminal in the lease's VM, from a kept answer while
-// it holds, and otherwise from one read in flight per lease.
-func (g *gatewayAuthority) Admit(ctx context.Context, leaseID string) (sshattach.Admission, error) {
-	g.mu.Lock()
-	kept, ok := g.answers[leaseID]
-	g.mu.Unlock()
+// wait returns once every read in flight has, which a gateway that has stopped asks.
+func (g *gatewayAuthority) wait() { g.inflight.Wait() }
 
-	if ok && g.now().Before(kept.until) {
-		return kept.admission, kept.err
+// keptRead answers from m[key] while it holds, and otherwise from one read in flight per
+// key, which looks again first, so two callers missing at once read once. What the read
+// answers is kept for keepFor of it, and not kept when that is zero. The read runs under
+// the gateway's bound, never one caller's: a caller that gives up must not fail the others
+// waiting on it, and a gateway that stops ends it.
+func keptRead[T any](ctx context.Context, g *gatewayAuthority, m map[string]kept[T], key string,
+	keepFor func(error) time.Duration, read func(context.Context) (T, error),
+) (T, error) {
+	if k, ok := lookupKept(g, m, key); ok {
+		return k.value, k.err
 	}
 
-	result := g.flight.DoChan(leaseID, func() (any, error) {
-		// THE GATEWAY'S BOUND, NOT THE FIRST CALLER'S: a caller that gives up must not
-		// fail every other caller waiting on the same read, and a gateway that stops ends
-		// the read.
+	result := g.flight.DoChan(key, func() (any, error) {
+		g.inflight.Add(1)
+		defer g.inflight.Done()
+
+		if k, ok := lookupKept(g, m, key); ok {
+			return k.value, k.err
+		}
+
 		readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), admitWait)
 		defer cancel()
 
@@ -137,57 +168,75 @@ func (g *gatewayAuthority) Admit(ctx context.Context, leaseID string) (sshattach
 			}
 		}()
 
-		admission, readGitHub, err := g.admit(readCtx, leaseID)
-		if readGitHub {
-			g.keep(leaseID, admission, err)
+		value, err := read(readCtx)
+		if d := keepFor(err); d > 0 {
+			keep(g, m, key, kept[T]{value: value, err: err, until: g.now().Add(d)})
 		}
 
-		return admission, err
+		return value, err
 	})
+
+	var zero T
 
 	select {
 	case <-ctx.Done():
-		return sshattach.Admission{}, ctx.Err()
+		return zero, ctx.Err()
 	case r := <-result:
-		admission, _ := r.Val.(sshattach.Admission) //nolint:errcheck // the flight returns only this type
+		v, _ := r.Val.(T) //nolint:errcheck // the flight returns only T
 
-		return admission, r.Err
+		return v, r.Err
 	}
 }
 
-// keep holds an answer, a refusal for as long as an admission and could-not-tell briefly,
-// dropping the oldest when full.
-func (g *gatewayAuthority) keep(leaseID string, admission sshattach.Admission, err error) {
+// lookupKept is m[key] while it holds.
+func lookupKept[T any](g *gatewayAuthority, m map[string]kept[T], key string) (kept[T], bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	now := g.now()
-	until := now.Add(admissionFor)
+	k, ok := m[key]
 
-	if err != nil && !errors.Is(err, sshattach.ErrRefused) {
-		until = now.Add(couldNotTellFor)
-	}
+	return k, ok && g.now().Before(k.until)
+}
 
-	if _, present := g.answers[leaseID]; !present && len(g.answers) >= maxAdmissions {
-		for id, a := range g.answers {
+// keep holds an answer, dropping what has expired when full and then the one that would
+// expire first.
+func keep[T any](g *gatewayAuthority, m map[string]kept[T], key string, k kept[T]) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if _, present := m[key]; !present && len(m) >= maxAdmissions {
+		now := g.now()
+
+		for id, a := range m {
 			if !now.Before(a.until) {
-				delete(g.answers, id)
+				delete(m, id)
 			}
 		}
 
-		if len(g.answers) >= maxAdmissions {
+		if len(m) >= maxAdmissions {
 			oldest := ""
-			for id, a := range g.answers {
-				if oldest == "" || a.until.Before(g.answers[oldest].until) {
+			for id, a := range m {
+				if oldest == "" || a.until.Before(m[oldest].until) {
 					oldest = id
 				}
 			}
 
-			delete(g.answers, oldest)
+			delete(m, oldest)
 		}
 	}
 
-	g.answers[leaseID] = admissionAnswer{admission: admission, err: err, until: until}
+	m[key] = k
+}
+
+// keepFor is how long an answer is kept: a definite one for long, could-not-tell briefly.
+func keepFor(definite time.Duration) func(error) time.Duration {
+	return func(err error) time.Duration {
+		if err != nil && !errors.Is(err, sshattach.ErrRefused) {
+			return couldNotTellFor
+		}
+
+		return definite
+	}
 }
 
 // refused is a definite no, in words for the gateway's log.
@@ -195,100 +244,175 @@ func refused(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", sshattach.ErrRefused, fmt.Sprintf(format, args...))
 }
 
-// admit is the chain, read afresh. readGitHub says whether the answer got as far as
-// GitHub, which is what makes it worth keeping.
-func (g *gatewayAuthority) admit(ctx context.Context, leaseID string) (sshattach.Admission, bool, error) {
+// Admit answers whose keys may open a terminal in the lease's VM.
+func (g *gatewayAuthority) Admit(ctx context.Context, leaseID string) (sshattach.Admission, error) {
+	lease, attempt, err := g.attempt(ctx, leaseID)
+	if err != nil {
+		return sshattach.Admission{}, err
+	}
+
+	login := attempt.actor.Login
+
+	keys, err := keptRead(ctx, g, g.keysOf, "keys/"+login, keepFor(admissionFor),
+		func(ctx context.Context) ([]string, error) {
+			keys, err := g.keys.Keys(ctx, login)
+
+			switch {
+			case errors.Is(err, billetgithub.ErrNoSuchUser):
+				return nil, refused("GitHub knows no account %s", login)
+			case err != nil:
+				return nil, fmt.Errorf("read %s's SSH keys: %w", login, err)
+			case len(keys) == 0:
+				return nil, refused("%s lists no SSH keys on GitHub", login)
+			}
+
+			return keys, nil
+		})
+	if err != nil {
+		return sshattach.Admission{}, err
+	}
+
+	return sshattach.Admission{Login: login, UserID: attempt.actor.ID, Keys: keys, Node: lease.Node,
+		Tier: lease.Tier}, nil
+}
+
+// Authorize answers whether the user a client has proved to be may attach now: the lease's
+// triggering user still, with write access to the repository now.
+func (g *gatewayAuthority) Authorize(ctx context.Context, leaseID string, admission sshattach.Admission) error {
+	_, attempt, err := g.attempt(ctx, leaseID)
+	if err != nil {
+		return err
+	}
+
+	if attempt.actor.Login != admission.Login || attempt.actor.ID != admission.UserID {
+		return refused("%s is not who triggered this job's run attempt", admission.Login)
+	}
+
+	owner, repository, login, records := attempt.owner, attempt.repository, attempt.actor.Login, attempt.records
+
+	// WRITE ACCESS NOW, whatever started the run: pull_request_target, issue_comment and
+	// workflow_run run the base repository's code for whoever triggered them, and an
+	// outside contributor typing into a trusted tier's VM is what attach refuses.
+	_, err = keptRead(ctx, g, g.permits, "permit/"+leaseID+"/"+login, keepFor(admissionFor),
+		func(ctx context.Context) (struct{}, error) {
+			if server.InReserve(records, g.now()) {
+				return struct{}{}, errReserve
+			}
+
+			permission, err := records.RepositoryPermission(ctx, owner, repository, login)
+			if err != nil {
+				return struct{}{}, fmt.Errorf("read %s's permission on %s/%s: %w", login, owner, repository, err)
+			}
+
+			if permission != billetgithub.PermissionAdmin && permission != billetgithub.PermissionWrite {
+				return struct{}{}, refused("%s, who triggered this job's run attempt, has %s access to %s/%s, "+
+					"not write", login, permission, owner, repository)
+			}
+
+			return struct{}{}, nil
+		})
+
+	return err
+}
+
+// errReserve says the installation's budget is down to what scheduling needs: a runner that
+// cannot start costs more than a terminal a minute later.
+var errReserve = errors.New("the target's GitHub budget is down to the reserve scheduling needs")
+
+// attempt reads the lease from the ledger, afresh, and what the run attempt its job ran in
+// says of it, kept for the lease's life once it is a definite answer.
+func (g *gatewayAuthority) attempt(ctx context.Context, leaseID string) (*alloc.Lease, attemptAnswer, error) {
 	lease, tier, err := attachableLease(ctx, g.cfg, g.jobs, leaseID)
 	if err != nil {
-		return sshattach.Admission{}, false, err
+		return nil, attemptAnswer{}, err
 	}
 
 	job, err := g.jobs.Job(ctx, leaseID)
 	if err != nil {
-		return sshattach.Admission{}, false, fmt.Errorf("read the job's record: %w", err)
+		return nil, attemptAnswer{}, fmt.Errorf("read the job's record: %w", err)
 	}
 
 	// THE RUN OF THE JOB THAT STARTED on this runner, never the run whose assignment
 	// bought the lease: a pooled runner may be given another run's job.
 	runID := job.GitHubRunID
 	if runID <= 0 {
-		return sshattach.Admission{}, false, errors.New("no job has started on this runner yet")
+		return nil, attemptAnswer{}, errors.New("no job has started on this runner yet")
 	}
 
 	owner, repository, ok := config.SplitRepository(job.Repo)
 	if !ok {
-		return sshattach.Admission{}, false, errors.New("the job's record names no repository")
+		return nil, attemptAnswer{}, errors.New("the job's record names no repository")
 	}
 
+	records, err := g.records(tier)
+	if err != nil {
+		return nil, attemptAnswer{}, err
+	}
+
+	answer, err := keptRead(ctx, g, g.attempts, "attempt/"+leaseID, keepFor(attemptFor),
+		func(ctx context.Context) (attemptAnswer, error) {
+			if server.InReserve(records, g.now()) {
+				return attemptAnswer{}, errReserve
+			}
+
+			return readAttempt(ctx, records, job, owner, repository, runID, leaseID)
+		})
+	if err != nil {
+		return nil, attemptAnswer{}, err
+	}
+
+	// THE CLIENT IS THIS CALL'S, not the kept answer's: a target's client can be rebuilt.
+	answer.records = records
+
+	return lease, answer, nil
+}
+
+// records is the App client of the target a tier belongs to.
+func (g *gatewayAuthority) records(tier *config.Tier) (attachRecords, error) {
 	target, ok := g.cfg.TierTarget(tier)
 	if !ok {
-		return sshattach.Admission{}, false, refused("tier %s names no target this control plane serves", tier.Label)
+		return nil, refused("tier %s names no target this control plane serves", tier.Label)
 	}
 
 	records, ok := g.targets[target.Name].Provisioner.(attachRecords)
 	if !ok {
-		return sshattach.Admission{}, false, fmt.Errorf("target %s cannot read GitHub's record of a run", target.Name)
+		return nil, fmt.Errorf("target %s cannot read GitHub's record of a run", target.Name)
 	}
 
-	// THE INSTALLATION'S RESERVE IS SCHEDULING'S: a runner that cannot start costs more
-	// than a terminal a minute later.
-	if server.InReserve(records, g.now()) {
-		return sshattach.Admission{}, false, errors.New("the target's GitHub budget is down to the reserve scheduling needs")
-	}
+	return records, nil
+}
 
+// readAttempt reads the run attempt the job on this lease's runner ran in and refuses what
+// it shows may never attach: another repository's run, a fork's, or an App's account's.
+func readAttempt(ctx context.Context, records attachRecords, job alloc.JobRecord, owner, repository string,
+	runID int64, leaseID string,
+) (attemptAnswer, error) {
 	attempt, err := runnerAttempt(ctx, records, job, owner, repository, runID, leaseID)
 	if err != nil {
-		return sshattach.Admission{}, true, err
+		return attemptAnswer{}, err
 	}
 
 	record, err := records.RunAttempt(ctx, owner, repository, runID, attempt)
 	if err != nil {
-		return sshattach.Admission{}, true, fmt.Errorf("read the run attempt: %w", err)
+		return attemptAnswer{}, fmt.Errorf("read the run attempt: %w", err)
 	}
 
 	if !strings.EqualFold(record.Repository, owner+"/"+repository) {
-		return sshattach.Admission{}, true, refused("GitHub records run %d as %s's, not %s/%s", runID, record.Repository,
-			owner, repository)
+		return attemptAnswer{}, refused("GitHub records run %d as %s's, not %s/%s", runID, record.Repository, owner,
+			repository)
 	}
 
 	// A FORK'S PULL REQUEST IS NEVER ADMITTED: its code and its author are outside work.
 	if !strings.EqualFold(record.HeadRepository, record.Repository) {
-		return sshattach.Admission{}, true, refused("run %d is a fork's (%s)", runID, record.HeadRepository)
+		return attemptAnswer{}, refused("run %d is a fork's (%s)", runID, record.HeadRepository)
 	}
 
-	actor := record.TriggeringActor
-	if actor.Type != "User" {
-		return sshattach.Admission{}, true, refused("attempt %d of run %d was triggered by a %s account, not a person",
-			attempt, runID, actor.Type)
+	if record.TriggeringActor.Type != "User" {
+		return attemptAnswer{}, refused("attempt %d of run %d was triggered by a %s account, not a person", attempt,
+			runID, record.TriggeringActor.Type)
 	}
 
-	// WRITE ACCESS NOW, whatever started the run: pull_request_target, issue_comment and
-	// workflow_run run the base repository's code for whoever triggered them, and an
-	// outside contributor typing into a trusted tier's VM is what attach refuses.
-	permission, err := records.RepositoryPermission(ctx, owner, repository, actor.Login)
-	if err != nil {
-		return sshattach.Admission{}, true, fmt.Errorf("read %s's permission on %s/%s: %w", actor.Login, owner, repository,
-			err)
-	}
-
-	if permission != billetgithub.PermissionAdmin && permission != billetgithub.PermissionWrite {
-		return sshattach.Admission{}, true, refused("%s, who triggered attempt %d of run %d, has %s access to %s/%s, "+
-			"not write", actor.Login, attempt, runID, permission, owner, repository)
-	}
-
-	keys, err := g.keys.Keys(ctx, actor.Login)
-
-	switch {
-	case errors.Is(err, billetgithub.ErrNoSuchUser):
-		return sshattach.Admission{}, true, refused("GitHub knows no account %s", actor.Login)
-	case err != nil:
-		return sshattach.Admission{}, true, fmt.Errorf("read %s's SSH keys: %w", actor.Login, err)
-	case len(keys) == 0:
-		return sshattach.Admission{}, true, refused("%s lists no SSH keys on GitHub", actor.Login)
-	}
-
-	return sshattach.Admission{Login: actor.Login, UserID: actor.ID, Keys: keys, Node: lease.Node,
-		Tier: lease.Tier}, true, nil
+	return attemptAnswer{owner: owner, repository: repository, actor: record.TriggeringActor}, nil
 }
 
 // runnerAttempt is the attempt of the run the job on this lease's runner ran in: the one the
@@ -474,9 +598,19 @@ func openSSHGateway(ctx context.Context, cfg *config.Config, access IdentityAcce
 func (g *sshGateway) serve(ctx context.Context, cfg *config.Config, key sshattach.HostKey, jobs gatewayLedger,
 	targets []server.Target, plane *nodeplane.Plane, book *attachSessions,
 ) error {
+	// THE AUTHORITY LIVES AS LONG AS THIS SERVES, whatever ends it, and its reads in flight
+	// are joined before this returns.
+	ctx, cancel := context.WithCancel(ctx)
+	authority := newGatewayAuthority(ctx.Done(), cfg, jobs, targets, billetgithub.NewUserKeys(""))
+
+	defer func() {
+		cancel()
+		authority.wait()
+	}()
+
 	srv, err := sshattach.New(sshattach.Config{
 		HostKey:     key,
-		Authority:   newGatewayAuthority(ctx.Done(), cfg, jobs, targets, billetgithub.NewUserKeys("")),
+		Authority:   authority,
 		Terminals:   gatewayTerminals{cfg: cfg, jobs: jobs, plane: plane},
 		Sessions:    book,
 		Log:         slog.Default(),

@@ -5,6 +5,7 @@ package state
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -44,10 +45,13 @@ type NodeStateLock struct {
 // LockNodeStateDir takes the node state directory's lock, creating the directory if
 // it does not exist. Contention is ErrNodeStateLocked, never a lock that is not one.
 //
-// RUN AS ROOT, the lock file is handed to the directory's owner by its descriptor.
-// `billet node ending acknowledge` runs as root under this lock, and a file it created
-// root-owned and 0600 would refuse the node service's next open, which would then
-// never start.
+// RUN AS ROOT, a lock file this call created is handed to the directory's owner by its
+// descriptor. `billet node ending acknowledge` runs as root under this lock, and a file it
+// created root-owned and 0600 would refuse the node service's next open, which would then
+// never start. A file that was already there is never handed over, whoever owns it: the
+// directory's owner could have put any of root's files there under the lock's name, and
+// moved names about between any check and the change, so only an inode this call made
+// itself is one it knows to be a lock.
 func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
 	if stateDir == "" {
 		return nil, errors.New("state: a node state lock needs a directory")
@@ -61,7 +65,7 @@ func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
 
 	path := NodeStateLockPath(stateDir)
 
-	inner, err := lockFile(path, false)
+	inner, created, err := lockNewOrExisting(path)
 	if err != nil {
 		if errors.Is(err, ErrLocked) {
 			// BOTH SENTINELS: ErrLocked is what every lock on a state directory answers, and
@@ -74,7 +78,7 @@ func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
 		return nil, fmt.Errorf("state: lock the node state directory: %w", err)
 	}
 
-	if nodeStateEUID() == 0 {
+	if created && nodeStateEUID() == 0 {
 		if err := giveToDirectoryOwner(inner.f, stateDir); err != nil {
 			return nil, errors.Join(fmt.Errorf("state: hand %s to its directory's owner: %w", path, err),
 				inner.release())
@@ -88,11 +92,37 @@ func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
 // cannot run as root.
 var nodeStateEUID = os.Geteuid
 
-// giveToDirectoryOwner chowns the open lock file to the owner of the directory it is in,
-// by its descriptor, and only a file root made: a regular file root owns with no other
-// name. A file somebody else owns is theirs already and is left alone; one root owns under
-// a second name is refused, because the directory's owner could have linked any of root's
-// files here as node.lock, and handing that over would give them it.
+// lockNewOrExisting opens and locks the lock file, saying whether this call created it:
+// first exclusively, and only if it is there already as it is, never following a link at
+// the name. A file removed between the two opens is created again.
+func lockNewOrExisting(path string) (*dirLock, bool, error) {
+	for range 3 {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+		created := err == nil
+
+		if errors.Is(err, fs.ErrExist) {
+			f, err = os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+		}
+
+		if err != nil {
+			return nil, false, fmt.Errorf("open lock file %s: %w", path, err)
+		}
+
+		lock, err := flockOwned(f, path, false, fileGroup{})
+
+		return lock, created, err
+	}
+
+	return nil, false, fmt.Errorf("open lock file %s: it was removed each time it was opened", path)
+}
+
+// giveToDirectoryOwner chowns the lock file this call created to the owner of the
+// directory it is in, by its descriptor: a regular file root owns with no other name. A
+// file somebody else owns is theirs already and is left alone; one with a second name
+// somebody linked to it since it was made is refused rather than given away.
 func giveToDirectoryOwner(f *os.File, dir string) error {
 	dirInfo, err := os.Stat(dir)
 	if err != nil {

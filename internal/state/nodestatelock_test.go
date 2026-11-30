@@ -114,8 +114,9 @@ func TestARootCreatedNodeStateLockIsHandedToItsDirectorysOwner(t *testing.T) {
 	}
 }
 
-// A ROOT FILE LINKED IN AS THE LOCK IS NOT HANDED OVER: the directory's owner could link
-// any of root's files there as node.lock, and the hand-back would give it to them. Only root
+// A ROOT FILE LINKED IN AS THE LOCK IS NOT HANDED OVER, with its second name or without:
+// the directory's owner could link any of root's files there as node.lock and remove the
+// link once root has it open, and only a file this call created is handed back. Only root
 // can stage it.
 func TestARootFileLinkedInAsTheLockIsNotHandedOver(t *testing.T) {
 	if os.Geteuid() != 0 {
@@ -143,15 +144,33 @@ func TestARootFileLinkedInAsTheLockIsNotHandedOver(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if lock, err := LockNodeStateDir(dir); err == nil {
-		if rerr := lock.Release(); rerr != nil {
-			t.Error(rerr)
-		}
-
-		t.Fatal("a root file linked in as the lock was taken and handed over")
+	// THE LOCK IS TAKEN ON WHAT IS THERE, and the file is handed to nobody: it was not made
+	// by this call, so nothing says it is a lock, however its names are moved about.
+	lock, err := LockNodeStateDir(dir)
+	if err != nil {
+		t.Fatalf("an existing file at the lock's name refused the lock: %v", err)
 	}
 
-	info, err := os.Stat(roots)
+	if err := lock.Release(); err != nil {
+		t.Error(err)
+	}
+
+	// AND NOT IF IT HAS ONE NAME LEFT, the interleaving where the planted link is removed
+	// after the open: the original's link count is 1 again.
+	if err := os.Remove(roots); err != nil {
+		t.Fatal(err)
+	}
+
+	lock, err = LockNodeStateDir(dir)
+	if err != nil {
+		t.Fatalf("lock again: %v", err)
+	}
+
+	if err := lock.Release(); err != nil {
+		t.Error(err)
+	}
+
+	info, err := os.Stat(NodeStateLockPath(dir))
 	if err != nil {
 		t.Fatal(err)
 	}

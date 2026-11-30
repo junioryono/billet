@@ -54,9 +54,14 @@ type Admission struct {
 	Tier string
 }
 
-// Authority answers who may attach to a lease.
+// Authority answers who may attach to a lease, in two steps. Admit says whose keys may,
+// and is asked for every key a client offers, before the client proves it holds any, so a
+// stranger can make it ask as often as they like: it reads nothing that costs what a
+// stranger must not spend. Authorize is asked only once a client has proved it holds one
+// of those keys, and may read what Admit must not.
 type Authority interface {
 	Admit(ctx context.Context, lease string) (Admission, error)
+	Authorize(ctx context.Context, lease string, admission Admission) error
 }
 
 // Terminals opens the stream to a lease's guest terminal server.
@@ -115,6 +120,13 @@ const (
 	acceptBackoffMax = time.Second
 	// maxAuthTries bounds the keys one connection may offer.
 	maxAuthTries = 6
+	// keyExchangeTimeout bounds a connection until it first asks to authenticate: the
+	// version and key exchanges, which read nothing and need no more. The handshake's own
+	// bound, the Authority's reads included, starts at that first ask.
+	keyExchangeTimeout = 10 * time.Second
+	// acceptFailuresSaid is how many failed accepts in a row are said at Warn before they
+	// are said at Error.
+	acceptFailuresSaid = 10
 )
 
 // The Permissions extensions the handshake carries the proved identity in.
@@ -187,6 +199,14 @@ func (s *Server) beginHandshake(source string) bool {
 	return true
 }
 
+// heldSessions is how many authenticated connections the gateway holds.
+func (s *Server) heldSessions() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.sessions
+}
+
 // inHandshake is how many connections are still in their handshake.
 func (s *Server) inHandshake() int {
 	s.mu.Lock()
@@ -207,27 +227,58 @@ func (s *Server) endHandshake(source string) {
 	}
 }
 
-// sourceOf is a connection's remote address without its port.
+// sourceOf is where a connection comes from, for the per-source bound: its IPv4 address, or
+// the /64 an IPv6 address is in, since one host is commonly given a whole /64 and could
+// otherwise spread its connections across it.
 func sourceOf(conn net.Conn) string {
 	addr := conn.RemoteAddr().String()
-	if host, _, err := net.SplitHostPort(addr); err == nil {
+
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+
+	ip := net.ParseIP(host)
+	if ip == nil || ip.To4() != nil {
 		return host
 	}
 
-	return addr
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
 }
 
-// sshConfig is one connection's handshake, whose key callback reads under ctx.
-func (s *Server) sshConfig(ctx context.Context) *ssh.ServerConfig {
+// sshConfig is one connection's handshake, whose callbacks read under ctx. The first time
+// the client asks to authenticate, its deadline moves from the key exchange's bound to the
+// handshake's, which the Authority's reads need.
+func (s *Server) sshConfig(ctx context.Context, raw net.Conn) *ssh.ServerConfig {
+	var (
+		extend    sync.Once
+		extendErr error
+	)
+
 	c := &ssh.ServerConfig{
 		// PUBLIC KEYS ONLY: no password, no keyboard-interactive, and never no
 		// authentication at all.
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			extend.Do(func() {
+				if raw != nil {
+					extendErr = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
+				}
+			})
+
+			// A CONNECTION WHOSE DEADLINE CANNOT BE SET is one nothing bounds.
+			if extendErr != nil {
+				return nil, errNotAdmitted
+			}
+
 			return s.approve(ctx, conn, key)
 		},
-		VerifiedPublicKeyCallback: s.verified,
-		MaxAuthTries:              maxAuthTries,
-		ServerVersion:             "SSH-2.0-billet",
+		VerifiedPublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey, permissions *ssh.Permissions,
+			algorithm string,
+		) (*ssh.Permissions, error) {
+			return s.verified(ctx, conn, key, permissions, algorithm)
+		},
+		MaxAuthTries:  maxAuthTries,
+		ServerVersion: "SSH-2.0-billet",
 	}
 	c.AddHostKey(s.cfg.HostKey.signer)
 
@@ -317,13 +368,36 @@ func lists(lines []string, key []byte) bool {
 // Permissions approve returned for that key. IT CHECKS THEY ARE THAT KEY'S: the library
 // binds them to the key that was approved, and this holds the identity to the key that
 // was proved even if that binding ever slipped, which is the class CVE-2024-45337 was.
-func (s *Server) verified(_ ssh.ConnMetadata, key ssh.PublicKey, permissions *ssh.Permissions, _ string,
+// Then, and only then, it asks the Authority to authorize what that identity may do.
+func (s *Server) verified(ctx context.Context, conn ssh.ConnMetadata, key ssh.PublicKey,
+	permissions *ssh.Permissions, _ string,
 ) (*ssh.Permissions, error) {
 	if permissions == nil || permissions.Extensions[extKey] != base64.StdEncoding.EncodeToString(key.Marshal()) {
 		return nil, errNotAdmitted
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.HandshakeTimeout)
+	defer cancel()
+
+	if err := s.cfg.Authority.Authorize(ctx, permissions.Extensions[extLease], admissionOf(permissions)); err != nil {
+		if errors.Is(err, ErrRefused) {
+			s.refused(conn, err.Error())
+		} else {
+			s.refused(conn, "could not tell whether the user may attach: "+err.Error())
+		}
+
+		return nil, errNotAdmitted
+	}
+
 	return permissions, nil
+}
+
+// admissionOf is the identity a handshake's permissions carry, without its keys.
+func admissionOf(p *ssh.Permissions) Admission {
+	id, _ := strconv.ParseInt(p.Extensions[extUserID], 10, 64) //nolint:errcheck // approve wrote it from an int64
+
+	return Admission{Login: p.Extensions[extLogin], UserID: id, Node: p.Extensions[extNode],
+		Tier: p.Extensions[extTier]}
 }
 
 // refused keeps why a connection was refused, the last reason winning, for the one line
@@ -365,7 +439,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })
 	defer stop()
 
-	backoff := time.Duration(0)
+	backoff, failures := time.Duration(0), 0
 
 	for {
 		conn, err := ln.Accept()
@@ -375,8 +449,15 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			}
 
 			backoff = min(max(2*backoff, 5*time.Millisecond), acceptBackoffMax)
-			s.cfg.Log.Warn("the SSH gateway could not accept a connection; trying again", "error", err,
-				"after", backoff)
+			failures++
+
+			level := slog.LevelWarn
+			if failures > acceptFailuresSaid {
+				level = slog.LevelError
+			}
+
+			s.cfg.Log.Log(ctx, level, "the SSH gateway could not accept a connection; trying again", "error", err,
+				"after", backoff, "failures_in_a_row", failures)
 
 			pause := time.NewTimer(backoff)
 
@@ -391,7 +472,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 
-		backoff = 0
+		backoff, failures = 0, 0
 
 		source := sourceOf(conn)
 		if !s.beginHandshake(source) {
@@ -418,13 +499,13 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 
 	remote := conn.RemoteAddr().String()
 
-	if err := conn.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(min(keyExchangeTimeout, s.cfg.HandshakeTimeout))); err != nil {
 		s.endHandshake(source)
 
 		return
 	}
 
-	sconn, channels, requests, err := ssh.NewServerConn(conn, s.sshConfig(ctx))
+	sconn, channels, requests, err := ssh.NewServerConn(conn, s.sshConfig(ctx, conn))
 	s.endHandshake(source)
 
 	why := s.takeRefusal(remote)
@@ -614,10 +695,11 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 		}
 	}
 
-	// NO DEADLINE ONCE THE SHELL IS ASKED FOR: reaching the guest has a bound of its own,
-	// and a terminal lasts as long as the user and the VM do, its admission asked again on
-	// its own clock.
-	if err := conn.SetDeadline(time.Time{}); err != nil {
+	// THE OPENING HAS A DEADLINE OF ITS OWN: reaching the guest's bound, and then noticeWait
+	// for the shell's answer and any notice, so a client that withholds its window or stops
+	// reading must not hold the connection while nothing yet watches it. The terminal clears
+	// it once the bridge, which ends on its own, owns the connection.
+	if err := conn.SetDeadline(time.Now().Add(openTimeout + noticeWait)); err != nil {
 		return
 	}
 
@@ -631,6 +713,14 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 
 	cancel()
 
+	// NOTHING AFTER THIS MAY WAIT ON THE CLIENT LONGER than a notice does.
+	if derr := conn.SetDeadline(time.Now().Add(noticeWait)); derr != nil && err == nil {
+		_ = guest.Close()
+		s.cfg.Sessions.Ended(ctx, id.lease, false)
+
+		return
+	}
+
 	if err != nil {
 		s.cfg.Sessions.Ended(ctx, id.lease, false)
 		replyTo(shell, false)
@@ -642,6 +732,13 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 	}
 
 	replyTo(shell, true)
+
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = guest.Close()
+		s.cfg.Sessions.Ended(ctx, id.lease, false)
+
+		return
+	}
 
 	began := time.Now()
 	s.cfg.Log.Info("a GitHub user opened a terminal in a job's VM over SSH", "lease", id.lease, "node", id.node,
@@ -694,8 +791,12 @@ func keyFingerprint(encoded string) string {
 // bridge joins a client's channel to the guest's frames until either ends, the context
 // does or the admission no longer holds, and reports whether the guest said its shell
 // exited. It closes the guest, the channel and THE CONNECTION before it returns: closing a
-// channel only sends a message, and a writer waiting on a client that withholds its window
-// wakes only when the connection goes. The goroutines it starts end with the connection.
+// channel only sends a message, a writer waiting on a client that withholds its window
+// wakes only when the connection goes, and one waiting on a client that stopped reading
+// its socket holds the transport's lock a channel's close needs. So the connection's
+// writes are given noticeWait to finish, the channel is closed (which a responsive client
+// is told, after its shell's status), and then the connection. The goroutines it starts
+// end with the connection.
 func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel ssh.Channel,
 	requests <-chan *ssh.Request, guest io.ReadWriteCloser, size window, wg *sync.WaitGroup,
 ) bool {
@@ -707,6 +808,8 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 	closeBoth := func() {
 		closeOnce.Do(func() {
 			_ = guest.Close()
+			//nolint:errcheck // the connection is closed below whatever this answers; it only bounds the wait before
+			conn.SetWriteDeadline(time.Now().Add(noticeWait))
 			_ = channel.Close()
 			_ = conn.Close()
 		})
@@ -851,6 +954,10 @@ func (s *Server) stillAdmitted(ctx context.Context, id identity) string {
 	raw, err := base64.StdEncoding.DecodeString(id.key)
 	if err != nil || !lists(admission.Keys, raw) {
 		return "the key this terminal was opened with is no longer listed on the user's GitHub account"
+	}
+
+	if err := s.cfg.Authority.Authorize(ctx, id.lease, admission); err != nil {
+		return err.Error()
 	}
 
 	return ""

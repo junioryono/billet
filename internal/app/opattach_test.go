@@ -239,6 +239,49 @@ func TestAnSSHTerminalAndAnOperatorsShareOneBook(t *testing.T) {
 	}
 }
 
+// AN OPERATOR'S TERMINAL IS COUNTED BEFORE ITS GUEST IS REACHED, and counted out again when it is
+// not, ending nothing: a hold cannot end between a guest opening and its count, and a terminal
+// that never opened leaves no count behind to keep a hold from ending later.
+func TestAnOperatorsTerminalIsCountedAroundReachingItsGuest(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Tiers: []config.Tier{{Label: "open", Debug: &config.TierDebug{Attach: true}}}}
+	ledger := &attachLedger{lease: &alloc.Lease{Tier: "open", Node: "n1", Phase: alloc.PhaseCustody}}
+	book := newAttachSessions(ledger, slog.New(slog.DiscardHandler))
+
+	// ANOTHER TERMINAL OPEN, WHOSE SHELL EXITED: had this one been counted after its guest was
+	// reached, the other closing first would read as the last and end the hold.
+	book.Began("l1")
+
+	if err := book.ShellExited(t.Context(), "l1"); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &operatorServer{jobs: ledger, plane: nodeplane.New(slog.New(slog.DiscardHandler), "deployment", time.Minute),
+		log: slog.New(slog.DiscardHandler), book: book}
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, operatorAttachPath+"?lease=l1", nil)
+	rec := httptest.NewRecorder()
+
+	s.attach(t.Context(), cfg, rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("answered %d: %s, want the unregistered node said", rec.Code, rec.Body.String())
+	}
+
+	book.mu.Lock()
+	open := book.sessions["l1"]
+	book.mu.Unlock()
+
+	if open != 1 {
+		t.Errorf("after a terminal that never opened, %d are counted, want the other one", open)
+	}
+
+	if len(ledger.ended) != 0 {
+		t.Errorf("a terminal that never opened ended %v", ledger.ended)
+	}
+}
+
 // A NODE'S CONFIG HAS NO CONTROL PLANE TO GO THROUGH, which is said rather than a panic.
 func TestAttachingNeedsAControlPlane(t *testing.T) {
 	t.Parallel()

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,13 +98,18 @@ func (f *fakeRecords) RESTHeadroom() (int64, int64, time.Time, bool) {
 	return f.remaining, 5000, time.Now().Add(time.Hour), true
 }
 
-// fakeKeys is an account's page of keys.
+// fakeKeys is an account's page of keys, counting its reads.
 type fakeKeys struct {
-	keys []string
-	err  error
+	keys  []string
+	err   error
+	reads atomic.Int32
 }
 
-func (f fakeKeys) Keys(context.Context, string) ([]string, error) { return f.keys, f.err }
+func (f *fakeKeys) Keys(context.Context, string) ([]string, error) {
+	f.reads.Add(1)
+
+	return f.keys, f.err
+}
 
 // gatewayCase is a lease running on an SSH tier, the GitHub records of its job, and the
 // gateway authority over them.
@@ -150,6 +156,17 @@ func newGatewayCase(t *testing.T, attempt int64) *gatewayCase {
 	}
 }
 
+// attach asks what a connection's handshake asks: Admit, then, as for a client that proved
+// a listed key, Authorize.
+func attach(ctx context.Context, g *gatewayAuthority, lease string) (sshattach.Admission, error) {
+	admission, err := g.Admit(ctx, lease)
+	if err != nil {
+		return admission, err
+	}
+
+	return admission, g.Authorize(ctx, lease, admission)
+}
+
 func (c *gatewayCase) authority() *gatewayAuthority {
 	return newGatewayAuthority(c.ctx.Done(), c.cfg, c.a, []server.Target{{Config: config.GitHubTarget{Name: "main"},
 		Provisioner: c.records}}, c.keys)
@@ -164,7 +181,7 @@ func TestTheTriggeringUserIsAdmittedWithTheirKeys(t *testing.T) {
 	for _, recorded := range []int64{2, 0} {
 		c := newGatewayCase(t, recorded)
 
-		got, err := c.authority().Admit(t.Context(), c.lease)
+		got, err := attach(t.Context(), c.authority(), c.lease)
 		if err != nil {
 			t.Fatalf("attempt recorded %d: %v", recorded, err)
 		}
@@ -214,7 +231,7 @@ func TestEveryStepOfTheChainRefusesOrCannotTell(t *testing.T) {
 		c := newGatewayCase(t, 2)
 		tc.change(c)
 
-		_, err := c.authority().Admit(t.Context(), c.lease)
+		_, err := attach(t.Context(), c.authority(), c.lease)
 		if err == nil {
 			t.Errorf("%s: admitted", name)
 
@@ -235,7 +252,7 @@ func TestTheReserveReadsNothing(t *testing.T) {
 	c := newGatewayCase(t, 0)
 	c.records.remaining = 100
 
-	if _, err := c.authority().Admit(t.Context(), c.lease); err == nil {
+	if _, err := attach(t.Context(), c.authority(), c.lease); err == nil {
 		t.Fatal("admitted on a budget down to its reserve")
 	}
 
@@ -278,9 +295,10 @@ func TestALeaseWithNothingToReachAsksGitHubNothing(t *testing.T) {
 	}
 }
 
-// AN ANSWER IS KEPT FOR A MINUTE, a refusal included, so a client retrying or a scanner
-// naming a lease costs one set of reads; one that could not tell is kept for seconds.
-func TestAnAnswerIsKeptForItsTime(t *testing.T) {
+// EACH ANSWER IS KEPT FOR ITS TIME: what the run attempt says for an hour, since it never
+// changes, the account's keys and the user's permission for a minute, and an answer that
+// could not tell for seconds.
+func TestEachAnswerIsKeptForItsTime(t *testing.T) {
 	t.Parallel()
 
 	c := newGatewayCase(t, 2)
@@ -288,38 +306,87 @@ func TestAnAnswerIsKeptForItsTime(t *testing.T) {
 	g := c.authority()
 	g.now = func() time.Time { return now }
 
+	count := func(what string) int {
+		n := 0
+		for _, r := range c.records.readsSoFar() {
+			if strings.HasPrefix(r, what) {
+				n++
+			}
+		}
+
+		return n
+	}
+
 	for range 3 {
-		if _, err := g.Admit(t.Context(), c.lease); err != nil {
+		if _, err := attach(t.Context(), g, c.lease); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	if reads := len(c.records.readsSoFar()); reads != 2 {
-		t.Fatalf("three admissions within a minute made %d reads, want the one attempt and permission", reads)
+	if count("attempt") != 1 || count("permission") != 1 || c.keys.reads.Load() != 1 {
+		t.Fatalf("three attaches within a minute read the attempt %d, the permission %d and the keys %d times, "+
+			"want once each", count("attempt"), count("permission"), c.keys.reads.Load())
 	}
 
 	now = now.Add(admissionFor + time.Second)
 
-	if _, err := g.Admit(t.Context(), c.lease); err != nil {
+	if _, err := attach(t.Context(), g, c.lease); err != nil {
 		t.Fatal(err)
 	}
 
-	if reads := len(c.records.readsSoFar()); reads != 4 {
-		t.Errorf("an admission past its minute made %d reads in all, want 4", reads)
+	if count("attempt") != 1 || count("permission") != 2 || c.keys.reads.Load() != 2 {
+		t.Errorf("past a minute: the attempt %d, the permission %d and the keys %d times, want 1, 2 and 2",
+			count("attempt"), count("permission"), c.keys.reads.Load())
+	}
+
+	now = now.Add(attemptFor)
+
+	if _, err := attach(t.Context(), g, c.lease); err != nil {
+		t.Fatal(err)
+	}
+
+	if count("attempt") != 2 {
+		t.Errorf("past an hour the attempt was read %d times in all, want 2", count("attempt"))
 	}
 
 	c.records.permErr = errors.New("502")
 	now = now.Add(admissionFor + time.Second)
 
-	if _, err := g.Admit(t.Context(), c.lease); err == nil || errors.Is(err, sshattach.ErrRefused) {
+	if _, err := attach(t.Context(), g, c.lease); err == nil || errors.Is(err, sshattach.ErrRefused) {
 		t.Fatalf("an unread permission answered %v, want could-not-tell", err)
 	}
 
 	c.records.permErr = nil
 	now = now.Add(couldNotTellFor + time.Second)
 
-	if _, err := g.Admit(t.Context(), c.lease); err != nil {
+	if _, err := attach(t.Context(), g, c.lease); err != nil {
 		t.Errorf("a could-not-tell outlived its seconds: %v", err)
+	}
+}
+
+// A STRANGER CANNOT MAKE THE GATEWAY READ A PERMISSION. Admit is what a stranger who names a
+// running lease reaches, offering keys they do not hold: it reads the run attempt once for
+// the lease's life and the keys page, which costs the installation nothing, and never the
+// permission, which is a read of the installation's budget every minute.
+func TestAStrangerCannotMakeTheGatewayReadAPermission(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 2)
+	now := time.Now()
+	g := c.authority()
+	g.now = func() time.Time { return now }
+
+	for range 50 {
+		if _, err := g.Admit(t.Context(), c.lease); err != nil {
+			t.Fatal(err)
+		}
+
+		now = now.Add(admissionFor + time.Second)
+	}
+
+	reads := c.records.readsSoFar()
+	if len(reads) != 1 || !strings.HasPrefix(reads[0], "attempt") {
+		t.Errorf("fifty admissions over fifty minutes read %v of the installation, want the one attempt", reads)
 	}
 }
 
@@ -355,11 +422,11 @@ func TestMadeUpLeasesDoNotPushOutARealOnesAnswer(t *testing.T) {
 	}
 
 	g.mu.Lock()
-	kept := len(g.answers)
+	kept := len(g.attempts)
 	g.mu.Unlock()
 
 	if kept != 1 {
-		t.Errorf("%d answers are kept, want the one that read GitHub", kept)
+		t.Errorf("%d attempts are kept, want the real lease's", kept)
 	}
 }
 

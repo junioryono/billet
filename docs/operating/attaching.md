@@ -47,11 +47,11 @@ tiers:
       ssh: true
 ```
 
-- **The port.** Open it in the control plane's firewall or security group; it is the gateway's only way in. The packaged unit grants no capability, so the port is 1024 or above.
+- **The port.** Open it in the control plane's firewall or security group; it is the gateway's only way in. The packaged unit grants no capability, so the port is 1024 or above. Put nothing in front of it that hides the client's address: the gateway allows four handshakes at once from one address (an IPv6 /64), and behind a proxy that hides it every user is one address.
 - **The App.** The tier's target's App needs `actions: read` (which `billet github-app create` requests by default) and `metadata: read`, and `billet check` says if it lacks them.
 - **The host key.** The gateway makes an ed25519 key under `identity_dir` the first time it starts, and every job's log prints its fingerprint. With two controllers, put one key at the same path on both and name it in `host_key`, or a failover changes the key users' clients have pinned.
 - **The image.** The log line comes from a guest image and a node at least as new as this release; an older one prints only the operator's way in, and the gateway works all the same.
 
 ### What it costs
 
-Each terminal opening reads, through the target's App, the run's attempt and the user's permission, and the user's key page; answers are kept for a minute per lease, and nothing is read while the installation's budget is down to the reserve scheduling needs. Each terminal is one of the eight streams a node holds open for the control plane, and a VM takes at most four.
+Naming a running job's lease reads its run attempt once for the job's life and the user's key page, which costs the installation nothing; a client that proves it holds a listed key also has the user's permission read, kept a minute. Nothing is read while the installation's budget is down to the reserve scheduling needs. Each terminal is one of the eight streams a node holds open for the control plane, and a VM takes at most four.
