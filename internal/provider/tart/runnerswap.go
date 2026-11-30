@@ -191,8 +191,8 @@ func (p *Provider) ensureCurrentRunner(ctx context.Context, spec provider.Spec) 
 func openPinnedArchive(stateDir, platform, version, want string) (*os.File, error) {
 	path := filepath.Join(RunnerArchiveDir(stateDir), RunnerArchiveName(platform, version))
 
-	// A REGULAR FILE ONLY, opened without waiting: a FIFO at this name would block a
-	// launch before any check, and a device would make the hash unbounded.
+	// A REGULAR FILE ONLY: a FIFO at this name does not wait for a writer, and a
+	// device is never hashed.
 	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return nil, err

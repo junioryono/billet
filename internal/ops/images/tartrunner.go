@@ -125,8 +125,8 @@ func fetchRunnerArchive(ctx context.Context, url, dir, name, want string) error 
 	return err
 }
 
-// fileSHA256 is a regular file's digest, or why it has none; a FIFO or a device
-// at the name is refused without waiting on it.
+// fileSHA256 is a regular file's digest, or why it has none: a FIFO at the name
+// does not wait for a writer, and a device is never hashed.
 func fileSHA256(path string) (string, error) {
 	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
