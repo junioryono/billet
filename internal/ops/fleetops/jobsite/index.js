@@ -50,19 +50,22 @@
     count.textContent = "Showing " + shown + " of " + rows.length + (rows.length === 1 ? " job." : " jobs.");
   }
 
-  // A figure with nothing behind it has an empty sort key and goes last
-  // whichever way the column is sorted.
+  // A cell with nothing behind it (class "missing", and for a figure an empty
+  // sort key) goes last whichever way the column is sorted.
+  function missing(cell) {
+    return cell.classList.contains("missing") || cell.getAttribute("data-sort") === "";
+  }
   function compare(col, numeric, ascending) {
     return function (a, b) {
       var x = a.cells[col];
       var y = b.cells[col];
+      var xm = missing(x);
+      var ym = missing(y);
+      if (xm || ym) {
+        return (xm ? 1 : 0) - (ym ? 1 : 0);
+      }
       if (numeric) {
-        var xs = x.getAttribute("data-sort");
-        var ys = y.getAttribute("data-sort");
-        if (xs === "" || ys === "") {
-          return (xs === "" ? 1 : 0) - (ys === "" ? 1 : 0);
-        }
-        var d = Number(xs) - Number(ys);
+        var d = Number(x.getAttribute("data-sort")) - Number(y.getAttribute("data-sort"));
         return ascending ? d : -d;
       }
       var c = x.textContent.localeCompare(y.textContent);

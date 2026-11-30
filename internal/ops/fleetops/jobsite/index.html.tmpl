@@ -19,7 +19,7 @@
 <p class="note">{{.Covers}}</p>
 </header>
 {{- if not .Rows}}
-<p class="why">No job started in the window.</p>
+<p class="why">{{.Empty}}</p>
 {{- else}}
 <p class="controls" id="controls" hidden><input type="search" id="filter" placeholder="Filter" aria-label="Show only the jobs whose row holds this text"></p>
 <p class="facet" id="facet" hidden><span id="facet-text"></span> <a href="#">Show every job</a></p>

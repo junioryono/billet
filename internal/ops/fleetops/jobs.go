@@ -283,15 +283,18 @@ func showJob(ctx context.Context, out io.Writer, a *alloc.Allocator,
 		return rec.DetailRetiredAt, renderJobJSON(out, rec, measured, tl, unaligned, guest, network,
 			readJobTests(ctx, a, leaseID), wj)
 	}
-	steps := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID)}
-	if o.records != nil {
+	steps := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID), none: "not read"}
+	switch {
+	case o.records != nil:
 		steps = readJobSteps(ctx, o.records, a, rec, measured)
-	} else {
+	case o.noSteps != nil:
 		steps.none = o.noSteps(rec.LeaseID)
 	}
 	if o.asHTML {
+		// THE FOOTER CLAIMS GITHUB'S RECORD ONLY WHEN IT WAS READ.
+		read := steps.none == "" && steps.err == nil
 		return rec.DetailRetiredAt, renderJobPageIn(out, buildJobPage(ctx, a, rec, measured, steps, guest, network),
-			jobPageFrame{Back: o.back, Command: o.command, FromGitHub: o.records != nil})
+			jobPageFrame{Back: o.back, Command: o.command, FromGitHub: read})
 	}
 	// THE SERIES THE STEPS WERE PLACED ON, read here when no step was asked about.
 	tl, unaligned := steps.timeline, steps.unaligned

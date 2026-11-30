@@ -168,6 +168,11 @@ func TestTheSiteListsExactlyTheWindowsJobs(t *testing.T) {
 	if !strings.Contains(files["index.html"], `in &#34;ACME/API&#34;</h1>`) {
 		t.Errorf("the index does not name its repository:\n%s", files["index.html"])
 	}
+	// THE VIEWS ARE SCOPED TO THE REPOSITORY TOO: the node's jobs of acme/web are
+	// not among its jobs here.
+	if want := "List its 2 jobs in this window."; !strings.Contains(files["nodes.html"], want) {
+		t.Errorf("with --repo the node view does not say %q:\n%s", want, files["nodes.html"])
+	}
 }
 
 var siteHref = regexp.MustCompile(`href="([^"]*)"`)
@@ -242,6 +247,9 @@ func TestEveryLinkOnTheSiteResolvesInsideIt(t *testing.T) {
 	}
 	for _, page := range files {
 		assertSitePage(t, page, true)
+	}
+	if !strings.Contains(files["index.html"], `<a href="jobs/nameless.html">lease nameless</a>`) {
+		t.Errorf("a job with no name is not listed by its lease")
 	}
 }
 
@@ -325,6 +333,10 @@ func TestASiteEscapesAHostileNameOnEveryPage(t *testing.T) {
 	}
 	for name, want := range map[string]int{"index.html": 1, "jobs/hostile.html": 1, "workflows.html": 0,
 		"nodes.html": 0, "tiers.html": 0} {
+		if _, ok := files[name]; !ok {
+			t.Errorf("the site has no %s", name)
+			continue
+		}
 		if n := strings.Count(files[name], "<script"); n != want {
 			t.Errorf("%s holds %d script elements, want %d", name, n, want)
 		}
@@ -361,7 +373,7 @@ func TestTheSiteIsCappedAndSaysSo(t *testing.T) {
 	if got, want := jobPages(files), []string{"a", "b"}; !slices.Equal(got, want) {
 		t.Errorf("the site holds pages for %v, want %v", got, want)
 	}
-	notice := "The window holds 3 jobs; the newest 2 are listed, and the views count every one."
+	notice := "The window holds 3 jobs; the newest 2 are listed, and the views count every job of the window."
 	if len(summary.notices) != 1 || !strings.HasPrefix(summary.notices[0], notice) {
 		t.Errorf("notices = %q, want one saying %q", summary.notices, notice)
 	}
@@ -384,7 +396,7 @@ func TestLeasePicksExactlyTheJobsNamed(t *testing.T) {
 	t.Parallel()
 
 	web := siteJob("web", 4*time.Hour)
-	web.repo = "acme/web"
+	web.repo, web.node = "acme/web", "web-1"
 	jobs := []fixedJob{siteJob("a", time.Hour), siteJob("b", 2*time.Hour), siteJob("c", 3*time.Hour), web,
 		siteJob("before", 8*24*time.Hour)}
 
@@ -399,8 +411,17 @@ func TestLeasePicksExactlyTheJobsNamed(t *testing.T) {
 	if len(summary.notices) != 1 || !strings.HasPrefix(summary.notices[0], notice) {
 		t.Errorf("notices = %q, want one saying %q", summary.notices, notice)
 	}
-	if want := "List 2 of its 4 jobs in this window (the site lists only the jobs named with --lease)."; !strings.Contains(files["nodes.html"], want) {
-		t.Errorf("the node view does not say %q:\n%s", want, files["nodes.html"])
+	nodes := files["nodes.html"]
+	for _, want := range []string{
+		"List 2 of its 3 jobs in this window (the site lists only the jobs named with --lease).",
+		"None of its 1 job in this window is listed: the site lists only the jobs named with --lease.",
+	} {
+		if !strings.Contains(nodes, want) {
+			t.Errorf("the node view does not say %q:\n%s", want, nodes)
+		}
+	}
+	if slices.Contains(hrefs(nodes), "index.html#node=web-1") {
+		t.Errorf("a group with none of its jobs listed links to the index")
 	}
 
 	a := fixedAllocator(t, jobs)
@@ -433,6 +454,44 @@ func TestLeasePicksExactlyTheJobsNamed(t *testing.T) {
 	q.Leases, q.Repo = []string{"a"}, ""
 	if sel, err := selectSiteJobs(current, true, q); err != nil || len(sel.listed) != 1 {
 		t.Errorf("a lease a partial read holds is refused: %v", err)
+	}
+	q.Leases, q.Repo = []string{"a"}, "ACME/API"
+	if sel, err := selectSiteJobs(current, false, q); err != nil || len(sel.listed) != 1 {
+		t.Errorf("a lease of --repo in another case is refused: %v", err)
+	}
+}
+
+// A PARTIAL READ IS NEVER WORDED AS THE WHOLE WINDOW: the index says the read
+// left jobs out, a count is of the jobs read, and a group with none read is
+// could-not-tell rather than none.
+func TestAPartialReadIsNeverWordedAsTheWholeWindow(t *testing.T) {
+	t.Parallel()
+
+	q := siteQuery{Window: 7 * 24 * time.Hour, Now: reportNow, Limit: 1}
+	listed := []alloc.JobFact{{LeaseID: "a", Node: "epyc-1", StartedAt: reportNow.Add(-time.Hour)}}
+	doc, notices := siteIndexOf(q, siteSelection{listed: listed, held: 3, partial: true, capped: true})
+	for _, want := range []string{"PARTIAL: the window holds more jobs than one read takes",
+		"The window holds more than 3 jobs; the newest 1 are listed, and the views count every job read."} {
+		if !slices.ContainsFunc(notices, func(n string) bool { return strings.HasPrefix(n, want) }) {
+			t.Errorf("notices = %q, want one saying %q", notices, want)
+		}
+	}
+	if !slices.Equal(doc.Notices, notices) {
+		t.Errorf("the index carries %q, and the command says %q", doc.Notices, notices)
+	}
+	empty, _ := siteIndexOf(q, siteSelection{partial: true})
+	if !strings.HasPrefix(empty.Empty, "No job of the window was read that this index lists") {
+		t.Errorf("an empty index of a partial read says %q", empty.Empty)
+	}
+
+	site := siteViewOf("nodes.html", statsByNode, siteSelection{listed: listed, partial: true})
+	if href, text := site.group(&statsGroup{Key: "gone-1"}); href != "" ||
+		!strings.HasPrefix(text, "None of its jobs in this window was read") {
+		t.Errorf("a group with no job read says %q and links to %q", text, href)
+	}
+	if href, text := site.group(&statsGroup{Key: "epyc-1", Current: statsFigures{Jobs: 1}}); href == "" ||
+		!strings.Contains(text, "It may have more") {
+		t.Errorf("a group of a partial read says %q, which does not say it may have more", text)
 	}
 }
 
@@ -467,7 +526,13 @@ func TestAMissingFigureIsShownMissing(t *testing.T) {
 	measured.queued = 30 * time.Second
 	measured.usage = &fixedUsage{cpuUser: 3_000_000, cpuSystem: 1_000_000, activeUJ: 5_000_000,
 		energySource: alloc.EnergyRAPL}
-	files, _ := siteOver(t, siteQuery{}, []fixedJob{bare, nocpu, bought, measured})
+	disrupted := siteJob("disrupted", 5*time.Hour)
+	disrupted.result, disrupted.disruption = "failed", "host_lost"
+	process := siteJob("process", 6*time.Hour)
+	process.usage = &fixedUsage{activeUJ: 2_000_000, energySource: alloc.EnergyProcess}
+	unsplit := siteJob("unsplit", 7*time.Hour)
+	unsplit.usage = &fixedUsage{activeUJ: 3_000_000, energySource: alloc.EnergyRAPLUnsplit}
+	files, _ := siteOver(t, siteQuery{}, []fixedJob{bare, nocpu, bought, measured, disrupted, process, unsplit})
 	index := files["index.html"]
 
 	for lease, wants := range map[string][]string{
@@ -487,6 +552,10 @@ func TestAMissingFigureIsShownMissing(t *testing.T) {
 			`<td data-sort="4000000">4.0s</td>`,
 			`<td data-sort="5000000">5.0 J active (rapl)</td>`,
 		},
+		// TWO FACTS, AS THE VIEWS COUNT THEM: GitHub's word and billet's part.
+		"disrupted": {`data-result="billet&#39;s"`, `<td class="bad">failed (billet&#39;s)</td>`},
+		"process":   {`>2.0 J (process: macOS&#39;s own estimate for the VM&#39;s process)</td>`},
+		"unsplit":   {`>3.0 J (rapl-unsplit, idle inside)</td>`},
 	} {
 		row := siteRowFor(t, index, lease)
 		for _, want := range wants {
@@ -494,7 +563,7 @@ func TestAMissingFigureIsShownMissing(t *testing.T) {
 				t.Errorf("the row of %s does not hold %q:\n%s", lease, want, row)
 			}
 		}
-		if lease != "measured" && strings.Contains(row, `data-sort="0"`) {
+		if slices.Contains([]string{"bare", "nocpu", "bought"}, lease) && strings.Contains(row, `data-sort="0"`) {
 			t.Errorf("the row of %s sorts a missing figure as zero:\n%s", lease, row)
 		}
 	}
@@ -544,6 +613,13 @@ func TestTheViewsLinkEachGroupToItsJobs(t *testing.T) {
 	if row := siteRowFor(t, files["index.html"], "nameless"); !strings.Contains(row, `data-node=""`) {
 		t.Errorf("a row with no node does not carry the empty key:\n%s", row)
 	}
+	if row := siteRowFor(t, files["index.html"], "a"); !strings.Contains(row, `data-tier="billet-2vcpu"`) ||
+		!strings.Contains(row, `data-workflow="acme/api/.github/workflows/ci.yml"`) {
+		t.Errorf("a row does not carry its tier's and its workflow's exact keys:\n%s", row)
+	}
+	if want := "List its 3 jobs in this window."; !strings.Contains(files["tiers.html"], want) {
+		t.Errorf("the tier view does not say %q:\n%s", want, files["tiers.html"])
+	}
 
 	var page bytes.Buffer
 	if err := renderJobStatsPage(&page, statsOver(t, statsByNode, "", jobs)); err != nil {
@@ -576,7 +652,10 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 		t.Fatalf("open the ledger: %v", err)
 	}
 	drift := time.Since(reportNow)
-	writeFixedJobs(t, db, []fixedJob{siteJob("recent", time.Hour-drift), siteJob("earlier", 2*time.Hour-drift)})
+	web := siteJob("web", 3*time.Hour-drift)
+	web.repo = "acme/web"
+	writeFixedJobs(t, db, []fixedJob{siteJob("recent", time.Hour-drift), siteJob("earlier", 2*time.Hour-drift),
+		web, siteJob("old", 48*time.Hour-drift)})
 	if err := db.Close(); err != nil {
 		t.Fatalf("close the ledger: %v", err)
 	}
@@ -623,9 +702,11 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 	if err := os.Mkdir(empty, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	// --since leaves out the job of two days ago, and --repo the job of acme/web.
 	for _, out := range []string{filepath.Join(dir, "new"), empty} {
 		env, stdout, _ := siteEnv()
-		if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--since", "1d", "--out", out}); err != nil {
+		if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--since", "1d", "--repo", "acme/api",
+			"--out", out}); err != nil {
 			t.Fatalf("billet jobs site --out %s: %v", out, err)
 		}
 		if want := "billet jobs site: 2 job pages, the index and 3 views written to " + out; !strings.Contains(stdout.String(), want) {
@@ -651,6 +732,35 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 		}
 	}
 
+	// --lease LISTS THE JOB IT NAMES, and the command says so on stderr.
+	chosen := filepath.Join(dir, "chosen")
+	env, _, stderr := siteEnv()
+	if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--since", "1d", "--lease", "recent",
+		"--out", chosen}); err != nil {
+		t.Fatalf("billet jobs site --lease recent: %v", err)
+	}
+	if got, want := jobPages(readSite(t, chosen)), []string{"recent"}; !slices.Equal(got, want) {
+		t.Errorf("with --lease the site holds pages for %v, want %v", got, want)
+	}
+	if want := "billet jobs site: Only the 1 job named with --lease is listed, of the 3 jobs the window holds"; !strings.Contains(stderr.String(), want) {
+		t.Errorf("stderr = %q, want it to say %q", stderr.String(), want)
+	}
+
+	// A SYMBOLIC LINK AT --out IS NOT FOLLOWED, even to an empty directory.
+	target := filepath.Join(dir, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	env, _, _ = siteEnv()
+	if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--out", link}); err == nil ||
+		!strings.Contains(err.Error(), "exists and is not a directory") {
+		t.Errorf("a symbolic link at --out = %v, want it refused", err)
+	}
+
 	// A SITE CANCELLED PART WAY: the first page's retirement re-read fails on the
 	// cancelled context, and neither --out nor the directory it was built in is
 	// left.
@@ -659,9 +769,10 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 	afterJobShown = func(*alloc.Allocator) { cancel() }
 	t.Cleanup(func() { afterJobShown = nil })
 	failed := filepath.Join(dir, "failed")
-	env, _, _ := siteEnv()
-	if err := Jobs(ctx, env, []string{"site", "--config", cfg, "--since", "1d", "--out", failed}); err == nil {
-		t.Fatalf("a cancelled site was written")
+	env, _, _ = siteEnv()
+	err = Jobs(ctx, env, []string{"site", "--config", cfg, "--since", "1d", "--out", failed})
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "the page of lease") {
+		t.Fatalf("a site cancelled while its first page was built = %v, want the cancellation", err)
 	}
 	if _, err := os.Lstat(failed); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a failed site left its --out: %v", err)
@@ -722,7 +833,8 @@ func copyJob(t *testing.T, stateDir, lease, copied string, shift time.Duration) 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
 		for _, stmt := range []string{
 			`CREATE TEMP TABLE copied AS SELECT * FROM job_history WHERE lease_id = ?`,
-			`UPDATE copied SET lease_id = ?, started_at = ?`,
+			// A NEW ROW HAS NO USAGE NUMBER YET, which the ledger holds unique.
+			`UPDATE copied SET lease_id = ?, started_at = ?, usage_seq = 0, usage_mark = ''`,
 			`INSERT INTO job_history SELECT * FROM copied`,
 			`DROP TABLE copied`,
 		} {
@@ -763,14 +875,16 @@ func TestStepsAreReadOnceAClientWithSteps(t *testing.T) {
 		{"id":7002,"name":"build","run_attempt":1,"runner_name":"billet-%s","steps":[%s]}]}`,
 		lease, pageStepsJSON, second, pageStepsJSON))
 
-	a, closeDB, err := ControlPlaneAllocator(t.Context(), cfg)
-	if err != nil {
-		t.Fatalf("open the ledger: %v", err)
-	}
-	defer closeDB()
 	q := siteQuery{Window: 7 * 24 * time.Hour, Now: pageSecond(3600), Limit: siteJobsLimit}
+	// EACH WRITE OPENS THE LEDGER AND CLOSES IT, as the command does, so no two
+	// operator handles are open at once.
 	write := func(records jobRecordsOpener) (map[string]string, siteSummary) {
 		t.Helper()
+		a, closeDB, err := ControlPlaneAllocator(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("open the ledger: %v", err)
+		}
+		defer closeDB()
 		out := filepath.Join(t.TempDir(), "site")
 		summary, err := writeJobSite(t.Context(), a, q, records, out)
 		if err != nil {
@@ -779,10 +893,22 @@ func TestStepsAreReadOnceAClientWithSteps(t *testing.T) {
 		return readSite(t, out), summary
 	}
 
-	files, summary := write(memoRecords(configJobRecords(cfg)))
-	if asked.Load() != 2 || minted.Load() != 1 || summary.stepsSkipped != 0 {
-		t.Errorf("GitHub was asked for %d job lists and minted %d tokens (skipped %d), want 2 lists on 1 token",
-			asked.Load(), minted.Load(), summary.stepsSkipped)
+	// THROUGH THE COMMAND, so the client it builds for --steps is the one counted.
+	command := func(args ...string) (map[string]string, string) {
+		t.Helper()
+		out := filepath.Join(t.TempDir(), "site")
+		env, _, stderr := siteEnv()
+		if err := Jobs(t.Context(), env, append([]string{"site", "--config", cfg, "--since", "36500d", "--out", out},
+			args...)); err != nil {
+			t.Fatalf("billet jobs site %v: %v", args, err)
+		}
+		return readSite(t, out), stderr.String()
+	}
+
+	files, stderr := command("--steps")
+	if asked.Load() != 2 || minted.Load() != 1 || strings.Contains(stderr, "budget") {
+		t.Errorf("GitHub was asked for %d job lists and minted %d tokens (stderr %q), want 2 lists on 1 token",
+			asked.Load(), minted.Load(), stderr)
 	}
 	for _, l := range []string{lease, second} {
 		page := files["jobs/"+l+".html"]
@@ -809,10 +935,15 @@ func TestStepsAreReadOnceAClientWithSteps(t *testing.T) {
 	prev := siteStepsBudget
 	siteStepsBudget = 0
 	t.Cleanup(func() { siteStepsBudget = prev })
-	files, summary = write(memoRecords(configJobRecords(cfg)))
+	files, summary := write(memoRecords(configJobRecords(cfg)))
 	if asked.Load() != 0 || summary.stepsSkipped != 2 {
 		t.Errorf("past the budget GitHub was asked %d times and %d pages were skipped, want 0 and 2", asked.Load(),
 			summary.stepsSkipped)
+	}
+	if _, spent := command("--steps"); !strings.Contains(spent,
+		"billet jobs site: the 0s budget for reading steps from GitHub was spent, and 2 job pages were written "+
+			"without their steps") {
+		t.Errorf("stderr = %q, want it to say the budget was spent", spent)
 	}
 	if !strings.Contains(files["jobs/"+second+".html"], "this site&#39;s budget of 0s for reading steps from GitHub was spent") {
 		t.Errorf("a page past the budget does not say it was spent")
@@ -841,8 +972,12 @@ func TestMemoRecordsOpensOnceATarget(t *testing.T) {
 	if _, err := open(t.Context(), "t", "acme/web"); !errors.Is(err, broken) {
 		t.Fatalf("open = %v", err)
 	}
-	if opens != 2 {
-		t.Errorf("opened %d times for two targets, want 2", opens)
+	// THE TIER IS PART OF THE TARGET: the App a job is read with is its tier's.
+	if _, err := open(t.Context(), "t2", "acme/api"); !errors.Is(err, broken) {
+		t.Fatalf("open = %v", err)
+	}
+	if opens != 3 {
+		t.Errorf("opened %d times for three targets, want 3", opens)
 	}
 
 	done, cancel := context.WithCancel(t.Context())
@@ -852,8 +987,8 @@ func TestMemoRecordsOpensOnceATarget(t *testing.T) {
 			t.Fatalf("open = %v, want the cancellation", err)
 		}
 	}
-	if opens != 4 {
-		t.Errorf("a failure past its own deadline was kept: %d opens, want 4", opens)
+	if opens != 5 {
+		t.Errorf("a failure past its own deadline was kept: %d opens, want 5", opens)
 	}
 }
 

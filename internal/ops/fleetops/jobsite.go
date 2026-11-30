@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
@@ -291,13 +292,31 @@ func writeJobSite(ctx context.Context, a *alloc.Allocator, q siteQuery, records 
 	if err = errors.Join(err, root.Close()); err != nil {
 		return siteSummary{}, err
 	}
-
-	if err := os.Rename(tmp, out); err != nil {
-		return siteSummary{}, fmt.Errorf("billet jobs site: put the site at --out %s (it must not exist, or be an "+
-			"empty directory): %w", out, err)
+	// A SITE CANCELLED WHILE ITS LAST PAGES WERE WRITTEN IS NOT PUT IN PLACE: a
+	// read that fails nothing (steps, egress, tests) swallows a cancellation.
+	if err = ctx.Err(); err != nil {
+		return siteSummary{}, fmt.Errorf("billet jobs site: %w", err)
+	}
+	if err = renameSite(tmp, out); err != nil {
+		return siteSummary{}, err
 	}
 
 	return summary, nil
+}
+
+// renameSite puts the built site at out in one rename.
+//
+// THE SYSTEM CALL, NOT os.Rename, which refuses any directory already at the
+// destination, an empty one included; rename(2) replaces an empty directory,
+// and refuses one that holds anything (ENOTEMPTY or EEXIST) and anything that is
+// not a directory (ENOTDIR), so out is never replaced when it holds something.
+func renameSite(tmp, out string) error {
+	if err := syscall.Rename(tmp, out); err != nil {
+		return fmt.Errorf("billet jobs site: put the site at --out %s (it must not exist, or be an empty "+
+			"directory): %w", out, &os.LinkError{Op: "rename", Old: tmp, New: out, Err: err})
+	}
+
+	return nil
 }
 
 // writeSitePages writes every page of the site inside root: each job's, the
@@ -443,9 +462,11 @@ const siteCovers = "Lists the jobs GitHub started on a runner of this deployment
 	"newest first. Duration runs from billet's record of the start to its record of GitHub's result, without " +
 	"the lease's teardown, as the views take it; a job's page shows its runtime, which runs to the lease's " +
 	"archive. Queue wait runs from GitHub's queue time (GitHub's clock) to billet's start. CPU is the user and " +
-	"system time the host measured. Energy is what the host measured, with its source; a job on a bought shape " +
-	"that no host measured is estimated from its charged vCPUs over its duration and says so, and an estimate is " +
-	"never a measurement. A figure with nothing behind it says why, and sorts last."
+	"system time the host measured. Energy is what the host reported, with its source: package RAPL (a model), " +
+	"a wall meter, or macOS's own estimate for the VM's process; a job on a bought shape that no host measured " +
+	"is estimated from its charged vCPUs over its duration and says so, and an estimate is never a measurement. " +
+	"Sorting by energy orders the figures as numbers across sources, which measure different things. A figure " +
+	"with nothing behind it says why, and sorts last."
 
 // siteCell is one figure of the index: its words, the number it sorts by (empty
 // when there is none, which sorts last and is never read as zero), and how it
@@ -478,7 +499,9 @@ type siteIndexDocument struct {
 	Covers  string
 	Nav     []statsPageLink
 	Count   string
-	Rows    []siteRow
+	// Empty is what the index says when it lists no job.
+	Empty string
+	Rows  []siteRow
 }
 
 // siteIndexOf words the index, and returns the notices it carries, which the
@@ -498,19 +521,31 @@ func siteIndexOf(q siteQuery, sel siteSelection) (siteIndexDocument, []string) {
 		doc.Nav = append(doc.Nav, statsPageLink{Href: view.file, Label: view.label})
 	}
 
-	held := strconv.Itoa(sel.held)
+	// A PARTIAL READ IS NEVER WORDED AS THE WHOLE WINDOW: its oldest jobs were not
+	// read, so a count is a lower bound and an absence could-not-tell.
+	held, views := strconv.Itoa(sel.held), "the views count every job of the window"
+	doc.Empty = "No job started in the window."
+	if q.Repo != "" {
+		doc.Empty = "No job of " + strconv.Quote(q.Repo) + " started in the window."
+	}
 	if sel.partial {
 		doc.Notices = append(doc.Notices, "PARTIAL: the window holds more jobs than one read takes, and its "+
 			"oldest were left out of the index and the views; shorten --since")
-		held = "more than " + held
+		held, views = "more than "+held, "the views count every job read"
+		doc.Empty = "No job of the window was read that this index lists: the window holds more jobs than one " +
+			"read takes, and its oldest were left out; shorten --since."
 	}
 	switch {
 	case sel.chosen:
-		doc.Notices = append(doc.Notices, fmt.Sprintf("Only the %s named with --lease are listed, of the %s "+
-			"jobs the window holds; the views count every job of the window.", jobsCount(len(sel.listed)), held))
+		verb := "are"
+		if len(sel.listed) == 1 {
+			verb = "is"
+		}
+		doc.Notices = append(doc.Notices, fmt.Sprintf("Only the %s named with --lease %s listed, of the %s "+
+			"jobs the window holds; %s.", jobsCount(len(sel.listed)), verb, held, views))
 	case sel.capped:
 		doc.Notices = append(doc.Notices, fmt.Sprintf("The window holds %s jobs; the newest %d are listed, "+
-			"and the views count every one. Shorten --since, or choose jobs with --lease.", held, q.Limit))
+			"and %s. Shorten --since, or choose jobs with --lease.", held, q.Limit, views))
 	}
 
 	for i := range sel.listed {
@@ -607,7 +642,8 @@ func siteEnergy(f *alloc.JobFact) siteCell {
 		case alloc.EnergyRAPL, alloc.EnergyMeter:
 			cell.Text = figure + " active (" + u.EnergySource + ")"
 		case alloc.EnergyProcess:
-			cell.Text = figure + " (process)"
+			// MACOS'S OWN ESTIMATE, as `billet jobs show` words it, never a meter's.
+			cell.Text = figure + " (process: macOS's own estimate for the VM's process)"
 		case alloc.EnergyRAPLUnsplit:
 			cell.Text = figure + " (rapl-unsplit, idle inside)"
 		case "":
@@ -658,19 +694,31 @@ func siteViewOf(file, by string, sel siteSelection) *statsPageSite {
 		why = "the site lists only the jobs named with --lease"
 	}
 
+	// A PARTIAL READ COUNTS THE JOBS READ, never the window's, and an absence in
+	// it is could-not-tell.
+	const unread = " It may have more: the window holds more jobs than one read takes, and its oldest were " +
+		"not read."
 	return &statsPageSite{nav: nav, group: func(g *statsGroup) (string, string) {
 		n, all := listed[g.Key], g.Current.Jobs
+		href, text := siteIndexLink(by, g.Key), ""
 		switch {
+		case all == 0 && sel.partial:
+			return "", "None of its jobs in this window was read: the window holds more jobs than one read " +
+				"takes, and its oldest were not read."
 		case all == 0:
 			return "", "None of its jobs started in this window."
 		case n == 0:
-			return "", fmt.Sprintf("None of its %s in this window is listed: %s.", jobsCount(all), why)
+			href, text = "", fmt.Sprintf("None of its %s in this window is listed: %s.", jobsCount(all), why)
 		case n < all:
-			return siteIndexLink(by, g.Key), fmt.Sprintf("List %d of its %s in this window (%s).", n,
-				jobsCount(all), why)
+			text = fmt.Sprintf("List %d of its %s in this window (%s).", n, jobsCount(all), why)
+		default:
+			text = fmt.Sprintf("List its %s in this window.", jobsCount(all))
+		}
+		if sel.partial {
+			text += unread
 		}
 
-		return siteIndexLink(by, g.Key), fmt.Sprintf("List its %s in this window.", jobsCount(all))
+		return href, text
 	}}
 }
 
