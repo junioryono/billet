@@ -3,6 +3,7 @@ package firecracker
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -231,6 +232,16 @@ func TestARestoreRefusalCarriesTheContractsSentinel(t *testing.T) {
 
 			return e
 		}, provider.ErrGoldenNotExpected},
+		{"not whole", func(t *testing.T, h *harness) provider.SnapshotEvidence {
+			t.Helper()
+
+			dir := publish(t, h, "gold-1", 0o444)
+			if err := os.Remove(filepath.Join(dir, snapshotMemoryFile)); err != nil {
+				t.Fatal(err)
+			}
+
+			return h.theEvidence(t)
+		}, errSnapshotNotPublished},
 		{"captured elsewhere", func(t *testing.T, h *harness) provider.SnapshotEvidence {
 			t.Helper()
 
@@ -248,6 +259,12 @@ func TestARestoreRefusalCarriesTheContractsSentinel(t *testing.T) {
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Restore = %v, want %v", err, tc.want)
 			}
+
+			// ABSENT ONLY WHEN THE GOLDEN IS NOT THERE: one that is there and not whole
+			// is no golden a fetch should bring again.
+			if absent := errors.Is(err, provider.ErrGoldenAbsent); absent != errors.Is(tc.want, provider.ErrGoldenAbsent) {
+				t.Errorf("Restore = %v, which says absent: %t", err, absent)
+			}
 		})
 	}
 }
@@ -258,7 +275,7 @@ func TestACaptureRefusesAScopeItCouldNotCompare(t *testing.T) {
 
 	for _, scope := range []string{"", "repository:acme/app\n", strings.Repeat("s", 257), "r\u00e9po"} {
 		h := newHarness(t)
-		_, vmm := h.launch(t)
+		_, vmm := h.launchGolden(t)
 
 		if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", scope); err == nil {
 			t.Errorf("Capture accepted the scope %q", scope)

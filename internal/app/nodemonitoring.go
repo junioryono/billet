@@ -27,6 +27,7 @@ import (
 func FirecrackerOptions(cfg *config.Config) []firecracker.Option {
 	opts := []firecracker.Option{
 		firecracker.WithLogger(slog.Default()),
+		firecracker.WithNodeName(cfg.Node.Name),
 		firecracker.WithEgress(egress.NewHost(filepath.Join(cfg.Node.StateDir, egressStateDir), slog.Default())),
 	}
 	if cfg.Node.Monitoring != nil {
