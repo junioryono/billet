@@ -242,3 +242,31 @@ func TestAVerifiedAppDoesNotVouchForAClientIdItNeverUsed(t *testing.T) {
 		t.Error("the report was written without asking GitHub anything")
 	}
 }
+
+// A REPOSITORY TARGET HAS ONE ISSUER: its scale-set client is handed billet's own
+// tokens, signed with app_id, so a client_id beside it is not a credential the
+// check left unproved.
+func TestAVerifiedRepositoryAppIsClearedWhateverItsClientId(t *testing.T) {
+	pointGitHubAt(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/widgets/installation" {
+			http.NotFound(w, r)
+
+			return
+		}
+
+		_, _ = fmt.Fprint(w, `{"id": 42, "permissions": {"metadata": "read", "administration": "write"}}`)
+	})
+
+	cfg := githubAccessConfig(t)
+	cfg.GitHub.Org, cfg.GitHub.Repository = "", "acme/widgets"
+	cfg.GitHub.ClientID = "Iv1.deadbeefdeadbeef"
+
+	got := ExplainGitHubAccess(t.Context(), cfg, errStartupFailure)
+
+	keepsTheFailure(t, got)
+
+	if text := got.Error(); !strings.Contains(text, "not the problem") || strings.Contains(text, "client_id") {
+		t.Errorf("a verified repository App was not cleared, or was qualified by a client_id its "+
+			"scale-set client never signs with:\n%v", got)
+	}
+}

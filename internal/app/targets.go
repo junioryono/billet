@@ -39,6 +39,20 @@ func ActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 	}
 }
 
+// AppActionsAccessOf is how much of the `actions` permission the INSTALLATION a
+// target's App is installed as must hold: the most any target that App serves
+// needs, because one installation is one grant. A token's own need is
+// ActionsAccessOf; what verifies an installation asks this.
+func AppActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
+	most := ActionsAccessOf(cfg, name)
+
+	for _, t := range cfg.AppSharers(name) {
+		most = max(most, ActionsAccessOf(cfg, t.Name))
+	}
+
+	return most
+}
+
 // describeGitHubTarget names a target the way an operator reads it: its scope and
 // its GitHub path.
 func DescribeGitHubTarget(t config.GitHubTarget) string {
@@ -128,6 +142,27 @@ func NewScaleSetClientFor(ctx context.Context, cfg *config.Config, target config
 		return nil, err
 	}
 
+	// A REPOSITORY TARGET'S TOKENS ARE BILLET'S OWN, NARROWED TO ITS REPOSITORY.
+	// The vendored client mints for the whole installation, and one App may be
+	// installed on several of its owner's repositories, other targets' among them;
+	// so it is handed a source, as a broker's deployment is, and never the key.
+	if target.IsRepository() {
+		client, err := scaleset.New(scaleset.Config{
+			Target:         GitHubTargetOf(target),
+			GitHubURL:      ScaleSetGitHubURL,
+			APIURL:         GitHubAPIBase,
+			InstallationID: target.InstallationID,
+			Tokens: github.NewAppKeyTokens(GitHubAPIBase, target.AppID, target.InstallationID, key,
+				github.RepositoryScope(GitHubTargetOf(target))),
+			AppID: target.AppID,
+		}, slog.Default())
+		if err != nil {
+			return nil, fmt.Errorf("target %s: %w", target.Name, err)
+		}
+
+		return client, nil
+	}
+
 	appIdentity := target.ClientID
 	if appIdentity == "" {
 		appIdentity = strconv.FormatInt(target.AppID, 10)
@@ -187,8 +222,9 @@ func KeyFilePaths(cfg *config.Config) []string {
 		paths = append(paths, cfg.Server.TokenBroker.ClientKeyPath)
 	}
 
+	// ONE PATH PER APP: a target sharing another's App names its holder's key.
 	for _, target := range cfg.GitHubTargets() {
-		if target.PrivateKeyPath != "" {
+		if target.PrivateKeyPath != "" && target.HoldsOwnApp() {
 			paths = append(paths, target.PrivateKeyPath)
 		}
 	}

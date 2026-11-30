@@ -111,7 +111,7 @@ func gitHubTargetAccessNote(ctx context.Context, cfg *config.Config, gh config.G
 	}
 
 	inst, err := github.VerifyAppAt(ctx, nil, app.GitHubAPIBase, gh.AppID, key,
-		app.GitHubTargetOf(gh), gh.InstallationID, app.ActionsAccessOf(cfg, gh.Name))
+		app.GitHubTargetOf(gh), gh.InstallationID, app.AppActionsAccessOf(cfg, gh.Name))
 
 	switch {
 	case ctx.Err() != nil:
@@ -139,9 +139,10 @@ func gitHubTargetAccessNote(ctx context.Context, cfg *config.Config, gh config.G
 	// signs with, while the vendored scale-set client signs with client_id when
 	// one is configured. So with a client_id set, "the credential is fine" would
 	// be a claim about one of the two, and the wrong one is exactly the value an
-	// operator would then not look at.
+	// operator would then not look at. A repository target's scale-set client is
+	// handed billet's own tokens, signed with app_id, so for it there is one.
 	default:
-		if gh.ClientID != "" {
+		if gh.ClientID != "" && !gh.IsRepository() {
 			return fmt.Sprintf("billet also asked GitHub about this deployment's App for target %s: "+
 				"%d is installed on %s as installation %d, with exactly the permissions billet "+
 				"requested. THAT WAS CHECKED UNDER app_id. client_id is also set, "+

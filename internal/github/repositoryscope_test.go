@@ -1,0 +1,168 @@
+package github
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+// tokenRequests is a fake token endpoint that records every request body and
+// answers each with the next status, 201 once they run out.
+type tokenRequests struct {
+	mu       sync.Mutex
+	bodies   []string
+	statuses []int
+}
+
+func (r *tokenRequests) serve(t *testing.T, readPath string) string {
+	t.Helper()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /app/installations/22/access_tokens", func(w http.ResponseWriter, req *http.Request) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Errorf("read the token request: %v", err)
+		}
+
+		r.mu.Lock()
+		r.bodies = append(r.bodies, string(body))
+
+		status := http.StatusCreated
+		if len(r.statuses) > 0 {
+			status, r.statuses = r.statuses[0], r.statuses[1:]
+		}
+		r.mu.Unlock()
+
+		w.WriteHeader(status)
+
+		if status == http.StatusCreated {
+			fmt.Fprintf(w, `{"token":"installation-secret","expires_at":%q}`,
+				time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		} else {
+			fmt.Fprint(w, `{"message":"no"}`)
+		}
+	})
+	mux.HandleFunc("GET "+readPath, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"private":true,"visibility":"private","id":1,"allows_public_repositories":false}`)
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	return srv.URL
+}
+
+func (r *tokenRequests) seen() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return slices.Clone(r.bodies)
+}
+
+// THE ONE REPOSITORY, WHATEVER ELSE THE APP IS INSTALLED ON. A repository
+// target's token names its repository and asks for no narrower permissions; an
+// organization target's names nothing, as before.
+func TestAKeysTokenReachesOnlyItsRepositoryTargetsRepository(t *testing.T) {
+	for name, tc := range map[string]struct {
+		target Target
+		path   string
+		want   string
+	}{
+		"a repository": {RepositoryTarget("someone", "gadgets"), "/repos/someone/gadgets",
+			`{"repositories":["gadgets"]}`},
+		"an organization": {OrganizationTarget("acme"), "/orgs/acme/actions/runner-groups/1", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requests := &tokenRequests{}
+			key, _ := testKeyPKCS1(t)
+			c := newRunnerGroupPolicyClient(defaultPolicyBounds, requests.serve(t, tc.path), tc.target, 11, 22, key)
+
+			if err := c.ValidatePrivatePool(t.Context(), 1); err != nil {
+				t.Fatalf("ValidatePrivatePool: %v", err)
+			}
+
+			got := requests.seen()
+			if len(got) != 1 {
+				t.Fatalf("the token endpoint was asked %d times, want once", len(got))
+			}
+
+			if tc.want == "" {
+				if got[0] != "" {
+					t.Errorf("an organization's token asked for %s, want no narrowing", got[0])
+				}
+
+				return
+			}
+
+			var sent, want map[string]any
+			if err := json.Unmarshal([]byte(got[0]), &sent); err != nil {
+				t.Fatalf("the token request %q is not JSON: %v", got[0], err)
+			}
+
+			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
+				t.Fatal(err)
+			}
+
+			if fmt.Sprint(sent) != fmt.Sprint(want) {
+				t.Errorf("the token request asked for %s, want %s", got[0], tc.want)
+			}
+		})
+	}
+}
+
+func TestRepositoryScopeNamesOnlyARepository(t *testing.T) {
+	if got := RepositoryScope(RepositoryTarget("someone", "gadgets")); !slices.Equal(got.Repositories,
+		[]string{"gadgets"}) || got.Permissions != nil {
+		t.Errorf("a repository's scope is %+v", got)
+	}
+
+	if got := RepositoryScope(OrganizationTarget("acme")); got.Repositories != nil || got.Permissions != nil {
+		t.Errorf("an organization's scope is %+v, want none", got)
+	}
+}
+
+// A MINT GITHUB COULD NOT ANSWER IS ASKED AGAIN, as retryablehttp asked again for
+// the vendored client; a refusal is not, because GitHub has answered.
+func TestADeploymentsOwnTokenSourceRetriesOnlyWhatGitHubCouldNotAnswer(t *testing.T) {
+	first, most := tokenRetryFirst, tokenRetryMost
+	tokenRetryFirst, tokenRetryMost = time.Millisecond, time.Millisecond
+
+	t.Cleanup(func() { tokenRetryFirst, tokenRetryMost = first, most })
+
+	for name, tc := range map[string]struct {
+		statuses []int
+		asked    int
+		minted   bool
+	}{
+		"two 502s, then a token":    {[]int{http.StatusBadGateway, http.StatusBadGateway}, 3, true},
+		"a 401 is an answer":        {[]int{http.StatusUnauthorized}, 1, false},
+		"502s past the retry bound": {slices.Repeat([]int{http.StatusBadGateway}, tokenMintRetries+1), tokenMintRetries + 1, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requests := &tokenRequests{statuses: tc.statuses}
+			key, _ := testKeyPKCS1(t)
+			source := NewAppKeyTokens(requests.serve(t, "/unused"), 11, 22, AppKey(key),
+				RepositoryScope(RepositoryTarget("someone", "gadgets")))
+
+			token, err := source.InstallationToken(t.Context())
+
+			if tc.minted && (err != nil || token.Bearer() != "installation-secret") {
+				t.Errorf("no token after GitHub answered: %v", err)
+			}
+
+			if !tc.minted && err == nil {
+				t.Error("a token was handed out though GitHub never minted one")
+			}
+
+			if got := len(requests.seen()); got != tc.asked {
+				t.Errorf("GitHub was asked %d times, want %d", got, tc.asked)
+			}
+		})
+	}
+}

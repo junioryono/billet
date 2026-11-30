@@ -109,6 +109,8 @@ type appKeyState struct {
 	scope TokenScope
 	// fresh is how much life a cached token must have left to be handed out.
 	fresh time.Duration
+	// retries is how many times a mint GitHub could not answer is asked again.
+	retries int
 
 	// slot admits one exchange at a time. A channel rather than a mutex so a
 	// caller waiting behind a stalled exchange gives up when its own context does.
@@ -142,6 +144,53 @@ func ScopeFor(target Target, actions ActionsAccess) TokenScope {
 
 	return scope
 }
+
+// RepositoryScope narrows a token to a repository target's one repository and
+// leaves its permissions what the installation holds; zero for an organization.
+//
+// THE REPOSITORIES AND NOT THE PERMISSIONS. An App may be installed on more of
+// its owner's repositories than this target, other targets' among them, and a
+// token for this one reaches none of the rest. Its permissions stay the
+// installation's because a key-holding deployment reads GitHub's job records with
+// whatever `actions` the App holds, which no tier may have asked for.
+func RepositoryScope(target Target) TokenScope {
+	if target.Scope() != ScopeRepository {
+		return TokenScope{}
+	}
+
+	return TokenScope{Repositories: []string{target.Repository}}
+}
+
+// NewAppKeyTokens is a deployment's own token source on the App key it holds,
+// narrowed to scope, on an HTTP client of its own. An empty base means the real
+// GitHub.
+//
+// A MINT GITHUB COULD NOT ANSWER IS ASKED AGAIN, a bounded number of times: its
+// caller is a request the vendored client would otherwise have sent through
+// retryablehttp, which retries a 5xx, and a control plane's startup fails on the
+// first registration it cannot make.
+func NewAppKeyTokens(base string, appID, installationID int64, key AppKey, scope TokenScope) TokenSource {
+	if base == "" {
+		base = apiBase
+	}
+
+	tokens := newAppKeyTokens(newPolicyHTTPClient(defaultPolicyBounds), defaultPolicyBounds.request,
+		base, appID, installationID, key, scope)
+	tokens.retries = tokenMintRetries
+
+	return tokens
+}
+
+// tokenMintRetries is how many times NewAppKeyTokens asks again after a mint GitHub
+// could not answer, as many as retryablehttp's default.
+const tokenMintRetries = 4
+
+// The wait before each retry, doubling to its bound. Variables so a test can drive
+// the retries without waiting.
+var (
+	tokenRetryFirst = time.Second
+	tokenRetryMost  = 30 * time.Second
+)
 
 // NewAppKeyTokensFor is the token source a broker mints with: scoped to what one
 // deployment needs, and handing out a token only with fresh left on it, so its caller
@@ -184,6 +233,31 @@ func (s appKeyTokens) InstallationToken(ctx context.Context) (Token, error) {
 		return s.token, nil
 	}
 
+	wait := tokenRetryFirst
+
+	for attempt := 0; ; attempt++ {
+		token, err := s.mint(ctx)
+		if err == nil || attempt >= s.retries || !Undecided(err) || ctx.Err() != nil {
+			return token, err
+		}
+
+		timer := time.NewTimer(wait)
+
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return Token{}, err
+		case <-timer.C:
+		}
+
+		wait = min(wait*2, tokenRetryMost)
+	}
+}
+
+// mint exchanges a new App JWT for an installation token, once. The caller holds
+// the slot.
+func (s appKeyTokens) mint(ctx context.Context) (Token, error) {
 	jwt, err := SignAppJWT(s.appID, s.key, time.Now())
 	if err != nil {
 		return Token{}, err
