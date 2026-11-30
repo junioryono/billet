@@ -71,10 +71,12 @@ type Config struct {
 	ClientID string
 	// InstallationID is the installation the App was installed as.
 	InstallationID int64
-	// PrivateKey is the App private key, PEM encoded. Exactly one of this and
-	// Tokens: a deployment holds its key, or a broker holds it.
+	// PrivateKey is the App private key, PEM encoded, which the vendored client
+	// mints whole-installation tokens with. Exactly one of this and Tokens.
 	PrivateKey string
-	// Tokens is where a deployment holding no key takes its installation tokens.
+	// Tokens is where the installation tokens come from otherwise: a broker's, for
+	// a deployment holding no key, or billet's own on the key, narrowed to a
+	// repository target's one repository.
 	Tokens billetgithub.TokenSource
 	// AppID authenticates policy reads against GitHub's REST API.
 	AppID int64
