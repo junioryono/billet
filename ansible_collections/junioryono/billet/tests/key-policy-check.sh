@@ -131,11 +131,12 @@ cat >"$work/site.yml" <<'EOF'
         that:
           - (expected_sharing | default(-1) | int) < 0
             or ((billet_github_sharing_targets | default([]) | length) == (expected_sharing | int)
-                and (billet_github_target_keys | length) == 0)
+                and (billet_github_target_keys | map(attribute='name') | list) == ['tools'])
         fail_msg: >-
           The role recorded {{ billet_github_sharing_targets | default([]) | length }} sharing
-          targets and {{ billet_github_target_keys | length }} key facts, and this case
-          expected {{ expected_sharing | default('none') }} sharing and no key fact.
+          targets and key facts for {{ billet_github_target_keys | map(attribute='name') | list }},
+          and this case expected {{ expected_sharing | default('none') }} sharing and a key
+          fact for the holder, tools, alone.
 EOF
 
 # expect: the word "pass", or a fragment the refusal must contain.
@@ -329,9 +330,12 @@ EOF
     run_play "$name" "$expect" "$@"
 }
 
-# run_sharing_case is run_case for a further target served by the github block's
-# App (`app: default`), which names no key path of its own: the role must give it
-# no key fact, and refuse a key passed for it, which billet would never read.
+# run_sharing_case is run_case for a further repository served by another
+# repository target's App (`app: tools`), which names no key path of its own: the
+# role must give it no key fact, and refuse a key passed for it, which billet would
+# never read. The holder is a repository of the same owner holding its own App on
+# its owned path, with its key supplied, because that is the only holder billet
+# loads; the github block stays the organization it was emitted as.
 run_sharing_case() {
     name=$1; supply=$2; expect=$3
 
@@ -345,18 +349,25 @@ run_sharing_case() {
 
     cat >>"$work/gv/all.yml" <<EOF
   targets:
+    - name: tools
+      repository: key-policy-check/tools
+      app_id: 4722349
+      installation_id: 156647706
+      private_key_path: /etc/billet/app-private-key-tools.pem
     - name: gadgets
       repository: key-policy-check/gadgets
-      app: default
+      app: tools
 EOF
-    if [ "$(grep -Fc -- "app: default" "$work/gv/all.yml")" != 1 ]; then
+    if [ "$(grep -Fc -- "app: tools" "$work/gv/all.yml")" != 1 ]; then
         echo "key-policy-check: $name: the fixture does not name the shared App exactly once" >&2
         exit 1
     fi
 
     set -- -e "expected_key_path=$owned" -e "billet_github_private_key_src=$key" -e expected_sharing=1
     if [ "$supply" = yes ]; then
-        set -- "$@" -e "{\"billet_github_target_key_srcs\": {\"gadgets\": \"$key\"}}"
+        set -- "$@" -e "{\"billet_github_target_key_srcs\": {\"tools\": \"$key\", \"gadgets\": \"$key\"}}"
+    else
+        set -- "$@" -e "{\"billet_github_target_key_srcs\": {\"tools\": \"$key\"}}"
     fi
 
     run_play "$name" "$expect" "$@"

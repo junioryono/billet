@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +19,8 @@ type tokenRequests struct {
 	mu       sync.Mutex
 	bodies   []string
 	statuses []int
+	// retryAfter is the Retry-After every refusal carries, when set.
+	retryAfter string
 }
 
 func (r *tokenRequests) serve(t *testing.T, readPath string) string {
@@ -38,6 +41,10 @@ func (r *tokenRequests) serve(t *testing.T, readPath string) string {
 			status, r.statuses = r.statuses[0], r.statuses[1:]
 		}
 		r.mu.Unlock()
+
+		if status != http.StatusCreated && r.retryAfter != "" {
+			w.Header().Set("Retry-After", r.retryAfter)
+		}
 
 		w.WriteHeader(status)
 
@@ -128,24 +135,50 @@ func TestRepositoryScopeNamesOnlyARepository(t *testing.T) {
 }
 
 // A MINT GITHUB COULD NOT ANSWER IS ASKED AGAIN, as retryablehttp asked again for
-// the vendored client; a refusal is not, because GitHub has answered.
+// the vendored client, after the wait GitHub names when it names one; a refusal is
+// not, because GitHub has answered.
 func TestADeploymentsOwnTokenSourceRetriesOnlyWhatGitHubCouldNotAnswer(t *testing.T) {
-	first, most := tokenRetryFirst, tokenRetryMost
-	tokenRetryFirst, tokenRetryMost = time.Millisecond, time.Millisecond
+	var (
+		waitsMu sync.Mutex
+		waits   []time.Duration
+	)
 
-	t.Cleanup(func() { tokenRetryFirst, tokenRetryMost = first, most })
+	prev := tokenRetryWait
+	tokenRetryWait = func(_ context.Context, d time.Duration) error {
+		waitsMu.Lock()
+		defer waitsMu.Unlock()
+
+		waits = append(waits, d)
+
+		return nil
+	}
+
+	t.Cleanup(func() { tokenRetryWait = prev })
 
 	for name, tc := range map[string]struct {
-		statuses []int
-		asked    int
-		minted   bool
+		statuses   []int
+		retryAfter string
+		asked      int
+		minted     bool
+		waited     []time.Duration
 	}{
-		"two 502s, then a token":    {[]int{http.StatusBadGateway, http.StatusBadGateway}, 3, true},
-		"a 401 is an answer":        {[]int{http.StatusUnauthorized}, 1, false},
-		"502s past the retry bound": {slices.Repeat([]int{http.StatusBadGateway}, tokenMintRetries+1), tokenMintRetries + 1, false},
+		"two 502s, then a token": {statuses: []int{http.StatusBadGateway, http.StatusBadGateway}, asked: 3,
+			minted: true, waited: []time.Duration{time.Second, 2 * time.Second}},
+		"a 401 is an answer": {statuses: []int{http.StatusUnauthorized}, asked: 1},
+		"502s past the retry bound": {statuses: slices.Repeat([]int{http.StatusBadGateway}, tokenMintRetries+1),
+			asked:  tokenMintRetries + 1,
+			waited: []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}},
+		"a 429 naming its wait": {statuses: []int{http.StatusTooManyRequests}, retryAfter: "7", asked: 2,
+			minted: true, waited: []time.Duration{7 * time.Second}},
+		"a 503 naming a wait past the bound": {statuses: []int{http.StatusServiceUnavailable}, retryAfter: "3600",
+			asked: 2, minted: true, waited: []time.Duration{tokenRetryAfterMost}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			requests := &tokenRequests{statuses: tc.statuses}
+			waitsMu.Lock()
+			waits = nil
+			waitsMu.Unlock()
+
+			requests := &tokenRequests{statuses: tc.statuses, retryAfter: tc.retryAfter}
 			key, _ := testKeyPKCS1(t)
 			source := NewAppKeyTokens(requests.serve(t, "/unused"), 11, 22, AppKey(key),
 				RepositoryScope(RepositoryTarget("someone", "gadgets")))
@@ -162,6 +195,14 @@ func TestADeploymentsOwnTokenSourceRetriesOnlyWhatGitHubCouldNotAnswer(t *testin
 
 			if got := len(requests.seen()); got != tc.asked {
 				t.Errorf("GitHub was asked %d times, want %d", got, tc.asked)
+			}
+
+			waitsMu.Lock()
+			got := slices.Clone(waits)
+			waitsMu.Unlock()
+
+			if !slices.Equal(got, tc.waited) {
+				t.Errorf("waited %v between attempts, want %v", got, tc.waited)
 			}
 		})
 	}

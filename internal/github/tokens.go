@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -241,18 +242,70 @@ func (s appKeyTokens) InstallationToken(ctx context.Context) (Token, error) {
 			return token, err
 		}
 
-		timer := time.NewTimer(wait)
+		// GITHUB'S OWN WAIT, WHEN IT NAMES ONE, as retryablehttp honoured it for the
+		// vendored client: retrying a throttle before its Retry-After spends the
+		// attempts on answers GitHub has already given.
+		delay := wait
+		if asked, ok := errors.AsType[retryAfterError](err); ok && asked.after > delay {
+			delay = min(asked.after, tokenRetryAfterMost)
+		}
 
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-
+		if tokenRetryWait(ctx, delay) != nil {
 			return Token{}, err
-		case <-timer.C:
 		}
 
 		wait = min(wait*2, tokenRetryMost)
 	}
+}
+
+// retryAfterError is a mint GitHub could not answer that said when to ask again.
+type retryAfterError struct {
+	error
+	after time.Duration
+}
+
+func (e retryAfterError) Unwrap() error { return e.error }
+
+// tokenRetryAfterMost bounds a Retry-After billet honours, so an answer naming an
+// hour does not hold the slot for one: past it the attempt is simply spent.
+const tokenRetryAfterMost = 2 * time.Minute
+
+// tokenRetryWait waits d or until ctx ends, whichever is first, answering ctx's
+// error in the second case. A variable so a test records the waits rather than
+// sleeping through them.
+var tokenRetryWait = func(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// retryAfter reads the wait a 429 or 503 names, in seconds or as an HTTP date, as
+// retryablehttp's default backoff reads it.
+func retryAfter(status int, header http.Header, now time.Time) (time.Duration, bool) {
+	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
+		return 0, false
+	}
+
+	value := header.Get("Retry-After")
+	if value == "" {
+		return 0, false
+	}
+
+	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
+		return time.Duration(seconds) * time.Second, true
+	}
+
+	if at, err := http.ParseTime(value); err == nil && at.After(now) {
+		return at.Sub(now), true
+	}
+
+	return 0, false
 }
 
 // mint exchanges a new App JWT for an installation token, once. The caller holds
@@ -281,7 +334,7 @@ func (s appKeyTokens) mint(ctx context.Context) (Token, error) {
 
 	// THE APP'S OWN BUDGET answers a JWT, not the installation's, so its
 	// headers are not the installation's account.
-	status, _, body, err := exchange(ctx, s.client, s.request, http.MethodPost, endpoint, jwt, request)
+	status, header, body, err := exchange(ctx, s.client, s.request, http.MethodPost, endpoint, jwt, request)
 	if err != nil {
 		return Token{}, fmt.Errorf("github: create installation token: %w", err)
 	}
@@ -289,7 +342,12 @@ func (s appKeyTokens) mint(ctx context.Context) (Token, error) {
 	if status != http.StatusCreated {
 		// TYPED, so a caller can tell GitHub refusing the App (401, 403) from
 		// GitHub being unable to answer (5xx, a throttle) through Undecided.
-		return Token{}, fmt.Errorf("github: create installation token: %w", apiErrorWithout(status, body, jwt))
+		err := fmt.Errorf("github: create installation token: %w", apiErrorWithout(status, body, jwt))
+		if after, ok := retryAfter(status, header, time.Now()); ok {
+			return Token{}, retryAfterError{error: err, after: after}
+		}
+
+		return Token{}, err
 	}
 
 	// THE ANSWER CARRIES THE NEW TOKEN, and must not carry the JWT that asked.

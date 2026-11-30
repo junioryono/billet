@@ -71,6 +71,17 @@ func TestEachTargetOfASharedAppMintsForItsOwnRepository(t *testing.T) {
 		"acme":                   nil,
 	}
 
+	// EVERY TARGET IS BUILT, the sharer among them, or the loop below asserts
+	// nothing about the one this test is for.
+	var built []string
+	for _, target := range targets {
+		built = append(built, target.Config.Name)
+	}
+
+	if !slices.Equal(built, []string{config.DefaultTargetName, "gadgets", "acme"}) {
+		t.Fatalf("NewScaleSetClients built %v, want every target in config order", built)
+	}
+
 	for _, target := range targets {
 		before := len(fake.Calls("/access_tokens"))
 

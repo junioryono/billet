@@ -120,6 +120,13 @@ func TestLiveOneAppServesTwoRepositories(t *testing.T) {
 	report.NarrowedReadsOwn = liveRead(t, narrowed, "/repos/"+first)
 	report.NarrowedReadsOther = liveRead(t, narrowed, "/repos/"+second)
 
+	// THE CONTROL MUST READ, or the other read's answer says nothing about the
+	// narrowing.
+	if !strings.HasPrefix(report.NarrowedReadsOwn, "200") {
+		t.Errorf("a token narrowed to %s could not read it (%s), so the read of %s measures nothing",
+			first, report.NarrowedReadsOwn, second)
+	}
+
 	// A MINT NAMING THE REPOSITORY IN ANOTHER CASE: GitHub's names compare without
 	// case, and billet passes the name as the config writes it.
 	upper := github.RepositoryTarget(firstTarget.Owner, strings.ToUpper(firstTarget.Repository))
@@ -186,8 +193,12 @@ func TestLiveOneAppServesTwoRepositories(t *testing.T) {
 
 		served := fmt.Sprintf("%s: scale set %q id %d", target.Config.Repository, name, set.ID)
 
+		// BOTH REPOSITORIES ARE PRIVATE, or the measurement above is of something
+		// else: a public repository's metadata answers any token. A repository made
+		// public is refused here by name, which is that half of the issue's proof.
 		if err := target.Client.ValidatePrivatePool(probeCtx(t), "", set.ID); err != nil {
 			served += "; private pool REFUSED: " + err.Error()
+			t.Errorf("%s was not proved private: %v", target.Config.Repository, err)
 		} else {
 			served += "; private pool proved"
 		}
