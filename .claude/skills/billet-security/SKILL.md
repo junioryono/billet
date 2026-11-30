@@ -55,6 +55,20 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The Git proxy holds a job's GitHub credentials for exactly one request.**
 - **No cache bearer is written where a job can read it after the fact.**
 
+### The edge: [references/edge.md](references/edge.md)
+
+- **Only the start of sign-in, the health check and the schema are anonymous, and a request carries exactly one credential.**
+- **Authorisation is per repository, decided before a job is read, and an unauthorised job is a job that does not exist.**
+- **Could-not-tell refuses as 503, never yes and never no.**
+- **The ledger keeps hashes of what a browser holds, and nobody's GitHub token.**
+- **A browser cannot be made to send a command.**
+- **Revocation ends what a session authorised.**
+- **A cursor shows nothing of the rows it passed.**
+- **What a repository reader is not shown is one list.**
+- **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
+- **Every credential renders `[redacted]`.**
+- **A shared read recovers its own panic, and backs off from it.**
+
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 
 - **The upgrade root is a trust boundary, proved through descriptors before any lock, and the executable a guard records is verified by digest and never run.**

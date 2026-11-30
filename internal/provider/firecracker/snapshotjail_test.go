@@ -87,6 +87,7 @@ func (h *harness) stagedRecord(t *testing.T, edit func(*compatibility)) (compati
 	record.VCPUs, record.Memory = aRestoreSpec().VCPU, int64(aRestoreSpec().Memory)
 	record.Image, record.Disk = aRestoreSpec().Image, testGoldenDisk
 	record.Deployment, record.Builder, record.Scope = h.p.owner, theBuilder, theScope
+	record.DriveSlots = provider.MaxVolumes
 	record.StateDigest = digestOf("captured " + snapshotStateFile)
 	record.MemoryDigest = digestOf("captured " + snapshotMemoryFile)
 

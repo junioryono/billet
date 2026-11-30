@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 // gb is a decimal gigabyte. The tiers here are whole numbers of them so that a
@@ -465,7 +466,7 @@ func TestTheRightsizeReportSaysItsThresholdsAndQuotesWhatAWorkflowChose(t *testi
 		`"acme/api" "acme/api/.github/workflows/ci.yml" "test\nrecommend  forged"`,
 		"t4 (runs-on runs-t4), 4 vCPU, 14.9 GiB",
 		"40 measured on this tier; not measured: 0 with no usage report, 0 with no series kept, 0 with a series short",
-		"cpu busy     5.0% at p90", "vm memory    10.0% at p95 over 40 runs, as the job's own VM reported it: " + guestBanner,
+		"cpu busy     5.0% at p90", "vm memory    10.0% at p95 over 40 runs, as the job's own VM reported it: " + jobrecord.GuestBanner,
 		"host memory  peak 29.8 GiB at p95 over 40 runs, 200.0% of the job's charged memory, with the page cache",
 		"oom kills    not measured", "cpu pressure not measured",
 		"smaller: t2 (runs-on runs-t2, 2 vCPU, 7.5 GiB); idle (CPU busy at p90 5%, memory the job's own VM reported " +
