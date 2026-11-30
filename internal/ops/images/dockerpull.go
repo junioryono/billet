@@ -148,6 +148,26 @@ type dockerPullOptions struct {
 	completionWait time.Duration
 }
 
+// resolveExisting resolves every link in the part of an absolute path that exists, and
+// keeps the rest as it is: a staging directory not made yet, which nothing may be made
+// before a pull is sure it will run, still resolves through its parents.
+func resolveExisting(path string) (string, error) {
+	var rest []string
+
+	for dir := path; ; dir = filepath.Dir(dir) {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(append([]string{resolved}, rest...)...), nil
+		}
+
+		if !errors.Is(err, fs.ErrNotExist) || filepath.Dir(dir) == dir {
+			return "", err
+		}
+
+		rest = append([]string{filepath.Base(dir)}, rest...)
+	}
+}
+
 // refuseFirecrackerFlags refuses the pull's flags that name a Firecracker generation's
 // handling, by name, rather than ignore them.
 func refuseFirecrackerFlags(set []string) error {
@@ -242,9 +262,15 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 			"make its runner image, which needs root; run it with sudo")
 	}
 
-	// AN ABSOLUTE STAGING, before a byte is fetched: the mount's record names its path,
-	// and refuses a relative one.
+	// AN ABSOLUTE STAGING WITH NO LINK IN IT, before a byte is fetched: the mount's
+	// record names its path, which a reclaim opens without following a link, and
+	// mount(8) records the path a link leads to.
 	staging, err := filepath.Abs(opts.stage.staging)
+	if err != nil {
+		return fmt.Errorf("billet images pull: cannot resolve the staging directory: %w", err)
+	}
+
+	staging, err = resolveExisting(staging)
 	if err != nil {
 		return fmt.Errorf("billet images pull: cannot resolve the staging directory: %w", err)
 	}
@@ -712,7 +738,7 @@ func importRootfs(ctx context.Context, env cli.Env, tools containerTools, stateD
 	// staging may not be removed from under, and its record stays for the next pull.
 	if uerr := tools.Unmount(uctx, mnt); uerr != nil {
 		return nil, "", true, errors.Join(err, fmt.Errorf("billet images pull: %s may still be mounted, so "+
-			"its staging is kept and nothing is recorded; unmount it: %w", mnt, uerr))
+			"its staging is kept and no image is recorded; unmount it: %w", mnt, uerr))
 	}
 
 	if cerr := containerimage.ClearMount(stateDir); cerr != nil {
@@ -733,6 +759,10 @@ func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun boo
 	record := filepath.Join(stateDir, containerimage.MountName)
 
 	left, found, err := containerimage.PendingMount(stateDir)
+	if err != nil && pullEUID() != 0 {
+		return fmt.Errorf("could not tell whether a pull left its mount, which only root may judge: %w", err)
+	}
+
 	if err != nil {
 		return fmt.Errorf("could not tell whether a pull left its mount: %w; once nothing a pull made is "+
 			"mounted at the path it names, remove %s", err, record)
@@ -744,15 +774,20 @@ func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun boo
 
 	mnt := left.Point
 
-	if dryRun {
-		fmt.Fprintf(env.Stdout, "would unmount %s, which a pull that did not finish left\n", mnt)
-
-		return nil
-	}
-
 	gone, err := mountGoneElsewhere(left, record)
 	if err != nil {
 		return fmt.Errorf("%s, which a pull that did not finish left, may still be mounted: %w", mnt, err)
+	}
+
+	if dryRun {
+		if gone != "" {
+			fmt.Fprintf(env.Stdout, "would forget %s, which a pull that did not finish left and which went "+
+				"with %s\n", mnt, gone)
+		} else {
+			fmt.Fprintf(env.Stdout, "would unmount %s, which a pull that did not finish left\n", mnt)
+		}
+
+		return nil
 	}
 
 	if gone != "" {
@@ -766,7 +801,11 @@ func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun boo
 		return nil
 	}
 
-	if err := tools.ReclaimMount(mnt); err != nil {
+	if err := tools.ReclaimMount(mnt); errors.Is(err, errNotAPullsMount) {
+		return fmt.Errorf("something no pull made is mounted at %s, where a pull that did not finish recorded "+
+			"its own: %w; billet leaves it alone, so find out what it is, and remove %s once nothing a pull "+
+			"made is mounted", mnt, err, record)
+	} else if err != nil {
 		return fmt.Errorf("%s, which a pull that did not finish left, may still be mounted: %w; unmount it, "+
 			"then remove %s", mnt, err, record)
 	}

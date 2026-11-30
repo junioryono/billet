@@ -23,7 +23,7 @@ func reclaimRecordedMount(mnt string) error {
 		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	})
 	if errors.Is(err, unix.ENOENT) {
-		return nil
+		return nothingMountedOf(mnt)
 	}
 
 	if err != nil {
@@ -43,7 +43,7 @@ func reclaimRecordedMount(mnt string) error {
 	}
 
 	if st.Attributes&unix.STATX_ATTR_MOUNT_ROOT == 0 {
-		return nil
+		return nothingMountedOf(mnt)
 	}
 
 	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
@@ -75,6 +75,36 @@ func reclaimRecordedMount(mnt string) error {
 
 	if err := unix.Unmount(fmt.Sprintf("/proc/self/fd/%d", fd), unix.MNT_DETACH); err != nil {
 		return fmt.Errorf("cannot detach %s: %w", mnt, err)
+	}
+
+	return nil
+}
+
+// nothingMountedOf answers nil only when no mount in this namespace is of a file in
+// mnt's staging: nothing at the recorded path is not proof the image is not mounted
+// somewhere else.
+func nothingMountedOf(mnt string) error {
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return fmt.Errorf("cannot read this process's mounts: %w", err)
+	}
+
+	entries, err := mountsOf(mountinfo)
+	if err != nil {
+		return err
+	}
+
+	point, err := standingElsewhere(entries, filepath.Dir(mnt), func(source string) (string, error) {
+		b, err := os.ReadFile("/sys/block/" + filepath.Base(source) + "/loop/backing_file")
+
+		return string(b), err
+	})
+	if err != nil {
+		return err
+	}
+
+	if point != "" {
+		return fmt.Errorf("its image is mounted at %s, not where it was recorded", point)
 	}
 
 	return nil

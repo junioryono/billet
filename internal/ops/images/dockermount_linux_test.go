@@ -4,11 +4,14 @@ package images
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/containerimage"
 )
@@ -70,15 +73,32 @@ func TestARealRecordedMountIsTakenDownOnlyWhenItIsAPulls(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := reclaimRecordedMount(filepath.Join(staging, "pull-2", "rootfs")); err == nil || !mounted(t, own) {
+	if err := reclaimRecordedMount(filepath.Join(staging, "pull-2", "rootfs")); !errors.Is(err, unix.ELOOP) || !mounted(t, own) {
 		t.Fatalf("a path through a link answered %v, mounted %v", err, mounted(t, own))
 	}
 
 	other := filepath.Join(staging, "pull-3", "rootfs")
 	realPullMount(t, filepath.Join(staging, "elsewhere", "rootfs.img"), other)
 
-	if err := reclaimRecordedMount(other); err == nil || !mounted(t, other) {
+	if err := reclaimRecordedMount(other); !errors.Is(err, errNotAPullsMount) || !mounted(t, other) {
 		t.Fatalf("a mount of another place's file answered %v, mounted %v", err, mounted(t, other))
+	}
+
+	// A STAGING RENAMED WHILE ITS IMAGE IS MOUNTED: nothing at the recorded path is not
+	// proof the image is not mounted.
+	moved := filepath.Join(staging, "pull-5", "rootfs")
+	realPullMount(t, filepath.Join(staging, "pull-5", "rootfs.img"), moved)
+
+	if err := os.Rename(filepath.Join(staging, "pull-5"), filepath.Join(staging, "renamed")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reclaimRecordedMount(moved); err == nil || !strings.Contains(err.Error(), "not where it was recorded") {
+		t.Fatalf("a pull's image mounted under a renamed staging answered %v", err)
+	}
+
+	if err := exec.CommandContext(t.Context(), "umount", filepath.Join(staging, "renamed", "rootfs")).Run(); err != nil {
+		t.Fatal(err)
 	}
 
 	if err := reclaimRecordedMount(own); err != nil || mounted(t, own) {

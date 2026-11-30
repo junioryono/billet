@@ -988,14 +988,27 @@ func TestADockerPullResolvesARelativeStagingDirectory(t *testing.T) {
 	d := newDockerPull(t, "")
 	d.tools.stateDir = d.node
 
-	t.Chdir(filepath.Dir(d.fixture.staging))
-
-	if err := d.pull(t, "--staging-dir", filepath.Base(d.fixture.staging)); err != nil {
+	// THROUGH A LINK TOO, to a staging not made yet: the record names the path the link
+	// leads to, as mount(8) does, and nothing is made before the pull is sure to run.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(d.fixture.staging))
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if !filepath.IsAbs(d.tools.mountDir) {
-		t.Fatalf("the pull mounted at %q", d.tools.mountDir)
+	link := filepath.Join(t.TempDir(), "staging-link")
+	if err := os.Symlink(parent, link); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Chdir(filepath.Dir(link))
+
+	if err := d.pull(t, "--staging-dir", filepath.Join(filepath.Base(link), filepath.Base(d.fixture.staging))); err != nil {
+		t.Fatal(err)
+	}
+
+	want := filepath.Join(parent, filepath.Base(d.fixture.staging)) + string(filepath.Separator)
+	if !strings.HasPrefix(d.tools.mountDir, want) {
+		t.Fatalf("the pull mounted at %q, want under %q", d.tools.mountDir, want)
 	}
 }
 
@@ -1025,7 +1038,16 @@ func TestAMountTakenElsewhereIsJudgedByWhere(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		err := d.pull(t)
+		// THROUGH A REAP, which takes no mount of its own, so the record's fate is the
+		// judgement's alone.
+		out := &bytes.Buffer{}
+		env := processEnv()
+		env.Stdout = out
+
+		err := cmdImagesReap(t.Context(), env, []string{"--config", d.fixture.cfgPath})
+		if err == nil && !tc.cleared {
+			err = errors.New(out.String())
+		}
 
 		_, found, rerr := containerimage.PendingMount(d.node)
 		if rerr != nil {
@@ -1033,8 +1055,8 @@ func TestAMountTakenElsewhereIsJudgedByWhere(t *testing.T) {
 		}
 
 		if tc.cleared {
-			if err != nil || found {
-				t.Errorf("%s: the pull answered %v with the record still there %v", name, err, found)
+			if err != nil || found || !strings.Contains(out.String(), "went with the boot it was taken in") {
+				t.Errorf("%s: the reap answered %v, %q, with the record still there %v", name, err, out, found)
 			}
 		} else if err == nil || !found || !strings.Contains(err.Error(), "cannot be told from here") ||
 			!strings.Contains(err.Error(), "run `sudo billet images reap` from a shell on the host") {
