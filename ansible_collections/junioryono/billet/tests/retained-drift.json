@@ -2675,7 +2675,8 @@
       ],
       "sources": [
         "parity:Ceph bootstrap, device selection, daemon accounts, cluster operations and kernel module loading are shared node-host effects (R7.7)",
-        "E:node.ceph.homes.fs"
+        "E:node.ceph.homes.fs",
+        "parity:creation is gated by the names in billet_homes_volumes.stdout registered by Read the CephFS volumes (ceph fs ls --format json)"
       ]
     },
     "tasks/ceph-homes.yml / Create the provisioning identity, or find it with exactly its caps": {
@@ -2698,7 +2699,8 @@
       "sources": [
         "parity:Ceph bootstrap, device selection, daemon accounts, cluster operations and kernel module loading are shared node-host effects (R7.7)",
         "inventory:billet_ceph_homes_pool_quota_gib",
-        "loop:the homes volume's metadata and data pools, as `ceph fs ls` names them"
+        "E:node.ceph.homes.fs",
+        "loop:data_pools from billet_homes_volumes.stdout, registered by Read the homes volume's pools (ceph fs ls --format json), selecting the volume named by billet_homes_fs"
       ]
     },
     "tasks/ceph-homes.yml / Install the provisioning identity's keyring": {
@@ -2708,7 +2710,8 @@
       ],
       "sources": [
         "E:node.ceph.homes.keyring_path (default /etc/ceph/ceph.client.<user>.keyring, an absolute path, CheckCephHomes)",
-        "E:node.ceph.homes.user (default billet-homes-<fs>-<group>, CheckCephHomes)"
+        "E:node.ceph.homes.user (default billet-homes-<fs>-<group>, CheckCephHomes)",
+        "parity:keyring content is billet_homes_identity.stdout from the registered ceph auth get client.<billet_homes_user> observation, trimmed and followed by a newline"
       ]
     },
     "tasks/ceph-homes.yml / Mark the homes volume's pools billet's": {
@@ -2718,8 +2721,10 @@
       ],
       "sources": [
         "parity:Ceph bootstrap, device selection, daemon accounts, cluster operations and kernel module loading are shared node-host effects (R7.7)",
+        "E:node.ceph.homes.fs",
         "E:node.ceph.homes.group",
-        "loop:the homes volume's metadata and data pools, as `ceph fs ls` names them"
+        "loop:billet_homes_volume.metadata_pool and billet_homes_volume.data_pools; billet_homes_volume selects billet_homes_fs from billet_homes_volumes.stdout registered by Read the homes volume's pools",
+        "parity:marking requires billet_homes_creating.rc == 0 and its trimmed stdout equal to billet_homes_group; billet_homes_creating is registered by Read whether a converge was creating the homes volume"
       ]
     },
     "tasks/ceph-homes.yml / Read the CephFS volumes": {
@@ -2747,7 +2752,8 @@
       ],
       "sources": [
         "parity:read-only Ceph/RBD observation; exact command and inventory operands are fingerprinted",
-        "loop:the homes volume's metadata and data pools, as `ceph fs ls` names them"
+        "E:node.ceph.homes.fs",
+        "loop:billet_homes_volume.metadata_pool and billet_homes_volume.data_pools; billet_homes_volume selects billet_homes_fs from billet_homes_volumes.stdout registered by Read the homes volume's pools"
       ]
     },
     "tasks/ceph-homes.yml / Read the provisioning identity's keyring": {
@@ -2778,7 +2784,8 @@
       "sources": [
         "parity:Ceph bootstrap, device selection, daemon accounts, cluster operations and kernel module loading are shared node-host effects (R7.7)",
         "E:node.ceph.homes.fs",
-        "E:node.ceph.homes.group"
+        "E:node.ceph.homes.group",
+        "parity:creation is gated by the names in billet_homes_volumes.stdout registered by Read the CephFS volumes (ceph fs ls --format json)"
       ]
     },
     "tasks/ceph-homes.yml / Remove the record of the homes volume's create, now every pool is marked": {
@@ -2788,7 +2795,8 @@
       ],
       "sources": [
         "parity:Ceph bootstrap, device selection, daemon accounts, cluster operations and kernel module loading are shared node-host effects (R7.7)",
-        "E:node.ceph.homes.fs"
+        "E:node.ceph.homes.fs",
+        "parity:removal requires billet_homes_creating.rc == 0 from Read whether a converge was creating the homes volume"
       ]
     },
     "tasks/ceph-homes.yml / Verify the provisioning identity reaches its group": {
@@ -2799,6 +2807,7 @@
       "sources": [
         "parity:read-only Ceph/RBD observation; exact command and inventory operands are fingerprinted",
         "E:node.ceph.homes.user (default billet-homes-<fs>-<group>, CheckCephHomes)",
+        "E:node.ceph.homes.keyring_path (default /etc/ceph/ceph.client.<user>.keyring, an absolute path, CheckCephHomes)",
         "E:node.ceph.homes.fs",
         "E:node.ceph.homes.group"
       ]
