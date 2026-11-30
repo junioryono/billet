@@ -24,6 +24,8 @@ type launchingHost struct {
 	// tearsDown ends a launch of an instance that is there and not running, as the
 	// firecracker provider does on proof, and answers its error.
 	tearsDown bool
+	// mayHoldData marks that teardown's error as one whose checkout may hold data.
+	mayHoldData bool
 }
 
 var errUnused = errors.New("not reached by these tests")
@@ -40,6 +42,11 @@ func (h *launchingHost) LaunchWorkspace(
 
 	if inst, ok := h.live[spec.Name]; ok && !inst.Running && h.tearsDown {
 		delete(h.live, spec.Name)
+
+		if h.mayHoldData {
+			return nil, errors.Join(errors.New("it was not executing, and was torn down"),
+				provider.ErrCheckoutMayHoldData)
+		}
 
 		return nil, errors.New("it was not executing, and was torn down")
 	}
@@ -195,5 +202,27 @@ func TestALaunchOfAStoppedWorkspaceIsReconciledByTheBackend(t *testing.T) {
 
 	if !out.NothingStarted {
 		t.Error("the backend tore the stopped workspace down and nothing started was not said")
+	}
+}
+
+// A STOPPED WORKSPACE WHOSE CHECKOUT MAY HOLD DATA IS NEVER ANSWERED AS NOTHING STARTED,
+// though the backend's teardown left nothing for Find: the plane would destroy it and
+// discard the checkout its guest may have written to before an answer was lost.
+func TestALaunchWhoseCheckoutMayHoldDataNeverSaysNothingStarted(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	name := provider.InstanceName(cmd.Compute)
+
+	r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name}})
+	host.tearsDown, host.mayHoldData = true, true
+
+	var out nodeapi.WorkspaceResult
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+		t.Fatal("the launch of a stopped workspace succeeded")
+	}
+
+	if out.NothingStarted {
+		t.Error("a launch whose checkout may hold data was answered as nothing started")
 	}
 }

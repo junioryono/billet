@@ -28,6 +28,11 @@ const WorkspaceVolumePrefix = "workspace-"
 // it.
 const workspaceDeploymentKey = "billet.workspace.deployment"
 
+// workspaceAttachedKey marks a workspace volume a VMM was ever asked to open as its
+// guest's checkout, so what the guest may have written outlives every record on the
+// host that attached it (MarkWorkspaceVolumeAttached).
+const workspaceAttachedKey = "billet.workspace.attached"
+
 // ErrWorkspaceVolumeInUse is a workspace volume another host, or another client,
 // still has open: mapping it here too would put two writers on one filesystem.
 var ErrWorkspaceVolumeInUse = errors.New("the workspace volume is open elsewhere")
@@ -440,4 +445,70 @@ func (c *Client) DiscardWorkspaceVolume(ctx context.Context, name, deployment st
 	}
 
 	return nil
+}
+
+// MarkWorkspaceVolumeAttached records on deployment's volume that a VMM is about to be
+// asked to open it as its guest's checkout, and reads the mark back. It is written
+// before the ask, so a crash after the VMM answered leaves it; a volume never marked
+// never held anything of a guest's.
+func (c *Client) MarkWorkspaceVolumeAttached(ctx context.Context, name, deployment string) error {
+	if err := checkWorkspaceCall(name, deployment); err != nil {
+		return err
+	}
+
+	handle := c.cfg.CachePool + "/" + name
+
+	if err := c.requireWorkspaceOwner(ctx, handle, deployment); err != nil {
+		return err
+	}
+
+	if err := c.metaSet(ctx, handle, workspaceAttachedKey, "1"); err != nil {
+		return err
+	}
+
+	switch attached, err := c.WorkspaceVolumeAttached(ctx, name, deployment); {
+	case err != nil:
+		return err
+	case !attached:
+		return fmt.Errorf("ceph: %s does not read back as attached after it was marked", handle)
+	}
+
+	return nil
+}
+
+// WorkspaceVolumeAttached answers whether deployment's volume was ever marked attached:
+// false for one marked never or proved absent from the pool, and an error for one that
+// cannot be read, will not open while listed, or is another deployment's, since each
+// may hold what a guest wrote.
+func (c *Client) WorkspaceVolumeAttached(ctx context.Context, name, deployment string) (bool, error) {
+	if err := checkWorkspaceCall(name, deployment); err != nil {
+		return false, err
+	}
+
+	handle := c.cfg.CachePool + "/" + name
+
+	meta, err := c.rawMeta(ctx, handle)
+
+	switch {
+	case errors.Is(err, ErrNoSuchGolden):
+		listed, lerr := c.imageExists(ctx, handle)
+
+		switch {
+		case lerr != nil:
+			return false, fmt.Errorf("ceph: tell whether workspace volume %s exists: %w", handle, lerr)
+		case listed:
+			return false, fmt.Errorf("ceph: %s is listed in the pool but cannot be opened", handle)
+		}
+
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("ceph: read whether workspace volume %s was attached: %w", handle, err)
+	}
+
+	if owner := meta[workspaceDeploymentKey]; owner != "" && owner != deployment {
+		return false, fmt.Errorf("ceph: %s is labelled for deployment %s, not %s", handle, bounded(owner),
+			bounded(deployment))
+	}
+
+	return meta[workspaceAttachedKey] != "", nil
 }

@@ -420,10 +420,12 @@ func (r *Runner) workspaceLaunch(
 	// running is not refused here: the provider reconciles it (a fork whose VMM ended
 	// is torn down on proof, its checkout kept), and only then can nothing started be
 	// said of it.
-	_, started, err := r.provider.Find(ctx, name)
+	inst, started, err := r.provider.Find(ctx, name)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", name, err)
 	}
+
+	running := started && inst != nil && inst.Running
 
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
 	if err != nil {
@@ -446,7 +448,9 @@ func (r *Runner) workspaceLaunch(
 		return errors.New("a workspace starts from a golden, and the command names none")
 	}
 
-	if !started && r.power != nil {
+	// WHENEVER IT IS NOT FOUND RUNNING, since the provider may restore afresh (a fork it
+	// tears down, or one gone since this Find); asking again costs nothing.
+	if !running && r.power != nil {
 		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
 	}
 
@@ -463,7 +467,10 @@ func (r *Runner) workspaceLaunch(
 	if _, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot,
 		providerSnapshotEvidence(*cmd.Golden)); err != nil {
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
-		out.NothingStarted = r.nothingStarted(ctx, name)
+		// A CHECKOUT THAT MAY HOLD WHAT A GUEST WROTE IS NEVER NOTHING STARTED, whatever is
+		// absent now: the plane destroys a creating workspace whose start started nothing,
+		// and discards its checkout with it.
+		out.NothingStarted = !errors.Is(err, provider.ErrCheckoutMayHoldData) && r.nothingStarted(ctx, name)
 
 		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
 	}

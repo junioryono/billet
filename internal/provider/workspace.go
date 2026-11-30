@@ -105,6 +105,11 @@ type CheckoutView struct {
 }
 
 var (
+	// ErrCheckoutMayHoldData marks a failed workspace launch whose checkout may hold
+	// what a guest wrote, from this attempt or an earlier one whose answer was lost:
+	// whatever is absent now, a caller never answers such a launch as one that started
+	// nothing, which would destroy the workspace and discard the checkout.
+	ErrCheckoutMayHoldData = errors.New("the workspace's checkout may hold what its guest wrote")
 	// ErrWorkspaceNotReady is a host that cannot start a workspace now, and
 	// says why: a missing network namespace or restore barrier refuses the launch
 	// (ADR-017, "missing or unproved enforcement refuses the launch").

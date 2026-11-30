@@ -99,11 +99,7 @@ func (p *Provider) lockLease(ctx context.Context, id string) (func(), error) {
 		return nil, fmt.Errorf("firecracker: create the lease lock directory: %w", err)
 	}
 
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(id))
-
-	lease, err := p.flockLifecycle(ctx,
-		filepath.Join(stripes, strconv.Itoa(int(hash.Sum32()%leaseLockStripes))+".lock"), unix.LOCK_EX)
+	lease, err := p.flockLifecycle(ctx, stripePath(stripes, id), unix.LOCK_EX)
 	if err != nil {
 		release(host)
 
@@ -113,8 +109,16 @@ func (p *Provider) lockLease(ctx context.Context, id string) (func(), error) {
 	return func() { release(lease, host) }, nil
 }
 
-// leaseLockStripes is how many lease locks a host keeps.
+// leaseLockStripes is how many lease locks a host keeps, and how many checkout locks.
 const leaseLockStripes = 256
+
+// stripePath is the lock file key is kept in, one of leaseLockStripes under stripes.
+func stripePath(stripes, key string) string {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(key))
+
+	return filepath.Join(stripes, strconv.Itoa(int(hash.Sum32()%leaseLockStripes))+".lock")
+}
 
 // flockLifecycle waits for one flock on path, in the mode how names.
 func (p *Provider) flockLifecycle(ctx context.Context, path string, how int) (*os.File, error) {

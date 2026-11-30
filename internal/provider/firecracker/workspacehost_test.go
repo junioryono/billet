@@ -92,10 +92,32 @@ func (d *fakeDisk) UnmapWorkspaceVolume(_ context.Context, name, deployment stri
 	return d.volumeCall("unmap "+name+" "+deployment, err)
 }
 
+func (d *fakeDisk) MarkWorkspaceVolumeAttached(_ context.Context, name, deployment string) error {
+	d.mu.Lock()
+	err := d.markErr
+	if err == nil {
+		d.attached = true
+	}
+	d.mu.Unlock()
+
+	return d.volumeCall("mark "+name+" "+deployment, err)
+}
+
+func (d *fakeDisk) WorkspaceVolumeAttached(_ context.Context, _, _ string) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.attached, d.attachedErr
+}
+
 func (d *fakeDisk) DiscardWorkspaceVolume(_ context.Context, name, deployment string) error {
 	d.mu.Lock()
-	err := d.discardVolumeErr
+	err, hook := d.discardVolumeErr, d.onDiscardVolume
 	d.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
 
 	return d.volumeCall("discard "+name+" "+deployment, err)
 }
@@ -288,6 +310,8 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		"map " + theCheckout + " " + h.p.owner,
 		// AGAIN, WITH THE DEVICE HELD OPEN, so the answer stays true through the swap.
 		"map " + theCheckout + " " + h.p.owner,
+		// MARKED BEFORE THE VMM IS ASKED to open it.
+		"mark " + theCheckout + " " + h.p.owner,
 	}; !slices.Equal(got, want) {
 		t.Errorf("the store was asked %q, want %q", got, want)
 	}
@@ -1050,9 +1074,16 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		resumed bool
+		// state is what the VMM answers, "Paused" when empty; unknown is a state that
+		// proves nothing, so the fork is left.
+		state   string
+		unknown bool
 	}{
 		{name: "still paused"},
+		{name: "not started", state: "Not started"},
 		{name: "resumed in between", resumed: true},
+		{name: "a state the API does not document", state: "Halted", unknown: true},
+		{name: "no state", state: " ", unknown: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1065,13 +1096,28 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				t.Fatalf("LaunchWorkspace: %v", err)
 			}
 
+			lease := stripePath(filepath.Join(h.p.cfg.ChrootBase, ".billet-lifecycle-leases"), theInstance)
+
+			var askedUnlocked bool
+
 			vmm.mu.Lock()
 			vmm.state = "Paused"
+			if tc.state != "" {
+				vmm.state = strings.TrimSpace(tc.state)
+			}
 			if tc.resumed {
-				// FIND'S QUESTION IS ANSWERED PAUSED, every later one running.
-				vmm.afterInfo = func() {
+				// FIND'S QUESTION IS ANSWERED PAUSED, and the first asked under the lease's
+				// lock running, as a launch elsewhere resumed it in between: one asked again without it stays paused, so a guard that
+				// asked before taking the lock would tear down what had resumed.
+				vmm.beforeInfo = func() {
+					if !lockedElsewhere(t, lease) {
+						askedUnlocked = true
+
+						return
+					}
+
 					vmm.state = "Running"
-					vmm.afterInfo = nil
+					vmm.beforeInfo = nil
 				}
 			}
 			vmm.mu.Unlock()
@@ -1083,6 +1129,15 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				t.Fatalf("Find: %v", ferr)
 			}
 
+			if tc.unknown {
+				if err == nil || !strings.Contains(err.Error(), "not one billet knows to be stopped") || !found {
+					t.Fatalf("a fork answering %q = %v, found %t, want it left with could-not-tell", tc.state,
+						err, found)
+				}
+
+				return
+			}
+
 			if !tc.resumed {
 				if err == nil || !strings.Contains(err.Error(), "was not executing, and was torn down") || found {
 					t.Fatalf("a fork paused under the lock = %v, found %t, want it torn down", err, found)
@@ -1091,8 +1146,9 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				return
 			}
 
-			if err != nil || !found {
-				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t, want it finished", err, found)
+			if err != nil || !found || !askedUnlocked {
+				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t (Find asked unlocked %t), "+
+					"want it finished", err, found, askedUnlocked)
 			}
 		})
 	}
@@ -1143,32 +1199,26 @@ func TestEveryMapAndUnmapOfACheckoutHoldsItsLock(t *testing.T) {
 
 	h, _ := checkoutHarness(t)
 	want := publishWorkspaceGolden(t, h)
-	path := checkoutLockPath(filepath.Join(h.p.cfg.ChrootBase, ".billet-checkout-locks"),
+	path := stripePath(filepath.Join(h.p.cfg.ChrootBase, ".billet-checkout-locks"),
 		aCheckoutSpec(t).Workspace.Volume)
 
 	held := func(at string) func() {
 		return func() {
-			f, err := os.OpenFile(path, os.O_RDWR, 0)
-			if err != nil {
-				t.Errorf("at the %s the checkout's lock is not there: %v", at, err)
-
-				return
-			}
-			defer f.Close()
-
-			if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
-				t.Errorf("at the %s the checkout's lock was free (%v)", at, err)
+			if !lockedElsewhere(t, path) {
+				t.Errorf("at the %s the checkout's lock was free", at)
 			}
 		}
 	}
 
-	var maps, unmaps int
+	var maps, unmaps, discards int
 
 	h.disk.mu.Lock()
 	check := held("map")
 	h.disk.onMap = func() { maps++; check() }
 	checkUnmap := held("unmap")
 	h.disk.onUnmap = func() { unmaps++; checkUnmap() }
+	checkDiscard := held("discard")
+	h.disk.onDiscardVolume = func() { discards++; checkDiscard() }
 	h.disk.mu.Unlock()
 
 	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
@@ -1179,7 +1229,142 @@ func TestEveryMapAndUnmapOfACheckoutHoldsItsLock(t *testing.T) {
 		t.Fatalf("Destroy: %v", err)
 	}
 
-	if maps == 0 || unmaps == 0 {
-		t.Fatalf("the checkout was mapped %d and unmapped %d times, want both", maps, unmaps)
+	if err := h.p.DiscardWorkspace(t.Context(), theWorkspaceID, aCheckoutSpec(t).Workspace.Volume, nil); err != nil {
+		t.Fatalf("DiscardWorkspace: %v", err)
 	}
+
+	if maps == 0 || unmaps == 0 || discards == 0 {
+		t.Fatalf("the checkout was mapped %d, unmapped %d and discarded %d times, want each", maps, unmaps,
+			discards)
+	}
+}
+
+// lockedElsewhere is whether another open of path holds its flock now.
+func lockedElsewhere(t *testing.T, path string) bool {
+	t.Helper()
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Errorf("the lock %s is not there: %v", path, err)
+
+		return false
+	}
+	defer f.Close()
+
+	err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+	if err == nil {
+		// THE DEFERRED CLOSE LETS GO OF IT, whatever this unlock answers.
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_UN); err != nil {
+			t.Errorf("let go of the lock %s: %v", path, err)
+		}
+
+		return false
+	}
+
+	if !errors.Is(err, unix.EWOULDBLOCK) {
+		t.Errorf("try the lock %s: %v", path, err)
+	}
+
+	return true
+}
+
+// A JAIL NO VMM EVER STARTED IN IS TORN DOWN, as stopVMM proves it: a start that ended
+// before its jailer ran leaves its record, no pid file and no socket, which Find answers
+// as there and not running, and which would otherwise be re-asked for ever.
+func TestAJailNoVMMEverStartedInIsTornDown(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	j := h.p.jailFor(theInstance)
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	vmm.stop()
+
+	if err := os.Remove(j.pidFile()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(j.socket()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the stopped VMM left its socket (%v)", err)
+	}
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "was not executing, and was torn down") {
+		t.Fatalf("a launch of a jail no VMM started in = %v, want it torn down", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Fatalf("after the teardown the fork is found %t (%v), want it gone", found, err)
+	}
+}
+
+// A FAILED LAUNCH OF A CHECKOUT EVER ATTACHED SAYS ITS CHECKOUT MAY HOLD DATA, whatever
+// is left on the host: a launch whose answer was lost and whose VMM then stopped is
+// torn down by the next ask, and nothing on the host remembers the guest ran with it.
+// One never attached, and proved so, says nothing of the kind; one that cannot be read
+// says it too.
+func TestAFailedLaunchOfACheckoutEverAttachedSaysItMayHoldData(t *testing.T) {
+	t.Parallel()
+
+	t.Run("attached, then stopped", func(t *testing.T) {
+		t.Parallel()
+
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+		if err != nil {
+			t.Fatalf("LaunchWorkspace: %v", err)
+		}
+
+		if calls := h.disk.calledVolumes(); !slices.ContainsFunc(calls, func(c string) bool {
+			return strings.HasPrefix(c, "mark ")
+		}) {
+			t.Fatalf("the checkout was attached without its mark: %q", calls)
+		}
+
+		vmm.stop()
+
+		_, err = h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want)
+		if !errors.Is(err, provider.ErrCheckoutMayHoldData) {
+			t.Fatalf("the re-ask that tore down an attached fork = %v, want ErrCheckoutMayHoldData", err)
+		}
+	})
+
+	t.Run("never attached", func(t *testing.T) {
+		t.Parallel()
+
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		h.disk.mu.Lock()
+		h.disk.claimErr = errors.New("ceph: the pool did not answer")
+		h.disk.mu.Unlock()
+
+		_, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+		if err == nil || errors.Is(err, provider.ErrCheckoutMayHoldData) {
+			t.Fatalf("a launch whose checkout was never attached = %v, want an error that does not say so", err)
+		}
+	})
+
+	t.Run("could not tell", func(t *testing.T) {
+		t.Parallel()
+
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		h.disk.mu.Lock()
+		h.disk.claimErr = errors.New("ceph: the pool did not answer")
+		h.disk.attachedErr = errors.New("ceph: the metadata did not answer")
+		h.disk.mu.Unlock()
+
+		if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); !errors.Is(err, provider.ErrCheckoutMayHoldData) {
+			t.Fatalf("a failed launch whose mark could not be read = %v, want ErrCheckoutMayHoldData", err)
+		}
+	})
 }

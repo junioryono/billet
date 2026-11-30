@@ -2,6 +2,7 @@ package ceph
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -25,8 +26,12 @@ const (
 // table of rbd devices under a sysfs of its own, answering the rbd verbs a workspace
 // volume's life uses and recording every call.
 type wsFake struct {
-	mu sync.Mutex
-	t  *testing.T
+	// attached is the volume's attachment mark, and forgetsMark a set of it that does
+	// not take.
+	attached    bool
+	forgetsMark bool
+	mu          sync.Mutex
+	t           *testing.T
 
 	sysfs string
 	calls [][]string
@@ -126,11 +131,24 @@ func (f *wsFake) run(_ context.Context, _ string, args []string) ([]byte, error)
 			return nil, enoent
 		}
 
-		if f.label == "" {
-			return []byte(`{}`), nil
+		meta := map[string]string{}
+		if f.label != "" {
+			meta[workspaceDeploymentKey] = f.label
 		}
 
-		return fmt.Appendf(nil, `{%q:%q}`, workspaceDeploymentKey, f.label), nil
+		if f.attached {
+			meta[workspaceAttachedKey] = "1"
+		}
+
+		return json.Marshal(meta)
+	case verb == "image-meta set" && slices.Contains(words, workspaceAttachedKey):
+		if !f.exists || !f.opens {
+			return nil, enoent
+		}
+
+		f.attached = !f.forgetsMark
+
+		return nil, nil
 	case verb == "image-meta set":
 		f.label = words[len(words)-1]
 		if f.stolen != "" {
@@ -501,5 +519,62 @@ func TestAWorkspaceVolumeIsPurgedButNeverSweptWhileMapped(t *testing.T) {
 
 	if n, err := cacheClient(t, f).PurgeTrash(t.Context()); err != nil || n != 1 {
 		t.Errorf("PurgeTrash of a discarded workspace volume = %d, %v, want it deleted", n, err)
+	}
+}
+
+// A WORKSPACE VOLUME'S ATTACHMENT IS MARKED ON THE VOLUME, and read back: never marked
+// or absent from the pool is not attached, and anything that cannot be read, or is
+// another deployment's, is an error, never "not attached" (#976).
+func TestAWorkspaceVolumesAttachmentIsMarkedOnTheVolume(t *testing.T) {
+	t.Parallel()
+
+	f := newWSFake(t)
+	f.exists, f.opens, f.label = true, true, "dep-1"
+	c := wsClient(t, f)
+
+	if attached, err := c.WorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-1"); err != nil || attached {
+		t.Fatalf("an unmarked volume is attached %t (%v), want false", attached, err)
+	}
+
+	if err := c.MarkWorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-1"); err != nil {
+		t.Fatalf("MarkWorkspaceVolumeAttached: %v", err)
+	}
+
+	if attached, err := c.WorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-1"); err != nil || !attached {
+		t.Fatalf("a marked volume is attached %t (%v), want true", attached, err)
+	}
+
+	forgets := newWSFake(t)
+	forgets.exists, forgets.opens, forgets.label, forgets.forgetsMark = true, true, "dep-1", true
+
+	if err := wsClient(t, forgets).MarkWorkspaceVolumeAttached(t.Context(), testWorkspaceVolume,
+		"dep-1"); err == nil {
+		t.Error("a mark that did not take was answered as made")
+	}
+
+	if err := wsClient(t, f).MarkWorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-2"); err == nil {
+		t.Error("another deployment's volume was marked")
+	}
+
+	if _, err := c.WorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-2"); err == nil {
+		t.Error("another deployment's volume was answered for")
+	}
+
+	absent := newWSFake(t)
+	if attached, err := wsClient(t, absent).WorkspaceVolumeAttached(t.Context(), testWorkspaceVolume,
+		"dep-1"); err != nil || attached {
+		t.Errorf("an absent volume is attached %t (%v), want false", attached, err)
+	}
+
+	listed := newWSFake(t)
+	listed.exists = true
+	if _, err := wsClient(t, listed).WorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-1"); err == nil {
+		t.Error("a volume listed and not opening was answered as never attached")
+	}
+
+	unread := newWSFake(t)
+	unread.exists, unread.opens, unread.failVerb = true, true, "image-meta"
+	if _, err := wsClient(t, unread).WorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-1"); err == nil {
+		t.Error("a volume whose metadata would not read was answered as never attached")
 	}
 }

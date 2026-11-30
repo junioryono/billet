@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -55,6 +54,11 @@ type WorkspaceVolumes interface {
 	// DiscardWorkspaceVolume removes deployment's volume, which nothing may have
 	// open; one already gone is success.
 	DiscardWorkspaceVolume(ctx context.Context, name, deployment string) error
+	// MarkWorkspaceVolumeAttached records on deployment's volume that a VMM is about
+	// to be asked to open it, and WorkspaceVolumeAttached whether it ever was: false
+	// only for one never marked or proved absent, an error for anything unread.
+	MarkWorkspaceVolumeAttached(ctx context.Context, name, deployment string) error
+	WorkspaceVolumeAttached(ctx context.Context, name, deployment string) (bool, error)
 }
 
 // workspaceVolumes is this provider's disk as WorkspaceVolumes, or why it cannot be.
@@ -164,10 +168,41 @@ func (p *Provider) LaunchWorkspace(
 		return nil, err
 	}
 
-	if _, err := p.workspaceVolumes(); err != nil {
+	volumes, err := p.workspaceVolumes()
+	if err != nil {
 		return nil, err
 	}
 
+	inst, err := p.launchWorkspace(ctx, spec, snapshot, want)
+	if err != nil {
+		return nil, p.launchFailed(ctx, volumes, spec.Workspace.Volume, err)
+	}
+
+	return inst, nil
+}
+
+// launchFailed marks a failed launch's error with provider.ErrCheckoutMayHoldData
+// unless the volume proves it was never attached: a fork this call ended, or one gone
+// before it was asked, may have run with its checkout under an earlier attempt whose
+// answer was lost, and nothing on this host remembers that once its jail is gone.
+func (p *Provider) launchFailed(ctx context.Context, volumes WorkspaceVolumes, volume string, err error) error {
+	attached, aerr := volumes.WorkspaceVolumeAttached(context.WithoutCancel(ctx), volume, p.owner)
+
+	switch {
+	case aerr != nil:
+		return errors.Join(err, provider.ErrCheckoutMayHoldData,
+			fmt.Errorf("firecracker: whether the checkout %s was ever attached could not be read: %w", volume, aerr))
+	case attached:
+		return errors.Join(err, provider.ErrCheckoutMayHoldData)
+	}
+
+	return err
+}
+
+// launchWorkspace is LaunchWorkspace's work, on a spec it checked.
+func (p *Provider) launchWorkspace(
+	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
+) (*Instance, error) {
 	inst, found, err := p.Find(ctx, spec.Name)
 	if err != nil {
 		return nil, err
@@ -259,11 +294,13 @@ func (p *Provider) destroyNotExecuting(ctx context.Context, name string) error {
 		}
 
 		// AS runState ASKS: whose VMM answers is checked, and a socket nothing answers
-		// on permits only with the process proved exited.
+		// on permits only with the VMM proved gone: its process exited, or, as stopVMM
+		// accepts, no VMM ever started (no pid file and a socket provably absent, a start
+		// that ended before its jailer ran).
 		info, err := p.apiAs(j.socket(), res.UID).info(ctx)
 
 		switch {
-		case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmExited(j):
+		case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmNeverStartedOrExited(j):
 			return nil
 		case err != nil:
 			return fmt.Errorf("firecracker: %s did not answer and is not proved exited: %w", j.id, err)
@@ -271,10 +308,25 @@ func (p *Provider) destroyNotExecuting(ctx context.Context, name string) error {
 			return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
 		case info.State == stateRunning:
 			return errExecutingNow
+		case info.State == statePaused, info.State == stateNotStarted:
+			return nil
 		}
 
-		return nil
+		// ONLY THE TWO STATES THAT ARE NOT EXECUTING PERMIT: an answer the API does not
+		// document (none, or one a later version adds) proves nothing stopped.
+		return fmt.Errorf("firecracker: %s answers the state %s, which is not one billet knows to be stopped",
+			j.id, bounded(info.State))
 	})
+}
+
+// vmmNeverStartedOrExited is whether j's VMM is proved gone: never started (vmmPID's
+// zero, with no error), or a process proved exited.
+func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
+	if pid, err := p.vmmPID(j); err == nil && pid == 0 {
+		return true
+	}
+
+	return p.vmmExited(j)
 }
 
 // attachCheckout gives a running workspace fork its checkout, under the lease's lock:
@@ -388,6 +440,13 @@ func (p *Provider) mapCheckout(ctx context.Context, volumes WorkspaceVolumes, j 
 	if again, err := volumes.MapWorkspaceVolume(ctx, volume, p.owner); err != nil || again != device {
 		return "", fmt.Errorf("firecracker: the checkout of %s was mapped at %s and is now at %q (%v), so which "+
 			"device is its is not known", j.id, device, again, err)
+	}
+
+	// MARKED ON THE VOLUME BEFORE THE VMM IS ASKED, so a guest that may write to it is
+	// known by the volume itself, past a crash, a teardown and a lost answer: a failed
+	// launch of it is then never answered as one that started nothing (launchFailed).
+	if err := volumes.MarkWorkspaceVolumeAttached(ctx, volume, p.owner); err != nil {
+		return "", fmt.Errorf("firecracker: mark the checkout of %s attached: %w", j.id, err)
 	}
 
 	if err := p.replaceVolumePath(j, *res, checkoutSlot, device); err != nil {
@@ -511,20 +570,12 @@ func (p *Provider) lockCheckout(ctx context.Context, volume string) (func(), err
 		return nil, fmt.Errorf("firecracker: create the checkout lock directory: %w", err)
 	}
 
-	lock, err := p.flockLifecycle(ctx, checkoutLockPath(stripes, volume), unix.LOCK_EX)
+	lock, err := p.flockLifecycle(ctx, stripePath(stripes, volume), unix.LOCK_EX)
 	if err != nil {
 		return nil, err
 	}
 
 	return func() { _ = lock.Close() }, nil
-}
-
-// checkoutLockPath is the stripe volume's lock is kept in, under stripes.
-func checkoutLockPath(stripes, volume string) string {
-	hash := fnv.New32a()
-	_, _ = hash.Write([]byte(volume))
-
-	return filepath.Join(stripes, strconv.Itoa(int(hash.Sum32()%leaseLockStripes))+".lock")
 }
 
 // DiscardWorkspace removes a destroyed workspace's checkout volume. Generations are
