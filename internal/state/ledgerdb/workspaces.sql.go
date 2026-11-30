@@ -95,7 +95,7 @@ const countOpenWorkspacesOfOwner = `-- name: CountOpenWorkspacesOfOwner :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
    AND ((organisation_id = $1 AND owner_id = $2)
-     OR (owner_id = 0 AND organisation = $3 AND owner = $4))
+     OR (owner_id = 0 AND LOWER(organisation) = LOWER($3) AND LOWER(owner) = LOWER($4)))
 `
 
 type CountOpenWorkspacesOfOwnerParams struct {
@@ -107,8 +107,9 @@ type CountOpenWorkspacesOfOwnerParams struct {
 
 // By the owner's and the organisation's ids, which the create proved: a login is
 // spelled as the request spelled it, and two spellings of one user are one owner. A
-// row from before the ids were recorded (migration 87) is counted by its logins, so
-// an owner at the cap is not given another by an upgrade.
+// row from before the ids were recorded (migration 87) is counted by its logins,
+// folded as GitHub folds them, so an owner at the cap is not given another by an
+// upgrade or by spelling a login otherwise.
 func (q *Queries) CountOpenWorkspacesOfOwner(ctx context.Context, arg CountOpenWorkspacesOfOwnerParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countOpenWorkspacesOfOwner,
 		arg.OrganisationID,

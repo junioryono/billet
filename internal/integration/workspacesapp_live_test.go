@@ -276,6 +276,37 @@ func TestLiveWorkspacesApp(t *testing.T) {
 		t.Errorf("the write to %s answered %d, which is no authorization refusal", other, report.OtherWrite)
 	}
 
+	// THE CONTROL ON THE OTHER REPOSITORY: a token of the same App minted for it does
+	// write to the same branch, so the refusal above is the first token's scope, not
+	// a policy there that refuses the App whatever its token reaches.
+	otherReq, err := w.ResolveWorkspaceRequest(ctx, other, writer)
+	if err != nil {
+		t.Fatalf("resolve the writer on %s: %v", other, err)
+	}
+
+	control, err := w.Mint(ctx, otherReq)
+	if err != nil {
+		t.Fatalf("Mint the control token for %s: %v", other, err)
+	}
+
+	t.Cleanup(func() {
+		c, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+		defer cancel()
+
+		if err := w.Revoke(c, control); err != nil {
+			t.Errorf("Revoke the control token: %v", err)
+		}
+	})
+
+	report.OtherControlWrite = apiStatus(ctx, control, http.MethodPut,
+		"/repos/"+other+"/contents/billet-live-"+branch+"-control.txt",
+		map[string]any{"message": "billet live test control", "branch": branch,
+			"content": base64.StdEncoding.EncodeToString([]byte("billet live test control\n"))})
+	if report.OtherControlWrite != http.StatusCreated {
+		t.Errorf("the control failed: a token minted for %s could not write to it (%d), so the refusal of the "+
+			"first proves nothing", other, report.OtherControlWrite)
+	}
+
 	report.DeleteBranch = apiStatus(ctx, tok, http.MethodDelete, "/repos/"+repo+"/git/refs/heads/"+branch, nil)
 	if report.DeleteBranch == http.StatusNoContent {
 		ownBranch = false
@@ -359,13 +390,15 @@ type workspacesAppReport struct {
 	Expires        time.Time `json:"expires"`
 	PushOwn        string    `json:"push_own"`
 	PushOwnAnyPath string    `json:"push_own_any_path"`
-	HelperForOther string    `json:"helper_for_other"`
-	PushOther      string    `json:"push_other"`
-	OwnWrite       int       `json:"own_write_status"`
-	OtherRead      int       `json:"other_read_status"`
-	OtherWrite     int       `json:"other_write_status"`
-	DeleteBranch   int       `json:"delete_branch_status"`
-	AfterRevoke    int       `json:"after_revoke_status"`
+	// OtherControlWrite is a token minted for the other repository writing there.
+	OtherControlWrite int    `json:"other_control_write"`
+	HelperForOther    string `json:"helper_for_other"`
+	PushOther         string `json:"push_other"`
+	OwnWrite          int    `json:"own_write_status"`
+	OtherRead         int    `json:"other_read_status"`
+	OtherWrite        int    `json:"other_write_status"`
+	DeleteBranch      int    `json:"delete_branch_status"`
+	AfterRevoke       int    `json:"after_revoke_status"`
 }
 
 func (r *workspacesAppReport) write(t *testing.T) {

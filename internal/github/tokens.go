@@ -286,6 +286,19 @@ func (s *appKeyState) rememberJWT(jwt string) {
 	}
 }
 
+// cachedBearer is the installation token the source holds now, or none when ctx
+// ends before the source is free.
+func (s appKeyTokens) cachedBearer(ctx context.Context) string {
+	select {
+	case s.slot <- struct{}{}:
+	case <-ctx.Done():
+		return ""
+	}
+	defer func() { <-s.slot }()
+
+	return s.token.bearer
+}
+
 // sent is every JWT this source remembers sending.
 func (s appKeyTokens) sent() []string {
 	s.sentMu.Lock()
@@ -301,9 +314,6 @@ func (s appKeyTokens) sent() []string {
 
 // carriesJWT reports whether a body holds any JWT this source has sent.
 func (s appKeyTokens) carriesJWT(body []byte) bool { return carriesAny(body, s.sent()) }
-
-// sentJWT reports whether value is a JWT this source has sent.
-func (s appKeyTokens) isSentJWT(value string) bool { return slices.Contains(s.sent(), value) }
 
 const redactedTokenSource = "github.TokenSource{app key, credentials:[redacted]}"
 

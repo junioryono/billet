@@ -121,9 +121,19 @@ func TestTheOwnerCapCountsARowFromBeforeTheIDs(t *testing.T) {
 	next := legacy
 	next.Name, next.MaxPerOwner = "next", 1
 
-	if _, _, err := a.CreateWorkspace(t.Context(), next); !errors.Is(err, ErrWorkspaceRefused) {
-		t.Errorf("an owner at the cap by a row from before the ids: %v, want ErrWorkspaceRefused", err)
+	// EACH LOGIN SPELLED AS GITHUB WOULD ALSO TAKE IT, one at a time.
+	for _, spelled := range []struct{ owner, organisation string }{
+		{"octocat", "acme"}, {"OctoCat", "acme"}, {"octocat", "ACME"},
+	} {
+		next.Owner, next.Organisation = spelled.owner, spelled.organisation
+
+		if _, _, err := a.CreateWorkspace(t.Context(), next); !errors.Is(err, ErrWorkspaceRefused) {
+			t.Errorf("%s in %s, at the cap by a row from before the ids: %v, want ErrWorkspaceRefused",
+				spelled.owner, spelled.organisation, err)
+		}
 	}
+
+	next.Owner, next.Organisation = legacy.Owner, legacy.Organisation
 
 	// ANOTHER LOGIN'S LEGACY ROW IS NOT THIS OWNER'S.
 	stranger := next

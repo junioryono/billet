@@ -51,6 +51,8 @@ type workspacesFake struct {
 	// token's mint carried.
 	issued    map[string]bool
 	proofJWTs []string
+	// mintJWTs is every JWT a workspace mint carried.
+	mintJWTs []string
 	// revokeHook, when set, answers a revocation of bearer in place of revokeStatus.
 	revokeHook func(r *http.Request, bearer string) int
 
@@ -143,8 +145,17 @@ func (f *workspacesFake) handler() http.Handler {
 		}
 
 		f.workspaceMints.Add(1)
+
+		// BY THE APP, for its installation: a JWT, never the proof's token.
+		jwt, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if r.PathValue("id") != "42" || !isJWT(jwt) {
+			f.t.Errorf("a workspace mint for installation %s was not authenticated by the App's JWT",
+				r.PathValue("id"))
+		}
+
 		f.mu.Lock()
 		f.asked = asked
+		f.mintJWTs = append(f.mintJWTs, jwt)
 		f.mu.Unlock()
 
 		if f.mintedRaw != "" && f.brokenAfter > 0 {
@@ -290,7 +301,13 @@ func (f *workspacesFake) handler() http.Handler {
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, r *http.Request) {
 		f.revocations.Add(1)
 
-		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			f.t.Errorf("a revocation carried no bearer")
+			w.WriteHeader(http.StatusUnauthorized)
+
+			return
+		}
 
 		f.mu.Lock()
 		f.revokedBearers = append(f.revokedBearers, bearer)
@@ -840,7 +857,7 @@ func TestARefusedTokenIsRevokedOnAContextOfItsOwn(t *testing.T) {
 	gone, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if said := w.revokeMinted(gone, http.StatusCreated, []string{tok.Bearer()}, tok.Repository); said != "GitHub confirmed it revoked" {
+	if said := w.revokeMinted(gone, http.StatusCreated, []string{tok.Bearer()}, true, tok.Repository); said != "GitHub confirmed it revoked" {
 		t.Errorf("a revocation on a cancelled context: %s", said)
 	}
 
@@ -944,9 +961,10 @@ func TestTokensOfReadsOnlyTheTopLevel(t *testing.T) {
 		{"cut off after the first", `{"token":"real","token":"oth`, []string{"real"}},
 		{"the request's JWT", `{"token":"the-jwt"}`, nil},
 		{"a second document", `{"token":"real"}{"token":"other"}`, []string{"real", "other"}},
+		{"a number past a float", `{"token":"real","n":1e400}1e400{"token":"other"}`, []string{"real", "other"}},
 		{"a list first", `[{"token":"nested"}]{"token":"real"}`, []string{"real"}},
 	} {
-		if got := tokensOf([]byte(tc.body), "the-jwt"); !slices.Equal(got, tc.want) {
+		if got, _ := tokensOf([]byte(tc.body), "the-jwt"); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: %d tokens, want %d", tc.name, len(got), len(tc.want))
 		}
 	}
@@ -1142,10 +1160,212 @@ func TestAMintAnswerEchoingAnEarlierJWTIsRefused(t *testing.T) {
 		return a
 	}
 
-	if _, err := we.Mint(t.Context(), adaOnWidgets); err == nil || !strings.Contains(err.Error(), "JWTs") ||
+	if _, err := we.Mint(t.Context(), adaOnWidgets); err == nil || !strings.Contains(err.Error(), "App's credentials") ||
 		elsewhere.revocations.Load() != 1 {
 		t.Errorf("an answer carrying the proof's JWT beside a real token: %v, %d revocations", err,
 			elsewhere.revocations.Load())
+	}
+}
+
+// A TOKEN WITH A JWT'S FORM IS NEVER HANDED OUT, though no history remembers it: a
+// JWT another process or an earlier key signed is still the App's credential.
+func TestAMintAnswerWhoseTokenIsAnyJWTIsRefused(t *testing.T) {
+	t.Parallel()
+
+	foreign := "eyJhbGciOiJSUzI1NiJ9.eyJpc3MiOiI3In0.c2lnbmF0dXJl"
+
+	f := newWorkspacesFake(t)
+	base := f.minted
+	f.minted = func(id int64) map[string]any {
+		a := base(id)
+		a["token"] = foreign
+
+		return a
+	}
+
+	tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), foreign) || f.revocations.Load() != 0 {
+		t.Errorf("an answer whose token is a JWT: %v, %d revocations", err, f.revocations.Load())
+	}
+
+	if !isJWT(foreign) || isJWT(mintedTok) || isJWT("a.b.c") {
+		t.Error("isJWT does not tell a JWT's form")
+	}
+}
+
+// THE PROOF'S OWN TOKEN IS NEVER A WORKSPACE'S: installation-wide, it is neither
+// handed out nor revoked as though it were the mint's.
+func TestAMintAnswerEchoingTheProofTokenIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	base := f.minted
+	f.minted = func(id int64) map[string]any {
+		a := base(id)
+		a["token"] = proofTok + "1"
+
+		return a
+	}
+
+	tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), proofTok) {
+		t.Fatalf("an answer whose token is the proof's: %v", err)
+	}
+
+	f.mu.Lock()
+	revoked := slices.Clone(f.revokedBearers)
+	f.mu.Unlock()
+
+	if len(revoked) != 0 {
+		t.Errorf("the proof's token was sent to be revoked")
+	}
+}
+
+// A REFUSAL THAT ECHOES A CREDENTIAL OR SAYS TWO THINGS decides nothing: no verdict
+// and no throttle is read from it.
+func TestARefusedMintThatEchoesOrContradictsItselfIsUndecided(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	w := f.tokens(t, OrganizationTarget("acme"))
+
+	if _, err := w.ProveWriteAccess(t.Context(), adaOnWidgets); err != nil {
+		t.Fatal(err)
+	}
+
+	f.mu.Lock()
+	jwt := f.proofJWTs[0]
+	f.mu.Unlock()
+
+	for name, body := range map[string]string{
+		"the proof's JWT":   `{"message":"` + jwt + `"}`,
+		"the proof's token": `{"message":"` + proofTok + `1"}`,
+		// THE REFUSAL LAST, which a decoder keeping the last would read as a verdict.
+		"two messages": `{"message":"API rate limit exceeded","message":"Resource not accessible by integration"}`,
+	} {
+		f.mintedRaw, f.mintedStatus = body, http.StatusForbidden
+
+		_, err := w.Mint(t.Context(), adaOnWidgets)
+		if err == nil || !Undecided(err) || strings.Contains(err.Error(), jwt) ||
+			strings.Contains(err.Error(), "accessible") {
+			t.Errorf("%s: a 403: %v", name, err)
+		}
+	}
+}
+
+// A REVOCATION GITHUB REFUSES QUOTES NOTHING OF ITS ANSWER, which could carry any
+// credential, and still says whether it was a throttle.
+func TestARefusedRevocationQuotesNothing(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"SECRET-LOOKING-TEXT"}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	err := RevokeRepositoryToken(t.Context(), srv.URL, RepositoryToken{token: NewToken(mintedTok, time.Time{}, nil),
+		Repository: "acme/widgets"})
+	if err == nil || strings.Contains(err.Error(), "SECRET-LOOKING-TEXT") {
+		t.Errorf("a refused revocation: %v", err)
+	}
+
+	if api, ok := errors.AsType[*APIError](err); !ok || api.Status != http.StatusForbidden || api.RateLimited {
+		t.Errorf("a refused revocation's error is not GitHub's 403: %v", err)
+	}
+}
+
+// A PROOF READ ANSWERED WITH A SUCCESS THAT IS NOT ITS ANSWER is could-not-tell.
+func TestAProofReadAnsweredWithAnotherSuccessIsUndecided(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.repoStatus = http.StatusAccepted
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets)
+	if err == nil || !Undecided(err) {
+		t.Errorf("a repository read answered 202: %v, want could-not-tell", err)
+	}
+}
+
+// A MINT'S JWT IS REMEMBERED FOR AS LONG AS IT IS VALID, past any count: a proof read
+// that echoes the first of many is refused.
+func TestAnEarlierMintsJWTEchoedByAProofReadIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	w := f.tokens(t, OrganizationTarget("acme"))
+	// A MINUTE AHEAD, so no mint's JWT is the proof token's, signed now.
+	start := time.Now().Add(time.Minute)
+
+	for i := range 20 {
+		// EACH SIGNED A SECOND APART, so each mint's JWT is its own.
+		w.now = func() time.Time { return start.Add(time.Duration(i) * time.Second) }
+
+		if _, err := w.Mint(t.Context(), adaOnWidgets); err != nil {
+			t.Fatalf("mint %d: %v", i, err)
+		}
+	}
+
+	f.mu.Lock()
+	first, distinct := f.mintJWTs[0], len(slices.Compact(slices.Sorted(slices.Values(f.mintJWTs))))
+	f.repo["note"] = first
+	f.mu.Unlock()
+
+	if distinct != 20 {
+		t.Fatalf("%d distinct mint JWTs, want 20", distinct)
+	}
+
+	if _, err := w.ProveWriteAccess(t.Context(), adaOnWidgets); err == nil || !Undecided(err) {
+		t.Errorf("a proof read echoing the first mint's JWT: %v, want could-not-tell", err)
+	}
+}
+
+// REVOCATIONS THAT STALL DO NOT HOLD THE REST: four that never answer leave a fifth
+// its share of the deadline, and the refusal counts the four.
+func TestStalledRevocationsLeaveTheRestTheirShare(t *testing.T) {
+	t.Parallel()
+
+	last := mintedTok + "-4"
+
+	var raw strings.Builder
+
+	raw.WriteString("{")
+
+	for i := range 5 {
+		if i > 0 {
+			raw.WriteString(",")
+		}
+
+		// FIVE SPELLINGS OF ONE KEY, each a token of its own.
+		fmt.Fprintf(&raw, `%q:"%s-%d"`, []string{"token", "Token", "TOKEN", "tOKEN", "toKEN"}[i], mintedTok, i)
+	}
+
+	raw.WriteString("}")
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = raw.String(), http.StatusCreated
+	f.revokeHook = func(r *http.Request, bearer string) int {
+		if bearer == last {
+			return http.StatusNoContent
+		}
+
+		<-r.Context().Done()
+
+		return http.StatusInternalServerError
+	}
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !strings.Contains(err.Error(), "4 of its 5 tokens") {
+		t.Errorf("four stalled revocations and a fifth: %v", err)
+	}
+
+	f.mu.Lock()
+	revoked := slices.Clone(f.revokedBearers)
+	f.mu.Unlock()
+
+	if !slices.Contains(revoked, last) {
+		t.Errorf("the fifth revocation was never asked")
 	}
 }
 
