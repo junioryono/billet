@@ -147,6 +147,10 @@ type fakeHost struct {
 	// createErr fails every `dmsetup create`, deleteErr every id deletion.
 	createErr error
 	deleteErr error
+	// status, when set, is what `dmsetup status` of the pool answers; statuses, when
+	// set, is what each read answers in turn, the last repeated.
+	status   string
+	statuses []string
 }
 
 func newFakeHost() *fakeHost {
@@ -210,7 +214,20 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 	case bin == "dmsetup" && args[0] == "info":
 		return []byte("252:0\n"), nil
 	case bin == "dmsetup" && args[0] == "status":
-		return []byte("0 2097152 thin-pool 1 10/4096 0/16384 - rw discard_passdown error_if_no_space - 1024\n"), nil
+		if len(h.statuses) > 0 {
+			status := h.statuses[0]
+			if len(h.statuses) > 1 {
+				h.statuses = h.statuses[1:]
+			}
+
+			return []byte(status + "\n"), nil
+		}
+
+		if h.status != "" {
+			return []byte(h.status + "\n"), nil
+		}
+
+		return []byte("0 2097152 thin-pool 1 10/4096 0/16384000 - rw discard_passdown error_if_no_space - 1024\n"), nil
 	case bin == "dmsetup" && args[0] == "remove":
 		name := args[len(args)-1]
 		if _, ok := h.devices[name]; !ok {
@@ -251,7 +268,7 @@ func (h *harness) newDisk() *Disk {
 		h.t.Fatal(err)
 	}
 
-	disk, err := New(slog.New(slog.DiscardHandler), h.store, pool, h.dir, testPrefix)
+	disk, err := New(slog.New(slog.DiscardHandler), h.store, pool, h.dir, testPrefix, 85)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -643,11 +660,13 @@ func TestWhatADiskCannotBeIsRefused(t *testing.T) {
 	}
 
 	for name, build := range map[string]func() (*Disk, error){
-		"no store":             func() (*Disk, error) { return New(log, nil, pool, h.dir, testPrefix) },
-		"no pool":              func() (*Disk, error) { return New(log, h.store, nil, h.dir, testPrefix) },
-		"a relative directory": func() (*Disk, error) { return New(log, h.store, pool, "state", testPrefix) },
-		"no prefix":            func() (*Disk, error) { return New(log, h.store, pool, h.dir, "") },
-		"no logger":            func() (*Disk, error) { return New(nil, h.store, pool, h.dir, testPrefix) },
+		"no store":             func() (*Disk, error) { return New(log, nil, pool, h.dir, testPrefix, 85) },
+		"no pool":              func() (*Disk, error) { return New(log, h.store, nil, h.dir, testPrefix, 85) },
+		"a relative directory": func() (*Disk, error) { return New(log, h.store, pool, "state", testPrefix, 85) },
+		"no prefix":            func() (*Disk, error) { return New(log, h.store, pool, h.dir, "", 85) },
+		"no fill limit":        func() (*Disk, error) { return New(log, h.store, pool, h.dir, testPrefix, 0) },
+		"a full fill limit":    func() (*Disk, error) { return New(log, h.store, pool, h.dir, testPrefix, 100) },
+		"no logger":            func() (*Disk, error) { return New(nil, h.store, pool, h.dir, testPrefix, 85) },
 	} {
 		if _, err := build(); err == nil {
 			t.Errorf("a disk with %s was made", name)
@@ -698,5 +717,204 @@ func TestADiscardOfAnAbsentNameNeedsADurableAbsence(t *testing.T) {
 
 	if len(h.store.discarded) != 0 {
 		t.Errorf("a discard acted on an absence it could not make durable: %v", h.store.discarded)
+	}
+}
+
+// A LAUNCH IS REFUSED WHILE THE POOL IS PAST ITS FILL LIMIT, OUT OF SPACE, READ-ONLY
+// OR ASKING FOR A CHECK, before anything is made or mapped; it is ErrPoolFull.
+func TestALaunchIsRefusedOnAPoolTooFullForIt(t *testing.T) {
+	t.Parallel()
+
+	for name, status := range map[string]string{
+		"data past the limit":     "0 2097152 thin-pool 1 10/4096 14000000/16384000 - rw discard_passdown error_if_no_space - 1024",
+		"metadata past the limit": "0 2097152 thin-pool 1 3600/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024",
+		"out of data space":       "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024",
+		"read-only":               "0 2097152 thin-pool 1 10/4096 10000/16384000 - ro discard_passdown error_if_no_space - 1024",
+		"asking for a check":      "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space needs_check 1024",
+		"failed":                  "0 1 thin-pool Fail",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.host.status = status
+
+			if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); !errors.Is(err, ErrPoolFull) {
+				t.Fatalf("a launch on a pool with %s answered %v", name, err)
+			}
+
+			if h.store.created != 0 || len(h.store.mapped) != 0 || len(h.host.ids) != 0 {
+				t.Errorf("a refused launch made or mapped something: %d %v %v", h.store.created, h.store.mapped, h.host.ids)
+			}
+		})
+	}
+
+	h := newHarness(t)
+	h.host.status = "0 2097152 thin-pool 1 10/4096 13000000/16384000 - rw discard_passdown error_if_no_space - 1024"
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Errorf("a launch on a pool under its limit was refused: %v", err)
+	}
+}
+
+// A POOL THAT FILLS WHILE A ROOT DISK IS MADE GIVES NO ROOT DISK, whether it filled
+// while the origin was made or while the volume was, and leaves no volume behind.
+func TestAPoolThatFillsDuringALaunchGivesNoRootDisk(t *testing.T) {
+	t.Parallel()
+
+	const (
+		healthy = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+		full    = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	)
+
+	for name, statuses := range map[string][]string{
+		"while the origin was made": {healthy, full},
+		// The checks before the volume, the volume's own health check, then the
+		// check after it, where the pool is full.
+		"while the volume was made": {healthy, healthy, healthy, full},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.host.statuses = statuses
+
+			if device, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); !errors.Is(err, ErrPoolFull) {
+				t.Fatalf("a launch on a pool that filled %s answered %q, %v", name, device, err)
+			}
+
+			if _, ok := h.host.devices[nameA]; ok || len(h.host.ids) != 0 {
+				t.Errorf("the refused launch left its volume: %v %v", h.host.devices, h.host.ids)
+			}
+
+			if _, ok := h.registry().Lookup(nameA); ok {
+				t.Error("the refused launch left its record")
+			}
+		})
+	}
+}
+
+// A FAILED POOL'S REFUSAL SAYS SO, and never reports a fill it does not know.
+func TestAFailedPoolsRefusalSaysItFailed(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.host.status = "0 1 thin-pool Fail"
+
+	_, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0)
+	if !errors.Is(err, ErrPoolFull) || !strings.Contains(err.Error(), "failed") || strings.Contains(err.Error(), "100%") {
+		t.Errorf("a launch on a failed pool answered %v", err)
+	}
+}
+
+// A FULL POOL MARKS EVERY VOLUME ON IT, DURABLY: the marks outlast the pool's room
+// coming back and a restart, a volume made once the pool has room again is not marked,
+// and a discarded volume's mark goes with it. A status that cannot be read is an error.
+func TestAFullPoolMarksEveryVolumeOnIt(t *testing.T) {
+	t.Parallel()
+
+	const (
+		roomy = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+		full  = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	)
+
+	h := newHarness(t)
+	h.host.status = roomy
+
+	for _, name := range []string{nameA, nameB} {
+		if _, err := h.disk.CloneRoot(t.Context(), generation, name, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 0 {
+		t.Fatalf("a pool with room marked %v, %v", lost, err)
+	}
+
+	h.host.status = full
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || strings.Join(lost, ",") != nameA+","+nameB {
+		t.Fatalf("a full pool marked %v, %v; want both volumes", lost, err)
+	}
+
+	// THE ROOM COMES BACK, and a new process reads the same marks.
+	h.host.status = roomy
+	if lost, err := h.newDisk().LostWrites(t.Context()); err != nil || len(lost) != 2 {
+		t.Errorf("after the room came back and a restart the marks are %v, %v", lost, err)
+	}
+
+	third := "billet-33333333333333333333333333333333"
+	if _, err := h.disk.CloneRoot(t.Context(), generation, third, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
+		t.Fatal(err)
+	}
+
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || strings.Join(lost, ",") != nameB {
+		t.Errorf("after a discard and a launch on a pool with room the marks are %v, %v; want only %s", lost, err, nameB)
+	}
+
+	for _, status := range []string{
+		"0 2097152 thin-pool 1 10/4096 10/16384000 - ro discard_passdown error_if_no_space - 1024",
+		"0 1 thin-pool Fail",
+	} {
+		h := newHarness(t)
+		h.host.status = roomy
+		if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		h.host.status = status
+		if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 {
+			t.Errorf("a pool reading %q marked %v, %v", status, lost, err)
+		}
+	}
+
+	h = newHarness(t)
+	h.host.status = "not a status"
+	if lost, err := h.disk.LostWrites(t.Context()); err == nil {
+		t.Errorf("an unreadable status answered %v", lost)
+	}
+}
+
+// A ROOT DISK LARGER THAN THE POOL'S FREE DATA IS REFUSED: written in full, it would
+// fill the pool alone, and a re-run would fill it again.
+func TestARootDiskThatCouldFillThePoolAloneIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	// An empty 10 GiB pool (163,840 blocks of 64 KiB), under its fill limit, and a
+	// 20 GiB root disk.
+	h.host.status = "0 2097152 thin-pool 1 10/4096 0/163840 - rw discard_passdown error_if_no_space - 1024"
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 20*config.GiB); !errors.Is(err, ErrPoolFull) ||
+		!strings.Contains(err.Error(), "alone") {
+		t.Fatalf("a root disk larger than the pool's free data answered %v", err)
+	}
+
+	if len(h.host.ids) != 0 {
+		t.Errorf("the refused root disk left ids %v", h.host.ids)
+	}
+}
+
+// A STATUS THAT CANNOT BE READ HIDES NO MARK: the guests already marked are still
+// answered, since a mark is an obligation whatever the pool says now.
+func TestAnUnreadableStatusHidesNoMark(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.host.status = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	h.host.status = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 {
+		t.Fatalf("a full pool marked %v, %v", lost, err)
+	}
+
+	h.host.status = "not a status"
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 || lost[0] != nameA {
+		t.Errorf("with the status unreadable the marks answered %v, %v; want %s", lost, err, nameA)
 	}
 }

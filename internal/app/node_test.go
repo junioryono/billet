@@ -38,7 +38,7 @@ func TestANodeBuildsItsProviderOnlyUnderTheLock(t *testing.T) {
 		t.Fatalf("claim the identity first: %v", err)
 	}
 
-	if _, err := OpenNode(openNodeConfig(t, stateDir, lockDir), NodeOptions{}); !errors.Is(err, state.ErrDeploymentLocked) {
+	if _, err := OpenNode(t.Context(), openNodeConfig(t, stateDir, lockDir), NodeOptions{}); !errors.Is(err, state.ErrDeploymentLocked) {
 		t.Fatalf("OpenNode on a held identity = %v, want the lock's refusal before any provider", err)
 	}
 
@@ -46,7 +46,7 @@ func TestANodeBuildsItsProviderOnlyUnderTheLock(t *testing.T) {
 		t.Fatalf("release: %v", err)
 	}
 
-	_, err = OpenNode(openNodeConfig(t, stateDir, lockDir), NodeOptions{})
+	_, err = OpenNode(t.Context(), openNodeConfig(t, stateDir, lockDir), NodeOptions{})
 	if err == nil || !strings.Contains(err.Error(), "test harness") {
 		t.Fatalf("OpenNode with the lock free = %v, want the provider's refusal", err)
 	}
@@ -73,7 +73,7 @@ func TestAnOpenNodeHoldsTheLockUntilClosed(t *testing.T) {
 	cfg := openNodeConfig(t, stateDir, lockDir)
 	cfg.Node.Provider = config.ProviderDocker
 
-	n, err := OpenNode(cfg, NodeOptions{})
+	n, err := OpenNode(t.Context(), cfg, NodeOptions{})
 	if err != nil {
 		t.Fatalf("OpenNode over docker: %v", err)
 	}

@@ -31,6 +31,8 @@ func (w Workload) String() string {
 		return "job"
 	case WorkloadGoldenBuild:
 		return "golden-build"
+	case WorkloadWorkspace:
+		return "workspace"
 	default:
 		return fmt.Sprintf("workload(%d)", int(w))
 	}

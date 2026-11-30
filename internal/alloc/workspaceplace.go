@@ -1,0 +1,128 @@
+package alloc
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state"
+)
+
+// WorkspacesWireVersion is the oldest wire a node runs workspaces and golden builds
+// on, mirrored from nodeapi.VersionWorkspaces as CacheAuthorityWireVersion is,
+// because nodeapi imports this package. A test holds the two equal.
+const WorkspacesWireVersion = 52
+
+// workspaceCaps is what a host's registration said it can do with workspaces.
+type workspaceCaps struct {
+	runs   bool
+	builds bool
+	store  string
+}
+
+// readWorkspaceCaps reads every placeable host's workspace capability.
+func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCaps, error) {
+	rows, err := state.ReadQueries(tx).ListWorkspaceNodes(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("alloc: list the hosts that run workspaces: %w", err)
+	}
+
+	out := make(map[string]workspaceCaps, len(rows))
+	for _, row := range rows {
+		out[row.Name] = workspaceCaps{
+			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
+		}
+	}
+
+	return out, nil
+}
+
+// workspaceShape is the synthetic tier a workspace compute is placed as: its shape,
+// on a Linux guest, charged to no tier.
+func workspaceShape(vcpu int, memory config.ByteSize) config.Tier {
+	return config.Tier{Label: "", VCPU: vcpu, Memory: memory, GuestOS: config.GuestLinux}
+}
+
+// placeWorkspaceCompute chooses the host a workspace or golden-build compute is
+// charged to, inside the caller's transaction, through the same fleet measurement,
+// floors and deployment ceiling a tier's escrow spends.
+//
+// THE SAME MACHINES, MEASURED THE SAME WAY. A workspace is charged to its host's
+// room exactly as a lease is (the capacity queries read both), so it is placed by
+// the placer that measures that room: a tier's escrow and a workspace cannot each
+// find the same free slot. Every tier's unmet floor is held back first, because a
+// workspace bought from a floor's room breaks a promise a tier was made.
+//
+// keep says which hosts may run it; nothing else narrows a candidate but its room.
+func (a *Allocator) placeWorkspaceCompute(
+	ctx context.Context, tx querier, vcpu int, memory config.ByteSize,
+	keep func(n nodeRow, caps workspaceCaps) bool,
+) (string, string, placementCost, bool, error) {
+	if vcpu <= 0 || memory <= 0 {
+		return "", "", placementCost{}, false, fmt.Errorf("alloc: a workspace compute of %d vCPU and %s "+
+			"cannot be placed; both must be positive", vcpu, memory)
+	}
+
+	free, err := a.fleetResources(ctx, tx)
+	if err != nil {
+		return "", "", placementCost{}, false, err
+	}
+
+	floors, err := a.reserveFloors(ctx, tx, "", free, placementCost{})
+	if err != nil {
+		return "", "", placementCost{}, false, err
+	}
+
+	caps, err := readWorkspaceCaps(ctx, tx)
+	if err != nil {
+		return "", "", placementCost{}, false, err
+	}
+
+	shape := workspaceShape(vcpu, memory)
+
+	p := &placer{
+		freeVCPU:   free.vcpu,
+		freeMemory: free.memory,
+		freeMacOS:  free.macOS,
+		cost:       map[string]placementCost{},
+		rank:       map[string]int{},
+		policy:     a.placement.Or(),
+		committed:  Usage{VCPU: free.committedVCPU, Memory: free.committedMemory},
+	}
+
+	for _, n := range free.rows {
+		c, known := caps[n.name]
+
+		// ONLY A HOST THAT RUNS WORK ON ITSELF, at a wire that carries the commands, and
+		// that the caller's rule admits: a remote backend buys shapes, and no workspace
+		// backend is one.
+		if !known || n.wire < WorkspacesWireVersion || !n.provider.RunsOnHost() || !keep(n, c) {
+			continue
+		}
+
+		if !a.allowsGuestOS(n.name, shape.GuestOS) {
+			continue
+		}
+
+		p.order = append(p.order, n)
+		p.cost[n.name] = placementCost{vcpu: vcpu, memory: memory}
+		p.rank[n.name] = 0
+	}
+
+	if p.policy == config.PlacementTightest {
+		p.sizes = make(map[string]nodeRow, len(p.order))
+		for _, n := range p.order {
+			p.sizes[n.name] = n
+		}
+	}
+
+	p.deploymentVCPU = max(a.limits.MaxVCPU-p.committed.VCPU-floors.vcpu, 0)
+	p.deploymentMemory = max(a.limits.MaxMemory-p.committed.Memory-floors.memory, 0)
+
+	target, cost, ok := p.next(shape)
+	if !ok {
+		return "", "", placementCost{}, false, nil
+	}
+
+	return target, p.siteOf(target), cost, true, nil
+}

@@ -758,9 +758,9 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 				source = "this machine  "
 			}
 
-			fmt.Fprintf(notes, "  %s  %d vCPU, %s\n", source, vcpu, memory)
+			fmt.Fprintf(notes, "  %s  %d vCPU, %s\n", source, vcpu, memory.Approx())
 			fmt.Fprintf(notes, "  billet ceiling  %d vCPU, %s (the rest is left for the host)\n",
-				initconfig.CeilingVCPU(vcpu), initconfig.CeilingMemory(memory))
+				initconfig.CeilingVCPU(vcpu), initconfig.CeilingMemory(memory).Approx())
 		}
 	}
 
@@ -1568,7 +1568,7 @@ func printInitNextFor(env cli.Env, cfgPath string, p initconfig.Params, trusted,
 		fmt.Fprintf(env.Stdout, "  2. Restart the control plane and the compute host so they read the "+
 			"regenerated file:\n")
 		fmt.Fprintf(env.Stdout, "       billet server --config %s\n", pathArg)
-		fmt.Fprintf(env.Stdout, "       billet node   --config %s\n", pathArg)
+		fmt.Fprintf(env.Stdout, "       billet node --config %s\n", pathArg)
 	}
 }
 
@@ -1688,7 +1688,7 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 	} else {
 		fmt.Fprintf(env.Stdout, "  3. Run the control plane and a compute host, in two terminals:\n")
 		fmt.Fprintf(env.Stdout, "       billet server --config %s\n", pathArg)
-		fmt.Fprintf(env.Stdout, "       billet node   --config %s\n", pathArg)
+		fmt.Fprintf(env.Stdout, "       billet node --config %s\n", pathArg)
 	}
 
 	// Untrusted is reachable on every backend but codebuild; docker reaches it only

@@ -297,11 +297,14 @@ SELECT l.phase, CAST(COALESCE(h.finished_at, '') AS TEXT) AS finished_at
  WHERE l.id = @id;
 
 -- name: TotalUsage :one
--- What the whole deployment has committed.
-SELECT CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
+-- What the whole deployment has committed, workspace computes still charged
+-- included (migration 86).
+SELECT CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
        CAST(COUNT(*) AS BIGINT) AS leases
-  FROM leases WHERE phase NOT IN ('done','failed');
+  FROM (SELECT vcpu, memory FROM leases WHERE phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT vcpu, memory FROM workspace_computes WHERE phase NOT IN ('gone','refused')) c;
 
 -- name: UsageByTier :many
 -- What each tier has committed, for a target's share: the allocator sums the

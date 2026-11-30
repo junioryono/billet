@@ -10,6 +10,7 @@ import (
 	"github.com/junioryono/billet/internal/ops/host"
 
 	"github.com/junioryono/billet/internal/ops/fleetops"
+	opsworkspaces "github.com/junioryono/billet/internal/ops/workspaces"
 
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
@@ -101,6 +102,7 @@ func TestOperatorCommandsRunWhileTheControlPlaneIsRunning(t *testing.T) {
 		{"status", func() error { return cmdStatus(ctx, processEnv(), []string{"--config", cfg}) }},
 		{"leases", func() error { return fleetops.Leases(ctx, processEnv(), []string{"held", "--config", cfg}) }},
 		{"leases quarantined", func() error { return fleetops.LeasesQuarantined(ctx, processEnv(), []string{"--config", cfg}) }},
+		{"workspaces", func() error { return opsworkspaces.Run(ctx, processEnv(), []string{"ls", "--config", cfg}) }},
 	} {
 		if err := tc.run(); err != nil {
 			t.Errorf("billet %s against a running control plane: %v", tc.name, err)

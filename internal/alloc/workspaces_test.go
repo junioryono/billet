@@ -1,0 +1,1003 @@
+package alloc
+
+import (
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+const (
+	wsHost        = "ws-host"
+	wsStore       = "ceph:test-fsid/cache"
+	wsImage       = "golden-image"
+	wsDeployment  = "deployment-under-test"
+	wsHolder      = "incarnation-one"
+	wsFingerprint = "sha256:fingerprint"
+)
+
+// newWorkspaceAllocator is an allocator over one Firecracker host that runs
+// workspaces and builds goldens, 8 vCPU and 16GiB, under a deployment ceiling of
+// the same, with one 2 vCPU tier beside it.
+func newWorkspaceAllocator(t *testing.T, opts ...Option) (*Allocator, int64) {
+	t.Helper()
+
+	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB},
+		[]config.Tier{tier("small", 2, 4*config.GiB)}, opts...)
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+	epoch, err := a.RegisterNode(t.Context(), reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	return a, epoch
+}
+
+// publishedGolden builds, captures, records and publishes a golden of acme/test
+// through every step the controller takes, and records the host's fingerprint.
+func publishedGolden(t *testing.T, a *Allocator, nodeEpoch int64) workspace.Golden {
+	t.Helper()
+
+	ctx := t.Context()
+
+	g, b, err := a.RequestGoldenBuild(ctx, GoldenBuildRequest{
+		Scope: "acme/test", Image: wsImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	epoch, err := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, wsHolder)
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(ctx, b.ID, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, wsHolder, wsDeployment, evidenceFor(g, b.ID)); err != nil {
+		t.Fatalf("RecordGoldenEvidence: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, b.ID, epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	if err := a.PublishGolden(ctx, g.ID); err != nil {
+		t.Fatalf("PublishGolden: %v", err)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, nodeEpoch, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	got, err := a.Golden(ctx, g.ID)
+	if err != nil {
+		t.Fatalf("Golden: %v", err)
+	}
+
+	return got
+}
+
+func evidenceFor(g workspace.Golden, builder string) workspace.GoldenEvidence {
+	return workspace.GoldenEvidence{
+		Deployment: wsDeployment, Builder: builder, Scope: g.Scope, Disk: "golden-" + builder + "@g1",
+		Fingerprint: wsFingerprint, Record: "sha256:record", State: "sha256:state", Memory: "sha256:memory",
+	}
+}
+
+func createWorkspace(t *testing.T, a *Allocator, g workspace.Golden, name string) (workspace.Workspace, workspace.Compute) {
+	t.Helper()
+
+	ws, c, err := a.CreateWorkspace(t.Context(), CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: name, GoldenID: g.ID, CreatedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("CreateWorkspace %s: %v", name, err)
+	}
+
+	return ws, c
+}
+
+// runningWorkspace creates a workspace and records its compute running and the
+// start finished, as the controller does.
+func runningWorkspace(t *testing.T, a *Allocator, g workspace.Golden, name string) (workspace.Workspace, workspace.Compute) {
+	t.Helper()
+
+	ctx := t.Context()
+	ws, c := createWorkspace(t, a, g, name)
+
+	epoch, err := a.MarkComputeLaunching(ctx, c.ID, c.Epoch, wsHolder)
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if _, err := a.MarkComputeRunning(ctx, c.ID, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	ws, err = a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+
+	if err := a.FinishStart(ctx, ws.ID, ws.Epoch, c.ID); err != nil {
+		t.Fatalf("FinishStart: %v", err)
+	}
+
+	ws, err = a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+
+	c, err = a.WorkspaceCompute(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	return ws, c
+}
+
+// THE STATE MACHINES ARE WRITTEN DOWN, and a terminal state has no successor.
+func TestWorkspaceAndComputeStateMachinesEndInTerminalStates(t *testing.T) {
+	for _, s := range []workspace.State{workspace.StateDestroyed, workspace.StateFailed} {
+		if len(workspaceTransitions[s]) != 0 {
+			t.Errorf("terminal workspace state %s has successors %v", s, workspaceTransitions[s])
+		}
+	}
+
+	for _, p := range []workspace.Phase{workspace.PhaseGone, workspace.PhaseRefused} {
+		if len(computeTransitions[p]) != 0 {
+			t.Errorf("an ended compute phase %s has successors %v", p, computeTransitions[p])
+		}
+	}
+
+	for from, tos := range workspaceTransitions {
+		if !from.Valid() {
+			t.Errorf("the workspace machine names %q, which is not a state", from)
+		}
+
+		for _, to := range tos {
+			if !to.Valid() {
+				t.Errorf("%s may move to %q, which is not a state", from, to)
+			}
+		}
+	}
+
+	// NO SUSPENDED WORKSPACE RUNS AGAIN WITHOUT A RESUME, and none comes back once
+	// it needs recovery except by being destroyed.
+	if workspaceMayMove(workspace.StateSuspended, workspace.StateRunning) {
+		t.Errorf("a suspended workspace may move straight to running")
+	}
+
+	if workspaceMayMove(workspace.StateNeedsRecovery, workspace.StateRunning) {
+		t.Errorf("a workspace that needs recovery may move straight to running")
+	}
+
+	if computeMayMove(workspace.PhaseRunning, workspace.PhaseRefused) {
+		t.Errorf("a compute that ran may be released as one that never started")
+	}
+}
+
+// A WORKSPACE IS CHARGED TO ITS HOST'S ROOM FROM THE MOMENT IT IS CREATED, and a
+// tier sees the room it took; the room comes back only on proof.
+func TestAWorkspaceIsChargedAgainstTheRoomATierBuysFrom(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	// 8 vCPU / 2 vCPU tier = 4 runners, before any workspace.
+	if got := headroom(t, a, "small"); got != 4 {
+		t.Fatalf("before a workspace the tier has room for %d, want 4", got)
+	}
+
+	_, c := createWorkspace(t, a, g, "one")
+
+	if got := headroom(t, a, "small"); got != 3 {
+		t.Fatalf("with a placed workspace the tier has room for %d, want 3: a workspace not counted "+
+			"would let a tier sell its room", got)
+	}
+
+	if err := a.MarkComputeRefused(t.Context(), c.ID, c.Epoch, "test", false); err != nil {
+		t.Fatalf("MarkComputeRefused: %v", err)
+	}
+
+	if got := headroom(t, a, "small"); got != 4 {
+		t.Fatalf("after a refused start the tier has room for %d, want 4", got)
+	}
+}
+
+// CONCURRENT CREATES NEVER OVERCOMMIT the host: placement and insert are one
+// transaction, as escrow's are.
+func TestConcurrentWorkspaceCreatesNeverOvercommit(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	const attempts = 32
+
+	var (
+		wg      sync.WaitGroup
+		granted atomic.Int32
+		other   atomic.Int32
+	)
+
+	for i := range attempts {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			_, _, err := a.CreateWorkspace(t.Context(), CreateRequest{
+				Owner: "octocat", Organisation: "acme", Repository: "acme/test",
+				Name: "ws-" + strings.Repeat("a", i+1), GoldenID: g.ID, CreatedBy: "test",
+			})
+
+			switch {
+			case err == nil:
+				granted.Add(1)
+			case errors.Is(err, ErrNoCapacity):
+			default:
+				other.Add(1)
+				t.Errorf("unexpected CreateWorkspace error: %v", err)
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if n := other.Load(); n != 0 {
+		t.Fatalf("%d creates failed for unexpected reasons", n)
+	}
+
+	// 8 vCPU host, 2 vCPU golden.
+	if got := granted.Load(); got != 4 {
+		t.Fatalf("granted %d workspaces of 2 vCPU on an 8 vCPU host, want exactly 4", got)
+	}
+}
+
+// A HOST THAT DOES NOT RUN WORKSPACES, OR WHOSE FINGERPRINT IS NOT THE GOLDEN'S, IS
+// PLACED NONE: could-not-tell is not a match.
+func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
+	t.Run("no fingerprint", func(t *testing.T) {
+		a, epoch := newWorkspaceAllocator(t)
+		g := publishedGolden(t, a, epoch)
+
+		// A REGISTRATION MOVES THE EPOCH, so the fingerprint asked under the last one
+		// says nothing now.
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+		if _, err := a.RegisterNode(t.Context(), reg); err != nil {
+			t.Fatalf("RegisterNode: %v", err)
+		}
+
+		_, _, err := a.CreateWorkspace(t.Context(), CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "stale", GoldenID: g.ID,
+			CreatedBy: "test",
+		})
+		if !errors.Is(err, ErrNoCapacity) {
+			t.Fatalf("a create on a host whose fingerprint was asked under an earlier registration "+
+				"answered %v, want ErrNoCapacity", err)
+		}
+	})
+
+	t.Run("runs none", func(t *testing.T) {
+		a, epoch := newWorkspaceAllocator(t)
+		g := publishedGolden(t, a, epoch)
+
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
+
+		next, err := a.RegisterNode(t.Context(), reg)
+		if err != nil {
+			t.Fatalf("RegisterNode: %v", err)
+		}
+
+		if err := a.RecordNodeFingerprint(t.Context(), wsHost, next, wsImage, wsFingerprint); err != nil {
+			t.Fatalf("RecordNodeFingerprint: %v", err)
+		}
+
+		_, _, err = a.CreateWorkspace(t.Context(), CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "none", GoldenID: g.ID,
+			CreatedBy: "test",
+		})
+		if !errors.Is(err, ErrNoCapacity) {
+			t.Fatalf("a create where no host runs workspaces answered %v, want ErrNoCapacity", err)
+		}
+	})
+
+	// A GOLDEN NOT YET SHARED THROUGH ITS STORE is restored only where a copy is: a
+	// second host of the same store, fingerprint identical, may take it only once the
+	// share is recorded.
+	t.Run("unshared", func(t *testing.T) {
+		ctx := t.Context()
+		a, epoch := newWorkspaceAllocator(t)
+		g := publishedGolden(t, a, epoch)
+
+		// THE HOST HOLDING THE COPY NO LONGER RUNS WORKSPACES.
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
+
+		if _, err := a.RegisterNode(ctx, reg); err != nil {
+			t.Fatalf("RegisterNode %s: %v", wsHost, err)
+		}
+
+		other := testRegistration("ws-other", config.ProviderFirecracker)
+		other.VCPU, other.Memory = 8, 16*config.GiB
+		other.WireMax, other.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
+
+		otherEpoch, err := a.RegisterNode(ctx, other)
+		if err != nil {
+			t.Fatalf("RegisterNode ws-other: %v", err)
+		}
+
+		if err := a.RecordNodeFingerprint(ctx, "ws-other", otherEpoch, wsImage, wsFingerprint); err != nil {
+			t.Fatalf("RecordNodeFingerprint: %v", err)
+		}
+
+		req := CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "elsewhere", GoldenID: g.ID,
+			CreatedBy: "test",
+		}
+
+		if _, _, err := a.CreateWorkspace(ctx, req); !errors.Is(err, ErrNoCapacity) {
+			t.Fatalf("a create of an unshared golden on a host holding no copy answered %v, want ErrNoCapacity", err)
+		}
+
+		if err := a.MarkGoldenShared(ctx, g.ID); err != nil {
+			t.Fatalf("MarkGoldenShared: %v", err)
+		}
+
+		_, c, err := a.CreateWorkspace(ctx, req)
+		if err != nil {
+			t.Fatalf("a create of a shared golden answered %v", err)
+		}
+
+		if c.Node != "ws-other" {
+			t.Fatalf("the shared golden's workspace went to %q, want ws-other", c.Node)
+		}
+	})
+}
+
+// A RESUME IS PLACED ONLY WHERE ITS GENERATION CAN STILL BE LOADED, and that is asked
+// before the generation is claimed: a host re-registered with no fingerprint for its
+// image leaves the generation eligible, and the resume is placed once it has one.
+func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := runningWorkspace(t, a, g, "moved")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	gen, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	if err := a.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		Workspace: ws.ID, Generation: gen.ID, Source: c.ID, Fingerprint: wsFingerprint, Record: "r", State: "s",
+		Memory: "m", SystemSnap: "sys@g", VolumeSnap: "vol@g",
+	}); err != nil {
+		t.Fatalf("CompleteGeneration: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	// THE HOST RESTARTS: its fingerprint was asked under the registration before.
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+	next, err := a.RegisterNode(ctx, reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestResume, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("a resume on a host with no fingerprint under its registration answered %v, want ErrNoCapacity", err)
+	}
+
+	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationEligible {
+		t.Fatalf("a refused resume left the generation %s, want eligible", got.State)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, next, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, claimed, err := a.BeginResume(ctx, ws.ID, ws.Epoch); err != nil || claimed.State != workspace.GenerationClaimed {
+		t.Fatalf("a resume once the host's fingerprint matched answered %v, generation %s", err, claimed.State)
+	}
+}
+
+// THE REAPER NEVER TOUCHES A WORKSPACE COMPUTE, however long it goes unrenewed: it
+// has no TTL, and silence proves nothing about a VMM.
+func TestTheReaperNeverTouchesAWorkspace(t *testing.T) {
+	clock := time.Now()
+	now := func() time.Time { return clock }
+
+	a, epoch := newWorkspaceAllocator(t, WithClock(now), WithLeaseTTL(time.Second))
+	g := publishedGolden(t, a, epoch)
+	ws, c := runningWorkspace(t, a, g, "long-lived")
+
+	clock = clock.Add(24 * time.Hour)
+
+	if _, err := a.Reap(t.Context()); err != nil {
+		t.Fatalf("Reap: %v", err)
+	}
+
+	got, err := a.WorkspaceCompute(t.Context(), c.ID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if got.Phase != workspace.PhaseRunning {
+		t.Fatalf("a day past the lease TTL the compute is %s, want running", got.Phase)
+	}
+
+	if w, err := a.Workspace(t.Context(), ws.ID); err != nil || w.State != workspace.StateRunning {
+		t.Fatalf("a day past the lease TTL the workspace is %+v (%v)", w.State, err)
+	}
+
+	if u, err := a.Usage(t.Context()); err != nil || u.VCPU != g.VCPU {
+		t.Fatalf("a day past the lease TTL the deployment charges %+v (%v), want %d vCPU", u, err, g.VCPU)
+	}
+}
+
+// CAPACITY COMES BACK ONLY ON PROOF, and an operator's assertion only on a host it
+// has decommissioned.
+func TestAWorkspaceComputeIsReleasedOnlyOnProof(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	_, c := runningWorkspace(t, a, g, "proved")
+
+	if err := a.MarkComputeGone(t.Context(), c.ID, c.Epoch, "", ""); !errors.Is(err, ErrNoProof) {
+		t.Fatalf("a release with no proof answered %v, want ErrNoProof", err)
+	}
+
+	if err := a.MarkComputeGone(t.Context(), c.ID, c.Epoch, workspace.ProofOperatorForced, "ops"); !errors.Is(err, ErrNoProof) {
+		t.Fatalf("an operator's assertion on a host still in the fleet answered %v, want ErrNoProof", err)
+	}
+
+	if err := a.MarkComputeGone(t.Context(), c.ID, c.Epoch+7, workspace.ProofTeardownStopped, ""); !errors.Is(err, ErrFenced) {
+		t.Fatalf("a release under a stale epoch answered %v, want ErrFenced", err)
+	}
+
+	if u := usedOf(t, a); u.VCPU != g.VCPU {
+		t.Fatalf("a refused release changed the charge to %d vCPU", u.VCPU)
+	}
+
+	if err := a.MarkComputeGone(t.Context(), c.ID, c.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	if u, err := a.Usage(t.Context()); err != nil || u.VCPU != 0 {
+		t.Fatalf("after the proof the deployment charges %+v (%v), want nothing", u, err)
+	}
+}
+
+// A GENERATION RUNS AT MOST ONCE: eligible only once its source is proved gone, and
+// a claim is never undone, however a resume is retried.
+func TestAGenerationRunsAtMostOnce(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := runningWorkspace(t, a, g, "suspended")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	gen, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	ev := workspace.GenerationEvidence{
+		Workspace: ws.ID, Generation: gen.ID, Source: c.ID, Fingerprint: wsFingerprint, Record: "r", State: "s",
+		Memory: "m", SystemSnap: "sys@g", VolumeSnap: "vol@g",
+	}
+
+	if err := a.CompleteGeneration(ctx, gen.ID, ev); err != nil {
+		t.Fatalf("CompleteGeneration: %v", err)
+	}
+
+	// NOT ELIGIBLE WHILE ITS SOURCE MAY RUN.
+	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationComplete {
+		t.Fatalf("before its source is proved gone the generation is %s, want complete", got.State)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+	if ws.State != workspace.StateSuspended || ws.VolumeHolder != gen.ID {
+		t.Fatalf("after its source is proved gone the workspace is %s holding %s, want suspended holding %s",
+			ws.State, ws.VolumeHolder, gen.ID)
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestResume, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	first, claimed, err := a.BeginResume(ctx, ws.ID, ws.Epoch)
+	if err != nil {
+		t.Fatalf("BeginResume: %v", err)
+	}
+
+	if claimed.State != workspace.GenerationClaimed || claimed.ClaimedBy != first.ID {
+		t.Fatalf("the resume left the generation %s claimed by %s", claimed.State, claimed.ClaimedBy)
+	}
+
+	// THE SAME RESUME RETRIED, from the epoch it was first read at, is refused: its
+	// answer was lost, not its claim.
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); err == nil {
+		t.Fatalf("a resume retried after its claim claimed again")
+	}
+
+	// AND A RESUME THAT ENDED WITHOUT RUNNING DOES NOT MAKE THE GENERATION LOADABLE.
+	if err := a.MarkComputeRefused(ctx, first.ID, first.Epoch, "refused", false); err != nil {
+		t.Fatalf("MarkComputeRefused: %v", err)
+	}
+
+	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationClaimed {
+		t.Fatalf("a refused resume moved its claimed generation to %s", got.State)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+	if ws.State != workspace.StateNeedsRecovery {
+		t.Fatalf("a resume that ended left the workspace %s, want needs_recovery", ws.State)
+	}
+}
+
+// EVIDENCE IS ACCEPTED ONLY FROM THE NODE PROCESS HOLDING THE BUILD, and only when
+// it describes that build.
+func TestGoldenEvidenceIsAcceptedOnlyFromItsBuilder(t *testing.T) {
+	ctx := t.Context()
+
+	a, _ := newWorkspaceAllocator(t)
+
+	g, b, err := a.RequestGoldenBuild(ctx, GoldenBuildRequest{
+		Scope: "acme/test", Image: wsImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	epoch := launchedAndRunning(t, a, b.ID, b.Epoch, wsHolder)
+
+	good := evidenceFor(g, b.ID)
+
+	for name, try := range map[string]func() error{
+		"another process": func() error {
+			return a.RecordGoldenEvidence(ctx, b.ID, epoch, "incarnation-two", wsDeployment, good)
+		},
+		"another deployment": func() error {
+			return a.RecordGoldenEvidence(ctx, b.ID, epoch, wsHolder, "someone-else", good)
+		},
+		"another builder": func() error {
+			ev := good
+			ev.Builder = strings.Repeat("f", 32)
+
+			return a.RecordGoldenEvidence(ctx, b.ID, epoch, wsHolder, wsDeployment, ev)
+		},
+		"another scope": func() error {
+			ev := good
+			ev.Scope = "acme/other"
+
+			return a.RecordGoldenEvidence(ctx, b.ID, epoch, wsHolder, wsDeployment, ev)
+		},
+		"a missing digest": func() error {
+			ev := good
+			ev.Memory = ""
+
+			return a.RecordGoldenEvidence(ctx, b.ID, epoch, wsHolder, wsDeployment, ev)
+		},
+	} {
+		if err := try(); !errors.Is(err, ErrEvidenceRefused) {
+			t.Errorf("evidence from %s answered %v, want ErrEvidenceRefused", name, err)
+		}
+	}
+
+	if got := goldenOf(t, a, g.ID); got.State != workspace.GoldenBuilding {
+		t.Fatalf("refused evidence moved the golden to %s", got.State)
+	}
+
+	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, wsHolder, wsDeployment, good); err != nil {
+		t.Fatalf("the builder's own evidence: %v", err)
+	}
+
+	// NOT PUBLISHED WHILE ITS BUILDER MAY RUN.
+	if err := a.PublishGolden(ctx, g.ID); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("publishing with the builder running answered %v, want a refusal", err)
+	}
+}
+
+// A RETIRED GOLDEN IS REMOVED ONLY WHEN NOTHING RESTORED FROM IT IS STILL CHARGED.
+func TestAGoldenIsRemovedOnlyOnceNothingHoldsIt(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	_, c := runningWorkspace(t, a, g, "holder")
+
+	if err := a.RetireGolden(ctx, g.ID); err != nil {
+		t.Fatalf("RetireGolden: %v", err)
+	}
+
+	if err := a.BeginGoldenRemoval(ctx, g.ID); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("removing a golden a running workspace was restored from answered %v, want a refusal", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	if err := a.BeginGoldenRemoval(ctx, g.ID); err != nil {
+		t.Fatalf("BeginGoldenRemoval once nothing holds it: %v", err)
+	}
+
+	if err := a.FinishGoldenRemoval(ctx, g.ID); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("finishing a removal with a copy still present answered %v, want a refusal", err)
+	}
+
+	builders, err := a.GoldenBuilders(ctx)
+	if err != nil || !builders[g.BuilderCompute] {
+		t.Fatalf("a golden being removed must keep its family from the sweep: %v (%v)", builders, err)
+	}
+}
+
+// ONLY AN EXPLICIT REQUEST MOVES A WORKSPACE, and one that does not fit its state is
+// refused.
+func TestOnlyAFittingRequestIsRecorded(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := runningWorkspace(t, a, g, "requests")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestResume, "octocat"); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("resuming a running workspace answered %v, want a refusal", err)
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, ""); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("a request naming nobody answered %v, want a refusal", err)
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("suspend: %v", err)
+	}
+
+	// A DESTROY OUTRANKS THE SUSPEND OUTSTANDING.
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "ops"); err != nil {
+		t.Fatalf("destroy over an outstanding suspend: %v", err)
+	}
+
+	if got := wsOf(t, a, ws.ID); got.Request != workspace.RequestDestroy || got.RequestedBy != "ops" {
+		t.Fatalf("the workspace holds request %q by %q, want destroy by ops", got.Request, got.RequestedBy)
+	}
+}
+
+// EVERY QUERY THAT SUMS CAPACITY OR COUNTS WHAT HOLDS A HOST READS THE WORKSPACE
+// COMPUTES TOO. A capacity sum that read leases alone would sell a running
+// workspace's room, so this holds the whole query set to it rather than a list of
+// names that a new query would not be on.
+func TestEveryCapacitySumCountsWorkspaceComputes(t *testing.T) {
+	files, err := filepath.Glob(filepath.Join("..", "state", "queries", "*.sql"))
+	if err != nil || len(files) == 0 {
+		t.Fatalf("read the query set: %v (%d files)", err, len(files))
+	}
+
+	sums := regexp.MustCompile(`(?i)SUM\((?:[a-z]+\.)?(vcpu|memory)\)`)
+	counted := 0
+
+	// THE ONE EXCEPTION, and why: a target's share is a ceiling for the tiers of one
+	// target, and a workspace belongs to no target.
+	exempt := map[string]bool{"UsageByTier": true}
+
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+
+		for _, q := range strings.Split(string(data), "-- name: ")[1:] {
+			name := strings.Fields(q)[0]
+			body := q
+
+			if !strings.Contains(body, "FROM leases") || exempt[name] {
+				continue
+			}
+
+			// AN EMPTINESS TEST written as "no open lease holds it" (a pool host's idleness
+			// and its release's clearance) is a count of what holds a host, by another name.
+			if strings.Contains(body, "NOT EXISTS (SELECT 1 FROM leases") {
+				counted++
+
+				if !strings.Contains(body, "workspace_computes") {
+					t.Errorf("%s (%s) judges a host empty by its leases alone; a workspace's compute holds it too",
+						name, filepath.Base(file))
+				}
+
+				continue
+			}
+
+			// A COUNT OF WHAT HOLDS A HOST, which a decommission, a placement change and
+			// a pool release each read as "is it empty"; a listing of one kind of lease
+			// (force-destroy's, a remote fallback's shapes) is not one.
+			holdings := strings.HasPrefix(name, "Count") && (strings.Contains(name, "Outstanding") ||
+				strings.Contains(name, "LiveWork") || strings.Contains(name, "Holdings"))
+
+			if !sums.MatchString(body) && !holdings {
+				continue
+			}
+
+			counted++
+
+			if !strings.Contains(body, "workspace_computes") {
+				t.Errorf("%s (%s) sums capacity or counts a host's holdings from leases alone; a workspace's "+
+					"compute holds its host's room too", name, filepath.Base(file))
+			}
+		}
+	}
+
+	if counted < 6 {
+		t.Fatalf("found only %d capacity queries; the scan has stopped seeing them", counted)
+	}
+}
+
+// THE CLAIM ITSELF REFUSES A GENERATION THAT IS NOT ELIGIBLE, in the statement and
+// not only in the read before it: two guards, each of which holds a generation to one
+// run if the other were lost, so each is pinned on its own.
+func TestAGenerationThatRanIsNeverClaimedAgain(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := runningWorkspace(t, a, g, "claimed-once")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	gen, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	if err := a.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		Workspace: ws.ID, Generation: gen.ID, Source: c.ID, Fingerprint: wsFingerprint, Record: "r", State: "s",
+		Memory: "m", SystemSnap: "sys@g", VolumeSnap: "vol@g",
+	}); err != nil {
+		t.Fatalf("CompleteGeneration: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	// THE GENERATION RAN, as a resume whose ledger write was lost would leave it.
+	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := state.WriteQueries(tx).SetWorkspaceGenerationState(ctx, ledgerdb.SetWorkspaceGenerationStateParams{
+			ID: gen.ID, FromState: string(workspace.GenerationEligible), ToState: string(workspace.GenerationConsumed),
+		})
+
+		return err
+	}); err != nil {
+		t.Fatalf("mark the generation consumed: %v", err)
+	}
+
+	// THE STATEMENT: claiming it directly changes nothing.
+	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		rows, err := state.WriteQueries(tx).ClaimWorkspaceGeneration(ctx, ledgerdb.ClaimWorkspaceGenerationParams{
+			ID: gen.ID, ClaimedBy: strings.Repeat("e", 32), ClaimedAt: "t",
+		})
+		if err != nil {
+			return err
+		}
+
+		if rows != 0 {
+			t.Errorf("the claim statement took a consumed generation (%d rows)", rows)
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	// AND THE RESUME: refused, nothing placed.
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestResume, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); err == nil {
+		t.Fatalf("a resume claimed a generation that already ran")
+	}
+
+	if u, err := a.Usage(ctx); err != nil || u.VCPU != 0 {
+		t.Fatalf("a refused resume left %+v (%v) charged", u, err)
+	}
+}
+
+func wsOf(t *testing.T, a *Allocator, id string) workspace.Workspace {
+	t.Helper()
+
+	ws, err := a.Workspace(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Workspace %s: %v", id, err)
+	}
+
+	return ws
+}
+
+func genOf(t *testing.T, a *Allocator, id string) workspace.Generation {
+	t.Helper()
+
+	g, err := a.Generation(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Generation %s: %v", id, err)
+	}
+
+	return g
+}
+
+func goldenOf(t *testing.T, a *Allocator, id string) workspace.Golden {
+	t.Helper()
+
+	g, err := a.Golden(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Golden %s: %v", id, err)
+	}
+
+	return g
+}
+
+func usedOf(t *testing.T, a *Allocator) Usage {
+	t.Helper()
+
+	u, err := a.Usage(t.Context())
+	if err != nil {
+		t.Fatalf("Usage: %v", err)
+	}
+
+	return u
+}
+
+// launchedAndRunning records a compute launching by holder and then running, and
+// answers its epoch.
+func launchedAndRunning(t *testing.T, a *Allocator, id string, epoch int64, holder string) int64 {
+	t.Helper()
+
+	epoch, err := a.MarkComputeLaunching(t.Context(), id, epoch, holder)
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(t.Context(), id, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	return epoch
+}
+
+// AN OPERATOR MAY ASSERT A COMPUTE GONE ONLY ON A HOST IT DECOMMISSIONED, and a
+// workspace compute does not hold that decommission back: the way out for a machine
+// lost for good. A host merely not live is could-not-tell, since a control-plane start
+// marks every host so.
+func TestAnOperatorMayAssertGoneOnlyOnADecommissionedHost(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	_, c := runningWorkspace(t, a, g, "lost-host")
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofOperatorForced, "ops"); !errors.Is(err, ErrNoProof) {
+		t.Fatalf("an assertion about a host in contact answered %v, want ErrNoProof", err)
+	}
+
+	if err := a.NodeGone(ctx, wsHost, epoch); err != nil {
+		t.Fatalf("NodeGone: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofOperatorForced, "ops"); !errors.Is(err, ErrNoProof) {
+		t.Fatalf("an assertion about a host merely not live answered %v, want ErrNoProof", err)
+	}
+
+	if _, err := a.Decommission(ctx, DecommissionRequest{Node: wsHost, Actor: "ops", Force: true}); err != nil {
+		t.Fatalf("a decommission held back by a workspace compute alone: %v", err)
+	}
+
+	if u := usedOf(t, a); u.VCPU != g.VCPU {
+		t.Fatalf("a decommission released the workspace's charge: %d vCPU charged, want %d", u.VCPU, g.VCPU)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofOperatorForced, "ops"); err != nil {
+		t.Fatalf("an assertion about a decommissioned host: %v", err)
+	}
+
+	if got, err := a.WorkspaceCompute(ctx, c.ID); err != nil || got.GoneProof != workspace.ProofOperatorForced ||
+		got.Operator != "ops" {
+		t.Fatalf("the compute was released as %+v (%v), want the operator's assertion recorded", got, err)
+	}
+
+	if u := usedOf(t, a); u.VCPU != 0 {
+		t.Fatalf("after the assertion the deployment charges %d vCPU", u.VCPU)
+	}
+}
+
+// A DESTROY RECORDED WHILE A START IS IN FLIGHT OUTLIVES THE START: finishing it
+// clears only the request it answered, and a start answers none.
+func TestADestroyRecordedMidStartSurvivesTheStart(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := createWorkspace(t, a, g, "mid-start")
+
+	launchedAndRunning(t, a, c.ID, c.Epoch, wsHolder)
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if err := a.FinishStart(ctx, ws.ID, ws.Epoch, c.ID); err != nil {
+		t.Fatalf("FinishStart: %v", err)
+	}
+
+	if got := wsOf(t, a, ws.ID); got.State != workspace.StateRunning || got.Request != workspace.RequestDestroy {
+		t.Fatalf("finishing the start left the workspace %s with request %q, want running with the destroy kept",
+			got.State, got.Request)
+	}
+}

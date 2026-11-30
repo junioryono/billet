@@ -40,6 +40,15 @@ type LogReader interface {
 // capacity a TTL later, and a container keeps running on capacity that has been
 // sold to somebody else. That is precisely the failure custody was built to
 // prevent, reintroduced by moving the runner behind a network.
+// WorkspaceCompute is a Compute whose runtime runs workspaces and goldens
+// (nodeapi.VersionWorkspaces). It answers each command whole, its outcome in the
+// result's own fields; draining says the node takes no new work, which refuses
+// every command that would start a VMM.
+type WorkspaceCompute interface {
+	WorkspaceCommand(ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand,
+		draining bool) nodeapi.CommandResult
+}
+
 type Compute interface {
 	Launch(ctx context.Context, lease *alloc.Lease, tier *nodeapi.TierSpec, job dispatch.Job) error
 	Destroy(ctx context.Context, requestID int64) error
@@ -160,7 +169,10 @@ type LoopOptions struct {
 	// ones a dead node left behind. Empty for every other backend.
 	CodeBuildJITParameterPath string
 	CodeBuildRegion           string
-	Log                       *slog.Logger
+	// Workspaces is what this node's provider can do with workspaces, nil for
+	// nothing, reported on every registration.
+	Workspaces *nodeapi.WorkspaceCapability
+	Log        *slog.Logger
 	// SweepEvery bounds how often the node looks for compute nothing is asking
 	// about. Zero disables it.
 	SweepEvery time.Duration
@@ -282,6 +294,7 @@ func (o LoopOptions) registration() Registration {
 		// omitted it would take the path out of the sweep.
 		CodeBuildJITParameterPath: o.CodeBuildJITParameterPath,
 		CodeBuildRegion:           o.CodeBuildRegion,
+		Workspaces:                o.Workspaces,
 	}
 }
 
@@ -620,7 +633,19 @@ func recordRegistration(c *Client, log *slog.Logger, opts LoopOptions) {
 		opts.Registered()
 	}
 
-	if err := publishRegistration(c, opts); err != nil {
+	err := publishRegistration(c, opts)
+
+	switch {
+	case err == nil:
+	// A NODE RUN BY HAND, NOT BY ITS UNIT: no systemd invocation, and no runtime
+	// directory, which only the unit's RuntimeDirectory makes. Nothing inspects a
+	// record for such a process, so its absence is reported, not raised. Only the
+	// log's level changes: the write was attempted as for any node, and every
+	// other failure, a unit's own included, stays an error.
+	case errors.Is(err, errNoRegistrationDirectory) && invocationID() == "":
+		log.Info("no registration record is kept: this node is not running under its service unit, "+
+			"whose runtime directory holds it", "path", opts.RegistrationRecordPath)
+	default:
 		log.Error("could not record this registration; the node keeps serving and tries "+
 			"again at its next registration", "path", opts.RegistrationRecordPath, "error", err)
 	}
@@ -1916,7 +1941,7 @@ func executePolled(
 	negotiated int,
 ) nodeapi.CommandResult {
 	if ctx.Err() == nil {
-		if cmd.Kind != nodeapi.CommandLaunch {
+		if cmd.Kind != nodeapi.CommandLaunch && !finishedOnceBegun(cmd.Kind) {
 			return execute(ctx, compute, cmd, draining, negotiated)
 		}
 		if executing != nil {
@@ -1933,6 +1958,19 @@ func executePolled(
 	return execute(commandCtx, compute, cmd, true, negotiated)
 }
 
+// finishedOnceBegun is a workspace command that, once begun, a stop lets finish as it
+// does a launch: a start or a resume cut off part-way leaves a VMM that never ran,
+// its generation used, and a suspend cut off part-way a generation half written.
+func finishedOnceBegun(kind nodeapi.CommandKind) bool {
+	switch kind {
+	case nodeapi.CommandGoldenBuild, nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend:
+		return true
+	default:
+		return false
+	}
+}
+
 // execute runs one command and describes what happened.
 //
 // negotiated is the wire version this node's registration settled on. It is
@@ -1942,6 +1980,30 @@ func execute(
 	ctx context.Context, compute Compute, cmd nodeapi.Command, draining bool, negotiated int,
 ) nodeapi.CommandResult {
 	res := nodeapi.CommandResult{ID: cmd.ID}
+
+	// A WORKSPACE OR GOLDEN COMMAND, only on the wire that carries it and only to a
+	// node whose runtime runs them; anything else is refused by name, as an unknown
+	// kind is, so the plane's reconciler records nothing it would prove.
+	if nodeapi.IsWorkspaceCommand(cmd.Kind) {
+		runner, ok := compute.(WorkspaceCompute)
+
+		switch {
+		case negotiated < nodeapi.VersionWorkspaces:
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionWorkspaces, negotiated)
+		case !ok:
+			res.Error = fmt.Sprintf("this node runs no workspaces, so it cannot %s", cmd.Kind)
+		case cmd.Workspace == nil:
+			res.Error = fmt.Sprintf("command %q arrived without what it asks", cmd.Kind)
+		default:
+			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
+			out.ID = cmd.ID
+
+			return out
+		}
+
+		return res
+	}
 
 	switch cmd.Kind {
 	case nodeapi.CommandLaunch:

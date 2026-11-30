@@ -199,6 +199,9 @@ func openOwnedDir(at int, name string) (int, error) {
 func refusalOrUnknown(at int, name, path string, err error) error {
 	switch {
 	case errors.Is(err, unix.ENOENT):
+		// A FILE MISSING FROM A SNAPSHOT THAT EXISTS IS NOT A GOLDEN ABSENT: the name
+		// is taken by one that is not whole, and a fetch could not publish over it.
+		// ErrGoldenAbsent is only for the snapshot's own directory (openOwnedDir).
 		return fmt.Errorf("firecracker: %w: %s does not exist", errSnapshotNotPublished, path)
 	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
 		var st unix.Stat_t

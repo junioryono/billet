@@ -691,7 +691,9 @@ func PullTartImages(ctx context.Context, env cli.Env, cfg *config.Config, only s
 			strings.Join(gone, ", "), plural(len(gone), "is", "are"))
 	}
 
-	return nil
+	// AND THE RUNNER BILLET SUPPLIES TO A GUEST WHOSE IMAGE CARRIES AN OLDER ONE
+	// (#972), fetched here because a launch never reaches the network for it.
+	return fetchTartRunnerArchives(ctx, env, cfg)
 }
 
 // plural picks a verb form, so a diagnostic reads as a sentence.

@@ -96,11 +96,20 @@ type Host struct {
 	mu        sync.Mutex
 	next      int
 	instances map[string]*record
+	// The golden and workspace storage this host holds (workspace.go).
+	goldens     map[string]*goldenRecord
+	volumes     map[string]*volumeRecord
+	generations map[string]*generationRecord
+	views       map[string]map[string]string
 }
 
 // NewHost builds an empty host.
 func NewHost() *Host {
-	return &Host{instances: make(map[string]*record)}
+	return &Host{
+		instances: make(map[string]*record), goldens: make(map[string]*goldenRecord),
+		volumes: make(map[string]*volumeRecord), generations: make(map[string]*generationRecord),
+		views: make(map[string]map[string]string),
+	}
 }
 
 // record is one instance. It never holds the registration the spec carried.
@@ -110,6 +119,13 @@ type record struct {
 	duration        time.Duration
 	vcpu            int
 	memory          config.ByteSize
+	// workload is what it runs. A golden build and a workspace run until they are
+	// destroyed or suspended, and a job for its modelled duration.
+	workload provider.Workload
+	// workspace and volume are a workspace VMM's.
+	workspace, volume string
+	// image is what it booted, which its host's fingerprint is for.
+	image string
 }
 
 // Provider is the simulated backend for one deployment.
@@ -125,6 +141,9 @@ type Provider struct {
 	// read, which every real backend can suffer and an in-memory one otherwise
 	// never would.
 	inventoryFault error
+	// notReady, when set, is what WorkspaceReady answers: the harness's seam for a
+	// host that cannot start a workspace now.
+	notReady error
 }
 
 // Option configures a Provider.
@@ -201,6 +220,15 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	if spec.Egress != nil {
 		return nil, fmt.Errorf("simulated: %s has a network policy, which only a firecracker guest's "+
 			"tap can carry", spec.Name)
+	}
+
+	if spec.Workload == provider.WorkloadGoldenBuild {
+		return p.launchUntilStopped(ctx, spec, "", "")
+	}
+
+	if spec.Workload != provider.WorkloadJob || spec.Workspace != nil {
+		return nil, fmt.Errorf("simulated: %s asks to run a %s through Launch; a workspace is started "+
+			"through LaunchWorkspace", spec.Name, spec.Workload)
 	}
 
 	if spec.JITConfig == "" {
@@ -362,7 +390,7 @@ func (p *Provider) inventoryError(ctx context.Context) error {
 // run again, which is the fact Terminal exists to carry. It stays in the
 // inventory until Destroy removes it, as an exited container does.
 func (p *Provider) render(r *record) *provider.Instance {
-	running := p.now().Before(r.startedAt.Add(r.duration))
+	running := r.workload != provider.WorkloadJob || p.now().Before(r.startedAt.Add(r.duration))
 
 	return &provider.Instance{
 		ID:       r.id,

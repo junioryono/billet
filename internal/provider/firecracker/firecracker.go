@@ -120,6 +120,11 @@ type Provider struct {
 	cfg   config.FirecrackerConfig
 	disk  RootDisk
 
+	// poolStops is when each guest was last named for a full root pool, and
+	// listForStops lists the guests for it, nil meaning List; only a test sets it.
+	poolStops    poolStops
+	listForStops func(ctx context.Context) ([]*Instance, error)
+
 	// lifecycleGate stands in front of the host-wide flock inside this process: a
 	// launch or teardown takes one unit and List takes all of them. Its waiters are
 	// served in order, so a waiting List stops new launches, which flock alone does

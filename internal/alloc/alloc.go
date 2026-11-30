@@ -1987,6 +1987,8 @@ func disruptionFor(reason string, started bool) (Disruption, bool) {
 		return "", false
 	case HeldPastLimitReason:
 		return DisruptionHeldPastLimit, true
+	case RootPoolFullReason:
+		return DisruptionRootPoolFull, true
 	default:
 		return DisruptionReclaimed, true
 	}
@@ -2273,6 +2275,14 @@ type NodeRegistration struct {
 	WireMin     int
 	WireMax     int
 	WireVersion int
+	// RunsWorkspaces and BuildsGoldens are what the node said it can do with
+	// workspaces (nodeapi.VersionWorkspaces), and GoldenStore the store its goldens
+	// share through (provider.GoldenStore). A claim, as every field here is: it
+	// decides only where a workspace or a golden build may be placed, and a node
+	// that stops saying it loses no workspace it holds.
+	RunsWorkspaces bool
+	BuildsGoldens  bool
+	GoldenStore    string
 }
 
 // droppedArchitectures is what a non-empty report leaves out of the recorded list,
@@ -2801,6 +2811,15 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: register node %s: %w", name, err)
+		}
+
+		// IN THE REGISTRATION'S OWN TRANSACTION, so a re-registration that says less
+		// is held to it at once, and every one says it again.
+		if err := q.RecordNodeWorkspaceCapability(ctx, ledgerdb.RecordNodeWorkspaceCapabilityParams{
+			Name: name, RunsWorkspaces: boolInt(reg.RunsWorkspaces), BuildsGoldens: boolInt(reg.BuildsGoldens),
+			GoldenStore: strings.TrimSpace(reg.GoldenStore),
+		}); err != nil {
+			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
 		}
 
 		epoch = registered

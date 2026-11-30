@@ -1,0 +1,193 @@
+package host
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/thinpool"
+)
+
+var pooledConfig = &config.Config{Node: &config.NodeConfig{Firecracker: &config.FirecrackerConfig{
+	RootPool: &config.RootPoolConfig{Metadata: "/dev/disk/by-partlabel/billet-thin-metadata",
+		Data: "/dev/disk/by-partlabel/billet-thin-data", FillLimitPercent: 85},
+}}}
+
+// fakeRootPool answers the check's questions, and records which devices each read
+// was asked of.
+type fakeRootPool struct {
+	proveErr error
+	active   bool
+	has      bool
+	status   string
+	asked    []string
+}
+
+func (f *fakeRootPool) ops() rootPoolOps {
+	return rootPoolOps{
+		prove: func(context.Context, thinpool.Runner, *thinpool.Pool) (thinpool.Proved, error) {
+			f.asked = append(f.asked, "prove")
+			if f.proveErr != nil {
+				return thinpool.Proved{}, f.proveErr
+			}
+
+			return thinpool.Proved{Metadata: "/dev/nvme1n1p1", Data: "/dev/nvme1n1p2", DiskSeq: "9"}, nil
+		},
+		active: func(p *thinpool.Pool, _ context.Context) (bool, error) {
+			f.asked = append(f.asked, "active "+p.Metadata+" "+p.Data)
+
+			return f.active, nil
+		},
+		hasPool: func(p *thinpool.Pool, _ context.Context) (bool, error) {
+			f.asked = append(f.asked, "has "+p.Metadata)
+
+			return f.has, nil
+		},
+		observe: func(p *thinpool.Pool, _ context.Context) (thinpool.Status, error) {
+			f.asked = append(f.asked, "observe "+p.Metadata)
+
+			return thinpool.ParseStatus(f.status)
+		},
+	}
+}
+
+const healthyPool = "0 2097152 thin-pool 1 1024/4096 8192/16384 - rw discard_passdown error_if_no_space - 1024"
+
+func checkPool(t *testing.T, cfg *config.Config, root bool, f *fakeRootPool) (string, error) {
+	t.Helper()
+
+	var out bytes.Buffer
+	run := func(context.Context, string, ...string) ([]byte, error) {
+		t.Error("the check ran a command of its own")
+
+		return nil, nil
+	}
+
+	err := checkRootPool(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg, run, root, f.ops())
+
+	return out.String(), err
+}
+
+// AN ACTIVE POOL ON A PROVED DRIVE IS REPORTED BY ITS FILL AGAINST THE LIMIT, READ
+// FROM THE PROVED DEVICES, NOT THE CONFIGURED LINKS.
+func TestTheRootPoolCheckReportsAnActivePoolsFill(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRootPool{active: true, status: healthyPool}
+
+	out, err := checkPool(t, pooledConfig, true, f)
+	if err != nil || !strings.Contains(out, "data 50%, metadata 25% full against a launch limit of 85%") {
+		t.Fatalf("the check answered %v and printed %q", err, out)
+	}
+
+	if strings.Join(f.asked, "|") != "prove|active /dev/nvme1n1p1 /dev/nvme1n1p2|observe /dev/nvme1n1p1" {
+		t.Errorf("the check asked %v", f.asked)
+	}
+}
+
+// A POOL THAT CANNOT TAKE A GUEST FAILS THE CHECK, AND A FAILED ONE'S FILL IS NEVER
+// SHOWN AS FULL.
+func TestTheRootPoolCheckFailsAPoolThatCannotTakeAGuest(t *testing.T) {
+	t.Parallel()
+
+	for name, status := range map[string]string{
+		"failed":       "0 1 thin-pool Fail",
+		"out of space": "0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024",
+		"read-only":    "0 2097152 thin-pool 1 10/4096 10/16384 - ro discard_passdown error_if_no_space - 1024",
+	} {
+		out, err := checkPool(t, pooledConfig, true, &fakeRootPool{active: true, status: status})
+		if err == nil {
+			t.Errorf("a pool %s passed the check", name)
+		}
+
+		if name == "failed" && (strings.Contains(out, "100%") || !strings.Contains(out, "its fill unknown")) {
+			t.Errorf("a failed pool printed %q", out)
+		}
+	}
+}
+
+// A POOL NOT ACTIVE IS EITHER MADE, WHICH THE START ACTIVATES, OR NOT MADE, WHICH
+// FAILS THE CHECK AND NAMES THE COMMAND THAT MAKES ONE.
+func TestTheRootPoolCheckTellsAMadePoolFromNone(t *testing.T) {
+	t.Parallel()
+
+	if out, err := checkPool(t, pooledConfig, true, &fakeRootPool{has: true}); err != nil ||
+		!strings.Contains(out, "the node activates it at its start") {
+		t.Errorf("a made pool answered %v and printed %q", err, out)
+	}
+
+	if _, err := checkPool(t, pooledConfig, true, &fakeRootPool{}); err == nil ||
+		!strings.Contains(err.Error(), "billet node thin-pool init") {
+		t.Errorf("a drive with no pool answered %v", err)
+	}
+}
+
+// A DRIVE THE PROOF REFUSES FAILS THE CHECK WITH THE PROOF'S OWN REASON, AND NOTHING
+// IS READ AFTER IT; WITHOUT ROOT NOTHING IS ASKED AND THE CHECK SAYS IT COULD NOT
+// TELL; A NODE WITHOUT A ROOT POOL PRINTS NOTHING.
+func TestTheRootPoolCheckRefusesWhatTheStartRefuses(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeRootPool{proveErr: errors.New("thinpool: nvme1n1p3 holds xfs")}
+	if _, err := checkPool(t, pooledConfig, true, f); err == nil || !strings.Contains(err.Error(), "nvme1n1p3 holds xfs") ||
+		len(f.asked) != 1 {
+		t.Errorf("a refused drive answered %v after asking %v", err, f.asked)
+	}
+
+	f = &fakeRootPool{}
+	if out, err := checkPool(t, pooledConfig, false, f); err != nil || !strings.Contains(out, "cannot be told without root") ||
+		len(f.asked) != 0 {
+		t.Errorf("a check without root answered %v, printed %q, asked %v", err, out, f.asked)
+	}
+
+	f = &fakeRootPool{}
+	if out, err := checkPool(t, &config.Config{Node: &config.NodeConfig{Firecracker: &config.FirecrackerConfig{}}}, true,
+		f); err != nil || out != "" || len(f.asked) != 0 {
+		t.Errorf("a node without a root pool answered %v, printed %q, asked %v", err, out, f.asked)
+	}
+}
+
+// THE FIRECRACKER CHECK RUNS THE ROOT POOL'S, ON THE HOST, as its last statement:
+// asserted on the source, since the host check needs a Firecracker installation.
+func TestTheFirecrackerCheckRunsTheRootPoolCheck(t *testing.T) {
+	t.Parallel()
+
+	file, err := parser.ParseFile(token.NewFileSet(), "preflight.go", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "checkFirecrackerHost" {
+			continue
+		}
+
+		last, ok := fn.Body.List[len(fn.Body.List)-1].(*ast.ReturnStmt)
+		if !ok || len(last.Results) != 1 {
+			t.Fatal("checkFirecrackerHost does not end in a return of one value")
+		}
+
+		call, ok := last.Results[0].(*ast.CallExpr)
+		if !ok {
+			t.Fatal("checkFirecrackerHost's last return is no call")
+		}
+
+		name, isIdent := call.Fun.(*ast.Ident)
+		ops, opsIdent := call.Args[len(call.Args)-1].(*ast.Ident)
+		if !isIdent || !opsIdent || name.Name != "checkRootPool" || ops.Name != "hostRootPoolOps" {
+			t.Errorf("checkFirecrackerHost's last return is not checkRootPool(..., hostRootPoolOps)")
+		}
+
+		return
+	}
+
+	t.Fatal("preflight.go declares no checkFirecrackerHost")
+}

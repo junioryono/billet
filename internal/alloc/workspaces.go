@@ -1,0 +1,1698 @@
+package alloc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// A workspace is a resource of its own (ADR-017): it is never charged to a tier's
+// escrow or advertised to GitHub, and a timer never stops one. Its compute is a
+// lease kind of its own, workspace_computes, charged to its host from placement
+// until a proof the compute is gone, and every capacity sum reads it beside the job
+// leases, so a workspace and a tier are placed against the same room.
+
+var (
+	// ErrWorkspaceNotFound means no workspace has that id.
+	ErrWorkspaceNotFound = errors.New("alloc: workspace not found")
+	// ErrComputeNotFound means no workspace compute has that id.
+	ErrComputeNotFound = errors.New("alloc: workspace compute not found")
+	// ErrGoldenNotFound means no golden has that id.
+	ErrGoldenNotFound = errors.New("alloc: golden not found")
+	// ErrGenerationNotFound means no generation has that id.
+	ErrGenerationNotFound = errors.New("alloc: generation not found")
+	// ErrWorkspaceRefused means a request the workspace's state does not allow, or
+	// one that names what it may not.
+	ErrWorkspaceRefused = errors.New("alloc: the workspace refuses that request")
+	// ErrEvidenceRefused means a golden's or a generation's evidence did not come from
+	// what may report it, or does not describe what it claims to.
+	ErrEvidenceRefused = errors.New("alloc: evidence refused")
+	// ErrNoProof means a compute was asked to be released without a proof it is gone.
+	ErrNoProof = errors.New("alloc: a workspace compute is released only on proof it is gone")
+)
+
+// workspaceTransitions is the workspace state machine, written down. A transition
+// not listed is refused, and terminal states have no successors.
+var workspaceTransitions = map[workspace.State][]workspace.State{
+	workspace.StateCreating: {workspace.StateRunning, workspace.StateDestroying,
+		workspace.StateFailed, workspace.StateNeedsRecovery},
+	workspace.StateRunning: {workspace.StateSuspending, workspace.StateDestroying,
+		workspace.StateNeedsRecovery},
+	workspace.StateSuspending: {workspace.StateSuspended, workspace.StateRunning,
+		workspace.StateDestroying, workspace.StateNeedsRecovery},
+	workspace.StateSuspended: {workspace.StateResuming, workspace.StateDestroying},
+	workspace.StateResuming: {workspace.StateRunning, workspace.StateDestroying,
+		workspace.StateNeedsRecovery},
+	workspace.StateDestroying:    {workspace.StateDestroyed},
+	workspace.StateNeedsRecovery: {workspace.StateDestroying},
+	workspace.StateDestroyed:     nil,
+	workspace.StateFailed:        nil,
+}
+
+// computeTransitions is the compute lease's state machine. Gone and refused end its
+// charge and have no successors.
+var computeTransitions = map[workspace.Phase][]workspace.Phase{
+	workspace.PhasePlaced: {workspace.PhaseLaunching, workspace.PhaseRefused, workspace.PhaseGone},
+	// Launching goes back to placed only on a node's answer that it never asked its
+	// provider for anything (MarkComputeUnattempted).
+	workspace.PhaseLaunching: {workspace.PhasePlaced, workspace.PhaseRunning, workspace.PhaseStopping,
+		workspace.PhaseRefused, workspace.PhaseGone},
+	workspace.PhaseRunning:  {workspace.PhaseStopping, workspace.PhaseGone},
+	workspace.PhaseStopping: {workspace.PhaseGone},
+	workspace.PhaseGone:     nil,
+	workspace.PhaseRefused:  nil,
+}
+
+func workspaceMayMove(from, to workspace.State) bool {
+	return slices.Contains(workspaceTransitions[from], to)
+}
+
+func computeMayMove(from, to workspace.Phase) bool {
+	return slices.Contains(computeTransitions[from], to)
+}
+
+// CreateRequest is a request for a workspace from a golden.
+type CreateRequest struct {
+	Owner        string
+	Organisation string
+	Repository   string
+	Name         string
+	GoldenID     string
+	CreatedBy    string
+	// MaxPerOwner bounds an owner's open workspaces; zero is no bound.
+	MaxPerOwner int
+	// ForkedFrom and View name the workspace and the view of its checkout a fork
+	// copies, and Branch the branch it gets; empty for a create.
+	ForkedFrom string
+	View       string
+	Branch     string
+}
+
+// CreateWorkspace places and charges a workspace's first compute and records the
+// workspace, in one transaction: a workspace exists from the moment its compute is
+// charged, before anything starts, so it can never be running on room nobody holds.
+//
+// It is restored from a published golden, on a host that runs workspaces, whose
+// golden store is the golden's and whose fingerprint for the golden's image is the
+// golden's exactly (#508). A host whose fingerprint was never asked, or was asked
+// under an earlier registration, is not a candidate: could-not-tell is not a match.
+func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (workspace.Workspace, workspace.Compute, error) {
+	if err := workspace.CheckName(req.Name); err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
+	}
+
+	if err := workspace.CheckOwner(req.Owner, req.Organisation, req.Repository); err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
+	}
+
+	if err := workspace.CheckID(req.GoldenID); err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: the golden: %w", ErrWorkspaceRefused, err)
+	}
+
+	var ws workspace.Workspace
+
+	var compute workspace.Compute
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		ws, compute, err = a.createWorkspaceTx(ctx, tx, req)
+
+		return err
+	})
+	if err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, err
+	}
+
+	return ws, compute, nil
+}
+
+// createWorkspaceTx is CreateWorkspace inside the caller's transaction, after its
+// arguments were checked: the golden read, the placement and both inserts are one
+// act with whatever else the caller writes.
+func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req CreateRequest) (
+	workspace.Workspace, workspace.Compute, error,
+) {
+	var (
+		ws      workspace.Workspace
+		compute workspace.Compute
+	)
+
+	err := func() error {
+		if err := refuseIfSealed(ctx, tx); err != nil {
+			return err
+		}
+
+		q := state.WriteQueries(tx)
+
+		golden, err := readGoldenTx(ctx, q, req.GoldenID)
+		if err != nil {
+			return err
+		}
+
+		if golden.State != workspace.GoldenPublished {
+			return fmt.Errorf("%w: golden %s is %s, and a workspace starts only from a published one",
+				ErrWorkspaceRefused, golden.ID, golden.State)
+		}
+
+		// THE GOLDEN'S SCOPE IS ITS REPOSITORY, and a workspace of another repository
+		// would start from data it was never admitted for (ADR-017).
+		if !strings.EqualFold(golden.Scope, req.Repository) {
+			return fmt.Errorf("%w: golden %s was built for %s, not %s",
+				ErrWorkspaceRefused, golden.ID, golden.Scope, req.Repository)
+		}
+
+		if req.MaxPerOwner > 0 {
+			open, err := q.CountOpenWorkspacesOfOwner(ctx, ledgerdb.CountOpenWorkspacesOfOwnerParams{
+				Organisation: req.Organisation, Owner: req.Owner,
+			})
+			if err != nil {
+				return fmt.Errorf("alloc: count %s's workspaces: %w", req.Owner, err)
+			}
+
+			if int(open) >= req.MaxPerOwner {
+				return fmt.Errorf("%w: %s already has %d open workspaces in %s, the most server.workspaces "+
+					"allows one owner", ErrWorkspaceRefused, req.Owner, open, req.Organisation)
+			}
+		}
+
+		matching, err := goldenFingerprintHosts(ctx, q, golden)
+		if err != nil {
+			return err
+		}
+
+		// A GOLDEN NOT SHARED THROUGH ITS STORE IS RESTORED ONLY WHERE A COPY IS: a host
+		// of the same store that cannot fetch it would hold the workspace's charge in
+		// creating for good.
+		copies, err := q.ListGoldenCopies(ctx, golden.ID)
+		if err != nil {
+			return fmt.Errorf("alloc: list golden %s's copies: %w", golden.ID, err)
+		}
+
+		present := map[string]bool{}
+		for _, cp := range copies {
+			present[cp.Node] = workspace.CopyState(cp.State) == workspace.CopyPresent
+		}
+
+		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
+			func(n nodeRow, c workspaceCaps) bool {
+				return c.runs && n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
+					(golden.Shared || present[n.name])
+			})
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			return fmt.Errorf("%w for a workspace of golden %s: no host that runs workspaces on its "+
+				"store, with its fingerprint, has %d vCPU and %s free", ErrNoCapacity, golden.ID,
+				golden.VCPU, golden.Memory)
+		}
+
+		wsID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		computeID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		now := ts(a.now())
+
+		ws = workspace.Workspace{
+			ID: wsID, Owner: req.Owner, Organisation: req.Organisation, Repository: req.Repository,
+			Name: req.Name, GoldenID: golden.ID, Volume: workspace.VolumeName(wsID),
+			VolumeHolder: computeID, State: workspace.StateCreating, CurrentCompute: computeID,
+			ForkedFrom: req.ForkedFrom, ForkView: req.View, Branch: req.Branch,
+			CreatedBy: req.CreatedBy, CreatedAt: now, UpdatedAt: now,
+		}
+
+		if err := q.InsertWorkspace(ctx, ledgerdb.InsertWorkspaceParams{
+			ID: ws.ID, Owner: ws.Owner, Organisation: ws.Organisation, Repository: ws.Repository,
+			Name: ws.Name, GoldenID: ws.GoldenID, Volume: ws.Volume, VolumeHolder: ws.VolumeHolder,
+			State: string(ws.State), CurrentCompute: ws.CurrentCompute, ForkedFrom: ws.ForkedFrom,
+			ForkView: ws.ForkView, Branch: ws.Branch, CreatedBy: ws.CreatedBy, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return fmt.Errorf("alloc: record workspace %s: %w", ws.Name, err)
+		}
+
+		compute = workspace.Compute{
+			ID: computeID, Kind: workspace.KindWorkspace, WorkspaceID: wsID, GoldenID: golden.ID,
+			Node: node, Site: site, Provider: golden.Provider, StoreID: golden.StoreID,
+			VCPU: cost.vcpu, Memory: cost.memory, Phase: workspace.PhasePlaced, CreatedAt: now,
+		}
+
+		return insertComputeTx(ctx, q, compute)
+	}()
+
+	return ws, compute, err
+}
+
+// goldenFingerprintHosts is the hosts whose fingerprint for the golden's image, asked
+// under their current registration, is the golden's.
+func goldenFingerprintHosts(ctx context.Context, q state.ReadOps, golden workspace.Golden) (map[string]bool, error) {
+	rows, err := q.ListNodeFingerprintsFor(ctx, golden.Image)
+	if err != nil {
+		return nil, fmt.Errorf("alloc: read the hosts' fingerprints for %s: %w", golden.Image, err)
+	}
+
+	out := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if golden.Evidence.Fingerprint != "" && row.Fingerprint == golden.Evidence.Fingerprint {
+			out[row.Node] = true
+		}
+	}
+
+	return out, nil
+}
+
+// ForkWorkspace records a fork of a running workspace: a new workspace of the same
+// owner from the source's golden, and the view of the source's checkout it copies
+// (ADR-017, "fork is a new workspace for the same owner"), in one transaction with
+// the read of the source, so a fork never exists without its view, nor a view of a
+// source that stopped running before it was recorded. The view is taken on the
+// source's host; the fork's compute is placed like any create.
+func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, by string, maxPerOwner int) (
+	workspace.Workspace, workspace.Compute, workspace.View, error,
+) {
+	if err := workspace.CheckName(name); err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
+	}
+
+	if branch == "" {
+		branch = "billet/" + name
+	}
+
+	var (
+		ws      workspace.Workspace
+		compute workspace.Compute
+		view    workspace.View
+	)
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		source, err := readWorkspaceTx(ctx, q, sourceID)
+		if err != nil {
+			return err
+		}
+
+		if source.State != workspace.StateRunning || source.CurrentCompute == "" {
+			return fmt.Errorf("%w: workspace %s is %s, and only a running workspace has a checkout to fork",
+				ErrWorkspaceRefused, source.ID, source.State)
+		}
+
+		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)
+		if err != nil {
+			return err
+		}
+
+		viewID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		ws, compute, err = a.createWorkspaceTx(ctx, tx, CreateRequest{
+			Owner: source.Owner, Organisation: source.Organisation, Repository: source.Repository,
+			Name: name, GoldenID: source.GoldenID, CreatedBy: by, MaxPerOwner: maxPerOwner,
+			ForkedFrom: source.ID, View: viewID, Branch: branch,
+		})
+		if err != nil {
+			return err
+		}
+
+		view = workspace.View{
+			ID: viewID, WorkspaceID: source.ID, ComputeID: srcCompute.ID, Node: srcCompute.Node,
+			StoreID: srcCompute.StoreID, ForWorkspace: ws.ID, State: workspace.ViewTaking,
+			CreatedAt: ts(a.now()),
+		}
+
+		if err := q.InsertWorkspaceView(ctx, ledgerdb.InsertWorkspaceViewParams{
+			ID: view.ID, WorkspaceID: view.WorkspaceID, ComputeID: view.ComputeID, Node: view.Node,
+			StoreID: view.StoreID, ForWorkspace: view.ForWorkspace, CreatedAt: view.CreatedAt,
+		}); err != nil {
+			return fmt.Errorf("alloc: record fork view: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, err
+	}
+
+	return ws, compute, view, nil
+}
+
+// RequestWorkspace records an explicit request that names a workspace, made by its
+// owner or an operator. It is the only thing that may lead to a suspend, a resume or
+// a deletion (ADR-017): idle time never does.
+func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspace.Request, by string) error {
+	if req == workspace.RequestNone || !req.Valid() {
+		return fmt.Errorf("%w: %q is not a request", ErrWorkspaceRefused, req)
+	}
+
+	if strings.TrimSpace(by) == "" {
+		return fmt.Errorf("%w: a request names who made it", ErrWorkspaceRefused)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		ws, err := readWorkspaceTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		allowed := false
+
+		switch req {
+		case workspace.RequestSuspend:
+			allowed = ws.State == workspace.StateRunning
+		case workspace.RequestResume:
+			allowed = ws.State == workspace.StateSuspended
+		case workspace.RequestDestroy:
+			allowed = !ws.State.Terminal()
+		}
+
+		if !allowed {
+			return fmt.Errorf("%w: workspace %s is %s, which does not take a %s request",
+				ErrWorkspaceRefused, ws.ID, ws.State, req)
+		}
+
+		// A DESTROY OUTRANKS ANY OTHER REQUEST: deleting is always allowed, and an
+		// outstanding suspend or resume would otherwise hold it out.
+		if req == workspace.RequestDestroy && ws.Request != workspace.RequestNone &&
+			ws.Request != workspace.RequestDestroy {
+			if _, err := q.SetWorkspaceState(ctx, setStateParams(ws, ws.State, a.now())); err != nil {
+				return fmt.Errorf("alloc: clear the earlier request of %s: %w", ws.ID, err)
+			}
+		}
+
+		rows, err := q.RequestWorkspace(ctx, ledgerdb.RequestWorkspaceParams{
+			ID: ws.ID, Request: string(req), RequestedBy: by, RequestedAt: ts(a.now()),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: record the %s request for %s: %w", req, ws.ID, err)
+		}
+
+		if rows == 0 {
+			return fmt.Errorf("%w: workspace %s already has a %s request outstanding",
+				ErrWorkspaceRefused, ws.ID, ws.Request)
+		}
+
+		// A REQUEST IS SOMEONE USING IT.
+		return recordActivityTx(ctx, q, ws.ID, ts(a.now()))
+	})
+}
+
+// setStateParams is the write that keeps everything of a workspace but its state
+// and clears its request.
+func setStateParams(ws workspace.Workspace, to workspace.State, now time.Time) ledgerdb.SetWorkspaceStateParams {
+	return ledgerdb.SetWorkspaceStateParams{
+		ID: ws.ID, Epoch: ws.Epoch, State: string(to), CurrentCompute: ws.CurrentCompute,
+		VolumeHolder: ws.VolumeHolder, Request: "", Recovery: ws.Recovery, ForkView: ws.ForkView,
+		UpdatedAt: ts(now.UTC()), DestroyedAt: ws.DestroyedAt,
+	}
+}
+
+// WorkspaceChange is one fenced move of a workspace, and what moves with it.
+type WorkspaceChange struct {
+	ID    string
+	Epoch int64
+	To    workspace.State
+	// Answers is the request this move carries out, cleared when it is the one
+	// outstanding. Any other request is kept: a destroy recorded while a start or a
+	// suspend was in flight outlives that operation's end.
+	Answers        workspace.Request
+	CurrentCompute *string
+	VolumeHolder   *string
+	Recovery       *string
+}
+
+// MoveWorkspace moves a workspace, fenced on the epoch it was read at, along the
+// written state machine.
+func (a *Allocator) MoveWorkspace(ctx context.Context, ch WorkspaceChange) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		return a.moveWorkspaceTx(ctx, state.WriteQueries(tx), ch)
+	})
+}
+
+func (a *Allocator) moveWorkspaceTx(ctx context.Context, q state.WriteOps, ch WorkspaceChange) error {
+	ws, err := readWorkspaceTx(ctx, q, ch.ID)
+	if err != nil {
+		return err
+	}
+
+	if ws.Epoch != ch.Epoch {
+		return fmt.Errorf("%w: workspace %s is at epoch %d, not %d", ErrFenced, ws.ID, ws.Epoch, ch.Epoch)
+	}
+
+	if ws.State != ch.To && !workspaceMayMove(ws.State, ch.To) {
+		return fmt.Errorf("%w: workspace %s: %s -> %s", ErrBadTransition, ws.ID, ws.State, ch.To)
+	}
+
+	p := setStateParams(ws, ch.To, a.now())
+	if ch.Answers == workspace.RequestNone || ws.Request != ch.Answers {
+		p.Request = string(ws.Request)
+	}
+
+	if ch.CurrentCompute != nil {
+		p.CurrentCompute = *ch.CurrentCompute
+	}
+
+	if ch.VolumeHolder != nil {
+		p.VolumeHolder = *ch.VolumeHolder
+	}
+
+	if ch.Recovery != nil {
+		p.Recovery = *ch.Recovery
+	}
+
+	if ch.To == workspace.StateDestroyed {
+		p.DestroyedAt = ts(a.now())
+	}
+
+	rows, err := q.SetWorkspaceState(ctx, p)
+	if err != nil {
+		return fmt.Errorf("alloc: move workspace %s to %s: %w", ws.ID, ch.To, err)
+	}
+
+	if rows == 0 {
+		return fmt.Errorf("%w: workspace %s moved while it was being changed", ErrFenced, ws.ID)
+	}
+
+	return nil
+}
+
+// insertComputeTx records a compute lease, charged from this write.
+func insertComputeTx(ctx context.Context, q state.WriteOps, c workspace.Compute) error {
+	if err := q.InsertWorkspaceCompute(ctx, ledgerdb.InsertWorkspaceComputeParams{
+		ID: c.ID, Kind: string(c.Kind), WorkspaceID: c.WorkspaceID, GoldenID: c.GoldenID,
+		GenerationID: c.GenerationID, Node: c.Node, Site: c.Site, Provider: string(c.Provider),
+		StoreID: c.StoreID, Vcpu: int64(c.VCPU), Memory: int64(c.Memory), Phase: string(c.Phase),
+		CreatedAt: c.CreatedAt,
+	}); err != nil {
+		return fmt.Errorf("alloc: record workspace compute %s: %w", c.ID, err)
+	}
+
+	return nil
+}
+
+// MarkComputeLaunching records that the compute's host is being asked to start it,
+// by the node process that will take the command. Asking again under the same
+// process is the same act.
+func (a *Allocator) MarkComputeLaunching(ctx context.Context, id string, epoch int64, incarnation string) (int64, error) {
+	var next int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		c, err := readComputeTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if c.Epoch != epoch {
+			return fmt.Errorf("%w: compute %s is at epoch %d, not %d", ErrFenced, id, c.Epoch, epoch)
+		}
+
+		if c.Phase == workspace.PhaseLaunching && c.HolderIncarnation == incarnation {
+			next = c.Epoch
+
+			return nil
+		}
+
+		// A GOLDEN BUILD STAYS WITH THE PROCESS IT WAS HANDED TO: its evidence is
+		// accepted only from that process, and another that found its VMM running would
+		// vouch for compute it never started.
+		if c.Phase == workspace.PhaseLaunching && c.Kind == workspace.KindGoldenBuild && c.HolderIncarnation != "" {
+			return fmt.Errorf("%w: golden build %s was handed to process %s, not %s", ErrEvidenceRefused, id,
+				c.HolderIncarnation, incarnation)
+		}
+
+		// A WORKSPACE'S START ASKED AGAIN OF ANOTHER PROCESS, after the one that took it
+		// was replaced: the new process is the one whose answer about it is recorded
+		// from now on.
+		if c.Phase != workspace.PhaseLaunching && !computeMayMove(c.Phase, workspace.PhaseLaunching) {
+			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseLaunching)
+		}
+
+		c.Phase, c.HolderIncarnation, c.LaunchedAt = workspace.PhaseLaunching, incarnation, ts(a.now())
+
+		next, err = setComputeTx(ctx, q, c)
+
+		return err
+	})
+
+	return next, err
+}
+
+// MarkComputeUnattempted records a start the node declined before asking its provider
+// for anything, which proves nothing began: the compute goes back to placed, still
+// charged, to be started again. A resume's generation stays claimed for it.
+func (a *Allocator) MarkComputeUnattempted(ctx context.Context, id string, epoch int64) error {
+	_, err := a.moveCompute(ctx, id, epoch, workspace.PhasePlaced, func(c *workspace.Compute) {
+		c.HolderIncarnation, c.LaunchedAt = "", ""
+	})
+
+	return err
+}
+
+// MarkComputeRunning records that the compute's host said it runs.
+func (a *Allocator) MarkComputeRunning(ctx context.Context, id string, epoch int64) (int64, error) {
+	return a.moveCompute(ctx, id, epoch, workspace.PhaseRunning, func(*workspace.Compute) {})
+}
+
+// MarkComputeStopping records that the compute's host was asked to stop it.
+func (a *Allocator) MarkComputeStopping(ctx context.Context, id string, epoch int64) (int64, error) {
+	return a.moveCompute(ctx, id, epoch, workspace.PhaseStopping, func(c *workspace.Compute) {
+		if c.StoppingAt == "" {
+			c.StoppingAt = ts(a.now())
+		}
+	})
+}
+
+// MarkComputeRefused records a launch whose result proved nothing started, which
+// ends its charge. A launch whose result was lost or ambiguous is never refused: it
+// may be running, and it stays charged until something proves it gone.
+//
+// goldenAbsent records, in the same transaction, that the compute's host no longer
+// holds the golden it was to restore: the reason its start proved nothing.
+func (a *Allocator) MarkComputeRefused(ctx context.Context, id string, epoch int64, detail string,
+	goldenAbsent bool,
+) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		c, err := readComputeTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if goldenAbsent && c.GoldenID != "" && c.Kind == workspace.KindWorkspace {
+			if err := q.UpsertGoldenCopy(ctx, ledgerdb.UpsertGoldenCopyParams{
+				GoldenID: c.GoldenID, Node: c.Node, State: string(workspace.CopyRemoved), UpdatedAt: ts(a.now()),
+			}); err != nil {
+				return fmt.Errorf("alloc: record golden %s gone from %s: %w", c.GoldenID, c.Node, err)
+			}
+		}
+
+		if c.Epoch != epoch {
+			return fmt.Errorf("%w: compute %s is at epoch %d, not %d", ErrFenced, id, c.Epoch, epoch)
+		}
+
+		if !computeMayMove(c.Phase, workspace.PhaseRefused) {
+			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseRefused)
+		}
+
+		c.Phase, c.Detail, c.GoneAt = workspace.PhaseRefused, boundDetail(detail), ts(a.now())
+
+		if _, err := setComputeTx(ctx, q, c); err != nil {
+			return err
+		}
+
+		return a.afterComputeEndedTx(ctx, q, c)
+	})
+}
+
+// MarkComputeGone records a proof that a compute is gone, which ends its charge. It
+// is the only way capacity a workspace held comes back, and it refuses a missing
+// proof (ErrNoProof): a timer, a silent host and a requested teardown are none.
+//
+// An operator's assertion is accepted only for a compute on a host an operator has
+// already taken out of the fleet, the one case a proof can never arrive for.
+func (a *Allocator) MarkComputeGone(ctx context.Context, id string, epoch int64, proof workspace.GoneProof, operator string) error {
+	if !proof.Valid() {
+		return fmt.Errorf("%w: %q is not a proof", ErrNoProof, proof)
+	}
+
+	if proof == workspace.ProofOperatorForced && strings.TrimSpace(operator) == "" {
+		return fmt.Errorf("%w: an operator's assertion names the operator", ErrNoProof)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		c, err := readComputeTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if c.Phase == workspace.PhaseGone {
+			return nil
+		}
+
+		if c.Epoch != epoch {
+			return fmt.Errorf("%w: compute %s is at epoch %d, not %d", ErrFenced, id, c.Epoch, epoch)
+		}
+
+		if !computeMayMove(c.Phase, workspace.PhaseGone) {
+			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseGone)
+		}
+
+		// AN OPERATOR'S ASSERTION COUNTS ONLY FOR A HOST AN OPERATOR DECOMMISSIONED, the
+		// one case a proof can never arrive for. Not for one that is merely not live: a
+		// control-plane start marks every host not live until it registers again, which
+		// is could-not-tell. A decommission does not wait on workspace computes, so it is
+		// the way out for a machine that never comes back.
+		if proof == workspace.ProofOperatorForced {
+			if err := operatorMayAssertTx(ctx, q, c.Node); err != nil {
+				return err
+			}
+		}
+
+		c.Phase, c.GoneAt, c.GoneProof, c.Operator = workspace.PhaseGone, ts(a.now()), proof, operator
+
+		if _, err := setComputeTx(ctx, q, c); err != nil {
+			return err
+		}
+
+		return a.afterComputeEndedTx(ctx, q, c)
+	})
+}
+
+// operatorMayAssertTx refuses an operator's assertion that a compute is gone unless
+// its host was decommissioned. A host the ledger cannot read is could-not-tell.
+func operatorMayAssertTx(ctx context.Context, q state.ReadOps, node string) error {
+	at, err := q.ReadNodeDecommissionedAt(ctx, node)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: host %s is not one this deployment registered, so nothing says it is gone",
+			ErrNoProof, node)
+	case err != nil:
+		return fmt.Errorf("alloc: read whether %s was decommissioned: %w", node, err)
+	case at == "":
+		return fmt.Errorf("%w: host %s is still in the fleet; an operator may assert a compute gone only on a "+
+			"host it has decommissioned (`billet decommission`, which a workspace compute does not hold back)",
+			ErrNoProof, node)
+	}
+
+	return nil
+}
+
+// afterComputeEndedTx carries what a compute's end decides, in the transaction that
+// recorded the proof: a generation whose source is now proved gone becomes eligible,
+// a suspension completes, a deletion finishes, and a golden whose builder never
+// reported evidence fails.
+func (a *Allocator) afterComputeEndedTx(ctx context.Context, q state.WriteOps, c workspace.Compute) error {
+	if c.Kind == workspace.KindGoldenBuild {
+		golden, err := readGoldenTx(ctx, q, c.GoldenID)
+		if errors.Is(err, ErrGoldenNotFound) {
+			return nil
+		}
+
+		if err != nil {
+			return err
+		}
+
+		if golden.State == workspace.GoldenBuilding {
+			_, err := q.SetGoldenState(ctx, ledgerdb.SetGoldenStateParams{
+				ID: golden.ID, FromState: string(workspace.GoldenBuilding), ToState: string(workspace.GoldenFailed),
+				Detail: "its builder ended before it reported what it captured",
+			})
+			if err != nil {
+				return fmt.Errorf("alloc: fail golden %s: %w", golden.ID, err)
+			}
+		}
+
+		return nil
+	}
+
+	gens, err := q.ListWorkspaceGenerations(ctx, c.WorkspaceID)
+	if err != nil {
+		return fmt.Errorf("alloc: read the generations of %s: %w", c.WorkspaceID, err)
+	}
+
+	eligible := ""
+
+	for idx := range gens {
+		g := &gens[idx]
+		if g.SourceCompute != c.ID {
+			continue
+		}
+
+		switch workspace.GenerationState(g.State) {
+		case workspace.GenerationComplete:
+			// A GENERATION RUNS ONLY ONCE ITS SOURCE CANNOT (ADR-017), and this is the
+			// proof it cannot.
+			if _, err := q.SetWorkspaceGenerationState(ctx, ledgerdb.SetWorkspaceGenerationStateParams{
+				ID: g.ID, FromState: string(workspace.GenerationComplete), ToState: string(workspace.GenerationEligible),
+			}); err != nil {
+				return fmt.Errorf("alloc: make generation %s eligible: %w", g.ID, err)
+			}
+
+			eligible = g.ID
+		case workspace.GenerationWriting:
+			// The source ended before the suspend recorded the generation complete, so
+			// nothing proves the generation whole.
+			if _, err := q.SetWorkspaceGenerationState(ctx, ledgerdb.SetWorkspaceGenerationStateParams{
+				ID: g.ID, FromState: string(workspace.GenerationWriting), ToState: string(workspace.GenerationInvalid),
+				Detail: "its source ended before it was recorded complete",
+			}); err != nil {
+				return fmt.Errorf("alloc: invalidate generation %s: %w", g.ID, err)
+			}
+		}
+	}
+
+	ws, err := readWorkspaceTx(ctx, q, c.WorkspaceID)
+	if errors.Is(err, ErrWorkspaceNotFound) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	none := ""
+
+	switch {
+	// A DELETION IS FINISHED BY FinishDestroy, once the workspace's storage is
+	// discarded too: the last compute's proof is not the end of what it holds.
+	case ws.State == workspace.StateDestroying:
+		return nil
+
+	case ws.CurrentCompute != c.ID:
+		return nil
+
+	case ws.State == workspace.StateSuspending && eligible != "":
+		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
+			To: workspace.StateSuspended, CurrentCompute: &none, VolumeHolder: &eligible,
+			Answers: workspace.RequestSuspend})
+
+	case ws.State == workspace.StateCreating && c.Phase == workspace.PhaseRefused:
+		// A RESTORE THAT PROVABLY NEVER STARTED leaves a workspace that never ran, and
+		// may have left its volume: it is destroyed, its storage discarded on its host
+		// before it is terminal, and an outstanding destroy is answered by that.
+		reason := "its restore never started: " + boundDetail(c.Detail)
+
+		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
+			To: workspace.StateDestroying, CurrentCompute: &none, Recovery: &reason})
+
+	case ws.State == workspace.StateRunning, ws.State == workspace.StateResuming,
+		ws.State == workspace.StateCreating, ws.State == workspace.StateSuspending:
+		// A RUNNING WORKSPACE WHOSE VMM ENDED WITHOUT A SUSPENSION IS NOT SUSPENDED,
+		// and a resume whose VMM ended after it may have run cannot run its
+		// generation again: either needs a person's decision.
+		reason := fmt.Sprintf("its compute %s ended while it was %s", c.ID, ws.State)
+
+		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
+			To: workspace.StateNeedsRecovery, CurrentCompute: &none, Recovery: &reason})
+	}
+
+	return nil
+}
+
+// moveCompute moves a compute lease along its state machine, fenced on its epoch.
+func (a *Allocator) moveCompute(ctx context.Context, id string, epoch int64, to workspace.Phase,
+	edit func(*workspace.Compute),
+) (int64, error) {
+	var next int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		c, err := readComputeTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if c.Epoch != epoch {
+			return fmt.Errorf("%w: compute %s is at epoch %d, not %d", ErrFenced, id, c.Epoch, epoch)
+		}
+
+		if c.Phase == to {
+			next = c.Epoch
+
+			return nil
+		}
+
+		if !computeMayMove(c.Phase, to) {
+			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, to)
+		}
+
+		c.Phase = to
+		edit(&c)
+
+		next, err = setComputeTx(ctx, q, c)
+
+		return err
+	})
+
+	return next, err
+}
+
+// setComputeTx writes a compute lease's phase and facts, fenced on the epoch it
+// carries, and answers its next epoch.
+func setComputeTx(ctx context.Context, q state.WriteOps, c workspace.Compute) (int64, error) {
+	rows, err := q.SetWorkspaceComputePhase(ctx, ledgerdb.SetWorkspaceComputePhaseParams{
+		ID: c.ID, Epoch: c.Epoch, Phase: string(c.Phase), HolderIncarnation: c.HolderIncarnation,
+		LaunchedAt: c.LaunchedAt, StoppingAt: c.StoppingAt, GoneAt: c.GoneAt,
+		GoneProof: string(c.GoneProof), Operator: c.Operator, Detail: c.Detail,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("alloc: move compute %s to %s: %w", c.ID, c.Phase, err)
+	}
+
+	if rows == 0 {
+		return 0, fmt.Errorf("%w: compute %s moved while it was being changed", ErrFenced, c.ID)
+	}
+
+	return c.Epoch + 1, nil
+}
+
+// BeginSuspend answers a suspend request: the workspace moves to suspending and a
+// generation of its running compute is opened for writing. At most one generation
+// is written at a time (the ledger's unique index).
+func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (workspace.Generation, error) {
+	var gen workspace.Generation
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		ws, err := readWorkspaceTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if ws.Request != workspace.RequestSuspend || ws.State != workspace.StateRunning {
+			return fmt.Errorf("%w: workspace %s is %s with request %q; a suspend needs a running "+
+				"workspace and a suspend request", ErrWorkspaceRefused, ws.ID, ws.State, ws.Request)
+		}
+
+		c, err := readComputeTx(ctx, q, ws.CurrentCompute)
+		if err != nil {
+			return err
+		}
+
+		if c.Phase != workspace.PhaseRunning {
+			return fmt.Errorf("%w: workspace %s's compute is %s, not running", ErrWorkspaceRefused, ws.ID, c.Phase)
+		}
+
+		genID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		gen = workspace.Generation{
+			ID: genID, WorkspaceID: ws.ID, SourceCompute: c.ID, Node: c.Node, StoreID: c.StoreID,
+			State: workspace.GenerationWriting, CreatedAt: ts(a.now()),
+		}
+
+		if err := q.InsertWorkspaceGeneration(ctx, ledgerdb.InsertWorkspaceGenerationParams{
+			ID: gen.ID, WorkspaceID: gen.WorkspaceID, SourceCompute: gen.SourceCompute, Node: gen.Node,
+			StoreID: gen.StoreID, CreatedAt: gen.CreatedAt,
+		}); err != nil {
+			return fmt.Errorf("alloc: open a generation of %s: %w", ws.ID, err)
+		}
+
+		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
+			To: workspace.StateSuspending})
+	})
+
+	return gen, err
+}
+
+// CompleteGeneration records what a suspend captured, durably, from writing only.
+// The evidence must describe this generation of this workspace and its source. It
+// does not make the generation eligible: only the proof its source is gone does.
+func (a *Allocator) CompleteGeneration(ctx context.Context, id string, ev workspace.GenerationEvidence) error {
+	if missing := ev.Complete(); missing != "" {
+		return fmt.Errorf("%w: generation %s's evidence has no %s", ErrEvidenceRefused, id, missing)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		g, err := readGenerationTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if ev.Generation != g.ID || ev.Workspace != g.WorkspaceID || ev.Source != g.SourceCompute {
+			return fmt.Errorf("%w: the evidence names generation %s of %s from %s, and the ledger's is %s "+
+				"of %s from %s", ErrEvidenceRefused, ev.Generation, ev.Workspace, ev.Source, g.ID,
+				g.WorkspaceID, g.SourceCompute)
+		}
+
+		if g.State == workspace.GenerationComplete && g.Evidence == ev {
+			return nil
+		}
+
+		rows, err := q.CompleteWorkspaceGeneration(ctx, ledgerdb.CompleteWorkspaceGenerationParams{
+			ID: g.ID, Fingerprint: ev.Fingerprint, RecordDigest: ev.Record, StateDigest: ev.State,
+			MemoryDigest: ev.Memory, SystemSnap: ev.SystemSnap, VolumeSnap: ev.VolumeSnap,
+			CompletedAt: ts(a.now()),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: complete generation %s: %w", g.ID, err)
+		}
+
+		if rows == 0 {
+			return fmt.Errorf("%w: generation %s is %s, and only one being written is completed",
+				ErrEvidenceRefused, g.ID, g.State)
+		}
+
+		return nil
+	})
+}
+
+// AbortSuspend records a suspend that failed. The generation is made unloadable
+// first, under the same fence a claim takes, and the workspace goes back to running
+// only when the node proved its original VMM resumed; otherwise it needs recovery,
+// its capacity still charged.
+func (a *Allocator) AbortSuspend(ctx context.Context, id string, epoch int64, genID string, resumed bool, detail string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		g, err := readGenerationTx(ctx, q, genID)
+		if err != nil {
+			return err
+		}
+
+		if g.WorkspaceID != id {
+			return fmt.Errorf("%w: generation %s is not %s's", ErrWorkspaceRefused, genID, id)
+		}
+
+		if g.State == workspace.GenerationWriting || g.State == workspace.GenerationComplete {
+			if _, err := q.SetWorkspaceGenerationState(ctx, ledgerdb.SetWorkspaceGenerationStateParams{
+				ID: g.ID, FromState: string(g.State), ToState: string(workspace.GenerationInvalid),
+				Detail: boundDetail(detail),
+			}); err != nil {
+				return fmt.Errorf("alloc: invalidate generation %s: %w", g.ID, err)
+			}
+		}
+
+		if resumed {
+			return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch, To: workspace.StateRunning,
+				Answers: workspace.RequestSuspend})
+		}
+
+		reason := "a suspend failed and the original VMM was not proved resumed: " + boundDetail(detail)
+
+		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch,
+			To: workspace.StateNeedsRecovery, Recovery: &reason})
+	})
+}
+
+// BeginResume answers a resume request: the newest eligible generation is claimed,
+// and a compute for it is placed and charged on the host that holds it, in one
+// transaction. A claim is never undone, so a generation runs at most once, however
+// many times a resume is retried or its answer lost (ADR-017).
+func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (workspace.Compute, workspace.Generation, error) {
+	var compute workspace.Compute
+
+	var gen workspace.Generation
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := refuseIfSealed(ctx, tx); err != nil {
+			return err
+		}
+
+		q := state.WriteQueries(tx)
+
+		ws, err := readWorkspaceTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if ws.Epoch != epoch {
+			return fmt.Errorf("%w: workspace %s is at epoch %d, not %d", ErrFenced, ws.ID, ws.Epoch, epoch)
+		}
+
+		if ws.Request != workspace.RequestResume || ws.State != workspace.StateSuspended {
+			return fmt.Errorf("%w: workspace %s is %s with request %q; a resume needs a suspended "+
+				"workspace and a resume request", ErrWorkspaceRefused, ws.ID, ws.State, ws.Request)
+		}
+
+		rows, err := q.ListWorkspaceGenerations(ctx, ws.ID)
+		if err != nil {
+			return fmt.Errorf("alloc: read the generations of %s: %w", ws.ID, err)
+		}
+
+		found := false
+
+		for i := len(rows) - 1; i >= 0; i-- {
+			if workspace.GenerationState(rows[i].State) == workspace.GenerationEligible && rows[i].ID == ws.VolumeHolder {
+				gen, found = generationFrom(rows[i]), true
+
+				break
+			}
+		}
+
+		if !found {
+			return fmt.Errorf("%w: workspace %s holds no eligible generation", ErrWorkspaceRefused, ws.ID)
+		}
+
+		golden, err := readGoldenTx(ctx, q, ws.GoldenID)
+		if err != nil {
+			return err
+		}
+
+		// ON THE HOST THAT HOLDS THE GENERATION, and only while it is still one that can
+		// load it: its provider, its store and its fingerprint for the golden's image,
+		// asked under its current registration, the generation's exactly. Checked
+		// before the claim, so a host reconfigured under a suspension leaves the
+		// generation eligible rather than claimed and unloadable.
+		fingerprints, err := q.ListNodeFingerprintsFor(ctx, golden.Image)
+		if err != nil {
+			return fmt.Errorf("alloc: read the hosts' fingerprints for %s: %w", golden.Image, err)
+		}
+
+		matches := false
+
+		for _, f := range fingerprints {
+			if f.Node == gen.Node && gen.Evidence.Fingerprint != "" && f.Fingerprint == gen.Evidence.Fingerprint {
+				matches = true
+			}
+		}
+
+		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
+			func(n nodeRow, c workspaceCaps) bool {
+				return matches && c.runs && n.name == gen.Node && n.provider == golden.Provider &&
+					c.store == gen.StoreID
+			})
+		if err != nil {
+			return err
+		}
+
+		if !ok {
+			return fmt.Errorf("%w to resume workspace %s: host %s, which holds its generation, does not have "+
+				"%d vCPU and %s free, does not run workspaces now, or is no longer a host that can load it "+
+				"(its provider, store or fingerprint changed)", ErrNoCapacity, ws.ID, gen.Node,
+				golden.VCPU, golden.Memory)
+		}
+
+		computeID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		claimed, err := q.ClaimWorkspaceGeneration(ctx, ledgerdb.ClaimWorkspaceGenerationParams{
+			ID: gen.ID, ClaimedBy: computeID, ClaimedAt: ts(a.now()),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: claim generation %s: %w", gen.ID, err)
+		}
+
+		if claimed == 0 {
+			return fmt.Errorf("%w: generation %s was claimed by another resume", ErrFenced, gen.ID)
+		}
+
+		gen.State, gen.ClaimedBy = workspace.GenerationClaimed, computeID
+
+		compute = workspace.Compute{
+			ID: computeID, Kind: workspace.KindWorkspace, WorkspaceID: ws.ID, GoldenID: golden.ID, GenerationID: gen.ID,
+			Node: node, Site: site, Provider: golden.Provider, StoreID: gen.StoreID,
+			VCPU: cost.vcpu, Memory: cost.memory, Phase: workspace.PhasePlaced, CreatedAt: ts(a.now()),
+		}
+
+		if err := insertComputeTx(ctx, q, compute); err != nil {
+			return err
+		}
+
+		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
+			To: workspace.StateResuming, CurrentCompute: &computeID, VolumeHolder: &computeID})
+	})
+
+	return compute, gen, err
+}
+
+// FinishStart records that a workspace's compute runs what it was started for: a
+// create's or a fork's restore, or a resume, whose claimed generation is then
+// consumed. It answers the request a resume carried.
+func (a *Allocator) FinishStart(ctx context.Context, id string, epoch int64, computeID string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		ws, err := readWorkspaceTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if ws.CurrentCompute != computeID {
+			return fmt.Errorf("%w: workspace %s now runs %s, not %s", ErrFenced, ws.ID, ws.CurrentCompute, computeID)
+		}
+
+		c, err := readComputeTx(ctx, q, computeID)
+		if err != nil {
+			return err
+		}
+
+		if c.Phase != workspace.PhaseRunning {
+			return fmt.Errorf("%w: compute %s is %s, not running", ErrWorkspaceRefused, c.ID, c.Phase)
+		}
+
+		if c.GenerationID != "" {
+			if _, err := q.SetWorkspaceGenerationState(ctx, ledgerdb.SetWorkspaceGenerationStateParams{
+				ID: c.GenerationID, FromState: string(workspace.GenerationClaimed),
+				ToState: string(workspace.GenerationConsumed),
+			}); err != nil {
+				return fmt.Errorf("alloc: consume generation %s: %w", c.GenerationID, err)
+			}
+		}
+
+		if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch, To: workspace.StateRunning,
+			Answers: workspace.RequestResume}); err != nil {
+			return err
+		}
+
+		// A START IS ACTIVITY: a workspace just started or resumed is not idle, whatever
+		// its age.
+		return recordActivityTx(ctx, q, ws.ID, ts(a.now()))
+	})
+}
+
+// recordActivityTx records a running workspace seen used at at, and lets a later idle
+// spell warn again.
+func recordActivityTx(ctx context.Context, q state.WriteOps, id, at string) error {
+	if _, err := q.RecordWorkspaceActivity(ctx, ledgerdb.RecordWorkspaceActivityParams{ID: id, At: at}); err != nil {
+		return fmt.Errorf("alloc: record activity of %s: %w", id, err)
+	}
+
+	if err := q.ClearWorkspaceIdleWarning(ctx, id); err != nil {
+		return fmt.Errorf("alloc: clear the idle warning of %s: %w", id, err)
+	}
+
+	return nil
+}
+
+// BeginDestroy answers a destroy request: the workspace moves to destroying. Its
+// computes are then stopped and each released on its own proof; the workspace is
+// destroyed in the transaction that proves its last one gone, or here when it holds
+// none.
+func (a *Allocator) BeginDestroy(ctx context.Context, id string, epoch int64) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		ws, err := readWorkspaceTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if ws.Request != workspace.RequestDestroy {
+			return fmt.Errorf("%w: workspace %s has no destroy request", ErrWorkspaceRefused, ws.ID)
+		}
+
+		if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
+			To: workspace.StateDestroying}); err != nil {
+			return err
+		}
+
+		// ITS GENERATIONS ARE NEVER LOADED AGAIN: a destroyed workspace resumes nothing.
+		if _, err := q.InvalidateWorkspaceGenerations(ctx, ledgerdb.InvalidateWorkspaceGenerationsParams{
+			WorkspaceID: ws.ID, Detail: "its workspace is being destroyed",
+		}); err != nil {
+			return fmt.Errorf("alloc: invalidate the generations of %s: %w", ws.ID, err)
+		}
+
+		return nil
+	})
+}
+
+// FinishDestroy destroys a workspace in destroying that holds no charged compute, its
+// storage discarded by the node that held it.
+func (a *Allocator) FinishDestroy(ctx context.Context, id string, epoch int64) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		charged, err := q.CountChargedComputesOfWorkspace(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: count the computes of %s: %w", id, err)
+		}
+
+		if charged > 0 {
+			return fmt.Errorf("%w: workspace %s still holds %d charged computes", ErrWorkspaceRefused, id, charged)
+		}
+
+		none := ""
+
+		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch,
+			To: workspace.StateDestroyed, CurrentCompute: &none, Answers: workspace.RequestDestroy})
+	})
+}
+
+// MarkViewReady records the snapshot a fork's view is, or invalidates the view.
+func (a *Allocator) MarkViewReady(ctx context.Context, id, snap string) error {
+	return a.setView(ctx, id, workspace.ViewTaking, workspace.ViewReady, snap)
+}
+
+// ReleaseView records that a view's snapshot was released.
+func (a *Allocator) ReleaseView(ctx context.Context, id string, from workspace.ViewState) error {
+	return a.setView(ctx, id, from, workspace.ViewReleased, "")
+}
+
+// InvalidateView records a view that could not be taken.
+func (a *Allocator) InvalidateView(ctx context.Context, id string) error {
+	return a.setView(ctx, id, workspace.ViewTaking, workspace.ViewInvalid, "")
+}
+
+func (a *Allocator) setView(ctx context.Context, id string, from, to workspace.ViewState, snap string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		v, err := q.ReadWorkspaceView(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: view %s", ErrWorkspaceRefused, id)
+		}
+
+		if err != nil {
+			return fmt.Errorf("alloc: read view %s: %w", id, err)
+		}
+
+		if snap == "" {
+			snap = v.Snap
+		}
+
+		released := v.ReleasedAt
+		if to == workspace.ViewReleased {
+			released = ts(a.now())
+		}
+
+		rows, err := q.SetWorkspaceViewState(ctx, ledgerdb.SetWorkspaceViewStateParams{
+			ID: id, FromState: string(from), ToState: string(to), Snap: snap, ReleasedAt: released,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: move view %s to %s: %w", id, to, err)
+		}
+
+		if rows == 0 {
+			return fmt.Errorf("%w: view %s is %s, not %s", ErrFenced, id, v.State, from)
+		}
+
+		return nil
+	})
+}
+
+// RecordWorkspaceActivity records when a workspace was last seen doing something. An
+// observation: it decides no transition and stops nothing.
+func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at time.Time) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		return recordActivityTx(ctx, state.WriteQueries(tx), id, ts(at))
+	})
+}
+
+// IdleWorkspace is a running workspace nothing has been seen to use.
+type IdleWorkspace struct {
+	ID, Owner, Organisation, Repository, Name string
+	// Since is when it was last seen used, or created.
+	Since time.Time
+}
+
+// DueIdleWarnings is every running workspace idle since before cutoff and not yet
+// warned. A warning recommends a suspension; it never makes one (ADR-017).
+func (a *Allocator) DueIdleWarnings(ctx context.Context, cutoff time.Time) ([]IdleWorkspace, error) {
+	var out []IdleWorkspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListIdleWorkspaces(ctx, ts(cutoff))
+		if err != nil {
+			return fmt.Errorf("alloc: list idle workspaces: %w", err)
+		}
+
+		for _, r := range rows {
+			stamp := r.LastActivityAt
+			if stamp == "" {
+				stamp = r.CreatedAt
+			}
+
+			since, err := time.Parse(timestampFormat, stamp)
+			if err != nil {
+				return fmt.Errorf("alloc: read when workspace %s was last used: %w", r.ID, err)
+			}
+
+			out = append(out, IdleWorkspace{ID: r.ID, Owner: r.Owner, Organisation: r.Organisation,
+				Repository: r.Repository, Name: r.Name, Since: since})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// MarkIdleWarned records that a workspace's owner was warned, once per idle spell.
+// It answers false when another pass already did.
+func (a *Allocator) MarkIdleWarned(ctx context.Context, id string) (bool, error) {
+	var marked bool
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		rows, err := state.WriteQueries(tx).MarkWorkspaceIdleWarned(ctx, ledgerdb.MarkWorkspaceIdleWarnedParams{
+			ID: id, At: ts(a.now()),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: mark %s warned: %w", id, err)
+		}
+
+		marked = rows == 1
+
+		return nil
+	})
+
+	return marked, err
+}
+
+// Workspace reads one workspace.
+func (a *Allocator) Workspace(ctx context.Context, id string) (workspace.Workspace, error) {
+	var ws workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		var err error
+		ws, err = readWorkspaceTx(ctx, state.ReadQueries(tx), id)
+
+		return err
+	})
+
+	return ws, err
+}
+
+// Workspaces lists workspaces, newest first: the open ones, and the ended ones when
+// asked, at most limit.
+func (a *Allocator) Workspaces(ctx context.Context, includeEnded bool, limit int) ([]workspace.Workspace, error) {
+	var out []workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListWorkspaces(ctx, ledgerdb.ListWorkspacesParams{
+			IncludeEnded: boolInt(includeEnded), MaxRows: int64(max(limit, 1)),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list workspaces: %w", err)
+		}
+
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, workspaceFrom(*r))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// OpenWorkspaces is every open workspace, oldest first, unbounded: the controller's
+// work set.
+func (a *Allocator) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {
+	var out []workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListOpenWorkspaces(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the open workspaces: %w", err)
+		}
+
+		for i := range rows {
+			out = append(out, workspaceFrom(rows[i]))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// NodeDecommissioned reports whether an operator took a host out of the fleet.
+func (a *Allocator) NodeDecommissioned(ctx context.Context, node string) (bool, error) {
+	var gone bool
+
+	err := a.db.View(ctx, func(tx querier) error {
+		at, err := state.ReadQueries(tx).ReadNodeDecommissionedAt(ctx, node)
+		if err != nil {
+			return fmt.Errorf("alloc: read whether %s was decommissioned: %w", node, err)
+		}
+
+		gone = at != ""
+
+		return nil
+	})
+
+	return gone, err
+}
+
+// WorkspaceCompute reads one compute lease.
+func (a *Allocator) WorkspaceCompute(ctx context.Context, id string) (workspace.Compute, error) {
+	var c workspace.Compute
+
+	err := a.db.View(ctx, func(tx querier) error {
+		var err error
+		c, err = readComputeTx(ctx, state.ReadQueries(tx), id)
+
+		return err
+	})
+
+	return c, err
+}
+
+// WorkspaceComputesOf is every compute lease a workspace has had, oldest first.
+func (a *Allocator) WorkspaceComputesOf(ctx context.Context, id string) ([]workspace.Compute, error) {
+	var out []workspace.Compute
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListWorkspaceComputesOf(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: list the computes of %s: %w", id, err)
+		}
+
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, computeFrom(*r))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// OpenWorkspaceComputes is every compute lease still charged, oldest first.
+func (a *Allocator) OpenWorkspaceComputes(ctx context.Context) ([]workspace.Compute, error) {
+	var out []workspace.Compute
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListOpenWorkspaceComputes(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the open workspace computes: %w", err)
+		}
+
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, computeFrom(*r))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// OpenWorkspaceComputeIDs is the compute leases still charged to one host, which its
+// node must never sweep as orphans or adopt as jobs. An error is could-not-tell, and
+// a caller deciding what to destroy stops on it.
+func (a *Allocator) OpenWorkspaceComputeIDs(ctx context.Context, node string) (map[string]workspace.Kind, error) {
+	out := map[string]workspace.Kind{}
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListOpenWorkspaceComputeIDsOn(ctx, node)
+		if err != nil {
+			return fmt.Errorf("alloc: list the workspace computes on %s: %w", node, err)
+		}
+
+		for _, r := range rows {
+			out[r.ID] = workspace.Kind(r.Kind)
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// Generations is every generation of a workspace, oldest first.
+func (a *Allocator) Generations(ctx context.Context, id string) ([]workspace.Generation, error) {
+	var out []workspace.Generation
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListWorkspaceGenerations(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: list the generations of %s: %w", id, err)
+		}
+
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, generationFrom(*r))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// Generation reads one generation.
+func (a *Allocator) Generation(ctx context.Context, id string) (workspace.Generation, error) {
+	var g workspace.Generation
+
+	err := a.db.View(ctx, func(tx querier) error {
+		var err error
+		g, err = readGenerationTx(ctx, state.ReadQueries(tx), id)
+
+		return err
+	})
+
+	return g, err
+}
+
+// View reads one fork view.
+func (a *Allocator) View(ctx context.Context, id string) (workspace.View, error) {
+	var v workspace.View
+
+	err := a.db.View(ctx, func(tx querier) error {
+		row, err := state.ReadQueries(tx).ReadWorkspaceView(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: view %s", ErrWorkspaceRefused, id)
+		}
+
+		if err != nil {
+			return fmt.Errorf("alloc: read view %s: %w", id, err)
+		}
+
+		v = viewFrom(row)
+
+		return nil
+	})
+
+	return v, err
+}
+
+// OpenViews is every fork view still being taken or held.
+func (a *Allocator) OpenViews(ctx context.Context) ([]workspace.View, error) {
+	var out []workspace.View
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListOpenWorkspaceViews(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the open fork views: %w", err)
+		}
+
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, viewFrom(*r))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+func readWorkspaceTx(ctx context.Context, q state.ReadOps, id string) (workspace.Workspace, error) {
+	row, err := q.ReadWorkspace(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return workspace.Workspace{}, fmt.Errorf("%w: %s", ErrWorkspaceNotFound, id)
+	}
+
+	if err != nil {
+		return workspace.Workspace{}, fmt.Errorf("alloc: read workspace %s: %w", id, err)
+	}
+
+	return workspaceFrom(row), nil
+}
+
+func readComputeTx(ctx context.Context, q state.ReadOps, id string) (workspace.Compute, error) {
+	row, err := q.ReadWorkspaceCompute(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return workspace.Compute{}, fmt.Errorf("%w: %s", ErrComputeNotFound, id)
+	}
+
+	if err != nil {
+		return workspace.Compute{}, fmt.Errorf("alloc: read workspace compute %s: %w", id, err)
+	}
+
+	return computeFrom(row), nil
+}
+
+func readGenerationTx(ctx context.Context, q state.ReadOps, id string) (workspace.Generation, error) {
+	row, err := q.ReadWorkspaceGeneration(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return workspace.Generation{}, fmt.Errorf("%w: %s", ErrGenerationNotFound, id)
+	}
+
+	if err != nil {
+		return workspace.Generation{}, fmt.Errorf("alloc: read generation %s: %w", id, err)
+	}
+
+	return generationFrom(row), nil
+}
+
+func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
+	return workspace.Workspace{
+		ID: r.ID, Owner: r.Owner, Organisation: r.Organisation, Repository: r.Repository, Name: r.Name,
+		GoldenID: r.GoldenID, Volume: r.Volume, VolumeHolder: r.VolumeHolder, State: workspace.State(r.State),
+		Epoch: r.Epoch, CurrentCompute: r.CurrentCompute, Request: workspace.Request(r.Request),
+		RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt, ForkedFrom: r.ForkedFrom,
+		ForkView: r.ForkView, Branch: r.Branch, Recovery: r.Recovery, LastActivityAt: r.LastActivityAt,
+		IdleWarnedAt: r.IdleWarnedAt, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
+		UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
+	}
+}
+
+func computeFrom(r ledgerdb.WorkspaceCompute) workspace.Compute {
+	return workspace.Compute{
+		ID: r.ID, Kind: workspace.Kind(r.Kind), WorkspaceID: r.WorkspaceID, GoldenID: r.GoldenID,
+		GenerationID: r.GenerationID, Node: r.Node, Site: r.Site, Provider: config.ProviderKind(r.Provider),
+		StoreID: r.StoreID, VCPU: int(r.Vcpu), Memory: config.ByteSize(r.Memory),
+		Phase: workspace.Phase(r.Phase), Epoch: r.Epoch, HolderIncarnation: r.HolderIncarnation,
+		CreatedAt: r.CreatedAt, LaunchedAt: r.LaunchedAt, StoppingAt: r.StoppingAt, GoneAt: r.GoneAt,
+		GoneProof: workspace.GoneProof(r.GoneProof), Operator: r.Operator, Detail: r.Detail,
+	}
+}
+
+func generationFrom(r ledgerdb.WorkspaceGeneration) workspace.Generation {
+	return workspace.Generation{
+		ID: r.ID, WorkspaceID: r.WorkspaceID, SourceCompute: r.SourceCompute, Node: r.Node,
+		StoreID: r.StoreID, State: workspace.GenerationState(r.State), ClaimedBy: r.ClaimedBy,
+		CreatedAt: r.CreatedAt, CompletedAt: r.CompletedAt, ClaimedAt: r.ClaimedAt, Detail: r.Detail,
+		Evidence: workspace.GenerationEvidence{
+			Workspace: r.WorkspaceID, Generation: r.ID, Source: r.SourceCompute,
+			Fingerprint: r.Fingerprint, Record: r.RecordDigest, State: r.StateDigest,
+			Memory: r.MemoryDigest, SystemSnap: r.SystemSnap, VolumeSnap: r.VolumeSnap,
+		},
+	}
+}
+
+func viewFrom(r ledgerdb.WorkspaceView) workspace.View {
+	return workspace.View{
+		ID: r.ID, WorkspaceID: r.WorkspaceID, ComputeID: r.ComputeID, Node: r.Node, StoreID: r.StoreID,
+		Snap: r.Snap, ForWorkspace: r.ForWorkspace, State: workspace.ViewState(r.State),
+		CreatedAt: r.CreatedAt, ReleasedAt: r.ReleasedAt,
+	}
+}
+
+func boolInt(b bool) int64 {
+	if b {
+		return 1
+	}
+
+	return 0
+}
+
+// boundDetail keeps a detail written to the ledger short. Never a guest's words: callers
+// pass billet's own.
+func boundDetail(s string) string {
+	const limit = 512
+	if len(s) <= limit {
+		return s
+	}
+
+	return s[:limit]
+}
