@@ -35,8 +35,10 @@ import (
 // It asserts the two claims, each against a positive control on the token's own
 // repository, and records everything else GitHub answered in a JSON report. It
 // needs a target's workspaces App (`billet github-app create --workspaces`),
-// installed on two repositories of one owner, a login with write access to the
-// first and one with only read access to it, and `git`:
+// installed on two repositories of one owner, a login with write access to both
+// (the second for the control token minted there) and one with only read access to
+// the first, `git`, and `gh` signed in as the owner, which makes and removes the
+// disposable branches:
 //
 //	BILLET_LIVE_WORKSPACES_APP_ID=123 \
 //	BILLET_LIVE_WORKSPACES_INSTALLATION_ID=456 \
@@ -157,6 +159,9 @@ func TestLiveWorkspacesApp(t *testing.T) {
 	}
 
 	report.MintedFor, report.Expires = tok.Repository, tok.ExpiresAt().UTC()
+
+	// THE ANSWER'S SHAPE, with no credential in it: what GitHub said the token holds.
+	report.MintedPermissions = tok.Permissions()
 	branch := "billet-live-" + time.Now().UTC().Format("20060102t150405")
 
 	// WHAT THIS RUN LEAVES BEHIND, cleared as each is confirmed gone: the branch the
@@ -255,11 +260,14 @@ func TestLiveWorkspacesApp(t *testing.T) {
 
 	otherBranch = true
 
-	file := func(r string) int {
-		return apiStatus(ctx, tok, http.MethodPut, "/repos/"+r+"/contents/billet-live-"+branch+".txt",
+	// ONE REQUEST, whichever token carries it: the control below differs from the
+	// refused write by its bearer alone.
+	fileWith := func(bearer github.RepositoryToken, r string) int {
+		return apiStatus(ctx, bearer, http.MethodPut, "/repos/"+r+"/contents/billet-live-"+branch+".txt",
 			map[string]any{"message": "billet live test", "branch": branch,
 				"content": base64.StdEncoding.EncodeToString([]byte("billet live test\n"))})
 	}
+	file := func(r string) int { return fileWith(tok, r) }
 
 	report.OwnWrite = file(repo)
 	if report.OwnWrite != http.StatusCreated {
@@ -298,10 +306,7 @@ func TestLiveWorkspacesApp(t *testing.T) {
 		}
 	})
 
-	report.OtherControlWrite = apiStatus(ctx, control, http.MethodPut,
-		"/repos/"+other+"/contents/billet-live-"+branch+"-control.txt",
-		map[string]any{"message": "billet live test control", "branch": branch,
-			"content": base64.StdEncoding.EncodeToString([]byte("billet live test control\n"))})
+	report.OtherControlWrite = fileWith(control, other)
 	if report.OtherControlWrite != http.StatusCreated {
 		t.Errorf("the control failed: a token minted for %s could not write to it (%d), so the refusal of the "+
 			"first proves nothing", other, report.OtherControlWrite)
@@ -390,6 +395,8 @@ type workspacesAppReport struct {
 	Expires        time.Time `json:"expires"`
 	PushOwn        string    `json:"push_own"`
 	PushOwnAnyPath string    `json:"push_own_any_path"`
+	// MintedPermissions is what GitHub's answer to the mint said the token holds.
+	MintedPermissions map[string]string `json:"minted_permissions"`
 	// OtherControlWrite is a token minted for the other repository writing there.
 	OtherControlWrite int    `json:"other_control_write"`
 	HelperForOther    string `json:"helper_for_other"`

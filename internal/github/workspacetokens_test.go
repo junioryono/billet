@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +54,8 @@ type workspacesFake struct {
 	proofJWTs []string
 	// mintJWTs is every JWT a workspace mint carried.
 	mintJWTs []string
+	// mintedHeader is set on a raw mint answer.
+	mintedHeader http.Header
 	// revokeHook, when set, answers a revocation of bearer in place of revokeStatus.
 	revokeHook func(r *http.Request, bearer string) int
 
@@ -96,6 +99,29 @@ func newWorkspacesFake(t *testing.T) *workspacesFake {
 		},
 		revokeStatus: http.StatusNoContent,
 	}
+}
+
+// issuerOf is the `iss` claim of a JWT, unverified: who it says signed it.
+func issuerOf(jwt string) string {
+	parts := strings.Split(jwt, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+
+	var claims struct {
+		Iss string `json:"iss"`
+	}
+
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+
+	return claims.Iss
 }
 
 // deny makes the permission answer a role without write, its push flag agreeing.
@@ -148,7 +174,7 @@ func (f *workspacesFake) handler() http.Handler {
 
 		// BY THE APP, for its installation: a JWT, never the proof's token.
 		jwt, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if r.PathValue("id") != "42" || !isJWT(jwt) {
+		if r.PathValue("id") != "42" || !isJWT(jwt) || issuerOf(jwt) != "7" {
 			f.t.Errorf("a workspace mint for installation %s was not authenticated by the App's JWT",
 				r.PathValue("id"))
 		}
@@ -170,6 +196,10 @@ func (f *workspacesFake) handler() http.Handler {
 		}
 
 		if f.mintedRaw != "" {
+			for name, values := range f.mintedHeader {
+				w.Header()[name] = values
+			}
+
 			w.WriteHeader(f.mintedStatus)
 
 			if _, err := w.Write([]byte(f.mintedRaw)); err != nil {
@@ -954,18 +984,23 @@ func TestTokensOfReadsOnlyTheTopLevel(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
 		want       []string
+		complete   bool
 	}{
-		{"an object where a token was", `{"token":{"token":"nested"},"token":"real"}`, []string{"real"}},
-		{"a list where a token was", `{"token":["nested"],"Token":"real"}`, []string{"real"}},
-		{"one token twice", `{"token":"real","TOKEN":"real"}`, []string{"real"}},
-		{"cut off after the first", `{"token":"real","token":"oth`, []string{"real"}},
-		{"the request's JWT", `{"token":"the-jwt"}`, nil},
-		{"a second document", `{"token":"real"}{"token":"other"}`, []string{"real", "other"}},
-		{"a number past a float", `{"token":"real","n":1e400}1e400{"token":"other"}`, []string{"real", "other"}},
-		{"a list first", `[{"token":"nested"}]{"token":"real"}`, []string{"real"}},
+		{"an object where a token was", `{"token":{"token":"nested"},"token":"real"}`, []string{"real"}, true},
+		{"a list where a token was", `{"token":["nested"],"Token":"real"}`, []string{"real"}, true},
+		{"one token twice", `{"token":"real","TOKEN":"real"}`, []string{"real"}, true},
+		{"cut off after the first", `{"token":"real","token":"oth`, []string{"real"}, false},
+		{"the request's JWT", `{"token":"the-jwt"}`, nil, true},
+		{"a second document", `{"token":"real"}{"token":"other"}`, []string{"real", "other"}, true},
+		{"a number past a float", `{"token":"real","n":1e400}1e400{"token":"other"}`, []string{"real", "other"},
+			true},
+		{"a list first", `[{"token":"nested"}]{"token":"real"}`, []string{"real"}, true},
+		{"not JSON after the first", `{"token":"real"}<html>`, []string{"real"}, false},
 	} {
-		if got, _ := tokensOf([]byte(tc.body), "the-jwt"); !slices.Equal(got, tc.want) {
-			t.Errorf("%s: %d tokens, want %d", tc.name, len(got), len(tc.want))
+		got, complete := tokensOf([]byte(tc.body), "the-jwt")
+		if !slices.Equal(got, tc.want) || complete != tc.complete {
+			t.Errorf("%s: %d tokens, read to the end %v; want %d, %v", tc.name, len(got), complete, len(tc.want),
+				tc.complete)
 		}
 	}
 }
@@ -1220,6 +1255,90 @@ func TestAMintAnswerEchoingTheProofTokenIsRefused(t *testing.T) {
 
 	if len(revoked) != 0 {
 		t.Errorf("the proof's token was sent to be revoked")
+	}
+}
+
+// A PROOF TOKEN THE CACHE HAS SINCE REPLACED IS STILL THE PROOF'S: one GitHub
+// refused and the proof replaced, echoed as a workspace's token, is neither handed
+// out nor sent to be revoked.
+func TestAMintAnswerEchoingAReplacedProofTokenIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.refusedProof = proofTok + "1"
+
+	base := f.minted
+	f.minted = func(id int64) map[string]any {
+		a := base(id)
+		a["token"] = proofTok + "1"
+
+		return a
+	}
+
+	tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), proofTok) {
+		t.Fatalf("an answer whose token is the replaced proof token: %v", err)
+	}
+
+	f.mu.Lock()
+	revoked := slices.Clone(f.revokedBearers)
+	f.mu.Unlock()
+
+	if len(revoked) != 0 {
+		t.Errorf("the replaced proof token was sent to be revoked")
+	}
+}
+
+// A 403 THAT SAYS NOTHING IS NO VERDICT, and one whose headers say it is a throttle
+// is a throttle, whatever its message.
+func TestA403ThatSaysNothingIsUndecided(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		header    http.Header
+		throttled bool
+	}{
+		{"no body", "", nil, false},
+		{"an empty object", "{}", nil, false},
+		{"a wait asked for", `{"message":"Resource not accessible by integration"}`,
+			http.Header{"Retry-After": {"60"}}, true},
+		{"a budget spent", `{"message":"Resource not accessible by integration"}`,
+			http.Header{"X-Ratelimit-Remaining": {"0"}}, true},
+	} {
+		f := newWorkspacesFake(t)
+		f.mintedRaw, f.mintedStatus, f.mintedHeader = tc.body, http.StatusForbidden, tc.header
+
+		if tc.body == "" {
+			f.mintedRaw = " "
+		}
+
+		_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+		if err == nil || !Undecided(err) {
+			t.Errorf("%s: a 403: %v, want could-not-tell", tc.name, err)
+		}
+
+		if api, ok := errors.AsType[*APIError](err); tc.throttled && (!ok || !api.RateLimited) {
+			t.Errorf("%s: a throttle's 403 is not marked a throttle: %v", tc.name, err)
+		}
+	}
+}
+
+// A BODY THAT BROKE OFF AFTER A WHOLE DOCUMENT WAS NOT READ TO ITS END: the
+// refusal says a token in the rest may be alive, though the one found was revoked.
+func TestAnAnswerBrokenOffAfterAWholeDocumentSaysSo(t *testing.T) {
+	t.Parallel()
+
+	doc := `{"token":"` + mintedTok + `"}`
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus, f.brokenAfter = doc, http.StatusCreated, len(doc)
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !strings.Contains(err.Error(), "could not be read to its end") ||
+		f.revocations.Load() != 1 {
+		t.Errorf("an answer broken off after a whole document: %v, %d revocations", err, f.revocations.Load())
 	}
 }
 

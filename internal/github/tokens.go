@@ -123,11 +123,12 @@ type appKeyState struct {
 	sentJWTs []sentJWT
 }
 
-// sentJWT is a JWT this source signed and when, so it is forgotten only once GitHub
-// would refuse it anyway.
+// sentJWT is a credential this source sent or was issued, a JWT it signed or an
+// installation token GitHub gave it, and until when GitHub could accept it: it is
+// forgotten only then.
 type sentJWT struct {
-	jwt string
-	at  time.Time
+	jwt   string
+	until time.Time
 }
 
 // TokenScope narrows an installation token below what the installation holds.
@@ -248,6 +249,7 @@ func (s appKeyTokens) InstallationToken(ctx context.Context) (Token, error) {
 	}
 
 	s.token = NewToken(out.Token, expiresAt, out.Permissions)
+	s.remember(out.Token, expiresAt.Add(repositoryTokenSkew))
 
 	return s.token, nil
 }
@@ -271,32 +273,24 @@ func (s *appKeyState) forget(ctx context.Context, bearer string) {
 // rememberJWT keeps a JWT this source is about to send, once, until it could no
 // longer be valid: a count alone let a busy signer push a live one out (#512's
 // mints sign one each beside the token source's own).
-func (s *appKeyState) rememberJWT(jwt string) {
+func (s *appKeyState) rememberJWT(jwt string) { s.remember(jwt, time.Now().Add(sentJWTRetention)) }
+
+// remember keeps a credential this source sent or was issued until GitHub could no
+// longer accept it, once: so an answer that echoes one, whichever call of this
+// source's it came from, is refused, and none is mistaken for a token minted after it.
+func (s *appKeyState) remember(credential string, until time.Time) {
 	s.sentMu.Lock()
 	defer s.sentMu.Unlock()
 
 	now := time.Now()
 	s.sentJWTs = slices.DeleteFunc(s.sentJWTs, func(e sentJWT) bool {
-		return now.Sub(e.at) > sentJWTRetention || e.jwt == jwt
+		return now.After(e.until) || e.jwt == credential
 	})
 
-	s.sentJWTs = append(s.sentJWTs, sentJWT{jwt: jwt, at: now})
+	s.sentJWTs = append(s.sentJWTs, sentJWT{jwt: credential, until: until})
 	if len(s.sentJWTs) > maxSentJWTs {
 		s.sentJWTs = s.sentJWTs[len(s.sentJWTs)-maxSentJWTs:]
 	}
-}
-
-// cachedBearer is the installation token the source holds now, or none when ctx
-// ends before the source is free.
-func (s appKeyTokens) cachedBearer(ctx context.Context) string {
-	select {
-	case s.slot <- struct{}{}:
-	case <-ctx.Done():
-		return ""
-	}
-	defer func() { <-s.slot }()
-
-	return s.token.bearer
 }
 
 // sent is every JWT this source remembers sending.

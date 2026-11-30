@@ -116,6 +116,9 @@ type RepositoryToken struct {
 // Bearer is the credential, for the guest's metadata alone.
 func (t RepositoryToken) Bearer() string { return t.token.Bearer() }
 
+// Permissions are the permissions GitHub's answer said the token holds.
+func (t RepositoryToken) Permissions() map[string]string { return t.token.Permissions() }
+
 // ExpiresAt is when GitHub stops accepting it.
 func (t RepositoryToken) ExpiresAt() time.Time { return t.token.ExpiresAt() }
 
@@ -329,7 +332,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	endpoint := fmt.Sprintf("%s/app/installations/%d/access_tokens", w.base, w.installationID)
 
-	status, _, answer, exchanged := exchange(ctx, w.client, w.request, http.MethodPost, endpoint, jwt, body)
+	status, header, answer, exchanged := exchange(ctx, w.client, w.request, http.MethodPost, endpoint, jwt, body)
 	if exchanged != nil && status == 0 {
 		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository, exchanged)
 	}
@@ -339,16 +342,18 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// wrong type, or a body cut short or broken off, fails a whole decode, and a token
 	// nobody revokes is a write credential alive for an hour.
 	// NO APP CREDENTIAL IS EVER A CANDIDATE, neither handed out nor sent to be
-	// revoked: a JWT, by its form, whichever handle or process signed it, and the
-	// proof's own installation-wide token.
-	proofBearer := w.proof.cachedBearer(ctx)
-	sentJWTs := w.proof.sent()
+	// revoked: a JWT, by its form, whichever handle or process signed it, and every
+	// credential the proof's source sent or was issued while GitHub could accept it,
+	// its installation-wide tokens among them, however the cache has turned since.
+	sent := w.proof.sent()
 
 	found, complete := tokensOf(answer, jwt)
-	candidates := slices.DeleteFunc(found, func(c string) bool {
-		return isJWT(c) || c == proofBearer || slices.Contains(sentJWTs, c)
-	})
-	credentialEcho := carriesAny(answer, append(sentJWTs, proofBearer))
+	candidates := slices.DeleteFunc(found, func(c string) bool { return isJWT(c) || slices.Contains(sent, c) })
+	credentialEcho := carriesAny(answer, sent)
+
+	// A BODY THAT BROKE OFF WAS NOT READ TO ITS END, whatever the scan of what
+	// arrived could say.
+	complete = complete && exchanged == nil
 
 	revoke := func() string { return w.revokeMinted(ctx, status, candidates, complete, proof.Repository) }
 
@@ -371,6 +376,11 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// AN ANSWER THAT ECHOES A CREDENTIAL, OR SAYS TWO THINGS, decides nothing:
 		// neither a refusal nor a throttle is read from it.
 		return refuse(fmt.Sprintf("GitHub answered HTTP %d with a credential in it, or ambiguously", status))
+	case status == http.StatusForbidden && !throttledBy(header) && !saysWhy(answer):
+		// A 403 THAT DOES NOT SAY WHAT IT IS, no message and no throttle's headers,
+		// is neither a refusal of the App nor a throttle.
+		return RepositoryToken{}, fmt.Errorf("%w: github: mint %s's token: HTTP 403 with no reason given",
+			errNoAnswer, proof.Repository)
 	case status != http.StatusCreated:
 		// NOTHING OF A REFUSAL IS QUOTED: a mint's answer could carry a token under
 		// any spelling. Its status still says whether GitHub could answer.
@@ -385,7 +395,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		}
 
 		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository,
-			unshownAPIError(status, answer, "the answer to a mint is not shown"))
+			unshownAPIError(status, header, answer, "the answer to a mint is not shown"))
 	case credentialEcho:
 		return refuse("the answer carried one of the App's credentials, or could not be checked for them")
 	case len(candidates) != 1:
@@ -552,13 +562,29 @@ func isJWT(value string) bool {
 
 // unshownAPIError is GitHub's refusal by its status and whether it was a throttle,
 // with none of its text: an answer that came with a credential could quote one.
-func unshownAPIError(status int, body []byte, message string) *APIError {
-	throttled := false
+func unshownAPIError(status int, header http.Header, body []byte, message string) *APIError {
+	throttled := throttledBy(header)
 	if api, ok := errors.AsType[*APIError](apiError(status, body)); ok {
-		throttled = api.RateLimited
+		throttled = throttled || api.RateLimited
 	}
 
 	return &APIError{Status: status, Message: message, RateLimited: throttled}
+}
+
+// throttledBy reports whether an answer's headers say it is a throttle: a wait it
+// asks for, or a primary budget spent.
+func throttledBy(header http.Header) bool {
+	return header.Get("Retry-After") != "" || header.Get("X-Ratelimit-Remaining") == "0"
+}
+
+// saysWhy reports whether a refusal carries GitHub's error shape, a message saying
+// what it is.
+func saysWhy(body []byte) bool {
+	var e struct {
+		Message string `json:"message"`
+	}
+
+	return json.Unmarshal(body, &e) == nil && strings.TrimSpace(e.Message) != ""
 }
 
 // tokensOf reads every top-level `token` string of a mint's answer, in every
@@ -781,7 +807,7 @@ func revokeAt(ctx context.Context, client *http.Client, base string, tok Reposit
 		return nil
 	}
 
-	status, _, body, err := exchange(ctx, client, defaultPolicyBounds.request, http.MethodDelete,
+	status, header, body, err := exchange(ctx, client, defaultPolicyBounds.request, http.MethodDelete,
 		base+"/installation/token", bearer, nil)
 	if err != nil {
 		return fmt.Errorf("github: revoke %s's token: %w", tok.Repository, err)
@@ -792,7 +818,7 @@ func revokeAt(ctx context.Context, client *http.Client, base string, tok Reposit
 		return nil
 	default:
 		return fmt.Errorf("github: revoke %s's token: %w", tok.Repository,
-			unshownAPIError(status, body, "the answer to a revocation is not shown"))
+			unshownAPIError(status, header, body, "the answer to a revocation is not shown"))
 	}
 }
 

@@ -101,7 +101,7 @@ func TestTheOwnerCapCountsARowFromBeforeTheIDs(t *testing.T) {
 	a, epoch := newWorkspaceAllocator(t)
 	g := publishedGolden(t, a, epoch)
 
-	legacy := CreateRequest{Name: "legacy", Owner: "octocat", Organisation: "acme", OwnerID: 583231,
+	legacy := CreateRequest{Name: "legacy", Owner: "OctoCat", Organisation: "Acme", OwnerID: 583231,
 		OrganisationID: 9919, RepositoryID: 7777, Repository: "acme/test", GoldenID: g.ID, CreatedBy: "test"}
 
 	ws, _, err := a.CreateWorkspace(t.Context(), legacy)
@@ -123,7 +123,7 @@ func TestTheOwnerCapCountsARowFromBeforeTheIDs(t *testing.T) {
 
 	// EACH LOGIN SPELLED AS GITHUB WOULD ALSO TAKE IT, one at a time.
 	for _, spelled := range []struct{ owner, organisation string }{
-		{"octocat", "acme"}, {"OctoCat", "acme"}, {"octocat", "ACME"},
+		{"OctoCat", "Acme"}, {"octocat", "Acme"}, {"OctoCat", "acme"},
 	} {
 		next.Owner, next.Organisation = spelled.owner, spelled.organisation
 
