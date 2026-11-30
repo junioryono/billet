@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // goldenFake answers rbd and ceph by verb, each verb's answer a function of the
@@ -21,7 +22,46 @@ type goldenFake struct {
 }
 
 func newGoldenFake() *goldenFake {
-	return &goldenFake{answer: map[string]func([]string) ([]byte, error){}}
+	f := &goldenFake{answer: map[string]func([]string) ([]byte, error){}}
+
+	// THE SHARE LOCK, held by whoever added it last: an add records its cookie, and a
+	// listing answers it, so a release finds its own.
+	var cookie string
+
+	f.answer["lock add"] = func(words []string) ([]byte, error) {
+		if len(words) < 4 {
+			return nil, fmt.Errorf("lock add without an image and a cookie: %v", words)
+		}
+
+		cookie = words[len(words)-1]
+
+		return []byte{}, nil
+	}
+	f.answer["lock ls"] = func([]string) ([]byte, error) {
+		if cookie == "" {
+			return nil, errors.New("no lock was added")
+		}
+
+		return fmt.Appendf(nil, `[{"id":%q,"locker":"client.1"}]`, cookie), nil
+	}
+
+	return f
+}
+
+// lockVerbs are the share lock's own commands, which dataVerbs leaves out.
+var lockVerbs = []string{"create", "lock add", "lock ls", "lock rm", "image-meta remove"}
+
+// dataVerbs lists the verbs of every invocation but the share lock's, in order.
+func (f *goldenFake) dataVerbs() []string {
+	var verbs []string
+
+	for _, verb := range f.verbs() {
+		if !slices.Contains(lockVerbs, verb) {
+			verbs = append(verbs, verb)
+		}
+	}
+
+	return verbs
 }
 
 func (f *goldenFake) run(ctx context.Context, bin string, args []string) ([]byte, error) {
@@ -42,7 +82,7 @@ func (f *goldenFake) run(ctx context.Context, bin string, args []string) ([]byte
 
 // goldenVerb is an invocation's verb: two words for rbd's grouped commands.
 func goldenVerb(words []string) string {
-	if len(words) >= 2 && slices.Contains([]string{"snap", "image-meta", "trash", "device"}, words[0]) {
+	if len(words) >= 2 && slices.Contains([]string{"snap", "image-meta", "trash", "device", "lock"}, words[0]) {
 		return words[0] + " " + words[1]
 	}
 
@@ -490,7 +530,7 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 		t.Fatalf("ShareGoldenFiles of a whole share: %v", err)
 	}
 
-	if got := whole.verbs(); !slices.Equal(got, []string{"image-meta list", "image-meta list", "image-meta list"}) {
+	if got := whole.dataVerbs(); !slices.Equal(got, []string{"image-meta list", "image-meta list", "image-meta list"}) {
 		t.Errorf("a whole share ran %v, want only its three readings", got)
 	}
 
@@ -533,7 +573,7 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 			t.Errorf("a share beside %s succeeded", name)
 		}
 
-		for _, verb := range f.verbs() {
+		for _, verb := range f.dataVerbs() {
 			if verb != "image-meta list" {
 				t.Errorf("a refused share beside %s ran %s", name, verb)
 			}
@@ -786,5 +826,54 @@ func TestThePurgeTakesAReclaimedGoldenOnceNoForkReadsIt(t *testing.T) {
 		if _, left := f.trash[id]; left != want {
 			t.Errorf("after the purge, %s (%s) left = %v, want %v", id, f.trash[id], left, want)
 		}
+	}
+}
+
+// EVERY SHARE TAKES THE POOL'S SHARE LOCK BEFORE IT LOOKS AT ANYTHING, and lets it go
+// after; a share that finds it held waits, rather than replacing what another share is
+// finishing.
+func TestAShareHoldsThePoolsShareLock(t *testing.T) {
+	t.Parallel()
+
+	f := newGoldenFake()
+	f.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+	c, _ := goldenStreamClient(t, f, nil)
+
+	if err := shareTest(t, c, testBuilder, "dep-1", testRecord); err != nil {
+		t.Fatalf("ShareGoldenFiles: %v", err)
+	}
+
+	verbs := f.verbs()
+	add, read, rm := slices.Index(verbs, "lock add"), slices.Index(verbs, "image-meta list"), slices.Index(verbs,
+		"lock rm")
+
+	if add < 0 || read < add || rm < read {
+		t.Fatalf("the share ran %v, want the lock taken, the share done, and the lock let go", verbs)
+	}
+
+	if locked := f.wordsOf("lock add")[0][2]; locked != goldenPool+goldenShareLockName {
+		t.Errorf("the share locked %s, want the pool's share lock", locked)
+	}
+
+	held := newGoldenFake()
+	held.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+	held.answer["lock add"] = answering("", fmt.Errorf("rbd: lock is already held: %w",
+		cacheExitError{code: 16, message: "rbd: lock is already held"}))
+	// A HOLDER THAT TOOK IT JUST NOW, whom no breaker could find stale.
+	held.answer["lock ls"] = answering(fmt.Sprintf(`[{"id":"billet-import-other-1-0123456789abcdef-%d",`+
+		`"locker":"client.2"}]`, time.Now().Unix()), nil)
+	heldClient, _ := goldenStreamClient(t, held, nil)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
+	defer cancel()
+
+	err := heldClient.ShareGoldenFiles(ctx, testBuilder, "dep-1", strings.NewReader(testState),
+		int64(len(testState)), strings.NewReader(testMemory), int64(len(testMemory)), testRecord)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a share whose lock another holds = %v, want it to wait until its context ends", err)
+	}
+
+	for _, verb := range held.dataVerbs() {
+		t.Errorf("a share waiting for the lock ran %s", verb)
 	}
 }

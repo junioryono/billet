@@ -253,6 +253,8 @@ func TestARestoreOfAGoldenThatIsNotThisTiersIsRefused(t *testing.T) {
 		{"no system disk", func(c *compatibility) { c.Disk = "" }},
 		{"no generation it was cloned from", func(c *compatibility) { c.Image = "" }},
 		{"a generation with no image", func(c *compatibility) { c.Image = "@g1" }},
+		{"another count of cache drive slots", func(c *compatibility) { c.DriveSlots = provider.MaxVolumes - 1 }},
+		{"a golden that declared no cache drive slots", func(c *compatibility) { c.DriveSlots = 0 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

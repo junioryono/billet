@@ -197,6 +197,9 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	record.VCPUs, record.Memory = shape.VCPUs, shape.Memory
 
+	// EVERY CACHE SLOT, as configure declared them for a golden build.
+	record.DriveSlots = provider.MaxVolumes
+
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.

@@ -67,6 +67,32 @@ func (c *Client) ShareGoldenFiles(
 			maxSharedRecord)
 	}
 
+	// ONE SHARE AT A TIME, ACROSS EVERY NODE OF THE CLUSTER: a share reads what is
+	// there and then replaces what is not whole, and two at once could each take the
+	// other's finished image for an unfinished one.
+	lock, err := c.takeShareLock(ctx)
+	if err != nil {
+		return err
+	}
+
+	shareErr := c.shareLocked(ctx, builder, deployment, state, stateSize, memory, memorySize, record)
+
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
+	defer cancel()
+
+	if releaseErr := lock.Release(releaseCtx); releaseErr != nil {
+		return errors.Join(shareErr, fmt.Errorf("ceph: release the share lock of %s: %w", c.cfg.CachePool,
+			releaseErr))
+	}
+
+	return shareErr
+}
+
+// shareLocked is ShareGoldenFiles under the share lock.
+func (c *Client) shareLocked(
+	ctx context.Context, builder, deployment string, state io.Reader, stateSize int64, memory io.Reader,
+	memorySize int64, record []byte,
+) error {
 	disk := c.cfg.CachePool + "/" + GoldenPrefix + builder
 
 	meta, err := c.goldenMeta(ctx, disk)
@@ -108,6 +134,48 @@ func (c *Client) ShareGoldenFiles(
 	}
 
 	return nil
+}
+
+// goldenShareLockName is the image whose advisory lock every share in a cache pool
+// takes. Not golden-<lease id>, so no listing or reclaim of goldens takes it for one,
+// and no name a sweep of cache volumes knows. It stays for good, as the cache index's
+// lock image does.
+const goldenShareLockName = GoldenPrefix + "share-lock"
+
+// shareLockRetry is how often a share waiting for another asks again.
+const shareLockRetry = time.Second
+
+// takeShareLock takes the cache pool's share lock, waiting for a share that holds it
+// until ctx ends. A holder that died is found stale and its lock broken by the lock's
+// own rules (takeLock, StaleLockAfter and the heartbeat).
+func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
+	image := c.cfg.CachePool + "/" + goldenShareLockName
+
+	for {
+		cookie, err := publishCookie(c.now())
+		if err != nil {
+			return nil, err
+		}
+
+		lock, err := c.takeLock(ctx, image, cookie, c.now(), StaleLockAfter)
+		if err == nil {
+			return lock, nil
+		}
+
+		if !errors.Is(err, errLockContended) {
+			return nil, fmt.Errorf("ceph: take the share lock of %s: %w", c.cfg.CachePool, err)
+		}
+
+		wait := time.NewTimer(shareLockRetry)
+
+		select {
+		case <-ctx.Done():
+			wait.Stop()
+
+			return nil, fmt.Errorf("ceph: wait for the share lock of %s: %w", c.cfg.CachePool, ctx.Err())
+		case <-wait.C:
+		}
+	}
 }
 
 // shareOne makes image a whole copy of path carrying want, the record key last. An

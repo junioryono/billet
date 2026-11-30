@@ -736,8 +736,8 @@ type fakeHold struct {
 	beforeRelease func(instance string)
 	beforeHeld    func(instance string)
 	// loseReleased makes a released guest hang up without its "released", as one whose
-	// answer was lost on the way; vanishOnRelease makes the guest hang up on "release"
-	// without reading it and then listen no more, so nothing ever says it was released.
+	// answer was lost on the way; vanishOnRelease makes the guest read "release", hang
+	// up without acting on it and listen no more, so nothing ever says it was released.
 	loseReleased    bool
 	vanishOnRelease bool
 	released        bool
@@ -793,7 +793,15 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		vanish := f.vanishOnRelease
 		f.mu.Unlock()
 
+		line, err := guesthold.ReadLine(bufio.NewReader(guest))
+
+		// THE RELEASE WRITTEN AND READ, AND NEVER ACTED ON: the guest hangs up without
+		// an answer and listens no more, so nothing ever says it was released.
 		if vanish {
+			if err == nil && line == guesthold.Release {
+				f.record("release unanswered " + instance)
+			}
+
 			f.mu.Lock()
 			f.vanished = true
 			f.mu.Unlock()
@@ -801,7 +809,6 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 			return
 		}
 
-		line, err := guesthold.ReadLine(bufio.NewReader(guest))
 		if err != nil || line != guesthold.Release {
 			return
 		}

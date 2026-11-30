@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/junioryono/billet/internal/provider"
 )
 
 // A CAPTURE PUBLISHES COPIES, READ-ONLY, WITH THE HOST IT WAS TAKEN ON, and leaves the
@@ -109,6 +111,7 @@ func TestACaptureIsPublishedAsReadOnlyCopiesARestoreAccepts(t *testing.T) {
 	host.StateDigest = digestOf("written by the VMM at /" + captureStateFile)
 	host.MemoryDigest = digestOf("written by the VMM at /" + captureMemoryFile)
 	host.Fingerprint = host.fingerprint()
+	host.DriveSlots = provider.MaxVolumes
 
 	if err != nil || record != host {
 		t.Errorf("the published record = %+v (%v), want this host's %+v", record, err, host)

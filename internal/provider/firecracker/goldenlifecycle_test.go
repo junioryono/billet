@@ -307,6 +307,12 @@ func TestAForkWhoseReleaseIsNeverReceivedIsUnwound(t *testing.T) {
 		t.Fatalf("Restore of a fork that never received its release = %v, want it unwound", err)
 	}
 
+	// THE RELEASE WAS WRITTEN WHOLE AND READ, so the unwind comes from no answer, not
+	// from a write that failed.
+	if !slices.Contains(h.hold.events(), "release unanswered "+theInstance) {
+		t.Errorf("the guest was asked %v, want the release written and read", h.hold.events())
+	}
+
 	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("an unreleased fork's jail is still there: %v", err)
 	}
@@ -430,6 +436,36 @@ func TestAFetchTheStoreCouldNotCompleteIsNoRefusal(t *testing.T) {
 	}
 
 	assertNoStaging(t, to)
+}
+
+// A FETCH SWEEPS WHAT A KILLED FETCH LEFT BEFORE IT TAKES ROOM OF ITS OWN, so a node
+// that only fetches never fills with them, even when this fetch fails.
+func TestAFetchSweepsWhatAKilledFetchLeftFirst(t *testing.T) {
+	t.Parallel()
+
+	from, to := newHarness(t), newHarness(t)
+	want := sharedFrom(t, from, to)
+
+	if err := os.MkdirAll(to.p.snapshotsDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	leftover := filepath.Join(to.p.snapshotsDir(), stagingPrefix+"killed")
+	if err := os.Mkdir(leftover, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	to.disk.mu.Lock()
+	to.disk.fetchErr = errors.New("no space left on device")
+	to.disk.mu.Unlock()
+
+	if err := to.p.FetchGolden(t.Context(), "gold-9", want); err == nil {
+		t.Fatal("FetchGolden whose copy failed succeeded")
+	}
+
+	if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the fetch left what a killed fetch staged: %v", err)
+	}
 }
 
 // A NODE THAT ONLY FETCHES AND REMOVES STILL SWEEPS what a killed fetch left.

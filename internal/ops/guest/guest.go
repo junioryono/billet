@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
@@ -117,8 +119,16 @@ func handOffRelease(ctx context.Context, listener *os.File) error {
 		return fmt.Errorf("find billet to hand the release to: %w", err)
 	}
 
+	return startReleased(ctx, listener, self, []string{"guest", "hold-released"}, nil)
+}
+
+// startReleased starts name with args and env, the listener as its fd 3, in a session
+// of its own, and lets it go.
+func startReleased(ctx context.Context, listener *os.File, name string, args, env []string) error {
 	// NEVER ENDED BY THIS PROCESS'S CONTEXT: the child outlives it by design.
-	cmd := exec.CommandContext(context.WithoutCancel(ctx), self, "guest", "hold-released")
+	//nolint:gosec,nolintlint // linux only: name is this process's own executable, or in a test the test's binary
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), name, args...)
+	cmd.Env = env
 	cmd.ExtraFiles = []*os.File{listener}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
@@ -138,10 +148,24 @@ func holdReleased(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, releasedLinger)
+	return serveReleased(ctx, env, 3, releasedLinger)
+}
+
+// serveReleased answers "released" on the listener at fd for linger.
+//
+// NON-BLOCKING AGAIN FIRST: the parent handed the descriptor over through exec, which
+// leaves it blocking, and an accept that blocked past a connection aborted after the
+// poll would hold this process beyond its linger.
+func serveReleased(ctx context.Context, env cli.Env, fd int, linger time.Duration) error {
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return fmt.Errorf("billet guest hold-released: the listener it was handed: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, linger)
 	defer cancel()
 
-	return guesthold.ServeReleased(ctx, os.NewFile(3, "vsock-hold"), slog.New(slog.NewTextHandler(env.Stderr, nil)))
+	return guesthold.ServeReleased(ctx, os.NewFile(uintptr(fd), "vsock-hold"),
+		slog.New(slog.NewTextHandler(env.Stderr, nil)))
 }
 
 // attachServe is `billet guest attach-serve`, the terminal server the image's unit starts on a tier

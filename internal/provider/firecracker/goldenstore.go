@@ -596,6 +596,10 @@ func (p *Provider) newFetchStaging(ctx context.Context, storeFD int, snapshot st
 	}
 	defer held.close()
 
+	// BEFORE THIS FETCH TAKES ANY ROOM: what a killed fetch left can be as large as a
+	// guest's memory, and a node that only fetches would otherwise fill up with them.
+	p.sweepStaging(held.path)
+
 	staging, err := randomName(stagingPrefix)
 	if err != nil {
 		return "", -1, err

@@ -89,6 +89,10 @@ type compatibility struct {
 	// compares with a node's before it places a restore there.
 	Scope       string `json:"scope"`
 	Fingerprint string `json:"fingerprint"`
+	// DriveSlots is how many empty cache drive slots the golden's VMM declared, which a
+	// fork's VMM reopens by path and its caches attach through: a restore refuses a
+	// golden whose count is not the one it gives a fork (provider.MaxVolumes).
+	DriveSlots int `json:"drive_slots"`
 }
 
 // fingerprint is the digest of what a host must be for a snapshot taken on it to be

@@ -368,6 +368,14 @@ func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider
 	// THE SHAPE THE SNAPSHOT FIXES. The restored guest has the vCPUs and memory it
 	// was captured with whatever the spec says, so a spec asking for less would be
 	// admitted for less than it uses.
+	// THE DRIVES THE STATE FILE NAMES, which the fork's jail must hold and its caches
+	// attach through: a golden of another count would load against placeholders its
+	// VMM has no drives for, and fail only when a cache attaches.
+	if record.DriveSlots != provider.MaxVolumes {
+		return fmt.Errorf("firecracker: %w: %s declared %d cache drive slots, and a fork here has %d; capture "+
+			"the golden again", errSnapshotIncompatible, dir.Name(), record.DriveSlots, provider.MaxVolumes)
+	}
+
 	if record.VCPUs != spec.VCPU || record.Memory != int64(spec.Memory) {
 		return fmt.Errorf("firecracker: %w: %s is a guest of %d vCPUs and %d bytes, and the restore "+
 			"asks for %d and %d", errSnapshotIncompatible, dir.Name(), record.VCPUs, record.Memory,
@@ -415,6 +423,12 @@ func (p *Provider) goldenOf(name string, spec provider.Spec, want provider.Snaps
 	if !recordedOK || recorded == "" || record.Disk == "" {
 		return compatibility{}, fmt.Errorf("firecracker: %w: %s names no system disk or no generation it "+
 			"was cloned from", errSnapshotIncompatible, dir.Name())
+	}
+
+	if record.DriveSlots != provider.MaxVolumes {
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s declared %d cache drive slots, and a fork here "+
+			"has %d; capture the golden again", errSnapshotIncompatible, dir.Name(), record.DriveSlots,
+			provider.MaxVolumes)
 	}
 
 	if asked, _, _ := strings.Cut(spec.Image, "@"); asked != recorded {
