@@ -1,0 +1,877 @@
+package edge
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/oidc"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+const origin = "https://billet.example.com"
+
+// clock is a test's settable time.
+type clock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func (c *clock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.now
+}
+
+func (c *clock) advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+}
+
+// memStore is a session store in memory, which can be made to fail.
+type memStore struct {
+	mu        sync.Mutex
+	byHash    map[string]*Session
+	byID      map[string]*Session
+	now       func() time.Time
+	readErr   error
+	createErr error
+	created   int
+}
+
+func newMemStore(now func() time.Time) *memStore {
+	return &memStore{byHash: map[string]*Session{}, byID: map[string]*Session{}, now: now}
+}
+
+func (m *memStore) Create(_ context.Context, n NewSession) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.createErr != nil {
+		return m.createErr
+	}
+	s := &Session{ID: n.ID, CSRFHash: n.CSRFHash, Kind: n.Kind, Issuer: n.Issuer, Subject: n.Subject,
+		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt}
+	m.byHash[n.TokenHash], m.byID[n.ID] = s, s
+	m.created++
+
+	return nil
+}
+
+func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.readErr != nil {
+		return Session{}, m.readErr
+	}
+	s, ok := m.byHash[hash]
+	if !ok {
+		return Session{}, ErrNoSession
+	}
+
+	return *s, nil
+}
+
+func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.byID[id]
+	if !ok || !s.EndedAt.IsZero() {
+		return false, nil
+	}
+	s.EndedAt = m.now()
+
+	return true, nil
+}
+
+func (m *memStore) EndedSince(_ context.Context, since time.Time, _ int) ([]EndedSession, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []EndedSession
+	for _, s := range m.byID {
+		if !s.EndedAt.IsZero() && !s.EndedAt.Before(since) {
+			out = append(out, EndedSession{ID: s.ID, EndedAt: s.EndedAt})
+		}
+	}
+
+	return out, nil
+}
+
+func (m *memStore) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
+
+func (m *memStore) only() *Session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.byID {
+		return s
+	}
+
+	return nil
+}
+
+// fakeGitHub is the sign-in App's user authorisation, scripted and counted.
+type fakeGitHub struct {
+	mu                       sync.Mutex
+	repos                    []string
+	exchangeErr, userErr     error
+	visibleErr, refreshErr   error
+	expiresIn                time.Duration
+	calls                    int
+	refreshed, visibleCalled int
+	lastChallenge            string
+}
+
+func (f *fakeGitHub) AuthorizeURL(redirect, state, challenge string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastChallenge = challenge
+
+	return "https://github.test/login/oauth/authorize?" + url.Values{"redirect_uri": {redirect},
+		"state": {state}, "code_challenge": {challenge}}.Encode()
+}
+
+func (f *fakeGitHub) Exchange(_ context.Context, code, _, verifier string, now time.Time) (github.UserToken, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.exchangeErr != nil {
+		return github.UserToken{}, f.exchangeErr
+	}
+	if code != "the-code" || webauth.Challenge(webauth.Secret(verifier)) != f.lastChallenge {
+		return github.UserToken{}, github.ErrSignInRefused
+	}
+	t := github.UserToken{Access: "gho_access", Refresh: "ghr_refresh"}
+	if f.expiresIn > 0 {
+		t.ExpiresAt = now.Add(f.expiresIn)
+	}
+
+	return t, nil
+}
+
+func (f *fakeGitHub) Refresh(_ context.Context, t github.UserToken, now time.Time) (github.UserToken, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.refreshed++
+	if f.refreshErr != nil {
+		return github.UserToken{}, f.refreshErr
+	}
+	t.ExpiresAt = now.Add(time.Hour)
+
+	return t, nil
+}
+
+func (f *fakeGitHub) User(context.Context, github.UserToken) (github.SignInUser, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.userErr != nil {
+		return github.SignInUser{}, f.userErr
+	}
+
+	return github.SignInUser{Login: "octocat", ID: 1001, Name: "Mona"}, nil
+}
+
+func (f *fakeGitHub) VisibleRepositories(context.Context, github.UserToken) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.visibleCalled++
+	if f.visibleErr != nil {
+		return nil, f.visibleErr
+	}
+
+	return append([]string(nil), f.repos...), nil
+}
+
+func (f *fakeGitHub) set(edit func(*fakeGitHub)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	edit(f)
+}
+
+func (f *fakeGitHub) asked() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.calls
+}
+
+// fakeIssuer is one OIDC issuer, scripted and counted.
+type fakeIssuer struct {
+	mu        sync.Mutex
+	name      string
+	verifyErr error
+	claims    oidc.Claims
+	verified  int
+	nonce     string
+}
+
+func (f *fakeIssuer) Name() string    { return f.name }
+func (f *fakeIssuer) CanSignIn() bool { return true }
+
+func (f *fakeIssuer) Verify(context.Context, string, time.Time) (oidc.Claims, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verified++
+	if f.verifyErr != nil {
+		return oidc.Claims{}, f.verifyErr
+	}
+
+	return f.claims, nil
+}
+
+func (f *fakeIssuer) AuthorizeURL(_ context.Context, redirect, state, nonce, _ string, _ time.Time) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nonce = nonce
+
+	return "https://idp.test/authorize?" + url.Values{"redirect_uri": {redirect}, "state": {state}}.Encode(), nil
+}
+
+func (f *fakeIssuer) Exchange(_ context.Context, code, _, _, nonce string, _ time.Time) (oidc.Claims, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if code != "the-code" || nonce != f.nonce {
+		return oidc.Claims{}, oidc.ErrRefused
+	}
+
+	return f.claims, nil
+}
+
+// whoAPI answers who the request is for and what they see, and, at /api/v1/wait,
+// waits until the request ends, saying so on ended.
+type whoAPI struct {
+	entered chan struct{}
+	ended   chan struct{}
+}
+
+func newWhoAPI() *whoAPI {
+	return &whoAPI{entered: make(chan struct{}, 4), ended: make(chan struct{}, 4)}
+}
+
+func (a *whoAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g, ok := webauth.GrantFrom(r.Context())
+	if !ok {
+		http.Error(w, "no grant", http.StatusInternalServerError)
+		return
+	}
+	if r.URL.Path == "/api/v1/wait" {
+		a.entered <- struct{}{}
+		<-r.Context().Done()
+		a.ended <- struct{}{}
+
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"subject": g.Principal.Subject, "kind": g.Principal.Kind,
+		"repositories": g.Scope().Repositories(), "owners": g.Scope().Owners()})
+}
+
+type rig struct {
+	t      *testing.T
+	clock  *clock
+	store  *memStore
+	gh     *fakeGitHub
+	issuer *fakeIssuer
+	api    *whoAPI
+	srv    *Server
+	h      http.Handler
+}
+
+func newRig(t *testing.T, now func() time.Time) *rig {
+	t.Helper()
+
+	r := &rig{t: t, gh: &fakeGitHub{repos: []string{"acme/api", "globex/x"}},
+		issuer: &fakeIssuer{name: "https://idp.example.com", claims: oidc.Claims{Subject: "u-1", Name: "Ursula"}},
+		api:    newWhoAPI()}
+	if now == nil {
+		r.clock = &clock{now: time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)}
+		now = r.clock.Now
+	}
+	r.store = newMemStore(now)
+	r.restart(t.Context(), now)
+
+	return r
+}
+
+// restart is a new edge over the same store, as a controller restart is: it holds
+// no grant the old one held.
+func (r *rig) restart(ctx context.Context, now func() time.Time) {
+	srv, err := New(ctx, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour, Recheck: 5 * time.Minute,
+		Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
+		Issuers: []Issuer{{Route: "corp", Verifier: r.issuer, Grant: webauth.NewScope(nil, []string{"acme/infra"})}},
+		API:     r.api, Schema: []byte(`{}`), Now: now, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		r.t.Fatalf("New: %v", err)
+	}
+	r.srv, r.h = srv, srv.Handler()
+}
+
+func (r *rig) do(method, target string, edit func(*http.Request)) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, origin+target, nil)
+	if edit != nil {
+		edit(req)
+	}
+	rec := httptest.NewRecorder()
+	r.h.ServeHTTP(rec, req)
+
+	return rec
+}
+
+// cookiesOf is the cookies a response set, by name.
+func cookiesOf(rec *httptest.ResponseRecorder) map[string]*http.Cookie {
+	out := map[string]*http.Cookie{}
+	for _, c := range rec.Result().Cookies() {
+		out[c.Name] = c
+	}
+
+	return out
+}
+
+// signedIn is a browser that signed in with GitHub: its session cookie and CSRF
+// token.
+type signedIn struct{ session, csrf string }
+
+func (b signedIn) send(req *http.Request) {
+	req.AddCookie(&http.Cookie{Name: "__Host-billet-session", Value: b.session})
+}
+
+func (r *rig) signIn() signedIn {
+	r.t.Helper()
+
+	start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+	if start.Code != http.StatusFound {
+		r.t.Fatalf("start: %d %s", start.Code, start.Body)
+	}
+	state := mustQuery(r.t, start.Header().Get("Location")).Get("state")
+	signin := cookiesOf(start)["__Host-billet-signin"]
+	if signin == nil || !signin.HttpOnly || !signin.Secure {
+		r.t.Fatalf("the sign-in cookie is %+v", signin)
+	}
+
+	cb := r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(signin) })
+	if cb.Code != http.StatusSeeOther || cb.Header().Get("Location") != origin+"/jobs" {
+		r.t.Fatalf("callback: %d %s %s", cb.Code, cb.Header().Get("Location"), cb.Body)
+	}
+	c := cookiesOf(cb)
+	s, csrf := c["__Host-billet-session"], c["__Host-billet-csrf"]
+	if s == nil || !s.HttpOnly || !s.Secure || s.SameSite != http.SameSiteLaxMode || csrf == nil || csrf.HttpOnly {
+		r.t.Fatalf("session cookies %+v and %+v", s, csrf)
+	}
+
+	return signedIn{session: s.Value, csrf: csrf.Value}
+}
+
+func mustQuery(t *testing.T, location string) url.Values {
+	t.Helper()
+	u, err := url.Parse(location)
+	if err != nil {
+		t.Fatalf("parse %q: %v", location, err)
+	}
+
+	return u.Query()
+}
+
+func codeOf(rec *httptest.ResponseRecorder) string {
+	var e struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &e)
+
+	return e.Error.Code
+}
+
+// A MEMBER SIGNS IN AND SEES ONLY WHAT IS SERVED: the session is written only
+// after GitHub answered who they are and what they may see, and its grant holds
+// the served repositories GitHub listed and nothing else.
+func TestAMemberSignsInAndSeesOnlyWhatIsServed(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+
+	who := r.do(http.MethodGet, "/api/v1/anything", b.send)
+	var got struct {
+		Subject      string
+		Kind         string
+		Repositories []string
+	}
+	if err := json.Unmarshal(who.Body.Bytes(), &got); err != nil || who.Code != http.StatusOK {
+		t.Fatalf("%d %v %s", who.Code, err, who.Body)
+	}
+	if got.Subject != "octocat" || got.Kind != "github" || strings.Join(got.Repositories, ",") != "acme/api" {
+		t.Errorf("grant = %+v; want octocat seeing acme/api alone, never the unserved globex/x", got)
+	}
+
+	s := r.store.only()
+	if s == nil || s.Subject != "octocat" || s.SubjectID != "1001" || s.Kind != webauth.KindGitHub ||
+		!s.ExpiresAt.Equal(r.clock.Now().Add(12*time.Hour)) || s.CSRFHash != webauth.HashOf(b.csrf) {
+		t.Errorf("the stored session is %+v", s)
+	}
+	if !strings.Contains(who.Header().Get("Strict-Transport-Security"), "max-age") ||
+		who.Header().Get("Cache-Control") != "no-store" || who.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("headers %v", who.Header())
+	}
+}
+
+// A PERSON WHO SEES NOTHING SERVED IS REFUSED, AND NOTHING IS WRITTEN FOR THEM;
+// and every read GitHub does not answer refuses as could-not-tell, also writing
+// nothing.
+func TestASignInThatProvesNothingWritesNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		edit   func(*fakeGitHub)
+		status int
+	}{
+		"a stranger":                       {func(f *fakeGitHub) { f.repos = []string{"globex/x"} }, http.StatusForbidden},
+		"nobody":                           {func(f *fakeGitHub) { f.repos = nil }, http.StatusForbidden},
+		"a code GitHub refuses":            {func(f *fakeGitHub) { f.exchangeErr = github.ErrSignInRefused }, http.StatusForbidden},
+		"an exchange GitHub never answers": {func(f *fakeGitHub) { f.exchangeErr = errors.New("eof") }, http.StatusServiceUnavailable},
+		"a user GitHub never answers":      {func(f *fakeGitHub) { f.userErr = errors.New("eof") }, http.StatusServiceUnavailable},
+		"repositories GitHub never lists":  {func(f *fakeGitHub) { f.visibleErr = errors.New("502") }, http.StatusServiceUnavailable},
+		"too many repositories":            {func(f *fakeGitHub) { f.visibleErr = github.ErrTooManyRepositories }, http.StatusForbidden},
+	} {
+		r := newRig(t, nil)
+		r.gh.set(tc.edit)
+
+		start := r.do(http.MethodGet, "/auth/github/start", nil)
+		state := mustQuery(t, start.Header().Get("Location")).Get("state")
+		cb := r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+			func(req *http.Request) { req.AddCookie(cookiesOf(start)["__Host-billet-signin"]) })
+
+		if cb.Code != tc.status || cookiesOf(cb)["__Host-billet-session"] != nil || r.store.created != 0 {
+			t.Errorf("%s: %d, session cookie %v, %d sessions written; want %d and nothing", name, cb.Code,
+				cookiesOf(cb)["__Host-billet-session"], r.store.created, tc.status)
+		}
+		if strings.Contains(cb.Body.String(), "eof") || strings.Contains(cb.Body.String(), "502") {
+			t.Errorf("%s: the refusal repeats what GitHub said: %s", name, cb.Body)
+		}
+	}
+}
+
+// A CALLBACK THIS PROCESS DID NOT BEGIN IS REFUSED BEFORE ANYTHING IS ASKED OF
+// GITHUB: no sign-in cookie, a state that differs, a cookie another key sealed,
+// or one past its life.
+func TestACallbackNotBegunHereAsksNobody(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	start := r.do(http.MethodGet, "/auth/github/start", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	cookie := cookiesOf(start)["__Host-billet-signin"]
+	forged := *cookie
+	forged.Value = strings.Replace(cookie.Value, ".", ".x", 1)
+
+	other := newRig(t, nil)
+	otherStart := other.do(http.MethodGet, "/auth/github/start", nil)
+	otherState := mustQuery(t, otherStart.Header().Get("Location")).Get("state")
+
+	for name, tc := range map[string]struct {
+		state  string
+		cookie *http.Cookie
+	}{
+		"no cookie":                 {state, nil},
+		"another state":             {"not-the-state", cookie},
+		"a forged seal":             {state, &forged},
+		"another process's sign-in": {otherState, cookiesOf(otherStart)["__Host-billet-signin"]},
+	} {
+		cb := r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(tc.state),
+			func(req *http.Request) {
+				if tc.cookie != nil {
+					req.AddCookie(tc.cookie)
+				}
+			})
+		if cb.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d", name, cb.Code)
+		}
+	}
+
+	r.clock.advance(11 * time.Minute)
+	late := r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(cookie) })
+	if late.Code != http.StatusBadRequest {
+		t.Errorf("a sign-in past its life: %d", late.Code)
+	}
+
+	if n := r.gh.asked(); n != 0 {
+		t.Errorf("callbacks this process did not begin asked GitHub %d times", n)
+	}
+}
+
+// A SIGN-IN SENDS ITS PERSON BACK TO A PATH ON THIS ORIGIN AND NOWHERE ELSE.
+func TestASignInReturnsOnlyToThisOrigin(t *testing.T) {
+	t.Parallel()
+
+	for ret, want := range map[string]string{"/jobs/x": "/jobs/x", "//evil.example": "/",
+		"https://evil.example": "/", "/\\evil": "/", "": "/"} {
+		if got := returnPath(ret); got != want {
+			t.Errorf("returnPath(%q) = %q; want %q", ret, got, want)
+		}
+	}
+}
+
+// NO CREDENTIAL IS REFUSED, AND TWO ARE TOO, before anything is read.
+func TestARequestNeedsExactlyOneCredential(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", nil); rec.Code != http.StatusUnauthorized {
+		t.Errorf("no credential: %d", rec.Code)
+	}
+
+	b := r.signIn()
+	both := r.do(http.MethodGet, "/api/v1/jobs", func(req *http.Request) {
+		b.send(req)
+		req.Header.Set("Authorization", "Bearer x.y.z")
+	})
+	if both.Code != http.StatusBadRequest || r.issuer.verified != 0 {
+		t.Errorf("a cookie and a bearer: %d after %d verifications", both.Code, r.issuer.verified)
+	}
+}
+
+// A SESSION ROW THAT CANNOT BE READ IS COULD-NOT-TELL, AND A SESSION THAT CANNOT
+// BE WRITTEN SIGNS NOBODY IN.
+func TestAStoreThatCannotAnswerRefusesAsUnknown(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	r.store.mu.Lock()
+	r.store.readErr = errors.New("ledger busy")
+	r.store.mu.Unlock()
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", b.send); rec.Code != http.StatusServiceUnavailable ||
+		cookiesOf(rec)["__Host-billet-session"] != nil {
+		t.Errorf("an unreadable session: %d, cookies %v", rec.Code, cookiesOf(rec))
+	}
+
+	w := newRig(t, nil)
+	w.store.createErr = errors.New("ledger busy")
+	start := w.do(http.MethodGet, "/auth/github/start", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	cb := w.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(cookiesOf(start)["__Host-billet-signin"]) })
+	if cb.Code != http.StatusServiceUnavailable || cookiesOf(cb)["__Host-billet-session"] != nil {
+		t.Errorf("an unwritable session: %d, cookies %v", cb.Code, cookiesOf(cb))
+	}
+}
+
+// A SESSION ENDED ANYWHERE IS REFUSED ON ITS NEXT REQUEST, and so is one past its
+// expiry.
+func TestAnEndedOrExpiredSessionIsRefusedOnItsNextRequest(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	if _, err := r.store.End(t.Context(), r.store.only().ID, EndRevoked, "root"); err != nil {
+		t.Fatal(err)
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", b.send); rec.Code != http.StatusUnauthorized ||
+		cookiesOf(rec)["__Host-billet-session"].MaxAge >= 0 {
+		t.Errorf("a revoked session: %d", rec.Code)
+	}
+
+	e := newRig(t, nil)
+	eb := e.signIn()
+	e.clock.advance(12 * time.Hour)
+	if rec := e.do(http.MethodGet, "/api/v1/jobs", eb.send); rec.Code != http.StatusUnauthorized {
+		t.Errorf("an expired session: %d", rec.Code)
+	}
+}
+
+// A REVOCATION ENDS THE REQUESTS ITS SESSION AUTHORISED, through the watch, and
+// an idle edge reads nothing.
+func TestARevocationEndsWhatTheSessionAuthorised(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+
+		reads := &countingStore{memStore: r.store}
+		r.srv.opts.Store = reads
+		go r.srv.Watch(ctx)
+
+		time.Sleep(10 * watchEvery)
+		synctest.Wait()
+		if n := reads.endedSince(); n != 0 {
+			t.Fatalf("an idle edge read the store %d times", n)
+		}
+
+		b := r.signIn()
+		done := make(chan int, 1)
+		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", b.send).Code }()
+		<-r.api.entered
+
+		if _, err := r.store.End(t.Context(), r.store.only().ID, EndRevoked, "root"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * watchEvery)
+		synctest.Wait()
+
+		select {
+		case <-r.api.ended:
+		default:
+			t.Fatal("the request the revoked session authorised is still running")
+		}
+		<-done
+		if reads.endedSince() == 0 {
+			t.Error("the watch never asked the store what ended")
+		}
+		stop()
+	})
+}
+
+type countingStore struct {
+	*memStore
+	mu sync.Mutex
+	n  int
+}
+
+func (c *countingStore) EndedSince(ctx context.Context, since time.Time, limit int) ([]EndedSession, error) {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+
+	return c.memStore.EndedSince(ctx, since, limit)
+}
+
+func (c *countingStore) endedSince() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.n
+}
+
+// WHAT A PERSON MAY SEE IS READ AGAIN AFTER THE RECHECK: a narrower answer
+// narrows the grant and ends what the wider one authorised; an answer GitHub
+// does not give refuses the request and keeps the session; GitHub refusing the
+// token, or the person seeing nothing served, ends the session.
+func TestWhatAPersonMaySeeIsReadAgain(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/api", "acme/web"} })
+	b := r.signIn()
+
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/web"} })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); !strings.Contains(rec.Body.String(), `"acme/api","acme/web"`) {
+		t.Fatalf("within the recheck the grant changed: %s", rec.Body)
+	}
+
+	r.clock.advance(6 * time.Minute)
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); !strings.Contains(rec.Body.String(), `["acme/web"]`) {
+		t.Errorf("after the recheck the grant is %s; want acme/web alone", rec.Body)
+	}
+
+	r.clock.advance(6 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = errors.New("502") })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusServiceUnavailable ||
+		!r.store.only().EndedAt.IsZero() {
+		t.Errorf("a recheck GitHub did not answer: %d, ended %v; want 503 and the session kept", rec.Code,
+			r.store.only().EndedAt)
+	}
+
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = github.ErrSignInAgain })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized ||
+		codeOf(rec) != "sign_in_again" || r.store.only().EndedAt.IsZero() {
+		t.Errorf("a token GitHub refused: %d %s, ended %v", rec.Code, codeOf(rec), r.store.only().EndedAt)
+	}
+
+	n := newRig(t, nil)
+	nb := n.signIn()
+	n.clock.advance(6 * time.Minute)
+	n.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
+	if rec := n.do(http.MethodGet, "/api/v1/x", nb.send); rec.Code != http.StatusForbidden || n.store.only().EndedAt.IsZero() {
+		t.Errorf("a person who sees nothing served any more: %d, ended %v", rec.Code, n.store.only().EndedAt)
+	}
+}
+
+// A TOKEN NEAR ITS EXPIRY IS REFRESHED BEFORE THE RECHECK READS WITH IT, and a
+// refresh GitHub refuses ends the session.
+func TestAnExpiringTokenIsRefreshed(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.gh.set(func(f *fakeGitHub) { f.expiresIn = 8 * time.Minute })
+	b := r.signIn()
+
+	r.clock.advance(7*time.Minute + 30*time.Second)
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusOK || r.gh.refreshed != 1 {
+		t.Errorf("%d after %d refreshes; want 200 after one", rec.Code, r.gh.refreshed)
+	}
+
+	r.clock.advance(70 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.refreshErr = github.ErrSignInAgain })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized || codeOf(rec) != "sign_in_again" {
+		t.Errorf("a refresh GitHub refused: %d %s", rec.Code, codeOf(rec))
+	}
+}
+
+// A RESTARTED EDGE HOLDS NO GITHUB PERSON'S TOKEN, so their session asks them to
+// sign in again rather than being trusted on its row; an issuer's session is
+// rebuilt from the issuer's grant.
+func TestARestartAsksAGitHubPersonToSignInAgain(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	r.restart(t.Context(), r.clock.Now)
+
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized || codeOf(rec) != "sign_in_again" {
+		t.Errorf("a GitHub session after a restart: %d %s", rec.Code, codeOf(rec))
+	}
+
+	o := newRig(t, nil)
+	ob := o.signInOIDC(time.Hour)
+	o.restart(t.Context(), o.clock.Now)
+	if rec := o.do(http.MethodGet, "/api/v1/x", ob.send); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `"acme/infra"`) {
+		t.Errorf("an issuer's session after a restart: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func (r *rig) signInOIDC(tokenLife time.Duration) signedIn {
+	r.t.Helper()
+
+	r.issuer.mu.Lock()
+	r.issuer.claims.Expiry = r.clock.Now().Add(tokenLife)
+	r.issuer.mu.Unlock()
+
+	start := r.do(http.MethodGet, "/auth/oidc/corp/start", nil)
+	if start.Code != http.StatusFound {
+		r.t.Fatalf("oidc start: %d %s", start.Code, start.Body)
+	}
+	state := mustQuery(r.t, start.Header().Get("Location")).Get("state")
+	cb := r.do(http.MethodGet, "/auth/oidc/corp/callback?code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(cookiesOf(start)["__Host-billet-signin"]) })
+	if cb.Code != http.StatusSeeOther {
+		r.t.Fatalf("oidc callback: %d %s", cb.Code, cb.Body)
+	}
+	c := cookiesOf(cb)
+
+	return signedIn{session: c["__Host-billet-session"].Value, csrf: c["__Host-billet-csrf"].Value}
+}
+
+// A SIGN-IN THROUGH AN ISSUER LASTS NO LONGER THAN ITS ID TOKEN, and sees the
+// issuer's grant within what is served.
+func TestAnIssuersSessionEndsWithItsToken(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signInOIDC(time.Hour)
+	if s := r.store.only(); s.Kind != webauth.KindOIDC || s.Subject != "u-1" || s.Issuer != "https://idp.example.com" ||
+		!s.ExpiresAt.Equal(r.clock.Now().Add(time.Hour)) {
+		t.Errorf("session = %+v; want one ending with the token, in an hour", s)
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); !strings.Contains(rec.Body.String(), `"acme/infra"`) {
+		t.Errorf("the issuer's grant: %s", rec.Body)
+	}
+}
+
+// SIGNING OUT IS A MUTATION: it needs this origin and the session's own CSRF
+// token, and ends the session for every request after.
+func TestSigningOutNeedsTheOriginAndTheSessionsCSRF(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	other := newRig(t, nil).signIn()
+
+	for name, edit := range map[string]func(*http.Request){
+		"no origin": func(req *http.Request) { req.Header.Set(webauth.CSRFHeader, b.csrf) },
+		"another origin": func(req *http.Request) {
+			req.Header.Set("Origin", "https://evil.example")
+			req.Header.Set(webauth.CSRFHeader, b.csrf)
+		},
+		"no csrf": func(req *http.Request) { req.Header.Set("Origin", origin) },
+		"another session's": func(req *http.Request) {
+			req.Header.Set("Origin", origin)
+			req.Header.Set(webauth.CSRFHeader, other.csrf)
+		},
+	} {
+		rec := r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) { b.send(req); edit(req) })
+		if rec.Code != http.StatusForbidden || !r.store.only().EndedAt.IsZero() {
+			t.Errorf("%s: %d, ended %v", name, rec.Code, r.store.only().EndedAt)
+		}
+	}
+
+	rec := r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
+		b.send(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	})
+	if rec.Code != http.StatusNoContent || r.store.only().EndedAt.IsZero() {
+		t.Fatalf("signing out: %d", rec.Code)
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized {
+		t.Errorf("after signing out: %d", rec.Code)
+	}
+	if rec := r.do(http.MethodGet, "/auth/sign-out", b.send); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("signing out by GET: %d", rec.Code)
+	}
+}
+
+// A BEARER TOKEN FROM A CONFIGURED ISSUER IS ACCEPTED WITH THE ISSUER'S GRANT;
+// one naming any other issuer is refused before anyone is asked, one the issuer
+// refuses is refused, and one the issuer could not be asked about is
+// could-not-tell.
+func TestABearerTokenIsJudgedByItsOwnIssuer(t *testing.T) {
+	t.Parallel()
+
+	token := func(iss string) string {
+		payload, _ := json.Marshal(map[string]string{"iss": iss})
+
+		return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+	}
+
+	r := newRig(t, nil)
+	r.issuer.claims.Expiry = r.clock.Now().Add(time.Hour)
+	bearer := func(raw string) func(*http.Request) {
+		return func(req *http.Request) { req.Header.Set("Authorization", "Bearer "+raw) }
+	}
+
+	ok := r.do(http.MethodGet, "/api/v1/x", bearer(token("https://idp.example.com")))
+	if ok.Code != http.StatusOK || !strings.Contains(ok.Body.String(), `"subject":"u-1"`) ||
+		!strings.Contains(ok.Body.String(), `"acme/infra"`) {
+		t.Errorf("a configured issuer's token: %d %s", ok.Code, ok.Body)
+	}
+
+	before := r.issuer.verified
+	if rec := r.do(http.MethodGet, "/api/v1/x", bearer(token("https://other.example"))); rec.Code != http.StatusUnauthorized ||
+		r.issuer.verified != before {
+		t.Errorf("an unconfigured issuer's token: %d after %d verifications", rec.Code, r.issuer.verified-before)
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/x", bearer("not-a-jwt")); rec.Code != http.StatusUnauthorized {
+		t.Errorf("not a token: %d", rec.Code)
+	}
+
+	r.issuer.mu.Lock()
+	r.issuer.verifyErr = oidc.ErrRefused
+	r.issuer.mu.Unlock()
+	if rec := r.do(http.MethodGet, "/api/v1/x", bearer(token("https://idp.example.com"))); rec.Code != http.StatusUnauthorized {
+		t.Errorf("a refused token: %d", rec.Code)
+	}
+
+	r.issuer.mu.Lock()
+	r.issuer.verifyErr = oidc.ErrUnavailable
+	r.issuer.mu.Unlock()
+	if rec := r.do(http.MethodGet, "/api/v1/x", bearer(token("https://idp.example.com"))); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("an issuer that could not be asked: %d", rec.Code)
+	}
+}

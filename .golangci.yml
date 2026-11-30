@@ -815,9 +815,82 @@ linters:
             - "!${config-path}/internal/jobrecord/**"
             - "!${config-path}/internal/ops/fleetops/**"
             - "!${config-path}/internal/api/**"
+            - "!${config-path}/internal/app/**"
           deny:
             - pkg: "github.com/junioryono/billet/internal/jobrecord$"
               desc: "A job's record carries the guest's decoded report: only the command family that prints a job and the API that serves it read one (ADR-034)."
+
+        # THE EDGE'S WORDS ARE A LEAF (ADR-034, ADR-035). Who a request is for, what
+        # they may see, the secrets a browser holds and the checks on them: the edge,
+        # the API and the assembly all name them, so they import nothing of billet's
+        # and reach no network and no ledger.
+        webauth:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/webauth/**"
+          allow:
+            - $gostd
+
+        # TRUST IN AN ISSUER READS THE ISSUER AND NOTHING ELSE. internal/oidc fetches
+        # an issuer's discovery document and keys and verifies its tokens; what a
+        # verified subject may see is the edge's to decide, so it imports nothing of
+        # billet's, and the JWT library only here.
+        oidc:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/oidc/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/golang-jwt/jwt/v4$
+
+        # THE API READS AND DECIDES NOTHING ELSE. It serves the jobs the allocator
+        # lists and the record jobrecord builds, to whom the request's grant says may
+        # see them; it opens no ledger, reaches no network and writes nothing.
+        api:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/api/*.go"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/alloc$
+            - github.com/junioryono/billet/internal/jobrecord$
+            - github.com/junioryono/billet/internal/webauth$
+
+        # THE EDGE IS HANDED WHAT IT REACHES. It authenticates through the sign-in
+        # App's client and the issuers, keeps sessions through a store the assembly
+        # gives it over the ledger, and mounts the API: those, and nothing that could
+        # schedule, dispatch or open the ledger itself.
+        edge:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/edge/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sync/singleflight$
+            - github.com/junioryono/billet/internal/api$
+            - github.com/junioryono/billet/internal/github$
+            - github.com/junioryono/billet/internal/oidc$
+            - github.com/junioryono/billet/internal/webauth$
+
+        # THE SCHEMA'S GENERATOR IS THE BUILD'S AND THE TESTS'. internal/openapi reads
+        # Go source with go/parser to describe the API, and nothing in the binary may
+        # carry it: only scripts/ and tests name it, or apischema, which wraps it.
+        openapiconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/openapi/**"
+            - "!${config-path}/internal/api/apischema/**"
+            - "!${config-path}/scripts/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/openapi$"
+              desc: "The OpenAPI generator is the build's and the tests' (scripts/openapigen); the binary embeds what it wrote."
+            - pkg: "github.com/junioryono/billet/internal/api/apischema$"
+              desc: "The OpenAPI generator is the build's and the tests' (scripts/openapigen); the binary embeds what it wrote."
 
         # THE BYTE FORMATTER IS A LEAF. The command line and the job record both
         # word a size through it: the standard library only.
