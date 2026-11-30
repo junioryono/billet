@@ -124,6 +124,18 @@ cat >"$work/site.yml" <<'EOF'
         fail_msg: >-
           The role did not reach its GitHub App key preflight, so a converge
           that succeeded here proves nothing about the policy.
+    # A SHARING CASE PROVES THE ROLE SAW THE SHARER AS ONE, and gave it no key
+    # fact of its own; every other case passes no expectation.
+    - name: Prove the role told a sharing target from one holding its own key
+      ansible.builtin.assert:
+        that:
+          - (expected_sharing | default(-1) | int) < 0
+            or ((billet_github_sharing_targets | default([]) | length) == (expected_sharing | int)
+                and (billet_github_target_keys | length) == 0)
+        fail_msg: >-
+          The role recorded {{ billet_github_sharing_targets | default([]) | length }} sharing
+          targets and {{ billet_github_target_keys | length }} key facts, and this case
+          expected {{ expected_sharing | default('none') }} sharing and no key fact.
 EOF
 
 # expect: the word "pass", or a fragment the refusal must contain.
@@ -317,6 +329,39 @@ EOF
     run_play "$name" "$expect" "$@"
 }
 
+# run_sharing_case is run_case for a further target served by the github block's
+# App (`app: default`), which names no key path of its own: the role must give it
+# no key fact, and refuse a key passed for it, which billet would never read.
+run_sharing_case() {
+    name=$1; supply=$2; expect=$3
+
+    case $supply in
+        yes|no) ;;
+        *) echo "key-policy-check: $name: supply must be yes or no, got '$supply'" >&2; exit 1 ;;
+    esac
+
+    rm -rf "$work/gv"; mkdir -p "$work/gv"
+    cp "$work/base.yml" "$work/gv/all.yml"
+
+    cat >>"$work/gv/all.yml" <<EOF
+  targets:
+    - name: gadgets
+      repository: key-policy-check/gadgets
+      app: default
+EOF
+    if [ "$(grep -Fc -- "app: default" "$work/gv/all.yml")" != 1 ]; then
+        echo "key-policy-check: $name: the fixture does not name the shared App exactly once" >&2
+        exit 1
+    fi
+
+    set -- -e "expected_key_path=$owned" -e "billet_github_private_key_src=$key" -e expected_sharing=1
+    if [ "$supply" = yes ]; then
+        set -- "$@" -e "{\"billet_github_target_key_srcs\": {\"gadgets\": \"$key\"}}"
+    fi
+
+    run_play "$name" "$expect" "$@"
+}
+
 target_owned=/etc/billet/app-private-key-personal.pem
 target_foreign=$work/operator/personal-key.pem
 target_absent_says="no readable file is there for target personal"
@@ -378,6 +423,14 @@ run_target_case "target foreign path, regular file"      "$target_foreign" no  p
 
 rm -rf "$work/operator"; mkdir -p "$work/operator"; : >"$target_foreign"
 run_target_case "target foreign path, source supplied"   "$target_foreign" yes "$target_source_says"
+
+# A TARGET SHARING THE GITHUB BLOCK'S APP names no key: it converges with nothing
+# supplied, and a key passed for it is refused rather than installed unread.
+rm -rf "$work/operator"; mkdir -p "$work/operator"
+run_sharing_case "sharing target, nothing supplied"      no  pass
+
+rm -rf "$work/operator"; mkdir -p "$work/operator"
+run_sharing_case "sharing target, key supplied"          yes "holds no key of its own, so billet never reads"
 
 # A DEPLOYMENT ON A TOKEN BROKER names no key anywhere, and that is the config working: the
 # github block's assertions are about a key this host is told not to have.
