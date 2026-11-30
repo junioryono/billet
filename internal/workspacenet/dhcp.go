@@ -74,6 +74,7 @@ const (
 	optServerID   = 54
 	optRenewal    = 58
 	optRebinding  = 59
+	optClientID   = 61
 	optEnd        = 255
 )
 
@@ -186,7 +187,7 @@ func (m message) encode() []byte {
 	// IN A FIXED ORDER, the message type first as RFC 2131 4.1 asks, so a reply's bytes
 	// are a function of the request and the lease.
 	for _, code := range []byte{optType, optServerID, optLeaseTime, optRenewal, optRebinding, optSubnetMask,
-		optRouter, optDNS} {
+		optRouter, optDNS, optClientID} {
 		if v, ok := m.options[code]; ok {
 			b = append(b, code, byte(len(v)))
 			b = append(b, v...)
@@ -244,6 +245,13 @@ func (l Lease) reply(req message) (message, netip.AddrPort, bool) {
 	out := message{
 		op: bootReply, htype: req.htype, hlen: req.hlen, xid: req.xid, flags: req.flags, chaddr: req.chaddr,
 		options: map[byte][]byte{optType: {answer}, optServerID: addr4(server)},
+	}
+
+	// THE CLIENT'S IDENTIFIER, ECHOED, as RFC 6842 asks of a server, NAK included: the
+	// guest's networkd sends one (ClientIdentifier=mac in the image), and a client may
+	// match a reply by it. Bounded by the option's own length byte.
+	if id, ok := req.options[optClientID]; ok && len(id) > 0 {
+		out.options[optClientID] = bytes.Clone(id)
 	}
 
 	// A NAK IS BROADCAST, and holds nothing but its type and the server's (RFC 2131 4.3.2):

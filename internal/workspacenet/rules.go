@@ -118,9 +118,12 @@ func NamespaceScript(b Binding) (string, error) {
 	rule("input", "iifname %s udp sport 68 udp dport 67 accept", guest)
 
 	line("add chain %s output { type filter hook output priority filter; policy accept; }", namespaceTable)
+	// COUNTED, AND FIRST, so the namespace says whether its guest has been answered: the
+	// reply to a renewal sent to the gateway is an established connection's, which the
+	// next rule would otherwise take uncounted (measured with a real fork, 2026-11-30).
+	rule("output", "oifname %s udp sport 67 udp dport 68 counter accept", guest)
 	rule("output", "oifname %s ct state established,related accept", guest)
 	rule("output", "oifname %s tcp dport @previews ct state new accept", guest)
-	rule("output", "oifname %s udp sport 67 udp dport 68 accept", guest)
 	rule("output", "oifname %s drop", guest)
 
 	return s.String(), nil

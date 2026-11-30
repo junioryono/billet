@@ -5,13 +5,17 @@ package firecracker
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -90,8 +94,9 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	})
 
 	// A GUEST THAT SERVES HTTP ON THE PREVIEW PORT, started by the agent like any
-	// command, still serving when it is captured and in every fork after.
-	serve := []string{"/bin/bash", "-c", "cd /tmp && exec python3 -m http.server 8080 --bind 0.0.0.0"}
+	// command, still serving when it is captured and in every fork after, and reporting
+	// there what only the guest can see (workspaceReporter).
+	serve := []string{"/bin/bash", "-c", workspaceReporter}
 
 	if _, err := p.Launch(t.Context(), provider.Spec{
 		Name: builder, Image: env.image, VCPU: 2, Memory: 1 * config.GiB, Command: serve,
@@ -194,6 +199,43 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 		t.Logf("the relay's first answer from %s took %s", name, time.Since(began).Round(time.Millisecond))
 	}
 
+	// WHAT THE FORK ITSELF SEES, read twice through the relay so the second is the fork's
+	// own and not a page the golden left: its loop has gone round since, its address is
+	// the golden's, its lease was renewed by the namespace (its lifetime refreshed, which
+	// a lease left to run out would not be, and the namespace's DHCP rule counting the
+	// reply), a name on its list resolved and was reached, and an address nothing
+	// answered was refused.
+	first := workspaceStatus(t, p, names[0])
+	time.Sleep(25 * time.Second)
+	second := workspaceStatus(t, p, names[0])
+
+	t.Logf("the fork reported %v, then %v", first, second)
+
+	if first["n"] == "" || first["n"] == second["n"] {
+		t.Errorf("the fork's loop did not go round between two reads (%q, then %q): these are not its own", first["n"],
+			second["n"])
+	}
+
+	if !strings.HasPrefix(second["addr"], record.Network.Address+"/") {
+		t.Errorf("the fork holds %q, want the golden's %s", second["addr"], record.Network.Address)
+	}
+
+	if lft, err := strconv.Atoi(second["lft"]); err != nil || lft < 3585 {
+		t.Errorf("the fork's address has %q seconds left 25 s after its restore: its lease was not renewed", second["lft"])
+	}
+
+	if replies := namespaceDHCPReplies(t, p.workspaces.get(names[0])); replies == 0 {
+		t.Error("the namespace's DHCP rule counted no reply to its guest")
+	}
+
+	if second["listed"] == "" || second["listed"] == "000" {
+		t.Errorf("the fork reached its listed name with %q, want an HTTP answer", second["listed"])
+	}
+
+	if second["hard"] != "000" {
+		t.Errorf("the fork reached an address nothing admitted with %q, want it refused", second["hard"])
+	}
+
 	// AND NOTHING ELSE: not another port, by DialWorkspace or by a socket the namespace's
 	// own rule refuses.
 	if _, err := p.DialWorkspace(t.Context(), names[0], 22); !errors.Is(err, provider.ErrPortNotPermitted) {
@@ -249,6 +291,120 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 			t.Errorf("after Destroy, %s is present %v (%v)", links[i].Host, present, err)
 		}
 	}
+}
+
+// workspaceReporter is the golden's command: an HTTP server on the preview port over
+// /tmp/ws, and a loop that renews the guest's DHCP lease and writes to /tmp/ws/status
+// what the guest sees: a counter, its address and the seconds left on it, and the HTTP
+// status of a name on its list (example.com) and of an address nothing answered
+// (1.1.1.1), 000 when refused. As the runner account, which may sudo in the image.
+//
+// THE GUEST'S RESOLVER CACHE IS FLUSHED BEFORE EACH LOOKUP: a fork resumes with whatever
+// the golden's resolver cached, and an address answered from that cache never passes
+// the workspace's resolver, so its list never admits it.
+const workspaceReporter = `mkdir -p /tmp/ws && cd /tmp/ws
+python3 -m http.server 8080 --bind 0.0.0.0 >/dev/null 2>&1 &
+n=0
+while :; do
+	n=$((n+1))
+	sudo -n networkctl renew eth0 >/dev/null 2>&1
+	sleep 1
+	line=$(ip -4 -o addr show dev eth0)
+	addr=$(printf '%s' "$line" | awk '{print $4}')
+	lft=$(printf '%s' "$line" | sed -n 's/.*valid_lft \([0-9]*\)sec.*/\1/p')
+	sudo -n resolvectl flush-caches >/dev/null 2>&1
+	listed=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 https://example.com/ || true)
+	hard=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 https://1.1.1.1/ || true)
+	printf 'n=%s\naddr=%s\nlft=%s\nlisted=%s\nhard=%s\n' "$n" "$addr" "$lft" "$listed" "$hard" >.status
+	mv .status status
+	sleep 1
+done`
+
+// workspaceStatus reads /status from a fork's preview port through the relay.
+func workspaceStatus(t *testing.T, p *Provider, name string) map[string]string {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	conn, err := p.DialWorkspace(ctx, name, 8080)
+	if err != nil {
+		t.Fatalf("DialWorkspace(%s): %v", name, err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second)) //nolint:errcheck // the read fails without it
+
+	if _, err := fmt.Fprint(conn, "GET /status HTTP/1.0\r\nHost: preview\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read %s's status: %v", name, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("%s's status: %d %q, %v", name, resp.StatusCode, body, err)
+	}
+
+	status := map[string]string{}
+
+	for line := range strings.SplitSeq(string(body), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			status[k] = v
+		}
+	}
+
+	return status
+}
+
+// namespaceDHCPReplies is how many DHCP replies a workspace's namespace has counted
+// toward its guest.
+func namespaceDHCPReplies(t *testing.T, w *workspaceNet) int64 {
+	t.Helper()
+
+	if w == nil {
+		t.Fatal("no namespace is held for the fork")
+	}
+
+	out, err := exec.CommandContext(t.Context(), nsenterBinary, "--net="+w.ns.Path(), "--", "nft", "-j", "list",
+		"chain", "inet", "billet_ws", "output").Output()
+	if err != nil {
+		t.Fatalf("list the namespace's output chain: %v", err)
+	}
+
+	var doc struct {
+		Nftables []struct {
+			Rule *struct {
+				Expr []map[string]any `json:"expr"`
+			} `json:"rule"`
+		} `json:"nftables"`
+	}
+
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, entry := range doc.Nftables {
+		if entry.Rule == nil || !strings.Contains(fmt.Sprint(entry.Rule.Expr), "68") {
+			continue
+		}
+
+		for _, expr := range entry.Rule.Expr {
+			if c, ok := expr["counter"].(map[string]any); ok {
+				if packets, ok := c["packets"].(float64); ok {
+					return int64(packets)
+				}
+			}
+		}
+	}
+
+	t.Fatalf("the namespace's output chain has no counted DHCP reply rule: %s", out)
+
+	return 0
 }
 
 // publishedRecord reads a published snapshot's compatibility record.

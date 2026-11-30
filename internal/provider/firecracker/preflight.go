@@ -92,6 +92,12 @@ func (p *Provider) CheckHost(ctx context.Context, needsRootResize bool) (HostRep
 		return report, err
 	}
 
+	if p.pool.IsValid() {
+		if err := p.checkPoolRoutes(ctx); err != nil {
+			return report, err
+		}
+	}
+
 	// REPORTED HERE, NEVER FATAL HERE: accounting is monitoring's, and a host
 	// without it launches exactly as it always has. A node with node.monitoring
 	// is refused by RequireJobAccounting instead.

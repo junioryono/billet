@@ -131,6 +131,43 @@ func TestTheGuestIsGrantedItsGoldensAddress(t *testing.T) {
 	}
 }
 
+// THE CLIENT'S IDENTIFIER IS ECHOED (RFC 6842), granted or refused, and a request that
+// sends none is answered with none: the guest's networkd sends one keyed on its MAC.
+func TestTheClientsIdentifierIsEchoed(t *testing.T) {
+	t.Parallel()
+
+	l := aLease()
+	id := append([]byte{1}, guestMAC...)
+
+	for name, raw := range map[string][]byte{
+		"granted": request(dhcpRequest, guestMAC, l.Address, option(61, id...)),
+		"refused": request(dhcpRequest, guestMAC, netip.MustParseAddr("172.31.0.99"), option(61, id...)),
+	} {
+		req, err := parseMessage(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reply, _, ok := l.reply(req)
+		if !ok {
+			t.Fatalf("%s: not answered", name)
+		}
+
+		if got := replyOption(t, reply.encode(), 61); !bytes.Equal(got, id) {
+			t.Errorf("%s: the reply's client identifier is % x, want % x", name, got, id)
+		}
+	}
+
+	req, err := parseMessage(request(dhcpRequest, guestMAC, l.Address))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if reply, _, _ := l.reply(req); replyOption(t, reply.encode(), 61) != nil {
+		t.Error("a request with no client identifier was answered with one")
+	}
+}
+
 // ANY OTHER ADDRESS IS REFUSED, BY BROADCAST, so the guest discovers and is offered its
 // own; another guest's request, another server's, and what changes nothing are not
 // answered at all.

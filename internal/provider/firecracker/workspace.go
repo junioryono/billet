@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -148,6 +149,12 @@ func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snaps
 
 	if err := spec.Workspace.Check(); err != nil {
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s: %w", spec.Name, err)
+	}
+
+	// AT EVERY RESTORE, since a route an overlay adds after the node started shadows a
+	// range as surely as one it had then.
+	if err := p.checkPoolRoutes(ctx); err != nil {
+		return goldenNetwork{}, err
 	}
 
 	if err := p.ensureHostRules(ctx); err != nil {
@@ -884,6 +891,55 @@ func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefi
 				return fmt.Errorf("firecracker: node.firecracker.workspace_network %s overlaps %s on %s, so a "+
 					"workspace's veth would take an address this host already routes", pool, prefix, name)
 			}
+		}
+	}
+
+	return nil
+}
+
+// checkPoolRoutes refuses a workspace range that overlaps a route this host has in any
+// table, but its default route and a workspace veth's own.
+//
+// ROUTES AS WELL AS ADDRESSES, because an overlay holds a /32 and routes a wider range
+// through it, often in a table of its own (the reference node's mesh routes 10.0.0.0/16
+// and 100.96.0.0/12 from table 65743 through a device holding one address, measured
+// 2026-11-30): a range inside it passes an address check and shadows its peers.
+func (p *Provider) checkPoolRoutes(ctx context.Context) error {
+	out, err := p.run(ctx, ipBinary, []string{"-4", "-j", "route", "show", "table", "all"})
+	if err != nil {
+		return fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s overlaps this "+
+			"host's routes: %w", p.pool, err)
+	}
+
+	var routes []struct {
+		Dst string `json:"dst"`
+		Dev string `json:"dev"`
+	}
+
+	if err := json.Unmarshal(out, &routes); err != nil {
+		return fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s overlaps this "+
+			"host's routes: read ip's listing: %w", p.pool, err)
+	}
+
+	for _, r := range routes {
+		if r.Dst == "default" || strings.HasPrefix(r.Dev, workspacenet.LinkPrefix) {
+			continue
+		}
+
+		dst, err := netip.ParsePrefix(r.Dst)
+		if err != nil {
+			addr, addrErr := netip.ParseAddr(r.Dst)
+			if addrErr != nil {
+				return fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s overlaps "+
+					"this host's routes: a route to %q", p.pool, bounded(r.Dst))
+			}
+
+			dst = netip.PrefixFrom(addr, addr.BitLen())
+		}
+
+		if dst.Overlaps(p.pool) {
+			return fmt.Errorf("firecracker: node.firecracker.workspace_network %s overlaps the route to %s via %s, so "+
+				"a workspace's veth would shadow what that route reaches", p.pool, dst, bounded(r.Dev))
 		}
 	}
 

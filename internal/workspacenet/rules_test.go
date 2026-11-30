@@ -40,9 +40,11 @@ func TestTheNamespaceRulesAdmitOnlyWhatAWorkspaceNeeds(t *testing.T) {
 		`input iifname "lo" accept`,
 		"input ct state established,related accept",
 		`input iifname "bt-7" udp sport 68 udp dport 67 accept`,
+		// THE DHCP REPLY FIRST, so the reply to a renewal, an established connection's, is
+		// counted rather than taken by the rule after it.
+		`output oifname "bt-7" udp sport 67 udp dport 68 counter accept`,
 		`output oifname "bt-7" ct state established,related accept`,
 		`output oifname "bt-7" tcp dport @previews ct state new accept`,
-		`output oifname "bt-7" udp sport 67 udp dport 68 accept`,
 		`output oifname "bt-7" drop`,
 	} {
 		i := strings.Index(s, want)
