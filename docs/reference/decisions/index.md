@@ -41,6 +41,7 @@ adr-033-root-disks-on-a-local-thin-pool
 adr-034-untrusted-docker-on-private-pools
 adr-035-control-plane-api
 adr-036-sign-in
+adr-037-docker-tier-runs-the-guest-image
 ```
 
 | Record | Decides |
@@ -81,3 +82,4 @@ adr-036-sign-in
 | [ADR-034](adr-034-untrusted-docker-on-private-pools.md) | why a Docker node may run untrusted work when its operator accepts the shared kernel, and only for a pool GitHub proves private before every registration |
 | [ADR-035](adr-035-control-plane-api.md) | why the control plane's HTTP API sits behind an edge of its own, off by default and served by the controller only, what authenticates a request and what a repository reader is shown, and why the Go types are the schema |
 | [ADR-036](adr-036-sign-in.md) | why a person signs in with a sign-in GitHub App of the deployment's own rather than the runner App or an OAuth App, why sessions are kept as hashes and the person's GitHub token only in memory, how a revocation ends what a session authorised, and how a configured issuer is trusted |
+| [ADR-037](adr-037-docker-tier-runs-the-guest-image.md) | why a Docker node makes its runner container from billet's signed guest image itself rather than billet publishing one, why it carries the whole toolset under the name a Firecracker tier uses, why `@verified` resolves by image id and never pulls, and why what a deployment accepts is completed in a container and flattened |

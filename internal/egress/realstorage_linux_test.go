@@ -151,7 +151,7 @@ func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest
 
 	sh(t, "nft", "-f", path)
 
-	if err := checkStorageGuard(t.Context(), runNft, BridgePort, storage, guest); err != nil {
+	if err := checkStorageGuard(t.Context(), runNft, BridgePort, storage, guest, nil); err != nil {
 		t.Fatalf("the role's rendered guard is refused: %v", err)
 	}
 
@@ -185,7 +185,7 @@ func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest
 
 	// AND A WORKSPACE'S: the drop for every veth, read from the same kernel's listing of
 	// the whole table, proves its storage network, and the guard without it does not.
-	if err := checkStorageGuard(t.Context(), runNft, Routed, storage, guest); err != nil {
+	if err := checkStorageGuard(t.Context(), runNft, Routed, storage, guest, nil); err != nil {
 		t.Fatalf("the role's rendered guard is refused for a workspace: %v", err)
 	}
 
@@ -204,14 +204,14 @@ func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest
 
 	sh(t, "nft", "delete", "rule", "inet", "billet_guard", "forward", "handle", workspaceHandle)
 
-	if err := checkStorageGuard(t.Context(), runNft, Routed, storage, guest); err == nil ||
+	if err := checkStorageGuard(t.Context(), runNft, Routed, storage, guest, nil); err == nil ||
 		!strings.Contains(err.Error(), WorkspaceStorageUnmarkedComment) {
 		t.Fatalf("the rendered guard without its drop for the veths answered %v for a workspace", err)
 	}
 
 	sh(t, "nft", "delete", "rule", "inet", "billet_guard", "forward", "handle", handle)
 
-	if err := checkStorageGuard(t.Context(), runNft, BridgePort, storage, guest); err == nil ||
+	if err := checkStorageGuard(t.Context(), runNft, BridgePort, storage, guest, nil); err == nil ||
 		!strings.Contains(err.Error(), StorageUnmarkedComment) {
 		t.Fatalf("the rendered guard without its unmarked drop answered %v", err)
 	}
