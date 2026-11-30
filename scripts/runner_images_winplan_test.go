@@ -781,7 +781,7 @@ func TestTheWindowsServiceEndsAMachineThatRanNoJob(t *testing.T) {
 					fmt.Fprintf(&script, "*%d) exit %d ;;\n", i+1, status)
 				}
 				script.WriteString("esac\nexit 99\n")
-				if err := os.WriteFile(filepath.Join(bin, "Runner.Listener.exe"), []byte(script.String()), 0o700); err != nil {
+				if err := forkSafeWriteFile(filepath.Join(bin, "Runner.Listener.exe"), []byte(script.String()), 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
