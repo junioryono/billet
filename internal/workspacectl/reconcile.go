@@ -572,9 +572,17 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.resumeAnswerLost(ctx, ws, cmp)
 	}
 
+	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in. One recorded with none (a
+	// row from before migration 89) is never started: its egress would be no list.
+	network, err := workspace.ParseNetwork(ws.Network)
+	if err != nil {
+		return fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err)
+	}
+
 	body := nodeapi.WorkspaceCommand{
 		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
 		Repository: ws.Repository,
+		Network:    &nodeapi.WorkspaceNetwork{Allow: network.Allow, PreviewPorts: network.PreviewPorts},
 	}
 
 	var kind nodeapi.CommandKind

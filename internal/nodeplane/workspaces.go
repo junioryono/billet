@@ -73,6 +73,13 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
 	}
 
+	// A WORKSPACE'S VMM IS NEVER STARTED WITHOUT ITS NETWORK: refused here, before
+	// anything is queued, as a command nothing acted on.
+	if nodeapi.LaunchesWorkspace(kind) && body.Network == nil {
+		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: a %s names the workspace's network, and this "+
+			"one names none", kind)
+	}
+
 	id, err := commandID()
 	if err != nil {
 		return nodeapi.CommandResult{}, "", err
@@ -97,6 +104,12 @@ func (p *Plane) WorkspaceCommand(
 		minWire:             nodeapi.VersionWorkspaces,
 		expectedIncarnation: fence.Incarnation,
 		expectedProvider:    fence.Provider,
+	}
+
+	// AND ONLY TO A PROCESS THAT READS IT: an older one would start the workspace
+	// without its list (VersionWorkspaceNetwork).
+	if body.Network != nil {
+		pend.minWire = nodeapi.VersionWorkspaceNetwork
 	}
 
 	res, err := p.dispatch(ctx, n, pend)

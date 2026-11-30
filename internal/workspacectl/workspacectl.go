@@ -155,6 +155,33 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 // CreateRequest asks for a workspace.
 type CreateRequest struct {
 	Owner, Organisation, Repository, Name, GoldenID, By string
+	// Network is the egress list and preview ports the workspace asks for, which the
+	// configured server.workspaces.network must cover; nil is the configured one.
+	Network *workspace.Network
+}
+
+// resolveNetwork is the network a workspace is recorded with: the configured one when
+// the request names none, and the request's only when the configured one covers it.
+func (c *Controller) resolveNetwork(requested *workspace.Network) (workspace.Network, error) {
+	if c.cfg.Network == nil || c.cfg.Network.Egress == nil {
+		return workspace.Network{}, errors.New("server.workspaces.network names no egress list, and a " +
+			"workspace's egress is always one")
+	}
+
+	configured := workspace.Network{Allow: c.cfg.Network.Egress.Allow, PreviewPorts: c.cfg.Network.PreviewPorts}
+	if requested == nil {
+		return configured, nil
+	}
+
+	if err := requested.Check(); err != nil {
+		return workspace.Network{}, err
+	}
+
+	if err := requested.Within(configured); err != nil {
+		return workspace.Network{}, err
+	}
+
+	return *requested, nil
 }
 
 // Create records a workspace from a published golden, its first compute placed and
@@ -169,8 +196,13 @@ func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.W
 	}
 
 	// THE SHAPE FIRST, so a request GitHub could not name is refused before GitHub is
-	// asked about it.
+	// asked about it, and so is a network the configuration does not allow.
 	if err := workspace.CheckOwner(req.Owner, req.Organisation, req.Repository); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	network, err := c.resolveNetwork(req.Network)
+	if err != nil {
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
 	}
 
@@ -186,7 +218,7 @@ func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.W
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
-		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner,
+		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network,
 	})
 
 	return ws, err

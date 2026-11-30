@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"slices"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // WorkloadWorkspace is a workspace's VMM (ADR-017): restored from a golden or from
@@ -33,8 +35,9 @@ type WorkspaceSpec struct {
 	PreviewPorts []uint16
 }
 
-// maxPreviewPorts bounds a workspace's preview ports, which are rendered into a rule.
-const maxPreviewPorts = 64
+// maxPreviewPorts bounds a workspace's preview ports, which are rendered into a rule:
+// config's bound, so the control plane refuses what a node would.
+const maxPreviewPorts = config.MaxPreviewPorts
 
 // CheckPreviewPorts refuses preview ports a rule could not hold: port zero, a repeat,
 // or more than 64 of them.

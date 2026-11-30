@@ -185,7 +185,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 52
+	Version = 53
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -697,6 +697,18 @@ const (
 	// destroy the workspace as an orphan, so none is ever sent one. MinVersion does
 	// not move: nothing a pairing below this does changes.
 	VersionWorkspaces = 52
+
+	// VersionWorkspaceNetwork is the version from which a workspace's launch, fork and
+	// resume carry its network (WorkspaceCommand.Network, ADR-017, #976): the egress
+	// list and preview ports recorded on the workspace, which its node enforces.
+	//
+	// REFUSED, NEVER REPORTED: an older node would ignore the field and hand its
+	// backend a workspace with no list, which runs open or not at all, so the plane
+	// sends a command carrying one only to a process at this version (the pending
+	// command's minWire), and places a workspace only on a host registered at it
+	// (alloc.WorkspaceNetworkWireVersion, which a test holds equal). A golden build
+	// carries none and is unchanged. MinVersion does not move.
+	VersionWorkspaceNetwork = 53
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

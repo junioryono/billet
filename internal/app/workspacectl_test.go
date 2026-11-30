@@ -57,7 +57,7 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 	defer w.mu.Unlock()
 
 	return nodeplane.WorkspaceTarget{Node: ctlNode, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
-		Wire: nodeapi.VersionWorkspaces, Provider: config.ProviderFirecracker}, true
+		Wire: nodeapi.VersionWorkspaceNetwork, Provider: config.ProviderFirecracker}, true
 }
 
 func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeapi.CommandKind,
@@ -183,7 +183,7 @@ func controllerOver(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaces, WireVersion: nodeapi.VersionWorkspaces,
+		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceNetwork, WireVersion: nodeapi.VersionWorkspaceNetwork,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore,
 	})
 	if err != nil {
@@ -195,7 +195,8 @@ func controllerOver(
 	// test of a running workspace a test of the absence grace.
 	wire := &scriptedWire{epoch: epoch, incarnation: "inc-1", found: true, running: true}
 
-	ctl, err := workspacectl.New(a, wire, &config.WorkspacesConfig{GoldenImages: []string{"img"}},
+	ctl, err := workspacectl.New(a, wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
 		ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
 			workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
 	if err != nil {

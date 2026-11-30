@@ -25,6 +25,9 @@ type WorkspacesConfig struct {
 	// restored from it, which runs at exactly that shape.
 	MaxVCPU   int      `yaml:"max_vcpu,omitempty"`
 	MaxMemory ByteSize `yaml:"max_memory,omitempty"`
+	// Network is every workspace's egress list and preview ports when its request
+	// names none, and the most a request may name (WorkspaceNetwork). Required.
+	Network *WorkspaceNetwork `yaml:"network"`
 }
 
 // DefaultWorkspaceIdleWarning is how long a workspace goes unused before its owner
@@ -87,12 +90,19 @@ func (c *Config) validateWorkspaces() []error {
 
 	w := c.Server.Workspaces
 
-	// NO BACKEND RUNS A WORKSPACE YET, so the block that would turn them on is
-	// refused rather than accepted and left to do nothing a reader can see: Firecracker's
-	// side is #976. The checks below still run, so a block written now says
-	// everything that is wrong with it at once.
-	errs := []error{errors.New("server.workspaces is refused: no backend runs workspaces yet; Firecracker's " +
-		"side is tracked in #976, and this block becomes usable when it lands")}
+	var errs []error
+
+	// A WORKSPACE'S EGRESS IS ALWAYS A LIST (ADR-017), so a control plane that runs
+	// workspaces names the one they get, and the most any may ask for.
+	switch {
+	case w.Network == nil || w.Network.Egress == nil:
+		errs = append(errs, errors.New("server.workspaces.network.egress is required: a workspace's egress is "+
+			"always an allowlist, and this one is every workspace's unless its request names a narrower one; "+
+			"write `allow: []` for only GitHub's runner endpoints"))
+	default:
+		errs = append(errs, CheckWorkspaceNetwork("server.workspaces.network", w.Network.Egress.Allow,
+			w.Network.PreviewPorts)...)
+	}
 
 	if w.IdleWarning != "" {
 		d, err := time.ParseDuration(w.IdleWarning)

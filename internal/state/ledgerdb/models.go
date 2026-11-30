@@ -324,6 +324,7 @@ type Workspace struct {
 	OwnerID        int64
 	OrganisationID int64
 	RepositoryID   int64
+	Network        string
 }
 
 type WorkspaceCompute struct {

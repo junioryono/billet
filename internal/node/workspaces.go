@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspace"
@@ -360,15 +362,33 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 }
 
 // workspaceSpec is the spec a workspace's VMM is started from.
-func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) provider.Spec {
+//
+// ITS NETWORK OR NOTHING: a workspace's egress is always a list (ADR-017), so a command
+// that names none, or one whose list does not compile, starts nothing.
+func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, error) {
+	if cmd.Network == nil {
+		return provider.Spec{}, errors.New("a workspace's command names its network, and this one names none")
+	}
+
+	policy, err := egress.Compile(cmd.Network.Allow)
+	if err != nil {
+		return provider.Spec{}, fmt.Errorf("the workspace's egress list: %w", err)
+	}
+
+	ws := &provider.WorkspaceSpec{
+		WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
+		Organisation: cmd.Organisation, Repository: cmd.Repository,
+		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
+	}
+
+	if err := ws.CheckPreviewPorts(); err != nil {
+		return provider.Spec{}, fmt.Errorf("the workspace's preview ports: %w", err)
+	}
+
 	return provider.Spec{
 		Name: name, Image: cmd.Image, VCPU: cmd.VCPU, Memory: cmd.Memory, Trust: provider.TrustTrusted,
-		Workload: provider.WorkloadWorkspace,
-		Workspace: &provider.WorkspaceSpec{
-			WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
-			Organisation: cmd.Organisation, Repository: cmd.Repository,
-		},
-	}
+		Workload: provider.WorkloadWorkspace, Egress: policy, Workspace: ws,
+	}, nil
 }
 
 // workspaceHost is the provider as a WorkspaceHost that can start a workspace now.
@@ -430,7 +450,14 @@ func (r *Runner) workspaceLaunch(
 	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
 	// and finishes what an earlier one did not: a restore whose checkout was never
 	// attached runs, and is no workspace until it is (#976).
-	if _, err := host.LaunchWorkspace(ctx, workspaceSpec(name, cmd), cmd.Snapshot,
+	spec, err := workspaceSpec(name, cmd)
+	if err != nil {
+		out.NothingStarted = !started
+
+		return err
+	}
+
+	if _, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot,
 		providerSnapshotEvidence(*cmd.Golden)); err != nil {
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
 		out.NothingStarted = r.nothingStarted(ctx, name)
@@ -483,7 +510,14 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
 	}
 
-	if _, err := host.ResumeWorkspace(ctx, workspaceSpec(name, cmd),
+	spec, err := workspaceSpec(name, cmd)
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	if _, err := host.ResumeWorkspace(ctx, spec,
 		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 

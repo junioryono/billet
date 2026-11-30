@@ -141,6 +141,29 @@ type WorkspaceCommand struct {
 	Generations []string `json:"generations,omitempty"`
 	// Builders are the golden families a reclaim removes.
 	Builders []string `json:"builders,omitempty"`
+	// Network is a workspace's egress list and preview ports, which every launch,
+	// fork and resume carries from VersionWorkspaceNetwork and a node refuses one
+	// without (#976).
+	Network *WorkspaceNetwork `json:"network,omitempty"`
+}
+
+// WorkspaceNetwork is a workspace's network on the wire: what its guest may reach, in
+// a tier's egress grammar, and the ports the relay may open a connection to. Both are
+// always present, an empty list being one that reaches only GitHub's runner endpoints.
+type WorkspaceNetwork struct {
+	Allow        []string `json:"allow"`
+	PreviewPorts []uint16 `json:"preview_ports"`
+}
+
+// LaunchesWorkspace reports whether kind starts a workspace's VMM, and so must carry
+// its network.
+func LaunchesWorkspace(kind CommandKind) bool {
+	switch kind {
+	case CommandWorkspaceLaunch, CommandWorkspaceFork, CommandWorkspaceResume:
+		return true
+	default:
+		return false
+	}
 }
 
 // GoldenDisk is one golden family a store holds, on the wire.

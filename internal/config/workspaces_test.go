@@ -21,17 +21,95 @@ max_per_owner: 5
 golden_images: [acme-web@verified, acme-api@verified]
 max_vcpu: 8
 max_memory: 16GiB
+network:
+  egress:
+    allow: [registry.npmjs.org, "*.example.com", 203.0.113.0/24]
+  preview_ports: [3000, 8080]
 `
 
-// NO BACKEND RUNS A WORKSPACE YET, so even a good block is refused, naming where the
-// backend is tracked, and nothing a user writes turns workspaces on.
-func TestAWorkspacesBlockIsRefusedUntilABackendRunsThem(t *testing.T) {
+// A GOOD BLOCK LOADS, its network reaching what reads it, now that a backend runs
+// workspaces (#976).
+func TestAGoodWorkspacesBlockLoads(t *testing.T) {
 	t.Parallel()
 
-	_, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
-	if err == nil || !strings.Contains(err.Error(), "no backend runs workspaces yet") ||
-		!strings.Contains(err.Error(), "#976") {
-		t.Fatalf("a good workspaces block loaded with %v, want a refusal saying no backend runs them yet", err)
+	cfg, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	n := cfg.Server.Workspaces.Network
+	if n == nil || n.Egress == nil || len(n.Egress.Allow) != 3 || n.Egress.Allow[1] != "*.example.com" ||
+		len(n.PreviewPorts) != 2 || n.PreviewPorts[1] != 8080 {
+		t.Errorf("the network read as %+v", n)
+	}
+}
+
+// A WORKSPACE'S EGRESS IS ALWAYS A LIST: a block naming no network, or an egress with
+// nothing in it, is refused rather than run open; `allow: []` is a list.
+func TestAWorkspacesBlockNamesItsNetwork(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		block string
+		want  string
+	}{
+		"no network":    {strings.Split(goodWorkspaces, "network:")[0], "network.egress is required"},
+		"no egress":     {strings.Split(goodWorkspaces, "network:")[0] + "network:\n  preview_ports: [3000]\n", "network.egress is required"},
+		"an empty one":  {strings.Split(goodWorkspaces, "network:")[0] + "network:\n  egress:\n", "always a list"},
+		"a stray key":   {strings.Split(goodWorkspaces, "network:")[0] + "network:\n  egress: {allow: []}\n  ingress: {}\n", `no key "ingress"`},
+		"only GitHub's": {strings.Split(goodWorkspaces, "network:")[0] + "network:\n  egress: {allow: []}\n", ""},
+	} {
+		_, err := Load(writeConfig(t, workspacesYAML(tc.block)))
+
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: Load = %v, want it loaded", name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: Load = %v, want an error saying %q", name, err, tc.want)
+		}
+	}
+}
+
+// AN ENTRY COVERS ANOTHER ONLY WHERE EVERY DESTINATION OF THE OTHER IS ITS OWN: a name
+// itself, a wildcard the names and wildcards below it and never its own domain, a prefix
+// the prefixes inside it; a name never covers a wildcard, nor a prefix a name.
+func TestAnEgressEntryCoversOnlyWhatItReaches(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		entry, other string
+		covers       bool
+	}{
+		{"example.com", "example.com", true},
+		{"example.com", "api.example.com", false},
+		{"example.com", "*.example.com", false},
+		{"*.example.com", "api.example.com", true},
+		{"*.example.com", "a.b.example.com", true},
+		{"*.example.com", "example.com", false},
+		{"*.example.com", "*.example.com", true},
+		{"*.example.com", "*.api.example.com", true},
+		{"*.api.example.com", "*.example.com", false},
+		{"*.example.com", "badexample.com", false},
+		{"203.0.113.0/24", "203.0.113.7", true},
+		{"203.0.113.0/24", "203.0.113.128/25", true},
+		{"203.0.113.128/25", "203.0.113.0/24", false},
+		{"203.0.113.0/24", "198.51.100.1", false},
+		{"203.0.113.0/24", "example.com", false},
+		{"example.com", "203.0.113.7", false},
+	} {
+		entry, err := ParseEgressEntry(tc.entry)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.entry, err)
+		}
+
+		other, err := ParseEgressEntry(tc.other)
+		if err != nil {
+			t.Fatalf("parse %q: %v", tc.other, err)
+		}
+
+		if got := entry.Covers(other); got != tc.covers {
+			t.Errorf("%q covers %q: %t, want %t", tc.entry, tc.other, got, tc.covers)
+		}
 	}
 }
 
@@ -107,6 +185,10 @@ func TestAWorkspacesBlockRefusesWhatItCannotHonour(t *testing.T) {
 		{"a negative vcpu bound", "max_vcpu: 8", "max_vcpu: -2", "max_vcpu must not be negative"},
 		{"a padded golden image", "acme-api@verified]", "' acme-api@verified']", "surrounding whitespace"},
 		{"a golden image twice", "acme-api@verified]", "acme-web@verified]", "listed twice"},
+		{"an entry that does not parse", "registry.npmjs.org,", "registry npmjs,", "network.egress"},
+		{"an entry twice", "203.0.113.0/24]", "registry.npmjs.org]", "lists \"registry.npmjs.org\" twice"},
+		{"preview port 0", "[3000, 8080]", "[0, 8080]", "names port 0"},
+		{"a preview port twice", "[3000, 8080]", "[8080, 8080]", "port 8080 twice"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

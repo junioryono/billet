@@ -221,7 +221,10 @@ type Workspace struct {
 	// compute or generation that may attach it.
 	Volume       string
 	VolumeHolder string
-	State        State
+	// Network is the workspace's egress list and preview ports as the ledger records
+	// them (ParseNetwork reads it); empty is a row from before they were recorded.
+	Network string
+	State   State
 	// Epoch fences every write: a writer that read an older one is refused.
 	Epoch          int64
 	CurrentCompute string

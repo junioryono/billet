@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 var octocatOnTest = ProvedOwner{User: 583231, Organisation: 9919, Repository: 7777}
@@ -184,9 +185,38 @@ func TestAForkIsRecordedOnlyForTheSourcesProvedOwner(t *testing.T) {
 		t.Fatalf("a fork proved for the source's owner: %v", err)
 	}
 
-	if back := wsOf(t, a, fork.ID); (ProvedOwner{back.OwnerID, back.OrganisationID, back.RepositoryID}) != octocatOnTest {
+	back := wsOf(t, a, fork.ID)
+	if (ProvedOwner{back.OwnerID, back.OrganisationID, back.RepositoryID}) != octocatOnTest {
 		t.Errorf("the fork kept owner %d, organisation %d and repository %d, want the source's", back.OwnerID,
 			back.OrganisationID, back.RepositoryID)
+	}
+
+	// AND ITS NETWORK, which reaches what the source's does and no more; a source
+	// recorded with none (a row from before migration 89) forks nothing.
+	if src := wsOf(t, a, source.ID).Network; back.Network == "" || back.Network != src {
+		t.Errorf("the fork recorded network %q, want the source's %q", back.Network, src)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE workspaces SET network = '' WHERE id = $1`, source.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := a.ForkWorkspace(t.Context(), source.ID, "unlisted", "", "test", 0,
+		octocatOnTest); !errors.Is(err, workspace.ErrNoNetwork) {
+		t.Errorf("a fork of a source with no network: %v, want ErrNoNetwork", err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE workspaces SET network = $1 WHERE id = $2`, back.Network,
+			source.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	// A ROW FROM BEFORE THE IDS WERE RECORDED, each id on its own, against a proof
