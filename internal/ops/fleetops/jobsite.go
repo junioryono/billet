@@ -292,11 +292,14 @@ type siteSummary struct {
 // is a deliberate copy.
 func writeJobSite(ctx context.Context, a *alloc.Allocator, q siteQuery, records jobRecordsOpener,
 	out string,
-) (summary siteSummary, err error) {
+) (siteSummary, error) {
 	// ONE READ OF EACH WINDOW, which the index and every view are built from, so
 	// no two pages of one site are of different snapshots.
 	from := q.Now.Add(-q.Window)
-	var facts statsFacts
+	var (
+		facts statsFacts
+		err   error
+	)
 	if facts.current, facts.partial, err = a.JobFacts(ctx, from, q.Now); err != nil {
 		return siteSummary{}, err
 	}
@@ -312,27 +315,36 @@ func writeJobSite(ctx context.Context, a *alloc.Allocator, q siteQuery, records 
 	if err != nil {
 		return siteSummary{}, fmt.Errorf("billet jobs site: make a directory beside %s: %w", out, err)
 	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, os.RemoveAll(tmp))
-		}
-	}()
+	summary, err := placeSite(ctx, a, q, facts, sel, records, tmp, out)
+	if err != nil {
+		// EVERY FAILURE REMOVES WHAT WAS BUILT, the rename's included, which
+		// leaves tmp where it was.
+		return siteSummary{}, errors.Join(err, os.RemoveAll(tmp))
+	}
+
+	return summary, nil
+}
+
+// placeSite writes the site's pages into tmp and renames it to out.
+func placeSite(ctx context.Context, a *alloc.Allocator, q siteQuery, facts statsFacts, sel siteSelection,
+	records jobRecordsOpener, tmp, out string,
+) (siteSummary, error) {
 	root, err := os.OpenRoot(tmp)
 	if err != nil {
 		return siteSummary{}, fmt.Errorf("billet jobs site: %w", err)
 	}
-	summary, err = writeSitePages(ctx, a, root, q, facts, sel, records)
+	summary, err := writeSitePages(ctx, a, root, q, facts, sel, records)
 	// CLOSED BEFORE THE RENAME, so a close that fails fails a site not yet in
 	// place.
-	if err = errors.Join(err, root.Close()); err != nil {
-		return siteSummary{}, err
+	if closeErr := root.Close(); err != nil || closeErr != nil {
+		return siteSummary{}, errors.Join(err, closeErr)
 	}
 	// A SITE CANCELLED WHILE ITS LAST PAGES WERE WRITTEN IS NOT PUT IN PLACE: a
 	// read that fails nothing (steps, egress, tests) swallows a cancellation.
-	if err = ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return siteSummary{}, fmt.Errorf("billet jobs site: %w", err)
 	}
-	if err = renameSite(tmp, out); err != nil {
+	if err := renameSite(tmp, out); err != nil {
 		return siteSummary{}, err
 	}
 
@@ -753,7 +765,8 @@ func siteViewOf(file, by string, sel siteSelection) *statsPageSite {
 		"not read."
 	return &statsPageSite{nav: nav, group: func(g *statsGroup) (string, string) {
 		n, all := listed[g.Key], g.Current.Jobs
-		href, text := siteIndexLink(by, g.Key), ""
+		href := siteIndexLink(by, g.Key)
+		var text string
 		switch {
 		case all == 0 && sel.partial:
 			return "", "None of its jobs in this window was read: the window holds more jobs than one read " +
