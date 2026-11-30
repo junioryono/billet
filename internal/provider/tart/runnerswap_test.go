@@ -283,8 +283,8 @@ func TestAnAdoptedVMIsGivenThePinnedRunnerBeforeItsRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := p.Launch(t.Context(), spec); err == nil {
-		t.Fatal("an unfinished swap with no archive to finish it was adopted")
+	if _, err := p.Launch(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "left part-replaced") {
+		t.Fatalf("an unfinished swap with no archive to finish it was not refused for that: %v", err)
 	}
 
 	if delivered(t, s, spec) || startedVersion(t, s) != "" {

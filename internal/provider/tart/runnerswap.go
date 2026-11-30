@@ -15,6 +15,7 @@ import (
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/runnerrelease"
 )
 
@@ -190,7 +191,9 @@ func (p *Provider) ensureCurrentRunner(ctx context.Context, spec provider.Spec) 
 func openPinnedArchive(stateDir, platform, version, want string) (*os.File, error) {
 	path := filepath.Join(RunnerArchiveDir(stateDir), RunnerArchiveName(platform, version))
 
-	f, err := os.Open(path) // #nosec G304 -- billet's own name under node.state_dir
+	// A REGULAR FILE ONLY, opened without waiting: a FIFO at this name would block a
+	// launch before any check, and a device would make the hash unbounded.
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return nil, err
 	}

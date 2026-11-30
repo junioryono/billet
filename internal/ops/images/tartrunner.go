@@ -16,6 +16,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/provider/tart"
+	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/runnerrelease"
 )
 
@@ -124,9 +125,10 @@ func fetchRunnerArchive(ctx context.Context, url, dir, name, want string) error 
 	return err
 }
 
-// fileSHA256 is a file's digest, or why it has none.
+// fileSHA256 is a regular file's digest, or why it has none; a FIFO or a device
+// at the name is refused without waiting on it.
 func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path) // #nosec G304 -- billet's own name under node.state_dir
+	f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		return "", err
 	}
