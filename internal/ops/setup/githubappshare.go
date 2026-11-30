@@ -405,6 +405,17 @@ func pinTiersTo(raw []byte, name string) ([]byte, error) {
 			// an alias would keep its kind, and be emitted as an alias named for the
 			// target, which can resolve to another anchor altogether.
 			if named.Target == "" && named.Targets == nil {
+				// AN ANCHORED TARGET IS NOT REWRITTEN: other values may alias it, and
+				// replacing it would leave them aliasing nothing, while editing it
+				// would change them too. Refused while the config is untouched.
+				for j := 0; j+1 < len(tier.Content); j += 2 {
+					if IsKey(tier.Content[j], "target") && tier.Content[j+1].Anchor != "" {
+						return nil, fmt.Errorf("a tier's empty target carries the anchor &%s, which other values "+
+							"may alias; write `target: %s` on that tier yourself and run this again",
+							tier.Content[j+1].Anchor, name)
+					}
+				}
+
 				RemoveScalar(tier, "target")
 				SetScalar(tier, "target", name)
 			}

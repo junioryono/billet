@@ -667,3 +667,20 @@ tiers:
 		}
 	}
 }
+
+// AN EMPTY TARGET OTHER VALUES MAY ALIAS is not rewritten: replacing it would
+// leave them aliasing nothing, and editing it would change them, so the share
+// asks the operator instead, with the file untouched.
+func TestAnAnchoredEmptyTargetIsLeftToTheOperator(t *testing.T) {
+	const body = `tiers:
+  - label: first
+    target: &empty ""
+  - label: second
+    <<: {target: *empty}
+`
+
+	if _, err := pinTiersTo([]byte(body), "default"); err == nil ||
+		!strings.Contains(err.Error(), "carries the anchor &empty") {
+		t.Fatalf("pinTiersTo = %v, want the anchored target left to the operator", err)
+	}
+}

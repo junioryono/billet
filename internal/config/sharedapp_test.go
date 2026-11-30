@@ -139,7 +139,13 @@ func TestAnAppIsSharedOnlyBetweenRepositoriesOfOneOwner(t *testing.T) {
 		{
 			name:  "the holder's own repository",
 			entry: "  - name: gadgets\n    repository: Acme/Widgets\n    app: default\n",
-			want:  "already serves acme/widgets",
+			want:  "targets[gadgets].repository Acme/Widgets is already served by github",
+		},
+		{
+			name: "two sharers of one repository",
+			entry: gadgetsSharing +
+				"  - name: gadgets-again\n    repository: acme/Gadgets\n    app: default\n",
+			want: "targets[gadgets-again].repository acme/Gadgets is already served by targets[gadgets]",
 		},
 		{
 			name:  "another owner",

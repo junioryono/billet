@@ -571,6 +571,18 @@ func (c *Config) validateTargets() []error {
 	return errs
 }
 
+// repositoryServedElsewhere names another target serving g's repository, compared
+// without case, or "".
+func (c *Config) repositoryServedElsewhere(g *GitHubConfig) string {
+	for _, t := range c.GitHubTargets() {
+		if t.Name != g.Name && t.Repository != "" && strings.EqualFold(t.Repository, g.Repository) {
+			return t.Where()
+		}
+	}
+
+	return ""
+}
+
 // validateAppSharing checks a targets entry that names another target's App.
 //
 // ONE APP, ONE OWNER'S REPOSITORIES. GitHub installs an App on an account once,
@@ -614,12 +626,13 @@ func (c *Config) validateAppSharing(where string, g *GitHubConfig) []error {
 		errs = append(errs, fmt.Errorf("%s.app names %s, an organization target, whose App holds the "+
 			"organization's permissions; a repository shares only another repository's App", where,
 			holder.Where()))
-	case strings.EqualFold(g.Repository, holder.Repository):
+	case c.repositoryServedElsewhere(g) != "":
 		// THE SAME REPOSITORY TWICE is two scale-set clients and two tier sets on
 		// one repository, which the job readers refuse as ambiguous; a tier is what
 		// adds runners to a repository, not a second target.
-		errs = append(errs, fmt.Errorf("%s.app names %s, which already serves %s; give that target "+
-			"another tier rather than the repository a second target", where, holder.Where(), holder.Repository))
+		errs = append(errs, fmt.Errorf("%s.repository %s is already served by %s; give that target "+
+			"another tier rather than the repository a second target", where, g.Repository,
+			c.repositoryServedElsewhere(g)))
 	default:
 		owner, _, _ := SplitRepository(g.Repository)
 		if !strings.EqualFold(owner, holder.Owner()) {
