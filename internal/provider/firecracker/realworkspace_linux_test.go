@@ -201,6 +201,17 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 		}
 	}
 
+	// WITH BOTH RUNNING, ANOTHER LAUNCH AND A RESTART ARE STILL ADMITTED: the routes and the
+	// devices the kernel made for them are a workspace's own to the checks a restore and a
+	// node's start run, and not something that takes the range.
+	if err := p.checkPoolRoutes(t.Context()); err != nil {
+		t.Errorf("with two workspaces running, the route check refuses the next: %v", err)
+	}
+
+	if err := checkWorkspacePool(p.pool, hostAddresses, sysLinkAlias); err != nil {
+		t.Errorf("with two workspaces running, a node would not start: %v", err)
+	}
+
 	// THE RELAY REACHES EACH FORK'S PREVIEW PORT, the same address in each, through its
 	// own namespace.
 	for _, name := range names {
