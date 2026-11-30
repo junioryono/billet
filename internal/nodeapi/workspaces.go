@@ -173,8 +173,10 @@ type WorkspaceResult struct {
 	// Absent says a golden is not published on the host (provider.ErrGoldenAbsent).
 	Absent bool `json:"absent,omitempty"`
 	// Found says a find saw the compute's instance; false on an OK find is a
-	// positive observation that it is not there.
-	Found bool `json:"found,omitempty"`
+	// positive observation that it is not there. Running says the instance found is
+	// executing.
+	Found   bool `json:"found,omitempty"`
+	Running bool `json:"running,omitempty"`
 	// Evidence is a capture's, and Generation a suspend's.
 	Evidence   *SnapshotEvidence   `json:"evidence,omitempty"`
 	Generation *GenerationEvidence `json:"generation,omitempty"`

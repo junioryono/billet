@@ -10,6 +10,8 @@ WorkspaceResult.absent tag omitempty
 WorkspaceResult.absent bool
 WorkspaceResult.found tag omitempty
 WorkspaceResult.found bool
+WorkspaceResult.running tag omitempty
+WorkspaceResult.running bool
 WorkspaceResult.evidence tag omitempty
 WorkspaceResult.evidence pointer
 WorkspaceResult.evidence.deployment string

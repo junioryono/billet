@@ -200,7 +200,7 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 		return nil
 	}
 
-	node, ok := c.storeNode(ctx, g.StoreID)
+	node, ok := c.storeNode(ctx, g.StoreID, false)
 	if !ok {
 		return nil
 	}
@@ -218,8 +218,9 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 	return c.alloc.FinishGoldenRemoval(ctx, g.ID)
 }
 
-// storeNode is a host registered now whose golden store is store.
-func (c *Controller) storeNode(ctx context.Context, store string) (string, bool) {
+// storeNode is a host registered now whose golden store is store, and that runs
+// workspaces when runs is set (a workspace's storage is discarded only by one).
+func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (string, bool) {
 	if store == "" {
 		return "", false
 	}
@@ -230,7 +231,7 @@ func (c *Controller) storeNode(ctx context.Context, store string) (string, bool)
 	}
 
 	for _, n := range nodes {
-		if n.Store != store || n.Wire < nodeapi.VersionWorkspaces {
+		if n.Store != store || n.Wire < nodeapi.VersionWorkspaces || (runs && !n.Runs) {
 			continue
 		}
 
@@ -428,7 +429,7 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 				return err
 			}
 
-			other, ok := c.storeNode(ctx, computes[len(computes)-1].StoreID)
+			other, ok := c.storeNode(ctx, computes[len(computes)-1].StoreID, true)
 			if !ok {
 				return nil
 			}
@@ -623,8 +624,12 @@ func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool,
 
 	c.lastFind[cmp.ID] = now
 
+	// THE GRACE RUNS FROM THE FIRST ABSENCE'S RECEIPT TO THE CONFIRMING ASK'S
+	// DISPATCH (now), so a slow first answer cannot fill it: the two observations are
+	// at least the grace apart in what the host saw.
 	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+	received := c.now()
 	if err != nil || !res.OK {
 		delete(c.absentSince, cmp.ID)
 
@@ -639,7 +644,7 @@ func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool,
 
 	first, seen := c.absentSince[cmp.ID]
 	if !seen {
-		c.absentSince[cmp.ID] = now
+		c.absentSince[cmp.ID] = received
 
 		return false, nil
 	}
@@ -670,9 +675,11 @@ func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspac
 		return resultErr(res, err)
 	}
 
-	if !res.Workspace.Found {
+	// ONLY A VMM THAT IS EXECUTING IS A RESUME THAT RAN: one found stopped, or none,
+	// is stopped and released on proof, and the workspace needs recovery.
+	if !res.Workspace.Found || !res.Workspace.Running {
 		c.log.Warn("a resume's answer was lost and its VMM is not running; it is not sent again, and the "+
-			"workspace needs recovery", "workspace", ws.ID, "compute", cmp.ID)
+			"workspace needs recovery", "workspace", ws.ID, "compute", cmp.ID, "found", res.Workspace.Found)
 
 		return c.stop(ctx, cmp)
 	}

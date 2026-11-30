@@ -778,9 +778,13 @@ func (a *Allocator) afterComputeEndedTx(ctx context.Context, q state.WriteOps, c
 			Answers: workspace.RequestSuspend})
 
 	case ws.State == workspace.StateCreating && c.Phase == workspace.PhaseRefused:
-		// A RESTORE THAT PROVABLY NEVER STARTED leaves a workspace that never ran.
+		// A RESTORE THAT PROVABLY NEVER STARTED leaves a workspace that never ran, and
+		// may have left its volume: it is destroyed, its storage discarded on its host
+		// before it is terminal, and an outstanding destroy is answered by that.
+		reason := "its restore never started: " + boundDetail(c.Detail)
+
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
-			To: workspace.StateFailed, CurrentCompute: &none})
+			To: workspace.StateDestroying, CurrentCompute: &none, Recovery: &reason})
 
 	case ws.State == workspace.StateRunning, ws.State == workspace.StateResuming,
 		ws.State == workspace.StateCreating, ws.State == workspace.StateSuspending:

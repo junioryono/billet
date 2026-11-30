@@ -27,6 +27,7 @@
     "aborted": true,
     "absent": true,
     "found": true,
+    "running": true,
     "evidence": {
       "deployment": "CommandResult.workspace.evidence.deployment",
       "builder": "CommandResult.workspace.evidence.builder",

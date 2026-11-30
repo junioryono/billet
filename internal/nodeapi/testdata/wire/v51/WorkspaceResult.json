@@ -5,6 +5,7 @@
   "aborted": true,
   "absent": true,
   "found": true,
+  "running": true,
   "evidence": {
     "deployment": "WorkspaceResult.evidence.deployment",
     "builder": "WorkspaceResult.evidence.builder",

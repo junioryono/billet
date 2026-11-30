@@ -245,7 +245,7 @@ func (c *Controller) ask(ctx context.Context, node string, kind nodeapi.CommandK
 // fingerprints asks every host that may run a golden's workspaces its fingerprint for
 // the golden's image, under its current registration, once.
 func (c *Controller) fingerprints(ctx context.Context) error {
-	goldens, err := c.alloc.Goldens(ctx, false, 256)
+	goldens, err := c.neededGoldens(ctx)
 	if err != nil {
 		return err
 	}
@@ -259,13 +259,10 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 
 	for idx := range goldens {
 		g := &goldens[idx]
-		if g.State != workspace.GoldenPublished {
-			continue
-		}
 
 		// A SHARE THAT FAILED AT PUBLICATION IS ASKED AGAIN, until the golden can be
 		// restored by every host of its store and not only where a copy is.
-		if !g.Shared {
+		if !g.Shared && g.State == workspace.GoldenPublished {
 			if _, ok := c.wire.WorkspaceTargetOf(g.Node); ok {
 				res, _, err := c.ask(ctx, g.Node, nodeapi.CommandGoldenShare, nodeapi.WorkspaceCommand{
 					Snapshot: g.Snapshot, Golden: goldenEvidence(*g),
@@ -313,6 +310,51 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// neededGoldens is every golden a host's fingerprint is still asked for: each one
+// published, and each one an open workspace was restored from, retired or not, since a
+// suspended workspace resumes only on a host whose fingerprint for its image is known
+// under its current registration.
+func (c *Controller) neededGoldens(ctx context.Context) ([]workspace.Golden, error) {
+	published, err := c.alloc.Goldens(ctx, false, 4096)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := map[string]bool{}
+
+	var out []workspace.Golden
+
+	for idx := range published {
+		if published[idx].State == workspace.GoldenPublished {
+			seen[published[idx].ID] = true
+			out = append(out, published[idx])
+		}
+	}
+
+	open, err := c.alloc.OpenWorkspaces(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for idx := range open {
+		id := open[idx].GoldenID
+		if seen[id] {
+			continue
+		}
+
+		seen[id] = true
+
+		g, err := c.alloc.Golden(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, g)
+	}
+
+	return out, nil
 }
 
 // resultErr is a command's failure as an error.

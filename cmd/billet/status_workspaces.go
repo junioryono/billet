@@ -18,7 +18,7 @@ import (
 //
 // IT NEVER FAILS THE COMMAND, for the reason printController does not.
 func printWorkspaces(ctx context.Context, env cli.Env, a *alloc.Allocator) {
-	open, err := a.Workspaces(ctx, false, 4096)
+	open, err := a.OpenWorkspaces(ctx)
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "workspace unavailable: %v\n", err)
 

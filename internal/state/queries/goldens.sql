@@ -76,7 +76,7 @@ SELECT CAST((SELECT COUNT(*) FROM workspace_computes c
               WHERE w.golden_id = @golden_id AND w.state = 'creating') AS BIGINT) AS creating,
        CAST((SELECT COUNT(*) FROM workspace_generations g
                JOIN workspaces w ON w.id = g.workspace_id
-              WHERE w.golden_id = @golden_id
+              WHERE w.golden_id = @golden_id AND w.state NOT IN ('destroyed', 'failed')
                 AND g.state IN ('writing', 'complete', 'eligible', 'claimed')) AS BIGINT) AS generations;
 
 -- name: ListGoldenBuilders :many

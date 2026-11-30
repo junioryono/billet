@@ -38,6 +38,8 @@ CommandResult.workspace.absent tag omitempty
 CommandResult.workspace.absent bool
 CommandResult.workspace.found tag omitempty
 CommandResult.workspace.found bool
+CommandResult.workspace.running tag omitempty
+CommandResult.workspace.running bool
 CommandResult.workspace.evidence tag omitempty
 CommandResult.workspace.evidence pointer
 CommandResult.workspace.evidence.deployment string

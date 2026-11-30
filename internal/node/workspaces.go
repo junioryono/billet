@@ -59,8 +59,10 @@ func (r *Runner) WorkspaceCommand(
 	// asked again after its answer was lost may have started one the first time.
 	if starts && draining {
 		res.Error = "this node is draining and will not start new work"
-		res.Workspace.NothingStarted = r.provablyAbsent(ctx, cmd.Compute)
-		res.Workspace.NotAttempted = true
+		// NOT ATTEMPTED ONLY WHERE NOTHING IS THERE: an instance found, or one the
+		// provider cannot say about, may be what the first attempt started.
+		absent := r.provablyAbsent(ctx, cmd.Compute)
+		res.Workspace.NothingStarted, res.Workspace.NotAttempted = absent, absent
 
 		return res
 	}
@@ -591,12 +593,13 @@ func (r *Runner) workspaceFind(ctx context.Context, cmd nodeapi.WorkspaceCommand
 		return err
 	}
 
-	_, found, err := r.provider.Find(ctx, name)
+	inst, found, err := r.provider.Find(ctx, name)
 	if err != nil {
 		return fmt.Errorf("find %s: %w", name, err)
 	}
 
 	out.Found = found
+	out.Running = found && inst.Running
 
 	return nil
 }
