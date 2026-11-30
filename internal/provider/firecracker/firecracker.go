@@ -254,11 +254,10 @@ type Provider struct {
 	createNS func() (netNamespace, error)
 	openNS   func(pid int) (netNamespace, error)
 	// hostNS is this process's own network namespace, where each workspace veth's host
-	// end is sent by handle (workspacenet.Current), taken once and kept; openHostNS takes
-	// it, a seam for the same reason.
-	hostNSOnce sync.Once
+	// end is sent by handle (workspacenet.Current), taken once it opens and kept;
+	// openHostNS takes it, a seam for the same reason.
+	hostNSMu   sync.Mutex
 	hostNS     netNamespace
-	hostNSErr  error
 	openHostNS func() (netNamespace, error)
 	// linkAlias reads the alias the kernel keeps on a device (sysLinkAlias), and
 	// bridgeAddress a device's IPv4 address; seams because they read the host.
@@ -340,6 +339,16 @@ func withTapOwner(f func(tap string) (int, bool, error)) Option {
 	return func(p *Provider) {
 		if f != nil {
 			p.tapOwner = f
+		}
+	}
+}
+
+// withHostAddrs replaces reading every address on this host, which New judges a
+// workspace range against.
+func withHostAddrs(f func() (map[string][]netip.Prefix, error)) Option {
+	return func(p *Provider) {
+		if f != nil {
+			p.hostAddrs = f
 		}
 	}
 }
@@ -911,33 +920,22 @@ func (p *Provider) launch(
 	netns := ""
 
 	if spec.Workspace != nil {
+		// HELD FROM THE MOMENT IT EXISTS, then kept for the guest's DHCP and its dials. A
+		// launch that fails, at any step after the namespace was made, leaves it held for
+		// its unwind, which deletes the veth while the namespace is still this process's
+		// and only then lets it go (as Destroy does).
 		w, err := p.makeWorkspaceNetwork(ctx, j, spec, res)
+		if w != nil {
+			p.workspaces.put(spec.Name, w)
+		}
+
 		if err != nil {
 			return nil, err
 		}
-
-		// HELD UNTIL THE GUEST RUNS, then kept for its DHCP and its dials; a launch that
-		// fails lets it go before its unwind, and the VMM, if it started, holds the
-		// namespace until the unwind stops it.
-		registered := false
-
-		defer func() {
-			if !registered {
-				w.close()
-			}
-		}()
 
 		netns = w.ns.Path()
 
-		inst, err := p.startAndRestore(ctx, j, spec, res, netns)
-		if err != nil {
-			return nil, err
-		}
-
-		p.workspaces.put(spec.Name, w)
-		registered = true
-
-		return inst, nil
+		return p.startAndRestore(ctx, j, spec, res, netns)
 	}
 
 	// BEFORE THE TAP EXISTS, because the rules match its name and need no device:
@@ -1869,10 +1867,6 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 		return err
 	}
 
-	// A WORKSPACE'S NAMESPACE IS LET GO ONCE ITS VMM IS PROVED GONE: what this process
-	// holds of it (its DHCP's socket, its handle) would keep it, and its veth, alive.
-	p.workspaces.drop(id)
-
 	// AFTER THE PROOF, since rules taken off a guest that may still run would leave it
 	// open, AND UNDER THE LEASE'S LOCK, since a launch of this name after it is released
 	// has rules of its own that this must not take.
@@ -1880,10 +1874,25 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 
 	res, err := resourcesOf(j)
 	if err != nil {
+		p.workspaces.drop(id)
+
 		return err
 	}
 
 	var failures []error
+
+	// A WORKSPACE'S VETH FIRST, WHILE THIS PROCESS STILL HOLDS ITS NAMESPACE: the delete is
+	// then synchronous, and its alias is read from a device the kernel is not already
+	// unregistering. The tap's index names it, and the index stays claimed while a device
+	// under that name may be this microVM's. THEN THE NAMESPACE IS LET GO, once its VMM is
+	// proved gone: what this process holds of it (its DHCP's socket, its handle) would keep
+	// it alive.
+	linkKeep, err := p.removeWorkspaceLink(ctx, res.Tap, j.id)
+	if err != nil {
+		failures = append(failures, err)
+	}
+
+	p.workspaces.drop(id)
 
 	// THE NAME IS ONLY GIVEN BACK IF THE DEVICE ACTUALLY WENT. A device that would
 	// not delete is still attached to the bridge, and nothing enumerates orphan
@@ -1895,13 +1904,6 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 	//
 	// AND ONLY A DEVICE THE KERNEL SAYS IS BILLET'S IS DELETED (removeTap).
 	keep, err := p.removeTap(ctx, res, j.id)
-	if err != nil {
-		failures = append(failures, err)
-	}
-
-	// AND A WORKSPACE'S VETH, on the same rule: the tap's index names it, and the index
-	// stays claimed while a device under that name may be this microVM's.
-	linkKeep, err := p.removeWorkspaceLink(ctx, res.Tap, j.id)
 	if err != nil {
 		failures = append(failures, err)
 	}
@@ -2278,26 +2280,25 @@ func (p *Provider) unwind(
 	// deletes neither; a retained jail's later Destroy asks the kernel again.
 	keep := resources{Tap: res.Tap}
 
-	// AND A WORKSPACE'S NAMESPACE IS LET GO once the VMM that may hold it is gone.
-	p.workspaces.drop(spec.Name)
-
 	if !errors.Is(cause, errTapTaken) {
-		var err error
+		// A WORKSPACE'S VETH, deleted only with the kernel's proof it is this microVM's
+		// (removeWorkspaceLink), so a name somebody else held is never taken; and while
+		// this process still holds the namespace, as Destroy does.
+		linkKeep, err := p.removeWorkspaceLink(ctx, res.Tap, j.id)
+		if err != nil {
+			failures = append(failures, err)
+		}
 
 		keep, err = p.removeTap(ctx, res, j.id)
 		if err != nil {
 			failures = append(failures, err)
 		}
 
-		// A WORKSPACE'S VETH, deleted only with the kernel's proof it is this microVM's
-		// (removeWorkspaceLink), so a name somebody else held is never taken.
-		linkKeep, err := p.removeWorkspaceLink(ctx, res.Tap, j.id)
-		if err != nil {
-			failures = append(failures, err)
-		}
-
 		keep = keepEither(keep, linkKeep)
 	}
+
+	// AND A WORKSPACE'S NAMESPACE IS LET GO, the VMM that may hold it proved gone.
+	p.workspaces.drop(spec.Name)
 
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)

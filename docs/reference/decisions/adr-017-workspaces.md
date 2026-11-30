@@ -87,7 +87,10 @@ How billet enforces that (#510, measured; see the [workspace snapshots record](.
 - **The guest's address lives:** the namespace answers the guest's DHCP itself, granting only the golden's address to the golden's hardware address, because the bridge's server, which granted it an hour's lease, is out of reach.
 - **Egress:** the workspace's list is on the host's end of its veth, through the egress package's resolver for it. The host offers a workspace nothing of its own but that resolver, because the host role's guard judges bridges and a veth is none. The deny rules the guard applies to bridge guests are therefore applied by billet's own rules to a workspace. A workspace is always listed, and the bridge's resolver refuses private answers (`stop-dns-rebind`). The guard's caps on what guests send off the host (SMTP, connection and packet rates) do not yet cover a workspace's veth.
 - **Ingress:** the host refuses every new connection toward a workspace's veth, whether it is forwarded from another workspace or the physical network or comes from the host's own processes. Inside the namespace, only a connection opened from a socket made in it reaches the guest, and only on a permitted preview port. Making such a socket takes a privilege only the node has, and the node makes one only for the relay (`DialWorkspace`).
-- **Refusal:** the host's rules and the namespace's are each proved in force from the kernel's own listing before the VMM starts. A golden that recorded no network is never restored as a workspace, and a list that cannot be applied refuses the launch.
+- **Refusal:** the host's rules and the namespace's are each proved in force from the kernel's own listing before the VMM starts. The host's are applied again at every workspace launch and every sweep with a workspace running, because the proof counts rules rather than reading them. These are refused before anything is claimed:
+  - a golden that recorded no network, or whose subnet the namespace could not recreate;
+  - a range overlapping a route the host has in any table;
+  - a list that cannot be applied.
 
 ### Suspension and forks of a running workspace
 

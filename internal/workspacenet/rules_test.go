@@ -55,6 +55,23 @@ func TestTheNamespaceRulesAdmitOnlyWhatAWorkspaceNeeds(t *testing.T) {
 		at = i
 	}
 
+	// EVERY CHAIN HOLDS WHAT THE POLICY NEEDS AND NOTHING ELSE, counted by hand, so a rule
+	// added or lost in rendering is seen here and not only on a real kernel.
+	want := RuleCounts{
+		"inet billet_ws prerouting": 1, "inet billet_ws postrouting": 1, "inet billet_ws forward": 2,
+		"inet billet_ws input": 3, "inet billet_ws output": 4,
+	}
+
+	if got := ScriptRules(s); len(got) != len(want) {
+		t.Errorf("the namespace's rules fill chains %v, want %v", got, want)
+	} else {
+		for chain, n := range want {
+			if got[chain] != n {
+				t.Errorf("chain %s holds %d rules, want %d", chain, got[chain], n)
+			}
+		}
+	}
+
 	// NOTHING FROM THE VETH TOWARD THE GUEST BUT A REPLY: no forward rule names the veth
 	// as where a packet came from.
 	if strings.Contains(s, `iifname "veth0"`) {
@@ -132,8 +149,10 @@ func TestTheHostRulesKeepEveryWorkspaceToItself(t *testing.T) {
 		}
 	}
 
-	if _, err := HostScript(netip.MustParsePrefix("fd00::/48")); err == nil {
-		t.Error("an IPv6 range rendered")
+	for _, bad := range []string{"fd00::/48", "10.77.0.1/18"} {
+		if _, err := HostScript(netip.MustParsePrefix(bad)); err == nil || !strings.Contains(err.Error(), "not an IPv4 range") {
+			t.Errorf("the range %s rendered: %v", bad, err)
+		}
 	}
 }
 
@@ -177,6 +196,17 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 
 	if err := short.Holds(script); err == nil || !strings.Contains(err.Error(), "billet_workspace forward holds 1") {
 		t.Errorf("a forward chain short of its refusal is in force: %v", err)
+	}
+
+	// A CHAIN A FLUSH EMPTIED IS NOT IN THE LISTING AT ALL, and is held to its count.
+	emptied, err := ListedRules(listing(whole[:5]))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := emptied.Holds(script); err == nil ||
+		!strings.Contains(err.Error(), "billet_workspace_nat postrouting holds 0") {
+		t.Errorf("a ruleset whose masquerade chain was emptied is in force: %v", err)
 	}
 
 	if _, err := ListedRules([]byte("Error: No such file or directory")); err == nil {

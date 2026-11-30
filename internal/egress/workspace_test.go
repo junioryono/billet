@@ -62,6 +62,39 @@ func TestAWorkspaceIsAttachedWithTheGatewayAndUpstreamItWasGiven(t *testing.T) {
 	}
 }
 
+// THE NEXT PROCESS SERVES A WORKSPACE THE WAY THE FIRST DID: its resolver asks the upstream
+// it was given and its rules are made from the gateway it was given, both read back from
+// its file, never from its veth, whose address the provider holds and where no resolver
+// answers.
+func TestTheNextProcessServesAWorkspaceTheSameWay(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.routedGuests = `{"nftables":[{"map":{"elem":[["bw-7",{"jump":{"target":"job_` + guestKey + `"}}]]}}]}`
+	f.jobs = `{"nftables":[{"map":{"elem":[[2984706057,{"jump":{"target":"dns_` + guestKey + `"}}]]}}]}`
+
+	h := aHost(t, f)
+	keepFile(t, h, aWorkspace(), listed(t, "example.com"))
+	h.Prepare(t.Context())
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	a := h.live[guestKey]
+	if a == nil || a.fwd == nil {
+		t.Fatalf("the workspace was not served again: %+v", a)
+	}
+
+	if a.fwd.upstream != aWorkspace().Upstream {
+		t.Errorf("the next process's resolver asks %s, want the upstream given, %s", a.fwd.upstream,
+			aWorkspace().Upstream)
+	}
+
+	script := scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey)
+	if !strings.Contains(script, "ip saddr != 127.0.0.0/30 goto deny_"+guestKey) {
+		t.Errorf("the next process's rules were not made from the gateway given:\n%s", script)
+	}
+}
+
 // AN ATTACHMENT THAT GIVES NEITHER READS ITS NETWORK AND ASKS THE HOST'S RESOLVER THERE, as
 // every bridge guest does.
 func TestABridgeGuestStillAsksTheResolverOnItsGateway(t *testing.T) {
@@ -77,6 +110,12 @@ func TestABridgeGuestStillAsksTheResolverOnItsGateway(t *testing.T) {
 	if got, want := h.live[guestKey].fwd.upstream, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"),
 		upstreamDNSPort); got != want {
 		t.Errorf("the resolver asks %s, want the host's on the gateway, %s", got, want)
+	}
+
+	// AND ITS FILE IS SCHEMA 1, which a node rolled back to a billet reading only that
+	// still serves.
+	if file, err := h.readFile(guestKey); err != nil || file.Schema != 1 {
+		t.Errorf("a bridge guest's file is schema %d (%v), want 1", file.Schema, err)
 	}
 }
 

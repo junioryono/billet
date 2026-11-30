@@ -82,8 +82,15 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 	}
 
 	// NOTHING ELSE REACHES A WORKSPACE: another workspace's guest, a peer on the physical
-	// network, the host's own processes.
+	// network, the host's own processes. AT A LISTENER THAT ANSWERS, inside the workspace's
+	// namespace on its end of the veth, so a refusal is the rules' and not a port nobody
+	// holds; the control is a connection to it from inside the namespace.
 	target := netip.AddrPortFrom(a.link.NamespaceAddr.Addr(), 8080)
+	stopListening := listenInNamespace(t, a.net.ns, target, "namespace")
+
+	if err := dialFrom(t, a.net.ns, target); err != nil {
+		t.Fatalf("control: the namespace's own listener from inside it: %v", err)
+	}
 
 	n.mustNotConnect(t, b.guestNS, target, "another workspace's guest")
 
@@ -103,7 +110,38 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 	if got := hostCounter(t, "output"); got <= output {
 		t.Errorf("the host's output rule counted %d, then %d: it did not refuse the host's own process", output, got)
 	}
-	n.mustNotConnect(t, b.guestNS, netip.AddrPortFrom(a.link.HostAddr.Addr(), 8080), "another workspace, at the host's end")
+
+	// EACH LAYER REFUSES ON ITS OWN. With the namespace's rules taken away, the host's
+	// alone keep the peer and the host's own process out, and B out by its list; with the
+	// host's taken away, the namespace's alone keep the peer and the host out. Each is
+	// put back after.
+	sh(t, "nsenter", "--net="+a.net.ns.Path(), "--", "nft", "delete", "table", "inet", "billet_ws")
+
+	n.mustNotConnect(t, n.peerNS, target, "a peer, past the host's rules alone")
+	n.mustNotConnect(t, "", target, "the host's own process, past the host's rules alone")
+	n.mustNotConnect(t, b.guestNS, target, "another workspace's guest, past the host's rules alone")
+
+	rec, err := a.res.Workspace.parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := n.p.applyNamespaceRules(t.Context(), n.p.jailFor(a.name), a.res, rec,
+		[]string{"--net=" + a.net.ns.Path(), "--"}); err != nil {
+		t.Fatalf("put the namespace's rules back: %v", err)
+	}
+
+	for _, table := range workspacenet.HostTables() {
+		family, name, _ := strings.Cut(table, " ")
+		sh(t, "nft", "delete", "table", family, name)
+	}
+
+	n.mustNotConnect(t, n.peerNS, target, "a peer, past the namespace's rules alone")
+	n.mustNotConnect(t, "", target, "the host's own process, past the namespace's rules alone")
+
+	if err := n.p.ensureHostRules(t.Context()); err != nil {
+		t.Fatalf("put the host's rules back: %v", err)
+	}
 
 	// THE GUEST'S EGRESS IS ITS LIST: a name on it resolves through its own resolver and
 	// its answer is reached; an address nothing answered is refused.
@@ -124,13 +162,16 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 		}
 	}
 
-	// A TEARDOWN LEAVES NO VETH AND NO NAMESPACE: once nothing holds it, the namespace
-	// goes, and the guest's end of its link with it.
-	n.p.workspaces.drop(a.name)
+	// A TEARDOWN LEAVES NO VETH AND NO NAMESPACE, in a teardown's order: the veth deleted
+	// while the namespace is held, then the namespace let go, and once nothing holds it
+	// (the test's own listener included) it goes, and the guest's end of its link with it.
+	stopListening()
 
 	if keep, err := n.p.removeWorkspaceLink(t.Context(), a.res.Tap, a.name); err != nil || keep.Tap != "" {
 		t.Fatalf("removeWorkspaceLink: keep %+v, %v", keep, err)
 	}
+
+	n.p.workspaces.drop(a.name)
 
 	if run("ip", "link", "show", "dev", a.link.Host) == nil {
 		t.Errorf("%s is still on the host", a.link.Host)
@@ -594,6 +635,47 @@ func dialFrom(t *testing.T, ns netNamespace, to netip.AddrPort) error {
 	}
 
 	return err
+}
+
+// listenInNamespace answers say to every connection on at, from a socket made inside a
+// workspace's namespace, until the stop it answers is called or the test ends. The socket
+// holds the namespace, so a test that waits for the namespace to go stops it first.
+func listenInNamespace(t *testing.T, ns netNamespace, at netip.AddrPort, say string) (stop func()) {
+	t.Helper()
+
+	handle, ok := ns.(*workspacenet.Namespace)
+	if !ok {
+		t.Fatalf("the namespace is a %T, not one a socket can be made in", ns)
+	}
+
+	var l net.Listener
+
+	if err := handle.Do(func() error {
+		var err error
+
+		l, err = (&net.ListenConfig{}).Listen(t.Context(), "tcp4", at.String())
+
+		return err
+	}); err != nil {
+		t.Fatalf("listen on %s in the workspace's namespace: %v", at, err)
+	}
+
+	stop = func() { _ = l.Close() }
+	t.Cleanup(stop)
+
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+
+			_, _ = conn.Write([]byte(say + "\n")) //nolint:errcheck // a client that left fails for itself
+			_ = conn.Close()
+		}
+	}()
+
+	return stop
 }
 
 // listenIn answers say to every connection on at, from a socket made in the named

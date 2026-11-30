@@ -235,7 +235,7 @@ func (l Lease) reply(req message) (message, netip.AddrPort, bool) {
 		}
 
 		answer = dhcpAck
-		if asked != l.Address {
+		if asked != l.Address || !ciaddrIs(req, l.Address) {
 			answer = dhcpNak
 		}
 	default:
@@ -263,7 +263,12 @@ func (l Lease) reply(req message) (message, netip.AddrPort, bool) {
 	seconds := uint32(l.Duration / time.Second)
 	mask := net.CIDRMask(l.Gateway.Bits(), 32)
 
-	out.ciaddr = req.ciaddr
+	// THE ADDRESSES ARE THE LEASE'S, NEVER THE REQUEST'S: a request names whatever it
+	// likes in ciaddr, and a reply sent there would be a datagram the guest aimed.
+	if req.ciaddr == l.Address {
+		out.ciaddr = l.Address
+	}
+
 	out.yiaddr = l.Address
 	out.options[optLeaseTime] = binary.BigEndian.AppendUint32(nil, seconds)
 	out.options[optRenewal] = binary.BigEndian.AppendUint32(nil, seconds/2)
@@ -273,13 +278,19 @@ func (l Lease) reply(req message) (message, netip.AddrPort, bool) {
 	// THE GATEWAY IS THE RESOLVER: the namespace sends DNS to it on to the host's.
 	out.options[optDNS] = addr4(server)
 
-	// TO THE CLIENT'S OWN ADDRESS WHEN IT HAS ONE, renewing or rebinding; otherwise
-	// broadcast, since a client discovering holds no address to be sent to.
-	if req.ciaddr.Is4() && !req.ciaddr.IsUnspecified() {
-		return out, netip.AddrPortFrom(req.ciaddr, clientPort), true
+	// TO THE LEASE'S ADDRESS WHEN THE CLIENT SAYS IT HOLDS IT, renewing or rebinding;
+	// otherwise broadcast, since a client discovering holds no address to be sent to.
+	if out.ciaddr.IsValid() {
+		return out, netip.AddrPortFrom(l.Address, clientPort), true
 	}
 
 	return out, netip.AddrPortFrom(netip.AddrFrom4([4]byte{255, 255, 255, 255}), clientPort), true
+}
+
+// ciaddrIs reports whether a request's client address is unset or is addr: the only two
+// a client of this lease can truthfully hold.
+func ciaddrIs(req message, addr netip.Addr) bool {
+	return req.ciaddr.IsUnspecified() || req.ciaddr == addr
 }
 
 func addr4(a netip.Addr) []byte {
@@ -296,10 +307,18 @@ func ServeDHCP(ctx context.Context, conn net.PacketConn, lease Lease, log *slog.
 		return err
 	}
 
+	// THE SOCKET IS CLOSED ON EVERY WAY OUT, a failed read's included: it is in the
+	// namespace, and an open one would keep the namespace alive past its workspace.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+
+	defer func() {
+		stop()
+
+		_ = conn.Close()
+	}()
 
 	buf := make([]byte, maxMessage+1)
+	warned := false
 
 	for {
 		n, _, err := conn.ReadFrom(buf)
@@ -322,9 +341,12 @@ func ServeDHCP(ctx context.Context, conn net.PacketConn, lease Lease, log *slog.
 			continue
 		}
 
-		if _, err := conn.WriteTo(reply.encode(), net.UDPAddrFromAddrPort(to)); err != nil {
+		if _, err := conn.WriteTo(reply.encode(), net.UDPAddrFromAddrPort(to)); err != nil && !warned {
 			// A REPLY THAT COULD NOT BE SENT is the guest's retry's to answer: it sends
-			// again, and nothing here would do better by stopping.
+			// again, and nothing here would do better by stopping. SAID ONCE, since the
+			// guest sends as often as it likes.
+			warned = true
+
 			log.Warn("could not answer a workspace guest's DHCP", "to", to, "error", err)
 		}
 	}

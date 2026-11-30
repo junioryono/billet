@@ -151,6 +151,10 @@ func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snaps
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s: %w", spec.Name, err)
 	}
 
+	if err := p.checkGoldenNetwork(*golden.Network); err != nil {
+		return goldenNetwork{}, fmt.Errorf("firecracker: %w: %s: %w", errNotWorkspaceGolden, snapshot, err)
+	}
+
 	// AT EVERY RESTORE, since a route an overlay adds after the node started shadows a
 	// range as surely as one it had then.
 	if err := p.checkPoolRoutes(ctx); err != nil {
@@ -163,6 +167,37 @@ func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snaps
 	}
 
 	return *golden.Network, nil
+}
+
+// checkGoldenNetwork refuses a golden's network a namespace on this node could not
+// recreate, before anything is claimed: one that does not read as a lease, a gateway
+// whose subnet leaves no room for a guest, and a subnet that overlaps this node's
+// workspace range, where a veth's address would be inside the guest's own subnet and
+// its resolver and routes would break (a golden captured on a node whose bridge has
+// another subnet, or after this one's changed).
+func (p *Provider) checkGoldenNetwork(network goldenNetwork) error {
+	link, err := workspacenet.LinkFor(p.pool, 0)
+	if err != nil {
+		return err
+	}
+
+	n, err := (workspaceRecord{
+		Link: link.Host, HostAddr: link.HostAddr.String(), NamespaceAddr: link.NamespaceAddr.String(),
+		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
+	}).parse()
+	if err != nil {
+		return err
+	}
+
+	if err := n.bindingFor(tapPrefix + "0").Check(); err != nil {
+		return err
+	}
+
+	if gateway := n.lease.Gateway.Masked(); gateway.Overlaps(p.pool) {
+		return fmt.Errorf("its subnet %s overlaps node.firecracker.workspace_network %s", gateway, p.pool)
+	}
+
+	return nil
 }
 
 // workspaceRecordFor is the network a workspace will have, from the tap index it was
@@ -194,16 +229,17 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 	return rec, nil
 }
 
-// ensureHostRules proves the host's rules around every workspace are in force, putting
-// them in place first if they are not, and refuses if it cannot prove them after.
+// ensureHostRules puts the host's rules around every workspace in place and proves them in
+// force, refusing if it cannot.
+//
+// APPLIED EVERY TIME, NEVER ONLY WHEN THE COUNT IS SHORT: the proof counts rules and does
+// not read them, so a masquerade still naming a range the node was configured with before
+// counts as whole. The script flushes each chain and adds its rules in one transaction,
+// so applying it again leaves no moment without them.
 func (p *Provider) ensureHostRules(ctx context.Context) error {
 	script, err := workspacenet.HostScript(p.pool)
 	if err != nil {
 		return err
-	}
-
-	if p.hostRulesHold(ctx, script) == nil {
-		return nil
 	}
 
 	if err := p.applyRules(ctx, filepath.Join(p.cfg.ChrootBase, ".billet-workspace-"), script, nil); err != nil {
@@ -317,8 +353,9 @@ func (w *workspaceNet) close() {
 }
 
 // makeWorkspaceNetwork makes a workspace's namespace and everything in it, up to the
-// VMM, which the caller starts in it. On a failure it lets the namespace go, and the
-// caller's unwind deletes what is left on the host.
+// VMM, which the caller starts in it. It answers the namespace whenever one was made,
+// a failure's included: the caller holds it for its unwind, which deletes the veth while
+// the namespace is still held and then lets it go.
 //
 // THE ORDER IS THE SAFETY CONTENT:
 //
@@ -348,9 +385,7 @@ func (p *Provider) makeWorkspaceNetwork(ctx context.Context, j jail, spec provid
 	w := &workspaceNet{ns: ns}
 
 	if err := p.buildWorkspaceNetwork(ctx, j, spec, res, n, w); err != nil {
-		w.close()
-
-		return nil, err
+		return w, err
 	}
 
 	return w, nil
@@ -400,9 +435,14 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 		{"address the host's end", func() error { return host("addr", "add", n.link.HostAddr.String(), "dev", link) }},
 		{"raise the host's end", func() error { return host("link", "set", "dev", link, "up") }},
 		// FORWARDING ON AND IPv6 OFF: a namespace starts with the kernel's defaults,
-		// not the host's.
-		{"configure the namespace", func() error {
-			return inside(sysctlBinary, "-q", "-w", "net.ipv4.ip_forward=1", "net.ipv6.conf.all.disable_ipv6=1",
+		// not the host's. A kernel booted without IPv6 has no keys to turn it off with,
+		// which is IPv6 off already (-e), and the namespace's chains drop what they do
+		// not admit whatever its family either way.
+		{"turn on the namespace's forwarding", func() error {
+			return inside(sysctlBinary, "-q", "-w", "net.ipv4.ip_forward=1")
+		}},
+		{"turn off the namespace's IPv6", func() error {
+			return inside(sysctlBinary, "-q", "-e", "-w", "net.ipv6.conf.all.disable_ipv6=1",
 				"net.ipv6.conf.default.disable_ipv6=1")
 		}},
 		{"raise the namespace's loopback", func() error { return inside(ipBinary, "link", "set", "dev", "lo", "up") }},
@@ -441,12 +481,19 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 	return nil
 }
 
-// hostNamespace is this process's own network namespace, taken once.
+// hostNamespace is this process's own network namespace, taken once it can be: a failed
+// open is asked again by the next workspace, never kept as the answer for every one.
 func (p *Provider) hostNamespace() (netNamespace, error) {
-	p.hostNSOnce.Do(func() { p.hostNS, p.hostNSErr = p.openHostNS() })
+	p.hostNSMu.Lock()
+	defer p.hostNSMu.Unlock()
 
-	if p.hostNSErr != nil {
-		return nil, fmt.Errorf("firecracker: open this host's network namespace: %w", p.hostNSErr)
+	if p.hostNS == nil {
+		ns, err := p.openHostNS()
+		if err != nil {
+			return nil, fmt.Errorf("firecracker: open this host's network namespace: %w", err)
+		}
+
+		p.hostNS = ns
 	}
 
 	return p.hostNS, nil
@@ -666,22 +713,7 @@ var (
 // connection reaches the guest. The namespace's rules refuse every other port whatever
 // asks, so this check is the first refusal, not the only one.
 func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint16) (net.Conn, error) {
-	if _, ours := provider.LeaseOf(instance); !ours {
-		return nil, fmt.Errorf("firecracker: %s does not name a lease", bounded(instance))
-	}
-
-	j := p.jailFor(instance)
-
-	res, err := resourcesOf(j)
-	if err != nil {
-		return nil, err
-	}
-
-	if res.Workspace == nil {
-		return nil, fmt.Errorf("firecracker: %w: %s", provider.ErrNotWorkspace, instance)
-	}
-
-	n, err := res.Workspace.parse()
+	j, _, n, err := p.workspaceJail(instance)
 	if err != nil {
 		return nil, err
 	}
@@ -705,6 +737,57 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 	defer ns.Close()
 
 	return ns.Dial(ctx, to)
+}
+
+// workspaceJail is a running workspace's jail, what it holds and its network.
+//
+// FOUND WHEREVER IT IS, never where this build would put it: a jail is named after the
+// Firecracker build that started it, so after an upgrade a running workspace is under the
+// earlier build's directory (findJail looks in every one). AND THIS DEPLOYMENT'S ONLY: a
+// chroot base can be shared, and another deployment's workspace is not this one's to dial.
+func (p *Provider) workspaceJail(instance string) (jail, resources, workspaceNetwork, error) {
+	if _, ours := provider.LeaseOf(instance); !ours {
+		return jail{}, resources{}, workspaceNetwork{}, fmt.Errorf("firecracker: %s does not name a lease",
+			bounded(instance))
+	}
+
+	j, found, err := p.findJail(instance)
+	if err != nil {
+		return jail{}, resources{}, workspaceNetwork{}, err
+	}
+
+	if !found {
+		return jail{}, resources{}, workspaceNetwork{}, fmt.Errorf("firecracker: %w: no microVM %s",
+			provider.ErrNotWorkspace, instance)
+	}
+
+	owner, err := ownerOf(j)
+	if err != nil {
+		return jail{}, resources{}, workspaceNetwork{}, fmt.Errorf("firecracker: read which deployment owns %s: %w",
+			j.dir(), err)
+	}
+
+	if owner != p.owner {
+		return jail{}, resources{}, workspaceNetwork{}, fmt.Errorf("firecracker: %s belongs to deployment %s, not "+
+			"this one", instance, bounded(owner))
+	}
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		return jail{}, resources{}, workspaceNetwork{}, err
+	}
+
+	if res.Workspace == nil {
+		return jail{}, resources{}, workspaceNetwork{}, fmt.Errorf("firecracker: %w: %s", provider.ErrNotWorkspace,
+			instance)
+	}
+
+	n, err := res.Workspace.parse()
+	if err != nil {
+		return jail{}, resources{}, workspaceNetwork{}, err
+	}
+
+	return j, res, n, nil
 }
 
 // namespaceOfVMM opens the namespace a jail's running VMM is in, proving the pid is that
@@ -739,49 +822,95 @@ func (p *Provider) namespaceOfVMM(j jail) (netNamespace, error) {
 // process, for the workspaces in running an earlier process started: their guests'
 // DHCP, and for any whose DHCP stopped. A workspace it cannot reach is said so, and asked
 // again at the next recovery.
+//
+// AND IT PUTS THE HOST'S RULES AROUND THEM BACK, when any runs: the namespace's own rules
+// and each list still hold without them, but a flush that took them took the masquerade
+// and the host's refusal of new connections toward every workspace with it.
 func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Instance) {
+	anyWorkspace := false
+
 	for _, inst := range running {
-		// ONE STILL SERVED IS LEFT AS IT IS; one whose DHCP stopped is served again.
-		if inst == nil || !inst.Running || p.workspaces.get(inst.Name).serving() {
+		if inst == nil || !inst.Running {
 			continue
 		}
 
-		j := p.jailFor(inst.Name)
-
-		res, err := resourcesOf(j)
-		if err != nil || res.Workspace == nil {
-			continue
+		if p.keepWorkspace(ctx, inst.Name) {
+			anyWorkspace = true
 		}
-
-		n, err := res.Workspace.parse()
-		if err != nil {
-			p.log.Warn("could not read a running workspace's network, so its guest's DHCP is not served",
-				"runner", inst.Name, "error", err)
-
-			continue
-		}
-
-		ns, err := p.namespaceOfVMM(j)
-		if err != nil {
-			p.log.Warn("could not reach a running workspace's namespace, so its guest's DHCP is not served; this "+
-				"is tried again at the next recovery", "runner", inst.Name, "error", err)
-
-			continue
-		}
-
-		w := &workspaceNet{ns: ns}
-
-		if err := p.serveWorkspace(ctx, w, res.Tap, n.lease); err != nil {
-			w.close()
-			p.log.Warn("could not serve a running workspace guest's DHCP; this is tried again at the next "+
-				"recovery", "runner", inst.Name, "error", err)
-
-			continue
-		}
-
-		p.workspaces.put(inst.Name, w)
-		p.log.Info("serving a running workspace's DHCP again", "runner", inst.Name, "network", n.description)
 	}
+
+	if anyWorkspace {
+		if err := p.ensureHostRules(ctx); err != nil {
+			p.log.Error("the host's rules around running workspaces are not in force, so their masquerade and "+
+				"the host's refusal of new connections toward them may be gone; this is tried again at the next "+
+				"sweep", "error", err)
+		}
+	}
+}
+
+// keepWorkspace serves one running workspace's DHCP again if it is a workspace and not
+// served, answering whether it is a workspace.
+//
+// UNDER THE LEASE'S LOCK, which Destroy takes: a namespace opened and published after a
+// Destroy had stopped the VMM and found nothing to let go would be held, its tap with it,
+// until this process ends.
+func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
+	// A JOB, OR A WORKSPACE STILL SERVED, IS SETTLED WITHOUT ITS LOCK: a sweep asks about
+	// every running instance, and a lock a long teardown holds would stall it.
+	if _, _, _, err := p.workspaceJail(name); errors.Is(err, provider.ErrNotWorkspace) {
+		return false
+	}
+
+	if p.workspaces.get(name).serving() {
+		return true
+	}
+
+	unlock, err := p.lockLease(ctx, name)
+	if err != nil {
+		p.log.Warn("could not take a running workspace's lock, so its guest's DHCP is not checked; this is tried "+
+			"again at the next recovery", "runner", name, "error", err)
+
+		return false
+	}
+	defer unlock()
+
+	j, res, n, err := p.workspaceJail(name)
+
+	switch {
+	case errors.Is(err, provider.ErrNotWorkspace):
+		return false
+	case err != nil:
+		p.log.Warn("could not read a running workspace's network, so its guest's DHCP is not served",
+			"runner", name, "error", err)
+
+		return true
+	case p.workspaces.get(name).serving():
+		// ONE STILL SERVED IS LEFT AS IT IS; one whose DHCP stopped is served again.
+		return true
+	}
+
+	ns, err := p.namespaceOfVMM(j)
+	if err != nil {
+		p.log.Warn("could not reach a running workspace's namespace, so its guest's DHCP is not served; this "+
+			"is tried again at the next recovery", "runner", name, "error", err)
+
+		return true
+	}
+
+	w := &workspaceNet{ns: ns}
+
+	if err := p.serveWorkspace(ctx, w, res.Tap, n.lease); err != nil {
+		w.close()
+		p.log.Warn("could not serve a running workspace guest's DHCP; this is tried again at the next "+
+			"recovery", "runner", name, "error", err)
+
+		return true
+	}
+
+	p.workspaces.put(name, w)
+	p.log.Info("serving a running workspace's DHCP again", "runner", name, "network", n.description)
+
+	return true
 }
 
 // readGoldenNetwork is a builder's network from the host's own records: the bridge its
@@ -857,7 +986,18 @@ func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefi
 	slices.Sort(names)
 
 	for _, name := range names {
+		// A WORKSPACE VETH IS IN THE RANGE BY DESIGN, AND MUST BE IN THIS ONE: a range
+		// changed under a running workspace would leave its veth outside the masquerade
+		// the host's rules now name, and its egress would leave unmasqueraded.
 		if strings.HasPrefix(name, workspacenet.LinkPrefix) {
+			for _, prefix := range devices[name] {
+				if prefix.Addr().Is4() && !pool.Contains(prefix.Addr()) {
+					return fmt.Errorf("firecracker: the workspace veth %s holds %s, outside "+
+						"node.firecracker.workspace_network %s; destroy its workspace before changing the range",
+						name, prefix, pool)
+				}
+			}
+
 			continue
 		}
 
@@ -910,6 +1050,12 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 			}
 
 			dst = netip.PrefixFrom(addr, addr.BitLen())
+		}
+
+		// A CATCH-ALL IS A DEFAULT ROUTE TOO: a VPN's 0.0.0.0/1 and 128.0.0.0/1 cover
+		// everything as the default does, and a veth's /30 is more specific than either.
+		if dst.Bits() <= 1 {
+			continue
 		}
 
 		if dst.Overlaps(p.pool) {

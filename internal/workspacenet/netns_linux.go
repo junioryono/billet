@@ -95,7 +95,8 @@ func Open(pid int) (*Namespace, error) {
 
 // Path names the namespace for a process this one starts, the jailer's --netns or
 // nsenter's --net: this process's descriptor of it, which a child running as root can
-// open while the handle is held.
+// open while the handle is held. ONLY WHILE THE CALLER HOLDS IT: a closed handle's number
+// is the next open's, so a path read before a Close names whatever that is.
 func (n *Namespace) Path() string {
 	return "/proc/" + strconv.Itoa(os.Getpid()) + "/fd/" + strconv.Itoa(int(n.file.Fd()))
 }
@@ -103,7 +104,9 @@ func (n *Namespace) Path() string {
 // Inode identifies the namespace: two handles with one inode are one namespace.
 func (n *Namespace) Inode() (uint64, error) {
 	var st unix.Stat_t
-	if err := unix.Fstat(int(n.file.Fd()), &st); err != nil {
+
+	err := n.withFD(func(fd int) error { return unix.Fstat(fd, &st) })
+	if err != nil {
 		return 0, fmt.Errorf("workspacenet: read the network namespace's identity: %w", err)
 	}
 
@@ -114,12 +117,33 @@ func (n *Namespace) Inode() (uint64, error) {
 // for its whole life, wherever it is used from afterwards.
 func (n *Namespace) Do(fn func() error) error {
 	return onLockedThread(func() error {
-		if err := unix.Setns(int(n.file.Fd()), unix.CLONE_NEWNET); err != nil {
+		if err := n.withFD(func(fd int) error { return unix.Setns(fd, unix.CLONE_NEWNET) }); err != nil {
 			return fmt.Errorf("workspacenet: enter the network namespace: %w", err)
 		}
 
 		return fn()
 	})
+}
+
+// withFD runs fn with the handle's descriptor HELD OPEN for the call.
+//
+// NEVER A BARE Fd(): a Close on another goroutine between reading the number and using it
+// frees the number, the next open anywhere in the process can take it, and setns would
+// then enter whatever namespace that open is, another workspace's included. The raw
+// connection's Control holds a reference a Close waits for.
+func (n *Namespace) withFD(fn func(fd int) error) error {
+	raw, err := n.file.SyscallConn()
+	if err != nil {
+		return err
+	}
+
+	var fnErr error
+
+	if err := raw.Control(func(fd uintptr) { fnErr = fn(int(fd)) }); err != nil {
+		return err
+	}
+
+	return fnErr
 }
 
 // Close lets the namespace go, as far as this handle keeps it.

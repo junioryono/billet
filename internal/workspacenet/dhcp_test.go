@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -219,6 +220,74 @@ func TestOnlyTheGuestsOwnAddressIsGranted(t *testing.T) {
 	}
 }
 
+// A REQUEST'S CLIENT ADDRESS IS BELIEVED ONLY WHEN IT IS THE LEASE'S: one naming another
+// address is refused however it asks, and nothing is ever sent where the guest aimed it.
+func TestNoReplyGoesWhereTheGuestAimsIt(t *testing.T) {
+	t.Parallel()
+
+	l := aLease()
+	elsewhere := netip.MustParseAddr("10.9.9.9")
+
+	req, err := parseMessage(request(dhcpRequest, guestMAC, elsewhere, option(50, 172, 31, 0, 57)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply, to, ok := l.reply(req)
+	if !ok || to != netip.MustParseAddrPort("255.255.255.255:68") ||
+		!bytes.Equal(replyOption(t, reply.encode(), 53), []byte{dhcpNak}) {
+		t.Errorf("a request for the lease from another client address was answered %v, to %s, type % x; want a "+
+			"broadcast NAK", ok, to, replyOption(t, reply.encode(), 53))
+	}
+
+	req, err = parseMessage(request(dhcpDiscover, guestMAC, elsewhere))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reply, to, ok = l.reply(req)
+
+	b := reply.encode()
+	if !ok || to != netip.MustParseAddrPort("255.255.255.255:68") || !netip.AddrFrom4([4]byte(b[12:16])).IsUnspecified() {
+		t.Errorf("a discovery naming another client address was answered %v, to %s, ciaddr % x; want a broadcast "+
+			"naming none", ok, to, b[12:16])
+	}
+}
+
+// failingConn is a socket whose reads fail, not by being closed, and which says whether
+// it was closed after.
+type failingConn struct {
+	fakeConn
+	closedAfter bool
+}
+
+func (c *failingConn) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, errors.New("recvfrom: no buffer space available")
+}
+
+func (c *failingConn) Close() error {
+	c.closedAfter = true
+
+	return nil
+}
+
+// A READ THAT FAILS ENDS SERVING AND CLOSES THE SOCKET, which is in the namespace and would
+// otherwise keep it alive past its workspace.
+func TestAFailedReadClosesTheSocket(t *testing.T) {
+	t.Parallel()
+
+	c := &failingConn{fakeConn: fakeConn{closed: make(chan struct{})}}
+
+	err := ServeDHCP(t.Context(), c, aLease(), slog.Default())
+	if err == nil || !strings.Contains(err.Error(), "read the guest's DHCP") {
+		t.Fatalf("ServeDHCP = %v, want the read's failure", err)
+	}
+
+	if !c.closedAfter {
+		t.Error("the socket of a failed read was left open")
+	}
+}
+
 // A MALFORMED MESSAGE IS NOT READ IN PART: cut short, overlong, without its cookie, or
 // without an end, it is not a message this answers.
 func TestAMalformedMessageIsNotRead(t *testing.T) {
@@ -342,11 +411,69 @@ func TestServingAnswersARenewalPastWhatItSkips(t *testing.T) {
 		t.Errorf("replied type % x to %s, want an ACK to 172.31.0.57:68", replyOption(t, got.b, 53), got.to)
 	}
 
+	// A LEASE THAT CANNOT BE GRANTED AS IT SAYS IS REFUSED BEFORE A READ, on a socket
+	// already closed so a missing check fails on the read's error rather than hanging.
+	closed := newFakeConn()
+	_ = closed.Close()
+
 	bad := aLease()
 	bad.Address = netip.MustParseAddr("10.0.0.5")
 
-	if err := ServeDHCP(t.Context(), newFakeConn(), bad, slog.Default()); err == nil {
-		t.Error("a lease off its gateway's subnet was served")
+	if err := ServeDHCP(t.Context(), closed, bad, slog.Default()); err == nil ||
+		!strings.Contains(err.Error(), "not a gateway") {
+		t.Errorf("a lease off its gateway's subnet was served: %v", err)
+	}
+}
+
+// A LEASE IS REFUSED FOR EACH WAY IT COULD NOT BE GRANTED AS IT SAYS.
+func TestALeaseThatCannotBeGrantedIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		change func(*Lease)
+		says   string
+	}{
+		"a short MAC":           {func(l *Lease) { l.MAC = net.HardwareAddr{2, 0, 0} }, "not an Ethernet address"},
+		"an IPv6 address":       {func(l *Lease) { l.Address = netip.MustParseAddr("fd00::57") }, "not an IPv4 address"},
+		"the gateway's address": {func(l *Lease) { l.Address = l.Gateway.Addr() }, "not a gateway"},
+		"off the subnet":        {func(l *Lease) { l.Address = netip.MustParseAddr("10.0.0.5") }, "not a gateway"},
+		"a lease of a minute":   {func(l *Lease) { l.Duration = time.Minute }, "a lease of"},
+		"a lease of two days":   {func(l *Lease) { l.Duration = 48 * time.Hour }, "a lease of"},
+		"no gateway":            {func(l *Lease) { l.Gateway = netip.Prefix{} }, "not a gateway"},
+		"an IPv6 gateway":       {func(l *Lease) { l.Gateway = netip.MustParsePrefix("fd00::1/64") }, "not a gateway"},
+	} {
+		l := aLease()
+		tc.change(&l)
+
+		if err := l.Check(); err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s: Check = %v, want an error saying %q", name, err, tc.says)
+		}
+	}
+
+	if err := aLease().Check(); err != nil {
+		t.Errorf("a grantable lease was refused: %v", err)
+	}
+}
+
+// A REQUEST THAT IS NOT ETHERNET IS NOT THIS GUEST'S, whatever its hardware address says.
+func TestARequestThatIsNotEthernetIsNotAnswered(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func([]byte){
+		"another hardware type":  func(b []byte) { b[1] = 6 },
+		"another address length": func(b []byte) { b[2] = 8 },
+	} {
+		raw := request(dhcpRequest, guestMAC, aLease().Address)
+		change(raw)
+
+		req, err := parseMessage(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, ok := aLease().reply(req); ok {
+			t.Errorf("%s was answered", name)
+		}
 	}
 }
 

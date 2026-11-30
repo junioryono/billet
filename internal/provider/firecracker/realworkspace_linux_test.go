@@ -254,19 +254,27 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 
 	// NOTHING ELSE REACHES A FORK: another workspace, a peer on the physical network, the
 	// host's own process, each counted by the host's own rules.
+	// AT A LISTENER THAT ANSWERS, inside the first fork's namespace on its end of the veth,
+	// so each refusal is the rules' and not a port nobody holds; the control is a
+	// connection to it from inside that namespace.
 	target := netip.AddrPortFrom(links[0].NamespaceAddr.Addr(), 8080)
+	stopListening := listenInNamespace(t, a.ns, target, "namespace")
+
+	if err := dialFrom(t, a.ns, target); err != nil {
+		t.Fatalf("control: the namespace's own listener from inside it: %v", err)
+	}
 
 	if b := p.workspaces.get(names[1]); b == nil {
 		t.Fatal("no namespace is held for the second fork")
 	} else if err := dialFrom(t, b.ns, target); err == nil {
-		t.Error("the other workspace's namespace reached the first fork's preview port")
+		t.Error("the other workspace's namespace reached a listener in the first fork's namespace")
 	}
 
 	peer := newWorkspacePeer(t, env.lease[:6], p.pool)
 	forward, output := hostCounter(t, "forward"), hostCounter(t, "output")
 
 	if err := dialIn(t, peer, target); err == nil {
-		t.Error("a peer on the physical network reached the first fork's preview port")
+		t.Error("a peer on the physical network reached a listener in the first fork's namespace")
 	}
 
 	if got := hostCounter(t, "forward"); got <= forward {
@@ -274,14 +282,19 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	}
 
 	if err := dialIn(t, "", target); err == nil {
-		t.Error("the host's own process reached the first fork's preview port")
+		t.Error("the host's own process reached a listener in the first fork's namespace")
 	}
 
 	if got := hostCounter(t, "output"); got <= output {
 		t.Errorf("the host's output rule counted %d, then %d: it did not refuse the host's own process", output, got)
 	}
 
-	// A DESTROYED FORK LEAVES NO VETH, AND ITS NAMESPACE GOES WITH ITS VMM.
+	// THE TEST'S OWN SOCKET HOLDS THE NAMESPACE, and goes before the teardown that is to
+	// leave none.
+	stopListening()
+
+	// A DESTROYED FORK LEAVES NO VETH, AND THE NODE HOLDS NOTHING OF ITS NAMESPACE, which
+	// then goes with its VMM.
 	for i, name := range names {
 		if _, err := p.Destroy(t.Context(), name); err != nil {
 			t.Fatalf("Destroy %s: %v", name, err)
@@ -289,6 +302,10 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 
 		if _, present, err := sysLinkAlias(links[i].Host); err != nil || present {
 			t.Errorf("after Destroy, %s is present %v (%v)", links[i].Host, present, err)
+		}
+
+		if p.workspaces.get(name) != nil {
+			t.Errorf("after Destroy, the node still holds %s's namespace", name)
 		}
 	}
 }

@@ -1697,6 +1697,13 @@ func (h *Host) writeFile(a Attachment, p *Policy, mark uint32) error {
 		file.Upstream = a.Upstream.String()
 	}
 
+	// A GUEST THAT NEEDS NEITHER IS WRITTEN AS SCHEMA 1, which is all it is: a node rolled
+	// back to a billet that reads only schema 1 then still serves every bridge guest this
+	// one attached, rather than sending their DNS nowhere.
+	if file.Gateway == "" && file.Upstream == "" {
+		file.Schema = 1
+	}
+
 	data, err := json.Marshal(file)
 	if err != nil {
 		return fmt.Errorf("egress: encode the policy of %s: %w", a.Key, err)

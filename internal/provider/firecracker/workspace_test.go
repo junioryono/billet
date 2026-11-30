@@ -28,8 +28,10 @@ type workspaceHost struct {
 	aliases map[string]string
 	// host and inside are what the host's tables and the namespace's hold.
 	host, inside workspacenet.RuleCounts
-	// shortHost and shortInside leave a chain one rule short when its rules are applied.
-	shortHost, shortInside bool
+	// shortHost and shortInside name a chain ("family table chain") its rules leave
+	// empty when they are applied, as a flush someone else ran would: listed with
+	// nothing in it, absent from the listing.
+	shortHost, shortInside string
 	// events is what happened, in order.
 	events []string
 	// netns is the --netns the jailer was given.
@@ -69,8 +71,12 @@ func (w *workspaceHost) linkAlias(name string) (string, bool, error) {
 	return alias, ok, nil
 }
 
-// applied reads the ruleset a command was given and what its tables hold after it.
-func applied(t *testing.T, path string, short bool) workspacenet.RuleCounts {
+// applied reads the ruleset a command was given and what its tables hold after it, with
+// the chain emptied empty. The counts are the script's own (nft would hold what it was
+// given), so what this proves is the provider's reading of the listing, the namespace's
+// and the host's told apart, and a short one refused; the counts themselves are held
+// to hand-written ones in workspacenet's tests and to the kernel's in the real ones.
+func applied(t *testing.T, path, emptied string) workspacenet.RuleCounts {
 	t.Helper()
 
 	script, err := os.ReadFile(path)
@@ -82,12 +88,12 @@ func applied(t *testing.T, path string, short bool) workspacenet.RuleCounts {
 
 	counts := workspacenet.ScriptRules(string(script))
 
-	if short {
-		for chain := range counts {
-			counts[chain]--
-
-			break
+	if emptied != "" {
+		if _, ok := counts[emptied]; !ok {
+			t.Errorf("the ruleset has no chain %s to empty", emptied)
 		}
+
+		delete(counts, emptied)
 	}
 
 	return counts
@@ -206,6 +212,8 @@ type fakeNS struct {
 	listened []string
 	dialed   []netip.AddrPort
 	conns    []*idleConn
+	// onClose sees the namespace let go, which is where a test records when.
+	onClose func()
 }
 
 func (n *fakeNS) Path() string { return n.path }
@@ -236,9 +244,13 @@ func (n *fakeNS) ListenDHCP(_ context.Context, device string) (net.PacketConn, e
 
 func (n *fakeNS) Close() error {
 	n.mu.Lock()
-	defer n.mu.Unlock()
-
+	onClose := n.onClose
 	n.closed = true
+	n.mu.Unlock()
+
+	if onClose != nil {
+		onClose()
+	}
 
 	return nil
 }
@@ -320,6 +332,10 @@ func workspaceHarness(t *testing.T) (*harness, *workspaceHost, *fakeNS) {
 	h.refuse = w.observe(t)
 	h.answer = w.answer
 	h.mu.Unlock()
+
+	// WHAT A TEST LEFT SERVED IS LET GO, or its DHCP goroutine outlives the test: it runs
+	// without the test's cancellation, as a guest's DHCP outlives the launch.
+	t.Cleanup(func() { h.p.workspaces.drop(theInstance) })
 
 	return h, w, ns
 }
@@ -473,7 +489,7 @@ func TestAWorkspaceThisNodeCannotRunIsRefusedBeforeAnythingIsMade(t *testing.T) 
 			s.Workspace.PreviewPorts = []uint16{8080, 8080}
 		}, "twice"},
 		"host rules that will not hold": {func(_ *testing.T, _ *harness, w *workspaceHost, _ *provider.Spec) {
-			w.shortHost = true
+			w.shortHost = "inet billet_workspace forward"
 		}, "not in force"},
 		// UNTRUSTED ON A NODE THAT ACCEPTS UNTRUSTED WORK, so the refusal is the workspace's.
 		"an untrusted spec": {func(_ *testing.T, h *harness, _ *workspaceHost, s *provider.Spec) {
@@ -496,6 +512,13 @@ func TestAWorkspaceThisNodeCannotRunIsRefusedBeforeAnythingIsMade(t *testing.T) 
 			spec := aWorkspaceSpec(t)
 			tc.change(t, h, w, &spec)
 
+			made := 0
+			h.p.createNS = func() (netNamespace, error) {
+				made++
+
+				return ns, nil
+			}
+
 			var err error
 			if name == "a cold boot" {
 				_, err = h.p.Launch(t.Context(), spec)
@@ -507,12 +530,14 @@ func TestAWorkspaceThisNodeCannotRunIsRefusedBeforeAnythingIsMade(t *testing.T) 
 				t.Fatalf("got %v, want a refusal saying %q", err, tc.says)
 			}
 
+			assertNothingClaimed(t, h)
+
 			if _, _, cloned := h.disk.goldenCalls(); len(cloned) != 0 {
 				t.Errorf("a refused workspace cloned %v", cloned)
 			}
 
-			if w.at("veth") >= 0 || w.at("jailer") >= 0 || ns.path == "" {
-				t.Errorf("a refused workspace made something: %q", w.events)
+			if made != 0 || w.at("veth") >= 0 || w.at("jailer") >= 0 {
+				t.Errorf("a refused workspace made %d namespaces and %q", made, w.events)
 			}
 		})
 	}
@@ -529,6 +554,29 @@ func TestAWorkspaceThisNodeCannotRunIsRefusedBeforeAnythingIsMade(t *testing.T) 
 	if w.at("veth") >= 0 {
 		t.Errorf("a refused workspace made something: %q", w.events)
 	}
+
+	assertNothingClaimed(t, h)
+}
+
+// assertNothingClaimed holds that no uid or device index was claimed: a refusal before
+// anything is claimed costs the host nothing.
+func assertNothingClaimed(t *testing.T, h *harness) {
+	t.Helper()
+
+	for _, kind := range []string{"uids", "taps"} {
+		entries, err := os.ReadDir(h.p.claimsDir(kind))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+
+		if len(entries) != 0 {
+			t.Errorf("a refused workspace left %d %s claimed", len(entries), kind)
+		}
+	}
+
+	if _, err := os.Stat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused workspace left its jail: %v", err)
+	}
 }
 
 // A NAMESPACE WHOSE RULES ARE NOT PROVED IN FORCE REFUSES THE WORKSPACE: the VMM never
@@ -538,7 +586,7 @@ func TestANamespaceWhoseRulesAreNotInForceRefusesTheWorkspace(t *testing.T) {
 
 	h, w, ns := workspaceHarness(t)
 	want := publishWorkspaceGolden(t, h)
-	w.shortInside = true
+	w.shortInside = "inet billet_ws output"
 
 	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err == nil ||
 		!strings.Contains(err.Error(), "put the namespace's rules in force") {
@@ -708,6 +756,9 @@ func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
 	// A PID THAT CHANGED HANDS WHILE ITS NAMESPACE WAS OPENED IS NOT SERVED.
 	h.p.workspaces.drop(theInstance)
 
+	changed := &fakeNS{path: "/proc/78/ns/net"}
+	h.p.openNS = func(int) (netNamespace, error) { return changed, nil }
+
 	calls := 0
 	h.p.pidOwner = func(int, string) (bool, error) {
 		calls++
@@ -719,6 +770,23 @@ func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
 
 	if h.p.workspaces.get(theInstance) != nil {
 		t.Error("a namespace opened under a pid that changed hands was served")
+	}
+
+	// AND THE HANDLE OPENED FOR IT IS LET GO, or it holds whatever namespace that was.
+	if closed, listened, _, _ := changed.state(); !closed || len(listened) != 0 {
+		t.Errorf("the namespace opened under a pid that changed hands: closed %v, served on %v; want it let go "+
+			"and never served", closed, listened)
+	}
+
+	// AND AN INSTANCE THAT IS NOT RUNNING IS NOT ASKED ABOUT AT ALL.
+	idle := &fakeNS{path: "/proc/79/ns/net"}
+	h.p.openNS = func(int) (netNamespace, error) { return idle, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: false}})
+
+	if _, listened, _, _ := idle.state(); len(listened) != 0 {
+		t.Errorf("an instance that is not running was served on %v", listened)
 	}
 }
 
@@ -843,11 +911,14 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 	t.Parallel()
 
-	for routes, refused := range map[string]bool{
-		`[{"dst":"default","dev":"eth0"},{"dst":"10.77.0.4/30","dev":"bw-1"},{"dst":"192.0.2.0/24","dev":"eth0"}]`: false,
-		`[{"dst":"10.0.0.0/8","dev":"mesh0","table":"65743"}]`:                                                     true,
-		`[{"dst":"10.77.3.9","dev":"tun0"}]`:                                                                       true,
-		`[{"dst":"a route","dev":"eth0"}]`:                                                                         true,
+	for routes, says := range map[string]string{
+		// THE DEFAULT, A VPN'S CATCH-ALL PAIR, A VETH'S OWN, AND ROUTES ELSEWHERE, a bare
+		// address among them: none is refused.
+		`[{"dst":"default","dev":"eth0"},{"dst":"0.0.0.0/1","dev":"tun0"},{"dst":"128.0.0.0/1","dev":"tun0"},` +
+			`{"dst":"10.77.0.4/30","dev":"bw-1"},{"dst":"192.0.2.0/24","dev":"eth0"},{"dst":"192.0.2.9","dev":"tun0"}]`: "",
+		`[{"dst":"10.0.0.0/8","dev":"mesh0","table":"65743"}]`: "shadow",
+		`[{"dst":"10.77.3.9","dev":"tun0"}]`:                   "shadow",
+		`[{"dst":"a route","dev":"eth0"}]`:                     "could not tell",
 	} {
 		h := newHarness(t)
 		h.p.pool = netip.MustParsePrefix("10.77.0.0/18")
@@ -858,8 +929,13 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		h.answer = w.answer
 		h.mu.Unlock()
 
-		if err := h.p.checkPoolRoutes(t.Context()); (err != nil) != refused {
-			t.Errorf("routes %s: checkPoolRoutes = %v, want refused %v", routes, err, refused)
+		err := h.p.checkPoolRoutes(t.Context())
+
+		switch {
+		case says == "" && err != nil:
+			t.Errorf("routes %s: checkPoolRoutes = %v, want none refused", routes, err)
+		case says != "" && (err == nil || !strings.Contains(err.Error(), says)):
+			t.Errorf("routes %s: checkPoolRoutes = %v, want a refusal saying %q", routes, err, says)
 		}
 	}
 }
@@ -974,7 +1050,12 @@ func TestAWorkspaceWhoseDHCPStoppedIsServedAgain(t *testing.T) {
 	_ = conns[0].Close()
 
 	w := h.p.workspaces.get(theInstance)
-	<-w.done
+
+	select {
+	case <-w.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("serving did not stop within 10s of its socket failing")
+	}
 
 	again := &fakeNS{path: "/proc/77/ns/net"}
 	h.p.openNS = func(int) (netNamespace, error) { return again, nil }
@@ -988,5 +1069,364 @@ func TestAWorkspaceWhoseDHCPStoppedIsServedAgain(t *testing.T) {
 
 	if closed, _, _, _ := ns.state(); !closed {
 		t.Error("the stopped DHCP's namespace is still held beside the new one")
+	}
+}
+
+// recordClose has the namespace's closing recorded among the host's events.
+func recordClose(w *workspaceHost, ns *fakeNS) {
+	ns.mu.Lock()
+	defer ns.mu.Unlock()
+
+	ns.onClose = func() { w.event("namespace let go") }
+}
+
+// A TEARDOWN DELETES THE VETH WHILE IT STILL HOLDS THE NAMESPACE, so the delete is
+// synchronous and the alias read from a device the kernel is not already unregistering;
+// only then is the namespace let go.
+func TestATeardownDeletesTheVethBeforeItLetsTheNamespaceGo(t *testing.T) {
+	t.Parallel()
+
+	h, w, ns := workspaceHarness(t)
+	recordClose(w, ns)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if del, gone := w.at("del bw-0"), w.at("namespace let go"); del < 0 || gone < 0 || del > gone {
+		t.Errorf("the veth was deleted at %d and the namespace let go at %d: %q", del, gone, w.events)
+	}
+}
+
+// A TEARDOWN THAT CANNOT PROVE A VETH ITS OWN KEEPS ITS INDEX, through Destroy and not only
+// the helper, and the claim it kept is not reaped while that veth is there: no launch is
+// handed an index whose veth name somebody else holds.
+func TestATeardownKeepsTheIndexOfAVethItCannotProve(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	w.mu.Lock()
+	w.aliases["bw-0"] = workspacenet.LinkAlias(provider.InstanceName("0000"))
+	w.mu.Unlock()
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if w.at("del bw-0") >= 0 {
+		t.Errorf("a veth another microVM's alias names was deleted: %q", w.events)
+	}
+
+	claim := filepath.Join(h.p.claimsDir("taps"), "bt-0")
+	if _, err := os.Stat(claim); err != nil {
+		t.Fatalf("the index of a veth billet could not prove its own was given back: %v", err)
+	}
+
+	if h.p.reapClaim(claim) {
+		t.Error("the kept index was reaped while its veth is still there")
+	}
+
+	// GONE, IT IS FREE AGAIN.
+	w.mu.Lock()
+	delete(w.aliases, "bw-0")
+	w.mu.Unlock()
+
+	if !h.p.reapClaim(claim) {
+		t.Error("the index was not reaped once its veth had gone")
+	}
+}
+
+// A LAUNCH THAT FAILS ONCE ITS NAMESPACE EXISTS UNWINDS ALL OF IT: the veth deleted while
+// the namespace is held, the namespace and its DHCP let go, the list taken off and the
+// index given back.
+func TestALaunchThatFailsAfterItsNamespaceUnwindsIt(t *testing.T) {
+	t.Parallel()
+
+	h, w, ns := workspaceHarness(t)
+	recordClose(w, ns)
+	want := publishWorkspaceGolden(t, h)
+
+	h.mu.Lock()
+	h.jailerErr = errors.New("the jailer refused")
+	h.mu.Unlock()
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err == nil ||
+		!strings.Contains(err.Error(), "the jailer refused") {
+		t.Fatalf("Restore = %v, want the jailer's refusal", err)
+	}
+
+	if del, gone := w.at("del bw-0"), w.at("namespace let go"); del < 0 || gone < 0 || del > gone {
+		t.Errorf("the veth was deleted at %d and the namespace let go at %d: %q", del, gone, w.events)
+	}
+
+	if _, _, _, conns := ns.state(); len(conns) != 1 || !conns[0].isClosed() {
+		t.Error("the DHCP of a failed launch is still served")
+	}
+
+	if !w.kernel.holds("delete chain inet billet_egress_routed job_" + theInstance) {
+		t.Errorf("the list of a failed launch was left on its veth's name: %q", w.kernel.all())
+	}
+
+	if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the index of a failed launch is still claimed: %v", err)
+	}
+}
+
+// A VETH NAME SOMEBODY ELSE HOLDS IS LEFT ALONE: the launch is refused as a taken device,
+// nothing under that name is deleted, and the index stays claimed so the next launch is not
+// handed it.
+func TestAVethNameSomebodyElseHoldsIsLeftAlone(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	w.mu.Lock()
+	w.aliases["bw-0"] = "somebody's own device"
+	w.mu.Unlock()
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); !errors.Is(err, errTapTaken) {
+		t.Fatalf("Restore = %v, want a taken device", err)
+	}
+
+	if w.at("del bw-0") >= 0 {
+		t.Errorf("a veth somebody else holds was deleted: %q", w.events)
+	}
+
+	if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); err != nil {
+		t.Errorf("the index of a taken veth name was given back: %v", err)
+	}
+}
+
+// A GOLDEN'S NETWORK A NAMESPACE HERE COULD NOT RECREATE IS REFUSED BEFORE ANYTHING IS
+// CLAIMED: a subnet with no room for a guest, and one overlapping this node's range.
+func TestAGoldensNetworkThisNodeCannotRecreateIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, gateway := range map[string]string{
+		"a /31":                     "172.31.0.56/31",
+		"a subnet inside the range": "127.0.0.1/24",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, w, _ := workspaceHarness(t)
+			dir := publish(t, h, "gold-1", 0o444)
+
+			network := theGoldenNetwork()
+			network.Gateway = gateway
+
+			if name == "a subnet inside the range" {
+				network.Address = "127.0.0.57"
+			}
+
+			want := writeCompatibility(t, h, dir, func(c *compatibility) { c.Network = network })
+
+			if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); !errors.Is(err, errNotWorkspaceGolden) {
+				t.Fatalf("Restore = %v, want the golden refused as no workspace's", err)
+			}
+
+			assertNothingClaimed(t, h)
+
+			if w.at("veth") >= 0 {
+				t.Errorf("a refused workspace made something: %q", w.events)
+			}
+		})
+	}
+}
+
+// THE HOST'S RULES ARE PUT IN PLACE AT EVERY RESTORE, NEVER ONLY WHEN THEIR COUNT IS SHORT:
+// a masquerade naming another range counts as whole.
+func TestTheHostRulesArePutInPlaceAtEveryRestore(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	script, err := workspacenet.HostScript(netip.MustParsePrefix("10.200.0.0/18"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w.mu.Lock()
+	w.host = workspacenet.ScriptRules(script)
+	w.mu.Unlock()
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if w.at("host rules") < 0 {
+		t.Errorf("host rules counted whole were not put in place for this node's range: %q", w.events)
+	}
+}
+
+// A SWEEP PUTS THE HOST'S RULES AROUND RUNNING WORKSPACES BACK when something took them.
+func TestASweepPutsTheHostRulesBack(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	w.mu.Lock()
+	w.host, w.events = nil, nil
+	w.mu.Unlock()
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if w.at("host rules") < 0 {
+		t.Errorf("a sweep with a workspace running did not put the host's rules back: %q", w.events)
+	}
+}
+
+// A WORKSPACE A NODE UPGRADED FIRECRACKER UNDER IS STILL SERVED AND REACHED: its jail is
+// under the earlier build's directory, which only findJail looks in.
+func TestAWorkspaceIsServedAcrossAFirecrackerUpgrade(t *testing.T) {
+	t.Parallel()
+
+	h, _, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	h.p.workspaces.drop(theInstance)
+	h.p.execName = "firecracker-v1.17.0"
+
+	again := &fakeNS{path: "/proc/77/ns/net"}
+	h.p.openNS = func(int) (netNamespace, error) { return again, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if _, listened, _, _ := again.state(); len(listened) != 1 {
+		t.Fatalf("a workspace under the earlier build's directory was served on %v, want once", listened)
+	}
+}
+
+// A DIAL TO A WORKSPACE AN EARLIER PROCESS STARTED goes through its VMM's namespace, opened
+// for the dial and let go after; a name that is not a lease's is refused.
+func TestADialReachesAWorkspaceAnEarlierProcessStarted(t *testing.T) {
+	t.Parallel()
+
+	h, _, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	h.p.workspaces.drop(theInstance)
+
+	earlier := &fakeNS{path: "/proc/77/ns/net"}
+	h.p.openNS = func(int) (netNamespace, error) { return earlier, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
+	if err != nil {
+		t.Fatalf("DialWorkspace: %v", err)
+	}
+
+	_ = conn.Close()
+
+	closed, _, dialed, _ := earlier.state()
+	if len(dialed) != 1 || !closed {
+		t.Errorf("the earlier process's workspace was dialed %v through a namespace closed %v; want once, then "+
+			"let go", dialed, closed)
+	}
+
+	if _, err := h.p.DialWorkspace(t.Context(), "someone-elses-vm", 8080); err == nil ||
+		!strings.Contains(err.Error(), "does not name a lease") {
+		t.Errorf("DialWorkspace to a name that is not a lease's: %v", err)
+	}
+}
+
+// IPv6 IS TURNED OFF IN THE NAMESPACE WHERE THE KERNEL HAS IT, and a kernel booted without
+// it refuses nothing for it.
+func TestTheNamespacesIPv6IsTurnedOffWhereItExists(t *testing.T) {
+	t.Parallel()
+
+	h, _, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	for _, line := range []string{
+		"nsenter --net=" + ns.path + " -- sysctl -q -w net.ipv4.ip_forward=1",
+		"nsenter --net=" + ns.path + " -- sysctl -q -e -w net.ipv6.conf.all.disable_ipv6=1 " +
+			"net.ipv6.conf.default.disable_ipv6=1",
+	} {
+		if !strings.Contains(h.everyArgument(), line) {
+			t.Errorf("no command ran %q:\n%s", line, h.everyArgument())
+		}
+	}
+}
+
+// newWorkspaceProvider is a provider configured with a workspace range, on a host whose
+// addresses are held.
+func newWorkspaceProvider(t *testing.T, network string, held map[string][]netip.Prefix) error {
+	t.Helper()
+
+	base := t.TempDir()
+	bin := filepath.Join(base, "firecracker-v1.16.1")
+
+	if err := os.WriteFile(bin, []byte("#!/bin/true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(base, "firecracker")
+	if err := os.Symlink(bin, link); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := New(testDeployment, config.FirecrackerConfig{
+		BinaryPath: link, JailerPath: filepath.Join(base, "jailer"), KernelImage: filepath.Join(base, "vmlinux"),
+		ChrootBase: shortDir(t), Bridge: "br0", WorkspaceNetwork: network,
+	}, &fakeDisk{device: "/dev/rbd0"}, withHostAddrs(func() (map[string][]netip.Prefix, error) { return held, nil }))
+
+	return err
+}
+
+// A NODE REFUSES TO START ON A RANGE OVERLAPPING THIS HOST, OR ON ONE CHANGED UNDER A
+// RUNNING WORKSPACE, whose veth would be left outside the masquerade.
+func TestANodeRefusesARangeItCannotGiveOut(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		held map[string][]netip.Prefix
+		says string
+	}{
+		"a bridge inside it": {map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.1/24")}}, "overlaps"},
+		"a running workspace's veth outside it": {
+			map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.200.0.13/30")}}, "destroy its workspace",
+		},
+		"its own veth in it": {map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.13/30")}}, ""},
+	} {
+		err := newWorkspaceProvider(t, "10.77.0.0/18", tc.held)
+
+		switch {
+		case tc.says == "" && err != nil:
+			t.Errorf("%s: New = %v, want it to start", name, err)
+		case tc.says != "" && (err == nil || !strings.Contains(err.Error(), tc.says)):
+			t.Errorf("%s: New = %v, want a refusal saying %q", name, err, tc.says)
+		}
 	}
 }
