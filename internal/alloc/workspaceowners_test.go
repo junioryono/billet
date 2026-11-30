@@ -113,7 +113,6 @@ func TestAForkIsRecordedOnlyForTheSourcesProvedOwner(t *testing.T) {
 				return err
 			}
 
-			//nolint:gosec // G202: the column is one of three literals above, never input.
 			_, err = tx.ExecContext(t.Context(), `UPDATE workspaces SET `+column+` = 0 WHERE id = $1`, source.ID)
 
 			return err

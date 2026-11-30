@@ -238,16 +238,19 @@ func exchange(ctx context.Context, client *http.Client, request time.Duration, m
 	}
 	defer resp.Body.Close()
 
+	// WHAT ARRIVED IS RETURNED WITH THE ERROR when the body breaks off or runs over:
+	// never an answer to read, but a mint must find a token in it to revoke one that
+	// was issued. A caller that reads a body checks the error first.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPolicyResponse+1))
 	if err != nil {
 		// A TRAILER THE CLIENT COULD NOT PARSE is quoted in its error, so the
 		// bearer is replaced here as in a transport error.
-		return resp.StatusCode, resp.Header, nil, fmt.Errorf("%w: the response broke off: %w", errNoAnswer,
+		return resp.StatusCode, resp.Header, body, fmt.Errorf("%w: the response broke off: %w", errNoAnswer,
 			withoutBearerText(err, bearer))
 	}
 
 	if len(body) > maxPolicyResponse {
-		return resp.StatusCode, resp.Header, nil, fmt.Errorf("%w: the response exceeds %d bytes", errNoAnswer,
+		return resp.StatusCode, resp.Header, body, fmt.Errorf("%w: the response exceeds %d bytes", errNoAnswer,
 			maxPolicyResponse)
 	}
 

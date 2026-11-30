@@ -269,8 +269,8 @@ type browser struct {
 	skipSetupCallback bool
 	// manifests counts the manifests validateManifest checked, so a test can tell
 	// a checked permission set from none reaching the browser.
-	manifests atomic.Int32
-	setupCallbacks    atomic.Int32
+	manifests      atomic.Int32
+	setupCallbacks atomic.Int32
 	// getFailures counts requests that failed for a reason OTHER than the connection.
 	// A silently-failing request — a malformed URL, which fails while building or
 	// resolving — is how the original version of this test passed without ever reaching

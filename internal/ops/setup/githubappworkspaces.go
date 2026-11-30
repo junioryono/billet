@@ -81,6 +81,30 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 		return err
 	}
 
+	// ONE SNAPSHOT: the bytes the write will compare against are the ones the target
+	// is decided from, so a block another run installed, or an owner changed, between
+	// the load above and the plan's read is a refusal rather than an overwrite.
+	planned, err := config.Parse(plan.path, plan.body)
+	if err != nil {
+		return fmt.Errorf("%s changed while it was read, and no longer loads: %w", plan.path, err)
+	}
+
+	if again, ok := planned.GitHubTarget(target.Name); !ok || again.WorkspacesApp != nil ||
+		again.Org != target.Org || again.Repository != target.Repository || again.AppID != target.AppID {
+		return fmt.Errorf("%s changed while it was read: its target %s is not the one this run decided on; "+
+			"run it again", plan.path, target.Name)
+	}
+
+	// A PROBE'S APP IS NO RUNNER'S: one past every runner App the file names, since
+	// config refuses a workspaces App that is any target's runner App.
+	var probeApp int64
+
+	for _, t := range planned.GitHubTargets() {
+		probeApp = max(probeApp, t.AppID)
+	}
+
+	probeApp++
+
 	if o.keyPath == "" {
 		o.keyPath = filepath.Join(filepath.Dir(plan.path), workspacesKeyFile(target.Name))
 	}
@@ -96,8 +120,8 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 	// AND THE BLOCK ITSELF, rendered into this file and loaded back as billet loads
 	// it, in both shapes the real write can take, before the App exists.
 	for _, probe := range []WorkspacesBlock{
-		{Target: target.Name, AppID: target.AppID + 1, ClientID: "probe", InstallationID: 1, PrivateKeyPath: o.keyPath},
-		{Target: target.Name, AppID: target.AppID + 1, InstallationID: 1, PrivateKeyPath: o.keyPath},
+		{Target: target.Name, AppID: probeApp, ClientID: "probe", InstallationID: 1, PrivateKeyPath: o.keyPath},
+		{Target: target.Name, AppID: probeApp, InstallationID: 1, PrivateKeyPath: o.keyPath},
 	} {
 		if _, err := renderWorkspacesApp(plan.body, probe); err != nil {
 			return fmt.Errorf("%s cannot take the workspaces App: %w\n\nRefused now rather than after the App "+
@@ -167,7 +191,8 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 	// THE FILE AS IT WAS PLANNED: one another run or an operator changed meanwhile is
 	// left as it is, never overwritten with an edit of what it used to say.
 	if err := writeWorkspacesApp(env, plan.path, plan.body, block); err != nil {
-		reportWorkspacesBlock(block, fmt.Sprintf("\ncould not update %s: %v\n", plan.path, err), env.Stderr, env.Stdout)
+		reportWorkspacesBlock(block, fmt.Sprintf("\ncould not update %s: %v\nThe App exists, so do not run this "+
+			"command again: add the block below to the file by hand.\n", plan.path, err), env.Stderr, env.Stdout)
 
 		return nil
 	}

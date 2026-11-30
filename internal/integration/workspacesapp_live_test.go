@@ -159,21 +159,42 @@ func TestLiveWorkspacesApp(t *testing.T) {
 	report.MintedFor, report.Expires = tok.Repository, tok.ExpiresAt().UTC()
 	branch := "billet-live-" + time.Now().UTC().Format("20060102t150405")
 
-	// ON A CONTEXT THAT OUTLIVES THE TEST'S, which is cancelled before cleanups run:
-	// every branch this may have made is deleted, and the token revoked, either way.
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
+	// WHAT THIS RUN LEAVES BEHIND, cleared as each is confirmed gone: the branch the
+	// token pushes to its own repository, the branch made in the other one to aim
+	// writes at, and the token itself. Each is cleaned on a bound of its own and on a
+	// context that outlives the test's, which is cancelled before cleanups run.
+	var ownBranch, otherBranch, revoked bool
 
-		for _, r := range []string{repo, other} {
-			if status := apiStatus(cleanup, tok, http.MethodDelete, "/repos/"+r+"/git/refs/heads/"+branch, nil); status != 0 &&
-				status != http.StatusNoContent && status != http.StatusUnprocessableEntity && status != http.StatusNotFound {
-				t.Errorf("deleting %s's branch %s answered %d", r, branch, status)
-			}
+	t.Cleanup(func() {
+		bounded := func(f func(context.Context)) {
+			c, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
+			defer cancel()
+
+			f(c)
 		}
 
-		if err := w.Revoke(cleanup, tok); err != nil {
-			t.Errorf("Revoke: %v", err)
+		if ownBranch {
+			bounded(func(c context.Context) {
+				if status := apiStatus(c, tok, http.MethodDelete, "/repos/"+repo+"/git/refs/heads/"+branch, nil); status != http.StatusNoContent {
+					t.Errorf("deleting %s's branch %s answered %d", repo, branch, status)
+				}
+			})
+		}
+
+		if otherBranch {
+			bounded(func(c context.Context) {
+				if out, err := ghAPI(c, "-X", "DELETE", "repos/"+other+"/git/refs/heads/"+branch); err != nil {
+					t.Errorf("deleting %s's branch %s with gh: %v: %s", other, branch, err, out)
+				}
+			})
+		}
+
+		if !revoked {
+			bounded(func(c context.Context) {
+				if err := w.Revoke(c, tok); err != nil {
+					t.Errorf("Revoke: %v", err)
+				}
+			})
 		}
 	})
 
@@ -187,7 +208,19 @@ func TestLiveWorkspacesApp(t *testing.T) {
 			report.PushOwn)
 	}
 
-	report.PushOther = gitPush(t, work, helper, other, branch)
+	ownBranch = true
+
+	// THE HELPER OFFERS THE TOKEN FOR NO OTHER REPOSITORY, and the token itself, offered
+	// for the other one by a helper that would, reaches nothing there: the scope GitHub
+	// enforces, measured with the same bearer.
+	// WHETHER IT ANSWERED, never what: an answer would be the token.
+	report.HelperForOther = "nothing"
+	if helperAnswer(t, helper, other) != "" {
+		report.HelperForOther = "answered"
+		t.Errorf("billet's helper offered a credential for %s", other)
+	}
+
+	report.PushOther = gitPush(t, work, bareTokenHelper(t, tok), other, branch)
 
 	switch report.PushOther {
 	case "pushed":
@@ -197,25 +230,29 @@ func TestLiveWorkspacesApp(t *testing.T) {
 		t.Errorf("the push to %s failed for a reason that proves nothing: %s", other, report.PushOther)
 	}
 
-	// AND THROUGH THE API: a file written to the pushed branch of its own repository,
-	// the control, and the same write to the other's default branch.
-	file := func(r, onBranch string) int {
-		body := map[string]any{"message": "billet live test",
-			"content": base64.StdEncoding.EncodeToString([]byte("billet live test\n"))}
-		if onBranch != "" {
-			body["branch"] = onBranch
-		}
-
-		return apiStatus(ctx, tok, http.MethodPut, "/repos/"+r+"/contents/billet-live-"+branch+".txt", body)
+	// AND THROUGH THE API, on disposable branches: a file written by the token to its
+	// own repository's, the control, and to one the organisation's owner makes in the
+	// other repository, so a regression could never land on its default branch.
+	if out, err := ghAPI(ctx, "repos/"+other+"/git/refs", "-f", "ref=refs/heads/"+branch, "-f",
+		"sha="+defaultHead(t, other)); err != nil {
+		t.Fatalf("make a branch in %s with gh, as the owner: %v: %s", other, err, out)
 	}
 
-	report.OwnWrite = file(repo, branch)
+	otherBranch = true
+
+	file := func(r string) int {
+		return apiStatus(ctx, tok, http.MethodPut, "/repos/"+r+"/contents/billet-live-"+branch+".txt",
+			map[string]any{"message": "billet live test", "branch": branch,
+				"content": base64.StdEncoding.EncodeToString([]byte("billet live test\n"))})
+	}
+
+	report.OwnWrite = file(repo)
 	if report.OwnWrite != http.StatusCreated {
 		t.Fatalf("the positive control failed: writing to %s's branch answered %d", repo, report.OwnWrite)
 	}
 
 	report.OtherRead = apiStatus(ctx, tok, http.MethodGet, "/repos/"+other, nil)
-	report.OtherWrite = file(other, "")
+	report.OtherWrite = file(other)
 
 	switch {
 	case report.OtherWrite >= 200 && report.OtherWrite < 300:
@@ -225,12 +262,16 @@ func TestLiveWorkspacesApp(t *testing.T) {
 	}
 
 	report.DeleteBranch = apiStatus(ctx, tok, http.MethodDelete, "/repos/"+repo+"/git/refs/heads/"+branch, nil)
-	if report.DeleteBranch != http.StatusNoContent {
+	if report.DeleteBranch == http.StatusNoContent {
+		ownBranch = false
+	} else {
 		t.Errorf("deleting the pushed branch answered %d", report.DeleteBranch)
 	}
 
 	if err := w.Revoke(ctx, tok); err != nil {
 		t.Errorf("Revoke: %v", err)
+	} else {
+		revoked = true
 	}
 
 	report.AfterRevoke = apiStatus(ctx, tok, http.MethodGet, "/repos/"+repo, nil)
@@ -239,24 +280,81 @@ func TestLiveWorkspacesApp(t *testing.T) {
 	}
 }
 
+// ghAPI runs `gh api` as the operator signed in to gh, the organisation's owner.
+func ghAPI(ctx context.Context, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, "gh", append([]string{"api"}, args...)...).CombinedOutput()
+}
+
+// defaultHead is the commit a repository's default branch points at, read as the
+// owner.
+func defaultHead(t *testing.T, repository string) string {
+	t.Helper()
+
+	out, err := ghAPI(t.Context(), "repos/"+repository+"/commits/HEAD", "--jq", ".sha")
+	if err != nil {
+		t.Fatalf("read %s's head with gh: %v: %s", repository, err, out)
+	}
+
+	return strings.TrimSpace(string(out))
+}
+
+// helperAnswer is what billet's helper answers git's get for a repository.
+func helperAnswer(t *testing.T, helper, repository string) string {
+	t.Helper()
+
+	fields := strings.Fields(strings.TrimPrefix(helper, "!"))
+	cmd := exec.CommandContext(t.Context(), fields[0], append(fields[1:], "get")...)
+	cmd.Stdin = strings.NewReader("protocol=https\nhost=github.com\npath=" + repository + ".git\n\n")
+
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("billet's helper for %s: %v", repository, err)
+	}
+
+	return string(out)
+}
+
+// bareTokenHelper is a credential helper that offers the token for any path, so a
+// push it serves is refused, if at all, by GitHub's scope for the token itself. The
+// token reaches it through a file of the test's, never argv.
+func bareTokenHelper(t *testing.T, tok github.RepositoryToken) string {
+	t.Helper()
+
+	dir := t.TempDir()
+	secret := filepath.Join(dir, "token")
+
+	if err := os.WriteFile(secret, []byte(tok.Bearer()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	script := filepath.Join(dir, "helper.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n[ \"$1\" = get ] || exit 0\n"+
+		"printf 'username=x-access-token\\npassword=%s\\n' \"$(cat '"+secret+"')\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	return "!" + script
+}
+
 type workspacesAppReport struct {
-	StartedAt    time.Time `json:"started_at"`
-	Repository   string    `json:"repository"`
-	RepositoryID int64     `json:"repository_id"`
-	Other        string    `json:"other"`
-	OtherID      int64     `json:"other_id"`
-	Writer       string    `json:"writer"`
-	Reader       string    `json:"reader"`
-	Stranger     string    `json:"stranger"`
-	MintedFor    string    `json:"minted_for"`
-	Expires      time.Time `json:"expires"`
-	PushOwn      string    `json:"push_own"`
-	PushOther    string    `json:"push_other"`
-	OwnWrite     int       `json:"own_write_status"`
-	OtherRead    int       `json:"other_read_status"`
-	OtherWrite   int       `json:"other_write_status"`
-	DeleteBranch int       `json:"delete_branch_status"`
-	AfterRevoke  int       `json:"after_revoke_status"`
+	StartedAt      time.Time `json:"started_at"`
+	Repository     string    `json:"repository"`
+	RepositoryID   int64     `json:"repository_id"`
+	Other          string    `json:"other"`
+	OtherID        int64     `json:"other_id"`
+	Writer         string    `json:"writer"`
+	Reader         string    `json:"reader"`
+	Stranger       string    `json:"stranger"`
+	MintedFor      string    `json:"minted_for"`
+	Expires        time.Time `json:"expires"`
+	PushOwn        string    `json:"push_own"`
+	HelperForOther string    `json:"helper_for_other"`
+	PushOther      string    `json:"push_other"`
+	OwnWrite       int       `json:"own_write_status"`
+	OtherRead      int       `json:"other_read_status"`
+	OtherWrite     int       `json:"other_write_status"`
+	DeleteBranch   int       `json:"delete_branch_status"`
+	AfterRevoke    int       `json:"after_revoke_status"`
 }
 
 func (r *workspacesAppReport) write(t *testing.T) {
@@ -308,7 +406,7 @@ func guestHelper(t *testing.T, tok github.RepositoryToken) string {
 
 	bin := filepath.Join(t.TempDir(), "billet")
 
-	build := exec.Command("go", "build", "-o", bin, "github.com/junioryono/billet/cmd/billet")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "github.com/junioryono/billet/cmd/billet")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build billet: %v\n%s", err, out)
 	}
@@ -329,9 +427,13 @@ func guestHelper(t *testing.T, tok github.RepositoryToken) string {
 		switch {
 		case r.Method == http.MethodPut && r.URL.Path == "/latest/api/token" &&
 			r.Header.Get("X-Metadata-Token-Ttl-Seconds") != "":
-			_, _ = io.WriteString(w, session)
+			if _, err := io.WriteString(w, session); err != nil {
+				t.Errorf("answer a session: %v", err)
+			}
 		case r.URL.Path == "/latest/meta-data/billet/repository-token" && r.Header.Get("X-Metadata-Token") == session:
-			_, _ = io.WriteString(w, doc)
+			if _, err := io.WriteString(w, doc); err != nil {
+				t.Errorf("answer the token's document: %v", err)
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -352,7 +454,7 @@ func commitToPush(t *testing.T) string {
 		{"-c", "user.name=billet live test", "-c", "user.email=billet@invalid", "commit", "-q", "--allow-empty",
 			"-m", "billet live test"},
 	} {
-		if out, err := gitIn(dir, "", args...).CombinedOutput(); err != nil {
+		if out, err := gitIn(t.Context(), dir, "", args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}
@@ -367,7 +469,7 @@ func commitToPush(t *testing.T) string {
 func gitPush(t *testing.T, dir, helper, repository, branch string) string {
 	t.Helper()
 
-	cmd := gitIn(dir, helper, "push", "https://github.com/"+repository+".git", "HEAD:refs/heads/"+branch)
+	cmd := gitIn(t.Context(), dir, helper, "push", "https://github.com/"+repository+".git", "HEAD:refs/heads/"+branch)
 
 	out, err := cmd.CombinedOutput()
 	if err == nil {
@@ -388,13 +490,13 @@ func gitPush(t *testing.T, dir, helper, repository, branch string) string {
 // gitIn runs git in dir with no configuration but its own and an environment of
 // its own: no system or global helper (a keychain) can answer in the token's place,
 // and no trace setting of the caller's reaches it. The path is git's to ask by.
-func gitIn(dir, helper string, args ...string) *exec.Cmd {
+func gitIn(ctx context.Context, dir, helper string, args ...string) *exec.Cmd {
 	full := []string{"-c", "credential.helper=", "-c", "credential.https://github.com.useHttpPath=true"}
 	if helper != "" {
 		full = append(full, "-c", "credential.helper="+helper)
 	}
 
-	cmd := exec.Command("git", append(full, args...)...)
+	cmd := exec.CommandContext(ctx, "git", append(full, args...)...)
 	cmd.Dir = dir
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"}
@@ -423,7 +525,7 @@ func apiStatus(ctx context.Context, tok github.RepositoryToken, method, path str
 
 	req.Header.Set("Authorization", "Bearer "+tok.Bearer())
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("X-Github-Api-Version", "2022-11-28")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

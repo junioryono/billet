@@ -36,9 +36,14 @@ type workspacesFake struct {
 	mintedRaw    string
 	mintedStatus int
 	revokeStatus int
-	// unauthorisedOnce answers the first read of a repository by id 401, as GitHub
-	// does a proof token it no longer accepts.
-	unauthorisedOnce atomic.Bool
+	// refusedProof, when set, is a proof bearer every read answers 401, as GitHub
+	// does a token it no longer accepts; readBearers is every bearer a read of the
+	// repository by id carried.
+	refusedProof string
+	// brokenAfter, when positive, cuts a raw mint answer off after that many bytes
+	// with a longer length promised, so the client's read of it breaks.
+	brokenAfter int
+	readBearers []string
 
 	proofMints     atomic.Int32
 	workspaceMints atomic.Int32
@@ -101,12 +106,12 @@ func (f *workspacesFake) handler() http.Handler {
 
 		if _, workspace := asked["repository_ids"]; !workspace {
 			// THE PROOF'S TOKEN ASKS FOR METADATA ALONE, and for no repository.
-			if got, _ := json.Marshal(asked); string(got) != `{"permissions":{"metadata":"read"}}` {
-				f.t.Errorf("the proof's token asked for %s, want metadata read alone", got)
+			if got, err := json.Marshal(asked); err != nil || string(got) != `{"permissions":{"metadata":"read"}}` {
+				f.t.Errorf("the proof's token asked for %s (%v), want metadata read alone", got, err)
 			}
 
-			f.proofMints.Add(1)
-			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok,
+			n := f.proofMints.Add(1)
+			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok + strconv.Itoa(int(n)),
 				"expires_at":  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 				"permissions": map[string]any{"metadata": "read"}})
 
@@ -118,19 +123,47 @@ func (f *workspacesFake) handler() http.Handler {
 		f.asked = asked
 		f.mu.Unlock()
 
-		if f.mintedRaw != "" {
+		if f.mintedRaw != "" && f.brokenAfter > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(f.mintedRaw)+100))
 			w.WriteHeader(f.mintedStatus)
-			_, _ = w.Write([]byte(f.mintedRaw))
+
+			if _, err := w.Write([]byte(f.mintedRaw[:f.brokenAfter])); err != nil {
+				f.t.Errorf("write the fake's broken answer: %v", err)
+			}
 
 			return
 		}
 
-		ids, _ := asked["repository_ids"].([]any)
-		id, _ := ids[0].(float64)
+		if f.mintedRaw != "" {
+			w.WriteHeader(f.mintedStatus)
+
+			if _, err := w.Write([]byte(f.mintedRaw)); err != nil {
+				f.t.Errorf("write the fake's raw answer: %v", err)
+			}
+
+			return
+		}
+
+		ids, ok := asked["repository_ids"].([]any)
+		if !ok || len(ids) != 1 {
+			f.t.Errorf("a workspace mint asked for repository ids %v", asked["repository_ids"])
+
+			return
+		}
+
+		id, ok := ids[0].(float64)
+		if !ok {
+			f.t.Errorf("a repository id is not a number: %v", ids[0])
+
+			return
+		}
+
 		f.answer(w, http.StatusCreated, f.minted(int64(id)))
 	})
 
-	authorised := func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer "+proofTok }
+	authorised := func(r *http.Request) bool {
+		return strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+proofTok)
+	}
 
 	mux.HandleFunc("GET /repos/{owner}/{name}", func(w http.ResponseWriter, r *http.Request) {
 		f.reads.Add(1)
@@ -164,7 +197,13 @@ func (f *workspacesFake) handler() http.Handler {
 			return
 		}
 
-		if f.unauthorisedOnce.CompareAndSwap(true, false) {
+		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+
+		f.mu.Lock()
+		f.readBearers = append(f.readBearers, bearer)
+		f.mu.Unlock()
+
+		if f.refusedProof != "" && bearer == f.refusedProof {
 			f.answer(w, http.StatusUnauthorized, map[string]any{"message": "Bad credentials"})
 
 			return
@@ -202,7 +241,7 @@ func (f *workspacesFake) handler() http.Handler {
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, r *http.Request) {
 		f.revocations.Add(1)
 
-		if r.Header.Get("Authorization") != "Bearer "+mintedTok {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+mintedTok) {
 			f.t.Errorf("a revocation was not authenticated by the token it ends")
 		}
 
@@ -449,6 +488,9 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 			a["permissions"] = map[string]any{"contents": "read", "pull_requests": "write"}
 		}},
 		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }},
+		{"no repository name", func(a map[string]any) {
+			a["repositories"] = []any{map[string]any{"id": fakeRepoID}}
+		}},
 		{"the repository renamed since the proof", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID, "full_name": "acme/gadgets"}}
 		}},
@@ -714,18 +756,90 @@ func TestARefusedTokenIsRevokedOnAContextOfItsOwn(t *testing.T) {
 	}
 }
 
-// A PROOF TOKEN GITHUB REFUSES IS MINTED AGAIN, and the read asked once more.
+// A PROOF TOKEN GITHUB REFUSES IS MINTED AGAIN, and the read asked once more with
+// the new one; one refused again is a refusal, after exactly two reads.
 func TestARefusedProofTokenIsReplaced(t *testing.T) {
 	t.Parallel()
 
 	f := newWorkspacesFake(t)
-	f.unauthorisedOnce.Store(true)
+	f.refusedProof = proofTok + "1"
 
 	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets); err != nil {
 		t.Fatalf("a proof whose first token GitHub refused: %v", err)
 	}
 
-	if n := f.proofMints.Load(); n != 2 {
-		t.Errorf("the proof token was minted %d times, want twice", n)
+	f.mu.Lock()
+	read := append([]string(nil), f.readBearers...)
+	f.mu.Unlock()
+
+	if len(read) != 2 || read[0] != proofTok+"1" || read[1] != proofTok+"2" {
+		t.Errorf("the reads carried %v, want the refused token and then its replacement", read)
+	}
+
+	// EVERY TOKEN REFUSED: two reads, and a refusal.
+	persistent := newWorkspacesFake(t)
+	persistent.repoStatus = http.StatusUnauthorized
+
+	if _, err := persistent.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets); err == nil {
+		t.Error("a proof every read of which GitHub refused succeeded")
+	}
+
+	if n := persistent.reads.Load(); n != 2 {
+		t.Errorf("a read GitHub kept refusing was asked %d times, want twice", n)
+	}
+}
+
+// A MINT'S ANSWER THAT BREAKS OFF IS REFUSED: a token in what arrived is revoked, and
+// a 201 whose token never arrived is said to be beyond revoking.
+func TestAMintAnswerThatBreaksOffIsRefused(t *testing.T) {
+	t.Parallel()
+
+	answer := `{"token":"` + mintedTok + `","expires_at":"2099-01-01T00:00:00Z","permissions":{}}`
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus, f.brokenAfter = answer, http.StatusCreated, len(answer)-10
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !strings.Contains(err.Error(), "GitHub confirmed it revoked") || f.revocations.Load() != 1 {
+		t.Errorf("a mint broken off after its token: %v, %d revocations", err, f.revocations.Load())
+	}
+
+	before := newWorkspacesFake(t)
+	before.mintedRaw, before.mintedStatus, before.brokenAfter = answer, http.StatusCreated, 5
+
+	_, err = before.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !strings.Contains(err.Error(), "may live out its hour") || before.revocations.Load() != 0 {
+		t.Errorf("a mint broken off before its token: %v, %d revocations", err, before.revocations.Load())
+	}
+}
+
+// TWO TOKENS UNDER TWO SPELLINGS ARE NO ONE TOKEN: refused, and each revoked.
+func TestAMintAnswerWithTwoTokensIsRefusedAndBothRevoked(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = `{"token":"`+mintedTok+`","Token":"`+mintedTok+`-other"}`, http.StatusCreated
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || strings.Contains(err.Error(), mintedTok) {
+		t.Fatalf("an answer with two tokens: %v", err)
+	}
+
+	if n := f.revocations.Load(); n != 2 {
+		t.Errorf("%d revocations, want one for each token", n)
+	}
+}
+
+// A REFUSED MINT QUOTES NOTHING OF ITS ANSWER, and still says whether GitHub could
+// answer.
+func TestARefusedMintQuotesNothing(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = `{"message":"SECRET-LOOKING-TEXT"}`, http.StatusServiceUnavailable
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || strings.Contains(err.Error(), "SECRET-LOOKING-TEXT") || !Undecided(err) {
+		t.Errorf("a 503 to a mint: %v", err)
 	}
 }

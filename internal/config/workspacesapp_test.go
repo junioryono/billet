@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -109,6 +110,25 @@ func TestTwoWorkspacesAppsMayNotShareAKeyFile(t *testing.T) {
 
 	if !strings.Contains(err.Error(), "targets[beta].workspaces_app.private_key_path") {
 		t.Errorf("the refusal does not name the second block: %v", err)
+	}
+}
+
+// ONE FILE BY TWO SPELLINGS IS STILL ONE KEY: a runner key written relative and a
+// workspaces key written absolute.
+func TestAWorkspacesKeyMayNotBeTheRunnerKeyByAnotherPath(t *testing.T) {
+	t.Parallel()
+
+	abs, err := filepath.Abs("app-relative.pem")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body := strings.Replace(validConfig, "  private_key_path: /etc/billet/app.pem\n",
+		"  private_key_path: app-relative.pem\n  workspaces_app:\n    app_id: 777\n    installation_id: 888\n"+
+			"    private_key_path: "+abs+"\n", 1)
+
+	if _, err := Load(writeConfig(t, body)); err == nil || !strings.Contains(err.Error(), "another path to the same file") {
+		t.Errorf("a workspaces key naming the runner key by another path: %v", err)
 	}
 }
 

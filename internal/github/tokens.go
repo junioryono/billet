@@ -248,7 +248,7 @@ func (s appKeyTokens) InstallationToken(ctx context.Context) (Token, error) {
 // forget drops the cached token when it is bearer, which GitHub has just refused, so
 // the next caller mints another rather than presenting it until it ages out. A token
 // another caller has already replaced is left as it is.
-func (s appKeyTokens) forget(ctx context.Context, bearer string) {
+func (s *appKeyState) forget(ctx context.Context, bearer string) {
 	select {
 	case s.slot <- struct{}{}:
 	case <-ctx.Done():

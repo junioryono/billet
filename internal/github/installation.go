@@ -76,15 +76,18 @@ func getInstallationAt(ctx context.Context, client *http.Client, base string, ap
 	setAPIHeaders(req)
 	req.Header.Set("Authorization", "Bearer "+jwt)
 
+	// A TRANSPORT OR READ ERROR IS DESCRIBED BY ITS CLASS, never its text, which can
+	// carry what the server sent (a trailer, a redirect's Location) and so the JWT;
+	// the cause is kept beneath for classification.
 	resp, err := doWithTimeout(client, req)
 	if err != nil {
-		return nil, fmt.Errorf("github: get installation for %s: %w", target, err)
+		return nil, fmt.Errorf("github: get installation for %s: %w", target, withoutBearerText(err, jwt))
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errInstallationRead, err)
+		return nil, fmt.Errorf("%w: %w", errInstallationRead, withoutBearerText(err, jwt))
 	}
 
 	switch resp.StatusCode {

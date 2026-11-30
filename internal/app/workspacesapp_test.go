@@ -163,7 +163,7 @@ func githubForWorkspaces(t *testing.T, permission string) *githubWorkspaces {
 
 		answer(w, http.StatusCreated, map[string]any{"token": "ghs_minted", "expires_at": expires,
 			"permissions":          map[string]any{"contents": "write", "pull_requests": "write", "metadata": "read"},
-			"repository_selection": "selected", "repositories": []any{map[string]any{"id": 7777}}})
+			"repository_selection": "selected", "repositories": []any{map[string]any{"id": 7777, "full_name": "acme/web"}}})
 	})
 	mux.HandleFunc("GET /repos/acme/web", func(w http.ResponseWriter, _ *http.Request) { answer(w, http.StatusOK, repo) })
 	mux.HandleFunc("GET /repositories/7777", func(w http.ResponseWriter, _ *http.Request) {
@@ -319,15 +319,17 @@ func TestAMintedTokenBecomesTheGuestsDocumentAndIsRevokedWithoutTheKey(t *testin
 	}
 
 	// THE ACCESS KEEPS NO KEY a reflective rendering could reach.
-	pem, err := os.ReadFile(keyPath)
+	keyBytes, err := os.ReadFile(keyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	for _, rendered := range []string{fmt.Sprintf("%#v", access), fmt.Sprintf("%+v", access),
 		fmt.Sprintf("%+v", access.apps)} {
-		if strings.Contains(rendered, "PRIVATE KEY") || strings.Contains(rendered, string(pem[40:80])) {
-			t.Errorf("a rendering of the access carries the key: %s", rendered)
+		// AS TEXT OR AS THE NUMBERS A BYTE SLICE PRINTS AS by reflection: "-----BEGIN".
+		if strings.Contains(rendered, "PRIVATE KEY") || strings.Contains(rendered, string(keyBytes[40:80])) ||
+			strings.Contains(rendered, "45 45 45 45 45 66 69 71 73 78") {
+			t.Error("a rendering of the access carries the key")
 		}
 	}
 

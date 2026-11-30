@@ -362,9 +362,14 @@ func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
 		}
 
 		// A REQUEST FOR ANYWHERE ELSE IS ANSWERED WITH NOTHING, before the metadata
-		// service is asked, so git asks its next helper.
+		// service is asked, so git asks its next helper; and one that names no
+		// repository is told how to configure git, without asking it either.
 		if !req.ForGitHub() {
 			return nil
+		}
+
+		if req.Path == "" {
+			return agentguest.ErrNoPath
 		}
 	default:
 		return fmt.Errorf("--format is %s or %s", formatGitCredential, formatToken)

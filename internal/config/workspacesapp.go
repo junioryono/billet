@@ -28,6 +28,25 @@ type WorkspacesAppConfig struct {
 	PrivateKeyPath string `yaml:"private_key_path"`
 }
 
+// absolute is path made absolute, or as it is when that cannot be done.
+func absolute(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+
+	return path
+}
+
+// absoluteKeyPaths is keyPaths keyed by each path made absolute.
+func absoluteKeyPaths(keyPaths map[string]string) map[string]string {
+	out := make(map[string]string, len(keyPaths))
+	for path, where := range keyPaths {
+		out[absolute(path)] = where
+	}
+
+	return out
+}
+
 // WorkspacesAppKeyFollowUp is the issue that brings a workspaces App's key to the
 // identity store, the broker and the archive.
 const WorkspacesAppKeyFollowUp = "#991"
@@ -111,10 +130,15 @@ func (c *Config) validateWorkspacesAppKeyPaths(keyPaths map[string]string) []err
 			continue
 		}
 
+		// COMPARED ABSOLUTELY TOO: a runner key written relative and a workspaces key
+		// written absolute can be one file.
 		cleaned := filepath.Clean(w.PrivateKeyPath)
 		if other, dup := keyPaths[cleaned]; dup {
 			errs = append(errs, fmt.Errorf("%s.private_key_path names %s, which %s already names: every App "+
 				"holds its own key", where, w.PrivateKeyPath, other))
+		} else if other, dup := absoluteKeyPaths(keyPaths)[absolute(cleaned)]; dup {
+			errs = append(errs, fmt.Errorf("%s.private_key_path names %s, which %s already names as another "+
+				"path to the same file: every App holds its own key", where, w.PrivateKeyPath, other))
 		}
 
 		keyPaths[cleaned] = where

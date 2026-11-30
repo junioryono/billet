@@ -69,7 +69,7 @@ func (t RepositoryToken) Document() (string, error) {
 		return "", err
 	}
 
-	out, err := json.Marshal(repositoryTokenDocument{ //nolint:gosec // G117: Document is the one rendering that carries the secret, for the guest's metadata.
+	out, err := json.Marshal(repositoryTokenDocument{
 		Repository: t.Repository, Token: t.Token.Reveal(), Expiration: t.Expiration.UTC().Format(time.RFC3339),
 	})
 	if err != nil {

@@ -189,3 +189,26 @@ func TestTheHelperRefusesWhatGitNeverSends(t *testing.T) {
 		}
 	}
 }
+
+// A REQUEST THAT NAMES NO REPOSITORY IS TOLD HOW TO SET THE CLIENT UP without the
+// metadata service being asked, so a guest whose metadata cannot be read hears it.
+func TestARequestWithNoPathIsToldWithoutAskingTheMetadata(t *testing.T) {
+	t.Parallel()
+
+	var reads atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	stdout, _, err := runHelper(t, "protocol=https\nhost=github.com\n", "--metadata-url", srv.URL, "get")
+	if stdout != "" || err == nil || !strings.Contains(err.Error(), "useHttpPath") {
+		t.Errorf("a request with no path: %q, %v", stdout, err)
+	}
+
+	if n := reads.Load(); n != 0 {
+		t.Errorf("the metadata service was asked %d times", n)
+	}
+}

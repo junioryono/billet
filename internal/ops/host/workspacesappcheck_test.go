@@ -9,10 +9,14 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/app"
 )
 
 // withWorkspacesApp adds a workspaces App (id 777) to the fixture's github block,
@@ -188,5 +192,43 @@ func TestAMaintenanceCheckAsksNothingOfTheWorkspacesApp(t *testing.T) {
 
 	if !strings.Contains(out, "workspaces  (verification skipped during maintenance)") {
 		t.Errorf("the check does not say the workspaces App was skipped:\n%s", out)
+	}
+}
+
+// A WORKSPACES APP'S FAILURE HIDES NO OTHER: with a runner group missing too, both
+// reach the caller.
+func TestAWorkspacesFailureHidesNoRunnerGroupFailure(t *testing.T) {
+	t.Setenv("BILLET_MAINTENANCE", "")
+
+	cfgPath := withWorkspacesApp(t, checkConfigFixture(t), false)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/access_tokens"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"token":"stub","expires_at":%q}`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		case strings.HasSuffix(r.URL.Path, "/actions/runner-groups"):
+			_, _ = fmt.Fprint(w, `{"runner_groups":[]}`)
+		case issuer(r) == "777":
+			_, _ = fmt.Fprint(w, `{"id": 888, "permissions": {"metadata": "read", "contents": "write",
+				"pull_requests": "write", "administration": "write"}}`)
+		default:
+			exactInstallation(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	prev := app.GitHubAPIBase
+	app.GitHubAPIBase = srv.URL
+	t.Cleanup(func() { app.GitHubAPIBase = prev })
+
+	var err error
+
+	out := capture(t, func() {
+		_, err = runCheck(t.Context(), processEnv(), checkOptions{configPath: cfgPath})
+	})
+
+	if err == nil || !strings.Contains(err.Error(), "workspaces App") || !strings.Contains(err.Error(), "billet-trial") {
+		t.Errorf("the check's error does not carry both failures: %v\n%s", err, out)
 	}
 }

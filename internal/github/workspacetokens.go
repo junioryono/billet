@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -226,9 +227,9 @@ func (w WorkspaceTokens) ResolveWorkspaceRequest(ctx context.Context, repository
 		return WorkspaceRequest{}, err
 	}
 
-	switch {
-	case status == http.StatusOK:
-	case status == http.StatusNotFound:
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound:
 		return WorkspaceRequest{}, fmt.Errorf("%w: GitHub knows no user %s", ErrNoWriteAccess, boundedText(ownerLogin))
 	default:
 		return WorkspaceRequest{}, notAnswered("read user "+boundedText(ownerLogin), status, body)
@@ -317,41 +318,60 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	endpoint := fmt.Sprintf("%s/app/installations/%d/access_tokens", w.base, w.installationID)
 
-	status, _, answer, err := exchange(ctx, w.client, w.request, http.MethodPost, endpoint, jwt, body)
-	if err != nil {
-		// A 201 WHOSE BODY BROKE OFF issued a token nobody can read, so nobody can
-		// revoke it: said, never passed over.
-		if status == http.StatusCreated {
-			return RepositoryToken{}, fmt.Errorf("github: mint %s's token: GitHub answered 201 and the token "+
-				"could not be read, so it could not be revoked and may live out its hour: %w", proof.Repository, err)
-		}
-
-		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository, err)
+	status, _, answer, exchanged := exchange(ctx, w.client, w.request, http.MethodPost, endpoint, jwt, body)
+	if exchanged != nil && status == 0 {
+		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository, exchanged)
 	}
 
-	// THE TOKEN FIRST, ON ITS OWN AND WHATEVER THE STATUS, so a refusal of anything
-	// else in the answer can still revoke it: a field of the wrong type, or a body
-	// cut short, fails a whole decode, and a token nobody revokes is a write
-	// credential alive for an hour.
-	tok := RepositoryToken{RepositoryID: proof.RepositoryID, Repository: proof.Repository}
-	if bearer := tokenOf(answer); bearer != "" && bearer != jwt {
-		tok.token = NewToken(bearer, time.Time{}, nil)
+	// EVERY TOKEN IN THE ANSWER FIRST, read as the bytes are decoded and whatever the
+	// status, so a refusal of anything else can still revoke them: a field of the
+	// wrong type, or a body cut short or broken off, fails a whole decode, and a token
+	// nobody revokes is a write credential alive for an hour.
+	candidates := tokensOf(answer, jwt)
+
+	revoke := func() string {
+		if len(candidates) == 0 {
+			return w.revokeRefused(ctx, RepositoryToken{})
+		}
+
+		said := make([]string, 0, len(candidates))
+		for _, bearer := range candidates {
+			said = append(said, w.revokeRefused(ctx, RepositoryToken{token: NewToken(bearer, time.Time{}, nil),
+				RepositoryID: proof.RepositoryID, Repository: proof.Repository}))
+		}
+
+		return strings.Join(said, "; ")
 	}
 
 	refuse := func(problem string) (RepositoryToken, error) {
 		return RepositoryToken{}, fmt.Errorf("github: refused the token GitHub minted for %s: %s; %s",
-			proof.Repository, problem, w.revokeRefused(ctx, tok))
+			proof.Repository, problem, revoke())
 	}
 
-	if status != http.StatusCreated {
-		// AN ANSWER THAT CARRIES A TOKEN IS NOT QUOTED AT ALL: its message could be it.
-		if tok.Bearer() != "" {
+	switch {
+	case exchanged != nil && status == http.StatusCreated && len(candidates) == 0:
+		// A 201 WHOSE TOKEN NEVER ARRIVED cannot be revoked by anyone: said, never
+		// passed over.
+		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: GitHub answered 201 and the token could "+
+			"not be read, so it could not be revoked and may live out its hour: %w", proof.Repository, exchanged)
+	case exchanged != nil:
+		return refuse("the answer broke off")
+	case status != http.StatusCreated:
+		// NOTHING OF A REFUSAL IS QUOTED: a mint's answer could carry a token under
+		// any spelling. Its status still says whether GitHub could answer.
+		if len(candidates) > 0 {
 			return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
 		}
 
 		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository,
-			apiErrorWithout(status, answer, jwt))
+			&APIError{Status: status, Message: "the answer to a mint is not shown",
+				RateLimited: status == http.StatusTooManyRequests})
+	case len(candidates) != 1:
+		return refuse("the answer carried no one token")
 	}
+
+	tok := RepositoryToken{RepositoryID: proof.RepositoryID, Repository: proof.Repository,
+		token: NewToken(candidates[0], time.Time{}, nil)}
 
 	if carries(answer, jwt) {
 		return refuse("the answer carried the App's JWT, or could not be checked for it")
@@ -367,7 +387,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 			FullName string `json:"full_name"`
 		} `json:"repositories"`
 	}
-	if err := json.Unmarshal(answer, &out); err != nil || out.Token == "" {
+	if err := json.Unmarshal(answer, &out); err != nil || out.Token != candidates[0] {
 		return refuse("the answer was not a token")
 	}
 
@@ -381,7 +401,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		return refuse("its expiry is not within the hour a token lasts")
 	case out.Repositories == nil || len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
 		return refuse("it does not reach exactly the one repository asked for")
-	case (*out.Repositories)[0].FullName != "" && !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
+	case !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
 		// RENAMED SINCE THE PROOF: the grant is still the one repository, and the
 		// workspace's checkout names it otherwise.
 		return refuse("the repository it reaches has been renamed since the proof")
@@ -394,38 +414,46 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	return tok, nil
 }
 
-// tokenOf reads the top-level `token` string of a mint's answer as it is decoded,
-// so a body cut short after it, or a later field of the wrong type, still yields it.
-func tokenOf(body []byte) string {
+// tokensOf reads every top-level `token` string of a mint's answer, under any
+// spelling encoding/json would also take for it, as the bytes are decoded: a body cut
+// short after one, or a later field of the wrong type, still yields it. jwt, the
+// request's own, is never one.
+func tokensOf(body []byte, jwt string) []string {
 	dec := json.NewDecoder(bytes.NewReader(body))
 
 	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
-		return ""
+		return nil
 	}
+
+	var found []string
 
 	for {
 		key, err := dec.Token()
 		if err != nil {
-			return ""
+			return found
 		}
 
 		name, ok := key.(string)
 		if !ok {
-			return ""
+			return found
 		}
 
-		if name == "token" {
+		if strings.EqualFold(name, "token") {
 			value, err := dec.Token()
-			if bearer, ok := value.(string); err == nil && ok {
-				return bearer
+			if err != nil {
+				return found
 			}
 
-			return ""
+			if bearer, ok := value.(string); ok && bearer != "" && bearer != jwt && !slices.Contains(found, bearer) {
+				found = append(found, bearer)
+			}
+
+			continue
 		}
 
 		var skip json.RawMessage
 		if err := dec.Decode(&skip); err != nil {
-			return ""
+			return found
 		}
 	}
 }
@@ -556,9 +584,9 @@ func (w WorkspaceTokens) readRepository(ctx context.Context, endpoint, repositor
 		return repositoryRecord{}, err
 	}
 
-	switch {
-	case status == http.StatusOK:
-	case status == http.StatusNotFound:
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound:
 		return repositoryRecord{}, fmt.Errorf("%w: %s", ErrNotCovered, boundedText(repository))
 	default:
 		return repositoryRecord{}, notAnswered("read the repository "+boundedText(repository), status, body)
@@ -588,9 +616,9 @@ func (w WorkspaceTokens) login(ctx context.Context, userID int64) (string, error
 		return "", err
 	}
 
-	switch {
-	case status == http.StatusOK:
-	case status == http.StatusNotFound:
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound:
 		return "", fmt.Errorf("%w: GitHub knows no user %d", ErrNoWriteAccess, userID)
 	default:
 		return "", notAnswered(fmt.Sprintf("read user %d", userID), status, body)
@@ -626,9 +654,9 @@ func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, log
 		return "", err
 	}
 
-	switch {
-	case status == http.StatusOK:
-	case status == http.StatusNotFound:
+	switch status {
+	case http.StatusOK:
+	case http.StatusNotFound:
 		return "", fmt.Errorf("%w: GitHub knows no user %s on repository %d", ErrNoWriteAccess, boundedText(login),
 			repositoryID)
 	default:
@@ -690,16 +718,17 @@ func (w WorkspaceTokens) get(ctx context.Context, endpoint, operation string) (i
 	var (
 		status int
 		body   []byte
-		bearer string
+		sent   []string
 	)
 
-	for attempt := 0; attempt < 2; attempt++ {
+	for range 2 {
 		token, err := w.proof.InstallationToken(ctx)
 		if err != nil {
 			return 0, nil, fmt.Errorf("github: %s: %w", operation, err)
 		}
 
-		bearer = token.Bearer()
+		bearer := token.Bearer()
+		sent = append(sent, bearer)
 
 		status, _, body, err = exchange(ctx, w.client, w.request, http.MethodGet, endpoint, bearer, nil)
 		if err != nil {
@@ -714,7 +743,10 @@ func (w WorkspaceTokens) get(ctx context.Context, endpoint, operation string) (i
 	}
 
 	// AN EMPTY BODY CARRIES NOTHING, and is the answer a status alone gives.
-	if len(body) > 0 && (carries(body, bearer) || w.proof.carriesJWT(body)) {
+	// EVERY BEARER THIS READ SENT, not only the last: a second answer could quote the
+	// first token, which GitHub has refused and which is still a credential.
+	carriesOne := slices.ContainsFunc(sent, func(bearer string) bool { return carries(body, bearer) })
+	if len(body) > 0 && (carriesOne || w.proof.carriesJWT(body)) {
 		return 0, nil, fmt.Errorf("%w: %s: the answer carried the request's credential, or could not be "+
 			"checked for it, so it is not read", errNoAnswer, operation)
 	}

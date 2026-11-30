@@ -165,8 +165,13 @@ func TestAConfigChangedDuringTheFlowIsNotOverwritten(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		_, _ = f.WriteString("# another run's edit\n")
-		_ = f.Close()
+		if _, err := f.WriteString("# another run's edit\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	if err := runCreate(t, &out, "--workspaces", "--config", path, "--target", "beta"); err != nil {
@@ -187,6 +192,68 @@ func TestAConfigChangedDuringTheFlowIsNotOverwritten(t *testing.T) {
 		t.Errorf("the block was not printed where it goes; want %q in:\n%s", want, out.String())
 	}
 }
+
+// THE RECOVERY BLOCK SURVIVES A STREAM THAT FAILS: written whole to stdout when
+// stderr takes nothing, with every field of the App, indented for its targets entry.
+func TestTheRecoveryBlockFallsBackToStdout(t *testing.T) {
+	path := workspacesFixture(t, "")
+
+	var out bytes.Buffer
+
+	flow := stubWorkspacesOnboard(t, "beta", &out)
+	flow.during = func() {
+		if err := os.WriteFile(path, append(mustRead(t, path), "# changed\n"...), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	env := cli.Env{Stdout: &out, Stderr: failingWriter{}, Getenv: func(string) string { return "" }}
+	if err := GitHubAppCreate(t.Context(), env, []string{"--no-browser", "--workspaces", "--config", path,
+		"--target", "beta"}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	keyPath := filepath.Join(filepath.Dir(path), "workspaces-app-private-key-beta.pem")
+	want := "    workspaces_app:\n      app_id: 4242\n      client_id: \"Iv1.ws\"\n      installation_id: 8484\n" +
+		"      private_key_path: \"" + keyPath + "\"\n"
+
+	if !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "do not run this command again") {
+		t.Errorf("stdout does not carry the whole block; want %q in:\n%s", want, out.String())
+	}
+}
+
+// ADJACENT RUNNER APPS DO NOT BLOCK THE PREFLIGHT: its probe is no runner's App.
+func TestAdjacentRunnerAppsDoNotBlockTheProbe(t *testing.T) {
+	path := workspacesFixture(t, "")
+	if err := os.WriteFile(path, []byte(strings.Replace(string(mustRead(t, path)), "    app_id: 3\n",
+		"    app_id: 2\n", 1)), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+
+	stubWorkspacesOnboard(t, "acme", &out)
+
+	if err := runCreate(t, &out, "--workspaces", "--config", path); err != nil {
+		t.Errorf("a target whose App id is one below another's: %v\n%s", err, out.String())
+	}
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return b
+}
+
+// failingWriter takes nothing.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("this stream takes nothing") }
 
 // A FAILURE AFTER THE APP EXISTS NAMES IT, so the record of it survives.
 func TestAFailureAfterTheAppExistsNamesIt(t *testing.T) {
@@ -231,6 +298,13 @@ func TestTheKeyPathRecordedIsAbsolute(t *testing.T) {
 	}
 }
 
+// plainFixture is workspacesFixture with nothing added.
+func plainFixture(t *testing.T) string {
+	t.Helper()
+
+	return workspacesFixture(t, "")
+}
+
 // EVERYTHING IT CAN REFUSE IS REFUSED BEFORE THE APP EXISTS.
 func TestAWorkspacesCreateRefusesBeforeTheAppExists(t *testing.T) {
 	ssm := "  identity_dir: /tmp/billet-ssm-id\n  identity:\n    backend: aws-ssm\n" +
@@ -243,15 +317,20 @@ func TestAWorkspacesCreateRefusesBeforeTheAppExists(t *testing.T) {
 		want string
 	}{
 		{"no config", func(*testing.T) string { return "" }, nil, "needs --config"},
-		{"an unknown target", func(t *testing.T) string { return workspacesFixture(t, "") },
+		{"an unknown target", plainFixture,
 			[]string{"--target", "gamma"}, "declares no target \"gamma\""},
-		{"a scope flag", func(t *testing.T) string { return workspacesFixture(t, "") },
+		{"a scope flag", plainFixture,
 			[]string{"--org", "other"}, "--org does not go with --workspaces"},
-		{"an actions flag", func(t *testing.T) string { return workspacesFixture(t, "") },
+		{"an actions flag", plainFixture,
 			[]string{"--actions-write"}, "--actions-write does not go with --workspaces"},
 		{"one already there", func(t *testing.T) string {
+			t.Helper()
+
 			path := workspacesFixture(t, "")
-			body, _ := os.ReadFile(path)
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			edited := strings.Replace(string(body), "  installation_id: 2\n", "  installation_id: 2\n  workspaces_app:\n"+
 				"    app_id: 9\n    installation_id: 10\n    private_key_path: /etc/billet/ws.pem\n", 1)
 			if err := os.WriteFile(path, []byte(edited), 0o640); err != nil {
@@ -260,11 +339,16 @@ func TestAWorkspacesCreateRefusesBeforeTheAppExists(t *testing.T) {
 
 			return path
 		}, nil, "already has a workspaces App"},
-		{"the runner App's own key path", func(t *testing.T) string { return workspacesFixture(t, "") },
+		{"the runner App's own key path", plainFixture,
 			[]string{"--key-path", "APPKEY"}, "cannot take the workspaces App"},
 		{"keys in Parameter Store", func(t *testing.T) string {
+			t.Helper()
+
 			path := workspacesFixture(t, ssm)
-			body, _ := os.ReadFile(path)
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			// THE STORE REFUSES A KEY PATH, so the fixture's paths go.
 			lines := strings.Split(string(body), "\n")
 			kept := lines[:0]
