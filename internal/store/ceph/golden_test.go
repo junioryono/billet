@@ -752,9 +752,21 @@ func TestAClonOfAReapedGenerationIsNotPublished(t *testing.T) {
 	}
 
 	lock, proof, rename := callIndex(live, "lock"), callIndex(live, "snap ls"), callIndex(live, "rename")
-	if lock < 0 || proof < lock || rename < proof || live.lockCookie != "" {
-		t.Errorf("PublishRoot ran %v, want the generation lock, the proof, the rename, and the lock let go",
+
+	release := -1
+	for i, call := range live.calls {
+		if slices.Contains(call, "lock") && slices.Contains(call, "rm") {
+			release = i
+		}
+	}
+
+	if lock < 0 || proof < lock || rename < proof || release < rename || live.lockCookie != "" {
+		t.Errorf("PublishRoot ran %v, want the generation lock, the proof, the rename, and only then the lock let go",
 			live.calls)
+	}
+
+	if locked := live.calls[lock]; !slices.Contains(locked, "billet-images/"+GenerationLockName) {
+		t.Errorf("PublishRoot locked %v, want the image pool's generation lock", locked)
 	}
 }
 

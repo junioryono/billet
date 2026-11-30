@@ -2,6 +2,7 @@ package ceph
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -233,7 +234,7 @@ func (c *Client) Reap( //nolint:nonamedreturns // the deferred release reports t
 	// generation live to its rename: with it, a builder renamed a golden after the
 	// clones were read cannot lose its generation to this reap, which reads each
 	// generation's clones again just before removing it.
-	genLock, err := c.takeGoldenLock(ctx, goldenGenerationLockName, generationLockStaleAfter)
+	genLock, err := c.takeGoldenLock(ctx, c.generationLock(), generationLockStaleAfter)
 	if err != nil {
 		return nil, err
 	}
@@ -435,12 +436,33 @@ func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Gene
 }
 
 // generationGone answers whether image's generation is no longer one of its
-// snapshots, from a fresh listing; one that cannot be read is an error.
+// snapshots: from a listing of them that succeeds, or, when the image will not open,
+// from the image pool's listing, which must not have it. One listed that will not
+// open, or any listing that cannot be read, is an error, never "gone".
 func (c *Client) generationGone(ctx context.Context, image, generation string) (bool, error) {
-	all, err := c.Generations(ctx, image)
-	if err != nil {
+	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.ImagePool, "snap", "ls", image)
+	if err == nil {
+		var snaps []snapshot
+		if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
+			return false, fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, image)
+		}
+
+		return !slices.ContainsFunc(snaps, func(s snapshot) bool { return s.Name == generation }), nil
+	}
+
+	if !isNoSuchFile(err) {
 		return false, fmt.Errorf("ceph: tell whether %s@%s is still a generation: %w", image, generation, err)
 	}
 
-	return !slices.ContainsFunc(all, func(g Generation) bool { return g.Name == generation }), nil
+	images, err := c.Images(ctx)
+	if err != nil {
+		return false, fmt.Errorf("ceph: tell whether %s is still in %s: %w", image, c.cfg.ImagePool, err)
+	}
+
+	if slices.Contains(images, image) {
+		return false, fmt.Errorf("ceph: %s/%s is listed but cannot be opened, so nothing of it is reaped",
+			c.cfg.ImagePool, image)
+	}
+
+	return true, nil
 }

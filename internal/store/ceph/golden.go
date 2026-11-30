@@ -99,7 +99,7 @@ func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release 
 	// THE WAIT IS BOUNDED, since the caller's guest is paused through it: a reap's
 	// removals take seconds, and one stuck past generationLockWait is not waited out.
 	lockCtx, cancelLock := context.WithTimeout(ctx, generationLockWait)
-	lock, err := c.takeGoldenLock(lockCtx, goldenGenerationLockName, generationLockStaleAfter)
+	lock, err := c.takeGoldenLock(lockCtx, c.generationLock(), generationLockStaleAfter)
 
 	cancelLock()
 
@@ -1103,11 +1103,17 @@ func (c *Client) TrashedGoldenClones(ctx context.Context, builder string) ([]str
 	return clones, nil
 }
 
-// goldenGenerationLockName is the cache-pool image whose advisory lock a reap holds
-// while it removes generations and a publication holds from proving its clone's
-// generation live to renaming the clone a golden. Not golden-<lease id>, so no listing
-// of goldens takes it for one. It stays for good, as the share lock's image does.
-const goldenGenerationLockName = GoldenPrefix + "generation-lock"
+// GenerationLockName is the image-pool image whose advisory lock a reap holds while it
+// removes generations and a publication holds from proving its clone's generation live
+// to renaming the clone a golden. IN THE IMAGE POOL, where the generations are, so
+// every deployment sharing it takes the same lock whatever its cache pool; and not the
+// publish lock (LockImageName), which an image pull holds for minutes while a
+// capture's guest would wait paused. A dot name, never a guest image (Images). It
+// stays for good, as the publish lock's image does.
+const GenerationLockName = ".golden-generation-lock"
+
+// generationLock is the generation lock's spec.
+func (c *Client) generationLock() string { return c.cfg.ImagePool + "/" + GenerationLockName }
 
 // generationLockStaleAfter is how long a silent generation lock is held before it is
 // broken: a publication holds it for a few rbd calls and a reap for one removal per

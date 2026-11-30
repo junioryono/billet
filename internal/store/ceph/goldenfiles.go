@@ -169,13 +169,12 @@ const shareLockStaleAfter = 2*(ShareTimeout+PurgeTimeout) + 10*time.Minute
 // until ctx ends. A holder that died is found stale and its lock broken by the lock's
 // own rules (takeLock, shareLockStaleAfter and the heartbeat).
 func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
-	return c.takeGoldenLock(ctx, goldenShareLockName, shareLockStaleAfter)
+	return c.takeGoldenLock(ctx, c.cfg.CachePool+"/"+goldenShareLockName, shareLockStaleAfter)
 }
 
-// takeGoldenLock takes the advisory lock on the cache pool's image name, waiting for
-// a holder until ctx ends and breaking one silent past staleAfter (takeLock).
-func (c *Client) takeGoldenLock(ctx context.Context, name string, staleAfter time.Duration) (*PublishLock, error) {
-	image := c.cfg.CachePool + "/" + name
+// takeGoldenLock takes the advisory lock on image, a pool/name spec, waiting for a
+// holder until ctx ends and breaking one silent past staleAfter (takeLock).
+func (c *Client) takeGoldenLock(ctx context.Context, image string, staleAfter time.Duration) (*PublishLock, error) {
 	retry := shareLockRetry
 
 	for {

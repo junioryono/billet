@@ -464,7 +464,7 @@ func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
 			return []byte(out), nil
 		}
 
-		// THE LISTING OF GENERATIONS no longer has the fifth, which is how its ENOENT is
+		// THE LISTING OF SNAPSHOTS no longer has the fifth, which is how its ENOENT is
 		// gone.
 		if slices.Contains(args, "snap") {
 			return []byte(`[{"id":1,"name":"g20261101000000"},{"id":2,"name":"g20261102000000"},` +
@@ -504,21 +504,53 @@ func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
 func TestUnreadableClonesOfALiveGenerationRefuseTheReap(t *testing.T) {
 	t.Parallel()
 
-	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
-		if slices.Contains(args, "snap") {
-			return []byte(`[{"id":1,"name":"g20261101000000"}]`), nil
+	for name, tc := range map[string]struct {
+		snaps  string
+		listed bool
+		gone   bool
+	}{
+		"a snapshot listing that still has it":          {snaps: `[{"id":1,"name":"g20261101000000"}]`},
+		"an image that will not open but is listed":     {listed: true},
+		"an image that will not open and is not listed": {gone: true},
+	} {
+		enoent := errors.New("rbd: error opening image ubuntu: (2) No such file or directory")
+
+		run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+			switch {
+			case slices.Contains(args, "children"):
+				return nil, enoent
+			case slices.Contains(args, "snap"):
+				if tc.snaps == "" {
+					return nil, enoent
+				}
+
+				return []byte(tc.snaps), nil
+			case slices.Contains(args, "ls"):
+				if tc.listed {
+					return []byte(`["ubuntu"]`), nil
+				}
+
+				return []byte(`[]`), nil
+			default:
+				return nil, enoent
+			}
 		}
 
-		return nil, errors.New("rbd: error opening image ubuntu: (2) No such file or directory")
-	}
+		c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
-	if err != nil {
-		t.Fatal(err)
-	}
+		held, err := c.GoldenGenerations(t.Context(), "ubuntu", gens("g20261101000000"))
 
-	if held, err := c.GoldenGenerations(t.Context(), "ubuntu", gens("g20261101000000")); err == nil {
-		t.Errorf("GoldenGenerations of a live generation whose clones cannot be read = %v, want an error", held)
+		switch {
+		case tc.gone:
+			if err != nil || len(held) != 0 {
+				t.Errorf("GoldenGenerations when %s = %v, %v, want the generation taken for gone", name, held, err)
+			}
+		case err == nil:
+			t.Errorf("GoldenGenerations when %s = %v, want an error", name, held)
+		}
 	}
 }
 
@@ -530,14 +562,19 @@ func TestReapReadsAGenerationsClonesAgainBeforeRemovingIt(t *testing.T) {
 	spec := "billet-images/ubuntu-2404-x64@" + gen.Name
 	f := &importFake{snapshots: []string{gen.Name}, children: map[string]string{}}
 
-	// THE FIRST READ, IN THE REPLAN, FINDS A BUILDER; THE SECOND, a golden it became.
-	reads := 0
+	// THE FIRST READ, IN THE REPLAN, FINDS A BUILDER; THE SECOND, a golden it became,
+	// read while the reap holds the generation lock.
+	reads, lockedAtReread := 0, false
 	f.childrenFor = func(asked string) string {
 		if asked != spec {
 			return "[]"
 		}
 
 		reads++
+		if reads == 2 {
+			lockedAtReread = f.otherLocks["billet-images/"+GenerationLockName] != ""
+		}
+
 		if reads == 1 {
 			return `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`
 		}
@@ -554,10 +591,11 @@ func TestReapReadsAGenerationsClonesAgainBeforeRemovingIt(t *testing.T) {
 		t.Fatalf("removed %v after reading its clones %d times, want it kept for the golden", removed, reads)
 	}
 
-	if f.otherLocks[goldenPoolPath(goldenGenerationLockName)] != "" {
+	if !lockedAtReread {
+		t.Error("the reap read the clones again without holding the image pool's generation lock")
+	}
+
+	if f.otherLocks["billet-images/"+GenerationLockName] != "" {
 		t.Error("the reap kept the generation lock")
 	}
 }
-
-// goldenPoolPath is name in the test configuration's cache pool.
-func goldenPoolPath(name string) string { return "billet-cache/" + name }
