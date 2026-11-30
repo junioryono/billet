@@ -57,6 +57,18 @@ func openAllocator(ctx context.Context, cfgPath string, mode LedgerMode,
 		return nil, nil, nil, err
 	}
 
+	return openAllocatorFor(ctx, cfg, mode)
+}
+
+// OpenOperatorWith is OpenOperator for a config the command has already loaded, so
+// what it decided from that config and the ledger it records in are one
+// deployment's, not two reads of one path a replacement could fall between.
+func OpenOperatorWith(ctx context.Context, cfg *config.Config) (*alloc.Allocator, *state.DB, func(), error) {
+	return openAllocatorFor(ctx, cfg, LedgerOperator)
+}
+
+func openAllocatorFor(ctx context.Context, cfg *config.Config, mode LedgerMode,
+) (*alloc.Allocator, *state.DB, func(), error) {
 	if cfg.Server == nil {
 		return nil, nil, nil, errors.New("this command runs on the control plane, and this " +
 			"config has no server section")

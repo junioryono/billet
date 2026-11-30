@@ -46,6 +46,14 @@ func OpenJobRecords(ctx context.Context, cfgPath, tier, repository string) (gith
 		return nil, fmt.Errorf("target %s: %w", target.Name, err)
 	}
 
+	// A REPOSITORY TARGET READS WITH THE TOKENS THE CONTROL PLANE MINTS FOR IT,
+	// never a write another target sharing its App put on the installation.
+	if target.IsRepository() {
+		return github.NewJobRecordsWith(GitHubAPIBase, GitHubTargetOf(target), target.AppID, target.InstallationID,
+			github.NewAppKeyTokens(GitHubAPIBase, target.AppID, target.InstallationID, key,
+				KeyTokenScope(cfg, target))), nil
+	}
+
 	return github.NewJobRecordsAt(GitHubAPIBase, GitHubTargetOf(target), target.AppID,
 		target.InstallationID, key), nil
 }

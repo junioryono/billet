@@ -56,7 +56,9 @@ server:
 # `repository: owner/name` (a repository's tiers are untrusted only, because it
 # has no runner groups). Exactly one of the two. This is the target named
 # `default`; further organizations or repositories go under `targets:`, each
-# with its own App, and each tier then names its target with `target:`.
+# with its own App (a further repository of the same account may name this
+# block's with `app: default`), and each tier then names its target with
+# `target:`.
 github:
   org: your-org
 

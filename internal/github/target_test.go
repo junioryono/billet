@@ -55,7 +55,8 @@ func TestThePermissionSetIsChosenByScopeAndOnlyThere(t *testing.T) {
 					return true
 				}
 
-				if id.Name == "organizationPermissions" || id.Name == "repositoryPermissions" {
+				if id.Name == "organizationPermissions" || id.Name == "repositoryPermissions" ||
+					id.Name == "workspacesPermissions" {
 					readers[id.Name] = append(readers[id.Name], fn.Name.Name)
 				}
 
@@ -70,6 +71,11 @@ func TestThePermissionSetIsChosenByScopeAndOnlyThere(t *testing.T) {
 			t.Errorf("%s is read by %v; the only reader may be permissionsFor, so the set is chosen "+
 				"by scope in one place", name, got)
 		}
+	}
+
+	// THE WORKSPACES SET HAS ONE READER OF ITS OWN, so no runner path can reach it.
+	if got := slices.Compact(readers["workspacesPermissions"]); len(got) != 1 || got[0] != "workspacesPermissionSet" {
+		t.Errorf("workspacesPermissions is read by %v; the only reader may be workspacesPermissionSet", got)
 	}
 
 	org, repo := Permissions(ScopeOrganization, ActionsNone), Permissions(ScopeRepository, ActionsNone)

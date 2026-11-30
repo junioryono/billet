@@ -39,6 +39,9 @@ type fakeGitHub struct {
 	// the installation endpoint the flow must use.
 	target    Target
 	ownerType OwnerType
+	// role is which App the flow is creating, which decides the permission set its
+	// manifest must carry.
+	role AppRole
 
 	// installed flips once the test "completes" the installation, so the poller
 	// sees the same not-installed-then-installed transition an operator produces.
@@ -264,7 +267,13 @@ type browser struct {
 	// skipSetupCallback simulates an operator who closes the tab, leaving the
 	// authenticated poller as the only route to the installation.
 	skipSetupCallback bool
-	setupCallbacks    atomic.Int32
+	// manifests counts the manifests validateManifest checked, so a test can tell
+	// a checked permission set from none reaching the browser.
+	manifests      atomic.Int32
+	setupCallbacks atomic.Int32
+	// installPrompts counts the install pages the flow asked the operator to open,
+	// as they are asked, so a callback inside the flow can sample it.
+	installPrompts atomic.Int32
 	// getFailures counts requests that failed for a reason OTHER than the connection.
 	// A silently-failing request — a malformed URL, which fails while building or
 	// resolving — is how the original version of this test passed without ever reaching
@@ -305,6 +314,10 @@ func (b *browser) track() {
 
 func (b *browser) open(ctx context.Context, target string) error {
 	b.visits = append(b.visits, target)
+
+	if strings.Contains(target, "/installations/new") {
+		b.installPrompts.Add(1)
+	}
 
 	// CAPTURED ONCE, on this goroutine, before any of the goroutines below exist.
 	//
@@ -451,6 +464,7 @@ func (b *browser) driveRegistration(ctx context.Context, startURL string) {
 // while GitHub has nowhere to redirect to.
 func (b *browser) validateManifest(raw, base string) {
 	b.t.Helper()
+	b.manifests.Add(1)
 
 	if raw == "" {
 		b.t.Error("the registration form carried no manifest")
@@ -558,6 +572,9 @@ func (b *browser) validateManifest(raw, base string) {
 	// organization_self_hosted_runners permission to ask for, and an
 	// organization must not be asked for administration.
 	expected := permissionsFor(b.fake.target.Scope(), ActionsNone)
+	if b.fake.role == RoleWorkspaces {
+		expected = workspacesPermissionSet()
+	}
 
 	if len(perms) != len(expected) {
 		b.t.Errorf("manifest requests %d permissions, want %d: %v", len(perms), len(expected), perms)
@@ -782,9 +799,8 @@ func TestOnboardEndToEnd(t *testing.T) {
 	defer cancel()
 
 	var (
-		persisted    []byte
-		persistedAt  int
-		installsSeen int
+		persisted   []byte
+		persistedAt int32
 	)
 
 	result, err := Onboard(ctx, OnboardOptions{
@@ -800,7 +816,7 @@ func TestOnboardEndToEnd(t *testing.T) {
 			// Record how many install pages had been opened when the key landed.
 			// It must be zero: the key has to be durable BEFORE the installation
 			// phase, since every failure there would otherwise orphan the app.
-			persistedAt = installsSeen
+			persistedAt = b.installPrompts.Load()
 
 			return nil
 		},
@@ -812,8 +828,6 @@ func TestOnboardEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Onboard: %v", err)
 	}
-
-	installsSeen = len(b.visits)
 
 	if len(persisted) == 0 {
 		t.Fatal("OnAppCreated never received the private key")

@@ -58,6 +58,7 @@
    operating/actions-cache
    operating/egress
    operating/credential-homes
+   operating/workspaces-app
    operating/compatibility
    operating/upgrades
    operating/backup-restore-recover
