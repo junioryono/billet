@@ -183,10 +183,45 @@ func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest
 		}
 	}
 
+	// AND A WORKSPACE'S: the drop for every veth, read from the same kernel's listing of
+	// the whole table, proves its storage network, and the guard without it does not.
+	if err := checkStorageGuard(t.Context(), runNft, Routed, storage, guest); err != nil {
+		t.Fatalf("the role's rendered guard is refused for a workspace: %v", err)
+	}
+
+	var workspaceHandle string
+
+	for _, line := range strings.Split(string(listing), "\n") {
+		if strings.Contains(line, `comment "`+WorkspaceStorageUnmarkedComment+`"`) {
+			fields := strings.Fields(line)
+			workspaceHandle = fields[len(fields)-1]
+		}
+	}
+
+	if workspaceHandle == "" {
+		t.Fatalf("the rendered forward chain has no drop for the veths:\n%s", listing)
+	}
+
+	sh(t, "nft", "delete", "rule", "inet", "billet_guard", "forward", "handle", workspaceHandle)
+
+	if err := checkStorageGuard(t.Context(), runNft, Routed, storage, guest); err == nil ||
+		!strings.Contains(err.Error(), WorkspaceStorageUnmarkedComment) {
+		t.Fatalf("the rendered guard without its drop for the veths answered %v for a workspace", err)
+	}
+
 	sh(t, "nft", "delete", "rule", "inet", "billet_guard", "forward", "handle", handle)
 
 	if err := checkStorageGuard(t.Context(), runNft, BridgePort, storage, guest); err == nil ||
 		!strings.Contains(err.Error(), StorageUnmarkedComment) {
 		t.Fatalf("the rendered guard without its unmarked drop answered %v", err)
+	}
+
+	// A GUARD THAT IS NOT THERE IS COULD-NOT-TELL, never no storage network: nft answers
+	// a missing table as it answers a missing set.
+	sh(t, "nft", "delete", "table", "inet", "billet_guard")
+
+	if err := checkWorkspaceStorageGuard(t.Context(), runNft, nil); err == nil ||
+		!strings.Contains(err.Error(), "could not read") {
+		t.Fatalf("no guard table answered %v for a workspace, want could-not-tell", err)
 	}
 }
