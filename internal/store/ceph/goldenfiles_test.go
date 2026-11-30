@@ -314,9 +314,16 @@ func TestAReclaimRemovesItsFilesThenTheGenerationsThenTrashesTheDisk(t *testing.
 	}
 
 	want := []string{"image-meta list", "status", "ls", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
-		"snap rm", "trash mv"}
+		"snap rm", "image-meta set", "trash mv"}
 	if got := f.dataVerbs(); !slices.Equal(got, want) {
 		t.Fatalf("the reclaim ran %v, want %v", got, want)
+	}
+
+	// THE NAME RETIRED ON THE SHARE-LOCK IMAGE, before the move a purge may finish by it.
+	if retired := f.wordsOf("image-meta set"); len(retired) != 1 ||
+		!slices.Equal(retired[0][2:], []string{goldenPool + goldenShareLockName, "billet.reclaimed." + testBuilder,
+			"dep-1"}) {
+		t.Errorf("the reclaim retired %v, want the builder's name on the share-lock image", retired)
 	}
 
 	// ALL OF IT UNDER THE SHARE LOCK, so no share puts back what it removes.

@@ -86,9 +86,9 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 	}
 
 	// THE KERNEL CLIENT IS KEPT (#394): every one changes an image the paused guest's
-	// device still has mapped, but the trash listing before them, which reads.
+	// device still has mapped, but the read of the name's retirement before them.
 	for _, call := range f.calls {
-		if subcommandOf(call) != "trash" && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
+		if !slices.Contains(call, "get") && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
 			t.Errorf("%v may blocklist the kernel client that maps the clone", call)
 		}
 	}
@@ -534,31 +534,36 @@ func dropFlags(args []string) []string {
 	return words
 }
 
-// A GOLDEN'S NAME IS NOT PUBLISHED AGAIN WHILE A RECLAIMED ONE OF THAT NAME IS IN THE
-// TRASH, where the purge may still finish its move by name and would take the new one;
-// nor when the trash cannot be read. Nothing is snapshotted or renamed.
-func TestAGoldensNameIsNotPublishedWhileTheTrashHoldsIt(t *testing.T) {
+// A RETIRED GOLDEN NAME IS NEVER PUBLISHED AGAIN: a reclaim retired it before moving
+// its disk, and the purge may finish that move by name on any node, however late; nor
+// is one whose retirement cannot be read. Nothing is snapshotted or renamed.
+func TestARetiredGoldenNameIsNeverPublishedAgain(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		trash, failOn, said string
-		open                bool
+		reclaimed   bool
+		failOn      string
+		said        string
+		open, works bool
 	}{
-		"the trash holds it": {trash: `[{"id":"abc","name":"` + testGolden + `"}]`, open: true,
-			said: "still in the trash"},
-		"the trash cannot be read":    {trash: "[]", failOn: "trash", said: "could not tell"},
-		"the trash is not json":       {trash: "nope", said: "json trash list"},
-		"the trash holds another one": {trash: `[{"id":"abc","name":"golden-other"}]`},
+		"its name was retired":          {reclaimed: true, open: true, said: "never published again"},
+		"its retirement cannot be read": {failOn: "image-meta get", said: "could not tell"},
+		"its name was never retired":    {works: true},
 	} {
 		f := newCloneFake()
-		f.trash, f.failOn = tc.trash, tc.failOn
+		f.reclaimed, f.failOn = tc.reclaimed, tc.failOn
 
 		_, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
 			testPublishedAt)
 
-		if tc.said == "" {
+		if tc.works {
 			if err != nil {
 				t.Errorf("PublishRoot when %s = %v, want it published", name, err)
+			}
+
+			if got := f.calls[0]; !slices.Contains(got, "billet-cache/"+goldenShareLockName) ||
+				!slices.Contains(got, "billet.reclaimed."+testGolden[len(GoldenPrefix):]) {
+				t.Errorf("PublishRoot first asked %v, want the share-lock image's retirement key", got)
 			}
 
 			continue

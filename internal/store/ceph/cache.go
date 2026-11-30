@@ -2855,10 +2855,10 @@ func isTrashMovePending(err error) bool {
 // is overtaken; a root disk's (billet-<lease>) is made again by a relaunch of its
 // lease, which could land between the proof and the move, so one is reported and
 // left for an operator. A reclaimed golden's (golden-<lease>) is finished like a
-// cache volume's while its builder's root disk is not in the pool: its name is made
-// only by capturing a builder, which needs that disk mapped for its boot and its hold
-// first, and a reclaim moved it only once nothing had it open. Anything else, a live
-// image of another id or an answer that cannot tell, finishes nothing.
+// cache volume's: the reclaim retired its name before the move (GoldenNameFree), so
+// no golden is ever published under it again, and its builder's root disk must not
+// be in the pool either. Anything else, a live image of another id or an answer
+// that cannot tell, finishes nothing.
 func (c *Client) resumeTrashMove(ctx context.Context, name, idInTrash string) error {
 	if builder, _, golden := goldenBuilderOf(name); golden && goldenTrashName(name) {
 		if err := c.goldenBuilderAbsent(ctx, builder); err != nil {

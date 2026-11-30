@@ -692,12 +692,24 @@ func (c *Client) reclaimLocked(ctx context.Context, builder, deployment string) 
 		}
 	}
 
+	// THE NAME RETIRED FOR GOOD BEFORE THE MOVE: an interrupted move is finished by the
+	// purge by this name (resumeTrashMove), on any node and however late, so no golden
+	// may ever be published under it again (GoldenNameFree).
+	if _, err := c.rbdCmd(ctx, false, "image-meta", "set", c.cfg.CachePool+"/"+goldenShareLockName,
+		reclaimedKey(builder), deployment); err != nil {
+		return fmt.Errorf("ceph: retire the name of %s as client.%s: %w", disk, c.cfg.User, err)
+	}
+
 	if _, err := c.rbdCmd(ctx, false, noBlocklist("trash", "mv", disk)...); err != nil && !isNoSuchFile(err) {
 		return fmt.Errorf("ceph: move %s to the trash as client.%s: %w", disk, c.cfg.User, err)
 	}
 
 	return nil
 }
+
+// reclaimedKey is the share-lock image's metadata key that retires builder's golden
+// name once a reclaim has begun to move it.
+func reclaimedKey(builder string) string { return "billet.reclaimed." + builder }
 
 // goldenUnwatched answers nil only when rbd names no watcher of disk; one watched is
 // ErrGoldenOpen, naming who has it, and one whose watchers it cannot name is refused
@@ -736,32 +748,34 @@ func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
 		"reclaimed", ErrGoldenOpen, disk, strings.Join(holders, ", "))
 }
 
-// GoldenNameFree answers nil only when the cache pool's trash holds no entry named
-// golden. One there is a golden of this builder a reclaim moved, which the purge may
-// still be finishing by its name (resumeTrashMove): publishing the name again would
-// let that finish take the new golden. The entry exists from the start of the move to
-// its deletion, so no publication of the name lands while a resume could act. A
-// listing that cannot be read is refused.
+// GoldenNameFree answers nil only when no reclaim has retired golden's name. A
+// reclaim retires it before it moves the disk to the trash, and the purge may finish
+// an interrupted move by that name on any node and however late (resumeTrashMove), so
+// a golden published under it again could be the image moved: a retired name is never
+// published again, and its build is captured as a new lease. An answer that cannot
+// tell is refused.
+//
+// A GET ANSWERS ENOENT for a missing key and for a missing image alike, and both mean
+// no retirement: a reclaim takes the share lock, which makes that image, before it
+// retires a name.
 func (c *Client) GoldenNameFree(ctx context.Context, golden string) error {
-	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
-	if err != nil {
-		return fmt.Errorf("ceph: could not tell whether a reclaimed %s is still in the trash, so it is not "+
-			"published again: %w", golden, err)
+	builder, _, ok := goldenBuilderOf(golden)
+	if !ok || !isLeaseID(builder) {
+		return fmt.Errorf("ceph: %s does not name a golden's disk", bounded(golden))
 	}
 
-	var entries []cacheTrashImage
-	if err := json.Unmarshal(out, &entries); err != nil || entries == nil {
-		return fmt.Errorf("ceph: %s did not answer with a json trash list, so %s is not published", c.bin, golden)
-	}
+	_, err := c.rbdCmd(ctx, false, "image-meta", "get", c.cfg.CachePool+"/"+goldenShareLockName,
+		reclaimedKey(builder))
 
-	for _, entry := range entries {
-		if entry.Name == golden {
-			return fmt.Errorf("ceph: %w: a golden of this builder was reclaimed and %s is still in the trash, "+
-				"so its name is not published again; capture a new build", ErrGoldenOpen, golden)
-		}
+	switch {
+	case err == nil:
+		return fmt.Errorf("ceph: %w: a golden of this builder was reclaimed, so %s is never published again; "+
+			"capture a new build", ErrGoldenOpen, golden)
+	case isNoSuchFile(err):
+		return nil
+	default:
+		return fmt.Errorf("ceph: could not tell whether %s was reclaimed, so it is not published: %w", golden, err)
 	}
-
-	return nil
 }
 
 // goldenBuilderAbsent answers nil only when the cache pool has no root disk for the

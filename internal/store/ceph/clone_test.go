@@ -32,12 +32,12 @@ type cloneFake struct {
 	// onFail runs whenever failOn answers with an error, before the answer: a test
 	// cancels the caller's context there, as a deadline passing mid-command would.
 	onFail func()
-	// trash is what `rbd trash list` reports, as json.
-	trash string
+	// reclaimed says `rbd image-meta get` finds the share-lock image's retirement key.
+	reclaimed bool
 }
 
 func newCloneFake() *cloneFake {
-	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB), trash: "[]"}
+	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB)}
 }
 
 func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, error) {
@@ -47,6 +47,12 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// device listing instead and the test reported the wrong conclusion about the
 	// code. Found by that test.
 	sub := subcommandOf(args)
+
+	// A READ OF ONE KEY IS ITS OWN VERB here, so a test failing the label writes
+	// (failOn "image-meta") does not fail the read of a name's retirement before them.
+	if sub == "image-meta" && slices.Contains(args, "get") {
+		sub = "image-meta get"
+	}
 
 	if sub == "info" && f.duringInfo != nil {
 		f.duringInfo()
@@ -99,8 +105,12 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 		return []byte(f.mapped), nil
 	case "info":
 		return fmt.Appendf(nil, `{"size":%d}`, f.size), nil
-	case "trash":
-		return []byte(f.trash), nil
+	case "image-meta get":
+		if f.reclaimed {
+			return []byte("dep-1\n"), nil
+		}
+
+		return nil, errors.New("rbd: failed to get metadata billet.reclaimed.x of image : (2) No such file or directory")
 	default:
 		return nil, nil
 	}
