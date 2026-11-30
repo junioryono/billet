@@ -12,6 +12,9 @@ import (
 // held at a moment, which a job's prediction is read from.
 type Priors func(asOf time.Time) (*alloc.RuntimePriors, error)
 
+// errNoPriors is the prediction's absence when a read was given no history.
+var errNoPriors = errors.New("not predicted: no runtime history was read for this record")
+
 // ReadOptions is what a read is asked for beyond the lease.
 type ReadOptions struct {
 	// Priors is where the prediction is read from; a nil one predicts nothing
@@ -52,9 +55,13 @@ func build(ctx context.Context, a *alloc.Allocator, leaseID string, opts ReadOpt
 
 	// A PREDICTION THAT CANNOT BE READ IS SAID, NOT FATAL: the record is the
 	// ledger's, and what the history would have predicted is a figure beside it.
-	if opts.Priors == nil {
-		rec.Predicted, rec.NotPredicted = nil, "not predicted: no runtime history was read for this record"
-	} else if err := alloc.PredictJob(&rec, opts.Priors); err != nil {
+	// Without priors it is one that could not be read, and only for a job that
+	// started: PredictJob asks for none for a job that never did.
+	priors := opts.Priors
+	if priors == nil {
+		priors = func(time.Time) (*alloc.RuntimePriors, error) { return nil, errNoPriors }
+	}
+	if err := alloc.PredictJob(&rec, priors); err != nil {
 		rec.NotPredicted = err.Error()
 	}
 

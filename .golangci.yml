@@ -802,6 +802,23 @@ linters:
             - github.com/junioryono/billet/internal/humanize$
             - github.com/junioryono/billet/internal/usage$
 
+        # AND ONLY WHAT SHOWS A JOB READS ONE. jobrecord hands out the guest's
+        # decoded report, so a package that imported it would hold guest numbers
+        # guestview never saw it decode. The command family that prints a job and
+        # the API that serves it are the two that may; the API serialises the
+        # record and decides nothing from it.
+        jobrecordconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/jobrecord/**"
+            - "!${config-path}/internal/ops/fleetops/**"
+            - "!${config-path}/internal/api/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/jobrecord$"
+              desc: "A job's record carries the guest's decoded report: only the command family that prints a job and the API that serves it read one (ADR-034)."
+
         # THE BYTE FORMATTER IS A LEAF. The command line and the job record both
         # word a size through it: the standard library only.
         humanize:
