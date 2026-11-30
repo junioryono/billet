@@ -47,6 +47,8 @@ Predicting a job's runtime from the history of the same job is well studied in b
 
 **A production scheduler at far larger scale reached the same rule.** Blacksmith's [scheduler write-up](https://www.blacksmith.sh/blog/how-blacksmith-runs-10-million-jobs-per-day) (2026-09-18, read on 2026-11-30) places a drain reservation for a whole-host job on the host that per-job-name runtime history predicts will free first, packs tightly as utilization rises so empty hosts form, and validates policies by replaying production traces in a deterministic simulation; the page's interactive simulator also offers aligned finishes as a placement, which billet measured as `align` and did not ship, and the write-up does not say it runs in production. Its decisions here rest on billet's own replays; the write-up is recorded as a factual comparison, in [upstream references](../upstream-references.md), and nothing of theirs is copied.
 
+Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith.
+
 **`hold` does nothing under GHES's offers,** where no tier is recorded waiting (#686), as `fair` and weights do not.
 
 **`hold` is opt-in whatever replay shows,** because on a deployment with one host a waiter's hold closes all of it until the shape fits, as `fair` does, and because it gives the widest shape a longer wait than `fair` for the sake of everything else, which is the operator's to choose.
