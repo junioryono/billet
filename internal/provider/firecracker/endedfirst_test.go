@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"bytes"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -32,56 +33,112 @@ func (b *syncBuffer) String() string {
 
 const endedFirstWarning = "had already ended before billet stopped it"
 
-// destroyAfter launches a guest, writes its pid file, does what act does to its VMM,
-// destroys it, and answers what the provider logged.
-func destroyAfter(t *testing.T, owns bool, act func(vmm *fakeVMM)) string {
+// endedFirstHarness launches a guest whose process seams are the recorded VMM, so
+// no real process is ever signalled, and answers it with the provider's log.
+func endedFirstHarness(t *testing.T, owner func(check int, dead bool) (bool, error)) (*harness, *recordedVMM,
+	*syncBuffer,
+) {
 	t.Helper()
 
 	var logs syncBuffer
-	h := newHarness(t, WithLogger(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))),
-		withPidOwner(func(int, string) (bool, error) { return owns, nil }))
+	h := newHarness(t, WithLogger(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+	h.launch(t)
 
-	_, vmm := h.launch(t)
-	j := h.p.jailFor(theInstance)
+	return h, withRecordedVMM(h, owner), &logs
+}
 
-	if err := os.MkdirAll(filepath.Dir(j.pidFile()), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(j.pidFile(), []byte("4321\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+// A DESTROY THAT FINDS THE VMM ALREADY GONE SAYS THE GUEST ENDED FIRST, AND SENDS NO
+// SIGNAL; ONE THAT STOPS A RUNNING GUEST, WHICH IS EVERY ORDINARY ONE, DOES NOT.
+func TestADestroyFindingTheVMMGoneSaysTheGuestEndedFirst(t *testing.T) {
+	t.Parallel()
 
-	act(vmm)
-
+	h, vmm, logs := endedFirstHarness(t, func(int, bool) (bool, error) { return false, nil })
 	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
 		t.Fatalf("Destroy: %v", err)
 	}
 
-	return logs.String()
-}
-
-// A GUEST WHOSE VMM HAD EXITED BEFORE THE DESTROY IS SAID TO HAVE ENDED FIRST; ONE
-// STILL RUNNING, WHICH IS EVERY ORDINARY GUEST, IS NOT.
-func TestADestroyFindingTheVMMGoneSaysTheGuestEndedFirst(t *testing.T) {
-	if got := destroyAfter(t, false, func(vmm *fakeVMM) { vmm.stop() }); !strings.Contains(got, endedFirstWarning) {
-		t.Errorf("a guest whose VMM had exited was not said to have ended first:\n%s", got)
+	if events, _ := vmm.state(); !strings.Contains(logs.String(), endedFirstWarning) ||
+		strings.Contains(strings.Join(events, ","), "signal") {
+		t.Errorf("a guest whose VMM had exited: signalled %v, logged:\n%s", events, logs.String())
 	}
 
-	if got := destroyAfter(t, true, func(*fakeVMM) {}); strings.Contains(got, endedFirstWarning) {
-		t.Errorf("a running guest billet stopped was said to have ended first:\n%s", got)
+	h, vmm, logs = endedFirstHarness(t, func(_ int, dead bool) (bool, error) { return !dead, nil })
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if events, _ := vmm.state(); strings.Contains(logs.String(), endedFirstWarning) ||
+		!strings.Contains(strings.Join(events, ","), "signal killed") {
+		t.Errorf("a running guest billet stopped: signalled %v, logged:\n%s", events, logs.String())
 	}
 }
 
-// ONLY THE FIRST DESTROY ASKS: the marker is written before the kill, so a destroy
-// retried after billet's own kill finds it and says nothing.
-func TestEndedFirstIsAskedOncePerGuest(t *testing.T) {
+// A DESTROY RETRIED AFTER BILLET'S OWN KILL NEVER COUNTS THE GUEST: the kill marks the
+// jail first. The first destroy kills the VMM and fails on the root disk, keeping the
+// jail; the retry finds the VMM gone, and billet's mark.
+func TestADestroyRetriedAfterBilletsKillDoesNotCountIt(t *testing.T) {
+	t.Parallel()
+
+	h, _, logs := endedFirstHarness(t, func(_ int, dead bool) (bool, error) { return !dead, nil })
+	h.disk.discardErr = errors.New("rbd: timed out")
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
+		t.Fatal("a destroy whose root disk could not be discarded answered")
+	}
+
+	h.disk.discardErr = nil
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the retried Destroy: %v", err)
+	}
+
+	if strings.Contains(logs.String(), endedFirstWarning) {
+		t.Errorf("a destroy after billet's own kill counted the guest as ended first:\n%s", logs.String())
+	}
+}
+
+// A GUEST THAT ENDED FIRST IS COUNTED ONCE: a retried destroy finds the mark the count
+// left.
+func TestAGuestThatEndedFirstIsCountedOnce(t *testing.T) {
+	t.Parallel()
+
+	h, _, logs := endedFirstHarness(t, func(int, bool) (bool, error) { return false, nil })
+	h.disk.discardErr = errors.New("rbd: timed out")
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err == nil {
+		t.Fatal("a destroy whose root disk could not be discarded answered")
+	}
+
+	h.disk.discardErr = nil
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("the retried Destroy: %v", err)
+	}
+
+	if n := strings.Count(logs.String(), endedFirstWarning); n != 1 {
+		t.Errorf("a guest that ended first was counted %d times:\n%s", n, logs.String())
+	}
+}
+
+// A LAUNCH THAT FAILED IS NOT A GUEST THAT ENDED FIRST: its VMM died on start and the
+// unwind could not discard its disk, keeping the jail, and the destroy that finishes it
+// finds the VMM gone and billet's mark from the unwind.
+func TestAFailedLaunchsLaterDestroyDoesNotCountIt(t *testing.T) {
+	t.Parallel()
+
 	var logs syncBuffer
-	h := newHarness(t, WithLogger(slog.New(slog.NewTextHandler(&logs, nil))),
-		withPidOwner(func(int, string) (bool, error) { return false, nil }))
+	h := newHarness(t, WithLogger(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))))
+	h.onJailer = func(id string) {
+		vmm := h.serveVMM(t, id)
+		vmm.dieOnStart = true
+	}
+	h.disk.discardErr = errors.New("rbd: timed out")
 
-	_, vmm := h.launch(t)
+	if _, err := h.p.Launch(t.Context(), aSpec()); err == nil {
+		t.Fatal("a launch whose VMM died on start answered")
+	}
+
+	// THE JAILER WROTE ITS PID FILE, as it does for a VMM that died on start, so only
+	// the unwind's mark keeps this from reading as a guest that ran and ended.
 	j := h.p.jailFor(theInstance)
-
 	if err := os.MkdirAll(filepath.Dir(j.pidFile()), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -89,17 +146,14 @@ func TestEndedFirstIsAskedOncePerGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// BILLET BEGAN TO STOP IT before: its marker is there, then the VMM exits.
-	if err := os.WriteFile(filepath.Join(j.dir(), stoppingFile), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	vmm.stop()
+	withRecordedVMM(h, func(int, bool) (bool, error) { return false, nil })
+	h.disk.discardErr = nil
 
 	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
 		t.Fatalf("Destroy: %v", err)
 	}
 
 	if strings.Contains(logs.String(), endedFirstWarning) {
-		t.Errorf("a destroy after billet's own stop counted the guest as ended first:\n%s", logs.String())
+		t.Errorf("a failed launch's destroy counted its guest as ended first:\n%s", logs.String())
 	}
 }
