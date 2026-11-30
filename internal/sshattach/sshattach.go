@@ -112,6 +112,9 @@ type Config struct {
 	// read is told of every request and channel a connection's readers take, as "global
 	// <type>", "channel <type>" or "terminal <type>"; a test orders a client's asking by it.
 	read func(what string)
+	// joinWait bounds how long a stopping gateway waits for its connections, joinTimeout
+	// but in a test.
+	joinWait time.Duration
 }
 
 // Defaults for a Config field left zero.
@@ -138,6 +141,13 @@ const (
 	// acceptFailuresSaid is how many failed accepts in a row are said at Warn before they
 	// are said at Error.
 	acceptFailuresSaid = 10
+	// joinTimeout bounds how long a stopping gateway waits for its connections to end. Each
+	// ends within a few seconds of its close, but one x/crypto v0.57.0 has wedged does not:
+	// its mux loop writes a channel close's acknowledgement itself, and a client that has
+	// started a key exchange and never finishes it leaves that write waiting on the
+	// library's condition while the transport's read waits on the mux, which nothing the
+	// gateway does can wake. A controller stopping must not wait on it for good.
+	joinTimeout = 15 * time.Second
 	// refusalsSaid is how many connections turned away at the handshake are said a
 	// minute: a stranger can make one a millisecond, and each said would be a journal line.
 	// The rest are counted, and the count is said when the minute is over.
@@ -192,6 +202,7 @@ func New(cfg Config) (*Server, error) {
 	cfg.HandshakeTimeout = positiveOr(cfg.HandshakeTimeout, DefaultHandshakeTimeout)
 	cfg.Recheck = positiveOr(cfg.Recheck, DefaultRecheck)
 	cfg.keyExchange = positiveOr(cfg.keyExchange, keyExchangeTimeout)
+	cfg.joinWait = positiveOr(cfg.joinWait, joinTimeout)
 
 	if cfg.read == nil {
 		cfg.read = func(string) {}
@@ -495,11 +506,29 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	var wg sync.WaitGroup
 
 	// CANCEL, CLOSE, THEN JOIN, on every return: an open terminal has no deadline, so
-	// joining first would wait on the very connections the cancel closes.
+	// joining first would wait on the very connections the cancel closes. The join is
+	// bounded, and what it gives up on is said: a connection the SSH library has wedged
+	// never ends (joinTimeout).
 	defer func() {
 		cancel()
 		_ = ln.Close()
-		wg.Wait()
+
+		joined := make(chan struct{})
+
+		go func() {
+			wg.Wait()
+			close(joined)
+		}()
+
+		bound := time.NewTimer(s.cfg.joinWait)
+		defer bound.Stop()
+
+		select {
+		case <-joined:
+		case <-bound.C:
+			s.cfg.Log.Error("the SSH gateway stopped with connections that did not end; they are left to the process's exit",
+				"waited", s.cfg.joinWait)
+		}
 	}()
 
 	stop := context.AfterFunc(ctx, func() { _ = ln.Close() })

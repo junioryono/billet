@@ -122,6 +122,10 @@ type fakeGuest struct {
 	chunk int
 	start chan struct{}
 	ended chan struct{}
+	// speak and exitNow, when set, are what a line "later N" waits for: speak before the
+	// guest writes 300 bytes and then one more, exitNow before it exits with status N.
+	speak   chan struct{}
+	exitNow chan struct{}
 	// flooded is how many bytes the flood has written.
 	flooded atomic.Int64
 }
@@ -203,6 +207,23 @@ func (g *fakeGuest) serve(conn net.Conn) {
 				}
 
 				var status int
+				if _, err := fmt.Sscanf(strings.TrimSpace(text[:end]), "later %d", &status); err == nil {
+					<-g.speak
+
+					if relay.WriteFrame(conn, relay.KindData, bytes.Repeat([]byte("y"), 300)) != nil ||
+						relay.WriteFrame(conn, relay.KindData, []byte("z")) != nil {
+						return
+					}
+
+					<-g.exitNow
+
+					if err := relay.WriteFrame(conn, relay.KindExit, relay.ExitPayload(status)); err != nil {
+						return
+					}
+
+					return
+				}
+
 				if _, err := fmt.Sscanf(strings.TrimSpace(text[:end]), "exit %d", &status); err == nil {
 					if err := relay.WriteFrame(conn, relay.KindExit, relay.ExitPayload(status)); err != nil {
 						return
@@ -524,55 +545,196 @@ func TestTheTriggeringUsersKeyOpensATerminal(t *testing.T) {
 
 // A SHELL'S STATUS REACHES A CLIENT THROUGH A KEY EXCHANGE: during one the status and the
 // channel's close are only queued, so a connection closed the moment they are would take them
-// with it. Key exchanges here come every few hundred bytes and the client answers each after
-// a lag, so one is waited on whenever the shell, on the heels of its output, exits.
+// with it. The proxy holds what the client sends, so the key exchange the guest's output
+// starts is still waited on when the guest exits, and lets it through only once the terminal
+// has begun to end.
 func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
 	t.Parallel()
 
 	signer, line := newKey(t)
 	g := startGateway(t, []string{line}, func(c *Config) { c.rekeyThreshold = 256 })
+	g.guest.ended = make(chan struct{}, 1)
+	g.guest.speak = make(chan struct{})
+	g.guest.exitNow = make(chan struct{})
 	proxy := freezingProxy(t, g.addr)
 
-	for i := range 3 {
-		proxy.lag.Store(0)
+	client, err := dial(t, proxy.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
 
-		client, err := dial(t, proxy.addr, testLease, signer)
+	session, stdin, stdout := terminal(t, client, 24, 80)
+
+	if _, err := io.WriteString(stdin, "later 3\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	readUntil(t, stdout, "later 3\n")
+
+	go func() {
+		//nolint:errcheck // what the guest writes after is taken so it never waits, and not read
+		io.Copy(io.Discard, stdout)
+	}()
+
+	// THE GUEST'S OUTPUT PASSES THE THRESHOLD, and the write after it starts a key exchange
+	// the client's held answer cannot finish: the gateway's offer of one is most of what it
+	// sends.
+	proxy.hold()
+
+	before := proxy.received.Load()
+
+	close(g.guest.speak)
+
+	waitFor(t, "the gateway to offer a key exchange", func() bool {
+		return proxy.received.Load()-before > keyExchangeOffer
+	})
+
+	close(g.guest.exitNow)
+
+	// THE TERMINAL HAS BEGUN TO END once the guest's stream is closed: its status was sent
+	// before, while the key exchange held it back.
+	select {
+	case <-g.guest.ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the guest's stream was never closed")
+	}
+
+	if err := proxy.release(); err != nil {
+		t.Fatal(err)
+	}
+
+	err = session.Wait()
+	if exit, ok := errors.AsType[*ssh.ExitError](err); !ok || exit.ExitStatus() != 3 {
+		t.Fatalf("the session ended %v, want the shell's status 3", err)
+	}
+
+	if !waitEnded(t, g.sessions) {
+		t.Error("a shell that exited was told as one that did not")
+	}
+}
+
+// keyExchangeOffer is more than the guest's 301 bytes of output take in packets, and less
+// than they and the gateway's offer of a key exchange do (x/crypto v0.57.0's, measured
+// 2026-11-30 at 1,116 bytes with the output).
+const keyExchangeOffer = 700
+
+// A WRITER OWED TOO MUCH ABANDONS ITS CLIENT ONCE, and never makes its reader wait: what it
+// is owed while its one send is blocked is queued up to its bound, and it ends once its
+// reader closes it and the blocked send returns.
+func TestAWriterOwedTooMuchAbandonsItsClientOnce(t *testing.T) {
+	t.Parallel()
+
+	var (
+		wg        sync.WaitGroup
+		abandoned atomic.Int32
+		sent      atomic.Int32
+	)
+
+	stuck := make(chan struct{})
+	w := newOwedWriter(&wg, func(int) {
+		<-stuck
+		sent.Add(1)
+	}, func() { abandoned.Add(1) })
+
+	// THE FIRST IS TAKEN BY THE BLOCKED SEND, the next maxRepliesOwed fill the queue.
+	w.owe(0)
+	waitFor(t, "the writer to take its first", func() bool { return len(w.owed) == 0 })
+
+	for i := range maxRepliesOwed + 3 {
+		w.owe(i + 1)
+	}
+
+	if n := abandoned.Load(); n != 1 {
+		t.Errorf("a writer owed %d past its bound abandoned its client %d times, want once", 3, n)
+	}
+
+	w.close()
+	close(stuck)
+	wg.Wait()
+
+	if n := sent.Load(); n != maxRepliesOwed+1 {
+		t.Errorf("the writer sent %d, want the %d it held", n, maxRepliesOwed+1)
+	}
+}
+
+// A STOPPING GATEWAY DOES NOT WAIT ON A CONNECTION FOR GOOD: one the SSH library has wedged
+// never ends, and the join gives up on it and says so. A terminal whose guest is never
+// reached stands in for it here.
+func TestAStoppingGatewayDoesNotWaitOnAConnectionForGood(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	raw, err := NewHostKeyPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostKey, err := ParseHostKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wedged := make(chan struct{})
+	t.Cleanup(func() { close(wedged) })
+
+	sessions := newFakeSessions()
+	terminals := &fakeTerminals{guest: &fakeGuest{}, sessions: sessions, opened: make(chan string, 1),
+		during: func() { <-wedged }}
+	logs := &lockedBuffer{}
+
+	srv, err := New(Config{HostKey: hostKey, Terminals: terminals, Sessions: sessions,
+		Authority: &fakeAuthority{admission: Admission{Login: "mona", UserID: 9, Keys: []string{line}, Node: "n1",
+			Tier: "t"}},
+		Log: slog.New(slog.NewJSONHandler(logs, nil)), HandshakeTimeout: 5 * time.Second,
+		joinWait: 200 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var listen net.ListenConfig
+
+	ln, err := listen.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+
+	go func() { served <- srv.Serve(ctx, ln) }()
+
+	client, err := dial(t, ln.Addr().String(), testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	session, err := client.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		//nolint:errcheck // the shell is never answered; what matters is that it is asked
+		session.Shell()
+	}()
+
+	<-terminals.opened
+
+	cancel()
+
+	select {
+	case err := <-served:
 		if err != nil {
-			t.Fatal(err)
+			t.Errorf("Serve: %v", err)
 		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a stopping gateway waited on a connection that never ended")
+	}
 
-		session, stdin, stdout := terminal(t, client, 24, 80)
-
-		// OUTPUT PAST THE THRESHOLD, then a line of its own: the library sends the packet
-		// that crosses the threshold and asks for the key exchange on the next one, so the
-		// exit that follows that next one is held back while the client lags.
-		if _, err := io.WriteString(stdin, strings.Repeat("x", 600)+"\n"); err != nil {
-			t.Fatal(err)
-		}
-
-		readUntil(t, stdout, "x\n")
-
-		go func() {
-			//nolint:errcheck // what the guest writes after is taken so it never waits, and not read
-			io.Copy(io.Discard, stdout)
-		}()
-
-		proxy.lag.Store(int64(50 * time.Millisecond))
-
-		if _, err := io.WriteString(stdin, "exit 3\n"); err != nil {
-			t.Fatal(err)
-		}
-
-		err = session.Wait()
-		client.Close()
-
-		if exit, ok := errors.AsType[*ssh.ExitError](err); !ok || exit.ExitStatus() != 3 {
-			t.Fatalf("session %d ended %v, want the shell's status 3", i, err)
-		}
-
-		if !waitEnded(t, g.sessions) {
-			t.Fatalf("session %d: a shell that exited was told as one that did not", i)
-		}
+	if !strings.Contains(logs.String(), "did not end") {
+		t.Errorf("the connection given up on was not said:\n%s", logs.String())
 	}
 }
 
@@ -588,6 +750,9 @@ func TestAClientRefusedChannelsThroughAKeyExchangeCannotStopTheGateway(t *testin
 	signer, line := newKey(t)
 	g := startGateway(t, []string{line}, func(c *Config) {
 		c.rekeyThreshold = 256
+		// THE HANDSHAKE'S DEADLINE IS PAST THE TEST'S GUARD, so only the client's
+		// abandonment can end the connection within it.
+		c.HandshakeTimeout = time.Minute
 		c.read = func(what string) {
 			if what == "channel forward@billet" {
 				asked.Add(1)
@@ -1468,13 +1633,31 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 					return slices.Contains(read, owed.read)
 				})
 
-				for range 100 {
+				for range more.times {
 					if more.blocks {
 						asking.Go(more.ask)
 					} else {
 						more.ask()
 					}
 				}
+
+				// EVERY ASK READ BEFORE THE ADMISSION IS WITHDRAWN: past the library's queues,
+				// and short of what a writer may be owed, so the terminal is ended by its
+				// admission and not by its client's abandonment.
+				waitFor(t, "the gateway to read every ask", func() bool {
+					readMu.Lock()
+					defer readMu.Unlock()
+
+					n := 0
+
+					for _, r := range read {
+						if r == more.read {
+							n++
+						}
+					}
+
+					return n == more.times
+				})
 			}
 
 			select {
@@ -1504,11 +1687,14 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 }
 
 // asker is one way a client asks the gateway something: read is what the gateway reads it
-// as, and blocks says the ask waits for an answer it will never hear.
+// as, blocks says the ask waits for an answer it will never hear, and times is how often it
+// is asked after the one owed a reply: past the library's queues of 16 a turn, and, for
+// what is owed a reply, short of the 64 a writer may be owed.
 type asker struct {
 	ask    func()
 	read   string
 	blocks bool
+	times  int
 }
 
 // askers is a thing to ask that is owed a reply, and a thing to ask many times after it,
@@ -1524,7 +1710,7 @@ func askers(client *ssh.Client, session *ssh.Session, on string) (asker, asker) 
 			}, read: "terminal env", blocks: true}, asker{ask: func() {
 				//nolint:errcheck // what matters is that it is sent
 				session.SendRequest("window-change", false, resize)
-			}}
+			}, read: "terminal window-change", times: 100}
 	case "global":
 		return asker{ask: func() {
 				//nolint:errcheck // its answer is never heard; it is asked to be owed
@@ -1532,7 +1718,7 @@ func askers(client *ssh.Client, session *ssh.Session, on string) (asker, asker) 
 			}, read: "global owed@billet", blocks: true}, asker{ask: func() {
 				//nolint:errcheck // what matters is that it is sent
 				client.SendRequest("more@billet", false, nil)
-			}}
+			}, read: "global more@billet", times: 100}
 	default:
 		open := func(kind string) func() {
 			return func() {
@@ -1544,7 +1730,7 @@ func askers(client *ssh.Client, session *ssh.Session, on string) (asker, asker) 
 		}
 
 		return asker{ask: open("owed@billet"), read: "channel owed@billet", blocks: true},
-			asker{ask: open("more@billet"), blocks: true}
+			asker{ask: open("more@billet"), read: "channel more@billet", blocks: true, times: 48}
 	}
 }
 
@@ -1558,9 +1744,17 @@ type proxy struct {
 	once     sync.Once
 	// deaf, once set, has the proxy read what the gateway sends and pass none of it.
 	deaf atomic.Bool
-	// lag, when set, delays each write from the client by that many nanoseconds, so what
-	// the gateway waits on the client for, a key exchange's end among it, stays waited on.
+	// lag, when set, delays each write from the client by that many nanoseconds.
 	lag atomic.Int64
+	// received is how many bytes the gateway has sent.
+	received atomic.Int64
+
+	// holding has the client's bytes kept in held until release passes them to up, the
+	// last connection to the gateway.
+	mu      sync.Mutex
+	holding bool
+	held    []byte
+	up      net.Conn
 }
 
 // deafen has the proxy pass what the client sends and discard what the gateway sends.
@@ -1571,6 +1765,31 @@ func (p *proxy) freeze(stopRead bool) {
 		p.stopRead.Store(stopRead)
 		close(p.frozen)
 	})
+}
+
+// hold keeps what the client sends from here until release.
+func (p *proxy) hold() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.holding = true
+}
+
+// release passes what was held and lets the client's bytes through again.
+func (p *proxy) release() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.holding = false
+
+	if len(p.held) == 0 {
+		return nil
+	}
+
+	_, err := p.up.Write(p.held)
+	p.held = nil
+
+	return err
 }
 
 func freezingProxy(t *testing.T, target string) *proxy {
@@ -1612,6 +1831,10 @@ func freezingProxy(t *testing.T, target string) *proxy {
 				return
 			}
 
+			p.mu.Lock()
+			p.up = up
+			p.mu.Unlock()
+
 			var closing sync.Once
 
 			closeBoth := func() {
@@ -1627,16 +1850,37 @@ func freezingProxy(t *testing.T, target string) *proxy {
 				defer closeBoth()
 				defer stop()
 
-				p.pass(ctx, down, up, p.stopRead.Load, p.deaf.Load)
+				p.pass(ctx, up, p.stopRead.Load, func(b []byte) error {
+					p.received.Add(int64(len(b)))
+
+					if p.deaf.Load() {
+						return nil
+					}
+
+					_, err := down.Write(b)
+
+					return err
+				})
 			})
 
 			wg.Go(func() {
 				defer closeBoth()
 
-				p.pass(ctx, up, down, func() bool { return true }, func() bool {
+				p.pass(ctx, down, func() bool { return true }, func(b []byte) error {
 					time.Sleep(time.Duration(p.lag.Load()))
 
-					return false
+					p.mu.Lock()
+					defer p.mu.Unlock()
+
+					if p.holding {
+						p.held = append(p.held, b...)
+
+						return nil
+					}
+
+					_, err := up.Write(b)
+
+					return err
 				})
 			})
 		}
@@ -1645,11 +1889,11 @@ func freezingProxy(t *testing.T, target string) *proxy {
 	return p
 }
 
-// pass copies from one socket to the other until either ends, or, once the proxy is frozen
-// and stops says so, waits for ctx. WHAT IT READS ONCE FROZEN IS DROPPED, not passed: a read
-// blocked when the freeze came returns the next packet, which may be the very one the freeze
-// is meant to withhold, a close's acknowledgement among them.
-func (p *proxy) pass(ctx context.Context, to, from net.Conn, stops, drops func() bool) {
+// pass reads from one socket and sends what it read on until either ends, or, once the proxy
+// is frozen and stops says so, waits for ctx. WHAT IT READS ONCE FROZEN IS DROPPED, not
+// passed: a read blocked when the freeze came returns the next packet, which may be the very
+// one the freeze is meant to withhold, a close's acknowledgement among them.
+func (p *proxy) pass(ctx context.Context, from net.Conn, stops func() bool, send func([]byte) error) {
 	buf := make([]byte, 32<<10)
 
 	frozen := func() bool {
@@ -1668,8 +1912,8 @@ func (p *proxy) pass(ctx context.Context, to, from net.Conn, stops, drops func()
 			break
 		}
 
-		if n > 0 && !drops() {
-			if _, werr := to.Write(buf[:n]); werr != nil {
+		if n > 0 {
+			if serr := send(slices.Clone(buf[:n])); serr != nil {
 				return
 			}
 		}
