@@ -14,12 +14,29 @@ import (
 	"github.com/junioryono/billet/deploy"
 )
 
-// needrestartTree plants files under a fresh root, each path relative to it.
+// needrestartTree plants files under a fresh root, each path relative to it,
+// beside the packaged billet-node unit, so the report is about a host needrestart
+// could restart billet on.
 func needrestartTree(t *testing.T, files map[string]string) string {
 	t.Helper()
 
-	root := t.TempDir()
+	return needrestartTreeOf(t, files, true)
+}
+
+func needrestartTreeOf(t *testing.T, files map[string]string, withUnit bool) string {
+	t.Helper()
+
+	planted := map[string]string{}
 	for name, body := range files {
+		planted[name] = body
+	}
+
+	if withUnit {
+		planted["usr/lib/systemd/system/billet-node.service"] = "[Unit]\n"
+	}
+
+	root := t.TempDir()
+	for name, body := range planted {
 		path := filepath.Join(root, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
@@ -178,5 +195,27 @@ func TestCheckReportsNeedrestartOnLinux(t *testing.T) {
 
 	if !found {
 		t.Error(`runCheck does not call reportNeedrestart(env.Stdout, "/") under runtime.GOOS == "linux"`)
+	}
+}
+
+// NO BILLET UNIT, NO WARNING: billet run by hand is nothing needrestart restarts,
+// so a host with needrestart and no billet unit says so instead; a unit in any
+// directory systemd loads from brings the warning back.
+func TestCheckDoesNotWarnWhereNoBilletUnitIsInstalled(t *testing.T) {
+	t.Parallel()
+
+	stock := map[string]string{"usr/sbin/needrestart": "#!/bin/sh\n"}
+
+	if got := reportedNeedrestart(needrestartTreeOf(t, stock, false)); strings.Contains(got, "WARNING") ||
+		!strings.Contains(got, "no billet service unit is installed") {
+		t.Errorf("a host with no billet unit reported %q", got)
+	}
+
+	for _, dir := range []string{"usr/lib/systemd/system", "lib/systemd/system", "etc/systemd/system",
+		"run/systemd/system"} {
+		files := map[string]string{"usr/sbin/needrestart": "#!/bin/sh\n", dir + "/billet-server.service": "[Unit]\n"}
+		if got := reportedNeedrestart(needrestartTreeOf(t, files, false)); !strings.Contains(got, "WARNING") {
+			t.Errorf("a host with billet-server.service in %s reported %q", dir, got)
+		}
 	}
 }

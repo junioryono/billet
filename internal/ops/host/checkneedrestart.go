@@ -14,6 +14,24 @@ import (
 	"github.com/junioryono/billet/internal/regularfile"
 )
 
+// billetUnitsMayBeInstalled is false only when neither billet-server.service nor
+// billet-node.service exists in any directory systemd loads system units from:
+// the package's (/usr/lib, and /lib where it is not a link to it), the role's and
+// an administrator's (/etc), and the runtime one (/run). Any answer but "no such
+// file" is a unit that may be there.
+func billetUnitsMayBeInstalled(root string) bool {
+	for _, dir := range []string{"usr/lib/systemd/system", "lib/systemd/system", "etc/systemd/system",
+		"run/systemd/system"} {
+		for _, unit := range []string{"billet-server.service", "billet-node.service"} {
+			if _, err := os.Lstat(filepath.Join(root, dir, unit)); !errors.Is(err, fs.ErrNotExist) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 // needrestartConfigLimit bounds one needrestart configuration file's read.
 const needrestartConfigLimit = 1 << 20
 
@@ -41,6 +59,17 @@ func reportNeedrestart(w io.Writer, root string) {
 	}
 
 	if !installed {
+		return
+	}
+
+	// NO UNIT, NOTHING TO RESTART: billet run by hand (the getting-started path)
+	// is no service needrestart can restart. Only a positive answer that no
+	// billet unit is installed skips the warning; a name that cannot be examined
+	// keeps it.
+	if !billetUnitsMayBeInstalled(root) {
+		_, _ = fmt.Fprintf(w, "restarts no billet service unit is installed, so needrestart has nothing of "+
+			"billet's to restart\n")
+
 		return
 	}
 

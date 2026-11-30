@@ -487,7 +487,15 @@ func TestARecordThatCannotBeWrittenIsLoggedAndTheNodeKeepsServing(t *testing.T) 
 
 				return "is not a directory"
 			},
-			"missing": func(*testing.T, string) string { return "examine the registration directory" },
+			// Missing UNDER THE UNIT, whose RuntimeDirectory should have made it: an
+			// error. Run by hand it is reported at INFO
+			// (TestAMissingRecordDirectoryIsAnErrorOnlyUnderTheUnit).
+			"missing": func(t *testing.T, _ string) string {
+				t.Helper()
+				t.Cleanup(nodeclient.SetInvocationIDForTest(func() string { return "0123456789abcdef" }))
+
+				return "does not exist"
+			},
 		} {
 			t.Run(name, func(t *testing.T) {
 				h := newRecordHarness(t)

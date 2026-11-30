@@ -172,6 +172,14 @@ func reportLedgerRoom(env cli.Env, cfg *config.Config) {
 // filesystem a first transaction would create it on.
 func reportUpgradeRoom(env cli.Env, cfg *config.Config) {
 	ledger, err := sqliteLedgerBytes(cfg)
+	// A LEDGER NOT YET CREATED (a server that has never started) is a definite
+	// answer, and the next upgrade snapshots nothing of it: the margin is what it
+	// needs. Any other failure to read it stays UNCHECKED. Only this report reads
+	// it so; the preflight that refuses keeps its own answer.
+	if errors.Is(err, os.ErrNotExist) {
+		ledger, err = 0, nil
+	}
+
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "upgrades UNCHECKED: could not tell how large the ledger is, so not what the "+
 			"next upgrade needs under %s: %v\n", upgradeRoot, err)
