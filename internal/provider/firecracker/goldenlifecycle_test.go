@@ -1,0 +1,691 @@
+package firecracker
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/provider"
+)
+
+// A GOLDEN BUILD IS TOLD ONLY TO HOLD, AND IS GIVEN THE DEVICE ITS HOLD IS ASKED OVER:
+// no registration, no command, no cache key, and a vsock beside its drives.
+func TestAGoldenBuildIsToldOnlyToHold(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	_, vmm := h.launchGolden(t)
+
+	md, err := metadata(aGoldenBuild())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	latest, ok := md["latest"].(map[string]any)
+	if !ok {
+		t.Fatalf("a golden build's metadata has no latest: %v", md)
+	}
+
+	data, ok := latest["meta-data"].(map[string]any)
+	if !ok {
+		t.Fatalf("a golden build's metadata has no meta-data: %v", latest)
+	}
+
+	billet, ok := data["billet"].(map[string]any)
+	if !ok {
+		t.Fatalf("a golden build's metadata has no billet: %v", data)
+	}
+
+	want := map[string]any{"contract": GuestContract, "runner-name": theInstance, "hold-for-capture": "1"}
+	if len(billet) != len(want) {
+		t.Errorf("a golden build's metadata is %v, want only %v", billet, want)
+	}
+
+	for k, v := range want {
+		if billet[k] != v {
+			t.Errorf("a golden build's metadata has %s = %v, want %v", k, billet[k], v)
+		}
+	}
+
+	if body, ok := vmm.bodyPut("/vsock"); !ok || body["uds_path"] != "/"+guestVsockSocket {
+		t.Errorf("a golden build's vsock was configured %v (%t), want its jail's own", body, ok)
+	}
+
+	shape, err := shapeOf(h.p.jailFor(theInstance))
+	if err != nil || !shape.GoldenBuild {
+		t.Errorf("a golden build's shape record is %+v (%v), want it to say golden build", shape, err)
+	}
+}
+
+// ONLY A GOLDEN BUILD IS CAPTURED: a job's microVM is refused before it is paused,
+// with nothing flushed or published, and so is a golden build whose guest never
+// reaches its hold.
+func TestACaptureTakesOnlyAGoldenBuildAtItsHold(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a job's microVM", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		_, vmm := h.launch(t)
+
+		_, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
+		if err == nil || !strings.Contains(err.Error(), "not launched as a golden build") {
+			t.Fatalf("Capture of a job = %v, want it refused", err)
+		}
+
+		assertCapturedNothing(t, h, vmm)
+
+		if events := h.hold.events(); len(events) != 0 {
+			t.Errorf("a refused capture asked the guest's hold: %v", events)
+		}
+	})
+
+	t.Run("a guest that never holds", func(t *testing.T) {
+		t.Parallel()
+
+		h := newHarness(t)
+		_, vmm := h.launchGolden(t)
+		h.hold.mu.Lock()
+		h.hold.silent = true
+		h.hold.mu.Unlock()
+		h.p.holdBound = 300 * time.Millisecond
+
+		_, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
+		if !errors.Is(err, errNeverHeld) || !errors.Is(err, provider.ErrNoGuestListener) {
+			t.Fatalf("Capture of a guest that never holds = %v, want errNeverHeld", err)
+		}
+
+		assertCapturedNothing(t, h, vmm)
+	})
+}
+
+// assertCapturedNothing holds a refused capture to a guest still running, with nothing
+// flushed, published or staged.
+func assertCapturedNothing(t *testing.T, h *harness, vmm *fakeVMM) {
+	t.Helper()
+
+	if state := vmm.currentState(); state != stateRunning {
+		t.Errorf("a refused capture left the guest %s, want it running", state)
+	}
+
+	h.mu.Lock()
+	flushed := len(h.flushed)
+	h.mu.Unlock()
+
+	if published, _, _ := h.disk.goldenCalls(); len(published) != 0 || flushed != 0 {
+		t.Errorf("a refused capture published %v and flushed %d devices", published, flushed)
+	}
+
+	if _, err := os.Lstat(filepath.Join(h.p.snapshotsDir(), "gold-1")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused capture published gold-1: %v", err)
+	}
+}
+
+// A CAPTURE ASKS THE HOLD BEFORE THE PAUSE, AND LABELS THE GOLDEN WITH WHO PUBLISHED
+// IT: the deployment, the node, the snapshot, the scope and the builder.
+func TestACaptureAsksTheHoldAndLabelsItsGolden(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, WithNodeName("ubuntu-01"))
+	_, vmm := h.launchGolden(t)
+
+	var stateAtHeld string
+
+	h.hold.mu.Lock()
+	h.hold.beforeHeld = func(string) { stateAtHeld = vmm.currentState() }
+	h.hold.mu.Unlock()
+
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance}) {
+		t.Errorf("the capture asked the hold %v, want it asked once and not released", events)
+	}
+
+	// THE HOLD CAME FIRST: the guest was running when it answered, and is paused now.
+	if stateAtHeld != stateRunning || vmm.currentState() != statePaused {
+		t.Errorf("the guest was %s when its hold answered and is %s now, want running and then paused",
+			stateAtHeld, vmm.currentState())
+	}
+
+	h.disk.mu.Lock()
+	meta := h.disk.publishedMeta
+	h.disk.mu.Unlock()
+
+	want := map[string]string{
+		"deployment": testDeployment, "node": "ubuntu-01", "snapshot": "gold-1", "scope": theScope,
+		"builder": theLease,
+	}
+	if len(meta) != 1 || len(meta[0]) != len(want) {
+		t.Fatalf("the capture labelled its golden %v, want %v", meta, want)
+	}
+
+	for k, v := range want {
+		if meta[0][k] != v {
+			t.Errorf("the golden's %s is %q, want %q", k, meta[0][k], v)
+		}
+	}
+}
+
+// A FORK IS RELEASED FROM ITS HOLD ONLY ONCE IT RUNS WITH ITS OWN METADATA, over the
+// vsock its jail names: a fork released earlier would read an empty document.
+func TestAForkIsReleasedOnlyOnceItRunsWithItsOwnMetadata(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { vmm = h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	var atRelease []string
+
+	var stateAtRelease string
+
+	h.hold.mu.Lock()
+	h.hold.beforeRelease = func(string) {
+		atRelease = vmm.calls()
+		stateAtRelease = vmm.currentState()
+	}
+	h.hold.mu.Unlock()
+
+	if _, err := h.p.Restore(t.Context(), aRestoreSpec(), "gold-1", h.theEvidence(t)); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance, "released " + theInstance}) {
+		t.Fatalf("the restore asked the hold %v, want the fork released once", events)
+	}
+
+	if stateAtRelease != stateRunning || !slices.ContainsFunc(atRelease, func(c string) bool {
+		return strings.HasPrefix(c, "PUT /mmds")
+	}) {
+		t.Errorf("the fork was released %s, after %v: want it running with its metadata placed",
+			stateAtRelease, atRelease)
+	}
+
+	body, ok := vmm.bodyPut("/snapshot/load")
+	if !ok {
+		t.Fatal("the snapshot was never loaded")
+	}
+
+	if override, ok := body["vsock_override"].(map[string]any); !ok || override["uds_path"] != "/"+guestVsockSocket {
+		t.Errorf("the load named the vsock %v, want the jail's own", body["vsock_override"])
+	}
+
+	shape, err := shapeOf(h.p.jailFor(theInstance))
+	if err != nil || shape.RestoredFrom == nil || *shape.RestoredFrom != (restoredFrom{Snapshot: "gold-1",
+		Builder: theBuilder}) {
+		t.Errorf("the fork's shape record is %+v (%v), want it to name the golden it came from", shape, err)
+	}
+}
+
+// A FORK THAT IS NEVER RELEASED IS UNWOUND: it would run nothing, holding a jail, a
+// clone and a tap.
+func TestAForkThatIsNeverReleasedIsUnwound(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+	h.hold.mu.Lock()
+	h.hold.silent = true
+	h.hold.mu.Unlock()
+	h.p.releaseBound = 300 * time.Millisecond
+
+	_, _, err := h.restoreWith(t, "gold-1")
+	if err == nil || !strings.Contains(err.Error(), "not released from its hold") {
+		t.Fatalf("Restore of a fork that is never released = %v, want it refused", err)
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an unreleased fork's jail is still there: %v", err)
+	}
+}
+
+// A RESTORE TAKES TRUSTED WORK ONLY, and never a golden build, before anything is
+// claimed: every fork shares its golden's identity until #938 makes it unique.
+func TestARestoreTakesOnlyTrustedJobs(t *testing.T) {
+	t.Parallel()
+
+	for name, edit := range map[string]func(*provider.Spec){
+		"untrusted work":    func(s *provider.Spec) { s.Trust = provider.TrustUntrusted },
+		"unclassified work": func(s *provider.Spec) { s.Trust = provider.TrustUnknown },
+		"a golden build": func(s *provider.Spec) {
+			s.Workload, s.JITConfig, s.Command = provider.WorkloadGoldenBuild, "", nil
+		},
+	} {
+		h := newHarness(t)
+		publish(t, h, "gold-1", 0o444)
+
+		spec := aRestoreSpec()
+		edit(&spec)
+
+		if _, err := h.p.Restore(t.Context(), spec, "gold-1", h.theEvidence(t)); err == nil {
+			t.Errorf("Restore of %s succeeded", name)
+		}
+
+		if _, err := os.Lstat(h.p.jailFor(spec.Name).dir()); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a refused restore of %s claimed a jail: %v", name, err)
+		}
+	}
+}
+
+// A REMOVAL MAKES THE GOLDEN UNRESTORABLE, THEN UNLINKS IT, AND A FORK RUNNING FROM IT
+// KEEPS ITS MEMORY: the jail's link is the inode.
+func TestARemovedGoldenIsUnrestorableAndItsForksKeepTheirMemory(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	dir := publish(t, h, "gold-1", 0o444)
+	want := h.theEvidence(t)
+
+	if _, _, err := h.restoreWith(t, "gold-1"); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if err := h.p.RemoveGolden(t.Context(), "gold-1", want); err != nil {
+		t.Fatalf("RemoveGolden: %v", err)
+	}
+
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the removed golden is still published: %v", err)
+	}
+
+	entries, err := os.ReadDir(h.p.snapshotsDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), removingPrefix) {
+			t.Errorf("the removal left %s behind", entry.Name())
+		}
+	}
+
+	// THE FORK'S LINK IS THE INODE, which outlives the published name.
+	if raw, err := os.ReadFile(filepath.Join(h.p.jailFor(theInstance).root(), snapshotMemoryFile)); err != nil ||
+		string(raw) != "captured "+snapshotMemoryFile {
+		t.Errorf("the fork's memory reads %q (%v) after its golden was removed", raw, err)
+	}
+
+	other := aRestoreSpec()
+	other.Name = provider.InstanceName("0000000000000000000000000000beef")
+
+	if _, err := h.p.Restore(t.Context(), other, "gold-1", want); !errors.Is(err, provider.ErrGoldenAbsent) {
+		t.Errorf("a restore of the removed golden = %v, want ErrGoldenAbsent", err)
+	}
+
+	// AND A GOLDEN ALREADY GONE IS ALREADY REMOVED.
+	if err := h.p.RemoveGolden(t.Context(), "gold-1", want); err != nil {
+		t.Errorf("RemoveGolden of a golden already gone = %v", err)
+	}
+}
+
+// A REMOVAL TAKES ONLY THE GOLDEN ITS EVIDENCE NAMES: another under that name is left.
+func TestARemovalTakesOnlyTheGoldenItsEvidenceNames(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	dir := publish(t, h, "gold-1", 0o444)
+	want := h.theEvidence(t)
+	want.Builder = "0000000000000000000000000000dead"
+
+	if err := h.p.RemoveGolden(t.Context(), "gold-1", want); !errors.Is(err, provider.ErrGoldenNotExpected) {
+		t.Fatalf("RemoveGolden with another golden's evidence = %v, want ErrGoldenNotExpected", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(dir, snapshotMemoryFile)); err != nil {
+		t.Errorf("a refused removal took the golden: %v", err)
+	}
+}
+
+// A REMOVAL A CRASH CUT SHORT IS SWEPT: the withdrawn directory goes with the staging
+// at the next publication, under the same lock.
+func TestARemovalACrashCutShortIsSwept(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	leftover := filepath.Join(h.p.snapshotsDir(), removingPrefix+"0123456789abcdef")
+	if err := os.Rename(filepath.Join(h.p.snapshotsDir(), "gold-1"), leftover); err != nil {
+		t.Fatal(err)
+	}
+
+	h.launchGolden(t)
+
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-2", theScope); err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	if _, err := os.Lstat(leftover); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the withdrawn %s was not swept: %v", leftover, err)
+	}
+}
+
+// WHAT A GOLDEN STILL HOLDS IS REPORTED: the forks a restore of it started here, and
+// the clones of its disk in the store; never a fork of another golden.
+func TestWhatAGoldenStillHoldsIsReported(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	h.disk.mu.Lock()
+	h.disk.goldenList = []provider.GoldenDisk{
+		{Builder: theBuilder, Children: []string{"billet-cache/" + theInstance}},
+		{Builder: "0000000000000000000000000000dead", Children: []string{"billet-cache/billet-other"}},
+	}
+	h.disk.mu.Unlock()
+
+	if _, _, err := h.restoreWith(t, "gold-1"); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	holds, err := h.p.GoldenHolds(t.Context(), theBuilder)
+	if err != nil {
+		t.Fatalf("GoldenHolds: %v", err)
+	}
+
+	if !slices.Equal(holds.Instances, []string{theInstance}) ||
+		!slices.Equal(holds.Clones, []string{"billet-cache/" + theInstance}) {
+		t.Errorf("GoldenHolds = %+v, want the fork and its clone", holds)
+	}
+
+	none, err := h.p.GoldenHolds(t.Context(), "0000000000000000000000000000beef")
+	if err != nil || len(none.Instances) != 0 || len(none.Clones) != 0 {
+		t.Errorf("GoldenHolds of a golden nothing restored = %+v, %v", none, err)
+	}
+
+	if _, err := h.p.GoldenHolds(t.Context(), "gold-1"); err == nil {
+		t.Error("GoldenHolds accepted a name that is no builder's")
+	}
+}
+
+// A NODE'S FINGERPRINT FOR AN IMAGE IS THE ONE A CAPTURE OF THAT IMAGE RECORDS here.
+func TestANodesFingerprintIsTheOneItsCapturesRecord(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launchGolden(t)
+
+	evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	fingerprint, err := h.p.Fingerprint(t.Context(), aSpec().Image)
+	if err != nil || fingerprint != evidence.Fingerprint {
+		t.Errorf("Fingerprint = %q (%v), and the capture recorded %q", fingerprint, err, evidence.Fingerprint)
+	}
+
+	h.p.hostKernel = func() (string, error) { return "6.8.0 #2 SMP", nil }
+
+	if other, err := h.p.Fingerprint(t.Context(), aSpec().Image); err != nil || other == evidence.Fingerprint {
+		t.Errorf("a host whose kernel changed has fingerprint %q (%v), the capture's", other, err)
+	}
+}
+
+// A SHARE CARRIES THE GOLDEN EXACTLY AS PUBLISHED, and only the golden its evidence
+// names; a disk that keeps no golden's files refuses it.
+func TestAShareCarriesTheGoldenAsPublished(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	dir := publish(t, h, "gold-1", 0o444)
+	want := h.theEvidence(t)
+
+	if err := h.p.ShareGolden(t.Context(), "gold-1", want); err != nil {
+		t.Fatalf("ShareGolden: %v", err)
+	}
+
+	record, err := os.ReadFile(filepath.Join(dir, compatibilityFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h.disk.mu.Lock()
+	share := h.disk.shares[theBuilder]
+	h.disk.mu.Unlock()
+
+	if !bytes.Equal(share.record, record) || share.deployment != testDeployment ||
+		string(share.state) != "captured "+snapshotStateFile || string(share.memory) != "captured "+snapshotMemoryFile {
+		t.Errorf("the share carried %+v", share)
+	}
+
+	other := want
+	other.Scope = "repository:acme/other"
+
+	if err := h.p.ShareGolden(t.Context(), "gold-1", other); !errors.Is(err, provider.ErrGoldenNotExpected) {
+		t.Errorf("ShareGolden with another golden's evidence = %v, want ErrGoldenNotExpected", err)
+	}
+
+	h.p.disk = plainDisk{h.disk}
+
+	if err := h.p.ShareGolden(t.Context(), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "keeps no golden's files") {
+		t.Errorf("ShareGolden on a disk that keeps no golden's files = %v", err)
+	}
+}
+
+// sharedFrom shares a golden published on one node's harness into the store of
+// another's, as two nodes of one store would see it, and answers its evidence.
+func sharedFrom(t *testing.T, from, to *harness) provider.SnapshotEvidence {
+	t.Helper()
+
+	publish(t, from, "gold-1", 0o444)
+	want := from.theEvidence(t)
+
+	if err := from.p.ShareGolden(t.Context(), "gold-1", want); err != nil {
+		t.Fatalf("ShareGolden: %v", err)
+	}
+
+	from.disk.mu.Lock()
+	share := from.disk.shares[theBuilder]
+	from.disk.mu.Unlock()
+
+	to.disk.mu.Lock()
+	to.disk.shares = map[string]fakeShare{theBuilder: share}
+	to.disk.mu.Unlock()
+
+	return want
+}
+
+// A GOLDEN SHARED BY ANOTHER NODE IS FETCHED, DIGESTED ON ARRIVAL AND PUBLISHED AS A
+// CAPTURE IS, and then restores as one captured here would.
+func TestAGoldenSharedByAnotherNodeIsFetchedAndRestores(t *testing.T) {
+	t.Parallel()
+
+	from, to := newHarness(t), newHarness(t)
+	want := sharedFrom(t, from, to)
+
+	if err := to.p.FetchGolden(t.Context(), "gold-9", want); err != nil {
+		t.Fatalf("FetchGolden: %v", err)
+	}
+
+	for _, file := range []string{snapshotStateFile, snapshotMemoryFile, compatibilityFile} {
+		if err := checkPublished(filepath.Join(to.p.snapshotsDir(), "gold-9", file)); err != nil {
+			t.Errorf("the fetched %s: %v", file, err)
+		}
+	}
+
+	assertNoStaging(t, to)
+
+	if _, _, err := to.restoreExpecting(t, "gold-9", want); err != nil {
+		t.Errorf("a fetched golden would not restore: %v", err)
+	}
+
+	// AND AGAIN IS DONE: nothing is fetched twice.
+	before := len(to.disk.calledStore())
+
+	if err := to.p.FetchGolden(t.Context(), "gold-9", want); err != nil {
+		t.Errorf("FetchGolden of a golden already here = %v", err)
+	}
+
+	if after := to.disk.calledStore(); len(after) != before {
+		t.Errorf("a fetch of a golden already here asked the store %v", after[before:])
+	}
+}
+
+// A FETCH IS BOUNDED BEFORE IT COPIES AND JUDGED AFTER: a share that is not the
+// evidence's record, or of a host this one is not, is refused with nothing copied;
+// bytes that are not the evidence's are refused with nothing published.
+func TestAFetchRefusesAnythingButTheGoldenItsEvidenceNames(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// stage changes the share or the fetching host, and answers the evidence the
+		// fetch is given.
+		stage func(t *testing.T, to *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence
+		want  error
+		// copied says whether the refusal comes after the files were copied.
+		copied bool
+	}{
+		{"another record", func(_ *testing.T, _ *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
+			want.Record = digestOf("another record")
+
+			return want
+		}, provider.ErrGoldenNotExpected, false},
+		{"another deployment's", func(_ *testing.T, _ *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
+			want.Deployment = otherTestDeployment
+
+			return want
+		}, provider.ErrGoldenNotExpected, false},
+		{"a host this one is not", func(_ *testing.T, to *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
+			to.p.hostKernel = func() (string, error) { return "6.8.0 #2 SMP", nil }
+
+			return want
+		}, provider.ErrGoldenIncompatible, false},
+		{"memory larger than its guest", func(_ *testing.T, to *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
+			to.disk.mu.Lock()
+			share := to.disk.shares[theBuilder]
+			share.memory = make([]byte, int(aRestoreSpec().Memory)+1)
+			to.disk.shares[theBuilder] = share
+			to.disk.mu.Unlock()
+
+			return want
+		}, provider.ErrGoldenNotExpected, false},
+		{"memory of another size", func(_ *testing.T, to *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
+			to.disk.mu.Lock()
+			share := to.disk.shares[theBuilder]
+			share.memory = append(share.memory, "more"...)
+			to.disk.shares[theBuilder] = share
+			to.disk.mu.Unlock()
+
+			return want
+		}, provider.ErrGoldenNotExpected, true},
+		{"other memory of the same size", func(_ *testing.T, to *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
+			to.disk.mu.Lock()
+			share := to.disk.shares[theBuilder]
+			share.memory = []byte(strings.Repeat("x", len(share.memory)))
+			to.disk.shares[theBuilder] = share
+			to.disk.mu.Unlock()
+
+			return want
+		}, provider.ErrGoldenNotExpected, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			from, to := newHarness(t), newHarness(t)
+			want := tc.stage(t, to, sharedFrom(t, from, to))
+
+			err := to.p.FetchGolden(t.Context(), "gold-9", want)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("FetchGolden = %v, want %v", err, tc.want)
+			}
+
+			if copied := slices.Contains(to.disk.calledStore(), "fetch "+theBuilder); copied != tc.copied {
+				t.Errorf("the refused fetch copied the files: %t, want %t", copied, tc.copied)
+			}
+
+			if _, err := os.Lstat(filepath.Join(to.p.snapshotsDir(), "gold-9")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a refused fetch published gold-9: %v", err)
+			}
+
+			assertNoStaging(t, to)
+		})
+	}
+}
+
+// A FETCH NEVER REPLACES ANOTHER GOLDEN PUBLISHED UNDER ITS NAME.
+func TestAFetchNeverReplacesAnotherGolden(t *testing.T) {
+	t.Parallel()
+
+	from, to := newHarness(t), newHarness(t)
+	want := sharedFrom(t, from, to)
+
+	dir := publish(t, to, "gold-9", 0o444)
+	writeCompatibility(t, to, dir, func(c *compatibility) { c.Scope = "repository:acme/other" })
+
+	if err := to.p.FetchGolden(t.Context(), "gold-9", want); err == nil ||
+		!strings.Contains(err.Error(), "another golden is published") {
+		t.Errorf("FetchGolden over another golden = %v, want it refused", err)
+	}
+}
+
+// THE STORE'S GOLDENS ARE LISTED AND RECLAIMED AS THIS DEPLOYMENT'S, and a name that is
+// no builder's is refused before the store is asked.
+func TestTheStoresGoldensAreReclaimedAsThisDeployments(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if err := h.p.ReclaimGolden(t.Context(), theBuilder); err != nil {
+		t.Fatalf("ReclaimGolden: %v", err)
+	}
+
+	if err := h.p.ReclaimGolden(t.Context(), "gold-1"); err == nil {
+		t.Error("ReclaimGolden accepted a name that is no builder's")
+	}
+
+	if id, err := h.p.StoreID(t.Context()); err != nil || id != "ceph:fake/billet-cache" {
+		t.Errorf("StoreID = %q, %v", id, err)
+	}
+
+	if _, err := h.p.GoldenDisks(t.Context()); err != nil {
+		t.Errorf("GoldenDisks: %v", err)
+	}
+
+	want := []string{"reclaim " + testDeployment + " " + theBuilder, "id ", "list "}
+	if got := h.disk.calledStore(); !slices.Equal(got, want) {
+		t.Errorf("the store was asked %v, want %v", got, want)
+	}
+
+	h.p.disk = plainDisk{h.disk}
+
+	for name, call := range map[string]func() error{
+		"ReclaimGolden": func() error { return h.p.ReclaimGolden(t.Context(), theBuilder) },
+		"StoreID":       func() error { _, err := h.p.StoreID(t.Context()); return err },
+		"GoldenDisks":   func() error { _, err := h.p.GoldenDisks(t.Context()); return err },
+		"FetchGolden": func() error {
+			return h.p.FetchGolden(t.Context(), "gold-1", h.theEvidence(t))
+		},
+	} {
+		if err := call(); err == nil || !strings.Contains(err.Error(), "keeps no golden's files") {
+			t.Errorf("%s on a disk that keeps no golden's files = %v", name, err)
+		}
+	}
+}
+
+// A SNAPSHOT NAME THE GOLDEN'S DISK COULD NOT CARRY IS REFUSED.
+func TestASnapshotNameBeginningWithADashIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"-gold", "", ".gold", "a/b"} {
+		if err := checkSnapshotName(name); err == nil {
+			t.Errorf("checkSnapshotName accepted %q", name)
+		}
+	}
+}

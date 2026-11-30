@@ -38,7 +38,7 @@ func TestACaptureVisibleButNotDurableKeepsItsDisk(t *testing.T) {
 
 					return syncDirectory(dir)
 				}))
-			h.launch(t)
+			h.launchGolden(t)
 
 			evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 			if !errors.Is(err, errPublishedNotDurable) || !errors.Is(err, failing) {
@@ -112,7 +112,7 @@ func TestACaptureThatCannotPublishItsDiskLeavesTheGuestRunning(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
-			_, vmm := h.launch(t)
+			_, vmm := h.launchGolden(t)
 			tc.stage(t, h)
 
 			_, err := h.p.Capture(t.Context(), theInstance, tc.snapshot, theScope)
@@ -141,7 +141,7 @@ func TestACaptureWhoseFlushFailsPublishesNoDisk(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.launch(t)
+	h.launchGolden(t)
 	h.flushErr = errors.New("input/output error")
 
 	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil ||
@@ -176,7 +176,7 @@ func TestACaptureWhoseMemoryIsNotPublishedWithdrawsItsDisk(t *testing.T) {
 			h := newHarness(t)
 			// THE NAME IS TAKEN, so the memory's publication fails after the disk's.
 			publish(t, h, "gold-1", 0o444)
-			h.launch(t)
+			h.launchGolden(t)
 			h.disk.withdrawErr = tc.withdrawErr
 
 			evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)

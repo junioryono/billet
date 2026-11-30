@@ -197,7 +197,10 @@ type GoldenDisk struct {
 	// read them.
 	Generations []string
 	Children    []string
-	// Shared reports whether the golden's files are shared beside it.
+	// Disk reports whether the golden's system disk is there, and Shared whether its
+	// files are shared beside it: a golden with neither is gone, and one with files and
+	// no disk is a reclaim that stopped partway.
+	Disk   bool
 	Shared bool
 }
 

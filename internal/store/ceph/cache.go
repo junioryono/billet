@@ -1435,11 +1435,14 @@ func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
 // half-removed, and reports how many it deleted.
 //
 // OFF THE COMMAND PATH and under its own bound, because deleting a large image's
-// objects takes minutes. ONLY WHAT BILLET NAMED: a root disk (billet-*) or a
-// writable cache volume (cacheImageName); a generation never reaches the trash
+// objects takes minutes. ONLY WHAT BILLET NAMED: a root disk (billet-*), a
+// writable cache volume (cacheImageName) or a golden's disk a reclaim moved there
+// (goldenTrashName, ReclaimGolden); a generation never reaches the trash
 // (removeCacheImage) and a name that is not billet's is never touched. An image
 // a copy-on-write child still reads (ENOTEMPTY), which is every retired writer
-// whose generation is live, is left for a later purge, one already gone counts
+// whose generation is live and every reclaimed golden a fork still runs from
+// (measured, 2026-11-30: exit 39 until the fork is gone), is left for a later
+// purge, one already gone counts
 // as done, and one that fails for any other reason does not stop the rest: each
 // failure is reported together at the end.
 func (c *Client) PurgeTrash(ctx context.Context) (int, error) {
@@ -1491,7 +1494,7 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 
 	for _, image := range images {
 		if kind, _, ok := cacheImageName(image.Name); !strings.HasPrefix(image.Name, "billet-") &&
-			(!ok || kind != "v") {
+			!goldenTrashName(image.Name) && (!ok || kind != "v") {
 			continue
 		}
 

@@ -1,10 +1,12 @@
 package firecracker
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -21,6 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -332,18 +335,156 @@ type fakeDisk struct {
 	onCloneGolden func()
 	// goldens are the golden disk names published and not withdrawn.
 	goldens map[string]bool
+	// publishedMeta is what each publication labelled its golden with.
+	publishedMeta []map[string]string
+
+	// shares are the goldens' files the store holds, by builder; storeCalls records
+	// every store call as "verb builder"; storeErr fails every one.
+	shares     map[string]fakeShare
+	storeCalls []string
+	storeErr   error
+	// goldenList is what GoldenDisks answers.
+	goldenList []provider.GoldenDisk
+}
+
+// fakeShare is one golden's files in the fake store.
+type fakeShare struct {
+	record, state, memory []byte
+	deployment            string
+}
+
+func (d *fakeDisk) storeCall(verb, builder string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.storeCalls = append(d.storeCalls, verb+" "+builder)
+
+	return d.storeErr
+}
+
+// calledStore is the store calls made, in order.
+func (d *fakeDisk) calledStore() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return append([]string(nil), d.storeCalls...)
+}
+
+func (d *fakeDisk) StoreID(context.Context) (string, error) {
+	if err := d.storeCall("id", ""); err != nil {
+		return "", err
+	}
+
+	return "ceph:fake/billet-cache", nil
+}
+
+func (d *fakeDisk) ShareGoldenFiles(
+	_ context.Context, builder, deployment, statePath, memoryPath string, record []byte,
+) error {
+	if err := d.storeCall("share", builder); err != nil {
+		return err
+	}
+
+	state, err := os.ReadFile(statePath)
+	if err != nil {
+		return err
+	}
+
+	memory, err := os.ReadFile(memoryPath)
+	if err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if d.shares == nil {
+		d.shares = map[string]fakeShare{}
+	}
+
+	d.shares[builder] = fakeShare{record: record, state: state, memory: memory, deployment: deployment}
+
+	return nil
+}
+
+func (d *fakeDisk) SharedGolden(_ context.Context, builder string) ([]byte, string, int64, int64, error) {
+	if err := d.storeCall("shared", builder); err != nil {
+		return nil, "", 0, 0, err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	share, ok := d.shares[builder]
+	if !ok {
+		return nil, "", 0, 0, fmt.Errorf("no share of %s", builder)
+	}
+
+	return share.record, share.deployment, int64(len(share.state)), int64(len(share.memory)), nil
+}
+
+func (d *fakeDisk) FetchGoldenFiles(_ context.Context, builder, stateDst, memoryDst string) error {
+	if err := d.storeCall("fetch", builder); err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	share, ok := d.shares[builder]
+	d.mu.Unlock()
+
+	if !ok {
+		return fmt.Errorf("no share of %s", builder)
+	}
+
+	// AS rbd export DOES: a destination that exists is refused.
+	for _, f := range []struct {
+		path    string
+		content []byte
+	}{{stateDst, share.state}, {memoryDst, share.memory}} {
+		out, err := os.OpenFile(f.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return err
+		}
+
+		if _, err := out.Write(f.content); err != nil {
+			return errors.Join(err, out.Close())
+		}
+
+		if err := out.Close(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (d *fakeDisk) GoldenDisks(context.Context) ([]provider.GoldenDisk, error) {
+	if err := d.storeCall("list", ""); err != nil {
+		return nil, err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return append([]provider.GoldenDisk(nil), d.goldenList...), nil
+}
+
+func (d *fakeDisk) ReclaimGolden(_ context.Context, builder, deployment string) error {
+	return d.storeCall("reclaim "+deployment, builder)
 }
 
 // fakeGeneration is the generation every fake publication answers.
 const fakeGeneration = "g20261021000000"
 
-func (d *fakeDisk) PublishRoot(_ context.Context, name, golden string) (string, error) {
+func (d *fakeDisk) PublishRoot(_ context.Context, name, golden string, meta map[string]string) (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if d.publishErr != nil {
 		return "", d.publishErr
 	}
+
+	d.publishedMeta = append(d.publishedMeta, meta)
 
 	// A NAME ALREADY TAKEN IS REFUSED, as Ceph refuses a rename onto an image that
 	// exists, so a test cannot pass by publishing two goldens under one disk.
@@ -544,6 +685,92 @@ type harness struct {
 	// flushed is every root device a capture flushed, and flushErr fails the flush.
 	flushed  []string
 	flushErr error
+	// hold is the guests' hold, which every microVM here answers.
+	hold *fakeHold
+}
+
+// fakeHold is every guest's hold (guesthold), answered over a pipe: "held" to every
+// connection, and released by "release", unless silent says no guest listens.
+type fakeHold struct {
+	mu sync.Mutex
+	// silent makes every dial find nothing listening, as a guest whose agent cannot
+	// hold, or that never reached its hold, does.
+	silent bool
+	// asked records each exchange as "held <instance>" or "released <instance>".
+	asked []string
+	// beforeRelease runs when a guest is asked to release, before it answers, and
+	// beforeHeld before a guest answers "held", so a test can see what the microVM was
+	// at that moment.
+	beforeRelease func(instance string)
+	beforeHeld    func(instance string)
+}
+
+func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser, error) {
+	f.mu.Lock()
+	silent := f.silent
+	f.mu.Unlock()
+
+	if silent {
+		return nil, provider.ErrNoGuestListener
+	}
+
+	node, guest := net.Pipe()
+
+	go func() {
+		defer guest.Close()
+
+		f.mu.Lock()
+		held := f.beforeHeld
+		f.mu.Unlock()
+
+		if held != nil {
+			held(instance)
+		}
+
+		if _, err := io.WriteString(guest, guesthold.Held+"\n"); err != nil {
+			f.record("held " + instance)
+
+			return
+		}
+
+		f.record("held " + instance)
+
+		line, err := guesthold.ReadLine(bufio.NewReader(guest))
+		if err != nil || line != guesthold.Release {
+			return
+		}
+
+		f.mu.Lock()
+		hook := f.beforeRelease
+		f.mu.Unlock()
+
+		if hook != nil {
+			hook(instance)
+		}
+
+		f.record("released " + instance)
+
+		if _, err := io.WriteString(guest, guesthold.Released+"\n"); err != nil {
+			f.record("unanswered " + instance)
+		}
+	}()
+
+	return node, nil
+}
+
+func (f *fakeHold) record(event string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.asked = append(f.asked, event)
+}
+
+// events is what the guests were asked, in order.
+func (f *fakeHold) events() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return append([]string(nil), f.asked...)
 }
 
 // tapOwner is the kernel's answer for the fake host.
@@ -645,7 +872,7 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 		t.Fatalf("make the stub kernel readable: %v", err)
 	}
 
-	h := &harness{disk: &fakeDisk{device: "/dev/rbd0"}, devices: map[string]int{}}
+	h := &harness{disk: &fakeDisk{device: "/dev/rbd0"}, devices: map[string]int{}, hold: &fakeHold{}}
 
 	cfg := config.FirecrackerConfig{
 		BinaryPath:   link,
@@ -737,6 +964,8 @@ func tryHarness(t *testing.T, opts ...Option) (*harness, error) {
 	h.p.openDisk = func(string) (diskHandle, error) { return syncedDisk{}, nil }
 	// A CLONE TO GROW unless a test says it already fills its device.
 	h.p.rootFills = func(string) (bool, error) { return false, nil }
+	// AND EVERY GUEST ANSWERS AT ITS HOLD over a pipe, since a fake VMM has no vsock.
+	h.p.holdDialer = h.hold.dial
 	h.p.flushDisk = func(device string) error {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -950,13 +1179,27 @@ const theCredential = "JIT-REGISTRATION-e4f19a7c-do-not-leak"
 func (h *harness) launch(t *testing.T) (*provider.Instance, *fakeVMM) {
 	t.Helper()
 
+	return h.launchSpec(t, aSpec())
+}
+
+// launchGolden launches theInstance as a golden build, the one microVM Capture takes.
+func (h *harness) launchGolden(t *testing.T) (*provider.Instance, *fakeVMM) {
+	t.Helper()
+
+	return h.launchSpec(t, aGoldenBuild())
+}
+
+// launchSpec runs a successful launch of spec and returns the VMM that served it.
+func (h *harness) launchSpec(t *testing.T, spec provider.Spec) (*provider.Instance, *fakeVMM) {
+	t.Helper()
+
 	var vmm *fakeVMM
 
 	h.mu.Lock()
 	h.onJailer = func(id string) { vmm = h.serveVMM(t, id) }
 	h.mu.Unlock()
 
-	inst, err := h.p.Launch(t.Context(), aSpec())
+	inst, err := h.p.Launch(t.Context(), spec)
 	if err != nil {
 		t.Fatalf("Launch: %v", err)
 	}

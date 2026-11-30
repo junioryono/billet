@@ -803,6 +803,18 @@ linters:
             - github.com/junioryono/billet/internal/joblog$
             - github.com/junioryono/billet/internal/regularfile$
 
+        # THE HOLD A GOLDEN'S GUEST WAITS AT IS SPOKEN BY THE GUEST AND BY THE NODE'S
+        # PROVIDER, so it carries nothing of either: the standard library, and x/sys/unix
+        # for the guest's vsock listener (#508).
+        guesthold:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guesthold/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+
         # A CHUNK OF A JOB'S LOG IS READ BY THE AGENT, THE NODE, THE INDEX AND THE LOGS
         # COMMAND, and is the standard library's alone so none of them imports another
         # through it. Measured at zero violations when it went in.

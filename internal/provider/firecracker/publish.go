@@ -66,7 +66,7 @@ const copyChunk = 64 << 20
 //
 // AND WITH ITS OWN SYSTEM DISK. A restored kernel's page cache describes the disk it
 // was captured with, so while the guest is paused the root disk is flushed and
-// published as the golden's (goldenDisk.PublishRoot), and the record names it. A
+// published as the golden's (GoldenRootDisk.PublishRoot), and the record names it. A
 // publication of the memory that fails withdraws the disk, so the builder's
 // teardown discards it as it would any clone.
 //
@@ -143,6 +143,21 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 			"so its system disk cannot be published as a golden's", id)
 	}
 
+	// ONLY A GOLDEN BUILD, which was given nothing per-lease and holds before it reads
+	// anything (ADR-017): a guest that ran a job holds its registration, its cache
+	// bearer and whatever it did with them, and every fork would resume holding them.
+	if !shape.GoldenBuild {
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %s was not launched as a golden build, "+
+			"and only a golden build, which holds nothing per-lease, is captured", id)
+	}
+
+	// AT ITS HOLD BEFORE ANYTHING IS PAUSED OR TAKEN: a guest still booting has
+	// nothing to capture yet, and the store is not held while it boots, because a
+	// guest that never holds would keep every other capture and fetch waiting.
+	if err := p.awaitHold(ctx, id); err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
 	guest, err := p.jailKernelDigest(j)
 	if err != nil {
 		return provider.SnapshotEvidence{}, err
@@ -195,7 +210,9 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, err
 	}
 
-	disk, err := goldens.PublishRoot(ctx, id, goldenName)
+	disk, err := goldens.PublishRoot(ctx, id, goldenName, map[string]string{
+		"deployment": p.owner, "node": p.nodeName, "snapshot": snapshot, "scope": scope, "builder": lease,
+	})
 	if err != nil {
 		return provider.SnapshotEvidence{}, err
 	}
@@ -262,9 +279,10 @@ func (p *Provider) openStore(ctx context.Context) (heldStore, error) {
 	return heldStore{path: store, fd: fd, unlock: unlock}, nil
 }
 
-// checkSnapshotName refuses a snapshot name that is not one plain directory entry.
+// checkSnapshotName refuses a snapshot name that is not one plain directory entry, or
+// that begins with a dash, which the golden's disk records as a positional argument.
 func checkSnapshotName(name string) error {
-	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") {
+	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "-") {
 		return fmt.Errorf("firecracker: %w: %s is not a plain snapshot name", errSnapshotNotPublished,
 			bounded(name))
 	}
@@ -611,8 +629,9 @@ func lockStore(ctx context.Context, storeFD int, store string) (func(), error) {
 	}
 }
 
-// sweepStaging removes staging directories abandoned by a publish that was killed.
-// The caller holds the store's publish lock, so none of them is in use.
+// sweepStaging removes staging directories abandoned by a publish or a fetch that was
+// killed, and snapshots a removal withdrew and was killed before unlinking. The caller
+// holds the store's publish lock, so none of them is in use.
 func (p *Provider) sweepStaging(store string) {
 	entries, err := os.ReadDir(store)
 	if err != nil {
@@ -622,7 +641,7 @@ func (p *Provider) sweepStaging(store string) {
 	}
 
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), stagingPrefix) {
+		if !strings.HasPrefix(entry.Name(), stagingPrefix) && !strings.HasPrefix(entry.Name(), removingPrefix) {
 			continue
 		}
 

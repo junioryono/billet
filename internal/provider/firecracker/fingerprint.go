@@ -449,14 +449,24 @@ func (d *fileDigests) settled(st *unix.Stat_t) bool {
 // snapshot directory already held, judging it as the state and memory are judged,
 // and answers the digest of its bytes with it.
 func readCompatibility(dir *os.File, path string) (compatibility, string, error) {
+	record, raw, err := readCompatibilityBytes(dir, path)
+	if err != nil {
+		return compatibility{}, "", err
+	}
+
+	return record, recordDigest(raw), nil
+}
+
+// readCompatibilityBytes is readCompatibility, answering the record's bytes.
+func readCompatibilityBytes(dir *os.File, path string) (compatibility, []byte, error) {
 	fd, err := unix.Openat(int(dir.Fd()), compatibilityFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return compatibility{}, "", fmt.Errorf("firecracker: %w: %s has no compatibility record, so where "+
+			return compatibility{}, nil, fmt.Errorf("firecracker: %w: %s has no compatibility record, so where "+
 				"it can be restored is unknown", errSnapshotIncompatible, path)
 		}
 
-		return compatibility{}, "", fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
+		return compatibility{}, nil, fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
 	}
 
 	f := os.NewFile(uintptr(fd), path)
@@ -464,43 +474,55 @@ func readCompatibility(dir *os.File, path string) (compatibility, string, error)
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return compatibility{}, "", fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
+		return compatibility{}, nil, fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
 	}
 
 	if err := judgePublished(st, path); err != nil {
-		return compatibility{}, "", err
+		return compatibility{}, nil, err
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxCompatibilityRecord+1))
 	if err != nil {
-		return compatibility{}, "", fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
+		return compatibility{}, nil, fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
 	}
 
 	if len(raw) > maxCompatibilityRecord {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is larger than any compatibility record",
+		return compatibility{}, nil, fmt.Errorf("firecracker: %w: %s is larger than any compatibility record",
 			errSnapshotIncompatible, path)
 	}
 
+	record, err := parseCompatibility(raw, path)
+	if err != nil {
+		return compatibility{}, nil, err
+	}
+
+	return record, raw, nil
+}
+
+// parseCompatibility reads a record's bytes, refusing a field this billet does not
+// know and any format but its own: one published here and one fetched from another
+// node are read alike.
+func parseCompatibility(raw []byte, path string) (compatibility, error) {
 	var record compatibility
 
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 
 	if err := decoder.Decode(&record); err != nil {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is not a compatibility record: %w",
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s is not a compatibility record: %w",
 			errSnapshotIncompatible, path, err)
 	}
 
 	if record.Format > 0 && record.Format < compatibilityFormat {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is compatibility record format %d, written "+
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s is compatibility record format %d, written "+
 			"by an earlier billet, which recorded no evidence of what it published; capture the golden again",
 			errSnapshotIncompatible, path, record.Format)
 	}
 
 	if record.Format != compatibilityFormat {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is compatibility record format %d, and "+
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s is compatibility record format %d, and "+
 			"this billet reads only %d", errSnapshotIncompatible, path, record.Format, compatibilityFormat)
 	}
 
-	return record, recordDigest(raw), nil
+	return record, nil
 }

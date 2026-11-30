@@ -2,8 +2,10 @@ package ceph
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -11,16 +13,27 @@ import (
 // GoldenPrefix begins the name of every golden's system disk in the cache pool.
 //
 // A NAME OF ITS OWN, so nothing that sweeps the cache pool takes a golden for one
-// of its own: the trash purge deletes only `billet-*` root disks and `cache-*`
-// volumes, and the orphan report keeps a name billet does not give its volumes.
+// of its own: the trash purge deletes only `billet-*` root disks, `cache-*` volumes
+// and goldens a reclaim moved to the trash (goldenTrashName), and the orphan report
+// keeps a name billet does not give its volumes.
 const GoldenPrefix = "golden-"
 
 // ErrNoSuchGolden is a golden system disk, or its generation, that is not in the
 // cache pool.
 var ErrNoSuchGolden = errors.New("the golden's system disk or its generation is not in the cache pool")
 
-// PublishRoot makes the root disk clone name the system disk of golden, and answers
-// the generation a restore clones, written golden@generation.
+// goldenMetaPrefix begins the metadata a golden's disk carries about who published
+// it, and goldenMetaKeys are the keys after it a publication may write.
+const goldenMetaPrefix = "billet.golden."
+
+var goldenMetaKeys = []string{"deployment", "node", "snapshot", "scope", "builder"}
+
+// maxGoldenMeta bounds one metadata value.
+const maxGoldenMeta = 256
+
+// PublishRoot makes the root disk clone name the system disk of golden, writes meta
+// on it (who published it: deployment, node, snapshot, scope and builder), and
+// answers the generation a restore clones, written golden@generation.
 //
 // IN PLACE, NOT COPIED. The clone is snapshotted as a generation and renamed to the
 // golden's name, which keeps it a copy-on-write child of the generation it was
@@ -33,21 +46,35 @@ var ErrNoSuchGolden = errors.New("the golden's system disk or its generation is 
 // Ceph 20.2): a rename of a mapped, open clone succeeds, the kernel keeps the name
 // it mapped (`rbd device list` and sysfs still give the old one), so the builder's
 // teardown unmaps the device by its old name as before and then finds no clone to
-// discard, and a fork of the generation holds the builder's disk byte for byte.
+// discard, and a fork of the generation holds the builder's disk byte for byte. And
+// the metadata, measured on the same node (2026-11-30, Ceph 20.2.0): `image-meta set`
+// on the renamed golden, mapped, held open and written by the kernel client that
+// holds its exclusive lock, answered in 80 ms, the device stayed writable and no
+// client was blocklisted.
+//
+// THE METADATA IS WHAT A RECLAIM IS SCOPED BY (ReclaimGolden): several deployments
+// can share a cache pool, and a golden whose metadata does not name the deployment
+// asking is never reclaimed by it.
 //
 // THE CALLER FLUSHES FIRST. A guest's writes reach the device through the host's
 // page cache, and Firecracker's default cache type never asks the host to flush
 // them, so the caller fsyncs the mapped device before this snapshots it.
-func (c *Client) PublishRoot(ctx context.Context, name, golden string) (string, error) {
-	return c.publishRootAt(ctx, name, golden, time.Now())
+func (c *Client) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error) {
+	return c.publishRootAt(ctx, name, golden, meta, time.Now())
 }
 
-func (c *Client) publishRootAt(ctx context.Context, name, golden string, now time.Time) (string, error) {
+func (c *Client) publishRootAt(
+	ctx context.Context, name, golden string, meta map[string]string, now time.Time,
+) (string, error) {
 	if err := checkCloneName(name); err != nil {
 		return "", err
 	}
 
 	if err := checkGoldenName(golden); err != nil {
+		return "", err
+	}
+
+	if err := checkGoldenMeta(meta); err != nil {
 		return "", err
 	}
 
@@ -62,12 +89,15 @@ func (c *Client) publishRootAt(ctx context.Context, name, golden string, now tim
 	// have taken effect in the cluster. So each failure undoes what it may have done,
 	// on a context of its own, since the usual reason it failed is that the caller's
 	// ended: a snapshot that may exist is removed, and a rename that may have happened
-	// is renamed back from whichever name holds the clone (WithdrawRoot).
+	// is renamed back from whichever name holds the clone (WithdrawRoot). Each undo is
+	// tried undoAttempts times before it is reported.
 	if _, err := c.rbdCmd(ctx, false, noBlocklist("snap", "create",
 		clone+"@"+generation)...); err != nil {
 		err = fmt.Errorf("ceph: snapshot the root disk %s as %s as client.%s: %w",
 			clone, generation, c.cfg.User, err)
-		if rmErr := c.removeSnapshot(context.WithoutCancel(ctx), clone+"@"+generation); rmErr != nil {
+		if rmErr := c.undo(ctx, func(ctx context.Context) error {
+			return c.removeSnapshot(ctx, clone+"@"+generation)
+		}); rmErr != nil {
 			return "", fmt.Errorf("%w (and the snapshot it may have made could not be removed, so the "+
 				"builder's discard may leave the clone in the trash: %w)", err, rmErr)
 		}
@@ -75,9 +105,8 @@ func (c *Client) publishRootAt(ctx context.Context, name, golden string, now tim
 		return "", err
 	}
 
-	if _, err := c.rbdCmd(ctx, false, noBlocklist("rename", clone, disk)...); err != nil {
-		err = fmt.Errorf("ceph: rename %s to %s as client.%s: %w", clone, disk, c.cfg.User, err)
-		if undoErr := c.WithdrawRoot(context.WithoutCancel(ctx), golden+"@"+generation, name); undoErr != nil {
+	withdraw := func(err error) (string, error) {
+		if undoErr := c.WithdrawRoot(ctx, golden+"@"+generation, name); undoErr != nil {
 			return "", fmt.Errorf("%w (and it could not be undone, so %s may hold the builder's disk with "+
 				"nothing naming it: %w)", err, disk, undoErr)
 		}
@@ -85,12 +114,106 @@ func (c *Client) publishRootAt(ctx context.Context, name, golden string, now tim
 		return "", err
 	}
 
+	if _, err := c.rbdCmd(ctx, false, noBlocklist("rename", clone, disk)...); err != nil {
+		return withdraw(fmt.Errorf("ceph: rename %s to %s as client.%s: %w", clone, disk, c.cfg.User, err))
+	}
+
+	// IN A FIXED ORDER, so a failure partway is the same failure every time.
+	for _, key := range goldenMetaKeys {
+		value, ok := meta[key]
+		if !ok || value == "" {
+			continue
+		}
+
+		if _, err := c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", disk, goldenMetaPrefix+key,
+			value)...); err != nil {
+			return withdraw(fmt.Errorf("ceph: record who published %s as client.%s: %w", disk, c.cfg.User,
+				err))
+		}
+	}
+
 	return golden + "@" + generation, nil
+}
+
+// checkGoldenMeta refuses metadata a publication could not write as it is: a key it
+// does not know, a value that is too long or not printable ASCII, a value that begins
+// with a dash (rbd would read it as an option) or a space, or no deployment or builder,
+// which a reclaim is scoped by.
+func checkGoldenMeta(meta map[string]string) error {
+	for key, value := range meta {
+		if !slices.Contains(goldenMetaKeys, key) {
+			return fmt.Errorf("ceph: %s is not something a golden's disk records", bounded(key))
+		}
+
+		if len(value) > maxGoldenMeta {
+			return fmt.Errorf("ceph: a golden's %s is %d bytes, more than %d", key, len(value), maxGoldenMeta)
+		}
+
+		if value != "" && (value[0] == '-' || value[0] == ' ') {
+			return fmt.Errorf("ceph: a golden's %s begins with %q, which rbd cannot carry as it is", key,
+				value[0])
+		}
+
+		for i := range len(value) {
+			if b := value[i]; b < 0x20 || b > 0x7e {
+				return fmt.Errorf("ceph: a golden's %s holds byte %#x, and its metadata is printable ASCII",
+					key, b)
+			}
+		}
+	}
+
+	for _, required := range []string{"deployment", "builder"} {
+		if meta[required] == "" {
+			return fmt.Errorf("ceph: a golden's disk must record its %s, which a reclaim is scoped by", required)
+		}
+	}
+
+	return nil
+}
+
+// undoAttempts is how many times an undo of a half-done publication is tried, and
+// undoBackoff the wait before the second try, doubled before each later one. An undo
+// is the cleanup of a publication that already failed, usually because a command was
+// cut short, and a second command a moment later is the cheapest way to tell a
+// passing failure from one that leaves a disk behind.
+const (
+	undoAttempts = 3
+	undoBackoff  = time.Second
+)
+
+// undo runs fn until it succeeds or undoAttempts have failed, each on a context of
+// its own (the caller's has usually ended, which is why there is something to undo)
+// and each command still bounded by rbdCmd, and answers the last failure.
+func (c *Client) undo(ctx context.Context, fn func(context.Context) error) error {
+	ctx = context.WithoutCancel(ctx)
+
+	var err error
+
+	for attempt := range undoAttempts {
+		if attempt > 0 {
+			c.undoPause(ctx, c.undoBackoff<<(attempt-1))
+		}
+
+		if err = fn(ctx); err == nil {
+			return nil
+		}
+	}
+
+	return fmt.Errorf("after %d attempts: %w", undoAttempts, err)
+}
+
+// undoPause waits d between undo attempts; a test sets undoBackoff to zero.
+func (c *Client) undoPause(ctx context.Context, d time.Duration) {
+	if d > 0 {
+		sleepFor(ctx, d)
+	}
 }
 
 // WithdrawRoot undoes a PublishRoot whose golden was never published: it renames
 // the golden's disk back to the clone name it was published from and removes the
 // generation, so the builder's teardown discards the clone as it does any other.
+// Tried undoAttempts times, on a context of its own, since its callers are undoing a
+// publication whose context has usually ended.
 //
 // IDEMPOTENT ON THE RENAME, which a retry after a partial withdrawal meets: a golden
 // already gone with the clone back under its name is a rename already done.
@@ -104,6 +227,12 @@ func (c *Client) WithdrawRoot(ctx context.Context, ref, name string) error {
 		return err
 	}
 
+	return c.undo(ctx, func(ctx context.Context) error {
+		return c.withdrawOnce(ctx, golden, generation, name)
+	})
+}
+
+func (c *Client) withdrawOnce(ctx context.Context, golden, generation, name string) error {
 	disk := c.cfg.CachePool + "/" + golden
 	clone := c.cfg.CachePool + "/" + name
 
@@ -176,15 +305,378 @@ func (c *Client) removeSnapshot(ctx context.Context, spec string) error {
 	return nil
 }
 
-// checkGoldenName refuses a golden name that is not GoldenPrefix and one image name.
+// Golden is one golden the cache pool holds, keyed by the builder's lease id that
+// names its images.
+type Golden struct {
+	// Builder is the lease id: the golden's disk is GoldenPrefix+Builder.
+	Builder string
+	// Disk reports whether the system disk is there; a golden whose disk is gone
+	// and whose shared files are not is a reclaim that stopped partway.
+	Disk bool
+	// Meta is what the disk's metadata says published it, by key (goldenMetaKeys).
+	Meta map[string]string
+	// Generations are the disk's live generations, and Children the clones that read
+	// any of them, the snapshot trash's included (measured, 2026-11-30: `rbd children`
+	// of the image lists a clone of a generation already removed to the trash).
+	Generations []string
+	Children    []string
+	// Shared reports whether both of its shared files are in the pool.
+	Shared bool
+}
+
+// goldenSuffixes are the names beside a golden's disk: its shared files.
+const (
+	goldenStateSuffix  = "-state"
+	goldenMemorySuffix = "-memory"
+)
+
+// goldenBuilderOf reads golden-<lease id>[-state|-memory], answering the lease id
+// and the suffix, or false for any other name.
+func goldenBuilderOf(name string) (string, string, bool) {
+	rest, ok := strings.CutPrefix(name, GoldenPrefix)
+	if !ok {
+		return "", "", false
+	}
+
+	builder, suffix := rest, ""
+
+	for _, s := range []string{goldenStateSuffix, goldenMemorySuffix} {
+		if b, found := strings.CutSuffix(rest, s); found {
+			builder, suffix = b, s
+		}
+	}
+
+	if !isLeaseID(builder) {
+		return "", "", false
+	}
+
+	return builder, suffix, true
+}
+
+// isLeaseID reports whether s has the shape alloc mints: 32 lowercase hex characters.
+func isLeaseID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+
+	return true
+}
+
+// ListGoldens lists every golden the cache pool holds, in name order, with what each
+// says published it, its generations and the clones that read them.
+//
+// IT ERRORS RATHER THAN ANSWERING SHORT: a reclaim sweep reads it, and a golden left
+// out of an answer is one nobody is told about. A golden whose disk vanishes between
+// the listing and its reading is left out, because it is no longer there to report.
+func (c *Client) ListGoldens(ctx context.Context) ([]Golden, error) {
+	names, err := c.cacheImages(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	found := map[string]*Golden{}
+
+	var order []string
+
+	for _, name := range names {
+		builder, suffix, ok := goldenBuilderOf(name)
+		if !ok {
+			continue
+		}
+
+		g, seen := found[builder]
+		if !seen {
+			g = &Golden{Builder: builder}
+			found[builder] = g
+			order = append(order, builder)
+		}
+
+		switch suffix {
+		case "":
+			g.Disk = true
+		case goldenStateSuffix, goldenMemorySuffix:
+			// Shared only once both are seen; counted below.
+		}
+	}
+
+	goldens := make([]Golden, 0, len(order))
+
+	for _, builder := range order {
+		g := found[builder]
+		g.Shared = slices.Contains(names, GoldenPrefix+builder+goldenStateSuffix) &&
+			slices.Contains(names, GoldenPrefix+builder+goldenMemorySuffix)
+
+		if g.Disk {
+			gone, err := c.readGolden(ctx, g)
+			if err != nil {
+				return nil, err
+			}
+
+			if gone {
+				g.Disk = false
+			}
+		}
+
+		goldens = append(goldens, *g)
+	}
+
+	return goldens, nil
+}
+
+// readGolden fills in a golden's metadata, generations and children, answering
+// whether its disk turned out not to be there.
+func (c *Client) readGolden(ctx context.Context, g *Golden) (bool, error) {
+	disk := c.cfg.CachePool + "/" + GoldenPrefix + g.Builder
+
+	meta, err := c.goldenMeta(ctx, disk)
+	if err != nil {
+		if errors.Is(err, ErrNoSuchGolden) {
+			return true, nil
+		}
+
+		return false, err
+	}
+
+	g.Meta = meta
+
+	out, err := c.rbdCmd(ctx, true, "snap", "ls", disk)
+	if err != nil {
+		if isNoSuchFile(err) {
+			return true, nil
+		}
+
+		return false, fmt.Errorf("ceph: list the generations of %s: %w", disk, err)
+	}
+
+	var snaps []snapshot
+	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
+		return false, fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, disk)
+	}
+
+	for _, snap := range snaps {
+		g.Generations = append(g.Generations, snap.Name)
+	}
+
+	children, err := c.goldenChildren(ctx, disk)
+	if err != nil {
+		if errors.Is(err, ErrNoSuchGolden) {
+			return true, nil
+		}
+
+		return false, err
+	}
+
+	g.Children = children
+
+	return false, nil
+}
+
+// goldenMeta reads the metadata a golden's disk carries about who published it.
+func (c *Client) goldenMeta(ctx context.Context, disk string) (map[string]string, error) {
+	out, err := c.rbdCmd(ctx, true, "image-meta", "list", disk)
+	if err != nil {
+		if isNoSuchFile(err) {
+			return nil, fmt.Errorf("%w: %s", ErrNoSuchGolden, disk)
+		}
+
+		return nil, fmt.Errorf("ceph: read who published %s: %w", disk, err)
+	}
+
+	// NOTHING AT ALL IS AN IMAGE WITH NO METADATA (measured, 2026-11-30): rbd prints
+	// no json object for one.
+	all := map[string]string{}
+	if len(trimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &all); err != nil || all == nil {
+			return nil, fmt.Errorf("ceph: %s did not answer with the metadata of %s as a json object",
+				c.bin, disk)
+		}
+	}
+
+	meta := map[string]string{}
+
+	for _, key := range goldenMetaKeys {
+		if value, ok := all[goldenMetaPrefix+key]; ok {
+			meta[key] = value
+		}
+	}
+
+	return meta, nil
+}
+
+// goldenChildren lists the clones that read any generation of a golden's disk.
+func (c *Client) goldenChildren(ctx context.Context, disk string) ([]string, error) {
+	out, err := c.rbdCmd(ctx, true, "children", disk)
+	if err != nil {
+		if isNoSuchFile(err) {
+			return nil, fmt.Errorf("%w: %s", ErrNoSuchGolden, disk)
+		}
+
+		return nil, fmt.Errorf("ceph: list the clones of %s: %w", disk, err)
+	}
+
+	var children []struct {
+		Pool  string `json:"pool"`
+		Image string `json:"image"`
+	}
+
+	if len(trimSpace(out)) > 0 {
+		if err := json.Unmarshal(out, &children); err != nil {
+			return nil, fmt.Errorf("ceph: %s did not answer with a json list of the clones of %s", c.bin, disk)
+		}
+	}
+
+	names := make([]string, 0, len(children))
+	for _, child := range children {
+		names = append(names, child.Pool+"/"+child.Image)
+	}
+
+	slices.Sort(names)
+
+	return names, nil
+}
+
+// ReclaimGolden removes a golden from the cache pool: every generation of its disk,
+// then the disk itself to the trash, then its shared files.
+//
+// THE CALLER HOLDS THE PERMISSION: the ledger's proof that nothing names this golden
+// and nothing will restore it. A node judging from what it sees would be proving
+// abandonment from absence.
+//
+// ONLY A GOLDEN deployment PUBLISHED. Several deployments can share a cache pool and
+// a caller's ledger knows only its own goldens, so the disk's recorded deployment must
+// be deployment: a disk recording another, recording none, or whose metadata cannot be
+// read is refused, and left for an operator.
+//
+// A FORK STILL RUNNING KEEPS RUNNING. Measured on the reference node (2026-11-30, Ceph
+// 20.2.0): `snap rm` of a generation a clone reads moves it to the snapshot trash and
+// the clone goes on reading it; `rbd rm` of the disk is then refused (exit 39, "image
+// has snapshots with linked clones"), so the disk goes to the trash with `trash mv`,
+// which succeeds; `trash rm` of it is refused (exit 39) while the clone lives and
+// succeeds once it is gone, which the trash purge does (PurgeTrash). The trashed
+// snapshot leaves by itself once its last clone does.
+//
+// IDEMPOTENT: each step finds what an earlier, interrupted reclaim left. A disk
+// already gone leaves only the shared files to remove.
+func (c *Client) ReclaimGolden(ctx context.Context, builder, deployment string) error {
+	if !isLeaseID(builder) {
+		return fmt.Errorf("ceph: %s does not name a golden's builder", bounded(builder))
+	}
+
+	if strings.TrimSpace(deployment) == "" {
+		return errors.New("ceph: a reclaim must name the deployment whose golden it removes")
+	}
+
+	disk := c.cfg.CachePool + "/" + GoldenPrefix + builder
+
+	meta, err := c.goldenMeta(ctx, disk)
+
+	switch {
+	case errors.Is(err, ErrNoSuchGolden):
+		// THE DISK IS ALREADY GONE: a reclaim that stopped after the trash. Its shared
+		// files are removed only if they name the deployment themselves.
+		return c.removeSharedGolden(ctx, builder, deployment, false)
+	case err != nil:
+		return fmt.Errorf("ceph: reclaim %s: %w", disk, err)
+	case meta["deployment"] == "":
+		return fmt.Errorf("ceph: %s records no deployment, so it is left for an operator rather than "+
+			"reclaimed by %s", disk, bounded(deployment))
+	case meta["deployment"] != deployment:
+		return fmt.Errorf("ceph: %s was published by deployment %s, not %s, and is not reclaimed", disk,
+			bounded(meta["deployment"]), bounded(deployment))
+	}
+
+	out, err := c.rbdCmd(ctx, true, "snap", "ls", disk)
+	if err != nil && !isNoSuchFile(err) {
+		return fmt.Errorf("ceph: list the generations of %s: %w", disk, err)
+	}
+
+	if err == nil {
+		var snaps []snapshot
+		if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
+			return fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, disk)
+		}
+
+		for _, snap := range snaps {
+			if err := c.removeSnapshot(ctx, disk+"@"+snap.Name); err != nil {
+				return err
+			}
+		}
+	}
+
+	if _, err := c.rbdCmd(ctx, false, noBlocklist("trash", "mv", disk)...); err != nil && !isNoSuchFile(err) {
+		return fmt.Errorf("ceph: move %s to the trash as client.%s: %w", disk, c.cfg.User, err)
+	}
+
+	return c.removeSharedGolden(ctx, builder, deployment, true)
+}
+
+// goldenTrashName reports whether a trash entry is a golden's disk a reclaim moved
+// there: GoldenPrefix and a lease id, never a shared file, which is removed, not
+// trashed.
+func goldenTrashName(name string) bool {
+	_, suffix, ok := goldenBuilderOf(name)
+
+	return ok && suffix == ""
+}
+
+// StoreID names the store a golden's disk and files are kept in: this cluster's fsid
+// and the cache pool. Goldens are shared, fetched and reclaimed only between nodes
+// whose store is the same, because on AWS metal each host runs a Ceph of its own
+// (ADR-030) and a golden captured there can never be read elsewhere.
+func (c *Client) StoreID(ctx context.Context) (string, error) {
+	out, err := c.cephCmd(ctx, false, "fsid")
+	if err != nil {
+		return "", fmt.Errorf("ceph: read the cluster's fsid as client.%s: %w", c.cfg.User, err)
+	}
+
+	fsid := strings.TrimSpace(string(out))
+	if !isFSID(fsid) {
+		return "", fmt.Errorf("ceph: %s answered %s for the cluster's fsid, which is not one", c.ceph,
+			bounded(fsid))
+	}
+
+	return "ceph:" + fsid + "/" + c.cfg.CachePool, nil
+}
+
+// isFSID reports whether s has a cluster fsid's shape: a lowercase UUID.
+func isFSID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+
+	for i, r := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+				return false
+			}
+		}
+	}
+
+	return true
+}
+
+// checkGoldenName refuses a golden name that is not GoldenPrefix and a lease id: the
+// one name ListGoldens and ReclaimGolden know, so a golden published under any other
+// could never be listed or reclaimed.
 func checkGoldenName(golden string) error {
 	if err := checkCloneName(golden); err != nil {
 		return err
 	}
 
-	if !strings.HasPrefix(golden, GoldenPrefix) || golden == GoldenPrefix {
-		return fmt.Errorf("ceph: %s is not a golden's system disk: its name begins %s",
-			bounded(golden), GoldenPrefix)
+	if _, suffix, ok := goldenBuilderOf(golden); !ok || suffix != "" {
+		return fmt.Errorf("ceph: %s is not a golden's system disk: its name is %s and a builder's "+
+			"lease id", bounded(golden), GoldenPrefix)
 	}
 
 	return nil

@@ -19,6 +19,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -55,10 +56,32 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return flush(ctx, env, args[1:])
 		case "attach-serve":
 			return attachServe(ctx, env, args[1:])
+		case "hold":
+			return hold(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve> [flags] (run inside a job's VM)")
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|hold> [flags] (run inside a job's VM)")
+}
+
+// hold is `billet guest hold`, which a golden build's agent runs before it reads
+// anything per-lease (ADR-017): it waits on vsock for its capture, and a restored fork
+// of it for its node's release, and exits 0 only on that release. Any other ending is
+// an error, and the agent stops rather than run as the golden.
+func hold(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest hold", env.Stdout)
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	if err := guesthold.Serve(ctx, slog.New(slog.NewTextHandler(env.Stderr, nil))); err != nil {
+		return fmt.Errorf("billet guest hold: the guest was not released: %w", err)
+	}
+
+	return nil
 }
 
 // attachServe is `billet guest attach-serve`, the terminal server the image's unit starts on a tier

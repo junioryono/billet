@@ -190,6 +190,17 @@ type Provider struct {
 	// which may no longer be the file at the configured path. A seam because it
 	// needs the kernel's socket credentials and /proc/<pid>/exe.
 	runningVMM func(ctx context.Context, j jail, res resources) (*os.File, error)
+
+	// holdDialer reaches a guest's hold for a test; nil is the guest's own vsock
+	// (dialHold).
+	holdDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// holdBound and releaseBound bound waiting for a guest at its hold (holdTimeout,
+	// releaseTimeout); a test shortens them.
+	holdBound, releaseBound time.Duration
+
+	// nodeName is the node this provider runs on, written on every golden it publishes
+	// (WithNodeName); empty writes none.
+	nodeName string
 	// flushDisk writes a mapped device's dirty host pages back (flushDevice): a root
 	// disk's before a capture publishes it, and a cache volume's before its drive is
 	// replaced. A seam because a test's disks are no devices.
@@ -269,6 +280,13 @@ type Option func(*Provider)
 // WithLogger sets the logger. The default is slog.Default().
 func WithLogger(log *slog.Logger) Option {
 	return func(p *Provider) { p.log = log }
+}
+
+// WithNodeName names the node this provider runs on, which every golden it publishes
+// records beside the deployment, so a golden in a cache pool several nodes share says
+// which of them captured it.
+func WithNodeName(name string) Option {
+	return func(p *Provider) { p.nodeName = strings.TrimSpace(name) }
 }
 
 // withRunner replaces process execution. Unexported because its parameter is.
@@ -387,26 +405,28 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	}
 
 	p := &Provider{
-		log:         slog.Default(),
-		owner:       owner,
-		cfg:         cfg,
-		disk:        disk,
-		run:         execRunner,
-		lookPath:    exec.LookPath,
-		mknod:       mknodBlock,
-		chown:       chownTree,
-		chownOne:    os.Chown,
-		apiFor:      newVMMAPI,
-		apiAs:       newVMMAPIAs,
-		syncFile:    func(file *os.File) error { return file.Sync() },
-		syncDir:     syncDirectory,
-		pidOwner:    pidIsVMM,
-		tapOwner:    sysTapOwner,
-		cpuinfoPath: "/proc/cpuinfo",
-		hostKernel:  unameKernel,
-		goarch:      runtime.GOARCH,
-		jailWrote:   jailWritten,
-		bootWait:    DefaultBootWait,
+		log:          slog.Default(),
+		owner:        owner,
+		cfg:          cfg,
+		disk:         disk,
+		run:          execRunner,
+		lookPath:     exec.LookPath,
+		mknod:        mknodBlock,
+		chown:        chownTree,
+		chownOne:     os.Chown,
+		apiFor:       newVMMAPI,
+		apiAs:        newVMMAPIAs,
+		syncFile:     func(file *os.File) error { return file.Sync() },
+		syncDir:      syncDirectory,
+		pidOwner:     pidIsVMM,
+		tapOwner:     sysTapOwner,
+		cpuinfoPath:  "/proc/cpuinfo",
+		hostKernel:   unameKernel,
+		goarch:       runtime.GOARCH,
+		jailWrote:    jailWritten,
+		bootWait:     DefaultBootWait,
+		holdBound:    holdTimeout,
+		releaseBound: releaseTimeout,
 	}
 	p.removeCgroupFn = p.removeCgroup
 	p.runningVMM = func(ctx context.Context, j jail, res resources) (*os.File, error) {
@@ -577,6 +597,19 @@ func (p *Provider) Restore(
 			errSnapshotNotPublished, spec.Name)
 	}
 
+	// TRUSTED WORK ONLY, until a fork is made unique before it runs (#938): every fork
+	// of a golden shares its machine id, its Docker identity and anything else its
+	// userspace held, and carries the vsock device its hold was asked over.
+	if spec.Trust != provider.TrustTrusted {
+		return nil, fmt.Errorf("firecracker: %s is %s work, and only trusted work is restored from a golden "+
+			"until a fork is made unique before it runs", spec.Name, spec.Trust)
+	}
+
+	if spec.Workload == provider.WorkloadGoldenBuild {
+		return nil, fmt.Errorf("firecracker: %s is a golden build, which boots its image, never a golden",
+			spec.Name)
+	}
+
 	// NEVER GROWN. A restored guest's kernel already has the root filesystem mounted
 	// at the size it had when the snapshot was taken; resizing it underneath would
 	// change a filesystem the guest believes it knows.
@@ -618,7 +651,7 @@ func (p *Provider) start(
 	// disk was cloned from, which pairs the restore with the guest's kernel.
 	var golden compatibility
 
-	var goldens goldenDisk
+	var goldens GoldenRootDisk
 
 	if snapshot != "" {
 		var err error
@@ -795,7 +828,12 @@ func (p *Provider) launch(
 
 	// THE SIZE BILLET ASKED FOR, where the guest cannot rewrite it: what a capture of
 	// this microVM is bounded by, and what a restore from it must ask for again.
-	if err := p.writeShape(j, spec, device); err != nil {
+	var from *restoredFrom
+	if snapshot != "" {
+		from = &restoredFrom{Snapshot: snapshot, Builder: want.Builder}
+	}
+
+	if err := p.writeShape(j, spec, device, from); err != nil {
 		return nil, err
 	}
 
@@ -1231,8 +1269,9 @@ func (p *Provider) configure(
 
 	// A DEVICE ONLY WHERE THE TIER MAY BE ATTACHED TO, so every other guest has one thing fewer in
 	// its VMM. Nothing listens on it until the guest serves a terminal, and nothing outside the
-	// jail reaches it but this node.
-	if spec.GuestAttach {
+	// jail reaches it but this node. AND ON A GOLDEN BUILD, whose hold a capture asks over it
+	// (guesthold), which every fork of the golden carries for its release.
+	if spec.GuestAttach || spec.Workload == provider.WorkloadGoldenBuild {
 		steps = append(steps, struct {
 			path string
 			body any
@@ -1279,6 +1318,25 @@ func (p *Provider) configure(
 // the tests walks this tree and fails on any leaf that is not a string, so a field
 // added later cannot reintroduce it.
 func metadata(spec provider.Spec) (map[string]any, error) {
+	// A GOLDEN BUILD IS TOLD ONLY TO HOLD (ADR-017): its agent holds for capture before
+	// it reads anything per-lease, and every fork of the golden reads its own document
+	// once it is released. An optional key, so not a contract change: an agent that
+	// predates it finds no registration and stops, and the capture that waits for its
+	// hold says so.
+	if spec.Workload == provider.WorkloadGoldenBuild {
+		return map[string]any{
+			"latest": map[string]any{
+				"meta-data": map[string]any{
+					"billet": map[string]any{
+						"contract":         GuestContract,
+						"runner-name":      spec.Name,
+						"hold-for-capture": "1",
+					},
+				},
+			},
+		}, nil
+	}
+
 	command, err := json.Marshal(spec.Command)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: encode command for %s: %w", spec.Name, err)

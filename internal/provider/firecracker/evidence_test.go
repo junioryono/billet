@@ -258,7 +258,7 @@ func TestACaptureRefusesAScopeItCouldNotCompare(t *testing.T) {
 
 	for _, scope := range []string{"", "repository:acme/app\n", strings.Repeat("s", 257), "r\u00e9po"} {
 		h := newHarness(t)
-		_, vmm := h.launch(t)
+		_, vmm := h.launchGolden(t)
 
 		if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", scope); err == nil {
 			t.Errorf("Capture accepted the scope %q", scope)

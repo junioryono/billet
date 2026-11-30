@@ -1387,19 +1387,28 @@ token=""
 # take minutes, and a five-minute token expired in that wait on 2026-10-03: every
 # later read failed, the agent exited with "no command in the metadata", and the
 # runner never connected (#320).
-for attempt in $(seq 1 120); do
-	if token=$(curl -sf --connect-timeout 2 --max-time 5 -X PUT "http://$MMDS/latest/api/token" \
-		-H "X-metadata-token-ttl-seconds: 21600" 2>/dev/null); then
-		break
-	fi
+#
+# A FUNCTION, because a guest released from its hold (below) is a fork restored from
+# a snapshot, whose metadata service is a new VMM's: the token minted before the
+# capture belongs to the golden's.
+mint_token() {
+	local attempt
+	for attempt in $(seq 1 120); do
+		if token=$(curl -sf --connect-timeout 2 --max-time 5 -X PUT "http://$MMDS/latest/api/token" \
+			-H "X-metadata-token-ttl-seconds: 21600" 2>/dev/null); then
+			return 0
+		fi
 
-	if [ "$attempt" -ge 120 ]; then
-		log "the metadata service never answered"
-		exit 1
-	fi
+		if [ "$attempt" -ge 120 ]; then
+			log "the metadata service never answered"
+			exit 1
+		fi
 
-	sleep 0.5
-done
+		sleep 0.5
+	done
+}
+
+mint_token
 
 # A READ THAT GOT NO ANSWER IS ASKED AGAIN; AN ANSWER IS FINAL. On a loaded host the
 # service can miss a five-second window, and on 2026-10-03 one missed read of the
@@ -1468,24 +1477,57 @@ fetch() {
 # answer ("republish the image") is in the failure rather than in somebody's memory.
 WANT_CONTRACT=10
 
-contract_read=0
-contract=$(fetch contract) || contract_read=$?
+check_contract() {
+	local contract contract_read=0
+	contract=$(fetch contract) || contract_read=$?
 
-if [ "$contract_read" -eq 3 ]; then
-	log "this billet did not say which metadata contract it speaks; it is older than this image"
-	exit 1
-fi
+	if [ "$contract_read" -eq 3 ]; then
+		log "this billet did not say which metadata contract it speaks; it is older than this image"
+		exit 1
+	fi
 
-if [ "$contract_read" -ne 0 ]; then
-	log "could not read the metadata contract; the guest cannot start a runner without it"
-	exit 1
-fi
+	if [ "$contract_read" -ne 0 ]; then
+		log "could not read the metadata contract; the guest cannot start a runner without it"
+		exit 1
+	fi
 
-if [ "$contract" != "$WANT_CONTRACT" ]; then
-	log "billet speaks metadata contract $contract and this image understands $WANT_CONTRACT"
-	log "rebuild and republish the guest image with scripts/build-guest-image.sh"
-	exit 1
+	if [ "$contract" != "$WANT_CONTRACT" ]; then
+		log "billet speaks metadata contract $contract and this image understands $WANT_CONTRACT"
+		log "rebuild and republish the guest image with scripts/build-guest-image.sh"
+		exit 1
+	fi
+}
+
+check_contract
+
+# A GOLDEN BUILD HOLDS HERE, BEFORE IT READS ANYTHING PER-LEASE (ADR-017, #508). Its
+# node captures it at this hold, and every fork of the golden resumes here, so what a
+# fork reads below (its registration, its registry mirrors and their authority, its
+# cache endpoint and bearer, its monitor) is its own and never the golden's, and
+# nothing below has run in the golden: dockerd is first started further down, after
+# the mirrors are configured. `billet guest hold` answers the node on vsock and exits
+# 0 only when a restore releases it, once the fork's own metadata is in place; then
+# the token is minted again, since the metadata service is the fork's VMM's, and the
+# contract read again. A hold that ends any other way runs nothing: a guest that
+# carried on would run as the golden. An optional key, so not a contract change: a
+# node that never sends it gets a guest that never holds.
+#
+# BILLET_AGENT_HOLD_BEGIN — the block between these markers is extracted and EXECUTED
+# by TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased.
+hold_read=0
+hold=$(fetch hold-for-capture 2>/dev/null) || hold_read=$?
+if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
+	log "holding for a capture; nothing of a lease is read until this guest is released"
+	if ! "${GUEST_BILLET:-/opt/billet/bin/billet}" guest hold; then
+		log "the hold ended without a release, so this guest runs nothing"
+		exit 1
+	fi
+	log "released from the hold; reading this guest's own metadata"
+	rm -f "$fetch_gave_up"
+	mint_token
+	check_contract
 fi
+# BILLET_AGENT_HOLD_END
 
 jit_read=0
 jit=$(fetch jit-config) || jit_read=$?

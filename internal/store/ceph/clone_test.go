@@ -29,6 +29,9 @@ type cloneFake struct {
 	failSeq []error
 	// duringInfo runs while `rbd info` is answering, before its answer.
 	duringInfo func()
+	// onFail runs whenever failOn answers with an error, before the answer: a test
+	// cancels the caller's context there, as a deadline passing mid-command would.
+	onFail func()
 }
 
 func newCloneFake() *cloneFake {
@@ -64,6 +67,10 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 		f.failSeq = f.failSeq[1:]
 
 		if err != nil {
+			if f.onFail != nil {
+				f.onFail()
+			}
+
 			return nil, err
 		}
 
@@ -74,6 +81,10 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 		err := f.failErr
 		if err == nil {
 			err = errors.New("exit status 1")
+		}
+
+		if f.onFail != nil {
+			f.onFail()
 		}
 
 		return nil, err
@@ -144,11 +155,11 @@ func (f *cloneFake) ran(t *testing.T, fragments ...string) []string {
 	return nil
 }
 
-func cloneClient(t *testing.T, f *cloneFake) *Client {
+func cloneClient(t *testing.T, f *cloneFake, opts ...Option) *Client {
 	t.Helper()
 
-	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"),
-		withRunner(f.run))
+	c, err := New(valid(), append([]Option{WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"),
+		withRunner(f.run)}, opts...)...)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

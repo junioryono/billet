@@ -179,6 +179,10 @@ type Client struct {
 	// abandoned holds the lock cookies this process gave up on without knowing
 	// whether Ceph holds them, keyed by abandonKey, valued by when.
 	abandoned sync.Map
+
+	// undoBackoff is the wait before an undo of a half-done golden publication is
+	// tried again (undo); a test sets it to zero.
+	undoBackoff time.Duration
 }
 
 func (c *Client) now() time.Time {
@@ -312,7 +316,8 @@ func New(cfg config.CephConfig, opts ...Option) (*Client, error) {
 	c := &Client{cfg: cfg, run: execRunner, wait: DefaultTimeout, verify: verifyWrittenBack,
 		purgeWorkers: trashPurgeWorkers, ioPressure: readHostIOPressure, pause: sleepFor,
 		purgeSlot: make(chan struct{}, 1), checkSlot: generationMapSlot, damaged: checkDamage,
-		machine: config.HostMachine(runtime.GOARCH), readProbe: readProbeWithDebugfs}
+		machine: config.HostMachine(runtime.GOARCH), readProbe: readProbeWithDebugfs,
+		undoBackoff: undoBackoff}
 	for _, opt := range opts {
 		opt(c)
 	}
