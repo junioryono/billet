@@ -43,8 +43,16 @@ type workspaceHost struct {
 	routes string
 	// rules is what `ip -4 -j rule show` lists; empty lists a host's three defaults.
 	rules string
-	// peer is the name of the host's end of the veth last made, as it is now.
-	peer string
+	// peer is the name of the host's end of the veth last made, as it is now, and peerNS
+	// the namespace (nsenter's arguments) its other end is in.
+	peer, peerNS string
+	// aliasSetErr fails setting an alias, and unmakeErr deleting a pair from inside its
+	// namespace.
+	aliasSetErr, unmakeErr error
+	// aliasErrs fails a read of one device's alias.
+	aliasErrs map[string]error
+	// afterVeth sees the moment a veth is made, before anything else is asked.
+	afterVeth func()
 	// kernel is the egress host's fake nft, which holds what the lists did.
 	kernel *egressKernel
 }
@@ -69,6 +77,10 @@ func (w *workspaceHost) linkAlias(name string) (string, bool, error) {
 
 	if w.aliasErr != nil {
 		return "", false, w.aliasErr
+	}
+
+	if err := w.aliasErrs[name]; err != nil {
+		return "", false, err
 	}
 
 	alias, ok := w.aliases[name]
@@ -127,7 +139,7 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 	t.Helper()
 
 	return func(bin string, args []string) error {
-		inside := false
+		inside, netns := false, ""
 
 		if bin == nsenterBinary {
 			i := slices.Index(args, "--")
@@ -135,6 +147,7 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 				return errors.New("nsenter without a command")
 			}
 
+			netns = strings.Join(args[:i], " ")
 			bin, args, inside = args[i+1], args[i+2:], true
 		}
 
@@ -155,15 +168,32 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 			}
 
 			w.aliases[link] = ""
-			w.peer = link
+			w.peer, w.peerNS = link, netns
 			w.events = append(w.events, "veth")
+
+			if w.afterVeth != nil {
+				w.afterVeth()
+			}
 		case bin == ipBinary && inside && slices.Equal(args, []string{"link", "del", "dev", workspacenet.Uplink}):
-			// THE NAMESPACE'S END TAKES THE HOST'S WITH IT, whatever that is named by now.
+			// THE NAMESPACE'S END TAKES THE HOST'S WITH IT, whatever that is named by now,
+			// and only in the namespace that holds it.
+			if netns != w.peerNS {
+				return errors.New(`Cannot find device "veth0"`)
+			}
+
+			if w.unmakeErr != nil {
+				return w.unmakeErr
+			}
+
 			delete(w.aliases, w.peer)
 			w.events = append(w.events, "unmake "+w.peer)
 		case bin == ipBinary && inside && args[0] == "tuntap":
 			w.events = append(w.events, "tap")
 		case bin == ipBinary && !inside && len(args) == 6 && args[1] == "set" && args[4] == "alias":
+			if w.aliasSetErr != nil {
+				return w.aliasSetErr
+			}
+
 			w.aliases[args[3]] = args[5]
 			w.events = append(w.events, "alias")
 		case bin == ipBinary && !inside && len(args) == 6 && args[1] == "set" && args[4] == "name":
@@ -1167,8 +1197,10 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 			`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`, suppressThenKeep, "before",
 		},
 		"a /1 that misses the range": {`[{"dst":"128.0.0.0/1","dev":"tun0","table":"52"}]`, mesh, ""},
-		"rules ip could not tell":    {`[]`, `[{"priority":`, "could not tell"},
-		"no rule looks in main":      {`[]`, `[{"priority":0,"src":"all","table":"local"}]`, "could not tell"},
+		// THE LOCAL TABLE IS LOOKED IN FIRST (priority 0), and a catch-all there wins.
+		"a catch-all in the local table": {`[{"dst":"0.0.0.0/1","dev":"tun0","table":"local"}]`, "", "before"},
+		"rules ip could not tell":        {`[]`, `[{"priority":`, "could not tell"},
+		"no rule looks in main":          {`[]`, `[{"priority":0,"src":"all","table":"local"}]`, "could not tell"},
 	} {
 		h := newHarness(t)
 		h.p.pool = netip.MustParsePrefix("10.77.0.0/18")
@@ -1926,7 +1958,21 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 		}
 	}
 
+	// AND THE ONE HELD WHOSE IDENTITY CANNOT BE READ, as after a concurrent close: the VMM's
+	// is fine, and still nothing is dialled.
 	h.p.openNS = func(int) (netNamespace, error) { return vmms, nil }
+	held.idErr = errors.New("use of closed file")
+
+	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotReady) ||
+		!strings.Contains(err.Error(), "from the one held") {
+		t.Fatalf("DialWorkspace with the held namespace unreadable = %v, want not ready", err)
+	}
+
+	if _, _, dialed, _ := vmms.state(); len(dialed) != 0 {
+		t.Fatalf("the VMM's namespace was dialled %v though the one held could not be told", dialed)
+	}
+
+	held.idErr = nil
 
 	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
 	if err != nil {
@@ -1963,11 +2009,12 @@ func TestATeardownJudgesThePendingNameToo(t *testing.T) {
 
 		w.mu.Lock()
 		w.aliases["bwp-0"] = tc.alias
-		w.aliasErr = tc.aliasErr
+		w.aliasErrs = map[string]error{"bwp-0": tc.aliasErr}
 		w.mu.Unlock()
 
+		// ONLY THE PENDING NAME'S READ FAILS, so a failure proves that read was made.
 		keep, err := h.p.removeWorkspaceLink(t.Context(), "bt-0", theInstance)
-		if (err != nil) != (tc.aliasErr != nil) {
+		if (err != nil) != (tc.aliasErr != nil) || (err != nil && !strings.Contains(err.Error(), "bwp-0")) {
 			t.Errorf("%s: removeWorkspaceLink = %v", name, err)
 		}
 
@@ -1979,4 +2026,84 @@ func TestATeardownJudgesThePendingNameToo(t *testing.T) {
 			t.Errorf("%s: kept the index %v, want %v", name, claimed, tc.claimed)
 		}
 	}
+}
+
+// A PAIR WHOSE NAME COULD NOT BE PUT ON IT IS DELETED FROM INSIDE ITS NAMESPACE, at once,
+// and the index is given back; a delete that fails says so, and a taken device is still
+// refused as taken, so the index stays out of the pool.
+func TestAPairWithoutItsNameIsUnmadeFromInside(t *testing.T) {
+	t.Parallel()
+
+	t.Run("the alias refused", func(t *testing.T) {
+		t.Parallel()
+
+		h, w, _ := workspaceHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		w.mu.Lock()
+		w.aliasSetErr = errors.New("RTNETLINK answers: Operation not permitted")
+		w.mu.Unlock()
+
+		if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err == nil ||
+			!strings.Contains(err.Error(), "name the veth bwp-0") {
+			t.Fatalf("Restore = %v, want the alias's refusal", err)
+		}
+
+		if w.at("unmake bwp-0") < 0 {
+			t.Errorf("the pair was not unmade from inside: %q", w.events)
+		}
+
+		if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the index of a pair unmade at once is still claimed: %v", err)
+		}
+	})
+
+	// A LAUNCH CANCELLED RIGHT AFTER ITS VETH: its alias is never asked for on the dead
+	// context, and the pair is unmade all the same, on a context of its own.
+	t.Run("the launch cancelled", func(t *testing.T) {
+		t.Parallel()
+
+		h, w, _ := workspaceHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		w.mu.Lock()
+		w.afterVeth = cancel
+		w.mu.Unlock()
+
+		if _, err := h.p.Restore(ctx, aWorkspaceSpec(t), "gold-1", want); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Restore = %v, want it cancelled", err)
+		}
+
+		if w.at("alias") >= 0 || w.at("unmake bwp-0") < 0 {
+			t.Errorf("the pair of a cancelled launch was not unmade from inside: %q", w.events)
+		}
+	})
+
+	t.Run("the rename refused and the delete failing", func(t *testing.T) {
+		t.Parallel()
+
+		h, w, _ := workspaceHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		w.mu.Lock()
+		w.aliases["bw-0"] = "somebody's own device"
+		w.unmakeErr = errors.New("RTNETLINK answers: Device or resource busy")
+		w.mu.Unlock()
+
+		_, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+		if !errors.Is(err, errTapTaken) || !strings.Contains(err.Error(), "delete the veth bwp-0") {
+			t.Fatalf("Restore = %v, want a taken device and the failed delete", err)
+		}
+
+		if w.at("del bw-0") >= 0 {
+			t.Errorf("a device somebody else holds was deleted: %q", w.events)
+		}
+
+		if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); err != nil {
+			t.Errorf("the index of a taken device was given back: %v", err)
+		}
+	})
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
@@ -454,8 +455,15 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 	// namespace is this process's own, so its end needs no alias to be proved ours, and
 	// deleting it takes the host's end with it at once, where letting the namespace go
 	// leaves the host's end until the kernel's cleanup gets to it.
+	//
+	// ON A CONTEXT OF ITS OWN: a cancelled launch is the usual cause, and the launch's own
+	// context would refuse to run the very command that cleans up after it.
 	unmake := func(cause error) error {
-		if err := inside(ipBinary, "link", "del", "dev", workspacenet.Uplink); err != nil {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), unmakeTimeout)
+		defer cancel()
+
+		if _, err := p.run(cleanup, nsenterBinary, append(slices.Clone(in), ipBinary, "link", "del", "dev",
+			workspacenet.Uplink)); err != nil {
 			return errors.Join(cause, fmt.Errorf("firecracker: delete the veth %s of %s: %w", pending, spec.Name,
 				err))
 		}
@@ -557,6 +565,9 @@ func makeTap(inside func(bin string, args ...string) error, tap string, uid int)
 
 // sysctlBinary sets a namespace's own settings, from procps.
 const sysctlBinary = "sysctl"
+
+// unmakeTimeout bounds deleting a pair that failed before its name was on it.
+const unmakeTimeout = 10 * time.Second
 
 // attachWorkspaceEgress puts a workspace's list on the host's end of its veth. Its
 // resolver binds to that end's address and asks the trusted bridge's.
@@ -695,9 +706,9 @@ func (r *workspaceRegistry) drop(name string) {
 // is handed a name it would fail on. An alias that cannot be read deletes nothing and
 // keeps the index.
 //
-// THE PENDING NAME TOO, bwp-<index>, by the same rule: a launch that failed between its
-// rename and its unwind left one with this microVM's alias, and one somebody else holds
-// would fail every launch handed the index.
+// THE PENDING NAME TOO, bwp-<index>, by the same rule: a launch whose rename failed and
+// whose delete from inside the namespace failed too leaves one with this microVM's
+// alias, and one somebody else holds would fail every launch handed the index.
 func (p *Provider) removeWorkspaceLink(ctx context.Context, tap, jailID string) (resources, error) {
 	if tap == "" {
 		return resources{}, nil
@@ -1407,7 +1418,9 @@ func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]int, error
 			continue
 		}
 
-		if table == "main" || table == "local" {
+		// THE LOCAL TABLE IS JUDGED AS ANY OTHER: its own entries are the host's addresses
+		// and broadcasts, a veth's own among them, and a catch-all put there is a catch-all.
+		if table == "main" {
 			continue
 		}
 

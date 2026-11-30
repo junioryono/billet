@@ -365,7 +365,38 @@ while :; do
 done`
 
 // workspaceStatus reads /status from a fork's preview port through the relay.
+//
+// A FORK WHOSE LOOP HAS NOT WRITTEN IT YET answers 404: its golden may have been captured
+// before its first status, so a 404 is asked again, up to a bound that fails the test.
 func workspaceStatus(t *testing.T, p *Provider, name string) map[string]string {
+	t.Helper()
+
+	deadline := time.Now().Add(30 * time.Second)
+
+	for {
+		code, body := readWorkspaceStatus(t, p, name)
+
+		switch {
+		case code == http.StatusOK:
+			status := map[string]string{}
+
+			for line := range strings.SplitSeq(body, "\n") {
+				if k, v, ok := strings.Cut(line, "="); ok {
+					status[k] = v
+				}
+			}
+
+			return status
+		case code != http.StatusNotFound || time.Now().After(deadline):
+			t.Fatalf("%s's status: %d %q", name, code, body)
+		}
+
+		time.Sleep(time.Second)
+	}
+}
+
+// readWorkspaceStatus is one read of /status, its HTTP status and its body.
+func readWorkspaceStatus(t *testing.T, p *Provider, name string) (int, string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -390,19 +421,11 @@ func workspaceStatus(t *testing.T, p *Provider, name string) map[string]string {
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("%s's status: %d %q, %v", name, resp.StatusCode, body, err)
+	if err != nil {
+		t.Fatalf("read %s's status: %v", name, err)
 	}
 
-	status := map[string]string{}
-
-	for line := range strings.SplitSeq(string(body), "\n") {
-		if k, v, ok := strings.Cut(line, "="); ok {
-			status[k] = v
-		}
-	}
-
-	return status
+	return resp.StatusCode, string(body)
 }
 
 // namespaceDHCPReplies is how many DHCP replies a workspace's namespace has counted

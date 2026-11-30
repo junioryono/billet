@@ -774,8 +774,13 @@ flags		: avx2 avx sse2 sse pse de vme fpu
 `
 
 // record is the runner seam: it captures the argv and, for the jailer, lets the
-// test decide what the VMM does next.
-func (h *harness) record(_ context.Context, bin string, args []string) ([]byte, error) {
+// test decide what the VMM does next. A command on a context already done is not run, as
+// exec.CommandContext starts none.
+func (h *harness) record(ctx context.Context, bin string, args []string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	h.mu.Lock()
 	h.runs = append(h.runs, recordedRun{bin: bin, args: append([]string(nil), args...)})
 	jailer := h.onJailer
