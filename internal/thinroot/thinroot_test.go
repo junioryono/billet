@@ -731,6 +731,7 @@ func TestALaunchIsRefusedOnAPoolTooFullForIt(t *testing.T) {
 		"out of data space":       "0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024",
 		"read-only":               "0 2097152 thin-pool 1 10/4096 10/16384 - ro discard_passdown error_if_no_space - 1024",
 		"asking for a check":      "0 2097152 thin-pool 1 10/4096 10/16384 - rw discard_passdown error_if_no_space needs_check 1024",
+		"failed":                  "0 1 thin-pool Fail",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -789,5 +790,18 @@ func TestAPoolThatFillsDuringALaunchGivesNoRootDisk(t *testing.T) {
 				t.Error("the refused launch left its record")
 			}
 		})
+	}
+}
+
+// A FAILED POOL'S REFUSAL SAYS SO, and never reports a fill it does not know.
+func TestAFailedPoolsRefusalSaysItFailed(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.host.status = "0 1 thin-pool Fail"
+
+	_, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0)
+	if !errors.Is(err, ErrPoolFull) || !strings.Contains(err.Error(), "failed") || strings.Contains(err.Error(), "100%") {
+		t.Errorf("a launch on a failed pool answered %v", err)
 	}
 }

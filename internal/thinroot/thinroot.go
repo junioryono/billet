@@ -90,6 +90,11 @@ func (d *Disk) roomForAnother(ctx context.Context) error {
 		return fmt.Errorf("thinroot: how full the root pool is cannot be told, so nothing is launched on it: %w", err)
 	}
 
+	// A FAILED POOL REPORTS NO COUNTERS: its fill is unknown, not full.
+	if status.Failed {
+		return fmt.Errorf("%w: the kernel has failed it, and its fill is unknown", ErrPoolFull)
+	}
+
 	if status.OutOfSpace || status.ReadOnly || status.NeedsCheck || status.DataFill() >= d.fillLimit ||
 		status.MetadataFill() >= d.fillLimit {
 		return fmt.Errorf("%w: data %.0f%%, metadata %.0f%% full against a limit of %.0f%%, out of space %v, "+
