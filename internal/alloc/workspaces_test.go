@@ -325,6 +325,129 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 			t.Fatalf("a create where no host runs workspaces answered %v, want ErrNoCapacity", err)
 		}
 	})
+
+	// A GOLDEN NOT YET SHARED THROUGH ITS STORE is restored only where a copy is: a
+	// second host of the same store, fingerprint identical, may take it only once the
+	// share is recorded.
+	t.Run("unshared", func(t *testing.T) {
+		ctx := t.Context()
+		a, epoch := newWorkspaceAllocator(t)
+		g := publishedGolden(t, a, epoch)
+
+		// THE HOST HOLDING THE COPY NO LONGER RUNS WORKSPACES.
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
+
+		if _, err := a.RegisterNode(ctx, reg); err != nil {
+			t.Fatalf("RegisterNode %s: %v", wsHost, err)
+		}
+
+		other := testRegistration("ws-other", config.ProviderFirecracker)
+		other.VCPU, other.Memory = 8, 16*config.GiB
+		other.WireMax, other.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
+
+		otherEpoch, err := a.RegisterNode(ctx, other)
+		if err != nil {
+			t.Fatalf("RegisterNode ws-other: %v", err)
+		}
+
+		if err := a.RecordNodeFingerprint(ctx, "ws-other", otherEpoch, wsImage, wsFingerprint); err != nil {
+			t.Fatalf("RecordNodeFingerprint: %v", err)
+		}
+
+		req := CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "elsewhere", GoldenID: g.ID,
+			CreatedBy: "test",
+		}
+
+		if _, _, err := a.CreateWorkspace(ctx, req); !errors.Is(err, ErrNoCapacity) {
+			t.Fatalf("a create of an unshared golden on a host holding no copy answered %v, want ErrNoCapacity", err)
+		}
+
+		if err := a.MarkGoldenShared(ctx, g.ID); err != nil {
+			t.Fatalf("MarkGoldenShared: %v", err)
+		}
+
+		_, c, err := a.CreateWorkspace(ctx, req)
+		if err != nil {
+			t.Fatalf("a create of a shared golden answered %v", err)
+		}
+
+		if c.Node != "ws-other" {
+			t.Fatalf("the shared golden's workspace went to %q, want ws-other", c.Node)
+		}
+	})
+}
+
+// A RESUME IS PLACED ONLY WHERE ITS GENERATION CAN STILL BE LOADED, and that is asked
+// before the generation is claimed: a host re-registered with no fingerprint for its
+// image leaves the generation eligible, and the resume is placed once it has one.
+func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := runningWorkspace(t, a, g, "moved")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	gen, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	if err := a.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		Workspace: ws.ID, Generation: gen.ID, Source: c.ID, Fingerprint: wsFingerprint, Record: "r", State: "s",
+		Memory: "m", SystemSnap: "sys@g", VolumeSnap: "vol@g",
+	}); err != nil {
+		t.Fatalf("CompleteGeneration: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	// THE HOST RESTARTS: its fingerprint was asked under the registration before.
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+	next, err := a.RegisterNode(ctx, reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestResume, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("a resume on a host with no fingerprint under its registration answered %v, want ErrNoCapacity", err)
+	}
+
+	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationEligible {
+		t.Fatalf("a refused resume left the generation %s, want eligible", got.State)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, next, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, claimed, err := a.BeginResume(ctx, ws.ID, ws.Epoch); err != nil || claimed.State != workspace.GenerationClaimed {
+		t.Fatalf("a resume once the host's fingerprint matched answered %v, generation %s", err, claimed.State)
+	}
 }
 
 // THE REAPER NEVER TOUCHES A WORKSPACE COMPUTE, however long it goes unrenewed: it

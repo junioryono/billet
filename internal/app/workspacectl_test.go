@@ -31,6 +31,10 @@ type scriptedWire struct {
 	disks []nodeapi.GoldenDisk
 	// unattempted answers every start as one nothing acted on.
 	unattempted bool
+	// loseResume loses every resume's answer after the node took it.
+	loseResume bool
+	// found and running are what a find answers.
+	found, running bool
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
@@ -60,7 +64,20 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeap
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true}}, "", nil
 	}
 
+	if w.loseResume && kind == nodeapi.CommandWorkspaceResume {
+		return nodeapi.CommandResult{}, "", context.DeadlineExceeded
+	}
+
 	switch kind {
+	case nodeapi.CommandWorkspaceFind:
+		res.Workspace.Found, res.Workspace.Running = w.found, w.running
+	case nodeapi.CommandWorkspaceSuspend:
+		res.Workspace.Stopped = true
+		res.Workspace.Generation = &nodeapi.GenerationEvidence{
+			Workspace: body.Workspace, Generation: body.Generation, Source: body.Compute,
+			Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+			SystemSnap: "system@" + body.Generation, VolumeSnap: "volume@" + body.Generation,
+		}
 	case nodeapi.CommandGoldenDisks:
 		res.Workspace.Disks = w.disks
 	case nodeapi.CommandGoldenReclaim:
@@ -85,6 +102,18 @@ func (w *scriptedWire) kinds() []nodeapi.CommandKind {
 	}
 
 	return out
+}
+
+func (w *scriptedWire) count(kind nodeapi.CommandKind) int {
+	n := 0
+
+	for _, k := range w.kinds() {
+		if k == kind {
+			n++
+		}
+	}
+
+	return n
 }
 
 func (w *scriptedWire) reclaimed() [][]string {
@@ -187,53 +216,7 @@ func TestTheControllerStopsNothingItWasNotAskedTo(t *testing.T) {
 	ctx := t.Context()
 
 	ctl, a, wire := controllerOver(t, nil)
-
-	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
-		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
-	})
-	if err != nil {
-		t.Fatalf("RequestGoldenBuild: %v", err)
-	}
-
-	epoch, err := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, "inc-1")
-	if err != nil {
-		t.Fatalf("MarkComputeLaunching: %v", err)
-	}
-
-	if epoch, err = a.MarkComputeRunning(ctx, b.ID, epoch); err != nil {
-		t.Fatalf("MarkComputeRunning: %v", err)
-	}
-
-	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, "inc-1", ctlDeployment, workspace.GoldenEvidence{
-		Deployment: ctlDeployment, Builder: b.ID, Scope: g.Scope, Disk: "golden-" + b.ID + "@g1",
-		Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
-	}); err != nil {
-		t.Fatalf("RecordGoldenEvidence: %v", err)
-	}
-
-	// THE CONTROLLER PUBLISHES IT, FINGERPRINTS THE HOST, AND STARTS A WORKSPACE.
-	for range 3 {
-		if err := ctl.Pass(ctx); err != nil {
-			t.Fatalf("a pass failed: %v", err)
-		}
-	}
-
-	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
-		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "steady", GoldenID: g.ID, By: "test",
-	})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
-	}
-
-	for range 3 {
-		if err := ctl.Pass(ctx); err != nil {
-			t.Fatalf("a pass failed: %v", err)
-		}
-	}
-
-	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateRunning {
-		t.Fatalf("the workspace is %s (%v) after three passes, want running", got.State, err)
-	}
+	ws := runningWorkspace(t, ctl, a)
 
 	before := len(wire.kinds())
 
@@ -299,5 +282,146 @@ func TestAnUnattemptedRetryKeepsAPossiblyStartedCompute(t *testing.T) {
 	if got.Phase != workspace.PhaseLaunching || got.HolderIncarnation != "inc-1" {
 		t.Fatalf("a retry nothing acted on left the builder %s held by %q, want launching held by inc-1",
 			got.Phase, got.HolderIncarnation)
+	}
+}
+
+// runningWorkspace builds and publishes a golden through the controller and starts a
+// workspace from it, as an owner would, and returns it running.
+func runningWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Allocator) workspace.Workspace {
+	t.Helper()
+
+	ctx := t.Context()
+
+	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	epoch, err := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, "inc-1")
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(ctx, b.ID, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, "inc-1", ctlDeployment, workspace.GoldenEvidence{
+		Deployment: ctlDeployment, Builder: b.ID, Scope: g.Scope, Disk: "golden-" + b.ID + "@g1",
+		Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+	}); err != nil {
+		t.Fatalf("RecordGoldenEvidence: %v", err)
+	}
+
+	// THE CONTROLLER PUBLISHES IT, FINGERPRINTS THE HOST, AND STARTS A WORKSPACE.
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Fatalf("a pass failed: %v", err)
+		}
+	}
+
+	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "steady", GoldenID: g.ID, By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Fatalf("a pass failed: %v", err)
+		}
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateRunning {
+		t.Fatalf("the workspace is %s (%v) after three passes, want running", got.State, err)
+	}
+
+	return ws
+}
+
+// A RESUME IS NEVER SENT TWICE. One whose answer was lost may have begun loading its
+// generation, which runs at most once, so the host is asked only whether the VMM
+// runs: executing, the resume ran; not, it is stopped on proof and the workspace
+// needs recovery, the generation used.
+func TestAResumeWhoseAnswerWasLostIsNeverSentAgain(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		found, running bool
+		want           workspace.State
+	}{
+		{"its VMM runs", true, true, workspace.StateRunning},
+		{"its VMM was found stopped", true, false, workspace.StateNeedsRecovery},
+		{"its VMM is not there", false, false, workspace.StateNeedsRecovery},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			ctl, a, wire := controllerOver(t, nil)
+			ws := runningWorkspace(t, ctl, a)
+
+			if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
+				t.Fatalf("request a suspend: %v", err)
+			}
+
+			for range 3 {
+				if err := ctl.Pass(ctx); err != nil {
+					t.Fatalf("a pass failed: %v", err)
+				}
+			}
+
+			if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateSuspended {
+				t.Fatalf("the workspace is %s (%v) after a suspend, want suspended", got.State, err)
+			}
+
+			wire.loseResume = true
+
+			if err := ctl.Request(ctx, ws.ID, workspace.RequestResume, "test"); err != nil {
+				t.Fatalf("request a resume: %v", err)
+			}
+
+			if err := ctl.Pass(ctx); err == nil {
+				t.Logf("the pass whose resume answer was lost reported nothing")
+			}
+
+			wire.loseResume, wire.found, wire.running = false, tc.found, tc.running
+
+			for range 4 {
+				if err := ctl.Pass(ctx); err != nil {
+					t.Fatalf("a pass after the lost answer failed: %v", err)
+				}
+			}
+
+			if n := wire.count(nodeapi.CommandWorkspaceResume); n != 1 {
+				t.Fatalf("the resume was sent %d times, want exactly once", n)
+			}
+
+			got, err := a.Workspace(ctx, ws.ID)
+			if err != nil {
+				t.Fatalf("Workspace: %v", err)
+			}
+
+			if got.State != tc.want {
+				t.Fatalf("the workspace is %s after a lost resume answer when %s, want %s",
+					got.State, tc.name, tc.want)
+			}
+
+			gens, err := a.Generations(ctx, ws.ID)
+			if err != nil {
+				t.Fatalf("Generations: %v", err)
+			}
+
+			for idx := range gens {
+				if gens[idx].State == workspace.GenerationEligible {
+					t.Fatalf("generation %s is eligible again after a resume that may have loaded it",
+						gens[idx].ID)
+				}
+			}
+		})
 	}
 }
