@@ -844,3 +844,39 @@ func TestTheRolesOptionalDropsAheadOfTheUnmarkedDropAreNoPassage(t *testing.T) {
 		t.Fatalf("a guard with the role's optional drops was refused: %v", err)
 	}
 }
+
+// A WORKSPACE'S STORAGE NETWORK IS PROVED BY THE GUARD'S SET ALONE, never by its rules,
+// which judge only the bridges and never exclude a veth's /30: a workspace attaches on
+// a guard whose chains say nothing of it, where a bridge guest is refused, and is
+// refused where the guard's storage network does not cover its own.
+func TestAWorkspacesStorageIsProvedByTheGuardsSetAlone(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	f.storageSet = storageSetOf(`{"prefix":{"addr":"10.20.0.0","len":24}}`)
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aWorkspace(), withStorage(t, listed(t, "example.com"), cephNet...)); err != nil {
+		t.Fatalf("a workspace with a storage network the guard holds was refused: %v", err)
+	}
+
+	if h.live[guestKey].storageOff {
+		t.Error("a workspace's storage network was attached closed")
+	}
+
+	if err := h.Attach(t.Context(), Attachment{
+		Key: "billet-other", Interface: "bt-9", Network: "billet0", Kind: BridgePort,
+	}, withStorage(t, listed(t, "example.com"), cephNet...)); err == nil ||
+		!strings.Contains(err.Error(), StorageRuleComment) {
+		t.Errorf("a bridge guest on the same guard = %v, want it refused for the guard's rules", err)
+	}
+
+	f.storageSet = storageSetOf(`{"prefix":{"addr":"10.99.0.0","len":24}}`)
+	w := aWorkspace()
+	w.Key, w.Interface, w.Network = "billet-third", "bw-8", "bw-8"
+
+	if err := h.Attach(t.Context(), w, withStorage(t, listed(t, "example.com"), cephNet...)); err == nil ||
+		!strings.Contains(err.Error(), "admits no storage network covering") {
+		t.Errorf("a workspace whose storage network the guard does not hold = %v, want it refused", err)
+	}
+}

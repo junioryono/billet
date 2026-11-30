@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -211,21 +212,28 @@ func TestReadinessDryRunsAWorkspacesRulesToo(t *testing.T) {
 	preparedHost(t, f)
 
 	dry := f.allScripts()
-	if len(dry) == 0 || !strings.HasPrefix(dry[0], "-c -f -\n") {
-		t.Fatalf("scripts = %q, want the dry run first", dry)
+	if len(dry) < 2 || !strings.HasPrefix(dry[0], "-c -f -\n") || !strings.HasPrefix(dry[1], "-c -f -\n") {
+		t.Fatalf("scripts = %q, want a dry run of each kind first", dry)
 	}
 
-	for _, want := range []string{
+	for i, want := range []string{
 		"add chain bridge billet_egress job_readiness0",
-		"add chain inet billet_egress_routed job_readiness1",
 		`add element inet billet_egress_routed guests { "readiness1" : jump job_readiness1 }`,
 	} {
-		if !strings.Contains(dry[0], want) {
-			t.Errorf("the dry run has no %q:\n%s", want, dry[0])
+		if !strings.Contains(dry[i], want) {
+			t.Errorf("dry run %d has no %q:\n%s", i, want, dry[i])
 		}
 	}
 
-	if slices.ContainsFunc(dry[1:], func(s string) bool { return strings.Contains(s, "readiness") }) {
+	// ON THE ONE MARK NO GUEST IS GIVEN, so a dry run beside a running guest adds no key
+	// its map already holds to another verdict, which the kernel would refuse.
+	for i, script := range dry[:2] {
+		if !strings.Contains(script, fmt.Sprintf("%#x : jump dns_readiness%d", markBase, i)) {
+			t.Errorf("dry run %d does not use the unallocated mark %#x:\n%s", i, markBase, script)
+		}
+	}
+
+	if slices.ContainsFunc(dry[2:], func(s string) bool { return strings.Contains(s, "readiness") }) {
 		t.Error("a readiness binding was installed for real")
 	}
 }

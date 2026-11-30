@@ -151,7 +151,7 @@ func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest
 
 	sh(t, "nft", "-f", path)
 
-	if err := checkStorageGuard(t.Context(), runNft, storage, guest); err != nil {
+	if err := checkStorageGuard(t.Context(), runNft, BridgePort, storage, guest); err != nil {
 		t.Fatalf("the role's rendered guard is refused: %v", err)
 	}
 
@@ -185,7 +185,7 @@ func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest
 
 	sh(t, "nft", "delete", "rule", "inet", "billet_guard", "forward", "handle", handle)
 
-	if err := checkStorageGuard(t.Context(), runNft, storage, guest); err == nil ||
+	if err := checkStorageGuard(t.Context(), runNft, BridgePort, storage, guest); err == nil ||
 		!strings.Contains(err.Error(), StorageUnmarkedComment) {
 		t.Fatalf("the rendered guard without its unmarked drop answered %v", err)
 	}

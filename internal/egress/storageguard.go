@@ -28,8 +28,22 @@ const StorageUnmarkedComment = "billet guest storage unmarked"
 //
 // THE RULES ARE READ, NOT ONLY THEIR COMMENTS: a guard converged with an older
 // collection carries the comment and lacks what a newer one added.
-func checkStorageGuard(ctx context.Context, run runFunc, storage []netip.Prefix, guestNet netip.Prefix) error {
-	for _, chain := range []string{"input", "forward"} {
+//
+// A ROUTED GUEST'S PACKETS MEET NO RULE OF THE GUARD'S, whose chains judge only its
+// guest interfaces, the bridges: what keeps a workspace to its storage network and off
+// another's is the host's rules around every workspace (workspacenet.HostScript), made
+// from the guard's set and proved before any workspace is attached. For one, the guard
+// answers only what its storage network is, and asking its rules to exclude a veth's
+// /30 would refuse every workspace's storage.
+func checkStorageGuard(ctx context.Context, run runFunc, kind Kind, storage []netip.Prefix,
+	guestNet netip.Prefix,
+) error {
+	chains := []string{"input", "forward"}
+	if kind == Routed {
+		chains = nil
+	}
+
+	for _, chain := range chains {
 		out, err := run(ctx, "", "-j", "list", "chain", "inet", "billet_guard", chain)
 		if err != nil {
 			return fmt.Errorf("egress: could not read the host role's guest firewall chain %s, so whether it "+
@@ -459,4 +473,38 @@ func elementInterval(e json.RawMessage) (interval, error) {
 	default:
 		return interval{}, errors.New("an element is not one billet reads")
 	}
+}
+
+// GuardStorage is the host role's storage network as its guard holds it (the storage_v4
+// set in table inet billet_guard), each element written as nft reads it back (an address
+// or first-last), for rules of billet's own that keep the guard's word where the guard
+// does not judge: a workspace's veth, which the guard does not name. No such set is no
+// storage network; a set that cannot be read is could-not-tell.
+func (h *Host) GuardStorage(ctx context.Context) ([]string, error) {
+	out, err := h.nft(ctx, "", "-j", "list", "set", "inet", "billet_guard", "storage_v4")
+	if err != nil {
+		if strings.Contains(err.Error(), "No such file or directory") {
+			return nil, nil
+		}
+
+		return nil, fmt.Errorf("egress: could not read the host role's storage network (set storage_v4 in table "+
+			"inet billet_guard): %w", err)
+	}
+
+	held, err := setIntervals(out)
+	if err != nil {
+		return nil, fmt.Errorf("egress: the host role's storage network could not be read: %w", err)
+	}
+
+	ranges := make([]string, 0, len(held))
+
+	for _, iv := range held {
+		if iv.first == iv.last {
+			ranges = append(ranges, iv.first.String())
+		} else {
+			ranges = append(ranges, iv.first.String()+"-"+iv.last.String())
+		}
+	}
+
+	return ranges, nil
 }

@@ -353,20 +353,22 @@ func checkHost(ctx context.Context, run runFunc) error {
 
 	// BOTH KINDS, since each hangs off a different family's hook: a kernel with the bridge
 	// family and not the inet one's, or the other way round, can run one and not the other.
-	script := baseScript()
-
+	// EACH ON ITS OWN, AND ON markBase, the one mark no guest is given: a dry run that
+	// named a mark a running guest holds would add a key its map already holds to another
+	// verdict, which the kernel refuses, and a node restarted beside that guest would read
+	// as unable to apply a list.
 	for i, kind := range []Kind{BridgePort, Routed} {
-		script += attachScript(binding{
+		script := baseScript() + attachScript(binding{
 			key: fmt.Sprintf("readiness%d", i), iface: fmt.Sprintf("readiness%d", i), kind: kind,
-			gateway: netip.MustParsePrefix(fmt.Sprintf("192.0.%d.1/24", 2+i)), mark: markBase | uint32(1+i),
+			gateway: netip.MustParsePrefix(fmt.Sprintf("192.0.%d.1/24", 2+i)), mark: markBase,
 			port: 1, listed: true, prefixes: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
 			local:   []netip.Addr{netip.MustParseAddr("203.0.113.1")},
 			storage: []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
 		})
-	}
 
-	if _, err := run(ctx, script, "-c", "-f", "-"); err != nil {
-		return fmt.Errorf("this kernel or nft refuses a guest's rules: %w", err)
+		if _, err := run(ctx, script, "-c", "-f", "-"); err != nil {
+			return fmt.Errorf("this kernel or nft refuses a guest's rules: %w", err)
+		}
 	}
 
 	return nil
@@ -716,7 +718,7 @@ func (h *Host) verify(ctx context.Context) {
 // Its rules are replaced in one transaction, so a failure leaves them refusing it.
 // The caller holds the lifecycle lock.
 func (h *Host) reopenStorage(ctx context.Context, a *attached, local []netip.Addr) {
-	if err := checkStorageGuard(ctx, h.nft, a.policy.Storage(), a.gateway.Masked()); err != nil {
+	if err := checkStorageGuard(ctx, h.nft, a.Kind, a.policy.Storage(), a.gateway.Masked()); err != nil {
 		return
 	}
 
@@ -748,12 +750,14 @@ func (a *attached) binding(local []netip.Addr) binding {
 // adoption, a restore, a reinstall) refuse the storage network on Ceph's ports when
 // it does not: the guest stays up, closed to it by its own rules, rather than marked
 // on a guard that no longer holds what the mark relies on.
-func (h *Host) storageHolds(ctx context.Context, key string, storage []netip.Prefix, guestNet netip.Prefix) bool {
+func (h *Host) storageHolds(ctx context.Context, key string, kind Kind, storage []netip.Prefix,
+	guestNet netip.Prefix,
+) bool {
 	if len(storage) == 0 {
 		return true
 	}
 
-	if err := checkStorageGuard(ctx, h.nft, storage, guestNet); err != nil {
+	if err := checkStorageGuard(ctx, h.nft, kind, storage, guestNet); err != nil {
 		h.log.Error("the host's guard does not prove a running guest's storage network, so its rules go back "+
 			"refusing it and its home is unreachable until a sweep finds the host converged",
 			"guest", key, "error", err)
@@ -879,7 +883,7 @@ func (h *Host) reinstall(ctx context.Context, a *attached) {
 	a.rec.incomplete()
 
 	if !a.storageOff {
-		a.storageOff = !h.storageHolds(ctx, a.Key, a.policy.Storage(), a.gateway.Masked())
+		a.storageOff = !h.storageHolds(ctx, a.Key, a.Kind, a.policy.Storage(), a.gateway.Masked())
 	}
 
 	// READ NOW: a guest on the other bridge reaches the node's cache across the host, on an
@@ -957,7 +961,7 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 			return fmt.Errorf("egress: find the network of %s, which a storage network must not reach: %w", a.Key, err)
 		}
 
-		if err := checkStorageGuard(ctx, h.nft, p.Storage(), gateway.Masked()); err != nil {
+		if err := checkStorageGuard(ctx, h.nft, a.Kind, p.Storage(), gateway.Masked()); err != nil {
 			return err
 		}
 	}
@@ -1116,7 +1120,7 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 
 	// ATTACH PROVED THE GUARD AND REFUSES WITHOUT IT; a restore has no launch to refuse.
 	if restoring {
-		guest.storageOff = !h.storageHolds(ctx, a.Key, p.Storage(), gateway.Masked())
+		guest.storageOff = !h.storageHolds(ctx, a.Key, a.Kind, p.Storage(), gateway.Masked())
 	}
 
 	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamOf(a, gateway), h.log.With("guest", a.Key),
@@ -1671,7 +1675,7 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 
 	// THE FILE KEEPS THE STORAGE NETWORK, so a guard converged since puts it back at
 	// the next start; the rules carry it only on a guard that proves it now.
-	guest.storageOff = !h.storageHolds(ctx, a.Key, p.Storage(), gateway.Masked())
+	guest.storageOff = !h.storageHolds(ctx, a.Key, a.Kind, p.Storage(), gateway.Masked())
 
 	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamOf(attachment, gateway), h.log.With("guest", a.Key),
 		func(ctx context.Context, addrs []netip.Addr) error { return h.admit(ctx, guest, addrs) })

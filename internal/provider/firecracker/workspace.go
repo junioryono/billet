@@ -271,7 +271,21 @@ func (p *Provider) ensureHostRules(ctx context.Context) error {
 		return err
 	}
 
-	script, err := workspacenet.HostScript(p.pool, egress.StorageMark, guests)
+	// THE GUARD'S STORAGE NETWORK, which its unmarked refusal keeps every guest from but
+	// by its own mark; the guard does not name a veth, so the host's rules here refuse it.
+	// Unreadable is could-not-tell, and refuses the host's rules.
+	var storage []string
+
+	if p.egress != nil {
+		if storage, err = p.egress.GuardStorage(ctx); err != nil {
+			return fmt.Errorf("firecracker: could not tell what storage network to keep workspaces from: %w", err)
+		}
+	}
+
+	script, err := workspacenet.HostScript(workspacenet.HostRules{
+		Pool: p.pool, StorageMark: egress.StorageMark, GuestNets: guests, Storage: storage,
+		StoragePorts: egress.StoragePorts,
+	})
 	if err != nil {
 		return err
 	}

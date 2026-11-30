@@ -294,9 +294,10 @@ func TestPreparingLeavesTheTablesAsTheyShouldBe(t *testing.T) {
 	preparedHost(t, f)
 
 	got := f.allScripts()
-	if len(got) != 2 || !strings.HasPrefix(got[0], "-c -f -\n") || !strings.Contains(got[0], "add table bridge billet_egress") ||
-		!strings.HasPrefix(got[1], "-f -\n") || !strings.Contains(got[1], "add table bridge billet_egress") {
-		t.Fatalf("scripts = %q, want the dry run of tables and a guest, then the tables", got)
+	if len(got) != 3 || !strings.HasPrefix(got[0], "-c -f -\n") || !strings.Contains(got[0], "add table bridge billet_egress") ||
+		!strings.HasPrefix(got[1], "-c -f -\n") ||
+		!strings.HasPrefix(got[2], "-f -\n") || !strings.Contains(got[2], "add table bridge billet_egress") {
+		t.Fatalf("scripts = %q, want a dry run of tables and each kind of guest, then the tables", got)
 	}
 
 	lines := strings.Split(baseScript(), "\n")

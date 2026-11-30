@@ -1697,7 +1697,9 @@ func TestTheHostRulesArePutInPlaceAtEveryRestore(t *testing.T) {
 	h, w, _ := workspaceHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
-	script, err := workspacenet.HostScript(netip.MustParsePrefix("10.200.0.0/18"), egress.StorageMark, nil)
+	script, err := workspacenet.HostScript(workspacenet.HostRules{
+		Pool: netip.MustParsePrefix("10.200.0.0/18"), StorageMark: egress.StorageMark,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2409,6 +2411,34 @@ func TestTheHostRulesKeepWorkspacesOutOfTheBridges(t *testing.T) {
 		if !strings.Contains(script, net) {
 			t.Errorf("the host's rules keep workspaces out of no %s:\n%s", net, script)
 		}
+	}
+
+	// AND THE GUARD'S STORAGE NETWORK, a public one included, closed to an unmarked packet.
+	w.kernel.mu.Lock()
+	w.kernel.storageSet = `{"nftables":[{"set":{"name":"storage_v4","elem":[` +
+		`{"prefix":{"addr":"198.51.100.0","len":24}}]}}]}`
+	w.kernel.mu.Unlock()
+
+	if err := h.p.ensureHostRules(t.Context()); err != nil {
+		t.Fatalf("ensureHostRules with a storage network: %v", err)
+	}
+
+	w.mu.Lock()
+	script = w.hostScript
+	w.mu.Unlock()
+
+	want := "ip daddr { 198.51.100.0-198.51.100.255 } tcp dport { " + egress.StoragePorts + " } counter drop"
+	if !strings.Contains(script, want) {
+		t.Errorf("the host's rules do not refuse the guard's storage network to an unmarked packet (%q):\n%s",
+			want, script)
+	}
+
+	w.kernel.mu.Lock()
+	w.kernel.storageSet = `{"nftables":[]}`
+	w.kernel.mu.Unlock()
+
+	if err := h.p.ensureHostRules(t.Context()); err == nil || !strings.Contains(err.Error(), "could not tell what storage") {
+		t.Errorf("ensureHostRules with a storage set it cannot read = %v, want could-not-tell", err)
 	}
 
 	h.p.bridgeAddress = func(string) (netip.Prefix, error) { return netip.Prefix{}, errors.New("no such device") }
