@@ -89,11 +89,19 @@ func (e SnapshotEvidence) Missing() string {
 const maxScope = 256
 
 // CheckScope refuses a scope a node could not compare exactly: empty, longer than
-// 256 bytes, or holding anything but printable ASCII. The one rule, for the node
-// that records it and the wire that carries it.
+// 256 bytes, holding anything but printable ASCII, or beginning with a dash or a
+// space. The one rule, for the node that records it and the wire that carries it.
+//
+// A LEADING DASH OR SPACE because the store writes the scope beside the golden's
+// disk as a positional argument, where a leading dash is read as an option and a
+// leading space is trimmed by whoever reads it back.
 func CheckScope(scope string) error {
 	if scope == "" {
 		return errors.New("a golden's scope is empty, so it would be restorable anywhere")
+	}
+
+	if scope[0] == '-' || scope[0] == ' ' {
+		return fmt.Errorf("a golden's scope begins with %q, which the store cannot carry as it is", scope[0])
 	}
 
 	if len(scope) > maxScope {
