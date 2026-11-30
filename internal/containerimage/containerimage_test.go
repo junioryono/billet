@@ -383,6 +383,16 @@ func TestAWithdrawnImageIsSkippedAndStillRecorded(t *testing.T) {
 	}
 }
 
+const (
+	testBoot      = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+	testNamespace = "mnt:[4026531841]"
+)
+
+// mountAt is a mount at point, taken in the test's boot and namespace.
+func mountAt(point string) Mount {
+	return Mount{Point: point, Boot: testBoot, Namespace: testNamespace}
+}
+
 // THE MOUNT'S RECORD names only a pull's mount point, and reads back what was written;
 // anything else in it is could-not-tell, never nothing.
 func TestTheMountRecordNamesOnlyAPullsMountPoint(t *testing.T) {
@@ -394,17 +404,17 @@ func TestTheMountRecordNamesOnlyAPullsMountPoint(t *testing.T) {
 
 	for _, bad := range []string{"relative/pull-1/rootfs", "/srv/pull-1/rootfs/", "/srv/other/rootfs",
 		"/srv/pull-1/etc", "/srv/pull-1/../rootfs", "/etc"} {
-		if err := RecordMount(dir, bad); err == nil {
+		if err := RecordMount(dir, mountAt(bad)); err == nil {
 			t.Errorf("%q was recorded as a mount point", bad)
 		}
 	}
 
 	for _, good := range []string{"/srv/staging/pull-9/rootfs", "/srv/staging/sideload-9/rootfs"} {
-		if err := RecordMount(dir, good); err != nil {
+		if err := RecordMount(dir, mountAt(good)); err != nil {
 			t.Fatal(err)
 		}
 
-		if got, found, err := PendingMount(dir); got != good || !found || err != nil {
+		if got, found, err := PendingMount(dir); got != mountAt(good) || !found || err != nil {
 			t.Fatalf("recorded %q, read %q, %v, %v", good, got, found, err)
 		}
 	}
@@ -415,11 +425,14 @@ func TestTheMountRecordNamesOnlyAPullsMountPoint(t *testing.T) {
 	}
 
 	for name, bad := range map[string]string{
-		"not a mount point":       own + "\n/etc\n",
-		"two mount points":        own + "\n/srv/staging/pull-9/rootfs\n/srv/staging/pull-8/rootfs\n",
-		"no newline":              own + "\n/srv/staging/pull-9/rootfs",
-		"no state directory":      "/srv/staging/pull-9/rootfs\n",
-		"another state directory": filepath.Join(own, "other") + "\n/srv/staging/pull-9/rootfs\n",
+		"not a mount point":       own + "\n" + testBoot + "\n" + testNamespace + "\n/etc\n",
+		"two mount points":        own + "\n" + testBoot + "\n" + testNamespace + "\n/srv/staging/pull-9/rootfs\n/srv/staging/pull-8/rootfs\n",
+		"no newline":              own + "\n" + testBoot + "\n" + testNamespace + "\n/srv/staging/pull-9/rootfs",
+		"no state directory":      testBoot + "\n" + testNamespace + "\n/srv/staging/pull-9/rootfs\n",
+		"no boot":                 own + "\n" + testNamespace + "\n/srv/staging/pull-9/rootfs\n",
+		"not a boot id":           own + "\nboot\n" + testNamespace + "\n/srv/staging/pull-9/rootfs\n",
+		"not a namespace":         own + "\n" + testBoot + "\nnet:[1]\n/srv/staging/pull-9/rootfs\n",
+		"another state directory": filepath.Join(own, "other") + "\n" + testBoot + "\n" + testNamespace + "\n/srv/staging/pull-9/rootfs\n",
 	} {
 		if err := os.WriteFile(filepath.Join(dir, MountName), []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
@@ -430,11 +443,11 @@ func TestTheMountRecordNamesOnlyAPullsMountPoint(t *testing.T) {
 		}
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, MountName), []byte(own+"\n/srv/staging/pull-9/rootfs\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, MountName), []byte(own+"\n"+testBoot+"\n"+testNamespace+"\n/srv/staging/pull-9/rootfs\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if got, found, err := PendingMount(dir); got != "/srv/staging/pull-9/rootfs" || !found || err != nil {
+	if got, found, err := PendingMount(dir); got.Point != "/srv/staging/pull-9/rootfs" || !found || err != nil {
 		t.Fatalf("a record this user wrote read as %q, %v, %v", got, found, err)
 	}
 
@@ -478,14 +491,14 @@ func TestAMountRecordIsWrittenOnlyWhenItReadsBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := RecordMount(odd, "/srv/staging/pull-9/rootfs"); err == nil {
+	if err := RecordMount(odd, mountAt("/srv/staging/pull-9/rootfs")); err == nil {
 		t.Error("a state directory with a newline in its name was recorded")
 	}
 
 	dir := t.TempDir()
 	long := "/" + strings.Repeat("s", mountLimit) + "/pull-9/rootfs"
 
-	if err := RecordMount(dir, long); err == nil {
+	if err := RecordMount(dir, mountAt(long)); err == nil {
 		t.Error("a record past the read's bound was written")
 	}
 
@@ -493,13 +506,13 @@ func TestAMountRecordIsWrittenOnlyWhenItReadsBack(t *testing.T) {
 		t.Fatalf("a refused record left %v, %v", found, err)
 	}
 
-	edge := "/" + strings.Repeat("s", mountLimit-len(dir)-len("/pull-9/rootfs")-3) + "/pull-9/rootfs"
+	edge := "/" + strings.Repeat("s", mountLimit-len(dir)-len(testBoot)-len(testNamespace)-len("/pull-9/rootfs")-5) + "/pull-9/rootfs"
 
-	if err := RecordMount(dir, edge); err != nil {
+	if err := RecordMount(dir, mountAt(edge)); err != nil {
 		t.Fatalf("a record at the bound was refused: %v", err)
 	}
 
-	if got, found, err := PendingMount(dir); got != edge || !found || err != nil {
+	if got, found, err := PendingMount(dir); got != mountAt(edge) || !found || err != nil {
 		t.Fatalf("a record at the bound read back as %v, %v", found, err)
 	}
 }

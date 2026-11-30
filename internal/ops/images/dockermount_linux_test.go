@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/junioryono/billet/internal/containerimage"
 )
 
 // realPullMount mounts a fresh ext4 image read-only at <staging>/<dir>/rootfs, from a
@@ -89,5 +91,26 @@ func TestARealRecordedMountIsTakenDownOnlyWhenItIsAPulls(t *testing.T) {
 
 	if err := reclaimRecordedMount(filepath.Join(staging, "pull-4", "rootfs")); err != nil {
 		t.Fatalf("a path with nothing there answered %v", err)
+	}
+}
+
+// WHERE A MOUNT IS TAKEN reads as the kernel gives it, in the form a record accepts, and
+// this process's own namespace is held while a made-up one is not.
+func TestARealMountOriginIsWhatARecordAccepts(t *testing.T) {
+	boot, ns, err := mountOrigin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := (containerimage.Mount{Point: "/srv/staging/pull-1/rootfs", Boot: boot, Namespace: ns}).Check(); err != nil {
+		t.Fatalf("this host's boot %q and namespace %q were refused: %v", boot, ns, err)
+	}
+
+	if held, err := namespaceHeld(ns); !held || err != nil {
+		t.Fatalf("this process's own namespace answered %v, %v", held, err)
+	}
+
+	if held, err := namespaceHeld("mnt:[1]"); held || err != nil {
+		t.Fatalf("a namespace no process is in answered %v, %v", held, err)
 	}
 }

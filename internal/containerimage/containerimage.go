@@ -535,13 +535,49 @@ const MountName = "container-images.mount"
 // mountLimit bounds a read of the mount's file, which holds one path.
 const mountLimit = 4096
 
-// RecordMount names mnt as the mount a pull is about to take, durably, before it is
-// taken, and the state directory whose lock the pull holds. Called only under that
-// lock.
-func RecordMount(stateDir, mnt string) error {
-	if err := CheckMount(mnt); err != nil {
+// Mount is the mount a pull recorded: its point, and where it was taken. A mount
+// exists only in the mount namespace that took it, which a systemd unit's PrivateTmp
+// makes its own, and only until the host next boots.
+type Mount struct {
+	Point string
+	// Boot is /proc/sys/kernel/random/boot_id where the mount was taken.
+	Boot string
+	// Namespace is /proc/self/ns/mnt's link, `mnt:[<inode>]`, where it was taken.
+	Namespace string
+}
+
+var (
+	bootPattern      = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	namespacePattern = regexp.MustCompile(`^mnt:\[\d+\]$`)
+)
+
+// Check refuses a mount whose point is not a pull's, or whose boot or namespace is not
+// in the form the kernel gives it.
+func (m Mount) Check() error {
+	if err := CheckMount(m.Point); err != nil {
 		return err
 	}
+
+	if !bootPattern.MatchString(m.Boot) {
+		return fmt.Errorf("%q is not a boot id", m.Boot)
+	}
+
+	if !namespacePattern.MatchString(m.Namespace) {
+		return fmt.Errorf("%q is not a mount namespace", m.Namespace)
+	}
+
+	return nil
+}
+
+// RecordMount names m as the mount a pull is about to take, durably, before it is
+// taken, with the state directory whose lock the pull holds. Called only under that
+// lock.
+func RecordMount(stateDir string, m Mount) error {
+	if err := m.Check(); err != nil {
+		return err
+	}
+
+	mnt := m.Point
 
 	own, err := filepath.Abs(stateDir)
 	if err != nil {
@@ -550,7 +586,7 @@ func RecordMount(stateDir, mnt string) error {
 
 	// NOTHING IS RECORDED THAT COULD NOT BE READ BACK: a pull mounts only over a record
 	// the next one can act on.
-	payload := own + "\n" + mnt + "\n"
+	payload := own + "\n" + m.Boot + "\n" + m.Namespace + "\n" + mnt + "\n"
 	if strings.ContainsAny(own, "\n\x00") || len(payload) > mountLimit {
 		return fmt.Errorf("the state directory %q cannot be named in a mount's record", own)
 	}
@@ -573,49 +609,50 @@ func RecordMount(stateDir, mnt string) error {
 // account owns or may write, one moved here from another state directory (whose lock
 // is not the one held), or one that names something other than a pull's mount point.
 // THE STATE DIRECTORY IS THE SERVICE ACCOUNT'S, so its word is no proof; the owner is.
-func PendingMount(stateDir string) (string, bool, error) {
+func PendingMount(stateDir string) (Mount, bool, error) {
 	path := filepath.Join(stateDir, MountName)
 
 	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
+		return Mount{}, false, nil
 	}
 
 	if err != nil {
-		return "", false, fmt.Errorf("cannot read %s: %w", path, err)
+		return Mount{}, false, fmt.Errorf("cannot read %s: %w", path, err)
 	}
 
 	defer func() { _ = f.Close() }()
 
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || int64(st.Uid) != int64(mountOwner()) || info.Mode().Perm()&0o022 != 0 {
-		return "", false, fmt.Errorf("%s was not written by this pull's own user alone", path)
+		return Mount{}, false, fmt.Errorf("%s was not written by this pull's own user alone", path)
 	}
 
 	body, err := regularfile.ReadAllLimited(f, path, mountLimit)
 	if err != nil {
-		return "", false, err
+		return Mount{}, false, err
 	}
 
 	lines := strings.Split(string(body), "\n")
-	if len(lines) != 3 || lines[2] != "" {
-		return "", false, fmt.Errorf("%s is not a state directory and a mount point", path)
+	if len(lines) != 5 || lines[4] != "" {
+		return Mount{}, false, fmt.Errorf("%s is not a state directory, a boot, a namespace and a mount point", path)
 	}
 
 	own, err := filepath.Abs(stateDir)
 	if err != nil {
-		return "", false, fmt.Errorf("cannot resolve %s: %w", stateDir, err)
+		return Mount{}, false, fmt.Errorf("cannot resolve %s: %w", stateDir, err)
 	}
 
 	if lines[0] != own {
-		return "", false, fmt.Errorf("%s was written for another state directory", path)
+		return Mount{}, false, fmt.Errorf("%s was written for another state directory", path)
 	}
 
-	if err := CheckMount(lines[1]); err != nil {
-		return "", false, fmt.Errorf("%s: %w", path, err)
+	m := Mount{Boot: lines[1], Namespace: lines[2], Point: lines[3]}
+	if err := m.Check(); err != nil {
+		return Mount{}, false, fmt.Errorf("%s: %w", path, err)
 	}
 
-	return lines[1], true, nil
+	return m, true, nil
 }
 
 // mountOwner is the user a mount's record must be owned by: this process's, which is

@@ -690,9 +690,16 @@ func importRootfs(ctx context.Context, env cli.Env, tools containerTools, stateD
 		return nil, "", false, fmt.Errorf("billet images pull: cannot make the mount point: %w", err)
 	}
 
-	// RECORDED BEFORE IT IS TAKEN: a pull killed while it holds the mount leaves the
-	// next pull or reap its name, and nothing else would find it.
-	if err := containerimage.RecordMount(stateDir, mnt); err != nil {
+	// RECORDED BEFORE IT IS TAKEN, with where it is taken: a pull killed while it holds
+	// the mount leaves the next pull or reap its name, and nothing else would find it.
+	boot, namespace, err := mountOrigin()
+	if err != nil {
+		return nil, "", false, fmt.Errorf("billet images pull: cannot tell where the mount would be taken: %w", err)
+	}
+
+	if err := containerimage.RecordMount(stateDir, containerimage.Mount{
+		Point: mnt, Boot: boot, Namespace: namespace,
+	}); err != nil {
 		return nil, "", false, fmt.Errorf("billet images pull: %w", err)
 	}
 
@@ -725,7 +732,7 @@ func importRootfs(ctx context.Context, env cli.Env, tools containerTools, stateD
 func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun bool) error {
 	record := filepath.Join(stateDir, containerimage.MountName)
 
-	mnt, found, err := containerimage.PendingMount(stateDir)
+	left, found, err := containerimage.PendingMount(stateDir)
 	if err != nil {
 		return fmt.Errorf("could not tell whether a pull left its mount: %w; once nothing a pull made is "+
 			"mounted at the path it names, remove %s", err, record)
@@ -735,8 +742,27 @@ func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun boo
 		return nil
 	}
 
+	mnt := left.Point
+
 	if dryRun {
 		fmt.Fprintf(env.Stdout, "would unmount %s, which a pull that did not finish left\n", mnt)
+
+		return nil
+	}
+
+	gone, err := mountGoneElsewhere(left)
+	if err != nil {
+		return fmt.Errorf("%s, which a pull that did not finish left, may still be mounted: %w; remove %s "+
+			"once it is not", mnt, err, record)
+	}
+
+	if gone != "" {
+		if err := containerimage.ClearMount(stateDir); err != nil {
+			return err
+		}
+
+		fmt.Fprintf(env.Stdout, "%s, which a pull that did not finish left, went with %s; remove %s when "+
+			"nothing else needs it\n", mnt, gone, filepath.Dir(mnt))
 
 		return nil
 	}
@@ -754,6 +780,40 @@ func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun boo
 		"else needs it\n", mnt, filepath.Dir(mnt))
 
 	return nil
+}
+
+// mountGoneElsewhere says whether a recorded mount was taken somewhere this process
+// cannot reach and is proved gone with it, naming how; "" with no error says it was
+// taken here, where ReclaimMount judges it. A MOUNT LIVES IN ITS NAMESPACE until the
+// host next boots: one taken before this boot is gone, and so is one whose namespace
+// no process holds any more (a refresh unit's PrivateTmp, ended with the unit). One
+// whose namespace a process still holds, the host's for a pull run from a shell, is
+// out of reach, and an error says where to run the reap.
+func mountGoneElsewhere(left containerimage.Mount) (string, error) {
+	boot, namespace, err := mountOrigin()
+	if err != nil {
+		return "", fmt.Errorf("cannot tell where this process is: %w", err)
+	}
+
+	if left.Boot != boot {
+		return "the boot it was taken in", nil
+	}
+
+	if left.Namespace == namespace {
+		return "", nil
+	}
+
+	held, err := namespaceHeld(left.Namespace)
+	if err != nil {
+		return "", fmt.Errorf("cannot tell whether its mount namespace %s is still held: %w", left.Namespace, err)
+	}
+
+	if !held {
+		return "its mount namespace, which no process holds any more", nil
+	}
+
+	return "", fmt.Errorf("it was taken in mount namespace %s, which this process is not in; run `sudo billet "+
+		"images reap` from a shell on the host, where a pull run by hand takes its mount", left.Namespace)
 }
 
 // mountAndImport is importRootfs between its mount point and its unmount.

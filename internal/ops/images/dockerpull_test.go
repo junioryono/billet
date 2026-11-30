@@ -98,7 +98,7 @@ func (f *fakeTools) MountReadOnly(_ context.Context, raw, dir string) error {
 	f.mountRaw, f.mountDir = raw, dir
 
 	if f.stateDir != "" {
-		if got, found, err := containerimage.PendingMount(f.stateDir); err != nil || !found || got != dir {
+		if got, found, err := containerimage.PendingMount(f.stateDir); err != nil || !found || got.Point != dir {
 			f.t.Errorf("mounted %s with its record answering %q, %v, %v", dir, got, found, err)
 		}
 	}
@@ -359,6 +359,7 @@ images:
 	}
 
 	usePullSeams(t, fixture.publisher, durablefile.Installer{}, currentRunner)
+	useMountOrigin(t, hereBoot, hereNamespace, false)
 
 	tools := &fakeTools{
 		t: t, imageEnv: fakeImageEnv, completedEnv: fakeImageEnv + "CHROME_BIN=/usr/bin/google-chrome\n",
@@ -801,4 +802,28 @@ func TestTheCompletedEnvironmentIsOneRegularFile(t *testing.T) {
 			t.Errorf("%s answered %v, want %q", name, err, tc.says)
 		}
 	}
+}
+
+// hereBoot and hereNamespace are where the test's pull takes its mounts.
+const (
+	hereBoot      = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"
+	hereNamespace = "mnt:[4026531841]"
+)
+
+// useMountOrigin makes this process's boot and mount namespace boot and ns, and
+// answers held for whether any other namespace is still held.
+func useMountOrigin(t *testing.T, boot, ns string, held bool) {
+	t.Helper()
+
+	origin, holds := mountOrigin, namespaceHeld
+
+	t.Cleanup(func() { mountOrigin, namespaceHeld = origin, holds })
+
+	mountOrigin = func() (string, string, error) { return boot, ns, nil }
+	namespaceHeld = func(string) (bool, error) { return held, nil }
+}
+
+// leftHere is a mount at point, taken where the test's pull takes its own.
+func leftHere(point string) containerimage.Mount {
+	return containerimage.Mount{Point: point, Boot: hereBoot, Namespace: hereNamespace}
 }

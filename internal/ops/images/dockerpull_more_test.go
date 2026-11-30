@@ -876,7 +876,7 @@ func TestAPullRecordsItsMountUntilItIsDown(t *testing.T) {
 		t.Fatal("a pull whose mount would not come down succeeded")
 	}
 
-	if got, found, err := containerimage.PendingMount(d.tools.stateDir); !found || err != nil || got != d.tools.mountDir {
+	if got, found, err := containerimage.PendingMount(d.tools.stateDir); !found || err != nil || got.Point != d.tools.mountDir {
 		t.Fatalf("a mount that would not come down is recorded as %q, %v, %v", got, found, err)
 	}
 }
@@ -889,7 +889,7 @@ func TestAReapTakesDownTheMountAKilledPullLeft(t *testing.T) {
 
 	left := filepath.Join(t.TempDir(), "pull-123", "rootfs")
 
-	if err := containerimage.RecordMount(d.node, left); err != nil {
+	if err := containerimage.RecordMount(d.node, leftHere(left)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -934,7 +934,7 @@ func TestAPullGoesNoFurtherWhileARecordedMountStands(t *testing.T) {
 
 	left := filepath.Join(t.TempDir(), "pull-123", "rootfs")
 
-	if err := containerimage.RecordMount(d.node, left); err != nil {
+	if err := containerimage.RecordMount(d.node, leftHere(left)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -949,7 +949,7 @@ func TestAPullGoesNoFurtherWhileARecordedMountStands(t *testing.T) {
 		t.Fatalf("the pull mounted anyway: %v", d.tools.calls)
 	}
 
-	if got, found, err := containerimage.PendingMount(d.node); got != left || !found || err != nil {
+	if got, found, err := containerimage.PendingMount(d.node); got.Point != left || !found || err != nil {
 		t.Fatalf("the record names %q, %v, %v, want the old mount", got, found, err)
 	}
 
@@ -969,7 +969,7 @@ func TestAPullGoesNoFurtherWhileARecordedMountStands(t *testing.T) {
 		t.Fatalf("a record naming /etc was acted on: reclaimed %q, calls %v", d.tools.reclaimed, d.tools.calls)
 	}
 
-	if err := containerimage.RecordMount(d.node, left); err != nil {
+	if err := containerimage.RecordMount(d.node, leftHere(left)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -996,5 +996,61 @@ func TestADockerPullResolvesARelativeStagingDirectory(t *testing.T) {
 
 	if !filepath.IsAbs(d.tools.mountDir) {
 		t.Fatalf("the pull mounted at %q", d.tools.mountDir)
+	}
+}
+
+// A MOUNT TAKEN ELSEWHERE IS JUDGED BY WHERE: one taken before this boot, or in a mount
+// namespace no process holds any more, went with it and its record is cleared without
+// asking docker's host to unmount anything; one in a namespace still held, out of this
+// process's reach, keeps its record and stops the pull, saying where to run the reap.
+func TestAMountTakenElsewhereIsJudgedByWhere(t *testing.T) {
+	left := filepath.Join(t.TempDir(), "pull-123", "rootfs")
+
+	for name, tc := range map[string]struct {
+		mount   containerimage.Mount
+		held    bool
+		cleared bool
+		says    string
+	}{
+		"another boot": {
+			mount:   containerimage.Mount{Point: left, Boot: "11111111-2222-3333-4444-555555555555", Namespace: hereNamespace},
+			held:    true,
+			cleared: true,
+		},
+		"a namespace nobody holds": {
+			mount:   containerimage.Mount{Point: left, Boot: hereBoot, Namespace: "mnt:[4026532999]"},
+			cleared: true,
+		},
+		"a namespace still held": {
+			mount: containerimage.Mount{Point: left, Boot: hereBoot, Namespace: "mnt:[4026532999]"},
+			held:  true,
+			says:  "run `sudo billet images reap` from a shell on the host",
+		},
+	} {
+		d := newDockerPull(t, "")
+		useMountOrigin(t, hereBoot, hereNamespace, tc.held)
+
+		if err := containerimage.RecordMount(d.node, tc.mount); err != nil {
+			t.Fatal(err)
+		}
+
+		err := d.pull(t)
+
+		_, found, rerr := containerimage.PendingMount(d.node)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+
+		if tc.cleared {
+			if err != nil || found {
+				t.Errorf("%s: the pull answered %v with the record still there %v", name, err, found)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tc.says) || !found {
+			t.Errorf("%s: the pull answered %v, the record kept %v", name, err, found)
+		}
+
+		if d.tools.reclaimed != "" {
+			t.Errorf("%s: a mount taken elsewhere was taken down here", name)
+		}
 	}
 }
