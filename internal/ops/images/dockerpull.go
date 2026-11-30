@@ -298,6 +298,8 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 		}
 	}()
 
+	reclaimMount(ctx, env, tools, cfg.Node.StateDir, false)
+
 	if err := sweepPullContainers(ctx, env, tools, deployment, false); err != nil {
 		return fmt.Errorf("billet images pull: %w", err)
 	}
@@ -532,7 +534,7 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 	// say so.
 	made = append(made, importTag)
 
-	imageEnv, id, mounted, err := importRootfs(ctx, env, tools, raw, dir, importLabels, importTag)
+	imageEnv, id, mounted, err := importRootfs(ctx, env, tools, cfg.Node.StateDir, raw, dir, importLabels, importTag)
 	if mounted {
 		// A MOUNT THAT WOULD NOT COME DOWN KEEPS ITS STAGING: removing the tree under it
 		// would walk into the image.
@@ -666,12 +668,18 @@ func recordNames(rec containerimage.Record, name, generation string) bool {
 // mounted" would leave the image mounted under a tree about to be removed. An unmount
 // of nothing is no error. ON A CONTEXT OF ITS OWN: a cancelled pull still owes the
 // host its mount.
-func importRootfs(ctx context.Context, env cli.Env, tools containerTools, raw, dir string,
+func importRootfs(ctx context.Context, env cli.Env, tools containerTools, stateDir, raw, dir string,
 	labels map[string]string, tag string,
 ) ([]string, string, bool, error) {
 	mnt := filepath.Join(dir, "rootfs")
 	if err := os.Mkdir(mnt, 0o700); err != nil {
 		return nil, "", false, fmt.Errorf("billet images pull: cannot make the mount point: %w", err)
+	}
+
+	// RECORDED BEFORE IT IS TAKEN: a pull killed while it holds the mount leaves the
+	// next pull or reap its name, and nothing else would find it.
+	if err := containerimage.RecordMount(stateDir, mnt); err != nil {
+		return nil, "", false, fmt.Errorf("billet images pull: %w", err)
 	}
 
 	imageEnv, id, err := mountAndImport(ctx, env, tools, raw, mnt, labels, tag)
@@ -680,13 +688,60 @@ func importRootfs(ctx context.Context, env cli.Env, tools containerTools, raw, d
 	defer cancel()
 
 	// A MOUNT THAT WOULD NOT COME DOWN FAILS THE PULL: it holds the raw image, which its
-	// staging may not be removed from under, and nothing else would find it.
+	// staging may not be removed from under, and its record stays for the next pull.
 	if uerr := tools.Unmount(uctx, mnt); uerr != nil {
 		return nil, "", true, errors.Join(err, fmt.Errorf("billet images pull: %s may still be mounted, so "+
 			"its staging is kept and nothing is recorded; unmount it: %w", mnt, uerr))
 	}
 
+	if cerr := containerimage.ClearMount(stateDir); cerr != nil {
+		fmt.Fprintf(env.Stdout, "warning: %v; the next pull or reap finds the mount already down\n", cerr)
+	}
+
 	return imageEnv, id, false, err
+}
+
+// reclaimMount takes down the mount a pull recorded and never proved down, as a pull
+// killed while it held one leaves it, and says so. Under the record's lock, which every
+// pull holds for its whole run, so the mount is no live pull's. Could-not-tell is
+// reported, never read as nothing mounted. Its staging is left for the operator: the
+// record names a path, and a path is not proof of what is under it.
+func reclaimMount(ctx context.Context, env cli.Env, tools containerTools, stateDir string, dryRun bool) {
+	mnt, found, err := containerimage.PendingMount(stateDir)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "warning: could not tell whether a pull left its mount: %v\n", err)
+
+		return
+	}
+
+	if !found {
+		return
+	}
+
+	if dryRun {
+		fmt.Fprintf(env.Stdout, "would unmount %s, which a pull that did not finish left\n", mnt)
+
+		return
+	}
+
+	uctx, cancel := cleanupContext(ctx)
+	defer cancel()
+
+	if err := tools.Unmount(uctx, mnt); err != nil {
+		fmt.Fprintf(env.Stdout, "warning: %s, which a pull that did not finish left, may still be mounted; "+
+			"unmount it: %v\n", mnt, err)
+
+		return
+	}
+
+	if err := containerimage.ClearMount(stateDir); err != nil {
+		fmt.Fprintf(env.Stdout, "warning: %v\n", err)
+
+		return
+	}
+
+	fmt.Fprintf(env.Stdout, "unmounted %s, which a pull that did not finish left; remove %s when nothing "+
+		"else needs it\n", mnt, filepath.Dir(mnt))
 }
 
 // mountAndImport is importRootfs between its mount point and its unmount.

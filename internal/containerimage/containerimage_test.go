@@ -382,3 +382,49 @@ func TestAWithdrawnImageIsSkippedAndStillRecorded(t *testing.T) {
 		t.Fatal("withdrawing what is not recorded was not refused")
 	}
 }
+
+// THE MOUNT'S RECORD names only a pull's mount point, and reads back what was written;
+// anything else in it is could-not-tell, never nothing.
+func TestTheMountRecordNamesOnlyAPullsMountPoint(t *testing.T) {
+	dir := t.TempDir()
+
+	if _, found, err := PendingMount(dir); found || err != nil {
+		t.Fatalf("no record answered %v, %v", found, err)
+	}
+
+	for _, bad := range []string{"relative/pull-1/rootfs", "/srv/pull-1/rootfs/", "/srv/other/rootfs",
+		"/srv/pull-1/etc", "/srv/pull-1/../rootfs", "/etc"} {
+		if err := RecordMount(dir, bad); err == nil {
+			t.Errorf("%q was recorded as a mount point", bad)
+		}
+	}
+
+	for _, good := range []string{"/srv/staging/pull-9/rootfs", "/srv/staging/sideload-9/rootfs"} {
+		if err := RecordMount(dir, good); err != nil {
+			t.Fatal(err)
+		}
+
+		if got, found, err := PendingMount(dir); got != good || !found || err != nil {
+			t.Fatalf("recorded %q, read %q, %v, %v", good, got, found, err)
+		}
+	}
+
+	for _, bad := range []string{"/etc\n", "/srv/staging/pull-9/rootfs\n/srv/staging/pull-8/rootfs\n",
+		"/srv/staging/pull-9/rootfs"} {
+		if err := os.WriteFile(filepath.Join(dir, MountName), []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, _, err := PendingMount(dir); err == nil {
+			t.Errorf("a record holding %q was read as one mount point", bad)
+		}
+	}
+
+	if err := ClearMount(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, found, err := PendingMount(dir); found || err != nil {
+		t.Fatalf("a cleared record answered %v, %v", found, err)
+	}
+}

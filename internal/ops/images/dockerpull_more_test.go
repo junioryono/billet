@@ -853,3 +853,76 @@ func TestABaseOfAWithdrawnGenerationIsSwept(t *testing.T) {
 		t.Fatalf("the reap removed %v, want the base", d.tools.removed)
 	}
 }
+
+// A MOUNT IS RECORDED BEFORE IT IS TAKEN AND FORGOTTEN ONLY ONCE IT IS DOWN: the fake
+// checks the record as it mounts, and a mount that would not come down keeps it.
+func TestAPullRecordsItsMountUntilItIsDown(t *testing.T) {
+	d := newDockerPull(t, "")
+	d.tools.stateDir = d.node
+
+	if err := d.pull(t); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, found, err := containerimage.PendingMount(d.tools.stateDir); found || err != nil {
+		t.Fatalf("a mount proved down is still recorded: %v, %v", found, err)
+	}
+
+	d = newDockerPull(t, "")
+	d.tools.stateDir = d.node
+	d.tools.unmountErr = errors.New("umount: target is busy")
+
+	if err := d.pull(t); err == nil {
+		t.Fatal("a pull whose mount would not come down succeeded")
+	}
+
+	if got, found, err := containerimage.PendingMount(d.tools.stateDir); !found || err != nil || got != d.tools.mountDir {
+		t.Fatalf("a mount that would not come down is recorded as %q, %v, %v", got, found, err)
+	}
+}
+
+// A MOUNT A KILLED PULL LEFT IS TAKEN DOWN BY THE NEXT REAP, and its record with it; a
+// dry run only says so, and one that will not come down keeps its record.
+func TestAReapTakesDownTheMountAKilledPullLeft(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261122060004", time.Now(), nil)
+
+	stateDir := d.node
+	left := filepath.Join(t.TempDir(), "pull-123", "rootfs")
+
+	if err := containerimage.RecordMount(stateDir, left); err != nil {
+		t.Fatal(err)
+	}
+
+	reap := func(args ...string) {
+		t.Helper()
+
+		if err := cmdImagesReap(t.Context(), processEnv(), append([]string{"--config", d.fixture.cfgPath}, args...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reap("--dry-run")
+
+	if d.tools.unmountDir != "" {
+		t.Fatalf("a dry run unmounted %s", d.tools.unmountDir)
+	}
+
+	d.tools.unmountErr = errors.New("umount: target is busy")
+	reap()
+
+	if _, found, err := containerimage.PendingMount(stateDir); !found || err != nil {
+		t.Fatalf("a mount that would not come down lost its record: %v", err)
+	}
+
+	d.tools.unmountErr = nil
+	reap()
+
+	if d.tools.unmountDir != left {
+		t.Fatalf("the reap unmounted %q, want %q", d.tools.unmountDir, left)
+	}
+
+	if _, found, err := containerimage.PendingMount(stateDir); found || err != nil {
+		t.Fatalf("a mount taken down is still recorded: %v, %v", found, err)
+	}
+}

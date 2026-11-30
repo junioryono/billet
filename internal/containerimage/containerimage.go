@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -523,4 +524,83 @@ func lock(ctx context.Context, stateDir string) (*os.File, func() error, error) 
 	return f, func() error {
 		return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
 	}, nil
+}
+
+// MountName is the file under a node's state directory naming the mount a pull holds
+// while it reads billet's guest image: written before the mount is taken and removed
+// once it is proved down, so a pull killed between the two leaves the next pull or
+// reap the one mount to take down.
+const MountName = "container-images.mount"
+
+// mountLimit bounds a read of the mount's file, which holds one path.
+const mountLimit = 4096
+
+// RecordMount names mnt as the mount a pull is about to take, durably, before it is
+// taken. Called only under the record's lock.
+func RecordMount(stateDir, mnt string) error {
+	if err := CheckMount(mnt); err != nil {
+		return err
+	}
+
+	_, err := durablefile.Installer{}.Install(stateDir, MountName, 0o600, func(w io.Writer) error {
+		_, err := io.WriteString(w, mnt+"\n")
+
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("cannot record the mount %s will take: %w", mnt, err)
+	}
+
+	return nil
+}
+
+// PendingMount returns the mount a pull recorded and did not prove down. No file
+// answers false with no error; a file that cannot be read, or names something that
+// is not a pull's mount point, is an error: could not tell.
+func PendingMount(stateDir string) (string, bool, error) {
+	path := filepath.Join(stateDir, MountName)
+
+	body, err := regularfile.ReadFile(path, mountLimit, regularfile.Options{NoFollow: true})
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+
+	if err != nil {
+		return "", false, fmt.Errorf("cannot read %s: %w", path, err)
+	}
+
+	mnt, rest, found := bytes.Cut(body, []byte("\n"))
+	if !found || len(rest) != 0 {
+		return "", false, fmt.Errorf("%s is not one line", path)
+	}
+
+	if err := CheckMount(string(mnt)); err != nil {
+		return "", false, fmt.Errorf("%s: %w", path, err)
+	}
+
+	return string(mnt), true, nil
+}
+
+// ClearMount removes the record of a mount, once it is proved down.
+func ClearMount(stateDir string) error {
+	if err := os.Remove(filepath.Join(stateDir, MountName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("cannot clear the record of a mount: %w", err)
+	}
+
+	return nil
+}
+
+// CheckMount refuses a path that is not a pull's mount point, `<staging>/pull-*/rootfs`
+// or `<staging>/sideload-*/rootfs`, absolute and clean: the one shape a pull makes,
+// and the only one a later pull may take down on the file's word.
+func CheckMount(mnt string) error {
+	parent := filepath.Base(filepath.Dir(mnt))
+	pulls := strings.HasPrefix(parent, "pull-") || strings.HasPrefix(parent, "sideload-")
+
+	if !filepath.IsAbs(mnt) || filepath.Clean(mnt) != mnt || filepath.Base(mnt) != "rootfs" || !pulls ||
+		strings.ContainsAny(mnt, "\n\x00") {
+		return fmt.Errorf("%q is not a pull's mount point", mnt)
+	}
+
+	return nil
 }

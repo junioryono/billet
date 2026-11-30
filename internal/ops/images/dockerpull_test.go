@@ -56,6 +56,8 @@ type fakeTools struct {
 	envFIFO bool
 	// unmountErr fails every unmount.
 	unmountErr error
+	// stateDir, when set, is where a mount must be recorded before it is taken.
+	stateDir string
 	// inspectEdit changes what docker reads back, as a CLI that read a change
 	// differently would.
 	inspectEdit func(*imageConfig)
@@ -90,6 +92,12 @@ type fakeTools struct {
 func (f *fakeTools) MountReadOnly(_ context.Context, raw, dir string) error {
 	f.calls = append(f.calls, "mount")
 	f.mountRaw, f.mountDir = raw, dir
+
+	if f.stateDir != "" {
+		if got, found, err := containerimage.PendingMount(f.stateDir); err != nil || !found || got != dir {
+			f.t.Errorf("mounted %s with its record answering %q, %v, %v", dir, got, found, err)
+		}
+	}
 
 	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o700); err != nil {
 		return err
