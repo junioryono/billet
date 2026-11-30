@@ -17,6 +17,20 @@ What a Docker node making its runner container from billet's published guest ima
 
 The import is the host's disk. `dockerd` spends a core while it imports. The same 6 GiB tree (half random, half zeros) took 92 s through `docker import` (61 s of `dockerd` CPU) and 102 s through `docker load` of an uncompressed docker-archive (14 s), so loading an archive would not have been faster here.
 
+## A completion
+
+The same pull with `images.accept: [firefox]`, the smallest of the five:
+
+| Phase | Measured |
+|---|---|
+| Base import | as above, tagged `…-base` and labelled `sh.billet.image.base` |
+| Completion | the image's `/opt/billet/complete/run firefox` in an unprivileged container of the base, as root in it, with the image's tests; it reported `installed=firefox 161.0` and exited 0 |
+| Flatten | `docker export` of the completed container into `docker import`, about 38 minutes |
+| Whole pull | 6,781 s |
+| Free space | 219,116 MiB at the start, 72,549 MiB at the lowest |
+
+The flattened image is 53.1 GB in `docker images`, against 52 GB without Firefox, so the completer's `chmod -R` of `/opt` and `/usr/share` is not kept twice. In it, `firefox --version` answers `Mozilla Firefox 161.0`, `geckodriver` is on the path and `GECKOWEBDRIVER` is set, from the environment the completer wrote again. `billet images list` then named the new image `@verified` with `firefox 161.0`, and `billet images reap --keep 1` removed the older record, whose image docker no longer had. `hosted-toolset` passed on the completed image as well.
+
 ## The image
 
 A container of the recorded image, run as it runs a job:
