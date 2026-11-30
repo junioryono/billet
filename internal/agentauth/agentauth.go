@@ -1,6 +1,8 @@
 // Package agentauth is the words a workspace's guest and its node share for the
 // agent's own authentication (ADR-017, #513): the owner a credential home belongs
-// to, the home a guest mounts, and the model credential a key helper prints.
+// to, the home a guest mounts, and the model credential a key helper prints; and for
+// the repository token billet mints the workspace (#512), which its git credential
+// helper prints.
 //
 // THE AGENT'S CREDENTIALS ARE ITS USER'S, AND BILLET NEVER HANDLES A SIGN-IN. A
 // subscription user signs in through the agent's own flow, into a home only their

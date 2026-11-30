@@ -196,8 +196,8 @@ func controllerOver(
 	wire := &scriptedWire{epoch: epoch, incarnation: "inc-1", found: true, running: true}
 
 	ctl, err := workspacectl.New(a, wire, &config.WorkspacesConfig{GoldenImages: []string{"img"}},
-		ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond)},
-			opts...)...)
+		ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
+			workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
 	if err != nil {
 		t.Fatalf("workspacectl.New: %v", err)
 	}

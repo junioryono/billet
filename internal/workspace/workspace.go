@@ -205,9 +205,15 @@ type Workspace struct {
 	ID           string
 	Owner        string
 	Organisation string
-	Repository   string
-	Name         string
-	GoldenID     string
+	// OwnerID and OrganisationID are the owner's and the organisation's GitHub ids,
+	// resolved and proved when the workspace was created (#512): every later proof
+	// that the owner may write is by these, never the logins, which can be renamed
+	// and taken. Zero is a row from before they were recorded.
+	OwnerID        int64
+	OrganisationID int64
+	Repository     string
+	Name           string
+	GoldenID       string
 	// Volume is the block image holding the checkout, and VolumeHolder the one
 	// compute or generation that may attach it.
 	Volume       string

@@ -7,16 +7,17 @@
 -- name: InsertWorkspace :exec
 INSERT INTO workspaces
    (id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
-    epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at)
+    epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at,
+    owner_id, organisation_id)
 VALUES (@id, @owner, @organisation, @repository, @name, @golden_id, @volume, @volume_holder,
         @state, 0, @current_compute, @forked_from, @fork_view, @branch, @created_by,
-        @created_at, @updated_at);
+        @created_at, @updated_at, @owner_id, @organisation_id);
 
 -- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at
+       updated_at, destroyed_at, owner_id, organisation_id
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -25,7 +26,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at
+       updated_at, destroyed_at, owner_id, organisation_id
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -37,7 +38,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at
+       updated_at, destroyed_at, owner_id, organisation_id
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;

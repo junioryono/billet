@@ -81,6 +81,11 @@ type Onboarding struct {
 
 // OnboardOptions configures the manifest flow.
 type OnboardOptions struct {
+	// Role is which App this onboarding creates: the zero value is the runner App,
+	// and RoleWorkspaces a target's workspaces App (#512), whose manifest and whose
+	// verified permissions are the workspaces set. Actions applies to the runner App
+	// alone.
+	Role AppRole
 	// Actions is how much of the `actions` permission to ask for: read for a
 	// deployment that publishes caches from a default branch, write for one that
 	// re-runs a job billet disrupted.
@@ -153,6 +158,11 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*Onboarding, error) {
 
 	if opts.Log == nil {
 		return nil, fmt.Errorf("github: OnboardOptions.Log is required")
+	}
+
+	// A WORKSPACES APP HOLDS ITS OWN SET EXACTLY, and `actions` is not in it.
+	if opts.Role == RoleWorkspaces && opts.Actions != ActionsNone {
+		return nil, fmt.Errorf("github: a workspaces App asks for no actions permission")
 	}
 
 	if opts.OnAppCreated == nil {
@@ -640,6 +650,10 @@ func (f *onboardFlow) install(ctx context.Context, app *App) (*Installation, err
 // recoverable: fix the permissions on GitHub and re-run `billet check`.
 func (f *onboardFlow) verify(inst *Installation) (*Installation, error) {
 	problems := inst.PermissionMismatches(f.opts.Target.Scope(), f.opts.Actions)
+	if f.opts.Role == RoleWorkspaces {
+		problems = inst.WorkspacesPermissionMismatches()
+	}
+
 	if len(problems) == 0 {
 		return inst, nil
 	}
@@ -704,6 +718,9 @@ func (f *onboardFlow) openOrPrint(ctx context.Context, target string) {
 func (f *onboardFlow) handleStart(w http.ResponseWriter, _ *http.Request) {
 	manifest := NewManifest(f.opts.Name, f.base+"/callback", f.base+"/installed",
 		f.opts.Target.Scope(), f.opts.Actions)
+	if f.opts.Role == RoleWorkspaces {
+		manifest = NewWorkspacesManifest(f.opts.Name, f.base+"/callback", f.base+"/installed")
+	}
 
 	encoded, err := json.Marshal(manifest)
 	if err != nil {

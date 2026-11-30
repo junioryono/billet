@@ -47,4 +47,7 @@ type GitHubConfig struct {
 	// Weight is this target's claim on contended room, against the other targets
 	// waiting for it (TargetWeights). Zero is no weight written.
 	Weight int `yaml:"weight,omitempty"`
+	// WorkspacesApp is the second App this target's workspaces push and open pull
+	// requests through (#512); nil when the target serves no workspace.
+	WorkspacesApp *WorkspacesAppConfig `yaml:"workspaces_app,omitempty"`
 }

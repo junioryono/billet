@@ -55,6 +55,9 @@ type GitHubTarget struct {
 	// PrivateKeyPath is where this target's App key lives, when the deployment
 	// keeps keys in files.
 	PrivateKeyPath string
+	// WorkspacesApp is the target's workspaces App, nil when it has none. A copy, so
+	// a reader cannot reach back into the parsed config.
+	WorkspacesApp *WorkspacesAppConfig
 }
 
 // Scope reports whether this target is an organization or a repository.
@@ -130,7 +133,14 @@ func (t GitHubTarget) KeyName(base string) string {
 
 // targetOf views one block as a target.
 func targetOf(name string, g *GitHubConfig) GitHubTarget {
+	var ws *WorkspacesAppConfig
+	if g.WorkspacesApp != nil {
+		copied := *g.WorkspacesApp
+		ws = &copied
+	}
+
 	return GitHubTarget{
+		WorkspacesApp:  ws,
 		Name:           name,
 		Org:            g.Org,
 		Repository:     g.Repository,
@@ -515,6 +525,8 @@ func (g *GitHubConfig) validate(where string) []error {
 			"install it", where))
 	}
 
+	errs = append(errs, validateWorkspacesApp(where, g.WorkspacesApp, g.AppID)...)
+
 	return errs
 }
 
@@ -540,7 +552,7 @@ func (c *Config) validateTargetKeyPaths() []error {
 			}
 		}
 
-		return errs
+		return append(errs, c.validateWorkspacesAppKeyPaths(map[string]string{})...)
 	}
 
 	// ONE KEY FILE PER TARGET. Two targets naming one path would load one App's
@@ -581,7 +593,9 @@ func (c *Config) validateTargetKeyPaths() []error {
 		}
 	}
 
-	return errs
+	// AFTER EVERY RUNNER KEY IS IN THE MAP, so a workspaces key naming any target's
+	// App key is refused whichever block was written first.
+	return append(errs, c.validateWorkspacesAppKeyPaths(keyPaths)...)
 }
 
 // validateTierTargets checks that every tier names a target the config

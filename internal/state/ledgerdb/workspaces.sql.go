@@ -112,10 +112,11 @@ const insertWorkspace = `-- name: InsertWorkspace :exec
 
 INSERT INTO workspaces
    (id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
-    epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at)
+    epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at,
+    owner_id, organisation_id)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
         $9, 0, $10, $11, $12, $13, $14,
-        $15, $16)
+        $15, $16, $17, $18)
 `
 
 type InsertWorkspaceParams struct {
@@ -135,6 +136,8 @@ type InsertWorkspaceParams struct {
 	CreatedBy      string
 	CreatedAt      string
 	UpdatedAt      string
+	OwnerID        int64
+	OrganisationID int64
 }
 
 // Workspaces, their compute leases, generations and views (migration 86, ADR-017).
@@ -160,6 +163,8 @@ func (q *Queries) InsertWorkspace(ctx context.Context, arg InsertWorkspaceParams
 		arg.CreatedBy,
 		arg.CreatedAt,
 		arg.UpdatedAt,
+		arg.OwnerID,
+		arg.OrganisationID,
 	)
 	return err
 }
@@ -507,7 +512,7 @@ const listOpenWorkspaces = `-- name: ListOpenWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at
+       updated_at, destroyed_at, owner_id, organisation_id
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -549,6 +554,8 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DestroyedAt,
+			&i.OwnerID,
+			&i.OrganisationID,
 		); err != nil {
 			return nil, err
 		}
@@ -729,7 +736,7 @@ const listWorkspaces = `-- name: ListWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at
+       updated_at, destroyed_at, owner_id, organisation_id
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -777,6 +784,8 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.DestroyedAt,
+			&i.OwnerID,
+			&i.OrganisationID,
 		); err != nil {
 			return nil, err
 		}
@@ -826,7 +835,7 @@ const readWorkspace = `-- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at
+       updated_at, destroyed_at, owner_id, organisation_id
   FROM workspaces WHERE id = $1
 `
 
@@ -858,6 +867,8 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.DestroyedAt,
+		&i.OwnerID,
+		&i.OrganisationID,
 	)
 	return i, err
 }

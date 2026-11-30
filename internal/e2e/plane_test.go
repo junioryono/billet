@@ -903,7 +903,11 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	// few seconds in a deployment.
 	steering.Workspaces = append(steering.Workspaces,
 		workspacectl.WithInterval(100*time.Millisecond, 500*time.Millisecond),
-		workspacectl.WithAbsence(100*time.Millisecond, time.Second))
+		workspacectl.WithAbsence(100*time.Millisecond, time.Second),
+		// THE STACK RUNS NO GITHUB OF WORKSPACES: fakeactions stands in for the
+		// scale-set API alone, so the owner's write access is granted here, and its
+		// proof is internal/github's and app's to test (#512).
+		workspacectl.WithWriteAccess(grantedWriteAccess{}))
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))
 	}

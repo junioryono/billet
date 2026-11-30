@@ -320,6 +320,8 @@ type Workspace struct {
 	CreatedAt      string
 	UpdatedAt      string
 	DestroyedAt    string
+	OwnerID        int64
+	OrganisationID int64
 }
 
 type WorkspaceCompute struct {

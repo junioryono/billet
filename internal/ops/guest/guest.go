@@ -5,9 +5,11 @@
 // exits 0 on every path the node's contract names, and the guest's agent ignores
 // their status besides.
 //
-// `billet guest home` mounts and unmounts a workspace owner's credential home, and
+// `billet guest home` mounts and unmounts a workspace owner's credential home,
 // `billet guest model-credential` is the key helper an agent runs for its model
-// credential (#513). Those do fail, because what calls them acts on the answer.
+// credential (#513), and `billet guest repository-token` is git's credential helper
+// for the workspace's repository (#512). Those do fail, because what calls them acts
+// on the answer.
 package guest
 
 import (
@@ -66,11 +68,13 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return home(ctx, env, args[1:])
 		case "model-credential":
 			return modelCredential(ctx, env, args[1:])
+		case "repository-token":
+			return repositoryToken(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve|home|model-credential> [flags] " +
-		"(run inside a job's or a workspace's VM)")
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|home|model-credential|repository-token> " +
+		"[flags] (run inside a job's or a workspace's VM)")
 }
 
 // home is `billet guest home mount|unmount`.
@@ -192,6 +196,89 @@ func modelCredential(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	return agentguest.Print(env.Stdout, cred, *format, time.Now())
+}
+
+// The two shapes `billet guest repository-token` prints in.
+const (
+	formatGitCredential = "git-credential"
+	formatToken         = "token"
+)
+
+// repositoryToken is `billet guest repository-token`: git's credential helper for
+// the workspace's repository, configured as
+//
+//	git config --global credential.https://github.com.helper '!billet guest repository-token'
+//
+// git runs it with `get`, `store` or `erase` and its description of the credential
+// on stdin; only `get` answers, and only for https://github.com and the token's
+// repository. --format token prints the bare token instead, for GH_TOKEN. The token
+// is read fresh from the metadata service on every call, so one its node replaced is
+// the one printed.
+func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest repository-token", env.Stdout)
+	format := fs.String("format", formatGitCredential, "how to answer: "+formatGitCredential+
+		" (git's credential helper protocol, the operation as the argument) or "+formatToken+
+		" (the bare token on one line)")
+	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
+
+	if err := cli.ParseWithArgs(fs, args, 1); err != nil {
+		return err
+	}
+
+	var req agentguest.CredentialRequest
+
+	switch *format {
+	case formatToken:
+		if fs.NArg() != 0 {
+			return errors.New("--format token takes no operation")
+		}
+	case formatGitCredential:
+		if fs.NArg() != 1 {
+			return errors.New("git's credential helper is run with one operation: get, store or erase")
+		}
+
+		switch fs.Arg(0) {
+		case "store", "erase":
+			// NOTHING TO KEEP OR FORGET: the node is the token's one source.
+			return nil
+		case "get":
+		default:
+			return errors.New("git's credential helper is run with get, store or erase")
+		}
+
+		if env.Stdin == nil {
+			return errors.New("git's description of the credential arrives on stdin, and there is none")
+		}
+
+		var err error
+		if req, err = agentguest.ReadCredentialRequest(env.Stdin); err != nil {
+			return err
+		}
+
+		// A REQUEST FOR ANYWHERE ELSE IS ANSWERED WITH NOTHING, before the metadata
+		// service is asked, so git asks its next helper.
+		if !req.ForGitHub() {
+			return nil
+		}
+	default:
+		return fmt.Errorf("--format is %s or %s", formatGitCredential, formatToken)
+	}
+
+	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataRepositoryToken)
+	if err != nil {
+		return fmt.Errorf("read this guest's repository token: %w", err)
+	}
+
+	tok, err := agentauth.ParseRepositoryToken(doc)
+	if err != nil {
+		return err
+	}
+
+	if *format == formatToken {
+		return agentguest.PrintRepositoryToken(env.Stdout, tok, time.Now())
+	}
+
+	return agentguest.AnswerGitCredential(env.Stdout, req, tok, time.Now())
 }
 
 // attachServe is `billet guest attach-serve`, the terminal server the image's unit starts on a tier

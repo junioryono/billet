@@ -191,6 +191,13 @@ func KeyFilePaths(cfg *config.Config) []string {
 		if target.PrivateKeyPath != "" {
 			paths = append(paths, target.PrivateKeyPath)
 		}
+
+		// A WORKSPACES APP'S KEY IS READ BY THE SAME SERVICE (#512), so it is handed
+		// over and kept standing as the App key is; one that is absent is skipped by
+		// the hand-over and refuses workspaces alone.
+		if w := target.WorkspacesApp; w != nil && w.PrivateKeyPath != "" {
+			paths = append(paths, w.PrivateKeyPath)
+		}
 	}
 
 	return paths

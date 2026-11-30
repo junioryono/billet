@@ -107,7 +107,8 @@ func createWorkspace(t *testing.T, a *Allocator, g workspace.Golden, name string
 	t.Helper()
 
 	ws, c, err := a.CreateWorkspace(t.Context(), CreateRequest{
-		Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: name, GoldenID: g.ID, CreatedBy: "test",
+		Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, Repository: "acme/test",
+		Name: name, GoldenID: g.ID, CreatedBy: "test",
 	})
 	if err != nil {
 		t.Fatalf("CreateWorkspace %s: %v", name, err)
@@ -244,7 +245,7 @@ func TestConcurrentWorkspaceCreatesNeverOvercommit(t *testing.T) {
 			defer wg.Done()
 
 			_, _, err := a.CreateWorkspace(t.Context(), CreateRequest{
-				Owner: "octocat", Organisation: "acme", Repository: "acme/test",
+				Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, Repository: "acme/test",
 				Name: "ws-" + strings.Repeat("a", i+1), GoldenID: g.ID, CreatedBy: "test",
 			})
 
@@ -290,7 +291,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		}
 
 		_, _, err := a.CreateWorkspace(t.Context(), CreateRequest{
-			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "stale", GoldenID: g.ID,
+			Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, Repository: "acme/test", Name: "stale", GoldenID: g.ID,
 			CreatedBy: "test",
 		})
 		if !errors.Is(err, ErrNoCapacity) {
@@ -318,7 +319,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		}
 
 		_, _, err = a.CreateWorkspace(t.Context(), CreateRequest{
-			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "none", GoldenID: g.ID,
+			Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, Repository: "acme/test", Name: "none", GoldenID: g.ID,
 			CreatedBy: "test",
 		})
 		if !errors.Is(err, ErrNoCapacity) {
@@ -359,7 +360,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		}
 
 		req := CreateRequest{
-			Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "elsewhere", GoldenID: g.ID,
+			Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, Repository: "acme/test", Name: "elsewhere", GoldenID: g.ID,
 			CreatedBy: "test",
 		}
 
