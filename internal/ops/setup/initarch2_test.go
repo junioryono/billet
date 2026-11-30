@@ -1,0 +1,30 @@
+package setup
+
+import (
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// --arch IS FOR ANOTHER MACHINE'S DOCKER OR FIRECRACKER BLOCK ONLY: on a
+// generation for this machine, whose node registers its own, a stated one would
+// make tiers that place nowhere, so it is refused; and the re-emit an emission
+// prints states it again.
+func TestArchIsOnlyForAnotherMachineAndTravelsWithTheReEmit(t *testing.T) {
+	onAReferenceMac(t)
+
+	local := []string{"--config", filepath.Join(t.TempDir(), "billet.yaml"), "--org", "acme",
+		"--runner-group", testTrialGroup, "--workflow", testTrialWorkflow, "--arch", "x64"}
+
+	var err error
+	_ = captureStderr(t, func() { _ = capture(t, func() { err = Init(t.Context(), processEnv(), local) }) })
+	if err == nil || !strings.Contains(err.Error(), "another machine") {
+		t.Errorf("--arch on a generation for this machine was not refused: %v", err)
+	}
+
+	flags := generationFlags(generationInputs{org: "acme", provider: "docker", arch: "x64"})
+	if i := slices.Index(flags, "--arch"); i < 0 || i+1 >= len(flags) || flags[i+1] != "x64" {
+		t.Errorf("the re-emit dropped --arch: %v", flags)
+	}
+}
