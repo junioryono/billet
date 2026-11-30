@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // workspacesYAML is validConfig with a `server.workspaces` block.
@@ -27,17 +29,32 @@ network:
   preview_ports: [3000, 8080]
 `
 
-// A GOOD BLOCK LOADS, its network reaching what reads it, now that a backend runs
-// workspaces (#976).
-func TestAGoodWorkspacesBlockLoads(t *testing.T) {
+// A FORK IS NOT YET MADE UNIQUE BEFORE IT RUNS, so even a good block is refused,
+// naming where that is tracked, and nothing a user writes turns workspaces on; the
+// refusal is the only error a good block gets.
+func TestAWorkspacesBlockIsRefusedUntilAForkIsMadeUnique(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	_, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
+	if err == nil || !strings.Contains(err.Error(), "not yet made unique") || !strings.Contains(err.Error(), "#938") {
+		t.Fatalf("a good workspaces block loaded with %v, want a refusal naming #938", err)
 	}
 
-	n := cfg.Server.Workspaces.Network
+	if strings.Count(err.Error(), "server.workspaces") != 1 {
+		t.Errorf("a good block was refused for more than the barrier: %v", err)
+	}
+}
+
+// A GOOD BLOCK'S NETWORK READS AS IT WAS WRITTEN.
+func TestAWorkspacesNetworkDecodes(t *testing.T) {
+	t.Parallel()
+
+	var w WorkspacesConfig
+	if err := yaml.Unmarshal([]byte(goodWorkspaces), &w); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+
+	n := w.Network
 	if n == nil || n.Egress == nil || len(n.Egress.Allow) != 3 || n.Egress.Allow[1] != "*.example.com" ||
 		len(n.PreviewPorts) != 2 || n.PreviewPorts[1] != 8080 {
 		t.Errorf("the network read as %+v", n)
@@ -62,8 +79,8 @@ func TestAWorkspacesBlockNamesItsNetwork(t *testing.T) {
 		_, err := Load(writeConfig(t, workspacesYAML(tc.block)))
 
 		switch {
-		case tc.want == "" && err != nil:
-			t.Errorf("%s: Load = %v, want it loaded", name, err)
+		case tc.want == "" && (err == nil || strings.Count(err.Error(), "server.workspaces") != 1):
+			t.Errorf("%s: Load = %v, want only the barrier's refusal", name, err)
 		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("%s: Load = %v, want an error saying %q", name, err, tc.want)
 		}

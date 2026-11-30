@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -63,18 +62,12 @@ func (p *Provider) workspaceVolumes() (WorkspaceVolumes, error) {
 	return volumes, nil
 }
 
-// workspaceReadyWait bounds WorkspaceReady's checks, which ask the kernel and nft.
-const workspaceReadyWait = 30 * time.Second
-
 // WorkspaceReady is nil when this node can start a workspace now: a range for its
 // veths, an egress host that can apply its list, the routes and the host's rules
 // around every workspace proved in force, a root disk that restores goldens and one
 // that keeps checkout volumes. Anything missing or unproved refuses every launch
 // (ADR-017).
-func (p *Provider) WorkspaceReady() error {
-	ctx, cancel := context.WithTimeout(context.Background(), workspaceReadyWait)
-	defer cancel()
-
+func (p *Provider) WorkspaceReady(ctx context.Context) error {
 	if !p.pool.IsValid() {
 		return fmt.Errorf("%w: this node has no node.firecracker.workspace_network to give a workspace's veth "+
 			"an address in", provider.ErrWorkspaceNotReady)
@@ -269,7 +262,7 @@ func blockDeviceBytes(device string) (int64, error) {
 		return 0, fmt.Errorf("%s is not a device under /dev", bounded(device))
 	}
 
-	raw, err := os.ReadFile(filepath.Join("/sys/class/block", base, "size"))
+	raw, err := os.ReadFile("/sys/class/block/" + base + "/size")
 	if err != nil {
 		return 0, err
 	}

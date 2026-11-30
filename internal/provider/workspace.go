@@ -128,7 +128,7 @@ var (
 type WorkspaceHost interface {
 	// WorkspaceReady is nil when this host can start a workspace now, and otherwise
 	// wraps ErrWorkspaceNotReady with what is missing.
-	WorkspaceReady() error
+	WorkspaceReady(ctx context.Context) error
 
 	// LaunchWorkspace restores the golden want names into a new VMM for spec, and
 	// attaches the workspace's volume, created if this is its first VMM, before

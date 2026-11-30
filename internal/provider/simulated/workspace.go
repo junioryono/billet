@@ -239,7 +239,11 @@ func (p *Provider) ReclaimGolden(_ context.Context, builder string) error {
 }
 
 // WorkspaceReady is nil unless the harness said otherwise.
-func (p *Provider) WorkspaceReady() error {
+func (p *Provider) WorkspaceReady(context.Context) error {
+	return p.ready()
+}
+
+func (p *Provider) ready() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -260,7 +264,7 @@ func (p *Provider) FailWorkspaces(err error) {
 
 // checkWorkspace refuses a spec that is not a workspace's.
 func (p *Provider) checkWorkspace(spec provider.Spec) error {
-	if err := p.WorkspaceReady(); err != nil {
+	if err := p.ready(); err != nil {
 		return err
 	}
 

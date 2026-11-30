@@ -2,7 +2,7 @@
 
 A workspace is a long-lived microVM for one task: an ordinary git checkout on a fresh branch, the application's whole stack running, restored from a warm golden snapshot rather than booted ([ADR-017](../reference/decisions/adr-017-workspaces.md)). It is a resource of its own, not a job with a longer lease: it is never advertised to GitHub and never charged to a tier, and it lives until an explicit request removes it.
 
-**No backend runs workspaces yet.** This page describes the control plane's half, which billet's own tests prove on its simulated backend; Firecracker's side is [#976](https://github.com/junioryono/billet/issues/976). Until it lands, a configuration naming `server.workspaces` is refused, so the block below is what it will look like, not something a deployment can turn on today.
+**Not yet something a deployment can turn on.** Firecracker runs workspaces ([#976](https://github.com/junioryono/billet/issues/976)): a workspace is restored from its golden into a network namespace of its own, with its checkout on a volume of its own. A fork restored from a golden is not yet made unique before it runs ([#938](https://github.com/junioryono/billet/issues/938)), and until it is, a configuration naming `server.workspaces` is refused, so the block below is what it will look like. A workspace has no repository token until [#1001](https://github.com/junioryono/billet/issues/1001) lands, and its git credential helper answers that it has none.
 
 ```yaml
 server:
@@ -12,6 +12,10 @@ server:
     golden_images: [acme-web@verified]
     max_vcpu: 8
     max_memory: 16GiB
+    network:
+      egress:
+        allow: [registry.npmjs.org, "*.pypi.org"]
+      preview_ports: [3000]
 ```
 
 Absent, the control plane runs no workspace and refuses every request for one. The keys are in the [configuration reference](../reference/configuration.md).
@@ -65,4 +69,8 @@ Never downgrade a node below protocol 52 while it holds a workspace: an older bi
 
 ## Firecracker
 
-Firecracker is the backend workspaces are designed for, and its side is not built: restoring a golden into a workspace with its own volume, suspending into a private generation, resuming one and the fork's copy are [#976](https://github.com/junioryono/billet/issues/976), and ADR-017 refuses a workspace without the network namespace ([#510](https://github.com/junioryono/billet/issues/510)) and restore barrier ([#938](https://github.com/junioryono/billet/issues/938)) a Firecracker host does not have yet. Building and capturing goldens on Firecracker comes with #508's provider half.
+Firecracker builds, captures and shares goldens (#508) and launches and destroys workspaces from them ([#976](https://github.com/junioryono/billet/issues/976)):
+- **The launch.** A workspace is a restore of its golden into a network namespace of its own ([#510](https://github.com/junioryono/billet/issues/510)), its egress the list recorded on the workspace and its preview ports the only way in. A node runs one only when it has `node.firecracker.workspace_network`, its egress host, its routes and the host's rules around workspaces proved, a root disk that restores goldens and one that keeps checkout volumes; anything missing refuses the launch.
+- **The checkout.** It is a volume of its own, `workspace-<id>` in the site's Ceph cache pool, created on the workspace's first VMM at `node.firecracker.workspace_volume` (32 GiB by default; RBD allocates only what is written). The node attaches it after the restore by replacing cache slot 0, which every golden leaves empty, and only then tells the guest its size. The guest's agent waits for that and for `/dev/vdb` to have exactly that size, formats it only when it holds nothing, and mounts it at `/workspace`. A volume another host still has open is refused rather than mapped twice, and a fork whose checkout cannot be attached is ended rather than run without it.
+- **The destroy.** A destroy lets go of the checkout's mapping once the VMM is proved gone, keeping the volume, and releases the workspace's capacity only on that proof. The volume is removed through the store's trash once the workspace is destroyed.
+- **Not yet built:** suspending and resuming are [#514](https://github.com/junioryono/billet/issues/514), and views and the fork's copy are [#515](https://github.com/junioryono/billet/issues/515); a Firecracker node refuses each.

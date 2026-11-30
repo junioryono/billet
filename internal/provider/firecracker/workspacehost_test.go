@@ -142,10 +142,25 @@ func patched(v *fakeVMM) []recordedPut {
 
 // checkoutSignal is the checkout-bytes a PATCH of /mmds carried, "" for none.
 func checkoutSignal(p recordedPut) string {
-	latest, _ := p.body["latest"].(map[string]any)
-	meta, _ := latest["meta-data"].(map[string]any)
-	billet, _ := meta["billet"].(map[string]any)
-	value, _ := billet[checkoutBytesKey].(string)
+	latest, ok := p.body["latest"].(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	meta, ok := latest["meta-data"].(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	billet, ok := meta["billet"].(map[string]any)
+	if !ok {
+		return ""
+	}
+
+	value, ok := billet[checkoutBytesKey].(string)
+	if !ok {
+		return ""
+	}
 
 	return value
 }
@@ -216,7 +231,13 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		t.Fatal("the restore placed no metadata")
 	}
 
-	billet := body["latest"].(map[string]any)["meta-data"].(map[string]any)["billet"].(map[string]any)
+	latest, ok := body["latest"].(map[string]any)
+	meta, metaOK := latest["meta-data"].(map[string]any)
+	billet, billetOK := meta["billet"].(map[string]any)
+
+	if !ok || !metaOK || !billetOK {
+		t.Fatalf("the restore's metadata has no latest/meta-data/billet: %v", body)
+	}
 	if billet["workload"] != "workspace" || billet["workspace"] != theWorkspaceID ||
 		billet["repository"] != "acme/widgets" {
 		t.Errorf("the workspace's metadata is %v, want it named a workspace and for whom", billet)
@@ -451,7 +472,7 @@ func TestAWorkspaceIsReadyOnlyWhereEverythingItNeedsIs(t *testing.T) {
 	t.Parallel()
 
 	h, _ := checkoutHarness(t)
-	if err := h.p.WorkspaceReady(); err != nil {
+	if err := h.p.WorkspaceReady(t.Context()); err != nil {
 		t.Fatalf("WorkspaceReady on a node with everything: %v", err)
 	}
 
@@ -465,7 +486,7 @@ func TestAWorkspaceIsReadyOnlyWhereEverythingItNeedsIs(t *testing.T) {
 	}{noVolumes.disk, noVolumes.disk}
 
 	for name, h := range map[string]*harness{"no range": noPool, "no volumes": noVolumes} {
-		if err := h.p.WorkspaceReady(); !errors.Is(err, provider.ErrWorkspaceNotReady) {
+		if err := h.p.WorkspaceReady(t.Context()); !errors.Is(err, provider.ErrWorkspaceNotReady) {
 			t.Errorf("%s: WorkspaceReady = %v, want ErrWorkspaceNotReady", name, err)
 		}
 	}

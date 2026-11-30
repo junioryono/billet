@@ -64,15 +64,16 @@ func (n Network) Within(ceiling Network) error {
 
 // Encode is the network as the ledger records it.
 func (n Network) Encode() (string, error) {
-	if n.Allow == nil {
-		n.Allow = []string{}
+	out := Network{Allow: n.Allow, PreviewPorts: n.PreviewPorts}
+	if out.Allow == nil {
+		out.Allow = []string{}
 	}
 
-	if n.PreviewPorts == nil {
-		n.PreviewPorts = []uint16{}
+	if out.PreviewPorts == nil {
+		out.PreviewPorts = []uint16{}
 	}
 
-	raw, err := json.Marshal(n)
+	raw, err := json.Marshal(out)
 	if err != nil {
 		return "", fmt.Errorf("encode a workspace's network: %w", err)
 	}

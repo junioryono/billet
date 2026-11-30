@@ -392,13 +392,13 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, er
 }
 
 // workspaceHost is the provider as a WorkspaceHost that can start a workspace now.
-func (r *Runner) workspaceHost() (provider.WorkspaceHost, error) {
+func (r *Runner) workspaceHost(ctx context.Context) (provider.WorkspaceHost, error) {
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
 	if err != nil {
 		return nil, err
 	}
 
-	if err := host.WorkspaceReady(); err != nil {
+	if err := host.WorkspaceReady(ctx); err != nil {
 		return nil, err
 	}
 
@@ -430,7 +430,7 @@ func (r *Runner) workspaceLaunch(
 	}
 
 	if !started {
-		if err := host.WorkspaceReady(); err != nil {
+		if err := host.WorkspaceReady(ctx); err != nil {
 			out.NothingStarted, out.NotAttempted = true, true
 
 			return err
@@ -493,7 +493,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
-	host, err := r.workspaceHost()
+	host, err := r.workspaceHost(ctx)
 	if err != nil {
 		out.NothingStarted, out.NotAttempted = true, true
 

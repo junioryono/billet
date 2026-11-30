@@ -39,7 +39,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// chownFails is a chown that exits 1.
 		chownFails bool
 		want       []string
-		exit  int
+		exit       int
 	}{
 		{name: "a job's guest", want: []string{"fetch workload", "after"}},
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},

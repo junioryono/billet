@@ -25,7 +25,7 @@ type launchingHost struct {
 
 var errUnused = errors.New("not reached by these tests")
 
-func (h *launchingHost) WorkspaceReady() error { return nil }
+func (h *launchingHost) WorkspaceReady(context.Context) error { return nil }
 
 func (h *launchingHost) LaunchWorkspace(
 	_ context.Context, spec provider.Spec, _ string, _ provider.SnapshotEvidence,
