@@ -1451,6 +1451,35 @@ func (a *Allocator) Workspaces(ctx context.Context, includeEnded bool, limit int
 	return out, err
 }
 
+// WorkspacesOfOwner lists one person's workspaces by GitHub's id for them, newest
+// first: the open ones, and the ended ones when asked, at most limit. An id that is
+// not positive is nobody's, and lists nothing.
+func (a *Allocator) WorkspacesOfOwner(ctx context.Context, ownerID int64, includeEnded bool, limit int,
+) ([]workspace.Workspace, error) {
+	if ownerID <= 0 {
+		return nil, nil
+	}
+
+	var out []workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListWorkspacesOfOwner(ctx, ledgerdb.ListWorkspacesOfOwnerParams{
+			OwnerID: ownerID, IncludeEnded: boolInt(includeEnded), MaxRows: int64(max(limit, 1)),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list the workspaces of GitHub user %d: %w", ownerID, err)
+		}
+
+		for idx := range rows {
+			out = append(out, workspaceFrom(rows[idx]))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
 // OpenWorkspaces is every open workspace, oldest first, unbounded: the controller's
 // work set.
 func (a *Allocator) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {

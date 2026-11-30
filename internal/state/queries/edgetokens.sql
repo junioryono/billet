@@ -1,0 +1,114 @@
+-- The tokens the edge's authorisation server mints (migration 89, #517). Nothing
+-- here is a credential: the access and refresh tokens are kept as their SHA-256.
+
+-- name: CreateEdgeToken :exec
+-- One grant, written when a client first exchanges what a signed-in person
+-- approved, never before: nothing anonymous writes a row.
+INSERT INTO edge_tokens (token_id, access_hash, access_expires_at, refresh_hash, client_id, client_name,
+                         redirect_origin, grant_type, resource, scope, subject, subject_id,
+                         display_name, created_at, expires_at)
+VALUES (@token_id, @access_hash, @access_expires_at, @refresh_hash, @client_id, @client_name,
+        @redirect_origin, @grant_type, @resource, @scope, @subject, @subject_id,
+        @display_name, @created_at, @expires_at);
+
+-- name: ReadEdgeTokenByAccess :one
+-- The grant an access token names. sql.ErrNoRows is a token never minted, one a
+-- rotation replaced, or one forgotten past retention; either way nobody.
+SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, grant_type, resource,
+       scope, subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
+  FROM edge_tokens
+ WHERE access_hash = @access_hash;
+
+-- name: ReadEdgeTokenByRefresh :one
+-- The grant a refresh token names, as its current refresh token or as the one the
+-- last rotation replaced: the caller tells the two apart by refresh_hash, and a
+-- replaced one presented again ends the grant.
+SELECT token_id, refresh_hash, client_id, client_name, redirect_origin, grant_type, resource, scope,
+       subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
+  FROM edge_tokens
+ WHERE refresh_hash = @hash OR previous_refresh_hash = @hash
+ LIMIT 1;
+
+-- name: ReadEdgeToken :one
+-- One grant by its public id, what the watch asks of a token a request is using.
+SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, grant_type, resource,
+       scope, subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
+  FROM edge_tokens
+ WHERE token_id = @token_id;
+
+-- name: RotateEdgeToken :execrows
+-- Replaces both tokens of a standing grant, fenced on the refresh token the
+-- rotation was asked with: two rotations racing on one refresh token rotate once,
+-- and the loser reads zero rows.
+UPDATE edge_tokens
+   SET access_hash = CAST(@access_hash AS TEXT), access_expires_at = CAST(@access_expires_at AS TEXT),
+       previous_refresh_hash = refresh_hash, refresh_hash = CAST(@refresh_hash AS TEXT)
+ WHERE token_id = @token_id AND refresh_hash = CAST(@presented AS TEXT) AND ended_at = ''
+   AND expires_at > CAST(@now AS TEXT);
+
+-- name: EndEdgeToken :execrows
+-- Ends one grant, once: a grant already ended keeps its first reason, and the
+-- count says whether this call ended it.
+UPDATE edge_tokens
+   SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
+       ended_by = CAST(@ended_by AS TEXT)
+ WHERE token_id = @token_id AND ended_at = '';
+
+-- name: EndEdgeTokensOfSubject :execrows
+-- Ends every standing grant of one person, by their login as a session records it.
+UPDATE edge_tokens
+   SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
+       ended_by = CAST(@ended_by AS TEXT)
+ WHERE subject = @subject AND ended_at = '';
+
+-- name: EndEdgeTokensOfSubjectID :execrows
+-- Ends every standing grant of one person, by GitHub's id for them: what ending a
+-- person's access asks, since a login can be renamed and taken.
+UPDATE edge_tokens
+   SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
+       ended_by = CAST(@ended_by AS TEXT)
+ WHERE subject_id = @subject_id AND ended_at = '';
+
+-- name: EndAllEdgeTokens :execrows
+-- Ends every standing grant.
+UPDATE edge_tokens
+   SET ended_at = CAST(@ended_at AS TEXT), ended_reason = CAST(@ended_reason AS TEXT),
+       ended_by = CAST(@ended_by AS TEXT)
+ WHERE ended_at = '';
+
+-- name: ListEdgeTokens :many
+-- The grants standing at @now (not ended, not expired), newest first, bounded:
+-- what `billet sessions list` prints beside the sessions.
+SELECT token_id, client_id, client_name, redirect_origin, grant_type, resource, scope, subject,
+       subject_id, display_name, created_at, expires_at
+  FROM edge_tokens
+ WHERE ended_at = '' AND expires_at > CAST(@now AS TEXT)
+ ORDER BY created_at DESC, token_id DESC
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: ListEdgeTokensEndedSince :many
+-- The grants ended after the cursor (@since, @after_id), oldest first, bounded:
+-- the edge's watch, which ends whatever requests each authorised. The cursor
+-- carries the id for the reason ListEdgeSessionsEndedSince gives.
+SELECT token_id, ended_at
+  FROM edge_tokens
+ WHERE ended_at <> '' AND ended_at >= CAST(@since AS TEXT)
+   AND NOT (ended_at = CAST(@since AS TEXT) AND token_id <= CAST(@after_id AS TEXT))
+ ORDER BY ended_at, token_id
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: DeleteEdgeTokensBefore :execrows
+-- Forgets grants that expired, or ended, before @before.
+DELETE FROM edge_tokens
+ WHERE expires_at < CAST(@before AS TEXT)
+    OR (ended_at <> '' AND ended_at < CAST(@before AS TEXT));
+
+-- name: ListEdgeTokensWithPrefix :many
+-- The standing grants at @now whose id starts with @prefix, at most two, for a
+-- revoke by prefix.
+SELECT token_id
+  FROM edge_tokens
+ WHERE ended_at = '' AND expires_at > CAST(@now AS TEXT)
+   AND substr(token_id, 1, length(CAST(@prefix AS TEXT))) = CAST(@prefix AS TEXT)
+ ORDER BY token_id
+ LIMIT 2;
