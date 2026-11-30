@@ -29,15 +29,62 @@ type guestShape struct {
 	Image string `json:"image,omitempty"`
 	// Device is the host block device the root disk is mapped at.
 	Device string `json:"device,omitempty"`
+	// GoldenBuild says the guest was launched as a golden's build, told to hold for
+	// its capture and given nothing per-lease, which is the only guest Capture takes.
+	GoldenBuild bool `json:"golden_build,omitempty"`
+	// DriveSlots is how many empty cache drive slots the guest's VMM was configured
+	// with, recorded for a golden build, whose capture writes it into the golden's
+	// record from here rather than from what this billet would declare now.
+	DriveSlots int `json:"drive_slots,omitempty"`
+	// RestoredFrom is the golden a restore started the guest from, which GoldenHolds
+	// reports it as holding.
+	RestoredFrom *restoredFrom `json:"restored_from,omitempty"`
+}
+
+// restoredFrom names the golden a restored guest was started from: the snapshot it
+// was published as here, and the builder's lease that names it everywhere.
+type restoredFrom struct {
+	Snapshot string `json:"snapshot"`
+	Builder  string `json:"builder"`
+}
+
+// driveSlots is how many non-root drives configure declares for spec's VMM: every
+// cache slot, empty, for a guest that may attach a cache and for a golden build, whose
+// forks attach through the golden's; otherwise one per pre-boot volume. The one rule,
+// which configure, the jail's placeholders and the shape record all read.
+func driveSlots(spec provider.Spec) int {
+	if everySlot(spec) {
+		return provider.MaxVolumes
+	}
+
+	return len(spec.Volumes)
+}
+
+// everySlot reports whether spec's VMM declares every cache slot (driveSlots).
+func everySlot(spec provider.Spec) bool {
+	return spec.CacheEndpoint != "" || spec.Workload == provider.WorkloadGoldenBuild
+}
+
+// goldenDriveSlots is driveSlots for a golden build, recorded in its shape for its
+// capture, and nothing for any other guest.
+func goldenDriveSlots(spec provider.Spec) int {
+	if spec.Workload != provider.WorkloadGoldenBuild {
+		return 0
+	}
+
+	return driveSlots(spec)
 }
 
 func (j jail) shapeFile() string { return filepath.Join(j.dir(), "billet-shape") }
 
-// writeShape records the size a guest is launched at, staged and renamed like the
-// resource record, so it is whole or absent.
-func (p *Provider) writeShape(j jail, spec provider.Spec, device string) error {
+// writeShape records the size a guest is launched at, what it is and, for a restore,
+// the golden it came from, staged and renamed like the resource record, so it is
+// whole or absent.
+func (p *Provider) writeShape(j jail, spec provider.Spec, device string, from *restoredFrom) error {
 	encoded, err := json.Marshal(guestShape{
 		VCPUs: spec.VCPU, Memory: int64(spec.Memory), Image: spec.Image, Device: device,
+		GoldenBuild: spec.Workload == provider.WorkloadGoldenBuild, RestoredFrom: from,
+		DriveSlots: goldenDriveSlots(spec),
 	})
 	if err != nil {
 		return fmt.Errorf("firecracker: encode the shape of %s: %w", j.id, err)

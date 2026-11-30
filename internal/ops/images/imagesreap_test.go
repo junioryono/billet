@@ -27,7 +27,9 @@ import (
 // is held DURING the read and the delete is the whole property, and nothing about it
 // survives to the end of the command.
 type fakeReapStore struct {
-	mu sync.Mutex
+	// goldens are the generations GoldenGenerations answers a golden still clones.
+	goldens []string
+	mu      sync.Mutex
 
 	generations []ceph.Generation
 	verified    map[string]bool
@@ -77,6 +79,12 @@ func (f *fakeReapStore) GenerationGuestContracts(
 	f.record("GenerationGuestContracts")
 
 	return f.contracts, nil
+}
+
+func (f *fakeReapStore) GoldenGenerations(context.Context, string, []ceph.Generation) ([]string, error) {
+	f.record("GoldenGenerations")
+
+	return f.goldens, nil
 }
 
 func (f *fakeReapStore) Reap(

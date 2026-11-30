@@ -1410,6 +1410,10 @@ const trashHeldRecheck = time.Hour
 type trashHold struct {
 	at       time.Time
 	removals uint64
+	// golden says the entry is a reclaimed golden, whose children are forks' root
+	// disks, and rootPurges how many this client had purged before it was asked.
+	golden     bool
+	rootPurges uint64
 }
 
 // holdTrash remembers that a child holds a trash entry.
@@ -1426,20 +1430,48 @@ func (c *Client) holdTrash(handle string, hold trashHold) {
 
 // trashHeldDue reports whether a held entry is worth asking about again: a cache
 // image has been removed since, or trashHeldRecheck has passed.
+//
+// A RECLAIMED GOLDEN IS ALSO DUE ONCE A ROOT DISK WAS PURGED SINCE: its children are
+// its forks' root disks, which leave the trash rather than by `rbd rm`, and the last
+// of them is often purged in the very pass that found the golden held (measured on
+// ubuntu-01, 2026-11-30), which would otherwise leave it for an hour.
+//
+// NO SOONER THAN goldenHeldRecheck after it was last asked, on either count, since a
+// busy node purges a root disk nearly every pass and removes cache images between them,
+// and every held golden would otherwise be asked again each time. The counter is this
+// client's: a fork's disk another node purges makes the golden due here only by the
+// hour.
 func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
-	return c.cacheRemovals.Load() != hold.removals || now.Sub(hold.at) >= trashHeldRecheck
+	if now.Sub(hold.at) >= trashHeldRecheck {
+		return true
+	}
+
+	if hold.golden {
+		changed := c.cacheRemovals.Load() != hold.removals || c.rootPurges.Load() != hold.rootPurges
+
+		return changed && now.Sub(hold.at) >= goldenHeldRecheck
+	}
+
+	return c.cacheRemovals.Load() != hold.removals
 }
+
+// goldenHeldRecheck is the least time between two asks of a held golden that a purged
+// root disk made due.
+const goldenHeldRecheck = time.Minute
 
 // PurgeTrash deletes the per-job root disks and writable cache volumes discards
 // moved to the cache pool's trash, finishes the cache images an `rbd rm` left
 // half-removed, and reports how many it deleted.
 //
 // OFF THE COMMAND PATH and under its own bound, because deleting a large image's
-// objects takes minutes. ONLY WHAT BILLET NAMED: a root disk (billet-*) or a
-// writable cache volume (cacheImageName); a generation never reaches the trash
+// objects takes minutes. ONLY WHAT BILLET NAMED: a root disk (billet-*), a
+// writable cache volume (cacheImageName) or a golden's disk a reclaim moved there
+// (goldenTrashName, ReclaimGolden); a generation never reaches the trash
 // (removeCacheImage) and a name that is not billet's is never touched. An image
 // a copy-on-write child still reads (ENOTEMPTY), which is every retired writer
-// whose generation is live, is left for a later purge, one already gone counts
+// whose generation is live and every reclaimed golden a fork still runs from
+// (measured, 2026-11-30: exit 39 until the fork is gone), is left for a later
+// purge, one already gone counts
 // as done, and one that fails for any other reason does not stop the rest: each
 // failure is reported together at the end.
 func (c *Client) PurgeTrash(ctx context.Context) (int, error) {
@@ -1491,7 +1523,7 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 
 	for _, image := range images {
 		if kind, _, ok := cacheImageName(image.Name); !strings.HasPrefix(image.Name, "billet-") &&
-			(!ok || kind != "v") {
+			!goldenTrashName(image.Name) && (!ok || kind != "v") {
 			continue
 		}
 
@@ -1535,7 +1567,8 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 				c.waitForQuietIO(ctx, budget)
 
 				// READ BEFORE THE ASK, so a removal racing it makes the entry due.
-				removals := c.cacheRemovals.Load()
+				removals, rootPurges := c.cacheRemovals.Load(), c.rootPurges.Load()
+				hold := trashHold{removals: removals, golden: goldenTrashName(d.name), rootPurges: rootPurges}
 
 				err := c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "rm", d.handle)...)
 
@@ -1550,7 +1583,8 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 						mu.Lock()
 						failures = append(failures, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
 							d.name, d.handle, resumeErr))
-						c.holdTrash(d.handle, trashHold{at: c.now(), removals: removals})
+						hold.at = c.now()
+						c.holdTrash(d.handle, hold)
 						mu.Unlock()
 
 						continue
@@ -1562,8 +1596,13 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 				switch {
 				case err == nil || isNoSuchFile(err):
 					purged++
+
+					if strings.HasPrefix(d.name, "billet-") {
+						c.rootPurges.Add(1)
+					}
 				case isImageNotEmpty(err):
-					c.holdTrash(d.handle, trashHold{at: c.now(), removals: removals})
+					hold.at = c.now()
+					c.holdTrash(d.handle, hold)
 				case exitedWith(err, enoent):
 					vanished = append(vanished, d)
 					absent = append(absent, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
@@ -1649,6 +1688,10 @@ func (c *Client) goneFromTrash(
 		}
 
 		gone++
+
+		if strings.HasPrefix(d.name, "billet-") {
+			c.rootPurges.Add(1)
+		}
 	}
 
 	return gone, unproved
@@ -2812,10 +2855,20 @@ func isTrashMovePending(err error) bool {
 // volume's name and an origin's (originName) carry a random suffix and are never
 // made again, so neither proof is overtaken; a root disk's (billet-<lease>) is made
 // again by a relaunch of its lease, which could land between the proof and the
-// move, so one is reported and left for an operator. Anything else, a live image of
-// another id or an answer that cannot tell, finishes nothing.
+// move, so one is reported and left for an operator. A reclaimed golden's
+// (golden-<lease>) is finished like a cache volume's: the reclaim retired its name
+// before the move (GoldenNameFree), so no golden is ever published under it again,
+// and its builder's root disk must not be in the pool either. Anything else, a live
+// image of another id or an answer that cannot tell, finishes nothing.
 func (c *Client) resumeTrashMove(ctx context.Context, name, idInTrash string) error {
-	if kind, _, ok := cacheImageName(name); (!ok || kind != "v") && !originName.MatchString(name) {
+	if builder, _, golden := goldenBuilderOf(name); golden && goldenTrashName(name) {
+		if err := c.goldenBuilderAbsent(ctx, builder); err != nil {
+			return fmt.Errorf("ceph: the interrupted trash move of %s is not resumed: %w", bounded(name), err)
+		}
+	}
+
+	if kind, _, ok := cacheImageName(name); !goldenTrashName(name) && (!ok || kind != "v") &&
+		!originName.MatchString(name) {
 		return fmt.Errorf("ceph: %s is not a cache volume, whose name is never made again, so its "+
 			"interrupted trash move is left for an operator (`rbd trash mv` of the name, once nothing can "+
 			"make it again)", bounded(name))

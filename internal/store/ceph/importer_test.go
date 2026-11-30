@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -20,6 +21,18 @@ import (
 // landed rather than merely that some command was issued.
 type importFake struct {
 	calls [][]string
+
+	// children is what `rbd children` answers for a generation, by its spec, and
+	// otherLocks the holders of locks on images other than the publish lock's.
+	children    map[string]string
+	childrenFor func(spec string) string
+	// poolImages is what the image pool's listing answers, as json; none when empty.
+	poolImages string
+	// failOtherLockLs fails every listing of a lock other than the publish lock's, and
+	// waiting answers each read of a publication's waiting token in turn, "" for none.
+	failOtherLockLs bool
+	waiting         []string
+	otherLocks      map[string]string
 
 	// deadlines is parallel to calls: deadlines[i] is the bound the context of
 	// calls[i] carried, zero when it carried none. APPENDED IN THE ONE PLACE
@@ -193,6 +206,16 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 	}
 
 	switch sub {
+	case "children":
+		if f.childrenFor != nil {
+			return []byte(f.childrenFor(args[len(args)-1])), nil
+		}
+
+		if out, ok := f.children[args[len(args)-1]]; ok {
+			return []byte(out), nil
+		}
+
+		return []byte("[]"), nil
 	case "lock":
 		return f.lock(args)
 	case "device unmap":
@@ -220,6 +243,10 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 			return nil, errors.New("rbd: error opening pool 'billet-images': (2) No such file or directory")
 		}
 
+		if f.poolImages != "" {
+			return []byte(f.poolImages), nil
+		}
+
 		return []byte("[]"), nil
 	case "image-meta":
 		// A LIVENESS READ IS ANSWERED SEPARATELY from a write, because the break path
@@ -240,6 +267,20 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 
 		if slices.Contains(args, "list") {
 			return []byte(f.metadata), nil
+		}
+		if slices.Contains(args, "get") && args[len(args)-1] == "billet.waiting" {
+			if len(f.waiting) == 0 || f.waiting[0] == "" {
+				if len(f.waiting) > 0 {
+					f.waiting = f.waiting[1:]
+				}
+
+				return nil, errors.New("rbd: failed to get metadata billet.waiting of image : (2) No such file or directory")
+			}
+
+			token := f.waiting[0]
+			f.waiting = f.waiting[1:]
+
+			return []byte(token + "\n"), nil
 		}
 		if slices.Contains(args, "get") && strings.Contains(args[len(args)-1], GuestContractKey+".") {
 			if f.contract == "" {
@@ -314,7 +355,7 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 // can assert that a lock taken is a lock released rather than merely that some
 // lock command was issued.
 func (f *importFake) lock(args []string) ([]byte, error) {
-	verb, cookie := "", ""
+	verb, image, cookie := "", "", ""
 
 	for i, a := range args {
 		if a != "lock" {
@@ -325,11 +366,50 @@ func (f *importFake) lock(args []string) ([]byte, error) {
 			verb = args[i+1]
 		}
 
+		if i+2 < len(args) {
+			image = args[i+2]
+		}
+
 		if i+3 < len(args) {
 			cookie = args[i+3]
 		}
 
 		break
+	}
+
+	// ANY OTHER IMAGE'S LOCK, such as the generation lock a reap takes beside the
+	// publish lock, is held apart: one holder each, released by its own cookie.
+	if image != "" && !strings.HasSuffix(image, "/"+LockImageName) {
+		if f.otherLocks == nil {
+			f.otherLocks = map[string]string{}
+		}
+
+		switch verb {
+		case "add":
+			if f.otherLocks[image] != "" {
+				return nil, cacheExitError{code: 16, message: "exit status 16"}
+			}
+
+			f.otherLocks[image] = cookie
+
+			return []byte(""), nil
+		case "ls":
+			if f.failOtherLockLs {
+				return nil, errors.New("rbd: (110) Connection timed out")
+			}
+
+			if f.otherLocks[image] == "" {
+				return []byte("[]"), nil
+			}
+
+			return fmt.Appendf(nil, `[{"id":%q,"locker":"client.4242"}]`, f.otherLocks[image]), nil
+		case "rm":
+			if f.otherLocks[image] == cookie {
+				delete(f.otherLocks, image)
+			}
+
+			return []byte(""), nil
+		}
 	}
 
 	switch verb {
@@ -1189,6 +1269,45 @@ func TestImportGenerationWillNotBreakALockWhoseHolderIsStillAlive(t *testing.T) 
 	if f.ranWith("device", "map") {
 		t.Error("billet mapped the head despite standing down")
 	}
+}
+
+// A HOLDER THAT LETS GO DURING THE OBSERVATION IS NOTICED THEN, not at its end: the
+// lock is free for a waiter to take at once. One heartbeat read, before the window,
+// and none after it.
+func TestALockReleasedDuringTheObservationIsNoticedAtOnce(t *testing.T) {
+	// IN A BUBBLE, so the window's own clock, not the scheduler, orders the first poll
+	// before the window's end; the real ninety seconds, which the bubble passes at once.
+	synctest.Test(t, func(t *testing.T) {
+		var reads int
+
+		f := &importFake{
+			lockHeld: fmt.Sprintf("billet-build-slowhost-9-%d", importAt.Add(-100*StaleLockAfter).Unix()),
+		}
+		f.heartbeat = func() (string, bool) {
+			reads++
+
+			// THE HOLDER LETS GO RIGHT AFTER IT IS FIRST OBSERVED.
+			f.lockHeld = ""
+
+			return "42", true
+		}
+
+		c := importClient(t, f)
+		c.observation = HeartbeatObservation
+
+		_, err := c.TakePublishLock(t.Context(), importAt)
+		if err == nil || !strings.Contains(err.Error(), "released while its holder was observed") {
+			t.Fatalf("a lock whose holder let go during the observation = %v, want it noticed then", err)
+		}
+
+		if reads != 1 {
+			t.Errorf("the heartbeat was read %d times, want once: the release is noticed inside the window", reads)
+		}
+
+		if f.ranWith("lock", "rm", "billet-build-slowhost-9") {
+			t.Error("billet broke a lock its holder had let go")
+		}
+	})
 }
 
 // AND A HOLDER THAT HAS STOPPED COUNTING, past the bound, is still reclaimable --
