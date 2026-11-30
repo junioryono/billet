@@ -50,12 +50,14 @@ func nodeThinPoolInit(ctx context.Context, env cli.Env, args []string, run thinp
 		return fmt.Errorf("billet node thin-pool init: %s is %s, not %s; nothing was erased", *disk, name, *erase)
 	}
 
-	metadata, data, err := thinpool.PrepareDrive(ctx, run, *disk)
+	// FROM HERE ON BY THE CONFIRMED KERNEL NAME, never the path: a symlink retargeted
+	// after the comparison would otherwise erase another drive.
+	prepared, err := thinpool.PrepareDrive(ctx, run, name)
 	if err != nil {
 		return fmt.Errorf("billet node thin-pool init: %w", err)
 	}
 
-	pool, err := thinpool.New(thinpool.PoolName, metadata, data, run)
+	pool, err := thinpool.New(thinpool.PoolName, prepared.Metadata, prepared.Data, run)
 	if err != nil {
 		return fmt.Errorf("billet node thin-pool init: %w", err)
 	}
@@ -66,7 +68,7 @@ func nodeThinPoolInit(ctx context.Context, env cli.Env, args []string, run thinp
 
 	_, err = fmt.Fprintf(env.Stdout, "%s is now %s's root pool. Name it in the node's configuration:\n\n"+
 		"node:\n  firecracker:\n    root_pool:\n      metadata: %s\n      data: %s\n", name, thinpool.PoolName,
-		metadata, data)
+		prepared.MetadataLink, prepared.DataLink)
 
 	return err
 }

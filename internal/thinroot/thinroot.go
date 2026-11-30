@@ -168,6 +168,12 @@ func (d *Disk) CloneRoot(ctx context.Context, generation, name string, capacity 
 		}
 	}()
 
+	// ASKED AGAIN AFTER THE ORIGIN, which can take an rbd clone and a map: the
+	// guests already running go on writing meanwhile.
+	if err := d.roomForAnother(ctx); err != nil {
+		return "", err
+	}
+
 	volume, err := reg.Reserve(name, origin)
 	if err != nil {
 		return "", err
@@ -176,7 +182,15 @@ func (d *Disk) CloneRoot(ctx context.Context, generation, name string, capacity 
 	size := max(int64(capacity), held.Size)
 	sectors := (size-1)/512 + 1
 
-	if err := d.pool.CreateVolume(ctx, volume.ID, name, held.Path, sectors); err != nil {
+	err = d.pool.CreateVolume(ctx, volume.ID, name, held.Path, sectors)
+
+	// AND ONCE MORE AFTER THE VOLUME: a pool that filled while it was made gives no
+	// root disk, since the guest's first writes would fail.
+	if err == nil {
+		err = d.roomForAnother(ctx)
+	}
+
+	if err != nil {
 		// THE RECORD GOES ONLY WITH THE VOLUME: a failure can leave the thin id in
 		// the pool (CreateVolume joins its deletion's failure), and a record that
 		// went first would leave it to nobody. The removal is idempotent; one that

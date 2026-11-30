@@ -2,6 +2,7 @@ package thinpool
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,8 +17,8 @@ type exitErr int
 func (e exitErr) Error() string { return fmt.Sprintf("exit status %d", int(e)) }
 func (e exitErr) ExitCode() int { return int(e) }
 
-// machine is a host's block devices as sysfs and proc show them, and what blkid
-// finds on each.
+// machine is a host's block devices as sysfs, /dev and proc show them, and what
+// blkid finds on each.
 type machine struct {
 	t     *testing.T
 	sys   string
@@ -25,11 +26,14 @@ type machine struct {
 	dev   string
 	blkid map[string]string // kernel name -> blkid's export output; absent exits 2
 	fail  map[string]error  // kernel name -> blkid's failure
-	mount []string          // major:minor of each mounted device
-	swap  []string          // kernel names used as swap
-	minor int
-	size  int64 // what blockdev answers for a drive's size
-	ran   []string
+	// numbers is each device node's number by kernel name, as stat reads it; a
+	// node is the kernel's device only when this agrees with sysfs.
+	numbers map[string]string
+	mount   []string // major:minor of each mounted device
+	swap    []string // kernel names used as swap
+	minor   int
+	size    int64 // what blockdev answers for a drive's size
+	ran     []string
 }
 
 func newMachine(t *testing.T) *machine {
@@ -37,7 +41,8 @@ func newMachine(t *testing.T) *machine {
 
 	root := t.TempDir()
 	m := &machine{t: t, sys: filepath.Join(root, "sys"), proc: filepath.Join(root, "proc"),
-		dev: filepath.Join(root, "dev"), blkid: map[string]string{}, fail: map[string]error{}}
+		dev: filepath.Join(root, "dev"), blkid: map[string]string{}, fail: map[string]error{},
+		numbers: map[string]string{}}
 
 	for _, dir := range []string{filepath.Join(m.sys, "class", "block"), filepath.Join(m.sys, "devices"),
 		filepath.Join(m.proc, "self"), m.dev} {
@@ -55,38 +60,57 @@ func (m *machine) disk(name string, parts ...string) {
 
 	m.device(filepath.Join(m.sys, "devices", name), name, false)
 	for _, p := range parts {
-		m.device(filepath.Join(m.sys, "devices", name, p), p, true)
+		m.addPart(name, p)
 	}
+}
+
+// addPart adds a partition to a drive already on the machine.
+func (m *machine) addPart(disk, part string) {
+	m.t.Helper()
+
+	m.device(filepath.Join(m.sys, "devices", disk, part), part, true)
 }
 
 func (m *machine) device(dir, name string, partition bool) {
 	m.t.Helper()
 
 	m.minor++
-	for _, sub := range []string{"holders", ""} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			m.t.Fatal(err)
-		}
+	if err := os.MkdirAll(filepath.Join(dir, "holders"), 0o755); err != nil {
+		m.t.Fatal(err)
 	}
 
-	files := map[string]string{"dev": fmt.Sprintf("259:%d", m.minor)}
+	number := fmt.Sprintf("259:%d", m.minor)
+	files := map[string]string{"dev": number, "size": "1024"}
 	if partition {
 		files["partition"] = "1"
 	}
 
 	for file, value := range files {
-		if err := os.WriteFile(filepath.Join(dir, file), []byte(value+"\n"), 0o600); err != nil {
-			m.t.Fatal(err)
-		}
+		m.write(filepath.Join(dir, file), value)
 	}
 
 	if err := os.Symlink(dir, filepath.Join(m.sys, "class", "block", name)); err != nil {
 		m.t.Fatal(err)
 	}
 
-	if err := os.WriteFile(filepath.Join(m.dev, name), nil, 0o600); err != nil {
+	m.write(filepath.Join(m.dev, name), "")
+	m.numbers[name] = number
+}
+
+func (m *machine) write(file, value string) {
+	m.t.Helper()
+
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		m.t.Fatal(err)
 	}
+	if err := os.WriteFile(file, []byte(value+"\n"), 0o600); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+// label gives a partition the label blkid reads, and what else it finds there.
+func (m *machine) label(part, label, more string) {
+	m.blkid[part] = "PART_ENTRY_NAME=" + label + "\n" + more
 }
 
 // hold makes holder (a device-mapper target named dmName) hold name.
@@ -98,13 +122,7 @@ func (m *machine) hold(name, holder, dmName string) {
 	}
 
 	dir := filepath.Join(m.sys, "devices", "virtual", holder)
-	if err := os.MkdirAll(filepath.Join(dir, "dm"), 0o755); err != nil {
-		m.t.Fatal(err)
-	}
-
-	if err := os.WriteFile(filepath.Join(dir, "dm", "name"), []byte(dmName+"\n"), 0o600); err != nil {
-		m.t.Fatal(err)
-	}
+	m.write(filepath.Join(dir, "dm", "name"), dmName)
 
 	if _, err := os.Lstat(filepath.Join(m.sys, "class", "block", holder)); err != nil {
 		if err := os.Symlink(dir, filepath.Join(m.sys, "class", "block", holder)); err != nil {
@@ -113,16 +131,7 @@ func (m *machine) hold(name, holder, dmName string) {
 	}
 }
 
-func (m *machine) number(name string) string {
-	m.t.Helper()
-
-	b, err := os.ReadFile(filepath.Join(m.sys, "class", "block", name, "dev"))
-	if err != nil {
-		m.t.Fatal(err)
-	}
-
-	return strings.TrimSpace(string(b))
-}
+func (m *machine) number(name string) string { return m.numbers[name] }
 
 func (m *machine) run(_ context.Context, bin string, args ...string) ([]byte, error) {
 	m.ran = append(m.ran, bin+" "+strings.Join(args, " "))
@@ -133,12 +142,13 @@ func (m *machine) run(_ context.Context, bin string, args ...string) ([]byte, er
 	case "udevadm":
 		return nil, nil
 	case "parted":
-		// A GPT of two partitions, and udev's links to them unless another drive's
-		// partition already holds the label.
+		// A GPT of two labelled partitions, and udev's links to them unless another
+		// drive's partition already holds the label.
 		disk := filepath.Base(args[1])
 		for i, label := range []string{MetadataLabel, DataLabel} {
 			part := disk + "p" + strconv.Itoa(i+1)
 			m.addPart(disk, part)
+			m.label(part, label, "")
 
 			link := filepath.Join(m.dev, "by-partlabel", label)
 			if _, err := os.Lstat(link); err == nil {
@@ -188,23 +198,35 @@ func (m *machine) install() {
 		swaps += filepath.Join(m.dev, s) + " partition 1 0 -2\n"
 	}
 
-	for file, body := range map[string]string{"self/mountinfo": mountinfo.String(), "swaps": swaps} {
-		if err := os.WriteFile(filepath.Join(m.proc, file), []byte(body), 0o600); err != nil {
-			m.t.Fatal(err)
-		}
-	}
+	m.write(filepath.Join(m.proc, "self", "mountinfo"), mountinfo.String())
+	m.write(filepath.Join(m.proc, "swaps"), swaps)
 
-	sys, proc, links := sysfsRoot, procRoot, byPartLabel
-	sysfsRoot, procRoot, byPartLabel = m.sys, m.proc, filepath.Join(m.dev, "by-partlabel")
-	m.t.Cleanup(func() { sysfsRoot, procRoot, byPartLabel = sys, proc, links })
+	sys, proc, dev, links, number := sysfsRoot, procRoot, devRoot, byPartLabel, deviceNumber
+	sysfsRoot, procRoot, devRoot, byPartLabel = m.sys, m.proc, m.dev, filepath.Join(m.dev, "by-partlabel")
+	deviceNumber = func(path string) (string, error) {
+		if _, err := os.Stat(path); err != nil {
+			return "", err
+		}
+
+		n, ok := m.numbers[filepath.Base(path)]
+		if !ok || filepath.Dir(path) != m.dev {
+			return "", fmt.Errorf("%s is not a block device", path)
+		}
+
+		return n, nil
+	}
+	m.t.Cleanup(func() { sysfsRoot, procRoot, devRoot, byPartLabel, deviceNumber = sys, proc, dev, links, number })
 }
 
-// pool is a pool over the machine's nvme1n1p1 and nvme1n1p2, named through a
-// by-partlabel link for its metadata.
+// pool is a pool over the machine's nvme1n1p1 and nvme1n1p2, its metadata named
+// through a by-partlabel link as a configuration names it.
 func (m *machine) pool() *Pool {
 	m.t.Helper()
 
-	link := filepath.Join(m.dev, "billet-thin-metadata")
+	link := filepath.Join(m.dev, "by-partlabel", MetadataLabel)
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		m.t.Fatal(err)
+	}
 	if err := os.Symlink(filepath.Join(m.dev, "nvme1n1p1"), link); err != nil {
 		m.t.Fatal(err)
 	}
@@ -213,8 +235,8 @@ func (m *machine) pool() *Pool {
 	return &Pool{Name: "billet-roots", Metadata: link, Data: filepath.Join(m.dev, "nvme1n1p2"), run: m.run}
 }
 
-// dedicatedDrive is a drive given over to a pool, as `thin-pool init` leaves one
-// and an active pool holds it.
+// dedicatedDrive is a drive as `thin-pool init` leaves it and an active pool holds
+// it, beside a system drive with a mounted filesystem.
 func dedicatedDrive(t *testing.T) *machine {
 	t.Helper()
 
@@ -222,8 +244,8 @@ func dedicatedDrive(t *testing.T) *machine {
 	m.disk("nvme0n1", "nvme0n1p1", "nvme0n1p2")
 	m.disk("nvme1n1", "nvme1n1p1", "nvme1n1p2")
 	m.blkid["nvme1n1"] = "DEVNAME=/dev/nvme1n1\nPTTYPE=gpt\n"
-	m.blkid["nvme1n1p1"] = "PART_ENTRY_NAME=billet-thin-metadata\n"
-	m.blkid["nvme1n1p2"] = "PART_ENTRY_NAME=billet-thin-data\nTYPE=ext4\n"
+	m.label("nvme1n1p1", MetadataLabel, "")
+	m.label("nvme1n1p2", DataLabel, "TYPE=ext4\n")
 	m.hold("nvme1n1p1", "dm-0", "billet-roots")
 	m.hold("nvme1n1p2", "dm-0", "billet-roots")
 	m.blkid["nvme0n1p2"] = "TYPE=ext4\n"
@@ -243,40 +265,44 @@ func TestADriveGivenOverToThePoolIsDedicated(t *testing.T) {
 	}
 }
 
-// ANYTHING ELSE ON THE POOL'S DRIVE REFUSES IT, AND SO DOES COULD NOT TELL.
+// ANYTHING BUT WHAT INIT MAKES REFUSES THE DRIVE, AND SO DOES COULD NOT TELL.
 func TestADriveThatIsNotThePoolsAloneIsRefused(t *testing.T) {
 	for name, change := range map[string]func(*machine){
-		"a filesystem beside the pool": func(m *machine) {
-			m.addPart("nvme1n1", "nvme1n1p3")
-			m.blkid["nvme1n1p3"] = "TYPE=ext4\n"
+		"a third partition beside the pool": func(m *machine) { m.addPart("nvme1n1", "nvme1n1p3") },
+		"the metadata labelled otherwise":   func(m *machine) { m.label("nvme1n1p1", "spare", "") },
+		"the data labelled otherwise":       func(m *machine) { m.label("nvme1n1p2", "osd-data", "TYPE=ceph_bluestore\n") },
+		"a filesystem in the metadata":      func(m *machine) { m.label("nvme1n1p1", MetadataLabel, "TYPE=xfs\n") },
+		"an LVM label on the drive":         func(m *machine) { m.blkid["nvme1n1"] = "TYPE=LVM2_member\n" },
+		"the metadata held by another target": func(m *machine) {
+			m.hold("nvme1n1p1", "dm-7", "vg0-lv")
 		},
-		"a BlueStore OSD beside the pool": func(m *machine) {
-			m.addPart("nvme1n1", "nvme1n1p3")
-			m.blkid["nvme1n1p3"] = "TYPE=ceph_bluestore\n"
+		"the data held by an array": func(m *machine) { m.hold("nvme1n1p2", "md127", "") },
+		"the data mounted":          func(m *machine) { m.mount = append(m.mount, m.number("nvme1n1p2")) },
+		"the metadata used as swap": func(m *machine) { m.swap = append(m.swap, "nvme1n1p1") },
+		"the drive held whole":      func(m *machine) { m.hold("nvme1n1", "dm-8", "crypt") },
+		"the drive an array": func(m *machine) {
+			if err := os.MkdirAll(filepath.Join(m.sys, "devices", "nvme1n1", "slaves", "sda"), 0o755); err != nil {
+				m.t.Fatal(err)
+			}
 		},
-		"an LVM label on the drive": func(m *machine) { m.blkid["nvme1n1"] = "TYPE=LVM2_member\n" },
-		"a RAID member beside the pool": func(m *machine) {
-			m.addPart("nvme1n1", "nvme1n1p3")
-			m.hold("nvme1n1p3", "md127", "")
+		"blkid failing on the drive": func(m *machine) { m.fail["nvme1n1"] = fmt.Errorf("blkid: %w", exitErr(4)) },
+		// A NODE THE KERNEL DOES NOT BACK: blkid exits 2, silently, for a missing
+		// node, which is not a blank device.
+		"the drive's node gone": func(m *machine) {
+			if err := os.Remove(filepath.Join(m.dev, "nvme1n1")); err != nil {
+				m.t.Fatal(err)
+			}
 		},
-		"a mount beside the pool": func(m *machine) {
-			m.addPart("nvme1n1", "nvme1n1p3")
-			m.mount = append(m.mount, m.number("nvme1n1p3"))
-		},
-		"swap beside the pool": func(m *machine) {
-			m.addPart("nvme1n1", "nvme1n1p3")
-			m.swap = append(m.swap, "nvme1n1p3")
-		},
-		"a nested partition table": func(m *machine) {
-			m.addPart("nvme1n1", "nvme1n1p3")
-			m.blkid["nvme1n1p3"] = "PTTYPE=dos\n"
-		},
-		"the pool's metadata held by another target": func(m *machine) { m.hold("nvme1n1p1", "dm-7", "vg0-lv") },
-		"the pool's data mounted":                    func(m *machine) { m.mount = append(m.mount, m.number("nvme1n1p2")) },
-		"the drive held whole":                       func(m *machine) { m.hold("nvme1n1", "dm-8", "crypt") },
-		"blkid failing": func(m *machine) {
-			m.addPart("nvme1n1", "nvme1n1p3")
-			m.fail["nvme1n1p3"] = fmt.Errorf("blkid: %w", exitErr(4))
+		"the data's node another device": func(m *machine) { m.numbers["nvme1n1p2"] = "8:16" },
+		// AN UNREADABLE PARTITION MARKER COULD BE A PARTITION, so the listing refuses.
+		"a partition marker that cannot be read": func(m *machine) {
+			dir := filepath.Join(m.sys, "devices", "nvme1n1", "nvme1n1p3")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				m.t.Fatal(err)
+			}
+			if err := os.Symlink("partition", filepath.Join(dir, "partition")); err != nil {
+				m.t.Fatal(err)
+			}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -291,17 +317,52 @@ func TestADriveThatIsNotThePoolsAloneIsRefused(t *testing.T) {
 	}
 }
 
-// A POOL ON A DEVICE MADE OF OTHER DEVICES (an md array, a device-mapper target) IS
-// REFUSED: a pool goes on a drive.
-func TestAPoolOnAnArrayIsRefused(t *testing.T) {
+// A DATA DEVICE ON ANOTHER DRIVE IS REFUSED, EVEN LABELLED: nothing in the metadata
+// names its data, so only one drive holding both binds them.
+func TestADataDeviceOnAnotherDriveIsRefused(t *testing.T) {
 	m := dedicatedDrive(t)
-	if err := os.MkdirAll(filepath.Join(m.sys, "devices", "nvme1n1", "slaves", "sda"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	m.disk("sdb", "sdb1")
+	m.label("sdb1", DataLabel, "")
 	m.install()
 
-	if err := ProveDedicated(t.Context(), m.run, m.pool()); err == nil {
-		t.Error("a pool on a device made of others was proved dedicated")
+	p := m.pool()
+	p.Data = filepath.Join(m.dev, "sdb1")
+
+	if err := ProveDedicated(t.Context(), m.run, p); err == nil {
+		t.Error("a pool whose data is another drive's partition was proved dedicated")
+	}
+}
+
+// WHOLE DRIVES ARE NOT WHAT INIT MAKES, AND A WHOLE DRIVE'S PARTITIONS WOULD GO
+// UNASKED, so a pool on them is refused.
+func TestAPoolOnWholeDrivesIsRefused(t *testing.T) {
+	m := newMachine(t)
+	m.disk("nvme5n1")
+	m.disk("nvme6n1", "nvme6n1p1")
+	m.blkid["nvme6n1p1"] = "TYPE=ext4\n"
+	m.mount = []string{m.number("nvme6n1p1")}
+	m.install()
+
+	p := &Pool{Name: "billet-roots", Metadata: filepath.Join(m.dev, "nvme5n1"), Data: filepath.Join(m.dev, "nvme6n1"),
+		run: m.run}
+	if err := ProveDedicated(t.Context(), m.run, p); err == nil {
+		t.Error("a pool on whole drives was proved dedicated")
+	}
+}
+
+// A PATH THAT IS NO BLOCK DEVICE IS REFUSED, WHATEVER ITS NAME: the kernel's name is
+// read from the device's number, never from a basename.
+func TestAPathThatIsNoBlockDeviceIsRefused(t *testing.T) {
+	m := dedicatedDrive(t)
+	m.install()
+
+	impostor := filepath.Join(t.TempDir(), "nvme1n1")
+	if err := os.WriteFile(impostor, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ProveBlank(t.Context(), m.run, impostor); err == nil {
+		t.Error("a regular file named like a drive was proved blank")
 	}
 }
 
@@ -312,7 +373,7 @@ func TestOnlyABlankWholeDriveIsProvedBlank(t *testing.T) {
 	m.disk("nvme3n1", "nvme3n1p1")
 	m.disk("nvme4n1", "nvme4n1p1")
 	m.blkid["nvme3n1"] = "PTTYPE=gpt\n"
-	m.blkid["nvme3n1p1"] = "PART_ENTRY_NAME=spare\n"
+	m.label("nvme3n1p1", "spare", "")
 	m.blkid["nvme4n1"] = "PTTYPE=gpt\n"
 	m.blkid["nvme4n1p1"] = "TYPE=xfs\n"
 	m.install()
@@ -334,57 +395,33 @@ func TestOnlyABlankWholeDriveIsProvedBlank(t *testing.T) {
 	}
 }
 
-// addPart adds a partition to a drive already on the machine.
-func (m *machine) addPart(disk, part string) {
-	m.t.Helper()
-
-	m.device(filepath.Join(m.sys, "devices", disk, part), part, true)
-}
-
-// A POOL ON WHOLE DRIVES IS JUDGED AS ONE ON PARTITIONS: the pool may hold them, and
-// what the data holds is the guests'.
-func TestAPoolOnWholeDrivesIsDedicated(t *testing.T) {
-	m := newMachine(t)
-	m.disk("nvme5n1")
-	m.disk("nvme6n1")
-	m.hold("nvme5n1", "dm-0", "billet-roots")
-	m.hold("nvme6n1", "dm-0", "billet-roots")
-	m.blkid["nvme6n1"] = "TYPE=ext4\n"
-	m.install()
-
-	p := &Pool{Name: "billet-roots", Metadata: filepath.Join(m.dev, "nvme5n1"), Data: filepath.Join(m.dev, "nvme6n1"),
-		run: m.run}
-	if err := ProveDedicated(t.Context(), m.run, p); err != nil {
-		t.Errorf("a pool on whole drives was refused: %v", err)
-	}
-
-	m.hold("nvme6n1", "md0", "")
-	if err := ProveDedicated(t.Context(), m.run, p); err == nil {
-		t.Error("a whole drive another device holds was proved the pool's")
-	}
-}
-
-// A PREPARED DRIVE IS A BLANK WHOLE DRIVE GIVEN A GPT OF TWO LABELLED PARTITIONS,
-// AND ITS ANSWER IS THE TWO STABLE PATHS, PROVED TO BE ITS OWN.
+// A PREPARED DRIVE IS A BLANK WHOLE DRIVE GIVEN A GPT OF TWO LABELLED PARTITIONS; ITS
+// ANSWER IS THE PARTITIONS BY KERNEL PATH AND THE LINKS, PROVED TO BE ITS OWN.
 func TestPreparingADriveGivesItTwoLabelledPartitions(t *testing.T) {
 	m := newMachine(t)
 	m.disk("nvme2n1")
 	m.size = 4 << 40
 	m.install()
 
-	metadata, data, err := PrepareDrive(t.Context(), m.run, filepath.Join(m.dev, "nvme2n1"))
+	prepared, err := PrepareDrive(t.Context(), m.run, "nvme2n1")
 	if err != nil {
 		t.Fatalf("PrepareDrive: %v", err)
 	}
 
-	if metadata != filepath.Join(m.dev, "by-partlabel", MetadataLabel) || data != filepath.Join(m.dev, "by-partlabel", DataLabel) {
-		t.Errorf("PrepareDrive answered %s and %s", metadata, data)
+	want := Prepared{
+		Metadata: filepath.Join(m.dev, "nvme2n1p1"), Data: filepath.Join(m.dev, "nvme2n1p2"),
+		MetadataLink: filepath.Join(m.dev, "by-partlabel", MetadataLabel),
+		DataLink:     filepath.Join(m.dev, "by-partlabel", DataLabel),
+	}
+	if prepared != want {
+		t.Errorf("PrepareDrive answered %+v, want %+v", prepared, want)
 	}
 
 	// 1/256 of 4 TiB is past dm-thin's 16 GiB ceiling, so the metadata is 16 GiB.
-	want := "parted --script /dev/nvme2n1 mklabel gpt mkpart billet-thin-metadata 1MiB 16385MiB mkpart billet-thin-data 16385MiB 100%"
-	if !strings.Contains(strings.Join(m.ran, "\n"), want) {
-		t.Errorf("the drive was partitioned with\n%s\nnot\n%s", strings.Join(m.ran, "\n"), want)
+	cmd := "parted --script " + filepath.Join(m.dev, "nvme2n1") +
+		" mklabel gpt mkpart billet-thin-metadata 1MiB 16385MiB mkpart billet-thin-data 16385MiB 100%"
+	if !strings.Contains(strings.Join(m.ran, "\n"), cmd) {
+		t.Errorf("the drive was partitioned with\n%s\nnot\n%s", strings.Join(m.ran, "\n"), cmd)
 	}
 }
 
@@ -401,7 +438,7 @@ func TestADriveThatIsNotBlankIsNeverPartitioned(t *testing.T) {
 			set(m)
 			m.install()
 
-			if _, _, err := PrepareDrive(t.Context(), m.run, filepath.Join(m.dev, "nvme2n1")); err == nil {
+			if _, err := PrepareDrive(t.Context(), m.run, "nvme2n1"); err == nil {
 				t.Fatal("PrepareDrive answered")
 			}
 
@@ -413,7 +450,7 @@ func TestADriveThatIsNotBlankIsNeverPartitioned(t *testing.T) {
 }
 
 // A LABEL ANOTHER DRIVE ALREADY CARRIES IS REFUSED: udev's link would name that
-// drive's partition, and formatting it would erase its pool.
+// drive's partition, and a configuration naming it would point the node there.
 func TestALabelAnotherDriveCarriesIsRefused(t *testing.T) {
 	m := newMachine(t)
 	m.disk("nvme2n1")
@@ -429,7 +466,18 @@ func TestALabelAnotherDriveCarriesIsRefused(t *testing.T) {
 	}
 	m.install()
 
-	if _, _, err := PrepareDrive(t.Context(), m.run, filepath.Join(m.dev, "nvme2n1")); err == nil {
+	if _, err := PrepareDrive(t.Context(), m.run, "nvme2n1"); err == nil {
 		t.Error("a drive whose label another drive carries was answered")
+	}
+}
+
+// exitStatus reads a wrapped exit status, and none from an error that has none.
+func TestExitStatusReadsAWrappedExit(t *testing.T) {
+	if got := exitStatus(fmt.Errorf("blkid: %w", exitErr(2))); got != 2 {
+		t.Errorf("exitStatus = %d, want 2", got)
+	}
+
+	if got := exitStatus(errors.New("no exit here")); got != -1 {
+		t.Errorf("exitStatus = %d, want -1", got)
 	}
 }

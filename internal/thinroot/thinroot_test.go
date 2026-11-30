@@ -147,8 +147,10 @@ type fakeHost struct {
 	// createErr fails every `dmsetup create`, deleteErr every id deletion.
 	createErr error
 	deleteErr error
-	// status, when set, is what `dmsetup status` of the pool answers.
-	status string
+	// status, when set, is what `dmsetup status` of the pool answers; statuses, when
+	// set, is what each read answers in turn, the last repeated.
+	status   string
+	statuses []string
 }
 
 func newFakeHost() *fakeHost {
@@ -212,6 +214,15 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 	case bin == "dmsetup" && args[0] == "info":
 		return []byte("252:0\n"), nil
 	case bin == "dmsetup" && args[0] == "status":
+		if len(h.statuses) > 0 {
+			status := h.statuses[0]
+			if len(h.statuses) > 1 {
+				h.statuses = h.statuses[1:]
+			}
+
+			return []byte(status + "\n"), nil
+		}
+
 		if h.status != "" {
 			return []byte(h.status + "\n"), nil
 		}
@@ -741,5 +752,42 @@ func TestALaunchIsRefusedOnAPoolTooFullForIt(t *testing.T) {
 	h.host.status = "0 2097152 thin-pool 1 10/4096 13000/16384 - rw discard_passdown error_if_no_space - 1024"
 	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
 		t.Errorf("a launch on a pool under its limit was refused: %v", err)
+	}
+}
+
+// A POOL THAT FILLS WHILE A ROOT DISK IS MADE GIVES NO ROOT DISK, whether it filled
+// while the origin was made or while the volume was, and leaves no volume behind.
+func TestAPoolThatFillsDuringALaunchGivesNoRootDisk(t *testing.T) {
+	t.Parallel()
+
+	const (
+		healthy = "0 2097152 thin-pool 1 10/4096 10/16384 - rw discard_passdown error_if_no_space - 1024"
+		full    = "0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	)
+
+	for name, statuses := range map[string][]string{
+		"while the origin was made": {healthy, full},
+		// The checks before the volume, the volume's own health check, then the
+		// check after it, where the pool is full.
+		"while the volume was made": {healthy, healthy, healthy, full},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.host.statuses = statuses
+
+			if device, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); !errors.Is(err, ErrPoolFull) {
+				t.Fatalf("a launch on a pool that filled %s answered %q, %v", name, device, err)
+			}
+
+			if _, ok := h.host.devices[nameA]; ok || len(h.host.ids) != 0 {
+				t.Errorf("the refused launch left its volume: %v %v", h.host.devices, h.host.ids)
+			}
+
+			if _, ok := h.registry().Lookup(nameA); ok {
+				t.Error("the refused launch left its record")
+			}
+		})
 	}
 }

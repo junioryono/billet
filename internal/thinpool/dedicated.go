@@ -10,54 +10,90 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
-// sysfsRoot and procRoot are where the kernel's tables are read; a test stands
-// trees in.
+// sysfsRoot, procRoot and devRoot are where the kernel's tables and device nodes are
+// read; a test stands trees in.
 var (
 	sysfsRoot = "/sys"
 	procRoot  = "/proc"
+	devRoot   = "/dev"
 )
 
-// ProveDedicated proves the pool's devices are on drives of their own (ADR-033):
-// for each device, the whole drive it is on carries at most a partition table, and
-// nothing holds or mounts it; every partition of that drive is either one of the
-// pool's devices, held by nothing but the pool, or carries no signature (no
-// filesystem, RAID, LVM or BlueStore label), is held by nothing and is mounted
-// nowhere, and neither is used as swap.
+// ProveDedicated proves the pool is what `billet node thin-pool init` made, on a
+// drive of its own (ADR-033): its metadata and data are the only two partitions of
+// one drive, labelled MetadataLabel and DataLabel; the drive carries nothing but its
+// partition table, is no array, and nothing holds or mounts it; and nothing but the
+// pool holds either partition, neither is mounted or used as swap, and the metadata
+// carries no signature.
 //
-// ABSENCE OF A MOUNT IS NOT PROOF: a raw BlueStore OSD and a spare partition of the
-// system drive each have none, so every partition is asked what it holds. The
-// pool's own devices are not asked, since a guest's data can sit at any of their
-// offsets; the metadata is proved the pool's by its superblock (Activate). Could
-// not tell, for any of it, refuses.
+// THE SHAPE IS THE EVIDENCE THAT BINDS THE DATA TO THE METADATA. The metadata is
+// proved the pool's by its superblock (Activate), but nothing in a pool's metadata
+// names its data device, so a data path that resolved to another drive's partition
+// (a second drive carrying the label, say) would be written over by guests. Two
+// labelled partitions of one drive, and nothing else on it, is what init makes and
+// what nothing else does.
+//
+// The data partition is not asked what it holds, since a guest's data can sit at any
+// of its offsets. Could not tell, for any of it, refuses.
 func ProveDedicated(ctx context.Context, run Runner, p *Pool) error {
 	used, err := inUse()
 	if err != nil {
 		return err
 	}
 
-	own := map[string]bool{}
-	disks := map[string]bool{}
-
-	for _, device := range []string{p.Metadata, p.Data} {
-		name, err := kernelName(device)
-		if err != nil {
-			return err
-		}
-
-		own[name] = true
-
-		disk, err := wholeDisk(name)
-		if err != nil {
-			return err
-		}
-
-		disks[disk] = true
+	meta, err := kernelName(p.Metadata)
+	if err != nil {
+		return err
 	}
 
-	for _, disk := range sortedKeys(disks) {
-		if err := proveDrive(ctx, run, disk, own, p.Name, used); err != nil {
+	data, err := kernelName(p.Data)
+	if err != nil {
+		return err
+	}
+
+	drive, err := wholeDisk(meta)
+	if err != nil {
+		return err
+	}
+
+	if dataDrive, err := wholeDisk(data); err != nil {
+		return err
+	} else if dataDrive != drive || meta == drive || data == drive || meta == data {
+		return fmt.Errorf("thinpool: the pool's metadata (%s) and data (%s) are not two partitions of one drive, "+
+			"which is what `billet node thin-pool init` makes", meta, data)
+	}
+
+	parts, err := partitions(drive)
+	if err != nil {
+		return err
+	}
+
+	if len(parts) != 2 || !slices.Contains(parts, meta) || !slices.Contains(parts, data) {
+		return fmt.Errorf("thinpool: %s holds partitions %v, not the pool's two alone, so the drive is not "+
+			"billet's alone", drive, parts)
+	}
+
+	if err := proveDrive(ctx, run, drive, used); err != nil {
+		return err
+	}
+
+	for _, part := range []struct{ name, label string }{{meta, MetadataLabel}, {data, DataLabel}} {
+		fields, _, err := blkid(ctx, run, part.name)
+		if err != nil {
+			return err
+		}
+
+		if fields["PART_ENTRY_NAME"] != part.label {
+			return fmt.Errorf("thinpool: %s is labelled %q, not %q", part.name, fields["PART_ENTRY_NAME"], part.label)
+		}
+
+		if part.label == MetadataLabel && (fields["TYPE"] != "" || fields["PTTYPE"] != "") {
+			return fmt.Errorf("thinpool: the pool's metadata %s holds %s%s", part.name, fields["TYPE"], fields["PTTYPE"])
+		}
+
+		if err := proveUnheld(part.name, p.Name, used); err != nil {
 			return err
 		}
 	}
@@ -66,8 +102,8 @@ func ProveDedicated(ctx context.Context, run Runner, p *Pool) error {
 }
 
 // ProveBlank proves a whole drive holds nothing billet would erase by making a pool
-// on it: no signature on it or any partition, nothing holding or mounting either,
-// and no swap. It answers the drive's kernel name.
+// on it: no signature on it or any partition, nothing holding or mounting either, no
+// swap, and no array. It answers the drive's kernel name.
 func ProveBlank(ctx context.Context, run Runner, device string) (string, error) {
 	name, err := kernelName(device)
 	if err != nil {
@@ -85,59 +121,64 @@ func ProveBlank(ctx context.Context, run Runner, device string) (string, error) 
 		return "", err
 	}
 
-	return name, proveDrive(ctx, run, name, nil, "", used)
+	if err := proveDrive(ctx, run, name, used); err != nil {
+		return "", err
+	}
+
+	parts, err := partitions(name)
+	if err != nil {
+		return "", err
+	}
+
+	for _, part := range parts {
+		if err := proveUnheld(part, "", used); err != nil {
+			return "", err
+		}
+
+		fields, blank, err := blkid(ctx, run, part)
+		if err != nil {
+			return "", err
+		}
+
+		if !blank && (fields["TYPE"] != "" || fields["USAGE"] != "" || fields["PTTYPE"] != "") {
+			return "", fmt.Errorf("thinpool: %s holds %s%s, so the drive is not blank", part, fields["TYPE"],
+				fields["PTTYPE"])
+		}
+	}
+
+	return name, nil
 }
 
-// proveDrive judges one whole drive and its partitions.
-func proveDrive(ctx context.Context, run Runner, disk string, own map[string]bool, pool string,
-	used map[string]bool,
-) error {
-	if err := provePhysical(disk); err != nil {
+// proveDrive judges a whole drive itself: no array, nothing holding or mounting it,
+// and no signature but a partition table.
+func proveDrive(ctx context.Context, run Runner, drive string, used map[string]bool) error {
+	slaves, err := os.ReadDir(filepath.Join(sysfsRoot, "class", "block", drive, "slaves"))
+	switch {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("thinpool: whether %s is made of other devices cannot be told: %w", drive, err)
+	case len(slaves) > 0:
+		return fmt.Errorf("thinpool: %s is made of other devices, not a drive of its own", drive)
+	}
+
+	if err := proveUnheld(drive, "", used); err != nil {
 		return err
 	}
 
-	// A WHOLE DRIVE THAT IS ITSELF ONE OF THE POOL'S DEVICES is judged as the pool's
-	// partitions are: the pool may hold it, and what its data holds is the guests'.
-	if own[disk] {
-		return proveUnheld(disk, pool, used)
-	}
-
-	if err := proveUnheld(disk, "", used); err != nil {
-		return err
-	}
-
-	if err := proveUnsigned(ctx, run, disk, true); err != nil {
-		return err
-	}
-
-	parts, err := partitions(disk)
+	fields, blank, err := blkid(ctx, run, drive)
 	if err != nil {
 		return err
 	}
 
-	for _, part := range parts {
-		if own[part] {
-			if err := proveUnheld(part, pool, used); err != nil {
-				return err
-			}
-
-			continue
-		}
-
-		if err := proveUnheld(part, "", used); err != nil {
-			return err
-		}
-
-		if err := proveUnsigned(ctx, run, part, false); err != nil {
-			return err
-		}
+	if !blank && (fields["TYPE"] != "" || fields["USAGE"] != "") {
+		return fmt.Errorf("thinpool: %s holds %s, so the drive is not billet's alone", drive, fields["TYPE"])
 	}
 
 	return nil
 }
 
-// kernelName is the kernel's name for a block device a path names, through any
-// symlink (a /dev/disk/by-partlabel name is one).
+// kernelName is the kernel's name for the block device a path names, through any
+// symlink (a /dev/disk/by-partlabel name is one), proved by the device number: the
+// path must be a block device whose number is the one sysfs records for that name.
 func kernelName(device string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(device)
 	if err != nil {
@@ -145,11 +186,31 @@ func kernelName(device string) (string, error) {
 	}
 
 	name := filepath.Base(resolved)
-	if _, err := os.Stat(filepath.Join(sysfsRoot, "class", "block", name)); err != nil {
-		return "", fmt.Errorf("thinpool: %s is %s, which the kernel lists as no block device: %w", device, name, err)
+	if err := sameDevice(resolved, name); err != nil {
+		return "", fmt.Errorf("thinpool: %s: %w", device, err)
 	}
 
 	return name, nil
+}
+
+// sameDevice proves the node at path is the block device the kernel calls name.
+func sameDevice(path, name string) error {
+	number, err := deviceNumber(path)
+	if err != nil {
+		return err
+	}
+
+	recorded, err := os.ReadFile(filepath.Join(sysfsRoot, "class", "block", name, "dev"))
+	if err != nil {
+		return fmt.Errorf("the kernel lists no block device %s: %w", name, err)
+	}
+
+	if strings.TrimSpace(string(recorded)) != number {
+		return fmt.Errorf("%s is device %s, and the kernel's %s is %s", path, number, name,
+			strings.TrimSpace(string(recorded)))
+	}
+
+	return nil
 }
 
 // wholeDisk is the drive a block device is on: itself, or the parent of a partition.
@@ -170,23 +231,8 @@ func wholeDisk(name string) (string, error) {
 	return filepath.Base(filepath.Dir(resolved)), nil
 }
 
-// provePhysical refuses a drive that is itself made of other devices (an md array,
-// a device-mapper target): a pool goes on a drive, not on something else's volume.
-func provePhysical(disk string) error {
-	slaves, err := os.ReadDir(filepath.Join(sysfsRoot, "class", "block", disk, "slaves"))
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		return nil
-	case err != nil:
-		return fmt.Errorf("thinpool: whether %s is made of other devices cannot be told: %w", disk, err)
-	case len(slaves) > 0:
-		return fmt.Errorf("thinpool: %s is made of other devices, not a drive of its own", disk)
-	}
-
-	return nil
-}
-
-// partitions lists a drive's partitions by kernel name.
+// partitions lists a drive's partitions by kernel name. An entry whose partition
+// marker cannot be read refuses the listing: it could be a partition.
 func partitions(disk string) ([]string, error) {
 	entries, err := os.ReadDir(filepath.Join(sysfsRoot, "class", "block", disk))
 	if err != nil {
@@ -196,8 +242,14 @@ func partitions(disk string) ([]string, error) {
 	var parts []string
 
 	for _, e := range entries {
-		if _, err := os.Stat(filepath.Join(sysfsRoot, "class", "block", disk, e.Name(), "partition")); err == nil {
+		_, err := os.Stat(filepath.Join(sysfsRoot, "class", "block", disk, e.Name(), "partition"))
+
+		switch {
+		case err == nil:
 			parts = append(parts, e.Name())
+		// ENOTDIR IS AN ATTRIBUTE FILE (dev, size), which has nothing under it.
+		case !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR):
+			return nil, fmt.Errorf("thinpool: whether %s's %s is a partition cannot be told: %w", disk, e.Name(), err)
 		}
 	}
 
@@ -235,36 +287,38 @@ func proveUnheld(name, pool string, used map[string]bool) error {
 	return nil
 }
 
-// proveUnsigned refuses a device blkid finds a signature on: a filesystem, RAID,
-// LVM or BlueStore label, or, on a partition, a partition table of its own. A
-// whole drive may carry its partition table.
+// blkid reads what blkid finds on a device, and whether it found nothing at all.
 //
 // MEASURED on util-linux's blkid -p (kernel 7.0, 2026-11-30): a blank drive exits
 // 2 and prints nothing; a partitioned one exits 0 with PTTYPE alone; a blank
-// partition exits 0 with only PART_ENTRY_ fields; an ext4 partition adds TYPE.
-func proveUnsigned(ctx context.Context, run Runner, name string, disk bool) error {
-	out, err := run(ctx, "blkid", "-p", "-o", "export", "/dev/"+name)
+// partition exits 0 with only PART_ENTRY_ fields; an ext4 partition adds TYPE. It
+// also exits 2, silently, for a path with no device node behind it, so the node is
+// proved the kernel's device first and exit 2 is believed only after that.
+func blkid(ctx context.Context, run Runner, name string) (map[string]string, bool, error) {
+	node := filepath.Join(devRoot, name)
+	if err := sameDevice(node, name); err != nil {
+		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
+	}
+
+	out, err := run(ctx, "blkid", "-p", "-o", "export", node)
 	if err != nil {
 		if exitStatus(err) == 2 {
-			return nil
+			return map[string]string{}, true, nil
 		}
 
-		return fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
+		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
 	}
+
+	fields := map[string]string{}
 
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
-		key, value, _ := strings.Cut(scanner.Text(), "=")
-
-		switch {
-		case key == "TYPE" || key == "USAGE":
-			return fmt.Errorf("thinpool: %s holds %s, so the drive is not billet's alone", name, value)
-		case key == "PTTYPE" && !disk:
-			return fmt.Errorf("thinpool: %s holds a %s partition table of its own", name, value)
+		if key, value, ok := strings.Cut(scanner.Text(), "="); ok {
+			fields[key] = value
 		}
 	}
 
-	return scanner.Err()
+	return fields, false, scanner.Err()
 }
 
 // inUse is every block device mounted (by major:minor, from mountinfo) or used as
@@ -311,15 +365,4 @@ func exitStatus(err error) int {
 	}
 
 	return -1
-}
-
-func sortedKeys(m map[string]bool) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-
-	slices.Sort(keys)
-
-	return keys
 }

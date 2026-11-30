@@ -8,8 +8,8 @@ import (
 	"strings"
 )
 
-// The partition labels a prepared drive carries, and the stable paths udev gives
-// them, which a node's configuration names.
+// The partition labels a prepared drive carries; udev links each under
+// /dev/disk/by-partlabel, which a node's configuration names.
 const (
 	MetadataLabel = "billet-thin-metadata"
 	DataLabel     = "billet-thin-data"
@@ -26,73 +26,111 @@ const (
 	maxMetadataMiB = 16 << 10
 )
 
-// PrepareDrive gives a whole, blank drive to a pool: it proves the drive blank
-// (ProveBlank), writes a GPT with a metadata and a data partition labelled
-// MetadataLabel and DataLabel, waits for udev, and answers the two stable paths,
-// proved to name this drive's new partitions. It erases the drive; it never formats
-// the pool, which Format does once the caller has the paths.
-func PrepareDrive(ctx context.Context, run Runner, device string) (string, string, error) {
-	disk, err := ProveBlank(ctx, run, device)
+// Prepared is a drive PrepareDrive gave to a pool: its two partitions by kernel
+// path, which the pool is formatted on, and the stable links a configuration names.
+type Prepared struct {
+	Metadata, Data         string
+	MetadataLink, DataLink string
+}
+
+// PrepareDrive gives the whole, blank drive the kernel calls name to a pool: it
+// proves the drive blank (ProveBlank), writes a GPT with a metadata and a data
+// partition labelled MetadataLabel and DataLabel, waits for udev, and answers the
+// two partitions, each identified by its label as blkid reads it on this drive, and
+// the links udev made, each proved to name its partition. It erases the drive; it
+// never formats the pool.
+//
+// BY KERNEL NAME, NEVER BY A PATH IT IS GIVEN: a symlink retargeted between a
+// caller's confirmation and the write would otherwise erase another drive, and a
+// by-partlabel link udev reassigns after the check would aim the format elsewhere,
+// so the format goes to the kernel paths and the links are only printed.
+func PrepareDrive(ctx context.Context, run Runner, name string) (Prepared, error) {
+	node := filepath.Join(devRoot, name)
+
+	disk, err := ProveBlank(ctx, run, node)
 	if err != nil {
-		return "", "", err
+		return Prepared{}, err
 	}
 
-	out, err := run(ctx, "blockdev", "--getsize64", "/dev/"+disk)
+	if disk != name {
+		return Prepared{}, fmt.Errorf("thinpool: %s is %s, not %s", node, disk, name)
+	}
+
+	out, err := run(ctx, "blockdev", "--getsize64", node)
 	if err != nil {
-		return "", "", fmt.Errorf("thinpool: read the size of %s: %w", disk, err)
+		return Prepared{}, fmt.Errorf("thinpool: read the size of %s: %w", disk, err)
 	}
 
 	size, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
 	if err != nil || size <= 0 {
-		return "", "", fmt.Errorf("thinpool: %s answered %q for the size of %s", "blockdev", out, disk)
+		return Prepared{}, fmt.Errorf("thinpool: blockdev answered %q for the size of %s", out, disk)
 	}
 
 	metaMiB := min(max(size>>20/256, minMetadataMiB), maxMetadataMiB)
 	if size>>20 < 4*(metaMiB+1) {
-		return "", "", fmt.Errorf("thinpool: %s holds %d MiB, too little for a pool", disk, size>>20)
+		return Prepared{}, fmt.Errorf("thinpool: %s holds %d MiB, too little for a pool", disk, size>>20)
 	}
 
 	// MEASURED with GNU parted 3.6: these arguments write a GPT whose two partitions
 	// udev links under /dev/disk/by-partlabel by their names.
 	end := strconv.FormatInt(metaMiB+1, 10) + "MiB"
-	if _, err := run(ctx, "parted", "--script", "/dev/"+disk, "mklabel", "gpt",
+	if _, err := run(ctx, "parted", "--script", node, "mklabel", "gpt",
 		"mkpart", MetadataLabel, "1MiB", end, "mkpart", DataLabel, end, "100%"); err != nil {
-		return "", "", fmt.Errorf("thinpool: partition %s: %w", disk, err)
+		return Prepared{}, fmt.Errorf("thinpool: partition %s: %w", disk, err)
 	}
 
 	if _, err := run(ctx, "udevadm", "settle"); err != nil {
-		return "", "", fmt.Errorf("thinpool: wait for udev to see %s's partitions: %w", disk, err)
+		return Prepared{}, fmt.Errorf("thinpool: wait for udev to see %s's partitions: %w", disk, err)
 	}
 
-	// THE LINKS MUST NAME THIS DRIVE'S PARTITIONS: another drive already carrying a
-	// partition of either label would take the link, and its pool would be erased.
 	parts, err := partitions(disk)
 	if err != nil {
-		return "", "", err
+		return Prepared{}, err
 	}
 
-	var paths [2]string
+	if len(parts) != 2 {
+		return Prepared{}, fmt.Errorf("thinpool: %s holds partitions %v after partitioning, not two", disk, parts)
+	}
 
-	for i, label := range []string{MetadataLabel, DataLabel} {
-		link := filepath.Join(byPartLabel, label)
+	byLabel := map[string]string{}
 
-		name, err := kernelName(link)
+	for _, part := range parts {
+		fields, _, err := blkid(ctx, run, part)
 		if err != nil {
-			return "", "", err
+			return Prepared{}, err
 		}
 
-		owned := false
-		for _, p := range parts {
-			owned = owned || p == name
-		}
-
-		if !owned {
-			return "", "", fmt.Errorf("thinpool: %s names %s, not a partition of %s; another drive carries the "+
-				"label", link, name, disk)
-		}
-
-		paths[i] = link
+		byLabel[fields["PART_ENTRY_NAME"]] = part
 	}
 
-	return paths[0], paths[1], nil
+	var p Prepared
+
+	for _, want := range []struct {
+		label      string
+		path, link *string
+	}{{MetadataLabel, &p.Metadata, &p.MetadataLink}, {DataLabel, &p.Data, &p.DataLink}} {
+		part, ok := byLabel[want.label]
+		if !ok {
+			return Prepared{}, fmt.Errorf("thinpool: no partition of %s carries the label %s", disk, want.label)
+		}
+
+		// THE LINK MUST NAME THIS PARTITION: another drive carrying the label would
+		// take it, and a configuration naming it would point the node at that drive.
+		link := filepath.Join(byPartLabel, want.label)
+
+		linked, err := kernelName(link)
+		if err != nil {
+			return Prepared{}, err
+		}
+
+		if linked != part {
+			return Prepared{}, fmt.Errorf("thinpool: %s names %s, not %s's %s; another drive carries the label",
+				link, linked, disk, part)
+		}
+
+		*want.path = filepath.Join(devRoot, part)
+		*want.link = link
+	}
+
+	return p, nil
 }

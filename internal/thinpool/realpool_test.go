@@ -144,10 +144,10 @@ func TestTheRealPool(t *testing.T) {
 		t.Fatalf("Activate over the active pool: %v", err)
 	}
 
-	// THE POOL'S DRIVES ARE ITS ALONE: whole loop drives the live pool holds, which
-	// the real sysfs, mountinfo and blkid must agree with.
-	if err := ProveDedicated(t.Context(), execRunner, pool); err != nil {
-		t.Errorf("the pool's own drives were not proved dedicated: %v", err)
+	// WHOLE DRIVES ARE NOT WHAT INIT MAKES: nothing binds a whole data drive to the
+	// metadata, so the proof refuses them, against the real sysfs and blkid.
+	if err := ProveDedicated(t.Context(), execRunner, pool); err == nil {
+		t.Error("a pool on whole loop drives was proved dedicated")
 	}
 
 	if _, err := ProveBlank(t.Context(), execRunner, meta); err == nil {
@@ -317,13 +317,13 @@ func TestARealPreparedDrive(t *testing.T) {
 	drive := strings.TrimSpace(string(out))
 	t.Cleanup(func() { cleanup(t, "losetup", "-d", drive) })
 
-	metadata, data, err := PrepareDrive(t.Context(), execRunner, drive)
+	prepared, err := PrepareDrive(t.Context(), execRunner, filepath.Base(drive))
 	if err != nil {
 		t.Fatalf("PrepareDrive: %v", err)
 	}
 
 	name := "billet-test-prepared-" + strings.ToLower(rand.Text()[:8])
-	pool, err := New(name, metadata, data, execRunner)
+	pool, err := New(name, prepared.Metadata, prepared.Data, execRunner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,17 @@ func TestARealPreparedDrive(t *testing.T) {
 		t.Errorf("the prepared drive was not proved dedicated: %v", err)
 	}
 
-	if _, _, err := PrepareDrive(t.Context(), execRunner, drive); err == nil {
+	// AND THROUGH THE LINKS A CONFIGURATION NAMES.
+	linked, err := New(name, prepared.MetadataLink, prepared.DataLink, execRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ProveDedicated(t.Context(), execRunner, linked); err != nil {
+		t.Errorf("the prepared drive was not proved dedicated through its links: %v", err)
+	}
+
+	if _, err := PrepareDrive(t.Context(), execRunner, filepath.Base(drive)); err == nil {
 		t.Error("a drive a pool holds was prepared again")
 	}
 }
