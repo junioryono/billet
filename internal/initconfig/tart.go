@@ -71,15 +71,32 @@ func imageNameAndTag(image string) (string, string) {
 // tartMacOSLabel names a generated macOS tier the way GitHub names its runners:
 // the size, then `macos`, then the release when the image's name says it
 // (billet-4vcpu-macos-27). An image whose name does not claims no release.
+//
+// The name decides before the tag, and a name and tag naming two different
+// releases claim neither, so the same image always gets the same label.
 func tartMacOSLabel(vcpu int, image string) string {
 	name, tag := imageNameAndTag(image)
+
+	var fromName, fromTag string
 	for codename, version := range macOSReleases {
-		if strings.HasPrefix(name, "macos-"+codename+"-") || name == "macos-"+codename || tag == codename {
-			return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, version)
+		if strings.HasPrefix(name, "macos-"+codename+"-") || name == "macos-"+codename {
+			fromName = version
+		}
+		if tag == codename {
+			fromTag = version
 		}
 	}
 
-	return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
+	switch {
+	case fromName != "" && fromTag != "" && fromName != fromTag:
+		return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
+	case fromName != "":
+		return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, fromName)
+	case fromTag != "":
+		return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, fromTag)
+	default:
+		return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
+	}
 }
 
 // tartLinuxLabel names a generated arm64 Linux tier: Ubuntu and its release when

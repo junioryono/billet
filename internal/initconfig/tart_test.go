@@ -777,6 +777,8 @@ func TestATartLabelNamesTheReleaseItsImageBoots(t *testing.T) {
 		"ghcr.io/cirruslabs/macos-sequoia-base:latest":      "billet-4vcpu-macos-15",
 		"ghcr.io/cirruslabs/macos-runner:sonoma":            "billet-4vcpu-macos-14",
 		"registry.example/our-mac@sha256:abc":               "billet-4vcpu-macos",
+		"registry.example/macos-tahoe-xcode:sonoma":         "billet-4vcpu-macos",
+		"registry.example:5000/macos-tahoe-xcode:tahoe":     "billet-4vcpu-macos-26",
 	} {
 		if got := tartMacOSLabel(4, image); got != want {
 			t.Errorf("tartMacOSLabel(4, %q) = %q, want %q", image, got, want)
