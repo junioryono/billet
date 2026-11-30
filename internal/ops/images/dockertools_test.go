@@ -146,6 +146,9 @@ func TestAnImageRemovalReadsAbsenceAndNothingElse(t *testing.T) {
 		"an image a container uses": {stderr: "Error response from daemon: conflict: unable to remove repository reference \"x\" (must force) - container 0123 is using its referenced image"},
 		"an unreachable daemon": {stderr: "Cannot connect to the Docker daemon at unix:///run/No such image: x/docker.sock. " +
 			"Is the docker daemon running?"},
+		"a socket whose path ends in the words": {stderr: "permission denied while trying to connect to the docker API " +
+			"at unix:///run/Error response from daemon: No such image: x"},
+		"the CLI's own words": {stderr: "Error: No such image: x", gone: true},
 	} {
 		writeStub(t, stub, "#!/bin/sh\ncat >&2 <<'EOF'\n"+tc.stderr+"\nEOF\nexit 1\n")
 

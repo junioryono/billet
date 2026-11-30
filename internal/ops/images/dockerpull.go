@@ -408,10 +408,11 @@ func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTool
 			continue
 		}
 
-		// A COMPLETION'S BASE OF THE NEWEST GENERATION IS SUPERSEDED TOO: the completed
-		// image of its generation is what was recorded, and a base is never recorded.
+		// A COMPLETION'S BASE IS NEVER RECORDED AND NEVER RUN, so its label alone says it
+		// is a leftover, of whatever generation: the completed image is what was
+		// recorded, and may since have been withdrawn.
 		newest, found := rec.NewestGeneration(name)
-		superseded := found && (generation < newest || generation == newest && got.Labels[labelImageBase] == "true")
+		superseded := got.Labels[labelImageBase] == "true" || found && generation < newest
 
 		if rec.Deployment != deployment || !superseded {
 			fmt.Fprintf(env.Stdout, "kept %s (%s@%s), made by a pull this node's record does not name and no "+

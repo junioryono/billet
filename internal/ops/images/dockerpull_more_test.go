@@ -829,3 +829,23 @@ func TestACompletionsBaseIsLabelledAsOne(t *testing.T) {
 		t.Fatalf("the completed image carries the base's label: %v", d.tools.changes[fakeFinalID])
 	}
 }
+
+// A BASE LEFT BY THE COMPLETION OF A GENERATION SINCE WITHDRAWN IS STILL SWEPT: the
+// record no longer holds that generation, and the base's own label is the evidence.
+func TestABaseOfAWithdrawnGenerationIsSwept(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261115060003", time.Now(), nil)
+
+	base := "sha256:" + strings.Repeat("b", 64)
+	d.tools.labelledImages = []string{base}
+	d.tools.imageLabels = orphanLabels(base, "g20261122060004")
+	d.tools.imageLabels[base][labelImageBase] = "true"
+
+	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(d.tools.removed, []string{base}) {
+		t.Fatalf("the reap removed %v, want the base", d.tools.removed)
+	}
+}
