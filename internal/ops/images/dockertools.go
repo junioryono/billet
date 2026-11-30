@@ -136,7 +136,7 @@ func (h hostContainerTools) Unmount(ctx context.Context, dir string) error {
 	// search of it: it names the path, and a path holding the words would read a busy
 	// mount as gone.
 	said := strings.TrimSpace(stderr.String())
-	if strings.HasSuffix(said, ": not mounted.") || strings.HasSuffix(said, ": not mounted") {
+	if !stderr.cut && (strings.HasSuffix(said, ": not mounted.") || strings.HasSuffix(said, ": not mounted")) {
 		return nil
 	}
 
@@ -394,6 +394,9 @@ type boundedBuffer struct {
 	limit    int64
 	truncate bool
 	over     bool
+	// cut says a truncating buffer dropped something: what it holds is not how the
+	// output ended.
+	cut bool
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
@@ -402,6 +405,8 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 		if !b.truncate {
 			b.over = true
 		}
+
+		b.cut = true
 
 		if room > 0 {
 			b.buf.Write(p[:room])

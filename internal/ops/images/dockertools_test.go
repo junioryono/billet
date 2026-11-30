@@ -192,6 +192,8 @@ func TestAnUnmountOfNothingIsNoError(t *testing.T) {
 		"umount: /x: target is busy.": true,
 		// A PATH HOLDING THE WORDS is not umount saying them.
 		"umount: /srv/not mounted/x: target is busy.": true,
+		// NOR IS A DIAGNOSTIC CUT where the words fall: what it held is not how it ended.
+		"umount: /" + strings.Repeat("a", maxToolStderr-len("umount: /: not mounted.")) + ": not mounted./x: target is busy.": true,
 	} {
 		writeStub(t, filepath.Join(dir, "umount"), "#!/bin/sh\necho '"+answer+"' >&2\nexit 32\n")
 
@@ -209,8 +211,10 @@ func TestAnImportADaemonNeverAnswersIsBounded(t *testing.T) {
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "docker")
 
-	// exec, so the kill reaches the sleep itself and no child holds the pipes open.
-	writeStub(t, stub, "#!/bin/sh\nexec sleep 300\n")
+	// exec, so the kill reaches the sleep itself and no child holds the pipes open. The
+	// removal says it started, so the test sees it ran past the import's cancellation.
+	started := filepath.Join(dir, "rm-started")
+	writeStub(t, stub, "#!/bin/sh\nif [ \"$1\" = image ]; then : > "+started+"; fi\nexec sleep 300\n")
 
 	orig := cleanupWait
 	cleanupWait = 300 * time.Millisecond
@@ -232,5 +236,32 @@ func TestAnImportADaemonNeverAnswersIsBounded(t *testing.T) {
 
 	if took := time.Since(start); took > 30*time.Second {
 		t.Fatalf("the import held the pull for %s", took)
+	}
+
+	if _, err := os.Stat(started); err != nil {
+		t.Fatalf("the removal the import owed never ran once the import was cut off: %v", err)
+	}
+}
+
+// THE CONTAINERS A SWEEP LISTS ARE THIS DEPLOYMENT'S, by the label and value asked, and
+// stopped ones too.
+func TestTheContainerListingIsByItsLabel(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "docker")
+	argv := filepath.Join(dir, "argv")
+	writeStub(t, stub, "#!/bin/sh\necho \"$*\" > "+argv+"\necho billetprobe-x\n")
+
+	names, err := (hostContainerTools{docker: stub}).ContainersLabelled(t.Context(), "l", "v")
+	if err != nil || len(names) != 1 || names[0] != "billetprobe-x" {
+		t.Fatalf("answered %v, %v", names, err)
+	}
+
+	asked, err := os.ReadFile(argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := strings.TrimSpace(string(asked)); got != "ps --all --filter label=l=v --format {{.Names}}" {
+		t.Fatalf("the listing asked %q", got)
 	}
 }

@@ -349,10 +349,12 @@ func sweepPullContainers(ctx context.Context, env cli.Env, tools containerTools,
 // a pull is still making is never taken. docker refuses one a container uses, which is
 // left for the next sweep. REPORTED, NEVER FATAL: it is housekeeping.
 //
-// AN UNRECORDED IMAGE NEWER THAN THE NEWEST RECORDED OF ITS NAME IS SPARED: a state
-// directory restored from a backup older than the last pull has a record that does not
-// name the image every launch was running, and removing that would cost a pull. It is
-// left to a reap, which judges it only once the record moves past it.
+// REMOVED ONLY ON EVIDENCE IT WAS SUPERSEDED: its own labels name a name and a
+// generation billet writes, and the record holds a newer generation of that name. Any
+// other unrecorded image is kept and said: one newer than anything recorded is what a
+// state directory restored from before the last pull looks like (its record does not
+// name the image every launch was running), no record at all is the same restore from
+// before the first, and labels that cannot be read or judged decide nothing.
 func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTools, cfg *config.Config,
 	deployment string, dryRun bool,
 ) {
@@ -394,11 +396,19 @@ func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTool
 			continue
 		}
 
-		if newest, found := rec.Newest(got.Labels[labelImageName]); ok && rec.Deployment == deployment &&
-			(!found || got.Labels[labelImageGeneration] > newest.Generation) {
-			fmt.Fprintf(env.Stdout, "kept %s, made by a pull this node's record does not name and newer than "+
-				"anything it does (a restored state directory?); a reap removes it once a newer one is "+
-				"recorded\n", shortID(id))
+		name, generation := got.Labels[labelImageName], got.Labels[labelImageGeneration]
+		if containerimage.CheckName(name) != nil || containerimage.CheckGeneration(generation) != nil {
+			fmt.Fprintf(env.Stdout, "warning: %s, labelled this deployment's and never recorded, was kept: "+
+				"its labels name no image and generation billet writes\n", shortID(id))
+
+			continue
+		}
+
+		if newest, found := rec.NewestGeneration(name); rec.Deployment != deployment || !found ||
+			generation >= newest {
+			fmt.Fprintf(env.Stdout, "kept %s (%s@%s), made by a pull this node's record does not name and no "+
+				"older than anything it records of %s (a restored state directory?); it goes once a newer one "+
+				"is recorded\n", shortID(id), name, generation, name)
 
 			continue
 		}
@@ -434,9 +444,9 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 	// Asked before anything is fetched.
 	if rec, ok, err := containerimage.Read(cfg.Node.StateDir); err != nil {
 		return fmt.Errorf("billet images pull: %w", err)
-	} else if newest, found := rec.Newest(name); ok && found && newest.Generation >= generation {
+	} else if newest, found := rec.NewestGeneration(name); ok && found && newest >= generation {
 		return fmt.Errorf("billet images pull: this host's clock says %s, which is not after %s@%s, the "+
-			"newest recorded; nothing was made", generation, name, newest.Generation)
+			"newest recorded; nothing was made", generation, name, newest)
 	}
 
 	manifest, dir, cleanup, err := stageImage(ctx, env, cfg, opts.stage)

@@ -290,12 +290,29 @@ func TestADockerUnpromoteWithdrawsBeforeItRemoves(t *testing.T) {
 		t.Fatalf("unpromote of a busy image: %v", err)
 	}
 
-	if got := generationsOf(t, d); !slices.Equal(got, []string{"g20261115060003"}) {
-		t.Fatalf("after the unpromote the record holds %v", got)
+	newest, found, err := containerimage.Newest(d.node, acceptanceDeployment, "ubuntu-2404-x64")
+	if err != nil || !found || newest.Generation != "g20261115060003" {
+		t.Fatalf("after the unpromote @verified resolves to %s (%v, %v)", newest.Generation, found, err)
 	}
 
 	if !slices.Contains(d.tools.calls, "rmi "+busy) {
 		t.Fatalf("the withdrawn image was not asked to go: %v", d.tools.calls)
+	}
+
+	// KEPT, AS WITHDRAWN, WHILE DOCKER WILL NOT REMOVE IT; a reap once nothing uses it
+	// removes the image and only then its entry.
+	if got := generationsOf(t, d); !slices.Equal(got, []string{"g20261115060003", "g20261122060004"}) {
+		t.Fatalf("the busy image's entry was dropped before docker removed it: %v", got)
+	}
+
+	d.tools.refusedImages = nil
+
+	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := generationsOf(t, d); !slices.Equal(got, []string{"g20261115060003"}) || !slices.Contains(d.tools.removed, busy) {
+		t.Fatalf("after the reap the record holds %v and docker removed %v", got, d.tools.removed)
 	}
 
 	// AND AN IMAGE DOCKER WILL REMOVE IS REMOVED.
@@ -651,10 +668,15 @@ func TestADockerReapSweepsUnrecordedImages(t *testing.T) {
 	orphan := "sha256:" + strings.Repeat("9", 64)
 	newer := "sha256:" + strings.Repeat("8", 64)
 	unlabelled := "sha256:" + strings.Repeat("7", 64)
-	d.tools.labelledImages = []string{recorded, orphan, newer, unlabelled}
+	noGeneration := "sha256:" + strings.Repeat("6", 64)
+	otherName := "sha256:" + strings.Repeat("5", 64)
+	d.tools.labelledImages = []string{recorded, orphan, newer, unlabelled, noGeneration, otherName}
 	d.tools.imageLabels = orphanLabels(orphan, "g20261101060001")
 	maps.Copy(d.tools.imageLabels, orphanLabels(newer, "g20261129060000"))
 	d.tools.imageLabels[unlabelled] = map[string]string{}
+	d.tools.imageLabels[noGeneration] = map[string]string{labelImageName: "ubuntu-2404-x64"}
+	d.tools.imageLabels[otherName] = map[string]string{labelImageName: "ubuntu-2404-arm64",
+		labelImageGeneration: "g20261101060001"}
 
 	// A DRY RUN SAYS WHAT IT WOULD SWEEP and removes nothing.
 	out := capture(t, func() {
@@ -672,8 +694,8 @@ func TestADockerReapSweepsUnrecordedImages(t *testing.T) {
 	}
 
 	// THE OLDER UNRECORDED IMAGE GOES; the recorded one, one NEWER than anything recorded
-	// (a state directory restored from before the pull that made it), and one whose
-	// name cannot be told stay.
+	// (a state directory restored from before the pull that made it), one whose name or
+	// generation cannot be told, and one of a name the record holds nothing of stay.
 	if !slices.Equal(d.tools.removed, []string{orphan}) {
 		t.Fatalf("the reap removed %v, want the older unrecorded image alone", d.tools.removed)
 	}
@@ -714,5 +736,23 @@ func TestADockerReapRemovesAbandonedContainersBeforeTheirImages(t *testing.T) {
 	rm, rmi := slices.Index(d.tools.calls, "rm billetcomplete"), slices.Index(d.tools.calls, "rmi "+orphan)
 	if rm < 0 || rmi < 0 || rm > rmi {
 		t.Fatalf("the reap did %v, want the container removed before the image it pins", d.tools.calls)
+	}
+}
+
+// WITH NO RECORD AT ALL, NOTHING IS SWEPT: a state directory restored from before the
+// first pull holds none, and the image every launch ran is not evidence of anything.
+func TestADockerSweepWithNoRecordRemovesNoImage(t *testing.T) {
+	d := newDockerPull(t, "")
+
+	orphan := "sha256:" + strings.Repeat("9", 64)
+	d.tools.labelledImages = []string{orphan}
+	d.tools.imageLabels = orphanLabels(orphan, "g20261101060001")
+
+	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(d.tools.removed) != 0 {
+		t.Fatalf("a node with no record removed %v", d.tools.removed)
 	}
 }

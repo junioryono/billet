@@ -342,3 +342,43 @@ func TestReleasingTheLockReleasesItWhileADuplicateIsOpen(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// A WITHDRAWN IMAGE IS NEVER WHAT @verified RUNS, and stays recorded, so it is never
+// read as unrecorded, until it is removed; its generation still counts as one the
+// record holds.
+func TestAWithdrawnImageIsSkippedAndStillRecorded(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	for _, g := range []string{"g20261123060000", "g20261130060000"} {
+		if err := Add(dir, dep, image("ubuntu-2404-x64", g)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := Withdraw(dir, dep, "ubuntu-2404-x64", "g20261130060000"); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := mustRead(t, dir)
+
+	if newest, ok := rec.Newest("ubuntu-2404-x64"); !ok || newest.Generation != "g20261123060000" {
+		t.Fatalf("@verified resolves to %s (%v), want the image before the withdrawn one", newest.Generation, ok)
+	}
+
+	if of := rec.Of("ubuntu-2404-x64"); len(of) != 1 || of[0].Withdrawn {
+		t.Fatalf("Of answered %+v, want the one not withdrawn", of)
+	}
+
+	if w := rec.Withdrawn(); len(w) != 1 || w[0].Generation != "g20261130060000" || len(rec.Images) != 2 {
+		t.Fatalf("Withdrawn answered %+v of %d images", w, len(rec.Images))
+	}
+
+	if g, ok := rec.NewestGeneration("ubuntu-2404-x64"); !ok || g != "g20261130060000" {
+		t.Fatalf("NewestGeneration answered %s, %v; a withdrawn generation is still one the record holds", g, ok)
+	}
+
+	if err := Withdraw(dir, dep, "ubuntu-2404-x64", "g20200101000000"); err == nil {
+		t.Fatal("withdrawing what is not recorded was not refused")
+	}
+}

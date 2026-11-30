@@ -74,6 +74,14 @@ func listDockerImages(env cli.Env, cfg *config.Config, only string) error {
 		return nil
 	}
 
+	withdrawn := rec.Withdrawn()
+	for i := range withdrawn {
+		if img := &withdrawn[i]; only == "" || img.Name == only {
+			fmt.Fprintf(env.Stdout, "%s@%s (withdrawn, kept while a container uses it)  image %s\n", img.Name,
+				img.Generation, shortID(img.ID))
+		}
+	}
+
 	for _, name := range names {
 		images := rec.Of(name)
 		if len(images) == 0 {
@@ -166,6 +174,22 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 
 	var errs []error
 
+	// WHAT AN OPERATOR WITHDREW GOES FIRST, once docker will remove it.
+	withdrawn := rec.Withdrawn()
+	for i := range withdrawn {
+		img := &withdrawn[i]
+
+		if dryRun {
+			fmt.Fprintf(env.Stdout, "would remove %s@%s, withdrawn\n", img.Name, img.Generation)
+
+			continue
+		}
+
+		if err := removeWithdrawn(ctx, env, tools, cfg, deployment, img); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	for _, name := range names {
 		images := rec.Of(name)
 		if len(images) <= keep {
@@ -211,10 +235,10 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 // image of its name is refused: a withdrawal that left a tier nothing to run is a
 // pull's to replace, not this command's.
 //
-// THE ENTRY GOES FIRST: a bad image is withdrawn while jobs still run on it, which is
-// when withdrawing matters, and docker refuses to remove an image a container uses. An
-// image left behind is no longer recorded, so the next pull's or reap's sweep takes it
-// once nothing uses it.
+// THE ENTRY IS WITHDRAWN FIRST: a bad image is withdrawn while jobs still run on it,
+// which is when withdrawing matters, and docker refuses to remove an image a container
+// uses. It stays recorded, as withdrawn, until docker has removed it: every reap asks
+// again, and only then is the entry removed.
 func unpromoteDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, spec string) error {
 	name, generation, found := strings.Cut(spec, "@")
 	if !found || name == "" || generation == "" {
@@ -249,7 +273,7 @@ func unpromoteDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, 
 			"%s@verified would have nothing to run; pull another first", spec, name, name)
 	}
 
-	if err := containerimage.Remove(cfg.Node.StateDir, deployment, name, generation); err != nil {
+	if err := containerimage.Withdraw(cfg.Node.StateDir, deployment, name, generation); err != nil {
 		return fmt.Errorf("billet images unpromote: %w", err)
 	}
 
@@ -260,10 +284,31 @@ func unpromoteDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, 
 
 	fmt.Fprintf(env.Stdout, "withdrew %s; %s@verified runs %s@%s\n", spec, name, name, next.Generation)
 
-	if gone, err := newContainerTools().RemoveImage(ctx, images[i].ID); err != nil || !gone {
-		fmt.Fprintf(env.Stdout, "its image %s was kept, which a container may still use: the next pull or "+
-			"reap removes it once nothing does (%v)\n", shortID(images[i].ID), err)
+	if err := removeWithdrawn(ctx, env, newContainerTools(), cfg, deployment, &images[i]); err != nil {
+		return fmt.Errorf("billet images unpromote: %w", err)
 	}
+
+	return nil
+}
+
+// removeWithdrawn asks docker to remove a withdrawn image and removes its entry once
+// docker has. One a container still uses is kept, recorded as withdrawn, and said.
+func removeWithdrawn(ctx context.Context, env cli.Env, tools containerTools, cfg *config.Config, deployment string,
+	img *containerimage.Image,
+) error {
+	gone, err := tools.RemoveImage(ctx, img.ID)
+	if err != nil || !gone {
+		fmt.Fprintf(env.Stdout, "%s@%s's image %s was kept, which a container may still use: a reap removes "+
+			"it once nothing does (%v)\n", img.Name, img.Generation, shortID(img.ID), err)
+
+		return nil
+	}
+
+	if err := containerimage.Remove(cfg.Node.StateDir, deployment, img.Name, img.Generation); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "removed %s@%s, withdrawn\n", img.Name, img.Generation)
 
 	return nil
 }

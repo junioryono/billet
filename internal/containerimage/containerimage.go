@@ -82,6 +82,10 @@ type Image struct {
 	Installed map[string]string `json:"installed"`
 	// VerifiedAt is when the verification that recorded it passed.
 	VerifiedAt time.Time `json:"verified_at"`
+	// Withdrawn says an operator withdrew it (`billet images unpromote`): `@verified`
+	// never resolves to it, and it stays recorded only until docker has removed it,
+	// which a container still using it delays.
+	Withdrawn bool `json:"withdrawn,omitempty"`
 }
 
 // Record is every image a node keeps.
@@ -158,7 +162,8 @@ func Newest(stateDir, deployment, name string) (Image, bool, error) {
 	return img, found, nil
 }
 
-// Newest is the newest image of name the record holds.
+// Newest is the newest image of name the record holds that is not withdrawn: what
+// `<name>@verified` runs.
 func (r Record) Newest(name string) (Image, bool) {
 	var (
 		newest Image
@@ -166,7 +171,7 @@ func (r Record) Newest(name string) (Image, bool) {
 	)
 
 	for i := range r.Images {
-		if img := &r.Images[i]; img.Name == name && (!found || img.Generation > newest.Generation) {
+		if img := &r.Images[i]; img.Name == name && !img.Withdrawn && (!found || img.Generation > newest.Generation) {
 			newest, found = *img, true
 		}
 	}
@@ -174,12 +179,12 @@ func (r Record) Newest(name string) (Image, bool) {
 	return newest, found
 }
 
-// Of is every image of name the record holds, newest first.
+// Of is every image of name the record holds that is not withdrawn, newest first.
 func (r Record) Of(name string) []Image {
 	var out []Image
 
 	for i := range r.Images {
-		if r.Images[i].Name == name {
+		if r.Images[i].Name == name && !r.Images[i].Withdrawn {
 			out = append(out, r.Images[i])
 		}
 	}
@@ -196,6 +201,34 @@ func (r Record) Of(name string) []Image {
 	})
 
 	return out
+}
+
+// Withdrawn is every withdrawn image the record holds, of every name.
+func (r Record) Withdrawn() []Image {
+	var out []Image
+
+	for i := range r.Images {
+		if r.Images[i].Withdrawn {
+			out = append(out, r.Images[i])
+		}
+	}
+
+	return out
+}
+
+// NewestGeneration is the newest generation of name the record holds, withdrawn or
+// not, and whether it holds any: an image made before it is one a later pull
+// superseded.
+func (r Record) NewestGeneration(name string) (string, bool) {
+	newest := ""
+
+	for i := range r.Images {
+		if r.Images[i].Name == name && r.Images[i].Generation > newest {
+			newest = r.Images[i].Generation
+		}
+	}
+
+	return newest, newest != ""
 }
 
 // ErrAnotherDeployment is a record another deployment's node wrote under this
@@ -240,6 +273,35 @@ func Remove(stateDir, deployment, name, generation string) error {
 	rec.Images = kept
 
 	return write(stateDir, rec)
+}
+
+// Withdraw marks name@generation withdrawn in deployment's record, so `@verified`
+// resolves past it at the next launch while docker may still be unable to remove it.
+func Withdraw(stateDir, deployment, name, generation string) error {
+	rec, err := ownRecord(stateDir, deployment)
+	if err != nil {
+		return err
+	}
+
+	for i := range rec.Images {
+		if img := &rec.Images[i]; img.Name == name && img.Generation == generation {
+			img.Withdrawn = true
+
+			return write(stateDir, rec)
+		}
+	}
+
+	return fmt.Errorf("%s@%s is not recorded", name, generation)
+}
+
+// CheckGeneration refuses what is not a generation billet names, so a label read off
+// an image is judged only once it is one.
+func CheckGeneration(generation string) error {
+	if !generationPattern.MatchString(generation) {
+		return fmt.Errorf("%q is not a generation billet names", generation)
+	}
+
+	return nil
 }
 
 // CheckName refuses a name no record could hold, so a pull says so before it fetches
