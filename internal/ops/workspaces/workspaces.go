@@ -1,0 +1,422 @@
+// Package workspaces is `billet workspaces`: an operator's view of the workspaces
+// and goldens a control plane runs (ADR-017), and the explicit requests an operator
+// may make of them. Every request is recorded in the ledger, where the control
+// plane's workspace controller carries it out; nothing here reaches a node.
+//
+// An owner's own commands are `billet ws` (#517).
+package workspaces
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+	"text/tabwriter"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// listLimit is how many workspaces or goldens a listing shows.
+const listLimit = 500
+
+// Run is `billet workspaces`.
+func Run(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return list(ctx, env, args)
+	}
+
+	switch args[0] {
+	case "ls", "list":
+		return list(ctx, env, args[1:])
+	case "show":
+		return show(ctx, env, args[1:])
+	case "destroy":
+		return destroy(ctx, env, args[1:])
+	case "suspend":
+		return request(ctx, env, args[1:], workspace.RequestSuspend)
+	case "resume":
+		return request(ctx, env, args[1:], workspace.RequestResume)
+	case "force-gone":
+		return forceGone(ctx, env, args[1:])
+	case "goldens":
+		return goldens(ctx, env, args[1:])
+	}
+
+	return fmt.Errorf("unknown workspaces command %q; try ls, show, suspend, resume, destroy, force-gone "+
+		"or goldens", args[0])
+}
+
+func list(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces ls", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	all := fs.Bool("all", false, "include destroyed and failed workspaces")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	list, err := a.Workspaces(ctx, *all, listLimit)
+	if err != nil {
+		return err
+	}
+
+	if len(list) == 0 {
+		fmt.Fprintln(env.Stdout, "No workspaces.")
+
+		return nil
+	}
+
+	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "WORKSPACE\tNAME\tOWNER\tREPOSITORY\tSTATE\tREQUEST\tCOMPUTE\tIDLE WARNED")
+
+	for _, ws := range list {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", ws.ID, ws.Name, ws.Organisation+"/"+ws.Owner,
+			ws.Repository, ws.State, dash(string(ws.Request)), dash(ws.CurrentCompute), dash(ws.IdleWarnedAt))
+	}
+
+	return w.Flush()
+}
+
+func show(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces show", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+
+	id, err := oneID(fs, args, "billet workspaces show <workspace>")
+	if err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ws, err := a.Workspace(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	computes, err := a.WorkspaceComputesOf(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	gens, err := a.Generations(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	printWorkspace(env.Stdout, ws, computes, gens)
+
+	return nil
+}
+
+func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.Compute, gens []workspace.Generation) {
+	fmt.Fprintf(out, "Workspace %s (%s)\n", ws.ID, ws.Name)
+	fmt.Fprintf(out, "  owner:       %s in %s\n", ws.Owner, ws.Organisation)
+	fmt.Fprintf(out, "  repository:  %s\n", ws.Repository)
+	fmt.Fprintf(out, "  golden:      %s\n", ws.GoldenID)
+	fmt.Fprintf(out, "  state:       %s\n", ws.State)
+
+	if ws.Request != workspace.RequestNone {
+		fmt.Fprintf(out, "  request:     %s, by %s at %s\n", ws.Request, ws.RequestedBy, ws.RequestedAt)
+	}
+
+	if ws.Recovery != "" {
+		fmt.Fprintf(out, "  recovery:    %s\n", ws.Recovery)
+	}
+
+	if ws.ForkedFrom != "" {
+		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)
+	}
+
+	if ws.IdleWarnedAt != "" {
+		fmt.Fprintf(out, "  idle warned: %s (a suspension is recommended; nothing is stopped)\n", ws.IdleWarnedAt)
+	}
+
+	fmt.Fprintf(out, "  volume:      %s, held by %s\n", ws.Volume, dash(ws.VolumeHolder))
+
+	if len(computes) > 0 {
+		fmt.Fprintln(out, "\nCompute leases:")
+
+		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
+		fmt.Fprintln(w, "  COMPUTE\tNODE\tVCPU\tMEMORY\tPHASE\tPROOF\tCREATED")
+
+		for _, c := range computes {
+			fmt.Fprintf(w, "  %s\t%s\t%d\t%s\t%s\t%s\t%s\n", c.ID, c.Node, c.VCPU, c.Memory, c.Phase,
+				dash(string(c.GoneProof)), c.CreatedAt)
+		}
+
+		_ = w.Flush()
+	}
+
+	if len(gens) > 0 {
+		fmt.Fprintln(out, "\nGenerations:")
+
+		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
+		fmt.Fprintln(w, "  GENERATION\tNODE\tSTATE\tSOURCE\tCREATED")
+
+		for _, g := range gens {
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n", g.ID, g.Node, g.State, g.SourceCompute, g.CreatedAt)
+		}
+
+		_ = w.Flush()
+	}
+}
+
+func request(ctx context.Context, env cli.Env, args []string, req workspace.Request) error {
+	fs := cli.NewFlagSet("billet workspaces "+string(req), env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	by := fs.String("by", "", "who is asking, recorded with the request")
+
+	id, err := oneID(fs, args, "billet workspaces "+string(req)+" <workspace> --by NAME")
+	if err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	if err := a.RequestWorkspace(ctx, id, req, operatorName(*by)); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Recorded a %s request for workspace %s. The control plane carries it out; "+
+		"`billet workspaces show %s` says where it got.\n", req, id, id)
+
+	return nil
+}
+
+func destroy(ctx context.Context, env cli.Env, args []string) error {
+	return request(ctx, env, args, workspace.RequestDestroy)
+}
+
+// forceGone records an operator's assertion that a workspace compute on a host it
+// has decommissioned is gone: the one case a proof can never arrive for.
+func forceGone(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces force-gone", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	by := fs.String("by", "", "the operator asserting it, recorded with the release (required)")
+
+	id, err := oneID(fs, args, "billet workspaces force-gone <compute> --by NAME")
+	if err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*by) == "" {
+		return errors.New("an operator's assertion names the operator: pass --by NAME")
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	c, err := a.WorkspaceCompute(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofOperatorForced, operatorName(*by)); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Released compute %s on %s on your assertion that it is gone.\n", c.ID, c.Node)
+
+	return nil
+}
+
+func goldens(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return listGoldens(ctx, env, args)
+	}
+
+	switch args[0] {
+	case "ls", "list":
+		return listGoldens(ctx, env, args[1:])
+	case "build":
+		return buildGolden(ctx, env, args[1:])
+	case "retire":
+		return retireGolden(ctx, env, args[1:])
+	}
+
+	return fmt.Errorf("unknown goldens command %q; try ls, build or retire", args[0])
+}
+
+func listGoldens(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces goldens ls", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	all := fs.Bool("all", false, "include removed and failed goldens")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	list, err := a.Goldens(ctx, *all, listLimit)
+	if err != nil {
+		return err
+	}
+
+	if len(list) == 0 {
+		fmt.Fprintln(env.Stdout, "No goldens.")
+
+		return nil
+	}
+
+	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPUBLISHED")
+
+	for _, g := range list {
+		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
+			g.State, dash(g.PublishedAt))
+	}
+
+	return w.Flush()
+}
+
+func buildGolden(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces goldens build", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	scope := fs.String("scope", "", "the repository the golden is for, owner/name (required)")
+	image := fs.String("image", "", "the image the golden boots, one server.workspaces.golden_images names (required)")
+	vcpu := fs.Int("vcpu", 0, "the golden's vCPUs, and every workspace's restored from it (required)")
+	memory := fs.String("memory", "", "the golden's memory, such as 8GiB (required)")
+	by := fs.String("by", "", "who is asking, recorded with the build")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	mem, err := config.ParseByteSize(*memory)
+	if err != nil {
+		return fmt.Errorf("--memory: %w", err)
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	var block *config.WorkspacesConfig
+	if cfg.Server != nil {
+		block = cfg.Server.Workspaces
+	}
+
+	if !block.AllowsGoldenImage(*image) {
+		return fmt.Errorf("image %q is not in server.workspaces.golden_images", *image)
+	}
+
+	if err := block.FitsGoldenShape(*vcpu, mem); err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	g, _, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Recorded golden %s of %s on %s; the control plane builds and publishes it.\n",
+		g.ID, g.Scope, g.Node)
+
+	return nil
+}
+
+func retireGolden(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces goldens retire", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+
+	id, err := oneID(fs, args, "billet workspaces goldens retire <golden>")
+	if err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	if err := a.RetireGolden(ctx, id); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Retired golden %s: no new workspace starts from it, and it is removed once "+
+		"nothing restored from it is still running.\n", id)
+
+	return nil
+}
+
+// oneID parses the flags and the one id a command names, which may come before or
+// after them.
+func oneID(fs *flag.FlagSet, args []string, usage string) (string, error) {
+	var id string
+
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		id, args = args[0], args[1:]
+	}
+
+	if err := cli.Parse(fs, args); err != nil {
+		return "", err
+	}
+
+	if id == "" && fs.NArg() == 1 {
+		id = fs.Arg(0)
+	} else if fs.NArg() > 0 {
+		return "", fmt.Errorf("usage: %s", usage)
+	}
+
+	if err := workspace.CheckID(id); err != nil {
+		return "", fmt.Errorf("usage: %s: %w", usage, err)
+	}
+
+	return id, nil
+}
+
+// operatorName is who a request is recorded as made by: the name given, or the
+// operator in general.
+func operatorName(by string) string {
+	if by = strings.TrimSpace(by); by != "" {
+		return "operator " + by
+	}
+
+	return "operator"
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+
+	return s
+}
