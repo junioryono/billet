@@ -148,6 +148,15 @@ func (p *Provider) ensureCurrentRunner(ctx context.Context, spec provider.Spec) 
 	}
 
 	archive, err := openPinnedArchive(p.stateDir, platform, pinned, digest)
+
+	// AN UNFINISHED SWAP HAS NO RUNNER TO FALL BACK ON: its files were removed and
+	// only part of the pinned one arrived, so with no archive to finish it the
+	// registration is withheld, unlike an untouched image's own runner.
+	if errors.Is(err, os.ErrNotExist) && installed == runnerUnfinished {
+		return fmt.Errorf("the guest's runner was left part-replaced and this node has no archive of "+
+			"%s to finish it (run `billet images pull` on this node)", pinned)
+	}
+
 	if errors.Is(err, os.ErrNotExist) {
 		p.log.Warn("this image's runner is older than the one billet pins, and this node has no "+
 			"archive of that one to supply; GitHub stops sending jobs to a runner 30 days after a newer "+

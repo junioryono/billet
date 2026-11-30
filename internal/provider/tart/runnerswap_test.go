@@ -274,6 +274,27 @@ func TestAnAdoptedVMIsGivenThePinnedRunnerBeforeItsRegistration(t *testing.T) {
 			"answers the pin, which is the case the in-progress mark exists for", got)
 	}
 
+	// WITH NO ARCHIVE TO FINISH IT, the retry refuses and still withholds the
+	// registration: the part-replaced runner is not the image's own to fall back on.
+	archive := filepath.Join(RunnerArchiveDir(p.stateDir), RunnerArchiveName("linux-arm64", testPinned))
+	held := archive + ".held"
+
+	if err := os.Rename(archive, held); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := p.Launch(t.Context(), spec); err == nil {
+		t.Fatal("an unfinished swap with no archive to finish it was adopted")
+	}
+
+	if delivered(t, s, spec) || startedVersion(t, s) != "" {
+		t.Fatal("an unfinished swap with no archive received the registration")
+	}
+
+	if err := os.Rename(held, archive); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := p.Launch(t.Context(), spec); err != nil {
 		t.Fatalf("the retry that adopts the VM: %v", err)
 	}
