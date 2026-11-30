@@ -22,17 +22,15 @@ import (
 // server.workspaces is configured: a deployment that stopped configuring it still
 // has computes charged until each is proved gone, and only this settles them.
 func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane, deployment string,
-	steering *Steering,
+	steering []workspacectl.Option,
 ) (*workspacectl.Controller, error) {
 	var block *config.WorkspacesConfig
 	if cfg.Server != nil {
 		block = cfg.Server.Workspaces
 	}
 
-	opts := []workspacectl.Option{workspacectl.WithNotifier(alertNotifier{cfg: cfg, log: slog.Default()})}
-	if steering != nil {
-		opts = append(opts, steering.Workspaces...)
-	}
+	opts := append([]workspacectl.Option{workspacectl.WithNotifier(alertNotifier{cfg: cfg, log: slog.Default()})},
+		steering...)
 
 	return workspacectl.New(a, plane, block, deployment, slog.Default(), opts...)
 }

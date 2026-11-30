@@ -1,6 +1,7 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -630,8 +633,11 @@ func TestEveryCapacitySumCountsWorkspaceComputes(t *testing.T) {
 				continue
 			}
 
-			holdings := strings.Contains(name, "Outstanding") || strings.Contains(name, "LiveWork") ||
-				strings.Contains(name, "Holdings")
+			// A COUNT OF WHAT HOLDS A HOST, which a decommission, a placement change and
+			// a pool release each read as "is it empty"; a listing of one kind of lease
+			// (force-destroy's, a remote fallback's shapes) is not one.
+			holdings := strings.HasPrefix(name, "Count") && (strings.Contains(name, "Outstanding") ||
+				strings.Contains(name, "LiveWork") || strings.Contains(name, "Holdings"))
 
 			if !sums.MatchString(body) && !holdings {
 				continue
@@ -648,5 +654,82 @@ func TestEveryCapacitySumCountsWorkspaceComputes(t *testing.T) {
 
 	if counted < 6 {
 		t.Fatalf("found only %d capacity queries; the scan has stopped seeing them", counted)
+	}
+}
+
+// THE CLAIM ITSELF REFUSES A GENERATION THAT IS NOT ELIGIBLE, in the statement and
+// not only in the read before it: two guards, each of which holds a generation to one
+// run if the other were lost, so each is pinned on its own.
+func TestAGenerationThatRanIsNeverClaimedAgain(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := runningWorkspace(t, a, g, "claimed-once")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws, _ = a.Workspace(ctx, ws.ID)
+
+	gen, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+
+	if err := a.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+		Workspace: ws.ID, Generation: gen.ID, Source: c.ID, Fingerprint: wsFingerprint, Record: "r", State: "s",
+		Memory: "m", SystemSnap: "sys@g", VolumeSnap: "vol@g",
+	}); err != nil {
+		t.Fatalf("CompleteGeneration: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofTeardownStopped, ""); err != nil {
+		t.Fatalf("MarkComputeGone: %v", err)
+	}
+
+	// THE GENERATION RAN, as a resume whose ledger write was lost would leave it.
+	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		_, err := state.WriteQueries(tx).SetWorkspaceGenerationState(ctx, ledgerdb.SetWorkspaceGenerationStateParams{
+			ID: gen.ID, FromState: string(workspace.GenerationEligible), ToState: string(workspace.GenerationConsumed),
+		})
+
+		return err
+	}); err != nil {
+		t.Fatalf("mark the generation consumed: %v", err)
+	}
+
+	// THE STATEMENT: claiming it directly changes nothing.
+	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		rows, err := state.WriteQueries(tx).ClaimWorkspaceGeneration(ctx, ledgerdb.ClaimWorkspaceGenerationParams{
+			ID: gen.ID, ClaimedBy: strings.Repeat("e", 32), ClaimedAt: "t",
+		})
+		if err != nil {
+			return err
+		}
+
+		if rows != 0 {
+			t.Errorf("the claim statement took a consumed generation (%d rows)", rows)
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	// AND THE RESUME: refused, nothing placed.
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestResume, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws, _ = a.Workspace(ctx, ws.ID)
+
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); err == nil {
+		t.Fatalf("a resume claimed a generation that already ran")
+	}
+
+	if u, err := a.Usage(ctx); err != nil || u.VCPU != 0 {
+		t.Fatalf("a refused resume left %+v (%v) charged", u, err)
 	}
 }

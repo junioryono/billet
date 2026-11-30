@@ -1,0 +1,187 @@
+{
+  "WorkspaceResult.aborted": {
+    "aborted": true,
+    "evidence": {
+      "deployment": "WorkspaceResult.evidence.deployment",
+      "builder": "WorkspaceResult.evidence.builder",
+      "scope": "WorkspaceResult.evidence.scope",
+      "disk": "WorkspaceResult.evidence.disk",
+      "fingerprint": "WorkspaceResult.evidence.fingerprint",
+      "record": "WorkspaceResult.evidence.record",
+      "state": "WorkspaceResult.evidence.state",
+      "memory": "WorkspaceResult.evidence.memory"
+    },
+    "generation": {
+      "workspace": "WorkspaceResult.generation.workspace",
+      "generation": "WorkspaceResult.generation.generation",
+      "source": "WorkspaceResult.generation.source",
+      "fingerprint": "WorkspaceResult.generation.fingerprint",
+      "record": "WorkspaceResult.generation.record",
+      "state": "WorkspaceResult.generation.state",
+      "memory": "WorkspaceResult.generation.memory",
+      "system_snap": "WorkspaceResult.generation.system_snap",
+      "volume_snap": "WorkspaceResult.generation.volume_snap"
+    },
+    "view_snap": "WorkspaceResult.view_snap",
+    "fingerprint": "WorkspaceResult.fingerprint",
+    "disks": [
+      {
+        "builder": "WorkspaceResult.disks[0].builder",
+        "deployment": "WorkspaceResult.disks[0].deployment",
+        "snapshot": "WorkspaceResult.disks[0].snapshot",
+        "scope": "WorkspaceResult.disks[0].scope"
+      }
+    ],
+    "reclaimed": [
+      "WorkspaceResult.reclaimed[0]"
+    ]
+  },
+  "WorkspaceResult.absent": {
+    "absent": true,
+    "evidence": {
+      "deployment": "WorkspaceResult.evidence.deployment",
+      "builder": "WorkspaceResult.evidence.builder",
+      "scope": "WorkspaceResult.evidence.scope",
+      "disk": "WorkspaceResult.evidence.disk",
+      "fingerprint": "WorkspaceResult.evidence.fingerprint",
+      "record": "WorkspaceResult.evidence.record",
+      "state": "WorkspaceResult.evidence.state",
+      "memory": "WorkspaceResult.evidence.memory"
+    },
+    "generation": {
+      "workspace": "WorkspaceResult.generation.workspace",
+      "generation": "WorkspaceResult.generation.generation",
+      "source": "WorkspaceResult.generation.source",
+      "fingerprint": "WorkspaceResult.generation.fingerprint",
+      "record": "WorkspaceResult.generation.record",
+      "state": "WorkspaceResult.generation.state",
+      "memory": "WorkspaceResult.generation.memory",
+      "system_snap": "WorkspaceResult.generation.system_snap",
+      "volume_snap": "WorkspaceResult.generation.volume_snap"
+    },
+    "view_snap": "WorkspaceResult.view_snap",
+    "fingerprint": "WorkspaceResult.fingerprint",
+    "disks": [
+      {
+        "builder": "WorkspaceResult.disks[0].builder",
+        "deployment": "WorkspaceResult.disks[0].deployment",
+        "snapshot": "WorkspaceResult.disks[0].snapshot",
+        "scope": "WorkspaceResult.disks[0].scope"
+      }
+    ],
+    "reclaimed": [
+      "WorkspaceResult.reclaimed[0]"
+    ]
+  },
+  "WorkspaceResult.disks[0].shared": {
+    "evidence": {
+      "deployment": "WorkspaceResult.evidence.deployment",
+      "builder": "WorkspaceResult.evidence.builder",
+      "scope": "WorkspaceResult.evidence.scope",
+      "disk": "WorkspaceResult.evidence.disk",
+      "fingerprint": "WorkspaceResult.evidence.fingerprint",
+      "record": "WorkspaceResult.evidence.record",
+      "state": "WorkspaceResult.evidence.state",
+      "memory": "WorkspaceResult.evidence.memory"
+    },
+    "generation": {
+      "workspace": "WorkspaceResult.generation.workspace",
+      "generation": "WorkspaceResult.generation.generation",
+      "source": "WorkspaceResult.generation.source",
+      "fingerprint": "WorkspaceResult.generation.fingerprint",
+      "record": "WorkspaceResult.generation.record",
+      "state": "WorkspaceResult.generation.state",
+      "memory": "WorkspaceResult.generation.memory",
+      "system_snap": "WorkspaceResult.generation.system_snap",
+      "volume_snap": "WorkspaceResult.generation.volume_snap"
+    },
+    "view_snap": "WorkspaceResult.view_snap",
+    "fingerprint": "WorkspaceResult.fingerprint",
+    "disks": [
+      {
+        "builder": "WorkspaceResult.disks[0].builder",
+        "deployment": "WorkspaceResult.disks[0].deployment",
+        "snapshot": "WorkspaceResult.disks[0].snapshot",
+        "scope": "WorkspaceResult.disks[0].scope",
+        "shared": true
+      }
+    ],
+    "reclaimed": [
+      "WorkspaceResult.reclaimed[0]"
+    ]
+  },
+  "WorkspaceResult.nothing_started": {
+    "nothing_started": true,
+    "evidence": {
+      "deployment": "WorkspaceResult.evidence.deployment",
+      "builder": "WorkspaceResult.evidence.builder",
+      "scope": "WorkspaceResult.evidence.scope",
+      "disk": "WorkspaceResult.evidence.disk",
+      "fingerprint": "WorkspaceResult.evidence.fingerprint",
+      "record": "WorkspaceResult.evidence.record",
+      "state": "WorkspaceResult.evidence.state",
+      "memory": "WorkspaceResult.evidence.memory"
+    },
+    "generation": {
+      "workspace": "WorkspaceResult.generation.workspace",
+      "generation": "WorkspaceResult.generation.generation",
+      "source": "WorkspaceResult.generation.source",
+      "fingerprint": "WorkspaceResult.generation.fingerprint",
+      "record": "WorkspaceResult.generation.record",
+      "state": "WorkspaceResult.generation.state",
+      "memory": "WorkspaceResult.generation.memory",
+      "system_snap": "WorkspaceResult.generation.system_snap",
+      "volume_snap": "WorkspaceResult.generation.volume_snap"
+    },
+    "view_snap": "WorkspaceResult.view_snap",
+    "fingerprint": "WorkspaceResult.fingerprint",
+    "disks": [
+      {
+        "builder": "WorkspaceResult.disks[0].builder",
+        "deployment": "WorkspaceResult.disks[0].deployment",
+        "snapshot": "WorkspaceResult.disks[0].snapshot",
+        "scope": "WorkspaceResult.disks[0].scope"
+      }
+    ],
+    "reclaimed": [
+      "WorkspaceResult.reclaimed[0]"
+    ]
+  },
+  "WorkspaceResult.stopped": {
+    "stopped": true,
+    "evidence": {
+      "deployment": "WorkspaceResult.evidence.deployment",
+      "builder": "WorkspaceResult.evidence.builder",
+      "scope": "WorkspaceResult.evidence.scope",
+      "disk": "WorkspaceResult.evidence.disk",
+      "fingerprint": "WorkspaceResult.evidence.fingerprint",
+      "record": "WorkspaceResult.evidence.record",
+      "state": "WorkspaceResult.evidence.state",
+      "memory": "WorkspaceResult.evidence.memory"
+    },
+    "generation": {
+      "workspace": "WorkspaceResult.generation.workspace",
+      "generation": "WorkspaceResult.generation.generation",
+      "source": "WorkspaceResult.generation.source",
+      "fingerprint": "WorkspaceResult.generation.fingerprint",
+      "record": "WorkspaceResult.generation.record",
+      "state": "WorkspaceResult.generation.state",
+      "memory": "WorkspaceResult.generation.memory",
+      "system_snap": "WorkspaceResult.generation.system_snap",
+      "volume_snap": "WorkspaceResult.generation.volume_snap"
+    },
+    "view_snap": "WorkspaceResult.view_snap",
+    "fingerprint": "WorkspaceResult.fingerprint",
+    "disks": [
+      {
+        "builder": "WorkspaceResult.disks[0].builder",
+        "deployment": "WorkspaceResult.disks[0].deployment",
+        "snapshot": "WorkspaceResult.disks[0].snapshot",
+        "scope": "WorkspaceResult.disks[0].scope"
+      }
+    ],
+    "reclaimed": [
+      "WorkspaceResult.reclaimed[0]"
+    ]
+  }
+}

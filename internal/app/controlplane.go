@@ -674,7 +674,8 @@ func (c *Controller) Schedule(
 	// as it accepts no job.
 	var workspaces *workspacectl.Controller
 	if !opts.DryRun {
-		workspaces, err = newWorkspaceController(cp.cfg, cp.allocator, wire.nodes, cp.deployment, &cp.steering)
+		workspaces, err = newWorkspaceController(cp.cfg, cp.allocator, wire.nodes, cp.deployment,
+			cp.steering.Workspaces)
 		if err != nil {
 			return nil, err
 		}
