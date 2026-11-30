@@ -343,10 +343,6 @@ type Params struct {
 	// GOARCH is the machine whose guest image a Firecracker tier names when none
 	// is given (DefaultFirecrackerImageFor). Empty means this machine's.
 	GOARCH string
-	// ArchUnknown is a generation for another machine, whose architecture this one
-	// cannot tell: no tier names an `arch`, which would otherwise be this machine's
-	// and keep every tier off a target of another architecture.
-	ArchUnknown bool
 	// GOOS is the platform whose SERVICE shape a local-service generation is
 	// for. Empty means this machine's, which is what a real run wants; a caller
 	// generating for another host — or a test asserting both shapes on one
@@ -1382,9 +1378,7 @@ func renderTiers(ts []tier, p Params, trusted bool) string {
 
 		fmt.Fprintf(&b, "  - label: %s\n    provider: %s\n    vcpu: %d\n    memory: %s\n    image: %s\n",
 			t.label, p.Provider, t.vcpu, t.memory, yamlScalar(p.Image))
-		if !p.ArchUnknown {
-			renderArch(&b, localArch(p.GOARCH))
-		}
+		renderArch(&b, localArch(p.GOARCH))
 
 		renderTierPolicy(&b, p, trusted)
 	}

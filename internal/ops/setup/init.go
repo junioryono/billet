@@ -178,6 +178,10 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 	var priceOverrides repeatedString
 	fs.Var(&priceOverrides, "price",
 		"override a shape's fetched price, as type=usd e.g. c7i.xlarge=0.17 (repeatable; ec2)")
+	targetArch := fs.String("arch", "",
+		"x64 or arm64: the architecture of the machine an --emit ansible block with --max-vcpu "+
+			"and --max-memory describes, which names its tiers, their arch and a firecracker "+
+			"image (required there; otherwise this machine's)")
 	maxVCPU := fs.Int("max-vcpu", 0,
 		"the cloud vCPU budget billet may run at once (required for ec2 and codebuild)")
 	maxMemory := fs.String("max-memory", "",
@@ -362,6 +366,23 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("--max-vcpu and --max-memory describe the machine this block is " +
 			"for, so they are given together or not at all; one alone would leave the other " +
 			"measured from whichever machine happens to be running this")
+	}
+
+	// ANOTHER MACHINE'S ARCHITECTURE IS STATED, NOT MEASURED: it names every tier
+	// (`-arm`), their `arch` and a firecracker image, and this machine's would put
+	// a Mac's arm64 on an x64 server. Refused rather than guessed, as its capacity is.
+	genGOARCH := hostGOARCH
+	switch {
+	case *targetArch != "":
+		arch := config.Arch(strings.TrimSpace(*targetArch))
+		if !arch.Valid() {
+			return fmt.Errorf("--arch is %q, and the architectures are x64 and arm64", *targetArch)
+		}
+		genGOARCH = map[config.Arch]string{config.ArchX64: "amd64", config.ArchARM64: "arm64"}[arch]
+	case emitValue == emitAnsible && declaredCapacity && cli.HostOS != "linux":
+		return fmt.Errorf("--max-vcpu and --max-memory describe another machine than this %s one, and "+
+			"its architecture names its tiers and their images: pass --arch x64 or --arch arm64 for it",
+			cli.HostOS)
 	}
 
 	profileValue := initconfig.Profile(*profile)
@@ -578,11 +599,9 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		// falls back to its own view of runtime.GOOS, which is the same answer
 		// in production and a different one in every test that pins a platform.
 		GOOS:   targetOS,
-		GOARCH: hostGOARCH,
-		// A HOST DESCRIBED BY ITS NUMBERS, for an inventory, is another machine.
-		ArchUnknown: emitValue == emitAnsible && declaredCapacity,
-		Listen:      *listen,
-		State:       stateParams(setFlags, *stateBackend, *stateDSNEnv),
+		GOARCH: genGOARCH,
+		Listen: *listen,
+		State:  stateParams(setFlags, *stateBackend, *stateDSNEnv),
 		// WHAT THIS HOST PROVIDES AND BILLET CANNOT DETECT. Every one is
 		// optional; omitting all of them generates exactly what billet generated
 		// before they existed. Generate refuses them on any backend but
