@@ -216,7 +216,7 @@ func GitHubAppCreate(ctx context.Context, env cli.Env, args []string) error {
 
 	target := identity.target()
 
-	fmt.Fprintf(env.Stdout, "billet requests exactly these permissions for a %s:\n", target.Scope())
+	fmt.Fprintf(env.Stdout, "billet requests exactly these permissions for %s:\n", cli.WithArticle(string(target.Scope())))
 
 	perms := github.Permissions(target.Scope(), actions)
 

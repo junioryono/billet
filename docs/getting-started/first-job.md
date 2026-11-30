@@ -6,7 +6,7 @@
 billet check --config ~/billet.yaml
 ```
 
-It proves the App's key signs a JWT GitHub accepts, that the App is installed where you said with exactly the permissions billet asked for, and, for each tier, that GitHub keeps public repositories out of its runners. It also validates the config and the state directory. It works while billet is running, so it is the first thing to run whenever something looks wrong. A line that ends in `verified` is a pass; one that says `REFUSED` or `FAILED` says what to change.
+It proves the App's key signs a JWT GitHub accepts, that the App is installed where you said with exactly the permissions billet asked for, and, for each tier, that GitHub keeps public repositories out of its runners. It also validates the config and the state directory. It works while billet is running, so it is the first thing to run whenever something looks wrong. A line that says `verified` is a pass; one that says `REFUSED` or `FAILED` says what to change, and a `WARNING` is advice that does not stop billet.
 
 ## Start
 

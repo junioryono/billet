@@ -134,6 +134,30 @@ func (b ByteSize) String() string {
 	return strconv.FormatInt(int64(b), 10) + "B"
 }
 
+// Approx is the size for a person to read: String when a GiB, MiB or larger
+// unit divides it exactly, and otherwise the largest unit it reaches to one
+// decimal, marked "~", so a machine's 32306640KiB reads ~30.8GiB. FOR DISPLAY
+// ONLY: it does not parse back to the same value, so nothing written to a config
+// or compared uses it.
+func (b ByteSize) Approx() string {
+	exact := b.String()
+	if b <= 0 || strings.HasSuffix(exact, "TiB") || strings.HasSuffix(exact, "GiB") ||
+		strings.HasSuffix(exact, "MiB") {
+		return exact
+	}
+
+	for _, u := range []struct {
+		suffix string
+		mult   ByteSize
+	}{{"TiB", TiB}, {"GiB", GiB}, {"MiB", MiB}, {"KiB", KiB}} {
+		if b >= u.mult {
+			return "~" + strconv.FormatFloat(float64(b)/float64(u.mult), 'f', 1, 64) + u.suffix
+		}
+	}
+
+	return exact
+}
+
 // UnmarshalYAML accepts either a quoted string ("32GiB") or a bare integer.
 func (b *ByteSize) UnmarshalYAML(node *yaml.Node) error {
 	var s string

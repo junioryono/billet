@@ -758,9 +758,9 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 				source = "this machine  "
 			}
 
-			fmt.Fprintf(notes, "  %s  %d vCPU, %s\n", source, vcpu, memory)
+			fmt.Fprintf(notes, "  %s  %d vCPU, %s\n", source, vcpu, memory.Approx())
 			fmt.Fprintf(notes, "  billet ceiling  %d vCPU, %s (the rest is left for the host)\n",
-				initconfig.CeilingVCPU(vcpu), initconfig.CeilingMemory(memory))
+				initconfig.CeilingVCPU(vcpu), initconfig.CeilingMemory(memory).Approx())
 		}
 	}
 

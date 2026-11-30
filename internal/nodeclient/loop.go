@@ -633,7 +633,19 @@ func recordRegistration(c *Client, log *slog.Logger, opts LoopOptions) {
 		opts.Registered()
 	}
 
-	if err := publishRegistration(c, opts); err != nil {
+	err := publishRegistration(c, opts)
+
+	switch {
+	case err == nil:
+	// A NODE RUN BY HAND, NOT BY ITS UNIT: no systemd invocation, and no runtime
+	// directory, which only the unit's RuntimeDirectory makes. Nothing inspects a
+	// record for such a process, so its absence is reported, not raised. Only the
+	// log's level changes: the write was attempted as for any node, and every
+	// other failure, a unit's own included, stays an error.
+	case errors.Is(err, errNoRegistrationDirectory) && invocationID() == "":
+		log.Info("no registration record is kept: this node is not running under its service unit, "+
+			"whose runtime directory holds it", "path", opts.RegistrationRecordPath)
+	default:
 		log.Error("could not record this registration; the node keeps serving and tries "+
 			"again at its next registration", "path", opts.RegistrationRecordPath, "error", err)
 	}

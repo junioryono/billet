@@ -2,6 +2,7 @@ package host
 
 import (
 	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -32,9 +33,15 @@ func needrestartTree(t *testing.T, files map[string]string) string {
 	return root
 }
 
+// reportedNeedrestart is the report on a host where systemd says a billet unit
+// is installed, the case every warning test is about.
 func reportedNeedrestart(root string) string {
+	return reportedNeedrestartWith(root, func() (bool, error) { return true, nil })
+}
+
+func reportedNeedrestartWith(root string, unitsInstalled func() (bool, error)) string {
 	var out bytes.Buffer
-	reportNeedrestart(&out, root)
+	reportNeedrestartWith(&out, root, unitsInstalled)
 
 	return out.String()
 }
@@ -168,7 +175,7 @@ func TestCheckReportsNeedrestartOnLinux(t *testing.T) {
 				return true
 			}
 			expr, ok := stmt.Body.List[0].(*ast.ExprStmt)
-			if ok && types.ExprString(expr.X) == `reportNeedrestart(env.Stdout, "/")` {
+			if ok && types.ExprString(expr.X) == `reportNeedrestart(ctx, env.Stdout, "/")` {
 				found = true
 			}
 
@@ -177,6 +184,53 @@ func TestCheckReportsNeedrestartOnLinux(t *testing.T) {
 	}
 
 	if !found {
-		t.Error(`runCheck does not call reportNeedrestart(env.Stdout, "/") under runtime.GOOS == "linux"`)
+		t.Error(`runCheck does not call reportNeedrestart(ctx, env.Stdout, "/") under runtime.GOOS == "linux"`)
+	}
+}
+
+// NO BILLET UNIT, NO WARNING: billet run by hand is nothing needrestart restarts,
+// so a host where systemd says no billet unit is installed says so instead; a
+// unit systemd finds, or no answer from systemd, keeps the warning.
+func TestCheckDoesNotWarnWhereNoBilletUnitIsInstalled(t *testing.T) {
+	t.Parallel()
+
+	root := needrestartTree(t, map[string]string{"usr/sbin/needrestart": "#!/bin/sh\n"})
+
+	none := func() (bool, error) { return false, nil }
+	if got := reportedNeedrestartWith(root, none); strings.Contains(got, "WARNING") ||
+		!strings.Contains(got, "no billet service unit is installed") {
+		t.Errorf("a host with no billet unit reported %q", got)
+	}
+
+	for name, answer := range map[string]func() (bool, error){
+		"a unit is installed":    func() (bool, error) { return true, nil },
+		"systemd did not answer": func() (bool, error) { return false, errors.New("no systemctl") },
+	} {
+		if got := reportedNeedrestartWith(root, answer); !strings.Contains(got, "WARNING") {
+			t.Errorf("%s: reported %q", name, got)
+		}
+	}
+}
+
+// SYSTEMD'S ANSWER IS READ WHOLE: not-found for every unit is the one answer
+// that no unit is installed, and an answer naming fewer units than were asked
+// about is no answer.
+func TestUnitsInstalledReadsEveryUnitsLoadState(t *testing.T) {
+	t.Parallel()
+
+	for out, want := range map[string]bool{
+		"not-found\n\nnot-found\n": false,
+		"loaded\n\nnot-found\n":    true,
+		"not-found\n\nmasked\n":    true,
+	} {
+		if got, err := unitsInstalledFrom(out); err != nil || got != want {
+			t.Errorf("unitsInstalledFrom(%q) = %v, %v; want %v", out, got, err, want)
+		}
+	}
+
+	for _, out := range []string{"", "not-found\n"} {
+		if _, err := unitsInstalledFrom(out); err == nil {
+			t.Errorf("unitsInstalledFrom(%q) answered", out)
+		}
 	}
 }

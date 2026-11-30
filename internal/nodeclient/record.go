@@ -2,6 +2,7 @@ package nodeclient
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -35,6 +36,10 @@ type registrationRecord struct {
 	Endpoints    []string `json:"endpoints,omitempty"`
 	RegisteredAt string   `json:"registered_at"`
 }
+
+// errNoRegistrationDirectory is a record directory that does not exist, which
+// only the node unit's RuntimeDirectory creates.
+var errNoRegistrationDirectory = errors.New("the registration directory does not exist")
 
 // The record's schema numbers: one controller, and several.
 const (
@@ -76,6 +81,10 @@ func publishRegistration(c *Client, opts LoopOptions) error {
 	dir := filepath.Dir(path)
 
 	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %s", errNoRegistrationDirectory, dir)
+	}
+
 	if err != nil {
 		return fmt.Errorf("examine the registration directory %s: %w", dir, err)
 	}
