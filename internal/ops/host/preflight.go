@@ -647,7 +647,7 @@ func checkFirecrackerHost(ctx context.Context, env cli.Env, cfg *config.Config, 
 		return err
 	}
 
-	return checkRootPool(ctx, env, cfg, thinpool.Exec, isRoot())
+	return checkRootPool(ctx, env, cfg, thinpool.Exec, isRoot(), hostRootPoolOps)
 }
 
 // checkEgress says whether this host can enforce a tier's allowlist and record the

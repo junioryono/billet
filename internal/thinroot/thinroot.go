@@ -85,7 +85,7 @@ var ErrPoolFull = errors.New("thinroot: the root pool is too full for another ro
 // roomForAnother refuses a launch the pool has no room for, or whose room cannot be
 // told.
 func (d *Disk) roomForAnother(ctx context.Context) error {
-	status, err := d.pool.Status(ctx)
+	status, err := d.pool.Observe(ctx)
 	if err != nil {
 		return fmt.Errorf("thinroot: how full the root pool is cannot be told, so nothing is launched on it: %w", err)
 	}

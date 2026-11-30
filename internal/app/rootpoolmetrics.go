@@ -19,12 +19,13 @@ var rootPoolFamilies = []metrics.Family{
 			"(part=metadata). The node refuses new launches past node.firecracker.root_pool.fill_limit_percent."},
 	{Name: familyRootPoolState, Labels: []string{"state"},
 		Help: "Whether this node's root pool is out_of_space (its guests' writes fail), read_only (its metadata " +
-			"may not hold a change) or needs_check (thin_check asked for), each 1 when it is."},
+			"may not hold a change), needs_check (thin_check asked for) or failed (the kernel failed it, and its " +
+			"fill is unknown), each 1 when it is."},
 }
 
-// poolStatus reads a pool's status.
+// poolStatus reads a pool's status without committing it.
 type poolStatus interface {
-	Status(ctx context.Context) (thinpool.Status, error)
+	Observe(ctx context.Context) (thinpool.Status, error)
 }
 
 // RootPoolMetrics is the node's root pool as gauges, read at every scrape. A node
@@ -57,7 +58,7 @@ func rootPoolSnapshot(open func() (poolStatus, bool, error)) func(context.Contex
 			return metrics.Snapshot{}, err
 		}
 
-		status, err := pool.Status(ctx)
+		status, err := pool.Observe(ctx)
 		if err != nil {
 			return nil, err
 		}
@@ -70,16 +71,24 @@ func rootPoolSnapshot(open func() (poolStatus, bool, error)) func(context.Contex
 			return 0
 		}
 
-		return metrics.Snapshot{
-			familyRootPoolFill: {
-				{Labels: []string{"data"}, Value: status.DataFill()},
-				{Labels: []string{"metadata"}, Value: status.MetadataFill()},
-			},
+		snap := metrics.Snapshot{
 			familyRootPoolState: {
 				{Labels: []string{"out_of_space"}, Value: one(status.OutOfSpace)},
 				{Labels: []string{"read_only"}, Value: one(status.ReadOnly)},
 				{Labels: []string{"needs_check"}, Value: one(status.NeedsCheck)},
+				{Labels: []string{"failed"}, Value: one(status.Failed)},
 			},
-		}, nil
+		}
+
+		// A FAILED POOL REPORTS NO COUNTERS, so its fill is unknown and absent,
+		// never a fraction made from zeros.
+		if !status.Failed {
+			snap[familyRootPoolFill] = []metrics.Sample{
+				{Labels: []string{"data"}, Value: status.DataFill()},
+				{Labels: []string{"metadata"}, Value: status.MetadataFill()},
+			}
+		}
+
+		return snap, nil
 	}
 }

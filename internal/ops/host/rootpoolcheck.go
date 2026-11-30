@@ -10,6 +10,24 @@ import (
 	"github.com/junioryono/billet/internal/thinpool"
 )
 
+// rootPoolOps is what the root pool's check asks of the host; a test stands answers
+// in.
+type rootPoolOps struct {
+	prove   func(context.Context, thinpool.Runner, *thinpool.Pool) (thinpool.Proved, error)
+	active  func(*thinpool.Pool, context.Context) (bool, error)
+	hasPool func(*thinpool.Pool, context.Context) (bool, error)
+	observe func(*thinpool.Pool, context.Context) (thinpool.Status, error)
+}
+
+// hostRootPoolOps asks the host itself. Its reads commit nothing: the status is read
+// with --noflush (Observe), and neither activation nor formatting is ever asked.
+var hostRootPoolOps = rootPoolOps{
+	prove:   thinpool.ProveDedicated,
+	active:  (*thinpool.Pool).Active,
+	hasPool: (*thinpool.Pool).HasPool,
+	observe: (*thinpool.Pool).Observe,
+}
+
 // checkRootPool says what the node's start will find of its root pool (ADR-033):
 // that its drive is proved its own, whether the pool is active, how full it is
 // against its limit, and what state it is in. A node without a root pool prints
@@ -18,7 +36,9 @@ import (
 // THE PROOF NEEDS ROOT, to open the drive, so a check run as another user says it
 // could not tell rather than calling the drive fine; run as root, a drive the proof
 // refuses fails the check, as it refuses the node's start.
-func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thinpool.Runner, root bool) error {
+func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thinpool.Runner, root bool,
+	ops rootPoolOps,
+) error {
 	if cfg.Node.Firecracker == nil || cfg.Node.Firecracker.RootPool == nil {
 		return nil
 	}
@@ -37,23 +57,24 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 		return nil
 	}
 
-	proved, err := thinpool.ProveDedicated(ctx, run, configured)
+	proved, err := ops.prove(ctx, run, configured)
 	if err != nil {
 		return fmt.Errorf("node.firecracker.root_pool is not on a drive of its own, so the node will not start: %w", err)
 	}
 
+	// THE PROVED DEVICES, by kernel path, as the node's start uses them.
 	pool, err := thinpool.New(thinpool.PoolName, proved.Metadata, proved.Data, run)
 	if err != nil {
 		return err
 	}
 
-	active, err := pool.Active(ctx)
+	active, err := ops.active(pool, ctx)
 	if err != nil {
 		return err
 	}
 
 	if !active {
-		has, err := pool.HasPool(ctx)
+		has, err := ops.hasPool(pool, ctx)
 		if err != nil {
 			return err
 		}
@@ -69,18 +90,24 @@ func checkRootPool(ctx context.Context, env cli.Env, cfg *config.Config, run thi
 		return nil
 	}
 
-	status, err := pool.Status(ctx)
+	status, err := ops.observe(pool, ctx)
 	if err != nil {
 		return err
 	}
 
-	fmt.Fprintf(env.Stdout, "rootpool %s active on %s and %s, proved a drive of their own: data %.0f%%, metadata "+
-		"%.0f%% full against a launch limit of %d%%\n", thinpool.PoolName, proved.Metadata, proved.Data,
+	// A FAILED POOL REPORTS NO COUNTERS: its fill is unknown, never shown as full.
+	fill := fmt.Sprintf("data %.0f%%, metadata %.0f%% full against a launch limit of %d%%",
 		100*status.DataFill(), 100*status.MetadataFill(), rp.FillLimitPercent)
+	if status.Failed {
+		fill = "failed by the kernel, its fill unknown"
+	}
 
-	if status.OutOfSpace || status.ReadOnly || status.NeedsCheck {
-		return fmt.Errorf("the root pool is out of space %v, read-only %v, needs a check %v, so no guest can be "+
-			"launched on it", status.OutOfSpace, status.ReadOnly, status.NeedsCheck)
+	fmt.Fprintf(env.Stdout, "rootpool %s active on %s and %s, proved a drive of their own: %s\n",
+		thinpool.PoolName, proved.Metadata, proved.Data, fill)
+
+	if status.Failed || status.OutOfSpace || status.ReadOnly || status.NeedsCheck {
+		return fmt.Errorf("the root pool is failed %v, out of space %v, read-only %v, needs a check %v, so no "+
+			"guest can be launched on it", status.Failed, status.OutOfSpace, status.ReadOnly, status.NeedsCheck)
 	}
 
 	return nil

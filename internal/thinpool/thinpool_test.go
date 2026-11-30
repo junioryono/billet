@@ -339,7 +339,7 @@ func TestParseStatus(t *testing.T) {
 			want: Status{MetadataUsed: 120, MetadataTotal: 65536, DataUsed: 1638400, DataTotal: 1638400, OutOfSpace: true}},
 		"read-only and needing a check": {line: "0 1 thin-pool 3 65536/65536 10/20 - ro discard_passdown error_if_no_space needs_check 1024",
 			want: Status{MetadataUsed: 65536, MetadataTotal: 65536, DataUsed: 10, DataTotal: 20, OutOfSpace: true, ReadOnly: true, NeedsCheck: true}},
-		"failed":        {line: "0 1 thin-pool Fail", want: Status{OutOfSpace: true, ReadOnly: true, NeedsCheck: true}},
+		"failed":        {line: "0 1 thin-pool Fail", want: Status{Failed: true, OutOfSpace: true, ReadOnly: true, NeedsCheck: true}},
 		"not a pool":    {line: "0 1 linear 8:0 0", malformed: true},
 		"short":         {line: "0 1 thin-pool 3 1/2", malformed: true},
 		"used past all": {line: "0 1 thin-pool 3 3/2 1/2 - rw x y - 1", malformed: true},
@@ -616,5 +616,27 @@ func TestARemovalOnAPoolOutOfDataSpaceIsDone(t *testing.T) {
 
 	if err := testPool(t, h).RemoveVolume(t.Context(), 7, "billet-root-a"); err != nil {
 		t.Errorf("a removal on a pool out of data space: %v", err)
+	}
+}
+
+// AN OBSERVATION COMMITS NOTHING: it reads with --noflush, where a judgement of a
+// change reads after the commit.
+func TestAnObservationReadsWithoutCommitting(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	pool := testPool(t, h)
+
+	if _, err := pool.Observe(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := pool.Status(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	got := h.commands()
+	if !strings.Contains(got, "dmsetup status --noflush billet-roots") || !strings.Contains(got, "dmsetup status billet-roots") {
+		t.Errorf("the reads were\n%s", got)
 	}
 }

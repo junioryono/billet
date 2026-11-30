@@ -338,6 +338,9 @@ type Status struct {
 	ReadOnly bool
 	// NeedsCheck is the metadata asking for thin_check before the pool is trusted.
 	NeedsCheck bool
+	// Failed is a pool the kernel has failed, which reports no counters: its fill
+	// is unknown, not full or empty.
+	Failed bool
 }
 
 // DataFill and MetadataFill are fractions of the pool used.
@@ -352,9 +355,25 @@ func fraction(used, total int64) float64 {
 	return float64(used) / float64(total)
 }
 
-// Status reads the pool's fill and mode.
+// Status reads the pool's fill and mode after committing its metadata, which is
+// what a change is judged by (requireHealthy).
 func (p *Pool) Status(ctx context.Context) (Status, error) {
-	out, err := p.run(ctx, "dmsetup", "status", p.Name)
+	return p.status(ctx)
+}
+
+// Observe reads the pool's fill and mode without committing anything.
+//
+// A PLAIN STATUS WRITES: dm-thin commits the pool's metadata to answer it, and 30
+// reads wrote 240 metadata sectors while 30 with --noflush wrote none (kernel 7.0,
+// 2026-11-30), so a scrape, a check and a launch's admission read with --noflush.
+func (p *Pool) Observe(ctx context.Context) (Status, error) {
+	return p.status(ctx, "--noflush")
+}
+
+func (p *Pool) status(ctx context.Context, flags ...string) (Status, error) {
+	args := append(append([]string{"status"}, flags...), p.Name)
+
+	out, err := p.run(ctx, "dmsetup", args...)
 	if err != nil {
 		return Status{}, fmt.Errorf("thinpool: read the status of %s: %w", p.Name, err)
 	}
@@ -376,7 +395,7 @@ func ParseStatus(line string) (Status, error) {
 	}
 
 	if fields[3] == "Fail" {
-		return Status{OutOfSpace: true, ReadOnly: true, NeedsCheck: true}, nil
+		return Status{Failed: true, OutOfSpace: true, ReadOnly: true, NeedsCheck: true}, nil
 	}
 
 	if len(fields) < 8 {
