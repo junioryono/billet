@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -77,10 +78,13 @@ type Client struct {
 	// sysfs is where the kernel's tables are read, "" meaning /sys; only a test sets
 	// it (withSysfs).
 	sysfs string
-	bin   string // rbd
-	ceph  string
-	run   runner
-	wait  time.Duration
+	// openDevice holds a device open, nil meaning os.Open; only a test sets it
+	// (withDeviceOpener).
+	openDevice func(path string) (io.Closer, error)
+	bin        string // rbd
+	ceph       string
+	run        runner
+	wait       time.Duration
 	// cacheLockRetry overrides the cache-index contention retry delay. Zero means
 	// the production delay; only a test sets it, for the reason withRunner exists.
 	cacheLockRetry time.Duration
@@ -241,6 +245,11 @@ func withRunner(r runner) Option {
 // withSysfs reads the kernel's tables under dir instead of /sys.
 func withSysfs(dir string) Option {
 	return func(c *Client) { c.sysfs = dir }
+}
+
+// withDeviceOpener holds devices open through open instead of os.Open.
+func withDeviceOpener(open func(path string) (io.Closer, error)) Option {
+	return func(c *Client) { c.openDevice = open }
 }
 
 // withIOPressure gives the purge a pressure reader and a pause of a test's own;

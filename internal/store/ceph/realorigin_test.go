@@ -54,10 +54,6 @@ func TestARealOrigin(t *testing.T) {
 
 	golden := "billet-test-origin-golden"
 	prefix := OriginPrefixFor("billet-test", strings.ToLower(rand.Text()))
-	origin, err := NewOriginName(prefix)
-	if err != nil {
-		t.Fatal(err)
-	}
 	generation := golden + "@g1"
 
 	// A generation of 64 MiB and 4 KiB of random bytes.
@@ -84,13 +80,13 @@ func TestARealOrigin(t *testing.T) {
 	rbd("device", "unmap", writer)
 	rbd("snap", "create", cfg.ImagePool+"/"+generation)
 
-	if refused, _, err := c.EnsureOrigin(t.Context(), cfg.ImagePool, origin); err == nil {
-		t.Fatalf("a pool name was accepted as a generation and answered %s", refused)
+	if refused, err := c.CreateOrigin(t.Context(), prefix, cfg.ImagePool); err == nil {
+		t.Fatalf("a pool name was accepted as a generation and made %s", refused)
 	}
 
-	device, size, err := c.EnsureOrigin(t.Context(), generation, origin)
+	origin, err := c.CreateOrigin(t.Context(), prefix, generation)
 	if err != nil {
-		t.Fatalf("EnsureOrigin: %v", err)
+		t.Fatalf("CreateOrigin: %v", err)
 	}
 	// A RELEASED ORIGIN IS IN THE TRASH, A CLONE CHILD OF THE GENERATION, so the
 	// golden goes only after the purge has deleted it, which also proves the purge
@@ -111,8 +107,23 @@ func TestARealOrigin(t *testing.T) {
 		}
 	})
 
-	if size != int64(len(want)) {
-		t.Errorf("the origin's size is %d, the generation's %d", size, len(want))
+	held, err := c.MapOrigin(t.Context(), generation, origin)
+	if err != nil {
+		t.Fatalf("MapOrigin: %v", err)
+	}
+	device := held.Path
+
+	if held.Size != int64(len(want)) {
+		t.Errorf("the origin's size is %d, the generation's %d", held.Size, len(want))
+	}
+
+	// THE HOLD PINS THE DEVICE: the kernel refuses to unmap it while it is open.
+	if err := c.ReleaseOrigin(t.Context(), origin); err == nil || !strings.Contains(err.Error(), "(16) Device or resource busy") {
+		t.Errorf("releasing a held origin answered %v, not the kernel's busy", err)
+	}
+
+	if err := held.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	readsTheGeneration := func(what string) {
@@ -146,9 +157,13 @@ func TestARealOrigin(t *testing.T) {
 	}
 	readsTheGeneration("after a refused write")
 
-	again, _, err := c.EnsureOrigin(t.Context(), generation, origin)
-	if err != nil || again != device {
-		t.Errorf("ensuring the mapped origin again answered %s, %v; want %s", again, err, device)
+	again, err := c.MapOrigin(t.Context(), generation, origin)
+	if err != nil || again.Path != device {
+		t.Fatalf("mapping the mapped origin again answered %+v, %v; want %s", again, err, device)
+	}
+
+	if err := again.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	if n := strings.Count(rbd("device", "list"), origin); n != 1 {
@@ -159,8 +174,15 @@ func TestARealOrigin(t *testing.T) {
 	rbd("snap", "rm", cfg.ImagePool+"/"+generation)
 	readsTheGeneration("after the reap")
 
-	if _, _, err := c.EnsureOrigin(t.Context(), generation, origin); err != nil {
+	if afterReap, err := c.MapOrigin(t.Context(), generation, origin); err != nil {
 		t.Errorf("an origin recording its generation was refused after the reap: %v", err)
+	} else if err := afterReap.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if other, err := c.MapOrigin(t.Context(), golden+"@g2", origin); err == nil {
+		t.Errorf("the origin was answered as another generation's: %+v", other)
+		_ = other.Close()
 	}
 
 	// A HOLDER REFUSES THE RELEASE: a linear target over the origin, as a thin

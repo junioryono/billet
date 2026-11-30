@@ -1,6 +1,7 @@
 package ceph
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,10 +27,10 @@ const OriginPrefix = "billet-origin-"
 // originName is an origin's whole name: OriginPrefix, sixteen hex characters naming
 // the deployment and node (OriginPrefixFor), and twenty-four random ones.
 //
-// RANDOM, SO A NAME IS NEVER MADE AGAIN. An interrupted trash move is finished by
-// moving the name again, which is safe only for a name nothing can make again
-// meanwhile (resumeTrashMove), and a released origin is not recreated under its
-// name: the next one of the same generation gets a name of its own.
+// MADE ONCE. CreateOrigin draws the name and is the only thing that clones one, so
+// no name is made again: the trash purge finishes an interrupted move by moving the
+// name again (resumeTrashMove), which is safe only for a name nothing can make
+// meanwhile.
 var originName = regexp.MustCompile(`^billet-origin-[0-9a-f]{16}-[0-9a-f]{24}$`)
 
 // originPrefixShape is what OriginPrefixFor answers.
@@ -40,7 +42,9 @@ var originPrefixShape = regexp.MustCompile(`^billet-origin-[0-9a-f]{16}-$`)
 // THE CLONE'S PARENT DOES NOT SAY IT ONCE THE GENERATION IS REAPED: `snap rm` of a
 // snapshot a clone still reads moves it to the trash namespace under a new name,
 // and the clone's parent then names that one (measured on Ceph 20.2.0,
-// 2026-11-30: snapshot `g1` became `ae829724-…`, namespace `trash (user g1)`).
+// 2026-11-30: snapshot `g1` became `ae829724-…`, namespace `trash (user g1)`). Only
+// CreateOrigin writes it, right after the clone; an origin without it is never
+// booted from, and the node reclaims it.
 const originGenerationKey = "billet.origin.generation"
 
 // OriginPrefixFor is the prefix of every origin one node of one deployment makes.
@@ -54,8 +58,14 @@ func OriginPrefixFor(deployment, node string) string {
 	return OriginPrefix + hex.EncodeToString(sum[:8]) + "-"
 }
 
-// NewOriginName is a name no origin has had, under prefix (OriginPrefixFor).
-func NewOriginName(prefix string) (string, error) {
+// CreateOrigin clones generation (image@snapshot, in the image pool) into the cache
+// pool as a new origin under prefix (OriginPrefixFor), records the generation on
+// it, and answers its name. A clone it may have made is removed if it fails.
+func (c *Client) CreateOrigin(ctx context.Context, prefix, generation string) (string, error) {
+	if !snapshotSpec.MatchString(generation) {
+		return "", fmt.Errorf("ceph: %s is not a generation, written image@snapshot", bounded(generation))
+	}
+
 	if !originPrefixShape.MatchString(prefix) {
 		return "", fmt.Errorf("ceph: %s is not an origin prefix", bounded(prefix))
 	}
@@ -65,83 +75,206 @@ func NewOriginName(prefix string) (string, error) {
 		return "", fmt.Errorf("ceph: draw an origin name: %w", err)
 	}
 
-	return prefix + hex.EncodeToString(suffix), nil
+	name := prefix + hex.EncodeToString(suffix)
+	spec := c.cfg.CachePool + "/" + name
+	src := c.cfg.ImagePool + "/" + generation
+
+	if _, err := c.rbdCmd(ctx, false, "clone", src, spec); err != nil {
+		if isNoSuchFile(err) {
+			return "", fmt.Errorf("%w: %s could not be cloned as client.%s: %w", ErrNoSuchImage, src, c.cfg.User, err)
+		}
+
+		// A CLONE CUT SHORT CAN HAVE BEEN MADE.
+		return "", c.removeNewOrigin(ctx, name, fmt.Errorf("ceph: clone %s to the origin %s as client.%s: %w",
+			src, spec, c.cfg.User, err))
+	}
+
+	if err := c.metaSet(ctx, spec, originGenerationKey, generation); err != nil {
+		return "", c.removeNewOrigin(ctx, name, err)
+	}
+
+	return name, nil
 }
 
-// EnsureOrigin makes the origin clone name of generation (image@snapshot, in the
-// image pool) if the cache pool does not hold it, maps it read-only on this host if
-// this host does not already, and answers the device and the image's size in bytes.
+// removeNewOrigin removes an origin CreateOrigin made, which nothing has mapped,
+// and answers cause with whatever the removal could not do.
+func (c *Client) removeNewOrigin(ctx context.Context, name string, cause error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MapTimeout)
+	defer cancel()
+
+	if err := c.removeClone(cleanupCtx, name); err != nil {
+		return errors.Join(cause, fmt.Errorf("ceph: and the origin %s it may have made could not be removed, so "+
+			"it holds pool space until the node reclaims it: %w", name, err))
+	}
+
+	return cause
+}
+
+// OriginDevice is an origin mapped read-only on this host and proved generation's,
+// held open so the kernel will not unmap it, and its number cannot go to another
+// image, until Close: the caller closes it once a thin volume holds the device.
+type OriginDevice struct {
+	// Path is the device, /dev/rbd<n>.
+	Path string
+	// Size is the origin's size in bytes.
+	Size int64
+	hold io.Closer
+}
+
+// Close lets the device go.
+func (d *OriginDevice) Close() error {
+	if d == nil || d.hold == nil {
+		return nil
+	}
+
+	err := d.hold.Close()
+	d.hold = nil
+
+	return err
+}
+
+// MapOrigin maps an origin CreateOrigin made read-only on this host if this host
+// does not already, proves it generation's, and answers it held open. It never
+// clones: a name is made once.
 //
 // ONE CALLER AT A TIME PER NAME, which the caller provides. Mapping is not
 // idempotent (a second read-only map of an image gives it a second device,
 // measured on Ceph 20.2.0, 2026-11-30), so this reads the kernel's table first and
 // two callers reading it together would each map.
 //
-// THE DEVICE ANSWERED IS PROVED THIS GENERATION'S ORIGIN, by the image's id. The
-// generation is proved of the image the name resolves to (its record, or for a
-// clone a crash left unrecorded, its parent still naming the generation's own
-// snapshot), read between two reads of that image's id, and the device is proved
-// to map that id, read-only and the head, from the kernel's own record of it.
-// A name alone proves neither: a mapped image renamed keeps its old name in the
-// kernel's table and sysfs (measured, Ceph 20.2.0 and kernel 7.0, 2026-11-30), so
-// the name can resolve to another image while the table still names the device.
-//
-// A CLONE THIS CALL MADE IS REMOVED if anything after it fails. One it found is
-// left, for the caller's reclaim (Origins), which knows whether a volume reads it.
-func (c *Client) EnsureOrigin(ctx context.Context, generation, name string) (string, int64, error) {
+// THE DEVICE IS PROVED THIS GENERATION'S ORIGIN BY THE IMAGE'S ID. The name is
+// resolved to an id, its record read, and the name resolved again to the same id;
+// then the device is opened, which keeps the kernel from unmapping it and so its
+// number from going to another image, and only then is the kernel's own record of
+// the device read: that id, read-only, the head, in the cache pool's default
+// namespace. A name alone proves nothing: a mapped image renamed keeps its old name
+// in the kernel's table and sysfs (measured, Ceph 20.2.0 and kernel 7.0,
+// 2026-11-30). A mapping this call made is undone if the proof fails.
+func (c *Client) MapOrigin(ctx context.Context, generation, name string) (*OriginDevice, error) {
 	if !snapshotSpec.MatchString(generation) {
-		return "", 0, fmt.Errorf("ceph: %s is not a generation, written image@snapshot", bounded(generation))
+		return nil, fmt.Errorf("ceph: %s is not a generation, written image@snapshot", bounded(generation))
 	}
 
 	if err := checkOriginName(name); err != nil {
-		return "", 0, err
-	}
-
-	row, mapped, err := c.originRow(ctx, name)
-	if err != nil {
-		return "", 0, err
-	}
-
-	created := false
-	if !mapped {
-		if created, err = c.provideOrigin(ctx, generation, name); err != nil {
-			return "", 0, c.abandonOrigin(ctx, name, created, err)
-		}
+		return nil, err
 	}
 
 	id, size, err := c.provenOrigin(ctx, generation, name)
 	if err != nil {
-		return "", 0, c.abandonOrigin(ctx, name, created, err)
+		return nil, err
 	}
 
-	if mapped {
-		if err := c.checkMapping(row, id); err != nil {
-			return "", 0, err
+	row, mapped, err := c.originRow(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+
+	if !mapped {
+		device, err := c.mapOrigin(ctx, name)
+		if err != nil {
+			return nil, err
 		}
 
-		return row.Device, size, nil
+		if row, mapped, err = c.originRow(ctx, name); err == nil && (!mapped || row.Device != device) {
+			err = fmt.Errorf("ceph: %s mapped the origin %s at %s and the kernel's table does not say so", c.bin,
+				name, bounded(device))
+		}
+
+		if err != nil {
+			return nil, c.undoOriginMap(ctx, name, nil, err)
+		}
+
+		held, err := c.holdOrigin(row, id, size)
+		if err != nil {
+			return nil, c.undoOriginMap(ctx, name, held, err)
+		}
+
+		return held, nil
 	}
 
-	device, err := c.mapOrigin(ctx, name)
+	held, err := c.holdOrigin(row, id, size)
 	if err != nil {
-		return "", 0, c.abandonOrigin(ctx, name, created, err)
+		return nil, errors.Join(err, held.Close())
 	}
 
-	row, mapped, err = c.originRow(ctx, name)
-	switch {
-	case err != nil:
-	case !mapped || row.Device != device:
-		err = fmt.Errorf("ceph: %s mapped the origin %s at %s and the kernel's table does not say so", c.bin, name,
-			bounded(device))
-	default:
-		err = c.checkMapping(row, id)
+	return held, nil
+}
+
+// holdOrigin opens a row's device and then proves, from the kernel's record of it,
+// that it maps image id's head read-only in the cache pool. On a failed proof it
+// answers the hold too, for the caller to close.
+func (c *Client) holdOrigin(row mappedDevice, id string, size int64) (*OriginDevice, error) {
+	if strings.Trim(row.ID, "0123456789") != "" || row.Device != "/dev/rbd"+row.ID {
+		return nil, fmt.Errorf("ceph: the kernel's table maps the origin at %s as device %s, which billet cannot "+
+			"read the record of", bounded(row.Device), bounded(row.ID))
 	}
 
+	open := c.openDevice
+	if open == nil {
+		open = func(path string) (io.Closer, error) { return os.Open(path) }
+	}
+
+	hold, err := open(row.Device)
 	if err != nil {
-		return "", 0, c.abandonOrigin(ctx, name, created, errors.Join(err, c.unmapOrigin(ctx, name)))
+		return nil, fmt.Errorf("ceph: hold the origin's device %s open: %w", row.Device, err)
 	}
 
-	return device, size, nil
+	held := &OriginDevice{Path: row.Device, Size: size, hold: hold}
+
+	root := c.sysfs
+	if root == "" {
+		root = "/sys"
+	}
+
+	device := filepath.Join(root, "bus", "rbd", "devices", row.ID)
+	for _, want := range []struct{ path, value string }{
+		{filepath.Join(device, "image_id"), id},
+		{filepath.Join(device, "pool"), c.cfg.CachePool},
+		{filepath.Join(device, "pool_ns"), ""},
+		{filepath.Join(device, "current_snap"), "-"},
+		{filepath.Join(root, "class", "block", "rbd"+row.ID, "ro"), "1"},
+	} {
+		matches, err := sysfsHolds(want.path, want.value)
+		if err != nil {
+			return held, fmt.Errorf("ceph: read the kernel's record of %s: %w", row.Device, err)
+		}
+
+		if !matches {
+			return held, fmt.Errorf("ceph: the kernel says %s's %s is not %q, so it is not this origin mapped "+
+				"read-only", row.Device, filepath.Base(want.path), want.value)
+		}
+	}
+
+	return held, nil
+}
+
+// sysfsHolds reports whether a kernel attribute reads exactly value and the newline
+// the kernel ends it with. What it reads is compared and goes nowhere else.
+func sysfsHolds(path, value string) (bool, error) {
+	got, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+
+	return bytes.Equal(got, []byte(value+"\n")), nil
+}
+
+// undoOriginMap lets a mapping this call made go, after closing its hold, and
+// answers cause with whatever it could not undo. It runs on a context of its own,
+// because the usual cause is the caller's.
+func (c *Client) undoOriginMap(ctx context.Context, name string, held *OriginDevice, cause error) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MapTimeout)
+	defer cancel()
+
+	if err := held.Close(); err != nil {
+		cause = errors.Join(cause, err)
+	}
+
+	if err := c.unmapOrigin(cleanupCtx, name); err != nil {
+		return errors.Join(cause, fmt.Errorf("ceph: and the mapping this made of %s is still here: %w", name, err))
+	}
+
+	return cause
 }
 
 // ReleaseOrigin unmaps every mapping of an origin on this host and moves it to the
@@ -151,8 +284,7 @@ func (c *Client) EnsureOrigin(ctx context.Context, generation, name string) (str
 // dm-thin holds as an external origin answers EBUSY (measured on kernel 7.0 with
 // Ceph 20.2.0, 2026-11-30), so a release that races a volume fails rather than
 // taking the origin from under a running guest. That holds only if every mapping is
-// asked, so a table that cannot say whose a row is refuses the release rather than
-// moving a mapped origin to the trash.
+// asked, so a table that cannot say whose a row is refuses the release.
 func (c *Client) ReleaseOrigin(ctx context.Context, name string) error {
 	if err := checkOriginName(name); err != nil {
 		return err
@@ -232,19 +364,30 @@ func (c *Client) originRow(ctx context.Context, name string) (mappedDevice, bool
 		devices = append(devices, row.Device+"@"+row.Snap)
 	}
 
-	return mappedDevice{}, false, fmt.Errorf("ceph: origin %s is mapped here as %s; billet maps an origin's head once, and "+
-		"which mapping its volumes read cannot be told", name, strings.Join(devices, ", "))
+	return mappedDevice{}, false, fmt.Errorf("ceph: origin %s is mapped here as %s; billet maps an origin's head "+
+		"once, and which mapping its volumes read cannot be told", name, strings.Join(devices, ", "))
 }
 
-// unmapOrigin unmaps every mapping of the origin this host has, by device.
+// unmapOrigin unmaps every mapping of the origin this host has.
+//
+// BY THE IMAGE, NOT BY THE DEVICE: a number read from the table goes to the next
+// map once its own mapping goes, and an unmap by number would then release another
+// image. `rbd device unmap pool/name` resolves the name against the kernel's own
+// record at the moment it runs, and releases one mapping, so it runs once per row.
 func (c *Client) unmapOrigin(ctx context.Context, name string) error {
 	rows, err := c.originRows(ctx, name)
 	if err != nil {
 		return err
 	}
 
+	spec := c.cfg.CachePool + "/" + name
 	for _, row := range rows {
-		if err := c.unmapDevice(ctx, row.Device, name); err != nil {
+		target := spec
+		if row.Snap != "-" {
+			target = spec + "@" + row.Snap
+		}
+
+		if err := c.unmapDevice(ctx, target, name); err != nil {
 			return err
 		}
 	}
@@ -252,66 +395,16 @@ func (c *Client) unmapOrigin(ctx context.Context, name string) error {
 	return nil
 }
 
-// provideOrigin clones generation as name unless the cache pool already lists it,
-// and reports whether it made it.
-func (c *Client) provideOrigin(ctx context.Context, generation, name string) (bool, error) {
-	spec := c.cfg.CachePool + "/" + name
-
-	exists, err := c.imageExists(ctx, spec)
-	if err != nil || exists {
-		return false, err
-	}
-
-	src := c.cfg.ImagePool + "/" + generation
-	if _, err := c.rbdCmd(ctx, false, "clone", src, spec); err != nil {
-		if isNoSuchFile(err) {
-			return false, fmt.Errorf("%w: %s could not be cloned as client.%s: %w", ErrNoSuchImage, src,
-				c.cfg.User, err)
-		}
-
-		// A CLONE CUT SHORT CAN HAVE BEEN MADE, so the caller removes the name.
-		return true, fmt.Errorf("ceph: clone %s to the origin %s as client.%s: %w", src, spec, c.cfg.User, err)
-	}
-
-	return true, c.metaSet(ctx, spec, originGenerationKey, generation)
-}
-
-// abandonOrigin removes an origin this call made, after whatever this host maps of
-// it, and answers cause with whatever that removal could not do.
-func (c *Client) abandonOrigin(ctx context.Context, name string, created bool, cause error) error {
-	if !created {
-		return cause
-	}
-
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MapTimeout)
-	defer cancel()
-
-	if err := c.ReleaseOrigin(cleanupCtx, name); err != nil {
-		return errors.Join(cause, fmt.Errorf("ceph: and the origin %s this made could not be removed, so it "+
-			"holds pool space until the node reclaims it: %w", name, err))
-	}
-
-	return cause
-}
-
 // originInfo is the part of `rbd info --format json` an origin is judged on.
 type originInfo struct {
-	ID     string       `json:"id"`
-	Size   int64        `json:"size"`
-	Parent *imageParent `json:"parent"`
+	ID   string `json:"id"`
+	Size int64  `json:"size"`
 }
 
-// imageParent is an image's parent as `rbd info` names it.
-type imageParent struct {
-	Pool      string `json:"pool"`
-	Namespace string `json:"pool_namespace"`
-	Image     string `json:"image"`
-	Snapshot  string `json:"snapshot"`
-}
-
-// provenOrigin proves the image name resolves to is generation's origin, and
-// answers its id and size: the generation is read between two reads of the
-// image's id, so an image renamed or replaced meanwhile is refused.
+// provenOrigin proves the image name resolves to records generation, and answers
+// its id and size. The record is read between two reads of the image's id, so an
+// image renamed or replaced meanwhile is refused; an image without a record is
+// refused too, since only CreateOrigin writes one.
 func (c *Client) provenOrigin(ctx context.Context, generation, name string) (string, int64, error) {
 	spec := c.cfg.CachePool + "/" + name
 
@@ -321,28 +414,15 @@ func (c *Client) provenOrigin(ctx context.Context, generation, name string) (str
 	}
 
 	recorded, ok, err := c.metaGet(ctx, spec, originGenerationKey)
-	if err != nil {
-		return "", 0, err
-	}
-
 	switch {
-	case ok && recorded != generation:
+	case err != nil:
+		return "", 0, err
+	case !ok:
+		return "", 0, fmt.Errorf("ceph: origin %s records no generation, so a crash kept CreateOrigin from "+
+			"finishing it and nothing may boot from it", name)
+	case recorded != generation:
 		return "", 0, fmt.Errorf("ceph: origin %s was cloned from %s, not %s", name, bounded(recorded),
 			bounded(generation))
-	case !ok:
-		// A CLONE WHOSE METADATA A CRASH KEPT FROM BEING WRITTEN is adopted only while
-		// its parent still names the generation's own snapshot, which a reap renames.
-		image, snapshot, _ := strings.Cut(generation, "@")
-		parent := before.Parent
-		if parent == nil || parent.Pool != c.cfg.ImagePool || parent.Namespace != "" || parent.Image != image ||
-			parent.Snapshot != snapshot {
-			return "", 0, fmt.Errorf("ceph: origin %s records no generation and its parent is %+v, so it is "+
-				"not proved to be %s", name, parent, bounded(generation))
-		}
-
-		if err := c.metaSet(ctx, spec, originGenerationKey, generation); err != nil {
-			return "", 0, err
-		}
 	}
 
 	after, err := c.originInfo(ctx, spec)
@@ -358,7 +438,7 @@ func (c *Client) provenOrigin(ctx context.Context, generation, name string) (str
 	return before.ID, before.Size, nil
 }
 
-// originInfo reads an origin's id, size and parent.
+// originInfo reads an origin's id and size.
 func (c *Client) originInfo(ctx context.Context, spec string) (originInfo, error) {
 	out, err := c.rbdCmd(ctx, true, "info", spec)
 	if err != nil {
@@ -372,43 +452,6 @@ func (c *Client) originInfo(ctx context.Context, spec string) (originInfo, error
 	}
 
 	return info, nil
-}
-
-// checkMapping proves a row of the kernel's table maps image id's head, read-only,
-// in the cache pool's default namespace, from the kernel's own record of the device.
-func (c *Client) checkMapping(row mappedDevice, id string) error {
-	if strings.Trim(row.ID, "0123456789") != "" || row.Device != "/dev/rbd"+row.ID {
-		return fmt.Errorf("ceph: the kernel's table maps the origin at %s as device %s, which billet cannot "+
-			"read the record of", bounded(row.Device), bounded(row.ID))
-	}
-
-	root := c.sysfs
-	if root == "" {
-		root = "/sys"
-	}
-
-	device := filepath.Join(root, "bus", "rbd", "devices", row.ID)
-	want := map[string]string{
-		filepath.Join(device, "image_id"):                         id,
-		filepath.Join(device, "pool"):                             c.cfg.CachePool,
-		filepath.Join(device, "pool_ns"):                          "",
-		filepath.Join(device, "current_snap"):                     "-",
-		filepath.Join(root, "class", "block", "rbd"+row.ID, "ro"): "1",
-	}
-
-	for path, value := range want {
-		got, err := os.ReadFile(path)
-		if err != nil {
-			return fmt.Errorf("ceph: read the kernel's record of %s: %w", row.Device, err)
-		}
-
-		if strings.TrimSpace(string(got)) != value {
-			return fmt.Errorf("ceph: the kernel says %s's %s is %q, not %q, so it is not this origin mapped "+
-				"read-only", row.Device, filepath.Base(path), bounded(strings.TrimSpace(string(got))), value)
-		}
-	}
-
-	return nil
 }
 
 // mapOrigin maps an origin read-only and answers the device. A map that fails can
@@ -430,15 +473,7 @@ func (c *Client) mapOrigin(ctx context.Context, name string) (string, error) {
 		err = fmt.Errorf("ceph: map the origin %s read-only as client.%s: %w", spec, c.cfg.User, err)
 	}
 
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), MapTimeout)
-	defer cancel()
-
-	if unmapErr := c.unmapOrigin(cleanupCtx, name); unmapErr != nil {
-		return "", errors.Join(err, fmt.Errorf("ceph: and what the map may have left of %s is still "+
-			"mapped here: %w", spec, unmapErr))
-	}
-
-	return "", err
+	return "", c.undoOriginMap(ctx, name, nil, err)
 }
 
 // checkOriginName refuses a name that is not an origin's.
