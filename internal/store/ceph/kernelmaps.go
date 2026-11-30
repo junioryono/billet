@@ -40,7 +40,8 @@ type MappingState string
 // The states. Only MappingUnaccounted is a mapping nothing accounts for; the
 // sweep turns each into MappingUnmapped, MappingHeld or MappingUnknown.
 const (
-	// MappingRootDisk is a guest's root disk, which its jail accounts for.
+	// MappingRootDisk is a guest's root disk, which its jail accounts for, or a
+	// node's origin clone (OriginPrefix), which the thin volumes reading it hold.
 	MappingRootDisk MappingState = "root disk"
 	// MappingGeneration is a read-only map of a generation's snapshot, which a
 	// generation check holds under the host's generation-map lock.

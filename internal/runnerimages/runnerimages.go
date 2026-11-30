@@ -6,8 +6,8 @@
 // is SOURCE: Packer templates whose only builder is `azure-arm`, producing a managed
 // image in the builder's own Azure subscription. Every image release there carries
 // exactly one asset, a ~50KB `internal.<image>.json`; there is no VHD, no qcow2 and
-// no rootfs to download anywhere. Anyone matching that image — Blacksmith included —
-// is rebuilding it, not booting it.
+// no rootfs to download anywhere. Anyone matching that image is rebuilding it, not
+// booting it.
 //
 // What IS published is enough to rebuild: `toolset-<version>.json` declares every
 // apt package, toolcache entry, JDK, NDK and pinned tool version, and eighty plain
