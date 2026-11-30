@@ -697,6 +697,10 @@ func (p *Provider) netFlags(trust provider.TrustClass) ([]string, error) {
 // an earlier Launch does not prove nothing started and retrying blindly is how
 // one job becomes two runners.
 func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, error) {
+	if err := provider.CheckJobOnly("tart", spec); err != nil {
+		return nil, err
+	}
+
 	if err := checkSpec(spec); err != nil {
 		return nil, err
 	}

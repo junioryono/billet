@@ -1,0 +1,593 @@
+package simulated
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+
+	"github.com/junioryono/billet/internal/provider"
+)
+
+// The golden and workspace capabilities, modelled in memory (ADR-017). Nothing
+// runs, so a golden is a record of what its capture would have published, a
+// workspace volume is a map of file names to contents, a generation is a copy of
+// that map, and a view is another. The contract is not weakened for that: every
+// evidence is compared exactly, a generation runs at most once, an absent golden is
+// ErrGoldenAbsent, and everything is scoped by the deployment that owns it.
+
+// goldenRecord is a golden this host holds.
+type goldenRecord struct {
+	owner    string
+	evidence provider.SnapshotEvidence
+	shared   bool
+}
+
+// volumeRecord is a workspace's checkout volume.
+type volumeRecord struct {
+	owner  string
+	files  map[string]string
+	branch string
+}
+
+// generationRecord is a suspension.
+type generationRecord struct {
+	owner    string
+	evidence provider.GenerationEvidence
+	files    map[string]string
+	branch   string
+	ran      bool
+}
+
+func digest(parts ...string) string {
+	h := sha256.New()
+	for _, part := range parts {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+}
+
+// StoreID is this host's golden store: one per host, because a simulated host
+// shares storage with nothing.
+func (p *Provider) StoreID(context.Context) (string, error) {
+	return fmt.Sprintf("simulated:%p", p.host), nil
+}
+
+// Fingerprint is this host's compatibility fingerprint for a guest of image: the
+// same on every simulated host, as two identical machines' would be.
+func (p *Provider) Fingerprint(_ context.Context, image string) (string, error) {
+	if image == "" {
+		return "", errors.New("simulated: a fingerprint is for an image, and none was named")
+	}
+
+	return digest("simulated-host", image), nil
+}
+
+// Capture publishes what a golden build's VMM would have captured, and answers its
+// evidence. Only a golden build of this deployment is captured.
+func (p *Provider) Capture(ctx context.Context, instance, snapshot, scope string) (provider.SnapshotEvidence, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
+	if err := provider.CheckScope(scope); err != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %w", err)
+	}
+
+	builder, ours := provider.LeaseOf(instance)
+	if !ours {
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s names no lease", instance)
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner {
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: there is no microVM %s to capture", instance)
+	}
+
+	if r.workload != provider.WorkloadGoldenBuild {
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: %s was not launched as a golden build", instance)
+	}
+
+	if existing, ok := p.host.goldens[snapshot]; ok {
+		if existing.owner == p.owner && existing.evidence.Builder == builder {
+			return existing.evidence, nil
+		}
+
+		return provider.SnapshotEvidence{}, fmt.Errorf("simulated: snapshot %s is already published", snapshot)
+	}
+
+	ev := provider.SnapshotEvidence{
+		Deployment: p.owner, Builder: builder, Scope: scope,
+		Disk:        "golden-" + builder + "@g1",
+		Fingerprint: digest("simulated-host", r.image),
+		Record:      digest("record", builder, snapshot, scope),
+		State:       digest("state", builder, snapshot),
+		Memory:      digest("memory", builder, snapshot),
+	}
+
+	p.host.goldens[snapshot] = &goldenRecord{owner: p.owner, evidence: ev}
+
+	return ev, nil
+}
+
+// golden reads the golden want names, refusing what is not it.
+func (p *Provider) golden(snapshot string, want provider.SnapshotEvidence) (*goldenRecord, error) {
+	if missing := want.Missing(); missing != "" {
+		return nil, fmt.Errorf("simulated: %w: no %s to check it against", provider.ErrGoldenNotExpected, missing)
+	}
+
+	g, ok := p.host.goldens[snapshot]
+	if !ok || g.owner != p.owner {
+		return nil, fmt.Errorf("simulated: %w: %s", provider.ErrGoldenAbsent, snapshot)
+	}
+
+	if g.evidence != want {
+		return nil, fmt.Errorf("simulated: %w: %s", provider.ErrGoldenNotExpected, snapshot)
+	}
+
+	return g, nil
+}
+
+// ShareGolden marks a golden fetchable by the hosts of its store.
+func (p *Provider) ShareGolden(_ context.Context, snapshot string, want provider.SnapshotEvidence) error {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	g, err := p.golden(snapshot, want)
+	if err != nil {
+		return err
+	}
+
+	g.shared = true
+
+	return nil
+}
+
+// FetchGolden succeeds when this host already holds the golden: one simulated host
+// is its own store.
+func (p *Provider) FetchGolden(_ context.Context, snapshot string, want provider.SnapshotEvidence) error {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	_, err := p.golden(snapshot, want)
+
+	return err
+}
+
+// RemoveGolden removes this host's copy. Running workspaces restored from it keep
+// running, as a real fork keeps its hard link.
+func (p *Provider) RemoveGolden(_ context.Context, snapshot string, want provider.SnapshotEvidence) error {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	g, ok := p.host.goldens[snapshot]
+	if !ok {
+		return nil
+	}
+
+	if g.owner != p.owner || g.evidence != want {
+		return fmt.Errorf("simulated: %w: %s", provider.ErrGoldenNotExpected, snapshot)
+	}
+
+	delete(p.host.goldens, snapshot)
+
+	return nil
+}
+
+// GoldenDisks lists every golden family this host's store holds, with the
+// deployment that owns it.
+func (p *Provider) GoldenDisks(ctx context.Context) ([]provider.GoldenDisk, error) {
+	if err := p.inventoryError(ctx); err != nil {
+		return nil, fmt.Errorf("simulated: list goldens: %w", err)
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	var out []provider.GoldenDisk
+
+	for snapshot, g := range p.host.goldens {
+		out = append(out, provider.GoldenDisk{
+			Builder: g.evidence.Builder, Deployment: g.owner, Snapshot: snapshot,
+			Scope: g.evidence.Scope, Generations: []string{g.evidence.Disk}, Shared: g.shared,
+		})
+	}
+
+	slices.SortFunc(out, func(a, b provider.GoldenDisk) int {
+		switch {
+		case a.Builder < b.Builder:
+			return -1
+		case a.Builder > b.Builder:
+			return 1
+		default:
+			return 0
+		}
+	})
+
+	return out, nil
+}
+
+// ReclaimGolden removes a golden family this deployment owns, refusing one it does
+// not.
+func (p *Provider) ReclaimGolden(_ context.Context, builder string) error {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	for snapshot, g := range p.host.goldens {
+		if g.evidence.Builder != builder {
+			continue
+		}
+
+		if g.owner != p.owner {
+			return fmt.Errorf("simulated: golden family of %s belongs to deployment %s", builder, g.owner)
+		}
+
+		delete(p.host.goldens, snapshot)
+	}
+
+	return nil
+}
+
+// WorkspaceReady is nil unless the harness said otherwise.
+func (p *Provider) WorkspaceReady() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.notReady != nil {
+		return fmt.Errorf("simulated: %w: %w", provider.ErrWorkspaceNotReady, p.notReady)
+	}
+
+	return nil
+}
+
+// FailWorkspaces makes WorkspaceReady answer err until it is called again with nil.
+func (p *Provider) FailWorkspaces(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.notReady = err
+}
+
+// checkWorkspace refuses a spec that is not a workspace's.
+func (p *Provider) checkWorkspace(spec provider.Spec) error {
+	if err := p.WorkspaceReady(); err != nil {
+		return err
+	}
+
+	switch {
+	case spec.Workload != provider.WorkloadWorkspace || spec.Workspace == nil:
+		return fmt.Errorf("simulated: %s is not a workspace's spec", spec.Name)
+	case spec.JITConfig != "" || len(spec.Command) > 0:
+		return fmt.Errorf("simulated: workspace %s carries a runner registration or command", spec.Name)
+	case spec.Workspace.WorkspaceID == "" || spec.Workspace.Volume == "":
+		return fmt.Errorf("simulated: workspace %s names no workspace or volume", spec.Name)
+	}
+
+	if _, ours := provider.LeaseOf(spec.Name); !ours {
+		return fmt.Errorf("simulated: %s names no lease", spec.Name)
+	}
+
+	return p.Accepts(spec.Trust)
+}
+
+// launchUntilStopped records an instance that runs until it is destroyed or
+// suspended. The caller holds nothing.
+func (p *Provider) launchUntilStopped(ctx context.Context, spec provider.Spec, ws, volume string) (*provider.Instance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := p.Accepts(spec.Trust); err != nil {
+		return nil, fmt.Errorf("%w (%s)", err, spec.Name)
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	return p.recordLocked(spec, ws, volume)
+}
+
+func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provider.Instance, error) {
+	if existing, ok := p.host.instances[spec.Name]; ok {
+		// THE SAME LAUNCH ASKED AGAIN is the same instance: the control plane asks
+		// whenever an answer is lost.
+		if existing.owner == p.owner && existing.workload == spec.Workload && existing.workspace == ws {
+			return p.render(existing), nil
+		}
+
+		return nil, fmt.Errorf("simulated: an instance named %s already exists on this host (id %s)",
+			spec.Name, existing.id)
+	}
+
+	p.host.next++
+
+	r := &record{
+		id: "sim-" + strconv.Itoa(p.host.next), name: spec.Name, owner: p.owner, startedAt: p.now(),
+		vcpu: spec.VCPU, memory: spec.Memory, workload: spec.Workload, workspace: ws, volume: volume,
+		image: spec.Image,
+	}
+	p.host.instances[spec.Name] = r
+
+	return p.render(r), nil
+}
+
+// LaunchWorkspace restores a golden into a workspace VMM and attaches its volume,
+// created empty on its first VMM.
+func (p *Provider) LaunchWorkspace(
+	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
+) (*provider.Instance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := p.checkWorkspace(spec); err != nil {
+		return nil, err
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	if _, err := p.golden(snapshot, want); err != nil {
+		return nil, err
+	}
+
+	volume := spec.Workspace.Volume
+	if v, ok := p.host.volumes[volume]; ok && v.owner != p.owner {
+		return nil, fmt.Errorf("simulated: volume %s belongs to another deployment", volume)
+	} else if !ok {
+		p.host.volumes[volume] = &volumeRecord{owner: p.owner, files: map[string]string{}}
+	}
+
+	return p.recordLocked(spec, spec.Workspace.WorkspaceID, volume)
+}
+
+// SuspendWorkspace copies the workspace's volume into a generation, records it,
+// and then stops the VMM. Asked again for a generation it already completed, it
+// answers that generation's evidence.
+func (p *Provider) SuspendWorkspace(
+	ctx context.Context, instance, generation string,
+) (provider.GenerationEvidence, provider.Teardown, error) {
+	if err := ctx.Err(); err != nil {
+		return provider.GenerationEvidence{}, provider.TeardownRequested, err
+	}
+
+	source, ours := provider.LeaseOf(instance)
+	if !ours || generation == "" {
+		return provider.GenerationEvidence{}, provider.TeardownRequested,
+			fmt.Errorf("simulated: a suspend names a lease's instance and a generation")
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	if g, ok := p.host.generations[generation]; ok {
+		if g.owner != p.owner || g.evidence.Source != source {
+			return provider.GenerationEvidence{}, provider.TeardownRequested,
+				fmt.Errorf("simulated: generation %s is another suspend's", generation)
+		}
+
+		if r, running := p.host.instances[instance]; running && r.owner == p.owner {
+			delete(p.host.instances, instance)
+		}
+
+		return g.evidence, provider.TeardownStopped, nil
+	}
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace {
+		return provider.GenerationEvidence{}, provider.TeardownRequested,
+			fmt.Errorf("simulated: there is no workspace VMM %s to suspend", instance)
+	}
+
+	v := p.host.volumes[r.volume]
+
+	ev := provider.GenerationEvidence{
+		Workspace: r.workspace, Generation: generation, Source: source,
+		Fingerprint: digest("simulated-host", r.image), Record: digest("generation-record", generation),
+		State: digest("generation-state", generation), Memory: digest("generation-memory", generation),
+		SystemSnap: "billet-" + source + "@" + generation, VolumeSnap: r.volume + "@" + generation,
+	}
+
+	g := &generationRecord{owner: p.owner, evidence: ev}
+	if v != nil {
+		g.files, g.branch = maps.Clone(v.files), v.branch
+	}
+
+	p.host.generations[generation] = g
+
+	delete(p.host.instances, instance)
+
+	return ev, provider.TeardownStopped, nil
+}
+
+// ResumeWorkspace runs a generation in a new VMM, at most once: a generation a
+// resume already ran is refused, whatever the ledger says.
+func (p *Provider) ResumeWorkspace(
+	ctx context.Context, spec provider.Spec, want provider.GenerationEvidence,
+) (*provider.Instance, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	if err := p.checkWorkspace(spec); err != nil {
+		return nil, err
+	}
+
+	if missing := want.Missing(); missing != "" {
+		return nil, fmt.Errorf("simulated: %w: no %s", provider.ErrGenerationNotExpected, missing)
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	g, ok := p.host.generations[want.Generation]
+	if !ok || g.owner != p.owner || g.evidence != want {
+		return nil, fmt.Errorf("simulated: %w: %s", provider.ErrGenerationNotExpected, want.Generation)
+	}
+
+	if existing, running := p.host.instances[spec.Name]; running && existing.owner == p.owner {
+		return p.render(existing), nil
+	}
+
+	if g.ran {
+		return nil, fmt.Errorf("simulated: generation %s already ran once and never runs again", want.Generation)
+	}
+
+	g.ran = true
+
+	p.host.volumes[spec.Workspace.Volume] = &volumeRecord{owner: p.owner, files: maps.Clone(g.files), branch: g.branch}
+
+	return p.recordLocked(spec, spec.Workspace.WorkspaceID, spec.Workspace.Volume)
+}
+
+// TakeView copies a running workspace's checkout into a view.
+func (p *Provider) TakeView(ctx context.Context, instance, view string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace {
+		return "", fmt.Errorf("simulated: there is no workspace VMM %s to take a view of", instance)
+	}
+
+	snap := r.volume + "@view-" + view
+	if _, ok := p.host.views[snap]; !ok {
+		files := map[string]string{}
+		if v := p.host.volumes[r.volume]; v != nil {
+			files = maps.Clone(v.files)
+		}
+
+		p.host.views[snap] = files
+	}
+
+	return snap, nil
+}
+
+// ReleaseView drops a view.
+func (p *Provider) ReleaseView(_ context.Context, from provider.CheckoutView) error {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	delete(p.host.views, from.Snap)
+
+	return nil
+}
+
+// ForkCheckout copies a view's files into a workspace's volume and puts it on
+// branch.
+func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provider.CheckoutView, branch string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if branch == "" {
+		return errors.New("simulated: a fork names the branch it is left on")
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	files, ok := p.host.views[from.Snap]
+	if !ok {
+		return fmt.Errorf("simulated: there is no view %s to fork from", from.Snap)
+	}
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace {
+		return fmt.Errorf("simulated: there is no workspace VMM %s to fork into", instance)
+	}
+
+	p.host.volumes[r.volume] = &volumeRecord{owner: p.owner, files: maps.Clone(files), branch: branch}
+
+	return nil
+}
+
+// DiscardWorkspace removes a destroyed workspace's volume and generations.
+func (p *Provider) DiscardWorkspace(_ context.Context, _, volume string, generations []string) error {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	if v, ok := p.host.volumes[volume]; ok {
+		if v.owner != p.owner {
+			return fmt.Errorf("simulated: volume %s belongs to another deployment", volume)
+		}
+
+		delete(p.host.volumes, volume)
+	}
+
+	for _, gen := range generations {
+		if g, ok := p.host.generations[gen]; ok && g.owner == p.owner {
+			delete(p.host.generations, gen)
+		}
+	}
+
+	return nil
+}
+
+// WriteVolumeFile writes a file into a workspace's volume, as an agent in it would:
+// the harness's way to put a checkout somewhere a suspend, a resume and a fork
+// must carry.
+func (h *Host) WriteVolumeFile(volume, name, content string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	v, ok := h.volumes[volume]
+	if !ok {
+		return fmt.Errorf("simulated: no volume %s", volume)
+	}
+
+	v.files[name] = content
+
+	return nil
+}
+
+// VolumeFile reads a file of a workspace's volume, and the branch it is on.
+func (h *Host) VolumeFile(volume, name string) (string, string, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	v, ok := h.volumes[volume]
+	if !ok {
+		return "", "", false
+	}
+
+	content, found := v.files[name]
+
+	return content, v.branch, found
+}
+
+// HasVolume reports whether a workspace volume exists on this host.
+func (h *Host) HasVolume(volume string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	_, ok := h.volumes[volume]
+
+	return ok
+}
+
+// The capabilities a workspace node assembles from, asserted where they are
+// declared so a change to either side fails the build here.
+var (
+	_ provider.GoldenCapturer    = (*Provider)(nil)
+	_ provider.GoldenSharer      = (*Provider)(nil)
+	_ provider.GoldenFetcher     = (*Provider)(nil)
+	_ provider.GoldenRemover     = (*Provider)(nil)
+	_ provider.GoldenReclaimer   = (*Provider)(nil)
+	_ provider.HostFingerprinter = (*Provider)(nil)
+	_ provider.GoldenStore       = (*Provider)(nil)
+	_ provider.WorkspaceHost     = (*Provider)(nil)
+)

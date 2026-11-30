@@ -157,7 +157,7 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 			}
 		}
 
-		matching, err := fingerprintMatches(ctx, q, golden)
+		matching, err := goldenFingerprintHosts(ctx, q, golden)
 		if err != nil {
 			return err
 		}
@@ -220,9 +220,9 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 	return ws, compute, nil
 }
 
-// fingerprintMatches is the hosts whose fingerprint for the golden's image, asked
+// goldenFingerprintHosts is the hosts whose fingerprint for the golden's image, asked
 // under their current registration, is the golden's.
-func fingerprintMatches(ctx context.Context, q state.ReadOps, golden workspace.Golden) (map[string]bool, error) {
+func goldenFingerprintHosts(ctx context.Context, q state.ReadOps, golden workspace.Golden) (map[string]bool, error) {
 	rows, err := q.ListNodeFingerprintsFor(ctx, golden.Image)
 	if err != nil {
 		return nil, fmt.Errorf("alloc: read the hosts' fingerprints for %s: %w", golden.Image, err)
@@ -522,7 +522,7 @@ func (a *Allocator) MarkComputeRefused(ctx context.Context, id string, epoch int
 			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseRefused)
 		}
 
-		c.Phase, c.Detail, c.GoneAt = workspace.PhaseRefused, bound(detail), ts(a.now())
+		c.Phase, c.Detail, c.GoneAt = workspace.PhaseRefused, boundDetail(detail), ts(a.now())
 
 		if _, err := setComputeTx(ctx, q, c); err != nil {
 			return err
@@ -874,7 +874,7 @@ func (a *Allocator) AbortSuspend(ctx context.Context, id string, epoch int64, ge
 		if g.State == workspace.GenerationWriting || g.State == workspace.GenerationComplete {
 			if _, err := q.SetWorkspaceGenerationState(ctx, ledgerdb.SetWorkspaceGenerationStateParams{
 				ID: g.ID, FromState: string(g.State), ToState: string(workspace.GenerationInvalid),
-				Detail: bound(detail),
+				Detail: boundDetail(detail),
 			}); err != nil {
 				return fmt.Errorf("alloc: invalidate generation %s: %w", g.ID, err)
 			}
@@ -884,7 +884,7 @@ func (a *Allocator) AbortSuspend(ctx context.Context, id string, epoch int64, ge
 			return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch, To: workspace.StateRunning})
 		}
 
-		reason := "a suspend failed and the original VMM was not proved resumed: " + bound(detail)
+		reason := "a suspend failed and the original VMM was not proved resumed: " + boundDetail(detail)
 
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch,
 			To: workspace.StateNeedsRecovery, Recovery: &reason})
@@ -1488,9 +1488,9 @@ func boolInt(b bool) int64 {
 	return 0
 }
 
-// bound keeps a detail written to the ledger short. Never a guest's words: callers
+// boundDetail keeps a detail written to the ledger short. Never a guest's words: callers
 // pass billet's own.
-func bound(s string) string {
+func boundDetail(s string) string {
 	const limit = 512
 	if len(s) <= limit {
 		return s

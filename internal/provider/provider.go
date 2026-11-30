@@ -222,8 +222,11 @@ type Spec struct {
 	// route somewhere weak by omission rather than by decision.
 	Trust TrustClass
 
-	// Workload is what this spec runs: a job, the zero value, or a golden's build.
+	// Workload is what this spec runs: a job, the zero value, a golden's build, or a
+	// workspace's VMM.
 	Workload Workload
+	// Workspace is what a WorkloadWorkspace spec's VMM runs, and nil for any other.
+	Workspace *WorkspaceSpec
 
 	// JITConfig is the single-use runner registration.
 	//

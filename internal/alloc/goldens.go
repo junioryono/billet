@@ -257,7 +257,7 @@ func (a *Allocator) PublishGolden(ctx context.Context, id string) error {
 // FailGolden records a build that will not publish: one whose capture failed, or
 // whose evidence was refused. Its builder is stopped and released on its own proof.
 func (a *Allocator) FailGolden(ctx context.Context, id string, from workspace.GoldenState, detail string) error {
-	return a.setGolden(ctx, id, from, workspace.GoldenFailed, bound(detail))
+	return a.setGolden(ctx, id, from, workspace.GoldenFailed, boundDetail(detail))
 }
 
 // RetireGolden stops new workspaces from starting from a golden. It removes nothing:
