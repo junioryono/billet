@@ -262,31 +262,3 @@ func samplesText(p alloc.RuntimeEstimate) string {
 		return fmt.Sprintf("%d jobs of its tier", p.Samples)
 	}
 }
-
-// predictionJSON is a job's prediction in `billet jobs show --json`.
-// RuntimeSeconds and ErrorSeconds are null while the job has no runtime.
-type predictionJSON struct {
-	MedianSeconds  float64  `json:"median_seconds"`
-	P90Seconds     float64  `json:"p90_seconds"`
-	Samples        int      `json:"samples"`
-	Level          string   `json:"level"`
-	RuntimeSeconds *float64 `json:"runtime_seconds"`
-	ErrorSeconds   *float64 `json:"error_seconds"`
-}
-
-func predictionJSONOf(rec alloc.JobRecord) *predictionJSON {
-	p := rec.Predicted
-	if p == nil {
-		return nil
-	}
-
-	out := &predictionJSON{MedianSeconds: p.Median.Seconds(), P90Seconds: p.P90.Seconds(),
-		Samples: p.Samples, Level: string(p.Level)}
-
-	if d, ok := rec.Runtime(); ok {
-		runtime, off := d.Seconds(), (d - p.Median).Seconds()
-		out.RuntimeSeconds, out.ErrorSeconds = &runtime, &off
-	}
-
-	return out
-}

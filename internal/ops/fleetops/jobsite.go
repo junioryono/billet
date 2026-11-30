@@ -21,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 // siteJobsLimit is the most jobs one site lists, each with a page of its own.
@@ -720,7 +721,7 @@ func siteEnergy(f *alloc.JobFact) siteCell {
 	}
 
 	d, ran := f.Duration()
-	if est, ok := energyEstimate(f.InstanceType, f.Usage, f.VCPU, d, ran); ok {
+	if est, ok := jobrecord.EnergyEstimate(f.InstanceType, f.Usage, f.VCPU, d, ran); ok {
 		return siteCell{Text: "estimated " + estimateJoules(est.Microjoules), Title: est.Method(),
 			Sort: strconv.FormatInt(est.Microjoules, 10)}
 	}

@@ -799,9 +799,13 @@ linters:
         # of them also advising from it, labelled as the guest's (`billet jobs
         # rightsize`); the ledger and the plane carry the encoded report as opaque
         # bytes and never decode a guest number, so nothing they decide can rest on
-        # one. Tests may
-        # decode it anywhere. Measured at zero violations when it went in, with a
-        # denied import from internal/nodeplane and internal/state shown reported.
+        # one. internal/jobrecord decodes it too, because it builds the one job
+        # record `billet jobs show --json` prints and the control plane's API
+        # serves (ADR-035), and it shows the report labelled as the guest's and
+        # decides nothing from it; its own strict rule below keeps it to reads.
+        # Tests may decode it anywhere. Measured at zero violations when it went
+        # in, with a denied import from internal/nodeplane and internal/state
+        # shown reported.
         guestview:
           list-mode: lax
           files:
@@ -812,9 +816,129 @@ linters:
             - "!${config-path}/internal/node/**"
             - "!${config-path}/internal/ops/guest/**"
             - "!${config-path}/internal/ops/fleetops/**"
+            - "!${config-path}/internal/jobrecord/**"
           deny:
             - pkg: "github.com/junioryono/billet/internal/guestreport$"
               desc: "A guest report is the guest's own unverified view: only the agent, the node and the operator families that render it decode one; the ledger and the plane carry its bytes opaque."
+
+        # ONE JOB'S RECORD IS READ, NEVER WRITTEN. internal/jobrecord builds what
+        # `billet jobs show --json` prints and the control plane's API serves
+        # (ADR-035), from the allocator's reads, so it may name the allocator, the
+        # usage series, the guest's report it shows labelled as the guest's, the
+        # energy model and the one byte formatter, and nothing that could reach
+        # GitHub, a node or the command line.
+        jobrecord:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/jobrecord/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/alloc$
+            - github.com/junioryono/billet/internal/cloudenergy$
+            - github.com/junioryono/billet/internal/guestreport$
+            - github.com/junioryono/billet/internal/humanize$
+            - github.com/junioryono/billet/internal/usage$
+
+        # AND ONLY WHAT SHOWS A JOB READS ONE. jobrecord hands out the guest's
+        # decoded report, so a package that imported it would hold guest numbers
+        # guestview never saw it decode. The command family that prints a job and
+        # the API that serves it are the two that may; the API serialises the
+        # record and decides nothing from it.
+        jobrecordconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/jobrecord/**"
+            - "!${config-path}/internal/ops/fleetops/**"
+            - "!${config-path}/internal/api/**"
+            - "!${config-path}/internal/app/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/jobrecord$"
+              desc: "A job's record carries the guest's decoded report: only the command family that prints a job and the API that serves it read one (ADR-035)."
+
+        # THE EDGE'S WORDS ARE A LEAF (ADR-035, ADR-036). Who a request is for, what
+        # they may see, the secrets a browser holds and the checks on them: the edge,
+        # the API and the assembly all name them, so they import nothing of billet's
+        # and reach no network and no ledger.
+        webauth:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/webauth/**"
+          allow:
+            - $gostd
+
+        # TRUST IN AN ISSUER READS THE ISSUER AND NOTHING ELSE. internal/oidc fetches
+        # an issuer's discovery document and keys and verifies its tokens; what a
+        # verified subject may see is the edge's to decide, so it imports nothing of
+        # billet's, and the JWT library only here.
+        oidc:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/oidc/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sync/singleflight$
+            - github.com/golang-jwt/jwt/v4$
+
+        # THE API READS AND DECIDES NOTHING ELSE. It serves the jobs the allocator
+        # lists and the record jobrecord builds, to whom the request's grant says may
+        # see them; it opens no ledger, reaches no network and writes nothing.
+        api:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/api/*.go"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/alloc$
+            - github.com/junioryono/billet/internal/jobrecord$
+            - github.com/junioryono/billet/internal/webauth$
+
+        # THE EDGE IS HANDED WHAT IT REACHES. It authenticates through the sign-in
+        # App's client and the issuers, keeps sessions through a store the assembly
+        # gives it over the ledger, and mounts the API: those, and nothing that could
+        # schedule, dispatch or open the ledger itself.
+        edge:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/edge/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sync/singleflight$
+            - github.com/junioryono/billet/internal/api$
+            - github.com/junioryono/billet/internal/github$
+            - github.com/junioryono/billet/internal/oidc$
+            - github.com/junioryono/billet/internal/webauth$
+
+        # THE SCHEMA'S GENERATOR IS THE BUILD'S AND THE TESTS'. internal/openapi reads
+        # Go source with go/parser to describe the API, and nothing in the binary may
+        # carry it: only scripts/ and tests name it, or apischema, which wraps it.
+        openapiconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/openapi/**"
+            - "!${config-path}/internal/api/apischema/**"
+            - "!${config-path}/scripts/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/openapi$"
+              desc: "The OpenAPI generator is the build's and the tests' (scripts/openapigen); the binary embeds what it wrote."
+            - pkg: "github.com/junioryono/billet/internal/api/apischema$"
+              desc: "The OpenAPI generator is the build's and the tests' (scripts/openapigen); the binary embeds what it wrote."
+
+        # THE BYTE FORMATTER IS A LEAF. The command line and the job record both
+        # word a size through it: the standard library only.
+        humanize:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/humanize/**"
+          allow:
+            - $gostd
 
         # A WORKSPACE AGENT'S AUTHENTICATION IS WORDS AND A GUEST'S HALF (#513).
         # internal/agentauth is what the server, the provider, the node and the

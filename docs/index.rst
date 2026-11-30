@@ -48,6 +48,7 @@
    operating/status-and-leases
    operating/metrics
    operating/alerts
+   operating/edge
    operating/workspaces
    operating/measurement-validation
    operating/nodes

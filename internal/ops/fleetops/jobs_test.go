@@ -13,6 +13,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/state"
 )
 
@@ -384,34 +385,34 @@ func TestTheKnownAnswerFixturesAreJobsShowsOwn(t *testing.T) {
 	partial.EnergyActiveMicrojoules, partial.EnergyIdleMicrojoules, partial.EnergySource = 0, 0, ""
 
 	// THE LOAD WINDOW the checker asks for with --window: fio's 2 GiB, covered whole.
-	window := &windowJSON{From: "2026-10-09T10:00:30Z", To: "2026-10-09T10:01:31Z", Usage: &windowUsageJSON{
+	window := &jobrecord.WindowJSON{From: "2026-10-09T10:00:30Z", To: "2026-10-09T10:01:31Z", Usage: &jobrecord.WindowUsageJSON{
 		SpanMillis: 61_000, CoveredMillis: 61_000, Complete: true, Samples: 61, CPUMicros: 4_000_000,
 		DiskWriteBytes: 2_150_000_000, NetRxBytes: 10_000, EnergyActiveUJ: 120_000_000, MemoryPeakBytes: 900_000_000,
 	}}
-	window.Inner = &windowSpanJSON{From: "2026-10-09T10:00:30.4Z", To: "2026-10-09T10:01:30.4Z", Usage: windowUsageJSON{
+	window.Inner = &jobrecord.WindowSpanJSON{From: "2026-10-09T10:00:30.4Z", To: "2026-10-09T10:01:30.4Z", Usage: jobrecord.WindowUsageJSON{
 		SpanMillis: 60_000, CoveredMillis: 60_000, Complete: true, Samples: 61, DiskWriteBytes: 2_149_000_000}}
-	window.Outer = &windowSpanJSON{From: "2026-10-09T10:00:29.4Z", To: "2026-10-09T10:01:31.4Z", Usage: windowUsageJSON{
+	window.Outer = &jobrecord.WindowSpanJSON{From: "2026-10-09T10:00:29.4Z", To: "2026-10-09T10:01:31.4Z", Usage: jobrecord.WindowUsageJSON{
 		SpanMillis: 62_000, CoveredMillis: 62_000, Complete: true, Samples: 63, DiskWriteBytes: 2_151_000_000}}
-	window.Gaps = []gapJSON{}
+	window.Gaps = []jobrecord.GapJSON{}
 
 	// AND ONE SHORT BY A GAP, as run 15's idle job's was (#495).
 	gapped := *window
 	gappedUsage := *window.Usage
 	gappedUsage.CoveredMillis, gappedUsage.Complete = 59_002, false
 	gapped.Usage = &gappedUsage
-	gapped.Gaps = []gapJSON{{From: "2026-10-09T10:01:05.293Z", To: "2026-10-09T10:01:07.291Z", Millis: 1998,
+	gapped.Gaps = []jobrecord.GapJSON{{From: "2026-10-09T10:01:05.293Z", To: "2026-10-09T10:01:07.291Z", Millis: 1998,
 		Cause: "failed_read"}}
 
 	type shape struct {
 		usage  *alloc.RecordedUsage
-		window *windowJSON
+		window *jobrecord.WindowJSON
 	}
 	shapes := map[string]shape{"measured": {usage: measured}, "partial": {usage: &partial}, "no-report": {},
 		"measured-window": {usage: measured, window: window}, "gapped-window": {usage: measured, window: &gapped}}
 	for _, name := range slices.Sorted(maps.Keys(shapes)) {
 		var out bytes.Buffer
-		if err := renderJobJSON(&out, record, shapes[name].usage, nil, "the usage report came with no series", nil,
-			jobEgress{}, jobTests{}, shapes[name].window); err != nil {
+		if err := renderJobJSON(&out, record, shapes[name].usage, nil, "the usage report came with no series",
+			jobrecord.Egress{}, shapes[name].window); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		path := filepath.Join(knownAnswerFixtures, name+".json")
