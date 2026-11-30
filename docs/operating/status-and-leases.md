@@ -7,7 +7,7 @@ Every operator command reaches the ledger without taking the exclusive lock the 
 ```text
 admission open
 capacity  2 of 8 vCPU, 8GiB of 32GiB, 1 open leases
-tier      billet-2vcpu
+tier      billet-2vcpu-ubuntu-2404
           discovery 1, pending 0, launching 0, idle 0, running 0, cleanup 0, unknown 0
           reserved floor 0, additional headroom 0
           advertisement last confirmed 1, sent 1, exchange confirmed (observed 2026-09-13T12:00:00.000000000Z)

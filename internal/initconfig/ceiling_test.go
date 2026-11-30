@@ -328,13 +328,13 @@ func TestTheGeneratedCatalogueFitsItsOwnCeiling(t *testing.T) {
 		memory config.ByteSize
 		want   []string
 	}{
-		"memory ceiling":  {10, 19 * config.GiB, []string{"billet-2vcpu", "billet-4vcpu"}},
-		"overlapping cpu": {8, 32 * config.GiB, []string{"billet-2vcpu", "billet-4vcpu", "billet-8vcpu"}},
-		"smaller cpu":     {6, 23 * config.GiB, []string{"billet-2vcpu", "billet-4vcpu"}},
-		"one fits":        {3, 512 * config.GiB, []string{"billet-2vcpu"}},
+		"memory ceiling":  {10, 19 * config.GiB, []string{"billet-2vcpu-ubuntu-2404", "billet-4vcpu-ubuntu-2404"}},
+		"overlapping cpu": {8, 32 * config.GiB, []string{"billet-2vcpu-ubuntu-2404", "billet-4vcpu-ubuntu-2404", "billet-8vcpu-ubuntu-2404"}},
+		"smaller cpu":     {6, 23 * config.GiB, []string{"billet-2vcpu-ubuntu-2404", "billet-4vcpu-ubuntu-2404"}},
+		"one fits":        {3, 512 * config.GiB, []string{"billet-2vcpu-ubuntu-2404"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := tiers(tc.vcpu, tc.memory)
+			got := tiers(tc.vcpu, tc.memory, dockerAMD64)
 			var labels []string
 			for _, tr := range got {
 				labels = append(labels, tr.label)
@@ -343,7 +343,7 @@ func TestTheGeneratedCatalogueFitsItsOwnCeiling(t *testing.T) {
 				}
 			}
 			if strings.Join(labels, ",") != strings.Join(tc.want, ",") {
-				t.Errorf("tiers(%d, %s) = %v, want %v", tc.vcpu, tc.memory, labels, tc.want)
+				t.Errorf("tiers(%d, %s, amd64) = %v, want %v", tc.vcpu, tc.memory, labels, tc.want)
 			}
 		})
 	}
@@ -354,7 +354,7 @@ func TestTheGeneratedCatalogueFitsItsOwnCeiling(t *testing.T) {
 // A config with no tiers loads and then schedules nothing, which is the failure
 // the fallback exists to prevent — and it must itself fit the ceiling.
 func TestATinyHostStillGetsOneServableTier(t *testing.T) {
-	got := tiers(2, 3*config.GiB)
+	got := tiers(2, 3*config.GiB, dockerAMD64)
 
 	if len(got) != 1 {
 		t.Fatalf("a tiny host generated %d tiers, want exactly 1: %v", len(got), got)
@@ -364,3 +364,42 @@ func TestATinyHostStillGetsOneServableTier(t *testing.T) {
 			got[0].vcpu, got[0].memory)
 	}
 }
+
+// A GENERATED LABEL NAMES THE GUEST THE WAY GITHUB'S DO: the size, the release,
+// and -arm only for an arm64 guest, so a job moved onto billet changes its size
+// and vendor and nothing else.
+func TestAGeneratedLabelNamesItsGuestLikeGitHub(t *testing.T) {
+	for goarch, want := range map[string]string{
+		"amd64": "billet-2vcpu-ubuntu-2404",
+		"arm64": "billet-2vcpu-ubuntu-2404-arm",
+	} {
+		got := tiers(2, 8*config.GiB, Params{Provider: config.ProviderDocker, Image: DefaultRunnerImage, GOARCH: goarch})
+		if len(got) != 1 || got[0].label != want {
+			t.Errorf("tiers(2, 8GiB, %s) = %+v, want one tier labelled %s", goarch, got, want)
+		}
+	}
+}
+
+// A CUSTOM IMAGE CLAIMS NO RELEASE: a job picks a label to get one, so an image
+// billet cannot vouch for is `linux`, never a guess at Ubuntu 24.04.
+func TestACustomImageClaimsNoRelease(t *testing.T) {
+	for _, tc := range []struct {
+		provider config.ProviderKind
+		image    string
+		want     string
+	}{
+		{config.ProviderDocker, DefaultRunnerImage, "billet-2vcpu-ubuntu-2404"},
+		{config.ProviderDocker, "registry.example/our-runner:jammy", "billet-2vcpu-linux"},
+		{config.ProviderFirecracker, "ubuntu-2404-x64@verified", "billet-2vcpu-ubuntu-2404"},
+		{config.ProviderFirecracker, "our-guest@verified", "billet-2vcpu-linux"},
+	} {
+		got := tiers(2, 8*config.GiB, Params{Provider: tc.provider, Image: tc.image, GOARCH: "amd64"})
+		if len(got) != 1 || got[0].label != tc.want {
+			t.Errorf("%s image %q: tiers = %+v, want one tier labelled %s", tc.provider, tc.image, got, tc.want)
+		}
+	}
+}
+
+// dockerAMD64 is the generation the catalogue tests measure: the default runner
+// container on an x64 host.
+var dockerAMD64 = Params{Provider: config.ProviderDocker, Image: DefaultRunnerImage, GOARCH: "amd64"}

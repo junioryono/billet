@@ -23,12 +23,12 @@ On a machine with the package installed, `billet local up` does the same as a se
 
 ## Run something
 
-Point a workflow at the tier's label. `billet status` lists them; on a modest machine you will have `billet-2vcpu`.
+Point a workflow at the tier's label. `billet status` lists them. A label names the size, the OS and its release, the way GitHub's own do: on a modest x64 machine you will have `billet-2vcpu-ubuntu-2404`, and on an arm64 one `billet-2vcpu-ubuntu-2404-arm`. Copy yours from `billet status`.
 
 ```yaml
 jobs:
   build:
-    runs-on: billet-2vcpu
+    runs-on: billet-2vcpu-ubuntu-2404
     steps:
       - run: uname -a
 ```

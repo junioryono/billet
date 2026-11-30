@@ -178,6 +178,10 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 	var priceOverrides repeatedString
 	fs.Var(&priceOverrides, "price",
 		"override a shape's fetched price, as type=usd e.g. c7i.xlarge=0.17 (repeatable; ec2)")
+	targetArch := fs.String("arch", "",
+		"x64 or arm64: the architecture of the machine an --emit ansible block with --max-vcpu "+
+			"and --max-memory describes, which names its tiers, their arch and a firecracker "+
+			"image (required there; otherwise this machine's)")
 	maxVCPU := fs.Int("max-vcpu", 0,
 		"the cloud vCPU budget billet may run at once (required for ec2 and codebuild)")
 	maxMemory := fs.String("max-memory", "",
@@ -362,6 +366,34 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("--max-vcpu and --max-memory describe the machine this block is " +
 			"for, so they are given together or not at all; one alone would leave the other " +
 			"measured from whichever machine happens to be running this")
+	}
+
+	// ANOTHER MACHINE'S ARCHITECTURE IS STATED, NOT MEASURED: it names every tier
+	// (`-arm`), their `arch` and a firecracker image, and this machine's would put
+	// a Mac's arm64 on an x64 server. Refused rather than guessed, as its capacity is.
+	//
+	// ONLY WHERE THE GUEST RUNS THE TARGET HOST'S: a docker or firecracker block
+	// for another machine. Anywhere else this machine's is the one that will run
+	// it (and a node registers it), or the guest's comes from EC2 shapes or a
+	// CodeBuild environment, so a stated one would make tiers that place nowhere.
+	describesAnotherHost := emitValue == emitAnsible && declaredCapacity &&
+		(kind == config.ProviderDocker || kind == config.ProviderFirecracker)
+	genGOARCH := hostGOARCH
+	switch {
+	case setFlags["arch"] && !describesAnotherHost:
+		return errors.New("--arch states the architecture of another machine a docker or firecracker " +
+			"--emit ansible block describes with --max-vcpu and --max-memory; anywhere else the " +
+			"architecture is this machine's, or the cloud shapes' and environment's")
+	case setFlags["arch"]:
+		arch := config.Arch(strings.TrimSpace(*targetArch))
+		if !arch.Valid() {
+			return fmt.Errorf("--arch is %q, and the architectures are x64 and arm64", *targetArch)
+		}
+		genGOARCH = map[config.Arch]string{config.ArchX64: "amd64", config.ArchARM64: "arm64"}[arch]
+	case describesAnotherHost && cli.HostOS != "linux":
+		return fmt.Errorf("--max-vcpu and --max-memory describe another machine than this %s one, and "+
+			"its architecture names its tiers and their images: pass --arch x64 or --arch arm64 for it",
+			cli.HostOS)
 	}
 
 	profileValue := initconfig.Profile(*profile)
@@ -578,7 +610,7 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		// falls back to its own view of runtime.GOOS, which is the same answer
 		// in production and a different one in every test that pins a platform.
 		GOOS:   targetOS,
-		GOARCH: hostGOARCH,
+		GOARCH: genGOARCH,
 		Listen: *listen,
 		State:  stateParams(setFlags, *stateBackend, *stateDSNEnv),
 		// WHAT THIS HOST PROVIDES AND BILLET CANNOT DETECT. Every one is
@@ -1003,6 +1035,7 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 					repository:      *repository,
 					provider:        *provider,
 					image:           *image,
+					arch:            strings.TrimSpace(*targetArch),
 					runnerGroup:     *group,
 					workflows:       workflows,
 					listen:          *listen,
@@ -1948,11 +1981,13 @@ func wantsAnsibleEmission(args []string) bool {
 // opposed to the ones that say where the generation goes.
 type generationInputs struct {
 	org, repository, provider, image, runnerGroup, listen string
-	workflows                                             []string
-	region, subnet, maxMemory                             string
-	securityGroups, untrustedGroups                       []string
-	instanceTypes, priceOverrides                         []string
-	maxVCPU                                               int
+	// arch is --arch: the described machine's, which the re-emit must state again.
+	arch                            string
+	workflows                       []string
+	region, subnet, maxMemory       string
+	securityGroups, untrustedGroups []string
+	instanceTypes, priceOverrides   []string
+	maxVCPU                         int
 	// state is where the ledger lives. It is NOT ec2 placement and not a tier
 	// property — it describes the control plane — but it belongs here for the same
 	// reason everything else does: the printed re-emit has to produce the same
@@ -1993,6 +2028,7 @@ func generationFlags(in generationInputs) []string {
 	add("repository", in.repository)
 	add("provider", in.provider)
 	add("image", in.image)
+	add("arch", in.arch)
 	add("runner-group", in.runnerGroup)
 	addEach("workflow", in.workflows)
 	add("listen", in.listen)

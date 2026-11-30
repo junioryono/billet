@@ -1308,7 +1308,7 @@ func TestTheServiceProfileRefusesToWriteAConfigAsRoot(t *testing.T) {
 		_ = capture(t, func() {
 			emitErr = Init(t.Context(), processEnv(), append(
 				emitAnsibleArgs(filepath.Join(t.TempDir(), "billet.yaml")),
-				"--max-vcpu", "8", "--max-memory", "32GiB"))
+				"--max-vcpu", "8", "--max-memory", "32GiB", "--arch", "x64"))
 		})
 	})
 	if emitErr != nil {
