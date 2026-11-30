@@ -141,8 +141,6 @@ Command.cache_authority.default_ref string
 Command.cache_authority.proven bool
 Command.cache_authority.write_own_ref bool
 Command.cache_authority.publish_default bool
-Command.cache_authority.provisional tag omitempty
-Command.cache_authority.provisional bool
 Command.upgrade tag omitempty
 Command.upgrade pointer
 Command.upgrade.version string

@@ -185,7 +185,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 53
+	Version = 54
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -698,6 +698,18 @@ const (
 	// not move: nothing a pairing below this does changes.
 	VersionWorkspaces = 52
 
+	// VersionDockerVerified is the version from which a Docker node reads a tier's
+	// `<name>@verified` as the container its own `billet images pull` made from
+	// billet's published guest image of that name and proved (ADR-037).
+	//
+	// NOTHING NEW ON THE WIRE: the tier's image travels as it always did. CHECKED
+	// WHERE A LAUNCH IS SENT, because an older node hands `<name>@verified` to
+	// `docker run` as a reference, which docker refuses as invalid, so every launch
+	// fails: placement passes over a Docker host below this for a tier naming it
+	// (alloc.DockerVerifiedWireVersion, which a test holds equal), and such a tier is
+	// refused to one at dispatch and again at delivery. MinVersion does not move.
+	VersionDockerVerified = 53
+
 	// VersionCacheRunHint is the version from which a node may name, on its
 	// cache-authority request, the run its job's own Actions token names
 	// (CacheAuthorityRunParam), and the plane may answer a lease not yet bound with
@@ -710,7 +722,7 @@ const (
 	// provisionally only a request that named a run, which a node below this never
 	// sends, so an older node is never given an answer it would keep for writes.
 	// MinVersion does not move.
-	VersionCacheRunHint = 53
+	VersionCacheRunHint = 54
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

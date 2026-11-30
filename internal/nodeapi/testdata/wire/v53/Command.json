@@ -124,8 +124,7 @@
     "default_ref": "Command.cache_authority.default_ref",
     "proven": true,
     "write_own_ref": true,
-    "publish_default": true,
-    "provisional": true
+    "publish_default": true
   },
   "upgrade": {
     "version": "Command.upgrade.version",

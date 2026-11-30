@@ -4,12 +4,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/containerimage"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/unitpath"
 	"github.com/junioryono/billet/internal/wirecert"
@@ -305,5 +307,64 @@ func TestRefreshPathsOfANodeThatBootsNoImage(t *testing.T) {
 	needs := RefreshPaths(processEnv(), &config.Config{}, cfgPath)
 	if len(needs) != 1 || needs[0].Path != cfgPath || needs[0].Access != unitpath.Read {
 		t.Errorf("a host with no node declared %+v", needs)
+	}
+}
+
+// A DOCKER NODE WHOSE TIERS NAME A VERIFIED IMAGE (ADR-037) declares the staging its
+// pull mounts in, the state directory its record is written to and the record's lock,
+// in the order the pull touches them; one whose tiers name only registry images asks
+// for its config alone, since its refresh does nothing.
+func TestRefreshPathsOfADockerNode(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "billet.yaml")
+	stateDir := t.TempDir()
+
+	arch, _ := config.HostArch(runtime.GOARCH)
+	cfg := &config.Config{
+		Node:  &config.NodeConfig{Provider: config.ProviderDocker, StateDir: stateDir},
+		Tiers: []config.Tier{{Label: "t", Provider: config.ProviderDocker, Arch: arch, Image: "ubuntu-2404-x64@verified"}},
+	}
+
+	needs := RefreshPaths(processEnv(), cfg, cfgPath)
+
+	var got []string
+	for _, n := range needs {
+		got = append(got, string(n.Access)+" "+n.Path)
+	}
+
+	want := []string{"read " + cfgPath, "private " + DefaultStagingDir, "write " + stateDir,
+		"lock " + filepath.Join(stateDir, containerimage.LockName)}
+	if !slices.Equal(got, want) {
+		t.Fatalf("a docker node declared %v, want %v", got, want)
+	}
+
+	// TAKEN AND GIVEN BACK: the lock file is the record's lock's own, which only
+	// containerimage.Lock makes, and another can take it afterwards.
+	if release, err := needs[3].Take(t.Context()); err != nil || release != nil {
+		t.Fatalf("taking the record's lock answered a release %v, %v; want it taken and given back", release != nil, err)
+	}
+
+	if _, err := os.Stat(filepath.Join(stateDir, containerimage.LockName)); err != nil {
+		t.Fatalf("the exercise took no lock: %v", err)
+	}
+
+	// HELD BY ANOTHER, the exercise answers that the sandbox let it ask.
+	held, err := containerimage.Lock(t.Context(), stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	release, err := needs[3].Take(t.Context())
+
+	if rerr := held(); rerr != nil {
+		t.Fatal(rerr)
+	}
+
+	if err != nil || release == nil {
+		t.Fatalf("taking a held lock answered %v, %v; want unitpath.NothingHeld", release != nil, err)
+	}
+
+	cfg.Tiers[0].Image = "ghcr.io/actions/actions-runner:latest"
+	if needs := RefreshPaths(processEnv(), cfg, cfgPath); len(needs) != 1 {
+		t.Fatalf("a docker node naming only registry images declared %+v", needs)
 	}
 }

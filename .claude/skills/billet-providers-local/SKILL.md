@@ -21,6 +21,11 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A cancelled command is not a returned one.**
 - **Never quote the guest.**
 
+### Docker: [references/docker.md](references/docker.md)
+
+- **A `<name>@verified` image runs by id, never pulled, and only what the node's own pull proved (ADR-037).**
+- **Nothing billet makes for an image carries `sh.billet.owner`.**
+
 ### Firecracker: [references/firecracker.md](references/firecracker.md)
 
 - **Every guest runs under the jailer**
