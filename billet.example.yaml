@@ -363,7 +363,8 @@ server:
 #
 # This block is the target named `default`. A deployment serving several
 # organizations or repositories declares the rest under `targets:` below, each
-# with its own App, and every tier then names its target.
+# with its own App or, for a further repository of the same account, this
+# block's (`app: default`), and every tier then names its target.
 github:
   org: your-org
   # repository: your-account/your-repo
@@ -383,7 +384,8 @@ github:
   installation_id: 0
   private_key_path: /etc/billet/app-private-key.pem
 
-# Further targets, each an organization or a repository with its own App. One
+# Further targets, each an organization or a repository with its own App, or a
+# further repository served by the App another target holds for its owner. One
 # control plane, one fleet, one node-wire authority and one deployment identity
 # serve all of them; only the credential and the scale sets are per target.
 # Names are label-shaped and `default` is the github block above. Each tier
@@ -420,6 +422,14 @@ github:
 #     # one holding least per unit of weight buys first, so this one and a target
 #     # of weight 1 converge to 2:1. An idle target's weight claims nothing.
 #     weight: 2
+#   # A further repository of the same account, served by `personal`'s App:
+#   # one installation and one key, verified on each repository, and every
+#   # token billet mints for it reaches this repository alone. It writes no
+#   # app_id, installation_id or key of its own. `billet github-app create
+#   # --repository your-account/other --target other` writes it.
+#   - name: other
+#     repository: your-account/your-other-repo
+#     app: personal
 
 # Where `billet local backup` puts a copy that is NOT on the disk it protects.
 #

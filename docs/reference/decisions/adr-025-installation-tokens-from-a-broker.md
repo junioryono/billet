@@ -40,7 +40,7 @@ Against real GitHub on 2026-11-04, with a test organization's App, and a deploym
 
 - It does not rotate an App's key, or manage its keys at all: an operator installs them, under the rules a key file always had.
 - It does not authenticate a deployment beyond the registered key. The registry is the trust decision, and the broker's operator makes it.
-- A deployment's own App key path stays exactly what it was, including the vendored client signing its own JWTs on it.
+- A deployment's own App key path stays what it was for an organization target, including the vendored client signing its own JWTs on it. Since 2026-11-30 a repository target's tokens are billet's own on the key, narrowed to its repository and passed through this decision's placeholder hook ([ADR-011](adr-011-targets-and-repository-scope.md)'s amendment, #978).
 
 ## Alternatives considered
 

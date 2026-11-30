@@ -25,6 +25,16 @@ Back in the terminal, the command confirms the installation with GitHub and says
 
 There is no Contents permission, so billet cannot read your repositories' code. `actions: read` lets it read a run's branch and event, which it needs to decide what a job may publish to a cache; the same permission reaches a run's logs and artifacts, which hold whatever a job printed or uploaded. A repository's App needs `administration` because it is the only permission GitHub offers for registering a repository's runners; billet uses it for that and nothing else.
 
+## A second repository of the same account
+
+A personal account has no runner groups, so each of its repositories is a target of its own, and one App serves them all. Run the same command for the next repository, naming the target it becomes:
+
+```bash
+billet github-app create --repository you/other-repo --target other-repo --config ~/billet.yaml
+```
+
+It creates no second App. It finds the App your config holds for `you`, checks it with GitHub, and, when the new repository is not in that App's installation yet, prints the installation's settings page: under **Repository access**, add the repository and **Save**. The command waits for GitHub to report it, then writes a `targets:` entry naming the App (`app: default`) and nothing else of it, so there is still one key to back up. Each repository keeps its own scale set and its own check that it is private, and every token billet mints for it reaches that repository alone. Give each tier a `target:` once there are two. `--new-app` creates a separate App instead, and `--app NAME` picks one when the config holds several for the account.
+
 ## Where the runners appear
 
 For an organization, billet registers its runners in the organization's **Default** runner group, which GitHub creates with every organization and which excludes public repositories unless an owner changes that. billet checks that setting before every job and refuses the job if public repositories are allowed. For a repository, the runners are the repository's own, and billet checks before every job that the repository is private.

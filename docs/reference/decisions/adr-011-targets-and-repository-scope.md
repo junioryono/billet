@@ -36,11 +36,11 @@ A personal account's App is created at `https://github.com/settings/apps/new`; a
 
 ### Personal accounts are served one repository at a time
 
-There is no `owner/*` expander. It would need `metadata: read` on every repository the account owns and would register runners on repositories nobody asked for. A target names one repository; a second repository is a second target with its own App.
+There is no `owner/*` expander. It would need `metadata: read` on every repository the account owns and would register runners on repositories nobody asked for. A target names one repository; a second repository is a second target, served since 2026-11-30 by the App the first holds (the amendment below).
 
-### The archive, the identity store and the host role carry one key per target
+### The archive, the identity store and the host role carry one key per App
 
-`billet local backup` captures every target's App key under the all-or-none rule (archive schema 3; a schema 2 archive reads as the single target `default`), and restore and recover install each. A store-backed identity keeps the `default` target's key at the parameter it always had and a further target's at `github-app-key-<name>`. The Ansible host role installs each further target's key at `/etc/billet/app-private-key-<name>.pem` under the same owned-versus-foreign rule as the first, from `billet_github_target_key_srcs`.
+`billet local backup` captures every App's key, once, under the all-or-none rule (archive schema 3; a schema 2 archive reads as the single target `default`), and restore and recover install each. A store-backed identity keeps the `default` target's key at the parameter it always had and a further target's at `github-app-key-<name>`. The Ansible host role installs each further target's key at `/etc/billet/app-private-key-<name>.pem` under the same owned-versus-foreign rule as the first, from `billet_github_target_key_srcs`.
 
 ## Measured
 
@@ -65,3 +65,18 @@ Nothing has yet run a job on a repository-scoped tier of a real fleet; that is S
 - **A per-target column on the scale-set record.** Rejected: the GitHub path already identifies the owner, and a name that can be edited in config is the wrong key for a record about a remote object.
 - **Resolving the trusted-runner-group request by group name alone on an old node.** Kept only where it is unambiguous: a one-target plane. Two organizations can each have a group of the same name, so on several targets an untargeted request is refused rather than guessed.
 - **An `owner/*` target for a personal account.** Rejected, above.
+
+## Amendment, 2026-11-30: one App serves several repositories of one account (#978)
+
+The getting-started walk of 2026-11-30 (#966) served a second private repository of a personal account, and doing so meant creating and installing a second App, with a second one-time key to back up. GitHub installs an App on an account once, on whichever of its repositories the installation selects, so one App can serve every repository target of an account.
+
+**A further repository names the App another target holds.** A `targets:` entry writes `app: <target>` and no `app_id`, `client_id`, `installation_id` or `private_key_path`; `GitHubTargets` resolves those from the holder, and `KeyName` keys a store parameter by the holder, so one App is one key everywhere a key is named. The holder and the entry are repositories of one owner, compared without case, and the holder holds its own App: no chains, and the `github` block always holds its own, so the archive's default entry always exists. An organization's App holds the organization's permission set and is never shared with a repository. Every per-target rule stays: each repository is verified on its own (installed, the one installation, the permission set), keeps its own scale set and its own refusal if made public, and a repository the installation does not select is refused.
+
+**Every token billet mints for a repository target reaches that repository alone.** The vendored scale-set client mints for the whole installation, so a key-holding repository target's client is now handed billet's own token source, narrowed with `repositories: [name]`, through the placeholder hook a broker's deployment already used (ADR-025); the policy client's key-built tokens are narrowed the same way. This holds whether or not the App is shared, because an operator may have installed it on more repositories than billet serves. Permissions are not narrowed: a key's token carries what the installation holds, which is what lets a deployment read GitHub's job records with the `actions: read` no tier asked for. The source asks GitHub again, up to four times, after a mint GitHub could not answer, because the vendored client's mint went through retryablehttp and a control plane's startup fails on the first registration it cannot make. An organization target is unchanged.
+
+**What the grant reaches.** `administration: write` reaches exactly the repositories an installation selects, so adding a repository to an App widens it to that repository, which an App of its own would hold there anyway; nothing else gains anything. One installation is one grant, so `billet check` verifies it for the most any target the App serves needs (`app.AppActionsAccessOf`), while each target's own tokens ask only their own. A repository target's scale-set client now signs with `app_id`, so `billet check` no longer qualifies a healthy report by a `client_id` it does not use.
+
+**`github-app create` shares rather than creates.** For a further repository of an owner the config holds exactly one such App for, it creates nothing and spends no key. It proves the App live, reads the repository's installation over the App's own authenticated API, and when the repository is not there, sends the operator to the installation's settings page, because only the installing account can change which repositories an installation selects, then waits for GitHub to report it. `--app NAME` chooses among several, and `--new-app` creates another as before. The archive carries one key per App: a sharing target is not a further target of it, its schema is unchanged, and a restore refuses an archive whose own key for a target the config now serves with another App would have nowhere to go. The host role gives a sharing entry no key fact and refuses a key passed for it.
+
+**Measured:** not yet. `TestLiveOneAppServesTwoRepositories` records what GitHub answers a narrowed token for the repository beside it, an installation read and a mint for a repository the installation does not select, and a mint naming the repository in another case, and serves both repositories through their own scale sets; the fakes hold billet's side.
+

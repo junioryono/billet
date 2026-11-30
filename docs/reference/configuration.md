@@ -71,12 +71,13 @@ A repository target is **untrusted-only**: a repository has no runner groups, so
 
 ## `targets`
 
-Further targets, each an organization or a repository with its own App, served by the same control plane, fleet, CA and identity. `targets` requires the `github` block, which is always the first target and always the one named `default`; a `targets` entry named `default` is refused as a second spelling of it. Two targets may not name one `private_key_path`.
+Further targets, each an organization or a repository, served by the same control plane, fleet, CA and identity. `targets` requires the `github` block, which is always the first target and always the one named `default`; a `targets` entry named `default` is refused as a second spelling of it. Each target holds an App of its own, except a further repository served by the App another repository of the same owner holds (`app`, below). Two targets may not name one `private_key_path`: every App's key is named once, by the target that holds it.
 
 | Key | Required | Meaning |
 |---|---|---|
 | `name` | yes | the target's name, in the tier-label grammar, unique; what `tiers[].target`, `github-app create --target`, the archive and the host role refer to it by |
 | `org` or `repository`, `app_id`, `client_id`, `installation_id`, `private_key_path`, `max_vcpu`, `max_memory`, `weight` | as for `github` | the target and its credential; with a file-backed identity every target needs its own `private_key_path`, with a store-backed one none may set it |
+| `app` | no | the name of another target whose App serves this one: the `github` block or a `targets` entry holding an App of its own, for a repository of the same owner (compared without case), with this entry a repository too. The entry then writes no `app_id`, `client_id`, `installation_id` or `private_key_path`, which are that target's; it is one installation with one key, verified on each repository it serves, and every token billet mints for this target reaches this repository alone. `github-app create` writes it (below). An organization target, and the `github` block, always hold their own App |
 
 The target's GitHub path (`owner` or `owner/name`) is its identity on the wire and in the ledger; the name is a label for the operator.
 
