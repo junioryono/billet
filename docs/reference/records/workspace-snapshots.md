@@ -87,6 +87,9 @@ The spread between runs follows the node's production load and the cluster's, no
 | The other fork's namespace to the first fork's veth address, port 8080 | failed |
 | A peer namespace routed to the workspace range through the host, to the same address | failed, and the host's forward rule counted it |
 | The host's own process to the same address | failed, and the host's output rule counted it |
+| The fork's DHCP renewal (`networkctl renew`, every few seconds) | answered by the namespace: 25 s after restore its address, the golden's, had 3599 s left and the namespace's reply rule had counted; with the responder disabled it had 3574 s left and nothing was counted |
+| The fork's egress, its list `example.com` | `https://example.com/` answered 200 through the workspace's resolver and the bridge's dnsmasq; `https://1.1.1.1/` was refused (`000`), where the golden on the bridge had reached it (301) |
+| Restore to running across runs | 0.76 to 2.24 s per fork, with the node's load and the cluster's; the relay's first answer 14 to 18 ms |
 | After both were destroyed | no workspace veth, no namespace, no workspace table, no clone, snapshot or egress element left on the node |
 
 **On a real kernel, with the guest a stand-in** (the shared test host: Ubuntu 24.04, kernel 7.0.0-1014-aws, iproute2 6.1.0, in a network namespace thrown away for it): `TestRealWorkspaceNetworks`. The provider's own path made two workspaces' networks:
@@ -110,7 +113,11 @@ Breaking the host's forward refusal once (a rule that matches nothing) failed th
 - **`net.Resolver` dials from goroutines of its own.** On threads in whatever namespace they are in, it reached the test's upstream from the host directly and admitted nothing. Anything that must run in a namespace makes its socket on the thread that entered it; `workspacenet`'s dial and DHCP socket do.
 - **sysfs shows the devices of the namespace that mounted it.** A test under `unshare -n` alone reads the outer host's `/sys/class/net`, so it remounts sysfs (`unshare -nm`).
 
+- **A fork's resolver cache is its golden's.** The guest's `systemd-resolved` resumes with what the golden looked up, and an address answered from that cache never passes the workspace's resolver, so the list never admits it and a connection to a listed name is refused until the cache entry expires (dnsmasq caps answers at 300 s). The real-fork test flushes the cache before each lookup. A golden for workspaces is to flush it at its restore barrier; that belongs to the golden build (#518).
+- **A renewal's reply is an established connection's.** The namespace's counted DHCP rule saw nothing until it came before the rule accepting established traffic.
+
 **Not measured here:**
-- a guest's own DHCP client renewing against the namespace (its lease's first renewal is half an hour away);
-- a real fork's egress, which needs a command run in the guest;
+- a lease left to run out entirely (an hour) without the responder;
 - the guard's caps on what guests send off the host, which do not yet cover a workspace's veth.
+
+**Under the node unit's sandbox:** the stand-in test ran inside a transient unit with the node unit's hardening (`ProtectSystem=strict`, `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`, `RestrictSUIDSGID`, `LockPersonality`, `SystemCallArchitectures=native`), with `/run/netns` writable only for its own stand-in namespaces, which billet's path never names.
