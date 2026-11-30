@@ -136,7 +136,7 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 
 		d.log.Warn("the root pool's status cannot be read; stopping the guests it already marked", "error", err)
 
-		return lost, nil
+		return durableMarks(reg, lost)
 	}
 
 	if status.OutOfSpace || status.ReadOnly || status.Failed {
@@ -152,7 +152,22 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 		}
 	}
 
-	return markedVolumes(reg), nil
+	return durableMarks(reg, markedVolumes(reg))
+}
+
+// durableMarks answers marks once the registry's directory is flushed: marks a crash
+// left between the registry's rename and that flush are obligations a power loss
+// could otherwise take.
+func durableMarks(reg *thinpool.Registry, lost []string) ([]string, error) {
+	if len(lost) == 0 {
+		return nil, nil
+	}
+
+	if err := reg.Sync(); err != nil {
+		return nil, err
+	}
+
+	return lost, nil
 }
 
 // markedVolumes is the volumes the registry marks as having lost writes, by name.
