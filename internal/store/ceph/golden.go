@@ -2,6 +2,8 @@ package ceph
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,9 +102,10 @@ func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release 
 	// removals take seconds, and one stuck past generationLockWait is not waited out.
 	lockCtx, cancelLock := context.WithTimeout(ctx, generationLockWait)
 	lock, err := c.takeGoldenLock(lockCtx, c.generationLock(), generationLockStaleAfter, generationLockRetry,
-		generationLockRetry)
+		generationLockRetry, c.announceWaiting)
 
 	cancelLock()
+	c.withdrawWaiting(ctx)
 
 	if err != nil {
 		return "", err
@@ -647,8 +650,9 @@ func (c *Client) goldenChildren(ctx context.Context, disk string) ([]string, err
 		Image string `json:"image"`
 	}
 
+	// NOTHING PRINTED IS NO CLONES; json null is no answer, never "none".
 	if len(trimSpace(out)) > 0 {
-		if err := json.Unmarshal(out, &children); err != nil {
+		if err := json.Unmarshal(out, &children); err != nil || children == nil {
 			return nil, fmt.Errorf("ceph: %s did not answer with a json list of the clones of %s", c.bin, disk)
 		}
 	}
@@ -1132,6 +1136,104 @@ const (
 	generationLockRetry = 250 * time.Millisecond
 	generationLockYield = time.Second
 )
+
+// generationWaitKey is the generation lock image's metadata key a publication writes a
+// fresh token to before every attempt at the lock, and removes once it holds it or has
+// given up: a reap defers to it between generations (deferToPublications), so a
+// capture waiting with its guest paused is handed the lock rather than left to win a
+// race against the reap's next attempt.
+const generationWaitKey = "billet.waiting"
+
+// generationWaitObservation is how long a reap watches the waiting token for a change:
+// longer than a publication's attempt and its retry, so one still waiting has written
+// a new token by then.
+const generationWaitObservation = 5 * time.Second
+
+// announceWaiting writes a fresh token to generationWaitKey: a publication still
+// wants the generation lock. Best effort: a token that is not written only leaves the
+// reap free to take its turn.
+func (c *Client) announceWaiting(ctx context.Context) {
+	var nonce [8]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return
+	}
+
+	//nolint:errcheck // best effort, as the doc says
+	_, _ = c.rbdCmd(ctx, false, "image-meta", "set", c.generationLock(), generationWaitKey,
+		hex.EncodeToString(nonce[:]))
+}
+
+// withdrawWaiting removes the waiting token, on a context of its own. Best effort: one
+// left behind stops changing, and the reap clears it after one observation.
+func (c *Client) withdrawWaiting(ctx context.Context) {
+	removeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
+	defer cancel()
+
+	//nolint:errcheck // best effort, as the doc says
+	_, _ = c.rbdCmd(removeCtx, false, "image-meta", "remove", c.generationLock(), generationWaitKey)
+}
+
+// deferToPublications waits while a publication keeps renewing its waiting token, at
+// most generationLockWait, and clears a token that stopped changing: one a publication
+// that died or gave up left. Tokens are compared, never times, so no two nodes' clocks
+// are. A token that cannot be read is an error, and the reap goes no further.
+func (c *Client) deferToPublications(ctx context.Context) error {
+	waited := time.Duration(0)
+
+	last, waiting, err := c.waitingToken(ctx)
+
+	for err == nil && waiting && waited < generationLockWait {
+		if err := c.observeWaiting(ctx); err != nil {
+			return err
+		}
+
+		waited += generationWaitObservation
+
+		var token string
+
+		token, waiting, err = c.waitingToken(ctx)
+		if err == nil && waiting && token == last {
+			c.withdrawWaiting(ctx)
+
+			return nil
+		}
+
+		last = token
+	}
+
+	return err
+}
+
+// waitingToken reads generationWaitKey, answering whether one is there.
+func (c *Client) waitingToken(ctx context.Context) (string, bool, error) {
+	out, err := c.rbdCmd(ctx, false, "image-meta", "get", c.generationLock(), generationWaitKey)
+
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(out)), true, nil
+	case isNoSuchFile(err):
+		return "", false, nil
+	default:
+		return "", false, fmt.Errorf("ceph: tell whether a publication waits for the generation lock: %w", err)
+	}
+}
+
+// observeWaiting waits generationWaitObservation, or until ctx ends; a test replaces it.
+func (c *Client) observeWaiting(ctx context.Context) error {
+	if c.waitObserve != nil {
+		return c.waitObserve(ctx)
+	}
+
+	wait := time.NewTimer(generationWaitObservation)
+	defer wait.Stop()
+
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("ceph: reap: %w", ctx.Err())
+	case <-wait.C:
+		return nil
+	}
+}
 
 // GoldenSourceLive answers nil only when the builder's root disk name is still a
 // clone of a live generation: what PublishRoot proves again under the generation

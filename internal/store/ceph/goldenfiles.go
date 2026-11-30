@@ -167,7 +167,7 @@ const shareLockStaleAfter = 2*(ShareTimeout+PurgeTimeout) + 10*time.Minute
 // own rules (takeLock, shareLockStaleAfter and the heartbeat).
 func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 	return c.takeGoldenLock(ctx, c.cfg.CachePool+"/"+goldenShareLockName, shareLockStaleAfter, shareLockRetry,
-		shareLockRetryMax)
+		shareLockRetryMax, nil)
 }
 
 // releaseGoldenLock lets lock go, trying undoAttempts times on a context of its own
@@ -185,10 +185,17 @@ func (c *Client) releaseGoldenLock(ctx context.Context, lock *PublishLock) error
 // takeGoldenLock takes the advisory lock on image, a pool/name spec, waiting for a
 // holder until ctx ends and breaking one silent past staleAfter (takeLock); it asks
 // again after retry, doubling to retryMax.
+//
+// beforeAttempt, when given, runs before every attempt.
 func (c *Client) takeGoldenLock(
 	ctx context.Context, image string, staleAfter, retry, retryMax time.Duration,
+	beforeAttempt func(context.Context),
 ) (*PublishLock, error) {
 	for {
+		if beforeAttempt != nil {
+			beforeAttempt(ctx)
+		}
+
 		cookie, err := publishCookie(c.now())
 		if err != nil {
 			return nil, err

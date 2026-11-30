@@ -731,3 +731,65 @@ func TestANullListingIsNoAnswer(t *testing.T) {
 		t.Errorf("Images of null = %v, want an error", images)
 	}
 }
+
+// A REAP DEFERS TO A PUBLICATION STILL WAITING FOR THE GENERATION LOCK, while its
+// token keeps changing, and clears one that stopped changing: the capture whose guest
+// is paused is handed the lock rather than left to race the reap for it.
+func TestAReapDefersToAPublicationStillWaiting(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+
+	for name, tc := range map[string]struct {
+		tokens       []string
+		observations int
+		cleared      bool
+	}{
+		"no publication waits":           {tokens: []string{""}, observations: 0},
+		"one waits, then takes the lock": {tokens: []string{"a", "b", ""}, observations: 2},
+		"a token left behind":            {tokens: []string{"a", "a"}, observations: 1, cleared: true},
+	} {
+		f := &importFake{snapshots: []string{gen.Name}, waiting: tc.tokens}
+		c := importClient(t, f)
+
+		observations := 0
+		c.waitObserve = func(context.Context) error {
+			if f.otherLocks["billet-images/"+GenerationLockName] != "" {
+				t.Errorf("%s: the reap watched the token holding the generation lock", name)
+			}
+
+			observations++
+
+			return nil
+		}
+
+		removed, err := c.Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+		if err != nil || len(removed) != 1 {
+			t.Fatalf("%s: reap = %v, %v, want the generation removed after deferring", name, removed, err)
+		}
+
+		if observations != tc.observations {
+			t.Errorf("%s: the reap watched the token %d times, want %d", name, observations, tc.observations)
+		}
+
+		if cleared := f.ranWith("image-meta", "remove", "billet-images/"+GenerationLockName, "billet.waiting"); cleared != tc.cleared {
+			t.Errorf("%s: the reap cleared the token: %t, want %t", name, cleared, tc.cleared)
+		}
+	}
+}
+
+// A NULL LIST OF A GENERATION'S CLONES IS NO ANSWER: the reap refuses rather than
+// remove what a golden may read.
+func TestANullListOfClonesRefusesTheReap(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{gen.Name}, childrenFor: func(string) string { return "null" }}
+
+	if removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0}); err == nil ||
+		len(removed) != 0 {
+		t.Fatalf("reap whose clones list was null = %v, %v, want it refused", removed, err)
+	}
+
+	if f.ranWith("snap", "rm") || f.ranWith("image-meta", "remove", "ubuntu-2404-x64", KernelKey) {
+		t.Error("a reap whose clones list was null removed the generation or its metadata")
+	}
+}

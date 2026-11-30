@@ -437,8 +437,13 @@ func (c *Client) generationGone(ctx context.Context, image, generation string) (
 // generation's removal at most, never a whole reap's. The metadata goes after the
 // lock: once the snapshot is gone, no publication proves it live.
 func (c *Client) removeUnlessGolden(ctx context.Context, image, generation string) (removed bool, err error) { //nolint:nonamedreturns // the deferred release reports through the return value
+	// A PUBLICATION WAITING FOR THE LOCK GOES FIRST, its guest paused.
+	if err := c.deferToPublications(ctx); err != nil {
+		return false, err
+	}
+
 	lock, err := c.takeGoldenLock(ctx, c.generationLock(), generationLockStaleAfter, generationLockRetry,
-		generationLockRetry)
+		generationLockRetry, nil)
 	if err != nil {
 		return false, err
 	}

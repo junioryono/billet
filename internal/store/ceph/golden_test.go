@@ -66,7 +66,8 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 	var labels [][]string
 
 	for i, call := range f.calls {
-		if words := dropFlags(call); len(words) >= 2 && words[0] == "image-meta" && words[1] == "set" {
+		if words := dropFlags(call); len(words) >= 3 && words[0] == "image-meta" && words[1] == "set" &&
+			!strings.HasSuffix(words[2], "/"+GenerationLockName) {
 			if i < rename {
 				t.Errorf("a label was written before the rename: %v", call)
 			}
@@ -91,7 +92,8 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 	for _, call := range f.calls {
 		if sub := subcommandOf(call); !slices.Contains(call, "list") && !slices.Contains(call, "get") &&
 			sub != "ls" && sub != "info" && sub != "lock" && sub != "create" && !slices.Contains(call, "ls") &&
-			!slices.Contains(call, "remove") && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
+			!slices.Contains(call, "remove") && !slices.Contains(call, "billet-images/"+GenerationLockName) &&
+			!strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
 			t.Errorf("%v may blocklist the kernel client that maps the clone", call)
 		}
 	}
@@ -767,6 +769,23 @@ func TestAClonOfAReapedGenerationIsNotPublished(t *testing.T) {
 
 	if locked := live.calls[lock]; !slices.Contains(locked, "billet-images/"+GenerationLockName) {
 		t.Errorf("PublishRoot locked %v, want the image pool's generation lock", locked)
+	}
+
+	// IT SAYS IT WAITS BEFORE IT ASKS, AND STOPS SAYING SO ONCE IT HOLDS THE LOCK.
+	announce, withdraw := -1, -1
+	for i, call := range live.calls {
+		if slices.Contains(call, "billet.waiting") && slices.Contains(call, "set") && announce < 0 {
+			announce = i
+		}
+
+		if slices.Contains(call, "billet.waiting") && slices.Contains(call, "remove") {
+			withdraw = i
+		}
+	}
+
+	if announce < 0 || announce > lock || withdraw < lock || withdraw > rename {
+		t.Errorf("PublishRoot ran %v, want its waiting token set before the lock and removed once it holds it",
+			live.calls)
 	}
 }
 

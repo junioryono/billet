@@ -27,8 +27,10 @@ type importFake struct {
 	childrenFor func(spec string) string
 	// poolImages is what the image pool's listing answers, as json; none when empty.
 	poolImages string
-	// failOtherLockLs fails every listing of a lock other than the publish lock's.
+	// failOtherLockLs fails every listing of a lock other than the publish lock's, and
+	// waiting answers each read of a publication's waiting token in turn, "" for none.
 	failOtherLockLs bool
+	waiting         []string
 	otherLocks      map[string]string
 
 	// deadlines is parallel to calls: deadlines[i] is the bound the context of
@@ -264,6 +266,20 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 
 		if slices.Contains(args, "list") {
 			return []byte(f.metadata), nil
+		}
+		if slices.Contains(args, "get") && args[len(args)-1] == "billet.waiting" {
+			if len(f.waiting) == 0 || f.waiting[0] == "" {
+				if len(f.waiting) > 0 {
+					f.waiting = f.waiting[1:]
+				}
+
+				return nil, errors.New("rbd: failed to get metadata billet.waiting of image : (2) No such file or directory")
+			}
+
+			token := f.waiting[0]
+			f.waiting = f.waiting[1:]
+
+			return []byte(token + "\n"), nil
 		}
 		if slices.Contains(args, "get") && strings.Contains(args[len(args)-1], GuestContractKey+".") {
 			if f.contract == "" {

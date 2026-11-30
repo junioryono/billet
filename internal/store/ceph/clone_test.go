@@ -56,6 +56,14 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// code. Found by that test.
 	sub := subcommandOf(args)
 
+	// THE GENERATION LOCK'S OWN METADATA (a publication's waiting token) IS ITS OWN VERB,
+	// so a test failing the label writes does not fail it, nor count it a label.
+	if sub == "image-meta" && slices.ContainsFunc(args, func(a string) bool {
+		return strings.HasSuffix(a, "/"+GenerationLockName)
+	}) {
+		sub = "lock-meta"
+	}
+
 	// A READ OF ONE KEY IS ITS OWN VERB here, so a test failing the label writes
 	// (failOn "image-meta") does not fail the read of a name's retirement before them.
 	if sub == "image-meta" && slices.Contains(args, "get") {
