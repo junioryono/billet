@@ -83,7 +83,17 @@ func nodeRun(t *testing.T, file *ast.File) *ast.FuncDecl {
 	t.Helper()
 
 	for _, d := range file.Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "Run" && fd.Recv != nil {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok || fd.Name.Name != "Run" || fd.Recv == nil || len(fd.Recv.List) != 1 {
+			continue
+		}
+
+		recv := fd.Recv.List[0].Type
+		if star, ok := recv.(*ast.StarExpr); ok {
+			recv = star.X
+		}
+
+		if name, ok := recv.(*ast.Ident); ok && name.Name == "Node" {
 			return fd
 		}
 	}
