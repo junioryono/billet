@@ -579,8 +579,10 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		// in production and a different one in every test that pins a platform.
 		GOOS:   targetOS,
 		GOARCH: hostGOARCH,
-		Listen: *listen,
-		State:  stateParams(setFlags, *stateBackend, *stateDSNEnv),
+		// A HOST DESCRIBED BY ITS NUMBERS, for an inventory, is another machine.
+		ArchUnknown: emitValue == emitAnsible && declaredCapacity,
+		Listen:      *listen,
+		State:       stateParams(setFlags, *stateBackend, *stateDSNEnv),
 		// WHAT THIS HOST PROVIDES AND BILLET CANNOT DETECT. Every one is
 		// optional; omitting all of them generates exactly what billet generated
 		// before they existed. Generate refuses them on any backend but

@@ -100,11 +100,22 @@ func MergeJoin(cp []byte, p JoinProposal, registered []ContributingNode) (JoinMe
 	// one: config requires `arch` on every tier or none, and a file written
 	// before init named it would otherwise refuse every join. Its tiers place on
 	// any architecture, as they always did.
-	if len(before.Tiers) > 0 && !slices.ContainsFunc(before.Tiers, func(t config.Tier) bool { return t.Arch != "" }) {
-		for _, t := range p.Tiers {
-			if t != nil && t.Kind == yaml.MappingNode {
-				deleteKey(t, "arch")
-			}
+	//
+	// AND THE OTHER WAY, ONLY WHERE THE ARCHITECTURE IS PROVED: a node written
+	// before init named it, joining a control plane whose tiers do, has its tart
+	// tiers named arm64, which every guest on Apple silicon is. Any other tier
+	// without one is left for the load below to refuse, saying why.
+	archNamed := slices.ContainsFunc(before.Tiers, func(t config.Tier) bool { return t.Arch != "" })
+	for _, t := range p.Tiers {
+		if t == nil || t.Kind != yaml.MappingNode {
+			continue
+		}
+
+		switch {
+		case len(before.Tiers) > 0 && !archNamed:
+			deleteKey(t, "arch")
+		case archNamed && scalarValue(t, "arch") == "" && scalarValue(t, "provider") == string(config.ProviderTart):
+			setScalar(t, "arch", string(config.ArchARM64))
 		}
 	}
 
