@@ -746,7 +746,10 @@ func TestAReapDefersToAPublicationStillWaiting(t *testing.T) {
 	}{
 		"no publication waits":           {tokens: []string{""}, observations: 0},
 		"one waits, then takes the lock": {tokens: []string{"a", "b", ""}, observations: 2},
-		"a token left behind":            {tokens: []string{"a", "a"}, observations: 1, cleared: true},
+		"a token left behind":            {tokens: repeated("a", staleReads+1), observations: staleReads, cleared: true},
+		// A PUBLICATION INSIDE ONE LONG ATTEMPT writes nothing for a while, then again.
+		"one silent through a long attempt": {tokens: append(append([]string{"a"}, repeated("a", staleReads-1)...),
+			"b", ""), observations: staleReads + 1},
 	} {
 		f := &importFake{snapshots: []string{gen.Name}, waiting: tc.tokens}
 		c := importClient(t, f)
@@ -792,4 +795,17 @@ func TestANullListOfClonesRefusesTheReap(t *testing.T) {
 	if f.ranWith("snap", "rm") || f.ranWith("image-meta", "remove", "ubuntu-2404-x64", KernelKey) {
 		t.Error("a reap whose clones list was null removed the generation or its metadata")
 	}
+}
+
+// staleReads is how many unchanged reads of a waiting token clear it.
+var staleReads = int(waitingTokenStaleAfter / generationWaitObservation)
+
+// repeated is n copies of s.
+func repeated(s string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = s
+	}
+
+	return out
 }

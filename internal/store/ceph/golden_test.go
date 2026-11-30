@@ -817,3 +817,41 @@ func TestAFailedReleaseAfterAPublicationIsNoFailure(t *testing.T) {
 		t.Error("a release that failed once was not tried again, and the generation lock is still held")
 	}
 }
+
+// A RETRIED RELEASE THAT FINDS ITS COOKIE GONE WAS RELEASED, its first attempt's
+// removal committed and only the answer lost; only a first attempt finding it gone
+// says the lock was broken.
+func TestARetriedReleaseThatFindsItsCookieGoneWasReleased(t *testing.T) {
+	t.Parallel()
+
+	f := newCloneFake()
+	c := cloneClient(t, f, noUndoBackoff)
+
+	lock, err := c.takeGoldenLock(t.Context(), c.generationLock(), generationLockStaleAfter, generationLockRetry,
+		generationLockRetry, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE FIRST ATTEMPT'S REMOVAL LANDS, ITS ANSWER LOST.
+	f.lockRmCommitsThenFails = true
+
+	if err := c.releaseGoldenLock(t.Context(), lock); err != nil {
+		t.Errorf("a release whose first removal landed and lost its answer = %v, want released", err)
+	}
+
+	broken := newCloneFake()
+	bc := cloneClient(t, broken, noUndoBackoff)
+
+	stolen, err := bc.takeGoldenLock(t.Context(), bc.generationLock(), generationLockStaleAfter, generationLockRetry,
+		generationLockRetry, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	broken.lockCookie = "someone-else"
+
+	if err := bc.releaseGoldenLock(t.Context(), stolen); !errors.Is(err, errLockNotHeld) {
+		t.Errorf("a release whose lock was broken from under it = %v, want it said", err)
+	}
+}

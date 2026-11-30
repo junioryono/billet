@@ -173,13 +173,36 @@ func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 // releaseGoldenLock lets lock go, trying undoAttempts times on a context of its own
 // before it gives the cookie up: one left behind holds every waiter until the stale
 // bound, and for the generation lock a capture's guest waits paused through it.
+//
+// A RETRY THAT FINDS ITS COOKIE GONE WAS RELEASED: an earlier attempt's `lock rm` was
+// committed and only its answer lost. Only a first attempt that finds it gone means
+// the lock was broken from under its holder.
 func (c *Client) releaseGoldenLock(ctx context.Context, lock *PublishLock) error {
-	return c.undo(ctx, func(ctx context.Context) error {
-		releaseCtx, cancel := context.WithTimeout(ctx, c.wait)
-		defer cancel()
+	ctx = context.WithoutCancel(ctx)
 
-		return lock.Release(releaseCtx)
-	})
+	var err error
+
+	for attempt := range undoAttempts {
+		if attempt > 0 {
+			c.undoPause(ctx, c.undoBackoff<<(attempt-1))
+		}
+
+		releaseCtx, cancel := context.WithTimeout(ctx, c.wait)
+		err = lock.Release(releaseCtx)
+
+		cancel()
+
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, errLockNotHeld) && attempt == 0:
+			return err
+		case errors.Is(err, errLockNotHeld):
+			return nil
+		}
+	}
+
+	return fmt.Errorf("after %d attempts: %w", undoAttempts, err)
 }
 
 // takeGoldenLock takes the advisory lock on image, a pool/name spec, waiting for a

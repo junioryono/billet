@@ -66,6 +66,9 @@ func lockCookieTimestamp(cookie string) (string, bool) {
 
 var errLockContended = errors.New("ceph: advisory lock is contended")
 
+// errLockNotHeld is a release that found its cookie no longer holding the lock.
+var errLockNotHeld = errors.New("the lock is no longer held by this cookie")
+
 // lockContendedError identifies safe exclusion separately from Ceph failures.
 type lockContendedError struct {
 	message string
@@ -699,6 +702,6 @@ func (l *PublishLock) Release(ctx context.Context) error {
 	// is still writing, which is the exact corruption this whole mechanism exists
 	// to prevent. Reported rather than silently accepted, because it means this
 	// publisher was running for longer than anybody believed.
-	return fmt.Errorf("ceph: %s is no longer held as %s; it was broken as stale and retaken "+
-		"while this publish was still running", l.image, l.cookie)
+	return fmt.Errorf("ceph: %w: %s is no longer held as %s; it was broken as stale and retaken "+
+		"while this publish was still running", errLockNotHeld, l.image, l.cookie)
 }

@@ -1144,10 +1144,14 @@ const (
 // race against the reap's next attempt.
 const generationWaitKey = "billet.waiting"
 
-// generationWaitObservation is how long a reap watches the waiting token for a change:
-// longer than a publication's attempt and its retry, so one still waiting has written
-// a new token by then.
-const generationWaitObservation = 5 * time.Second
+// generationWaitObservation is how long a reap watches the waiting token between two
+// reads, and waitingTokenStaleAfter how long it must stay unchanged before the reap
+// clears it: past HeartbeatObservation, since a publication inside one attempt at a
+// lock whose holder died writes no token for that long.
+const (
+	generationWaitObservation = 5 * time.Second
+	waitingTokenStaleAfter    = HeartbeatObservation + 2*generationWaitObservation
+)
 
 // announceWaiting writes a fresh token to generationWaitKey: a publication still
 // wants the generation lock. Best effort: a token that is not written only leaves the
@@ -1174,11 +1178,11 @@ func (c *Client) withdrawWaiting(ctx context.Context) {
 }
 
 // deferToPublications waits while a publication keeps renewing its waiting token, at
-// most generationLockWait, and clears a token that stopped changing: one a publication
-// that died or gave up left. Tokens are compared, never times, so no two nodes' clocks
+// most generationLockWait, and clears a token unchanged for waitingTokenStaleAfter:
+// one a publication that died or gave up left. Tokens are compared, never times, so no two nodes' clocks
 // are. A token that cannot be read is an error, and the reap goes no further.
 func (c *Client) deferToPublications(ctx context.Context) error {
-	waited := time.Duration(0)
+	waited, unchanged := time.Duration(0), time.Duration(0)
 
 	last, waiting, err := c.waitingToken(ctx)
 
@@ -1192,13 +1196,22 @@ func (c *Client) deferToPublications(ctx context.Context) error {
 		var token string
 
 		token, waiting, err = c.waitingToken(ctx)
-		if err == nil && waiting && token == last {
+		if err != nil || !waiting {
+			break
+		}
+
+		if token != last {
+			last, unchanged = token, 0
+
+			continue
+		}
+
+		unchanged += generationWaitObservation
+		if unchanged >= waitingTokenStaleAfter {
 			c.withdrawWaiting(ctx)
 
 			return nil
 		}
-
-		last = token
 	}
 
 	return err

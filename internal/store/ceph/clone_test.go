@@ -42,6 +42,8 @@ type cloneFake struct {
 	lockCookie     string
 	lockLsFails    bool
 	lockLsFailures int
+	// lockRmCommitsThenFails makes the next `lock rm` take effect and answer an error.
+	lockRmCommitsThenFails bool
 }
 
 func newCloneFake() *cloneFake {
@@ -157,7 +159,17 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 
 			return fmt.Appendf(nil, `[{"id":%q,"locker":"client.1"}]`, f.lockCookie), nil
 		default:
+			if !slices.Contains(args, f.lockCookie) {
+				return nil, nil
+			}
+
 			f.lockCookie = ""
+
+			if f.lockRmCommitsThenFails {
+				f.lockRmCommitsThenFails = false
+
+				return nil, errors.New("rbd did not answer: context deadline exceeded")
+			}
 
 			return nil, nil
 		}
