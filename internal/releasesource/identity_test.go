@@ -3,6 +3,8 @@ package releasesource
 import (
 	"regexp"
 	"testing"
+
+	"github.com/junioryono/billet/internal/imagesource"
 )
 
 // THE POLICY MUST NAME THE IDENTITY THE RELEASE WORKFLOW ACTUALLY SIGNS WITH.
@@ -65,6 +67,43 @@ func TestTheSigningIdentityAcceptsWhatTheReleaseWorkflowSignsWith(t *testing.T) 
 	} {
 		if identity.MatchString(san) {
 			t.Errorf("the policy accepts %q, which nothing billet publishes is signed with", san)
+		}
+	}
+}
+
+// THE SECOND HOME SIGNS THE SAME WAY, FROM ITS OWN REPOSITORY (#963). After the
+// transfer the release workflow's certificate names imagesource.NextRepo in its
+// SAN and its source repository, so the policy carries that pair, under the same
+// refs and refusals as the first home.
+func TestTheReleasePolicyAcceptsTheNextHomesReleaseWorkflow(t *testing.T) {
+	t.Parallel()
+
+	policy, err := PolicyForRelease(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.Also) != 1 ||
+		policy.Also[0].SourceRepositoryURI != "https://github.com/"+imagesource.NextRepo {
+		t.Fatalf("release policy does not pair the second home with its repository: %+v", policy)
+	}
+
+	next := regexp.MustCompile(policy.Also[0].Identity)
+	for _, san := range []string{
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/heads/main",
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/tags/v0.52.0",
+	} {
+		if !next.MatchString(san) {
+			t.Errorf("the second home's identity refuses %q", san)
+		}
+	}
+	for _, san := range []string{
+		"https://github.com/billet-dev/billet/.github/workflows/release.yml@refs/pull/12/head",
+		"https://github.com/billet-dev/billet/.github/workflows/ci.yml@refs/heads/main",
+		"https://github.com/billet-dev/billet-evil/.github/workflows/release.yml@refs/heads/main",
+		"https://github.com/junioryono/billet/.github/workflows/release.yml@refs/heads/main",
+	} {
+		if next.MatchString(san) {
+			t.Errorf("the second home's identity accepts %q", san)
 		}
 	}
 }

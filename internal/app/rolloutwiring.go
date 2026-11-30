@@ -134,13 +134,19 @@ func ReleasePolicyFor(cfg *config.Config, skipVerify bool) (releasesource.Policy
 		return policy, err
 	}
 
-	if cfg.Release.SigningIdentity != "" {
-		if cfg.Release.SigningIdentity != policy.Identity ||
-			cfg.Release.SigningIssuer != policy.Issuer {
-			policy.SourceRepositoryURI = ""
-		}
-		policy.Identity = cfg.Release.SigningIdentity
-		policy.Issuer = cfg.Release.SigningIssuer
+	// A signer of the deployment's own replaces billet's whole: neither billet's
+	// repository nor billet's second home vouches for a mirror. Naming either of
+	// billet's own identities keeps billet's policy.
+	identity := cfg.Release.SigningIdentity
+	billets := cfg.Release.SigningIssuer == policy.Issuer &&
+		(identity == releasesource.DefaultSigningIdentity ||
+			identity == releasesource.NextSigningIdentity)
+	if identity != "" && !billets {
+		return releasesource.Policy{
+			Required: true,
+			Identity: identity,
+			Issuer:   cfg.Release.SigningIssuer,
+		}, nil
 	}
 
 	return policy, nil
