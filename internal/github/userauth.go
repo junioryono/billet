@@ -191,13 +191,21 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 		return UserToken{}, fmt.Errorf("%w: the token answer broke off", errNoAnswer)
 	case len(body) > maxPolicyResponse:
 		return UserToken{}, fmt.Errorf("%w: the token answer exceeds %d bytes", errNoAnswer, maxPolicyResponse)
+	}
+
+	// GITHUB REFUSES A TOKEN REQUEST TWO WAYS, measured 2026-11-29 (the sign-in
+	// record): a code exchanged with the wrong PKCE verifier answers 400 with
+	// {"error":"invalid_grant"}, and a spent refresh token answers 200 with
+	// {"error":"bad_refresh_token"}. Either is a refusal; any other status, or a
+	// 400 without an error word, is could-not-tell.
+	var a tokenAnswer
+	decodeErr := json.Unmarshal(body, &a)
+	switch {
+	case resp.StatusCode == http.StatusBadRequest && decodeErr == nil && a.Error != "":
 	case resp.StatusCode != http.StatusOK:
 		// NOT GITHUB'S BODY, which can echo what was sent: the status alone.
 		return UserToken{}, fmt.Errorf("github: the token request answered %d", resp.StatusCode)
-	}
-
-	var a tokenAnswer
-	if err := json.Unmarshal(body, &a); err != nil {
+	case decodeErr != nil:
 		return UserToken{}, fmt.Errorf("%w: the token answer is not JSON", errNoAnswer)
 	}
 

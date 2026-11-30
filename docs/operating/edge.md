@@ -19,7 +19,7 @@ A person sees the jobs of the repositories the deployment serves that they may s
 
 ## Setting it up
 
-1. **Create the sign-in GitHub App** on the organisation (or, for a repository target, the account) the deployment serves: no permissions beyond metadata, no webhook, user authorisation on, the callback URL `https://<your edge>/auth/github/callback`, and "Expire user authorization tokens" left on. Generate a client secret, and install the App on every repository the deployment serves (all repositories, for an organisation target). It is a separate App from the runner App on purpose: it never touches a runner, and the runner App never gains a person.
+1. **Create the sign-in GitHub App** on the organisation (or, for a repository target, the account) the deployment serves, under Settings, Developer settings, GitHub Apps: the callback URL `https://<your edge>/auth/github/callback`, "Expire user authorization tokens" left on, the webhook turned off, and under Repository permissions **Metadata: Read-only** and nothing else. Choose Metadata yourself: an App with no permission at all installs with no repositories, and nobody can sign in through it. Install it on all repositories (for a repository target, on that one repository). GitHub says a private key must be generated first; it need not be, and a sign-in App never needs one. Generate a client secret under the App's Credentials, where it is shown once. It is a separate App from the runner App on purpose: it never touches a runner, and the runner App never gains a person.
 2. **Put the client secret in a file only the service account can read** (`install -m 0600 -o billet /dev/stdin /etc/billet/signin-client-secret`), or in an environment variable of the service's.
 3. **Give the edge a certificate** if it will listen off this host, or bind it to loopback behind a proxy that terminates TLS. The service runs with no capabilities, so use a port above 1023.
 4. **Add the block** to `billet.yaml` and restart the control plane:
@@ -61,7 +61,7 @@ A bearer token must be signed by the issuer (RS256, ES256 or EdDSA), name `audie
 
 ## Sessions and revoking them
 
-A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from the first request after the next recheck, so within that interval, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again; GitHub is expected to approve an App the person already authorised without asking, which is not yet measured ([the sign-in record](../reference/records/sign-in.md)).
+A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from the first request after the next recheck, so within that interval, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again; GitHub approves an App the person already authorised without asking, and asks again only if they revoked it ([the sign-in record](../reference/records/sign-in.md)).
 
 ```console
 $ billet sessions list

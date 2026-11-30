@@ -1,6 +1,6 @@
 # ADR-035: Signing in with a sign-in GitHub App, sessions as hashes, and trust in a configured issuer
 
-Proposed, 2026-11-29. Issue #969. The GitHub behaviour it rests on is written to GitHub's documentation and is still to be measured: [the sign-in record](../records/sign-in.md) is where each fact is pinned, with its date, before this is accepted.
+Proposed, 2026-11-29. Issue #969. The GitHub behaviour it rests on was measured on 2026-11-29 for a member of the served organisation ([the sign-in record](../records/sign-in.md)); what GitHub answers a person outside it is still to be measured, and this stays proposed until it is.
 
 ## Context
 
@@ -10,7 +10,7 @@ A person must sign in to a control plane before the app (#519), the API ([ADR-03
 
 ### Which registration signs a person in
 
-**A sign-in GitHub App of the deployment's own, with user authorisation only.** It has a client id and a client secret, asks for no permission beyond the metadata every App has, holds no private key, and is installed on every owner or repository the deployment serves. A person signs in through it with the authorization code flow and PKCE, and the control plane asks GitHub, with the person's own user token, which repositories they may see through its installations (`GET /user/installations`, then each installation's repositories): GitHub's intersection of what the App is installed on and what the person has access to.
+**A sign-in GitHub App of the deployment's own, with user authorisation only.** It has a client id and a client secret, asks for Metadata read-only and nothing else, holds no private key, and is installed on all of every owner's repositories the deployment serves, or on the one repository it serves. Metadata must be chosen explicitly: an App with no permission at all installs with no repositories and offers no choice of them, so a person would see nothing through it (measured 2026-11-29). GitHub's settings page says a key must be generated before installing; it need not be, and a sign-in App never generates one. A person signs in through it with the authorization code flow and PKCE, and the control plane asks GitHub, with the person's own user token, which repositories they may see through its installations (`GET /user/installations`, then each installation's repositories): GitHub's intersection of what the App is installed on and what the person has access to.
 
 **Not the runner App.** A deployment has one runner App per target, so a person would consent once per target; the runner App's client secret is discarded at creation (`App.Forget`); ADR-017 already refused to widen the runner App for workspaces; and on a deployment whose installation tokens come from a broker (ADR-025) the runner App's credentials are the broker's, while the sign-in App needs none of them.
 
@@ -24,7 +24,7 @@ A person must sign in to a control plane before the app (#519), the API ([ADR-03
 
 **What the browser holds, and what the ledger keeps.** A session is a 256-bit random token in a `__Host-` cookie, `HttpOnly`, `Secure` on an https origin and `SameSite=Lax`; its CSRF token is a second, in the one cookie the app's script may read. The ledger keeps the SHA-256 of each, a separate random id an operator lists and revokes by, who the session is for and when it expires (migration 86), so a copy of the ledger signs nobody in. The sign-in's state, PKCE verifier and nonce travel in a short-lived cookie this process sealed, so nothing is written before consent, and a callback this process did not begin is refused before anything is asked of GitHub.
 
-**No person's GitHub credential at rest.** The person's user token, and its refresh token, are held only in the controller's memory, keyed by session. A refreshed token is kept the moment GitHub issues it, since a refresh token is good for one refresh. After a restart or a takeover the session's row still stands but this process holds no token for it, so the person is asked to sign in again; GitHub re-approves an App the person already authorised, which is to be measured. Sessions surviving a restart would need the token at rest, encrypted under a key the standby can read, and that is not worth its key lifecycle yet.
+**No person's GitHub credential at rest.** The person's user token, and its refresh token, are held only in the controller's memory, keyed by session. A refreshed token is kept the moment GitHub issues it, since a refresh token is good for one refresh. After a restart or a takeover the session's row still stands but this process holds no token for it, so the person is asked to sign in again; GitHub re-approves an App the person already authorised without a prompt (measured 2026-11-29), and asks again only after the person revoked it. Sessions surviving a restart would need the token at rest, encrypted under a key the standby can read, and that is not worth its key lifecycle yet.
 
 **What a person may see is read again.** Once a grant is older than `authorization_recheck` (default 5 minutes) the next request reads it again from GitHub, with concurrent requests of one session sharing one read. A narrower answer narrows the grant and ends every request and stream the wider one authorised. GitHub refusing the person's token, or the person now seeing nothing served, ends the session. A read GitHub does not answer refuses that request and keeps the session, since could-not-tell says nothing of the person, and the next requests for 30 seconds are refused the same way without asking again.
 
@@ -36,12 +36,14 @@ A person must sign in to a control plane before the app (#519), the API ([ADR-03
 
 **Verification.** The issuer's discovery document is read over https and must name the issuer exactly; its keys are read through it, kept for an hour so a key the issuer removed stops being trusted, read again for an unknown key at most once a minute, and not asked for again for 30 seconds after a read failed. Each key is read once, by its exact member names: one that does not parse (no kty, an EC or OKP key with no curve, a member its type reads that is not a string, a member written twice in any case, or material of a kind this package verifies with that is not well formed) is could-not-tell for a token naming it, and for a token naming no key, and is read again on the same schedule as a key the issuer does not publish; one whose name cannot be read leaves the whole set unread. Two keys published under one kid are could-not-tell for a token naming it too, whichever comes first. A key not for signing, or of a type or curve this package does not use, is simply not one, judged before anything else of it, a member written twice included. A panic reading the issuer is could-not-tell and is backed off from like any failed read. A token is accepted only signed by RS256, ES256 or EdDSA with a key of the matching kind, with its issuer exactly the configured one, its audience (the configured audience for a bearer token, the client for an ID token, with `azp` when it names a party), its expiry and not-before within a minute's leeway, a subject, and the required claim. A token naming an issuer that is not configured is refused before anything is asked of anyone. An issuer that could not be asked refuses the request as could-not-tell. A browser session through an issuer ends no later than its ID token.
 
-## Measure before accepting
+## Measured, and still to measure
 
-Each is a probe against GitHub with the sign-in App and two accounts, one a member of the test organisation and one not, recorded in [the sign-in record](../records/sign-in.md) with its date:
+[The sign-in record](../records/sign-in.md) holds each answer with its date. Measured on 2026-11-29, for a member of the test organisation:
 
-- what `GET /user/installations` and `GET /user/installations/{id}/repositories` answer a member, a non-member and an outside collaborator, for a private and a public repository, with an App that holds only metadata;
-- whether the authorize endpoint enforces `code_challenge` (an exchange with the wrong verifier fails);
-- a user token's `expires_in`, whether a refresh token is issued and rotated, and what a spent refresh token answers;
-- whether a second authorisation after consent returns without a prompt;
-- what a revoked user token answers each read (401, or something else).
+- the repositories GitHub lists through the installation are all the organisation's, private and public, with a `total_count` that agrees; a sign-in App with only metadata cannot read a membership (403), so the installation's repositories are the scope, as decided above;
+- the authorize endpoint enforces `code_challenge`: an exchange with the wrong verifier is a 400 naming `invalid_grant`, which billet reads as a refusal, not as could-not-tell;
+- a user token lasts 8 hours and its refresh token about 181 days; a refresh rotates both and revokes the access token it replaces, and a spent refresh token is a 200 naming `bad_refresh_token`;
+- a second authorisation after consent returns without a prompt;
+- a revoked user token is 401 on every read.
+
+Still to measure, with an account outside the organisation: what `GET /user/installations` and its repositories answer a non-member and an outside collaborator on one repository.

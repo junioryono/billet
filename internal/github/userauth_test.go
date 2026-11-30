@@ -23,9 +23,11 @@ type signInGitHub struct {
 	// claimTotal, when set, is the total GitHub states in place of repos.
 	claimTotal int
 	tokenBody  string
-	userStatus int
-	asked      atomic.Int64
-	gotForm    url.Values
+	// tokenStatus, when set, is the token answer's status in place of 200.
+	tokenStatus int
+	userStatus  int
+	asked       atomic.Int64
+	gotForm     url.Values
 }
 
 func newSignInGitHub(t *testing.T) *signInGitHub {
@@ -39,6 +41,9 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 		g.asked.Add(1)
 		_ = r.ParseForm()
 		g.gotForm = r.PostForm
+		if g.tokenStatus != 0 {
+			w.WriteHeader(g.tokenStatus)
+		}
 		_, _ = w.Write([]byte(g.tokenBody))
 	})
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
@@ -131,17 +136,25 @@ func TestAnExchangeAnswersThePersonsTokens(t *testing.T) {
 func TestAnExchangeTellsARefusalFromSilence(t *testing.T) {
 	t.Parallel()
 
+	// THE ANSWERS GITHUB GAVE, measured 2026-11-29 (the sign-in record): a wrong
+	// PKCE verifier is a 400 naming invalid_grant, a spent refresh token a 200
+	// naming bad_refresh_token.
 	for name, tc := range map[string]struct {
+		status  int
 		body    string
 		refused bool
 	}{
-		"a spent code": {`{"error":"bad_verification_code","error_description":"ghu_secret_echo"}`, true},
-		"not json":     {`<html>`, false},
-		"no token":     {`{"token_type":"bearer"}`, false},
-		"another type": {`{"access_token":"x","token_type":"mac"}`, false},
+		"a spent code": {0, `{"error":"bad_verification_code","error_description":"ghu_secret_echo"}`, true},
+		"a wrong verifier": {http.StatusBadRequest,
+			`{"error":"invalid_grant","error_description":"ghu_secret_echo"}`, true},
+		"a 400 naming nothing": {http.StatusBadRequest, `{"message":"ghu_secret_echo"}`, false},
+		"a 502":                {http.StatusBadGateway, `{"error":"ghu_secret_echo"}`, false},
+		"not json":             {0, `<html>`, false},
+		"no token":             {0, `{"token_type":"bearer"}`, false},
+		"another type":         {0, `{"access_token":"x","token_type":"mac"}`, false},
 	} {
 		g := newSignInGitHub(t)
-		g.tokenBody = tc.body
+		g.tokenStatus, g.tokenBody = tc.status, tc.body
 		_, err := g.auth().Exchange(t.Context(), "c", "r", "v", time.Now())
 		if err == nil || errors.Is(err, ErrSignInRefused) != tc.refused || strings.Contains(err.Error(), "ghu_secret_echo") {
 			t.Errorf("%s: %v; refused %v", name, err, tc.refused)
@@ -200,6 +213,19 @@ func TestATokenGitHubRefusesMeansSignInAgain(t *testing.T) {
 	if u, err := newSignInGitHub(t).auth().User(t.Context(), UserToken{Access: "ghu_person"}); err != nil ||
 		u.Login != "octocat" || u.ID != 1001 {
 		t.Errorf("User = %+v, %v", u, err)
+	}
+}
+
+// A SPENT REFRESH TOKEN IS SIGN-IN-AGAIN, as GitHub answered one on 2026-11-29:
+// a 200 naming bad_refresh_token.
+func TestASpentRefreshTokenMeansSignInAgain(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.tokenBody = `{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}`
+	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x", Refresh: "ghr_spent"}, time.Now()); !errors.Is(err,
+		ErrSignInAgain) {
+		t.Errorf("a spent refresh token: %v; want sign-in-again", err)
 	}
 }
 
