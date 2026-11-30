@@ -172,14 +172,14 @@ nodes:
     macos_vm_limit: 2               # Apple's default; raising it is a statement about your licence
 
 tiers:
-  - label: billet-macos-6vcpu
+  - label: billet-6vcpu-macos-26
     provider: tart
     guest_os: macos
     node: mac-mini-1                # a macOS tier pins its host
     vcpu: 6
     memory: 24GiB                   # never below 4GiB; the hypervisor refuses
     image: ghcr.io/cirruslabs/macos-tahoe-xcode:latest
-  - label: billet-linux-arm64-4vcpu
+  - label: billet-4vcpu-linux-arm
     provider: tart
     guest_os: linux
     node: mac-mini-1

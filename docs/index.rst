@@ -103,7 +103,7 @@ Then, in a workflow:
 
    jobs:
      build:
-       runs-on: billet-2vcpu
+       runs-on: billet-2vcpu-ubuntu-2404
 
 Where to start
 --------------

@@ -342,6 +342,18 @@ func tartNoRoomForLinux(vcpu int, memory config.ByteSize) error {
 		vcpu, memory)
 }
 
+// tartMacOSLabel names a generated macOS tier the way GitHub names its runners:
+// the size, then `macos`, then the release where init knows it, which is only for
+// the default image (billet-4vcpu-macos-26). An image the operator chose may be
+// any release, so its label claims none.
+func tartMacOSLabel(vcpu int, image string) string {
+	if image == DefaultTartMacOSImage {
+		return fmt.Sprintf("billet-%dvcpu-macos-26", vcpu)
+	}
+
+	return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
+}
+
 // tartMacOSTier keeps the generator's preferred Xcode shape when it fits alone.
 //
 // ONE DEFAULT SHAPE IS A GENERATOR CHOICE, not a partition of the host's slots.
@@ -349,7 +361,7 @@ func tartNoRoomForLinux(vcpu int, memory config.ByteSize) error {
 func tartMacOSTier(p Params, vcpuBudget int, memoryBudget config.ByteSize) (tartTier, error) {
 	build := func(vcpu int, memory config.ByteSize) tartTier {
 		return tartTier{
-			tier:  tier{label: fmt.Sprintf("billet-macos-%dvcpu", vcpu), vcpu: vcpu, memory: memory},
+			tier:  tier{label: tartMacOSLabel(vcpu, p.Tart.MacOSImage), vcpu: vcpu, memory: memory},
 			guest: config.GuestMacOS,
 			image: p.Tart.MacOSImage,
 			node:  p.Tart.NodeName,
@@ -402,7 +414,7 @@ func tartLinuxTiers(p Params, vcpuBudget int, memoryBudget config.ByteSize) []ta
 	build := func(vcpu int, memory config.ByteSize) tartTier {
 		return tartTier{
 			tier: tier{
-				label:  fmt.Sprintf("billet-linux-arm64-%dvcpu", vcpu),
+				label:  fmt.Sprintf("billet-%dvcpu-linux-arm", vcpu),
 				vcpu:   vcpu,
 				memory: memory,
 			},

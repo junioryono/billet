@@ -23,12 +23,12 @@ On a machine with the package installed, `billet local up` does the same as a se
 
 ## Run something
 
-Point a workflow at the tier's label. `billet status` lists them; on a modest machine you will have `billet-2vcpu`.
+Point a workflow at the tier's label. `billet status` lists them; on a modest machine you will have `billet-2vcpu-ubuntu-2404`.
 
 ```yaml
 jobs:
   build:
-    runs-on: billet-2vcpu
+    runs-on: billet-2vcpu-ubuntu-2404
     steps:
       - run: uname -a
 ```

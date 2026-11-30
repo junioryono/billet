@@ -35,7 +35,7 @@ node:
   state_dir: ~/.local/state/billet/node
 
 tiers:
-  - label: billet-2vcpu       # the runs-on value
+  - label: billet-2vcpu-ubuntu-2404       # the runs-on value
     trust: trusted
     runner_group: billet-trusted
     workflows:

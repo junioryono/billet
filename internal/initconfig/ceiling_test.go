@@ -328,13 +328,13 @@ func TestTheGeneratedCatalogueFitsItsOwnCeiling(t *testing.T) {
 		memory config.ByteSize
 		want   []string
 	}{
-		"memory ceiling":  {10, 19 * config.GiB, []string{"billet-2vcpu", "billet-4vcpu"}},
-		"overlapping cpu": {8, 32 * config.GiB, []string{"billet-2vcpu", "billet-4vcpu", "billet-8vcpu"}},
-		"smaller cpu":     {6, 23 * config.GiB, []string{"billet-2vcpu", "billet-4vcpu"}},
-		"one fits":        {3, 512 * config.GiB, []string{"billet-2vcpu"}},
+		"memory ceiling":  {10, 19 * config.GiB, []string{"billet-2vcpu-ubuntu-2404", "billet-4vcpu-ubuntu-2404"}},
+		"overlapping cpu": {8, 32 * config.GiB, []string{"billet-2vcpu-ubuntu-2404", "billet-4vcpu-ubuntu-2404", "billet-8vcpu-ubuntu-2404"}},
+		"smaller cpu":     {6, 23 * config.GiB, []string{"billet-2vcpu-ubuntu-2404", "billet-4vcpu-ubuntu-2404"}},
+		"one fits":        {3, 512 * config.GiB, []string{"billet-2vcpu-ubuntu-2404"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := tiers(tc.vcpu, tc.memory)
+			got := tiers(tc.vcpu, tc.memory, "amd64")
 			var labels []string
 			for _, tr := range got {
 				labels = append(labels, tr.label)
@@ -343,7 +343,7 @@ func TestTheGeneratedCatalogueFitsItsOwnCeiling(t *testing.T) {
 				}
 			}
 			if strings.Join(labels, ",") != strings.Join(tc.want, ",") {
-				t.Errorf("tiers(%d, %s) = %v, want %v", tc.vcpu, tc.memory, labels, tc.want)
+				t.Errorf("tiers(%d, %s, amd64) = %v, want %v", tc.vcpu, tc.memory, labels, tc.want)
 			}
 		})
 	}
@@ -354,7 +354,7 @@ func TestTheGeneratedCatalogueFitsItsOwnCeiling(t *testing.T) {
 // A config with no tiers loads and then schedules nothing, which is the failure
 // the fallback exists to prevent — and it must itself fit the ceiling.
 func TestATinyHostStillGetsOneServableTier(t *testing.T) {
-	got := tiers(2, 3*config.GiB)
+	got := tiers(2, 3*config.GiB, "amd64")
 
 	if len(got) != 1 {
 		t.Fatalf("a tiny host generated %d tiers, want exactly 1: %v", len(got), got)
@@ -362,5 +362,20 @@ func TestATinyHostStillGetsOneServableTier(t *testing.T) {
 	if got[0].vcpu > 2 || got[0].memory > 3*config.GiB {
 		t.Errorf("the fallback tier %d vCPU / %s does not fit its own 2 vCPU / 3GiB ceiling",
 			got[0].vcpu, got[0].memory)
+	}
+}
+
+// A GENERATED LABEL NAMES THE GUEST THE WAY GITHUB'S DO: the size, the release,
+// and -arm only for an arm64 guest, so a job moved onto billet changes its size
+// and vendor and nothing else.
+func TestAGeneratedLabelNamesItsGuestLikeGitHub(t *testing.T) {
+	for goarch, want := range map[string]string{
+		"amd64": "billet-2vcpu-ubuntu-2404",
+		"arm64": "billet-2vcpu-ubuntu-2404-arm",
+	} {
+		got := tiers(2, 8*config.GiB, goarch)
+		if len(got) != 1 || got[0].label != want {
+			t.Errorf("tiers(2, 8GiB, %s) = %+v, want one tier labelled %s", goarch, got, want)
+		}
 	}
 }

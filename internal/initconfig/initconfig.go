@@ -848,18 +848,37 @@ type tier struct {
 	memory config.ByteSize
 }
 
-// tiers keeps every shape that could run on its own under the ceiling.
+// ubuntuTierLabel names a generated Linux tier the way GitHub and hosted-runner
+// vendors name theirs: the size, then the guest's OS and release, then `-arm` for
+// an arm64 guest (billet-4vcpu-ubuntu-2404, billet-4vcpu-ubuntu-2404-arm). Every
+// Linux guest init generates a tier for is Ubuntu 24.04: the published Firecracker
+// generations, the EC2 AMI and the default runner container.
+func ubuntuTierLabel(vcpu int, goarch string) string {
+	label := fmt.Sprintf("billet-%dvcpu-ubuntu-2404", vcpu)
+	if arch, _ := config.HostArch(goarch); arch == config.ArchARM64 {
+		label += "-arm"
+	}
+
+	return label
+}
+
+// tiers keeps every shape that could run on its own under the ceiling, labelled
+// for a guest of goarch (empty for this machine's).
 //
 // CATALOGUE ENTRIES SHARE CAPACITY AT ADMISSION. Summing their sizes here would
 // delete a runnable label merely because another label could use the same room.
 // A host below the ladder still gets one tier sized to its usable ceiling.
-func tiers(ceilVCPU int, ceilMemory config.ByteSize) []tier {
+func tiers(ceilVCPU int, ceilMemory config.ByteSize, goarch string) []tier {
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+
 	var fit []tier
 
 	for _, vcpu := range tierLadder {
 		memory := config.ByteSize(vcpu) * tierMemoryPerVCPU
 		if vcpu <= ceilVCPU && memory <= ceilMemory {
-			fit = append(fit, tier{label: fmt.Sprintf("billet-%dvcpu", vcpu), vcpu: vcpu, memory: memory})
+			fit = append(fit, tier{label: ubuntuTierLabel(vcpu, goarch), vcpu: vcpu, memory: memory})
 		}
 	}
 
@@ -868,7 +887,7 @@ func tiers(ceilVCPU int, ceilMemory config.ByteSize) []tier {
 	}
 
 	return []tier{{
-		label:  fmt.Sprintf("billet-%dvcpu", ceilVCPU),
+		label:  ubuntuTierLabel(ceilVCPU, goarch),
 		vcpu:   ceilVCPU,
 		memory: min(ceilMemory, config.ByteSize(ceilVCPU)*tierMemoryPerVCPU),
 	}}
@@ -1205,7 +1224,7 @@ func renderConfig(p Params, trusted bool, appID, installationID int) string {
 		tierBlock = renderTartTiers(p.tartCatalogue, p, trusted)
 		tierIntro = tartTierIntro(trusted)
 	} else {
-		tierBlock = renderTiers(tiers(ceilVCPU, ceilMemory), p, trusted)
+		tierBlock = renderTiers(tiers(ceilVCPU, ceilMemory, p.GOARCH), p, trusted)
 	}
 
 	if p.Provider == config.ProviderFirecracker {
@@ -1398,7 +1417,7 @@ func (p Params) validateEC2(trusted bool) error {
 // tier, because a tier label must be unique and the size is what a job asks for.
 func ec2Tiers(shapes []config.EC2InstanceType, ceilVCPU int, ceilMemory config.ByteSize) []tier {
 	return remoteTiers(shapes, ceilVCPU, ceilMemory, func(s config.RemoteShape) string {
-		return fmt.Sprintf("billet-ec2-%dvcpu", s.VCPU)
+		return ubuntuTierLabel(s.VCPU, string(s.Arch))
 	})
 }
 

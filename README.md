@@ -47,7 +47,7 @@ Then, in a workflow:
 ```yaml
 jobs:
   build:
-    runs-on: billet-2vcpu
+    runs-on: billet-2vcpu-ubuntu-2404
 ```
 
 The runner group must be workflow-restricted before `init`, and the App is created in a browser. [Get started](https://billet.readthedocs.io/en/latest/getting-started/index.html) walks every step, including the one that costs an hour.
