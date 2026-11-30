@@ -725,6 +725,14 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 			// records a successful launch for a runner that never registers.
 			// Redelivery is idempotent: the in-guest sentinel makes a second
 			// delivery a no-op when the first one landed.
+			//
+			// AND THE RUNNER IS FINISHED FIRST, since the attempt that booted this
+			// VM may have failed part-way through supplying it (#972); one already
+			// started is left alone.
+			if err := p.ensureCurrentRunner(ctx, spec); err != nil {
+				return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
+			}
+
 			if err := p.deliverRegistration(ctx, spec); err != nil {
 				return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
 			}
@@ -870,8 +878,8 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 	}
 
 	// A RUNNER GITHUB STILL SENDS JOBS TO, before the single-use registration
-	// (#972). Only here, for a reference billet did not verify: a `@verified`
-	// base's runner was judged at verification, which refuses one past its window.
+	// (#972). Not for a `@verified` base, whose runner was judged at verification,
+	// which refuses one past its window: ensureCurrentRunner leaves those alone.
 	if err := p.ensureCurrentRunner(ctx, spec); err != nil {
 		return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
 	}

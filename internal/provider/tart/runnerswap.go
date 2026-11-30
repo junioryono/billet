@@ -64,9 +64,17 @@ const runnerSwapScript = `set -e; cd "$HOME/actions-runner"; ` +
 	`rm -rf bin externals config.sh env.sh run.sh run-helper.sh.template run-helper.cmd.template safe_sleep.sh; ` +
 	`tar -xzf -; sync`
 
-// runnerVersionScript asks the guest's runner its version; the answer is read only
-// as a version (runnerVersion) and never quoted.
-const runnerVersionScript = `cd "$HOME" && exec ./actions-runner/bin/Runner.Listener --version`
+// runnerLaunched is what runnerVersionScript answers once this VM's runner has
+// been started: a runner that is running is never replaced under it.
+const runnerLaunched = "launched"
+
+// runnerVersionScript asks the guest's runner its version, or says its runner was
+// already started (the launcher's claim exists). It exits 0 whatever the runner
+// answers, so a failed exec is the transport's and never a verdict on the runner.
+// The answer is read only as a version (runnerVersion) or runnerLaunched, and
+// never quoted.
+const runnerVersionScript = `[ ! -e "$HOME/` + launchClaim + `" ] || { echo ` + runnerLaunched + `; exit 0; }; ` +
+	`cd "$HOME" && { ./actions-runner/bin/Runner.Listener --version 2>/dev/null || :; }`
 
 // ensureCurrentRunner gives a guest booted from a third party's image the runner
 // billet pins when its own is older (#972): GitHub stops queueing jobs to a
@@ -80,11 +88,22 @@ const runnerVersionScript = `cd "$HOME" && exec ./actions-runner/bin/Runner.List
 // is not yet one GitHub refuses, and `billet check` and the runner's deadline
 // say when it is.
 //
-// ONLY THE STOCK COMMAND, because a tier that names its own runs what it names.
-// A guest whose runner does not answer with a version is given the pinned one,
-// since nothing about it says it would have run a job.
+// ONLY THE STOCK COMMAND, because a tier that names its own runs what it names,
+// and ONLY A REFERENCE WITHOUT `@verified`, whose verification judged the runner
+// it boots. A guest whose runner answers no version is given the pinned one, since
+// nothing about it says it would have run a job; a guest whose agent cannot be
+// reached refuses the launch, which is not the same answer.
+//
+// ON EVERY LAUNCH OF THE LEASE, adoption included: a swap that failed leaves the VM
+// running, and a retry that adopted it would otherwise deliver the registration to
+// a runner billet never finished. A runner already started (its claim exists) is
+// left alone.
 func (p *Provider) ensureCurrentRunner(ctx context.Context, spec provider.Spec) error {
 	if p.stateDir == "" || !slices.Equal(spec.Command, stockRunnerCommand) {
+		return nil
+	}
+
+	if _, verified := config.TartVerifiedImage(spec.Image); verified {
 		return nil
 	}
 
@@ -98,10 +117,19 @@ func (p *Provider) ensureCurrentRunner(ctx context.Context, spec provider.Spec) 
 		return nil
 	}
 
+	if err := p.awaitAgent(ctx, spec.Name); err != nil {
+		return fmt.Errorf("ask the guest's runner its version: %w", err)
+	}
+
 	answer, err := p.guestAnswer(ctx, spec.Name, runnerVersionScript)
+	if err != nil {
+		return fmt.Errorf("ask the guest's runner its version: %w", err)
+	}
+
 	installed := strings.TrimSpace(answer)
 
-	if err == nil && runnerVersion.MatchString(installed) && !runnerrelease.Older(installed, pinned) {
+	if installed == runnerLaunched ||
+		(runnerVersion.MatchString(installed) && !runnerrelease.Older(installed, pinned)) {
 		return nil
 	}
 

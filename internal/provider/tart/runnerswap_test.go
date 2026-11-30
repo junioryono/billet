@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,8 +18,14 @@ import (
 // testPinned is the version the tests' archive carries in place of billet's pin.
 const testPinned = "9.9.9"
 
-// runnerTree writes a fake runner into dir: a Runner.Listener answering version
-// and a run.sh that is the stub's long-lived runner.
+// startedWith is where a fake runner records the version its Runner.Listener
+// answered at the moment the runner was started, which is the moment the
+// registration reached it.
+const startedWith = "runner-started-with"
+
+// runnerTree is a fake runner: a Runner.Listener answering version, and a run.sh
+// that records what its listener answers as it starts and then is the stub's
+// long-lived runner.
 func runnerTree(t *testing.T, s *stub, version string) map[string][]byte {
 	t.Helper()
 
@@ -29,9 +34,12 @@ func runnerTree(t *testing.T, s *stub, version string) map[string][]byte {
 		t.Fatal(err)
 	}
 
+	recording := strings.Replace(string(runSh), "#!/bin/sh\n",
+		"#!/bin/sh\n\"$HOME/actions-runner/bin/Runner.Listener\" --version > \"$HOME/"+startedWith+"\"\n", 1)
+
 	return map[string][]byte{
 		"bin/Runner.Listener": []byte("#!/bin/sh\nprintf '%s\\n' " + version + "\n"),
-		"run.sh":              runSh,
+		"run.sh":              []byte(recording),
 	}
 }
 
@@ -83,42 +91,96 @@ func archiveOf(t *testing.T, files map[string][]byte) ([]byte, string) {
 	return buf.Bytes(), hex.EncodeToString(sum[:])
 }
 
-// withTestPin makes billet's pin testPinned with digest, for this test.
-func withTestPin(t *testing.T, digest string) {
+// runnerFixture is a stub, a provider with a state directory, a guest runner of
+// guest's version and, when archive is set, the node's archive of testPinned
+// under the pin digest says.
+func runnerFixture(t *testing.T, guest string, archive bool, digest func(string) string) (*stub, *Provider) {
 	t.Helper()
 
-	saved := pinnedRunner
-	pinnedRunner = func(string) (string, string, bool) { return testPinned, digest, true }
+	s := newStub(t)
+	p := newProvider(t, s)
+	p.stateDir = t.TempDir()
 
-	t.Cleanup(func() { pinnedRunner = saved })
-}
+	installGuestRunner(t, s, guest)
 
-// guestRunnerVersion is what the fake guest's runner answers now.
-func guestRunnerVersion(t *testing.T, s *stub) string {
-	t.Helper()
-
-	out, err := exec.CommandContext(t.Context(), filepath.Join(s.guestHome, "actions-runner", "bin", "Runner.Listener"), "--version").Output()
-	if err != nil {
-		t.Fatal(err)
+	body, sum := archiveOf(t, runnerTree(t, s, testPinned))
+	if digest != nil {
+		sum = digest(sum)
 	}
 
-	return strings.TrimSpace(string(out))
+	saved := pinnedRunner
+	pinnedRunner = func(string) (string, string, bool) { return testPinned, sum, true }
+
+	t.Cleanup(func() { pinnedRunner = saved })
+
+	if archive {
+		dir := RunnerArchiveDir(p.stateDir)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(dir, RunnerArchiveName("linux-arm64", testPinned)), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	return s, p
 }
 
-// runnerSpec is a Linux tier on the stock runner command.
-func runnerSpec(name string) provider.Spec {
-	spec := validSpec(name)
+// runnerSpec is a Linux tier on the stock runner command, for lease billet-lease1.
+func runnerSpec() provider.Spec {
+	spec := validSpec("billet-lease1")
 	spec.Command = stockRunnerCommand
 	spec.GuestOS = config.GuestLinux
 
 	return spec
 }
 
-// A GUEST WHOSE RUNNER IS OLDER THAN THE PIN IS GIVEN THE PINNED ONE before its
-// registration (#972); one whose runner is current is left alone; with no archive
-// on the node the launch goes on with the image's own; an archive whose bytes are
-// not the pin's refuses the launch; and a tier that names its own command is never
-// touched. Serial: the pin is package state.
+// swaps is how many times a launch streamed the archive into the guest.
+func swaps(t *testing.T, s *stub) int {
+	t.Helper()
+
+	return strings.Count(s.argv(t), "tar -xzf -")
+}
+
+// startedVersion is what the guest's runner answered when it was started, or ""
+// if no runner was started.
+func startedVersion(t *testing.T, s *stub) string {
+	t.Helper()
+
+	body, err := os.ReadFile(filepath.Join(s.guestHome, startedWith))
+	if os.IsNotExist(err) {
+		return ""
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return strings.TrimSpace(string(body))
+}
+
+// delivered reports whether the registration reached the guest.
+func delivered(t *testing.T, s *stub, spec provider.Spec) bool {
+	t.Helper()
+
+	body, err := os.ReadFile(s.execStdin)
+	if os.IsNotExist(err) {
+		return false
+	}
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return strings.Contains(string(body), spec.JITConfig)
+}
+
+// THE RUNNER THAT RECEIVES THE REGISTRATION IS THE PINNED ONE when the image's is
+// older (#972), and the image's own when it is current or newer, with no archive on
+// the node, or for a tier that names its own command. An archive that is not the
+// pin refuses the launch and withholds the registration. Serial: the pin is
+// package state.
 func TestALaunchSuppliesThePinnedRunnerToAStaleGuest(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -127,43 +189,27 @@ func TestALaunchSuppliesThePinnedRunnerToAStaleGuest(t *testing.T) {
 		wrongDigest bool
 		command     []string
 		wantErr     bool
-		wantVersion string
+		wantStarted string
+		wantSwaps   int
 	}{
-		{name: "a stale runner is replaced", guest: "2.336.0", archive: true, wantVersion: testPinned},
-		{name: "a current runner is kept", guest: testPinned, archive: true, wantVersion: testPinned},
-		{name: "a newer runner is kept", guest: "10.0.0", archive: true, wantVersion: "10.0.0"},
-		{name: "no archive keeps the image's", guest: "2.336.0", wantVersion: "2.336.0"},
+		{name: "a stale runner is replaced", guest: "2.336.0", archive: true, wantStarted: testPinned, wantSwaps: 1},
+		{name: "a current runner is kept", guest: testPinned, archive: true, wantStarted: testPinned},
+		{name: "a newer runner is kept", guest: "10.0.0", archive: true, wantStarted: "10.0.0"},
+		{name: "no archive keeps the image's", guest: "2.336.0", wantStarted: "2.336.0"},
 		{name: "an archive that is not the pin refuses", guest: "2.336.0", archive: true, wrongDigest: true,
-			wantErr: true, wantVersion: "2.336.0"},
+			wantErr: true},
 		{name: "a tier's own command is not touched", guest: "2.336.0", archive: true,
-			command: []string{"./actions-runner/run.sh", "--once"}, wantVersion: "2.336.0"},
+			command: []string{"./actions-runner/run.sh", "--once"}, wantStarted: "2.336.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := newStub(t)
-			p := newProvider(t, s)
-			p.stateDir = t.TempDir()
-
-			installGuestRunner(t, s, tc.guest)
-
-			body, digest := archiveOf(t, runnerTree(t, s, testPinned))
+			var digest func(string) string
 			if tc.wrongDigest {
-				digest = strings.Repeat("0", 64)
+				digest = func(string) string { return strings.Repeat("0", 64) }
 			}
 
-			withTestPin(t, digest)
+			s, p := runnerFixture(t, tc.guest, tc.archive, digest)
 
-			if tc.archive {
-				dir := RunnerArchiveDir(p.stateDir)
-				if err := os.MkdirAll(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-
-				if err := os.WriteFile(filepath.Join(dir, RunnerArchiveName("linux-arm64", testPinned)), body, 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-
-			spec := runnerSpec("billet-lease1")
+			spec := runnerSpec()
 			if tc.command != nil {
 				spec.Command = tc.command
 			}
@@ -173,9 +219,110 @@ func TestALaunchSuppliesThePinnedRunnerToAStaleGuest(t *testing.T) {
 				t.Fatalf("Launch: %v, want an error: %v", err, tc.wantErr)
 			}
 
-			if got := guestRunnerVersion(t, s); got != tc.wantVersion {
-				t.Errorf("the guest's runner answers %q, want %q", got, tc.wantVersion)
+			if got := startedVersion(t, s); got != tc.wantStarted {
+				t.Errorf("the runner was started as %q, want %q", got, tc.wantStarted)
+			}
+
+			if tc.wantErr && delivered(t, s, spec) {
+				t.Error("a launch refused for its runner delivered the registration anyway")
+			}
+
+			if got := swaps(t, s); got != tc.wantSwaps {
+				t.Errorf("the archive was streamed in %d times, want %d", got, tc.wantSwaps)
 			}
 		})
+	}
+}
+
+// A SWAP THAT FAILED PART-WAY IS FINISHED BY THE RETRY THAT ADOPTS THE VM, before
+// the registration; and a runner already started is never swapped under it.
+// Serial: the pin is package state.
+func TestAnAdoptedVMIsGivenThePinnedRunnerBeforeItsRegistration(t *testing.T) {
+	s, p := runnerFixture(t, "2.336.0", true, nil)
+
+	// The guest's tar fails once, after the runner's files were removed: what a
+	// stream cut short or a full disk leaves.
+	failOnce := filepath.Join(t.TempDir(), "tar-fails")
+	if err := os.WriteFile(failOnce, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(s.guestBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	tarShim := "#!/bin/sh\nif [ -e " + shellQuote(failOnce) + " ]; then rm -f " + shellQuote(failOnce) +
+		"; cat > /dev/null; exit 1; fi\nPATH=/usr/bin:/bin exec tar \"$@\"\n"
+	if err := forkSafeWriteFile(filepath.Join(s.guestBin, "tar"), []byte(tarShim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := runnerSpec()
+
+	if _, err := p.Launch(t.Context(), spec); err == nil {
+		t.Fatal("a launch whose swap failed succeeded")
+	}
+
+	if delivered(t, s, spec) || startedVersion(t, s) != "" {
+		t.Fatal("a launch whose swap failed delivered the registration")
+	}
+
+	if _, err := p.Launch(t.Context(), spec); err != nil {
+		t.Fatalf("the retry that adopts the VM: %v", err)
+	}
+
+	if got := startedVersion(t, s); got != testPinned {
+		t.Errorf("the adopted VM's runner was started as %q, want %q", got, testPinned)
+	}
+
+	// A THIRD LAUNCH FINDS THE RUNNER STARTED and streams nothing more in.
+	before := swaps(t, s)
+
+	if _, err := p.Launch(t.Context(), spec); err != nil {
+		t.Fatalf("adopting a started runner: %v", err)
+	}
+
+	if got := swaps(t, s); got != before {
+		t.Errorf("a started runner was swapped under it (%d swaps, was %d)", got, before)
+	}
+}
+
+// AN AGENT THAT IS NOT LISTENING YET IS WAITED FOR, never read as a runner with no
+// version: a newer runner is not replaced because its guest was still booting.
+// Serial: the pin is package state.
+func TestAGuestStillBootingIsNotReadAsAStaleRunner(t *testing.T) {
+	s, p := runnerFixture(t, "10.0.0", true, nil)
+
+	if err := os.WriteFile(s.execFails, []byte("2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := p.Launch(t.Context(), runnerSpec()); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+
+	if got := swaps(t, s); got != 0 {
+		t.Errorf("a newer runner on a guest still booting was swapped %d times", got)
+	}
+
+	if got := startedVersion(t, s); got != "10.0.0" {
+		t.Errorf("the runner was started as %q, want 10.0.0", got)
+	}
+}
+
+// A `@verified` REFERENCE IS NEVER GIVEN A RUNNER: its verification judged the one it
+// boots. Asked directly, so no record need exist; nothing reaches the guest.
+func TestAVerifiedImageIsNotGivenARunner(t *testing.T) {
+	s, p := runnerFixture(t, "2.336.0", true, nil)
+
+	spec := runnerSpec()
+	spec.Image = testImage + "@verified"
+
+	if err := p.ensureCurrentRunner(t.Context(), spec); err != nil {
+		t.Fatalf("ensureCurrentRunner: %v", err)
+	}
+
+	if strings.Contains(s.argv(t), "Runner.Listener") || swaps(t, s) != 0 {
+		t.Errorf("a @verified reference's guest was asked about or given a runner:\n%s", s.argv(t))
 	}
 }
