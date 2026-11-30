@@ -44,6 +44,12 @@ type trustedRunnerGroupValidator interface {
 	ValidateTrustedRunnerGroup(ctx context.Context, group string, wantWorkflows []string) error
 }
 
+// privatePoolValidator proves GitHub keeps public repositories out of an
+// untrusted pool a container may serve.
+type privatePoolValidator interface {
+	ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error
+}
+
 // Server is billet's control plane: one listener per tier, one shared capacity
 // budget between them.
 type Server struct {
@@ -692,6 +698,28 @@ func (s *Server) reconcile(ctx context.Context) (map[string]*ScaleSet, map[strin
 
 		if set == nil {
 			return nil, nil, fmt.Errorf("server: no scale set for tier %s and no error explaining why", t.Label)
+		}
+
+		// AN UNTRUSTED POOL A CONTAINER MAY SERVE is asked about at startup, for
+		// the group the scale set is in, and REPORTED, not refused: the refusal is
+		// the plane's, before every registration (ADR-034). A config that carried
+		// such a tier before this check existed started, and every docker node
+		// refused its jobs; an automatic upgrade must not turn that into a control
+		// plane that does not start.
+		if config.SharesHostKernel(*t) {
+			validator, ok := prov.(privatePoolValidator)
+
+			var err error
+			if !ok {
+				err = errors.New("its provisioner cannot verify that GitHub keeps public repositories out")
+			} else {
+				err = validator.ValidatePrivatePool(ctx, t.RunnerGroup, set.ID)
+			}
+
+			if err != nil {
+				s.log.Error("an untrusted docker tier's pool is not proved private, so no container will be "+
+					"started for it until it is", "tier", t.Label, "error", err)
+			}
 		}
 
 		sets[t.Label] = set

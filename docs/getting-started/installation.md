@@ -46,4 +46,4 @@ There is no package. The binary above is the whole install, and billet ships lau
 
 ## Next
 
-[The GitHub side](github-side.md): create the runner group and the App.
+[Configure](first-config.md): one command writes a `billet.yaml` for this machine.

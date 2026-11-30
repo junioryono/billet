@@ -19,6 +19,7 @@ func dockerParams() Params {
 		Org:         "acme",
 		Provider:    config.ProviderDocker,
 		Image:       DefaultRunnerImage,
+		GOARCH:      "amd64",
 		VCPU:        8,
 		Memory:      16 * config.GiB,
 		RunnerGroup: trialGroup,
@@ -591,8 +592,8 @@ func TestGenerateEC2UntrustedLoads(t *testing.T) {
 		vcpu   int
 		memory config.ByteSize
 	}{
-		{"billet-ec2-4vcpu", 4, 8 * config.GiB},
-		{"billet-ec2-8vcpu", 8, 16 * config.GiB},
+		{"billet-4vcpu-ubuntu-2404", 4, 8 * config.GiB},
+		{"billet-8vcpu-ubuntu-2404", 8, 16 * config.GiB},
 	}
 	if len(cfg.Tiers) != len(want) {
 		t.Fatalf("got %d tiers, want %d: %+v", len(cfg.Tiers), len(want), cfg.Tiers)
@@ -678,7 +679,7 @@ func TestGenerateEC2DropsOversizeShapes(t *testing.T) {
 	}
 
 	cfg := loadGenerated(t, body)
-	if len(cfg.Tiers) != 1 || cfg.Tiers[0].Label != "billet-ec2-4vcpu" || cfg.Tiers[0].VCPU != 4 {
+	if len(cfg.Tiers) != 1 || cfg.Tiers[0].Label != "billet-4vcpu-ubuntu-2404" || cfg.Tiers[0].VCPU != 4 {
 		t.Fatalf("tiers = %+v, want one 4-vCPU tier", cfg.Tiers)
 	}
 	// Both shapes are still declared — the budget bounds the fleet, not what the
@@ -709,7 +710,7 @@ func TestGenerateEC2DropsAShapeOverTheMemoryBudget(t *testing.T) {
 	}
 
 	cfg := loadGenerated(t, body)
-	if len(cfg.Tiers) != 1 || cfg.Tiers[0].Label != "billet-ec2-4vcpu" {
+	if len(cfg.Tiers) != 1 || cfg.Tiers[0].Label != "billet-4vcpu-ubuntu-2404" {
 		t.Fatalf("memory-oversize shape was not dropped: %+v", cfg.Tiers)
 	}
 }
@@ -729,7 +730,7 @@ func TestGenerateEC2CollapsesEqualVCPUShapes(t *testing.T) {
 	}
 
 	cfg := loadGenerated(t, body)
-	if len(cfg.Tiers) != 1 || cfg.Tiers[0].Label != "billet-ec2-4vcpu" {
+	if len(cfg.Tiers) != 1 || cfg.Tiers[0].Label != "billet-4vcpu-ubuntu-2404" {
 		t.Fatalf("equal-vCPU shapes did not collapse to one tier: %+v", cfg.Tiers)
 	}
 	if len(cfg.Node.EC2.InstanceTypes) != 2 {

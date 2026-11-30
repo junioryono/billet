@@ -2,61 +2,90 @@
 
 [![CI](https://github.com/junioryono/billet/actions/workflows/ci.yml/badge.svg)](https://github.com/junioryono/billet/actions/workflows/ci.yml) [![Coverage](https://codecov.io/gh/junioryono/billet/branch/main/graph/badge.svg)](https://codecov.io/gh/junioryono/billet) [![Go Reference](https://pkg.go.dev/badge/github.com/junioryono/billet.svg)](https://pkg.go.dev/github.com/junioryono/billet) [![Docs](https://img.shields.io/badge/docs-billet.readthedocs.io-2980B9)](https://billet.readthedocs.io/en/latest/) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**Self-hosted GitHub Actions runners on your own hardware, with the cloud as fallback and a cache beside the compute.**
+**Fast GitHub Actions runners on machines you own, with the cloud as fallback and caches beside the jobs.**
 
-A box under your desk is the cheapest fast CI you will ever have, and the reason people do not rely on it is that houses lose power. billet is built so that one `runs-on` label can mean "the machine at home if it is up, EC2 if it is not". The control plane talks to GitHub over an outbound long-poll, so GitHub never connects to you; a single-box deployment opens nothing at all. One static binary, no hosted component, Apache-2.0.
+billet runs your GitHub Actions jobs on your own Linux servers and Macs, each job in a fresh VM, and sends what they cannot take to EC2 in your own AWS account. It is open source, one static binary, and nothing is hosted.
 
-> **Pre-alpha.** Jobs run end to end through every backend against real GitHub and AWS, but do not point release or deploy pipelines at it yet. [What is proven](https://billet.readthedocs.io/en/latest/reference/status.html) says exactly what has run for real, by backend, with dates.
+Once billet is running and a tier carries what a job needs, the job moves over by changing its label:
+
+```diff
+ jobs:
+   build:
+-    runs-on: ubuntu-latest
++    runs-on: billet-2vcpu
+```
+
+> **Pre-alpha.** Jobs run end to end through every backend against real GitHub and AWS, but do not point release or deploy pipelines at it yet. [What is proven](https://billet.readthedocs.io/en/latest/reference/status.html) lists what has run for real, by backend, with dates.
 
 ## Contents
 
 - [Why billet](#why-billet)
+- [Measured](#measured)
 - [Quick start](#quick-start)
 - [Deployment shapes](#deployment-shapes)
 - [Backends](#backends)
 - [How it works](#how-it-works)
 - [Security](#security)
 - [Documentation](#documentation)
+- [Alternatives](#alternatives)
 - [Contributing](#contributing)
+- [License](#license)
 
 ## Why billet
 
-- **One label, several machines, in your order of preference.** A tier can name `[firecracker, ec2]`, and the control plane picks the host when the job is admitted: the box at home first, the cloud when it is not there. Failover under one unchanged label has completed against real GitHub and AWS.
-- **A kernel per job on your own hardware.** Firecracker microVMs under the jailer on Linux, tart VMs on an Apple Silicon Mac, one EC2 instance or CodeBuild build per job in AWS. Docker is there for trials.
-- **A cache beside the compute.** Guest images, sticky disks, BuildKit state, the Docker image store and, on Linux, `actions/cache` itself, served from a Ceph pool or EBS at the same site instead of crossing the internet.
-- **Nothing hosted.** No SaaS, no webhook endpoint, no public IP, no tunnel. Nodes dial the control plane; the control plane dials GitHub; that is all.
+- **Your machines first, the cloud for the rest.** A tier can list `[firecracker, ec2]`: billet fills your own machines, then starts EC2 instances under the same label. With the control plane in AWS, new jobs keep going to EC2 while your machines are down; a job that was running on them has to be re-run.
+- **A fresh VM for every job.** Firecracker microVMs on Linux, tart VMs on Apple Silicon and one EC2 instance per job, each destroyed when the job ends.
+- **macOS on the Macs you already have.** tart runs macOS and arm64 Linux jobs; a real Xcode build has run in one. AWS CodeBuild's Mac fleet can run macOS jobs too, alone or behind your Macs.
+- **Caches next to the jobs.** On Firecracker hosts and EC2, Docker layers and images, sticky disks and `actions/cache` are served from storage at the same site. Workflows keep using `actions/cache` unchanged.
+- **See what your CI is doing.** `billet jobs stats` and `jobs wait` show where time and queueing go, `billet logs search` searches job logs across runs, `billet jobs rightsize` flags jobs on the wrong machine size, and alerts send failed or slow jobs to Slack or a webhook.
+- **One command to move.** `billet migrate workflows` rewrites GitHub-hosted labels to your tiers, keeps your YAML's formatting, lists what it could not rewrite, and can open the pull request.
+- **GitHub never connects to you.** Nodes connect out to the control plane and the control plane connects out to GitHub, so there is no webhook endpoint, public IP or tunnel to run.
+
+## Measured
+
+From billet's own dated records; each links its hardware, method and raw numbers.
+
+| What | With billet's cache | Baseline, on the same runners |
+|---|---|---|
+| Docker rebuild after a one-file source change (`setup-docker-builder`) | 2 to 15 s | 26 to 143 s with no cache, 19 to 56 s from a registry cache |
+| Docker rebuild with nothing changed | 1 to 2 s | 27 to 142 s with no cache, 5 s from a registry cache |
+| Save 1 GiB with `actions/cache` | 17.91 s | 47.51 s from GitHub's cache |
+| Restore it, first and second time | 22.06 s, 4.79 s | 31.87 s, 20.60 s from GitHub's cache |
+
+- **Docker rows:** medians of three series per cell for Go, Rust, Node and Python projects, on 4 vCPU guests of an EC2 m8i.4xlarge node, 2026-11-05 ([record](docs/reference/records/docker-builder.md)).
+- **Cache rows:** one pair of runs on billet's EC2 c7i.2xlarge runners in us-west-2 with incompressible data, 2026-11-05; the baseline tier had billet's cache off, so GitHub's cache served it ([record](docs/reference/records/cache-parity.md)).
+- **No row is a GitHub-hosted runner.**
 
 ## Quick start
 
-One Linux machine with Docker, a GitHub organization you own, and about fifteen minutes. (A personal account is served one repository at a time, with `--repository owner/name`, on a backend that admits untrusted work; the docs say why.)
+One Linux machine with Docker, a GitHub organization you own (or a private repository of yours), and about fifteen minutes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
 
-billet init --org your-org --runner-group billet-trusted \
-  --workflow 'your-org/your-repo/.github/workflows/ci.yml@refs/heads/main' --config ~/billet.yaml
-billet github-app create --org your-org --config ~/billet.yaml   # creates and installs the App
-billet check --config ~/billet.yaml                              # proves the credential and the config
+billet init --org your-org --accept-shared-kernel --config ~/billet.yaml   # or --repository you/repo
+billet github-app create --org your-org --config ~/billet.yaml             # creates and installs the App, in a browser
+billet check --config ~/billet.yaml                                        # proves the credential and the config
 
 billet server --config ~/billet.yaml   # the control plane; and in a second terminal:
 billet node   --config ~/billet.yaml   # the machine that runs jobs
 ```
 
-Then, in a workflow:
+Then change one line in a workflow:
 
 ```yaml
 jobs:
   build:
-    runs-on: billet-2vcpu
+    runs-on: billet-2vcpu-ubuntu-2404   # was: ubuntu-latest
 ```
 
-The runner group must be workflow-restricted before `init`, and the App is created in a browser. [Get started](https://billet.readthedocs.io/en/latest/getting-started/index.html) walks every step, including the one that costs an hour.
+Pushes and pull requests run on your machine, in a fresh container each. `--accept-shared-kernel` is you agreeing that jobs from your **private** repositories share this machine's kernel; billet checks with GitHub before every job that no public repository can reach these runners. [Get started](https://billet.readthedocs.io/en/latest/getting-started/index.html) walks every step, and what to do when GitHub asks you to confirm access.
 
 ## Deployment shapes
 
 | Goal | Control plane | Compute | Guide |
 |---|---|---|---|
-| Try it on one computer | `billet server` and SQLite on it | Docker on the same machine, trusted workflows only | [Single host with Docker](https://billet.readthedocs.io/en/latest/deploying/single-host-docker.html) |
+| Try it on one computer | `billet server` and SQLite on it | Docker on the same machine, for private repositories | [Single host with Docker](https://billet.readthedocs.io/en/latest/deploying/single-host-docker.html) |
 | One Linux server, real isolation, a persistent cache | on the server | Firecracker guests and a Ceph pool on its disks, converged by Ansible | [A Linux Firecracker host](https://billet.readthedocs.io/en/latest/deploying/linux-firecracker-host.html) |
 | macOS or arm64 Linux jobs on a Mac you own | local, on the Mac, or in AWS | tart VMs on Apple Silicon | [Run jobs on a Mac](https://billet.readthedocs.io/en/latest/deploying/mac-tart.html) |
 | Everything in AWS | a small EC2 instance, SQLite on EBS | one EC2 instance per job | [AWS with EC2](https://billet.readthedocs.io/en/latest/deploying/aws-ec2.html) |
@@ -74,7 +103,7 @@ The runner group must be workflow-restricted before `init`, and the App is creat
 | `tart` | Apple Silicon | a VM under Apple's hypervisor; macOS or arm64 Linux guests | with softnet isolation |
 | `ec2` | AWS | one instance per job, destroyed with it | with a separate security group |
 | `codebuild` | AWS | one build per job on managed hosts, Linux or Apple Silicon | refused |
-| `docker` | anywhere with Docker | a container sharing the host kernel | refused |
+| `docker` | anywhere with Docker | a container sharing the host kernel | refused; private repositories' pull requests only with `untrusted_isolation: shared-kernel` |
 
 Storage is a property of the site: a Ceph pool for Firecracker hosts, EBS snapshots with an S3 pointer for EC2. The ledger is SQLite on local disk by default, or PostgreSQL when the controller should be rebuildable rather than restored.
 
@@ -95,11 +124,26 @@ Storage is a property of the site: a Ceph pool for Firecracker hosts, EBS snapsh
    └──────────┘ └──────────┘ └───────────┘ └────────────┘
 ```
 
-One binary, two roles. `billet server` creates one GitHub runner scale set per tier, reserves capacity in its ledger before it advertises a slot, accepts a job, chooses the machine, and tells that machine's node to launch. `billet node` runs one provider, polls for commands, and hands each guest a single-use runner registration off argv. When GitHub reports completion the node destroys the compute and the capacity comes back, and only then. A control plane that restarts re-adopts the jobs already running; nothing billet does on its own destroys a running job. [How billet works](https://billet.readthedocs.io/en/latest/concepts/how-it-works.html) and [Tiers and capacity](https://billet.readthedocs.io/en/latest/concepts/tiers-and-capacity.html) go deeper.
+One binary, two roles:
+
+1. **`billet server`** is the control plane. It creates one GitHub runner scale set per tier and reserves capacity in its ledger before it advertises a slot. When GitHub assigns a job, it chooses the machine and tells that machine's node to launch.
+2. **`billet node`** runs one provider on one machine. It polls for commands and hands each guest a single-use runner registration.
+3. **When GitHub reports the job done,** the node destroys the compute, and only then does the capacity come back.
+4. **A control plane that restarts** re-adopts the jobs already running. Nothing billet does on its own destroys a running job.
+
+[How billet works](https://billet.readthedocs.io/en/latest/concepts/how-it-works.html) and [Tiers and capacity](https://billet.readthedocs.io/en/latest/concepts/tiers-and-capacity.html) go deeper.
 
 ## Security
 
-billet is not a sandbox for untrusted code, and says so. Trust belongs to a runner pool, not to the event that scaled it up: every tier is untrusted unless promoted, and a trusted tier requires a workflow-restricted runner group that billet re-checks against GitHub before every registration it mints. Fork pull requests get arbitrary code execution on your hardware and are admitted only on a backend that is a real boundary with a network of its own; [GitHub's own guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) against self-hosted runners on public repositories applies. The App billet creates holds two permissions (metadata read, organization self-hosted runners read and write; for a repository target, metadata read and repository administration read and write, the only grant GitHub offers for the job) and cannot read your code. One deployment can serve several organizations and repositories, each through its own App. The control plane runs unprivileged; the Linux node runs as root because Firecracker and the Docker socket require it, and the jailer drops every VM to its own uid. Caches are a deliberate cross-job channel, so do not cache secrets. Read [Trust and isolation](https://billet.readthedocs.io/en/latest/concepts/trust-and-isolation.html) before pointing billet at anything. To report a vulnerability, email the maintainer rather than opening an issue.
+Read [Trust and isolation](https://billet.readthedocs.io/en/latest/concepts/trust-and-isolation.html) before pointing billet at anything.
+
+- **billet is not a sandbox for untrusted code,** and says so.
+- **Trust belongs to a runner pool, not to the event that started it.** Every tier is untrusted unless promoted. A trusted tier needs a workflow-restricted runner group, which billet re-checks with GitHub before every registration it mints.
+- **Fork pull requests run arbitrary code on your hardware.** They are admitted only on a backend that is a real boundary with a network of its own, or, on Docker, when you accept a shared kernel for private repositories, which billet proves with GitHub before every job; [GitHub's guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) on self-hosted runners for public repositories applies.
+- **The GitHub App cannot read your code.** For an organization it holds metadata read and self-hosted runners read and write; for a single repository, metadata read and repository administration read and write, the only grant GitHub offers for that. One deployment can serve several organizations and repositories, each through its own App.
+- **Least privilege where the platform allows it.** The control plane runs unprivileged. The Linux node runs as root because Firecracker and the Docker socket require it, and the jailer drops every VM to its own uid.
+- **Caches are shared between jobs on purpose,** so do not cache secrets.
+- **To report a vulnerability,** email the maintainer rather than opening an issue.
 
 ## Documentation
 
@@ -115,7 +159,13 @@ Terraform modules live under [`terraform/modules`](terraform/modules/billet/READ
 
 ## Alternatives
 
-Use one of these if it fits. [actions-runner-controller](https://github.com/actions/actions-runner-controller) is GitHub's own and needs Kubernetes. [terraform-aws-github-runner](https://github.com/github-aws-runners/terraform-aws-github-runner) is AWS-only. [GARM](https://github.com/cloudbase/garm) is the closest open-source multi-provider control plane, without a cache. [Ubicloud](https://github.com/ubicloud/ubicloud) is the best open reference for how a commercial runner cloud is built, under AGPL. [Actuated](https://actuated.com), [Blacksmith](https://blacksmith.sh), [Namespace](https://namespace.so), [WarpBuild](https://warpbuild.com) and [Depot](https://depot.dev) are managed products. billet is one `runs-on` label spanning bare metal, Apple Silicon and the cloud with failover between them, plus a colocated cache, in one Apache-2.0 binary with no Kubernetes; every piece of that exists somewhere in that list and the combination does not. Where one of billet's designs follows an approach someone else has published, its decision record or the [upstream references](docs/reference/upstream-references.md) cite the source.
+billet is an open source, self-hosted alternative to Blacksmith. [Blacksmith](https://blacksmith.sh), [Namespace](https://namespace.so), [WarpBuild](https://warpbuild.com), [Depot](https://depot.dev) and [Actuated](https://actuated.com) are managed products. Among open-source projects, [actions-runner-controller](https://github.com/actions/actions-runner-controller) is GitHub's own and runs on Kubernetes, [terraform-aws-github-runner](https://github.com/github-aws-runners/terraform-aws-github-runner) runs runners in AWS, and [GARM](https://github.com/cloudbase/garm) manages runners across several providers. Use one of these if it fits. What billet puts in one place is one `runs-on` label across bare metal, Apple Silicon and the cloud, with failover between them and a cache at the same site, in one Apache-2.0 binary with no Kubernetes.
+
+billet has not benchmarked any of these products. The numbers on this page compare billet's caches only with GitHub's Actions cache, a BuildKit registry cache in GHCR, and no cache. Where one of billet's designs follows an approach someone else has published, its decision record or the [upstream references](docs/reference/upstream-references.md) cite the source.
+
+Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith.
+
+The other product names here are trademarks of their owners, and billet is not affiliated with any of them.
 
 ## Contributing
 
