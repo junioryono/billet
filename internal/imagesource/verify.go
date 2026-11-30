@@ -130,7 +130,7 @@ func VerifySignature(manifest, bundleJSON []byte, p Policy) error {
 	if _, err := verifier.Verify(&b, verify.NewPolicy(
 		verify.WithArtifact(bytes.NewReader(manifest)), options...)); err != nil {
 		return fmt.Errorf("imagesource: the manifest's signature does not satisfy this "+
-			"source's policy (%s, issuer %s): %w", describeSigners(p), p.Issuer, err)
+			"source's policy (%s): %w", p.Accepted(), err)
 	}
 
 	return nil
@@ -154,14 +154,21 @@ func certificateIdentities(p Policy) ([]verify.CertificateIdentity, error) {
 	return identities, nil
 }
 
-func describeSigners(p Policy) string {
+// Accepted says which signers the policy accepts, each SAN with the repository it
+// must come from, and the issuer: every pair, so a report never names one of them
+// as the only one.
+func (p Policy) Accepted() string {
 	var b strings.Builder
 	for i, s := range p.signers() {
 		if i > 0 {
 			b.WriteString(", or ")
 		}
 		b.WriteString("identity " + s.Identity)
+		if s.SourceRepositoryURI != "" {
+			b.WriteString(" from " + s.SourceRepositoryURI)
+		}
 	}
+	b.WriteString(", issuer " + p.Issuer)
 
 	return b.String()
 }

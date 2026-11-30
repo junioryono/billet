@@ -2,6 +2,7 @@ package imagesource
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
@@ -134,5 +135,49 @@ func TestARealSignatureNeedsItsOwnHomeInThePolicy(t *testing.T) {
 	}
 	if err := VerifySignature(manifest, bundle, crossed); err == nil {
 		t.Fatal("a signature from DefaultRepo satisfied DefaultRepo's SAN paired with NextRepo")
+	}
+
+	// THE ALTERNATE IS WHAT VERIFIES HERE, so a verifier that read only the first
+	// signer would refuse it: after the transfer it is NextRepo's signatures that
+	// arrive through Also, and this is the same path with the homes swapped.
+	alternateOnly := Policy{
+		Required:            true,
+		Identity:            NextSigningIdentity,
+		Issuer:              GitHubOIDCIssuer,
+		SourceRepositoryURI: "https://github.com/" + NextRepo,
+		Also: []Signer{{
+			Identity:            DefaultSigningIdentity,
+			SourceRepositoryURI: "https://github.com/" + DefaultRepo,
+		}},
+	}
+	if err := VerifySignature(manifest, bundle, alternateOnly); err != nil {
+		t.Fatalf("a genuine signature matching only the policy's second signer was refused, "+
+			"so signatures published after the move would be too: %v", err)
+	}
+
+	crossedAlternate := alternateOnly
+	crossedAlternate.Also = []Signer{{
+		Identity:            DefaultSigningIdentity,
+		SourceRepositoryURI: "https://github.com/" + NextRepo,
+	}}
+	if err := VerifySignature(manifest, bundle, crossedAlternate); err == nil {
+		t.Fatal("a second signer's SAN was accepted with the other home's repository")
+	}
+}
+
+// WHAT A PULL ANNOUNCES IS EVERY PAIR IT ENFORCES. Printing only the first SAN
+// tells an operator the old workflow is required while both are accepted.
+func TestAcceptedNamesEverySignerWithItsRepository(t *testing.T) {
+	t.Parallel()
+
+	got := billetPolicy().Accepted()
+	for _, want := range []string{
+		DefaultSigningIdentity, "https://github.com/" + DefaultRepo,
+		NextSigningIdentity, "https://github.com/" + NextRepo,
+		GitHubOIDCIssuer,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Accepted() = %q, missing %q", got, want)
+		}
 	}
 }
