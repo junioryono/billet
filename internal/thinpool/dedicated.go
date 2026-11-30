@@ -375,7 +375,20 @@ func blkid(ctx context.Context, run Runner, name string) (map[string]string, boo
 	return fields, false, scanner.Err()
 }
 
-// readable proves a device can be read at its first and last 4 KiB.
+// probeSpan is how much of each end of a device readable reads: every signature
+// blkid probes lives in a drive's first or last MiB (a filesystem's or BlueStore's
+// or LUKS's header, LVM's label, md's 1.1 and 1.2 superblocks and btrfs's in the
+// first; GPT's backup header, md's 0.90 and 1.0 superblocks and ZFS's last labels in
+// the last).
+const probeSpan = 1 << 20
+
+// readable proves a device reads without error across the regions blkid probes.
+//
+// BLKID CANNOT SAY IT COULD NOT READ: an ext4 device with an I/O error at bytes 4096
+// to 8191 made util-linux 2.39.3's blkid -p exit 2 with nothing printed, and wipefs
+// --no-act exit 0 listing nothing, both exactly as for a blank device (measured on
+// kernel 7.0, 2026-11-30, with a device-mapper error target). So the regions are
+// read here, whole, and a failed read is could not tell.
 func readable(node, name string) error {
 	sectors, err := os.ReadFile(filepath.Join(sysfsRoot, "class", "block", name, "size"))
 	if err != nil {
@@ -383,9 +396,12 @@ func readable(node, name string) error {
 	}
 
 	n, err := strconv.ParseInt(strings.TrimSpace(string(sectors)), 10, 64)
-	if err != nil || n*512 < 4096 {
+	if err != nil || n <= 0 {
 		return fmt.Errorf("%s's size is %q sectors", name, strings.TrimSpace(string(sectors)))
 	}
+
+	size := n * 512
+	span := min(int64(probeSpan), size)
 
 	f, err := os.Open(node)
 	if err != nil {
@@ -393,10 +409,10 @@ func readable(node, name string) error {
 	}
 	defer f.Close()
 
-	buf := make([]byte, 4096)
-	for _, off := range []int64{0, n*512 - 4096} {
+	buf := make([]byte, span)
+	for _, off := range []int64{0, size - span} {
 		if _, err := f.ReadAt(buf, off); err != nil {
-			return fmt.Errorf("read %s at %d: %w", node, off, err)
+			return fmt.Errorf("read %s's %d bytes at %d: %w", node, span, off, err)
 		}
 	}
 

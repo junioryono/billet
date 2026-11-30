@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -351,5 +352,68 @@ func TestARealPreparedDrive(t *testing.T) {
 
 	if _, err := PrepareDrive(t.Context(), execRunner, filepath.Base(drive)); err == nil {
 		t.Error("a drive a pool holds was prepared again")
+	}
+}
+
+// A DRIVE THAT CANNOT BE READ IS NEVER CALLED BLANK: an ext4 loop drive whose bytes
+// 4096 to 8191 fail through a device-mapper error target, which blkid answers exactly
+// as it answers a blank drive. Opt-in with TestTheRealPool's variable.
+func TestARealDriveWithAReadErrorIsNotBlank(t *testing.T) {
+	if os.Getenv("BILLET_REAL_THINPOOL") != "1" {
+		t.Skip("BILLET_REAL_THINPOOL is unset; this test needs root and device-mapper")
+	}
+
+	dir := t.TempDir()
+	fs := loop(t, dir, "fs", 64<<20, false)
+	if _, err := execRunner(t.Context(), "mkfs.ext4", "-q", fs); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := execRunner(t.Context(), "blockdev", "--getsz", fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sectors := strings.TrimSpace(string(out))
+
+	n, err := strconv.Atoi(sectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := "billet-test-eio-" + strings.ToLower(rand.Text()[:8])
+	table := fmt.Sprintf("0 8 linear %s 0\n8 8 error\n16 %d linear %s 16", fs, n-16, fs)
+	if _, err := execRunner(t.Context(), "dmsetup", "create", name, "--table", table); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", name) })
+
+	if _, err := execRunner(t.Context(), "udevadm", "settle"); err != nil {
+		t.Fatal(err)
+	}
+
+	// BLKID ALONE WOULD CALL IT BLANK: exit 2, nothing printed.
+	if out, err := execRunner(t.Context(), "blkid", "-p", "-o", "export", "/dev/mapper/"+name); exitStatus(err) != 2 {
+		t.Logf("blkid now answers %q, %v; the rule below no longer rests on its silence", out, err)
+	}
+
+	// READ HERE, the device's own reads fail. ProveBlank would refuse a
+	// device-mapper device earlier, as made of other devices, so readable is asked
+	// directly: it is what stands between blkid's silence and a blank drive.
+	kname, err := DriveName("/dev/mapper/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := readable("/dev/"+kname, kname); err == nil || !strings.Contains(err.Error(), "input/output error") {
+		t.Errorf("a device whose superblock region fails to read was read without error: %v", err)
+	}
+
+	intact, err := DriveName(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := readable(fs, intact); err != nil {
+		t.Errorf("the intact drive beneath it could not be read: %v", err)
 	}
 }
