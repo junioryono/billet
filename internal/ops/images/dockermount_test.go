@@ -37,6 +37,16 @@ func TestARecordedMountIsJudgedByTheKernelsLine(t *testing.T) {
 		t.Fatalf("mount 102 read as %+v, %v, %v", escaped, found, err)
 	}
 
+	// THE KERNEL ESCAPES NO OTHER WHITE SPACE, so a no-break space and a carriage return
+	// are a path's own.
+	withLiteral := measuredMountinfo + "103 28 0:51 / /srv/no\u00a0break\r/pull-3/rootfs ro master:4 - ext4 /dev/loop7 ro\n"
+
+	literal, found, err := findMount([]byte(withLiteral), 103)
+	if err != nil || !found || literal.point != "/srv/no\u00a0break\r/pull-3/rootfs" || literal.source != "/dev/loop7" {
+		t.Fatalf("mount 103, whose path holds white space the kernel does not escape, read as %+v, %v, %v",
+			literal, found, err)
+	}
+
 	if _, found, err := findMount([]byte(measuredMountinfo), 7); found || err != nil {
 		t.Fatalf("an id nothing has answered %v, %v", found, err)
 	}

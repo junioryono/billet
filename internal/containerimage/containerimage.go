@@ -536,14 +536,20 @@ const MountName = "container-images.mount"
 const mountLimit = 4096
 
 // RecordMount names mnt as the mount a pull is about to take, durably, before it is
-// taken. Called only under the record's lock.
+// taken, and the state directory whose lock the pull holds. Called only under that
+// lock.
 func RecordMount(stateDir, mnt string) error {
 	if err := CheckMount(mnt); err != nil {
 		return err
 	}
 
-	_, err := durablefile.Installer{}.Install(stateDir, MountName, 0o600, func(w io.Writer) error {
-		_, err := io.WriteString(w, mnt+"\n")
+	own, err := filepath.Abs(stateDir)
+	if err != nil {
+		return fmt.Errorf("cannot resolve %s: %w", stateDir, err)
+	}
+
+	_, err = durablefile.Installer{}.Install(stateDir, MountName, 0o600, func(w io.Writer) error {
+		_, err := io.WriteString(w, own+"\n"+mnt+"\n")
 
 		return err
 	})
@@ -555,12 +561,15 @@ func RecordMount(stateDir, mnt string) error {
 }
 
 // PendingMount returns the mount a pull recorded and did not prove down. No file
-// answers false with no error; a file that cannot be read, or names something that
-// is not a pull's mount point, is an error: could not tell.
+// answers false with no error. Anything else that is not the record this process's own
+// user wrote for this state directory is an error, could not tell: a file another
+// account owns or may write, one moved here from another state directory (whose lock
+// is not the one held), or one that names something other than a pull's mount point.
+// THE STATE DIRECTORY IS THE SERVICE ACCOUNT'S, so its word is no proof; the owner is.
 func PendingMount(stateDir string) (string, bool, error) {
 	path := filepath.Join(stateDir, MountName)
 
-	body, err := regularfile.ReadFile(path, mountLimit, regularfile.Options{NoFollow: true})
+	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", false, nil
 	}
@@ -569,17 +578,42 @@ func PendingMount(stateDir string) (string, bool, error) {
 		return "", false, fmt.Errorf("cannot read %s: %w", path, err)
 	}
 
-	mnt, rest, found := bytes.Cut(body, []byte("\n"))
-	if !found || len(rest) != 0 {
-		return "", false, fmt.Errorf("%s is not one line", path)
+	defer func() { _ = f.Close() }()
+
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int64(st.Uid) != int64(mountOwner()) || info.Mode().Perm()&0o022 != 0 {
+		return "", false, fmt.Errorf("%s was not written by this pull's own user alone", path)
 	}
 
-	if err := CheckMount(string(mnt)); err != nil {
+	body, err := regularfile.ReadAllLimited(f, path, mountLimit)
+	if err != nil {
+		return "", false, err
+	}
+
+	lines := strings.Split(string(body), "\n")
+	if len(lines) != 3 || lines[2] != "" {
+		return "", false, fmt.Errorf("%s is not a state directory and a mount point", path)
+	}
+
+	own, err := filepath.Abs(stateDir)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot resolve %s: %w", stateDir, err)
+	}
+
+	if lines[0] != own {
+		return "", false, fmt.Errorf("%s was written for another state directory", path)
+	}
+
+	if err := CheckMount(lines[1]); err != nil {
 		return "", false, fmt.Errorf("%s: %w", path, err)
 	}
 
-	return string(mnt), true, nil
+	return lines[1], true, nil
 }
+
+// mountOwner is the user a mount's record must be owned by: this process's, which is
+// root for every pull that mounts.
+var mountOwner = os.Geteuid
 
 // ClearMount removes the record of a mount, once it is proved down.
 func ClearMount(stateDir string) error {

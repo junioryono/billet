@@ -31,10 +31,12 @@ var loopDevice = regexp.MustCompile(`^/dev/loop\d+$`)
 var errNotAPullsMount = errors.New("is not a mount a pull made")
 
 // findMount returns the mountinfo line of the mount whose id is id. A line it cannot
-// read is an error, never a line skipped.
+// read is an error, never a line skipped. SPLIT ON THE ASCII SPACE ALONE: the kernel
+// escapes a space, a tab, a newline and a backslash in a path and nothing else, so any
+// other white space is a path's own.
 func findMount(mountinfo []byte, id uint64) (mountEntry, bool, error) {
-	for _, line := range strings.Split(strings.TrimSpace(string(mountinfo)), "\n") {
-		fields := strings.Fields(line)
+	for _, line := range strings.Split(strings.TrimSuffix(string(mountinfo), "\n"), "\n") {
+		fields := strings.Split(line, " ")
 		if len(fields) < 10 {
 			return mountEntry{}, false, fmt.Errorf("a mountinfo line has %d fields", len(fields))
 		}

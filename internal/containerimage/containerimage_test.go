@@ -409,16 +409,57 @@ func TestTheMountRecordNamesOnlyAPullsMountPoint(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"/etc\n", "/srv/staging/pull-9/rootfs\n/srv/staging/pull-8/rootfs\n",
-		"/srv/staging/pull-9/rootfs"} {
+	own, err := filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, bad := range map[string]string{
+		"not a mount point":       own + "\n/etc\n",
+		"two mount points":        own + "\n/srv/staging/pull-9/rootfs\n/srv/staging/pull-8/rootfs\n",
+		"no newline":              own + "\n/srv/staging/pull-9/rootfs",
+		"no state directory":      "/srv/staging/pull-9/rootfs\n",
+		"another state directory": filepath.Join(own, "other") + "\n/srv/staging/pull-9/rootfs\n",
+	} {
 		if err := os.WriteFile(filepath.Join(dir, MountName), []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		if _, _, err := PendingMount(dir); err == nil {
-			t.Errorf("a record holding %q was read as one mount point", bad)
+			t.Errorf("%s: a record holding %q was read as a mount point", name, bad)
 		}
 	}
+
+	if err := os.WriteFile(filepath.Join(dir, MountName), []byte(own+"\n/srv/staging/pull-9/rootfs\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, found, err := PendingMount(dir); got != "/srv/staging/pull-9/rootfs" || !found || err != nil {
+		t.Fatalf("a record this user wrote read as %q, %v, %v", got, found, err)
+	}
+
+	// ANOTHER ACCOUNT'S RECORD, or one another may write, is no proof.
+	if err := os.Chmod(filepath.Join(dir, MountName), 0o620); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, err := PendingMount(dir); err == nil {
+		t.Error("a record its group may write was read")
+	}
+
+	if err := os.Chmod(filepath.Join(dir, MountName), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mountOwner = func() int { return os.Geteuid() + 1 }
+
+	t.Cleanup(func() { mountOwner = os.Geteuid })
+
+	if _, _, err := PendingMount(dir); err == nil {
+		t.Error("a record another user owns was read")
+	}
+
+	mountOwner = os.Geteuid
 
 	if err := ClearMount(dir); err != nil {
 		t.Fatal(err)
