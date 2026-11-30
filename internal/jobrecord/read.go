@@ -70,12 +70,17 @@ func build(ctx context.Context, a *alloc.Allocator, leaseID string, opts ReadOpt
 		return Record{}, err
 	}
 
+	// IN THE ORDER `billet jobs show --json` HAS ALWAYS READ THEM: each is a read
+	// of its own, so the order decides which of two reports committing beside the
+	// build a record can show.
+	guest := ReadGuest(ctx, a, leaseID)
+	network := ReadEgress(ctx, a, leaseID)
 	tl, unaligned := Timeline(ctx, a, rec, measured)
-	parts := Parts{Job: rec, Usage: measured, Timeline: tl, Unaligned: unaligned,
-		Guest: ReadGuest(ctx, a, leaseID), Egress: ReadEgress(ctx, a, leaseID), Tests: ReadTests(ctx, a, leaseID)}
+	parts := Parts{Job: rec, Usage: measured, Timeline: tl, Unaligned: unaligned, Guest: guest, Egress: network}
 	if opts.Window != nil {
 		parts.Window = WindowJSONOf(tl, unaligned, *opts.Window)
 	}
+	parts.Tests = ReadTests(ctx, a, leaseID)
 
 	return Build(parts), nil
 }
