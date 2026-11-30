@@ -28,13 +28,32 @@ func FirecrackerOptions(cfg *config.Config) []firecracker.Option {
 	opts := []firecracker.Option{
 		firecracker.WithLogger(slog.Default()),
 		firecracker.WithNodeName(cfg.Node.Name),
-		firecracker.WithEgress(egress.NewHost(filepath.Join(cfg.Node.StateDir, egressStateDir), slog.Default())),
+		firecracker.WithEgress(egress.NewHost(filepath.Join(cfg.Node.StateDir, egressStateDir), slog.Default(),
+			egress.WithGuestBridges(guestBridges(cfg)...))),
 	}
 	if cfg.Node.Monitoring != nil {
 		opts = append(opts, firecracker.WithJobAccounting())
 	}
 
 	return opts
+}
+
+// guestBridges are the bridges this node's guests attach to, whose networks the host's
+// guard may exempt from its storage drop.
+func guestBridges(cfg *config.Config) []string {
+	if cfg.Node == nil || cfg.Node.Firecracker == nil {
+		return nil
+	}
+
+	var names []string
+
+	for _, name := range []string{cfg.Node.Firecracker.Bridge, cfg.Node.Firecracker.UntrustedBridge} {
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+
+	return names
 }
 
 // guestMonitoring reports whether this node takes its guests' own reports

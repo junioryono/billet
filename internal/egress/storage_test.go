@@ -2,8 +2,11 @@ package egress
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -557,15 +560,51 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 			f.storageSet = storageSetOf(`{"prefix":{"addr":"10.30.0.0","len":24}}`)
 		},
 		"no set": func(f *fakeNft) { f.storageSet = "" },
-		// COULD NOT TELL: a chain nft would not list is no proof it admits anything.
-		"forward unreadable": func(f *fakeNft) {
+		// COULD NOT TELL: a table nft would not list is no proof it admits anything, and
+		// nft answers a missing table as it answers a missing set.
+		"the table unreadable": func(f *fakeNft) {
 			f.refuse = func(_ string, args []string) error {
-				if strings.Contains(strings.Join(args, " "), "chain inet billet_guard forward") {
+				if strings.Contains(strings.Join(args, " "), "list table inet billet_guard") {
 					return errors.New("Error: Could not process rule")
 				}
 
 				return nil
 			}
+		},
+		"no table": func(f *fakeNft) { f.guardTable = "-" },
+		// ONLY A HOOKED CHAIN FILTERS, AND ONLY IN A TABLE NOT SWITCHED OFF.
+		"forward on no hook": func(f *fakeNft) {
+			f.guardTable = strings.Replace(composed(f), `"name":"forward","type":"filter","hook":"forward","prio":0,`+
+				`"policy":"accept"`, `"name":"forward"`, 1)
+		},
+		"input on the forward hook": func(f *fakeNft) {
+			f.guardTable = strings.Replace(composed(f), `"name":"input","type":"filter","hook":"input"`,
+				`"name":"input","type":"filter","hook":"forward"`, 1)
+		},
+		"a table switched off": func(f *fakeNft) {
+			// AS nft 1.0.9 LISTS A DORMANT TABLE: its own name in flags (measured 2026-11-30).
+			f.guardTable = strings.Replace(composed(f), `"name":"billet_guard","handle":3}`,
+				`"name":"billet_guard","handle":3,"flags":"billet_guard"}`, 1)
+		},
+		// TOGETHER, NOT ONE BY ONE: two halves exempt the whole network, though each
+		// is a network the storage rule excludes too and neither covers it alone.
+		"an unmarked drop whose exclusions together cover the storage network": func(f *fakeNft) {
+			halves := `{"prefix":{"addr":"172.31.0.0","len":24}},{"prefix":{"addr":"10.20.0.0","len":25}},` +
+				`{"prefix":{"addr":"10.20.0.128","len":25}}`
+			f.guardForward = guardOf(guardRule0,
+				strings.Replace(unmarkedRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, halves, 1), establishedRule,
+				strings.Replace(storageRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, halves, 1))
+		},
+		"an unmarked drop whose exclusions meet across the storage network": func(f *fakeNft) {
+			halves := `{"prefix":{"addr":"172.31.0.0","len":24}},{"range":["10.20.0.0","10.20.0.99"]},` +
+				`{"range":["10.20.0.100","10.20.0.255"]}`
+			f.guardForward = guardOf(guardRule0,
+				strings.Replace(unmarkedRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, halves, 1), establishedRule,
+				strings.Replace(storageRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, halves, 1))
+		},
+		"an unmarked drop over a rate": func(f *fakeNft) {
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `{"counter"`,
+				`{"limit":{"rate":1,"burst":5,"per":"second","inv":true}},{"counter"`, 1))
 		},
 		"an element billet cannot read": func(f *fakeNft) {
 			f.storageSet = storageSetOf(`{"prefix":{"addr":"10.20.0.0","len":24}},{"elem":{"val":"x"}}`)
@@ -607,10 +646,22 @@ const (
 	refusedNoAdmit    = `has no rule "` + StorageRuleComment + `" that admits`
 	refusedUnmarked   = "does not drop all unmarked storage traffic"
 	refusedNetwork    = "admits no storage network covering 10.20.0.0/24"
-	refusedNoSet      = "could not read the host role's storage network"
-	refusedNoChain    = "could not read the host role's guest firewall chain forward"
+	refusedNoSet      = "holds no storage network (set storage_v4)"
+	refusedNoTable    = "could not read the host role's guest firewall (table inet billet_guard)"
 	refusedSetElement = "the host role's storage network could not be read"
+	refusedUnhooked   = "of type filter on the"
+	refusedFlagged    = "carries flags"
 )
+
+// composed is the listing of the guard's table f composes, for a case to change.
+func composed(f *fakeNft) string {
+	out, err := f.composedGuard()
+	if err != nil {
+		panic(err)
+	}
+
+	return string(out)
+}
 
 var guardRefusals = map[string]string{
 	"no rule in forward":         refusedNoAdmit,
@@ -618,30 +669,37 @@ var guardRefusals = map[string]string{
 	"no accept":                  refusedNoAdmit,
 	"not the set":                refusedNoAdmit,
 	"no guest networks excluded": refusedNoAdmit,
-	"an exclusion that misses this guest's network":             refusedNoAdmit,
-	"an exclusion billet cannot read":                           refusedNoAdmit,
-	"the mark compared otherwise":                               refusedNoAdmit,
-	"no unmarked drop":                                          refusedUnmarked,
-	"the unmarked drop after established flows":                 refusedUnmarked,
-	"an unmarked rule that does not drop":                       refusedUnmarked,
-	"an unmarked rule that only counts":                         refusedUnmarked,
-	"an unmarked drop of new connections only":                  refusedUnmarked,
-	"an unmarked drop on one interface":                         refusedUnmarked,
-	"an unmarked drop of some of the ports":                     refusedUnmarked,
-	"an unmarked drop with no port match":                       refusedUnmarked,
-	"an accept before the unmarked drop":                        refusedUnmarked,
-	"a return before the unmarked drop":                         refusedUnmarked,
-	"a statement billet cannot read before the unmarked drop":   refusedUnmarked,
-	"an iptables rule before the unmarked drop":                 refusedUnmarked,
-	"an unmarked drop excluding the storage network":            refusedUnmarked,
-	"an unmarked drop excluding what the storage rule does not": refusedUnmarked,
-	"a jump before the unmarked drop":                           refusedUnmarked,
-	"an unmarked rule that matches the mark":                    refusedUnmarked,
-	"a smaller network":                                         refusedNetwork,
-	"another network":                                           refusedNetwork,
-	"no set":                                                    refusedNoSet,
-	"forward unreadable":                                        refusedNoChain,
-	"an element billet cannot read":                             refusedSetElement,
+	"an exclusion that misses this guest's network":                        refusedNoAdmit,
+	"an exclusion billet cannot read":                                      refusedNoAdmit,
+	"the mark compared otherwise":                                          refusedNoAdmit,
+	"no unmarked drop":                                                     refusedUnmarked,
+	"the unmarked drop after established flows":                            refusedUnmarked,
+	"an unmarked rule that does not drop":                                  refusedUnmarked,
+	"an unmarked rule that only counts":                                    refusedUnmarked,
+	"an unmarked drop of new connections only":                             refusedUnmarked,
+	"an unmarked drop on one interface":                                    refusedUnmarked,
+	"an unmarked drop of some of the ports":                                refusedUnmarked,
+	"an unmarked drop with no port match":                                  refusedUnmarked,
+	"an accept before the unmarked drop":                                   refusedUnmarked,
+	"a return before the unmarked drop":                                    refusedUnmarked,
+	"a statement billet cannot read before the unmarked drop":              refusedUnmarked,
+	"an iptables rule before the unmarked drop":                            refusedUnmarked,
+	"an unmarked drop excluding the storage network":                       refusedUnmarked,
+	"an unmarked drop excluding what the storage rule does not":            refusedUnmarked,
+	"a jump before the unmarked drop":                                      refusedUnmarked,
+	"an unmarked rule that matches the mark":                               refusedUnmarked,
+	"a smaller network":                                                    refusedNetwork,
+	"another network":                                                      refusedNetwork,
+	"no set":                                                               refusedNoSet,
+	"the table unreadable":                                                 refusedNoTable,
+	"no table":                                                             refusedNoTable,
+	"forward on no hook":                                                   refusedUnhooked,
+	"input on the forward hook":                                            refusedUnhooked,
+	"a table switched off":                                                 refusedFlagged,
+	"an unmarked drop whose exclusions together cover the storage network": refusedUnmarked,
+	"an unmarked drop whose exclusions meet across the storage network":    refusedUnmarked,
+	"an unmarked drop over a rate":                                         refusedUnmarked,
+	"an element billet cannot read":                                        refusedSetElement,
 }
 
 // A SET COVERS A NETWORK WITH ONE ELEMENT THAT HOLDS ALL OF IT, in any of the three
@@ -649,11 +707,22 @@ var guardRefusals = map[string]string{
 func TestAStorageSetIsReadInEveryShapeNftLists(t *testing.T) {
 	t.Parallel()
 
-	held, err := setIntervals([]byte(storageSetOf(`"10.22.0.5",{"prefix":{"addr":"10.20.0.0","len":24}},` +
-		`{"range":["10.40.0.0","10.41.255.255"]}`)))
-	if err != nil {
+	var doc nftDocument
+	if err := json.Unmarshal([]byte(storageSetOf(`"10.22.0.5",{"prefix":{"addr":"10.20.0.0","len":24}},`+
+		`{"range":["10.40.0.0","10.41.255.255"]}`)), &doc); err != nil {
 		t.Fatal(err)
 	}
+
+	doc.Nftables = append(doc.Nftables, map[string]json.RawMessage{
+		"table": json.RawMessage(`{"family":"inet","name":"billet_guard"}`),
+	})
+
+	g, err := guardTableStorage(doc)
+	if err != nil || !g.found {
+		t.Fatalf("the set was not read (found %v): %v", g.found, err)
+	}
+
+	held := g.held
 
 	for p, want := range map[string]bool{
 		"10.22.0.5/32":   true,
@@ -868,10 +937,12 @@ const (
 	guardTableEntry = `{"table":{"family":"inet","name":"billet_guard","handle":3}}`
 	forwardChain    = `{"chain":{"family":"inet","table":"billet_guard","name":"forward","handle":1,"type":"filter",` +
 		`"hook":"forward","prio":0,"policy":"accept"}}`
+	inputChain = `{"chain":{"family":"inet","table":"billet_guard","name":"input","handle":2,"type":"filter",` +
+		`"hook":"input","prio":0,"policy":"accept"}}`
 )
 
 func guardTableOf(entries ...string) string {
-	return guardListing(guardTableEntry, forwardChain, entries...)
+	return guardListing(guardTableEntry, forwardChain+`,`+inputChain, entries...)
 }
 
 // guardListing is a listing of the guard's table with table and chain as its table's and
@@ -1088,5 +1159,115 @@ func TestTheRolesGuardDropsEveryVethsUnmarkedStorage(t *testing.T) {
 		closes < 0 {
 		t.Fatalf("the veths' drop is used at %d; forward at %d, established at %d, its block opened at %d", at,
 			forward, established, opens)
+	}
+}
+
+// THE UNMARKED DROP EXEMPTS PART OF A STORAGE NETWORK ONLY WHERE THAT PART IS ONE OF THE
+// NODE'S OWN GUEST NETWORKS, read from its bridges, never because the storage rule
+// excludes it too: a /25 of the storage network both rules exclude refuses on a node
+// with no bridge there, proves on one whose bridge holds it, refuses where that bridge
+// cannot be read, and two bridges that together hold all of it still refuse.
+func TestTheUnmarkedDropExemptsOnlyTheNodesOwnGuestNetworks(t *testing.T) {
+	t.Parallel()
+
+	sharing := func(extra string) *fakeNft {
+		f := guardAdmitting()
+		both := `{"prefix":{"addr":"172.31.0.0","len":24}},` + extra
+		f.guard = guardOf(guardRule0, strings.Replace(storageRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, both, 1))
+		f.guardForward = guardOf(guardRule0,
+			strings.Replace(unmarkedRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, both, 1), establishedRule,
+			strings.Replace(storageRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, both, 1))
+
+		return f
+	}
+
+	half := `{"prefix":{"addr":"10.20.0.128","len":25}}`
+	halves := `{"prefix":{"addr":"10.20.0.0","len":25}},` + half
+
+	for _, c := range []struct {
+		name    string
+		f       *fakeNft
+		bridges map[string]string // a bridge's address, or "" for one that cannot be read
+		want    string            // "" is a proof
+	}{
+		{name: "a shared exclusion no bridge holds", f: sharing(half), want: refusedUnmarked},
+		{name: "a shared exclusion a bridge holds", f: sharing(half), bridges: map[string]string{"br1": "10.20.0.129/25"}},
+		{
+			name: "a bridge that cannot be read", f: sharing(half), bridges: map[string]string{"br1": ""},
+			want: "could not read the guest network of bridge br1",
+		},
+		{
+			name: "two bridges that hold all of it", f: sharing(halves),
+			bridges: map[string]string{"br1": "10.20.0.1/25", "br2": "10.20.0.129/25"}, want: refusedUnmarked,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			// THROUGH THE OPTION THE NODE IS BUILT WITH, so one that told the host nothing
+			// fails here.
+			h := NewHost(filepath.Join(t.TempDir(), "egress"), slog.Default(), WithRunner(c.f.run),
+				WithGateway(func(name string) (netip.Prefix, error) {
+					addr, ok := c.bridges[name]
+
+					switch {
+					case !ok:
+						return netip.MustParsePrefix("127.0.0.1/8"), nil
+					case addr == "":
+						return netip.Prefix{}, errors.New("no such device")
+					}
+
+					return netip.MustParsePrefix(addr), nil
+				}),
+				WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
+				WithConnectionForget(func(uint32) error { return nil }),
+				WithGuestBridges(slices.Sorted(maps.Keys(c.bridges))...))
+			t.Cleanup(h.Close)
+			h.Prepare(t.Context())
+
+			if err := h.Ready(); err != nil {
+				t.Fatalf("not ready: %v", err)
+			}
+
+			err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...))
+
+			switch {
+			case c.want == "" && err != nil:
+				t.Fatalf("refused: %v", err)
+			case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+				t.Fatalf("Attach = %v, want a refusal saying %q", err, c.want)
+			}
+		})
+	}
+}
+
+// THE GUARD IS READ IN ONE LISTING OF ITS TABLE AND NOTHING ELSE, so the chains, rules and
+// set it is proved by are ones one transaction wrote together, never two generations of
+// it read a moment apart.
+func TestTheGuardIsProvedFromOneListing(t *testing.T) {
+	t.Parallel()
+
+	listing := composed(guardAdmitting())
+
+	var calls []string
+
+	run := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		call := strings.Join(args, " ")
+		calls = append(calls, call)
+
+		if call != "-j list table inet billet_guard" || len(calls) > 1 {
+			return nil, fmt.Errorf("a read the proof must not make: %q", call)
+		}
+
+		return []byte(listing), nil
+	}
+
+	if err := checkStorageGuard(t.Context(), run, BridgePort, cephNet, netip.MustParsePrefix("172.31.0.0/24"),
+		nil); err != nil {
+		t.Fatalf("a whole guard read in one listing was refused: %v", err)
+	}
+
+	if len(calls) != 1 {
+		t.Errorf("the proof made %d reads (%q), want one listing of the table", len(calls), calls)
 	}
 }
