@@ -49,6 +49,16 @@ func decideShare(plan configEdit, identity GitHubBlock, named string, newApp boo
 		return "", err
 	}
 
+	// A REPOSITORY ANOTHER TARGET ALREADY SERVES gains a tier, not a second target,
+	// wherever either entry would share an App: config refuses that pair, so it is
+	// refused here, before a key is reserved or GitHub is asked, on the path that
+	// creates an App as on the one that shares one. Two entries each holding an App
+	// of their own still load, as before `app:` existed.
+	if other, sharing := servedBy(blocks, identity); other != "" && (holder != "" || sharing) {
+		return "", fmt.Errorf("%s is already served by target %s; give that target another tier rather than "+
+			"the repository a second target", identity.Repository, other)
+	}
+
 	switch {
 	// AN APP OTHER TARGETS SHARE IS NOT REPLACED HERE: they would resolve to the new
 	// App, which is installed on none of their repositories, and every one of them
@@ -60,12 +70,6 @@ func decideShare(plan configEdit, identity GitHubBlock, named string, newApp boo
 				"App, or share another, then run this again", identity.targetName(), strings.Join(sharers, ", "),
 				identity.targetName(), identity.targetName())
 		}
-
-	// A REPOSITORY ANOTHER TARGET ALREADY SERVES gains a tier, not a second target:
-	// config refuses the pair, so it is refused here before GitHub is asked.
-	case servedBy(blocks, identity) != "":
-		return "", fmt.Errorf("%s is already served by target %s; give that target another tier rather than "+
-			"the repository a second target", identity.Repository, servedBy(blocks, identity))
 
 	// A TARGET ALREADY SHARING ONE APP IS NOT MOVED ONTO ANOTHER: the installation
 	// it leaves was verified for its needs and the one it joins was not.
@@ -178,16 +182,17 @@ func readTargetBlocks(raw []byte) ([]targetBlock, error) {
 	return blocks, nil
 }
 
-// servedBy names another target that already serves the block's repository, or "".
-func servedBy(blocks []targetBlock, identity GitHubBlock) string {
+// servedBy names another target that already serves the block's repository, or "",
+// and whether that target shares an App.
+func servedBy(blocks []targetBlock, identity GitHubBlock) (string, bool) {
 	for _, block := range blocks {
 		if block.name != identity.targetName() && block.doc.Repository != "" &&
 			strings.EqualFold(block.doc.Repository, identity.Repository) {
-			return block.name
+			return block.name, block.doc.App != ""
 		}
 	}
 
-	return ""
+	return "", false
 }
 
 // sharersOf names every target whose `app` is the named one.
