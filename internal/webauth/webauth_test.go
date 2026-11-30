@@ -2,6 +2,7 @@ package webauth
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -266,4 +267,11 @@ func TestThePKCEChallengeIsS256(t *testing.T) {
 		"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" {
 		t.Errorf("challenge = %q", got)
 	}
+}
+
+// contextWithCancel is a context of the test's own that the test ends early.
+func contextWithCancel(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+
+	return context.WithCancel(t.Context())
 }

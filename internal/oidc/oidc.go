@@ -1,0 +1,626 @@
+// Package oidc is the control plane's trust in an OpenID Connect issuer it is
+// configured with (ADR-035): verifying a token the issuer signed, and signing a
+// person in through the issuer in a browser. It is generic: no provider is
+// named, and nothing a provider adds beyond OpenID Connect Discovery and the
+// authorization code flow with PKCE is read.
+//
+// THREE ANSWERS, NEVER TWO. A token is accepted, refused (ErrRefused: not this
+// issuer's, expired, the wrong audience, a bad signature), or could not be
+// checked (ErrUnavailable: the issuer's discovery document or keys could not be
+// read). A request on a token that could not be checked is refused as surely as
+// one on a token that was refused; it is only reported differently.
+package oidc
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/golang-jwt/jwt/v4"
+)
+
+// The two failures a token can meet.
+var (
+	// ErrRefused is a token this issuer does not vouch for.
+	ErrRefused = errors.New("oidc: the token is not one this issuer vouches for")
+	// ErrUnavailable is an issuer that could not be asked: its discovery document
+	// or its keys could not be read. Could-not-tell, never yes.
+	ErrUnavailable = errors.New("oidc: the issuer could not be asked")
+)
+
+// The bounds every exchange with an issuer is held to.
+const (
+	maxTokenBytes    = 16 << 10
+	maxDocumentBytes = 1 << 20
+	requestTimeout   = 10 * time.Second
+	// discoveryLife is how long a discovery document is trusted before it is read
+	// again, and keyRefetchEvery the least time between two reads of the keys a
+	// token naming an unknown key may cause.
+	discoveryLife   = time.Hour
+	keyRefetchEvery = time.Minute
+	// leeway is the clock skew an expiry and a not-before are given.
+	leeway = time.Minute
+)
+
+// algorithms is every signature this package accepts: asymmetric only, so a
+// public key can never be used as a shared secret, and never none.
+var algorithms = []string{"RS256", "ES256", "EdDSA"}
+
+// Secret is an issuer's client secret. It renders as [redacted] on every path
+// but Reveal.
+type Secret string
+
+// Reveal is the secret itself, for the token request that sends it.
+func (s Secret) Reveal() string { return string(s) }
+
+// String, GoString, LogValue and MarshalText keep the secret out of every
+// rendering.
+func (s Secret) String() string { return "[redacted]" }
+
+// GoString is %#v.
+func (s Secret) GoString() string { return "[redacted]" }
+
+// LogValue is slog's.
+func (s Secret) LogValue() slog.Value { return slog.StringValue("[redacted]") }
+
+// MarshalText is what encoding/json writes.
+func (s Secret) MarshalText() ([]byte, error) { return []byte("[redacted]"), nil }
+
+// Config is one issuer as the configuration names it.
+type Config struct {
+	Issuer   string
+	Audience string
+	// ClientID and Secret are for signing a person in through a browser; a
+	// bearer token needs neither.
+	ClientID string
+	Secret   Secret
+	// ClaimName and ClaimValue, when set, are a claim a token must carry: a
+	// string equal to the value, or a list holding it.
+	ClaimName  string
+	ClaimValue string
+}
+
+// Claims is what a verified token says of its subject.
+type Claims struct {
+	Subject string
+	Name    string
+	Expiry  time.Time
+	// Nonce is the token's nonce, which a browser sign-in compares with its own.
+	Nonce string
+}
+
+// Issuer is one configured issuer: its configuration, an HTTP client of its own
+// that follows no redirect, and what it last read of the issuer.
+type Issuer struct {
+	cfg    Config
+	client *http.Client
+
+	mu         sync.Mutex
+	discovery  *discovery
+	readAt     time.Time
+	keys       map[string]crypto.PublicKey
+	keysReadAt time.Time
+}
+
+// discovery is what this package reads of an issuer's discovery document.
+type discovery struct {
+	Issuer        string `json:"issuer"`
+	JWKSURI       string `json:"jwks_uri"`
+	Authorization string `json:"authorization_endpoint"`
+	Token         string `json:"token_endpoint"`
+}
+
+// New is an issuer that has read nothing yet.
+func New(cfg Config) *Issuer {
+	return &Issuer{cfg: cfg, client: &http.Client{
+		Timeout: requestTimeout,
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: requestTimeout, KeepAlive: 30 * time.Second}).DialContext,
+			TLSHandshakeTimeout:   requestTimeout,
+			ResponseHeaderTimeout: requestTimeout,
+			IdleConnTimeout:       90 * time.Second,
+			MaxIdleConns:          4,
+			ForceAttemptHTTP2:     true,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}
+}
+
+// Name is the issuer's identifier, as configured.
+func (i *Issuer) Name() string { return i.cfg.Issuer }
+
+// CanSignIn says the issuer was given a client to sign people in through.
+func (i *Issuer) CanSignIn() bool { return i.cfg.ClientID != "" }
+
+// IssuerOf is the iss a token claims, read without verifying anything, so the
+// edge can choose which configured issuer to ask. A token too large, or not
+// three base64url parts whose middle names an issuer, claims nothing.
+func IssuerOf(raw string) (string, bool) {
+	if len(raw) > maxTokenBytes {
+		return "", false
+	}
+
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return "", false
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", false
+	}
+
+	var claims struct {
+		Issuer string `json:"iss"`
+	}
+	if json.Unmarshal(payload, &claims) != nil || claims.Issuer == "" {
+		return "", false
+	}
+
+	return claims.Issuer, true
+}
+
+// Verify checks a token this issuer signed, at now: its signature under one of
+// the issuer's keys by an asymmetric algorithm, its issuer exactly, its
+// audience, its expiry and not-before with a minute's leeway, a subject, and the
+// required claim. ErrRefused and ErrUnavailable are the two failures.
+func (i *Issuer) Verify(ctx context.Context, raw string, now time.Time) (Claims, error) {
+	if len(raw) > maxTokenBytes {
+		return Claims{}, fmt.Errorf("%w: the token is larger than %d bytes", ErrRefused, maxTokenBytes)
+	}
+
+	var unavailable error
+
+	keyfunc := func(t *jwt.Token) (any, error) {
+		kid, _ := t.Header["kid"].(string)
+
+		key, err := i.key(ctx, kid, now)
+		if err != nil {
+			unavailable = err
+
+			return nil, err
+		}
+
+		if !keyFits(t.Method.Alg(), key) {
+			return nil, fmt.Errorf("the key does not fit the algorithm %s", t.Method.Alg())
+		}
+
+		return key, nil
+	}
+
+	claims := jwt.MapClaims{}
+	parser := jwt.NewParser(jwt.WithValidMethods(algorithms), jwt.WithoutClaimsValidation())
+	if _, err := parser.ParseWithClaims(raw, claims, keyfunc); err != nil {
+		if unavailable != nil && errors.Is(unavailable, ErrUnavailable) {
+			return Claims{}, unavailable
+		}
+
+		return Claims{}, fmt.Errorf("%w: the signature does not verify", ErrRefused)
+	}
+
+	return i.judge(claims, now)
+}
+
+// judge checks a verified token's claims.
+func (i *Issuer) judge(c jwt.MapClaims, now time.Time) (Claims, error) {
+	iss, _ := c["iss"].(string)
+	sub, _ := c["sub"].(string)
+
+	switch {
+	case iss != i.cfg.Issuer:
+		return Claims{}, fmt.Errorf("%w: it was issued by another issuer", ErrRefused)
+	case !audienceHolds(c["aud"], i.cfg.Audience):
+		return Claims{}, fmt.Errorf("%w: it is not for this audience", ErrRefused)
+	case sub == "":
+		return Claims{}, fmt.Errorf("%w: it names no subject", ErrRefused)
+	}
+
+	exp, ok := numericTime(c["exp"])
+	if !ok {
+		return Claims{}, fmt.Errorf("%w: it has no expiry", ErrRefused)
+	}
+	if !now.Before(exp.Add(leeway)) {
+		return Claims{}, fmt.Errorf("%w: it expired", ErrRefused)
+	}
+	if nbf, ok := numericTime(c["nbf"]); ok && now.Add(leeway).Before(nbf) {
+		return Claims{}, fmt.Errorf("%w: it is not valid yet", ErrRefused)
+	}
+	if _, present := c["nbf"]; present {
+		if _, ok := numericTime(c["nbf"]); !ok {
+			return Claims{}, fmt.Errorf("%w: its not-before is not a time", ErrRefused)
+		}
+	}
+
+	if i.cfg.ClaimName != "" && !claimHolds(c[i.cfg.ClaimName], i.cfg.ClaimValue) {
+		return Claims{}, fmt.Errorf("%w: it does not carry the required claim", ErrRefused)
+	}
+
+	name, _ := c["name"].(string)
+	if name == "" {
+		name, _ = c["preferred_username"].(string)
+	}
+	nonce, _ := c["nonce"].(string)
+
+	return Claims{Subject: sub, Name: name, Expiry: exp, Nonce: nonce}, nil
+}
+
+// numericTime is a JSON number of seconds since the epoch.
+func numericTime(v any) (time.Time, bool) {
+	f, ok := v.(float64)
+	if !ok || f <= 0 || f > 1<<40 {
+		return time.Time{}, false
+	}
+
+	return time.Unix(int64(f), 0).UTC(), true
+}
+
+// audienceHolds says aud, a string or a list of strings, names want.
+func audienceHolds(aud any, want string) bool {
+	switch a := aud.(type) {
+	case string:
+		return a == want
+	case []any:
+		for _, v := range a {
+			if s, ok := v.(string); ok && s == want {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// claimHolds says a claim is the string want, or a list holding it.
+func claimHolds(v any, want string) bool {
+	return audienceHolds(v, want)
+}
+
+// keyFits says a key is the kind the algorithm signs with, so a token cannot
+// choose an algorithm that reads the key as something else.
+func keyFits(alg string, key crypto.PublicKey) bool {
+	switch k := key.(type) {
+	case *rsa.PublicKey:
+		return alg == "RS256" && k.N.BitLen() >= 2048
+	case *ecdsa.PublicKey:
+		return alg == "ES256" && k.Curve == elliptic.P256()
+	case ed25519.PublicKey:
+		return alg == "EdDSA"
+	}
+
+	return false
+}
+
+// key is the issuer's key named kid. An unknown kid reads the keys again, at
+// most once a minute, since the issuer may have rotated; a token naming no kid
+// is accepted only from an issuer with one key.
+func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.PublicKey, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	if k, ok := i.pick(kid); ok {
+		return k, nil
+	}
+
+	if i.keys != nil && now.Sub(i.keysReadAt) < keyRefetchEvery {
+		return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
+	}
+
+	if err := i.readKeys(ctx, now); err != nil {
+		return nil, err
+	}
+
+	if k, ok := i.pick(kid); ok {
+		return k, nil
+	}
+
+	return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
+}
+
+// pick is the key kid names, or the one key when kid is empty.
+func (i *Issuer) pick(kid string) (crypto.PublicKey, bool) {
+	if kid == "" {
+		if len(i.keys) != 1 {
+			return nil, false
+		}
+		for _, k := range i.keys {
+			return k, true
+		}
+	}
+
+	k, ok := i.keys[kid]
+
+	return k, ok
+}
+
+// readKeys reads the issuer's keys through its discovery document. Called with
+// i.mu held.
+func (i *Issuer) readKeys(ctx context.Context, now time.Time) error {
+	d, err := i.discover(ctx, now)
+	if err != nil {
+		return err
+	}
+
+	body, err := i.fetch(ctx, d.JWKSURI)
+	if err != nil {
+		return err
+	}
+
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
+	}
+	if err := json.Unmarshal(body, &set); err != nil || set.Keys == nil {
+		return fmt.Errorf("%w: the issuer's keys are not a JSON Web Key Set", ErrUnavailable)
+	}
+
+	keys := map[string]crypto.PublicKey{}
+	for _, raw := range set.Keys {
+		kid, key, ok := parseJWK(raw)
+		if ok {
+			keys[kid] = key
+		}
+	}
+
+	i.keys, i.keysReadAt = keys, now
+
+	return nil
+}
+
+// discoveryOf is the discovery document, read again past its life. Called with
+// i.mu held.
+func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error) {
+	if i.discovery != nil && now.Sub(i.readAt) < discoveryLife {
+		return i.discovery, nil
+	}
+
+	body, err := i.fetch(ctx, strings.TrimSuffix(i.cfg.Issuer, "/")+"/.well-known/openid-configuration")
+	if err != nil {
+		return nil, err
+	}
+
+	var d discovery
+	if err := json.Unmarshal(body, &d); err != nil {
+		return nil, fmt.Errorf("%w: the issuer's discovery document is not JSON", ErrUnavailable)
+	}
+
+	// THE DOCUMENT MUST NAME THIS ISSUER, EXACTLY, AND HTTPS ENDPOINTS: a document
+	// that names another is not this issuer's, whoever served it.
+	switch {
+	case d.Issuer != i.cfg.Issuer:
+		return nil, fmt.Errorf("%w: the issuer's discovery document names another issuer", ErrUnavailable)
+	case !isHTTPS(d.JWKSURI):
+		return nil, fmt.Errorf("%w: the issuer's keys are not served over https", ErrUnavailable)
+	}
+
+	i.discovery, i.readAt = &d, now
+
+	return &d, nil
+}
+
+// isHTTPS says a URL is absolute https with a host.
+func isHTTPS(raw string) bool {
+	u, err := url.Parse(raw)
+
+	return err == nil && u.Scheme == "https" && u.Hostname() != ""
+}
+
+// fetch reads one document from the issuer, bounded, refusing any status but
+// 200. Every failure is ErrUnavailable, and nothing the issuer wrote is quoted.
+func (i *Issuer) fetch(ctx context.Context, endpoint string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("%w: a request to it could not be built", ErrUnavailable)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "billet")
+
+	resp, err := i.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: it did not answer", ErrUnavailable)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: it answered %d", ErrUnavailable, resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDocumentBytes+1))
+	if err != nil || len(body) > maxDocumentBytes {
+		return nil, fmt.Errorf("%w: its answer broke off or was too large", ErrUnavailable)
+	}
+
+	return body, nil
+}
+
+// parseJWK is one key of a set, false for a key this package does not verify
+// with: one that is not for signing, or of a type or curve it does not accept.
+func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, bool) {
+	var k struct {
+		Kty string `json:"kty"`
+		Kid string `json:"kid"`
+		Use string `json:"use"`
+		Crv string `json:"crv"`
+		N   string `json:"n"`
+		E   string `json:"e"`
+		X   string `json:"x"`
+		Y   string `json:"y"`
+	}
+	if json.Unmarshal(raw, &k) != nil || (k.Use != "" && k.Use != "sig") {
+		return "", nil, false
+	}
+
+	b := func(s string) []byte {
+		v, err := base64.RawURLEncoding.DecodeString(s)
+		if err != nil {
+			return nil
+		}
+
+		return v
+	}
+
+	switch k.Kty {
+	case "RSA":
+		n, e := b(k.N), b(k.E)
+		if len(n) == 0 || len(e) == 0 || len(e) > 4 {
+			return "", nil, false
+		}
+		exp := int(new(big.Int).SetBytes(e).Int64())
+		if exp < 3 {
+			return "", nil, false
+		}
+
+		return k.Kid, &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exp}, true
+	case "EC":
+		x, y := b(k.X), b(k.Y)
+		if k.Crv != "P-256" || len(x) != 32 || len(y) != 32 {
+			return "", nil, false
+		}
+		key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, x...), y...))
+		if err != nil {
+			return "", nil, false
+		}
+
+		return k.Kid, key, true
+	case "OKP":
+		x := b(k.X)
+		if k.Crv != "Ed25519" || len(x) != ed25519.PublicKeySize {
+			return "", nil, false
+		}
+
+		return k.Kid, ed25519.PublicKey(x), true
+	}
+
+	return "", nil, false
+}
+
+// AuthorizeURL is where a browser is sent to sign in through the issuer, with a
+// state, a nonce and a PKCE challenge the callback answers. ErrUnavailable is an
+// issuer whose discovery document could not be read.
+func (i *Issuer) AuthorizeURL(ctx context.Context, redirect, state, nonce, challenge string, now time.Time,
+) (string, error) {
+	i.mu.Lock()
+	d, err := i.discover(ctx, now)
+	i.mu.Unlock()
+
+	if err != nil {
+		return "", err
+	}
+	if !isHTTPS(d.Authorization) {
+		return "", fmt.Errorf("%w: the issuer's authorization endpoint is not https", ErrUnavailable)
+	}
+
+	q := url.Values{}
+	q.Set("response_type", "code")
+	q.Set("client_id", i.cfg.ClientID)
+	q.Set("redirect_uri", redirect)
+	q.Set("scope", "openid profile")
+	q.Set("state", state)
+	q.Set("nonce", nonce)
+	q.Set("code_challenge", challenge)
+	q.Set("code_challenge_method", "S256")
+
+	sep := "?"
+	if strings.Contains(d.Authorization, "?") {
+		sep = "&"
+	}
+
+	return d.Authorization + sep + q.Encode(), nil
+}
+
+// Exchange trades an authorisation code for the issuer's ID token and verifies
+// it, its nonce included. A code the issuer refuses, and a token that does not
+// verify, are ErrRefused; an issuer that cannot be asked is ErrUnavailable.
+func (i *Issuer) Exchange(ctx context.Context, code, redirect, verifier, nonce string, now time.Time,
+) (Claims, error) {
+	i.mu.Lock()
+	d, err := i.discover(ctx, now)
+	i.mu.Unlock()
+
+	if err != nil {
+		return Claims{}, err
+	}
+	if !isHTTPS(d.Token) {
+		return Claims{}, fmt.Errorf("%w: the issuer's token endpoint is not https", ErrUnavailable)
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", redirect)
+	form.Set("client_id", i.cfg.ClientID)
+	form.Set("client_secret", i.cfg.Secret.Reveal())
+	form.Set("code_verifier", verifier)
+
+	raw, err := i.postToken(ctx, d.Token, form)
+	if err != nil {
+		return Claims{}, err
+	}
+
+	claims, err := i.Verify(ctx, raw, now)
+	if err != nil {
+		return Claims{}, err
+	}
+	if nonce == "" || claims.Nonce != nonce {
+		return Claims{}, fmt.Errorf("%w: its nonce is not this sign-in's", ErrRefused)
+	}
+
+	return claims, nil
+}
+
+// postToken posts a token request and answers its id_token.
+func (i *Issuer) postToken(ctx context.Context, endpoint string, form url.Values) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", fmt.Errorf("%w: a request to it could not be built", ErrUnavailable)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", "billet")
+
+	resp, err := i.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("%w: it did not answer", ErrUnavailable)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDocumentBytes+1))
+	switch {
+	case err != nil || len(body) > maxDocumentBytes:
+		return "", fmt.Errorf("%w: its answer broke off or was too large", ErrUnavailable)
+	case resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized:
+		return "", fmt.Errorf("%w: the issuer refused the authorisation code", ErrRefused)
+	case resp.StatusCode != http.StatusOK:
+		return "", fmt.Errorf("%w: it answered %d", ErrUnavailable, resp.StatusCode)
+	}
+
+	var got struct {
+		IDToken string `json:"id_token"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil || got.IDToken == "" {
+		return "", fmt.Errorf("%w: its answer carries no ID token", ErrUnavailable)
+	}
+
+	return got.IDToken, nil
+}

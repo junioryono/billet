@@ -1,0 +1,217 @@
+package github
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// signInGitHub is GitHub's token endpoint and the reads a person's token makes,
+// as the probe recorded them (docs/reference/records/sign-in.md).
+type signInGitHub struct {
+	srv *httptest.Server
+	// repos is how many repositories the one installation holds for the person.
+	repos      int
+	tokenBody  string
+	userStatus int
+	asked      atomic.Int64
+	gotForm    url.Values
+}
+
+func newSignInGitHub(t *testing.T) *signInGitHub {
+	t.Helper()
+
+	g := &signInGitHub{repos: 3, userStatus: http.StatusOK,
+		tokenBody: `{"access_token":"ghu_person","expires_in":28800,"refresh_token":"ghr_person",` +
+			`"refresh_token_expires_in":15897600,"token_type":"bearer","scope":""}`}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
+		g.asked.Add(1)
+		_ = r.ParseForm()
+		g.gotForm = r.PostForm
+		_, _ = w.Write([]byte(g.tokenBody))
+	})
+	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
+		g.asked.Add(1)
+		if !g.authorised(r) || g.userStatus != http.StatusOK {
+			w.WriteHeader(max(g.userStatus, http.StatusUnauthorized))
+			return
+		}
+		_, _ = w.Write([]byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
+	})
+	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, r *http.Request) {
+		g.asked.Add(1)
+		if !g.authorised(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"total_count":1,"installations":[{"id":77}]}`))
+	})
+	mux.HandleFunc("GET /user/installations/77/repositories", func(w http.ResponseWriter, r *http.Request) {
+		g.asked.Add(1)
+		if !g.authorised(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		var names []map[string]string
+		for i := (page - 1) * signInPage; i < min(page*signInPage, g.repos); i++ {
+			names = append(names, map[string]string{"full_name": fmt.Sprintf("acme/repo-%d", i)})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": g.repos, "repositories": names})
+	})
+	g.srv = httptest.NewServer(mux)
+	t.Cleanup(g.srv.Close)
+
+	return g
+}
+
+func (g *signInGitHub) authorised(r *http.Request) bool {
+	return r.Header.Get("Authorization") == "Bearer ghu_person"
+}
+
+func (g *signInGitHub) auth() *UserAuth {
+	return NewUserAuthAt(g.srv.URL, g.srv.URL, "Iv23li", ClientSecret("the-client-secret"))
+}
+
+// THE AUTHORIZE URL ASKS FOR THE SIGN-IN APP WITH STATE AND A PKCE CHALLENGE.
+func TestTheAuthorizeURLCarriesStateAndChallenge(t *testing.T) {
+	t.Parallel()
+
+	u, err := url.Parse(NewUserAuth("Iv23li", "s").AuthorizeURL("https://b.example/auth/github/callback", "st", "ch"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if u.Host != "github.com" || u.Path != "/login/oauth/authorize" || q.Get("client_id") != "Iv23li" ||
+		q.Get("state") != "st" || q.Get("code_challenge") != "ch" || q.Get("code_challenge_method") != "S256" ||
+		q.Get("redirect_uri") != "https://b.example/auth/github/callback" || q.Has("client_secret") {
+		t.Errorf("authorize URL = %s", u)
+	}
+}
+
+// AN EXCHANGE SENDS THE CODE, THE VERIFIER AND THE CLIENT'S SECRET, and answers
+// the person's tokens with their expiries on the given clock.
+func TestAnExchangeAnswersThePersonsTokens(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	now := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+	tok, err := g.auth().Exchange(t.Context(), "the-code", "https://b.example/cb", "the-verifier", now)
+	if err != nil {
+		t.Fatalf("Exchange: %v", err)
+	}
+	if tok.Access != "ghu_person" || tok.Refresh != "ghr_person" || !tok.ExpiresAt.Equal(now.Add(8*time.Hour)) ||
+		!tok.RefreshExpiresAt.Equal(now.Add(15897600*time.Second)) {
+		t.Errorf("token = %+v", tok)
+	}
+	f := g.gotForm
+	if f.Get("code") != "the-code" || f.Get("code_verifier") != "the-verifier" || f.Get("client_id") != "Iv23li" ||
+		f.Get("client_secret") != "the-client-secret" || f.Get("redirect_uri") != "https://b.example/cb" {
+		t.Errorf("form = %v", f)
+	}
+}
+
+// GITHUB'S REFUSAL IS A REFUSAL, AND ANYTHING ELSE THAT FAILS IS COULD-NOT-TELL;
+// neither repeats what GitHub wrote.
+func TestAnExchangeTellsARefusalFromSilence(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		body    string
+		refused bool
+	}{
+		"a spent code": {`{"error":"bad_verification_code","error_description":"ghu_secret_echo"}`, true},
+		"not json":     {`<html>`, false},
+		"no token":     {`{"token_type":"bearer"}`, false},
+		"another type": {`{"access_token":"x","token_type":"mac"}`, false},
+	} {
+		g := newSignInGitHub(t)
+		g.tokenBody = tc.body
+		_, err := g.auth().Exchange(t.Context(), "c", "r", "v", time.Now())
+		if err == nil || errors.Is(err, ErrSignInRefused) != tc.refused || strings.Contains(err.Error(), "ghu_secret_echo") {
+			t.Errorf("%s: %v; refused %v", name, err, tc.refused)
+		}
+	}
+
+	down := newSignInGitHub(t)
+	down.srv.Close()
+	if _, err := down.auth().Exchange(t.Context(), "c", "r", "v", time.Now()); err == nil || errors.Is(err, ErrSignInRefused) {
+		t.Errorf("an unreachable GitHub: %v; want could-not-tell", err)
+	}
+}
+
+// WHAT A PERSON SEES IS READ WHOLE, PAGE BY PAGE, OR NOT AT ALL.
+func TestVisibleRepositoriesAreReadWhole(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.repos = 250
+	repos, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"})
+	if err != nil || len(repos) != 250 || repos[0] != "acme/repo-0" || repos[249] != "acme/repo-249" {
+		t.Fatalf("repositories %d, %v", len(repos), err)
+	}
+
+	many := newSignInGitHub(t)
+	many.repos = signInPage*maxRepositoryPages + 1
+	if _, err := many.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); !errors.Is(err,
+		ErrTooManyRepositories) {
+		t.Errorf("more than one read takes: %v", err)
+	}
+}
+
+// A TOKEN GITHUB REFUSES IS SIGN-IN-AGAIN; ANOTHER STATUS IS COULD-NOT-TELL.
+func TestATokenGitHubRefusesMeansSignInAgain(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	if _, err := g.auth().User(t.Context(), UserToken{Access: "gho_revoked"}); !errors.Is(err, ErrSignInAgain) {
+		t.Errorf("a refused token: %v", err)
+	}
+	if _, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "gho_revoked"}); !errors.Is(err, ErrSignInAgain) {
+		t.Errorf("a refused token listing: %v", err)
+	}
+
+	g.userStatus = http.StatusBadGateway
+	if _, err := g.auth().User(t.Context(), UserToken{Access: "ghu_person"}); err == nil || errors.Is(err, ErrSignInAgain) {
+		t.Errorf("a 502: %v; want could-not-tell", err)
+	}
+	if u, err := newSignInGitHub(t).auth().User(t.Context(), UserToken{Access: "ghu_person"}); err != nil ||
+		u.Login != "octocat" || u.ID != 1001 {
+		t.Errorf("User = %+v, %v", u, err)
+	}
+}
+
+// A REFRESH WITH NO REFRESH TOKEN ASKS NOBODY.
+func TestARefreshWithoutARefreshTokenAsksNobody(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x"}, time.Now()); !errors.Is(err, ErrSignInAgain) ||
+		g.asked.Load() != 0 {
+		t.Errorf("Refresh = %v after %d requests", err, g.asked.Load())
+	}
+}
+
+// A PERSON'S TOKENS AND THE CLIENT SECRET NEVER RENDER.
+func TestAPersonsTokensNeverRender(t *testing.T) {
+	t.Parallel()
+
+	tok := UserToken{Access: "ghu_person", Refresh: "ghr_person"}
+	body, _ := json.Marshal(tok)
+	for name, out := range map[string]string{"%v": fmt.Sprintf("%v", tok), "%+v": fmt.Sprintf("%+v", tok),
+		"%#v": fmt.Sprintf("%#v", tok), "json": string(body), "secret": fmt.Sprint(ClientSecret("the-client-secret"))} {
+		if strings.Contains(out, "ghu_person") || strings.Contains(out, "ghr_person") ||
+			strings.Contains(out, "the-client-secret") || !strings.Contains(out, "[redacted]") {
+			t.Errorf("%s rendered %q", name, out)
+		}
+	}
+}

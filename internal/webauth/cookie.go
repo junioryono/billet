@@ -13,6 +13,7 @@ import (
 // configuration admits, gets the bare names.
 const (
 	sessionCookie = "billet-session"
+	csrfCookie    = "billet-csrf"
 	signInCookie  = "billet-signin"
 	hostPrefix    = "__Host-"
 )
@@ -56,6 +57,23 @@ func (c Cookies) ClearSession() *http.Cookie {
 // SessionToken is the session token a request presents, false for none.
 func (c Cookies) SessionToken(r *http.Request) (Secret, bool) {
 	return c.read(r, sessionCookie)
+}
+
+// CSRF is the cookie that hands a session's CSRF token to the app, set beside
+// the session cookie and lasting as long. It is the one cookie the app's own
+// script may read, which is what makes it the app's to send back in
+// CSRFHeader; another site can neither read it nor set the header, and the
+// ledger keeps only its hash, bound to the session it was issued with.
+func (c Cookies) CSRF(token Secret, now, expires time.Time) *http.Cookie {
+	return &http.Cookie{Name: c.name(csrfCookie), Value: token.Reveal(), Path: "/", Expires: expires,
+		MaxAge: max(int(expires.Sub(now).Seconds()), 1), Secure: c.Secure, HttpOnly: false,
+		SameSite: http.SameSiteLaxMode}
+}
+
+// ClearCSRF removes the CSRF cookie.
+func (c Cookies) ClearCSRF() *http.Cookie {
+	return &http.Cookie{Name: c.name(csrfCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure,
+		SameSite: http.SameSiteLaxMode}
 }
 
 // SignIn is the short-lived cookie holding a sign-in's state, Lax so the
