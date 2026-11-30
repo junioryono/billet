@@ -224,23 +224,28 @@ func (p *Pool) CreateVolume(ctx context.Context, id uint32, name, origin string,
 	return p.requireHealthy(ctx, fmt.Sprintf("making thin id %d", id))
 }
 
-// requireHealthy refuses a pool that is read-only, out of space or asking for a
-// check.
+// requireHealthy refuses a pool whose metadata is read-only or asking for a check.
 //
 // A MESSAGE THAT SUCCEEDED PROVES NOTHING ON ITS OWN: the kernel's pool_message
 // discards the metadata commit's result, and a failed commit aborts the transaction
 // and switches the pool read-only while the message still answers success
 // (dm-thin.c, read rather than reproduced). So a change is believed only while the
-// pool still reports itself healthy after it.
+// pool's metadata is still writable after it.
+//
+// OUT OF DATA SPACE IS NOT THAT: a pool in that mode still commits metadata, and a
+// delete there succeeds and stays done (reproduced on kernel 7.0: the id was gone,
+// a second delete answered No data available, the mode stayed out_of_data_space),
+// so a teardown is not held for space it is itself freeing. Launches on a full pool
+// are the node's to refuse.
 func (p *Pool) requireHealthy(ctx context.Context, after string) error {
 	status, err := p.Status(ctx)
 	if err != nil {
 		return fmt.Errorf("thinpool: whether %s held after %s cannot be told: %w", p.Name, after, err)
 	}
 
-	if status.OutOfSpace || status.NeedsCheck {
-		return fmt.Errorf("thinpool: %s is read-only, out of space or needs a check after %s, so its metadata may "+
-			"not hold the change", p.Name, after)
+	if status.ReadOnly || status.NeedsCheck {
+		return fmt.Errorf("thinpool: %s's metadata is read-only or needs a check after %s, so it may not hold the "+
+			"change", p.Name, after)
 	}
 
 	return nil
@@ -325,8 +330,12 @@ type Status struct {
 	MetadataUsed, MetadataTotal int64
 	DataUsed, DataTotal         int64
 	// OutOfSpace is the pool having run out of data space, or of metadata, which
-	// switches it read-only.
+	// switches it read-only: either way a guest's writes can fail.
 	OutOfSpace bool
+	// ReadOnly is the metadata read-only (mode ro, or a failed pool): a change the
+	// pool answered for may have been rolled back. A pool out of data space alone
+	// still commits metadata.
+	ReadOnly bool
 	// NeedsCheck is the metadata asking for thin_check before the pool is trusted.
 	NeedsCheck bool
 }
@@ -367,7 +376,7 @@ func ParseStatus(line string) (Status, error) {
 	}
 
 	if fields[3] == "Fail" {
-		return Status{OutOfSpace: true, NeedsCheck: true}, nil
+		return Status{OutOfSpace: true, ReadOnly: true, NeedsCheck: true}, nil
 	}
 
 	if len(fields) < 8 {
@@ -388,8 +397,11 @@ func ParseStatus(line string) (Status, error) {
 
 	switch fields[7] {
 	case "rw":
-	case "ro", "out_of_data_space":
+	case "out_of_data_space":
 		s.OutOfSpace = true
+	case "ro":
+		s.OutOfSpace = true
+		s.ReadOnly = true
 	default:
 		return Status{}, fmt.Errorf("thinpool: %q is not a pool mode", fields[7])
 	}

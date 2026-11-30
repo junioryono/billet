@@ -338,8 +338,8 @@ func TestParseStatus(t *testing.T) {
 		"out of data space": {line: "0 1 thin-pool 3 120/65536 1638400/1638400 - out_of_data_space discard_passdown error_if_no_space - 1024",
 			want: Status{MetadataUsed: 120, MetadataTotal: 65536, DataUsed: 1638400, DataTotal: 1638400, OutOfSpace: true}},
 		"read-only and needing a check": {line: "0 1 thin-pool 3 65536/65536 10/20 - ro discard_passdown error_if_no_space needs_check 1024",
-			want: Status{MetadataUsed: 65536, MetadataTotal: 65536, DataUsed: 10, DataTotal: 20, OutOfSpace: true, NeedsCheck: true}},
-		"failed":        {line: "0 1 thin-pool Fail", want: Status{OutOfSpace: true, NeedsCheck: true}},
+			want: Status{MetadataUsed: 65536, MetadataTotal: 65536, DataUsed: 10, DataTotal: 20, OutOfSpace: true, ReadOnly: true, NeedsCheck: true}},
+		"failed":        {line: "0 1 thin-pool Fail", want: Status{OutOfSpace: true, ReadOnly: true, NeedsCheck: true}},
 		"not a pool":    {line: "0 1 linear 8:0 0", malformed: true},
 		"short":         {line: "0 1 thin-pool 3 1/2", malformed: true},
 		"used past all": {line: "0 1 thin-pool 3 3/2 1/2 - rw x y - 1", malformed: true},
@@ -602,5 +602,19 @@ func TestAChangeOnAPoolThatWentReadOnlyIsAnError(t *testing.T) {
 		if err := pool.RemoveVolume(t.Context(), 7, "billet-root-a"); err == nil {
 			t.Errorf("a volume removed from a pool %s was answered", name)
 		}
+	}
+}
+
+// A POOL OUT OF DATA SPACE STILL COMMITS METADATA, so a removal there is done and
+// its record may go: a teardown is not held for space it is itself freeing.
+func TestARemovalOnAPoolOutOfDataSpaceIsDone(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	h.status = "0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd0"
+
+	if err := testPool(t, h).RemoveVolume(t.Context(), 7, "billet-root-a"); err != nil {
+		t.Errorf("a removal on a pool out of data space: %v", err)
 	}
 }
