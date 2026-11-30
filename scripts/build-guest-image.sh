@@ -33,6 +33,14 @@ set -euo pipefail
 export HOME=/root
 unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
 
+# A TOKEN GITHUB'S API ACCEPTS, READING PUBLIC DATA (optional; #993). GitHub's
+# template resolves releases through the API, 60 calls an hour per address when
+# anonymous, and a builder sharing its address was refused at step 60. Taken out of
+# the environment at once, as chroot keeps it: what holds it from here is a shell
+# variable no child inherits, then a file on a tmpfs, never the image.
+declare +x github_api_token="${BILLET_GITHUB_API_TOKEN:-}"
+unset BILLET_GITHUB_API_TOKEN
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 # ONE PIN FOR EVERY IMAGE BILLET BUILDS, read from the file the Go code embeds.
@@ -521,7 +529,7 @@ fs_used() {
 # and the checks after it do.
 trial_completion() {
 	local img=$1 dir="$WORK/trial" report="$TRIAL_REPORT" sub
-	local component before peak used line status space components="[]"
+	local component before peak used line status space components="[]" trial_env
 
 	TRIAL_DIR=$dir
 	mkdir -p "$dir/lower"
@@ -544,9 +552,15 @@ trial_completion() {
 		done
 		rm -f "$report"
 
+		# THE INSTALLERS ASK GITHUB'S API TOO (geckodriver, CodeQL's bundle), on this
+		# builder's address: through the token's configuration on this builder's
+		# /run, which the copy has bound in, never through a file in the copy.
+		trial_env=(PATH="$TRIAL_PATH" BILLET_COMPLETION_REPORT="$report")
+		[ -z "$GITHUB_CREDENTIALS" ] || trial_env+=(CURL_HOME="$GITHUB_CREDENTIALS")
+
 		before=$(fs_used "$dir")
 		peak=$before
-		env -i PATH="$TRIAL_PATH" BILLET_COMPLETION_REPORT="$report" \
+		env -i "${trial_env[@]}" \
 			timeout -k 60 "$TRIAL_TIMEOUT" chroot "$dir/merged" /opt/billet/complete/run "$component" &
 		TRIAL_PID=$!
 		while kill -0 "$TRIAL_PID" 2>/dev/null; do
@@ -709,9 +723,50 @@ on_signal() {
 	stop_runner_images
 	unmount_trial
 	unmount_rootfs
+	forget_github_credentials
 
 	trap - "$signal"
 	kill -s "$signal" $$
+}
+
+# GITHUB_CREDENTIALS is the directory holding the GitHub API token and the curl
+# configuration that sends it to api.github.com alone, or empty; the traps read it.
+GITHUB_CREDENTIALS=""
+# The tmpfs it is made on: the builder's /run, a variable so a test can stand one up.
+GITHUB_CREDENTIALS_RUN=/run
+
+# prepare_github_credentials writes the token into GITHUB_CREDENTIALS, on this
+# builder's /run, proved a tmpfs: the runner copies it into the booted image's own
+# /run for the template, and the trial completion's chroot sees this /run bound
+# in, so neither writes it into the image or its trial copy. No token is a build
+# that asks GitHub's API anonymously, and says so.
+prepare_github_credentials() {
+	if [ -z "$github_api_token" ]; then
+		echo "no BILLET_GITHUB_API_TOKEN: the template and the trial completion ask GitHub's API anonymously, 60 times an hour per address"
+		return 0
+	fi
+	local fs
+	if ! fs=$(stat -f -c %T "$GITHUB_CREDENTIALS_RUN"); then
+		echo "could not tell what filesystem $GITHUB_CREDENTIALS_RUN is on, so the GitHub API token is not written there" >&2
+		return 1
+	fi
+	if [ "$fs" != tmpfs ]; then
+		echo "$GITHUB_CREDENTIALS_RUN is on ${fs:-an unnamed filesystem}, not a tmpfs; refusing to write the GitHub API token to this builder's disk" >&2
+		return 1
+	fi
+	GITHUB_CREDENTIALS=$(mktemp -d "$GITHUB_CREDENTIALS_RUN/billet-guest-github.XXXXXX") || return 1
+	# printf IS A BUILTIN, so the token is in no process's argv.
+	(umask 077 && printf '%s\n' "$github_api_token" >"$GITHUB_CREDENTIALS/token") || return 1
+	github_api_token=""
+	"$SCRIPT_DIR/github-api-credentials.sh" "$GITHUB_CREDENTIALS/token" "$GITHUB_CREDENTIALS" "$GITHUB_CREDENTIALS"
+}
+
+# forget_github_credentials removes the token and its configuration once nothing
+# left asks GitHub's API, and from the traps.
+forget_github_credentials() {
+	[ -n "$GITHUB_CREDENTIALS" ] || return 0
+	rm -rf -- "$GITHUB_CREDENTIALS"
+	GITHUB_CREDENTIALS=""
 }
 
 # TRIAL_DIR is the directory a trial completion has mounts under, or empty, and
@@ -768,7 +823,7 @@ unmount_under() {
 # rootfs is stopped before the rootfs is unmounted, and unmount_rootfs refuses when
 # that stop could not be proved; the sequence is stated once, here. A trial
 # completion mounts the finished image, never the rootfs, after both.
-trap 'stop_runner_images; unmount_trial; unmount_rootfs' EXIT
+trap 'stop_runner_images; unmount_trial; unmount_rootfs; forget_github_credentials' EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
@@ -962,6 +1017,7 @@ run_runner_images_build() {
 		BILLET_RI_SCOPE="$SCOPE" \
 		BILLET_RI_IMAGE_VERSION="$(date -u +%Y%m%d).billet" \
 		BILLET_RI_OUT="$WORK/runner-images" \
+		BILLET_RI_GITHUB_TOKEN_FILE="${GITHUB_CREDENTIALS:+$GITHUB_CREDENTIALS/token}" \
 		"$SCRIPT_DIR/run-runner-images.sh"
 
 	# WHAT THE GUEST MECHANISM NEEDS THAT GITHUB'S IMAGE DOES NOT CARRY: dnsmasq-base
@@ -1071,6 +1127,8 @@ main() {
 
 	# BEFORE ANYTHING IS BUILT, because this file decides what goes in.
 	verify_toolset
+
+	prepare_github_credentials
 
 	# ONE SPELLING PER DIRECTORY, before anything is derived from it: a trailing
 	# slash or a `..` would otherwise give one workspace two locks and two machine
@@ -2840,6 +2898,9 @@ NET
 		echo "=== trial completion of what the image leaves out ==="
 		trial_completion "$img"
 	fi
+
+	# NOTHING AFTER THE TRIAL ASKS GITHUB'S API.
+	forget_github_credentials
 
 	# WHAT WAS ACTUALLY BUILT, WRITTEN WHERE SOMETHING ELSE CAN READ IT.
 	#

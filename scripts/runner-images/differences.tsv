@@ -4,6 +4,9 @@
 #
 #   skip           the step does not run; the runner says so when it reaches it
 #   prepare:<name> the runner's prepare_<name> runs in the target just before the step
+#   retry          a failed attempt runs again, up to three attempts, when it left
+#                  /etc/environment as it found it; the reason says why what the step
+#                  writes may be written twice
 #
 # The targets are `*` for every one, or a comma-separated list of guest-x64,
 # guest-arm64, ami-x64 and ami-arm64 (ADR-022). The guest targets run plan.json or
@@ -29,3 +32,6 @@ skip	install-android-sdk.sh	guest-x64,ami-x64	clause 3.4 of the Android SDK Lice
 skip	install-codeql-bundle.sh	guest-x64,ami-x64	the GitHub CodeQL Terms forbid distributing the bundle (#584); each deployment that accepts codeql runs this script from /opt/billet/complete, and without it the CodeQL Action downloads the bundle per job
 prepare:codeql-per-deployment	Configure-Toolset.ps1	guest-x64,ami-x64	the toolset tests walk every toolcache entry the toolset declares at discovery, CodeQL's included, and its bundle is not in the published image (#584); the walk leaves CodeQL out here and in the final suite, and the completer runs the toolset test for it unedited
 prepare:components-per-deployment	inline:508b7308e973	*	the final suite and the software report expect the browsers, their drivers and the Android SDK, which the published image leaves out (#584): their Describe blocks are skipped as GitHub's arm64 image skips them, Android's discovery returns early, and each report line names who installs them; the completer runs the suite unedited
+prepare:github-api-credentials	inline:e6b834ecb7c8	guest-x64,guest-arm64	the template resolves releases through GitHub's API with an anonymous curl, 60 calls an hour per address, and a guest builder shares its address with other jobs, so the build was refused at step 60 (#993); with a token given, the template's curl answers api.github.com alone with it, from a tmpfs in the target the template's reboot empties, and no upstream byte changes; an AMI builder has an address of its own and is given none
+retry	Install-PowerShellModules.ps1	*	it downloads from the PowerShell Gallery, which answered the Az step's download truncated on 2026-11-16, and Install-Module -Force and Update-Module install again over what an attempt left; the step writes no environment
+retry	Install-PowerShellAzModules.ps1	*	the PowerShell Gallery answered one of Az's modules truncated (End of Central Directory record could not be found, 2026-11-16, run 43804329434), and Save-Module -Force saves again over what an attempt left; the PSModulePath line it appends to /etc/environment is why a retry runs only after an attempt that failed before writing it

@@ -3,6 +3,7 @@ package scripts_test
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -14,41 +15,90 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // sourceServer stands in for Launchpad, the PostgreSQL archive, Adoptium's
 // releases and kernel.org at once: it serves each file at its path, answers 404
-// for anything else, and records what was asked for.
+// for anything else, and records what was asked for. A held path sends its length
+// and its first bytes and then nothing more, as a stalled transfer does; a silent
+// one answers nothing at all to its first requests.
 type sourceServer struct {
 	*httptest.Server
 
-	mu    sync.Mutex
-	files map[string]string
-	asked []string
+	mu     sync.Mutex
+	files  map[string]string
+	asked  []string
+	held   map[string]int
+	silent map[string]int
 }
 
 func newSourceServer(t *testing.T) *sourceServer {
 	t.Helper()
 
-	s := &sourceServer{files: map[string]string{}}
+	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}}
+	// RELEASED BEFORE THE SERVER CLOSES, which waits for every handler.
+	release := make(chan struct{})
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		s.asked = append(s.asked, r.URL.Path)
 		body, ok := s.files[r.URL.Path]
+		sent, held := s.held[r.URL.Path]
+		quiet := s.silent[r.URL.Path] > 0
+		if quiet {
+			s.silent[r.URL.Path]--
+		}
 		s.mu.Unlock()
+		if quiet {
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+
+			return
+		}
 		if !ok {
 			http.NotFound(w, r)
+
+			return
+		}
+		if held {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			fmt.Fprint(w, body[:sent])
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
 
 			return
 		}
 		fmt.Fprint(w, body)
 	}))
 	t.Cleanup(s.Close)
+	t.Cleanup(func() { close(release) })
 
 	return s
+}
+
+// hold makes PATH a transfer that stalls after its first SENT bytes.
+func (s *sourceServer) hold(path string, sent int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.held[path] = sent
+}
+
+// quiet makes PATH answer nothing to its next N requests.
+func (s *sourceServer) quiet(path string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.silent[path] = n
 }
 
 func digest(body string) string {
@@ -199,11 +249,15 @@ func (fx *sourceFixture) run(t *testing.T, kernelVersion string) (string, string
 }
 
 // runInto runs the fetcher against the fixture into OUT.
-func (fx *sourceFixture) runInto(t *testing.T, kernelVersion, out string) (string, string, bool) {
+func (fx *sourceFixture) runInto(t *testing.T, kernelVersion, out string, env ...string) (string, string, bool) {
 	t.Helper()
 
-	cmd := exec.CommandContext(t.Context(), "python3", "fetch-image-sources.py", fx.manifest, kernelVersion, fx.config, out)
-	cmd.Env = append(os.Environ(),
+	// A BOUND ON THE RUN, so a fetcher that never ends fails its test rather than
+	// the suite's timeout.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, kernelVersion, fx.config, out)
+	cmd.Env = append(append(os.Environ(), env...),
 		"BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL,
 		"BILLET_SOURCES_PGDG="+fx.srv.URL,
 		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL,
@@ -876,5 +930,78 @@ func TestGuestReleasePublisherHoldsTheSourceArchiveWhole(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A STALLED FETCH ENDS AT ITS DEADLINE, NAMING WHAT IT WAS FETCHING (#993): a
+// transfer that sends its length and its first bytes and then nothing, slower
+// than any socket timeout would notice, fails the run once the whole fetch passes
+// its deadline, and the failure names the source, the URL, and what it received;
+// the process ends although a worker is still blocked on that socket.
+func TestTheSourceFetchFailsAtItsDeadlineNamingWhatItWasFetching(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.hold(path, 5)
+	began := time.Now()
+	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_DEADLINE=3", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=1")
+	took := time.Since(began)
+	if ok {
+		t.Fatalf("a stalled fetch succeeded:\n%s", output)
+	}
+	for _, want := range []string{
+		"passed its deadline of 0 minutes with",
+		"still fetching:",
+		"hello 2.10-3: " + fx.srv.URL + path + ", 5 bytes in",
+		// THE PROGRESS LINE, before the deadline, names it too.
+		"sources done after 0 minutes; fetching:",
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("the fetch's output does not say %q:\n%s", want, output)
+		}
+	}
+	// A GUARD, NOT THE CONDITION: a fetcher that waited on its blocked worker would
+	// run until the test's own context ends it.
+	if took > 30*time.Second {
+		t.Errorf("the fetch took %v to end at a three-second deadline", took)
+	}
+}
+
+// A SILENT ANSWER FAILS ITS ATTEMPT BY THE SOCKET'S TIMEOUT, AND IS ASKED AGAIN: a
+// server that answers nothing the first time a file is asked for costs one
+// timeout and a retry, and the fetch completes.
+func TestASilentAnswerIsAskedAgainAfterItsTimeout(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.quiet(path, 1)
+	began := time.Now()
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_TIMEOUT=1", "BILLET_SOURCES_DEADLINE=120")
+	// A GUARD, NOT THE CONDITION: a fetcher that ignored its timeout would wait on the
+	// silent answer for as long as the server held it.
+	if took := time.Since(began); took > 60*time.Second {
+		t.Errorf("a one-second timeout and one retry took %v", took)
+	}
+	if !ok {
+		t.Fatalf("a fetch whose first answer was silent failed:\n%s", output)
+	}
+	got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz"))
+	if err != nil || string(got) != "hello upstream" {
+		t.Fatalf("the retried file holds %q (%v)", got, err)
+	}
+	asked := 0
+	fx.srv.mu.Lock()
+	for _, p := range fx.srv.asked {
+		if p == path {
+			asked++
+		}
+	}
+	fx.srv.mu.Unlock()
+	if asked != 2 {
+		t.Errorf("the silent file was asked for %d times, want 2", asked)
 	}
 }

@@ -20,6 +20,13 @@ Launchpad, which keeps only the published one, so the build fetches it now; the
 PostgreSQL archive, apt-archive.postgresql.org, which keeps every version; and
 Adoptium's own source tarball beside each Temurin release.
 
+IT ENDS BY A DEADLINE, NAMING WHAT IT WAS STILL FETCHING (#993). An aarch64 run
+sat silent for two and a half hours, holding its builder (2026-11-30), where a
+whole fetch takes 4 to 45 minutes. Every socket operation is bounded, so a silent
+server fails its transfer through the retries; a slow one, or a resolver that
+never answers, is ended by the deadline, which prints each transfer in flight
+with what it received and when. A line every few minutes says how far it got.
+
 A row classified `unclassified` (no readable copyright file) whose source
 scripts/runner-images/reviewed-licenses.tsv names is a package reviewed by hand as
 under no GNU license, and is left out. Any other source that cannot be fetched and
@@ -27,6 +34,9 @@ verified fails the run, naming each one: a published image without its source is
 the thing this exists to prevent.
 
 Environment, for tests only:
+  BILLET_SOURCES_DEADLINE    5400 (seconds for the whole fetch)
+  BILLET_SOURCES_TIMEOUT     60 (seconds for one socket operation)
+  BILLET_SOURCES_PROGRESS    300 (seconds between progress lines)
   BILLET_SOURCES_LAUNCHPAD   https://launchpad.net
   BILLET_SOURCES_PGDG        https://apt-archive.postgresql.org/pub/repos/apt
   BILLET_SOURCES_ADOPTIUM    https://github.com
@@ -41,6 +51,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,18 +75,60 @@ TEMURIN = re.compile(r"^temurin-([0-9]+)-jdk$")
 TEMURIN_VERSION = re.compile(r"^([0-9]+)\.0\.([0-9]+)\.([0-9]+)\.[0-9]+\+([0-9]+)(-[0-9A-Za-z.+~]+)?$")
 SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+~_-]*$")
 ATTEMPTS = 5
+# TWICE THE SLOWEST WHOLE FETCH MEASURED (45 minutes, 2026-11-02, run 41388166734).
+DEADLINE = float(os.environ.get("BILLET_SOURCES_DEADLINE", "5400"))
+TIMEOUT = float(os.environ.get("BILLET_SOURCES_TIMEOUT", "60"))
+PROGRESS = float(os.environ.get("BILLET_SOURCES_PROGRESS", "300"))
 
 
 class Failure(Exception):
     """A source that could not be fetched or verified."""
 
 
+class InFlight:
+    """The transfers under way, each with what it received and when it last did, so
+    a deadline can say what it was waiting for."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.transfers = {}
+
+    def start(self, label, url):
+        now = time.monotonic()
+        with self.lock:
+            self.transfers[threading.get_ident()] = [label, url, 0, now, now]
+
+    def received(self, n):
+        with self.lock:
+            t = self.transfers.get(threading.get_ident())
+            if t:
+                t[2] += n
+                t[4] = time.monotonic()
+
+    def done(self):
+        with self.lock:
+            self.transfers.pop(threading.get_ident(), None)
+
+    def describe(self):
+        now = time.monotonic()
+        with self.lock:
+            rows = sorted(self.transfers.values())
+        return [f"{label}: {url}, {got} bytes in {now - began:.0f}s, the last {now - last:.0f}s ago"
+                for label, url, got, began, last in rows]
+
+
+IN_FLIGHT = InFlight()
+# THE SOURCE EACH WORKER THREAD IS FETCHING, for the transfers it starts.
+LABEL = threading.local()
+
+
 def retried(url, read):
     """READ applied to the response at URL, retried on what may pass; a 404 is final."""
     delay = 2
     for attempt in range(ATTEMPTS):
+        IN_FLIGHT.start(getattr(LABEL, "name", "?"), url)
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "billet"}), timeout=300) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "billet"}), timeout=TIMEOUT) as r:
                 return read(r)
         except urllib.error.HTTPError as e:
             if e.code in (403, 404, 410) or attempt == ATTEMPTS - 1:
@@ -83,6 +136,8 @@ def retried(url, read):
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             if attempt == ATTEMPTS - 1:
                 raise Failure(f"{url}: {e}") from e
+        finally:
+            IN_FLIGHT.done()
         time.sleep(delay)
         delay *= 2
     raise Failure(f"{url}: no answer")
@@ -90,7 +145,15 @@ def retried(url, read):
 
 def get(url):
     """The body at URL, for a description small enough to hold."""
-    return retried(url, lambda r: r.read())
+
+    def whole(r):
+        body = bytearray()
+        while chunk := r.read1(1 << 16):
+            body += chunk
+            IN_FLIGHT.received(len(chunk))
+        return bytes(body)
+
+    return retried(url, whole)
 
 
 def save(directory, name, url, sha256, size=None):
@@ -103,10 +166,13 @@ def save(directory, name, url, sha256, size=None):
     def stream(r):
         digest, length = hashlib.sha256(), 0
         with open(path + ".part", "wb") as f:
-            while chunk := r.read(1 << 20):
+            # read1, WHICH ANSWERS WITH WHAT HAS ARRIVED: read waits for its whole
+            # size, so a slow transfer would show no progress at all.
+            while chunk := r.read1(1 << 16):
                 digest.update(chunk)
                 length += len(chunk)
                 f.write(chunk)
+                IN_FLIGHT.received(len(chunk))
         return digest.hexdigest(), length
 
     got, length = retried(url, stream)
@@ -191,6 +257,7 @@ def fetch(out, source, version):
     THE WHOLE VERSION NAMES THE DIRECTORY, epoch included: two versions that differ
     only in their epoch are two sources, and sharing a directory would let one
     overwrite the other while both report success."""
+    LABEL.name = f"{source} {version}"
     if not SAFE.match(source) or not re.match(r"^[0-9A-Za-z.+~:_-]+$", version):
         raise Failure(f"refusing the source {source!r} {version!r}")
     directory = os.path.join(out, f"{source}_{version}")
@@ -209,6 +276,7 @@ def fetch(out, source, version):
 
 def kernel(out, version, config):
     """Fetch the pinned Linux tarball and copy the configuration it was built with."""
+    LABEL.name = f"guest-kernel {version}"
     with open(PIN) as f:
         pinned, sha = f.read().split()
     if version != pinned:
@@ -274,15 +342,41 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
 
     failures, fetched = [], []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        jobs = {pool.submit(fetch, out, s, v): (s, v) for s, v in pairs}
-        jobs[pool.submit(kernel, out, kernel_version, kernel_config)] = ("guest-kernel", kernel_version)
-        for job in concurrent.futures.as_completed(jobs):
+    # NO `with`: leaving one joins every worker, and a worker blocked on a socket
+    # would hold the deadline's exit for as long as it is blocked.
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    jobs = {pool.submit(fetch, out, s, v): (s, v) for s, v in pairs}
+    jobs[pool.submit(kernel, out, kernel_version, kernel_config)] = ("guest-kernel", kernel_version)
+    began = time.monotonic()
+    deadline, report = began + DEADLINE, began + PROGRESS
+    pending = set(jobs)
+    while pending:
+        now = time.monotonic()
+        if now >= deadline:
+            # A HARD EXIT, because a blocked worker cannot be stopped and the pool's
+            # threads would keep the process alive past any return from here.
+            print(f"fetch-image-sources: passed its deadline of {DEADLINE / 60:.0f} minutes with "
+                  f"{len(jobs) - len(pending)} of {len(jobs)} sources done; still fetching:", file=sys.stderr)
+            for line in IN_FLIGHT.describe() or ["nothing in flight: a source is between its retries"]:
+                print(f"fetch-image-sources:   {line}", file=sys.stderr)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
+        if now >= report:
+            print(f"fetch-image-sources: {len(jobs) - len(pending)} of {len(jobs)} sources done after "
+                  f"{(now - began) / 60:.0f} minutes; fetching:", flush=True)
+            for line in IN_FLIGHT.describe():
+                print(f"fetch-image-sources:   {line}", flush=True)
+            report = now + PROGRESS
+        done, pending = concurrent.futures.wait(pending, timeout=max(0.0, min(deadline, report) - now),
+                                                return_when=concurrent.futures.FIRST_COMPLETED)
+        for job in done:
             source, version = jobs[job]
             try:
                 fetched.append((source, version, job.result()))
             except (Failure, OSError, ValueError) as e:
                 failures.append(f"{'linux' if source == 'guest-kernel' else source} {version}: {e}")
+    pool.shutdown(wait=False)
     if failures:
         for failure in sorted(failures):
             print(f"fetch-image-sources: {failure}", file=sys.stderr)

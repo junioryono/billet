@@ -41,7 +41,17 @@
 #                            first line and the arm64 one on its `arm64` line)
 #   BILLET_RI_PLAN           the plan (default: the scope's, in $BILLET_RI_DIR)
 #   BILLET_RI_DIFFERENCES    the difference list (default: $BILLET_RI_DIR/differences.tsv)
-#   BILLET_RI_NO_PAUSE=1     skip the template's pause_before sleeps (tests only)
+#   BILLET_RI_GITHUB_TOKEN_FILE
+#                            a file holding a token GitHub's API accepts, which
+#                            prepare:github-api-credentials gives the template's curl
+#                            for api.github.com alone (optional: without one the
+#                            template asks anonymously, 60 times an hour per address)
+#   BILLET_RI_GITHUB_DIR     where in the target that credential lives (default
+#                            /run/billet-ri/github; tests only)
+#   BILLET_GITHUB_API        the API's base URL (default https://api.github.com;
+#                            tests only)
+#   BILLET_RI_NO_PAUSE=1     skip the template's pause_before sleeps and a retry's
+#                            wait (tests only)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -84,6 +94,16 @@ esac
 [ -f "$plan" ] || fail "no plan at $plan"
 [ -f "$differences" ] || fail "no difference list at $differences"
 command -v jq >/dev/null || fail "jq is required to read the plan"
+
+github_token_file=${BILLET_RI_GITHUB_TOKEN_FILE:-}
+github_dir=${BILLET_RI_GITHUB_DIR:-/run/billet-ri/github}
+github_api=${BILLET_GITHUB_API:-https://api.github.com}
+github_staged=""
+# A TOKEN NAMED AND NOT THERE IS REFUSED NOW, not asked about an hour in: a build
+# given one expects its lookups answered with it.
+if [ -n "$github_token_file" ] && [ ! -r "$github_token_file" ]; then
+	fail "BILLET_RI_GITHUB_TOKEN_FILE names $github_token_file, which cannot be read"
+fi
 
 # EVERY TARGET CALL READS NOTHING: a step that reads stdin would otherwise read the
 # plan this script is iterating, and a plan read to its end is a build that
@@ -197,6 +217,72 @@ prepare_grub_absent() {
 			chmod 0755 "$stand_in"'
 }
 
+# THE TEMPLATE ASKS GITHUB'S API FOR RELEASES, anonymously: its helpers'
+# get_github_releases_by_version and a handful of scripts' own curl calls, dozens a
+# build, against 60 an hour per address. A builder sharing its address with other
+# jobs was refused at step 60 (403, run 46353230041, #993). With a token given,
+# the template's curl answers api.github.com with it: a netrc naming that host
+# alone, found through a .curlrc in CURL_HOME, which the environment wrapper
+# exports to root's steps. No upstream byte changes.
+#
+# ON A tmpfs IN THE TARGET, PROVED, never on the image's disk: a file written there
+# and removed would still be in the published image's free blocks. The template's
+# reboot ends the boot it lives in, and no step after it asks the API (a placement
+# test holds that); the last step removes it in any case.
+#
+# ASKED ONCE BEFORE ANYTHING RUNS: a token GitHub refuses, or one curl did not
+# send, fails the build at its first step rather than at the first lookup an hour
+# in. What the answer says is numbers; the token is in no argv and no output.
+prepare_github_api_credentials() {
+	if [ -z "$github_token_file" ]; then
+		echo "no GitHub API token was given: the template asks GitHub's API anonymously, 60 times an hour per address"
+		return 0
+	fi
+	local fs answer code body limit remaining reset
+	if ! fs=$(target exec sh -c 'mkdir -p -m 0700 -- "$1" && stat -f -c %T -- "$1"' sh "$github_dir"); then
+		echo "could not tell what filesystem $github_dir is on in the target, so the token is not written there" >&2
+		return 1
+	fi
+	if [ "$fs" != tmpfs ]; then
+		echo "$github_dir is on ${fs:-an unnamed filesystem} in the target, not a tmpfs, and the token would be written into the image" >&2
+		return 1
+	fi
+	mkdir -p "$staging/github"
+	"$here/github-api-credentials.sh" "$github_token_file" "$staging/github" "$github_dir" || return 1
+	target copy-in "$staging/github/netrc" "$github_dir/netrc" &&
+		target copy-in "$staging/github/.curlrc" "$github_dir/.curlrc" &&
+		target exec chmod 0600 -- "$github_dir/netrc" "$github_dir/.curlrc" || return 1
+	rm -f "$staging/github/netrc" "$staging/github/.curlrc"
+	github_staged=1
+
+	if ! answer=$(target exec "$with_environment" curl -sS -w '\n%{http_code}' -- "$github_api/rate_limit"); then
+		echo "could not ask $github_api/rate_limit whether GitHub accepts the token" >&2
+		return 1
+	fi
+	code=${answer##*$'\n'}
+	body=${answer%$'\n'*}
+	case "$code" in
+	200) ;;
+	401) echo "GitHub's API refused the token given (HTTP 401)" >&2 && return 1 ;;
+	*) echo "$github_api/rate_limit answered HTTP $code, so whether GitHub accepts the token is not known" >&2 && return 1 ;;
+	esac
+	limit=$(jq -r '.resources.core.limit // empty' <<<"$body" 2>/dev/null) || limit=""
+	remaining=$(jq -r '.resources.core.remaining // empty' <<<"$body" 2>/dev/null) || remaining=""
+	reset=$(jq -r '.resources.core.reset // empty' <<<"$body" 2>/dev/null) || reset=""
+	case "$limit" in
+	'' | *[!0-9]*)
+		echo "$github_api/rate_limit answered without a limit, so whether the token was sent is not known" >&2
+		return 1
+		;;
+	esac
+	# AN ANONYMOUS CALLER'S LIMIT IS 60: an answer of that is a token curl did not send.
+	if [ "$limit" -le 60 ]; then
+		echo "$github_api answered with an anonymous caller's limit ($limit an hour): the token was not sent" >&2
+		return 1
+	fi
+	echo "GitHub's API answers the template with the token given: $limit an hour, ${remaining:-?} left, resetting at ${reset:-?}"
+}
+
 # replace_upstream_line replaces the line of FILE that is exactly OLD with NEW.
 # EXACTLY ONE LINE MUST BE OLD, for the reason skip_upstream_test gives; the file
 # is rewritten only when one was.
@@ -291,7 +377,7 @@ ENTRIES
 			"    # billet: the Android environment is written by each deployment's completion (#584)"
 }
 
-prepares=" waagent-conf docker-daemon build-user system-tests-virtio system-tests-rootflags apt-tests-two-mirrors grub-absent codeql-per-deployment components-per-deployment "
+prepares=" waagent-conf docker-daemon build-user system-tests-virtio system-tests-rootflags apt-tests-two-mirrors grub-absent codeql-per-deployment components-per-deployment github-api-credentials "
 
 staging=$(mktemp -d)
 trap 'rm -rf "$staging"' EXIT
@@ -302,8 +388,10 @@ trap 'rm -rf "$staging"' EXIT
 # rather than associative arrays, which the bash a Mac runs tests under lacks.
 skips=$staging/skips
 prepare_steps=$staging/prepares
+retries=$staging/retries
 : >"$skips"
 : >"$prepare_steps"
+: >"$retries"
 ids=$(jq -r '.[].id' "$plan")
 
 # EXACTLY FOUR FIELDS, EACH SAID ONCE. A read that collapses tabs would take a
@@ -367,6 +455,14 @@ while IFS=$'\t' read -r action id targets reason || [ -n "$action" ]; do
 		*) fail "differences.tsv asks for prepare $name, which this runner does not implement" ;;
 		esac
 		printf '%s\t%s\n' "$id" "$name" >>"$prepare_steps"
+		;;
+	retry)
+		# ONLY A SCRIPT CAN RUN AGAIN: a file step copies and a reboot is the driver's.
+		if ! jq -e --arg id "$id" 'any(.[]; .id == $id and .kind == "shell" and (.reboots // false) == false)' \
+			"$plan" >/dev/null; then
+			fail "differences.tsv retries $id, which is not a script step of $(basename "$plan")"
+		fi
+		printf '%s\t%s\n' "$id" "$reason" >>"$retries"
 		;;
 	*) fail "a difference with an action nobody implements: $action" ;;
 	esac
@@ -443,6 +539,12 @@ if [ -e "$file" ]; then
 		export "$line"
 	done <"$normalized"
 	rm -f "$normalized"
+fi
+# GITHUB'S API WITH THE BUILD'S TOKEN, for a step that can read it: the
+# credential is root's, so a step run as runner asks anonymously, as it did.
+github=${BILLET_RI_GITHUB_DIR:-/run/billet-ri/github}
+if [ -r "$github/.curlrc" ]; then
+	export CURL_HOME="$github"
 fi
 exec "$@"
 WRAPPER
@@ -538,11 +640,33 @@ while IFS= read -r step <&3; do
 		user) command=(runuser -u runner -- "$with_environment" "${env[@]}" "$remote") ;;
 		*) fail "step $n $id: an execute kind the runner does not know: $execute" ;;
 		esac
-		status=0
-		target exec "${command[@]}" || status=$?
-		if [ "$status" -ne 0 ]; then
-			fail "step $n $id failed with status $status"
-		fi
+		# A RETRIED STEP RUNS AGAIN ONLY FROM WHERE IT STARTED. Its difference says why
+		# what it writes may be written twice; /etc/environment is the one file a
+		# step appends to, so an attempt that changed it and then failed is not run
+		# again, and one whose /etc/environment cannot be read is not either.
+		attempts=1
+		[ -z "$(lookup "$retries" "$id")" ] || attempts=3
+		attempt=1
+		while :; do
+			before=""
+			if [ "$attempts" -gt 1 ]; then
+				before=$(target exec cksum /etc/environment) ||
+					fail "step $n $id: could not read /etc/environment before an attempt it may retry"
+			fi
+			status=0
+			target exec "${command[@]}" || status=$?
+			[ "$status" -ne 0 ] || break
+			[ "$attempts" -gt 1 ] || fail "step $n $id failed with status $status"
+			[ "$attempt" -lt "$attempts" ] ||
+				fail "step $n $id failed with status $status on each of its $attempts attempts"
+			after=$(target exec cksum /etc/environment) ||
+				fail "step $n $id failed with status $status, and /etc/environment could not be read to tell whether a retry starts where it did"
+			[ "$after" = "$before" ] ||
+				fail "step $n $id failed with status $status after changing /etc/environment, so a retry would not start where this attempt did"
+			echo "step $n $id failed with status $status on attempt $attempt of $attempts; retrying"
+			[ "${BILLET_RI_NO_PAUSE:-}" = 1 ] || sleep 30
+			attempt=$((attempt + 1))
+		done
 		;;
 	*) fail "step $n $id: a kind the runner does not know: $kind" ;;
 	esac
@@ -550,6 +674,12 @@ done 3< <(jq -c '.[]' "$plan")
 
 # EVERY STEP WAS REACHED, which is what "the template ran" means.
 [ "$n" -eq "$total" ] || fail "reached $n of the plan's $total steps"
+
+# THE TOKEN GOES WITH THE TEMPLATE: the template's reboot has already emptied the
+# tmpfs it was on, and whatever the target runs next asks nothing of GitHub's API.
+if [ -n "$github_staged" ]; then
+	target exec rm -rf -- "$github_dir" || fail "could not remove the GitHub API credential from $github_dir"
+fi
 
 # THE GRUB STAND-IN REMOVES ITSELF WHEN CALLED, so one still present means the
 # step it was placed for no longer calls update-grub and the image would ship it.

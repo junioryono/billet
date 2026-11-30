@@ -233,14 +233,24 @@ jobs:
 
           scripts/check-guest-kernel-config.sh out/vmlinux-billet.config
 
+      # THE TEMPLATE'S RELEASE LOOKUPS CARRY THIS JOB'S TOKEN (#993). GitHub's
+      # runner-images scripts resolve releases through api.github.com, which answers
+      # an anonymous caller 60 times an hour per address, and this builder shares its
+      # address: a scheduled build was refused at step 60 of the template. The token
+      # is this job's own, `contents: read` on a public repository, so it reads only
+      # public data, at 1,000 requests an hour for the repository. The build moves it
+      # out of its environment at once and onto a tmpfs, the template's curl sends it
+      # to api.github.com alone, and GitHub masks it in this log. A release tree from
+      # before #993 ignores the variable and asks anonymously, as it always did.
       - name: Build the root filesystem
         run: |
           set -euo pipefail
 
-          sudo --preserve-env=IMAGE_NAME,WORK,PUBLISH,RUNNER_VERSION \
+          sudo --preserve-env=IMAGE_NAME,WORK,PUBLISH,RUNNER_VERSION,BILLET_GITHUB_API_TOKEN \
             scripts/build-guest-image.sh
         env:
           RUNNER_VERSION: ${{ inputs.runner_version }}
+          BILLET_GITHUB_API_TOKEN: ${{ github.token }}
 
       # COMPRESSED AFTER THE BUILD, NOT DURING. The digest a consumer checks is of
       # the published bytes, so the compressed file is the artifact and its hash is
@@ -341,7 +351,13 @@ jobs:
       # prevents. One tar, split as the image is, because a release holds a thousand
       # assets and the sources are more files than that; the parts list carries each
       # part's digest for the publisher to check.
+      #
+      # A DEADLINE, ON MAIN, so it holds for every release tree this builds: the fetch
+      # has taken 4 to 45 minutes, and an aarch64 one sat silent for two and a half
+      # hours holding the builder (2026-11-30, #993). The fetcher's own deadline, in a
+      # tree that has one, fires first and names what it was still fetching.
       - name: Fetch the corresponding source
+        timeout-minutes: 120
         run: |
           set -euo pipefail
 

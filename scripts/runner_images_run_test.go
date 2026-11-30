@@ -18,9 +18,12 @@ import (
 // per call with the argv joined by `|`, and does the file work inside $ROOT.
 // It EXECUTES only what the runner runs as a step (argv starting with the
 // environment wrapper, or runuser and then it), with target paths moved under
-// $ROOT and the target's /etc/environment at $ROOT/etc/environment; anything
-// else, the prepares included, is logged and never run on the machine running
-// the test.
+// $ROOT and the target's /etc/environment at $ROOT/etc/environment, and the few
+// commands it answers for the runner itself: the GitHub credential's filesystem
+// (BILLET_TEST_RUN_FS, or `fail`), its removal from under $ROOT, and the digest of
+// /etc/environment a retry compares. Anything else, the prepares included, is
+// logged and never run on the machine running the test. A destination already
+// under $ROOT, as a test's BILLET_RI_GITHUB_DIR is, is not moved again.
 const fakeTargetDriver = `#!/bin/sh
 set -eu
 log=$BILLET_TEST_ROOT/driver.log
@@ -31,7 +34,19 @@ exec)
 	# The final check for a leftover update-grub stand-in: absent (1) unless a
 	# test stages another answer.
 	if [ "$1" = sh ] && [ "$2" = -c ]; then
-		case "$3" in *billet-update-grub-stand-in*) exit "${BILLET_TEST_STANDIN_STATUS:-1}" ;; esac
+		case "$3" in
+		*billet-update-grub-stand-in*) exit "${BILLET_TEST_STANDIN_STATUS:-1}" ;;
+		*"stat -f -c %T"*)
+			[ "${BILLET_TEST_RUN_FS-tmpfs}" != fail ] || exit 1
+			mkdir -p "$5"
+			echo "${BILLET_TEST_RUN_FS-tmpfs}"
+			exit 0
+			;;
+		esac
+	fi
+	if [ "$1" = cksum ] && [ "$2" = /etc/environment ]; then exec cksum <"$BILLET_TEST_ROOT/etc/environment"; fi
+	if [ "$1" = rm ]; then
+		case "$4" in "$BILLET_TEST_ROOT"/*) exec rm -rf -- "$4" ;; esac
 	fi
 	if [ "$1" = runuser ]; then shift 4; fi
 	[ "$1" = /var/tmp/billet-ri/with-environment ] || exit 0
@@ -41,8 +56,12 @@ exec)
 	;;
 copy-in)
 	if [ -z "$2" ] && [ "${BILLET_TEST_PERMISSIVE_COPY:-}" = 1 ]; then exit 0; fi
-	mkdir -p "$(dirname "$BILLET_TEST_ROOT$3")"
-	cp -R "$2" "$BILLET_TEST_ROOT$3"
+	case "$3" in
+	"$BILLET_TEST_ROOT"/*) dest=$3 ;;
+	*) dest=$BILLET_TEST_ROOT$3 ;;
+	esac
+	mkdir -p "$(dirname "$dest")"
+	cp -R "$2" "$dest"
 	;;
 copy-out) cp -R "$BILLET_TEST_ROOT$2" "$3" ;;
 reboot) printf 'next=%s\n' "${BILLET_RI_NEXT_STEP:-}" >>"$log" ;;

@@ -464,6 +464,40 @@ func preparesInPlace(t *testing.T, scope, template string) {
 		t.Errorf("%s: no step calls update-grub any more; retire prepare:grub-absent and this check", scope)
 	}
 
+	// THE GITHUB API CREDENTIAL IS IN PLACE BEFORE THE FIRST STEP THAT ASKS GITHUB'S
+	// API, through a helper the step sources or a curl of its own, and no reboot,
+	// which empties the tmpfs it is on, comes between it and any step that asks
+	// (#993). A guest's alone: an AMI builder is given no token.
+	asks := regexp.MustCompile(`api\.github\.com|resolve_github_release_asset_url|get_github_releases_by_version|get_checksum_from_github_release`)
+	credentials := preparedOn["github-api-credentials"]
+	if !guest {
+		if len(credentials) != 0 {
+			t.Errorf("%s: prepare:github-api-credentials applies here, and only a guest builder is given a token", scope)
+		}
+	} else {
+		prepared, rebooted, askers := -1, false, 0
+		for i := range plan {
+			if prepared < 0 && credentials[plan[i].ID] {
+				prepared = i
+			}
+			if prepared >= 0 && plan[i].Reboots {
+				rebooted = true
+			}
+			if !asks.MatchString(texts[i]) {
+				continue
+			}
+			askers++
+			if prepared < 0 {
+				t.Errorf("%s: step %s asks GitHub's API before prepare:github-api-credentials", scope, plan[i].ID)
+			} else if rebooted {
+				t.Errorf("%s: step %s asks GitHub's API after a reboot emptied the credential's tmpfs", scope, plan[i].ID)
+			}
+		}
+		if askers == 0 {
+			t.Errorf("%s: no step asks GitHub's API any more; retire prepare:github-api-credentials and this check", scope)
+		}
+	}
+
 	for _, need := range []struct {
 		prepare, file string
 		applies       bool

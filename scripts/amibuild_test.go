@@ -13,7 +13,7 @@ import (
 
 // amiBuildRoots are what scripts/amibuild.go embeds, as paths under scripts/.
 var amiBuildRoots = []string{
-	"run-runner-images.sh", "check-guest-component.sh",
+	"run-runner-images.sh", "check-guest-component.sh", "github-api-credentials.sh",
 	"ami/build-ami.sh", "ami/ami-target.sh", "ami/billet-ami-build.service",
 	"runner-images/upstream/helpers", "runner-images/upstream/images/ubuntu", "runner-images/completer",
 	"runner-images/plan.json", "runner-images/plan-arm64.json", "runner-images/differences.tsv",
