@@ -146,7 +146,7 @@ func TestCheckAtRepositoryScopeSkipsTheRunnerGroupProbeAndSaysSo(t *testing.T) {
 	for _, want := range []string{
 		"repo     acme/widgets (app 7, installation 42)",
 		"github   verified: installation 42 on acme/widgets, permissions exactly as requested for a repository",
-		"repository verified, and GitHub keeps public repositories out of it",
+		"repository verified, and GitHub says it is private",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the report does not say %q:\n%s", want, out)

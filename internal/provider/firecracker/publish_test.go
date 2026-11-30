@@ -45,7 +45,7 @@ func TestACaptureIsPublishedAsReadOnlyCopiesARestoreAccepts(t *testing.T) {
 	}
 	vmm.mu.Unlock()
 
-	evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1")
+	evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 	if err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
@@ -86,9 +86,13 @@ func TestACaptureIsPublishedAsReadOnlyCopiesARestoreAccepts(t *testing.T) {
 	assertNoStaging(t, h)
 
 	var record compatibility
-	if raw, err := os.ReadFile(filepath.Join(dir, compatibilityFile)); err != nil {
+
+	published, err := os.ReadFile(filepath.Join(dir, compatibilityFile))
+	if err != nil {
 		t.Fatal(err)
-	} else if err := json.Unmarshal(raw, &record); err != nil {
+	}
+
+	if err := json.Unmarshal(published, &record); err != nil {
 		t.Fatalf("the published record: %v", err)
 	}
 
@@ -101,16 +105,19 @@ func TestACaptureIsPublishedAsReadOnlyCopiesARestoreAccepts(t *testing.T) {
 	host.VCPUs, host.Memory = aSpec().VCPU, int64(aSpec().Memory)
 	host.Image, host.Disk = aSpec().Image, capturedDisk
 	// THE EVIDENCE, worked out from what the VMM wrote and who captured it.
-	host.Deployment, host.Builder = h.p.owner, theLease
+	host.Deployment, host.Builder, host.Scope = h.p.owner, theLease, theScope
 	host.StateDigest = digestOf("written by the VMM at /" + captureStateFile)
 	host.MemoryDigest = digestOf("written by the VMM at /" + captureMemoryFile)
+	host.Fingerprint = host.fingerprint()
 
 	if err != nil || record != host {
 		t.Errorf("the published record = %+v (%v), want this host's %+v", record, err, host)
 	}
 
-	if evidence != host.evidence() {
-		t.Errorf("Capture answered the evidence %+v, want %+v", evidence, host.evidence())
+	// THE RECORD'S DIGEST IS OF THE BYTES PUBLISHED, which is the claim a restore's
+	// check of them rests on.
+	if want := host.evidence(recordDigest(published)); evidence != want {
+		t.Errorf("Capture answered the evidence %+v, want %+v", evidence, want)
 	}
 
 	// THE SYSTEM DISK, FLUSHED AND PUBLISHED AS THE GOLDEN'S, from the device and
@@ -156,7 +163,7 @@ func TestACaptureNeverReplacesAnEmptyDirectoryOfTheSameName(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err == nil {
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
 		t.Fatal("Capture replaced a directory already under its name")
 	}
 
@@ -176,7 +183,7 @@ func TestACaptureThatCannotDescribeTheHostLeavesTheGuestRunning(t *testing.T) {
 	_, vmm := h.launch(t)
 	h.p.hostKernel = func() (string, error) { return "", errors.New("uname: not permitted") }
 
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err == nil {
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
 		t.Fatal("Capture succeeded without describing the host")
 	}
 
@@ -199,7 +206,7 @@ func TestACaptureNeverReplacesAPublishedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = h.p.Capture(t.Context(), theInstance, "gold-1")
+	_, err = h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 	if err == nil || !strings.Contains(err.Error(), "already published") {
 		t.Fatalf("Capture over a published name = %v, want a refusal", err)
 	}
@@ -273,7 +280,7 @@ func TestACaptureRefusesWhatTheVMMLeftThatIsNotAFile(t *testing.T) {
 			vmm.onCreate = func(root string) { tamper(t, root) }
 			vmm.mu.Unlock()
 
-			if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err == nil {
+			if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
 				t.Fatal("Capture published what the VMM left in place of its memory")
 			}
 
@@ -327,7 +334,7 @@ func TestACaptureRefusesAJailKernelThatIsNotBillets(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err == nil {
+		if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
 			t.Errorf("Capture recorded %s in place of the jail's kernel", name)
 		}
 
@@ -345,7 +352,7 @@ func TestACaptureRefusesAJailOfAnotherVMMBuild(t *testing.T) {
 	_, vmm := h.launch(t)
 	h.p.execName = "firecracker-v1.17.0"
 
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err == nil {
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
 		t.Fatal("Capture took a jail no restore here could load")
 	}
 
@@ -412,7 +419,7 @@ func TestARestoredMicroVMCanBeCapturedWithoutTouchingItsSnapshot(t *testing.T) {
 	// UNDER A DISK OF ITS OWN, named after the fork's lease: the golden it was
 	// restored from was built by another lease, and the fake disk refuses a second
 	// golden under one name as Ceph's rename does.
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-2"); err != nil {
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-2", theScope); err != nil {
 		t.Fatalf("Capture of a restored microVM: %v", err)
 	}
 
@@ -447,7 +454,7 @@ func TestACaptureRefusesAVMMRunningAReplacedBuild(t *testing.T) {
 
 	h.p.runningVMM = func(context.Context, jail, resources) (*os.File, error) { return os.Open(older) }
 
-	_, err := h.p.Capture(t.Context(), theInstance, "gold-1")
+	_, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 	if !errors.Is(err, errSnapshotIncompatible) {
 		t.Fatalf("Capture = %v, want errSnapshotIncompatible", err)
 	}
@@ -482,7 +489,7 @@ func TestACaptureRefusesFilesLargerThanItsGuestCouldWrite(t *testing.T) {
 			}
 			vmm.mu.Unlock()
 
-			_, err := h.p.Capture(t.Context(), theInstance, "gold-1")
+			_, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 			if err == nil || !strings.Contains(err.Error(), "more than") {
 				t.Fatalf("Capture = %v, want a refusal for its size", err)
 			}
@@ -508,7 +515,7 @@ func TestACaptureRefusesAJailWithNoRecordedShape(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err == nil {
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
 		t.Fatal("Capture took a microVM with no recorded size")
 	}
 
@@ -572,7 +579,7 @@ func TestACaptureSweepsStagingAKilledPublishLeft(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err != nil {
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
 
@@ -616,7 +623,7 @@ func TestACapturePublishesDurably(t *testing.T) {
 	synced = nil
 	mu.Unlock()
 
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err != nil {
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
 
@@ -649,7 +656,7 @@ func TestACaptureWaitingForTheStoreCanBeAbandonedWithItsGuestRunning(t *testing.
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 
-	_, err = h.p.Capture(ctx, theInstance, "gold-1")
+	_, err = h.p.Capture(ctx, theInstance, "gold-1", theScope)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Capture behind a held store = %v, want it to give up with its context", err)
 	}

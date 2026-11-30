@@ -139,6 +139,10 @@ func (p *Provider) Accepts(trust provider.TrustClass) error {
 
 // Launch starts one container running the job its JIT config names.
 func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.Instance, error) {
+	if err := provider.CheckJobOnly("docker", spec); err != nil {
+		return nil, err
+	}
+
 	if spec.Name == "" {
 		return nil, errors.New("docker: a spec needs a name")
 	}

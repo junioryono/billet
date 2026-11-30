@@ -252,6 +252,31 @@ type ReadOps interface {
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
+	// Workspaces and goldens (migration 86).
+	CountChargedComputesOfWorkspace(ctx context.Context, workspaceID string) (int64, error)
+	CountGoldenHolders(ctx context.Context, goldenID string) (ledgerdb.CountGoldenHoldersRow, error)
+	CountOpenWorkspacesOfOwner(ctx context.Context, arg ledgerdb.CountOpenWorkspacesOfOwnerParams) (int64, error)
+	ListGoldenBuilders(ctx context.Context) ([]string, error)
+	ListGoldenCopies(ctx context.Context, goldenID string) ([]ledgerdb.GoldenCopy, error)
+	ListGoldens(ctx context.Context, arg ledgerdb.ListGoldensParams) ([]ledgerdb.Golden, error)
+	ListPublishedGoldens(ctx context.Context) ([]ledgerdb.Golden, error)
+	ListIdleWorkspaces(ctx context.Context, cutoff string) ([]ledgerdb.ListIdleWorkspacesRow, error)
+	ListNodeFingerprintsFor(ctx context.Context, image string) ([]ledgerdb.ListNodeFingerprintsForRow, error)
+	ListOpenWorkspaceComputeIDsOn(ctx context.Context, node string) ([]ledgerdb.ListOpenWorkspaceComputeIDsOnRow, error)
+	ListOpenWorkspaceComputes(ctx context.Context) ([]ledgerdb.WorkspaceCompute, error)
+	ListOpenWorkspaceViews(ctx context.Context) ([]ledgerdb.WorkspaceView, error)
+	ListOpenWorkspaces(ctx context.Context) ([]ledgerdb.Workspace, error)
+	ListUnsettledGoldens(ctx context.Context) ([]ledgerdb.Golden, error)
+	ListWorkspaceComputesOf(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceCompute, error)
+	ListWorkspaceGenerations(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceGeneration, error)
+	ListWorkspaceNodes(ctx context.Context) ([]ledgerdb.ListWorkspaceNodesRow, error)
+	ListWorkspaces(ctx context.Context, arg ledgerdb.ListWorkspacesParams) ([]ledgerdb.Workspace, error)
+	ReadGolden(ctx context.Context, id string) (ledgerdb.Golden, error)
+	ReadNodeDecommissionedAt(ctx context.Context, name string) (string, error)
+	ReadWorkspace(ctx context.Context, id string) (ledgerdb.Workspace, error)
+	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
+	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
+	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -445,6 +470,30 @@ type WriteOps interface {
 	UpsertPendingCompletion(ctx context.Context, arg ledgerdb.UpsertPendingCompletionParams) error
 	UpsertScaleSet(ctx context.Context, arg ledgerdb.UpsertScaleSetParams) error
 	WithdrawNode(ctx context.Context, arg ledgerdb.WithdrawNodeParams) (int64, error)
+
+	// Workspaces and goldens (migration 86).
+	ClaimWorkspaceGeneration(ctx context.Context, arg ledgerdb.ClaimWorkspaceGenerationParams) (int64, error)
+	ClearWorkspaceIdleWarning(ctx context.Context, id string) error
+	CompleteWorkspaceGeneration(ctx context.Context, arg ledgerdb.CompleteWorkspaceGenerationParams) (int64, error)
+	InsertGolden(ctx context.Context, arg ledgerdb.InsertGoldenParams) error
+	MarkGoldenShared(ctx context.Context, id string) error
+	InsertWorkspace(ctx context.Context, arg ledgerdb.InsertWorkspaceParams) error
+	InsertWorkspaceCompute(ctx context.Context, arg ledgerdb.InsertWorkspaceComputeParams) error
+	InsertWorkspaceGeneration(ctx context.Context, arg ledgerdb.InsertWorkspaceGenerationParams) error
+	InsertWorkspaceView(ctx context.Context, arg ledgerdb.InsertWorkspaceViewParams) error
+	InvalidateWorkspaceGenerations(ctx context.Context, arg ledgerdb.InvalidateWorkspaceGenerationsParams) (int64, error)
+	MarkWorkspaceIdleWarned(ctx context.Context, arg ledgerdb.MarkWorkspaceIdleWarnedParams) (int64, error)
+	RecordGoldenEvidence(ctx context.Context, arg ledgerdb.RecordGoldenEvidenceParams) (int64, error)
+	RecordNodeWorkspaceCapability(ctx context.Context, arg ledgerdb.RecordNodeWorkspaceCapabilityParams) error
+	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
+	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
+	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
+	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
+	SetWorkspaceGenerationState(ctx context.Context, arg ledgerdb.SetWorkspaceGenerationStateParams) (int64, error)
+	SetWorkspaceState(ctx context.Context, arg ledgerdb.SetWorkspaceStateParams) (int64, error)
+	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)
+	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
+	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

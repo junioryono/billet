@@ -1,0 +1,240 @@
+-- Workspaces, their compute leases, generations and views (migration 86, ADR-017).
+--
+-- Every state change is fenced on the row's epoch and bumps it, so a writer that
+-- read an older row is refused rather than overwriting a decision it never saw;
+-- internal/alloc reads the rows changed and answers ErrFenced on zero.
+
+-- name: InsertWorkspace :exec
+INSERT INTO workspaces
+   (id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+    epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at)
+VALUES (@id, @owner, @organisation, @repository, @name, @golden_id, @volume, @volume_holder,
+        @state, 0, @current_compute, @forked_from, @fork_view, @branch, @created_by,
+        @created_at, @updated_at);
+
+-- name: ReadWorkspace :one
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at
+  FROM workspaces WHERE id = @id;
+
+-- name: ListWorkspaces :many
+-- Every workspace, newest first, bounded: the open ones always, and the ended
+-- ones only when asked.
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at
+  FROM workspaces
+ WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
+ ORDER BY created_at DESC, id
+ LIMIT CAST(@max_rows AS BIGINT);
+
+-- name: ListOpenWorkspaces :many
+-- Every open workspace, oldest first, unbounded: the controller's whole work set, which
+-- no listing's bound may define.
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at
+  FROM workspaces
+ WHERE state NOT IN ('destroyed', 'failed')
+ ORDER BY created_at, id;
+
+-- name: CountOpenWorkspacesOfOwner :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
+ WHERE organisation = @organisation AND owner = @owner AND state NOT IN ('destroyed', 'failed');
+
+-- name: SetWorkspaceState :execrows
+-- Move a workspace, fenced on the epoch it was read at. The request is cleared or
+-- kept by the caller, never by this statement's own judgement.
+UPDATE workspaces
+   SET state = @state, current_compute = @current_compute, volume_holder = @volume_holder,
+       request = @request, recovery = @recovery, fork_view = @fork_view,
+       updated_at = @updated_at, destroyed_at = @destroyed_at, epoch = epoch + 1
+ WHERE id = @id AND epoch = @epoch;
+
+-- name: RequestWorkspace :execrows
+-- Record an explicit request that names a workspace. Only an open workspace with no
+-- other request outstanding takes one; the same request again is the same act.
+UPDATE workspaces
+   SET request = @request, requested_by = @requested_by, requested_at = @requested_at,
+       updated_at = @requested_at, epoch = epoch + 1
+ WHERE id = @id AND state NOT IN ('destroyed', 'failed')
+   AND (request = '' OR request = @request);
+
+-- name: RecordWorkspaceActivity :execrows
+-- When a workspace was last seen doing something. An observation, which decides no
+-- transition, so it does not move the epoch.
+UPDATE workspaces SET last_activity_at = @at
+ WHERE id = @id AND state = 'running' AND last_activity_at < @at;
+
+-- name: MarkWorkspaceIdleWarned :execrows
+UPDATE workspaces SET idle_warned_at = @at
+ WHERE id = @id AND idle_warned_at = '' AND state = 'running';
+
+-- name: ClearWorkspaceIdleWarning :exec
+-- Activity after a warning makes the next idle spell warn again.
+UPDATE workspaces SET idle_warned_at = ''
+ WHERE id = @id AND idle_warned_at != '' AND last_activity_at > idle_warned_at;
+
+-- name: ListIdleWorkspaces :many
+-- The running workspaces nothing has been seen to use since cutoff, and not yet
+-- warned. A workspace never seen at all counts from when it was created.
+SELECT id, owner, organisation, repository, name, last_activity_at, created_at
+  FROM workspaces
+ WHERE state = 'running' AND idle_warned_at = ''
+   AND CASE WHEN last_activity_at = '' THEN created_at ELSE last_activity_at END < @cutoff
+ ORDER BY id
+ LIMIT 256;
+
+-- name: InsertWorkspaceCompute :exec
+INSERT INTO workspace_computes
+   (id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
+    vcpu, memory, phase, epoch, created_at)
+VALUES (@id, @kind, @workspace_id, @golden_id, @generation_id, @node, @site, @provider,
+        @store_id, @vcpu, @memory, @phase, 0, @created_at);
+
+-- name: ReadWorkspaceCompute :one
+SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
+       vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
+       gone_at, gone_proof, operator, detail
+  FROM workspace_computes WHERE id = @id;
+
+-- name: SetWorkspaceComputePhase :execrows
+-- Move a compute lease, fenced on its epoch. Its charge ends exactly when phase
+-- becomes gone or refused, which internal/alloc writes only with a proof.
+UPDATE workspace_computes
+   SET phase = @phase, holder_incarnation = @holder_incarnation, launched_at = @launched_at,
+       stopping_at = @stopping_at, gone_at = @gone_at, gone_proof = @gone_proof,
+       operator = @operator, detail = @detail, epoch = epoch + 1
+ WHERE id = @id AND epoch = @epoch;
+
+-- name: ListOpenWorkspaceComputes :many
+-- Every compute lease still charged, oldest first.
+SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
+       vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
+       gone_at, gone_proof, operator, detail
+  FROM workspace_computes
+ WHERE phase NOT IN ('gone', 'refused')
+ ORDER BY created_at, id;
+
+-- name: ListOpenWorkspaceComputeIDsOn :many
+-- The compute leases still charged to one host, which its node must never sweep as
+-- orphans or adopt as jobs.
+SELECT id, kind, phase FROM workspace_computes
+ WHERE node = @node AND phase NOT IN ('gone', 'refused')
+ ORDER BY id;
+
+-- name: ListWorkspaceComputesOf :many
+-- Every compute lease a workspace has had, oldest first.
+SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
+       vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
+       gone_at, gone_proof, operator, detail
+  FROM workspace_computes
+ WHERE workspace_id = @workspace_id
+ ORDER BY created_at, id;
+
+-- name: CountChargedComputesOfWorkspace :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM workspace_computes
+ WHERE workspace_id = @workspace_id AND phase NOT IN ('gone', 'refused');
+
+-- name: InsertWorkspaceGeneration :exec
+INSERT INTO workspace_generations (id, workspace_id, source_compute, node, store_id, state, created_at)
+VALUES (@id, @workspace_id, @source_compute, @node, @store_id, 'writing', @created_at);
+
+-- name: ReadWorkspaceGeneration :one
+SELECT id, workspace_id, source_compute, node, store_id, fingerprint, record_digest,
+       state_digest, memory_digest, system_snap, volume_snap, state, claimed_by, created_at,
+       completed_at, claimed_at, detail
+  FROM workspace_generations WHERE id = @id;
+
+-- name: ListWorkspaceGenerations :many
+SELECT id, workspace_id, source_compute, node, store_id, fingerprint, record_digest,
+       state_digest, memory_digest, system_snap, volume_snap, state, claimed_by, created_at,
+       completed_at, claimed_at, detail
+  FROM workspace_generations
+ WHERE workspace_id = @workspace_id
+ ORDER BY created_at, id;
+
+-- name: CompleteWorkspaceGeneration :execrows
+-- A generation durably written, with what the suspend captured. Only from writing.
+UPDATE workspace_generations
+   SET fingerprint = @fingerprint, record_digest = @record_digest, state_digest = @state_digest,
+       memory_digest = @memory_digest, system_snap = @system_snap, volume_snap = @volume_snap,
+       state = 'complete', completed_at = @completed_at
+ WHERE id = @id AND state = 'writing';
+
+-- name: SetWorkspaceGenerationState :execrows
+-- Move a generation from exactly the state it was read in.
+UPDATE workspace_generations SET state = @to_state, detail = @detail
+ WHERE id = @id AND state = @from_state;
+
+-- name: ClaimWorkspaceGeneration :execrows
+-- Take a generation for one resume, from eligible only. A claim is never undone,
+-- and the unique index allows one per workspace, so a generation runs at most once.
+UPDATE workspace_generations
+   SET state = 'claimed', claimed_by = @claimed_by, claimed_at = @claimed_at
+ WHERE id = @id AND state = 'eligible';
+
+-- name: InvalidateWorkspaceGenerations :execrows
+-- Make every generation of a workspace that could still be loaded unloadable: the
+-- fence a fallback writes before it moves the volume.
+UPDATE workspace_generations SET state = 'invalid', detail = @detail
+ WHERE workspace_id = @workspace_id AND state IN ('writing', 'complete', 'eligible');
+
+-- name: InsertWorkspaceView :exec
+INSERT INTO workspace_views (id, workspace_id, compute_id, node, store_id, for_workspace, state, created_at)
+VALUES (@id, @workspace_id, @compute_id, @node, @store_id, @for_workspace, 'taking', @created_at);
+
+-- name: ReadWorkspaceView :one
+SELECT id, workspace_id, compute_id, node, store_id, snap, for_workspace, state, created_at, released_at
+  FROM workspace_views WHERE id = @id;
+
+-- name: SetWorkspaceViewState :execrows
+UPDATE workspace_views SET state = @to_state, snap = @snap, released_at = @released_at
+ WHERE id = @id AND state = @from_state;
+
+-- name: ListOpenWorkspaceViews :many
+SELECT id, workspace_id, compute_id, node, store_id, snap, for_workspace, state, created_at, released_at
+  FROM workspace_views
+ WHERE state IN ('taking', 'ready')
+ ORDER BY created_at, id;
+
+-- name: ListWorkspaceNodes :many
+-- The hosts a workspace or a golden build may be placed on: in contact, taking
+-- work, and saying what they can do with workspaces.
+SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
+       runs_workspaces, builds_goldens, golden_store
+  FROM nodes
+ WHERE live = 1 AND drained = 0
+ ORDER BY name;
+
+-- name: RecordNodeWorkspaceCapability :exec
+-- What a registration said it can do with workspaces, written in the registration's
+-- own transaction, so a re-registration that says less is held to it at once.
+UPDATE nodes
+   SET runs_workspaces = @runs_workspaces, builds_goldens = @builds_goldens,
+       golden_store = @golden_store
+ WHERE name = @name;
+
+-- name: UpsertNodeFingerprint :exec
+INSERT INTO node_fingerprints (node, image, fingerprint, node_epoch, observed_at)
+VALUES (@node, @image, @fingerprint, @node_epoch, @observed_at)
+ON CONFLICT (node, image) DO UPDATE SET
+   fingerprint = excluded.fingerprint, node_epoch = excluded.node_epoch,
+   observed_at = excluded.observed_at;
+
+-- name: ListNodeFingerprintsFor :many
+-- Every host's fingerprint for one image, as of the registration it was asked under.
+-- A fingerprint from an earlier registration says nothing about the host now.
+SELECT f.node, f.fingerprint
+  FROM node_fingerprints f JOIN nodes n ON n.name = f.node AND n.epoch = f.node_epoch
+ WHERE f.image = @image
+ ORDER BY f.node;
+
+-- name: ReadNodeDecommissionedAt :one
+-- When an operator took one host out of the fleet, or '' while it is a member: the
+-- one case an operator may assert a workspace compute there is gone.
+SELECT decommissioned_at FROM nodes WHERE name = @name;

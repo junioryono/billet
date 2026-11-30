@@ -146,6 +146,8 @@ func explainDisruption(d alloc.Disruption, detail string) string {
 		return "the machine was reclaimed"
 	case alloc.DisruptionHeldPastLimit:
 		return "billet destroyed it under the node's configured custody limit"
+	case alloc.DisruptionRootPoolFull:
+		return "its node stopped it because the pool its root disk was on ran out of space"
 	}
 
 	return strconv.Quote(string(d))

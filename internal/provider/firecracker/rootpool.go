@@ -1,0 +1,133 @@
+package firecracker
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/junioryono/billet/internal/lease"
+	"github.com/junioryono/billet/internal/provider"
+)
+
+// spaceWatcher is a root disk whose guests share a pool that can run out of space
+// (internal/thinroot's, ADR-033). A disk without one has nothing to watch.
+type spaceWatcher interface {
+	// LostWrites answers the root disks whose guests may have lost writes to a full
+	// pool, by name: a durable obligation, kept until each disk is discarded.
+	LostWrites(ctx context.Context) ([]string, error)
+}
+
+// poolFullPoll is how often a provider whose root disks share a pool asks which
+// guests must stop, and poolStopRepeat how long it waits before naming a guest again
+// that is still running: a notice the node could not act on (a guest still being
+// launched, a failure it could not record) is named again rather than lost.
+var (
+	poolFullPoll   = 5 * time.Second
+	poolStopRepeat = 30 * time.Second
+)
+
+// poolStops is when each guest was last named for a full pool.
+type poolStops struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+// NextInterruption names each guest whose root disk the disk marks as having lost
+// writes to a full pool, with lease.RootPoolFullReason, so the node stops it and
+// records the job disrupted (ADR-033); one still running poolStopRepeat after it was
+// named is named again, until it is gone.
+//
+// A GUEST WHOSE WRITES FAIL MAY STILL REPORT SUCCESS: a guest's writes land in the
+// host's page cache first and the failure surfaces in the host's writeback, where
+// the guest never sees it, so billet ends every guest that was on the pool rather
+// than let a job pass on lost writes. A disk with no pool never answers: the call
+// waits for ctx.
+func (p *Provider) NextInterruption(ctx context.Context) (*provider.InterruptionNotice, error) {
+	watcher, ok := p.disk.(spaceWatcher)
+	if !ok {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	list := p.listForStops
+	if list == nil {
+		list = p.List
+	}
+
+	for {
+		lost, err := watcher.LostWrites(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(lost) > 0 {
+			instances, err := list(ctx)
+			if err != nil {
+				return nil, err
+			}
+
+			if notice := p.poolStops.next(instances, lost, time.Now()); notice != nil {
+				return notice, nil
+			}
+		}
+
+		timer := time.NewTimer(poolFullPoll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// next is a notice for the first listed guest whose root disk is lost and that was
+// not named within poolStopRepeat, forgetting the guests no longer listed, or nil.
+func (s *poolStops) next(instances []*Instance, lost []string, now time.Time) *provider.InterruptionNotice {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.last == nil {
+		s.last = map[string]time.Time{}
+	}
+
+	listed := map[string]bool{}
+	for _, inst := range instances {
+		listed[inst.ID] = true
+	}
+
+	for id := range s.last {
+		if !listed[id] {
+			delete(s.last, id)
+		}
+	}
+
+	marked := map[string]bool{}
+	for _, name := range lost {
+		marked[name] = true
+	}
+
+	for _, inst := range instances {
+		if !marked[inst.Name] {
+			continue
+		}
+
+		if at, ok := s.last[inst.ID]; ok && now.Sub(at) < poolStopRepeat {
+			continue
+		}
+
+		s.last[inst.ID] = now
+
+		return &provider.InterruptionNotice{InstanceID: inst.ID, Action: "root-pool-full",
+			Reason: lease.RootPoolFullReason}
+	}
+
+	return nil
+}
+
+// AcknowledgeInterruption has nothing to acknowledge: the disk's marks are the record.
+func (*Provider) AcknowledgeInterruption(context.Context, *provider.InterruptionNotice) error {
+	return nil
+}
