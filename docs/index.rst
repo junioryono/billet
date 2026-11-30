@@ -83,9 +83,9 @@
 billet
 ======
 
-**Self-hosted GitHub Actions runners on your own hardware, with the cloud as fallback and a cache beside the compute.**
+**Fast GitHub Actions runners on machines you own, with the cloud as fallback and caches beside the jobs.**
 
-billet runs your GitHub Actions jobs on machines you control: a server under your desk, a Mac mini, or EC2 when the box at home is off. One ``runs-on`` label can mean "the machine at home if it is up, the cloud if it is not". The control plane talks to GitHub over an outbound long-poll, so GitHub never connects to you, and a single-box deployment opens nothing at all.
+billet runs your GitHub Actions jobs on machines you control: a Linux server, a Mac mini or bare metal you rent, with your own AWS account taking what they cannot. Each job runs in a fresh VM on every backend but Docker, on Linux and EC2 its caches are served from storage at the same site, and one ``runs-on`` label fills your machines first and spills the rest to EC2. It is open source and one static binary, and nothing is hosted: the control plane talks to GitHub over an outbound long-poll, so GitHub never connects to you, and a single-box deployment accepts no connection from outside the machine.
 
 .. code-block:: bash
 

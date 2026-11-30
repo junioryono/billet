@@ -12,6 +12,8 @@ What reaches the step that failed:
 - **GitHub's hosted runners fetch from the registry directly,** and GitHub publishes no registry cache for them.
 - **The hosted-runner services that cache npm ask the workflow to change.** Blacksmith's documented answer (read 2026-10-22) is a sticky disk mounted at `~/.npm` or `node_modules` through its own action. RunsOn's pull-through caches are an opt-in label extra, and they cover container registries. billet already ships a sticky disk (`actions/stickydisk`), and it has the same limit: it serves `npm ci` from a warm `~/.npm`, but not `pnpm/setup`'s download, and only in a workflow that adds the step.
 
+Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith.
+
 So only interception reaches every npm fetch without a workflow change. billet already intercepts one origin, the Actions results host:
 
 - the guest remaps it in `/etc/hosts` for its own processes, and in a resolver on the Docker gateway for containers;
