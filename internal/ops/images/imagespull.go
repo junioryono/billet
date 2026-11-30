@@ -893,7 +893,7 @@ func resolveImageManifest(
 	fmt.Fprintf(env.Stdout, "fetching the %s guest image's manifest from %s\n", hostArch(), src.BaseURL)
 
 	if policy.Required {
-		fmt.Fprintf(env.Stdout, "requiring a signature from %s\n", policy.Identity)
+		fmt.Fprintf(env.Stdout, "requiring a signature from %s\n", policy.Accepted())
 	} else {
 		fmt.Fprintln(env.Stdout, "WARNING: importing without verifying who published this manifest")
 	}
