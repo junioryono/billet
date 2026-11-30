@@ -979,7 +979,8 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		// plane's own registration must write this row, so doing it there would
 		// hide a regression that stopped it — the node would bind happily against
 		// a row this harness had helpfully created.
-		if _, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{Name: host, Provider: kind, VCPU: testNodeVCPU, Memory: testNodeMemory}); err != nil {
+		if _, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{Name: host, Provider: kind,
+			VCPU: testNodeVCPU, Memory: testNodeMemory, Architectures: harnessArchitectures(kind, nil)}); err != nil {
 			t.Fatalf("RegisterNode: %v", err)
 		}
 
@@ -1124,8 +1125,11 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 			VCPU:      testNodeVCPU,
 			Memory:    testNodeMemory,
 			EC2Shapes: np.shapes,
-			Log:       log,
-			Backoff:   50 * time.Millisecond,
+			// THE ARCHITECTURES A REAL NODE REPORTS (app.NodeArchitectures): a host-run
+			// backend's is the host's, so a generated tier naming its `arch` places.
+			Architectures: harnessArchitectures(np.kind, np.shapes),
+			Log:           log,
+			Backoff:       50 * time.Millisecond,
 			// The node's drain_timeout, when a scenario sets one; zero leaves the
 			// loop's own default.
 			DrainTimeout: np.drainTimeout,

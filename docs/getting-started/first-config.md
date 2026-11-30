@@ -48,16 +48,18 @@ tiers:
     vcpu: 2
     memory: 8GiB
     image: ghcr.io/actions/actions-runner:latest
+    arch: x64                            # this machine's; arm64 on an arm64 one
     trust: untrusted
   - label: billet-4vcpu-ubuntu-2404
     provider: docker
     vcpu: 4
     memory: 16GiB
     image: ghcr.io/actions/actions-runner:latest
+    arch: x64
     trust: untrusted
 ```
 
-A `server` block for the control plane, a `github` block for the App, a `node` block for this machine as the one that runs jobs, and `tiers`, where each tier is one `runs-on` label. A label reads the way GitHub's own do: size, then OS and release (`billet-4vcpu-ubuntu-2404`), with `-arm` on an arm64 machine. [Configuration](../reference/configuration.md) documents every key.
+A `server` block for the control plane, a `github` block for the App, a `node` block for this machine as the one that runs jobs, and `tiers`, where each tier is one `runs-on` label. A label reads the way GitHub's own do: size, then OS and release (`billet-4vcpu-ubuntu-2404`), with `-arm` on an arm64 machine, where `arch:` says `arm64`. [Configuration](../reference/configuration.md) documents every key.
 
 **The image is GitHub's runner and not GitHub's whole toolset.** `ghcr.io/actions/actions-runner` is the runner on Ubuntu 24.04. Tools a hosted runner has preinstalled (JDKs, browsers, the tool cache) arrive through their `setup-*` actions, which download them on first use; `actions/setup-node`, `setup-python` and the rest work unchanged. A container cannot run `docker build` inside a job. A [Firecracker host](../deploying/linux-firecracker-host.md) boots GitHub's full toolset image and can.
 

@@ -1148,7 +1148,7 @@ func TestEmitAnsibleCanDescribeAnotherMachine(t *testing.T) {
 	notes := captureStderr(t, func() {
 		out = capture(t, func() {
 			initErr = Init(t.Context(), processEnv(), append(emitAnsibleArgs(path),
-				"--max-vcpu", "8", "--max-memory", "32GiB"))
+				"--max-vcpu", "8", "--max-memory", "32GiB", "--arch", "x64"))
 		})
 	})
 	if initErr != nil {
