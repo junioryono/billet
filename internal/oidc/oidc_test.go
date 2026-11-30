@@ -483,6 +483,9 @@ func TestKeysSharingAKidAreCouldNotTell(t *testing.T) {
 	for name, keys := range map[string][]map[string]string{
 		"good first": {rsaJWK("a", &good.PublicKey), rsaJWK("a", &other.PublicKey)},
 		"good last":  {rsaJWK("a", &other.PublicKey), rsaJWK("a", &good.PublicKey)},
+		"malformed first": {
+			{"kty": "RSA", "kid": "a", "n": "", "e": "AQAB"}, rsaJWK("a", &good.PublicKey),
+		},
 	} {
 		f := newFakeIssuer(t)
 		f.setKeys(keys...)
@@ -636,6 +639,8 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 		`{"kid":"a","use":"enc","kty":"RSA","x5t":"1","X5T":"2"}`:                    {"", jwkIgnored},
 		`{"kid":7,"use":"enc","p":1,"P":2}`:                                          {"", jwkIgnored},
 		`{"kid":"a","kty":"oct","k":"AA","K":"BB"}`:                                  {"", jwkIgnored},
+		`{"kid":"a","kty":"EC","crv":"P-384","x5t":"1","X5T":"2"}`:                   {"", jwkIgnored},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","kty":"oct"}`:                  {"a", jwkMalformed},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","\u0075se":"enc"}`: {"a", jwkMalformed},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","crv":null,"x":7}`:             {"a", jwkUsable},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB"} {}`:                           {"", jwkMalformed},

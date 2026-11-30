@@ -715,8 +715,17 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 		}
 	}
 	if !twice[foldName("kty")] {
-		if kty, ok := str("kty"); ok && kty != "" && kty != "RSA" && kty != "EC" && kty != "OKP" {
+		kty, ok := str("kty")
+		if ok && kty != "" && kty != "RSA" && kty != "EC" && kty != "OKP" {
 			return "", nil, jwkIgnored
+		}
+		// SO IS AN EC OR OKP KEY WHOSE ONE CURVE IS ONE THIS PACKAGE DOES NOT USE.
+		if ok && !twice[foldName("crv")] && (kty == "EC" || kty == "OKP") {
+			crv, crvOK := str("crv")
+			supported := (kty == "EC" && crv == "P-256") || (kty == "OKP" && crv == "Ed25519")
+			if crvOK && crv != "" && !supported {
+				return "", nil, jwkIgnored
+			}
 		}
 	}
 
