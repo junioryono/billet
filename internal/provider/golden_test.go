@@ -23,6 +23,8 @@ func TestCheckScopeAcceptsOnlyAScopeANodeCanCompareExactly(t *testing.T) {
 		{"répo", "0xc3"},
 		{"tab\there", "0x9"},
 		{"del\x7f", "0x7f"},
+		{"-repository:acme/app", `'-'`},
+		{" repository:acme/app", `' '`},
 	} {
 		if err := CheckScope(tc.scope); err == nil || !strings.Contains(err.Error(), tc.says) {
 			t.Errorf("CheckScope(%q) = %v, want a refusal saying %q", tc.scope, err, tc.says)

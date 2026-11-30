@@ -811,7 +811,7 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 			return nil, err
 		}
 
-		return firecracker.New(deployment, *cfg.Node.Firecracker, store, FirecrackerOptions(cfg)...)
+		return firecracker.New(deployment, *cfg.Node.Firecracker, FirecrackerRootDisk(store), FirecrackerOptions(cfg)...)
 
 	case config.ProviderTart:
 		// Labelled with the DEPLOYMENT id for the docker backend's reason: two

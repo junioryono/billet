@@ -1,9 +1,12 @@
 package ceph
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func gens(names ...string) []Generation {
@@ -334,6 +337,29 @@ func TestReapPreservesAGenerationVerifiedAfterThePreview(t *testing.T) {
 	}
 }
 
+// A GENERATION A GOLDEN CLONED AFTER THE PREVIEW IS KEPT TOO: the goldens are read
+// again under the lock, as everything else the plan rests on is.
+func TestReapPreservesAGenerationAGoldenClonedAfterThePreview(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{
+		snapshots: []string{gen.Name},
+		children: map[string]string{
+			"billet-images/ubuntu-2404-x64@" + gen.Name: `[{"pool":"billet-cache","pool_namespace":"",` +
+				`"image":"golden-0123456789abcdef0123456789abcdef"}]`,
+		},
+	}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+
+	if len(removed) != 0 {
+		t.Fatalf("removed a generation a golden is cloned from: %v", removed)
+	}
+}
+
 func TestReapPreservesAContractBackfilledAfterThePreview(t *testing.T) {
 	gen := gens("g20260815000000")[0]
 	verified := map[string]bool{gen.Name: true}
@@ -372,5 +398,446 @@ func TestReapStillRemovesAnUnchangedVerifiedGenerationShownAsDoomed(t *testing.T
 	}
 	if !slices.Equal(removed, []string{gen.Name}) {
 		t.Fatalf("removed = %v, want the unchanged generation shown in the preview", removed)
+	}
+}
+
+// A GENERATION A GOLDEN IS STILL CLONED FROM IS KEPT, however old and unverified:
+// the golden resolves its kernel through that generation's pairing, which a reap
+// removes, and could never be restored again.
+func TestAGenerationAGoldenClonesIsKept(t *testing.T) {
+	t.Parallel()
+
+	built := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	all := []Generation{
+		{Name: "g20261101000000", Built: built},
+		{Name: "g20261102000000", Built: built.Add(24 * time.Hour)},
+	}
+
+	plan := PlanReap(all, map[string]bool{}, map[string]string{}, Retention{Keep: 1,
+		Goldens: []string{"g20261101000000"}})
+
+	reasons := map[string]string{}
+	for _, item := range plan {
+		reasons[item.Generation.Name] = item.Reason
+	}
+
+	if reasons["g20261101000000"] != "a golden is cloned from it" {
+		t.Errorf("the golden's generation was planned %q, want it kept for the golden", reasons["g20261101000000"])
+	}
+
+	if reasons["g20261102000000"] != "" {
+		t.Errorf("an unverified generation no golden clones was kept: %q", reasons["g20261102000000"])
+	}
+
+	// A VERIFIED ONE A GOLDEN ALSO CLONES IS KEPT AS VERIFIED, and counted as such: the
+	// golden's reason only keeps what would otherwise go.
+	verified := PlanReap(all, map[string]bool{"g20261102000000": true}, map[string]string{}, Retention{Keep: 1,
+		Goldens: []string{"g20261102000000"}})
+	for _, item := range verified {
+		if item.Generation.Name == "g20261102000000" && !strings.HasPrefix(item.Reason, "verified") {
+			t.Errorf("a verified generation a golden clones was kept as %q, want verification's reason", item.Reason)
+		}
+	}
+}
+
+// THE GENERATIONS A GOLDEN CLONES ARE READ FROM EACH GENERATION'S CLONES: a disk named
+// golden-<lease id> in the cache pool holds its generation, a job's clone or another
+// pool's image does not, a generation already gone holds none, and a listing that
+// cannot be read is an error, never "none".
+func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
+	t.Parallel()
+
+	all := gens("g20261101000000", "g20261102000000", "g20261103000000", "g20261104000000", "g20261105000000")
+	children := map[string]string{
+		"billet-images/ubuntu@g20261101000000": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"}]`,
+		"billet-images/ubuntu@g20261102000000": `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`,
+		"billet-images/ubuntu@g20261103000000": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-app"},` +
+			`{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef-state"}]`,
+		// ANOTHER SITE'S CACHE POOL, sharing this image pool: its golden holds the
+		// generation too.
+		"billet-images/ubuntu@g20261104000000": `[{"pool":"site-b-cache","pool_namespace":"","image":"golden-fedcba9876543210fedcba9876543210"}]`,
+	}
+
+	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+		spec := args[len(args)-1]
+		if out, ok := children[spec]; ok {
+			return []byte(out), nil
+		}
+
+		// THE LISTING OF SNAPSHOTS no longer has the fifth, which is how its ENOENT is
+		// gone.
+		if slices.Contains(args, "snap") {
+			return []byte(`[{"id":1,"name":"g20261101000000"},{"id":2,"name":"g20261102000000"},` +
+				`{"id":3,"name":"g20261103000000"},{"id":4,"name":"g20261104000000"}]`), nil
+		}
+
+		return nil, errors.New("rbd: error opening image ubuntu: (2) No such file or directory")
+	}
+
+	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := c.GoldenGenerations(t.Context(), "ubuntu@g9", all)
+	if err != nil || !slices.Equal(held, []string{"g20261101000000", "g20261104000000"}) {
+		t.Errorf("GoldenGenerations = %v, %v, want only the generations a golden clones, in any pool", held, err)
+	}
+
+	failing := func(context.Context, string, []string) ([]byte, error) {
+		return nil, errors.New("rbd: (110) timed out")
+	}
+
+	c, err = New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(failing))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if held, err := c.GoldenGenerations(t.Context(), "ubuntu", all); err == nil {
+		t.Errorf("GoldenGenerations whose clones could not be read = %v, want an error", held)
+	}
+}
+
+// AN ENOENT FOR A GENERATION'S CLONES THAT A FRESH LISTING STILL HAS IS NOT A GENERATION
+// GONE: rbd answers it alike for one it cannot open, so the reap refuses rather than
+// remove what a golden may read.
+func TestUnreadableClonesOfALiveGenerationRefuseTheReap(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		snaps  string
+		listed bool
+		gone   bool
+	}{
+		"a snapshot listing that still has it":          {snaps: `[{"id":1,"name":"g20261101000000"}]`},
+		"an image that will not open but is listed":     {listed: true},
+		"an image that will not open and is not listed": {gone: true},
+	} {
+		enoent := errors.New("rbd: error opening image ubuntu: (2) No such file or directory")
+
+		run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+			switch {
+			case slices.Contains(args, "children"):
+				return nil, enoent
+			case slices.Contains(args, "snap"):
+				if tc.snaps == "" {
+					return nil, enoent
+				}
+
+				return []byte(tc.snaps), nil
+			case slices.Contains(args, "ls"):
+				if tc.listed {
+					return []byte(`["ubuntu"]`), nil
+				}
+
+				return []byte(`[]`), nil
+			default:
+				return nil, enoent
+			}
+		}
+
+		c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		held, err := c.GoldenGenerations(t.Context(), "ubuntu", gens("g20261101000000"))
+
+		switch {
+		case tc.gone:
+			if err != nil || len(held) != 0 {
+				t.Errorf("GoldenGenerations when %s = %v, %v, want the generation taken for gone", name, held, err)
+			}
+		case err == nil:
+			t.Errorf("GoldenGenerations when %s = %v, want an error", name, held)
+		}
+	}
+}
+
+// A GOLDEN THAT APPEARS BETWEEN THE REPLAN AND A GENERATION'S REMOVAL KEEPS IT: each
+// generation's clones are read again, under the generation lock, just before it goes.
+func TestReapReadsAGenerationsClonesAgainBeforeRemovingIt(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	spec := "billet-images/ubuntu-2404-x64@" + gen.Name
+	f := &importFake{snapshots: []string{gen.Name}, children: map[string]string{}}
+
+	// THE FIRST READ, IN THE REPLAN, FINDS A BUILDER; THE SECOND, a golden it became,
+	// read while the reap holds the generation lock.
+	reads, lockedAtReread := 0, false
+	f.childrenFor = func(asked string) string {
+		if asked != spec {
+			return "[]"
+		}
+
+		reads++
+		if reads == 2 {
+			lockedAtReread = f.otherLocks["billet-images/"+GenerationLockName] != ""
+		}
+
+		if reads == 1 {
+			return `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`
+		}
+
+		return `[{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"}]`
+	}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+
+	if len(removed) != 0 || reads < 2 {
+		t.Fatalf("removed %v after reading its clones %d times, want it kept for the golden", removed, reads)
+	}
+
+	if !lockedAtReread {
+		t.Error("the reap read the clones again without holding the image pool's generation lock")
+	}
+
+	if f.otherLocks["billet-images/"+GenerationLockName] != "" {
+		t.Error("the reap kept the generation lock")
+	}
+}
+
+// THE GENERATION LOCK IS HELD FOR ONE GENERATION AT A TIME, so a publication whose
+// guest is paused waits for one removal at most: it is let go before the next
+// generation's clones are read.
+func TestReapHoldsTheGenerationLockOneGenerationAtATime(t *testing.T) {
+	all := gens("g20260815000000", "g20260816000000")
+	plan := PlanReap(all, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{all[0].Name, all[1].Name}}
+
+	lock := "billet-images/" + GenerationLockName
+	var holders []string
+
+	f.childrenFor = func(string) string {
+		holders = append(holders, f.otherLocks[lock])
+
+		return "[]"
+	}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+
+	if len(removed) != 2 {
+		t.Fatalf("removed %v, want both generations", removed)
+	}
+
+	// THE LAST TWO READS ARE THE REMOVALS', each under a lock of its own.
+	if n := len(holders); n < 2 || holders[n-1] == "" || holders[n-2] == "" || holders[n-1] == holders[n-2] {
+		t.Errorf("the generation lock at each removal's read was %q, want one taken per generation", holders)
+	}
+}
+
+// AN IMAGE THE POOL STILL LISTS BUT RBD CANNOT OPEN HAS UNKNOWN GENERATIONS, NEVER
+// NONE: snap ls and info both answer ENOENT for it, and an empty answer would let the
+// reap and the kernel reaper take what its goldens need. One the pool does not list
+// has none, as a first import finds.
+func TestAListedImageThatCannotOpenHasUnknownGenerations(t *testing.T) {
+	t.Parallel()
+
+	snapENOENT := func(f *importFake) { f.snapListENOENT = true }
+
+	listed := &importFake{poolImages: `["ubuntu-2404-x64"]`}
+	snapENOENT(listed)
+
+	if all, err := importClient(t, listed).Generations(t.Context(), "ubuntu-2404-x64"); err == nil {
+		t.Errorf("Generations of a listed image that cannot open = %v, want an error", all)
+	}
+
+	absent := &importFake{}
+	snapENOENT(absent)
+
+	if all, err := importClient(t, absent).Generations(t.Context(), "ubuntu-2404-x64"); err != nil || len(all) != 0 {
+		t.Errorf("Generations of an image the pool does not list = %v, %v, want none", all, err)
+	}
+}
+
+// A FAILED RELEASE OF THE GENERATION LOCK AFTER A REMOVAL FAILS NOTHING: the
+// generation's metadata still goes, which no later reap could find again.
+func TestAFailedGenerationLockReleaseStillRemovesTheMetadata(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{gen.Name}, failOtherLockLs: true}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil || len(removed) != 1 {
+		t.Fatalf("reap whose generation lock release failed = %v, %v, want the generation removed", removed, err)
+	}
+
+	if !f.ranWith("image-meta", "remove", "ubuntu-2404-x64", KernelKey+"."+gen.Name) {
+		t.Error("the generation's kernel pairing was left behind")
+	}
+}
+
+// A PUBLICATION ASKS FOR THE GENERATION LOCK SEVERAL TIMES IN EACH GAP A REAP LEAVES
+// between generations, so a reap of many never keeps a paused capture waiting past one
+// removal; and the reap leaves that gap between every two generations it removes.
+func TestAReapLeavesAPublicationRoomBetweenGenerations(t *testing.T) {
+	if generationLockYield < 3*generationLockRetry {
+		t.Fatalf("a reap leaves %s between generations and a publication asks every %s, want several asks per gap",
+			generationLockYield, generationLockRetry)
+	}
+
+	all := gens("g20260815000000", "g20260816000000", "g20260817000000")
+	plan := PlanReap(all, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{all[0].Name, all[1].Name, all[2].Name}}
+	c := importClient(t, f)
+
+	lock := "billet-images/" + GenerationLockName
+	yields := 0
+	c.yield = func(context.Context) error {
+		if f.otherLocks[lock] != "" {
+			t.Error("the reap paused between generations still holding the generation lock")
+		}
+
+		yields++
+
+		return nil
+	}
+
+	removed, err := c.Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil || len(removed) != 3 {
+		t.Fatalf("reap = %v, %v, want three generations removed", removed, err)
+	}
+
+	if yields != 2 {
+		t.Errorf("the reap left %d gaps between three generations, want 2", yields)
+	}
+}
+
+// A SNAPSHOT OR IMAGE LISTING OF JSON NULL IS NO ANSWER, never an empty one: a reap
+// reading either as empty would take a generation for gone.
+func TestANullListingIsNoAnswer(t *testing.T) {
+	t.Parallel()
+
+	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+		return []byte("null"), nil
+	}
+
+	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if snaps, err := c.snapshotList(t.Context(), "ubuntu"); err == nil {
+		t.Errorf("snapshotList of null = %v, want an error", snaps)
+	}
+
+	if images, err := c.Images(t.Context()); err == nil {
+		t.Errorf("Images of null = %v, want an error", images)
+	}
+}
+
+// A REAP DEFERS TO A PUBLICATION STILL WAITING FOR THE GENERATION LOCK, while its
+// token keeps changing, and clears one that stopped changing: the capture whose guest
+// is paused is handed the lock rather than left to race the reap for it.
+func TestAReapDefersToAPublicationStillWaiting(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+
+	for name, tc := range map[string]struct {
+		tokens       []string
+		observations int
+		cleared      bool
+	}{
+		"no publication waits":           {tokens: []string{""}, observations: 0},
+		"one waits, then takes the lock": {tokens: []string{"a", "b", ""}, observations: 2},
+		"a token left behind":            {tokens: repeated("a", staleReads+1), observations: staleReads, cleared: true},
+		// A PUBLICATION INSIDE ONE LONG ATTEMPT writes nothing for a while, then again.
+		"one silent through a long attempt": {tokens: append(append([]string{"a"}, repeated("a", staleReads-1)...),
+			"b", ""), observations: staleReads + 1},
+	} {
+		f := &importFake{snapshots: []string{gen.Name}, waiting: tc.tokens}
+		c := importClient(t, f)
+
+		observations := 0
+		c.waitObserve = func(context.Context) error {
+			if f.otherLocks["billet-images/"+GenerationLockName] != "" {
+				t.Errorf("%s: the reap watched the token holding the generation lock", name)
+			}
+
+			observations++
+
+			return nil
+		}
+
+		removed, err := c.Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+		if err != nil || len(removed) != 1 {
+			t.Fatalf("%s: reap = %v, %v, want the generation removed after deferring", name, removed, err)
+		}
+
+		if observations != tc.observations {
+			t.Errorf("%s: the reap watched the token %d times, want %d", name, observations, tc.observations)
+		}
+
+		if cleared := f.ranWith("image-meta", "remove", "billet-images/"+GenerationLockName, "billet.waiting"); cleared != tc.cleared {
+			t.Errorf("%s: the reap cleared the token: %t, want %t", name, cleared, tc.cleared)
+		}
+	}
+}
+
+// A NULL LIST OF A GENERATION'S CLONES IS NO ANSWER: the reap refuses rather than
+// remove what a golden may read.
+func TestANullListOfClonesRefusesTheReap(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{gen.Name}, childrenFor: func(string) string { return "null" }}
+
+	if removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0}); err == nil ||
+		len(removed) != 0 {
+		t.Fatalf("reap whose clones list was null = %v, %v, want it refused", removed, err)
+	}
+
+	if f.ranWith("snap", "rm") || f.ranWith("image-meta", "remove", "ubuntu-2404-x64", KernelKey) {
+		t.Error("a reap whose clones list was null removed the generation or its metadata")
+	}
+}
+
+// staleReads is how many unchanged reads of a waiting token clear it.
+var staleReads = int(waitingTokenStaleAfter / generationWaitObservation)
+
+// repeated is n copies of s.
+func repeated(s string, n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = s
+	}
+
+	return out
+}
+
+// A PUBLICATION THAT ANNOUNCES WHILE A REAP WAITS FOR THE LOCK STILL GOES FIRST: the reap
+// that takes the lock finds the token, gives the lock back and defers.
+func TestAReapGivesTheLockBackToAPublicationThatAnnouncedMeanwhile(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+
+	// NONE BEFORE THE LOCK; ONE ONCE IT IS TAKEN, then renewed, then gone.
+	f := &importFake{snapshots: []string{gen.Name}, waiting: []string{"", "x", "x", "y", ""}}
+	c := importClient(t, f)
+
+	lock := "billet-images/" + GenerationLockName
+	observations := 0
+	c.waitObserve = func(context.Context) error {
+		if f.otherLocks[lock] != "" {
+			t.Error("the reap deferred to a publication still holding the generation lock")
+		}
+
+		observations++
+
+		return nil
+	}
+
+	removed, err := c.Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil || len(removed) != 1 {
+		t.Fatalf("reap = %v, %v, want the generation removed after the publication's turn", removed, err)
+	}
+
+	if observations == 0 {
+		t.Error("the reap kept the lock though a publication announced while it waited for it")
 	}
 }

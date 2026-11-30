@@ -314,7 +314,7 @@ func (c *Client) Images(ctx context.Context) ([]string, error) {
 	}
 
 	var names []string
-	if err := json.Unmarshal(out, &names); err != nil {
+	if err := json.Unmarshal(out, &names); err != nil || names == nil {
 		return nil, fmt.Errorf("ceph: %s did not list %s as json", c.bin, c.cfg.ImagePool)
 	}
 
@@ -323,7 +323,7 @@ func (c *Client) Images(ctx context.Context) ([]string, error) {
 	kept := names[:0]
 
 	for _, name := range names {
-		if name == LockImageName {
+		if name == LockImageName || name == GenerationLockName {
 			continue
 		}
 

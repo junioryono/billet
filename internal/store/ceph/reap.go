@@ -2,7 +2,9 @@ package ceph
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -21,6 +23,11 @@ type Retention struct {
 	// Pinned are generations a tier names explicitly. A config may pin one and
 	// expect it to be there forever, and removing it would strand that tier.
 	Pinned []string
+	// Goldens are generations a golden's system disk is still cloned from
+	// (GoldenGenerations). Each golden's record resolves its kernel through its
+	// generation's pairing, which a reap removes, and a golden whose kernel is gone
+	// can never be restored again, however much the ledger still names it.
+	Goldens []string
 }
 
 // Reapable is one generation and why it is being removed, or kept.
@@ -100,6 +107,11 @@ func PlanReap(
 			}
 
 			item.Reason = reason
+
+		// AFTER WHAT VERIFICATION KEEPS, so it keeps only what would otherwise go and
+		// neither hides that reason nor moves the count of rollbacks.
+		case slices.Contains(keep.Goldens, gen.Name):
+			item.Reason = "a golden is cloned from it"
 		}
 
 		plan = append(plan, item)
@@ -182,6 +194,15 @@ func (c *Client) Reap( //nolint:nonamedreturns // the deferred release reports t
 		return nil, err
 	}
 
+	// AND THE GOLDENS AS THEY ARE NOW, so one captured since the preview keeps its
+	// generation too.
+	goldensNow, err := c.GoldenGenerations(ctx, name, allNow)
+	if err != nil {
+		return nil, err
+	}
+
+	retention.Goldens = goldensNow
+
 	originallyDoomed := make(map[string]Reapable, len(plan))
 	for _, item := range plan {
 		if item.Reason == "" {
@@ -208,16 +229,22 @@ func (c *Client) Reap( //nolint:nonamedreturns // the deferred release reports t
 
 	removed = make([]string, 0, len(doomed))
 
-	for _, gen := range doomed {
-		if _, err := c.rbdCmd(ctx, false, "snap", "rm",
-			c.cfg.ImagePool+"/"+name+"@"+gen.Name); err != nil {
-			if isNoSuchFile(err) {
-				// Already gone, which is the ordinary answer when two nodes reap at
-				// once and not a reason to stop.
-				continue
+	for i, gen := range doomed {
+		// A GAP BETWEEN TWO GENERATIONS, so a publication waiting with its guest paused
+		// takes the lock in it (generationLockYield).
+		if i > 0 {
+			if err := c.yieldGenerationLock(ctx); err != nil {
+				return removed, err
 			}
+		}
 
-			return removed, fmt.Errorf("ceph: remove the generation %s@%s: %w", name, gen.Name, err)
+		gone, err := c.removeUnlessGolden(ctx, name, gen.Name)
+		if err != nil {
+			return removed, err
+		}
+
+		if !gone {
+			continue
 		}
 
 		// AND ALL OF ITS METADATA, or the keys outlive the thing they describe: a
@@ -337,4 +364,164 @@ func (c *Client) Generations(ctx context.Context, image string) ([]Generation, e
 	}
 
 	return generations, nil
+}
+
+// GoldenGenerations is the generations of image a golden's system disk is still
+// cloned from, read from each generation's clones (`rbd children`): a disk named
+// golden-<lease id> in any pool. A generation already gone holds none; any
+// other answer that cannot be read is an error, never "none".
+func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Generation) ([]string, error) {
+	name, _, _ := strings.Cut(strings.TrimSpace(image), "@")
+
+	var held []string
+
+	for _, gen := range all {
+		children, err := c.goldenChildren(ctx, c.cfg.ImagePool+"/"+name+"@"+gen.Name)
+
+		// ENOENT IS A GENERATION GONE ONLY AS A FRESH LISTING OF THEM SAYS: rbd answers
+		// it alike for one it cannot open.
+		if errors.Is(err, ErrNoSuchGolden) {
+			gone, goneErr := c.generationGone(ctx, name, gen.Name)
+			if goneErr != nil {
+				return nil, goneErr
+			}
+
+			if gone {
+				continue
+			}
+
+			return nil, fmt.Errorf("ceph: the clones of %s@%s cannot be read though it is still a generation, "+
+				"so nothing is reaped", name, gen.Name)
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("ceph: tell whether a golden is cloned from %s@%s: %w", name, gen.Name, err)
+		}
+
+		// IN ANY POOL: a site or deployment sharing this image pool keeps its goldens in
+		// a cache pool of its own, and its golden needs the generation as much.
+		if slices.ContainsFunc(children, func(child string) bool {
+			_, image, _ := strings.Cut(child, "/")
+			builder, found := strings.CutPrefix(image, GoldenPrefix)
+
+			return found && isLeaseID(builder)
+		}) {
+			held = append(held, gen.Name)
+		}
+	}
+
+	return held, nil
+}
+
+// generationGone answers whether image's generation is no longer one of its
+// snapshots (snapshotList, which answers none only for an image the pool does not
+// list); any listing that cannot be read is an error, never "gone".
+func (c *Client) generationGone(ctx context.Context, image, generation string) (bool, error) {
+	snaps, err := c.snapshotList(ctx, image)
+	if err != nil {
+		return false, fmt.Errorf("ceph: tell whether %s@%s is still a generation: %w", image, generation, err)
+	}
+
+	return !slices.ContainsFunc(snaps, func(s snapshot) bool { return s.Name == generation }), nil
+}
+
+// removeUnlessGolden removes image's generation unless a golden is cloned from it,
+// answering whether it removed it. A removal answered ENOENT answers false, as one
+// another node made first or one of an image that will not open, so its metadata is
+// left as it is.
+//
+// UNDER THE GENERATION LOCK, which a publication of a golden holds from proving its
+// generation live to its rename, and for this one generation only: a builder renamed
+// a golden after the reap first read the clones cannot lose its generation, since
+// they are read again here, and a publication whose guest is paused waits for one
+// generation's removal at most, never a whole reap's. The metadata goes after the
+// lock: once the snapshot is gone, no publication proves it live.
+func (c *Client) removeUnlessGolden(ctx context.Context, image, generation string) (removed bool, err error) { //nolint:nonamedreturns // the deferred release reports through the return value
+	lock, err := c.takeGenerationLockForReap(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	// A RELEASE THAT FAILS FAILS NOTHING THAT SUCCEEDED: it already gives up the cookie,
+	// which the stale bound recovers, and an error after the removal would skip the
+	// generation's metadata, which no later reap could find again.
+	defer func() {
+		if releaseErr := c.releaseGoldenLock(ctx, lock); releaseErr != nil && err != nil {
+			err = errors.Join(err, fmt.Errorf("ceph: release the generation lock: %w", releaseErr))
+		}
+	}()
+
+	held, err := c.GoldenGenerations(ctx, image, []Generation{{Name: generation}})
+	if err != nil {
+		return false, err
+	}
+
+	if len(held) > 0 {
+		return false, nil
+	}
+
+	if _, err := c.rbdCmd(ctx, false, "snap", "rm", c.cfg.ImagePool+"/"+image+"@"+generation); err != nil {
+		if isNoSuchFile(err) {
+			// Already gone, which is the ordinary answer when two nodes reap at once and
+			// not a reason to stop.
+			return false, nil
+		}
+
+		return false, fmt.Errorf("ceph: remove the generation %s@%s: %w", image, generation, err)
+	}
+
+	return true, nil
+}
+
+// yieldGenerationLock waits generationLockYield with the generation lock free, or
+// until ctx ends.
+func (c *Client) yieldGenerationLock(ctx context.Context) error {
+	if c.yield != nil {
+		return c.yield(ctx)
+	}
+
+	wait := time.NewTimer(generationLockYield)
+	defer wait.Stop()
+
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("ceph: reap: %w", ctx.Err())
+	case <-wait.C:
+		return nil
+	}
+}
+
+// reapTurnsYielded is how many times a reap that took the generation lock gives it
+// back to a publication that announced meanwhile before it keeps it.
+const reapTurnsYielded = 3
+
+// takeGenerationLockForReap takes the generation lock for one generation's removal,
+// letting a publication waiting with its guest paused go first: before taking it, and
+// again after, since one may announce while the reap waits for the lock, in which case
+// the reap gives it back and defers.
+func (c *Client) takeGenerationLockForReap(ctx context.Context) (*PublishLock, error) {
+	for turn := 0; ; turn++ {
+		if err := c.deferToPublications(ctx); err != nil {
+			return nil, err
+		}
+
+		lock, err := c.takeGoldenLock(ctx, c.generationLock(), generationLockStaleAfter, generationLockRetry,
+			generationLockRetry, nil)
+		if err != nil {
+			return nil, err
+		}
+
+		_, waiting, err := c.waitingToken(ctx)
+		if err == nil && (!waiting || turn+1 >= reapTurnsYielded) {
+			return lock, nil
+		}
+
+		if releaseErr := c.releaseGoldenLock(ctx, lock); releaseErr != nil {
+			return nil, errors.Join(err, releaseErr)
+		}
+
+		if err != nil {
+			return nil, err
+		}
+	}
 }

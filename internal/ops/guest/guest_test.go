@@ -2,6 +2,7 @@ package guest
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -54,6 +55,26 @@ func TestGuestNamesItsTwoCommands(t *testing.T) {
 	if err := Run(t.Context(), env, []string{"monitor", "extra"}); err == nil ||
 		!strings.Contains(err.Error(), "unexpected argument") {
 		t.Errorf("an argument answered %v, want it refused: the environment carries everything", err)
+	}
+}
+
+// A HOLD THAT ENDS WITHOUT A RELEASE IS AN ERROR, so the agent stops rather than run as
+// the golden: here the guest's context ends before anything releases it (or, off Linux
+// or with no vsock, it cannot listen at all), and the hold says it was not released.
+func TestAHoldThatIsNotReleasedFails(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	env, _, _ := testEnv()
+	if err := Run(ctx, env, []string{"hold"}); err == nil || !strings.Contains(err.Error(), "not released") {
+		t.Errorf("billet guest hold with no release answered %v, want it refused", err)
+	}
+
+	env, _, _ = testEnv()
+	if err := Run(t.Context(), env, []string{"hold", "extra"}); err == nil {
+		t.Error("billet guest hold accepted an argument")
 	}
 }
 
