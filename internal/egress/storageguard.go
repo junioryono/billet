@@ -449,7 +449,10 @@ func readMatch(r *guardRule, m guardMatch) {
 	case m.Left.Meta != nil && m.Left.Meta.Key == "mark":
 		var mark uint64
 
+		// A SECOND MATCH OF THE MARK NARROWS THE RULE, and one contradicting the first
+		// (equal and unequal) matches no packet at all, so neither is a whole rule.
 		ours := json.Unmarshal(m.Right, &mark) == nil && mark == uint64(StorageMark)
+		r.unread = r.unread || r.markEq || r.markNe
 		r.markEq = r.markEq || (ours && m.Op == "==")
 		r.markNe = r.markNe || (ours && m.Op == "!=")
 		r.unread = r.unread || !ours || (m.Op != "==" && m.Op != "!=")

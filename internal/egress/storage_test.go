@@ -989,6 +989,18 @@ func TestTheGuardsDropForEveryVethIsReadWhole(t *testing.T) {
 				forwardChain, guardStorageSet, workspaceDrop, forwardAccept),
 			want: "carries flags",
 		},
+		"the drop also matching the mark, after": {
+			listing: guardTableOf(guardStorageSet, narrowed(
+				`{"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":2984771584}}`), forwardAccept),
+			want: WorkspaceStorageUnmarkedComment,
+		},
+		"the drop also matching the mark, before": {
+			listing: guardTableOf(guardStorageSet, strings.Replace(workspaceDrop,
+				`{"match":{"op":"!=","left":{"meta":{"key":"mark"}}`,
+				`{"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":2984771584}},`+
+					`{"match":{"op":"!=","left":{"meta":{"key":"mark"}}`, 1), forwardAccept),
+			want: WorkspaceStorageUnmarkedComment,
+		},
 		"the drop over a rate": {
 			listing: guardTableOf(guardStorageSet, narrowed(`{"limit":{"rate":1,"burst":5,"per":"second","inv":true}}`),
 				forwardAccept),
