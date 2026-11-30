@@ -1,0 +1,162 @@
+package awssts
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/awscreds"
+	"github.com/junioryono/billet/internal/awssig"
+)
+
+const (
+	assumedSecret = "ASSUMED-SECRET-DO-NOT-LEAK"
+	assumedToken  = "ASSUMED-TOKEN-DO-NOT-LEAK"
+)
+
+// stsServer answers AssumeRole with status and body, recording the form it was sent.
+func stsServer(t *testing.T, status int, body string) (*httptest.Server, *url.Values) {
+	t.Helper()
+
+	var got url.Values
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read the request: %v", err)
+		}
+
+		got, err = url.ParseQuery(string(raw))
+		if err != nil {
+			t.Errorf("the request is not a form: %v", err)
+		}
+
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			t.Errorf("the request is not signed: %q", r.Header.Get("Authorization"))
+		}
+
+		w.WriteHeader(status)
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("answer: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv, &got
+}
+
+func client(srv *httptest.Server) *Client {
+	return New("us-west-2", srv.URL, awscreds.Static(awssig.Credentials{AccessKeyID: "AKIDEXAMPLE",
+		SecretAccessKey: "caller-secret"}), srv.Client())
+}
+
+const assumeOK = `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <AssumeRoleResult>
+    <Credentials>
+      <AccessKeyId>ASIAEXAMPLEEXAMPLE12</AccessKeyId>
+      <SecretAccessKey>` + assumedSecret + `</SecretAccessKey>
+      <SessionToken>` + assumedToken + `</SessionToken>
+      <Expiration>2026-11-30T04:00:00Z</Expiration>
+    </Credentials>
+    <AssumedRoleUser><Arn>arn:aws:sts::123456789012:assumed-role/r/billet-42-7</Arn></AssumedRoleUser>
+  </AssumeRoleResult>
+</AssumeRoleResponse>`
+
+// ASSUMEROLE SENDS WHAT IT WAS GIVEN AND RETURNS WHAT STS GAVE.
+func TestAssumeRoleSendsTheExternalIDAndReturnsTheCredential(t *testing.T) {
+	t.Parallel()
+
+	srv, form := stsServer(t, http.StatusOK, assumeOK)
+
+	creds, expires, err := client(srv).AssumeRole(t.Context(), "arn:aws:iam::123456789012:role/r", "billet-42-7",
+		"billet-x-42-7", time.Hour)
+	if err != nil {
+		t.Fatalf("AssumeRole: %v", err)
+	}
+
+	for key, want := range map[string]string{
+		"Action": "AssumeRole", "RoleArn": "arn:aws:iam::123456789012:role/r", "RoleSessionName": "billet-42-7",
+		"ExternalId": "billet-x-42-7", "DurationSeconds": "3600", "Version": version,
+	} {
+		if got := form.Get(key); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+
+	if creds.SecretAccessKey != assumedSecret || creds.SessionToken != assumedToken ||
+		creds.AccessKeyID != "ASIAEXAMPLEEXAMPLE12" {
+		t.Errorf("the credential is not STS's: %s", creds)
+	}
+
+	if !expires.Equal(time.Date(2026, 11, 30, 4, 0, 0, 0, time.UTC)) {
+		t.Errorf("expires %s", expires)
+	}
+}
+
+// A REFUSAL QUOTES STS; A 200 THAT CANNOT BE READ QUOTES NOTHING, because its body
+// may carry the secret.
+func TestAssumeRoleNeverQuotesASuccessfulBody(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"not xml":      "Secret " + assumedSecret,
+		"no expiry":    strings.Replace(assumeOK, "<Expiration>2026-11-30T04:00:00Z</Expiration>", "", 1),
+		"no token":     strings.Replace(assumeOK, "<SessionToken>"+assumedToken+"</SessionToken>", "", 1),
+		"no key id":    strings.Replace(assumeOK, "<AccessKeyId>ASIAEXAMPLEEXAMPLE12</AccessKeyId>", "", 1),
+		"no secret":    strings.Replace(assumeOK, "<SecretAccessKey>"+assumedSecret+"</SecretAccessKey>", "", 1),
+		"a bad expiry": strings.Replace(assumeOK, "2026-11-30T04:00:00Z", "tomorrow", 1),
+	} {
+		srv, _ := stsServer(t, http.StatusOK, body)
+
+		_, _, err := client(srv).AssumeRole(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "e", time.Hour)
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+
+			continue
+		}
+
+		if strings.Contains(err.Error(), assumedSecret) || strings.Contains(err.Error(), assumedToken) {
+			t.Errorf("%s: the error quotes the body: %v", name, err)
+		}
+	}
+
+	denied := `<ErrorResponse><Error><Code>AccessDenied</Code><Message>not authorized to perform sts:AssumeRole</Message></Error></ErrorResponse>`
+	srv, _ := stsServer(t, http.StatusForbidden, denied)
+
+	_, _, err := client(srv).AssumeRole(t.Context(), "arn:aws:iam::123456789012:role/r", "s", "e", time.Hour)
+	if err == nil || !strings.Contains(err.Error(), "AccessDenied") {
+		t.Errorf("a refusal did not say why: %v", err)
+	}
+}
+
+// THE CLIENT IS WHAT agentauth MINTS THROUGH, so its method set is checked where
+// both are in view.
+var _ agentauth.Assumer = (*Client)(nil)
+
+// A CALLER WITH NO CREDENTIAL IS REFUSED BEFORE ANYTHING IS SENT.
+func TestAssumeRoleWithoutACredentialSendsNothing(t *testing.T) {
+	t.Parallel()
+
+	sent := false
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { sent = true }))
+	t.Cleanup(srv.Close)
+
+	none := awscreds.SourceFunc(func(context.Context) (awssig.Credentials, error) {
+		return awssig.Credentials{}, io.ErrUnexpectedEOF
+	})
+
+	if _, _, err := New("us-west-2", srv.URL, none, srv.Client()).AssumeRole(t.Context(), "r", "s", "e", time.Hour); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("AssumeRole with no credential = %v, want the source's own failure", err)
+	}
+
+	if sent {
+		t.Error("a request was sent with no credential to sign it")
+	}
+}

@@ -264,6 +264,8 @@ linters:
               desc: "Providers must not import cmd/."
             - pkg: "github.com/junioryono/billet/internal/hostsource"
               desc: "A host source may use a provider's client; a provider never reaches up to a host source."
+            - pkg: "github.com/junioryono/billet/internal/thinroot"
+              desc: "A provider is handed its root disk (firecracker.RootDisk); it never builds one."
 
         # A host source rents the machine a node runs on (ADR-030). It answers the
         # pool and nothing above it, and it writes no ledger: the pool reads what a
@@ -466,6 +468,19 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/durablefile$
+
+        # A Firecracker node's root disks as thin volumes over Ceph origins (ADR-033):
+        # the thin pool and the Ceph store's origin calls, composed below the
+        # provider, which is handed the disk and imports neither.
+        thinroot:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/thinroot/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/config$
+            - github.com/junioryono/billet/internal/store/ceph$
+            - github.com/junioryono/billet/internal/thinpool$
 
         # The node's record of its macOS limit: a leaf for the same reason (ADR-021).
         macoslimit:
@@ -789,6 +804,32 @@ linters:
             - pkg: "github.com/junioryono/billet/internal/guestreport$"
               desc: "A guest report is the guest's own unverified view: only the agent, the node and the operator families that render it decode one; the ledger and the plane carry its bytes opaque."
 
+        # A WORKSPACE AGENT'S AUTHENTICATION IS WORDS AND A GUEST'S HALF (#513).
+        # internal/agentauth is what the server, the provider, the node and the
+        # guest's commands share, so it holds no HTTP client and no mount: the
+        # standard library, the signer's credential type and the deployment id's
+        # rule. internal/agentguest reads the metadata service and mounts the home
+        # inside the guest, so only `billet guest` runs it.
+        agentauth:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/agentauth/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/awssig$
+            - github.com/junioryono/billet/internal/deploymentid$
+        agentguestuse:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/agentguest/**"
+            - "!${config-path}/internal/ops/guest/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/agentguest$"
+              desc: "The guest's half of a workspace agent's authentication runs in the guest: only `billet guest` (internal/ops/guest) imports it."
+
         # THE GUEST REPORT IS A LEAF. The agent in the guest, the node and the
         # operator commands all import it, so it imports nothing of billet's that
         # one of them should not have: the standard library only.
@@ -879,6 +920,8 @@ linters:
               desc: "The pool asks host sources over the network; a ledger writer calls it never, and it calls the ledger through alloc."
             - pkg: "github.com/junioryono/billet/internal/store"
               desc: "The ledger is a lower layer than site storage; an rbd call inside a transaction holds the single writer slot."
+            - pkg: "github.com/junioryono/billet/internal/thinroot"
+              desc: "The ledger is a lower layer than a node's root disks; an rbd or dmsetup call inside a transaction holds the single writer slot."
             - pkg: "github.com/junioryono/billet/internal/tokenbroker"
               desc: "The ledger is a lower layer than the token broker; a token asked for inside a transaction holds the writer slot across a network round trip."
             - pkg: "github.com/junioryono/billet/internal/github"

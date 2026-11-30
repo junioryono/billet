@@ -233,6 +233,46 @@ func TestTheRealPool(t *testing.T) {
 		t.Errorf("after both volumes went the pool holds %+v, %v; want no data blocks", after, err)
 	}
 
+	// A FULL POOL STILL TAKES A REMOVAL: fill one volume until the pool runs out of
+	// data space, then remove another, empty one. Its delete commits, and the pool
+	// says so by staying out of data space rather than going read-only.
+	full, empty := name+"-full", name+"-empty"
+	for i, v := range []string{full, empty} {
+		if err := pool.CreateVolume(t.Context(), uint32(10+i), v, origin, 2*status.DataTotal*blockSectors); err != nil {
+			t.Fatalf("CreateVolume %s: %v", v, err)
+		}
+		t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", v) })
+	}
+
+	if f, err := os.OpenFile("/dev/mapper/"+full, os.O_WRONLY, 0); err != nil {
+		t.Fatal(err)
+	} else {
+		chunk := bytes.Repeat([]byte{0xA5}, 1<<20)
+		for off := int64(0); ; off += int64(len(chunk)) {
+			if _, err := f.WriteAt(chunk, off); err != nil {
+				break
+			}
+			if err := f.Sync(); err != nil {
+				break
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Logf("close of the filled volume: %v", err)
+		}
+	}
+
+	if filled, err := pool.Status(t.Context()); err != nil || !filled.OutOfSpace || filled.ReadOnly {
+		t.Fatalf("the filled pool reads %+v, %v; want out of data space and not read-only", filled, err)
+	}
+
+	if err := pool.RemoveVolume(t.Context(), 11, empty); err != nil {
+		t.Errorf("removing an empty volume from a pool out of data space: %v", err)
+	}
+
+	if err := pool.RemoveVolume(t.Context(), 10, full); err != nil {
+		t.Fatalf("removing the filled volume: %v", err)
+	}
+
 	// Gone and back: a start activates the pool it finds.
 	if _, err := execRunner(t.Context(), "dmsetup", "remove", name); err != nil {
 		t.Fatal(err)

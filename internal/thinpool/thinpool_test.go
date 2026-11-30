@@ -13,13 +13,40 @@ import (
 // fakeHost answers dmsetup and blockdev as a host with the given devices would.
 type fakeHost struct {
 	calls   [][]string
-	devices map[string]string // dm name -> table
+	devices map[string]string // dm name -> table, devices named by number as the kernel prints them
 	fail    map[string]error  // first argument after the command -> error
 	size    string
+	// status is what `dmsetup status` of the pool answers.
+	status string
 }
 
+// healthyStatus is a pool in read-write mode.
+const healthyStatus = "0 2097152 thin-pool 1 10/4096 0/16384 - rw discard_passdown error_if_no_space - 1024"
+
 func newFakeHost() *fakeHost {
-	return &fakeHost{devices: map[string]string{}, fail: map[string]error{}, size: "209715200\n"}
+	return &fakeHost{devices: map[string]string{}, fail: map[string]error{}, size: "209715200\n",
+		status: healthyStatus}
+}
+
+// kernelTable is a table as the kernel prints it back: every device by number,
+// the pool at 252:0 and any other device at 7:7.
+func kernelTable(table string) string {
+	lines := strings.Split(table, "\n")
+	for n, line := range lines {
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			switch {
+			case strings.HasPrefix(f, "/dev/mapper/"):
+				fields[i] = "252:0"
+			case strings.HasPrefix(f, "/dev/"):
+				fields[i] = "7:7"
+			}
+		}
+
+		lines[n] = strings.Join(fields, " ")
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, error) {
@@ -38,11 +65,19 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 			return nil, errors.New("device-mapper: table ioctl on " + args[1] + " failed: No such device or address")
 		}
 
+		if strings.Contains(table, " thin ") {
+			table = kernelTable(table)
+		}
+
 		return []byte(table + "\n"), nil
 	case bin == "dmsetup" && args[0] == "create":
 		h.devices[args[1]] = args[3]
 
 		return nil, nil
+	case bin == "dmsetup" && args[0] == "info":
+		return []byte("252:0\n"), nil
+	case bin == "dmsetup" && args[0] == "status":
+		return []byte(h.status + "\n"), nil
 	case bin == "dmsetup" && args[0] == "remove":
 		name := args[len(args)-1]
 		if _, ok := h.devices[name]; !ok {
@@ -303,8 +338,8 @@ func TestParseStatus(t *testing.T) {
 		"out of data space": {line: "0 1 thin-pool 3 120/65536 1638400/1638400 - out_of_data_space discard_passdown error_if_no_space - 1024",
 			want: Status{MetadataUsed: 120, MetadataTotal: 65536, DataUsed: 1638400, DataTotal: 1638400, OutOfSpace: true}},
 		"read-only and needing a check": {line: "0 1 thin-pool 3 65536/65536 10/20 - ro discard_passdown error_if_no_space needs_check 1024",
-			want: Status{MetadataUsed: 65536, MetadataTotal: 65536, DataUsed: 10, DataTotal: 20, OutOfSpace: true, NeedsCheck: true}},
-		"failed":        {line: "0 1 thin-pool Fail", want: Status{OutOfSpace: true, NeedsCheck: true}},
+			want: Status{MetadataUsed: 65536, MetadataTotal: 65536, DataUsed: 10, DataTotal: 20, OutOfSpace: true, ReadOnly: true, NeedsCheck: true}},
+		"failed":        {line: "0 1 thin-pool Fail", want: Status{OutOfSpace: true, ReadOnly: true, NeedsCheck: true}},
 		"not a pool":    {line: "0 1 linear 8:0 0", malformed: true},
 		"short":         {line: "0 1 thin-pool 3 1/2", malformed: true},
 		"used past all": {line: "0 1 thin-pool 3 3/2 1/2 - rw x y - 1", malformed: true},
@@ -345,17 +380,27 @@ func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, err := r.Reserve("billet-root-a", "/dev/rbd1")
+	if _, err := r.Reserve("billet-root-a", "origin-1"); err == nil {
+		t.Error("a volume was reserved over an origin not recorded")
+	}
+
+	for _, o := range []Origin{{"origin-1", "ubuntu@g1"}, {"origin-2", "ubuntu@g2"}} {
+		if err := r.RecordOrigin(o.Name, o.Generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a, err := r.Reserve("billet-root-a", "origin-1")
 	if err != nil || a.ID != 1 {
 		t.Fatalf("Reserve = %+v, %v", a, err)
 	}
 
-	again, err := r.Reserve("billet-root-a", "/dev/rbd1")
+	again, err := r.Reserve("billet-root-a", "origin-1")
 	if err != nil || again != a {
 		t.Errorf("a retried reserve made %+v, %v; want the same volume %+v", again, err, a)
 	}
 
-	if _, err := r.Reserve("billet-root-a", "/dev/rbd9"); err == nil {
+	if _, err := r.Reserve("billet-root-a", "origin-2"); err == nil {
 		t.Error("a name reserved over another origin was accepted")
 	}
 
@@ -363,7 +408,7 @@ func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b, err := r.Reserve("billet-root-b", "/dev/rbd1")
+	b, err := r.Reserve("billet-root-b", "origin-1")
 	if err != nil || b.ID != 2 {
 		t.Errorf("after a forget the next id was %+v, %v; want 2, never 1 again", b, err)
 	}
@@ -377,7 +422,7 @@ func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
 		t.Errorf("after a restart the registry holds %+v, want only %+v", vols, b)
 	}
 
-	c, err := reopened.Reserve("billet-root-c", "/dev/rbd2")
+	c, err := reopened.Reserve("billet-root-c", "origin-2")
 	if err != nil || c.ID != 3 {
 		t.Errorf("after a restart the next id was %+v, %v; want 3", c, err)
 	}
@@ -387,13 +432,21 @@ func TestAnUnreadableRegistryIsRefused(t *testing.T) {
 	t.Parallel()
 
 	for name, contents := range map[string]string{
-		"not JSON":               "{",
-		"an empty object":        "{}",
-		"null":                   "null",
-		"no volume list":         `{"next_id":3}`,
-		"a zero next id":         `{"next_id":0,"volumes":[]}`,
-		"a next id past 24 bits": `{"next_id":16777217,"volumes":[]}`,
-		"an id past next id":     `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"/dev/rbd1"}]}`,
+		"not JSON":                "{",
+		"an empty object":         "{}",
+		"null":                    "null",
+		"no volume list":          `{"next_id":3,"origins":[]}`,
+		"no origin list":          `{"next_id":3,"volumes":[]}`,
+		"a zero next id":          `{"next_id":0,"volumes":[],"origins":[]}`,
+		"a next id past 24 bits":  `{"next_id":16777217,"volumes":[],"origins":[]}`,
+		"an id past next id":      `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a volume with no id":     `{"next_id":9,"volumes":[{"name":"x","origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a thin id twice":         `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"},{"name":"y","id":5,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a volume over no origin": `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"}],"origins":[]}`,
+		"a volume recorded twice": `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"},{"name":"x","id":6,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a generation twice":      `{"next_id":9,"volumes":[],"origins":[{"name":"o","generation":"g"},{"name":"p","generation":"g"}]}`,
+		"an origin twice":         `{"next_id":9,"volumes":[],"origins":[{"name":"o","generation":"g"},{"name":"o","generation":"h"}]}`,
+		"an unnamed origin":       `{"next_id":9,"volumes":[],"origins":[{"name":"","generation":"g"}]}`,
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(contents), 0o600); err != nil {
@@ -411,7 +464,8 @@ func TestTheRegistryStopsAtTheLastThinID(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(`{"next_id":16777215,"volumes":[]}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, registryFile),
+		[]byte(`{"next_id":16777215,"volumes":[],"origins":[{"name":"o","generation":"g"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -420,12 +474,147 @@ func TestTheRegistryStopsAtTheLastThinID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	last, err := r.Reserve("billet-root-last", "/dev/rbd1")
+	last, err := r.Reserve("billet-root-last", "o")
 	if err != nil || last.ID != maxThinID {
 		t.Fatalf("the last id was %+v, %v; want %d", last, err, maxThinID)
 	}
 
-	if v, err := r.Reserve("billet-root-past", "/dev/rbd1"); err == nil {
+	if v, err := r.Reserve("billet-root-past", "o"); err == nil {
 		t.Errorf("an id past 24 bits was handed out: %+v", v)
+	}
+}
+
+// AN ORIGIN IS RECORDED ONCE PER GENERATION, FOUND BY ITS GENERATION, AND FORGOTTEN
+// ONLY WHEN NO VOLUME READS IT; THE RECORD SURVIVES A RESTART.
+func TestTheRegistryRecordsOriginsAndKeepsTheOnesVolumesRead(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOrigin("origin-1", "ubuntu@g1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOrigin("origin-1", "ubuntu@g1"); err != nil {
+		t.Errorf("recording an origin again: %v", err)
+	}
+
+	for _, o := range []Origin{{"origin-2", "ubuntu@g1"}, {"origin-1", "ubuntu@g2"}} {
+		if err := r.RecordOrigin(o.Name, o.Generation); err == nil {
+			t.Errorf("origin %+v was recorded beside origin-1 of ubuntu@g1", o)
+		}
+	}
+
+	if name, ok := r.OriginFor("ubuntu@g1"); !ok || name != "origin-1" {
+		t.Errorf("OriginFor answered %q, %v", name, ok)
+	}
+
+	if _, ok := r.OriginFor("ubuntu@g2"); ok {
+		t.Error("an unrecorded generation has an origin")
+	}
+
+	if _, err := r.Reserve("billet-root-a", "origin-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.ForgetOrigin("origin-1"); err == nil {
+		t.Error("an origin a volume reads was forgotten")
+	}
+
+	reopened, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := reopened.Origins(); len(got) != 1 || got[0] != (Origin{"origin-1", "ubuntu@g1"}) {
+		t.Errorf("after a restart the origins are %+v", got)
+	}
+
+	if err := reopened.Forget("billet-root-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := reopened.Origins(); len(got) != 1 {
+		t.Errorf("forgetting a volume changed the origins to %+v", got)
+	}
+
+	if err := reopened.ForgetOrigin("origin-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reopened.ForgetOrigin("origin-1"); err != nil {
+		t.Errorf("forgetting a forgotten origin: %v", err)
+	}
+
+	if got := reopened.Origins(); len(got) != 0 {
+		t.Errorf("after forgetting it the origins are %+v", got)
+	}
+}
+
+// A REMOVAL TOUCHES ONLY A DEVICE ITS TABLE PROVES THIS POOL'S THIN ID: another
+// device of the name, another id or another pool's volume is refused and left.
+func TestRemovingAVolumeRefusesADeviceThatIsNotIt(t *testing.T) {
+	t.Parallel()
+
+	for name, table := range map[string]string{
+		"another thin id":      "0 2048 thin 252:0 8 7:7",
+		"another pool's":       "0 2048 thin 252:9 7 7:7",
+		"not a thin device":    "0 2048 linear 7:7 0",
+		"a table of two lines": "0 2048 thin 252:0 7 7:7\n2048 2048 linear 7:7 0",
+	} {
+		h := newFakeHost()
+		h.devices["billet-root-a"] = table
+
+		if err := testPool(t, h).RemoveVolume(t.Context(), 7, "billet-root-a"); err == nil {
+			t.Errorf("a device that is %s was removed", name)
+		}
+
+		if _, ok := h.devices["billet-root-a"]; !ok || strings.Contains(h.commands(), "dmsetup remove") ||
+			strings.Contains(h.commands(), "delete 7") {
+			t.Errorf("a device that is %s was touched:\n%s", name, h.commands())
+		}
+	}
+}
+
+// A CHANGE IS BELIEVED ONLY WHILE THE POOL STAYS HEALTHY AFTER IT: a delete or a
+// create that answered success on a pool that went read-only is an error.
+func TestAChangeOnAPoolThatWentReadOnlyIsAnError(t *testing.T) {
+	t.Parallel()
+
+	for name, status := range map[string]string{
+		"read-only":   "0 2097152 thin-pool 1 10/4096 0/16384 - ro discard_passdown error_if_no_space - 1024",
+		"needs check": "0 2097152 thin-pool 1 10/4096 0/16384 - rw discard_passdown error_if_no_space needs_check 1024",
+		"failed":      "0 2097152 thin-pool Fail",
+	} {
+		h := newFakeHost()
+		h.status = status
+		pool := testPool(t, h)
+
+		if err := pool.CreateVolume(t.Context(), 7, "billet-root-a", "/dev/rbd0", 2048); err == nil {
+			t.Errorf("a volume made on a pool %s was answered", name)
+		}
+
+		if err := pool.RemoveVolume(t.Context(), 7, "billet-root-a"); err == nil {
+			t.Errorf("a volume removed from a pool %s was answered", name)
+		}
+	}
+}
+
+// A POOL OUT OF DATA SPACE STILL COMMITS METADATA, so a removal there is done and
+// its record may go: a teardown is not held for space it is itself freeing.
+func TestARemovalOnAPoolOutOfDataSpaceIsDone(t *testing.T) {
+	t.Parallel()
+
+	h := newFakeHost()
+	h.status = "0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	h.devices["billet-root-a"] = "0 2048 thin /dev/mapper/billet-roots 7 /dev/rbd0"
+
+	if err := testPool(t, h).RemoveVolume(t.Context(), 7, "billet-root-a"); err != nil {
+		t.Errorf("a removal on a pool out of data space: %v", err)
 	}
 }
