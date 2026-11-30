@@ -842,7 +842,7 @@ func (p *Provider) launch(
 	// them all as empty placeholders, since a fork's cache attaches through slots the
 	// golden's devices already have, and a restored VMM reopens each by the path the
 	// state file names (ADR-017's unused drive slot).
-	slotted := spec.CacheEndpoint != "" || snapshot != "" || spec.Workload == provider.WorkloadGoldenBuild
+	slotted := everySlot(spec) || snapshot != ""
 
 	if err := p.build(j, device, kernel, res, spec.Volumes, slotted); err != nil {
 		return nil, err
@@ -1271,10 +1271,7 @@ func (p *Provider) configure(
 		{"/mmds", md},
 	}
 
-	slots := len(spec.Volumes)
-	if spec.CacheEndpoint != "" || spec.Workload == provider.WorkloadGoldenBuild {
-		slots = provider.MaxVolumes
-	}
+	slots := driveSlots(spec)
 
 	for slot := range slots {
 		id := provider.VolumeSlotID(slot)

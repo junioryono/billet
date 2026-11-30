@@ -43,6 +43,8 @@ func newGoldenFake() *goldenFake {
 
 		return []byte{}, nil
 	}
+	// NOTHING HAS A GOLDEN OPEN unless a test says so.
+	f.answer["status"] = answering(`{"watchers":[]}`, nil)
 	f.answer["lock rm"] = func(words []string) ([]byte, error) {
 		if !slices.Contains(words, cookie) {
 			return nil, fmt.Errorf("lock rm of a cookie that does not hold the lock: %v", words)
@@ -309,7 +311,7 @@ func TestAReclaimRemovesItsFilesThenTheGenerationsThenTrashesTheDisk(t *testing.
 		t.Fatalf("ReclaimGolden: %v", err)
 	}
 
-	want := []string{"image-meta list", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
+	want := []string{"image-meta list", "status", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
 		"snap rm", "trash mv"}
 	if got := f.dataVerbs(); !slices.Equal(got, want) {
 		t.Fatalf("the reclaim ran %v, want %v", got, want)
@@ -973,5 +975,34 @@ func TestANameNothingCanOpenIsFinishedBeforeAShareOrAReclaim(t *testing.T) {
 	got := reclaim.dataVerbs()
 	if rms := reclaim.wordsOf("rm"); len(rms) != 2 || lastIndex(got, "rm") > slices.Index(got, "trash mv") {
 		t.Errorf("the reclaim ran %v, want both shared names removed before the disk is trashed", got)
+	}
+}
+
+// A GOLDEN STILL OPEN IS NOT RECLAIMED: its builder maps the disk while the build runs,
+// and could publish it again under its name; one whose watchers rbd cannot name is
+// could-not-tell, and refused alike. Nothing is removed.
+func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
+	t.Parallel()
+
+	for name, status := range map[string]func([]string) ([]byte, error){
+		"watched": answering(`{"watchers":[{"address":"192.168.1.126:0/1","client":1,"cookie":1}]}`, nil),
+		"whose watchers cannot be read": func([]string) ([]byte, error) {
+			return nil, errors.New("rbd: (110) timed out")
+		},
+		"whose answer names no watchers": answering(`{}`, nil),
+	} {
+		f := newGoldenFake()
+		f.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+		f.answer["status"] = status
+
+		if err := goldenFakeClient(t, f).ReclaimGolden(t.Context(), testBuilder, "dep-1"); err == nil {
+			t.Errorf("ReclaimGolden of a golden %s succeeded", name)
+		}
+
+		for _, verb := range f.dataVerbs() {
+			if verb != "image-meta list" && verb != "status" {
+				t.Errorf("a refused reclaim of a golden %s ran %s", name, verb)
+			}
+		}
 	}
 }

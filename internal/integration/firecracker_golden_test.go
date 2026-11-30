@@ -144,6 +144,11 @@ func TestRealGoldenIsHeldSharedFetchedRestoredAndReclaimed(t *testing.T) {
 
 	t.Logf("booted, held and captured a 1 GiB golden build in %s", time.Since(booted).Round(time.Millisecond))
 
+	// NOT RECLAIMED WHILE ITS BUILDER HAS IT OPEN: the builder's mapping is a watcher.
+	if err := p.ReclaimGolden(t.Context(), builderLease); err == nil || !strings.Contains(err.Error(), "still open") {
+		t.Fatalf("ReclaimGolden while its builder runs = %v, want it refused as still open", err)
+	}
+
 	if _, err := p.Destroy(t.Context(), builder); err != nil {
 		t.Fatalf("Destroy the builder, which is never resumed: %v", err)
 	}

@@ -645,6 +645,15 @@ func (c *Client) reclaimLocked(ctx context.Context, builder, deployment string) 
 			bounded(meta["deployment"]), bounded(deployment))
 	}
 
+	// NOT WHILE ANYTHING HAS IT OPEN, which is its builder, still mapping the disk it
+	// booted: a golden whose build runs could be published again under its name, which
+	// the purge's finishing of an interrupted move relies on never happening. Its
+	// forks open no watch on it (a mapped clone's parent has no watchers, measured on
+	// ubuntu-01 with Ceph 20.2.0, 2026-11-30), so they never stop a reclaim.
+	if err := c.goldenUnwatched(ctx, disk); err != nil {
+		return err
+	}
+
 	// THE SHARED FILES FIRST, while the labelled disk still proves the golden this
 	// deployment's: a share interrupted before its labels left an image that records
 	// nothing, and once the disk is gone nothing could prove it ours again.
@@ -672,6 +681,30 @@ func (c *Client) reclaimLocked(ctx context.Context, builder, deployment string) 
 
 	if _, err := c.rbdCmd(ctx, false, noBlocklist("trash", "mv", disk)...); err != nil && !isNoSuchFile(err) {
 		return fmt.Errorf("ceph: move %s to the trash as client.%s: %w", disk, c.cfg.User, err)
+	}
+
+	return nil
+}
+
+// goldenUnwatched answers nil only when rbd names no watcher of disk; one watched, or
+// whose watchers it cannot name, is refused.
+func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
+	out, err := c.rbdCmd(ctx, true, "status", disk)
+	if err != nil {
+		return fmt.Errorf("ceph: could not tell whether anything has %s open, so it is not reclaimed: %w", disk,
+			err)
+	}
+
+	var status struct {
+		Watchers *[]json.RawMessage `json:"watchers"`
+	}
+	if err := json.Unmarshal(out, &status); err != nil || status.Watchers == nil {
+		return fmt.Errorf("ceph: %s did not name the watchers of %s, so it is not reclaimed", c.bin, disk)
+	}
+
+	if len(*status.Watchers) > 0 {
+		return fmt.Errorf("ceph: %s is still open, as its builder has it while the build runs, so it is not "+
+			"reclaimed", disk)
 	}
 
 	return nil

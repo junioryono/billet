@@ -159,10 +159,11 @@ const (
 )
 
 // shareLockStaleAfter is how old a silent share lock must be before it is broken: past
-// the longest a live share runs (two imports, each bounded by ShareTimeout) with room
-// for its labels. Not StaleLockAfter, which waits out a build script that writes no
-// heartbeat; every holder of this lock beats, so a dead one costs at most this long.
-const shareLockStaleAfter = 2*ShareTimeout + 5*time.Minute
+// the longest a live holder runs, a share's two removals and two imports (PurgeTimeout
+// and ShareTimeout each) or a reclaim's removals and trash move, with room for their
+// labels and snapshots. Not StaleLockAfter, which waits out a build script that writes
+// no heartbeat; every holder of this lock beats, so a dead one costs at most this long.
+const shareLockStaleAfter = 2*(ShareTimeout+PurgeTimeout) + 10*time.Minute
 
 // takeShareLock takes the cache pool's share lock, waiting for a share that holds it
 // until ctx ends. A holder that died is found stale and its lock broken by the lock's

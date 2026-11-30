@@ -623,16 +623,24 @@ func TestAReclaimedGoldenIsAskedAboutAgainOnceAForkDiskIsPurged(t *testing.T) {
 	// THE FORK GOES: its root disk is discarded to the trash, and the next pass purges
 	// it. The golden is not due in that pass, since nothing has left since it was held.
 	f.trash["id-fork"] = "billet-fork"
-	clock = clock.Add(time.Minute)
+	clock = clock.Add(20 * time.Second)
 
 	if n, err := c.PurgeTrash(t.Context()); n != 1 || err != nil || asks() != 1 {
 		t.Fatalf("second pass: PurgeTrash = %d, %v, asked %d times, want the fork's disk purged alone", n, err,
 			asks())
 	}
 
+	// NOR SOONER THAN goldenHeldRecheck after it was asked, though a disk has gone.
+	clock = clock.Add(20 * time.Second)
+
+	if n, err := c.PurgeTrash(t.Context()); n != 0 || err != nil || asks() != 1 {
+		t.Fatalf("a pass %s after the hold: PurgeTrash = %d, %v, asked %d times, want the golden left", 40*time.Second,
+			n, err, asks())
+	}
+
 	// WELL INSIDE THE RECHECK, and no cache image removed: only the purged root disk
 	// makes the golden due.
-	clock = clock.Add(time.Minute)
+	clock = clock.Add(20 * time.Second)
 
 	if n, err := c.PurgeTrash(t.Context()); n != 1 || err != nil {
 		t.Fatalf("third pass: PurgeTrash = %d, %v, want the golden deleted", n, err)

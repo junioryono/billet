@@ -1435,10 +1435,20 @@ func (c *Client) holdTrash(handle string, hold trashHold) {
 // its forks' root disks, which leave the trash rather than by `rbd rm`, and the last
 // of them is often purged in the very pass that found the golden held (measured on
 // ubuntu-01, 2026-11-30), which would otherwise leave it for an hour.
+//
+// NO SOONER THAN goldenHeldRecheck after it was last asked, since a busy node purges a
+// root disk nearly every pass, and every held golden would otherwise be asked again
+// each time. The counter is this client's: a fork's disk another node purges makes
+// the golden due here only by the hour.
 func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
-	return c.cacheRemovals.Load() != hold.removals || (hold.golden && c.rootPurges.Load() != hold.rootPurges) ||
-		now.Sub(hold.at) >= trashHeldRecheck
+	rootPurged := hold.golden && c.rootPurges.Load() != hold.rootPurges && now.Sub(hold.at) >= goldenHeldRecheck
+
+	return c.cacheRemovals.Load() != hold.removals || rootPurged || now.Sub(hold.at) >= trashHeldRecheck
 }
+
+// goldenHeldRecheck is the least time between two asks of a held golden that a purged
+// root disk made due.
+const goldenHeldRecheck = time.Minute
 
 // PurgeTrash deletes the per-job root disks and writable cache volumes discards
 // moved to the cache pool's trash, finishes the cache images an `rbd rm` left
@@ -2834,8 +2844,8 @@ func isTrashMovePending(err error) bool {
 // lease, which could land between the proof and the move, so one is reported and
 // left for an operator. A reclaimed golden's (golden-<lease>) is finished like a
 // cache volume's: its name is made only by capturing its builder's lease, and a
-// reclaim is asked only once that build is over (ReclaimGolden), so nothing makes
-// it again. Anything else, a live image of another id or an answer that cannot
+// reclaim moves it only once nothing has it open (ReclaimGolden), which a build
+// does, so nothing makes it again. Anything else, a live image of another id or an answer that cannot
 // tell, finishes nothing.
 func (c *Client) resumeTrashMove(ctx context.Context, name, idInTrash string) error {
 	if kind, _, ok := cacheImageName(name); !goldenTrashName(name) && (!ok || kind != "v") {

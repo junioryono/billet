@@ -48,14 +48,31 @@ type restoredFrom struct {
 	Builder  string `json:"builder"`
 }
 
-// goldenDriveSlots is how many cache drive slots configure gives spec's VMM, recorded
-// only for a golden build.
+// driveSlots is how many non-root drives configure declares for spec's VMM: every
+// cache slot, empty, for a guest that may attach a cache and for a golden build, whose
+// forks attach through the golden's; otherwise one per pre-boot volume. The one rule,
+// which configure, the jail's placeholders and the shape record all read.
+func driveSlots(spec provider.Spec) int {
+	if everySlot(spec) {
+		return provider.MaxVolumes
+	}
+
+	return len(spec.Volumes)
+}
+
+// everySlot reports whether spec's VMM declares every cache slot (driveSlots).
+func everySlot(spec provider.Spec) bool {
+	return spec.CacheEndpoint != "" || spec.Workload == provider.WorkloadGoldenBuild
+}
+
+// goldenDriveSlots is driveSlots for a golden build, recorded in its shape for its
+// capture, and nothing for any other guest.
 func goldenDriveSlots(spec provider.Spec) int {
 	if spec.Workload != provider.WorkloadGoldenBuild {
 		return 0
 	}
 
-	return provider.MaxVolumes
+	return driveSlots(spec)
 }
 
 func (j jail) shapeFile() string { return filepath.Join(j.dir(), "billet-shape") }
