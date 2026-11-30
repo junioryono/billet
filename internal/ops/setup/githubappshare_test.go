@@ -612,8 +612,11 @@ func TestAnEntryHoldsAnAppOrNamesOneNeverBoth(t *testing.T) {
 func TestATierIsPinnedOnlyWhenItNamesNoTarget(t *testing.T) {
 	const body = `base: &one {target: other}
 many: &many {targets: all}
+blank: &empty ""
 tiers:
   - label: bare
+  - label: &default aliased
+    target: *empty
   - label: empty
     target: ""
   - label: merged-target
@@ -644,7 +647,7 @@ tiers:
 		target  string
 		targets bool
 	}{
-		"bare": {"default", false}, "empty": {"default", false}, "merged-target": {"other", false},
+		"bare": {"default", false}, "aliased": {"default", false}, "empty": {"default", false}, "merged-target": {"other", false},
 		"merged-targets": {"", true}, "own": {"mine", false},
 	}
 

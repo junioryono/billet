@@ -383,7 +383,11 @@ func pinTiersTo(raw []byte, name string) ([]byte, error) {
 				return nil, fmt.Errorf("read a tier's target: %w", err)
 			}
 
+			// A FRESH SCALAR, NEVER THE OLD VALUE EDITED: an empty target written as
+			// an alias would keep its kind, and be emitted as an alias named for the
+			// target, which can resolve to another anchor altogether.
 			if named.Target == "" && named.Targets == nil {
+				RemoveScalar(tier, "target")
 				SetScalar(tier, "target", name)
 			}
 		}
