@@ -10,12 +10,17 @@ import (
 	"github.com/junioryono/billet/internal/config"
 )
 
-// NO LEDGER FILE IS SAID AS THAT: not UNCHECKED, and not an estimate that would
-// read the same for a server whose ledger went missing; a ledger that cannot be
-// read for any other reason (here a symlink loop, ELOOP) stays UNCHECKED.
-// Serial: the free-space reading is package state.
+// NO LEDGER FILE IS SAID AS THAT, in one line that names both readings, and
+// nothing is sized by it (the free-space reading is never asked); a ledger that
+// cannot be read for any other reason (here a symlink loop, ELOOP) stays
+// UNCHECKED. Serial: the free-space reading is package state.
 func TestTheUpgradeReportSaysWhenThereIsNoLedger(t *testing.T) {
-	withFreeBytes(t, func(string) (int64, error) { return 1 << 40, nil })
+	asked := false
+	withFreeBytes(t, func(string) (int64, error) {
+		asked = true
+
+		return 1 << 40, nil
+	})
 
 	dir := t.TempDir()
 
@@ -23,8 +28,14 @@ func TestTheUpgradeReportSaysWhenThereIsNoLedger(t *testing.T) {
 	reportUpgradeRoom(cli.Env{Stdout: &out, Stderr: &out},
 		&config.Config{Server: &config.ServerConfig{IdentityDir: dir}})
 
-	if got := out.String(); !strings.HasPrefix(got, "upgrades no ledger at "+filepath.Join(dir, "billet.db")) {
-		t.Errorf("a missing ledger reported %q", got)
+	want := "upgrades no ledger at " + filepath.Join(dir, "billet.db") + " yet, so nothing to size an upgrade " +
+		"by: a server that has never started has none, and one that has run has lost it\n"
+	if got := out.String(); got != want {
+		t.Errorf("a missing ledger reported %q, want %q", got, want)
+	}
+
+	if asked {
+		t.Error("a missing ledger went on to read the free space, as if it had a size")
 	}
 
 	loop := filepath.Join(t.TempDir(), "loop")
