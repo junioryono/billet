@@ -254,6 +254,10 @@ type ReadOps interface {
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
+	ReadEdgeSession(ctx context.Context, tokenHash string) (ledgerdb.ReadEdgeSessionRow, error)
+	ListEdgeSessions(ctx context.Context, arg ledgerdb.ListEdgeSessionsParams) ([]ledgerdb.ListEdgeSessionsRow, error)
+	ListEdgeSessionsEndedSince(ctx context.Context,
+		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -447,6 +451,11 @@ type WriteOps interface {
 	UpsertPendingCompletion(ctx context.Context, arg ledgerdb.UpsertPendingCompletionParams) error
 	UpsertScaleSet(ctx context.Context, arg ledgerdb.UpsertScaleSetParams) error
 	WithdrawNode(ctx context.Context, arg ledgerdb.WithdrawNodeParams) (int64, error)
+	CreateEdgeSession(ctx context.Context, arg ledgerdb.CreateEdgeSessionParams) error
+	EndEdgeSession(ctx context.Context, arg ledgerdb.EndEdgeSessionParams) (int64, error)
+	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)
+	EndAllEdgeSessions(ctx context.Context, arg ledgerdb.EndAllEdgeSessionsParams) (int64, error)
+	DeleteEdgeSessionsBefore(ctx context.Context, before string) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

@@ -1,0 +1,299 @@
+package alloc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"regexp"
+	"time"
+
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
+)
+
+// ErrEdgeSessionNotFound says no session was handed out for a token, or it was
+// forgotten past retention: either way the token names nobody.
+var ErrEdgeSessionNotFound = errors.New("no such session")
+
+// EdgeSessionKind is how a session's person was signed in.
+type EdgeSessionKind string
+
+// The ways a person signs in (ADR-035).
+const (
+	EdgeSessionGitHub EdgeSessionKind = "github"
+	EdgeSessionOIDC   EdgeSessionKind = "oidc"
+)
+
+// EdgeSessionEnd is why a session ended before it expired.
+type EdgeSessionEnd string
+
+// The ways a session ends early. Expiry writes nothing: a session past its
+// expires_at is over whatever its row says.
+const (
+	EdgeSignedOut EdgeSessionEnd = "signed_out"
+	EdgeRevoked   EdgeSessionEnd = "revoked"
+)
+
+// edgeSessionHash is what a stored hash and a session id look like: lower-case
+// hex, 64 for a SHA-256 and 32 for an id. Anything else is refused before it is
+// written, so a token or a hash of the wrong thing never lands in the ledger.
+var (
+	edgeSessionHash = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	edgeSessionID   = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// NewEdgeSession is a session to write: its public id, the SHA-256 of the token
+// the browser holds and of its CSRF token, who it is for and how long it lasts.
+type NewEdgeSession struct {
+	ID          string
+	TokenHash   string
+	CSRFHash    string
+	Kind        EdgeSessionKind
+	Issuer      string
+	Subject     string
+	SubjectID   string
+	DisplayName string
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+}
+
+// EdgeSession is one session as the ledger holds it. EndedAt is zero while it
+// stands; ExpiresAt bounds it either way.
+type EdgeSession struct {
+	ID          string
+	CSRFHash    string
+	Kind        EdgeSessionKind
+	Issuer      string
+	Subject     string
+	SubjectID   string
+	DisplayName string
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	EndedAt     time.Time
+	EndedReason EdgeSessionEnd
+}
+
+// StandsAt says the session authorises requests at now: it has not ended and
+// has not expired. A time the ledger could not parse is never standing.
+func (s *EdgeSession) StandsAt(now time.Time) bool {
+	return s.EndedAt.IsZero() && !s.ExpiresAt.IsZero() && now.Before(s.ExpiresAt)
+}
+
+// EndedEdgeSession is a session that ended, and when.
+type EndedEdgeSession struct {
+	ID      string
+	EndedAt time.Time
+}
+
+// CreateEdgeSession writes one session. It is written only after the person's
+// sign-in and what they may see were proved, outside this transaction.
+func (a *Allocator) CreateEdgeSession(ctx context.Context, s NewEdgeSession) error {
+	switch {
+	case !edgeSessionID.MatchString(s.ID):
+		return errors.New("alloc: a session's id is 32 lower-case hex digits")
+	case !edgeSessionHash.MatchString(s.TokenHash) || !edgeSessionHash.MatchString(s.CSRFHash):
+		return errors.New("alloc: a session keeps the SHA-256 of its tokens, as 64 lower-case hex digits")
+	case s.Kind != EdgeSessionGitHub && s.Kind != EdgeSessionOIDC:
+		return fmt.Errorf("alloc: a session is signed in through github or oidc, not %q", s.Kind)
+	case s.Issuer == "" || s.Subject == "":
+		return errors.New("alloc: a session names its issuer and its subject")
+	case s.CreatedAt.IsZero() || !s.ExpiresAt.After(s.CreatedAt):
+		return errors.New("alloc: a session expires after it was created")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if err := state.WriteQueries(tx).CreateEdgeSession(ctx, ledgerdb.CreateEdgeSessionParams{
+			SessionID: s.ID, TokenHash: s.TokenHash, CsrfHash: s.CSRFHash, Kind: string(s.Kind),
+			Issuer: s.Issuer, Subject: s.Subject, SubjectID: s.SubjectID, DisplayName: s.DisplayName,
+			CreatedAt: ts(s.CreatedAt), ExpiresAt: ts(s.ExpiresAt),
+		}); err != nil {
+			return fmt.Errorf("alloc: write a session: %w", err)
+		}
+
+		return nil
+	})
+}
+
+// EdgeSession reads the session a token's SHA-256 names. ErrEdgeSessionNotFound
+// is no such session; any other error is could-not-tell, which never reads as
+// either a session or none.
+func (a *Allocator) EdgeSession(ctx context.Context, tokenHash string) (EdgeSession, error) {
+	if !edgeSessionHash.MatchString(tokenHash) {
+		return EdgeSession{}, ErrEdgeSessionNotFound
+	}
+
+	var out EdgeSession
+
+	err := a.db.View(ctx, func(q querier) error {
+		row, err := state.ReadQueries(q).ReadEdgeSession(ctx, tokenHash)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrEdgeSessionNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read a session: %w", err)
+		}
+
+		out = EdgeSession{
+			ID: row.SessionID, CSRFHash: row.CsrfHash, Kind: EdgeSessionKind(row.Kind), Issuer: row.Issuer,
+			Subject: row.Subject, SubjectID: row.SubjectID, DisplayName: row.DisplayName,
+			CreatedAt: parseStamp(row.CreatedAt), ExpiresAt: parseStamp(row.ExpiresAt),
+			EndedAt: parseStamp(row.EndedAt), EndedReason: EdgeSessionEnd(row.EndedReason),
+		}
+		// AN END THAT WAS WRITTEN AND DOES NOT PARSE IS STILL AN END: a session
+		// whose ended_at is unreadable has ended, at a time nobody can say.
+		if row.EndedAt != "" && out.EndedAt.IsZero() {
+			out.EndedAt = time.Unix(0, 0).UTC()
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// EndEdgeSession ends one session now, once, saying why and who; it answers
+// whether this call ended it, false for one already ended or unknown.
+func (a *Allocator) EndEdgeSession(ctx context.Context, id string, why EdgeSessionEnd, by string) (bool, error) {
+	if !edgeSessionID.MatchString(id) {
+		return false, nil
+	}
+
+	var ended int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		n, err := state.WriteQueries(tx).EndEdgeSession(ctx, ledgerdb.EndEdgeSessionParams{
+			EndedAt: ts(a.now()), EndedReason: string(why), EndedBy: by, SessionID: id,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: end session %s: %w", id, err)
+		}
+		ended = n
+
+		return nil
+	})
+
+	return ended > 0, err
+}
+
+// EndEdgeSessionsOf ends every standing session of one subject of one issuer,
+// and answers how many it ended.
+func (a *Allocator) EndEdgeSessionsOf(ctx context.Context, issuer, subject string, why EdgeSessionEnd,
+	by string,
+) (int64, error) {
+	if issuer == "" || subject == "" {
+		return 0, errors.New("alloc: ending a subject's sessions names the issuer and the subject")
+	}
+
+	var ended int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		n, err := state.WriteQueries(tx).EndEdgeSessionsOf(ctx, ledgerdb.EndEdgeSessionsOfParams{
+			EndedAt: ts(a.now()), EndedReason: string(why), EndedBy: by, Issuer: issuer, Subject: subject,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: end the sessions of %s: %w", subject, err)
+		}
+		ended = n
+
+		return nil
+	})
+
+	return ended, err
+}
+
+// EndAllEdgeSessions ends every standing session, and answers how many.
+func (a *Allocator) EndAllEdgeSessions(ctx context.Context, why EdgeSessionEnd, by string) (int64, error) {
+	var ended int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		n, err := state.WriteQueries(tx).EndAllEdgeSessions(ctx, ledgerdb.EndAllEdgeSessionsParams{
+			EndedAt: ts(a.now()), EndedReason: string(why), EndedBy: by,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: end every session: %w", err)
+		}
+		ended = n
+
+		return nil
+	})
+
+	return ended, err
+}
+
+// EdgeSessions is the sessions standing at now, newest first, at most limit.
+func (a *Allocator) EdgeSessions(ctx context.Context, now time.Time, limit int) ([]EdgeSession, error) {
+	if limit <= 0 {
+		return nil, errors.New("alloc: a list of sessions holds at least one")
+	}
+
+	var out []EdgeSession
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ListEdgeSessions(ctx, ledgerdb.ListEdgeSessionsParams{
+			Now: ts(now), MaxRows: int64(limit),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list the sessions: %w", err)
+		}
+
+		out = make([]EdgeSession, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, EdgeSession{ID: r.SessionID, Kind: EdgeSessionKind(r.Kind), Issuer: r.Issuer,
+				Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName,
+				CreatedAt: parseStamp(r.CreatedAt), ExpiresAt: parseStamp(r.ExpiresAt)})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// EdgeSessionsEndedSince is the sessions ended at or after since, oldest first,
+// at most limit. A caller that reads limit rows reads again from the last one's
+// time, since several may end in one instant.
+func (a *Allocator) EdgeSessionsEndedSince(ctx context.Context, since time.Time, limit int,
+) ([]EndedEdgeSession, error) {
+	if limit <= 0 {
+		return nil, errors.New("alloc: a list of ended sessions holds at least one")
+	}
+
+	var out []EndedEdgeSession
+
+	err := a.db.View(ctx, func(q querier) error {
+		rows, err := state.ReadQueries(q).ListEdgeSessionsEndedSince(ctx, ledgerdb.ListEdgeSessionsEndedSinceParams{
+			Since: ts(since), MaxRows: int64(limit),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list the sessions ended since %s: %w", ts(since), err)
+		}
+
+		out = make([]EndedEdgeSession, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, EndedEdgeSession{ID: r.SessionID, EndedAt: parseStamp(r.EndedAt)})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// ForgetEdgeSessionsBefore deletes the sessions that expired or ended before
+// before, and answers how many.
+func (a *Allocator) ForgetEdgeSessionsBefore(ctx context.Context, before time.Time) (int64, error) {
+	var forgot int64
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		n, err := state.WriteQueries(tx).DeleteEdgeSessionsBefore(ctx, ts(before))
+		if err != nil {
+			return fmt.Errorf("alloc: forget the sessions that ended before %s: %w", ts(before), err)
+		}
+		forgot = n
+
+		return nil
+	})
+
+	return forgot, err
+}
