@@ -1149,4 +1149,27 @@ func TestAStagingResolvesThroughAPartMadeMeanwhile(t *testing.T) {
 	if got, err := resolveExisting(filepath.Join(base, "unreadable", "staging")); !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("a part that could not be read resolved as %q, %v", got, err)
 	}
+
+	// A LINK WHOSE TARGET COULD NOT BE READ on the second look is not a link to nothing.
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(filepath.Join(base, "target"), link); err != nil {
+		t.Fatal(err)
+	}
+
+	lstatPath = lstat
+	looks := 0
+	resolveLinks = func(path string) (string, error) {
+		if path == link {
+			looks++
+			if looks > 1 {
+				return "", fs.ErrPermission
+			}
+		}
+
+		return resolve(path)
+	}
+
+	if got, err := resolveExisting(link); !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("a link whose target could not be read resolved as %q, %v", got, err)
+	}
 }

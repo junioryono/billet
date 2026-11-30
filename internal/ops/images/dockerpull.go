@@ -179,8 +179,13 @@ func resolveExisting(path string) (string, error) {
 
 		// THERE AFTER ALL: made since it was resolved, which resolving again settles, or
 		// a link to nothing, which is refused.
-		if resolved, err := resolveLinks(dir); err == nil {
+		resolved, err = resolveLinks(dir)
+		if err == nil {
 			return filepath.Join(append([]string{resolved}, rest...)...), nil
+		}
+
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", fmt.Errorf("cannot resolve %s: %w", dir, err)
 		}
 
 		if info.Mode()&fs.ModeSymlink != 0 {
