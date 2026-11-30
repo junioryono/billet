@@ -1,0 +1,209 @@
+package fleetops
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/cli"
+)
+
+// sessionsListed bounds what `billet sessions list` reads and what a revoke by
+// id prefix searches.
+const sessionsListed = 1000
+
+// Sessions is the operator's view of who is signed in at the edge (ADR-035), and
+// the way to end a session from the controller's host: the edge reads each
+// session's row at every request, so an end written here is refused on that
+// session's next request, and the edge's watch ends what it was running.
+func Sessions(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: billet sessions list [--json] | " +
+			"billet sessions revoke <session id or a prefix of 8 or more> | --subject <login or sub> --issuer <issuer> | --all")
+	}
+
+	switch args[0] {
+	case "list":
+		return cmdSessionsList(ctx, env, args[1:])
+	case "revoke":
+		return cmdSessionsRevoke(ctx, env, args[1:])
+	}
+
+	return fmt.Errorf("unknown sessions command %q; try list or revoke", args[0])
+}
+
+// sessionJSON is one standing session in `billet sessions list --json`.
+type sessionJSON struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"`
+	Issuer      string `json:"issuer"`
+	Subject     string `json:"subject"`
+	SubjectID   string `json:"subject_id"`
+	DisplayName string `json:"display_name"`
+	CreatedAt   string `json:"created_at"`
+	ExpiresAt   string `json:"expires_at"`
+}
+
+func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet sessions list", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	asJSON := fs.Bool("json", false, "print the sessions as one JSON array")
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	a, closeDB, err := ControlPlaneAllocator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	standing, err := a.EdgeSessions(ctx, time.Now(), sessionsListed)
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		out := make([]sessionJSON, 0, len(standing))
+		for i := range standing {
+			s := &standing[i]
+			out = append(out, sessionJSON{ID: s.ID, Kind: string(s.Kind), Issuer: s.Issuer, Subject: s.Subject,
+				SubjectID: s.SubjectID, DisplayName: s.DisplayName, CreatedAt: s.CreatedAt.UTC().Format(time.RFC3339),
+				ExpiresAt: s.ExpiresAt.UTC().Format(time.RFC3339)})
+		}
+		body, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode the sessions: %w", err)
+		}
+		fmt.Fprintf(env.Stdout, "%s\n", body)
+
+		return nil
+	}
+
+	if len(standing) == 0 {
+		fmt.Fprintln(env.Stdout, "Nobody is signed in.")
+
+		return nil
+	}
+
+	// EVERY NAME THE PERSON OR THEIR ISSUER CHOSE IS QUOTED, so none can forge a
+	// line of this list.
+	fmt.Fprintf(env.Stdout, "%-32s  %-6s  %-24s  %-20s  %s\n", "SESSION", "KIND", "SUBJECT", "EXPIRES", "ISSUER")
+	for i := range standing {
+		s := &standing[i]
+		fmt.Fprintf(env.Stdout, "%-32s  %-6s  %-24s  %-20s  %s\n", s.ID, s.Kind, strconv.Quote(s.Subject),
+			s.ExpiresAt.UTC().Format(time.RFC3339), strconv.Quote(s.Issuer))
+	}
+	if len(standing) == sessionsListed {
+		fmt.Fprintf(env.Stdout, "(the first %d; there may be more)\n", sessionsListed)
+	}
+
+	return nil
+}
+
+// minSessionPrefix is the shortest prefix a revoke takes for an id: one that
+// names exactly one standing session.
+const minSessionPrefix = 8
+
+func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet sessions revoke", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	subject := fs.String("subject", "", "revoke every session of this GitHub login or issuer subject; needs --issuer")
+	issuer := fs.String("issuer", "", "the issuer of --subject: github, or the issuer's identifier")
+	all := fs.Bool("all", false, "revoke every standing session")
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+
+	switch {
+	case *all && (fs.NArg() != 0 || given["subject"] || given["issuer"]):
+		return errors.New("billet sessions revoke: --all revokes every session; give it alone")
+	case given["subject"] != given["issuer"]:
+		return errors.New("billet sessions revoke: --subject and --issuer name a subject together; give both")
+	case given["subject"] && fs.NArg() != 0:
+		return errors.New("billet sessions revoke: give a session id or --subject, not both")
+	case !*all && !given["subject"] && fs.NArg() != 1:
+		return errors.New("usage: billet sessions revoke <session id> | --subject <s> --issuer <i> | --all")
+	case given["subject"] && (*subject == "" || *issuer == ""):
+		return errors.New("billet sessions revoke: --subject and --issuer may not be empty")
+	}
+
+	a, closeDB, err := ControlPlaneAllocator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	by := alertMuter()
+
+	switch {
+	case *all:
+		n, err := a.EndAllEdgeSessions(ctx, alloc.EdgeRevoked, by)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Revoked %d sessions. Each is refused on its next request.\n", n)
+	case given["subject"]:
+		n, err := a.EndEdgeSessionsOf(ctx, *issuer, *subject, alloc.EdgeRevoked, by)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Revoked %d sessions of %s. Each is refused on its next request.\n", n,
+			strconv.Quote(*subject))
+	default:
+		id, err := sessionNamed(ctx, a, fs.Arg(0))
+		if err != nil {
+			return err
+		}
+		ended, err := a.EndEdgeSession(ctx, id, alloc.EdgeRevoked, by)
+		if err != nil {
+			return err
+		}
+		if !ended {
+			return fmt.Errorf("billet sessions revoke: session %s had already ended", id)
+		}
+		fmt.Fprintf(env.Stdout, "Revoked session %s. It is refused on its next request.\n", id)
+	}
+
+	return nil
+}
+
+// sessionNamed is the one standing session an id or a prefix of one names.
+func sessionNamed(ctx context.Context, a *alloc.Allocator, name string) (string, error) {
+	name = strings.ToLower(name)
+	if len(name) < minSessionPrefix || strings.Trim(name, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("billet sessions revoke: %s is not a session id or a prefix of %d or more of its "+
+			"hex digits; `billet sessions list` shows them", strconv.Quote(name), minSessionPrefix)
+	}
+
+	standing, err := a.EdgeSessions(ctx, time.Now(), sessionsListed)
+	if err != nil {
+		return "", err
+	}
+
+	var found []string
+	for i := range standing {
+		if strings.HasPrefix(standing[i].ID, name) {
+			found = append(found, standing[i].ID)
+		}
+	}
+
+	switch len(found) {
+	case 0:
+		return "", fmt.Errorf("billet sessions revoke: no standing session's id starts with %s", name)
+	case 1:
+		return found[0], nil
+	}
+
+	return "", fmt.Errorf("billet sessions revoke: %d standing sessions' ids start with %s; give more of it",
+		len(found), name)
+}
