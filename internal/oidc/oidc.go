@@ -213,7 +213,7 @@ func (i *Issuer) verify(ctx context.Context, raw string, now time.Time, audience
 	var unavailable error
 
 	keyfunc := func(t *jwt.Token) (any, error) {
-		kid, _ := t.Header["kid"].(string)
+		kid := stringOf(t.Header["kid"])
 
 		key, err := i.key(ctx, kid, now)
 		if err != nil {
@@ -244,8 +244,8 @@ func (i *Issuer) verify(ctx context.Context, raw string, now time.Time, audience
 
 // judge checks a verified token's claims, for audience.
 func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims, error) {
-	iss, _ := c["iss"].(string)
-	sub, _ := c["sub"].(string)
+	iss := stringOf(c["iss"])
+	sub := stringOf(c["sub"])
 
 	switch {
 	case iss != i.cfg.Issuer:
@@ -276,12 +276,12 @@ func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims,
 		return Claims{}, fmt.Errorf("%w: it does not carry the required claim", ErrRefused)
 	}
 
-	name, _ := c["name"].(string)
+	name := stringOf(c["name"])
 	if name == "" {
-		name, _ = c["preferred_username"].(string)
+		name = stringOf(c["preferred_username"])
 	}
-	nonce, _ := c["nonce"].(string)
-	azp, _ := c["azp"].(string)
+	nonce := stringOf(c["nonce"])
+	azp := stringOf(c["azp"])
 
 	return Claims{Subject: sub, Name: name, Expiry: exp, Nonce: nonce, AuthorizedParty: azp}, nil
 }
@@ -392,15 +392,20 @@ func usable(k crypto.PublicKey) (crypto.PublicKey, error) {
 
 // safely is f's answer, with a panic in it answered as could-not-tell, so the
 // read's own failure path, which stamps the backoff, runs for a panic too.
-func safely[T any](f func() (T, error)) (out T, err error) {
-	defer func() {
-		if p := recover(); p != nil {
-			var zero T
-			out, err = zero, fmt.Errorf("%w: reading the issuer failed: %v", ErrUnavailable, p)
-		}
+func safely[T any](f func() (T, error)) (T, error) {
+	var out T
+	var err error
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				var zero T
+				out, err = zero, fmt.Errorf("%w: reading the issuer failed: %v", ErrUnavailable, p)
+			}
+		}()
+		out, err = f()
 	}()
 
-	return f()
+	return out, err
 }
 
 // recovered is f with a panic in it answered as could-not-tell. singleflight
@@ -408,15 +413,7 @@ func safely[T any](f func() (T, error)) (out T, err error) {
 // nothing recovers, so one malformed answer from an issuer would otherwise end
 // the control plane.
 func recovered(f func() (any, error)) func() (any, error) {
-	return func() (result any, err error) {
-		defer func() {
-			if p := recover(); p != nil {
-				result, err = nil, fmt.Errorf("%w: reading the issuer failed: %v", ErrUnavailable, p)
-			}
-		}()
-
-		return f()
-	}
+	return func() (any, error) { return safely(f) }
 }
 
 // wait is what a shared read answered, or the caller's own context ending: a
@@ -594,9 +591,22 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 		return nil, err
 	}
 
-	got, _ := v.(*discovery)
+	got, ok := v.(*discovery)
+	if !ok || got == nil {
+		return nil, fmt.Errorf("%w: its discovery document could not be read", ErrUnavailable)
+	}
 
 	return got, nil
+}
+
+// stringOf is v when it is a string, and "" when it is absent or anything else.
+func stringOf(v any) string {
+	s, ok := v.(string)
+	if !ok {
+		return ""
+	}
+
+	return s
 }
 
 // readDiscovery reads and checks the discovery document.

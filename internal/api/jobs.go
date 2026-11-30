@@ -408,7 +408,7 @@ func (a *API) job(w http.ResponseWriter, r *http.Request, g *webauth.Grant, leas
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(append(body, '\n'))
+	WriteBody(w, append(body, '\n'))
 }
 
 // validLease says s is a lease id as billet mints them: 32 lower-case hex

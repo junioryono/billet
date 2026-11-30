@@ -194,7 +194,7 @@ func TestTheJSONRecordCarriesTheReportOrSaysWhyNot(t *testing.T) {
 
 	decode := func(network jobrecord.Egress) map[string]any {
 		var out bytes.Buffer
-		if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, nil, nil, "", nil, network, jobrecord.Tests{}, nil); err != nil {
+		if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, nil, nil, "", network, nil); err != nil {
 			t.Fatal(err)
 		}
 

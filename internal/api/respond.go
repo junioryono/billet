@@ -44,5 +44,16 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_, _ = w.Write(append(body, '\n'))
+	WriteBody(w, append(body, '\n'))
+}
+
+// WriteBody writes an answer's body once its status is out.
+//
+// A WRITE THAT FAILS IS A CONNECTION THAT IS GONE. The status line is already
+// out, so there is no second way to report it and nobody left to report it to.
+func WriteBody(w http.ResponseWriter, body []byte) {
+	//nolint:gosec // G705: JSON or plain text, sent with its content type and nosniff, never HTML
+	if _, err := w.Write(body); err != nil {
+		_ = err
+	}
 }

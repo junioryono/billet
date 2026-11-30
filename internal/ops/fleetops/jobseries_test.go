@@ -121,7 +121,7 @@ func TestTheJSONRecordAndItsWindowListTheGaps(t *testing.T) {
 	w := jobrecord.Window{From: tl.First.Add(5500 * time.Millisecond), To: tl.First.Add(9 * time.Second)}
 
 	var out bytes.Buffer
-	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, tl, "", nil, jobrecord.Egress{}, jobrecord.Tests{},
+	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, tl, "", jobrecord.Egress{},
 		jobrecord.WindowJSONOf(tl, "", w)); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
@@ -156,7 +156,7 @@ func TestTheJSONRecordAndItsWindowListTheGaps(t *testing.T) {
 	seen := run15()
 	seen.Points[6].Gap = usage.GapNone
 	out.Reset()
-	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, seen, "", nil, jobrecord.Egress{}, jobrecord.Tests{},
+	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, seen, "", jobrecord.Egress{},
 		jobrecord.WindowJSONOf(seen, "", w)); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestTheJSONRecordAndItsWindowListTheGaps(t *testing.T) {
 	// AND ONE THAT CANNOT TELL SAYS NULL, AND WHY.
 	out.Reset()
 	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, nil, "the usage report came with "+
-		"no series", nil, jobrecord.Egress{}, jobrecord.Tests{}, jobrecord.WindowJSONOf(nil, "the usage report came with no series", w)); err != nil {
+		"no series", jobrecord.Egress{}, jobrecord.WindowJSONOf(nil, "the usage report came with no series", w)); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	whole = decodeRecord(t, out.Bytes())

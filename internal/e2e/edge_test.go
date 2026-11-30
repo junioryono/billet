@@ -48,16 +48,16 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil || r.PostForm.Get("code") != "a-code" ||
 			r.PostForm.Get("client_secret") != "the-sign-in-secret" || r.PostForm.Get("code_verifier") == "" {
-			_, _ = w.Write([]byte(`{"error":"bad_verification_code"}`))
+			answerWith(w, []byte(`{"error":"bad_verification_code"}`))
 			return
 		}
-		_, _ = w.Write([]byte(`{"access_token":"ghu_person","expires_in":28800,"token_type":"bearer"}`))
+		answerWith(w, []byte(`{"access_token":"ghu_person","expires_in":28800,"token_type":"bearer"}`))
 	})
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
+		answerWith(w, []byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
 	})
 	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"total_count":1,"installations":[{"id":9}]}`))
+		answerWith(w, []byte(`{"total_count":1,"installations":[{"id":9}]}`))
 	})
 	mux.HandleFunc("GET /user/installations/9/repositories", func(w http.ResponseWriter, _ *http.Request) {
 		g.mu.Lock()
@@ -66,7 +66,9 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 		for _, r := range g.repos {
 			list = append(list, map[string]string{"full_name": r})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": len(list), "repositories": list})
+		if err := json.NewEncoder(w).Encode(map[string]any{"total_count": len(list), "repositories": list}); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 	})
 	g.srv = httptest.NewServer(mux)
 	t.Cleanup(g.srv.Close)
@@ -118,19 +120,34 @@ func edgeCertificate(t *testing.T) (string, string, *x509.CertPool) {
 	return certPath, keyPath, pool
 }
 
+// answerWith writes the stand-in's body; a write that fails is a client that has
+// gone, which the test then reports itself.
+func answerWith(w http.ResponseWriter, body []byte) {
+	if _, err := w.Write(body); err != nil {
+		_ = err
+	}
+}
+
 // browser is an HTTPS client of the edge that follows no redirect, as the test
 // walks a sign-in step by step.
 type browser struct {
-	t       *testing.T
-	client  *http.Client
-	origin  string
-	session *http.Cookie
+	t      *testing.T
+	client *http.Client
+	origin string
 }
 
-func (b *browser) get(path string, cookies ...*http.Cookie) *http.Response {
+// reply is one answer the edge gave, read whole and closed.
+type reply struct {
+	StatusCode int
+	Header     http.Header
+	Body       []byte
+	cookies    []*http.Cookie
+}
+
+func (b *browser) get(path string, cookies ...*http.Cookie) reply {
 	b.t.Helper()
 
-	req, err := http.NewRequestWithContext(b.t.Context(), http.MethodGet, b.origin+path, nil)
+	req, err := http.NewRequestWithContext(b.t.Context(), http.MethodGet, b.origin+path, http.NoBody)
 	if err != nil {
 		b.t.Fatal(err)
 	}
@@ -143,13 +160,22 @@ func (b *browser) get(path string, cookies ...*http.Cookie) *http.Response {
 	if err != nil {
 		b.t.Fatalf("GET %s: %v", path, err)
 	}
-	b.t.Cleanup(func() { _ = resp.Body.Close() })
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			b.t.Errorf("close GET %s: %v", path, err)
+		}
+	}()
 
-	return resp
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		b.t.Fatalf("read GET %s: %v", path, err)
+	}
+
+	return reply{StatusCode: resp.StatusCode, Header: resp.Header, Body: body, cookies: resp.Cookies()}
 }
 
-func cookieNamed(resp *http.Response, name string) *http.Cookie {
-	for _, c := range resp.Cookies() {
+func cookieNamed(r reply, name string) *http.Cookie {
+	for _, c := range r.cookies {
 		if c.Name == name {
 			return c
 		}
@@ -177,14 +203,11 @@ func (b *browser) signIn() (int, *http.Cookie) {
 	return cb.StatusCode, cookieNamed(cb, "__Host-billet-session")
 }
 
-func readAll(t *testing.T, resp *http.Response) []byte {
+// readAll is a reply's body.
+func readAll(t *testing.T, r reply) []byte {
 	t.Helper()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	return body
+	return r.Body
 }
 
 // A MEMBER SIGNED IN AT THE EDGE LISTS THE JOB THE STACK RAN AND OPENS IT, OVER
@@ -201,13 +224,19 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// THE EDGE SERVES ON THIS LISTENER, held from here on, so its port is never
 	// another process's between being chosen and being served.
-	t.Cleanup(func() { _ = ln.Close() })
+	t.Cleanup(func() {
+		// THE EDGE CLOSES IT FIRST when it stops serving; closing it again only says so.
+		if err := ln.Close(); err != nil {
+			_ = err
+		}
+	})
 	addr := ln.Addr().String()
 	origin := "https://" + addr
 
@@ -237,6 +266,13 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 	if !ours {
 		t.Fatalf("instance %q does not carry a lease", names[0])
 	}
+
+	// GITHUB STARTS THE JOB ON THE RUNNER IT WAS GIVEN (the fake mints id 99),
+	// and that message is what names the job's repository, as it did on a real
+	// control plane against real GitHub (2026-11-29).
+	started := fakeactions.JobFields{RunnerID: 99, RunnerName: names[0]}
+	s.plane.queue(fakeactions.StatisticsJSON(0, 1),
+		started.Apply(fakeactions.JobJSON("JobStarted", 5001, "push", simulatedTier)))
 
 	deadline = time.Now().Add(30 * time.Second)
 	for {

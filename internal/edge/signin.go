@@ -360,7 +360,7 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	}
 
 	p.SessionID = id
-	s.hold(id, &live{grant: webauth.NewGrant(s.base, p, scope, expires), token: token, checkedAt: now})
+	s.hold(id, &live{grant: webauth.NewGrant(s.base, p, scope, expires), token: token, checkedAt: now}) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 
 	http.SetCookie(w, s.cookies.Session(secret, now, expires))
 	http.SetCookie(w, s.cookies.CSRF(csrf, now, expires))

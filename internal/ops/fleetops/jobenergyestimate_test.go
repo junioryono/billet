@@ -209,7 +209,7 @@ func TestJobsShowEstimatesOnlyABoughtShapeNoHostMeasured(t *testing.T) {
 		}
 
 		var js bytes.Buffer
-		if err := renderJobJSON(&js, tc.rec, tc.measured, nil, "", nil, jobrecord.Egress{}, jobrecord.Tests{}, nil); err != nil {
+		if err := renderJobJSON(&js, tc.rec, tc.measured, nil, "", jobrecord.Egress{}, nil); err != nil {
 			t.Fatalf("%s: renderJobJSON: %v", tc.name, err)
 		}
 		var decoded struct {
@@ -307,7 +307,7 @@ func TestASmallEstimateIsNeverZeroInAnyReport(t *testing.T) {
 		t.Errorf("the job page does not say %q", shown)
 	}
 	var js bytes.Buffer
-	if err := renderJobJSON(&js, rec, nil, nil, "", nil, jobrecord.Egress{}, jobrecord.Tests{}, nil); err != nil {
+	if err := renderJobJSON(&js, rec, nil, nil, "", jobrecord.Egress{}, nil); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	var decoded struct {

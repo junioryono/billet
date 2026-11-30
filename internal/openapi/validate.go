@@ -85,7 +85,10 @@ func (c *validator) check(schema map[string]any, v any, at string) error {
 
 		var errs []string
 		for _, s := range list {
-			sub, _ := s.(map[string]any)
+			sub, ok := s.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s: the document's %s holds a schema that is not an object", at, key)
+			}
 			err := c.check(sub, v, at)
 			switch {
 			case key == "allOf" && err != nil:
@@ -126,11 +129,14 @@ func (c *validator) check(schema map[string]any, v any, at string) error {
 }
 
 func (c *validator) object(schema, x map[string]any, at string) error {
-	props, _ := schema["properties"].(map[string]any)
+	props, ok := schema["properties"].(map[string]any)
+	if !ok {
+		props = map[string]any{}
+	}
 
 	if req, ok := schema["required"].([]any); ok {
 		for _, r := range req {
-			if k, _ := r.(string); k != "" {
+			if k, ok := r.(string); ok && k != "" {
 				if _, ok := x[k]; !ok {
 					return fmt.Errorf("%s: required member %q is missing", at, k)
 				}
@@ -165,7 +171,7 @@ func typeHolds(t, v any) bool {
 		return kindHolds(x, v)
 	case []any:
 		for _, e := range x {
-			if s, _ := e.(string); kindHolds(s, v) {
+			if s, ok := e.(string); ok && kindHolds(s, v) {
 				return true
 			}
 		}

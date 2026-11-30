@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/oidc"
 	"github.com/junioryono/billet/internal/webauth"
@@ -159,7 +160,7 @@ type Server struct {
 	cookies webauth.Cookies
 	// base is the edge's own life: every grant derives from it, so stopping the
 	// edge ends every request it authorised.
-	base context.Context
+	base context.Context //nolint:containedctx // the edge's own life, which every grant derives from (ADR-017)
 	// sealKey authenticates the sign-in cookie. Drawn per process, so a sign-in
 	// begun before a restart is begun again, which costs one redirect.
 	sealKey []byte
@@ -199,11 +200,11 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte("ok\n"))
+		api.WriteBody(w, []byte("ok\n"))
 	})
 	mux.HandleFunc("GET /api/v1/openapi.json", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(s.opts.Schema)
+		api.WriteBody(w, s.opts.Schema)
 	})
 	mux.Handle("/api/v1/", s.authenticated(s.opts.API))
 

@@ -39,12 +39,16 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
 		g.asked.Add(1)
-		_ = r.ParseForm()
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
 		g.gotForm = r.PostForm
 		if g.tokenStatus != 0 {
 			w.WriteHeader(g.tokenStatus)
 		}
-		_, _ = w.Write([]byte(g.tokenBody))
+		answer(w, []byte(g.tokenBody))
 	})
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
 		g.asked.Add(1)
@@ -52,7 +56,7 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 			w.WriteHeader(max(g.userStatus, http.StatusUnauthorized))
 			return
 		}
-		_, _ = w.Write([]byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
+		answer(w, []byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
 	})
 	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, r *http.Request) {
 		g.asked.Add(1)
@@ -60,7 +64,7 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		_, _ = w.Write([]byte(`{"total_count":1,"installations":[{"id":77}]}`))
+		answer(w, []byte(`{"total_count":1,"installations":[{"id":77}]}`))
 	})
 	mux.HandleFunc("GET /user/installations/77/repositories", func(w http.ResponseWriter, r *http.Request) {
 		g.asked.Add(1)
@@ -68,7 +72,12 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		page, err := strconv.Atoi(r.URL.Query().Get("page"))
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
 		var names []map[string]string
 		for i := (page - 1) * signInPage; i < min(page*signInPage, g.repos); i++ {
 			names = append(names, map[string]string{"full_name": fmt.Sprintf("acme/repo-%d", i)})
@@ -77,12 +86,22 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 		if g.claimTotal > 0 {
 			total = g.claimTotal
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": total, "repositories": names})
+		if err := json.NewEncoder(w).Encode(map[string]any{"total_count": total, "repositories": names}); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 	})
 	g.srv = httptest.NewServer(mux)
 	t.Cleanup(g.srv.Close)
 
 	return g
+}
+
+// answer writes the fake's body; a write that fails is a client that has gone,
+// which the test then reports itself.
+func answer(w http.ResponseWriter, body []byte) {
+	if _, err := w.Write(body); err != nil {
+		_ = err
+	}
 }
 
 func (g *signInGitHub) authorised(r *http.Request) bool {
@@ -245,9 +264,12 @@ func TestAPersonsTokensNeverRender(t *testing.T) {
 	t.Parallel()
 
 	tok := UserToken{Access: "ghu_person", Refresh: "ghr_person"}
-	body, _ := json.Marshal(tok)
+	body, err := json.Marshal(tok)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, out := range map[string]string{"%v": fmt.Sprintf("%v", tok), "%+v": fmt.Sprintf("%+v", tok),
-		"%#v": fmt.Sprintf("%#v", tok), "json": string(body), "secret": fmt.Sprint(ClientSecret("the-client-secret"))} {
+		"%#v": fmt.Sprintf("%#v", tok), "json": string(body), "secret": fmt.Sprint(ClientSecret("the-client-secret"))} { //nolint:gocritic // the fmt verbs are what is under test
 		if strings.Contains(out, "ghu_person") || strings.Contains(out, "ghr_person") ||
 			strings.Contains(out, "the-client-secret") || !strings.Contains(out, "[redacted]") {
 			t.Errorf("%s rendered %q", name, out)

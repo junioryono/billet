@@ -55,11 +55,15 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 		if other {
 			iss = "https://someone-else.example"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": iss, "jwks_uri": f.srv.URL + "/keys",
+		encodeTo(w, map[string]string{"issuer": iss, "jwks_uri": f.srv.URL + "/keys",
 			"authorization_endpoint": f.srv.URL + "/authorize", "token_endpoint": f.srv.URL + "/token"})
 	})
 	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
-		_ = r.ParseForm()
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		if r.PostForm.Get("code") != "the-code" || r.PostForm.Get("client_secret") != "cs" ||
@@ -67,7 +71,7 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]string{"id_token": f.idToken, "token_type": "Bearer"})
+		encodeTo(w, map[string]string{"id_token": f.idToken, "token_type": "Bearer"})
 	})
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
 		f.asked.Add(1)
@@ -77,7 +81,7 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 			http.Error(w, "down", http.StatusServiceUnavailable)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": f.keys})
+		encodeTo(w, map[string]any{"keys": f.keys})
 	})
 	f.srv = httptest.NewTLSServer(mux)
 	t.Cleanup(f.srv.Close)
@@ -88,6 +92,11 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 func (f *fakeIssuer) setKeys(keys ...map[string]string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// AN EMPTY SET IS [], as an issuer publishes it: {"keys":null} is no set at
+	// all, which the package reads as could-not-tell.
+	if keys == nil {
+		keys = []map[string]string{}
+	}
 	f.keys = keys
 }
 
@@ -110,13 +119,57 @@ func issuerFor(f *fakeIssuer, cfg Config) *Issuer {
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
+// encodeTo writes v as the fake issuer's answer; one it cannot encode is a 500,
+// which no test expects.
+func encodeTo(w http.ResponseWriter, v any) {
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+
+func rsaKeyOf(t *testing.T, bits int) *rsa.PrivateKey {
+	t.Helper()
+
+	k, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return k
+}
+
+func ecKeyOf(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return k
+}
+
+func edKeyOf(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return pub, priv
+}
+
 func rsaJWK(kid string, k *rsa.PublicKey) map[string]string {
 	return map[string]string{"kty": "RSA", "kid": kid, "use": "sig", "n": b64(k.N.Bytes()),
 		"e": b64(big.NewInt(int64(k.E)).Bytes())}
 }
 
 func ecJWK(kid string, k *ecdsa.PublicKey) map[string]string {
-	raw, _ := k.Bytes()
+	raw, err := k.Bytes()
+	if err != nil {
+		panic("oidc_test: " + err.Error())
+	}
 
 	return map[string]string{"kty": "EC", "kid": kid, "crv": "P-256", "x": b64(raw[1:33]), "y": b64(raw[33:])}
 }
@@ -153,9 +206,9 @@ func TestATokenTheIssuerSignedIsAccepted(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-	ecKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	edPub, edPriv, _ := ed25519.GenerateKey(rand.Reader)
+	rsaKey := rsaKeyOf(t, 2048)
+	ecKey := ecKeyOf(t)
+	edPub, edPriv := edKeyOf(t)
 	f.setKeys(rsaJWK("r1", &rsaKey.PublicKey), ecJWK("e1", &ecKey.PublicKey), edJWK("d1", edPub))
 
 	now := time.Now()
@@ -183,15 +236,18 @@ func TestATokenTheIssuerDoesNotVouchForIsRefused(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	rsaKey, _ := rsa.GenerateKey(rand.Reader, 2048)
-	small, _ := rsa.GenerateKey(rand.Reader, 1024)
+	rsaKey := rsaKeyOf(t, 2048)
+	small := rsaKeyOf(t, 1024)
 	f.setKeys(rsaJWK("r1", &rsaKey.PublicKey), rsaJWK("small", &small.PublicKey))
 	now := time.Now()
 	i := issuerFor(f, Config{Audience: "billet", ClaimName: "groups", ClaimValue: "ci-readers"})
 
-	pubDER, _ := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
+	pubDER, err := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	pubPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pubDER})
-	other, _ := rsa.GenerateKey(rand.Reader, 2048)
+	other := rsaKeyOf(t, 2048)
 
 	with := func(edit func(jwt.MapClaims)) jwt.MapClaims {
 		c := claimsAt(f, now)
@@ -233,8 +289,8 @@ func TestKeysAreReadAgainForARotationAndAnUnreachableIssuerIsUnknown(t *testing.
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	first, _ := rsa.GenerateKey(rand.Reader, 2048)
-	second, _ := rsa.GenerateKey(rand.Reader, 2048)
+	first := rsaKeyOf(t, 2048)
+	second := rsaKeyOf(t, 2048)
 	f.setKeys(rsaJWK("k1", &first.PublicKey))
 	now := time.Now()
 	i := issuerFor(f, Config{Audience: "billet"})
@@ -274,7 +330,7 @@ func TestTheIssuerATokenClaimsIsReadWithoutAskingAnyone(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key := rsaKeyOf(t, 2048)
 	raw := sign(t, jwt.SigningMethodRS256, "k1", claimsAt(f, time.Now()), key)
 
 	if iss, ok := IssuerOf(raw); !ok || iss != f.srv.URL {
@@ -296,7 +352,10 @@ func TestAnIssuersSecretNeverRenders(t *testing.T) {
 	t.Parallel()
 
 	s := Secret("s3cr3t")
-	out, _ := json.Marshal(struct{ S Secret }{s})
+	out, err := json.Marshal(struct{ S Secret }{s})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for name, got := range map[string]string{"String": s.String(), "GoString": s.GoString(), "json": string(out)} {
 		if strings.Contains(got, "s3cr3t") {
 			t.Errorf("%s rendered %q", name, got)
@@ -312,7 +371,7 @@ func TestABrowserSignInsIDTokenIsForTheClient(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key := rsaKeyOf(t, 2048)
 	f.setKeys(rsaJWK("k1", &key.PublicKey))
 	now := time.Now()
 	i := issuerFor(f, Config{Audience: "billet-api", ClientID: "billet-web", Secret: "cs"})
@@ -366,7 +425,7 @@ func TestARemovedKeyStopsBeingTrusted(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	old, _ := rsa.GenerateKey(rand.Reader, 2048)
+	old := rsaKeyOf(t, 2048)
 	f.setKeys(rsaJWK("k1", &old.PublicKey))
 	now := time.Now()
 	i := issuerFor(f, Config{Audience: "billet"})
@@ -398,7 +457,7 @@ func TestAnIssuerThatDidNotAnswerIsNotAskedAgainAtOnce(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key := rsaKeyOf(t, 2048)
 	f.setDown(true)
 	now := time.Now()
 	i := issuerFor(f, Config{Audience: "billet"})
@@ -427,7 +486,7 @@ func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	good, _ := rsa.GenerateKey(rand.Reader, 2048)
+	good := rsaKeyOf(t, 2048)
 	f.setKeys(rsaJWK("good", &good.PublicKey),
 		map[string]string{"kty": "RSA", "kid": "broken", "n": "", "e": "AQAB"},
 		map[string]string{"kty": "EC", "kid": "p384", "crv": "P-384", "x": "AA", "y": "AA"})
@@ -476,8 +535,8 @@ func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
 func TestKeysSharingAKidAreCouldNotTell(t *testing.T) {
 	t.Parallel()
 
-	good, _ := rsa.GenerateKey(rand.Reader, 2048)
-	other, _ := rsa.GenerateKey(rand.Reader, 2048)
+	good := rsaKeyOf(t, 2048)
+	other := rsaKeyOf(t, 2048)
 	now := time.Now()
 
 	for name, keys := range map[string][]map[string]string{
@@ -560,7 +619,7 @@ func TestAPanicReadingTheIssuersKeysIsCouldNotTellAndBacksOff(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	key := rsaKeyOf(t, 2048)
 	f.setKeys(rsaJWK("k1", &key.PublicKey))
 	i := issuerFor(f, Config{Audience: "billet"})
 

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -350,7 +349,7 @@ func (a *whoAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"subject": g.Principal.Subject, "kind": g.Principal.Kind,
+	encodeAnswer(w, map[string]any{"subject": g.Principal.Subject, "kind": g.Principal.Kind,
 		"repositories": g.Scope().Repositories(), "owners": g.Scope().Owners()})
 }
 
@@ -387,7 +386,7 @@ func (r *rig) restart(ctx context.Context, now func() time.Time) {
 	srv, err := New(ctx, Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour, Recheck: 5 * time.Minute,
 		Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
 		Issuers: []Issuer{{Route: "corp", Verifier: r.issuer, Grant: webauth.NewScope(nil, []string{"acme/infra"})}},
-		API:     r.api, Schema: []byte(`{}`), Now: now, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+		API:     r.api, Schema: []byte(`{}`), Now: now, Log: slog.New(slog.DiscardHandler)})
 	if err != nil {
 		r.t.Fatalf("New: %v", err)
 	}
@@ -395,7 +394,7 @@ func (r *rig) restart(ctx context.Context, now func() time.Time) {
 }
 
 func (r *rig) do(method, target string, edit func(*http.Request)) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(method, origin+target, nil)
+	req := httptest.NewRequestWithContext(r.t.Context(), method, origin+target, http.NoBody)
 	if edit != nil {
 		edit(req)
 	}
@@ -460,11 +459,15 @@ func mustQuery(t *testing.T, location string) url.Values {
 	return u.Query()
 }
 
+// codeOf is a refusal's code, and for a body that is not a refusal a code no
+// test expects, naming what it was.
 func codeOf(rec *httptest.ResponseRecorder) string {
 	var e struct {
 		Error struct{ Code string } `json:"error"`
 	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &e)
+	if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
+		return "not a refusal: " + rec.Body.String()
+	}
 
 	return e.Error.Code
 }
@@ -1377,7 +1380,7 @@ func TestABearerTokenPastItsExpiryIsRefused(t *testing.T) {
 	r.issuer.claims.Expiry = r.clock.Now().Add(-30 * time.Second)
 	r.issuer.mu.Unlock()
 
-	payload, _ := json.Marshal(map[string]string{"iss": "https://idp.example.com"})
+	payload := mustJSON(t, map[string]string{"iss": "https://idp.example.com"})
 	rec := r.do(http.MethodGet, "/api/v1/x", func(req *http.Request) {
 		req.Header.Set("Authorization", "Bearer e30."+base64.RawURLEncoding.EncodeToString(payload)+".sig")
 	})
@@ -1499,7 +1502,7 @@ func TestABearerTokenThatExpiresWhileItsIssuerIsAskedIsRefused(t *testing.T) {
 	r.issuer.claims.Expiry = r.clock.Now().Add(30 * time.Second)
 	r.issuer.during = func() { r.clock.advance(time.Minute) }
 
-	payload, _ := json.Marshal(map[string]string{"iss": "https://idp.example.com"})
+	payload := mustJSON(t, map[string]string{"iss": "https://idp.example.com"})
 	raw := "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
 	rec := r.do(http.MethodGet, "/api/v1/x", func(req *http.Request) { req.Header.Set("Authorization", "Bearer "+raw) })
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "expired") {
@@ -1515,7 +1518,7 @@ func TestABearerTokenIsJudgedByItsOwnIssuer(t *testing.T) {
 	t.Parallel()
 
 	token := func(iss string) string {
-		payload, _ := json.Marshal(map[string]string{"iss": iss})
+		payload := mustJSON(t, map[string]string{"iss": iss})
 
 		return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
 	}
@@ -1554,4 +1557,24 @@ func TestABearerTokenIsJudgedByItsOwnIssuer(t *testing.T) {
 	if rec := r.do(http.MethodGet, "/api/v1/x", bearer(token("https://idp.example.com"))); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("an issuer that could not be asked: %d", rec.Code)
 	}
+}
+
+// encodeAnswer writes v as a stand-in's answer; one it cannot encode is a 500,
+// which no test expects.
+func encodeAnswer(w http.ResponseWriter, v any) {
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+
+// mustJSON is v encoded, the test failing if it cannot be.
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return b
 }

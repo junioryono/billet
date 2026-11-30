@@ -147,7 +147,8 @@ func (e *EdgeConfig) Secure() bool { return strings.HasPrefix(e.Origin(), "https
 // ServedScope is what the deployment serves, as the edge authorises against it:
 // the organisations it serves whole, and the single repositories it serves,
 // each lower-cased as GitHub compares names.
-func (c *Config) ServedScope() (owners, repositories []string) {
+func (c *Config) ServedScope() ([]string, []string) {
+	var owners, repositories []string
 	for _, t := range c.GitHubTargets() {
 		if t.IsRepository() {
 			repositories = append(repositories, strings.ToLower(t.Repository))
@@ -350,9 +351,9 @@ func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
 		return errs
 	}
 
-	n, _ := strconv.Atoi(port)
+	n, err := strconv.Atoi(port)
 	switch {
-	case !validPort(port):
+	case err != nil || !validPort(port):
 		errs = append(errs, fmt.Errorf("%s %s has a port that is not a number from 1 to 65535 written plainly",
 			field, shown))
 	case (u.Scheme == "https" && n == 443) || (u.Scheme == "http" && n == 80):

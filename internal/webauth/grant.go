@@ -120,7 +120,7 @@ type Grant struct {
 
 	mu     sync.Mutex
 	scope  Scope
-	done   context.Context
+	done   context.Context //nolint:containedctx // the authorisation's life, which every request it allows derives from (ADR-017)
 	cancel context.CancelFunc
 }
 

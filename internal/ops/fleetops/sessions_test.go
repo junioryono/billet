@@ -47,8 +47,8 @@ func standingIDs(t *testing.T, cfg string) []string {
 		t.Fatalf("decode the list: %v\n%s", err, out)
 	}
 	ids := make([]string, 0, len(got))
-	for _, s := range got {
-		ids = append(ids, s.ID)
+	for i := range got {
+		ids = append(ids, got[i].ID)
 	}
 
 	return ids

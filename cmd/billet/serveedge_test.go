@@ -17,11 +17,16 @@ import (
 func freeLoopbackPort(t *testing.T) int {
 	t.Helper()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
+	addr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("listen: %v is not a TCP address", ln.Addr())
+	}
+	port := addr.Port
 	if err := ln.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -81,14 +86,8 @@ func serveEdgeOnce(t *testing.T) (int, int) {
 	run := stopTestRun(t, ctx, cfg, stopHooks{ready: func() error {
 		defer stop()
 
-		if resp, err := client.Get("http://" + addr + "/healthz"); err == nil {
-			health = resp.StatusCode
-			_ = resp.Body.Close()
-		}
-		if resp, err := client.Get("http://" + addr + "/api/v1/jobs"); err == nil {
-			api = resp.StatusCode
-			_ = resp.Body.Close()
-		}
+		health = statusOf(ctx, client, "http://"+addr+"/healthz")
+		api = statusOf(ctx, client, "http://"+addr+"/api/v1/jobs")
 
 		return nil
 	}})
@@ -98,4 +97,21 @@ func serveEdgeOnce(t *testing.T) (int, int) {
 	}
 
 	return health, api
+}
+
+// statusOf is the status a GET of url answers, 0 for one nothing answered.
+func statusOf(ctx context.Context, client *http.Client, url string) int {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
+	if err != nil {
+		return 0
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0
+	}
+	if err := resp.Body.Close(); err != nil {
+		return 0
+	}
+
+	return resp.StatusCode
 }

@@ -141,7 +141,7 @@ func ReadUsage(ctx context.Context, a *alloc.Allocator, leaseID string) (*alloc.
 	case err == nil:
 		return &u, nil
 	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return nil, nil
+		return nil, nil //nolint:nilnil // no usage recorded is a state, not an error
 	default:
 		return nil, err
 	}

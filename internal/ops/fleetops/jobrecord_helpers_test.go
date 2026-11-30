@@ -12,10 +12,10 @@ import (
 // --json` does, through jobrecord, which builds the record for the command and
 // the control plane's API alike.
 func renderJobJSON(w io.Writer, rec alloc.JobRecord, u *alloc.RecordedUsage, tl *usage.Timeline, unaligned string,
-	g *jobrecord.Guest, network jobrecord.Egress, tests jobrecord.Tests, win *jobrecord.WindowJSON,
+	network jobrecord.Egress, win *jobrecord.WindowJSON,
 ) error {
-	return jobrecord.Build(jobrecord.Parts{Job: rec, Usage: u, Timeline: tl, Unaligned: unaligned, Guest: g,
-		Egress: network, Tests: tests, Window: win}).Encode(w)
+	return jobrecord.Build(jobrecord.Parts{Job: rec, Usage: u, Timeline: tl, Unaligned: unaligned,
+		Egress: network, Window: win}).Encode(w)
 }
 
 // jobJSON and cacheJSON are the record and its cache member as these tests

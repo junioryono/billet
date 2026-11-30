@@ -86,7 +86,8 @@ func Generate(d Document) ([]byte, error) {
 	errRef := g.ref(reflect.TypeOf(d.Error))
 	paths := map[string]any{}
 
-	for _, r := range d.Routes {
+	for i := range d.Routes {
+		r := &d.Routes[i]
 		respRef := g.ref(reflect.TypeOf(r.Response))
 		if len(r.Withheld) > 0 {
 			respRef = g.withheld(reflect.TypeOf(r.Response), r.Withheld)

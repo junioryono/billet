@@ -221,7 +221,7 @@ func (s *Server) bearer(ctx context.Context, header []string) (*webauth.Grant, *
 
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: iss, Subject: claims.Subject, DisplayName: claims.Name}
 
-	return webauth.NewGrant(s.base, p, scope, expires), nil
+	return webauth.NewGrant(s.base, p, scope, expires), nil //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 }
 
 // issuerNamed is the configured issuer whose identifier is iss.
@@ -357,34 +357,45 @@ func (s *Server) recheck(ctx context.Context, row *Session, l *live, now time.Ti
 	// NOT THE REQUEST'S CONTEXT ALONE: the read is shared, and one caller going
 	// away must not fail the others waiting on it. Each caller still waits only
 	// as long as its own context lets it.
-	shared := s.sf.DoChan(row.ID, func() (result any, err error) {
-		// A PANIC HERE IS RECOVERED HERE: singleflight raises a panic from a read
-		// with waiters on a goroutine of its own, which nothing recovers, so one
-		// bad answer from GitHub would end the control plane.
-		defer func() {
-			if p := recover(); p != nil {
-				// BACKED OFF AS ANY RECHECK GITHUB DID NOT ANSWER: the next requests
-				// are refused for a while rather than asking it again at once.
-				s.opts.Log.Error("a recheck panicked", "session", row.ID, "panic", fmt.Sprint(p))
-				s.failed(l)
-				result, err = refuseUnavailable, nil
-			}
-		}()
-
+	shared := s.sf.DoChan(row.ID, func() (any, error) {
 		read, cancel := context.WithTimeout(context.WithoutCancel(ctx), recheckBudget)
 		defer cancel()
 
-		return s.reread(read, row, l, now), nil
+		return s.safeReread(read, row, l, now), nil
 	})
 
 	select {
 	case got := <-shared:
-		refused, _ := got.Val.(*refusal)
+		refused, ok := got.Val.(*refusal)
+		if !ok {
+			return refuseUnavailable
+		}
 
 		return refused
 	case <-ctx.Done():
 		return refuseUnavailable
 	}
+}
+
+// safeReread is reread, with a panic in it answered as a recheck GitHub did not
+// answer and backed off from as one.
+//
+// A PANIC HERE IS RECOVERED HERE: singleflight raises a panic from a read with
+// waiters on a goroutine of its own, which nothing recovers, so one bad answer
+// from GitHub would end the control plane.
+func (s *Server) safeReread(ctx context.Context, row *Session, l *live, now time.Time) *refusal {
+	refused := refuseUnavailable
+	func() {
+		defer func() {
+			if p := recover(); p != nil {
+				s.opts.Log.Error("a recheck panicked", "session", row.ID, "panic", fmt.Sprint(p))
+				s.failed(l)
+			}
+		}()
+		refused = s.reread(ctx, row, l, now)
+	}()
+
+	return refused
 }
 
 // reread is one recheck's work.
@@ -412,7 +423,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 		fresh, err := gh.Refresh(ctx, token, now)
 		switch {
 		case errors.Is(err, github.ErrSignInAgain):
-			s.end(row, EndRevoked, "github: the person's token was refused")
+			s.revoke(ctx, row, "github: the person's token was refused")
 
 			return refuseSignInAgain
 		case err != nil:
@@ -434,11 +445,11 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	repos, err := gh.VisibleRepositories(ctx, token)
 	switch {
 	case errors.Is(err, github.ErrSignInAgain):
-		s.end(row, EndRevoked, "github: the person's token was refused")
+		s.revoke(ctx, row, "github: the person's token was refused")
 
 		return refuseSignInAgain
 	case errors.Is(err, github.ErrTooManyRepositories):
-		s.end(row, EndRevoked, "github: the person sees more repositories than billet reads at once")
+		s.revoke(ctx, row, "github: the person sees more repositories than billet reads at once")
 
 		return refuseTooMany
 	case err != nil:
@@ -450,7 +461,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 
 	scope := webauth.NewScope(nil, repos).Within(s.opts.Served)
 	if scope.Empty() {
-		s.end(row, EndRevoked, "github: the person sees no served repository")
+		s.revoke(ctx, row, "github: the person sees no served repository")
 
 		return refuseNoAccess
 	}
@@ -474,7 +485,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	// the session on: a request running for a repository the person can no longer
 	// see must not keep running.
 	if !l.grant.Rescope(scope) {
-		l.grant = webauth.NewGrant(s.base, principalOf(row), scope, row.ExpiresAt)
+		l.grant = webauth.NewGrant(s.base, principalOf(row), scope, row.ExpiresAt) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 	}
 
 	return nil
@@ -492,14 +503,16 @@ func (s *Server) failed(l *live) {
 	l.failedAt = s.opts.Now()
 }
 
-// end ends a session in the store and drops its grant. A store that cannot be
+// revoke ends a session in the store as revoked and drops its grant. A store that cannot be
 // written is logged: the grant is dropped regardless, so this process stops
 // honouring it, and the next request reads the row again.
-func (s *Server) end(row *Session, why, by string) {
-	ctx, cancel := context.WithTimeout(s.base, 10*time.Second)
+func (s *Server) revoke(ctx context.Context, row *Session, by string) {
+	// NOT CANCELLED WITH THE REQUEST THAT FOUND IT: an end GitHub decided is
+	// written even when the person's request has gone.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
-	if _, err := s.opts.Store.End(ctx, row.ID, why, by); err != nil {
+	if _, err := s.opts.Store.End(ctx, row.ID, EndRevoked, by); err != nil {
 		s.opts.Log.Warn("a session could not be ended in the ledger", "session", row.ID, "error", err)
 	}
 	s.drop(row.ID)

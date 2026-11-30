@@ -104,7 +104,7 @@ func TestTheJobsJSONRecordCarriesItsWholeLife(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := renderJobJSON(&out, rec, nil, nil, "", nil, jobrecord.Egress{}, jobrecord.Tests{}, nil); err != nil {
+	if err := renderJobJSON(&out, rec, nil, nil, "", jobrecord.Egress{}, nil); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	var got jobJSON

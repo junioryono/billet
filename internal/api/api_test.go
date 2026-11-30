@@ -59,13 +59,14 @@ func (f *fakeJobs) List(_ context.Context, flt alloc.JobFilter, after alloc.JobC
 	})
 
 	var out []alloc.JobSummary
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
 		switch {
 		case r.QueuedAt < stamp(flt.Since) || r.QueuedAt >= stamp(flt.Until):
 		case flt.Tier != "" && r.Tier != flt.Tier:
 		case !after.Zero() && (r.QueuedAt > after.QueuedAt || (r.QueuedAt == after.QueuedAt && r.LeaseID >= after.LeaseID)):
 		default:
-			out = append(out, r)
+			out = append(out, *r)
 		}
 		if len(out) == limit {
 			break
@@ -159,7 +160,7 @@ func newAPI(t *testing.T, jobs api.Jobs) *api.API {
 func get(t *testing.T, a *api.API, g *webauth.Grant, pattern, target string) (int, []byte) {
 	t.Helper()
 
-	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
 	if g != nil {
 		req = req.WithContext(webauth.WithGrant(req.Context(), g))
 	}
@@ -193,8 +194,8 @@ func leasesOf(t *testing.T, body []byte) ([]string, string) {
 		t.Fatalf("not a job list: %v\n%s", err, body)
 	}
 	out := make([]string, 0, len(l.Jobs))
-	for _, j := range l.Jobs {
-		out = append(out, j.Lease)
+	for i := range l.Jobs {
+		out = append(out, l.Jobs[i].Lease)
 	}
 
 	return out, l.NextCursor
@@ -208,7 +209,7 @@ func TestARequestWithNoGrantIsRefused(t *testing.T) {
 	jobs := &fakeJobs{rows: []alloc.JobSummary{row(1, "acme/api", 1)}}
 	a := newAPI(t, jobs)
 	for _, target := range []string{"/api/v1/session", "/api/v1/jobs", "/api/v1/jobs/" + lease(1)} {
-		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
 		rec := httptest.NewRecorder()
 		a.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
@@ -322,7 +323,10 @@ func TestAListPagesAndBoundsItsScan(t *testing.T) {
 		t.Fatalf("a scan through 5000 rows nobody may see answered %v, next %q; want an empty page that "+
 			"says to go on", third, next)
 	}
-	raw, _ := base64.RawURLEncoding.DecodeString(next)
+	raw, err := base64.RawURLEncoding.DecodeString(next)
+	if err != nil {
+		t.Fatalf("the cursor is not base64url: %v", err)
+	}
 	if strings.Contains(string(raw), lease(5002)) || strings.Contains(next, lease(5002)) ||
 		strings.Contains(string(raw), rows[5001].QueuedAt[:10]) {
 		t.Errorf("the cursor past rows the caller may not see shows one of them: %q", raw)

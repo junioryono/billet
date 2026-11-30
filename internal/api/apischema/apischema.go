@@ -34,7 +34,8 @@ func Generate(root string) ([]byte, error) {
 
 	routes := api.Routes()
 	out := make([]openapi.Route, 0, len(routes))
-	for _, r := range routes {
+	for i := range routes {
+		r := &routes[i]
 		params := make([]openapi.Parameter, 0, len(r.Parameters))
 		for _, p := range r.Parameters {
 			params = append(params, openapi.Parameter(p))

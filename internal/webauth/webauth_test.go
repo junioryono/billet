@@ -39,11 +39,11 @@ func TestASecretRendersAsRedactedOnEveryPath(t *testing.T) {
 	}
 
 	for name, out := range map[string]string{
-		"%v":            fmt.Sprintf("%v", s),
-		"%s":            fmt.Sprintf("%s", s),
+		"%v":            fmt.Sprintf("%v", s), //nolint:gocritic // the fmt verbs are what is under test
+		"%s":            fmt.Sprintf("%s", s), //nolint:gocritic,staticcheck // the fmt verbs are what is under test
 		"%+v":           fmt.Sprintf("%+v", s),
 		"%#v":           fmt.Sprintf("%#v", s),
-		"%v pointer":    fmt.Sprintf("%v", &s),
+		"%v pointer":    fmt.Sprintf("%v", &s), //nolint:gocritic // the fmt verbs are what is under test
 		"in a struct":   fmt.Sprintf("%+v", struct{ S Secret }{s}),
 		"slog json":     logged.String(),
 		"slog text":     textLogged.String(),
@@ -59,8 +59,8 @@ func TestASecretRendersAsRedactedOnEveryPath(t *testing.T) {
 func TestSecretsAreFreshAndHashedWhole(t *testing.T) {
 	t.Parallel()
 
-	a, _ := NewSecret()
-	b, _ := NewSecret()
+	a := secretFor(t)
+	b := secretFor(t)
 	if a == b {
 		t.Fatal("two secrets drawn are equal")
 	}
@@ -191,7 +191,7 @@ func TestARequestCarriesItsGrant(t *testing.T) {
 func TestTheSessionCookieIsWhatABrowserCannotLeak(t *testing.T) {
 	t.Parallel()
 
-	token, _ := NewSecret()
+	token := secretFor(t)
 	now := time.Now()
 	c := Cookies{Secure: true}.Session(token, now, now.Add(time.Hour))
 	if c.Name != "__Host-billet-session" || !c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode ||
@@ -203,7 +203,7 @@ func TestTheSessionCookieIsWhatABrowserCannotLeak(t *testing.T) {
 	}
 
 	read := func(cookies ...*http.Cookie) (Secret, bool) {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
 		for _, k := range cookies {
 			r.AddCookie(k)
 		}
@@ -227,8 +227,8 @@ func TestAMutationNeedsTheOriginAndTheSessionsCSRF(t *testing.T) {
 	t.Parallel()
 
 	const origin = "https://billet.example.com"
-	csrf, _ := NewSecret()
-	other, _ := NewSecret()
+	csrf := secretFor(t)
+	other := secretFor(t)
 
 	for name, tc := range map[string]struct {
 		origins, tokens []string
@@ -246,12 +246,12 @@ func TestAMutationNeedsTheOriginAndTheSessionsCSRF(t *testing.T) {
 		"the hash itself":      {[]string{origin}, []string{csrf.Hash()}, ErrWrongCSRF},
 		"two tokens":           {[]string{origin}, []string{csrf.Reveal(), csrf.Reveal()}, ErrWrongCSRF},
 	} {
-		r := httptest.NewRequest(http.MethodPost, "/auth/sign-out", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/auth/sign-out", http.NoBody)
 		for _, o := range tc.origins {
 			r.Header.Add("Origin", o)
 		}
 		for _, v := range tc.tokens {
-			r.Header.Add(CSRFHeader, v)
+			r.Header.Add(CSRFHeader, v) //nolint:canonicalheader // Add canonicalises the name, as a browser's request would arrive
 		}
 		if err := CheckMutation(r, origin, csrf.Hash()); !errors.Is(err, tc.want) {
 			t.Errorf("%s: %v; want %v", name, err, tc.want)
@@ -297,7 +297,7 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 		"two":   {[]string{"t", "u"}, true, false},
 		"empty": {[]string{""}, true, false},
 	} {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
 		for _, v := range tc.values {
 			r.AddCookie(&http.Cookie{Name: "__Host-billet-session", Value: v})
 		}
@@ -315,7 +315,7 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 		"beside a malformed pair": "__Host-billet-session=t; __Host-billet-session=u\x7f",
 		"alone and malformed":     `__Host-billet-session="unterminated`,
 	} {
-		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
 		r.Header.Set("Cookie", header)
 		if _, token := c.SessionToken(r); !c.SessionPresented(r) || token {
 			t.Errorf("%s: presented %v, token %v; want it presented and not taken", name,
@@ -325,7 +325,7 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 
 	// A NAME WITH A NO-BREAK SPACE BEFORE IT IS ANOTHER COOKIE, whatever a host
 	// that set it meant by it.
-	spoof := httptest.NewRequest(http.MethodGet, "/", nil)
+	spoof := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
 	spoof.Header.Set("Cookie", " __Host-billet-session=attacker")
 	if _, token := c.SessionToken(spoof); token || c.SessionPresented(spoof) {
 		t.Errorf("a name behind a no-break space was read as the session cookie")
@@ -333,7 +333,7 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 
 	for origins, want := range map[string]bool{"https://b.example": true, "https://B.example": true,
 		"https://evil.example": false, "null": false, "": false} {
-		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", http.NoBody)
 		if origins != "" {
 			r.Header.Set("Origin", origins)
 		}
@@ -341,6 +341,18 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 			t.Errorf("OriginIs(%q) = %v", origins, !want)
 		}
 	}
+}
+
+// secretFor is a new secret, the test failing if one cannot be drawn.
+func secretFor(t *testing.T) Secret {
+	t.Helper()
+
+	s, err := NewSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return s
 }
 
 // contextWithCancel is a context of the test's own that the test ends early.

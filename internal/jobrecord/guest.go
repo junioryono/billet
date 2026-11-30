@@ -71,7 +71,7 @@ func readGuest(ctx context.Context, a *alloc.Allocator, leaseID string) (*Guest,
 	row, err := a.LeaseGuestReport(ctx, leaseID)
 	switch {
 	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return nil, nil
+		return nil, nil //nolint:nilnil // no report recorded is a state, not an error
 	case err != nil:
 		return nil, err
 	}

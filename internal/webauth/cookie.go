@@ -43,14 +43,14 @@ func (c Cookies) name(base string) string {
 // is still not sent on another site's POST. What stops a forged mutation is the
 // Origin check and the CSRF token, which every mutation needs (ADR-017).
 func (c Cookies) Session(token Secret, now, expires time.Time) *http.Cookie {
-	return &http.Cookie{Name: c.name(sessionCookie), Value: token.Reveal(), Path: "/", Expires: expires,
+	return &http.Cookie{Name: c.name(sessionCookie), Value: token.Reveal(), Path: "/", Expires: expires, //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
 		MaxAge: max(int(expires.Sub(now).Seconds()), 1), Secure: c.Secure, HttpOnly: true,
 		SameSite: http.SameSiteLaxMode}
 }
 
 // ClearSession is the cookie that removes the session cookie.
 func (c Cookies) ClearSession() *http.Cookie {
-	return &http.Cookie{Name: c.name(sessionCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure,
+	return &http.Cookie{Name: c.name(sessionCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure, //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
 		HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
@@ -80,27 +80,27 @@ func OriginIs(r *http.Request, origin string) bool {
 // CSRFHeader; another site can neither read it nor set the header, and the
 // ledger keeps only its hash, bound to the session it was issued with.
 func (c Cookies) CSRF(token Secret, now, expires time.Time) *http.Cookie {
-	return &http.Cookie{Name: c.name(csrfCookie), Value: token.Reveal(), Path: "/", Expires: expires,
+	return &http.Cookie{Name: c.name(csrfCookie), Value: token.Reveal(), Path: "/", Expires: expires, //nolint:gosec // G124: not HttpOnly on purpose, the app reads it to send X-Billet-CSRF; Secure follows the origin
 		MaxAge: max(int(expires.Sub(now).Seconds()), 1), Secure: c.Secure, HttpOnly: false,
 		SameSite: http.SameSiteLaxMode}
 }
 
 // ClearCSRF removes the CSRF cookie.
 func (c Cookies) ClearCSRF() *http.Cookie {
-	return &http.Cookie{Name: c.name(csrfCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure,
+	return &http.Cookie{Name: c.name(csrfCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure, //nolint:gosec // G124: not HttpOnly on purpose, the app reads it to send X-Billet-CSRF; Secure follows the origin
 		SameSite: http.SameSiteLaxMode}
 }
 
 // SignIn is the short-lived cookie holding a sign-in's state, Lax so the
 // redirect back from GitHub or the issuer carries it.
 func (c Cookies) SignIn(value string, lifetime time.Duration) *http.Cookie {
-	return &http.Cookie{Name: c.name(signInCookie), Value: value, Path: "/", MaxAge: int(lifetime.Seconds()),
+	return &http.Cookie{Name: c.name(signInCookie), Value: value, Path: "/", MaxAge: int(lifetime.Seconds()), //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
 		Secure: c.Secure, HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
 // ClearSignIn removes the sign-in cookie.
 func (c Cookies) ClearSignIn() *http.Cookie {
-	return &http.Cookie{Name: c.name(signInCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure,
+	return &http.Cookie{Name: c.name(signInCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure, //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
 		HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
@@ -187,7 +187,7 @@ func CheckMutation(r *http.Request, origin, csrfHash string) error {
 		return ErrWrongOrigin
 	}
 
-	token := r.Header.Values(CSRFHeader)
+	token := r.Header.Values(http.CanonicalHeaderKey(CSRFHeader))
 	switch {
 	case len(token) == 0 || token[0] == "":
 		return ErrNoCSRF

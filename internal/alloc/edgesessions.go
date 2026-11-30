@@ -238,7 +238,8 @@ func (a *Allocator) EdgeSessions(ctx context.Context, now time.Time, limit int) 
 		}
 
 		out = make([]EdgeSession, 0, len(rows))
-		for _, r := range rows {
+		for i := range rows {
+			r := &rows[i]
 			out = append(out, EdgeSession{ID: r.SessionID, Kind: EdgeSessionKind(r.Kind), Issuer: r.Issuer,
 				Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName,
 				CreatedAt: parseStamp(r.CreatedAt), ExpiresAt: parseStamp(r.ExpiresAt)})

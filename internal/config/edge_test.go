@@ -39,6 +39,17 @@ oidc:
       repositories: [acme/infra]
 `
 
+// fromMarker is s from the first marker on, the marker included; a marker s does
+// not hold is a test written wrong.
+func fromMarker(s, marker string) string {
+	_, after, ok := strings.Cut(s, marker)
+	if !ok {
+		panic("edge_test: " + marker + " is not in the config")
+	}
+
+	return marker + after
+}
+
 func TestAGoodEdgeLoads(t *testing.T) {
 	t.Parallel()
 
@@ -147,7 +158,7 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 		{"a recheck too short", "authorization_recheck: 2m", "authorization_recheck: 5s", "must be at least"},
 		{"a recheck past the lifetime", "authorization_recheck: 2m", "authorization_recheck: 9h",
 			"longer than the session's lifetime"},
-		{"nobody to sign in", goodEdge[strings.Index(goodEdge, "github:"):], "", "names neither github nor"},
+		{"nobody to sign in", fromMarker(goodEdge, "github:"), "", "names neither github nor"},
 		{"a client id with a slash", "client_id: Iv23liExample", "client_id: Iv23/liExample",
 			"must be the sign-in App's client id"},
 		{"no secret", "  client_secret_file: /etc/billet/signin-client-secret\n", "",

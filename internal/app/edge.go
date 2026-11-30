@@ -108,7 +108,8 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, gith
 
 	ln := bound
 	if ln == nil {
-		if ln, err = net.Listen("tcp", e.Listen); err != nil {
+		var lc net.ListenConfig
+		if ln, err = lc.Listen(ctx, "tcp", e.Listen); err != nil {
 			return nil, fmt.Errorf("server.edge.listen %s: %w", e.Listen, err)
 		}
 	}
@@ -132,7 +133,9 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, gith
 			shut, cancel := context.WithTimeout(context.WithoutCancel(loop), edgeShutdown)
 			defer cancel()
 
-			_ = httpServer.Shutdown(shut)
+			if err := httpServer.Shutdown(shut); err != nil {
+				log.Warn("the edge did not drain in time; closing what it still serves", "error", err)
+			}
 		}()
 
 		if err := httpServer.Serve(limited); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -361,28 +364,8 @@ func (p *priorsCache) at(ctx context.Context) jobrecord.Priors {
 		// NOT THE FIRST CALLER'S CONTEXT ALONE: the learn is shared, and that caller
 		// going away must not fail every other waiting on it. Each caller still
 		// waits only as long as its own context lets it.
-		shared := p.group.DoChan(asOf.UTC().Format(time.RFC3339), func() (result any, err error) {
-			// A PANIC HERE IS RECOVERED HERE: singleflight raises a panic from a read
-			// with waiters on a goroutine of its own, which nothing recovers.
-			defer func() {
-				if r := recover(); r != nil {
-					result, err = nil, fmt.Errorf("app: learning the runtime priors panicked: %v", r)
-				}
-			}()
-
-			learn, cancel := context.WithTimeout(context.WithoutCancel(ctx), priorsBudget)
-			defer cancel()
-
-			learned, err := p.a.RuntimePriorsAsOf(learn, asOf)
-			if err != nil {
-				return nil, err
-			}
-
-			// KEPT BY THE LEARN ITSELF, not by a caller that waited for it: when every
-			// caller has gone, the learn is still what the next one wants.
-			p.keep(asOf, learned)
-
-			return learned, nil
+		shared := p.group.DoChan(asOf.UTC().Format(time.RFC3339), func() (any, error) {
+			return p.learn(ctx, asOf)
 		})
 
 		var got singleflight.Result
@@ -395,10 +378,43 @@ func (p *priorsCache) at(ctx context.Context) jobrecord.Priors {
 			return nil, got.Err
 		}
 
-		learned, _ := got.Val.(*alloc.RuntimePriors)
+		learned, ok := got.Val.(*alloc.RuntimePriors)
+		if !ok {
+			return nil, errors.New("app: the runtime priors could not be learned")
+		}
 
 		return learned, nil
 	}
+}
+
+// learn reads the runtime priors as of asOf, bounded on its own, and keeps them.
+//
+// A PANIC HERE IS RECOVERED HERE: singleflight raises a panic from a read with
+// waiters on a goroutine of its own, which nothing recovers.
+func (p *priorsCache) learn(ctx context.Context, asOf time.Time) (*alloc.RuntimePriors, error) {
+	var learned *alloc.RuntimePriors
+	err := errors.New("app: learning the runtime priors panicked")
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("app: learning the runtime priors panicked: %v", r)
+			}
+		}()
+
+		read, cancel := context.WithTimeout(context.WithoutCancel(ctx), priorsBudget)
+		defer cancel()
+
+		learned, err = p.a.RuntimePriorsAsOf(read, asOf)
+	}()
+	if err != nil {
+		return nil, err
+	}
+
+	// KEPT BY THE LEARN ITSELF, not by a caller that waited for it: when every
+	// caller has gone, the learn is still what the next one wants.
+	p.keep(asOf, learned)
+
+	return learned, nil
 }
 
 // keep holds what was learned as of asOf, dropping the oldest past priorsKept.
