@@ -240,7 +240,15 @@ func (r *Registry) MarkLostWrites() (int, error) {
 		}
 	}
 
+	// MARKS ALREADY READ ARE FLUSHED AGAIN: a process that died between the
+	// registry's rename and its directory's flush left marks a power loss could take.
 	if marked == 0 {
+		if len(next.Volumes) > 0 {
+			if err := (durablefile.Installer{}).SyncDirectory(r.dir); err != nil {
+				return 0, fmt.Errorf("thinpool: flush the volume registry's directory: %w", err)
+			}
+		}
+
 		return 0, nil
 	}
 

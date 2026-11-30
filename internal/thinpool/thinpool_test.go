@@ -665,6 +665,17 @@ func TestTheRegistryMarksLostWritesDurably(t *testing.T) {
 		t.Fatalf("MarkLostWrites marked %d, %v", n, err)
 	}
 
+	// READ BACK BEFORE ANY OTHER WRITE, so the marks are the mark's own write.
+	if marked, err := OpenRegistry(dir); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, v := range marked.Volumes() {
+			if !v.LostWrites {
+				t.Errorf("%s is not marked on disk", v.Name)
+			}
+		}
+	}
+
 	if n, err := r.MarkLostWrites(); err != nil || n != 0 {
 		t.Errorf("a second mark marked %d, %v", n, err)
 	}

@@ -896,3 +896,25 @@ func TestARootDiskThatCouldFillThePoolAloneIsRefused(t *testing.T) {
 		t.Errorf("the refused root disk left ids %v", h.host.ids)
 	}
 }
+
+// A STATUS THAT CANNOT BE READ HIDES NO MARK: the guests already marked are still
+// answered, since a mark is an obligation whatever the pool says now.
+func TestAnUnreadableStatusHidesNoMark(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.host.status = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	h.host.status = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 {
+		t.Fatalf("a full pool marked %v, %v", lost, err)
+	}
+
+	h.host.status = "not a status"
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 || lost[0] != nameA {
+		t.Errorf("with the status unreadable the marks answered %v, %v; want %s", lost, err, nameA)
+	}
+}

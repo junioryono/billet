@@ -125,9 +125,18 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 
+	// A STATUS THAT CANNOT BE READ MARKS NOTHING NEW, and hides nothing already
+	// marked: a mark is an obligation whatever the pool says now.
 	status, err := d.pool.Observe(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("thinroot: whether the root pool ran out of space cannot be told: %w", err)
+		lost := markedVolumes(reg)
+		if len(lost) == 0 {
+			return nil, fmt.Errorf("thinroot: whether the root pool ran out of space cannot be told: %w", err)
+		}
+
+		d.log.Warn("the root pool's status cannot be read; stopping the guests it already marked", "error", err)
+
+		return lost, nil
 	}
 
 	if status.OutOfSpace || status.ReadOnly || status.Failed {
@@ -143,6 +152,11 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 		}
 	}
 
+	return markedVolumes(reg), nil
+}
+
+// markedVolumes is the volumes the registry marks as having lost writes, by name.
+func markedVolumes(reg *thinpool.Registry) []string {
 	var lost []string
 
 	for _, v := range reg.Volumes() {
@@ -151,7 +165,7 @@ func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
 		}
 	}
 
-	return lost, nil
+	return lost
 }
 
 // roomFor refuses a volume of sectors larger than the pool's free data: written in
