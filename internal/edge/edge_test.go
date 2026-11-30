@@ -161,7 +161,10 @@ type fakeGitHub struct {
 	expiresIn                time.Duration
 	calls                    int
 	refreshed, visibleCalled int
-	lastChallenge            string
+	// panics makes VisibleRepositories panic, as a client parsing an answer it did
+	// not expect could.
+	panics        bool
+	lastChallenge string
 	// rotation counts the refreshes that rotated the tokens; gate, when set,
 	// holds every listing until it is closed.
 	rotation int
@@ -250,6 +253,9 @@ func (f *fakeGitHub) VisibleRepositories(_ context.Context, t github.UserToken) 
 	defer f.mu.Unlock()
 	f.calls++
 	f.visibleCalled++
+	if f.panics {
+		panic("a malformed answer")
+	}
 	switch {
 	case f.visibleErr != nil:
 		return nil, f.visibleErr
@@ -792,9 +798,10 @@ func TestAnEndStampedBehindTheOverlapIsStillReconciled(t *testing.T) {
 	})
 }
 
-// A RECONCILIATION LONGER THAN ONE LOOK READS GOES ON AT THE NEXT, and still
-// ends what a session ended behind the overlap authorised: more sessions stand
-// before it, in id order, than one look reads.
+// A RECONCILIATION LONGER THAN ONE LOOK READS GOES ON AT THE NEXT: more sessions
+// stand between the two held, in id order, than one look reads, and the pass
+// still reaches the higher, which ended behind the overlap, and ends its grant,
+// while the lower, which stands, keeps its own.
 func TestAReconciliationLongerThanALookGoesOn(t *testing.T) {
 	t.Parallel()
 
@@ -807,49 +814,48 @@ func TestAReconciliationLongerThanALookGoesOn(t *testing.T) {
 		r.srv.opts.Store = reads
 		go r.srv.Watch(ctx)
 
-		b := r.signIn()
-		done := make(chan int, 1)
-		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", b.send).Code }()
-		<-r.api.entered
+		r.signIn()
+		r.signIn()
+		var ids []string
+		r.store.mu.Lock()
+		for id := range r.store.byID {
+			ids = append(ids, id)
+		}
+		r.store.mu.Unlock()
+		if len(ids) != 2 {
+			t.Fatalf("signed in %d sessions; want 2", len(ids))
+		}
+		slices.Sort(ids)
+		low, high := ids[0], ids[1]
 
-		// '!' SORTS BELOW EVERY HEX DIGIT, so each of these stands before the
-		// signed-in session and the pass reads them all before it reaches it.
+		// EVERY ONE OF THESE SORTS AFTER THE LOWER SESSION, of which it is a longer
+		// spelling, and before the higher, so the pass reads them all first.
 		far := time.Now().Add(time.Hour)
 		r.store.mu.Lock()
 		for i := range reconcilePages*watchBatch + watchBatch {
-			id := fmt.Sprintf("!%06d", i)
+			id := fmt.Sprintf("%s!%06d", low, i)
 			r.store.byID[id] = &Session{ID: id, ExpiresAt: far}
 		}
-		r.store.mu.Unlock()
-
-		// THE SIGNED-IN SESSION ENDS BEHIND THE OVERLAP, so only the pass can see it.
-		r.store.mu.Lock()
-		for _, s := range r.store.byID {
-			if !strings.HasPrefix(s.ID, "!") {
-				s.EndedAt = time.Now().Add(-time.Minute)
-			}
-		}
+		r.store.byID[high].EndedAt = time.Now().Add(-time.Minute)
 		r.store.mu.Unlock()
 
 		time.Sleep(reconcileEvery)
 		synctest.Wait()
-		select {
-		case <-r.api.ended:
-			t.Fatal("the session's request ended within one look; this test proves nothing about a pass going on")
-		default:
+		if !r.srv.holds(high) {
+			t.Fatal("the higher session's grant ended within one look; this test proves nothing about a pass going on")
 		}
-		if reads.standing() != reconcilePages {
-			t.Fatalf("the first look read %d pages of what stands; want %d", reads.standing(), reconcilePages)
+		if n := reads.standing(); n != reconcilePages {
+			t.Fatalf("the first look read %d pages of what stands; want %d", n, reconcilePages)
 		}
 
 		time.Sleep(watchEvery)
 		synctest.Wait()
-		select {
-		case <-r.api.ended:
-		default:
-			t.Fatal("the pass did not go on to the session ended behind the overlap")
+		if r.srv.holds(high) {
+			t.Error("the pass did not go on to the session ended behind the overlap")
 		}
-		<-done
+		if !r.srv.holds(low) {
+			t.Error("the pass ended the grant of a session that stands")
+		}
 		stop()
 	})
 }
@@ -1025,6 +1031,78 @@ func TestAFailedRecheckBacksOff(t *testing.T) {
 	r.gh.set(func(f *fakeGitHub) { f.visibleErr = nil })
 	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusOK {
 		t.Errorf("after the backoff: %d", rec.Code)
+	}
+}
+
+// A SESSION'S GRANT THAT ENDS WHILE A REQUEST IS AUTHENTICATED, as a recheck
+// narrowing the scope ends it and installs another, is asked about once more and
+// served under the new one; one that ends again is a retryable 503 that leaves
+// the browser's cookies alone, since the session itself may well stand.
+func TestAGrantEndedWhileARequestIsAuthenticatedIsAskedAboutAgain(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	id := r.store.only().ID
+
+	// replace does what a recheck that narrows does: ends the grant held and
+	// installs another for the same session.
+	replace := func() {
+		r.srv.mu.Lock()
+		l := r.srv.live[id]
+		r.srv.mu.Unlock()
+		l.mu.Lock()
+		old := l.grant
+		l.grant = webauth.NewGrant(r.srv.base, old.Principal, old.Scope(), old.ExpiresAt)
+		l.mu.Unlock()
+		old.End()
+	}
+
+	var times int
+	r.srv.authenticatedHook = func() {
+		if times == 0 {
+			replace()
+		}
+		times++
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusOK || times != 2 {
+		t.Errorf("a grant replaced once while authenticated: %d after %d authentications; want 200 after 2",
+			rec.Code, times)
+	}
+
+	r.srv.authenticatedHook = replace
+	rec := r.do(http.MethodGet, "/api/v1/x", b.send)
+	if rec.Code != http.StatusServiceUnavailable || len(rec.Result().Cookies()) != 0 {
+		t.Errorf("a grant replaced at each authentication: %d, cookies %v; want 503 and none set",
+			rec.Code, rec.Result().Cookies())
+	}
+	r.srv.authenticatedHook = nil
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusOK {
+		t.Errorf("the session afterwards: %d", rec.Code)
+	}
+}
+
+// A RECHECK THAT PANICS IS COULD-NOT-TELL, NEVER THE END OF THE PROCESS, and is
+// backed off from as one GitHub did not answer: the panic is raised inside a read
+// other requests may share, where nothing but the read's own recover catches it.
+func TestARecheckThatPanicsIsCouldNotTellAndBacksOff(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	r.clock.advance(6 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.panics = true })
+
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a recheck that panicked: %d", rec.Code)
+	}
+	asked := r.gh.visibleCalled
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusServiceUnavailable ||
+		r.gh.visibleCalled != asked {
+		t.Errorf("the next request: %d, after asking GitHub %d more times", rec.Code, r.gh.visibleCalled-asked)
+	}
+	if !r.store.only().EndedAt.IsZero() {
+		t.Error("a recheck that panicked ended the session")
 	}
 }
 

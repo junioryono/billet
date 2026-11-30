@@ -64,6 +64,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **What a repository reader is not shown is one list.**
 - **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
 - **Every credential renders `[redacted]`.**
+- **A shared read recovers its own panic, and backs off from it.**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 

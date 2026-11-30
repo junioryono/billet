@@ -334,8 +334,10 @@ func keyFits(alg string, key crypto.PublicKey) bool {
 // key is the issuer's key named kid. The keys are read again once older than
 // keysLife, so a key the issuer removed stops being trusted, and when a token
 // names one they do not hold, at most once a minute, since the issuer may have
-// rotated; a token naming no kid is accepted only from an issuer with one key. A
-// read that fails is not tried again within failureBackoff, and keys past their
+// rotated; a token naming no kid is accepted only from an issuer with one usable
+// key and none that failed to parse, which it could mean. A key that failed to
+// parse is could-not-tell, and is read again on the same schedule. A read that
+// fails is not tried again within failureBackoff, and keys past their
 // life that cannot be read again are not trusted: ErrUnavailable.
 func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.PublicKey, error) {
 	i.mu.Lock()
@@ -385,6 +387,19 @@ func usable(k crypto.PublicKey) (crypto.PublicKey, error) {
 	}
 
 	return k, nil
+}
+
+// safely is f's answer, with a panic in it answered as could-not-tell, so the
+// read's own failure path, which stamps the backoff, runs for a panic too.
+func safely[T any](f func() (T, error)) (out T, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			var zero T
+			out, err = zero, fmt.Errorf("%w: reading the issuer failed: %v", ErrUnavailable, p)
+		}
+	}()
+
+	return f()
 }
 
 // recovered is f with a panic in it answered as could-not-tell. singleflight
@@ -469,7 +484,7 @@ func (i *Issuer) readKeys(ctx context.Context, now time.Time) error {
 	defer cancel()
 
 	started := time.Now()
-	keys, err := i.fetchKeys(ctx, now)
+	keys, err := safely(func() (map[string]crypto.PublicKey, error) { return i.fetchKeys(ctx, now) })
 
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -556,7 +571,7 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 		defer cancel()
 
 		started := time.Now()
-		read, err := i.readDiscovery(ctx)
+		read, err := safely(func() (*discovery, error) { return i.readDiscovery(ctx) })
 
 		i.mu.Lock()
 		defer i.mu.Unlock()
@@ -659,45 +674,55 @@ const (
 )
 
 // parseJWK is one key of a set and what was made of it.
+//
+// EVERY MEMBER IS READ ONCE, FROM ONE DECODE, BY ITS EXACT NAME: a key whose
+// members are read two ways (a map and a struct, which matches names without
+// case and keeps a value a later null does not overwrite) can be an encryption
+// key to one reading and a signing key to the other. A member named twice, in
+// any case, or a string member that is not a string, is malformed.
 func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
-	var k struct {
-		Kty string `json:"kty"`
-		Kid string `json:"kid"`
-		Use string `json:"use"`
-		Crv string `json:"crv"`
-		N   string `json:"n"`
-		E   string `json:"e"`
-		X   string `json:"x"`
-		Y   string `json:"y"`
-	}
-	// NOT AN OBJECT, OR ONE WITHOUT WHAT SAYS WHICH KIND IT IS, is malformed, never
-	// a kind this package does not use: JSON's null decodes into the zero struct,
-	// and a key with no kty, or an EC or OKP key with no curve, says nothing of
-	// whether it is one this package verifies with.
-	var head map[string]json.RawMessage
-	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(raw, &head) != nil {
+	head, ok := jwkMembers(raw)
+	if !ok {
 		return "", nil, jwkMalformed
 	}
 
-	// ITS NAME AND USE FIRST, each on its own: a key not for signing is ignored
-	// whatever else it holds, and a key whose other members do not parse is one
-	// named key that cannot be read rather than a set that cannot be.
-	var kid, use string
-	if v, ok := head["kid"]; ok && json.Unmarshal(v, &kid) != nil {
-		return "", nil, jwkMalformed
+	str := func(name string) (string, bool) {
+		v, present := head[name]
+		if !present {
+			return "", true
+		}
+		var out string
+		if bytes.Equal(bytes.TrimSpace(v), []byte("null")) || json.Unmarshal(v, &out) != nil {
+			return "", false
+		}
+
+		return out, true
 	}
-	if v, ok := head["use"]; ok && json.Unmarshal(v, &use) != nil {
-		return kid, nil, jwkMalformed
-	}
-	if use != "" && use != "sig" {
+
+	// ITS USE FIRST: a key not for signing is ignored whatever else it holds.
+	use, useOK := str("use")
+	if useOK && use != "" && use != "sig" {
 		return "", nil, jwkIgnored
 	}
+	kid, kidOK := str("kid")
+	if !kidOK {
+		return "", nil, jwkMalformed
+	}
 
-	if json.Unmarshal(raw, &k) != nil {
+	kty, ktyOK := str("kty")
+	crv, crvOK := str("crv")
+	n, nOK := str("n")
+	e, eOK := str("e")
+	x, xOK := str("x")
+	y, yOK := str("y")
+	if !useOK || !ktyOK || !crvOK || !nOK || !eOK || !xOK || !yOK {
 		return kid, nil, jwkMalformed
 	}
-	if k.Kty == "" || ((k.Kty == "EC" || k.Kty == "OKP") && k.Crv == "") {
-		return k.Kid, nil, jwkMalformed
+
+	// ONE WITHOUT WHAT SAYS WHICH KIND IT IS says nothing of whether it is one this
+	// package verifies with: no kty, or an EC or OKP key with no curve.
+	if kty == "" || ((kty == "EC" || kty == "OKP") && crv == "") {
+		return kid, nil, jwkMalformed
 	}
 
 	b := func(s string) []byte {
@@ -710,38 +735,72 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 	}
 
 	switch {
-	case k.Kty == "RSA":
-		n, e := b(k.N), b(k.E)
-		if len(n) == 0 || len(e) == 0 || len(e) > 4 {
-			return k.Kid, nil, jwkMalformed
+	case kty == "RSA":
+		nb, eb := b(n), b(e)
+		if len(nb) == 0 || len(eb) == 0 || len(eb) > 4 {
+			return kid, nil, jwkMalformed
 		}
-		exp := int(new(big.Int).SetBytes(e).Int64())
+		exp := int(new(big.Int).SetBytes(eb).Int64())
 		if exp < 3 {
-			return k.Kid, nil, jwkMalformed
+			return kid, nil, jwkMalformed
 		}
 
-		return k.Kid, &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exp}, jwkUsable
-	case k.Kty == "EC" && k.Crv == "P-256":
-		x, y := b(k.X), b(k.Y)
-		if len(x) != 32 || len(y) != 32 {
-			return k.Kid, nil, jwkMalformed
+		return kid, &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: exp}, jwkUsable
+	case kty == "EC" && crv == "P-256":
+		xb, yb := b(x), b(y)
+		if len(xb) != 32 || len(yb) != 32 {
+			return kid, nil, jwkMalformed
 		}
-		key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, x...), y...))
+		key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, xb...), yb...))
 		if err != nil {
-			return k.Kid, nil, jwkMalformed
+			return kid, nil, jwkMalformed
 		}
 
-		return k.Kid, key, jwkUsable
-	case k.Kty == "OKP" && k.Crv == "Ed25519":
-		x := b(k.X)
-		if len(x) != ed25519.PublicKeySize {
-			return k.Kid, nil, jwkMalformed
+		return kid, key, jwkUsable
+	case kty == "OKP" && crv == "Ed25519":
+		xb := b(x)
+		if len(xb) != ed25519.PublicKeySize {
+			return kid, nil, jwkMalformed
 		}
 
-		return k.Kid, ed25519.PublicKey(x), jwkUsable
+		return kid, ed25519.PublicKey(xb), jwkUsable
 	}
 
 	return "", nil, jwkIgnored
+}
+
+// jwkMembers is a key's members by their exact names, false for anything but
+// one JSON object whose names are each written once, in any case.
+func jwkMembers(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, false
+	}
+
+	out := map[string]json.RawMessage{}
+	folded := map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		name, isName := t.(string)
+		if err != nil || !isName || folded[strings.ToLower(name)] {
+			return nil, false
+		}
+		folded[strings.ToLower(name)] = true
+
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			return nil, false
+		}
+		out[name] = v
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+
+	return out, true
 }
 
 // AuthorizeURL is where a browser is sent to sign in through the issuer, with a

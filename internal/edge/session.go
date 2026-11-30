@@ -71,12 +71,14 @@ var (
 func (s *Server) authenticated(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a := s.authenticate(r)
+		s.afterAuthenticating()
 		// A SESSION'S GRANT ENDED WHILE IT WAS AUTHENTICATED is asked about once more:
 		// a recheck that narrowed the session's scope ends the grant this request
 		// held and installs another, and the session itself still stands. What the
 		// second asking finds decides, an ended session's refusal included.
 		if a.refused == nil && !a.perRequest && !a.grant.Holds() {
 			a = s.authenticate(r)
+			s.afterAuthenticating()
 		}
 		if a.refused != nil {
 			a.refused.write(w, s.cookies)
@@ -118,6 +120,13 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 
 		next.ServeHTTP(w, r.WithContext(webauth.WithGrant(ctx, a.grant)))
 	})
+}
+
+// afterAuthenticating runs the test's hook, if one is set.
+func (s *Server) afterAuthenticating() {
+	if s.authenticatedHook != nil {
+		s.authenticatedHook()
+	}
 }
 
 // safeMethod says a method only reads.
@@ -354,7 +363,10 @@ func (s *Server) recheck(ctx context.Context, row *Session, l *live, now time.Ti
 		// bad answer from GitHub would end the control plane.
 		defer func() {
 			if p := recover(); p != nil {
+				// BACKED OFF AS ANY RECHECK GITHUB DID NOT ANSWER: the next requests
+				// are refused for a while rather than asking it again at once.
 				s.opts.Log.Error("a recheck panicked", "session", row.ID, "panic", fmt.Sprint(p))
+				s.failed(l)
 				result, err = refuseUnavailable, nil
 			}
 		}()
@@ -559,7 +571,9 @@ func (s *Server) Watch(ctx context.Context) {
 		now := s.opts.Now()
 
 		if !s.prune() {
-			since, after = now.Add(-watchOverlap), ""
+			// NOTHING HELD, NOTHING TO RECONCILE: a pass begun over grants that have
+			// all gone is dropped, and the next begins over what is held then.
+			since, after, pass = now.Add(-watchOverlap), "", nil
 
 			continue
 		}
@@ -567,27 +581,71 @@ func (s *Server) Watch(ctx context.Context) {
 		since, after = s.look(ctx, since, after, now)
 
 		if pass == nil && now.Sub(reconciled) >= reconcileEvery {
-			pass = &reconciliation{}
+			pass = s.newReconciliation()
 		}
-		if pass != nil && s.reconcile(ctx, now, pass) {
-			pass, reconciled = nil, now
+		if pass != nil {
+			switch s.reconcile(ctx, now, pass) {
+			case reconcileDone, reconcileFailed:
+				pass, reconciled = nil, now
+			case reconcileGoesOn:
+			}
 		}
 	}
 }
 
 // reconciliation is one pass of reconcile: how far through the standing
-// sessions, in id order, it has read.
+// sessions, in id order, it has read, and the highest id held when it began,
+// past which it reads nothing.
 type reconciliation struct {
-	after string
+	after, last string
 }
+
+// newReconciliation is a pass over the range of ids this process holds grants
+// for: from just below the lowest, since a prefix of an id sorts before it, to
+// the highest. Nil when it holds none.
+func (s *Server) newReconciliation() *reconciliation {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var low, high string
+	for id := range s.live {
+		if low == "" || id < low {
+			low = id
+		}
+		if id > high {
+			high = id
+		}
+	}
+	if high == "" {
+		return nil
+	}
+	after := ""
+	if low != "" {
+		after = low[:len(low)-1]
+	}
+
+	return &reconciliation{after: after, last: high}
+}
+
+// The ways a look at a reconciliation ends.
+type reconcileStep int
+
+const (
+	// reconcileDone is a pass that read through its range.
+	reconcileDone reconcileStep = iota
+	// reconcileGoesOn is a pass that read all a look may and goes on at the next.
+	reconcileGoesOn
+	// reconcileFailed is a pass a read failed in: it is dropped, and a new one
+	// begins after reconcileEvery, from the start of its range, so a page that
+	// keeps failing never keeps the ranges before it from being read again.
+	reconcileFailed
+)
 
 // reconcile reads on through the sessions standing at now, in id order, a page
 // at a time, and ends every grant this process holds whose session falls in an
-// id range a page read in full and is not in it. It answers whether the pass is
-// done; one that is not goes on from where it stopped at the next look, so no
-// number of standing sessions keeps it from finishing. A read that fails ends
-// nothing more: a session in a range it did not read is not one it saw ended.
-func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliation) bool {
+// id range a page read in full and is not in it. A read that fails ends nothing
+// more: a session in a range it did not read is not one it saw ended.
+func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliation) reconcileStep {
 	for range reconcilePages {
 		// ONLY GRANTS HELD BEFORE THE READ ARE JUDGED BY IT: a session signed in
 		// after the page was read is not on it, and is not one that ended.
@@ -602,7 +660,7 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 		if err != nil {
 			s.opts.Log.Warn("which sessions stand could not be read", "error", err)
 
-			return false
+			return reconcileFailed
 		}
 
 		// WHAT THIS PAGE COVERS: every id after the last page's, up to its own last
@@ -624,13 +682,13 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 			}
 		}
 
-		if !full {
-			return true
+		if !full || upTo >= pass.last {
+			return reconcileDone
 		}
 		pass.after = upTo
 	}
 
-	return false
+	return reconcileGoesOn
 }
 
 // look reads the sessions ended after the cursor (since, after), a page at a

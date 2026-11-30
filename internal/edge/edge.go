@@ -167,6 +167,10 @@ type Server struct {
 	mu   sync.Mutex
 	live map[string]*live
 	sf   singleflight.Group
+
+	// authenticatedHook, nil outside a test, runs after each authentication of a
+	// request, where a test stages a grant ending before the request is served.
+	authenticatedHook func()
 }
 
 // New builds the edge. base is the edge's own life.

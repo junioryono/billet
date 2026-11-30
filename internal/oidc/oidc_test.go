@@ -476,13 +476,60 @@ func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
 func TestAPanicInASharedReadIsCouldNotTell(t *testing.T) {
 	t.Parallel()
 
+	// THE READ IS HELD UNTIL BOTH WAITERS JOINED IT, so the two share one flight.
 	var g singleflight.Group
-	read := recovered(func() (any, error) { panic("a malformed answer") })
+	var runs atomic.Int32
+	gate := make(chan struct{})
+	read := recovered(func() (any, error) {
+		runs.Add(1)
+		<-gate
+		panic("a malformed answer")
+	})
 	first, second := g.DoChan("k", read), g.DoChan("k", read)
-	for _, got := range []singleflight.Result{<-first, <-second} {
+	close(gate)
+
+	results := []singleflight.Result{<-first, <-second}
+	for _, got := range results {
 		if !errors.Is(got.Err, ErrUnavailable) {
 			t.Errorf("a waiter got %v; want could-not-tell", got.Err)
 		}
+	}
+	if runs.Load() != 1 || !results[1].Shared {
+		t.Errorf("the read ran %d times, shared %v; want once, shared", runs.Load(), results[1].Shared)
+	}
+}
+
+// roundTripFunc is an http.RoundTripper of one function.
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A PANIC READING THE ISSUER, THROUGH VERIFY, IS COULD-NOT-TELL AND IS BACKED
+// OFF FROM: a client that panics on an answer it did not expect neither ends the
+// process nor is asked again at once.
+func TestAPanicReadingTheIssuerIsCouldNotTellAndBacksOff(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	f.setKeys(rsaJWK("k1", &key.PublicKey))
+	i := issuerFor(f, Config{Audience: "billet"})
+
+	var asked atomic.Int32
+	i.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		asked.Add(1)
+		panic("a malformed answer")
+	})
+
+	now := time.Now()
+	raw := sign(t, jwt.SigningMethodRS256, "k1", claimsAt(f, now), key)
+	if _, err := i.Verify(t.Context(), raw, now); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("a token while reading the issuer panics: %v; want could-not-tell", err)
+	}
+	before := asked.Load()
+	if _, err := i.Verify(t.Context(), raw, now.Add(time.Second)); !errors.Is(err, ErrUnavailable) ||
+		asked.Load() != before {
+		t.Errorf("the next token: %v, after asking the issuer %d more times", err, asked.Load()-before)
 	}
 }
 
@@ -507,6 +554,15 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 		`{"kid":"a","kty":"oct","k":"AA"}`:          {"", jwkIgnored},
 		`{"kid":"a","kty":"EC","crv":"P-384"}`:      {"", jwkIgnored},
 		`{"kid":"a","kty":"OKP","crv":"X25519"}`:    {"", jwkIgnored},
+		// ONE READING, NOT TWO: a member named twice, in any case, or a string
+		// member that is null, is malformed, never a signing key to one reading.
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"enc","use":null}`:  {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","Use":"enc","use":"sig"}`: {"", jwkMalformed},
+		`{"kid":"a","KID":"b","kty":"RSA","n":"AQAB","e":"AQAB"}`:               {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":null}`:              {"a", jwkMalformed},
+		`{"kid":7,"use":"enc"}`:                                     {"", jwkIgnored},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB"} {}`:          {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig"}`: {"a", jwkUsable},
 	} {
 		kid, _, verdict := parseJWK(json.RawMessage(raw))
 		if kid != want.kid || verdict != want.verdict {
