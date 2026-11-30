@@ -60,21 +60,35 @@ var stockRunnerCommand = []string{"./actions-runner/run.sh"}
 // anything the image put beside them. The `sync` is load-bearing: measured on
 // 2026-11-30 (tart 2.36.0, macOS 27.2), a guest stopped straight after the
 // extraction lost `bin/`.
-const runnerSwapScript = `set -e; cd "$HOME/actions-runner"; ` +
+//
+// A SWAP IN PROGRESS IS MARKED before anything is removed and unmarked only after
+// the sync, so one cut short (a stream that ended, a full disk) is finished by the
+// next launch of the lease even when what it extracted already answers --version.
+const runnerSwapScript = `set -e; : > "$HOME/` + runnerSwapping + `"; sync; cd "$HOME/actions-runner"; ` +
 	`rm -rf bin externals config.sh env.sh run.sh run-helper.sh.template run-helper.cmd.template safe_sleep.sh; ` +
-	`tar -xzf -; sync`
+	`tar -xzf -; sync; rm -f "$HOME/` + runnerSwapping + `"; sync`
 
-// runnerLaunched is what runnerVersionScript answers once this VM's runner has
-// been started: a runner that is running is never replaced under it.
-const runnerLaunched = "launched"
+// runnerSwapping marks a swap that has begun and not finished.
+const runnerSwapping = ".billet-runner-swapping"
 
-// runnerVersionScript asks the guest's runner its version, or says its runner was
-// already started (the launcher's claim exists). It exits 0 whatever the runner
-// answers, so a failed exec is the transport's and never a verdict on the runner.
-// The answer is read only as a version (runnerVersion) or runnerLaunched, and
-// never quoted.
-const runnerVersionScript = `[ ! -e "$HOME/` + launchClaim + `" ] || { echo ` + runnerLaunched + `; exit 0; }; ` +
-	`cd "$HOME" && { ./actions-runner/bin/Runner.Listener --version 2>/dev/null || :; }`
+// runnerLaunched and runnerUnfinished are runnerVersionScript's two answers that
+// are not a version: a runner already started, which is never replaced under it,
+// and a swap begun and not finished, which is done again.
+const (
+	runnerLaunched   = "launched"
+	runnerUnfinished = "unfinished"
+)
+
+// runnerVersionScript asks the guest's runner its version. A runner already
+// started, by the launcher's claim or by the pid announcement a billet older than
+// the claim wrote, answers runnerLaunched; an unfinished swap answers
+// runnerUnfinished. It exits 0 whatever the guest holds, so a failed exec is the
+// transport's and never a verdict on the runner. The answer is read only as a
+// version (runnerVersion) or one of those two words, and never quoted.
+const runnerVersionScript = `if [ -e "$HOME/` + launchClaim + `" ] || [ -s "$HOME/` + runnerPIDFile + `" ]; then ` +
+	`echo ` + runnerLaunched + `; ` +
+	`elif [ -e "$HOME/` + runnerSwapping + `" ]; then echo ` + runnerUnfinished + `; ` +
+	`else cd "$HOME" 2>/dev/null && ./actions-runner/bin/Runner.Listener --version 2>/dev/null; fi; exit 0`
 
 // ensureCurrentRunner gives a guest booted from a third party's image the runner
 // billet pins when its own is older (#972): GitHub stops queueing jobs to a

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -240,8 +241,9 @@ func TestALaunchSuppliesThePinnedRunnerToAStaleGuest(t *testing.T) {
 func TestAnAdoptedVMIsGivenThePinnedRunnerBeforeItsRegistration(t *testing.T) {
 	s, p := runnerFixture(t, "2.336.0", true, nil)
 
-	// The guest's tar fails once, after the runner's files were removed: what a
-	// stream cut short or a full disk leaves.
+	// The guest's tar fails once, AFTER extracting everything: what a stream cut
+	// short or a full disk leaves at its worst, a listener that already answers the
+	// pinned version beside files that never arrived.
 	failOnce := filepath.Join(t.TempDir(), "tar-fails")
 	if err := os.WriteFile(failOnce, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -252,7 +254,7 @@ func TestAnAdoptedVMIsGivenThePinnedRunnerBeforeItsRegistration(t *testing.T) {
 	}
 
 	tarShim := "#!/bin/sh\nif [ -e " + shellQuote(failOnce) + " ]; then rm -f " + shellQuote(failOnce) +
-		"; cat > /dev/null; exit 1; fi\nPATH=/usr/bin:/bin exec tar \"$@\"\n"
+		"; PATH=/usr/bin:/bin tar \"$@\"; exit 1; fi\nPATH=/usr/bin:/bin exec tar \"$@\"\n"
 	if err := forkSafeWriteFile(filepath.Join(s.guestBin, "tar"), []byte(tarShim), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -267,12 +269,21 @@ func TestAnAdoptedVMIsGivenThePinnedRunnerBeforeItsRegistration(t *testing.T) {
 		t.Fatal("a launch whose swap failed delivered the registration")
 	}
 
+	if got := guestListenerVersion(t, s); got != testPinned {
+		t.Fatalf("the failed swap left a listener answering %q; the fixture wants one that already "+
+			"answers the pin, which is the case the in-progress mark exists for", got)
+	}
+
 	if _, err := p.Launch(t.Context(), spec); err != nil {
 		t.Fatalf("the retry that adopts the VM: %v", err)
 	}
 
 	if got := startedVersion(t, s); got != testPinned {
 		t.Errorf("the adopted VM's runner was started as %q, want %q", got, testPinned)
+	}
+
+	if got := swaps(t, s); got != 2 {
+		t.Errorf("the archive was streamed in %d times, want 2: the unfinished swap was not done again", got)
 	}
 
 	// A THIRD LAUNCH FINDS THE RUNNER STARTED and streams nothing more in.
@@ -324,5 +335,92 @@ func TestAVerifiedImageIsNotGivenARunner(t *testing.T) {
 
 	if strings.Contains(s.argv(t), "Runner.Listener") || swaps(t, s) != 0 {
 		t.Errorf("a @verified reference's guest was asked about or given a runner:\n%s", s.argv(t))
+	}
+}
+
+// guestListenerVersion is what the fake guest's listener answers now.
+func guestListenerVersion(t *testing.T, s *stub) string {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(),
+		filepath.Join(s.guestHome, "actions-runner", "bin", "Runner.Listener"), "--version").Output()
+	if err != nil {
+		return ""
+	}
+
+	return strings.TrimSpace(string(out))
+}
+
+// A RUNNER ALREADY STARTED IS NEVER REPLACED UNDER IT, even one older than the pin:
+// started while the node had no archive, then adopted once it has one. Serial: the
+// pin is package state.
+func TestAStartedRunnerIsNotReplacedWhenAnArchiveArrives(t *testing.T) {
+	s, p := runnerFixture(t, "2.336.0", true, nil)
+
+	archive := filepath.Join(RunnerArchiveDir(p.stateDir), RunnerArchiveName("linux-arm64", testPinned))
+	held := archive + ".held"
+
+	if err := os.Rename(archive, held); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := runnerSpec()
+
+	if _, err := p.Launch(t.Context(), spec); err != nil {
+		t.Fatalf("Launch with no archive: %v", err)
+	}
+
+	if got := startedVersion(t, s); got != "2.336.0" {
+		t.Fatalf("the runner was started as %q, want the image's 2.336.0", got)
+	}
+
+	if err := os.Rename(held, archive); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := p.Launch(t.Context(), spec); err != nil {
+		t.Fatalf("adopting the started runner: %v", err)
+	}
+
+	if got := swaps(t, s); got != 0 {
+		t.Errorf("a started runner was replaced under it (%d swaps)", got)
+	}
+}
+
+// A RUNNER A BILLET OLDER THAN THE CLAIM STARTED, which left a pid announcement and
+// no claim, is never replaced either. Asked directly: the launcher's own proof is
+// what decides that adoption. Serial: the pin is package state.
+func TestALegacyAnnouncedRunnerIsNotReplaced(t *testing.T) {
+	s, p := runnerFixture(t, "2.336.0", true, nil)
+
+	if err := os.WriteFile(filepath.Join(s.guestHome, runnerPIDFile), []byte("12345\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.ensureCurrentRunner(t.Context(), runnerSpec()); err != nil {
+		t.Fatalf("ensureCurrentRunner: %v", err)
+	}
+
+	if got := swaps(t, s); got != 0 {
+		t.Errorf("a legacy announced runner was replaced (%d swaps)", got)
+	}
+}
+
+// A RUNNER MID-START, whose launcher has taken its claim and not yet announced a
+// pid, is never replaced: the claim is taken before the spawn, and the pid written
+// last. Serial: the pin is package state.
+func TestARunnerMidStartIsNotReplaced(t *testing.T) {
+	s, p := runnerFixture(t, "2.336.0", true, nil)
+
+	if err := os.WriteFile(filepath.Join(s.guestHome, launchClaim), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.ensureCurrentRunner(t.Context(), runnerSpec()); err != nil {
+		t.Fatalf("ensureCurrentRunner: %v", err)
+	}
+
+	if got := swaps(t, s); got != 0 {
+		t.Errorf("a runner mid-start was replaced (%d swaps)", got)
 	}
 }
