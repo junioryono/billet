@@ -12,7 +12,7 @@ Once billet is running and a tier carries what a job needs, the job moves over b
  jobs:
    build:
 -    runs-on: ubuntu-latest
-+    runs-on: billet-2vcpu
++    runs-on: billet-2vcpu-ubuntu-2404
 ```
 
 > **Pre-alpha.** Jobs run end to end through every backend against real GitHub and AWS, but do not point release or deploy pipelines at it yet. [What is proven](https://billet.readthedocs.io/en/latest/reference/status.html) lists what has run for real, by backend, with dates.
