@@ -424,3 +424,50 @@ func TestARequestedTeardownKeepsAWorkspaceCharged(t *testing.T) {
 		t.Fatalf("a destroyed workspace still charges %d vCPU", got-before)
 	}
 }
+
+// A WORKSPACE WHOSE HOST RESTARTED UNDER IT NEEDS RECOVERY, AND ITS CHARGE COMES BACK
+// ON THE HOST'S OWN PROOF: two positive findings that its VMM is not there, across
+// the grace, and nothing destroyed to learn it.
+func TestAWorkspaceWhoseVMMVanishedNeedsRecovery(t *testing.T) {
+	host := simulated.NewHost()
+	gate := &gatedProvider{}
+
+	s := newStack(t, workspaceStackOpts(host, gate)...)
+	stop := s.run(t)
+	defer stop()
+
+	golden := buildGolden(t, s)
+	before := usedVCPU(t, s)
+
+	ws, err := s.scheduler.Workspaces().Create(t.Context(), workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "vanished",
+		GoldenID: golden.ID, By: "octocat",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	ws = awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
+	compute := ws.CurrentCompute
+
+	host.Restart()
+
+	ws = awaitWorkspace(t, s, ws.ID, workspace.StateNeedsRecovery)
+
+	c, err := s.alloc.WorkspaceCompute(t.Context(), compute)
+	if err != nil {
+		t.Fatalf("read the compute: %v", err)
+	}
+
+	if c.Phase != workspace.PhaseGone || c.GoneProof != workspace.ProofInventoryAbsent {
+		t.Fatalf("the vanished compute is %s on %q, want gone on the host's absence", c.Phase, c.GoneProof)
+	}
+
+	if got := usedVCPU(t, s); got != before {
+		t.Fatalf("a vanished workspace still charges %d vCPU", got-before)
+	}
+
+	if ws.Recovery == "" {
+		t.Fatalf("a workspace that needs recovery says nothing about why")
+	}
+}

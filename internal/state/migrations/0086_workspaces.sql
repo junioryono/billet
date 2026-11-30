@@ -16,8 +16,9 @@
 --
 -- workspace_computes is the compute lease kind: one row per VMM a workspace or a
 -- golden build ran, charged to its host from the moment it is placed until a proof
--- that its compute is gone (gone_proof: teardown_stopped, or operator_forced for a
--- decommissioned host) or a result proving it never started (`refused`). It has no TTL
+-- that its compute is gone (gone_proof: teardown_stopped, inventory_absent, or
+-- operator_forced for a decommissioned host) or a result proving it never started
+-- (`refused`). It has no TTL
 -- and no expiry, because silence from a host proves nothing about a VMM there.
 -- Every capacity sum reads this table beside `leases` (the UNION ALL in nodes.sql
 -- and leases.sql), and a structural test refuses one that does not.

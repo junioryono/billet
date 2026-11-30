@@ -103,6 +103,8 @@ func (r *Runner) WorkspaceCommand(
 		err = r.workspaceDestroy(ctx, cmd, res.Workspace)
 	case nodeapi.CommandWorkspaceDiscard:
 		err = r.workspaceDiscard(ctx, cmd)
+	case nodeapi.CommandWorkspaceFind:
+		err = r.workspaceFind(ctx, cmd, res.Workspace)
 	default:
 		err = fmt.Errorf("unknown workspace command %q", kind)
 	}
@@ -551,6 +553,24 @@ func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceComm
 	}
 
 	out.Stopped = teardown == provider.TeardownStopped
+
+	return nil
+}
+
+// workspaceFind answers whether a workspace compute's instance exists, and touches
+// nothing. A provider that cannot tell answers an error, never an absence.
+func (r *Runner) workspaceFind(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	_, found, err := r.provider.Find(ctx, name)
+	if err != nil {
+		return fmt.Errorf("find %s: %w", name, err)
+	}
+
+	out.Found = found
 
 	return nil
 }

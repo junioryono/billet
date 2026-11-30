@@ -442,6 +442,12 @@ func (c *Controller) computes(ctx context.Context) error {
 }
 
 func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
+	if cmp.Phase == workspace.PhaseRunning {
+		if gone, err := c.presence(ctx, cmp); err != nil || gone {
+			return err
+		}
+	}
+
 	if cmp.Kind == workspace.KindGoldenBuild {
 		g, err := c.alloc.Golden(ctx, cmp.GoldenID)
 		if err != nil {
@@ -545,6 +551,61 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	}
 
 	return c.alloc.FinishStart(ctx, ws.ID, current.Epoch, cmp.ID)
+}
+
+// presence asks a running compute's host whether its instance still exists, and
+// records the compute gone when the host has positively found none twice, the two
+// answers at least the absence grace apart: a host that rebooted under a workspace.
+// It touches nothing on the host. An answer that is not a positive finding (an
+// error, a host not registered) starts the run again, because "could not tell" is
+// not "absent".
+func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool, error) {
+	now := c.now()
+
+	if last, ok := c.lastFind[cmp.ID]; ok && now.Sub(last) < c.findEvery {
+		return false, nil
+	}
+
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		delete(c.absentSince, cmp.ID)
+
+		return false, nil
+	}
+
+	c.lastFind[cmp.ID] = now
+
+	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+	if err != nil || !res.OK {
+		delete(c.absentSince, cmp.ID)
+
+		return false, resultErr(res, err)
+	}
+
+	if res.Workspace.Found {
+		delete(c.absentSince, cmp.ID)
+
+		return false, nil
+	}
+
+	first, seen := c.absentSince[cmp.ID]
+	if !seen {
+		c.absentSince[cmp.ID] = now
+
+		return false, nil
+	}
+
+	if now.Sub(first) < c.absenceGrace {
+		return false, nil
+	}
+
+	c.log.Warn("a running compute's host has found no instance for it twice, across the grace; it is "+
+		"recorded gone", "compute", cmp.ID, "node", cmp.Node, "kind", cmp.Kind, "absent_since", first)
+
+	delete(c.absentSince, cmp.ID)
+	delete(c.lastFind, cmp.ID)
+
+	return true, c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
 }
 
 // ensureGolden makes sure a host holds a golden before a restore of it is asked

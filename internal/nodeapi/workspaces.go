@@ -46,6 +46,10 @@ const (
 	CommandGoldenReclaim CommandKind = "golden_reclaim"
 	// CommandNodeFingerprint asks a host its compatibility fingerprint for an image.
 	CommandNodeFingerprint CommandKind = "node_fingerprint"
+	// CommandWorkspaceFind asks a host whether a workspace compute's instance exists,
+	// and does nothing to it: the question a host that rebooted under a workspace
+	// answers with its absence.
+	CommandWorkspaceFind CommandKind = "workspace_find"
 )
 
 // IsWorkspaceCommand reports whether a kind is one of the workspace or golden
@@ -55,7 +59,8 @@ func IsWorkspaceCommand(k CommandKind) bool {
 	case CommandWorkspaceLaunch, CommandWorkspaceSuspend, CommandWorkspaceResume, CommandWorkspaceView,
 		CommandWorkspaceReleaseView, CommandWorkspaceFork, CommandWorkspaceDestroy, CommandWorkspaceDiscard,
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
-		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint:
+		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
+		CommandWorkspaceFind:
 		return true
 	default:
 		return false
@@ -163,6 +168,9 @@ type WorkspaceResult struct {
 	Aborted bool `json:"aborted,omitempty"`
 	// Absent says a golden is not published on the host (provider.ErrGoldenAbsent).
 	Absent bool `json:"absent,omitempty"`
+	// Found says a find saw the compute's instance; false on an OK find is a
+	// positive observation that it is not there.
+	Found bool `json:"found,omitempty"`
 	// Evidence is a capture's, and Generation a suspend's.
 	Evidence   *SnapshotEvidence   `json:"evidence,omitempty"`
 	Generation *GenerationEvidence `json:"generation,omitempty"`

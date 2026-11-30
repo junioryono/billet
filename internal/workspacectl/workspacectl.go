@@ -56,6 +56,16 @@ type Controller struct {
 	every      time.Duration
 	sweepEvery time.Duration
 	lastSweep  time.Time
+
+	// findEvery is how often a running compute's host is asked whether its instance
+	// exists, and absenceGrace how far apart two absences must be to prove it gone.
+	// absentSince and lastFind are this process's observations, kept only in memory:
+	// a restarted controller starts each run again, which delays a proof and never
+	// makes one.
+	findEvery    time.Duration
+	absenceGrace time.Duration
+	absentSince  map[string]time.Time
+	lastFind     map[string]time.Time
 }
 
 // Option configures a Controller.
@@ -66,6 +76,12 @@ func WithNotifier(n Notifier) Option { return func(c *Controller) { c.notify = n
 
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
+
+// WithAbsence sets how often a running compute's host is asked whether its instance
+// exists, and the grace two absences must span to prove it gone.
+func WithAbsence(every, grace time.Duration) Option {
+	return func(c *Controller) { c.findEvery, c.absenceGrace = every, grace }
+}
 
 // WithInterval sets how often the reconciler passes, and how often the reclaim sweep
 // runs inside a pass.
@@ -95,6 +111,8 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 	c := &Controller{
 		alloc: a, wire: wire, cfg: cfg, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
+		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
+		absentSince: map[string]time.Time{}, lastFind: map[string]time.Time{},
 	}
 
 	for _, opt := range opts {

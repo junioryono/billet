@@ -890,7 +890,8 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	// A PACE A TEST CAN WAIT OUT for the workspace controller, which passes every
 	// few seconds in a deployment.
 	steering.Workspaces = append(steering.Workspaces,
-		workspacectl.WithInterval(100*time.Millisecond, 500*time.Millisecond))
+		workspacectl.WithInterval(100*time.Millisecond, 500*time.Millisecond),
+		workspacectl.WithAbsence(100*time.Millisecond, time.Second))
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))
 	}

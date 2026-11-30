@@ -569,6 +569,16 @@ func (h *Host) VolumeFile(volume, name string) (string, string, bool) {
 	return content, v.branch, found
 }
 
+// Restart removes every instance on this host and keeps its storage, as a machine
+// that restarted under them would: the harness's seam for compute that vanished
+// without anything billet asked.
+func (h *Host) Restart() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	clear(h.instances)
+}
+
 // HasVolume reports whether a workspace volume exists on this host.
 func (h *Host) HasVolume(volume string) bool {
 	h.mu.Lock()

@@ -135,6 +135,10 @@ const (
 	// ProofTeardownStopped is the backend's synchronous confirmation
 	// (provider.TeardownStopped).
 	ProofTeardownStopped GoneProof = "teardown_stopped"
+	// ProofInventoryAbsent is the host positively finding no instance for it, twice,
+	// the two observations spanning a grace, as a compute barrier's absence does: a
+	// host that rebooted under a workspace.
+	ProofInventoryAbsent GoneProof = "inventory_absent"
 	// ProofOperatorForced is an operator asserting the compute of a decommissioned
 	// host is gone, which is the one case proof can never arrive for.
 	ProofOperatorForced GoneProof = "operator_forced"
@@ -142,7 +146,7 @@ const (
 
 // Valid reports whether g is a proof at all.
 func (g GoneProof) Valid() bool {
-	return g == ProofTeardownStopped || g == ProofOperatorForced
+	return g == ProofTeardownStopped || g == ProofInventoryAbsent || g == ProofOperatorForced
 }
 
 // GenerationState is where a suspension's generation is.

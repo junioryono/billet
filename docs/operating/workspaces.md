@@ -20,6 +20,7 @@ Every VMM a workspace runs, and every VMM a golden is built in, is a compute lea
 
 A compute lease has no TTL. Silence from a host proves nothing about a VMM there, so the reaper never touches one. Its charge ends only on a proof:
 - the backend's synchronous confirmation that the VMM is gone (`teardown_stopped`);
+- the host positively finding no instance for it, twice, at least two minutes apart (`inventory_absent`): a host that restarted under a workspace, whose workspace then needs recovery rather than reading as running. Asking touches nothing, and an answer that is not a positive finding starts the count again;
 - an operator's assertion for a host the operator has decommissioned (`operator_forced`), the one case a proof never arrives for.
 
 A launch whose answer was lost stays charged, and the controller asks again; a destroy the backend only accepted stays charged, and it is asked again until a later answer proves the VMM gone.
