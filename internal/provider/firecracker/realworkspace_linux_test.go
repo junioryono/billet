@@ -241,9 +241,18 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 	// a lease left to run out would not be, and the namespace's DHCP rule counting the
 	// reply), a name on its list resolved and was reached, and an address nothing
 	// answered was refused.
+	// THE SECOND READ WAITS, within a bound, for the fork's loop to have reached its listed
+	// name: a fork released from a golden held early in its boot resolves nothing for its
+	// first few seconds while its resolver starts (measured 2026-11-30: no answer at its
+	// first round, 200 by its sixth), and each failed round costs its curl's timeouts.
 	first := workspaceStatus(t, p, names[0])
 	time.Sleep(25 * time.Second)
+
 	second := workspaceStatus(t, p, names[0])
+	for deadline := time.Now().Add(90 * time.Second); second["listed"] == "000" && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Second)
+		second = workspaceStatus(t, p, names[0])
+	}
 
 	t.Logf("the fork reported %v, then %v", first, second)
 
@@ -368,7 +377,10 @@ while :; do
 	sudo -n resolvectl flush-caches >/dev/null 2>&1
 	listed=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 https://example.com/ || true)
 	hard=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 https://1.1.1.1/ || true)
-	printf 'n=%s\naddr=%s\nlft=%s\nlisted=%s\nhard=%s\n' "$n" "$addr" "$lft" "$listed" "$hard" >.status
+	dns=$(resolvectl dns eth0 2>&1 | tr -s ' \n' ' ')
+	res=$(timeout 5 getent ahostsv4 example.com 2>&1 | awk 'NR==1{print $1}')
+	printf 'n=%s\naddr=%s\nlft=%s\nlisted=%s\nhard=%s\ndns=%s\nres=%s\n' "$n" "$addr" "$lft" "$listed" "$hard" \
+		"$dns" "$res" >.status
 	mv .status status
 	sleep 1
 done`
