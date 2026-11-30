@@ -1066,6 +1066,7 @@ func TestASpecAskingForWhatTartCannotDoIsRefused(t *testing.T) {
 		"instance type":  func(s *provider.Spec) { s.InstanceType = "m7g.large" },
 		"shm":            func(s *provider.Spec) { s.SHM = config.GiB },
 		"network policy": func(s *provider.Spec) { s.Egress = egress.Observe() },
+		"workspace":      func(s *provider.Spec) { s.Workspace = &provider.WorkspaceSpec{} },
 		"no command":     func(s *provider.Spec) { s.Command = nil },
 		"no jit":         func(s *provider.Spec) { s.JITConfig = "" },
 		"no image":       func(s *provider.Spec) { s.Image = "" },

@@ -71,6 +71,59 @@ The 2026-10-16 measurements above drove Firecracker by hand. This is the same pr
 
 The spread between runs follows the node's production load and the cluster's, not the batch size: a single capture-and-restore run within the same hour took 4.3 s to capture and 0.44 s to restore, and another 9.2 s and 1.79 s while a clone took 5.2 s against 0.4 s. The first run of this test also found a defect, since fixed: every launch hard-links the guest kernel into its jail, which moves the kernel's change time, and the digest of the kernel a restore checks was refused as changed while it was read, so 8 of 10 concurrent restores failed. Go's SHA-256 ran at 1.4 to 1.5 GB/s on this node's EPYC 7763 from memory, which is why a restore checks the published record against its evidence rather than digesting the memory again.
 
+## A namespace per fork, 2026-11-30
+
+[ADR-017](../decisions/adr-017-workspaces.md) runs each workspace in a network namespace of its own (#510). This is that network made by billet's provider and tested two ways.
+
+**With real forks, on the reference deployment's Firecracker node** (`ubuntu-01`, host kernel 7.0.0-38-generic, iproute2 6.19.0, Firecracker v1.16.1, guest kernel 6.1.155, the `ubuntu-2404-x64` generation `g20261117014811`, production jobs beside it at a load average of 21 to 23): `TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn`.
+1. A 2 vCPU, 1 GiB golden serving HTTP on port 8080 was captured. Its record named the network its bridge's DHCP had leased it: `172.31.0.238`, `02:00:00:00:00:02`, behind `172.31.0.1/24`.
+2. Two forks were restored from it at once as workspaces, both holding that address, each in its own namespace behind a veth from `10.231.0.0/18`.
+
+| Question | Measured |
+|---|---|
+| Two forks restored into namespaces of their own concurrently, request to running | 773 ms and 762 ms (the clone 256 to 275 ms of it) |
+| The relay's first `GET /` to each fork's preview port | answered 200 in 18 ms, each through its own namespace |
+| The relay to port 22 | refused by `DialWorkspace` before any socket; a socket opened in the namespace to the guest's port 22 failed, refused by the namespace's own rule |
+| The other fork's namespace to the first fork's veth address, port 8080 | failed |
+| A peer namespace routed to the workspace range through the host, to the same address | failed, and the host's forward rule counted it |
+| The host's own process to the same address | failed, and the host's output rule counted it |
+| The fork's DHCP renewal (`networkctl renew`, every few seconds) | answered by the namespace: 25 s after restore its address, the golden's, had 3599 s left and the namespace's reply rule had counted; with the responder disabled it had 3574 s left and nothing was counted |
+| The fork's egress, its list `example.com` | `https://example.com/` answered 200 through the workspace's resolver and the bridge's dnsmasq; `https://1.1.1.1/` was refused (`000`), where the golden on the bridge had reached it (301) |
+| Restore to running across runs | 0.76 to 2.24 s per fork, with the node's load and the cluster's; the relay's first answer 14 to 18 ms |
+| After both were destroyed | no workspace veth, no namespace, no workspace table, no clone, snapshot or egress element left on the node |
+
+**On a real kernel, with the guest a stand-in** (the shared test host: Ubuntu 24.04, kernel 7.0.0-1014-aws, iproute2 6.1.0, in a network namespace thrown away for it): `TestRealWorkspaceNetworks`. The provider's own path made two workspaces' networks:
+- the namespace and its veth, with the host's end sent to the host's namespace by a handle;
+- the guest's list through the egress package;
+- the namespace's and the host's rules, each proved from nft's listing;
+- the guest's DHCP.
+
+A tap carries frames only for a process holding it, and no VMM ran here, so each guest was a namespace on a veth named as its tap. Each guest held the golden's address and hardware address, as a fork resumes holding them. Measured:
+- the relay reached each guest's preview port and no other;
+- another workspace's guest, a peer and the host's own process were refused, the latter two counted by the host's rules;
+- the guest resolved a listed name through its own resolver and reached the address it answered;
+- an address nothing answered was refused, and so was the host itself;
+- a DHCP renewal, unicast and as a broadcast rebinding, was granted the golden's address;
+- after teardown the veth went, and the namespace went with it within moments of its last handle closing.
+
+Breaking the host's forward refusal once (a rule that matches nothing) failed the test on its counter, while the peer was still refused by the namespace behind it: the two layers are independent.
+
+**Found on the way, and kept as rules:**
+- **A namespace named by a pid is that pid's main thread's.** A device sent to `netns <pid>` landed in a namespace a test helper had left the process's main thread in: a goroutine locked into another namespace and ended stays there if it is on the main thread, because the runtime never ends that thread. So the host's end of a veth is sent to the node's own namespace by a handle the node holds, never by its pid, which `ip` accepts as a path (iproute2 6.1.0 and 6.19.0).
+- **`net.Resolver` dials from goroutines of its own.** On threads in whatever namespace they are in, it reached the test's upstream from the host directly and admitted nothing. Anything that must run in a namespace makes its socket on the thread that entered it; `workspacenet`'s dial and DHCP socket do.
+- **sysfs shows the devices of the namespace that mounted it.** A test under `unshare -n` alone reads the outer host's `/sys/class/net`, so it remounts sysfs (`unshare -nm`).
+
+- **A fork's resolver cache is its golden's.** The guest's `systemd-resolved` resumes with what the golden looked up, and an address answered from that cache never passes the workspace's resolver, so the list never admits it and a connection to a listed name is refused until the cache entry expires (dnsmasq caps answers at 300 s). The real-fork test flushes the cache before each lookup. A golden for workspaces is to flush it at its restore barrier; that belongs to the golden build (#518).
+- **A renewal's reply is an established connection's.** The namespace's counted DHCP rule saw nothing until it came before the rule accepting established traffic.
+- **A fork of a golden held early in its boot resolves nothing at first.** With #508's golden build, captured at its hold with no command, a fork's command starts at its release while its resolver is still coming up. Across three runs on the reference node (2026-11-30, a session generation of `ubuntu-2404-x64@g20261117014811` carrying this branch's agent), its first round resolved no name, and by its fourth to eighth it resolved `example.com` and reached it. The real-fork test waits for that, within 90 s, rather than reading once.
+- **A workspace's list judges its replies too.** The egress table's Routed chain sees every packet the veth brings the host, a listener's SYN-ACK included, and refuses one to an address the list does not admit. A test that proves one layer refuses alone takes the list off the veth first, and proves with neither layer and no list that the peer and the host connect; otherwise the list's refusal of the reply passes for the layer's. The stand-in test does, at the namespace's end of the veth (its input chain) and at the guest by a route the test adds (its forward chain), and each of the namespace's two policies and the host's forward refusal turned into an accept fails it.
+
+**Not measured here:**
+- a lease left to run out entirely (an hour) without the responder;
+- the guard's caps on what guests send off the host, which do not yet cover a workspace's veth.
+
+**Under the node unit's sandbox:** the stand-in test ran inside a transient unit with the node unit's hardening (`ProtectSystem=strict`, `PrivateTmp`, `ProtectHome`, `ProtectKernelModules`, `RestrictSUIDSGID`, `LockPersonality`, `SystemCallArchitectures=native`), with `/run/netns` writable only for its own stand-in namespaces, which billet's path never names.
+
 ## Holding, sharing and removing a golden, 2026-11-30
 
 The rest of #508 measured on the same node (`ubuntu-01`, Ceph 20.2.0 client, Firecracker v1.16.1), beside its production guests. The golden generation was a session clone of `ubuntu-2404-x64@g20261117014811` carrying this change's agent and guest billet, labelled with the production generation's kernel, architecture and contract, and every image, snapshot and jail was named for the session and removed afterwards.
