@@ -1188,6 +1188,33 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		"wg-quick's full tunnel":         {`[{"dst":"default","dev":"wg0","table":"51820"}]`, wgQuick, ""},
 		"a card's table, by its address": {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perCard, ""},
 		"a table by an address not held": {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perOther, "before"},
+		// A ROUTE THAT TAKES THE RANGE IS THE ANSWER, though a could-not-tell came first.
+		"an unjudged catch-all, then a route into the range": {
+			`[{"dst":"default","dev":"ens6","table":"10001"},{"dst":"10.77.0.0/16","dev":"mesh0","table":"65743"}]`,
+			perOther, "shadow",
+		},
+		// A RULE FROM THE VETH'S OWN ADDRESS THAT SETS NOTHING ASIDE IS STILL CERTAIN.
+		"the veth's own address, setting nothing aside": {
+			`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`,
+			`[{"priority":100,"src":"10.77.0.1","table":"100","suppress_prefixlen":0},` +
+				`{"priority":32766,"src":"all","table":"main"}]`,
+			"before",
+		},
+		// AND IN THE OTHER ORDER.
+		"kept by an unjudged rule, then set aside by a sure one": {
+			`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`,
+			`[{"priority":150,"src":"all","fwmark":"0x1","table":"100"},` +
+				`{"priority":160,"src":"all","table":"100","suppress_prefixlen":1},{"priority":32766,"src":"all","table":"main"}]`,
+			"could not tell",
+		},
+		// A TABLE A RULE CERTAIN TO MATCH SETS ASIDE, AND AN UNJUDGED ONE KEEPS, is could
+		// not tell.
+		"set aside by a sure rule, kept by an unjudged one": {
+			`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`,
+			`[{"priority":150,"src":"all","table":"100","suppress_prefixlen":1},` +
+				`{"priority":160,"src":"all","fwmark":"0x1","table":"100"},{"priority":32766,"src":"all","table":"main"}]`,
+			"could not tell",
+		},
 		"networkd's rules": {
 			`[{"dst":"default","dev":"ens6","table":"10001"},{"dst":"default","dev":"wg0","table":"20001"}]`, networkd, "",
 		},
@@ -1287,6 +1314,7 @@ var verdicts = map[string]bool{
 	"the veth's own address": true, "a lookup keeping a /1": true, "one rule setting it aside, another keeping it": true,
 	"a catch-all in the local table": true, "an unreachable catch-all ahead of main": true, "an unknown selector": true,
 	"a throw in main into the range": true, "a throw in main, named": true,
+	"an unjudged catch-all, then a route into the range": true, "the veth's own address, setting nothing aside": true,
 }
 
 // A JAIL GONE BEFORE ITS VETH IS RECLAIMED BY ITS CLAIMS: the veth the tap's index names

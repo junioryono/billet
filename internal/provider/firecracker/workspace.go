@@ -1302,6 +1302,10 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 			"its veths first: %w", p.pool, err)
 	}
 
+	// A COULD-NOT-TELL IS KEPT, NOT RETURNED, until every route has been read: a route
+	// later in the listing that does take the range is the answer to give.
+	var unjudged error
+
 	for _, r := range routes {
 		dst, err := netip.ParsePrefix(r.Dst)
 
@@ -1311,8 +1315,12 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 		case err != nil:
 			addr, addrErr := netip.ParseAddr(r.Dst)
 			if addrErr != nil {
-				return fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s overlaps "+
-					"this host's routes: a route to %q", p.pool, bounded(r.Dst))
+				if unjudged == nil {
+					unjudged = fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s "+
+						"overlaps this host's routes: a route to %q", p.pool, bounded(r.Dst))
+				}
+
+				continue
 			}
 
 			dst = netip.PrefixFrom(addr, addr.BitLen())
@@ -1352,16 +1360,24 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 					bounded(r.Dev), p.pool)
 			}
 
-			return fmt.Errorf("firecracker: could not tell whether a policy rule that looks in table %s before the main "+
-				"table, by a selector this does not judge, sends a workspace's replies by its route to %s via %s; "+
-				"node.firecracker.workspace_network %s is not routed here while it cannot be told", bounded(r.Table),
-				dst, bounded(r.Dev), p.pool)
+			if unjudged == nil {
+				unjudged = fmt.Errorf("firecracker: could not tell whether a policy rule that looks in table %s before "+
+					"the main table, by a selector this does not judge, sends a workspace's replies by its route to %s "+
+					"via %s; node.firecracker.workspace_network %s is not routed here while it cannot be told",
+					bounded(r.Table), dst, bounded(r.Dev), p.pool)
+			}
+
+			continue
 		}
 
 		if dst.Overlaps(p.pool) {
 			return fmt.Errorf("firecracker: %w: node.firecracker.workspace_network %s overlaps the route to %s via %s, "+
 				"so a workspace's veth would shadow what that route reaches", errRangeRouted, p.pool, dst, bounded(r.Dev))
 		}
+	}
+
+	if unjudged != nil {
+		return unjudged
 	}
 
 	return nil
@@ -1516,23 +1532,33 @@ type aheadTable struct{ any, certain int }
 // aside by it.
 const noSuppress = 32
 
-// certainToMatch reports whether a rule is certain to see a packet toward a workspace: one
-// that selects nothing (every packet), or nothing but an address of the range as its
-// source, which the workspace resolver answers from. Any other selector may or may not
-// match one, which a refusal says it could not tell.
+// certainToMatch reports whether a rule is taken as certain to see a packet toward a
+// workspace: one that selects nothing (every packet), or nothing but a single address in
+// the range as its source, beside what it sets aside (the workspace resolver answers from
+// a veth's host address, and this does not ask which address in the range it is). Any
+// other rule, a subnet source among them, is labelled could not tell. ONLY THE LABEL:
+// every one of them refuses the range all the same.
 func certainToMatch(rule map[string]json.RawMessage, pool netip.Prefix) bool {
 	for key := range rule {
 		switch key {
-		case "priority", "table", "protocol", "suppress_prefixlen":
+		case "priority", "table", "protocol", "suppress_prefixlen", "srclen":
 		case "src":
 			if ruleString(rule, key) == "all" {
 				continue
 			}
 
-			src, ok := onlySource(rule)
+			src, err := netip.ParseAddr(ruleString(rule, key))
+			if err != nil || !pool.Contains(src) {
+				return false
+			}
 
-			return ok && pool.Contains(src)
-		case "srclen":
+			// ip leaves srclen out for a single address.
+			if raw, ok := rule["srclen"]; ok {
+				var bits int
+				if json.Unmarshal(raw, &bits) != nil || bits != src.BitLen() {
+					return false
+				}
+			}
 		default:
 			return false
 		}

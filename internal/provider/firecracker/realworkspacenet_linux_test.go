@@ -1027,8 +1027,10 @@ func echoIn(t *testing.T, ns string, at netip.AddrPort) {
 
 	// EVERY CONNECTION IT ACCEPTED IS CLOSED AND ITS COPY JOINED WHEN THE TEST ENDS: a
 	// client the rules cut off never sends the FIN that would end the copy itself.
+	// One accepted as the cleanup runs is closed by the accept loop, which sees closed.
 	var (
 		mu       sync.Mutex
+		closed   bool
 		accepted []net.Conn
 		copies   sync.WaitGroup
 	)
@@ -1037,6 +1039,8 @@ func echoIn(t *testing.T, ns string, at netip.AddrPort) {
 		_ = l.Close()
 
 		mu.Lock()
+		closed = true
+
 		for _, conn := range accepted {
 			_ = conn.Close()
 		}
@@ -1057,6 +1061,14 @@ func echoIn(t *testing.T, ns string, at netip.AddrPort) {
 			}
 
 			mu.Lock()
+			if closed {
+				mu.Unlock()
+
+				_ = conn.Close()
+
+				return
+			}
+
 			accepted = append(accepted, conn)
 			mu.Unlock()
 
