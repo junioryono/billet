@@ -151,3 +151,45 @@ func TestARetirementDuringAReportIsInTheReport(t *testing.T) {
 		t.Errorf("a report read across a retirement does not say the detail was retired:\n%s", text)
 	}
 }
+
+// THE JSON RECORD IS REBUILT ACROSS A RETIREMENT TOO, through jobrecord.Read,
+// which the control plane's API reads by: the record printed is the rebuilt one,
+// with the marker and the series it no longer has, never the first build's.
+// Not parallel: it sets the package's afterJobShown.
+func TestARetirementDuringARecordIsInTheRecord(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := writeJobsConfig(t, stateDir)
+	fakeJobsGitHub(t, noJobs)
+	usage := &alloc.JobUsage{Source: alloc.UsageSourceHost, Unmeasured: []string{alloc.UsageEnergy},
+		Samples: 60, IntervalMillis: 1000, WindowMillis: 60_000}
+	lease := seedJob(t, stateDir, jobSeed{requestID: 79, job: &forgedJob, usage: usage,
+		series: &alloc.UsageSeries{Codec: alloc.UsageSeriesCodec, Data: []byte{0, 1, 2}}})
+
+	afterJobShown = func(a *alloc.Allocator) {
+		afterJobShown = nil
+		retireWith(t, a, lease)
+	}
+	t.Cleanup(func() { afterJobShown = nil })
+
+	raw := capture(t, func() {
+		if err := Jobs(t.Context(), processEnv(), []string{"show", "--config", cfg, "--json", lease}); err != nil {
+			t.Errorf("billet jobs show --json: %v", err)
+		}
+	})
+	if afterJobShown != nil {
+		t.Fatal("the record was printed without the retirement committed between its builds")
+	}
+	var record struct {
+		DetailRetiredAt string `json:"detail_retired_at"`
+		Usage           struct {
+			SeriesUnavailable string `json:"series_unavailable"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(raw), &record); err != nil {
+		t.Fatalf("decode the record: %v\n%s", err, raw)
+	}
+	if record.DetailRetiredAt == "" || !strings.HasPrefix(record.Usage.SeriesUnavailable, "retired ") {
+		t.Errorf("a record read across a retirement says detail_retired_at %q and series_unavailable %q; "+
+			"want both to say retired", record.DetailRetiredAt, record.Usage.SeriesUnavailable)
+	}
+}

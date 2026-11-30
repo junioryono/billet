@@ -900,7 +900,7 @@ func linuxTierLabel(vcpu int, ubuntu2404 bool, arch config.Arch) string {
 
 // isUbuntu2404 reports whether a docker or firecracker tier's image is one billet
 // knows is Ubuntu 24.04: the default runner container, or one of billet's own
-// published guest images, which a docker tier runs as a container (ADR-035).
+// published guest images, which a docker tier runs as a container (ADR-037).
 func isUbuntu2404(provider config.ProviderKind, image string) bool {
 	switch provider {
 	case config.ProviderDocker:

@@ -12,7 +12,7 @@ import (
 )
 
 // reportDockerVerifiedOlderHosts names each registered host that runs a billet from
-// before a Docker tier could name `<name>@verified` (ADR-035), while a tier does. The
+// before a Docker tier could name `<name>@verified` (ADR-037), while a tier does. The
 // wire record does not say a host's backend, so every older host is named, as the
 // Tart check names them.
 //

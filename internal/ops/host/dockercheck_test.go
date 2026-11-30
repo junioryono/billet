@@ -17,7 +17,7 @@ import (
 	"github.com/junioryono/billet/internal/lifeops"
 )
 
-// A VERIFIED DOCKER IMAGE NAMES THE HOSTS THAT WILL NOT RUN IT (ADR-035), and nothing
+// A VERIFIED DOCKER IMAGE NAMES THE HOSTS THAT WILL NOT RUN IT (ADR-037), and nothing
 // else: a host at the version, a decommissioned one, a catalogue that does not name it
 // and another backend's spelling are each silent. LITERAL 52 AND 53, so moving the
 // constant cannot move the boundary a fleet already runs.
@@ -63,7 +63,7 @@ func TestACheckNamesTheOlderHostsAVerifiedDockerTierIsNeverPlacedOn(t *testing.T
 	}
 }
 
-// A DOCKER NODE WHOSE TIERS RUN BILLET'S IMAGE GETS THE IMAGE REFRESH TIMER (ADR-035),
+// A DOCKER NODE WHOSE TIERS RUN BILLET'S IMAGE GETS THE IMAGE REFRESH TIMER (ADR-037),
 // which takes up each week's image; one whose tiers name only registry images does
 // not, since its refresh would do nothing.
 func TestUpArmsTheRefreshTimerOnADockerNodeRunningBilletsImage(t *testing.T) {

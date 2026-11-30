@@ -36,7 +36,7 @@ Every workflow of your private repositories, pull requests included, on a machin
 
 ## The hosted runner's toolset
 
-To run workflows written for GitHub's `ubuntu-24.04` unchanged, give the tiers billet's toolset image ([Two images](../getting-started/first-config.md#two-images), [ADR-035](../reference/decisions/adr-035-docker-tier-runs-the-guest-image.md)): add `--image ubuntu-2404-x64@verified` (or `-arm64`) to step 2, and after step 4, once the node has registered, make it:
+To run workflows written for GitHub's `ubuntu-24.04` unchanged, give the tiers billet's toolset image ([Two images](../getting-started/first-config.md#two-images), [ADR-037](../reference/decisions/adr-037-docker-tier-runs-the-guest-image.md)): add `--image ubuntu-2404-x64@verified` (or `-arm64`) to step 2, and after step 4, once the node has registered, make it:
 
 ```bash
 sudo billet images pull --config /etc/billet/billet.yaml

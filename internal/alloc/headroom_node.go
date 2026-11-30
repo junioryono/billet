@@ -45,7 +45,7 @@ const WindowsGuestsWireVersion = 39
 const TartVerifiedWireVersion = 41
 
 // DockerVerifiedWireVersion is the oldest wire a Docker host reads `<name>@verified`
-// on, mirrored from nodeapi.VersionDockerVerified for the same reason (ADR-035).
+// on, mirrored from nodeapi.VersionDockerVerified for the same reason (ADR-037).
 const DockerVerifiedWireVersion = 53
 
 // guestWireFloor is the oldest wire a host can start the tier's guest on at all,

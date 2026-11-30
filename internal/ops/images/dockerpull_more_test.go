@@ -52,7 +52,7 @@ func TestThePullActsOnTheImageItUnpacked(t *testing.T) {
 }
 
 // THE IMPORT IS GIVEN WHAT DOCKER READS BACK AS THE IMAGE'S OWN VALUES. The grammar is
-// docker's, measured on docker 29.9.2 (2026-11-30, the record of ADR-035): in a
+// docker's, measured on docker 29.9.2 (2026-11-30, the record of ADR-037): in a
 // double-quoted word a backslash escapes the next character, and `$` must be escaped
 // or docker expands it. Literal, so an escape production stops writing fails here
 // rather than in a fake that unquotes what it was given.

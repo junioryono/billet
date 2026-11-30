@@ -58,10 +58,15 @@ func alertAddressSource(d *config.AlertDestination) string {
 	return d.URLFile
 }
 
-// readAlertURLFile reads an address file through regularfile, so a FIFO or a device at
-// the path is refused before anything is read, and refuses one readable beyond its
-// owner, as the App key's reader does.
+// readAlertURLFile reads an address file (readCredentialFile).
 func readAlertURLFile(path string) (string, error) {
+	return readCredentialFile(path, maxAlertURLBytes)
+}
+
+// readCredentialFile reads a file a credential is kept in through regularfile, so a FIFO
+// or a device at the path is refused before anything is read, and refuses one readable
+// beyond its owner, as the App key's reader does. Nothing it read is quoted.
+func readCredentialFile(path string, limit int64) (string, error) {
 	f, info, err := regularfile.Open(path, regularfile.Options{})
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -79,7 +84,7 @@ func readAlertURLFile(path string) (string, error) {
 		}
 	}
 
-	body, err := regularfile.ReadAllLimited(f, path, maxAlertURLBytes)
+	body, err := regularfile.ReadAllLimited(f, path, limit)
 	if err != nil {
 		return "", fmt.Errorf("the file %s could not be read: %w", path, err)
 	}

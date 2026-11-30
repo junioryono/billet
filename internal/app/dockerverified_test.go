@@ -14,7 +14,7 @@ import (
 )
 
 // THE DOCKER PROVIDER THE NODE RUNS RESOLVES `@verified` THROUGH THIS NODE'S RECORD
-// (ADR-035), under node.state_dir and scoped to the deployment it was built for:
+// (ADR-037), under node.state_dir and scoped to the deployment it was built for:
 // a record that cannot be read refuses the launch, and another deployment's image is
 // never this one's. Every case refuses before docker is run, so nothing here execs.
 func TestTheNodesDockerProviderResolvesVerifiedThroughItsRecord(t *testing.T) {

@@ -1692,7 +1692,7 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 	}
 
 	// A DOCKER TIER RUNNING BILLET'S IMAGE HAS NOTHING TO RUN UNTIL A PULL MAKES IT
-	// (ADR-035), which needs the node registered first: it reads what the deployment
+	// (ADR-037), which needs the node registered first: it reads what the deployment
 	// accepts from the record a registration writes.
 	if name, verified := config.DockerVerifiedImage(p.Image); verified && kind == config.ProviderDocker {
 		fmt.Fprintf(env.Stdout, "\nThe tiers run %s, billet's image of the hosted runner's toolset, as a "+

@@ -149,7 +149,7 @@ func cmdImagesPull(ctx context.Context, env cli.Env, args []string) error {
 		return PullTartImages(ctx, env, cfg, rest)
 	}
 
-	// A DOCKER NODE MAKES A CONTAINER OF THE SAME IMAGE (ADR-035), and has no cluster
+	// A DOCKER NODE MAKES A CONTAINER OF THE SAME IMAGE (ADR-037), and has no cluster
 	// either.
 	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
 		var set []string

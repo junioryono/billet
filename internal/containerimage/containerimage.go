@@ -1,5 +1,5 @@
 // Package containerimage is a Docker node's record of the containers `billet
-// images pull` made from billet's published guest image (ADR-035): which docker
+// images pull` made from billet's published guest image (ADR-037): which docker
 // image each `<name>@verified` a Docker tier names resolves to, kept under
 // node.state_dir so the node's launch and the image commands agree on it.
 //

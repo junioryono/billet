@@ -31,7 +31,7 @@ func RefreshPaths(env cli.Env, cfg *config.Config, cfgPath string) []unitpath.Ne
 	needs := make([]unitpath.Need, 0, 7)
 	needs = append(needs, unitpath.Need{Path: cfgPath, Access: unitpath.Read, Why: "the configuration the refresh reads"})
 
-	// A DOCKER NODE'S PULL (ADR-035) stages and mounts the image in its private
+	// A DOCKER NODE'S PULL (ADR-037) stages and mounts the image in its private
 	// /var/tmp, and records what it made beside the lock it takes in the state
 	// directory, which the node's unit makes. Docker's socket is connected to, which a
 	// read-only /run allows.

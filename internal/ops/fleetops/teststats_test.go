@@ -10,6 +10,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/guestreport"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 func caseMillis(ms int64) *int64 { return &ms }
@@ -62,7 +63,7 @@ func failed(name, message string) guestreport.CaseResult {
 // statsOf ranks jobs, given newest first as the ledger reads them.
 func statsOf(jobs ...*alloc.RecordedTestResults) testStats {
 	b := testStatsBuilder{
-		out:   testStats{Notice: guestBanner},
+		out:   testStats{Notice: jobrecord.GuestBanner},
 		tests: map[testKey]*testTally{}, flaky: map[flakyKey]*flakyTally{}, cleanSuite: map[cleanKey][]seenIn{},
 		legs: map[jobKey]map[jobAttempt]string{}, ambiguous: map[jobKey]bool{},
 	}
@@ -306,7 +307,7 @@ func TestTheReportQuotesWhatAJobChoseAndSaysWhose(t *testing.T) {
 	var out bytes.Buffer
 	renderTestStats(&out, got)
 	text := out.String()
-	if !strings.HasPrefix(text, guestBanner) {
+	if !strings.HasPrefix(text, jobrecord.GuestBanner) {
 		t.Errorf("the report does not begin by saying whose it is:\n%s", text)
 	}
 	for _, want := range []string{strconv.Quote(evil), strconv.Quote(message), strconv.Quote(row.Repo)} {
@@ -368,7 +369,7 @@ func TestTestsStatsReadsTheLedger(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 		t.Fatalf("decode: %v\n%s", err, out.String())
 	}
-	if got.Jobs != 2 || got.Notice != guestBanner {
+	if got.Jobs != 2 || got.Notice != jobrecord.GuestBanner {
 		t.Errorf("the report read %d jobs under the notice %q", got.Jobs, got.Notice)
 	}
 	if len(got.Flaky) != 1 || got.Flaky[0].FailLease != failing || got.Flaky[0].PassLease != passing {
@@ -420,7 +421,7 @@ func TestJobsShowPrintsAJobsTestCases(t *testing.T) {
 		t.Fatalf("billet jobs show: %v", err)
 	}
 	for _, want := range []string{
-		guestBanner, `suite      "pkg": 3 tests, 1 failures, 0 errors, 0 skipped`,
+		jobrecord.GuestBanner, `suite      "pkg": 3 tests, 1 failures, 0 errors, 0 skipped`,
 		`failed "pkg.Fails"`, `"wanted 1"`, `slowest: "pkg.Slow" 1.2s, "pkg.Fast" 1ms`,
 	} {
 		if !strings.Contains(out.String(), want) {

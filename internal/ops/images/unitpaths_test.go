@@ -310,7 +310,7 @@ func TestRefreshPathsOfANodeThatBootsNoImage(t *testing.T) {
 	}
 }
 
-// A DOCKER NODE WHOSE TIERS NAME A VERIFIED IMAGE (ADR-035) declares the staging its
+// A DOCKER NODE WHOSE TIERS NAME A VERIFIED IMAGE (ADR-037) declares the staging its
 // pull mounts in, the state directory its record is written to and the record's lock,
 // in the order the pull touches them; one whose tiers name only registry images asks
 // for its config alone, since its refresh does nothing.

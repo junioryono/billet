@@ -738,7 +738,7 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 		opts := []docker.Option{
 			docker.WithLogger(slog.Default()),
 			// READ AT EACH LAUNCH, because `billet images pull` records a new image while
-			// the node runs (ADR-035).
+			// the node runs (ADR-037).
 			docker.WithVerifiedImages(func(name string) (docker.VerifiedImage, bool, error) {
 				img, found, err := containerimage.Newest(stateDir, deployment, name)
 

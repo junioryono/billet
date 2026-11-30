@@ -11,6 +11,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cloudenergy"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 // ONLY A BOUGHT SHAPE THAT NO HOST MEASURED IS ESTIMATED, through the ledger: a
@@ -208,11 +209,11 @@ func TestJobsShowEstimatesOnlyABoughtShapeNoHostMeasured(t *testing.T) {
 		}
 
 		var js bytes.Buffer
-		if err := renderJobJSON(&js, tc.rec, tc.measured, nil, "", nil, jobEgress{}, jobTests{}, nil); err != nil {
+		if err := renderJobJSON(&js, tc.rec, tc.measured, nil, "", jobrecord.Egress{}, nil); err != nil {
 			t.Fatalf("%s: renderJobJSON: %v", tc.name, err)
 		}
 		var decoded struct {
-			Estimate *energyEstimateJSON `json:"energy_estimate"`
+			Estimate *jobrecord.EnergyEstimateJSON `json:"energy_estimate"`
 			Usage    *struct {
 				Measured map[string]bool `json:"measured"`
 			} `json:"usage"`
@@ -306,11 +307,11 @@ func TestASmallEstimateIsNeverZeroInAnyReport(t *testing.T) {
 		t.Errorf("the job page does not say %q", shown)
 	}
 	var js bytes.Buffer
-	if err := renderJobJSON(&js, rec, nil, nil, "", nil, jobEgress{}, jobTests{}, nil); err != nil {
+	if err := renderJobJSON(&js, rec, nil, nil, "", jobrecord.Egress{}, nil); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	var decoded struct {
-		Estimate *energyEstimateJSON `json:"energy_estimate"`
+		Estimate *jobrecord.EnergyEstimateJSON `json:"energy_estimate"`
 	}
 	if err := json.Unmarshal(js.Bytes(), &decoded); err != nil || decoded.Estimate == nil ||
 		decoded.Estimate.Joules != 0.00848 {

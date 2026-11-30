@@ -7,7 +7,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 )
 
-// BILLET'S IMAGE ON DOCKER IS UBUNTU 24.04 (ADR-035), so its label says so as a hosted
+// BILLET'S IMAGE ON DOCKER IS UBUNTU 24.04 (ADR-037), so its label says so as a hosted
 // runner's does; a name that only looks like it, or another image named verified,
 // claims no release.
 func TestADockerTierOnBilletsImageIsLabelledUbuntu2404(t *testing.T) {

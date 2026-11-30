@@ -27,7 +27,7 @@ import (
 	"github.com/junioryono/billet/internal/store/ceph"
 )
 
-// A DOCKER TIER RUNS BILLET'S PUBLISHED GUEST IMAGE AS A CONTAINER (ADR-035). The
+// A DOCKER TIER RUNS BILLET'S PUBLISHED GUEST IMAGE AS A CONTAINER (ADR-037). The
 // image a Firecracker node boots is the hosted runner's toolset, built weekly from
 // GitHub's own template and signed; a Docker node takes the same manifest and the same
 // root filesystem, verified the same way, and turns it into a docker image here:

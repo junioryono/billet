@@ -8,7 +8,7 @@ import (
 )
 
 // A DOCKER TIER NAMING `@verified` IS NOT PLACED ON A DOCKER HOST TOO OLD TO READ IT
-// (ADR-035), or placement keeps choosing a host the plane then refuses to launch on
+// (ADR-037), or placement keeps choosing a host the plane then refuses to launch on
 // while a newer one sits idle. A registry reference still uses the old host, and so does
 // a Firecracker tier, whose `@verified` names a generation.
 func TestAVerifiedDockerTierIsPlacedOnlyOnAHostThatReadsIt(t *testing.T) {

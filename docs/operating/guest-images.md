@@ -155,7 +155,7 @@ The `ec2` backend boots an AMI `billet ami build` makes by running the same temp
 
 ## On a Docker node
 
-A Docker tier naming `ubuntu-2404-x64@verified` (or `ubuntu-2404-arm64@verified`) runs this same image as a container ([ADR-035](../reference/decisions/adr-035-docker-tier-runs-the-guest-image.md)). The image is not published as a container. Instead, `sudo billet images pull` on the Docker node makes one:
+A Docker tier naming `ubuntu-2404-x64@verified` (or `ubuntu-2404-arm64@verified`) runs this same image as a container ([ADR-037](../reference/decisions/adr-037-docker-tier-runs-the-guest-image.md)). The image is not published as a container. Instead, `sudo billet images pull` on the Docker node makes one:
 
 1. It fetches and verifies the manifest and the root filesystem exactly as a Firecracker node does: the same channel, `images.source`, `--from` and signature policy.
 2. It mounts the root filesystem read-only and imports it into docker with the hosted runner's environment, the `runner` account and its directory. Docker's own image store is left out (a container has no daemon to use it) and so is `/boot`.

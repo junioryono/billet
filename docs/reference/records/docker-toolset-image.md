@@ -1,6 +1,6 @@
 # A Docker tier on billet's guest image
 
-What a Docker node making its runner container from billet's published guest image measured, on billet's shared Linux test host on 2026-11-30 ([ADR-035](../decisions/adr-035-docker-tier-runs-the-guest-image.md), #979). The host: Ubuntu 24.04 on EC2, kernel 7.0 (AWS), 16 vCPU, 32 GiB, one EBS root volume with about 219 GB free, Docker 29.9.2 with its default containerd image store (`overlayfs`). The image: billet's `guest-20261116-075815` release, x86_64, runner 2.338.2, guest contract 10, which leaves out all five licensed components. The channel had expired on 2026-11-26 because no weekly build had advanced it since, so the pull named that dated release with `--source`; an official dated release is held to the same signature policy as the channel's.
+What a Docker node making its runner container from billet's published guest image measured, on billet's shared Linux test host on 2026-11-30 ([ADR-037](../decisions/adr-037-docker-tier-runs-the-guest-image.md), #979). The host: Ubuntu 24.04 on EC2, kernel 7.0 (AWS), 16 vCPU, 32 GiB, one EBS root volume with about 219 GB free, Docker 29.9.2 with its default containerd image store (`overlayfs`). The image: billet's `guest-20261116-075815` release, x86_64, runner 2.338.2, guest contract 10, which leaves out all five licensed components. The channel had expired on 2026-11-26 because no weekly build had advanced it since, so the pull named that dated release with `--source`; an official dated release is held to the same signature policy as the channel's.
 
 ## The pull
 

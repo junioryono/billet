@@ -18,7 +18,7 @@ import (
 
 // defaultDockerKeep is how many images of each name a Docker node's refresh leaves: the
 // one its tiers run and one to fall back to. Each is the whole toolset, about 70 GB of
-// containerd's store (measured 2026-11-30, ADR-035's record).
+// containerd's store (measured 2026-11-30, ADR-037's record).
 const defaultDockerKeep = 2
 
 // refreshDockerPull is the pull a refresh runs on a Docker node, a seam so a test sees

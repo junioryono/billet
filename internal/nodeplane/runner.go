@@ -109,7 +109,7 @@ func (r *Runner) Launch(ctx context.Context, lease *alloc.Lease, job dispatch.Jo
 	}
 
 	// NOR A DOCKER IMAGE NAMING `@verified`, which an older node hands to `docker run`
-	// as a reference, which docker refuses (ADR-035).
+	// as a reference, which docker refuses (ADR-037).
 	dockerVerified := dockerTierNamesVerified(tier, selectedProvider)
 	if dockerVerified && wire < nodeapi.VersionDockerVerified {
 		return fmt.Errorf("%w: tier %s runs a verified Docker image, which node %s cannot read: it "+

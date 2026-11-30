@@ -393,7 +393,7 @@ func (d *dockerPull) recorded(t *testing.T) []containerimage.Image {
 	return rec.Images
 }
 
-// A PULL ON A DOCKER NODE MAKES A CONTAINER OF THE PUBLISHED IMAGE (ADR-035): mounted,
+// A PULL ON A DOCKER NODE MAKES A CONTAINER OF THE PUBLISHED IMAGE (ADR-037): mounted,
 // imported with the hosted environment, the runner's account and directory, unmounted,
 // read back, proved by a container that runs its runner, and only then recorded, so a
 // launch never resolves to an image that was not proved.

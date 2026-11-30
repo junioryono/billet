@@ -77,7 +77,7 @@ and, once the node is running and has registered ([Run your first job](first-job
 sudo billet images pull --config ~/billet.yaml
 ```
 
-Until then its tiers refuse every job, and `billet check` says so. The image leaves out the Android SDK, CodeQL, Firefox, Chrome and Edge, whose licenses forbid billet redistributing them; [Guest images](../operating/guest-images.md#components-the-image-leaves-out) says how a deployment that accepts them has them installed. [ADR-035](../reference/decisions/adr-035-docker-tier-runs-the-guest-image.md) records the design.
+Until then its tiers refuse every job, and `billet check` says so. The image leaves out the Android SDK, CodeQL, Firefox, Chrome and Edge, whose licenses forbid billet redistributing them; [Guest images](../operating/guest-images.md#components-the-image-leaves-out) says how a deployment that accepts them has them installed. [ADR-037](../reference/decisions/adr-037-docker-tier-runs-the-guest-image.md) records the design.
 
 **Neither can run `docker build` inside a job**: a container has no daemon of its own. A [Firecracker host](../deploying/linux-firecracker-host.md) boots the same toolset in a microVM with Docker running, and can.
 

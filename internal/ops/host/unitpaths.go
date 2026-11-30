@@ -282,8 +282,9 @@ func nodeLockNeed(cfg *config.Config) unitpath.Need {
 // admitting it, as the server holds it across its first open; then the
 // identity directory (the ledger and the node-wire authority), and the
 // directory's exclusive lock beside the deployment identity the server founds
-// on its first open and a node on the same host claims. Refused, the exclusion
-// leaves the identity directory untouched.
+// on its first open and a node on the same host claims; and last, once it serves,
+// what the edge reads. Refused, the exclusion leaves the identity directory
+// untouched.
 func serverPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need {
 	needs := configPaths(cfg, cfgPath)
 
@@ -293,7 +294,7 @@ func serverPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need 
 
 	dir := cfg.Server.IdentityDir
 
-	return append(needs,
+	return append(append(needs,
 		unitpath.Need{Path: retirement.GlobalLockPath(), Access: unitpath.Lock, Admits: true,
 			Why: "the authority exclusion the control plane takes before it touches its identity",
 			Take: func(ctx context.Context) (func() error, error) {
@@ -326,7 +327,40 @@ func serverPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need 
 				}
 
 				return nil, lock.Release()
-			}})
+			}},
+	), edgePaths(cfg)...)
+}
+
+// edgePaths is what the controller's edge reads once it serves (ADR-035): its
+// certificate and key, and the files its sign-in secrets are read from. A secret
+// named by an environment variable is no path.
+func edgePaths(cfg *config.Config) []unitpath.Need {
+	e := cfg.Server.Edge
+	if e == nil {
+		return nil
+	}
+
+	var needs []unitpath.Need
+
+	if e.TLS != nil {
+		needs = append(needs,
+			unitpath.Need{Path: e.TLS.CertFile, Access: unitpath.Read, Why: "the certificate the edge serves"},
+			unitpath.Need{Path: e.TLS.KeyFile, Access: unitpath.Read, Why: "the key of the certificate the edge serves"})
+	}
+
+	if e.GitHub != nil && e.GitHub.ClientSecretFile != "" {
+		needs = append(needs, unitpath.Need{Path: e.GitHub.ClientSecretFile, Access: unitpath.Read,
+			Why: "the sign-in App's client secret"})
+	}
+
+	for i := range e.OIDC {
+		if o := &e.OIDC[i]; o.ClientSecretFile != "" {
+			needs = append(needs, unitpath.Need{Path: o.ClientSecretFile, Access: unitpath.Read,
+				Why: "the client secret of the issuer " + o.Name})
+		}
+	}
+
+	return needs
 }
 
 // configPaths is what the server and the backup both read: the configuration

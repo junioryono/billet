@@ -46,7 +46,7 @@ func dockerLease() *alloc.Lease {
 }
 
 // AN OLDER DOCKER NODE IS NEVER SENT A REFERENCE IT CANNOT READ: it hands `@verified` to
-// `docker run`, which refuses it, and every launch fails (ADR-035). LITERAL wire numbers,
+// `docker run`, which refuses it, and every launch fails (ADR-037). LITERAL wire numbers,
 // so moving the constant cannot move the boundary a fleet already runs.
 func TestAVerifiedDockerTierIsNotLaunchedOnAnOlderNode(t *testing.T) {
 	t.Parallel()

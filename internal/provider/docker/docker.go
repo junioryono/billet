@@ -72,7 +72,7 @@ type Provider struct {
 	// the one thing that admits untrusted work here (ADR-034).
 	untrusted bool
 	// verified resolves a tier's `<name>@verified` to the container this node made
-	// from billet's published image of that name and proved (ADR-035), or nil
+	// from billet's published image of that name and proved (ADR-037), or nil
 	// when nothing does, which refuses every such tier.
 	verified func(name string) (VerifiedImage, bool, error)
 }

@@ -408,7 +408,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 
 		reportUnverifiedTartTiers(env, cfg)
 
-		// A VERIFIED DOCKER IMAGE IS SAID, not refused (ADR-035): placement passes over
+		// A VERIFIED DOCKER IMAGE IS SAID, not refused (ADR-037): placement passes over
 		// an older Docker host, and nothing on one reads the file's image as a name.
 		reportDockerVerifiedOlderHosts(env, cfg, hostWires)
 
@@ -585,7 +585,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		}
 
 		// A DOCKER TIER RUNNING BILLET'S IMAGE resolves it from this node's record
-		// (ADR-035). REPORTED: a tier with nothing to run refuses its own launches.
+		// (ADR-037). REPORTED: a tier with nothing to run refuses its own launches.
 		if cfg.Node.Provider == config.ProviderDocker {
 			opsimages.ReportDockerImages(ctx, env, cfg)
 		}

@@ -1,4 +1,4 @@
-# ADR-035: A Docker tier runs billet's guest image as a container
+# ADR-037: A Docker tier runs billet's guest image as a container
 
 Accepted, 2026-11-30. Issue #979.
 

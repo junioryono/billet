@@ -2223,7 +2223,7 @@ func TestInitStillGeneratesForEveryWritableProvider(t *testing.T) {
 	}
 }
 
-// A DOCKER CONFIG ON BILLET'S IMAGE SAYS HOW TO MAKE IT (ADR-035): the tiers have
+// A DOCKER CONFIG ON BILLET'S IMAGE SAYS HOW TO MAKE IT (ADR-037): the tiers have
 // nothing to run until a pull, as root, once the node has registered. A config on a
 // registry image says nothing of it.
 func TestInitNextSaysToPullADockerTiersImage(t *testing.T) {

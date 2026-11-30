@@ -7,7 +7,7 @@ import (
 )
 
 // dockerVerifiedSuffix asks a Docker tier for the newest container its node made
-// from billet's published guest image of that name and proved (ADR-035), the
+// from billet's published guest image of that name and proved (ADR-037), the
 // spelling a Firecracker tier uses for the newest generation proved to boot.
 const dockerVerifiedSuffix = "@verified"
 
@@ -57,7 +57,7 @@ func (t Tier) NamesDockerVerified() bool {
 }
 
 // CatalogueNamesDockerVerified reports whether any tier a Docker node could launch
-// names `@verified`, which a node from before ADR-035 hands to `docker run` as a
+// names `@verified`, which a node from before ADR-037 hands to `docker run` as a
 // reference and fails every launch of.
 func CatalogueNamesDockerVerified(tiers []Tier) bool {
 	for i := range tiers {

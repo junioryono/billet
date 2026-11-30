@@ -16,6 +16,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/guestreport"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/usage"
 )
 
@@ -221,11 +222,11 @@ func TestJobsShowGuestVerdictsAreTheCommittedGoldens(t *testing.T) {
 		absent  []string
 	}{
 		{name: "none", verdict: "", want: []string{"guest      no report recorded (the node had " +
-			"node.monitoring.guest off, or is older than wire 29"}, absent: []string{guestBanner}},
+			"node.monitoring.guest off, or is older than wire 29"}, absent: []string{jobrecord.GuestBanner}},
 		{name: "never-contacted", guest: silentGuest, verdict: "never_contacted", want: []string{
-			"guest      " + guestNeverContacted, "hello      not seen",
+			"guest      " + jobrecord.GuestNeverContacted, "hello      not seen",
 			"batches    0 accepted, 0 refused",
-		}, absent: []string{guestBanner, "\nskew ", "0 B (MemTotal"}},
+		}, absent: []string{jobrecord.GuestBanner, "\nskew ", "0 B (MemTotal"}},
 		{name: "partial", guest: partialGuest, verdict: "partial", want: []string{
 			"guest      partial: the node has no record of accepting the agent's last batch, so the report may " +
 				"end before the job did; 1 of the agent's batch numbers between its first and last are carried by " +
@@ -233,7 +234,7 @@ func TestJobsShowGuestVerdictsAreTheCommittedGoldens(t *testing.T) {
 			"sequence   batches 1 to 14: 13 kept, 0 refused by the merge, 1 carried by no batch the node merged (9)",
 			"tests      could not tell: the agent sends its test results in its last batch, and the node has no " +
 				"record of accepting it",
-			"final      no record of accepting it", guestBanner,
+			"final      no record of accepting it", jobrecord.GuestBanner,
 			"Not every batch is in the report (1 of the numbers between its first and last are carried by no " +
 				"batch the node merged, and 0 the node accepted are not in it), and a step mark in one of them is " +
 				"lost with it",
@@ -241,12 +242,12 @@ func TestJobsShowGuestVerdictsAreTheCommittedGoldens(t *testing.T) {
 		{name: "node-restarted", guest: restartedGuest, verdict: "node_restarted", want: []string{
 			"guest      node restarted: the node restarted while the job ran, so the batches it held before " +
 				"then were lost and the report starts after the restart",
-			"sequence   batches 7 to 17: 11 kept", "hello      not seen", guestBanner,
+			"sequence   batches 7 to 17: 11 kept", "hello      not seen", jobrecord.GuestBanner,
 		}},
 		{name: "complete", guest: exampleGuest, verdict: "complete", want: []string{
 			"guest      complete: the node accepted the agent's last batch, the report holds every batch the " +
 				"node accepted, and the node did not restart while the job ran",
-			guestBanner,
+			jobrecord.GuestBanner,
 			"skew       the node received the last batch 850ms after the guest stamped its last sample",
 			`mark 2     "Build" at 2026-10-09T12:00:18Z on the guest's clock, step 3, GitHub's ` +
 				`start 2026-10-09T12:00:19Z, mark minus GitHub's start -1s`,
@@ -286,7 +287,7 @@ func TestJobsShowGuestVerdictsAreTheCommittedGoldens(t *testing.T) {
 					t.Errorf("the report says %q, which it has no report to say:\n%s", absent, text)
 				}
 			}
-			if banner := strings.Contains(guest, `<p class="unverified">`+escapeHTML(guestBanner)+"</p>"); banner !=
+			if banner := strings.Contains(guest, `<p class="unverified">`+escapeHTML(jobrecord.GuestBanner)+"</p>"); banner !=
 				(tc.guest != nil && row.Accepted > 0) {
 				t.Errorf("the page's guest section shows the banner = %v", banner)
 			}
@@ -326,7 +327,7 @@ func assertGuestJSON(t *testing.T, out, verdict string, row *alloc.GuestReport) 
 	if err := json.Unmarshal(got.Guest, &guest); err != nil {
 		t.Fatalf("guest is not an object: %v\n%s", err, got.Guest)
 	}
-	if guest.Verdict != verdict || guest.Notice != guestBanner || guest.Channel == nil ||
+	if guest.Verdict != verdict || guest.Notice != jobrecord.GuestBanner || guest.Channel == nil ||
 		guest.Channel.Accepted != row.Accepted || guest.Channel.FinalSeen != row.FinalSeen ||
 		guest.Channel.Hello != row.Hello {
 		t.Errorf("guest = %s", got.Guest)
@@ -406,55 +407,55 @@ func TestEachGuestRowHasItsVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		row       alloc.GuestReport
-		verdict   guestVerdict
+		verdict   jobrecord.GuestVerdict
 		why       string
 		report    bool
 		finalKept bool
 	}{
 		{"final dropped in assembly", alloc.GuestReport{Codec: 1, Hello: true, Accepted: 18, Data: data,
-			FinalSeen: true}, guestPartial, "partial: the node accepted the agent's last batch, but not every batch the " +
+			FinalSeen: true}, jobrecord.GuestPartial, "partial: the node accepted the agent's last batch, but not every batch the " +
 			"node accepted is in the report (18 accepted, 17 kept, 0 refused by the merge)", true, false},
-		{"final refused by the merge", *refused, guestPartial, "partial: the node accepted the agent's last batch, but not " +
+		{"final refused by the merge", *refused, jobrecord.GuestPartial, "partial: the node accepted the agent's last batch, but not " +
 			"every batch the node accepted is in the report (17 accepted, 16 kept, 1 refused by the merge)", true,
 			false},
-		{"a middle batch refused by the merge", *middleRefused, guestPartial, "partial: the node accepted the " +
+		{"a middle batch refused by the merge", *middleRefused, jobrecord.GuestPartial, "partial: the node accepted the " +
 			"agent's last batch, but not every batch the node accepted is in the report (17 accepted, 16 kept, 1 " +
 			"refused by the merge)", true, false},
 		{"restarted, final arrived, not all kept", alloc.GuestReport{Codec: 1, Accepted: 18, Data: data,
-			FinalSeen: true, NodeRestarted: true}, guestNodeRestarted, "the report starts after the restart; and " +
+			FinalSeen: true, NodeRestarted: true}, jobrecord.GuestNodeRestarted, "the report starts after the restart; and " +
 			"not every batch the node accepted is in the report", true, false},
-		{"silent", alloc.GuestReport{Codec: 1}, guestSilent, guestNeverContacted, false, false},
-		{"silent with data", alloc.GuestReport{Codec: 1, Data: data}, guestSilent, guestNeverContacted, false,
+		{"silent", alloc.GuestReport{Codec: 1}, jobrecord.GuestSilent, jobrecord.GuestNeverContacted, false, false},
+		{"silent with data", alloc.GuestReport{Codec: 1, Data: data}, jobrecord.GuestSilent, jobrecord.GuestNeverContacted, false,
 			false},
-		{"hello only", alloc.GuestReport{Codec: 1, Hello: true, Refused: 3}, guestNothingAccepted,
+		{"hello only", alloc.GuestReport{Codec: 1, Hello: true, Refused: 3}, jobrecord.GuestNothingAccepted,
 			"the agent asked the node for its limits, and the node accepted none of its batches (3 refused)", false,
 			false},
-		{"not kept", alloc.GuestReport{Codec: 1, Hello: true, Accepted: 4, DroppedBytes: 4096}, guestNotKept,
+		{"not kept", alloc.GuestReport{Codec: 1, Hello: true, Accepted: 4, DroppedBytes: 4096}, jobrecord.GuestNotKept,
 			"the node accepted 4 batches and could not keep them (4.0 KiB dropped)", false, false},
-		{"other codec", alloc.GuestReport{Codec: 2, Hello: true, Accepted: 4, Data: data}, guestUndecodable,
+		{"other codec", alloc.GuestReport{Codec: 2, Hello: true, Accepted: 4, Data: data}, jobrecord.GuestUndecodable,
 			"the report is in codec 2, which this billet does not read", false, false},
 		{"garbage", alloc.GuestReport{Codec: 1, Hello: true, Accepted: 4, Data: []byte("not deflate")},
-			guestUndecodable, "the report could not be decoded (guestreport: ", false, false},
+			jobrecord.GuestUndecodable, "the report could not be decoded (guestreport: ", false, false},
 		{"restarted and partial", alloc.GuestReport{Codec: 1, Accepted: 17, Data: data, NodeRestarted: true},
-			guestNodeRestarted, "the report starts after the restart; the node has no record of accepting the " +
+			jobrecord.GuestNodeRestarted, "the report starts after the restart; the node has no record of accepting the " +
 				"agent's last batch either", true, false},
-		{"partial", alloc.GuestReport{Codec: 1, Hello: true, Accepted: 17, Data: data}, guestPartial,
+		{"partial", alloc.GuestReport{Codec: 1, Hello: true, Accepted: 17, Data: data}, jobrecord.GuestPartial,
 			"partial: the node has no record of accepting the agent's last batch", true, false},
-		{"no hello", alloc.GuestReport{Codec: 1, Accepted: 17, Data: data, FinalSeen: true}, guestComplete,
+		{"no hello", alloc.GuestReport{Codec: 1, Accepted: 17, Data: data, FinalSeen: true}, jobrecord.GuestComplete,
 			"complete: ", true, true},
 		{"a batch received twice", alloc.GuestReport{Codec: 1, Accepted: 17, Data: duplicated(t), FinalSeen: true},
-			guestComplete, "complete: ", true, true},
-		{"complete", *whole, guestComplete, "complete: the node accepted the agent's last batch, the report " +
+			jobrecord.GuestComplete, "complete: ", true, true},
+		{"complete", *whole, jobrecord.GuestComplete, "complete: the node accepted the agent's last batch, the report " +
 			"holds every batch the node accepted, and the node did not restart while the job ran", true, true},
 	} {
-		g := judgeGuest(recorded(&tc.row))
-		if g.verdict != tc.verdict || !strings.Contains(g.why, tc.why) || (g.report != nil) != tc.report ||
-			g.finalKept != tc.finalKept {
-			t.Errorf("%s: verdict %s, why %q, report %v, final kept %v", tc.name, g.verdict, g.why, g.report != nil,
-				g.finalKept)
+		g := jobrecord.JudgeGuest(recorded(&tc.row))
+		if g.Verdict != tc.verdict || !strings.Contains(g.Why, tc.why) || (g.Report != nil) != tc.report ||
+			g.FinalKept != tc.finalKept {
+			t.Errorf("%s: verdict %s, why %q, report %v, final kept %v", tc.name, g.Verdict, g.Why, g.Report != nil,
+				g.FinalKept)
 		}
-		if strings.Contains(g.why, "carried by no batch") {
-			t.Errorf("%s: a report with every batch says some are missing: %q", tc.name, g.why)
+		if strings.Contains(g.Why, "carried by no batch") {
+			t.Errorf("%s: a report with every batch says some are missing: %q", tc.name, g.Why)
 		}
 		v := guestViewOf(g, nil, jobSteps{none: "none"})
 		if v.HasReport != tc.report || (v.Banner != "") != tc.report {
@@ -462,11 +463,11 @@ func TestEachGuestRowHasItsVerdict(t *testing.T) {
 		}
 		// NO SUITES IN A REPORT WITHOUT ITS LAST BATCH is could-not-tell, never
 		// "none found" (the merge-refused case has none).
-		if tc.report && !tc.finalKept && len(g.report.Tests) == 0 &&
+		if tc.report && !tc.finalKept && len(g.Report.Tests) == 0 &&
 			!strings.HasPrefix(v.Tests.Why, "could not tell") {
 			t.Errorf("%s: the tests of a report without its last batch say %q", tc.name, v.Tests.Why)
 		}
-		if tc.report && tc.row.FinalSeen && !tc.finalKept && len(g.report.Tests) == 0 &&
+		if tc.report && tc.row.FinalSeen && !tc.finalKept && len(g.Report.Tests) == 0 &&
 			!strings.Contains(v.Tests.Why, "which the node accepted, and the report cannot show that it holds "+
 				"that batch") {
 			t.Errorf("%s: the tests of a report without its last batch say %q", tc.name, v.Tests.Why)
@@ -497,7 +498,7 @@ func TestJobsShowSaysWhenTheGuestReportDoesNotDecode(t *testing.T) {
 
 	text := showText(t, cfg, lease)
 	if !strings.Contains(text, "guest      the report could not be decoded (guestreport: ") ||
-		strings.Contains(text, guestBanner) {
+		strings.Contains(text, jobrecord.GuestBanner) {
 		t.Errorf("an undecodable report was not said to be:\n%s", text)
 	}
 	out := showText(t, cfg, lease, "--json")
@@ -531,9 +532,9 @@ func TestGuestStringsAreEscapedAndQuoted(t *testing.T) {
 		Failed: []string{hostileGuest}}}
 	row := guestRow(t, b, alloc.GuestReport{Accepted: int64(len(b)), Hello: true, FinalSeen: true,
 		FirstReceived: pageSecond(10.6), LastReceived: pageSecond(167.6)})
-	g := judgeGuest(recorded(row))
-	if g.report == nil {
-		t.Fatalf("the hostile report did not decode: %s", g.why)
+	g := jobrecord.JudgeGuest(recorded(row))
+	if g.Report == nil {
+		t.Fatalf("the hostile report did not decode: %s", g.Why)
 	}
 
 	points := exampleSeries()
@@ -971,11 +972,11 @@ func TestAPageWithTheLargestGuestReportIsBounded(t *testing.T) {
 		{"incompressible", incompressibleGuest(t), nil},
 		{"hostile", hostile, hostileSteps},
 	} {
-		g := judgeGuest(alloc.RecordedGuestReport{GuestReport: alloc.GuestReport{Codec: 1, Data: tc.data,
+		g := jobrecord.JudgeGuest(alloc.RecordedGuestReport{GuestReport: alloc.GuestReport{Codec: 1, Data: tc.data,
 			Accepted: math.MaxInt64, Refused: math.MaxInt64, DroppedBytes: math.MaxInt64, Hello: true,
 			FinalSeen: true, FirstReceived: pageSecond(1), LastReceived: pageSecond(2000)}})
-		if g.report == nil {
-			t.Fatalf("%s: the report did not decode: %s", tc.name, g.why)
+		if g.Report == nil {
+			t.Fatalf("%s: the report did not decode: %s", tc.name, g.Why)
 		}
 		measured := &alloc.RecordedUsage{Node: "epyc-1", JobUsage: exampleUsage(tl.Points)}
 		rec := alloc.JobRecord{LeaseID: "l1", VCPU: 2, Memory: 8 << 30}
@@ -1006,7 +1007,7 @@ func TestAPageWithTheLargestGuestReportIsBounded(t *testing.T) {
 			t.Errorf("%s: a mark was not matched, so the bound misses the GitHub step it would show", tc.name)
 		}
 		t.Logf("%s guest report: %d bytes encoded, %d marks, %d process samples; it adds %d bytes to a page "+
-			"of %d", tc.name, len(tc.data), len(g.report.Steps), len(g.report.Processes), with.Len()-without.Len(),
+			"of %d", tc.name, len(tc.data), len(g.Report.Steps), len(g.Report.Processes), with.Len()-without.Len(),
 			with.Len())
 	}
 }
@@ -1021,9 +1022,9 @@ func TestALostMarkQualifiesWhereProcessesArePlaced(t *testing.T) {
 	batches := exampleGuestBatches()
 	batches[9].AgentCPUTicks = 0
 	row := guestRow(t, batches, alloc.GuestReport{Accepted: int64(len(batches)), Hello: true, FinalSeen: true})
-	g := judgeGuest(recorded(row))
-	if g.report == nil || len(g.report.Steps) != 3 {
-		t.Fatalf("the refused batch's mark was not lost: %+v", g.report)
+	g := jobrecord.JudgeGuest(recorded(row))
+	if g.Report == nil || len(g.Report.Steps) != 3 {
+		t.Fatalf("the refused batch's mark was not lost: %+v", g.Report)
 	}
 	listed := []github.JobStep{{Number: 3, Name: "Build"}, {Number: 4, Name: "Test"}}
 	v := guestViewOf(g, nil, jobSteps{job: github.WorkflowJob{Steps: listed}}).Steps
@@ -1035,7 +1036,7 @@ func TestALostMarkQualifiesWhereProcessesArePlaced(t *testing.T) {
 	}
 
 	note := func(row alloc.GuestReport) string {
-		return guestViewOf(judgeGuest(recorded(&row)), nil, jobSteps{none: "none"}).Steps.ProcsNote
+		return guestViewOf(jobrecord.JudgeGuest(recorded(&row)), nil, jobSteps{none: "none"}).Steps.ProcsNote
 	}
 	const proven = "is lost with it"
 	refusal := "a refused attempt may have carried a step mark the report does not hold, and the counts " +
@@ -1122,7 +1123,7 @@ func TestALostMarkQualifiesWhereProcessesArePlaced(t *testing.T) {
 		t.Errorf("the test run's processes did not fall to the mark before, which the note is for: %+v", build)
 	}
 
-	whole := judgeGuest(recorded(exampleGuest(t)))
+	whole := jobrecord.JudgeGuest(recorded(exampleGuest(t)))
 	if note := guestViewOf(whole, nil, jobSteps{none: "none"}).Steps.ProcsNote; strings.Contains(note, "lost") {
 		t.Errorf("a report holding every batch qualifies its groups: %q", note)
 	}

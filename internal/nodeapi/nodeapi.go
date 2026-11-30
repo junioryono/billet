@@ -700,7 +700,7 @@ const (
 
 	// VersionDockerVerified is the version from which a Docker node reads a tier's
 	// `<name>@verified` as the container its own `billet images pull` made from
-	// billet's published guest image of that name and proved (ADR-035).
+	// billet's published guest image of that name and proved (ADR-037).
 	//
 	// NOTHING NEW ON THE WIRE: the tier's image travels as it always did. CHECKED
 	// WHERE A LAUNCH IS SENT, because an older node hands `<name>@verified` to

@@ -33,6 +33,8 @@ func harnessHost() app.Host {
 type assembled struct {
 	ctl  *app.Controller
 	wire *app.ServingWire
+	// edge is the edge the controller serves, its address nil without one.
+	edge *app.ServingEdge
 	// close stops the wire, joins the controller's loops and closes the
 	// ledger, which the next incarnation over the same directory needs.
 	// Idempotent; the cleanup calls it too.
@@ -139,6 +141,12 @@ func (c *assembled) schedule(t *testing.T, opts app.ScheduleOptions) *app.Schedu
 	published, err := c.ctl.PublishAuthority(t.Context(), c.wire)
 	if err != nil {
 		t.Fatalf("PublishAuthority: %v", err)
+	}
+
+	// THE EDGE, WHERE runServer SERVES IT: nothing without server.edge.
+	c.edge, err = c.ctl.ServeEdge(t.Context())
+	if err != nil {
+		t.Fatalf("ServeEdge: %v", err)
 	}
 
 	scheduler, err := c.ctl.Schedule(c.wire, published, opts)
