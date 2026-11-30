@@ -19,7 +19,7 @@ const (
 	theWorkspaceID    = "0123456789abcdef0123456789abcdef"
 	theCheckout       = workspaceVolumePrefix + theWorkspaceID
 	theCheckoutDevice = "/dev/rbd9"
-	theCheckoutBytes  = int64(32 << 30)
+	theCheckoutBytes  = int64(40 << 30) // not the configured size, which the guest is never told
 )
 
 func (d *fakeDisk) volumeCall(call string, err error) error {
@@ -216,7 +216,7 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		}
 	}
 
-	if want := []string{"resumed", "cache0 /cache0", "signal 34359738368"}; !slices.Equal(order, want) {
+	if want := []string{"resumed", "cache0 /cache0", "signal 42949672960"}; !slices.Equal(order, want) {
 		t.Errorf("the checkout went in as %q, want %q", order, want)
 	}
 
@@ -280,7 +280,7 @@ func TestALaunchAskedAgainFinishesWithoutRestoringOrSwapping(t *testing.T) {
 		switch {
 		case p.path == "/drives/cache0":
 			swaps++
-		case p.path == "/mmds" && checkoutSignal(p) == "34359738368":
+		case p.path == "/mmds" && checkoutSignal(p) == "42949672960":
 			signals++
 		}
 	}

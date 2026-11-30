@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -630,5 +631,64 @@ func TestEveryCreateOfALostUnsharedGoldenIsRefused(t *testing.T) {
 
 	if n := wire.count(nodeapi.CommandGoldenFetch); n != 0 {
 		t.Fatalf("a golden no store shares was fetched %d times", n)
+	}
+}
+
+// A WORKSPACE IS RECORDED WITH ITS NETWORK AND LAUNCHED WITH IT (#976): one whose request
+// names none gets the configured one, which every launch command carries; one that asks
+// for more than the configured one, by an entry or a preview port, is refused before
+// anything is recorded.
+func TestAWorkspaceIsCreatedWithinTheConfiguredNetworkAndLaunchedWithIt(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	recorded, err := workspace.ParseNetwork(ws.Network)
+	if err != nil || len(recorded.Allow) != 0 || len(recorded.PreviewPorts) != 0 {
+		t.Fatalf("a workspace naming no network was recorded with %+v (%v), want the configured empty list",
+			recorded, err)
+	}
+
+	wire.mu.Lock()
+	var launches []nodeapi.WorkspaceCommand
+	for _, c := range wire.asked {
+		if c.Kind == nodeapi.CommandWorkspaceLaunch {
+			launches = append(launches, *c.Workspace)
+		}
+	}
+	wire.mu.Unlock()
+
+	if len(launches) == 0 {
+		t.Fatal("the workspace was never launched")
+	}
+
+	for _, l := range launches {
+		if l.Network == nil || l.Network.Allow == nil || len(l.Network.Allow) != 0 {
+			t.Errorf("a launch carried network %+v, want the recorded empty list", l.Network)
+		}
+	}
+
+	before, err := a.OpenWorkspaces(ctx)
+	if err != nil {
+		t.Fatalf("OpenWorkspaces: %v", err)
+	}
+
+	for name, network := range map[string]workspace.Network{
+		"an entry outside it": {Allow: []string{"example.com"}},
+		"a port outside it":   {PreviewPorts: []uint16{8080}},
+	} {
+		_, err := ctl.Create(ctx, workspacectl.CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "wider", GoldenID: ws.GoldenID,
+			By: "test", Network: &network,
+		})
+		if !errors.Is(err, alloc.ErrWorkspaceRefused) {
+			t.Errorf("%s: Create = %v, want ErrWorkspaceRefused", name, err)
+		}
+	}
+
+	if after, err := a.OpenWorkspaces(ctx); err != nil || len(after) != len(before) {
+		t.Errorf("a refused create recorded a workspace: %d open, was %d (%v)", len(after), len(before), err)
 	}
 }
