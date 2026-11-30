@@ -1,6 +1,6 @@
 # Signing in with a sign-in GitHub App
 
-Measured 2026-11-29, except where a row says not yet. This record is where [ADR-035](../decisions/adr-035-sign-in.md)'s facts about GitHub are pinned to what GitHub answered.
+Measured 2026-11-29, except where a row says not yet. This record is where [ADR-036](../decisions/adr-036-sign-in.md)'s facts about GitHub are pinned to what GitHub answered.
 
 ## What was measured, and how
 
@@ -23,7 +23,7 @@ A throwaway program ran GitHub's web flow with PKCE against `billet-testbed-sign
 | `GET /user` | 200 with the person's `login` and `id`. |
 | `GET /user/installations` | 200 with one installation, `billet-testbed`'s, with `permissions: {"metadata": "read"}` and a `total_count`. |
 | `GET /user/installations/{id}/repositories` | 200 with all four of the organisation's repositories, three private and one public, and `total_count` 4. |
-| `GET /user/memberships/orgs/billet-testbed` | 403 "Resource not accessible by integration": a sign-in App with only metadata cannot read a membership, so who may see what is read from the installation's repositories, as ADR-035 decided. |
+| `GET /user/memberships/orgs/billet-testbed` | 403 "Resource not accessible by integration": a sign-in App with only metadata cannot read a membership, so who may see what is read from the installation's repositories, as ADR-036 decided. |
 | A second authorisation after consent | No prompt: the browser came straight back to the callback with a code. |
 | A refresh | 200 with a new access token and a new refresh token, both different. |
 | The access token from before a refresh | 401 "Bad credentials": a refresh revokes the token it replaces, so billet keeps the refreshed token the moment it arrives. |

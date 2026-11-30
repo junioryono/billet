@@ -1,5 +1,5 @@
 // Package oidc is the control plane's trust in an OpenID Connect issuer it is
-// configured with (ADR-035): verifying a token the issuer signed, and signing a
+// configured with (ADR-036): verifying a token the issuer signed, and signing a
 // person in through the issuer in a browser. It is generic: no provider is
 // named, and nothing a provider adds beyond OpenID Connect Discovery and the
 // authorization code flow with PKCE is read.

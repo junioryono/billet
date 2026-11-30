@@ -48,7 +48,7 @@ func Generate(root string) ([]byte, error) {
 	return openapi.Generate(openapi.Document{
 		Title:   "billet control plane API",
 		Version: "1",
-		Description: "What the app, and programs acting for a person, read from a billet control plane (ADR-034). " +
+		Description: "What the app, and programs acting for a person, read from a billet control plane (ADR-035). " +
 			"Every route answers only for the repositories the caller may see; a job in another is answered as " +
 			"one that does not exist.",
 		Routes:        out,

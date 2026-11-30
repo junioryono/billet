@@ -1,6 +1,6 @@
 // Command openapigen writes internal/api/openapi.json, the control plane API's
 // OpenAPI document, from internal/api's routes and the Go types they answer with
-// (ADR-034). The app's client is generated from that document.
+// (ADR-035). The app's client is generated from that document.
 //
 // COMMITTED RATHER THAN BUILT AT RELEASE TIME, as internal/notices is: the
 // binary embeds the file and serves it at /api/v1/openapi.json. The test beside

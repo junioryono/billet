@@ -8,7 +8,7 @@ import (
 )
 
 // WithheldFromReaders is every member of a Record a person authorised for the
-// job's repository is not shown (ADR-034), as dotted paths through objects and
+// job's repository is not shown (ADR-035), as dotted paths through objects and
 // the arrays between them, each because it can belong to another job, names the
 // deployment's own machinery rather than the job, or is the operator's alone:
 //

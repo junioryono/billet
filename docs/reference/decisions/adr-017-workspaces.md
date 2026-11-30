@@ -163,7 +163,7 @@ Only the start of sign-in is anonymous. Every other public request carries the a
 - the MCP endpoint;
 - attach, which requires control-plane authentication, workspace authorisation and an allowlisted control-plane `Origin`, and which a preview session can never authorise.
 
-Everything else stays where it is. A team that wants all five private puts the control plane behind its own network. (2026-11-29: [ADR-034](adr-034-control-plane-api.md) permits the edge itself, off by default and served by the controller, for the sign-in flow and a sixth endpoint, the HTTP API; the other four join that listener when this record is accepted.) An MCP client that connects from its own cloud cannot then reach the MCP endpoint, which the team accepts or exposes alone.
+Everything else stays where it is. A team that wants all five private puts the control plane behind its own network. (2026-11-29: [ADR-035](adr-035-control-plane-api.md) permits the edge itself, off by default and served by the controller, for the sign-in flow and a sixth endpoint, the HTTP API; the other four join that listener when this record is accepted.) An MCP client that connects from its own cloud cannot then reach the MCP endpoint, which the team accepts or exposes alone.
 
 **Workspaces are trusted-only and Firecracker-only.** The code in a workspace is written live by an agent and pulls dependencies from the internet, and a person attaches to it, so it needs the jailer's boundary and a trusted classification. A workspace is refused on a backend or tier that cannot give both. Attach is never offered on an untrusted tier, which is also #28's rule for SSH into a job.
 

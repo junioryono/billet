@@ -1,5 +1,5 @@
 // Package openapi writes the control plane API's OpenAPI document from the Go
-// types the API answers with (ADR-034), and checks a JSON answer against it.
+// types the API answers with (ADR-035), and checks a JSON answer against it.
 //
 // THE TYPES ARE THE SCHEMA, AND THE DOCUMENT IS GENERATED FROM THEM: a document
 // written by hand would be a second copy of every field. scripts/openapigen

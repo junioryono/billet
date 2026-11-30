@@ -16,7 +16,7 @@ import (
 )
 
 // live is a standing session this process holds the grant of, and for a GitHub
-// person their token, which lives nowhere else (ADR-035): a session whose live
+// person their token, which lives nowhere else (ADR-036): a session whose live
 // entry this process does not hold, as after a restart, is asked to sign in
 // again rather than trusted on its row alone.
 type live struct {

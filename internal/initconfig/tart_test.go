@@ -73,7 +73,7 @@ func TestTheDefaultTartImagesAreTheOnesThatWereMeasured(t *testing.T) {
 			"iOS build ran in", DefaultTartMacOSImage)
 	}
 
-	if DefaultTartLinuxImage != "ghcr.io/cirruslabs/ubuntu-runner-arm64:latest" {
+	if DefaultTartLinuxImage != "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04" {
 		t.Errorf("the default Linux image is %q; the measured one is the -runner- guest, and "+
 			"the plain `ubuntu` image carries neither the Actions runner nor Docker",
 			DefaultTartLinuxImage)
@@ -764,6 +764,35 @@ func TestGenerateTartWritesNothingTheBackendRefuses(t *testing.T) {
 		if tier.Intercept {
 			t.Errorf("tier %q enables the cache interception a tart guest has no proxy for",
 				tier.Label)
+		}
+	}
+}
+
+// A MAC LABEL NAMES THE RELEASE ITS IMAGE BOOTS, and nothing it cannot read off
+// the image's name.
+func TestATartLabelNamesTheReleaseItsImageBoots(t *testing.T) {
+	for image, want := range map[string]string{
+		"ghcr.io/cirruslabs/macos-tahoe-xcode:latest":       "billet-4vcpu-macos-26",
+		"ghcr.io/cirruslabs/macos-golden-gate-xcode:latest": "billet-4vcpu-macos-27",
+		"ghcr.io/cirruslabs/macos-sequoia-base:latest":      "billet-4vcpu-macos-15",
+		"ghcr.io/cirruslabs/macos-runner:sonoma":            "billet-4vcpu-macos-14",
+		"registry.example/our-mac@sha256:abc":               "billet-4vcpu-macos",
+		"registry.example/macos-tahoe-xcode:sonoma":         "billet-4vcpu-macos",
+		"registry.example:5000/macos-tahoe-xcode:tahoe":     "billet-4vcpu-macos-26",
+	} {
+		if got := tartMacOSLabel(4, image); got != want {
+			t.Errorf("tartMacOSLabel(4, %q) = %q, want %q", image, got, want)
+		}
+	}
+
+	for image, want := range map[string]string{
+		"ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04":  "billet-4vcpu-ubuntu-2404-arm",
+		"ghcr.io/cirruslabs/ubuntu-runner-arm64:22.04":  "billet-4vcpu-ubuntu-2204-arm",
+		"ghcr.io/cirruslabs/ubuntu-runner-arm64:latest": "billet-4vcpu-linux-arm",
+		"ghcr.io/cirruslabs/debian:trixie":              "billet-4vcpu-linux-arm",
+	} {
+		if got := tartLinuxLabel(4, image); got != want {
+			t.Errorf("tartLinuxLabel(4, %q) = %q, want %q", image, got, want)
 		}
 	}
 }

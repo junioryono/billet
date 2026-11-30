@@ -1,6 +1,6 @@
 # The edge: sign-in and the API
 
-The edge is the control plane's listener for browsers and programs: people sign in on it, and the app and programs read the HTTP API through it ([ADR-034](../reference/decisions/adr-034-control-plane-api.md), [ADR-035](../reference/decisions/adr-035-sign-in.md)). It is off unless `server.edge` names it, it is served by the controller only, and it serves nothing else of billet's.
+The edge is the control plane's listener for browsers and programs: people sign in on it, and the app and programs read the HTTP API through it ([ADR-035](../reference/decisions/adr-035-control-plane-api.md), [ADR-036](../reference/decisions/adr-036-sign-in.md)). It is off unless `server.edge` names it, it is served by the controller only, and it serves nothing else of billet's.
 
 ## What it serves
 

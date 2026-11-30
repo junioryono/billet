@@ -2595,7 +2595,7 @@
     }
   },
   "info": {
-    "description": "What the app, and programs acting for a person, read from a billet control plane (ADR-034). Every route answers only for the repositories the caller may see; a job in another is answered as one that does not exist.",
+    "description": "What the app, and programs acting for a person, read from a billet control plane (ADR-035). Every route answers only for the repositories the caller may see; a job in another is answered as one that does not exist.",
     "title": "billet control plane API",
     "version": "1"
   },

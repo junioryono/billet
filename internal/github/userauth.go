@@ -15,7 +15,7 @@ import (
 )
 
 // A person signs in to the control plane's edge with the deployment's sign-in
-// App (ADR-035): an App with no permissions beyond metadata, installed on every
+// App (ADR-036): an App with no permissions beyond metadata, installed on every
 // owner or repository the deployment serves, whose user authorisation answers
 // which of those repositories the person may see. This file is that App's user
 // half: the authorisation code exchange, the refresh, and the reads made with

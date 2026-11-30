@@ -47,8 +47,13 @@ func inlineScript(s string) string {
 // inline style is allowed, and the one script runs only because its hash is
 // named here, so no string a workflow chose can become a script even if it
 // escaped its element.
-func jobPagePolicy() string {
-	sum := sha256.Sum256([]byte(jobPageScript))
+func jobPagePolicy() string { return inlineScriptPolicy(jobPageScript) }
+
+// inlineScriptPolicy is the Content-Security-Policy of a page whose one script
+// is script, inline: nothing may be fetched, inline style is allowed, and only
+// that script runs.
+func inlineScriptPolicy(script string) string {
+	sum := sha256.Sum256([]byte(script))
 
 	return "default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" +
 		base64.StdEncoding.EncodeToString(sum[:]) + "'; base-uri 'none'; form-action 'none'"
@@ -535,20 +540,40 @@ func destinationsSection(rec alloc.JobRecord, m *alloc.RecordedUsage, names map[
 	return out
 }
 
-// jobPageDocument is what the template renders: the page and its assets.
+// jobPageFrame is what a page says around the job: the link back to the site
+// it is part of, and what rendered it from what.
+type jobPageFrame struct {
+	// Back is the relative link to the site's index, empty for a page of its
+	// own, which links nowhere.
+	Back string
+	// Command is the command the footer names, and FromGitHub whether the page
+	// read GitHub's record of the run as well as the ledger.
+	Command    string
+	FromGitHub bool
+}
+
+// jobPageDocument is what the template renders: the page, its frame and its
+// assets.
 type jobPageDocument struct {
 	Page   jobPage
+	Frame  jobPageFrame
 	Policy string
 	Style  template.CSS
 	Script template.JS
 }
 
-// renderJobPage writes the page as one HTML document. Every string in it is
-// escaped by html/template for where it lands; the style sheet and the script
-// are the embedded ones, inserted as written so the script's hash holds.
+// renderJobPage writes the page as `billet jobs show --html` prints it.
 func renderJobPage(w io.Writer, page jobPage) error {
+	return renderJobPageIn(w, page, jobPageFrame{Command: "billet jobs show --html", FromGitHub: true})
+}
+
+// renderJobPageIn writes the page as one HTML document in its frame. Every
+// string in it is escaped by html/template for where it lands; the style sheet
+// and the script are the embedded ones, inserted as written so the script's
+// hash holds.
+func renderJobPageIn(w io.Writer, page jobPage, frame jobPageFrame) error {
 	if err := jobPageTemplate.Execute(w, jobPageDocument{
-		Page: page, Policy: jobPagePolicy(),
+		Page: page, Frame: frame, Policy: jobPagePolicy(),
 		Style:  template.CSS(jobPageStyle),
 		Script: template.JS(jobPageScript),
 	}); err != nil {

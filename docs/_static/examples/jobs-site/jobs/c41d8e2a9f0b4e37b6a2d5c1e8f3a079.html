@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; script-src &#39;sha256-PrxRphIp&#43;kqln6TNmnjhViHKgFObcycrcvXeglvOFjs=&#39;; base-uri &#39;none&#39;; form-action &#39;none&#39;">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>billet job c41d8e2a9f0b4e37b6a2d5c1e8f3a079</title>
+<style>:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --rule: #d1d9e0;
+  --panel: #f6f8fa;
+  --band0: #eef1f4;
+  --band1: #e3e8ee;
+  --gap: #cf222e;
+  --focus: #fff1c2;
+  --a: #1f6feb;
+  --b: #bf6c00;
+  --limit: #cf222e;
+  --ok: #1a7f37;
+  --bad: #cf222e;
+  --other: #59636e;
+  --c: #6e7781;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --fg: #e6edf3;
+    --muted: #9198a1;
+    --rule: #3d444d;
+    --panel: #151b23;
+    --band0: #1b222c;
+    --band1: #232b36;
+    --gap: #f85149;
+    --focus: #4a3b07;
+    --a: #4493f8;
+    --b: #e3a13b;
+    --limit: #f85149;
+    --ok: #3fb950;
+    --bad: #f85149;
+    --other: #9198a1;
+    --c: #8b949e;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 72rem;
+  padding: 1.5rem 1rem 3rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+h1 { font-size: 1.6rem; margin: 0 0 .25rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.15rem; margin: 2rem 0 .5rem; padding-bottom: .25rem; border-bottom: 1px solid var(--rule); }
+h3 { font-size: 1rem; margin: 1.25rem 0 .25rem; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+.kicker { margin: 0; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; font-size: .75rem; }
+.result { display: inline-block; margin: .25rem 0 1rem; padding: .1rem .6rem; border-radius: 1rem; font-weight: 600; border: 1px solid currentColor; }
+.ok { color: var(--ok); }
+.bad { color: var(--bad); }
+.other { color: var(--other); }
+.fields { display: grid; grid-template-columns: max-content 1fr; gap: .15rem 1rem; margin: 0; }
+.fields dt { color: var(--muted); }
+.fields dd { margin: 0; overflow-wrap: anywhere; }
+.note { color: var(--muted); font-size: .9em; }
+.why { padding: .5rem .75rem; background: var(--panel); border-left: 3px solid var(--rule); overflow-wrap: anywhere; }
+.unmeasured { color: var(--muted); font-style: italic; }
+.timeline { list-style: none; padding: 0; margin: 0; }
+.timeline li { display: grid; grid-template-columns: minmax(10rem, 22rem) 6rem 5rem 1fr; gap: .5rem; align-items: center; padding: .1rem 0; }
+.timeline button { text-align: left; font: inherit; color: var(--fg); background: none; border: 1px solid transparent; border-radius: 4px; padding: .1rem .35rem; cursor: pointer; overflow-wrap: anywhere; }
+.timeline button:hover:not([disabled]), .timeline button[aria-pressed="true"] { border-color: var(--rule); background: var(--focus); }
+.timeline button[disabled] { cursor: default; }
+.timeline .n { color: var(--muted); display: inline-block; min-width: 1.5rem; }
+.timeline .outcome { font-size: .85em; }
+.timeline .took { color: var(--muted); font-variant-numeric: tabular-nums; }
+.bar { width: 100%; height: .7rem; background: var(--panel); }
+.bar rect { fill: currentColor; }
+.chart { margin: 1rem 0; }
+.chart figcaption { font-weight: 600; }
+.key { font-weight: 400; font-size: .85em; margin-left: .5rem; }
+.key::before { content: ""; display: inline-block; width: .9rem; height: 3px; margin-right: .3rem; vertical-align: middle; background: currentColor; }
+.key.a { color: var(--a); }
+.key.b { color: var(--b); }
+.plot { position: relative; padding: 1.1rem 0 1.2rem; }
+.plot svg { display: block; width: 100%; height: 9rem; background: var(--panel); border: 1px solid var(--rule); }
+.plot .top, .plot .x0, .plot .x1 { position: absolute; font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.plot .top { top: 0; left: 0; }
+.plot .x0 { bottom: 0; left: 0; }
+.plot .x1 { bottom: 0; right: 0; }
+.plot.strip { padding-top: 0; }
+.plot.strip svg { height: 1.25rem; }
+.gap { fill: var(--gap); }
+.band0 { fill: var(--band0); }
+.band1 { fill: var(--band1); }
+rect.on { fill: var(--focus); }
+.line { fill: none; stroke-width: 1.5; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.line.a { stroke: var(--a); }
+.line.b { stroke: var(--b); }
+.limit { stroke: var(--limit); stroke-width: 1; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+#whole { font: inherit; font-size: .85em; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: .25rem .5rem; border-bottom: 1px solid var(--rule); vertical-align: top; }
+thead th { color: var(--muted); font-weight: 600; white-space: nowrap; }
+tbody th { font-weight: 400; overflow-wrap: anywhere; }
+td.none, tr.qualifier td { color: var(--muted); font-size: .9em; }
+.unverified { padding: .5rem .75rem; border: 1px solid var(--b); border-left-width: 4px; font-weight: 600; }
+.key.c { color: var(--c); }
+.line.c { stroke: var(--c); stroke-dasharray: 2 2; }
+tr.group th { padding-top: .75rem; font-weight: 600; overflow-wrap: anywhere; }
+footer { margin-top: 2.5rem; color: var(--muted); font-size: .85em; }
+</style>
+</head>
+<body>
+<nav class="site"><a href="../index.html">All jobs on this site</a></nav>
+<header>
+<p class="kicker">billet job</p>
+<h1>lint</h1>
+<p class="result other">canceled</p>
+<dl class="fields">
+<dt>repository</dt><dd>acme/web</dd>
+<dt>workflow</dt><dd>acme/web/.github/workflows/ci.yml@refs/heads/main</dd>
+<dt>job</dt><dd>lint</dd>
+<dt>event</dt><dd>not recorded</dd>
+<dt>github job</dt><dd>not recorded</dd>
+<dt>run</dt><dd>4310</dd>
+<dt>request</dt><dd>none (a pooled lease&#39;s request is billet&#39;s own, not GitHub&#39;s)</dd>
+<dt>result</dt><dd>GitHub canceled; billet not recorded</dd>
+<dt>queued</dt><dd>2026-10-16T06:00:00.000000000Z</dd>
+<dt>assigned</dt><dd>not recorded</dd>
+<dt>started</dt><dd>2026-10-16T06:00:00.000000000Z</dd>
+<dt>finished</dt><dd>not recorded</dd>
+<dt>github times</dt><dd>queued 2026-10-16T05:59:57.000000000Z, assigned to the scale set not recorded, to a runner not recorded (GitHub&#39;s clock)</dd>
+<dt>waited</dt><dd>3s (at github unknown, for room unknown, to start unknown)</dd>
+<dt>runtime</dt><dd>still running; predicted 10m0s, the default, with nothing learned</dd>
+<dt>detail</dt><dd>kept</dd>
+<dt>tier</dt><dd>billet-2vcpu</dd>
+<dt>node</dt><dd>epyc-1</dd>
+<dt>provider</dt><dd>not recorded</dd>
+<dt>shape</dt><dd>2 vCPU, 8.0 GiB</dd>
+<dt>lease</dt><dd>c41d8e2a9f0b4e37b6a2d5c1e8f3a079</dd>
+<dt>phases</dt><dd>started     2026-10-16T06:00:00.000000000Z</dd>
+<dt>runner</dt><dd>not recorded, instance billet-c41d8e2a9f0b4e37b6a2d5c1e8f3a079</dd>
+<dt>held by</dt><dd>not recorded</dd>
+<dt>failure</dt><dd>none recorded</dd>
+<dt>caches</dt><dd>image not observed, actions not observed, sticky not observed, git not observed, bazel not observed, go not observed, npm not observed</dd>
+</dl>
+</header>
+
+<section id="steps">
+<h2>Steps</h2>
+<p class="why">no GitHub job is recorded for this lease, so there are no steps to read</p>
+</section>
+
+<section id="charts">
+<h2>Usage over the job</h2>
+<p class="why">nothing is drawn, because the usage report came with no series</p>
+</section>
+
+<section id="step-usage">
+<h2>Usage by step</h2>
+<p class="why">no GitHub job is recorded for this lease, so there are no steps to read</p>
+</section>
+
+<section id="usage">
+<h2>What the host measured</h2>
+<p>measured by the host epyc-1, 10 samples every 1s over 40s</p>
+<p>The series: not placed on the host&#39;s clock, because the usage report came with no series.</p>
+<dl class="fields">
+<dt>cpu</dt><dd>user 21.0s, system 4.0s</dd>
+<dt>vmm split</dt><dd>guest vCPUs 0.0s, VMM 0.0s</dd>
+<dt>memory</dt><dd>peak 900.0 MiB, oom kills 0</dd>
+<dt>disk</dt><dd>read 0 B, written 0 B (host io, not the guest&#39;s page cache)</dd>
+<dt>network</dt><dd>received 0 B, sent 0 B (the guest&#39;s view)</dd>
+<dt>stalled</dt><dd>cpu 0.0s, memory 0.0s (full 0.0s), io 0.0s (full 0.0s)</dd>
+<dt>energy</dt><dd>410.0 J active, 120.0 J idle (package RAPL, a model rather than a meter)</dd>
+</dl>
+<h3>Hardware counters</h3>
+<dl class="fields">
+<dt>counters</dt><dd class="unmeasured">not measured</dd>
+</dl>
+</section>
+
+<section id="destinations">
+<h2>Destinations</h2>
+<p class="why">Destinations not measured (node.monitoring.flows, on a firecracker node).</p>
+</section>
+
+<section id="egress">
+<h2>Network</h2>
+<dl class="fields">
+<dt>egress</dt><dd>no report recorded (one arrives as the job&#39;s compute goes, from a firecracker node with node.monitoring.flows on or a tier with network.egress)</dd>
+</dl>
+</section>
+
+<section id="guest">
+<h2>What the job's own VM reported</h2>
+<p class="why">no report recorded (the node had node.monitoring.guest off, or is older than wire 29; a job still running has none yet, since the node sends it as the compute is destroyed)</p>
+</section>
+
+<footer>Rendered by <code>billet jobs site</code> from the ledger. Read-only: the page fetches nothing.</footer>
+<script>(function () {
+  "use strict";
+  var charts = document.querySelectorAll("svg[data-chart]");
+  var steps = document.querySelectorAll("button[data-key]");
+  var whole = document.getElementById("whole");
+  var label = document.getElementById("focus");
+  if (!whole || !label || charts.length === 0) {
+    return;
+  }
+  var origin = Number(whole.getAttribute("data-origin"));
+  var scale = Number(whole.getAttribute("data-width")) / Number(whole.getAttribute("data-to"));
+  function pad(n) {
+    return n < 10 ? "0" + n : String(n);
+  }
+  function offset(ms) {
+    var s = Math.round(ms / 1000);
+    var h = Math.floor(s / 3600);
+    var m = Math.floor(s / 60) % 60;
+    s %= 60;
+    return "+" + (h > 0 ? h + "h" + pad(m) + "m" : m + "m") + pad(s) + "s";
+  }
+  function focus(from, to, text, key) {
+    for (var i = 0; i < charts.length; i++) {
+      var svg = charts[i];
+      svg.setAttribute("viewBox", from + " 0 " + Math.max(to - from, 1) + " 100");
+      svg.parentNode.querySelector(".x0").textContent = offset(origin + from * scale);
+      svg.parentNode.querySelector(".x1").textContent = offset(origin + to * scale);
+      var bands = svg.querySelectorAll("rect[data-key]");
+      for (var j = 0; j < bands.length; j++) {
+        bands[j].classList.toggle("on", bands[j].getAttribute("data-key") === key);
+      }
+    }
+    for (var k = 0; k < steps.length; k++) {
+      steps[k].setAttribute("aria-pressed", String(steps[k].getAttribute("data-key") === key));
+    }
+    label.textContent = text;
+  }
+  function choose(event) {
+    var b = event.currentTarget;
+    focus(Number(b.getAttribute("data-from")), Number(b.getAttribute("data-to")),
+      "Showing step " + b.getAttribute("data-step") + ".", b.getAttribute("data-key"));
+  }
+  for (var i = 0; i < steps.length; i++) {
+    steps[i].addEventListener("click", choose);
+  }
+  whole.addEventListener("click", function () {
+    focus(Number(whole.getAttribute("data-from")), Number(whole.getAttribute("data-to")), "Showing the whole series.", null);
+  });
+})();
+</script>
+</body>
+</html>

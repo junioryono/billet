@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// EdgeConfig is the control plane's edge (ADR-034): the one listener a browser
+// EdgeConfig is the control plane's edge (ADR-035): the one listener a browser
 // or a program reaches it on, which serves sign-in and the API. Absent, nothing
 // is served: there is no default address.
 type EdgeConfig struct {
@@ -39,7 +39,7 @@ type EdgeConfig struct {
 	// is read again from GitHub, a Go duration between 30s and the session's
 	// lifetime; absent, 5m.
 	AuthorizationRecheck string `yaml:"authorization_recheck,omitempty"`
-	// GitHub signs people in with the deployment's sign-in App (ADR-035).
+	// GitHub signs people in with the deployment's sign-in App (ADR-036).
 	GitHub *EdgeGitHubConfig `yaml:"github,omitempty"`
 	// OIDC names the issuers whose tokens the edge accepts, and through which it
 	// may sign people in.

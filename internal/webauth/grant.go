@@ -11,7 +11,7 @@ import (
 // Kind is how a request's person or program was authenticated.
 type Kind string
 
-// The ways a request is authenticated (ADR-035).
+// The ways a request is authenticated (ADR-036).
 const (
 	// KindGitHub is a person signed in with the deployment's sign-in App.
 	KindGitHub Kind = "github"

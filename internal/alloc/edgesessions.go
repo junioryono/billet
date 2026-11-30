@@ -19,7 +19,7 @@ var ErrEdgeSessionNotFound = errors.New("no such session")
 // EdgeSessionKind is how a session's person was signed in.
 type EdgeSessionKind string
 
-// The ways a person signs in (ADR-035).
+// The ways a person signs in (ADR-036).
 const (
 	EdgeSessionGitHub EdgeSessionKind = "github"
 	EdgeSessionOIDC   EdgeSessionKind = "oidc"

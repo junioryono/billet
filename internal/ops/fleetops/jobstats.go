@@ -249,20 +249,43 @@ func buildJobStats(ctx context.Context, a *alloc.Allocator, q statsQuery) (jobSt
 		return jobStats{}, err
 	}
 
-	out := jobStats{By: q.By, Repo: q.Repo, From: from, Until: q.Now, PreviousFrom: previousFrom,
-		Partial: partial, PreviousPartial: previousPartial}
-	current, previous = factsOfRepo(current, q.Repo), factsOfRepo(previous, q.Repo)
-	out.Groups = statsGroupsOf(q.By, from, current, previous)
-
-	return out, nil
+	return jobStatsOf(q, statsFacts{current: current, previous: previous, partial: partial,
+		previousPartial: previousPartial}), nil
 }
 
+// statsFacts is what one report reads: both windows' jobs, every repository's,
+// and whether each read left jobs out.
+type statsFacts struct {
+	current, previous        []alloc.JobFact
+	partial, previousPartial bool
+}
+
+// jobStatsOf groups the jobs already read for q, so several reports over one
+// window are over one read of it.
+func jobStatsOf(q statsQuery, f statsFacts) jobStats {
+	from := q.Now.Add(-q.Window)
+	out := jobStats{By: q.By, Repo: q.Repo, From: from, Until: q.Now, PreviousFrom: from.Add(-q.Window),
+		Partial: f.partial, PreviousPartial: f.previousPartial}
+	out.Groups = statsGroupsOf(q.By, from, factsOfRepo(f.current, q.Repo), factsOfRepo(f.previous, q.Repo))
+
+	return out
+}
+
+// factsOfRepo is the facts of one repository, every repository's when repo is
+// empty. It never changes facts, which several reports may group.
 func factsOfRepo(facts []alloc.JobFact, repo string) []alloc.JobFact {
 	if repo == "" {
 		return facts
 	}
 
-	return slices.DeleteFunc(facts, func(f alloc.JobFact) bool { return !strings.EqualFold(f.Repo, repo) })
+	var out []alloc.JobFact
+	for i := range facts {
+		if strings.EqualFold(facts[i].Repo, repo) {
+			out = append(out, facts[i])
+		}
+	}
+
+	return out
 }
 
 // statsKey is the group one job belongs to. A job name is the workflow's to choose
@@ -817,6 +840,18 @@ func statsPartial(r *jobStats) string {
 	return ""
 }
 
+// statsNone is what a report with no group says. AN EMPTY PARTIAL READ IS
+// COULD-NOT-TELL: the jobs a --repo asks for may all be among the oldest, which
+// were not read.
+func statsNone(r *jobStats) string {
+	if r.Partial || r.PreviousPartial {
+		return "no job was read in either window that this report counts: a window holds more jobs than one " +
+			"report reads, and its oldest were left out"
+	}
+
+	return "no job started in either window"
+}
+
 // renderJobStats writes the report for a person.
 func renderJobStats(w io.Writer, r jobStats) {
 	fmt.Fprintf(w, "jobs that started from %s to %s, %s, against %s to %s\n", statsTime(r.From), statsTime(r.Until),
@@ -826,7 +861,7 @@ func renderJobStats(w io.Writer, r jobStats) {
 		fmt.Fprintln(w, partial)
 	}
 	if len(r.Groups) == 0 {
-		fmt.Fprintln(w, "\nno job started in either window")
+		fmt.Fprintln(w, "\n"+statsNone(&r))
 	}
 
 	for i := range r.Groups {
@@ -857,7 +892,14 @@ const jobStatsPagePolicy = "default-src 'none'; style-src 'unsafe-inline'; base-
 type statsPageGroup struct {
 	Heading string
 	Rows    []statsRow
+	// Jobs is the relative link to the group's jobs on the site the page is part
+	// of, and JobsText says how many of them it lists; both empty off a site, and
+	// Jobs empty when the site lists none of them.
+	Jobs, JobsText string
 }
+
+// statsPageLink is one link of a site's navigation.
+type statsPageLink struct{ Href, Label string }
 
 // statsPageDocument is what the template renders, already worded.
 type statsPageDocument struct {
@@ -865,12 +907,30 @@ type statsPageDocument struct {
 	Style           template.CSS
 	Heading, Covers string
 	Partial         string
-	Groups          []statsPageGroup
+	// Empty is what the page says when no group is in it.
+	Empty string
+	// Nav is the site's other pages, empty for a page of its own.
+	Nav    []statsPageLink
+	Groups []statsPageGroup
 }
 
-// renderJobStatsPage writes the report as one HTML document. Every string in it is
-// escaped by the template, and the style is the embedded one.
+// statsPageSite is what a report's page says when it is part of a site: its
+// navigation, and each group's link to its jobs there.
+type statsPageSite struct {
+	nav   []statsPageLink
+	group func(g *statsGroup) (href, text string)
+}
+
+// renderJobStatsPage writes the report as one HTML document, as `billet jobs
+// stats --html` prints it.
 func renderJobStatsPage(w io.Writer, r jobStats) error {
+	return renderJobStatsPageIn(w, r, nil)
+}
+
+// renderJobStatsPageIn writes the report as one HTML document, part of a site
+// when site is not nil. Every string in it is escaped by the template, and the
+// style is the embedded one.
+func renderJobStatsPageIn(w io.Writer, r jobStats, site *statsPageSite) error {
 	doc := statsPageDocument{
 		Policy: jobStatsPagePolicy,
 		Style:  template.CSS(jobStatsPageStyle),
@@ -878,9 +938,18 @@ func renderJobStatsPage(w io.Writer, r jobStats) error {
 			statsTime(r.Until), statsScope(&r), statsTime(r.PreviousFrom), statsTime(r.From)),
 		Covers: statsCovers, Partial: statsPartial(&r),
 	}
+	none := statsNone(&r)
+	doc.Empty = strings.ToUpper(none[:1]) + none[1:] + "."
+	if site != nil {
+		doc.Nav = site.nav
+	}
 	for i := range r.Groups {
 		g := &r.Groups[i]
-		doc.Groups = append(doc.Groups, statsPageGroup{Heading: groupHeading(r.By, g), Rows: statsRows(g)})
+		group := statsPageGroup{Heading: groupHeading(r.By, g), Rows: statsRows(g)}
+		if site != nil {
+			group.Jobs, group.JobsText = site.group(g)
+		}
+		doc.Groups = append(doc.Groups, group)
 	}
 	if err := jobStatsPageTemplate.Execute(w, doc); err != nil {
 		return fmt.Errorf("render the job statistics page: %w", err)

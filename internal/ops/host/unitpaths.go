@@ -331,7 +331,7 @@ func serverPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need 
 	), edgePaths(cfg)...)
 }
 
-// edgePaths is what the controller's edge reads once it serves (ADR-034): its
+// edgePaths is what the controller's edge reads once it serves (ADR-035): its
 // certificate and key, and the files its sign-in secrets are read from. A secret
 // named by an environment variable is no path.
 func edgePaths(cfg *config.Config) []unitpath.Need {

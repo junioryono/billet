@@ -42,10 +42,22 @@ type jobSteps struct {
 	measured  *alloc.RecordedUsage
 }
 
+// jobRecordsOpener opens the client one job's GitHub record is read with: the
+// App of the target that served a job of tier in repo.
+type jobRecordsOpener func(ctx context.Context, tier, repo string) (github.JobRecords, error)
+
+// configJobRecords opens each job's client afresh from the configuration, as
+// one report of one job does.
+func configJobRecords(cfgPath string) jobRecordsOpener {
+	return func(ctx context.Context, tier, repo string) (github.JobRecords, error) {
+		return app.OpenJobRecords(ctx, cfgPath, tier, repo)
+	}
+}
+
 // readJobSteps asks GitHub for the steps of the job a lease ran, and places
 // the lease's series on wall time for them. It fails nothing: what it could not
 // learn is in what it returns.
-func readJobSteps(ctx context.Context, cfgPath string, a *alloc.Allocator, rec alloc.JobRecord,
+func readJobSteps(ctx context.Context, records jobRecordsOpener, a *alloc.Allocator, rec alloc.JobRecord,
 	measured *alloc.RecordedUsage,
 ) jobSteps {
 	out := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID)}
@@ -66,12 +78,12 @@ func readJobSteps(ctx context.Context, cfgPath string, a *alloc.Allocator, rec a
 
 	ctx, cancel := context.WithTimeout(ctx, stepsReadLimit)
 	defer cancel()
-	records, err := app.OpenJobRecords(ctx, cfgPath, rec.Tier, rec.Repo)
+	client, err := records(ctx, rec.Tier, rec.Repo)
 	if err != nil {
 		out.err = err
 		return out
 	}
-	out.job, out.err = records.RunnerJob(ctx, owner, repository, rec.StartedRun(), out.runner)
+	out.job, out.err = client.RunnerJob(ctx, owner, repository, rec.StartedRun(), out.runner)
 
 	return out
 }

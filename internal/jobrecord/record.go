@@ -1,6 +1,6 @@
 // Package jobrecord is one job's record as the ledger holds it: what
 // `billet jobs show --json` prints and what the control plane's API serves
-// (ADR-034). It is the one read path for both, so a field added for one reaches
+// (ADR-035). It is the one read path for both, so a field added for one reaches
 // the other, and the reports that word a job (the text report and its page)
 // read the same readers.
 //

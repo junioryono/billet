@@ -1,6 +1,6 @@
 // Package edge is the control plane's one listener for browsers and programs
-// (ADR-034): sign-in through the deployment's sign-in GitHub App or a configured
-// OpenID Connect issuer (ADR-035), sessions and their revocation, and the API it
+// (ADR-035): sign-in through the deployment's sign-in GitHub App or a configured
+// OpenID Connect issuer (ADR-036), sessions and their revocation, and the API it
 // mounts behind them.
 //
 // EVERY REQUEST BUT THE START OF SIGN-IN CARRIES ITS AUTHENTICATION, and every

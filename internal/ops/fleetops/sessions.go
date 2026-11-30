@@ -17,7 +17,7 @@ import (
 // sessionsListed bounds what `billet sessions list` reads.
 const sessionsListed = 1000
 
-// Sessions is the operator's view of who is signed in at the edge (ADR-035), and
+// Sessions is the operator's view of who is signed in at the edge (ADR-036), and
 // the way to end a session from the controller's host: the edge reads each
 // session's row at every request, so an end written here is refused on that
 // session's next request, and the edge's watch ends what it was running.

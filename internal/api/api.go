@@ -1,4 +1,4 @@
-// Package api is the control plane's HTTP API (ADR-034): what the app, and the
+// Package api is the control plane's HTTP API (ADR-035): what the app, and the
 // CLI and MCP acting for a person, read. The edge authenticates every request
 // before it reaches this package and puts the request's grant in its context;
 // this package authorises every request for what it names, from that grant, and

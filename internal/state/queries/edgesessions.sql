@@ -1,4 +1,4 @@
--- The sessions the edge hands out (migration 86, ADR-035). Nothing here is a
+-- The sessions the edge hands out (migration 86, ADR-036). Nothing here is a
 -- credential: the token and the CSRF token are kept as their SHA-256.
 
 -- name: CreateEdgeSession :exec

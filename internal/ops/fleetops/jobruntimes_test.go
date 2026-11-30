@@ -261,7 +261,8 @@ func TestJobsShowSaysWhyAJobWasNotPredicted(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if _, err := showJob(t.Context(), &out, a, unreadable, cfg, leases[0], false, false); err != nil {
+	noSteps := func(string) string { return "not read" }
+	if _, err := showJob(t.Context(), &out, a, unreadable, leases[0], jobShow{noSteps: noSteps}); err != nil {
 		t.Fatalf("a job whose prediction could not be read was not shown: %v", err)
 	}
 	if want := "runtime    ran 6m0s; not predicted: the history could not be read\n"; !strings.Contains(

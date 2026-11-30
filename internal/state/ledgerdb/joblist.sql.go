@@ -79,7 +79,7 @@ type ListJobSummariesRow struct {
 	MemoryPeakBytes int64
 }
 
-// The jobs a list shows: the control plane's API (ADR-034) pages through them,
+// The jobs a list shows: the control plane's API (ADR-035) pages through them,
 // newest first.
 // One page of the jobs billet was assigned in [@since, @until), newest
 // assignment first, at or before @upto and after the cursor (@after_queued_at,

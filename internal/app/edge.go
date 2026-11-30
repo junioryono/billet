@@ -49,7 +49,7 @@ type ServingEdge struct {
 // Addr is where the edge listens, nil when it does not.
 func (e *ServingEdge) Addr() net.Addr { return e.addr }
 
-// ServeEdge serves the edge (ADR-034) when server.edge names one: sign-in and the
+// ServeEdge serves the edge (ADR-035) when server.edge names one: sign-in and the
 // API, on a listener of its own, with the loops that end revoked sessions'
 // requests and forget old sessions. Only the controller serves it, because a
 // session is a ledger write the claim's fence holds.

@@ -774,7 +774,7 @@ linters:
         # bytes and never decode a guest number, so nothing they decide can rest on
         # one. internal/jobrecord decodes it too, because it builds the one job
         # record `billet jobs show --json` prints and the control plane's API
-        # serves (ADR-034), and it shows the report labelled as the guest's and
+        # serves (ADR-035), and it shows the report labelled as the guest's and
         # decides nothing from it; its own strict rule below keeps it to reads.
         # Tests may decode it anywhere. Measured at zero violations when it went
         # in, with a denied import from internal/nodeplane and internal/state
@@ -796,7 +796,7 @@ linters:
 
         # ONE JOB'S RECORD IS READ, NEVER WRITTEN. internal/jobrecord builds what
         # `billet jobs show --json` prints and the control plane's API serves
-        # (ADR-034), from the allocator's reads, so it may name the allocator, the
+        # (ADR-035), from the allocator's reads, so it may name the allocator, the
         # usage series, the guest's report it shows labelled as the guest's, the
         # energy model and the one byte formatter, and nothing that could reach
         # GitHub, a node or the command line.
@@ -829,9 +829,9 @@ linters:
             - "!${config-path}/internal/app/**"
           deny:
             - pkg: "github.com/junioryono/billet/internal/jobrecord$"
-              desc: "A job's record carries the guest's decoded report: only the command family that prints a job and the API that serves it read one (ADR-034)."
+              desc: "A job's record carries the guest's decoded report: only the command family that prints a job and the API that serves it read one (ADR-035)."
 
-        # THE EDGE'S WORDS ARE A LEAF (ADR-034, ADR-035). Who a request is for, what
+        # THE EDGE'S WORDS ARE A LEAF (ADR-035, ADR-036). Who a request is for, what
         # they may see, the secrets a browser holds and the checks on them: the edge,
         # the API and the assembly all name them, so they import nothing of billet's
         # and reach no network and no ledger.

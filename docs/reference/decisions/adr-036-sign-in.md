@@ -1,10 +1,10 @@
-# ADR-035: Signing in with a sign-in GitHub App, sessions as hashes, and trust in a configured issuer
+# ADR-036: Signing in with a sign-in GitHub App, sessions as hashes, and trust in a configured issuer
 
 Proposed, 2026-11-29. Issue #969. The GitHub behaviour it rests on was measured on 2026-11-29 for a member of the served organisation ([the sign-in record](../records/sign-in.md)); what GitHub answers a person outside it is still to be measured, and this stays proposed until it is.
 
 ## Context
 
-A person must sign in to a control plane before the app (#519), the API ([ADR-034](adr-034-control-plane-api.md)) or the MCP server (#517) can act for them. Until now nobody signed in: an operator was whoever held a shell on the controller's host. billet must never handle a password, must decide what a person may see from what GitHub says of them, and must refuse whenever GitHub could not be asked.
+A person must sign in to a control plane before the app (#519), the API ([ADR-035](adr-035-control-plane-api.md)) or the MCP server (#517) can act for them. Until now nobody signed in: an operator was whoever held a shell on the controller's host. billet must never handle a password, must decide what a person may see from what GitHub says of them, and must refuse whenever GitHub could not be asked.
 
 ## Decision
 

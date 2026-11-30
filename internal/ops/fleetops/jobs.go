@@ -22,8 +22,8 @@ import (
 func Jobs(ctx context.Context, env cli.Env, args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: billet jobs show <lease> | billet jobs show --run <run id> | billet jobs wait | " +
-			"billet jobs runtimes | billet jobs export | billet jobs stats | billet jobs rightsize | " +
-			"billet jobs attach <lease> | billet jobs release <lease>")
+			"billet jobs runtimes | billet jobs export | billet jobs stats | billet jobs site --out DIR | " +
+			"billet jobs rightsize | billet jobs attach <lease> | billet jobs release <lease>")
 	}
 	switch args[0] {
 	case "show":
@@ -40,11 +40,14 @@ func Jobs(ctx context.Context, env cli.Env, args []string) error {
 		return cmdJobsExport(ctx, env, args[1:])
 	case "stats":
 		return cmdJobsStats(ctx, env, args[1:])
+	case "site":
+		return cmdJobsSite(ctx, env, args[1:])
 	case "rightsize":
 		return cmdJobsRightsize(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown jobs command %q; try show, wait, runtimes, export, stats, rightsize, attach or release", args[0])
+	return fmt.Errorf("unknown jobs command %q; try show, wait, runtimes, export, stats, site, rightsize, attach "+
+		"or release", args[0])
 }
 
 // cmdJobsShow prints one job's history and what the host measured it do, or
@@ -104,8 +107,17 @@ func cmdJobsShow(ctx context.Context, env cli.Env, args []string) error {
 	// each job in turn, with the App's installation the control plane also
 	// polls through, and a wide matrix would spend a share of its budget.
 	priors := jobPriors(ctx, a)
+	opts := jobShow{asJSON: *asJSON, asHTML: *asHTML, window: w, command: "billet jobs show --html"}
+	if runGiven {
+		opts.noSteps = func(leaseID string) string {
+			return "not read for a run's jobs, which would ask GitHub once for each; `billet jobs show " +
+				leaseID + "` reads them"
+		}
+	} else {
+		opts.records = configJobRecords(*cfgPath)
+	}
 	show := func(leaseID string) ([]byte, error) {
-		return showJobOnce(ctx, a, priors, *cfgPath, leaseID, *asJSON, *asHTML, w, !runGiven)
+		return showJobOnce(ctx, a, priors, leaseID, opts)
 	}
 	if !runGiven {
 		out, err := show(fs.Arg(0))
@@ -173,13 +185,28 @@ func showRun(ctx context.Context, env cli.Env, a *alloc.Allocator, run int64, as
 	return nil
 }
 
+// jobShow is how one job's report is built: in which form, and where its steps
+// come from.
+type jobShow struct {
+	asJSON, asHTML bool
+	// window is --window's span, nil when none was asked for.
+	window *jobrecord.Window
+	// records opens the client a job's steps are read from GitHub with; nil reads
+	// none, and noSteps then says why for the lease.
+	records jobRecordsOpener
+	noSteps func(leaseID string) string
+	// back is the page's link to its site's index, empty for a page of its own;
+	// command is what the page names as its renderer.
+	back, command string
+}
+
 // showJobOnce builds one job's report in the form asked for, consistently with
 // a retirement that commits while it is read (jobrecord.Consistently).
 //
 // THE JSON RECORD IS THE LEDGER'S ALONE, asks GitHub nothing, and is the one
 // the control plane's API serves: jobrecord builds it for both.
 func showJobOnce(ctx context.Context, a *alloc.Allocator, priors func(time.Time) (*alloc.RuntimePriors, error),
-	cfgPath, leaseID string, asJSON, asHTML bool, w *jobrecord.Window, readSteps bool,
+	leaseID string, o jobShow,
 ) ([]byte, error) {
 	between := func() {
 		if afterJobShown != nil {
@@ -187,8 +214,8 @@ func showJobOnce(ctx context.Context, a *alloc.Allocator, priors func(time.Time)
 		}
 	}
 	var out bytes.Buffer
-	if asJSON {
-		rec, err := jobrecord.Read(ctx, a, leaseID, jobrecord.ReadOptions{Priors: priors, Window: w,
+	if o.asJSON {
+		rec, err := jobrecord.Read(ctx, a, leaseID, jobrecord.ReadOptions{Priors: priors, Window: o.window,
 			Between: between})
 		if err != nil {
 			return nil, err
@@ -203,7 +230,7 @@ func showJobOnce(ctx context.Context, a *alloc.Allocator, priors func(time.Time)
 	err := jobrecord.Consistently(ctx, a, leaseID, func() (string, error) {
 		out.Reset()
 
-		return showJob(ctx, &out, a, priors, cfgPath, leaseID, asHTML, readSteps)
+		return showJob(ctx, &out, a, priors, leaseID, o)
 	}, between)
 	if err != nil {
 		return nil, err
@@ -217,12 +244,10 @@ func showJobOnce(ctx context.Context, a *alloc.Allocator, priors func(time.Time)
 // commits a retirement there.
 var afterJobShown func(a *alloc.Allocator)
 
-// showJob writes one job's text report or page to out, and says the retirement
-// marker it was built with. readSteps is whether it reads the job's steps from
-// GitHub.
+// showJob writes one job's text report or page to out in the form asked for, and
+// says the retirement marker it was built with.
 func showJob(ctx context.Context, out io.Writer, a *alloc.Allocator,
-	priors func(time.Time) (*alloc.RuntimePriors, error), cfgPath, leaseID string,
-	asHTML bool, readSteps bool,
+	priors func(time.Time) (*alloc.RuntimePriors, error), leaseID string, o jobShow,
 ) (string, error) {
 	rec, err := a.Job(ctx, leaseID)
 	if err != nil {
@@ -241,14 +266,18 @@ func showJob(ctx context.Context, out io.Writer, a *alloc.Allocator,
 	guest := jobrecord.ReadGuest(ctx, a, leaseID)
 	network := jobrecord.ReadEgress(ctx, a, leaseID)
 
-	steps := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID),
-		none: "not read for a run's jobs, which would ask GitHub once for each; `billet jobs show " +
-			rec.LeaseID + "` reads them"}
-	if readSteps {
-		steps = readJobSteps(ctx, cfgPath, a, rec, measured)
+	steps := jobSteps{measured: measured, runner: provider.InstanceName(rec.LeaseID), none: "not read"}
+	switch {
+	case o.records != nil:
+		steps = readJobSteps(ctx, o.records, a, rec, measured)
+	case o.noSteps != nil:
+		steps.none = o.noSteps(rec.LeaseID)
 	}
-	if asHTML {
-		return rec.DetailRetiredAt, renderJobPage(out, buildJobPage(ctx, a, rec, measured, steps, guest, network))
+	if o.asHTML {
+		// THE FOOTER CLAIMS GITHUB'S RECORD ONLY WHEN IT WAS READ.
+		read := steps.none == "" && steps.err == nil
+		return rec.DetailRetiredAt, renderJobPageIn(out, buildJobPage(ctx, a, rec, measured, steps, guest, network),
+			jobPageFrame{Back: o.back, Command: o.command, FromGitHub: read})
 	}
 	// THE SERIES THE STEPS WERE PLACED ON, read here when no step was asked about.
 	tl, unaligned := steps.timeline, steps.unaligned

@@ -1,6 +1,6 @@
 # The edge: sign-in, sessions and the API
 
-The control plane's listener for browsers and programs (ADR-034, ADR-035): `internal/edge`, `internal/webauth`, `internal/oidc`, `internal/api`, `internal/github/userauth.go` and `internal/app/edge.go`. It is the first billet listener anyone on the internet may reach, so every rule here is a refusal by default.
+The control plane's listener for browsers and programs (ADR-035, ADR-036): `internal/edge`, `internal/webauth`, `internal/oidc`, `internal/api`, `internal/github/userauth.go` and `internal/app/edge.go`. It is the first billet listener anyone on the internet may reach, so every rule here is a refusal by default.
 
 **Only the start of sign-in, the health check and the schema are anonymous, and a request carries exactly one credential.** Every route under `/api/v1/` but the schema goes through `Server.authenticated`, and a request with a session cookie and a bearer token, or with two session cookies or an empty one, is refused before anything is read: two cookies of the session's name is what one planted beside the real one by a sibling path or host looks like (`Cookies.SessionPresented`). The API itself refuses a request with no grant in its context, so a route mounted past the edge's middleware by mistake answers nobody.
 

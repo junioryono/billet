@@ -1,5 +1,5 @@
 // Package webauth is the words the control plane's edge authenticates and
-// authorises a request in (ADR-034, ADR-035): who a request is for (Principal),
+// authorises a request in (ADR-035, ADR-036): who a request is for (Principal),
 // what they may see (Scope) and for how long (Grant), and the browser-held
 // secrets and their checks (Secret, the session cookie, Origin and CSRF).
 //
