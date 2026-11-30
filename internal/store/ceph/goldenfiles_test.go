@@ -255,7 +255,7 @@ func TestTheCachePoolsGoldensAreListedWhole(t *testing.T) {
 
 	for i := range want {
 		g, w := goldens[i], want[i]
-		if g.Builder != w.Builder || g.Disk != w.Disk || g.Shared != w.Shared || g.Files != w.Files ||
+		if g.Builder != w.Builder || g.Disk != w.Disk || g.Shared != w.Shared || g.Files != w.Files || !g.Read ||
 			!mapsEqual(g.Meta, w.Meta) || !slices.Equal(g.Generations, w.Generations) ||
 			!slices.Equal(g.Children, w.Children) {
 			t.Errorf("golden %d = %+v, want %+v", i, g, w)
@@ -1072,7 +1072,7 @@ func TestAGoldenThatCannotBeOpenedButIsListedIsNotGone(t *testing.T) {
 	stuck.answer["image-meta list"] = byImage(map[string]string{})
 
 	goldens, err := goldenFakeClient(t, stuck).ListGoldens(t.Context())
-	if err != nil || len(goldens) != 1 || !goldens[0].Unreadable || !goldens[0].Disk ||
+	if err != nil || len(goldens) != 1 || goldens[0].Read || !goldens[0].Disk ||
 		goldens[0].Meta != nil {
 		t.Errorf("ListGoldens of a listed golden that cannot be opened = %+v, %v, want it listed as unreadable",
 			goldens, err)
@@ -1139,7 +1139,7 @@ func TestASharedFileThatCannotBeOpenedWithoutItsDiskIsLeft(t *testing.T) {
 	list.answer["image-meta list"] = byImage(map[string]string{})
 
 	goldens, err := goldenFakeClient(t, list).ListGoldens(t.Context())
-	if err != nil || len(goldens) != 1 || !goldens[0].Unreadable || goldens[0].Disk {
+	if err != nil || len(goldens) != 1 || goldens[0].Read || goldens[0].Disk || goldens[0].Meta != nil {
 		t.Errorf("ListGoldens beside a shared file that cannot be opened = %+v, %v, want it unreadable",
 			goldens, err)
 	}

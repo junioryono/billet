@@ -28,17 +28,17 @@ func TestTheStoresGoldensAreTranslatedFieldForField(t *testing.T) {
 				"deployment": "dep-1", "node": "dep-1/ubuntu-01", "snapshot": "gold-1",
 				"scope": "repository:acme/app", "builder": "4c1f0e3a9b2d48f6a7e5c3b1d9f2e8a0",
 			},
-			Generations: []string{"g20261021030405"}, Children: []string{"billet-cache/billet-fork"},
+			Generations: []string{"g20261021030405"}, Children: []string{"billet-cache/billet-fork"}, Read: true,
 		},
-		{Builder: "0123456789abcdef0123456789abcdef"},
-		{Builder: "fedcba9876543210fedcba9876543210", Disk: true, Unreadable: true},
+		{Builder: "0123456789abcdef0123456789abcdef", Read: true},
+		{Builder: "fedcba9876543210fedcba9876543210", Disk: true},
 	})
 
 	if len(disks) != 3 {
 		t.Fatalf("goldenDisksOf answered %d goldens, want 3", len(disks))
 	}
 
-	if unreadable := disks[2]; !unreadable.Disk || !unreadable.Unreadable || disks[0].Unreadable {
+	if unreadable := disks[2]; !unreadable.Disk || unreadable.Read || !disks[0].Read {
 		t.Errorf("an unreadable golden became %+v, and a readable one %+v", unreadable, disks[0])
 	}
 

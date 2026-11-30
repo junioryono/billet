@@ -180,9 +180,17 @@ func (p *Provider) GoldenHolds(ctx context.Context, builder string) (provider.Go
 		}
 
 		for i := range goldens {
-			if goldens[i].Builder == builder {
-				holds.Clones = append(holds.Clones, goldens[i].Children...)
+			if goldens[i].Builder != builder {
+				continue
 			}
+
+			// AN ENTRY NOT READ SAYS NOTHING OF WHAT READS IT, never that nothing does.
+			if !goldens[i].Read {
+				return provider.GoldenHolds{}, fmt.Errorf("firecracker: the store lists the golden of %s but "+
+					"could not read it, so what still reads it is unknown", builder)
+			}
+
+			holds.Clones = append(holds.Clones, goldens[i].Children...)
 		}
 	}
 

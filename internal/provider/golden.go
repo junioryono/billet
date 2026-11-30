@@ -213,10 +213,10 @@ type GoldenDisk struct {
 	Disk   bool
 	Shared bool
 	Files  bool
-	// Unreadable reports a system disk the store lists but cannot open, whose
-	// metadata, generations and clones are therefore unknown: could-not-tell, never
-	// proof of anything.
-	Unreadable bool
+	// Read reports that the store read everything this entry describes. False, its
+	// zero value, is could-not-tell: a golden the store lists but cannot open, whose
+	// empty fields (who published it, its generations and clones) mean nothing.
+	Read bool
 }
 
 // GoldenHolder reports what still runs from a golden: the instances on this node

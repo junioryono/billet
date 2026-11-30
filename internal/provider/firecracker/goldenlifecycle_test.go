@@ -646,8 +646,10 @@ func TestWhatAGoldenStillHoldsIsReported(t *testing.T) {
 
 	h.disk.mu.Lock()
 	h.disk.goldenList = []provider.GoldenDisk{
-		{Builder: theBuilder, Children: []string{"billet-cache/" + theInstance}},
-		{Builder: "0000000000000000000000000000dead", Children: []string{"billet-cache/billet-other"}},
+		{Builder: theBuilder, Children: []string{"billet-cache/" + theInstance}, Read: true},
+		{Builder: "0000000000000000000000000000dead", Children: []string{"billet-cache/billet-other"}, Read: true},
+		// ONE THE STORE COULD NOT READ.
+		{Builder: "0000000000000000000000000000f00d", Disk: true},
 	}
 	h.disk.mu.Unlock()
 
@@ -672,6 +674,11 @@ func TestWhatAGoldenStillHoldsIsReported(t *testing.T) {
 
 	if _, err := h.p.GoldenHolds(t.Context(), "gold-1"); err == nil {
 		t.Error("GoldenHolds accepted a name that is no builder's")
+	}
+
+	// A GOLDEN ITS STORE COULD NOT READ IS COULD-NOT-TELL, never "nothing reads it".
+	if unread, err := h.p.GoldenHolds(t.Context(), "0000000000000000000000000000f00d"); err == nil {
+		t.Errorf("GoldenHolds of a golden its store could not read = %+v, want an error", unread)
 	}
 }
 

@@ -338,10 +338,11 @@ type Golden struct {
 	// files and no disk is a reclaim or a share that stopped partway.
 	Shared bool
 	Files  bool
-	// Unreadable reports a disk, or with no disk a shared file, the pool lists but rbd
-	// cannot open (an interrupted move the purge finishes, or a removal cut short): what
-	// it would say is unknown.
-	Unreadable bool
+	// Read reports that everything this entry describes was read. False, its zero
+	// value, is could-not-tell: a disk, or with no disk a shared file, the pool lists
+	// but rbd cannot open (an interrupted move the purge finishes, or a removal cut
+	// short), whose empty fields mean nothing.
+	Read bool
 }
 
 // errGoldenUnopenable is a golden's disk the pool lists but rbd cannot open.
@@ -432,6 +433,7 @@ func (c *Client) ListGoldens(ctx context.Context) ([]Golden, error) {
 
 	for _, builder := range order {
 		g := found[builder]
+		unreadable := false
 		g.Shared = slices.Contains(names, GoldenPrefix+builder+goldenStateSuffix) &&
 			slices.Contains(names, GoldenPrefix+builder+goldenMemorySuffix)
 
@@ -442,7 +444,7 @@ func (c *Client) ListGoldens(ctx context.Context) ([]Golden, error) {
 			// listing failed for it: a sweep still sees the rest, and a reclaim of it
 			// refuses on its own.
 			if errors.Is(err, errGoldenUnopenable) {
-				g.Unreadable, g.Meta, g.Generations, g.Children, err = true, nil, nil, nil, nil
+				unreadable, g.Meta, g.Generations, g.Children, err = true, nil, nil, nil, nil
 			}
 
 			if err != nil {
@@ -458,19 +460,22 @@ func (c *Client) ListGoldens(ctx context.Context) ([]Golden, error) {
 		if !g.Disk && g.Files {
 			deployment, err := c.sharedDeployment(ctx, g.Builder, names)
 			if errors.Is(err, errGoldenUnopenable) {
-				g.Unreadable, err = true, nil
+				unreadable, err = true, nil
 			}
 
 			if err != nil {
 				return nil, err
 			}
 
-			g.Meta = map[string]string{}
-			if deployment != "" {
-				g.Meta["deployment"] = deployment
+			if !unreadable {
+				g.Meta = map[string]string{}
+				if deployment != "" {
+					g.Meta["deployment"] = deployment
+				}
 			}
 		}
 
+		g.Read = !unreadable
 		goldens = append(goldens, *g)
 	}
 
