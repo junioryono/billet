@@ -132,6 +132,15 @@ func (g *fakeGuest) serve(conn net.Conn) {
 			g.ended <- struct{}{}
 		}
 	}()
+
+	// THE FLOOD ENDS WITH THE STREAM and is joined before the stream is said to have ended:
+	// its start, if it has one, is given up when the stream goes.
+	var flood sync.WaitGroup
+
+	stopped := make(chan struct{})
+
+	defer flood.Wait()
+	defer close(stopped)
 	defer conn.Close()
 
 	flooding := false
@@ -158,16 +167,20 @@ func (g *fakeGuest) serve(conn net.Conn) {
 			if g.flood && !flooding {
 				flooding = true
 
-				go func() {
+				flood.Go(func() {
 					if g.start != nil {
-						<-g.start
+						select {
+						case <-g.start:
+						case <-stopped:
+							return
+						}
 					}
 
 					chunk := bytes.Repeat([]byte("x"), cmp.Or(g.chunk, 32<<10))
 					for relay.WriteFrame(conn, relay.KindData, chunk) == nil {
 						g.flooded.Add(int64(len(chunk)))
 					}
-				}()
+				})
 			}
 		case relay.KindData:
 			if flooding {
@@ -180,9 +193,17 @@ func (g *fakeGuest) serve(conn net.Conn) {
 
 			line.Write(frame.Payload)
 
-			if text := line.String(); strings.Contains(text, "\n") {
+			// EACH WHOLE LINE, however many one frame carries.
+			for {
+				text := line.String()
+
+				end := strings.IndexByte(text, '\n')
+				if end < 0 {
+					break
+				}
+
 				var status int
-				if _, err := fmt.Sscanf(strings.TrimSpace(text), "exit %d", &status); err == nil {
+				if _, err := fmt.Sscanf(strings.TrimSpace(text[:end]), "exit %d", &status); err == nil {
 					if err := relay.WriteFrame(conn, relay.KindExit, relay.ExitPayload(status)); err != nil {
 						return
 					}
@@ -191,6 +212,7 @@ func (g *fakeGuest) serve(conn net.Conn) {
 				}
 
 				line.Reset()
+				line.WriteString(text[end+1:])
 			}
 		}
 	}
@@ -497,6 +519,126 @@ func TestTheTriggeringUsersKeyOpensATerminal(t *testing.T) {
 
 	if strings.Contains(logs, "hello") {
 		t.Errorf("what the guest wrote reached the gateway's log:\n%s", logs)
+	}
+}
+
+// A SHELL'S STATUS REACHES A CLIENT THROUGH A KEY EXCHANGE: during one the status and the
+// channel's close are only queued, so a connection closed the moment they are would take them
+// with it. Key exchanges here come every few hundred bytes and the client answers each after
+// a lag, so one is waited on whenever the shell, on the heels of its output, exits.
+func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, func(c *Config) { c.rekeyThreshold = 256 })
+	proxy := freezingProxy(t, g.addr)
+
+	for i := range 3 {
+		proxy.lag.Store(0)
+
+		client, err := dial(t, proxy.addr, testLease, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		session, stdin, stdout := terminal(t, client, 24, 80)
+
+		// OUTPUT PAST THE THRESHOLD, then a line of its own: the library sends the packet
+		// that crosses the threshold and asks for the key exchange on the next one, so the
+		// exit that follows that next one is held back while the client lags.
+		if _, err := io.WriteString(stdin, strings.Repeat("x", 600)+"\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		readUntil(t, stdout, "x\n")
+
+		go func() {
+			//nolint:errcheck // what the guest writes after is taken so it never waits, and not read
+			io.Copy(io.Discard, stdout)
+		}()
+
+		proxy.lag.Store(int64(50 * time.Millisecond))
+
+		if _, err := io.WriteString(stdin, "exit 3\n"); err != nil {
+			t.Fatal(err)
+		}
+
+		err = session.Wait()
+		client.Close()
+
+		if exit, ok := errors.AsType[*ssh.ExitError](err); !ok || exit.ExitStatus() != 3 {
+			t.Fatalf("session %d ended %v, want the shell's status 3", i, err)
+		}
+
+		if !waitEnded(t, g.sessions) {
+			t.Fatalf("session %d: a shell that exited was told as one that did not", i)
+		}
+	}
+}
+
+// A CLIENT REFUSED CHANNELS THROUGH A KEY EXCHANGE CANNOT STOP THE GATEWAY: before any
+// terminal, its refusals alone start a key exchange it never hears of, and a reader that
+// waited on a refusal would stop the transport's own read, which then no deadline and no
+// close could end. The gateway's cleanup fails the test if Serve does not return.
+func TestAClientRefusedChannelsThroughAKeyExchangeCannotStopTheGateway(t *testing.T) {
+	t.Parallel()
+
+	var asked atomic.Int32
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, func(c *Config) {
+		c.rekeyThreshold = 256
+		c.read = func(what string) {
+			if what == "channel forward@billet" {
+				asked.Add(1)
+			}
+		}
+	})
+	proxy := freezingProxy(t, g.addr)
+
+	client, err := dial(t, proxy.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.deafen()
+
+	var asking sync.WaitGroup
+
+	t.Cleanup(func() {
+		client.Close()
+		asking.Wait()
+	})
+
+	for range maxRepliesOwed + 240 {
+		asking.Go(func() {
+			if channel, requests, err := client.OpenChannel("forward@billet", nil); err == nil {
+				go ssh.DiscardRequests(requests)
+				channel.Close()
+			}
+		})
+	}
+
+	// THE GATEWAY ENDS THE CONNECTION, having read on past what its writer can be owed: a
+	// reader that waited on a refusal would have stopped reading, and abandoned nothing.
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+
+		//nolint:errcheck // how the connection ended is not what this waits for, only that it did
+		client.Wait()
+	}()
+
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("a client refused %d channels it never heard refused kept its connection (%d read)",
+			maxRepliesOwed+240, asked.Load())
+	}
+
+	if n := asked.Load(); n <= maxRepliesOwed {
+		t.Errorf("the gateway read %d asks before it ended the connection, want more than it can be owed", n)
 	}
 }
 
@@ -1228,23 +1370,37 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 		// the client answering, so the stall is the key exchange's and not the window's.
 		rekey uint64
 		chunk int
-		// deaf has the proxy pass what the client sends and discard what the gateway
-		// does, rather than freeze: the client never hears of the key exchange, and asks
-		// on, a reply it is owed among what it asks.
-		deaf bool
+		// asks, when set, has the proxy pass what the client sends and discard what the
+		// gateway does, rather than freeze: the client never hears of the key exchange,
+		// and asks on through it, one thing it is owed a reply for and then many more, on
+		// its terminal, of the connection, or for channels.
+		asks string
 	}{
 		{name: "it withholds its window"},
 		{name: "it stops reading its socket", stopRead: true},
 		{name: "it never finishes a key exchange", rekey: 4 << 10, chunk: 16},
-		{name: "it asks on through a key exchange it never finishes", rekey: 4 << 10, chunk: 16, deaf: true},
+		{name: "it asks its terminal on through a key exchange", rekey: 4 << 10, chunk: 16, asks: "terminal"},
+		{name: "it asks the connection on through a key exchange", rekey: 4 << 10, chunk: 16, asks: "global"},
+		{name: "it asks for channels on through a key exchange", rekey: 4 << 10, chunk: 16, asks: "channel"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+
+			var (
+				readMu sync.Mutex
+				read   []string
+			)
 
 			signer, line := newKey(t)
 			g := startGateway(t, []string{line}, func(c *Config) {
 				c.Recheck = 50 * time.Millisecond
 				c.rekeyThreshold = tc.rekey
+				c.read = func(what string) {
+					readMu.Lock()
+					defer readMu.Unlock()
+
+					read = append(read, what)
+				}
 			})
 			g.guest.flood = true
 			g.guest.chunk = tc.chunk
@@ -1265,7 +1421,7 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 			session, _, _ := terminal(t, client, 24, 80)
 			defer session.Close()
 
-			if tc.deaf {
+			if tc.asks != "" {
 				proxy.deafen()
 			} else {
 				proxy.freeze(tc.stopRead)
@@ -1290,31 +1446,35 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 					flooded)
 			}
 
-			if tc.deaf {
-				// A REPLY OWED, THEN REQUESTS PAST EVERY QUEUE THE LIBRARY HAS: had the reader
-				// waited on the reply, the transport would stop reading, and no deadline would
-				// end the terminal.
-				asked := make(chan struct{})
-
-				go func() {
-					defer close(asked)
-
-					//nolint:errcheck // its answer is never heard; it is asked to be owed
-					session.SendRequest("env", true, ssh.Marshal(struct{ Name, Value string }{"A", "b"}))
-				}()
-
-				resize := ssh.Marshal(struct{ Cols, Rows, Width, Height uint32 }{80, 24, 0, 0})
-
-				for range 200 {
-					if _, err := session.SendRequest("window-change", false, resize); err != nil {
-						t.Fatal(err)
-					}
-				}
+			if tc.asks != "" {
+				// A REPLY OWED, THEN REQUESTS PAST EVERY QUEUE THE LIBRARY HAS, in that order,
+				// which the gateway's own reading says: had the reader waited on the reply, the
+				// transport would stop reading, and no deadline would end the terminal.
+				var asking sync.WaitGroup
 
 				t.Cleanup(func() {
 					client.Close()
-					<-asked
+					asking.Wait()
 				})
+
+				owed, more := askers(client, session, tc.asks)
+
+				asking.Go(owed.ask)
+
+				waitFor(t, "the gateway to read the ask it owes a reply", func() bool {
+					readMu.Lock()
+					defer readMu.Unlock()
+
+					return slices.Contains(read, owed.read)
+				})
+
+				for range 100 {
+					if more.blocks {
+						asking.Go(more.ask)
+					} else {
+						more.ask()
+					}
+				}
 			}
 
 			select {
@@ -1343,6 +1503,51 @@ func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
 	}
 }
 
+// asker is one way a client asks the gateway something: read is what the gateway reads it
+// as, and blocks says the ask waits for an answer it will never hear.
+type asker struct {
+	ask    func()
+	read   string
+	blocks bool
+}
+
+// askers is a thing to ask that is owed a reply, and a thing to ask many times after it,
+// on the terminal, of the connection, or for a channel.
+func askers(client *ssh.Client, session *ssh.Session, on string) (asker, asker) {
+	resize := ssh.Marshal(struct{ Cols, Rows, Width, Height uint32 }{80, 24, 0, 0})
+
+	switch on {
+	case "terminal":
+		return asker{ask: func() {
+				//nolint:errcheck // its answer is never heard; it is asked to be owed
+				session.SendRequest("env", true, ssh.Marshal(struct{ Name, Value string }{"A", "b"}))
+			}, read: "terminal env", blocks: true}, asker{ask: func() {
+				//nolint:errcheck // what matters is that it is sent
+				session.SendRequest("window-change", false, resize)
+			}}
+	case "global":
+		return asker{ask: func() {
+				//nolint:errcheck // its answer is never heard; it is asked to be owed
+				client.SendRequest("owed@billet", true, nil)
+			}, read: "global owed@billet", blocks: true}, asker{ask: func() {
+				//nolint:errcheck // what matters is that it is sent
+				client.SendRequest("more@billet", false, nil)
+			}}
+	default:
+		open := func(kind string) func() {
+			return func() {
+				if channel, requests, err := client.OpenChannel(kind, nil); err == nil {
+					go ssh.DiscardRequests(requests)
+					channel.Close()
+				}
+			}
+		}
+
+		return asker{ask: open("owed@billet"), read: "channel owed@billet", blocks: true},
+			asker{ask: open("more@billet"), blocks: true}
+	}
+}
+
 // proxy passes bytes both ways between a client and the gateway until frozen, after which
 // it passes nothing more from the client, and, if told, reads nothing more from the
 // gateway.
@@ -1353,6 +1558,9 @@ type proxy struct {
 	once     sync.Once
 	// deaf, once set, has the proxy read what the gateway sends and pass none of it.
 	deaf atomic.Bool
+	// lag, when set, delays each write from the client by that many nanoseconds, so what
+	// the gateway waits on the client for, a key exchange's end among it, stays waited on.
+	lag atomic.Int64
 }
 
 // deafen has the proxy pass what the client sends and discard what the gateway sends.
@@ -1425,7 +1633,11 @@ func freezingProxy(t *testing.T, target string) *proxy {
 			wg.Go(func() {
 				defer closeBoth()
 
-				p.pass(ctx, up, down, func() bool { return true }, func() bool { return false })
+				p.pass(ctx, up, down, func() bool { return true }, func() bool {
+					time.Sleep(time.Duration(p.lag.Load()))
+
+					return false
+				})
 			})
 		}
 	})

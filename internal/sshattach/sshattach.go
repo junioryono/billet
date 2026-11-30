@@ -109,6 +109,9 @@ type Config struct {
 	// rekeyThreshold is how many bytes are sent between key exchanges, the library's own
 	// default when zero; a test sets it low to stage one.
 	rekeyThreshold uint64
+	// read is told of every request and channel a connection's readers take, as "global
+	// <type>", "channel <type>" or "terminal <type>"; a test orders a client's asking by it.
+	read func(what string)
 }
 
 // Defaults for a Config field left zero.
@@ -189,6 +192,10 @@ func New(cfg Config) (*Server, error) {
 	cfg.HandshakeTimeout = positiveOr(cfg.HandshakeTimeout, DefaultHandshakeTimeout)
 	cfg.Recheck = positiveOr(cfg.Recheck, DefaultRecheck)
 	cfg.keyExchange = positiveOr(cfg.keyExchange, keyExchangeTimeout)
+
+	if cfg.read == nil {
+		cfg.read = func(string) {}
+	}
 
 	return &Server{cfg: cfg, bySource: map[string]int{}, perLease: map[string]int{}, refusals: map[string]string{}},
 		nil
@@ -578,12 +585,31 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 	}
 	defer sconn.Close()
 
-	// EVERY QUEUE THE LIBRARY FILLS IS READ FROM HERE ON, whatever is decided below: it
-	// hands each request and channel over by a blocking send into a short buffer, and a
-	// send no one reads waits for good, a closed connection notwithstanding, so this
-	// connection's goroutines would never end. Global requests are refused, a port forward
-	// among them.
-	wg.Go(func() { ssh.DiscardRequests(requests) })
+	// EVERY QUEUE THE LIBRARY FILLS IS READ FROM HERE ON, whatever is decided below, and
+	// NO READER WRITES: the library hands each request and channel over by a blocking send
+	// into a short buffer, and a send no one reads waits for good, a closed connection
+	// notwithstanding. A reader that wrote its refusal itself would wait with it on a client
+	// that withholds its window or a key exchange's end, the library's queues would fill
+	// behind it down to the transport's own read, and no deadline could then end the
+	// connection. Each refusal goes to a writer of its own. Global requests are refused, a
+	// port forward among them.
+	abandon := func() { _ = conn.Close() }
+
+	refusals := newOwedWriter(&wg, func(r *ssh.Request) { replyTo(r, false) }, abandon)
+
+	wg.Go(func() {
+		defer refusals.close()
+
+		for r := range requests {
+			s.cfg.read("global " + r.Type)
+
+			if r.WantReply {
+				refusals.owe(r)
+			}
+		}
+	})
+
+	rejections := newOwedWriter(&wg, func(r rejection) { reject(r.channel, r.reason, r.message) }, abandon)
 
 	// ONLY WHAT THE HANDSHAKE PROVED: the Permissions the library returns are those of the
 	// key the client signed with, whatever other keys it offered first.
@@ -594,7 +620,7 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 	if !IsLease(id.lease) || id.login == "" || id.key == "" || id.lease != sconn.User() {
 		s.cfg.Log.Error("an SSH connection authenticated without the identity its key was admitted with; closed",
 			"remote", remote)
-		refuseChannels(channels, &wg, ssh.Prohibited, "this connection is closing")
+		s.refuseChannels(channels, &wg, rejections, ssh.Prohibited, "this connection is closing")
 
 		return
 	}
@@ -602,22 +628,69 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 	if !s.reserve() {
 		s.cfg.Log.Info("an SSH connection to the gateway was turned away: the gateway holds as many as it may",
 			"lease", id.lease, "login", id.login, "remote", remote)
-		refuseChannels(channels, &wg, ssh.ResourceShortage, "this gateway holds as many terminals as it may")
+		s.refuseChannels(channels, &wg, rejections, ssh.ResourceShortage,
+			"this gateway holds as many terminals as it may")
 
 		return
 	}
 	defer s.release()
 
-	s.serveChannels(ctx, conn, id, channels, &wg)
+	s.serveChannels(ctx, conn, id, channels, rejections, &wg)
 }
 
-// refuseChannels refuses every channel a connection asks for until it ends.
-func refuseChannels(channels <-chan ssh.NewChannel, wg *sync.WaitGroup, reason ssh.RejectionReason,
-	message string,
+// rejection is a channel a connection is refused, and why.
+type rejection struct {
+	channel ssh.NewChannel
+	reason  ssh.RejectionReason
+	message string
+}
+
+// owedWriter sends, in order and on a goroutine of its own, what one reader owes a client,
+// so the reader never waits on the client. One goroutine at a time owes, and the last
+// closes it. A client owed more than maxRepliesOwed is abandoned.
+type owedWriter[T any] struct {
+	owed      chan T
+	abandon   func()
+	abandoned bool
+}
+
+func newOwedWriter[T any](wg *sync.WaitGroup, send func(T), abandon func()) *owedWriter[T] {
+	w := &owedWriter[T]{owed: make(chan T, maxRepliesOwed), abandon: abandon}
+
+	wg.Go(func() {
+		for v := range w.owed {
+			send(v)
+		}
+	})
+
+	return w
+}
+
+// owe hands v to the writer, abandoning a client that is owed too many.
+func (w *owedWriter[T]) owe(v T) {
+	select {
+	case w.owed <- v:
+	default:
+		if !w.abandoned {
+			w.abandoned = true
+			w.abandon()
+		}
+	}
+}
+
+// close says nothing more is owed.
+func (w *owedWriter[T]) close() { close(w.owed) }
+
+// refuseChannels takes over the connection's channels, refusing each until they end.
+func (s *Server) refuseChannels(channels <-chan ssh.NewChannel, wg *sync.WaitGroup,
+	rejections *owedWriter[rejection], reason ssh.RejectionReason, message string,
 ) {
 	wg.Go(func() {
+		defer rejections.close()
+
 		for c := range channels {
-			reject(c, reason, message)
+			s.cfg.read("channel " + c.ChannelType())
+			rejections.owe(rejection{channel: c, reason: reason, message: message})
 		}
 	})
 }
@@ -681,27 +754,33 @@ func (s *Server) giveLease(lease string) {
 // serveChannels takes the connection's one session channel, which must come before the
 // handshake's deadline, and refuses every other.
 func (s *Server) serveChannels(ctx context.Context, conn net.Conn, id identity, channels <-chan ssh.NewChannel,
-	wg *sync.WaitGroup,
+	rejections *owedWriter[rejection], wg *sync.WaitGroup,
 ) {
 	for {
 		select {
 		case <-ctx.Done():
-			refuseChannels(channels, wg, ssh.ConnectionFailed, "this gateway is stopping")
+			s.refuseChannels(channels, wg, rejections, ssh.ConnectionFailed, "this gateway is stopping")
 
 			return
 		case newChannel, ok := <-channels:
 			if !ok {
+				rejections.close()
+
 				return
 			}
 
+			s.cfg.read("channel " + newChannel.ChannelType())
+
 			switch {
 			case newChannel.ChannelType() != "session":
-				reject(newChannel, ssh.Prohibited, "this gateway opens a terminal in a job's VM and nothing else")
+				rejections.owe(rejection{channel: newChannel, reason: ssh.Prohibited,
+					message: "this gateway opens a terminal in a job's VM and nothing else"})
 			case !s.takeLease(id.lease):
-				reject(newChannel, ssh.ResourceShortage, "this job's VM has as many terminals open as it may")
+				rejections.owe(rejection{channel: newChannel, reason: ssh.ResourceShortage,
+					message: "this job's VM has as many terminals open as it may"})
 			default:
 				// REFUSED FROM HERE ON, while the terminal runs: one a connection.
-				refuseChannels(channels, wg, ssh.ResourceShortage, "one terminal a connection")
+				s.refuseChannels(channels, wg, rejections, ssh.ResourceShortage, "one terminal a connection")
 
 				s.serveSession(ctx, conn, id, newChannel, wg)
 				s.giveLease(id.lease)
@@ -731,6 +810,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 	defer channel.Close()
 
 	terminal := newTerminalRequests(func() { _ = conn.Close() })
+	terminal.read = s.cfg.read
 	defer terminal.finish()
 
 	// ONE READER OWNS THE CHANNEL'S REQUESTS FROM HERE UNTIL THEY END, whichever way this
@@ -846,9 +926,11 @@ type terminalRequests struct {
 	stopped   chan struct{}
 	abandoned bool
 
-	// reply answers a request, replyTo but in a test; abandon ends the connection.
+	// reply answers a request, replyTo but in a test; abandon ends the connection; read is
+	// told of each request taken.
 	reply   func(*ssh.Request, bool)
 	abandon func()
+	read    func(string)
 }
 
 // owedReply is one reply the reader owes: ok for req, or, for the shell, its answer.
@@ -867,7 +949,7 @@ func newTerminalRequests(abandon func()) *terminalRequests {
 	return &terminalRequests{shell: make(chan *ssh.Request, 1), resized: make(chan window, 1),
 		ended: make(chan struct{}), owed: make(chan owedReply, maxRepliesOwed), shellOK: make(chan bool, 1),
 		shellSent: make(chan struct{}), written: make(chan struct{}), stopped: make(chan struct{}),
-		reply: replyTo, abandon: abandon}
+		reply: replyTo, abandon: abandon, read: func(string) {}}
 }
 
 // answer answers the shell, and returns once the answer is sent or the writer has gone:
@@ -900,6 +982,8 @@ func (t *terminalRequests) serve(requests <-chan *ssh.Request) {
 	shelled := false
 
 	for req := range requests {
+		t.read("terminal " + req.Type)
+
 		switch {
 		case req.Type == "pty-req" && !shelled:
 			w, parsed := parsePty(req.Payload)
@@ -1042,6 +1126,20 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 			//nolint:errcheck // the connection is closed below whatever this answers; it only bounds the wait before
 			conn.SetDeadline(time.Now().Add(noticeWait))
 			_ = channel.Close()
+
+			// THE CLIENT'S CLOSE, AWAITED A MOMENT: during a key exchange the status and the
+			// close are only queued, and a connection closed at once would take them with it,
+			// so a responsive client would hear its shell end without its status. Its close
+			// ends the channel's requests.
+			grace := time.NewTimer(noticeWait)
+
+			select {
+			case <-terminal.ended:
+			case <-grace.C:
+			}
+
+			grace.Stop()
+
 			_ = conn.Close()
 		})
 	}
