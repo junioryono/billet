@@ -373,7 +373,16 @@ func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error 
 			Workspace: ev.Workspace, Generation: ev.Generation, Source: ev.Source, Fingerprint: ev.Fingerprint,
 			Record: ev.Record, State: ev.State, Memory: ev.Memory, SystemSnap: ev.SystemSnap, VolumeSnap: ev.VolumeSnap,
 		}); err != nil {
-			return err
+			// EVIDENCE THE LEDGER REFUSES IS NO GENERATION, and a VMM the node proved
+			// stopped is still gone: it is released on that proof, which leaves the
+			// generation unwritten and the workspace needing recovery, rather than held
+			// charged for a VMM that is not there. Any other failure is asked again.
+			if !errors.Is(err, alloc.ErrEvidenceRefused) || !res.Workspace.Stopped {
+				return err
+			}
+
+			c.log.Warn("a suspend's evidence was refused and its VMM stopped; the workspace needs recovery",
+				"workspace", ws.ID, "generation", gen.ID, "error", err)
 		}
 	}
 
@@ -479,12 +488,18 @@ func (c *Controller) computes(ctx context.Context) error {
 
 	var errs []error
 
+	ids := make(map[string]bool, len(open))
+
 	for idx := range open {
 		cmp := &open[idx]
+		ids[cmp.ID] = true
+
 		if err := c.compute(ctx, *cmp); err != nil {
 			errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))
 		}
 	}
+
+	c.forgetObservations(ids)
 
 	return errors.Join(errs...)
 }
@@ -521,6 +536,8 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		if gone, err := c.presence(ctx, cmp); err != nil || gone {
 			return err
 		}
+	} else {
+		delete(c.absentSince, cmp.ID)
 	}
 
 	switch {
@@ -683,6 +700,10 @@ func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool,
 func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
 	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
 		return nil
+	}
+
+	if settled, err := c.holderSettled(ctx, cmp); err != nil || !settled {
+		return err
 	}
 
 	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
@@ -902,8 +923,6 @@ func (c *Controller) reclaimSweep(ctx context.Context) error {
 			continue
 		}
 
-		asked[n.Store] = true
-
 		res, _, err := c.ask(ctx, n.Name, nodeapi.CommandGoldenDisks, nodeapi.WorkspaceCommand{},
 			nodeplane.WorkspaceDispatch{})
 		if err != nil || !res.OK {
@@ -911,6 +930,10 @@ func (c *Controller) reclaimSweep(ctx context.Context) error {
 
 			continue
 		}
+
+		// A STORE IS ASKED OF ONE HOST THAT ANSWERS: another host of it is tried after
+		// one that failed.
+		asked[n.Store] = true
 
 		named, err := c.alloc.GoldenBuilders(ctx)
 		if err != nil {

@@ -1,7 +1,7 @@
 package nodeplane
 
 import (
-	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,16 +29,25 @@ func TestAWorkspaceCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 	}
 }
 
-// A WORKSPACE COMMAND IS NEVER QUEUED FOR A NODE THE PLANE DOES NOT KNOW, and a kind
-// that is not one is refused before anything is queued.
+// A WORKSPACE COMMAND IS NEVER QUEUED FOR A NODE THE PLANE DOES NOT KNOW, and says
+// that nothing acted on it, so a start asked of a host that went away between being
+// chosen and being asked keeps what it would have used; a kind that is not one is
+// refused before anything is queued.
 func TestAWorkspaceCommandNamesARegisteredNodeAndAWorkspaceKind(t *testing.T) {
 	t.Parallel()
 
 	p := New(nil, "test-deployment", time.Minute)
 
-	if _, _, err := p.WorkspaceCommand(t.Context(), "nowhere", nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{}, WorkspaceDispatch{}); !errors.Is(err, ErrNoNode) {
-		t.Fatalf("a command for an unregistered node answered %v, want ErrNoNode", err)
+	res, took, err := p.WorkspaceCommand(t.Context(), "nowhere", nodeapi.CommandWorkspaceResume,
+		nodeapi.WorkspaceCommand{}, WorkspaceDispatch{})
+	if err != nil {
+		t.Fatalf("a command for an unregistered node failed: %v", err)
+	}
+
+	if res.OK || res.Workspace == nil || !res.Workspace.NotAttempted || took != "" ||
+		!strings.Contains(res.Error, "not registered") {
+		t.Fatalf("a command for an unregistered node answered %+v taken by %q, want not attempted, "+
+			"saying it is not registered", res, took)
 	}
 
 	if _, _, err := p.WorkspaceCommand(t.Context(), "nowhere", nodeapi.CommandLaunch,

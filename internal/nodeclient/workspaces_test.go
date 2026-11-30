@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/nodeapi"
 )
@@ -15,11 +16,13 @@ type workspaceCompute struct {
 
 	asked    []nodeapi.CommandKind
 	draining []bool
+	ctxs     []context.Context
 }
 
-func (w *workspaceCompute) WorkspaceCommand(_ context.Context, kind nodeapi.CommandKind,
+func (w *workspaceCompute) WorkspaceCommand(ctx context.Context, kind nodeapi.CommandKind,
 	_ nodeapi.WorkspaceCommand, draining bool,
 ) nodeapi.CommandResult {
+	w.ctxs = append(w.ctxs, ctx)
 	w.asked = append(w.asked, kind)
 	w.draining = append(w.draining, draining)
 
@@ -74,5 +77,40 @@ func TestAWorkspaceCommandIsRefusedWhereNothingCanRunIt(t *testing.T) {
 	if res := execute(t.Context(), &workspaceCompute{}, empty, false, nodeapi.VersionWorkspaces); res.OK ||
 		!strings.Contains(res.Error, "without what it asks") {
 		t.Fatalf("a workspace command with no body answered %+v", res)
+	}
+}
+
+type contextName struct{}
+
+// A WORKSPACE START OR SUSPEND THAT HAS BEGUN IS FINISHED, NOT CANCELLED, BY A STOP, as
+// a launch is: each runs under the launch context, which a stop leaves alone, and
+// every other workspace command under the poll's.
+func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
+	t.Parallel()
+
+	poll := context.WithValue(t.Context(), contextName{}, "poll")
+	launch := context.WithValue(t.Context(), contextName{}, "launch")
+
+	for kind, want := range map[nodeapi.CommandKind]string{
+		nodeapi.CommandGoldenBuild:      "launch",
+		nodeapi.CommandWorkspaceLaunch:  "launch",
+		nodeapi.CommandWorkspaceResume:  "launch",
+		nodeapi.CommandWorkspaceFork:    "launch",
+		nodeapi.CommandWorkspaceSuspend: "launch",
+		nodeapi.CommandWorkspaceDestroy: "poll",
+		nodeapi.CommandWorkspaceFind:    "poll",
+	} {
+		compute := &workspaceCompute{}
+		cmd := nodeapi.Command{ID: "c1", Kind: kind, Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+		executePolled(poll, launch, nil, compute, cmd, false, time.Second, nodeapi.VersionWorkspaces)
+
+		if len(compute.ctxs) != 1 {
+			t.Fatalf("%s reached the runtime %d times, want once", kind, len(compute.ctxs))
+		}
+
+		if got := compute.ctxs[0].Value(contextName{}); got != want {
+			t.Fatalf("%s ran under the %v context, want the %s context", kind, got, want)
+		}
 	}
 }

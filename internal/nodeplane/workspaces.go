@@ -73,17 +73,22 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
 	}
 
+	id, err := commandID()
+	if err != nil {
+		return nodeapi.CommandResult{}, "", err
+	}
+
 	p.mu.Lock()
 	n, known := p.nodes[nodeName]
 	p.mu.Unlock()
 
+	// A HOST NOT REGISTERED HERE IS ASKED NOTHING, and nothing queued is nothing
+	// acted on: said so, as a command never delivered is.
 	if !known {
-		return nodeapi.CommandResult{}, "", fmt.Errorf("%w: node %s is not registered", ErrNoNode, nodeName)
-	}
-
-	id, err := commandID()
-	if err != nil {
-		return nodeapi.CommandResult{}, "", err
+		return nodeapi.CommandResult{
+			ID: id, Error: fmt.Sprintf("no node process took the command: node %s is not registered", nodeName),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
 	}
 
 	pend := &pending{

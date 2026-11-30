@@ -1929,7 +1929,7 @@ func executePolled(
 	negotiated int,
 ) nodeapi.CommandResult {
 	if ctx.Err() == nil {
-		if cmd.Kind != nodeapi.CommandLaunch {
+		if cmd.Kind != nodeapi.CommandLaunch && !finishedOnceBegun(cmd.Kind) {
 			return execute(ctx, compute, cmd, draining, negotiated)
 		}
 		if executing != nil {
@@ -1944,6 +1944,19 @@ func executePolled(
 	defer finishCommand()
 
 	return execute(commandCtx, compute, cmd, true, negotiated)
+}
+
+// finishedOnceBegun is a workspace command that, once begun, a stop lets finish as it
+// does a launch: a start or a resume cut off part-way leaves a VMM that never ran,
+// its generation used, and a suspend cut off part-way a generation half written.
+func finishedOnceBegun(kind nodeapi.CommandKind) bool {
+	switch kind {
+	case nodeapi.CommandGoldenBuild, nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend:
+		return true
+	default:
+		return false
+	}
 }
 
 // execute runs one command and describes what happened.
