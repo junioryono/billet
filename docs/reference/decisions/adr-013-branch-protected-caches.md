@@ -4,9 +4,7 @@ Accepted, 2026-09-25. Issue #226.
 
 ## Context
 
-A scale-set runner is a pool member: GitHub registers it, then gives it whichever job it chooses, after the runner's caches are already attached. Until this decision, trust was the only thing that gated a cache. A trusted pool published everything it wrote, and an untrusted pool discarded every write and read only the trusted baseline. The reference deployment's pools are all untrusted, because they run pull requests, so every job pulled its images again, cloned its repository again, and built from nothing. The hosted runner products (Namespace, Blacksmith, BuildJet, WarpBuild, Depot) all document caching for pull requests, and GitHub's own Actions cache does too, under one rule: **a run writes its own ref, reads its own ref and then the default branch, and only the default branch writes what everyone reads.**
-
-Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith. The other product names here are trademarks of their owners, and billet is not affiliated with any of them.
+A scale-set runner is a pool member: GitHub registers it, then gives it whichever job it chooses, after the runner's caches are already attached. Until this decision, trust was the only thing that gated a cache. A trusted pool published everything it wrote, and an untrusted pool discarded every write and read only the trusted baseline. The reference deployment's pools are all untrusted, because they run pull requests, so every job pulled its images again, cloned its repository again, and built from nothing. GitHub's own Actions cache serves pull requests under one rule: **a run writes its own ref, reads its own ref and then the default branch, and only the default branch writes what everyone reads.**
 
 ## Decision
 

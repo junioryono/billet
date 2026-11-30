@@ -24,7 +24,7 @@ What *is* published is enough to rebuild:
 
 All MIT.
 
-So anyone matching that image is rebuilding it. One hosted provider's documentation is consistent with that: Blacksmith's says its Windows image is *"based on GitHub's official runner image but with some exclusions"* (no Visual Studio, no EdgeDriver, no Cosmos DB emulator), and only the party running a build can exclude from it.
+So anyone matching that image is rebuilding it. One hosted provider's documentation is consistent with that: [Blacksmith's](https://docs.blacksmith.sh/blacksmith-runners/overview) (read 2026-11-29) says its Windows runners are based on GitHub's official Windows runner image *"but with some exclusions"*, the full Visual Studio IDE among them.
 
 Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith.
 

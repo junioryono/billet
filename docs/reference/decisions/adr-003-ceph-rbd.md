@@ -162,9 +162,7 @@ Throughput on a mapped clone, `fio`, O_DIRECT, against `/dev/rbd0` — with the 
 
 Three things follow.
 
-**The number the caching plane rests on is met.** The target was a hosted provider's published figure, Blacksmith's 6 GB in 3 seconds (≈2 GB/s), which billet has not measured. A cache restore is a large sequential read, and at 4.5 GB/s 6 GB takes 1.3 s. This is the measurement that says the design is worth building on these disks.
-
-Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith.
+**The number the caching plane rests on is met.** The target was 6 GB in 3 seconds, ≈2 GB/s, and a cache restore is a large sequential read. At 4.5 GB/s that is 1.3 s. This is the measurement that says the design is worth building on these disks.
 
 **Queue depth 1 is a latency measurement wearing a throughput measurement's clothes**, and it is easy to publish by accident. The identical sequential read is 364 MB/s at qd1 and 4.5 GB/s at qd32 — a 12× difference from one flag. A `dd` benchmark is qd1 by construction, which is how the first pass at this table nearly recorded "246 MB/s" as Ceph's sequential write speed. (The pass before *that* recorded 5.8 GB/s, because `dd if=/dev/zero` writes zeros and librbd turns an all-zero write into a cheap zero op. Both numbers were wrong, in opposite directions, for different reasons. Benchmark with incompressible data at a realistic depth or do not benchmark.)
 

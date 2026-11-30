@@ -4,7 +4,7 @@
 
 **Fast GitHub Actions runners on machines you own, with the cloud as fallback and caches beside the jobs.**
 
-Run your CI on a Linux server, a Mac mini or bare metal you rent, with your own AWS account taking the jobs your hardware cannot. Once a deployment is running, a workflow moves over by changing its label:
+Run your CI on a Linux server, a Mac mini or bare metal you rent, with your own AWS account taking the jobs your hardware cannot. Once a deployment is running and its tier carries what a job needs, the job moves over by changing its label:
 
 ```diff
  jobs:
@@ -13,7 +13,7 @@ Run your CI on a Linux server, a Mac mini or bare metal you rent, with your own 
 +    runs-on: billet-2vcpu
 ```
 
-On every backend but Docker, which is there for trials, each job runs in a fresh VM that is destroyed when it ends. On Linux hosts and EC2, its Docker layers, images, sticky disks and `actions/cache` are served from a Ceph pool or EBS at the same site rather than across the internet. billet fills your machines first and spills the rest to EC2 under the same label, so a busy day spills to the cloud rather than waiting on your machines. With the control plane in AWS, a power cut at the office does not stop CI either. It is open source and one static binary. You run it yourself: nothing is hosted, GitHub never connects to you, and a single-box deployment accepts no connection from outside the machine.
+On Firecracker, tart and EC2, each job runs in a fresh VM that is destroyed when it ends. On Firecracker hosts and EC2, its Docker layers, images, sticky disks and `actions/cache` are served from a Ceph pool or EBS at the same site rather than across the internet. billet fills your machines first and spills the rest to EC2 under the same label, so a busy day spills to the cloud rather than waiting on your machines. With the control plane in AWS, new jobs keep going to EC2 while the office is down; a job that was running on office hardware has to be re-run. It is open source and one static binary. You run it yourself: nothing is hosted, GitHub never connects to you, and a single-box deployment accepts no connection from outside the machine.
 
 > **Pre-alpha.** Jobs run end to end through every backend against real GitHub and AWS, but do not point release or deploy pipelines at it yet. [What is proven](https://billet.readthedocs.io/en/latest/reference/status.html) says exactly what has run for real, by backend, with dates.
 
@@ -33,10 +33,10 @@ On every backend but Docker, which is there for trials, each job runs in a fresh
 
 - **Own the compute, rent the overflow.** A tier can name `[firecracker, ec2]`. The control plane fills your own machines before it buys an EC2 instance, and it picks the machine when the job is admitted. Failover under one unchanged label has completed against real GitHub and AWS.
 - **macOS on the Macs you already have.** tart VMs on Apple Silicon run macOS and arm64 Linux jobs; a real Xcode build has run to `BUILD SUCCEEDED` in one. AWS CodeBuild's reserved Apple Silicon fleet runs macOS jobs too, on its own or behind your Macs under one label.
-- **A fresh kernel for every job.** Firecracker microVMs under the jailer on Linux, tart VMs on a Mac, one EC2 instance or CodeBuild build per job in AWS, each destroyed when its job ends. Docker is there for trials.
-- **Caches where the jobs run.** Guest images, sticky disks, BuildKit state, the Docker image store and, on Linux, `actions/cache` itself, served from a Ceph pool or EBS at the same site. Your workflows keep using `actions/cache` unchanged.
-- **See what your CI is doing.** `billet jobs stats` and `jobs wait` say where time and queueing go, `billet logs search` searches what jobs wrote to their logs across runs, `billet jobs rightsize` says which jobs are on too large or too small a machine, `server.alerts` sends failed or slow jobs to Slack or a webhook, and `billet jobs attach` opens a terminal in a job's VM.
-- **Moving takes one command.** `billet migrate workflows` rewrites each `runs-on` that names a GitHub-hosted label to the tier that matches it, keeping your YAML's formatting, and can open the pull request.
+- **A fresh kernel for every job.** Firecracker microVMs under the jailer on Linux, tart VMs on a Mac and one EC2 instance per job in AWS, each destroyed when its job ends. CodeBuild runs one build per job, and its reserved Mac hosts are reused between builds, so it takes trusted work only. Docker is there for trials.
+- **Caches where the jobs run.** On Firecracker hosts and EC2: guest images, sticky disks, BuildKit state, the Docker image store and `actions/cache` itself, served from a Ceph pool or EBS at the same site. Your workflows keep using `actions/cache` unchanged. tart and CodeBuild jobs do not use these caches yet.
+- **See what your CI is doing.** `billet jobs stats` and `jobs wait` say where time and queueing go, `billet logs search` searches what jobs wrote to their logs across runs, `billet jobs rightsize` says which jobs are on too large or too small a machine, and `server.alerts` sends failed or slow jobs to Slack or a webhook.
+- **Moving starts with one command.** `billet migrate workflows` rewrites each literal `runs-on` that names a GitHub-hosted label to the tier that matches it, keeping your YAML's formatting, reports every value it leaves for you (an expression, a matrix value, a Windows label), and can open the pull request.
 - **Nothing hosted.** No SaaS, no webhook endpoint, no public IP, no tunnel. Nodes dial the control plane, the control plane dials GitHub, and that is all.
 
 ## Measured
@@ -47,8 +47,8 @@ Every figure here comes from a dated record of billet's own runs: the hardware, 
 |---|---|---|
 | Docker rebuild after a one-file source change (`setup-docker-builder`) | 2 to 15 s | 26 to 143 s with no cache, 19 to 56 s from a registry cache |
 | Docker rebuild with nothing changed | 1 to 2 s | 27 to 142 s with no cache, 5 s from a registry cache |
-| Save 1 GiB with `actions/cache` | 17.9 s | 47.5 s from GitHub's cache |
-| Restore it, first and second time | 22.1 s, 4.8 s | 31.9 s, 20.6 s from GitHub's cache |
+| Save 1 GiB with `actions/cache` | 17.91 s | 47.51 s from GitHub's cache |
+| Restore it, first and second time | 22.06 s, 4.79 s | 31.87 s, 20.60 s from GitHub's cache |
 
 The Docker rows are medians of three series per cell for Go, Rust, Node and Python projects, on 4 vCPU guests of an EC2 m8i.4xlarge node, on 2026-11-05 ([What a Docker build's cache saves](docs/reference/records/docker-builder.md)). The cache rows are one pair of runs on billet's per-job EC2 c7i.2xlarge runners in us-west-2, on 2026-11-05, with incompressible data: the baseline tier had billet's Actions cache off, so GitHub's cache served it ([Cache parity](docs/reference/records/cache-parity.md)). Neither row is a GitHub-hosted runner. [What is proven](https://billet.readthedocs.io/en/latest/reference/status.html) lists what has and has not been run for real, backend by backend.
 
@@ -143,9 +143,11 @@ Terraform modules live under [`terraform/modules`](terraform/modules/billet/READ
 
 billet is an open source, self-hosted alternative to Blacksmith. [Blacksmith](https://blacksmith.sh), [Namespace](https://namespace.so), [WarpBuild](https://warpbuild.com), [Depot](https://depot.dev) and [Actuated](https://actuated.com) are managed products. Among open-source projects, [actions-runner-controller](https://github.com/actions/actions-runner-controller) is GitHub's own and runs on Kubernetes, [terraform-aws-github-runner](https://github.com/github-aws-runners/terraform-aws-github-runner) runs runners in AWS, and [GARM](https://github.com/cloudbase/garm) manages runners across several providers. Use one of these if it fits. What billet puts in one place is one `runs-on` label across bare metal, Apple Silicon and the cloud, with failover between them and a cache at the same site, in one Apache-2.0 binary with no Kubernetes.
 
-billet has not benchmarked any of these products, and the numbers on this page compare billet only with GitHub's own cache and with running no cache. Where one of billet's designs follows an approach someone else has published, its decision record or the [upstream references](docs/reference/upstream-references.md) cite the source.
+billet has not benchmarked any of these products. The numbers on this page compare billet's caches only with GitHub's Actions cache, a BuildKit registry cache in GHCR, and no cache. Where one of billet's designs follows an approach someone else has published, its decision record or the [upstream references](docs/reference/upstream-references.md) cite the source.
 
-Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith. The other product names here are trademarks of their owners, and billet is not affiliated with any of them.
+Blacksmith is a trademark of its owner. billet is not affiliated with Blacksmith.
+
+The other product names here are trademarks of their owners, and billet is not affiliated with any of them.
 
 ## Contributing
 
