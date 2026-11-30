@@ -264,7 +264,7 @@ func shareApp(ctx context.Context, env cli.Env, plan configEdit, identity GitHub
 	// THE INSTALLATION IS ONE GRANT, so it is held to what every target it will
 	// serve needs, as `billet check` holds it: the new one's included, which is
 	// why this asks the config as it will be.
-	actions := app.AppActionsAccessOf(proposed, holderName)
+	actions := app.InstallationActionsAccessOf(proposed, holderName)
 
 	held, err := github.VerifyAppAt(ctx, nil, app.GitHubAPIBase, holder.AppID, key,
 		app.GitHubTargetOf(holder), holder.InstallationID, actions)
@@ -403,7 +403,9 @@ func waitForSharedRepository(ctx context.Context, env cli.Env, holder config.Git
 	if !noBrowser {
 		// THE URL IS PRINTED EITHER WAY, and it carries nothing secret, so a
 		// browser that did not open costs a copy and paste.
-		_ = openBrowser(ctx, page)
+		if err := openBrowser(ctx, page); err != nil {
+			fmt.Fprintf(env.Stdout, "(no browser opened: %v; open the page above yourself)\n", err)
+		}
 	}
 
 	fmt.Fprintf(env.Stdout, "Waiting for GitHub to report it (Ctrl-C stops; nothing has been changed)...\n")

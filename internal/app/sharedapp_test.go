@@ -173,7 +173,7 @@ func TestASharedAppsInstallationIsVerifiedForWhatEveryTargetNeeds(t *testing.T) 
 		"gadgets":                github.ActionsWrite,
 		"tools":                  github.ActionsNone,
 	} {
-		if got := AppActionsAccessOf(cfg, name); got != want {
+		if got := InstallationActionsAccessOf(cfg, name); got != want {
 			t.Errorf("target %s's installation is verified for %v, want %v", name, got, want)
 		}
 	}

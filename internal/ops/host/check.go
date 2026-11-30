@@ -232,7 +232,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			fmt.Fprintf(env.Stdout, "github   (verification skipped during maintenance)\n")
 		default:
 			inst, err := github.VerifyAppAt(ctx, nil, app.GitHubAPIBase, target.AppID, key,
-				app.GitHubTargetOf(target), target.InstallationID, app.AppActionsAccessOf(cfg, target.Name))
+				app.GitHubTargetOf(target), target.InstallationID, app.InstallationActionsAccessOf(cfg, target.Name))
 			switch {
 			case errors.Is(err, github.ErrAppUnverifiable):
 				verdict = githubUnverifiable

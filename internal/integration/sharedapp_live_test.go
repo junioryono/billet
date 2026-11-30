@@ -97,7 +97,7 @@ func TestLiveOneAppServesTwoRepositories(t *testing.T) {
 	// is installed on it, as the one installation, with the repository set.
 	for _, target := range targets {
 		inst, err := github.VerifyAppAt(probeCtx(t), nil, "", target.AppID, key, app.GitHubTargetOf(target),
-			target.InstallationID, app.AppActionsAccessOf(cfg, target.Name))
+			target.InstallationID, app.InstallationActionsAccessOf(cfg, target.Name))
 		if err != nil {
 			t.Fatalf("verify the App on %s: %v", target.Repository, err)
 		}
@@ -248,8 +248,14 @@ func liveRead(t *testing.T, token github.Token, path string) string {
 		Message string `json:"message"`
 	}
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	_ = json.Unmarshal(body, &answer)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	if err != nil {
+		return resp.Status + ": the answer broke off: " + err.Error()
+	}
+
+	if err := json.Unmarshal(body, &answer); err != nil {
+		return resp.Status + ": an answer that is not GitHub's error shape"
+	}
 
 	return resp.Status + ": " + answer.Message
 }

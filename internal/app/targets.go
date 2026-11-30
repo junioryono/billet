@@ -39,12 +39,12 @@ func ActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 	}
 }
 
-// AppActionsAccessOf is how much of the `actions` permission the INSTALLATION a
+// InstallationActionsAccessOf is how much of the `actions` permission the INSTALLATION a
 // target's App is installed as must hold: the most any target that App serves
 // needs, because one installation is one grant. A token's own need is
 // ActionsAccessOf, which KeyTokenScope holds a shared App's tokens to; what
 // verifies an installation asks this.
-func AppActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
+func InstallationActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 	most := ActionsAccessOf(cfg, name)
 
 	for _, t := range cfg.AppSharers(name) {
@@ -68,7 +68,7 @@ func AppActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 func KeyTokenScope(cfg *config.Config, target config.GitHubTarget) github.TokenScope {
 	scope := github.RepositoryScope(GitHubTargetOf(target))
 
-	if target.IsRepository() && AppActionsAccessOf(cfg, target.Name) == github.ActionsWrite &&
+	if target.IsRepository() && InstallationActionsAccessOf(cfg, target.Name) == github.ActionsWrite &&
 		ActionsAccessOf(cfg, target.Name) < github.ActionsWrite {
 		scope.Permissions = github.Permissions(github.ScopeRepository, github.ActionsRead)
 	}

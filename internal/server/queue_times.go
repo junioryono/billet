@@ -165,7 +165,8 @@ type queueTimeWork struct {
 // with none may still have seen the installation's budget spent.
 func installationBudgets(targets map[string]Target) map[string][]RESTHeadroom {
 	budgets := map[string][]RESTHeadroom{}
-	for _, target := range targets {
+	for name := range targets {
+		target := targets[name]
 		if h, ok := target.Provisioner.(RESTHeadroom); ok {
 			budgets[installationOf(target)] = append(budgets[installationOf(target)], h)
 		}

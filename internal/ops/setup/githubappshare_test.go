@@ -27,7 +27,7 @@ type shareFixture struct {
 	dir, cfgPath, keyPath string
 }
 
-func newShareFixture(t *testing.T, extra string) shareFixture {
+func newShareFixture(t *testing.T) shareFixture {
 	t.Helper()
 
 	dir := t.TempDir()
@@ -57,7 +57,7 @@ tiers:
     disk: 20GiB
     image: ghcr.io/actions/actions-runner:latest
     command: ["./run.sh"]
-` + extra
+`
 
 	if err := os.WriteFile(f.cfgPath, []byte(body), 0o600); err != nil {
 		t.Fatalf("write the config: %v", err)
@@ -210,7 +210,7 @@ func TestCreateSharesTheOwnersAppForAFurtherRepository(t *testing.T) {
 		"added while billet waits":    2,
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newShareFixture(t, "")
+			f := newShareFixture(t)
 			inst := serveInstallations(t, map[string]int64{"acme/widgets": 99, "acme/gadgets": 99},
 				map[string]int{"acme/gadgets": misses})
 			onboarded := stubOnboard(t, testKey(t), errors.New("the share path created an App"))
@@ -293,7 +293,7 @@ func TestASharedRepositoryOutsideTheAppsInstallationIsRefused(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newShareFixture(t, "")
+			f := newShareFixture(t)
 			inst := serveInstallations(t, map[string]int64{"acme/widgets": 99, "acme/gadgets": 99}, nil)
 			inst.answer("acme/gadgets", tc.answer)
 			stubOnboard(t, testKey(t), errors.New("the share path created an App"))
@@ -331,7 +331,7 @@ func TestTheAppToShareIsNamedWhenThereAreSeveral(t *testing.T) {
 	fixture := func(t *testing.T) shareFixture {
 		t.Helper()
 
-		f := newShareFixture(t, "")
+		f := newShareFixture(t)
 
 		body, err := os.ReadFile(f.cfgPath)
 		if err != nil {
@@ -481,7 +481,7 @@ func TestCreateSharesOnlyWhereItShould(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newShareFixture(t, "")
+			f := newShareFixture(t)
 			if tc.extra != "" {
 				body, err := os.ReadFile(f.cfgPath)
 				if err != nil {
