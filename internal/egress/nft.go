@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 const (
@@ -662,19 +664,6 @@ func parseRuleTable(out []byte) (ruleTable, error) {
 	return t, nil
 }
 
-// countRules is how many rules a script puts in each chain, by "family table chain".
-func countRules(script string) map[string]int {
-	out := map[string]int{}
-
-	for line := range strings.SplitSeq(script, "\n") {
-		if fields := strings.Fields(line); len(fields) > 4 && fields[0] == "add" && fields[1] == "rule" {
-			out[strings.Join(fields[2:5], " ")]++
-		}
-	}
-
-	return out
-}
-
 // heldRules is what the three tables hold.
 type heldRules struct {
 	bridge, routed, nat ruleTable
@@ -697,7 +686,7 @@ func (h heldRules) of(table string) ruleTable {
 // has lost the one rule that refuses, refuses nothing. It does not read the rules' text, so
 // a rule rewritten in place by hand reads as whole.
 func (h heldRules) enforces(b binding) bool {
-	for chain, want := range countRules(baseScript() + attachScript(b)) {
+	for chain, want := range workspacenet.ScriptRules(baseScript() + attachScript(b)) {
 		fields := strings.Fields(chain)
 		if h.of(fields[0] + " " + fields[1]).rules[fields[2]] != want {
 			return false
@@ -730,7 +719,8 @@ func (h heldRules) keepsOff(key, iface string, kind Kind, mark uint32) bool {
 
 	// EITHER IT WAS CLOSED, OR ITS LIST'S CHAIN STILL ENDS IN A REFUSAL: emptied, what that chain
 	// sends to it falls through to accept.
-	closed := guests.rules["job_"+key] == countRules(closedScript(key, iface, kind))[kind.table()+" job_"+key]
+	closedRules := workspacenet.ScriptRules(closedScript(key, iface, kind))
+	closed := guests.rules["job_"+key] == closedRules[kind.table()+" job_"+key]
 	held = held && (closed || guests.rules["deny_"+key] > 0)
 
 	if kind != BridgePort {

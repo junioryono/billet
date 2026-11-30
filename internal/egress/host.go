@@ -185,7 +185,7 @@ func WithGateway(addrOf func(iface string) (netip.Prefix, error)) Option {
 // It is not ready until Prepare has said so.
 func NewHost(stateDir string, log *slog.Logger, opts ...Option) *Host {
 	h := &Host{
-		log: log, stateDir: stateDir, run: runNft, addrOf: interfaceAddress, locals: localAddresses, forget: forgetConnections, upstreamPort: upstreamDNSPort,
+		log: log, stateDir: stateDir, run: runNft, addrOf: InterfaceAddress, locals: localAddresses, forget: forgetConnections, upstreamPort: upstreamDNSPort,
 		notReady: fmt.Errorf("%w: it has not been prepared", ErrNotReady),
 		live:     map[string]*attached{}, foundOnStart: map[string]*attached{}, byIface: map[string]string{},
 		slots: map[uint32]struct{}{}, done: map[string]Record{}, unrestored: map[string]uint32{}, orphanMarks: map[string]uint32{},
@@ -220,8 +220,9 @@ func (h *Host) upstreamOf(a Attachment, gateway netip.Prefix) netip.AddrPort {
 	return netip.AddrPortFrom(gateway.Addr(), h.upstreamPort)
 }
 
-// interfaceAddress is a device's IPv4 address and prefix.
-func interfaceAddress(iface string) (netip.Prefix, error) {
+// InterfaceAddress is a device's IPv4 address and prefix: the one read of a gateway, a
+// guest's here and a workspace resolver's upstream in the firecracker provider.
+func InterfaceAddress(iface string) (netip.Prefix, error) {
 	dev, err := net.InterfaceByName(iface)
 	if err != nil {
 		return netip.Prefix{}, fmt.Errorf("egress: find %s: %w", iface, err)

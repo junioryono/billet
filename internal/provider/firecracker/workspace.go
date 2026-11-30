@@ -840,31 +840,6 @@ func (p *Provider) readGoldenNetwork(res resources) (*goldenNetwork, error) {
 	return network, nil
 }
 
-// interfaceIPv4 is a device's IPv4 address and prefix.
-func interfaceIPv4(name string) (netip.Prefix, error) {
-	dev, err := net.InterfaceByName(name)
-	if err != nil {
-		return netip.Prefix{}, fmt.Errorf("firecracker: find %s: %w", name, err)
-	}
-
-	addrs, err := dev.Addrs()
-	if err != nil {
-		return netip.Prefix{}, fmt.Errorf("firecracker: read the addresses of %s: %w", name, err)
-	}
-
-	for _, a := range addrs {
-		if n, ok := a.(*net.IPNet); ok {
-			if addr, ok := netip.AddrFromSlice(n.IP.To4()); ok {
-				bits, _ := n.Mask.Size()
-
-				return netip.PrefixFrom(addr, bits), nil
-			}
-		}
-	}
-
-	return netip.Prefix{}, fmt.Errorf("firecracker: %s has no IPv4 address", name)
-}
-
 // checkWorkspacePool refuses a workspace range that overlaps an address this host holds
 // on any device but a workspace veth's own, which are in it by design.
 func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefix, error)) error {

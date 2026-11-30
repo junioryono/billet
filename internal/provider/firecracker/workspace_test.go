@@ -800,19 +800,13 @@ func TestAFormat4RecordReadsWithNoNetwork(t *testing.T) {
 	}
 }
 
-// THE NAMES AND LIMITS THREE PACKAGES SHARE ARE ONE: a bridge config refuses is the
-// prefix this package deletes by, and every tap index has a veth.
-func TestTheWorkspaceNamesAgreeAcrossPackages(t *testing.T) {
+// EVERY TAP INDEX HAS A VETH: this package allocates tap indices below maxTaps, and a
+// workspace's veth is named and addressed by its tap's index, up to config's count.
+func TestEveryTapIndexHasAWorkspaceVeth(t *testing.T) {
 	t.Parallel()
 
-	if workspacenet.LinkPrefix != config.WorkspaceLinkPrefix {
-		t.Errorf("workspacenet names veths %q and config refuses bridges named %q", workspacenet.LinkPrefix,
-			config.WorkspaceLinkPrefix)
-	}
-
-	limits := []int{workspacenet.MaxLinks, config.MaxWorkspaceLinks, maxTaps}
-	if slices.Min(limits) != slices.Max(limits) {
-		t.Errorf("veths, config and taps hold %v: a tap index past the veths has no network", limits)
+	if limits := []int{config.MaxWorkspaceLinks, maxTaps}; slices.Min(limits) != slices.Max(limits) {
+		t.Errorf("veths and taps hold %v: a tap index past the veths has no network", limits)
 	}
 }
 

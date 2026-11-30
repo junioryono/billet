@@ -17,6 +17,7 @@
 // toward the guest is one made from a socket opened in that namespace by the node, to
 // a preview port. A ruleset that cannot be proved in force refuses the launch.
 //
-// A LEAF: the standard library and x/sys only, so the firecracker provider and the
-// tests that stand a namespace up import it without importing each other.
+// A LEAF: the standard library, x/sys/unix and the config whose names and widths it
+// shares (depguard's workspacenet rule), so the firecracker provider and the tests that
+// stand a namespace up import it without importing each other.
 package workspacenet

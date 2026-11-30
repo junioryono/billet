@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 const (
@@ -1842,7 +1844,7 @@ func enforcingEntries(call string, mark uint32) []string {
 		}
 	}
 
-	for chain, n := range countRules(baseScript() + attachScript(guestRules(mark))) {
+	for chain, n := range workspacenet.ScriptRules(baseScript() + attachScript(guestRules(mark))) {
 		if name, ours := strings.CutPrefix(chain, table); ours {
 			for range n {
 				entries = append(entries, `{"rule":{"chain":"`+name+`"}}`)

@@ -477,7 +477,7 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		return ns, nil
 	}
 	p.linkAlias = sysLinkAlias
-	p.bridgeAddress = interfaceIPv4
+	p.bridgeAddress = egress.InterfaceAddress
 	p.goldenNet = p.readGoldenNetwork
 	p.hostAddrs = hostAddresses
 	p.guestLink = makeTap

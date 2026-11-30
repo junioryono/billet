@@ -5,22 +5,24 @@ import (
 	"fmt"
 	"net/netip"
 	"strconv"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
-// The device names a workspace's network uses. LinkPrefix is the host's end of a
-// workspace's veth, named after the index of its guest device; the names inside the
-// namespace are its own and collide with nothing.
+// The device names a workspace's network uses. The names inside the namespace are its
+// own and collide with nothing.
 const (
-	// LinkPrefix must equal config.WorkspaceLinkPrefix, which a bridge may not use;
-	// this package is a leaf and does not import config, and a test holds them equal.
-	LinkPrefix = "bw-"
+	// LinkPrefix is the host's end of a workspace's veth, named after the index of its
+	// guest device; config refuses it to a bridge.
+	LinkPrefix = config.WorkspaceLinkPrefix
 	// Uplink is the namespace's end of the veth.
 	Uplink = "veth0"
 	// MaxLinks is how many workspace veths one host can name: one per guest device
-	// index, as config.MaxWorkspaceLinks.
-	MaxLinks = 4096
+	// index.
+	MaxLinks = config.MaxWorkspaceLinks
 	// linkBits is each veth's own subnet, a /30: the host's end, the namespace's end.
-	linkBits = 30
+	// config's, so a range config accepted holds one for every index.
+	linkBits = config.WorkspaceLinkBits
 )
 
 // Link is one workspace's veth: the host's end and the addresses at both ends.

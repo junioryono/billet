@@ -180,7 +180,8 @@ func NamespaceTables() []string { return []string{namespaceTable} }
 // RuleCounts is how many rules each chain holds, keyed "family table chain".
 type RuleCounts map[string]int
 
-// ScriptRules is how many rules a script puts in each chain.
+// ScriptRules is how many rules a script puts in each chain. THE ONE COUNT: the egress
+// package proves a guest's rules in force by it too.
 func ScriptRules(script string) RuleCounts {
 	out := RuleCounts{}
 
