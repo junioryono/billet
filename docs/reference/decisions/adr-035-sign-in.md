@@ -1,0 +1,47 @@
+# ADR-035: Signing in with a sign-in GitHub App, sessions as hashes, and trust in a configured issuer
+
+Proposed, 2026-11-29. Issue #969. The GitHub behaviour it rests on is written to GitHub's documentation and is still to be measured: [the sign-in record](../records/sign-in.md) is where each fact is pinned, with its date, before this is accepted.
+
+## Context
+
+A person must sign in to a control plane before the app (#519), the API ([ADR-034](adr-034-control-plane-api.md)) or the MCP server (#517) can act for them. Until now nobody signed in: an operator was whoever held a shell on the controller's host. billet must never handle a password, must decide what a person may see from what GitHub says of them, and must refuse whenever GitHub could not be asked.
+
+## Decision
+
+### Which registration signs a person in
+
+**A sign-in GitHub App of the deployment's own, with user authorisation only.** It has a client id and a client secret, asks for no permission beyond the metadata every App has, holds no private key, and is installed on every owner or repository the deployment serves. A person signs in through it with the authorization code flow and PKCE, and the control plane asks GitHub, with the person's own user token, which repositories they may see through its installations (`GET /user/installations`, then each installation's repositories): GitHub's intersection of what the App is installed on and what the person has access to.
+
+**Not the runner App.** A deployment has one runner App per target, so a person would consent once per target; the runner App's client secret is discarded at creation (`App.Forget`); ADR-017 already refused to widen the runner App for workspaces; and on a deployment whose installation tokens come from a broker (ADR-025) the runner App's credentials are the broker's, while the sign-in App needs none of them.
+
+**Not an OAuth App.** Seeing whether a person may read a private repository through an OAuth App needs the `repo` scope, which grants far more than reading, and an organisation can block OAuth Apps outright.
+
+**Who may sign in.** A person who sees at least one served repository. Anyone else is refused, and nothing is written for them. For a repository target on a personal account (ADR-011) the rule is the same: the App is installed on that one repository, and a person sees it when GitHub lists it for them.
+
+**A list is read whole or not at all.** Every page of installations and repositories is read; a page that fails, a list that ends short of or past the total GitHub stated, or more repositories than one read takes refuses the sign-in (could-not-tell, or too many to read at once), never a shorter scope.
+
+### Sessions
+
+**What the browser holds, and what the ledger keeps.** A session is a 256-bit random token in a `__Host-` cookie, `HttpOnly`, `Secure` on an https origin and `SameSite=Lax`; its CSRF token is a second, in the one cookie the app's script may read. The ledger keeps the SHA-256 of each, a separate random id an operator lists and revokes by, who the session is for and when it expires (migration 86), so a copy of the ledger signs nobody in. The sign-in's state, PKCE verifier and nonce travel in a short-lived cookie this process sealed, so nothing is written before consent, and a callback this process did not begin is refused before anything is asked of GitHub.
+
+**No person's GitHub credential at rest.** The person's user token, and its refresh token, are held only in the controller's memory, keyed by session. A refreshed token is kept the moment GitHub issues it, since a refresh token is good for one refresh. After a restart or a takeover the session's row still stands but this process holds no token for it, so the person is asked to sign in again; GitHub re-approves an App the person already authorised, which is to be measured. Sessions surviving a restart would need the token at rest, encrypted under a key the standby can read, and that is not worth its key lifecycle yet.
+
+**What a person may see is read again.** Once a grant is older than `authorization_recheck` (default 5 minutes) the next request reads it again from GitHub, with concurrent requests of one session sharing one read. A narrower answer narrows the grant and ends every request and stream the wider one authorised. GitHub refusing the person's token, or the person now seeing nothing served, ends the session. A read GitHub does not answer refuses that request and keeps the session, since could-not-tell says nothing of the person, and the next requests for 30 seconds are refused the same way without asking again.
+
+**Expiry, sign-out and revocation.** A session lasts at most `session_lifetime` (default 12 hours). Signing out ends it. `billet sessions revoke` ends one, a subject's or every session from the controller's host, writing the ledger beside the running control plane. The edge reads the session's row at every request, so an ended session is refused on its next one wherever it was ended; and every request's context derives from its grant, which a watch ends when its session's row says it ended, so a revoked session's open requests and streams end too (ADR-017's "authorisation lasts as long as it holds"). The watch reads the ledger only while this process holds a grant.
+
+### Trusting a configured issuer
+
+**Generic, and static.** `server.edge.oidc` names OpenID Connect issuers the control plane trusts; no provider is named in this repository. A program presents a token one of them signed as a bearer token; a person signs in through one in a browser when it is given a client. What a subject it vouches for may see is the issuer's static grant (organisations served whole, repositories served), optionally limited to subjects carrying a required claim; it can only narrow what the deployment serves, and anything finer (roles, group mapping, SAML, SCIM) belongs in `ee/`.
+
+**Verification.** The issuer's discovery document is read over https and must name the issuer exactly; its keys are read through it, kept for an hour so a key the issuer removed stops being trusted, read again for an unknown key at most once a minute, and not asked for again for 30 seconds after a read failed. A token is accepted only signed by RS256, ES256 or EdDSA with a key of the matching kind, with its issuer exactly the configured one, its audience (the configured audience for a bearer token, the client for an ID token, with `azp` when it names a party), its expiry and not-before within a minute's leeway, a subject, and the required claim. A token naming an issuer that is not configured is refused before anything is asked of anyone. An issuer that could not be asked refuses the request as could-not-tell. A browser session through an issuer ends no later than its ID token.
+
+## Measure before accepting
+
+Each is a probe against GitHub with the sign-in App and two accounts, one a member of the test organisation and one not, recorded in [the sign-in record](../records/sign-in.md) with its date:
+
+- what `GET /user/installations` and `GET /user/installations/{id}/repositories` answer a member, a non-member and an outside collaborator, for a private and a public repository, with an App that holds only metadata;
+- whether the authorize endpoint enforces `code_challenge` (an exchange with the wrong verifier fails);
+- a user token's `expires_in`, whether a refresh token is issued and rotated, and what a spent refresh token answers;
+- whether a second authorisation after consent returns without a prompt;
+- what a revoked user token answers each read (401, or something else).

@@ -38,6 +38,8 @@ adr-030-rented-bare-metal-pool
 adr-031-job-logs
 adr-032-job-attach
 adr-033-root-disks-on-a-local-thin-pool
+adr-034-control-plane-api
+adr-035-sign-in
 ```
 
 | Record | Decides |
@@ -75,3 +77,5 @@ adr-033-root-disks-on-a-local-thin-pool
 | [ADR-031](adr-031-job-logs.md) | why a job's log is kept on its node and indexed on the control plane, in a file a day of its own, and read back through the node wire |
 | [ADR-032](adr-032-job-attach.md) | why a terminal reaches a job's VM over a stream the node dials back, and why a hold on a failed job's VM delays a destroy and never authorises one |
 | [ADR-033](adr-033-root-disks-on-a-local-thin-pool.md) | why a node may keep its guests' root disks on a dm-thin pool of its own, over the Ceph golden as a read-only origin, why that pool needs a drive of its own rather than the system mirror or an OSD, and why a capturing tier keeps RBD clones |
+| [ADR-034](adr-034-control-plane-api.md) | why the control plane's HTTP API sits behind an edge of its own, off by default and served by the controller only, what authenticates a request and what a repository reader is shown, and why the Go types are the schema |
+| [ADR-035](adr-035-sign-in.md) | why a person signs in with a sign-in GitHub App of the deployment's own rather than the runner App or an OAuth App, why sessions are kept as hashes and the person's GitHub token only in memory, how a revocation ends what a session authorised, and how a configured issuer is trusted |
