@@ -700,18 +700,25 @@ func (s *Server) reconcile(ctx context.Context) (map[string]*ScaleSet, map[strin
 			return nil, nil, fmt.Errorf("server: no scale set for tier %s and no error explaining why", t.Label)
 		}
 
-		// AN UNTRUSTED POOL A CONTAINER MAY SERVE is proved private before its
-		// session opens, and so before anything is advertised, and again before
-		// every registration (ADR-034): for the group the scale set is in, which
-		// the set's own record names, so a renamed group cannot answer for it.
+		// AN UNTRUSTED POOL A CONTAINER MAY SERVE is asked about at startup, for
+		// the group the scale set is in, and REPORTED, not refused: the refusal is
+		// the plane's, before every registration (ADR-034). A config that carried
+		// such a tier before this check existed started, and every docker node
+		// refused its jobs; an automatic upgrade must not turn that into a control
+		// plane that does not start.
 		if config.SharesHostKernel(*t) {
 			validator, ok := prov.(privatePoolValidator)
+
+			var err error
 			if !ok {
-				return nil, nil, fmt.Errorf("server: tier %s is untrusted on docker, but its provisioner "+
-					"cannot verify that GitHub keeps public repositories out of its pool", t.Label)
+				err = errors.New("its provisioner cannot verify that GitHub keeps public repositories out")
+			} else {
+				err = validator.ValidatePrivatePool(ctx, t.RunnerGroup, set.ID)
 			}
-			if err := validator.ValidatePrivatePool(ctx, t.RunnerGroup, set.ID); err != nil {
-				return nil, nil, fmt.Errorf("server: refuse untrusted docker tier %s: %w", t.Label, err)
+
+			if err != nil {
+				s.log.Error("an untrusted docker tier's pool is not proved private, so no container will be "+
+					"started for it until it is", "tier", t.Label, "error", err)
 			}
 		}
 

@@ -522,6 +522,10 @@ func (r *Runner) Launch(
 		if local, ok := r.jit.(privatePoolValidator); ok {
 			if _, remote := r.jit.(wireVersioned); !remote {
 				if err := local.ValidatePrivatePool(ctx, tier.Label, tier.RunnerGroup, setID); err != nil {
+					// The cached id is dropped, as a failed mint drops it: a set
+					// recreated under the same name has another id.
+					r.forgetScaleSet(tier.Label)
+
 					return fmt.Errorf("node: tier %q runs untrusted work in a container, and its pool is not "+
 						"proved private: %w", tier.Label, err)
 				}
