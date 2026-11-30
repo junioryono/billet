@@ -28,8 +28,9 @@ const (
 	// sweep destroys what no report is owed for.
 	maxKeptRecords = 256
 	// recordSchema is the attachment file's shape. A file of another is treated as
-	// no file: the guest stays closed, and is said to.
-	recordSchema = 1
+	// no file: the guest stays closed, and is said to. Schema 2 added a gateway and
+	// an upstream of the attachment's own, and schema 1 still reads (readFile).
+	recordSchema = 2
 	// maxRecordBytes bounds reading a file this package writes.
 	maxRecordBytes = 1 << 20
 	recordSuffix   = ".json"
@@ -55,6 +56,36 @@ type Attachment struct {
 	// BridgePort, the interface itself for a Routed one.
 	Network string
 	Kind    Kind
+	// Gateway, when set, is the guest's gateway and its subnet, in place of reading
+	// Network's address: a workspace's veth is given its address by the provider,
+	// which knows it, and nothing is read back from a device a restart may find gone.
+	Gateway netip.Prefix
+	// Upstream, when set, is where the guest's resolver asks, in place of the host's
+	// resolver on the gateway: nothing answers DNS on a workspace's veth, so its
+	// resolver asks the trusted bridge's.
+	Upstream netip.AddrPort
+}
+
+// gatewayOf is a's gateway, as given or read from its network.
+func (h *Host) gatewayOf(a Attachment) (netip.Prefix, error) {
+	if a.Gateway.IsValid() {
+		if !a.Gateway.Addr().Is4() {
+			return netip.Prefix{}, fmt.Errorf("egress: the gateway %s of %s is not IPv4", a.Gateway, a.Key)
+		}
+
+		return a.Gateway, nil
+	}
+
+	return h.addrOf(a.Network)
+}
+
+// upstreamOf is where a's resolver asks: as given, or the host's resolver on its gateway.
+func (h *Host) upstreamOf(a Attachment, gateway netip.Prefix) netip.AddrPort {
+	if a.Upstream.IsValid() {
+		return a.Upstream
+	}
+
+	return netip.AddrPortFrom(gateway.Addr(), h.upstreamPort)
 }
 
 // attached is one guest this process has rules for.
@@ -307,10 +338,18 @@ func checkHost(ctx context.Context, run runFunc) error {
 			"dropped; converge the host with the collection from this release", GuardRuleComment)
 	}
 
-	script := baseScript() + attachScript(binding{
-		key: "readiness", iface: "readiness0", kind: BridgePort, gateway: netip.MustParsePrefix("192.0.2.1/24"),
-		mark: markBase, port: 1, listed: true, prefixes: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
-	})
+	// BOTH KINDS, since each hangs off a different family's hook: a kernel with the bridge
+	// family and not the inet one's, or the other way round, can run one and not the other.
+	script := baseScript()
+
+	for i, kind := range []Kind{BridgePort, Routed} {
+		script += attachScript(binding{
+			key: fmt.Sprintf("readiness%d", i), iface: fmt.Sprintf("readiness%d", i), kind: kind,
+			gateway: netip.MustParsePrefix(fmt.Sprintf("192.0.%d.1/24", 2+i)), mark: markBase | uint32(1+i),
+			port: 1, listed: true, prefixes: []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")},
+			local: []netip.Addr{netip.MustParseAddr("203.0.113.1")},
+		})
+	}
 
 	if _, err := run(ctx, script, "-c", "-f", "-"); err != nil {
 		return fmt.Errorf("this kernel or nft refuses a guest's rules: %w", err)
@@ -515,6 +554,7 @@ func (h *Host) settleGone(ctx context.Context, key string) {
 			return
 		}
 
+		// ONLY THE NAMES A REMOVAL NEEDS, which a file whose gateway no longer parses still has.
 		h.removeOrKeep(ctx, &attached{Attachment: Attachment{Key: key, Interface: file.Interface,
 			Network: file.Network, Kind: file.Kind}, mark: orphan, listed: file.Listed, judged: true})
 
@@ -557,9 +597,14 @@ func (h *Host) restoreRules(ctx context.Context, file attachmentFile) bool {
 	}
 
 	p, err := Compile(file.Allow)
+
+	var attachment Attachment
 	if err == nil {
-		err = h.attach(ctx, Attachment{Key: file.Key, Interface: file.Interface, Network: file.Network,
-			Kind: file.Kind}, p, mark)
+		attachment, err = file.attachment()
+	}
+
+	if err == nil {
+		err = h.attach(ctx, attachment, p, mark)
 	}
 
 	if err != nil {
@@ -922,7 +967,7 @@ func (h *Host) freeMark(mark uint32) {
 // THE BASE CHAINS GO IN WITH THE GUEST'S, in one transaction: a chain that nothing jumps
 // to because something emptied them is a list that was not applied.
 func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uint32) error {
-	gateway, err := h.addrOf(a.Network)
+	gateway, err := h.gatewayOf(a)
 	if err != nil {
 		return err
 	}
@@ -959,7 +1004,7 @@ func (h *Host) attach(ctx context.Context, a Attachment, p *Policy, reserved uin
 		rec: newRecorder(p.Listed(), false), admitted: map[netip.Addr]struct{}{},
 	}
 
-	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamPort, h.log.With("guest", a.Key),
+	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamOf(a, gateway), h.log.With("guest", a.Key),
 		func(ctx context.Context, addrs []netip.Addr) error { return h.admit(ctx, guest, addrs) })
 	if err != nil {
 		return err
@@ -1479,7 +1524,17 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		return
 	}
 
-	gateway, err := h.addrOf(file.Network)
+	attachment, err := file.attachment()
+	if err != nil {
+		fail("read the policy file of", err)
+
+		return
+	}
+
+	// THE INTERFACE AND KIND THE KERNEL DISPATCHES ON, which are what is being served.
+	attachment.Interface, attachment.Kind = a.Interface, a.Kind
+
+	gateway, err := h.gatewayOf(attachment)
 	if err != nil {
 		fail("find the gateway of", err)
 
@@ -1494,12 +1549,12 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 	}
 
 	guest := &attached{
-		Attachment: Attachment{Key: a.Key, Interface: a.Interface, Network: file.Network, Kind: a.Kind},
+		Attachment: attachment,
 		mark:       mark, listed: true, policy: p, gateway: gateway,
 		rec: newRecorder(true, true), admitted: map[netip.Addr]struct{}{},
 	}
 
-	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamPort, h.log.With("guest", a.Key),
+	guest.fwd, err = newForwarder(p, guest.rec, gateway, h.upstreamOf(attachment, gateway), h.log.With("guest", a.Key),
 		func(ctx context.Context, addrs []netip.Addr) error { return h.admit(ctx, guest, addrs) })
 	if err != nil {
 		fail("bind a resolver for", err)
@@ -1583,13 +1638,57 @@ type attachmentFile struct {
 	// Mark is what its connections carry, which the kernel's tracker keeps after a flush
 	// has taken the rules that would have said so.
 	Mark uint32 `json:"mark,omitempty"`
+	// Gateway and Upstream are the attachment's own (Attachment.Gateway, .Upstream),
+	// empty when its gateway is read from its network and its resolver asks the host's
+	// on it. Schema 2; a schema 1 file names neither.
+	Gateway  string `json:"gateway,omitempty"`
+	Upstream string `json:"upstream,omitempty"`
+}
+
+// attachment is what the file says the guest was attached as. A gateway or an
+// upstream that does not parse is an error, never an attachment without one: a
+// workspace's veth holds no resolver of its own to fall back to.
+func (f attachmentFile) attachment() (Attachment, error) {
+	a := Attachment{Key: f.Key, Interface: f.Interface, Network: f.Network, Kind: f.Kind}
+
+	if f.Gateway != "" {
+		gateway, err := netip.ParsePrefix(f.Gateway)
+		if err != nil {
+			return Attachment{}, fmt.Errorf("egress: the policy file of %s names a gateway that is not one: %w",
+				f.Key, err)
+		}
+
+		a.Gateway = gateway
+	}
+
+	if f.Upstream != "" {
+		upstream, err := netip.ParseAddrPort(f.Upstream)
+		if err != nil {
+			return Attachment{}, fmt.Errorf("egress: the policy file of %s names an upstream that is not one: %w",
+				f.Key, err)
+		}
+
+		a.Upstream = upstream
+	}
+
+	return a, nil
 }
 
 func (h *Host) writeFile(a Attachment, p *Policy, mark uint32) error {
-	data, err := json.Marshal(attachmentFile{
+	file := attachmentFile{
 		Schema: recordSchema, Key: a.Key, Interface: a.Interface, Kind: a.Kind, Network: a.Network,
 		Listed: p.Listed(), Allow: p.allow, Mark: mark,
-	})
+	}
+
+	if a.Gateway.IsValid() {
+		file.Gateway = a.Gateway.String()
+	}
+
+	if a.Upstream.IsValid() {
+		file.Upstream = a.Upstream.String()
+	}
+
+	data, err := json.Marshal(file)
 	if err != nil {
 		return fmt.Errorf("egress: encode the policy of %s: %w", a.Key, err)
 	}
@@ -1625,7 +1724,9 @@ func (h *Host) readFile(key string) (attachmentFile, error) {
 		return attachmentFile{}, fmt.Errorf("egress: read the policy of %s: %w", key, err)
 	}
 
-	if file.Schema != recordSchema || file.Key != key {
+	// SCHEMA 1 STILL READS: it is schema 2 without a gateway or an upstream of its own,
+	// which is every guest an earlier billet attached.
+	if (file.Schema != recordSchema && file.Schema != 1) || file.Key != key {
 		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is schema %d for %q", key, file.Schema,
 			file.Key)
 	}

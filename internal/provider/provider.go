@@ -143,6 +143,11 @@ type Spec struct {
 	// and any other refuses it (EgressEnforcer); a backend that ignored it would
 	// run a listed tier's job open.
 	Egress *egress.Policy
+	// Workspace, when set, runs the guest in a network namespace of its own with the
+	// golden's address, its ingress denied but for the preview ports a relay opens
+	// from inside it (WorkspaceSpec). Only firecracker runs one; every other backend
+	// refuses it.
+	Workspace *WorkspaceSpec
 	// Arch is the architecture the tier's jobs run on, or empty for a tier that
 	// names none (ADR-022). A backend that can tell what a shape or an image runs
 	// on refuses another.

@@ -141,6 +141,11 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 			"tap can carry", spec.Name)
 	}
 
+	if spec.Workspace != nil {
+		return nil, fmt.Errorf("docker: %s is a workspace, which only a firecracker guest in a network "+
+			"namespace of its own can be", spec.Name)
+	}
+
 	// REFUSED, not defaulted. Every stock runner image's default command is a
 	// shell, so a spec with no command produces a container that starts, exits at
 	// once, and reports success the whole way — billet logs a started runner and

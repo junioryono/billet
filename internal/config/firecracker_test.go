@@ -349,3 +349,59 @@ func TestACPUPlacementIsCompactSpreadPackedOrNothing(t *testing.T) {
 		t.Errorf("a padded placement normalized to %q, want %q", f.CPUPlacement, CPUPlacementSpread)
 	}
 }
+
+// A BRIDGE NAMED LIKE A DEVICE BILLET CREATES PER GUEST IS REFUSED, both kinds: a
+// launch would one day create that exact name and be refused, and every launch after.
+func TestABridgeNamedLikeAGuestDeviceIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{TapPrefix + "3", WorkspaceLinkPrefix + "3"} {
+		f := validFirecracker()
+		f.Bridge = name
+
+		if got := firecrackerErrors(f); !strings.Contains(got, "names a device it creates for each guest") {
+			t.Errorf("the bridge %q was not refused for its prefix, got: %s", name, got)
+		}
+	}
+}
+
+// A WORKSPACE RANGE IS REFUSED WHERE A VETH COULD NOT BE GIVEN AN ADDRESS IN IT, and
+// accepted where every device index has its /30.
+func TestTheWorkspaceNetworkHoldsAVethForEveryDevice(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		value, says string
+	}{
+		{"10.77.0.0", "not an address range"},
+		{"fd00:77::/48", "not IPv4"},
+		{"10.77.0.1/18", "host bits set"},
+		{"127.64.0.0/18", "loopback"},
+		{"169.254.0.0/18", "link-local"},
+		{"224.0.0.0/18", "multicast"},
+		{"10.77.0.0/19", "fewer than 4096"},
+	} {
+		f := validFirecracker()
+		f.WorkspaceNetwork = tc.value
+
+		if got := firecrackerErrors(f); !strings.Contains(got, tc.says) {
+			t.Errorf("workspace_network %q: expected an error saying %q, got: %s", tc.value, tc.says, got)
+		}
+	}
+
+	for _, value := range []string{"", "10.77.0.0/18", "10.0.0.0/8"} {
+		f := validFirecracker()
+		f.WorkspaceNetwork = value
+
+		if errs := CheckFirecracker(f); len(errs) != 0 {
+			t.Errorf("workspace_network %q was refused: %v", value, errs)
+		}
+	}
+
+	f := FirecrackerConfig{KernelImage: "/k", Bridge: "br0", WorkspaceNetwork: " 10.77.0.0/18 "}
+	f.Normalize()
+
+	if f.WorkspaceNetwork != "10.77.0.0/18" {
+		t.Errorf("workspace_network normalised to %q, want it trimmed", f.WorkspaceNetwork)
+	}
+}

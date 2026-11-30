@@ -1,0 +1,163 @@
+package egress
+
+import (
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// aWorkspace is a workspace's veth, its gateway and its upstream given rather than read:
+// nothing answers DNS on a veth, and its address is the provider's.
+func aWorkspace() Attachment {
+	return Attachment{
+		Key: guestKey, Interface: "bw-7", Network: "bw-7", Kind: Routed,
+		Gateway:  netip.MustParsePrefix("127.0.0.1/30"),
+		Upstream: netip.MustParseAddrPort("127.0.0.1:5353"),
+	}
+}
+
+// A WORKSPACE IS ATTACHED WITH THE GATEWAY AND THE UPSTREAM IT WAS GIVEN, never what its
+// network reads as: the host's resolver is not on a veth, and the rules are made from the
+// gateway given. And both are kept, so the next process serves it the same way.
+func TestAWorkspaceIsAttachedWithTheGatewayAndUpstreamItWasGiven(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+	a := aWorkspace()
+
+	if err := h.Attach(t.Context(), a, listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE GIVEN /30, NOT THE /8 WithGateway ANSWERS FOR ANY DEVICE.
+	script := scriptWith(t, f, "add chain inet billet_egress_routed job_"+guestKey)
+	if !strings.Contains(script, "ip saddr != 127.0.0.0/30 goto deny_"+guestKey) {
+		t.Errorf("the rules were not made from the gateway given:\n%s", script)
+	}
+
+	if got := h.live[guestKey].fwd.upstream; got != a.Upstream {
+		t.Errorf("the resolver asks %s, want the upstream given, %s", got, a.Upstream)
+	}
+
+	file, err := h.readFile(guestKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if file.Schema != recordSchema || recordSchema != 2 {
+		t.Errorf("the file is schema %d, want %d (2)", file.Schema, recordSchema)
+	}
+
+	kept, err := file.attachment()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if kept != a {
+		t.Errorf("the file keeps %+v, want %+v", kept, a)
+	}
+}
+
+// AN ATTACHMENT THAT GIVES NEITHER READS ITS NETWORK AND ASKS THE HOST'S RESOLVER THERE, as
+// every bridge guest does.
+func TestABridgeGuestStillAsksTheResolverOnItsGateway(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, want := h.live[guestKey].fwd.upstream, netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"),
+		upstreamDNSPort); got != want {
+		t.Errorf("the resolver asks %s, want the host's on the gateway, %s", got, want)
+	}
+}
+
+// A SCHEMA 1 FILE STILL READS, as an attachment with no gateway or upstream of its own,
+// which is every guest an earlier billet attached; ONE WHOSE GATEWAY DOES NOT PARSE IS AN
+// ERROR, never a workspace silently served by the gateway its network reads as.
+func TestAnEarlierFileReadsAndABrokenOneDoesNot(t *testing.T) {
+	t.Parallel()
+
+	h := aHost(t, newFakeNft())
+
+	if err := os.MkdirAll(h.stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	write := func(body string) {
+		t.Helper()
+
+		if err := os.WriteFile(filepath.Join(h.stateDir, guestKey+recordSuffix), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(`{"schema":1,"key":"` + guestKey + `","interface":"bt-7","kind":"bridge-port","network":"billet0",` +
+		`"listed":true,"allow":["example.com"],"mark":2984706053}`)
+
+	file, err := h.readFile(guestKey)
+	if err != nil {
+		t.Fatalf("a schema 1 file: %v", err)
+	}
+
+	if a, err := file.attachment(); err != nil || a != aGuest() {
+		t.Errorf("a schema 1 file reads as %+v (%v), want %+v", a, err, aGuest())
+	}
+
+	write(`{"schema":3,"key":"` + guestKey + `","interface":"bt-7","kind":"bridge-port","network":"billet0"}`)
+
+	if _, err := h.readFile(guestKey); err == nil || !strings.Contains(err.Error(), "schema 3") {
+		t.Errorf("a schema 3 file read as %v, want it refused", err)
+	}
+
+	for field, value := range map[string]string{"gateway": "not-a-prefix", "upstream": "127.0.0.1"} {
+		write(`{"schema":2,"key":"` + guestKey + `","interface":"bw-7","kind":"routed","network":"bw-7",` +
+			`"listed":true,"` + field + `":"` + value + `"}`)
+
+		file, err := h.readFile(guestKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := file.attachment(); err == nil || !strings.Contains(err.Error(), "names a"+
+			map[string]string{"gateway": " gateway", "upstream": "n upstream"}[field]) {
+			t.Errorf("a file whose %s is %q read as %v, want it refused", field, value, err)
+		}
+	}
+}
+
+// READINESS DRY-RUNS BOTH KINDS: a workspace's chain hangs off the inet family's hook, a
+// bridge guest's off the bridge family's, and a kernel can carry one and not the other.
+func TestReadinessDryRunsAWorkspacesRulesToo(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	preparedHost(t, f)
+
+	dry := f.allScripts()
+	if len(dry) == 0 || !strings.HasPrefix(dry[0], "-c -f -\n") {
+		t.Fatalf("scripts = %q, want the dry run first", dry)
+	}
+
+	for _, want := range []string{
+		"add chain bridge billet_egress job_readiness0",
+		"add chain inet billet_egress_routed job_readiness1",
+		`add element inet billet_egress_routed guests { "readiness1" : jump job_readiness1 }`,
+	} {
+		if !strings.Contains(dry[0], want) {
+			t.Errorf("the dry run has no %q:\n%s", want, dry[0])
+		}
+	}
+
+	if slices.ContainsFunc(dry[1:], func(s string) bool { return strings.Contains(s, "readiness") }) {
+		t.Error("a readiness binding was installed for real")
+	}
+}

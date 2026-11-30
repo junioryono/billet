@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -76,6 +77,16 @@ type FirecrackerConfig struct {
 	// CPUPlacementCompact, CPUPlacementSpread or CPUPlacementPacked. Empty, the
 	// default, lets every guest run on every cpu, as it always has.
 	CPUPlacement string `yaml:"cpu_placement,omitempty"`
+	// WorkspaceNetwork is the IPv4 range each workspace's veth takes a /30 of, by
+	// the index of its guest device: the host's end and the end inside the
+	// workspace's own network namespace (ADR-017, #510). Empty, the default, refuses
+	// every workspace on this node.
+	//
+	// NO DEFAULT, because every range a default could name is somebody's: the
+	// private ranges hold the deployment's own networks, and the shared address
+	// space holds the overlays (a mesh, a tailnet) a node is reached on. A range
+	// that overlaps an address the host holds is refused when the provider starts.
+	WorkspaceNetwork string `yaml:"workspace_network,omitempty"`
 }
 
 // The cpu placements a Firecracker node may ask for. COMPACT gives a guest whole
@@ -145,6 +156,7 @@ func (f *FirecrackerConfig) Normalize() {
 	f.Bridge = strings.TrimSpace(f.Bridge)
 	f.UntrustedBridge = strings.TrimSpace(f.UntrustedBridge)
 	f.CPUPlacement = strings.TrimSpace(f.CPUPlacement)
+	f.WorkspaceNetwork = strings.TrimSpace(f.WorkspaceNetwork)
 
 	for _, d := range []struct {
 		into  *string
@@ -237,7 +249,58 @@ func CheckFirecracker(f FirecrackerConfig) []error {
 			CPUPlacementSpread, CPUPlacementPacked))
 	}
 
+	if f.WorkspaceNetwork != "" {
+		if _, err := ParseWorkspaceNetwork(f.WorkspaceNetwork); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	return errs
+}
+
+// MaxWorkspaceLinks is how many workspace veths one node can hold: one per guest
+// device index, which the firecracker backend allocates below 4096.
+const MaxWorkspaceLinks = 4096
+
+// WorkspaceLinkBits is the prefix length of each workspace veth's own subnet: a
+// /30 holds the host's end, the namespace's end, and nothing else.
+const WorkspaceLinkBits = 30
+
+// minWorkspaceNetworkBits is the narrowest range that holds a /30 for every guest
+// device index: 4096 of them are a /18.
+const minWorkspaceNetworkBits = WorkspaceLinkBits - 12
+
+// ParseWorkspaceNetwork reads node.firecracker.workspace_network, refusing a range a
+// workspace's veth could not be given an address in.
+//
+// WIDE ENOUGH FOR EVERY DEVICE INDEX, so a workspace never fails at its launch for a
+// range that ran out.
+func ParseWorkspaceNetwork(value string) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(value)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("node.firecracker.workspace_network %q is not an address "+
+			"range written address/length: %w", value, err)
+	}
+
+	addr := prefix.Addr()
+
+	switch {
+	case !addr.Is4():
+		return netip.Prefix{}, fmt.Errorf("node.firecracker.workspace_network %q is not IPv4; a "+
+			"workspace's guest and its veth carry IPv4 only", value)
+	case prefix.Masked() != prefix:
+		return netip.Prefix{}, fmt.Errorf("node.firecracker.workspace_network %q has host bits set; "+
+			"write the range itself, %s", value, prefix.Masked())
+	case addr.IsLoopback(), addr.IsLinkLocalUnicast(), addr.IsMulticast(), addr.IsUnspecified():
+		return netip.Prefix{}, fmt.Errorf("node.firecracker.workspace_network %q is a loopback, "+
+			"link-local, multicast or unspecified range, which the host routes for itself", value)
+	case prefix.Bits() > minWorkspaceNetworkBits:
+		return netip.Prefix{}, fmt.Errorf("node.firecracker.workspace_network %q holds fewer than "+
+			"%d /30s, one per guest device; give it a /%d or a wider range", value, MaxWorkspaceLinks,
+			minWorkspaceNetworkBits)
+	}
+
+	return prefix, nil
 }
 
 // checkJailUIDs refuses a uid range billet will not run microVMs as.
@@ -332,11 +395,13 @@ func checkBridge(field, name string, required bool) []error {
 	// already has it. That launch fails, hands the name back, and the next one draws
 	// the same name and fails identically: the host stops being able to start a
 	// microVM, for a reason that names a device rather than this setting.
-	if strings.HasPrefix(name, TapPrefix) {
-		return []error{fmt.Errorf("node.firecracker.%s %q starts with %q, which is how billet "+
-			"names the device it creates for each guest; a launch would eventually try to create "+
-			"this exact name and be refused, and every launch after it the same way. Rename the "+
-			"bridge", field, name, TapPrefix)}
+	for _, prefix := range []string{TapPrefix, WorkspaceLinkPrefix} {
+		if strings.HasPrefix(name, prefix) {
+			return []error{fmt.Errorf("node.firecracker.%s %q starts with %q, which is how billet "+
+				"names a device it creates for each guest; a launch would eventually try to create "+
+				"this exact name and be refused, and every launch after it the same way. Rename the "+
+				"bridge", field, name, prefix)}
+		}
 	}
 
 	return nil
@@ -350,3 +415,8 @@ func checkBridge(field, name string, required bool) []error {
 // drift from the thing it is validating against, which is the whole failure this
 // check exists to prevent.
 const TapPrefix = "bt-"
+
+// WorkspaceLinkPrefix is how the firecracker backend names the host's end of a
+// workspace's veth, bw-<the index of its guest device>, declared here for
+// TapPrefix's reason.
+const WorkspaceLinkPrefix = "bw-"

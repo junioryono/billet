@@ -144,6 +144,11 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 			"tap can carry", spec.Name)
 	}
 
+	if spec.Workspace != nil {
+		return nil, fmt.Errorf("codebuild: %s is a workspace, which only a firecracker guest in a "+
+			"network namespace of its own can be", spec.Name)
+	}
+
 	// THE NETWORK IS VERIFIED AGAINST THE PROJECT BEFORE ANYTHING IS STAGED, because
 	// CodeBuild has no StartBuild VPC override: a fork's build runs on whatever
 	// network the project carries, so admitting untrusted work in Accepts is only

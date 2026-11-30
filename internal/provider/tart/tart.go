@@ -712,6 +712,11 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 			"tap can carry", spec.Name)
 	}
 
+	if spec.Workspace != nil {
+		return nil, fmt.Errorf("tart: %s is a workspace, which only a firecracker guest in a network "+
+			"namespace of its own can be", spec.Name)
+	}
+
 	unlock := p.lockName(spec.Name)
 	defer unlock()
 

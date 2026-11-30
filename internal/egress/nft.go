@@ -208,7 +208,9 @@ type binding struct {
 //     have the host send its bytes anywhere.
 //   - DNS to the gateway is marked for its redirect, and is the only DNS it gets.
 //   - Anything else to the gateway is the host's, and the role's guard judges it
-//     by port as it does every guest's.
+//     by port as it does every guest's. A workspace's (Routed) is refused: the guard
+//     judges bridges only, so the host offers a workspace nothing but its resolver,
+//     and its other addresses are refused for a workspace too.
 //   - DNS to anywhere else is an outside resolver, and refused whatever the list
 //     says of its address: a prefix must not be a way around the resolver, and
 //     neither may another bridge's dnsmasq, which the guard would admit.
@@ -299,11 +301,25 @@ func attachScript(b binding) string {
 
 		rule("job", "ip saddr != %s goto deny_%s", b.gateway.Masked(), b.key)
 		rule("job", "%s accept", markDNS)
-		rule("job", "ip daddr %s accept", gateway)
+
+		// A WORKSPACE IS OFFERED NOTHING OF THE HOST'S BUT ITS RESOLVER. A bridge guest's
+		// packets to the host are the role's guard's to judge by port, and the guard names
+		// bridges: a workspace's veth is no bridge, so nothing would judge them. Its gateway
+		// falls to the refusal of its own subnet below, and the host's other addresses are
+		// refused here.
+		if b.kind == BridgePort {
+			rule("job", "ip daddr %s accept", gateway)
+		}
+
 		rule("job", "meta l4proto { tcp, udp } th dport 53 counter name outside_c_%s goto deny_%s", b.key, b.key)
 
 		if others := otherAddresses(b); len(others) > 0 {
-			rule("job", "ip daddr { %s } accept", strings.Join(others, ", "))
+			verdict := "accept"
+			if b.kind == Routed {
+				verdict = "goto deny_" + b.key
+			}
+
+			rule("job", "ip daddr { %s } %s", strings.Join(others, ", "), verdict)
 		}
 
 		rule("job", "ip daddr %s goto deny_%s", b.gateway.Masked(), b.key)

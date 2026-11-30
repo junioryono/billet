@@ -608,6 +608,11 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 			"can carry", spec.Name)
 	}
 
+	if spec.Workspace != nil {
+		return nil, fmt.Errorf("ec2: %s is a workspace, which only a firecracker guest in a network "+
+			"namespace of its own can be", spec.Name)
+	}
+
 	if spec.Image == "" {
 		return nil, fmt.Errorf("ec2: %s has no image; this backend reads the tier's image as an "+
 			"AMI id", spec.Name)

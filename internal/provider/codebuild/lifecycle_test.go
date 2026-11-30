@@ -44,6 +44,19 @@ func TestALaunchAskingForANetworkPolicyIsRefused(t *testing.T) {
 	}
 }
 
+// NOR A WORKSPACE, which only a firecracker guest in a namespace of its own can be.
+func TestALaunchAskingForAWorkspaceIsRefused(t *testing.T) {
+	f := newFakeAWS(t)
+	p := newTestProvider(t, f, nil)
+
+	spec := launchSpec(provider.InstanceName("abc123"))
+	spec.Workspace = &provider.WorkspaceSpec{}
+
+	if _, err := p.Launch(t.Context(), spec); err == nil || !strings.Contains(err.Error(), "is a workspace") {
+		t.Fatalf("Launch = %v, want a refusal naming the workspace", err)
+	}
+}
+
 func TestALaunchStartsOneBuildCarryingItsOwnerAndLeaseMarkers(t *testing.T) {
 	f := newFakeAWS(t)
 	p := newTestProvider(t, f, nil)

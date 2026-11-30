@@ -203,6 +203,11 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 			"tap can carry", spec.Name)
 	}
 
+	if spec.Workspace != nil {
+		return nil, fmt.Errorf("simulated: %s is a workspace, which only a firecracker guest in a "+
+			"network namespace of its own can be", spec.Name)
+	}
+
 	if spec.JITConfig == "" {
 		return nil, fmt.Errorf("simulated: %s has no JIT config, so nothing would register", spec.Name)
 	}

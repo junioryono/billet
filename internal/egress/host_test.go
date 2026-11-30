@@ -441,14 +441,17 @@ func TestAListedGuestsRulesAreInTheOrderThePolicyNeeds(t *testing.T) {
 	}
 }
 
-// A ROUTED GUEST IS THE SAME POLICY ON ANOTHER HOOK, which is the whole of what #510
-// needs from this package: same rules, its own table, no bridge-only matches.
+// A ROUTED GUEST IS THE SAME POLICY ON ANOTHER HOOK, its own table and no bridge-only
+// matches, BUT A WORKSPACE IS OFFERED NOTHING OF THE HOST'S BUT ITS RESOLVER (#510): the
+// role's guard judges bridges only, so its gateway and the host's other addresses are
+// refused, in that order after DNS.
 func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 	t.Parallel()
 
 	s := attachScript(binding{
 		key: guestKey, iface: "veth7", kind: Routed, gateway: netip.MustParsePrefix("172.21.0.1/30"),
 		mark: 0xb1e70007, port: 42751, listed: true,
+		local: []netip.Addr{netip.MustParseAddr("172.21.0.1"), netip.MustParseAddr("10.0.0.5")},
 	})
 
 	for _, want := range []string{
@@ -462,10 +465,31 @@ func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 		}
 	}
 
-	for _, refused := range []string{"ether type", "bridge billet_egress", "add element inet billet_egress_routed cidr_"} {
+	for _, refused := range []string{
+		"ether type", "bridge billet_egress", "add element inet billet_egress_routed cidr_",
+		// NO ACCEPT OF THE HOST'S, WHICH NOTHING ELSE WOULD JUDGE.
+		"ip daddr 172.21.0.1 accept", "ip daddr { 10.0.0.5 } accept",
+	} {
 		if strings.Contains(s, refused) {
 			t.Errorf("the script holds %q:\n%s", refused, s)
 		}
+	}
+
+	at := -1
+
+	for _, want := range []string{
+		"ip daddr 172.21.0.1 meta l4proto { tcp, udp } th dport 53 meta mark set 0xb1e70007 accept",
+		"meta l4proto { tcp, udp } th dport 53 counter name outside_c_" + guestKey + " goto deny_" + guestKey,
+		"ip daddr { 10.0.0.5 } goto deny_" + guestKey,
+		"ip daddr 172.21.0.0/30 goto deny_" + guestKey,
+		"ip daddr @allow_" + guestKey + " accept",
+	} {
+		i := strings.Index(s, want)
+		if i <= at {
+			t.Fatalf("%q is missing or out of order:\n%s", want, s)
+		}
+
+		at = i
 	}
 }
 
