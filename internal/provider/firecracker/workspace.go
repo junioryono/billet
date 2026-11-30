@@ -88,7 +88,8 @@ func (r workspaceRecord) parse() (workspaceNetwork, error) {
 		return workspaceNetwork{}, fmt.Errorf("firecracker: a workspace's network record does not read: %w", err)
 	}
 
-	if _, err := workspacenet.LinkIndex(r.Link); err != nil {
+	index, err := workspacenet.LinkIndex(r.Link)
+	if err != nil {
 		return workspaceNetwork{}, err
 	}
 
@@ -107,7 +108,10 @@ func (r workspaceRecord) parse() (workspaceNetwork, error) {
 	}
 
 	n := workspaceNetwork{
-		link:        workspacenet.Link{Host: r.Link, HostAddr: hostAddr, NamespaceAddr: nsAddr},
+		link: workspacenet.Link{
+			Host: r.Link, Pending: workspacenet.PendingPrefix + strconv.Itoa(index), HostAddr: hostAddr,
+			NamespaceAddr: nsAddr,
+		},
 		lease:       lease,
 		gatewayMAC:  gatewayMAC,
 		previews:    previews,
@@ -315,6 +319,8 @@ type netNamespace interface {
 	// before the namespace is registered: every Close of a registered namespace is under
 	// that lock, and a path read past a Close names whatever took its descriptor's number.
 	Path() string
+	// Inode identifies the namespace: two handles with one inode are one namespace.
+	Inode() (uint64, error)
 	Dial(ctx context.Context, to netip.AddrPort) (net.Conn, error)
 	ListenDHCP(ctx context.Context, device string) (net.PacketConn, error)
 	Close() error
@@ -425,23 +431,44 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 
 	// THE HOST'S END GOES TO THE HOST'S NAMESPACE BY HANDLE, never by this process's pid,
 	// which names its main thread's namespace (workspacenet.Current).
-	if err := inside(ipBinary, "link", "add", workspacenet.Uplink, "type", "veth", "peer", "name", link,
+	//
+	// UNDER ITS PENDING NAME UNTIL ITS OWNERSHIP IS ON IT, then renamed: a device under
+	// the veth's name is never without billet's alias, so whatever reads the host between
+	// the two (`billet check` beside a running node) never takes it for somebody else's.
+	// The kernel sets no alias on a link it is making (measured, iproute2 6.1.0,
+	// 2026-11-30). Until the rename the pair lives only by the namespace this process
+	// holds, so a failure or a crash before it leaves nothing on the host.
+	pending := n.link.Pending
+
+	if err := inside(ipBinary, "link", "add", workspacenet.Uplink, "type", "veth", "peer", "name", pending,
 		"netns", hostNS.Path()); err != nil {
+		if isDeviceExists(err) {
+			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's to use",
+				errTapTaken, pending)
+		}
+
+		return fmt.Errorf("firecracker: make the veth %s of %s: %w", link, spec.Name, err)
+	}
+
+	if err := host("link", "set", "dev", pending, "alias", workspacenet.LinkAlias(j.id)); err != nil {
+		return fmt.Errorf("firecracker: name the veth %s of %s: %w", pending, spec.Name, err)
+	}
+
+	// A RENAME ONTO A NAME SOMEBODY HOLDS IS REFUSED BY THE KERNEL, and that name is left
+	// alone, as a tap's is.
+	if err := host("link", "set", "dev", pending, "name", link); err != nil {
 		if isDeviceExists(err) {
 			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's to use",
 				errTapTaken, link)
 		}
 
-		return fmt.Errorf("firecracker: make the veth %s of %s: %w", link, spec.Name, err)
+		return fmt.Errorf("firecracker: name the veth %s of %s: %w", link, spec.Name, err)
 	}
 
 	steps := []struct {
 		what string
 		run  func() error
 	}{
-		{"name the veth", func() error {
-			return host("link", "set", "dev", link, "alias", workspacenet.LinkAlias(j.id))
-		}},
 		{"address the host's end", func() error { return host("addr", "add", n.link.HostAddr.String(), "dev", link) }},
 		{"raise the host's end", func() error { return host("link", "set", "dev", link, "up") }},
 		// FORWARDING ON AND IPv6 OFF: a namespace starts with the kernel's defaults,
@@ -815,6 +842,11 @@ func (p *Provider) workspaceJail(instance string) (jail, resources, workspaceNet
 // namespaceOfVMM opens the namespace a jail's running VMM is in, proving the pid is that
 // VMM before and after, so a number the kernel has handed to another process is never
 // read as the workspace's.
+//
+// AND NEVER THE HOST'S: the pid proof matches the jail's id in a process's arguments,
+// which the jailer's own carry too, and a jailer that had not yet joined --netns is in
+// the host's namespace, where the golden's address is a bridge guest's. A namespace whose
+// identity is the host's is refused, whatever the jailer's order.
 func (p *Provider) namespaceOfVMM(j jail) (netNamespace, error) {
 	pid, err := p.vmmPID(j)
 	if err != nil {
@@ -837,7 +869,38 @@ func (p *Provider) namespaceOfVMM(j jail) (netNamespace, error) {
 			j.id, pid)
 	}
 
+	if err := p.notTheHosts(ns); err != nil {
+		_ = ns.Close()
+
+		return nil, fmt.Errorf("firecracker: the vmm of %s (pid %d): %w", j.id, pid, err)
+	}
+
 	return ns, nil
+}
+
+// notTheHosts refuses a namespace that is this host's own, or that could not be told
+// apart from it.
+func (p *Provider) notTheHosts(ns netNamespace) error {
+	hostNS, err := p.hostNamespace()
+	if err != nil {
+		return err
+	}
+
+	got, err := ns.Inode()
+	if err != nil {
+		return fmt.Errorf("could not tell its network namespace from the host's: %w", err)
+	}
+
+	host, err := hostNS.Inode()
+	if err != nil {
+		return fmt.Errorf("could not tell its network namespace from the host's: %w", err)
+	}
+
+	if got == host {
+		return errors.New("it is in the host's network namespace, not a workspace's")
+	}
+
+	return nil
 }
 
 // KeepWorkspaces serves again what a running workspace's namespace needs from this
@@ -1027,18 +1090,28 @@ func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefi
 
 	for _, name := range names {
 		if strings.HasPrefix(name, workspacenet.LinkPrefix) {
+			// A NAME BILLET NEVER GIVES IS NOT ITS VETH, whatever its alias: no alias is
+			// read for it, and sysLinkAlias reads none.
+			if _, err := workspacenet.LinkIndex(name); err != nil {
+				if pool.IsValid() {
+					return fmt.Errorf("firecracker: %s is named as billet names a workspace's veth and is not "+
+						"one, and the host's rules around workspaces refuse every new connection through a device so "+
+						"named; rename it before setting node.firecracker.workspace_network", name)
+				}
+
+				continue
+			}
+
 			got, present, err := alias(name)
 			if err != nil {
 				return fmt.Errorf("firecracker: could not tell whether %s is a workspace's veth: %w", name, err)
 			}
 
-			_, indexed := workspacenet.LinkIndex(name)
-
 			switch {
 			case !present:
 				// GONE SINCE THE ADDRESSES WERE READ, a teardown finishing: nothing to judge.
 				continue
-			case indexed == nil && strings.HasPrefix(got, workspacenet.LinkAlias("")):
+			case strings.HasPrefix(got, workspacenet.LinkAlias("")):
 				// A WORKSPACE VETH IS IN THE RANGE BY DESIGN, AND MUST BE IN THIS ONE: a
 				// range changed or removed under a running workspace would leave its veth
 				// outside the masquerade the host's rules name, and its egress would leave
@@ -1140,13 +1213,16 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 			continue
 		}
 
-		// A DEFAULT OR A CATCH-ALL (a VPN's 0.0.0.0/1 and 128.0.0.0/1) covers every
-		// range, and is beaten by a veth's /30 in the table that holds both, the main
-		// one (ip lists it with no table). In another table it is beaten only if the
-		// main table is looked in first: a policy rule that puts that table ahead of
-		// it would send a workspace's replies out by the catch-all.
+		// A DEFAULT OR A CATCH-ALL (a VPN's 0.0.0.0/1 and 128.0.0.0/1) covers whatever
+		// half of the space it names, and is beaten by a veth's /30 in the table that
+		// holds both, the main one (ip lists it with no table). In another table it is
+		// beaten only if the main table is looked in first: a policy rule that puts that
+		// table ahead of it, keeping a route of its length, would send a workspace's
+		// replies out by the catch-all. One that does not cover the range decides
+		// nothing toward it.
 		if dst.Bits() <= 1 {
-			if r.Table == "" || r.Table == "main" || !ahead[r.Table] {
+			suppressed, isAhead := ahead[r.Table]
+			if r.Table == "" || r.Table == "main" || !isAhead || dst.Bits() <= suppressed || !dst.Overlaps(p.pool) {
 				continue
 			}
 
@@ -1184,17 +1260,25 @@ func (p *Provider) vethsOwnRoute(dev string, dst netip.Prefix) bool {
 }
 
 // tablesAheadOfMain is every routing table a policy rule may look in for a packet toward
-// a workspace before the main table decides it, read from `ip -4 -j rule show`.
+// a workspace before the main table decides it, read from `ip -4 -j rule show`, each with
+// the longest prefix that rule sets aside (suppress_prefixlength, -1 for none): a route
+// of that length or shorter found there does not decide.
 //
 // THE MAIN TABLE DECIDES at the first rule that looks in it for every packet: no
 // selector, and no suppress_prefixlength that would set aside a /30. Rules after it never
 // see a packet toward a workspace, whose veth route is there (wg-quick's full tunnel puts
 // `lookup main suppress_prefixlength 0` ahead of its own table, measured with iproute2
-// 6.1.0, 2026-11-30). A rule before it counts unless it names no table, or its source is
-// one of this host's own addresses (a cloud image's rule per network card), which a
-// packet toward a workspace never carries but the host's own, and the host opens nothing
-// toward a workspace. A selector this does not know is counted: could-not-tell is not no.
-func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]bool, error) {
+// 6.1.0, 2026-11-30). A rule naming no table that is not known to end the lookup or to be
+// a VRF's, a `goto` that could jump past main among them, is could not tell. A rule
+// before it puts its table ahead unless it looks nothing up (a nop, an action, an l3mdev
+// rule, whose table is a VRF device's), or
+// it selects nothing but one of this host's own addresses outside the range as its source
+// (a cloud image's rule per network card): a packet toward a workspace carries that
+// source only if the host opened it from that address, and the host opens nothing toward
+// a workspace. An address in the range is the source of the workspace resolver's
+// answers, so it is never passed over. A selector this does not know, `not` among them,
+// is counted: could-not-tell is not no.
+func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]int, error) {
 	out, err := p.run(ctx, ipBinary, []string{"-4", "-j", "rule", "show"})
 	if err != nil {
 		return nil, err
@@ -1218,7 +1302,7 @@ func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]bool, erro
 		}
 	}
 
-	ahead := map[string]bool{}
+	ahead := map[string]int{}
 
 	for _, rule := range rules {
 		table := ruleString(rule, "table")
@@ -1227,23 +1311,92 @@ func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]bool, erro
 			return ahead, nil
 		}
 
-		// A RULE NAMING NO TABLE puts none ahead: an action (unreachable, blackhole), or an
-		// l3mdev rule, whose table is a VRF device's and which ip lists with no table
-		// (iproute2 6.1.0, 2026-11-30).
-		if table == "" || table == "main" || table == "local" {
+		if _, nop := rule["nop"]; nop {
 			continue
 		}
 
-		if src, ok := ruleSource(rule); ok && held[src] {
+		// A RULE NAMING NO TABLE IS PASSED OVER ONLY AS WHAT IT IS KNOWN TO BE: an l3mdev
+		// rule, or an action that ends the lookup. Anything else, a goto that could jump
+		// past the main table among them, is could-not-tell.
+		if table == "" {
+			if !endsOrVRF(rule) {
+				return nil, fmt.Errorf("the rule at priority %s names no table and is not one this can follow",
+					bounded(string(rule["priority"])))
+			}
+
 			continue
 		}
 
-		ahead[table] = true
+		if table == "main" || table == "local" {
+			continue
+		}
+
+		if src, ok := onlySource(rule); ok && held[src] && !p.pool.Contains(src) {
+			continue
+		}
+
+		suppress := -1
+
+		if raw, ok := rule["suppress_prefixlen"]; ok {
+			if err := json.Unmarshal(raw, &suppress); err != nil {
+				return nil, fmt.Errorf("the rule at priority %s sets aside %s", bounded(string(rule["priority"])),
+					bounded(string(raw)))
+			}
+		}
+
+		// THE TABLE DECIDES A ROUTE ANY OF ITS RULES KEEPS: the least set aside is what
+		// counts.
+		if was, seen := ahead[table]; !seen || suppress < was {
+			ahead[table] = suppress
+		}
 	}
 
 	// NO RULE LOOKED IN THE MAIN TABLE FOR EVERY PACKET, so a packet toward a workspace
 	// may never be routed by its veth's route at all.
 	return nil, errors.New("no policy rule looks in the main table for every packet")
+}
+
+// endsOrVRF reports whether a rule naming no table is an l3mdev rule, whose table is a
+// VRF device's, or an action that ends the lookup without routing (iproute2 6.1.0 lists
+// them as `"l3mdev":null` and `"action":"unreachable"`, 2026-11-30).
+func endsOrVRF(rule map[string]json.RawMessage) bool {
+	if _, vrf := rule["l3mdev"]; vrf {
+		return true
+	}
+
+	switch ruleString(rule, "action") {
+	case "unreachable", "blackhole", "prohibit":
+		return true
+	}
+
+	return false
+}
+
+// onlySource is the single address a rule selects as its source, when it selects that
+// and nothing else: no inversion, no device, no mark, nothing this does not know.
+func onlySource(rule map[string]json.RawMessage) (netip.Addr, bool) {
+	for key := range rule {
+		switch key {
+		case "priority", "src", "srclen", "table":
+		default:
+			return netip.Addr{}, false
+		}
+	}
+
+	src, err := netip.ParseAddr(ruleString(rule, "src"))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+
+	// ip leaves srclen out for a single address.
+	if raw, ok := rule["srclen"]; ok {
+		var bits int
+		if json.Unmarshal(raw, &bits) != nil || bits != src.BitLen() {
+			return netip.Addr{}, false
+		}
+	}
+
+	return src, true
 }
 
 // decidesEverything reports whether a rule looking in the main table does so for every
@@ -1268,24 +1421,6 @@ func decidesEverything(rule map[string]json.RawMessage) bool {
 	}
 
 	return true
-}
-
-// ruleSource is the single address a rule's source selects, when it selects one.
-func ruleSource(rule map[string]json.RawMessage) (netip.Addr, bool) {
-	src, err := netip.ParseAddr(ruleString(rule, "src"))
-	if err != nil {
-		return netip.Addr{}, false
-	}
-
-	// ip leaves srclen out for a single address.
-	if raw, ok := rule["srclen"]; ok {
-		var bits int
-		if json.Unmarshal(raw, &bits) != nil || bits != src.BitLen() {
-			return netip.Addr{}, false
-		}
-	}
-
-	return src, true
 }
 
 func ruleString(rule map[string]json.RawMessage, key string) string {

@@ -15,6 +15,8 @@ const (
 	// LinkPrefix is the host's end of a workspace's veth, named after the index of its
 	// guest device; config refuses it to a bridge.
 	LinkPrefix = config.WorkspaceLinkPrefix
+	// PendingPrefix is the host's end before its ownership is on it (Link.Pending).
+	PendingPrefix = config.WorkspacePendingPrefix
 	// Uplink is the namespace's end of the veth.
 	Uplink = "veth0"
 	// MaxLinks is how many workspace veths one host can name: one per guest device
@@ -29,6 +31,8 @@ const (
 type Link struct {
 	// Host is the host's end, bw-<index>.
 	Host string
+	// Pending is the host's end until its ownership is on it, bwp-<index>.
+	Pending string
 	// HostAddr and NamespaceAddr are the two ends' addresses in their /30.
 	HostAddr      netip.Prefix
 	NamespaceAddr netip.Prefix
@@ -64,7 +68,10 @@ func LinkFor(pool netip.Prefix, index int) (Link, error) {
 		return netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), linkBits)
 	}
 
-	return Link{Host: LinkPrefix + strconv.Itoa(index), HostAddr: at(1), NamespaceAddr: at(2)}, nil
+	return Link{
+		Host: LinkPrefix + strconv.Itoa(index), Pending: PendingPrefix + strconv.Itoa(index), HostAddr: at(1),
+		NamespaceAddr: at(2),
+	}, nil
 }
 
 // errNotLink says a name is not one LinkFor gives.

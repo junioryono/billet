@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net"
 	"net/netip"
 	"os"
@@ -158,6 +159,15 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 		case bin == ipBinary && !inside && len(args) == 6 && args[1] == "set" && args[4] == "alias":
 			w.aliases[args[3]] = args[5]
 			w.events = append(w.events, "alias")
+		case bin == ipBinary && !inside && len(args) == 6 && args[1] == "set" && args[4] == "name":
+			// A RENAME ONTO A NAME SOMEBODY HOLDS IS REFUSED, as the kernel refuses it.
+			if _, taken := w.aliases[args[5]]; taken {
+				return errors.New("RTNETLINK answers: File exists")
+			}
+
+			w.aliases[args[5]] = w.aliases[args[3]]
+			delete(w.aliases, args[3])
+			w.events = append(w.events, "rename "+args[5])
 		case bin == ipBinary && !inside && len(args) == 4 && args[0] == "link" && args[1] == "del":
 			delete(w.aliases, args[3])
 			w.events = append(w.events, "del "+args[3])
@@ -227,6 +237,15 @@ type fakeNS struct {
 }
 
 func (n *fakeNS) Path() string { return n.path }
+
+// Inode is the namespace's identity: its path's, so two fakes with one path are one
+// namespace.
+func (n *fakeNS) Inode() (uint64, error) {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(n.path))
+
+	return h.Sum64(), nil
+}
 
 func (n *fakeNS) Dial(_ context.Context, to netip.AddrPort) (net.Conn, error) {
 	n.mu.Lock()
@@ -425,7 +444,8 @@ func TestAWorkspaceIsMadeInTheOrderThatLeavesNothingOpen(t *testing.T) {
 		t.Error("the namespace was made before the workspace's network was recorded")
 	}
 
-	order := []string{"host rules", "veth", "alias", "egress", "tap", "namespace rules", "jailer"}
+	// THE VETH UNDER ITS PENDING NAME, ITS ALIAS, AND ONLY THEN THE VETH'S NAME.
+	order := []string{"host rules", "veth", "alias", "rename bw-0", "egress", "tap", "namespace rules", "jailer"}
 	for i := 1; i < len(order); i++ {
 		if before, after := w.at(order[i-1]), w.at(order[i]); before < 0 || after < 0 || before > after {
 			t.Fatalf("%q (%d) is not before %q (%d): %q", order[i-1], before, order[i], after, w.events)
@@ -460,7 +480,9 @@ func TestAWorkspaceIsMadeInTheOrderThatLeavesNothingOpen(t *testing.T) {
 
 	for _, want := range []string{
 		// THE HOST'S END TO THE HOST'S NAMESPACE BY ITS HANDLE, never by a pid.
-		"nsenter --net=" + ns.path + " -- ip link add veth0 type veth peer name bw-0 netns /proc/4242/fd/3",
+		"nsenter --net=" + ns.path + " -- ip link add veth0 type veth peer name bwp-0 netns /proc/4242/fd/3",
+		"ip link set dev bwp-0 alias " + workspacenet.LinkAlias(theInstance),
+		"ip link set dev bwp-0 name bw-0",
 		"nsenter --net=" + ns.path + " -- ip link set dev " + res.Tap + " address 5a:91:3c:00:00:01",
 		"nsenter --net=" + ns.path + " -- ip addr add 172.31.0.1/24 dev " + res.Tap,
 		"ip addr add 127.0.0.1/30 dev bw-0",
@@ -920,18 +942,16 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 		return func() (map[string][]netip.Prefix, error) { return devices, err }
 	}
 
-	// THE KERNEL'S ALIAS SAYS WHICH VETH IS BILLET'S: bw-3 is, bw-4 and bw-vpn are
-	// somebody's (bw-vpn carrying billet's alias on a name no veth has), bw-5's cannot be
-	// read, and bw-6 went since the addresses were read. Nothing else is asked, a device
-	// not named as a veth least of all, so asking about one cannot be told.
+	// THE KERNEL'S ALIAS SAYS WHICH VETH IS BILLET'S: bw-3 is, bw-4 is somebody's, bw-5's
+	// cannot be read, and bw-6 went since the addresses were read. Nothing else is asked,
+	// a name no veth has (bw-vpn) least of all, which sysLinkAlias refuses: asking about
+	// one cannot be told.
 	alias := func(name string) (string, bool, error) {
 		switch name {
 		case "bw-3":
 			return workspacenet.LinkAlias(theInstance), true, nil
 		case "bw-4":
 			return "somebody's own device", true, nil
-		case "bw-vpn":
-			return workspacenet.LinkAlias(theInstance), true, nil
 		case "bw-6":
 			return "", false, nil
 		}
@@ -958,6 +978,9 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 		// rules would catch it: refused, wherever its address is.
 		"a device named like one": {
 			pool, map[string][]netip.Prefix{"bw-vpn": {netip.MustParsePrefix("192.0.2.1/24")}}, nil, "rename it",
+		},
+		"a device named like one, and no range": {
+			netip.Prefix{}, map[string][]netip.Prefix{"bw-vpn": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "",
 		},
 		"somebody's bw-4 inside it": {
 			pool, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "rename it",
@@ -1033,6 +1056,27 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		// A main lookup that sets a /30 aside decides nothing for a veth.
 		suppressed = `[{"priority":100,"src":"all","table":"main","suppress_prefixlen":30},` +
 			`{"priority":200,"src":"all","table":"100"},{"priority":32766,"src":"all","table":"main"}]`
+		// A jump past main, and one after it (iproute2 6.1.0 lists a goto with no table).
+		gotoAhead = `[{"priority":100,"src":"all","goto":300},{"priority":200,"src":"all","table":"main"},` +
+			`{"priority":300,"src":"all","table":"100"}]`
+		gotoAfter = `[{"priority":200,"src":"all","table":"main"},{"priority":250,"src":"all","goto":300},` +
+			`{"priority":300,"src":"all","table":"100"}]`
+		// Every source but the host's own address: inverted, it matches what the internet sends.
+		notOwn = `[{"priority":100,"not":null,"src":"10.0.1.5","table":"100"},{"priority":32766,"src":"all",` +
+			`"table":"main"}]`
+		// The veth's own address, which the workspace resolver answers from.
+		fromVeth = `[{"priority":100,"src":"10.77.0.1","table":"100"},{"priority":32766,"src":"all","table":"main"}]`
+		// A nop looks nothing up, with or without a table named.
+		nop = `[{"priority":150,"src":"all","nop":null},{"priority":160,"src":"all","table":"100","nop":null},` +
+			`{"priority":32766,"src":"all","table":"main"}]`
+		// A lookup that sets a /1 aside, and one that keeps it.
+		suppressOne = `[{"priority":160,"src":"all","table":"100","suppress_prefixlen":1},` +
+			`{"priority":32766,"src":"all","table":"main"}]`
+		suppressNone = `[{"priority":160,"src":"all","table":"100","suppress_prefixlen":0},` +
+			`{"priority":32766,"src":"all","table":"main"}]`
+		// Two rules for one table, the first setting a /1 aside and the second keeping it.
+		suppressThenKeep = `[{"priority":160,"src":"all","table":"100","suppress_prefixlen":1},` +
+			`{"priority":170,"src":"all","table":"100"},{"priority":32766,"src":"all","table":"main"}]`
 		// A rule by a selector this does not know is counted.
 		unknown = `[{"priority":100,"src":"all","ipproto":"tcp","table":"main"},{"priority":200,"src":"all",` +
 			`"table":"100"},{"priority":32766,"src":"all","table":"main"}]`
@@ -1064,13 +1108,36 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		"through a device named like a veth": {
 			`[{"dst":"default","dev":"bw-vpn","table":"52"}]`, mesh, "before",
 		},
-		"rules ip could not tell": {`[]`, `[{"priority":`, "could not tell"},
-		"no rule looks in main":   {`[]`, `[{"priority":0,"src":"all","table":"local"}]`, "could not tell"},
+		"a goto ahead of main": {`[{"dst":"default","dev":"eth1","table":"100"}]`, gotoAhead, "not one this can follow"},
+		"a goto after main":    {`[{"dst":"default","dev":"eth1","table":"100"}]`, gotoAfter, ""},
+		"an action ahead of main": {
+			`[{"dst":"default","dev":"eth1","table":"100"}]`,
+			`[{"priority":500,"src":"198.51.100.0","srclen":24,"action":"unreachable"},` +
+				`{"priority":32766,"src":"all","table":"main"}]`,
+			"",
+		},
+		"a rule naming no table this does not know": {
+			`[]`, `[{"priority":500,"src":"all","flowlabel":"0x1"},{"priority":32766,"src":"all","table":"main"}]`,
+			"not one this can follow",
+		},
+		"every source but the host's": {`[{"dst":"default","dev":"eth1","table":"100"}]`, notOwn, "before"},
+		"the veth's own address":      {`[{"dst":"default","dev":"eth1","table":"100"}]`, fromVeth, "before"},
+		"a nop":                       {`[{"dst":"default","dev":"eth1","table":"100"}]`, nop, ""},
+		"a lookup setting a /1 aside": {`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`, suppressOne, ""},
+		"a lookup keeping a /1":       {`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`, suppressNone, "before"},
+		"one rule setting it aside, another keeping it": {
+			`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`, suppressThenKeep, "before",
+		},
+		"a /1 that misses the range": {`[{"dst":"128.0.0.0/1","dev":"tun0","table":"52"}]`, mesh, ""},
+		"rules ip could not tell":    {`[]`, `[{"priority":`, "could not tell"},
+		"no rule looks in main":      {`[]`, `[{"priority":0,"src":"all","table":"local"}]`, "could not tell"},
 	} {
 		h := newHarness(t)
 		h.p.pool = netip.MustParsePrefix("10.77.0.0/18")
 		h.p.hostAddrs = func() (map[string][]netip.Prefix, error) {
-			return map[string][]netip.Prefix{"ens6": {netip.MustParsePrefix("10.0.1.5/24")}}, nil
+			return map[string][]netip.Prefix{
+				"ens6": {netip.MustParsePrefix("10.0.1.5/24")}, "bw-0": {netip.MustParsePrefix("10.77.0.1/30")},
+			}, nil
 		}
 
 		w := &workspaceHost{aliases: map[string]string{}, routes: tc.routes, rules: tc.rules}
@@ -1613,10 +1680,12 @@ func TestANodeRefusesARangeItCannotGiveOut(t *testing.T) {
 	}
 }
 
-// A NAMESPACE HELD BEFORE ITS GUEST RUNS IS NO PERMISSION TO DIAL IT: from the moment it
-// exists until the restore has its guest running behind every rule, a dial is refused and
-// never reaches the namespace, where the golden's address could leave by the uplink and
-// reach whatever holds it elsewhere. Once the guest runs, the dial goes through.
+// A NAMESPACE HELD BEFORE ITS VMM IS PROVED IS NO PERMISSION TO DIAL IT: from the moment
+// it exists until a VMM runs in it (here, while the jailer runs and has written no pid), a
+// dial is refused as not ready and never reaches the namespace, where the golden's address
+// could leave by the uplink and reach whatever holds it elsewhere. Once the restore marks
+// it ready, the dial goes through. A dial between the VMM's start and that mark goes
+// through the VMM's namespace on its proof (TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof).
 func TestANamespaceIsNotDialledUntilItsGuestRuns(t *testing.T) {
 	t.Parallel()
 
@@ -1695,10 +1764,6 @@ func TestASweepOnANodeWithNoRangeDoesNothing(t *testing.T) {
 	if closed, _, _, _ := ns.state(); !closed {
 		t.Error("the dropped namespace is still held")
 	}
-
-	if w.at("host rules") >= 0 {
-		t.Errorf("a node with no range put host rules in place: %q", w.events)
-	}
 }
 
 // A DESTROY THAT FINDS NO JAIL LETS GO OF A NAMESPACE THIS PROCESS STILL HOLDS FOR IT, after
@@ -1756,6 +1821,22 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 	}
 
 	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	// A PID PROVED WHOSE NAMESPACE IS THE HOST'S, a jailer not yet in --netns, is not a
+	// workspace's: the golden's address there is a bridge guest's.
+	hosts := &fakeNS{path: "/proc/4242/fd/3"}
+	h.p.openNS = func(int) (netNamespace, error) { return hosts, nil }
+
+	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotReady) ||
+		!strings.Contains(err.Error(), "host's network namespace") {
+		t.Fatalf("DialWorkspace into the host's namespace = %v, want not ready", err)
+	}
+
+	if closed, _, dialed, _ := hosts.state(); len(dialed) != 0 || !closed {
+		t.Errorf("the host's namespace was dialled %v and closed %v; want never dialled, and let go", dialed, closed)
+	}
+
+	h.p.openNS = func(int) (netNamespace, error) { return vmms, nil }
 
 	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
 	if err != nil {

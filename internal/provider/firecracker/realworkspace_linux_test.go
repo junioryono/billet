@@ -199,6 +199,21 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 		t.Logf("the relay's first answer from %s took %s", name, time.Since(began).Round(time.Millisecond))
 	}
 
+	// A NODE THAT RESTARTED HOLDS NOTHING OF A RUNNING FORK, and finds it again: the
+	// second fork's namespace let go here (its VMM keeps it), KeepWorkspaces opens it
+	// from the VMM between two pid proofs, never the host's, serves its DHCP and marks it
+	// ready, and the relay reaches it through what it holds.
+	p.workspaces.drop(names[1])
+	p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: names[1], Running: true}})
+
+	if again := p.workspaces.get(names[1]); again == nil || !again.serving() || !again.ready.Load() {
+		t.Fatalf("a running fork was not found again after its namespace was let go: %+v", again)
+	}
+
+	if status, err := previewGet(t, p, names[1]); err != nil || status != http.StatusOK {
+		t.Fatalf("GET / through a fork found again: %d, %v", status, err)
+	}
+
 	// WHAT THE FORK ITSELF SEES, read twice through the relay so the second is the fork's
 	// own and not a page the golden left: its loop has gone round since, its address is
 	// the golden's, its lease was renewed by the namespace (its lifetime refreshed, which

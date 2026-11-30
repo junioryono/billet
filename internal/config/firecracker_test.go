@@ -355,7 +355,7 @@ func TestACPUPlacementIsCompactSpreadPackedOrNothing(t *testing.T) {
 func TestABridgeNamedLikeAGuestDeviceIsRefused(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{TapPrefix + "3", WorkspaceLinkPrefix + "3"} {
+	for _, name := range []string{TapPrefix + "3", WorkspaceLinkPrefix + "3", WorkspacePendingPrefix + "3"} {
 		f := validFirecracker()
 		f.Bridge = name
 
