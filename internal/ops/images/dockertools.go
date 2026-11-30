@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -104,6 +105,12 @@ func (h hostContainerTools) Unmount(ctx context.Context, dir string) error {
 	// THE LOOP DEVICE GOES WITH IT: mount(8) sets autoclear on a device it attached.
 	_, err := h.run(h.command(ctx, "umount", dir), 0, true)
 
+	// NOTHING MOUNTED IS NOTHING TO UNDO, which a mount that failed before it mounted
+	// leaves; umount(8) says so in these words.
+	if err != nil && strings.Contains(err.Error(), "not mounted") {
+		return nil
+	}
+
 	return err
 }
 
@@ -120,13 +127,16 @@ func (h hostContainerTools) Import(ctx context.Context, root string, excludes, c
 
 	args = append(args, ".")
 
-	return h.pipeIntoImport(ctx, h.command(ctx, "tar", args...), changes, tag)
+	// THE TAR'S DIAGNOSTICS MAY BE QUOTED: they name files of billet's own signed image.
+	return h.pipeIntoImport(ctx, h.command(ctx, "tar", args...), changes, tag, true)
 }
 
 func (h hostContainerTools) ExportImport(ctx context.Context, container string, changes []string,
 	tag string,
 ) (string, error) {
-	return h.pipeIntoImport(ctx, h.command(ctx, h.docker, "export", container), changes, tag)
+	// NOT QUOTED: the archive is of a container a vendor's installer wrote, and its
+	// diagnostics name what that installer made.
+	return h.pipeIntoImport(ctx, h.command(ctx, h.docker, "export", container), changes, tag, false)
 }
 
 // pipeIntoImport runs producer's archive into `docker import`.
@@ -135,7 +145,7 @@ func (h hostContainerTools) ExportImport(ctx context.Context, container string, 
 // imports what it got, so an import that succeeded beside a producer that failed is an
 // image of part of the filesystem: it is removed again and the pull refused.
 func (h hostContainerTools) pipeIntoImport(ctx context.Context, producer *exec.Cmd, changes []string,
-	tag string,
+	tag string, quoteStderr bool,
 ) (string, error) {
 	args := make([]string, 0, 3+2*len(changes))
 	args = append(args, "import")
@@ -184,28 +194,39 @@ func (h hostContainerTools) pipeIntoImport(ctx context.Context, producer *exec.C
 	_ = w.Close()
 	_ = r.Close()
 
+	quoted := func(b *boundedBuffer) string {
+		if !quoteStderr {
+			return "its diagnostics are not quoted"
+		}
+
+		return strings.TrimSpace(b.String())
+	}
+
 	var prodErr error
 	if startErr != nil {
 		prodErr = fmt.Errorf("start %s: %w", producer.Args[0], startErr)
 	} else if err := producer.Wait(); err != nil {
-		prodErr = fmt.Errorf("%s: %w: %s", producer.Args[0], err, strings.TrimSpace(producerErr.String()))
+		prodErr = fmt.Errorf("%s: %w: %s", producer.Args[0], err, quoted(&producerErr))
 	}
 
 	consErr := consumer.Wait()
+	if consErr != nil {
+		consErr = fmt.Errorf("docker import: %w: %s", consErr, quoted(&stderr))
+	}
+
+	if stdout.over {
+		consErr = errors.Join(consErr, fmt.Errorf("docker import: %w", errOutputTooLarge))
+	}
 
 	id := strings.TrimSpace(stdout.String())
 
-	if prodErr != nil || consErr != nil || stdout.over {
-		// WHATEVER THE IMPORT MADE OF A PART IS REMOVED, by the tag it was given.
-		if consErr == nil {
-			if _, rmErr := h.RemoveImage(context.WithoutCancel(ctx), tag); rmErr != nil {
-				prodErr = errors.Join(prodErr, fmt.Errorf("and what docker imported of it was not "+
-					"removed: %w", rmErr))
-			}
-		}
-
-		if consErr != nil {
-			consErr = fmt.Errorf("docker import: %w: %s", consErr, strings.TrimSpace(stderr.String()))
+	if prodErr != nil || consErr != nil {
+		// WHATEVER THE IMPORT MADE OF A PART IS REMOVED, by the tag it was given, even
+		// when docker failed: the daemon may have committed the image before the CLI
+		// could say so. An image that was never made is proof enough.
+		if gone, rmErr := h.RemoveImage(context.WithoutCancel(ctx), tag); rmErr != nil || !gone {
+			prodErr = errors.Join(prodErr, fmt.Errorf("and whatever docker imported as %s was not "+
+				"removed: %w", tag, rmErr))
 		}
 
 		return "", errors.Join(prodErr, consErr)
@@ -278,6 +299,34 @@ func imageGone(err error) bool {
 	return false
 }
 
+func (h hostContainerTools) ImagesLabelled(ctx context.Context, label, value string) ([]string, error) {
+	out, err := h.run(h.command(ctx, h.docker, "image", "ls", "--all", "--no-trunc", "--filter",
+		"label="+label+"="+value, "--format", "{{.ID}}"), 1<<20, true)
+	if err != nil {
+		return nil, err
+	}
+
+	var ids []string
+
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if line == "" {
+			continue
+		}
+
+		// AN ANSWER THAT IS NOT AN ID IS NOT ONE BILLET CAN ACT ON, and a short list
+		// read as complete would leave an image the sweep should have taken.
+		if !imageIDPattern.MatchString(line) {
+			return nil, errors.New("docker image ls answered a line that is not an image id")
+		}
+
+		if !slices.Contains(ids, line) {
+			ids = append(ids, line)
+		}
+	}
+
+	return ids, nil
+}
+
 func (h hostContainerTools) ContainersLabelled(ctx context.Context, label, value string) ([]string, error) {
 	out, err := h.run(h.command(ctx, h.docker, "ps", "--all", "--filter", "label="+label+"="+value,
 		"--format", "{{.Names}}"), 1<<20, true)
@@ -299,8 +348,11 @@ func (h hostContainerTools) ContainersLabelled(ctx context.Context, label, value
 // boundedBuffer keeps at most limit bytes. Past it, a truncating buffer keeps the
 // first limit bytes and drops the rest; any other marks itself over, which its
 // reader treats as a failure, never as a shorter answer.
+//
+// THE BUFFER IS A FIELD, NOT EMBEDDED: an embedded bytes.Buffer brings its ReadFrom,
+// which io.Copy (and so exec) prefers to Write, and which reads without a bound.
 type boundedBuffer struct {
-	bytes.Buffer
+	buf bytes.Buffer
 
 	limit    int64
 	truncate bool
@@ -308,18 +360,22 @@ type boundedBuffer struct {
 }
 
 func (b *boundedBuffer) Write(p []byte) (int, error) {
-	room := b.limit - int64(b.Len())
+	room := b.limit - int64(b.buf.Len())
 	if int64(len(p)) > room {
 		if !b.truncate {
 			b.over = true
 		}
 
 		if room > 0 {
-			b.Buffer.Write(p[:room])
+			b.buf.Write(p[:room])
 		}
 
 		return len(p), nil
 	}
 
-	return b.Buffer.Write(p)
+	return b.buf.Write(p)
 }
+
+func (b *boundedBuffer) String() string { return b.buf.String() }
+
+func (b *boundedBuffer) Bytes() []byte { return b.buf.Bytes() }

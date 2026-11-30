@@ -211,7 +211,7 @@ func TestTheCheckSaysWhatADockerTiersImageResolvesTo(t *testing.T) {
 
 	var out bytes.Buffer
 
-	ReportDockerImages(cli.Env{Stdout: &out}, cfg)
+	ReportDockerImages(t.Context(), cli.Env{Stdout: &out}, cfg)
 
 	if !strings.Contains(out.String(), "ubuntu-2404-x64@verified: none made on this node") ||
 		!strings.Contains(out.String(), "sudo billet images pull") {
@@ -221,7 +221,7 @@ func TestTheCheckSaysWhatADockerTiersImageResolvesTo(t *testing.T) {
 	recordDocker(t, d, "g20261122060004", time.Now().Add(-48*time.Hour), nil)
 	out.Reset()
 
-	ReportDockerImages(cli.Env{Stdout: &out}, cfg)
+	ReportDockerImages(t.Context(), cli.Env{Stdout: &out}, cfg)
 
 	if !strings.Contains(out.String(), "ubuntu-2404-x64@verified is g20261122060004") ||
 		!strings.Contains(out.String(), "lacks google-chrome, which this deployment accepts") {

@@ -305,3 +305,40 @@ func mustRead(t *testing.T, dir string) Record {
 
 	return rec
 }
+
+// RELEASING THE LOCK RELEASES IT WHILE A DUPLICATE OF ITS DESCRIPTOR IS OPEN, as a
+// child the pull started would hold one: a flock belongs to the open file, so a
+// release that only closed would leave it held until the child exited.
+func TestReleasingTheLockReleasesItWhileADuplicateIsOpen(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	f, release, err := lock(t.Context(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	child, err := syscall.Dup(int(f.Fd()))
+	if err != nil {
+		t.Fatalf("duplicate the lock's descriptor: %v", err)
+	}
+
+	t.Cleanup(func() { _ = syscall.Close(child) })
+
+	if err := release(); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	after, err := Lock(ctx, dir)
+	if err != nil {
+		t.Fatalf("the lock stayed held by a descriptor that shares it: %v", err)
+	}
+
+	if err := after(); err != nil {
+		t.Error(err)
+	}
+}

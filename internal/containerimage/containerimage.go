@@ -242,6 +242,24 @@ func Remove(stateDir, deployment, name, generation string) error {
 	return write(stateDir, rec)
 }
 
+// CheckName refuses a name no record could hold, so a pull says so before it fetches
+// anything.
+func CheckName(name string) error {
+	if !namePattern.MatchString(name) {
+		return fmt.Errorf("%q is not an image name: lowercase letters, digits, '.', '_' and '-'", name)
+	}
+
+	return nil
+}
+
+// CheckOwner refuses a state directory whose record another deployment wrote, so a
+// pull says so before it fetches anything rather than when it records.
+func CheckOwner(stateDir, deployment string) error {
+	_, err := ownRecord(stateDir, deployment)
+
+	return err
+}
+
 // ownRecord is deployment's record, empty when there is none, and a refusal when
 // the record is another deployment's.
 func ownRecord(stateDir, deployment string) (Record, error) {
@@ -396,12 +414,20 @@ const lockPoll = 500 * time.Millisecond
 // it names holds it, so a pull and a reap never act on each other's half-made
 // image.
 func Lock(ctx context.Context, stateDir string) (func() error, error) {
+	_, release, err := lock(ctx, stateDir)
+
+	return release, err
+}
+
+// lock is Lock, with the file it holds, so a test can share its descriptor as a
+// forked child would.
+func lock(ctx context.Context, stateDir string) (*os.File, func() error, error) {
 	path := filepath.Join(stateDir, LockName)
 
 	// #nosec G304 -- the lock beside the record, under the configured state dir.
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("open the container image lock %s: %w", path, err)
+		return nil, nil, fmt.Errorf("open the container image lock %s: %w", path, err)
 	}
 
 	for {
@@ -413,7 +439,7 @@ func Lock(ctx context.Context, stateDir string) (func() error, error) {
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			_ = f.Close()
 
-			return nil, fmt.Errorf("take the container image lock %s: %w", path, err)
+			return nil, nil, fmt.Errorf("take the container image lock %s: %w", path, err)
 		}
 
 		timer := time.NewTimer(lockPoll)
@@ -424,11 +450,15 @@ func Lock(ctx context.Context, stateDir string) (func() error, error) {
 
 			_ = f.Close()
 
-			return nil, fmt.Errorf("waiting for the container image lock %s, which another billet "+
+			return nil, nil, fmt.Errorf("waiting for the container image lock %s, which another billet "+
 				"holds: %w", path, ctx.Err())
 		case <-timer.C:
 		}
 	}
 
-	return f.Close, nil
+	// UNLOCKED BEFORE IT IS CLOSED: a flock belongs to the open file, so a child that
+	// inherited the descriptor would otherwise hold it after this process let go.
+	return f, func() error {
+		return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+	}, nil
 }

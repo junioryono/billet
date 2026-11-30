@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/junioryono/billet/internal/app"
@@ -97,6 +98,8 @@ type containerTools interface {
 	RemoveImage(ctx context.Context, ref string) (bool, error)
 	// ContainersLabelled lists the containers, running or not, that carry label=value.
 	ContainersLabelled(ctx context.Context, label, value string) ([]string, error)
+	// ImagesLabelled lists the ids of the images that carry label=value.
+	ImagesLabelled(ctx context.Context, label, value string) ([]string, error)
 }
 
 // imageConfig is the part of an image's configuration a pull sets and checks.
@@ -111,9 +114,12 @@ type imageConfig struct {
 // The seams a docker pull runs through.
 var (
 	newContainerTools = func() containerTools { return hostContainerTools{docker: "docker"} }
-	pullEUID          = os.Geteuid
-	pullGOOS          = runtime.GOOS
-	pullNow           = time.Now
+	// recordContainerImage is the record's write, a seam so a test can fail it after it
+	// recorded, as a directory sync that fails after the rename does.
+	recordContainerImage = containerimage.Add
+	pullEUID             = os.Geteuid
+	pullGOOS             = runtime.GOOS
+	pullNow              = time.Now
 )
 
 // The labels a pull's images and containers carry. NEVER the provider's
@@ -245,6 +251,10 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 				"give the image name alone", name)
 		}
 
+		if err := containerimage.CheckName(name); err != nil {
+			return fmt.Errorf("billet images pull: %w", err)
+		}
+
 		if err := refuseDockerImageOfAnotherMachine(cfg, name); err != nil {
 			return err
 		}
@@ -258,6 +268,12 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 	if !known {
 		return errors.New("billet images pull: this node has no deployment identity yet; start it " +
 			"once so it registers, then pull")
+	}
+
+	// BEFORE ANYTHING IS FETCHED: another deployment's record would refuse the image
+	// only once it was made, about twenty gigabytes later, every time the timer ran.
+	if err := containerimage.CheckOwner(cfg.Node.StateDir, deployment); err != nil {
+		return fmt.Errorf("billet images pull: %w", err)
 	}
 
 	accepted, err := acceptedComponents(cfg)
@@ -281,6 +297,8 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 	if err := sweepPullContainers(ctx, env, tools, deployment); err != nil {
 		return err
 	}
+
+	sweepUnrecordedImages(ctx, env, tools, cfg, deployment)
 
 	for _, name := range names {
 		if err := pullDockerImage(ctx, env, cfg, tools, deployment, name, accepted, opts); err != nil {
@@ -314,6 +332,54 @@ func sweepPullContainers(ctx context.Context, env cli.Env, tools containerTools,
 	}
 
 	return nil
+}
+
+// sweepUnrecordedImages removes every image this deployment's pulls made that its
+// record does not name: what a pull killed between its import and its record left,
+// about forty gigabytes each, which nothing else would ever find. Under the record's
+// lock, which every pull holds from before its import to after its record, so an image
+// a pull is still making is never taken. docker refuses one a container uses, which is
+// left for the next sweep. REPORTED, NEVER FATAL: it is housekeeping.
+func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTools, cfg *config.Config,
+	deployment string,
+) {
+	rec, ok, err := containerimage.Read(cfg.Node.StateDir)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "warning: images this node made and did not record were not swept, "+
+			"because its record could not be read: %v\n", err)
+
+		return
+	}
+
+	recorded := map[string]bool{}
+
+	if ok && rec.Deployment == deployment {
+		for i := range rec.Images {
+			recorded[rec.Images[i].ID] = true
+		}
+	}
+
+	ids, err := tools.ImagesLabelled(ctx, labelImageDeployment, deployment)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "warning: images this node made and did not record were not swept: %v\n", err)
+
+		return
+	}
+
+	for _, id := range ids {
+		if recorded[id] {
+			continue
+		}
+
+		if gone, err := tools.RemoveImage(ctx, id); err != nil || !gone {
+			fmt.Fprintf(env.Stdout, "warning: %s, made by an earlier pull and never recorded, was not "+
+				"removed: %v\n", shortID(id), err)
+
+			continue
+		}
+
+		fmt.Fprintf(env.Stdout, "removed %s, made by an earlier pull and never recorded\n", shortID(id))
+	}
 }
 
 // pullDockerImage makes one image of the published name, proves it and records it.
@@ -355,6 +421,15 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 
 	plan := planCompletion(manifest, accepted)
 	generation := ceph.GenerationPrefix + pullNow().UTC().Format(ceph.GenerationLayout)
+
+	// A GENERATION IS NEWER THAN EVERY ONE RECORDED, or a clock that stepped back would
+	// move a recorded image's tag onto this one and leave the recorded image to a prune.
+	if rec, ok, err := containerimage.Read(cfg.Node.StateDir); err != nil {
+		return fmt.Errorf("billet images pull: %w", err)
+	} else if newest, found := rec.Newest(name); ok && found && newest.Generation >= generation {
+		return fmt.Errorf("billet images pull: this host's clock says %s, which is not after %s@%s, the "+
+			"newest recorded; nothing was made", generation, name, newest.Generation)
+	}
 	tag := fmt.Sprintf("billet.invalid/%s/%s:%s", deployment, name, generation)
 	labels := map[string]string{
 		labelImageDeployment: deployment,
@@ -384,12 +459,20 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 		importTag = tag + "-base"
 	}
 
-	imageEnv, id, err := importRootfs(ctx, env, tools, raw, dir, labels, importTag)
+	// OWED BEFORE THE IMPORT IS ASKED: docker may make the image and the CLI fail to
+	// say so.
+	made = append(made, importTag)
+
+	imageEnv, id, mounted, err := importRootfs(ctx, env, tools, raw, dir, labels, importTag)
+	if mounted {
+		// A MOUNT THAT WOULD NOT COME DOWN KEEPS ITS STAGING: removing the tree under it
+		// would walk into the image.
+		staged = false
+	}
+
 	if err != nil {
 		return err
 	}
-
-	made = append(made, importTag)
 
 	// THE STAGING GOES BEFORE A COMPLETION, which needs the room: the parts, the
 	// compressed image and the raw file are the image's size again.
@@ -400,22 +483,24 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 	if len(plan.Install) > 0 {
 		var finalID string
 
+		made = append(made, tag)
+
 		finalID, installed, imageEnv, err = completeInContainer(ctx, env, cfg, tools, deployment, generation,
 			id, plan, labels, tag, opts.completionWait)
 		if err != nil {
 			return err
 		}
 
-		made = append(made, tag)
 		id = finalID
 
 		// THE BASE GOES ONCE THE COMPLETED IMAGE STANDS ON ITS OWN, which a flattened
-		// import does.
-		if gone, err := tools.RemoveImage(ctx, importTag); err != nil || !gone {
+		// import does; one that would not go stays among what this pull made, and the
+		// next pull's sweep takes it if this one cannot.
+		if gone, err := tools.RemoveImage(context.WithoutCancel(ctx), importTag); err == nil && gone {
+			made = slices.DeleteFunc(made, func(ref string) bool { return ref == importTag })
+		} else {
 			fmt.Fprintf(env.Stdout, "warning: the base image %s was not removed: %v\n", importTag, err)
 		}
-
-		made = slices.DeleteFunc(made, func(ref string) bool { return ref == importTag })
 	}
 
 	if err := checkImageConfig(ctx, tools, id, imageEnv, labels); err != nil {
@@ -426,7 +511,22 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 		return err
 	}
 
-	if err := containerimage.Add(cfg.Node.StateDir, deployment, containerimage.Image{
+	// ASKED AGAIN IMMEDIATELY BEFORE THE RECORD, after the download, the import and the
+	// completion, any of which can take long enough for a registration to record a
+	// different list: an image completed with less than is accepted now, or with what
+	// is no longer accepted, is not recorded.
+	now, err := acceptedComponents(cfg)
+	if err != nil {
+		return fmt.Errorf("billet images pull: nothing was recorded: %w", err)
+	}
+
+	if completed, wanted := plan.names(), planCompletion(manifest, now).names(); !slices.Equal(completed, wanted) {
+		return fmt.Errorf("billet images pull: what this deployment accepts changed while %s was made, from "+
+			"%v to %v, so nothing was recorded; the next `billet images refresh` makes it with what is "+
+			"accepted now", name, completed, wanted)
+	}
+
+	if err := recordContainerImage(cfg.Node.StateDir, deployment, containerimage.Image{
 		Name:          name,
 		Generation:    generation,
 		ID:            id,
@@ -439,6 +539,16 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 		Installed:     installed,
 		VerifiedAt:    pullNow(),
 	}); err != nil {
+		// A WRITE CAN FAIL AFTER ITS RENAME (the directory's sync), and then the record
+		// names this image: removing it would leave every launch resolving to nothing.
+		// Removed only once the record is read and proved not to name it.
+		if rec, ok, rerr := containerimage.Read(cfg.Node.StateDir); rerr != nil || ok && recordNames(rec, name, generation) {
+			keepMade = true
+
+			return fmt.Errorf("billet images pull: %s was made and proved, and recording it failed in a way "+
+				"that may have recorded it, so it is kept: %w", tag, errors.Join(err, rerr))
+		}
+
 		return fmt.Errorf("billet images pull: %s was made and proved, and could not be recorded, so "+
 			"it was removed: %w", tag, err)
 	}
@@ -466,43 +576,62 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 	return nil
 }
 
+// recordNames reports whether rec holds name@generation.
+func recordNames(rec containerimage.Record, name, generation string) bool {
+	return slices.ContainsFunc(rec.Of(name), func(img containerimage.Image) bool {
+		return img.Generation == generation
+	})
+}
+
 // importRootfs mounts the image read-only, reads its environment and imports it, and
-// unmounts it on every path.
+// unmounts it on every path. Its third answer says the mount could not be taken down,
+// so the caller must not remove the tree it is in.
+//
+// THE UNMOUNT IS OWED WHATEVER THE MOUNT ANSWERED: mount(8) can fail after it mounted
+// (it says so when it cannot record the mount), and a failure read as "nothing
+// mounted" would leave the image mounted under a tree about to be removed. An unmount
+// of nothing is no error. ON A CONTEXT OF ITS OWN: a cancelled pull still owes the
+// host its mount.
 func importRootfs(ctx context.Context, env cli.Env, tools containerTools, raw, dir string,
 	labels map[string]string, tag string,
-) ([]string, string, error) {
+) ([]string, string, bool, error) {
 	mnt := filepath.Join(dir, "rootfs")
 	if err := os.Mkdir(mnt, 0o700); err != nil {
-		return nil, "", fmt.Errorf("billet images pull: cannot make the mount point: %w", err)
+		return nil, "", false, fmt.Errorf("billet images pull: cannot make the mount point: %w", err)
 	}
 
+	imageEnv, id, err := mountAndImport(ctx, env, tools, raw, mnt, labels, tag)
+
+	uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+
+	// A MOUNT THAT WOULD NOT COME DOWN FAILS THE PULL: it holds the raw image, which its
+	// staging may not be removed from under, and nothing else would find it.
+	if uerr := tools.Unmount(uctx, mnt); uerr != nil {
+		return nil, "", true, errors.Join(err, fmt.Errorf("billet images pull: %s may still be mounted, so "+
+			"its staging is kept and nothing is recorded; unmount it: %w", mnt, uerr))
+	}
+
+	return imageEnv, id, false, err
+}
+
+// mountAndImport is importRootfs between its mount point and its unmount.
+func mountAndImport(ctx context.Context, env cli.Env, tools containerTools, raw, mnt string,
+	labels map[string]string, tag string,
+) ([]string, string, error) {
 	if err := tools.MountReadOnly(ctx, raw, mnt); err != nil {
 		return nil, "", fmt.Errorf("billet images pull: could not mount the image read-only: %w", err)
 	}
 
-	var (
-		imageEnv []string
-		id       string
-		err      error
-	)
-
-	defer func() {
-		// ON A CONTEXT OF ITS OWN: a cancelled pull still owes the host its mount.
-		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-		defer cancel()
-
-		if uerr := tools.Unmount(uctx, mnt); uerr != nil {
-			fmt.Fprintf(env.Stdout, "warning: %s is still mounted: %v\n", mnt, uerr)
-		}
-	}()
-
-	if imageEnv, err = readImageEnv(mnt); err != nil {
+	imageEnv, err := readImageEnv(mnt)
+	if err != nil {
 		return nil, "", err
 	}
 
 	fmt.Fprintf(env.Stdout, "importing the image into docker as %s\n", tag)
 
-	if id, err = tools.Import(ctx, mnt, containerExcludes, imageChanges(imageEnv, labels), tag); err != nil {
+	id, err := tools.Import(ctx, mnt, containerExcludes, imageChanges(imageEnv, labels), tag)
+	if err != nil {
 		return nil, "", fmt.Errorf("billet images pull: the image could not be imported into docker: %w", err)
 	}
 
@@ -518,10 +647,21 @@ func readImageEnv(mnt string) ([]string, error) {
 	}
 	defer func() { _ = root.Close() }()
 
-	f, err := root.Open(imageEnvPath)
+	// THE DIRECTORY AS A DIRECTORY, so a FIFO or a device in its place is refused rather
+	// than opened, and THE FILE THROUGH regularfile, which opens nothing but a regular
+	// file and follows no link at its name: a pull runs as root and must not wait on,
+	// or open, whatever an image put there.
+	etc, err := root.OpenFile(filepath.Dir(imageEnvPath), os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return nil, fmt.Errorf("billet images pull: the image has no /%s, so it is not a billet guest "+
-			"image a container can be made of: %w", imageEnvPath, err)
+		return nil, fmt.Errorf("billet images pull: the image has no /%s directory billet can read: %w",
+			filepath.Dir(imageEnvPath), err)
+	}
+	defer func() { _ = etc.Close() }()
+
+	f, _, err := regularfile.OpenAt(etc, filepath.Base(imageEnvPath))
+	if err != nil {
+		return nil, fmt.Errorf("billet images pull: the image has no regular /%s, so it is not a billet "+
+			"guest image a container can be made of: %w", imageEnvPath, err)
 	}
 	defer func() { _ = f.Close() }()
 
@@ -685,7 +825,12 @@ func probeContainerImage(ctx context.Context, env cli.Env, tools containerTools,
 
 	fmt.Fprintf(env.Stdout, "proving the image runs its runner\n")
 
-	out, runErr := tools.Run(ctx, []string{
+	// BOUNDED: a runner that never answers must not hold the record's lock until the
+	// unit is killed.
+	pctx, pcancel := context.WithTimeout(ctx, probeWait)
+	defer pcancel()
+
+	out, runErr := tools.Run(pctx, []string{
 		"--name", name, "--label", labelProbe + "=" + deployment,
 		"--pull", "never", "--network", "none",
 		"--entrypoint", "/bin/bash", id, "-c", probeScript,
@@ -732,6 +877,9 @@ func probeContainerImage(ctx context.Context, env cli.Env, tools containerTools,
 
 	return nil
 }
+
+// probeWait bounds the probe container: the runner answers its version in seconds.
+const probeWait = 2 * time.Minute
 
 // probeScript is what the probe runs, as the image's own user in its own directory.
 const probeScript = `printf 'runner=%s\n' "$(./bin/Runner.Listener --version 2>/dev/null | head -n 1)"

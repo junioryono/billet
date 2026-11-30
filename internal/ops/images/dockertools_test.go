@@ -1,0 +1,183 @@
+package images
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+)
+
+// writeStub writes an executable under the fork lock, so no fork elsewhere in the
+// process inherits it open for writing and makes its exec fail with ETXTBSY
+// (golang.org/issue/22315).
+func writeStub(t *testing.T, path, body string) {
+	t.Helper()
+
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(path, []byte(body), 0o700)
+	syscall.ForkLock.Unlock()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// stubDockerCLI is a docker that records every call's argv and answers `import` as
+// IMPORT_ANSWER says (an id, `fail`, `garbage` or `flood`), and `image rm` as RM_ANSWER
+// says (`ok` or `gone`). Returns the stub and the argv log.
+func stubDockerCLI(t *testing.T) (string, string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	log := filepath.Join(dir, "argv")
+	stub := filepath.Join(dir, "docker")
+
+	writeStub(t, stub, `#!/bin/sh
+echo "$*" >> `+log+`
+case "$1" in
+import)
+	cat >/dev/null
+	case "$IMPORT_ANSWER" in
+	fail) echo "a file named in the archive: $(printf 'x%.0s' 1 2 3)" >&2; exit 1 ;;
+	garbage) echo "not an id" ;;
+	flood) head -c 8192 /dev/zero | tr '\0' a ;;
+	*) echo "$IMPORT_ANSWER" ;;
+	esac ;;
+image)
+	if [ "$RM_ANSWER" = gone ]; then echo "Error response from daemon: No such image: $3" >&2; exit 1; fi ;;
+esac
+`)
+
+	return stub, log
+}
+
+// BOTH STATUSES OF THE PIPE INTO `docker import` ARE VERDICTS, and whatever docker may
+// have imported is removed by its tag on every failure: an archive cut short is a valid
+// tar to docker, a CLI that failed may have left an image behind, and an answer that is
+// not one id is not an import. "No such image" is proof enough that there is nothing
+// to remove.
+func TestTheImportPipeJudgesBothEnds(t *testing.T) {
+	const id = "sha256:" + "abcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcdefabcd"
+
+	producerDir := t.TempDir()
+	good := filepath.Join(producerDir, "good")
+	cut := filepath.Join(producerDir, "cut")
+	writeStub(t, good, "#!/bin/sh\nhead -c 4096 /dev/zero\n")
+	writeStub(t, cut, "#!/bin/sh\nhead -c 1024 /dev/zero\necho 'tar: ./home/x: Cannot read' >&2\nexit 2\n")
+
+	for name, tc := range map[string]struct {
+		producer, answer, rm string
+		quote                bool
+		says                 string // "" for success
+		noQuote              string // what the error must not quote
+	}{
+		"both ends succeed":           {producer: good, answer: id},
+		"the archive was cut short":   {producer: cut, answer: id, quote: true, says: "Cannot read"},
+		"docker failed":               {producer: good, answer: "fail", quote: true, says: "docker import"},
+		"docker failed, nothing made": {producer: good, answer: "fail", rm: "gone", quote: true, says: "docker import"},
+		"an answer that is not an id": {producer: good, answer: "garbage", says: "did not answer with an image id"},
+		"an answer past its bound":    {producer: good, answer: "flood", says: "more than billet reads"},
+		"an export's diagnostics":     {producer: cut, answer: id, says: "not quoted", noQuote: "Cannot read"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stub, log := stubDockerCLI(t)
+			t.Setenv("IMPORT_ANSWER", tc.answer)
+			t.Setenv("RM_ANSWER", tc.rm)
+
+			h := hostContainerTools{docker: stub}
+
+			got, err := h.pipeIntoImport(t.Context(), exec.CommandContext(t.Context(), tc.producer), []string{"USER runner"},
+				"billet.invalid/d/n:g1", tc.quote)
+
+			calls, rerr := os.ReadFile(log)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+
+			removed := strings.Contains(string(calls), "image rm billet.invalid/d/n:g1")
+
+			if tc.says == "" {
+				if err != nil || got != id || removed {
+					t.Fatalf("answered %q, %v, removed %v; want the id and nothing removed", got, err, removed)
+				}
+
+				return
+			}
+
+			if err == nil || got != "" || !strings.Contains(err.Error(), tc.says) {
+				t.Fatalf("answered %q, %v; want no id and an error saying %q", got, err, tc.says)
+			}
+
+			if !removed {
+				t.Fatalf("what docker may have imported was not removed:\n%s", calls)
+			}
+
+			if tc.rm == "gone" && strings.Contains(err.Error(), "was not removed") {
+				t.Fatalf("an image docker said it never had was reported unremoved: %v", err)
+			}
+
+			if tc.noQuote != "" && strings.Contains(err.Error(), tc.noQuote) {
+				t.Fatalf("the error quotes the archive's diagnostics: %v", err)
+			}
+		})
+	}
+}
+
+// A REMOVAL'S "No such image" IS ABSENCE, and any other refusal is not: an image a
+// container uses is kept.
+func TestAnImageRemovalReadsAbsenceAndNothingElse(t *testing.T) {
+	stub, _ := stubDockerCLI(t)
+	h := hostContainerTools{docker: stub}
+
+	t.Setenv("RM_ANSWER", "gone")
+
+	if gone, err := h.RemoveImage(t.Context(), "x"); !gone || err != nil {
+		t.Fatalf("an image docker does not have answered %v, %v", gone, err)
+	}
+
+	if imageGone(errors.New("conflict: unable to remove repository reference (must force) - container 0123 is using its referenced image")) {
+		t.Fatal("an image a container uses read as gone")
+	}
+}
+
+// A LISTING OF THIS DEPLOYMENT'S IMAGES ANSWERS IDS OR NOTHING: a line that is not one is
+// a listing billet cannot read, never a shorter one.
+func TestTheImageListingRefusesWhatItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "docker")
+
+	writeStub(t, stub, "#!/bin/sh\necho sha256:"+strings.Repeat("a", 64)+"\necho WARNING: something\n")
+
+	if _, err := (hostContainerTools{docker: stub}).ImagesLabelled(t.Context(), "l", "v"); err == nil {
+		t.Fatal("a listing with a line that is not an id was read")
+	}
+
+	writeStub(t, stub, "#!/bin/sh\necho sha256:"+strings.Repeat("a", 64)+"\necho sha256:"+strings.Repeat("a", 64)+"\n")
+
+	ids, err := (hostContainerTools{docker: stub}).ImagesLabelled(t.Context(), "l", "v")
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("a listing of one image twice answered %v, %v", ids, err)
+	}
+}
+
+// AN UNMOUNT OF NOTHING IS NO ERROR, as a mount that failed before it mounted leaves;
+// any other failure is.
+func TestAnUnmountOfNothingIsNoError(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	for answer, wantErr := range map[string]bool{
+		"umount: /x: not mounted.":    false,
+		"umount: /x: target is busy.": true,
+	} {
+		writeStub(t, filepath.Join(dir, "umount"), "#!/bin/sh\necho '"+answer+"' >&2\nexit 32\n")
+
+		err := (hostContainerTools{docker: "docker"}).Unmount(t.Context(), "/x")
+		if (err != nil) != wantErr {
+			t.Errorf("%q answered %v", answer, err)
+		}
+	}
+}

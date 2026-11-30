@@ -337,8 +337,30 @@ func TestRefreshPathsOfADockerNode(t *testing.T) {
 		t.Fatalf("a docker node declared %v, want %v", got, want)
 	}
 
+	// TAKEN AND GIVEN BACK: the lock file is the record's lock's own, which only
+	// containerimage.Lock makes, and another can take it afterwards.
 	if release, err := needs[3].Take(t.Context()); err != nil || release != nil {
 		t.Fatalf("taking the record's lock answered a release %v, %v; want it taken and given back", release != nil, err)
+	}
+
+	if _, err := os.Stat(filepath.Join(stateDir, containerimage.LockName)); err != nil {
+		t.Fatalf("the exercise took no lock: %v", err)
+	}
+
+	// HELD BY ANOTHER, the exercise answers that the sandbox let it ask.
+	held, err := containerimage.Lock(t.Context(), stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	release, err := needs[3].Take(t.Context())
+
+	if rerr := held(); rerr != nil {
+		t.Fatal(rerr)
+	}
+
+	if err != nil || release == nil {
+		t.Fatalf("taking a held lock answered %v, %v; want unitpath.NothingHeld", release != nil, err)
 	}
 
 	cfg.Tiers[0].Image = "ghcr.io/actions/actions-runner:latest"

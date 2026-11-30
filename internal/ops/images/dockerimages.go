@@ -17,7 +17,8 @@ import (
 )
 
 // defaultDockerKeep is how many images of each name a Docker node's refresh leaves: the
-// one its tiers run and one to fall back to. Each is the whole toolset, about 41 GiB.
+// one its tiers run and one to fall back to. Each is the whole toolset, about 70 GB of
+// containerd's store (measured 2026-11-30, ADR-035's record).
 const defaultDockerKeep = 2
 
 // refreshDockerPull is the pull a refresh runs on a Docker node, a seam so a test sees
@@ -115,13 +116,13 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 		keep = 1
 	}
 
-	_, deployment, ok, err := dockerRecord(cfg)
+	_, deployment, _, err := dockerRecord(cfg)
 	if err != nil {
 		return fmt.Errorf("billet images reap: %w", err)
 	}
 
-	if !ok {
-		fmt.Fprintln(env.Stdout, "this node has made no image; nothing to reap")
+	if deployment == "" {
+		fmt.Fprintln(env.Stdout, "this node has no deployment identity yet, so it has made no image; nothing to reap")
 
 		return nil
 	}
@@ -143,6 +144,14 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 		return fmt.Errorf("billet images reap: %w", err)
 	}
 
+	tools := newContainerTools()
+
+	// WHAT A PULL MADE AND NEVER RECORDED goes too: nothing names it, so nothing else
+	// would ever find it.
+	if !dryRun {
+		sweepUnrecordedImages(ctx, env, tools, cfg, deployment)
+	}
+
 	var names []string
 
 	for i := range rec.Images {
@@ -150,8 +159,6 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 			names = append(names, name)
 		}
 	}
-
-	tools := newContainerTools()
 
 	var errs []error
 
@@ -196,9 +203,14 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 }
 
 // unpromoteDockerImage withdraws name@generation from what `<name>@verified` resolves
-// to, removing the image, so the next launch runs the one before it. The only image of
-// its name is refused: a withdrawal that left a tier nothing to run is a pull's to
-// replace, not this command's.
+// to, so the next launch runs the one before it, and then removes its image. The only
+// image of its name is refused: a withdrawal that left a tier nothing to run is a
+// pull's to replace, not this command's.
+//
+// THE ENTRY GOES FIRST: a bad image is withdrawn while jobs still run on it, which is
+// when withdrawing matters, and docker refuses to remove an image a container uses. An
+// image left behind is no longer recorded, so the next pull's or reap's sweep takes it
+// once nothing uses it.
 func unpromoteDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, spec string) error {
 	name, generation, found := strings.Cut(spec, "@")
 	if !found || name == "" || generation == "" {
@@ -233,11 +245,6 @@ func unpromoteDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, 
 			"%s@verified would have nothing to run; pull another first", spec, name, name)
 	}
 
-	if gone, err := newContainerTools().RemoveImage(ctx, images[i].ID); err != nil || !gone {
-		return fmt.Errorf("billet images unpromote: %s's image was not removed, so it is kept: %w", spec,
-			errors.Join(err, errors.New("not proved gone")))
-	}
-
 	if err := containerimage.Remove(cfg.Node.StateDir, deployment, name, generation); err != nil {
 		return fmt.Errorf("billet images unpromote: %w", err)
 	}
@@ -248,6 +255,11 @@ func unpromoteDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, 
 	}
 
 	fmt.Fprintf(env.Stdout, "withdrew %s; %s@verified runs %s@%s\n", spec, name, name, next.Generation)
+
+	if gone, err := newContainerTools().RemoveImage(ctx, images[i].ID); err != nil || !gone {
+		fmt.Fprintf(env.Stdout, "its image %s was kept, which a container may still use: the next pull or "+
+			"reap removes it once nothing does (%v)\n", shortID(images[i].ID), err)
+	}
 
 	return nil
 }
@@ -285,10 +297,30 @@ func refreshDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, c
 		return fmt.Errorf("billet images refresh: %w", err)
 	}
 
+	tools := newContainerTools()
+
 	var errs []error
 
 	for _, name := range names {
 		why := dockerRefreshDue(rec, name, manifest, accepted)
+
+		// AN IMAGE THE RECORD NAMES AND DOCKER NO LONGER HAS is one every launch now
+		// refuses (a prune took it), and only a pull puts it back. One docker could not
+		// say anything about is not current either.
+		if newest, ok := rec.Newest(name); why == "" && ok {
+			present, err := imagePresent(ctx, tools, newest.ID)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("billet images refresh: could not tell whether docker still "+
+					"has %s@%s: %w", name, newest.Generation, err))
+
+				continue
+			}
+
+			if !present {
+				why = fmt.Sprintf("docker no longer has %s@%s, the newest this node made", name, newest.Generation)
+			}
+		}
+
 		if why == "" {
 			fmt.Fprintf(env.Stdout, "%s is current with the channel's image of %s; nothing to pull\n", name,
 				manifest.BuiltAt.Format(time.DateOnly))
@@ -320,6 +352,21 @@ func refreshDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, c
 	return errors.Join(errs...)
 }
 
+// imagePresent says whether docker has the image id, from its own answer: "no such
+// image" is absence, and any other failure could not tell.
+func imagePresent(ctx context.Context, tools containerTools, id string) (bool, error) {
+	_, err := tools.Inspect(ctx, id)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case imageGone(err):
+		return false, nil
+	default:
+		return false, err
+	}
+}
+
 // dockerRefreshDue says why name needs a pull, or nothing when it does not.
 func dockerRefreshDue(rec containerimage.Record, name string, manifest *imagesource.Manifest,
 	accepted []config.ImageComponent,
@@ -347,7 +394,7 @@ func dockerRefreshDue(rec containerimage.Record, name string, manifest *imagesou
 // tiers name as `@verified` resolves to: none (and the command that makes one), or
 // the image, its age and what it lacks of what this deployment accepts. A report: a
 // tier with nothing to run refuses its own launches, naming the command.
-func ReportDockerImages(env cli.Env, cfg *config.Config) {
+func ReportDockerImages(ctx context.Context, env cli.Env, cfg *config.Config) {
 	names := DockerTierImages(cfg)
 	if len(names) == 0 {
 		return
@@ -361,12 +408,24 @@ func ReportDockerImages(env cli.Env, cfg *config.Config) {
 	}
 
 	accepted, accErr := acceptedComponents(cfg)
+	tools := newContainerTools()
 
 	for _, name := range names {
 		newest, ok := rec.Newest(name)
 		if !ok {
 			fmt.Fprintf(env.Stdout, "image    %s@verified: none made on this node, so its tiers refuse "+
 				"every job; run `sudo billet images pull` once the node has registered\n", name)
+
+			continue
+		}
+
+		switch present, err := imagePresent(ctx, tools, newest.ID); {
+		case err != nil:
+			fmt.Fprintf(env.Stdout, "image    %s@%s: UNKNOWN whether docker still has it: %v\n", name,
+				newest.Generation, err)
+		case !present:
+			fmt.Fprintf(env.Stdout, "image    %s@%s is recorded and docker no longer has it, so its tiers "+
+				"refuse every job; run `sudo billet images pull`\n", name, newest.Generation)
 
 			continue
 		}

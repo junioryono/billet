@@ -3,6 +3,8 @@ package docker
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -89,6 +91,11 @@ func TestAVerifiedImageTheNodeCannotResolveIsRefused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			stub, argvFile := stubDocker(t)
 
+			// THE CREDENTIAL IS NEVER WRITTEN for a launch refused here: its env file
+			// would be a live registration left under TMPDIR.
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+
 			opts := []Option{WithBinary(stub)}
 			if tc.resolve != nil {
 				opts = append(opts, WithVerifiedImages(tc.resolve))
@@ -104,6 +111,81 @@ func TestAVerifiedImageTheNodeCannotResolveIsRefused(t *testing.T) {
 
 			if _, err := os.Stat(argvFile); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("docker was run for an image the node could not resolve (%v)", err)
+			}
+
+			if entries, err := os.ReadDir(tmp); err != nil || len(entries) != 0 {
+				t.Fatalf("a refused launch left %v under TMPDIR (%v)", entries, err)
+			}
+		})
+	}
+}
+
+// A VERIFIED IMAGE REMOVED BETWEEN ITS RESOLUTION AND THE RUN IS RESOLVED ONCE MORE, as
+// an unpromote or a reap can do: the record then names another image, which the launch
+// runs. Once, and only when docker says the image is not there: a second miss, or any
+// other failure, is the launch's failure.
+func TestAVerifiedImageRemovedBeforeItRanIsResolvedOnceMore(t *testing.T) {
+	first, second, third := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64),
+		"sha256:"+strings.Repeat("c", 64)
+
+	for name, tc := range map[string]struct {
+		failures string // what the stub's failing runs say on stderr
+		fails    int    // how many runs fail before one succeeds; 1 unless said
+		answers  []string
+		want     string // the image the launch ends on, or "" for a failure
+	}{
+		"removed twice, which earns one retry": {failures: "Error response from daemon: No such image: x",
+			fails: 2, answers: []string{first, second, second, third}},
+		"removed, then another":   {failures: "Error response from daemon: No such image: " + first, answers: []string{first, second}, want: second},
+		"removed, and none other": {failures: "Error response from daemon: No such image: " + first, answers: []string{first, first}},
+		"another failure":         {failures: "Error response from daemon: conflict", answers: []string{first, second}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			argvFile := filepath.Join(dir, "argv")
+			count := filepath.Join(dir, "count")
+			stub := filepath.Join(dir, "docker")
+
+			fails := max(tc.fails, 1)
+
+			// FAILS ITS FIRST RUNS with the scripted message, then prints a container id.
+			body := "#!/bin/sh\nprintf '%s\n' \"$@\" >> " + argvFile + "\necho x >> " + count +
+				"\nif [ \"$(wc -l < " + count + ")\" -le " + strconv.Itoa(fails) + " ]; then echo '" + tc.failures +
+				"' >&2; exit 125; fi\n" + "echo 0123456789abcdef0123456789abcdef\n"
+			if err := forkSafeWriteFile(stub, []byte(body), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			asked := 0
+			p := New("billet-test", WithBinary(stub), WithVerifiedImages(func(string) (VerifiedImage, bool, error) {
+				id := tc.answers[min(asked, len(tc.answers)-1)]
+				asked++
+
+				return VerifiedImage{ID: id, Generation: "g20261130060000"}, true, nil
+			}))
+
+			_, err := p.Launch(t.Context(), provider.Spec{
+				Name: "billet-runner-1", Image: "ubuntu-2404-x64@verified", Trust: provider.TrustTrusted,
+				JITConfig: "jit", Command: []string{"./run.sh"},
+			})
+
+			argv, rerr := os.ReadFile(argvFile)
+			if rerr != nil {
+				t.Fatal(rerr)
+			}
+
+			runs := strings.Count(string(argv), "run\n--detach\n")
+
+			if tc.want == "" {
+				if wantRuns := min(fails, 2); err == nil || runs != wantRuns {
+					t.Fatalf("Launch answered %v after %d runs, want a failure after %d", err, runs, wantRuns)
+				}
+
+				return
+			}
+
+			if err != nil || runs != 2 || !strings.HasSuffix(strings.TrimSpace(string(argv)), tc.want+"\n./run.sh") {
+				t.Fatalf("Launch answered %v after %d runs:\n%s\nwant a second run of %s", err, runs, argv, tc.want)
 			}
 		})
 	}

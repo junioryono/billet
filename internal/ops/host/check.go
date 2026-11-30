@@ -587,7 +587,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		// A DOCKER TIER RUNNING BILLET'S IMAGE resolves it from this node's record
 		// (ADR-035). REPORTED: a tier with nothing to run refuses its own launches.
 		if cfg.Node.Provider == config.ProviderDocker {
-			opsimages.ReportDockerImages(env, cfg)
+			opsimages.ReportDockerImages(ctx, env, cfg)
 		}
 
 		if cfg.Node.Provider == config.ProviderTart {

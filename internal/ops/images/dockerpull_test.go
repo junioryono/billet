@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -23,10 +24,12 @@ const (
 	fakeFinalID = "sha256:" + "2222222222222222222222222222222222222222222222222222222222222222"
 )
 
-// fakeTools stands in for mount(8), tar and the docker CLI, and judges nothing: it
-// records what it was asked, in order, and answers as the test scripts it. Its Inspect
-// reads the changes back the way docker does, so a pull's own check of the image is
-// what decides.
+// fakeTools stands in for mount(8), tar and the docker CLI: it records what it was
+// asked, in order, and answers as the test scripts it. Its Inspect reads the changes
+// back as docker's Dockerfile parser does, so it cannot tell whether production quoted
+// a value as docker reads it: the literal --change strings are asserted against the
+// grammar measured on a real docker (TestTheImportIsGivenWhatDockerReadsBack), and
+// inspectEdit makes docker disagree with what was asked.
 type fakeTools struct {
 	t *testing.T
 
@@ -42,30 +45,54 @@ type fakeTools struct {
 	probeOut string
 	// probeErr fails the probe's run.
 	probeErr error
-	// inspectUser overrides what Inspect answers for the image's user.
-	inspectUser string
 	// importErr fails every import.
 	importErr error
-	// keepContainer leaves a container unproved gone.
-	keepContainer string
 	// completionHangs makes the completion's run wait for its bound.
 	completionHangs bool
+	// onCompletion runs when the completion container is run, and onProbe when the
+	// probe is.
+	onCompletion, onProbe func()
+	// envFIFO puts a FIFO where the image's environment file is.
+	envFIFO bool
+	// unmountErr fails every unmount.
+	unmountErr error
+	// inspectEdit changes what docker reads back, as a CLI that read a change
+	// differently would.
+	inspectEdit func(*imageConfig)
+	// missing are image ids docker no longer has.
+	missing map[string]bool
+	// leftContainers are the containers an earlier pull left, by label.
+	leftContainers map[string][]string
+	// unremovable are containers never proved gone, and refusedImages images docker
+	// will not remove.
+	unremovable   map[string]bool
+	refusedImages map[string]bool
+	// labelledImages are the image ids docker lists as this deployment's.
+	labelledImages []string
+
+	// What the host was asked to act on.
+	mountRaw, mountDir, importRoot, unmountDir string
 
 	changes   map[string][]string // by image id
 	removed   []string
 	importArg struct {
-		excludes []string
-		tag      string
+		excludes, changes []string
+		tag               string
 	}
 	completionArgs []string
 	probeArgs      []string
 }
 
-func (f *fakeTools) MountReadOnly(_ context.Context, _, dir string) error {
+func (f *fakeTools) MountReadOnly(_ context.Context, raw, dir string) error {
 	f.calls = append(f.calls, "mount")
+	f.mountRaw, f.mountDir = raw, dir
 
 	if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o700); err != nil {
 		return err
+	}
+
+	if f.envFIFO {
+		return syscall.Mkfifo(filepath.Join(dir, imageEnvPath), 0o600)
 	}
 
 	return os.WriteFile(filepath.Join(dir, imageEnvPath), []byte(f.imageEnv), 0o600)
@@ -73,13 +100,19 @@ func (f *fakeTools) MountReadOnly(_ context.Context, _, dir string) error {
 
 func (f *fakeTools) Unmount(_ context.Context, dir string) error {
 	f.calls = append(f.calls, "unmount")
+	f.unmountDir = dir
+
+	if f.unmountErr != nil {
+		return f.unmountErr
+	}
 
 	return os.RemoveAll(filepath.Join(dir, "etc"))
 }
 
-func (f *fakeTools) Import(_ context.Context, _ string, excludes, changes []string, tag string) (string, error) {
+func (f *fakeTools) Import(_ context.Context, root string, excludes, changes []string, tag string) (string, error) {
 	f.calls = append(f.calls, "import "+tag)
-	f.importArg.excludes, f.importArg.tag = excludes, tag
+	f.importArg.excludes, f.importArg.tag, f.importArg.changes = excludes, tag, changes
+	f.importRoot = root
 
 	if f.importErr != nil {
 		return "", f.importErr
@@ -101,6 +134,10 @@ func (f *fakeTools) ExportImport(_ context.Context, container string, changes []
 // double-quoted word whose backslash escapes the next character.
 func (f *fakeTools) Inspect(_ context.Context, id string) (imageConfig, error) {
 	f.calls = append(f.calls, "inspect "+id)
+
+	if f.missing[id] {
+		return imageConfig{}, errors.New("docker image inspect: exit status 1: Error: No such image: " + id)
+	}
 
 	cfg := imageConfig{Labels: map[string]string{}}
 
@@ -137,8 +174,8 @@ func (f *fakeTools) Inspect(_ context.Context, id string) (imageConfig, error) {
 		}
 	}
 
-	if f.inspectUser != "" {
-		cfg.User = f.inspectUser
+	if f.inspectEdit != nil {
+		f.inspectEdit(&cfg)
 	}
 
 	return cfg, nil
@@ -150,6 +187,10 @@ func (f *fakeTools) Run(ctx context.Context, args []string, _ int64) ([]byte, er
 	if strings.HasPrefix(name, "billetcomplete-") {
 		f.calls = append(f.calls, "run-completion")
 		f.completionArgs = args
+
+		if f.onCompletion != nil {
+			f.onCompletion()
+		}
 
 		if f.completionHangs {
 			<-ctx.Done()
@@ -173,6 +214,10 @@ func (f *fakeTools) Run(ctx context.Context, args []string, _ int64) ([]byte, er
 
 	f.calls = append(f.calls, "run-probe")
 	f.probeArgs = args
+
+	if f.onProbe != nil {
+		f.onProbe()
+	}
 
 	return []byte(f.probeOut), f.probeErr
 }
@@ -198,18 +243,28 @@ func (f *fakeTools) CopyOut(_ context.Context, container, path string, _ int64) 
 func (f *fakeTools) RemoveContainer(_ context.Context, name string) (bool, error) {
 	f.calls = append(f.calls, "rm "+prefixOf(name))
 
-	return name != f.keepContainer, nil
+	return !f.unremovable[name], nil
 }
 
 func (f *fakeTools) RemoveImage(_ context.Context, ref string) (bool, error) {
 	f.calls = append(f.calls, "rmi "+ref)
+
+	if f.refusedImages[ref] {
+		return false, errors.New("conflict: unable to remove repository reference (must force) - " +
+			"container 0123 is using its referenced image")
+	}
+
 	f.removed = append(f.removed, ref)
 
 	return true, nil
 }
 
-func (f *fakeTools) ContainersLabelled(context.Context, string, string) ([]string, error) {
-	return nil, nil
+func (f *fakeTools) ContainersLabelled(_ context.Context, label, _ string) ([]string, error) {
+	return f.leftContainers[label], nil
+}
+
+func (f *fakeTools) ImagesLabelled(context.Context, string, string) ([]string, error) {
+	return f.labelledImages, nil
 }
 
 func prefixOf(name string) string {
@@ -408,8 +463,28 @@ func TestADockerPullThatCannotProveTheImageKeepsNothing(t *testing.T) {
 			says: "could not be imported",
 		},
 		"an image read back as another user": {
-			set:  func(f *fakeTools) { f.inspectUser = "root" },
+			set:  func(f *fakeTools) { f.inspectEdit = func(c *imageConfig) { c.User = "root" } },
 			says: "does not run as the runner account",
+		},
+		"an image read back without a variable": {
+			set: func(f *fakeTools) {
+				f.inspectEdit = func(c *imageConfig) {
+					c.Env = slices.DeleteFunc(c.Env, func(kv string) bool { return strings.HasPrefix(kv, "JAVA_HOME_21_X64=") })
+				}
+			},
+			says: "does not carry JAVA_HOME_21_X64",
+		},
+		"an image read back without its label": {
+			set:  func(f *fakeTools) { f.inspectEdit = func(c *imageConfig) { delete(c.Labels, labelImageGeneration) } },
+			says: "does not carry the label " + labelImageGeneration,
+		},
+		"an image read back in another directory": {
+			set:  func(f *fakeTools) { f.inspectEdit = func(c *imageConfig) { c.WorkingDir = "/" } },
+			says: "does not start in the runner's directory",
+		},
+		"an image read back with another command": {
+			set:  func(f *fakeTools) { f.inspectEdit = func(c *imageConfig) { c.Cmd = []string{"/bin/bash"} } },
+			says: "does not run the runner by default",
 		},
 		"another runner": {
 			set:  func(f *fakeTools) { f.probeOut = "runner=2.300.0\nsudo=0\nimageos=1\n" },
@@ -678,14 +753,22 @@ func TestTheCompletedEnvironmentIsOneRegularFile(t *testing.T) {
 		t.Fatalf("one file read %q, %v", got, err)
 	}
 
-	for name, body := range map[string][]byte{
-		"a link":        archive(&tar.Header{Name: "billet-image-env", Typeflag: tar.TypeSymlink, Linkname: "/etc/shadow"}),
-		"another name":  archive(&tar.Header{Name: "other", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644}),
-		"two files":     archive(file, &tar.Header{Name: "x", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644}),
-		"past its size": archive(&tar.Header{Name: "billet-image-env", Typeflag: tar.TypeReg, Size: 65, Mode: 0o644}),
+	for name, tc := range map[string]struct {
+		body []byte
+		says string
+	}{
+		"a link": {archive(&tar.Header{Name: "billet-image-env", Typeflag: tar.TypeSymlink, Linkname: "/etc/shadow"}),
+			"is not a regular file"},
+		"another name": {archive(&tar.Header{Name: "other", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644}),
+			"is not a regular file"},
+		"two files": {archive(file, &tar.Header{Name: "x", Typeflag: tar.TypeReg, Size: 1, Mode: 0o644}),
+			"with more beside it"},
+		"past its size": {archive(&tar.Header{Name: "billet-image-env", Typeflag: tar.TypeReg, Size: 65, Mode: 0o644}),
+			"is not a regular file of a size"},
+		"no archive": {[]byte("not a tar"), "did not arrive as an archive"},
 	} {
-		if _, err := singleFileFromTar(body, "billet-image-env", 64); err == nil {
-			t.Errorf("%s was read", name)
+		if _, err := singleFileFromTar(tc.body, "billet-image-env", 64); err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s answered %v, want %q", name, err, tc.says)
 		}
 	}
 }

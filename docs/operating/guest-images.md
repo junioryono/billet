@@ -167,13 +167,15 @@ A launch runs the image by id and never pulls it. With nothing recorded, the tie
 
 The pull needs Linux and root, because it mounts an ext4 image. It also needs the node to have registered, because it reads what the control plane accepts from the record a registration writes. A pull that fails anywhere removes every image it made and records nothing.
 
-**What it costs.** About 20 GB of download and staging, about 41 GiB on disk for each image docker keeps, and twice the image's size again while a completion runs (the base, the completed container, and the flattened image). [A Docker tier on billet's guest image](../reference/records/docker-toolset-image.md) has what it measured.
+**What it costs.** Measured on 2026-11-30: a download of about 15 GiB, an 80 GiB sparse staging file, about 146 GB used at the pull's peak, about 70 GB of containerd's store for each image docker keeps (`docker images` says 52 GB), and 53 minutes on an EBS-backed host, most of them the import, which is bound by the disk. A completion needs the image's size again while it runs (the base, the completed container, and the flattened image). [A Docker tier on billet's guest image](../reference/records/docker-toolset-image.md) has what it measured.
 
 **Keeping it current.** `billet images refresh` pulls when the channel's image was built after the newest the node made, or when what the deployment accepts changed, and then keeps two images of each name (`--keep`). `billet local up` arms its daily timer on a Docker node whose tiers name `@verified`. The other commands:
 
 - `billet images list` shows what the node made;
 - `billet images reap --keep N` removes older ones (never the newest, and never one a container still uses);
-- `billet images unpromote <name>@<generation>` withdraws one, so `@verified` runs the one before it.
+- `billet images unpromote <name>@<generation>` withdraws one, so `@verified` runs the one before it at once, and removes its image once no container uses it.
+
+A pull and a reap remove what a pull that was killed left behind. Refresh and `billet check` notice an image docker no longer has, for example after `docker system prune -a`, and a refresh pulls it again.
 
 **Components.** The completer the image carries installs each component `images.accept` names, or the control plane's does, in a container of the image. It runs as root inside it, with Docker's default capabilities: the boundary every job on the node already runs in, never a chroot on the host. Its report alone decides, as a microVM's does. The completed container is then flattened into the image the node records, so the copy-ups its closing `chmod` of `/opt` makes are not kept twice.
 

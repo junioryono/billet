@@ -60,7 +60,7 @@ func TestADockerTierNamesAPublishedImageAndItsArch(t *testing.T) {
 		},
 		"in a launch block, with no arch": {
 			tier: Tier{Providers: []ProviderKind{ProviderFirecracker, ProviderDocker},
-				Image:  "ubuntu-2404-x64@verified",
+				Image:  "ubuntu-2404-x64@20261106",
 				Launch: map[ProviderKind]TierLaunch{ProviderDocker: {Image: "ubuntu-2404-x64@verified"}}},
 			says: "names its arch",
 		},

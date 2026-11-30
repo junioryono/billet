@@ -42,7 +42,7 @@ To run workflows written for GitHub's `ubuntu-24.04` unchanged, give the tiers b
 sudo billet images pull --config /etc/billet/billet.yaml
 ```
 
-`billet local up` enables `billet-images-refresh.timer`, which takes up each week's image and keeps two. The host needs about 20 GB to download and stage the image and about 41 GiB for each image docker keeps, so leave room for three while a refresh runs. `images.accept` in the config installs the components the image leaves out, in a container, before the image is recorded ([Guest images](../operating/guest-images.md#on-a-docker-node)).
+`billet local up` enables `billet-images-refresh.timer`, which takes up each week's image and keeps two. Measured on 2026-11-30 ([the record](../reference/records/docker-toolset-image.md)): a pull downloads about 15 GiB, stages an 80 GiB sparse file, and used about 146 GB at its peak; docker then holds each image in about 70 GB of containerd's store. Leave room for the two images a refresh keeps and a pull beside them. `images.accept` in the config installs the components the image leaves out, in a container, before the image is recorded ([Guest images](../operating/guest-images.md#on-a-docker-node)).
 
 ## What to know about this shape
 

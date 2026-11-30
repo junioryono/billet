@@ -159,6 +159,12 @@ func (p *Provider) Accepts(trust provider.TrustClass) error {
 
 // Launch starts one container running the job its JIT config names.
 func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.Instance, error) {
+	return p.launch(ctx, spec, false)
+}
+
+// launch is Launch, and again is whether this is the one launch a vanished verified
+// image earns (see below).
+func (p *Provider) launch(ctx context.Context, spec provider.Spec, again bool) (*provider.Instance, error) {
 	if err := provider.CheckJobOnly("docker", spec); err != nil {
 		return nil, err
 	}
@@ -200,6 +206,12 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 				"runner and the container would exit immediately", spec.Name)
 	}
 
+	// RESOLVED BEFORE THE CREDENTIAL IS WRITTEN, so a refusal leaves nothing behind.
+	image, pullNever, err := p.resolveImage(spec)
+	if err != nil {
+		return nil, err
+	}
+
 	// THE CREDENTIAL GOES IN A FILE, NOT IN ARGV.
 	//
 	// `docker run -e VAR=value` puts the value in this process's command line,
@@ -210,12 +222,6 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	//
 	// --env-file keeps it off the command line entirely. The file is 0600 and
 	// removed as soon as docker has read it.
-	// RESOLVED BEFORE THE CREDENTIAL IS WRITTEN, so a refusal leaves nothing behind.
-	image, pullNever, err := p.resolveImage(spec)
-	if err != nil {
-		return nil, err
-	}
-
 	envFile, cleanup, err := p.writeEnvFile(spec)
 	if err != nil {
 		return nil, err
@@ -257,6 +263,7 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	// would have reassigned it — the failure mode is a tier that looks healthy and
 	// silently runs nothing, which is precisely what --dry-run could not have
 	// caught.
+	//
 	// NEVER A PULL FOR AN IMAGE THIS NODE MADE. It exists here or nowhere, and a
 	// missing one must fail the launch rather than have docker ask a registry.
 	if pullNever {
@@ -267,6 +274,22 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	args = append(args, spec.Command...)
 
 	stdout, err := p.run(ctx, args...)
+
+	// A VERIFIED IMAGE AN UNPROMOTE OR A REAP REMOVED between its resolution and the
+	// run is resolved once more: the record then names another, which is what the
+	// launch would have run had it begun a moment later. Docker made no container of
+	// an image it did not have, so the name is free.
+	if err != nil && pullNever && !again && imageMissing(err) {
+		cleanup()
+
+		if next, _, rerr := p.resolveImage(spec); rerr == nil && next != image {
+			p.log.Info("the verified image was removed before it ran; resolved it again",
+				"runner", spec.Name, "image", spec.Image)
+
+			return p.launch(ctx, spec, true)
+		}
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("docker: launch %s: %w", spec.Name, err)
 	}
@@ -542,6 +565,20 @@ func (p *Provider) run(ctx context.Context, args ...string) (string, error) {
 // tracking.
 func isAlreadyGone(err error) bool {
 	return ContainerGone(err)
+}
+
+// imageMissing reports whether a run failed because the image it named is not on the
+// host, in docker's and podman's phrasings; anything else is not that.
+func imageMissing(err error) bool {
+	msg := strings.ToLower(err.Error())
+
+	for _, phrase := range []string{"no such image", "unable to find image", "image not known"} {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // ContainerGone reports whether a container CLI's failed removal said there was no

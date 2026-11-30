@@ -2244,4 +2244,17 @@ func TestInitNextSaysToPullADockerTiersImage(t *testing.T) {
 	if out := next(initconfig.DefaultRunnerImage); strings.Contains(out, "images pull") {
 		t.Errorf("a registry image was told to pull billet's:\n%s", out)
 	}
+
+	// A FIRECRACKER CONFIG NAMES THE SAME SPELLING for a generation, and its guidance is
+	// a Firecracker host's.
+	out = capture(t, func() {
+		printInitNext(processEnv(), "/tmp/billet.yaml", initconfig.Params{
+			Provider: config.ProviderFirecracker, Profile: initconfig.ProfileLocal,
+			Image: initconfig.DefaultFirecrackerImage,
+		}, false)
+	})
+
+	if strings.Contains(out, "Once the node has registered") || strings.Contains(out, "sudo billet images pull") {
+		t.Errorf("a firecracker config was given a docker node's guidance:\n%s", out)
+	}
 }

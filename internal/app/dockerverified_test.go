@@ -2,7 +2,9 @@ package app
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -73,5 +75,85 @@ func TestTheNodesDockerProviderResolvesVerifiedThroughItsRecord(t *testing.T) {
 				t.Fatalf("Launch answered %v, want a refusal saying %q", err, tc.says)
 			}
 		})
+	}
+}
+
+// AND IT RUNS WHAT THE RECORD NAMES, BY ID, READ AT EACH LAUNCH: the node's provider
+// hands docker this deployment's newest recorded image and never pulls it, and a
+// newer image recorded while the node runs is what the next launch runs. A stub
+// docker on PATH stands in, so nothing real is run. Not parallel: it sets PATH.
+func TestTheNodesDockerProviderRunsTheRecordedImageByID(t *testing.T) {
+	const deployment = "0123456789abcdef0123456789abcdef"
+
+	bin := t.TempDir()
+	argv := filepath.Join(bin, "argv")
+
+	// UNDER THE FORK LOCK, so no fork elsewhere in the process inherits the file still
+	// open for writing and makes the exec fail with ETXTBSY (golang.org/issue/22315).
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(filepath.Join(bin, "docker"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >> "+argv+
+		"\necho 0123456789abcdef\n"), 0o700)
+	syscall.ForkLock.Unlock()
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	dir := t.TempDir()
+	add := func(generation, digit string) string {
+		t.Helper()
+
+		id := "sha256:" + strings.Repeat(digit, 64)
+		if err := containerimage.Add(dir, deployment, containerimage.Image{
+			Name: "ubuntu-2404-x64", Generation: generation, ID: id,
+			Tag: "billet.invalid/x/ubuntu-2404-x64:" + generation, Machine: "x86_64",
+			BuiltAt: time.Now(), VerifiedAt: time.Now(), RunnerVersion: "2.330.0", GuestContract: "10",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		return id
+	}
+
+	first := add("g20261123060000", "a")
+
+	prov, err := NewProvider(&config.Config{Node: &config.NodeConfig{Provider: config.ProviderDocker,
+		StateDir: dir}}, deployment)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	launch := func(name string) string {
+		t.Helper()
+
+		if err := os.Remove(argv); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+
+		if _, err := prov.Launch(t.Context(), provider.Spec{
+			Name: name, Image: "ubuntu-2404-x64@verified", Trust: provider.TrustTrusted,
+			JITConfig: "jit", Command: []string{"./run.sh"},
+		}); err != nil {
+			t.Fatalf("Launch: %v", err)
+		}
+
+		body, err := os.ReadFile(argv)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return string(body)
+	}
+
+	if got := launch("billet-runner-1"); !strings.Contains(got, "--pull\nnever\n"+first+"\n./run.sh") {
+		t.Fatalf("the launch ran\n%s\nwant %s by id, never pulled", got, first)
+	}
+
+	second := add("g20261130060000", "b")
+
+	if got := launch("billet-runner-2"); !strings.Contains(got, "\n"+second+"\n./run.sh") {
+		t.Fatalf("the launch after a newer record ran\n%s\nwant %s", got, second)
 	}
 }

@@ -1,0 +1,642 @@
+package images
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/containerimage"
+	"github.com/junioryono/billet/internal/imageaccept"
+)
+
+// adjacent reports whether args holds key immediately followed by value.
+func adjacent(args []string, key, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == key && args[i+1] == value {
+			return true
+		}
+	}
+
+	return false
+}
+
+// THE PULL MOUNTS THE FILE IT UNPACKED, ARCHIVES THE MOUNT, AND UNMOUNTS THE SAME
+// DIRECTORY, so a pull that imported the staging directory, or unmounted another path,
+// fails here.
+func TestThePullActsOnTheImageItUnpacked(t *testing.T) {
+	d := newDockerPull(t, "")
+
+	if err := d.pull(t); err != nil {
+		t.Fatalf("images pull: %v", err)
+	}
+
+	f := d.tools
+	if filepath.Base(f.mountRaw) != "rootfs.img" || !strings.HasPrefix(f.mountRaw, d.fixture.staging) {
+		t.Errorf("mounted %q, want the rootfs this pull unpacked under %s", f.mountRaw, d.fixture.staging)
+	}
+
+	if f.importRoot != f.mountDir || f.unmountDir != f.mountDir || f.mountDir == "" {
+		t.Errorf("mounted on %q, archived %q, unmounted %q: all three must be the one mount", f.mountDir,
+			f.importRoot, f.unmountDir)
+	}
+}
+
+// THE IMPORT IS GIVEN WHAT DOCKER READS BACK AS THE IMAGE'S OWN VALUES. The grammar is
+// docker's, measured on docker 29.9.2 (2026-11-30, the record of ADR-035): in a
+// double-quoted word a backslash escapes the next character, and `$` must be escaped
+// or docker expands it. Literal, so an escape production stops writing fails here
+// rather than in a fake that unquotes what it was given.
+func TestTheImportIsGivenWhatDockerReadsBack(t *testing.T) {
+	d := newDockerPull(t, "")
+
+	if err := d.pull(t); err != nil {
+		t.Fatalf("images pull: %v", err)
+	}
+
+	changes := d.tools.importArg.changes
+	for _, want := range []string{
+		`ENV ODD="a \"quoted\" \$VALUE\\path"`,
+		`ENV PATH="/home/runner/.local/bin:/usr/bin:/bin"`,
+		`ENV ImageOS="ubuntu24"`,
+		`ENV HOME="/home/runner"`,
+		`USER runner`,
+		`WORKDIR /home/runner/runner`,
+		`CMD ["./run.sh"]`,
+		`LABEL sh.billet.image.deployment="` + acceptanceDeployment + `"`,
+	} {
+		if !slices.Contains(changes, want) {
+			t.Errorf("the import was not given %s:\n%s", want, strings.Join(changes, "\n"))
+		}
+	}
+
+	for _, e := range []string{"./var/lib/docker", "./var/lib/containerd", "./boot", "./lost+found"} {
+		if !slices.Contains(d.tools.importArg.excludes, e) {
+			t.Errorf("the import keeps %s", e)
+		}
+	}
+}
+
+// THE PROBE'S SCRIPT, EXECUTED, says what it found: the runner's version from the
+// image's own Runner.Listener, whether the runner account's sudo works, and whether
+// ImageOS is set. Run with bash in a directory holding a stand-in Listener, with sudo a
+// shell function, so the verdict is the script's and not a canned answer.
+func TestTheProbeScriptReportsWhatItFinds(t *testing.T) {
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("no bash on this host")
+	}
+
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "bin", "Runner.Listener"),
+		[]byte("#!/bin/sh\necho 2.336.0\necho noise\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		sudo    string
+		imageOS string
+		want    []string
+	}{
+		"everything there":   {sudo: "0", imageOS: "ubuntu24", want: []string{"runner=2.336.0", "sudo=0", "imageos=1"}},
+		"no sudo":            {sudo: "1", imageOS: "ubuntu24", want: []string{"runner=2.336.0", "sudo=1", "imageos=1"}},
+		"no hosted variable": {sudo: "0", want: []string{"runner=2.336.0", "sudo=0", "imageos=0"}},
+	} {
+		cmd := exec.CommandContext(t.Context(), bash, "-c", "sudo() { return "+tc.sudo+"; }\n"+probeScript)
+		cmd.Dir = dir
+		cmd.Env = []string{"PATH=/usr/bin:/bin"}
+
+		if tc.imageOS != "" {
+			cmd.Env = append(cmd.Env, "ImageOS="+tc.imageOS)
+		}
+
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s: the probe script failed: %v", name, err)
+		}
+
+		if got := strings.Split(strings.TrimSpace(string(out)), "\n"); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: the probe printed %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+// THE PROBE RUNS AS THE IMAGE'S OWN USER, with no network and never pulling: run as
+// root, sudo would always work and prove nothing. THE COMPLETION RUNS AS ROOT IN ITS
+// CONTAINER, with nothing that widens the container's boundary.
+func TestTheProbeAndTheCompletionRunWhereTheyMust(t *testing.T) {
+	d := newDockerPull(t, "google-chrome", leavingOut)
+	d.tools.report = "installed=google-chrome 155.0.8059.84\n"
+
+	if err := d.pull(t); err != nil {
+		t.Fatalf("images pull: %v", err)
+	}
+
+	p := d.tools.probeArgs
+	if !adjacent(p, "--network", "none") || !adjacent(p, "--pull", "never") || slices.Contains(p, "--user") {
+		t.Errorf("the probe ran as %v", p)
+	}
+
+	c := d.tools.completionArgs
+	if !adjacent(c, "--user", "0") || !adjacent(c, "--pull", "never") ||
+		!adjacent(c, "--entrypoint", "/opt/billet/complete/run") {
+		t.Errorf("the completion ran as %v", c)
+	}
+
+	for _, a := range c {
+		if a == "--privileged" || strings.HasPrefix(a, "--cap-add") || strings.HasPrefix(a, "--security-opt") ||
+			strings.HasPrefix(a, "--device") || a == "--network=host" {
+			t.Errorf("the completion widened its container with %s: %v", a, c)
+		}
+	}
+}
+
+// WHAT AN EARLIER PULL LEFT IS REMOVED BEFORE ANYTHING IS MOUNTED: its probe and
+// completion containers, refusing when one cannot be proved gone, and every image this
+// deployment's pulls made that the record does not name. A recorded image is never
+// swept.
+func TestAPullSweepsWhatAnEarlierPullLeft(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261122060004", time.Now().Add(-24*time.Hour), nil)
+
+	recorded := "sha256:" + strings.Repeat("4", 64)
+	orphan := "sha256:" + strings.Repeat("9", 64)
+	d.tools.labelledImages = []string{recorded, orphan}
+	d.tools.leftContainers = map[string][]string{
+		labelCompletion: {"billetcomplete-old"}, labelProbe: {"billetprobe-old"},
+	}
+
+	if err := d.pull(t); err != nil {
+		t.Fatalf("images pull: %v", err)
+	}
+
+	mount := slices.Index(d.tools.calls, "mount")
+	for _, want := range []string{"rm billetcomplete", "rm billetprobe", "rmi " + orphan} {
+		if i := slices.Index(d.tools.calls, want); i < 0 || i > mount {
+			t.Errorf("%q was not done before the mount: %v", want, d.tools.calls)
+		}
+	}
+
+	if slices.Contains(d.tools.removed, recorded) {
+		t.Errorf("the sweep removed the recorded image: %v", d.tools.removed)
+	}
+
+	// A LEFTOVER CONTAINER NOT PROVED GONE STOPS THE PULL before it stages anything.
+	d = newDockerPull(t, "")
+	d.tools.leftContainers = map[string][]string{labelProbe: {"billetprobe-stuck"}}
+	d.tools.unremovable = map[string]bool{"billetprobe-stuck": true}
+
+	if err := d.pull(t); err == nil || !strings.Contains(err.Error(), "billetprobe-stuck, left by an earlier pull") {
+		t.Fatalf("a stuck leftover answered %v", err)
+	}
+
+	if slices.Contains(d.tools.calls, "mount") {
+		t.Fatalf("the pull went on past a stuck leftover: %v", d.tools.calls)
+	}
+}
+
+// EVERY COMMAND THAT CHANGES THE IMAGES TAKES THE RECORD'S LOCK: held by another, each
+// waits and gives up when its context ends, having touched nothing.
+func TestEveryDockerImageCommandTakesTheRecordsLock(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261115060003", time.Now(), nil)
+	recordDocker(t, d, "g20261122060004", time.Now(), nil)
+
+	release, err := containerimage.Lock(t.Context(), d.node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := release(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	for name, run := range map[string]func(context.Context) error{
+		"pull": func(ctx context.Context) error {
+			return cmdImagesPull(ctx, processEnv(), []string{"--config", d.fixture.cfgPath, "--from",
+				d.fixture.from, "--staging-dir", d.fixture.staging, "--skip-signature-verification"})
+		},
+		"reap": func(ctx context.Context) error {
+			return cmdImagesReap(ctx, processEnv(), []string{"--config", d.fixture.cfgPath, "--keep", "1"})
+		},
+		"unpromote": func(ctx context.Context) error {
+			return cmdImagesPromote(ctx, processEnv(), []string{"--config", d.fixture.cfgPath,
+				"ubuntu-2404-x64@g20261122060004"}, false)
+		},
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		err := run(ctx)
+
+		cancel()
+
+		if err == nil || !strings.Contains(err.Error(), "another billet holds") {
+			t.Errorf("%s under a held lock answered %v", name, err)
+		}
+	}
+
+	if len(d.tools.calls) != 0 {
+		t.Fatalf("a command acted while another held the lock: %v", d.tools.calls)
+	}
+
+	if got := generationsOf(t, d); len(got) != 2 {
+		t.Fatalf("the record changed under a held lock: %v", got)
+	}
+}
+
+// AN UNPROMOTE WITHDRAWS THE ENTRY FIRST, then removes the image: a bad image a running
+// job still uses is withdrawn all the same, and its image is left for a later sweep.
+func TestADockerUnpromoteWithdrawsBeforeItRemoves(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261115060003", time.Now(), nil)
+	recordDocker(t, d, "g20261122060004", time.Now(), nil)
+
+	busy := "sha256:" + strings.Repeat("4", 64)
+	d.tools.refusedImages = map[string]bool{busy: true}
+
+	if err := cmdImagesPromote(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath,
+		"ubuntu-2404-x64@g20261122060004"}, false); err != nil {
+		t.Fatalf("unpromote of a busy image: %v", err)
+	}
+
+	if got := generationsOf(t, d); !slices.Equal(got, []string{"g20261115060003"}) {
+		t.Fatalf("after the unpromote the record holds %v", got)
+	}
+
+	if !slices.Contains(d.tools.calls, "rmi "+busy) {
+		t.Fatalf("the withdrawn image was not asked to go: %v", d.tools.calls)
+	}
+
+	// AND AN IMAGE DOCKER WILL REMOVE IS REMOVED.
+	recordDocker(t, d, "g20261129060005", time.Now(), nil)
+
+	if err := cmdImagesPromote(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath,
+		"ubuntu-2404-x64@g20261129060005"}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if want := "sha256:" + strings.Repeat("5", 64); !slices.Contains(d.tools.removed, want) {
+		t.Fatalf("the withdrawn image was not removed: %v", d.tools.removed)
+	}
+}
+
+// AN IMAGE THE RECORD NAMES AND DOCKER NO LONGER HAS IS ONE EVERY LAUNCH REFUSES, so a
+// refresh pulls and `billet check` says so; one docker could not answer about is
+// could-not-tell, never current.
+func TestAnImageDockerLostIsPulledAgainAndSaid(t *testing.T) {
+	built := time.Date(2026, 11, 23, 4, 17, 0, 0, time.UTC)
+	gone := "sha256:" + strings.Repeat("4", 64)
+
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261123060004", built, nil)
+	d.tools.missing = map[string]bool{gone: true}
+
+	pulled := useDockerRefresh(t, refreshManifest(built))
+
+	if err := cmdImagesRefresh(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath, "--keep", "0"}); err != nil {
+		t.Fatalf("images refresh: %v", err)
+	}
+
+	if !slices.Equal(*pulled, []string{"ubuntu-2404-x64"}) {
+		t.Fatalf("pulled %v, want the image docker lost", *pulled)
+	}
+
+	cfg, err := config.Load(d.fixture.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+
+	ReportDockerImages(t.Context(), cli.Env{Stdout: &out}, cfg)
+
+	if !strings.Contains(out.String(), "docker no longer has it") {
+		t.Fatalf("the check said %q", out.String())
+	}
+
+	// COULD NOT TELL.
+	d.tools.missing = nil
+	failing := &inspectFailer{fakeTools: d.tools}
+	newContainerTools = func() containerTools { return failing }
+	*pulled = nil
+
+	err = cmdImagesRefresh(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath, "--keep", "0"})
+	if err == nil || !strings.Contains(err.Error(), "could not tell whether docker still has") || len(*pulled) != 0 {
+		t.Fatalf("a refresh docker could not answer said %v and pulled %v", err, *pulled)
+	}
+
+	out.Reset()
+	ReportDockerImages(t.Context(), cli.Env{Stdout: &out}, cfg)
+
+	if !strings.Contains(out.String(), "UNKNOWN whether docker still has it") {
+		t.Fatalf("the check said %q", out.String())
+	}
+}
+
+type inspectFailer struct{ *fakeTools }
+
+func (f *inspectFailer) Inspect(context.Context, string) (imageConfig, error) {
+	return imageConfig{}, errors.New("Cannot connect to the Docker daemon")
+}
+
+// A REFRESH'S PULL KEEPS TWO IMAGES OF EACH NAME BY DEFAULT, because each is the whole
+// toolset; --keep says otherwise.
+func TestADockerRefreshKeepsTwoByDefault(t *testing.T) {
+	built := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261101060001", built, nil)
+	recordDocker(t, d, "g20261108060002", built, nil)
+
+	useDockerRefresh(t, refreshManifest(built.Add(30*24*time.Hour)))
+
+	refreshDockerPull = func(context.Context, cli.Env, string, string) error {
+		recordDocker(t, d, "g20261130060003", built.Add(30*24*time.Hour), nil)
+
+		return nil
+	}
+
+	if err := cmdImagesRefresh(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+		t.Fatalf("images refresh: %v", err)
+	}
+
+	if got, want := generationsOf(t, d), []string{"g20261108060002", "g20261130060003"}; !slices.Equal(got, want) {
+		t.Fatalf("after the refresh the record holds %v, want %v", got, want)
+	}
+}
+
+// THE REFRESH'S PULL IS A DOCKER NODE'S PULL OF THE BARE NAME, which reaches its own
+// refusals: here, the one a pull without root meets.
+func TestTheRefreshsPullIsTheDockerPullOfTheName(t *testing.T) {
+	d := newDockerPull(t, "")
+	pullEUID = func() int { return 1000 }
+
+	err := refreshDockerPull(t.Context(), processEnv(), d.fixture.cfgPath, "ubuntu-2404-x64")
+	if err == nil || !strings.Contains(err.Error(), "needs root") {
+		t.Fatalf("the refresh's pull answered %v, want the docker pull's refusal", err)
+	}
+}
+
+// A PULL REFUSES BEFORE IT STAGES what it can already tell: no identity yet, another
+// deployment's record, a name no record could hold, and a clock that stepped back
+// behind the newest recorded image.
+func TestADockerPullRefusesEarlyWhatItCanTell(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set   func(*testing.T, *dockerPull)
+		extra []string
+		says  string
+	}{
+		"no deployment identity": {
+			set: func(t *testing.T, d *dockerPull) {
+				t.Helper()
+
+				if err := os.RemoveAll(filepath.Join(filepath.Dir(d.fixture.cfgPath), "server")); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "no deployment identity yet",
+		},
+		"another deployment's record": {
+			set: func(t *testing.T, d *dockerPull) {
+				t.Helper()
+
+				if err := containerimage.Add(d.node, "fedcba9876543210", containerimage.Image{
+					Name: "ubuntu-2404-x64", Generation: "g20261101060001", ID: "sha256:" + strings.Repeat("1", 64),
+					Tag: "x", Machine: hostArch(), BuiltAt: time.Now(), VerifiedAt: time.Now(),
+					RunnerVersion: fixtureRunner, GuestContract: "10",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+			says: "another deployment's",
+		},
+		"a name no record holds": {extra: []string{"Ubuntu_Bad Name"}, says: "is not an image name"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDockerPull(t, "")
+			if tc.set != nil {
+				tc.set(t, d)
+			}
+
+			err := d.pull(t, tc.extra...)
+			if err == nil || !strings.Contains(err.Error(), tc.says) {
+				t.Fatalf("images pull = %v, want a refusal saying %q", err, tc.says)
+			}
+
+			if _, err := os.Stat(d.fixture.staging); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the pull staged something before refusing (%v)", err)
+			}
+		})
+	}
+
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g29991231235959", time.Now(), nil)
+
+	err := d.pull(t)
+	if err == nil || !strings.Contains(err.Error(), "is not after ubuntu-2404-x64@g29991231235959") {
+		t.Fatalf("a clock behind the newest recorded image answered %v", err)
+	}
+
+	if slices.Contains(d.tools.calls, "mount") {
+		t.Fatalf("the pull mounted under a clock that stepped back: %v", d.tools.calls)
+	}
+}
+
+// THE STAGING GOES BEFORE A COMPLETION, which needs the room the parts and the raw
+// image hold.
+func TestTheStagingGoesBeforeACompletion(t *testing.T) {
+	d := newDockerPull(t, "google-chrome", leavingOut)
+	d.tools.report = "installed=google-chrome 155.0.8059.84\n"
+
+	staged := -1
+	d.tools.onCompletion = func() {
+		entries, err := os.ReadDir(d.fixture.staging)
+		if err != nil {
+			t.Error(err)
+		}
+
+		staged = len(entries)
+	}
+
+	if err := d.pull(t); err != nil {
+		t.Fatalf("images pull: %v", err)
+	}
+
+	if staged != 0 {
+		t.Fatalf("the completion ran with %d entries still staged", staged)
+	}
+}
+
+// `billet images list` SAYS WHAT THE NODE MADE, newest first, marking the one @verified
+// runs, and says when it made none.
+func TestADockerListSaysWhatTheNodeMade(t *testing.T) {
+	d := newDockerPull(t, "")
+
+	out := capture(t, func() {
+		if err := cmdImagesList(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	if !strings.Contains(out, "ubuntu-2404-x64: none made on this node") {
+		t.Fatalf("with nothing made the list said %q", out)
+	}
+
+	recordDocker(t, d, "g20261115060003", time.Now(), nil)
+	recordDocker(t, d, "g20261122060004", time.Now(), map[string]string{"google-chrome": "155.0"})
+
+	out = capture(t, func() {
+		if err := cmdImagesList(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	first, second := strings.Index(out, "g20261122060004 (@verified)"), strings.Index(out, "g20261115060003")
+	if first < 0 || second < first || !strings.Contains(out, "google-chrome 155.0") ||
+		strings.Contains(out, "g20261115060003 (@verified)") {
+		t.Fatalf("the list said %q", out)
+	}
+}
+
+// A FIFO WHERE THE IMAGE'S ENVIRONMENT FILE IS, OR A DEVICE, IS REFUSED, never opened:
+// the pull runs as root and must not wait on whatever an image put there. Bounded, so
+// a pull that opened it fails here rather than hanging the package.
+func TestAFIFOForTheImagesEnvironmentIsRefused(t *testing.T) {
+	d := newDockerPull(t, "")
+	d.tools.envFIFO = true
+
+	done := make(chan error, 1)
+
+	go func() { done <- d.pull(t) }()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "no regular /etc/billet-image-env") {
+			t.Fatalf("a FIFO answered %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the pull waited on a FIFO the image put where its environment is")
+	}
+
+	if !slices.Contains(d.tools.calls, "unmount") || slices.ContainsFunc(d.tools.calls, func(c string) bool {
+		return strings.HasPrefix(c, "import")
+	}) {
+		t.Fatalf("the pull did %v", d.tools.calls)
+	}
+}
+
+// A MOUNT THAT WOULD NOT COME DOWN FAILS THE PULL AND KEEPS ITS STAGING: the raw image
+// is under it, and removing the tree would walk into the image.
+func TestAMountThatWouldNotComeDownFailsThePull(t *testing.T) {
+	d := newDockerPull(t, "")
+	d.tools.unmountErr = errors.New("umount: target is busy")
+
+	err := d.pull(t)
+	if err == nil || !strings.Contains(err.Error(), "may still be mounted") {
+		t.Fatalf("a busy mount answered %v", err)
+	}
+
+	if got := d.recorded(t); len(got) != 0 {
+		t.Fatalf("recorded %+v", got)
+	}
+
+	if !slices.Contains(d.tools.removed, d.tools.importArg.tag) {
+		t.Fatalf("the image the pull made was not removed: %v", d.tools.calls)
+	}
+
+	if _, err := os.Stat(d.tools.mountRaw); err != nil {
+		t.Fatalf("the staging under a mount was removed: %v", err)
+	}
+}
+
+// WHAT THE DEPLOYMENT ACCEPTS IS ASKED AGAIN IMMEDIATELY BEFORE THE RECORD: a
+// registration that accepted a component while the image was made means the image
+// lacks it, and it is not recorded.
+func TestAnAcceptanceThatChangedDuringThePullRecordsNothing(t *testing.T) {
+	d := newDockerPull(t, "", leavingOut)
+	d.tools.onProbe = func() {
+		if err := imageaccept.Write(d.node, acceptanceDeployment, true, []string{"google-chrome"},
+			time.Now()); err != nil {
+			t.Error(err)
+		}
+	}
+
+	err := d.pull(t)
+	if err == nil || !strings.Contains(err.Error(), "what this deployment accepts changed") {
+		t.Fatalf("a changed acceptance answered %v", err)
+	}
+
+	if got := d.recorded(t); len(got) != 0 {
+		t.Fatalf("recorded %+v", got)
+	}
+}
+
+// A RECORD WRITE THAT FAILED AFTER IT RECORDED KEEPS THE IMAGE, since the record names
+// it and a launch resolves to it; one that recorded nothing removes it.
+func TestARecordWriteThatRecordedKeepsItsImage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		recorded bool
+		says     string
+	}{
+		"failed after it recorded": {recorded: true, says: "may have recorded it, so it is kept"},
+		"failed before":            {says: "could not be recorded, so it was removed"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDockerPull(t, "")
+
+			orig := recordContainerImage
+			t.Cleanup(func() { recordContainerImage = orig })
+
+			recordContainerImage = func(dir, deployment string, img containerimage.Image) error {
+				if tc.recorded {
+					if err := orig(dir, deployment, img); err != nil {
+						return err
+					}
+				}
+
+				return errors.New("sync the directory: input/output error")
+			}
+
+			err := d.pull(t)
+			if err == nil || !strings.Contains(err.Error(), tc.says) {
+				t.Fatalf("images pull = %v, want %q", err, tc.says)
+			}
+
+			kept := !slices.Contains(d.tools.removed, d.tools.importArg.tag)
+			if kept != tc.recorded {
+				t.Fatalf("the image was kept %v, want %v: %v", kept, tc.recorded, d.tools.calls)
+			}
+		})
+	}
+}
+
+// A REAP SWEEPS WHAT A PULL MADE AND NEVER RECORDED too, and keeps every recorded image
+// it is told to keep.
+func TestADockerReapSweepsUnrecordedImages(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261122060004", time.Now(), nil)
+
+	recorded := "sha256:" + strings.Repeat("4", 64)
+	orphan := "sha256:" + strings.Repeat("9", 64)
+	d.tools.labelledImages = []string{recorded, orphan}
+
+	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Contains(d.tools.removed, orphan) || slices.Contains(d.tools.removed, recorded) {
+		t.Fatalf("the reap removed %v, want the unrecorded image alone", d.tools.removed)
+	}
+}

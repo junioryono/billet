@@ -41,6 +41,7 @@ job-statistics
 cache-breaker
 docker-builder
 credential-homes
+docker-toolset-image
 ```
 
 | Record | Covers |
@@ -81,3 +82,4 @@ credential-homes
 | [A store that stops answering](cache-breaker.md) | the store breaker's deadlines, and a real Ceph site with its cache index's lock held, its cache pool's OSDs stopped and its monitors out of reach |
 | [What a Docker build's cache saves](docker-builder.md) | the persistent builder against a registry cache, `type=gha` and none, for four projects and four kinds of change on 2026-11-05; two Dockerfiles on one key; attach time against the state's size; and what the Docker image store saves a job using a 6 GB image (#542) |
 | [Credential homes](credential-homes.md) | what a workspace owner's credential home rests on, on throwaway Ceph 19.2.3 and 20.2.0 clusters on 2026-11-30: what `fs subvolume authorize` writes and that a provisioning identity confined to the volumes module cannot widen it, guest root holding one owner's key refused another's home through the filesystem and through objects, a subvolume quota that raw writes pass and a pool quota that catches them late, the storage mark reaching the guard's filter hooks, and `PATCH /mmds` merging on Firecracker v1.16.1 |
+| [A Docker tier on billet's guest image](docker-toolset-image.md) | what a Docker node making its runner container from billet's signed guest image measured on 2026-11-30: the pull's phases, time and peak disk, `docker import` against `docker load`, what the container keeps (capabilities, the runner account, the tool cache), docker's `--change` grammar, `--pull never` of a missing image, and a workflow written for `ubuntu-24.04` passing on GitHub's runner and on the tier |

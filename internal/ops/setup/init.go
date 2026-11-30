@@ -1697,7 +1697,8 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 	if name, verified := config.DockerVerifiedImage(p.Image); verified && kind == config.ProviderDocker {
 		fmt.Fprintf(env.Stdout, "\nThe tiers run %s, billet's image of the hosted runner's toolset, as a "+
 			"container this node makes from billet's published guest image. Once the node has "+
-			"registered, make it (a download of about 20 GiB and about 41 GiB on disk; root, because "+
+			"registered, make it (a download of about 15 GiB, about 70 GB for docker to keep it and about "+
+			"150 GB free while it is made; root, because "+
 			"it mounts the image):\n\n", name)
 		fmt.Fprintf(env.Stdout, "       sudo billet images pull --config %s\n\n", pathArg)
 		fmt.Fprintf(env.Stdout, "Until then those tiers refuse every job, naming that command.\n")
