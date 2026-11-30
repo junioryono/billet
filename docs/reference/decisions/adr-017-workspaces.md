@@ -1,6 +1,6 @@
 # ADR-017: Workspaces, long-lived environments forked from a warm snapshot
 
-Proposed, 2026-10-16. Being implemented in stages, of which only the snapshot primitive (#508) has begun: Firecracker can capture a running microVM into a published snapshot and restore one through the launch path, and every restore refuses a snapshot taken where it cannot run (#521, which carried #551). No workspace resource, edge, credential home or command exists yet. The Firecracker facts it rests on were first a reading of the documentation; those the [workspace snapshots record](../records/workspace-snapshots.md) has since measured (2026-10-16, v1.16.1) are marked so under Measure before accepting, and the rest are still to be measured before this is accepted. Relates to issue #28: accepting this record revises the exposure rule #28 states for HTTP views (see The edge), and its attach transport is meant to serve #28's SSH item too.
+Proposed, 2026-10-16. Being implemented in stages, of which only the snapshot primitive (#508) has begun: Firecracker can capture a running microVM into a published snapshot and restore one through the launch path, and every restore refuses a snapshot taken where it cannot run (#521, which carried #551). Each fork can run in a network namespace of its own, its ingress denied by the host but for the relay's connections to a preview port (#510). No workspace resource, edge, credential home or command exists yet. The Firecracker facts it rests on were first a reading of the documentation; those the [workspace snapshots record](../records/workspace-snapshots.md) has since measured (2026-10-16, v1.16.1) are marked so under Measure before accepting, and the rest are still to be measured before this is accepted. Relates to issue #28: accepting this record revises the exposure rule #28 states for HTTP views (see The edge), and its attach transport is meant to serve #28's SSH item too.
 
 ## Context
 
@@ -80,6 +80,14 @@ A fork gets a new identity; a resumed suspension keeps its own but still gets fr
 - the guest cannot alter this policy, and missing or unproved enforcement refuses the launch.
 
 Firecracker's network-for-clones example forwards freely and disclaims its own security, so it is followed for addressing only.
+
+How billet enforces that (#510, measured; see the [workspace snapshots record](../records/workspace-snapshots.md)):
+- **The namespace:** the node makes it and holds a handle on it until the VMM joins it through the jailer's `--netns`, so a node that dies first leaves nothing, and it is gone once the VMM is and nothing of the node holds it. It is never a named namespace: the node runs under `ProtectSystem=strict`, and a name is a mount that would outlive the guest.
+- **Addressing:** the guest's tap inside carries the golden's gateway address and hardware address, recorded from the bridge and its DHCP lease when the golden was captured. A veth joins the namespace to the host, its /30 taken from `node.firecracker.workspace_network` by the guest device's index. Traffic leaves the namespace under the address of its end of the veth, and leaves the host masqueraded.
+- **The guest's address lives:** the namespace answers the guest's DHCP itself, granting only the golden's address to the golden's hardware address, because the bridge's server, which granted it an hour's lease, is out of reach.
+- **Egress:** the workspace's list is on the host's end of its veth, through the egress package's resolver for it. The host offers a workspace nothing of its own but that resolver, because the host role's guard judges bridges and a veth is none. The deny rules the guard applies to bridge guests are therefore applied by billet's own rules to a workspace. A workspace is always listed, and the bridge's resolver refuses private answers (`stop-dns-rebind`). The guard's caps on what guests send off the host (SMTP, connection and packet rates) do not yet cover a workspace's veth.
+- **Ingress:** the host refuses every new connection toward a workspace's veth, whether it is forwarded from another workspace or the physical network or comes from the host's own processes. Inside the namespace, only a connection opened from a socket made in it reaches the guest, and only on a permitted preview port. Making such a socket takes a privilege only the node has, and the node makes one only for the relay (`DialWorkspace`).
+- **Refusal:** the host's rules and the namespace's are each proved in force from the kernel's own listing before the VMM starts. A golden that recorded no network is never restored as a workspace, and a list that cannot be applied refuses the launch.
 
 ### Suspension and forks of a running workspace
 
@@ -212,8 +220,8 @@ Each is a probe on the reference Firecracker host, recorded here with the Firecr
 - **Fresh code:** with the golden, the source workspace and the fork each answering with a distinguishable response (an uncommitted change in the source included), each workspace's preview serves its own checkout.
 - **Revocation:** revoking access while an attach terminal and a preview WebSocket are open ends both.
 - **Network:**
-  - *measured within the namespace:* the baseline forks used the golden's tap name and address and answered HTTP; a separate fork answered HTTP through a differently named tap selected by `network_overrides`. Still to measure: reachability through its veth from the relay;
-  - a direct connection to its services from another workspace or from a physical-network peer fails.
+  - *measured within the namespace:* the baseline forks used the golden's tap name and address and answered HTTP; a separate fork answered HTTP through a differently named tap selected by `network_overrides`;
+  - *measured (2026-11-30, #510):* through billet's provider, two forks of one golden ran at once in namespaces of their own with the same address. The relay reached each one's preview port and no other. A connection from another workspace, from a peer routed to the workspace range through the host, and from the host's own process each failed, and the host's own rules counted the latter two.
 - **vsock:**
   - *measured:* a new connection to the guest's vsock listener was answered after a snapshot and resume. Still to measure: the listener works after a restore with an updated guest CID;
   - *measured:* in the sampled snapshot-and-resume sequence, the next read on an established vsock connection returned end of file;

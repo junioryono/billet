@@ -696,6 +696,15 @@ node:
     #
     # cpu_placement: spread
 
+    # THE RANGE A WORKSPACE'S VETH TAKES A /30 OF (ADR-017, #510): each workspace
+    # runs in a network namespace of its own with its golden's address, joined to
+    # the host by a veth named bw-<n>. A /18 or wider; no default, because any
+    # range a default named might be yours or an overlay this host is reached on.
+    # Absent, this node runs no workspace. One that overlaps an address on this
+    # host refuses the node.
+    #
+    # workspace_network: 10.231.0.0/18
+
     # WHERE THE BINARIES ARE, defaulted to where their own instructions put them
     # and where the reference host has them. The reference host installs them as
     # versioned filenames behind stable symlinks, so `firecracker --version`

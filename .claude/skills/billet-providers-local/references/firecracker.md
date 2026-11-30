@@ -52,6 +52,29 @@ Part of the `billet-providers-local` skill. Each rule is stated in full, with th
 
 **A guest's network policy goes on its tap's name before the tap exists, and comes off only on proof it is gone.** `launch` calls `egress.Host.Attach` ahead of `addTap`, because a rule matches an interface by name and needs no device, so there is no moment at which a guest is on the bridge without its rules; an attach that fails refuses the launch with nothing started. `Destroy` detaches only after `destroy` returned nil and `start` only after `unwind` did: a guest a teardown could not stop keeps its rules, since taking them off would run it open. A spec with no policy still attaches, because a dead guest's rules may hold the name, and the next guest must not inherit them. `Spec.Egress` on any other backend is refused, and a backend without `provider.EgressEnforcer` is refused every listed tier by the runner before it mints a registration (ADR-028; measured on a real bridge and a real Firecracker guest, `docs/reference/records/egress-allowlist.md`).
 
+**A workspace is a fork in a network namespace of its own, made before its VMM and unmade only after it (#510, `workspace.go`).**
+- **Before anything is claimed:** `checkWorkspace` refuses all of these:
+  - a cold boot;
+  - an untrusted spec;
+  - one with no list;
+  - a node with no `node.firecracker.workspace_network`;
+  - a golden whose capture recorded no network (format 5's `network`, read from the bridge's dnsmasq lease by the builder's MAC and from the bridge device; a format 4 record still restores, on the bridge);
+  - host rules (`workspacenet.HostScript`) that cannot be proved in force from nft's listing.
+- **The record first:** the workspace record (veth `bw-<tap index>`, its /30 from the range, the golden's network, the preview ports) is written with the resources before any of it is made.
+- **The order, all in `makeWorkspaceNetwork`, before the jailer:**
+  1. The namespace, held by the node, never named: `ProtectSystem=strict` makes `/run/netns` read-only.
+  2. The veth, made inside it, with the host's end sent to the host's namespace by a handle (`workspacenet.Current`), never by the node's pid. A pid names its main thread's namespace, and a test that left the main thread locked in another namespace sent a veth there (measured 2026-11-30).
+  3. The alias `billet:<jail>` on the host's end.
+  4. The addresses.
+  5. The guest's list on the host's end, as `egress.Routed` with its gateway and upstream given, after the veth holds the address its resolver binds and before the tap.
+  6. The tap, with the golden's gateway address and the bridge's MAC.
+  7. The namespace's rules, proved from nft's listing.
+  8. The guest's DHCP, answered by the node itself in the namespace, since the bridge's server is out of reach and the golden's lease is an hour.
+  9. The jailer, with `--netns`.
+- **Teardown:** every teardown (`destroy`, `unwind`, `releaseOrphaned`) lets the namespace go once the VMM is proved gone, then deletes `bw-<tap index>` only when the kernel's alias on it names this jail (`removeWorkspaceLink`), keeping the tap claim, and so the index, otherwise. That is `removeTap`'s rule, with the alias as the kernel's evidence.
+- **Ingress:** `DialWorkspace` is the one way in, from a socket made in the namespace, to a preview port. The namespace's rule refuses every other port, and the host refuses every new connection toward a `bw-*` device, from anywhere.
+- **The real tests:** `realworkspace_linux_test.go` with real forks on a prepared host (`BILLET_TEST_WORKSPACE_NETWORK`), and `realworkspacenet_linux_test.go` with stand-in guests in a thrown-away namespace (`BILLET_TEST_WORKSPACENET_NETNS=1`, under `unshare -nm` with sysfs remounted, since sysfs shows the mounting namespace's devices).
+
 **A frame to a link-local MAC never reaches the bridge's prerouting hook, so no rule there sees it.** `br_handle_frame` hands a frame to `01:80:c2:00:00:0e` up from the port directly, and it arrives at the IP layer as a packet on the tap rather than the bridge, which no rule of the role's guard names. Measured on kernel 7.0 on 2026-11-04 from a veth port: with `rp_filter` 0 it reached a socket on the gateway, past a listed guest's whole chain; with 2, Ubuntu's default and nothing the role sets, it did not. So `internal/egress` names each guest's port in a set that a raw-priority `inet` chain drops on, since nothing a guest legitimately sends the host arrives on the port. The same path learns the source MAC before any hook, so a guest can still claim a neighbour's MAC (ADR-028).
 
 **Replacing a drive writes its device back before the VMM answers, so a detach flushes first.** Under Firecracker's default `Unsafe` cache a guest's writes to a drive sit in the host's page cache, and the VMM's last close of the old backing, when a PATCH of `/drives/<id>` gives it a new one, writes every dirty page back before the API answers. Measured on a `c7g.metal` with Firecracker v1.16.1 and a 100 GB gp3 attached to the host (2026-11-13, #871): a guest that wrote 1.5 GB and synced left 1.59 GB dirty, and the PATCH back to a placeholder took 11.2 s; 3 GB took 23.4 s; 64 MB took 0.07 s; 35 s of waiting first wrote back only a third of it (8.7 s); and an `fsync` of the device on the host first (11.0 s) left the PATCH 0.21 s. With `apiTimeout` at 10 s, any detach holding more than about 1.2 GB timed out, the drive stayed the device, and the store never published: on the acceptance lane's arm64 pool host, the image store in two runs of two. `DetachVolume` now writes the device back with `flushDevice` on the caller's time, never the API's, and gives the PATCH what is left of the caller's time; a flush it cannot make is left to the close rather than failing the detach. The device it flushes is billet's own record of the volume's, under `/dev`, never the jail's node.

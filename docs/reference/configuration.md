@@ -135,9 +135,11 @@ The per-sample series a node reports with each job records the wall time of its 
 
 ### `node.firecracker` (required for firecracker, refused otherwise)
 
-`binary_path`, `jailer_path`, `kernel_image` (required; the fallback for a generation that recorded no kernel), `kernel_dir`, `chroot_base`, `jail_uid_min`, `jail_uid_count`, `bridge` (required), `untrusted_bridge` (absent means untrusted work is refused), `image_verify_port`, `cpu_placement`.
+`binary_path`, `jailer_path`, `kernel_image` (required; the fallback for a generation that recorded no kernel), `kernel_dir`, `chroot_base`, `jail_uid_min`, `jail_uid_count`, `bridge` (required), `untrusted_bridge` (absent means untrusted work is refused), `image_verify_port`, `cpu_placement`, `workspace_network`.
 
 `cpu_placement` pins each microVM's vCPUs to host cpus through its cgroup's `cpuset.cpus`, and is absent by default, which lets every guest run on every cpu. `compact` gives a guest whole cores, both SMT siblings, in the lowest last-level-cache group (an EPYC CCD) with room for it, so busy guests share as few groups as possible. `spread` gives it one thread per core, in the group with the most free cores. `packed` gives it one thread per core from the lowest group with a free core onward, so guests share no cores and fill as few groups as they can. Each cpu is claimed for one guest at a time, like its uid and tap, and recorded in its jail, so a restarted node keeps what each running guest holds. A guest the placement cannot fit runs on every cpu, with a warning, rather than being refused. The node refuses to start when the host's cpus cannot be read or its cgroup hierarchy has no `cpuset` controller.
+
+`workspace_network` is the IPv4 range a workspace's veth takes a /30 of, by the index of its guest device ([ADR-017](decisions/adr-017-workspaces.md), #510): the host's end, named `bw-<index>`, and the end inside the workspace's own network namespace. It must be a /18 or wider, so every device index has one, and not a loopback, link-local or multicast range. It has no default, because any range a default could name may be a deployment's own network or an overlay a node is reached on, and absent it refuses every workspace on the node. The node refuses to start when the range overlaps an address the host holds on any device but a workspace veth, and its preflight requires `nsenter`, `sysctl` and `nft`. A bridge may not be named with the `bw-` prefix.
 
 ### `node.ceph` (required for firecracker, refused otherwise)
 
