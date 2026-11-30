@@ -355,7 +355,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// A REFUSED ANSWER SAYS NOTHING OF THE OWNER'S ACCESS, which was just proved:
 	// could-not-tell, so a renewal never reads it as a reason to end a workspace's.
 	refuse := func(problem string) (RepositoryToken, error) {
-		return RepositoryToken{}, fmt.Errorf("%w: github: refused the token GitHub minted for %s: %s; %s",
+		return RepositoryToken{}, fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s",
 			errNoAnswer, proof.Repository, problem, revoke())
 	}
 
@@ -488,16 +488,17 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 		})
 	}
 
+	// EVERY CANDIDATE NOT HANDED TO A WORKER BEFORE THE DEADLINE is counted, once.
 	for sent, bearer := range candidates {
 		select {
 		case work <- bearer:
+			continue
 		case <-bounded.Done():
-			unconfirmed.Add(int32(len(candidates) - sent))
 		}
 
-		if bounded.Err() != nil {
-			break
-		}
+		unconfirmed.Add(int32(len(candidates) - sent))
+
+		break
 	}
 
 	close(work)
@@ -564,12 +565,14 @@ func unshownAPIError(status int, body []byte, message string) *APIError {
 // top-level object it holds, under any spelling encoding/json would also take for it,
 // as the bytes are decoded: a body cut short after one, a later field of the wrong
 // type, or a second document after the first still yields it. jwt, the request's
-// own, is never one.
-func tokensOf(body []byte, jwt string) (found []string, complete bool) {
+// own, is never one. It says too whether it read the body to its end.
+func tokensOf(body []byte, jwt string) ([]string, bool) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	// NUMBERS STAY TEXT: one out of a float's range is valid JSON, and must not stop
 	// the scan before a later token.
 	dec.UseNumber()
+
+	var found []string
 
 	seen := map[string]bool{}
 

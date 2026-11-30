@@ -1070,8 +1070,10 @@ func TestAProofAnswerNamingAFieldTwiceIsUndecided(t *testing.T) {
 	f := newWorkspacesFake(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/permission") {
-			_, _ = w.Write([]byte(`{"permission":"read","permiſſion":"write","user":{"id":` +
-				strconv.Itoa(fakeUserID) + `}}`))
+			if _, err := w.Write([]byte(`{"permission":"read","permiſſion":"write","user":{"id":` +
+				strconv.Itoa(fakeUserID) + `}}`)); err != nil {
+				t.Errorf("write the permission answer: %v", err)
+			}
 
 			return
 		}
@@ -1260,7 +1262,9 @@ func TestARefusedRevocationQuotesNothing(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte(`{"message":"SECRET-LOOKING-TEXT"}`))
+		if _, err := w.Write([]byte(`{"message":"SECRET-LOOKING-TEXT"}`)); err != nil {
+			t.Errorf("write the refusal: %v", err)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
