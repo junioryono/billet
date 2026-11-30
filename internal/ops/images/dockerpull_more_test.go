@@ -40,9 +40,15 @@ func TestThePullActsOnTheImageItUnpacked(t *testing.T) {
 		t.Fatalf("images pull: %v", err)
 	}
 
+	// THE STAGING AS THE PULL RESOLVED IT, with no link in it.
+	staging, err := resolveExisting(d.fixture.staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	f := d.tools
-	if filepath.Base(f.mountRaw) != "rootfs.img" || !strings.HasPrefix(f.mountRaw, d.fixture.staging) {
-		t.Errorf("mounted %q, want the rootfs this pull unpacked under %s", f.mountRaw, d.fixture.staging)
+	if filepath.Base(f.mountRaw) != "rootfs.img" || !strings.HasPrefix(f.mountRaw, staging+string(filepath.Separator)) {
+		t.Errorf("mounted %q, want the rootfs this pull unpacked under %s", f.mountRaw, staging)
 	}
 
 	if f.importRoot != f.mountDir || f.unmountDir != f.mountDir || f.mountDir == "" {
