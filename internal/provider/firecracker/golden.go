@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -16,24 +17,73 @@ import (
 // a test on each side pins the spelling.
 const goldenDiskPrefix = "golden-"
 
-// goldenDisk is a root disk that can publish a builder's root disk as a golden's
+// GoldenRootDisk is a root disk that can publish a builder's root disk as a golden's
 // system disk, withdraw a publication that did not complete, and clone a golden's
 // generation for a restore. A disk without it cannot capture or restore.
-type goldenDisk interface {
-	// PublishRoot makes the clone name the system disk of golden and answers the
-	// generation, written golden@generation, without copying it.
-	PublishRoot(ctx context.Context, name, golden string) (string, error)
+type GoldenRootDisk interface {
+	// PublishRoot makes the clone name the system disk of golden, labels it with meta
+	// (deployment, node, snapshot, scope and builder), and answers the generation,
+	// written golden@generation, without copying it.
+	PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error)
 	// WithdrawRoot makes a golden's disk the clone name again, so the builder's
 	// teardown discards it.
 	WithdrawRoot(ctx context.Context, ref, name string) error
 	// CloneGolden clones a golden's generation for a restore and maps it, answering
 	// the host device.
 	CloneGolden(ctx context.Context, ref, name string) (string, error)
+	// GoldenNameFree answers nil when golden may be published, and
+	// provider.ErrGoldenRetired for a name a reclaim retired; PublishRoot refuses the
+	// same, and this asks before a guest is paused.
+	GoldenNameFree(ctx context.Context, golden string) error
+	// GoldenSourceLive answers nil when the root disk name is still a clone of a live
+	// generation of its image; PublishRoot refuses the same, and this asks before a
+	// guest is paused.
+	GoldenSourceLive(ctx context.Context, name string) error
 }
 
-// goldens is this provider's disk as a goldenDisk, or why it cannot be one.
-func (p *Provider) goldens() (goldenDisk, error) {
-	disk, ok := p.disk.(goldenDisk)
+// GoldenFileStore is a root disk whose store keeps goldens' files beside their disks, so
+// a golden captured on one node can be restored on another of the same store, and
+// which lists and reclaims them. A disk without it shares, fetches, lists and
+// reclaims nothing, and refuses each.
+type GoldenFileStore interface {
+	// StoreID names the store.
+	StoreID(ctx context.Context) (string, error)
+	// ShareGoldenFiles copies a golden's state and memory, read from state and memory
+	// (exactly stateSize and memorySize bytes), with its record, into the store beside
+	// its disk; idempotent.
+	ShareGoldenFiles(
+		ctx context.Context, builder, deployment string, state io.Reader, stateSize int64, memory io.Reader,
+		memorySize int64, record []byte,
+	) error
+	// SharedGolden reads a share before anything is copied: its record, the deployment
+	// that shared it and the exact size of each file.
+	SharedGolden(ctx context.Context, builder string) ([]byte, string, int64, int64, error)
+	// FetchGoldenFiles copies a share's state and memory to state and memory, refusing
+	// a byte past stateSize or memorySize, and anything short of them.
+	FetchGoldenFiles(ctx context.Context, builder string, state, memory io.Writer, stateSize, memorySize int64) error
+	// GoldenDisks lists the store's goldens.
+	GoldenDisks(ctx context.Context) ([]provider.GoldenDisk, error)
+	// ReclaimGolden removes a golden deployment published from the store.
+	ReclaimGolden(ctx context.Context, builder, deployment string) error
+	// TrashedGoldenClones lists the clones still reading a reclaimed golden of builder
+	// that waits in the store's trash, none when the trash holds no such golden.
+	TrashedGoldenClones(ctx context.Context, builder string) ([]string, error)
+}
+
+// goldenFiles is this provider's disk as a GoldenFileStore, or why it cannot be one.
+func (p *Provider) goldenFiles() (GoldenFileStore, error) {
+	store, ok := p.disk.(GoldenFileStore)
+	if !ok {
+		return nil, fmt.Errorf("firecracker: this node's root disk keeps no golden's files in its store, " +
+			"so a golden can be neither shared, fetched, listed nor reclaimed here")
+	}
+
+	return store, nil
+}
+
+// goldens is this provider's disk as a GoldenRootDisk, or why it cannot be one.
+func (p *Provider) goldens() (GoldenRootDisk, error) {
+	disk, ok := p.disk.(GoldenRootDisk)
 	if !ok {
 		return nil, fmt.Errorf("firecracker: this node's root disk cannot keep a golden's system disk, " +
 			"so a microVM can be neither captured nor restored here")

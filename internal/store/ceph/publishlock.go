@@ -66,6 +66,9 @@ func lockCookieTimestamp(cookie string) (string, bool) {
 
 var errLockContended = errors.New("ceph: advisory lock is contended")
 
+// errLockNotHeld is a release that found its cookie no longer holding the lock.
+var errLockNotHeld = errors.New("the lock is no longer held by this cookie")
+
 // lockContendedError identifies safe exclusion separately from Ceph failures.
 type lockContendedError struct {
 	message string
@@ -127,6 +130,10 @@ const HeartbeatInterval = 30 * time.Second
 // certainty.
 const HeartbeatObservation = 3 * HeartbeatInterval
 
+// observationPolls is how many times through the observation window the holder is
+// looked for again: every five seconds of the ninety.
+const observationPolls = 18
+
 // heartbeatObservation is how long this client watches before concluding silence.
 //
 // A METHOD SO A TEST CAN SHORTEN IT. Ninety seconds is right in production and
@@ -148,6 +155,10 @@ type PublishLock struct {
 
 	stop    context.CancelFunc
 	stopped chan struct{}
+
+	// removalSent says a release sent `lock rm` for this cookie, which may have
+	// landed though its answer was lost: only then is a later absence a release.
+	removalSent bool
 }
 
 // heartbeatKey is where a holder's liveness counter lives.
@@ -433,11 +444,27 @@ func (c *Client) takeLockAttempt(
 	timer := time.NewTimer(c.heartbeatObservation())
 	defer timer.Stop()
 
-	select {
-	case <-ctx.Done():
-		return nil, fmt.Errorf("ceph: gave up waiting to see whether %s is still alive: %w",
-			holder.ID, ctx.Err())
-	case <-timer.C:
+	// AND THE HOLDER IS LOOKED FOR THROUGH THE WINDOW: one that lets go during it frees
+	// the lock for a waiter to take at once, rather than after the whole window, which
+	// a capture waiting with its guest paused may not have.
+	poll := time.NewTicker(max(c.heartbeatObservation()/observationPolls, time.Millisecond))
+	defer poll.Stop()
+
+observing:
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("ceph: gave up waiting to see whether %s is still alive: %w",
+				holder.ID, ctx.Err())
+		case <-poll.C:
+			current, _, _, found, err := c.heldLock(ctx, image, now)
+			if err == nil && (!found || current.ID != holder.ID || current.Locker != holder.Locker) {
+				return nil, lockContendedf("ceph: %s was released while its holder was observed; "+
+					"this publisher will retry rather than treating the race as a failure", image)
+			}
+		case <-timer.C:
+			break observing
+		}
 	}
 
 	after, err := c.observeHeartbeat(ctx, image, holder.ID)
@@ -683,6 +710,8 @@ func (l *PublishLock) Release(ctx context.Context) error {
 			continue
 		}
 
+		l.removalSent = true
+
 		if _, err := l.client.rbdCmd(ctx, false, noBlocklist("lock", "rm", l.image,
 			entry.ID, entry.Locker)...); err != nil {
 			l.client.abandon(l.image, l.cookie)
@@ -699,6 +728,6 @@ func (l *PublishLock) Release(ctx context.Context) error {
 	// is still writing, which is the exact corruption this whole mechanism exists
 	// to prevent. Reported rather than silently accepted, because it means this
 	// publisher was running for longer than anybody believed.
-	return fmt.Errorf("ceph: %s is no longer held as %s; it was broken as stale and retaken "+
-		"while this publish was still running", l.image, l.cookie)
+	return fmt.Errorf("ceph: %w: %s is no longer held as %s; it was broken as stale and retaken "+
+		"while this publish was still running", errLockNotHeld, l.image, l.cookie)
 }
