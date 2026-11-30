@@ -578,6 +578,14 @@ func (d rbdDisk) GenerationGone(error) bool { return false }
 
 // PublishRoot, WithdrawRoot and CloneGolden are the store's (internal/store/ceph),
 // command for command, so the real test runs the cluster through what billet asks.
+// A REAL TEST'S DISK KEEPS GOLDENS, proved where it is declared: one that stopped would
+// leave every real capture refused on the host as a disk that keeps none.
+var _ GoldenRootDisk = rbdDisk{}
+
+// GoldenNameFree answers that every name is free: nothing reclaims a real test's
+// goldens, so none is ever retired.
+func (d rbdDisk) GoldenNameFree(context.Context, string) error { return nil }
+
 func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error) {
 	generation := "g" + time.Now().UTC().Format("20060102150405")
 
