@@ -18,6 +18,10 @@ import (
 	"github.com/junioryono/billet/internal/github"
 )
 
+// loadWorkspacesConfig is the first read of the config, a seam so a test can change
+// the file between it and the plan's read, which the plan's own parse must catch.
+var loadWorkspacesConfig = config.Load
+
 // workspacesCreate is `billet github-app create --workspaces`, as its flags said.
 type workspacesCreate struct {
 	cfgPath   string
@@ -50,7 +54,7 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 		return errors.New("--workspaces needs --config: a workspaces App belongs to a target the config declares")
 	}
 
-	cfg, err := config.Load(o.cfgPath)
+	cfg, err := loadWorkspacesConfig(o.cfgPath)
 	if err != nil {
 		return fmt.Errorf("--workspaces needs a config that loads, with the target's runner App in it: %w", err)
 	}
@@ -192,7 +196,8 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 	// left as it is, never overwritten with an edit of what it used to say.
 	if err := writeWorkspacesApp(env, plan.path, plan.body, block); err != nil {
 		reportWorkspacesBlock(block, fmt.Sprintf("\ncould not update %s: %v\nThe App exists, so do not run this "+
-			"command again: add the block below to the file by hand.\n", plan.path, err), env.Stderr, env.Stdout)
+			"command again, whatever the line above advises: add the block below to the file by hand.\n",
+			plan.path, err), env.Stderr, env.Stdout)
 
 		return nil
 	}

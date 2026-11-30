@@ -44,8 +44,10 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
  ORDER BY created_at, id;
 
 -- name: CountOpenWorkspacesOfOwner :one
+-- By the owner's and the organisation's ids, which the create proved: a login is
+-- spelled as the request spelled it, and two spellings of one user are one owner.
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
- WHERE organisation = @organisation AND owner = @owner AND state NOT IN ('destroyed', 'failed');
+ WHERE organisation_id = @organisation_id AND owner_id = @owner_id AND state NOT IN ('destroyed', 'failed');
 
 -- name: SetWorkspaceState :execrows
 -- Move a workspace, fenced on the epoch it was read at. The request is cleared or

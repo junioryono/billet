@@ -173,18 +173,15 @@ func TestLiveWorkspacesApp(t *testing.T) {
 			f(c)
 		}
 
-		if ownBranch {
-			bounded(func(c context.Context) {
-				if status := apiStatus(c, tok, http.MethodDelete, "/repos/"+repo+"/git/refs/heads/"+branch, nil); status != http.StatusNoContent {
-					t.Errorf("deleting %s's branch %s answered %d", repo, branch, status)
-				}
-			})
-		}
+		// AS THE OWNER, whatever became of the token: the run may have revoked it.
+		for made, r := range map[*bool]string{&ownBranch: repo, &otherBranch: other} {
+			if !*made {
+				continue
+			}
 
-		if otherBranch {
 			bounded(func(c context.Context) {
-				if out, err := ghAPI(c, "-X", "DELETE", "repos/"+other+"/git/refs/heads/"+branch); err != nil {
-					t.Errorf("deleting %s's branch %s with gh: %v: %s", other, branch, err, out)
+				if out, err := ghAPI(c, "-X", "DELETE", "repos/"+r+"/git/refs/heads/"+branch); err != nil {
+					t.Errorf("deleting %s's branch %s with gh: %v: %s", r, branch, err, out)
 				}
 			})
 		}
@@ -220,11 +217,14 @@ func TestLiveWorkspacesApp(t *testing.T) {
 		t.Errorf("billet's helper offered a credential for %s", other)
 	}
 
-	report.PushOther = gitPush(t, work, bareTokenHelper(t, tok), other, branch)
+	report.PushOther = gitPush(t, work, bareTokenHelper(t, helper), other, branch)
 
 	switch report.PushOther {
 	case "pushed":
-		t.Errorf("A TOKEN MINTED FOR %s PUSHED TO %s", repo, other)
+		// THE BRANCH IT MADE IS CLEANED UP, and nothing after this proves anything.
+		otherBranch = true
+
+		t.Fatalf("A TOKEN MINTED FOR %s PUSHED TO %s", repo, other)
 	case "refused for authorization":
 	default:
 		t.Errorf("the push to %s failed for a reason that proves nothing: %s", other, report.PushOther)
@@ -315,21 +315,16 @@ func helperAnswer(t *testing.T, helper, repository string) string {
 }
 
 // bareTokenHelper is a credential helper that offers the token for any path, so a
-// push it serves is refused, if at all, by GitHub's scope for the token itself. The
-// token reaches it through a file of the test's, never argv.
-func bareTokenHelper(t *testing.T, tok github.RepositoryToken) string {
+// push it serves is refused, if at all, by GitHub's scope for the token itself. It
+// asks billet's own helper, through the run's metadata service, for the bare token,
+// so the token is written to no file and outlives no killed run.
+func bareTokenHelper(t *testing.T, helper string) string {
 	t.Helper()
 
-	dir := t.TempDir()
-	secret := filepath.Join(dir, "token")
-
-	if err := os.WriteFile(secret, []byte(tok.Bearer()), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	script := filepath.Join(dir, "helper.sh")
+	script := filepath.Join(t.TempDir(), "helper.sh")
 	if err := os.WriteFile(script, []byte("#!/bin/sh\n[ \"$1\" = get ] || exit 0\n"+
-		"printf 'username=x-access-token\\npassword=%s\\n' \"$(cat '"+secret+"')\"\n"), 0o700); err != nil {
+		"token=$("+strings.TrimPrefix(helper, "!")+" --format token) || exit 1\n"+
+		"printf 'username=x-access-token\\npassword=%s\\n' \"$token\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

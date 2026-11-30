@@ -271,6 +271,9 @@ type browser struct {
 	// a checked permission set from none reaching the browser.
 	manifests      atomic.Int32
 	setupCallbacks atomic.Int32
+	// installPrompts counts the install pages the flow asked the operator to open,
+	// as they are asked, so a callback inside the flow can sample it.
+	installPrompts atomic.Int32
 	// getFailures counts requests that failed for a reason OTHER than the connection.
 	// A silently-failing request — a malformed URL, which fails while building or
 	// resolving — is how the original version of this test passed without ever reaching
@@ -311,6 +314,10 @@ func (b *browser) track() {
 
 func (b *browser) open(ctx context.Context, target string) error {
 	b.visits = append(b.visits, target)
+
+	if strings.Contains(target, "/installations/new") {
+		b.installPrompts.Add(1)
+	}
 
 	// CAPTURED ONCE, on this goroutine, before any of the goroutines below exist.
 	//
@@ -792,9 +799,8 @@ func TestOnboardEndToEnd(t *testing.T) {
 	defer cancel()
 
 	var (
-		persisted    []byte
-		persistedAt  int
-		installsSeen int
+		persisted   []byte
+		persistedAt int32
 	)
 
 	result, err := Onboard(ctx, OnboardOptions{
@@ -810,7 +816,7 @@ func TestOnboardEndToEnd(t *testing.T) {
 			// Record how many install pages had been opened when the key landed.
 			// It must be zero: the key has to be durable BEFORE the installation
 			// phase, since every failure there would otherwise orphan the app.
-			persistedAt = installsSeen
+			persistedAt = b.installPrompts.Load()
 
 			return nil
 		},
@@ -822,8 +828,6 @@ func TestOnboardEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Onboard: %v", err)
 	}
-
-	installsSeen = len(b.visits)
 
 	if len(persisted) == 0 {
 		t.Fatal("OnAppCreated never received the private key")

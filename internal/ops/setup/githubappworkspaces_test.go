@@ -193,6 +193,42 @@ func TestAConfigChangedDuringTheFlowIsNotOverwritten(t *testing.T) {
 	}
 }
 
+// A BLOCK INSTALLED BETWEEN THE FIRST READ AND THE PLAN'S IS SEEN BEFORE THE APP
+// EXISTS: the plan's own bytes decide, so no second App is made for a target another
+// run has just given one.
+func TestABlockInstalledBeforeThePlanIsSeenBeforeTheFlow(t *testing.T) {
+	path := workspacesFixture(t, "")
+
+	var out bytes.Buffer
+
+	flow := stubWorkspacesOnboard(t, "beta", &out)
+
+	prev := loadWorkspacesConfig
+	t.Cleanup(func() { loadWorkspacesConfig = prev })
+
+	loadWorkspacesConfig = func(p string) (*config.Config, error) {
+		cfg, err := prev(p)
+
+		body := strings.Replace(string(mustRead(t, p)), "    installation_id: 4\n",
+			"    installation_id: 4\n    workspaces_app:\n      app_id: 77\n      installation_id: 78\n"+
+				"      private_key_path: "+filepath.Join(filepath.Dir(p), "other.pem")+"\n", 1)
+		if werr := os.WriteFile(p, []byte(body), 0o640); werr != nil {
+			t.Fatal(werr)
+		}
+
+		return cfg, err
+	}
+
+	err := runCreate(t, &out, "--workspaces", "--config", path, "--target", "beta")
+	if err == nil || !strings.Contains(err.Error(), "changed while it was read") {
+		t.Errorf("a block installed between the reads: %v", err)
+	}
+
+	if flow.calls != 0 {
+		t.Errorf("the App was created (%d flows) over a block another run installed", flow.calls)
+	}
+}
+
 // THE RECOVERY BLOCK SURVIVES A STREAM THAT FAILS: written whole to stdout when
 // stderr takes nothing, with every field of the App, indented for its targets entry.
 func TestTheRecoveryBlockFallsBackToStdout(t *testing.T) {

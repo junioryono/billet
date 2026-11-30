@@ -39,19 +39,6 @@ func ResolveWorkspacesAppKey(cfg *config.Config, target config.GitHubTarget) (gi
 	return github.ReadPrivateKeyFile(w.PrivateKeyPath)
 }
 
-// NewWorkspaceTokensFor is a target's workspaces App, its key read now. WorkspaceAccess
-// is what a control plane proves and mints through; this is the one constructor of
-// github.WorkspaceTokens behind it.
-func NewWorkspaceTokensFor(cfg *config.Config, target config.GitHubTarget) (github.WorkspaceTokens, error) {
-	key, err := ResolveWorkspacesAppKey(cfg, target)
-	if err != nil {
-		return github.WorkspaceTokens{}, err
-	}
-
-	return github.NewWorkspaceTokensAt(GitHubAPIBase, GitHubTargetOf(target), target.WorkspacesApp.AppID,
-		target.WorkspacesApp.InstallationID, key), nil
-}
-
 // WorkspacesTargetFor is the target whose workspaces App serves repository: a
 // repository target naming it exactly, before an organisation target owning it, as
 // GitHub's own scopes nest. A repository no target serves, whose target has no
@@ -107,8 +94,10 @@ type WorkspaceAccess struct {
 	apps map[string]keptApp
 }
 
-// keptApp is a target's App and the digest of the key it was built from: a digest,
-// never the key, so nothing that renders the access by reflection can reach it.
+// keptApp is a target's App and the digest of the key it was built from, compared
+// against the key read on every call. The App holds the key it signs with, as the
+// runner App does for the process's life; it renders redacted, and a key removed from
+// disk refuses the next call though the App is still cached.
 type keptApp struct {
 	keyDigest [sha256.Size]byte
 	tokens    github.WorkspaceTokens

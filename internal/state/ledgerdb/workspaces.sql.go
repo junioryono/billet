@@ -93,16 +93,18 @@ func (q *Queries) CountChargedComputesOfWorkspace(ctx context.Context, workspace
 
 const countOpenWorkspacesOfOwner = `-- name: CountOpenWorkspacesOfOwner :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
- WHERE organisation = $1 AND owner = $2 AND state NOT IN ('destroyed', 'failed')
+ WHERE organisation_id = $1 AND owner_id = $2 AND state NOT IN ('destroyed', 'failed')
 `
 
 type CountOpenWorkspacesOfOwnerParams struct {
-	Organisation string
-	Owner        string
+	OrganisationID int64
+	OwnerID        int64
 }
 
+// By the owner's and the organisation's ids, which the create proved: a login is
+// spelled as the request spelled it, and two spellings of one user are one owner.
 func (q *Queries) CountOpenWorkspacesOfOwner(ctx context.Context, arg CountOpenWorkspacesOfOwnerParams) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countOpenWorkspacesOfOwner, arg.Organisation, arg.Owner)
+	row := q.db.QueryRowContext(ctx, countOpenWorkspacesOfOwner, arg.OrganisationID, arg.OwnerID)
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err

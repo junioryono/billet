@@ -334,7 +334,10 @@ func serverPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need 
 //
 // NOT A WORKSPACES APP'S KEY: the backup never reads one, and the server reads it
 // per proof rather than at startup, so its absence (a restored host's state, #991)
-// refuses workspaces and must not read as a sandbox that cannot start.
+// refuses workspaces and must not read as a sandbox that cannot start. So `local
+// unit-paths` does not prove the sandbox can read it either: the server reads it
+// under the same read-only /etc/billet as the runner keys, and `billet check` reads
+// it as the service account.
 func configPaths(cfg *config.Config, cfgPath string) []unitpath.Need {
 	keys := app.KeyFilePaths(cfg)
 	workspaces := app.WorkspacesKeyFilePaths(cfg)

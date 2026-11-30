@@ -30,7 +30,7 @@ github:
 
 **Install it on the repositories workspaces may be made for, and no others.** The installation's repository selection is the target's policy: a repository it does not reach is refused. For a repository target, the App serves that one repository whatever its installation reaches.
 
-Everything the command can refuse, it refuses before GitHub is asked anything, because GitHub issues an App's private key once: a target the config does not declare, a target that already has one, `--org`, `--repository` or an `--actions-*` flag beside `--workspaces`, a key path another App already uses, and a config the block cannot be written into and loaded back from. Config also refuses a workspaces App that is any target's runner App, and two targets serving one repository alike, since which App proves it must not depend on the order the file was written in.
+Everything the command can refuse, it refuses before GitHub is asked anything, because GitHub issues an App's private key once: a target the config does not declare, a target that already has one, `--org`, `--repository` or an `--actions-*` flag beside `--workspaces`, a key path another App already uses, and a config the block cannot be written into and loaded back from. Config also refuses a workspaces App that is any target's runner App. A repository two targets serve alike loads, but every create, golden build and mint for it is refused, since which App proves it must not depend on the order the file was written in.
 
 ## What `billet check` says
 

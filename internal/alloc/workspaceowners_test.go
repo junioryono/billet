@@ -58,6 +58,35 @@ func TestAWorkspaceIsRecordedOnlyWithItsOwnersIDs(t *testing.T) {
 	}
 }
 
+// AN OWNER'S CAP COUNTS THE OWNER, NOT THE SPELLING: two logins that name one user
+// id (a case changed, or a rename) share it.
+func TestTheOwnerCapCountsByID(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	first := CreateRequest{Name: "first", Owner: "octocat", Organisation: "acme", OwnerID: 583231,
+		OrganisationID: 9919, RepositoryID: 7777, Repository: "acme/test", GoldenID: g.ID, CreatedBy: "test",
+		MaxPerOwner: 1}
+	if _, _, err := a.CreateWorkspace(t.Context(), first); err != nil {
+		t.Fatalf("the first workspace: %v", err)
+	}
+
+	second := first
+	second.Name, second.Owner = "second", "OctoCat"
+
+	if _, _, err := a.CreateWorkspace(t.Context(), second); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Errorf("a second spelling of a capped owner: %v, want ErrWorkspaceRefused", err)
+	}
+
+	// ANOTHER USER IS ANOTHER COUNT, whatever its login.
+	other := first
+	other.Name, other.OwnerID = "other", 583232
+
+	if _, _, err := a.CreateWorkspace(t.Context(), other); err != nil {
+		t.Errorf("another user's first workspace: %v", err)
+	}
+}
+
 // A GOLDEN IS BUILT ONLY FOR A REPOSITORY NAMED BY ITS ID.
 func TestAGoldenIsBuiltOnlyForARepositoryNamedByID(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)

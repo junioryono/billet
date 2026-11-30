@@ -308,6 +308,10 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		return RepositoryToken{}, err
 	}
 
+	// REMEMBERED WHERE THE PROOF'S READS LOOK, so an answer to one of them that
+	// echoes this JWT is not read either.
+	w.proof.rememberJWT(jwt)
+
 	body, err := json.Marshal(struct {
 		RepositoryIDs []int64           `json:"repository_ids"`
 		Permissions   map[string]string `json:"permissions"`
@@ -329,23 +333,13 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// nobody revokes is a write credential alive for an hour.
 	candidates := tokensOf(answer, jwt)
 
-	revoke := func() string {
-		if len(candidates) == 0 {
-			return w.revokeRefused(ctx, RepositoryToken{})
-		}
+	revoke := func() string { return w.revokeMinted(ctx, status, candidates, proof.Repository) }
 
-		said := make([]string, 0, len(candidates))
-		for _, bearer := range candidates {
-			said = append(said, w.revokeRefused(ctx, RepositoryToken{token: NewToken(bearer, time.Time{}, nil),
-				RepositoryID: proof.RepositoryID, Repository: proof.Repository}))
-		}
-
-		return strings.Join(said, "; ")
-	}
-
+	// A REFUSED ANSWER SAYS NOTHING OF THE OWNER'S ACCESS, which was just proved:
+	// could-not-tell, so a renewal never reads it as a reason to end a workspace's.
 	refuse := func(problem string) (RepositoryToken, error) {
-		return RepositoryToken{}, fmt.Errorf("github: refused the token GitHub minted for %s: %s; %s",
-			proof.Repository, problem, revoke())
+		return RepositoryToken{}, fmt.Errorf("%w: github: refused the token GitHub minted for %s: %s; %s",
+			errNoAnswer, proof.Repository, problem, revoke())
 	}
 
 	switch {
@@ -363,11 +357,20 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 			return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
 		}
 
+		// THROTTLED OR NOT is read from GitHub's message, which is not shown.
+		throttled := false
+		if api, ok := errors.AsType[*APIError](apiError(status, answer)); ok {
+			throttled = api.RateLimited
+		}
+
 		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository,
-			&APIError{Status: status, Message: "the answer to a mint is not shown",
-				RateLimited: status == http.StatusTooManyRequests})
+			&APIError{Status: status, Message: "the answer to a mint is not shown", RateLimited: throttled})
 	case len(candidates) != 1:
 		return refuse("the answer carried no one token")
+	case repeatsAKey(answer):
+		// A KEY WRITTEN TWICE IS TWO ANSWERS, and the decoder below would keep one of
+		// them: the grant is ambiguous.
+		return refuse("the answer names one of its fields twice")
 	}
 
 	tok := RepositoryToken{RepositoryID: proof.RepositoryID, Repository: proof.Repository,
@@ -397,8 +400,11 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	// FIXED WORDS ONLY: a value from the answer could carry the token it came with.
 	switch {
-	case parseErr != nil || !expires.After(now) || expires.After(now.Add(repositoryTokenLife+repositoryTokenSkew)):
-		return refuse("its expiry is not within the hour a token lasts")
+	case parseErr != nil || !expires.After(now.Add(RepositoryTokenRenewal)) ||
+		expires.After(now.Add(repositoryTokenLife+repositoryTokenSkew)):
+		// PAST ITS RENEWAL POINT ALREADY is as useless as expired: the loop would
+		// replace it at once.
+		return refuse("its expiry is not within the hour a token lasts, past its renewal")
 	case out.Repositories == nil || len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
 		return refuse("it does not reach exactly the one repository asked for")
 	case !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
@@ -414,6 +420,40 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	return tok, nil
 }
 
+// revokeMinted ends every token a refused mint's answer carried, under one deadline
+// on a context the caller's cancellation does not reach, and says what GitHub
+// confirmed: a 201 that yielded no token is a token nobody can revoke.
+func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidates []string, repository string,
+) string {
+	if len(candidates) == 0 {
+		if status == http.StatusCreated {
+			return "GitHub answered 201 and no token could be read from it, so none could be revoked; it " +
+				"may live out its hour"
+		}
+
+		return "no token was issued to revoke"
+	}
+
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeBound)
+	defer cancel()
+
+	unconfirmed := 0
+
+	for _, bearer := range candidates {
+		if revokeAt(bounded, w.client, w.base, RepositoryToken{token: NewToken(bearer, time.Time{}, nil),
+			Repository: repository}) != nil {
+			unconfirmed++
+		}
+	}
+
+	if unconfirmed > 0 {
+		return fmt.Sprintf("the revocation of %d of its %d tokens could not be confirmed, so they may live "+
+			"out their hour", unconfirmed, len(candidates))
+	}
+
+	return "GitHub confirmed it revoked"
+}
+
 // tokensOf reads every top-level `token` string of a mint's answer, under any
 // spelling encoding/json would also take for it, as the bytes are decoded: a body cut
 // short after one, or a later field of the wrong type, still yields it. jwt, the
@@ -427,6 +467,8 @@ func tokensOf(body []byte, jwt string) []string {
 
 	var found []string
 
+	seen := map[string]bool{}
+
 	for {
 		key, err := dec.Token()
 		if err != nil {
@@ -438,24 +480,54 @@ func tokensOf(body []byte, jwt string) []string {
 			return found
 		}
 
-		if strings.EqualFold(name, "token") {
-			value, err := dec.Token()
-			if err != nil {
-				return found
-			}
-
-			if bearer, ok := value.(string); ok && bearer != "" && bearer != jwt && !slices.Contains(found, bearer) {
-				found = append(found, bearer)
-			}
-
-			continue
-		}
-
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
+		// EVERY VALUE IS CONSUMED WHOLE, a token's included: an object or a list where
+		// a token was expected must not leave the scan reading inside it as though it
+		// were the top level.
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
 			return found
 		}
+
+		var bearer string
+		if strings.EqualFold(name, "token") && json.Unmarshal(value, &bearer) == nil && bearer != "" &&
+			bearer != jwt && !seen[bearer] {
+			seen[bearer] = true
+			found = append(found, bearer)
+		}
 	}
+}
+
+// repeatsAKey reports whether the answer's top level names a field twice, under any
+// spelling encoding/json would take for one, or cannot be read far enough to tell.
+func repeatsAKey(body []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return true
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return true
+		}
+
+		name, ok := key.(string)
+		if !ok || seen[strings.ToLower(name)] {
+			return true
+		}
+
+		seen[strings.ToLower(name)] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return true
+		}
+	}
+
+	return false
 }
 
 // exactlyMinted reports whether a minted token's permissions are what was asked,
@@ -474,23 +546,6 @@ func exactlyMinted(got map[string]string) bool {
 	}
 
 	return true
-}
-
-// revokeRefused ends a token Mint refused, on a context of its own the caller's
-// cancellation does not reach, and says whether GitHub confirmed it.
-func (w WorkspaceTokens) revokeRefused(ctx context.Context, tok RepositoryToken) string {
-	if tok.Bearer() == "" {
-		return "no token was issued to revoke"
-	}
-
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeBound)
-	defer cancel()
-
-	if err := revokeAt(ctx, w.client, w.base, tok); err != nil {
-		return "its revocation could not be confirmed, so it may live out its hour"
-	}
-
-	return "GitHub confirmed it revoked"
 }
 
 // Revoke ends a repository token at GitHub.
@@ -657,8 +712,10 @@ func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, log
 	switch status {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		return "", fmt.Errorf("%w: GitHub knows no user %s on repository %d", ErrNoWriteAccess, boundedText(login),
-			repositoryID)
+		// THE LOGIN WAS JUST READ BY ID, so a 404 here is a login renamed, or a
+		// repository leaving the installation, between two reads: could-not-tell.
+		return "", fmt.Errorf("%w: GitHub knew user %s a moment ago and not on repository %d now", errNoAnswer,
+			boundedText(login), repositoryID)
 	default:
 		return "", notAnswered("read "+boundedText(login)+"'s permission", status, body)
 	}
