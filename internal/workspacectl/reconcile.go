@@ -281,6 +281,16 @@ func (c *Controller) workspaces(ctx context.Context) error {
 			ws.State == workspace.StateSuspending:
 			err = c.suspend(ctx, *ws)
 		case ws.State == workspace.StateSuspended && ws.Request == workspace.RequestResume:
+			// BEFORE THE GENERATION IS CLAIMED, which spends it: a resume the configuration
+			// would refuse waits, its suspension still eligible, until the configuration
+			// covers it again or the request is withdrawn.
+			if _, cerr := c.withinConfigured(ws.Network); cerr != nil {
+				c.log.Warn("a workspace's resume waits: its network is not one the configuration allows now",
+					"workspace", ws.ID, "error", cerr)
+
+				break
+			}
+
 			_, _, err = c.alloc.BeginResume(ctx, ws.ID, ws.Epoch)
 			if errors.Is(err, alloc.ErrNoCapacity) {
 				c.log.Warn("a workspace's resume waits for room on the host that holds its generation",

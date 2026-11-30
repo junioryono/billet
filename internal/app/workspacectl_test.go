@@ -835,3 +835,63 @@ func TestAControllerWithNoConfigurationStartsNothing(t *testing.T) {
 		t.Errorf("the start no host was asked for is %s (%v), want refused", c.Phase, err)
 	}
 }
+
+// A RESUME THE CONFIGURATION NO LONGER ALLOWS IS NEVER BEGUN: the generation stays
+// eligible, since claiming it would spend a suspension no command was ever sent for,
+// and the resume goes ahead once the configuration covers the workspace again.
+func TestAResumeTheConfigurationNoLongerAllowsWaitsWithItsGenerationEligible(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}}}
+	ctl, a, wire := controllerWith(t, cfg)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Fatalf("a pass failed: %v", err)
+		}
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateSuspended {
+		t.Fatalf("the workspace is %s (%v) after a suspend, want suspended", got.State, err)
+	}
+
+	cfg.Network.Egress.Allow = []string{}
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestResume, "test"); err != nil {
+		t.Fatalf("request a resume: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateSuspended {
+		t.Fatalf("a resume the configuration refuses left the workspace %s (%v), want suspended", got.State, err)
+	}
+
+	gens, err := a.Generations(ctx, ws.ID)
+	if err != nil || len(gens) != 1 || gens[0].State != workspace.GenerationEligible {
+		t.Fatalf("the generation is %+v (%v), want one, still eligible", gens, err)
+	}
+
+	cfg.Network.Egress.Allow = []string{"example.com"}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceResume); n != 1 {
+		t.Errorf("once the configuration covered the workspace again the resume was sent %d times, want once", n)
+	}
+}

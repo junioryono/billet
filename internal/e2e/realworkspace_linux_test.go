@@ -345,10 +345,12 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		return got.State == workspace.GoldenPublished
 	})
 
-	golden, err = s.alloc.Golden(t.Context(), g.ID)
+	published, err := s.alloc.Golden(t.Context(), g.ID)
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
+
+	golden = published
 
 	t.Logf("golden %s built, captured and published in %s", golden.ID, time.Since(began).Round(time.Millisecond))
 

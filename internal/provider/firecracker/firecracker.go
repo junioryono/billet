@@ -1962,6 +1962,14 @@ func (p *Provider) Destroy(ctx context.Context, id string) (provider.Teardown, e
 }
 
 func (p *Provider) destroy(ctx context.Context, id string) error {
+	return p.destroyGuarded(ctx, id, nil)
+}
+
+// destroyGuarded is destroy with guard asked of the jail under the same hold of the
+// lease's lock that stops its VMM, after the jail is found and proved this
+// deployment's and before anything is stopped: a guard's answer stays true through the
+// teardown it permits, and its error refuses it.
+func (p *Provider) destroyGuarded(ctx context.Context, id string, guard func(jail) error) error {
 	if id == "" {
 		return errors.New("firecracker: destroy needs a microVM id")
 	}
@@ -2019,6 +2027,12 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 	if owner != p.owner {
 		return fmt.Errorf("firecracker: %s belongs to deployment %s, not to this one",
 			j.dir(), bounded(owner))
+	}
+
+	if guard != nil {
+		if err := guard(j); err != nil {
+			return err
+		}
 	}
 
 	// STOPPING COMES FIRST AND NOTHING PROCEEDS WITHOUT IT.

@@ -284,6 +284,11 @@ func (c *Client) kernelMappings(name string) ([]kernelMapping, error) {
 
 	dir := filepath.Join(root, "bus", "rbd", "devices")
 
+	read := c.readSysfs
+	if read == nil {
+		read = os.ReadFile
+	}
+
 	entries, err := os.ReadDir(dir)
 
 	switch {
@@ -302,7 +307,7 @@ func (c *Client) kernelMappings(name string) ([]kernelMapping, error) {
 		gone := false
 
 		for _, attr := range []string{"pool", "pool_ns", "name", "current_snap", "client_id"} {
-			raw, err := os.ReadFile(filepath.Join(device, attr))
+			raw, err := read(filepath.Join(device, attr))
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
 				if _, statErr := os.Stat(device); errors.Is(statErr, os.ErrNotExist) {
 					gone = true
@@ -363,9 +368,17 @@ func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name, deployment stri
 		return err
 	}
 
-	for _, m := range mapped {
-		if err := c.unmapDevice(ctx, "/dev/rbd"+m.id, name); err != nil {
-			return err
+	// BY THE IMAGE'S NAME, NEVER A DEVICE NUMBER: between the table's read and an unmap
+	// another teardown could unmap a device and the kernel give its number to another
+	// image, whose mapping an unmap by number would take. The kernel resolves a name to
+	// this image's mappings alone, one an unmap, so it is asked once a mapping read;
+	// one another teardown let go of first answers that nothing is mapped, and the
+	// table read after says what is left.
+	var unmapErrs []error
+
+	for range mapped {
+		if err := c.unmapDevice(ctx, handle, name); err != nil {
+			unmapErrs = append(unmapErrs, err)
 		}
 	}
 
@@ -375,7 +388,8 @@ func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name, deployment stri
 	}
 
 	if len(left) > 0 {
-		return fmt.Errorf("ceph: %s is still mapped here after its unmap, as %d devices", handle, len(left))
+		return errors.Join(fmt.Errorf("ceph: %s is still mapped here after its unmap, as %d devices", handle,
+			len(left)), errors.Join(unmapErrs...))
 	}
 
 	return nil

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -159,12 +160,19 @@ func (f *wsFake) run(_ context.Context, _ string, args []string) ([]byte, error)
 
 		return []byte("/dev/rbd" + id + "\n"), nil
 	case verb == "device unmap":
+		// BY NAME, ONE MAPPING OF THAT IMAGE, as the kernel resolves it; a number is
+		// refused, so an unmap that named one fails here.
+		if !slices.Contains(args, "billet-cache/"+testWorkspaceVolume) {
+			return nil, fmt.Errorf("unmap of %v, which is not the workspace volume by name", args)
+		}
+
+		mapped := f.mappedHere()
+		if len(mapped) == 0 {
+			return nil, errors.New("rbd: sysfs write failed\nrbd: unmap failed: (22) Invalid argument")
+		}
+
 		if !f.stuck {
-			for _, a := range args {
-				if id, ok := strings.CutPrefix(a, "/dev/rbd"); ok {
-					_ = os.RemoveAll(filepath.Join(f.sysfs, "bus", "rbd", "devices", id))
-				}
-			}
+			_ = os.RemoveAll(filepath.Join(f.sysfs, "bus", "rbd", "devices", mapped[0]))
 		}
 
 		return nil, nil
@@ -197,11 +205,11 @@ func (f *wsFake) ran(verb string) bool {
 	})
 }
 
-func wsClient(t *testing.T, f *wsFake) *Client {
+func wsClient(t *testing.T, f *wsFake, opts ...Option) *Client {
 	t.Helper()
 
-	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(f.run),
-		withSysfs(f.sysfs))
+	c, err := New(valid(), append([]Option{WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"),
+		withRunner(f.run), withSysfs(f.sysfs)}, opts...)...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,8 +400,17 @@ func TestAWorkspaceVolumeIsUnmappedOnlyOnTheKernelsProof(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := wsClient(t, gone).UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1"); err != nil ||
-		len(gone.mappedHere()) != 0 {
+	// KERNFS ANSWERS ENODEV FOR A NODE IT IS REMOVING, which is gone as ENOENT is.
+	vanishing := withSysfsReader(func(path string) ([]byte, error) {
+		if strings.Contains(path, filepath.Join("devices", "9")+string(filepath.Separator)) {
+			return nil, syscall.ENODEV
+		}
+
+		return os.ReadFile(path)
+	})
+
+	if err := wsClient(t, gone, vanishing).UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume,
+		"dep-1"); err != nil || len(gone.mappedHere()) != 0 {
 		t.Errorf("an unmap beside a device that went = %v, still mapped as %v", err, gone.mappedHere())
 	}
 

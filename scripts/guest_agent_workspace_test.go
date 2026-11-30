@@ -36,9 +36,12 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		fs    string
 		// never is a host that never writes checkout-bytes, waited for a second; every other
 		// case waits as production does, without a bound. Within the second the key is
-		// asked once or twice, as the clock falls, so that case's asks are compared with
-		// repeats collapsed.
+		// asked as often as the clock allows, so that case's asks are compared as the
+		// distinct calls in the order each was first made.
 		never bool
+		// bounded waits three seconds where production waits without a bound, for a case
+		// whose wait a broken agent would otherwise never end.
+		bounded bool
 		// chownFails is a chown that exits 1.
 		chownFails bool
 		// cmp is what comparing the device's first MiB with zeros exits with: 0 for a
@@ -69,13 +72,14 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"mount /dev/vdb", "chown runner:runner"}},
 		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
 			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
-		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, and the answer that follows is taken.
+		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, AFTER A FRESH TOKEN, and the answer that
+		// follows is taken: what a wait that outlived its token gets.
 		{name: "a read that got no answer, then one", workload: "workspace", bytes: "?-", sectors: "67108864",
-			fs: "ext4", want: []string{"fetch workload", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
-				"mount /dev/vdb", "chown runner:runner"}},
+			fs: "ext4", bounded: true, want: []string{"fetch workload", "fetch checkout-bytes", "remint", "fetch checkout-bytes",
+				"blkid", "mount /dev/vdb", "chown runner:runner"}},
 		// AND WAITED OUT, as production does without a bound.
 		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
-			never: true, want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+			never: true, want: []string{"fetch workload", "fetch checkout-bytes", "remint"}, exit: 1},
 		{name: "a size that is not one", workload: "workspace", bytes: "0", sectors: "0",
 			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
 		{name: "the placeholder still in the slot", workload: "workspace", bytes: size, sectors: "0", blkid: 2,
@@ -120,6 +124,11 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 
 			script := `set -euo pipefail
 log() { echo "billet-agent: $*" >&2; }
+remint() {
+	echo remint >>"$CALLS"
+	: >"` + filepath.Join(dir, "reminted") + `"
+}
+sleep() { command sleep 0.1; }
 checkout_dev=/dev/vdb
 checkout_size="` + sectors + `"
 checkout_dir="` + filepath.Join(dir, "workspace") + `"
@@ -138,8 +147,8 @@ fetch() {
 		return 1
 	fi
 	if [ "$value" = "?-" ]; then
-		if [ ! -e "$asked" ]; then
-			: >"$asked"
+		# REFUSED UNTIL A FRESH TOKEN IS ASKED FOR, as an expired one is.
+		if [ ! -e "` + filepath.Join(dir, "reminted") + `" ]; then
 			return 1
 		fi
 		value=` + size + `
@@ -160,10 +169,19 @@ fetch() {
 echo after >>"$CALLS"
 `
 
+			within := "0"
+
+			switch {
+			case tc.never:
+				within = "1"
+			case tc.bounded:
+				within = "3"
+			}
+
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
-				"FS="+tc.fs, "WITHIN="+map[bool]string{false: "0", true: "1"}[tc.never],
+				"FS="+tc.fs, "WITHIN="+within,
 				"CHOWN="+map[bool]string{false: "0", true: "1"}[tc.chownFails],
 				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp])
 
@@ -187,7 +205,14 @@ echo after >>"$CALLS"
 
 			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
 			if tc.never {
-				got = slices.Compact(got)
+				var distinct []string
+				for _, call := range got {
+					if !slices.Contains(distinct, call) {
+						distinct = append(distinct, call)
+					}
+				}
+
+				got = distinct
 			}
 
 			if !slices.Equal(got, tc.want) {
@@ -216,6 +241,12 @@ func TestTheWorkspaceBranchComesBeforeAnythingOfAJob(t *testing.T) {
 
 	if hold >= begin || end >= jit {
 		t.Error("the workspace block is not between the hold and the registration")
+	}
+
+	// PRODUCTION WAITS FOR THE HOST WITHOUT A BOUND, which the executed test above sets
+	// for itself: a node may attach after any time.
+	if !strings.Contains(body, "\ncheckout_within=0\n") {
+		t.Error("the agent no longer waits for the host without a bound (checkout_within=0)")
 	}
 
 	for _, key := range []string{"jit-config", "command", "cache-token", "registry-mirrors"} {

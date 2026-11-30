@@ -1410,6 +1410,17 @@ mint_token() {
 
 mint_token
 
+# remint asks for a fresh session token once, and keeps the one it has when the service
+# does not answer: for a wait that outlives a token (21600 s), which a refused read is
+# how the service says, and which must not end the agent as mint_token's give-up does.
+remint() {
+	local fresh
+	if fresh=$(curl -sf --connect-timeout 2 --max-time 5 -X PUT "http://$MMDS/latest/api/token" \
+		-H "X-metadata-token-ttl-seconds: 21600" 2>/dev/null); then
+		token=$fresh
+	fi
+}
+
 # A READ THAT GOT NO ANSWER IS ASKED AGAIN; AN ANSWER IS FINAL. On a loaded host the
 # service can miss a five-second window, and on 2026-10-03 one missed read of the
 # contract made a guest refuse as "older than this image": the agent exited, the
@@ -1558,24 +1569,35 @@ checkout_settle=30
 
 # BILLET_AGENT_WORKSPACE_BEGIN
 mount_checkout() {
-	local bytes deadline found got sectors type
+	local bytes deadline found got pause sectors type unanswered
 	deadline=$((SECONDS + checkout_within))
+	unanswered=0
 	while :; do
 		got=0
+		pause=1
 		bytes=$(fetch checkout-bytes) || got=$?
 		if [ "$got" -eq 0 ]; then
 			break
 		fi
-		# A READ THAT GOT NO ANSWER IS ASKED AGAIN, like "not yet": the metadata service
-		# is the fork's VMM's, which a node restarting may leave unanswered for a while.
+		# A READ THAT GOT NO ANSWER IS ASKED AGAIN, like "not yet", after a fresh session
+		# token: the service is the fork's VMM's, which a node restarting may leave
+		# unanswered for a while, and a wait without a bound outlives the token it began
+		# with, which the service then refuses. Said once a run, and asked more slowly.
 		if [ "$got" -ne 3 ]; then
-			log "could not read whether the host attached the checkout; asking again"
+			if [ "$unanswered" -eq 0 ]; then
+				log "could not read whether the host attached the checkout; asking again"
+			fi
+			unanswered=1
+			pause=5
+			remint
+		else
+			unanswered=0
 		fi
 		if [ "$checkout_within" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then
 			log "the host did not attach the checkout in ${checkout_within}s, so it is not mounted"
 			return 1
 		fi
-		sleep 1
+		sleep "$pause"
 	done
 	if ! [[ "$bytes" =~ ^[1-9][0-9]{0,17}$ ]]; then
 		log "the host named no usable size for the checkout, so it is not mounted"

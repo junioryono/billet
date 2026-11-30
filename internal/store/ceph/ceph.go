@@ -76,8 +76,10 @@ const mapRequestTimeout = 5 * time.Minute
 type Client struct {
 	cfg config.CephConfig
 	// sysfs is where the kernel's tables are read, "" meaning /sys; only a test sets
-	// it (withSysfs).
-	sysfs string
+	// it (withSysfs), and readSysfs how an attribute there is read, nil meaning
+	// os.ReadFile (withSysfsReader), for the answers kernfs gives a node it removes.
+	sysfs     string
+	readSysfs func(path string) ([]byte, error)
 	// openDevice holds a device open, nil meaning os.Open; only a test sets it
 	// (withDeviceOpener).
 	openDevice func(path string) (io.Closer, error)
@@ -260,6 +262,11 @@ func withRunner(r runner) Option {
 // withSysfs reads the kernel's tables under dir instead of /sys.
 func withSysfs(dir string) Option {
 	return func(c *Client) { c.sysfs = dir }
+}
+
+// withSysfsReader reads the kernel's attributes through read instead of os.ReadFile.
+func withSysfsReader(read func(path string) ([]byte, error)) Option {
+	return func(c *Client) { c.readSysfs = read }
 }
 
 // withDeviceOpener holds devices open through open instead of os.Open.

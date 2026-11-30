@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/junioryono/billet/internal/provider"
@@ -96,13 +97,60 @@ func (d *fakeDisk) DiscardWorkspaceVolume(_ context.Context, name, deployment st
 	return d.volumeCall("discard "+name+" "+deployment, err)
 }
 
+// heldDisks is which devices are held open now, by the checkout harness's openDisk.
+type heldDisks struct {
+	mu   sync.Mutex
+	open map[string]int
+}
+
+func (d *heldDisks) holding(device string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.open[device] > 0
+}
+
+type heldDisk struct {
+	d      *heldDisks
+	device string
+}
+
+func (h heldDisk) Sync() error { return nil }
+
+func (h heldDisk) Close() error {
+	h.d.mu.Lock()
+	defer h.d.mu.Unlock()
+
+	h.d.open[h.device]--
+
+	return nil
+}
+
 // checkoutHarness is a workspace harness whose slots hold a device only once one is
-// placed in them (the fake mknod writes "device node", the placeholder is empty), and
-// whose checkout device is theCheckoutBytes.
+// placed in them (the fake mknod writes "device node", the placeholder is empty), whose
+// checkout device is theCheckoutBytes, and whose held devices are observed.
 func checkoutHarness(t *testing.T) (*harness, *workspaceHost) {
 	t.Helper()
 
+	h, w, _ := checkoutHarnessHolding(t)
+
+	return h, w
+}
+
+func checkoutHarnessHolding(t *testing.T) (*harness, *workspaceHost, *heldDisks) {
+	t.Helper()
+
 	h, w, _ := workspaceHarness(t)
+
+	held := &heldDisks{open: map[string]int{}}
+	h.p.openDisk = func(device string) (diskHandle, error) {
+		held.mu.Lock()
+		defer held.mu.Unlock()
+
+		held.open[device]++
+
+		return heldDisk{d: held, device: device}, nil
+	}
 
 	h.p.slotHolds = func(slot, _ string) bool {
 		raw, err := os.ReadFile(slot)
@@ -117,7 +165,7 @@ func checkoutHarness(t *testing.T) (*harness, *workspaceHost) {
 		return theCheckoutBytes, nil
 	}
 
-	return h, w
+	return h, w, held
 }
 
 // aCheckoutSpec is a workspace launch with its own checkout that should succeed.
@@ -351,9 +399,6 @@ func TestAForkWhoseCheckoutCannotBeAttachedIsEnded(t *testing.T) {
 			h.disk.mapErr = errors.New("ceph: the workspace volume is open elsewhere")
 			h.disk.mu.Unlock()
 		}, recorded: true},
-		"a size that cannot be read": {stage: func(h *harness) {
-			h.p.deviceBytes = func(string) (int64, error) { return 0, errors.New("no size") }
-		}, recorded: true},
 	} {
 		h, _ := checkoutHarness(t)
 		want := publishWorkspaceGolden(t, h)
@@ -375,6 +420,44 @@ func TestAForkWhoseCheckoutCannotBeAttachedIsEnded(t *testing.T) {
 		}
 
 		assertNothingClaimed(t, h)
+	}
+}
+
+// A FORK WHOSE CHECKOUT THIS LAUNCH ATTACHED, AND WHOSE GUEST IT COULD NOT YET TELL, IS
+// KEPT: its record says attached, so it is never ended on a launch's failure, and the
+// launch asked again finishes it by telling the guest.
+func TestAnAttachedForkWhoseGuestWasNotToldIsFinishedByTheReask(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	h.p.deviceBytes = func(string) (int64, error) { return 0, errors.New("no size") }
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err == nil || !strings.Contains(err.Error(), "left running") {
+		t.Fatalf("a launch that attached and could not size the checkout = %v, want it left running", err)
+	}
+
+	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || res.CheckoutDevice != theCheckoutDevice {
+		t.Fatalf("the attachment recorded is %q (%v), want %s", res.CheckoutDevice, err, theCheckoutDevice)
+	}
+
+	h.p.deviceBytes = func(string) (int64, error) { return theCheckoutBytes, nil }
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err != nil {
+		t.Fatalf("the launch asked again: %v", err)
+	}
+
+	signals := 0
+	for _, p := range patched(vmm) {
+		if p.path == "/mmds" && checkoutSignal(p) == "42949672960" {
+			signals++
+		}
+	}
+
+	if signals != 1 {
+		t.Errorf("the guest was told %d times, want once, by the launch asked again", signals)
 	}
 }
 
@@ -783,5 +866,174 @@ func TestARelaunchWhoseContextEndedLeavesItRunning(t *testing.T) {
 
 	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
 		t.Fatalf("after the re-ask the workspace is found %t (%v), want it running", found, err)
+	}
+}
+
+// A FORK ENDED ON A STALE PROOF NEVER ENDS ONE ATTACHED SINCE: the record that it was
+// never attached is read again under the teardown's own hold of the lease's lock, so a
+// launch asked twice at once that attached in one while the other failed keeps it.
+func TestAFailedLaunchNeverEndsAForkAnotherAttachedSince(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	j := h.p.jailFor(theInstance)
+
+	// WHAT THE CONCURRENT LAUNCH LEAVES, between this one's read and its teardown.
+	h.disk.mu.Lock()
+	h.disk.claimErr = errors.New("ceph: the pool did not answer")
+	h.disk.onClaim = func() {
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Errorf("read the record: %v", err)
+
+			return
+		}
+
+		res.Checkout, res.CheckoutDevice = theCheckout, theCheckoutDevice
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Errorf("record the concurrent attachment: %v", err)
+		}
+	}
+	h.disk.mu.Unlock()
+
+	_, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if !errors.Is(err, errAttachedSince) {
+		t.Fatalf("a failed launch of a fork another attached since = %v, want errAttachedSince", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("after the failed launch the fork is found %t (%v), want it running", found, err)
+	}
+}
+
+// A FORK FOUND NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT, rather than asked to launch
+// for ever: its end is proved, so the next ask finds nothing and nothing started.
+func TestAForkFoundNotExecutingIsTornDown(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	vmm.stop()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "torn down") {
+		t.Fatalf("a launch of a fork whose VMM ended = %v, want it torn down", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Fatalf("after the teardown the fork is found %t (%v), want it gone", found, err)
+	}
+
+	for _, call := range h.disk.calledVolumes() {
+		if strings.HasPrefix(call, "discard") {
+			t.Errorf("the ended fork's checkout was discarded: %q", call)
+		}
+	}
+}
+
+// THE CHECKOUT'S DEVICE IS HELD OPEN FROM BEFORE THE KERNEL IS ASKED AGAIN UNTIL THE VMM
+// HAS IT, and let go of afterwards: held, it cannot be unmapped, so its number cannot
+// be another image's by the time the slot is made of it.
+func TestTheCheckoutsDeviceIsHeldThroughTheSwap(t *testing.T) {
+	t.Parallel()
+
+	h, _, held := checkoutHarnessHolding(t)
+	want := publishWorkspaceGolden(t, h)
+
+	maps := 0
+
+	var atSecondMap, atPatch bool
+
+	h.disk.mu.Lock()
+	h.disk.onMap = func() {
+		maps++
+		if maps == 2 {
+			atSecondMap = held.holding(theCheckoutDevice)
+		}
+	}
+	h.disk.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		vmm := h.serveVMM(t, id)
+
+		vmm.mu.Lock()
+		vmm.onPatch = func() {
+			if held.holding(theCheckoutDevice) {
+				atPatch = true
+			}
+		}
+		vmm.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	if !atSecondMap || !atPatch {
+		t.Errorf("the device was held at the second map %t and at the PATCH %t, want both", atSecondMap, atPatch)
+	}
+
+	if held.holding(theCheckoutDevice) {
+		t.Error("the device is still held after the launch")
+	}
+}
+
+// A FAILED LAUNCH WHOSE FORK'S RECORD WILL NOT READ ENDS NOTHING: the teardown's guard
+// cannot prove the checkout never attached, so the fork is left running with the error.
+func TestAFailedLaunchWhoseRecordWillNotReadEndsNothing(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	j := h.p.jailFor(theInstance)
+
+	var saved []byte
+
+	h.disk.mu.Lock()
+	h.disk.claimErr = errors.New("ceph: the pool did not answer")
+	h.disk.onClaim = func() {
+		var err error
+		if saved, err = os.ReadFile(j.resourceFile()); err != nil {
+			t.Errorf("read the record: %v", err)
+		}
+
+		if err := os.WriteFile(j.resourceFile(), []byte("not a record"), 0o600); err != nil {
+			t.Errorf("spoil the record: %v", err)
+		}
+	}
+	h.disk.mu.Unlock()
+
+	_, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+
+	if err == nil || !strings.Contains(err.Error(), "left running") {
+		t.Errorf("a failed launch whose record will not read = %v, want it left running", err)
+	}
+
+	if _, statErr := os.Stat(j.dir()); statErr != nil {
+		t.Errorf("the fork's jail was removed: %v", statErr)
+	}
+
+	// NO TEARDOWN BEGAN: one that had stopped the VMM would have let its namespace go.
+	if h.p.workspaces.get(theInstance) == nil {
+		t.Error("the fork's network namespace was let go, so a teardown began on an unread record")
+	}
+
+	if err := os.WriteFile(j.resourceFile(), saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("after the failed launch the fork is found %t (%v), want it running", found, err)
 	}
 }

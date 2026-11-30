@@ -148,9 +148,9 @@ func isWorkspaceID(id string) bool {
 // A FORK WITHOUT ITS CHECKOUT IS NOT A WORKSPACE, so one whose attach fails is ended,
 // and the error says so only once the end is proved; a fork that could not be ended
 // is left for the caller's could-not-tell. ONLY ON PROOF NOTHING OF THE GUEST'S CAN BE ON
-// IT: its record, read under the lease's lock, saying its checkout was never attached.
-// A fork whose checkout is attached, or whose record could not be read (a lock that
-// was not had, a jail that would not read), answers its error and is left running,
+// IT: its record, read under the same hold of the lease's lock as the teardown
+// (destroyNeverAttached), saying its checkout was never attached. A fork whose checkout
+// is attached, or whose record cannot be read, answers its error and is left running,
 // since its guest may have written to it; whether this call restored it decides
 // nothing, since a launch asked twice at once can restore in one and attach in the
 // other.
@@ -182,20 +182,23 @@ func (p *Provider) LaunchWorkspace(
 			return nil, err
 		}
 	} else if !inst.Running {
-		return nil, fmt.Errorf("firecracker: %s exists and is not running, so its checkout is not attached",
-			spec.Name)
-	}
-
-	neverAttached, err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume)
-	if err != nil {
-		if !neverAttached {
-			return nil, fmt.Errorf("firecracker: %s may have its checkout attached, and finishing its launch "+
-				"failed, so it is left running: %w", spec.Name, err)
+		// A FORK THAT IS NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT: Find answers not
+		// running only for a VMM proved gone or one not executing its guest (paused, as a
+		// restore cut short between its load and its resume leaves one), so nothing of
+		// the guest's is being written, and a fork left so would be asked to launch again
+		// for ever. Its end proved, the caller can say nothing started.
+		if _, err := p.Destroy(context.WithoutCancel(ctx), spec.Name); err != nil {
+			return nil, fmt.Errorf("firecracker: %s exists and is not running, and could not be torn down: %w",
+				spec.Name, err)
 		}
 
-		if _, derr := p.Destroy(context.WithoutCancel(ctx), spec.Name); derr != nil {
-			return nil, errors.Join(err, fmt.Errorf("firecracker: %s ran without its checkout and could not "+
-				"be ended: %w", spec.Name, derr))
+		return nil, fmt.Errorf("firecracker: %s had ended, and was torn down, its checkout kept", spec.Name)
+	}
+
+	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume); err != nil {
+		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name); derr != nil {
+			return nil, errors.Join(err, fmt.Errorf("firecracker: %s may have its checkout attached, and "+
+				"finishing its launch failed, so it is left running: %w", spec.Name, derr))
 		}
 
 		return nil, fmt.Errorf("firecracker: %s was ended, because its checkout could not be attached: %w",
@@ -205,9 +208,29 @@ func (p *Provider) LaunchWorkspace(
 	return inst, nil
 }
 
-// attachCheckout gives a running workspace fork its checkout, under the lease's lock,
-// and answers whether its record, read under that lock, proved the checkout never
-// attached when it was called (false whenever the record was not read):
+// errAttachedSince refuses the end of a fork whose checkout a concurrent launch attached
+// after the failed one read its record.
+var errAttachedSince = errors.New("its checkout was attached by another launch since, so it is left running")
+
+// destroyNeverAttached ends a fork only while its record, read under the same hold of
+// the lease's lock as the teardown, still says its checkout was never attached: a
+// launch asked twice at once may attach in one while the other fails.
+func (p *Provider) destroyNeverAttached(ctx context.Context, name string) error {
+	return p.destroyGuarded(ctx, name, func(j jail) error {
+		res, err := resourcesOf(j)
+		if err != nil {
+			return err
+		}
+
+		if res.CheckoutDevice != "" {
+			return errAttachedSince
+		}
+
+		return nil
+	})
+}
+
+// attachCheckout gives a running workspace fork its checkout, under the lease's lock:
 //   - the volume claimed for this deployment, which maps nothing;
 //   - only then named in the jail's resources, so a teardown after a crash knows to
 //     let go of its mapping, and never of a volume a refused claim named;
@@ -220,38 +243,35 @@ func (p *Provider) LaunchWorkspace(
 //
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
 // recorded attachment the slot still holds only tells the guest again.
-func (p *Provider) attachCheckout(ctx context.Context, name, volume string) (bool, error) {
+func (p *Provider) attachCheckout(ctx context.Context, name, volume string) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
-		return false, err
+		return err
 	}
 
 	unlock, err := p.lockLease(ctx, name)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer unlock()
 
 	j, res, err := p.volumeJail(name, checkoutSlot)
 	if err != nil {
-		return false, err
+		return err
 	}
-
-	neverAttached := res.CheckoutDevice == ""
 
 	switch {
 	case res.Workspace == nil:
-		return false, fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
+		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
 	case res.Checkout != "" && res.Checkout != volume:
-		return false, fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout),
-			volume)
+		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
 	}
 
 	device := res.CheckoutDevice
 
-	if neverAttached || !p.slotHolds(j.volumePath(checkoutSlot), device) {
+	if device == "" || !p.slotHolds(j.volumePath(checkoutSlot), device) {
 		if device, err = p.mapCheckout(ctx, volumes, j, &res, volume); err != nil {
-			return neverAttached, err
+			return err
 		}
 	}
 
@@ -259,12 +279,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) (boo
 	// VMM keeps the size it was made at, and the store rounds a new one up.
 	size, err := p.deviceBytes(device)
 	if err != nil {
-		return neverAttached, fmt.Errorf("firecracker: read the size of the checkout of %s at %s: %w", name, device,
-			err)
+		return fmt.Errorf("firecracker: read the size of the checkout of %s at %s: %w", name, device, err)
 	}
 
-	return neverAttached, p.mergeMetadataLocked(ctx, j, checkoutBytesKey, strconv.FormatInt(size, 10),
-		"checkout's size")
+	return p.mergeMetadataLocked(ctx, j, checkoutBytesKey, strconv.FormatInt(size, 10), "checkout's size")
 }
 
 // mapCheckout claims, records, maps and swaps in a fork's checkout, recording the
