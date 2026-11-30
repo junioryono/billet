@@ -11,7 +11,7 @@ Byte sizes are written as `32GiB`, `512MiB` and parsed exactly; durations as Go 
 | `listen` | no | the address nodes dial; `127.0.0.1:7717` when absent. A loopback address serves plain HTTP with no certificates, unless `tls_router` says a router fronts it; anything else requires mTLS |
 | `bootstrap_listen` | no | a second address serving only `/v1/ca` and `/v1/enroll`, for a machine that has no certificate yet. Absent means no network enrollment (`billet ca issue` is the way in). Refused against a loopback `listen`, unless `tls_router` says a router fronts it |
 | `node_tls_hosts` | when `listen` is a wildcard | every name and address a node will dial, including the one it dials `bootstrap_listen` by; both listeners present one certificate |
-| `state_dir` | no | where the control plane keeps its SQLite ledger and identity: shorthand for `identity_dir: <dir>` plus `state: {backend: sqlite}`. Must be local storage. Absent, and with no `state` block, it is `billet/server` under the user's config directory (`~/.config/billet/server` on Linux); the packaged config names `/var/lib/billet` |
+| `state_dir` | no | where the control plane keeps its SQLite ledger and identity: shorthand for `identity_dir: <dir>` plus `state: {backend: sqlite}`. Must be local storage. Absent, and with no `state` block, it is `billet/server` under the user's config directory (`~/.config/billet/server` on Linux); the packaged config names `/var/lib/billet/server` |
 | `identity_dir` | with `state` | a local directory for what makes this deployment itself: its identity, the certificate authority nodes are enrolled under, and the locks that keep two control planes from running at once. Back it up ([Backup, restore and recover](../operating/backup-restore-recover.md)) |
 | `state.backend` | with `identity_dir` | `sqlite` or `postgres` |
 | `state.postgres.dsn_env` | for `postgres` | the name of the environment variable holding the DSN, never the DSN |
@@ -91,7 +91,7 @@ A weight only chooses who buys next, and it never takes the line from a waiter t
 
 | Key | Required | Meaning |
 |---|---|---|
-| `name` | no | this host's name in the deployment. With a certificate it is the certificate's name; without one, the hostname |
+| `name` | when the block has `tls` | this host's name in the deployment. Without a `tls` block it defaults to the hostname; with one it comes from the node's certificate, and `billet node --enroll` needs it written, since the certificate is what it asks for |
 | `server_addr` | this or `server_addrs`, unless the file also has a `server` block | the control plane's node wire. In a file with a `server` block it defaults to `server.listen` (or `server.tls_router.node_addr` behind a router) |
 | `server_addrs` | this or `server_addr` | every controller of an active-passive pair, tried in order: the node registers with whichever serves the wire, and on losing it, tries the others ([Failover](../deploying/postgres-and-active-passive.md#what-activepassive-does-not-do-for-you)); refused beside `server_addr`, empty, naming one controller twice, or naming more than four |
 | `bootstrap_addr` | no | used once at `--enroll`; falls back to `server.tls_router.enroll_addr` in a file that has one, then to `server_addr`, or the first of `server_addrs` |
@@ -102,12 +102,12 @@ A weight only chooses who buys next, and it never takes the line from a waiter t
 | `tls.cert`, `tls.key`, `tls.ca` | for any non-loopback controller address | from `billet ca issue` or enrollment; refused against a loopback server, unless `tls_router` says a router fronts it |
 | `lock_dir`, `allow_unlocked_deployment` | no | the host-wide deployment lock; a shared directory must be setgid; failing to place the lock is an error unless opted out |
 | `state_dir` | no | the node's local disk: downloaded guest images, its identity and certificate, and what it records about its jobs. `billet/node` under the user's config directory when absent (`~/.config/billet/node` on Linux) |
-| `max_custody` | no | the longest billet keeps a machine it cannot account for (a container it found after a crash, or one an interrupted launch may have left) before destroying it, as a Go duration such as `24h`; a job ended this way is recorded as failed. Empty means never, and billet warns hourly about what it holds |
+| `max_custody` | no | how long a node keeps a machine it cannot account for (a container it found after a crash, for example) before destroying it, as a Go duration such as `24h`, counted from when this node process found it, so a restart starts the count again; a job ended this way is recorded as failed. Empty means never; billet warns about a machine it has held for an hour, and at each check after |
 | `drain_timeout` | no | how long a node's drain runs before it starts saying it is taking long, `6h` by default; never a deadline |
 | `metrics.listen`, `metrics.allow_remote`, `metrics.pprof` | no | the node's Prometheus endpoint, under the same rules as the server's |
 | `stop` | no | what a SIGTERM does while the node holds compute: `drain` (the default) waits for it; `handoff` (Firecracker nodes only) leaves it running for the next node process to adopt, for a host restarted to be upgraded or converged. A host leaving for good is drained or decommissioned, since nothing comes back to adopt what a handoff leaves |
 | `cache.listen` | for interception and EC2 caches | one literal non-loopback address; `tls_cert`/`tls_key` required for EC2 and refused on the Firecracker bridge |
-| `cache.guest_endpoint` | with `cache.listen` | the URL guests are told to reach the cache at, which must name the same address as `cache.listen` (`http://` on the Firecracker bridge, `https://` for EC2) |
+| `cache.guest_endpoint` | with `cache.listen` | the URL guests are told to reach the cache at: on Firecracker `http://` and exactly `cache.listen`'s address and port; on EC2 `https://` on `cache.listen`'s port, by a name its certificate covers |
 | `registry_mirrors` | no | `docker.io`, `ghcr.io`, `quay.io` origins; the host role writes this on a Firecracker host ([Registry mirrors](../operating/build-caches.md#registry-mirrors)) |
 | `registry_mirrors_ca` | no | absolute path of the PEM authority those mirrors' certificates chain to, requires `registry_mirrors`, read at each launch; empty means `/etc/billet-registry/ca.pem` when the role installed one there, and otherwise that they are publicly trusted |
 | `logs.retention`, `logs.max_bytes`, `logs.max_job_bytes` | no | how long this node keeps a job's step logs (default `336h`, at least `1h`), how much in all (default `64GiB`, at least `64MiB`), and how much of one job (default `64MiB`, at least `1MiB`, no more than `max_bytes`), compressed, the oldest jobs evicted whole. Only a node with `monitoring.guest` receives any, and only for a tier with `logs.keep` |
@@ -144,7 +144,7 @@ The per-sample series a node reports with each job records the wall time of its 
 | `kernel_dir` | `/var/lib/billet/kernels` | where `billet images pull` installs the kernels images name |
 | `binary_path`, `jailer_path` | `/usr/local/bin/firecracker`, `/usr/local/bin/jailer` | the Firecracker and jailer binaries |
 | `chroot_base` | `/srv/jailer` | where each microVM's jail lives, the jailer's own default |
-| `jail_uid_min`, `jail_uid_count` | `900000`, `1024` | the unprivileged uids microVMs run as, one each; at least `jail_uid_count` guests at once |
+| `jail_uid_min`, `jail_uid_count` | `900000`, `1024` | the unprivileged uids microVMs run as, one each, so at most `jail_uid_count` guests at once; keep the range clear of the host's accounts and of the subordinate uids in `/etc/subuid` |
 | `image_verify_port` | `7719` | the short-lived listener `billet images verify` uses |
 | `cpu_placement` | absent | see below |
 
@@ -152,7 +152,7 @@ The per-sample series a node reports with each job records the wall time of its 
 
 ### `node.ceph` (required for firecracker, refused otherwise)
 
-`image_pool` and `cache_pool` (both required): the RBD pools guest images and caches live in. `conf_path`: the cluster's `ceph.conf`; absent, Ceph's own search path, which finds `/etc/ceph/ceph.conf`. `user`: the RADOS identity billet connects as, without the `client.` prefix; `billet` by default, and `admin` is refused because an admin key can delete a pool. `keyring_path`: that identity's keyring; absent, Ceph's search path, which finds `/etc/ceph/ceph.client.<user>.keyring`.
+`image_pool` and `cache_pool` (both required): the RBD pools guest images live in, and caches and every running guest's root disk, so `cache_pool` is not disposable while guests run. `conf_path`: the cluster's `ceph.conf`; absent, Ceph's own search path, which finds `/etc/ceph/ceph.conf`. `user`: the RADOS identity billet connects as, without the `client.` prefix; `billet` by default, and `admin` is refused because an admin key can delete a pool. `keyring_path`: that identity's keyring; absent, Ceph's search path, which finds `/etc/ceph/ceph.client.<user>.keyring`.
 
 ### `node.tart` (optional)
 
@@ -164,7 +164,7 @@ The per-sample series a node reports with each job records the wall time of its 
 
 ### `node.codebuild` (required for codebuild, refused otherwise)
 
-`region` (required), `endpoint`, `project` (required; billet's alone), `fleet_arn` (reserved capacity; the only route to macOS; untrusted work is refused with it set), `environment_type` (`LINUX_CONTAINER`, `ARM_CONTAINER`, `LINUX_GPU_CONTAINER`, `LINUX_EC2`, `ARM_EC2`, `MAC_ARM`), `compute_types` (ordered, most preferred first; each a `type` such as `BUILD_GENERAL1_MEDIUM`, its `vcpu`, `memory` and `price_usd_per_hour`, and for an `arch` the environment does not decide, `arch`), `accept_external_build_ceiling` (must be `true`: it says you accept that CodeBuild ends a build after 36 hours, or after 8 hours queued, which billet cannot change; absent is a refusal), `build_timeout_minutes` (5 to 2160, the maximum when absent), `queued_timeout_minutes` (5 to 480, the maximum when absent), `jit_parameter_path` (required: the SSM Parameter Store path each build's one-time runner registration is written under, and the only path the node's IAM policy may read or write), `jit_kms_key_id`, `log_group`, `privileged_mode`, `untrusted_vpc_id`, `untrusted_subnets`, `untrusted_security_group_ids` (all three or fork work is refused; refused beside `fleet_arn`).
+`region` (required), `endpoint`, `project` (required; billet's alone), `fleet_arn` (reserved capacity; the only route to macOS; untrusted work is refused with it set), `environment_type` (`LINUX_CONTAINER`, `ARM_CONTAINER`, `LINUX_GPU_CONTAINER`, `LINUX_EC2`, `ARM_EC2`, `MAC_ARM`), `compute_types` (ordered, most preferred first; each a `type` such as `BUILD_GENERAL1_MEDIUM`, its `vcpu`, `memory` and `price_usd_per_hour`, and no `arch`: the environment type decides it), `accept_external_build_ceiling` (must be `true`: it says you accept that CodeBuild ends a build after 36 hours, or after 8 hours queued, which billet cannot change; absent is a refusal), `build_timeout_minutes` (5 to 2160, the maximum when absent), `queued_timeout_minutes` (5 to 480, the maximum when absent), `jit_parameter_path` (required: the SSM Parameter Store path each build's one-time runner registration is written under; the node's role may only write and delete there, and the build's service role only read), `jit_kms_key_id`, `log_group`, `privileged_mode`, `untrusted_vpc_id`, `untrusted_subnets`, `untrusted_security_group_ids` (all three or fork work is refused; refused beside `fleet_arn`).
 
 ### `node.ebs_s3` (for an EC2 site's cache, or a Firecracker node on AWS metal)
 
@@ -191,7 +191,7 @@ On a `firecracker` node it is the store of a Firecracker host on an AWS metal in
 | `vcpu`, `memory` | the request; or `sizes` with `memory_per_vcpu` to expand a template into several tiers |
 | `minute_weight` | what one minute of this tier counts as in [`billet usage export`](usage-export.md), in minutes of a 2 vCPU Linux runner; a decimal above 0 and at most 1000, with at most three places, refused beside `sizes`. Absent, the vCPU charged over two. It reports and decides nothing |
 | `disk` | usable root capacity on Firecracker and EC2; ignored by Docker |
-| `shm`, `buildkit_cache_mount_limit` | the size of `/dev/shm` (raise it for Chromium or PostgreSQL in a job; absent, the backend's own default), and the most one BuildKit `RUN --mount=type=cache` may hold before it is trimmed (`20GiB` by default) |
+| `shm`, `buildkit_cache_mount_limit` | the size of `/dev/shm` for a docker container (raise it for Chromium or PostgreSQL in a job; tart refuses it, and the other backends do not use it), and the most one BuildKit `RUN --mount=type=cache` may hold (`20GiB` by default): billet's `stop-docker-builder` action removes a larger one after the job, on a builder its `setup-docker-builder` made |
 | `image` | a Firecracker image `name@generation` or `name@verified` (a bare name is refused), an AMI id, a container image, or a tart OCI reference or local VM name, either of which may end `@verified` to boot only a copy of what `billet images verify` booted on that node ([ADR-021](decisions/adr-021-tart-images-verified-not-published.md), never beside a digest, and `billet check` refuses it while a registered host predates wire 41); never one beginning with `-`, which a backend's command line would read as an option |
 | `command` | the guest command; `command-missing` is a conclusive launch failure |
 | `logs.keep` | keep this tier's jobs' step logs on the node that ran them and index them for `billet logs search` (default false). Linux Firecracker only, with no other backend: that guest runs the agent that reads them, and a tier that asks elsewhere is refused. A log is as sensitive as its workflow makes it, so this is off unless a tier says ([ADR-031](decisions/adr-031-job-logs.md)) |
@@ -201,7 +201,7 @@ On a `firecracker` node it is the store of a Firecracker host on an AWS metal in
 | `cache_scope` | the static repository (`owner`, `repository`) a tier's caches are scoped to, and for a trusted Actions cache the `workflow_ref` its runner group admits; a repository target supplies it |
 | `intercept` | the deprecated spelling of `cache.actions.enabled`; refused beside `cache.actions` |
 | `network` | what the tier asks of its guests' network; see [`tiers[].network`](#tiersnetwork). Without it the tier is open, as a tier always was |
-| `max_concurrent`, `reserved` | the most of this tier's jobs that run at once (absent: as many as capacity allows; a macOS tier's defaults to what its hosts permit between them), and how many jobs' worth of capacity is held back for this tier whenever it is not using it, which other tiers then cannot use (`0` by default) |
+| `max_concurrent`, `reserved` | the most of this tier's leases open at once, counting a job starting, running or being torn down (absent: as many as capacity allows; a macOS tier's defaults to what its hosts permit between them), and how many jobs' worth of capacity is held back for this tier whenever it is not using it, which other tiers then cannot use (`0` by default) |
 | `retry` | `disrupted`, 0 to 5, default 0: how many times billet asks GitHub to re-run a workflow run whose job on this tier it proved its own infrastructure ended. See [Re-running a job billet ended](../operating/status-and-leases.md#re-running-a-job-billet-ended). `stranded`, default false: recover a job of this tier GitHub stopped offering after billet's launch for it started nothing, by cancelling its run and re-running the run's failed jobs, once per run and only while nothing of the run is running; false only reports it. See [ADR-029's amendment](decisions/adr-029-rerunning-disrupted-jobs.md#amendment-2026-11-22-recovering-a-job-github-stopped-offering). Either needs the App to hold `actions: write` |
 | `warm_pool` | refused when non-zero; no backend implements it |
 
@@ -219,7 +219,7 @@ network:
 
 ### `tiers[].cache`
 
-Everything here is optional; [Build caches](../operating/build-caches.md) explains each cache. A cache on by default that the tier cannot have (the Actions, Git, Bazel, Go and npm caches need a Linux tier on Firecracker or EC2) is off; one a tier turns on explicitly is refused where it cannot run.
+Everything here is optional; [Build caches](../operating/build-caches.md) explains each cache. A cache on by default that the tier cannot have (the Actions, Git, Bazel, Go and npm caches need a Linux tier with exactly one provider, Firecracker or EC2) is off; one a tier turns on explicitly is refused where it cannot run.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -237,7 +237,7 @@ A `max_size` is at most `100GiB`, and a baseline larger than a tier's ceiling is
 
 ## `nodes`
 
-Per-host policy, not a roster: `name`, `provider` (decides only whether an unpinned tier could land here), `guest_os` allowlist, `macos_vm_limit` (how many macOS guests the host may run at once: Apple's two by default on a Mac you own; required on a node a macOS tier pins that reaches macOS through a managed fleet, such as CodeBuild's, set to that fleet's capacity). `macos_vm_limit > 0` beside an allowlist excluding macOS is refused.
+Per-host policy, not a roster: `name`, `provider` (decides only whether an unpinned tier could land here), `guest_os` allowlist, `macos_vm_limit` (how many macOS guests the host may run at once: Apple's two by default on a Mac you own; required on a node that reaches macOS through a managed fleet, such as CodeBuild's, when any macOS tier can land on it, pinned or not, set to that fleet's capacity). `macos_vm_limit > 0` beside an allowlist excluding macOS is refused.
 
 ## `sites`
 

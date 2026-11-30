@@ -712,8 +712,9 @@ node:
 
     # THE UIDS THE JAILER DROPS EACH VMM TO, one per microVM, before it reads
     # anything an operator or a job wrote, so no two guests share an account and
-    # none is root. The range sits above every uid a distribution or user
-    # namespaces hand out; nothing has to be created for it.
+    # none is root. Nothing has to be created for them, but the range must not
+    # overlap the host's accounts or the subordinate uids in /etc/subuid, which
+    # `useradd` hands out from 100000 in blocks of 65536.
     #
     # jail_uid_min: 900000
     # jail_uid_count: 1024
