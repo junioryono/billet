@@ -2535,7 +2535,7 @@ func TestTheGuestImageWorkflowsSeamWithTheReleaseTreeIsFrozen(t *testing.T) {
 		"SOURCE_SHA":                                   true,
 		// OPTIONAL ACROSS THE SEAM (#993): a tree that does not read it asks GitHub's
 		// API anonymously, as every tree before it did.
-		"BILLET_GITHUB_API_TOKEN": true,
+		"BILLET_GITHUB_API_TOKEN_FILE": true,
 	}
 	got := map[string]bool{}
 	for k := range scripts {

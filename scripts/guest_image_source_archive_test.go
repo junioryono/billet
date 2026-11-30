@@ -26,7 +26,8 @@ import (
 // releases and kernel.org at once: it serves each file at its path, answers 404
 // for anything else, and records what was asked for. A held path sends its length
 // and its first bytes and then nothing more, as a stalled transfer does; a silent
-// one answers nothing at all to its first requests.
+// one answers nothing at all to its first requests; a cut one declares its whole
+// length to its first requests and ends after the bytes it is cut at.
 type sourceServer struct {
 	*httptest.Server
 
@@ -35,12 +36,14 @@ type sourceServer struct {
 	asked  []string
 	held   map[string]int
 	silent map[string]int
+	cut    map[string][2]int
+	broken map[string]int
 }
 
 func newSourceServer(t *testing.T) *sourceServer {
 	t.Helper()
 
-	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}}
+	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}, cut: map[string][2]int{}, broken: map[string]int{}}
 	// RELEASED BEFORE THE SERVER CLOSES, which waits for every handler.
 	release := make(chan struct{})
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -51,6 +54,19 @@ func newSourceServer(t *testing.T) *sourceServer {
 		quiet := s.silent[r.URL.Path] > 0
 		if quiet {
 			s.silent[r.URL.Path]--
+		}
+		broken := s.broken[r.URL.Path] > 0
+		if broken {
+			s.broken[r.URL.Path]--
+		}
+		cut, short := s.cut[r.URL.Path]
+		if short {
+			cut[0]--
+			if cut[0] <= 0 {
+				delete(s.cut, r.URL.Path)
+			} else {
+				s.cut[r.URL.Path] = cut
+			}
 		}
 		s.mu.Unlock()
 		if quiet {
@@ -63,6 +79,25 @@ func newSourceServer(t *testing.T) *sourceServer {
 		}
 		if !ok {
 			http.NotFound(w, r)
+
+			return
+		}
+		if short {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			fmt.Fprint(w, body[:cut[1]])
+
+			return
+		}
+		// A CHUNKED ANSWER THAT ENDS INSIDE ITS FIRST CHUNK, which no Go handler can
+		// write through the ResponseWriter, so the connection is taken and written raw.
+		if broken {
+			conn, buf, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			fmt.Fprint(buf, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40\r\nhalf")
+			_ = buf.Flush()
 
 			return
 		}
@@ -92,6 +127,21 @@ func (s *sourceServer) hold(path string, sent int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.held[path] = sent
+}
+
+// shorten makes PATH end after its first AT bytes in its next N answers, each
+// declaring the whole length.
+func (s *sourceServer) shorten(path string, n, at int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cut[path] = [2]int{n, at}
+}
+
+// breakChunks makes PATH's next N answers chunked and ended inside their first chunk.
+func (s *sourceServer) breakChunks(path string, n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.broken[path] = n
 }
 
 // quiet makes PATH answer nothing to its next N requests.
@@ -945,22 +995,18 @@ func TestTheSourceFetchFailsAtItsDeadlineNamingWhatItWasFetching(t *testing.T) {
 	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
 	fx.srv.hold(path, 5)
 	began := time.Now()
+	// NO PROGRESS LINE in the run, so what names the stalled transfer is the deadline.
 	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
-		"BILLET_SOURCES_DEADLINE=3", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=1")
+		"BILLET_SOURCES_DEADLINE=3", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=3600")
 	took := time.Since(began)
-	if ok {
-		t.Fatalf("a stalled fetch succeeded:\n%s", output)
+	if ok || strings.Contains(output, "Traceback") {
+		t.Fatalf("a stalled fetch succeeded, or failed by an exception:\n%s", output)
 	}
-	for _, want := range []string{
-		"passed its deadline of 0 minutes with",
-		"still fetching:",
-		"hello 2.10-3: " + fx.srv.URL + path + ", 5 bytes in",
-		// THE PROGRESS LINE, before the deadline, names it too.
-		"sources done after 0 minutes; fetching:",
-	} {
-		if !strings.Contains(output, want) {
-			t.Errorf("the fetch's output does not say %q:\n%s", want, output)
-		}
+	banner := strings.Index(output, "passed its deadline of 0 minutes with")
+	named := strings.Index(output, "hello 2.10-3: "+fx.srv.URL+path+", 5 bytes in")
+	if banner < 0 || named < banner || !strings.Contains(output, "still fetching:") ||
+		strings.Contains(output, "sources done after") {
+		t.Errorf("the deadline did not name the stalled transfer after its banner:\n%s", output)
 	}
 	// A GUARD, NOT THE CONDITION: a fetcher that waited on its blocked worker would
 	// run until the test's own context ends it.
@@ -980,7 +1026,7 @@ func TestASilentAnswerIsAskedAgainAfterItsTimeout(t *testing.T) {
 	fx.srv.quiet(path, 1)
 	began := time.Now()
 	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
-		"BILLET_SOURCES_TIMEOUT=1", "BILLET_SOURCES_DEADLINE=120")
+		"BILLET_SOURCES_TIMEOUT=1", "BILLET_SOURCES_DEADLINE=120", "BILLET_SOURCES_PROGRESS=0.4")
 	// A GUARD, NOT THE CONDITION: a fetcher that ignored its timeout would wait on the
 	// silent answer for as long as the server held it.
 	if took := time.Since(began); took > 60*time.Second {
@@ -1003,5 +1049,70 @@ func TestASilentAnswerIsAskedAgainAfterItsTimeout(t *testing.T) {
 	fx.srv.mu.Unlock()
 	if asked != 2 {
 		t.Errorf("the silent file was asked for %d times, want 2", asked)
+	}
+	// THE PROGRESS LINE NAMES WHAT IS IN FLIGHT, the silent transfer among it.
+	if !strings.Contains(output, "sources done after 0 minutes; fetching:") ||
+		!strings.Contains(output, "hello 2.10-3: "+fx.srv.URL+path+", 0 bytes in") {
+		t.Errorf("no progress line named the silent transfer:\n%s", output)
+	}
+}
+
+// A CHUNKED ANSWER BROKEN OFF IS A FAILED ATTEMPT, ASKED FOR AGAIN: http.client
+// raises its own protocol error for one, which the fetcher retries as it does a
+// dropped connection, rather than letting it end the run, or the deadline's watch.
+func TestABrokenChunkedAnswerIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.breakChunks(path, 1)
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+	if !ok || strings.Contains(output, "Traceback") {
+		t.Fatalf("a fetch whose first answer was broken off failed:\n%s", output)
+	}
+	got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz"))
+	if err != nil || string(got) != "hello upstream" {
+		t.Fatalf("the retried file holds %q (%v)", got, err)
+	}
+}
+
+// A DESCRIPTION CUT SHORT IS ASKED FOR AGAIN, NEVER READ AS A SHORTER ONE: a .dsc
+// whose answer ends after its first checksum row, though it declared more, still
+// parses, and would name one file of two; the fetcher refuses the short body as a
+// failed attempt, asks again, and fetches both.
+func TestADescriptionCutShortIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	dsc := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10-3.dsc"
+	fx.srv.mu.Lock()
+	body := fx.srv.files[dsc]
+	fx.srv.mu.Unlock()
+	rows := strings.Index(body, "Checksums-Sha256:\n")
+	first := strings.Index(body[rows+len("Checksums-Sha256:\n"):], "\n")
+	if rows < 0 || first < 0 {
+		t.Fatalf("the fixture's .dsc has no checksum rows:\n%s", body)
+	}
+	fx.srv.shorten(dsc, 1, rows+len("Checksums-Sha256:\n")+first+1)
+
+	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+	if !ok {
+		t.Fatalf("a fetch whose first .dsc was cut short failed:\n%s", output)
+	}
+	for _, name := range []string{"hello_2.10-3.debian.tar.xz", "hello_2.10.orig.tar.gz"} {
+		if _, err := os.Stat(filepath.Join(out, "hello_2.10-3", name)); err != nil {
+			t.Errorf("%s was not fetched after its .dsc was cut short: %v\n%s", name, err, output)
+		}
+	}
+	asked := 0
+	fx.srv.mu.Lock()
+	for _, p := range fx.srv.asked {
+		if p == dsc {
+			asked++
+		}
+	}
+	fx.srv.mu.Unlock()
+	if asked != 2 {
+		t.Errorf("the cut .dsc was asked for %d times, want 2", asked)
 	}
 }

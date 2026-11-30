@@ -45,7 +45,9 @@
 #                            a file holding a token GitHub's API accepts, which
 #                            prepare:github-api-credentials gives the template's curl
 #                            for api.github.com alone (optional: without one the
-#                            template asks anonymously, 60 times an hour per address)
+#                            template asks anonymously, 60 times an hour per address);
+#                            its directory must be private and on a tmpfs, because the
+#                            curl configuration is staged beside it
 #   BILLET_RI_GITHUB_DIR     where in the target that credential lives (default
 #                            /run/billet-ri/github; tests only)
 #   BILLET_GITHUB_API        the API's base URL (default https://api.github.com;
@@ -99,6 +101,7 @@ github_token_file=${BILLET_RI_GITHUB_TOKEN_FILE:-}
 github_dir=${BILLET_RI_GITHUB_DIR:-/run/billet-ri/github}
 github_api=${BILLET_GITHUB_API:-https://api.github.com}
 github_staged=""
+github_stage=""
 # A TOKEN NAMED AND NOT THERE IS REFUSED NOW, not asked about an hour in: a build
 # given one expects its lookups answered with it.
 if [ -n "$github_token_file" ] && [ ! -r "$github_token_file" ]; then
@@ -223,12 +226,13 @@ prepare_grub_absent() {
 # jobs was refused at step 60 (403, run 46353230041, #993). With a token given,
 # the template's curl answers api.github.com with it: a netrc naming that host
 # alone, found through a .curlrc in CURL_HOME, which the environment wrapper
-# exports to root's steps. No upstream byte changes.
+# is told to export to root's steps, and to no other. No upstream byte changes.
 #
 # ON A tmpfs IN THE TARGET, PROVED, never on the image's disk: a file written there
-# and removed would still be in the published image's free blocks. The template's
-# reboot ends the boot it lives in, and no step after it asks the API (a placement
-# test holds that); the last step removes it in any case.
+# and removed would still be in the published image's free blocks. It is removed
+# before the first step run as runner, whom the template gives passwordless sudo,
+# and no step from there on asks the API (a placement test holds that); the
+# runner's exit removes it whatever happened.
 #
 # ASKED ONCE BEFORE ANYTHING RUNS: a token GitHub refuses, or one curl did not
 # send, fails the build at its first step rather than at the first lookup an hour
@@ -238,7 +242,7 @@ prepare_github_api_credentials() {
 		echo "no GitHub API token was given: the template asks GitHub's API anonymously, 60 times an hour per address"
 		return 0
 	fi
-	local fs answer code body limit remaining reset
+	local fs answer code body verdict limit remaining reset value
 	if ! fs=$(target exec sh -c 'mkdir -p -m 0700 -- "$1" && stat -f -c %T -- "$1"' sh "$github_dir"); then
 		echo "could not tell what filesystem $github_dir is on in the target, so the token is not written there" >&2
 		return 1
@@ -247,15 +251,23 @@ prepare_github_api_credentials() {
 		echo "$github_dir is on ${fs:-an unnamed filesystem} in the target, not a tmpfs, and the token would be written into the image" >&2
 		return 1
 	fi
-	mkdir -p "$staging/github"
-	"$here/github-api-credentials.sh" "$github_token_file" "$staging/github" "$github_dir" || return 1
-	target copy-in "$staging/github/netrc" "$github_dir/netrc" &&
-		target copy-in "$staging/github/.curlrc" "$github_dir/.curlrc" &&
-		target exec chmod 0600 -- "$github_dir/netrc" "$github_dir/.curlrc" || return 1
-	rm -f "$staging/github/netrc" "$staging/github/.curlrc"
+	# STAGED BESIDE THE TOKEN, on the tmpfs its giver keeps it on: this machine's
+	# /tmp may be a disk, which would keep what was removed from it.
+	if ! github_stage=$(mktemp -d "$(dirname -- "$github_token_file")/runner.XXXXXX"); then
+		echo "could not make a directory beside the token file to stage its configuration in" >&2
+		return 1
+	fi
+	"$here/github-api-credentials.sh" "$github_token_file" "$github_stage" "$github_dir" || return 1
+	# OWNED BEFORE THE FIRST COPY, so the exit removes a half-made credential too.
 	github_staged=1
+	target copy-in "$github_stage/netrc" "$github_dir/netrc" &&
+		target copy-in "$github_stage/.curlrc" "$github_dir/.curlrc" &&
+		target exec chmod 0600 -- "$github_dir/netrc" "$github_dir/.curlrc" || return 1
+	rm -rf -- "$github_stage"
+	github_stage=""
 
-	if ! answer=$(target exec "$with_environment" curl -sS -w '\n%{http_code}' -- "$github_api/rate_limit"); then
+	if ! answer=$(target exec "$with_environment" "--curl-home=$github_dir" \
+		curl -sS --connect-timeout 20 --max-time 60 -w '\n%{http_code}' -- "$github_api/rate_limit"); then
 		echo "could not ask $github_api/rate_limit whether GitHub accepts the token" >&2
 		return 1
 	fi
@@ -266,21 +278,40 @@ prepare_github_api_credentials() {
 	401) echo "GitHub's API refused the token given (HTTP 401)" >&2 && return 1 ;;
 	*) echo "$github_api/rate_limit answered HTTP $code, so whether GitHub accepts the token is not known" >&2 && return 1 ;;
 	esac
-	limit=$(jq -r '.resources.core.limit // empty' <<<"$body" 2>/dev/null) || limit=""
-	remaining=$(jq -r '.resources.core.remaining // empty' <<<"$body" 2>/dev/null) || remaining=""
-	reset=$(jq -r '.resources.core.reset // empty' <<<"$body" 2>/dev/null) || reset=""
-	case "$limit" in
-	'' | *[!0-9]*)
+	# JUDGED IN jq, where any number compares: the shell's test errs on one too large,
+	# and an error in a condition reads as false. AN ANONYMOUS CALLER'S LIMIT IS 60,
+	# so an answer of that is a token curl did not send.
+	verdict=$(jq -r '.resources.core as $c
+		| if ($c.limit | type) != "number" then "unknown"
+		elif $c.limit <= 60 then "anonymous \($c.limit)"
+		else "sent \($c.limit) \($c.remaining) \($c.reset)" end' <<<"$body" 2>/dev/null) || verdict=unknown
+	read -r verdict limit remaining reset <<<"$verdict"
+	# WHAT IS PRINTED IS DIGITS, or a question mark: the answer is GitHub's text.
+	for value in limit remaining reset; do
+		case "${!value:-}" in
+		'' | *[!0-9]*) printf -v "$value" '?' ;;
+		esac
+	done
+	case "$verdict" in
+	sent) ;;
+	anonymous)
+		echo "$github_api answered with an anonymous caller's limit ($limit an hour): the token was not sent" >&2
+		return 1
+		;;
+	*)
 		echo "$github_api/rate_limit answered without a limit, so whether the token was sent is not known" >&2
 		return 1
 		;;
 	esac
-	# AN ANONYMOUS CALLER'S LIMIT IS 60: an answer of that is a token curl did not send.
-	if [ "$limit" -le 60 ]; then
-		echo "$github_api answered with an anonymous caller's limit ($limit an hour): the token was not sent" >&2
-		return 1
-	fi
-	echo "GitHub's API answers the template with the token given: $limit an hour, ${remaining:-?} left, resetting at ${reset:-?}"
+	echo "GitHub's API answers the template with the token given: $limit an hour, $remaining left, resetting at $reset"
+}
+
+# forget_github_credentials removes the credential from the target, before the
+# first step run as runner and at the end.
+forget_github_credentials() {
+	[ -n "$github_staged" ] || return 0
+	target exec rm -rf -- "$github_dir" || return 1
+	github_staged=""
 }
 
 # replace_upstream_line replaces the line of FILE that is exactly OLD with NEW.
@@ -380,7 +411,15 @@ ENTRIES
 prepares=" waagent-conf docker-daemon build-user system-tests-virtio system-tests-rootflags apt-tests-two-mirrors grub-absent codeql-per-deployment components-per-deployment github-api-credentials "
 
 staging=$(mktemp -d)
-trap 'rm -rf "$staging"' EXIT
+# THE CREDENTIAL GOES WHATEVER HAPPENED: a refused prepare, a failed step or a
+# signal leaves neither its staged copy nor the target's.
+on_exit() {
+	[ -z "$github_stage" ] || rm -rf -- "$github_stage"
+	[ -z "$github_staged" ] || target exec rm -rf -- "$github_dir" ||
+		echo "run-runner-images: could not remove the GitHub API credential from $github_dir in the target" >&2
+	rm -rf "$staging"
+}
+trap on_exit EXIT
 
 # THE DIFFERENCE LIST IS READ WHOLE BEFORE ANYTHING RUNS, so an entry naming a step
 # the plan no longer has, or a prepare this script does not implement, stops the
@@ -526,6 +565,15 @@ target exec mkdir -p /var/tmp/billet-ri
 with_environment=/var/tmp/billet-ri/with-environment
 cat >"$staging/with-environment" <<'WRAPPER'
 #!/bin/sh
+# --curl-home=DIR: the step asks GitHub's API with the build's token, from DIR. Said
+# by the runner for each step it means, never inferred from what DIR holds.
+curl_home=
+case "${1:-}" in
+--curl-home=*)
+	curl_home=${1#--curl-home=}
+	shift
+	;;
+esac
 file=${BILLET_RI_ENVIRONMENT:-/etc/environment}
 reader=${BILLET_RI_ENVIRONMENT_READER:-/var/tmp/billet-ri/pam-environment.awk}
 if [ -e "$file" ]; then
@@ -540,11 +588,8 @@ if [ -e "$file" ]; then
 	done <"$normalized"
 	rm -f "$normalized"
 fi
-# GITHUB'S API WITH THE BUILD'S TOKEN, for a step that can read it: the
-# credential is root's, so a step run as runner asks anonymously, as it did.
-github=${BILLET_RI_GITHUB_DIR:-/run/billet-ri/github}
-if [ -r "$github/.curlrc" ]; then
-	export CURL_HOME="$github"
+if [ -n "$curl_home" ]; then
+	export CURL_HOME="$curl_home"
 fi
 exec "$@"
 WRAPPER
@@ -574,7 +619,9 @@ while IFS= read -r step <&3; do
 		echo "skipped: $reason"
 		continue
 	fi
-	for name in $(lookup "$prepare_steps" "$id"); do
+	# READ APART FROM THE LOOP, where a failed read would be no prepares at all.
+	names=$(lookup "$prepare_steps" "$id") || fail "step $n $id: could not read its prepares"
+	for name in $names; do
 		echo "prepare $name"
 		"prepare_${name//-/_}" || fail "step $n $id: prepare $name failed"
 	done
@@ -634,37 +681,56 @@ while IFS= read -r step <&3; do
 		done < <(jq -r '(.env // {}) | to_entries[] | "\(.key)=\(.value)"' <<<"$step")
 
 		execute=$(jq -r .execute <<<"$step")
+		# ROOT'S STEPS ASK GITHUB'S API WITH THE TOKEN while it is staged. A step run as
+		# runner never does, and the credential leaves the target before the first:
+		# the template gives runner passwordless sudo, and runs a downloaded installer
+		# as it.
+		with=("$with_environment")
+		[ -z "$github_staged" ] || with+=("--curl-home=$github_dir")
 		case "$execute" in
-		root) command=("$with_environment" "${env[@]}" "$remote") ;;
-		root-pwsh) command=("$with_environment" "${env[@]}" pwsh -f "$remote") ;;
-		user) command=(runuser -u runner -- "$with_environment" "${env[@]}" "$remote") ;;
+		root) command=("${with[@]}" "${env[@]}" "$remote") ;;
+		root-pwsh) command=("${with[@]}" "${env[@]}" pwsh -f "$remote") ;;
+		user)
+			forget_github_credentials ||
+				fail "step $n $id: could not remove the GitHub API credential before a step run as runner"
+			command=(runuser -u runner -- "$with_environment" "${env[@]}" "$remote")
+			;;
 		*) fail "step $n $id: an execute kind the runner does not know: $execute" ;;
 		esac
 		# A RETRIED STEP RUNS AGAIN ONLY FROM WHERE IT STARTED. Its difference says why
 		# what it writes may be written twice; /etc/environment is the one file a
 		# step appends to, so an attempt that changed it and then failed is not run
 		# again, and one whose /etc/environment cannot be read is not either.
+		#
+		# ONE BASELINE, TAKEN BEFORE THE FIRST ATTEMPT, and asked again just before each
+		# retry as well as just after the failure: a driver that lost its attempt may
+		# not have ended it, and what it writes in the wait is seen before the next.
+		retried=$(lookup "$retries" "$id") || fail "step $n $id: could not read whether it is retried"
 		attempts=1
-		[ -z "$(lookup "$retries" "$id")" ] || attempts=3
+		[ -z "$retried" ] || attempts=3
 		attempt=1
+		baseline=""
+		if [ "$attempts" -gt 1 ]; then
+			baseline=$(target exec cksum /etc/environment) ||
+				fail "step $n $id: could not read /etc/environment before an attempt it may retry"
+		fi
 		while :; do
-			before=""
-			if [ "$attempts" -gt 1 ]; then
-				before=$(target exec cksum /etc/environment) ||
-					fail "step $n $id: could not read /etc/environment before an attempt it may retry"
-			fi
 			status=0
 			target exec "${command[@]}" || status=$?
 			[ "$status" -ne 0 ] || break
 			[ "$attempts" -gt 1 ] || fail "step $n $id failed with status $status"
 			[ "$attempt" -lt "$attempts" ] ||
 				fail "step $n $id failed with status $status on each of its $attempts attempts"
-			after=$(target exec cksum /etc/environment) ||
+			now=$(target exec cksum /etc/environment) ||
 				fail "step $n $id failed with status $status, and /etc/environment could not be read to tell whether a retry starts where it did"
-			[ "$after" = "$before" ] ||
+			[ "$now" = "$baseline" ] ||
 				fail "step $n $id failed with status $status after changing /etc/environment, so a retry would not start where this attempt did"
 			echo "step $n $id failed with status $status on attempt $attempt of $attempts; retrying"
 			[ "${BILLET_RI_NO_PAUSE:-}" = 1 ] || sleep 30
+			now=$(target exec cksum /etc/environment) ||
+				fail "step $n $id: /etc/environment could not be read before its retry"
+			[ "$now" = "$baseline" ] ||
+				fail "step $n $id: /etc/environment changed while its retry waited, so an attempt may still be running"
 			attempt=$((attempt + 1))
 		done
 		;;
@@ -675,11 +741,9 @@ done 3< <(jq -c '.[]' "$plan")
 # EVERY STEP WAS REACHED, which is what "the template ran" means.
 [ "$n" -eq "$total" ] || fail "reached $n of the plan's $total steps"
 
-# THE TOKEN GOES WITH THE TEMPLATE: the template's reboot has already emptied the
-# tmpfs it was on, and whatever the target runs next asks nothing of GitHub's API.
-if [ -n "$github_staged" ]; then
-	target exec rm -rf -- "$github_dir" || fail "could not remove the GitHub API credential from $github_dir"
-fi
+# THE TOKEN GOES WITH THE TEMPLATE, if a template with no step run as runner left
+# it: whatever the target runs next asks nothing of GitHub's API.
+forget_github_credentials || fail "could not remove the GitHub API credential from $github_dir"
 
 # THE GRUB STAND-IN REMOVES ITSELF WHEN CALLED, so one still present means the
 # step it was placed for no longer calls update-grub and the image would ship it.

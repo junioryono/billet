@@ -465,9 +465,10 @@ func preparesInPlace(t *testing.T, scope, template string) {
 	}
 
 	// THE GITHUB API CREDENTIAL IS IN PLACE BEFORE THE FIRST STEP THAT ASKS GITHUB'S
-	// API, through a helper the step sources or a curl of its own, and no reboot,
-	// which empties the tmpfs it is on, comes between it and any step that asks
-	// (#993). A guest's alone: an AMI builder is given no token.
+	// API, through a helper the step sources or a curl of its own, and no step that
+	// asks comes after a reboot, which empties the tmpfs it is on, or at or after
+	// the first step run as runner, before which the runner removes it (#993). A
+	// guest's alone: an AMI builder is given no token.
 	asks := regexp.MustCompile(`api\.github\.com|resolve_github_release_asset_url|get_github_releases_by_version|get_checksum_from_github_release`)
 	credentials := preparedOn["github-api-credentials"]
 	if !guest {
@@ -475,7 +476,7 @@ func preparesInPlace(t *testing.T, scope, template string) {
 			t.Errorf("%s: prepare:github-api-credentials applies here, and only a guest builder is given a token", scope)
 		}
 	} else {
-		prepared, rebooted, askers := -1, false, 0
+		prepared, rebooted, asRunner, askers := -1, false, false, 0
 		for i := range plan {
 			if prepared < 0 && credentials[plan[i].ID] {
 				prepared = i
@@ -483,14 +484,21 @@ func preparesInPlace(t *testing.T, scope, template string) {
 			if prepared >= 0 && plan[i].Reboots {
 				rebooted = true
 			}
+			if plan[i].Execute == "user" && skipped[plan[i].ID] == "" {
+				asRunner = true
+			}
 			if !asks.MatchString(texts[i]) {
 				continue
 			}
 			askers++
-			if prepared < 0 {
+			switch {
+			case prepared < 0:
 				t.Errorf("%s: step %s asks GitHub's API before prepare:github-api-credentials", scope, plan[i].ID)
-			} else if rebooted {
+			case rebooted:
 				t.Errorf("%s: step %s asks GitHub's API after a reboot emptied the credential's tmpfs", scope, plan[i].ID)
+			case asRunner:
+				t.Errorf("%s: step %s asks GitHub's API after the first step run as runner, before which the credential goes",
+					scope, plan[i].ID)
 			}
 		}
 		if askers == 0 {

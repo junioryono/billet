@@ -22,10 +22,12 @@
 # `-` (2026-11-30), so that is the alphabet.
 #
 # Environment:
-#   BILLET_GITHUB_API   the API's base URL (default https://api.github.com); its
-#                       host is the machine the netrc names (tests point it at a
-#                       local server)
+#   BILLET_GITHUB_API   the API's base URL: https://api.github.com (the default), or
+#                       http://127.0.0.1:PORT for a test's stand-in. Nothing else is
+#                       accepted, so no setting can name another recipient.
 set -euo pipefail
+# NO TRACE: an inherited xtrace would print the token's expansion.
+set +x
 
 fail() {
 	echo "github-api-credentials: $*" >&2
@@ -36,11 +38,16 @@ fail() {
 token_file=$1 dir=$2 seen_as=$3
 
 api=${BILLET_GITHUB_API:-https://api.github.com}
-host=${api#*://}
-host=${host%%/*}
-host=${host%%:*}
-case "$host" in
-'' | *[!A-Za-z0-9.-]*) fail "BILLET_GITHUB_API names no host this can write a netrc for" ;;
+case "$api" in
+https://api.github.com) host=api.github.com ;;
+http://127.0.0.1:*)
+	host=127.0.0.1
+	port=${api#http://127.0.0.1:}
+	case "$port" in
+	'' | *[!0-9]*) fail "BILLET_GITHUB_API is neither GitHub's API nor a local stand-in" ;;
+	esac
+	;;
+*) fail "BILLET_GITHUB_API is neither GitHub's API nor a local stand-in" ;;
 esac
 case "$seen_as" in
 /*) ;;
@@ -51,6 +58,8 @@ case "$seen_as" in
 esac
 
 [ -r "$token_file" ] || fail "cannot read the token file"
+# NEVER EXPORTED, whatever the caller exported under the same name.
+declare +x token
 token=$(cat -- "$token_file") || fail "cannot read the token file"
 # NEVER QUOTED: what is wrong with it is said by its length and its alphabet alone.
 case "$token" in

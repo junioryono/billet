@@ -47,6 +47,7 @@ Environment, for tests only:
 
 import concurrent.futures
 import hashlib
+import http.client
 import os
 import re
 import shutil
@@ -133,7 +134,7 @@ def retried(url, read):
         except urllib.error.HTTPError as e:
             if e.code in (403, 404, 410) or attempt == ATTEMPTS - 1:
                 raise Failure(f"{url}: HTTP {e.code}") from e
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
             if attempt == ATTEMPTS - 1:
                 raise Failure(f"{url}: {e}") from e
         finally:
@@ -141,6 +142,14 @@ def retried(url, read):
         time.sleep(delay)
         delay *= 2
     raise Failure(f"{url}: no answer")
+
+
+def whole_body(r):
+    """Refuse a body that ended before the length its answer declared: read1 answers
+    with an empty read at the end of what arrived, where read would have refused,
+    and a .dsc cut between its checksum rows still parses, naming fewer files."""
+    if r.length:
+        raise ConnectionError(f"the answer ended {r.length} bytes short of its declared length")
 
 
 def get(url):
@@ -151,6 +160,7 @@ def get(url):
         while chunk := r.read1(1 << 16):
             body += chunk
             IN_FLIGHT.received(len(chunk))
+        whole_body(r)
         return bytes(body)
 
     return retried(url, whole)
@@ -173,6 +183,7 @@ def save(directory, name, url, sha256, size=None):
                 length += len(chunk)
                 f.write(chunk)
                 IN_FLIGHT.received(len(chunk))
+        whole_body(r)
         return digest.hexdigest(), length
 
     got, length = retried(url, stream)
@@ -374,7 +385,9 @@ def main(argv):
             source, version = jobs[job]
             try:
                 fetched.append((source, version, job.result()))
-            except (Failure, OSError, ValueError) as e:
+            # ANY EXCEPTION IS THAT SOURCE'S FAILURE: one escaping this loop would end
+            # the deadline's watch, and the exit would then wait on the other workers.
+            except Exception as e:  # noqa: BLE001
                 failures.append(f"{'linux' if source == 'guest-kernel' else source} {version}: {e}")
     pool.shutdown(wait=False)
     if failures:

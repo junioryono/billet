@@ -33,13 +33,13 @@ set -euo pipefail
 export HOME=/root
 unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
 
-# A TOKEN GITHUB'S API ACCEPTS, READING PUBLIC DATA (optional; #993). GitHub's
-# template resolves releases through the API, 60 calls an hour per address when
-# anonymous, and a builder sharing its address was refused at step 60. Taken out of
-# the environment at once, as chroot keeps it: what holds it from here is a shell
-# variable no child inherits, then a file on a tmpfs, never the image.
-declare +x github_api_token="${BILLET_GITHUB_API_TOKEN:-}"
-unset BILLET_GITHUB_API_TOKEN
+# A FILE HOLDING A TOKEN GITHUB'S API ACCEPTS, READING PUBLIC DATA (optional;
+# #993). GitHub's template resolves releases through the API, 60 calls an hour per
+# address when anonymous, and a builder sharing its address was refused at step 60.
+# A PATH, NEVER THE TOKEN: chroot keeps the environment, and a process's first
+# environment stays readable in /proc whatever the shell unsets, so the token is
+# only ever in files, the image's never.
+GITHUB_API_TOKEN_FILE=${BILLET_GITHUB_API_TOKEN_FILE:-}
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
@@ -720,10 +720,10 @@ unmount_rootfs() {
 on_signal() {
 	local signal="$1"
 
+	forget_github_credentials
 	stop_runner_images
 	unmount_trial
 	unmount_rootfs
-	forget_github_credentials
 
 	trap - "$signal"
 	kill -s "$signal" $$
@@ -741,9 +741,13 @@ GITHUB_CREDENTIALS_RUN=/run
 # in, so neither writes it into the image or its trial copy. No token is a build
 # that asks GitHub's API anonymously, and says so.
 prepare_github_credentials() {
-	if [ -z "$github_api_token" ]; then
-		echo "no BILLET_GITHUB_API_TOKEN: the template and the trial completion ask GitHub's API anonymously, 60 times an hour per address"
+	if [ -z "$GITHUB_API_TOKEN_FILE" ]; then
+		echo "no BILLET_GITHUB_API_TOKEN_FILE: the template and the trial completion ask GitHub's API anonymously, 60 times an hour per address"
 		return 0
+	fi
+	if [ ! -r "$GITHUB_API_TOKEN_FILE" ]; then
+		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which cannot be read" >&2
+		return 1
 	fi
 	local fs
 	if ! fs=$(stat -f -c %T "$GITHUB_CREDENTIALS_RUN"); then
@@ -755,9 +759,9 @@ prepare_github_credentials() {
 		return 1
 	fi
 	GITHUB_CREDENTIALS=$(mktemp -d "$GITHUB_CREDENTIALS_RUN/billet-guest-github.XXXXXX") || return 1
-	# printf IS A BUILTIN, so the token is in no process's argv.
-	(umask 077 && printf '%s\n' "$github_api_token" >"$GITHUB_CREDENTIALS/token") || return 1
-	github_api_token=""
+	# COPIED, NEVER READ INTO THE SHELL: an expansion is what xtrace prints.
+	(umask 077 && cp -- "$GITHUB_API_TOKEN_FILE" "$GITHUB_CREDENTIALS/token" &&
+		chmod 0600 "$GITHUB_CREDENTIALS/token") || return 1
 	"$SCRIPT_DIR/github-api-credentials.sh" "$GITHUB_CREDENTIALS/token" "$GITHUB_CREDENTIALS" "$GITHUB_CREDENTIALS"
 }
 
@@ -823,7 +827,9 @@ unmount_under() {
 # rootfs is stopped before the rootfs is unmounted, and unmount_rootfs refuses when
 # that stop could not be proved; the sequence is stated once, here. A trial
 # completion mounts the finished image, never the rootfs, after both.
-trap 'stop_runner_images; unmount_trial; unmount_rootfs; forget_github_credentials' EXIT
+# THE TOKEN GOES FIRST: errexit holds in a trap, so a stop or an unmount that fails
+# ends it, and whatever came after would be left behind.
+trap 'forget_github_credentials; stop_runner_images; unmount_trial; unmount_rootfs' EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
