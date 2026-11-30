@@ -351,6 +351,14 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	candidates := slices.DeleteFunc(found, func(c string) bool { return isJWT(c) || slices.Contains(sent, c) })
 	credentialEcho := carriesAny(answer, sent)
 
+	// AN ERROR PAGE THAT IS NOT JSON is read for a credential byte by byte alone:
+	// unscannable, it would otherwise count as carrying one and lose its status.
+	if status != http.StatusCreated && !json.Valid(answer) {
+		credentialEcho = slices.ContainsFunc(sent, func(c string) bool {
+			return c != "" && bytes.Contains(answer, []byte(c))
+		})
+	}
+
 	// A BODY THAT BROKE OFF WAS NOT READ TO ITS END, whatever the scan of what
 	// arrived could say.
 	complete = complete && exchanged == nil
@@ -372,7 +380,8 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 			"not be read, so it could not be revoked and may live out its hour: %w", proof.Repository, exchanged)
 	case exchanged != nil:
 		return refuse("the answer broke off")
-	case status != http.StatusCreated && len(answer) > 0 && (credentialEcho || repeatsAKey(answer)):
+	case status != http.StatusCreated && len(answer) > 0 &&
+		(credentialEcho || (json.Valid(answer) && repeatsAKey(answer))):
 		// AN ANSWER THAT ECHOES A CREDENTIAL, OR SAYS TWO THINGS, decides nothing:
 		// neither a refusal nor a throttle is read from it.
 		return refuse(fmt.Sprintf("GitHub answered HTTP %d with a credential in it, or ambiguously", status))
@@ -563,7 +572,9 @@ func isJWT(value string) bool {
 // unshownAPIError is GitHub's refusal by its status and whether it was a throttle,
 // with none of its text: an answer that came with a credential could quote one.
 func unshownAPIError(status int, header http.Header, body []byte, message string) *APIError {
-	throttled := throttledBy(header)
+	// HEADERS SAY THROTTLE ONLY ON A STATUS A THROTTLE ANSWERS: the last request a
+	// budget allows carries a remaining of zero whatever it was answered.
+	throttled := (status == http.StatusForbidden || status == http.StatusTooManyRequests) && throttledBy(header)
 	if api, ok := errors.AsType[*APIError](apiError(status, body)); ok {
 		throttled = throttled || api.RateLimited
 	}
@@ -676,18 +687,23 @@ func skipRest(dec *json.Decoder) bool {
 	return true
 }
 
-// repeatsAKey reports whether an answer is ambiguous: an object anywhere in it
-// that names a field twice, under the folding encoding/json matches field names by
-// (Unicode simple folding, so the long s is an s), or anything but exactly one
-// document, or a body that cannot be read to its end. A typed decode keeps one of
-// two equal keys, so which grant it read would be the decoder's choice.
+// repeatsAKey reports whether an answer is ambiguous: an object anywhere in it that
+// names a field twice, or anything but exactly one document, or a body that cannot
+// be read to its end. A typed decode keeps one of two equal keys, so which grant it
+// read would be the decoder's choice. Where an object is decoded into a struct
+// (structPaths), two names are equal as encoding/json matches field names (Unicode
+// simple folding, so the long s is an s); everywhere else, a map's keys are data,
+// such as an organisation's custom property names, and only an exact repeat is one.
 func repeatsAKey(body []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 
 	type frame struct {
-		seen map[string]bool // nil for a list
-		key  bool            // an object's next token is a key
+		seen    map[string]bool // nil for a list
+		key     bool            // an object's next token is a key
+		path    string          // where the value sits, by folded field names
+		folded  bool            // a struct is decoded from this object
+		lastKey string          // the folded name of the field being read
 	}
 
 	var (
@@ -701,6 +717,23 @@ func repeatsAKey(body []byte) bool {
 		} else if top := stack[len(stack)-1]; top.seen != nil {
 			top.key = true
 		}
+	}
+
+	childPath := func() string {
+		if len(stack) == 0 {
+			return ""
+		}
+
+		top := stack[len(stack)-1]
+		if top.seen == nil {
+			return top.path + "[]"
+		}
+
+		if top.path == "" {
+			return top.lastKey
+		}
+
+		return top.path + "." + top.lastKey
 	}
 
 	for {
@@ -724,21 +757,32 @@ func repeatsAKey(body []byte) bool {
 			}
 
 			name, ok := tok.(string)
-			if !ok || top.seen[foldKey(name)] {
+			if !ok {
 				return true
 			}
 
-			top.seen[foldKey(name)] = true
+			seenAs := name
+			if top.folded {
+				seenAs = foldKey(name)
+			}
+
+			if top.seen[seenAs] {
+				return true
+			}
+
+			top.seen[seenAs] = true
 			top.key = false
+			top.lastKey = foldKey(name)
 
 			continue
 		}
 
 		switch tok {
 		case json.Delim('{'):
-			stack = append(stack, &frame{seen: map[string]bool{}, key: true})
+			path := childPath()
+			stack = append(stack, &frame{seen: map[string]bool{}, key: true, path: path, folded: structPaths[path]})
 		case json.Delim('['):
-			stack = append(stack, &frame{})
+			stack = append(stack, &frame{path: childPath()})
 		case json.Delim(']'):
 			stack = stack[:len(stack)-1]
 			valueDone()
@@ -747,6 +791,23 @@ func repeatsAKey(body []byte) bool {
 		}
 	}
 }
+
+// structPaths are where an answer billet reads is decoded into a struct, by field
+// names folded as foldKey folds them: the top of every answer, the repository's
+// owner, the permission's user and its flags, and each minted repository.
+var structPaths = func() map[string]bool {
+	paths := map[string]bool{}
+	for _, p := range []string{"", "owner", "user", "user.permissions", "repositories[]"} {
+		parts := strings.Split(p, ".")
+		for i := range parts {
+			parts[i] = foldKey(parts[i])
+		}
+
+		paths[strings.Join(parts, ".")] = true
+	}
+
+	return paths
+}()
 
 // foldKey is name with every letter replaced by the least of its simple-folding
 // orbit, so two names encoding/json would match are one key.
@@ -1044,7 +1105,7 @@ func (w WorkspaceTokens) get(ctx context.Context, endpoint, operation string) (i
 	// EVERY BEARER THIS READ SENT, not only the last: a second answer could quote the
 	// first token, which GitHub has refused and which is still a credential.
 	carriesOne := slices.ContainsFunc(sent, func(bearer string) bool { return carries(body, bearer) })
-	if len(body) > 0 && (carriesOne || w.proof.carriesJWT(body)) {
+	if len(body) > 0 && (carriesOne || w.proof.carriesCredential(body)) {
 		return 0, nil, fmt.Errorf("%w: %s: the answer carried the request's credential, or could not be "+
 			"checked for it, so it is not read", errNoAnswer, operation)
 	}

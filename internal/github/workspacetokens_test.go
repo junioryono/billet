@@ -54,8 +54,10 @@ type workspacesFake struct {
 	proofJWTs []string
 	// mintJWTs is every JWT a workspace mint carried.
 	mintJWTs []string
-	// mintedHeader is set on a raw mint answer.
+	// mintedHeader is set on a raw mint answer; mintedEmpty answers mintedStatus
+	// with no body at all.
 	mintedHeader http.Header
+	mintedEmpty  bool
 	// revokeHook, when set, answers a revocation of bearer in place of revokeStatus.
 	revokeHook func(r *http.Request, bearer string) int
 
@@ -183,6 +185,12 @@ func (f *workspacesFake) handler() http.Handler {
 		f.asked = asked
 		f.mintJWTs = append(f.mintJWTs, jwt)
 		f.mu.Unlock()
+
+		if f.mintedEmpty {
+			w.WriteHeader(f.mintedStatus)
+
+			return
+		}
 
 		if f.mintedRaw != "" && f.brokenAfter > 0 {
 			w.Header().Set("Content-Length", strconv.Itoa(len(f.mintedRaw)+100))
@@ -1139,6 +1147,13 @@ func TestRepeatsAKey(t *testing.T) {
 		`{"a":1`:              true,
 		`[{"a":1},{"a":1}]`:   false,
 		`{"a":{"b":1},"b":1}`: false,
+		// AN ORGANISATION'S PROPERTY NAMES ARE DATA: two that differ in case are two.
+		`{"id":1,"custom_properties":{"Team":"a","team":"b"}}`:   false,
+		`{"custom_properties":{"team":"a","team":"b"}}`:          true,
+		`{"owner":{"id":1,"ID":2}}`:                              true,
+		`{"user":{"permissions":{"push":true,"PUSH":false}}}`:    true,
+		`{"repositories":[{"id":1,"Id":2}]}`:                     true,
+		`{"repositories":[{"custom_properties":{"A":1,"a":2}}]}`: false,
 	} {
 		if got := repeatsAKey([]byte(body)); got != want {
 			t.Errorf("repeatsAKey(%s) = %v, want %v", body, got, want)
@@ -1309,10 +1324,7 @@ func TestA403ThatSaysNothingIsUndecided(t *testing.T) {
 	} {
 		f := newWorkspacesFake(t)
 		f.mintedRaw, f.mintedStatus, f.mintedHeader = tc.body, http.StatusForbidden, tc.header
-
-		if tc.body == "" {
-			f.mintedRaw = " "
-		}
+		f.mintedEmpty = tc.body == ""
 
 		_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
 		if err == nil || !Undecided(err) {
@@ -1371,6 +1383,90 @@ func TestARefusedMintThatEchoesOrContradictsItselfIsUndecided(t *testing.T) {
 			strings.Contains(err.Error(), "accessible") {
 			t.Errorf("%s: a 403: %v", name, err)
 		}
+	}
+}
+
+// A REPOSITORY WHOSE ORGANISATION NAMES TWO PROPERTIES THAT DIFFER IN CASE is proved
+// like any other: the names are data, never fields billet decodes.
+func TestARepositoryWithCaseVariantPropertiesIsProved(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.repo["custom_properties"] = map[string]any{"Team": "core", "team": "edge"}
+
+	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets); err != nil {
+		t.Errorf("a repository with properties Team and team: %v", err)
+	}
+}
+
+// A TOKEN OF GITHUB'S NEWER FORM, ghs_<app>_ and a JWT-shaped tail, is a repository
+// token, minted and handed out, never mistaken for the App's JWT.
+func TestATokenOfTheNewerFormIsMinted(t *testing.T) {
+	t.Parallel()
+
+	newer := "ghs_7_eyJhbGciOiJSUzI1NiJ9.eyJ4IjoxfQ.c2ln"
+	if isJWT(newer) {
+		t.Fatal("isJWT takes an installation token of the newer form for a JWT")
+	}
+
+	f := newWorkspacesFake(t)
+	base := f.minted
+	f.minted = func(id int64) map[string]any {
+		a := base(id)
+		a["token"] = newer
+
+		return a
+	}
+
+	tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err != nil || tok.Bearer() != newer {
+		t.Errorf("a mint answered with a token of the newer form: %v", err)
+	}
+}
+
+// A THROTTLE'S HEADERS COUNT ONLY ON A STATUS A THROTTLE ANSWERS: a 404 that spent
+// the last of a budget is still a 404.
+func TestThrottleHeadersCountOnlyOnAThrottlesStatus(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = `{"message":"Not Found"}`, http.StatusNotFound
+	f.mintedHeader = http.Header{"X-Ratelimit-Remaining": {"0"}}
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if api, ok := errors.AsType[*APIError](err); !ok || api.RateLimited || api.Status != http.StatusNotFound {
+		t.Errorf("a 404 that spent a budget's last unit: %v", err)
+	}
+}
+
+// AN ERROR PAGE THAT IS NOT JSON KEEPS ITS STATUS: a 502 is GitHub's 502, could-not
+// -tell as a 5xx is, not an answer said to carry a credential.
+func TestANonJSONErrorPageKeepsItsStatus(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = "<html>Bad Gateway</html>", http.StatusBadGateway
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+
+	api, ok := errors.AsType[*APIError](err)
+	if !ok || api.Status != http.StatusBadGateway || !Undecided(err) || strings.Contains(err.Error(), "credential") {
+		t.Errorf("a 502 page: %v", err)
+	}
+}
+
+// A REMEMBERED CREDENTIAL IS FORGOTTEN ONCE GITHUB COULD NO LONGER ACCEPT IT, and
+// only then.
+func TestARememberedCredentialIsForgottenAtItsEnd(t *testing.T) {
+	t.Parallel()
+
+	s := newAppKeyTokens(http.DefaultClient, time.Second, "", 7, 42, testAppKey(), TokenScope{})
+	s.remember("ended", time.Now().Add(-time.Second))
+	s.remember("alive", time.Now().Add(time.Hour))
+	s.remember("later", time.Now().Add(time.Hour))
+
+	if got := s.sent(); !slices.Equal(got, []string{"alive", "later"}) {
+		t.Errorf("remembered %d credentials, want the two still valid", len(got))
 	}
 }
 

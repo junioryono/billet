@@ -287,16 +287,17 @@ func (c *runnerGroupPolicyClient) get(ctx context.Context, token, endpoint, oper
 // still accept it, backdated as it is signed, with a minute's skew.
 const sentJWTRetention = appJWTLifetime + appJWTBackdate + time.Minute
 
-// maxSentJWTs bounds the memory of the JWTs a source remembers. A JWT is signed at
-// most once a second, so the retention window holds fewer than this.
-const maxSentJWTs = 1024
+// maxSentCredentials bounds the memory of the credentials a source remembers. A JWT
+// is signed at most once a second and a token is minted far less often, so the
+// retention windows hold fewer than this.
+const maxSentCredentials = 1024
 
 // carriesAJWT reports whether a body holds a JWT this client's own source sent. A
 // source with no key signed none.
 func (c *runnerGroupPolicyClient) carriesAJWT(body []byte) bool {
 	source, ok := c.tokens.(appKeyTokens)
 
-	return ok && source.carriesJWT(body)
+	return ok && source.carriesCredential(body)
 }
 
 // carries reports whether a body holds bearer, as it was sent or in any JSON

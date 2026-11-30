@@ -115,19 +115,19 @@ type appKeyState struct {
 	slot  chan struct{}
 	token Token
 
-	// sentJWTs are the App JWTs this client has sent, newest last, so an answer
-	// that echoes one back is refused like one echoing the token: a server that
-	// saw a JWT at the token exchange could return it in any later answer. Guarded
-	// by sentMu, since reads run beside the exchange.
-	sentMu   sync.Mutex
-	sentJWTs []sentJWT
+	// sentCredentials are the App JWTs this client has sent and the installation
+	// tokens it was issued, newest last, each until GitHub could no longer accept
+	// it, so an answer that echoes one back is refused like one echoing the token.
+	// Guarded by sentMu, since reads run beside the exchange.
+	sentMu          sync.Mutex
+	sentCredentials []sentCredential
 }
 
-// sentJWT is a credential this source sent or was issued, a JWT it signed or an
+// sentCredential is a credential this source sent or was issued, a JWT it signed or an
 // installation token GitHub gave it, and until when GitHub could accept it: it is
 // forgotten only then.
-type sentJWT struct {
-	jwt   string
+type sentCredential struct {
+	value string
 	until time.Time
 }
 
@@ -283,31 +283,32 @@ func (s *appKeyState) remember(credential string, until time.Time) {
 	defer s.sentMu.Unlock()
 
 	now := time.Now()
-	s.sentJWTs = slices.DeleteFunc(s.sentJWTs, func(e sentJWT) bool {
-		return now.After(e.until) || e.jwt == credential
+	s.sentCredentials = slices.DeleteFunc(s.sentCredentials, func(e sentCredential) bool {
+		return now.After(e.until) || e.value == credential
 	})
 
-	s.sentJWTs = append(s.sentJWTs, sentJWT{jwt: credential, until: until})
-	if len(s.sentJWTs) > maxSentJWTs {
-		s.sentJWTs = s.sentJWTs[len(s.sentJWTs)-maxSentJWTs:]
+	s.sentCredentials = append(s.sentCredentials, sentCredential{value: credential, until: until})
+	if len(s.sentCredentials) > maxSentCredentials {
+		s.sentCredentials = s.sentCredentials[len(s.sentCredentials)-maxSentCredentials:]
 	}
 }
 
-// sent is every JWT this source remembers sending.
+// sent is every credential this source remembers sending or being issued.
 func (s appKeyTokens) sent() []string {
 	s.sentMu.Lock()
 	defer s.sentMu.Unlock()
 
-	out := make([]string, 0, len(s.sentJWTs))
-	for _, e := range s.sentJWTs {
-		out = append(out, e.jwt)
+	out := make([]string, 0, len(s.sentCredentials))
+	for _, e := range s.sentCredentials {
+		out = append(out, e.value)
 	}
 
 	return out
 }
 
-// carriesJWT reports whether a body holds any JWT this source has sent.
-func (s appKeyTokens) carriesJWT(body []byte) bool { return carriesAny(body, s.sent()) }
+// carriesCredential reports whether a body holds any credential this source has
+// sent or been issued.
+func (s appKeyTokens) carriesCredential(body []byte) bool { return carriesAny(body, s.sent()) }
 
 const redactedTokenSource = "github.TokenSource{app key, credentials:[redacted]}"
 
