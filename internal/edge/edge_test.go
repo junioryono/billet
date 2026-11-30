@@ -904,17 +904,56 @@ func TestAReconciliationTakesInTheLowestAndHighestHeld(t *testing.T) {
 	}
 }
 
+// A RECONCILIATION IS TIMED FROM WHEN IT ENDED, not from when its look began: a
+// pass whose read took 40 s does not begin the next on the tick after it.
+func TestAReconciliationIsTimedFromWhenItEnded(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+
+		slow := &standingCounter{memStore: r.store, firstTakes: 40 * time.Second}
+		r.srv.opts.Store = slow
+		go r.srv.Watch(ctx)
+		r.signIn()
+
+		// THE FIRST PASS BEGINS AT 30 S and its read returns at 70 s, so the next
+		// is due at 100 s, never at the first tick after 70 s.
+		time.Sleep(90 * time.Second)
+		synctest.Wait()
+		if n := slow.standing(); n != 1 {
+			t.Fatalf("by 90 s the standing sessions were read %d times; want once, the next pass due at 100 s", n)
+		}
+
+		time.Sleep(12 * time.Second)
+		synctest.Wait()
+		if n := slow.standing(); n != 2 {
+			t.Errorf("by 102 s the standing sessions were read %d times; want twice", n)
+		}
+		stop()
+	})
+}
+
 // standingCounter counts the pages of standing sessions read.
 type standingCounter struct {
 	*memStore
-	mu sync.Mutex
-	n  int
+	// firstTakes, when set, is how long the first read takes to answer.
+	firstTakes time.Duration
+	mu         sync.Mutex
+	n          int
 }
 
 func (c *standingCounter) Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error) {
 	c.mu.Lock()
 	c.n++
+	first := c.n == 1
 	c.mu.Unlock()
+
+	if first && c.firstTakes > 0 {
+		time.Sleep(c.firstTakes)
+	}
 
 	return c.memStore.Standing(ctx, now, afterID, limit)
 }
