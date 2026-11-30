@@ -1,0 +1,558 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// The node runtime's half of workspaces and goldens (ADR-017, #509). A workspace's
+// VMM is not a job: it has no request, no runner, no TTL and no custody, and only
+// an explicit request the control plane carries stops it. So nothing here renews
+// it, and the sweep and recovery never destroy or adopt an instance whose id is a
+// workspace compute the ledger still charges (workspaceComputes).
+
+// WorkspaceComputeReader answers which workspace computes the ledger charges to this
+// node. The wire's client and the in-process allocator both answer it, and an error
+// is could-not-tell.
+type WorkspaceComputeReader interface {
+	OpenWorkspaceComputeIDs(ctx context.Context, node string) (map[string]workspace.Kind, error)
+}
+
+// The in-process allocator answers it; the wire's client asserts the same where it
+// is declared.
+var _ WorkspaceComputeReader = (*alloc.Allocator)(nil)
+
+// workspaceComputes is the set of instance ids the sweep and recovery must leave
+// alone. A store that cannot answer is one no workspace was ever placed through,
+// which is every test fake; a store that answers an error stops the caller.
+func (r *Runner) workspaceComputes(ctx context.Context) (map[string]workspace.Kind, error) {
+	reader, ok := r.alloc.(WorkspaceComputeReader)
+	if !ok {
+		return map[string]workspace.Kind{}, nil
+	}
+
+	open, err := reader.OpenWorkspaceComputeIDs(ctx, r.node)
+	if err != nil {
+		return nil, fmt.Errorf("node: list the workspace computes the ledger charges to %s: %w", r.node, err)
+	}
+
+	return open, nil
+}
+
+// WorkspaceCommand runs one workspace or golden command and answers it whole.
+func (r *Runner) WorkspaceCommand(
+	ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand, draining bool,
+) nodeapi.CommandResult {
+	res := nodeapi.CommandResult{Workspace: &nodeapi.WorkspaceResult{}}
+
+	starts := kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
+		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild
+
+	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch: refused before anything
+	// is asked of the provider, so the answer proves nothing started.
+	if starts && draining {
+		res.Error = "this node is draining and will not start new work"
+		res.Workspace.NothingStarted = true
+
+		return res
+	}
+
+	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
+		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
+		res.Workspace.NothingStarted = starts
+
+		return res
+	}
+
+	var err error
+
+	switch kind {
+	case nodeapi.CommandGoldenBuild:
+		err = r.goldenBuild(ctx, cmd, res.Workspace)
+	case nodeapi.CommandGoldenCapture:
+		err = r.goldenCapture(ctx, cmd, res.Workspace)
+	case nodeapi.CommandGoldenShare:
+		err = r.goldenShare(ctx, cmd, res.Workspace)
+	case nodeapi.CommandGoldenFetch:
+		err = r.goldenFetch(ctx, cmd, res.Workspace)
+	case nodeapi.CommandGoldenRemove:
+		err = r.goldenRemove(ctx, cmd, res.Workspace)
+	case nodeapi.CommandGoldenDisks:
+		err = r.goldenDisks(ctx, res.Workspace)
+	case nodeapi.CommandGoldenReclaim:
+		err = r.goldenReclaim(ctx, cmd, res.Workspace)
+	case nodeapi.CommandNodeFingerprint:
+		err = r.fingerprint(ctx, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork:
+		err = r.workspaceLaunch(ctx, kind, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceResume:
+		err = r.workspaceResume(ctx, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceSuspend:
+		err = r.workspaceSuspend(ctx, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceView:
+		err = r.workspaceView(ctx, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceReleaseView:
+		err = r.workspaceReleaseView(ctx, cmd)
+	case nodeapi.CommandWorkspaceDestroy:
+		err = r.workspaceDestroy(ctx, cmd, res.Workspace)
+	case nodeapi.CommandWorkspaceDiscard:
+		err = r.workspaceDiscard(ctx, cmd)
+	default:
+		err = fmt.Errorf("unknown workspace command %q", kind)
+	}
+
+	if err != nil {
+		res.Error = err.Error()
+
+		return res
+	}
+
+	res.OK = true
+
+	return res
+}
+
+// capability is the provider as one optional capability, or an error naming what
+// this node's backend cannot do.
+func capability[T any](p provider.Provider, what string) (T, error) {
+	c, ok := p.(T)
+	if !ok {
+		var zero T
+
+		return zero, fmt.Errorf("this node's %s backend cannot %s", p.Kind(), what)
+	}
+
+	return c, nil
+}
+
+// instanceOf is the instance a compute lease names, refusing an id that is not one.
+func instanceOf(compute string) (string, error) {
+	if err := workspace.CheckID(compute); err != nil {
+		return "", fmt.Errorf("the command's compute: %w", err)
+	}
+
+	return provider.InstanceName(compute), nil
+}
+
+// nothingStarted asks the provider whether a start that failed left an instance,
+// and reports true only when it positively did not: a failed start does not prove
+// nothing started (Provider.Find).
+func (r *Runner) nothingStarted(ctx context.Context, name string) bool {
+	if _, found, err := r.provider.Find(ctx, name); err == nil && !found {
+		return true
+	}
+
+	return false
+}
+
+func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	spec := provider.Spec{
+		Name: name, Image: cmd.Image, VCPU: cmd.VCPU, Memory: cmd.Memory,
+		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
+	}
+
+	if err := r.provider.Accepts(spec.Trust); err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	if _, err := r.provider.Launch(ctx, spec); err != nil {
+		out.NothingStarted = r.nothingStarted(ctx, name)
+
+		return fmt.Errorf("start golden build %s: %w", name, err)
+	}
+
+	return nil
+}
+
+func (r *Runner) goldenCapture(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	capturer, err := capability[provider.GoldenCapturer](r.provider, "capture a golden")
+	if err != nil {
+		return err
+	}
+
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	ev, err := capturer.Capture(ctx, name, cmd.Snapshot, cmd.Scope)
+
+	// PUBLISHED AND NOT YET DURABLE IS STILL PUBLISHED: a restore can already find
+	// it, so its evidence travels with the error and the plane records it.
+	if err == nil || errors.Is(err, provider.ErrGoldenNotDurable) {
+		wire := wireSnapshotEvidence(ev)
+		out.Evidence = &wire
+	}
+
+	if err != nil {
+		return fmt.Errorf("capture golden build %s: %w", name, err)
+	}
+
+	return nil
+}
+
+func (r *Runner) goldenShare(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	sharer, err := capability[provider.GoldenSharer](r.provider, "share a golden")
+	if err != nil {
+		return err
+	}
+
+	return r.goldenCall(cmd, out, func(want provider.SnapshotEvidence) error {
+		return sharer.ShareGolden(ctx, cmd.Snapshot, want)
+	})
+}
+
+func (r *Runner) goldenFetch(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	fetcher, err := capability[provider.GoldenFetcher](r.provider, "fetch a golden")
+	if err != nil {
+		return err
+	}
+
+	return r.goldenCall(cmd, out, func(want provider.SnapshotEvidence) error {
+		return fetcher.FetchGolden(ctx, cmd.Snapshot, want)
+	})
+}
+
+func (r *Runner) goldenRemove(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	remover, err := capability[provider.GoldenRemover](r.provider, "remove a golden")
+	if err != nil {
+		return err
+	}
+
+	return r.goldenCall(cmd, out, func(want provider.SnapshotEvidence) error {
+		return remover.RemoveGolden(ctx, cmd.Snapshot, want)
+	})
+}
+
+// goldenCall runs one call that names a golden by its evidence, and reports an
+// absent golden in its own field.
+func (r *Runner) goldenCall(cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult,
+	call func(provider.SnapshotEvidence) error,
+) error {
+	if cmd.Golden == nil {
+		return errors.New("the command names no golden evidence")
+	}
+
+	err := call(providerSnapshotEvidence(*cmd.Golden))
+	if errors.Is(err, provider.ErrGoldenAbsent) {
+		out.Absent = true
+	}
+
+	return err
+}
+
+func (r *Runner) goldenDisks(ctx context.Context, out *nodeapi.WorkspaceResult) error {
+	reclaimer, err := capability[provider.GoldenReclaimer](r.provider, "list golden disks")
+	if err != nil {
+		return err
+	}
+
+	disks, err := reclaimer.GoldenDisks(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, d := range disks {
+		out.Disks = append(out.Disks, nodeapi.GoldenDisk{
+			Builder: d.Builder, Deployment: d.Deployment, Snapshot: d.Snapshot, Scope: d.Scope, Shared: d.Shared,
+		})
+	}
+
+	return nil
+}
+
+func (r *Runner) goldenReclaim(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	reclaimer, err := capability[provider.GoldenReclaimer](r.provider, "reclaim a golden")
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+
+	for _, builder := range cmd.Builders {
+		if err := reclaimer.ReclaimGolden(ctx, builder); err != nil {
+			errs = append(errs, fmt.Errorf("reclaim golden family of %s: %w", builder, err))
+
+			continue
+		}
+
+		out.Reclaimed = append(out.Reclaimed, builder)
+	}
+
+	return errors.Join(errs...)
+}
+
+func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	fp, err := capability[provider.HostFingerprinter](r.provider, "fingerprint this host")
+	if err != nil {
+		return err
+	}
+
+	got, err := fp.Fingerprint(ctx, cmd.Image)
+	if err != nil {
+		return err
+	}
+
+	if got == "" {
+		return errors.New("this host answered an empty fingerprint, which is none")
+	}
+
+	out.Fingerprint = got
+
+	return nil
+}
+
+// workspaceSpec is the spec a workspace's VMM is started from.
+func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) provider.Spec {
+	return provider.Spec{
+		Name: name, Image: cmd.Image, VCPU: cmd.VCPU, Memory: cmd.Memory, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{
+			WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
+			Organisation: cmd.Organisation, Repository: cmd.Repository,
+		},
+	}
+}
+
+// workspaceHost is the provider as a WorkspaceHost that can start a workspace now.
+func (r *Runner) workspaceHost() (provider.WorkspaceHost, error) {
+	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
+	if err != nil {
+		return nil, err
+	}
+
+	if err := host.WorkspaceReady(); err != nil {
+		return nil, err
+	}
+
+	return host, nil
+}
+
+func (r *Runner) workspaceLaunch(
+	ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult,
+) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	host, err := r.workspaceHost()
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	if cmd.Golden == nil {
+		out.NothingStarted = true
+
+		return errors.New("a workspace starts from a golden, and the command names none")
+	}
+
+	if r.power != nil {
+		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
+	}
+
+	if _, err := host.LaunchWorkspace(ctx, workspaceSpec(name, cmd), cmd.Snapshot,
+		providerSnapshotEvidence(*cmd.Golden)); err != nil {
+		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
+		out.NothingStarted = r.nothingStarted(ctx, name)
+
+		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
+	}
+
+	if kind != nodeapi.CommandWorkspaceFork {
+		return nil
+	}
+
+	// THE COPY, AFTER THE RESTORE AND BEFORE ANYTHING IS PUBLISHED: a fork whose copy
+	// fails is a running VMM the plane then destroys, never a workspace.
+	if cmd.View == "" || cmd.ViewSnap == "" || cmd.Branch == "" {
+		return errors.New("a fork names its view, the view's snapshot and its branch")
+	}
+
+	return host.ForkCheckout(ctx, name,
+		provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap}, cmd.Branch)
+}
+
+func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	host, err := r.workspaceHost()
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	if cmd.GenerationEvidence == nil {
+		out.NothingStarted = true
+
+		return errors.New("a resume names the generation it runs, and the command names none")
+	}
+
+	if r.power != nil {
+		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
+	}
+
+	if _, err := host.ResumeWorkspace(ctx, workspaceSpec(name, cmd),
+		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
+		out.NothingStarted = r.nothingStarted(ctx, name)
+
+		return fmt.Errorf("resume workspace %s: %w", cmd.Workspace, err)
+	}
+
+	return nil
+}
+
+func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	host, err := capability[provider.WorkspaceHost](r.provider, "suspend a workspace")
+	if err != nil {
+		return err
+	}
+
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	if err := workspace.CheckID(cmd.Generation); err != nil {
+		return fmt.Errorf("the command's generation: %w", err)
+	}
+
+	ev, teardown, err := host.SuspendWorkspace(ctx, name, cmd.Generation)
+	if errors.Is(err, provider.ErrSuspendAborted) {
+		out.Aborted = true
+
+		return err
+	}
+
+	if err != nil {
+		return fmt.Errorf("suspend workspace %s: %w", cmd.Workspace, err)
+	}
+
+	wire := wireGenerationEvidence(ev)
+	out.Generation = &wire
+	out.Stopped = teardown == provider.TeardownStopped
+
+	return nil
+}
+
+func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	host, err := capability[provider.WorkspaceHost](r.provider, "take a view of a workspace")
+	if err != nil {
+		return err
+	}
+
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	snap, err := host.TakeView(ctx, name, cmd.View)
+	if err != nil {
+		return fmt.Errorf("take view %s of workspace %s: %w", cmd.View, cmd.Workspace, err)
+	}
+
+	out.ViewSnap = snap
+
+	return nil
+}
+
+func (r *Runner) workspaceReleaseView(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
+	host, err := capability[provider.WorkspaceHost](r.provider, "release a view")
+	if err != nil {
+		return err
+	}
+
+	return host.ReleaseView(ctx, provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap})
+}
+
+// workspaceDestroy stops a workspace compute's VMM and answers whether that is
+// proved: by the backend's synchronous confirmation, or by Find positively finding
+// no instance under the compute's name.
+func (r *Runner) workspaceDestroy(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
+	name, err := instanceOf(cmd.Compute)
+	if err != nil {
+		return err
+	}
+
+	inst, found, err := r.provider.Find(ctx, name)
+	if err != nil {
+		return fmt.Errorf("find %s: %w", name, err)
+	}
+
+	if !found {
+		out.Stopped = true
+
+		return nil
+	}
+
+	teardown, err := r.provider.Destroy(ctx, inst.ID)
+	if err != nil {
+		return fmt.Errorf("destroy %s: %w", name, err)
+	}
+
+	out.Stopped = teardown == provider.TeardownStopped
+
+	return nil
+}
+
+func (r *Runner) workspaceDiscard(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
+	host, err := capability[provider.WorkspaceHost](r.provider, "discard a workspace's storage")
+	if err != nil {
+		return err
+	}
+
+	return host.DiscardWorkspace(ctx, cmd.Workspace, cmd.Volume, cmd.Generations)
+}
+
+func wireSnapshotEvidence(e provider.SnapshotEvidence) nodeapi.SnapshotEvidence {
+	return nodeapi.SnapshotEvidence{
+		Deployment: e.Deployment, Builder: e.Builder, Scope: e.Scope, Disk: e.Disk,
+		Fingerprint: e.Fingerprint, Record: e.Record, State: e.State, Memory: e.Memory,
+	}
+}
+
+func providerSnapshotEvidence(e nodeapi.SnapshotEvidence) provider.SnapshotEvidence {
+	return provider.SnapshotEvidence{
+		Deployment: e.Deployment, Builder: e.Builder, Scope: e.Scope, Disk: e.Disk,
+		Fingerprint: e.Fingerprint, Record: e.Record, State: e.State, Memory: e.Memory,
+	}
+}
+
+func wireGenerationEvidence(e provider.GenerationEvidence) nodeapi.GenerationEvidence {
+	return nodeapi.GenerationEvidence{
+		Workspace: e.Workspace, Generation: e.Generation, Source: e.Source, Fingerprint: e.Fingerprint,
+		Record: e.Record, State: e.State, Memory: e.Memory, SystemSnap: e.SystemSnap, VolumeSnap: e.VolumeSnap,
+	}
+}
+
+func providerGenerationEvidence(e nodeapi.GenerationEvidence) provider.GenerationEvidence {
+	return provider.GenerationEvidence{
+		Workspace: e.Workspace, Generation: e.Generation, Source: e.Source, Fingerprint: e.Fingerprint,
+		Record: e.Record, State: e.State, Memory: e.Memory, SystemSnap: e.SystemSnap, VolumeSnap: e.VolumeSnap,
+	}
+}

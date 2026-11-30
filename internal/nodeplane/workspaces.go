@@ -1,0 +1,163 @@
+package nodeplane
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"sort"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// The plane's half of the workspace and golden commands (ADR-017, #509). Each is a
+// question to one named host, answered once: the control plane's reconciler asks,
+// records what the answer proves in the ledger, and asks again when an answer is
+// lost. Nothing here decides capacity; a command's answer is only evidence the
+// ledger may act on.
+
+// WorkspaceTarget is the host a workspace or golden command is for, as the plane
+// knows it now.
+type WorkspaceTarget struct {
+	Node        string
+	Incarnation string
+	// LedgerEpoch is the registration's fence in the ledger, which a fingerprint is
+	// recorded under.
+	LedgerEpoch int64
+	Wire        int
+	Provider    config.ProviderKind
+}
+
+// WorkspaceTargetOf reports the process registered under a node's name, and whether
+// one is. A node that is not registered here, or whose registration has not
+// settled, is not one: it would be asked nothing.
+func (p *Plane) WorkspaceTargetOf(name string) (WorkspaceTarget, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	n, ok := p.nodes[name]
+	if !ok {
+		return WorkspaceTarget{}, false
+	}
+
+	if _, registering := p.registering[name]; registering {
+		return WorkspaceTarget{}, false
+	}
+
+	return WorkspaceTarget{
+		Node: n.name, Incarnation: n.incarnation, LedgerEpoch: n.ledgerEpoch, Wire: n.wireVersion,
+		Provider: n.provider,
+	}, true
+}
+
+// WorkspaceDispatch fences a workspace command: to the process that must take it,
+// and to the backend placement chose. Empty fields do not fence.
+type WorkspaceDispatch struct {
+	Incarnation string
+	Provider    config.ProviderKind
+}
+
+// WorkspaceCommand asks one host a workspace or golden command and waits for its
+// answer, and reports the node process that took it.
+//
+// GATED WHERE IT IS SENT: only a process at VersionWorkspaces takes one, checked
+// again when it is taken. A timeout after delivery is ambiguous, never a failure:
+// the node may be acting on it, so the caller records nothing it would prove.
+func (p *Plane) WorkspaceCommand(
+	ctx context.Context, nodeName string, kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand,
+	fence WorkspaceDispatch,
+) (nodeapi.CommandResult, string, error) {
+	if !nodeapi.IsWorkspaceCommand(kind) {
+		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
+	}
+
+	p.mu.Lock()
+	n, known := p.nodes[nodeName]
+	p.mu.Unlock()
+
+	if !known {
+		return nodeapi.CommandResult{}, "", fmt.Errorf("%w: node %s is not registered", ErrNoNode, nodeName)
+	}
+
+	id, err := commandID()
+	if err != nil {
+		return nodeapi.CommandResult{}, "", err
+	}
+
+	pend := &pending{
+		cmd:                 nodeapi.Command{ID: id, Kind: kind, Workspace: &body},
+		done:                make(chan nodeapi.CommandResult, 1),
+		minWire:             nodeapi.VersionWorkspaces,
+		expectedIncarnation: fence.Incarnation,
+		expectedProvider:    fence.Provider,
+	}
+
+	res, err := p.dispatch(ctx, n, pend)
+	if err != nil {
+		return nodeapi.CommandResult{}, "", fmt.Errorf("node %s: %w", nodeName, err)
+	}
+
+	incarnation, _ := p.tookCommand(pend)
+
+	return res, incarnation, nil
+}
+
+// WorkspaceComputeStore answers which workspace computes the ledger charges to a
+// host. ASKED OF THE LEASE STORE as GuestReportStore is: a store that keeps none
+// refuses the route, so a node never reads an empty answer as "none".
+type WorkspaceComputeStore interface {
+	OpenWorkspaceComputeIDs(ctx context.Context, node string) (map[string]workspace.Kind, error)
+}
+
+// The allocator keeps them; this fails the build if it ever stops.
+var _ WorkspaceComputeStore = (*alloc.Allocator)(nil)
+
+// openWorkspaceComputes answers a node asking which workspace computes it must never
+// sweep as orphans or adopt as jobs. A failure is an error, never an empty list: a
+// node deciding what to destroy reads "none" as permission.
+func (h *handler) openWorkspaceComputes(w http.ResponseWriter, r *http.Request) {
+	node := r.PathValue("node")
+
+	if err := h.requireRegistered(node); err != nil {
+		writeStoreErr(w, err)
+
+		return
+	}
+
+	store, ok := h.store.(WorkspaceComputeStore)
+	if !ok {
+		writeErr(w, http.StatusNotImplemented, "unsupported",
+			"this control plane keeps no workspace computes")
+
+		return
+	}
+
+	open, err := store.OpenWorkspaceComputeIDs(r.Context(), node)
+	if err != nil {
+		writeStoreErr(w, err)
+
+		return
+	}
+
+	out := nodeapi.OpenWorkspaceComputesResponse{Computes: make([]nodeapi.OpenWorkspaceCompute, 0, len(open))}
+	for id, kind := range open {
+		out.Computes = append(out.Computes, nodeapi.OpenWorkspaceCompute{ID: id, Kind: string(kind)})
+	}
+
+	sort.Slice(out.Computes, func(i, j int) bool { return out.Computes[i].ID < out.Computes[j].ID })
+
+	writeJSON(w, http.StatusOK, out)
+}
+
+// negotiatedWorkspaces is the workspace capability a registration may carry at the
+// version it negotiated: none below VersionWorkspaces, so a pairing that negotiated
+// lower is placed no workspace, whatever it sent.
+func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated int) nodeapi.WorkspaceCapability {
+	if capability == nil || negotiated < nodeapi.VersionWorkspaces {
+		return nodeapi.WorkspaceCapability{}
+	}
+
+	return *capability
+}

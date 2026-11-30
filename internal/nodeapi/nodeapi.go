@@ -185,7 +185,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 50
+	Version = 51
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -669,6 +669,23 @@ const (
 	// keeps them in line there. The header itself is additive: an older plane
 	// ignores it, and an older node sends none, which reads as holding nothing.
 	VersionDestroysBeside = 50
+
+	// VersionWorkspaces is the version from which a registration may say what the
+	// node can do with workspaces (RegisterRequest.Workspaces), the plane may send
+	// the workspace and golden commands (IsWorkspaceCommand), and a node may ask
+	// which workspace computes the ledger charges to it
+	// (GET /v1/nodes/{node}/workspace-computes) (ADR-017, #509).
+	//
+	// REFUSED BY AN OLDER PLANE for the registration field, whose strict decoder
+	// refuses it, so the upgrade is server first; and CHECKED BY THE PLANE AFTER
+	// NEGOTIATION, which drops the capability a pairing below this sends, so a node
+	// is placed a workspace only at this version (alloc.WorkspacesWireVersion, which
+	// a test holds equal). EVERY COMMAND IS GATED WHERE IT IS SENT (the pending
+	// command's minWire): an older node would refuse an unknown kind after a wait,
+	// and a node that took one and ran an older binary's sweep afterwards would
+	// destroy the workspace as an orphan, so none is ever sent one. MinVersion does
+	// not move: nothing a pairing below this does changes.
+	VersionWorkspaces = 51
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -918,6 +935,10 @@ type RegisterRequest struct {
 	// silence as "running nothing" would free capacity for containers that are
 	// still there. Only a list the node vouches for is acted on.
 	InventoryKnown bool `json:"inventory_known,omitempty"`
+	// Workspaces is what this node can do with workspaces, from VersionWorkspaces;
+	// absent is nothing. An older plane's strict decoder refuses it, so a node sends
+	// it only when its provider can do something with workspaces.
+	Workspaces *WorkspaceCapability `json:"workspaces,omitempty"`
 	// Deployment is the identity the node labels its compute with. Sent so the
 	// server can refuse a node that belongs to a different installation rather
 	// than accepting commands it will label unrecognisably.
@@ -1054,6 +1075,9 @@ type Command struct {
 
 	// Attach is what CommandAttach asks for.
 	Attach *AttachSpec `json:"attach,omitempty"`
+
+	// Workspace is what a workspace or golden command asks (VersionWorkspaces).
+	Workspace *WorkspaceCommand `json:"workspace,omitempty"`
 }
 
 // AttachSpec names a lease's guest, and the stream to carry it on: a name and a single-use token,
@@ -1403,4 +1427,7 @@ type CommandResult struct {
 
 	// Log is CommandReadLog's answer.
 	Log *LogReadResult `json:"log,omitempty"`
+
+	// Workspace is a workspace or golden command's answer (VersionWorkspaces).
+	Workspace *WorkspaceResult `json:"workspace,omitempty"`
 }
