@@ -286,6 +286,14 @@ type Rollout struct {
 	TerminalReason  string
 }
 
+type SecretKey struct {
+	ID        string
+	State     string
+	CreatedBy string
+	CreatedAt string
+	RetiredAt string
+}
+
 type StrandedTier struct {
 	Tier       string
 	AskedSince string
@@ -368,6 +376,21 @@ type WorkspaceGeneration struct {
 	CompletedAt   string
 	ClaimedAt     string
 	Detail        string
+}
+
+type WorkspaceSecretEvent struct {
+	ID          string
+	At          string
+	Kind        string
+	ScopeKind   string
+	ScopeID     string
+	SecretID    string
+	TargetKind  string
+	Name        string
+	Actor       string
+	WorkspaceID string
+	ComputeID   string
+	Detail      string
 }
 
 type WorkspaceView struct {

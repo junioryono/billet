@@ -1,0 +1,1134 @@
+package alloc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
+	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacesecret"
+)
+
+// Workspace secrets (#1008): the declarations an owner, a repository or an
+// organisation gives its workspaces, each value sealed under its scope's data key and
+// each data key wrapped under a key-encryption key held outside the ledger. Every
+// write here records its audit event in its own transaction, with names and never a
+// value.
+//
+// WHO MAY DECLARE IS DECIDED ABOVE THIS FILE, by what the control plane proves about
+// the writer before the ledger is touched (a proof asks GitHub, and a write
+// transaction holds the single writer slot). What this file holds is what is true
+// whoever is writing: the rules of workspacesecret, one standing declaration of a
+// name at a scope, a value sealed for the row and version it is, and a key the ledger
+// names never answered by minting another.
+
+var (
+	// ErrSecretNotFound means no declaration has that id, or it was removed.
+	ErrSecretNotFound = errors.New("alloc: workspace secret not found")
+	// ErrSecretRefused means a declaration, a value or an access change the rules
+	// refuse.
+	ErrSecretRefused = errors.New("alloc: the workspace secret refuses that")
+	// ErrNoSecretKey means the ledger has no current key-encryption key, so nothing
+	// can be sealed until one is made (secretkeys.EnsureCurrent).
+	ErrNoSecretKey = errors.New("alloc: this ledger has no current secret key; make one first")
+	// ErrSecretKeyRefused means a key registration, rotation or retirement the
+	// registry does not allow.
+	ErrSecretKeyRefused = errors.New("alloc: the secret key registry refuses that")
+)
+
+// SecretSealer seals and wraps under keys this package never holds: a key ring
+// (secretkeys.Ring) satisfies it. Every call is computation over keys already in
+// memory, or a read of a key file another process wrote; none reaches a network.
+type SecretSealer interface {
+	// WrapNewDataKey draws a data key and wraps it under the key the place names.
+	WrapNewDataKey(place workspacesecret.DataKeyPlace) (string, error)
+	// RewrapDataKey opens the data key wrapped for place and wraps it under toKeyID.
+	RewrapDataKey(place workspacesecret.DataKeyPlace, wrapped, toKeyID string) (string, error)
+	// SealValue seals v under the data key wrapped for dataKey, for the place.
+	SealValue(dataKey workspacesecret.DataKeyPlace, wrapped string, place workspacesecret.ValuePlace,
+		v workspacesecret.Value) (string, error)
+}
+
+// SecretKeyState is where a key-encryption key is in its life.
+type SecretKeyState string
+
+const (
+	// SecretKeyCurrent is the one key new data keys are wrapped under.
+	SecretKeyCurrent SecretKeyState = "current"
+	// SecretKeyPrevious is a key a rotation replaced; it still opens what it wraps.
+	SecretKeyPrevious SecretKeyState = "previous"
+	// SecretKeyRetired is a key no data key is wrapped under any more.
+	SecretKeyRetired SecretKeyState = "retired"
+)
+
+// SecretKey is one key the ledger has named: its id and where it is, never the key.
+type SecretKey struct {
+	ID        string
+	State     SecretKeyState
+	CreatedBy string
+	CreatedAt string
+	RetiredAt string
+}
+
+// SecretSource is where a declaration's value comes from.
+type SecretSource string
+
+const (
+	// SecretFromBillet is a value written through billet itself.
+	SecretFromBillet SecretSource = "billet"
+	// SecretFromReference is a value an outside source supplies for the reference
+	// the declaration names, and nothing else.
+	SecretFromReference SecretSource = "reference"
+)
+
+// RepositoryPolicy is which of its scope's repositories an owner's or an
+// organisation's secret reaches.
+type RepositoryPolicy string
+
+const (
+	// PolicySelected reaches the repositories its list names, and no other.
+	PolicySelected RepositoryPolicy = "selected"
+	// PolicyAll reaches every repository of an organisation.
+	PolicyAll RepositoryPolicy = "all"
+)
+
+// SecretValueState is whether a declaration has a value to deliver.
+type SecretValueState string
+
+const (
+	// SecretUnset has no value yet, and is delivered to nobody.
+	SecretUnset SecretValueState = "unset"
+	// SecretCurrent has the value last written.
+	SecretCurrent SecretValueState = "current"
+	// SecretStale has the last good value, kept because a sync could not tell what
+	// the source holds now.
+	SecretStale SecretValueState = "stale"
+)
+
+// SecretEventKind is what an audit event records.
+type SecretEventKind string
+
+// The audit vocabulary, closed in Go.
+const (
+	SecretEventDeclare   SecretEventKind = "declare"
+	SecretEventValueSet  SecretEventKind = "value_set"
+	SecretEventRemove    SecretEventKind = "remove"
+	SecretEventAccess    SecretEventKind = "access"
+	SecretEventKeyMint   SecretEventKind = "key_mint"
+	SecretEventKeyRotate SecretEventKind = "key_rotate"
+	SecretEventKeyRetire SecretEventKind = "key_retire"
+	SecretEventRefuse    SecretEventKind = "refuse"
+)
+
+// SecretRepository is one repository an access list names, by GitHub's id, with the
+// owner/name it was named by for a person to read.
+type SecretRepository struct {
+	ID   int64
+	Name string
+}
+
+// WorkspaceSecret is one declaration as the ledger holds it, without its value.
+type WorkspaceSecret struct {
+	ID         string
+	Scope      workspacesecret.Scope
+	ScopeName  string
+	Target     workspacesecret.TargetKind
+	Name       string
+	Confirmed  bool
+	Source     SecretSource
+	SourceID   string
+	Reference  string
+	Policy     RepositoryPolicy
+	Version    int64
+	ValueState SecretValueState
+	// StaleReason says why a stale value is kept.
+	StaleReason string
+	ValueAt     string
+	DeclaredBy  string
+	DeclaredAt  string
+	UpdatedBy   string
+	UpdatedAt   string
+	RemovedBy   string
+	RemovedAt   string
+}
+
+// DeclareSecretRequest asks for one declaration.
+type DeclareSecretRequest struct {
+	Scope workspacesecret.Scope
+	// ScopeName is the scope as a person reads it (a login, owner/name), never what
+	// identifies it.
+	ScopeName string
+	Target    workspacesecret.TargetKind
+	Name      string
+	Confirmed bool
+	// Source is where the value comes from; empty is billet itself. A reference
+	// names its source and what to read there.
+	Source    SecretSource
+	SourceID  string
+	Reference string
+	// Policy and Repositories are an owner's or an organisation's reach: an owner's
+	// secret reaches only the repositories it names, and a repository's names none.
+	Policy       RepositoryPolicy
+	Repositories []SecretRepository
+	By           string
+}
+
+// The bounds an access list is held to: GitHub's longest owner/name, and as many
+// repositories as one declaration may name.
+const (
+	maxSecretRepositories = 256
+	secretRepositoryWidth = 140
+	secretRepositoryIDLen = 19
+)
+
+// SecretKeys is every key the ledger has named, oldest first.
+func (a *Allocator) SecretKeys(ctx context.Context) ([]SecretKey, error) {
+	var out []SecretKey
+
+	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		rows, err := q.ListSecretKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the secret keys: %w", err)
+		}
+
+		for _, r := range rows {
+			out = append(out, SecretKey{ID: r.ID, State: SecretKeyState(r.State), CreatedBy: r.CreatedBy,
+				CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// CurrentSecretKey is the id of the key new data keys are wrapped under, or
+// ErrNoSecretKey.
+func (a *Allocator) CurrentSecretKey(ctx context.Context) (string, error) {
+	var id string
+
+	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		row, err := q.CurrentSecretKey(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoSecretKey
+		}
+
+		if err != nil {
+			return fmt.Errorf("alloc: read the current secret key: %w", err)
+		}
+
+		id = row.ID
+
+		return nil
+	})
+
+	return id, err
+}
+
+// RegisterSecretKey records a key whose file the caller has already written durably
+// as the current one. It refuses when another is current: the caller lost a race to
+// make the first key, and its file is left, never removed, for an operator to see.
+func (a *Allocator) RegisterSecretKey(ctx context.Context, id, by string) error {
+	if err := checkHexID(id); err != nil {
+		return fmt.Errorf("%w: %w", ErrSecretKeyRefused, err)
+	}
+
+	if strings.TrimSpace(by) == "" {
+		return fmt.Errorf("%w: a key's registration names who made it", ErrSecretKeyRefused)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		current, err := q.CurrentSecretKey(ctx)
+
+		switch {
+		case err == nil:
+			return fmt.Errorf("%w: key %s is already current, so %s is not registered", ErrSecretKeyRefused,
+				current.ID, id)
+		case !errors.Is(err, sql.ErrNoRows):
+			return fmt.Errorf("alloc: read the current secret key: %w", err)
+		}
+
+		if err := q.InsertSecretKey(ctx, ledgerdb.InsertSecretKeyParams{
+			ID: id, State: string(SecretKeyCurrent), CreatedBy: by, CreatedAt: ts(a.now()),
+		}); err != nil {
+			return fmt.Errorf("alloc: record secret key %s: %w", id, err)
+		}
+
+		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventKeyMint, Actor: by,
+			Detail: "key " + id + " is current"})
+	})
+}
+
+// RotateSecretKey makes toID, whose file the caller has already written durably, the
+// current key, and re-wraps every data key under it in the same transaction; the
+// key it replaces becomes previous. No value is touched. It answers how many data
+// keys were re-wrapped.
+func (a *Allocator) RotateSecretKey(ctx context.Context, toID, by string, sealer SecretSealer) (int, error) {
+	if err := checkHexID(toID); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrSecretKeyRefused, err)
+	}
+
+	if strings.TrimSpace(by) == "" || sealer == nil {
+		return 0, fmt.Errorf("%w: a rotation names who asked, and has a sealer", ErrSecretKeyRefused)
+	}
+
+	var count int
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+		now := ts(a.now())
+
+		current, err := q.CurrentSecretKey(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNoSecretKey
+		}
+
+		if err != nil {
+			return fmt.Errorf("alloc: read the current secret key: %w", err)
+		}
+
+		keys, err := q.ListSecretKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the secret keys: %w", err)
+		}
+
+		if slices.ContainsFunc(keys, func(k ledgerdb.SecretKey) bool { return k.ID == toID }) {
+			return fmt.Errorf("%w: key %s is already registered; a rotation makes a new one", ErrSecretKeyRefused, toID)
+		}
+
+		dataKeys, err := q.ListSecretDataKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the data keys: %w", err)
+		}
+
+		for _, dk := range dataKeys {
+			scope, err := workspacesecret.ParseScope(workspacesecret.ScopeKind(dk.ScopeKind), dk.ScopeID)
+			if err != nil {
+				return fmt.Errorf("alloc: data key %s: %w", dk.ID, err)
+			}
+
+			rewrapped, err := sealer.RewrapDataKey(workspacesecret.DataKeyPlace{
+				DataKeyID: dk.ID, KeyID: dk.KeyID, Scope: scope,
+			}, dk.Wrapped, toID)
+			if err != nil {
+				return fmt.Errorf("alloc: re-wrap data key %s from key %s: %w", dk.ID, dk.KeyID, err)
+			}
+
+			rows, err := q.RewrapSecretDataKey(ctx, ledgerdb.RewrapSecretDataKeyParams{
+				ID: dk.ID, FromKeyID: dk.KeyID, ToKeyID: toID, Wrapped: rewrapped, RewrappedAt: now,
+			})
+			if err != nil {
+				return fmt.Errorf("alloc: record data key %s re-wrapped: %w", dk.ID, err)
+			}
+
+			if rows != 1 {
+				return fmt.Errorf("%w: data key %s moved while it was being re-wrapped", ErrSecretKeyRefused, dk.ID)
+			}
+
+			count++
+		}
+
+		if rows, err := q.SetSecretKeyState(ctx, ledgerdb.SetSecretKeyStateParams{
+			ID: current.ID, FromState: string(SecretKeyCurrent), State: string(SecretKeyPrevious),
+		}); err != nil || rows != 1 {
+			return fmt.Errorf("alloc: make key %s previous (%d rows): %w", current.ID, rows, err)
+		}
+
+		if err := q.InsertSecretKey(ctx, ledgerdb.InsertSecretKeyParams{
+			ID: toID, State: string(SecretKeyCurrent), CreatedBy: by, CreatedAt: now,
+		}); err != nil {
+			return fmt.Errorf("alloc: record secret key %s: %w", toID, err)
+		}
+
+		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventKeyRotate, Actor: by,
+			Detail: fmt.Sprintf("key %s replaces %s; %d data keys re-wrapped", toID, current.ID, count)})
+	})
+
+	return count, err
+}
+
+// RetireSecretKey retires a previous key, permitted only by the ledger's proof that no
+// data key is wrapped under it. The caller moves its file aside afterwards, never
+// deleting it.
+func (a *Allocator) RetireSecretKey(ctx context.Context, id, by string) error {
+	if strings.TrimSpace(by) == "" {
+		return fmt.Errorf("%w: a retirement names who asked", ErrSecretKeyRefused)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		keys, err := q.ListSecretKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the secret keys: %w", err)
+		}
+
+		i := slices.IndexFunc(keys, func(k ledgerdb.SecretKey) bool { return k.ID == id })
+		if i < 0 {
+			return fmt.Errorf("%w: no key %s is registered", ErrSecretKeyRefused, id)
+		}
+
+		switch SecretKeyState(keys[i].State) {
+		case SecretKeyRetired:
+			return nil
+		case SecretKeyCurrent:
+			return fmt.Errorf("%w: key %s is current; rotate first", ErrSecretKeyRefused, id)
+		}
+
+		wraps, err := q.CountDataKeysUnder(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: count the data keys under %s: %w", id, err)
+		}
+
+		if wraps != 0 {
+			return fmt.Errorf("%w: key %s still wraps %d data keys", ErrSecretKeyRefused, id, wraps)
+		}
+
+		if rows, err := q.SetSecretKeyState(ctx, ledgerdb.SetSecretKeyStateParams{
+			ID: id, FromState: keys[i].State, State: string(SecretKeyRetired), RetiredAt: ts(a.now()),
+		}); err != nil || rows != 1 {
+			return fmt.Errorf("alloc: retire key %s (%d rows): %w", id, rows, err)
+		}
+
+		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventKeyRetire, Actor: by,
+			Detail: "key " + id + " is retired"})
+	})
+}
+
+// DeclareSecret records one declaration, with no value yet. A name already declared
+// at the scope is refused: its declaration is changed, or removed and declared
+// again, never written over.
+func (a *Allocator) DeclareSecret(ctx context.Context, req DeclareSecretRequest) (WorkspaceSecret, error) {
+	if req.Source == "" {
+		req.Source = SecretFromBillet
+	}
+
+	if req.Policy == "" {
+		req.Policy = PolicySelected
+	}
+
+	if err := checkDeclaration(req); err != nil {
+		return WorkspaceSecret{}, err
+	}
+
+	packed, err := packSecretRepositories(req.Repositories)
+	if err != nil {
+		return WorkspaceSecret{}, fmt.Errorf("%w: %w", ErrSecretRefused, err)
+	}
+
+	id, err := newLeaseID()
+	if err != nil {
+		return WorkspaceSecret{}, err
+	}
+
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+		now := ts(a.now())
+
+		existing, err := q.FindWorkspaceSecret(ctx, ledgerdb.FindWorkspaceSecretParams{
+			ScopeKind: string(req.Scope.Kind), ScopeID: req.Scope.ID(), TargetKind: string(req.Target), Name: req.Name,
+		})
+
+		switch {
+		case err == nil:
+			return fmt.Errorf("%w: %s %s is already declared at %s (secret %s)", ErrSecretRefused, req.Target,
+				req.Name, req.Scope, existing)
+		case !errors.Is(err, sql.ErrNoRows):
+			return fmt.Errorf("alloc: look for %s at %s: %w", req.Name, req.Scope, err)
+		}
+
+		if err := q.InsertWorkspaceSecret(ctx, ledgerdb.InsertWorkspaceSecretParams{
+			ID: id, ScopeKind: string(req.Scope.Kind), ScopeID: req.Scope.ID(), ScopeName: req.ScopeName,
+			TargetKind: string(req.Target), Name: req.Name, Confirmed: boolInt(req.Confirmed),
+			Source: string(req.Source), SourceID: req.SourceID, Reference: req.Reference,
+			RepositoryPolicy: string(req.Policy), DeclaredBy: req.By, DeclaredAt: now,
+		}); err != nil {
+			return fmt.Errorf("alloc: record the declaration of %s: %w", req.Name, err)
+		}
+
+		if packed != "" {
+			if err := q.InsertWorkspaceSecretRepositories(ctx, ledgerdb.InsertWorkspaceSecretRepositoriesParams{
+				SecretID: id, Packed: packed,
+			}); err != nil {
+				return fmt.Errorf("alloc: record %s's repositories: %w", req.Name, err)
+			}
+		}
+
+		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventDeclare, Scope: req.Scope, SecretID: id,
+			Target: req.Target, Name: req.Name, Actor: req.By, Detail: declarationDetail(req)})
+	})
+	if err != nil {
+		return WorkspaceSecret{}, err
+	}
+
+	return a.WorkspaceSecret(ctx, id)
+}
+
+// checkDeclaration is the rules a declaration is held to whoever makes it.
+func checkDeclaration(req DeclareSecretRequest) error {
+	refuse := func(format string, args ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{ErrSecretRefused}, args...)...)
+	}
+
+	if err := req.Scope.Validate(); err != nil {
+		return refuse("%w", err)
+	}
+
+	if err := workspacesecret.CheckTarget(req.Target, req.Name, req.Confirmed); err != nil {
+		return refuse("%w", err)
+	}
+
+	if strings.TrimSpace(req.By) == "" {
+		return refuse("a declaration names who made it")
+	}
+
+	switch req.Source {
+	case SecretFromBillet:
+		if req.SourceID != "" || req.Reference != "" {
+			return refuse("a value billet holds names no source or reference")
+		}
+	case SecretFromReference:
+		if req.SourceID == "" || req.Reference == "" || len(req.Reference) > 1024 ||
+			strings.ContainsAny(req.Reference, "\x00\r\n") {
+			return refuse("a reference names its source and what to read there, on one line of at most 1024 bytes")
+		}
+	default:
+		return refuse("%q is not a source", req.Source)
+	}
+
+	return checkReach(req.Scope.Kind, req.Policy, req.Repositories)
+}
+
+// checkReach holds an access list to its scope: a repository's secret reaches its
+// own repository and names none; an owner's reaches the ones it names; an
+// organisation's all of them or the ones it names.
+func checkReach(kind workspacesecret.ScopeKind, policy RepositoryPolicy, repos []SecretRepository) error {
+	switch {
+	case policy != PolicySelected && policy != PolicyAll:
+		return fmt.Errorf("%w: %q is not a repository policy", ErrSecretRefused, policy)
+	case kind == workspacesecret.ScopeRepository && (policy != PolicySelected || len(repos) != 0):
+		return fmt.Errorf("%w: a repository's secret reaches that repository and names no others", ErrSecretRefused)
+	case kind == workspacesecret.ScopeOwner && policy != PolicySelected:
+		return fmt.Errorf("%w: an owner's secret reaches only the repositories it names", ErrSecretRefused)
+	case policy == PolicyAll && len(repos) != 0:
+		return fmt.Errorf("%w: a secret that reaches every repository names none", ErrSecretRefused)
+	case len(repos) > maxSecretRepositories:
+		return fmt.Errorf("%w: a secret names at most %d repositories", ErrSecretRefused, maxSecretRepositories)
+	}
+
+	return nil
+}
+
+func declarationDetail(req DeclareSecretRequest) string {
+	detail := "from " + string(req.Source)
+	if req.Source == SecretFromReference {
+		detail += " " + req.SourceID
+	}
+
+	if req.Confirmed {
+		detail += ", confirmed"
+	}
+
+	if req.Scope.Kind != workspacesecret.ScopeRepository {
+		detail += fmt.Sprintf(", %s repositories (%d named)", req.Policy, len(req.Repositories))
+	}
+
+	return detail
+}
+
+// packSecretRepositories writes an access list as one string of fixed-width records
+// (InsertWorkspaceSecretRepositories): each id zero-padded to 19 digits, then its
+// owner/name space-padded to 140 characters.
+func packSecretRepositories(repos []SecretRepository) (string, error) {
+	var b strings.Builder
+
+	seen := map[int64]bool{}
+
+	for _, r := range repos {
+		switch {
+		case r.ID <= 0:
+			return "", errors.New("a repository is named by GitHub's positive id")
+		case seen[r.ID]:
+			return "", fmt.Errorf("repository %d is named twice", r.ID)
+		case len(r.Name) > secretRepositoryWidth || strings.ContainsAny(r.Name, " \t\r\n\x00") ||
+			strings.Count(r.Name, "/") != 1:
+			return "", fmt.Errorf("repository %d's name is not owner/name of at most %d characters", r.ID,
+				secretRepositoryWidth)
+		}
+
+		seen[r.ID] = true
+
+		fmt.Fprintf(&b, "%0*d%-*s", secretRepositoryIDLen, r.ID, secretRepositoryWidth, r.Name)
+	}
+
+	return b.String(), nil
+}
+
+// PutSecretValue seals the next version of a declaration's value under its scope's
+// data key, making the scope's data key under the current key-encryption key if it
+// has none, and answers the version written. A declaration whose value comes from a
+// reference is refused: its value is the source's to supply.
+func (a *Allocator) PutSecretValue(ctx context.Context, id string, v workspacesecret.Value, by string,
+	sealer SecretSealer,
+) (int64, error) {
+	if strings.TrimSpace(by) == "" || sealer == nil {
+		return 0, fmt.Errorf("%w: a value names who wrote it, and has a sealer", ErrSecretRefused)
+	}
+
+	dataKeyID, err := newLeaseID()
+	if err != nil {
+		return 0, err
+	}
+
+	var version int64
+
+	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		s, err := readSecretTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if s.Source != SecretFromBillet {
+			return fmt.Errorf("%w: %s's value comes from its reference, not from a write", ErrSecretRefused, s.Name)
+		}
+
+		if err := v.Check(s.Target); err != nil {
+			return fmt.Errorf("%w: %w", ErrSecretRefused, err)
+		}
+
+		dataKey, wrapped, err := a.dataKeyTx(ctx, q, s.Scope, dataKeyID, sealer)
+		if err != nil {
+			return err
+		}
+
+		version = s.Version + 1
+
+		sealed, err := sealer.SealValue(dataKey, wrapped, workspacesecret.ValuePlace{
+			SecretID: s.ID, Scope: s.Scope, Target: s.Target, Name: s.Name, Version: version,
+			DataKeyID: dataKey.DataKeyID,
+		}, v)
+		if err != nil {
+			return fmt.Errorf("alloc: seal %s's value: %w", s.Name, err)
+		}
+
+		rows, err := q.SetWorkspaceSecretValue(ctx, ledgerdb.SetWorkspaceSecretValueParams{
+			ID: s.ID, PriorVersion: s.Version, Version: version, DataKeyID: dataKey.DataKeyID, Sealed: sealed,
+			ValueAt: ts(a.now()), UpdatedBy: by,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: record %s's value: %w", s.Name, err)
+		}
+
+		if rows != 1 {
+			return fmt.Errorf("%w: %s changed while its value was being written", ErrSecretRefused, s.Name)
+		}
+
+		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventValueSet, Scope: s.Scope, SecretID: s.ID,
+			Target: s.Target, Name: s.Name, Actor: by,
+			Detail: fmt.Sprintf("version %d, %d bytes", version, v.Len())})
+	})
+
+	return version, err
+}
+
+// dataKeyTx is a scope's data key, made under the current key-encryption key with
+// the id the caller drew when the scope has none.
+func (a *Allocator) dataKeyTx(ctx context.Context, q state.WriteOps, scope workspacesecret.Scope, newID string,
+	sealer SecretSealer,
+) (workspacesecret.DataKeyPlace, string, error) {
+	dk, err := q.ReadSecretDataKey(ctx, ledgerdb.ReadSecretDataKeyParams{
+		ScopeKind: string(scope.Kind), ScopeID: scope.ID(),
+	})
+	if err == nil {
+		return workspacesecret.DataKeyPlace{DataKeyID: dk.ID, KeyID: dk.KeyID, Scope: scope}, dk.Wrapped, nil
+	}
+
+	if !errors.Is(err, sql.ErrNoRows) {
+		return workspacesecret.DataKeyPlace{}, "", fmt.Errorf("alloc: read %s's data key: %w", scope, err)
+	}
+
+	current, err := q.CurrentSecretKey(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return workspacesecret.DataKeyPlace{}, "", ErrNoSecretKey
+	}
+
+	if err != nil {
+		return workspacesecret.DataKeyPlace{}, "", fmt.Errorf("alloc: read the current secret key: %w", err)
+	}
+
+	place := workspacesecret.DataKeyPlace{DataKeyID: newID, KeyID: current.ID, Scope: scope}
+
+	wrapped, err := sealer.WrapNewDataKey(place)
+	if err != nil {
+		return workspacesecret.DataKeyPlace{}, "", fmt.Errorf("alloc: make %s's data key: %w", scope, err)
+	}
+
+	if err := q.InsertSecretDataKey(ctx, ledgerdb.InsertSecretDataKeyParams{
+		ID: newID, ScopeKind: string(scope.Kind), ScopeID: scope.ID(), KeyID: current.ID, Wrapped: wrapped,
+		CreatedAt: ts(a.now()),
+	}); err != nil {
+		return workspacesecret.DataKeyPlace{}, "", fmt.Errorf("alloc: record %s's data key: %w", scope, err)
+	}
+
+	return place, wrapped, nil
+}
+
+// RemoveSecret removes a declaration and erases its sealed value from the ledger:
+// an explicit act, recorded with who made it.
+func (a *Allocator) RemoveSecret(ctx context.Context, id, by string) error {
+	if strings.TrimSpace(by) == "" {
+		return fmt.Errorf("%w: a removal names who made it", ErrSecretRefused)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		s, err := readSecretTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		rows, err := q.RemoveWorkspaceSecret(ctx, ledgerdb.RemoveWorkspaceSecretParams{
+			ID: s.ID, RemovedAt: ts(a.now()), RemovedBy: by,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: remove %s: %w", s.Name, err)
+		}
+
+		if rows != 1 {
+			return fmt.Errorf("%w: %s", ErrSecretNotFound, id)
+		}
+
+		if err := q.DeleteWorkspaceSecretRepositories(ctx, s.ID); err != nil {
+			return fmt.Errorf("alloc: forget %s's repositories: %w", s.Name, err)
+		}
+
+		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventRemove, Scope: s.Scope, SecretID: s.ID,
+			Target: s.Target, Name: s.Name, Actor: by})
+	})
+}
+
+// SetSecretRepositories replaces an owner's or an organisation's reach: its policy
+// and the repositories it names.
+func (a *Allocator) SetSecretRepositories(ctx context.Context, id string, policy RepositoryPolicy,
+	repos []SecretRepository, by string,
+) error {
+	if strings.TrimSpace(by) == "" {
+		return fmt.Errorf("%w: an access change names who made it", ErrSecretRefused)
+	}
+
+	packed, err := packSecretRepositories(repos)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrSecretRefused, err)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		s, err := readSecretTx(ctx, q, id)
+		if err != nil {
+			return err
+		}
+
+		if err := checkReach(s.Scope.Kind, policy, repos); err != nil {
+			return err
+		}
+
+		if rows, err := q.SetWorkspaceSecretPolicy(ctx, ledgerdb.SetWorkspaceSecretPolicyParams{
+			ID: s.ID, RepositoryPolicy: string(policy), UpdatedBy: by, UpdatedAt: ts(a.now()),
+		}); err != nil || rows != 1 {
+			return fmt.Errorf("alloc: record %s's policy (%d rows): %w", s.Name, rows, err)
+		}
+
+		if err := q.DeleteWorkspaceSecretRepositories(ctx, s.ID); err != nil {
+			return fmt.Errorf("alloc: replace %s's repositories: %w", s.Name, err)
+		}
+
+		if packed != "" {
+			if err := q.InsertWorkspaceSecretRepositories(ctx, ledgerdb.InsertWorkspaceSecretRepositoriesParams{
+				SecretID: s.ID, Packed: packed,
+			}); err != nil {
+				return fmt.Errorf("alloc: record %s's repositories: %w", s.Name, err)
+			}
+		}
+
+		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventAccess, Scope: s.Scope, SecretID: s.ID,
+			Target: s.Target, Name: s.Name, Actor: by,
+			Detail: fmt.Sprintf("%s repositories (%d named)", policy, len(repos))})
+	})
+}
+
+// RecordSecretRefusal records a declaration, a value or an access change refused
+// before the ledger was asked to make it: who asked, for what, and why, never a
+// value.
+func (a *Allocator) RecordSecretRefusal(ctx context.Context, scope workspacesecret.Scope,
+	target workspacesecret.TargetKind, name, actor, why string,
+) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		return a.recordSecretEventTx(ctx, state.WriteQueries(tx), secretEvent{Kind: SecretEventRefuse, Scope: scope,
+			Target: target, Name: name, Actor: actor, Detail: why})
+	})
+}
+
+// WorkspaceSecret is one declaration, removed or not, without its value.
+func (a *Allocator) WorkspaceSecret(ctx context.Context, id string) (WorkspaceSecret, error) {
+	var out WorkspaceSecret
+
+	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		s, err := readSecretRow(ctx, q, id)
+		out = s
+
+		return err
+	})
+
+	return out, err
+}
+
+// ListWorkspaceSecrets is the standing declarations at scope, or at every scope when
+// scope is nil, without their values, at most limit of them.
+func (a *Allocator) ListWorkspaceSecrets(ctx context.Context, scope *workspacesecret.Scope, limit int) (
+	[]WorkspaceSecret, error,
+) {
+	params := ledgerdb.ListWorkspaceSecretsParams{MaxRows: int64(max(limit, 1))}
+	if scope != nil {
+		params.ScopeKind, params.ScopeID = string(scope.Kind), scope.ID()
+	}
+
+	var out []WorkspaceSecret
+
+	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		rows, err := q.ListWorkspaceSecrets(ctx, params)
+		if err != nil {
+			return fmt.Errorf("alloc: list the workspace secrets: %w", err)
+		}
+
+		for _, r := range rows {
+			s, err := secretFrom(ledgerdb.ReadWorkspaceSecretRow{
+				ID: r.ID, ScopeKind: r.ScopeKind, ScopeID: r.ScopeID, ScopeName: r.ScopeName,
+				TargetKind: r.TargetKind, Name: r.Name, Confirmed: r.Confirmed, Source: r.Source,
+				SourceID: r.SourceID, Reference: r.Reference, RepositoryPolicy: r.RepositoryPolicy,
+				Version: r.Version, ValueState: r.ValueState, StaleReason: r.StaleReason, ValueAt: r.ValueAt,
+				DeclaredBy: r.DeclaredBy, DeclaredAt: r.DeclaredAt, UpdatedBy: r.UpdatedBy, UpdatedAt: r.UpdatedAt,
+			})
+			if err != nil {
+				return err
+			}
+
+			out = append(out, s)
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// SecretRepositories is the repositories a declaration names.
+func (a *Allocator) SecretRepositories(ctx context.Context, id string) ([]SecretRepository, error) {
+	var out []SecretRepository
+
+	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		rows, err := q.ListWorkspaceSecretRepositories(ctx, id)
+		if err != nil {
+			return fmt.Errorf("alloc: list %s's repositories: %w", id, err)
+		}
+
+		for _, r := range rows {
+			out = append(out, SecretRepository{ID: r.RepositoryID, Name: r.Repository})
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// SecretEvent is one audit event: names, never a value.
+type SecretEvent struct {
+	ID       string
+	At       string
+	Kind     SecretEventKind
+	Scope    string
+	SecretID string
+	Target   workspacesecret.TargetKind
+	Name     string
+	Actor    string
+	// Workspace and Compute are the delivery an event is about, when it is one.
+	Workspace string
+	Compute   string
+	Detail    string
+}
+
+// SecretEvents is the audit record at scope, or at every scope when scope is nil,
+// newest first, at most limit events.
+func (a *Allocator) SecretEvents(ctx context.Context, scope *workspacesecret.Scope, limit int) ([]SecretEvent,
+	error,
+) {
+	params := ledgerdb.ListWorkspaceSecretEventsParams{MaxRows: int64(max(limit, 1))}
+	if scope != nil {
+		params.ScopeKind, params.ScopeID = string(scope.Kind), scope.ID()
+	}
+
+	var out []SecretEvent
+
+	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		rows, err := q.ListWorkspaceSecretEvents(ctx, params)
+		if err != nil {
+			return fmt.Errorf("alloc: read the workspace secrets' audit record: %w", err)
+		}
+
+		for _, r := range rows {
+			e := SecretEvent{ID: r.ID, At: r.At, Kind: SecretEventKind(r.Kind), SecretID: r.SecretID,
+				Target: workspacesecret.TargetKind(r.TargetKind), Name: r.Name, Actor: r.Actor,
+				Workspace: r.WorkspaceID, Compute: r.ComputeID, Detail: r.Detail}
+			if r.ScopeKind != "" {
+				e.Scope = r.ScopeKind + " " + r.ScopeID
+			}
+
+			out = append(out, e)
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// SealedSecret is one value a workspace receives, still sealed, with the data key it
+// is sealed under: what a key ring opens for delivery.
+type SealedSecret struct {
+	ID         string
+	Scope      workspacesecret.Scope
+	Target     workspacesecret.TargetKind
+	Name       string
+	Confirmed  bool
+	Version    int64
+	ValueState SecretValueState
+	// StaleReason says why a stale value is the last good one.
+	StaleReason string
+	ValueAt     string
+	DataKey     workspacesecret.DataKeyPlace
+	Wrapped     string
+	Sealed      string
+}
+
+// Place is what the value was sealed for.
+func (s SealedSecret) Place() workspacesecret.ValuePlace {
+	return workspacesecret.ValuePlace{SecretID: s.ID, Scope: s.Scope, Target: s.Target, Name: s.Name,
+		Version: s.Version, DataKeyID: s.DataKey.DataKeyID}
+}
+
+// RefusedSecret is a declaration a workspace would receive that the rules refuse
+// now, at delivery as at declaration: it is delivered to nobody, and reported.
+type RefusedSecret struct {
+	ID     string
+	Scope  string
+	Target workspacesecret.TargetKind
+	Name   string
+	Why    string
+}
+
+// WorkspaceSecrets is everything one workspace receives.
+type WorkspaceSecrets struct {
+	Secrets []SealedSecret
+	Refused []RefusedSecret
+}
+
+// ResolveWorkspaceSecrets is the union a workspace receives: its owner's secrets on
+// its repository, its repository's, and its organisation's, a narrower scope winning
+// by name; each still sealed, and each held again to the rules a declaration is. A
+// workspace that has ended, or whose owner was never recorded by GitHub's ids,
+// receives nothing.
+func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID string) (WorkspaceSecrets, error) {
+	var out WorkspaceSecrets
+
+	err := a.db.View(ctx, func(tx querier) error {
+		q := state.ReadQueries(tx)
+
+		row, err := q.ReadWorkspace(ctx, workspaceID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrWorkspaceNotFound, workspaceID)
+		}
+
+		if err != nil {
+			return fmt.Errorf("alloc: read workspace %s: %w", workspaceID, err)
+		}
+
+		if workspace.State(row.State).Terminal() {
+			return fmt.Errorf("%w: workspace %s is %s, and receives no secret", ErrWorkspaceRefused, row.ID, row.State)
+		}
+
+		if row.OwnerID <= 0 || row.OrganisationID <= 0 || row.RepositoryID <= 0 {
+			return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids, so no secret "+
+				"can be judged to reach it", ErrWorkspaceRefused, row.ID)
+		}
+
+		rows, err := q.ResolveWorkspaceSecrets(ctx, ledgerdb.ResolveWorkspaceSecretsParams{
+			OwnerScope:        workspacesecret.Owner(row.OrganisationID, row.OwnerID).ID(),
+			RepositoryScope:   workspacesecret.Repository(row.RepositoryID).ID(),
+			OrganisationScope: workspacesecret.Organisation(row.OrganisationID).ID(),
+			RepositoryID:      row.RepositoryID,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: resolve workspace %s's secrets: %w", row.ID, err)
+		}
+
+		out = narrowest(rows)
+
+		return nil
+	})
+
+	return out, err
+}
+
+// narrowest keeps, for each target and name, the narrowest scope's value, and refuses
+// any row the rules refuse now.
+func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) WorkspaceSecrets {
+	var out WorkspaceSecrets
+
+	won := map[string]int{}
+
+	for _, r := range rows {
+		target := workspacesecret.TargetKind(r.TargetKind)
+
+		scope, err := workspacesecret.ParseScope(workspacesecret.ScopeKind(r.ScopeKind), r.ScopeID)
+		if err == nil {
+			err = workspacesecret.CheckTarget(target, r.Name, r.Confirmed == 1)
+		}
+
+		if err != nil {
+			out.Refused = append(out.Refused, RefusedSecret{ID: r.ID, Scope: r.ScopeKind + " " + r.ScopeID,
+				Target: target, Name: r.Name, Why: err.Error()})
+
+			continue
+		}
+
+		s := SealedSecret{ID: r.ID, Scope: scope, Target: target, Name: r.Name, Confirmed: r.Confirmed == 1,
+			Version: r.Version, ValueState: SecretValueState(r.ValueState), StaleReason: r.StaleReason,
+			ValueAt: r.ValueAt, Wrapped: r.Wrapped, Sealed: r.Sealed,
+			DataKey: workspacesecret.DataKeyPlace{DataKeyID: r.DataKeyID, KeyID: r.KeyID, Scope: scope}}
+
+		key := r.TargetKind + "\x00" + r.Name
+
+		i, ok := won[key]
+
+		switch {
+		case !ok:
+			won[key] = len(out.Secrets)
+			out.Secrets = append(out.Secrets, s)
+		case s.Scope.Kind.Narrower(out.Secrets[i].Scope.Kind):
+			out.Secrets[i] = s
+		}
+	}
+
+	return out
+}
+
+// secretEvent is one audit event to record.
+type secretEvent struct {
+	Kind      SecretEventKind
+	Scope     workspacesecret.Scope
+	SecretID  string
+	Target    workspacesecret.TargetKind
+	Name      string
+	Actor     string
+	Workspace string
+	Compute   string
+	Detail    string
+}
+
+// recordSecretEventTx writes one audit event in the transaction of what it records.
+func (a *Allocator) recordSecretEventTx(ctx context.Context, q state.WriteOps, e secretEvent) error {
+	id, err := newLeaseID()
+	if err != nil {
+		return err
+	}
+
+	var scopeKind, scopeID string
+	if e.Scope.Kind != "" {
+		scopeKind, scopeID = string(e.Scope.Kind), e.Scope.ID()
+	}
+
+	if err := q.InsertWorkspaceSecretEvent(ctx, ledgerdb.InsertWorkspaceSecretEventParams{
+		ID: id, At: ts(a.now()), Kind: string(e.Kind), ScopeKind: scopeKind, ScopeID: scopeID, SecretID: e.SecretID,
+		TargetKind: string(e.Target), Name: e.Name, Actor: e.Actor, WorkspaceID: e.Workspace, ComputeID: e.Compute,
+		Detail: e.Detail,
+	}); err != nil {
+		return fmt.Errorf("alloc: record the %s audit event: %w", e.Kind, err)
+	}
+
+	return nil
+}
+
+// readSecretTx is a standing declaration, inside a write.
+func readSecretTx(ctx context.Context, q state.WriteOps, id string) (WorkspaceSecret, error) {
+	s, err := readSecretRow(ctx, q, id)
+	if err != nil {
+		return WorkspaceSecret{}, err
+	}
+
+	if s.RemovedAt != "" {
+		return WorkspaceSecret{}, fmt.Errorf("%w: %s was removed at %s", ErrSecretNotFound, id, s.RemovedAt)
+	}
+
+	return s, nil
+}
+
+func readSecretRow(ctx context.Context, q state.ReadOps, id string) (WorkspaceSecret, error) {
+	r, err := q.ReadWorkspaceSecret(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkspaceSecret{}, fmt.Errorf("%w: %s", ErrSecretNotFound, id)
+	}
+
+	if err != nil {
+		return WorkspaceSecret{}, fmt.Errorf("alloc: read workspace secret %s: %w", id, err)
+	}
+
+	return secretFrom(r)
+}
+
+func secretFrom(r ledgerdb.ReadWorkspaceSecretRow) (WorkspaceSecret, error) {
+	scope, err := workspacesecret.ParseScope(workspacesecret.ScopeKind(r.ScopeKind), r.ScopeID)
+	if err != nil {
+		return WorkspaceSecret{}, fmt.Errorf("alloc: workspace secret %s: %w", r.ID, err)
+	}
+
+	return WorkspaceSecret{
+		ID: r.ID, Scope: scope, ScopeName: r.ScopeName, Target: workspacesecret.TargetKind(r.TargetKind),
+		Name: r.Name, Confirmed: r.Confirmed == 1, Source: SecretSource(r.Source), SourceID: r.SourceID,
+		Reference: r.Reference, Policy: RepositoryPolicy(r.RepositoryPolicy), Version: r.Version,
+		ValueState: SecretValueState(r.ValueState), StaleReason: r.StaleReason, ValueAt: r.ValueAt,
+		DeclaredBy: r.DeclaredBy, DeclaredAt: r.DeclaredAt, UpdatedBy: r.UpdatedBy, UpdatedAt: r.UpdatedAt,
+		RemovedBy: r.RemovedBy, RemovedAt: r.RemovedAt,
+	}, nil
+}
+
+// checkHexID refuses anything but 32 lowercase hexadecimal digits.
+func checkHexID(id string) error {
+	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		return fmt.Errorf("%q is not 32 lowercase hexadecimal digits", id)
+	}
+
+	return nil
+}

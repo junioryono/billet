@@ -285,6 +285,22 @@ type ReadOps interface {
 	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
+	// Workspace secrets (migration 89).
+	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
+	CurrentSecretKey(ctx context.Context) (ledgerdb.CurrentSecretKeyRow, error)
+	FindWorkspaceSecret(ctx context.Context, arg ledgerdb.FindWorkspaceSecretParams) (string, error)
+	ListSecretDataKeys(ctx context.Context) ([]ledgerdb.ListSecretDataKeysRow, error)
+	ListSecretKeys(ctx context.Context) ([]ledgerdb.SecretKey, error)
+	ListWorkspaceSecretEvents(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSecretEventsParams) ([]ledgerdb.WorkspaceSecretEvent, error)
+	ListWorkspaceSecretRepositories(ctx context.Context,
+		secretID string) ([]ledgerdb.ListWorkspaceSecretRepositoriesRow, error)
+	ListWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
+	ReadSecretDataKey(ctx context.Context, arg ledgerdb.ReadSecretDataKeyParams) (ledgerdb.ReadSecretDataKeyRow, error)
+	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
+	ResolveWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ResolveWorkspaceSecretsParams) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -507,6 +523,19 @@ type WriteOps interface {
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)
 	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
 	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
+
+	// Workspace secrets (migration 89).
+	DeleteWorkspaceSecretRepositories(ctx context.Context, secretID string) error
+	InsertSecretDataKey(ctx context.Context, arg ledgerdb.InsertSecretDataKeyParams) error
+	InsertSecretKey(ctx context.Context, arg ledgerdb.InsertSecretKeyParams) error
+	InsertWorkspaceSecret(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretParams) error
+	InsertWorkspaceSecretEvent(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretEventParams) error
+	InsertWorkspaceSecretRepositories(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretRepositoriesParams) error
+	RemoveWorkspaceSecret(ctx context.Context, arg ledgerdb.RemoveWorkspaceSecretParams) (int64, error)
+	RewrapSecretDataKey(ctx context.Context, arg ledgerdb.RewrapSecretDataKeyParams) (int64, error)
+	SetSecretKeyState(ctx context.Context, arg ledgerdb.SetSecretKeyStateParams) (int64, error)
+	SetWorkspaceSecretPolicy(ctx context.Context, arg ledgerdb.SetWorkspaceSecretPolicyParams) (int64, error)
+	SetWorkspaceSecretValue(ctx context.Context, arg ledgerdb.SetWorkspaceSecretValueParams) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed
