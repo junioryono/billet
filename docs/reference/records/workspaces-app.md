@@ -25,3 +25,7 @@ Measured with the organisation's runner App (`billet-testbed-ci`), installed on 
 | `GET /repositories/<an id no repository has>/collaborators/<the owner>/permission` | 404 |
 
 So `metadata: read` is enough for every read the proof makes, by name or by id, and the workspaces App's set is `metadata: read`, `contents: write` and `pull_requests: write`, nothing more. A stranger is answered with `permission: none`, not a 404, which billet refuses like any answer but `admin` and `write`. A revocation answered 401 is a token already ended.
+
+## A workspace token's mint and scope
+
+Not measured yet. `Mint` refuses any answer that is not exactly one document carrying one token, `repository_selection: selected`, exactly one `repositories` entry with the asked id and its `full_name`, `contents: write` and `pull_requests: write` (with or without `metadata: read`) and an expiry within the hour, so if GitHub's answer to a `repository_ids` mint differs from that shape, every mint fails closed rather than handing anything out. `TestLiveWorkspacesApp` (`internal/integration`, gated on `BILLET_LIVE_WORKSPACES_APP_*`) measures it against a real workspaces App and two repositories of one installation: the answer's shape, a push and a file write to the token's own repository, the same refused on the other repository while a control token minted for the other writes there, a read-only collaborator and a stranger refused, and a revoked token answering 401. Its results go here, with the date, when it has run.
