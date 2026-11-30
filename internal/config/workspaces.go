@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -86,7 +87,12 @@ func (c *Config) validateWorkspaces() []error {
 
 	w := c.Server.Workspaces
 
-	var errs []error
+	// NO BACKEND RUNS A WORKSPACE YET, so the block that would turn them on is
+	// refused rather than accepted and left to do nothing a reader can see: Firecracker's
+	// side is #976. The checks below still run, so a block written now says
+	// everything that is wrong with it at once.
+	errs := []error{errors.New("server.workspaces is refused: no backend runs workspaces yet; Firecracker's " +
+		"side is tracked in #976, and this block becomes usable when it lands")}
 
 	if w.IdleWarning != "" {
 		d, err := time.ParseDuration(w.IdleWarning)

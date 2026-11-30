@@ -385,8 +385,12 @@ func TestCheckValidatesATrustedTiersRunnerGroup(t *testing.T) {
 		var checkErr error
 		out := capture(t, func() { _, checkErr = runCheck(t.Context(), processEnv(), checkOptions{configPath: cfgPath}) })
 
-		if checkErr != nil {
-			t.Fatalf("GitHub failing to answer failed the check: %v\n%s", checkErr, out)
+		// THESE TIERS ARE UNTRUSTED DOCKER ONES, whose pool the server refuses to
+		// serve unless GitHub proves it private, so here could-not-tell fails the
+		// check (ADR-034); the later tier still says it was not probed.
+		if checkErr == nil || !strings.Contains(checkErr.Error(), "could not be asked") {
+			t.Fatalf("GitHub failing to answer for a container pool did not fail the check: %v\n%s",
+				checkErr, out)
 		}
 		if strings.Count(out, "runner group UNVERIFIED") != 1 {
 			t.Errorf("want exactly one UNVERIFIED lookup, the first tier's:\n%s", out)
@@ -557,8 +561,12 @@ func defaultGroupServer(t *testing.T, visibility string, repos int) (*httptest.S
 			_, _ = fmt.Fprintf(w, `{"total_count":%d,"repositories":[]}`, repos)
 
 		case strings.Contains(r.URL.Path, "/actions/runner-groups/"):
+			// allows_public_repositories is in every group GitHub answers with
+			// (measured 2026-11-30), and these untrusted docker tiers are refused
+			// by `billet check` without it (ADR-034).
 			_, _ = fmt.Fprintf(w, `{"name":"Default","default":true,"visibility":%q,`+
-				`"restricted_to_workflows":false,"selected_workflows":[]}`, visibility)
+				`"restricted_to_workflows":false,"selected_workflows":[],`+
+				`"allows_public_repositories":false}`, visibility)
 
 		default:
 			_, _ = fmt.Fprint(w, `{"id": 42, "permissions": {

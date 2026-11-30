@@ -732,7 +732,12 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 		// machine share a hostname — and therefore a default node name — while
 		// keeping separate state directories, so a node-name label would let each
 		// enumerate the other's containers and destroy them as orphans.
-		return docker.New(deployment, docker.WithLogger(slog.Default())), nil
+		opts := []docker.Option{docker.WithLogger(slog.Default())}
+		if cfg.Node.Docker.AcceptsUntrusted() {
+			opts = append(opts, docker.WithUntrustedSharedKernel())
+		}
+
+		return docker.New(deployment, opts...), nil
 
 	case config.ProviderEC2:
 		// Config validation is what guarantees this is non-nil, and the constructor

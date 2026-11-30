@@ -2,6 +2,8 @@
 
 A workspace is a long-lived microVM for one task: an ordinary git checkout on a fresh branch, the application's whole stack running, restored from a warm golden snapshot rather than booted ([ADR-017](../reference/decisions/adr-017-workspaces.md)). It is a resource of its own, not a job with a longer lease: it is never advertised to GitHub and never charged to a tier, and it lives until an explicit request removes it.
 
+**No backend runs workspaces yet.** This page describes the control plane's half, which billet's own tests prove on its simulated backend; Firecracker's side is [#976](https://github.com/junioryono/billet/issues/976). Until it lands, a configuration naming `server.workspaces` is refused, so the block below is what it will look like, not something a deployment can turn on today.
+
 ```yaml
 server:
   workspaces:
@@ -59,8 +61,8 @@ A retired golden is removed once nothing restored from it is still charged: each
 
 A node process that restarts, an upgrade's included, leaves its workspaces running and recovers none of them as orphans or jobs. What needs a host empty waits on, or refuses over, the workspaces it holds, because only an explicit request ends one: a compute barrier (`billet drain --wait`) sees their VMMs in the host's inventory, and a decommission and a pool release count their compute leases.
 
-Never downgrade a node below protocol 51 while it holds a workspace: an older binary has no notion of one, and its sweep would destroy the VMM as an orphan.
+Never downgrade a node below protocol 52 while it holds a workspace: an older binary has no notion of one, and its sweep would destroy the VMM as an orphan.
 
 ## Firecracker
 
-Firecracker is the backend workspaces are designed for, and its side is not built yet: restoring a golden into a workspace with its own volume, suspending into a private generation, resuming one and the fork's copy all wait on a host to measure them on, and ADR-017 refuses a workspace without the network namespace ([#510](https://github.com/junioryono/billet/issues/510)) and restore barrier ([#938](https://github.com/junioryono/billet/issues/938)) a Firecracker host does not have yet. Until then no host reports that it runs workspaces, and a create is refused for want of one. Building and capturing goldens on Firecracker comes with #508's provider half.
+Firecracker is the backend workspaces are designed for, and its side is not built: restoring a golden into a workspace with its own volume, suspending into a private generation, resuming one and the fork's copy are [#976](https://github.com/junioryono/billet/issues/976), and ADR-017 refuses a workspace without the network namespace ([#510](https://github.com/junioryono/billet/issues/510)) and restore barrier ([#938](https://github.com/junioryono/billet/issues/938)) a Firecracker host does not have yet. Building and capturing goldens on Firecracker comes with #508's provider half.

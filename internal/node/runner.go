@@ -62,6 +62,18 @@ type trustedRunnerGroupValidator interface {
 	ValidateTrustedRunnerGroup(ctx context.Context, tier, group string, wantWorkflows []string) error
 }
 
+// wireVersioned is a registration source across the node wire, which reports the
+// version it negotiated with the plane that mints.
+type wireVersioned interface {
+	WireVersion() int
+}
+
+// privatePoolValidator is a registration source that mints in this process, and
+// so proves a container pool private itself (ADR-034).
+type privatePoolValidator interface {
+	ValidatePrivatePool(ctx context.Context, tier, group string, scaleSetID int) error
+}
+
 // Set is the part of a scale set this package needs.
 type Set struct {
 	ID   int
@@ -443,6 +455,16 @@ func (r *Runner) Launch(
 		return fmt.Errorf("node: %w", err)
 	}
 
+	// A CONTAINER RUNS UNTRUSTED WORK ONLY FOR A PLANE THAT PROVES THE POOL
+	// PRIVATE before it mints (ADR-034). An older plane mints without asking, so
+	// below VersionPrivatePool, or where the version cannot be told, this node
+	// refuses before anything is minted.
+	if trust == provider.TrustUntrusted && r.provider.Kind() == config.ProviderDocker {
+		if err := r.privatePoolMintable(tier.Label); err != nil {
+			return err
+		}
+	}
+
 	// ASKED HERE FOR ACCEPTS' REASON: a list this host cannot apply is refused before
 	// a registration is minted for a guest that will never start.
 	guestPolicy, err := r.egressPolicy(tier)
@@ -491,6 +513,24 @@ func (r *Runner) Launch(
 	setID, err := r.scaleSetID(ctx, tier)
 	if err != nil {
 		return err
+	}
+
+	// A LOCAL SOURCE PROVES THE POOL ITSELF, for the scale set this registration
+	// joins, whenever a container may serve the tier, wherever this lease landed;
+	// across the wire the plane proves it at the mint.
+	if trust == provider.TrustUntrusted && slices.Contains(lease.Providers, config.ProviderDocker) {
+		if local, ok := r.jit.(privatePoolValidator); ok {
+			if _, remote := r.jit.(wireVersioned); !remote {
+				if err := local.ValidatePrivatePool(ctx, tier.Label, tier.RunnerGroup, setID); err != nil {
+					// The cached id is dropped, as a failed mint drops it: a set
+					// recreated under the same name has another id.
+					r.forgetScaleSet(tier.Label)
+
+					return fmt.Errorf("node: tier %q runs untrusted work in a container, and its pool is not "+
+						"proved private: %w", tier.Label, err)
+				}
+			}
+		}
 	}
 
 	// NAMED AFTER THE LEASE, which is unique and already exists.
@@ -2039,4 +2079,27 @@ func guestCachesFor(spec *config.CacheSpec) []provider.GuestCache {
 	}
 
 	return caches
+}
+
+// privatePoolMintable refuses, before anything is bound or minted, unless the
+// registration this launch will ask for can be minted only for a pool GitHub
+// proves private: by a plane at VersionPrivatePool or later, which proves it
+// before every mint, or by a local source, which proves it once the scale set is
+// known.
+func (r *Runner) privatePoolMintable(label string) error {
+	switch source := r.jit.(type) {
+	case wireVersioned:
+		if v := source.WireVersion(); v < nodeapi.VersionPrivatePool {
+			return fmt.Errorf("node: tier %q is untrusted and this host runs it in a container, and the "+
+				"control plane (wire version %d) does not prove its pool private before it mints; "+
+				"upgrade the control plane to wire version %d", label, v, nodeapi.VersionPrivatePool)
+		}
+
+		return nil
+	case privatePoolValidator:
+		return nil
+	default:
+		return fmt.Errorf("node: tier %q runs untrusted work in a container, and nothing here can "+
+			"prove its pool private before a registration is minted", label)
+	}
 }

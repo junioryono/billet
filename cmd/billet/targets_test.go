@@ -131,6 +131,9 @@ func TestCheckAtRepositoryScopeSkipsTheRunnerGroupProbeAndSaysSo(t *testing.T) {
 	asked := installationAt(t, map[string]string{
 		"/repos/acme/widgets/installation": `{"id": 42, "account": {"login": "acme", "type": "User"},
 			"permissions": {"metadata": "read", "administration": "write", "actions": "read"}}`,
+		// THE TIER IS AN UNTRUSTED DOCKER ONE, so the repository's privacy is the
+		// one thing asked of it (ADR-034), and no runner group is.
+		"/repos/acme/widgets": `{"private": true, "visibility": "private"}`,
 	})
 
 	var checkErr error
@@ -143,7 +146,7 @@ func TestCheckAtRepositoryScopeSkipsTheRunnerGroupProbeAndSaysSo(t *testing.T) {
 	for _, want := range []string{
 		"repo     acme/widgets (app 7, installation 42)",
 		"github   verified: installation 42 on acme/widgets, permissions exactly as requested for a repository",
-		"runner group not probed: a repository target has no runner groups",
+		"repository verified, and GitHub keeps public repositories out of it",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the report does not say %q:\n%s", want, out)

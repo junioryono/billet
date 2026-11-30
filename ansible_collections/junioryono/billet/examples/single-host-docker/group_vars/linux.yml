@@ -20,7 +20,7 @@
 # The emission measures the machine it runs on. To generate from somewhere
 # else — a laptop, a CI job — state the target's capacity instead:
 #
-#   billet init --emit ansible --max-vcpu 8 --max-memory 32GiB ...
+#   billet init --emit ansible --max-vcpu 8 --max-memory 32GiB --arch x64 ...
 #
 # The empty mapping below is deliberate. A plausible-looking placeholder — a
 # github block with app_id 0 — would pass the role's input assertions and fail

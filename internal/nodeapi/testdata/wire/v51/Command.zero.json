@@ -116,34 +116,5 @@
     "lease": "",
     "stream": "",
     "token": ""
-  },
-  "workspace": {
-    "golden": {
-      "deployment": "",
-      "builder": "",
-      "scope": "",
-      "disk": "",
-      "fingerprint": "",
-      "record": "",
-      "state": "",
-      "memory": ""
-    },
-    "generation_evidence": {
-      "workspace": "",
-      "generation": "",
-      "source": "",
-      "fingerprint": "",
-      "record": "",
-      "state": "",
-      "memory": "",
-      "system_snap": "",
-      "volume_snap": ""
-    },
-    "generations": [
-      ""
-    ],
-    "builders": [
-      ""
-    ]
   }
 }

@@ -6,7 +6,6 @@
   "provider": "",
   "vcpu": 0,
   "memory": 0,
-  "workspaces": {},
   "deployment": "",
   "incarnation": ""
 }

@@ -102,7 +102,7 @@ The retained ordinary pass records the same node lifecycle operations as a node-
 ## Force
 
 ```bash
-billet force-destroy --tier billet-8vcpu --reason "host being retired" --yes
+billet force-destroy --tier billet-8vcpu-ubuntu-2404 --reason "host being retired" --yes
 ```
 
 The one operation that fails somebody's build on purpose. It refuses unless admission is already sealed by `billet drain`, because it enumerates a set, shows it to a person and acts on their answer, and a job admitted in between would be destroyed without ever appearing in the list. The target set is fixed when the request is taken; a standing flag would destroy every job launched after it. Every affected job, lease and host is printed before confirmation, forced leases are archived as failed, and it warns that GitHub does not requeue a job whose runner vanished after starting. A lease a node has taken custody of is not touched; `billet leases release --force` is the operation for that, because it goes through the holder rather than underneath it. Exit 2 means refused and nothing destroyed.

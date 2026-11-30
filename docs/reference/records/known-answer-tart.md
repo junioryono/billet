@@ -15,7 +15,7 @@ Success is the kit's own verdict, PASS, against the tolerances the kit states an
 
 ## How it was run
 
-- **The tier:** `billet-ci-4vcpu-ubuntu-2404-arm`, 4 vCPUs and 12 GiB, from the image `ubuntu-runner-arm64-r2.338.2`. It was offered to billet's own repository for this run by Spendify-Money/Platform#3514, and only `macos-01` serves it.
+- **The tier:** `billet-ci-4vcpu-ubuntu-2404-arm`, 4 vCPUs and 12 GiB, from the image `ubuntu-runner-arm64-r2.338.2`. It was offered to billet's own repository for this run by a change to the reference deployment's configuration, and only `macos-01` serves it.
 - **The caller:** `known-answer-run-mac.yml` (#892), with T = 60 s, 2 CPU workers, a 6 GiB memory load, the 135,390,644-byte Linux tarball from kernel.org, and 2 GiB written.
 - **Six runs, one after another**, of six jobs each, one guest at a time: 36 jobs. The first run was the warmup and was discarded, as the kit's method says (`--discard 1 --runs 5`).
 - **The revisions.** The warmup ran billet's `main` at `dedbbc96` and the five measured runs at `e5b4d256`; the caller, the job script and the checker are the same in both.

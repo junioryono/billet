@@ -23,18 +23,26 @@ max_vcpu: 8
 max_memory: 16GiB
 `
 
-// A GOOD BLOCK LOADS, and every value reaches what reads it.
-func TestAWorkspacesBlockLoads(t *testing.T) {
+// NO BACKEND RUNS A WORKSPACE YET, so even a good block is refused, naming where the
+// backend is tracked, and nothing a user writes turns workspaces on.
+func TestAWorkspacesBlockIsRefusedUntilABackendRunsThem(t *testing.T) {
 	t.Parallel()
 
-	cfg, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
-	if err != nil {
-		t.Fatalf("Load: %v", err)
+	_, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
+	if err == nil || !strings.Contains(err.Error(), "no backend runs workspaces yet") ||
+		!strings.Contains(err.Error(), "#976") {
+		t.Fatalf("a good workspaces block loaded with %v, want a refusal saying no backend runs them yet", err)
 	}
+}
 
-	w := cfg.Server.Workspaces
-	if w == nil {
-		t.Fatal("the block did not reach server.workspaces")
+// EVERY VALUE OF THE BLOCK REACHES WHAT READS IT, as the control plane and the
+// operator's commands read it.
+func TestAWorkspacesBlocksValuesReachTheirReaders(t *testing.T) {
+	t.Parallel()
+
+	w := &WorkspacesConfig{
+		IdleWarning: "2h", MaxPerOwner: 5, GoldenImages: []string{"acme-web@verified", "acme-api@verified"},
+		MaxVCPU: 8, MaxMemory: 16 * GiB,
 	}
 
 	if got := w.IdleWarningDuration(); got != 2*time.Hour {

@@ -11,7 +11,7 @@ import (
 // WorkspacesWireVersion is the oldest wire a node runs workspaces and golden builds
 // on, mirrored from nodeapi.VersionWorkspaces as CacheAuthorityWireVersion is,
 // because nodeapi imports this package. A test holds the two equal.
-const WorkspacesWireVersion = 51
+const WorkspacesWireVersion = 52
 
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {

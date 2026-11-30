@@ -36,13 +36,5 @@ RegisterRequest.instances slice
 RegisterRequest.instances[] string
 RegisterRequest.inventory_known tag omitempty
 RegisterRequest.inventory_known bool
-RegisterRequest.workspaces tag omitempty
-RegisterRequest.workspaces pointer
-RegisterRequest.workspaces.runs tag omitempty
-RegisterRequest.workspaces.runs bool
-RegisterRequest.workspaces.builds tag omitempty
-RegisterRequest.workspaces.builds bool
-RegisterRequest.workspaces.store tag omitempty
-RegisterRequest.workspaces.store string
 RegisterRequest.deployment string
 RegisterRequest.incarnation string

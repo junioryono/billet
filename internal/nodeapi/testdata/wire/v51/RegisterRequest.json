@@ -31,11 +31,6 @@
     "RegisterRequest.instances[0]"
   ],
   "inventory_known": true,
-  "workspaces": {
-    "runs": true,
-    "builds": true,
-    "store": "RegisterRequest.workspaces.store"
-  },
   "deployment": "RegisterRequest.deployment",
   "incarnation": "RegisterRequest.incarnation"
 }

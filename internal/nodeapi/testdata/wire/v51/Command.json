@@ -146,51 +146,5 @@
     "lease": "Command.attach.lease",
     "stream": "Command.attach.stream",
     "token": "Command.attach.token"
-  },
-  "workspace": {
-    "compute": "Command.workspace.compute",
-    "provider": "Command.workspace.provider",
-    "workspace": "Command.workspace.workspace",
-    "volume": "Command.workspace.volume",
-    "owner": "Command.workspace.owner",
-    "organisation": "Command.workspace.organisation",
-    "repository": "Command.workspace.repository",
-    "image": "Command.workspace.image",
-    "vcpu": 1961472263,
-    "memory": 354658087,
-    "snapshot": "Command.workspace.snapshot",
-    "golden": {
-      "deployment": "Command.workspace.golden.deployment",
-      "builder": "Command.workspace.golden.builder",
-      "scope": "Command.workspace.golden.scope",
-      "disk": "Command.workspace.golden.disk",
-      "fingerprint": "Command.workspace.golden.fingerprint",
-      "record": "Command.workspace.golden.record",
-      "state": "Command.workspace.golden.state",
-      "memory": "Command.workspace.golden.memory"
-    },
-    "scope": "Command.workspace.scope",
-    "generation": "Command.workspace.generation",
-    "generation_evidence": {
-      "workspace": "Command.workspace.generation_evidence.workspace",
-      "generation": "Command.workspace.generation_evidence.generation",
-      "source": "Command.workspace.generation_evidence.source",
-      "fingerprint": "Command.workspace.generation_evidence.fingerprint",
-      "record": "Command.workspace.generation_evidence.record",
-      "state": "Command.workspace.generation_evidence.state",
-      "memory": "Command.workspace.generation_evidence.memory",
-      "system_snap": "Command.workspace.generation_evidence.system_snap",
-      "volume_snap": "Command.workspace.generation_evidence.volume_snap"
-    },
-    "view": "Command.workspace.view",
-    "view_workspace": "Command.workspace.view_workspace",
-    "view_snap": "Command.workspace.view_snap",
-    "branch": "Command.workspace.branch",
-    "generations": [
-      "Command.workspace.generations[0]"
-    ],
-    "builders": [
-      "Command.workspace.builders[0]"
-    ]
   }
 }
