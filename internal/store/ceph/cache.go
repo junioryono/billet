@@ -1437,9 +1437,10 @@ func (c *Client) holdTrash(handle string, hold trashHold) {
 // ubuntu-01, 2026-11-30), which would otherwise leave it for an hour.
 //
 // NO SOONER THAN goldenHeldRecheck after it was last asked, on either count, since a
-// busy node purges a root disk nearly every pass and removes cache images between
-// them, and every held golden would otherwise be asked again each time. The counter is this client's: a fork's disk another node purges makes
-// the golden due here only by the hour.
+// busy node purges a root disk nearly every pass and removes cache images between them,
+// and every held golden would otherwise be asked again each time. The counter is this
+// client's: a fork's disk another node purges makes the golden due here only by the
+// hour.
 func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
 	if now.Sub(hold.at) >= trashHeldRecheck {
 		return true

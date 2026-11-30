@@ -158,7 +158,8 @@ func (p *Provider) GoldenHolds(ctx context.Context, builder string) (provider.Go
 			}
 
 			if _, err := os.Lstat(j.shapeFile()); errors.Is(err, os.ErrNotExist) {
-				// NO RECORD, NO RESTORE: a restore writes its record before it starts a VMM.
+				// NO RECORD, NO RESTORE: a restore writes its record before it starts a
+				// VMM.
 				continue
 			}
 

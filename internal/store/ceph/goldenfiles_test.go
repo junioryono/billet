@@ -193,7 +193,8 @@ func TestTheCachePoolsGoldensAreListedWhole(t *testing.T) {
 
 	f := newGoldenFake()
 
-	// THE VANISHING DISK IS LISTED ONCE: the listing that proves it gone no longer has it.
+	// THE VANISHING DISK IS LISTED ONCE: the listing that proves it gone no longer has
+	// it.
 	listings := 0
 	f.answer["ls"] = func([]string) ([]byte, error) {
 		listings++
@@ -735,7 +736,8 @@ func TestAGoldensFilesAreFetchedHeldToTheirSize(t *testing.T) {
 		t.Errorf("the fetch wrote %d and %d bytes, want the shares", state.Len(), memory.Len())
 	}
 
-	// THE RAW ARGUMENTS, since dropFlags takes rbd's "-" (its standard output) for a flag.
+	// THE RAW ARGUMENTS, since dropFlags takes rbd's "-" (its standard output) for a
+	// flag.
 	if len(f.calls) != 2 ||
 		!slices.Equal(f.calls[0][len(f.calls[0])-3:], []string{"export", goldenPool + testGolden + "-state", "-"}) ||
 		!slices.Equal(f.calls[1][len(f.calls[1])-3:], []string{"export", goldenPool + testGolden + "-memory", "-"}) {
@@ -757,7 +759,8 @@ func TestAGoldensFilesAreFetchedHeldToTheirSize(t *testing.T) {
 			t.Errorf("FetchGoldenFiles with %s succeeded", name)
 		}
 
-		// THE CAP'S OWN REASON, though the stand-in, as rbd does, reports only a broken pipe.
+		// THE CAP'S OWN REASON, though the stand-in, as rbd does, reports only a broken
+		// pipe.
 		if tc.memorySize == 4095 && !errors.Is(err, errOverBound) {
 			t.Errorf("FetchGoldenFiles with %s = %v, want it called larger than its share", name, err)
 		}
@@ -1049,7 +1052,8 @@ func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 			t.Errorf("ReclaimGolden of a golden %s = %v, want open %t and %q", name, err, tc.open, tc.said)
 		}
 
-		// THE NAME IS RETIRED BEFORE THE BUILDER IS LOOKED FOR, and nothing removed after.
+		// THE NAME IS RETIRED BEFORE THE BUILDER IS LOOKED FOR, and nothing removed
+		// after.
 		retires := strings.Contains(name, "builder's root disk")
 
 		for _, verb := range f.dataVerbs() {

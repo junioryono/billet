@@ -1286,10 +1286,11 @@ func (p *Provider) configure(
 		}})
 	}
 
-	// A DEVICE ONLY WHERE THE TIER MAY BE ATTACHED TO, so every other guest has one thing fewer in
-	// its VMM. Nothing listens on it until the guest serves a terminal, and nothing outside the
-	// jail reaches it but this node. AND ON A GOLDEN BUILD, whose hold a capture asks over it
-	// (guesthold), which every fork of the golden carries for its release.
+	// A DEVICE ONLY WHERE THE TIER MAY BE ATTACHED TO, so every other guest has one
+	// thing fewer in its VMM. Nothing listens on it until the guest serves a terminal,
+	// and nothing outside the jail reaches it but this node. AND ON A GOLDEN BUILD,
+	// whose hold a capture asks over it (guesthold), which every fork of the golden
+	// carries for its release.
 	if spec.GuestAttach || spec.Workload == provider.WorkloadGoldenBuild {
 		steps = append(steps, struct {
 			path string

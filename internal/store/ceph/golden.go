@@ -1183,8 +1183,9 @@ func (c *Client) withdrawWaiting(ctx context.Context) {
 
 // deferToPublications waits while a publication keeps renewing its waiting token, a
 // little past waitingTokenStaleAfter at most, and clears a token unchanged that long:
-// one a publication that died or gave up left. Tokens are compared, never times, so no two nodes' clocks
-// are. A token that cannot be read is an error, and the reap goes no further.
+// one a publication that died or gave up left. Tokens are compared, never times, so no
+// two nodes' clocks are. A token that cannot be read is an error, and the reap goes no
+// further.
 func (c *Client) deferToPublications(ctx context.Context) error {
 	waited, unchanged := time.Duration(0), time.Duration(0)
 
