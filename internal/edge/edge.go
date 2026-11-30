@@ -90,9 +90,10 @@ type SessionStore interface {
 	Read(ctx context.Context, tokenHash string) (Session, error)
 	// End ends a standing session once, answering whether this call ended it.
 	End(ctx context.Context, id, why, by string) (bool, error)
-	// EndedSince is the sessions ended at or after since, oldest first, at most
-	// limit.
-	EndedSince(ctx context.Context, since time.Time, limit int) ([]EndedSession, error)
+	// EndedSince is the sessions ended after the cursor (since, afterID), oldest
+	// first by time and then id, at most limit; an empty afterID takes every
+	// session ended at since.
+	EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error)
 	// Forget deletes the sessions that expired or ended before before.
 	Forget(ctx context.Context, before time.Time) (int64, error)
 }

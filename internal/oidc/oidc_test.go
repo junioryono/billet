@@ -32,6 +32,7 @@ type fakeIssuer struct {
 	keys     []map[string]string
 	down     bool
 	otherIss bool
+	idToken  string
 	asked    atomic.Int64
 }
 
@@ -55,6 +56,17 @@ func newFakeIssuer(t *testing.T) *fakeIssuer {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"issuer": iss, "jwks_uri": f.srv.URL + "/keys",
 			"authorization_endpoint": f.srv.URL + "/authorize", "token_endpoint": f.srv.URL + "/token"})
+	})
+	mux.HandleFunc("POST /token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if r.PostForm.Get("code") != "the-code" || r.PostForm.Get("client_secret") != "cs" ||
+			r.PostForm.Get("code_verifier") == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"id_token": f.idToken, "token_type": "Bearer"})
 	})
 	mux.HandleFunc("/keys", func(w http.ResponseWriter, _ *http.Request) {
 		f.asked.Add(1)
@@ -288,5 +300,121 @@ func TestAnIssuersSecretNeverRenders(t *testing.T) {
 		if strings.Contains(got, "s3cr3t") {
 			t.Errorf("%s rendered %q", name, got)
 		}
+	}
+}
+
+// A BROWSER SIGN-IN'S ID TOKEN IS FOR THE CLIENT: accepted with the client as its
+// audience and this sign-in's nonce, refused with the API's audience, another
+// client as its party, or another nonce, so an ID token and a program's access
+// token are never one another's.
+func TestABrowserSignInsIDTokenIsForTheClient(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	f.setKeys(rsaJWK("k1", &key.PublicKey))
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "billet-api", ClientID: "billet-web", Secret: "cs"})
+
+	idToken := func(edit func(jwt.MapClaims)) string {
+		c := claimsAt(f, now)
+		c["aud"], c["nonce"] = "billet-web", "n-1"
+		edit(c)
+
+		return sign(t, jwt.SigningMethodRS256, "k1", c, key)
+	}
+
+	for name, tc := range map[string]struct {
+		token, nonce string
+		ok           bool
+	}{
+		"for the client":          {idToken(func(jwt.MapClaims) {}), "n-1", true},
+		"its own party":           {idToken(func(c jwt.MapClaims) { c["azp"] = "billet-web" }), "n-1", true},
+		"the API's audience":      {idToken(func(c jwt.MapClaims) { c["aud"] = "billet-api" }), "n-1", false},
+		"another party":           {idToken(func(c jwt.MapClaims) { c["azp"] = "someone-else" }), "n-1", false},
+		"another sign-in's":       {idToken(func(jwt.MapClaims) {}), "n-2", false},
+		"a sign-in with no nonce": {idToken(func(c jwt.MapClaims) { delete(c, "nonce") }), "", false},
+	} {
+		f.mu.Lock()
+		f.idToken = tc.token
+		f.mu.Unlock()
+
+		claims, err := i.Exchange(t.Context(), "the-code", "https://b.example/cb", "v", tc.nonce, now)
+		if tc.ok != (err == nil) || (err != nil && !errors.Is(err, ErrRefused)) {
+			t.Errorf("%s: %+v, %v", name, claims, err)
+		}
+	}
+
+	f.mu.Lock()
+	f.idToken = idToken(func(jwt.MapClaims) {})
+	f.mu.Unlock()
+	if _, err := i.Verify(t.Context(), f.idToken, now); !errors.Is(err, ErrRefused) {
+		t.Errorf("an ID token presented as a bearer token: %v; want refused", err)
+	}
+
+	u, err := i.AuthorizeURL(t.Context(), "https://b.example/cb", "st", "n-1", "ch", now)
+	if err != nil || !strings.HasPrefix(u, f.srv.URL+"/authorize?") || !strings.Contains(u, "client_id=billet-web") ||
+		!strings.Contains(u, "code_challenge_method=S256") || !strings.Contains(u, "nonce=n-1") {
+		t.Errorf("authorize URL %q, %v", u, err)
+	}
+}
+
+// A KEY THE ISSUER REMOVED STOPS BEING TRUSTED once the keys are older than their
+// life, and keys that cannot be read again then are could-not-tell, never trusted.
+func TestARemovedKeyStopsBeingTrusted(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	old, _ := rsa.GenerateKey(rand.Reader, 2048)
+	f.setKeys(rsaJWK("k1", &old.PublicKey))
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "billet"})
+
+	raw := sign(t, jwt.SigningMethodRS256, "k1", claimsAt(f, now.Add(3*time.Hour)), old)
+	if _, err := i.Verify(t.Context(), raw, now); err != nil {
+		t.Fatalf("the key while it is the issuer's: %v", err)
+	}
+
+	f.setKeys()
+	if _, err := i.Verify(t.Context(), raw, now.Add(keysLife+time.Minute)); !errors.Is(err, ErrRefused) {
+		t.Errorf("a removed key past the keys' life: %v; want refused", err)
+	}
+
+	f.setKeys(rsaJWK("k1", &old.PublicKey))
+	stale := issuerFor(f, Config{Audience: "billet"})
+	if _, err := stale.Verify(t.Context(), raw, now); err != nil {
+		t.Fatal(err)
+	}
+	f.setDown(true)
+	if _, err := stale.Verify(t.Context(), raw, now.Add(keysLife+time.Minute)); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("keys past their life that cannot be read again: %v; want could-not-tell", err)
+	}
+}
+
+// AN ISSUER THAT DID NOT ANSWER IS NOT ASKED AGAIN AT ONCE, however many tokens
+// name it: one read, then could-not-tell until the backoff passes.
+func TestAnIssuerThatDidNotAnswerIsNotAskedAgainAtOnce(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	key, _ := rsa.GenerateKey(rand.Reader, 2048)
+	f.setDown(true)
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "billet"})
+	raw := sign(t, jwt.SigningMethodRS256, "k1", claimsAt(f, now), key)
+
+	for range 20 {
+		if _, err := i.Verify(t.Context(), raw, now.Add(time.Second)); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("an unreachable issuer: %v", err)
+		}
+	}
+	if n := f.asked.Load(); n != 1 {
+		t.Errorf("twenty tokens asked an unreachable issuer %d times; want once", n)
+	}
+
+	f.setDown(false)
+	f.setKeys(rsaJWK("k1", &key.PublicKey))
+	if _, err := i.Verify(t.Context(), raw, now.Add(failureBackoff+2*time.Second)); err != nil {
+		t.Errorf("after the backoff, a reachable issuer: %v", err)
 	}
 }

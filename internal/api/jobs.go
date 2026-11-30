@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -150,7 +152,7 @@ func (a *API) listJobs(w http.ResponseWriter, r *http.Request, g *webauth.Grant)
 			}
 
 			if len(out.Jobs) == q.limit || scanned == scanBudget {
-				out.NextCursor = encodeCursor(after)
+				out.NextCursor = a.encodeCursor(after)
 				if i == len(rows)-1 && len(rows) < scanPage {
 					out.NextCursor = ""
 				}
@@ -210,10 +212,10 @@ func (a *API) readListQuery(r *http.Request) (listQuery, error) {
 	v := r.URL.Query()
 	for k, vals := range v {
 		if len(vals) != 1 {
-			return listQuery{}, errors.New(k + " is given more than once")
+			return listQuery{}, errors.New("a parameter is given more than once")
 		}
 		if !knownListParameter(k) {
-			return listQuery{}, errors.New(k + " is not a parameter of this list")
+			return listQuery{}, errors.New("a parameter this list does not take is given; it takes repository, workflow, tier, since, until, limit and cursor")
 		}
 	}
 
@@ -266,7 +268,7 @@ func (a *API) readListQuery(r *http.Request) (listQuery, error) {
 	}
 
 	if s, ok := given(v, "cursor"); ok {
-		c, err := decodeCursor(s)
+		c, err := a.decodeCursor(s)
 		if err != nil {
 			return listQuery{}, err
 		}
@@ -303,24 +305,44 @@ func validRepository(s string) bool {
 	return ok && owner != "" && name != "" && !strings.Contains(name, "/")
 }
 
-// encodeCursor is a cursor as the list hands it out. It is not signed: the
-// caller's authorisation is checked on every row, so a forged position can only
-// skip ahead to rows the caller may see anyway.
-func encodeCursor(c alloc.JobCursor) string {
-	body, _ := json.Marshal(cursorJSON{QueuedAt: c.QueuedAt, Lease: c.LeaseID})
+// errBadCursor is a cursor this list did not hand out, or handed out before the
+// control plane last started.
+var errBadCursor = errors.New("cursor is not one this list handed out; start the list again")
 
-	return base64.RawURLEncoding.EncodeToString(body)
+// encodeCursor is a cursor as the list hands it out: sealed under this
+// process's key. SEALED, NOT SIGNED: a page whose scan ran out of budget names
+// the last row it read, which can be a job of a repository the caller may not
+// see, and its lease and time are not theirs to read. A cursor from before a
+// restart is refused, and the list is begun again.
+func (a *API) encodeCursor(c alloc.JobCursor) string {
+	body, err := json.Marshal(cursorJSON{QueuedAt: c.QueuedAt, Lease: c.LeaseID})
+	if err != nil {
+		return ""
+	}
+
+	nonce := make([]byte, a.cursors.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return ""
+	}
+
+	return base64.RawURLEncoding.EncodeToString(a.cursors.Seal(nonce, nonce, body, nil))
 }
 
-func decodeCursor(s string) (alloc.JobCursor, error) {
-	body, err := base64.RawURLEncoding.DecodeString(s)
-	if err != nil || len(body) > 256 {
-		return alloc.JobCursor{}, errors.New("cursor is not one this list handed out")
+func (a *API) decodeCursor(s string) (alloc.JobCursor, error) {
+	sealed, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || len(sealed) > 512 || len(sealed) < a.cursors.NonceSize() {
+		return alloc.JobCursor{}, errBadCursor
+	}
+
+	n := a.cursors.NonceSize()
+	body, err := a.cursors.Open(nil, sealed[:n], sealed[n:], nil)
+	if err != nil {
+		return alloc.JobCursor{}, errBadCursor
 	}
 
 	var c cursorJSON
 	if err := json.Unmarshal(body, &c); err != nil || c.QueuedAt == "" || c.Lease == "" {
-		return alloc.JobCursor{}, errors.New("cursor is not one this list handed out")
+		return alloc.JobCursor{}, errBadCursor
 	}
 
 	return alloc.JobCursor{QueuedAt: c.QueuedAt, LeaseID: c.Lease}, nil
@@ -357,9 +379,13 @@ func (a *API) job(w http.ResponseWriter, r *http.Request, g *webauth.Grant, leas
 		return
 	}
 
-	rec, err := a.jobs.Record(r.Context(), lease)
+	// AUTHORISED ON THE JOB'S OWN ROW, BEFORE ANYTHING ELSE OF IT IS READ: a job
+	// the caller may not see answers exactly as one that does not exist, whatever
+	// reading the rest of it would have met.
+	scope := g.Scope()
+	rec, err := a.jobs.Record(r.Context(), lease, scope.Sees)
 	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound):
+	case errors.Is(err, alloc.ErrLeaseNotFound), errors.Is(err, jobrecord.ErrNotAdmitted):
 		WriteError(w, http.StatusNotFound, CodeNotFound, "no job you may see has that lease")
 
 		return
@@ -367,7 +393,7 @@ func (a *API) job(w http.ResponseWriter, r *http.Request, g *webauth.Grant, leas
 		WriteError(w, http.StatusServiceUnavailable, CodeUnavailable, "the job could not be read; try again")
 
 		return
-	case !g.Scope().Sees(rec.Repository):
+	case !scope.Sees(rec.Repository):
 		WriteError(w, http.StatusNotFound, CodeNotFound, "no job you may see has that lease")
 
 		return

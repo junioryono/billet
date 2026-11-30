@@ -155,11 +155,15 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, githubBase string, gete
 	e := cfg.Server.Edge
 	owners, repos := cfg.ServedScope()
 
+	jobsAPI, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, time.Now)
+	if err != nil {
+		return edge.Options{}, err
+	}
+
 	opts := edge.Options{
 		Origin: e.Origin(), Secure: e.Secure(), Lifetime: e.Lifetime(), Recheck: e.Recheck(),
 		Served: webauth.NewScope(owners, repos), Store: edgeSessions{a: a},
-		API: api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, time.Now), Schema: api.Schema,
-		Now: time.Now, Log: log,
+		API: jobsAPI, Schema: api.Schema, Now: time.Now, Log: log,
 	}
 
 	if g := e.GitHub; g != nil {
@@ -273,8 +277,9 @@ func (s edgeSessions) End(ctx context.Context, id, why, by string) (bool, error)
 	return s.a.EndEdgeSession(ctx, id, alloc.EdgeSessionEnd(why), by)
 }
 
-func (s edgeSessions) EndedSince(ctx context.Context, since time.Time, limit int) ([]edge.EndedSession, error) {
-	rows, err := s.a.EdgeSessionsEndedSince(ctx, since, limit)
+func (s edgeSessions) EndedSince(ctx context.Context, since time.Time, afterID string, limit int,
+) ([]edge.EndedSession, error) {
+	rows, err := s.a.EdgeSessionsEndedSince(ctx, since, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -303,8 +308,13 @@ func (j *edgeJobs) List(ctx context.Context, f alloc.JobFilter, after alloc.JobC
 	return j.a.ListJobs(ctx, f, after, limit)
 }
 
-func (j *edgeJobs) Record(ctx context.Context, lease string) (jobrecord.Record, error) {
-	return jobrecord.Read(ctx, j.a, lease, jobrecord.ReadOptions{Priors: j.priors.at(ctx)})
+// Record is one job's record as a reader who is not an operator is shown it:
+// admitted on its repository before the rest is read, and strict, so a part the
+// ledger could not read refuses the request rather than being worded into it.
+func (j *edgeJobs) Record(ctx context.Context, lease string, admit func(repo string) bool,
+) (jobrecord.Record, error) {
+	return jobrecord.Read(ctx, j.a, lease, jobrecord.ReadOptions{Priors: j.priors.at(ctx), Admit: admit,
+		Strict: true})
 }
 
 // priorsCache is the runtime history a prediction reads, learned once for each
@@ -320,7 +330,12 @@ type priorsCache struct {
 	held  map[time.Time]*alloc.RuntimePriors
 }
 
-const priorsKept = 24
+// priorsKept is how many hours of history the cache keeps, and priorsBudget how
+// long one learn may take.
+const (
+	priorsKept   = 24
+	priorsBudget = 30 * time.Second
+)
 
 func newPriorsCache(a *alloc.Allocator) *priorsCache {
 	return &priorsCache{a: a, held: map[time.Time]*alloc.RuntimePriors{}}
@@ -337,8 +352,13 @@ func (p *priorsCache) at(ctx context.Context) jobrecord.Priors {
 		}
 		p.mu.Unlock()
 
+		// NOT THE FIRST CALLER'S CONTEXT ALONE: the learn is shared, and that caller
+		// going away must not fail every other waiting on it.
 		v, err, _ := p.group.Do(asOf.UTC().Format(time.RFC3339), func() (any, error) {
-			return p.a.RuntimePriorsAsOf(ctx, asOf)
+			learn, cancel := context.WithTimeout(context.WithoutCancel(ctx), priorsBudget)
+			defer cancel()
+
+			return p.a.RuntimePriorsAsOf(learn, asOf)
 		})
 		if err != nil {
 			return nil, err

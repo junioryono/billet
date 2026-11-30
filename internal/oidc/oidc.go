@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"golang.org/x/sync/singleflight"
 )
 
 // The two failures a token can meet.
@@ -50,10 +51,15 @@ const (
 	maxDocumentBytes = 1 << 20
 	requestTimeout   = 10 * time.Second
 	// discoveryLife is how long a discovery document is trusted before it is read
-	// again, and keyRefetchEvery the least time between two reads of the keys a
-	// token naming an unknown key may cause.
+	// again, and keysLife the keys: a key the issuer has removed, a compromised
+	// one included, stops being trusted within it. keyRefetchEvery is the least
+	// time between two reads of the keys a token naming an unknown key may cause,
+	// and failureBackoff how long a read that failed is not tried again, so a
+	// token naming this issuer cannot make the edge ask it on every request.
 	discoveryLife   = time.Hour
+	keysLife        = time.Hour
 	keyRefetchEvery = time.Minute
+	failureBackoff  = 30 * time.Second
 	// leeway is the clock skew an expiry and a not-before are given.
 	leeway = time.Minute
 )
@@ -101,21 +107,30 @@ type Claims struct {
 	Subject string
 	Name    string
 	Expiry  time.Time
-	// Nonce is the token's nonce, which a browser sign-in compares with its own.
-	Nonce string
+	// Nonce is the token's nonce, which a browser sign-in compares with its own,
+	// and AuthorizedParty its azp, the client an ID token was issued to.
+	Nonce           string
+	AuthorizedParty string
 }
 
 // Issuer is one configured issuer: its configuration, an HTTP client of its own
 // that follows no redirect, and what it last read of the issuer.
+//
+// NO LOCK IS HELD ACROSS A REQUEST TO THE ISSUER: reads are shared through a
+// singleflight group under a bound of their own, and mu guards only what they
+// stored, so a slow issuer delays the reads that need it and no other.
 type Issuer struct {
 	cfg    Config
 	client *http.Client
+	group  singleflight.Group
 
 	mu         sync.Mutex
 	discovery  *discovery
 	readAt     time.Time
+	discFailed time.Time
 	keys       map[string]crypto.PublicKey
 	keysReadAt time.Time
+	keysFailed time.Time
 }
 
 // discovery is what this package reads of an issuer's discovery document.
@@ -180,8 +195,15 @@ func IssuerOf(raw string) (string, bool) {
 // Verify checks a token this issuer signed, at now: its signature under one of
 // the issuer's keys by an asymmetric algorithm, its issuer exactly, its
 // audience, its expiry and not-before with a minute's leeway, a subject, and the
-// required claim. ErrRefused and ErrUnavailable are the two failures.
+// required claim. ErrRefused and ErrUnavailable are the two failures. The
+// audience is the configured one, which a program's access token names.
 func (i *Issuer) Verify(ctx context.Context, raw string, now time.Time) (Claims, error) {
+	return i.verify(ctx, raw, now, i.cfg.Audience)
+}
+
+// verify is Verify for a token meant for audience: the configured audience for
+// a bearer token, the client for a browser sign-in's ID token.
+func (i *Issuer) verify(ctx context.Context, raw string, now time.Time, audience string) (Claims, error) {
 	if len(raw) > maxTokenBytes {
 		return Claims{}, fmt.Errorf("%w: the token is larger than %d bytes", ErrRefused, maxTokenBytes)
 	}
@@ -215,18 +237,18 @@ func (i *Issuer) Verify(ctx context.Context, raw string, now time.Time) (Claims,
 		return Claims{}, fmt.Errorf("%w: the signature does not verify", ErrRefused)
 	}
 
-	return i.judge(claims, now)
+	return i.judge(claims, now, audience)
 }
 
-// judge checks a verified token's claims.
-func (i *Issuer) judge(c jwt.MapClaims, now time.Time) (Claims, error) {
+// judge checks a verified token's claims, for audience.
+func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims, error) {
 	iss, _ := c["iss"].(string)
 	sub, _ := c["sub"].(string)
 
 	switch {
 	case iss != i.cfg.Issuer:
 		return Claims{}, fmt.Errorf("%w: it was issued by another issuer", ErrRefused)
-	case !audienceHolds(c["aud"], i.cfg.Audience):
+	case audience == "" || !audienceHolds(c["aud"], audience):
 		return Claims{}, fmt.Errorf("%w: it is not for this audience", ErrRefused)
 	case sub == "":
 		return Claims{}, fmt.Errorf("%w: it names no subject", ErrRefused)
@@ -257,8 +279,9 @@ func (i *Issuer) judge(c jwt.MapClaims, now time.Time) (Claims, error) {
 		name, _ = c["preferred_username"].(string)
 	}
 	nonce, _ := c["nonce"].(string)
+	azp, _ := c["azp"].(string)
 
-	return Claims{Subject: sub, Name: name, Expiry: exp, Nonce: nonce}, nil
+	return Claims{Subject: sub, Name: name, Expiry: exp, Nonce: nonce, AuthorizedParty: azp}, nil
 }
 
 // numericTime is a JSON number of seconds since the epoch.
@@ -307,10 +330,33 @@ func keyFits(alg string, key crypto.PublicKey) bool {
 	return false
 }
 
-// key is the issuer's key named kid. An unknown kid reads the keys again, at
-// most once a minute, since the issuer may have rotated; a token naming no kid
-// is accepted only from an issuer with one key.
+// key is the issuer's key named kid. The keys are read again once older than
+// keysLife, so a key the issuer removed stops being trusted, and when a token
+// names one they do not hold, at most once a minute, since the issuer may have
+// rotated; a token naming no kid is accepted only from an issuer with one key. A
+// read that fails is not tried again within failureBackoff, and keys past their
+// life that cannot be read again are not trusted: ErrUnavailable.
 func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.PublicKey, error) {
+	i.mu.Lock()
+	fresh := i.keys != nil && now.Sub(i.keysReadAt) < keysLife
+	k, held := i.pick(kid)
+	recent := i.keys != nil && now.Sub(i.keysReadAt) < keyRefetchEvery
+	backingOff := !i.keysFailed.IsZero() && now.Sub(i.keysFailed) < failureBackoff
+	i.mu.Unlock()
+
+	switch {
+	case fresh && held:
+		return k, nil
+	case fresh && recent:
+		return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
+	case backingOff:
+		return nil, fmt.Errorf("%w: its keys could not be read a moment ago", ErrUnavailable)
+	}
+
+	if _, err, _ := i.group.Do("keys", func() (any, error) { return nil, i.readKeys(ctx, now) }); err != nil {
+		return nil, err
+	}
+
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
@@ -318,19 +364,13 @@ func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.Pub
 		return k, nil
 	}
 
-	if i.keys != nil && now.Sub(i.keysReadAt) < keyRefetchEvery {
-		return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
-	}
-
-	if err := i.readKeys(ctx, now); err != nil {
-		return nil, err
-	}
-
-	if k, ok := i.pick(kid); ok {
-		return k, nil
-	}
-
 	return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
+}
+
+// shared is a context for a read several callers wait on: not the first
+// caller's alone, so its going away fails nobody else, and bounded.
+func shared(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 2*requestTimeout)
 }
 
 // pick is the key kid names, or the one key when kid is empty.
@@ -349,24 +389,45 @@ func (i *Issuer) pick(kid string) (crypto.PublicKey, bool) {
 	return k, ok
 }
 
-// readKeys reads the issuer's keys through its discovery document. Called with
-// i.mu held.
+// readKeys reads the issuer's keys through its discovery document, and keeps
+// them, or when the read failed. Called through the group, never with i.mu held.
 func (i *Issuer) readKeys(ctx context.Context, now time.Time) error {
+	ctx, cancel := shared(ctx)
+	defer cancel()
+
+	keys, err := i.fetchKeys(ctx, now)
+
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	if err != nil {
+		i.keysFailed = now
+
+		return err
+	}
+
+	i.keys, i.keysReadAt, i.keysFailed = keys, now, time.Time{}
+
+	return nil
+}
+
+// fetchKeys is the issuer's key set, read whole.
+func (i *Issuer) fetchKeys(ctx context.Context, now time.Time) (map[string]crypto.PublicKey, error) {
 	d, err := i.discover(ctx, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	body, err := i.fetch(ctx, d.JWKSURI)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	var set struct {
 		Keys []json.RawMessage `json:"keys"`
 	}
 	if err := json.Unmarshal(body, &set); err != nil || set.Keys == nil {
-		return fmt.Errorf("%w: the issuer's keys are not a JSON Web Key Set", ErrUnavailable)
+		return nil, fmt.Errorf("%w: the issuer's keys are not a JSON Web Key Set", ErrUnavailable)
 	}
 
 	keys := map[string]crypto.PublicKey{}
@@ -377,18 +438,52 @@ func (i *Issuer) readKeys(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	i.keys, i.keysReadAt = keys, now
-
-	return nil
+	return keys, nil
 }
 
-// discoveryOf is the discovery document, read again past its life. Called with
-// i.mu held.
+// discover is the discovery document, read again past its life, through the
+// group; a read that failed is not tried again within failureBackoff.
 func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error) {
-	if i.discovery != nil && now.Sub(i.readAt) < discoveryLife {
-		return i.discovery, nil
+	i.mu.Lock()
+	d, readAt, failed := i.discovery, i.readAt, i.discFailed
+	i.mu.Unlock()
+
+	switch {
+	case d != nil && now.Sub(readAt) < discoveryLife:
+		return d, nil
+	case !failed.IsZero() && now.Sub(failed) < failureBackoff:
+		return nil, fmt.Errorf("%w: its discovery document could not be read a moment ago", ErrUnavailable)
 	}
 
+	v, err, _ := i.group.Do("discovery", func() (any, error) {
+		ctx, cancel := shared(ctx)
+		defer cancel()
+
+		read, err := i.readDiscovery(ctx)
+
+		i.mu.Lock()
+		defer i.mu.Unlock()
+
+		if err != nil {
+			i.discFailed = now
+
+			return nil, err
+		}
+		i.discovery, i.readAt, i.discFailed = read, now, time.Time{}
+
+		return read, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	got, _ := v.(*discovery)
+
+	return got, nil
+}
+
+// readDiscovery reads and checks the discovery document.
+func (i *Issuer) readDiscovery(ctx context.Context) (*discovery, error) {
 	body, err := i.fetch(ctx, strings.TrimSuffix(i.cfg.Issuer, "/")+"/.well-known/openid-configuration")
 	if err != nil {
 		return nil, err
@@ -407,8 +502,6 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 	case !isHTTPS(d.JWKSURI):
 		return nil, fmt.Errorf("%w: the issuer's keys are not served over https", ErrUnavailable)
 	}
-
-	i.discovery, i.readAt = &d, now
 
 	return &d, nil
 }
@@ -517,9 +610,7 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, bool) {
 // issuer whose discovery document could not be read.
 func (i *Issuer) AuthorizeURL(ctx context.Context, redirect, state, nonce, challenge string, now time.Time,
 ) (string, error) {
-	i.mu.Lock()
 	d, err := i.discover(ctx, now)
-	i.mu.Unlock()
 
 	if err != nil {
 		return "", err
@@ -551,9 +642,7 @@ func (i *Issuer) AuthorizeURL(ctx context.Context, redirect, state, nonce, chall
 // verify, are ErrRefused; an issuer that cannot be asked is ErrUnavailable.
 func (i *Issuer) Exchange(ctx context.Context, code, redirect, verifier, nonce string, now time.Time,
 ) (Claims, error) {
-	i.mu.Lock()
 	d, err := i.discover(ctx, now)
-	i.mu.Unlock()
 
 	if err != nil {
 		return Claims{}, err
@@ -575,9 +664,15 @@ func (i *Issuer) Exchange(ctx context.Context, code, redirect, verifier, nonce s
 		return Claims{}, err
 	}
 
-	claims, err := i.Verify(ctx, raw, now)
+	// AN ID TOKEN IS FOR THE CLIENT, not for the audience a program's access token
+	// names: verified against the client id, and against azp when it names a party,
+	// so the two kinds of token are never one another's.
+	claims, err := i.verify(ctx, raw, now, i.cfg.ClientID)
 	if err != nil {
 		return Claims{}, err
+	}
+	if claims.AuthorizedParty != "" && claims.AuthorizedParty != i.cfg.ClientID {
+		return Claims{}, fmt.Errorf("%w: it was issued to another client", ErrRefused)
 	}
 	if nonce == "" || claims.Nonce != nonce {
 		return Claims{}, fmt.Errorf("%w: its nonce is not this sign-in's", ErrRefused)

@@ -37,9 +37,23 @@ type Route struct {
 	// Parameters are the query parameters; PathParameter the one {name}.
 	Parameters    []Parameter
 	PathParameter string
-	// Refusals are the error statuses the route answers with besides 401 and 503,
-	// which every route can.
+	// Refusals are the error statuses the route answers with besides the edge's
+	// own, which every route can (edgeRefusals).
 	Refusals []int
+}
+
+// edgeRefusals are what the edge answers any route with before the route sees
+// the request: two credentials (400), none or one it does not accept (401), a
+// person who sees nothing served or a mutation without its Origin and CSRF token
+// (403), and could-not-tell (503).
+var edgeRefusals = []int{400, 401, 403, 503}
+
+// refusalsOf is the edge's refusals and a route's own, each once, in order.
+func refusalsOf(own []int) []int {
+	out := slices.Concat(edgeRefusals, own)
+	slices.Sort(out)
+
+	return slices.Compact(out)
 }
 
 // Parameter is one query parameter: its name, its words, and an OpenAPI format
@@ -81,7 +95,7 @@ func Generate(d Document) ([]byte, error) {
 			"200": map[string]any{"description": r.Summary,
 				"content": map[string]any{"application/json": map[string]any{"schema": respRef}}},
 		}
-		for _, status := range append([]int{401, 503}, r.Refusals...) {
+		for _, status := range refusalsOf(r.Refusals) {
 			responses[fmt.Sprint(status)] = map[string]any{"description": refusalWords[status],
 				"content": map[string]any{"application/json": map[string]any{"schema": errRef}}}
 		}
@@ -262,15 +276,57 @@ func (g *generator) ref(t reflect.Type) map[string]any {
 // withheld is a component for t without the members withheld, named for it.
 func (g *generator) withheld(t reflect.Type, withheld []string) map[string]any {
 	g.ref(t)
-	key := name(t) + "ForReader"
-	g.schemas[key] = g.object(t, withheld)
 
-	return map[string]any{"$ref": "#/components/schemas/" + key}
+	paths := make([][]string, 0, len(withheld))
+	for _, w := range withheld {
+		paths = append(paths, strings.Split(w, "."))
+	}
+
+	return g.without(t, paths)
+}
+
+// without is the schema for t with the members paths name taken out, each path
+// dotted through objects and the arrays and pointers between them: every struct
+// on a path gets a component of its own, named for the reader.
+func (g *generator) without(t reflect.Type, paths [][]string) map[string]any {
+	switch t.Kind() {
+	case reflect.Pointer:
+		return map[string]any{"anyOf": []any{g.without(t.Elem(), paths), map[string]any{"type": "null"}}}
+	case reflect.Slice:
+		return map[string]any{"type": []any{"array", "null"}, "items": g.without(t.Elem(), paths)}
+	case reflect.Struct:
+		key := name(t) + "ForReader"
+		if _, ok := g.schemas[key]; !ok {
+			g.schemas[key] = map[string]any{} // reserves the name against recursion
+			g.schemas[key] = g.object(t, paths)
+		}
+
+		return map[string]any{"$ref": "#/components/schemas/" + key}
+	}
+
+	return g.ref(t)
+}
+
+// under is what the withheld paths say of one member: the rest of each path that
+// goes on through it, and whether a path ends at it, which takes it out.
+func under(withheld [][]string, member string) ([][]string, bool) {
+	var deeper [][]string
+	for _, p := range withheld {
+		switch {
+		case p[0] != member:
+		case len(p) == 1:
+			return nil, true
+		default:
+			deeper = append(deeper, p[1:])
+		}
+	}
+
+	return deeper, false
 }
 
 // object is a struct's schema: its members as encoding/json writes them, each
 // required unless omitempty, and no others.
-func (g *generator) object(t reflect.Type, withheld []string) map[string]any {
+func (g *generator) object(t reflect.Type, withheld [][]string) map[string]any {
 	props := map[string]any{}
 	var required []string
 
@@ -290,7 +346,7 @@ func (g *generator) object(t reflect.Type, withheld []string) map[string]any {
 
 // members adds t's members to props, promoting an embedded struct's as
 // encoding/json does.
-func (g *generator) members(t reflect.Type, withheld []string, props map[string]any, required *[]string) {
+func (g *generator) members(t reflect.Type, withheld [][]string, props map[string]any, required *[]string) {
 	for i := range t.NumField() {
 		f := t.Field(i)
 		tag := f.Tag.Get("json")
@@ -307,11 +363,15 @@ func (g *generator) members(t reflect.Type, withheld []string, props map[string]
 		if jsonName == "" {
 			jsonName = f.Name
 		}
-		if slices.Contains(withheld, jsonName) {
+		deeper, gone := under(withheld, jsonName)
+		if gone {
 			continue
 		}
 
 		schema := g.ref(f.Type)
+		if len(deeper) > 0 {
+			schema = g.without(f.Type, deeper)
+		}
 		if d := g.docs[name(t)].fields[f.Name]; d != "" {
 			if _, isRef := schema["$ref"]; isRef {
 				schema = map[string]any{"allOf": []any{schema}, "description": d}

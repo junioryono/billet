@@ -17,16 +17,26 @@ type Egress struct {
 
 // ReadEgress reads what the host saw of a lease's network.
 func ReadEgress(ctx context.Context, a *alloc.Allocator, leaseID string) Egress {
+	e, err := readEgress(ctx, a, leaseID)
+	if err != nil {
+		return Egress{Unreadable: "the ledger's row could not be read: " + strconv.Quote(err.Error())}
+	}
+
+	return e
+}
+
+// readEgress is ReadEgress with a row the ledger could not read as an error.
+func readEgress(ctx context.Context, a *alloc.Allocator, leaseID string) (Egress, error) {
 	row, err := a.LeaseEgress(ctx, leaseID)
 
 	switch {
 	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return Egress{}
+		return Egress{}, nil
 	case err != nil:
-		return Egress{Unreadable: "the ledger's row could not be read: " + strconv.Quote(err.Error())}
+		return Egress{}, err
 	}
 
-	return Egress{Row: &row}
+	return Egress{Row: &row}, nil
 }
 
 // Names is what each address answered for, or nil when nothing watched the job's

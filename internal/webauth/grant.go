@@ -144,6 +144,12 @@ func (g *Grant) Scope() Scope {
 // less: a request authorised for a repository the person can no longer see must
 // not keep running. It answers whether the grant still holds.
 func (g *Grant) Rescope(next Scope) bool {
+	// AN ENDED GRANT IS NOT WIDENED BACK INTO HOLDING: what ended it (a
+	// revocation, an expiry) decided, and a later scope does not undo that.
+	if !g.Holds() {
+		return false
+	}
+
 	g.mu.Lock()
 	narrowed := !covers(next, g.scope)
 	g.scope = next

@@ -250,10 +250,10 @@ func (a *Allocator) EdgeSessions(ctx context.Context, now time.Time, limit int) 
 	return out, err
 }
 
-// EdgeSessionsEndedSince is the sessions ended at or after since, oldest first,
-// at most limit. A caller that reads limit rows reads again from the last one's
-// time, since several may end in one instant.
-func (a *Allocator) EdgeSessionsEndedSince(ctx context.Context, since time.Time, limit int,
+// EdgeSessionsEndedSince is the sessions ended after the cursor (since, afterID),
+// oldest first, at most limit; an empty afterID takes every session ended at since.
+// A caller that reads limit rows reads on from the last one, its time and its id.
+func (a *Allocator) EdgeSessionsEndedSince(ctx context.Context, since time.Time, afterID string, limit int,
 ) ([]EndedEdgeSession, error) {
 	if limit <= 0 {
 		return nil, errors.New("alloc: a list of ended sessions holds at least one")
@@ -263,7 +263,7 @@ func (a *Allocator) EdgeSessionsEndedSince(ctx context.Context, since time.Time,
 
 	err := a.db.View(ctx, func(q querier) error {
 		rows, err := state.ReadQueries(q).ListEdgeSessionsEndedSince(ctx, ledgerdb.ListEdgeSessionsEndedSinceParams{
-			Since: ts(since), MaxRows: int64(limit),
+			Since: ts(since), AfterID: afterID, MaxRows: int64(limit),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: list the sessions ended since %s: %w", ts(since), err)

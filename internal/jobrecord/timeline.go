@@ -14,28 +14,39 @@ import (
 // none.
 func Timeline(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, measured *alloc.RecordedUsage,
 ) (*usage.Timeline, string) {
+	tl, why, err := timeline(ctx, a, rec, measured)
+	if err != nil {
+		return nil, "the usage series could not be read: " + strconv.Quote(err.Error())
+	}
+
+	return tl, why
+}
+
+// timeline is Timeline with a series the ledger could not read as an error.
+func timeline(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, measured *alloc.RecordedUsage,
+) (*usage.Timeline, string, error) {
 	if measured == nil {
-		return nil, "no usage report was recorded"
+		return nil, "no usage report was recorded", nil
 	}
 	series, err := a.LeaseUsageSeries(ctx, rec.LeaseID)
 	switch {
 	case errors.Is(err, alloc.ErrLeaseNotFound) && rec.DetailRetiredAt != "":
-		return nil, DetailRetired(rec)
+		return nil, DetailRetired(rec), nil
 	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return nil, "the usage report came with no series"
+		return nil, "the usage report came with no series", nil
 	case err != nil:
-		return nil, "the usage series could not be read: " + strconv.Quote(err.Error())
+		return nil, "", err
 	}
 	tl, err := usage.TimelineOf(series.Codec, series.Data)
 	switch {
 	case errors.Is(err, usage.ErrNoClock):
 		return nil, "the series was recorded without its start on the host's clock (by a node, or for a " +
-			"control plane, older than wire 28), so no step can be placed on it"
+			"control plane, older than wire 28), so no step can be placed on it", nil
 	case err != nil:
-		return nil, "the usage series could not be decoded: " + strconv.Quote(err.Error())
+		return nil, "the usage series could not be decoded: " + strconv.Quote(err.Error()), nil
 	}
 
-	return &tl, ""
+	return &tl, "", nil
 }
 
 // DetailRetired says that a job's per-sample series, destinations and guest

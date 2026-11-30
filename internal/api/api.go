@@ -11,7 +11,11 @@ package api
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	_ "embed"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -30,9 +34,11 @@ var Schema []byte
 type Jobs interface {
 	// List is one page of ListJobs.
 	List(ctx context.Context, f alloc.JobFilter, after alloc.JobCursor, limit int) ([]alloc.JobSummary, error)
-	// Record is one job's record (jobrecord.Read): alloc.ErrLeaseNotFound for a
-	// lease never assigned a job, and any other error could-not-tell.
-	Record(ctx context.Context, lease string) (jobrecord.Record, error)
+	// Record is one job's record (jobrecord.Read), read only once admit says its
+	// repository may be seen: jobrecord.ErrNotAdmitted for one it refuses,
+	// alloc.ErrLeaseNotFound for a lease never assigned a job, and any other error
+	// could-not-tell.
+	Record(ctx context.Context, lease string, admit func(repo string) bool) (jobrecord.Record, error)
 }
 
 // Route is one route of the API: its method and pattern, what it answers with,
@@ -77,11 +83,28 @@ func Routes() []Route {
 type API struct {
 	jobs Jobs
 	now  func() time.Time
+	// cursors seals the list's cursors under a key this process drew.
+	cursors cipher.AEAD
 }
 
 // New is the API over jobs, on clock now.
-func New(jobs Jobs, now func() time.Time) *API {
-	return &API{jobs: jobs, now: now}
+func New(jobs Jobs, now func() time.Time) (*API, error) {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("api: draw the cursor key: %w", err)
+	}
+
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("api: the cursor key: %w", err)
+	}
+
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("api: the cursor key: %w", err)
+	}
+
+	return &API{jobs: jobs, now: now, cursors: aead}, nil
 }
 
 // ServeHTTP serves a request the edge authenticated. One the edge did not, with

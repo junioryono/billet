@@ -842,6 +842,7 @@ linters:
             - "!$test"
           allow:
             - $gostd
+            - golang.org/x/sync/singleflight$
             - github.com/golang-jwt/jwt/v4$
 
         # THE API READS AND DECIDES NOTHING ELSE. It serves the jobs the allocator

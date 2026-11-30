@@ -5,11 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -97,17 +99,29 @@ func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
 	return true, nil
 }
 
-func (m *memStore) EndedSince(_ context.Context, since time.Time, _ int) ([]EndedSession, error) {
+// EndedSince answers as the ledger's query does: after the cursor, oldest first
+// by time and then id, at most limit.
+func (m *memStore) EndedSince(_ context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []EndedSession
 	for _, s := range m.byID {
-		if !s.EndedAt.IsZero() && !s.EndedAt.Before(since) {
+		switch {
+		case s.EndedAt.IsZero() || s.EndedAt.Before(since):
+		case s.EndedAt.Equal(since) && s.ID <= afterID:
+		default:
 			out = append(out, EndedSession{ID: s.ID, EndedAt: s.EndedAt})
 		}
 	}
+	slices.SortFunc(out, func(a, b EndedSession) int {
+		if c := a.EndedAt.Compare(b.EndedAt); c != 0 {
+			return c
+		}
 
-	return out, nil
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	return out[:min(len(out), limit)], nil
 }
 
 func (m *memStore) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
@@ -132,6 +146,12 @@ type fakeGitHub struct {
 	calls                    int
 	refreshed, visibleCalled int
 	lastChallenge            string
+	// rotation counts the refreshes that rotated the tokens; gate, when set,
+	// holds every listing until it is closed.
+	rotation int
+	gate     chan struct{}
+	// listing, when set, is told each time a listing reaches the gate.
+	listing chan struct{}
 }
 
 func (f *fakeGitHub) AuthorizeURL(redirect, state, challenge string) string {
@@ -153,7 +173,8 @@ func (f *fakeGitHub) Exchange(_ context.Context, code, _, verifier string, now t
 	if code != "the-code" || webauth.Challenge(webauth.Secret(verifier)) != f.lastChallenge {
 		return github.UserToken{}, github.ErrSignInRefused
 	}
-	t := github.UserToken{Access: "gho_access", Refresh: "ghr_refresh"}
+	t := github.UserToken{Access: github.UserCredential(f.currentAccess()),
+		Refresh: github.UserCredential(f.currentRefresh())}
 	if f.expiresIn > 0 {
 		t.ExpiresAt = now.Add(f.expiresIn)
 	}
@@ -161,6 +182,9 @@ func (f *fakeGitHub) Exchange(_ context.Context, code, _, verifier string, now t
 	return t, nil
 }
 
+// Refresh rotates both tokens, as GitHub's refresh does: the refresh token it
+// was given is spent, and a later refresh or read with the old access token is
+// refused.
 func (f *fakeGitHub) Refresh(_ context.Context, t github.UserToken, now time.Time) (github.UserToken, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -169,10 +193,18 @@ func (f *fakeGitHub) Refresh(_ context.Context, t github.UserToken, now time.Tim
 	if f.refreshErr != nil {
 		return github.UserToken{}, f.refreshErr
 	}
-	t.ExpiresAt = now.Add(time.Hour)
+	if t.Refresh.Reveal() != f.currentRefresh() {
+		return github.UserToken{}, github.ErrSignInAgain
+	}
+	f.rotation++
 
-	return t, nil
+	return github.UserToken{Access: github.UserCredential(f.currentAccess()),
+		Refresh: github.UserCredential(f.currentRefresh()), ExpiresAt: now.Add(time.Hour)}, nil
 }
+
+// currentAccess and currentRefresh are the tokens GitHub accepts now.
+func (f *fakeGitHub) currentAccess() string  { return fmt.Sprintf("gho_access_%d", f.rotation) }
+func (f *fakeGitHub) currentRefresh() string { return fmt.Sprintf("ghr_refresh_%d", f.rotation) }
 
 func (f *fakeGitHub) User(context.Context, github.UserToken) (github.SignInUser, error) {
 	f.mu.Lock()
@@ -185,13 +217,28 @@ func (f *fakeGitHub) User(context.Context, github.UserToken) (github.SignInUser,
 	return github.SignInUser{Login: "octocat", ID: 1001, Name: "Mona"}, nil
 }
 
-func (f *fakeGitHub) VisibleRepositories(context.Context, github.UserToken) ([]string, error) {
+// VisibleRepositories answers for the current access token alone, after the
+// gate opens when one is set.
+func (f *fakeGitHub) VisibleRepositories(_ context.Context, t github.UserToken) ([]string, error) {
+	f.mu.Lock()
+	gate, listing := f.gate, f.listing
+	f.mu.Unlock()
+	if gate != nil {
+		if listing != nil {
+			listing <- struct{}{}
+		}
+		<-gate
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	f.visibleCalled++
-	if f.visibleErr != nil {
+	switch {
+	case f.visibleErr != nil:
 		return nil, f.visibleErr
+	case t.Access.Reveal() != f.currentAccess():
+		return nil, github.ErrSignInAgain
 	}
 
 	return append([]string(nil), f.repos...), nil
@@ -298,7 +345,7 @@ func newRig(t *testing.T, now func() time.Time) *rig {
 		issuer: &fakeIssuer{name: "https://idp.example.com", claims: oidc.Claims{Subject: "u-1", Name: "Ursula"}},
 		api:    newWhoAPI()}
 	if now == nil {
-		r.clock = &clock{now: time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)}
+		r.clock = &clock{now: time.Now().UTC().Truncate(time.Second)}
 		now = r.clock.Now
 	}
 	r.store = newMemStore(now)
@@ -643,12 +690,13 @@ type countingStore struct {
 	n  int
 }
 
-func (c *countingStore) EndedSince(ctx context.Context, since time.Time, limit int) ([]EndedSession, error) {
+func (c *countingStore) EndedSince(ctx context.Context, since time.Time, afterID string, limit int,
+) ([]EndedSession, error) {
 	c.mu.Lock()
 	c.n++
 	c.mu.Unlock()
 
-	return c.memStore.EndedSince(ctx, since, limit)
+	return c.memStore.EndedSince(ctx, since, afterID, limit)
 }
 
 func (c *countingStore) endedSince() int {
@@ -687,6 +735,7 @@ func TestWhatAPersonMaySeeIsReadAgain(t *testing.T) {
 			r.store.only().EndedAt)
 	}
 
+	r.clock.advance(recheckBackoff)
 	r.gh.set(func(f *fakeGitHub) { f.visibleErr = github.ErrSignInAgain })
 	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized ||
 		codeOf(rec) != "sign_in_again" || r.store.only().EndedAt.IsZero() {
@@ -718,8 +767,219 @@ func TestAnExpiringTokenIsRefreshed(t *testing.T) {
 
 	r.clock.advance(70 * time.Minute)
 	r.gh.set(func(f *fakeGitHub) { f.refreshErr = github.ErrSignInAgain })
-	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized || codeOf(rec) != "sign_in_again" {
-		t.Errorf("a refresh GitHub refused: %d %s", rec.Code, codeOf(rec))
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized || codeOf(rec) != "sign_in_again" ||
+		r.store.only().EndedAt.IsZero() {
+		t.Errorf("a refresh GitHub refused: %d %s, ended %v; want the session ended", rec.Code, codeOf(rec),
+			r.store.only().EndedAt)
+	}
+}
+
+// A REFRESHED TOKEN IS KEPT THOUGH THE READ AFTER IT FAILS: the refresh spent the
+// old refresh token, and a short outage must not make the next recheck send it
+// and end the session.
+func TestARefreshedTokenOutlivesAReadThatFailed(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.gh.set(func(f *fakeGitHub) { f.expiresIn = 8 * time.Minute })
+	b := r.signIn()
+
+	r.clock.advance(7*time.Minute + 30*time.Second)
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = errors.New("502") })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a recheck GitHub did not answer: %d", rec.Code)
+	}
+
+	r.clock.advance(time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = nil })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusOK || r.gh.refreshed != 1 ||
+		!r.store.only().EndedAt.IsZero() {
+		t.Errorf("the next recheck: %d after %d refreshes, ended %v; want 200 on the token kept, one refresh, "+
+			"the session standing", rec.Code, r.gh.refreshed, r.store.only().EndedAt)
+	}
+}
+
+// A RECHECK GITHUB DID NOT ANSWER IS NOT ASKED AGAIN AT ONCE: the next requests
+// are refused as could-not-tell without spending the person's rate limit.
+func TestAFailedRecheckBacksOff(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	r.clock.advance(6 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = errors.New("502") })
+
+	_ = r.do(http.MethodGet, "/api/v1/x", b.send)
+	asked := r.gh.visibleCalled
+	for range 5 {
+		if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusServiceUnavailable {
+			t.Errorf("within the backoff: %d", rec.Code)
+		}
+	}
+	if r.gh.visibleCalled != asked {
+		t.Errorf("five requests within the backoff asked GitHub %d more times", r.gh.visibleCalled-asked)
+	}
+
+	r.clock.advance(recheckBackoff)
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = nil })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusOK {
+		t.Errorf("after the backoff: %d", rec.Code)
+	}
+}
+
+// A PERSON WHO NOW SEES MORE THAN ONE READ TAKES IS REFUSED AS AT SIGN-IN, and
+// their session ends.
+func TestTooManyRepositoriesOnARecheckEndsTheSession(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	r.clock.advance(6 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.visibleErr = github.ErrTooManyRepositories })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusForbidden || r.store.only().EndedAt.IsZero() {
+		t.Errorf("too many repositories on a recheck: %d, ended %v", rec.Code, r.store.only().EndedAt)
+	}
+}
+
+// A NARROWER SCOPE ENDS THE REQUESTS THE WIDER ONE AUTHORISED, and the session
+// goes on under the narrower one.
+func TestANarrowerScopeEndsWhatTheWiderOneAuthorised(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/api", "acme/web"} })
+	b := r.signIn()
+
+	done := make(chan int, 1)
+	go func() { done <- r.do(http.MethodGet, "/api/v1/wait", b.send).Code }()
+	<-r.api.entered
+
+	r.clock.advance(6 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/web"} })
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), `["acme/web"]`) {
+		t.Fatalf("the recheck: %d %s", rec.Code, rec.Body)
+	}
+
+	select {
+	case <-r.api.ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the request the wider scope authorised is still running")
+	}
+	<-done
+}
+
+// A REVOCATION THE WATCH APPLIES WHILE A RECHECK READS GITHUB IS NOT UNDONE BY
+// THE RECHECK: the request that started it is refused, and so is the next.
+func TestARevocationDuringARecheckIsNotUndone(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/api", "acme/web"} })
+	b := r.signIn()
+
+	gate, listing := make(chan struct{}), make(chan struct{}, 1)
+	r.gh.set(func(f *fakeGitHub) { f.gate, f.listing, f.repos = gate, listing, []string{"acme/web"} })
+	r.clock.advance(6 * time.Minute)
+
+	done := make(chan int, 1)
+	go func() { done <- r.do(http.MethodGet, "/api/v1/x", b.send).Code }()
+
+	select {
+	case <-listing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the recheck never reached GitHub")
+	}
+
+	id := r.store.only().ID
+	if _, err := r.store.End(t.Context(), id, EndRevoked, "root"); err != nil {
+		t.Fatal(err)
+	}
+	r.srv.drop(id)
+	close(gate)
+
+	if code := <-done; code == http.StatusOK {
+		t.Error("the request whose recheck raced the revocation was served")
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the next request: %d", rec.Code)
+	}
+}
+
+// TWO SESSION COOKIES ARE NOBODY, AND BESIDE A BEARER TOKEN THEY ARE TWO
+// CREDENTIALS.
+func TestPlantedSessionCookiesAreRefused(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	twice := func(req *http.Request) {
+		b.send(req)
+		req.AddCookie(&http.Cookie{Name: "__Host-billet-session", Value: "planted"})
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/x", twice); rec.Code != http.StatusUnauthorized {
+		t.Errorf("two session cookies: %d", rec.Code)
+	}
+	withBearer := func(req *http.Request) {
+		req.AddCookie(&http.Cookie{Name: "__Host-billet-session", Value: ""})
+		req.AddCookie(&http.Cookie{Name: "__Host-billet-session", Value: "x"})
+		req.Header.Set("Authorization", "Bearer x.y.z")
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/x", withBearer); rec.Code != http.StatusBadRequest || r.issuer.verified != 0 {
+		t.Errorf("planted cookies beside a bearer: %d after %d verifications", rec.Code, r.issuer.verified)
+	}
+}
+
+// A SIGN-OUT ANOTHER SITE POSTS CHANGES NOTHING, with a session or without one.
+func TestASignOutFromAnotherSiteChangesNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	rec := r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
+		req.Header.Set("Origin", "https://evil.example")
+	})
+	if rec.Code != http.StatusForbidden || len(rec.Result().Cookies()) != 0 {
+		t.Errorf("a cross-site sign-out with no session: %d, cookies %v", rec.Code, rec.Result().Cookies())
+	}
+}
+
+// A MUTATION ON THE API IS HELD TO THE BROWSER RULE, whatever its route: a
+// session cookie's request that is not a read needs this origin and the
+// session's CSRF token.
+func TestAnAPIMutationNeedsTheOriginAndCSRF(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	if rec := r.do(http.MethodPost, "/api/v1/x", b.send); rec.Code != http.StatusForbidden {
+		t.Errorf("a POST with no Origin or CSRF: %d", rec.Code)
+	}
+	ok := r.do(http.MethodPost, "/api/v1/x", func(req *http.Request) {
+		b.send(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	})
+	if ok.Code != http.StatusOK {
+		t.Errorf("a POST with both: %d", ok.Code)
+	}
+}
+
+// A BEARER TOKEN WITHIN THE VERIFIER'S LEEWAY PAST ITS EXPIRY IS REFUSED AS
+// EXPIRED, never granted a context that is already over.
+func TestABearerTokenPastItsExpiryIsRefused(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.issuer.mu.Lock()
+	r.issuer.claims.Expiry = r.clock.Now().Add(-30 * time.Second)
+	r.issuer.mu.Unlock()
+
+	payload, _ := json.Marshal(map[string]string{"iss": "https://idp.example.com"})
+	rec := r.do(http.MethodGet, "/api/v1/x", func(req *http.Request) {
+		req.Header.Set("Authorization", "Bearer e30."+base64.RawURLEncoding.EncodeToString(payload)+".sig")
+	})
+	if rec.Code != http.StatusUnauthorized {
+		t.Errorf("an expired bearer token: %d", rec.Code)
 	}
 }
 

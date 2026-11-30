@@ -57,16 +57,26 @@ type Guest struct {
 // ReadGuest reads and judges what a lease's guest reported. Nil is no row; a
 // row the ledger cannot read back is a verdict of its own, never no row.
 func ReadGuest(ctx context.Context, a *alloc.Allocator, leaseID string) *Guest {
-	row, err := a.LeaseGuestReport(ctx, leaseID)
-	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return nil
-	case err != nil:
+	g, err := readGuest(ctx, a, leaseID)
+	if err != nil {
 		return &Guest{Verdict: GuestUnreadable,
 			Why: "the ledger's row could not be read: " + strconv.Quote(err.Error())}
 	}
 
-	return JudgeGuest(row)
+	return g
+}
+
+// readGuest is ReadGuest with a row the ledger could not read as an error.
+func readGuest(ctx context.Context, a *alloc.Allocator, leaseID string) (*Guest, error) {
+	row, err := a.LeaseGuestReport(ctx, leaseID)
+	switch {
+	case errors.Is(err, alloc.ErrLeaseNotFound):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	}
+
+	return JudgeGuest(row), nil
 }
 
 // JudgeGuest is a readable row's verdict, and its report when it has one that

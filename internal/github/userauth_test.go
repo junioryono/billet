@@ -19,7 +19,9 @@ import (
 type signInGitHub struct {
 	srv *httptest.Server
 	// repos is how many repositories the one installation holds for the person.
-	repos      int
+	repos int
+	// claimTotal, when set, is the total GitHub states in place of repos.
+	claimTotal int
 	tokenBody  string
 	userStatus int
 	asked      atomic.Int64
@@ -66,7 +68,11 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 		for i := (page - 1) * signInPage; i < min(page*signInPage, g.repos); i++ {
 			names = append(names, map[string]string{"full_name": fmt.Sprintf("acme/repo-%d", i)})
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": g.repos, "repositories": names})
+		total := g.repos
+		if g.claimTotal > 0 {
+			total = g.claimTotal
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total_count": total, "repositories": names})
 	})
 	g.srv = httptest.NewServer(mux)
 	t.Cleanup(g.srv.Close)
@@ -158,6 +164,13 @@ func TestVisibleRepositoriesAreReadWhole(t *testing.T) {
 	repos, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"})
 	if err != nil || len(repos) != 250 || repos[0] != "acme/repo-0" || repos[249] != "acme/repo-249" {
 		t.Fatalf("repositories %d, %v", len(repos), err)
+	}
+
+	short := newSignInGitHub(t)
+	short.repos, short.claimTotal = 3, 5
+	if repos, err := short.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil ||
+		errors.Is(err, ErrSignInAgain) || errors.Is(err, ErrTooManyRepositories) {
+		t.Errorf("a list that ended short of its total: %v, %v; want could-not-tell", repos, err)
 	}
 
 	many := newSignInGitHub(t)

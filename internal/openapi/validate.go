@@ -3,7 +3,9 @@ package openapi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -30,6 +32,11 @@ func Validate(document []byte, method, pattern string, status int, answer []byte
 	var v any
 	if err := dec.Decode(&v); err != nil {
 		return fmt.Errorf("openapi: the answer is not JSON: %w", err)
+	}
+	// ONE VALUE AND NOTHING AFTER IT: a second document appended to the first is
+	// not an answer the schema describes.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("openapi: the answer holds more than one JSON value")
 	}
 
 	return (&validator{doc: d}).check(schema, v, "$")

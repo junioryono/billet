@@ -18,8 +18,12 @@ import (
 	"github.com/junioryono/billet/internal/webauth"
 )
 
-// signInLife is how long a sign-in begun may take to come back.
-const signInLife = 10 * time.Minute
+// signInLife is how long a sign-in begun may take to come back, and
+// signInBudget bounds a callback's reads of GitHub or an issuer.
+const (
+	signInLife   = 10 * time.Minute
+	signInBudget = 30 * time.Second
+)
 
 // signInState is what a sign-in carries from its start to its callback, in a
 // cookie this process sealed: the state the callback must echo, the PKCE
@@ -180,7 +184,12 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, now := r.Context(), s.opts.Now()
+	// BOUNDED, as a recheck is: the server's own timeouts do not end a handler's
+	// reads, and a GitHub that never answers must not hold the request open.
+	ctx, cancel := context.WithTimeout(r.Context(), signInBudget)
+	defer cancel()
+
+	now := s.opts.Now()
 
 	token, err := gh.Exchange(ctx, code, s.opts.Origin+"/auth/github/callback", st.Verifier, now)
 	if err != nil {
@@ -264,7 +273,10 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 
 	now := s.opts.Now()
 
-	claims, err := issuer.Verifier.Exchange(r.Context(), code, s.oidcCallbackURL(issuer), st.Verifier, st.Nonce, now)
+	ctx, cancel := context.WithTimeout(r.Context(), signInBudget)
+	defer cancel()
+
+	claims, err := issuer.Verifier.Exchange(ctx, code, s.oidcCallbackURL(issuer), st.Verifier, st.Nonce, now)
 	switch {
 	case errors.Is(err, oidc.ErrUnavailable):
 		s.opts.Log.Warn("an issuer could not be asked to finish a sign-in", "issuer", issuer.Route, "error", err)
@@ -289,6 +301,11 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	expires := now.Add(s.opts.Lifetime)
 	if claims.Expiry.Before(expires) {
 		expires = claims.Expiry
+	}
+	if !expires.After(now) {
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, "the issuer's token has already expired")
+
+		return
 	}
 
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
@@ -370,6 +387,21 @@ func (s *Server) refuseSignIn(w http.ResponseWriter, what string, err error, ref
 // the public Origin and the session's CSRF token; a request with no standing
 // session has nothing to end, and has its cookies cleared.
 func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
+	// THIS ORIGIN BEFORE ANYTHING IS CHANGED, with a session or without one: a
+	// sign-out another site's page posts, its Lax cookie left behind, must not get
+	// a browser's cookies cleared either.
+	switch {
+	case len(r.Header.Values("Authorization")) > 0:
+		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
+			"signing out ends a browser's session; a bearer token has none to end")
+
+		return
+	case !webauth.OriginIs(r, s.opts.Origin):
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, webauth.ErrWrongOrigin.Error())
+
+		return
+	}
+
 	token, ok := s.cookies.SessionToken(r)
 	if !ok {
 		http.SetCookie(w, s.cookies.ClearSession())

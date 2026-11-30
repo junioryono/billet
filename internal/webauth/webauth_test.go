@@ -269,6 +269,56 @@ func TestThePKCEChallengeIsS256(t *testing.T) {
 	}
 }
 
+// AN ENDED GRANT STAYS ENDED: no scope, however wide, brings it back.
+func TestAnEndedGrantIsNotRescopedBack(t *testing.T) {
+	t.Parallel()
+
+	g := NewGrant(t.Context(), Principal{Subject: "octocat"}, NewScope(nil, []string{"acme/api"}),
+		time.Now().Add(time.Hour))
+	g.End()
+	if g.Rescope(NewScope([]string{"acme"}, nil)) || g.Holds() {
+		t.Error("an ended grant was rescoped back into holding")
+	}
+}
+
+// A SESSION COOKIE IS PRESENTED WHENEVER ONE OF ITS NAME IS SENT, well formed or
+// not, and the origin check takes exactly the public origin.
+func TestPresentedCookiesAndTheOrigin(t *testing.T) {
+	t.Parallel()
+
+	c := Cookies{Secure: true}
+	for name, tc := range map[string]struct {
+		values    []string
+		presented bool
+		token     bool
+	}{
+		"none":  {nil, false, false},
+		"one":   {[]string{"t"}, true, true},
+		"two":   {[]string{"t", "u"}, true, false},
+		"empty": {[]string{""}, true, false},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, v := range tc.values {
+			r.AddCookie(&http.Cookie{Name: "__Host-billet-session", Value: v})
+		}
+		_, token := c.SessionToken(r)
+		if c.SessionPresented(r) != tc.presented || token != tc.token {
+			t.Errorf("%s: presented %v, token %v", name, c.SessionPresented(r), token)
+		}
+	}
+
+	for origins, want := range map[string]bool{"https://b.example": true, "https://B.example": true,
+		"https://evil.example": false, "null": false, "": false} {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		if origins != "" {
+			r.Header.Set("Origin", origins)
+		}
+		if OriginIs(r, "https://b.example") != want {
+			t.Errorf("OriginIs(%q) = %v", origins, !want)
+		}
+	}
+}
+
 // contextWithCancel is a context of the test's own that the test ends early.
 func contextWithCancel(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()

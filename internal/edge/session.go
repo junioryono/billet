@@ -23,6 +23,9 @@ type live struct {
 	grant     *webauth.Grant
 	token     github.UserToken
 	checkedAt time.Time
+	// failedAt is when the last recheck GitHub did not answer was, zero once one
+	// succeeds.
+	failedAt time.Time
 }
 
 // refusal is why a request was not authenticated: its status, code and words.
@@ -56,49 +59,84 @@ var (
 		"GitHub says you can see none of the repositories this deployment serves", true}
 	refuseUnavailable = &refusal{http.StatusServiceUnavailable, api.CodeUnavailable,
 		"who you are or what you may see could not be checked just now; try again", false}
+	refuseTooMany = &refusal{http.StatusForbidden, api.CodeForbidden,
+		"you see more repositories through the sign-in App than this control plane reads at once", true}
+	refuseExpired = &refusal{http.StatusUnauthorized, api.CodeUnauthenticated,
+		"the bearer token has expired", false}
 )
 
 // authenticated is next behind authentication: the request's grant in its
 // context, and the request's context ending when the grant stops holding.
 func (s *Server) authenticated(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		grant, perRequest, refused := s.authenticate(r)
-		if refused != nil {
-			refused.write(w, s.cookies)
+		a := s.authenticate(r)
+		if a.refused != nil {
+			a.refused.write(w, s.cookies)
 
 			return
 		}
-		if perRequest {
-			defer grant.End()
+		if a.perRequest {
+			defer a.grant.End()
 		}
 
-		ctx, cancel := grant.Bind(r.Context())
+		// A BROWSER CANNOT BE MADE TO SEND A COMMAND (ADR-017): any request a
+		// session cookie authenticates that is not a read carries this origin and
+		// the session's CSRF token, whatever route it is for, so a mutation added
+		// to the API later is held to it without remembering to be.
+		if a.csrfHash != "" && !safeMethod(r.Method) {
+			if err := webauth.CheckMutation(r, s.opts.Origin, a.csrfHash); err != nil {
+				api.WriteError(w, http.StatusForbidden, api.CodeForbidden, err.Error())
+
+				return
+			}
+		}
+
+		ctx, cancel := a.grant.Bind(r.Context())
 		defer cancel()
 
-		next.ServeHTTP(w, r.WithContext(webauth.WithGrant(ctx, grant)))
+		next.ServeHTTP(w, r.WithContext(webauth.WithGrant(ctx, a.grant)))
 	})
 }
 
-// authenticate is the request's grant, whether it is the request's own (a
-// bearer token's, ended when the request is), or why there is none.
-func (s *Server) authenticate(r *http.Request) (*webauth.Grant, bool, *refusal) {
+// safeMethod says a method only reads.
+func safeMethod(m string) bool {
+	return m == http.MethodGet || m == http.MethodHead || m == http.MethodOptions
+}
+
+// authentication is what authenticate found: the grant, whether it is the
+// request's own (a bearer token's, ended when the request is), the session's
+// CSRF hash for a cookie, or why there is none.
+type authentication struct {
+	grant      *webauth.Grant
+	perRequest bool
+	csrfHash   string
+	refused    *refusal
+}
+
+// authenticate is the request's authentication.
+func (s *Server) authenticate(r *http.Request) authentication {
 	token, hasSession := s.cookies.SessionToken(r)
+	presented := s.cookies.SessionPresented(r)
 	bearer := r.Header.Values("Authorization")
 
 	switch {
-	case hasSession && len(bearer) > 0:
-		return nil, false, refuseBoth
+	case presented && len(bearer) > 0:
+		return authentication{refused: refuseBoth}
+	case presented && !hasSession:
+		// TWO SESSION COOKIES, OR AN EMPTY ONE, is what one planted beside the real
+		// one looks like: nothing is read for it.
+		return authentication{refused: refuseNoSession}
 	case len(bearer) > 0:
 		g, refused := s.bearer(r.Context(), bearer)
 
-		return g, true, refused
+		return authentication{grant: g, perRequest: true, refused: refused}
 	case hasSession:
-		g, refused := s.session(r.Context(), token)
+		g, csrf, refused := s.session(r.Context(), token)
 
-		return g, false, refused
+		return authentication{grant: g, csrfHash: csrf, refused: refused}
 	}
 
-	return nil, false, refuseNoCredential
+	return authentication{refused: refuseNoCredential}
 }
 
 // bearer is a bearer token's grant. A token naming an issuer this edge does not
@@ -136,9 +174,15 @@ func (s *Server) bearer(ctx context.Context, header []string) (*webauth.Grant, *
 		return nil, refuseNoAccess
 	}
 
+	// NO LONGER THAN THE TOKEN, AND NEVER ALREADY OVER: a token within the
+	// verifier's leeway past its expiry is refused here as expired, rather than
+	// granted a context that is cancelled before the request begins.
 	expires := now.Add(s.opts.Lifetime)
 	if claims.Expiry.Before(expires) {
 		expires = claims.Expiry
+	}
+	if !expires.After(now) {
+		return nil, refuseExpired
 	}
 
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: iss, Subject: claims.Subject, DisplayName: claims.Name}
@@ -161,32 +205,32 @@ func (s *Server) issuerNamed(iss string) (Issuer, bool) {
 // session ended anywhere is refused on its next request, and the grant this
 // process holds for it, read again from GitHub once it is older than the
 // recheck.
-func (s *Server) session(ctx context.Context, token webauth.Secret) (*webauth.Grant, *refusal) {
+func (s *Server) session(ctx context.Context, token webauth.Secret) (*webauth.Grant, string, *refusal) {
 	row, err := s.opts.Store.Read(ctx, token.Hash())
 	switch {
 	case errors.Is(err, ErrNoSession):
-		return nil, refuseNoSession
+		return nil, "", refuseNoSession
 	case err != nil:
 		s.opts.Log.Warn("a session could not be read", "error", err)
 
-		return nil, refuseUnavailable
+		return nil, "", refuseUnavailable
 	}
 
 	now := s.opts.Now()
 	if !row.standsAt(now) {
 		s.drop(row.ID)
 
-		return nil, refuseNoSession
+		return nil, "", refuseNoSession
 	}
 
 	l, ok := s.liveFor(&row)
 	if !ok {
-		return nil, refuseSignInAgain
+		return nil, "", refuseSignInAgain
 	}
 
 	if row.Kind == webauth.KindGitHub {
 		if refused := s.recheck(ctx, &row, l, now); refused != nil {
-			return nil, refused
+			return nil, "", refused
 		}
 	}
 
@@ -194,10 +238,10 @@ func (s *Server) session(ctx context.Context, token webauth.Secret) (*webauth.Gr
 	defer l.mu.Unlock()
 
 	if !l.grant.Holds() {
-		return nil, refuseNoSession
+		return nil, "", refuseNoSession
 	}
 
-	return l.grant, nil
+	return l.grant, row.CSRFHash, nil
 }
 
 // liveFor is the live entry for a standing session. An issuer's session is
@@ -249,21 +293,31 @@ func principalOf(row *Session) webauth.Principal {
 }
 
 // recheckBudget bounds one recheck, which may refresh a token and read every
-// page of what the person may see.
-const recheckBudget = 30 * time.Second
+// page of what the person may see; recheckBackoff is how long a recheck GitHub
+// did not answer is not asked again.
+const (
+	recheckBudget  = 30 * time.Second
+	recheckBackoff = 30 * time.Second
+)
 
 // recheck reads again from GitHub what a person may see, once their grant is
 // older than the recheck; concurrent requests of one session share one read.
 // GitHub refusing the person's token ends the session; GitHub not answering
 // refuses this request and keeps the session, since could-not-tell says nothing
-// of the person.
+// of the person, and the next requests for a while are refused the same way
+// without asking again, so an outage does not spend the person's rate limit on
+// every request.
 func (s *Server) recheck(ctx context.Context, row *Session, l *live, now time.Time) *refusal {
 	l.mu.Lock()
 	due := now.Sub(l.checkedAt) >= s.opts.Recheck
+	backingOff := !l.failedAt.IsZero() && now.Sub(l.failedAt) < recheckBackoff
 	l.mu.Unlock()
 
-	if !due {
+	switch {
+	case !due:
 		return nil
+	case backingOff:
+		return refuseUnavailable
 	}
 
 	// NOT THE REQUEST'S CONTEXT ALONE: the read is shared, and one caller going
@@ -304,10 +358,18 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 			return refuseSignInAgain
 		case err != nil:
 			s.opts.Log.Warn("a person's GitHub token could not be refreshed", "session", row.ID, "error", err)
+			s.failed(l, now)
 
 			return refuseUnavailable
 		}
+
+		// KEPT AT ONCE, whatever the read after it does: a refresh token is good
+		// for one refresh, and losing the new one to a read GitHub did not answer
+		// would turn a short outage into a session that must sign in again.
 		token = fresh
+		l.mu.Lock()
+		l.token = fresh
+		l.mu.Unlock()
 	}
 
 	repos, err := gh.VisibleRepositories(ctx, token)
@@ -316,8 +378,13 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 		s.end(row, EndRevoked, "github: the person's token was refused")
 
 		return refuseSignInAgain
+	case errors.Is(err, github.ErrTooManyRepositories):
+		s.end(row, EndRevoked, "github: the person sees more repositories than billet reads at once")
+
+		return refuseTooMany
 	case err != nil:
 		s.opts.Log.Warn("what a person may see could not be read from GitHub", "session", row.ID, "error", err)
+		s.failed(l, now)
 
 		return refuseUnavailable
 	}
@@ -329,10 +396,21 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 		return refuseNoAccess
 	}
 
+	// ONLY ONTO THE GRANT THIS PROCESS STILL HOLDS FOR THE SESSION: a revocation
+	// the watch applied while GitHub was being read dropped it, and a new grant
+	// put on the dropped entry would serve the revoked session and be ended by
+	// nobody. In the order liveFor takes the two locks.
+	s.mu.Lock()
+	current := s.live[row.ID] == l
 	l.mu.Lock()
+	s.mu.Unlock()
 	defer l.mu.Unlock()
 
-	l.token, l.checkedAt = token, now
+	if !current || !l.grant.Holds() {
+		return refuseNoSession
+	}
+
+	l.checkedAt, l.failedAt = now, time.Time{}
 	// A NARROWER SCOPE ENDS WHAT THE OLD ONE AUTHORISED, and a new grant carries
 	// the session on: a request running for a repository the person can no longer
 	// see must not keep running.
@@ -341,6 +419,15 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	}
 
 	return nil
+}
+
+// failed records a recheck GitHub did not answer, which the next requests back
+// off from.
+func (s *Server) failed(l *live, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	l.failedAt = now
 }
 
 // end ends a session in the store and drops its grant. A store that cannot be
@@ -378,10 +465,17 @@ func (s *Server) hold(id string, l *live) {
 	s.live[id] = l
 }
 
-// The watch's cadence and bound.
+// The watch's cadence and bounds.
 const (
-	watchEvery   = 2 * time.Second
-	watchBatch   = 500
+	watchEvery = 2 * time.Second
+	watchBatch = 500
+	// watchPages bounds the pages one look reads; the next look goes on.
+	watchPages = 20
+	// watchOverlap is how far back a caught-up watch reads again each look, for
+	// an end stamped by another process's clock or made visible by a commit later
+	// than its stamp. Ending a grant twice is harmless; the session's own row,
+	// read at every request, is what refuses it whatever the watch saw.
+	watchOverlap = 30 * time.Second
 	sweepEvery   = time.Hour
 	sessionsKept = 30 * 24 * time.Hour
 )
@@ -393,7 +487,7 @@ func (s *Server) Watch(ctx context.Context) {
 	ticker := time.NewTicker(watchEvery)
 	defer ticker.Stop()
 
-	since := s.opts.Now()
+	since, after := s.opts.Now().Add(-watchOverlap), ""
 
 	for {
 		select {
@@ -405,28 +499,38 @@ func (s *Server) Watch(ctx context.Context) {
 		now := s.opts.Now()
 
 		if !s.prune() {
-			since = now
+			since, after = now.Add(-watchOverlap), ""
 
 			continue
 		}
 
-		ended, err := s.opts.Store.EndedSince(ctx, since, watchBatch)
+		since, after = s.look(ctx, since, after, now)
+	}
+}
+
+// look reads the sessions ended after the cursor (since, after), a page at a
+// time, ending each one's grant, and answers where the next look starts: on from
+// the last row while pages come back full, else the overlap behind now.
+func (s *Server) look(ctx context.Context, since time.Time, after string, now time.Time) (time.Time, string) {
+	for range watchPages {
+		ended, err := s.opts.Store.EndedSince(ctx, since, after, watchBatch)
 		if err != nil {
 			s.opts.Log.Warn("the sessions ended since the last look could not be read", "error", err)
 
-			continue
+			return since, after
 		}
 
 		for _, e := range ended {
 			s.drop(e.ID)
-			if e.EndedAt.After(since) {
-				since = e.EndedAt
-			}
+			since, after = e.EndedAt, e.ID
 		}
+
 		if len(ended) < watchBatch {
-			since = now.Add(-watchEvery)
+			return now.Add(-watchOverlap), ""
 		}
 	}
+
+	return since, after
 }
 
 // prune forgets every grant that stopped holding, and answers whether any is

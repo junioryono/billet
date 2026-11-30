@@ -273,7 +273,11 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 			}
 			installations = append(installations, i.ID)
 		}
-		if len(got.Installations) < signInPage || len(installations) >= *got.TotalCount {
+		if done, err := listEnded(len(got.Installations), len(installations), *got.TotalCount); done {
+			if err != nil {
+				return nil, err
+			}
+
 			break
 		}
 	}
@@ -322,10 +326,28 @@ func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id
 			}
 			repos = append(repos, r.FullName)
 		}
-		if len(got.Repositories) < signInPage || len(repos) >= *got.TotalCount {
-			return repos, nil
+		if done, err := listEnded(len(got.Repositories), len(repos), *got.TotalCount); done {
+			return repos, err
 		}
 	}
+}
+
+// listEnded says a paged list is over after a page of n, with read items in all
+// and GitHub's stated total: over when the page was short or the total is
+// reached. A list that ended with other than the total it stated is not read as
+// complete: a short or contradictory answer is could-not-tell, never a shorter
+// scope.
+func listEnded(n, read, total int) (bool, error) {
+	switch {
+	case read > total:
+		return true, fmt.Errorf("%w: GitHub listed more than the total it stated", errNoAnswer)
+	case read == total:
+		return true, nil
+	case n < signInPage:
+		return true, fmt.Errorf("%w: GitHub's list ended short of the total it stated", errNoAnswer)
+	}
+
+	return false, nil
 }
 
 // get reads one document with the person's token. 401 is ErrSignInAgain; any

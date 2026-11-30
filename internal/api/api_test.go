@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,12 +17,14 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/api/apischema"
+	"github.com/junioryono/billet/internal/guestreport"
 	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/openapi"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
-var now = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+// now is the tests' clock, on the wall's, so a grant's real deadline lies ahead.
+var now = time.Now().UTC().Truncate(time.Second)
 
 // stamp is a time as the ledger writes it.
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000000000Z07:00") }
@@ -29,15 +32,18 @@ func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.0000
 // fakeJobs is the ledger as the API reads it: rows in memory, listed as
 // ListJobs lists them, and records by lease.
 type fakeJobs struct {
+	mu      sync.Mutex
 	rows    []alloc.JobSummary
 	records map[string]jobrecord.Record
 	err     error
-	reads   int
-	listed  int
+	// read counts the records read past their admission, listed the pages read.
+	read, listed int
 }
 
 func (f *fakeJobs) List(_ context.Context, flt alloc.JobFilter, after alloc.JobCursor, limit int,
 ) ([]alloc.JobSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.listed++
 	if f.err != nil {
 		return nil, f.err
@@ -69,17 +75,37 @@ func (f *fakeJobs) List(_ context.Context, flt alloc.JobFilter, after alloc.JobC
 	return out, nil
 }
 
-func (f *fakeJobs) Record(_ context.Context, lease string) (jobrecord.Record, error) {
-	f.reads++
-	if f.err != nil {
-		return jobrecord.Record{}, f.err
-	}
+// Record admits the job on its repository before counting it read, as
+// jobrecord.Read reads nothing past the job's own row for one it refuses.
+func (f *fakeJobs) Record(_ context.Context, lease string, admit func(string) bool) (jobrecord.Record, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	r, ok := f.records[lease]
-	if !ok {
+	switch {
+	case f.err != nil:
+		return jobrecord.Record{}, f.err
+	case !ok:
 		return jobrecord.Record{}, alloc.ErrLeaseNotFound
+	case admit != nil && !admit(r.Repository):
+		return jobrecord.Record{}, jobrecord.ErrNotAdmitted
 	}
+	f.read++
 
 	return r, nil
+}
+
+func (f *fakeJobs) reads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.read
+}
+
+func (f *fakeJobs) pages() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.listed
 }
 
 // lease is the nth lease id.
@@ -103,9 +129,9 @@ func grantFor(t *testing.T, repos ...string) *webauth.Grant {
 	return g
 }
 
-// schema is the document the API's answers are checked against.
 var generated = sync.OnceValues(func() ([]byte, error) { return apischema.Generate("../..") })
 
+// schema is the document the API's answers are checked against.
 func schema(t *testing.T) []byte {
 	t.Helper()
 
@@ -117,9 +143,20 @@ func schema(t *testing.T) []byte {
 	return doc
 }
 
+func newAPI(t *testing.T, jobs api.Jobs) *api.API {
+	t.Helper()
+
+	a, err := api.New(jobs, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("api.New: %v", err)
+	}
+
+	return a
+}
+
 // get serves one request as the grant, checks the answer against the document,
 // and answers it.
-func get(t *testing.T, jobs api.Jobs, g *webauth.Grant, pattern, target string) (int, []byte) {
+func get(t *testing.T, a *api.API, g *webauth.Grant, pattern, target string) (int, []byte) {
 	t.Helper()
 
 	req := httptest.NewRequest(http.MethodGet, target, nil)
@@ -127,7 +164,7 @@ func get(t *testing.T, jobs api.Jobs, g *webauth.Grant, pattern, target string) 
 		req = req.WithContext(webauth.WithGrant(req.Context(), g))
 	}
 	rec := httptest.NewRecorder()
-	api.New(jobs, func() time.Time { return now }).ServeHTTP(rec, req)
+	a.ServeHTTP(rec, req)
 
 	body := rec.Body.Bytes()
 	if err := openapi.Validate(schema(t), http.MethodGet, pattern, rec.Code, body); err != nil {
@@ -169,16 +206,17 @@ func TestARequestWithNoGrantIsRefused(t *testing.T) {
 	t.Parallel()
 
 	jobs := &fakeJobs{rows: []alloc.JobSummary{row(1, "acme/api", 1)}}
+	a := newAPI(t, jobs)
 	for _, target := range []string{"/api/v1/session", "/api/v1/jobs", "/api/v1/jobs/" + lease(1)} {
 		req := httptest.NewRequest(http.MethodGet, target, nil)
 		rec := httptest.NewRecorder()
-		api.New(jobs, func() time.Time { return now }).ServeHTTP(rec, req)
+		a.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s with no grant: %d", target, rec.Code)
 		}
 	}
-	if jobs.listed+jobs.reads != 0 {
-		t.Errorf("an unauthenticated request read the ledger %d times", jobs.listed+jobs.reads)
+	if jobs.pages()+jobs.reads() != 0 {
+		t.Errorf("an unauthenticated request read the ledger %d times", jobs.pages()+jobs.reads())
 	}
 }
 
@@ -186,7 +224,8 @@ func TestARequestWithNoGrantIsRefused(t *testing.T) {
 func TestTheSessionRouteSaysWhoAndWhat(t *testing.T) {
 	t.Parallel()
 
-	code, body := get(t, &fakeJobs{}, grantFor(t, "Acme/API", "acme/web"), "/api/v1/session", "/api/v1/session")
+	code, body := get(t, newAPI(t, &fakeJobs{}), grantFor(t, "Acme/API", "acme/web"), "/api/v1/session",
+		"/api/v1/session")
 	var s api.SessionResponse
 	if err := json.Unmarshal(body, &s); err != nil || code != http.StatusOK {
 		t.Fatalf("%d %v %s", code, err, body)
@@ -205,7 +244,7 @@ func TestAListShowsOnlyWhatTheCallerMaySee(t *testing.T) {
 
 	jobs := &fakeJobs{rows: []alloc.JobSummary{row(1, "acme/api", 3), row(2, "acme/secret", 2), row(3, "", 1),
 		row(4, "ACME/Api", 4)}}
-	code, body := get(t, jobs, grantFor(t, "acme/api"), "/api/v1/jobs", "/api/v1/jobs")
+	code, body := get(t, newAPI(t, jobs), grantFor(t, "acme/api"), "/api/v1/jobs", "/api/v1/jobs")
 	got, next := leasesOf(t, body)
 	if code != http.StatusOK || strings.Join(got, ",") != lease(1)+","+lease(4) || next != "" {
 		t.Errorf("%d: %v, next %q; want acme/api's two, newest first, and no more", code, got, next)
@@ -221,7 +260,7 @@ func TestAListNarrowsToWhatWasAskedFor(t *testing.T) {
 	r2.WorkflowRef = "acme/api/.github/workflows/ci.yml@refs/heads/feature"
 	r4.WorkflowRef = "acme/api/.github/workflows/ci.yml@refs/heads/main@extra"
 	r3.Tier = "large"
-	jobs := &fakeJobs{rows: []alloc.JobSummary{r1, r2, r3, r4}}
+	a := newAPI(t, &fakeJobs{rows: []alloc.JobSummary{r1, r2, r3, r4}})
 	g := grantFor(t, "acme/api", "acme/web")
 
 	for query, want := range map[string][]int{
@@ -235,7 +274,7 @@ func TestAListNarrowsToWhatWasAskedFor(t *testing.T) {
 		"until=" + now.Add(-150*time.Second).Format(time.RFC3339):                {3, 4},
 		"repository=acme/api&workflow=acme/api/.github/workflows/ci.yml&limit=1": {1},
 	} {
-		code, body := get(t, jobs, g, "/api/v1/jobs", "/api/v1/jobs?"+query)
+		code, body := get(t, a, g, "/api/v1/jobs", "/api/v1/jobs?"+query)
 		got, _ := leasesOf(t, body)
 		var wantLeases []string
 		for _, n := range want {
@@ -247,8 +286,9 @@ func TestAListNarrowsToWhatWasAskedFor(t *testing.T) {
 	}
 }
 
-// A PAGE'S CURSOR CONTINUES THE LIST WITHOUT REPEATS OR GAPS, and a scan that
-// reaches its budget answers short, with a cursor, rather than reading on.
+// A PAGE'S CURSOR CONTINUES THE LIST WITHOUT REPEATS OR GAPS, a scan that reaches
+// its budget answers short, with a cursor, rather than reading on, and no cursor
+// shows the rows it passed.
 func TestAListPagesAndBoundsItsScan(t *testing.T) {
 	t.Parallel()
 
@@ -258,59 +298,88 @@ func TestAListPagesAndBoundsItsScan(t *testing.T) {
 		if i == 0 || i == 1 || i == 6999 {
 			repo = "acme/api"
 		}
-		rows = append(rows, row(i+1, repo, i))
+		rows = append(rows, row(i+1, repo, i+1))
 	}
-	jobs := &fakeJobs{rows: rows}
+	a := newAPI(t, &fakeJobs{rows: rows})
 	g := grantFor(t, "acme/api")
+	window := "&since=" + now.Add(-200*time.Hour).Format(time.RFC3339)
 
-	_, body := get(t, jobs, g, "/api/v1/jobs", "/api/v1/jobs?limit=1&since="+now.Add(-200*time.Hour).Format(time.RFC3339))
+	_, body := get(t, a, g, "/api/v1/jobs", "/api/v1/jobs?limit=1"+window)
 	first, next := leasesOf(t, body)
 	if !slices.Equal(first, []string{lease(1)}) || next == "" {
 		t.Fatalf("first page %v, next %q", first, next)
 	}
 
-	_, body = get(t, jobs, g, "/api/v1/jobs", "/api/v1/jobs?limit=1&since="+now.Add(-200*time.Hour).Format(time.RFC3339)+
-		"&cursor="+next)
+	_, body = get(t, a, g, "/api/v1/jobs", "/api/v1/jobs?limit=1"+window+"&cursor="+next)
 	second, next := leasesOf(t, body)
 	if !slices.Equal(second, []string{lease(2)}) || next == "" {
 		t.Fatalf("second page %v, next %q", second, next)
 	}
 
-	_, body = get(t, jobs, g, "/api/v1/jobs", "/api/v1/jobs?limit=5&since="+now.Add(-200*time.Hour).Format(time.RFC3339)+
-		"&cursor="+next)
+	_, body = get(t, a, g, "/api/v1/jobs", "/api/v1/jobs?limit=5"+window+"&cursor="+next)
 	third, next := leasesOf(t, body)
 	if len(third) != 0 || next == "" {
 		t.Fatalf("a scan through 5000 rows nobody may see answered %v, next %q; want an empty page that "+
 			"says to go on", third, next)
 	}
+	raw, _ := base64.RawURLEncoding.DecodeString(next)
+	if strings.Contains(string(raw), lease(5002)) || strings.Contains(next, lease(5002)) ||
+		strings.Contains(string(raw), rows[5001].QueuedAt[:10]) {
+		t.Errorf("the cursor past rows the caller may not see shows one of them: %q", raw)
+	}
 
-	_, body = get(t, jobs, g, "/api/v1/jobs", "/api/v1/jobs?limit=5&since="+now.Add(-200*time.Hour).Format(time.RFC3339)+
-		"&cursor="+next)
+	_, body = get(t, a, g, "/api/v1/jobs", "/api/v1/jobs?limit=5"+window+"&cursor="+next)
 	last, next := leasesOf(t, body)
 	if !slices.Equal(last, []string{lease(7000)}) || next != "" {
 		t.Fatalf("the last page %v, next %q; want the oldest visible job and the end", last, next)
 	}
 }
 
-// A PARAMETER GIVEN AND NOT UNDERSTOOD IS REFUSED, never read as none, and
-// nothing is read for it.
+// A CURSOR ANOTHER PROCESS HANDED OUT, OR ONE TAMPERED WITH, IS REFUSED, and the
+// list begins again.
+func TestACursorFromElsewhereIsRefused(t *testing.T) {
+	t.Parallel()
+
+	jobs := &fakeJobs{rows: []alloc.JobSummary{row(1, "acme/api", 1), row(2, "acme/api", 2)}}
+	before, after := newAPI(t, jobs), newAPI(t, jobs)
+	g := grantFor(t, "acme/api")
+
+	_, body := get(t, before, g, "/api/v1/jobs", "/api/v1/jobs?limit=1")
+	_, next := leasesOf(t, body)
+	if next == "" {
+		t.Fatal("no cursor")
+	}
+	tampered := []byte(next)
+	tampered[len(tampered)/2] ^= 1
+	for name, cursor := range map[string]string{"another process's": next, "tampered": string(tampered)} {
+		code, body := get(t, after, g, "/api/v1/jobs", "/api/v1/jobs?limit=1&cursor="+cursor)
+		if code != http.StatusBadRequest || codeOf(t, body) != api.CodeBadRequest {
+			t.Errorf("%s cursor: %d %s", name, code, body)
+		}
+	}
+}
+
+// A PARAMETER GIVEN AND NOT UNDERSTOOD IS REFUSED, never read as none, nothing
+// is read for it, and the refusal repeats nothing the request wrote.
 func TestAListRefusesWhatItDoesNotUnderstand(t *testing.T) {
 	t.Parallel()
 
 	jobs := &fakeJobs{rows: []alloc.JobSummary{row(1, "acme/api", 1)}}
+	a := newAPI(t, jobs)
 	g := grantFor(t, "acme/api")
 	for _, query := range []string{
 		"repository=acme", "repository=", "repository=a/b/c", "workflow=acme/api", "workflow=acme/api/ci.yml@",
-		"limit=0", "limit=201", "limit=x", "since=yesterday", "since=" + now.Format(time.RFC3339) + "&until=" + now.Add(-time.Hour).Format(time.RFC3339),
-		"cursor=!!", "cursor=e30", "tier=a&tier=b", "page=2",
+		"limit=0", "limit=201", "limit=x", "since=yesterday",
+		"since=" + now.Format(time.RFC3339) + "&until=" + now.Add(-time.Hour).Format(time.RFC3339),
+		"cursor=!!", "cursor=e30", "tier=a&tier=b", "page=2", "%3Cscript%3E=1",
 	} {
-		code, body := get(t, jobs, g, "/api/v1/jobs", "/api/v1/jobs?"+query)
-		if code != http.StatusBadRequest || codeOf(t, body) != api.CodeBadRequest {
+		code, body := get(t, a, g, "/api/v1/jobs", "/api/v1/jobs?"+query)
+		if code != http.StatusBadRequest || codeOf(t, body) != api.CodeBadRequest || strings.Contains(string(body), "<script>") {
 			t.Errorf("%s: %d %s", query, code, body)
 		}
 	}
-	if jobs.listed != 0 {
-		t.Errorf("a refused list read the ledger %d times", jobs.listed)
+	if jobs.pages() != 0 {
+		t.Errorf("a refused list read the ledger %d times", jobs.pages())
 	}
 }
 
@@ -318,8 +387,8 @@ func TestAListRefusesWhatItDoesNotUnderstand(t *testing.T) {
 func TestAListTheLedgerCannotAnswerIsUnknown(t *testing.T) {
 	t.Parallel()
 
-	code, body := get(t, &fakeJobs{err: errors.New("disk on fire")}, grantFor(t, "acme/api"), "/api/v1/jobs",
-		"/api/v1/jobs")
+	code, body := get(t, newAPI(t, &fakeJobs{err: errors.New("disk on fire")}), grantFor(t, "acme/api"),
+		"/api/v1/jobs", "/api/v1/jobs")
 	if code != http.StatusServiceUnavailable || codeOf(t, body) != api.CodeUnavailable ||
 		strings.Contains(string(body), "disk on fire") {
 		t.Errorf("%d %s", code, body)
@@ -327,16 +396,20 @@ func TestAListTheLedgerCannotAnswerIsUnknown(t *testing.T) {
 }
 
 // ONE JOB IS ANSWERED ONLY TO WHO MAY SEE ITS REPOSITORY, without what can be
-// another job's; one they may not see is answered as one that does not exist,
-// and one the ledger cannot read is could-not-tell.
+// another job's or is the operator's alone; one they may not see is answered as
+// one that does not exist, read no further than its own row; and one the ledger
+// cannot read is could-not-tell.
 func TestAJobIsAnsweredOnlyToWhoMaySeeIt(t *testing.T) {
 	t.Parallel()
 
+	results := guestreport.TestResults{Suites: []guestreport.SuiteCases{{Name: "unit", Tests: 1, Failures: 1,
+		Cases: []guestreport.CaseResult{{Name: "TestX", Status: guestreport.CaseFailed, Message: "token=hunter2"}}}}}
 	rec := jobrecord.Build(jobrecord.Parts{Job: alloc.JobRecord{LeaseID: lease(1), Tier: "small", Repo: "Acme/API",
-		RunID: 9000, RequestID: 77, LaunchIncarnation: "inc-1", HolderIncarnation: "inc-2", GitHubRunID: 4242}})
+		RunID: 9000, RequestID: 77, LaunchIncarnation: "inc-1", HolderIncarnation: "inc-2", GitHubRunID: 4242},
+		Tests: jobrecord.Tests{Results: &results}})
 	jobs := &fakeJobs{records: map[string]jobrecord.Record{lease(1): rec}}
 
-	code, body := get(t, jobs, grantFor(t, "acme/api"), "/api/v1/jobs/{lease}", "/api/v1/jobs/"+lease(1))
+	code, body := get(t, newAPI(t, jobs), grantFor(t, "acme/api"), "/api/v1/jobs/{lease}", "/api/v1/jobs/"+lease(1))
 	if code != http.StatusOK {
 		t.Fatalf("%d %s", code, body)
 	}
@@ -344,10 +417,15 @@ func TestAJobIsAnsweredOnlyToWhoMaySeeIt(t *testing.T) {
 	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range jobrecord.WithheldFromReaders {
+	// LISTED HERE, not read from jobrecord.WithheldFromReaders: a member taken off
+	// that list must fail this test, not take its assertion with it.
+	for _, k := range []string{"run_id", "request_id", "launch_incarnation", "holder_incarnation", "window"} {
 		if _, ok := got[k]; ok {
-			t.Errorf("the record answers %q, which is withheld from a reader", k)
+			t.Errorf("the record answers %q, which a reader is not shown", k)
 		}
+	}
+	if strings.Contains(string(body), "hunter2") || !strings.Contains(string(body), `"TestX"`) {
+		t.Errorf("a failed case's message reached a reader, or the case did not: %s", body)
 	}
 	if got["github_run_id"] != float64(4242) || got["lease"] != lease(1) {
 		t.Errorf("record = %v", got)
@@ -358,19 +436,17 @@ func TestAJobIsAnsweredOnlyToWhoMaySeeIt(t *testing.T) {
 		lease  string
 		status int
 		code   string
-		reads  int
 	}{
-		"another repository's": {jobs, lease(1), http.StatusNotFound, api.CodeNotFound, 1},
-		"one never assigned":   {&fakeJobs{}, lease(2), http.StatusNotFound, api.CodeNotFound, 1},
-		"not a lease":          {&fakeJobs{}, "../../etc", http.StatusNotFound, api.CodeNotFound, 0},
-		"an unreadable one":    {&fakeJobs{err: errors.New("x")}, lease(1), http.StatusServiceUnavailable, api.CodeUnavailable, 1},
+		"another repository's": {jobs, lease(1), http.StatusNotFound, api.CodeNotFound},
+		"one never assigned":   {&fakeJobs{}, lease(2), http.StatusNotFound, api.CodeNotFound},
+		"not a lease":          {&fakeJobs{}, "not-a-lease", http.StatusNotFound, api.CodeNotFound},
+		"an unreadable one":    {&fakeJobs{err: errors.New("x")}, lease(1), http.StatusServiceUnavailable, api.CodeUnavailable},
 	} {
-		tc.jobs.reads = 0
-		g := grantFor(t, "acme/web")
-		code, body := get(t, tc.jobs, g, "/api/v1/jobs/{lease}", "/api/v1/jobs/"+tc.lease)
-		if code != tc.status || codeOf(t, body) != tc.code || tc.jobs.reads != tc.reads {
-			t.Errorf("%s: %d %s after %d reads; want %d %s after %d", name, code, body, tc.jobs.reads, tc.status,
-				tc.code, tc.reads)
+		before := tc.jobs.reads()
+		code, body := get(t, newAPI(t, tc.jobs), grantFor(t, "acme/web"), "/api/v1/jobs/{lease}", "/api/v1/jobs/"+tc.lease)
+		if code != tc.status || codeOf(t, body) != tc.code || tc.jobs.reads() != before {
+			t.Errorf("%s: %d %s after %d reads past admission; want %d %s after none", name, code, body,
+				tc.jobs.reads()-before, tc.status, tc.code)
 		}
 	}
 }

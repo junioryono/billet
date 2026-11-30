@@ -114,7 +114,7 @@ func TestSessionsEndBySubjectOrAllAndTheWatchSeesThem(t *testing.T) {
 		t.Errorf("EdgeSessions after every end = %d, %v; want none", len(standing), err)
 	}
 
-	ended, err := a.EdgeSessionsEndedSince(t.Context(), start, 10)
+	ended, err := a.EdgeSessionsEndedSince(t.Context(), start, "", 10)
 	if err != nil {
 		t.Fatalf("EdgeSessionsEndedSince: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestSessionsEndBySubjectOrAllAndTheWatchSeesThem(t *testing.T) {
 		t.Errorf("ended since the start = %v; want the two of octocat then hubot's", ids)
 	}
 
-	if later, err := a.EdgeSessionsEndedSince(t.Context(), now.Add(time.Second), 10); err != nil || len(later) != 0 {
+	if later, err := a.EdgeSessionsEndedSince(t.Context(), now.Add(time.Second), "", 10); err != nil || len(later) != 0 {
 		t.Errorf("ended since after the last end = %v, %v; want none", later, err)
 	}
 }
@@ -185,5 +185,44 @@ func TestASessionTheLedgerShouldNotKeepIsRefused(t *testing.T) {
 	}
 	if _, err := a.EdgeSession(t.Context(), hashOf("token-"+sessionA)); !errors.Is(err, ErrEdgeSessionNotFound) {
 		t.Errorf("a refused session was read back: %v", err)
+	}
+}
+
+// SESSIONS ENDED IN ONE INSTANT ARE PAGED BY THEIR IDS: revoking everyone stamps
+// every row with one time, and a watch reading two at a time must reach all of
+// them rather than read the first two forever.
+func TestSessionsEndedInOneInstantArePagedByID(t *testing.T) {
+	now := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+	start := now
+	a := quarantineFleet(t, &now)
+
+	ids := []string{sessionA, sessionB, sessionC, "dddddddddddddddddddddddddddddddd", "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}
+	for _, id := range ids {
+		if err := a.CreateEdgeSession(t.Context(), sessionFor(id, "s-"+id, now)); err != nil {
+			t.Fatalf("CreateEdgeSession %s: %v", id, err)
+		}
+	}
+	now = now.Add(time.Minute)
+	if n, err := a.EndAllEdgeSessions(t.Context(), EdgeRevoked, "root"); err != nil || n != int64(len(ids)) {
+		t.Fatalf("EndAllEdgeSessions = %d, %v", n, err)
+	}
+
+	var seen []string
+	since, after := start, ""
+	for range 10 {
+		page, err := a.EdgeSessionsEndedSince(t.Context(), since, after, 2)
+		if err != nil {
+			t.Fatalf("EdgeSessionsEndedSince: %v", err)
+		}
+		for _, e := range page {
+			seen = append(seen, e.ID)
+			since, after = e.EndedAt, e.ID
+		}
+		if len(page) < 2 {
+			break
+		}
+	}
+	if strings.Join(seen, ",") != strings.Join(ids, ",") {
+		t.Errorf("paged %v; want every session once, in id order", seen)
 	}
 }

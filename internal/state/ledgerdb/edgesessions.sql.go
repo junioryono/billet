@@ -210,12 +210,14 @@ const listEdgeSessionsEndedSince = `-- name: ListEdgeSessionsEndedSince :many
 SELECT session_id, ended_at
   FROM edge_sessions
  WHERE ended_at <> '' AND ended_at >= CAST($1 AS TEXT)
+   AND NOT (ended_at = CAST($1 AS TEXT) AND session_id <= CAST($2 AS TEXT))
  ORDER BY ended_at, session_id
- LIMIT CAST($2 AS BIGINT)
+ LIMIT CAST($3 AS BIGINT)
 `
 
 type ListEdgeSessionsEndedSinceParams struct {
 	Since   string
+	AfterID string
 	MaxRows int64
 }
 
@@ -224,10 +226,13 @@ type ListEdgeSessionsEndedSinceRow struct {
 	EndedAt   string
 }
 
-// The sessions ended at or after @since, oldest first, bounded: the edge's watch,
-// which ends whatever requests each authorised. Served by the partial index.
+// The sessions ended after the cursor (@since, @after_id), oldest first, bounded:
+// the edge's watch, which ends whatever requests each authorised. Served by the
+// partial index. THE CURSOR CARRIES THE SESSION ID because one revocation of a
+// subject's or of every session stamps them all with one ended_at, and a page
+// cut inside that instant would otherwise read the same rows forever.
 func (q *Queries) ListEdgeSessionsEndedSince(ctx context.Context, arg ListEdgeSessionsEndedSinceParams) ([]ListEdgeSessionsEndedSinceRow, error) {
-	rows, err := q.db.QueryContext(ctx, listEdgeSessionsEndedSince, arg.Since, arg.MaxRows)
+	rows, err := q.db.QueryContext(ctx, listEdgeSessionsEndedSince, arg.Since, arg.AfterID, arg.MaxRows)
 	if err != nil {
 		return nil, err
 	}

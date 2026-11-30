@@ -49,11 +49,15 @@ SELECT session_id, kind, issuer, subject, subject_id, display_name, created_at, 
  LIMIT CAST(@max_rows AS BIGINT);
 
 -- name: ListEdgeSessionsEndedSince :many
--- The sessions ended at or after @since, oldest first, bounded: the edge's watch,
--- which ends whatever requests each authorised. Served by the partial index.
+-- The sessions ended after the cursor (@since, @after_id), oldest first, bounded:
+-- the edge's watch, which ends whatever requests each authorised. Served by the
+-- partial index. THE CURSOR CARRIES THE SESSION ID because one revocation of a
+-- subject's or of every session stamps them all with one ended_at, and a page
+-- cut inside that instant would otherwise read the same rows forever.
 SELECT session_id, ended_at
   FROM edge_sessions
  WHERE ended_at <> '' AND ended_at >= CAST(@since AS TEXT)
+   AND NOT (ended_at = CAST(@since AS TEXT) AND session_id <= CAST(@after_id AS TEXT))
  ORDER BY ended_at, session_id
  LIMIT CAST(@max_rows AS BIGINT);
 

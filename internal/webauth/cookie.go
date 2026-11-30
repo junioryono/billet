@@ -54,9 +54,30 @@ func (c Cookies) ClearSession() *http.Cookie {
 		HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
-// SessionToken is the session token a request presents, false for none.
+// SessionToken is the session token a request presents, false for none, and for
+// one that is not exactly one well-formed cookie.
 func (c Cookies) SessionToken(r *http.Request) (Secret, bool) {
 	return c.read(r, sessionCookie)
+}
+
+// SessionPresented says the request carries any cookie of the session's name,
+// well formed or not: a credential was presented, and what it is decides
+// whether the request is refused as unauthenticated or as carrying two.
+func (c Cookies) SessionPresented(r *http.Request) bool {
+	for _, k := range r.Cookies() {
+		if k.Name == c.name(sessionCookie) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// OriginIs says the request's one Origin header is the public origin.
+func OriginIs(r *http.Request, origin string) bool {
+	got := r.Header.Values("Origin")
+
+	return len(got) == 1 && got[0] != "" && got[0] != "null" && strings.EqualFold(got[0], origin)
 }
 
 // CSRF is the cookie that hands a session's CSRF token to the app, set beside
