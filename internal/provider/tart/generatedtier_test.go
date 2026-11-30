@@ -266,7 +266,7 @@ func markMeasuredImagesPulled(t *testing.T, s *stub) {
 
 	measured := []string{
 		"ghcr.io/cirruslabs/macos-tahoe-xcode:latest",
-		"ghcr.io/cirruslabs/ubuntu-runner-arm64:latest",
+		"ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04",
 	}
 
 	f, err := os.OpenFile(s.pulled, os.O_APPEND|os.O_WRONLY, 0o600)

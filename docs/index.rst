@@ -5,8 +5,8 @@
 
    getting-started/index
    getting-started/installation
-   getting-started/github-side
    getting-started/first-config
+   getting-started/github-side
    getting-started/first-job
    getting-started/next-steps
 
@@ -90,20 +90,19 @@ billet runs your GitHub Actions jobs on machines you control: a Linux server, a 
 .. code-block:: bash
 
    curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
-   billet init --org your-org --runner-group billet-trusted \
-     --workflow 'your-org/your-repo/.github/workflows/ci.yml@refs/heads/main' --config ~/billet.yaml
+   billet init --org your-org --accept-shared-kernel --config ~/billet.yaml   # or --repository you/repo
    billet github-app create --org your-org --config ~/billet.yaml
    billet check --config ~/billet.yaml
    billet server --config ~/billet.yaml   # and, in a second terminal:
    billet node   --config ~/billet.yaml
 
-Then, in a workflow:
+Then change one line in a workflow, and its pushes and pull requests run on your machine:
 
 .. code-block:: yaml
 
    jobs:
      build:
-       runs-on: billet-2vcpu
+       runs-on: billet-2vcpu-ubuntu-2404   # was: ubuntu-latest
 
 Where to start
 --------------

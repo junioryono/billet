@@ -38,6 +38,7 @@ adr-030-rented-bare-metal-pool
 adr-031-job-logs
 adr-032-job-attach
 adr-033-root-disks-on-a-local-thin-pool
+adr-034-untrusted-docker-on-private-pools
 ```
 
 | Record | Decides |
@@ -75,3 +76,4 @@ adr-033-root-disks-on-a-local-thin-pool
 | [ADR-031](adr-031-job-logs.md) | why a job's log is kept on its node and indexed on the control plane, in a file a day of its own, and read back through the node wire |
 | [ADR-032](adr-032-job-attach.md) | why a terminal reaches a job's VM over a stream the node dials back, and why a hold on a failed job's VM delays a destroy and never authorises one |
 | [ADR-033](adr-033-root-disks-on-a-local-thin-pool.md) | why a node may keep its guests' root disks on a dm-thin pool of its own, over the Ceph golden as a read-only origin, why that pool needs a drive of its own rather than the system mirror or an OSD, and why a capturing tier keeps RBD clones |
+| [ADR-034](adr-034-untrusted-docker-on-private-pools.md) | why a Docker node may run untrusted work when its operator accepts the shared kernel, and only for a pool GitHub proves private before every registration |
