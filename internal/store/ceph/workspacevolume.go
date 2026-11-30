@@ -1,10 +1,14 @@
 package ceph
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -19,7 +23,8 @@ import (
 const WorkspaceVolumePrefix = "workspace-"
 
 // workspaceDeploymentKey is the metadata naming the deployment a workspace volume is
-// for: a cache pool can be shared, and only that deployment may map or discard it.
+// for: a cache pool can be shared, and only that deployment may map, unmap or discard
+// it.
 const workspaceDeploymentKey = "billet.workspace.deployment"
 
 // ErrWorkspaceVolumeInUse is a workspace volume another host, or another client,
@@ -41,105 +46,69 @@ func checkWorkspaceVolumeName(name string) error {
 // moved there, which the trash purge then deletes.
 func workspaceTrashName(name string) bool { return checkWorkspaceVolumeName(name) == nil }
 
-// EnsureWorkspaceVolume answers the host device a workspace's checkout volume is
-// mapped at on this host: created at sizeBytes on its first use, labelled for
-// deployment, and mapped. A volume already mapped here is answered as it is, since a
-// launch is asked again whenever its answer is lost.
-//
-// ONE HOST AT A TIME. A volume another client still watches is refused with
-// ErrWorkspaceVolumeInUse rather than mapped a second time, because two kernels
-// writing one ext4 corrupt it; the control plane runs one VMM of a workspace at a
-// time, and a stale mapping elsewhere is that host's to let go.
-//
-// A VOLUME WITH NO LABEL IS CLAIMED, not refused: the label is written right after the
-// create, and a create cut short between them leaves one only this deployment's
-// ledger could have named, its id being a random 128 bits it minted.
-func (c *Client) EnsureWorkspaceVolume(ctx context.Context, name, deployment string, sizeBytes int64) (string,
-	error,
-) {
+func checkWorkspaceCall(name, deployment string) error {
 	if err := checkWorkspaceVolumeName(name); err != nil {
-		return "", err
+		return err
 	}
 
 	if strings.TrimSpace(deployment) == "" {
-		return "", errors.New("ceph: a workspace volume must name the deployment it is for")
+		return errors.New("ceph: a workspace volume is always named with the deployment it is for")
+	}
+
+	return nil
+}
+
+// ClaimWorkspaceVolume makes the volume deployment's: created at sizeBytes when the
+// pool does not list it, labelled for deployment, and refused when another deployment
+// labelled it. It maps nothing, so a caller records the volume only once it is its
+// own.
+//
+// A VOLUME WITH NO LABEL IS CLAIMED, not refused: the label is written right after the
+// create, and a create cut short between them leaves one only this deployment's
+// ledger could have named, its id being a random 128 bits it minted. THE LABEL IS READ
+// BACK after it is written, so of two claims that raced, the one whose write was
+// overwritten refuses. That narrows the race and does not close it: rbd offers no
+// conditional write of metadata, and a client with write access to the pool can do
+// anything to the image anyway, so the label guards against a mistake, not an
+// adversary.
+func (c *Client) ClaimWorkspaceVolume(ctx context.Context, name, deployment string, sizeBytes int64) error {
+	if err := checkWorkspaceCall(name, deployment); err != nil {
+		return err
 	}
 
 	if sizeBytes <= 0 {
-		return "", fmt.Errorf("ceph: workspace volume %s asks for %d bytes", name, sizeBytes)
+		return fmt.Errorf("ceph: workspace volume %s asks for %d bytes", name, sizeBytes)
 	}
 
 	handle := c.cfg.CachePool + "/" + name
 
-	if err := c.claimWorkspaceVolume(ctx, handle, deployment, sizeBytes); err != nil {
-		return "", err
-	}
-
-	// MAPPED HERE ALREADY: the launch asked again finds the device it mapped.
-	rows, incomplete, err := c.cacheMappings(ctx, name)
-	if err != nil {
-		return "", err
-	}
-
-	if incomplete {
-		return "", fmt.Errorf("ceph: %s listed a mapped device without its pool and image, so whether %s is "+
-			"mapped here is unknown", c.bin, handle)
-	}
-
-	var devices []string
-
-	for _, row := range rows {
-		if row.Snap == "-" && row.Device != "" {
-			devices = append(devices, row.Device)
-		}
-	}
-
-	switch len(devices) {
-	case 0:
-	case 1:
-		return devices[0], nil
-	default:
-		return "", fmt.Errorf("ceph: %s is mapped here more than once, at %v, so which is the workspace's is "+
-			"unknown", handle, devices)
-	}
-
-	if err := c.workspaceVolumeUnwatched(ctx, handle); err != nil {
-		return "", err
-	}
-
-	return c.mapCache(ctx, handle)
-}
-
-// claimWorkspaceVolume creates the volume when the pool does not list it and labels it
-// for deployment, and refuses one another deployment labelled. A volume that will not
-// open, or an answer that cannot tell, is refused.
-func (c *Client) claimWorkspaceVolume(ctx context.Context, handle, deployment string, sizeBytes int64) error {
-	meta, err := c.rawMeta(ctx, handle)
+	owner, err := c.workspaceOwner(ctx, handle)
 
 	switch {
-	case err == nil:
-		owner := meta[workspaceDeploymentKey]
-		if owner != "" && owner != deployment {
-			return fmt.Errorf("ceph: %s is deployment %s's workspace volume, not %s's", handle, bounded(owner),
-				bounded(deployment))
+	case errors.Is(err, ErrNoSuchGolden):
+		if err := c.createWorkspaceVolume(ctx, handle, sizeBytes); err != nil {
+			return err
 		}
-
-		if owner == "" {
-			return c.metaSet(ctx, handle, workspaceDeploymentKey, deployment)
-		}
-
+	case err != nil:
+		return err
+	case owner == deployment:
 		return nil
-	case !errors.Is(err, ErrNoSuchGolden):
-		return fmt.Errorf("ceph: read whose workspace volume %s is: %w", handle, err)
 	}
 
+	// ANOTHER'S IS REFUSED THERE, and an unlabelled one labelled.
+	return c.labelWorkspaceVolume(ctx, handle, deployment)
+}
+
+// createWorkspaceVolume creates handle when the pool proves it absent; a create that
+// raced another (exit 17) leaves the claim to judge what exists.
+func (c *Client) createWorkspaceVolume(ctx context.Context, handle string, sizeBytes int64) error {
 	listed, err := c.imageExists(ctx, handle)
 
 	switch {
 	case err != nil:
 		return fmt.Errorf("ceph: tell whether workspace volume %s exists: %w", handle, err)
 	case listed:
-		return fmt.Errorf("ceph: %s is listed in the pool but cannot be opened, so it is not mapped", handle)
+		return fmt.Errorf("ceph: %s is listed in the pool but cannot be opened, so it is not claimed", handle)
 	}
 
 	mebibytes := (sizeBytes + (1 << 20) - 1) / (1 << 20)
@@ -149,34 +118,118 @@ func (c *Client) claimWorkspaceVolume(ctx context.Context, handle, deployment st
 		return fmt.Errorf("ceph: create workspace volume %s: %w", handle, err)
 	}
 
-	// A CREATE THAT RACED ANOTHER (exit 17) IS JUDGED AS IT STANDS: read again, so a
-	// volume another deployment made at the same moment is still refused.
-	return c.claimExisting(ctx, handle, deployment)
+	return nil
 }
 
-// claimExisting labels an existing workspace volume for deployment, refusing one
-// another deployment labelled.
-func (c *Client) claimExisting(ctx context.Context, handle, deployment string) error {
-	meta, err := c.rawMeta(ctx, handle)
+// labelWorkspaceVolume labels handle for deployment unless another deployment has,
+// and reads the label back.
+func (c *Client) labelWorkspaceVolume(ctx context.Context, handle, deployment string) error {
+	owner, err := c.workspaceOwner(ctx, handle)
 	if err != nil {
-		return fmt.Errorf("ceph: read whose workspace volume %s is: %w", handle, err)
+		return err
 	}
 
-	switch owner := meta[workspaceDeploymentKey]; {
-	case owner == deployment:
-		return nil
-	case owner != "":
+	if owner == "" {
+		if err := c.metaSet(ctx, handle, workspaceDeploymentKey, deployment); err != nil {
+			return err
+		}
+
+		if owner, err = c.workspaceOwner(ctx, handle); err != nil {
+			return err
+		}
+	}
+
+	if owner != deployment {
 		return fmt.Errorf("ceph: %s is deployment %s's workspace volume, not %s's", handle, bounded(owner),
 			bounded(deployment))
-	default:
-		return c.metaSet(ctx, handle, workspaceDeploymentKey, deployment)
 	}
+
+	return nil
 }
 
-// workspaceVolumeUnwatched answers nil only when rbd names no watcher of handle; a
-// watched one is ErrWorkspaceVolumeInUse, naming who has it, and one whose watchers
-// cannot be named is refused as could-not-tell.
-func (c *Client) workspaceVolumeUnwatched(ctx context.Context, handle string) error {
+// workspaceOwner reads the deployment a workspace volume is labelled for: "" for none,
+// ErrNoSuchGolden (wrapped) for an image that will not open, and any other error for
+// an answer that could not be had.
+func (c *Client) workspaceOwner(ctx context.Context, handle string) (string, error) {
+	meta, err := c.rawMeta(ctx, handle)
+
+	switch {
+	case errors.Is(err, ErrNoSuchGolden):
+		return "", err
+	case err != nil:
+		return "", fmt.Errorf("ceph: read whose workspace volume %s is: %w", handle, err)
+	}
+
+	return meta[workspaceDeploymentKey], nil
+}
+
+// requireWorkspaceOwner answers nil only for a volume labelled for deployment.
+func (c *Client) requireWorkspaceOwner(ctx context.Context, handle, deployment string) error {
+	owner, err := c.workspaceOwner(ctx, handle)
+	if err != nil {
+		return err
+	}
+
+	if owner != deployment {
+		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s, so this deployment does not touch it",
+			handle, bounded(owner), bounded(deployment))
+	}
+
+	return nil
+}
+
+// MapWorkspaceVolume answers the host device deployment's claimed volume is mapped at
+// here, mapping it when the kernel holds no mapping of it. A mapping already here is
+// answered only while the only clients watching the volume are this host's own
+// kernel's, since a launch is asked again whenever its answer is lost.
+//
+// ONE HOST AT A TIME. A volume another client watches is refused with
+// ErrWorkspaceVolumeInUse rather than mapped a second time, because two kernels
+// writing one ext4 corrupt it; the control plane runs one VMM of a workspace at a
+// time, and a stale mapping elsewhere is that host's to let go. Watchers that cannot
+// be named, and a kernel table that cannot be read, refuse as could-not-tell.
+func (c *Client) MapWorkspaceVolume(ctx context.Context, name, deployment string) (string, error) {
+	if err := checkWorkspaceCall(name, deployment); err != nil {
+		return "", err
+	}
+
+	handle := c.cfg.CachePool + "/" + name
+
+	if err := c.requireWorkspaceOwner(ctx, handle, deployment); err != nil {
+		return "", err
+	}
+
+	mapped, err := c.kernelMappings(name)
+	if err != nil {
+		return "", err
+	}
+
+	if len(mapped) > 1 {
+		return "", fmt.Errorf("ceph: %s is mapped here more than once, as devices %v, so which is the "+
+			"workspace's is unknown", handle, mapped)
+	}
+
+	ours := make([]int64, 0, len(mapped))
+	for _, m := range mapped {
+		ours = append(ours, m.client)
+	}
+
+	if err := c.workspaceVolumeWatchedOnlyBy(ctx, handle, ours); err != nil {
+		return "", err
+	}
+
+	if len(mapped) == 1 {
+		return "/dev/rbd" + mapped[0].id, nil
+	}
+
+	return c.mapCache(ctx, handle)
+}
+
+// workspaceVolumeWatchedOnlyBy answers nil only when every watcher rbd names is one of
+// clients (none, for a volume this host does not map); another is
+// ErrWorkspaceVolumeInUse, naming who has it, and watchers that cannot be named are
+// refused as could-not-tell.
+func (c *Client) workspaceVolumeWatchedOnlyBy(ctx context.Context, handle string, clients []int64) error {
 	out, err := c.rbdCmd(ctx, true, "status", handle)
 	if err != nil {
 		return fmt.Errorf("ceph: could not tell whether anything has %s open: %w", handle, err)
@@ -192,43 +245,126 @@ func (c *Client) workspaceVolumeUnwatched(ctx context.Context, handle string) er
 		return fmt.Errorf("ceph: %s did not name the watchers of %s", c.bin, handle)
 	}
 
-	if len(*status.Watchers) == 0 {
-		return nil
-	}
+	var others []string
 
-	holders := make([]string, 0, len(*status.Watchers))
 	for _, w := range *status.Watchers {
-		holders = append(holders, fmt.Sprintf("client.%d at %s", w.Client, bounded(w.Address)))
+		if !slices.Contains(clients, w.Client) {
+			others = append(others, fmt.Sprintf("client.%d at %s", w.Client, bounded(w.Address)))
+		}
 	}
 
-	return fmt.Errorf("ceph: %w: %s is open by %s", ErrWorkspaceVolumeInUse, handle, strings.Join(holders, ", "))
+	if len(others) > 0 {
+		return fmt.Errorf("ceph: %w: %s is open by %s", ErrWorkspaceVolumeInUse, handle, strings.Join(others, ", "))
+	}
+
+	return nil
 }
 
-// UnmapWorkspaceVolume lets go of every mapping of a workspace's volume on this host,
-// keeping the volume. A mapping table that cannot be read is an error, never "none".
-func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name string) error {
-	if err := checkWorkspaceVolumeName(name); err != nil {
+// kernelMapping is one of this host's kernel mappings of an image's head: its device
+// id (/dev/rbd<id>) and the id of the kernel client that holds it.
+type kernelMapping struct {
+	id     string
+	client int64
+}
+
+// kernelMappings reads this host's kernel mappings of name's head in the cache pool's
+// default namespace from the kernel's own table, /sys/bus/rbd/devices.
+//
+// THE KERNEL'S TABLE, NOT `rbd device list`, which skips a device whose attributes it
+// could not read and still succeeds (MappedDevice). A device whose attributes this
+// cannot read is could-not-tell, and one that went while it was read is gone.
+func (c *Client) kernelMappings(name string) ([]kernelMapping, error) {
+	root := c.sysfs
+	if root == "" {
+		root = "/sys"
+	}
+
+	dir := filepath.Join(root, "bus", "rbd", "devices")
+
+	entries, err := os.ReadDir(dir)
+
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("ceph: read the kernel's rbd devices: %w", err)
+	}
+
+	var found []kernelMapping
+
+	for _, e := range entries {
+		device := filepath.Join(dir, e.Name())
+
+		attrs := map[string]string{}
+		gone := false
+
+		for _, attr := range []string{"pool", "pool_ns", "name", "current_snap", "client_id"} {
+			raw, err := os.ReadFile(filepath.Join(device, attr))
+			if errors.Is(err, os.ErrNotExist) {
+				if _, statErr := os.Stat(device); errors.Is(statErr, os.ErrNotExist) {
+					gone = true
+
+					break
+				}
+			}
+
+			if err != nil {
+				return nil, fmt.Errorf("ceph: read the kernel's record of rbd device %s: %w", bounded(e.Name()), err)
+			}
+
+			attrs[attr] = string(bytes.TrimSuffix(raw, []byte("\n")))
+		}
+
+		if gone || attrs["pool"] != c.cfg.CachePool || attrs["pool_ns"] != "" || attrs["name"] != name ||
+			attrs["current_snap"] != "-" {
+			continue
+		}
+
+		client, err := strconv.ParseInt(strings.TrimPrefix(attrs["client_id"], "client"), 10, 64)
+		if err != nil || !strings.HasPrefix(attrs["client_id"], "client") {
+			return nil, fmt.Errorf("ceph: the kernel names no client for rbd device %s", bounded(e.Name()))
+		}
+
+		found = append(found, kernelMapping{id: e.Name(), client: client})
+	}
+
+	return found, nil
+}
+
+// UnmapWorkspaceVolume lets go of every mapping of deployment's workspace volume on
+// this host, never forced, keeping the volume, and answers nil only once the kernel's
+// own table proves none is left. A volume another deployment labelled is not touched.
+func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name, deployment string) error {
+	if err := checkWorkspaceCall(name, deployment); err != nil {
 		return err
 	}
 
-	rows, incomplete, err := c.cacheMappings(ctx, name)
+	handle := c.cfg.CachePool + "/" + name
+
+	// AN IMAGE THAT WILL NOT OPEN IS NO ONE'S TO PROTECT, and its mappings are still let
+	// go of; one that opens is unmapped only when it is this deployment's.
+	if err := c.requireWorkspaceOwner(ctx, handle, deployment); err != nil && !errors.Is(err, ErrNoSuchGolden) {
+		return err
+	}
+
+	mapped, err := c.kernelMappings(name)
 	if err != nil {
 		return err
 	}
 
-	if incomplete {
-		return fmt.Errorf("ceph: %s listed a mapped device without its pool and image, so whether %s is still "+
-			"mapped is unknown", c.bin, name)
-	}
-
-	for _, row := range rows {
-		if row.Device == "" {
-			continue
-		}
-
-		if err := c.unmapDevice(ctx, row.Device, name); err != nil {
+	for _, m := range mapped {
+		if err := c.unmapDevice(ctx, "/dev/rbd"+m.id, name); err != nil {
 			return err
 		}
+	}
+
+	left, err := c.kernelMappings(name)
+	if err != nil {
+		return err
+	}
+
+	if len(left) > 0 {
+		return fmt.Errorf("ceph: %s is still mapped here after its unmap, as %d devices", handle, len(left))
 	}
 
 	return nil
@@ -238,17 +374,13 @@ func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name string) error {
 // purge deletes it. Only deployment's, and only one nothing has open; one already gone
 // is success, but only as the pool's listing says.
 func (c *Client) DiscardWorkspaceVolume(ctx context.Context, name, deployment string) error {
-	if err := checkWorkspaceVolumeName(name); err != nil {
+	if err := checkWorkspaceCall(name, deployment); err != nil {
 		return err
-	}
-
-	if strings.TrimSpace(deployment) == "" {
-		return errors.New("ceph: a discard must name the deployment whose workspace volume it removes")
 	}
 
 	handle := c.cfg.CachePool + "/" + name
 
-	meta, err := c.rawMeta(ctx, handle)
+	err := c.requireWorkspaceOwner(ctx, handle, deployment)
 
 	switch {
 	case errors.Is(err, ErrNoSuchGolden):
@@ -259,15 +391,14 @@ func (c *Client) DiscardWorkspaceVolume(ctx context.Context, name, deployment st
 
 		return nil
 	case err != nil:
-		return fmt.Errorf("ceph: read whose workspace volume %s is: %w", handle, err)
+		// AN UNLABELLED VOLUME IS STILL THIS DEPLOYMENT'S TO DISCARD, for the claim's
+		// reason; another's is refused.
+		if owner, ownerErr := c.workspaceOwner(ctx, handle); ownerErr != nil || owner != "" {
+			return err
+		}
 	}
 
-	if owner := meta[workspaceDeploymentKey]; owner != "" && owner != deployment {
-		return fmt.Errorf("ceph: %s is deployment %s's workspace volume, not %s's, and is not discarded", handle,
-			bounded(owner), bounded(deployment))
-	}
-
-	if err := c.workspaceVolumeUnwatched(ctx, handle); err != nil {
+	if err := c.workspaceVolumeWatchedOnlyBy(ctx, handle, nil); err != nil {
 		return err
 	}
 

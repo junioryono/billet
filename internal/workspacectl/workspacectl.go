@@ -160,15 +160,47 @@ type CreateRequest struct {
 	Network *workspace.Network
 }
 
-// resolveNetwork is the network a workspace is recorded with: the configured one when
-// the request names none, and the request's only when the configured one covers it.
-func (c *Controller) resolveNetwork(requested *workspace.Network) (workspace.Network, error) {
+// configuredNetwork is server.workspaces.network as a workspace's: the most any
+// workspace may reach, now.
+func (c *Controller) configuredNetwork() (workspace.Network, error) {
 	if c.cfg.Network == nil || c.cfg.Network.Egress == nil {
 		return workspace.Network{}, errors.New("server.workspaces.network names no egress list, and a " +
 			"workspace's egress is always one")
 	}
 
-	configured := workspace.Network{Allow: c.cfg.Network.Egress.Allow, PreviewPorts: c.cfg.Network.PreviewPorts}
+	return workspace.Network{Allow: c.cfg.Network.Egress.Allow, PreviewPorts: c.cfg.Network.PreviewPorts}, nil
+}
+
+// withinConfigured refuses a recorded network wider than the configured one is now: a
+// narrowed configuration reaches every VMM started after it, a fork's included, never
+// only the workspaces created after it.
+func (c *Controller) withinConfigured(raw string) (workspace.Network, error) {
+	recorded, err := workspace.ParseNetwork(raw)
+	if err != nil {
+		return workspace.Network{}, err
+	}
+
+	configured, err := c.configuredNetwork()
+	if err != nil {
+		return workspace.Network{}, err
+	}
+
+	if err := recorded.Within(configured); err != nil {
+		return workspace.Network{}, fmt.Errorf("its recorded network is wider than server.workspaces.network now: "+
+			"%w", err)
+	}
+
+	return recorded, nil
+}
+
+// resolveNetwork is the network a workspace is recorded with: the configured one when
+// the request names none, and the request's only when the configured one covers it.
+func (c *Controller) resolveNetwork(requested *workspace.Network) (workspace.Network, error) {
+	configured, err := c.configuredNetwork()
+	if err != nil {
+		return workspace.Network{}, err
+	}
+
 	if requested == nil {
 		return configured, nil
 	}
@@ -238,6 +270,12 @@ func (c *Controller) Fork(ctx context.Context, sourceID, name, branch, by string
 	source, err := c.alloc.Workspace(ctx, sourceID)
 	if err != nil {
 		return workspace.Workspace{}, err
+	}
+
+	// A FORK REACHES WHAT ITS SOURCE DOES, and only while the configuration still allows
+	// it: refused before GitHub is asked.
+	if _, err := c.withinConfigured(source.Network); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: a fork of %s: %w", alloc.ErrWorkspaceRefused, source.ID, err)
 	}
 
 	proved := alloc.ProvedOwner{User: source.OwnerID, Organisation: source.OrganisationID,

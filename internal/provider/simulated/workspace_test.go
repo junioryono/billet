@@ -1,0 +1,67 @@
+package simulated
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/provider"
+)
+
+// A LAUNCH ASKED AGAIN IS THE SAME INSTANCE, WHATEVER HAS BECOME OF ITS GOLDEN OR THE
+// HOST'S READINESS SINCE (#976): the node asks a launch of a workspace that already runs,
+// and the instance is found before anything a new restore needs is asked for, as
+// Firecracker's is. A new launch still needs both.
+func TestALaunchAskedAgainIsTheSameInstanceWhateverItsGoldenBecame(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newProvider(t)
+	ctx := t.Context()
+
+	builder := provider.InstanceName(strings.Repeat("a", 32))
+	if _, err := p.Launch(ctx, provider.Spec{
+		Name: builder, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadGoldenBuild,
+	}); err != nil {
+		t.Fatalf("Launch the builder: %v", err)
+	}
+
+	ev, err := p.Capture(ctx, builder, "gold-1", "acme/web")
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	spec := func(name string) provider.Spec {
+		return provider.Spec{
+			Name: name, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+			Workload: provider.WorkloadWorkspace,
+			Workspace: &provider.WorkspaceSpec{WorkspaceID: strings.Repeat("c", 32),
+				Volume: "workspace-" + strings.Repeat("c", 32)},
+		}
+	}
+
+	name := provider.InstanceName(strings.Repeat("b", 32))
+
+	first, err := p.LaunchWorkspace(ctx, spec(name), "gold-1", ev)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	if err := p.RemoveGolden(ctx, "gold-1", ev); err != nil {
+		t.Fatalf("RemoveGolden: %v", err)
+	}
+
+	p.FailWorkspaces(errors.New("the host's rules are not in force"))
+
+	again, err := p.LaunchWorkspace(ctx, spec(name), "gold-1", ev)
+	if err != nil || again.ID != first.ID {
+		t.Fatalf("a launch asked again = %+v, %v, want the instance %s", again, err, first.ID)
+	}
+
+	// A NEW ONE STILL NEEDS THE HOST READY AND THE GOLDEN PRESENT.
+	if _, err := p.LaunchWorkspace(ctx, spec(provider.InstanceName(strings.Repeat("d", 32))), "gold-1",
+		ev); err == nil {
+		t.Fatal("a new launch on a host not ready, of a golden it no longer holds, succeeded")
+	}
+}

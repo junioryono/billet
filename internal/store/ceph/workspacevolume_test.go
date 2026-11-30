@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -14,28 +16,94 @@ import (
 const (
 	testWorkspaceID     = "0123456789abcdef0123456789abcdef"
 	testWorkspaceVolume = WorkspaceVolumePrefix + testWorkspaceID
-	testWorkspaceHandle = "billet-cache/" + testWorkspaceVolume
+	// testKernelClient is this host's kernel client, the one that holds its mappings.
+	testKernelClient = 4152
 )
 
-// wsFake is a cache pool with at most one workspace volume, answering the rbd verbs a
-// workspace volume's life uses and recording every call.
+// wsFake is a cache pool with at most one workspace volume, and this host's kernel
+// table of rbd devices under a sysfs of its own, answering the rbd verbs a workspace
+// volume's life uses and recording every call.
 type wsFake struct {
 	mu sync.Mutex
+	t  *testing.T
 
+	sysfs string
 	calls [][]string
 
-	exists   bool   // the pool lists the volume
-	opens    bool   // and it opens
-	label    string // its deployment label
-	devices  []string
-	watchers string // what `rbd status` answers, json
+	exists bool   // the pool lists the volume
+	opens  bool   // and it opens
+	label  string // its deployment label
+	// stolen is a label another deployment's write leaves after this one's.
+	stolen string
+	// others are watchers on other hosts, as `rbd status` names them.
+	others   []string
+	next     int
 	failVerb string // a verb that fails with a timeout
 	created  string // the size the create asked for
+	// stuck is an unmap the kernel answers and does not carry out.
+	stuck bool
 }
 
-func newWSFake() *wsFake { return &wsFake{watchers: `{"watchers":[]}`} }
+func newWSFake(t *testing.T) *wsFake {
+	t.Helper()
+
+	sysfs := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sysfs, "bus", "rbd", "devices"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	return &wsFake{t: t, sysfs: sysfs, next: 7}
+}
 
 var errWSTimeout = errors.New("rbd: (110) Connection timed out")
+
+// mapDevice records a kernel mapping of name as device id, as the kernel would.
+func (f *wsFake) mapDevice(id, name string) {
+	dir := filepath.Join(f.sysfs, "bus", "rbd", "devices", id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		f.t.Errorf("record the mapping %s: %v", id, err)
+	}
+
+	for attr, value := range map[string]string{
+		"pool": "billet-cache", "pool_ns": "", "name": name, "current_snap": "-",
+		"client_id": fmt.Sprintf("client%d", testKernelClient),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, attr), []byte(value+"\n"), 0o644); err != nil {
+			f.t.Errorf("record the mapping %s's %s: %v", id, attr, err)
+		}
+	}
+}
+
+// breakRecord makes one attribute of a device's kernel record unreadable: a directory
+// where the kernel would have a file.
+func (f *wsFake) breakRecord(id, attr string) {
+	path := filepath.Join(f.sysfs, "bus", "rbd", "devices", id, attr)
+	if err := os.Remove(path); err != nil {
+		f.t.Errorf("remove %s: %v", path, err)
+	}
+
+	if err := os.Mkdir(path, 0o755); err != nil {
+		f.t.Errorf("break %s: %v", path, err)
+	}
+}
+
+func (f *wsFake) mappedHere() []string {
+	entries, err := os.ReadDir(filepath.Join(f.sysfs, "bus", "rbd", "devices"))
+	if err != nil {
+		f.t.Errorf("read the fake kernel table: %v", err)
+	}
+
+	var ids []string
+
+	for _, e := range entries {
+		raw, err := os.ReadFile(filepath.Join(f.sysfs, "bus", "rbd", "devices", e.Name(), "name"))
+		if err == nil && strings.TrimSpace(string(raw)) == testWorkspaceVolume {
+			ids = append(ids, e.Name())
+		}
+	}
+
+	return ids
+}
 
 func (f *wsFake) run(_ context.Context, _ string, args []string) ([]byte, error) {
 	f.mu.Lock()
@@ -64,6 +132,9 @@ func (f *wsFake) run(_ context.Context, _ string, args []string) ([]byte, error)
 		return fmt.Appendf(nil, `{%q:%q}`, workspaceDeploymentKey, f.label), nil
 	case verb == "image-meta set":
 		f.label = words[len(words)-1]
+		if f.stolen != "" {
+			f.label = f.stolen
+		}
 
 		return nil, nil
 	case words[0] == "ls":
@@ -81,24 +152,29 @@ func (f *wsFake) run(_ context.Context, _ string, args []string) ([]byte, error)
 		f.created = args[slices.Index(args, "--size")+1]
 
 		return nil, nil
-	case verb == "device list":
-		rows := make([]string, 0, len(f.devices))
-		for _, d := range f.devices {
-			rows = append(rows, fmt.Sprintf(`{"pool":"billet-cache","namespace":"","name":%q,"snap":"-","device":%q}`,
-				testWorkspaceVolume, d))
-		}
-
-		return []byte("[" + strings.Join(rows, ",") + "]"), nil
 	case verb == "device map":
-		f.devices = append(f.devices, "/dev/rbd7")
+		id := fmt.Sprint(f.next)
+		f.next++
+		f.mapDevice(id, testWorkspaceVolume)
 
-		return []byte("/dev/rbd7\n"), nil
+		return []byte("/dev/rbd" + id + "\n"), nil
 	case verb == "device unmap":
-		f.devices = slices.DeleteFunc(f.devices, func(d string) bool { return slices.Contains(args, d) })
+		if !f.stuck {
+			for _, a := range args {
+				if id, ok := strings.CutPrefix(a, "/dev/rbd"); ok {
+					_ = os.RemoveAll(filepath.Join(f.sysfs, "bus", "rbd", "devices", id))
+				}
+			}
+		}
 
 		return nil, nil
 	case words[0] == "status":
-		return []byte(f.watchers), nil
+		watchers := slices.Clone(f.others)
+		if len(f.mappedHere()) > 0 {
+			watchers = append(watchers, fmt.Sprintf(`{"address":"192.0.2.1:0/7","client":%d}`, testKernelClient))
+		}
+
+		return []byte(`{"watchers":[` + strings.Join(watchers, ",") + `]}`), nil
 	case verb == "trash mv":
 		if !f.exists {
 			return nil, enoent
@@ -124,7 +200,8 @@ func (f *wsFake) ran(verb string) bool {
 func wsClient(t *testing.T, f *wsFake) *Client {
 	t.Helper()
 
-	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(f.run))
+	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(f.run),
+		withSysfs(f.sysfs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,33 +209,44 @@ func wsClient(t *testing.T, f *wsFake) *Client {
 	return c
 }
 
-// A WORKSPACE'S FIRST LAUNCH CREATES ITS VOLUME AT THE SIZE ASKED, LABELS IT FOR ITS
-// DEPLOYMENT AND MAPS IT; A LAUNCH ASKED AGAIN FINDS THE SAME DEVICE AND MAPS NOTHING.
-func TestAWorkspaceVolumeIsCreatedLabelledAndMappedOnce(t *testing.T) {
+const otherHost = `{"address":"192.0.2.9:0/1","client":42}`
+
+// A WORKSPACE'S FIRST LAUNCH CLAIMS ITS VOLUME, CREATED AT THE SIZE ASKED AND LABELLED FOR
+// ITS DEPLOYMENT, AND MAPS NOTHING; THE MAP THAT FOLLOWS MAPS IT ONCE, and asked again
+// answers the same device from the kernel's own table.
+func TestAWorkspaceVolumeIsClaimedThenMappedOnce(t *testing.T) {
 	t.Parallel()
 
-	f := newWSFake()
+	f := newWSFake(t)
 	c := wsClient(t, f)
 
-	device, err := c.EnsureWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1", 32<<30)
+	if err := c.ClaimWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1", 32<<30); err != nil {
+		t.Fatalf("ClaimWorkspaceVolume: %v", err)
+	}
+
+	if f.created != "32768M" || f.label != "dep-1" || f.ran("device map") {
+		t.Fatalf("the claim created %q, labelled %q, mapped %t; want 32768M for dep-1 and nothing mapped",
+			f.created, f.label, f.ran("device map"))
+	}
+
+	if err := c.ClaimWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1", 32<<30); err != nil {
+		t.Fatalf("a claim asked again: %v", err)
+	}
+
+	device, err := c.MapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1")
 	if err != nil || device != "/dev/rbd7" {
-		t.Fatalf("EnsureWorkspaceVolume = %q, %v, want it mapped", device, err)
+		t.Fatalf("MapWorkspaceVolume = %q, %v, want /dev/rbd7", device, err)
 	}
 
-	if f.created != "32768M" || f.label != "dep-1" {
-		t.Errorf("the volume was created at %q and labelled %q, want 32768M for dep-1", f.created, f.label)
-	}
-
-	again, err := c.EnsureWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1", 32<<30)
-	if err != nil || again != device || len(f.devices) != 1 {
-		t.Errorf("a launch asked again = %q, %v, and the volume is mapped at %v, want the one device", again, err,
-			f.devices)
+	again, err := c.MapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1")
+	if err != nil || again != device || len(f.mappedHere()) != 1 {
+		t.Fatalf("a map asked again = %q, %v, mapped as %v; want the one device", again, err, f.mappedHere())
 	}
 }
 
-// A VOLUME ANOTHER DEPLOYMENT LABELLED IS NEITHER MAPPED NOR DISCARDED; ONE ANOTHER
-// CLIENT HAS OPEN IS NOT MAPPED A SECOND TIME; ONE LISTED THAT WILL NOT OPEN, OR ONE
-// WHOSE WATCHERS CANNOT BE READ, IS REFUSED AS COULD-NOT-TELL.
+// A VOLUME THIS HOST MAY NOT MAP IS REFUSED, AND NOTHING IS MAPPED: another deployment's;
+// one another host has open, whether or not this host maps it too; one whose watchers,
+// or this host's kernel table, cannot be read; and one mapped here twice.
 func TestAWorkspaceVolumeNotThisHostsToMapIsRefused(t *testing.T) {
 	t.Parallel()
 
@@ -167,99 +255,149 @@ func TestAWorkspaceVolumeNotThisHostsToMapIsRefused(t *testing.T) {
 		inUse  bool
 		saying string
 	}{
-		"another deployment's": {stage: func(f *wsFake) { f.exists, f.opens, f.label = true, true, "dep-2" },
-			saying: `deployment "dep-2"'s`},
-		"open on another host": {stage: func(f *wsFake) {
-			f.exists, f.opens, f.label = true, true, "dep-1"
-			f.watchers = `{"watchers":[{"address":"192.0.2.9:0/1","client":42}]}`
+		"another deployment's": {stage: func(f *wsFake) { f.label = "dep-2" }, saying: `"dep-2"`},
+		"open on another host": {stage: func(f *wsFake) { f.others = []string{otherHost} }, inUse: true,
+			saying: "client.42"},
+		"mapped here and open on another host": {stage: func(f *wsFake) {
+			f.mapDevice("3", testWorkspaceVolume)
+			f.others = []string{otherHost}
 		}, inUse: true, saying: "client.42"},
-		"listed but unopenable": {stage: func(f *wsFake) { f.exists = true }, saying: "cannot be opened"},
-		"watchers unreadable": {stage: func(f *wsFake) {
-			f.exists, f.opens, f.label, f.failVerb = true, true, "dep-1", "status"
-		}, saying: "could not tell"},
+		"watchers unreadable": {stage: func(f *wsFake) { f.failVerb = "status" }, saying: "could not tell"},
+		"a kernel record unreadable": {stage: func(f *wsFake) {
+			f.mapDevice("3", testWorkspaceVolume)
+			f.breakRecord("3", "name")
+		}, saying: "kernel's record"},
+		"mapped here twice": {stage: func(f *wsFake) {
+			f.mapDevice("3", testWorkspaceVolume)
+			f.mapDevice("4", testWorkspaceVolume)
+		}, saying: "more than once"},
 	} {
-		f := newWSFake()
+		f := newWSFake(t)
+		f.exists, f.opens, f.label = true, true, "dep-1"
 		tc.stage(f)
 
-		_, err := wsClient(t, f).EnsureWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1", 1<<30)
+		_, err := wsClient(t, f).MapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1")
 		if err == nil || errors.Is(err, ErrWorkspaceVolumeInUse) != tc.inUse || !strings.Contains(err.Error(),
 			tc.saying) {
-			t.Errorf("EnsureWorkspaceVolume of a volume %s = %v, want %q", name, err, tc.saying)
+			t.Errorf("MapWorkspaceVolume of a volume %s = %v, want %q", name, err, tc.saying)
 		}
 
-		if f.ran("device map") || f.ran("create") {
-			t.Errorf("a refused volume %s was created or mapped", name)
+		if f.ran("device map") {
+			t.Errorf("a refused volume %s was mapped", name)
 		}
 	}
 }
 
-// A VOLUME WITH NO LABEL IS CLAIMED: the label follows the create, and one cut short
-// between them is still this deployment's, its id being one this ledger minted.
-func TestAnUnlabelledWorkspaceVolumeIsClaimed(t *testing.T) {
+// A CLAIM TAKES AN UNLABELLED VOLUME, since only this ledger mints its id, and refuses one
+// another deployment labelled, one listed that will not open, and one whose label read
+// back as another's after this claim wrote its own.
+func TestAWorkspaceVolumeIsClaimedOnlyWhenItIsThisDeployments(t *testing.T) {
 	t.Parallel()
 
-	f := newWSFake()
-	f.exists, f.opens = true, true
+	unlabelled := newWSFake(t)
+	unlabelled.exists, unlabelled.opens = true, true
 
-	if _, err := wsClient(t, f).EnsureWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1", 1<<30); err != nil {
-		t.Fatal(err)
+	if err := wsClient(t, unlabelled).ClaimWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1",
+		1<<30); err != nil || unlabelled.label != "dep-1" || unlabelled.ran("create") {
+		t.Fatalf("claim of an unlabelled volume = %v, labelled %q, created %t", err, unlabelled.label,
+			unlabelled.ran("create"))
 	}
 
-	if f.label != "dep-1" || f.ran("create") {
-		t.Errorf("the unlabelled volume was labelled %q (create ran: %t), want dep-1 and no create", f.label,
-			f.ran("create"))
+	for name, tc := range map[string]struct {
+		stage  func(*wsFake)
+		saying string
+	}{
+		"another deployment's":  {func(f *wsFake) { f.exists, f.opens, f.label = true, true, "dep-2" }, `"dep-2"`},
+		"listed but unopenable": {func(f *wsFake) { f.exists = true }, "cannot be opened"},
+		"a label overwritten":   {func(f *wsFake) { f.stolen = "dep-2" }, `"dep-2"`},
+	} {
+		f := newWSFake(t)
+		tc.stage(f)
+
+		err := wsClient(t, f).ClaimWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1", 1<<30)
+		if err == nil || !strings.Contains(err.Error(), tc.saying) {
+			t.Errorf("claim of a volume %s = %v, want %q", name, err, tc.saying)
+		}
 	}
 }
 
-// A NAME THAT IS NOT workspace-<id> IS REFUSED BEFORE RBD IS ASKED ANYTHING.
+// A NAME THAT IS NOT workspace-<id>, OR NO DEPLOYMENT, IS REFUSED BEFORE RBD IS ASKED
+// ANYTHING.
 func TestOnlyAWorkspaceVolumesNameIsTaken(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"workspace-x", "golden-" + testWorkspaceID, "billet-" + testWorkspaceID,
-		WorkspaceVolumePrefix + strings.ToUpper(testWorkspaceID), ""} {
-		f := newWSFake()
+	for _, tc := range []struct{ name, deployment string }{
+		{"workspace-x", "dep-1"}, {"golden-" + testWorkspaceID, "dep-1"}, {"billet-" + testWorkspaceID, "dep-1"},
+		{WorkspaceVolumePrefix + strings.ToUpper(testWorkspaceID), "dep-1"}, {"", "dep-1"},
+		{testWorkspaceVolume, ""}, {testWorkspaceVolume, " "},
+	} {
+		f := newWSFake(t)
 		c := wsClient(t, f)
 
-		if _, err := c.EnsureWorkspaceVolume(t.Context(), name, "dep-1", 1<<30); err == nil {
-			t.Errorf("EnsureWorkspaceVolume(%q) succeeded", name)
-		}
+		for verb, call := range map[string]func() error{
+			"claim": func() error {
+				return c.ClaimWorkspaceVolume(t.Context(), tc.name, tc.deployment, 1<<30)
+			},
+			"map": func() error {
+				_, err := c.MapWorkspaceVolume(t.Context(), tc.name, tc.deployment)
 
-		if err := c.UnmapWorkspaceVolume(t.Context(), name); err == nil {
-			t.Errorf("UnmapWorkspaceVolume(%q) succeeded", name)
-		}
-
-		if err := c.DiscardWorkspaceVolume(t.Context(), name, "dep-1"); err == nil {
-			t.Errorf("DiscardWorkspaceVolume(%q) succeeded", name)
+				return err
+			},
+			"unmap":   func() error { return c.UnmapWorkspaceVolume(t.Context(), tc.name, tc.deployment) },
+			"discard": func() error { return c.DiscardWorkspaceVolume(t.Context(), tc.name, tc.deployment) },
+		} {
+			if err := call(); err == nil {
+				t.Errorf("%s of %q for %q succeeded", verb, tc.name, tc.deployment)
+			}
 		}
 
 		if len(f.calls) != 0 {
-			t.Errorf("a bad name %q reached rbd: %v", name, f.calls)
+			t.Errorf("%q for %q reached rbd: %v", tc.name, tc.deployment, f.calls)
 		}
 	}
 }
 
-// AN UNMAP LETS GO OF EVERY MAPPING HERE AND KEEPS THE VOLUME; A TABLE THAT CANNOT BE
-// READ IS AN ERROR.
-func TestAWorkspaceVolumeIsUnmappedAndKept(t *testing.T) {
+// AN UNMAP LETS GO OF EVERY MAPPING HERE AND KEEPS THE VOLUME, AND IS PROVED BY THE
+// KERNEL'S OWN TABLE: one the kernel did not carry out, one whose table cannot be read,
+// and another deployment's volume are each an error, the last never unmapped.
+func TestAWorkspaceVolumeIsUnmappedOnlyOnTheKernelsProof(t *testing.T) {
 	t.Parallel()
 
-	f := newWSFake()
-	f.exists, f.opens, f.label, f.devices = true, true, "dep-1", []string{"/dev/rbd7"}
+	f := newWSFake(t)
+	f.exists, f.opens, f.label = true, true, "dep-1"
+	f.mapDevice("7", testWorkspaceVolume)
+	f.mapDevice("8", "billet-some-job")
 
-	if err := wsClient(t, f).UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume); err != nil {
+	if err := wsClient(t, f).UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1"); err != nil {
 		t.Fatal(err)
 	}
 
-	if len(f.devices) != 0 || !f.exists || f.ran("trash") {
-		t.Errorf("after the unmap the volume is mapped at %v, exists %t, trashed %t", f.devices, f.exists,
+	if len(f.mappedHere()) != 0 || !f.exists || f.ran("trash") {
+		t.Errorf("after the unmap the volume is mapped as %v, exists %t, trashed %t", f.mappedHere(), f.exists,
 			f.ran("trash"))
 	}
 
-	failing := newWSFake()
-	failing.failVerb = "device list"
+	if _, err := os.Stat(filepath.Join(f.sysfs, "bus", "rbd", "devices", "8")); err != nil {
+		t.Errorf("another image's mapping was let go of: %v", err)
+	}
 
-	if err := wsClient(t, failing).UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume); err == nil {
-		t.Error("an unmap whose mapping table could not be read succeeded")
+	for name, stage := range map[string]func(*wsFake){
+		"an unmap the kernel did not carry out": func(f *wsFake) { f.stuck = true },
+		"a kernel record unreadable":            func(f *wsFake) { f.breakRecord("7", "pool") },
+		"another deployment's":                  func(f *wsFake) { f.label = "dep-2" },
+	} {
+		f := newWSFake(t)
+		f.exists, f.opens, f.label = true, true, "dep-1"
+		f.mapDevice("7", testWorkspaceVolume)
+		stage(f)
+
+		if err := wsClient(t, f).UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1"); err == nil {
+			t.Errorf("%s: the unmap succeeded", name)
+		}
+
+		if name == "another deployment's" && f.ran("device unmap") {
+			t.Errorf("another deployment's volume was unmapped")
+		}
 	}
 }
 
@@ -268,7 +406,7 @@ func TestAWorkspaceVolumeIsUnmappedAndKept(t *testing.T) {
 func TestAWorkspaceVolumeIsDiscardedOnlyWhenItIsThisDeploymentsAndClosed(t *testing.T) {
 	t.Parallel()
 
-	ok := newWSFake()
+	ok := newWSFake(t)
 	ok.exists, ok.opens, ok.label = true, true, "dep-1"
 
 	if err := wsClient(t, ok).DiscardWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1"); err != nil ||
@@ -284,12 +422,17 @@ func TestAWorkspaceVolumeIsDiscardedOnlyWhenItIsThisDeploymentsAndClosed(t *test
 			refused: true},
 		"open": {stage: func(f *wsFake) {
 			f.exists, f.opens, f.label = true, true, "dep-1"
-			f.watchers = `{"watchers":[{"address":"192.0.2.9:0/1","client":42}]}`
+			f.others = []string{otherHost}
+		}, refused: true},
+		"mapped here": {stage: func(f *wsFake) {
+			f.exists, f.opens, f.label = true, true, "dep-1"
+			f.mapDevice("7", testWorkspaceVolume)
 		}, refused: true},
 		"listed but unopenable": {stage: func(f *wsFake) { f.exists = true }, refused: true},
+		"unlabelled":            {stage: func(f *wsFake) { f.exists, f.opens = true, true }},
 		"already gone":          {stage: func(*wsFake) {}},
 	} {
-		f := newWSFake()
+		f := newWSFake(t)
 		tc.stage(f)
 
 		err := wsClient(t, f).DiscardWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1")
@@ -312,7 +455,7 @@ func TestAWorkspaceVolumeIsPurgedButNeverSweptWhileMapped(t *testing.T) {
 		t.Error("the purge's filter does not take exactly workspace-<id>")
 	}
 
-	c := wsClient(t, newWSFake())
+	c := wsClient(t, newWSFake(t))
 	state := c.mappingState(&mappedDevice{Pool: "billet-cache", Name: testWorkspaceVolume, Snap: "-",
 		Device: "/dev/rbd7"}, time.Now().Add(time.Hour), func(string) bool { return false })
 

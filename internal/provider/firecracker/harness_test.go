@@ -361,12 +361,15 @@ type fakeDisk struct {
 	fetchErr error
 
 	// volumeCalls records every workspace volume call as "verb name [deployment size]";
-	// ensureErr, unmapErr and discardVolumeErr fail them, and onUnmap runs inside an
-	// unmap, so a test can see what the host held at that moment.
+	// claimErr, mapErr, unmapErr and discardVolumeErr fail them, and onClaim, onMap and
+	// onUnmap run inside one, so a test can see what the host held at that moment.
 	volumeCalls      []string
-	ensureErr        error
+	claimErr         error
+	mapErr           error
 	unmapErr         error
 	discardVolumeErr error
+	onClaim          func()
+	onMap            func()
 	onUnmap          func()
 }
 

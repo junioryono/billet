@@ -327,11 +327,29 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 
 // LaunchWorkspace restores a golden into a workspace VMM and attaches its volume,
 // created empty on its first VMM.
+//
+// ASKED AGAIN, THE SAME INSTANCE, found before anything a new restore needs is asked
+// for: a launch whose answer was lost still runs whatever has become of its golden or
+// of the host's readiness since, as Firecracker's does.
 func (p *Provider) LaunchWorkspace(
 	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*provider.Instance, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+
+	if spec.Workspace != nil {
+		p.host.mu.Lock()
+		existing, ok := p.host.instances[spec.Name]
+		p.host.mu.Unlock()
+
+		if ok && existing.owner == p.owner && existing.workload == spec.Workload &&
+			existing.workspace == spec.Workspace.WorkspaceID {
+			p.host.mu.Lock()
+			defer p.host.mu.Unlock()
+
+			return p.recordLocked(spec, spec.Workspace.WorkspaceID, existing.volume)
+		}
 	}
 
 	if err := p.checkWorkspace(spec); err != nil {

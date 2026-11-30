@@ -477,6 +477,10 @@ type resources struct {
 	// Checkout is a workspace's checkout volume, recorded before it is mapped here, so
 	// a teardown lets go of its mapping once the VMM is gone (#976).
 	Checkout string `json:"checkout,omitempty"`
+	// CheckoutDevice is the host device the VMM answered a PATCH to open as the
+	// checkout, recorded only after it answered: the device node is renamed into the
+	// slot before the PATCH, so the slot alone proves nothing.
+	CheckoutDevice string `json:"checkout_device,omitempty"`
 }
 
 // claimResources takes everything the host allocates for one microVM and records it

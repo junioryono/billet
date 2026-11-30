@@ -1590,11 +1590,23 @@ mount_checkout() {
 		fi
 		sleep 0.2
 	done
-	# blkid -p ANSWERS 2 FOR A DEVICE WITH NOTHING ON IT, and anything but 0 or 2 is an
-	# answer that could not be had, which never formats.
+	# blkid -p ANSWERS 2 FOR A DEVICE WITH NOTHING ON IT, AND FOR ONE IT COULD NOT READ
+	# (measured: thinpool's realpool_test.go and guestassets' docker_cache_test.go), so
+	# exit 2 alone would format a user's checkout over one failed read. A device is
+	# formatted only once its first MiB, where every filesystem blkid names and ext4's
+	# superblock live, reads back whole and all zeros, which a fresh volume does; a read
+	# that fails, or anything written there, formats nothing.
 	found=0
 	type=$(blkid -p -o value -s TYPE "$checkout_dev" 2>/dev/null) || found=$?
 	if [ "$found" -eq 2 ]; then
+		blank=0
+		cmp -s -n 1048576 "$checkout_dev" /dev/zero || blank=$?
+		# cmp ANSWERS 1 FOR A DIFFERENCE AND 2 FOR A READ IT COULD NOT MAKE: either is no
+		# proof of a blank device.
+		if [ "$blank" -ne 0 ]; then
+			log "the checkout is not proved blank (cmp answered $blank), so it is neither formatted nor mounted"
+			return 1
+		fi
 		log "formatting the new checkout"
 		if ! mkfs.ext4 -q -E nodiscard -L billet-checkout "$checkout_dev"; then
 			log "could not format the checkout"

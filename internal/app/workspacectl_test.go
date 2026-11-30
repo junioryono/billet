@@ -170,6 +170,16 @@ func controllerOver(
 ) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire) {
 	t.Helper()
 
+	return controllerWith(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, opts...)
+}
+
+// controllerWith is controllerOver under a configuration the test keeps, and may change.
+func controllerWith(
+	t *testing.T, cfg *config.WorkspacesConfig, opts ...workspacectl.Option,
+) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire) {
+	t.Helper()
+
 	db, err := state.Open(t.Context(), ledgertest.Dir(t))
 	if err != nil {
 		t.Fatalf("open the ledger: %v", err)
@@ -196,10 +206,8 @@ func controllerOver(
 	// test of a running workspace a test of the absence grace.
 	wire := &scriptedWire{epoch: epoch, incarnation: "inc-1", found: true, running: true}
 
-	ctl, err := workspacectl.New(a, wire, &config.WorkspacesConfig{GoldenImages: []string{"img"},
-		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
-		ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
-			workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
+	ctl, err := workspacectl.New(a, wire, cfg, ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
+		workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
 	if err != nil {
 		t.Fatalf("workspacectl.New: %v", err)
 	}
@@ -690,5 +698,53 @@ func TestAWorkspaceIsCreatedWithinTheConfiguredNetworkAndLaunchedWithIt(t *testi
 
 	if after, err := a.OpenWorkspaces(ctx); err != nil || len(after) != len(before) {
 		t.Errorf("a refused create recorded a workspace: %d open, was %d (%v)", len(after), len(before), err)
+	}
+}
+
+// A NARROWED CONFIGURATION REACHES EVERY VMM STARTED AFTER IT (#976): a workspace whose
+// recorded network the configuration no longer covers is neither launched nor forked,
+// and one already running is left as it is.
+func TestANarrowedNetworkReachesEveryLaterLaunchAndFork(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}}}
+	ctl, a, wire := controllerWith(t, cfg)
+	running := runningWorkspace(t, ctl, a)
+
+	waiting, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "waiting", GoldenID: running.GoldenID,
+		By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	launchesBefore := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	cfg.Network.Egress.Allow = []string{}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != launchesBefore {
+		t.Errorf("a workspace the narrowed configuration no longer covers was launched %d times", n-launchesBefore)
+	}
+
+	if got, err := a.Workspace(ctx, waiting.ID); err != nil || got.State != workspace.StateCreating {
+		t.Errorf("the workspace waiting to start is %s (%v), want still creating", got.State, err)
+	}
+
+	if got, err := a.Workspace(ctx, running.ID); err != nil || got.State != workspace.StateRunning {
+		t.Errorf("the running workspace is %s (%v), want left running", got.State, err)
+	}
+
+	if _, err := ctl.Fork(ctx, running.ID, "wider", "", "test"); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+		!strings.Contains(err.Error(), "wider than server.workspaces.network") {
+		t.Errorf("a fork of a workspace wider than the configuration = %v, want it refused", err)
 	}
 }

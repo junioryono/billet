@@ -572,9 +572,10 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 		return c.resumeAnswerLost(ctx, ws, cmp)
 	}
 
-	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in. One recorded with none (a
-	// row from before migration 89) is never started: its egress would be no list.
-	network, err := workspace.ParseNetwork(ws.Network)
+	// THE WORKSPACE'S OWN NETWORK, on every VMM it runs in, and only while the
+	// configuration still allows it. One recorded with none (a row from before migration
+	// 89) is never started: its egress would be no list.
+	network, err := c.withinConfigured(ws.Network)
 	if err != nil {
 		return fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err)
 	}

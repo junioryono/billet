@@ -1048,8 +1048,9 @@ func TestAWorkspaceIsPlacedOnlyWhereItsNetworkIsRead(t *testing.T) {
 	}
 }
 
-// A WORKSPACE IS RECORDED WITH ITS NETWORK, which reads back as it was asked, and a fork
-// records its source's; one a node could not apply is refused before anything is placed.
+// A WORKSPACE IS RECORDED WITH ITS NETWORK, which reads back as it was asked; one a node
+// could not apply is refused before anything is placed. (A fork records its source's:
+// TestAForkIsRecordedOnlyForTheSourcesProvedOwner.)
 func TestAWorkspaceIsRecordedWithItsNetwork(t *testing.T) {
 	ctx := t.Context()
 

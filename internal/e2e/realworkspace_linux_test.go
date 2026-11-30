@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,7 +153,9 @@ func (env realWorkspaceHost) volumeListed(t *testing.T, volume string) bool {
 func (env realWorkspaceHost) tidy(t *testing.T, ctx context.Context, args ...string) {
 	t.Helper()
 
-	full := append([]string{"--id", env.ceph.User}, args...)
+	// NEVER BLOCKLISTING THE HOST'S KERNEL CLIENT, which the node's own guests share: a
+	// lock a cleanup breaks is broken without it, as the store's own commands do.
+	full := append([]string{"--id", env.ceph.User, "--rbd_blocklist_on_break_lock", "false"}, args...)
 	if env.ceph.KeyringPath != "" {
 		full = append([]string{"--keyring", env.ceph.KeyringPath}, full...)
 	}
@@ -212,15 +216,37 @@ func (env realWorkspaceHost) removeGolden(t *testing.T, g workspace.Golden) {
 	}
 }
 
-// checkoutMounted reports whether the guest formatted its checkout: the device's
-// filesystem, read through the host's page cache, where the VMM's writes are before a
-// detach writes them back, carries the agent's label.
+// checkoutMounted reports whether the guest mounted its checkout: the device's ext4
+// superblock, read through the host's page cache, where the VMM's writes are before a
+// detach writes them back, carries the agent's label and a mount count of at least one,
+// which mkfs leaves at zero and only a mount raises.
 func checkoutMounted(t *testing.T, device string) bool {
 	t.Helper()
 
-	out, err := exec.CommandContext(t.Context(), "blkid", "-o", "value", "-s", "LABEL", device).Output()
+	out, err := exec.CommandContext(t.Context(), "dumpe2fs", "-h", device).Output()
+	if err != nil {
+		return false
+	}
 
-	return err == nil && strings.TrimSpace(string(out)) == "billet-checkout"
+	label, mounts := "", -1
+
+	for _, line := range strings.Split(string(out), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+
+		switch strings.TrimSpace(key) {
+		case "Filesystem volume name":
+			label = strings.TrimSpace(value)
+		case "Mount count":
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil {
+				mounts = n
+			}
+		}
+	}
+
+	return label == "billet-checkout" && mounts >= 1
 }
 
 // A WORKSPACE FROM A GOLDEN, THROUGH THE CONTROL PLANE, ON A REAL FIRECRACKER HOST (#976):
@@ -237,8 +263,51 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 
 	const ttl = 2 * time.Second
 
+	// EVERYTHING THE TEST MADE GOES AFTER THE STACK'S OWN TEARDOWN, so this is registered
+	// before the stack (cleanups run in reverse): a workspace VMM still running is
+	// destroyed through the last provider built, which unmaps its checkout and discards
+	// its root disk, and only then are the volume, the trashed root disk and the golden
+	// removed, the golden last, since a trashed clone of it links its generation.
+	var (
+		current         provider.Provider
+		compute, volume string
+		golden          workspace.Golden
+	)
+
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 3*time.Minute)
+		defer cancel()
+
+		if current != nil && compute != "" {
+			if _, err := current.Destroy(ctx, provider.InstanceName(compute)); err != nil {
+				t.Logf("cleanup: destroy the workspace's VMM: %v", err)
+			}
+		}
+
+		if volume != "" {
+			env.tidy(t, ctx, "rm", env.ceph.CachePool+"/"+volume)
+			env.purgeTrashed(t, ctx, volume)
+		}
+
+		if compute != "" {
+			env.purgeTrashed(t, ctx, provider.InstanceName(compute))
+		}
+
+		if golden.ID != "" {
+			env.removeGolden(t, golden)
+		}
+	})
+
+	build := func(t *testing.T, deployment string) provider.Provider {
+		t.Helper()
+
+		current = env.build(t, deployment)
+
+		return current
+	}
+
 	opts := []stackOpt{
-		overTheWire, withBackend(config.ProviderFirecracker, env.build), withLeaseTTL(ttl),
+		overTheWire, withBackend(config.ProviderFirecracker, build), withLeaseTTL(ttl),
 		withConfigure(func(c *config.Config) {
 			c.Server.Workspaces = &config.WorkspacesConfig{
 				GoldenImages: []string{env.image}, MaxVCPU: 2, MaxMemory: config.GiB,
@@ -270,16 +339,12 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		return got.State == workspace.GoldenPublished
 	})
 
-	golden, err := s.alloc.Golden(t.Context(), g.ID)
+	golden, err = s.alloc.Golden(t.Context(), g.ID)
 	if err != nil {
 		t.Fatalf("read golden: %v", err)
 	}
 
 	t.Logf("golden %s built, captured and published in %s", golden.ID, time.Since(began).Round(time.Millisecond))
-
-	// THE GOLDEN GOES AFTER EVERYTHING RESTORED FROM IT (cleanups run in reverse): its
-	// disk and the files it shared beside it, and the snapshot it was published as here.
-	t.Cleanup(func() { env.removeGolden(t, golden) })
 
 	waitUntilWithin(t, time.Minute, "the node's fingerprint for "+golden.Image, func() bool {
 		known, err := s.alloc.NodeFingerprints(t.Context(), golden.Image)
@@ -301,21 +366,7 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	compute := ws.CurrentCompute
-
-	// THE VOLUME GOES WHATEVER HAPPENS, once nothing maps it: asked on a context of the
-	// cleanup's own, since the test's has ended by then, and absent is nothing to do.
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
-		defer cancel()
-
-		env.tidy(t, ctx, "rm", env.ceph.CachePool+"/"+ws.Volume)
-		env.purgeTrashed(t, ctx, ws.Volume)
-
-		// AND ITS VMM'S ROOT DISK, which a destroy moved to the trash and which links the
-		// golden's generation until it is deleted, so it goes before the golden does.
-		env.purgeTrashed(t, ctx, provider.InstanceName(compute))
-	})
+	compute, volume = ws.CurrentCompute, ws.Volume
 
 	waitUntilWithin(t, 3*time.Minute, "workspace "+ws.ID+" to run", func() bool {
 		return workspaceIn(t, s, ws.ID).State == workspace.StateRunning
@@ -417,7 +468,8 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		Owner: "octocat", Organisation: "acme", Repository: "acme/test", Name: "outside",
 		GoldenID: golden.ID, By: "octocat",
 		Network: &workspace.Network{Allow: []string{"evil.example"}},
-	}); err == nil {
-		t.Errorf("a workspace asking for a list outside the configured one was created")
+	}); !errors.Is(err, alloc.ErrWorkspaceRefused) || !strings.Contains(err.Error(), "evil.example") {
+		t.Errorf("a workspace asking for a list outside the configured one: %v, want it refused, naming the entry",
+			err)
 	}
 }

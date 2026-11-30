@@ -40,12 +40,15 @@ const workspaceVolumePrefix = "workspace-"
 // volume created on its first use, mapped on one host at a time, and discarded through
 // the store's trash. A disk without it runs no workspace.
 type WorkspaceVolumes interface {
-	// EnsureWorkspaceVolume answers the host device the volume is mapped at here,
-	// creating it at sizeBytes for deployment if it does not exist.
-	EnsureWorkspaceVolume(ctx context.Context, name, deployment string, sizeBytes int64) (string, error)
-	// UnmapWorkspaceVolume lets go of every mapping of the volume on this host and
-	// keeps the volume.
-	UnmapWorkspaceVolume(ctx context.Context, name string) error
+	// ClaimWorkspaceVolume makes the volume deployment's, creating it at sizeBytes if
+	// it does not exist, and refuses one another deployment holds. It maps nothing.
+	ClaimWorkspaceVolume(ctx context.Context, name, deployment string, sizeBytes int64) error
+	// MapWorkspaceVolume answers the host device deployment's volume is mapped at here,
+	// mapping it, and refuses one another host or client has open.
+	MapWorkspaceVolume(ctx context.Context, name, deployment string) (string, error)
+	// UnmapWorkspaceVolume lets go of every mapping of deployment's volume on this
+	// host, keeping the volume, and answers nil only once none is left.
+	UnmapWorkspaceVolume(ctx context.Context, name, deployment string) error
 	// DiscardWorkspaceVolume removes deployment's volume, which nothing may have
 	// open; one already gone is success.
 	DiscardWorkspaceVolume(ctx context.Context, name, deployment string) error
@@ -144,7 +147,10 @@ func isWorkspaceID(id string) bool {
 //
 // A FORK WITHOUT ITS CHECKOUT IS NOT A WORKSPACE, so one whose attach fails is ended,
 // and the error says so only once the end is proved; a fork that could not be ended
-// is left for the caller's could-not-tell.
+// is left for the caller's could-not-tell. ONLY A FORK NOTHING OF THE GUEST'S CAN BE ON:
+// one this call restored, or one never attached. A re-asked launch of a fork whose
+// checkout is attached answers its error and leaves it running, since its guest may
+// have written to it.
 func (p *Provider) LaunchWorkspace(
 	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*Instance, error) {
@@ -160,6 +166,8 @@ func (p *Provider) LaunchWorkspace(
 	if err != nil {
 		return nil, err
 	}
+
+	restored := !found
 
 	if !found {
 		// THE RESTORE ATTACHES NOTHING: its VMM's slots are the golden's empty
@@ -177,7 +185,13 @@ func (p *Provider) LaunchWorkspace(
 			spec.Name)
 	}
 
-	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume); err != nil {
+	attached, err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume)
+	if err != nil {
+		if attached && !restored {
+			return nil, fmt.Errorf("firecracker: %s runs with its checkout attached, and finishing its launch "+
+				"failed, so it is left running: %w", spec.Name, err)
+		}
+
 		if _, derr := p.Destroy(context.WithoutCancel(ctx), spec.Name); derr != nil {
 			return nil, errors.Join(err, fmt.Errorf("firecracker: %s ran without its checkout and could not "+
 				"be ended: %w", spec.Name, derr))
@@ -190,68 +204,155 @@ func (p *Provider) LaunchWorkspace(
 	return inst, nil
 }
 
-// attachCheckout gives a running workspace fork its checkout, under the lease's lock:
-// the volume named in its resources before it is mapped, so a teardown after a crash
-// knows to let go of it; mapped (and created, on its first VMM); swapped into the
-// checkout slot unless the slot already holds it; and only then the guest told.
-func (p *Provider) attachCheckout(ctx context.Context, name, volume string) error {
+// attachCheckout gives a running workspace fork its checkout, under the lease's lock,
+// and answers whether the checkout was already attached when it was called:
+//   - the volume claimed for this deployment, which maps nothing;
+//   - only then named in the jail's resources, so a teardown after a crash knows to
+//     let go of its mapping, and never of a volume a refused claim named;
+//   - mapped, and refused while another VMM on this host names it;
+//   - swapped into the checkout slot, and the PATCH's answer recorded as the
+//     attachment (CheckoutDevice), unless that record and the slot both already say
+//     so: the device node is renamed into the slot before the PATCH, so a slot that
+//     holds the device proves nothing about what the VMM has open;
+//   - and only then the guest told.
+//
+// AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
+// recorded attachment the slot still holds only tells the guest again.
+func (p *Provider) attachCheckout(ctx context.Context, name, volume string) (bool, error) {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	unlock, err := p.lockLease(ctx, name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlock()
 
 	j, res, err := p.volumeJail(name, checkoutSlot)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	switch {
 	case res.Workspace == nil:
-		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
+		return false, fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
 	case res.Checkout != "" && res.Checkout != volume:
-		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
-	case res.Checkout == "":
-		res.Checkout = volume
-
-		if err := p.writeResources(j, res); err != nil {
-			return err
-		}
+		return false, fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout),
+			volume)
 	}
 
-	device, err := volumes.EnsureWorkspaceVolume(ctx, volume, p.owner, int64(p.cfg.WorkspaceVolume))
-	if err != nil {
-		return fmt.Errorf("firecracker: map the checkout of %s: %w", name, err)
+	attached := res.CheckoutDevice != ""
+	device := res.CheckoutDevice
+
+	if !attached || !p.slotHolds(j.volumePath(checkoutSlot), device) {
+		if device, err = p.mapCheckout(ctx, volumes, j, &res, volume); err != nil {
+			return attached, err
+		}
 	}
 
 	// THE SIZE THE GUEST WILL SEE, read from the device itself: a volume from an earlier
 	// VMM keeps the size it was made at, and the store rounds a new one up.
 	size, err := p.deviceBytes(device)
 	if err != nil {
-		return fmt.Errorf("firecracker: read the size of the checkout of %s at %s: %w", name, device, err)
+		return attached, fmt.Errorf("firecracker: read the size of the checkout of %s at %s: %w", name, device, err)
 	}
 
-	// NOT SWAPPED AGAIN WHEN IT ALREADY HOLDS IT: a guest may have mounted it, and a
-	// second replacement would close and reopen the device under that mount.
-	if !p.slotHolds(j.volumePath(checkoutSlot), device) {
-		if err := p.replaceVolumePath(j, res, checkoutSlot, device); err != nil {
-			return err
-		}
+	return attached, p.mergeMetadataLocked(ctx, j, checkoutBytesKey, strconv.FormatInt(size, 10),
+		"checkout's size")
+}
 
-		id := provider.VolumeSlotID(checkoutSlot)
-		if err := p.apiAs(j.socket(), res.UID).patch(ctx, "/drives/"+id, map[string]string{
-			"drive_id": id, "path_on_host": "/" + id,
-		}); err != nil {
-			return fmt.Errorf("firecracker: attach the checkout of %s: %w", name, err)
+// mapCheckout claims, records, maps and swaps in a fork's checkout, recording the
+// attachment once the VMM answered the PATCH, and answers the device. It is reached only
+// when the recorded attachment and the slot do not both say attached, so it always
+// swaps.
+func (p *Provider) mapCheckout(ctx context.Context, volumes WorkspaceVolumes, j jail, res *resources,
+	volume string,
+) (string, error) {
+	if err := volumes.ClaimWorkspaceVolume(ctx, volume, p.owner, int64(p.cfg.WorkspaceVolume)); err != nil {
+		return "", fmt.Errorf("firecracker: claim the checkout of %s: %w", j.id, err)
+	}
+
+	if res.Checkout == "" {
+		res.Checkout = volume
+
+		if err := p.writeResources(j, *res); err != nil {
+			return "", err
 		}
 	}
 
-	return p.mergeMetadataLocked(ctx, j, checkoutBytesKey, strconv.FormatInt(size, 10), "checkout's size")
+	device, err := volumes.MapWorkspaceVolume(ctx, volume, p.owner)
+	if err != nil {
+		return "", fmt.Errorf("firecracker: map the checkout of %s: %w", j.id, err)
+	}
+
+	// ONE VMM OF A WORKSPACE AT A TIME ON THIS HOST TOO: a mapping here is one device
+	// whichever VMM opens it, so another jail naming the volume would be a second
+	// writer the store's watchers cannot show.
+	if err := p.checkoutHeldOnlyBy(volume, j.id); err != nil {
+		return "", err
+	}
+
+	if err := p.replaceVolumePath(j, *res, checkoutSlot, device); err != nil {
+		return "", err
+	}
+
+	id := provider.VolumeSlotID(checkoutSlot)
+	if err := p.apiAs(j.socket(), res.UID).patch(ctx, "/drives/"+id, map[string]string{
+		"drive_id": id, "path_on_host": "/" + id,
+	}); err != nil {
+		return "", fmt.Errorf("firecracker: attach the checkout of %s: %w", j.id, err)
+	}
+
+	res.CheckoutDevice = device
+
+	if err := p.writeResources(j, *res); err != nil {
+		return "", err
+	}
+
+	return device, nil
+}
+
+// checkoutHeldOnlyBy refuses a checkout another jail on this host names, and could-not-
+// tell when a jail's record cannot be read.
+func (p *Provider) checkoutHeldOnlyBy(volume, self string) error {
+	dirs, err := p.execDirs()
+	if err != nil {
+		return err
+	}
+
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(filepath.Join(p.cfg.ChrootBase, dir))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+
+		if err != nil {
+			return fmt.Errorf("firecracker: list the microVMs under %s: %w", filepath.Join(p.cfg.ChrootBase, dir),
+				err)
+		}
+
+		for _, entry := range entries {
+			if _, ours := provider.LeaseOf(entry.Name()); !ours || !entry.IsDir() || entry.Name() == self {
+				continue
+			}
+
+			res, err := resourcesOf(jail{base: p.cfg.ChrootBase, execName: dir, id: entry.Name()})
+
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				continue
+			case err != nil:
+				return fmt.Errorf("firecracker: tell whether %s holds the checkout %s: %w", entry.Name(), volume, err)
+			case res.Checkout == volume:
+				return fmt.Errorf("firecracker: the checkout %s is still held by %s on this host", volume,
+					entry.Name())
+			}
+		}
+	}
+
+	return nil
 }
 
 // blockDeviceBytes reads a block device's size from sysfs, in 512-byte sectors
@@ -287,7 +388,7 @@ func (p *Provider) releaseCheckout(ctx context.Context, res resources) error {
 		return fmt.Errorf("firecracker: the checkout %s cannot be unmapped: %w", res.Checkout, err)
 	}
 
-	if err := volumes.UnmapWorkspaceVolume(ctx, res.Checkout); err != nil {
+	if err := volumes.UnmapWorkspaceVolume(ctx, res.Checkout, p.owner); err != nil {
 		return fmt.Errorf("firecracker: unmap the checkout %s: %w", res.Checkout, err)
 	}
 
