@@ -110,8 +110,9 @@ const (
 	// Debian and Ubuntu, systemd's DynamicUser range is 61184-65519, and the
 	// subordinate-uid ranges `useradd` hands out for user namespaces start at
 	// 100000 and are allocated 65536 at a time. Starting at 900000 sits clear of
-	// all of it, and clear of the 65534 `nobody` that a truncated or overflowed
-	// value would otherwise land on.
+	// the accounts and dynamic users, of the first twelve subordinate ranges (the
+	// thirteenth reaches it, so a host with more must move this), and of the 65534
+	// `nobody` that a truncated or overflowed value would otherwise land on.
 	DefaultJailUIDMin = 900000
 	// DefaultJailUIDCount is how many microVMs one host may run at once, as far as
 	// uids go. Far above what any machine can hold, so it is a guard rather than a
