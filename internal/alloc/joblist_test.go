@@ -37,12 +37,13 @@ func listFleet(t *testing.T) (*Allocator, *time.Time, time.Time) {
 	return a, &now, start
 }
 
-// assignListed assigns each job at its offset from start, records which job it
-// ran, and answers the leases in the order given.
-func assignListed(t *testing.T, a *Allocator, now *time.Time, start time.Time, jobs []listedJob) []string {
+// assignListed assigns each job at its offset from start, on the run 9000+i,
+// records which job it ran, and answers the leases as they stand afterwards, in
+// the order given.
+func assignListed(t *testing.T, a *Allocator, now *time.Time, start time.Time, jobs []listedJob) []*Lease {
 	t.Helper()
 
-	leases := make([]string, 0, len(jobs))
+	leases := make([]*Lease, 0, len(jobs))
 	for i, j := range jobs {
 		*now = start.Add(j.at)
 
@@ -57,7 +58,7 @@ func assignListed(t *testing.T, a *Allocator, now *time.Time, start time.Time, j
 		if err != nil {
 			t.Fatalf("Lease %d: %v", i, err)
 		}
-		if err := a.Assign(t.Context(), fresh.ID, fresh.Epoch, 0, int64(100+i)); err != nil {
+		if err := a.Assign(t.Context(), fresh.ID, fresh.Epoch, int64(9000+i), int64(100+i)); err != nil {
 			t.Fatalf("Assign %d: %v", i, err)
 		}
 
@@ -67,7 +68,11 @@ func assignListed(t *testing.T, a *Allocator, now *time.Time, start time.Time, j
 			t.Fatalf("RecordJobIdentity %d: %v", i, err)
 		}
 
-		leases = append(leases, fresh.ID)
+		assigned, err := a.Lease(t.Context(), fresh.ID)
+		if err != nil {
+			t.Fatalf("Lease %d after Assign: %v", i, err)
+		}
+		leases = append(leases, assigned)
 	}
 
 	return leases
@@ -102,12 +107,16 @@ func listAll(t *testing.T, a *Allocator, f JobFilter, limit int) []string {
 	return nil
 }
 
-const (
-	ciMain   = "acme/api/.github/workflows/ci.yml@refs/heads/main"
-	ciBranch = "acme/api/.github/workflows/ci.yml@refs/heads/feature"
-	ciLong   = "acme/api/.github/workflows/ci.yml.bak@refs/heads/main"
-	webCI    = "acme/web/.github/workflows/ci.yml@refs/heads/main"
-)
+func idsOf(leases []*Lease, at ...int) []string {
+	out := make([]string, 0, len(at))
+	for _, i := range at {
+		out = append(out, leases[i].ID)
+	}
+
+	return out
+}
+
+const ciMain = "acme/api/.github/workflows/ci.yml@refs/heads/main"
 
 // THE LIST IS NEWEST FIRST, AND A PAGE BOUNDARY NEVER REPEATS OR SKIPS A JOB,
 // three of them assigned in the same instant included: the tie is broken by
@@ -117,21 +126,20 @@ func TestJobsArePagedNewestFirstWithoutRepeatsOrGaps(t *testing.T) {
 	leases := assignListed(t, a, now, start, []listedJob{
 		{0, "small", "acme/api", ciMain},
 		{time.Minute, "small", "acme/api", ciMain},
-		{2 * time.Minute, "large", "acme/web", webCI},
-		{2 * time.Minute, "small", "acme/api", ciBranch},
+		{2 * time.Minute, "large", "acme/web", ciMain},
 		{2 * time.Minute, "small", "acme/api", ciMain},
-		{3 * time.Minute, "large", "acme/api", ciLong},
-		{4 * time.Minute, "small", "acme/web", webCI},
+		{2 * time.Minute, "small", "acme/api", ciMain},
+		{3 * time.Minute, "large", "acme/api", ciMain},
+		{4 * time.Minute, "small", "acme/web", ciMain},
 	})
-
-	whole := JobFilter{Since: start, Until: start.Add(time.Hour)}
 
 	// Newest first: the last job, the one before it, then the three assigned at
 	// two minutes in descending lease order, then the first two.
-	tied := []string{leases[2], leases[3], leases[4]}
+	tied := idsOf(leases, 2, 3, 4)
 	slices.SortFunc(tied, func(x, y string) int { return strings.Compare(y, x) })
-	want := append(append([]string{leases[6], leases[5]}, tied...), leases[1], leases[0])
+	want := slices.Concat(idsOf(leases, 6, 5), tied, idsOf(leases, 1, 0))
 
+	whole := JobFilter{Since: start, Until: start.Add(time.Hour)}
 	for _, limit := range []int{1, 2, 3, 7, 50} {
 		if got := listAll(t, a, whole, limit); !slices.Equal(got, want) {
 			t.Errorf("pages of %d gave %v; want %v", limit, got, want)
@@ -139,16 +147,15 @@ func TestJobsArePagedNewestFirstWithoutRepeatsOrGaps(t *testing.T) {
 	}
 }
 
-// EACH FILTER NARROWS ON ITS OWN AND TOGETHER: the repository without case, the
-// workflow on every ref or exactly one, never a longer file name that shares its
-// prefix, the tier, and the window on billet's clock at assignment.
-func TestEachJobFilterNarrowsTheList(t *testing.T) {
+// THE TIER AND THE WINDOW NARROW ON THEIR OWN AND TOGETHER: the window's start
+// is inclusive and its end exclusive, on billet's clock at assignment.
+func TestTheTierAndTheWindowNarrowTheList(t *testing.T) {
 	a, now, start := listFleet(t)
 	leases := assignListed(t, a, now, start, []listedJob{
-		{0, "small", "acme/api", ciMain},               // 0
-		{time.Minute, "small", "Acme/API", ciBranch},   // 1
-		{2 * time.Minute, "large", "acme/web", webCI},  // 2
-		{3 * time.Minute, "large", "acme/api", ciLong}, // 3
+		{0, "small", "acme/api", ciMain},
+		{time.Minute, "small", "acme/api", ciMain},
+		{2 * time.Minute, "large", "acme/web", ciMain},
+		{3 * time.Minute, "large", "acme/api", ciMain},
 	})
 	window := JobFilter{Since: start, Until: start.Add(time.Hour)}
 
@@ -158,23 +165,8 @@ func TestEachJobFilterNarrowsTheList(t *testing.T) {
 		want   []int
 	}{
 		{"no filter", func(f JobFilter) JobFilter { return f }, []int{3, 2, 1, 0}},
-		{"repository, any case", func(f JobFilter) JobFilter { f.Repository = "ACME/api"; return f }, []int{3, 1, 0}},
-		{"another repository", func(f JobFilter) JobFilter { f.Repository = "acme/web"; return f }, []int{2}},
-		{"a repository nothing ran", func(f JobFilter) JobFilter { f.Repository = "acme/none"; return f }, nil},
-		{"every ref of a workflow", func(f JobFilter) JobFilter {
-			f.Workflow = "acme/api/.github/workflows/ci.yml"
-			return f
-		}, []int{1, 0}},
-		{"one ref of a workflow", func(f JobFilter) JobFilter { f.Workflow = ciBranch; return f }, []int{1}},
-		{"a prefix of a file name", func(f JobFilter) JobFilter {
-			f.Workflow = "acme/api/.github/workflows/ci"
-			return f
-		}, nil},
 		{"a tier", func(f JobFilter) JobFilter { f.Tier = "large"; return f }, []int{3, 2}},
-		{"tier and repository", func(f JobFilter) JobFilter {
-			f.Tier, f.Repository = "large", "acme/api"
-			return f
-		}, []int{3}},
+		{"a tier nothing ran on", func(f JobFilter) JobFilter { f.Tier = "huge"; return f }, nil},
 		{"the window's start is inclusive", func(f JobFilter) JobFilter {
 			f.Since = start.Add(2 * time.Minute)
 			return f
@@ -183,43 +175,71 @@ func TestEachJobFilterNarrowsTheList(t *testing.T) {
 			f.Until = start.Add(2 * time.Minute)
 			return f
 		}, []int{1, 0}},
+		{"a tier in a window", func(f JobFilter) JobFilter {
+			f.Tier, f.Until = "large", start.Add(3*time.Minute)
+			return f
+		}, []int{2}},
 	} {
-		var want []string
-		for _, i := range tc.want {
-			want = append(want, leases[i])
-		}
+		want := idsOf(leases, tc.want...)
 		if got := listAll(t, a, tc.filter(window), 2); !slices.Equal(got, want) {
 			t.Errorf("%s: got %v; want %v", tc.name, got, want)
 		}
 	}
 }
 
-// A SUMMARY CARRIES THE RUN THAT STARTED AND THE USAGE IT HAS, and says when it
-// has none: a job with no report has a nil usage, never one of zeros.
+// A SUMMARY CARRIES THE RUN THAT STARTED, NEVER THE ONE THE LEASE WAS ASSIGNED,
+// and the usage it has: a job with no report has none, never one of zeros.
 func TestAJobSummaryCarriesWhatTheListShows(t *testing.T) {
 	a, now, start := listFleet(t)
-	leases := assignListed(t, a, now, start, []listedJob{{0, "small", "acme/api", ciMain}})
+	leases := assignListed(t, a, now, start, []listedJob{
+		{0, "small", "acme/api", ciMain},
+		{time.Minute, "small", "acme/web", ciMain},
+	})
+
+	// The first job's runner started a job of run 4242, not the 9000 it was
+	// assigned; the second has no start recorded, so no run is known.
+	if err := a.RecordJobIdentity(t.Context(), leases[0].ID, HistoryJob{JobID: "job-" + leases[0].ID,
+		RunID: 4242}); err != nil {
+		t.Fatalf("RecordJobIdentity: %v", err)
+	}
+	if err := a.RecordLeaseUsage(t.Context(), leases[0].ID, leases[0].Epoch, measuredUsage(), nil); err != nil {
+		t.Fatalf("RecordLeaseUsage: %v", err)
+	}
 
 	page, err := a.ListJobs(t.Context(), JobFilter{Since: start, Until: start.Add(time.Hour)}, JobCursor{}, 10)
 	if err != nil {
 		t.Fatalf("ListJobs: %v", err)
 	}
-	if len(page) != 1 {
-		t.Fatalf("got %d jobs; want 1", len(page))
+	if len(page) != 2 || page[1].LeaseID != leases[0].ID || page[0].LeaseID != leases[1].ID {
+		t.Fatalf("page = %+v", page)
 	}
 
-	s := page[0]
-	if s.LeaseID != leases[0] || s.Tier != "small" || s.Node != "epyc-1" || s.Repo != "acme/api" ||
-		s.WorkflowRef != ciMain || s.JobName != "build" || s.VCPU != 1 || s.Usage != nil ||
-		s.QueuedAt != ts(start) || s.GitHubRunID != 0 {
-		t.Errorf("summary = %+v", s)
+	started, unstarted := page[1], page[0]
+	if started.GitHubRunID != 4242 || unstarted.GitHubRunID != 0 {
+		t.Errorf("runs %d and %d; want the started 4242 and none, never the assigned 9000 and 9001",
+			started.GitHubRunID, unstarted.GitHubRunID)
 	}
-	if c := s.Cursor(); c.QueuedAt != ts(start) || c.LeaseID != leases[0] || c.Zero() {
+	if started.Tier != "small" || started.Node != "epyc-1" || started.Repo != "acme/api" ||
+		started.WorkflowRef != ciMain || started.JobName != "build" || started.VCPU != 1 ||
+		started.QueuedAt != ts(start) {
+		t.Errorf("summary = %+v", started)
+	}
+
+	u := started.Usage
+	if u == nil || u.CPUUserMicros != 45_000_000 || u.CPUSystemMicros != 5_000_000 ||
+		u.MemoryPeakBytes != 8<<30 || u.WindowMillis != 60_000 || !slices.Equal(u.Unmeasured, []string{UsageIO, UsageEnergy}) {
+		t.Errorf("usage = %+v; want the report recorded", u)
+	}
+	if unstarted.Usage != nil {
+		t.Errorf("a job with no report has usage %+v", unstarted.Usage)
+	}
+	if c := started.Cursor(); c.QueuedAt != ts(start) || c.LeaseID != leases[0].ID || c.Zero() {
 		t.Errorf("cursor = %+v", c)
 	}
 }
 
-// A REQUEST THE LIST CANNOT ANSWER IS REFUSED, never read as an empty list.
+// A REQUEST THE LIST CANNOT ANSWER IS REFUSED, never read as an empty list or as
+// the first page.
 func TestAJobListItCannotAnswerIsRefused(t *testing.T) {
 	a, _, start := listFleet(t)
 	window := JobFilter{Since: start, Until: start.Add(time.Hour)}
@@ -236,7 +256,12 @@ func TestAJobListItCannotAnswerIsRefused(t *testing.T) {
 		{"no start", JobFilter{Until: start}, JobCursor{}, 10, "both ends"},
 		{"no end", JobFilter{Since: start}, JobCursor{}, 10, "both ends"},
 		{"an end before the start", JobFilter{Since: start, Until: start}, JobCursor{}, 10, "ends after"},
-		{"a cursor with no lease", window, JobCursor{QueuedAt: ts(start)}, 10, "names the lease"},
+		{"a cursor with no lease", window, JobCursor{QueuedAt: ts(start)}, 10, "or neither"},
+		{"a cursor with no time", window, JobCursor{LeaseID: "abc"}, 10, "or neither"},
+		{"a cursor in another format", window, JobCursor{QueuedAt: start.Format(time.RFC3339), LeaseID: "abc"},
+			10, "not one the ledger wrote"},
+		{"a cursor that is not a time", window, JobCursor{QueuedAt: "~", LeaseID: "abc"}, 10,
+			"not one the ledger wrote"},
 	} {
 		if _, err := a.ListJobs(t.Context(), tc.filter, tc.after, tc.limit); err == nil ||
 			!strings.Contains(err.Error(), tc.want) {

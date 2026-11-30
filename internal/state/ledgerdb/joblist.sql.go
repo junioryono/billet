@@ -28,26 +28,20 @@ SELECT h.lease_id, h.tier, COALESCE(h.node, '') AS node, COALESCE(h.repo, '') AS
   LEFT JOIN job_usage u ON u.lease_id = h.lease_id
  WHERE h.queued_at >= CAST($1 AS TEXT)
    AND h.queued_at < CAST($2 AS TEXT)
-   AND (CAST($3 AS TEXT) = ''
-        OR h.queued_at < CAST($3 AS TEXT)
-        OR (h.queued_at = CAST($3 AS TEXT) AND h.lease_id < CAST($4 AS TEXT)))
-   AND (CAST($5 AS TEXT) = '' OR LOWER(COALESCE(h.repo, '')) = LOWER(CAST($5 AS TEXT)))
+   AND h.queued_at <= CAST($3 AS TEXT)
+   AND NOT (h.queued_at = CAST($4 AS TEXT) AND h.lease_id >= CAST($5 AS TEXT))
    AND (CAST($6 AS TEXT) = '' OR h.tier = CAST($6 AS TEXT))
-   AND (CAST($7 AS TEXT) = ''
-        OR h.workflow_ref = CAST($7 AS TEXT)
-        OR SUBSTR(h.workflow_ref, 1, LENGTH(CAST($7 AS TEXT)) + 1) = CAST($7 AS TEXT) || '@')
  ORDER BY h.queued_at DESC, h.lease_id DESC
- LIMIT CAST($8 AS BIGINT)
+ LIMIT CAST($7 AS BIGINT)
 `
 
 type ListJobSummariesParams struct {
 	Since         string
 	Until         string
+	Upto          string
 	AfterQueuedAt string
 	AfterLease    string
-	Repo          string
 	Tier          string
-	Workflow      string
 	MaxRows       int64
 }
 
@@ -86,22 +80,25 @@ type ListJobSummariesRow struct {
 }
 
 // The jobs a list shows: the control plane's API (ADR-034) pages through them,
-// newest first, with the filters a person asks for.
+// newest first.
 // One page of the jobs billet was assigned in [@since, @until), newest
-// assignment first, after the cursor (@after_queued_at, @after_lease), which is
-// the last row of the page before; an empty @after_queued_at is the first page.
+// assignment first, at or before @upto and after the cursor (@after_queued_at,
+// @after_lease), the last row of the page before. The first page passes @until
+// as @upto and an empty cursor, which no row's queued_at equals.
 //
 // WINDOWED AND ORDERED ON queued_at, billet's clock when the job was assigned,
-// which every row has (NOT NULL since migration 4) and job_history_queued_idx
-// covers, so a job still queued at GitHub's end or still running is listed too.
-// lease_id breaks ties, so a page boundary between two rows assigned in the same
-// instant neither repeats nor skips one.
+// which every row has (NOT NULL since migration 4), so a job still queued at
+// GitHub's end or still running is listed too. lease_id breaks ties, so a page
+// boundary between two rows assigned in the same instant neither repeats nor
+// skips one. THE CURSOR IS A RANGE, NOT AN OR: queued_at <= @upto bounds the
+// scan of job_history_queued_idx from the cursor down, and the NOT drops what
+// the page before already held at the cursor's own instant, so a deep page does
+// not rescan every row above it.
 //
-// EVERY FILTER IS EMPTY FOR NONE, and each is the person's own narrowing, never
-// their authorisation: who may see which repository is decided row by row by the
-// caller, which therefore never reads a page this query cut short as all there
-// is. The repository compares case-insensitively, as GitHub names do; the
-// workflow is owner/name/path, matching every ref of it, or one ref exactly.
+// ONLY THE TIER IS FILTERED HERE, being billet's own name. A repository or a
+// workflow is GitHub's, compared without case, which a portable statement cannot
+// do without the PostgreSQL server's locale deciding what lower case is; the
+// caller compares those in Go, row by row, as it decides who may see each row.
 //
 // THE RUN IS THE ONE THAT STARTED (github_run_id), never run_id, the run the
 // lease was assigned: for a pooled lease that can be another repository's job,
@@ -113,11 +110,10 @@ func (q *Queries) ListJobSummaries(ctx context.Context, arg ListJobSummariesPara
 	rows, err := q.db.QueryContext(ctx, listJobSummaries,
 		arg.Since,
 		arg.Until,
+		arg.Upto,
 		arg.AfterQueuedAt,
 		arg.AfterLease,
-		arg.Repo,
 		arg.Tier,
-		arg.Workflow,
 		arg.MaxRows,
 	)
 	if err != nil {

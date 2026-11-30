@@ -115,6 +115,31 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 			"must be https"},
 		{"a relative url", "public_url: https://Billet.Example.com", "public_url: billet.example.com",
 			"is not an absolute URL"},
+		{"no host", "public_url: https://Billet.Example.com", "public_url: https://:8443", "is not an absolute URL"},
+		{"a fragment", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com/#x",
+			"must be an origin alone"},
+		{"an empty fragment", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com#",
+			"must be an origin alone"},
+		{"an escaped path", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com/%2F",
+			"must be an origin alone"},
+		{"a user", "public_url: https://Billet.Example.com", "public_url: https://alice@billet.example.com",
+			"must be an origin alone"},
+		{"the default port", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com:443",
+			"names its scheme's default port"},
+		{"http's default port", "public_url: https://Billet.Example.com", "public_url: http://localhost:80",
+			"names its scheme's default port"},
+		{"port zero", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com:0",
+			"not a number from 1 to 65535"},
+		{"a padded port", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com:08443",
+			"not a number from 1 to 65535"},
+		{"another port", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com:8443", ""},
+		{"localhost in capitals", "public_url: https://Billet.Example.com", "public_url: http://LOCALHOST:8443", ""},
+		{"an unspecified address", "public_url: https://Billet.Example.com", "public_url: https://0.0.0.0:8443",
+			"names an unspecified address"},
+		{"an address written long", "public_url: https://Billet.Example.com", "public_url: https://[0:0:0:0:0:0:0:1]:8443",
+			"write ::1"},
+		{"a trailing dot", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com.",
+			"ends its host in a dot"},
 		{"a lifetime too short", "session_lifetime: 8h", "session_lifetime: 1m", "must be between"},
 		{"a lifetime too long", "session_lifetime: 8h", "session_lifetime: 400h", "must be between"},
 		{"a lifetime that is not a duration", "session_lifetime: 8h", "session_lifetime: a day",
@@ -140,7 +165,16 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 		{"no audience", "    audience: billet\n", "", "audience is required"},
 		{"a secret without a client", "    client_id: billet-web\n", "", "without a client_id"},
 		{"a client without a secret", "    client_secret_env: BILLET_OIDC_SECRET\n", "",
-			"one of client_secret_env and client_secret_file is required"},
+			"server.edge.oidc[0]: one of client_secret_env and client_secret_file is required"},
+		{"an issuer with an empty fragment", "issuer: https://idp.example.com/realms/ci",
+			"issuer: https://idp.example.com/realms/ci#", "issuer must be an https URL"},
+		{"an issuer with a user", "issuer: https://idp.example.com/realms/ci",
+			"issuer: https://me@idp.example.com", "issuer must be an https URL"},
+		{"an issuer with no host", "issuer: https://idp.example.com/realms/ci", "issuer: https://:443",
+			"issuer must be an https URL"},
+		{"an issuer on port zero", "issuer: https://idp.example.com/realms/ci", "issuer: https://idp.example.com:0",
+			"issuer must be an https URL"},
+		{"an issuer on a port", "issuer: https://idp.example.com/realms/ci", "issuer: https://idp.example.com:8443", ""},
 		{"a bearer-only issuer", "    client_id: billet-web\n    client_secret_env: BILLET_OIDC_SECRET\n", "", ""},
 		{"a claim with no value", "      value: ci-readers\n", "", "needs both a name and a value"},
 		{"an owner not served", "owners: [acme]", "owners: [globex]", "not an organisation this deployment serves"},
@@ -212,6 +246,32 @@ func TestARepositoryTargetIsServedAlone(t *testing.T) {
 			t.Errorf("%s: refused: %v", name, err)
 		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("%s: err = %v; want one saying %q", name, err, tc.want)
+		}
+	}
+}
+
+// A CREDENTIAL WRITTEN WHERE ITS NAME BELONGS IS REFUSED AND NEVER REPEATED: the
+// secret in place of a variable's name, and a password in the public URL.
+func TestARefusalNeverQuotesACredential(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct{ from, to, secret string }{
+		"a secret as the variable": {"client_secret_env: BILLET_OIDC_SECRET",
+			"client_secret_env: 0123abcd:s3cr3t", "s3cr3t"},
+		"a password in the public url": {"public_url: https://Billet.Example.com",
+			"public_url: https://alice:s3cr3t@billet.example.com", "s3cr3t"},
+		"a password in an issuer": {"issuer: https://idp.example.com/realms/ci",
+			"issuer: https://alice:s3cr3t@idp.example.com", "s3cr3t"},
+	} {
+		if !strings.Contains(goodEdge, tc.from) {
+			t.Fatalf("%s: the good block has changed, so this edit tests nothing", name)
+		}
+		_, err := Load(writeConfig(t, edgeYAML(strings.Replace(goodEdge, tc.from, tc.to, 1))))
+		if err == nil {
+			t.Fatalf("%s: loaded", name)
+		}
+		if strings.Contains(err.Error(), tc.secret) {
+			t.Errorf("%s: the refusal repeats the credential: %v", name, err)
 		}
 	}
 }

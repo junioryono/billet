@@ -353,8 +353,8 @@ func edgePaths(cfg *config.Config) []unitpath.Need {
 			Why: "the sign-in App's client secret"})
 	}
 
-	for _, o := range e.OIDC {
-		if o.ClientSecretFile != "" {
+	for i := range e.OIDC {
+		if o := &e.OIDC[i]; o.ClientSecretFile != "" {
 			needs = append(needs, unitpath.Need{Path: o.ClientSecretFile, Access: unitpath.Read,
 				Why: "the client secret of the issuer " + o.Name})
 		}

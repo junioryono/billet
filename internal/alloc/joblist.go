@@ -14,22 +14,18 @@ import (
 // MaxJobListPage bounds one read of ListJobs.
 const MaxJobListPage = 1000
 
-// JobFilter narrows a list of jobs to what a person asked for. Every empty
-// string is no filter; Since and Until bound when billet was assigned the job,
-// [Since, Until), and both are required.
+// JobFilter narrows a list of jobs to a window of when billet was assigned
+// them, [Since, Until), both required, and a tier, empty for every tier. A
+// repository or a workflow is GitHub's name, compared without case, and the
+// caller compares those row by row (joblist.sql says why).
 type JobFilter struct {
-	// Repository is owner/name, compared as GitHub compares names, without case.
-	Repository string
-	// Workflow is owner/name/path, matching every ref of it, or one ref exactly
-	// with its @ref.
-	Workflow string
-	Tier     string
-	Since    time.Time
-	Until    time.Time
+	Tier  string
+	Since time.Time
+	Until time.Time
 }
 
 // JobCursor is where a list continues: the assignment time and lease of the last
-// job the page before held. The zero cursor is the newest job.
+// job the page before held, both or neither. The zero cursor is the newest job.
 type JobCursor struct {
 	QueuedAt string
 	LeaseID  string
@@ -83,16 +79,27 @@ func (a *Allocator) ListJobs(ctx context.Context, f JobFilter, after JobCursor, 
 		return nil, errors.New("alloc: a list of jobs needs both ends of its window")
 	case !f.Until.After(f.Since):
 		return nil, errors.New("alloc: a list of jobs needs a window that ends after it begins")
-	case after.QueuedAt != "" && after.LeaseID == "":
-		return nil, errors.New("alloc: a cursor names the lease it continues after")
+	case (after.QueuedAt == "") != (after.LeaseID == ""):
+		return nil, errors.New("alloc: a cursor names both the time and the lease it continues after, or neither")
+	}
+
+	// THE LEDGER'S OWN STAMP, OR NOTHING: a cursor comes back from a caller, and a
+	// time in another format compares as a string to somewhere else in the list.
+	upto := ts(f.Until)
+	if !after.Zero() {
+		at, err := time.Parse(timestampFormat, after.QueuedAt)
+		if err != nil || ts(at) != after.QueuedAt {
+			return nil, errors.New("alloc: a cursor's time is not one the ledger wrote")
+		}
+		upto = after.QueuedAt
 	}
 
 	var out []JobSummary
 
 	err := a.db.View(ctx, func(q querier) error {
 		rows, err := state.ReadQueries(q).ListJobSummaries(ctx, ledgerdb.ListJobSummariesParams{
-			Since: ts(f.Since), Until: ts(f.Until), AfterQueuedAt: after.QueuedAt, AfterLease: after.LeaseID,
-			Repo: f.Repository, Tier: f.Tier, Workflow: f.Workflow, MaxRows: int64(limit),
+			Since: ts(f.Since), Until: ts(f.Until), Upto: upto, AfterQueuedAt: after.QueuedAt,
+			AfterLease: after.LeaseID, Tier: f.Tier, MaxRows: int64(limit),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: list the jobs of a window: %w", err)

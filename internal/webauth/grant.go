@@ -1,0 +1,207 @@
+package webauth
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Kind is how a request's person or program was authenticated.
+type Kind string
+
+// The ways a request is authenticated (ADR-035).
+const (
+	// KindGitHub is a person signed in with the deployment's sign-in App.
+	KindGitHub Kind = "github"
+	// KindOIDC is a person or program a configured issuer vouched for.
+	KindOIDC Kind = "oidc"
+)
+
+// Principal is who a request is for. The zero value is nobody.
+type Principal struct {
+	Kind Kind
+	// Issuer is "github" for a GitHub person, else the issuer's identifier.
+	Issuer string
+	// Subject is the GitHub login or the issuer's sub claim; SubjectID GitHub's
+	// numeric user id, empty for an issuer's subject.
+	Subject     string
+	SubjectID   string
+	DisplayName string
+	// SessionID is the session the request presented, empty for a bearer token.
+	SessionID string
+}
+
+// Scope is what a principal may see: whole organisations and single
+// repositories, each lower-cased as GitHub compares names. The zero value sees
+// nothing, which is what every unknown answer becomes.
+type Scope struct {
+	owners       map[string]bool
+	repositories map[string]bool
+}
+
+// NewScope is a scope of owners seen whole and single repositories.
+func NewScope(owners, repositories []string) Scope {
+	s := Scope{owners: map[string]bool{}, repositories: map[string]bool{}}
+	for _, o := range owners {
+		if o = strings.ToLower(strings.TrimSpace(o)); o != "" {
+			s.owners[o] = true
+		}
+	}
+	for _, r := range repositories {
+		if owner, name, ok := strings.Cut(strings.ToLower(strings.TrimSpace(r)), "/"); ok && owner != "" &&
+			name != "" && !strings.Contains(name, "/") {
+			s.repositories[owner+"/"+name] = true
+		}
+	}
+
+	return s
+}
+
+// Sees says the scope covers repo, owner/name. An empty or malformed name is
+// seen by nobody: a job whose repository was never recorded is no one's to see.
+func (s Scope) Sees(repo string) bool {
+	owner, name, ok := strings.Cut(strings.ToLower(repo), "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		return false
+	}
+
+	return s.owners[owner] || s.repositories[owner+"/"+name]
+}
+
+// Empty says the scope sees nothing.
+func (s Scope) Empty() bool { return len(s.owners) == 0 && len(s.repositories) == 0 }
+
+// Owners is the owners seen whole, sorted.
+func (s Scope) Owners() []string { return sortedKeys(s.owners) }
+
+// Repositories is the single repositories seen, sorted.
+func (s Scope) Repositories() []string { return sortedKeys(s.repositories) }
+
+// Within is the part of s the served scope covers: an owner only if it is served
+// whole, a repository only if its owner is served whole or it is served itself.
+// A grant can therefore never reach past what the deployment serves.
+func (s Scope) Within(served Scope) Scope {
+	out := Scope{owners: map[string]bool{}, repositories: map[string]bool{}}
+	for o := range s.owners {
+		if served.owners[o] {
+			out.owners[o] = true
+		}
+	}
+	for r := range s.repositories {
+		if served.Sees(r) {
+			out.repositories[r] = true
+		}
+	}
+
+	return out
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+
+	return out
+}
+
+// Grant is what one authenticated request may do: who it is for, what they may
+// see, until when, and a context that ends when the grant stops holding.
+//
+// AUTHORISATION LASTS AS LONG AS IT HOLDS, NOT AS LONG AS A CONNECTION DOES
+// (ADR-017): a request's context derives from its grant's, so a revocation, an
+// expiry or a changed scope ends every request and stream it authorised.
+type Grant struct {
+	Principal Principal
+	ExpiresAt time.Time
+
+	mu     sync.Mutex
+	scope  Scope
+	done   context.Context
+	cancel context.CancelFunc
+}
+
+// NewGrant is a grant that holds until End, ExpiresAt or the end of ctx, which is
+// the edge's own life, whichever is first.
+func NewGrant(ctx context.Context, p Principal, scope Scope, expiresAt time.Time) *Grant {
+	done, cancel := context.WithDeadline(ctx, expiresAt)
+
+	return &Grant{Principal: p, ExpiresAt: expiresAt, scope: scope, done: done, cancel: cancel}
+}
+
+// Scope is what the grant sees now.
+func (g *Grant) Scope() Scope {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.scope
+}
+
+// Rescope replaces what the grant sees and ends the grant if the new scope sees
+// less: a request authorised for a repository the person can no longer see must
+// not keep running. It answers whether the grant still holds.
+func (g *Grant) Rescope(next Scope) bool {
+	g.mu.Lock()
+	narrowed := !covers(next, g.scope)
+	g.scope = next
+	g.mu.Unlock()
+
+	if narrowed {
+		g.End()
+	}
+
+	return !narrowed
+}
+
+func covers(wide, narrow Scope) bool {
+	for o := range narrow.owners {
+		if !wide.owners[o] {
+			return false
+		}
+	}
+	for r := range narrow.repositories {
+		if !wide.Sees(r) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Done is closed when the grant stops holding.
+func (g *Grant) Done() <-chan struct{} { return g.done.Done() }
+
+// Holds says the grant has not ended or expired.
+func (g *Grant) Holds() bool { return g.done.Err() == nil }
+
+// End ends the grant and every request that derives from it.
+func (g *Grant) End() { g.cancel() }
+
+// Bind is ctx ending when either it or the grant does.
+func (g *Grant) Bind(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(g.done, cancel)
+
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+type grantKey struct{}
+
+// WithGrant is ctx carrying the request's grant.
+func WithGrant(ctx context.Context, g *Grant) context.Context {
+	return context.WithValue(ctx, grantKey{}, g)
+}
+
+// GrantFrom is the grant a request carries. False is a request the edge did not
+// authenticate, which every handler refuses.
+func GrantFrom(ctx context.Context) (*Grant, bool) {
+	g, ok := ctx.Value(grantKey{}).(*Grant)
+
+	return g, ok && g != nil
+}

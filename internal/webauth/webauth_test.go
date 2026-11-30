@@ -1,0 +1,269 @@
+package webauth
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A SECRET NEVER RENDERS, by value or by pointer, through fmt, slog or JSON; only
+// Reveal gives it up. Each row is one rendering path, so a method deleted or
+// moved to a pointer receiver fails its row.
+func TestASecretRendersAsRedactedOnEveryPath(t *testing.T) {
+	t.Parallel()
+
+	s, err := NewSecret()
+	if err != nil {
+		t.Fatalf("NewSecret: %v", err)
+	}
+	raw := s.Reveal()
+	if len(raw) < 43 {
+		t.Fatalf("a secret of %d characters is not 256 bits", len(raw))
+	}
+
+	var logged bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "secret", s)
+	var textLogged bytes.Buffer
+	slog.New(slog.NewTextHandler(&textLogged, nil)).Info("x", "secret", s)
+	marshalled, err := json.Marshal(struct{ S Secret }{s})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+
+	for name, out := range map[string]string{
+		"%v":            fmt.Sprintf("%v", s),
+		"%s":            fmt.Sprintf("%s", s),
+		"%+v":           fmt.Sprintf("%+v", s),
+		"%#v":           fmt.Sprintf("%#v", s),
+		"%v pointer":    fmt.Sprintf("%v", &s),
+		"in a struct":   fmt.Sprintf("%+v", struct{ S Secret }{s}),
+		"slog json":     logged.String(),
+		"slog text":     textLogged.String(),
+		"encoding/json": string(marshalled),
+	} {
+		if strings.Contains(out, raw) || !strings.Contains(out, redacted) {
+			t.Errorf("%s rendered %q", name, out)
+		}
+	}
+}
+
+// TWO SECRETS ARE NEVER ONE, and a hash is of the secret, not of its rendering.
+func TestSecretsAreFreshAndHashedWhole(t *testing.T) {
+	t.Parallel()
+
+	a, _ := NewSecret()
+	b, _ := NewSecret()
+	if a == b {
+		t.Fatal("two secrets drawn are equal")
+	}
+	if a.Hash() != HashOf(a.Reveal()) || a.Hash() == HashOf(redacted) || len(a.Hash()) != 64 {
+		t.Errorf("hash %q is not the SHA-256 of the secret", a.Hash())
+	}
+	if !SameHash(a.Hash(), HashOf(a.Reveal())) || SameHash(a.Hash(), b.Hash()) || SameHash("", "") {
+		t.Error("SameHash compares wrongly")
+	}
+	id, err := NewSessionID()
+	if err != nil || len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		t.Errorf("session id %q, %v", id, err)
+	}
+}
+
+// A SCOPE SEES A REPOSITORY OF AN OWNER IT HOLDS WHOLE, OR THE REPOSITORY
+// ITSELF, WITHOUT CASE; never an empty or malformed name.
+func TestAScopeSeesOnlyWhatItNames(t *testing.T) {
+	t.Parallel()
+
+	s := NewScope([]string{"Acme"}, []string{"someone/Tool", "not-a-repo", "a/b/c"})
+	for repo, want := range map[string]bool{
+		"acme/api": true, "ACME/web": true, "someone/tool": true, "someone/other": false,
+		"globex/api": false, "": false, "acme": false, "acme/": false, "/api": false, "acme/api/x": false,
+	} {
+		if got := s.Sees(repo); got != want {
+			t.Errorf("Sees(%q) = %v; want %v", repo, got, want)
+		}
+	}
+	if got := s.Repositories(); len(got) != 1 || got[0] != "someone/tool" {
+		t.Errorf("repositories = %v; want the one well-formed name", got)
+	}
+	if !(Scope{}).Empty() || (Scope{}).Sees("acme/api") {
+		t.Error("the zero scope sees something")
+	}
+}
+
+// A SCOPE WITHIN WHAT IS SERVED KEEPS ONLY WHAT IS SERVED: an owner only when
+// served whole, a repository only when its owner is or it is itself.
+func TestAScopeNeverReachesPastWhatIsServed(t *testing.T) {
+	t.Parallel()
+
+	served := NewScope([]string{"acme"}, []string{"someone/tool"})
+	asked := NewScope([]string{"acme", "someone", "globex"},
+		[]string{"acme/api", "someone/tool", "someone/other", "globex/api"})
+
+	got := asked.Within(served)
+	if o := got.Owners(); len(o) != 1 || o[0] != "acme" {
+		t.Errorf("owners = %v; want acme alone", o)
+	}
+	if r := strings.Join(got.Repositories(), ","); r != "acme/api,someone/tool" {
+		t.Errorf("repositories = %v", r)
+	}
+	if got.Sees("someone/other") || got.Sees("globex/api") {
+		t.Error("a scope within what is served sees what is not served")
+	}
+}
+
+// A GRANT ENDS WHAT IT AUTHORISED when it is ended, when it expires, when its
+// parent ends, and when it is narrowed; widening it ends nothing.
+func TestAGrantEndsWhatItAuthorised(t *testing.T) {
+	t.Parallel()
+
+	p := Principal{Kind: KindGitHub, Issuer: "github", Subject: "octocat", SessionID: "s1"}
+	wide := NewScope(nil, []string{"acme/api", "acme/web"})
+	narrow := NewScope(nil, []string{"acme/api"})
+
+	for name, end := range map[string]func(*Grant){
+		"ended":    func(g *Grant) { g.End() },
+		"narrowed": func(g *Grant) { g.Rescope(narrow) },
+	} {
+		g := NewGrant(t.Context(), p, wide, time.Now().Add(time.Hour))
+		req, cancel := g.Bind(t.Context())
+		end(g)
+		select {
+		case <-req.Done():
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: the request it authorised did not end", name)
+		}
+		cancel()
+		if g.Holds() {
+			t.Errorf("%s: the grant still holds", name)
+		}
+	}
+
+	g := NewGrant(t.Context(), p, narrow, time.Now().Add(time.Hour))
+	if !g.Rescope(wide) || !g.Holds() || !g.Scope().Sees("acme/web") {
+		t.Error("widening a grant ended it or did not widen it")
+	}
+	g.End()
+
+	expired := NewGrant(t.Context(), p, wide, time.Now().Add(-time.Second))
+	if expired.Holds() {
+		t.Error("a grant past its expiry holds")
+	}
+
+	parent, stop := contextWithCancel(t)
+	child := NewGrant(parent, p, wide, time.Now().Add(time.Hour))
+	stop()
+	select {
+	case <-child.Done():
+	case <-time.After(5 * time.Second):
+		t.Error("a grant outlived the edge it was made by")
+	}
+}
+
+// A REQUEST CARRIES ITS GRANT, and one the edge did not authenticate carries
+// none.
+func TestARequestCarriesItsGrant(t *testing.T) {
+	t.Parallel()
+
+	if _, ok := GrantFrom(t.Context()); ok {
+		t.Fatal("an unauthenticated context carries a grant")
+	}
+	g := NewGrant(t.Context(), Principal{Subject: "octocat"}, Scope{}, time.Now().Add(time.Hour))
+	defer g.End()
+	got, ok := GrantFrom(WithGrant(t.Context(), g))
+	if !ok || got != g {
+		t.Error("the grant put in a context did not come back")
+	}
+	if _, ok := GrantFrom(WithGrant(t.Context(), nil)); ok {
+		t.Error("a nil grant reads as a grant")
+	}
+}
+
+// THE COOKIES ARE HOST-ONLY, HTTPONLY, LAX AND SECURE ON AN HTTPS ORIGIN, and a
+// request carrying two of one name presents none.
+func TestTheSessionCookieIsWhatABrowserCannotLeak(t *testing.T) {
+	t.Parallel()
+
+	token, _ := NewSecret()
+	now := time.Now()
+	c := Cookies{Secure: true}.Session(token, now, now.Add(time.Hour))
+	if c.Name != "__Host-billet-session" || !c.Secure || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode ||
+		c.Path != "/" || c.Domain != "" || c.MaxAge != 3600 || c.Value != token.Reveal() {
+		t.Errorf("https session cookie = %+v", c)
+	}
+	if c := (Cookies{}).Session(token, now, now.Add(time.Hour)); c.Name != "billet-session" || c.Secure {
+		t.Errorf("loopback http session cookie = %+v", c)
+	}
+
+	read := func(cookies ...*http.Cookie) (Secret, bool) {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		for _, k := range cookies {
+			r.AddCookie(k)
+		}
+
+		return Cookies{Secure: true}.SessionToken(r)
+	}
+	if got, ok := read(c); !ok || got != token {
+		t.Error("the session cookie did not read back")
+	}
+	if _, ok := read(c, &http.Cookie{Name: c.Name, Value: "planted"}); ok {
+		t.Error("two session cookies were read as one")
+	}
+	if _, ok := read(&http.Cookie{Name: "billet-session", Value: token.Reveal()}); ok {
+		t.Error("an https origin read the cookie without its __Host- prefix")
+	}
+}
+
+// A MUTATION NEEDS THE PUBLIC ORIGIN AND ITS OWN SESSION'S CSRF TOKEN; every
+// missing or wrong one is refused with its own reason.
+func TestAMutationNeedsTheOriginAndTheSessionsCSRF(t *testing.T) {
+	t.Parallel()
+
+	const origin = "https://billet.example.com"
+	csrf, _ := NewSecret()
+	other, _ := NewSecret()
+
+	for name, tc := range map[string]struct {
+		origins, tokens []string
+		want            error
+	}{
+		"both right":           {[]string{origin}, []string{csrf.Reveal()}, nil},
+		"origin in other case": {[]string{"https://Billet.Example.com"}, []string{csrf.Reveal()}, nil},
+		"no origin":            {nil, []string{csrf.Reveal()}, ErrNoOrigin},
+		"a null origin":        {[]string{"null"}, []string{csrf.Reveal()}, ErrNoOrigin},
+		"another origin":       {[]string{"https://evil.example"}, []string{csrf.Reveal()}, ErrWrongOrigin},
+		"http, not https":      {[]string{"http://billet.example.com"}, []string{csrf.Reveal()}, ErrWrongOrigin},
+		"two origins":          {[]string{origin, origin}, []string{csrf.Reveal()}, ErrWrongOrigin},
+		"no token":             {[]string{origin}, nil, ErrNoCSRF},
+		"another session's":    {[]string{origin}, []string{other.Reveal()}, ErrWrongCSRF},
+		"the hash itself":      {[]string{origin}, []string{csrf.Hash()}, ErrWrongCSRF},
+		"two tokens":           {[]string{origin}, []string{csrf.Reveal(), csrf.Reveal()}, ErrWrongCSRF},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/auth/sign-out", nil)
+		for _, o := range tc.origins {
+			r.Header.Add("Origin", o)
+		}
+		for _, v := range tc.tokens {
+			r.Header.Add(CSRFHeader, v)
+		}
+		if err := CheckMutation(r, origin, csrf.Hash()); !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v; want %v", name, err, tc.want)
+		}
+	}
+}
+
+// THE PKCE CHALLENGE IS RFC 7636's S256 of the verifier: its test vector.
+func TestThePKCEChallengeIsS256(t *testing.T) {
+	t.Parallel()
+
+	if got := Challenge(Secret("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")); got !=
+		"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM" {
+		t.Errorf("challenge = %q", got)
+	}
+}

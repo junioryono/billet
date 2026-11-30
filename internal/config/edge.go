@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -205,7 +206,7 @@ func (c *Config) validateEdge() []error {
 			errs = append(errs, errors.New("server.edge.github.client_id must be the sign-in App's client id, "+
 				"as its settings page shows it"))
 		}
-		errs = append(errs, secretSourceErrors("server.edge.github", g.ClientSecretEnv, g.ClientSecretFile, true)...)
+		errs = append(errs, secretSourceErrors("server.edge.github", g.ClientSecretEnv, g.ClientSecretFile)...)
 	}
 
 	errs = append(errs, c.oidcErrors(e.OIDC)...)
@@ -282,40 +283,81 @@ func (e *EdgeConfig) publicURLErrors() []error {
 			"pinned to it, never to what a request says its host is", field)}
 	}
 
+	// NOT REPEATED WHEN IT HOLDS AN @: what sits before one in a URL is a user and
+	// a password, and a refusal must not print a credential somebody pasted.
+	shown := strconv.Quote(e.PublicURL)
+	if strings.Contains(e.PublicURL, "@") {
+		shown = "(not repeated: it holds an @, which may be a credential)"
+	}
+
 	u, err := url.Parse(e.PublicURL)
-	if err != nil || u.Host == "" || !u.IsAbs() {
-		return []error{fmt.Errorf("%s %q is not an absolute URL such as https://billet.example.com", field,
-			e.PublicURL)}
+	if err != nil || !u.IsAbs() || u.Hostname() == "" {
+		return []error{fmt.Errorf("%s %s is not an absolute URL such as https://billet.example.com", field, shown)}
 	}
 
 	var errs []error
 
 	host := u.Hostname()
-	loopbackHost := host == "localhost"
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-		loopbackHost = true
-	}
+	ip := net.ParseIP(host)
+	loopbackHost := strings.EqualFold(host, "localhost") || (ip != nil && ip.IsLoopback())
 
 	switch {
 	case u.Scheme == "https":
 	case u.Scheme == "http" && loopbackHost:
 	case u.Scheme == "http":
-		errs = append(errs, fmt.Errorf("%s %q is http on a host that is not this machine: a browser would send "+
-			"its session in the clear and refuse the Secure cookie. Use https", field, e.PublicURL))
+		errs = append(errs, fmt.Errorf("%s %s is http on a host that is not this machine: a browser would send "+
+			"its session in the clear and refuse the Secure cookie. Use https", field, shown))
 	default:
-		errs = append(errs, fmt.Errorf("%s %q must be https (or http on a loopback host)", field, e.PublicURL))
+		errs = append(errs, fmt.Errorf("%s %s must be https (or http on a loopback host)", field, shown))
 	}
 
-	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
-		u.ForceQuery {
-		errs = append(errs, fmt.Errorf("%s %q must be an origin alone (scheme, host and port): the edge serves "+
+	// AN ORIGIN, AS A BROWSER WRITES ONE IN ITS ORIGIN HEADER, OR NOTHING: that
+	// header has no user, path, query or fragment, never names the scheme's
+	// default port, and writes an address one way, so anything else would match
+	// no request and refuse every mutation.
+	if u.User != nil || (u.EscapedPath() != "" && u.EscapedPath() != "/") || strings.ContainsAny(e.PublicURL, "?#") {
+		errs = append(errs, fmt.Errorf("%s %s must be an origin alone (scheme, host and port): the edge serves "+
 			"at the root of it, and a path, query, fragment or user would not reach a browser's Origin header",
-			field, e.PublicURL))
+			field, shown))
 	}
 
-	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
-		errs = append(errs, fmt.Errorf("%s %q names an unspecified address, which nobody can reach", field,
-			e.PublicURL))
+	errs = append(errs, originHostErrors(field, shown, u, ip)...)
+
+	return errs
+}
+
+// originHostErrors refuses a host or port a browser would write differently in
+// its Origin header, or that nobody can reach.
+func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
+	var errs []error
+
+	host := u.Hostname()
+	switch {
+	case strings.Contains(host, "%"):
+		errs = append(errs, fmt.Errorf("%s %s names an address with a zone, which no browser origin carries", field,
+			shown))
+	case strings.HasSuffix(host, "."):
+		errs = append(errs, fmt.Errorf("%s %s ends its host in a dot; write the name without it", field, shown))
+	case ip != nil && ip.IsUnspecified():
+		errs = append(errs, fmt.Errorf("%s %s names an unspecified address, which nobody can reach", field, shown))
+	case ip != nil && ip.String() != host:
+		errs = append(errs, fmt.Errorf("%s %s writes its address in a form a browser does not; write %s", field,
+			shown, ip.String()))
+	}
+
+	port := u.Port()
+	if port == "" {
+		return errs
+	}
+
+	n, _ := strconv.Atoi(port)
+	switch {
+	case !validPort(port):
+		errs = append(errs, fmt.Errorf("%s %s has a port that is not a number from 1 to 65535 written plainly",
+			field, shown))
+	case (u.Scheme == "https" && n == 443) || (u.Scheme == "http" && n == 80):
+		errs = append(errs, fmt.Errorf("%s %s names its scheme's default port, which a browser leaves out of "+
+			"its Origin header; leave it out too", field, shown))
 	}
 
 	return errs
@@ -341,12 +383,16 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer) []error {
 		}
 		names[o.Name] = true
 
+		// THE ISSUER IS COMPARED BYTE FOR BYTE WITH iss, so a character the parser
+		// drops (an empty query or fragment) is refused rather than normalised: it
+		// would name an issuer no token can match. Not quoted, for the same reason
+		// public_url is not when it may hold a user.
 		u, err := url.Parse(o.Issuer)
 		switch {
-		case err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
-			u.Fragment != "" || u.ForceQuery:
-			errs = append(errs, fmt.Errorf("%s: issuer must be an https URL with no user, query or fragment, "+
-				"exactly as the issuer's tokens write iss", where))
+		case err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+			strings.ContainsAny(o.Issuer, "?#@") || strings.Contains(u.Hostname(), "%") || !validPort(u.Port()):
+			errs = append(errs, fmt.Errorf("%s: issuer must be an https URL with a host, an optional port and "+
+				"path, and no user, query or fragment, exactly as the issuer's tokens write iss", where))
 		case ids[o.Issuer]:
 			errs = append(errs, fmt.Errorf("%s: issuer %q is named twice", where, o.Issuer))
 		}
@@ -361,7 +407,7 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer) []error {
 		case o.ClientID == "" && (o.ClientSecretEnv != "" || o.ClientSecretFile != ""):
 			errs = append(errs, fmt.Errorf("%s: a client secret is named without a client_id", where))
 		case o.ClientID != "":
-			errs = append(errs, secretSourceErrors(where, o.ClientSecretEnv, o.ClientSecretFile, true)...)
+			errs = append(errs, secretSourceErrors(where, o.ClientSecretEnv, o.ClientSecretFile)...)
 		}
 
 		if r := o.RequiredClaim; r != nil && (strings.TrimSpace(r.Name) == "" || r.Value == "") {
@@ -409,13 +455,9 @@ func grantErrors(where string, g EdgeGrant, servedOwners, servedRepos []string) 
 // secretSourceErrors checks where a credential is read from: exactly one of an
 // environment variable's name and an absolute file, and never the credential
 // itself, which is refused without being quoted.
-func secretSourceErrors(where, env, file string, required bool) []error {
+func secretSourceErrors(where, env, file string) []error {
 	switch {
 	case env == "" && file == "":
-		if !required {
-			return nil
-		}
-
 		return []error{fmt.Errorf("%s: one of client_secret_env and client_secret_file is required; the secret "+
 			"is a credential, so it is read from the environment or a file and never written here", where)}
 	case env != "" && file != "":
@@ -444,4 +486,16 @@ func durationOr(s string, fallback time.Duration) (time.Duration, error) {
 	}
 
 	return d, nil
+}
+
+// validPort says an explicit port is a number from 1 to 65535 written plainly,
+// or that none was written.
+func validPort(port string) bool {
+	if port == "" {
+		return true
+	}
+
+	n, err := strconv.Atoi(port)
+
+	return err == nil && n >= 1 && n <= 65535 && port == strconv.Itoa(n)
 }
