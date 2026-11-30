@@ -437,13 +437,7 @@ func (c *Client) generationGone(ctx context.Context, image, generation string) (
 // generation's removal at most, never a whole reap's. The metadata goes after the
 // lock: once the snapshot is gone, no publication proves it live.
 func (c *Client) removeUnlessGolden(ctx context.Context, image, generation string) (removed bool, err error) { //nolint:nonamedreturns // the deferred release reports through the return value
-	// A PUBLICATION WAITING FOR THE LOCK GOES FIRST, its guest paused.
-	if err := c.deferToPublications(ctx); err != nil {
-		return false, err
-	}
-
-	lock, err := c.takeGoldenLock(ctx, c.generationLock(), generationLockStaleAfter, generationLockRetry,
-		generationLockRetry, nil)
+	lock, err := c.takeGenerationLockForReap(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -494,5 +488,40 @@ func (c *Client) yieldGenerationLock(ctx context.Context) error {
 		return fmt.Errorf("ceph: reap: %w", ctx.Err())
 	case <-wait.C:
 		return nil
+	}
+}
+
+// reapTurnsYielded is how many times a reap that took the generation lock gives it
+// back to a publication that announced meanwhile before it keeps it.
+const reapTurnsYielded = 3
+
+// takeGenerationLockForReap takes the generation lock for one generation's removal,
+// letting a publication waiting with its guest paused go first: before taking it, and
+// again after, since one may announce while the reap waits for the lock, in which case
+// the reap gives it back and defers.
+func (c *Client) takeGenerationLockForReap(ctx context.Context) (*PublishLock, error) {
+	for turn := 0; ; turn++ {
+		if err := c.deferToPublications(ctx); err != nil {
+			return nil, err
+		}
+
+		lock, err := c.takeGoldenLock(ctx, c.generationLock(), generationLockStaleAfter, generationLockRetry,
+			generationLockRetry, nil)
+		if err != nil {
+			return nil, err
+		}
+
+		_, waiting, err := c.waitingToken(ctx)
+		if err == nil && (!waiting || turn+1 >= reapTurnsYielded) {
+			return lock, nil
+		}
+
+		if releaseErr := c.releaseGoldenLock(ctx, lock); releaseErr != nil {
+			return nil, errors.Join(err, releaseErr)
+		}
+
+		if err != nil {
+			return nil, err
+		}
 	}
 }

@@ -1148,9 +1148,13 @@ const generationWaitKey = "billet.waiting"
 // reads, and waitingTokenStaleAfter how long it must stay unchanged before the reap
 // clears it: past HeartbeatObservation, since a publication inside one attempt at a
 // lock whose holder died writes no token for that long.
+//
+// THE STALE BOUND IS A PUBLICATION'S WHOLE WAIT: none waits for the lock longer than
+// generationLockWait, so a token unchanged that long is no waiting publication's,
+// whatever one attempt of it took.
 const (
 	generationWaitObservation = 5 * time.Second
-	waitingTokenStaleAfter    = HeartbeatObservation + 2*generationWaitObservation
+	waitingTokenStaleAfter    = generationLockWait
 )
 
 // announceWaiting writes a fresh token to generationWaitKey: a publication still
@@ -1177,8 +1181,8 @@ func (c *Client) withdrawWaiting(ctx context.Context) {
 	_, _ = c.rbdCmd(removeCtx, false, "image-meta", "remove", c.generationLock(), generationWaitKey)
 }
 
-// deferToPublications waits while a publication keeps renewing its waiting token, at
-// most generationLockWait, and clears a token unchanged for waitingTokenStaleAfter:
+// deferToPublications waits while a publication keeps renewing its waiting token, a
+// little past waitingTokenStaleAfter at most, and clears a token unchanged that long:
 // one a publication that died or gave up left. Tokens are compared, never times, so no two nodes' clocks
 // are. A token that cannot be read is an error, and the reap goes no further.
 func (c *Client) deferToPublications(ctx context.Context) error {
@@ -1186,7 +1190,7 @@ func (c *Client) deferToPublications(ctx context.Context) error {
 
 	last, waiting, err := c.waitingToken(ctx)
 
-	for err == nil && waiting && waited < generationLockWait {
+	for err == nil && waiting && waited < waitingTokenStaleAfter+2*generationWaitObservation {
 		if err := c.observeWaiting(ctx); err != nil {
 			return err
 		}

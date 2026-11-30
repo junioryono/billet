@@ -809,3 +809,35 @@ func repeated(s string, n int) []string {
 
 	return out
 }
+
+// A PUBLICATION THAT ANNOUNCES WHILE A REAP WAITS FOR THE LOCK STILL GOES FIRST: the reap
+// that takes the lock finds the token, gives the lock back and defers.
+func TestAReapGivesTheLockBackToAPublicationThatAnnouncedMeanwhile(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+
+	// NONE BEFORE THE LOCK; ONE ONCE IT IS TAKEN, then renewed, then gone.
+	f := &importFake{snapshots: []string{gen.Name}, waiting: []string{"", "x", "x", "y", ""}}
+	c := importClient(t, f)
+
+	lock := "billet-images/" + GenerationLockName
+	observations := 0
+	c.waitObserve = func(context.Context) error {
+		if f.otherLocks[lock] != "" {
+			t.Error("the reap deferred to a publication still holding the generation lock")
+		}
+
+		observations++
+
+		return nil
+	}
+
+	removed, err := c.Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil || len(removed) != 1 {
+		t.Fatalf("reap = %v, %v, want the generation removed after the publication's turn", removed, err)
+	}
+
+	if observations == 0 {
+		t.Error("the reap kept the lock though a publication announced while it waited for it")
+	}
+}

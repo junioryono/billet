@@ -1270,6 +1270,43 @@ func TestImportGenerationWillNotBreakALockWhoseHolderIsStillAlive(t *testing.T) 
 	}
 }
 
+// A HOLDER THAT LETS GO DURING THE OBSERVATION IS NOTICED THEN, not at its end: the
+// lock is free for a waiter to take at once. One heartbeat read, before the window,
+// and none after it.
+func TestALockReleasedDuringTheObservationIsNoticedAtOnce(t *testing.T) {
+	raw, device := stageRaw(t, "content")
+
+	var reads int
+
+	f := &importFake{
+		device: device,
+		lockHeld: fmt.Sprintf("billet-build-slowhost-9-%d",
+			importAt.Add(-100*StaleLockAfter).Unix()),
+	}
+	f.heartbeat = func() (string, bool) {
+		reads++
+
+		// THE HOLDER LETS GO RIGHT AFTER IT IS FIRST OBSERVED.
+		f.lockHeld = ""
+
+		return "42", true
+	}
+
+	_, err := importClient(t, f).ImportGeneration(t.Context(), "ubuntu-2404-x64", raw, "x86_64", "2.336.0", "",
+		"7", importAt)
+	if err != nil && !strings.Contains(err.Error(), "released while its holder was observed") {
+		t.Fatalf("an import whose holder let go during the observation = %v", err)
+	}
+
+	if reads != 1 {
+		t.Errorf("the heartbeat was read %d times, want once: the release is noticed inside the window", reads)
+	}
+
+	if f.ranWith("lock", "rm", "billet-build-slowhost-9") {
+		t.Error("billet broke a lock its holder had let go")
+	}
+}
+
 // AND A HOLDER THAT HAS STOPPED COUNTING, past the bound, is still reclaimable --
 // otherwise a leaked lock is permanent and every publisher refuses forever.
 func TestImportGenerationStillBreaksASilentLockPastTheBound(t *testing.T) {
