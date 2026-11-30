@@ -494,6 +494,18 @@ linters:
             - github.com/junioryono/billet/internal/store/ceph$
             - github.com/junioryono/billet/internal/thinpool$
 
+        # A Docker node's record of the containers it made from billet's guest image
+        # (ADR-035): a leaf for the same reason. The image commands write it and the
+        # node's launch reads it, through a function internal/app hands the provider.
+        containerimage:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/containerimage/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
+
         # The node's record of its macOS limit: a leaf for the same reason (ADR-021).
         macoslimit:
           list-mode: strict

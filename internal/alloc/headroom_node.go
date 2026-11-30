@@ -44,6 +44,10 @@ const WindowsGuestsWireVersion = 39
 // mirrored from nodeapi.VersionTartVerified for the same reason (ADR-021).
 const TartVerifiedWireVersion = 41
 
+// DockerVerifiedWireVersion is the oldest wire a Docker host reads `<name>@verified`
+// on, mirrored from nodeapi.VersionDockerVerified for the same reason (ADR-035).
+const DockerVerifiedWireVersion = 53
+
 // guestWireFloor is the oldest wire a host can start the tier's guest on at all,
 // which no report asks what the tier would have without.
 func guestWireFloor(t config.Tier) int {
@@ -204,6 +208,12 @@ func (a *Allocator) eligibleFrom(rows []nodeRow, t config.Tier, minWire int) []n
 		// always, as the allowlist is. A host of another backend is not asked: there
 		// the spelling names a Firecracker generation.
 		if n.provider == config.ProviderTart && n.wire < TartVerifiedWireVersion && t.NamesTartVerified() {
+			continue
+		}
+
+		// NOR A DOCKER HOST THAT WOULD HAND `@verified` TO `docker run` AS A REFERENCE,
+		// which docker refuses, failing every launch, for the same reason.
+		if n.provider == config.ProviderDocker && n.wire < DockerVerifiedWireVersion && t.NamesDockerVerified() {
 			continue
 		}
 

@@ -34,6 +34,16 @@ Every workflow of your private repositories, pull requests included, on a machin
 
 5. `billet status` lists the tiers; point `runs-on` at one.
 
+## The hosted runner's toolset
+
+To run workflows written for GitHub's `ubuntu-24.04` unchanged, give the tiers billet's toolset image ([Two images](../getting-started/first-config.md#two-images), [ADR-035](../reference/decisions/adr-035-docker-tier-runs-the-guest-image.md)): add `--image ubuntu-2404-x64@verified` (or `-arm64`) to step 2, and after step 4, once the node has registered, make it:
+
+```bash
+sudo billet images pull --config /etc/billet/billet.yaml
+```
+
+`billet local up` enables `billet-images-refresh.timer`, which takes up each week's image and keeps two. The host needs about 20 GB to download and stage the image and about 41 GiB for each image docker keeps, so leave room for three while a refresh runs. `images.accept` in the config installs the components the image leaves out, in a container, before the image is recorded ([Guest images](../operating/guest-images.md#on-a-docker-node)).
+
 ## What to know about this shape
 
 - **`billet-node` is root on that host.** It joins the `docker` group, and anything that can reach a rootful Docker socket can start a privileged container. Prefer rootless Docker where the workload allows it.

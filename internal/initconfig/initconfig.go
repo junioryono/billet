@@ -519,6 +519,10 @@ func Generate(p Params) (string, bool, error) {
 		if p.Image == "" {
 			p.Image = DefaultRunnerImage
 		}
+
+		if err := refuseDockerImageOfAnotherMachine(p); err != nil {
+			return "", false, err
+		}
 	case config.ProviderFirecracker:
 		// A microVM isolates the kernel, so firecracker runs untrusted work safely
 		// on the untrusted bridge — the default. A trusted policy is accepted if
@@ -896,16 +900,36 @@ func linuxTierLabel(vcpu int, ubuntu2404 bool, arch config.Arch) string {
 
 // isUbuntu2404 reports whether a docker or firecracker tier's image is one billet
 // knows is Ubuntu 24.04: the default runner container, or one of billet's own
-// published guest images.
+// published guest images, which a docker tier runs as a container (ADR-035).
 func isUbuntu2404(provider config.ProviderKind, image string) bool {
 	switch provider {
 	case config.ProviderDocker:
-		return image == DefaultRunnerImage
+		name, verified := config.DockerVerifiedImage(image)
+
+		return image == DefaultRunnerImage || verified && strings.HasPrefix(name, "ubuntu-2404-")
 	case config.ProviderFirecracker:
 		return strings.HasPrefix(image, "ubuntu-2404-")
 	default:
 		return false
 	}
+}
+
+// refuseDockerImageOfAnotherMachine refuses --image naming billet's published image
+// for another machine on a docker generation: a docker node makes its container of the
+// image for its own machine, so the tiers would name one no pull here could make.
+func refuseDockerImageOfAnotherMachine(p Params) error {
+	name, verified := config.DockerVerifiedImage(p.Image)
+	if !verified || !strings.HasPrefix(name, "ubuntu-2404-") {
+		return nil
+	}
+
+	own, _, _ := strings.Cut(DefaultFirecrackerImageFor(p.GOARCH), "@")
+	if name != own {
+		return fmt.Errorf("--image: %s is billet's image for another machine; a docker node makes its "+
+			"container of the image for its own, which here is %s@verified", p.Image, own)
+	}
+
+	return nil
 }
 
 // tiers keeps every shape that could run on its own under the ceiling, labelled

@@ -52,6 +52,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **`billet check` describes each tier's generation against `images.accept`, and an image that needs a newer billet says so (#584).**
 - **A license accepted in the control plane's `images.accept` reaches every node at registration, and either list accepts (#584).**
 - **A per-node rebuild timer is gone on purpose.**
+- **A Docker tier runs the published image as a container its node makes and proves, never one billet publishes (ADR-035).**
 - **The AMI is the same build on the other backend (ADR-022).**
 - **A Windows AMI runs the steps of GitHub's windows-2025 template that `differences-windows.tsv` leaves in, and answers to its own contract (ADR-026).**
 

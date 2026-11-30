@@ -153,6 +153,32 @@ GitHub refuses a self-hosted runner about thirty days after a newer `actions/run
 
 The `ec2` backend boots an AMI `billet ami build` makes by running the same template on an EC2 builder, completed with the components `images.accept` names, verified by booting it, and stamped with a contract tag only after the boot proved the properties. An AMI is region-scoped. [AWS with EC2](../deploying/aws-ec2.md) covers it; `billet images` does not manage AMIs.
 
+## On a Docker node
+
+A Docker tier naming `ubuntu-2404-x64@verified` (or `ubuntu-2404-arm64@verified`) runs this same image as a container ([ADR-035](../reference/decisions/adr-035-docker-tier-runs-the-guest-image.md)). The image is not published as a container. Instead, `sudo billet images pull` on the Docker node makes one:
+
+1. It fetches and verifies the manifest and the root filesystem exactly as a Firecracker node does: the same channel, `images.source`, `--from` and signature policy.
+2. It mounts the root filesystem read-only and imports it into docker with the hosted runner's environment, the `runner` account and its directory. Docker's own image store is left out (a container has no daemon to use it) and so is `/boot`.
+3. It completes the image with what this deployment accepts (below).
+4. It runs a container of the image once, with no network, and requires its runner to answer as the manifest's version, `sudo` to work for the runner account and `ImageOS` to be set.
+5. Only then does it record the image under `node.state_dir` (`container-images.json`), which is what a launch resolves `@verified` to.
+
+A launch runs the image by id and never pulls it. With nothing recorded, the tier refuses its jobs, naming the pull. Each image is tagged `billet.invalid/<deployment>/<name>:<generation>`, a registry that never resolves, so `docker image prune` leaves it alone and nothing can be pulled in its place.
+
+The pull needs Linux and root, because it mounts an ext4 image. It also needs the node to have registered, because it reads what the control plane accepts from the record a registration writes. A pull that fails anywhere removes every image it made and records nothing.
+
+**What it costs.** About 20 GB of download and staging, about 41 GiB on disk for each image docker keeps, and twice the image's size again while a completion runs (the base, the completed container, and the flattened image). [A Docker tier on billet's guest image](../reference/records/docker-toolset-image.md) has what it measured.
+
+**Keeping it current.** `billet images refresh` pulls when the channel's image was built after the newest the node made, or when what the deployment accepts changed, and then keeps two images of each name (`--keep`). `billet local up` arms its daily timer on a Docker node whose tiers name `@verified`. The other commands:
+
+- `billet images list` shows what the node made;
+- `billet images reap --keep N` removes older ones (never the newest, and never one a container still uses);
+- `billet images unpromote <name>@<generation>` withdraws one, so `@verified` runs the one before it.
+
+**Components.** The completer the image carries installs each component `images.accept` names, or the control plane's does, in a container of the image. It runs as root inside it, with Docker's default capabilities: the boundary every job on the node already runs in, never a chroot on the host. Its report alone decides, as a microVM's does. The completed container is then flattened into the image the node records, so the copy-ups its closing `chmod` of `/opt` makes are not kept twice.
+
+**What it cannot do.** A job in a container cannot run `docker build`; a Firecracker host can. A Docker node on a Mac cannot make the image, and keeps a registry image such as `ghcr.io/actions/actions-runner:latest`.
+
 ## On a Mac
 
 A tart node pulls what its tiers name plainly with `billet images pull`, into tart's own per-user store, and a tier naming `<image>@verified` boots a copy of what `billet images verify` booted; a launch refuses an image that is not present rather than fetching tens of gigabytes inside a job. Guest images billet builds for a Mac are still open ([Run jobs on a Mac](../deploying/mac-tart.md)).

@@ -71,6 +71,20 @@ type Provider struct {
 	// untrusted is the operator's node.docker.untrusted_isolation: shared-kernel,
 	// the one thing that admits untrusted work here (ADR-034).
 	untrusted bool
+	// verified resolves a tier's `<name>@verified` to the container this node made
+	// from billet's published image of that name and proved (ADR-035), or nil
+	// when nothing does, which refuses every such tier.
+	verified func(name string) (VerifiedImage, bool, error)
+}
+
+// VerifiedImage is the docker image a `<name>@verified` runs: the newest a pull on
+// this node made from billet's published image of that name and proved.
+type VerifiedImage struct {
+	// ID is the image by content, which is what is run: a tag can be moved, and an
+	// ID cannot name other bytes.
+	ID string
+	// Generation names when the pull made it, for the log.
+	Generation string
 }
 
 // Option configures a Provider.
@@ -91,6 +105,12 @@ func WithBinary(path string) Option {
 // mints such a job's registration only for a pool GitHub proves private.
 func WithUntrustedSharedKernel() Option {
 	return func(p *Provider) { p.untrusted = true }
+}
+
+// WithVerifiedImages sets what a tier's `<name>@verified` resolves through. READ AT
+// EACH LAUNCH, because `billet images pull` records a new image while the node runs.
+func WithVerifiedImages(resolve func(name string) (VerifiedImage, bool, error)) Option {
+	return func(p *Provider) { p.verified = resolve }
 }
 
 // New builds a docker provider. owner names this billet deployment and is
@@ -190,6 +210,12 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	//
 	// --env-file keeps it off the command line entirely. The file is 0600 and
 	// removed as soon as docker has read it.
+	// RESOLVED BEFORE THE CREDENTIAL IS WRITTEN, so a refusal leaves nothing behind.
+	image, pullNever, err := p.resolveImage(spec)
+	if err != nil {
+		return nil, err
+	}
+
 	envFile, cleanup, err := p.writeEnvFile(spec)
 	if err != nil {
 		return nil, err
@@ -231,7 +257,13 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 	// would have reassigned it — the failure mode is a tier that looks healthy and
 	// silently runs nothing, which is precisely what --dry-run could not have
 	// caught.
-	args = append(args, spec.Image)
+	// NEVER A PULL FOR AN IMAGE THIS NODE MADE. It exists here or nowhere, and a
+	// missing one must fail the launch rather than have docker ask a registry.
+	if pullNever {
+		args = append(args, "--pull", "never")
+	}
+
+	args = append(args, image)
 	args = append(args, spec.Command...)
 
 	stdout, err := p.run(ctx, args...)
@@ -250,9 +282,46 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*provider.In
 		return nil, fmt.Errorf("docker: launch %s reported no container id", spec.Name)
 	}
 
-	p.log.Info("launched container", "runner", spec.Name, "container", short(id), "image", spec.Image)
+	p.log.Info("launched container", "runner", spec.Name, "container", short(id), "image", spec.Image,
+		"runs", image)
 
 	return &provider.Instance{ID: id, Name: spec.Name}, nil
+}
+
+// resolveImage is the image a launch hands docker, and whether docker must not
+// pull it: a registry reference as the tier names it, or, for `<name>@verified`,
+// the image this node's pull made and proved, by ID.
+//
+// THREE ANSWERS, AND TWO REFUSE. An image the record holds runs; a record that holds
+// none refuses, naming the command that makes one; and a record that cannot be read
+// refuses too, because a launch that read it as "none" and one that guessed are both
+// wrong.
+func (p *Provider) resolveImage(spec provider.Spec) (string, bool, error) {
+	name, verified := config.DockerVerifiedImage(spec.Image)
+	if !verified {
+		return spec.Image, false, nil
+	}
+
+	if p.verified == nil {
+		return "", false, fmt.Errorf("docker: %s names %s, and this node keeps no record of the "+
+			"images billet made", spec.Name, spec.Image)
+	}
+
+	img, found, err := p.verified(name)
+	if err != nil {
+		return "", false, fmt.Errorf("docker: %s names %s, and this node's record of the images it "+
+			"made could not be read: %w", spec.Name, spec.Image, err)
+	}
+
+	if !found {
+		return "", false, fmt.Errorf("docker: %s names %s, and this node has made no container of "+
+			"%s; run `sudo billet images pull` on it", spec.Name, spec.Image, name)
+	}
+
+	p.log.Info("resolved a verified image", "runner", spec.Name, "image", spec.Image,
+		"generation", img.Generation, "id", short(strings.TrimPrefix(img.ID, "sha256:")))
+
+	return img.ID, true, nil
 }
 
 // Destroy removes a container, whether or not it is still running.
@@ -472,6 +541,17 @@ func (p *Provider) run(ctx context.Context, args ...string) (string, error) {
 // failure that reads as success leaves a container running that nothing is
 // tracking.
 func isAlreadyGone(err error) bool {
+	return ContainerGone(err)
+}
+
+// ContainerGone reports whether a container CLI's failed removal said there was no
+// such container: the one reading of a container's absence billet has, which
+// `billet images pull` shares for the containers it runs.
+func ContainerGone(err error) bool {
+	if err == nil {
+		return false
+	}
+
 	msg := strings.ToLower(err.Error())
 
 	for _, phrase := range []string{

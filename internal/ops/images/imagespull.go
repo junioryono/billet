@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	iofs "io/fs" // aliased: `fs` in this package is the flag set every command builds
@@ -146,6 +147,28 @@ func cmdImagesPull(ctx context.Context, env cli.Env, args []string) error {
 	// this it was told to configure storage it must not have.
 	if cfg.Node != nil && cfg.Node.Provider == config.ProviderTart {
 		return PullTartImages(ctx, env, cfg, rest)
+	}
+
+	// A DOCKER NODE MAKES A CONTAINER OF THE SAME IMAGE (ADR-035), and has no cluster
+	// either.
+	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
+		var set []string
+
+		fs.Visit(func(f *flag.Flag) { set = append(set, f.Name) })
+
+		if err := refuseFirecrackerFlags(set); err != nil {
+			return err
+		}
+
+		return pullDockerImages(ctx, env, cfg, rest, dockerPullOptions{
+			stage: stageOptions{
+				from: *from, source: *source, staging: *staging,
+				identity: *signingIdentity, issuer: *signingIssuer, skipSig: *skipSignature,
+			},
+			keep:           *keep,
+			allowStale:     *allowStale,
+			completionWait: *completionWait,
+		})
 	}
 
 	if cfg.Node == nil || cfg.Node.Ceph == nil {

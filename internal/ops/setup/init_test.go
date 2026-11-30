@@ -2222,3 +2222,26 @@ func TestInitStillGeneratesForEveryWritableProvider(t *testing.T) {
 		})
 	}
 }
+
+// A DOCKER CONFIG ON BILLET'S IMAGE SAYS HOW TO MAKE IT (ADR-035): the tiers have
+// nothing to run until a pull, as root, once the node has registered. A config on a
+// registry image says nothing of it.
+func TestInitNextSaysToPullADockerTiersImage(t *testing.T) {
+	next := func(image string) string {
+		return capture(t, func() {
+			printInitNext(processEnv(), "/tmp/billet.yaml", initconfig.Params{
+				Provider: config.ProviderDocker, Profile: initconfig.ProfileLocal, Image: image,
+			}, true)
+		})
+	}
+
+	out := next("ubuntu-2404-x64@verified")
+	if !strings.Contains(out, "sudo billet images pull --config /tmp/billet.yaml") ||
+		!strings.Contains(out, "Once the node has registered") {
+		t.Errorf("the guidance does not say how to make the image:\n%s", out)
+	}
+
+	if out := next(initconfig.DefaultRunnerImage); strings.Contains(out, "images pull") {
+		t.Errorf("a registry image was told to pull billet's:\n%s", out)
+	}
+}
