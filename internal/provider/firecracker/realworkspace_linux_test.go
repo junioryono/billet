@@ -107,8 +107,10 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 
 	// LONG ENOUGH FOR THE AGENT TO HAVE STARTED THE SERVER, which nothing on the host can
 	// ask a guest on the bridge (the host role's guard answers nothing a host sends a
-	// guest there); a fork that is not serving fails the relay check below.
-	time.Sleep(30 * time.Second)
+	// guest there); a fork that is not serving fails the relay check below. 30 s was once
+	// too short on the reference node (2026-11-30: a fork's preview port refused), and a
+	// fork resumes whatever its golden had not yet started, so the relay check waits too.
+	time.Sleep(60 * time.Second)
 
 	evidence, err := p.Capture(t.Context(), builder, snapshot, "workspace:selftest")
 	if err != nil {
@@ -501,7 +503,7 @@ func publishedRecord(t *testing.T, published string) compatibility {
 func previewGet(t *testing.T, p *Provider, name string) (int, error) {
 	t.Helper()
 
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 
 	for {
 		status, err := previewGetOnce(t, p, name)

@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -129,8 +130,16 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 	private := netip.AddrPortFrom(realWorkspacePrivate, 443)
 	n.mustConnect(t, "", private, "control: the host to an internal address")
 
+	// AND COUNTED AS THIS WORKSPACE'S REFUSAL, by its own chain's counter.
+	key := strings.TrimPrefix(egressVerdict(t, a.link.Host), "jump job_")
+	denied := egressDenied(t, key)
+
 	if err := dialIn(t, a.guestNS, private); !errors.Is(err, syscall.ECONNREFUSED) {
 		t.Errorf("the guest to an internal range its list names: %v, want it reset by its chain", err)
+	}
+
+	if got := egressDenied(t, key); got <= denied {
+		t.Errorf("A's own refusals counted %d, then %d: its chain did not count the internal range", denied, got)
 	}
 
 	// AND THE HOST'S RULES REFUSE IT ALONE, with A's list off its veth: a fresh connection
@@ -966,6 +975,40 @@ func listenIn(t *testing.T, ns string, at netip.AddrPort, say string) {
 	}()
 }
 
+// egressDenied is how many packets a guest's own egress chain has refused, by its
+// counter.
+func egressDenied(t *testing.T, key string) int64 {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(), "nft", "-j", "list", "counter", "inet", "billet_egress_routed",
+		"denied_c_"+key).Output()
+	if err != nil {
+		t.Fatalf("list A's refusal counter: %v", err)
+	}
+
+	var doc struct {
+		Nftables []struct {
+			Counter *struct {
+				Packets int64 `json:"packets"`
+			} `json:"counter"`
+		} `json:"nftables"`
+	}
+
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, entry := range doc.Nftables {
+		if entry.Counter != nil {
+			return entry.Counter.Packets
+		}
+	}
+
+	t.Fatalf("A has no refusal counter: %s", out)
+
+	return 0
+}
+
 // echoIn echoes every line each connection on at sends, from a socket made in the named
 // namespace, until the test ends.
 func echoIn(t *testing.T, ns string, at netip.AddrPort) {
@@ -982,16 +1025,45 @@ func echoIn(t *testing.T, ns string, at netip.AddrPort) {
 		t.Fatalf("listen on %s in %q: %v", at, ns, err)
 	}
 
-	t.Cleanup(func() { _ = l.Close() })
+	// EVERY CONNECTION IT ACCEPTED IS CLOSED AND ITS COPY JOINED WHEN THE TEST ENDS: a
+	// client the rules cut off never sends the FIN that would end the copy itself.
+	var (
+		mu       sync.Mutex
+		accepted []net.Conn
+		copies   sync.WaitGroup
+	)
+
+	t.Cleanup(func() {
+		_ = l.Close()
+
+		mu.Lock()
+		for _, conn := range accepted {
+			_ = conn.Close()
+		}
+		mu.Unlock()
+
+		copies.Wait()
+	})
+
+	copies.Add(1)
 
 	go func() {
+		defer copies.Done()
+
 		for {
 			conn, err := l.Accept()
 			if err != nil {
 				return
 			}
 
+			mu.Lock()
+			accepted = append(accepted, conn)
+			mu.Unlock()
+
+			copies.Add(1)
+
 			go func() {
+				defer copies.Done()
 				defer conn.Close()
 
 				_, _ = io.Copy(conn, conn) //nolint:errcheck // a client that left ends its copy

@@ -1270,7 +1270,23 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		case tc.says != "" && (err == nil || !strings.Contains(err.Error(), tc.says)):
 			t.Errorf("%s: checkPoolRoutes = %v, want a refusal saying %q", name, err, tc.says)
 		}
+
+		// A REFUSAL IS A VERDICT ONLY WHERE A ROUTE WAS READ THAT TAKES THE RANGE, through a
+		// rule certain to see a workspace's reply; every other is could-not-tell.
+		if routed := errors.Is(err, errRangeRouted); routed != verdicts[name] {
+			t.Errorf("%s: checkPoolRoutes = %v, a verdict %v, want %v", name, err, routed, verdicts[name])
+		}
 	}
+}
+
+// verdicts are the route cases whose refusal is a route read that takes the range.
+var verdicts = map[string]bool{
+	"a mesh's range in its table": true, "an address in the range": true, "a veth's route past its /30": true,
+	"a device named like a veth": true, "a mesh's exit, ahead of main": true, "a VPN's catch-all ahead of main": true,
+	"a main lookup setting a /30 aside": true, "through a device named like a veth": true,
+	"the veth's own address": true, "a lookup keeping a /1": true, "one rule setting it aside, another keeping it": true,
+	"a catch-all in the local table": true, "an unreachable catch-all ahead of main": true, "an unknown selector": true,
+	"a throw in main into the range": true, "a throw in main, named": true,
 }
 
 // A JAIL GONE BEFORE ITS VETH IS RECLAIMED BY ITS CLAIMS: the veth the tap's index names

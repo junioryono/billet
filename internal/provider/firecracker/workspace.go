@@ -1027,9 +1027,10 @@ func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Insta
 		// AND THE ROUTES, judged at a restore, are judged again: an overlay that later
 		// routes the range ahead of the veths takes running workspaces' replies with it.
 		// SAID AS WHAT IT IS: a route that takes the range, or a listing that could not tell,
-		// and nothing at all from a sweep whose own context has ended.
+		// and no could-not-tell from a sweep whose own context has ended; a route read in
+		// full is said whatever became of the context after.
 		switch err := p.checkPoolRoutes(ctx); {
-		case err == nil || ctx.Err() != nil:
+		case err == nil || (ctx.Err() != nil && !errors.Is(err, errRangeRouted)):
 		case errors.Is(err, errRangeRouted):
 			p.log.Error("this host's routes no longer leave the workspace range to its veths, so running "+
 				"workspaces' replies may leave by another route; new workspaces are refused until it is fixed",
@@ -1337,15 +1338,24 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 		// replies out by the catch-all. One that does not cover the range decides
 		// nothing toward it.
 		if dst.Bits() <= 1 {
-			suppressed, isAhead := ahead[r.Table]
-			if inMain || !isAhead || dst.Bits() <= suppressed || !dst.Overlaps(p.pool) {
+			table, isAhead := ahead[r.Table]
+			if inMain || !isAhead || dst.Bits() <= table.any || !dst.Overlaps(p.pool) {
 				continue
 			}
 
-			return fmt.Errorf("firecracker: %w: a policy rule looks in table %s, which routes %s via %s, before "+
-				"the main table holding the workspace veths' routes, so a workspace's replies would leave by it; "+
-				"node.firecracker.workspace_network %s cannot be routed here", errRangeRouted, bounded(r.Table), dst,
-				bounded(r.Dev), p.pool)
+			// A RULE CERTAIN TO SEE A WORKSPACE'S REPLY IS A VERDICT; one only as yet
+			// unjudged is could-not-tell, and refused all the same.
+			if dst.Bits() > table.certain {
+				return fmt.Errorf("firecracker: %w: a policy rule looks in table %s, which routes %s via %s, before "+
+					"the main table holding the workspace veths' routes, so a workspace's replies would leave by it; "+
+					"node.firecracker.workspace_network %s cannot be routed here", errRangeRouted, bounded(r.Table), dst,
+					bounded(r.Dev), p.pool)
+			}
+
+			return fmt.Errorf("firecracker: could not tell whether a policy rule that looks in table %s before the main "+
+				"table, by a selector this does not judge, sends a workspace's replies by its route to %s via %s; "+
+				"node.firecracker.workspace_network %s is not routed here while it cannot be told", bounded(r.Table),
+				dst, bounded(r.Dev), p.pool)
 		}
 
 		if dst.Overlaps(p.pool) {
@@ -1394,7 +1404,7 @@ func (p *Provider) vethsOwnRoute(dev string, dst netip.Prefix) bool {
 // a workspace. An address in the range is the source of the workspace resolver's
 // answers, so it is never passed over. A selector this does not know, `not` among them,
 // is counted: could-not-tell is not no.
-func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]int, error) {
+func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]aheadTable, error) {
 	out, err := p.run(ctx, ipBinary, []string{"-4", "-j", "rule", "show"})
 	if err != nil {
 		return nil, err
@@ -1418,7 +1428,7 @@ func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]int, error
 		}
 	}
 
-	ahead := map[string]int{}
+	ahead := map[string]aheadTable{}
 
 	for _, rule := range rules {
 		table := ruleString(rule, "table")
@@ -1475,15 +1485,60 @@ func (p *Provider) tablesAheadOfMain(ctx context.Context) (map[string]int, error
 		}
 
 		// THE TABLE DECIDES A ROUTE ANY OF ITS RULES KEEPS: the least set aside is what
-		// counts.
-		if was, seen := ahead[table]; !seen || suppress < was {
-			ahead[table] = suppress
+		// counts, and apart from it the least of the rules certain to see a packet toward
+		// a workspace, so a refusal says which it is.
+		was, seen := ahead[table]
+		if !seen {
+			was = aheadTable{any: noSuppress, certain: noSuppress}
 		}
+
+		was.any = min(was.any, suppress)
+
+		if certainToMatch(rule, p.pool) {
+			was.certain = min(was.certain, suppress)
+		}
+
+		ahead[table] = was
 	}
 
 	// NO RULE LOOKED IN THE MAIN TABLE FOR EVERY PACKET, so a packet toward a workspace
 	// may never be routed by its veth's route at all.
 	return nil, errors.New("no policy rule looks in the main table for every packet")
+}
+
+// aheadTable is what the rules looking in one table before main set aside: the least
+// suppress_prefixlength of any of them (any), and of those certain to see a packet toward
+// a workspace (certain), each -1 for none set aside and noSuppress for no such rule. A
+// route of length L decides there when L > any, and is known to when L > certain.
+type aheadTable struct{ any, certain int }
+
+// noSuppress is a suppress_prefixlength no rule has: every route of an IPv4 table is set
+// aside by it.
+const noSuppress = 32
+
+// certainToMatch reports whether a rule is certain to see a packet toward a workspace: one
+// that selects nothing (every packet), or nothing but an address of the range as its
+// source, which the workspace resolver answers from. Any other selector may or may not
+// match one, which a refusal says it could not tell.
+func certainToMatch(rule map[string]json.RawMessage, pool netip.Prefix) bool {
+	for key := range rule {
+		switch key {
+		case "priority", "table", "protocol", "suppress_prefixlen":
+		case "src":
+			if ruleString(rule, key) == "all" {
+				continue
+			}
+
+			src, ok := onlySource(rule)
+
+			return ok && pool.Contains(src)
+		case "srclen":
+		default:
+			return false
+		}
+	}
+
+	return true
 }
 
 // endsLookup reports whether a rule naming no table is an action that ends the lookup
