@@ -307,7 +307,7 @@ Capture a deployment as one unit, put it back as one unit or not at all, or put 
 
 ## Inside a job's or a workspace's VM
 
-These run in the guest, never on a host. What `billet guest monitor` reports is the guest's own view: the job is root in its VM and can change any of it, so billet labels it as unverified wherever it shows it and acts on none of it. `billet guest home` and `billet guest model-credential` are a workspace's (#513), and read only what the node put in the guest's metadata.
+These run in the guest, never on a host. What `billet guest monitor` reports is the guest's own view: the job is root in its VM and can change any of it, so billet labels it as unverified wherever it shows it and acts on none of it. `billet guest home mount`, `billet guest home unmount` and `billet guest model-credential` are a workspace's (#513), and read only what the node put in the guest's metadata.
 
 | Command | Meaning |
 |---|---|
