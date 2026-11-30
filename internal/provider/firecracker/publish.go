@@ -29,6 +29,11 @@ const (
 	captureMemoryFile = "capture.mem"
 )
 
+var (
+	_ provider.GoldenCapturer = (*Provider)(nil)
+	_ provider.GoldenRestorer = (*Provider)(nil)
+)
+
 // maxCapturedState bounds the state file a capture may publish. Measured at tens of
 // kibibytes on v1.16.1; the bound is far above that, and exists because the VMM that
 // writes the file is not trusted to stop.
@@ -66,85 +71,91 @@ const copyChunk = 64 << 20
 // teardown discards it as it would any clone.
 //
 // IT ANSWERS THE EVIDENCE of what it published, which the caller keeps for every
-// Restore of the golden (see Evidence). A snapshot that is published and not yet
-// durable answers its evidence with errPublishedNotDurable, because a restore can
+// Restore of the golden (provider.SnapshotEvidence), and records scope, what the
+// control plane admitted the build for, in it. A snapshot that is published and not
+// yet durable answers its evidence with errPublishedNotDurable, because a restore can
 // already find it.
-func (p *Provider) Capture(ctx context.Context, id, snapshot string) (Evidence, error) {
+func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (provider.SnapshotEvidence, error) {
 	if err := checkSnapshotName(snapshot); err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
+	}
+
+	if err := provider.CheckScope(scope); err != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", bounded(id), err)
 	}
 
 	goldenName, err := goldenNameFor(id)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	goldens, err := p.goldens()
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	lease, _ := provider.LeaseOf(id)
 
 	unlock, err := p.lockLease(ctx, id)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 	defer unlock()
 
 	j, found, err := p.findJail(id)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	if !found {
-		return Evidence{}, fmt.Errorf("firecracker: there is no microVM %s to capture", id)
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: there is no microVM %s to capture", id)
 	}
 
 	owner, err := ownerOf(j)
 	if err != nil {
-		return Evidence{}, fmt.Errorf("firecracker: read which deployment owns %s: %w", j.dir(), err)
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: read which deployment owns %s: %w", j.dir(), err)
 	}
 
 	if owner != p.owner {
-		return Evidence{}, fmt.Errorf("firecracker: %s belongs to deployment %s, not this one", id,
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %s belongs to deployment %s, not this one", id,
 			bounded(owner))
 	}
 
 	// THE VMM A RESTORE WOULD RUN. A jail started by another build is a snapshot no
 	// restore here could load, so it is refused before the guest is paused.
 	if j.execName != p.execName {
-		return Evidence{}, fmt.Errorf("firecracker: %w: %s runs %s, and a restore here runs %s",
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %w: %s runs %s, and a restore here runs %s",
 			errSnapshotIncompatible, id, bounded(j.execName), p.execName)
 	}
 
 	res, err := resourcesOf(j)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	shape, err := shapeOf(j)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	if shape.Image == "" || shape.Device == "" {
-		return Evidence{}, fmt.Errorf("firecracker: %s was launched before billet recorded what it booted, "+
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %s was launched before billet recorded what it booted, "+
 			"so its system disk cannot be published as a golden's", id)
 	}
 
 	guest, err := p.jailKernelDigest(j)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	// BEFORE THE PAUSE, so a host that cannot describe itself never stops a guest.
 	record, err := p.hostCompatibility(guest)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
-	record.Deployment, record.Builder = p.owner, lease
+	record.Deployment, record.Builder, record.Scope = p.owner, lease, scope
+	record.Fingerprint = record.fingerprint()
 
 	// THE BINARY THIS VMM IS RUNNING, NOT THE ONE AT ITS PATH NOW. A build replaced
 	// under the same name while the guest ran would otherwise label this snapshot
@@ -157,7 +168,7 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot string) (Evidence, 
 	// already change. What contains a hostile snapshot is the restore side, which runs
 	// billet's own build jailed and refuses a loaded guest of another shape.
 	if err := p.checkRunningVMM(ctx, j, res, record.VMM); err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	record.VCPUs, record.Memory = shape.VCPUs, shape.Memory
@@ -167,7 +178,7 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot string) (Evidence, 
 	// lock while it waits, and a guest paused for that long has stopped for nothing.
 	store, err := p.openStore(ctx)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 	defer store.close()
 
@@ -175,46 +186,47 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot string) (Evidence, 
 	// run, so the socket's name is no longer evidence of where it leads.
 	if err := capture(ctx, p.apiAs(j.socket(), res.UID),
 		snapshotFiles{State: "/" + captureStateFile, Memory: "/" + captureMemoryFile}); err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	// THE DISK, WHILE THE GUEST IS PAUSED: flushed, so the cluster holds every write
 	// the memory remembers, then published in place.
 	if err := p.flushDisk(shape.Device); err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	disk, err := goldens.PublishRoot(ctx, id, goldenName)
 	if err != nil {
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
 	record.Image, record.Disk = shape.Image, disk
 
-	published, err := p.publishCapture(ctx, j, res, shape, store, snapshot, record)
+	published, digest, err := p.publishCapture(ctx, j, res, shape, store, snapshot, record)
 	if err != nil {
 		// A SNAPSHOT ALREADY VISIBLE KEEPS ITS DISK: a restore of it clones that disk,
 		// so only a publication that never reached its name is withdrawn.
 		if errors.Is(err, errPublishedNotDurable) {
-			return published.evidence(), err
+			return published.evidence(digest), err
 		}
 
 		// ON A CONTEXT OF ITS OWN: the usual reason the publication failed is that
 		// the caller's context ended.
 		if withdrawErr := goldens.WithdrawRoot(context.WithoutCancel(ctx), disk, id); withdrawErr != nil {
-			return Evidence{}, errors.Join(err, fmt.Errorf("firecracker: and the golden's system disk %s "+
+			return provider.SnapshotEvidence{}, errors.Join(err, fmt.Errorf("firecracker: and the golden's system disk %s "+
 				"stays published with no snapshot naming it: %w", disk, withdrawErr))
 		}
 
-		return Evidence{}, err
+		return provider.SnapshotEvidence{}, err
 	}
 
-	return published.evidence(), nil
+	return published.evidence(digest), nil
 }
 
 // errPublishedNotDurable is a snapshot renamed into place whose directories could not
 // be synced after: it is visible and may be restored, and may not survive a crash.
-var errPublishedNotDurable = errors.New("the snapshot is published and not yet durable")
+var errPublishedNotDurable = fmt.Errorf("the snapshot is published and not yet durable: %w",
+	provider.ErrGoldenNotDurable)
 
 // heldStore is the snapshot store, open and locked for one publish.
 type heldStore struct {
@@ -318,38 +330,39 @@ func (p *Provider) jailKernelDigest(j jail) (string, error) {
 // gigabytes under a random name no later capture would choose, so each one sweeps
 // them first.
 //
-// It answers the record as published, with the digests of the files it copied.
+// It answers the record as published, with the digests of the files it copied, and
+// the digest of the record's own bytes.
 func (p *Provider) publishCapture(
 	ctx context.Context, j jail, res resources, shape guestShape, held heldStore, name string,
 	record compatibility,
-) (compatibility, error) {
+) (compatibility, string, error) {
 	store, storeFD := held.path, held.fd
 
 	p.sweepStaging(store)
 
 	var suffix [8]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
-		return compatibility{}, fmt.Errorf("firecracker: name a staging directory: %w", err)
+		return compatibility{}, "", fmt.Errorf("firecracker: name a staging directory: %w", err)
 	}
 
 	staging := stagingPrefix + hex.EncodeToString(suffix[:])
 	stagingPath := filepath.Join(store, staging)
 
 	if err := unix.Mkdirat(storeFD, staging, 0o700); err != nil {
-		return compatibility{}, fmt.Errorf("firecracker: stage the snapshot %s: %w", name, err)
+		return compatibility{}, "", fmt.Errorf("firecracker: stage the snapshot %s: %w", name, err)
 	}
 
 	// A FAILED PUBLISH TAKES ITS STAGING WITH IT, and says so if it cannot.
-	fail := func(err error) (compatibility, error) {
+	fail := func(err error) (compatibility, string, error) {
 		if rmErr := os.RemoveAll(stagingPath); rmErr != nil {
-			return compatibility{}, errors.Join(err, fmt.Errorf("firecracker: remove the staged snapshot %s: %w",
-				stagingPath, rmErr))
+			return compatibility{}, "", errors.Join(err, fmt.Errorf("firecracker: remove the staged "+
+				"snapshot %s: %w", stagingPath, rmErr))
 		}
 
-		return compatibility{}, err
+		return compatibility{}, "", err
 	}
 
-	record, err := p.stage(ctx, j, res, shape, storeFD, staging, record)
+	record, digest, err := p.stage(ctx, j, res, shape, storeFD, staging, record)
 	if err != nil {
 		return fail(err)
 	}
@@ -366,13 +379,13 @@ func (p *Provider) publishCapture(
 	// THE NAME AND THE STORE BOTH DURABLE before success is reported: the store may
 	// have been created by this call, and its own entry is in the directory above.
 	if err := p.syncDir(store); err != nil {
-		return record, fmt.Errorf("firecracker: %w: sync the published snapshot %s: %w", errPublishedNotDurable,
-			name, err)
+		return record, digest, fmt.Errorf("firecracker: %w: sync the published snapshot %s: %w",
+			errPublishedNotDurable, name, err)
 	}
 
 	if err := p.syncDir(filepath.Dir(store)); err != nil {
-		return record, fmt.Errorf("firecracker: %w: sync the snapshot store %s: %w", errPublishedNotDurable,
-			store, err)
+		return record, digest, fmt.Errorf("firecracker: %w: sync the snapshot store %s: %w",
+			errPublishedNotDurable, store, err)
 	}
 
 	// THE JAIL'S COPIES GO, because each is the guest's whole memory again. Not a
@@ -383,24 +396,25 @@ func (p *Provider) publishCapture(
 		}
 	}
 
-	return record, nil
+	return record, digest, nil
 }
 
 // stage fills a staging directory with the capture's copies and its record, and
-// answers the record with the digests of the copies.
+// answers the record with the digests of the copies, and the digest of the record's
+// bytes as written.
 func (p *Provider) stage(
 	ctx context.Context, j jail, res resources, shape guestShape, storeFD int, staging string,
 	record compatibility,
-) (compatibility, error) {
+) (compatibility, string, error) {
 	stagingFD, err := unix.Openat(storeFD, staging, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return compatibility{}, fmt.Errorf("firecracker: open the staged snapshot %s: %w", staging, err)
+		return compatibility{}, "", fmt.Errorf("firecracker: open the staged snapshot %s: %w", staging, err)
 	}
 	defer unix.Close(stagingFD)
 
 	root, err := unix.Open(j.root(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return compatibility{}, fmt.Errorf("firecracker: open the jail root %s: %w", j.root(), err)
+		return compatibility{}, "", fmt.Errorf("firecracker: open the jail root %s: %w", j.root(), err)
 	}
 	defer unix.Close(root)
 
@@ -414,7 +428,7 @@ func (p *Provider) stage(
 	} {
 		digest, err := p.copyOut(ctx, root, stagingFD, c.from, c.to, c.limit, j, res)
 		if err != nil {
-			return compatibility{}, err
+			return compatibility{}, "", err
 		}
 
 		*c.digest = digest
@@ -422,22 +436,24 @@ func (p *Provider) stage(
 
 	encoded, err := json.MarshalIndent(record, "", "  ")
 	if err != nil {
-		return compatibility{}, fmt.Errorf("firecracker: encode the compatibility of %s: %w", j.id, err)
+		return compatibility{}, "", fmt.Errorf("firecracker: encode the compatibility of %s: %w", j.id, err)
 	}
 
-	if err := p.writePublished(stagingFD, compatibilityFile, append(encoded, '\n')); err != nil {
-		return compatibility{}, err
+	encoded = append(encoded, '\n')
+
+	if err := p.writePublished(stagingFD, compatibilityFile, encoded); err != nil {
+		return compatibility{}, "", err
 	}
 
 	if err := unix.Fchmod(stagingFD, 0o755); err != nil {
-		return compatibility{}, fmt.Errorf("firecracker: open the staged snapshot %s for reading: %w", staging, err)
+		return compatibility{}, "", fmt.Errorf("firecracker: open the staged snapshot %s for reading: %w", staging, err)
 	}
 
 	if err := unix.Fsync(stagingFD); err != nil {
-		return compatibility{}, fmt.Errorf("firecracker: sync the staged snapshot %s: %w", staging, err)
+		return compatibility{}, "", fmt.Errorf("firecracker: sync the staged snapshot %s: %w", staging, err)
 	}
 
-	return record, nil
+	return record, recordDigest(encoded), nil
 }
 
 // copyOut copies one file the VMM wrote in its jail into a staged snapshot.
