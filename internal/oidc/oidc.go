@@ -361,7 +361,9 @@ func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.Pub
 		return nil, fmt.Errorf("%w: its keys could not be read a moment ago", ErrUnavailable)
 	}
 
-	if _, err := wait(ctx, i.group.DoChan("keys", func() (any, error) { return nil, i.readKeys(ctx, now) })); err != nil {
+	if _, err := wait(ctx, i.group.DoChan("keys", recovered(func() (any, error) {
+		return nil, i.readKeys(ctx, now)
+	}))); err != nil {
 		return nil, err
 	}
 
@@ -385,6 +387,22 @@ func usable(k crypto.PublicKey) (crypto.PublicKey, error) {
 	return k, nil
 }
 
+// recovered is f with a panic in it answered as could-not-tell. singleflight
+// raises a panic from a read with waiters on a goroutine of its own, which
+// nothing recovers, so one malformed answer from an issuer would otherwise end
+// the control plane.
+func recovered(f func() (any, error)) func() (any, error) {
+	return func() (result any, err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				result, err = nil, fmt.Errorf("%w: reading the issuer failed: %v", ErrUnavailable, p)
+			}
+		}()
+
+		return f()
+	}
+}
+
 // wait is what a shared read answered, or the caller's own context ending: a
 // caller waits on a read others share only as long as it would have waited on
 // its own.
@@ -405,13 +423,22 @@ func shared(ctx context.Context) (context.Context, context.CancelFunc) {
 
 // pick is the key kid names, or the one key when kid is empty.
 func (i *Issuer) pick(kid string) (crypto.PublicKey, bool) {
+	// A TOKEN NAMING NO KEY is the one usable key's when the set holds exactly one.
+	// A set that also holds a key that did not parse could mean that one, so the
+	// token is answered as naming it: could-not-tell, never refused.
 	if kid == "" {
-		if len(i.keys) != 1 {
+		var usable []crypto.PublicKey
+		for _, k := range i.keys {
+			if _, broken := k.(unreadableKey); broken {
+				return unreadableKey{}, true
+			}
+			usable = append(usable, k)
+		}
+		if len(usable) != 1 {
 			return nil, false
 		}
-		for _, k := range i.keys {
-			return k, true
-		}
+
+		return usable[0], true
 	}
 
 	k, ok := i.keys[kid]
@@ -510,7 +537,7 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 		return nil, fmt.Errorf("%w: its discovery document could not be read a moment ago", ErrUnavailable)
 	}
 
-	v, err := wait(ctx, i.group.DoChan("discovery", func() (any, error) {
+	v, err := wait(ctx, i.group.DoChan("discovery", recovered(func() (any, error) {
 		i.mu.Lock()
 		switch {
 		case i.discovery != nil && now.Sub(i.readAt) < discoveryLife:
@@ -542,7 +569,7 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 		i.discovery, i.readAt, i.discFailed = read, now, time.Time{}
 
 		return read, nil
-	}))
+	})))
 	if err != nil {
 		return nil, err
 	}
@@ -647,14 +674,30 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 	// a kind this package does not use: JSON's null decodes into the zero struct,
 	// and a key with no kty, or an EC or OKP key with no curve, says nothing of
 	// whether it is one this package verifies with.
-	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(raw, &k) != nil {
+	var head map[string]json.RawMessage
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(raw, &head) != nil {
 		return "", nil, jwkMalformed
+	}
+
+	// ITS NAME AND USE FIRST, each on its own: a key not for signing is ignored
+	// whatever else it holds, and a key whose other members do not parse is one
+	// named key that cannot be read rather than a set that cannot be.
+	var kid, use string
+	if v, ok := head["kid"]; ok && json.Unmarshal(v, &kid) != nil {
+		return "", nil, jwkMalformed
+	}
+	if v, ok := head["use"]; ok && json.Unmarshal(v, &use) != nil {
+		return kid, nil, jwkMalformed
+	}
+	if use != "" && use != "sig" {
+		return "", nil, jwkIgnored
+	}
+
+	if json.Unmarshal(raw, &k) != nil {
+		return kid, nil, jwkMalformed
 	}
 	if k.Kty == "" || ((k.Kty == "EC" || k.Kty == "OKP") && k.Crv == "") {
 		return k.Kid, nil, jwkMalformed
-	}
-	if k.Use != "" && k.Use != "sig" {
-		return "", nil, jwkIgnored
 	}
 
 	b := func(s string) []byte {

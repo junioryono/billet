@@ -316,9 +316,12 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("break the job's egress row: %v", err)
 	}
-	if broken := b.get("/api/v1/jobs/"+leaseID, session); broken.StatusCode != http.StatusServiceUnavailable {
-		t.Errorf("the member's job with a part the ledger cannot read: %d %s", broken.StatusCode,
-			readAll(t, broken))
+	// THE JOB'S OWN READ REFUSED, not a recheck of the session GitHub did not
+	// answer, which is a 503 too.
+	broken := b.get("/api/v1/jobs/"+leaseID, session)
+	if brokenBody := readAll(t, broken); broken.StatusCode != http.StatusServiceUnavailable ||
+		!bytes.Contains(brokenBody, []byte("the job could not be read")) {
+		t.Errorf("the member's job with a part the ledger cannot read: %d %s", broken.StatusCode, brokenBody)
 	}
 	hidden := b.get("/api/v1/jobs/"+leaseID, elsewhere)
 	if hiddenBody := readAll(t, hidden); hidden.StatusCode != http.StatusNotFound ||

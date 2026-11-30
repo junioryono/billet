@@ -149,11 +149,14 @@ func presented(r *http.Request, name string) []string {
 	var found []string
 	for _, line := range r.Header.Values("Cookie") {
 		for pair := range strings.SplitSeq(line, ";") {
-			k, v, _ := strings.Cut(strings.TrimSpace(pair), "=")
-			if strings.TrimSpace(k) != name {
+			// ONLY A SPACE OR A TAB IS TRIMMED, as RFC 6265 writes the separators: a
+			// name another host set with a no-break space before it is not this
+			// cookie, and strings.TrimSpace would make it one.
+			k, v, _ := strings.Cut(strings.Trim(pair, " \t"), "=")
+			if strings.Trim(k, " \t") != name {
 				continue
 			}
-			v = strings.TrimSpace(v)
+			v = strings.Trim(v, " \t")
 			if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
 				v = v[1 : len(v)-1]
 			}

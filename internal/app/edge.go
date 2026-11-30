@@ -361,11 +361,28 @@ func (p *priorsCache) at(ctx context.Context) jobrecord.Priors {
 		// NOT THE FIRST CALLER'S CONTEXT ALONE: the learn is shared, and that caller
 		// going away must not fail every other waiting on it. Each caller still
 		// waits only as long as its own context lets it.
-		shared := p.group.DoChan(asOf.UTC().Format(time.RFC3339), func() (any, error) {
+		shared := p.group.DoChan(asOf.UTC().Format(time.RFC3339), func() (result any, err error) {
+			// A PANIC HERE IS RECOVERED HERE: singleflight raises a panic from a read
+			// with waiters on a goroutine of its own, which nothing recovers.
+			defer func() {
+				if r := recover(); r != nil {
+					result, err = nil, fmt.Errorf("app: learning the runtime priors panicked: %v", r)
+				}
+			}()
+
 			learn, cancel := context.WithTimeout(context.WithoutCancel(ctx), priorsBudget)
 			defer cancel()
 
-			return p.a.RuntimePriorsAsOf(learn, asOf)
+			learned, err := p.a.RuntimePriorsAsOf(learn, asOf)
+			if err != nil {
+				return nil, err
+			}
+
+			// KEPT BY THE LEARN ITSELF, not by a caller that waited for it: when every
+			// caller has gone, the learn is still what the next one wants.
+			p.keep(asOf, learned)
+
+			return learned, nil
 		})
 
 		var got singleflight.Result
@@ -380,18 +397,22 @@ func (p *priorsCache) at(ctx context.Context) jobrecord.Priors {
 
 		learned, _ := got.Val.(*alloc.RuntimePriors)
 
-		p.mu.Lock()
-		defer p.mu.Unlock()
-
-		if _, ok := p.held[asOf]; !ok {
-			p.held[asOf] = learned
-			p.order = append(p.order, asOf)
-			if len(p.order) > priorsKept {
-				delete(p.held, p.order[0])
-				p.order = p.order[1:]
-			}
-		}
-
 		return learned, nil
+	}
+}
+
+// keep holds what was learned as of asOf, dropping the oldest past priorsKept.
+func (p *priorsCache) keep(asOf time.Time, learned *alloc.RuntimePriors) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if _, ok := p.held[asOf]; ok {
+		return
+	}
+	p.held[asOf] = learned
+	p.order = append(p.order, asOf)
+	if len(p.order) > priorsKept {
+		delete(p.held, p.order[0])
+		p.order = p.order[1:]
 	}
 }

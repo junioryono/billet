@@ -323,6 +323,14 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 		}
 	}
 
+	// A NAME WITH A NO-BREAK SPACE BEFORE IT IS ANOTHER COOKIE, whatever a host
+	// that set it meant by it.
+	spoof := httptest.NewRequest(http.MethodGet, "/", nil)
+	spoof.Header.Set("Cookie", " __Host-billet-session=attacker")
+	if _, token := c.SessionToken(spoof); token || c.SessionPresented(spoof) {
+		t.Errorf("a name behind a no-break space was read as the session cookie")
+	}
+
 	for origins, want := range map[string]bool{"https://b.example": true, "https://B.example": true,
 		"https://evil.example": false, "null": false, "": false} {
 		r := httptest.NewRequest(http.MethodPost, "/", nil)

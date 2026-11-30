@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
+	"golang.org/x/sync/singleflight"
 )
 
 // fakeIssuer is an OpenID Connect issuer over TLS: a discovery document, a key
@@ -445,6 +446,12 @@ func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
 		t.Errorf("a token naming a key of a curve this package does not verify with: %v; want refused", err)
 	}
 
+	// A TOKEN NAMING NO KEY, BESIDE A KEY THAT DID NOT PARSE, could mean that one.
+	if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "", claimsAt(f, now), good),
+		now); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("a token naming no key beside one that does not parse: %v; want could-not-tell", err)
+	}
+
 	// AN EC KEY THAT DOES NOT SAY ITS CURVE says nothing of whether it is one this
 	// package verifies with.
 	f.setKeys(map[string]string{"kty": "EC", "kid": "nocurve", "x": "AA", "y": "AA"})
@@ -461,5 +468,49 @@ func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
 	if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "broken", claimsAt(f, later), good),
 		later); err != nil {
 		t.Errorf("the key once the issuer repaired it, a minute on: %v", err)
+	}
+}
+
+// A PANIC IN A SHARED READ IS COULD-NOT-TELL FOR EVERY WAITER, never a panic on
+// singleflight's own goroutine, which would end the process.
+func TestAPanicInASharedReadIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	var g singleflight.Group
+	read := recovered(func() (any, error) { panic("a malformed answer") })
+	first, second := g.DoChan("k", read), g.DoChan("k", read)
+	for _, got := range []singleflight.Result{<-first, <-second} {
+		if !errors.Is(got.Err, ErrUnavailable) {
+			t.Errorf("a waiter got %v; want could-not-tell", got.Err)
+		}
+	}
+}
+
+// EACH KEY OF A SET IS ONE OF THREE THINGS: one this package verifies with, one
+// of a kind it does not use, or one that does not parse, named when its name can
+// be read. Nothing that does not parse is mistaken for a kind not used.
+func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
+	t.Parallel()
+
+	for raw, want := range map[string]struct {
+		kid     string
+		verdict jwkVerdict
+	}{
+		`null`:                            {"", jwkMalformed},
+		`[]`:                              {"", jwkMalformed},
+		`{"kid":7,"kty":"RSA"}`:           {"", jwkMalformed},
+		`{"kid":"a"}`:                     {"a", jwkMalformed},
+		`{"kid":"a","kty":"EC","x":"AA"}`: {"a", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"","e":"AQAB"}`: {"a", jwkMalformed},
+		`{"kid":"a","kty":"RSA","use":7}`:           {"a", jwkMalformed},
+		`{"kid":"a","use":"enc","kty":"RSA","n":7}`: {"", jwkIgnored},
+		`{"kid":"a","kty":"oct","k":"AA"}`:          {"", jwkIgnored},
+		`{"kid":"a","kty":"EC","crv":"P-384"}`:      {"", jwkIgnored},
+		`{"kid":"a","kty":"OKP","crv":"X25519"}`:    {"", jwkIgnored},
+	} {
+		kid, _, verdict := parseJWK(json.RawMessage(raw))
+		if kid != want.kid || verdict != want.verdict {
+			t.Errorf("%s: kid %q, verdict %d; want %q, %d", raw, kid, verdict, want.kid, want.verdict)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -347,7 +348,17 @@ func (s *Server) recheck(ctx context.Context, row *Session, l *live, now time.Ti
 	// NOT THE REQUEST'S CONTEXT ALONE: the read is shared, and one caller going
 	// away must not fail the others waiting on it. Each caller still waits only
 	// as long as its own context lets it.
-	shared := s.sf.DoChan(row.ID, func() (any, error) {
+	shared := s.sf.DoChan(row.ID, func() (result any, err error) {
+		// A PANIC HERE IS RECOVERED HERE: singleflight raises a panic from a read
+		// with waiters on a goroutine of its own, which nothing recovers, so one
+		// bad answer from GitHub would end the control plane.
+		defer func() {
+			if p := recover(); p != nil {
+				s.opts.Log.Error("a recheck panicked", "session", row.ID, "panic", fmt.Sprint(p))
+				result, err = refuseUnavailable, nil
+			}
+		}()
+
 		read, cancel := context.WithTimeout(context.WithoutCancel(ctx), recheckBudget)
 		defer cancel()
 
