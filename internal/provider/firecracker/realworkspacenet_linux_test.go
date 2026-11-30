@@ -200,17 +200,20 @@ func (n *realWorkspaceNet) layers(t *testing.T, a *realWorkspace, target netip.A
 	// A CLEANUP RUNS AFTER THE TEST'S CONTEXT ENDS, and puts things back all the same.
 	lasting := context.WithoutCancel(t.Context())
 
+	// EACH PART PUT BACK WHATEVER BECAME OF THE OTHER.
 	putBack := func() error {
+		var errs []error
+
 		in := []string{"--net=" + a.net.ns.Path(), "--"}
 		if err := n.p.applyNamespaceRules(lasting, n.p.jailFor(a.name), a.res, rec, in); err != nil {
-			return fmt.Errorf("put the namespace's rules back: %w", err)
+			errs = append(errs, fmt.Errorf("put the namespace's rules back: %w", err))
 		}
 
 		if err := n.p.ensureHostRules(lasting); err != nil {
-			return fmt.Errorf("put the host's rules back: %w", err)
+			errs = append(errs, fmt.Errorf("put the host's rules back: %w", err))
 		}
 
-		return nil
+		return errors.Join(errs...)
 	}
 
 	verdict := egressVerdict(t, a.link.Host)
@@ -238,7 +241,10 @@ func (n *realWorkspaceNet) layers(t *testing.T, a *realWorkspace, target netip.A
 			t.Error(err)
 		}
 
-		if egressVerdict(t, a.link.Host) == "" {
+		switch now, err := egressVerdictOf(lasting, a.link.Host); {
+		case err != nil:
+			t.Errorf("could not tell whether A's list is on its veth: %v", err)
+		case now == "":
 			if err := reattach(); err != nil {
 				t.Errorf("put A's list back on its veth: %v", err)
 			}
@@ -302,12 +308,21 @@ func (n *realWorkspaceNet) layers(t *testing.T, a *realWorkspace, target netip.A
 func egressVerdict(t *testing.T, link string) string {
 	t.Helper()
 
-	ctx := context.WithoutCancel(t.Context())
+	verdict, err := egressVerdictOf(t.Context(), link)
+	if err != nil {
+		t.Fatal(err)
+	}
 
+	return verdict
+}
+
+// egressVerdictOf is egressVerdict for a caller that goes on after a failure, as a cleanup
+// does.
+func egressVerdictOf(ctx context.Context, link string) (string, error) {
 	out, err := exec.CommandContext(ctx, "nft", "-j", "list", "map", "inet", "billet_egress_routed",
 		"guests").Output()
 	if err != nil {
-		t.Fatalf("list the egress table's map: %v", err)
+		return "", fmt.Errorf("list the egress table's map: %w", err)
 	}
 
 	var listed struct {
@@ -319,7 +334,7 @@ func egressVerdict(t *testing.T, link string) string {
 	}
 
 	if err := json.Unmarshal(out, &listed); err != nil {
-		t.Fatalf("read the egress table's map: %v", err)
+		return "", fmt.Errorf("read the egress table's map: %w", err)
 	}
 
 	for _, entry := range listed.Nftables {
@@ -340,14 +355,14 @@ func egressVerdict(t *testing.T, link string) string {
 			}
 
 			if err := json.Unmarshal(elem[1], &v); err != nil || v.Jump == nil {
-				t.Fatalf("the egress table's verdict for %s is %s, not a jump", link, elem[1])
+				return "", fmt.Errorf("the egress table's verdict for %s is %s, not a jump", link, elem[1])
 			}
 
-			return "jump " + v.Jump.Target
+			return "jump " + v.Jump.Target, nil
 		}
 	}
 
-	return ""
+	return "", nil
 }
 
 // realWorkspace is one workspace made by the provider, and its stand-in guest.

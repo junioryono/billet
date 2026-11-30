@@ -40,6 +40,8 @@ type workspaceHost struct {
 	aliasErr error
 	// routes is what `ip -4 -j route show table all` lists; empty lists none.
 	routes string
+	// rules is what `ip -4 -j rule show` lists; empty lists a host's three defaults.
+	rules string
 	// kernel is the egress host's fake nft, which holds what the lists did.
 	kernel *egressKernel
 }
@@ -191,6 +193,14 @@ func (w *workspaceHost) answer(bin string, args []string) []byte {
 		}
 
 		return []byte(w.routes)
+	}
+
+	if bin == ipBinary && slices.Equal(args, []string{"-4", "-j", "rule", "show"}) {
+		if w.rules == "" {
+			return []byte(defaultRules)
+		}
+
+		return []byte(w.rules)
 	}
 
 	if bin != nftBinary || len(args) != 5 || args[1] != "list" {
@@ -761,6 +771,20 @@ func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
 		t.Errorf("a workspace still served was opened again: %v", opened)
 	}
 
+	// AND IT IS DIALLED THROUGH THE NAMESPACE NOW HELD, marked ready, not by opening its
+	// VMM's again for every dial.
+	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
+	if err != nil {
+		t.Fatalf("DialWorkspace to a recovered workspace: %v", err)
+	}
+
+	_ = conn.Close()
+
+	if _, _, dialed, _ := again.state(); len(dialed) != 1 || len(opened) != 1 {
+		t.Errorf("a recovered workspace was dialled %v with its VMM's namespace opened %v times; want once, through "+
+			"the namespace held", dialed, len(opened))
+	}
+
 	// A PID THAT CHANGED HANDS WHILE ITS NAMESPACE WAS OPENED IS NOT SERVED.
 	h.p.workspaces.drop(theInstance)
 
@@ -896,15 +920,20 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 		return func() (map[string][]netip.Prefix, error) { return devices, err }
 	}
 
-	// THE KERNEL'S ALIAS SAYS WHICH VETH IS BILLET'S: bw-3 is, bw-4 is somebody's, and
-	// bw-5's cannot be read. Nothing else is asked, a device not named as a veth least of
-	// all, so asking about one cannot be told.
+	// THE KERNEL'S ALIAS SAYS WHICH VETH IS BILLET'S: bw-3 is, bw-4 and bw-vpn are
+	// somebody's (bw-vpn carrying billet's alias on a name no veth has), bw-5's cannot be
+	// read, and bw-6 went since the addresses were read. Nothing else is asked, a device
+	// not named as a veth least of all, so asking about one cannot be told.
 	alias := func(name string) (string, bool, error) {
 		switch name {
 		case "bw-3":
 			return workspacenet.LinkAlias(theInstance), true, nil
 		case "bw-4":
 			return "somebody's own device", true, nil
+		case "bw-vpn":
+			return workspacenet.LinkAlias(theInstance), true, nil
+		case "bw-6":
+			return "", false, nil
 		}
 
 		return "", false, errors.New("permission denied")
@@ -922,21 +951,28 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 			"overlaps"},
 		"its own veth":   {pool, map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.12/30")}}, nil, ""},
 		"elsewhere":      {pool, map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("192.0.2.0/24")}}, nil, ""},
-		"could not tell": {pool, nil, errors.New("netlink: permission denied"), "could not tell"},
+		"could not tell": {pool, nil, errors.New("netlink: permission denied"), "could not tell whether node"},
 		"an IPv6 address only": {pool, map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("fd00::/8")}}, nil,
 			""},
-		// A NAME WITH THE PREFIX IS NOT A VETH OF BILLET'S BY THAT ALONE.
-		"a device named like one inside it": {
-			pool, map[string][]netip.Prefix{"bw-vpn": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "overlaps",
+		// A NAME WITH THE PREFIX IS NOT A VETH OF BILLET'S BY THAT ALONE, and the host's
+		// rules would catch it: refused, wherever its address is.
+		"a device named like one": {
+			pool, map[string][]netip.Prefix{"bw-vpn": {netip.MustParsePrefix("192.0.2.1/24")}}, nil, "rename it",
 		},
 		"somebody's bw-4 inside it": {
-			pool, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "overlaps",
+			pool, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "rename it",
 		},
 		"somebody's bw-4 outside it": {
-			pool, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("192.0.2.1/24")}}, nil, "",
+			pool, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("192.0.2.1/24")}}, nil, "rename it",
+		},
+		"somebody's bw-4, and no range": {
+			netip.Prefix{}, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "",
 		},
 		"a veth whose alias cannot be read": {
 			pool, map[string][]netip.Prefix{"bw-5": {netip.MustParsePrefix("10.77.0.20/30")}}, nil, "could not tell",
+		},
+		"a veth gone since its address was read": {
+			pool, map[string][]netip.Prefix{"bw-6": {netip.MustParsePrefix("10.200.0.24/30")}}, nil, "",
 		},
 		// A RANGE CHANGED OR REMOVED UNDER A RUNNING WORKSPACE.
 		"its veth outside it": {
@@ -947,8 +983,14 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 			netip.Prefix{}, map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.12/30")}}, nil,
 			"not set",
 		},
+		"no range, and its veth here with no address": {
+			netip.Prefix{}, map[string][]netip.Prefix{"bw-3": nil}, nil, "not set",
+		},
 		"no range, and nothing of billet's": {
 			netip.Prefix{}, map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.0/24")}}, nil, "",
+		},
+		"no range, and could not tell": {
+			netip.Prefix{}, nil, errors.New("netlink: permission denied"), "whether a workspace's veth is on this host",
 		},
 	} {
 		err := checkWorkspacePool(tc.pool, held(tc.devices, tc.err), alias)
@@ -962,28 +1004,76 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 	}
 }
 
+// defaultRules is a host's three rules of its own, as `ip -4 -j rule show` lists them.
+const defaultRules = `[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"},` +
+	`{"priority":32767,"src":"all","table":"default"}]`
+
 // A ROUTE IS JUDGED AS AN ADDRESS IS: one into the range is refused whatever table holds
-// it, while the default route and a workspace veth's own are not.
+// it, while a workspace veth's own, proved by its index's /30, is not; a catch-all is
+// refused only where a policy rule looks in its table before the main one.
 func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 	t.Parallel()
 
-	for routes, says := range map[string]string{
-		// THE DEFAULT, A VPN'S CATCH-ALL PAIR, A VETH'S OWN, AND ROUTES ELSEWHERE, a bare
-		// address among them: none is refused.
-		`[{"dst":"default","dev":"eth0"},{"dst":"0.0.0.0/1","dev":"tun0"},{"dst":"128.0.0.0/1","dev":"tun0"},` +
-			`{"dst":"10.77.0.4/30","dev":"bw-1"},{"dst":"192.0.2.0/24","dev":"eth0"},{"dst":"192.0.2.9","dev":"tun0"}]`: "",
-		`[{"dst":"default","dev":"eth0","table":"main"},{"dst":"0.0.0.0/1","dev":"tun0","table":"main"}]`: "",
-		`[{"dst":"10.0.0.0/8","dev":"mesh0","table":"65743"}]`:                                            "shadow",
-		// A CATCH-ALL OR A DEFAULT IN A TABLE A POLICY RULE MAY SELECT FIRST is refused.
-		`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`: "shadow",
-		`[{"dst":"default","dev":"wg0","table":"51820"}]`:  "shadow",
-		`[{"dst":"10.77.3.9","dev":"tun0"}]`:               "shadow",
-		`[{"dst":"a route","dev":"eth0"}]`:                 "could not tell",
+	const (
+		// wg-quick's full tunnel, as iproute2 6.1.0 lists it (measured 2026-11-30).
+		wgQuick = `[{"priority":0,"src":"all","table":"local"},` +
+			`{"priority":32764,"src":"all","table":"main","suppress_prefixlen":0},` +
+			`{"priority":32765,"not":null,"src":"all","fwmark":"0xca6c","table":"51820"},` +
+			`{"priority":32766,"src":"all","table":"main"}]`
+		// A cloud image's table per network card, chosen by that card's address.
+		perCard = `[{"priority":0,"src":"all","table":"local"},{"priority":10001,"src":"10.0.1.5","table":"10001"},` +
+			`{"priority":32766,"src":"all","table":"main"}]`
+		// The same rule for an address this host does not hold.
+		perOther = `[{"priority":10001,"src":"192.0.2.7","table":"10001"},{"priority":32766,"src":"all","table":"main"}]`
+		// A mesh's table, looked in for every packet before the main one.
+		mesh = `[{"priority":5270,"src":"all","table":"52"},{"priority":32766,"src":"all","table":"main"}]`
+		// A VRF's table, which only its devices reach: ip lists its rule with no table
+		// (iproute2 6.1.0, 2026-11-30).
+		vrf = `[{"priority":1000,"src":"all","l3mdev":null},{"priority":32766,"src":"all","table":"main"}]`
+		// A main lookup that sets a /30 aside decides nothing for a veth.
+		suppressed = `[{"priority":100,"src":"all","table":"main","suppress_prefixlen":30},` +
+			`{"priority":200,"src":"all","table":"100"},{"priority":32766,"src":"all","table":"main"}]`
+		// A rule by a selector this does not know is counted.
+		unknown = `[{"priority":100,"src":"all","ipproto":"tcp","table":"main"},{"priority":200,"src":"all",` +
+			`"table":"100"},{"priority":32766,"src":"all","table":"main"}]`
+	)
+
+	for name, tc := range map[string]struct{ routes, rules, says string }{
+		"the default, a VPN's catch-all pair, a veth's own and routes elsewhere": {
+			`[{"dst":"default","dev":"eth0"},{"dst":"0.0.0.0/1","dev":"tun0"},{"dst":"128.0.0.0/1","dev":"tun0"},` +
+				`{"dst":"10.77.0.4/30","dev":"bw-1"},{"dst":"10.77.0.5","dev":"bw-1","table":"local"},` +
+				`{"dst":"10.77.0.7","dev":"bw-1","table":"local"},{"dst":"192.0.2.0/24","dev":"eth0"},` +
+				`{"dst":"192.0.2.9","dev":"tun0"}]`, "", "",
+		},
+		"main named":                  {`[{"dst":"default","dev":"eth0","table":"main"}]`, "", ""},
+		"a mesh's range in its table": {`[{"dst":"10.0.0.0/8","dev":"mesh0","table":"65743"}]`, "", "shadow"},
+		"an address in the range":     {`[{"dst":"10.77.3.9","dev":"tun0"}]`, "", "shadow"},
+		"a route ip could not tell":   {`[{"dst":"a route","dev":"eth0"}]`, "", "could not tell"},
+		// A VETH'S OWN IS PROVED BY ITS /30, never by its device's name.
+		"a veth's route past its /30": {`[{"dst":"10.77.8.0/24","dev":"bw-1"}]`, "", "shadow"},
+		"a device named like a veth":  {`[{"dst":"10.77.0.4/30","dev":"bw-vpn"}]`, "", "shadow"},
+		// A CATCH-ALL IN ANOTHER TABLE, by the rules that look in it.
+		"wg-quick's full tunnel":            {`[{"dst":"default","dev":"wg0","table":"51820"}]`, wgQuick, ""},
+		"a card's table, by its address":    {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perCard, ""},
+		"a table by an address not held":    {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perOther, "before"},
+		"a mesh's exit, ahead of main":      {`[{"dst":"default","dev":"tailscale0","table":"52"}]`, mesh, "before"},
+		"a VPN's catch-all ahead of main":   {`[{"dst":"0.0.0.0/1","dev":"tun0","table":"52"}]`, mesh, "before"},
+		"a VRF's default":                   {`[{"dst":"default","dev":"vrf0","table":"10"}]`, vrf, ""},
+		"a main lookup setting a /30 aside": {`[{"dst":"default","dev":"eth1","table":"100"}]`, suppressed, "before"},
+		"an unknown selector":               {`[{"dst":"default","dev":"eth1","table":"100"}]`, unknown, "before"},
+		"through a device named like a veth": {
+			`[{"dst":"default","dev":"bw-vpn","table":"52"}]`, mesh, "before",
+		},
+		"rules ip could not tell": {`[]`, `[{"priority":`, "could not tell"},
+		"no rule looks in main":   {`[]`, `[{"priority":0,"src":"all","table":"local"}]`, "could not tell"},
 	} {
 		h := newHarness(t)
 		h.p.pool = netip.MustParsePrefix("10.77.0.0/18")
+		h.p.hostAddrs = func() (map[string][]netip.Prefix, error) {
+			return map[string][]netip.Prefix{"ens6": {netip.MustParsePrefix("10.0.1.5/24")}}, nil
+		}
 
-		w := &workspaceHost{aliases: map[string]string{}, routes: routes}
+		w := &workspaceHost{aliases: map[string]string{}, routes: tc.routes, rules: tc.rules}
 
 		h.mu.Lock()
 		h.answer = w.answer
@@ -992,10 +1082,10 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		err := h.p.checkPoolRoutes(t.Context())
 
 		switch {
-		case says == "" && err != nil:
-			t.Errorf("routes %s: checkPoolRoutes = %v, want none refused", routes, err)
-		case says != "" && (err == nil || !strings.Contains(err.Error(), says)):
-			t.Errorf("routes %s: checkPoolRoutes = %v, want a refusal saying %q", routes, err, says)
+		case tc.says == "" && err != nil:
+			t.Errorf("%s: checkPoolRoutes = %v, want none refused", name, err)
+		case tc.says != "" && (err == nil || !strings.Contains(err.Error(), tc.says)):
+			t.Errorf("%s: checkPoolRoutes = %v, want a refusal saying %q", name, err, tc.says)
 		}
 	}
 }
@@ -1117,8 +1207,13 @@ func TestAWorkspaceWhoseDHCPStoppedIsServedAgain(t *testing.T) {
 		t.Fatal("serving did not stop within 10s of its socket failing")
 	}
 
+	opened := 0
 	again := &fakeNS{path: "/proc/77/ns/net"}
-	h.p.openNS = func(int) (netNamespace, error) { return again, nil }
+	h.p.openNS = func(int) (netNamespace, error) {
+		opened++
+
+		return again, nil
+	}
 	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
 
 	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
@@ -1129,6 +1224,19 @@ func TestAWorkspaceWhoseDHCPStoppedIsServedAgain(t *testing.T) {
 
 	if closed, _, _, _ := ns.state(); !closed {
 		t.Error("the stopped DHCP's namespace is still held beside the new one")
+	}
+
+	// AND IT IS DIALLED THROUGH THE NAMESPACE NOW HELD, marked ready.
+	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
+	if err != nil {
+		t.Fatalf("DialWorkspace to a workspace served again: %v", err)
+	}
+
+	_ = conn.Close()
+
+	if _, _, dialed, _ := again.state(); len(dialed) != 1 || opened != 1 {
+		t.Errorf("a workspace served again was dialled %v with its VMM's namespace opened %d times; want once, "+
+			"through the namespace held", dialed, opened)
 	}
 }
 
@@ -1528,7 +1636,7 @@ func TestANamespaceIsNotDialledUntilItsGuestRuns(t *testing.T) {
 		if err == nil {
 			_ = conn.Close()
 			early = errors.New("a dial went through before the guest ran")
-		} else if !errors.Is(err, provider.ErrNotWorkspace) {
+		} else if !errors.Is(err, provider.ErrWorkspaceNotReady) {
 			early = err
 		}
 	}
@@ -1578,16 +1686,18 @@ func TestASweepOnANodeWithNoRangeDoesNothing(t *testing.T) {
 
 	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
 
-	if w.at("host rules") >= 0 {
-		t.Errorf("a node with no range put host rules in place: %q", w.events)
-	}
-
+	// THE NAMESPACE NOT OPENED AND NOT SERVED is what proves the sweep asked nothing: its
+	// host rules could not be put in place for no range whether it asked or not.
 	if _, listened, _, _ := again.state(); len(listened) != 0 {
 		t.Errorf("a node with no range served a workspace's DHCP on %v", listened)
 	}
 
 	if closed, _, _, _ := ns.state(); !closed {
 		t.Error("the dropped namespace is still held")
+	}
+
+	if w.at("host rules") >= 0 {
+		t.Errorf("a node with no range put host rules in place: %q", w.events)
 	}
 }
 
@@ -1618,5 +1728,47 @@ func TestADestroyThatFindsNoJailLetsTheNamespaceGo(t *testing.T) {
 
 	if del, gone := w.at("del bw-0"), w.at("namespace let go"); del < 0 || gone < 0 || del > gone {
 		t.Errorf("the veth was deleted at %d and the namespace let go at %d: %q", del, gone, w.events)
+	}
+}
+
+// A WORKSPACE HELD AND NOT MARKED READY IS DIALLED THROUGH ITS VMM'S NAMESPACE once that VMM
+// is proved, as an unwind that could not stop its VMM leaves one: a VMM in the namespace
+// proves the tap and every rule. Without the proof it is "not yet", never "not one".
+func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
+	t.Parallel()
+
+	h, _, held := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	h.p.workspaces.get(theInstance).ready.Store(false)
+
+	vmms := &fakeNS{path: "/proc/77/ns/net"}
+	h.p.openNS = func(int) (netNamespace, error) { return vmms, nil }
+
+	h.p.pidOwner = func(int, string) (bool, error) { return false, nil }
+
+	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotReady) {
+		t.Fatalf("DialWorkspace with no VMM proved = %v, want not ready", err)
+	}
+
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
+	if err != nil {
+		t.Fatalf("DialWorkspace with its VMM proved: %v", err)
+	}
+
+	_ = conn.Close()
+
+	if _, _, dialed, _ := vmms.state(); len(dialed) != 1 {
+		t.Errorf("the VMM's namespace was dialled %v, want once", dialed)
+	}
+
+	if _, _, dialed, _ := held.state(); len(dialed) != 0 {
+		t.Errorf("the namespace not marked ready was dialled %v", dialed)
 	}
 }

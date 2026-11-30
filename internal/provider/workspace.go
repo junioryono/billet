@@ -57,6 +57,10 @@ var ErrPortNotPermitted = errors.New("provider: the workspace does not permit a 
 // ErrNotWorkspace says the instance a dial named runs on no namespace of its own.
 var ErrNotWorkspace = errors.New("provider: the instance is not a workspace")
 
+// ErrWorkspaceNotReady says the instance is a workspace whose guest could not be proved
+// running behind its rules yet: not a "no", and asked again later.
+var ErrWorkspaceNotReady = errors.New("provider: the workspace is not running yet")
+
 // WorkspaceDialer is a backend that can open a connection to a workspace's guest,
 // the only way one is opened: the socket is made inside the workspace's own network
 // namespace, to a preview port, and nothing on the host or beyond it can reach the
