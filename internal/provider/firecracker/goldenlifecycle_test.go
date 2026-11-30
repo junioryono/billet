@@ -264,14 +264,17 @@ func TestARestoreTakesOnlyTrustedJobs(t *testing.T) {
 			s.Workload, s.JITConfig, s.Command = provider.WorkloadGoldenBuild, "", nil
 		},
 	} {
-		h := newHarness(t)
+		// AN UNTRUSTED BRIDGE, so a launch of untrusted work is one this node takes and
+		// only the restore's own rule refuses it.
+		h := newHarness(t, func(p *Provider) { p.cfg.UntrustedBridge = "br-untrusted" })
 		publish(t, h, "gold-1", 0o444)
 
 		spec := aRestoreSpec()
 		edit(&spec)
 
-		if _, err := h.p.Restore(t.Context(), spec, "gold-1", h.theEvidence(t)); err == nil {
-			t.Errorf("Restore of %s succeeded", name)
+		if _, err := h.p.Restore(t.Context(), spec, "gold-1", h.theEvidence(t)); err == nil ||
+			!strings.Contains(err.Error(), "only trusted work") && !strings.Contains(err.Error(), "is a golden build") {
+			t.Errorf("Restore of %s = %v, want the restore's own refusal", name, err)
 		}
 
 		if _, err := os.Lstat(h.p.jailFor(spec.Name).dir()); !errors.Is(err, os.ErrNotExist) {

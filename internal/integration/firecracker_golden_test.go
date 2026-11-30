@@ -93,8 +93,15 @@ func TestRealGoldenIsHeldSharedFetchedRestoredAndReclaimed(t *testing.T) {
 			t.Logf("reclaim the golden in cleanup: %v", err)
 		}
 
+		// THE PURGE IS THE NODE'S, over the whole pool's trash, so a pass can take
+		// minutes beside a production node's discards.
 		for range 30 {
-			if _, err := p.PurgeDiscarded(ctx); err == nil && !inTrash(t, cephCfg, ceph.GoldenPrefix+builderLease) {
+			purgeStarted := time.Now()
+
+			_, err := p.PurgeDiscarded(ctx)
+			if err == nil && !inTrash(ctx, t, cephCfg, ceph.GoldenPrefix+builderLease) {
+				t.Logf("the purge deleted the reclaimed golden in %s", time.Since(purgeStarted).Round(time.Second))
+
 				return
 			}
 
@@ -229,7 +236,7 @@ func TestRealGoldenIsHeldSharedFetchedRestoredAndReclaimed(t *testing.T) {
 		}
 	}
 
-	if !inTrash(t, cephCfg, ceph.GoldenPrefix+builderLease) {
+	if !inTrash(t.Context(), t, cephCfg, ceph.GoldenPrefix+builderLease) {
 		t.Error("the reclaimed golden is not in the cache pool's trash")
 	}
 }
@@ -252,11 +259,12 @@ func findGolden(t *testing.T, p *firecracker.Provider, builder string) provider.
 	return provider.GoldenDisk{Builder: builder}
 }
 
-// inTrash reports whether the cache pool's trash holds an image of that name.
-func inTrash(t *testing.T, cfg config.CephConfig, name string) bool {
+// inTrash reports whether the cache pool's trash holds an image of that name, asked on
+// ctx, which a cleanup gives as one t.Context() no longer is.
+func inTrash(ctx context.Context, t *testing.T, cfg config.CephConfig, name string) bool {
 	t.Helper()
 
-	out, err := exec.CommandContext(t.Context(), "rbd",
+	out, err := exec.CommandContext(ctx, "rbd",
 		cephArgs(cfg, "--format", "json", "trash", "ls", cfg.CachePool)...).Output()
 	if err != nil {
 		t.Fatalf("list the cache pool's trash: %v", err)

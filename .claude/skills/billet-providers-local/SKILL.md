@@ -31,6 +31,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The kernel is linked into each jail and stays root-owned.**
 - **Two defects survived every unit test and died on the first real launch**
 - **A restore loads paused, links its snapshot read-only, and is configured only by the jailer.**
+- **A golden is captured only from a golden build at its hold, and a fork is released only once it runs with its own metadata (#508).**
 - **A guest's network policy goes on its tap's name before the tap exists, and comes off only on proof it is gone.**
 - **A frame to a link-local MAC never reaches the bridge's prerouting hook, so no rule there sees it.**
 - **Replacing a drive writes its device back before the VMM answers, so a detach flushes first.**
