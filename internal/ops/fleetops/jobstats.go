@@ -20,6 +20,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/cloudenergy"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 // The ways `billet jobs stats` groups jobs.
@@ -391,7 +392,7 @@ func figuresOf(facts []alloc.JobFact) statsFigures {
 			// own source, totalled beside what hosts measured and never into it.
 			out.EnergyUnmeasured++
 			d, ran := f.Duration()
-			est, ok := energyEstimate(f.InstanceType, f.Usage, f.VCPU, d, ran)
+			est, ok := jobrecord.EnergyEstimate(f.InstanceType, f.Usage, f.VCPU, d, ran)
 			if !ok {
 				continue
 			}

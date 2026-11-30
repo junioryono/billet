@@ -761,9 +761,13 @@ linters:
         # of them also advising from it, labelled as the guest's (`billet jobs
         # rightsize`); the ledger and the plane carry the encoded report as opaque
         # bytes and never decode a guest number, so nothing they decide can rest on
-        # one. Tests may
-        # decode it anywhere. Measured at zero violations when it went in, with a
-        # denied import from internal/nodeplane and internal/state shown reported.
+        # one. internal/jobrecord decodes it too, because it builds the one job
+        # record `billet jobs show --json` prints and the control plane's API
+        # serves (ADR-034), and it shows the report labelled as the guest's and
+        # decides nothing from it; its own strict rule below keeps it to reads.
+        # Tests may decode it anywhere. Measured at zero violations when it went
+        # in, with a denied import from internal/nodeplane and internal/state
+        # shown reported.
         guestview:
           list-mode: lax
           files:
@@ -774,9 +778,38 @@ linters:
             - "!${config-path}/internal/node/**"
             - "!${config-path}/internal/ops/guest/**"
             - "!${config-path}/internal/ops/fleetops/**"
+            - "!${config-path}/internal/jobrecord/**"
           deny:
             - pkg: "github.com/junioryono/billet/internal/guestreport$"
               desc: "A guest report is the guest's own unverified view: only the agent, the node and the operator families that render it decode one; the ledger and the plane carry its bytes opaque."
+
+        # ONE JOB'S RECORD IS READ, NEVER WRITTEN. internal/jobrecord builds what
+        # `billet jobs show --json` prints and the control plane's API serves
+        # (ADR-034), from the allocator's reads, so it may name the allocator, the
+        # usage series, the guest's report it shows labelled as the guest's, the
+        # energy model and the one byte formatter, and nothing that could reach
+        # GitHub, a node or the command line.
+        jobrecord:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/jobrecord/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/alloc$
+            - github.com/junioryono/billet/internal/cloudenergy$
+            - github.com/junioryono/billet/internal/guestreport$
+            - github.com/junioryono/billet/internal/humanize$
+            - github.com/junioryono/billet/internal/usage$
+
+        # THE BYTE FORMATTER IS A LEAF. The command line and the job record both
+        # word a size through it: the standard library only.
+        humanize:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/humanize/**"
+          allow:
+            - $gostd
 
         # THE GUEST REPORT IS A LEAF. The agent in the guest, the node and the
         # operator commands all import it, so it imports nothing of billet's that

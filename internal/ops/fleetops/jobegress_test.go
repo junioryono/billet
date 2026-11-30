@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/state"
 )
 
@@ -26,7 +27,7 @@ func aListedEgress() *alloc.RecordedEgress {
 	}}
 }
 
-func renderedEgress(e jobEgress, rec alloc.JobRecord) string {
+func renderedEgress(e jobrecord.Egress, rec alloc.JobRecord) string {
 	var out bytes.Buffer
 	renderEgress(&out, e, rec)
 
@@ -36,7 +37,7 @@ func renderedEgress(e jobEgress, rec alloc.JobRecord) string {
 func TestAListedJobSaysWhatItWasRefused(t *testing.T) {
 	t.Parallel()
 
-	out := renderedEgress(jobEgress{row: aListedEgress()}, alloc.JobRecord{})
+	out := renderedEgress(jobrecord.Egress{Row: aListedEgress()}, alloc.JobRecord{})
 
 	for _, want := range []string{
 		"egress     listed:",
@@ -59,7 +60,7 @@ func TestAnOpenJobDoesNotReadAsARefusedOne(t *testing.T) {
 	t.Parallel()
 
 	row := &alloc.RecordedEgress{JobEgress: alloc.JobEgress{Queries: 7}}
-	out := renderedEgress(jobEgress{row: row}, alloc.JobRecord{})
+	out := renderedEgress(jobrecord.Egress{Row: row}, alloc.JobRecord{})
 
 	if !strings.Contains(out, "egress     open:") || !strings.Contains(out, "queries    7 asked") {
 		t.Errorf("an open job says:\n%s", out)
@@ -79,17 +80,17 @@ func TestAnOpenJobDoesNotReadAsARefusedOne(t *testing.T) {
 func TestAJobWithNoEgressReportSaysWhy(t *testing.T) {
 	t.Parallel()
 
-	if out := renderedEgress(jobEgress{}, alloc.JobRecord{}); !strings.Contains(out, "no report recorded") {
+	if out := renderedEgress(jobrecord.Egress{}, alloc.JobRecord{}); !strings.Contains(out, "no report recorded") {
 		t.Errorf("no report says:\n%s", out)
 	}
 
-	unreadable := jobEgress{unreadable: "the ledger's row could not be read: \"bad\""}
+	unreadable := jobrecord.Egress{Unreadable: "the ledger's row could not be read: \"bad\""}
 	if out := renderedEgress(unreadable, alloc.JobRecord{}); !strings.Contains(out, "could not be read") {
 		t.Errorf("an unreadable row says:\n%s", out)
 	}
 
 	retired := alloc.JobRecord{DetailRetiredAt: "2026-11-01T00:00:00Z"}
-	if out := renderedEgress(jobEgress{}, retired); !strings.Contains(out, "retired 2026-11-01") {
+	if out := renderedEgress(jobrecord.Egress{}, retired); !strings.Contains(out, "retired 2026-11-01") {
 		t.Errorf("a retired row says:\n%s", out)
 	}
 }
@@ -100,14 +101,14 @@ func TestAnIncompleteReportSaysItIsALowerBound(t *testing.T) {
 	row := aListedEgress()
 	row.Incomplete = true
 
-	if out := renderedEgress(jobEgress{row: row}, alloc.JobRecord{}); !strings.Contains(out, "lower bound") {
+	if out := renderedEgress(jobrecord.Egress{Row: row}, alloc.JobRecord{}); !strings.Contains(out, "lower bound") {
 		t.Errorf("an incomplete report says:\n%s", out)
 	}
 
 	row = aListedEgress()
 	row.DeniedPackets, row.OutsideResolverPackets, row.Denied = 0, 0, nil
 
-	if out := renderedEgress(jobEgress{row: row}, alloc.JobRecord{}); !strings.Contains(out, "no packets refused") {
+	if out := renderedEgress(jobrecord.Egress{Row: row}, alloc.JobRecord{}); !strings.Contains(out, "no packets refused") {
 		t.Errorf("a job denied nothing says:\n%s", out)
 	}
 }
@@ -125,7 +126,7 @@ func TestDestinationsCarryTheirNamesWhenAResolverWatched(t *testing.T) {
 
 	var named bytes.Buffer
 
-	renderDestinations(&named, d, jobEgress{row: aListedEgress()}.names())
+	renderDestinations(&named, d, jobrecord.Egress{Row: aListedEgress()}.Names())
 
 	lines := strings.Split(named.String(), "\n")
 
@@ -155,7 +156,7 @@ func TestDestinationsCarryTheirNamesWhenAResolverWatched(t *testing.T) {
 
 	var unwatched bytes.Buffer
 
-	renderDestinations(&unwatched, d, jobEgress{}.names())
+	renderDestinations(&unwatched, d, jobrecord.Egress{}.Names())
 
 	if strings.Contains(unwatched.String(), "no known name") || strings.Contains(unwatched.String(), "best effort") {
 		t.Errorf("a job nothing watched has a names column:\n%s", unwatched.String())
@@ -168,10 +169,10 @@ func TestTheJobPageCarriesNamesAndRefusals(t *testing.T) {
 	m := &alloc.RecordedUsage{JobUsage: alloc.JobUsage{Destinations: &alloc.JobDestinations{
 		Destinations: []alloc.JobDestination{{Addr: "198.51.100.1", SentBytes: 1, Connections: 1}},
 	}}}
-	network := jobEgress{row: aListedEgress()}
+	network := jobrecord.Egress{Row: aListedEgress()}
 
 	page := jobPageOf(alloc.JobRecord{LeaseID: "l1"}, m, jobSteps{none: "x"}, nil, "no series")
-	page.Destinations = destinationsSection(alloc.JobRecord{}, m, network.names())
+	page.Destinations = destinationsSection(alloc.JobRecord{}, m, network.Names())
 	page.Egress = egressFields(network, alloc.JobRecord{})
 
 	var out bytes.Buffer
@@ -191,9 +192,9 @@ func TestTheJobPageCarriesNamesAndRefusals(t *testing.T) {
 func TestTheJSONRecordCarriesTheReportOrSaysWhyNot(t *testing.T) {
 	t.Parallel()
 
-	decode := func(network jobEgress) map[string]any {
+	decode := func(network jobrecord.Egress) map[string]any {
 		var out bytes.Buffer
-		if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, nil, nil, "", nil, network, jobTests{}, nil); err != nil {
+		if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, nil, nil, "", nil, network, jobrecord.Tests{}, nil); err != nil {
 			t.Fatal(err)
 		}
 
@@ -205,12 +206,12 @@ func TestTheJSONRecordCarriesTheReportOrSaysWhyNot(t *testing.T) {
 		return got
 	}
 
-	report, ok := decode(jobEgress{row: aListedEgress()})["egress"].(map[string]any)
+	report, ok := decode(jobrecord.Egress{Row: aListedEgress()})["egress"].(map[string]any)
 	if !ok || report["node"] != "epyc-1" || report["listed"] != true || report["denied_packets"] != float64(9) {
 		t.Fatalf("egress = %+v", report)
 	}
 
-	none := decode(jobEgress{})
+	none := decode(jobrecord.Egress{})
 	if value, present := none["egress"]; !present || value != nil {
 		t.Fatalf("no report: egress is %v, present %v; want a null, never a report of zeros", value, present)
 	}
@@ -219,7 +220,7 @@ func TestTheJSONRecordCarriesTheReportOrSaysWhyNot(t *testing.T) {
 		t.Fatal("a job with no report says its row was unreadable")
 	}
 
-	unreadable := decode(jobEgress{unreadable: "bad"})
+	unreadable := decode(jobrecord.Egress{Unreadable: "bad"})
 	if unreadable["egress"] != nil || unreadable["egress_unreadable"] != "bad" {
 		t.Fatalf("unreadable = %+v", unreadable)
 	}

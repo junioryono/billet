@@ -14,6 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/usage"
 )
@@ -61,7 +62,7 @@ func readJobSteps(ctx context.Context, cfgPath string, a *alloc.Allocator, rec a
 		return out
 	}
 
-	out.timeline, out.unaligned = jobTimeline(ctx, a, rec, measured)
+	out.timeline, out.unaligned = jobrecord.Timeline(ctx, a, rec, measured)
 
 	ctx, cancel := context.WithTimeout(ctx, stepsReadLimit)
 	defer cancel()
@@ -73,34 +74,6 @@ func readJobSteps(ctx context.Context, cfgPath string, a *alloc.Allocator, rec a
 	out.job, out.err = records.RunnerJob(ctx, owner, repository, rec.StartedRun(), out.runner)
 
 	return out
-}
-
-// jobTimeline is a lease's stored series on the host's clock, or why there is
-// none.
-func jobTimeline(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, measured *alloc.RecordedUsage,
-) (*usage.Timeline, string) {
-	if measured == nil {
-		return nil, "no usage report was recorded"
-	}
-	series, err := a.LeaseUsageSeries(ctx, rec.LeaseID)
-	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound) && rec.DetailRetiredAt != "":
-		return nil, detailRetired(rec)
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return nil, "the usage report came with no series"
-	case err != nil:
-		return nil, "the usage series could not be read: " + strconv.Quote(err.Error())
-	}
-	tl, err := usage.TimelineOf(series.Codec, series.Data)
-	switch {
-	case errors.Is(err, usage.ErrNoClock):
-		return nil, "the series was recorded without its start on the host's clock (by a node, or for a " +
-			"control plane, older than wire 28), so no step can be placed on it"
-	case err != nil:
-		return nil, "the usage series could not be decoded: " + strconv.Quote(err.Error())
-	}
-
-	return &tl, ""
 }
 
 // renderSteps writes the steps section of a job's report.

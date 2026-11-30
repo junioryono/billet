@@ -10,6 +10,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 // bufferedEnv is an env whose output a test reads.
@@ -103,7 +104,7 @@ func TestTheJobsJSONRecordCarriesItsWholeLife(t *testing.T) {
 	}
 
 	var out bytes.Buffer
-	if err := renderJobJSON(&out, rec, nil, nil, "", nil, jobEgress{}, jobTests{}, nil); err != nil {
+	if err := renderJobJSON(&out, rec, nil, nil, "", nil, jobrecord.Egress{}, jobrecord.Tests{}, nil); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	var got jobJSON
@@ -112,7 +113,7 @@ func TestTheJobsJSONRecordCarriesItsWholeLife(t *testing.T) {
 	}
 
 	want := jobJSON{
-		Lease: rec.LeaseID, RunID: 600, GitHubRunID: 700, Tests: testsJSON{Notice: guestBanner},
+		Lease: rec.LeaseID, RunID: 600, GitHubRunID: 700, Tests: jobrecord.TestsJSON{Notice: jobrecord.GuestBanner},
 		LaunchedAt: "t-launched", RegisteredAt: "t-registered", CustodyAt: "t-custody",
 		TeardownAt: "t-teardown", QuarantinedAt: "t-quarantined", RunnerID: 91,
 		LaunchIncarnation: "process-launch", HolderIncarnation: "process-held",

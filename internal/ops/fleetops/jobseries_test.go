@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/usage"
 )
 
@@ -85,14 +86,14 @@ func TestManyGapsAreListedToABound(t *testing.T) {
 	t.Parallel()
 
 	tl := &usage.Timeline{First: pageStart}
-	for i := range int64(2 * (maxGapsListed + 10)) {
+	for i := range int64(2 * (jobrecord.MaxGapsListed + 10)) {
 		p := usage.Point{OffsetMillis: i * 1000}
 		if i%2 == 1 {
 			p.Gap = usage.GapSlowRead
 		}
 		tl.Points = append(tl.Points, p)
 	}
-	gaps := maxGapsListed + 10
+	gaps := jobrecord.MaxGapsListed + 10
 
 	var out bytes.Buffer
 	renderSeries(&out, tl, "", &alloc.RecordedUsage{})
@@ -103,10 +104,10 @@ func TestManyGapsAreListedToABound(t *testing.T) {
 		t.Errorf("the text does not count the rest as %q:\n%s", want, out.String())
 	}
 
-	s := seriesJSONOf(tl)
-	if len(s.Gaps) != maxGapsListed || s.GapsMore != 10 || s.UnseenMillis != int64(gaps)*1000 {
+	s := jobrecord.SeriesJSONOf(tl)
+	if len(s.Gaps) != jobrecord.MaxGapsListed || s.GapsMore != 10 || s.UnseenMillis != int64(gaps)*1000 {
 		t.Errorf("the record lists %d gaps, %d more, %d ms unseen; want %d, 10 and %d", len(s.Gaps), s.GapsMore,
-			s.UnseenMillis, maxGapsListed, gaps*1000)
+			s.UnseenMillis, jobrecord.MaxGapsListed, gaps*1000)
 	}
 }
 
@@ -117,31 +118,31 @@ func TestTheJSONRecordAndItsWindowListTheGaps(t *testing.T) {
 
 	tl := run15()
 	measured := &alloc.RecordedUsage{JobUsage: exampleUsage(exampleSeries())}
-	w := window{from: tl.First.Add(5500 * time.Millisecond), to: tl.First.Add(9 * time.Second)}
+	w := jobrecord.Window{From: tl.First.Add(5500 * time.Millisecond), To: tl.First.Add(9 * time.Second)}
 
 	var out bytes.Buffer
-	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, tl, "", nil, jobEgress{}, jobTests{},
-		windowJSONOf(tl, "", w)); err != nil {
+	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, tl, "", nil, jobrecord.Egress{}, jobrecord.Tests{},
+		jobrecord.WindowJSONOf(tl, "", w)); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	var got struct {
 		Usage struct {
-			Series *seriesJSON `json:"series"`
+			Series *jobrecord.SeriesJSON `json:"series"`
 		} `json:"usage"`
-		Window *windowJSON `json:"window"`
+		Window *jobrecord.WindowJSON `json:"window"`
 	}
 	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 		t.Fatalf("decode: %v\n%s", err, out.String())
 	}
 	s := got.Usage.Series
 	if s == nil || s.Samples != 10 || s.First != "2026-10-15T08:50:27.129Z" || s.UnseenMillis != 2000 ||
-		len(s.Gaps) != 1 || s.Gaps[0] != (gapJSON{From: "2026-10-15T08:50:32.129Z", To: "2026-10-15T08:50:34.129Z",
+		len(s.Gaps) != 1 || s.Gaps[0] != (jobrecord.GapJSON{From: "2026-10-15T08:50:32.129Z", To: "2026-10-15T08:50:34.129Z",
 		Millis: 2000, Cause: "failed_read"}) {
 		t.Errorf("usage.series = %+v", s)
 	}
 	win := got.Window
 	if win == nil || win.Usage == nil || len(win.Gaps) != 1 ||
-		win.Gaps[0] != (gapJSON{From: "2026-10-15T08:50:32.629Z", To: "2026-10-15T08:50:34.129Z", Millis: 1500,
+		win.Gaps[0] != (jobrecord.GapJSON{From: "2026-10-15T08:50:32.629Z", To: "2026-10-15T08:50:34.129Z", Millis: 1500,
 			Cause: "failed_read"}) {
 		t.Fatalf("window = %+v", win)
 	}
@@ -155,8 +156,8 @@ func TestTheJSONRecordAndItsWindowListTheGaps(t *testing.T) {
 	seen := run15()
 	seen.Points[6].Gap = usage.GapNone
 	out.Reset()
-	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, seen, "", nil, jobEgress{}, jobTests{},
-		windowJSONOf(seen, "", w)); err != nil {
+	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, seen, "", nil, jobrecord.Egress{}, jobrecord.Tests{},
+		jobrecord.WindowJSONOf(seen, "", w)); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	whole := decodeRecord(t, out.Bytes())
@@ -172,7 +173,7 @@ func TestTheJSONRecordAndItsWindowListTheGaps(t *testing.T) {
 	// AND ONE THAT CANNOT TELL SAYS NULL, AND WHY.
 	out.Reset()
 	if err := renderJobJSON(&out, alloc.JobRecord{LeaseID: "l1"}, measured, nil, "the usage report came with "+
-		"no series", nil, jobEgress{}, jobTests{}, windowJSONOf(nil, "the usage report came with no series", w)); err != nil {
+		"no series", nil, jobrecord.Egress{}, jobrecord.Tests{}, jobrecord.WindowJSONOf(nil, "the usage report came with no series", w)); err != nil {
 		t.Fatalf("renderJobJSON: %v", err)
 	}
 	whole = decodeRecord(t, out.Bytes())

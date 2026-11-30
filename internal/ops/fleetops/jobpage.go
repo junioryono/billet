@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/usage"
 )
 
@@ -163,15 +164,15 @@ type pageDestination struct {
 // steps readJobSteps learned. The series is the one the steps were placed on;
 // when no step was asked about, it is read here for the charts.
 func buildJobPage(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, measured *alloc.RecordedUsage,
-	steps jobSteps, guest *jobGuest, network jobEgress,
+	steps jobSteps, guest *jobrecord.Guest, network jobrecord.Egress,
 ) jobPage {
 	tl, unaligned := steps.timeline, steps.unaligned
 	if steps.none != "" {
-		tl, unaligned = jobTimeline(ctx, a, rec, measured)
+		tl, unaligned = jobrecord.Timeline(ctx, a, rec, measured)
 	}
 	page := jobPageOf(rec, measured, steps, tl, unaligned)
 	page.Guest = guestSection(guest, rec, measured, steps, page.Charts)
-	page.Destinations = destinationsSection(rec, measured, network.names())
+	page.Destinations = destinationsSection(rec, measured, network.Names())
 	page.Egress = egressFields(network, rec)
 
 	return page
@@ -179,12 +180,12 @@ func buildJobPage(ctx context.Context, a *alloc.Allocator, rec alloc.JobRecord, 
 
 // guestSection is the page's guest section: the text report's, and the guest's
 // memory drawn on the host's charts' axis.
-func guestSection(guest *jobGuest, rec alloc.JobRecord, measured *alloc.RecordedUsage, steps jobSteps,
+func guestSection(guest *jobrecord.Guest, rec alloc.JobRecord, measured *alloc.RecordedUsage, steps jobSteps,
 	charts pageCharts,
 ) guestView {
 	v := retiredGuest(guestViewOf(guest, measured, steps), guest, rec)
 	if v.HasReport {
-		v.Chart = guestMemoryChart(charts, rec, measured, guest.report)
+		v.Chart = guestMemoryChart(charts, rec, measured, guest.Report)
 	}
 
 	return v
@@ -213,7 +214,7 @@ func jobPageOf(rec alloc.JobRecord, measured *alloc.RecordedUsage, steps jobStep
 	page.Identity = identityFields(rec)
 
 	page.Usage = usageSection(measured)
-	if e, ok := recordEnergyEstimate(rec, measured); ok {
+	if e, ok := jobrecord.RecordEnergyEstimate(rec, measured); ok {
 		label := "energy"
 		if measured != nil {
 			label = "estimated"
@@ -293,7 +294,7 @@ func orKept(rec alloc.JobRecord) string {
 		return "kept"
 	}
 
-	return detailRetired(rec)
+	return jobrecord.DetailRetired(rec)
 }
 
 // collect is a line function, as renderJob's sections take, that keeps each
@@ -485,7 +486,7 @@ func destinationsSection(rec alloc.JobRecord, m *alloc.RecordedUsage, names map[
 	case m == nil:
 		return pageDestinations{Why: "No usage report was recorded."}
 	case m.Destinations == nil && rec.DetailRetiredAt != "":
-		return pageDestinations{Why: "Destinations " + detailRetired(rec) + "."}
+		return pageDestinations{Why: "Destinations " + jobrecord.DetailRetired(rec) + "."}
 	case m.Destinations == nil:
 		return pageDestinations{Why: "Destinations not measured (node.monitoring.flows, on a firecracker node)."}
 	}
