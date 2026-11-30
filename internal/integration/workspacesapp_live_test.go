@@ -46,7 +46,7 @@ import (
 //	BILLET_LIVE_WORKSPACES_REPO=owner/a \
 //	BILLET_LIVE_WORKSPACES_OTHER_REPO=owner/b \
 //	BILLET_LIVE_WORKSPACES_WRITER=login-with-write \
-//	BILLET_LIVE_WORKSPACES_READER=login-with-read \
+//	BILLET_LIVE_WORKSPACES_READER=login-with-read \   (optional)
 //	BILLET_LIVE_REPORT_DIR=/tmp/billet-workspaces-app \
 //	go test ./internal/integration/ -run TestLiveWorkspacesApp -v -count=1
 //
@@ -74,7 +74,9 @@ func TestLiveWorkspacesApp(t *testing.T) {
 
 	other := required("BILLET_LIVE_WORKSPACES_OTHER_REPO")
 	writer := required("BILLET_LIVE_WORKSPACES_WRITER")
-	reader := required("BILLET_LIVE_WORKSPACES_READER")
+	// OPTIONAL: a second account with read access is not always to hand, and the
+	// stranger below proves a user without write access is refused either way.
+	reader := os.Getenv("BILLET_LIVE_WORKSPACES_READER")
 
 	appID, err := strconv.ParseInt(required("BILLET_LIVE_WORKSPACES_APP_ID"), 10, 64)
 	if err != nil {
@@ -139,11 +141,15 @@ func TestLiveWorkspacesApp(t *testing.T) {
 		t.Fatalf("the writer %s was not proved: %v", writer, err)
 	}
 
-	_, err = prove(reader)
-	report.Reader = verdict(err)
+	if reader == "" {
+		report.Reader = "not measured: BILLET_LIVE_WORKSPACES_READER is unset"
+	} else {
+		_, err = prove(reader)
+		report.Reader = verdict(err)
 
-	if !errors.Is(err, github.ErrNoWriteAccess) {
-		t.Errorf("a user with read access was not refused for no write access: %v", err)
+		if !errors.Is(err, github.ErrNoWriteAccess) {
+			t.Errorf("a user with read access was not refused for no write access: %v", err)
+		}
 	}
 
 	_, err = prove("octocat")
