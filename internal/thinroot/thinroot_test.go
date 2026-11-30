@@ -805,3 +805,31 @@ func TestAFailedPoolsRefusalSaysItFailed(t *testing.T) {
 		t.Errorf("a launch on a failed pool answered %v", err)
 	}
 }
+
+// THE POOL IS FULL WHEN IT RAN OUT OF SPACE, ITS METADATA WENT READ-ONLY OR THE KERNEL
+// FAILED IT: each makes its guests' writes fail. A status that cannot be read is an
+// error, never a full pool, and a pool with room is not full.
+func TestTheRootPoolIsFullWhenItsGuestsWritesFail(t *testing.T) {
+	t.Parallel()
+
+	for status, full := range map[string]bool{
+		"0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024": true,
+		"0 2097152 thin-pool 1 10/4096 10/16384 - ro discard_passdown error_if_no_space - 1024":                   true,
+		"0 1 thin-pool Fail": true,
+		"0 2097152 thin-pool 1 10/4096 15000/16384 - rw discard_passdown error_if_no_space - 1024": false,
+	} {
+		h := newHarness(t)
+		h.host.status = status
+
+		got, err := h.disk.RootPoolFull(t.Context())
+		if err != nil || got != full {
+			t.Errorf("a pool reading %q is full %v, %v; want %v", status, got, err, full)
+		}
+	}
+
+	h := newHarness(t)
+	h.host.status = "not a status"
+	if full, err := h.disk.RootPoolFull(t.Context()); err == nil {
+		t.Errorf("an unreadable status answered full %v", full)
+	}
+}

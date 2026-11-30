@@ -105,6 +105,18 @@ func (d *Disk) roomForAnother(ctx context.Context) error {
 	return nil
 }
 
+// RootPoolFull reports whether the pool has run out of space, its metadata gone
+// read-only, or the kernel failed it: each makes its guests' writes fail, which the
+// provider stops them for (ADR-033). It reads the status without committing it.
+func (d *Disk) RootPoolFull(ctx context.Context) (bool, error) {
+	status, err := d.pool.Observe(ctx)
+	if err != nil {
+		return false, fmt.Errorf("thinroot: whether the root pool is full cannot be told: %w", err)
+	}
+
+	return status.OutOfSpace || status.ReadOnly || status.Failed, nil
+}
+
 // ResolveGeneration asks the store.
 func (d *Disk) ResolveGeneration(ctx context.Context, image, guestContract string) (string, error) {
 	return d.store.ResolveGeneration(ctx, image, guestContract)

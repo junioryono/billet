@@ -38,7 +38,19 @@ const (
 	// than observes, and it is recorded for the same reason the others are: the
 	// build went red, and only billet knows why.
 	DisruptionHeldPastLimit Disruption = "held-past-limit"
+	// DisruptionRootPoolFull means the node stopped the job because the pool its
+	// root disk was on ran out of space (ADR-033): a guest whose writes fail may go
+	// on to report success, so billet ends it rather than let it. No job fills a
+	// pool alone, since a volume holds at most its tier's capacity and launches stop
+	// past the pool's fill limit, so the cause is the node's, not the job's.
+	DisruptionRootPoolFull Disruption = "root-pool-full"
 )
+
+// RootPoolFullReason is the failure reason a node records for a job it stopped
+// because its root disk's pool ran out of space; alloc maps it to
+// DisruptionRootPoolFull. A provider names it on an interruption notice, which is
+// why it lives here rather than in alloc.
+const RootPoolFullReason = "billet:root-pool-full"
 
 // Valid reports whether this is a token billet may write.
 //
@@ -56,7 +68,7 @@ const (
 func (d Disruption) Valid() bool {
 	switch d {
 	case DisruptionNodeForgotten, DisruptionGuestAbsent, DisruptionReclaimed,
-		DisruptionHeldPastLimit:
+		DisruptionHeldPastLimit, DisruptionRootPoolFull:
 		return true
 	}
 

@@ -45,3 +45,5 @@ ADR-003 declined to run two snapshot implementations side by side for the same j
 - Root-disk writes leave the OSDs, which leaves them the caches; their wear and the IO stalls under jobs should fall by the root disks' share. #709's record is the before-and-after.
 - A node has a second storage implementation to keep correct: its pool's activation, its recovery after a crash, and its fill.
 - The drive is a consumable. Its wear is watched like the OSDs' (#949), and its replacement is a node drain.
+
+Built (#710): the stop is the Firecracker provider's interruption source, which names each guest once its disk reports the pool out of space, read-only or failed, with `billet:root-pool-full`; the node records it and tears the guest down, and the ledger's `root-pool-full` token joins the re-run causes ([ADR-029's amendment](adr-029-rerunning-disrupted-jobs.md#amendment-2026-11-30-a-full-root-pool-is-a-cause)).

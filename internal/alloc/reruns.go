@@ -21,7 +21,11 @@ import (
 // long held compute may live: a job that hangs or outlives it is ended by that
 // choice, and would be re-run to hang again. Not a force-destroy either, which
 // records no token: a person chose to end that job, and re-running it may undo why.
-var RerunCauses = [...]Disruption{DisruptionReclaimed, DisruptionGuestAbsent}
+//
+// DisruptionRootPoolFull IS ONE (ADR-033): the node stopped the job because its root
+// disk's pool ran out of space, which no job does alone (a volume holds at most its
+// tier's capacity, and launches stop past the pool's fill limit).
+var RerunCauses = [...]Disruption{DisruptionReclaimed, DisruptionGuestAbsent, DisruptionRootPoolFull}
 
 // RerunDecision is what became of a job's chance of a re-run. Closed in Go, for
 // the reason a Disruption is, and rendered verbatim where it is not recognised.
@@ -127,7 +131,7 @@ func (a *Allocator) RunRerunCandidates(ctx context.Context, repository string, r
 
 	err := a.db.View(ctx, func(q querier) error {
 		rows, err := state.ReadQueries(q).ListRerunCandidatesOfRun(ctx, ledgerdb.ListRerunCandidatesOfRunParams{
-			RunID: runID, Repo: repository, CauseOne: string(RerunCauses[0]), CauseTwo: string(RerunCauses[1]),
+			RunID: runID, Repo: repository, CauseOne: string(RerunCauses[0]), CauseTwo: string(RerunCauses[1]), CauseThree: string(RerunCauses[2]),
 			Succeeded: ResultSucceeded, BeforeResult: after.resultAt, BeforeLease: after.leaseID,
 			MaxRows: int64(limit),
 		})
@@ -188,7 +192,7 @@ func (a *Allocator) RerunCandidates(ctx context.Context, since time.Time, after 
 
 	err := a.db.View(ctx, func(q querier) error {
 		rows, err := state.ReadQueries(q).ListRerunCandidates(ctx, ledgerdb.ListRerunCandidatesParams{
-			CauseOne: string(RerunCauses[0]), CauseTwo: string(RerunCauses[1]),
+			CauseOne: string(RerunCauses[0]), CauseTwo: string(RerunCauses[1]), CauseThree: string(RerunCauses[2]),
 			Succeeded: ResultSucceeded, Since: ts(since.UTC()),
 			BeforeResult: after.resultAt, BeforeLease: after.leaseID, MaxRows: int64(limit),
 		})

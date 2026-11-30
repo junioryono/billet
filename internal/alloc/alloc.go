@@ -1987,6 +1987,8 @@ func disruptionFor(reason string, started bool) (Disruption, bool) {
 		return "", false
 	case HeldPastLimitReason:
 		return DisruptionHeldPastLimit, true
+	case RootPoolFullReason:
+		return DisruptionRootPoolFull, true
 	default:
 		return DisruptionReclaimed, true
 	}

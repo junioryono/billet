@@ -120,6 +120,9 @@ type Provider struct {
 	cfg   config.FirecrackerConfig
 	disk  RootDisk
 
+	// poolStops is the guests a full root pool has been answered for.
+	poolStops poolStops
+
 	// lifecycleGate stands in front of the host-wide flock inside this process: a
 	// launch or teardown takes one unit and List takes all of them. Its waiters are
 	// served in order, so a waiting List stops new launches, which flock alone does
