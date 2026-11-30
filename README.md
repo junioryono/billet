@@ -100,12 +100,12 @@ Pushes and pull requests run on your machine, in a fresh container each. `--acce
 | Backend | Runs on | Jobs at once | Boundary | Fork pull requests |
 |---|---|---|---|---|
 | `firecracker` | Linux with KVM and Ceph | as many as the host's vCPU and memory hold | a microVM under the jailer: its own kernel, chroot, uid, cgroup, seccomp | with a separate untrusted bridge |
-| `tart` | Apple Silicon | as many as the Mac's vCPU and memory hold, macOS guests two at a time (Apple's licence) | a VM under Apple's hypervisor; macOS or arm64 Linux guests | with softnet isolation |
+| `tart` | Apple Silicon | as many as the Mac's vCPU and memory hold; macOS guests also share the Mac's `macos_vm_limit` (default 2, Apple's licence) | a VM under Apple's hypervisor; macOS or arm64 Linux guests | with softnet isolation |
 | `docker` | anywhere with Docker | as many as the host's vCPU and memory hold | a container sharing the host kernel | refused; private repositories' pull requests only with `untrusted_isolation: shared-kernel` |
-| `ec2` | AWS | one instance per job, up to the tier's `max_concurrent` | one instance per job, destroyed with it | with a separate security group |
-| `codebuild` | AWS | one build per job, up to the fleet's or the account's limit | one build per job on managed hosts, Linux or Apple Silicon | refused |
+| `ec2` | AWS | one instance per job | one instance per job, destroyed with it | with a separate security group |
+| `codebuild` | AWS | one build per job, within the fleet's capacity or the account's concurrency quota | one build per job on managed hosts, Linux or Apple Silicon | refused |
 
-On your own machines a job takes its tier's vCPU and memory from the host, and billet starts another wherever the rest still fits, so one server runs many jobs side by side.
+On your own machines a job takes its tier's vCPU and memory from the host's budget, and billet starts another wherever that budget still fits one, so one server runs many jobs side by side. Every backend also holds each tier to its `max_concurrent` and the deployment's resource ceiling, and a job that is starting or being torn down still counts.
 
 Storage is a property of the site: a Ceph pool for Firecracker hosts, EBS snapshots with an S3 pointer for EC2. The ledger is SQLite on local disk by default, or PostgreSQL when the controller should be rebuildable rather than restored.
 
@@ -117,7 +117,7 @@ Storage is a property of the site: a Ceph pool for Firecracker hosts, EBS snapsh
                                    ┌──────┴──────┐
                                    │    server   │  listeners · ledger · scheduler
                                    └──────┬──────┘
-                                          │  nodes dial out over mTLS
+                                          │  nodes dial out over mTLS (plain HTTP on loopback)
           ┌───────────────┬───────────────┼───────────────┬───────────────┐
           ▼               ▼               ▼               ▼               ▼
    ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐ ┌─────────────┐
