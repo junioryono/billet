@@ -32,8 +32,8 @@ type GoldenRootDisk interface {
 	// the host device.
 	CloneGolden(ctx context.Context, ref, name string) (string, error)
 	// GoldenNameFree answers nil when golden may be published, and
-	// provider.ErrGoldenInUse when a reclaimed golden of that name is still being
-	// removed; PublishRoot refuses the same, and this asks before a guest is paused.
+	// provider.ErrGoldenRetired for a name a reclaim retired; PublishRoot refuses the
+	// same, and this asks before a guest is paused.
 	GoldenNameFree(ctx context.Context, golden string) error
 }
 

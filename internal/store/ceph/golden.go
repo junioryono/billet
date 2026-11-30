@@ -27,6 +27,10 @@ var ErrNoSuchGolden = errors.New("the golden's system disk or its generation is 
 // an answer that could not tell.
 var ErrGoldenOpen = errors.New("the golden is still open, or its build may run again")
 
+// ErrGoldenRetired is a golden name a reclaim retired, which is never published again:
+// its build is captured under a new lease.
+var ErrGoldenRetired = errors.New("the golden's name was retired by a reclaim")
+
 // goldenMetaPrefix begins the metadata a golden's disk carries about who published
 // it, and goldenMetaKeys are the keys after it a publication may write.
 const goldenMetaPrefix = "billet.golden."
@@ -755,27 +759,56 @@ func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
 // published again, and its build is captured as a new lease. An answer that cannot
 // tell is refused.
 //
-// A GET ANSWERS ENOENT for a missing key and for a missing image alike, and both mean
-// no retirement: a reclaim takes the share lock, which makes that image, before it
-// retires a name.
+// A GET ANSWERS ENOENT for a missing key and for a missing image alike (imagemeta.go),
+// so the image is looked for in the pool's listing: there, the key is missing and the
+// name was never retired. Absent, as in a pool no reclaim has touched, or one whose
+// lock image an operator removed with every retirement on it, the trash is read for a
+// golden of that name a reclaim moved, which is the one a resume could still finish.
 func (c *Client) GoldenNameFree(ctx context.Context, golden string) error {
 	builder, _, ok := goldenBuilderOf(golden)
 	if !ok || !isLeaseID(builder) {
 		return fmt.Errorf("ceph: %s does not name a golden's disk", bounded(golden))
 	}
 
-	_, err := c.rbdCmd(ctx, false, "image-meta", "get", c.cfg.CachePool+"/"+goldenShareLockName,
-		reclaimedKey(builder))
+	lockImage := c.cfg.CachePool + "/" + goldenShareLockName
+	retired := fmt.Errorf("ceph: %w: the golden of lease %s was reclaimed, so %s is never published again; "+
+		"capture the build under a new lease", ErrGoldenRetired, builder, golden)
+
+	_, err := c.rbdCmd(ctx, false, "image-meta", "get", lockImage, reclaimedKey(builder))
 
 	switch {
 	case err == nil:
-		return fmt.Errorf("ceph: %w: a golden of this builder was reclaimed, so %s is never published again; "+
-			"capture a new build", ErrGoldenOpen, golden)
-	case isNoSuchFile(err):
-		return nil
-	default:
+		return retired
+	case !isNoSuchFile(err):
 		return fmt.Errorf("ceph: could not tell whether %s was reclaimed, so it is not published: %w", golden, err)
 	}
+
+	present, err := c.imageExists(ctx, lockImage)
+
+	switch {
+	case err != nil:
+		return fmt.Errorf("ceph: could not tell whether %s was reclaimed, so it is not published: %w", golden, err)
+	case present:
+		return nil
+	}
+
+	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
+	if err != nil {
+		return fmt.Errorf("ceph: could not tell whether %s was reclaimed, so it is not published: %w", golden, err)
+	}
+
+	var entries []cacheTrashImage
+	if err := json.Unmarshal(out, &entries); err != nil || entries == nil {
+		return fmt.Errorf("ceph: %s did not answer with a json trash list, so %s is not published", c.bin, golden)
+	}
+
+	for _, entry := range entries {
+		if entry.Name == golden {
+			return retired
+		}
+	}
+
+	return nil
 }
 
 // goldenBuilderAbsent answers nil only when the cache pool has no root disk for the

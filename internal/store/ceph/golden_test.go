@@ -3,6 +3,7 @@ package ceph
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -86,9 +87,9 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 	}
 
 	// THE KERNEL CLIENT IS KEPT (#394): every one changes an image the paused guest's
-	// device still has mapped, but the read of the name's retirement before them.
+	// device still has mapped, but the reads of the name's retirement before them.
 	for _, call := range f.calls {
-		if !slices.Contains(call, "get") && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
+		if !slices.Contains(call, "get") && subcommandOf(call) != "ls" && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
 			t.Errorf("%v may blocklist the kernel client that maps the clone", call)
 		}
 	}
@@ -541,12 +542,12 @@ func TestARetiredGoldenNameIsNeverPublishedAgain(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		reclaimed   bool
-		failOn      string
-		said        string
-		open, works bool
+		reclaimed      bool
+		failOn         string
+		said           string
+		retired, works bool
 	}{
-		"its name was retired":          {reclaimed: true, open: true, said: "never published again"},
+		"its name was retired":          {reclaimed: true, retired: true, said: "never published again"},
 		"its retirement cannot be read": {failOn: "image-meta get", said: "could not tell"},
 		"its name was never retired":    {works: true},
 	} {
@@ -569,12 +570,70 @@ func TestARetiredGoldenNameIsNeverPublishedAgain(t *testing.T) {
 			continue
 		}
 
-		if err == nil || errors.Is(err, ErrGoldenOpen) != tc.open || !strings.Contains(err.Error(), tc.said) {
+		if err == nil || errors.Is(err, ErrGoldenRetired) != tc.retired || errors.Is(err, ErrGoldenOpen) ||
+			!strings.Contains(err.Error(), tc.said) {
 			t.Errorf("PublishRoot when %s = %v, want %q", name, err, tc.said)
 		}
 
 		if callIndex(f, "snap create") >= 0 || callIndex(f, "rename") >= 0 {
 			t.Errorf("PublishRoot when %s went on to publish: %v", name, f.calls)
+		}
+	}
+}
+
+// A KEY MISSING FROM A LOCK IMAGE THAT IS THERE IS A NAME NEVER RETIRED; WITH NO LOCK
+// IMAGE, the trash decides: a reclaimed golden of that name there is retired still, as
+// one whose lock image an operator removed with every retirement on it would be, and
+// an empty pool's trash leaves the name free. A listing that cannot be read refuses.
+func TestARetirementLostWithItsLockImageIsReadFromTheTrash(t *testing.T) {
+	t.Parallel()
+
+	builder := testGolden[len(GoldenPrefix):]
+
+	for name, tc := range map[string]struct {
+		images, trash string
+		failLs        bool
+		retired, free bool
+		said          string
+	}{
+		"the lock image is there": {images: `["` + goldenShareLockName + `"]`, trash: `[{"id":"a","name":"` +
+			testGolden + `"}]`, free: true},
+		"no lock image, the golden in the trash": {images: `[]`, trash: `[{"id":"a","name":"` + testGolden + `"}]`,
+			retired: true, said: "lease " + builder},
+		"no lock image, an empty trash":      {images: `[]`, trash: `[]`, free: true},
+		"a pool listing that cannot be read": {failLs: true, trash: `[]`, said: "could not tell"},
+	} {
+		run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+			switch {
+			case slices.Contains(args, "get"):
+				return nil, errors.New("rbd: (2) No such file or directory")
+			case slices.Contains(args, "ls"):
+				if tc.failLs {
+					return nil, errors.New("rbd: (110) timed out")
+				}
+
+				return []byte(tc.images), nil
+			case slices.Contains(args, "trash"):
+				return []byte(tc.trash), nil
+			default:
+				return nil, fmt.Errorf("unexpected rbd %v", args)
+			}
+		}
+
+		c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		err = c.GoldenNameFree(t.Context(), testGolden)
+
+		switch {
+		case tc.free:
+			if err != nil {
+				t.Errorf("GoldenNameFree when %s = %v, want the name free", name, err)
+			}
+		case err == nil || errors.Is(err, ErrGoldenRetired) != tc.retired || !strings.Contains(err.Error(), tc.said):
+			t.Errorf("GoldenNameFree when %s = %v, want retired %t and %q", name, err, tc.retired, tc.said)
 		}
 	}
 }

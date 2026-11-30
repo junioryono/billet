@@ -105,6 +105,9 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 		return []byte(f.mapped), nil
 	case "info":
 		return fmt.Appendf(nil, `{"size":%d}`, f.size), nil
+	case "ls":
+		// THE SHARE-LOCK IMAGE IS THERE, so a retirement key it lacks was never written.
+		return []byte(`["` + goldenShareLockName + `"]`), nil
 	case "image-meta get":
 		if f.reclaimed {
 			return []byte("dep-1\n"), nil

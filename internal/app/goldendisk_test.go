@@ -51,7 +51,8 @@ func TestTheStoresGoldensAreTranslatedFieldForField(t *testing.T) {
 }
 
 // A RECLAIM THE STORE REFUSED AS STILL OPEN IS THE PROVIDER'S ErrGoldenInUse, which a
-// caller asks again; any other refusal stays what it was, never in use.
+// caller asks again; a retired name is ErrGoldenRetired, which asking again never
+// changes; any other refusal stays what it was.
 func TestAReclaimOfAGoldenStillOpenIsInUse(t *testing.T) {
 	t.Parallel()
 
@@ -63,6 +64,12 @@ func TestAReclaimOfAGoldenStillOpenIsInUse(t *testing.T) {
 	unknown := errors.New("ceph: could not tell whether anything has billet-cache/golden-x open")
 	if err := reclaimRefusal(unknown); errors.Is(err, provider.ErrGoldenInUse) || !errors.Is(err, unknown) {
 		t.Errorf("reclaimRefusal(could not tell) = %v, want it unchanged", err)
+	}
+
+	retired := fmt.Errorf("ceph: %w: the golden of lease x was reclaimed", ceph.ErrGoldenRetired)
+	if err := reclaimRefusal(retired); !errors.Is(err, provider.ErrGoldenRetired) ||
+		errors.Is(err, provider.ErrGoldenInUse) {
+		t.Errorf("reclaimRefusal(retired) = %v, want ErrGoldenRetired alone", err)
 	}
 
 	if err := reclaimRefusal(nil); err != nil {
@@ -118,8 +125,9 @@ esac
 
 	golden := "golden-0123456789abcdef0123456789abcdef"
 
-	if err := root.GoldenNameFree(t.Context(), golden); !errors.Is(err, provider.ErrGoldenInUse) {
-		t.Errorf("GoldenNameFree of a retired name = %v, want ErrGoldenInUse", err)
+	if err := root.GoldenNameFree(t.Context(), golden); !errors.Is(err, provider.ErrGoldenRetired) ||
+		errors.Is(err, provider.ErrGoldenInUse) {
+		t.Errorf("GoldenNameFree of a retired name = %v, want ErrGoldenRetired alone", err)
 	}
 
 	meta := map[string]string{
@@ -128,7 +136,7 @@ esac
 	}
 
 	if _, err := root.PublishRoot(t.Context(), "billet-0123456789abcdef0123456789abcdef", golden,
-		meta); !errors.Is(err, provider.ErrGoldenInUse) {
-		t.Errorf("PublishRoot of a retired name = %v, want ErrGoldenInUse", err)
+		meta); !errors.Is(err, provider.ErrGoldenRetired) {
+		t.Errorf("PublishRoot of a retired name = %v, want ErrGoldenRetired", err)
 	}
 }

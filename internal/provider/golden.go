@@ -136,6 +136,10 @@ var (
 	// use: its disk open, or its build able to publish again. Asked again later; it is
 	// not an answer that could not tell.
 	ErrGoldenInUse = errors.New("the golden is still in use by its store")
+	// ErrGoldenRetired is a golden name its store retired when it reclaimed that
+	// builder's golden: it is never captured again, and the build is captured under a
+	// new lease. Asking again changes nothing.
+	ErrGoldenRetired = errors.New("the golden's name was retired by a reclaim")
 )
 
 // GoldenCapturer captures a running golden build (WorkloadGoldenBuild) and

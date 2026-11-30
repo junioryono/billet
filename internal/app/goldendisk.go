@@ -36,18 +36,21 @@ func (d cephRootDisk) ReclaimGolden(ctx context.Context, builder, deployment str
 	return reclaimRefusal(d.Client.ReclaimGolden(ctx, builder, deployment))
 }
 
-// reclaimRefusal is the store's refusal of a golden still in use, by a reclaim or a
-// publication, in the provider's words.
+// reclaimRefusal is the store's refusal of a golden still in use, or of a name a
+// reclaim retired, by a reclaim or a publication, in the provider's words.
 func reclaimRefusal(err error) error {
-	if errors.Is(err, ceph.ErrGoldenOpen) {
+	switch {
+	case errors.Is(err, ceph.ErrGoldenRetired):
+		return fmt.Errorf("%w: %w", provider.ErrGoldenRetired, err)
+	case errors.Is(err, ceph.ErrGoldenOpen):
 		return fmt.Errorf("%w: %w", provider.ErrGoldenInUse, err)
+	default:
+		return err
 	}
-
-	return err
 }
 
-// PublishRoot publishes a builder's root disk as its golden, a name the store refuses
-// as still in use answered as the provider's ErrGoldenInUse.
+// PublishRoot publishes a builder's root disk as its golden, a name a reclaim retired
+// answered as the provider's ErrGoldenRetired.
 func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string,
 	error,
 ) {
@@ -56,8 +59,8 @@ func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden string, meta
 	return ref, reclaimRefusal(err)
 }
 
-// GoldenNameFree answers whether golden may be published, a name the store refuses as
-// still in use answered as the provider's ErrGoldenInUse.
+// GoldenNameFree answers whether golden may be published, a name a reclaim retired
+// answered as the provider's ErrGoldenRetired.
 func (d cephRootDisk) GoldenNameFree(ctx context.Context, golden string) error {
 	return reclaimRefusal(d.Client.GoldenNameFree(ctx, golden))
 }
