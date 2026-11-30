@@ -115,6 +115,9 @@ type Config struct {
 	// joinWait bounds how long a stopping gateway waits for its connections, joinTimeout
 	// but in a test.
 	joinWait time.Duration
+	// closed is told when a terminal's end has closed its channel and not yet its
+	// connection; a test acts for the client there.
+	closed func()
 }
 
 // Defaults for a Config field left zero.
@@ -206,6 +209,10 @@ func New(cfg Config) (*Server, error) {
 
 	if cfg.read == nil {
 		cfg.read = func(string) {}
+	}
+
+	if cfg.closed == nil {
+		cfg.closed = func() {}
 	}
 
 	return &Server{cfg: cfg, bySource: map[string]int{}, perLease: map[string]int{}, refusals: map[string]string{}},
@@ -1155,6 +1162,8 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 			//nolint:errcheck // the connection is closed below whatever this answers; it only bounds the wait before
 			conn.SetDeadline(time.Now().Add(noticeWait))
 			_ = channel.Close()
+
+			s.cfg.closed()
 
 			// THE CLIENT'S CLOSE, AWAITED A MOMENT: during a key exchange the status and the
 			// close are only queued, and a connection closed at once would take them with it,

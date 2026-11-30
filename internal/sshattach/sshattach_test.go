@@ -546,17 +546,31 @@ func TestTheTriggeringUsersKeyOpensATerminal(t *testing.T) {
 // A SHELL'S STATUS REACHES A CLIENT THROUGH A KEY EXCHANGE: during one the status and the
 // channel's close are only queued, so a connection closed the moment they are would take them
 // with it. The proxy holds what the client sends, so the key exchange the guest's output
-// starts is still waited on when the guest exits, and lets it through only once the terminal
-// has begun to end.
+// starts is still waited on when the guest exits, and lets it through only once the
+// terminal's end has closed the channel, before it closes the connection: the key exchange
+// then takes a round trip to finish, which only a gateway that waits for it gives it.
 func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
 	t.Parallel()
 
+	var (
+		proxy    *proxy
+		released atomic.Bool
+	)
+
 	signer, line := newKey(t)
-	g := startGateway(t, []string{line}, func(c *Config) { c.rekeyThreshold = 256 })
-	g.guest.ended = make(chan struct{}, 1)
+	g := startGateway(t, []string{line}, func(c *Config) {
+		c.rekeyThreshold = 256
+		c.closed = func() {
+			if err := proxy.release(); err != nil {
+				t.Error(err)
+			}
+
+			released.Store(true)
+		}
+	})
 	g.guest.speak = make(chan struct{})
 	g.guest.exitNow = make(chan struct{})
-	proxy := freezingProxy(t, g.addr)
+	proxy = freezingProxy(t, g.addr)
 
 	client, err := dial(t, proxy.addr, testLease, signer)
 	if err != nil {
@@ -592,18 +606,6 @@ func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
 
 	close(g.guest.exitNow)
 
-	// THE TERMINAL HAS BEGUN TO END once the guest's stream is closed: its status was sent
-	// before, while the key exchange held it back.
-	select {
-	case <-g.guest.ended:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the guest's stream was never closed")
-	}
-
-	if err := proxy.release(); err != nil {
-		t.Fatal(err)
-	}
-
 	err = session.Wait()
 	if exit, ok := errors.AsType[*ssh.ExitError](err); !ok || exit.ExitStatus() != 3 {
 		t.Fatalf("the session ended %v, want the shell's status 3", err)
@@ -611,6 +613,10 @@ func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
 
 	if !waitEnded(t, g.sessions) {
 		t.Error("a shell that exited was told as one that did not")
+	}
+
+	if !released.Load() {
+		t.Error("the client's bytes were let through before the terminal's end, not by it")
 	}
 }
 
