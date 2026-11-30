@@ -3,6 +3,7 @@ package firecracker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -826,6 +827,32 @@ func TestAFetchRefusesAnythingButTheGoldenItsEvidenceNames(t *testing.T) {
 		}, provider.ErrGoldenNotExpected, false},
 		{"a host this one is not", func(_ *testing.T, to *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
 			to.p.hostKernel = func() (string, error) { return "6.8.0 #2 SMP", nil }
+
+			return want
+		}, provider.ErrGoldenIncompatible, false},
+		{"a golden of another count of drive slots", func(t *testing.T, to *harness, want provider.SnapshotEvidence) provider.SnapshotEvidence {
+			t.Helper()
+
+			to.disk.mu.Lock()
+			defer to.disk.mu.Unlock()
+
+			share := to.disk.shares[theBuilder]
+
+			var record compatibility
+			if err := json.Unmarshal(share.record, &record); err != nil {
+				t.Fatal(err)
+			}
+
+			record.DriveSlots = provider.MaxVolumes + 1
+
+			raw, err := json.Marshal(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			share.record = raw
+			to.disk.shares[theBuilder] = share
+			want.Record = digestOf(string(raw))
 
 			return want
 		}, provider.ErrGoldenIncompatible, false},

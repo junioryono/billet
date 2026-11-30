@@ -618,6 +618,13 @@ func (c *Client) ReclaimGolden(ctx context.Context, builder, deployment string) 
 		return errors.New("ceph: a reclaim must name the deployment whose golden it removes")
 	}
 
+	// UNDER THE SHARE LOCK, so no share puts back the files this removes and leaves them
+	// unlabelled beside a disk that is gone, where nothing could prove them ours.
+	return c.withShareLock(ctx, func() error { return c.reclaimLocked(ctx, builder, deployment) })
+}
+
+// reclaimLocked is ReclaimGolden under the share lock.
+func (c *Client) reclaimLocked(ctx context.Context, builder, deployment string) error {
 	disk := c.cfg.CachePool + "/" + GoldenPrefix + builder
 
 	meta, err := c.goldenMeta(ctx, disk)

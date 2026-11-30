@@ -160,6 +160,14 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 			"and only a golden build, which holds nothing per-lease, is captured", id)
 	}
 
+	// THE DRIVES ITS VMM WAS GIVEN, as its launch recorded them: a golden build launched
+	// by a billet that gave it another count would restore against placeholders its
+	// state file names no drives for.
+	if shape.DriveSlots != provider.MaxVolumes {
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %s was launched with %d cache drive slots, "+
+			"and a fork here has %d; launch the golden build again", id, shape.DriveSlots, provider.MaxVolumes)
+	}
+
 	// STILL AT ITS HOLD, now that the lease is locked: asked once more, briefly, so a
 	// guest that left it since (it never does but on a release) is never paused.
 	if err := p.askHold(ctx, id, holdRecheck, guesthold.AwaitHeld); err != nil {
@@ -197,8 +205,7 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	record.VCPUs, record.Memory = shape.VCPUs, shape.Memory
 
-	// EVERY CACHE SLOT, as configure declared them for a golden build.
-	record.DriveSlots = provider.MaxVolumes
+	record.DriveSlots = shape.DriveSlots
 
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's

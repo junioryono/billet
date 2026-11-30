@@ -132,6 +132,9 @@ type Client struct {
 	// cacheRemovals counts the cache images this client removed with `rbd rm`, the
 	// event that can free a trash entry a child held.
 	cacheRemovals atomic.Uint64
+	// rootPurges counts the root disks this client's purges deleted from the trash: a
+	// reclaimed golden's children are its forks' root disks, which leave that way.
+	rootPurges atomic.Uint64
 	// purgeWorkers is how many trash deletions PurgeTrash runs at once.
 	purgeWorkers int
 	// ioPressure reads how starved the host is for IO, which each purge deletion

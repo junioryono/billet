@@ -33,7 +33,22 @@ func newGoldenFake() *goldenFake {
 			return nil, fmt.Errorf("lock add without an image and a cookie: %v", words)
 		}
 
+		// EXCLUSIVE, as rbd's is: a second add while one is held answers EBUSY.
+		if cookie != "" {
+			return nil, fmt.Errorf("rbd: lock is already held: %w", cacheExitError{code: 16,
+				message: "rbd: lock is already held"})
+		}
+
 		cookie = words[len(words)-1]
+
+		return []byte{}, nil
+	}
+	f.answer["lock rm"] = func(words []string) ([]byte, error) {
+		if !slices.Contains(words, cookie) {
+			return nil, fmt.Errorf("lock rm of a cookie that does not hold the lock: %v", words)
+		}
+
+		cookie = ""
 
 		return []byte{}, nil
 	}
@@ -296,8 +311,14 @@ func TestAReclaimRemovesItsFilesThenTheGenerationsThenTrashesTheDisk(t *testing.
 
 	want := []string{"image-meta list", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
 		"snap rm", "trash mv"}
-	if got := f.verbs(); !slices.Equal(got, want) {
+	if got := f.dataVerbs(); !slices.Equal(got, want) {
 		t.Fatalf("the reclaim ran %v, want %v", got, want)
+	}
+
+	// ALL OF IT UNDER THE SHARE LOCK, so no share puts back what it removes.
+	if verbs := f.verbs(); slices.Index(verbs, "lock add") > slices.Index(verbs, "image-meta list") ||
+		slices.Index(verbs, "lock rm") < slices.Index(verbs, "trash mv") {
+		t.Errorf("the reclaim ran %v, want it all under the share lock", verbs)
 	}
 
 	removed := f.wordsOf("snap rm")
@@ -334,7 +355,7 @@ func TestAReclaimTakesOnlyAGoldenItsDeploymentPublished(t *testing.T) {
 			t.Errorf("ReclaimGolden of %s golden succeeded", name)
 		}
 
-		for _, verb := range f.verbs() {
+		for _, verb := range f.dataVerbs() {
 			if verb != "image-meta list" {
 				t.Errorf("a refused reclaim of %s golden ran %s", name, verb)
 			}
@@ -501,8 +522,11 @@ func TestAShareShorterThanItsSizeIsRemoved(t *testing.T) {
 		t.Fatalf("ShareGoldenFiles of a short memory = %v, want it refused", err)
 	}
 
-	if rm := f.wordsOf("rm"); len(rm) != 1 || rm[0][1] != goldenPool+testGolden+"-memory" {
-		t.Errorf("a short share removed %v, want its image", rm)
+	// AFTER ITS IMPORT: the first removal, before it, finishes a name nothing could open.
+	verbs := f.verbs()
+	if rm := f.wordsOf("rm"); len(rm) == 0 || rm[len(rm)-1][1] != goldenPool+testGolden+"-memory" ||
+		slices.Index(verbs, "import") > lastIndex(verbs, "rm") {
+		t.Errorf("a short share ran %v and removed %v, want its image removed after its import", verbs, rm)
 	}
 
 	if labels := f.wordsOf("image-meta set"); len(labels) != 0 {
@@ -847,8 +871,25 @@ func TestAShareHoldsThePoolsShareLock(t *testing.T) {
 	add, read, rm := slices.Index(verbs, "lock add"), slices.Index(verbs, "image-meta list"), slices.Index(verbs,
 		"lock rm")
 
-	if add < 0 || read < add || rm < read {
+	// FROM ITS FIRST LOOK TO ITS LAST LABEL, the record's.
+	if add < 0 || read < add || rm < lastIndex(verbs, "image-meta set") || rm < lastIndex(verbs, "import") {
 		t.Fatalf("the share ran %v, want the lock taken, the share done, and the lock let go", verbs)
+	}
+
+	// A SHARE THAT FAILS LETS IT GO TOO.
+	failing := newGoldenFake()
+	failing.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+	failingClient, _ := goldenStreamClient(t, failing, nil)
+	failingClient.stream = func(context.Context, string, []string, io.Reader, io.Writer) error {
+		return errors.New("rbd: (28) No space left on device")
+	}
+
+	if err := shareTest(t, failingClient, testBuilder, "dep-1", testRecord); err == nil {
+		t.Fatal("a share whose import failed succeeded")
+	}
+
+	if got := failing.verbs(); lastIndex(got, "lock rm") < 0 || lastIndex(got, "lock rm") < lastIndex(got, "rm") {
+		t.Errorf("a failed share ran %v, want the lock let go last", got)
 	}
 
 	if locked := f.wordsOf("lock add")[0][2]; locked != goldenPool+goldenShareLockName {
@@ -875,5 +916,62 @@ func TestAShareHoldsThePoolsShareLock(t *testing.T) {
 
 	for _, verb := range held.dataVerbs() {
 		t.Errorf("a share waiting for the lock ran %s", verb)
+	}
+}
+
+// lastIndex is the index of the last v in s, or -1.
+func lastIndex(s []string, v string) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == v {
+			return i
+		}
+	}
+
+	return -1
+}
+
+// A NAME NOTHING CAN OPEN IS REMOVED BEFORE A SHARE IMPORTS INTO IT, and before a
+// reclaim whose disk proves the golden ours lets that disk go: a removal cut short
+// leaves the name, its data and no header, and only `rbd rm` finishes it.
+func TestANameNothingCanOpenIsFinishedBeforeAShareOrAReclaim(t *testing.T) {
+	t.Parallel()
+
+	f := newGoldenFake()
+	f.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+	c, _ := goldenStreamClient(t, f, nil)
+
+	if err := shareTest(t, c, testBuilder, "dep-1", testRecord); err != nil {
+		t.Fatalf("ShareGoldenFiles: %v", err)
+	}
+
+	verbs := f.dataVerbs()
+	for _, suffix := range []string{"-state", "-memory"} {
+		image := goldenPool + testGolden + suffix
+
+		rm := slices.IndexFunc(f.calls, func(call []string) bool {
+			return slices.Contains(call, "rm") &&
+				slices.Contains(call, image)
+		})
+		imp := slices.IndexFunc(f.calls, func(call []string) bool {
+			return slices.Contains(call, "import") &&
+				slices.Contains(call, image)
+		})
+
+		if rm < 0 || imp < 0 || rm > imp {
+			t.Errorf("the share ran %v, want %s removed before its import", verbs, image)
+		}
+	}
+
+	reclaim := newGoldenFake()
+	reclaim.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
+	reclaim.answer["snap ls"] = answering(`[]`, nil)
+
+	if err := goldenFakeClient(t, reclaim).ReclaimGolden(t.Context(), testBuilder, "dep-1"); err != nil {
+		t.Fatalf("ReclaimGolden: %v", err)
+	}
+
+	got := reclaim.dataVerbs()
+	if rms := reclaim.wordsOf("rm"); len(rms) != 2 || lastIndex(got, "rm") > slices.Index(got, "trash mv") {
+		t.Errorf("the reclaim ran %v, want both shared names removed before the disk is trashed", got)
 	}
 }

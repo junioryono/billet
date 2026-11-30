@@ -1,7 +1,9 @@
 package firecracker
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -101,11 +103,46 @@ func TestACaptureThatCannotPublishItsDiskLeavesTheGuestRunning(t *testing.T) {
 				t.Helper()
 
 				if err := os.WriteFile(h.p.jailFor(theInstance).shapeFile(),
-					[]byte(`{"vcpus":2,"memory_bytes":2147483648,"golden_build":true}`+"\n"), 0o600); err != nil {
+					fmt.Appendf(nil, `{"vcpus":2,"memory_bytes":2147483648,"golden_build":true,"drive_slots":%d}`+"\n",
+						provider.MaxVolumes), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},
 			want: "before billet recorded what it booted",
+		},
+		{
+			name: "a golden build launched with another count of cache drive slots", snapshot: "gold-1",
+			stage: func(t *testing.T, h *harness) {
+				t.Helper()
+
+				path := h.p.jailFor(theInstance).shapeFile()
+
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var shape guestShape
+				if err := json.Unmarshal(raw, &shape); err != nil {
+					t.Fatal(err)
+				}
+
+				if shape.DriveSlots != provider.MaxVolumes {
+					t.Fatalf("a golden build's launch recorded %d drive slots, want %d", shape.DriveSlots,
+						provider.MaxVolumes)
+				}
+
+				shape.DriveSlots = 0
+
+				if raw, err = json.Marshal(shape); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "launch the golden build again",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

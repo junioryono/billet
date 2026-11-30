@@ -500,6 +500,13 @@ func (p *Provider) checkFetchedHost(ctx context.Context, record compatibility, p
 		return fmt.Errorf("firecracker: %w: %s differs in %s", errSnapshotIncompatible, path, diff)
 	}
 
+	// BEFORE ANYTHING IS COPIED: a golden of another count of drive slots is refused by
+	// every restore here, so fetching it would only fill the disk.
+	if record.DriveSlots != provider.MaxVolumes {
+		return fmt.Errorf("firecracker: %w: %s declared %d cache drive slots, and a fork here has %d",
+			errSnapshotIncompatible, path, record.DriveSlots, provider.MaxVolumes)
+	}
+
 	return nil
 }
 

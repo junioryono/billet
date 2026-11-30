@@ -32,6 +32,10 @@ type guestShape struct {
 	// GoldenBuild says the guest was launched as a golden's build, told to hold for
 	// its capture and given nothing per-lease, which is the only guest Capture takes.
 	GoldenBuild bool `json:"golden_build,omitempty"`
+	// DriveSlots is how many empty cache drive slots the guest's VMM was configured
+	// with, recorded for a golden build, whose capture writes it into the golden's
+	// record from here rather than from what this billet would declare now.
+	DriveSlots int `json:"drive_slots,omitempty"`
 	// RestoredFrom is the golden a restore started the guest from, which GoldenHolds
 	// reports it as holding.
 	RestoredFrom *restoredFrom `json:"restored_from,omitempty"`
@@ -44,6 +48,16 @@ type restoredFrom struct {
 	Builder  string `json:"builder"`
 }
 
+// goldenDriveSlots is how many cache drive slots configure gives spec's VMM, recorded
+// only for a golden build.
+func goldenDriveSlots(spec provider.Spec) int {
+	if spec.Workload != provider.WorkloadGoldenBuild {
+		return 0
+	}
+
+	return provider.MaxVolumes
+}
+
 func (j jail) shapeFile() string { return filepath.Join(j.dir(), "billet-shape") }
 
 // writeShape records the size a guest is launched at, what it is and, for a restore,
@@ -53,6 +67,7 @@ func (p *Provider) writeShape(j jail, spec provider.Spec, device string, from *r
 	encoded, err := json.Marshal(guestShape{
 		VCPUs: spec.VCPU, Memory: int64(spec.Memory), Image: spec.Image, Device: device,
 		GoldenBuild: spec.Workload == provider.WorkloadGoldenBuild, RestoredFrom: from,
+		DriveSlots: goldenDriveSlots(spec),
 	})
 	if err != nil {
 		return fmt.Errorf("firecracker: encode the shape of %s: %w", j.id, err)

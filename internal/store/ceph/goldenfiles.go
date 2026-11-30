@@ -70,22 +70,30 @@ func (c *Client) ShareGoldenFiles(
 	// ONE SHARE AT A TIME, ACROSS EVERY NODE OF THE CLUSTER: a share reads what is
 	// there and then replaces what is not whole, and two at once could each take the
 	// other's finished image for an unfinished one.
+	return c.withShareLock(ctx, func() error {
+		return c.shareLocked(ctx, builder, deployment, state, stateSize, memory, memorySize, record)
+	})
+}
+
+// withShareLock runs fn holding the cache pool's share lock, and lets it go after on a
+// context of its own, joining a failed release to fn's error.
+func (c *Client) withShareLock(ctx context.Context, fn func() error) error {
 	lock, err := c.takeShareLock(ctx)
 	if err != nil {
 		return err
 	}
 
-	shareErr := c.shareLocked(ctx, builder, deployment, state, stateSize, memory, memorySize, record)
+	fnErr := fn()
 
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
 	defer cancel()
 
 	if releaseErr := lock.Release(releaseCtx); releaseErr != nil {
-		return errors.Join(shareErr, fmt.Errorf("ceph: release the share lock of %s: %w", c.cfg.CachePool,
+		return errors.Join(fnErr, fmt.Errorf("ceph: release the share lock of %s: %w", c.cfg.CachePool,
 			releaseErr))
 	}
 
-	return shareErr
+	return fnErr
 }
 
 // shareLocked is ShareGoldenFiles under the share lock.
@@ -142,14 +150,26 @@ func (c *Client) shareLocked(
 // lock image does.
 const goldenShareLockName = GoldenPrefix + "share-lock"
 
-// shareLockRetry is how often a share waiting for another asks again.
-const shareLockRetry = time.Second
+// shareLockRetry is how soon a share waiting for another first asks again, doubling
+// to shareLockRetryMax: a wait can last a whole share, and every ask is two rbd
+// processes.
+const (
+	shareLockRetry    = time.Second
+	shareLockRetryMax = 15 * time.Second
+)
+
+// shareLockStaleAfter is how old a silent share lock must be before it is broken: past
+// the longest a live share runs (two imports, each bounded by ShareTimeout) with room
+// for its labels. Not StaleLockAfter, which waits out a build script that writes no
+// heartbeat; every holder of this lock beats, so a dead one costs at most this long.
+const shareLockStaleAfter = 2*ShareTimeout + 5*time.Minute
 
 // takeShareLock takes the cache pool's share lock, waiting for a share that holds it
 // until ctx ends. A holder that died is found stale and its lock broken by the lock's
 // own rules (takeLock, StaleLockAfter and the heartbeat).
 func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 	image := c.cfg.CachePool + "/" + goldenShareLockName
+	retry := shareLockRetry
 
 	for {
 		cookie, err := publishCookie(c.now())
@@ -157,7 +177,7 @@ func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 			return nil, err
 		}
 
-		lock, err := c.takeLock(ctx, image, cookie, c.now(), StaleLockAfter)
+		lock, err := c.takeLock(ctx, image, cookie, c.now(), shareLockStaleAfter)
 		if err == nil {
 			return lock, nil
 		}
@@ -166,7 +186,8 @@ func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 			return nil, fmt.Errorf("ceph: take the share lock of %s: %w", c.cfg.CachePool, err)
 		}
 
-		wait := time.NewTimer(shareLockRetry)
+		wait := time.NewTimer(retry)
+		retry = min(2*retry, shareLockRetryMax)
 
 		select {
 		case <-ctx.Done():
@@ -200,6 +221,14 @@ func (c *Client) shareOne(
 		}
 	case !errors.Is(err, ErrNoSuchGolden):
 		return err
+	default:
+		// A NAME NOTHING CAN OPEN MAY BE A REMOVAL CUT SHORT, whose data stays and whose
+		// name an import cannot take (measured on root clones, 2026-09-29, #280); `rbd
+		// rm` finishes one and answers ENOENT for none. Safe under the share lock, the
+		// only thing that creates these names, so none is an import still starting.
+		if err := c.removeShared(ctx, image); err != nil {
+			return err
+		}
 	}
 
 	// EXACTLY size BYTES: no more is read, and fewer is a share that is not whole,
@@ -416,7 +445,17 @@ func (c *Client) removeSharedGolden(ctx context.Context, builder, deployment str
 		image := c.cfg.CachePool + "/" + GoldenPrefix + builder + suffix
 
 		meta, err := c.rawMeta(ctx, image)
+
+		// ONE NOTHING CAN OPEN, beside a disk that proves the golden ours, is finished
+		// too, in case a removal was cut short (shareOne): left, it would outlive the
+		// disk, and nothing could prove it ours again. Without that proof it is left.
 		if errors.Is(err, ErrNoSuchGolden) {
+			if diskProved {
+				if err := c.removeShared(ctx, image); err != nil {
+					return err
+				}
+			}
+
 			continue
 		}
 

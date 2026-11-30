@@ -1410,6 +1410,10 @@ const trashHeldRecheck = time.Hour
 type trashHold struct {
 	at       time.Time
 	removals uint64
+	// golden says the entry is a reclaimed golden, whose children are forks' root
+	// disks, and rootPurges how many this client had purged before it was asked.
+	golden     bool
+	rootPurges uint64
 }
 
 // holdTrash remembers that a child holds a trash entry.
@@ -1426,8 +1430,14 @@ func (c *Client) holdTrash(handle string, hold trashHold) {
 
 // trashHeldDue reports whether a held entry is worth asking about again: a cache
 // image has been removed since, or trashHeldRecheck has passed.
+//
+// A RECLAIMED GOLDEN IS ALSO DUE ONCE A ROOT DISK WAS PURGED SINCE: its children are
+// its forks' root disks, which leave the trash rather than by `rbd rm`, and the last
+// of them is often purged in the very pass that found the golden held (measured on
+// ubuntu-01, 2026-11-30), which would otherwise leave it for an hour.
 func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
-	return c.cacheRemovals.Load() != hold.removals || now.Sub(hold.at) >= trashHeldRecheck
+	return c.cacheRemovals.Load() != hold.removals || (hold.golden && c.rootPurges.Load() != hold.rootPurges) ||
+		now.Sub(hold.at) >= trashHeldRecheck
 }
 
 // PurgeTrash deletes the per-job root disks and writable cache volumes discards
@@ -1538,7 +1548,8 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 				c.waitForQuietIO(ctx, budget)
 
 				// READ BEFORE THE ASK, so a removal racing it makes the entry due.
-				removals := c.cacheRemovals.Load()
+				removals, rootPurges := c.cacheRemovals.Load(), c.rootPurges.Load()
+				hold := trashHold{removals: removals, golden: goldenTrashName(d.name), rootPurges: rootPurges}
 
 				err := c.rbdCmdWithin(ctx, PurgeTimeout, noBlocklist("trash", "rm", d.handle)...)
 
@@ -1553,7 +1564,8 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 						mu.Lock()
 						failures = append(failures, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
 							d.name, d.handle, resumeErr))
-						c.holdTrash(d.handle, trashHold{at: c.now(), removals: removals})
+						hold.at = c.now()
+						c.holdTrash(d.handle, hold)
 						mu.Unlock()
 
 						continue
@@ -1565,8 +1577,13 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 				switch {
 				case err == nil || isNoSuchFile(err):
 					purged++
+
+					if strings.HasPrefix(d.name, "billet-") {
+						c.rootPurges.Add(1)
+					}
 				case isImageNotEmpty(err):
-					c.holdTrash(d.handle, trashHold{at: c.now(), removals: removals})
+					hold.at = c.now()
+					c.holdTrash(d.handle, hold)
 				case exitedWith(err, enoent):
 					vanished = append(vanished, d)
 					absent = append(absent, fmt.Errorf("ceph: delete %s (%s) from the trash: %w",
@@ -2815,10 +2832,13 @@ func isTrashMovePending(err error) bool {
 // volume's name carries a random suffix and is never made again, so neither proof
 // is overtaken; a root disk's (billet-<lease>) is made again by a relaunch of its
 // lease, which could land between the proof and the move, so one is reported and
-// left for an operator. Anything else, a live image of another id or an answer
-// that cannot tell, finishes nothing.
+// left for an operator. A reclaimed golden's (golden-<lease>) is finished like a
+// cache volume's: its name is made only by capturing its builder's lease, and a
+// reclaim is asked only once that build is over (ReclaimGolden), so nothing makes
+// it again. Anything else, a live image of another id or an answer that cannot
+// tell, finishes nothing.
 func (c *Client) resumeTrashMove(ctx context.Context, name, idInTrash string) error {
-	if kind, _, ok := cacheImageName(name); !ok || kind != "v" {
+	if kind, _, ok := cacheImageName(name); !goldenTrashName(name) && (!ok || kind != "v") {
 		return fmt.Errorf("ceph: %s is not a cache volume, whose name is never made again, so its "+
 			"interrupted trash move is left for an operator (`rbd trash mv` of the name, once nothing can "+
 			"make it again)", bounded(name))
