@@ -402,11 +402,17 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 
 		return true, nil
 	case res.Workspace.NotAttempted:
-		// THE NODE NEVER ASKED ITS PROVIDER, so nothing began and nothing is decided:
-		// the compute stays charged and the start is asked again on a later pass. A
-		// resume answered so keeps its generation, which a refusal would have used up.
-		c.log.Info("a host declined a start without attempting it; it is asked again", "compute", cmp.ID,
-			"node", cmp.Node, "reason", res.Error)
+		// NOTHING ACTED ON THIS ATTEMPT, so the start is asked again on a later pass,
+		// the compute charged throughout. It goes back to placed only when this was its
+		// first attempt: a compute already launching may have been started by an
+		// earlier attempt whose answer was lost, and placed would let a destroy release
+		// it unasked and a golden build lose the process its evidence must come from.
+		c.log.Info("a start was not attempted; it is asked again", "compute", cmp.ID, "node", cmp.Node,
+			"reason", res.Error)
+
+		if cmp.Phase != workspace.PhasePlaced {
+			return false, nil
+		}
 
 		return false, c.alloc.MarkComputeUnattempted(ctx, cmp.ID, epoch)
 	case res.Workspace.NothingStarted:

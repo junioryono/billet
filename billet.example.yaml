@@ -262,8 +262,8 @@ server:
   # plane runs none. idle_warning warns the owner (through the alert destinations
   # above) and recommends a suspension; it never stops a workspace. A golden boots
   # only an image named here, at most max_vcpu and max_memory, and every workspace
-  # restored from it runs at that shape. Firecracker hosts run workspaces only once
-  # their network namespace (#510) and restore barrier (#938) exist.
+  # restored from it runs at that shape. Firecracker's side of workspaces is not
+  # built yet, so no host runs one until it is (docs/operating/workspaces.md).
   # workspaces:
   #   idle_warning: 4h
   #   max_per_owner: 5

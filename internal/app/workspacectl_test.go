@@ -29,6 +29,8 @@ const (
 type scriptedWire struct {
 	epoch int64
 	disks []nodeapi.GoldenDisk
+	// unattempted answers every start as one nothing acted on.
+	unattempted bool
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
@@ -51,6 +53,12 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeap
 	w.mu.Unlock()
 
 	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
+
+	if w.unattempted && (kind == nodeapi.CommandGoldenBuild || kind == nodeapi.CommandWorkspaceLaunch ||
+		kind == nodeapi.CommandWorkspaceResume || kind == nodeapi.CommandWorkspaceFork) {
+		return nodeapi.CommandResult{Error: "no node process took the command",
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true}}, "", nil
+	}
 
 	switch kind {
 	case nodeapi.CommandGoldenDisks:
@@ -243,5 +251,53 @@ func TestTheControllerStopsNothingItWasNotAskedTo(t *testing.T) {
 
 	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateRunning {
 		t.Fatalf("ten passes with no request left the workspace %s (%v)", got.State, err)
+	}
+}
+
+// A START NOTHING ACTED ON GOES BACK TO PLACED ONLY ON ITS FIRST ATTEMPT. A build whose
+// first launch answer was lost may be running; a retry that never reached a node
+// leaves it launching with the process it was handed, so a destroy cannot release it
+// unasked and a replacement cannot vouch for it.
+func TestAnUnattemptedRetryKeepsAPossiblyStartedCompute(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t, nil)
+	wire.unattempted = true
+
+	_, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	// THE FIRST ATTEMPT, never acted on: back to placed.
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	placed, err := a.WorkspaceCompute(ctx, b.ID)
+	if err != nil || placed.Phase != workspace.PhasePlaced {
+		t.Fatalf("a first attempt nothing acted on left the builder %s (%v), want placed", placed.Phase, err)
+	}
+
+	// AN ATTEMPT WHOSE ANSWER WAS LOST, as the ledger records one handed to inc-1.
+	if _, err := a.MarkComputeLaunching(ctx, b.ID, placed.Epoch, "inc-1"); err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	got, err := a.WorkspaceCompute(ctx, b.ID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if got.Phase != workspace.PhaseLaunching || got.HolderIncarnation != "inc-1" {
+		t.Fatalf("a retry nothing acted on left the builder %s held by %q, want launching held by inc-1",
+			got.Phase, got.HolderIncarnation)
 	}
 }
