@@ -345,17 +345,27 @@ func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, err := r.Reserve("billet-root-a", "/dev/rbd1")
+	if _, err := r.Reserve("billet-root-a", "origin-1"); err == nil {
+		t.Error("a volume was reserved over an origin not recorded")
+	}
+
+	for _, o := range []Origin{{"origin-1", "ubuntu@g1"}, {"origin-2", "ubuntu@g2"}} {
+		if err := r.RecordOrigin(o.Name, o.Generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	a, err := r.Reserve("billet-root-a", "origin-1")
 	if err != nil || a.ID != 1 {
 		t.Fatalf("Reserve = %+v, %v", a, err)
 	}
 
-	again, err := r.Reserve("billet-root-a", "/dev/rbd1")
+	again, err := r.Reserve("billet-root-a", "origin-1")
 	if err != nil || again != a {
 		t.Errorf("a retried reserve made %+v, %v; want the same volume %+v", again, err, a)
 	}
 
-	if _, err := r.Reserve("billet-root-a", "/dev/rbd9"); err == nil {
+	if _, err := r.Reserve("billet-root-a", "origin-2"); err == nil {
 		t.Error("a name reserved over another origin was accepted")
 	}
 
@@ -363,7 +373,7 @@ func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	b, err := r.Reserve("billet-root-b", "/dev/rbd1")
+	b, err := r.Reserve("billet-root-b", "origin-1")
 	if err != nil || b.ID != 2 {
 		t.Errorf("after a forget the next id was %+v, %v; want 2, never 1 again", b, err)
 	}
@@ -377,7 +387,7 @@ func TestTheRegistryRecordsAndNeverReusesAnID(t *testing.T) {
 		t.Errorf("after a restart the registry holds %+v, want only %+v", vols, b)
 	}
 
-	c, err := reopened.Reserve("billet-root-c", "/dev/rbd2")
+	c, err := reopened.Reserve("billet-root-c", "origin-2")
 	if err != nil || c.ID != 3 {
 		t.Errorf("after a restart the next id was %+v, %v; want 3", c, err)
 	}
@@ -387,13 +397,19 @@ func TestAnUnreadableRegistryIsRefused(t *testing.T) {
 	t.Parallel()
 
 	for name, contents := range map[string]string{
-		"not JSON":               "{",
-		"an empty object":        "{}",
-		"null":                   "null",
-		"no volume list":         `{"next_id":3}`,
-		"a zero next id":         `{"next_id":0,"volumes":[]}`,
-		"a next id past 24 bits": `{"next_id":16777217,"volumes":[]}`,
-		"an id past next id":     `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"/dev/rbd1"}]}`,
+		"not JSON":                "{",
+		"an empty object":         "{}",
+		"null":                    "null",
+		"no volume list":          `{"next_id":3,"origins":[]}`,
+		"no origin list":          `{"next_id":3,"volumes":[]}`,
+		"a zero next id":          `{"next_id":0,"volumes":[],"origins":[]}`,
+		"a next id past 24 bits":  `{"next_id":16777217,"volumes":[],"origins":[]}`,
+		"an id past next id":      `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a volume over no origin": `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"}],"origins":[]}`,
+		"a volume recorded twice": `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"},{"name":"x","id":6,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a generation twice":      `{"next_id":9,"volumes":[],"origins":[{"name":"o","generation":"g"},{"name":"p","generation":"g"}]}`,
+		"an origin twice":         `{"next_id":9,"volumes":[],"origins":[{"name":"o","generation":"g"},{"name":"o","generation":"h"}]}`,
+		"an unnamed origin":       `{"next_id":9,"volumes":[],"origins":[{"name":"","generation":"g"}]}`,
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(contents), 0o600); err != nil {
@@ -411,7 +427,8 @@ func TestTheRegistryStopsAtTheLastThinID(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, registryFile), []byte(`{"next_id":16777215,"volumes":[]}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, registryFile),
+		[]byte(`{"next_id":16777215,"volumes":[],"origins":[{"name":"o","generation":"g"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -420,12 +437,84 @@ func TestTheRegistryStopsAtTheLastThinID(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	last, err := r.Reserve("billet-root-last", "/dev/rbd1")
+	last, err := r.Reserve("billet-root-last", "o")
 	if err != nil || last.ID != maxThinID {
 		t.Fatalf("the last id was %+v, %v; want %d", last, err, maxThinID)
 	}
 
-	if v, err := r.Reserve("billet-root-past", "/dev/rbd1"); err == nil {
+	if v, err := r.Reserve("billet-root-past", "o"); err == nil {
 		t.Errorf("an id past 24 bits was handed out: %+v", v)
+	}
+}
+
+// AN ORIGIN IS RECORDED ONCE PER GENERATION, FOUND BY ITS GENERATION, AND FORGOTTEN
+// ONLY WHEN NO VOLUME READS IT; THE RECORD SURVIVES A RESTART.
+func TestTheRegistryRecordsOriginsAndKeepsTheOnesVolumesRead(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOrigin("origin-1", "ubuntu@g1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOrigin("origin-1", "ubuntu@g1"); err != nil {
+		t.Errorf("recording an origin again: %v", err)
+	}
+
+	for _, o := range []Origin{{"origin-2", "ubuntu@g1"}, {"origin-1", "ubuntu@g2"}} {
+		if err := r.RecordOrigin(o.Name, o.Generation); err == nil {
+			t.Errorf("origin %+v was recorded beside origin-1 of ubuntu@g1", o)
+		}
+	}
+
+	if name, ok := r.OriginFor("ubuntu@g1"); !ok || name != "origin-1" {
+		t.Errorf("OriginFor answered %q, %v", name, ok)
+	}
+
+	if _, ok := r.OriginFor("ubuntu@g2"); ok {
+		t.Error("an unrecorded generation has an origin")
+	}
+
+	if _, err := r.Reserve("billet-root-a", "origin-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.ForgetOrigin("origin-1"); err == nil {
+		t.Error("an origin a volume reads was forgotten")
+	}
+
+	reopened, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := reopened.Origins(); len(got) != 1 || got[0] != (Origin{"origin-1", "ubuntu@g1"}) {
+		t.Errorf("after a restart the origins are %+v", got)
+	}
+
+	if err := reopened.Forget("billet-root-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := reopened.Origins(); len(got) != 1 {
+		t.Errorf("forgetting a volume changed the origins to %+v", got)
+	}
+
+	if err := reopened.ForgetOrigin("origin-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reopened.ForgetOrigin("origin-1"); err != nil {
+		t.Errorf("forgetting a forgotten origin: %v", err)
+	}
+
+	if got := reopened.Origins(); len(got) != 0 {
+		t.Errorf("after forgetting it the origins are %+v", got)
 	}
 }
