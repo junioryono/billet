@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -560,6 +561,9 @@ func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
 	signer, line := newKey(t)
 	g := startGateway(t, []string{line}, func(c *Config) {
 		c.rekeyThreshold = 256
+		// A ROUND TRIP ON A LOADED MACHINE may take longer than the second a client is
+		// given; the second itself is held by TestATerminalsEndWaitsAMomentForTheClientsClose.
+		c.notice = 10 * time.Second
 		c.closed = func() {
 			if err := proxy.release(); err != nil {
 				t.Error(err)
@@ -618,6 +622,88 @@ func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
 	if !released.Load() {
 		t.Error("the client's bytes were let through before the terminal's end, not by it")
 	}
+}
+
+// A TERMINAL'S END WAITS A MOMENT FOR THE CLIENT'S CLOSE before it closes the connection,
+// and no longer: what the end queued during a key exchange goes with a connection closed at
+// once. Its guest and channel are closed first, and the connection given the same moment.
+func TestATerminalsEndWaitsAMomentForTheClientsClose(t *testing.T) {
+	t.Parallel()
+
+	for _, clientCloses := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			guest, channel, conn := &fakeEnd{}, &fakeEnd{}, &fakeEnd{}
+			ended := make(chan struct{})
+			start := time.Now()
+
+			done := make(chan struct{})
+
+			go func() {
+				defer close(done)
+
+				endTerminal(guest, channel, conn, ended, time.Second, func() {})
+			}()
+
+			synctest.Wait()
+
+			if !guest.closed.Load() || !channel.closed.Load() {
+				t.Fatal("the guest and the channel were not closed first")
+			}
+
+			if conn.closed.Load() {
+				t.Fatal("the connection was closed before the client's close or the moment")
+			}
+
+			if want := start.Add(time.Second); !conn.deadline().Equal(want) {
+				t.Errorf("the connection's deadline is %v, want %v", conn.deadline(), want)
+			}
+
+			if clientCloses {
+				close(ended)
+			} else {
+				time.Sleep(time.Second)
+			}
+
+			<-done
+
+			if !conn.closed.Load() {
+				t.Fatal("the connection was not closed")
+			}
+
+			if took, want := time.Since(start), map[bool]time.Duration{true: 0, false: time.Second}[clientCloses]; took != want {
+				t.Errorf("the client closing %t, the connection was closed after %v, want %v", clientCloses, took, want)
+			}
+		})
+	}
+}
+
+// fakeEnd is a guest, a channel or a connection a terminal's end closes.
+type fakeEnd struct {
+	closed atomic.Bool
+	mu     sync.Mutex
+	until  time.Time
+}
+
+func (f *fakeEnd) Close() error {
+	f.closed.Store(true)
+
+	return nil
+}
+
+func (f *fakeEnd) SetDeadline(t time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.until = t
+
+	return nil
+}
+
+func (f *fakeEnd) deadline() time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.until
 }
 
 // keyExchangeOffer is more than the guest's 301 bytes of output take in packets, and less

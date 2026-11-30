@@ -118,6 +118,9 @@ type Config struct {
 	// closed is told when a terminal's end has closed its channel and not yet its
 	// connection; a test acts for the client there.
 	closed func()
+	// notice is noticeWait but in a test, whose client may answer slower on a loaded
+	// machine than a second allows.
+	notice time.Duration
 }
 
 // Defaults for a Config field left zero.
@@ -206,6 +209,7 @@ func New(cfg Config) (*Server, error) {
 	cfg.Recheck = positiveOr(cfg.Recheck, DefaultRecheck)
 	cfg.keyExchange = positiveOr(cfg.keyExchange, keyExchangeTimeout)
 	cfg.joinWait = positiveOr(cfg.joinWait, joinTimeout)
+	cfg.notice = positiveOr(cfg.notice, noticeWait)
 
 	if cfg.read == nil {
 		cfg.read = func(string) {}
@@ -873,7 +877,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 	// for the shell's answer and any notice, so a client that withholds its window or stops
 	// reading must not hold the connection while nothing yet watches it. The terminal clears
 	// it once the bridge, which ends on its own, owns the connection.
-	if err := conn.SetDeadline(time.Now().Add(openTimeout + noticeWait)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(openTimeout + s.cfg.notice)); err != nil {
 		return
 	}
 
@@ -888,7 +892,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 	cancel()
 
 	// NOTHING AFTER THIS MAY WAIT ON THE CLIENT LONGER than a notice does.
-	if derr := conn.SetDeadline(time.Now().Add(noticeWait)); derr != nil && err == nil {
+	if derr := conn.SetDeadline(time.Now().Add(s.cfg.notice)); derr != nil && err == nil {
 		_ = guest.Close()
 		s.cfg.Sessions.Ended(ctx, id.lease, false)
 
@@ -1103,6 +1107,44 @@ func (t *terminalRequests) resize(w window) {
 	t.resized <- w
 }
 
+// deadlineCloser is the connection as a terminal's end uses it.
+type deadlineCloser interface {
+	SetDeadline(t time.Time) error
+	Close() error
+}
+
+// endTerminal ends a terminal: its guest, then its channel, then its connection, giving the
+// connection notice to finish what it has, reads and writes alike, and the client notice
+// to close its end of the channel, which ends closes.
+//
+// THE WHOLE DEADLINE, NOT ONLY THE WRITES': a write held back while a key exchange the
+// client never finishes is waiting on the library's condition, which no write deadline
+// wakes; the read that then fails does. THE CLIENT'S CLOSE, AWAITED A MOMENT: during a key
+// exchange the status and the close are only queued, and a connection closed at once would
+// take them with it, so a responsive client would hear its shell end without its status.
+// closed is told once the channel is closed and the connection not yet.
+func endTerminal(guest, channel io.Closer, conn deadlineCloser, ended <-chan struct{}, notice time.Duration,
+	closed func(),
+) {
+	_ = guest.Close()
+	//nolint:errcheck // the connection is closed below whatever this answers; it only bounds the wait before
+	conn.SetDeadline(time.Now().Add(notice))
+	_ = channel.Close()
+
+	closed()
+
+	grace := time.NewTimer(notice)
+
+	select {
+	case <-ended:
+	case <-grace.C:
+	}
+
+	grace.Stop()
+
+	_ = conn.Close()
+}
+
 func replyTo(req *ssh.Request, ok bool) {
 	if req != nil && req.WantReply {
 		//nolint:errcheck // a reply that cannot be sent is a connection going, which its channel's end says next.
@@ -1154,32 +1196,7 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 	var closeOnce sync.Once
 
 	closeBoth := func() {
-		closeOnce.Do(func() {
-			_ = guest.Close()
-			// THE WHOLE DEADLINE, NOT ONLY THE WRITES': a write held back while a key exchange
-			// the client never finishes is waiting on the library's condition, which no
-			// write deadline wakes; the read that then fails does.
-			//nolint:errcheck // the connection is closed below whatever this answers; it only bounds the wait before
-			conn.SetDeadline(time.Now().Add(noticeWait))
-			_ = channel.Close()
-
-			s.cfg.closed()
-
-			// THE CLIENT'S CLOSE, AWAITED A MOMENT: during a key exchange the status and the
-			// close are only queued, and a connection closed at once would take them with it,
-			// so a responsive client would hear its shell end without its status. Its close
-			// ends the channel's requests.
-			grace := time.NewTimer(noticeWait)
-
-			select {
-			case <-terminal.ended:
-			case <-grace.C:
-			}
-
-			grace.Stop()
-
-			_ = conn.Close()
-		})
+		closeOnce.Do(func() { endTerminal(guest, channel, conn, terminal.ended, s.cfg.notice, s.cfg.closed) })
 	}
 	defer closeBoth()
 
@@ -1263,7 +1280,7 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 						tell(channel, "\r\nbillet: this terminal is no longer admitted\r\n")
 					})
 
-					notice := time.NewTimer(noticeWait)
+					notice := time.NewTimer(s.cfg.notice)
 
 					select {
 					case <-told:
@@ -1302,7 +1319,7 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 			// a terminal: a client that withholds its window or a key exchange's end would
 			// otherwise keep a shell that has exited, and its hold, open.
 			//nolint:errcheck // the terminal ends next whatever this answers; it only bounds the status's send
-			conn.SetDeadline(time.Now().Add(noticeWait))
+			conn.SetDeadline(time.Now().Add(s.cfg.notice))
 			//nolint:errcheck // a client that has gone hears no status; the shell's exit is the guest's word all the same.
 			channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{uint32(status)}))
 
