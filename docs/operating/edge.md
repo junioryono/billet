@@ -70,7 +70,7 @@ $ billet sessions revoke --subject octocat --issuer github
 $ billet sessions revoke --all
 ```
 
-A revoked session is refused on its next request, wherever it was revoked. The requests it had open on the controller end within about two seconds, when the edge's watch reads the revocation; an end stamped by a clock more than 30 seconds behind the controller's can be missed by the watch, and is still refused on the next request.
+A revoked session is refused on its next request, wherever it was revoked. The requests it had open on the controller end within about two seconds, when the edge's watch reads the revocation; one stamped by a clock further behind, or committed late, is found within 30 seconds, when the edge checks every session it holds against those still standing.
 
 ## Keeping it private
 

@@ -64,13 +64,7 @@ func (c Cookies) SessionToken(r *http.Request) (Secret, bool) {
 // well formed or not: a credential was presented, and what it is decides
 // whether the request is refused as unauthenticated or as carrying two.
 func (c Cookies) SessionPresented(r *http.Request) bool {
-	for _, k := range r.Cookies() {
-		if k.Name == c.name(sessionCookie) {
-			return true
-		}
-	}
-
-	return false
+	return len(presented(r, c.name(sessionCookie))) > 0
 }
 
 // OriginIs says the request's one Origin header is the public origin.
@@ -121,17 +115,36 @@ func (c Cookies) SignInState(r *http.Request) (string, bool) {
 // order: a browser sends every cookie whose path matches, and a second one with
 // the same name is what a cookie planted by a sibling path or host looks like.
 func (c Cookies) read(r *http.Request, base string) (Secret, bool) {
-	var found []string
-	for _, k := range r.Cookies() {
-		if k.Name == c.name(base) {
-			found = append(found, k.Value)
-		}
-	}
+	found := presented(r, c.name(base))
 	if len(found) != 1 || found[0] == "" {
 		return "", false
 	}
 
 	return Secret(found[0]), true
+}
+
+// presented is the value of every cookie named name the request carries, read
+// from its Cookie headers themselves. NOT r.Cookies(): it drops a pair it judges
+// malformed, and every pair past its limit on how many it parses, so a session
+// cookie hidden among enough filler, or beside a malformed one, would go
+// uncounted and a request carrying two credentials pass as carrying one.
+func presented(r *http.Request, name string) []string {
+	var found []string
+	for _, line := range r.Header.Values("Cookie") {
+		for pair := range strings.SplitSeq(line, ";") {
+			k, v, _ := strings.Cut(strings.TrimSpace(pair), "=")
+			if strings.TrimSpace(k) != name {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+				v = v[1 : len(v)-1]
+			}
+			found = append(found, v)
+		}
+	}
+
+	return found
 }
 
 // Errors a mutation is refused with.

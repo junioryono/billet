@@ -254,6 +254,87 @@ func (q *Queries) ListEdgeSessionsEndedSince(ctx context.Context, arg ListEdgeSe
 	return items, nil
 }
 
+const listEdgeSessionsWithPrefix = `-- name: ListEdgeSessionsWithPrefix :many
+SELECT session_id
+  FROM edge_sessions
+ WHERE ended_at = '' AND expires_at > CAST($1 AS TEXT)
+   AND substr(session_id, 1, length(CAST($2 AS TEXT))) = CAST($2 AS TEXT)
+ ORDER BY session_id
+ LIMIT 2
+`
+
+type ListEdgeSessionsWithPrefixParams struct {
+	Now    string
+	Prefix string
+}
+
+// The standing sessions at @now whose id starts with @prefix, at most two: a
+// revoke by prefix needs to know whether the prefix names one session among
+// every session standing, not among the newest a list shows.
+func (q *Queries) ListEdgeSessionsWithPrefix(ctx context.Context, arg ListEdgeSessionsWithPrefixParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listEdgeSessionsWithPrefix, arg.Now, arg.Prefix)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var session_id string
+		if err := rows.Scan(&session_id); err != nil {
+			return nil, err
+		}
+		items = append(items, session_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStandingEdgeSessionIDs = `-- name: ListStandingEdgeSessionIDs :many
+SELECT session_id
+  FROM edge_sessions
+ WHERE ended_at = '' AND expires_at > CAST($1 AS TEXT) AND session_id > CAST($2 AS TEXT)
+ ORDER BY session_id
+ LIMIT CAST($3 AS BIGINT)
+`
+
+type ListStandingEdgeSessionIDsParams struct {
+	Now     string
+	AfterID string
+	MaxRows int64
+}
+
+// The ids of the sessions standing at @now, after @after_id in id order, bounded:
+// the edge's reconciliation, which ends every grant it holds whose session no
+// longer stands, however late that session's end was committed or by whichever
+// clock it was stamped. Read on the primary key.
+func (q *Queries) ListStandingEdgeSessionIDs(ctx context.Context, arg ListStandingEdgeSessionIDsParams) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listStandingEdgeSessionIDs, arg.Now, arg.AfterID, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var session_id string
+		if err := rows.Scan(&session_id); err != nil {
+			return nil, err
+		}
+		items = append(items, session_id)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const readEdgeSession = `-- name: ReadEdgeSession :one
 SELECT session_id, csrf_hash, kind, issuer, subject, subject_id, display_name, created_at,
        expires_at, ended_at, ended_reason

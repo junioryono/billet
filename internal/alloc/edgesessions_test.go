@@ -226,3 +226,54 @@ func TestSessionsEndedInOneInstantArePagedByID(t *testing.T) {
 		t.Errorf("paged %v; want every session once, in id order", seen)
 	}
 }
+
+// A PREFIX IS LOOKED UP AMONG EVERY STANDING SESSION: one older session sharing
+// it is seen, however many newer ones stand, and an ended or expired one is not.
+func TestAPrefixIsLookedUpAmongEveryStandingSession(t *testing.T) {
+	now := time.Date(2026, 11, 29, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	old := "abcd0000000000000000000000000001"
+	if err := a.CreateEdgeSession(t.Context(), sessionFor(old, "octocat", now)); err != nil {
+		t.Fatalf("CreateEdgeSession: %v", err)
+	}
+	now = now.Add(time.Minute)
+	for _, id := range []string{"abcd0000000000000000000000000002", sessionB, sessionC} {
+		if err := a.CreateEdgeSession(t.Context(), sessionFor(id, "hubot", now)); err != nil {
+			t.Fatalf("CreateEdgeSession: %v", err)
+		}
+	}
+
+	if got, err := a.EdgeSessionsWithPrefix(t.Context(), now, "abcd0000"); err != nil || len(got) != 2 {
+		t.Errorf("a prefix two sessions share = %v, %v; want both", got, err)
+	}
+	if got, err := a.EdgeSessionsWithPrefix(t.Context(), now, "bbbb"); err != nil || len(got) != 1 || got[0] != sessionB {
+		t.Errorf("a prefix one session has = %v, %v", got, err)
+	}
+
+	if ended, err := a.EndEdgeSession(t.Context(), old, EdgeRevoked, "root"); err != nil || !ended {
+		t.Fatalf("EndEdgeSession = %v, %v", ended, err)
+	}
+	if got, err := a.EdgeSessionsWithPrefix(t.Context(), now, "abcd0000"); err != nil || len(got) != 1 {
+		t.Errorf("after the older one ended = %v, %v; want the one standing", got, err)
+	}
+	if got, err := a.EdgeSessionsWithPrefix(t.Context(), now.Add(2*time.Hour), "bbbb"); err != nil || len(got) != 0 {
+		t.Errorf("an expired session = %v, %v; want none", got, err)
+	}
+	if _, err := a.EdgeSessionsWithPrefix(t.Context(), now, ""); err == nil {
+		t.Error("an empty prefix was taken")
+	}
+
+	// WHAT STANDS IS LISTED IN ID ORDER, A PAGE AT A TIME, without the ended one.
+	first, err := a.StandingEdgeSessionIDs(t.Context(), now, "", 2)
+	if err != nil || strings.Join(first, ",") != "abcd0000000000000000000000000002,"+sessionB {
+		t.Fatalf("the first page of what stands = %v, %v", first, err)
+	}
+	rest, err := a.StandingEdgeSessionIDs(t.Context(), now, first[1], 2)
+	if err != nil || strings.Join(rest, ",") != sessionC {
+		t.Errorf("the next page = %v, %v", rest, err)
+	}
+	if late, err := a.StandingEdgeSessionIDs(t.Context(), now.Add(2*time.Hour), "", 10); err != nil || len(late) != 0 {
+		t.Errorf("what stands once every session expired = %v, %v", late, err)
+	}
+}

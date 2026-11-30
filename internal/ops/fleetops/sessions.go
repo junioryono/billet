@@ -14,8 +14,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 )
 
-// sessionsListed bounds what `billet sessions list` reads and what a revoke by
-// id prefix searches.
+// sessionsListed bounds what `billet sessions list` reads.
 const sessionsListed = 1000
 
 // Sessions is the operator's view of who is signed in at the edge (ADR-035), and
@@ -120,7 +119,9 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 	subject := fs.String("subject", "", "revoke every session of this GitHub login or issuer subject; needs --issuer")
 	issuer := fs.String("issuer", "", "the issuer of --subject: github, or the issuer's identifier")
 	all := fs.Bool("all", false, "revoke every standing session")
-	if err := cli.Parse(fs, args); err != nil {
+	// THE ID ON EITHER SIDE OF THE FLAGS, as an operator writes it.
+	named, err := cli.ParseWithName(fs, args)
+	if err != nil {
 		return err
 	}
 
@@ -128,13 +129,13 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 
 	switch {
-	case *all && (fs.NArg() != 0 || given["subject"] || given["issuer"]):
+	case *all && (named != "" || given["subject"] || given["issuer"]):
 		return errors.New("billet sessions revoke: --all revokes every session; give it alone")
 	case given["subject"] != given["issuer"]:
 		return errors.New("billet sessions revoke: --subject and --issuer name a subject together; give both")
-	case given["subject"] && fs.NArg() != 0:
+	case given["subject"] && named != "":
 		return errors.New("billet sessions revoke: give a session id or --subject, not both")
-	case !*all && !given["subject"] && fs.NArg() != 1:
+	case !*all && !given["subject"] && named == "":
 		return errors.New("usage: billet sessions revoke <session id> | --subject <s> --issuer <i> | --all")
 	case given["subject"] && (*subject == "" || *issuer == ""):
 		return errors.New("billet sessions revoke: --subject and --issuer may not be empty")
@@ -176,7 +177,7 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 		fmt.Fprintf(env.Stdout, "Revoked %d sessions of %s. Each is refused on its next request.\n", n,
 			strconv.Quote(who))
 	default:
-		id, err := sessionNamed(ctx, a, fs.Arg(0))
+		id, err := sessionNamed(ctx, a, named)
 		if err != nil {
 			return err
 		}
@@ -196,27 +197,22 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 // sessionNamed is the one standing session an id or a prefix of one names.
 func sessionNamed(ctx context.Context, a *alloc.Allocator, name string) (string, error) {
 	name = strings.ToLower(name)
-	if len(name) < minSessionPrefix || strings.Trim(name, "0123456789abcdef") != "" {
+	if len(name) < minSessionPrefix || len(name) > sessionIDLength || strings.Trim(name, "0123456789abcdef") != "" {
 		return "", fmt.Errorf("billet sessions revoke: %s is not a session id or a prefix of %d or more of its "+
 			"hex digits; `billet sessions list` shows them", strconv.Quote(name), minSessionPrefix)
 	}
 
-	// A WHOLE ID NAMES ITS SESSION WHEREVER IT IS IN THE LIST: only a prefix is
-	// looked up, among the newest sessionsListed.
+	// A WHOLE ID NAMES ITS SESSION, standing or not: ending it says which.
 	if len(name) == sessionIDLength {
 		return name, nil
 	}
 
-	standing, err := a.EdgeSessions(ctx, time.Now(), sessionsListed)
+	// A PREFIX IS LOOKED UP AMONG EVERY STANDING SESSION, never only the newest a
+	// list shows: one older session sharing it would otherwise go unseen, and the
+	// prefix be taken to name the newer one alone.
+	found, err := a.EdgeSessionsWithPrefix(ctx, time.Now(), name)
 	if err != nil {
 		return "", err
-	}
-
-	var found []string
-	for i := range standing {
-		if strings.HasPrefix(standing[i].ID, name) {
-			found = append(found, standing[i].ID)
-		}
 	}
 
 	switch len(found) {
@@ -226,6 +222,6 @@ func sessionNamed(ctx context.Context, a *alloc.Allocator, name string) (string,
 		return found[0], nil
 	}
 
-	return "", fmt.Errorf("billet sessions revoke: %d standing sessions' ids start with %s; give more of it",
-		len(found), name)
+	return "", fmt.Errorf("billet sessions revoke: more than one standing session's id starts with %s; "+
+		"give more of it", name)
 }

@@ -258,6 +258,8 @@ type ReadOps interface {
 	ListEdgeSessions(ctx context.Context, arg ledgerdb.ListEdgeSessionsParams) ([]ledgerdb.ListEdgeSessionsRow, error)
 	ListEdgeSessionsEndedSince(ctx context.Context,
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
+	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
+	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.

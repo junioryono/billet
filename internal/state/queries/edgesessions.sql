@@ -68,3 +68,25 @@ SELECT session_id, ended_at
 DELETE FROM edge_sessions
  WHERE expires_at < CAST(@before AS TEXT)
     OR (ended_at <> '' AND ended_at < CAST(@before AS TEXT));
+
+-- name: ListEdgeSessionsWithPrefix :many
+-- The standing sessions at @now whose id starts with @prefix, at most two: a
+-- revoke by prefix needs to know whether the prefix names one session among
+-- every session standing, not among the newest a list shows.
+SELECT session_id
+  FROM edge_sessions
+ WHERE ended_at = '' AND expires_at > CAST(@now AS TEXT)
+   AND substr(session_id, 1, length(CAST(@prefix AS TEXT))) = CAST(@prefix AS TEXT)
+ ORDER BY session_id
+ LIMIT 2;
+
+-- name: ListStandingEdgeSessionIDs :many
+-- The ids of the sessions standing at @now, after @after_id in id order, bounded:
+-- the edge's reconciliation, which ends every grant it holds whose session no
+-- longer stands, however late that session's end was committed or by whichever
+-- clock it was stamped. Read on the primary key.
+SELECT session_id
+  FROM edge_sessions
+ WHERE ended_at = '' AND expires_at > CAST(@now AS TEXT) AND session_id > CAST(@after_id AS TEXT)
+ ORDER BY session_id
+ LIMIT CAST(@max_rows AS BIGINT);

@@ -346,7 +346,7 @@ func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.Pub
 
 	switch {
 	case fresh && held:
-		return k, nil
+		return usable(k)
 	case fresh && recent:
 		return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
 	case backingOff:
@@ -361,10 +361,20 @@ func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.Pub
 	defer i.mu.Unlock()
 
 	if k, ok := i.pick(kid); ok {
-		return k, nil
+		return usable(k)
 	}
 
 	return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
+}
+
+// usable is a held key, or could-not-tell for one the issuer published that did
+// not parse.
+func usable(k crypto.PublicKey) (crypto.PublicKey, error) {
+	if _, broken := k.(unreadableKey); broken {
+		return nil, fmt.Errorf("%w: the key the token names does not parse", ErrUnavailable)
+	}
+
+	return k, nil
 }
 
 // wait is what a shared read answered, or the caller's own context ending: a
@@ -404,16 +414,35 @@ func (i *Issuer) pick(kid string) (crypto.PublicKey, bool) {
 // readKeys reads the issuer's keys through its discovery document, and keeps
 // them, or when the read failed. Called through the group, never with i.mu held.
 func (i *Issuer) readKeys(ctx context.Context, now time.Time) error {
+	// JUDGED AGAIN BY THE ONE READ THAT RUNS: a caller that passed the check
+	// before another's read finished must not start a second read the issuer just
+	// failed, nor one just made.
+	i.mu.Lock()
+	switch {
+	case !i.keysFailed.IsZero() && now.Sub(i.keysFailed) < failureBackoff:
+		i.mu.Unlock()
+
+		return fmt.Errorf("%w: its keys could not be read a moment ago", ErrUnavailable)
+	case i.keys != nil && now.Sub(i.keysReadAt) < keyRefetchEvery:
+		i.mu.Unlock()
+
+		return nil
+	}
+	i.mu.Unlock()
+
 	ctx, cancel := shared(ctx)
 	defer cancel()
 
+	started := time.Now()
 	keys, err := i.fetchKeys(ctx, now)
 
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
 	if err != nil {
-		i.keysFailed = now
+		// STAMPED WHEN IT FAILED, not when it began: a read that ran out its bound
+		// would otherwise have spent the backoff before it returned.
+		i.keysFailed = now.Add(time.Since(started))
 
 		return err
 	}
@@ -444,9 +473,15 @@ func (i *Issuer) fetchKeys(ctx context.Context, now time.Time) (map[string]crypt
 
 	keys := map[string]crypto.PublicKey{}
 	for _, raw := range set.Keys {
-		kid, key, ok := parseJWK(raw)
-		if ok {
+		kid, key, verdict := parseJWK(raw)
+		switch {
+		case verdict == jwkUsable:
 			keys[kid] = key
+		case verdict == jwkMalformed && kid == "":
+			// A KEY THAT CANNOT EVEN BE NAMED could be the one any token means.
+			return nil, fmt.Errorf("%w: a key in the issuer's set does not parse", ErrUnavailable)
+		case verdict == jwkMalformed:
+			keys[kid] = unreadableKey{}
 		}
 	}
 
@@ -468,16 +503,31 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 	}
 
 	v, err := wait(ctx, i.group.DoChan("discovery", func() (any, error) {
+		i.mu.Lock()
+		switch {
+		case i.discovery != nil && now.Sub(i.readAt) < discoveryLife:
+			d := i.discovery
+			i.mu.Unlock()
+
+			return d, nil
+		case !i.discFailed.IsZero() && now.Sub(i.discFailed) < failureBackoff:
+			i.mu.Unlock()
+
+			return nil, fmt.Errorf("%w: its discovery document could not be read a moment ago", ErrUnavailable)
+		}
+		i.mu.Unlock()
+
 		ctx, cancel := shared(ctx)
 		defer cancel()
 
+		started := time.Now()
 		read, err := i.readDiscovery(ctx)
 
 		i.mu.Lock()
 		defer i.mu.Unlock()
 
 		if err != nil {
-			i.discFailed = now
+			i.discFailed = now.Add(time.Since(started))
 
 			return nil, err
 		}
@@ -556,9 +606,25 @@ func (i *Issuer) fetch(ctx context.Context, endpoint string) ([]byte, error) {
 	return body, nil
 }
 
-// parseJWK is one key of a set, false for a key this package does not verify
-// with: one that is not for signing, or of a type or curve it does not accept.
-func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, bool) {
+// unreadableKey stands in a key set for a key of a kind this package verifies
+// with whose material does not parse: a token naming it is could-not-tell, never
+// refused, since the issuer may have meant a key it published wrongly.
+type unreadableKey struct{}
+
+// jwkVerdict is what parseJWK made of one key of a set.
+type jwkVerdict int
+
+const (
+	jwkUsable jwkVerdict = iota
+	// jwkIgnored is a key this package does not verify with: not for signing, or
+	// of a type or curve it does not accept.
+	jwkIgnored
+	// jwkMalformed is a key of a kind it does verify with that does not parse.
+	jwkMalformed
+)
+
+// parseJWK is one key of a set and what was made of it.
+func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 	var k struct {
 		Kty string `json:"kty"`
 		Kid string `json:"kid"`
@@ -569,8 +635,11 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, bool) {
 		X   string `json:"x"`
 		Y   string `json:"y"`
 	}
-	if json.Unmarshal(raw, &k) != nil || (k.Use != "" && k.Use != "sig") {
-		return "", nil, false
+	if json.Unmarshal(raw, &k) != nil {
+		return "", nil, jwkMalformed
+	}
+	if k.Use != "" && k.Use != "sig" {
+		return "", nil, jwkIgnored
 	}
 
 	b := func(s string) []byte {
@@ -582,39 +651,39 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, bool) {
 		return v
 	}
 
-	switch k.Kty {
-	case "RSA":
+	switch {
+	case k.Kty == "RSA":
 		n, e := b(k.N), b(k.E)
 		if len(n) == 0 || len(e) == 0 || len(e) > 4 {
-			return "", nil, false
+			return k.Kid, nil, jwkMalformed
 		}
 		exp := int(new(big.Int).SetBytes(e).Int64())
 		if exp < 3 {
-			return "", nil, false
+			return k.Kid, nil, jwkMalformed
 		}
 
-		return k.Kid, &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exp}, true
-	case "EC":
+		return k.Kid, &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: exp}, jwkUsable
+	case k.Kty == "EC" && k.Crv == "P-256":
 		x, y := b(k.X), b(k.Y)
-		if k.Crv != "P-256" || len(x) != 32 || len(y) != 32 {
-			return "", nil, false
+		if len(x) != 32 || len(y) != 32 {
+			return k.Kid, nil, jwkMalformed
 		}
 		key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, x...), y...))
 		if err != nil {
-			return "", nil, false
+			return k.Kid, nil, jwkMalformed
 		}
 
-		return k.Kid, key, true
-	case "OKP":
+		return k.Kid, key, jwkUsable
+	case k.Kty == "OKP" && k.Crv == "Ed25519":
 		x := b(k.X)
-		if k.Crv != "Ed25519" || len(x) != ed25519.PublicKeySize {
-			return "", nil, false
+		if len(x) != ed25519.PublicKeySize {
+			return k.Kid, nil, jwkMalformed
 		}
 
-		return k.Kid, ed25519.PublicKey(x), true
+		return k.Kid, ed25519.PublicKey(x), jwkUsable
 	}
 
-	return "", nil, false
+	return "", nil, jwkIgnored
 }
 
 // AuthorizeURL is where a browser is sent to sign in through the issuer, with a

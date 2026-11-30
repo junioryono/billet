@@ -73,7 +73,7 @@ func TestSessionsAreRevokedByIDSubjectOrAll(t *testing.T) {
 
 	env, out := bufferedEnv()
 	if err := Sessions(t.Context(), env, []string{"revoke", "--config", cfg, "aaaa1111"}); err == nil ||
-		!strings.Contains(err.Error(), "2 standing sessions") {
+		!strings.Contains(err.Error(), "more than one standing session") {
 		t.Errorf("an ambiguous prefix: %v", err)
 	}
 	if err := Sessions(t.Context(), env, []string{"revoke", "--config", cfg, "cccc3333"}); err != nil {

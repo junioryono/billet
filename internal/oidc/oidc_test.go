@@ -418,3 +418,30 @@ func TestAnIssuerThatDidNotAnswerIsNotAskedAgainAtOnce(t *testing.T) {
 		t.Errorf("after the backoff, a reachable issuer: %v", err)
 	}
 }
+
+// A KEY THE ISSUER PUBLISHED THAT DOES NOT PARSE IS COULD-NOT-TELL for a token
+// naming it, never a refusal; a key of a kind this package does not verify with
+// is simply not one, and the rest of the set still verifies.
+func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	good, _ := rsa.GenerateKey(rand.Reader, 2048)
+	f.setKeys(rsaJWK("good", &good.PublicKey),
+		map[string]string{"kty": "RSA", "kid": "broken", "n": "", "e": "AQAB"},
+		map[string]string{"kty": "EC", "kid": "p384", "crv": "P-384", "x": "AA", "y": "AA"})
+	now := time.Now()
+	i := issuerFor(f, Config{Audience: "billet"})
+
+	if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "good", claimsAt(f, now), good), now); err != nil {
+		t.Errorf("a token signed by the set's good key: %v", err)
+	}
+	if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "broken", claimsAt(f, now), good),
+		now); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("a token naming the key that does not parse: %v; want could-not-tell", err)
+	}
+	if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "p384", claimsAt(f, now), good),
+		now); !errors.Is(err, ErrRefused) {
+		t.Errorf("a token naming a key of a curve this package does not verify with: %v; want refused", err)
+	}
+}

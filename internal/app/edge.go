@@ -68,8 +68,8 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 		return &ServingEdge{}, nil
 	}
 
-	served, err := serveEdge(ctx, cp.cfg, cp.allocator, cp.steering.EdgeGitHub, os.Getenv, slog.Default(),
-		c.loops.Background)
+	served, err := serveEdge(ctx, cp.cfg, cp.allocator, cp.steering.EdgeGitHub, cp.steering.EdgeListener, os.Getenv,
+		slog.Default(), c.loops.Background)
 	if err != nil {
 		slog.Error("the edge is not served: sign-in and the API are unavailable until it is fixed and the "+
 			"control plane restarted", "error", err)
@@ -83,7 +83,7 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 // serveEdge builds the edge from cfg over the allocator, binds it, and runs it
 // and its loops through background until their context ends.
 func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, githubBase string,
-	getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
+	bound net.Listener, getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
 ) (*ServingEdge, error) {
 	e := cfg.Server.Edge
 
@@ -106,9 +106,11 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, gith
 		return nil, err
 	}
 
-	ln, err := net.Listen("tcp", e.Listen)
-	if err != nil {
-		return nil, fmt.Errorf("server.edge.listen %s: %w", e.Listen, err)
+	ln := bound
+	if ln == nil {
+		if ln, err = net.Listen("tcp", e.Listen); err != nil {
+			return nil, fmt.Errorf("server.edge.listen %s: %w", e.Listen, err)
+		}
 	}
 
 	limited := netutil.LimitListener(ln, edgeMaxConnections)
@@ -290,6 +292,10 @@ func (s edgeSessions) EndedSince(ctx context.Context, since time.Time, afterID s
 	}
 
 	return out, nil
+}
+
+func (s edgeSessions) Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error) {
+	return s.a.StandingEdgeSessionIDs(ctx, now, afterID, limit)
 }
 
 func (s edgeSessions) Forget(ctx context.Context, before time.Time) (int64, error) {

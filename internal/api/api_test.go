@@ -349,10 +349,27 @@ func TestACursorFromElsewhereIsRefused(t *testing.T) {
 	if next == "" {
 		t.Fatal("no cursor")
 	}
-	tampered := []byte(next)
-	tampered[len(tampered)/2] ^= 1
-	for name, cursor := range map[string]string{"another process's": next, "tampered": string(tampered)} {
-		code, body := get(t, after, g, "/api/v1/jobs", "/api/v1/jobs?limit=1&cursor="+cursor)
+	if code, body := get(t, before, g, "/api/v1/jobs", "/api/v1/jobs?limit=1&cursor="+next); code != http.StatusOK {
+		t.Fatalf("the cursor, intact, at the process that handed it out: %d %s", code, body)
+	}
+
+	// TAMPERED WITH UNDER THE KEY THAT SEALED IT, so only the tampering refuses it:
+	// one sealed byte flipped, and the cursor encoded again.
+	sealed, err := base64.RawURLEncoding.DecodeString(next)
+	if err != nil {
+		t.Fatalf("the cursor is not base64url: %v", err)
+	}
+	sealed[len(sealed)-1] ^= 1
+	tampered := base64.RawURLEncoding.EncodeToString(sealed)
+
+	for name, c := range map[string]struct {
+		at     *api.API
+		cursor string
+	}{
+		"another process's": {after, next},
+		"tampered":          {before, tampered},
+	} {
+		code, body := get(t, c.at, g, "/api/v1/jobs", "/api/v1/jobs?limit=1&cursor="+c.cursor)
 		if code != http.StatusBadRequest || codeOf(t, body) != api.CodeBadRequest {
 			t.Errorf("%s cursor: %d %s", name, code, body)
 		}

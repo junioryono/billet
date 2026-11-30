@@ -33,8 +33,32 @@ func freeLoopbackPort(t *testing.T) int {
 // the edge answers by the time the service manager is told the plane is serving,
 // and refuses an unauthenticated API request. A runServer that stopped calling
 // ServeEdge fails here; where in the order it is called is not held by this test.
+//
+// THE PORT IS CHOSEN, RELEASED AND THEN BOUND by the real runServer, which takes
+// no listener from a test, so another process can take it in between; an attempt
+// where nothing answered at all is made again on another port, and one where the
+// edge answered wrongly is never retried.
 func TestTheControllerServesTheEdgeByTheTimeItIsReady(t *testing.T) {
 	t.Parallel()
+
+	var health, api int
+	for range 3 {
+		health, api = serveEdgeOnce(t)
+		if health != 0 {
+			break
+		}
+	}
+	if health != http.StatusOK || api != http.StatusUnauthorized {
+		t.Errorf("when the plane said it was serving, the edge answered /healthz %d and an unauthenticated "+
+			"API request %d; want 200 and 401 (0 is nothing answering)", health, api)
+	}
+}
+
+// serveEdgeOnce runs the control plane with an edge on a free port, and answers
+// what /healthz and an unauthenticated API request got once it said it was
+// serving: 0 for a request nothing answered.
+func serveEdgeOnce(t *testing.T) (int, int) {
+	t.Helper()
 
 	port := freeLoopbackPort(t)
 	addr := "127.0.0.1:" + strconv.Itoa(port)
@@ -72,8 +96,6 @@ func TestTheControllerServesTheEdgeByTheTimeItIsReady(t *testing.T) {
 	if run.exit != nil {
 		t.Fatalf("the control plane exited with %v", run.exit)
 	}
-	if health != http.StatusOK || api != http.StatusUnauthorized {
-		t.Errorf("when the plane said it was serving, the edge answered /healthz %d and an unauthenticated "+
-			"API request %d; want 200 and 401", health, api)
-	}
+
+	return health, api
 }

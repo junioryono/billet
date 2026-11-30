@@ -307,6 +307,21 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 		}
 	}
 
+	// A SESSION COOKIE HIDDEN WHERE GO'S PARSER DOES NOT LOOK IS STILL COUNTED:
+	// past its limit on how many pairs it parses, and beside a pair it drops.
+	filler := strings.Repeat("f=1; ", 3500)
+	for name, header := range map[string]string{
+		"past the parser's limit": filler + "__Host-billet-session=t; __Host-billet-session=u",
+		"beside a malformed pair": "__Host-billet-session=t; __Host-billet-session=u\x7f",
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.Header.Set("Cookie", header)
+		if _, token := c.SessionToken(r); !c.SessionPresented(r) || token {
+			t.Errorf("%s: presented %v, token %v; want two presented and none taken", name,
+				c.SessionPresented(r), token)
+		}
+	}
+
 	for origins, want := range map[string]bool{"https://b.example": true, "https://B.example": true,
 		"https://evil.example": false, "null": false, "": false} {
 		r := httptest.NewRequest(http.MethodPost, "/", nil)

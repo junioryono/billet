@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +95,20 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 		ctx, cancel := a.grant.Bind(r.Context())
 		defer cancel()
 
+		// NO HANDLER RUNS UNDER A GRANT ALREADY OVER: one that expired or was ended
+		// while it was being authenticated is refused as if it had never held. A
+		// handler that reads its grant without asking its context would otherwise
+		// answer for it.
+		if !a.grant.Holds() {
+			over := refuseNoSession
+			if a.perRequest {
+				over = refuseExpired
+			}
+			over.write(w, s.cookies)
+
+			return
+		}
+
 		next.ServeHTTP(w, r.WithContext(webauth.WithGrant(ctx, a.grant)))
 	})
 }
@@ -176,7 +191,10 @@ func (s *Server) bearer(ctx context.Context, header []string) (*webauth.Grant, *
 
 	// NO LONGER THAN THE TOKEN, AND NEVER ALREADY OVER: a token within the
 	// verifier's leeway past its expiry is refused here as expired, rather than
-	// granted a context that is cancelled before the request begins.
+	// granted a context that is cancelled before the request begins. The clock is
+	// read again, since asking the issuer for its keys can take a while, and a
+	// token can expire while it does.
+	now = s.opts.Now()
 	expires := now.Add(s.opts.Lifetime)
 	if claims.Expiry.Before(expires) {
 		expires = claims.Expiry
@@ -343,11 +361,17 @@ func (s *Server) recheck(ctx context.Context, row *Session, l *live, now time.Ti
 // reread is one recheck's work.
 func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Time) *refusal {
 	l.mu.Lock()
-	token, checked := l.token, l.checkedAt
+	token, checked, failedAt := l.token, l.checkedAt, l.failedAt
 	l.mu.Unlock()
 
-	if now.Sub(checked) < s.opts.Recheck {
+	// JUDGED AGAIN HERE, by the one read that runs: a caller that passed the check
+	// before another's read finished must not start a second read GitHub will not
+	// answer, nor one already made.
+	switch {
+	case now.Sub(checked) < s.opts.Recheck:
 		return nil
+	case !failedAt.IsZero() && s.opts.Now().Sub(failedAt) < recheckBackoff:
+		return refuseUnavailable
 	}
 
 	gh := s.opts.GitHub
@@ -364,7 +388,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 			return refuseSignInAgain
 		case err != nil:
 			s.opts.Log.Warn("a person's GitHub token could not be refreshed", "session", row.ID, "error", err)
-			s.failed(l, now)
+			s.failed(l)
 
 			return refuseUnavailable
 		}
@@ -390,7 +414,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 		return refuseTooMany
 	case err != nil:
 		s.opts.Log.Warn("what a person may see could not be read from GitHub", "session", row.ID, "error", err)
-		s.failed(l, now)
+		s.failed(l)
 
 		return refuseUnavailable
 	}
@@ -429,11 +453,14 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 
 // failed records a recheck GitHub did not answer, which the next requests back
 // off from.
-func (s *Server) failed(l *live, now time.Time) {
+//
+// STAMPED WHEN IT FAILED, not when the read began: a read that ran out its
+// budget would otherwise have spent the whole backoff before it returned.
+func (s *Server) failed(l *live) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	l.failedAt = now
+	l.failedAt = s.opts.Now()
 }
 
 // end ends a session in the store and drops its grant. A store that cannot be
@@ -482,8 +509,16 @@ const (
 	// than its stamp. Ending a grant twice is harmless; the session's own row,
 	// read at every request, is what refuses it whatever the watch saw.
 	watchOverlap = 30 * time.Second
-	sweepEvery   = time.Hour
-	sessionsKept = 30 * 24 * time.Hour
+	// reconcileEvery is how often the watch reads which sessions stand and ends
+	// every grant it holds whose session does not: the one check that an end
+	// committed later than the overlap, or stamped by a clock further behind, is
+	// not missed until the grant's own expiry.
+	reconcileEvery = 30 * time.Second
+	// reconcilePages bounds one reconciliation; one that cannot finish ends
+	// nothing, since a session it did not reach is not one it saw ended.
+	reconcilePages = 200
+	sweepEvery     = time.Hour
+	sessionsKept   = 30 * 24 * time.Hour
 )
 
 // Watch ends the grant of every session the store says ended, so the requests
@@ -494,6 +529,7 @@ func (s *Server) Watch(ctx context.Context) {
 	defer ticker.Stop()
 
 	since, after := s.opts.Now().Add(-watchOverlap), ""
+	reconciled := s.opts.Now()
 
 	for {
 		select {
@@ -511,6 +547,66 @@ func (s *Server) Watch(ctx context.Context) {
 		}
 
 		since, after = s.look(ctx, since, after, now)
+
+		if now.Sub(reconciled) >= reconcileEvery {
+			s.reconcile(ctx, now)
+			reconciled = now
+		}
+	}
+}
+
+// reconcile ends every grant this process holds whose session the store does not
+// list as standing at now. A read that fails, or a list too long to finish, ends
+// nothing: a session it did not see is not one it saw ended.
+func (s *Server) reconcile(ctx context.Context, now time.Time) {
+	s.mu.Lock()
+	held := make([]string, 0, len(s.live))
+	for id := range s.live {
+		held = append(held, id)
+	}
+	s.mu.Unlock()
+
+	if len(held) == 0 {
+		return
+	}
+	slices.Sort(held)
+
+	// FROM JUST BELOW THE LOWEST ID HELD TO THE HIGHEST: a prefix of an id sorts
+	// before it, and nothing outside that range is asked about.
+	after, last := "", held[len(held)-1]
+	if first := held[0]; first != "" {
+		after = first[:len(first)-1]
+	}
+	standing := map[string]bool{}
+	finished := false
+
+	for range reconcilePages {
+		ids, err := s.opts.Store.Standing(ctx, now, after, watchBatch)
+		if err != nil {
+			s.opts.Log.Warn("which sessions stand could not be read", "error", err)
+
+			return
+		}
+		for _, id := range ids {
+			standing[id] = true
+		}
+		if len(ids) < watchBatch || ids[len(ids)-1] >= last {
+			finished = true
+
+			break
+		}
+		after = ids[len(ids)-1]
+	}
+	if !finished {
+		s.opts.Log.Warn("too many sessions stand to reconcile the grants held against them in one look")
+
+		return
+	}
+
+	for _, id := range held {
+		if !standing[id] {
+			s.drop(id)
+		}
 	}
 }
 

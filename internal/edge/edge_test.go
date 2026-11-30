@@ -124,6 +124,22 @@ func (m *memStore) EndedSince(_ context.Context, since time.Time, afterID string
 	return out[:min(len(out), limit)], nil
 }
 
+// Standing answers as the ledger's query does: the ids standing at now after
+// afterID, in id order, at most limit.
+func (m *memStore) Standing(_ context.Context, now time.Time, afterID string, limit int) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for id, s := range m.byID {
+		if s.EndedAt.IsZero() && s.ExpiresAt.After(now) && id > afterID {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+
+	return out[:min(len(out), limit)], nil
+}
+
 func (m *memStore) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
 
 func (m *memStore) only() *Session {
@@ -265,6 +281,8 @@ type fakeIssuer struct {
 	claims    oidc.Claims
 	verified  int
 	nonce     string
+	// during, when set, runs inside Verify: the time asking the issuer takes.
+	during func()
 }
 
 func (f *fakeIssuer) Name() string    { return f.name }
@@ -274,6 +292,9 @@ func (f *fakeIssuer) Verify(context.Context, string, time.Time) (oidc.Claims, er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.verified++
+	if f.during != nil {
+		f.during()
+	}
 	if f.verifyErr != nil {
 		return oidc.Claims{}, f.verifyErr
 	}
@@ -729,6 +750,47 @@ func TestTheWatchPagesThroughSessionsEndedInOneInstant(t *testing.T) {
 	})
 }
 
+// AN END THE WATCH'S OVERLAP NEVER SHOWS STILL ENDS WHAT ITS SESSION AUTHORISED:
+// one stamped a minute in the past, as a commit that became visible late or a
+// host whose clock runs behind would leave it, is found by the reconciliation.
+func TestAnEndStampedBehindTheOverlapIsStillReconciled(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Watch(ctx)
+
+		b := r.signIn()
+		done := make(chan int, 1)
+		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", b.send).Code }()
+		<-r.api.entered
+
+		r.store.mu.Lock()
+		r.store.only().EndedAt = time.Now().Add(-time.Minute)
+		r.store.mu.Unlock()
+
+		time.Sleep(2 * watchEvery)
+		synctest.Wait()
+		select {
+		case <-r.api.ended:
+			t.Fatal("the stale end reached the watch's look; this test proves nothing about reconciling")
+		default:
+		}
+
+		time.Sleep(reconcileEvery)
+		synctest.Wait()
+		select {
+		case <-r.api.ended:
+		default:
+			t.Fatal("the request a session ended behind the overlap authorised is still running")
+		}
+		<-done
+		stop()
+	})
+}
+
 // holds says this process still keeps a grant for the session.
 func (s *Server) holds(id string) bool {
 	s.mu.Lock()
@@ -1170,6 +1232,23 @@ func TestSigningOutNeedsTheOriginAndTheSessionsCSRF(t *testing.T) {
 	}
 	if rec := r.do(http.MethodGet, "/auth/sign-out", b.send); rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("signing out by GET: %d", rec.Code)
+	}
+}
+
+// A BEARER TOKEN THAT EXPIRES WHILE ITS ISSUER IS ASKED IS REFUSED AS EXPIRED,
+// never granted a context already over.
+func TestABearerTokenThatExpiresWhileItsIssuerIsAskedIsRefused(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.issuer.claims.Expiry = r.clock.Now().Add(30 * time.Second)
+	r.issuer.during = func() { r.clock.advance(time.Minute) }
+
+	payload, _ := json.Marshal(map[string]string{"iss": "https://idp.example.com"})
+	raw := "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".sig"
+	rec := r.do(http.MethodGet, "/api/v1/x", func(req *http.Request) { req.Header.Set("Authorization", "Bearer "+raw) })
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "expired") {
+		t.Errorf("a token that expired while its issuer was asked: %d %s", rec.Code, rec.Body)
 	}
 }
 

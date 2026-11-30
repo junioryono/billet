@@ -250,6 +250,56 @@ func (a *Allocator) EdgeSessions(ctx context.Context, now time.Time, limit int) 
 	return out, err
 }
 
+// EdgeSessionsWithPrefix is the ids of at most two sessions standing at now whose
+// id starts with prefix, among every standing session: one is the session the
+// prefix names, two say it names more than one.
+func (a *Allocator) EdgeSessionsWithPrefix(ctx context.Context, now time.Time, prefix string) ([]string, error) {
+	if prefix == "" {
+		return nil, errors.New("alloc: an empty prefix names every session")
+	}
+
+	var out []string
+
+	err := a.db.View(ctx, func(q querier) error {
+		ids, err := state.ReadQueries(q).ListEdgeSessionsWithPrefix(ctx, ledgerdb.ListEdgeSessionsWithPrefixParams{
+			Now: ts(now), Prefix: prefix,
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: find the sessions whose id starts with %s: %w", prefix, err)
+		}
+		out = ids
+
+		return nil
+	})
+
+	return out, err
+}
+
+// StandingEdgeSessionIDs is the ids of the sessions standing at now after afterID,
+// in id order, at most limit; a caller that reads limit reads on from the last.
+func (a *Allocator) StandingEdgeSessionIDs(ctx context.Context, now time.Time, afterID string, limit int,
+) ([]string, error) {
+	if limit <= 0 {
+		return nil, errors.New("alloc: a list of standing sessions holds at least one")
+	}
+
+	var out []string
+
+	err := a.db.View(ctx, func(q querier) error {
+		ids, err := state.ReadQueries(q).ListStandingEdgeSessionIDs(ctx, ledgerdb.ListStandingEdgeSessionIDsParams{
+			Now: ts(now), AfterID: afterID, MaxRows: int64(limit),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list the standing sessions: %w", err)
+		}
+		out = ids
+
+		return nil
+	})
+
+	return out, err
+}
+
 // EdgeSessionsEndedSince is the sessions ended after the cursor (since, afterID),
 // oldest first, at most limit; an empty afterID takes every session ended at since.
 // A caller that reads limit rows reads on from the last one, its time and its id.

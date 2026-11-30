@@ -94,6 +94,9 @@ type SessionStore interface {
 	// first by time and then id, at most limit; an empty afterID takes every
 	// session ended at since.
 	EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error)
+	// Standing is the ids of the sessions standing at now after afterID, in id
+	// order, at most limit.
+	Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error)
 	// Forget deletes the sessions that expired or ended before before.
 	Forget(ctx context.Context, before time.Time) (int64, error)
 }

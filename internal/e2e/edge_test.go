@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"database/sql"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -204,13 +205,13 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// THE EDGE SERVES ON THIS LISTENER, held from here on, so its port is never
+	// another process's between being chosen and being served.
+	t.Cleanup(func() { _ = ln.Close() })
 	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
 	origin := "https://" + addr
 
-	s, _, _ := simulatedStack(t, overTheWire, withEdgeGitHub(gh.srv.URL), withConfigure(func(cfg *config.Config) {
+	s, _, _ := simulatedStack(t, overTheWire, withEdgeGitHub(gh.srv.URL), withEdgeListener(ln), withConfigure(func(cfg *config.Config) {
 		cfg.GitHub = &config.GitHubConfig{Org: "acme", AppID: 12345, InstallationID: 67890}
 		cfg.Server.Edge = &config.EdgeConfig{Listen: addr, PublicURL: origin, AllowRemote: false,
 			TLS:    &config.EdgeTLSConfig{CertFile: certPath, KeyFile: keyPath},
@@ -301,6 +302,29 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 		!bytes.Equal(theirsBody, unknownBody) {
 		t.Errorf("another repository's job answers %d %s, an unknown lease %d %s", theirs.StatusCode, theirsBody,
 			unknown.StatusCode, unknownBody)
+	}
+
+	// A PART OF THE JOB THE LEDGER CANNOT READ REFUSES ITS READER, as the
+	// assembled API reads strictly, and still says nothing to a reader of another
+	// repository: the job is admitted on its own row before the part is read.
+	if err := s.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO job_egress (lease_id, node, recorded_at, listed, report)
+			VALUES ($1, 'node', '2026-11-29T00:00:00Z', 0, 'nope')
+			ON CONFLICT (lease_id) DO UPDATE SET report = 'nope'`, leaseID)
+
+		return err
+	}); err != nil {
+		t.Fatalf("break the job's egress row: %v", err)
+	}
+	if broken := b.get("/api/v1/jobs/"+leaseID, session); broken.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("the member's job with a part the ledger cannot read: %d %s", broken.StatusCode,
+			readAll(t, broken))
+	}
+	hidden := b.get("/api/v1/jobs/"+leaseID, elsewhere)
+	if hiddenBody := readAll(t, hidden); hidden.StatusCode != http.StatusNotFound ||
+		!bytes.Equal(hiddenBody, unknownBody) {
+		t.Errorf("another repository's broken job answers %d %s, an unknown lease %s", hidden.StatusCode,
+			hiddenBody, unknownBody)
 	}
 
 	gh.sees("globex/unserved")
