@@ -1,0 +1,145 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// WorkloadWorkspace is a workspace's VMM (ADR-017): restored from a golden or from
+// the workspace's own suspension, trusted, with no runner registration, and its
+// checkout on a volume of its own (Spec.Workspace).
+const WorkloadWorkspace Workload = WorkloadGoldenBuild + 1
+
+// WorkspaceSpec is what a workspace's VMM needs beyond a Spec: which workspace it
+// is, and the block image its checkout lives on.
+type WorkspaceSpec struct {
+	// WorkspaceID names the workspace; the instance is still named for its compute
+	// lease (InstanceName), because a workspace outlives each VMM that runs it.
+	WorkspaceID string
+	// Volume is the block image holding the checkout, created on first use and
+	// never present in any golden.
+	Volume string
+	// Owner, Organisation and Repository are who the workspace is for. Delivered to
+	// the guest's metadata, never argv.
+	Owner        string
+	Organisation string
+	Repository   string
+}
+
+// GenerationEvidence is what a suspend captured: the files and the disk snapshots
+// of one generation of one workspace, digested where it was written. A resume is
+// checked against it before anything is claimed. Every field is required.
+type GenerationEvidence struct {
+	Workspace   string
+	Generation  string
+	Source      string
+	Fingerprint string
+	Record      string
+	State       string
+	Memory      string
+	SystemSnap  string
+	VolumeSnap  string
+}
+
+// Missing names the first empty field, or "" when none is.
+func (e GenerationEvidence) Missing() string {
+	for _, f := range []struct{ name, value string }{
+		{"workspace", e.Workspace}, {"generation", e.Generation}, {"source", e.Source},
+		{"fingerprint", e.Fingerprint}, {"record digest", e.Record}, {"state digest", e.State},
+		{"memory digest", e.Memory}, {"system snapshot", e.SystemSnap}, {"volume snapshot", e.VolumeSnap},
+	} {
+		if f.value == "" {
+			return f.name
+		}
+	}
+
+	return ""
+}
+
+// CheckoutView is an immutable view of a workspace's checkout, captured while
+// every writer to it was quiesced, which a fork copies from.
+type CheckoutView struct {
+	ID        string
+	Workspace string
+	// Snap is the view's snapshot, as TakeView answered it.
+	Snap string
+}
+
+var (
+	// ErrWorkspaceNotReady is a host that cannot start a workspace now, and
+	// says why: a missing network namespace or restore barrier refuses the launch
+	// (ADR-017, "missing or unproved enforcement refuses the launch").
+	ErrWorkspaceNotReady = errors.New("this host cannot run a workspace")
+	// ErrGenerationNotExpected is a generation that is not the one the evidence
+	// names, or a resume given no evidence.
+	ErrGenerationNotExpected = errors.New("the generation is not the one the evidence names")
+	// ErrSuspendAborted is a suspend that failed and was undone: the generation is
+	// unusable and the original VMM is proved running again, behind nothing. Any
+	// other suspend error is could-not-tell.
+	ErrSuspendAborted = errors.New("the suspend failed and the workspace runs on")
+)
+
+// WorkspaceHost is a backend that runs workspaces. Its absence, or a WorkspaceReady
+// that answers an error, refuses every launch, resume and fork; an optional
+// capability carries no safety invariant by its absence.
+//
+// Every operation is idempotent by the ids it is given, because the control plane
+// asks again whenever an answer is lost: a launch or a resume by its instance name,
+// a suspend by its generation, a view by its id.
+type WorkspaceHost interface {
+	// WorkspaceReady is nil when this host can start a workspace now, and otherwise
+	// wraps ErrWorkspaceNotReady with what is missing.
+	WorkspaceReady() error
+
+	// LaunchWorkspace restores the golden want names into a new VMM for spec, and
+	// attaches the workspace's volume, created if this is its first VMM, before
+	// anything in the guest may use it.
+	LaunchWorkspace(ctx context.Context, spec Spec, snapshot string, want SnapshotEvidence) (*Instance, error)
+
+	// SuspendWorkspace captures one generation of a running workspace behind the
+	// guest's barrier, records it durably, and only then stops the VMM, keeping
+	// its disks. It answers the generation's evidence and how far the stop got;
+	// ErrSuspendAborted is a failure that was undone, and any other error is
+	// could-not-tell.
+	SuspendWorkspace(ctx context.Context, instance, generation string) (GenerationEvidence, Teardown, error)
+
+	// ResumeWorkspace runs the generation want names in a new VMM for spec, refusing
+	// before anything is claimed when the generation is not that one, and refusing,
+	// durably and across a restart of the node, a generation it has ever begun to load:
+	// a generation runs at most once (ADR-017), and the control plane never sends a
+	// resume twice but a node must not rely on that alone.
+	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence) (*Instance, error)
+
+	// TakeView captures an immutable view of a running workspace's checkout, every
+	// writer quiesced while it is taken, and answers its snapshot.
+	TakeView(ctx context.Context, instance, view string) (string, error)
+
+	// ReleaseView drops a view's snapshot, found by its id when from names no
+	// snapshot (a view whose answer was lost). Idempotent.
+	ReleaseView(ctx context.Context, from CheckoutView) error
+
+	// ForkCheckout copies the files of a view into the running workspace instance's
+	// volume, inside microVMs and never through the host's kernel, and leaves the
+	// copy on branch: a fresh branch at the copied HEAD with no push configuration
+	// aimed at the source. Nothing the checkout controls runs before the copy is
+	// published.
+	ForkCheckout(ctx context.Context, instance string, from CheckoutView, branch string) error
+
+	// DiscardWorkspace removes a destroyed workspace's storage on this host: its
+	// volume and the generations named. Called only once every VMM that could
+	// reach them is proved gone. Idempotent.
+	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
+}
+
+// CheckJobOnly refuses a spec that is not a job, for a backend that runs nothing
+// else: a golden build or a workspace handed to one would start as a job with no
+// registration, or as one with none of the boundary a workspace needs.
+func CheckJobOnly(backend string, spec Spec) error {
+	if spec.Workload != WorkloadJob || spec.Workspace != nil {
+		return fmt.Errorf("%s: %s asks to run a %s, and this backend runs only jobs", backend, spec.Name,
+			spec.Workload)
+	}
+
+	return nil
+}

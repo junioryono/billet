@@ -1179,6 +1179,9 @@ func (r *Runner) handleInterruption(ctx context.Context, notice *provider.Interr
 	r.mu.Unlock()
 
 	reason := "ec2 spot interruption: " + notice.Action
+	if notice.Reason != "" {
+		reason = notice.Reason
+	}
 	if lease != nil {
 		if err := r.alloc.MarkFailure(ctx, lease.ID, lease.Epoch, reason); err != nil {
 			return fmt.Errorf("node: record interruption of lease %s: %w", lease.ID, err)
@@ -1395,6 +1398,15 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 		return fmt.Errorf("node: list quarantined leases on %s: %w", r.node, err)
 	}
 
+	// A WORKSPACE'S VMM SURVIVES THE NODE PROCESS, and only an explicit request ends
+	// it (ADR-017): it is neither an orphan nor a job to adopt. Read before anything
+	// is destroyed, and a failure stops the recovery with nothing destroyed, because
+	// "could not tell" is not "none".
+	workspaces, err := r.workspaceComputes(ctx)
+	if err != nil {
+		return err
+	}
+
 	var adopted, failed int
 
 	// EVERY SURVIVOR IS ADOPTED AND RENEWED BEFORE ANY IS MEASURED (#384), OR ITS
@@ -1442,6 +1454,13 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 		if !ours {
 			r.log.Warn("ignoring an instance whose name billet did not assign",
 				"name", inst.Name, "instance", inst.ID)
+
+			continue
+		}
+
+		if kind, ok := workspaces[leaseID]; ok {
+			r.log.Info("left a workspace compute running across this node's restart; only an "+
+				"explicit request ends one", "name", inst.Name, "instance", inst.ID, "kind", kind)
 
 			continue
 		}
@@ -1793,6 +1812,14 @@ func (r *Runner) Sweep(ctx context.Context) error {
 		return fmt.Errorf("node: list quarantined leases on %s: %w", r.node, err)
 	}
 
+	// A WORKSPACE COMPUTE IS NEVER AN ORPHAN while the ledger charges it: its VMM has
+	// no job lease at all, and only an explicit request ends it. A failure to read
+	// them stops the sweep before anything is destroyed.
+	workspaces, err := r.workspaceComputes(ctx)
+	if err != nil {
+		return err
+	}
+
 	// Anything in custody is Tend's business, not the sweep's. Both would
 	// otherwise act on the same instance in the same tick — the sweep destroying
 	// an adopted container the moment its lease went terminal, before Tend had
@@ -1810,7 +1837,7 @@ func (r *Runner) Sweep(ctx context.Context) error {
 			continue
 		}
 
-		if open[leaseID] || held[leaseID] {
+		if _, ws := workspaces[leaseID]; ws || open[leaseID] || held[leaseID] {
 			continue
 		}
 

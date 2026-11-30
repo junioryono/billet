@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -144,6 +145,16 @@ func TestTheRealPool(t *testing.T) {
 		t.Fatalf("Activate over the active pool: %v", err)
 	}
 
+	// WHOLE DRIVES ARE NOT WHAT INIT MAKES: nothing binds a whole data drive to the
+	// metadata, so the proof refuses them, against the real sysfs and blkid.
+	if _, err := ProveDedicated(t.Context(), execRunner, pool); err == nil {
+		t.Error("a pool on whole loop drives was proved dedicated")
+	}
+
+	if _, err := ProveBlank(t.Context(), execRunner, meta); err == nil {
+		t.Error("a drive a live pool holds was proved blank")
+	}
+
 	status, err := pool.Status(t.Context())
 	if err != nil || status.OutOfSpace || status.DataTotal != (256<<20)/(blockSectors*512) {
 		t.Fatalf("the new pool's status = %+v, %v", status, err)
@@ -233,6 +244,46 @@ func TestTheRealPool(t *testing.T) {
 		t.Errorf("after both volumes went the pool holds %+v, %v; want no data blocks", after, err)
 	}
 
+	// A FULL POOL STILL TAKES A REMOVAL: fill one volume until the pool runs out of
+	// data space, then remove another, empty one. Its delete commits, and the pool
+	// says so by staying out of data space rather than going read-only.
+	full, empty := name+"-full", name+"-empty"
+	for i, v := range []string{full, empty} {
+		if err := pool.CreateVolume(t.Context(), uint32(10+i), v, origin, 2*status.DataTotal*blockSectors); err != nil {
+			t.Fatalf("CreateVolume %s: %v", v, err)
+		}
+		t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", v) })
+	}
+
+	if f, err := os.OpenFile("/dev/mapper/"+full, os.O_WRONLY, 0); err != nil {
+		t.Fatal(err)
+	} else {
+		chunk := bytes.Repeat([]byte{0xA5}, 1<<20)
+		for off := int64(0); ; off += int64(len(chunk)) {
+			if _, err := f.WriteAt(chunk, off); err != nil {
+				break
+			}
+			if err := f.Sync(); err != nil {
+				break
+			}
+		}
+		if err := f.Close(); err != nil {
+			t.Logf("close of the filled volume: %v", err)
+		}
+	}
+
+	if filled, err := pool.Status(t.Context()); err != nil || !filled.OutOfSpace || filled.ReadOnly {
+		t.Fatalf("the filled pool reads %+v, %v; want out of data space and not read-only", filled, err)
+	}
+
+	if err := pool.RemoveVolume(t.Context(), 11, empty); err != nil {
+		t.Errorf("removing an empty volume from a pool out of data space: %v", err)
+	}
+
+	if err := pool.RemoveVolume(t.Context(), 10, full); err != nil {
+		t.Fatalf("removing the filled volume: %v", err)
+	}
+
 	// Gone and back: a start activates the pool it finds.
 	if _, err := execRunner(t.Context(), "dmsetup", "remove", name); err != nil {
 		t.Fatal(err)
@@ -240,5 +291,129 @@ func TestTheRealPool(t *testing.T) {
 
 	if err := pool.Activate(t.Context()); err != nil {
 		t.Fatalf("Activate over the pool's own metadata: %v", err)
+	}
+}
+
+// A REAL DRIVE PREPARED, FORMATTED AND PROVED: a blank loop drive given a GPT by
+// parted, its partitions found by udev's links, a pool formatted on them and proved
+// dedicated while it holds them, and the drive then refused as not blank. Opt-in
+// with TestTheRealPool's variable.
+func TestARealPreparedDrive(t *testing.T) {
+	if os.Getenv("BILLET_REAL_THINPOOL") != "1" {
+		t.Skip("BILLET_REAL_THINPOOL is unset; this test needs root and the dm_thin_pool module")
+	}
+
+	file := filepath.Join(t.TempDir(), "drive")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(file, 2<<30); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := execRunner(t.Context(), "losetup", "--find", "--show", "--partscan", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive := strings.TrimSpace(string(out))
+	t.Cleanup(func() { cleanup(t, "losetup", "-d", drive) })
+
+	prepared, err := PrepareDrive(t.Context(), execRunner, filepath.Base(drive))
+	if err != nil {
+		t.Fatalf("PrepareDrive: %v", err)
+	}
+
+	name := "billet-test-prepared-" + strings.ToLower(rand.Text()[:8])
+	pool, err := New(name, prepared.Metadata, prepared.Data, execRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pool.Format(t.Context()); err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", name) })
+
+	proved, err := ProveDedicated(t.Context(), execRunner, pool)
+	if err != nil || proved.Metadata != prepared.Metadata || proved.Data != prepared.Data ||
+		proved.DiskSeq != prepared.DiskSeq {
+		t.Errorf("the prepared drive was proved %+v, %v; want %+v", proved, err, prepared)
+	}
+
+	// AND THROUGH THE LINKS A CONFIGURATION NAMES.
+	linked, err := New(name, prepared.MetadataLink, prepared.DataLink, execRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if again, err := ProveDedicated(t.Context(), execRunner, linked); err != nil || again != proved {
+		t.Errorf("through its links the prepared drive was proved %+v, %v; want %+v", again, err, proved)
+	}
+
+	if _, err := PrepareDrive(t.Context(), execRunner, filepath.Base(drive)); err == nil {
+		t.Error("a drive a pool holds was prepared again")
+	}
+}
+
+// A DRIVE THAT CANNOT BE READ IS NEVER CALLED BLANK: an ext4 loop drive whose bytes
+// 4096 to 8191 fail through a device-mapper error target, which blkid answers exactly
+// as it answers a blank drive. Opt-in with TestTheRealPool's variable.
+func TestARealDriveWithAReadErrorIsNotBlank(t *testing.T) {
+	if os.Getenv("BILLET_REAL_THINPOOL") != "1" {
+		t.Skip("BILLET_REAL_THINPOOL is unset; this test needs root and device-mapper")
+	}
+
+	dir := t.TempDir()
+	fs := loop(t, dir, "fs", 64<<20, false)
+	if _, err := execRunner(t.Context(), "mkfs.ext4", "-q", fs); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := execRunner(t.Context(), "blockdev", "--getsz", fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sectors := strings.TrimSpace(string(out))
+
+	n, err := strconv.Atoi(sectors)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	name := "billet-test-eio-" + strings.ToLower(rand.Text()[:8])
+	table := fmt.Sprintf("0 8 linear %s 0\n8 8 error\n16 %d linear %s 16", fs, n-16, fs)
+	if _, err := execRunner(t.Context(), "dmsetup", "create", name, "--table", table); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", name) })
+
+	if _, err := execRunner(t.Context(), "udevadm", "settle"); err != nil {
+		t.Fatal(err)
+	}
+
+	// BLKID ALONE WOULD CALL IT BLANK: exit 2, nothing printed.
+	if out, err := execRunner(t.Context(), "blkid", "-p", "-o", "export", "/dev/mapper/"+name); exitStatus(err) != 2 {
+		t.Logf("blkid now answers %q, %v; the rule below no longer rests on its silence", out, err)
+	}
+
+	// ITS PROBE LOG NAMES THE FAILED READ. ProveBlank would refuse a device-mapper
+	// device earlier, as made of other devices, so blkid is asked directly: it is
+	// what stands between blkid's silence and a blank drive.
+	kname, err := DriveName("/dev/mapper/" + name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, blank, err := blkid(t.Context(), execRunner, kname); err == nil || !strings.Contains(err.Error(), "read failed") {
+		t.Errorf("a device whose probe failed to read answered blank %v, %v", blank, err)
+	}
+
+	intact, err := DriveName(fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if fields, _, err := blkid(t.Context(), execRunner, intact); err != nil || fields["TYPE"] != "ext4" {
+		t.Errorf("the intact drive beneath it read as %v, %v", fields, err)
 	}
 }

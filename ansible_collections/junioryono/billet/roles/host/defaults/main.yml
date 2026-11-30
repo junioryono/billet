@@ -386,6 +386,11 @@ billet_lvm_system_dir: /etc/lvm
 billet_ceph_container_image: ""
 billet_ceph_user: billet
 billet_ceph_keyring_path: /etc/ceph/ceph.client.billet.keyring
+# The most every workspace owner's credential home together may hold, in GiB, which
+# Ceph enforces on the homes volume's data pool (#513). Required when billet_config's
+# node.ceph.homes is set, and never guessed: a home's own quota is enforced by its
+# client, which is the guest, so this is what bounds them short of the other pools.
+billet_ceph_homes_pool_quota_gib: 0
 
 billet_alert_email: ""
 # The wear, as a percentage of an OSD drive's rated endurance, at which the Ceph

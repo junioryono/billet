@@ -61,7 +61,7 @@ var errSnapshotNotPublished = errors.New("not a published snapshot")
 // THE EVIDENCE AGAIN, through the directory the files are linked from: goldenOf
 // checked it before anything was claimed, by name, and the name could hold another
 // snapshot by now.
-func (p *Provider) placeSnapshot(j jail, name, kernel string, spec provider.Spec, want Evidence) error {
+func (p *Provider) placeSnapshot(j jail, name, kernel string, spec provider.Spec, want provider.SnapshotEvidence) error {
 	if err := checkSnapshotName(name); err != nil {
 		return err
 	}
@@ -154,7 +154,15 @@ func linkPublished(dir *os.File, root int, file, path, jailID string) error {
 func openOwnedDir(at int, name string) (int, error) {
 	fd, err := unix.Openat(at, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, refusalOrUnknown(at, name, name, err)
+		// A DIRECTORY THAT IS NOT THERE IS A GOLDEN THIS NODE DOES NOT HOLD, which a
+		// fetch can bring; a file missing inside one that is there is a publication
+		// that is not whole, and stays only a refusal (linkPublished).
+		refusal := refusalOrUnknown(at, name, name, err)
+		if errors.Is(err, unix.ENOENT) {
+			return -1, fmt.Errorf("%w: %w", provider.ErrGoldenAbsent, refusal)
+		}
+
+		return -1, refusal
 	}
 
 	var st unix.Stat_t
@@ -191,6 +199,9 @@ func openOwnedDir(at int, name string) (int, error) {
 func refusalOrUnknown(at int, name, path string, err error) error {
 	switch {
 	case errors.Is(err, unix.ENOENT):
+		// A FILE MISSING FROM A SNAPSHOT THAT EXISTS IS NOT A GOLDEN ABSENT: the name
+		// is taken by one that is not whole, and a fetch could not publish over it.
+		// ErrGoldenAbsent is only for the snapshot's own directory (openOwnedDir).
 		return fmt.Errorf("firecracker: %w: %s does not exist", errSnapshotNotPublished, path)
 	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
 		var st unix.Stat_t
@@ -285,8 +296,13 @@ func samePublished(src, dst string) error {
 	return nil
 }
 
-// restoreInto loads the snapshot placed in this jail into its freshly started VMM
-// and resumes it with this lease's metadata.
+// restoreInto loads the snapshot placed in this jail into its freshly started VMM,
+// resumes it with this lease's metadata, and releases it from the hold its golden was
+// captured at, so its agent reads that metadata and nothing of the golden's.
+//
+// THE VSOCK IS THE JAIL'S OWN, named again (vsock_override) rather than taken from the
+// state file: the golden carries the device its capture asked the hold over, and a
+// fork's is reached only through its own jail, by this node.
 func (p *Provider) restoreInto(
 	ctx context.Context, api *vmmAPI, spec provider.Spec, tap string,
 ) (*Instance, error) {
@@ -300,6 +316,7 @@ func (p *Provider) restoreInto(
 		// PATHS INSIDE THE CHROOT, where placeSnapshot linked them.
 		Files: snapshotFiles{State: "/" + snapshotStateFile, Memory: "/" + snapshotMemoryFile},
 		Tap:   tap,
+		Vsock: "/" + guestVsockSocket,
 		// Metadata is this lease's, never the golden's: the data store is empty after
 		// a load, so nothing of the golden's survives into it.
 		Metadata: md,
@@ -315,18 +332,24 @@ func (p *Provider) restoreInto(
 		return nil, err
 	}
 
+	// ONLY ONCE IT RUNS WITH ITS OWN METADATA: a fork released before that would read
+	// an empty document, and one never released runs nothing, which the unwind ends.
+	if err := p.releaseHold(ctx, spec.Name); err != nil {
+		return nil, err
+	}
+
 	return &Instance{ID: spec.Name, Name: spec.Name, Running: true}, nil
 }
 
 // checkCompatibility refuses a snapshot whose record does not match this host, or
 // is not the golden want names.
-func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider.Spec, want Evidence) error {
-	record, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
+func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider.Spec, want provider.SnapshotEvidence) error {
+	record, digest, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
 	if err != nil {
 		return err
 	}
 
-	if err := record.expected(want, p.owner, dir.Name()); err != nil {
+	if err := record.expected(want, digest, p.owner, dir.Name()); err != nil {
 		return err
 	}
 
@@ -343,6 +366,14 @@ func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider
 
 	if diff := record.mismatch(host); diff != "" {
 		return fmt.Errorf("firecracker: %w: %s differs in %s", errSnapshotIncompatible, dir.Name(), diff)
+	}
+
+	// THE DRIVES THE STATE FILE NAMES, which the fork's jail must hold and its caches
+	// attach through: a golden of another count would load against placeholders its
+	// VMM has no drives for, and fail only when a cache attaches.
+	if record.DriveSlots != provider.MaxVolumes {
+		return fmt.Errorf("firecracker: %w: %s declared %d cache drive slots, and a fork here has %d; capture "+
+			"the golden again", errSnapshotIncompatible, dir.Name(), record.DriveSlots, provider.MaxVolumes)
 	}
 
 	// THE SHAPE THE SNAPSHOT FIXES. The restored guest has the vCPUs and memory it
@@ -367,7 +398,7 @@ func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider
 //
 // AND THE SNAPSHOT MUST BE THE GOLDEN THE CALLER EXPECTS (want), checked here so a
 // snapshot of another deployment or other bytes claims nothing.
-func (p *Provider) goldenOf(name string, spec provider.Spec, want Evidence) (compatibility, error) {
+func (p *Provider) goldenOf(name string, spec provider.Spec, want provider.SnapshotEvidence) (compatibility, error) {
 	if err := checkSnapshotName(name); err != nil {
 		return compatibility{}, err
 	}
@@ -386,7 +417,7 @@ func (p *Provider) goldenOf(name string, spec provider.Spec, want Evidence) (com
 	dir := os.NewFile(uintptr(dirFD), filepath.Join(p.snapshotsDir(), name))
 	defer dir.Close()
 
-	record, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
+	record, digest, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
 	if err != nil {
 		return compatibility{}, err
 	}
@@ -397,12 +428,18 @@ func (p *Provider) goldenOf(name string, spec provider.Spec, want Evidence) (com
 			"was cloned from", errSnapshotIncompatible, dir.Name())
 	}
 
+	if record.DriveSlots != provider.MaxVolumes {
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s declared %d cache drive slots, and a fork here "+
+			"has %d; capture the golden again", errSnapshotIncompatible, dir.Name(), record.DriveSlots,
+			provider.MaxVolumes)
+	}
+
 	if asked, _, _ := strings.Cut(spec.Image, "@"); asked != recorded {
 		return compatibility{}, fmt.Errorf("firecracker: %w: %s was captured from %s, and the restore "+
 			"names %s", errSnapshotIncompatible, dir.Name(), bounded(record.Image), bounded(spec.Image))
 	}
 
-	if err := record.expected(want, p.owner, dir.Name()); err != nil {
+	if err := record.expected(want, digest, p.owner, dir.Name()); err != nil {
 		return compatibility{}, err
 	}
 

@@ -1,0 +1,633 @@
+package app
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
+	"github.com/junioryono/billet/internal/workspace"
+	"github.com/junioryono/billet/internal/workspacectl"
+)
+
+const (
+	ctlNode       = "ws-node"
+	ctlStore      = "ceph:fsid/cache"
+	ctlDeployment = "this-deployment"
+)
+
+// scriptedWire is the node wire as the controller sees it, answering every command
+// the way a node that runs workspaces would and recording what it was asked.
+type scriptedWire struct {
+	epoch int64
+	disks []nodeapi.GoldenDisk
+	// unattempted answers every start as one nothing acted on.
+	unattempted bool
+	// loseResume loses every resume's answer after the node took it.
+	loseResume bool
+	// found and running are what a find answers.
+	found, running bool
+	// incarnation is the node process registered now.
+	incarnation string
+	// goldenAbsent answers every launch as a host that no longer holds the golden.
+	goldenAbsent bool
+	// badSuspend answers every suspend stopped, with evidence naming another generation.
+	badSuspend bool
+	// shareFails and fetchFails answer every share and every fetch with a failure.
+	shareFails, fetchFails bool
+
+	mu    sync.Mutex
+	asked []nodeapi.Command
+}
+
+func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bool) {
+	if name != ctlNode {
+		return nodeplane.WorkspaceTarget{}, false
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return nodeplane.WorkspaceTarget{Node: ctlNode, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
+		Wire: nodeapi.VersionWorkspaces, Provider: config.ProviderFirecracker}, true
+}
+
+func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand, _ nodeplane.WorkspaceDispatch,
+) (nodeapi.CommandResult, string, error) {
+	w.mu.Lock()
+	w.asked = append(w.asked, nodeapi.Command{Kind: kind, Workspace: &body})
+	incarnation := w.incarnation
+	w.mu.Unlock()
+
+	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
+
+	if w.unattempted && (kind == nodeapi.CommandGoldenBuild || kind == nodeapi.CommandWorkspaceLaunch ||
+		kind == nodeapi.CommandWorkspaceResume || kind == nodeapi.CommandWorkspaceFork) {
+		return nodeapi.CommandResult{Error: "no node process took the command",
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true}}, "", nil
+	}
+
+	if w.loseResume && kind == nodeapi.CommandWorkspaceResume {
+		return nodeapi.CommandResult{}, "", context.DeadlineExceeded
+	}
+
+	if w.goldenAbsent && kind == nodeapi.CommandWorkspaceLaunch {
+		return nodeapi.CommandResult{Error: "the golden is not on this host",
+			Workspace: &nodeapi.WorkspaceResult{NothingStarted: true, Absent: true}}, incarnation, nil
+	}
+
+	if (w.shareFails && kind == nodeapi.CommandGoldenShare) || (w.fetchFails && kind == nodeapi.CommandGoldenFetch) {
+		return nodeapi.CommandResult{Error: "the store refused"}, incarnation, nil
+	}
+
+	if w.badSuspend && kind == nodeapi.CommandWorkspaceSuspend {
+		return nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{
+			Stopped: true, Generation: &nodeapi.GenerationEvidence{
+				Workspace: body.Workspace, Generation: strings.Repeat("e", 32), Source: body.Compute,
+				Fingerprint: "sha256:fp", Record: "r", State: "s", Memory: "m", SystemSnap: "sys", VolumeSnap: "vol",
+			},
+		}}, incarnation, nil
+	}
+
+	switch kind {
+	case nodeapi.CommandWorkspaceFind:
+		res.Workspace.Found, res.Workspace.Running = w.found, w.running
+	case nodeapi.CommandWorkspaceSuspend:
+		res.Workspace.Stopped = true
+		res.Workspace.Generation = &nodeapi.GenerationEvidence{
+			Workspace: body.Workspace, Generation: body.Generation, Source: body.Compute,
+			Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+			SystemSnap: "system@" + body.Generation, VolumeSnap: "volume@" + body.Generation,
+		}
+	case nodeapi.CommandGoldenDisks:
+		res.Workspace.Disks = w.disks
+	case nodeapi.CommandGoldenReclaim:
+		res.Workspace.Reclaimed = body.Builders
+	case nodeapi.CommandNodeFingerprint:
+		res.Workspace.Fingerprint = "sha256:fp"
+	case nodeapi.CommandWorkspaceDestroy:
+		res.Workspace.Stopped = true
+	}
+
+	return res, incarnation, nil
+}
+
+func (w *scriptedWire) kinds() []nodeapi.CommandKind {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var out []nodeapi.CommandKind
+	for idx := range w.asked {
+		c := &w.asked[idx]
+		out = append(out, c.Kind)
+	}
+
+	return out
+}
+
+func (w *scriptedWire) count(kind nodeapi.CommandKind) int {
+	n := 0
+
+	for _, k := range w.kinds() {
+		if k == kind {
+			n++
+		}
+	}
+
+	return n
+}
+
+func (w *scriptedWire) reclaimed() [][]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	var out [][]string
+
+	for idx := range w.asked {
+		c := &w.asked[idx]
+		if c.Kind == nodeapi.CommandGoldenReclaim {
+			out = append(out, c.Workspace.Builders)
+		}
+	}
+
+	return out
+}
+
+// controllerOver is the controller over a fresh ledger with one host that runs
+// workspaces, as Schedule builds it, and the wire it asks.
+func controllerOver(
+	t *testing.T, opts ...workspacectl.Option,
+) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire) {
+	t.Helper()
+
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
+	if err != nil {
+		t.Fatalf("open the ledger: %v", err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 64 * config.GiB}, nil)
+	if err != nil {
+		t.Fatalf("alloc.New: %v", err)
+	}
+
+	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
+		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
+		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaces, WireVersion: nodeapi.VersionWorkspaces,
+		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore,
+	})
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	// THE SCRIPTED HOST FINDS EVERY VMM IT IS ASKED ABOUT, AND RUNNING, unless a test
+	// says otherwise: a host that answered "absent" by default would make every
+	// test of a running workspace a test of the absence grace.
+	wire := &scriptedWire{epoch: epoch, incarnation: "inc-1", found: true, running: true}
+
+	ctl, err := workspacectl.New(a, wire, &config.WorkspacesConfig{GoldenImages: []string{"img"}},
+		ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond)},
+			opts...)...)
+	if err != nil {
+		t.Fatalf("workspacectl.New: %v", err)
+	}
+
+	return ctl, a, wire
+}
+
+// THE RECLAIM SWEEP REMOVES ONLY WHAT THIS DEPLOYMENT OWNS AND ITS LEDGER NAMES NO
+// BUILDER OF: a family another deployment owns, or whose owner cannot be read, is
+// left alone, and so is one a golden in the ledger still names.
+func TestTheReclaimSweepRemovesOnlyFamiliesNothingHereNames(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := controllerOver(t)
+
+	named, _, err := a.RequestGoldenBuild(t.Context(), alloc.GoldenBuildRequest{
+		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	orphan := strings.Repeat("b", 32)
+	foreign := strings.Repeat("c", 32)
+	unreadable := strings.Repeat("d", 32)
+
+	wire.disks = []nodeapi.GoldenDisk{
+		{Builder: named.BuilderCompute, Deployment: ctlDeployment},
+		{Builder: orphan, Deployment: ctlDeployment},
+		{Builder: foreign, Deployment: "another-deployment"},
+		{Builder: unreadable, Deployment: ""},
+	}
+
+	// THE BUILD THIS PASS STARTS FAILS ITS CAPTURE here, which is not this test's
+	// subject; what the sweep asks is.
+	if err := ctl.Pass(t.Context()); err != nil {
+		t.Logf("the pass reported, as the scripted capture answers no evidence: %v", err)
+	}
+
+	got := wire.reclaimed()
+	if len(got) != 1 || !slices.Equal(got[0], []string{orphan}) {
+		t.Fatalf("the sweep reclaimed %v, want exactly [[%s]]: a family a golden names, another "+
+			"deployment's and one whose owner cannot be read are never removed", got, orphan)
+	}
+}
+
+// NOTHING IS STOPPED WITHOUT A REQUEST: a running workspace passed over many times is
+// never asked to stop or suspend.
+func TestTheControllerStopsNothingItWasNotAskedTo(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	clock := newTestClock()
+
+	ctl, a, wire := controllerOver(t, workspacectl.WithClock(clock.now))
+	ws := runningWorkspace(t, ctl, a)
+
+	before := len(wire.kinds())
+
+	// TEN PASSES, EACH PAST THE FIND INTERVAL AND THE ABSENCE GRACE, over a host that
+	// finds the VMM every time it is asked.
+	for range 10 {
+		clock.advance(3 * time.Minute)
+
+		if err := ctl.Pass(ctx); err != nil {
+			t.Fatalf("a pass over a running workspace failed: %v", err)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceFind); n < 10 {
+		t.Fatalf("over ten passes past the find interval the host was asked about the VMM %d times, want 10", n)
+	}
+
+	for _, k := range wire.kinds()[before:] {
+		if k == nodeapi.CommandWorkspaceDestroy || k == nodeapi.CommandWorkspaceSuspend {
+			t.Fatalf("with no request recorded the controller asked a node to %s", k)
+		}
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateRunning {
+		t.Fatalf("ten passes with no request left the workspace %s (%v)", got.State, err)
+	}
+}
+
+// A START NOTHING ACTED ON GOES BACK TO PLACED ONLY ON ITS FIRST ATTEMPT. A build whose
+// first launch answer was lost may be running; a retry that never reached a node
+// leaves it launching with the process it was handed, so a destroy cannot release it
+// unasked and a replacement cannot vouch for it.
+func TestAnUnattemptedRetryKeepsAPossiblyStartedCompute(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	wire.unattempted = true
+
+	_, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	// THE FIRST ATTEMPT, never acted on: asked, recorded launching, and back to placed.
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	if n := wire.count(nodeapi.CommandGoldenBuild); n != 1 {
+		t.Fatalf("the first pass sent %d golden builds, want 1", n)
+	}
+
+	placed, err := a.WorkspaceCompute(ctx, b.ID)
+	if err != nil || placed.Phase != workspace.PhasePlaced {
+		t.Fatalf("a first attempt nothing acted on left the builder %s (%v), want placed", placed.Phase, err)
+	}
+
+	if placed.Epoch <= b.Epoch {
+		t.Fatalf("the builder is at epoch %d after an attempt, the same as before it (%d): the attempt "+
+			"was never recorded launching", placed.Epoch, b.Epoch)
+	}
+
+	// AN ATTEMPT WHOSE ANSWER WAS LOST, as the ledger records one handed to inc-1.
+	if _, err := a.MarkComputeLaunching(ctx, b.ID, placed.Epoch, "inc-1"); err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	if n := wire.count(nodeapi.CommandGoldenBuild); n != 2 {
+		t.Fatalf("after the retry %d golden builds were sent, want 2", n)
+	}
+
+	got, err := a.WorkspaceCompute(ctx, b.ID)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if got.Phase != workspace.PhaseLaunching || got.HolderIncarnation != "inc-1" {
+		t.Fatalf("a retry nothing acted on left the builder %s held by %q, want launching held by inc-1",
+			got.Phase, got.HolderIncarnation)
+	}
+}
+
+// runningWorkspace builds and publishes a golden through the controller and starts a
+// workspace from it, as an owner would, and returns it running.
+func runningWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Allocator) workspace.Workspace {
+	t.Helper()
+
+	ctx := t.Context()
+
+	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	epoch, err := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, "inc-1")
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(ctx, b.ID, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, "inc-1", ctlDeployment, workspace.GoldenEvidence{
+		Deployment: ctlDeployment, Builder: b.ID, Scope: g.Scope, Disk: "golden-" + b.ID + "@g1",
+		Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+	}); err != nil {
+		t.Fatalf("RecordGoldenEvidence: %v", err)
+	}
+
+	// THE CONTROLLER PUBLISHES IT, FINGERPRINTS THE HOST, AND STARTS A WORKSPACE.
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("a pass reported: %v", err)
+		}
+	}
+
+	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "steady", GoldenID: g.ID, By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("a pass reported: %v", err)
+		}
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateRunning {
+		t.Fatalf("the workspace is %s (%v) after three passes, want running", got.State, err)
+	}
+
+	return ws
+}
+
+// A RESUME IS NEVER SENT TWICE. One whose answer was lost may have begun loading its
+// generation, which runs at most once, so the host is asked only whether the VMM
+// runs: executing, the resume ran; not, it is stopped on proof and the workspace
+// needs recovery, the generation used.
+func TestAResumeWhoseAnswerWasLostIsNeverSentAgain(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		found, running bool
+		want           workspace.State
+	}{
+		{"its VMM runs", true, true, workspace.StateRunning},
+		{"its VMM was found stopped", true, false, workspace.StateNeedsRecovery},
+		{"its VMM is not there", false, false, workspace.StateNeedsRecovery},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			ctl, a, wire := controllerOver(t)
+			ws := runningWorkspace(t, ctl, a)
+
+			if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
+				t.Fatalf("request a suspend: %v", err)
+			}
+
+			for range 3 {
+				if err := ctl.Pass(ctx); err != nil {
+					t.Fatalf("a pass failed: %v", err)
+				}
+			}
+
+			if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateSuspended {
+				t.Fatalf("the workspace is %s (%v) after a suspend, want suspended", got.State, err)
+			}
+
+			wire.loseResume = true
+
+			if err := ctl.Request(ctx, ws.ID, workspace.RequestResume, "test"); err != nil {
+				t.Fatalf("request a resume: %v", err)
+			}
+
+			if err := ctl.Pass(ctx); err == nil {
+				t.Logf("the pass whose resume answer was lost reported nothing")
+			}
+
+			wire.loseResume, wire.found, wire.running = false, tc.found, tc.running
+
+			for range 4 {
+				if err := ctl.Pass(ctx); err != nil {
+					t.Fatalf("a pass after the lost answer failed: %v", err)
+				}
+			}
+
+			if n := wire.count(nodeapi.CommandWorkspaceResume); n != 1 {
+				t.Fatalf("the resume was sent %d times, want exactly once", n)
+			}
+
+			got, err := a.Workspace(ctx, ws.ID)
+			if err != nil {
+				t.Fatalf("Workspace: %v", err)
+			}
+
+			if got.State != tc.want {
+				t.Fatalf("the workspace is %s after a lost resume answer when %s, want %s",
+					got.State, tc.name, tc.want)
+			}
+
+			gens, err := a.Generations(ctx, ws.ID)
+			if err != nil {
+				t.Fatalf("Generations: %v", err)
+			}
+
+			for idx := range gens {
+				if gens[idx].State == workspace.GenerationEligible {
+					t.Fatalf("generation %s is eligible again after a resume that may have loaded it",
+						gens[idx].ID)
+				}
+			}
+		})
+	}
+}
+
+// testClock is a clock a test moves.
+type testClock struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func newTestClock() *testClock { return &testClock{at: time.Now()} }
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.at
+}
+
+func (c *testClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.at = c.at.Add(d)
+	c.mu.Unlock()
+}
+
+// A HOST THAT NO LONGER HOLDS A GOLDEN IS RECORDED SO when a restore there proves
+// nothing started for that reason, so no later create of an unshared golden goes
+// where it cannot start.
+func TestALaunchOnAHostWithoutTheGoldenRecordsItsCopyGone(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	wire.goldenAbsent = true
+
+	again, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "second", GoldenID: ws.GoldenID, By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	copies, err := a.GoldenCopies(ctx, ws.GoldenID)
+	if err != nil {
+		t.Fatalf("GoldenCopies: %v", err)
+	}
+
+	if copies[ctlNode] != workspace.CopyRemoved {
+		t.Fatalf("after a restore the host answered it held no golden for, its copy is %q, want removed",
+			copies[ctlNode])
+	}
+
+	if got, err := a.Workspace(ctx, again.ID); err != nil || got.State == workspace.StateRunning {
+		t.Fatalf("a create whose restore proved nothing started is %s (%v)", got.State, err)
+	}
+}
+
+// A SUSPEND WHOSE EVIDENCE THE LEDGER REFUSES, ON A VMM THE NODE PROVED STOPPED, is
+// released on that proof and leaves the workspace needing recovery, never a charge
+// held forever for a VMM that is not there.
+func TestARefusedSuspendOnAStoppedVMMIsReleased(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	wire.badSuspend = true
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	cmp, err := a.WorkspaceCompute(ctx, ws.CurrentCompute)
+	if err != nil {
+		t.Fatalf("WorkspaceCompute: %v", err)
+	}
+
+	if cmp.Phase.Charged() {
+		t.Fatalf("the VMM the node proved stopped is still charged, %s", cmp.Phase)
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateNeedsRecovery {
+		t.Fatalf("a suspend whose evidence was refused left the workspace %s (%v), want needs_recovery",
+			got.State, err)
+	}
+}
+
+// A GOLDEN NO STORE SHARES, LOST FROM ITS ONE HOST, REFUSES EVERY CREATE ALREADY PLACED
+// THERE, never holds one on a fetch that cannot happen: each is handed to the host,
+// which answers that it holds no golden, and each is refused on that proof.
+func TestEveryCreateOfALostUnsharedGoldenIsRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	wire.shareFails = true
+	ws := runningWorkspace(t, ctl, a)
+
+	if g, err := a.Golden(ctx, ws.GoldenID); err != nil || g.Shared {
+		t.Fatalf("the golden is shared %v (%v); this test needs one its store does not share", g.Shared, err)
+	}
+
+	var placed []workspace.Workspace
+
+	for _, name := range []string{"second", "third"} {
+		w, err := ctl.Create(ctx, workspacectl.CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name, GoldenID: ws.GoldenID, By: "test",
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+
+		placed = append(placed, w)
+	}
+
+	wire.goldenAbsent, wire.fetchFails = true, true
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	for _, w := range placed {
+		got, err := a.Workspace(ctx, w.ID)
+		if err != nil {
+			t.Fatalf("Workspace: %v", err)
+		}
+
+		if got.State == workspace.StateCreating || got.State == workspace.StateRunning {
+			t.Fatalf("a create of a golden its only host lost is %s, want refused", got.State)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandGoldenFetch); n != 0 {
+		t.Fatalf("a golden no store shares was fetched %d times", n)
+	}
+}

@@ -1,54 +1,17 @@
 package fleetops
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"io"
-	"strconv"
 	"strings"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/jobrecord"
 )
 
 // noEgressReport is what a job with no egress report says in place of one.
 const noEgressReport = "no report recorded (one arrives as the job's compute goes, from a firecracker " +
 	"node with node.monitoring.flows on or a tier with network.egress)"
-
-// jobEgress is what the ledger holds of a job's network: a report, none, or a row
-// it could not read, which is not none.
-type jobEgress struct {
-	row        *alloc.RecordedEgress
-	unreadable string
-}
-
-func readJobEgress(ctx context.Context, a *alloc.Allocator, leaseID string) jobEgress {
-	row, err := a.LeaseEgress(ctx, leaseID)
-
-	switch {
-	case errors.Is(err, alloc.ErrLeaseNotFound):
-		return jobEgress{}
-	case err != nil:
-		return jobEgress{unreadable: "the ledger's row could not be read: " + strconv.Quote(err.Error())}
-	}
-
-	return jobEgress{row: &row}
-}
-
-// names is what each address answered for, or nil when nothing watched the job's
-// resolver, in which case a destination has nothing to say about its name.
-func (e jobEgress) names() map[string][]string {
-	if e.row == nil {
-		return nil
-	}
-
-	out := make(map[string][]string, len(e.row.Names))
-	for _, n := range e.row.Names {
-		out[n.Addr] = n.Names
-	}
-
-	return out
-}
 
 // destinationNames is an address's names as a table shows them. An address nobody
 // answered for says so: it may have been reached by a hard-coded address, or by a
@@ -65,17 +28,17 @@ func destinationNames(names map[string][]string, addr string) string {
 //
 // A COUNT THAT IS A LOWER BOUND SAYS SO on its own line, and a job nothing watched
 // says that rather than showing zeros, which would read as a job refused nothing.
-func egressFields(e jobEgress, rec alloc.JobRecord) []pageField {
+func egressFields(e jobrecord.Egress, rec alloc.JobRecord) []pageField {
 	switch {
-	case e.unreadable != "":
-		return []pageField{{Label: "egress", Value: e.unreadable}}
-	case e.row == nil && rec.DetailRetiredAt != "":
-		return []pageField{{Label: "egress", Value: detailRetired(rec)}}
-	case e.row == nil:
+	case e.Unreadable != "":
+		return []pageField{{Label: "egress", Value: e.Unreadable}}
+	case e.Row == nil && rec.DetailRetiredAt != "":
+		return []pageField{{Label: "egress", Value: jobrecord.DetailRetired(rec)}}
+	case e.Row == nil:
 		return []pageField{{Label: "egress", Value: noEgressReport}}
 	}
 
-	r := e.row
+	r := e.Row
 
 	if !r.Listed {
 		return []pageField{
@@ -157,7 +120,7 @@ func deniedDestinations(r *alloc.RecordedEgress) string {
 }
 
 // renderEgress writes the job's network section.
-func renderEgress(w io.Writer, e jobEgress, rec alloc.JobRecord) {
+func renderEgress(w io.Writer, e jobrecord.Egress, rec alloc.JobRecord) {
 	fmt.Fprintln(w)
 
 	for _, f := range egressFields(e, rec) {

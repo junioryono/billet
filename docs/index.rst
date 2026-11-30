@@ -48,6 +48,8 @@
    operating/status-and-leases
    operating/metrics
    operating/alerts
+   operating/edge
+   operating/workspaces
    operating/measurement-validation
    operating/nodes
    operating/bare-metal-pool
@@ -55,6 +57,7 @@
    operating/build-caches
    operating/actions-cache
    operating/egress
+   operating/credential-homes
    operating/compatibility
    operating/upgrades
    operating/backup-restore-recover
@@ -94,7 +97,7 @@ billet runs your GitHub Actions jobs on machines you control: a Linux server, a 
    billet github-app create --org your-org --config ~/billet.yaml
    billet check --config ~/billet.yaml
    billet server --config ~/billet.yaml   # and, in a second terminal:
-   billet node   --config ~/billet.yaml
+   billet node --config ~/billet.yaml
 
 Then change one line in a workflow, and its pushes and pull requests run on your machine:
 

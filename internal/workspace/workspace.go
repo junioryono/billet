@@ -1,0 +1,447 @@
+// Package workspace is the vocabulary a workspace is described in (ADR-017): its
+// states, the compute lease kind that runs it, a suspension's generation, a
+// golden's ledger record and the evidence a restore is checked against.
+//
+// THE WORDS, NOT THE RULES, as internal/lease is for a job: the state machines,
+// placement and every write stay in internal/alloc, which is the ledger's, and
+// this package holds what the control plane, the node wire and the node runtime
+// need to name a workspace without importing the ledger writer. It imports nothing
+// of billet's but internal/config.
+package workspace
+
+import (
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/junioryono/billet/internal/config"
+)
+
+// State is where a workspace is in its life. The vocabulary is closed in Go, for
+// the reason migration 35 gives.
+type State string
+
+const (
+	// StateCreating means its compute is placed and charged, and the restore that
+	// starts it has not been proved.
+	StateCreating State = "creating"
+	// StateRunning means a VMM runs it.
+	StateRunning State = "running"
+	// StateSuspending means an explicit request to suspend it is being carried out.
+	StateSuspending State = "suspending"
+	// StateSuspended means its generation is eligible and its compute proved gone.
+	StateSuspended State = "suspended"
+	// StateResuming means a generation is claimed and the resume that runs it has
+	// not been proved.
+	StateResuming State = "resuming"
+	// StateDestroying means an explicit request to delete it is being carried out.
+	StateDestroying State = "destroying"
+	// StateDestroyed and StateFailed are terminal. Failed is a workspace that never
+	// ran, every compute it had proved gone.
+	StateDestroyed State = "destroyed"
+	StateFailed    State = "failed"
+	// StateNeedsRecovery means an outcome billet could not tell left it neither
+	// running nor suspended. Its capacity stays charged, and only an explicit
+	// request moves it on.
+	StateNeedsRecovery State = "needs_recovery"
+)
+
+// Valid reports whether s is one of the closed vocabulary.
+func (s State) Valid() bool {
+	switch s {
+	case StateCreating, StateRunning, StateSuspending, StateSuspended, StateResuming,
+		StateDestroying, StateDestroyed, StateFailed, StateNeedsRecovery:
+		return true
+	default:
+		return false
+	}
+}
+
+// Terminal reports whether s has no successor.
+func (s State) Terminal() bool { return s == StateDestroyed || s == StateFailed }
+
+// Request is an explicit request that names a workspace. Only one of these stops,
+// suspends or deletes it; the empty value is no request.
+type Request string
+
+const (
+	RequestNone    Request = ""
+	RequestSuspend Request = "suspend"
+	RequestResume  Request = "resume"
+	RequestDestroy Request = "destroy"
+)
+
+// Valid reports whether r is one of the closed vocabulary.
+func (r Request) Valid() bool {
+	switch r {
+	case RequestNone, RequestSuspend, RequestResume, RequestDestroy:
+		return true
+	default:
+		return false
+	}
+}
+
+// Kind is what a compute lease runs.
+type Kind string
+
+const (
+	// KindWorkspace is a workspace's VMM.
+	KindWorkspace Kind = "workspace"
+	// KindGoldenBuild is the VMM a golden is captured from, which is never resumed.
+	KindGoldenBuild Kind = "golden_build"
+)
+
+// Valid reports whether k is one of the closed vocabulary.
+func (k Kind) Valid() bool { return k == KindWorkspace || k == KindGoldenBuild }
+
+// Phase is where a compute lease is.
+type Phase string
+
+const (
+	// PhasePlaced means its host's room is charged and nothing was asked of it.
+	PhasePlaced Phase = "placed"
+	// PhaseLaunching means the host was asked to start it, and a result that would
+	// prove what happened has not been recorded.
+	PhaseLaunching Phase = "launching"
+	// PhaseRunning means the host said it runs.
+	PhaseRunning Phase = "running"
+	// PhaseStopping means the host was asked to stop it and has not proved it gone.
+	PhaseStopping Phase = "stopping"
+	// PhaseGone releases its charge, and is written only with a GoneProof.
+	PhaseGone Phase = "gone"
+	// PhaseRefused releases its charge, and is written only on a launch result that
+	// proved nothing started.
+	PhaseRefused Phase = "refused"
+)
+
+// Valid reports whether p is one of the closed vocabulary.
+func (p Phase) Valid() bool {
+	switch p {
+	case PhasePlaced, PhaseLaunching, PhaseRunning, PhaseStopping, PhaseGone, PhaseRefused:
+		return true
+	default:
+		return false
+	}
+}
+
+// Charged reports whether a compute in phase p holds its host's room.
+func (p Phase) Charged() bool { return p != PhaseGone && p != PhaseRefused }
+
+// GoneProof is what proved a compute gone. The zero value proves nothing.
+type GoneProof string
+
+const (
+	// ProofTeardownStopped is the backend's synchronous confirmation
+	// (provider.TeardownStopped).
+	ProofTeardownStopped GoneProof = "teardown_stopped"
+	// ProofInventoryAbsent is the host positively finding no instance for it, twice,
+	// the two observations spanning a grace, as a compute barrier's absence does: a
+	// host that rebooted under a workspace.
+	ProofInventoryAbsent GoneProof = "inventory_absent"
+	// ProofOperatorForced is an operator asserting the compute of a decommissioned
+	// host is gone, the one case proof can never arrive for.
+	ProofOperatorForced GoneProof = "operator_forced"
+)
+
+// Valid reports whether g is a proof at all.
+func (g GoneProof) Valid() bool {
+	return g == ProofTeardownStopped || g == ProofInventoryAbsent || g == ProofOperatorForced
+}
+
+// GenerationState is where a suspension's generation is.
+type GenerationState string
+
+const (
+	// GenerationWriting means a suspend is capturing it. At most one per workspace.
+	GenerationWriting GenerationState = "writing"
+	// GenerationComplete means it is durably written and its source compute has
+	// not been proved gone, so it may not run.
+	GenerationComplete GenerationState = "complete"
+	// GenerationEligible means its source is proved gone and it may run once.
+	GenerationEligible GenerationState = "eligible"
+	// GenerationClaimed means a resume took it. A claim is never undone.
+	GenerationClaimed GenerationState = "claimed"
+	// GenerationConsumed means the resume that claimed it ran, or may have.
+	GenerationConsumed GenerationState = "consumed"
+	// GenerationInvalid means it must never be loaded.
+	GenerationInvalid GenerationState = "invalid"
+)
+
+// GoldenState is where a golden is.
+type GoldenState string
+
+const (
+	GoldenBuilding   GoldenState = "building"
+	GoldenPublishing GoldenState = "publishing"
+	GoldenPublished  GoldenState = "published"
+	GoldenRetired    GoldenState = "retired"
+	GoldenRemoving   GoldenState = "removing"
+	GoldenRemoved    GoldenState = "removed"
+	GoldenFailed     GoldenState = "failed"
+)
+
+// CopyState is where one node's published copy of a golden is.
+type CopyState string
+
+const (
+	CopyPresent  CopyState = "present"
+	CopyRemoving CopyState = "removing"
+	CopyRemoved  CopyState = "removed"
+)
+
+// ViewState is where a fork's view of a checkout is.
+type ViewState string
+
+const (
+	ViewTaking   ViewState = "taking"
+	ViewReady    ViewState = "ready"
+	ViewReleased ViewState = "released"
+	ViewInvalid  ViewState = "invalid"
+)
+
+// Workspace is the resource.
+type Workspace struct {
+	ID           string
+	Owner        string
+	Organisation string
+	Repository   string
+	Name         string
+	GoldenID     string
+	// Volume is the block image holding the checkout, and VolumeHolder the one
+	// compute or generation that may attach it.
+	Volume       string
+	VolumeHolder string
+	State        State
+	// Epoch fences every write: a writer that read an older one is refused.
+	Epoch          int64
+	CurrentCompute string
+	Request        Request
+	RequestedBy    string
+	RequestedAt    string
+	ForkedFrom     string
+	ForkView       string
+	Branch         string
+	Recovery       string
+	LastActivityAt string
+	IdleWarnedAt   string
+	CreatedBy      string
+	CreatedAt      string
+	UpdatedAt      string
+	DestroyedAt    string
+}
+
+// Compute is one compute lease: one VMM a workspace or a golden build ran.
+type Compute struct {
+	ID           string
+	Kind         Kind
+	WorkspaceID  string
+	GoldenID     string
+	GenerationID string
+	Node         string
+	Site         string
+	Provider     config.ProviderKind
+	StoreID      string
+	VCPU         int
+	Memory       config.ByteSize
+	Phase        Phase
+	Epoch        int64
+	// HolderIncarnation is the node process that took the launch, the only one
+	// whose result about it is recorded.
+	HolderIncarnation string
+	CreatedAt         string
+	LaunchedAt        string
+	StoppingAt        string
+	GoneAt            string
+	GoneProof         GoneProof
+	Operator          string
+	Detail            string
+}
+
+// GoldenEvidence is a golden's manifest: what its builder's node reported and the
+// ledger recorded, which every restore carries back and the node compares exactly
+// (#508). Every field is required.
+type GoldenEvidence struct {
+	Deployment  string
+	Builder     string
+	Scope       string
+	Disk        string
+	Fingerprint string
+	Record      string
+	State       string
+	Memory      string
+}
+
+// Complete reports which field is missing, or "" when none is.
+func (e GoldenEvidence) Complete() string {
+	for _, f := range []struct{ name, value string }{
+		{"deployment", e.Deployment}, {"builder", e.Builder}, {"scope", e.Scope},
+		{"disk", e.Disk}, {"fingerprint", e.Fingerprint}, {"record", e.Record},
+		{"state", e.State}, {"memory", e.Memory},
+	} {
+		if f.value == "" {
+			return f.name
+		}
+	}
+
+	return ""
+}
+
+// Golden is a golden's ledger record.
+type Golden struct {
+	ID             string
+	Scope          string
+	Image          string
+	VCPU           int
+	Memory         config.ByteSize
+	Provider       config.ProviderKind
+	BuilderCompute string
+	Node           string
+	StoreID        string
+	Snapshot       string
+	Evidence       GoldenEvidence
+	State          GoldenState
+	// Shared says the golden was made fetchable through its store; until it is, only
+	// a host holding a copy restores it.
+	Shared      bool
+	RequestedBy string
+	CreatedAt   string
+	PublishedAt string
+	RetiredAt   string
+	RemovedAt   string
+	Detail      string
+}
+
+// GenerationEvidence is what a suspend captured, which the resume carries back and
+// the node compares exactly. Every field is required.
+type GenerationEvidence struct {
+	Workspace   string
+	Generation  string
+	Source      string
+	Fingerprint string
+	Record      string
+	State       string
+	Memory      string
+	SystemSnap  string
+	VolumeSnap  string
+}
+
+// Complete reports which field is missing, or "" when none is.
+func (e GenerationEvidence) Complete() string {
+	for _, f := range []struct{ name, value string }{
+		{"workspace", e.Workspace}, {"generation", e.Generation}, {"source", e.Source},
+		{"fingerprint", e.Fingerprint}, {"record", e.Record}, {"state", e.State},
+		{"memory", e.Memory}, {"system snapshot", e.SystemSnap}, {"volume snapshot", e.VolumeSnap},
+	} {
+		if f.value == "" {
+			return f.name
+		}
+	}
+
+	return ""
+}
+
+// Generation is a suspension.
+type Generation struct {
+	ID            string
+	WorkspaceID   string
+	SourceCompute string
+	Node          string
+	StoreID       string
+	Evidence      GenerationEvidence
+	State         GenerationState
+	ClaimedBy     string
+	CreatedAt     string
+	CompletedAt   string
+	ClaimedAt     string
+	Detail        string
+}
+
+// View is the immutable view of a checkout a fork copies from.
+type View struct {
+	ID           string
+	WorkspaceID  string
+	ComputeID    string
+	Node         string
+	StoreID      string
+	Snap         string
+	ForWorkspace string
+	State        ViewState
+	CreatedAt    string
+	ReleasedAt   string
+}
+
+// IDLength is the length of every id this package names: 32 lowercase hex digits,
+// as a lease id is, because a compute's instance is named billet-<id> and every
+// backend sizes its paths for exactly that.
+const IDLength = 32
+
+// ErrBadID is an id that is not 32 lowercase hex digits.
+var ErrBadID = errors.New("workspace: an id is 32 lowercase hexadecimal digits")
+
+// CheckID refuses anything but a 32-digit lowercase hex id.
+func CheckID(id string) error {
+	if len(id) != IDLength {
+		return fmt.Errorf("%w, and %q is %d characters", ErrBadID, bounded(id), len(id))
+	}
+
+	for _, r := range id {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return fmt.Errorf("%w, and %q is not", ErrBadID, bounded(id))
+		}
+	}
+
+	return nil
+}
+
+// nameRule is a workspace's name: a DNS label, because a workspace's preview
+// hostnames carry it (ADR-017, "Each workspace has its own origin").
+var nameRule = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// CheckName refuses a name that is not a lowercase DNS label.
+func CheckName(name string) error {
+	if !nameRule.MatchString(name) {
+		return fmt.Errorf("workspace: a workspace's name is a lowercase DNS label of 1 to 63 "+
+			"letters, digits and inner hyphens, and %q is not", bounded(name))
+	}
+
+	return nil
+}
+
+// CheckOwner refuses an owner, organisation and repository that GitHub could not
+// name: the organisation and the owner by the rule github.org is held to, and the
+// repository by github.repository's, inside that organisation.
+func CheckOwner(owner, organisation, repository string) error {
+	if err := config.CheckOrg(owner); err != nil {
+		return fmt.Errorf("workspace: the owner: %w", err)
+	}
+
+	if err := config.CheckOrg(organisation); err != nil {
+		return fmt.Errorf("workspace: the organisation: %w", err)
+	}
+
+	if err := config.CheckRepository(repository); err != nil {
+		return fmt.Errorf("workspace: the repository: %w", err)
+	}
+
+	repoOwner, _, _ := config.SplitRepository(repository)
+	if !strings.EqualFold(repoOwner, organisation) {
+		return fmt.Errorf("workspace: repository %q is not in organisation %q", repository, organisation)
+	}
+
+	return nil
+}
+
+// VolumeName is the block image a workspace's checkout lives on, derived from its
+// id so nothing outside the ledger needs a side table to attribute it.
+func VolumeName(workspaceID string) string { return "workspace-" + workspaceID }
+
+// bounded keeps a value quoted in an error short.
+func bounded(s string) string {
+	const limit = 64
+	if len(s) <= limit {
+		return s
+	}
+
+	return s[:limit] + "..."
+}

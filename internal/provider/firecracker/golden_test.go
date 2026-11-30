@@ -1,12 +1,16 @@
 package firecracker
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/junioryono/billet/internal/provider"
 )
 
 // A SNAPSHOT ALREADY VISIBLE KEEPS ITS DISK. A sync that fails after the published
@@ -36,16 +40,16 @@ func TestACaptureVisibleButNotDurableKeepsItsDisk(t *testing.T) {
 
 					return syncDirectory(dir)
 				}))
-			h.launch(t)
+			h.launchGolden(t)
 
-			evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1")
+			evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 			if !errors.Is(err, errPublishedNotDurable) || !errors.Is(err, failing) {
 				t.Fatalf("Capture = %v, want the sync's failure reported as not durable", err)
 			}
 
 			// A VISIBLE SNAPSHOT'S EVIDENCE COMES WITH THE ERROR, because a restore can
 			// already find it.
-			if want := h.capturedEvidence(); evidence != want {
+			if want := h.capturedEvidence(t); evidence != want {
 				t.Errorf("Capture answered the evidence %+v with the error, want %+v", evidence, want)
 			}
 
@@ -99,21 +103,74 @@ func TestACaptureThatCannotPublishItsDiskLeavesTheGuestRunning(t *testing.T) {
 				t.Helper()
 
 				if err := os.WriteFile(h.p.jailFor(theInstance).shapeFile(),
-					[]byte(`{"vcpus":2,"memory_bytes":2147483648}`+"\n"), 0o600); err != nil {
+					fmt.Appendf(nil, `{"vcpus":2,"memory_bytes":2147483648,"golden_build":true,"drive_slots":%d}`+"\n",
+						provider.MaxVolumes), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},
 			want: "before billet recorded what it booted",
+		},
+		{
+			name: "a golden build launched with another count of cache drive slots", snapshot: "gold-1",
+			stage: func(t *testing.T, h *harness) {
+				t.Helper()
+
+				path := h.p.jailFor(theInstance).shapeFile()
+
+				raw, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var shape guestShape
+				if err := json.Unmarshal(raw, &shape); err != nil {
+					t.Fatal(err)
+				}
+
+				if shape.DriveSlots != provider.MaxVolumes {
+					t.Fatalf("a golden build's launch recorded %d drive slots, want %d", shape.DriveSlots,
+						provider.MaxVolumes)
+				}
+
+				shape.DriveSlots = 0
+
+				if raw, err = json.Marshal(shape); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.WriteFile(path, raw, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "launch the golden build again",
+		},
+		{
+			name: "a golden name the store is still removing", snapshot: "gold-1",
+			stage: func(_ *testing.T, h *harness) {
+				h.disk.mu.Lock()
+				h.disk.nameErr = fmt.Errorf("%w: a golden of this builder was reclaimed", provider.ErrGoldenInUse)
+				h.disk.mu.Unlock()
+			},
+			want: "a golden of this builder was reclaimed",
+		},
+		{
+			name: "a builder whose generation was reaped", snapshot: "gold-1",
+			stage: func(_ *testing.T, h *harness) {
+				h.disk.mu.Lock()
+				h.disk.sourceErr = errors.New("the generation ubuntu@g1 that billet-x was cloned from was reaped")
+				h.disk.mu.Unlock()
+			},
+			want: "was reaped",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
-			_, vmm := h.launch(t)
+			_, vmm := h.launchGolden(t)
 			tc.stage(t, h)
 
-			_, err := h.p.Capture(t.Context(), theInstance, tc.snapshot)
+			_, err := h.p.Capture(t.Context(), theInstance, tc.snapshot, theScope)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Capture = %v, want a refusal saying %q", err, tc.want)
 			}
@@ -139,10 +196,10 @@ func TestACaptureWhoseFlushFailsPublishesNoDisk(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.launch(t)
+	h.launchGolden(t)
 	h.flushErr = errors.New("input/output error")
 
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1"); err == nil ||
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil ||
 		!strings.Contains(err.Error(), "input/output error") {
 		t.Fatalf("Capture = %v, want the flush's failure", err)
 	}
@@ -174,16 +231,16 @@ func TestACaptureWhoseMemoryIsNotPublishedWithdrawsItsDisk(t *testing.T) {
 			h := newHarness(t)
 			// THE NAME IS TAKEN, so the memory's publication fails after the disk's.
 			publish(t, h, "gold-1", 0o444)
-			h.launch(t)
+			h.launchGolden(t)
 			h.disk.withdrawErr = tc.withdrawErr
 
-			evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1")
+			evidence, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("Capture = %v, want a failure saying %q", err, tc.want)
 			}
 
 			// NOTHING WAS PUBLISHED, so there is no evidence of it, withdrawn or not.
-			if evidence != (Evidence{}) {
+			if evidence != (provider.SnapshotEvidence{}) {
 				t.Errorf("a capture whose snapshot was not published answered the evidence %+v", evidence)
 			}
 
@@ -215,7 +272,7 @@ func TestARestoreClonesTheDiskItsSnapshotNames(t *testing.T) {
 	h.onJailer = func(id string) { h.serveVMM(t, id) }
 	h.mu.Unlock()
 
-	if _, err := h.p.Restore(t.Context(), spec, "gold-1", h.theEvidence()); err != nil {
+	if _, err := h.p.Restore(t.Context(), spec, "gold-1", h.theEvidence(t)); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
 
@@ -251,6 +308,8 @@ func TestARestoreOfAGoldenThatIsNotThisTiersIsRefused(t *testing.T) {
 		{"no system disk", func(c *compatibility) { c.Disk = "" }},
 		{"no generation it was cloned from", func(c *compatibility) { c.Image = "" }},
 		{"a generation with no image", func(c *compatibility) { c.Image = "@g1" }},
+		{"another count of cache drive slots", func(c *compatibility) { c.DriveSlots = provider.MaxVolumes - 1 }},
+		{"a golden that declared no cache drive slots", func(c *compatibility) { c.DriveSlots = 0 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

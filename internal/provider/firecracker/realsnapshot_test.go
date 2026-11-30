@@ -49,18 +49,17 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		}
 	})
 
+	// A GOLDEN BUILD, whose agent holds for its capture before it reads anything
+	// per-lease. Capture waits for that hold, which is also what proves the guest
+	// kernel finished booting: Firecracker's own guidance is to snapshot only after
+	// boot, because VMGenID's interrupt on restore can crash a kernel that has not set
+	// up its handling yet.
 	if _, err := golden.Launch(t.Context(), provider.Spec{
 		Name: goldenName, Image: env.image, VCPU: 2, Memory: 1 * config.GiB,
-		Command: []string{"./run.sh"}, Trust: provider.TrustTrusted,
-		JITConfig: "not-a-real-registration",
+		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
 	}); err != nil {
 		t.Fatalf("Launch the golden: %v", err)
 	}
-
-	// LONG ENOUGH FOR THE GUEST KERNEL TO FINISH BOOTING. Firecracker's own
-	// guidance is to snapshot only after boot, because VMGenID's interrupt on
-	// restore can crash a kernel that has not set up its handling yet.
-	time.Sleep(5 * time.Second)
 
 	// PUBLISHED AS A NODE WILL PUBLISH IT, by Capture: copied out of the jail into
 	// the store, owned by billet, read-only, with the host it was taken on.
@@ -78,7 +77,7 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 
 	captureStarted := time.Now()
 
-	evidence, err := golden.Capture(t.Context(), goldenName, name)
+	evidence, err := golden.Capture(t.Context(), goldenName, name, theScope)
 	if err != nil {
 		t.Fatalf("Capture the golden: %v", err)
 	}
@@ -95,9 +94,13 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 	// builder's clone, flushed while the guest was paused and renamed to the
 	// golden's name, which the record names for every restore.
 	var record compatibility
-	if raw, err := os.ReadFile(filepath.Join(published, compatibilityFile)); err != nil {
+
+	raw, err := os.ReadFile(filepath.Join(published, compatibilityFile))
+	if err != nil {
 		t.Fatal(err)
-	} else if err := json.Unmarshal(raw, &record); err != nil {
+	}
+
+	if err := json.Unmarshal(raw, &record); err != nil {
 		t.Fatalf("the record a real capture wrote: %v", err)
 	}
 
@@ -118,11 +121,13 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := Evidence{
-		Deployment: selftestDeployment, Builder: env.lease, Disk: record.Disk, State: state, Memory: memory,
+	want := provider.SnapshotEvidence{
+		Deployment: selftestDeployment, Builder: env.lease, Scope: theScope, Disk: record.Disk,
+		Fingerprint: record.fingerprint(), Record: recordDigest(raw), State: state, Memory: memory,
 	}
-	if evidence != want || record.evidence() != want {
-		t.Fatalf("Capture answered %+v and recorded %+v, want %+v", evidence, record.evidence(), want)
+	if evidence != want || record.evidence(recordDigest(raw)) != want {
+		t.Fatalf("Capture answered %+v and recorded %+v, want %+v", evidence,
+			record.evidence(recordDigest(raw)), want)
 	}
 
 	// THE SAME PROVIDER RESTORES: its restore clones the record's disk, wherever the
@@ -180,20 +185,21 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		t.Errorf("the fork's memory file: %v", err)
 	}
 
-	// AND THE FORK CAN BE CAPTURED IN TURN, which a capture writing over the
-	// read-only links its own restore placed could not, while the snapshot it came
-	// from stays the file it was.
+	// AND THE FORK IS NO GOLDEN BUILD, so it is not captured as one: it ran with a
+	// lease's metadata, which every fork of a golden taken from it would hold. It is
+	// left running, and the snapshot it came from stays the file it was.
 	t.Cleanup(func() {
 		if err := os.RemoveAll(filepath.Join(golden.snapshotsDir(), forkSnapshot)); err != nil {
 			t.Errorf("remove the fork's snapshot: %v", err)
 		}
 	})
 
-	if _, err := forks.Capture(t.Context(), forkName, forkSnapshot); err != nil {
-		t.Errorf("Capture of a restored fork: %v", err)
+	if _, err := forks.Capture(t.Context(), forkName, forkSnapshot, theScope); err == nil ||
+		!strings.Contains(err.Error(), "not launched as a golden build") {
+		t.Errorf("Capture of a restored fork = %v, want it refused", err)
 	} else if err := samePublished(filepath.Join(published, snapshotMemoryFile),
 		filepath.Join(fj.root(), snapshotMemoryFile)); err != nil {
-		t.Errorf("capturing the fork changed the snapshot it was restored from: %v", err)
+		t.Errorf("a refused capture of the fork changed the snapshot it was restored from: %v", err)
 	}
 
 	// AND A SNAPSHOT TAKEN ON ANOTHER HOST KERNEL IS REFUSED BEFORE THE LOAD, by the
@@ -225,13 +231,21 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		t.Fatalf("the record a real capture wrote: %v", err)
 	}
 
+	// AS A CAPTURE ON THAT HOST WOULD HAVE WRITTEN IT, fingerprint and all, with the
+	// evidence the plane would hold for it, so the refusal can only be the host's.
 	elsewhere.HostKernel = "5.10.0-elsewhere #1 SMP"
+	elsewhere.Fingerprint = elsewhere.fingerprint()
 
-	if raw, err := json.Marshal(elsewhere); err != nil {
-		t.Fatal(err)
-	} else if err := os.WriteFile(filepath.Join(incompatible, compatibilityFile), raw, 0o444); err != nil {
+	elsewhereRaw, err := json.Marshal(elsewhere)
+	if err != nil {
 		t.Fatal(err)
 	}
+
+	if err := os.WriteFile(filepath.Join(incompatible, compatibilityFile), elsewhereRaw, 0o444); err != nil {
+		t.Fatal(err)
+	}
+
+	elsewhereEvidence := elsewhere.evidence(recordDigest(elsewhereRaw))
 
 	if err := os.Chmod(filepath.Join(incompatible, compatibilityFile), 0o444); err != nil {
 		t.Fatal(err)
@@ -249,7 +263,7 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		Name: elsewhereName, Image: env.image, VCPU: 2, Memory: 1 * config.GiB,
 		Command: []string{"./run.sh"}, Trust: provider.TrustTrusted,
 		JITConfig: "not-a-real-registration",
-	}, filepath.Base(incompatible), evidence)
+	}, filepath.Base(incompatible), elsewhereEvidence)
 	if !errors.Is(err, errSnapshotIncompatible) || !strings.Contains(err.Error(), "host kernel") {
 		t.Errorf("Restore of a snapshot taken on another host kernel = %v, want a refusal naming it", err)
 	}

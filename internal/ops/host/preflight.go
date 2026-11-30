@@ -23,6 +23,7 @@ import (
 	"github.com/junioryono/billet/internal/provider/tart"
 	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/store/ebss3"
+	"github.com/junioryono/billet/internal/thinpool"
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
@@ -642,7 +643,11 @@ func checkFirecrackerHost(ctx context.Context, env cli.Env, cfg *config.Config, 
 	fmt.Fprintf(env.Stdout, "         (read only — launching also needs root, to chroot, to create the root "+
 		"disk's device node inside the jail, and to attach a tap to the bridge)\n")
 
-	return checkEgress(ctx, env, cfg)
+	if err := checkEgress(ctx, env, cfg); err != nil {
+		return err
+	}
+
+	return checkRootPool(ctx, env, cfg, thinpool.Exec, isRoot(), hostRootPoolOps)
 }
 
 // checkEgress says whether this host can enforce a tier's allowlist and record the
@@ -912,6 +917,10 @@ func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig) 
 	}
 
 	reportCachePoolFill(ctx, env, cfg, client)
+
+	if cfg.Homes != nil {
+		return checkCephHomes(ctx, env, cfg)
+	}
 
 	return nil
 }

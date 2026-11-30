@@ -20,6 +20,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Trust belongs to a pool, not to the assignment that scaled it up.**
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
 - **A guest's network policy is keyed by its interface and its own resolver socket, never by anything it wrote.**
+- **A guest reaches its storage network only by a mark its own rules set and the role's guard admits, and only a listed guest has one (#513).**
+- **A Bedrock role is assumed with an external id billet derives from the deployment and the owner, never one the caller chose (#513).**
 - **A registration proves who you are; only a command proves what you may do.**
 - **Destruction is scoped by deployment identity.**
 - **Never signal a pid you have not proved is still yours.**
@@ -43,6 +45,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The metrics endpoint is loopback unless asked for, and the profiler is loopback only.**
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
+- **A credential home's key and a model credential reach one guest's metadata and nowhere else, and only `Document` renders them (#513).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
 
@@ -51,6 +54,20 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A cache publishes only what the ref GitHub proves may write, and reads are the pool's (#226, ADR-013).**
 - **The Git proxy holds a job's GitHub credentials for exactly one request.**
 - **No cache bearer is written where a job can read it after the fact.**
+
+### The edge: [references/edge.md](references/edge.md)
+
+- **Only the start of sign-in, the health check and the schema are anonymous, and a request carries exactly one credential.**
+- **Authorisation is per repository, decided before a job is read, and an unauthorised job is a job that does not exist.**
+- **Could-not-tell refuses as 503, never yes and never no.**
+- **The ledger keeps hashes of what a browser holds, and nobody's GitHub token.**
+- **A browser cannot be made to send a command.**
+- **Revocation ends what a session authorised.**
+- **A cursor shows nothing of the rows it passed.**
+- **What a repository reader is not shown is one list.**
+- **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
+- **Every credential renders `[redacted]`.**
+- **A shared read recovers its own panic, and backs off from it.**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 

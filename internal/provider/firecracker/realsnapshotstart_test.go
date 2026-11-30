@@ -223,7 +223,15 @@ func TestRealSnapshotStartExperiment(t *testing.T) {
 	bootStarted := time.Now()
 	launchCtx, cancelLaunch := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancelLaunch()
-	if _, err := goldens.Launch(launchCtx, spec(builder, snapshotStartPlaceholder)); err != nil {
+	// A GOLDEN BUILD (#508): told nothing per-lease, its agent holds before it reads
+	// anything, and each fork reads its own registration once its restore releases it.
+	// The waiter is the forks' command, run after the release. Recorded on 2026-11-14
+	// before the hold existed, when the golden was captured at its own waiter instead,
+	// so a run now includes the agent's per-lease setup in each fork's time.
+	golden := spec(builder, "")
+	golden.Command, golden.Workload = nil, provider.WorkloadGoldenBuild
+
+	if _, err := goldens.Launch(launchCtx, golden); err != nil {
 		t.Fatalf("Launch the builder: %v", err)
 	}
 	builderRes, err := resourcesOf(goldens.jailFor(builder))
@@ -239,34 +247,28 @@ func TestRealSnapshotStartExperiment(t *testing.T) {
 		t.Fatalf("the builder's address: %v", err)
 	}
 
-	if err := server.enroll(registrationID(snapshotStartPlaceholder)); err != nil {
-		t.Fatal(err)
+	// CAPTURED AT ITS HOLD, which is after the guest kernel finished booting
+	// (Firecracker's condition for a snapshot) and before the agent read anything
+	// per-lease.
+	if err := goldens.awaitHold(t.Context(), builder); err != nil {
+		t.Fatalf("the builder's hold: %v", err)
 	}
-
-	// CAPTURED WHILE ITS WAITER ASKS, which is after the guest kernel finished
-	// booting (Firecracker's condition for a snapshot) and after the agent did
-	// everything a job's guest does before its runner starts.
-	waiting, err := server.await(t.Context(), registrationID(snapshotStartPlaceholder), "waiting", 5*time.Minute, nil)
-	if err != nil {
-		t.Fatalf("the builder's waiter: %v", err)
-	}
-	bootToWaiting := waiting.at.Sub(bootStarted)
+	bootToHeld := time.Since(bootStarted)
 
 	captureStarted := time.Now()
 	captureCtx, cancelCapture := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancelCapture()
-	evidence, err := goldens.Capture(captureCtx, builder, snapshot)
+	evidence, err := goldens.Capture(captureCtx, builder, snapshot, theScope)
 	if err != nil {
 		t.Fatalf("Capture the golden: %v", err)
 	}
 	captured := time.Now()
-	server.retire(registrationID(snapshotStartPlaceholder))
 	memoryFile, err := os.Stat(filepath.Join(published, snapshotMemoryFile))
 	if err != nil {
 		t.Fatal(err)
 	}
 	line(map[string]any{
-		"arm": "capture", "boot_to_waiting_ms": bootToWaiting.Milliseconds(),
+		"arm": "capture", "boot_to_held_ms": bootToHeld.Milliseconds(),
 		"capture_ms": captured.Sub(captureStarted).Milliseconds(), "memory_file_bytes": memoryFile.Size(),
 		"golden_mac": goldenMAC, "loadavg": loadAverage(),
 	})
@@ -317,7 +319,7 @@ var errLeaseLost = errors.New("the golden's address is no longer leased to it")
 type startTrial struct {
 	index                       int
 	arm, jits, leases, snapshot string
-	evidence                    Evidence
+	evidence                    provider.SnapshotEvidence
 	goldenMAC, goldenAddr       string
 	captured                    time.Time
 	outstanding                 map[string]bool

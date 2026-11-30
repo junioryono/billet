@@ -221,24 +221,98 @@ func (p *Pool) CreateVolume(ctx context.Context, id uint32, name, origin string,
 		return created
 	}
 
+	return p.requireHealthy(ctx, fmt.Sprintf("making thin id %d", id))
+}
+
+// requireHealthy refuses a pool whose metadata is read-only or asking for a check.
+//
+// A MESSAGE THAT SUCCEEDED PROVES NOTHING ON ITS OWN: the kernel's pool_message
+// discards the metadata commit's result, and a failed commit aborts the transaction
+// and switches the pool read-only while the message still answers success
+// (dm-thin.c, read rather than reproduced). So a change is believed only while the
+// pool's metadata is still writable after it.
+//
+// OUT OF DATA SPACE IS NOT THAT: a pool in that mode still commits metadata, and a
+// delete there succeeds and stays done (reproduced on kernel 7.0: the id was gone,
+// a second delete answered No data available, the mode stayed out_of_data_space),
+// so a teardown is not held for space it is itself freeing. Launches on a full pool
+// are the node's to refuse.
+func (p *Pool) requireHealthy(ctx context.Context, after string) error {
+	status, err := p.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("thinpool: whether %s held after %s cannot be told: %w", p.Name, after, err)
+	}
+
+	if status.ReadOnly || status.NeedsCheck {
+		return fmt.Errorf("thinpool: %s's metadata is read-only or needs a check after %s, so it may not hold the "+
+			"change", p.Name, after)
+	}
+
 	return nil
 }
 
-// RemoveVolume removes the device name and deletes thin id from the pool. It is
-// idempotent: a device already gone and an id already deleted are each done.
+// ownsDevice reports whether the device name exists, and refuses one that is not thin
+// id over this pool: a thin target whose table names this pool's device number and
+// that id (measured on kernel 7.0: `0 131072 thin 252:0 7 7:7`, the pool, the id and
+// the origin).
+func (p *Pool) ownsDevice(ctx context.Context, id uint32, name string) (bool, error) {
+	out, err := p.run(ctx, "dmsetup", "table", name)
+	if err != nil {
+		if noSuchDevice(err) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("thinpool: read the table of %s: %w", name, err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	fields := strings.Fields(lines[0])
+
+	if len(lines) != 1 || len(fields) < 5 || fields[2] != "thin" || fields[4] != strconv.FormatUint(uint64(id), 10) {
+		return false, fmt.Errorf("thinpool: the device %s is not thin id %d, so it is not removed", name, id)
+	}
+
+	number, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "major,minor", p.Name)
+	if err != nil {
+		return false, fmt.Errorf("thinpool: read the device number of %s: %w", p.Name, err)
+	}
+
+	if fields[3] != strings.TrimSpace(string(number)) {
+		return false, fmt.Errorf("thinpool: the device %s is thin id %d of pool %s, not of %s (%s), so it is not removed",
+			name, id, fields[3], p.Name, strings.TrimSpace(string(number)))
+	}
+
+	return true, nil
+}
+
+// RemoveVolume removes the device name, once its table proves it thin id of this
+// pool, deletes the id, and then requires the pool to still be healthy, so a caller
+// forgets the volume only on proof it is gone. It is idempotent: a device already
+// gone and an id already deleted are each done.
 func (p *Pool) RemoveVolume(ctx context.Context, id uint32, name string) error {
 	if !validName(name) || name == p.Name {
 		return fmt.Errorf("thinpool: %q is not a volume name billet makes", name)
 	}
 
+	present, err := p.ownsDevice(ctx, id, name)
+	if err != nil {
+		return err
+	}
+
 	// --RETRY, because udev probes a device-mapper device it has just seen, and a
 	// removal that lands during the probe answers EBUSY (measured 2026-11-30 on
 	// kernel 7.0, on a removal right after a volume's first read).
-	if _, err := p.run(ctx, "dmsetup", "remove", "--retry", name); err != nil && !noSuchDevice(err) {
-		return fmt.Errorf("thinpool: remove the device %s: %w", name, err)
+	if present {
+		if _, err := p.run(ctx, "dmsetup", "remove", "--retry", name); err != nil && !noSuchDevice(err) {
+			return fmt.Errorf("thinpool: remove the device %s: %w", name, err)
+		}
 	}
 
-	return p.deleteID(ctx, id)
+	if err := p.deleteID(ctx, id); err != nil {
+		return err
+	}
+
+	return p.requireHealthy(ctx, fmt.Sprintf("deleting thin id %d", id))
 }
 
 // deleteID deletes thin id from the pool; an id the pool does not have is done.
@@ -256,10 +330,17 @@ type Status struct {
 	MetadataUsed, MetadataTotal int64
 	DataUsed, DataTotal         int64
 	// OutOfSpace is the pool having run out of data space, or of metadata, which
-	// switches it read-only.
+	// switches it read-only: either way a guest's writes can fail.
 	OutOfSpace bool
+	// ReadOnly is the metadata read-only (mode ro, or a failed pool): a change the
+	// pool answered for may have been rolled back. A pool out of data space alone
+	// still commits metadata.
+	ReadOnly bool
 	// NeedsCheck is the metadata asking for thin_check before the pool is trusted.
 	NeedsCheck bool
+	// Failed is a pool the kernel has failed, which reports no counters: its fill
+	// is unknown, not full or empty.
+	Failed bool
 }
 
 // DataFill and MetadataFill are fractions of the pool used.
@@ -274,9 +355,28 @@ func fraction(used, total int64) float64 {
 	return float64(used) / float64(total)
 }
 
-// Status reads the pool's fill and mode.
+// BlockBytes is a data block's size in bytes: the unit of a pool's data counters.
+const BlockBytes = blockSectors * 512
+
+// Status reads the pool's fill and mode after committing its metadata, which is
+// what a change is judged by (requireHealthy).
 func (p *Pool) Status(ctx context.Context) (Status, error) {
-	out, err := p.run(ctx, "dmsetup", "status", p.Name)
+	return p.status(ctx)
+}
+
+// Observe reads the pool's fill and mode without committing anything.
+//
+// A PLAIN STATUS WRITES: dm-thin commits the pool's metadata to answer it, and 30
+// reads wrote 240 metadata sectors while 30 with --noflush wrote none (kernel 7.0,
+// 2026-11-30), so a scrape, a check and a launch's admission read with --noflush.
+func (p *Pool) Observe(ctx context.Context) (Status, error) {
+	return p.status(ctx, "--noflush")
+}
+
+func (p *Pool) status(ctx context.Context, flags ...string) (Status, error) {
+	args := append(append([]string{"status"}, flags...), p.Name)
+
+	out, err := p.run(ctx, "dmsetup", args...)
 	if err != nil {
 		return Status{}, fmt.Errorf("thinpool: read the status of %s: %w", p.Name, err)
 	}
@@ -298,7 +398,7 @@ func ParseStatus(line string) (Status, error) {
 	}
 
 	if fields[3] == "Fail" {
-		return Status{OutOfSpace: true, NeedsCheck: true}, nil
+		return Status{Failed: true, OutOfSpace: true, ReadOnly: true, NeedsCheck: true}, nil
 	}
 
 	if len(fields) < 8 {
@@ -319,8 +419,11 @@ func ParseStatus(line string) (Status, error) {
 
 	switch fields[7] {
 	case "rw":
-	case "ro", "out_of_data_space":
+	case "out_of_data_space":
 		s.OutOfSpace = true
+	case "ro":
+		s.OutOfSpace = true
+		s.ReadOnly = true
 	default:
 		return Status{}, fmt.Errorf("thinpool: %q is not a pool mode", fields[7])
 	}

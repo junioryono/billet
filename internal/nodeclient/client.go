@@ -38,6 +38,7 @@ import (
 	"github.com/junioryono/billet/internal/usage"
 	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/wirecert"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // ErrUnregistered means the control plane does not know this node.
@@ -687,6 +688,10 @@ type Registration struct {
 	// nodeapi.RegisterRequest.
 	Instances      []string
 	InventoryKnown bool
+	// Workspaces is what this node can do with workspaces, nil for nothing; sent
+	// only when non-nil, because an older plane's strict decoder refuses the field
+	// (nodeapi.VersionWorkspaces).
+	Workspaces *nodeapi.WorkspaceCapability
 }
 
 // installedDigest reports which manifest produced this binary, or nothing.
@@ -798,6 +803,7 @@ func (c *Client) registerWith(ctx context.Context, at int, reg Registration) err
 
 		CodeBuildJITParameterPath: reg.CodeBuildJITParameterPath,
 		CodeBuildRegion:           reg.CodeBuildRegion,
+		Workspaces:                reg.Workspaces,
 	}, &res)
 	if err != nil {
 		// THE RANGE IS ADDED TO EVERY FAILURE, unconditionally, rather than
@@ -1531,6 +1537,39 @@ func (c *Client) QuarantinedLeaseIDs(ctx context.Context, nodeName string) (map[
 	return res.Quarantined, nil
 }
 
+// OpenWorkspaceComputeIDs reports the workspace computes the ledger still charges
+// to this node, which it must never sweep as orphans or adopt as jobs. An error is
+// could-not-tell, and a caller deciding what to destroy stops on it.
+//
+// BELOW VersionWorkspaces THE ANSWER IS NONE, and truly: a plane at an older wire
+// never sends a workspace command, so nothing here can be one. NO NEGOTIATED WIRE AT
+// ALL is could-not-tell: a registration not yet accepted, or one the plane forgot,
+// says nothing about which instances are workspaces', and the caller destroys on
+// what this answers.
+func (c *Client) OpenWorkspaceComputeIDs(ctx context.Context, nodeName string) (map[string]workspace.Kind, error) {
+	switch v := c.WireVersion(); {
+	case v == 0:
+		return nil, errors.New("nodeclient: this node holds no accepted registration, so it cannot say " +
+			"which of its instances are workspaces'")
+	case v < nodeapi.VersionWorkspaces:
+		return map[string]workspace.Kind{}, nil
+	}
+
+	var res nodeapi.OpenWorkspaceComputesResponse
+
+	err := c.do(ctx, http.MethodGet, "/v1/nodes/"+url.PathEscape(nodeName)+"/workspace-computes", nil, &res)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]workspace.Kind, len(res.Computes))
+	for _, cmp := range res.Computes {
+		out[cmp.ID] = workspace.Kind(cmp.Kind)
+	}
+
+	return out, nil
+}
+
 // Reconcile tells the control plane what this host is running, so it can free
 // capacity held for compute that is gone.
 func (c *Client) Reconcile(ctx context.Context, nodeName string, running []string) (int, error) {
@@ -1893,3 +1932,11 @@ func (c *Client) ShipLogChunk(ctx context.Context, leaseID string, firstLine int
 
 	return errors.Is(err, ErrRefused), err
 }
+
+// The node runtime protects a workspace's VMM from its sweep and recovery through
+// the store it is handed, which in a node process is this client; this fails the
+// build if it stops answering.
+var _ node.WorkspaceComputeReader = (*Client)(nil)
+
+// The node runtime runs workspaces and goldens; this fails the build if it stops.
+var _ WorkspaceCompute = (*node.Runner)(nil)

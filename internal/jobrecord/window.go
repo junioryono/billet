@@ -1,4 +1,4 @@
-package fleetops
+package jobrecord
 
 import (
 	"errors"
@@ -9,34 +9,34 @@ import (
 	"github.com/junioryono/billet/internal/usage"
 )
 
-// window is the span of wall time `jobs show --window` asks about.
-type window struct{ from, to time.Time }
+// Window is the span of wall time `jobs show --window` asks about.
+type Window struct{ From, To time.Time }
 
-// parseWindow reads FROM,TO, each RFC 3339 on the host's clock.
-func parseWindow(s string) (window, error) {
+// ParseWindow reads FROM,TO, each RFC 3339 on the host's clock.
+func ParseWindow(s string) (Window, error) {
 	a, b, ok := strings.Cut(s, ",")
 	if !ok {
-		return window{}, fmt.Errorf("--window %q is not FROM,TO", s)
+		return Window{}, fmt.Errorf("--window %q is not FROM,TO", s)
 	}
 
 	from, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(a))
 	if err != nil {
-		return window{}, fmt.Errorf("--window's FROM: %w", err)
+		return Window{}, fmt.Errorf("--window's FROM: %w", err)
 	}
 
 	to, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(b))
 	if err != nil {
-		return window{}, fmt.Errorf("--window's TO: %w", err)
+		return Window{}, fmt.Errorf("--window's TO: %w", err)
 	}
 
 	if !to.After(from) {
-		return window{}, errors.New("--window's TO must be after its FROM")
+		return Window{}, errors.New("--window's TO must be after its FROM")
 	}
 
-	return window{from: from, to: to}, nil
+	return Window{From: from, To: to}, nil
 }
 
-// windowJSON is what the lease's series shows in a window of wall time,
+// WindowJSON is what the lease's series shows in a window of wall time,
 // integrated as a step's usage is. Usage is null when the series cannot say,
 // and Unavailable says why: could-not-tell is never a row of zeros.
 //
@@ -48,28 +48,28 @@ func parseWindow(s string) (window, error) {
 // figure lies between them; either is null when no such span of samples
 // exists. Gaps are the intervals inside the window the series did not see,
 // cut to it, which is what keeps Usage's covered_ms short of its span_ms.
-type windowJSON struct {
+type WindowJSON struct {
 	From        string           `json:"from"`
 	To          string           `json:"to"`
-	Usage       *windowUsageJSON `json:"usage"`
-	Inner       *windowSpanJSON  `json:"inner"`
-	Outer       *windowSpanJSON  `json:"outer"`
-	Gaps        []gapJSON        `json:"gaps"`
+	Usage       *WindowUsageJSON `json:"usage"`
+	Inner       *WindowSpanJSON  `json:"inner"`
+	Outer       *WindowSpanJSON  `json:"outer"`
+	Gaps        []GapJSON        `json:"gaps"`
 	GapsMore    int              `json:"gaps_more"`
 	Unavailable string           `json:"unavailable,omitempty"`
 }
 
-// windowSpanJSON is a span of whole sample intervals and its usage.
-type windowSpanJSON struct {
+// WindowSpanJSON is a span of whole sample intervals and its usage.
+type WindowSpanJSON struct {
 	From  string          `json:"from"`
 	To    string          `json:"to"`
-	Usage windowUsageJSON `json:"usage"`
+	Usage WindowUsageJSON `json:"usage"`
 }
 
-// windowUsageJSON is the usage over the covered part of the window. Complete
+// WindowUsageJSON is the usage over the covered part of the window. Complete
 // is true only when the series covers all of it; otherwise every quantity is
 // over CoveredMillis, not the whole span.
-type windowUsageJSON struct {
+type WindowUsageJSON struct {
 	SpanMillis      int64 `json:"span_ms"`
 	CoveredMillis   int64 `json:"covered_ms"`
 	Complete        bool  `json:"complete"`
@@ -83,10 +83,10 @@ type windowUsageJSON struct {
 	MemoryPeakBytes int64 `json:"memory_peak_bytes"`
 }
 
-// windowJSONOf integrates the lease's series over w, or says why it cannot
+// WindowJSONOf integrates the lease's series over w, or says why it cannot
 // (why, when tl is nil). It asks GitHub nothing.
-func windowJSONOf(tl *usage.Timeline, why string, w window) *windowJSON {
-	out := &windowJSON{From: wallStamp(w.from), To: wallStamp(w.to)}
+func WindowJSONOf(tl *usage.Timeline, why string, w Window) *WindowJSON {
+	out := &WindowJSON{From: WallStamp(w.From), To: WallStamp(w.To)}
 
 	if tl == nil {
 		out.Unavailable = why
@@ -94,26 +94,26 @@ func windowJSONOf(tl *usage.Timeline, why string, w window) *windowJSON {
 		return out
 	}
 
-	u := usageJSONOf(tl.Window(w.from, w.to))
+	u := windowUsageJSONOf(tl.Window(w.From, w.To))
 	out.Usage = &u
-	out.Gaps, out.GapsMore, _ = gapsJSONOf(gapsWithin(tl.Gaps(), w.from, w.to))
+	out.Gaps, out.GapsMore, _ = GapsJSONOf(GapsWithin(tl.Gaps(), w.From, w.To))
 
 	inner, outer := sampleSpans(*tl, w)
 	if inner != nil {
-		out.Inner = &windowSpanJSON{From: wallStamp(inner.from), To: wallStamp(inner.to),
-			Usage: usageJSONOf(tl.Window(inner.from, inner.to))}
+		out.Inner = &WindowSpanJSON{From: WallStamp(inner.From), To: WallStamp(inner.To),
+			Usage: windowUsageJSONOf(tl.Window(inner.From, inner.To))}
 	}
 
 	if outer != nil {
-		out.Outer = &windowSpanJSON{From: wallStamp(outer.from), To: wallStamp(outer.to),
-			Usage: usageJSONOf(tl.Window(outer.from, outer.to))}
+		out.Outer = &WindowSpanJSON{From: WallStamp(outer.From), To: WallStamp(outer.To),
+			Usage: windowUsageJSONOf(tl.Window(outer.From, outer.To))}
 	}
 
 	return out
 }
 
-func usageJSONOf(u usage.WindowUsage) windowUsageJSON {
-	return windowUsageJSON{
+func windowUsageJSONOf(u usage.WindowUsage) WindowUsageJSON {
+	return WindowUsageJSON{
 		SpanMillis: u.Span.Milliseconds(), CoveredMillis: u.Covered.Milliseconds(), Complete: u.Complete(),
 		Samples: u.Samples, CPUMicros: u.CPUMicros, DiskReadBytes: u.DiskRead, DiskWriteBytes: u.DiskWrite,
 		NetRxBytes: u.NetRx, NetTxBytes: u.NetTx, EnergyActiveUJ: u.EnergyActive, MemoryPeakBytes: u.MemoryPeak,
@@ -124,7 +124,7 @@ func usageJSONOf(u usage.WindowUsage) windowUsageJSON {
 // first sample at or after its start to the last at or before its end) and
 // over it (from the last sample at or before its start to the first at or
 // after its end). Either is nil when the series has no such samples.
-func sampleSpans(tl usage.Timeline, w window) (*window, *window) {
+func sampleSpans(tl usage.Timeline, w Window) (*Window, *Window) {
 	var (
 		innerFrom, innerTo, outerFrom, outerTo time.Time
 		haveInnerFrom, haveOuterTo             bool
@@ -134,34 +134,31 @@ func sampleSpans(tl usage.Timeline, w window) (*window, *window) {
 	for _, p := range tl.Points {
 		at := tl.First.Add(time.Duration(p.OffsetMillis) * time.Millisecond)
 
-		if !at.After(w.from) {
+		if !at.After(w.From) {
 			outerFrom, haveOuterFrom = at, true
 		}
 
-		if !at.Before(w.from) && !haveInnerFrom {
+		if !at.Before(w.From) && !haveInnerFrom {
 			innerFrom, haveInnerFrom = at, true
 		}
 
-		if !at.After(w.to) {
+		if !at.After(w.To) {
 			innerTo, haveInnerTo = at, true
 		}
 
-		if !at.Before(w.to) && !haveOuterTo {
+		if !at.Before(w.To) && !haveOuterTo {
 			outerTo, haveOuterTo = at, true
 		}
 	}
 
-	var inner, outer *window
+	var inner, outer *Window
 	if haveInnerFrom && haveInnerTo && innerTo.After(innerFrom) {
-		inner = &window{from: innerFrom, to: innerTo}
+		inner = &Window{From: innerFrom, To: innerTo}
 	}
 
 	if haveOuterFrom && haveOuterTo && outerTo.After(outerFrom) {
-		outer = &window{from: outerFrom, to: outerTo}
+		outer = &Window{From: outerFrom, To: outerTo}
 	}
 
 	return inner, outer
 }
-
-// wallStamp is a wall time as the window's JSON writes it.
-func wallStamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
