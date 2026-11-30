@@ -1783,6 +1783,8 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 			j.dir(), bounded(owner))
 	}
 
+	p.noteEndedFirst(ctx, j)
+
 	// STOPPING COMES FIRST AND NOTHING PROCEEDS WITHOUT IT.
 	//
 	// Everything below destroys evidence: the jail holds the pid file, which is the
