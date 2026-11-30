@@ -14,7 +14,7 @@ In two terminals:
 
 ```bash
 billet server --config ~/billet.yaml   # the control plane
-billet node   --config ~/billet.yaml   # the machine that runs jobs
+billet node --config ~/billet.yaml     # the machine that runs jobs
 ```
 
 The server registers one runner scale set per tier with GitHub; watch for `scale set ready`. The node connects to it over loopback; watch for `registered with the control plane`. Nothing listens on the network.
