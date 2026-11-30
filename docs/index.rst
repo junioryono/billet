@@ -5,8 +5,8 @@
 
    getting-started/index
    getting-started/installation
-   getting-started/github-side
    getting-started/first-config
+   getting-started/github-side
    getting-started/first-job
    getting-started/next-steps
 
@@ -55,6 +55,7 @@
    operating/build-caches
    operating/actions-cache
    operating/egress
+   operating/credential-homes
    operating/compatibility
    operating/upgrades
    operating/backup-restore-recover
@@ -83,27 +84,26 @@
 billet
 ======
 
-**Self-hosted GitHub Actions runners on your own hardware, with the cloud as fallback and a cache beside the compute.**
+**Fast GitHub Actions runners on machines you own, with the cloud as fallback and caches beside the jobs.**
 
-billet runs your GitHub Actions jobs on machines you control: a server under your desk, a Mac mini, or EC2 when the box at home is off. One ``runs-on`` label can mean "the machine at home if it is up, the cloud if it is not". The control plane talks to GitHub over an outbound long-poll, so GitHub never connects to you, and a single-box deployment opens nothing at all.
+billet runs your GitHub Actions jobs on machines you control: a Linux server, a Mac mini or bare metal you rent, with your own AWS account taking what they cannot. On Firecracker, tart and EC2 each job runs in a fresh VM, on Firecracker hosts and EC2 its caches are served from storage at the same site, and one ``runs-on`` label fills your machines first and spills the rest to EC2. It is open source and one static binary, and nothing is hosted: the control plane talks to GitHub over an outbound long-poll, so GitHub never connects to you, and a single-box deployment accepts no connection from outside the machine.
 
 .. code-block:: bash
 
    curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
-   billet init --org your-org --runner-group billet-trusted \
-     --workflow 'your-org/your-repo/.github/workflows/ci.yml@refs/heads/main' --config ~/billet.yaml
+   billet init --org your-org --accept-shared-kernel --config ~/billet.yaml   # or --repository you/repo
    billet github-app create --org your-org --config ~/billet.yaml
    billet check --config ~/billet.yaml
    billet server --config ~/billet.yaml   # and, in a second terminal:
    billet node   --config ~/billet.yaml
 
-Then, in a workflow:
+Then change one line in a workflow, and its pushes and pull requests run on your machine:
 
 .. code-block:: yaml
 
    jobs:
      build:
-       runs-on: billet-2vcpu
+       runs-on: billet-2vcpu-ubuntu-2404   # was: ubuntu-latest
 
 Where to start
 --------------

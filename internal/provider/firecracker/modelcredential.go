@@ -1,0 +1,110 @@
+package firecracker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/provider"
+)
+
+// UpdateModelCredential replaces the model credential a running workspace's guest
+// reads, and nothing else in its metadata (#513).
+//
+// A BEDROCK CREDENTIAL LASTS AN HOUR, and a workspace lives for days, so whoever
+// runs the workspace (#509's loop) mints the next one before the last expires and
+// hands it here. The guest's key helper reads MMDS on every call, so the next call
+// prints the new one.
+//
+// A MERGE, MEASURED: on Firecracker v1.16.1 (2026-11-30) a PATCH of /mmds replaced
+// the one key it named and kept every sibling (the command, the runner's
+// registration, the home), so nothing else the guest was given is lost or resent.
+//
+// THE VMM IS ASKED WHO IT IS before it is given anything: through newVMMAPIAs, so
+// the socket's far end is the jail's account, and by its id, so a credential never
+// reaches a VMM this jail did not start.
+func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred agentauth.ModelCredential) error {
+	doc, err := cred.Document()
+	if err != nil {
+		return fmt.Errorf("firecracker: %w", err)
+	}
+
+	if _, ok := provider.LeaseOf(id); !ok {
+		return fmt.Errorf("firecracker: %q is not an instance billet names", id)
+	}
+
+	unlock, err := p.lockLease(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	j, found, err := p.findJail(id)
+	if err != nil {
+		return err
+	}
+
+	if !found {
+		return fmt.Errorf("firecracker: there is no microVM %s to give a credential", id)
+	}
+
+	owner, err := ownerOf(j)
+	if err != nil {
+		return fmt.Errorf("firecracker: read which deployment owns %s: %w", j.dir(), err)
+	}
+
+	if owner != p.owner {
+		return fmt.Errorf("firecracker: %s belongs to deployment %s, not this one", id, bounded(owner))
+	}
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		return err
+	}
+
+	// AN UNRECORDED ACCOUNT IS NOT ROOT'S. A jail with no resource record reads as
+	// uid 0, and a check that the socket's far end is uid 0 would pass for a process
+	// of the host's own.
+	if res.UID == 0 {
+		return errors.New("firecracker: " + id + " has no recorded account, so whose VMM answers its " +
+			"socket cannot be checked")
+	}
+
+	api := p.apiAs(j.socket(), res.UID)
+
+	// NOTHING THE VMM ANSWERS IS QUOTED, from here on: one that holds a credential
+	// already (the last one it was given) could echo it into an answer, and the client
+	// carries an answer's text into its error.
+	info, err := api.info(ctx)
+	if err != nil {
+		if errors.Is(err, errVMMPeer) {
+			return fmt.Errorf("firecracker: %s did not say who it is: %w", id, errVMMPeer)
+		}
+
+		return fmt.Errorf("firecracker: %s did not say who it is (its answer is not quoted)", id)
+	}
+
+	if info.ID != j.id {
+		return fmt.Errorf("firecracker: the vmm at %s does not call itself %s", j.socket(), j.id)
+	}
+
+	patch := map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": map[string]any{
+		agentauth.MetadataModelCredential: doc,
+	}}}}
+
+	// WHAT THE VMM ANSWERED IS NOT QUOTED: the client carries a refusal's text, and a
+	// VMM can echo the credential it was just sent. Only whose VMM answered is kept.
+	if err := api.patch(ctx, "/mmds", patch); err != nil {
+		if errors.Is(err, errVMMPeer) {
+			return fmt.Errorf("firecracker: give %s its model credential: %w", id, errVMMPeer)
+		}
+
+		// COULD NOT TELL, NOT "REFUSED": a timeout says nothing of whether the PATCH
+		// landed, and the client's errors carry no type to tell a refusal from one.
+		return fmt.Errorf("firecracker: whether %s took its model credential could not be told (its answer is "+
+			"not quoted, because it can carry what it was sent)", id)
+	}
+
+	return nil
+}

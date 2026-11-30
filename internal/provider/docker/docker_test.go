@@ -360,6 +360,28 @@ func TestUntrustedAndUnclassifiedWorkIsRefused(t *testing.T) {
 	}
 }
 
+// THE ACKNOWLEDGEMENT ADMITS UNTRUSTED WORK AND NOTHING ELSE (ADR-034): an
+// unclassified job is refused on an acknowledging node exactly as on any other.
+func TestTheSharedKernelAcknowledgementAdmitsOnlyUntrusted(t *testing.T) {
+	p := New("billet-test", WithUntrustedSharedKernel())
+
+	if err := p.Accepts(provider.TrustUntrusted); err != nil {
+		t.Errorf("an acknowledging node refused untrusted work: %v", err)
+	}
+	if err := p.Accepts(provider.TrustTrusted); err != nil {
+		t.Errorf("an acknowledging node refused trusted work: %v", err)
+	}
+	if err := p.Accepts(provider.TrustUnknown); err == nil {
+		t.Error("an acknowledging node admitted unclassified work")
+	}
+
+	if err := New("billet-test").Accepts(provider.TrustUntrusted); err == nil ||
+		!strings.Contains(err.Error(), "untrusted_isolation") {
+		t.Errorf("a node without the acknowledgement must refuse untrusted work and name the "+
+			"setting that admits it: %v", err)
+	}
+}
+
 // A line List cannot read is an error, not something to skip.
 //
 // The danger is specific: List feeds a loop that destroys whatever is NOT

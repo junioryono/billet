@@ -2852,14 +2852,14 @@ func isTrashMovePending(err error) bool {
 // no entry, no name and no data object. Asked of a name the directory holds for
 // ANOTHER image, the same command would move that live image into the trash, so
 // the name must resolve to the entry's id (idInTrash) or to nothing. A cache
-// volume's name carries a random suffix and is never made again, so neither proof
-// is overtaken; a root disk's (billet-<lease>) is made again by a relaunch of its
-// lease, which could land between the proof and the move, so one is reported and
-// left for an operator. A reclaimed golden's (golden-<lease>) is finished like a
-// cache volume's: the reclaim retired its name before the move (GoldenNameFree), so
-// no golden is ever published under it again, and its builder's root disk must not
-// be in the pool either. Anything else, a live image of another id or an answer
-// that cannot tell, finishes nothing.
+// volume's name and an origin's (originName) carry a random suffix and are never
+// made again, so neither proof is overtaken; a root disk's (billet-<lease>) is made
+// again by a relaunch of its lease, which could land between the proof and the
+// move, so one is reported and left for an operator. A reclaimed golden's
+// (golden-<lease>) is finished like a cache volume's: the reclaim retired its name
+// before the move (GoldenNameFree), so no golden is ever published under it again,
+// and its builder's root disk must not be in the pool either. Anything else, a live
+// image of another id or an answer that cannot tell, finishes nothing.
 func (c *Client) resumeTrashMove(ctx context.Context, name, idInTrash string) error {
 	if builder, _, golden := goldenBuilderOf(name); golden && goldenTrashName(name) {
 		if err := c.goldenBuilderAbsent(ctx, builder); err != nil {
@@ -2867,7 +2867,8 @@ func (c *Client) resumeTrashMove(ctx context.Context, name, idInTrash string) er
 		}
 	}
 
-	if kind, _, ok := cacheImageName(name); !goldenTrashName(name) && (!ok || kind != "v") {
+	if kind, _, ok := cacheImageName(name); !goldenTrashName(name) && (!ok || kind != "v") &&
+		!originName.MatchString(name) {
 		return fmt.Errorf("ceph: %s is not a cache volume, whose name is never made again, so its "+
 			"interrupted trash move is left for an operator (`rbd trash mv` of the name, once nothing can "+
 			"make it again)", bounded(name))

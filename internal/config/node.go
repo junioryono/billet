@@ -220,6 +220,9 @@ type NodeConfig struct {
 	// Tart configures the Apple Silicon backend. Optional: a node running only
 	// trusted tiers needs none of it.
 	Tart *TartConfig `yaml:"tart,omitempty"`
+	// Docker configures the container backend. Optional: a node running only
+	// trusted tiers needs none of it.
+	Docker *DockerConfig `yaml:"docker,omitempty"`
 	// EC2 is required when Provider is ProviderEC2.
 	EC2 *EC2Config `yaml:"ec2,omitempty"`
 	// CodeBuild is required when Provider is ProviderCodeBuild, and refused for
@@ -283,8 +286,8 @@ type NodeConfig struct {
 	// would kill legitimate long jobs for no reason visible in the logs. Billet warns
 	// hourly about held capacity regardless.
 	MaxCustody string `yaml:"max_custody,omitempty"`
-	// DrainTimeout bounds how long a stopping node waits for the compute it is still
-	// holding before letting the teardown destroy it. A Go duration string.
+	// DrainTimeout is when a stopping node starts reporting its drain as long. A Go
+	// duration string; never a deadline (see defaultDrainTimeout).
 	//
 	// Separate from the control plane's key: the two are restarted for different
 	// reasons and need not wait the same amount of time.
@@ -897,6 +900,7 @@ func (c *Config) validateNode() []error {
 	}
 
 	errs = append(errs, c.validateTartNode()...)
+	errs = append(errs, c.validateDockerNode()...)
 	errs = append(errs, c.validateCephNode()...)
 	errs = append(errs, c.validateEBSS3Node()...)
 	errs = append(errs, c.validateCacheNode()...)

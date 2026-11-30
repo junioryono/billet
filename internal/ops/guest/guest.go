@@ -1,10 +1,13 @@
-// Package guest is `billet guest`: the commands that run inside a job's VM. `billet
-// guest monitor` is the in-VM agent the guest's own agent starts as root, and
-// `billet guest flush` is the client the runner's job-completed hook runs to ask it
-// for its final batch.
+// Package guest is `billet guest`: the commands that run inside a job's or a
+// workspace's VM. `billet guest monitor` is the in-VM agent the guest's own agent
+// starts as root, and `billet guest flush` is the client the runner's job-completed
+// hook runs to ask it for its final batch; neither ever makes the job fail: each
+// exits 0 on every path the node's contract names, and the guest's agent ignores
+// their status besides.
 //
-// Neither ever makes the job fail: each exits 0 on every path the node's contract
-// names, and the guest's agent ignores their status besides.
+// `billet guest home` mounts and unmounts a workspace owner's credential home, and
+// `billet guest model-credential` is the key helper an agent runs for its model
+// credential (#513). Those do fail, because what calls them acts on the answer.
 package guest
 
 import (
@@ -15,12 +18,15 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
 
+	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
@@ -65,10 +71,15 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return hold(ctx, env, args[1:])
 		case "hold-released":
 			return holdReleased(ctx, env, args[1:])
+		case "home":
+			return home(ctx, env, args[1:])
+		case "model-credential":
+			return modelCredential(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve|hold> [flags] (run inside a job's VM)")
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|hold|home|model-credential> [flags] " +
+		"(run inside a job's or a workspace's VM)")
 }
 
 // hold is `billet guest hold`, which a golden build's agent runs before it reads
@@ -166,6 +177,127 @@ func serveReleased(ctx context.Context, env cli.Env, fd int, linger time.Duratio
 
 	return guesthold.ServeReleased(ctx, os.NewFile(uintptr(fd), "vsock-hold"),
 		slog.New(slog.NewTextHandler(env.Stderr, nil)))
+}
+
+// home is `billet guest home mount|unmount`.
+func home(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "mount":
+			return homeMount(ctx, env, args[1:])
+		case "unmount":
+			return homeUnmount(env, args[1:])
+		}
+	}
+
+	return errors.New("usage: billet guest home <mount|unmount> --target DIR")
+}
+
+// errNoTarget is a home command run without --target. NEVER A DEFAULT: where an
+// agent keeps its login is the workspace image's to say, and a guess mounts over
+// somebody else's directory.
+var errNoTarget = errors.New("--target is required: the directory the home is mounted at")
+
+// homeUnmount is `billet guest home unmount`.
+func homeUnmount(env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest home unmount", env.Stdout)
+	target := fs.String("target", "", "the directory the home is mounted at (required)")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if *target == "" {
+		return errNoTarget
+	}
+
+	return agentguest.Unmount(*target)
+}
+
+// homeMount is `billet guest home mount`.
+func homeMount(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest home mount", env.Stdout)
+	target := fs.String("target", "", "the directory the home is mounted at (required)")
+	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
+	owner := fs.String("owner", "", "UID[:GID] the home's root is given to (GID defaults to UID); "+
+		"empty leaves it root's")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if *target == "" {
+		return errNoTarget
+	}
+
+	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataHome)
+	if err != nil {
+		return fmt.Errorf("read this guest's home: %w", err)
+	}
+
+	h, err := agentauth.ParseHome(doc)
+	if err != nil {
+		return err
+	}
+
+	uid, gid, err := parseOwner(*owner)
+	if err != nil {
+		return err
+	}
+
+	return agentguest.Mount(h, *target, uid, gid)
+}
+
+// parseOwner reads --owner: empty for root's, UID, or UID:GID.
+func parseOwner(s string) (int, int, error) {
+	if s == "" {
+		return -1, -1, nil
+	}
+
+	uidText, gidText, hasGID := strings.Cut(s, ":")
+	if !hasGID {
+		gidText = uidText
+	}
+
+	uid, err1 := strconv.Atoi(uidText)
+	gid, err2 := strconv.Atoi(gidText)
+
+	if err1 != nil || err2 != nil || uid < 0 || gid < 0 {
+		return 0, 0, fmt.Errorf("--owner %q is not UID or UID:GID", s)
+	}
+
+	return uid, gid, nil
+}
+
+// modelCredential is `billet guest model-credential`, the agent's key helper: the
+// credential on stdout and nothing else, read fresh from the metadata service on
+// every call, so a credential its node replaced is the one printed.
+func modelCredential(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest model-credential", env.Stdout)
+	format := fs.String("format", "", "how to print it: "+agentguest.FormatAPIKey+", "+agentguest.FormatAWSJSON+
+		" or "+agentguest.FormatCredentialProcess+" (required)")
+	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if *format == "" {
+		return errors.New("--format is required: " + agentguest.FormatAPIKey + ", " + agentguest.FormatAWSJSON +
+			" or " + agentguest.FormatCredentialProcess)
+	}
+
+	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataModelCredential)
+	if err != nil {
+		return fmt.Errorf("read this guest's model credential: %w", err)
+	}
+
+	cred, err := agentauth.ParseModelCredential(doc)
+	if err != nil {
+		return err
+	}
+
+	return agentguest.Print(env.Stdout, cred, *format, time.Now())
 }
 
 // attachServe is `billet guest attach-serve`, the terminal server the image's unit starts on a tier

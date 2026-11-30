@@ -50,6 +50,24 @@ Nothing has to be pulled by hand on a host that follows the packaged units. `bil
 
 A host upgrade converges images on its own, separately from the timer: the transaction asks the candidate binary whether this host's images are compatible with it and pulls a generation for each that is not, after the services are stopped and before anything is fenced. See [upgrades](upgrades.md).
 
+## Accept the licensed image components (Linux)
+
+A Linux guest boots GitHub's own runner image, built from its template, except for five parts whose licenses forbid billet redistributing them: the Android SDK, the CodeQL bundle, Firefox, Google Chrome and Microsoft Edge. Your deployment installs the ones it accepts, from their vendors, on its own nodes. **Decide this while you set up, before the first image is pulled**: a component you do not accept is missing from every image this deployment builds from billet's published image, and a job that uses it fails, or downloads it itself on every run.
+
+Read each license in the [table of components](#components-the-image-leaves-out). To boot the same image GitHub's hosted `ubuntu-24.04` runner does, accept all five, if you agree to them:
+
+```yaml
+images:
+  accept: [android-sdk, codeql, firefox, google-chrome, microsoft-edge]
+```
+
+Writing a name is accepting that component's license for this deployment, so billet never writes one for you: `billet init` writes the list empty, with each name and its license above it. Put it in the control plane's file, which hands the list to every node when it registers; a node also installs what its own file names.
+
+- **Firecracker.** A node installs what is accepted in a microVM before it imports each new generation, and `billet check` names what each tier's image left out that is not accepted. To accept more later, add the names and restart `billet server`, so that each node registers again and records the new list (or write them in the node's own file as well). The node's next `billet images pull --verify`, or its daily refresh where automatic updates are on, then completes a new generation with what was added.
+- **EC2.** `billet ami build` installs what is accepted into the AMI. To accept more later, build a new AMI and point the tiers at it; nothing refreshes an AMI by itself.
+
+A Mac is different. billet publishes no macOS image, and a Mac's tart image is whatever you give it ([Run jobs on a Mac](../deploying/mac-tart.md)), so `images.accept` installs nothing there.
+
 ## Components the image leaves out
 
 Five parts of GitHub's runner image come under licenses that forbid billet redistributing them, so billet's published guest image is to leave them out, and each deployment installs the ones it accepts, from their vendors, on its own nodes (#584). billet's build skips their installers, ships GitHub's installers and tests for them inside the image at `/opt/billet/complete`, and before it publishes completes a copy of the image with each one on the builder, which proves each completes and measures the space each needs; the signed manifest declares them (schema 3). An image built before the build began leaving them out carries all five and declares none. A deployment that has accepted nothing boots an image without them.

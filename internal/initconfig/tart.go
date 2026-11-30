@@ -41,8 +41,34 @@ const (
 	// tier do the two things a macOS guest on Apple's hypervisor cannot — build a
 	// container image, and reach a service container. 11.3GB compressed against a
 	// 40GB virtual disk.
-	DefaultTartLinuxImage = "ghcr.io/cirruslabs/ubuntu-runner-arm64:latest"
+	//
+	// PINNED TO A RELEASE, not :latest, so the tier's label can name the release
+	// it boots and keep naming it truthfully when cirruslabs moves :latest.
+	DefaultTartLinuxImage = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 )
+
+// tartMacOSLabel names a generated macOS tier the way GitHub names its runners:
+// the size, then `macos`, then the release the image's reference names, read by
+// the rule `billet migrate workflows` reads it by (billet-4vcpu-macos-26). An
+// image that names none, or two, claims no release.
+func tartMacOSLabel(vcpu int, image string) string {
+	if version := config.ImageMacOSVersion(image); version != "" {
+		return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, version)
+	}
+
+	return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
+}
+
+// tartLinuxLabel names a generated arm64 Linux tier: Ubuntu and its release when
+// the image's reference names one (ubuntu-runner-arm64:24.04 is
+// billet-4vcpu-ubuntu-2404-arm), plain `linux` otherwise.
+func tartLinuxLabel(vcpu int, image string) string {
+	if version := config.ImageUbuntuVersion(image); version != "" {
+		return fmt.Sprintf("billet-%dvcpu-ubuntu-%s-arm", vcpu, strings.ReplaceAll(version, ".", ""))
+	}
+
+	return fmt.Sprintf("billet-%dvcpu-linux-arm", vcpu)
+}
 
 // TartParams is what an Apple-silicon config needs and billet cannot detect.
 type TartParams struct {
@@ -349,7 +375,7 @@ func tartNoRoomForLinux(vcpu int, memory config.ByteSize) error {
 func tartMacOSTier(p Params, vcpuBudget int, memoryBudget config.ByteSize) (tartTier, error) {
 	build := func(vcpu int, memory config.ByteSize) tartTier {
 		return tartTier{
-			tier:  tier{label: fmt.Sprintf("billet-macos-%dvcpu", vcpu), vcpu: vcpu, memory: memory},
+			tier:  tier{label: tartMacOSLabel(vcpu, p.Tart.MacOSImage), vcpu: vcpu, memory: memory},
 			guest: config.GuestMacOS,
 			image: p.Tart.MacOSImage,
 			node:  p.Tart.NodeName,
@@ -402,7 +428,7 @@ func tartLinuxTiers(p Params, vcpuBudget int, memoryBudget config.ByteSize) []ta
 	build := func(vcpu int, memory config.ByteSize) tartTier {
 		return tartTier{
 			tier: tier{
-				label:  fmt.Sprintf("billet-linux-arm64-%dvcpu", vcpu),
+				label:  tartLinuxLabel(vcpu, p.Tart.LinuxImage),
 				vcpu:   vcpu,
 				memory: memory,
 			},
@@ -588,6 +614,8 @@ func renderTartTiers(ts []tartTier, p Params, trusted bool) string {
 
 		fmt.Fprintf(&b, "    vcpu: %d\n    memory: %s\n    image: %s\n",
 			t.vcpu, t.memory, yamlScalar(t.image))
+		// Every guest on Apple silicon is arm64, macOS and Linux alike.
+		renderArch(&b, config.ArchARM64)
 
 		renderTierPolicy(&b, p, trusted)
 	}

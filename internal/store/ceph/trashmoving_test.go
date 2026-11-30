@@ -204,6 +204,27 @@ func TestAnInterruptedMoveOfAnotherNameIsLeftAlone(t *testing.T) {
 	}
 }
 
+// AN ORIGIN'S INTERRUPTED MOVE IS FINISHED, because its name carries a random
+// suffix and no release or launch makes it again, as a cache volume's does not;
+// the node's own listing of its origins no longer finds a name a move took out of
+// the directory, so nothing else would.
+func TestAnInterruptedMoveOfAnOriginIsFinishedAndDeleted(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	f.trashMoving = map[string]bool{"id-origin": true}
+	f.trash["id-origin"] = "billet-origin-0123456789abcdef-0123456789abcdef01234567"
+	c := cacheClient(t, f)
+
+	purged, err := c.PurgeTrash(t.Context())
+	if err != nil || purged != 1 {
+		t.Fatalf("PurgeTrash = %d, %v; want the origin's interrupted move finished and deleted", purged, err)
+	}
+	if f.countCalls("trash", "mv", "billet-cache/billet-origin-0123456789abcdef-0123456789abcdef01234567") != 1 {
+		t.Fatal("the origin's interrupted move was not resumed by its name")
+	}
+}
+
 // A RECLAIMED GOLDEN WHOSE MOVE WAS INTERRUPTED IS FINISHED AND DELETED once nothing
 // holds it: a reclaim killed in its `trash mv` would otherwise leave it in the trash
 // for good, refused by every purge. Its name is made only by capturing its builder,

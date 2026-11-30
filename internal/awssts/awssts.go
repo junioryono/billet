@@ -1,11 +1,16 @@
-// Package awssts answers one question: which AWS account is this credential in.
+// Package awssts asks STS two things: which AWS account a credential is in, and for a
+// role's short-lived credential.
 //
-// ONE CALL, AND IT EXISTS FOR A REFUSAL. `billet acceptance` stands up a
+// WHOAMI EXISTS FOR A REFUSAL. `billet acceptance` stands up a
 // deployment that launches real compute and then destroys everything it finds
 // belonging to itself, and the instruction an operator gives it is "do that in
 // account N". Without asking, "account N" is a comment: the command would run
 // against whatever credential happened to be in the environment, which on a
 // developer's machine is routinely the wrong one.
+//
+// ASSUMEROLE EXISTS FOR A WORKSPACE'S AGENT (#513). The control plane assumes a role
+// a workspace's owner named, with an external id internal/agentauth derives, and the
+// credential that comes back is the one the agent's key helper prints for Bedrock.
 //
 // A LEAF BESIDE internal/awssig, for the reason internal/awsquota is one: the
 // provider packages are siblings that may not import each other, and this is not
@@ -13,6 +18,7 @@
 package awssts
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -20,6 +26,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,7 +36,7 @@ import (
 
 const (
 	service = "sts"
-	// version is the STS API version GetCallerIdentity has always been under.
+	// version is the STS API version both calls have always been under.
 	version = "2011-06-15"
 	// timeout bounds one call. It is a single unpaginated request against a
 	// service with no work to do, and it runs in front of everything else an
@@ -182,3 +189,89 @@ func (c *Client) Whoami(ctx context.Context) (Identity, error) {
 		UserID:  doc.Result.UserID,
 	}, nil
 }
+
+// AssumeRole asks for a role's credential, presenting externalID, for duration.
+//
+// THE ANSWER CARRIES A SECRET, so nothing of a successful response is ever quoted:
+// a refusal quotes STS's error body, which carries none, and a success that cannot
+// be read says only that. The credential comes back in awssig.Credentials, which
+// redacts itself.
+func (c *Client) AssumeRole(ctx context.Context, roleARN, sessionName, externalID string,
+	duration time.Duration,
+) (awssig.Credentials, time.Time, error) {
+	creds, err := c.creds.Credentials(ctx)
+	if err != nil {
+		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: aws credentials: %w", err)
+	}
+
+	form := url.Values{
+		"Action":          {"AssumeRole"},
+		"Version":         {version},
+		"RoleArn":         {roleARN},
+		"RoleSessionName": {sessionName},
+		"DurationSeconds": {strconv.FormatInt(int64(duration/time.Second), 10)},
+	}
+	if externalID != "" {
+		form.Set("ExternalId", externalID)
+	}
+
+	body := []byte(form.Encode())
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: build request: %w", err)
+	}
+
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=utf-8")
+	req.ContentLength = int64(len(body))
+
+	if err := awssig.Sign(req, body, creds, c.region, service, c.now()); err != nil {
+		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: sign: %w", err)
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: %w", err)
+	}
+
+	defer func() { _ = resp.Body.Close() }()
+
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: read response: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		return awssig.Credentials{}, time.Time{}, fmt.Errorf("awssts: AssumeRole: %s: %s",
+			resp.Status, strings.TrimSpace(string(payload)))
+	}
+
+	var doc struct {
+		Result struct {
+			Credentials struct {
+				AccessKeyID     string `xml:"AccessKeyId"`
+				SecretAccessKey string `xml:"SecretAccessKey"`
+				SessionToken    string `xml:"SessionToken"`
+				Expiration      string `xml:"Expiration"`
+			} `xml:"Credentials"`
+		} `xml:"AssumeRoleResult"`
+	}
+	if err := xml.Unmarshal(payload, &doc); err != nil {
+		return awssig.Credentials{}, time.Time{}, errors.New("awssts: AssumeRole answered 200 with a body " +
+			"that is not its response")
+	}
+
+	got := doc.Result.Credentials
+
+	expires, err := time.Parse(time.RFC3339, strings.TrimSpace(got.Expiration))
+	if err != nil || got.AccessKeyID == "" || got.SecretAccessKey == "" || got.SessionToken == "" {
+		return awssig.Credentials{}, time.Time{}, ErrNoCredential
+	}
+
+	return awssig.Credentials{AccessKeyID: got.AccessKeyID, SecretAccessKey: got.SecretAccessKey,
+		SessionToken: got.SessionToken}, expires, nil
+}
+
+// ErrNoCredential is a 200 from AssumeRole that carried no whole credential, kept
+// apart from a refusal for the reason ErrNoAccount is.
+var ErrNoCredential = errors.New("awssts: AssumeRole answered without a whole credential")

@@ -328,7 +328,7 @@ Set BILLET_INSTALL_DIR to somewhere you can write."
             --manifest "${manifest}" \
             --archive "${payload}" \
             --binary "${destination}" >/dev/null 2>&1 ||
-            printf '%s\n' "Note: this install could not be tied to a release manifest, so a rollout will read this host's version rather than the bytes it is running."
+            printf '%s\n' "Note: this install could not be tied to a release manifest, so a rollout will read this host's version rather than the bytes it is running. Only a fleet's automatic upgrades read that record."
     fi
 
     echo
@@ -363,16 +363,17 @@ does the directories, the softnet grant, the config, the enrollment and
 billet local up, asking for sudo itself for the steps that need root."
     elif [ "${native}" = true ]; then
         echo "Next:
-  billet init --org YOUR-ORG --runner-group YOUR-GROUP \\
-    --workflow YOUR-ORG/REPO/.github/workflows/ci.yml@refs/heads/main \\
-    --config ./billet.yaml
-  billet github-app create --org YOUR-ORG --config ./billet.yaml
-  billet check --config ./billet.yaml
+  billet init --org YOUR-ORG --accept-shared-kernel --config ~/billet.yaml
+  billet github-app create --org YOUR-ORG --config ~/billet.yaml
+  billet check --config ~/billet.yaml
+
+(--repository OWNER/REPO in place of --org serves one repository.)
 
 init generates a config that runs and needs no hand edits; github-app
-create writes the App identity into that same file. The runner group is
-made in GitHub first — a container shares the host kernel, so billet only
-runs workflows an organization runner group explicitly allows.
+create writes the App identity into that same file, in a browser.
+--accept-shared-kernel runs your PRIVATE repositories' workflows in
+containers that share this machine's kernel; billet checks with GitHub
+before every job that no public repository can reach them.
 
 The whole path, including the GitHub side:
   https://github.com/junioryono/billet/blob/main/docs/getting-started/index.md
