@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/netip"
 	"os"
@@ -1203,23 +1204,30 @@ func TestTheUnmarkedDropExemptsOnlyTheNodesOwnGuestNetworks(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 
-			h := preparedHost(t, c.f)
+			// THROUGH THE OPTION THE NODE IS BUILT WITH, so one that told the host nothing
+			// fails here.
+			h := NewHost(filepath.Join(t.TempDir(), "egress"), slog.Default(), WithRunner(c.f.run),
+				WithGateway(func(name string) (netip.Prefix, error) {
+					addr, ok := c.bridges[name]
 
-			h.mu.Lock()
-			h.guestBridges = slices.Sorted(maps.Keys(c.bridges))
-			h.addrOf = func(name string) (netip.Prefix, error) {
-				addr, ok := c.bridges[name]
+					switch {
+					case !ok:
+						return netip.MustParsePrefix("127.0.0.1/8"), nil
+					case addr == "":
+						return netip.Prefix{}, errors.New("no such device")
+					}
 
-				switch {
-				case !ok:
-					return netip.MustParsePrefix("127.0.0.1/8"), nil
-				case addr == "":
-					return netip.Prefix{}, errors.New("no such device")
-				}
+					return netip.MustParsePrefix(addr), nil
+				}),
+				WithLocalAddresses(func() ([]netip.Addr, error) { return []netip.Addr{netip.MustParseAddr("10.9.0.5")}, nil }),
+				WithConnectionForget(func(uint32) error { return nil }),
+				WithGuestBridges(slices.Sorted(maps.Keys(c.bridges))...))
+			t.Cleanup(h.Close)
+			h.Prepare(t.Context())
 
-				return netip.MustParsePrefix(addr), nil
+			if err := h.Ready(); err != nil {
+				t.Fatalf("not ready: %v", err)
 			}
-			h.mu.Unlock()
 
 			err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...))
 
