@@ -21,7 +21,7 @@
 <p class="note">{{.Covers}}</p>
 </header>
 {{- if not .Groups}}
-<p class="why">No job started in either window.</p>
+<p class="why">{{.Empty}}</p>
 {{- end}}
 {{- range .Groups}}
 <section>

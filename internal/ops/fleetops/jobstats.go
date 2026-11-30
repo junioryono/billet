@@ -839,6 +839,18 @@ func statsPartial(r *jobStats) string {
 	return ""
 }
 
+// statsNone is what a report with no group says. AN EMPTY PARTIAL READ IS
+// COULD-NOT-TELL: the jobs a --repo asks for may all be among the oldest, which
+// were not read.
+func statsNone(r *jobStats) string {
+	if r.Partial || r.PreviousPartial {
+		return "no job was read in either window that this report counts: a window holds more jobs than one " +
+			"report reads, and its oldest were left out"
+	}
+
+	return "no job started in either window"
+}
+
 // renderJobStats writes the report for a person.
 func renderJobStats(w io.Writer, r jobStats) {
 	fmt.Fprintf(w, "jobs that started from %s to %s, %s, against %s to %s\n", statsTime(r.From), statsTime(r.Until),
@@ -848,7 +860,7 @@ func renderJobStats(w io.Writer, r jobStats) {
 		fmt.Fprintln(w, partial)
 	}
 	if len(r.Groups) == 0 {
-		fmt.Fprintln(w, "\nno job started in either window")
+		fmt.Fprintln(w, "\n"+statsNone(&r))
 	}
 
 	for i := range r.Groups {
@@ -894,6 +906,8 @@ type statsPageDocument struct {
 	Style           template.CSS
 	Heading, Covers string
 	Partial         string
+	// Empty is what the page says when no group is in it.
+	Empty string
 	// Nav is the site's other pages, empty for a page of its own.
 	Nav    []statsPageLink
 	Groups []statsPageGroup
@@ -923,6 +937,8 @@ func renderJobStatsPageIn(w io.Writer, r jobStats, site *statsPageSite) error {
 			statsTime(r.Until), statsScope(&r), statsTime(r.PreviousFrom), statsTime(r.From)),
 		Covers: statsCovers, Partial: statsPartial(&r),
 	}
+	none := statsNone(&r)
+	doc.Empty = strings.ToUpper(none[:1]) + none[1:] + "."
 	if site != nil {
 		doc.Nav = site.nav
 	}

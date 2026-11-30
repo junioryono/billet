@@ -27,6 +27,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/state"
 )
@@ -483,6 +484,23 @@ func TestAPartialReadIsNeverWordedAsTheWholeWindow(t *testing.T) {
 	if !strings.HasPrefix(empty.Empty, "No job of the window was read that this index lists") {
 		t.Errorf("an empty index of a partial read says %q", empty.Empty)
 	}
+	// ONE REPOSITORY'S COUNT IN A PARTIAL READ IS A LOWER BOUND: the jobs left
+	// out may all be another's.
+	q.Repo = "acme/api"
+	_, scoped := siteIndexOf(q, siteSelection{listed: listed, held: 3, partial: true, capped: true})
+	if !slices.ContainsFunc(scoped, func(n string) bool { return strings.HasPrefix(n, "The window holds at least 3 jobs;") }) {
+		t.Errorf("notices = %q, want the repository's count as a lower bound", scoped)
+	}
+	q.Repo = ""
+
+	var page bytes.Buffer
+	if err := renderJobStatsPageIn(&page, jobStats{By: statsByNode, Partial: true},
+		siteViewOf("nodes.html", statsByNode, siteSelection{partial: true})); err != nil {
+		t.Fatalf("renderJobStatsPageIn: %v", err)
+	}
+	if !strings.Contains(page.String(), "No job was read in either window that this report counts") {
+		t.Errorf("an empty view of a partial read does not say it could not tell:\n%s", page.String())
+	}
 
 	site := siteViewOf("nodes.html", statsByNode, siteSelection{listed: listed, partial: true})
 	if href, text := site.group(&statsGroup{Key: "gone-1"}); href != "" ||
@@ -537,7 +555,7 @@ func TestAMissingFigureIsShownMissing(t *testing.T) {
 
 	for lease, wants := range map[string][]string{
 		"bare": {
-			`<td class="other">no result</td>`,
+			`<td class="other missing">no result</td>`,
 			`<td data-sort="" class="missing">not recorded</td>`,
 			`<td data-sort="" class="missing">no GitHub queue time</td>`,
 			`<td data-sort="" class="missing">no report</td>`,
@@ -755,10 +773,16 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	env, _, _ = siteEnv()
-	if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--out", link}); err == nil ||
-		!strings.Contains(err.Error(), "exists and is not a directory") {
-		t.Errorf("a symbolic link at --out = %v, want it refused", err)
+	// A TRAILING SLASH, which would have a lookup follow the link, is cleaned off.
+	for _, out := range []string{link, link + "/"} {
+		env, _, _ = siteEnv()
+		if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--out", out}); err == nil ||
+			!strings.Contains(err.Error(), "exists and is not a directory") {
+			t.Errorf("a symbolic link at --out %s = %v, want it refused", out, err)
+		}
+	}
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Errorf("the link's target holds %v (%v), want it untouched", entries, err)
 	}
 
 	// A SITE CANCELLED PART WAY: the first page's retirement re-read fails on the
@@ -785,6 +809,93 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".billet-site-") {
 			t.Errorf("a failed site left %s", e.Name())
 		}
+	}
+
+	// THE WORKING DIRECTORY IS NEVER --out, however it is spelled: the site
+	// would replace the directory a shell stands in.
+	here := filepath.Join(dir, "here")
+	if err := os.Mkdir(here, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(here)
+	for _, out := range []string{".", here, here + "/"} {
+		env, _, _ = siteEnv()
+		if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--out", out}); err == nil ||
+			!strings.Contains(err.Error(), "is the working directory") {
+			t.Errorf("billet jobs site --out %s from inside it = %v, want it refused", out, err)
+		}
+	}
+}
+
+// A JOB'S PAGE CLAIMS GITHUB'S RECORD ONLY WHEN IT READ IT: `billet jobs show
+// --html` of a job no GitHub job is recorded for names the ledger alone.
+func TestAJobPageClaimsGitHubsRecordOnlyWhenItWasRead(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := writeJobsConfig(t, stateDir)
+	lease := seedPageJob(t, stateDir, alloc.HistoryJob{}, nil, nil, nil)
+
+	page := showHTML(t, cfg, lease)
+	if !strings.Contains(page, "<footer>Rendered by <code>billet jobs show --html</code> from the ledger. ") {
+		t.Errorf("the page of a job whose steps were not read claims more than the ledger:\n%s", page)
+	}
+	if strings.Contains(page, "GitHub's record of the run") {
+		t.Errorf("the page claims GitHub's record, which it did not read")
+	}
+}
+
+// A SITE CANCELLED AFTER ITS LAST PAGE IS NOT PUT IN PLACE: a job whose detail
+// is already retired has no marker to read again, so nothing on the way to the
+// rename fails on the cancellation but the check made before it.
+//
+// Not parallel: it sets the package's afterJobShown.
+func TestASiteCancelledAfterItsLastPageIsNotPutInPlace(t *testing.T) {
+	stateDir := t.TempDir()
+	seedLedger(t, stateDir)
+	db, err := state.Open(t.Context(), stateDir)
+	if err != nil {
+		t.Fatalf("open the ledger: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	writeFixedJobs(t, db, []fixedJob{siteJob("retired", time.Hour)})
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE job_history SET detail_retired_at = ? WHERE lease_id = ?`,
+			fixedStamp(reportNow), "retired")
+		return err
+	}); err != nil {
+		t.Fatalf("retire the job's detail: %v", err)
+	}
+	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 8, MaxMemory: 32 * config.GiB}, []config.Tier{waitTier})
+	if err != nil {
+		t.Fatalf("alloc.New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	shown := 0
+	afterJobShown = func(*alloc.Allocator) {
+		shown++
+		cancel()
+	}
+	t.Cleanup(func() { afterJobShown = nil })
+	dir := t.TempDir()
+	out := filepath.Join(dir, "site")
+	_, err = writeJobSite(ctx, a, siteQuery{Window: 7 * 24 * time.Hour, Now: reportNow, Limit: siteJobsLimit}, nil,
+		out)
+	if shown != 1 {
+		t.Fatalf("the job's page was built %d times, want once", shown)
+	}
+	if !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "the page of lease") {
+		t.Fatalf("writeJobSite = %v, want the cancellation found after the last page", err)
+	}
+	if _, err := os.Lstat(out); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a cancelled site was put at --out: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("a cancelled site left %v beside --out", entries)
 	}
 }
 

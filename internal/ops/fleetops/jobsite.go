@@ -77,6 +77,21 @@ func cmdJobsSite(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("billet jobs site: --lease names %d jobs, and a site lists at most %d", len(leases),
 			siteJobsLimit)
 	}
+	// CLEANED AND MADE ABSOLUTE: a trailing slash would make the checks below
+	// follow a symbolic link, and the directory the site is built in beside --out
+	// is the parent of the absolute path.
+	dest, err := filepath.Abs(*out)
+	if err != nil {
+		return fmt.Errorf("billet jobs site: --out %s: %w", *out, err)
+	}
+	// THE SAME FILE, NOT THE SAME SPELLING: a path through a symbolic link (as
+	// /var is /private/var on macOS) names the working directory too.
+	if here, err := os.Stat("."); err == nil {
+		if there, err := os.Stat(dest); err == nil && os.SameFile(here, there) {
+			return fmt.Errorf("billet jobs site: --out %s is the working directory, which the site would "+
+				"replace; give a directory beside it", *out)
+		}
+	}
 	if *repo != "" {
 		if _, _, ok := config.SplitRepository(*repo); !ok {
 			return fmt.Errorf("billet jobs site: --repo takes owner/name, not %q", *repo)
@@ -84,7 +99,7 @@ func cmdJobsSite(ctx context.Context, env cli.Env, args []string) error {
 	}
 	// REFUSED BEFORE ANYTHING IS READ, so a site that cannot land is not built
 	// first; the rename at the end is what decides.
-	if err := checkSiteOut(*out); err != nil {
+	if err := checkSiteOut(dest); err != nil {
 		return err
 	}
 
@@ -99,7 +114,7 @@ func cmdJobsSite(ctx context.Context, env cli.Env, args []string) error {
 		records = memoRecords(configJobRecords(*cfgPath))
 	}
 	summary, err := writeJobSite(ctx, a, siteQuery{Repo: *repo, Leases: leases, Window: since, Now: time.Now(),
-		Limit: siteJobsLimit}, records, *out)
+		Limit: siteJobsLimit}, records, dest)
 	if err != nil {
 		return err
 	}
@@ -311,12 +326,20 @@ func writeJobSite(ctx context.Context, a *alloc.Allocator, q siteQuery, records 
 // and refuses one that holds anything (ENOTEMPTY or EEXIST) and anything that is
 // not a directory (ENOTDIR), so out is never replaced when it holds something.
 func renameSite(tmp, out string) error {
-	if err := syscall.Rename(tmp, out); err != nil {
+	// RETRIED ON EINTR, as os.Rename retries it: a network or FUSE mount can
+	// answer a preempted call with it.
+	for {
+		err := syscall.Rename(tmp, out)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, syscall.EINTR):
+			continue
+		}
+
 		return fmt.Errorf("billet jobs site: put the site at --out %s (it must not exist, or be an empty "+
 			"directory): %w", out, &os.LinkError{Op: "rename", Old: tmp, New: out, Err: err})
 	}
-
-	return nil
 }
 
 // writeSitePages writes every page of the site inside root: each job's, the
@@ -531,9 +554,18 @@ func siteIndexOf(q siteQuery, sel siteSelection) (siteIndexDocument, []string) {
 	if sel.partial {
 		doc.Notices = append(doc.Notices, "PARTIAL: the window holds more jobs than one read takes, and its "+
 			"oldest were left out of the index and the views; shorten --since")
+		// MORE THAN THE READ ONLY ACROSS EVERY REPOSITORY: the jobs left out may all
+		// be another repository's, so one repository's count is a lower bound.
 		held, views = "more than "+held, "the views count every job read"
-		doc.Empty = "No job of the window was read that this index lists: the window holds more jobs than one " +
-			"read takes, and its oldest were left out; shorten --since."
+		if q.Repo != "" {
+			held = "at least " + strconv.Itoa(sel.held)
+		}
+		scope := ""
+		if q.Repo != "" {
+			scope = " of " + strconv.Quote(q.Repo)
+		}
+		doc.Empty = "No job" + scope + " of the window was read that this index lists: the window holds more " +
+			"jobs than one read takes, and its oldest were left out; shorten --since."
 	}
 	switch {
 	case sel.chosen:
@@ -626,7 +658,8 @@ func siteOutcome(f *alloc.JobFact) (string, string, string) {
 	case f.Result == statsResultFailed:
 		return f.Result, f.Result, "bad"
 	case f.Result == "":
-		return "no result", "no result", "other"
+		// MISSING, so it sorts last as every value with nothing behind it does.
+		return "no result", "no result", "other missing"
 	}
 
 	return f.Result, f.Result, "other"
