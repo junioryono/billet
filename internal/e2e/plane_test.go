@@ -164,9 +164,13 @@ func (p *plane) route(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": 1, "name": testGroup, "isDefaultGroup": false}))
 
 	case strings.Contains(path, "/actions/runner-groups/1"):
+		// allows_public_repositories IS IN EVERY ANSWER GitHub gives (measured
+		// 2026-11-30 on a fresh organization's groups), and an untrusted docker
+		// tier is refused at startup without it (ADR-034).
 		fakeactions.WriteJSON(p.t, w, map[string]any{
-			"restricted_to_workflows": true,
-			"selected_workflows":      []string{"acme/test/.github/workflows/e2e.yml@refs/heads/main"},
+			"restricted_to_workflows":    true,
+			"selected_workflows":         []string{"acme/test/.github/workflows/e2e.yml@refs/heads/main"},
+			"allows_public_repositories": false,
 		})
 
 	case strings.Contains(path, "acquirejobs"):
@@ -206,6 +210,14 @@ func (p *plane) route(w http.ResponseWriter, r *http.Request) {
 		p.mu.Lock()
 		exists := p.exists
 		p.mu.Unlock()
+
+		// A SCALE SET READ BY ITS ID is one object, as GitHub answers it (the
+		// private-pool proof reads its runnerGroupId, ADR-034); a search is a list.
+		if exists && strings.HasSuffix(path, fmt.Sprintf("/runnerscalesets/%d", p.setID)) {
+			fakeactions.WriteJSON(p.t, w, p.scaleSet())
+
+			return
+		}
 
 		if !exists {
 			fakeactions.WriteJSON(p.t, w, fakeactions.ListJSON())
@@ -967,7 +979,8 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 		// plane's own registration must write this row, so doing it there would
 		// hide a regression that stopped it — the node would bind happily against
 		// a row this harness had helpfully created.
-		if _, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{Name: host, Provider: kind, VCPU: testNodeVCPU, Memory: testNodeMemory}); err != nil {
+		if _, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{Name: host, Provider: kind,
+			VCPU: testNodeVCPU, Memory: testNodeMemory, Architectures: harnessArchitectures(kind, nil)}); err != nil {
 			t.Fatalf("RegisterNode: %v", err)
 		}
 
@@ -1112,8 +1125,11 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 			VCPU:      testNodeVCPU,
 			Memory:    testNodeMemory,
 			EC2Shapes: np.shapes,
-			Log:       log,
-			Backoff:   50 * time.Millisecond,
+			// THE ARCHITECTURES A REAL NODE REPORTS (app.NodeArchitectures): a host-run
+			// backend's is the host's, so a generated tier naming its `arch` places.
+			Architectures: harnessArchitectures(np.kind, np.shapes),
+			Log:           log,
+			Backoff:       50 * time.Millisecond,
 			// The node's drain_timeout, when a scenario sets one; zero leaves the
 			// loop's own default.
 			DrainTimeout: np.drainTimeout,

@@ -704,6 +704,12 @@ func TestGenerationFlagsRebuildOnlyWhatDescribesTheDeployment(t *testing.T) {
 				"--workflow", "acme/repo/.github/workflows/ci.yml@refs/heads/main",
 			},
 		},
+		// The shared-kernel acknowledgement is the docker trial's other answer, and a
+		// re-emit without it names neither and is refused (ADR-034).
+		"a docker trial on a shared kernel": {
+			generationInputs{org: "acme", provider: "docker", sharedKernel: true},
+			[]string{"--org", "acme", "--provider", "docker", "--accept-shared-kernel"},
+		},
 		"a runner group that looks like a flag": {
 			generationInputs{org: "acme", provider: "docker", runnerGroup: "--config"},
 			[]string{"--org", "acme", "--provider", "docker", "--runner-group", "--config"},
@@ -1142,7 +1148,7 @@ func TestEmitAnsibleCanDescribeAnotherMachine(t *testing.T) {
 	notes := captureStderr(t, func() {
 		out = capture(t, func() {
 			initErr = Init(t.Context(), processEnv(), append(emitAnsibleArgs(path),
-				"--max-vcpu", "8", "--max-memory", "32GiB"))
+				"--max-vcpu", "8", "--max-memory", "32GiB", "--arch", "x64"))
 		})
 	})
 	if initErr != nil {

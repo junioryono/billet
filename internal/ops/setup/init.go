@@ -121,11 +121,15 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		"compute backend for this host")
 	image := fs.String("image", "",
 		"tier image (default: a runner container for docker, a golden guest generation for firecracker)")
+	sharedKernel := fs.Bool("accept-shared-kernel", false,
+		"docker: run every workflow from your PRIVATE repositories, pull requests included, in "+
+			"containers that share this machine's kernel; billet refuses a pool that admits public "+
+			"repositories. The alternative is --runner-group with --workflow")
 	group := fs.String("runner-group", "",
-		"the GitHub runner group a trusted tier belongs to (required for docker)")
+		"the GitHub runner group a trusted tier belongs to (docker needs this or --accept-shared-kernel)")
 	var workflows repeatedString
 	fs.Var(&workflows, "workflow",
-		"a workflow ref a trusted tier may run (repeatable; required for docker)")
+		"a workflow ref a trusted tier may run (repeatable; docker needs this or --accept-shared-kernel)")
 	force := fs.Bool("force", false, "overwrite an existing config")
 	emit := fs.String("emit", string(emitFile),
 		"where the generation goes: file (write --config) or ansible (print the "+
@@ -178,6 +182,10 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 	var priceOverrides repeatedString
 	fs.Var(&priceOverrides, "price",
 		"override a shape's fetched price, as type=usd e.g. c7i.xlarge=0.17 (repeatable; ec2)")
+	targetArch := fs.String("arch", "",
+		"x64 or arm64: the architecture of the machine an --emit ansible block with --max-vcpu "+
+			"and --max-memory describes, which names its tiers, their arch and a firecracker "+
+			"image (required there; otherwise this machine's)")
 	maxVCPU := fs.Int("max-vcpu", 0,
 		"the cloud vCPU budget billet may run at once (required for ec2 and codebuild)")
 	maxMemory := fs.String("max-memory", "",
@@ -362,6 +370,34 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("--max-vcpu and --max-memory describe the machine this block is " +
 			"for, so they are given together or not at all; one alone would leave the other " +
 			"measured from whichever machine happens to be running this")
+	}
+
+	// ANOTHER MACHINE'S ARCHITECTURE IS STATED, NOT MEASURED: it names every tier
+	// (`-arm`), their `arch` and a firecracker image, and this machine's would put
+	// a Mac's arm64 on an x64 server. Refused rather than guessed, as its capacity is.
+	//
+	// ONLY WHERE THE GUEST RUNS THE TARGET HOST'S: a docker or firecracker block
+	// for another machine. Anywhere else this machine's is the one that will run
+	// it (and a node registers it), or the guest's comes from EC2 shapes or a
+	// CodeBuild environment, so a stated one would make tiers that place nowhere.
+	describesAnotherHost := emitValue == emitAnsible && declaredCapacity &&
+		(kind == config.ProviderDocker || kind == config.ProviderFirecracker)
+	genGOARCH := hostGOARCH
+	switch {
+	case setFlags["arch"] && !describesAnotherHost:
+		return errors.New("--arch states the architecture of another machine a docker or firecracker " +
+			"--emit ansible block describes with --max-vcpu and --max-memory; anywhere else the " +
+			"architecture is this machine's, or the cloud shapes' and environment's")
+	case setFlags["arch"]:
+		arch := config.Arch(strings.TrimSpace(*targetArch))
+		if !arch.Valid() {
+			return fmt.Errorf("--arch is %q, and the architectures are x64 and arm64", *targetArch)
+		}
+		genGOARCH = map[config.Arch]string{config.ArchX64: "amd64", config.ArchARM64: "arm64"}[arch]
+	case describesAnotherHost && cli.HostOS != "linux":
+		return fmt.Errorf("--max-vcpu and --max-memory describe another machine than this %s one, and "+
+			"its architecture names its tiers and their images: pass --arch x64 or --arch arm64 for it",
+			cli.HostOS)
 	}
 
 	profileValue := initconfig.Profile(*profile)
@@ -566,19 +602,20 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	params := initconfig.Params{
-		Org:         *org,
-		Repository:  *repository,
-		Provider:    kind,
-		Image:       *image,
-		RunnerGroup: *group,
-		Workflows:   workflows,
-		Profile:     initconfig.Profile(*profile),
+		Org:          *org,
+		Repository:   *repository,
+		Provider:     kind,
+		SharedKernel: *sharedKernel,
+		Image:        *image,
+		RunnerGroup:  *group,
+		Workflows:    workflows,
+		Profile:      initconfig.Profile(*profile),
 		// THE PLATFORM THIS GENERATION IS FOR, so the service shape it writes is
 		// the one the services on that machine read. Without it the generator
 		// falls back to its own view of runtime.GOOS, which is the same answer
 		// in production and a different one in every test that pins a platform.
 		GOOS:   targetOS,
-		GOARCH: hostGOARCH,
+		GOARCH: genGOARCH,
 		Listen: *listen,
 		State:  stateParams(setFlags, *stateBackend, *stateDSNEnv),
 		// WHAT THIS HOST PROVIDES AND BILLET CANNOT DETECT. Every one is
@@ -1003,7 +1040,9 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 					repository:      *repository,
 					provider:        *provider,
 					image:           *image,
+					arch:            strings.TrimSpace(*targetArch),
 					runnerGroup:     *group,
+					sharedKernel:    *sharedKernel,
 					workflows:       workflows,
 					listen:          *listen,
 					region:          *region,
@@ -1652,8 +1691,8 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 		fmt.Fprintf(env.Stdout, "       billet node   --config %s\n", pathArg)
 	}
 
-	// Untrusted is reachable on firecracker and ec2; docker always errors before
-	// here without a policy, so a docker config that got printed is trusted.
+	// Untrusted is reachable on every backend but codebuild; docker reaches it only
+	// with --accept-shared-kernel, having errored before here without either answer.
 	if !trusted && kind == config.ProviderFirecracker {
 		fmt.Fprintf(env.Stdout, "\nThe tiers are `trust: untrusted`: a firecracker guest runs under its own "+
 			"kernel on the untrusted bridge, so a fork's pull request is isolated from the host. "+
@@ -1667,6 +1706,15 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 			"kernel but not the bridge, and tart's default NAT reaches the host. Add a trusted "+
 			"tier only with a runner group and workflow allowlist.\n")
 
+		return
+	}
+
+	if !trusted && kind == config.ProviderDocker {
+		fmt.Fprintf(env.Stdout, "\nThe tiers are `trust: untrusted` and run in containers that share this "+
+			"machine's kernel (node.docker.untrusted_isolation): every workflow of your PRIVATE "+
+			"repositories runs here, pull requests included, and a job that escapes its container "+
+			"is root on this machine. The control plane refuses any runner group that allows "+
+			"public repositories, and any public repository, before every job.\n")
 		return
 	}
 
@@ -1948,11 +1996,16 @@ func wantsAnsibleEmission(args []string) bool {
 // opposed to the ones that say where the generation goes.
 type generationInputs struct {
 	org, repository, provider, image, runnerGroup, listen string
-	workflows                                             []string
-	region, subnet, maxMemory                             string
-	securityGroups, untrustedGroups                       []string
-	instanceTypes, priceOverrides                         []string
-	maxVCPU                                               int
+	// arch is --arch: the described machine's, which the re-emit must state again.
+	arch      string
+	workflows []string
+	// sharedKernel is --accept-shared-kernel: without it the re-emit of a docker
+	// generation with no trusted pool is refused for naming neither answer.
+	sharedKernel                    bool
+	region, subnet, maxMemory       string
+	securityGroups, untrustedGroups []string
+	instanceTypes, priceOverrides   []string
+	maxVCPU                         int
 	// state is where the ledger lives. It is NOT ec2 placement and not a tier
 	// property — it describes the control plane — but it belongs here for the same
 	// reason everything else does: the printed re-emit has to produce the same
@@ -1993,6 +2046,10 @@ func generationFlags(in generationInputs) []string {
 	add("repository", in.repository)
 	add("provider", in.provider)
 	add("image", in.image)
+	add("arch", in.arch)
+	if in.sharedKernel {
+		out = append(out, "--accept-shared-kernel")
+	}
 	add("runner-group", in.runnerGroup)
 	addEach("workflow", in.workflows)
 	add("listen", in.listen)

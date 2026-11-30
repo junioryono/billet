@@ -51,7 +51,7 @@ A webhook's notice is one JSON object, and a field is added to it, never renamed
 ```json
 {"billet_alert": 1, "rule": "deploys", "condition": "failed", "repository": "acme/api",
  "workflow": ".github/workflows/deploy.yml", "job": "deploy", "branch": "main",
- "tier": "billet-8vcpu", "node": "epyc-1", "lease": "4f2a...", "run_id": 31,
+ "tier": "billet-8vcpu-ubuntu-2404", "node": "epyc-1", "lease": "4f2a...", "run_id": 31,
  "run_url": "https://github.com/acme/api/actions/runs/31", "result": "failed",
  "disruption": "", "rerun": "", "seconds": 0, "fired_at": "2026-11-04T12:00:00Z"}
 ```
