@@ -300,6 +300,10 @@ type ServerConfig struct {
 	// Workspaces runs workspaces and goldens (ADR-017). Absent, this control plane
 	// runs neither. See workspaces.go.
 	Workspaces *WorkspacesConfig `yaml:"workspaces,omitempty"`
+
+	// AgentAuth is how the control plane obtains a workspace agent's model
+	// credentials for a user without a subscription login (#513). Nil obtains none.
+	AgentAuth *AgentAuthConfig `yaml:"agent_auth,omitempty"`
 }
 
 // MetricsConfig is one role's Prometheus endpoint: /metrics, and the Go

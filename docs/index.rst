@@ -56,6 +56,7 @@
    operating/build-caches
    operating/actions-cache
    operating/egress
+   operating/credential-homes
    operating/compatibility
    operating/upgrades
    operating/backup-restore-recover

@@ -1,0 +1,462 @@
+package egress
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// StorageUnmarkedComment names the guard's rule that drops a guest's unmarked
+// packets to the storage network ahead of the accept of established flows.
+const StorageUnmarkedComment = "billet guest storage unmarked"
+
+// checkStorageGuard answers whether the host role's guard admits this guest's
+// storage network and nothing it must not. In both chains a guest's storage packets
+// cross (forward, to a daemon on another host, and input, to one on this host): the
+// whole storage rule, the mark, @storage_v4, an exclusion covering guestNet and an
+// accept. In forward: the whole drop of unmarked storage traffic, narrowed by
+// nothing, ahead of every rule that could let a packet on, the accept of
+// established flows among them. And a storage_v4 set covering every prefix of the network. A
+// guard short of any of them would drop the guest's mounts, let it reach another
+// guest, or pass it on another guest's storage connection, so it is refused, and
+// could-not-tell refuses too.
+//
+// THE RULES ARE READ, NOT ONLY THEIR COMMENTS: a guard converged with an older
+// collection carries the comment and lacks what a newer one added.
+func checkStorageGuard(ctx context.Context, run runFunc, storage []netip.Prefix, guestNet netip.Prefix) error {
+	for _, chain := range []string{"input", "forward"} {
+		out, err := run(ctx, "", "-j", "list", "chain", "inet", "billet_guard", chain)
+		if err != nil {
+			return fmt.Errorf("egress: could not read the host role's guest firewall chain %s, so whether it "+
+				"admits a guest's storage network is not known: %w", chain, err)
+		}
+
+		rules, err := guardRules(out)
+		if err != nil {
+			return fmt.Errorf("egress: the host role's guest firewall chain %s could not be read: %w", chain, err)
+		}
+
+		admit := slices.IndexFunc(rules, func(r guardRule) bool { return r.admitsStorage(guestNet) })
+		if admit < 0 {
+			return fmt.Errorf("egress: the host role's guest firewall chain %s has no rule %q that admits the "+
+				"storage mark to the storage network and not to %s, so a guest's storage traffic would be dropped "+
+				"or reach another guest; set node.ceph.homes.public_network in billet_config and converge the "+
+				"host with the collection from this release", chain, StorageRuleComment, guestNet)
+		}
+
+		if chain == "forward" && !unmarkedDroppedFirst(rules, storage, rules[admit].excluded) {
+			return fmt.Errorf("egress: the host role's guest firewall chain forward does not drop all unmarked "+
+				"storage traffic (%q) before a rule that accepts, so a guest could pass on another guest's storage "+
+				"connection; converge the host with the collection from this release", StorageUnmarkedComment)
+		}
+	}
+
+	out, err := run(ctx, "", "-j", "list", "set", "inet", "billet_guard", "storage_v4")
+	if err != nil {
+		return fmt.Errorf("egress: could not read the host role's storage network (set storage_v4 in table "+
+			"inet billet_guard), so whether it admits this guest's is not known: %w", err)
+	}
+
+	held, err := setIntervals(out)
+	if err != nil {
+		return fmt.Errorf("egress: the host role's storage network could not be read: %w", err)
+	}
+
+	for _, p := range storage {
+		if !slices.ContainsFunc(held, func(iv interval) bool { return iv.covers(p) }) {
+			return fmt.Errorf("egress: the host role's guard admits no storage network covering %s, so this "+
+				"guest's storage traffic there would be dropped; converge the host with the node's "+
+				"node.ceph.homes.public_network", p)
+		}
+	}
+
+	return nil
+}
+
+// guardRule is one rule of a guard chain, as far as the storage checks read it.
+type guardRule struct {
+	comment string
+	// markEq and markNe are a match of the mark equal, and unequal, to StorageMark.
+	markEq, markNe bool
+	// inSet is a match of the destination in @storage_v4.
+	inSet bool
+	// excluded is what a match of the destination unequal to excludes.
+	excluded []interval
+	// ports is a match of the destination port that covers every one of StoragePorts.
+	ports bool
+	// unread is anything else the rule matches or does: an interface other than the
+	// guard's set of guest interfaces, a narrower port match, a connection's state.
+	unread bool
+	// passes is a verdict that can let a packet on: accept, jump, goto, return (a base
+	// chain's return is its policy, accept), a verdict map, or anything billet does
+	// not read, which may be one.
+	accept, passes, drops bool
+}
+
+// admitsStorage answers whether r is the whole storage rule, its exclusion covering
+// guestNet. What else it matches only narrows what it admits.
+func (r guardRule) admitsStorage(guestNet netip.Prefix) bool {
+	return r.comment == StorageRuleComment && r.markEq && r.inSet && r.accept &&
+		slices.ContainsFunc(r.excluded, func(iv interval) bool { return iv.covers(guestNet) })
+}
+
+// dropsUnmarked answers whether r is the whole drop of unmarked storage traffic:
+// the mark unequal, @storage_v4, every storage port, a drop, and nothing else that
+// narrows it, since a restriction (a connection's state, one interface) is traffic
+// it lets past. ITS EXCLUSIONS ARE THE GUEST NETWORKS': each one the storage rule
+// excludes too (guests), and none the whole of a storage network, which would exempt
+// that network's daemons from the drop.
+func (r guardRule) dropsUnmarked(storage []netip.Prefix, guests []interval) bool {
+	if r.comment != StorageUnmarkedComment || !r.markNe || !r.inSet || !r.ports || !r.drops || r.unread || r.passes {
+		return false
+	}
+
+	for _, iv := range r.excluded {
+		if !slices.ContainsFunc(guests, func(g interval) bool { return g.holds(iv) }) ||
+			slices.ContainsFunc(storage, iv.covers) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// unmarkedDroppedFirst answers whether rules drop unmarked storage traffic before
+// any rule could let a packet on.
+func unmarkedDroppedFirst(rules []guardRule, storage []netip.Prefix, guests []interval) bool {
+	for _, r := range rules {
+		if r.dropsUnmarked(storage, guests) {
+			return true
+		}
+
+		if r.passes {
+			return false
+		}
+	}
+
+	return false
+}
+
+// guardMatch is one match of a rule, as nft's JSON lists it.
+type guardMatch struct {
+	Op   string `json:"op"`
+	Left struct {
+		Meta *struct {
+			Key string `json:"key"`
+		} `json:"meta"`
+		Payload *struct {
+			Protocol string `json:"protocol"`
+			Field    string `json:"field"`
+		} `json:"payload"`
+	} `json:"left"`
+	Right json.RawMessage `json:"right"`
+}
+
+// guardRules reads a chain's listing into its rules, in order.
+func guardRules(out []byte) ([]guardRule, error) {
+	var doc nftDocument
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return nil, err
+	}
+
+	var rules []guardRule
+
+	for _, entry := range doc.Nftables {
+		raw, ok := entry["rule"]
+		if !ok {
+			continue
+		}
+
+		var r struct {
+			Comment string                       `json:"comment"`
+			Expr    []map[string]json.RawMessage `json:"expr"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+
+		rule := guardRule{comment: r.Comment}
+
+		for _, e := range r.Expr {
+			if len(e) != 1 {
+				rule.unread, rule.passes = true, true
+
+				continue
+			}
+
+			for kind, body := range e {
+				switch kind {
+				case "accept":
+					rule.accept, rule.passes = true, true
+				case "jump", "goto", "return", "vmap", "queue":
+					rule.passes = true
+				case "drop", "reject":
+					rule.drops = true
+				case "counter", "limit", "log":
+				case "match":
+					var m guardMatch
+					if err := json.Unmarshal(body, &m); err != nil {
+						return nil, err
+					}
+
+					readMatch(&rule, m)
+				default:
+					rule.unread, rule.passes = true, true
+				}
+			}
+		}
+
+		rules = append(rules, rule)
+	}
+
+	return rules, nil
+}
+
+// readMatch takes one match into r.
+func readMatch(r *guardRule, m guardMatch) {
+	switch {
+	case m.Left.Meta != nil && m.Left.Meta.Key == "mark":
+		var mark uint64
+
+		ours := json.Unmarshal(m.Right, &mark) == nil && mark == uint64(StorageMark)
+		r.markEq = r.markEq || (ours && m.Op == "==")
+		r.markNe = r.markNe || (ours && m.Op == "!=")
+		r.unread = r.unread || !ours || (m.Op != "==" && m.Op != "!=")
+	case m.Left.Meta != nil && m.Left.Meta.Key == "iifname":
+		var set string
+		r.unread = r.unread || m.Op != "==" || json.Unmarshal(m.Right, &set) != nil || set != "@guest_ifaces"
+	case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "==":
+		var set string
+		if json.Unmarshal(m.Right, &set) == nil && set == "@storage_v4" {
+			r.inSet = true
+		} else {
+			r.unread = true
+		}
+	case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "!=":
+		// ONE BILLET CANNOT READ (a named set, an IPv6 one) IS AN UNREAD MATCH, which
+		// only narrows a storage rule and refuses an unmarked drop: never a chain
+		// that could not be read, which would refuse every home on the host.
+		excluded, err := intervalsOf(m.Right)
+		if err != nil || m.Left.Payload.Protocol != "ip" {
+			r.unread = true
+
+			return
+		}
+
+		r.excluded = append(r.excluded, excluded...)
+	case m.Left.Payload != nil && m.Left.Payload.Protocol == "tcp" && m.Left.Payload.Field == "dport" && m.Op == "==":
+		if coversStoragePorts(m.Right) {
+			r.ports = true
+		} else {
+			r.unread = true
+		}
+	default:
+		r.unread = true
+	}
+}
+
+// coversStoragePorts answers whether a port match's right side (a port, or an
+// anonymous set of ports and ranges) holds every one of StoragePorts.
+func coversStoragePorts(raw json.RawMessage) bool {
+	var held [][2]int
+
+	add := func(e json.RawMessage) bool {
+		var port int
+		if json.Unmarshal(e, &port) == nil {
+			held = append(held, [2]int{port, port})
+
+			return true
+		}
+
+		var rng struct {
+			Range []int `json:"range"`
+		}
+		if json.Unmarshal(e, &rng) == nil && len(rng.Range) == 2 {
+			held = append(held, [2]int{rng.Range[0], rng.Range[1]})
+
+			return true
+		}
+
+		return false
+	}
+
+	var set struct {
+		Set []json.RawMessage `json:"set"`
+	}
+	if json.Unmarshal(raw, &set) == nil && set.Set != nil {
+		for _, e := range set.Set {
+			if !add(e) {
+				return false
+			}
+		}
+	} else if !add(raw) {
+		return false
+	}
+
+	want, ok := storagePortRanges()
+	if !ok {
+		return false
+	}
+
+	for _, w := range want {
+		if !slices.ContainsFunc(held, func(h [2]int) bool { return h[0] <= w[0] && w[1] <= h[1] }) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// storagePortRanges is StoragePorts as ranges, from the one spelling of it.
+func storagePortRanges() ([][2]int, bool) {
+	var out [][2]int
+
+	for _, part := range strings.Split(StoragePorts, ", ") {
+		first, last, isRange := strings.Cut(part, "-")
+		if !isRange {
+			last = first
+		}
+
+		a, err1 := strconv.Atoi(first)
+		b, err2 := strconv.Atoi(last)
+		if err1 != nil || err2 != nil || a > b {
+			return nil, false
+		}
+
+		out = append(out, [2]int{a, b})
+	}
+
+	return out, len(out) > 0
+}
+
+// intervalsOf reads a match's right side: one element, or an anonymous set of them.
+func intervalsOf(raw json.RawMessage) ([]interval, error) {
+	var set struct {
+		Set []json.RawMessage `json:"set"`
+	}
+	if json.Unmarshal(raw, &set) == nil && set.Set != nil {
+		out := make([]interval, 0, len(set.Set))
+
+		for _, e := range set.Set {
+			iv, err := elementInterval(e)
+			if err != nil {
+				return nil, err
+			}
+
+			out = append(out, iv)
+		}
+
+		return out, nil
+	}
+
+	iv, err := elementInterval(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	return []interval{iv}, nil
+}
+
+// interval is one element of an IPv4 interval set, from first to last inclusive.
+type interval struct{ first, last netip.Addr }
+
+func (iv interval) covers(p netip.Prefix) bool {
+	p = p.Masked()
+
+	return iv.holds(interval{p.Addr(), lastOf(p)})
+}
+
+// holds answers whether every address of o is in iv.
+func (iv interval) holds(o interval) bool {
+	return iv.first.Compare(o.first) <= 0 && o.last.Compare(iv.last) <= 0
+}
+
+// lastOf is the last address of an IPv4 prefix.
+func lastOf(p netip.Prefix) netip.Addr {
+	a := p.Masked().Addr().As4()
+	host := uint32(1)<<(32-p.Bits()) - 1
+	n := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3]) | host
+
+	return netip.AddrFrom4([4]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)})
+}
+
+// setIntervals reads a set's elements as nft lists them.
+func setIntervals(out []byte) ([]interval, error) {
+	raw, err := one(out, "set")
+	if err != nil {
+		return nil, err
+	}
+
+	var set struct {
+		Elem []json.RawMessage `json:"elem"`
+	}
+	if err := json.Unmarshal(raw, &set); err != nil {
+		return nil, err
+	}
+
+	held := make([]interval, 0, len(set.Elem))
+
+	for _, e := range set.Elem {
+		iv, err := elementInterval(e)
+		if err != nil {
+			return nil, err
+		}
+
+		held = append(held, iv)
+	}
+
+	return held, nil
+}
+
+// elementInterval reads one element as nft lists it: an address, a prefix
+// ({"prefix": {"addr", "len"}}) or a range ({"range": [first, last]}), each measured
+// on nftables 1.0.9. An element of another shape is could-not-tell.
+func elementInterval(e json.RawMessage) (interval, error) {
+	var addr string
+	if json.Unmarshal(e, &addr) == nil {
+		a, err := netip.ParseAddr(addr)
+		if err != nil || !a.Is4() {
+			return interval{}, errors.New("an element is not an IPv4 address")
+		}
+
+		return interval{a, a}, nil
+	}
+
+	var shaped struct {
+		Prefix *struct {
+			Addr string `json:"addr"`
+			Len  int    `json:"len"`
+		} `json:"prefix"`
+		Range []string `json:"range"`
+	}
+	if err := json.Unmarshal(e, &shaped); err != nil {
+		return interval{}, errors.New("an element is not one billet reads")
+	}
+
+	switch {
+	case shaped.Prefix != nil:
+		a, err := netip.ParseAddr(shaped.Prefix.Addr)
+		if err != nil || !a.Is4() || shaped.Prefix.Len < 0 || shaped.Prefix.Len > 32 {
+			return interval{}, errors.New("a prefix element is not an IPv4 prefix")
+		}
+
+		p := netip.PrefixFrom(a, shaped.Prefix.Len).Masked()
+
+		return interval{p.Addr(), lastOf(p)}, nil
+	case len(shaped.Range) == 2:
+		first, err1 := netip.ParseAddr(shaped.Range[0])
+		last, err2 := netip.ParseAddr(shaped.Range[1])
+		if err1 != nil || err2 != nil || !first.Is4() || !last.Is4() {
+			return interval{}, errors.New("a range element is not two IPv4 addresses")
+		}
+
+		return interval{first, last}, nil
+	default:
+		return interval{}, errors.New("an element is not one billet reads")
+	}
+}
