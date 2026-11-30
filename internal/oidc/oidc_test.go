@@ -471,6 +471,38 @@ func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
 	}
 }
 
+// TWO KEYS UNDER ONE KID ARE ONE A TOKEN CANNOT TELL WHICH OF, in either order;
+// a key this package never verifies with, written badly, is not one of them.
+func TestKeysSharingAKidAreCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	good, _ := rsa.GenerateKey(rand.Reader, 2048)
+	other, _ := rsa.GenerateKey(rand.Reader, 2048)
+	now := time.Now()
+
+	for name, keys := range map[string][]map[string]string{
+		"good first": {rsaJWK("a", &good.PublicKey), rsaJWK("a", &other.PublicKey)},
+		"good last":  {rsaJWK("a", &other.PublicKey), rsaJWK("a", &good.PublicKey)},
+	} {
+		f := newFakeIssuer(t)
+		f.setKeys(keys...)
+		i := issuerFor(f, Config{Audience: "billet"})
+		if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "a", claimsAt(f, now), good),
+			now); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("%s: a token naming a kid two keys share: %v; want could-not-tell", name, err)
+		}
+	}
+
+	enc := rsaJWK("a", &other.PublicKey)
+	enc["use"], enc["x5t"], enc["X5T"] = "enc", "1", "2"
+	f := newFakeIssuer(t)
+	f.setKeys(rsaJWK("a", &good.PublicKey), enc)
+	i := issuerFor(f, Config{Audience: "billet"})
+	if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "a", claimsAt(f, now), good), now); err != nil {
+		t.Errorf("a token beside an encryption key under its kid with a member written twice: %v", err)
+	}
+}
+
 // A PANIC IN A SHARED READ IS COULD-NOT-TELL FOR EVERY WAITER, never a panic on
 // singleflight's own goroutine, which would end the process.
 func TestAPanicInASharedReadIsCouldNotTell(t *testing.T) {
@@ -594,10 +626,16 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 		`{"kid":"a","KID":"b","kty":"RSA","n":"AQAB","e":"AQAB"}`:               {"", jwkMalformed},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":null}`:              {"a", jwkMalformed},
 		`{"kid":7,"use":"enc"}`: {"", jwkIgnored},
-		// UNICODE CASE FOLDING, NOT strings.ToLower: the long s folds to s, the
-		// Kelvin sign to k, and an escaped name is the name it decodes to.
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","uſe":"enc"}`:      {"a", jwkMalformed},
-		`{"kid":"a","Kty":"oct","kty":"RSA","n":"AQAB","e":"AQAB"}`:                  {"a", jwkMalformed},
+		// UNICODE CASE FOLDING, NOT strings.ToLower: the long s folds to s, which
+		// ToLower leaves alone; the dotted capital I folds to nothing else, which
+		// ToLower turns into i; and an escaped name is the name it decodes to.
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","uſe":"enc"}`: {"a", jwkMalformed},
+		`{"kid":"a","kİd":"b","kty":"RSA","n":"AQAB","e":"AQAB"}`:               {"a", jwkUsable},
+		// A KEY THIS PACKAGE NEVER VERIFIES WITH IS IGNORED BEFORE A DUPLICATE IS
+		// JUDGED, so it cannot make a usable key sharing its kid could-not-tell.
+		`{"kid":"a","use":"enc","kty":"RSA","x5t":"1","X5T":"2"}`:                    {"", jwkIgnored},
+		`{"kid":7,"use":"enc","p":1,"P":2}`:                                          {"", jwkIgnored},
+		`{"kid":"a","kty":"oct","k":"AA","K":"BB"}`:                                  {"", jwkIgnored},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","\u0075se":"enc"}`: {"a", jwkMalformed},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","crv":null,"x":7}`:             {"a", jwkUsable},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB"} {}`:                           {"", jwkMalformed},

@@ -887,7 +887,16 @@ func TestAReconciliationTakesInTheLowestAndHighestHeld(t *testing.T) {
 				ended, kept = kept, ended
 			}
 
+			// A FULL PAGE OF STANDING SESSIONS BETWEEN THE TWO, each a longer spelling
+			// of the lower and so sorting after it and before the higher: the first
+			// page ends short of the higher, so a pass that stopped at the wrong bound
+			// would never reach it.
+			far := time.Now().Add(time.Hour)
 			r.store.mu.Lock()
+			for i := range watchBatch {
+				id := fmt.Sprintf("%s!%06d", ids[0], i)
+				r.store.byID[id] = &Session{ID: id, ExpiresAt: far}
+			}
 			r.store.byID[ended].EndedAt = time.Now().Add(-time.Minute)
 			r.store.mu.Unlock()
 

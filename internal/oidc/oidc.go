@@ -525,14 +525,18 @@ func (i *Issuer) fetchKeys(ctx context.Context, now time.Time) (map[string]crypt
 	keys := map[string]crypto.PublicKey{}
 	for _, raw := range set.Keys {
 		kid, key, verdict := parseJWK(raw)
+		// TWO KEYS UNDER ONE KID, whatever their order, are one a token naming it
+		// cannot tell which of: neither is trusted, and the kid is could-not-tell.
+		_, named := keys[kid]
 		switch {
-		case verdict == jwkUsable:
-			keys[kid] = key
 		case verdict == jwkMalformed && kid == "":
 			// A KEY THAT CANNOT EVEN BE NAMED could be the one any token means.
 			return nil, fmt.Errorf("%w: a key in the issuer's set does not parse", ErrUnavailable)
-		case verdict == jwkMalformed:
+		case verdict == jwkIgnored:
+		case named, verdict == jwkMalformed:
 			keys[kid] = unreadableKey{}
+		default:
+			keys[kid] = key
 		}
 	}
 
@@ -701,6 +705,21 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 		return out, true
 	}
 
+	// A KEY THIS PACKAGE NEVER VERIFIES WITH IS NOT ONE, written twice or not: one
+	// whose single use is not for signing, or whose single kty is a type it does
+	// not use, is ignored before its other members are judged, so it cannot make
+	// a usable key sharing its kid could-not-tell.
+	if !twice[foldName("use")] {
+		if use, ok := str("use"); ok && use != "" && use != "sig" {
+			return "", nil, jwkIgnored
+		}
+	}
+	if !twice[foldName("kty")] {
+		if kty, ok := str("kty"); ok && kty != "" && kty != "RSA" && kty != "EC" && kty != "OKP" {
+			return "", nil, jwkIgnored
+		}
+	}
+
 	// A MEMBER WRITTEN TWICE is one named key that cannot be read, unless the name
 	// is what was written twice, which leaves no key it could be told apart as.
 	if len(twice) > 0 {
@@ -824,9 +843,10 @@ func jwkMembers(raw json.RawMessage) (map[string]json.RawMessage, map[string]boo
 }
 
 // foldName is name with every rune replaced by the least rune of its Unicode
-// simple case folding orbit, so two names encoding/json would take for one
-// (the long s and the Kelvin sign included, which strings.ToLower leaves alone
-// or folds differently) fold to one spelling.
+// simple case folding orbit, so two names encoding/json would take for one fold
+// to one spelling. Not strings.ToLower, which leaves the long s alone (so "u\u017fe"
+// and "use" were two names) and turns the dotted capital I into i (so "k\u0130d"
+// and "kid" were one).
 func foldName(name string) string {
 	return strings.Map(func(r rune) rune {
 		least := r
