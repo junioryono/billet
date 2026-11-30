@@ -78,6 +78,9 @@ type containerTools interface {
 	MountReadOnly(ctx context.Context, raw, dir string) error
 	// Unmount unmounts dir.
 	Unmount(ctx context.Context, dir string) error
+	// ReclaimMount takes down the mount at mnt a pull recorded, once it is proved to
+	// be one; nil says nothing of a pull's is mounted there any more.
+	ReclaimMount(mnt string) error
 	// Import archives root, without the excluded paths, into a new docker image with
 	// the given changes and tag, and returns the image's id.
 	Import(ctx context.Context, root string, excludes, changes []string, tag string) (string, error)
@@ -239,6 +242,15 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 			"make its runner image, which needs root; run it with sudo")
 	}
 
+	// AN ABSOLUTE STAGING, before a byte is fetched: the mount's record names its path,
+	// and refuses a relative one.
+	staging, err := filepath.Abs(opts.stage.staging)
+	if err != nil {
+		return fmt.Errorf("billet images pull: cannot resolve the staging directory: %w", err)
+	}
+
+	opts.stage.staging = staging
+
 	names := []string{image}
 	if image == "" {
 		names = DockerTierImages(cfg)
@@ -298,7 +310,9 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 		}
 	}()
 
-	reclaimMount(ctx, env, tools, cfg.Node.StateDir, false)
+	if err := reclaimMount(env, tools, cfg.Node.StateDir, false); err != nil {
+		return fmt.Errorf("billet images pull: %w", err)
+	}
 
 	if err := sweepPullContainers(ctx, env, tools, deployment, false); err != nil {
 		return fmt.Errorf("billet images pull: %w", err)
@@ -703,45 +717,43 @@ func importRootfs(ctx context.Context, env cli.Env, tools containerTools, stateD
 
 // reclaimMount takes down the mount a pull recorded and never proved down, as a pull
 // killed while it held one leaves it, and says so. Under the record's lock, which every
-// pull holds for its whole run, so the mount is no live pull's. Could-not-tell is
-// reported, never read as nothing mounted. Its staging is left for the operator: the
-// record names a path, and a path is not proof of what is under it.
-func reclaimMount(ctx context.Context, env cli.Env, tools containerTools, stateDir string, dryRun bool) {
+// pull holds for its whole run, so the mount is no live pull's. What it cannot take
+// down, or cannot tell about, is an error, and the record stays: a pull goes no
+// further, since its own mount would replace the record and lose the one it names.
+// Its staging is left for the operator: the record names a path, and a path is not
+// proof of what is under it.
+func reclaimMount(env cli.Env, tools containerTools, stateDir string, dryRun bool) error {
+	record := filepath.Join(stateDir, containerimage.MountName)
+
 	mnt, found, err := containerimage.PendingMount(stateDir)
 	if err != nil {
-		fmt.Fprintf(env.Stdout, "warning: could not tell whether a pull left its mount: %v\n", err)
-
-		return
+		return fmt.Errorf("could not tell whether a pull left its mount: %w; once nothing a pull made is "+
+			"mounted at the path it names, remove %s", err, record)
 	}
 
 	if !found {
-		return
+		return nil
 	}
 
 	if dryRun {
 		fmt.Fprintf(env.Stdout, "would unmount %s, which a pull that did not finish left\n", mnt)
 
-		return
+		return nil
 	}
 
-	uctx, cancel := cleanupContext(ctx)
-	defer cancel()
-
-	if err := tools.Unmount(uctx, mnt); err != nil {
-		fmt.Fprintf(env.Stdout, "warning: %s, which a pull that did not finish left, may still be mounted; "+
-			"unmount it: %v\n", mnt, err)
-
-		return
+	if err := tools.ReclaimMount(mnt); err != nil {
+		return fmt.Errorf("%s, which a pull that did not finish left, may still be mounted: %w; unmount it, "+
+			"then remove %s", mnt, err, record)
 	}
 
 	if err := containerimage.ClearMount(stateDir); err != nil {
-		fmt.Fprintf(env.Stdout, "warning: %v\n", err)
-
-		return
+		return err
 	}
 
 	fmt.Fprintf(env.Stdout, "unmounted %s, which a pull that did not finish left; remove %s when nothing "+
 		"else needs it\n", mnt, filepath.Dir(mnt))
+
+	return nil
 }
 
 // mountAndImport is importRootfs between its mount point and its unmount.

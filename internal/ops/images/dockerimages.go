@@ -158,7 +158,10 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 	// would ever find it.
 	// A PULL KILLED IN ITS PROBE OR COMPLETION LEFT A CONTAINER, which pins its image
 	// against the sweep below: the containers go first.
-	reclaimMount(ctx, env, tools, cfg.Node.StateDir, dryRun)
+	// A REAP GOES ON: it takes no mount, so it loses nothing the record names.
+	if err := reclaimMount(env, tools, cfg.Node.StateDir, dryRun); err != nil {
+		fmt.Fprintf(env.Stdout, "warning: %v\n", err)
+	}
 
 	if err := sweepPullContainers(ctx, env, tools, deployment, dryRun); err != nil {
 		return fmt.Errorf("billet images reap: %w", err)

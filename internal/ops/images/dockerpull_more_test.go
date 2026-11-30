@@ -887,10 +887,9 @@ func TestAReapTakesDownTheMountAKilledPullLeft(t *testing.T) {
 	d := newDockerPull(t, "")
 	recordDocker(t, d, "g20261122060004", time.Now(), nil)
 
-	stateDir := d.node
 	left := filepath.Join(t.TempDir(), "pull-123", "rootfs")
 
-	if err := containerimage.RecordMount(stateDir, left); err != nil {
+	if err := containerimage.RecordMount(d.node, left); err != nil {
 		t.Fatal(err)
 	}
 
@@ -904,25 +903,98 @@ func TestAReapTakesDownTheMountAKilledPullLeft(t *testing.T) {
 
 	reap("--dry-run")
 
-	if d.tools.unmountDir != "" {
-		t.Fatalf("a dry run unmounted %s", d.tools.unmountDir)
+	if d.tools.reclaimed != "" {
+		t.Fatalf("a dry run took down %s", d.tools.reclaimed)
 	}
 
-	d.tools.unmountErr = errors.New("umount: target is busy")
+	d.tools.reclaimErr = errors.New("umount: target is busy")
 	reap()
 
-	if _, found, err := containerimage.PendingMount(stateDir); !found || err != nil {
+	if _, found, err := containerimage.PendingMount(d.node); !found || err != nil {
 		t.Fatalf("a mount that would not come down lost its record: %v", err)
 	}
 
-	d.tools.unmountErr = nil
+	d.tools.reclaimErr = nil
 	reap()
 
-	if d.tools.unmountDir != left {
-		t.Fatalf("the reap unmounted %q, want %q", d.tools.unmountDir, left)
+	if d.tools.reclaimed != left {
+		t.Fatalf("the reap took down %q, want %q", d.tools.reclaimed, left)
 	}
 
-	if _, found, err := containerimage.PendingMount(stateDir); found || err != nil {
+	if _, found, err := containerimage.PendingMount(d.node); found || err != nil {
 		t.Fatalf("a mount taken down is still recorded: %v, %v", found, err)
+	}
+}
+
+// A PULL GOES NO FURTHER WHILE A RECORDED MOUNT STANDS, or while its record cannot be
+// read: its own mount would replace the record and lose the one it names. Nothing is
+// fetched or mounted, and the record still names the old mount.
+func TestAPullGoesNoFurtherWhileARecordedMountStands(t *testing.T) {
+	d := newDockerPull(t, "")
+
+	left := filepath.Join(t.TempDir(), "pull-123", "rootfs")
+
+	if err := containerimage.RecordMount(d.node, left); err != nil {
+		t.Fatal(err)
+	}
+
+	d.tools.reclaimErr = errors.New("umount: target is busy")
+
+	err := d.pull(t)
+	if err == nil || !strings.Contains(err.Error(), left) || !strings.Contains(err.Error(), "may still be mounted") {
+		t.Fatalf("a pull over a mount that would not come down answered %v", err)
+	}
+
+	if slices.Contains(d.tools.calls, "mount") {
+		t.Fatalf("the pull mounted anyway: %v", d.tools.calls)
+	}
+
+	if got, found, err := containerimage.PendingMount(d.node); got != left || !found || err != nil {
+		t.Fatalf("the record names %q, %v, %v, want the old mount", got, found, err)
+	}
+
+	if err := os.WriteFile(filepath.Join(d.node, containerimage.MountName), []byte("/etc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d.tools.reclaimErr = nil
+	d.tools.reclaimed = ""
+
+	err = d.pull(t)
+	if err == nil || !strings.Contains(err.Error(), "could not tell whether a pull left its mount") {
+		t.Fatalf("a pull over a record it cannot read answered %v", err)
+	}
+
+	if d.tools.reclaimed != "" || slices.Contains(d.tools.calls, "mount") {
+		t.Fatalf("a record naming /etc was acted on: reclaimed %q, calls %v", d.tools.reclaimed, d.tools.calls)
+	}
+
+	if err := containerimage.RecordMount(d.node, left); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.pull(t); err != nil {
+		t.Fatal(err)
+	}
+
+	if d.tools.reclaimed != left {
+		t.Fatalf("the pull took down %q, want %q", d.tools.reclaimed, left)
+	}
+}
+
+// A RELATIVE --staging-dir IS RESOLVED BEFORE ANYTHING IS FETCHED, so the mount's
+// record, which refuses a relative path, names an absolute one.
+func TestADockerPullResolvesARelativeStagingDirectory(t *testing.T) {
+	d := newDockerPull(t, "")
+	d.tools.stateDir = d.node
+
+	t.Chdir(filepath.Dir(d.fixture.staging))
+
+	if err := d.pull(t, "--staging-dir", filepath.Base(d.fixture.staging)); err != nil {
+		t.Fatal(err)
+	}
+
+	if !filepath.IsAbs(d.tools.mountDir) {
+		t.Fatalf("the pull mounted at %q", d.tools.mountDir)
 	}
 }

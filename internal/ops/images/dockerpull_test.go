@@ -58,6 +58,10 @@ type fakeTools struct {
 	unmountErr error
 	// stateDir, when set, is where a mount must be recorded before it is taken.
 	stateDir string
+	// reclaimed is the recorded mount a reclaim was asked to take down, and reclaimErr
+	// fails it.
+	reclaimed  string
+	reclaimErr error
 	// inspectEdit changes what docker reads back, as a CLI that read a change
 	// differently would.
 	inspectEdit func(*imageConfig)
@@ -108,6 +112,13 @@ func (f *fakeTools) MountReadOnly(_ context.Context, raw, dir string) error {
 	}
 
 	return os.WriteFile(filepath.Join(dir, imageEnvPath), []byte(f.imageEnv), 0o600)
+}
+
+func (f *fakeTools) ReclaimMount(mnt string) error {
+	f.calls = append(f.calls, "reclaim")
+	f.reclaimed = mnt
+
+	return f.reclaimErr
 }
 
 func (f *fakeTools) Unmount(_ context.Context, dir string) error {

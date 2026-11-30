@@ -114,6 +114,8 @@ func (h hostContainerTools) MountReadOnly(ctx context.Context, raw, dir string) 
 	return err
 }
 
+func (hostContainerTools) ReclaimMount(mnt string) error { return reclaimRecordedMount(mnt) }
+
 func (h hostContainerTools) Unmount(ctx context.Context, dir string) error {
 	// THE LOOP DEVICE GOES WITH IT: mount(8) sets autoclear on a device it attached.
 	cmd := h.command(ctx, "umount", dir)
