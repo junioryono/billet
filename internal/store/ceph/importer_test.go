@@ -1292,8 +1292,12 @@ func TestALockReleasedDuringTheObservationIsNoticedAtOnce(t *testing.T) {
 		return "42", true
 	}
 
-	_, err := importClient(t, f).ImportGeneration(t.Context(), "ubuntu-2404-x64", raw, "x86_64", "2.336.0", "",
-		"7", importAt)
+	// A WINDOW LONG ENOUGH that the first poll, a ninth of a second in, always comes
+	// before its end, however the scheduler runs.
+	c := importClient(t, f)
+	c.observation = 2 * time.Second
+
+	_, err := c.ImportGeneration(t.Context(), "ubuntu-2404-x64", raw, "x86_64", "2.336.0", "", "7", importAt)
 	if err != nil && !strings.Contains(err.Error(), "released while its holder was observed") {
 		t.Fatalf("an import whose holder let go during the observation = %v", err)
 	}

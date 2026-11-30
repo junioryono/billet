@@ -174,8 +174,8 @@ func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 // before it gives the cookie up: one left behind holds every waiter until the stale
 // bound, and for the generation lock a capture's guest waits paused through it.
 //
-// A RETRY THAT FINDS ITS COOKIE GONE WAS RELEASED: an earlier attempt's `lock rm` was
-// committed and only its answer lost. Only a first attempt that finds it gone means
+// A RETRY THAT FINDS ITS COOKIE GONE AFTER AN EARLIER ATTEMPT SENT `lock rm` WAS
+// RELEASED: that removal landed and only its answer was lost. Gone without one means
 // the lock was broken from under its holder.
 func (c *Client) releaseGoldenLock(ctx context.Context, lock *PublishLock) error {
 	ctx = context.WithoutCancel(ctx)
@@ -195,10 +195,12 @@ func (c *Client) releaseGoldenLock(ctx context.Context, lock *PublishLock) error
 		switch {
 		case err == nil:
 			return nil
-		case errors.Is(err, errLockNotHeld) && attempt == 0:
-			return err
-		case errors.Is(err, errLockNotHeld):
+		// GONE AFTER A REMOVAL THIS SENT is that removal, landed; gone otherwise, as
+		// after a listing that failed before any removal, is a lock broken from under it.
+		case errors.Is(err, errLockNotHeld) && lock.removalSent:
 			return nil
+		case errors.Is(err, errLockNotHeld):
+			return err
 		}
 	}
 

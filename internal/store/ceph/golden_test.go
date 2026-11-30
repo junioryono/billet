@@ -854,4 +854,21 @@ func TestARetriedReleaseThatFindsItsCookieGoneWasReleased(t *testing.T) {
 	if err := bc.releaseGoldenLock(t.Context(), stolen); !errors.Is(err, errLockNotHeld) {
 		t.Errorf("a release whose lock was broken from under it = %v, want it said", err)
 	}
+
+	// NOR WHEN THE FIRST ATTEMPT'S LISTING FAILED BEFORE ANY REMOVAL WAS SENT: the
+	// retry that finds another holder reports the lock broken.
+	listing := newCloneFake()
+	lc := cloneClient(t, listing, noUndoBackoff)
+
+	held, err := lc.takeGoldenLock(t.Context(), lc.generationLock(), generationLockStaleAfter, generationLockRetry,
+		generationLockRetry, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listing.lockCookie, listing.lockLsFailures = "someone-else", 1
+
+	if err := lc.releaseGoldenLock(t.Context(), held); !errors.Is(err, errLockNotHeld) {
+		t.Errorf("a release whose listing failed, then found another holder = %v, want the lock said broken", err)
+	}
 }

@@ -155,6 +155,10 @@ type PublishLock struct {
 
 	stop    context.CancelFunc
 	stopped chan struct{}
+
+	// removalSent says a release sent `lock rm` for this cookie, which may have
+	// landed though its answer was lost: only then is a later absence a release.
+	removalSent bool
 }
 
 // heartbeatKey is where a holder's liveness counter lives.
@@ -705,6 +709,8 @@ func (l *PublishLock) Release(ctx context.Context) error {
 		if entry.ID != l.cookie {
 			continue
 		}
+
+		l.removalSent = true
 
 		if _, err := l.client.rbdCmd(ctx, false, noBlocklist("lock", "rm", l.image,
 			entry.ID, entry.Locker)...); err != nil {
