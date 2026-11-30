@@ -16,7 +16,7 @@ Absent, the control plane runs no workspace and refuses every request for one. T
 
 ## What holds capacity, and when it comes back
 
-Every VMM a workspace runs, and every VMM a golden is built in, is a compute lease of its own, charged to its host from the moment it is placed. Placement uses the same measurement a tier's escrow spends, every tier's unmet floor held back first, so a workspace and a tier can never be sold the same room. The decommission check, a placement change's check and the pool's release proof all count them.
+Every VMM a workspace runs, and every VMM a golden is built in, is a compute lease of its own, charged to its host from the moment it is placed. Placement uses the same measurement a tier's escrow spends, every tier's unmet floor held back first, so a workspace and a tier can never be sold the same room. `billet status` says how many are open in each state and what each host is charged for them, and the decommission check, a placement change's check and the pool's idleness and release proofs all count them.
 
 A compute lease has no TTL. Silence from a host proves nothing about a VMM there, so the reaper never touches one. Its charge ends only on a proof:
 - the backend's synchronous confirmation that the VMM is gone (`teardown_stopped`);
