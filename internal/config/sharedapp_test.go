@@ -137,6 +137,11 @@ func TestAnAppIsSharedOnlyBetweenRepositoriesOfOneOwner(t *testing.T) {
 			want: `targets[tools].app names "gadgets", which is not another target`,
 		},
 		{
+			name:  "the holder's own repository",
+			entry: "  - name: gadgets\n    repository: Acme/Widgets\n    app: default\n",
+			want:  "already serves acme/widgets",
+		},
+		{
 			name:  "another owner",
 			entry: "  - name: gadgets\n    repository: someone/gadgets\n    app: default\n",
 			want:  "this repository belongs to someone",

@@ -61,6 +61,12 @@ func decideShare(plan configEdit, identity GitHubBlock, named string, newApp boo
 				identity.targetName(), identity.targetName())
 		}
 
+	// A REPOSITORY ANOTHER TARGET ALREADY SERVES gains a tier, not a second target:
+	// config refuses the pair, so it is refused here before GitHub is asked.
+	case servedBy(blocks, identity) != "":
+		return "", fmt.Errorf("%s is already served by target %s; give that target another tier rather than "+
+			"the repository a second target", identity.Repository, servedBy(blocks, identity))
+
 	// A TARGET ALREADY SHARING ONE APP IS NOT MOVED ONTO ANOTHER: the installation
 	// it leaves was verified for its needs and the one it joins was not.
 	case plan.hasApp && plan.existing.App != "" && plan.existing.App != holder:
@@ -170,6 +176,18 @@ func readTargetBlocks(raw []byte) ([]targetBlock, error) {
 	}
 
 	return blocks, nil
+}
+
+// servedBy names another target that already serves the block's repository, or "".
+func servedBy(blocks []targetBlock, identity GitHubBlock) string {
+	for _, block := range blocks {
+		if block.name != identity.targetName() && block.doc.Repository != "" &&
+			strings.EqualFold(block.doc.Repository, identity.Repository) {
+			return block.name
+		}
+	}
+
+	return ""
 }
 
 // sharersOf names every target whose `app` is the named one.

@@ -470,6 +470,10 @@ func TestCreateSharesOnlyWhereItShould(t *testing.T) {
 			args:   []string{"--repository", "acme/gadgets", "--target", "gadgets", "--app", "tools"},
 			refuse: "already shares target default's App",
 		},
+		"a repository another target serves": {
+			args:   []string{"--repository", "Acme/Widgets", "--target", "dup"},
+			refuse: "Acme/Widgets is already served by target default",
+		},
 		"targets it cannot read": {
 			extra:  "targets:\n  - name: gadgets\n    repository: acme/gadgets\n    app_id: pending\n",
 			args:   []string{"--repository", "acme/gadgets", "--target", "gadgets"},
