@@ -49,14 +49,25 @@ func checkStorageGuard(ctx context.Context, run runFunc, kind Kind, storage []ne
 		return checkWorkspaceStorageGuard(ctx, run, storage)
 	}
 
+	doc, g, err := readGuardTable(ctx, run)
+	if err != nil {
+		return err
+	}
+
+	if g.flagged {
+		return errGuardFlagged
+	}
+
 	for _, chain := range []string{"input", "forward"} {
-		out, err := run(ctx, "", "-j", "list", "chain", "inet", "billet_guard", chain)
-		if err != nil {
-			return fmt.Errorf("egress: could not read the host role's guest firewall chain %s, so whether it "+
-				"admits a guest's storage network is not known: %w", chain, err)
+		// ONLY A CHAIN THE KERNEL HOOKS FILTERS: a regular chain of the name, or one
+		// hooked elsewhere, holds the rules and filters nothing.
+		if !g.hooked[chain] {
+			return fmt.Errorf("egress: the host role's guest firewall has no chain %[1]s of type filter on the "+
+				"%[1]s hook, so its storage rules filter nothing; converge the host with the collection from this "+
+				"release", chain)
 		}
 
-		rules, err := guardRules(out)
+		rules, err := rulesIn(doc, chain)
 		if err != nil {
 			return fmt.Errorf("egress: the host role's guest firewall chain %s could not be read: %w", chain, err)
 		}
@@ -76,19 +87,14 @@ func checkStorageGuard(ctx context.Context, run runFunc, kind Kind, storage []ne
 		}
 	}
 
-	out, err := run(ctx, "", "-j", "list", "set", "inet", "billet_guard", "storage_v4")
-	if err != nil {
-		return fmt.Errorf("egress: could not read the host role's storage network (set storage_v4 in table "+
-			"inet billet_guard), so whether it admits this guest's is not known: %w", err)
-	}
-
-	held, err := setIntervals(out)
-	if err != nil {
-		return fmt.Errorf("egress: the host role's storage network could not be read: %w", err)
+	if !g.found {
+		return errors.New("egress: the host role's guard holds no storage network (set storage_v4), so this " +
+			"guest's storage traffic would be dropped; converge the host with the node's " +
+			"node.ceph.homes.public_network")
 	}
 
 	for _, p := range storage {
-		if !slices.ContainsFunc(held, func(iv interval) bool { return iv.covers(p) }) {
+		if !slices.ContainsFunc(g.held, func(iv interval) bool { return iv.covers(p) }) {
 			return fmt.Errorf("egress: the host role's guard admits no storage network covering %s, so this "+
 				"guest's storage traffic there would be dropped; converge the host with the node's "+
 				"node.ceph.homes.public_network", p)
@@ -96,6 +102,34 @@ func checkStorageGuard(ctx context.Context, run runFunc, kind Kind, storage []ne
 	}
 
 	return nil
+}
+
+// errGuardFlagged is a guard table carrying a flag, which may switch every rule in it
+// off (dormant).
+var errGuardFlagged = errors.New("egress: the host role's guest firewall table carries flags, which may switch " +
+	"its rules off (dormant), so whether it keeps a guest to its storage network is not known; converge the " +
+	"host with the collection from this release")
+
+// readGuardTable reads the guard's table in one listing, so its chains, rules and set
+// are read as one transaction wrote them. A table that cannot be listed is
+// could-not-tell, never no storage network: nft answers a missing table and a missing
+// set alike (nftables 1.0.9, 2026-11-30).
+func readGuardTable(ctx context.Context, run runFunc) (nftDocument, guardTable, error) {
+	out, err := run(ctx, "", "-j", "list", "table", "inet", "billet_guard")
+	if err != nil {
+		return nftDocument{}, guardTable{}, fmt.Errorf("egress: could not read the host role's guest firewall "+
+			"(table inet billet_guard), so whether it keeps a guest to its storage network is not known: %w", err)
+	}
+
+	var doc nftDocument
+	if err := json.Unmarshal(out, &doc); err != nil {
+		return nftDocument{}, guardTable{}, fmt.Errorf("egress: the host role's guest firewall could not be "+
+			"read: %w", err)
+	}
+
+	g, err := guardTableStorage(doc)
+
+	return doc, g, err
 }
 
 // guardRule is one rule of a guard chain, as far as the storage checks read it.
@@ -141,13 +175,49 @@ func (r guardRule) dropsUnmarked(storage []netip.Prefix, guests []interval) bool
 	}
 
 	for _, iv := range r.excluded {
-		if !slices.ContainsFunc(guests, func(g interval) bool { return g.holds(iv) }) ||
-			slices.ContainsFunc(storage, iv.covers) {
+		if !slices.ContainsFunc(guests, func(g interval) bool { return g.holds(iv) }) {
+			return false
+		}
+	}
+
+	// TOGETHER, NOT ONE BY ONE: two exclusions that each cover half a storage network
+	// exempt all of it, so their union is what must cover none of it.
+	for _, iv := range union(r.excluded) {
+		if slices.ContainsFunc(storage, iv.covers) {
 			return false
 		}
 	}
 
 	return true
+}
+
+// union is intervals merged where they overlap or meet, in address order.
+func union(intervals []interval) []interval {
+	sorted := slices.Clone(intervals)
+	slices.SortFunc(sorted, func(a, b interval) int { return a.first.Compare(b.first) })
+
+	var merged []interval
+
+	for _, iv := range sorted {
+		if n := len(merged); n > 0 {
+			last := &merged[n-1]
+			next := last.last.Next()
+
+			// MEETING IS OVERLAPPING: the interval after last starts at the next address,
+			// and nothing follows the last address there is (Next is invalid there).
+			if !next.IsValid() || iv.first.Compare(next) <= 0 {
+				if iv.last.Compare(last.last) > 0 {
+					last.last = iv.last
+				}
+
+				continue
+			}
+		}
+
+		merged = append(merged, iv)
+	}
+
+	return merged
 }
 
 // dropsWorkspaceUnmarked answers whether r is the whole drop of unmarked storage
@@ -175,18 +245,7 @@ func (h *Host) CheckWorkspaceStorage(ctx context.Context) error {
 // A table that cannot be read is could-not-tell, never no storage network: nft
 // answers a missing table and a missing set alike (nftables 1.0.9, 2026-11-30).
 func checkWorkspaceStorageGuard(ctx context.Context, run runFunc, storage []netip.Prefix) error {
-	out, err := run(ctx, "", "-j", "list", "table", "inet", "billet_guard")
-	if err != nil {
-		return fmt.Errorf("egress: could not read the host role's guest firewall (table inet billet_guard), so "+
-			"whether it keeps a workspace off the storage network is not known: %w", err)
-	}
-
-	var doc nftDocument
-	if err := json.Unmarshal(out, &doc); err != nil {
-		return fmt.Errorf("egress: the host role's guest firewall could not be read: %w", err)
-	}
-
-	g, err := guardTableStorage(doc)
+	doc, g, err := readGuardTable(ctx, run)
 	if err != nil {
 		return err
 	}
@@ -206,16 +265,14 @@ func checkWorkspaceStorageGuard(ctx context.Context, run runFunc, storage []neti
 	// THE DROP FILTERS ONLY IN A CHAIN THE KERNEL HOOKS: a regular chain named forward, one
 	// hooked elsewhere, or a table switched off (dormant) holds the rule and filters
 	// nothing.
-	if !g.forwardHooked {
+	if !g.hooked["forward"] {
 		return fmt.Errorf("egress: the host role's guest firewall has no chain forward of type filter on the "+
 			"forward hook, so its drop of unmarked storage traffic from a workspace's veth (%q) filters nothing; "+
 			"converge the host with the collection from this release", WorkspaceStorageUnmarkedComment)
 	}
 
 	if g.flagged {
-		return errors.New("egress: the host role's guest firewall table carries flags, which may switch its " +
-			"rules off (dormant), so whether it keeps a workspace off the storage network is not known; converge " +
-			"the host with the collection from this release")
+		return errGuardFlagged
 	}
 
 	rules, err := rulesIn(doc, "forward")
@@ -246,10 +303,12 @@ type guardTable struct {
 	// held is its storage_v4 set's elements, and found whether it has that set.
 	held  []interval
 	found bool
-	// forwardHooked is a chain forward of type filter on the forward hook, and flagged
-	// the table carrying any flag: nft 1.0.9 lists dormant as the table's own name in
-	// "flags", never the word (measured 2026-11-30), and the role writes none.
-	forwardHooked, flagged bool
+	// hooked is each of input and forward that is a chain of type filter on its own
+	// hook, and flagged the table carrying any flag: nft 1.0.9 lists dormant as the
+	// table's own name in "flags", never the word (measured 2026-11-30), and the role
+	// writes none.
+	hooked  map[string]bool
+	flagged bool
 }
 
 // guardTableStorage reads a listing of the guard's table; a listing with no
@@ -257,7 +316,7 @@ type guardTable struct {
 func guardTableStorage(doc nftDocument) (guardTable, error) {
 	table := false
 
-	var g guardTable
+	g := guardTable{hooked: map[string]bool{}}
 
 	for _, entry := range doc.Nftables {
 		if raw, ok := entry["table"]; ok {
@@ -280,8 +339,10 @@ func guardTableStorage(doc nftDocument) (guardTable, error) {
 				Hook string `json:"hook"`
 			}
 
-			g.forwardHooked = g.forwardHooked || (json.Unmarshal(raw, &c) == nil && c.Name == "forward" &&
-				c.Type == "filter" && c.Hook == "forward")
+			if json.Unmarshal(raw, &c) == nil && (c.Name == "input" || c.Name == "forward") &&
+				c.Type == "filter" && c.Hook == c.Name {
+				g.hooked[c.Name] = true
+			}
 		}
 
 		raw, ok := entry["set"]
@@ -366,16 +427,6 @@ type guardMatch struct {
 		} `json:"payload"`
 	} `json:"left"`
 	Right json.RawMessage `json:"right"`
-}
-
-// guardRules reads a chain's listing into its rules, in order.
-func guardRules(out []byte) ([]guardRule, error) {
-	var doc nftDocument
-	if err := json.Unmarshal(out, &doc); err != nil {
-		return nil, err
-	}
-
-	return rulesIn(doc, "")
 }
 
 // rulesIn reads the rules of a listing, in order: chain's alone when it is named, as a
@@ -619,34 +670,6 @@ func lastOf(p netip.Prefix) netip.Addr {
 	n := uint32(a[0])<<24 | uint32(a[1])<<16 | uint32(a[2])<<8 | uint32(a[3]) | host
 
 	return netip.AddrFrom4([4]byte{byte(n >> 24), byte(n >> 16), byte(n >> 8), byte(n)})
-}
-
-// setIntervals reads a set's elements as nft lists them.
-func setIntervals(out []byte) ([]interval, error) {
-	raw, err := one(out, "set")
-	if err != nil {
-		return nil, err
-	}
-
-	var set struct {
-		Elem []json.RawMessage `json:"elem"`
-	}
-	if err := json.Unmarshal(raw, &set); err != nil {
-		return nil, err
-	}
-
-	held := make([]interval, 0, len(set.Elem))
-
-	for _, e := range set.Elem {
-		iv, err := elementInterval(e)
-		if err != nil {
-			return nil, err
-		}
-
-		held = append(held, iv)
-	}
-
-	return held, nil
 }
 
 // elementInterval reads one element as nft lists it: an address, a prefix
