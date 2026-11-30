@@ -869,6 +869,13 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 		return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
 	}
 
+	// A RUNNER GITHUB STILL SENDS JOBS TO, before the single-use registration
+	// (#972). Only here, for a reference billet did not verify: a `@verified`
+	// base's runner was judged at verification, which refuses one past its window.
+	if err := p.ensureCurrentRunner(ctx, spec); err != nil {
+		return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
+	}
+
 	if err := p.deliverRegistration(ctx, spec); err != nil {
 		return nil, fmt.Errorf("tart: launch %s: %w", spec.Name, err)
 	}

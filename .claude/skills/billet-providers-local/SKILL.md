@@ -51,6 +51,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A moving image tag resolves to its pulled digest**
 - **SIGKILL re-adopts; SIGTERM drains.**
 - **Every first exec waits for the guest agent, and a begun delete finishes.**
+- **A guest whose runner is older than the pin is given the pinned one before its registration, from an archive the node already holds (#972).**
 
 ### Simulated: [references/simulated.md](references/simulated.md)
 
