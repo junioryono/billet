@@ -100,15 +100,30 @@ func imageArch(image string) string {
 	}
 }
 
+// platformVersion is the release every image the tier can boot names, and when
+// none names one, the release the tier's own `runs-on` name claims
+// (`billet-2vcpu-ubuntu-2404`), as `billet init` writes it only for an image it
+// knows boots that release: the runner container names none. Images that name
+// two are not overruled by the name.
 func (t Tier) platformVersion(images []string) string {
+	read := imageUbuntuVersion
 	switch t.GuestOS {
 	case GuestMacOS:
-		return string(onePerImage(images, imageMacOSVersion))
+		read = imageMacOSVersion
 	case GuestWindows:
 		return ""
-	default:
-		return string(onePerImage(images, imageUbuntuVersion))
 	}
+
+	if v := string(onePerImage(images, read)); v != "" {
+		return v
+	}
+	for _, image := range images {
+		if read(image) != "" {
+			return ""
+		}
+	}
+
+	return read(t.ScaleSetName())
 }
 
 // imageReleasePart is the part of an image reference that can name a release:

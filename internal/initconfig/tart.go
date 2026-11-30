@@ -614,6 +614,8 @@ func renderTartTiers(ts []tartTier, p Params, trusted bool) string {
 
 		fmt.Fprintf(&b, "    vcpu: %d\n    memory: %s\n    image: %s\n",
 			t.vcpu, t.memory, yamlScalar(t.image))
+		// Every guest on Apple silicon is arm64, macOS and Linux alike.
+		renderArch(&b, config.ArchARM64)
 
 		renderTierPolicy(&b, p, trusted)
 	}

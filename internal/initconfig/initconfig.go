@@ -1378,6 +1378,7 @@ func renderTiers(ts []tier, p Params, trusted bool) string {
 
 		fmt.Fprintf(&b, "  - label: %s\n    provider: %s\n    vcpu: %d\n    memory: %s\n    image: %s\n",
 			t.label, p.Provider, t.vcpu, t.memory, yamlScalar(p.Image))
+		renderArch(&b, localArch(p.GOARCH))
 
 		renderTierPolicy(&b, p, trusted)
 	}
@@ -1444,15 +1445,7 @@ func (p Params) validateEC2(trusted bool) error {
 // and a label per shape would advertise an arm64 tier that placement could
 // satisfy with an x64 shape of the same size.
 func ec2Tiers(shapes []config.EC2InstanceType, ceilVCPU int, ceilMemory config.ByteSize) []tier {
-	arch := config.ArchX64
-	if len(shapes) > 0 {
-		arch = config.ArchARM64
-		for i := range shapes {
-			if shapes[i].Arch != config.ArchARM64 {
-				arch = config.ArchX64
-			}
-		}
-	}
+	arch := ec2CatalogueArch(shapes)
 
 	return remoteTiers(shapes, ceilVCPU, ceilMemory, func(s config.RemoteShape) string {
 		return linuxTierLabel(s.VCPU, true, arch)
@@ -1789,6 +1782,7 @@ func renderEC2Tiers(ts []tier, p Params, trusted bool) string {
 
 		fmt.Fprintf(&b, "  - label: %s\n    provider: ec2\n    vcpu: %d\n    memory: %s\n    image: %s\n",
 			t.label, t.vcpu, t.memory, yamlScalar(p.Image))
+		renderArch(&b, ec2CatalogueArch(p.EC2.Shapes))
 
 		renderTierPolicy(&b, p, trusted)
 	}

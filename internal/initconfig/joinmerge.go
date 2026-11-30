@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strconv"
 
 	"gopkg.in/yaml.v3"
@@ -94,6 +95,18 @@ func MergeJoin(cp []byte, p JoinProposal, registered []ContributingNode) (JoinMe
 	}
 
 	var m JoinMerge
+
+	// A CONTROL PLANE WHOSE TIERS NAME NO ARCHITECTURE takes the node's without
+	// one: config requires `arch` on every tier or none, and a file written
+	// before init named it would otherwise refuse every join. Its tiers place on
+	// any architecture, as they always did.
+	if len(before.Tiers) > 0 && !slices.ContainsFunc(before.Tiers, func(t config.Tier) bool { return t.Arch != "" }) {
+		for _, t := range p.Tiers {
+			if t != nil && t.Kind == yaml.MappingNode {
+				deleteKey(t, "arch")
+			}
+		}
+	}
 
 	if m.AddedTiers, m.KeptTiers, err = mergeEntries(root, "tiers", "label", p.Tiers, sameAs[config.Tier]); err != nil {
 		return JoinMerge{}, err
