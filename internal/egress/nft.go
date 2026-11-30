@@ -321,15 +321,18 @@ func attachScript(b binding) string {
 
 		// BEFORE THE HOST'S OWN ADDRESSES ARE JUDGED, so a monitor or an OSD on this
 		// host is reached the way one on another is: by the mark, which the role's
-		// guard admits on Ceph's ports to its storage network and nothing else.
+		// guard admits on Ceph's ports to its storage network and nothing else. NEVER
+		// THE GUEST'S OWN SUBNET, which a broad storage network can cover: its peers
+		// and its gateway stay judged by the rules below, and the guard excludes
+		// every guest network the same way.
 		if len(b.storage) > 0 {
 			nets := make([]string, 0, len(b.storage))
 			for _, p := range b.storage {
 				nets = append(nets, p.String())
 			}
 
-			rule("job", "ip daddr { %s } tcp dport { %s } meta mark set %#x accept", strings.Join(nets, ", "),
-				StoragePorts, StorageMark)
+			rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } meta mark set %#x accept",
+				strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts, StorageMark)
 		}
 
 		rule("job", "ip daddr %s accept", gateway)

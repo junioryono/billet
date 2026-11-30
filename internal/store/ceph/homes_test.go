@@ -35,6 +35,13 @@ type homesFake struct {
 	monAddr   string
 	monType   string
 	poolQuota string
+	// mons replaces the monitor map's list of monitors, as JSON, when it is set.
+	mons string
+	// release is the managers' Ceph version, as `versions` names it.
+	release string
+	// revoked is set by a deauthorize, after which `auth get` of a home's key
+	// answers that the entity does not exist, as Ceph does.
+	revoked bool
 	// answer overrides a command's answer by its joined words after --format json.
 	answer map[string]reply
 }
@@ -52,6 +59,7 @@ func newHomesFake() *homesFake {
 		monAddr:   "10.20.0.5:3300",
 		monType:   "v2",
 		poolQuota: "536870912",
+		release:   "20.2.0",
 		answer:    map[string]reply{},
 	}
 }
@@ -81,6 +89,8 @@ func (f *homesFake) run(_ context.Context, _ string, args []string) ([]byte, err
 
 		return fmt.Appendf(nil, `{"bytes_quota": %s, "data_pool": "cephfs.homes.data", "path": "/volumes/billet/%s/630acf60-1373-4b66-97ea-36306f84bb09", "pool_namespace": %q, "state": "complete", "type": "subvolume", "mon_addrs": ["10.20.0.5:6789"]}`,
 			f.quota, name, ns), nil
+	case strings.HasPrefix(key, "auth get client.billet-home-") && f.revoked:
+		return nil, cacheExitError{code: exitENOENT, message: "exit status 2: Error ENOENT: failed to find it in keyring"}
 	case strings.HasPrefix(key, "auth get client.billet-home-"):
 		entity := strings.TrimPrefix(words[2], "client.")
 		name := strings.TrimPrefix(entity, "billet-home-billet-")
@@ -91,16 +101,28 @@ func (f *homesFake) run(_ context.Context, _ string, args []string) ([]byte, err
 		}
 
 		return fmt.Appendf(nil, `[{"entity": "client.%s", "key": %q, "caps": %s}]`, entity, homeKey, caps), nil
+	case key == "mon dump" && f.mons != "":
+		return fmt.Appendf(nil, `{"fsid": "3ca15a40-d93c-4e23-8289-ff75d0d39b85", "mons": %s}`, f.mons), nil
 	case key == "mon dump":
 		return fmt.Appendf(nil, `{"fsid": "3ca15a40-d93c-4e23-8289-ff75d0d39b85", "mons": [{"name": "a", "public_addrs": {"addrvec": [{"type": %q, "addr": %q, "nonce": 0}, {"type": "v1", "addr": "10.20.0.5:6789", "nonce": 0}]}}]}`,
 			f.monType, f.monAddr), nil
+	case key == "versions":
+		v := "ceph version " + f.release + " (69f84cc2651aa259a15bc192ddaabd3baba07489) tentacle (stable)"
+
+		return fmt.Appendf(nil, `{"mon": {%q: 1}, "mgr": {%q: 1}, "overall": {%q: 2}}`, v, v, v), nil
 	case key == "fs ls":
 		return []byte(`[{"name": "homes", "metadata_pool": "cephfs.homes.meta", "data_pools": ["cephfs.homes.data"]}]`), nil
 	case strings.HasPrefix(key, "osd pool get-quota"):
 		return fmt.Appendf(nil, `{"pool_name": "cephfs.homes.data", "quota_max_objects": 0, "quota_max_bytes": %s}`, f.poolQuota), nil
-	case key == "auth get client.admin", key == "auth ls":
+	case key == "auth get client.admin", key == "auth ls", strings.HasPrefix(key, "fs subvolume ls"), key == "fs volume ls":
 		return nil, cacheExitError{code: exitEACCES, message: "exit status 13: Error EACCES: access denied"}
-	case strings.HasPrefix(key, "fs subvolume evict"), strings.HasPrefix(key, "fs subvolume deauthorize"):
+	case strings.HasPrefix(key, "fs subvolume deauthorize"):
+		f.mu.Lock()
+		f.revoked = true
+		f.mu.Unlock()
+
+		return nil, nil
+	case strings.HasPrefix(key, "fs subvolume evict"):
 		return nil, nil
 	}
 
@@ -123,6 +145,7 @@ func (f *homesFake) commands() []string {
 
 func homesConfig() config.CephConfig {
 	return config.CephConfig{User: "billet", ImagePool: "billet-images", CachePool: "billet-cache",
+		ConfPath: "/etc/ceph/site.conf",
 		Homes: &config.CephHomesConfig{FS: "homes", Group: "billet", User: "billet-homes",
 			KeyringPath: "/etc/ceph/ceph.client.billet-homes.keyring", Size: config.GiB,
 			PublicNetwork: []string{"10.20.0.0/24"}}}
@@ -171,9 +194,11 @@ func TestEnsureProvisionsAnIsolatedHomeAndProvesItsKey(t *testing.T) {
 		t.Errorf("commands:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 
-	// AS ITS OWN IDENTITY, from its own keyring: never the rbd user or the default.
-	first := f.calls[0]
-	if first[0] != "--id" || first[1] != "billet-homes" || !slices.Contains(first, "/etc/ceph/ceph.client.billet-homes.keyring") {
+	// AS ITS OWN IDENTITY, from its own keyring, against the site's cluster: never
+	// the rbd user, the default identity or the default conf.
+	first := strings.Join(f.calls[0], " ")
+	if !strings.HasPrefix(first, "--id billet-homes --conf /etc/ceph/site.conf --keyring "+
+		"/etc/ceph/ceph.client.billet-homes.keyring --format json ") {
 		t.Errorf("the command does not authenticate as the provisioning identity: %v", first)
 	}
 }
@@ -260,11 +285,56 @@ func TestEnsureRefusesAHomeThatIsNotIsolated(t *testing.T) {
 		}
 	}
 
-	f := newHomesFake()
-	f.namespace = ""
+	for label, ns := range map[string]string{
+		"no namespace": "",
+		// 19.2.3's: one group's identity could be given a key to it (measured).
+		"a namespace without the group": "fsvolumens_NAME",
+		"another group's":               "fsvolumens__other_NAME",
+	} {
+		f := newHomesFake()
+		f.namespace = ns
 
-	if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner); !errors.Is(err, ErrIsolationUnproved) {
-		t.Errorf("a home without a namespace is not refused as unproved isolation: %v", err)
+		if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner); !errors.Is(err, ErrIsolationUnproved) {
+			t.Errorf("%s: not refused as unproved isolation: %v", label, err)
+		}
+
+		if slices.ContainsFunc(f.commands(), func(c string) bool { return strings.HasPrefix(c, "fs subvolume authorize") }) {
+			t.Errorf("%s: the key was authorized before the home was proved", label)
+		}
+	}
+
+	// AND EACH OF info'S OTHER GUARDS, ALONE.
+	name := newTestHomes(t, newHomesFake()).Name(homeOwner)
+	good := `"bytes_quota": 1073741824, "data_pool": "cephfs.homes.data", "path": "/volumes/billet/` + name +
+		`/630acf60-1373-4b66-97ea-36306f84bb09", "pool_namespace": "fsvolumens__billet_` + name +
+		`", "state": "complete", "type": "subvolume"`
+
+	for label, tc := range map[string]struct{ old, new, want string }{
+		"still being made": {`"state": "complete"`, `"state": "pending"`, "not a complete subvolume"},
+		"a clone":          {`"type": "subvolume"`, `"type": "clone"`, "not a complete subvolume"},
+		"no data pool":     {`"data_pool": "cephfs.homes.data"`, `"data_pool": ""`, "names no data pool"},
+		"another group":    {`"path": "/volumes/billet/`, `"path": "/volumes/other/`, "not under its group"},
+		"a climb":          {`/630acf60-1373-4b66-97ea-36306f84bb09"`, `/630acf60/../../x"`, "not under its group"},
+	} {
+		doc := strings.Replace(good, tc.old, tc.new, 1)
+		if doc == good {
+			t.Fatalf("%s: the case changed nothing", label)
+		}
+
+		f := newHomesFake()
+		f.answer["fs subvolume info"] = reply{out: []byte("{" + doc + "}")}
+
+		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", label, err)
+		}
+	}
+
+	f := newHomesFake()
+	f.answer["fs subvolume info"] = reply{out: []byte("{" + good + "}")}
+
+	if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner); err != nil {
+		t.Errorf("the control, info as Ceph answers it, was refused: %v", err)
 	}
 }
 
@@ -272,11 +342,20 @@ func TestEnsureRefusesAHomeThatIsNotIsolated(t *testing.T) {
 func TestEnsureRefusesAKeyItCouldNotRead(t *testing.T) {
 	t.Parallel()
 
+	name := newTestHomes(t, newHomesFake()).Name(homeOwner)
+	confined := `{"mds": "allow rw path=/volumes/billet/` + name + `/630acf60-1373-4b66-97ea-36306f84bb09", ` +
+		`"mon": "allow r", "osd": "allow rw pool=cephfs.homes.data namespace=fsvolumens__billet_` + name + `"}`
+	entry := func(entity, key string) string {
+		return `{"entity": "` + entity + `", "key": "` + key + `", "caps": ` + confined + `}`
+	}
+	own := entry("client.billet-home-billet-"+name, homeKey)
+
 	for label, answer := range map[string]reply{
-		"a failure":      {err: cacheExitError{code: 110, message: "timed out"}},
-		"not json":       {out: []byte("key = " + homeKey)},
-		"two entities":   {out: []byte(`[{"entity":"a"},{"entity":"b"}]`)},
-		"another entity": {out: []byte(`[{"entity":"client.admin","key":"` + adminKey + `","caps":{"mon":"allow *"}}]`)},
+		"a failure": {err: cacheExitError{code: 110, message: "timed out"}},
+		"not json":  {out: []byte("key = " + homeKey)},
+		// EACH WITH EXACTLY THE CONFINED CAPS, so only the guard it names refuses it.
+		"two entities":   {out: []byte("[" + own + ", " + own + "]")},
+		"another entity": {out: []byte("[" + entry("client.admin", adminKey) + "]")},
 	} {
 		f := newHomesFake()
 		f.answer["auth get client.billet-home-"] = answer
@@ -296,21 +375,29 @@ func TestEnsureRefusesAKeyItCouldNotRead(t *testing.T) {
 func TestEnsureRefusesAMonitorAGuestCannotReach(t *testing.T) {
 	t.Parallel()
 
-	for label, edit := range map[string]func(*homesFake){
-		"outside public_network": func(f *homesFake) { f.monAddr = "10.30.0.5:3300" },
-		"no msgr2":               func(f *homesFake) { f.monType = "v1" },
+	for label, tc := range map[string]struct {
+		edit func(*homesFake)
+		want string
+	}{
+		"outside public_network": {func(f *homesFake) { f.monAddr = "10.30.0.5:3300" }, "outside node.ceph.homes.public_network"},
+		// ONE GOOD MONITOR BESIDE IT, so the list is not empty and only msgr2's guard refuses.
+		"no msgr2": {func(f *homesFake) {
+			f.mons = `[{"name": "a", "public_addrs": {"addrvec": [{"type": "v2", "addr": "10.20.0.5:3300"}]}}, ` +
+				`{"name": "b", "public_addrs": {"addrvec": [{"type": "v1", "addr": "10.20.0.6:6789"}]}}]`
+		}, "monitor b has no msgr2 address"},
 	} {
 		f := newHomesFake()
-		edit(f)
+		tc.edit(f)
 
-		if _, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner); err == nil {
-			t.Errorf("%s: Ensure handed out a home", label)
+		_, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", label, err)
 		}
 	}
 }
 
-// REVOKE EVICTS, THEN REMOVES THE KEY, AND A KEY ALREADY GONE IS REVOKED; ANY OTHER
-// FAILURE IS NOT.
+// REVOKE REMOVES THE KEY, THEN EVICTS, so no session opens between the two; A KEY
+// ALREADY GONE IS REVOKED, AND ANY OTHER FAILURE IS NOT.
 func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 	t.Parallel()
 
@@ -323,17 +410,41 @@ func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 
 	name := h.Name(homeOwner)
 	if got := f.commands(); !slices.Equal(got, []string{
-		"fs subvolume evict homes " + name + " --group_name billet --auth_id billet-home-billet-" + name,
 		"fs subvolume deauthorize homes " + name + " billet-home-billet-" + name + " --group_name billet",
+		"fs subvolume evict homes " + name + " --group_name billet --auth_id billet-home-billet-" + name,
+		"auth get client.billet-home-billet-" + name,
 	}) {
 		t.Errorf("commands: %q", got)
 	}
 
+	// ENOENT FROM THE VOLUMES MODULE IS ANSWERED BY THE KEY'S OWN ABSENCE: gone, it is
+	// revoked; still there (the subvolume missing, say), it is not.
 	f = newHomesFake()
+	f.revoked = true
 	f.answer["fs subvolume deauthorize"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT: auth ID doesn't exist"}}
+	f.answer["fs subvolume evict"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
 
 	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err != nil {
 		t.Errorf("a key already gone is not revoked: %v", err)
+	}
+
+	f = newHomesFake()
+	f.answer["fs subvolume deauthorize"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT: subvolume does not exist"}}
+
+	err := newTestHomes(t, f).Revoke(t.Context(), homeOwner)
+	if err == nil || !strings.Contains(err.Error(), "still exists") {
+		t.Errorf("a key the module could not find and Ceph still holds reads as revoked: %v", err)
+	}
+
+	if err != nil && strings.Contains(err.Error(), homeKey) {
+		t.Errorf("the refusal quotes the key: %v", err)
+	}
+
+	f = newHomesFake()
+	f.answer["auth get client.billet-home-"] = reply{err: cacheExitError{code: 110, message: "timed out"}}
+
+	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err == nil || !strings.Contains(err.Error(), "could not tell") {
+		t.Errorf("an unreadable absence reads as revoked: %v", err)
 	}
 
 	f = newHomesFake()
@@ -369,6 +480,13 @@ func TestCheckFailsWhatAHomeCannotRestOn(t *testing.T) {
 		"auth ls answers": {func(f *homesFake) {
 			f.answer["auth ls"] = reply{out: []byte(`[]`)}
 		}, "can list every entity, so a node holding it"},
+		// mgr "allow *": the monitors refuse it, the manager does not.
+		"the manager answers": {func(f *homesFake) {
+			f.answer["fs subvolume ls"] = reply{out: []byte(`[]`)}
+		}, "can list its group's homes, so a node holding it"},
+		"every volume answers": {func(f *homesFake) {
+			f.answer["fs volume ls"] = reply{out: []byte(`[]`)}
+		}, "can list every volume, so a node holding it"},
 		"could not tell": {func(f *homesFake) {
 			f.answer["auth get client.admin"] = reply{err: errors.New("timed out")}
 		}, "could not tell"},
@@ -379,6 +497,12 @@ func TestCheckFailsWhatAHomeCannotRestOn(t *testing.T) {
 			f.answer["fs ls"] = reply{out: []byte(`[]`)}
 		}, "no CephFS volume homes"},
 		"a monitor outside": {func(f *homesFake) { f.monAddr = "10.30.0.5:3300" }, "outside node.ceph.homes.public_network"},
+		// 19.2.3's volumes module leaves the group out of a home's namespace (measured).
+		"an older release": {func(f *homesFake) { f.release = "19.2.3" }, "credential homes need Ceph 20 or later"},
+		"no release":       {func(f *homesFake) { f.answer["versions"] = reply{out: []byte(`{}`)} }, "did not say which release"},
+		"an unreadable quota": {func(f *homesFake) {
+			f.answer["osd pool get-quota"] = reply{out: []byte(`{"pool_name": "cephfs.homes.data"}`)}
+		}, "is not what `osd pool get-quota` prints"},
 	} {
 		f := newHomesFake()
 		tc.edit(f)
@@ -417,22 +541,28 @@ func TestTheProvisioningCapsAreTheMeasuredOnes(t *testing.T) {
 func TestNewHomesRefusesWhatItCannotUse(t *testing.T) {
 	t.Parallel()
 
+	run := withHomesRunner(newHomesFake().run)
+
 	cfg := homesConfig()
 	cfg.Homes = nil
 
-	if _, err := NewHomes(cfg, homesDeployment); err == nil {
-		t.Error("a ceph block without homes built a homes client")
+	if _, err := NewHomes(cfg, homesDeployment, run); err == nil || !strings.Contains(err.Error(), "node.ceph.homes is not set") {
+		t.Errorf("a ceph block without homes: %v", err)
 	}
 
 	cfg = homesConfig()
 	cfg.Homes.User = "billet"
 
-	if _, err := NewHomes(cfg, homesDeployment); err == nil {
-		t.Error("a homes identity shared with the rbd identity built a client")
+	if _, err := NewHomes(cfg, homesDeployment, run); err == nil || !strings.Contains(err.Error(), "the same identity as node.ceph.user") {
+		t.Errorf("a homes identity shared with the rbd identity: %v", err)
 	}
 
-	if _, err := NewHomes(homesConfig(), "not-a-deployment"); err == nil {
-		t.Error("a bad deployment identity built a client")
+	if _, err := NewHomes(homesConfig(), "not-a-deployment", run); err == nil || !strings.Contains(err.Error(), "deployment identity") {
+		t.Errorf("a bad deployment identity: %v", err)
+	}
+
+	if _, err := NewHomes(homesConfig(), homesDeployment, run); err != nil {
+		t.Errorf("the control: %v", err)
 	}
 }
 

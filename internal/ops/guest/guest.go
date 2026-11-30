@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -82,7 +83,8 @@ func home(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet guest home "+verb, env.Stdout)
 	target := fs.String("target", "", "the directory the home is mounted at (required)")
 	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
-	owner := fs.Int("owner", -1, "the uid the home's root is given to on mount; -1 leaves it root's")
+	owner := fs.String("owner", "", "UID[:GID] the home's root is given to on mount (GID defaults to UID); "+
+		"empty leaves it root's")
 
 	if err := cli.Parse(fs, args[1:]); err != nil {
 		return err
@@ -108,7 +110,33 @@ func home(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	return agentguest.Mount(h, *target, *owner)
+	uid, gid, err := parseOwner(*owner)
+	if err != nil {
+		return err
+	}
+
+	return agentguest.Mount(h, *target, uid, gid)
+}
+
+// parseOwner reads --owner: empty for root's, UID, or UID:GID.
+func parseOwner(s string) (int, int, error) {
+	if s == "" {
+		return -1, -1, nil
+	}
+
+	uidText, gidText, hasGID := strings.Cut(s, ":")
+	if !hasGID {
+		gidText = uidText
+	}
+
+	uid, err1 := strconv.Atoi(uidText)
+	gid, err2 := strconv.Atoi(gidText)
+
+	if err1 != nil || err2 != nil || uid < 0 || gid < 0 {
+		return 0, 0, fmt.Errorf("--owner %q is not UID or UID:GID", s)
+	}
+
+	return uid, gid, nil
 }
 
 // modelCredential is `billet guest model-credential`, the agent's key helper: the

@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -12,9 +13,26 @@ import (
 
 var cephNet = []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")}
 
-// guardWithStorage is a guard listing that carries both rules this package looks for.
+// guardWithStorage is a guard chain's listing that carries both rules this package
+// looks for, the storage one matching the mark as nft 1.0.9 lists it.
 const guardWithStorage = `{"nftables":[{"rule":{"comment":"` + GuardRuleComment + `"}},{"rule":{"comment":"` +
-	StorageRuleComment + `"}}]}`
+	StorageRuleComment + `","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"bt-7"}},` +
+	`{"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":2984771584}},{"accept":null}]}}]}`
+
+// storageSetOf is the guard's storage_v4 set holding elems, as nft 1.0.9 lists them.
+func storageSetOf(elems string) string {
+	return `{"nftables":[{"metainfo":{"version":"1.0.9"}},{"set":{"family":"inet","name":"storage_v4",` +
+		`"table":"billet_guard","type":"ipv4_addr","flags":["interval"],"elem":[` + elems + `]}}]}`
+}
+
+// guardAdmitting is a fake whose guard admits the storage mark to 10.20.0.0/24.
+func guardAdmitting() *fakeNft {
+	f := newFakeNft()
+	f.guard = guardWithStorage
+	f.storageSet = storageSetOf(`{"prefix":{"addr":"10.20.0.0","len":24}}`)
+
+	return f
+}
 
 func withStorage(t *testing.T, p *Policy, nets ...netip.Prefix) *Policy {
 	t.Helper()
@@ -80,6 +98,7 @@ func TestReachesStorageIsTheNetworkAndCephsPorts(t *testing.T) {
 	for addr, want := range map[string]bool{
 		"10.20.0.5:3300": true,
 		"10.20.0.5:6789": true,
+		"10.20.0.5:6799": false,
 		"10.20.0.5:6800": true,
 		"10.20.0.5:7568": true,
 		"10.20.0.5:7569": false,
@@ -93,6 +112,12 @@ func TestReachesStorageIsTheNetworkAndCephsPorts(t *testing.T) {
 
 	if q.ReachesStorage(nil) || listed(t).ReachesStorage([]netip.AddrPort{netip.MustParseAddrPort("10.20.0.5:3300")}) {
 		t.Error("no monitors, or a policy with no network, reads as reached")
+	}
+
+	// EVERY MONITOR, NOT ANY: one reached and one outside is not a home it can mount.
+	if q.ReachesStorage([]netip.AddrPort{netip.MustParseAddrPort("10.20.0.5:3300"),
+		netip.MustParseAddrPort("10.30.0.5:3300")}) {
+		t.Error("a home with a monitor outside the network reads as reached")
 	}
 }
 
@@ -109,7 +134,8 @@ func TestAGuestsStorageRuleIsMarkedBeforeTheHostIsJudged(t *testing.T) {
 	}
 	s := attachScript(b)
 
-	rule := "ip daddr { 10.20.0.0/24, 10.21.0.0/24 } tcp dport { 3300, 6789, 6800-7568 } meta mark set 0xb1e80000 accept"
+	rule := "ip daddr { 10.20.0.0/24, 10.21.0.0/24 } ip daddr != 172.20.0.0/24 tcp dport { 3300, 6789, 6800-7568 } " +
+		"meta mark set 0xb1e80000 accept"
 
 	at := -1
 
@@ -167,8 +193,7 @@ func TestAStorageNetworkIsRefusedWhereTheGuardWouldDropIt(t *testing.T) {
 func TestAGuestsStorageNetworkIsKeptForTheNextProcess(t *testing.T) {
 	t.Parallel()
 
-	f := newFakeNft()
-	f.guard = guardWithStorage
+	f := guardAdmitting()
 	h := preparedHost(t, f)
 
 	if err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...)); err != nil {
@@ -176,7 +201,8 @@ func TestAGuestsStorageNetworkIsKeptForTheNextProcess(t *testing.T) {
 	}
 
 	script := scriptWith(t, f, "add chain bridge billet_egress job_"+guestKey)
-	if !strings.Contains(script, "ip daddr { 10.20.0.0/24 } tcp dport { "+StoragePorts+" } meta mark set 0xb1e80000 accept") {
+	if !strings.Contains(script, "ip daddr { 10.20.0.0/24 } ip daddr != 127.0.0.0/8 tcp dport { "+StoragePorts+
+		" } meta mark set 0xb1e80000 accept") {
 		t.Fatalf("the installed rules do not mark the storage network:\n%s", script)
 	}
 
@@ -219,10 +245,31 @@ func TestTheRolesGuardAdmitsTheStorageMark(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := fmt.Sprintf(`iifname @guest_ifaces meta mark %#x ip daddr @storage_v4 tcp dport { %s } accept comment "%s"`,
-		StorageMark, StoragePorts, StorageRuleComment)
-	if !strings.Contains(string(raw), want) {
-		t.Fatalf("the role's guard does not carry %q", want)
+	guard := string(raw)
+
+	// THE RULE, ONCE, as the template defines it: the mark, never a guest network, the
+	// ports and the comment checkStorageGuard looks for.
+	want := fmt.Sprintf(`'iifname @guest_ifaces meta mark %#x ip daddr @storage_v4 ip daddr != { ' ~ billet_guest_nets ~ `+
+		`' } tcp dport { %s } accept comment "%s"'`, StorageMark, StoragePorts, StorageRuleComment)
+	if strings.Count(guard, want) != 1 {
+		t.Fatalf("the role's guard does not define the rule as %q", want)
+	}
+
+	// AND IN BOTH CHAINS WHERE IT MUST STAND: ahead of the drop of every guest packet to
+	// the host in input, and after the established flows and ahead of the internal drop
+	// in forward. Anywhere else it either admits nothing or admits it after a drop.
+	const use = "{{ billet_storage_rule }}"
+
+	input, forward := strings.Index(guard, "chain input {"), strings.Index(guard, "chain forward {")
+	hostDrop := strings.Index(guard, `counter drop comment "billet guest -> host"`)
+	established := strings.Index(guard, "ct state established,related accept")
+	internalDrop := strings.Index(guard, `counter drop comment "billet guest -> internal v4"`)
+	first, second := strings.Index(guard, use), strings.LastIndex(guard, use)
+
+	placed := input < first && first < hostDrop && hostDrop < forward && established < second && second < internalDrop
+	if strings.Count(guard, use) != 2 || input < 0 || forward < 0 || !placed {
+		t.Fatalf("the rule is used at %d and %d; input at %d, its drop at %d, forward at %d, established at %d, "+
+			"the internal drop at %d", first, second, input, hostDrop, forward, established, internalDrop)
 	}
 }
 
@@ -231,8 +278,7 @@ func TestTheRolesGuardAdmitsTheStorageMark(t *testing.T) {
 func TestAnAdoptedGuestKeepsItsStorageNetwork(t *testing.T) {
 	t.Parallel()
 
-	f := newFakeNft()
-	f.guard = guardWithStorage
+	f := guardAdmitting()
 	aFoundGuest(f, 0xb1e70009)
 
 	h := aHost(t, f)
@@ -244,5 +290,91 @@ func TestAnAdoptedGuestKeepsItsStorageNetwork(t *testing.T) {
 	script := scriptWith(t, f, "flush chain bridge billet_egress job_"+guestKey)
 	if !strings.Contains(script, "meta mark set 0xb1e80000 accept") {
 		t.Fatalf("the adopted guest's rules have no storage rule:\n%s", script)
+	}
+}
+
+// THE GUARD MUST ADMIT THIS GUEST'S STORAGE NETWORK, BY THE MARK, IN BOTH CHAINS: a
+// rule only in input, one that matches another mark, and a set converged with an
+// older public_network each leave a guest whose mounts would be dropped, and each is
+// refused before any rule is installed; so is a guard nobody can read.
+func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, edit := range map[string]func(*fakeNft){
+		"no rule in forward": func(f *fakeNft) {
+			f.guardForward = `{"nftables":[{"rule":{"comment":"` + GuardRuleComment + `"}}]}`
+		},
+		"another mark": func(f *fakeNft) {
+			f.guard = strings.Replace(guardWithStorage, "2984771584", "2984771585", 1)
+		},
+		"the mark compared otherwise": func(f *fakeNft) {
+			f.guard = strings.Replace(guardWithStorage, `"op":"==","left":{"meta":{"key":"mark"}}`,
+				`"op":"!=","left":{"meta":{"key":"mark"}}`, 1)
+		},
+		"a smaller network": func(f *fakeNft) {
+			f.storageSet = storageSetOf(`{"prefix":{"addr":"10.20.0.0","len":25}}`)
+		},
+		"another network": func(f *fakeNft) {
+			f.storageSet = storageSetOf(`{"prefix":{"addr":"10.30.0.0","len":24}}`)
+		},
+		"no set": func(f *fakeNft) { f.storageSet = "" },
+		// COULD NOT TELL: a chain nft would not list is no proof it admits anything.
+		"forward unreadable": func(f *fakeNft) {
+			f.refuse = func(_ string, args []string) error {
+				if strings.Contains(strings.Join(args, " "), "chain inet billet_guard forward") {
+					return errors.New("Error: Could not process rule")
+				}
+
+				return nil
+			}
+		},
+		"an element billet cannot read": func(f *fakeNft) {
+			f.storageSet = storageSetOf(`{"prefix":{"addr":"10.20.0.0","len":24}},{"elem":{"val":"x"}}`)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := guardAdmitting()
+			edit(f)
+			h := preparedHost(t, f)
+
+			if err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...)); err == nil {
+				t.Fatal("Attach accepted a storage network the guard does not admit")
+			}
+
+			for _, s := range f.allScripts() {
+				if strings.Contains(s, "job_"+guestKey) {
+					t.Fatalf("rules were installed for a guest that was refused:\n%s", s)
+				}
+			}
+		})
+	}
+}
+
+// A SET COVERS A NETWORK WITH ONE ELEMENT THAT HOLDS ALL OF IT, in any of the three
+// shapes nft lists: an address, a prefix and a range (auto-merge's).
+func TestAStorageSetIsReadInEveryShapeNftLists(t *testing.T) {
+	t.Parallel()
+
+	held, err := setIntervals([]byte(storageSetOf(`"10.22.0.5",{"prefix":{"addr":"10.20.0.0","len":24}},` +
+		`{"range":["10.40.0.0","10.41.255.255"]}`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for p, want := range map[string]bool{
+		"10.22.0.5/32":   true,
+		"10.22.0.4/31":   false,
+		"10.20.0.0/24":   true,
+		"10.20.0.128/25": true,
+		"10.20.0.0/23":   false,
+		"10.40.0.0/15":   true,
+		"10.40.0.0/14":   false,
+	} {
+		pr := netip.MustParsePrefix(p)
+		if got := slices.ContainsFunc(held, func(iv interval) bool { return iv.covers(pr) }); got != want {
+			t.Errorf("%s covered: %v, want %v", p, got, want)
+		}
 	}
 }

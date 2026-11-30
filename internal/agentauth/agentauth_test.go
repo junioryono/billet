@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +64,9 @@ func TestEveryRenderingHidesTheSecret(t *testing.T) {
 
 		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
 			renderings[verb] = fmt.Sprintf(verb, v)
-			renderings[verb+" pointer"] = fmt.Sprintf(verb, &v)
+			ptr := reflect.New(reflect.TypeOf(v))
+			ptr.Elem().Set(reflect.ValueOf(v))
+			renderings[verb+" pointer"] = fmt.Sprintf(verb, ptr.Interface())
 			renderings[verb+" in a struct"] = fmt.Sprintf(verb, struct{ V any }{v})
 			renderings[verb+" in a slice"] = fmt.Sprintf(verb, []any{v})
 			renderings[verb+" in a map"] = fmt.Sprintf(verb, map[string]any{"v": v})
@@ -167,6 +170,9 @@ func TestAHomeDocumentBilletDidNotWriteIsRefused(t *testing.T) {
 	for name, doc := range map[string]string{
 		"an unknown field":  strings.Replace(good, `"fs":`, `"extra":1,"fs":`, 1),
 		"a second document": good + good,
+		"a stray close":     good + "}",
+		"a stray bracket":   good + "] trailing",
+		"trailing text":     good + " x",
 		"the root":          strings.Replace(good, aHome().Path, "/", 1),
 		"a climb":           strings.Replace(good, aHome().Path, "/volumes/billet/../../etc", 1),
 		"outside volumes":   strings.Replace(good, aHome().Path, "/etc/ceph", 1),
@@ -177,7 +183,8 @@ func TestAHomeDocumentBilletDidNotWriteIsRefused(t *testing.T) {
 		"an entity with @":  strings.Replace(good, aHome().Entity, "evil@x", 1),
 		"an fs with =":      strings.Replace(good, `"fs":"homes"`, `"fs":"homes=x"`, 1),
 		"a bad fsid":        strings.Replace(good, aHome().FSID, "not-a-uuid", 1),
-		"too large":         `{"fs":"` + strings.Repeat("a", maxDocument) + `"}`,
+		// A VALID DOCUMENT PADDED PAST THE BOUND, so only the bound refuses it.
+		"too large": good + strings.Repeat(" ", maxDocument),
 	} {
 		if doc == good {
 			t.Fatalf("%s: the case changed nothing", name)
@@ -252,23 +259,27 @@ type assumer struct {
 	role, session, external string
 	duration                time.Duration
 	creds                   awssig.Credentials
+	expires                 time.Time
 	err                     error
 }
 
 func (a *assumer) AssumeRole(_ context.Context, role, session, external string, d time.Duration) (awssig.Credentials, time.Time, error) {
 	a.role, a.session, a.external, a.duration = role, session, external, d
 
-	return a.creds, time.Date(2026, 11, 30, 4, 0, 0, 0, time.UTC), a.err
+	return a.creds, a.expires, a.err
 }
+
+// mintNow is the time every mint here is judged at; STS answers an hour past it.
+var mintNow = time.Date(2026, 11, 30, 3, 0, 0, 0, time.UTC)
 
 func goodSTS() *assumer {
 	return &assumer{creds: awssig.Credentials{AccessKeyID: "ASIAEXAMPLEEXAMPLE12", SecretAccessKey: awsSecret,
-		SessionToken: awsToken}}
+		SessionToken: awsToken}, expires: mintNow.Add(time.Hour)}
 }
 
 func mintRequest() MintRequest {
 	return MintRequest{Deployment: deployment, Owner: Owner{Org: 42, User: 7}, Region: "us-west-2",
-		RoleARN: "arn:aws:iam::123456789012:role/bedrock-for-billet"}
+		RoleARN: "arn:aws:iam::123456789012:role/bedrock-for-billet", Now: mintNow}
 }
 
 // THE EXTERNAL ID IS BILLET'S, DERIVED FROM THE DEPLOYMENT AND THE OWNER: the request
@@ -354,5 +365,51 @@ func TestMintBedrockRefusesWhatSTSCannotGive(t *testing.T) {
 
 	if _, err := MintBedrock(t.Context(), sts, mintRequest()); err == nil {
 		t.Error("a credential without a session token was minted")
+	}
+
+	// AN EXPIRY THAT IS NOT THIS REQUEST'S: already past, or later than any session
+	// asked for an hour can last (skew allowed). Each boundary is on its own side.
+	for name, tc := range map[string]struct {
+		expires time.Time
+		minted  bool
+	}{
+		"already past":          {mintNow.Add(-time.Second), false},
+		"now":                   {mintNow, false},
+		"a second ahead":        {mintNow.Add(time.Second), true},
+		"the hour and the skew": {mintNow.Add(time.Hour + expirySkew), true},
+		"past the skew":         {mintNow.Add(time.Hour + expirySkew + time.Second), false},
+	} {
+		sts := goodSTS()
+		sts.expires = tc.expires
+
+		_, err := MintBedrock(t.Context(), sts, mintRequest())
+		if (err == nil) != tc.minted {
+			t.Errorf("%s: minted %v, want %v (%v)", name, err == nil, tc.minted, err)
+		}
+
+		if err != nil && !tc.minted && !strings.Contains(err.Error(), "expiring at") {
+			t.Errorf("%s: refused for another reason: %v", name, err)
+		}
+	}
+}
+
+// A BEDROCK CREDENTIAL WITH NO SECRET OR NO EXPIRY IS NOT ONE, whatever built it.
+func TestABedrockCredentialMissingAPartIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, edit := range map[string]func(*ModelCredential){
+		"no secret": func(c *ModelCredential) { c.Bedrock.Credentials.SecretAccessKey = "" },
+		"no expiry": func(c *ModelCredential) { c.Bedrock.Expiration = time.Time{} },
+	} {
+		c := aBedrock()
+		edit(&c)
+
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s: valid", name)
+		}
+	}
+
+	if err := aBedrock().Validate(); err != nil {
+		t.Errorf("the control: %v", err)
 	}
 }

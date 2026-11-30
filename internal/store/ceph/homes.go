@@ -226,16 +226,28 @@ func (h *Homes) info(ctx context.Context, name, size string) (subvolumeInfo, err
 		return subvolumeInfo{}, fmt.Errorf("ceph: the home %s's info is not what `fs subvolume info` prints", name)
 	}
 
-	// THE NAMESPACE IS READ, NEVER DERIVED: 19.2.3 names it fsvolumens_<name> and
-	// 20.2.0 fsvolumens__<group>_<name> (measured), so a derived name would be right
-	// on one release and point a key at nothing on the other.
+	// THE NAMESPACE MUST NAME THE GROUP. A key's OSD cap names its namespace, and a
+	// namespace that does not carry the group is one any group's identity can reach:
+	// on 19.2.3 the namespace is fsvolumens_<name>, and one group's identity created
+	// a subvolume of another group's home's name, was authorized for it, and read that
+	// home's objects; on 20.2.0 it is fsvolumens__<group>_<name> and the same theft
+	// was refused (measured 2026-11-30). A group holds no '_' (config's rule), so the
+	// group-qualified name cannot be forged by splitting a group and a name otherwise.
+	// It is read and held to that form, never derived and used.
+	wantNamespace := "fsvolumens__" + h.cfg.Group + "_" + name
+
 	switch {
 	case info.State != "complete" || info.Type != "subvolume":
 		return subvolumeInfo{}, fmt.Errorf("ceph: the home %s is %q, %q, not a complete subvolume", name,
 			info.State, info.Type)
-	case !strings.HasPrefix(info.Namespace, "fsvolumens_"):
+	case info.Namespace == "":
 		return subvolumeInfo{}, fmt.Errorf("%w: the home %s has no isolated RADOS namespace, so its key "+
 			"would reach the whole data pool; it is refused, never repaired", ErrIsolationUnproved, name)
+	case info.Namespace != wantNamespace:
+		return subvolumeInfo{}, fmt.Errorf("%w: the home %s's RADOS namespace %q does not name its group, so "+
+			"another group's provisioning identity could be given a key to it; credential homes need a "+
+			"cluster whose volumes module puts the group in the namespace (Ceph 20 does, 19 does not)",
+			ErrIsolationUnproved, name, info.Namespace)
 	case info.DataPool == "":
 		return subvolumeInfo{}, fmt.Errorf("ceph: the home %s names no data pool", name)
 	case string(info.BytesQuota) != size:
@@ -361,8 +373,16 @@ func (h *Homes) inNetwork(a netip.Addr) bool {
 	return false
 }
 
-// Revoke ends an owner's key: its sessions are evicted, then the key is removed.
-// A key already gone is revoked.
+// Revoke ends an owner's key: the key is removed, its sessions are evicted, and
+// the key's absence is then proved.
+//
+// THE KEY FIRST. An eviction blocklists the sessions open now, and a guest still
+// holding a valid key mounts again under a new nonce the blocklist does not name;
+// with the key gone first, nothing can open a session the eviction then misses.
+//
+// AND PROVED GONE, NOT INFERRED. The volumes module answers ENOENT both for an auth
+// id it no longer has and for a subvolume or group it cannot find, and neither says
+// the cephx entity is gone, so `auth get` must answer that it does not exist.
 func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
 	if err := owner.Validate(); err != nil {
 		return err
@@ -371,11 +391,6 @@ func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
 	name := h.Name(owner)
 	entity := h.Entity(name)
 
-	if _, err := h.cmd(ctx, "fs", "subvolume", "evict", h.cfg.FS, name, "--group_name", h.cfg.Group,
-		"--auth_id", entity); err != nil && !exitedWith(err, exitENOENT) {
-		return fmt.Errorf("ceph: evict the home %s's sessions: %w", name, err)
-	}
-
 	// ENOENT IS AN ANSWER: a second deauthorize says the auth id does not exist
 	// (measured), and so does one of a home never authorized.
 	if _, err := h.cmd(ctx, "fs", "subvolume", "deauthorize", h.cfg.FS, name, entity, "--group_name",
@@ -383,7 +398,23 @@ func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
 		return fmt.Errorf("ceph: remove the home %s's key: %w", name, err)
 	}
 
-	return nil
+	if _, err := h.cmd(ctx, "fs", "subvolume", "evict", h.cfg.FS, name, "--group_name", h.cfg.Group,
+		"--auth_id", entity); err != nil && !exitedWith(err, exitENOENT) {
+		return fmt.Errorf("ceph: evict the home %s's sessions: %w", name, err)
+	}
+
+	// THE OUTPUT OF A KEY THAT IS STILL THERE CARRIES IT, and is dropped unread.
+	_, err := h.cmd(ctx, "auth", "get", "client."+entity)
+
+	switch {
+	case err == nil:
+		return fmt.Errorf("ceph: client.%s still exists after its home was deauthorized, so its key still "+
+			"works", entity)
+	case exitedWith(err, exitENOENT):
+		return nil
+	default:
+		return fmt.Errorf("ceph: could not tell whether client.%s is gone: %w", entity, err)
+	}
 }
 
 // HomesReport is what Check found, printed by `billet check` whether or not it
@@ -414,6 +445,10 @@ func (h *Homes) Check(ctx context.Context) (HomesReport, error) {
 	report.DataPools = pools
 
 	var errs []error
+
+	if err := h.checkRelease(ctx); err != nil {
+		errs = append(errs, err)
+	}
 
 	// A HOME'S QUOTA IS ENFORCED BY ITS CLIENT, and its client is guest root holding
 	// RADOS write access to its namespace, which writes past it (measured). The pool
@@ -448,6 +483,57 @@ func (h *Homes) Check(ctx context.Context) (HomesReport, error) {
 	errs = append(errs, h.checkNarrow(ctx)...)
 
 	return report, errors.Join(errs...)
+}
+
+// minHomesRelease is the oldest Ceph whose volumes module puts a subvolume's group
+// in its RADOS namespace: 20.2.0 did and 19.2.3 did not (measured 2026-11-30). Ensure
+// refuses a home whose namespace does not, whatever the release says; this says so
+// before a workspace asks.
+const minHomesRelease = 20
+
+// checkRelease proves every manager runs a release whose volumes module qualifies a
+// namespace by its group.
+func (h *Homes) checkRelease(ctx context.Context) error {
+	out, err := h.cmd(ctx, "versions")
+	if err != nil {
+		return fmt.Errorf("ceph: could not read the managers' release: %w", err)
+	}
+
+	var versions struct {
+		Mgr map[string]int `json:"mgr"`
+	}
+	if err := json.Unmarshal(out, &versions); err != nil || len(versions.Mgr) == 0 {
+		return errors.New("ceph: `versions` did not say which release the managers run")
+	}
+
+	for v := range versions.Mgr {
+		major, ok := releaseMajor(v)
+		if !ok {
+			return fmt.Errorf("ceph: could not read a manager's release from %q", v)
+		}
+
+		if major < minHomesRelease {
+			return fmt.Errorf("ceph: a manager runs %s, and credential homes need Ceph %d or later, whose "+
+				"volumes module puts each home's group in its RADOS namespace; on an earlier one, another "+
+				"group's identity could be given a key to a home", strings.Fields(v)[2], minHomesRelease)
+		}
+	}
+
+	return nil
+}
+
+// releaseMajor reads the major release from `ceph version 20.2.0 (...) tentacle ...`.
+func releaseMajor(v string) (int, bool) {
+	fields := strings.Fields(v)
+	if len(fields) < 3 || fields[0] != "ceph" || fields[1] != "version" {
+		return 0, false
+	}
+
+	major, _, _ := strings.Cut(fields[2], ".")
+
+	n, err := strconv.Atoi(major)
+
+	return n, err == nil
 }
 
 // dataPools reads the volume's data pools.
@@ -495,8 +581,12 @@ func (h *Homes) poolQuota(ctx context.Context, pool string) (int64, error) {
 	return *q.MaxBytes, nil
 }
 
-// checkNarrow proves the provisioning identity is not an administrator: it must be
-// refused another entity's key and the list of every entity.
+// checkNarrow proves the provisioning identity is not an administrator, on both
+// sides of its caps: the monitors must refuse it another entity's key and the list
+// of every entity, and the manager must refuse it the volumes module's commands its
+// caps do not name, a listing of its own group's homes and of every volume (each
+// answered EACCES with these caps on 19.2.3 and 20.2.0, 2026-11-30). An identity
+// with `mgr "allow *"` passes the first two and fails the last two.
 //
 // FUNCTIONAL, because the identity cannot read its own caps (its `auth get` names
 // only its homes' prefix), so what it can do is asked of the cluster directly.
@@ -510,6 +600,8 @@ func (h *Homes) checkNarrow(ctx context.Context) []error {
 	}{
 		{"read client.admin's key", []string{"auth", "get", "client.admin"}},
 		{"list every entity", []string{"auth", "ls"}},
+		{"list its group's homes", []string{"fs", "subvolume", "ls", h.cfg.FS, "--group_name", h.cfg.Group}},
+		{"list every volume", []string{"fs", "volume", "ls"}},
 	} {
 		_, err := h.cmd(ctx, probe.command...)
 

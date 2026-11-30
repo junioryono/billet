@@ -145,12 +145,12 @@ The per-sample series a node reports with each job records the wall time of its 
 
 `conf_path`, `user` (defaults to `billet`; `admin` is refused), `keyring_path`, `image_pool` (required), `cache_pool` (required).
 
-`node.ceph.homes` (optional) is where workspace owners' credential homes live ([Credential homes](../operating/credential-homes.md), #513). Its identity is the provisioning one, never the node's rbd identity.
+`node.ceph.homes` (optional) is where workspace owners' credential homes live ([Credential homes](../operating/credential-homes.md), #513). Its identity is the provisioning one, never the node's rbd identity. The cluster must run Ceph 20 or later, whose volumes module puts a home's group in its RADOS namespace.
 
 | Key | Required | Meaning |
 |---|---|---|
 | `fs` | yes | the CephFS volume the homes live in; letters, digits, `_`, `.` and `-`, starting with a letter or digit, at most 63, because it lands in the identity's caps as one unquoted token |
-| `group` | no | the subvolume group holding this deployment's homes, by the same rule (default `billet`); one per deployment on a shared cluster |
+| `group` | yes | the subvolume group holding this deployment's homes, one per deployment on a shared cluster: letters, digits and `.`, starting with a letter or digit, at most 63, with neither `-` nor `_`, because each ends the group in a name that keeps one group's homes from another's (a key's name, which the provisioning identity reads back by prefix, and the home's RADOS namespace) |
 | `user` | no | the provisioning identity, without `client.` (default `billet-homes`); `admin` and `node.ceph.user` are refused |
 | `keyring_path` | no | that identity's keyring, absolute; absent, Ceph's search path |
 | `size` | no | each home's quota (default `1GiB`, at least `64MiB`). The filesystem's limit, not the storage's: the client enforces it, and a home's client is its guest, so the volume's data pool must carry a quota of its own, which `billet check` requires |

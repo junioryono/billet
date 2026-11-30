@@ -187,19 +187,32 @@ func checkFilesystem(t *testing.T, asA func(string, ...string) (string, error), 
 		t.Errorf("A cannot write its own home: %v", err)
 	}
 
+	// EACH REFUSED BY THE MDS, as measured ("rejected us (non-allowable root"), never
+	// by a timeout or a missing volume standing in for it.
 	for what, root := range map[string]string{"B's home": homeB.Path, "the volume's root": "/",
 		"the group": filepath.Dir(filepath.Dir(homeA.Path))} {
-		if _, err := mount(root); err == nil {
+		_, err := mount(root)
+		if err == nil {
 			t.Errorf("as A, mounting %s succeeded", what)
+		} else if !strings.Contains(err.Error(), "rejected us") {
+			t.Errorf("as A, mounting %s failed for another reason than the MDS's refusal: %v", what, err)
 		}
+	}
+
+	if _, err := exec.LookPath("setfattr"); err != nil {
+		t.Fatalf("setfattr is needed to ask the quota: %v", err)
 	}
 
 	if out, err := exec.CommandContext(t.Context(), "setfattr", "-n", "ceph.quota.max_bytes", "-v", "0", dirA).CombinedOutput(); err == nil {
 		t.Errorf("A raised its own quota: %s", out)
+	} else if !strings.Contains(string(out), "Permission denied") {
+		t.Errorf("setting the quota failed for another reason than a refusal: %s", out)
 	}
 
 	if err := os.Mkdir(filepath.Join(dirA, ".snap", "x"), 0o700); err == nil {
 		t.Error("A snapshotted its own home")
+	} else if !errors.Is(err, os.ErrPermission) {
+		t.Errorf("a snapshot failed for another reason than a refusal: %v", err)
 	}
 
 	t.Log("filesystem half ran: A's home mounted and took a write; B's home, the group and the root did not mount")

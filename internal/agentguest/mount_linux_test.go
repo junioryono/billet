@@ -6,8 +6,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/agentauth"
 )
@@ -64,7 +67,7 @@ func TestAHomeIsNeverMountedWhereItShouldNotBe(t *testing.T) {
 		"files in it":     {full, aHome(), "not an empty directory"},
 		"an invalid home": {empty, agentauth.Home{}, "fsid"},
 	} {
-		err := Mount(tc.home, tc.target, -1)
+		err := Mount(tc.home, tc.target, -1, -1)
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: %v", name, err)
 		}
@@ -85,5 +88,63 @@ func TestUnmountingWhereNoHomeIsMountedIsAnAnswer(t *testing.T) {
 
 	if err := Unmount(filepath.Join(t.TempDir(), "absent")); err == nil {
 		t.Error("Unmount of a path that is not there read as unmounted")
+	}
+}
+
+// THE MOUNT TABLE IS READ BY ID AND TYPE, and a line it cannot read is could-not-tell,
+// never a table without the home in it.
+func TestTheMountTableIsReadByIDAndType(t *testing.T) {
+	t.Parallel()
+
+	ids, err := parseCephMounts([]byte("22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n" +
+		"512 29 0:55 /volumes/billet/h0/uuid /home/agent/.claude rw,nosuid,nodev shared:300 - ceph " +
+		"billet-home-billet-h0@3ca15a40.homes=/volumes/billet/h0/uuid rw,secret=<hidden>\n" +
+		"513 29 0:56 / /mnt/x rw - ceph x rw\n"))
+	if err != nil || len(ids) != 2 || !ids[512] || !ids[513] || ids[22] {
+		t.Fatalf("ids %v, %v", ids, err)
+	}
+
+	for name, line := range map[string]string{
+		"no separator": "22 1 0:21 / /proc rw proc proc rw\n",
+		"no type":      "22 1 0:21 / /proc rw -\n",
+		"no id":        "x 1 0:21 / /proc rw - proc proc rw\n",
+	} {
+		if _, err := parseCephMounts([]byte(line)); err == nil {
+			t.Errorf("%s: read as a table", name)
+		}
+	}
+}
+
+// A MOUNT'S ID FROM statx IS ONE THE TABLE LISTS: what Unmount and a mount's
+// ownership are proved by.
+func TestAMountIDIsOneTheTableLists(t *testing.T) {
+	t.Parallel()
+
+	fd, err := unix.Open("/proc", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+
+	id, err := mountID(fd)
+	if err != nil {
+		t.Fatalf("mountID: %v", err)
+	}
+
+	raw, err := os.ReadFile(mountInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listed := false
+
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if strings.HasPrefix(line, strconv.FormatUint(id, 10)+" ") {
+			listed = true
+		}
+	}
+
+	if !listed {
+		t.Errorf("mount %d is not in the table", id)
 	}
 }

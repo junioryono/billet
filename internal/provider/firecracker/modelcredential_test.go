@@ -1,6 +1,8 @@
 package firecracker
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -95,11 +97,94 @@ func TestAModelCredentialReachesOnlyTheJailsOwnVMM(t *testing.T) {
 		t.Errorf("the VMM was sent %v", got)
 	}
 
-	if err := h.p.UpdateModelCredential(t.Context(), "billet-no-such-lease", aRefreshedCredential()); err == nil {
-		t.Error("a credential was given to a microVM that is not there")
+	if err := h.p.UpdateModelCredential(t.Context(), "billet-0000000000000000", aRefreshedCredential()); err == nil ||
+		!strings.Contains(err.Error(), "there is no microVM") {
+		t.Errorf("a microVM that is not there: %v", err)
 	}
 
 	if err := h.p.UpdateModelCredential(t.Context(), theInstance, agentauth.ModelCredential{}); err == nil {
 		t.Error("an empty credential was sent")
+	}
+}
+
+// A VMM THAT REFUSES THE CREDENTIAL BY ECHOING IT HAS NOTHING OF ITS ANSWER QUOTED.
+func TestAVMMsRefusalOfACredentialIsNotQuoted(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	_, vmm := h.launch(t)
+
+	vmm.mu.Lock()
+	vmm.refuse["/mmds"] = "refused " + refreshedSecret
+	vmm.mu.Unlock()
+
+	err := h.p.UpdateModelCredential(t.Context(), theInstance, aRefreshedCredential())
+	if err == nil || !strings.Contains(err.Error(), "did not take its model credential") {
+		t.Fatalf("a refused PATCH answered %v", err)
+	}
+
+	if strings.Contains(err.Error(), refreshedSecret) || strings.Contains(err.Error(), "refused ") {
+		t.Errorf("the VMM's answer is in the error: %v", err)
+	}
+}
+
+// THE CREDENTIAL GOES ONLY TO A SOCKET THE JAIL'S ACCOUNT ANSWERS, asked for the
+// jail's own uid, and never to a jail of another deployment's or one whose account
+// was never recorded.
+func TestAModelCredentialIsNeverGivenToAnotherAccountsVMM(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	_, vmm := h.launch(t)
+	before := len(vmm.calls())
+
+	peers := &refusingPeers{}
+	h.p.apiAs = peers.client
+
+	if err := h.p.UpdateModelCredential(t.Context(), theInstance, aRefreshedCredential()); !errors.Is(err, errVMMPeer) {
+		t.Errorf("a socket another account answers: %v, want errVMMPeer", err)
+	}
+
+	if uids := peers.builtFor(); len(uids) != 1 || uids[0] != 900000 {
+		t.Errorf("the checked client was built for %v, want the jail's 900000", uids)
+	}
+
+	if got := vmm.calls()[before:]; len(got) != 0 {
+		t.Errorf("the VMM was sent %v", got)
+	}
+
+	for name, stage := range map[string]func(t *testing.T, h *harness){
+		"another deployment's": func(t *testing.T, h *harness) {
+			t.Helper()
+
+			if err := os.WriteFile(h.p.jailFor(theInstance).ownerFile(), []byte("fedcba9876543210fedcba9876543210\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"no recorded account": func(t *testing.T, h *harness) {
+			t.Helper()
+
+			if err := os.Remove(h.p.jailFor(theInstance).resourceFile()); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			_, vmm := h.launch(t)
+			before := len(vmm.calls())
+
+			stage(t, h)
+
+			if err := h.p.UpdateModelCredential(t.Context(), theInstance, aRefreshedCredential()); err == nil {
+				t.Error("the credential was given")
+			}
+
+			if got := vmm.calls()[before:]; len(got) != 0 {
+				t.Errorf("the VMM was sent %v", got)
+			}
+		})
 	}
 }

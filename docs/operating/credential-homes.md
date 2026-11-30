@@ -6,7 +6,7 @@ Workspaces themselves are not here yet (#509). What this page sets up is what a 
 
 ## How a home is kept apart
 
-Each home is a CephFS subvolume of its own, in its own RADOS namespace, and each has its own cephx key. The key's caps name that subvolume's path for the MDS and that namespace for the OSDs, and nothing else. The guest holds the key, and guest root can speak to the cluster directly, so the storage service is what refuses one user another's home, through the filesystem and through objects alike. Before a node hands a key to a guest, it reads the key's caps back and refuses one that is not exactly those three.
+Each home is a CephFS subvolume of its own, in its own RADOS namespace, and each has its own cephx key. The cluster must run Ceph 20 or later: its volumes module puts a home's group in the namespace's name, and on 19 one group's identity could be given a key to another group's home (measured; `billet check` refuses an older manager and the node refuses such a home). The key's caps name that subvolume's path for the MDS and that namespace for the OSDs, and nothing else. The guest holds the key, and guest root can speak to the cluster directly, so the storage service is what refuses one user another's home, through the filesystem and through objects alike. Before a node hands a key to a guest, it reads the key's caps back and refuses one that is not exactly those three.
 
 The key never leaves the node except into that one guest's metadata. It is not in the ledger, on the node wire, in argv or in a file.
 
@@ -18,16 +18,19 @@ The host role does all of this when `billet_config` names `node.ceph.homes` and 
 
 1. **A CephFS volume.** `ceph fs volume create homes` (cephadm deploys its MDS), or an existing volume.
 2. **A quota on every data pool the volume has.** `ceph osd pool set-quota cephfs.homes.data max_bytes <bytes>`. A home's own quota is enforced by its client, which is the guest, and raw writes pass it; the pool's quota is what keeps every home together short of the image and cache pools. It is checked against statistics, so a burst can pass it by a few hundred MiB before the pool is flagged full. When it is full, every home's writes stop, not only the one that filled it.
-3. **A subvolume group for this deployment.** `ceph fs subvolumegroup create homes billet`. Give each deployment on a shared cluster a group of its own: the provisioning identity's caps name the group.
+3. **A subvolume group for this deployment.** `ceph fs subvolumegroup create homes billet`. Give each deployment on a shared cluster a group of its own: the provisioning identity's caps name the group. A group is letters, digits and `.`, with neither `-` nor `_`, because each ends the group in a name that keeps one group's homes from another's.
 4. **The provisioning identity**, with exactly these caps (`homes` and `billet` being the volume and the group):
 
    ```bash
+   umask 077
    ceph auth get-or-create client.billet-homes \
      mon 'allow r, allow command "auth get" with entity prefix client.billet-home-billet-' \
      mgr 'allow command "fs subvolume create" with vol_name=homes group_name=billet, allow command "fs subvolume info" with vol_name=homes group_name=billet, allow command "fs subvolume authorize" with vol_name=homes group_name=billet, allow command "fs subvolume deauthorize" with vol_name=homes group_name=billet, allow command "fs subvolume evict" with vol_name=homes group_name=billet, allow command "fs subvolumegroup getpath" with vol_name=homes group_name=billet' \
-     -o /etc/ceph/ceph.client.billet-homes.keyring
-   chmod 0600 /etc/ceph/ceph.client.billet-homes.keyring
+     > /etc/ceph/ceph.client.billet-homes.keyring.new &&
+     mv /etc/ceph/ceph.client.billet-homes.keyring.new /etc/ceph/ceph.client.billet-homes.keyring
    ```
+
+   Not `-o`: the ceph command truncates that file before it fails, so a refused `get-or-create` (an identity of that name with other caps) leaves an empty keyring where a working one was.
 
    It can create, inspect, authorize, deauthorize and evict homes in that group of that volume, and read back the keys it minted there. It cannot remove a home, read any other key, or reach another group.
 5. **The node's config:**
@@ -39,6 +42,7 @@ The host role does all of this when `billet_config` names `node.ceph.homes` and 
        cache_pool: billet-cache
        homes:
          fs: homes
+         group: billet
          public_network: [10.20.0.0/24]
    ```
 

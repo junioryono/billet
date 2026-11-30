@@ -162,7 +162,9 @@ func decodeStrict(s string, into any) error {
 		return errors.New("it is not the document billet writes")
 	}
 
-	if dec.More() {
+	// THE END OF INPUT, NOT ONLY NO FURTHER ELEMENT: More answers false before a stray
+	// closing bracket, so the next token must be the end.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return errors.New("it carries more than one document")
 	}
 

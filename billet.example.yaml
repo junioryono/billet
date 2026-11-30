@@ -828,7 +828,7 @@ node:
     #
     # homes:
     #   fs: homes
-    #   group: billet                    # one per deployment on a shared cluster
+    #   group: billet                    # required: one per deployment; no '-' or '_'
     #   user: billet-homes               # never admin, never the rbd user above
     #   size: 1GiB                       # each home's quota
     #   public_network: [10.20.0.0/24]   # the cluster's public network

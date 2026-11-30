@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"net"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -87,8 +87,6 @@ func TestAnAnswerIsNotAskedAgain(t *testing.T) {
 	srv, gets := mmdsV2(t, map[string]string{"big": strings.Repeat("x", maxValue+1)})
 	m := MMDS{Base: srv.URL, Budget: 10 * time.Second}
 
-	started := time.Now()
-
 	if _, err := m.Read(t.Context(), agentauth.MetadataHome); !errors.Is(err, ErrNotSent) {
 		t.Errorf("an absent key = %v, want ErrNotSent", err)
 	}
@@ -97,30 +95,46 @@ func TestAnAnswerIsNotAskedAgain(t *testing.T) {
 		t.Error("an answer over the bound was accepted")
 	}
 
-	if gets.Load() != 2 || time.Since(started) > 5*time.Second {
-		t.Errorf("answers were asked again: %d reads in %s", gets.Load(), time.Since(started))
+	if gets.Load() != 2 {
+		t.Errorf("answers were asked again: %d reads", gets.Load())
 	}
 }
 
-// NO ANSWER IS ASKED AGAIN WITHIN THE BUDGET, AND THEN SAYS IT NEVER CAME.
+// NO ANSWER IS ASKED AGAIN WITHIN THE BUDGET, AND THEN SAYS IT NEVER CAME: counted,
+// and the whole budget waited, which holds however loaded the machine is.
 func TestNoAnswerIsAskedAgainUntilTheBudgetEnds(t *testing.T) {
 	t.Parallel()
 
-	var lc net.ListenConfig
+	var asked atomic.Int32
 
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	unanswered := roundTrip(func(*http.Request) (*http.Response, error) {
+		asked.Add(1)
 
-	addr := ln.Addr().String()
-	_ = ln.Close()
+		return nil, errors.New("connection refused")
+	})
 
-	_, err = MMDS{Base: "http://" + addr, Budget: 1200 * time.Millisecond}.Read(t.Context(), agentauth.MetadataHome)
+	budget := 1200 * time.Millisecond
+	started := time.Now()
+
+	_, err := MMDS{Base: "http://169.254.169.254", Client: &http.Client{Transport: unanswered}, Budget: budget}.
+		Read(t.Context(), agentauth.MetadataHome)
 	if err == nil || errors.Is(err, ErrNotSent) || !strings.Contains(err.Error(), "never answered") {
 		t.Errorf("an unreachable service = %v, want could-not-ask", err)
 	}
+
+	if asked.Load() < 2 {
+		t.Errorf("an unanswered read was asked %d times", asked.Load())
+	}
+
+	if took := time.Since(started); took < budget {
+		t.Errorf("it gave up after %s, within its %s budget", took, budget)
+	}
 }
+
+// roundTrip is a transport that answers as f does, so no address is ever dialled.
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func bedrock(expires time.Time) agentauth.ModelCredential {
 	return agentauth.ModelCredential{Kind: agentauth.KindBedrock, Bedrock: agentauth.BedrockCredential{
@@ -149,11 +163,12 @@ func TestACredentialIsPrintedAsItsHelperReadsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var sts struct {
-		Credentials struct{ AccessKeyId, SecretAccessKey, SessionToken, Expiration string }
-	}
-	if err := json.Unmarshal(out.Bytes(), &sts); err != nil || sts.Credentials.SecretAccessKey != theSecret ||
-		sts.Credentials.SessionToken != "TOK" || sts.Credentials.Expiration != "2026-11-30T04:00:00Z" {
+	// EVERY FIELD, BY THE NAMES THE AWS SDKs READ.
+	want := map[string]any{"AccessKeyId": "ASIAEXAMPLEEXAMPLE12", "SecretAccessKey": theSecret, "SessionToken": "TOK",
+		"Expiration": "2026-11-30T04:00:00Z"}
+
+	var sts map[string]map[string]any
+	if err := json.Unmarshal(out.Bytes(), &sts); err != nil || len(sts) != 1 || !maps.Equal(sts["Credentials"], want) {
 		t.Errorf("aws-json printed %s, %v", out.String(), err)
 	}
 
@@ -163,23 +178,32 @@ func TestACredentialIsPrintedAsItsHelperReadsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	want["Version"] = float64(1)
+
 	var proc map[string]any
-	if err := json.Unmarshal(out.Bytes(), &proc); err != nil || proc["Version"] != float64(1) || proc["SecretAccessKey"] != theSecret {
+	if err := json.Unmarshal(out.Bytes(), &proc); err != nil || !maps.Equal(proc, want) {
 		t.Errorf("credential-process printed %s, %v", out.String(), err)
 	}
 
-	for name, call := range map[string]func() error{
-		"an api key as aws": func() error {
+	for name, tc := range map[string]struct {
+		call func() error
+		want string
+	}{
+		"an api key as aws": {func() error {
 			return Print(&out, agentauth.ModelCredential{Kind: agentauth.KindAPIKey, APIKey: theSecret}, FormatAWSJSON, now)
-		},
-		"bedrock as an api key": func() error { return Print(&out, bedrock(expires), FormatAPIKey, now) },
-		"an unknown format":     func() error { return Print(&out, bedrock(expires), "yaml", now) },
-		"an invalid credential": func() error { return Print(&out, agentauth.ModelCredential{}, FormatAPIKey, now) },
+		}, "which is not an AWS one"},
+		"bedrock as an api key": {func() error { return Print(&out, bedrock(expires), FormatAPIKey, now) }, "has no API key"},
+		"an unknown format":     {func() error { return Print(&out, bedrock(expires), "yaml", now) }, "is printed as"},
+		// OF THE RIGHT KIND, so only Validate refuses it.
+		"an invalid credential": {func() error {
+			return Print(&out, agentauth.ModelCredential{Kind: agentauth.KindAPIKey, APIKey: "a b"}, FormatAPIKey, now)
+		}, "printable ASCII"},
 	} {
 		out.Reset()
 
-		if err := call(); err == nil {
-			t.Errorf("%s: printed %q", name, out.String())
+		err := tc.call()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want it to say %q (printed %q)", name, err, tc.want, out.String())
 		} else if strings.Contains(err.Error(), theSecret) {
 			t.Errorf("%s: the refusal quotes the secret: %v", name, err)
 		}

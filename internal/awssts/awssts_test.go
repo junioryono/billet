@@ -2,6 +2,7 @@ package awssts
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -108,6 +109,8 @@ func TestAssumeRoleNeverQuotesASuccessfulBody(t *testing.T) {
 		"not xml":      "Secret " + assumedSecret,
 		"no expiry":    strings.Replace(assumeOK, "<Expiration>2026-11-30T04:00:00Z</Expiration>", "", 1),
 		"no token":     strings.Replace(assumeOK, "<SessionToken>"+assumedToken+"</SessionToken>", "", 1),
+		"no key id":    strings.Replace(assumeOK, "<AccessKeyId>ASIAEXAMPLEEXAMPLE12</AccessKeyId>", "", 1),
+		"no secret":    strings.Replace(assumeOK, "<SecretAccessKey>"+assumedSecret+"</SecretAccessKey>", "", 1),
 		"a bad expiry": strings.Replace(assumeOK, "2026-11-30T04:00:00Z", "tomorrow", 1),
 	} {
 		srv, _ := stsServer(t, http.StatusOK, body)
@@ -149,8 +152,8 @@ func TestAssumeRoleWithoutACredentialSendsNothing(t *testing.T) {
 		return awssig.Credentials{}, io.ErrUnexpectedEOF
 	})
 
-	if _, _, err := New("us-west-2", srv.URL, none, srv.Client()).AssumeRole(t.Context(), "r", "s", "e", time.Hour); err == nil {
-		t.Error("AssumeRole succeeded with no credential")
+	if _, _, err := New("us-west-2", srv.URL, none, srv.Client()).AssumeRole(t.Context(), "r", "s", "e", time.Hour); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("AssumeRole with no credential = %v, want the source's own failure", err)
 	}
 
 	if sent {

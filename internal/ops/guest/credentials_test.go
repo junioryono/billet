@@ -93,18 +93,25 @@ func TestTheKeyHelperFailsRatherThanPrintingSomethingElse(t *testing.T) {
 
 	empty := metadataServing(t, map[string]string{})
 	garbled := metadataServing(t, map[string]string{agentauth.MetadataModelCredential: `{"kind":"api-key","api_key":"a b"}`})
+	// A VALID CREDENTIAL BEHIND EVERY CASE THAT IS NOT ABOUT THE DOCUMENT, so only the
+	// guard the case names can refuse it.
+	valid := metadataServing(t, map[string]string{agentauth.MetadataModelCredential: credentialDocument(t,
+		agentauth.ModelCredential{Kind: agentauth.KindAPIKey, APIKey: helperSecret})})
 
-	for name, args := range map[string][]string{
-		"no format":      {"model-credential", "--metadata-url", empty},
-		"nothing sent":   {"model-credential", "--format", "api-key", "--metadata-url", empty},
-		"not a document": {"model-credential", "--format", "api-key", "--metadata-url", garbled},
-		"an argument":    {"model-credential", "--format", "api-key", "extra"},
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"no format":      {[]string{"model-credential", "--metadata-url", valid}, "--format is required"},
+		"nothing sent":   {[]string{"model-credential", "--format", "api-key", "--metadata-url", empty}, "no such key"},
+		"not a document": {[]string{"model-credential", "--format", "api-key", "--metadata-url", garbled}, "printable ASCII"},
+		"an argument":    {[]string{"model-credential", "--format", "api-key", "--metadata-url", valid, "extra"}, "unexpected argument"},
 	} {
 		env, stdout, _ := testEnv()
 
-		err := Run(t.Context(), env, args)
-		if err == nil {
-			t.Errorf("%s: succeeded", name)
+		err := Run(t.Context(), env, tc.args)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want it to say %q", name, err, tc.want)
 		}
 
 		if stdout.Len() != 0 {
@@ -127,10 +134,26 @@ func TestHomeNeedsATargetAndADocument(t *testing.T) {
 		t.Errorf("a mount with no target answered %v", err)
 	}
 
-	url := metadataServing(t, map[string]string{agentauth.MetadataHome: `{"fsid":"x"}`})
+	url := metadataServing(t, map[string]string{agentauth.MetadataHome: `{"fsid":"x","extra":1}`})
 
 	env, _, _ = testEnv()
-	if err := Run(t.Context(), env, []string{"home", "mount", "--target", t.TempDir(), "--metadata-url", url}); err == nil {
-		t.Error("a home document billet did not write was mounted")
+	if err := Run(t.Context(), env, []string{"home", "mount", "--target", t.TempDir(), "--metadata-url", url}); err == nil ||
+		!strings.Contains(err.Error(), "a home's document") {
+		t.Errorf("a home document billet did not write: %v", err)
+	}
+
+	for _, owner := range []string{"x", "-1", "1:x", "1:2:3"} {
+		env, _, _ = testEnv()
+		if err := Run(t.Context(), env, []string{"home", "mount", "--target", t.TempDir(), "--owner", owner,
+			"--metadata-url", url}); err == nil {
+			t.Errorf("--owner %q was accepted", owner)
+		}
+	}
+
+	for owner, want := range map[string][2]int{"": {-1, -1}, "1000": {1000, 1000}, "1000:50": {1000, 50}} {
+		uid, gid, err := parseOwner(owner)
+		if err != nil || uid != want[0] || gid != want[1] {
+			t.Errorf("--owner %q = %d:%d, %v; want %v", owner, uid, gid, err, want)
+		}
 	}
 }

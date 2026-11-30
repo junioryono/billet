@@ -11,7 +11,12 @@ delete table inet billet_guard
 #}
 {% set billet_homes = (((billet_effective_config | default({}, true)).node | default({}, true)).ceph | default({}, true)).homes | default({}, true) %}
 {% set billet_storage_v4 = billet_homes.public_network | default([], true) %}
-{% set billet_storage_rule = 'iifname @guest_ifaces meta mark 0xb1e80000 ip daddr @storage_v4 tcp dport { 3300, 6789, 6800-7568 } accept comment "billet guest storage"' %}
+{#
+  NEVER A GUEST NETWORK: a broad public_network can cover a bridge's subnet, and the
+  mark must not open another guest, or a gateway, on Ceph's ports.
+#}
+{% set billet_guest_nets = billet_networks | map(attribute='address') | zip(billet_networks | map(attribute='prefix')) | map('join', '/') | join(', ') %}
+{% set billet_storage_rule = 'iifname @guest_ifaces meta mark 0xb1e80000 ip daddr @storage_v4 ip daddr != { ' ~ billet_guest_nets ~ ' } tcp dport { 3300, 6789, 6800-7568 } accept comment "billet guest storage"' %}
 table inet billet_guard {
   set guest_ifaces {
     type ifname

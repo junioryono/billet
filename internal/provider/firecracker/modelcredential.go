@@ -87,8 +87,15 @@ func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred ag
 		agentauth.MetadataModelCredential: doc,
 	}}}}
 
+	// WHAT THE VMM ANSWERED IS NOT QUOTED: the client carries a refusal's text, and a
+	// VMM can echo the credential it was just sent. Only whose VMM answered is kept.
 	if err := api.patch(ctx, "/mmds", patch); err != nil {
-		return fmt.Errorf("firecracker: give %s its model credential: %w", id, err)
+		if errors.Is(err, errVMMPeer) {
+			return fmt.Errorf("firecracker: give %s its model credential: %w", id, errVMMPeer)
+		}
+
+		return fmt.Errorf("firecracker: %s did not take its model credential (its answer is not quoted, "+
+			"because it can carry what it was sent)", id)
 	}
 
 	return nil

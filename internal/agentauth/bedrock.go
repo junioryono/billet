@@ -31,7 +31,13 @@ type MintRequest struct {
 	Region string
 	// Duration is how long the credential lasts; zero is MaxBedrockDuration.
 	Duration time.Duration
+	// Now is the time the answer's expiry is judged against; zero is time.Now.
+	Now time.Time
 }
+
+// expirySkew is how far STS's clock may run from this host's before an expiry is
+// refused as not the one asked for.
+const expirySkew = 5 * time.Minute
 
 const (
 	// MinBedrockDuration is STS's floor for an assumed role's session.
@@ -116,10 +122,24 @@ func MintBedrock(ctx context.Context, sts Assumer, req MintRequest) (ModelCreden
 			MinBedrockDuration, MaxBedrockDuration, duration)
 	}
 
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+
 	creds, expires, err := sts.AssumeRole(ctx, req.RoleARN, sessionName(req.Owner),
 		ExternalID(req.Deployment, req.Owner), duration)
 	if err != nil {
 		return ModelCredential{}, fmt.Errorf("agentauth: assume the owner's role: %w", err)
+	}
+
+	// AN EXPIRY ALREADY PAST, OR LATER THAN ASKED, IS NOT THE ANSWER TO THIS REQUEST:
+	// the first would reach a guest dead, and the second says more than a role's
+	// session can last, so either is refused rather than handed on.
+	if !expires.After(now) || expires.After(now.Add(duration+expirySkew)) {
+		return ModelCredential{}, fmt.Errorf("agentauth: STS answered with a credential expiring at %s, and one "+
+			"asked for %s at %s expires within that", expires.UTC().Format(time.RFC3339), duration,
+			now.UTC().Format(time.RFC3339))
 	}
 
 	cred := ModelCredential{Kind: KindBedrock, Bedrock: BedrockCredential{Credentials: creds, Region: req.Region,

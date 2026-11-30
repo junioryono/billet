@@ -73,7 +73,7 @@ func TestTheHomesCheckRefusesABlockItCannotUse(t *testing.T) {
 	var out bytes.Buffer
 
 	err := checkCephHomes(t.Context(), cli.Env{Stdout: &out, Stderr: &out}, cfg)
-	if err == nil || !strings.Contains(err.Error(), "node.ceph.homes") {
+	if err == nil || !strings.Contains(err.Error(), "never the administrator") {
 		t.Errorf("an administrator's identity passed: %v", err)
 	}
 }
@@ -85,15 +85,20 @@ func TestTheClusterCheckAsksAboutHomes(t *testing.T) {
 
 	cfg := homesCephConfig()
 	cfg.User = config.DefaultCephUser
-	cfg.Homes.User = "admin"
 
 	var out bytes.Buffer
 
 	env := cli.Env{Stdout: &out, Stderr: &out, Getenv: func(string) string { return "" }}
 
+	// THROUGH THE REAL CLIENT AND THE REPORT: the stub cluster answers no CephFS volume,
+	// which the homes check reports and fails on.
 	err := checkCephCluster(t.Context(), env, cfg)
-	if err == nil || !strings.Contains(err.Error(), "node.ceph.homes") {
+	if err == nil || !strings.Contains(err.Error(), "cannot prove a credential home") {
 		t.Fatalf("the cluster check passed without asking about homes: %v\n%s", err, out.String())
+	}
+
+	if !strings.Contains(out.String(), "homes    client.billet-homes -> volume homes, group billet") {
+		t.Errorf("the homes report was not printed:\n%s", out.String())
 	}
 
 	cfg.Homes = nil

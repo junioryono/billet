@@ -12,11 +12,13 @@ What Ceph, Firecracker and the guest firewall actually did for the facts [ADR-01
 | A second `authorize` of the same entity | exit 0, the same key | the same |
 | The isolated namespace's name | `fsvolumens_<name>` | **`fsvolumens__<group>_<name>`** |
 | `fs subvolume create` of a subvolume that exists | exit 0, and the size and mode it was given are applied | the same |
+| Guest root `chown`ing its home's root with an `allow rw` key, and a later `create` | allowed; a later `create` kept the uid and gid (1000) and mode 0700 | not asked |
 | `fs subvolumegroup create` of a group that exists | exit 0 | exit 0 |
 | A second `deauthorize` | exit 2, `ENOENT: auth ID ... doesn't exist` | the same |
+| `auth get` of an entity that does not exist | exit 2, `ENOENT: failed to find ... in keyring` | the same |
 | `evict` with no sessions | exit 0 | exit 0 |
 
-The namespace's name differs between the two releases, so billet reads `pool_namespace` from `fs subvolume info` and never derives it.
+The namespace's name differs between the two releases, and the difference is an isolation boundary. On 19.2.3 it does not carry the group: the provisioning identity of group `billet-dep1` created a subvolume named `other` in its own group, whose namespace was `fsvolumens_other`, the same as group `billet-dep2`'s home `other`; it authorized a key for it and read the other home's object with that key. On 20.2.0 the same steps gave the attacker `fsvolumens__billet-dep1_other` and the read was refused. So billet holds a home's namespace to exactly `fsvolumens__<group>_<name>`, refuses one that is not (which every home on 19.x is), and `billet check` refuses a manager older than 20. A group may hold neither `_` (group `a` with home `b_x` and group `a_b` with home `x` would share a namespace) nor `-` (below).
 
 ### The provisioning identity
 
@@ -26,7 +28,7 @@ An identity created with `mon 'allow r, allow command "auth get" with entity pre
 - was refused (`EPERM: auth ID ... exists and not created by mgr plugin`) when it asked `authorize` to add a subvolume's caps to `client.admin` or to itself;
 - could read `fs ls`, `mon dump` and `osd pool get-quota`, which its `mon 'allow r'` covers.
 
-The `auth get` prefix includes the group, so one deployment's provisioning identity cannot read another's keys on a shared cluster as long as each has a group of its own.
+The `auth get` prefix includes the group, so one deployment's provisioning identity cannot read another's keys on a shared cluster as long as each has a group of its own, and as long as no group's prefix starts another's: `client.billet-home-billet-` is a string prefix of every key in a group `billet-prod`, so a group may not hold `-`. With these caps the identity was also refused `fs subvolume ls` of its own group and `fs volume ls` (EACCES), which `billet check` asks so that an identity with `mgr "allow *"` fails it; `mgr module ls` is answered, being a monitor command its `mon "allow r"` covers.
 
 ### The host role
 
@@ -42,14 +44,17 @@ With owner A's key and nothing else, on both releases:
 | list B's namespace, write into it | `Operation not permitted` |
 | list the data pool's default namespace, or every namespace | `Operation not permitted` |
 | list the metadata pool | `Operation not permitted` |
-| `auth ls`, `auth get client.admin`, `auth get` of B's key | `access denied` |
+| `auth ls`, `auth get client.admin`, `auth get` of B's key, `auth get-key client.admin` | `access denied` |
+| `config-key ls`, `config-key get` of a key an administrator set, `config-key dump` | `access denied` |
+| `config dump`, `config generate-minimal-conf`, `mgr services`, `osd dump`, `fs dump`, `mon dump`, `log last` | answered: the cluster's maps, its central configuration (which Ceph keeps secrets out of, in `config-key`), its services' addresses and its recent log, what any CephFS client's `mon "allow r"` reads |
 | `fs subvolume ls` | `access denied` |
 | mount A's subvolume path, write a file | allowed |
 | mount B's subvolume path, the group's directory, or `/` | `mds.0 rejected us (non-allowable root ...)` |
 | set `ceph.quota.max_bytes` on A's own home | `Permission denied` |
+| `chown` A's own home's root as root | allowed (what `billet guest home mount --owner` does) |
 | make a snapshot (`.snap/x`) in A's own home | `Permission denied` |
 
-`TestAnOwnersHomeIsClosedToAnotherOwner` (`internal/store/ceph/realhomes_test.go`) asks all of these through `Homes.Ensure`. It passed against both clusters, with a provisioning identity created by hand from those caps, and against the 20.2.0 cluster with the one the host role's `ceph-homes.yml` created.
+`TestAnOwnersHomeIsClosedToAnotherOwner` (`internal/store/ceph/realhomes_test.go`) asks all of these through `Homes.Ensure`, each negative case held to the refusal measured for it. It passed against both clusters, with a provisioning identity created by hand from those caps, and against the 20.2.0 cluster with the one the host role's `ceph-homes.yml` created; since `Ensure` now refuses a namespace without its group, it runs only against 20.x, and on 19.2.3 it stops at that refusal.
 
 ## What does not bound a home
 

@@ -7,8 +7,18 @@
 - name: Name this node's homes
   ansible.builtin.set_fact:
     billet_homes_fs: "{{ billet_effective_config.node.ceph.homes.fs }}"
-    billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('billet', true) }}"
+    billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('', true) }}"
     billet_homes_user: "{{ billet_effective_config.node.ceph.homes.user | default('billet-homes', true) }}"
+
+# THE GROUP IS REQUIRED AND HOLDS NEITHER '-' NOR '_': each ends the group in a name
+# that keeps one group's homes from another's (the key's prefix, the RADOS namespace),
+# config's rule (CheckCephHomes) and the reason it is never defaulted.
+- name: Require a group billet addresses
+  ansible.builtin.assert:
+    that:
+      - billet_homes_group is match('^[A-Za-z0-9][A-Za-z0-9.]{0,62}$')
+    fail_msg: >-
+      node.ceph.homes.group is required, one per deployment, of letters, digits and '.', with neither '-' nor '_'.
 
 - name: Name the provisioning identity's keyring and caps
   ansible.builtin.set_fact:

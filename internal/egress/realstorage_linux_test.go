@@ -35,12 +35,16 @@ func TestRealEgressReachesTheStorageNetworkOnlyByTheMark(t *testing.T) { //nolin
 	storage := []netip.Prefix{netip.PrefixFrom(realOutside, 32), netip.PrefixFrom(local, 32)}
 	nets := realStorageNets(storage)
 
-	script := fmt.Sprintf(`insert rule inet billet_guard input iifname %[1]q meta mark %#[2]x ip daddr { %[3]s } tcp dport { %[4]s } accept comment %[5]q
+	// THE ROLE'S RULE, set and guest-network exclusion included (network.nft.j2), so
+	// checkStorageGuard reads here what it reads on a host.
+	guestNet := netip.PrefixFrom(n.gateway, 24).Masked()
+	script := fmt.Sprintf(`add set inet billet_guard storage_v4 { type ipv4_addr; flags interval; auto-merge; elements = { %[3]s } }
+insert rule inet billet_guard input iifname %[1]q meta mark %#[2]x ip daddr @storage_v4 ip daddr != { %[7]s } tcp dport { %[4]s } accept comment %[5]q
 add chain inet billet_guard forward { type filter hook forward priority filter; policy accept; }
 add rule inet billet_guard forward ct state established,related accept
-add rule inet billet_guard forward iifname %[1]q meta mark %#[2]x ip daddr { %[3]s } tcp dport { %[4]s } accept comment %[5]q
+add rule inet billet_guard forward iifname %[1]q meta mark %#[2]x ip daddr @storage_v4 ip daddr != { %[7]s } tcp dport { %[4]s } accept comment %[5]q
 add rule inet billet_guard forward iifname %[1]q ip daddr %[6]s counter drop
-`, n.network, StorageMark, nets, StoragePorts, StorageRuleComment, realOutside)
+`, n.network, StorageMark, nets, StoragePorts, StorageRuleComment, realOutside, guestNet)
 
 	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(script)

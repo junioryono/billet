@@ -840,7 +840,7 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 	}
 
 	if len(p.Storage()) > 0 {
-		if err := checkStorageGuard(ctx, h.nft); err != nil {
+		if err := checkStorageGuard(ctx, h.nft, p.Storage()); err != nil {
 			return err
 		}
 	}
@@ -1694,27 +1694,4 @@ func (h *Host) Close() {
 			a.fwd.stop()
 		}
 	}
-}
-
-// checkStorageGuard answers whether the host role's guard admits StorageMark, in
-// both chains a guest's storage packets cross: forward, to a monitor or an OSD on
-// another host, and input, to one on this host. A guest given a storage network on a
-// host whose guard does not would be launched to have every mount dropped, so it is
-// refused, and could-not-tell refuses too.
-func checkStorageGuard(ctx context.Context, run runFunc) error {
-	for _, chain := range []string{"input", "forward"} {
-		out, err := run(ctx, "", "-j", "list", "chain", "inet", "billet_guard", chain)
-		if err != nil {
-			return fmt.Errorf("egress: could not read the host role's guest firewall chain %s, so whether it "+
-				"admits a guest's storage network is not known: %w", chain, err)
-		}
-
-		if !strings.Contains(string(out), StorageRuleComment) {
-			return fmt.Errorf("egress: the host role's guest firewall chain %s has no rule %q, so a guest's "+
-				"storage traffic would be dropped; set billet_ceph_homes_public_network and converge the host "+
-				"with the collection from this release", chain, StorageRuleComment)
-		}
-	}
-
-	return nil
 }

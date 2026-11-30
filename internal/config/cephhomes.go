@@ -22,10 +22,11 @@ type CephHomesConfig struct {
 	// FS is the CephFS volume the homes live in.
 	FS string `yaml:"fs"`
 
-	// Group is the subvolume group holding this deployment's homes. ONE GROUP PER
-	// DEPLOYMENT on a shared cluster: the provisioning identity's caps name the
-	// group, so two deployments in one group could provision each other's homes.
-	Group string `yaml:"group,omitempty"`
+	// Group is the subvolume group holding this deployment's homes, and is
+	// required. ONE GROUP PER DEPLOYMENT on a shared cluster: the provisioning
+	// identity's caps name the group, so two deployments in one group could
+	// provision each other's homes, which is why no default is guessed for it.
+	Group string `yaml:"group"`
 
 	// User is the provisioning identity, WITHOUT the `client.` prefix.
 	User string `yaml:"user,omitempty"`
@@ -49,8 +50,6 @@ type CephHomesConfig struct {
 const (
 	// DefaultCephHomesUser is the provisioning identity when the config names none.
 	DefaultCephHomesUser = "billet-homes"
-	// DefaultCephHomesGroup is the subvolume group when the config names none.
-	DefaultCephHomesGroup = "billet"
 	// DefaultCephHomeSize is a home's quota when the config names none: an agent's
 	// login and its session state, not a checkout.
 	DefaultCephHomeSize = 1 * GiB
@@ -70,6 +69,17 @@ const (
 // one token everywhere it goes.
 var cephNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`)
 
+// cephGroupRe is a group name: letters, digits and '.', and neither '-' nor '_'.
+//
+// EACH OF THE TWO ENDS THE GROUP IN A NAME THAT ISOLATES IT. A home's key is
+// client.billet-home-<group>-<home>, and the provisioning identity may read back the
+// keys under client.billet-home-<group>-, a string prefix: were '-' allowed, group
+// `billet`'s prefix would be a prefix of every key in group `billet-prod`. And a
+// home's RADOS namespace is fsvolumens__<group>_<home>: were '_' allowed, group `a`
+// with home `b_x` and group `a_b` with home `x` would share one. Either way one
+// deployment's node could reach another's homes.
+var cephGroupRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.]{0,62}$`)
+
 // normalize trims what billet passes to the ceph client and fills in the defaults.
 func (h *CephHomesConfig) normalize() {
 	if h == nil {
@@ -83,10 +93,6 @@ func (h *CephHomesConfig) normalize() {
 
 	for i := range h.PublicNetwork {
 		h.PublicNetwork[i] = strings.TrimSpace(h.PublicNetwork[i])
-	}
-
-	if h.Group == "" {
-		h.Group = DefaultCephHomesGroup
 	}
 
 	if h.User == "" {
@@ -124,12 +130,20 @@ func CheckCephHomes(h CephHomesConfig, rbdUser string) []error {
 		}
 	}
 
-	for _, f := range []struct{ field, value string }{{"fs", h.FS}, {"group", h.Group}} {
-		if !cephNameRe.MatchString(f.value) {
-			errs = append(errs, fmt.Errorf("node.ceph.homes.%s %q is not a name billet addresses: it "+
-				"lands in the provisioning identity's caps as one unquoted token, so it is letters, "+
-				"digits, '_', '.' and '-', starting with a letter or digit, at most 63", f.field, f.value))
-		}
+	if !cephNameRe.MatchString(h.FS) {
+		errs = append(errs, fmt.Errorf("node.ceph.homes.fs %q is not a name billet addresses: it lands in "+
+			"the provisioning identity's caps as one unquoted token, so it is letters, digits, '_', '.' and "+
+			"'-', starting with a letter or digit, at most 63", h.FS))
+	}
+
+	if h.Group == "" {
+		errs = append(errs, errors.New("node.ceph.homes.group is required: one subvolume group per "+
+			"deployment, which the provisioning identity's caps name, so two deployments on one cluster "+
+			"never provision each other's homes"))
+	} else if !cephGroupRe.MatchString(h.Group) {
+		errs = append(errs, fmt.Errorf("node.ceph.homes.group %q is not a group billet addresses: letters, "+
+			"digits and '.', starting with a letter or digit, at most 63, and neither '-' nor '_', which end "+
+			"the group in a home key's name and in its RADOS namespace", h.Group))
 	}
 
 	errs = append(errs, checkHomesUser(h.User, rbdUser)...)

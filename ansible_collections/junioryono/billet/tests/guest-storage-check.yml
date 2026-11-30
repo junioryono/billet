@@ -31,8 +31,8 @@
     # The rule internal/egress pins too (TestTheRolesGuardAdmitsTheStorageMark), by the
     # mark, the ports and the comment checkStorageGuard looks for.
     billet_gate_rule: >-
-      iifname @guest_ifaces meta mark 0xb1e80000 ip daddr @storage_v4 tcp dport { 3300, 6789, 6800-7568 }
-      accept comment "billet guest storage"
+      iifname @guest_ifaces meta mark 0xb1e80000 ip daddr @storage_v4 ip daddr != { 192.0.2.1/24 }
+      tcp dport { 3300, 6789, 6800-7568 } accept comment "billet guest storage"
     billet_gate_set: |2
 
         set storage_v4 {

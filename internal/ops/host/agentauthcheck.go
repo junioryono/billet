@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/junioryono/billet/internal/awssts"
 	"github.com/junioryono/billet/internal/cli"
@@ -44,5 +45,28 @@ func reportBedrockPrincipal(ctx context.Context, env cli.Env, cfg *config.Config
 	}
 
 	fmt.Fprintf(env.Stdout, "bedrock  assumes owners' roles as %s (account %s) in %s; each owner's role trusts "+
-		"it with the external id billet-<deployment>-<org id>-<user id>\n", id.ARN, id.Account, b.Region)
+		"%s with the external id billet-<deployment>-<org id>-<user id>\n", id.ARN, id.Account, b.Region,
+		trustedPrincipal(id.ARN))
+}
+
+// trustedPrincipal is the principal an owner's trust policy names for a caller.
+//
+// A ROLE, NOT ITS SESSION. A control plane on an instance role is
+// arn:aws:sts::<account>:assumed-role/<role>/<session>, and a trust policy naming
+// that names one session, which ends when the instance is replaced; the policy
+// names arn:aws:iam::<account>:role/<role>. A role created under a path keeps the
+// path in its ARN, which the session's leaves out, so the operator is told to add it.
+func trustedPrincipal(arn string) string {
+	parts := strings.SplitN(arn, ":", 6)
+	if len(parts) != 6 || parts[2] != "sts" {
+		return arn
+	}
+
+	session := strings.Split(parts[5], "/")
+	if len(session) != 3 || session[0] != "assumed-role" {
+		return arn
+	}
+
+	return "arn:" + parts[1] + ":iam::" + parts[4] + ":role/" + session[1] + " (with its path, if it was " +
+		"created under one)"
 }
