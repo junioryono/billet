@@ -10,7 +10,7 @@ import (
 // --arch IS FOR ANOTHER MACHINE'S DOCKER OR FIRECRACKER BLOCK ONLY: on a
 // generation for this machine, whose node registers its own, a stated one would
 // make tiers that place nowhere, so it is refused; and the re-emit an emission
-// prints states it again.
+// prints states it again (TestAnotherMachinesArchitectureIsStatedNotGuessed).
 func TestArchIsOnlyForAnotherMachineAndTravelsWithTheReEmit(t *testing.T) {
 	onAReferenceMac(t)
 
@@ -23,8 +23,12 @@ func TestArchIsOnlyForAnotherMachineAndTravelsWithTheReEmit(t *testing.T) {
 		t.Errorf("--arch on a generation for this machine was not refused: %v", err)
 	}
 
-	flags := generationFlags(generationInputs{org: "acme", provider: "docker", arch: "x64"})
-	if i := slices.Index(flags, "--arch"); i < 0 || i+1 >= len(flags) || flags[i+1] != "x64" {
-		t.Errorf("the re-emit dropped --arch: %v", flags)
+	// AN EMPTY ONE IS STILL STATED, as an unset variable in a script would state
+	// it, and is refused the same way rather than read as absent.
+	empty := slices.Clone(local)
+	empty[len(empty)-1] = ""
+	_ = captureStderr(t, func() { _ = capture(t, func() { err = Init(t.Context(), processEnv(), empty) }) })
+	if err == nil || !strings.Contains(err.Error(), "another machine") {
+		t.Errorf("an empty --arch on a generation for this machine was not refused: %v", err)
 	}
 }

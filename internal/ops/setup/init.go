@@ -380,11 +380,11 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		(kind == config.ProviderDocker || kind == config.ProviderFirecracker)
 	genGOARCH := hostGOARCH
 	switch {
-	case *targetArch != "" && !describesAnotherHost:
+	case setFlags["arch"] && !describesAnotherHost:
 		return errors.New("--arch states the architecture of another machine a docker or firecracker " +
 			"--emit ansible block describes with --max-vcpu and --max-memory; anywhere else the " +
 			"architecture is this machine's, or the cloud shapes' and environment's")
-	case *targetArch != "":
+	case setFlags["arch"]:
 		arch := config.Arch(strings.TrimSpace(*targetArch))
 		if !arch.Valid() {
 			return fmt.Errorf("--arch is %q, and the architectures are x64 and arm64", *targetArch)

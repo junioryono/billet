@@ -23,7 +23,7 @@ func TestAnotherMachinesArchitectureIsStatedNotGuessed(t *testing.T) {
 
 	for arch, want := range map[string]string{"x64": "billet-2vcpu-ubuntu-2404\n", "arm64": "billet-2vcpu-ubuntu-2404-arm\n"} {
 		var out string
-		_ = captureStderr(t, func() {
+		notes := captureStderr(t, func() {
 			out = capture(t, func() { err = Init(t.Context(), processEnv(), append(declared, "--arch", arch)) })
 		})
 		if err != nil {
@@ -31,6 +31,10 @@ func TestAnotherMachinesArchitectureIsStatedNotGuessed(t *testing.T) {
 		}
 		if !strings.Contains(out, want) || !strings.Contains(out, "arch: "+arch) {
 			t.Errorf("--arch %s: the block does not name %q with arch %s:\n%s", arch, strings.TrimSpace(want), arch, out)
+		}
+		// The re-emit it prints, after the App is created, names the same machine.
+		if !strings.Contains(notes, "--arch "+arch) {
+			t.Errorf("--arch %s: the printed re-emit does not state it:\n%s", arch, notes)
 		}
 	}
 }
