@@ -503,6 +503,66 @@ func (q *Queries) ListOpenWorkspaceViews(ctx context.Context) ([]WorkspaceView, 
 	return items, nil
 }
 
+const listOpenWorkspaces = `-- name: ListOpenWorkspaces :many
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at
+  FROM workspaces
+ WHERE state NOT IN ('destroyed', 'failed')
+ ORDER BY created_at, id
+`
+
+// Every open workspace, oldest first, unbounded: the controller's whole work set, which
+// no listing's bound may define.
+func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
+	rows, err := q.db.QueryContext(ctx, listOpenWorkspaces)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Workspace
+	for rows.Next() {
+		var i Workspace
+		if err := rows.Scan(
+			&i.ID,
+			&i.Owner,
+			&i.Organisation,
+			&i.Repository,
+			&i.Name,
+			&i.GoldenID,
+			&i.Volume,
+			&i.VolumeHolder,
+			&i.State,
+			&i.Epoch,
+			&i.CurrentCompute,
+			&i.Request,
+			&i.RequestedBy,
+			&i.RequestedAt,
+			&i.ForkedFrom,
+			&i.ForkView,
+			&i.Branch,
+			&i.Recovery,
+			&i.LastActivityAt,
+			&i.IdleWarnedAt,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DestroyedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWorkspaceComputesOf = `-- name: ListWorkspaceComputesOf :many
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,

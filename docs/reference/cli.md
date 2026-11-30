@@ -255,7 +255,7 @@ Capture a deployment as one unit, put it back as one unit or not at all, or put 
 | `billet workspaces suspend <workspace> [--by NAME]` | record an operator's request to suspend a running workspace, which the control plane carries out; only an explicit request stops a workspace |
 | `billet workspaces resume <workspace> [--by NAME]` | record an operator's request to resume a suspended workspace from its generation, which runs at most once |
 | `billet workspaces destroy <workspace> [--by NAME]` | record an operator's request to destroy a workspace; it outranks a suspend or a resume outstanding, and its capacity comes back only on proof its compute is gone |
-| `billet workspaces force-gone <compute> --by NAME` | release a workspace compute on your assertion that it is gone, accepted only for a host you have decommissioned |
+| `billet workspaces force-gone <compute> --by NAME` | release a workspace compute on your assertion that it is gone, accepted only for a host you have decommissioned, which a workspace compute does not hold back |
 | `billet workspaces goldens ls [--all]` | every golden: its scope, image, shape, host, state and when it was published |
 | `billet workspaces goldens build --scope OWNER/NAME --image IMAGE --vcpu N --memory SIZE [--by NAME]` | record a golden build of an image `server.workspaces.golden_images` names, within its `max_vcpu` and `max_memory`; the control plane builds, captures and publishes it |
 | `billet workspaces goldens cancel <golden> [--by NAME]` | fail a golden still being built or published; the control plane stops its builder and releases it on proof, and the golden is never restored |

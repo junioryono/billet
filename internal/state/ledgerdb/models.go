@@ -86,6 +86,7 @@ type Golden struct {
 	StateDigest    string
 	MemoryDigest   string
 	State          string
+	Shared         int64
 	RequestedBy    string
 	CreatedAt      string
 	PublishedAt    string

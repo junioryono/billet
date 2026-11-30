@@ -105,14 +105,18 @@ type WorkspaceHost interface {
 	SuspendWorkspace(ctx context.Context, instance, generation string) (GenerationEvidence, Teardown, error)
 
 	// ResumeWorkspace runs the generation want names in a new VMM for spec, refusing
-	// before anything is claimed when the generation is not that one.
+	// before anything is claimed when the generation is not that one, and refusing,
+	// durably and across a restart of the node, a generation it has ever begun to load:
+	// a generation runs at most once (ADR-017), and the control plane never sends a
+	// resume twice but a node must not rely on that alone.
 	ResumeWorkspace(ctx context.Context, spec Spec, want GenerationEvidence) (*Instance, error)
 
 	// TakeView captures an immutable view of a running workspace's checkout, every
 	// writer quiesced while it is taken, and answers its snapshot.
 	TakeView(ctx context.Context, instance, view string) (string, error)
 
-	// ReleaseView drops a view's snapshot. Idempotent.
+	// ReleaseView drops a view's snapshot, found by its id when from names no
+	// snapshot (a view whose answer was lost). Idempotent.
 	ReleaseView(ctx context.Context, from CheckoutView) error
 
 	// ForkCheckout copies the files of a view into the running workspace instance's

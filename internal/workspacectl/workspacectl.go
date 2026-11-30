@@ -263,6 +263,19 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 			continue
 		}
 
+		// A SHARE THAT FAILED AT PUBLICATION IS ASKED AGAIN, until the golden can be
+		// restored by every host of its store and not only where a copy is.
+		if !g.Shared {
+			if _, ok := c.wire.WorkspaceTargetOf(g.Node); ok {
+				res, _, err := c.ask(ctx, g.Node, nodeapi.CommandGoldenShare, nodeapi.WorkspaceCommand{
+					Snapshot: g.Snapshot, Golden: goldenEvidence(*g),
+				}, nodeplane.WorkspaceDispatch{})
+				if err == nil && res.OK {
+					errs = append(errs, c.alloc.MarkGoldenShared(ctx, g.ID))
+				}
+			}
+		}
+
 		known, err := c.alloc.NodeFingerprints(ctx, g.Image)
 		if err != nil {
 			errs = append(errs, err)
@@ -348,6 +361,14 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		}
 
 		return true, nil
+	case res.Workspace.NotAttempted:
+		// THE NODE NEVER ASKED ITS PROVIDER, so nothing began and nothing is decided:
+		// the compute stays charged and the start is asked again on a later pass. A
+		// resume answered so keeps its generation, which a refusal would have used up.
+		c.log.Info("a host declined a start without attempting it; it is asked again", "compute", cmp.ID,
+			"node", cmp.Node, "reason", res.Error)
+
+		return false, c.alloc.MarkComputeUnattempted(ctx, cmp.ID, epoch)
 	case res.Workspace.NothingStarted:
 		return false, c.alloc.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error)
 	default:

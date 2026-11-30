@@ -130,6 +130,7 @@ CREATE TABLE goldens (
     state_digest text NOT NULL DEFAULT '',
     memory_digest text NOT NULL DEFAULT '',
     state text NOT NULL,
+    shared bigint NOT NULL DEFAULT 0 CHECK (shared IN (0, 1)),
     requested_by text NOT NULL DEFAULT '',
     created_at text NOT NULL,
     published_at text NOT NULL DEFAULT '',

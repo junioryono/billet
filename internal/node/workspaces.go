@@ -54,11 +54,13 @@ func (r *Runner) WorkspaceCommand(
 	starts := kind == nodeapi.CommandWorkspaceLaunch || kind == nodeapi.CommandWorkspaceResume ||
 		kind == nodeapi.CommandWorkspaceFork || kind == nodeapi.CommandGoldenBuild
 
-	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch: refused before anything
-	// is asked of the provider, so the answer proves nothing started.
+	// NO NEW VMM ON A NODE THAT IS STOPPING, as for a launch. The refusal proves
+	// nothing started only once the provider positively finds no instance: a start
+	// asked again after its answer was lost may have started one the first time.
 	if starts && draining {
 		res.Error = "this node is draining and will not start new work"
-		res.Workspace.NothingStarted = true
+		res.Workspace.NothingStarted = r.provablyAbsent(ctx, cmd.Compute)
+		res.Workspace.NotAttempted = true
 
 		return res
 	}
@@ -142,6 +144,18 @@ func instanceOf(compute string) (string, error) {
 	return provider.InstanceName(compute), nil
 }
 
+// provablyAbsent reports whether the provider positively finds no instance for a
+// compute, which is the only ground a refused start may claim nothing started on.
+// An unreadable answer, or a name that is not a compute's, is not absence.
+func (r *Runner) provablyAbsent(ctx context.Context, compute string) bool {
+	name, err := instanceOf(compute)
+	if err != nil {
+		return false
+	}
+
+	return r.nothingStarted(ctx, name)
+}
+
 // alreadyStarted reports whether a start asked again finds its instance running:
 // the control plane asks again whenever an answer was lost, and the instance it
 // asked for the first time is the answer. One found and not running is neither
@@ -185,13 +199,13 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 		Trust: provider.TrustTrusted, Workload: provider.WorkloadGoldenBuild,
 	}
 
-	if err := r.provider.Accepts(spec.Trust); err != nil {
-		out.NothingStarted = true
-
+	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
 		return err
 	}
 
-	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
+	if err := r.provider.Accepts(spec.Trust); err != nil {
+		out.NothingStarted = r.nothingStarted(ctx, name)
+
 		return err
 	}
 
@@ -379,22 +393,32 @@ func (r *Runner) workspaceLaunch(
 		return err
 	}
 
-	host, err := r.workspaceHost()
-	if err != nil {
-		out.NothingStarted = true
-
-		return err
-	}
-
-	if cmd.Golden == nil {
-		out.NothingStarted = true
-
-		return errors.New("a workspace starts from a golden, and the command names none")
-	}
-
+	// WHETHER IT ALREADY RUNS IS ASKED FIRST: a refusal below may claim nothing
+	// started only for a compute the provider finds no instance of.
 	started, err := r.alreadyStarted(ctx, name)
 	if err != nil {
 		return err
+	}
+
+	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
+	if err != nil {
+		out.NothingStarted = !started
+
+		return err
+	}
+
+	if !started {
+		if err := host.WorkspaceReady(); err != nil {
+			out.NothingStarted, out.NotAttempted = true, true
+
+			return err
+		}
+	}
+
+	if cmd.Golden == nil {
+		out.NothingStarted = !started
+
+		return errors.New("a workspace starts from a golden, and the command names none")
 	}
 
 	if !started {
@@ -416,7 +440,9 @@ func (r *Runner) workspaceLaunch(
 	}
 
 	// THE COPY, AFTER THE RESTORE AND BEFORE ANYTHING IS PUBLISHED: a fork whose copy
-	// fails is a running VMM the plane then destroys, never a workspace.
+	// fails is answered as a start that did not finish, its VMM still charged, and the
+	// plane asks again, the restore found running and the copy run once more; it is
+	// never a workspace until a copy succeeds, and a destroy request ends it.
 	if cmd.View == "" || cmd.ViewSnap == "" || cmd.Branch == "" {
 		return errors.New("a fork names its view, the view's snapshot and its branch")
 	}
@@ -433,9 +459,13 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
+	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
+		return err
+	}
+
 	host, err := r.workspaceHost()
 	if err != nil {
-		out.NothingStarted = true
+		out.NothingStarted, out.NotAttempted = true, true
 
 		return err
 	}
@@ -444,10 +474,6 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		out.NothingStarted = true
 
 		return errors.New("a resume names the generation it runs, and the command names none")
-	}
-
-	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
-		return err
 	}
 
 	if r.power != nil {

@@ -140,7 +140,7 @@ const (
 	// host that rebooted under a workspace.
 	ProofInventoryAbsent GoneProof = "inventory_absent"
 	// ProofOperatorForced is an operator asserting the compute of a decommissioned
-	// host is gone, which is the one case proof can never arrive for.
+	// host is gone, the one case proof can never arrive for.
 	ProofOperatorForced GoneProof = "operator_forced"
 )
 
@@ -301,12 +301,15 @@ type Golden struct {
 	Snapshot       string
 	Evidence       GoldenEvidence
 	State          GoldenState
-	RequestedBy    string
-	CreatedAt      string
-	PublishedAt    string
-	RetiredAt      string
-	RemovedAt      string
-	Detail         string
+	// Shared says the golden was made fetchable through its store; until it is, only
+	// a host holding a copy restores it.
+	Shared      bool
+	RequestedBy string
+	CreatedAt   string
+	PublishedAt string
+	RetiredAt   string
+	RemovedAt   string
+	Detail      string
 }
 
 // GenerationEvidence is what a suspend captured, which the resume carries back and

@@ -450,9 +450,16 @@ func TestAWorkspaceWhoseVMMVanishedNeedsRecovery(t *testing.T) {
 	ws = awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 	compute := ws.CurrentCompute
 
+	restarted := time.Now()
+
 	host.Restart()
 
 	ws = awaitWorkspace(t, s, ws.ID, workspace.StateNeedsRecovery)
+
+	// NOT ON THE FIRST ABSENCE: the second must be the grace (a second here) after it.
+	if waited := time.Since(restarted); waited < time.Second {
+		t.Fatalf("the vanished compute was released %s after its VMM went, inside the one-second grace", waited)
+	}
 
 	c, err := s.alloc.WorkspaceCompute(t.Context(), compute)
 	if err != nil {

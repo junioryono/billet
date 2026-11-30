@@ -2,10 +2,14 @@ WorkspaceResult.stopped tag omitempty
 WorkspaceResult.stopped bool
 WorkspaceResult.nothing_started tag omitempty
 WorkspaceResult.nothing_started bool
+WorkspaceResult.not_attempted tag omitempty
+WorkspaceResult.not_attempted bool
 WorkspaceResult.aborted tag omitempty
 WorkspaceResult.aborted bool
 WorkspaceResult.absent tag omitempty
 WorkspaceResult.absent bool
+WorkspaceResult.found tag omitempty
+WorkspaceResult.found bool
 WorkspaceResult.evidence tag omitempty
 WorkspaceResult.evidence pointer
 WorkspaceResult.evidence.deployment string

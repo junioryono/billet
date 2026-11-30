@@ -61,12 +61,15 @@ var workspaceTransitions = map[workspace.State][]workspace.State{
 // computeTransitions is the compute lease's state machine. Gone and refused end its
 // charge and have no successors.
 var computeTransitions = map[workspace.Phase][]workspace.Phase{
-	workspace.PhasePlaced:    {workspace.PhaseLaunching, workspace.PhaseRefused, workspace.PhaseGone},
-	workspace.PhaseLaunching: {workspace.PhaseRunning, workspace.PhaseStopping, workspace.PhaseRefused, workspace.PhaseGone},
-	workspace.PhaseRunning:   {workspace.PhaseStopping, workspace.PhaseGone},
-	workspace.PhaseStopping:  {workspace.PhaseGone},
-	workspace.PhaseGone:      nil,
-	workspace.PhaseRefused:   nil,
+	workspace.PhasePlaced: {workspace.PhaseLaunching, workspace.PhaseRefused, workspace.PhaseGone},
+	// Launching goes back to placed only on a node's answer that it never asked its
+	// provider for anything (MarkComputeUnattempted).
+	workspace.PhaseLaunching: {workspace.PhasePlaced, workspace.PhaseRunning, workspace.PhaseStopping,
+		workspace.PhaseRefused, workspace.PhaseGone},
+	workspace.PhaseRunning:  {workspace.PhaseStopping, workspace.PhaseGone},
+	workspace.PhaseStopping: {workspace.PhaseGone},
+	workspace.PhaseGone:     nil,
+	workspace.PhaseRefused:  nil,
 }
 
 func workspaceMayMove(from, to workspace.State) bool {
@@ -186,9 +189,23 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			return err
 		}
 
+		// A GOLDEN NOT SHARED THROUGH ITS STORE IS RESTORED ONLY WHERE A COPY IS: a host
+		// of the same store that cannot fetch it would hold the workspace's charge in
+		// creating for good.
+		copies, err := q.ListGoldenCopies(ctx, golden.ID)
+		if err != nil {
+			return fmt.Errorf("alloc: list golden %s's copies: %w", golden.ID, err)
+		}
+
+		present := map[string]bool{}
+		for _, cp := range copies {
+			present[cp.Node] = workspace.CopyState(cp.State) == workspace.CopyPresent
+		}
+
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name]
+				return c.runs && n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
+					(golden.Shared || present[n.name])
 			})
 		if err != nil {
 			return err
@@ -413,9 +430,10 @@ type WorkspaceChange struct {
 	ID    string
 	Epoch int64
 	To    workspace.State
-	// KeepRequest leaves the outstanding request in place; otherwise it is cleared,
-	// because the move answers it.
-	KeepRequest    bool
+	// Answers is the request this move carries out, cleared when it is the one
+	// outstanding. Any other request is kept: a destroy recorded while a start or a
+	// suspend was in flight outlives that operation's end.
+	Answers        workspace.Request
 	CurrentCompute *string
 	VolumeHolder   *string
 	Recovery       *string
@@ -444,7 +462,7 @@ func (a *Allocator) moveWorkspaceTx(ctx context.Context, q state.WriteOps, ch Wo
 	}
 
 	p := setStateParams(ws, ch.To, a.now())
-	if ch.KeepRequest {
+	if ch.Answers == workspace.RequestNone || ws.Request != ch.Answers {
 		p.Request = string(ws.Request)
 	}
 
@@ -514,8 +532,17 @@ func (a *Allocator) MarkComputeLaunching(ctx context.Context, id string, epoch i
 			return nil
 		}
 
-		// ASKED AGAIN OF ANOTHER PROCESS, after the one that took it was replaced: the
-		// new process is the one whose answer about it is recorded from now on.
+		// A GOLDEN BUILD STAYS WITH THE PROCESS IT WAS HANDED TO: its evidence is
+		// accepted only from that process, and another that found its VMM running would
+		// vouch for compute it never started.
+		if c.Phase == workspace.PhaseLaunching && c.Kind == workspace.KindGoldenBuild && c.HolderIncarnation != "" {
+			return fmt.Errorf("%w: golden build %s was handed to process %s, not %s", ErrEvidenceRefused, id,
+				c.HolderIncarnation, incarnation)
+		}
+
+		// A WORKSPACE'S START ASKED AGAIN OF ANOTHER PROCESS, after the one that took it
+		// was replaced: the new process is the one whose answer about it is recorded
+		// from now on.
 		if c.Phase != workspace.PhaseLaunching && !computeMayMove(c.Phase, workspace.PhaseLaunching) {
 			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseLaunching)
 		}
@@ -528,6 +555,17 @@ func (a *Allocator) MarkComputeLaunching(ctx context.Context, id string, epoch i
 	})
 
 	return next, err
+}
+
+// MarkComputeUnattempted records a start the node declined before asking its provider
+// for anything, which proves nothing began: the compute goes back to placed, still
+// charged, to be started again. A resume's generation stays claimed for it.
+func (a *Allocator) MarkComputeUnattempted(ctx context.Context, id string, epoch int64) error {
+	_, err := a.moveCompute(ctx, id, epoch, workspace.PhasePlaced, func(c *workspace.Compute) {
+		c.HolderIncarnation, c.LaunchedAt = "", ""
+	})
+
+	return err
 }
 
 // MarkComputeRunning records that the compute's host said it runs.
@@ -609,16 +647,14 @@ func (a *Allocator) MarkComputeGone(ctx context.Context, id string, epoch int64,
 			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseGone)
 		}
 
+		// AN OPERATOR'S ASSERTION COUNTS ONLY FOR A HOST AN OPERATOR DECOMMISSIONED, the
+		// one case a proof can never arrive for. Not for one that is merely not live: a
+		// control-plane start marks every host not live until it registers again, which
+		// is could-not-tell. A decommission does not wait on workspace computes, so it is
+		// the way out for a machine that never comes back.
 		if proof == workspace.ProofOperatorForced {
-			at, err := q.ReadNodeDecommissionedAt(ctx, c.Node)
-
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-			case err != nil:
-				return fmt.Errorf("alloc: read whether %s was decommissioned: %w", c.Node, err)
-			case at == "":
-				return fmt.Errorf("%w: host %s is still in the fleet; an operator may assert a compute "+
-					"gone only on a host it has decommissioned", ErrNoProof, c.Node)
+			if err := operatorMayAssertTx(ctx, q, c.Node); err != nil {
+				return err
 			}
 		}
 
@@ -630,6 +666,26 @@ func (a *Allocator) MarkComputeGone(ctx context.Context, id string, epoch int64,
 
 		return a.afterComputeEndedTx(ctx, q, c)
 	})
+}
+
+// operatorMayAssertTx refuses an operator's assertion that a compute is gone unless
+// its host was decommissioned. A host the ledger cannot read is could-not-tell.
+func operatorMayAssertTx(ctx context.Context, q state.ReadOps, node string) error {
+	at, err := q.ReadNodeDecommissionedAt(ctx, node)
+
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%w: host %s is not one this deployment registered, so nothing says it is gone",
+			ErrNoProof, node)
+	case err != nil:
+		return fmt.Errorf("alloc: read whether %s was decommissioned: %w", node, err)
+	case at == "":
+		return fmt.Errorf("%w: host %s is still in the fleet; an operator may assert a compute gone only on a "+
+			"host it has decommissioned (`billet decommission`, which a workspace compute does not hold back)",
+			ErrNoProof, node)
+	}
+
+	return nil
 }
 
 // afterComputeEndedTx carries what a compute's end decides, in the transaction that
@@ -718,7 +774,8 @@ func (a *Allocator) afterComputeEndedTx(ctx context.Context, q state.WriteOps, c
 
 	case ws.State == workspace.StateSuspending && eligible != "":
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
-			To: workspace.StateSuspended, CurrentCompute: &none, VolumeHolder: &eligible})
+			To: workspace.StateSuspended, CurrentCompute: &none, VolumeHolder: &eligible,
+			Answers: workspace.RequestSuspend})
 
 	case ws.State == workspace.StateCreating && c.Phase == workspace.PhaseRefused:
 		// A RESTORE THAT PROVABLY NEVER STARTED leaves a workspace that never ran.
@@ -843,7 +900,7 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 		}
 
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
-			To: workspace.StateSuspending, KeepRequest: true})
+			To: workspace.StateSuspending})
 	})
 
 	return gen, err
@@ -920,7 +977,8 @@ func (a *Allocator) AbortSuspend(ctx context.Context, id string, epoch int64, ge
 		}
 
 		if resumed {
-			return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch, To: workspace.StateRunning})
+			return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch, To: workspace.StateRunning,
+				Answers: workspace.RequestSuspend})
 		}
 
 		reason := "a suspend failed and the original VMM was not proved resumed: " + boundDetail(detail)
@@ -984,17 +1042,37 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 			return err
 		}
 
-		// ON THE HOST THAT HOLDS THE GENERATION: a suspension's memory is confidential
-		// and lives where it was captured.
+		// ON THE HOST THAT HOLDS THE GENERATION, and only while it is still one that can
+		// load it: its provider, its store and its fingerprint for the golden's image,
+		// asked under its current registration, the generation's exactly. Checked
+		// before the claim, so a host reconfigured under a suspension leaves the
+		// generation eligible rather than claimed and unloadable.
+		fingerprints, err := q.ListNodeFingerprintsFor(ctx, golden.Image)
+		if err != nil {
+			return fmt.Errorf("alloc: read the hosts' fingerprints for %s: %w", golden.Image, err)
+		}
+
+		matches := false
+
+		for _, f := range fingerprints {
+			if f.Node == gen.Node && gen.Evidence.Fingerprint != "" && f.Fingerprint == gen.Evidence.Fingerprint {
+				matches = true
+			}
+		}
+
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
-			func(n nodeRow, c workspaceCaps) bool { return c.runs && n.name == gen.Node })
+			func(n nodeRow, c workspaceCaps) bool {
+				return matches && c.runs && n.name == gen.Node && n.provider == golden.Provider &&
+					c.store == gen.StoreID
+			})
 		if err != nil {
 			return err
 		}
 
 		if !ok {
-			return fmt.Errorf("%w to resume workspace %s: host %s, which holds its generation, does not "+
-				"have %d vCPU and %s free or does not run workspaces now", ErrNoCapacity, ws.ID, gen.Node,
+			return fmt.Errorf("%w to resume workspace %s: host %s, which holds its generation, does not have "+
+				"%d vCPU and %s free, does not run workspaces now, or is no longer a host that can load it "+
+				"(its provider, store or fingerprint changed)", ErrNoCapacity, ws.ID, gen.Node,
 				golden.VCPU, golden.Memory)
 		}
 
@@ -1017,7 +1095,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 		gen.State, gen.ClaimedBy = workspace.GenerationClaimed, computeID
 
 		compute = workspace.Compute{
-			ID: computeID, Kind: workspace.KindWorkspace, WorkspaceID: ws.ID, GenerationID: gen.ID,
+			ID: computeID, Kind: workspace.KindWorkspace, WorkspaceID: ws.ID, GoldenID: golden.ID, GenerationID: gen.ID,
 			Node: node, Site: site, Provider: golden.Provider, StoreID: gen.StoreID,
 			VCPU: cost.vcpu, Memory: cost.memory, Phase: workspace.PhasePlaced, CreatedAt: ts(a.now()),
 		}
@@ -1027,7 +1105,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 		}
 
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
-			To: workspace.StateResuming, KeepRequest: true, CurrentCompute: &computeID, VolumeHolder: &computeID})
+			To: workspace.StateResuming, CurrentCompute: &computeID, VolumeHolder: &computeID})
 	})
 
 	return compute, gen, err
@@ -1067,7 +1145,8 @@ func (a *Allocator) FinishStart(ctx context.Context, id string, epoch int64, com
 			}
 		}
 
-		if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch, To: workspace.StateRunning}); err != nil {
+		if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch, To: workspace.StateRunning,
+			Answers: workspace.RequestResume}); err != nil {
 			return err
 		}
 
@@ -1109,7 +1188,7 @@ func (a *Allocator) BeginDestroy(ctx context.Context, id string, epoch int64) er
 		}
 
 		if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch,
-			To: workspace.StateDestroying, KeepRequest: true}); err != nil {
+			To: workspace.StateDestroying}); err != nil {
 			return err
 		}
 
@@ -1142,7 +1221,7 @@ func (a *Allocator) FinishDestroy(ctx context.Context, id string, epoch int64) e
 		none := ""
 
 		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: id, Epoch: epoch,
-			To: workspace.StateDestroyed, CurrentCompute: &none})
+			To: workspace.StateDestroyed, CurrentCompute: &none, Answers: workspace.RequestDestroy})
 	})
 }
 
@@ -1302,6 +1381,45 @@ func (a *Allocator) Workspaces(ctx context.Context, includeEnded bool, limit int
 	})
 
 	return out, err
+}
+
+// OpenWorkspaces is every open workspace, oldest first, unbounded: the controller's
+// work set.
+func (a *Allocator) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {
+	var out []workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListOpenWorkspaces(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the open workspaces: %w", err)
+		}
+
+		for i := range rows {
+			out = append(out, workspaceFrom(rows[i]))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
+// NodeDecommissioned reports whether an operator took a host out of the fleet.
+func (a *Allocator) NodeDecommissioned(ctx context.Context, node string) (bool, error) {
+	var gone bool
+
+	err := a.db.View(ctx, func(tx querier) error {
+		at, err := state.ReadQueries(tx).ReadNodeDecommissionedAt(ctx, node)
+		if err != nil {
+			return fmt.Errorf("alloc: read whether %s was decommissioned: %w", node, err)
+		}
+
+		gone = at != ""
+
+		return nil
+	})
+
+	return gone, err
 }
 
 // WorkspaceCompute reads one compute lease.

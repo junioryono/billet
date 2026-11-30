@@ -806,3 +806,75 @@ func launchedAndRunning(t *testing.T, a *Allocator, id string, epoch int64, hold
 
 	return epoch
 }
+
+// AN OPERATOR MAY ASSERT A COMPUTE GONE ONLY ON A HOST IT DECOMMISSIONED, and a
+// workspace compute does not hold that decommission back: the way out for a machine
+// lost for good. A host merely not live is could-not-tell, since a control-plane start
+// marks every host so.
+func TestAnOperatorMayAssertGoneOnlyOnADecommissionedHost(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	_, c := runningWorkspace(t, a, g, "lost-host")
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofOperatorForced, "ops"); !errors.Is(err, ErrNoProof) {
+		t.Fatalf("an assertion about a host in contact answered %v, want ErrNoProof", err)
+	}
+
+	if err := a.NodeGone(ctx, wsHost, epoch); err != nil {
+		t.Fatalf("NodeGone: %v", err)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofOperatorForced, "ops"); !errors.Is(err, ErrNoProof) {
+		t.Fatalf("an assertion about a host merely not live answered %v, want ErrNoProof", err)
+	}
+
+	if _, err := a.Decommission(ctx, DecommissionRequest{Node: wsHost, Actor: "ops", Force: true}); err != nil {
+		t.Fatalf("a decommission held back by a workspace compute alone: %v", err)
+	}
+
+	if u := usedOf(t, a); u.VCPU != g.VCPU {
+		t.Fatalf("a decommission released the workspace's charge: %d vCPU charged, want %d", u.VCPU, g.VCPU)
+	}
+
+	if err := a.MarkComputeGone(ctx, c.ID, c.Epoch, workspace.ProofOperatorForced, "ops"); err != nil {
+		t.Fatalf("an assertion about a decommissioned host: %v", err)
+	}
+
+	if got, err := a.WorkspaceCompute(ctx, c.ID); err != nil || got.GoneProof != workspace.ProofOperatorForced ||
+		got.Operator != "ops" {
+		t.Fatalf("the compute was released as %+v (%v), want the operator's assertion recorded", got, err)
+	}
+
+	if u := usedOf(t, a); u.VCPU != 0 {
+		t.Fatalf("after the assertion the deployment charges %d vCPU", u.VCPU)
+	}
+}
+
+// A DESTROY RECORDED WHILE A START IS IN FLIGHT OUTLIVES THE START: finishing it
+// clears only the request it answered, and a start answers none.
+func TestADestroyRecordedMidStartSurvivesTheStart(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := createWorkspace(t, a, g, "mid-start")
+
+	launchedAndRunning(t, a, c.ID, c.Epoch, wsHolder)
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if err := a.FinishStart(ctx, ws.ID, ws.Epoch, c.ID); err != nil {
+		t.Fatalf("FinishStart: %v", err)
+	}
+
+	if got := wsOf(t, a, ws.ID); got.State != workspace.StateRunning || got.Request != workspace.RequestDestroy {
+		t.Fatalf("finishing the start left the workspace %s with request %q, want running with the destroy kept",
+			got.State, got.Request)
+	}
+}

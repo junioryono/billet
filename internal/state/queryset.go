@@ -264,6 +264,7 @@ type ReadOps interface {
 	ListOpenWorkspaceComputeIDsOn(ctx context.Context, node string) ([]ledgerdb.ListOpenWorkspaceComputeIDsOnRow, error)
 	ListOpenWorkspaceComputes(ctx context.Context) ([]ledgerdb.WorkspaceCompute, error)
 	ListOpenWorkspaceViews(ctx context.Context) ([]ledgerdb.WorkspaceView, error)
+	ListOpenWorkspaces(ctx context.Context) ([]ledgerdb.Workspace, error)
 	ListUnsettledGoldens(ctx context.Context) ([]ledgerdb.Golden, error)
 	ListWorkspaceComputesOf(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceCompute, error)
 	ListWorkspaceGenerations(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceGeneration, error)
@@ -474,6 +475,7 @@ type WriteOps interface {
 	ClearWorkspaceIdleWarning(ctx context.Context, id string) error
 	CompleteWorkspaceGeneration(ctx context.Context, arg ledgerdb.CompleteWorkspaceGenerationParams) (int64, error)
 	InsertGolden(ctx context.Context, arg ledgerdb.InsertGoldenParams) error
+	MarkGoldenShared(ctx context.Context, id string) error
 	InsertWorkspace(ctx context.Context, arg ledgerdb.InsertWorkspaceParams) error
 	InsertWorkspaceCompute(ctx context.Context, arg ledgerdb.InsertWorkspaceComputeParams) error
 	InsertWorkspaceGeneration(ctx context.Context, arg ledgerdb.InsertWorkspaceGenerationParams) error

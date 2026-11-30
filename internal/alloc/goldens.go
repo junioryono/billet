@@ -254,6 +254,13 @@ func (a *Allocator) PublishGolden(ctx context.Context, id string) error {
 	})
 }
 
+// MarkGoldenShared records a golden made fetchable through its store.
+func (a *Allocator) MarkGoldenShared(ctx context.Context, id string) error {
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		return state.WriteQueries(tx).MarkGoldenShared(ctx, id)
+	})
+}
+
 // FailGolden records a build that will not publish: one whose capture failed, or
 // whose evidence was refused. Its builder is stopped and released on its own proof.
 func (a *Allocator) FailGolden(ctx context.Context, id string, from workspace.GoldenState, detail string) error {
@@ -278,9 +285,10 @@ func (a *Allocator) BeginGoldenRemoval(ctx context.Context, id string) error {
 			return fmt.Errorf("alloc: count what holds golden %s: %w", id, err)
 		}
 
-		if holders.Computes > 0 || holders.Creating > 0 {
-			return fmt.Errorf("%w: golden %s is still held by %d running restores and %d workspaces "+
-				"starting from it", ErrWorkspaceRefused, id, holders.Computes, holders.Creating)
+		if holders.Computes > 0 || holders.Creating > 0 || holders.Generations > 0 {
+			return fmt.Errorf("%w: golden %s is still held by %d running restores, %d workspaces starting from "+
+				"it and %d suspensions of its workspaces", ErrWorkspaceRefused, id, holders.Computes,
+				holders.Creating, holders.Generations)
 		}
 
 		return setGoldenTx(ctx, q, a, id, workspace.GoldenRetired, workspace.GoldenRemoving, "")
@@ -547,7 +555,7 @@ func goldenFrom(r ledgerdb.Golden) workspace.Golden {
 	return workspace.Golden{
 		ID: r.ID, Scope: r.Scope, Image: r.Image, VCPU: int(r.Vcpu), Memory: config.ByteSize(r.Memory),
 		Provider: config.ProviderKind(r.Provider), BuilderCompute: r.BuilderCompute, Node: r.Node,
-		StoreID: r.StoreID, Snapshot: r.Snapshot, State: workspace.GoldenState(r.State),
+		StoreID: r.StoreID, Snapshot: r.Snapshot, State: workspace.GoldenState(r.State), Shared: r.Shared == 1,
 		RequestedBy: r.RequestedBy, CreatedAt: r.CreatedAt, PublishedAt: r.PublishedAt,
 		RetiredAt: r.RetiredAt, RemovedAt: r.RemovedAt, Detail: r.Detail,
 		Evidence: workspace.GoldenEvidence{

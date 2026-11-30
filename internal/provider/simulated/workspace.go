@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -481,7 +482,19 @@ func (p *Provider) ReleaseView(_ context.Context, from provider.CheckoutView) er
 	p.host.mu.Lock()
 	defer p.host.mu.Unlock()
 
-	delete(p.host.views, from.Snap)
+	if from.Snap != "" {
+		delete(p.host.views, from.Snap)
+
+		return nil
+	}
+
+	// NO SNAPSHOT NAMED: the view is released by its id, as a view whose answer was
+	// lost is.
+	for snap := range p.host.views {
+		if strings.HasSuffix(snap, "@view-"+from.ID) {
+			delete(p.host.views, snap)
+		}
+	}
 
 	return nil
 }

@@ -1,8 +1,10 @@
 {
   "stopped": true,
   "nothing_started": true,
+  "not_attempted": true,
   "aborted": true,
   "absent": true,
+  "found": true,
   "evidence": {
     "deployment": "WorkspaceResult.evidence.deployment",
     "builder": "WorkspaceResult.evidence.builder",

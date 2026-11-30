@@ -31,6 +31,17 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
  ORDER BY created_at DESC, id
  LIMIT CAST(@max_rows AS BIGINT);
 
+-- name: ListOpenWorkspaces :many
+-- Every open workspace, oldest first, unbounded: the controller's whole work set, which
+-- no listing's bound may define.
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at
+  FROM workspaces
+ WHERE state NOT IN ('destroyed', 'failed')
+ ORDER BY created_at, id;
+
 -- name: CountOpenWorkspacesOfOwner :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
  WHERE organisation = @organisation AND owner = @owner AND state NOT IN ('destroyed', 'failed');

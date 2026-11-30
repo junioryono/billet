@@ -30,10 +30,14 @@ CommandResult.workspace.stopped tag omitempty
 CommandResult.workspace.stopped bool
 CommandResult.workspace.nothing_started tag omitempty
 CommandResult.workspace.nothing_started bool
+CommandResult.workspace.not_attempted tag omitempty
+CommandResult.workspace.not_attempted bool
 CommandResult.workspace.aborted tag omitempty
 CommandResult.workspace.aborted bool
 CommandResult.workspace.absent tag omitempty
 CommandResult.workspace.absent bool
+CommandResult.workspace.found tag omitempty
+CommandResult.workspace.found bool
 CommandResult.workspace.evidence tag omitempty
 CommandResult.workspace.evidence pointer
 CommandResult.workspace.evidence.deployment string

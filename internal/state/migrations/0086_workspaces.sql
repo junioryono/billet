@@ -29,7 +29,9 @@
 -- per workspace, and `eligible` is written only once its source compute is proved
 -- gone. goldens is a golden's ledger record, the manifest every restore carries back
 -- to the node (#508): the evidence the node holding the golden-build compute reported
--- for it, accepted from that node alone. golden_copies is where each golden is
+-- for it, accepted from that node alone; `shared` records that the golden was made
+-- fetchable through its store, until which only a host holding a copy restores it.
+-- golden_copies is where each golden is
 -- published, which removal and the reclaim sweep read; workspace_views is the
 -- immutable view of a checkout a fork copies from; node_fingerprints is each host's
 -- compatibility fingerprint for an image, which a restore must match exactly.
@@ -172,6 +174,7 @@ CREATE TABLE goldens (
     state_digest TEXT NOT NULL DEFAULT '',
     memory_digest TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL,
+    shared INTEGER NOT NULL DEFAULT 0 CHECK (shared IN (0, 1)),
     requested_by TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     published_at TEXT NOT NULL DEFAULT '',

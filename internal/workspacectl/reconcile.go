@@ -55,7 +55,23 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 	}
 
 	switch b.Phase {
-	case workspace.PhasePlaced, workspace.PhaseLaunching:
+	case workspace.PhaseLaunching:
+		// A BUILD HANDED TO A PROCESS SINCE REPLACED IS NEVER HANDED TO ANOTHER: its
+		// evidence is accepted only from the process that took its launch, and a
+		// replacement that found that VMM running would vouch for compute it never
+		// started. The golden fails, and its builder is stopped on proof.
+		if target, ok := c.wire.WorkspaceTargetOf(b.Node); ok && b.HolderIncarnation != "" &&
+			target.Incarnation != b.HolderIncarnation {
+			return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+				"the node process its launch was handed to was replaced before the launch was answered")
+		}
+
+		_, err := c.launch(ctx, b, nodeapi.CommandGoldenBuild,
+			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
+
+		return err
+
+	case workspace.PhasePlaced:
 		_, err := c.launch(ctx, b, nodeapi.CommandGoldenBuild,
 			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
 
@@ -127,9 +143,11 @@ func (c *Controller) publish(ctx context.Context, g workspace.Golden) error {
 			}, nodeplane.WorkspaceDispatch{})
 			if err != nil || !res.OK {
 				// SHARING ONLY LETS ANOTHER HOST FETCH IT: the golden is restorable where
-				// it was captured either way.
-				c.log.Warn("could not share a golden through its store; only its own host restores it",
-					"golden", g.ID, "error", resultErr(res, err))
+				// it was captured either way, and only there until a later share succeeds.
+				c.log.Warn("could not share a golden through its store; only its own host restores it until a "+
+					"later pass shares it", "golden", g.ID, "error", resultErr(res, err))
+			} else if err := c.alloc.MarkGoldenShared(ctx, g.ID); err != nil {
+				return err
 			}
 		}
 
@@ -226,7 +244,7 @@ func (c *Controller) storeNode(ctx context.Context, store string) (string, bool)
 
 // workspaces carries every open workspace's explicit request one step further.
 func (c *Controller) workspaces(ctx context.Context) error {
-	open, err := c.alloc.Workspaces(ctx, false, 4096)
+	open, err := c.alloc.OpenWorkspaces(ctx)
 	if err != nil {
 		return err
 	}
@@ -402,7 +420,20 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 
 	for node, ids := range byNode {
 		if _, ok := c.wire.WorkspaceTargetOf(node); !ok {
-			return nil
+			// A HOST AN OPERATOR DECOMMISSIONED TOOK ITS GENERATIONS WITH IT: they were
+			// files on it, and it is gone on the operator's word. The volume lives in the
+			// store, so another host of that store discards it.
+			gone, err := c.alloc.NodeDecommissioned(ctx, node)
+			if err != nil || !gone {
+				return err
+			}
+
+			other, ok := c.storeNode(ctx, computes[len(computes)-1].StoreID)
+			if !ok {
+				return nil
+			}
+
+			node, ids = other, nil
 		}
 
 		res, _, err := c.ask(ctx, node, nodeapi.CommandWorkspaceDiscard, nodeapi.WorkspaceCommand{
@@ -442,13 +473,13 @@ func (c *Controller) computes(ctx context.Context) error {
 }
 
 func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
-	if cmp.Phase == workspace.PhaseRunning {
-		if gone, err := c.presence(ctx, cmp); err != nil || gone {
-			return err
-		}
-	}
-
 	if cmp.Kind == workspace.KindGoldenBuild {
+		if cmp.Phase == workspace.PhaseRunning {
+			if gone, err := c.presence(ctx, cmp); err != nil || gone {
+				return err
+			}
+		}
+
 		g, err := c.alloc.Golden(ctx, cmp.GoldenID)
 		if err != nil {
 			return err
@@ -464,6 +495,15 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
 	if err != nil {
 		return err
+	}
+
+	// A SUSPENDING WORKSPACE'S VMM IS THE SUSPEND'S TO PROVE GONE: its generation is
+	// made eligible by the proof the suspend's own answer carries, and an absence
+	// proved here would invalidate a generation written but not yet acknowledged.
+	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending {
+		if gone, err := c.presence(ctx, cmp); err != nil || gone {
+			return err
+		}
 	}
 
 	switch {
@@ -487,6 +527,15 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 
 	if cmp.Phase != workspace.PhasePlaced && cmp.Phase != workspace.PhaseLaunching {
 		return nil
+	}
+
+	// A RESUME IS NEVER SENT TWICE. One sent before may have begun loading its
+	// generation even though its answer was lost, and a generation runs at most once,
+	// so the host is asked only whether the VMM runs: if it does, the resume
+	// succeeded; if it positively does not, the VMM is stopped and released on proof
+	// and the workspace needs recovery, its generation used.
+	if ws.State == workspace.StateResuming && cmp.Phase == workspace.PhaseLaunching {
+		return c.resumeAnswerLost(ctx, ws, cmp)
 	}
 
 	body := nodeapi.WorkspaceCommand{
@@ -608,6 +657,33 @@ func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool,
 	return true, c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
 }
 
+// resumeAnswerLost settles a resume whose answer never came back, without sending it
+// again.
+func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		return nil
+	}
+
+	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+	if err != nil || !res.OK {
+		return resultErr(res, err)
+	}
+
+	if !res.Workspace.Found {
+		c.log.Warn("a resume's answer was lost and its VMM is not running; it is not sent again, and the "+
+			"workspace needs recovery", "workspace", ws.ID, "compute", cmp.ID)
+
+		return c.stop(ctx, cmp)
+	}
+
+	if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
+		return err
+	}
+
+	return c.alloc.FinishStart(ctx, ws.ID, ws.Epoch, cmp.ID)
+}
+
 // ensureGolden makes sure a host holds a golden before a restore of it is asked
 // there: published where it was captured, fetched elsewhere on the same store.
 func (c *Controller) ensureGolden(ctx context.Context, node string, g workspace.Golden) (bool, error) {
@@ -661,8 +737,13 @@ func (c *Controller) forkView(ctx context.Context, ws workspace.Workspace) (work
 		return view, false, err
 	}
 
+	// A SOURCE THAT STOPPED BEFORE ITS VIEW WAS TAKEN LEAVES A FORK THAT CANNOT BE
+	// FINISHED, which is destroyed on a request recorded in its name. The view stays
+	// pending until its host releases it by id, since an earlier ask may have taken
+	// it with its answer lost.
 	if source.Phase != workspace.PhaseRunning {
-		return view, false, c.alloc.InvalidateView(ctx, view.ID)
+		return view, false, c.alloc.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy,
+			"billet: its fork's source stopped before its view was taken")
 	}
 
 	if _, ok := c.wire.WorkspaceTargetOf(source.Node); !ok {
@@ -711,15 +792,13 @@ func (c *Controller) views(ctx context.Context) error {
 			continue
 		}
 
-		if v.State == workspace.ViewTaking {
-			errs = append(errs, c.alloc.InvalidateView(ctx, v.ID))
-
-			continue
-		}
-
 		if _, ok := c.wire.WorkspaceTargetOf(v.Node); !ok {
 			continue
 		}
+
+		// A VIEW STILL BEING TAKEN MAY EXIST ON ITS HOST although its answer was lost,
+		// so it is released by its id, with no snapshot named, and recorded released
+		// only on the host's answer.
 
 		res, _, err := c.ask(ctx, v.Node, nodeapi.CommandWorkspaceReleaseView, nodeapi.WorkspaceCommand{
 			Workspace: v.WorkspaceID, View: v.ID, ViewWorkspace: v.WorkspaceID, ViewSnap: v.Snap,
@@ -730,7 +809,7 @@ func (c *Controller) views(ctx context.Context) error {
 			continue
 		}
 
-		errs = append(errs, c.alloc.ReleaseView(ctx, v.ID, workspace.ViewReady))
+		errs = append(errs, c.alloc.ReleaseView(ctx, v.ID, v.State))
 	}
 
 	return errors.Join(errs...)

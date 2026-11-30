@@ -164,6 +164,10 @@ type WorkspaceResult struct {
 	// NothingStarted says a failed launch, resume or fork proved no VMM exists for
 	// its compute, which is the only answer that may release one never started.
 	NothingStarted bool `json:"nothing_started,omitempty"`
+	// NotAttempted says the node refused the start before asking its provider for
+	// anything (draining, or unable to run a workspace now): nothing began, and the
+	// start may be asked again later. A resume answered so keeps its generation.
+	NotAttempted bool `json:"not_attempted,omitempty"`
 	// Aborted says a failed suspend was undone and the original VMM runs on.
 	Aborted bool `json:"aborted,omitempty"`
 	// Absent says a golden is not published on the host (provider.ErrGoldenAbsent).
