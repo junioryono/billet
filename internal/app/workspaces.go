@@ -1,0 +1,121 @@
+package app
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"time"
+
+	"github.com/junioryono/billet/internal/alerts"
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacectl"
+)
+
+// newWorkspaceController is the controller's workspace and golden controller
+// (ADR-017), over the node wire this controller serves. It is built whether or not
+// server.workspaces is configured: a deployment that stopped configuring it still
+// has computes charged until each is proved gone, and only this settles them.
+func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodeplane.Plane, deployment string,
+	steering *Steering,
+) (*workspacectl.Controller, error) {
+	var block *config.WorkspacesConfig
+	if cfg.Server != nil {
+		block = cfg.Server.Workspaces
+	}
+
+	opts := []workspacectl.Option{workspacectl.WithNotifier(alertNotifier{cfg: cfg, log: slog.Default()})}
+	if steering != nil {
+		opts = append(opts, steering.Workspaces...)
+	}
+
+	return workspacectl.New(a, plane, block, deployment, slog.Default(), opts...)
+}
+
+// alertNotifier sends a workspace's idle warning to every destination server.alerts
+// names. Best effort, as the controller treats it: the warning is recorded first.
+type alertNotifier struct {
+	cfg *config.Config
+	log *slog.Logger
+}
+
+func (n alertNotifier) NotifyIdle(ctx context.Context, w alloc.IdleWorkspace, since, now time.Time) error {
+	if n.cfg.Server == nil || n.cfg.Server.Alerts == nil {
+		return nil
+	}
+
+	notice := alerts.NewWorkspaceIdleNotice(w.ID, w.Name, w.Owner, w.Organisation, w.Repository, since, now)
+
+	var errs []error
+
+	for i := range n.cfg.Server.Alerts.Destinations {
+		d := &n.cfg.Server.Alerts.Destinations[i]
+
+		sender, err := AlertSender(d, os.Getenv)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("destination %s: %w", d.Name, err))
+
+			continue
+		}
+
+		body, err := notice.Render(d.Kind)
+		if err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+
+		if err := sender.Send(ctx, body); err != nil {
+			errs = append(errs, fmt.Errorf("destination %s: %w", d.Name, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// NodeWorkspaceCapability is what a node tells its control plane it can do with
+// workspaces: whether its provider runs them now, whether it builds goldens, and the
+// store its goldens share through. Nil is nothing, which is every backend but those
+// that implement the capabilities; and a Firecracker host runs no workspace until
+// its network namespace and restore barrier exist (WorkspaceReady).
+func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog.Logger) *nodeapi.WorkspaceCapability {
+	var c nodeapi.WorkspaceCapability
+
+	store, ok := p.(provider.GoldenStore)
+	if !ok {
+		return nil
+	}
+
+	id, err := store.StoreID(ctx)
+	if err != nil || id == "" {
+		log.Warn("this node's golden store cannot say what it is, so it builds and runs no workspace",
+			"error", err)
+
+		return nil
+	}
+
+	c.Store = id
+
+	_, captures := p.(provider.GoldenCapturer)
+	_, fingerprints := p.(provider.HostFingerprinter)
+	c.Builds = captures && fingerprints
+
+	if host, ok := p.(provider.WorkspaceHost); ok {
+		if err := host.WorkspaceReady(); err != nil {
+			log.Info("this node runs no workspace yet", "reason", err)
+		} else {
+			c.Runs = fingerprints
+		}
+	}
+
+	if !c.Builds && !c.Runs {
+		return nil
+	}
+
+	return &c
+}

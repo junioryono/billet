@@ -140,6 +140,25 @@ func instanceOf(compute string) (string, error) {
 	return provider.InstanceName(compute), nil
 }
 
+// alreadyStarted reports whether a start asked again finds its instance running:
+// the control plane asks again whenever an answer was lost, and the instance it
+// asked for the first time is the answer. One found and not running is neither
+// started nor absent, and is refused as could-not-tell.
+func (r *Runner) alreadyStarted(ctx context.Context, name string) (bool, error) {
+	inst, found, err := r.provider.Find(ctx, name)
+
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("find %s: %w", name, err)
+	case !found:
+		return false, nil
+	case inst.Running:
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s exists and is not running, so it is neither started nor absent", name)
+	}
+}
+
 // nothingStarted asks the provider whether a start that failed left an instance,
 // and reports true only when it positively did not: a failed start does not prove
 // nothing started (Provider.Find).
@@ -167,6 +186,10 @@ func (r *Runner) goldenBuild(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 	if err := r.provider.Accepts(spec.Trust); err != nil {
 		out.NothingStarted = true
 
+		return err
+	}
+
+	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
 		return err
 	}
 
@@ -366,16 +389,23 @@ func (r *Runner) workspaceLaunch(
 		return errors.New("a workspace starts from a golden, and the command names none")
 	}
 
-	if r.power != nil {
-		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
+	started, err := r.alreadyStarted(ctx, name)
+	if err != nil {
+		return err
 	}
 
-	if _, err := host.LaunchWorkspace(ctx, workspaceSpec(name, cmd), cmd.Snapshot,
-		providerSnapshotEvidence(*cmd.Golden)); err != nil {
-		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
-		out.NothingStarted = r.nothingStarted(ctx, name)
+	if !started {
+		if r.power != nil {
+			r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
+		}
 
-		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
+		if _, err := host.LaunchWorkspace(ctx, workspaceSpec(name, cmd), cmd.Snapshot,
+			providerSnapshotEvidence(*cmd.Golden)); err != nil {
+			out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
+			out.NothingStarted = r.nothingStarted(ctx, name)
+
+			return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
+		}
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {
@@ -411,6 +441,10 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		out.NothingStarted = true
 
 		return errors.New("a resume names the generation it runs, and the command names none")
+	}
+
+	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
+		return err
 	}
 
 	if r.power != nil {

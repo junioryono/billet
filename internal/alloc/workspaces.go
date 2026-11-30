@@ -474,7 +474,9 @@ func (a *Allocator) MarkComputeLaunching(ctx context.Context, id string, epoch i
 			return nil
 		}
 
-		if !computeMayMove(c.Phase, workspace.PhaseLaunching) {
+		// ASKED AGAIN OF ANOTHER PROCESS, after the one that took it was replaced: the
+		// new process is the one whose answer about it is recorded from now on.
+		if c.Phase != workspace.PhaseLaunching && !computeMayMove(c.Phase, workspace.PhaseLaunching) {
 			return fmt.Errorf("%w: compute %s: %s -> %s", ErrBadTransition, id, c.Phase, workspace.PhaseLaunching)
 		}
 
@@ -662,17 +664,13 @@ func (a *Allocator) afterComputeEndedTx(ctx context.Context, q state.WriteOps, c
 		return err
 	}
 
-	charged, err := q.CountChargedComputesOfWorkspace(ctx, ws.ID)
-	if err != nil {
-		return fmt.Errorf("alloc: count the computes of %s: %w", ws.ID, err)
-	}
-
 	none := ""
 
 	switch {
-	case ws.State == workspace.StateDestroying && charged == 0:
-		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: ws.Epoch,
-			To: workspace.StateDestroyed, CurrentCompute: &none})
+	// A DELETION IS FINISHED BY FinishDestroy, once the workspace's storage is
+	// discarded too: the last compute's proof is not the end of what it holds.
+	case ws.State == workspace.StateDestroying:
+		return nil
 
 	case ws.CurrentCompute != c.ID:
 		return nil
@@ -1141,11 +1139,11 @@ func (a *Allocator) setView(ctx context.Context, id string, from, to workspace.V
 
 // RecordWorkspaceActivity records when a workspace was last seen doing something. An
 // observation: it decides no transition and stops nothing.
-func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at string) error {
+func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at time.Time) error {
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		if _, err := q.RecordWorkspaceActivity(ctx, ledgerdb.RecordWorkspaceActivityParams{ID: id, At: at}); err != nil {
+		if _, err := q.RecordWorkspaceActivity(ctx, ledgerdb.RecordWorkspaceActivityParams{ID: id, At: ts(at)}); err != nil {
 			return fmt.Errorf("alloc: record activity of %s: %w", id, err)
 		}
 
@@ -1157,24 +1155,29 @@ func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at s
 type IdleWorkspace struct {
 	ID, Owner, Organisation, Repository, Name string
 	// Since is when it was last seen used, or created.
-	Since string
+	Since time.Time
 }
 
 // DueIdleWarnings is every running workspace idle since before cutoff and not yet
 // warned. A warning recommends a suspension; it never makes one (ADR-017).
-func (a *Allocator) DueIdleWarnings(ctx context.Context, cutoff string) ([]IdleWorkspace, error) {
+func (a *Allocator) DueIdleWarnings(ctx context.Context, cutoff time.Time) ([]IdleWorkspace, error) {
 	var out []IdleWorkspace
 
 	err := a.db.View(ctx, func(tx querier) error {
-		rows, err := state.ReadQueries(tx).ListIdleWorkspaces(ctx, cutoff)
+		rows, err := state.ReadQueries(tx).ListIdleWorkspaces(ctx, ts(cutoff))
 		if err != nil {
 			return fmt.Errorf("alloc: list idle workspaces: %w", err)
 		}
 
 		for _, r := range rows {
-			since := r.LastActivityAt
-			if since == "" {
-				since = r.CreatedAt
+			stamp := r.LastActivityAt
+			if stamp == "" {
+				stamp = r.CreatedAt
+			}
+
+			since, err := time.Parse(timestampFormat, stamp)
+			if err != nil {
+				return fmt.Errorf("alloc: read when workspace %s was last used: %w", r.ID, err)
 			}
 
 			out = append(out, IdleWorkspace{ID: r.ID, Owner: r.Owner, Organisation: r.Organisation,

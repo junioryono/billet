@@ -355,6 +355,18 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
+        # A WORKSPACE'S WORDS ARE A LEAF, as a lease's are (ADR-017). The ledger
+        # writer, the node wire's controller and the node runtime all name a
+        # workspace through internal/workspace, so whatever it imported each of
+        # them would; it may use the standard library and internal/config.
+        workspace:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/workspace/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/config$
+
         # THE WORKLOAD FORMAT IS A FORMAT, NOT A LAYER (#526). `billet jobs export`
         # writes it from the ledger and the replay harness reads it, so whatever it
         # imported both sides would; it may use the standard library and
@@ -964,6 +976,8 @@ linters:
           msg: "Build the node client and its loop through internal/app (ADR-015)."
         - pattern: '^rollout\.NewCoordinator$'
           msg: "Build the rollout coordinator through internal/app (ADR-015)."
+        - pattern: '^workspacectl\.New$'
+          msg: "Build the workspace controller through internal/app (ADR-015)."
         - pattern: '^alloc\.New$'
           msg: "Build the allocator through internal/app (app.NewAllocator), which charges the control plane's own limits (ADR-015)."
         - pattern: '^state\.Open'
@@ -1079,6 +1093,11 @@ linters:
         linters:
           - forbidigo
         text: 'forbidden because "Build the node runtime through internal/app'
+
+      - path: (^|/)internal/(app|workspacectl)/[^/]+\.go$
+        linters:
+          - forbidigo
+        text: 'forbidden because "Build the workspace controller through internal/app'
 
       - path: (^|/)internal/(app|nodeclient)/[^/]+\.go$
         linters:

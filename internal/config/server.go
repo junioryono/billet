@@ -297,6 +297,9 @@ type ServerConfig struct {
 	// cancelled, ran or waited past a duration, or was disrupted. Absent, nothing is
 	// sent. See alerts.go.
 	Alerts *AlertsConfig `yaml:"alerts,omitempty"`
+	// Workspaces runs workspaces and goldens (ADR-017). Absent, this control plane
+	// runs neither. See workspaces.go.
+	Workspaces *WorkspacesConfig `yaml:"workspaces,omitempty"`
 }
 
 // MetricsConfig is one role's Prometheus endpoint: /metrics, and the Go

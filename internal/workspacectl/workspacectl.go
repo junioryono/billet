@@ -1,0 +1,392 @@
+// Package workspacectl is the control plane's workspace and golden controller
+// (ADR-017, #509): the requests an owner or an operator makes, and the reconciler
+// that carries each out over the node wire and records in the ledger only what a
+// node's answer proves.
+//
+// NOTHING HERE STOPS A WORKSPACE ON ITS OWN. A suspend, a resume and a deletion are
+// carried out only for an explicit request the ledger holds; idle time produces a
+// warning and a recommendation, never an action. And capacity a workspace holds
+// comes back only on a proof its compute is gone (alloc.MarkComputeGone).
+package workspacectl
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// Wire is the node wire as the controller uses it.
+type Wire interface {
+	WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bool)
+	WorkspaceCommand(ctx context.Context, node string, kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand,
+		fence nodeplane.WorkspaceDispatch) (nodeapi.CommandResult, string, error)
+}
+
+// The plane is the wire; this fails the build if it stops being one.
+var _ Wire = (*nodeplane.Plane)(nil)
+
+// Notifier tells a workspace's owner it has been idle. Best effort: a warning that
+// cannot be delivered is logged, and its record in the ledger stands.
+type Notifier interface {
+	NotifyIdle(ctx context.Context, idle alloc.IdleWorkspace, since, now time.Time) error
+}
+
+// ErrNotConfigured is a request to a control plane whose server.workspaces is absent.
+var ErrNotConfigured = errors.New("workspacectl: this control plane runs no workspaces " +
+	"(server.workspaces is not configured)")
+
+// Controller is the workspace and golden controller.
+type Controller struct {
+	alloc      *alloc.Allocator
+	wire       Wire
+	cfg        *config.WorkspacesConfig
+	deployment string
+	log        *slog.Logger
+	now        func() time.Time
+	notify     Notifier
+	every      time.Duration
+	sweepEvery time.Duration
+	lastSweep  time.Time
+}
+
+// Option configures a Controller.
+type Option func(*Controller)
+
+// WithNotifier delivers idle warnings.
+func WithNotifier(n Notifier) Option { return func(c *Controller) { c.notify = n } }
+
+// WithClock replaces the clock.
+func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
+
+// WithInterval sets how often the reconciler passes, and how often the reclaim sweep
+// runs inside a pass.
+func WithInterval(pass, sweep time.Duration) Option {
+	return func(c *Controller) { c.every, c.sweepEvery = pass, sweep }
+}
+
+// New builds the controller. cfg nil is a control plane that runs no workspaces:
+// every request is refused with ErrNotConfigured, and the reconciler still settles
+// what an earlier configuration left, because a charged compute is released only
+// on proof.
+func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment string, log *slog.Logger,
+	opts ...Option,
+) (*Controller, error) {
+	if a == nil || wire == nil {
+		return nil, errors.New("workspacectl: a controller needs the ledger and the node wire")
+	}
+
+	if strings.TrimSpace(deployment) == "" {
+		return nil, errors.New("workspacectl: a controller needs the deployment identity a golden's evidence names")
+	}
+
+	if log == nil {
+		log = slog.Default()
+	}
+
+	c := &Controller{
+		alloc: a, wire: wire, cfg: cfg, deployment: deployment, log: log, now: time.Now,
+		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
+	}
+
+	for _, opt := range opts {
+		opt(c)
+	}
+
+	return c, nil
+}
+
+// CreateRequest asks for a workspace.
+type CreateRequest struct {
+	Owner, Organisation, Repository, Name, GoldenID, By string
+}
+
+// Create records a workspace from a published golden, its first compute placed and
+// charged. The reconciler starts it.
+func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.Workspace, error) {
+	if c.cfg == nil {
+		return workspace.Workspace{}, ErrNotConfigured
+	}
+
+	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
+		Owner: req.Owner, Organisation: req.Organisation, Repository: req.Repository, Name: req.Name,
+		GoldenID: req.GoldenID, CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner,
+	})
+
+	return ws, err
+}
+
+// Fork records a fork of a running workspace for the same owner, on branch (empty
+// is billet/<name>).
+func (c *Controller) Fork(ctx context.Context, sourceID, name, branch, by string) (workspace.Workspace, error) {
+	if c.cfg == nil {
+		return workspace.Workspace{}, ErrNotConfigured
+	}
+
+	ws, _, _, err := c.alloc.ForkWorkspace(ctx, sourceID, name, branch, by, c.cfg.MaxPerOwner)
+
+	return ws, err
+}
+
+// Request records an explicit request that names a workspace.
+func (c *Controller) Request(ctx context.Context, id string, req workspace.Request, by string) error {
+	return c.alloc.RequestWorkspace(ctx, id, req, by)
+}
+
+// BuildGolden records a golden build of an allowed image within the configured
+// shape, its builder placed and charged. The reconciler builds it.
+func (c *Controller) BuildGolden(ctx context.Context, req alloc.GoldenBuildRequest) (workspace.Golden, error) {
+	if c.cfg == nil {
+		return workspace.Golden{}, ErrNotConfigured
+	}
+
+	if !c.cfg.AllowsGoldenImage(req.Image) {
+		return workspace.Golden{}, fmt.Errorf("%w: image %q is not in server.workspaces.golden_images",
+			alloc.ErrWorkspaceRefused, req.Image)
+	}
+
+	if err := c.cfg.FitsGoldenShape(req.VCPU, req.Memory); err != nil {
+		return workspace.Golden{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	g, _, err := c.alloc.RequestGoldenBuild(ctx, req)
+
+	return g, err
+}
+
+// RetireGolden stops new workspaces starting from a golden; it is removed once
+// nothing restored from it is still charged.
+func (c *Controller) RetireGolden(ctx context.Context, id string) error {
+	return c.alloc.RetireGolden(ctx, id)
+}
+
+// Run passes until ctx ends. A pass that fails is logged and the next one runs:
+// every step is asked again until what it waits on is proved.
+func (c *Controller) Run(ctx context.Context) error {
+	ticker := time.NewTicker(c.every)
+	defer ticker.Stop()
+
+	for {
+		if err := c.Pass(ctx); err != nil && ctx.Err() == nil {
+			c.log.Warn("a workspace pass did not finish; the next one carries on", "error", err)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+		}
+	}
+}
+
+// Pass carries every workspace and golden one step further, and answers every
+// failure it met.
+func (c *Controller) Pass(ctx context.Context) error {
+	var errs []error
+
+	errs = append(errs, c.fingerprints(ctx))
+	errs = append(errs, c.goldens(ctx))
+	errs = append(errs, c.workspaces(ctx))
+	errs = append(errs, c.computes(ctx))
+	errs = append(errs, c.views(ctx))
+	errs = append(errs, c.idle(ctx))
+
+	if c.lastSweep.IsZero() || c.now().Sub(c.lastSweep) >= c.sweepEvery {
+		if err := c.reclaimSweep(ctx); err != nil {
+			errs = append(errs, err)
+		} else {
+			c.lastSweep = c.now()
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// ask sends one command to a compute's host, fenced to the backend placement chose
+// and, when given, to one node process.
+func (c *Controller) ask(ctx context.Context, node string, kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand,
+	fence nodeplane.WorkspaceDispatch,
+) (nodeapi.CommandResult, string, error) {
+	res, incarnation, err := c.wire.WorkspaceCommand(ctx, node, kind, body, fence)
+	if err != nil {
+		return res, incarnation, fmt.Errorf("%s on %s: %w", kind, node, err)
+	}
+
+	if res.Workspace == nil {
+		res.Workspace = &nodeapi.WorkspaceResult{}
+	}
+
+	return res, incarnation, nil
+}
+
+// fingerprints asks every host that may run a golden's workspaces its fingerprint for
+// the golden's image, under its current registration, once.
+func (c *Controller) fingerprints(ctx context.Context) error {
+	goldens, err := c.alloc.Goldens(ctx, false, 256)
+	if err != nil {
+		return err
+	}
+
+	nodes, err := c.alloc.WorkspaceNodes(ctx)
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+
+	for _, g := range goldens {
+		if g.State != workspace.GoldenPublished {
+			continue
+		}
+
+		known, err := c.alloc.NodeFingerprints(ctx, g.Image)
+		if err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+
+		for _, n := range nodes {
+			if !n.Runs || n.Store != g.StoreID || n.Provider != g.Provider || n.Wire < nodeapi.VersionWorkspaces {
+				continue
+			}
+
+			if _, ok := known[n.Name]; ok {
+				continue
+			}
+
+			target, ok := c.wire.WorkspaceTargetOf(n.Name)
+			if !ok {
+				continue
+			}
+
+			res, _, err := c.ask(ctx, n.Name, nodeapi.CommandNodeFingerprint, nodeapi.WorkspaceCommand{Image: g.Image},
+				nodeplane.WorkspaceDispatch{Incarnation: target.Incarnation})
+			if err != nil || !res.OK {
+				errs = append(errs, fmt.Errorf("fingerprint %s for %s: %w", n.Name, g.Image, resultErr(res, err)))
+
+				continue
+			}
+
+			if err := c.alloc.RecordNodeFingerprint(ctx, n.Name, target.LedgerEpoch, g.Image,
+				res.Workspace.Fingerprint); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// resultErr is a command's failure as an error.
+func resultErr(res nodeapi.CommandResult, err error) error {
+	if err != nil {
+		return err
+	}
+
+	if res.OK {
+		return nil
+	}
+
+	return errors.New(res.Error)
+}
+
+// launch asks a compute's host to start it, recording the process that takes the
+// command before it is sent, and records what the answer proves: running, refused
+// only when it proved nothing started, and otherwise nothing, so the next pass asks
+// again and an ambiguous start stays charged.
+func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nodeapi.CommandKind,
+	body nodeapi.WorkspaceCommand,
+) (bool, error) {
+	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
+	if !ok {
+		return false, nil
+	}
+
+	epoch, err := c.alloc.MarkComputeLaunching(ctx, cmp.ID, cmp.Epoch, target.Incarnation)
+	if err != nil {
+		return false, err
+	}
+
+	body.Compute, body.Provider = cmp.ID, cmp.Provider
+
+	res, _, err := c.ask(ctx, cmp.Node, kind, body, nodeplane.WorkspaceDispatch{
+		Incarnation: target.Incarnation, Provider: cmp.Provider,
+	})
+	if err != nil {
+		return false, err
+	}
+
+	switch {
+	case res.OK:
+		if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, epoch); err != nil {
+			return false, err
+		}
+
+		return true, nil
+	case res.Workspace.NothingStarted:
+		return false, c.alloc.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error)
+	default:
+		return false, fmt.Errorf("%s of %s on %s did not answer whether anything started: %s",
+			kind, cmp.ID, cmp.Node, res.Error)
+	}
+}
+
+// stop asks a compute's host to stop it, and releases its charge only on the host's
+// proof it is gone.
+func (c *Controller) stop(ctx context.Context, cmp workspace.Compute) error {
+	if cmp.Phase == workspace.PhasePlaced {
+		// NEVER ASKED OF ANY HOST, so nothing can have started for it.
+		return c.alloc.MarkComputeRefused(ctx, cmp.ID, cmp.Epoch, "stopped before any host was asked to start it")
+	}
+
+	epoch, err := c.alloc.MarkComputeStopping(ctx, cmp.ID, cmp.Epoch)
+	if err != nil {
+		return err
+	}
+
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		return nil
+	}
+
+	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+	if err != nil {
+		return err
+	}
+
+	if !res.OK {
+		return fmt.Errorf("stop %s on %s: %s", cmp.ID, cmp.Node, res.Error)
+	}
+
+	if !res.Workspace.Stopped {
+		// REQUESTED IS NOT STOPPED: the charge stays until a later answer proves it.
+		return nil
+	}
+
+	return c.alloc.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
+}
+
+func goldenEvidence(g workspace.Golden) *nodeapi.SnapshotEvidence {
+	e := g.Evidence
+
+	return &nodeapi.SnapshotEvidence{
+		Deployment: e.Deployment, Builder: e.Builder, Scope: e.Scope, Disk: e.Disk,
+		Fingerprint: e.Fingerprint, Record: e.Record, State: e.State, Memory: e.Memory,
+	}
+}
+
+func generationEvidence(e workspace.GenerationEvidence) *nodeapi.GenerationEvidence {
+	return &nodeapi.GenerationEvidence{
+		Workspace: e.Workspace, Generation: e.Generation, Source: e.Source, Fingerprint: e.Fingerprint,
+		Record: e.Record, State: e.State, Memory: e.Memory, SystemSnap: e.SystemSnap, VolumeSnap: e.VolumeSnap,
+	}
+}
