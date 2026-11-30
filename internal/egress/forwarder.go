@@ -100,9 +100,9 @@ func listenPair(addr netip.Addr) (*net.UDPConn, *net.TCPListener, uint16, error)
 	return nil, nil, 0, fmt.Errorf("egress: bind a resolver on %s: %w", addr, lastErr)
 }
 
-// newForwarder returns a forwarder bound and not yet serving, so its port can be
-// put in the guest's rules before anything can reach it.
-func newForwarder(policy *Policy, rec *recorder, gateway netip.Prefix, upstreamPort uint16, log *slog.Logger,
+// newForwarder returns a forwarder bound on gateway and not yet serving, so its port
+// can be put in the guest's rules before anything can reach it, asking upstream.
+func newForwarder(policy *Policy, rec *recorder, gateway netip.Prefix, upstream netip.AddrPort, log *slog.Logger,
 	admit func(context.Context, []netip.Addr) error,
 ) (*forwarder, error) {
 	udp, tcp, port, err := listenPair(gateway.Addr())
@@ -111,7 +111,7 @@ func newForwarder(policy *Policy, rec *recorder, gateway netip.Prefix, upstreamP
 	}
 
 	return &forwarder{
-		policy: policy, rec: rec, upstream: netip.AddrPortFrom(gateway.Addr(), upstreamPort), log: log, admit: admit,
+		policy: policy, rec: rec, upstream: upstream, log: log, admit: admit,
 		udp: udp, tcp: tcp, port: port, inFlight: make(chan struct{}, maxInFlight), clients: gateway.Masked(),
 	}, nil
 }

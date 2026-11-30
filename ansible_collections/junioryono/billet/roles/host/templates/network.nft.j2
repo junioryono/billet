@@ -24,6 +24,13 @@ delete table inet billet_guard
   established. The guest that opened it marks every packet of it.
 #}
 {% set billet_storage_unmarked = 'iifname @guest_ifaces meta mark != 0xb1e80000 ip daddr @storage_v4 ip daddr != { ' ~ billet_guest_nets ~ ' } tcp dport { 3300, 6789, 6800-7568 } counter drop comment "billet guest storage unmarked"' %}
+{#
+  AND FROM A WORKSPACE'S VETH TOO (#510), whose packets no other rule here judges: in
+  the transaction that writes the set, so the drop is never narrower than the storage
+  network a running workspace could reach. Its own namespace's rules keep it off every
+  guest network, so nothing is excluded.
+#}
+{% set billet_workspace_storage_unmarked = 'iifname "bw-*" meta mark != 0xb1e80000 ip daddr @storage_v4 tcp dport { 3300, 6789, 6800-7568 } counter drop comment "billet workspace storage unmarked"' %}
 table inet billet_guard {
   set guest_ifaces {
     type ifname
@@ -79,6 +86,7 @@ table inet billet_guard {
 {% endif %}
 {% if billet_storage_v4 | length > 0 %}
     {{ billet_storage_unmarked }}
+    {{ billet_workspace_storage_unmarked }}
 {% endif %}
     ct state established,related accept
 {% if billet_storage_v4 | length > 0 %}

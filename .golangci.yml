@@ -532,6 +532,21 @@ linters:
             - golang.org/x/net/dns/dnsmessage$
             - github.com/ti-mo/conntrack$
             - github.com/ti-mo/netfilter$
+            - github.com/junioryono/billet/internal/workspacenet$
+
+        # A WORKSPACE'S NAMESPACE IS A LEAF (#510). It enters network namespaces as
+        # root, serves the guest's DHCP and dials into it, and its rules decide what
+        # may reach a workspace, so what it imports is what can reach those: the
+        # standard library, x/sys for the namespace calls, and the config whose
+        # names and widths it shares.
+        workspacenet:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/workspacenet/**"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/config$
 
         # THE IDLE POWER POLICY IS A LEAF. It writes a host's cpufreq ceiling as
         # root, so what it imports is what can reach that write: the standard
@@ -1062,6 +1077,8 @@ linters:
               desc: "The ledger is a lower layer than compute; a provider call inside a transaction holds the single writer slot across a remote API."
             - pkg: "github.com/junioryono/billet/internal/egress"
               desc: "The ledger is a lower layer than a guest's network policy, which runs nft and opens sockets; a call inside a transaction holds the writer slot for it."
+            - pkg: "github.com/junioryono/billet/internal/workspacenet"
+              desc: "The ledger is a lower layer than a workspace's namespace, which enters namespaces, serves DHCP and dials; a call inside a transaction holds the writer slot for it."
             - pkg: "github.com/junioryono/billet/internal/hostsource"
               desc: "A host source calls a provider's API (ADR-030): the release proof is built inside the transaction, and the source is called after it commits."
             - pkg: "github.com/junioryono/billet/internal/pool"
