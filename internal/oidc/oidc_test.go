@@ -589,18 +589,19 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 		`{"kid":"a","kty":"OKP","crv":"X25519"}`:    {"", jwkIgnored},
 		// ONE READING, NOT TWO: a member named twice, in any case, or a string
 		// member that is null, is malformed, never a signing key to one reading.
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"enc","use":null}`:  {"", jwkMalformed},
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","Use":"enc","use":"sig"}`: {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"enc","use":null}`:  {"a", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","Use":"enc","use":"sig"}`: {"a", jwkMalformed},
 		`{"kid":"a","KID":"b","kty":"RSA","n":"AQAB","e":"AQAB"}`:               {"", jwkMalformed},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":null}`:              {"a", jwkMalformed},
 		`{"kid":7,"use":"enc"}`: {"", jwkIgnored},
 		// UNICODE CASE FOLDING, NOT strings.ToLower: the long s folds to s, the
 		// Kelvin sign to k, and an escaped name is the name it decodes to.
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","uſe":"enc"}`: {"", jwkMalformed},
-		`{"kid":"a","Kty":"oct","kty":"RSA","n":"AQAB","e":"AQAB"}`:             {"", jwkMalformed},
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","use":"enc"}`: {"", jwkMalformed},
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB"} {}`:                      {"", jwkMalformed},
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig"}`:             {"a", jwkUsable},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","uſe":"enc"}`:      {"a", jwkMalformed},
+		`{"kid":"a","Kty":"oct","kty":"RSA","n":"AQAB","e":"AQAB"}`:                  {"a", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","\u0075se":"enc"}`: {"a", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","crv":null,"x":7}`:             {"a", jwkUsable},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB"} {}`:                           {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig"}`:                  {"a", jwkUsable},
 	} {
 		kid, _, verdict := parseJWK(json.RawMessage(raw))
 		if kid != want.kid || verdict != want.verdict {

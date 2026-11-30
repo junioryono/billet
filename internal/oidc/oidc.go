@@ -679,10 +679,11 @@ const (
 // EVERY MEMBER IS READ ONCE, FROM ONE DECODE, BY ITS EXACT NAME: a key whose
 // members are read two ways (a map and a struct, which matches names without
 // case and keeps a value a later null does not overwrite) can be an encryption
-// key to one reading and a signing key to the other. A member named twice, in
-// any case, or a string member that is not a string, is malformed.
+// key to one reading and a signing key to the other. A member written twice, in
+// any case, is malformed, and so is a member this key's type reads that is not a
+// string; a member its type does not read is not looked at.
 func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
-	head, ok := jwkMembers(raw)
+	head, twice, ok := jwkMembers(raw)
 	if !ok {
 		return "", nil, jwkMalformed
 	}
@@ -700,6 +701,17 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 		return out, true
 	}
 
+	// A MEMBER WRITTEN TWICE is one named key that cannot be read, unless the name
+	// is what was written twice, which leaves no key it could be told apart as.
+	if len(twice) > 0 {
+		if twice[foldName("kid")] {
+			return "", nil, jwkMalformed
+		}
+		kid, _ := str("kid")
+
+		return kid, nil, jwkMalformed
+	}
+
 	// ITS USE FIRST: a key not for signing is ignored whatever else it holds.
 	use, useOK := str("use")
 	if useOK && use != "" && use != "sig" {
@@ -709,20 +721,10 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 	if !kidOK {
 		return "", nil, jwkMalformed
 	}
-
 	kty, ktyOK := str("kty")
-	crv, crvOK := str("crv")
-	n, nOK := str("n")
-	e, eOK := str("e")
-	x, xOK := str("x")
-	y, yOK := str("y")
-	if !useOK || !ktyOK || !crvOK || !nOK || !eOK || !xOK || !yOK {
-		return kid, nil, jwkMalformed
-	}
-
-	// ONE WITHOUT WHAT SAYS WHICH KIND IT IS says nothing of whether it is one this
-	// package verifies with: no kty, or an EC or OKP key with no curve.
-	if kty == "" || ((kty == "EC" || kty == "OKP") && crv == "") {
+	if !useOK || !ktyOK || kty == "" {
+		// ONE WITHOUT WHAT SAYS WHICH KIND IT IS says nothing of whether it is one
+		// this package verifies with.
 		return kid, nil, jwkMalformed
 	}
 
@@ -735,10 +737,12 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 		return v
 	}
 
-	switch {
-	case kty == "RSA":
+	switch kty {
+	case "RSA":
+		n, nOK := str("n")
+		e, eOK := str("e")
 		nb, eb := b(n), b(e)
-		if len(nb) == 0 || len(eb) == 0 || len(eb) > 4 {
+		if !nOK || !eOK || len(nb) == 0 || len(eb) == 0 || len(eb) > 4 {
 			return kid, nil, jwkMalformed
 		}
 		exp := int(new(big.Int).SetBytes(eb).Int64())
@@ -747,27 +751,76 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 		}
 
 		return kid, &rsa.PublicKey{N: new(big.Int).SetBytes(nb), E: exp}, jwkUsable
-	case kty == "EC" && crv == "P-256":
-		xb, yb := b(x), b(y)
-		if len(xb) != 32 || len(yb) != 32 {
+	case "EC", "OKP":
+		crv, crvOK := str("crv")
+		switch {
+		case !crvOK || crv == "":
+			// AN EC OR OKP KEY WITH NO CURVE says nothing of whether it is one this
+			// package verifies with.
 			return kid, nil, jwkMalformed
-		}
-		key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, xb...), yb...))
-		if err != nil {
-			return kid, nil, jwkMalformed
-		}
+		case kty == "EC" && crv == "P-256":
+			x, xOK := str("x")
+			y, yOK := str("y")
+			xb, yb := b(x), b(y)
+			if !xOK || !yOK || len(xb) != 32 || len(yb) != 32 {
+				return kid, nil, jwkMalformed
+			}
+			key, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, xb...), yb...))
+			if err != nil {
+				return kid, nil, jwkMalformed
+			}
 
-		return kid, key, jwkUsable
-	case kty == "OKP" && crv == "Ed25519":
-		xb := b(x)
-		if len(xb) != ed25519.PublicKeySize {
-			return kid, nil, jwkMalformed
-		}
+			return kid, key, jwkUsable
+		case kty == "OKP" && crv == "Ed25519":
+			x, xOK := str("x")
+			xb := b(x)
+			if !xOK || len(xb) != ed25519.PublicKeySize {
+				return kid, nil, jwkMalformed
+			}
 
-		return kid, ed25519.PublicKey(xb), jwkUsable
+			return kid, ed25519.PublicKey(xb), jwkUsable
+		}
 	}
 
 	return "", nil, jwkIgnored
+}
+
+// jwkMembers is a key's members by their exact names, and the names written more
+// than once, folded; false for anything but one JSON object.
+func jwkMembers(raw json.RawMessage) (map[string]json.RawMessage, map[string]bool, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return nil, nil, false
+	}
+
+	out := map[string]json.RawMessage{}
+	seen, twice := map[string]bool{}, map[string]bool{}
+	for dec.More() {
+		t, err := dec.Token()
+		name, isName := t.(string)
+		if err != nil || !isName {
+			return nil, nil, false
+		}
+		folded := foldName(name)
+		if seen[folded] {
+			twice[folded] = true
+		}
+		seen[folded] = true
+
+		var v json.RawMessage
+		if dec.Decode(&v) != nil {
+			return nil, nil, false
+		}
+		out[name] = v
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
+		return nil, nil, false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, nil, false
+	}
+
+	return out, twice, true
 }
 
 // foldName is name with every rune replaced by the least rune of its Unicode
@@ -783,40 +836,6 @@ func foldName(name string) string {
 
 		return least
 	}, name)
-}
-
-// jwkMembers is a key's members by their exact names, false for anything but
-// one JSON object whose names are each written once, in any case.
-func jwkMembers(raw json.RawMessage) (map[string]json.RawMessage, bool) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
-		return nil, false
-	}
-
-	out := map[string]json.RawMessage{}
-	folded := map[string]bool{}
-	for dec.More() {
-		t, err := dec.Token()
-		name, isName := t.(string)
-		if err != nil || !isName || folded[foldName(name)] {
-			return nil, false
-		}
-		folded[foldName(name)] = true
-
-		var v json.RawMessage
-		if dec.Decode(&v) != nil {
-			return nil, false
-		}
-		out[name] = v
-	}
-	if t, err := dec.Token(); err != nil || t != json.Delim('}') {
-		return nil, false
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, false
-	}
-
-	return out, true
 }
 
 // AuthorizeURL is where a browser is sent to sign in through the issuer, with a

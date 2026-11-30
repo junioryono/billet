@@ -860,6 +860,50 @@ func TestAReconciliationLongerThanALookGoesOn(t *testing.T) {
 	})
 }
 
+// A RECONCILIATION'S RANGE TAKES IN THE LOWEST SESSION HELD, and the highest:
+// each, ended behind the overlap, has its grant ended, and the other, which
+// stands, keeps its own.
+func TestAReconciliationTakesInTheLowestAndHighestHeld(t *testing.T) {
+	t.Parallel()
+
+	for _, end := range []string{"lowest", "highest"} {
+		synctest.Test(t, func(t *testing.T) {
+			r := newRig(t, time.Now)
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			go r.srv.Watch(ctx)
+
+			r.signIn()
+			r.signIn()
+			var ids []string
+			r.store.mu.Lock()
+			for id := range r.store.byID {
+				ids = append(ids, id)
+			}
+			r.store.mu.Unlock()
+			slices.Sort(ids)
+			ended, kept := ids[0], ids[1]
+			if end == "highest" {
+				ended, kept = kept, ended
+			}
+
+			r.store.mu.Lock()
+			r.store.byID[ended].EndedAt = time.Now().Add(-time.Minute)
+			r.store.mu.Unlock()
+
+			time.Sleep(reconcileEvery)
+			synctest.Wait()
+			if r.srv.holds(ended) {
+				t.Errorf("the %s session, ended behind the overlap, still holds its grant", end)
+			}
+			if !r.srv.holds(kept) {
+				t.Errorf("ending the %s session ended the other, which stands", end)
+			}
+			stop()
+		})
+	}
+}
+
 // standingCounter counts the pages of standing sessions read.
 type standingCounter struct {
 	*memStore
