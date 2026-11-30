@@ -27,8 +27,9 @@ import (
 // nothing a restore could clone is known to be the one its memory was taken with.
 // Format 3 added the evidence a restore is checked against: the deployment, the
 // builder's lease and the digests of the state and memory. Format 4 added the scope
-// the plane admitted the build for and the host's fingerprint, and a restore now also
-// checks the digest of the record itself (provider.SnapshotEvidence.Record).
+// the plane admitted the build for, the host's fingerprint and the count of empty
+// cache drive slots the golden's VMM declared, and a restore now also checks the
+// digest of the record itself (provider.SnapshotEvidence.Record).
 const compatibilityFormat = 4
 
 // compatibilityFile is the record beside a published snapshot's state and memory.

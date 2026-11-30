@@ -167,7 +167,7 @@ const shareLockStaleAfter = 2*(ShareTimeout+PurgeTimeout) + 10*time.Minute
 
 // takeShareLock takes the cache pool's share lock, waiting for a share that holds it
 // until ctx ends. A holder that died is found stale and its lock broken by the lock's
-// own rules (takeLock, StaleLockAfter and the heartbeat).
+// own rules (takeLock, shareLockStaleAfter and the heartbeat).
 func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 	image := c.cfg.CachePool + "/" + goldenShareLockName
 	retry := shareLockRetry

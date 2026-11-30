@@ -2,7 +2,9 @@ package ceph
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -21,6 +23,11 @@ type Retention struct {
 	// Pinned are generations a tier names explicitly. A config may pin one and
 	// expect it to be there forever, and removing it would strand that tier.
 	Pinned []string
+	// Goldens are generations a golden's system disk is still cloned from
+	// (GoldenGenerations). Each golden's record resolves its kernel through its
+	// generation's pairing, which a reap removes, and a golden whose kernel is gone
+	// can never be restored again, however much the ledger still names it.
+	Goldens []string
 }
 
 // Reapable is one generation and why it is being removed, or kept.
@@ -86,6 +93,9 @@ func PlanReap(
 			// A TIER SAYS IT BOOTS THIS ONE. Whether it was ever verified is not the
 			// question: somebody chose it, and the choice outranks this.
 			item.Reason = "a tier pins it"
+
+		case slices.Contains(keep.Goldens, gen.Name):
+			item.Reason = "a golden is cloned from it"
 
 		case verified[gen.Name] && keptByContract[contract] < keep.Keep:
 			keptByContract[contract]++
@@ -181,6 +191,15 @@ func (c *Client) Reap( //nolint:nonamedreturns // the deferred release reports t
 	if err != nil {
 		return nil, err
 	}
+
+	// AND THE GOLDENS AS THEY ARE NOW, so one captured since the preview keeps its
+	// generation too.
+	goldensNow, err := c.GoldenGenerations(ctx, name, allNow)
+	if err != nil {
+		return nil, err
+	}
+
+	retention.Goldens = goldensNow
 
 	originallyDoomed := make(map[string]Reapable, len(plan))
 	for _, item := range plan {
@@ -337,4 +356,36 @@ func (c *Client) Generations(ctx context.Context, image string) ([]Generation, e
 	}
 
 	return generations, nil
+}
+
+// GoldenGenerations is the generations of image a golden's system disk is still
+// cloned from, read from each generation's clones (`rbd children`): a disk named
+// golden-<lease id> in the cache pool. A generation already gone holds none; any
+// other answer that cannot be read is an error, never "none".
+func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Generation) ([]string, error) {
+	name, _, _ := strings.Cut(strings.TrimSpace(image), "@")
+	prefix := c.cfg.CachePool + "/" + GoldenPrefix
+
+	var held []string
+
+	for _, gen := range all {
+		children, err := c.goldenChildren(ctx, c.cfg.ImagePool+"/"+name+"@"+gen.Name)
+		if errors.Is(err, ErrNoSuchGolden) {
+			continue
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("ceph: tell whether a golden is cloned from %s@%s: %w", name, gen.Name, err)
+		}
+
+		if slices.ContainsFunc(children, func(child string) bool {
+			builder, found := strings.CutPrefix(child, prefix)
+
+			return found && isLeaseID(builder)
+		}) {
+			held = append(held, gen.Name)
+		}
+	}
+
+	return held, nil
 }

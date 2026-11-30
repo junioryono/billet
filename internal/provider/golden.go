@@ -146,7 +146,9 @@ var (
 // publishes it as snapshot, for scope. The guest is left paused and never runs
 // again; Destroy is how it ends. It answers the evidence a later request names the
 // golden by, together with ErrGoldenNotDurable when the golden is visible but not
-// yet durable.
+// yet durable. It answers ErrGoldenRetired for a build whose lease's golden was
+// reclaimed, which asking again never changes (capture the build under a new lease),
+// and ErrGoldenInUse for a refusal worth asking again.
 type GoldenCapturer interface {
 	Capture(ctx context.Context, instance, snapshot, scope string) (SnapshotEvidence, error)
 }

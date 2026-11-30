@@ -653,6 +653,12 @@ func (c *Client) goldenChildren(ctx context.Context, disk string) ([]string, err
 // succeeds once it is gone, which the trash purge does (PurgeTrash). The trashed
 // snapshot leaves by itself once its last clone does.
 //
+// UNDER THE SHARE LOCK, so no share puts back what it removes; and the golden's name
+// is retired (GoldenNameFree) before anything is removed, so a purge finishing an
+// interrupted move by that name can never take a golden published since. It refuses
+// with ErrGoldenOpen while anything watches the disk or the builder's root disk is
+// in the pool, and an ENOENT is gone only as the pool's listing says (goldenGone).
+//
 // IDEMPOTENT: each step finds what an earlier, interrupted reclaim left. A disk
 // already gone leaves only the shared files to remove.
 func (c *Client) ReclaimGolden(ctx context.Context, builder, deployment string) error {
@@ -818,7 +824,7 @@ func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
 }
 
 // GoldenNameFree answers nil only when no reclaim has retired golden's name, as two
-// records say: the share-lock image's retirement keys, read whole, and the cache
+// records say: the share-lock image's retirement key, and the cache
 // pool's trash, where a reclaimed golden of that name stays until the purge deletes
 // it. A reclaim retires the name before it removes anything, and the purge may finish
 // an interrupted move by that name on any node and however late (resumeTrashMove), so
@@ -832,9 +838,9 @@ func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
 // its move past another purger's deletion of the entry and a relaunched builder's
 // boot, hold and capture.
 //
-// THE KEYS ARE READ BY A LISTING THAT SUCCEEDS, never by an ENOENT from a get, which
-// rbd answers alike for a missing key and an image it cannot open: one still listed
-// that will not open is could-not-tell.
+// A KEY IS MISSING ONLY FROM AN IMAGE THAT OPENS, never as an ENOENT from a get alone,
+// which rbd answers alike for a missing key and an image it cannot open: one still
+// listed that will not open is could-not-tell.
 func (c *Client) GoldenNameFree(ctx context.Context, golden string) error {
 	builder, _, ok := goldenBuilderOf(golden)
 	if !ok || !isLeaseID(builder) {
@@ -865,16 +871,26 @@ func (c *Client) GoldenNameFree(ctx context.Context, golden string) error {
 
 	lockImage := c.cfg.CachePool + "/" + goldenShareLockName
 
-	keys, err := c.rawMeta(ctx, lockImage)
+	// ONE KEY, NEVER THE IMAGE'S WHOLE METADATA AS JSON: rbd does not escape keys, and
+	// the heartbeat keys beside the retirements carry a host's name (measured facts,
+	// 2026-11-04), so one odd name would refuse every capture.
+	_, err = c.rbdCmd(ctx, false, "image-meta", "get", lockImage, reclaimedKey(builder))
 
 	switch {
 	case err == nil:
-		if _, found := keys[reclaimedKey(builder)]; found {
-			return retired
-		}
+		return retired
+	case !isNoSuchFile(err):
+		return unknown(err)
+	}
 
+	// ENOENT FOR A MISSING KEY OR AN IMAGE THAT WILL NOT OPEN: `rbd info` opens it, and
+	// one that opens lacks the key.
+	_, err = c.rbdCmd(ctx, true, "info", lockImage)
+
+	switch {
+	case err == nil:
 		return nil
-	case !errors.Is(err, ErrNoSuchGolden):
+	case !isNoSuchFile(err):
 		return unknown(err)
 	}
 
@@ -995,4 +1011,62 @@ func splitGolden(ref string) (string, string, error) {
 	}
 
 	return golden, generation, nil
+}
+
+// TrashedGoldenClones lists the clones still reading builder's golden from the cache
+// pool's trash, where a reclaim moved it and the purge keeps it until its last clone
+// is gone; none when the trash holds no such golden. Asked by the trash entry's id:
+// `rbd children --image-id` of a trashed image lists the clones of its generations,
+// in the snapshot trash too (measured on ubuntu-01, Ceph 20.2.0, 2026-11-30).
+func (c *Client) TrashedGoldenClones(ctx context.Context, builder string) ([]string, error) {
+	if !isLeaseID(builder) {
+		return nil, fmt.Errorf("ceph: %s does not name a golden's builder", bounded(builder))
+	}
+
+	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
+	if err != nil {
+		return nil, fmt.Errorf("ceph: read the cache pool's trash: %w", err)
+	}
+
+	var entries []cacheTrashImage
+	if err := json.Unmarshal(out, &entries); err != nil || entries == nil {
+		return nil, fmt.Errorf("ceph: %s did not answer with a json trash list", c.bin)
+	}
+
+	var clones []string
+
+	for _, entry := range entries {
+		if entry.Name != GoldenPrefix+builder {
+			continue
+		}
+
+		if entry.ID == "" || strings.ContainsAny(entry.ID, "/@ ") || strings.HasPrefix(entry.ID, "-") {
+			return nil, fmt.Errorf("ceph: the trash holds %s under an unusable identity", entry.Name)
+		}
+
+		out, err := c.rbdCmd(ctx, true, "children", "-p", c.cfg.CachePool, "--image-id", entry.ID)
+		if err != nil {
+			return nil, fmt.Errorf("ceph: list the clones of the reclaimed %s: %w", entry.Name, err)
+		}
+
+		var children []struct {
+			Pool  string `json:"pool"`
+			Image string `json:"image"`
+		}
+
+		if len(trimSpace(out)) > 0 {
+			if err := json.Unmarshal(out, &children); err != nil {
+				return nil, fmt.Errorf("ceph: %s did not answer with a json list of the clones of %s", c.bin,
+					entry.Name)
+			}
+		}
+
+		for _, child := range children {
+			clones = append(clones, child.Pool+"/"+child.Image)
+		}
+	}
+
+	slices.Sort(clones)
+
+	return clones, nil
 }

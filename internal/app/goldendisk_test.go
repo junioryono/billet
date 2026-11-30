@@ -95,7 +95,7 @@ func TestTheNodesDiskReclaimsThroughTheTranslation(t *testing.T) {
 for word in "$@"; do last2="$last1"; last1="$word"; done
 case "$*" in
 *"lock ls"*) echo '[]' ;;
-*"image-meta list"*golden-share-lock*) echo '{"billet.reclaimed.0123456789abcdef0123456789abcdef":"dep-1"}' ;;
+*"image-meta get"*golden-share-lock*) echo dep-1 ;;
 *"image-meta list"*) echo '{"billet.golden.deployment":"dep-1"}' ;;
 *" status "*) echo '{"watchers":[{"address":"192.0.2.1:0/1","client":7}]}' ;;
 *"trash list"*) echo '[]' ;;

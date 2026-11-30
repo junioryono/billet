@@ -1,9 +1,12 @@
 package ceph
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func gens(names ...string) []Generation {
@@ -334,6 +337,29 @@ func TestReapPreservesAGenerationVerifiedAfterThePreview(t *testing.T) {
 	}
 }
 
+// A GENERATION A GOLDEN CLONED AFTER THE PREVIEW IS KEPT TOO: the goldens are read
+// again under the lock, as everything else the plan rests on is.
+func TestReapPreservesAGenerationAGoldenClonedAfterThePreview(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{
+		snapshots: []string{gen.Name},
+		children: map[string]string{
+			"billet-images/ubuntu-2404-x64@" + gen.Name: `[{"pool":"billet-cache","pool_namespace":"",` +
+				`"image":"golden-0123456789abcdef0123456789abcdef"}]`,
+		},
+	}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+
+	if len(removed) != 0 {
+		t.Fatalf("removed a generation a golden is cloned from: %v", removed)
+	}
+}
+
 func TestReapPreservesAContractBackfilledAfterThePreview(t *testing.T) {
 	gen := gens("g20260815000000")[0]
 	verified := map[string]bool{gen.Name: true}
@@ -372,5 +398,82 @@ func TestReapStillRemovesAnUnchangedVerifiedGenerationShownAsDoomed(t *testing.T
 	}
 	if !slices.Equal(removed, []string{gen.Name}) {
 		t.Fatalf("removed = %v, want the unchanged generation shown in the preview", removed)
+	}
+}
+
+// A GENERATION A GOLDEN IS STILL CLONED FROM IS KEPT, however old and unverified:
+// the golden resolves its kernel through that generation's pairing, which a reap
+// removes, and could never be restored again.
+func TestAGenerationAGoldenClonesIsKept(t *testing.T) {
+	t.Parallel()
+
+	built := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	all := []Generation{
+		{Name: "g20261101000000", Built: built},
+		{Name: "g20261102000000", Built: built.Add(24 * time.Hour)},
+	}
+
+	plan := PlanReap(all, map[string]bool{}, map[string]string{}, Retention{Keep: 1,
+		Goldens: []string{"g20261101000000"}})
+
+	reasons := map[string]string{}
+	for _, item := range plan {
+		reasons[item.Generation.Name] = item.Reason
+	}
+
+	if reasons["g20261101000000"] != "a golden is cloned from it" {
+		t.Errorf("the golden's generation was planned %q, want it kept for the golden", reasons["g20261101000000"])
+	}
+
+	if reasons["g20261102000000"] != "" {
+		t.Errorf("an unverified generation no golden clones was kept: %q", reasons["g20261102000000"])
+	}
+}
+
+// THE GENERATIONS A GOLDEN CLONES ARE READ FROM EACH GENERATION'S CLONES: a disk named
+// golden-<lease id> in the cache pool holds its generation, a job's clone or another
+// pool's image does not, a generation already gone holds none, and a listing that
+// cannot be read is an error, never "none".
+func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
+	t.Parallel()
+
+	all := []Generation{{Name: "g1"}, {Name: "g2"}, {Name: "g3"}, {Name: "g4"}}
+	children := map[string]string{
+		"billet-images/ubuntu@g1": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"}]`,
+		"billet-images/ubuntu@g2": `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`,
+		"billet-images/ubuntu@g3": `[{"pool":"other","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"},` +
+			`{"pool":"billet-cache","pool_namespace":"","image":"golden-app"}]`,
+	}
+
+	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+		spec := args[len(args)-1]
+		if out, ok := children[spec]; ok {
+			return []byte(out), nil
+		}
+
+		return nil, errors.New("rbd: error opening image ubuntu: (2) No such file or directory")
+	}
+
+	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := c.GoldenGenerations(t.Context(), "ubuntu@g9", all)
+	if err != nil || !slices.Equal(held, []string{"g1"}) {
+		t.Errorf("GoldenGenerations = %v, %v, want only the generation a golden clones", held, err)
+	}
+
+	failing := func(context.Context, string, []string) ([]byte, error) {
+		return nil, errors.New("rbd: (110) timed out")
+	}
+
+	c, err = New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(failing))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if held, err := c.GoldenGenerations(t.Context(), "ubuntu", all); err == nil {
+		t.Errorf("GoldenGenerations whose clones could not be read = %v, want an error", held)
 	}
 }

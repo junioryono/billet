@@ -262,6 +262,18 @@ func TestRealGoldenIsHeldSharedFetchedRestoredAndReclaimed(t *testing.T) {
 	if !inTrash(t.Context(), t, cephCfg, ceph.GoldenPrefix+builderLease) {
 		t.Error("the reclaimed golden is not in the cache pool's trash")
 	}
+
+	// AND WHAT STILL READS IT IS STILL REPORTED, from the trash.
+	after, err := p.GoldenHolds(t.Context(), builderLease)
+	if err != nil {
+		t.Fatalf("GoldenHolds after the reclaim: %v", err)
+	}
+
+	for _, fork := range forks {
+		if !slices.Contains(after.Clones, cachePool+"/"+fork) {
+			t.Errorf("GoldenHolds after the reclaim = %+v, want the fork %s's clone", after, fork)
+		}
+	}
 }
 
 // findGolden is the store's listing of builder's golden, or an empty one.

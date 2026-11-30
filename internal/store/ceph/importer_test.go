@@ -21,6 +21,9 @@ import (
 type importFake struct {
 	calls [][]string
 
+	// children is what `rbd children` answers for a generation, by its spec.
+	children map[string]string
+
 	// deadlines is parallel to calls: deadlines[i] is the bound the context of
 	// calls[i] carried, zero when it carried none. APPENDED IN THE ONE PLACE
 	// calls IS, which is the only reason two slices are safe here.
@@ -193,6 +196,12 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 	}
 
 	switch sub {
+	case "children":
+		if out, ok := f.children[args[len(args)-1]]; ok {
+			return []byte(out), nil
+		}
+
+		return []byte("[]"), nil
 	case "lock":
 		return f.lock(args)
 	case "device unmap":

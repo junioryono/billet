@@ -365,9 +365,6 @@ func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider
 		return fmt.Errorf("firecracker: %w: %s differs in %s", errSnapshotIncompatible, dir.Name(), diff)
 	}
 
-	// THE SHAPE THE SNAPSHOT FIXES. The restored guest has the vCPUs and memory it
-	// was captured with whatever the spec says, so a spec asking for less would be
-	// admitted for less than it uses.
 	// THE DRIVES THE STATE FILE NAMES, which the fork's jail must hold and its caches
 	// attach through: a golden of another count would load against placeholders its
 	// VMM has no drives for, and fail only when a cache attaches.
@@ -376,6 +373,9 @@ func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider
 			"the golden again", errSnapshotIncompatible, dir.Name(), record.DriveSlots, provider.MaxVolumes)
 	}
 
+	// THE SHAPE THE SNAPSHOT FIXES. The restored guest has the vCPUs and memory it
+	// was captured with whatever the spec says, so a spec asking for less would be
+	// admitted for less than it uses.
 	if record.VCPUs != spec.VCPU || record.Memory != int64(spec.Memory) {
 		return fmt.Errorf("firecracker: %w: %s is a guest of %d vCPUs and %d bytes, and the restore "+
 			"asks for %d and %d", errSnapshotIncompatible, dir.Name(), record.VCPUs, record.Memory,

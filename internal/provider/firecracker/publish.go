@@ -207,9 +207,9 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	record.DriveSlots = shape.DriveSlots
 
-	// THE NAME FREE, BEFORE THE GUEST IS PAUSED: PublishRoot refuses a golden name the
-	// store is still removing, and finding that out after the pause would have stopped
-	// the guest for nothing.
+	// THE NAME FREE, BEFORE THE GUEST IS PAUSED: PublishRoot refuses a name a reclaim
+	// retired, for good, and finding that out after the pause would have stopped the
+	// guest for nothing.
 	if err := goldens.GoldenNameFree(ctx, goldenName); err != nil {
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", id, err)
 	}

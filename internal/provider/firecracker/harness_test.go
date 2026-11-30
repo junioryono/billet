@@ -347,6 +347,8 @@ type fakeDisk struct {
 	storeErr   error
 	// goldenList is what GoldenDisks answers.
 	goldenList []provider.GoldenDisk
+	// trashedClones is what TrashedGoldenClones answers, by builder.
+	trashedClones map[string][]string
 	// onShared runs inside SharedGolden, so a test can hold a fetch between reading a
 	// share and taking the store's lock, and onShare inside ShareGoldenFiles, before it
 	// reads, so a test can change the published golden under a share.
@@ -490,6 +492,17 @@ func (d *fakeDisk) FetchGoldenFiles(
 	}
 
 	return nil
+}
+
+func (d *fakeDisk) TrashedGoldenClones(_ context.Context, builder string) ([]string, error) {
+	if err := d.storeCall("trashed", builder); err != nil {
+		return nil, err
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return append([]string(nil), d.trashedClones[builder]...), nil
 }
 
 func (d *fakeDisk) GoldenDisks(context.Context) ([]provider.GoldenDisk, error) {

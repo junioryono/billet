@@ -97,7 +97,7 @@ func (p *Provider) RemoveGolden(ctx context.Context, snapshot string, want provi
 
 	if err := os.RemoveAll(filepath.Join(held.path, removing)); err != nil {
 		return fmt.Errorf("firecracker: the snapshot %s can no longer be restored, and its files are left in "+
-			"%s for the next publication to sweep: %w", snapshot, removing, err)
+			"%s for the next publication, fetch or removal to sweep: %w", snapshot, removing, err)
 	}
 
 	return nil
@@ -179,10 +179,14 @@ func (p *Provider) GoldenHolds(ctx context.Context, builder string) (provider.Go
 			return provider.GoldenHolds{}, err
 		}
 
+		listed := false
+
 		for i := range goldens {
 			if goldens[i].Builder != builder {
 				continue
 			}
+
+			listed = true
 
 			// AN ENTRY NOT READ SAYS NOTHING OF WHAT READS IT, never that nothing does.
 			if !goldens[i].Read {
@@ -191,6 +195,17 @@ func (p *Provider) GoldenHolds(ctx context.Context, builder string) (provider.Go
 			}
 
 			holds.Clones = append(holds.Clones, goldens[i].Children...)
+		}
+
+		// A RECLAIMED GOLDEN IS NO LONGER LISTED, while forks on any node may still
+		// read it from the trash: those are asked of the trash.
+		if !listed {
+			trashed, err := store.TrashedGoldenClones(ctx, builder)
+			if err != nil {
+				return provider.GoldenHolds{}, err
+			}
+
+			holds.Clones = append(holds.Clones, trashed...)
 		}
 	}
 

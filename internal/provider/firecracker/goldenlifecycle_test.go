@@ -676,6 +676,17 @@ func TestWhatAGoldenStillHoldsIsReported(t *testing.T) {
 		t.Error("GoldenHolds accepted a name that is no builder's")
 	}
 
+	// A RECLAIMED GOLDEN, NO LONGER LISTED, IS ASKED OF THE TRASH: the forks still
+	// reading it there are reported, from any node.
+	h.disk.mu.Lock()
+	h.disk.trashedClones = map[string][]string{"0000000000000000000000000000cafe": {"billet-cache/billet-far"}}
+	h.disk.mu.Unlock()
+
+	reclaimed, err := h.p.GoldenHolds(t.Context(), "0000000000000000000000000000cafe")
+	if err != nil || !slices.Equal(reclaimed.Clones, []string{"billet-cache/billet-far"}) {
+		t.Errorf("GoldenHolds of a reclaimed golden = %+v, %v, want the clone still reading it", reclaimed, err)
+	}
+
 	// A GOLDEN ITS STORE COULD NOT READ IS COULD-NOT-TELL, never "nothing reads it".
 	if unread, err := h.p.GoldenHolds(t.Context(), "0000000000000000000000000000f00d"); err == nil {
 		t.Errorf("GoldenHolds of a golden its store could not read = %+v, want an error", unread)

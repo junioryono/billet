@@ -61,6 +61,9 @@ type GoldenFileStore interface {
 	GoldenDisks(ctx context.Context) ([]provider.GoldenDisk, error)
 	// ReclaimGolden removes a golden deployment published from the store.
 	ReclaimGolden(ctx context.Context, builder, deployment string) error
+	// TrashedGoldenClones lists the clones still reading a reclaimed golden of builder
+	// that waits in the store's trash, none when the trash holds no such golden.
+	TrashedGoldenClones(ctx context.Context, builder string) ([]string, error)
 }
 
 // goldenFiles is this provider's disk as a GoldenFileStore, or why it cannot be one.

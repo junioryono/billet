@@ -50,10 +50,10 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// code. Found by that test.
 	sub := subcommandOf(args)
 
-	// A READ OF THE METADATA IS ITS OWN VERB here, so a test failing the label writes
+	// A READ OF ONE KEY IS ITS OWN VERB here, so a test failing the label writes
 	// (failOn "image-meta") does not fail the read of a name's retirement before them.
-	if sub == "image-meta" && slices.Contains(args, "list") {
-		sub = "image-meta list"
+	if sub == "image-meta" && slices.Contains(args, "get") {
+		sub = "image-meta get"
 	}
 
 	if sub == "info" && f.duringInfo != nil {
@@ -110,12 +110,12 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	case "ls":
 		// THE SHARE-LOCK IMAGE IS THERE, so a retirement key it lacks was never written.
 		return []byte(`["` + goldenShareLockName + `"]`), nil
-	case "image-meta list":
+	case "image-meta get":
 		if f.reclaimed {
-			return []byte(`{"billet.reclaimed.` + testBuilder + `":"dep-1"}`), nil
+			return []byte("dep-1\n"), nil
 		}
 
-		return []byte(`{"billet.heartbeat.someone":"3"}`), nil
+		return nil, errors.New("rbd: failed to get metadata billet.reclaimed.x of image : (2) No such file or directory")
 	case "trash":
 		return []byte(f.trash), nil
 	default:
