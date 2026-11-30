@@ -153,7 +153,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	checkGuard(env)
 
 	if runtime.GOOS == "linux" {
-		reportNeedrestart(env.Stdout, "/")
+		reportNeedrestart(ctx, env.Stdout, "/")
 	}
 
 	reportInstalledProvenance(env.Stdout, version.Version())

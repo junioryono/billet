@@ -1,35 +1,73 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/deploy"
 	"github.com/junioryono/billet/internal/regularfile"
 )
 
-// billetUnitsMayBeInstalled is false only when neither billet-server.service nor
-// billet-node.service exists in any directory systemd loads system units from:
-// the package's (/usr/lib, and /lib where it is not a link to it), the role's and
-// an administrator's (/etc), and the runtime one (/run). Any answer but "no such
-// file" is a unit that may be there.
-func billetUnitsMayBeInstalled(root string) bool {
-	for _, dir := range []string{"usr/lib/systemd/system", "lib/systemd/system", "etc/systemd/system",
-		"run/systemd/system"} {
-		for _, unit := range []string{"billet-server.service", "billet-node.service"} {
-			if _, err := os.Lstat(filepath.Join(root, dir, unit)); !errors.Is(err, fs.ErrNotExist) {
-				return true
-			}
+// billetServiceUnits are the units needrestart could restart.
+var billetServiceUnits = []string{"billet-server.service", "billet-node.service"}
+
+// billetUnitsInstalled asks systemd whether a billet service unit is installed
+// anywhere it loads units from, rather than a list of directories billet would
+// have to keep equal to systemd's own search path. It is false only when systemd
+// answers not-found for every unit (measured on systemd 255, Ubuntu 24.04,
+// 2026-11-30: `systemctl show -p LoadState --value` prints not-found for a unit
+// no directory holds and exits 0); no systemctl, a failed run or any other
+// answer is an error or true.
+var billetUnitsInstalled = func(ctx context.Context) (bool, error) {
+	systemctl, err := exec.LookPath("systemctl")
+	if err != nil {
+		return false, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	args := append([]string{"show", "-p", "LoadState", "--value"}, billetServiceUnits...)
+
+	out, err := exec.CommandContext(ctx, systemctl, args...).Output()
+	if err != nil {
+		return false, fmt.Errorf("systemctl show: %w", err)
+	}
+
+	return unitsInstalledFrom(string(out))
+}
+
+// unitsInstalledFrom reads `systemctl show -p LoadState --value` for
+// billetServiceUnits: one value per unit, blank lines between them.
+func unitsInstalledFrom(out string) (bool, error) {
+	var states []string
+
+	for line := range strings.SplitSeq(out, "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			states = append(states, s)
 		}
 	}
 
-	return false
+	if len(states) != len(billetServiceUnits) {
+		return false, fmt.Errorf("systemctl answered %d load states for %d units", len(states), len(billetServiceUnits))
+	}
+
+	for _, s := range states {
+		if s != "not-found" {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // needrestartConfigLimit bounds one needrestart configuration file's read.
@@ -43,7 +81,13 @@ const needrestartConfigLimit = 1 << 20
 // and decides nothing, and it recognises only the shipped line, so a host kept
 // safe some other way (needrestart told never to restart) still reads as a
 // warning that names the file to install.
-func reportNeedrestart(w io.Writer, root string) {
+func reportNeedrestart(ctx context.Context, w io.Writer, root string) {
+	reportNeedrestartWith(w, root, func() (bool, error) { return billetUnitsInstalled(ctx) })
+}
+
+// reportNeedrestartWith is reportNeedrestart with systemd's answer about billet's
+// units supplied, so a test asks no systemd.
+func reportNeedrestartWith(w io.Writer, root string, unitsInstalled func() (bool, error)) {
 	confDir := filepath.Join(root, "etc", "needrestart")
 
 	installed := false
@@ -63,10 +107,9 @@ func reportNeedrestart(w io.Writer, root string) {
 	}
 
 	// NO UNIT, NOTHING TO RESTART: billet run by hand (the getting-started path)
-	// is no service needrestart can restart. Only a positive answer that no
-	// billet unit is installed skips the warning; a name that cannot be examined
-	// keeps it.
-	if !billetUnitsMayBeInstalled(root) {
+	// is no service needrestart can restart. Only systemd's answer that no billet
+	// unit is installed skips the warning; could-not-tell keeps it.
+	if installed, err := unitsInstalled(); err == nil && !installed {
 		_, _ = fmt.Fprintf(w, "restarts no billet service unit is installed, so needrestart has nothing of "+
 			"billet's to restart\n")
 
