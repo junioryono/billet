@@ -94,9 +94,6 @@ func PlanReap(
 			// question: somebody chose it, and the choice outranks this.
 			item.Reason = "a tier pins it"
 
-		case slices.Contains(keep.Goldens, gen.Name):
-			item.Reason = "a golden is cloned from it"
-
 		case verified[gen.Name] && keptByContract[contract] < keep.Keep:
 			keptByContract[contract]++
 
@@ -110,6 +107,11 @@ func PlanReap(
 			}
 
 			item.Reason = reason
+
+		// AFTER WHAT VERIFICATION KEEPS, so it keeps only what would otherwise go and
+		// neither hides that reason nor moves the count of rollbacks.
+		case slices.Contains(keep.Goldens, gen.Name):
+			item.Reason = "a golden is cloned from it"
 		}
 
 		plan = append(plan, item)
@@ -360,11 +362,10 @@ func (c *Client) Generations(ctx context.Context, image string) ([]Generation, e
 
 // GoldenGenerations is the generations of image a golden's system disk is still
 // cloned from, read from each generation's clones (`rbd children`): a disk named
-// golden-<lease id> in the cache pool. A generation already gone holds none; any
+// golden-<lease id> in any pool. A generation already gone holds none; any
 // other answer that cannot be read is an error, never "none".
 func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Generation) ([]string, error) {
 	name, _, _ := strings.Cut(strings.TrimSpace(image), "@")
-	prefix := c.cfg.CachePool + "/" + GoldenPrefix
 
 	var held []string
 
@@ -378,8 +379,11 @@ func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Gene
 			return nil, fmt.Errorf("ceph: tell whether a golden is cloned from %s@%s: %w", name, gen.Name, err)
 		}
 
+		// IN ANY POOL: a site or deployment sharing this image pool keeps its goldens in
+		// a cache pool of its own, and its golden needs the generation as much.
 		if slices.ContainsFunc(children, func(child string) bool {
-			builder, found := strings.CutPrefix(child, prefix)
+			_, image, _ := strings.Cut(child, "/")
+			builder, found := strings.CutPrefix(image, GoldenPrefix)
 
 			return found && isLeaseID(builder)
 		}) {

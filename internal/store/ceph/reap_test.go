@@ -428,6 +428,16 @@ func TestAGenerationAGoldenClonesIsKept(t *testing.T) {
 	if reasons["g20261102000000"] != "" {
 		t.Errorf("an unverified generation no golden clones was kept: %q", reasons["g20261102000000"])
 	}
+
+	// A VERIFIED ONE A GOLDEN ALSO CLONES IS KEPT AS VERIFIED, and counted as such: the
+	// golden's reason only keeps what would otherwise go.
+	verified := PlanReap(all, map[string]bool{"g20261102000000": true}, map[string]string{}, Retention{Keep: 1,
+		Goldens: []string{"g20261102000000"}})
+	for _, item := range verified {
+		if item.Generation.Name == "g20261102000000" && !strings.HasPrefix(item.Reason, "verified") {
+			t.Errorf("a verified generation a golden clones was kept as %q, want verification's reason", item.Reason)
+		}
+	}
 }
 
 // THE GENERATIONS A GOLDEN CLONES ARE READ FROM EACH GENERATION'S CLONES: a disk named
@@ -437,12 +447,15 @@ func TestAGenerationAGoldenClonesIsKept(t *testing.T) {
 func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
 	t.Parallel()
 
-	all := []Generation{{Name: "g1"}, {Name: "g2"}, {Name: "g3"}, {Name: "g4"}}
+	all := []Generation{{Name: "g1"}, {Name: "g2"}, {Name: "g3"}, {Name: "g4"}, {Name: "g5"}}
 	children := map[string]string{
 		"billet-images/ubuntu@g1": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"}]`,
 		"billet-images/ubuntu@g2": `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`,
-		"billet-images/ubuntu@g3": `[{"pool":"other","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"},` +
-			`{"pool":"billet-cache","pool_namespace":"","image":"golden-app"}]`,
+		"billet-images/ubuntu@g3": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-app"},` +
+			`{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef-state"}]`,
+		// ANOTHER SITE'S CACHE POOL, sharing this image pool: its golden holds the
+		// generation too.
+		"billet-images/ubuntu@g4": `[{"pool":"site-b-cache","pool_namespace":"","image":"golden-fedcba9876543210fedcba9876543210"}]`,
 	}
 
 	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
@@ -460,8 +473,8 @@ func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
 	}
 
 	held, err := c.GoldenGenerations(t.Context(), "ubuntu@g9", all)
-	if err != nil || !slices.Equal(held, []string{"g1"}) {
-		t.Errorf("GoldenGenerations = %v, %v, want only the generation a golden clones", held, err)
+	if err != nil || !slices.Equal(held, []string{"g1", "g4"}) {
+		t.Errorf("GoldenGenerations = %v, %v, want only the generations a golden clones, in any pool", held, err)
 	}
 
 	failing := func(context.Context, string, []string) ([]byte, error) {

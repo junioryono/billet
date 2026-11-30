@@ -186,7 +186,7 @@ func (p *Provider) GoldenHolds(ctx context.Context, builder string) (provider.Go
 				continue
 			}
 
-			listed = true
+			listed = goldens[i].Disk
 
 			// AN ENTRY NOT READ SAYS NOTHING OF WHAT READS IT, never that nothing does.
 			if !goldens[i].Read {
@@ -197,8 +197,9 @@ func (p *Provider) GoldenHolds(ctx context.Context, builder string) (provider.Go
 			holds.Clones = append(holds.Clones, goldens[i].Children...)
 		}
 
-		// A RECLAIMED GOLDEN IS NO LONGER LISTED, while forks on any node may still
-		// read it from the trash: those are asked of the trash.
+		// A RECLAIMED GOLDEN'S DISK IS NO LONGER LISTED, though shared files left behind
+		// may be, while forks on any node may still read it from the trash: those are
+		// asked of the trash.
 		if !listed {
 			trashed, err := store.TrashedGoldenClones(ctx, builder)
 			if err != nil {

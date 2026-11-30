@@ -680,6 +680,9 @@ func TestWhatAGoldenStillHoldsIsReported(t *testing.T) {
 	// reading it there are reported, from any node.
 	h.disk.mu.Lock()
 	h.disk.trashedClones = map[string][]string{"0000000000000000000000000000cafe": {"billet-cache/billet-far"}}
+	// ITS SHARED FILES LEFT BEHIND, LISTED WITHOUT A DISK, do not hide the trash.
+	h.disk.goldenList = append(h.disk.goldenList, provider.GoldenDisk{Builder: "0000000000000000000000000000cafe",
+		Files: true, Read: true})
 	h.disk.mu.Unlock()
 
 	reclaimed, err := h.p.GoldenHolds(t.Context(), "0000000000000000000000000000cafe")
