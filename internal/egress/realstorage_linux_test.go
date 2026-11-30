@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -122,5 +123,60 @@ func (n *realNetwork) mustBeDropped(addr netip.Addr, port uint16) {
 	var timeout net.Error
 	if !errors.As(err, &timeout) || !timeout.Timeout() {
 		n.t.Fatalf("connect to %s:%d = %v, want it dropped", addr, port, err)
+	}
+}
+
+// THE ROLE'S OWN GUARD, AS IT RENDERS: checkStorageGuard accepts what network.nft.j2
+// writes with every optional rule on (the SMTP refusal and all three rate limits ahead
+// of the unmarked drop, two guest networks), so it refuses only what the role would
+// not write; and it refuses the same guard without its unmarked drop, read from the
+// same kernel. BILLET_TEST_ROLE_GUARD names the rendered file, which is loaded into
+// this namespace, BILLET_TEST_ROLE_GUARD_STORAGE its public_network and
+// BILLET_TEST_ROLE_GUARD_GUEST one of its guest networks.
+func TestRealTheRolesRenderedGuardIsProved(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	requireRealHost(t)
+
+	path := os.Getenv("BILLET_TEST_ROLE_GUARD")
+	if path == "" {
+		t.Skip("set BILLET_TEST_ROLE_GUARD to network.nft.j2 rendered with a homes block to run this")
+	}
+
+	storage := []netip.Prefix{netip.MustParsePrefix(os.Getenv("BILLET_TEST_ROLE_GUARD_STORAGE"))}
+	guest := netip.MustParsePrefix(os.Getenv("BILLET_TEST_ROLE_GUARD_GUEST"))
+
+	t.Cleanup(func() {
+		takeAway("nft", "delete", "table", "inet", "billet_guard")
+		takeAway("nft", "delete", "table", "ip", "billet_nat")
+	})
+
+	sh(t, "nft", "-f", path)
+
+	if err := checkStorageGuard(t.Context(), runNft, storage, guest); err != nil {
+		t.Fatalf("the role's rendered guard is refused: %v", err)
+	}
+
+	listing, err := exec.CommandContext(t.Context(), "nft", "-a", "list", "chain", "inet", "billet_guard",
+		"forward").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var handle string
+
+	for _, line := range strings.Split(string(listing), "\n") {
+		if strings.Contains(line, `comment "`+StorageUnmarkedComment+`"`) {
+			fields := strings.Fields(line)
+			handle = fields[len(fields)-1]
+		}
+	}
+
+	if handle == "" {
+		t.Fatalf("the rendered forward chain has no unmarked drop:\n%s", listing)
+	}
+
+	sh(t, "nft", "delete", "rule", "inet", "billet_guard", "forward", "handle", handle)
+
+	if err := checkStorageGuard(t.Context(), runNft, storage, guest); err == nil {
+		t.Fatal("the rendered guard without its unmarked drop was accepted")
 	}
 }

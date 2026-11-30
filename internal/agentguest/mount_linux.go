@@ -266,6 +266,10 @@ func unmountPinned(parent int, name string, want []uint64, fstype string) error 
 // pinned parent. AND NO HOME AT THE TARGET IS NOT "UNMOUNTED" WHILE A CEPHFS MOUNT
 // REMAINS: a target that stopped leading to the home leaves it mounted somewhere,
 // which the barrier must not read as done.
+//
+// A COOPERATIVE DRAIN, NOT A REVOCATION: guest root holds the home's key and can
+// mount it again, or make a namespace after the scan. It refuses what a guest's
+// own software leaves behind (a bind, a sandbox's copy) and what it cannot read.
 func Unmount(target string) error {
 	parent, name, err := pinParent(target)
 	if err != nil {
@@ -407,9 +411,11 @@ func mountsEverywhere(proc, fstype string) (map[uint64]string, error) {
 				continue
 			}
 
+			// A THREAD THAT EXITED AND IS NOT YET REAPED ANSWERS EINVAL here, after its
+			// namespace was read (measured, Linux 7.0): ended, not unreadable.
 			raw, err := os.ReadFile(filepath.Join(dir, "mountinfo"))
 			if err != nil {
-				if gone(err) {
+				if gone(err) || errors.Is(err, unix.EINVAL) {
 					continue
 				}
 
