@@ -460,6 +460,9 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		EC2Shapes:      RemoteShapes(cfg),
 		Architectures:  NodeArchitectures(cfg, runtime.GOARCH),
 		CodeBuildFleet: codeBuildFleet(cfg),
+		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend
+		// that runs none says nothing, and is placed none (ADR-017).
+		Workspaces: NodeWorkspaceCapability(ctx, n.provider, slog.Default()),
 
 		Registered: func() {
 			if cacheService != nil {

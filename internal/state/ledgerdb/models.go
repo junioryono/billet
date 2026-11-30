@@ -68,6 +68,40 @@ type ForceDestroy struct {
 	CompletedAt         string
 }
 
+type Golden struct {
+	ID             string
+	Scope          string
+	Image          string
+	Vcpu           int64
+	Memory         int64
+	Provider       string
+	BuilderCompute string
+	Node           string
+	StoreID        string
+	Snapshot       string
+	Deployment     string
+	Disk           string
+	Fingerprint    string
+	RecordDigest   string
+	StateDigest    string
+	MemoryDigest   string
+	State          string
+	Shared         int64
+	RequestedBy    string
+	CreatedAt      string
+	PublishedAt    string
+	RetiredAt      string
+	RemovedAt      string
+	Detail         string
+}
+
+type GoldenCopy struct {
+	GoldenID  string
+	Node      string
+	State     string
+	UpdatedAt string
+}
+
 type IssuedCert struct {
 	Serial   string
 	Node     string
@@ -259,4 +293,88 @@ type StrandedTier struct {
 type TierRelease struct {
 	Tier       string
 	Generation int64
+}
+
+type Workspace struct {
+	ID             string
+	Owner          string
+	Organisation   string
+	Repository     string
+	Name           string
+	GoldenID       string
+	Volume         string
+	VolumeHolder   string
+	State          string
+	Epoch          int64
+	CurrentCompute string
+	Request        string
+	RequestedBy    string
+	RequestedAt    string
+	ForkedFrom     string
+	ForkView       string
+	Branch         string
+	Recovery       string
+	LastActivityAt string
+	IdleWarnedAt   string
+	CreatedBy      string
+	CreatedAt      string
+	UpdatedAt      string
+	DestroyedAt    string
+}
+
+type WorkspaceCompute struct {
+	ID                string
+	Kind              string
+	WorkspaceID       string
+	GoldenID          string
+	GenerationID      string
+	Node              string
+	Site              string
+	Provider          string
+	StoreID           string
+	Vcpu              int64
+	Memory            int64
+	Phase             string
+	Epoch             int64
+	HolderIncarnation string
+	CreatedAt         string
+	LaunchedAt        string
+	StoppingAt        string
+	GoneAt            string
+	GoneProof         string
+	Operator          string
+	Detail            string
+}
+
+type WorkspaceGeneration struct {
+	ID            string
+	WorkspaceID   string
+	SourceCompute string
+	Node          string
+	StoreID       string
+	Fingerprint   string
+	RecordDigest  string
+	StateDigest   string
+	MemoryDigest  string
+	SystemSnap    string
+	VolumeSnap    string
+	State         string
+	ClaimedBy     string
+	CreatedAt     string
+	CompletedAt   string
+	ClaimedAt     string
+	Detail        string
+}
+
+type WorkspaceView struct {
+	ID           string
+	WorkspaceID  string
+	ComputeID    string
+	Node         string
+	StoreID      string
+	Snap         string
+	ForWorkspace string
+	State        string
+	CreatedAt    string
+	ReleasedAt   string
 }

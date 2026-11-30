@@ -18,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/ops/host"
 
 	"github.com/junioryono/billet/internal/ops/setup"
+	opsworkspaces "github.com/junioryono/billet/internal/ops/workspaces"
 
 	"github.com/junioryono/billet/internal/ops/fleetops"
 
@@ -60,6 +61,9 @@ func commands(lc *cli.Lifecycle) []cli.Command {
 			Run: fleetops.CA},
 		{Name: "leases", Summary: "show capacity held for compute nobody has accounted for",
 			Run: fleetops.Leases},
+		{Name: "workspaces", Summary: "show the workspaces and goldens this control plane runs, and record an operator's " +
+			"request to suspend, resume or destroy one",
+			Run: opsworkspaces.Run},
 		{Name: "pool", Summary: "show the rented bare-metal hosts the pool ordered; close an uncertain order, release a held join or a host",
 			Run: fleetops.Pool},
 		{Name: "jobs", Summary: "show which GitHub job a lease, or every lease of a run, ran, how it lived and what it did to the host",

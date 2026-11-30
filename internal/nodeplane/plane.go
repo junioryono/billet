@@ -1402,6 +1402,12 @@ func (p *Plane) register(
 			WireVersion:      negotiated,
 		}
 
+		// WHAT IT CAN DO WITH WORKSPACES, only at the wire that carries their
+		// commands: a capability from a pairing below it would place a workspace on a
+		// node the plane will never send one.
+		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
+
 		var err error
 
 		epoch, err = p.registrar.RegisterNode(ctx, reg)
@@ -2695,9 +2701,11 @@ func (p *Plane) takeLocked(n *node, incarnation string, holding []string) (nodea
 		pend := n.queue[i]
 		request := pend.cmd.RequestIDOf()
 		ordered := pend.cmd.Kind == nodeapi.CommandLaunch || pend.cmd.Kind == nodeapi.CommandDestroy
-		// A LOG READ OR A TERMINAL touches no lease and runs beside everything on the
-		// node, so nothing holds it back and it holds back nothing.
-		independent := pend.cmd.Kind == nodeapi.CommandReadLog || pend.cmd.Kind == nodeapi.CommandAttach
+		// A LOG READ, A TERMINAL OR A WORKSPACE COMMAND touches no job lease and names
+		// no request, so nothing a request holds back holds it back, and it holds back
+		// nothing.
+		independent := pend.cmd.Kind == nodeapi.CommandReadLog || pend.cmd.Kind == nodeapi.CommandAttach ||
+			nodeapi.IsWorkspaceCommand(pend.cmd.Kind)
 
 		switch {
 		case independent:
