@@ -38,6 +38,8 @@ type machine struct {
 	// an I/O error: exit 2 and silence but for its log; nolog drops the log.
 	unreadable map[string]bool
 	nolog      map[string]bool
+	// unopened is a device blkid could not open: its log starts and no probe ends.
+	unopened map[string]bool
 }
 
 func newMachine(t *testing.T) *machine {
@@ -46,7 +48,8 @@ func newMachine(t *testing.T) *machine {
 	root := t.TempDir()
 	m := &machine{t: t, sys: filepath.Join(root, "sys"), proc: filepath.Join(root, "proc"),
 		dev: filepath.Join(root, "dev"), blkid: map[string]string{}, fail: map[string]error{},
-		numbers: map[string]string{}, unreadable: map[string]bool{}, nolog: map[string]bool{}}
+		numbers: map[string]string{}, unreadable: map[string]bool{}, nolog: map[string]bool{},
+		unopened: map[string]bool{}}
 
 	for _, dir := range []string{filepath.Join(m.sys, "class", "block"), filepath.Join(m.sys, "devices"),
 		filepath.Join(m.proc, "self"), m.dev} {
@@ -192,17 +195,22 @@ func (m *machine) run(_ context.Context, bin string, args ...string) ([]byte, er
 		return nil, err
 	}
 
-	log := "4242: libblkid: LOWPROBE: <-- leaving probing loop (failed=1) [SUBLKS idx=78]\n"
+	log := "4242: libblkid:     INIT: library version: 2.39.3 [04-Dec-2023]\n" +
+		"4242: libblkid: LOWPROBE: <-- leaving probing loop (failed=1) [PARTS idx=12]\n" +
+		"4242: libblkid: LOWPROBE: <-- leaving probing loop (failed=1) [SUBLKS idx=78]\n"
 	if m.unreadable[name] {
 		log = "4242: libblkid: LOWPROBE: \tread failed: Input/output error\n" +
 			"4242: libblkid: LOWPROBE: <-- leaving probing loop (failed=-25) [SUBLKS idx=1]\n"
+	}
+	if m.unopened[name] {
+		log = "4242: libblkid:     INIT: library version: 2.39.3 [04-Dec-2023]\n"
 	}
 	if m.nolog[name] {
 		log = ""
 	}
 
 	out, ok := m.blkid[name]
-	if !ok || m.unreadable[name] {
+	if !ok || m.unreadable[name] || m.unopened[name] {
 		return []byte(log), fmt.Errorf("blkid: %w", exitErr(2))
 	}
 
@@ -597,5 +605,18 @@ func TestADriveWhoseProbeFailedIsNotBlank(t *testing.T) {
 	if _, err := ProveBlank(t.Context(), m.run, filepath.Join(m.dev, "nvme2n1")); err == nil ||
 		!strings.Contains(err.Error(), "read failed") {
 		t.Errorf("a drive whose probe failed to read answered %v", err)
+	}
+}
+
+// A LABEL THAT LOOKS LIKE THE LOG IS STILL AN ANSWER: only a line in the log's own
+// shape is the log.
+func TestALabelLikeTheLogIsAnAnswer(t *testing.T) {
+	m := newMachine(t)
+	m.disk("nvme2n1")
+	m.blkid["nvme2n1"] = "LABEL=libblkid:note\nTYPE=xfs\n"
+	m.install()
+
+	if _, err := ProveBlank(t.Context(), m.run, filepath.Join(m.dev, "nvme2n1")); err == nil {
+		t.Error("a drive holding a filesystem labelled like the log was proved blank")
 	}
 }

@@ -346,9 +346,9 @@ func proveUnheld(name, pool string, used map[string]bool) error {
 // with an I/O error at bytes 4096 to 8191 or a VMFS one at 2 MiB answering exactly
 // as a blank one. So the node is proved the kernel's device first, and blkid runs
 // with libblkid's probe log (LIBBLKID_DEBUG=lowprobe), which says `read failed:
-// Input/output error` and leaves its probing loop with a negative status for a read
-// that failed, wherever the probe read; a log naming a failure, or no log at all,
-// is could not tell.
+// Input/output error` and ends its probing loop with a negative status for a read
+// that failed, wherever the probe read; a log naming a failure, or one in which the
+// superblock and partition chains do not both end, is could not tell.
 func blkid(ctx context.Context, run Runner, name string) (map[string]string, bool, error) {
 	node := filepath.Join(devRoot, name)
 	if err := sameDevice(node, name); err != nil {
@@ -367,25 +367,32 @@ func blkid(ctx context.Context, run Runner, name string) (map[string]string, boo
 	}
 
 	fields := map[string]string{}
-	logged := false
+	ended := map[string]bool{}
 
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
 		line := scanner.Text()
 
-		if strings.Contains(line, "libblkid:") {
-			logged = true
-
-			if strings.Contains(line, "read failed") || probeFailed.MatchString(line) {
-				return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid's probe failed to read "+
-					"it (%s)", name, strings.TrimSpace(line))
+		if !probeLog.MatchString(line) {
+			if key, value, ok := strings.Cut(line, "="); ok {
+				fields[key] = value
 			}
 
 			continue
 		}
 
-		if key, value, ok := strings.Cut(line, "="); ok {
-			fields[key] = value
+		if strings.Contains(line, "read failed") {
+			return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid's probe failed to read "+
+				"it (%s)", name, strings.TrimSpace(line))
+		}
+
+		if m := loopEnded.FindStringSubmatch(line); m != nil {
+			if strings.HasPrefix(m[1], "failed=-") {
+				return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid's probe ended on an "+
+					"error (%s)", name, strings.TrimSpace(line))
+			}
+
+			ended[m[2]] = true
 		}
 	}
 
@@ -393,9 +400,11 @@ func blkid(ctx context.Context, run Runner, name string) (map[string]string, boo
 		return nil, false, err
 	}
 
-	if !logged {
-		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid printed no probe log, so "+
-			"whether every probe read cannot be told", name)
+	// BOTH CHAINS MUST HAVE RUN TO THEIR END: a device blkid could not open logs
+	// its start and no loop at all.
+	if !ended["SUBLKS"] || !ended["PARTS"] {
+		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid's probe log does not show "+
+			"its superblock and partition probes ending", name)
 	}
 
 	if blank && len(fields) > 0 {
@@ -410,10 +419,19 @@ func blkid(ctx context.Context, run Runner, name string) (map[string]string, boo
 // and the answer on one stream.
 const blkidScript = `LIBBLKID_DEBUG=lowprobe exec blkid -p -o export "$1" 2>&1`
 
-// probeFailed is the probe log's line for a probing loop that ended on an error: a
-// negative status, where 1 is "nothing found" (measured: failed=-25 for an I/O
-// error, failed=1 on every intact device).
-var probeFailed = regexp.MustCompile(`leaving probing loop \(failed=-\d+\)`)
+// probeLog is a line of libblkid's debug log, as opposed to one of blkid's answer.
+var probeLog = regexp.MustCompile(`^\d+: libblkid: `)
+
+// loopEnded is the probe log's line for a probing chain that ran to its end: what it
+// found (type=...), nothing (failed=1), or an error (a negative status). Measured on
+// util-linux 2.39.3: a blank drive and a blank partition each end their superblock
+// (SUBLKS) and partition (PARTS) chains with failed=1 or type=gpt, an I/O error ends
+// one with failed=-25, and a device blkid cannot open ends none.
+//
+// A probe whose seek fails logs nothing and counts as not found (libblkid's
+// read_buffer clears errno there); a block device's seek fails only for an offset no
+// probe asks, so that is the one silence this accepts.
+var loopEnded = regexp.MustCompile(`leaving probing loop \((failed=-?\d+|type=[^)]*)\) \[(SUBLKS|PARTS) `)
 
 // inUse is every block device mounted (by major:minor, from mountinfo) or used as
 // swap (by kernel name, from /proc/swaps).
