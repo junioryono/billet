@@ -66,6 +66,9 @@ The first GitHub **target**: the owner whose runners this deployment serves, and
 | `private_key_path` | yes | the key GitHub issued once |
 | `max_vcpu`, `max_memory` | no | this target's share: the most its tiers may hold at once between them, inside `server.max_vcpu`/`max_memory`; see [A target's share](#a-targets-share) |
 | `weight` | no | this target's claim on contended room, from 1 to 1000; see [A target's weight](#a-targets-weight) |
+| `workspaces_app.app_id`, `workspaces_app.installation_id` | with `workspaces_app` | the target's workspaces App, a second App with `contents: write` and `pull_requests: write` that workspaces push and open pull requests through; written by `billet github-app create --workspaces`, and refused when it is the target's own `app_id` ([The workspaces App](../operating/workspaces-app.md)) |
+| `workspaces_app.client_id` | no | the workspaces App's client identifier, recorded and not signed with |
+| `workspaces_app.private_key_path` | with `workspaces_app` | its key, a file of its own that no App key names. File-backed identity only: the block is refused under `server.identity.backend: aws-ssm` and under `server.token_broker`, and `billet local backup` does not archive the key ([#991](https://github.com/billet-dev/billet/issues/991)) |
 
 A repository target is **untrusted-only**: a repository has no runner groups, so nothing on GitHub's side can restrict a pool there, and `trust: trusted`, `runner_group` and `workflows` are refused on a tier under one. Its repository becomes the cache scope of each of its tiers, which therefore publish from its default branch by default. Its App holds `administration: write` on that repository, the only permission GitHub offers for registering a repository's runners ([ADR-011](decisions/adr-011-targets-and-repository-scope.md)).
 
@@ -76,7 +79,7 @@ Further targets, each an organization or a repository with its own App, served b
 | Key | Required | Meaning |
 |---|---|---|
 | `name` | yes | the target's name, in the tier-label grammar, unique; what `tiers[].target`, `github-app create --target`, the archive and the host role refer to it by |
-| `org` or `repository`, `app_id`, `client_id`, `installation_id`, `private_key_path`, `max_vcpu`, `max_memory`, `weight` | as for `github` | the target and its credential; with a file-backed identity every target needs its own `private_key_path`, with a store-backed one none may set it |
+| `org` or `repository`, `app_id`, `client_id`, `installation_id`, `private_key_path`, `max_vcpu`, `max_memory`, `weight`, `workspaces_app` | as for `github` | the target and its credential; with a file-backed identity every target needs its own `private_key_path`, with a store-backed one none may set it |
 
 The target's GitHub path (`owner` or `owner/name`) is its identity on the wire and in the ledger; the name is a label for the operator.
 

@@ -215,3 +215,4 @@ d340aa161466 ADR-029 (#541): a tier can now ask for a re-run, on GitHub's proof 
 234e2c160800 ADR-034: a docker node admits untrusted work with node.docker.untrusted_isolation: shared-kernel, for a pool GitHub proves private before every registration; the rule is restated in privilege-and-trust.md
 5f12c0688d5b ADR-034: init --repository with docker is refused unless --accept-shared-kernel accepts untrusted work for a private repository; the sentence now says so.
 56a78693bb74 The Codex review now names gpt-6.2-astra, which the owner asked every session to use on 2026-11-30; the command is otherwise unchanged.
+78c20df65da6 #512: the github row now names workspaces_app, a target's second App for workspaces; the rest of the row is unchanged.
