@@ -58,6 +58,10 @@ type Route struct {
 	// Withheld, when set, are members of Response's type the route never
 	// answers with.
 	Withheld []string
+	// Status is the success's status, 200 when zero.
+	Status int
+	// Request, when set, is a value of the type the route's JSON body is.
+	Request any
 }
 
 // Parameter is one query parameter.
@@ -76,19 +80,48 @@ func Routes() []Route {
 		{Method: http.MethodGet, Pattern: "/api/v1/jobs/{lease}", OperationID: "getJob", Summary: "One job's record",
 			Response: jobrecord.Record{}, PathParameter: "lease", Withheld: jobrecord.WithheldFromReaders,
 			Refusals: []int{http.StatusNotFound}},
+		{Method: http.MethodGet, Pattern: "/api/v1/workspaces", OperationID: "listWorkspaces",
+			Summary: "The caller's own workspaces, newest first", Response: WorkspaceList{},
+			Parameters: []Parameter{{Name: "all", Description: "true includes destroyed and failed workspaces"}},
+			Refusals:   []int{http.StatusNotImplemented}},
+		{Method: http.MethodPost, Pattern: "/api/v1/workspaces", OperationID: "createWorkspace",
+			Summary: "Record a workspace for the caller; the control plane starts it", Response: WorkspaceResponse{},
+			Status: http.StatusAccepted, Request: CreateWorkspaceRequest{},
+			Refusals: []int{http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodGet, Pattern: "/api/v1/workspaces/{id}", OperationID: "getWorkspace",
+			Summary: "One of the caller's workspaces", Response: WorkspaceResponse{}, PathParameter: "id",
+			Refusals: []int{http.StatusNotFound, http.StatusNotImplemented}},
+		{Method: http.MethodDelete, Pattern: "/api/v1/workspaces/{id}", OperationID: "removeWorkspace",
+			Summary: "Record a request to destroy one of the caller's workspaces", Response: WorkspaceResponse{},
+			PathParameter: "id", Status: http.StatusAccepted,
+			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/fork", OperationID: "forkWorkspace",
+			Summary: "Record a fork of one of the caller's running workspaces", Response: WorkspaceResponse{},
+			PathParameter: "id", Status: http.StatusAccepted, Request: ForkWorkspaceRequest{},
+			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/suspend", OperationID: "suspendWorkspace",
+			Summary: "Record a request to suspend one of the caller's workspaces", Response: WorkspaceResponse{},
+			PathParameter: "id", Status: http.StatusAccepted,
+			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/resume", OperationID: "resumeWorkspace",
+			Summary: "Record a request to resume one of the caller's suspended workspaces",
+			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
+			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
 	}
 }
 
 // API serves the routes.
 type API struct {
-	jobs Jobs
-	now  func() time.Time
+	jobs       Jobs
+	workspaces *WorkspaceOps
+	now        func() time.Time
 	// cursors seals the list's cursors under a key this process drew.
 	cursors cipher.AEAD
 }
 
-// New is the API over jobs, on clock now.
-func New(jobs Jobs, now func() time.Time) (*API, error) {
+// New is the API over jobs and, when ws is not nil, a person's own workspaces, on
+// clock now.
+func New(jobs Jobs, ws Workspaces, now func() time.Time) (*API, error) {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("api: draw the cursor key: %w", err)
@@ -104,8 +137,18 @@ func New(jobs Jobs, now func() time.Time) (*API, error) {
 		return nil, fmt.Errorf("api: the cursor key: %w", err)
 	}
 
-	return &API{jobs: jobs, now: now, cursors: aead}, nil
+	return &API{jobs: jobs, workspaces: NewWorkspaceOps(ws), now: now, cursors: aead}, nil
 }
+
+// Workspaces is the operations on a person's own workspaces, which MCP's tools
+// call too.
+func (a *API) Workspaces() *WorkspaceOps { return a.workspaces }
+
+// refuseTokenJobs is a billet-minted token on a jobs route: it was approved for a
+// person's workspaces, and a job is read by what a person may see, which only a
+// session or an issuer's token carries.
+var refuseTokenJobs = &Refusal{http.StatusForbidden, CodeForbidden,
+	"this token was approved for workspaces; jobs are read with a session or an issuer's token"}
 
 // ServeHTTP serves a request the edge authenticated. One the edge did not, with
 // no grant in its context, is refused: nothing here is anonymous.
@@ -119,10 +162,32 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/session", func(w http.ResponseWriter, _ *http.Request) { a.session(w, grant) })
-	mux.HandleFunc("GET /api/v1/jobs", func(w http.ResponseWriter, r *http.Request) { a.listJobs(w, r, grant) })
-	mux.HandleFunc("GET /api/v1/jobs/{lease}", func(w http.ResponseWriter, r *http.Request) {
+	jobs := func(next func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if grant.IsToken() {
+				a.writeRefusal(w, refuseTokenJobs)
+
+				return
+			}
+			next(w, r)
+		}
+	}
+	mux.HandleFunc("GET /api/v1/jobs", jobs(func(w http.ResponseWriter, r *http.Request) { a.listJobs(w, r, grant) }))
+	mux.HandleFunc("GET /api/v1/jobs/{lease}", jobs(func(w http.ResponseWriter, r *http.Request) {
 		a.job(w, r, grant, r.PathValue("lease"))
-	})
+	}))
+
+	on := func(h func(http.ResponseWriter, *http.Request, *webauth.Grant)) func(http.ResponseWriter, *http.Request) {
+		return func(w http.ResponseWriter, r *http.Request) { h(w, r, grant) }
+	}
+	ops := a.workspaces
+	mux.HandleFunc("GET /api/v1/workspaces", on(a.listWorkspaces))
+	mux.HandleFunc("POST /api/v1/workspaces", on(a.createWorkspace))
+	mux.HandleFunc("GET /api/v1/workspaces/{id}", on(a.getWorkspace))
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", on(a.requestWorkspace(ops.Remove)))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", on(a.forkWorkspace))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", on(a.requestWorkspace(ops.Suspend)))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", on(a.requestWorkspace(ops.Resume)))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, "no such route")
 	})

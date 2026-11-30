@@ -64,21 +64,52 @@ type WriteAccess interface {
 var ErrNoWriteProof = errors.New("workspacectl: nothing here can prove a workspace's owner may write to its " +
 	"repository: no target has a workspaces_app")
 
+// ErrNotProved is a create, a fork or a resume refused because its owner was not
+// proved able to write: GitHub's refusal, or GitHub not answering, which the error
+// it wraps tells apart. Either way nothing was recorded.
+var ErrNotProved = errors.New("workspacectl: the owner was not proved able to write to the repository")
+
 // ErrNotConfigured is a request to a control plane whose server.workspaces is absent.
 var ErrNotConfigured = errors.New("workspacectl: this control plane runs no workspaces " +
 	"(server.workspaces is not configured)")
 
+// Requests is the request side of the controller: the creates, forks and explicit
+// requests an owner or an operator makes, each recorded in the ledger for the
+// reconciler to carry out. It needs no node wire, so the edge holds one of its own,
+// built before scheduling starts (#517).
+type Requests struct {
+	alloc *alloc.Allocator
+	cfg   *config.WorkspacesConfig
+	// access proves an owner may write before a create, a fork or a resume; nil
+	// refuses all three.
+	access WriteAccess
+}
+
+// NewRequests is the request side alone, over the ledger, configured by the same
+// options a Controller takes (only those that touch requests have any effect), so
+// what steers a harness's controller steers the edge's requests too.
+func NewRequests(a *alloc.Allocator, cfg *config.WorkspacesConfig, opts ...Option) (*Requests, error) {
+	if a == nil {
+		return nil, errors.New("workspacectl: requests need the ledger")
+	}
+
+	c := &Controller{Requests: &Requests{alloc: a, cfg: cfg}}
+	for _, opt := range opts {
+		opt(c)
+	}
+
+	return c.Requests, nil
+}
+
 // Controller is the workspace and golden controller.
 type Controller struct {
-	alloc      *alloc.Allocator
+	*Requests
+
 	wire       Wire
-	cfg        *config.WorkspacesConfig
 	deployment string
 	log        *slog.Logger
 	now        func() time.Time
 	notify     Notifier
-	// access proves an owner may write before a create or a fork; nil refuses both.
-	access     WriteAccess
 	every      time.Duration
 	sweepEvery time.Duration
 	lastSweep  time.Time
@@ -139,7 +170,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 	}
 
 	c := &Controller{
-		alloc: a, wire: wire, cfg: cfg, deployment: deployment, log: log, now: time.Now,
+		Requests: &Requests{alloc: a, cfg: cfg}, wire: wire, deployment: deployment, log: log, now: time.Now,
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		absentSince: map[string]time.Time{}, lastFind: map[string]time.Time{},
@@ -155,11 +186,20 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 // CreateRequest asks for a workspace.
 type CreateRequest struct {
 	Owner, Organisation, Repository, Name, GoldenID, By string
+	// OwnerID, when positive, is GitHub's id for the person asking, as their
+	// sign-in proved it: the owner's login must resolve to it, or the create is
+	// refused, so a login renamed and taken by somebody else gives nobody a
+	// workspace of another's (#517).
+	OwnerID int64
 }
+
+// ErrNotTheOwner is a create whose owner's login GitHub resolves to somebody other
+// than the person who asked.
+var ErrNotTheOwner = errors.New("workspacectl: the owner's login names another GitHub user than the one asking")
 
 // Create records a workspace from a published golden, its first compute placed and
 // charged. The reconciler starts it.
-func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.Workspace, error) {
+func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Workspace, error) {
 	if c.cfg == nil {
 		return workspace.Workspace{}, ErrNotConfigured
 	}
@@ -179,8 +219,12 @@ func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.W
 	// included, records nothing.
 	proved, err := c.access.ProveNewOwner(ctx, req.Owner, req.Organisation, req.Repository)
 	if err != nil {
-		return workspace.Workspace{}, fmt.Errorf("%w: %s may not be given a workspace of %s: %w",
-			alloc.ErrWorkspaceRefused, req.Owner, req.Repository, err)
+		return workspace.Workspace{}, fmt.Errorf("%w: %w: %s may not be given a workspace of %s: %w",
+			alloc.ErrWorkspaceRefused, ErrNotProved, req.Owner, req.Repository, err)
+	}
+
+	if req.OwnerID > 0 && proved.User != req.OwnerID {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNotTheOwner)
 	}
 
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
@@ -194,7 +238,7 @@ func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.W
 
 // Fork records a fork of a running workspace for the same owner, on branch (empty
 // is billet/<name>).
-func (c *Controller) Fork(ctx context.Context, sourceID, name, branch, by string) (workspace.Workspace, error) {
+func (c *Requests) Fork(ctx context.Context, sourceID, name, branch, by string) (workspace.Workspace, error) {
 	if c.cfg == nil {
 		return workspace.Workspace{}, ErrNotConfigured
 	}
@@ -219,8 +263,8 @@ func (c *Controller) Fork(ctx context.Context, sourceID, name, branch, by string
 	// A FORK IS A NEW WORKSPACE, so its owner is proved again, by the ids the
 	// source recorded; the fork's transaction refuses a source that is not theirs.
 	if err := c.access.ProveOwner(ctx, source.Repository, proved); err != nil {
-		return workspace.Workspace{}, fmt.Errorf("%w: %s may not be given a fork of %s: %w",
-			alloc.ErrWorkspaceRefused, source.Owner, source.ID, err)
+		return workspace.Workspace{}, fmt.Errorf("%w: %w: %s may not be given a fork of %s: %w",
+			alloc.ErrWorkspaceRefused, ErrNotProved, source.Owner, source.ID, err)
 	}
 
 	ws, _, _, err := c.alloc.ForkWorkspace(ctx, sourceID, name, branch, by, c.cfg.MaxPerOwner, proved)
@@ -229,9 +273,44 @@ func (c *Controller) Fork(ctx context.Context, sourceID, name, branch, by string
 }
 
 // Request records an explicit request that names a workspace.
-func (c *Controller) Request(ctx context.Context, id string, req workspace.Request, by string) error {
+func (c *Requests) Request(ctx context.Context, id string, req workspace.Request, by string) error {
 	return c.alloc.RequestWorkspace(ctx, id, req, by)
 }
+
+// Resume records a resume of a suspended workspace once its owner is proved, by the
+// ids it recorded, still able to write: a resume mints the guest a fresh repository
+// token, so it grants access again, as a create does (#517). A workspace from
+// before the ids were recorded cannot be proved, and an operator resumes it.
+func (c *Requests) Resume(ctx context.Context, id, by string) error {
+	if c.cfg == nil {
+		return ErrNotConfigured
+	}
+
+	if c.access == nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	ws, err := c.alloc.Workspace(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	proved := alloc.ProvedOwner{User: ws.OwnerID, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
+	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
+		return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids; an operator resumes it",
+			alloc.ErrWorkspaceRefused, ws.ID)
+	}
+
+	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
+		return fmt.Errorf("%w: %w: %s may not resume %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner,
+			ws.ID, err)
+	}
+
+	return c.alloc.RequestWorkspace(ctx, id, workspace.RequestResume, by)
+}
+
+// Configured says this control plane runs workspaces.
+func (c *Requests) Configured() bool { return c.cfg != nil }
 
 // BuildGolden records a golden build of an allowed image within the configured
 // shape, its builder placed and charged. The reconciler builds it.

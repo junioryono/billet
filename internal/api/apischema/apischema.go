@@ -42,7 +42,7 @@ func Generate(root string) ([]byte, error) {
 		}
 		out = append(out, openapi.Route{Method: r.Method, Pattern: r.Pattern, OperationID: r.OperationID,
 			Summary: r.Summary, Response: r.Response, Withheld: r.Withheld, Parameters: params,
-			PathParameter: r.PathParameter, Refusals: r.Refusals})
+			PathParameter: r.PathParameter, Refusals: r.Refusals, Status: r.Status, Request: r.Request})
 	}
 
 	return openapi.Generate(openapi.Document{

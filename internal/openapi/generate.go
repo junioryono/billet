@@ -31,10 +31,15 @@ import (
 // Route is one route of the API, as the document describes it.
 type Route struct {
 	Method, Pattern, OperationID, Summary string
-	// Response is a value of the type a 200 answers with, and Withheld the
+	// Response is a value of the type a success answers with, and Withheld the
 	// members of it the route never answers with.
 	Response any
 	Withheld []string
+	// Status is the success's status, 200 when zero; a request the control plane
+	// records and carries out later is 202.
+	Status int
+	// Request, when set, is a value of the type the route's JSON body is.
+	Request any
 	// Parameters are the query parameters; PathParameter the one {name}.
 	Parameters    []Parameter
 	PathParameter string
@@ -93,8 +98,12 @@ func Generate(d Document) ([]byte, error) {
 			respRef = g.withheld(reflect.TypeOf(r.Response), r.Withheld)
 		}
 
+		status := r.Status
+		if status == 0 {
+			status = 200
+		}
 		responses := map[string]any{
-			"200": map[string]any{"description": r.Summary,
+			fmt.Sprint(status): map[string]any{"description": r.Summary,
 				"content": map[string]any{"application/json": map[string]any{"schema": respRef}}},
 		}
 		for _, status := range refusalsOf(r.Refusals) {
@@ -123,7 +132,22 @@ func Generate(d Document) ([]byte, error) {
 		if params != nil {
 			op["parameters"] = params
 		}
-		paths[r.Pattern] = map[string]any{strings.ToLower(r.Method): op}
+		if r.Request != nil {
+			op["requestBody"] = map[string]any{"required": true,
+				"content": map[string]any{"application/json": map[string]any{"schema": g.ref(reflect.TypeOf(r.Request))}}}
+		}
+
+		// SEVERAL METHODS ON ONE PATH share its item: a second route on a pattern
+		// adds its method, and one method named twice is refused.
+		item, _ := paths[r.Pattern].(map[string]any)
+		if item == nil {
+			item = map[string]any{}
+			paths[r.Pattern] = item
+		}
+		if _, dup := item[strings.ToLower(r.Method)]; dup {
+			g.problems = append(g.problems, fmt.Errorf("%s %s is described twice", r.Method, r.Pattern))
+		}
+		item[strings.ToLower(r.Method)] = op
 	}
 	if len(g.problems) > 0 {
 		return nil, fmt.Errorf("openapi: %w", errors.Join(g.problems...))
@@ -138,8 +162,10 @@ func Generate(d Document) ([]byte, error) {
 			"securitySchemes": map[string]any{
 				"session": map[string]any{"type": "apiKey", "in": "cookie", "name": d.SessionCookie,
 					"description": "a browser's session, from signing in at /auth/github/start or /auth/oidc/{name}/start"},
-				"bearer": map[string]any{"type": "http", "scheme": "bearer", "bearerFormat": "JWT",
-					"description": "a token from an OpenID Connect issuer the control plane is configured to trust"},
+				"bearer": map[string]any{"type": "http", "scheme": "bearer",
+					"description": "a token from an OpenID Connect issuer the control plane is configured to " +
+						"trust, or one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
+						"person's own workspaces only"},
 			},
 		},
 		"security": []any{map[string]any{"session": []any{}}, map[string]any{"bearer": []any{}}},
@@ -158,6 +184,8 @@ var refusalWords = map[int]string{
 	401: "the request carries no authentication the control plane accepts",
 	403: "the request is not allowed",
 	404: "nothing the caller may see is there",
+	409: "what was asked conflicts with where the thing it names is, or with what the control plane holds",
+	501: "this control plane does not offer what was asked",
 	503: "who the caller is, what they may see, or what they asked for could not be read just now",
 }
 

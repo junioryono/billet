@@ -89,6 +89,30 @@ func NewSessionID() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+// The prefixes a billet-minted token carries, so the edge tells its own tokens
+// from an issuer's JWT without parsing either, and a token pasted somewhere it
+// should not be says what it is (#517).
+const (
+	AccessTokenPrefix  = "bat_"
+	RefreshTokenPrefix = "brt_"
+	DeviceCodePrefix   = "bdc_"
+	CodePrefix         = "bac_"
+)
+
+// ScopeWorkspaces is the one scope a billet-minted token is approved for: acting
+// on its person's own workspaces.
+const ScopeWorkspaces = "workspaces"
+
+// NewToken draws a fresh token with prefix, 256 bits after it.
+func NewToken(prefix string) (Secret, error) {
+	s, err := NewSecret()
+	if err != nil {
+		return "", err
+	}
+
+	return Secret(prefix + string(s)), nil
+}
+
 // Challenge is a PKCE verifier's S256 challenge.
 func Challenge(verifier Secret) string {
 	sum := sha256.Sum256([]byte(verifier))

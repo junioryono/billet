@@ -148,6 +148,9 @@ type Options struct {
 	// /api/v1/openapi.json without it.
 	API    http.Handler
 	Schema []byte
+	// Tokens, when set, is the edge's authorisation server and MCP endpoint
+	// (#517); nil serves neither.
+	Tokens *TokenOptions
 	// Now is the clock; Log where the edge says what it did.
 	Now func() time.Time
 	Log *slog.Logger
@@ -169,6 +172,12 @@ type Server struct {
 	live map[string]*live
 	sf   singleflight.Group
 
+	// codes and devices are the authorisation server's approvals waiting to be
+	// exchanged, and inflight the token grants of requests being served.
+	codes    codeBook
+	devices  deviceBook
+	inflight inflight
+
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.
 	authenticatedHook func()
@@ -183,6 +192,8 @@ func New(base context.Context, o Options) (*Server, error) {
 		return nil, errors.New("edge: a session lifetime and a recheck are required")
 	case o.GitHub == nil && len(o.Issuers) == 0:
 		return nil, errors.New("edge: nothing to sign anybody in with")
+	case o.Tokens != nil && (o.Tokens.Store == nil || o.Tokens.RefreshLifetime <= 0 || o.GitHub == nil):
+		return nil, errors.New("edge: tokens need a store, a refresh lifetime and GitHub sign-in")
 	}
 
 	key := make([]byte, 32)
@@ -206,13 +217,35 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		api.WriteBody(w, s.opts.Schema)
 	})
-	mux.Handle("/api/v1/", s.authenticated(s.opts.API))
+	mux.Handle("/api/v1/", s.authenticated(s.opts.API, resourceAPI))
 
 	mux.HandleFunc("GET /auth/github/start", s.githubStart)
 	mux.HandleFunc("GET /auth/github/callback", s.githubCallback)
 	mux.HandleFunc("GET /auth/oidc/{name}/start", s.oidcStart)
 	mux.HandleFunc("GET /auth/oidc/{name}/callback", s.oidcCallback)
 	mux.HandleFunc("POST /auth/sign-out", s.signOut)
+
+	// THE AUTHORISATION SERVER AND MCP ONLY WHEN ASKED FOR (server.edge.tokens):
+	// their anonymous routes never appear on an edge that did not configure them.
+	if s.tokensOn() {
+		mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.authServerMetadata)
+		mux.HandleFunc("GET /.well-known/oauth-protected-resource/api/v1",
+			s.resourceMetadata(resourceAPI, "billet control plane API"))
+		mux.HandleFunc("POST /oauth/register", s.register)
+		mux.HandleFunc("GET /oauth/authorize", s.authorizeGet)
+		mux.HandleFunc("POST /oauth/authorize", s.authorizePost)
+		mux.HandleFunc("POST /oauth/token", s.tokenEndpoint)
+		mux.HandleFunc("POST /oauth/revoke", s.revokeToken)
+		mux.HandleFunc("POST /oauth/device_authorization", s.deviceAuthorization)
+		mux.HandleFunc("GET /oauth/device", s.deviceGet)
+		mux.HandleFunc("POST /oauth/device", s.devicePost)
+
+		if s.opts.Tokens.MCP != nil {
+			mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp",
+				s.resourceMetadata(resourceMCP, "billet workspaces (MCP)"))
+			mux.Handle("/mcp", s.authenticated(s.opts.Tokens.MCP, resourceMCP))
+		}
+	}
 
 	return s.guarded(mux)
 }
