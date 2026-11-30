@@ -32,8 +32,10 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Two defects survived every unit test and died on the first real launch**
 - **A restore loads paused, links its snapshot read-only, and is configured only by the jailer.**
 - **A guest's network policy goes on its tap's name before the tap exists, and comes off only on proof it is gone.**
+- **A root disk on a thin pool is a volume over a per-node read-only origin clone, recorded before it is made and removed only once its table proves it the pool's (ADR-033).**
 - **A frame to a link-local MAC never reaches the bridge's prerouting hook, so no rule there sees it.**
 - **Replacing a drive writes its device back before the VMM answers, so a detach flushes first.**
+- **A running guest's model credential is replaced by a merge into its metadata, given only to the VMM that is the jail's (#513).**
 
 ### Tart: [references/tart.md](references/tart.md)
 

@@ -57,6 +57,8 @@ Byte sizes are written as `32GiB`, `512MiB` and parsed exactly; durations as Go 
 | `edge.github.client_id` | for GitHub sign-in | the deployment's sign-in App's client id: an App with no permissions beyond metadata, installed on every served owner or repository |
 | `edge.github.client_secret_env`, `edge.github.client_secret_file` | for GitHub sign-in, one of | the environment variable or absolute file the sign-in App's client secret is read from; never the secret |
 | `edge.oidc[]` | no | an OpenID Connect issuer whose tokens the edge accepts as `Authorization: Bearer` and, with a client, signs people in through: `name` (as an alert's, unique), `issuer` (https, byte for byte the tokens' `iss`, unique), `audience` (what a token's `aud` must contain), `client_id` with one of `client_secret_env` and `client_secret_file` (only for browser sign-in), `required_claim` (`name` and `value`, a string equal to it or a list holding it), and `grant` (`owners`, organisations served whole, and `repositories`, served repositories; at least one, and never anything the deployment does not serve) |
+| `agent_auth.bedrock.region` | with `agent_auth.bedrock` | the region the control plane asks STS in, and the region a workspace's Bedrock credential is for. The control plane's own AWS credential is the standard chain (environment, then the instance's role); without this block it mints no Bedrock credential ([Credential homes](../operating/credential-homes.md#model-credentials)) |
+| `agent_auth.bedrock.endpoint` | no | an STS endpoint in place of the regional one, for a VPC interface endpoint; `https`, naming only a scheme and a host |
 
 ## `github`
 
@@ -166,6 +168,17 @@ The per-sample series a node reports with each job records the wall time of its 
 ### `node.docker` (optional, docker only)
 
 `untrusted_isolation`: absent, this node runs only trusted tiers, as it always has. `shared-kernel` accepts untrusted work in containers that share this host's kernel, so every workflow of a private repository runs here, pull requests included, and a job that escapes its container is root on the host. The control plane mints such a job's registration only after GitHub proves the pool private: the tier's runner group (the default group when it names none) does not allow public repositories, or the repository target is not public. `billet check` asks the same, and refuses a config whose own docker node would refuse every job of an untrusted tier. `billet init --accept-shared-kernel` writes it. [ADR-034](decisions/adr-034-untrusted-docker-on-private-pools.md) says why.
+
+`node.ceph.homes` (optional) is where workspace owners' credential homes live ([Credential homes](../operating/credential-homes.md), #513). Its identity is the provisioning one, never the node's rbd identity. The cluster must run Ceph 20 or later, whose volumes module puts a home's group in its RADOS namespace.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `fs` | yes | the CephFS volume the homes live in, this deployment's alone (it holds this deployment's group and nothing else, which `billet check` and every home's provisioning prove): letters, digits and `.`, starting with a letter or digit, at most 63, with neither `-` nor `_`, because it ends the volume in a home key's name |
+| `group` | yes | the subvolume group holding this deployment's homes, one per deployment on a shared cluster: letters, digits and `.`, starting with a letter or digit, at most 63, with neither `-` nor `_`, because each ends the group in a name that keeps one group's homes from another's (a key's name, which the provisioning identity reads back by prefix, and the home's RADOS namespace) |
+| `user` | no | the provisioning identity, without `client.` (default `billet-homes-<fs>-<group>`, one per volume and group, so no two deployments share one); `admin` and `node.ceph.user` are refused |
+| `keyring_path` | no | that identity's keyring, absolute; absent, Ceph's search path |
+| `size` | no | each home's quota (default `1GiB`, at least `64MiB`). The filesystem's limit, not the storage's: the client enforces it, and a home's client is its guest, so the volume's data pool must carry a quota of its own, which `billet check` requires |
+| `public_network` | yes | the cluster's public network, as IPv4 prefixes no broader than a /8 and without host bits: where a guest carrying a home reaches its monitors, MDS and OSDs on Ceph's ports, and nothing else internal. Every monitor must be inside it |
 
 ### `node.tart` (optional)
 

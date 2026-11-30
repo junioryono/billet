@@ -300,6 +300,10 @@ type ServerConfig struct {
 	// Edge serves sign-in and the API to browsers and programs (ADR-035).
 	// Absent, nothing is served. See edge.go.
 	Edge *EdgeConfig `yaml:"edge,omitempty"`
+
+	// AgentAuth is how the control plane obtains a workspace agent's model
+	// credentials for a user without a subscription login (#513). Nil obtains none.
+	AgentAuth *AgentAuthConfig `yaml:"agent_auth,omitempty"`
 }
 
 // MetricsConfig is one role's Prometheus endpoint: /metrics, and the Go
