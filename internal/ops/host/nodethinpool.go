@@ -62,6 +62,12 @@ func nodeThinPoolInit(ctx context.Context, env cli.Env, args []string, run thinp
 		return fmt.Errorf("billet node thin-pool init: %w", err)
 	}
 
+	// THE DRIVE CHECKED ONCE MORE BEFORE ITS METADATA IS ZEROED: the attachment that
+	// was proved and partitioned, still.
+	if err := thinpool.SameAttachment(name, prepared.DiskSeq); err != nil {
+		return fmt.Errorf("billet node thin-pool init: %w", err)
+	}
+
 	if err := pool.Format(ctx); err != nil {
 		return fmt.Errorf("billet node thin-pool init: the drive is partitioned and the pool not made: %w", err)
 	}

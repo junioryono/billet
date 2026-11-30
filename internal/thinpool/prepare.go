@@ -31,6 +31,8 @@ const (
 type Prepared struct {
 	Metadata, Data         string
 	MetadataLink, DataLink string
+	// DiskSeq is the drive's diskseq, which the format checks again first.
+	DiskSeq string
 }
 
 // PrepareDrive gives the whole, blank drive the kernel calls name to a pool: it
@@ -46,6 +48,14 @@ type Prepared struct {
 // so the format goes to the kernel paths and the links are only printed.
 func PrepareDrive(ctx context.Context, run Runner, name string) (Prepared, error) {
 	node := filepath.Join(devRoot, name)
+
+	// ONE ATTACHMENT OF THE DRIVE THROUGHOUT: its diskseq read before the proof and
+	// checked again before parted writes, so a drive attached under the same name
+	// meanwhile is never the one erased.
+	seq, err := DiskSeq(name)
+	if err != nil {
+		return Prepared{}, err
+	}
 
 	disk, err := ProveBlank(ctx, run, node)
 	if err != nil {
@@ -69,6 +79,10 @@ func PrepareDrive(ctx context.Context, run Runner, name string) (Prepared, error
 	metaMiB := min(max(size>>20/256, minMetadataMiB), maxMetadataMiB)
 	if size>>20 < 4*(metaMiB+1) {
 		return Prepared{}, fmt.Errorf("thinpool: %s holds %d MiB, too little for a pool", disk, size>>20)
+	}
+
+	if err := SameAttachment(name, seq); err != nil {
+		return Prepared{}, err
 	}
 
 	// MEASURED with GNU parted 3.6: these arguments write a GPT whose two partitions
@@ -132,5 +146,26 @@ func PrepareDrive(ctx context.Context, run Runner, name string) (Prepared, error
 		*want.link = link
 	}
 
+	if err := SameAttachment(name, seq); err != nil {
+		return Prepared{}, err
+	}
+
+	p.DiskSeq = seq
+
 	return p, nil
+}
+
+// SameAttachment refuses a drive whose diskseq is no longer seq: another drive
+// attached under its name.
+func SameAttachment(drive, seq string) error {
+	now, err := DiskSeq(drive)
+	if err != nil {
+		return err
+	}
+
+	if now != seq {
+		return fmt.Errorf("thinpool: %s is another attachment now (diskseq %s, not %s)", drive, now, seq)
+	}
+
+	return nil
 }

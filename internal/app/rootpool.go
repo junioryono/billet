@@ -62,17 +62,31 @@ func openRootPool(
 ) (*thinroot.Disk, error) {
 	rp := cfg.Node.Firecracker.RootPool
 
-	pool, err := thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, run)
+	configured, err := thinpool.New(thinpool.PoolName, rp.Metadata, rp.Data, run)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := thinpool.ProveDedicated(ctx, run, pool); err != nil {
+	proved, err := thinpool.ProveDedicated(ctx, run, configured)
+	if err != nil {
 		return nil, fmt.Errorf("billet: node.firecracker.root_pool is not on a drive of its own: %w", err)
+	}
+
+	// THE POOL IS ACTIVATED ON THE DEVICES PROVED, by kernel path, never on the
+	// configured links again, which udev could reassign meanwhile; and proved once
+	// more once it holds them, the same attachment of the same drive.
+	pool, err := thinpool.New(thinpool.PoolName, proved.Metadata, proved.Data, run)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := pool.Activate(ctx); err != nil {
 		return nil, fmt.Errorf("billet: node.firecracker.root_pool: %w", err)
+	}
+
+	if again, err := thinpool.ProveDedicated(ctx, run, pool); err != nil || again != proved {
+		return nil, fmt.Errorf("billet: node.firecracker.root_pool changed while it was activated (%+v, then %+v): %w",
+			proved, again, err)
 	}
 
 	disk, err := thinroot.New(slog.Default(), store, pool, cfg.Node.StateDir,

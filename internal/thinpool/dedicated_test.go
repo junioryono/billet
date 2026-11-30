@@ -83,6 +83,8 @@ func (m *machine) device(dir, name string, partition bool) {
 	files := map[string]string{"dev": number, "size": "1024"}
 	if partition {
 		files["partition"] = "1"
+	} else {
+		files["diskseq"] = strconv.Itoa(100 + m.minor)
 	}
 
 	for file, value := range files {
@@ -93,7 +95,13 @@ func (m *machine) device(dir, name string, partition bool) {
 		m.t.Fatal(err)
 	}
 
-	m.write(filepath.Join(m.dev, name), "")
+	// A NODE AS LARGE AS SYSFS SAYS, so it reads at both ends.
+	node := filepath.Join(m.dev, name)
+	m.write(node, "")
+	if err := os.Truncate(node, 1024*512); err != nil {
+		m.t.Fatal(err)
+	}
+
 	m.numbers[name] = number
 }
 
@@ -260,8 +268,15 @@ func TestADriveGivenOverToThePoolIsDedicated(t *testing.T) {
 	m := dedicatedDrive(t)
 	m.install()
 
-	if err := ProveDedicated(t.Context(), m.run, m.pool()); err != nil {
+	proved, err := ProveDedicated(t.Context(), m.run, m.pool())
+	if err != nil {
 		t.Fatalf("a dedicated drive was refused: %v", err)
+	}
+
+	want := Proved{Metadata: filepath.Join(m.dev, "nvme1n1p1"), Data: filepath.Join(m.dev, "nvme1n1p2"),
+		DiskSeq: readFile(t, filepath.Join(m.sys, "devices", "nvme1n1", "diskseq"))}
+	if proved != want {
+		t.Errorf("ProveDedicated answered %+v, want the kernel paths and the drive's diskseq %+v", proved, want)
 	}
 }
 
@@ -294,6 +309,15 @@ func TestADriveThatIsNotThePoolsAloneIsRefused(t *testing.T) {
 			}
 		},
 		"the data's node another device": func(m *machine) { m.numbers["nvme1n1p2"] = "8:16" },
+		// BLKID'S EXIT 2 IS ALSO ITS ANSWER FOR A DEVICE IT COULD NOT READ.
+		"the drive unreadable at its end": func(m *machine) {
+			if err := os.Truncate(filepath.Join(m.dev, "nvme1n1"), 4096); err != nil {
+				m.t.Fatal(err)
+			}
+		},
+		"an OSD on the data":       func(m *machine) { m.label("nvme1n1p2", DataLabel, "TYPE=ceph_bluestore\n") },
+		"an LVM group on the data": func(m *machine) { m.label("nvme1n1p2", DataLabel, "TYPE=LVM2_member\n") },
+		"no diskseq":               func(m *machine) { m.remove(filepath.Join(m.sys, "devices", "nvme1n1", "diskseq")) },
 		// AN UNREADABLE PARTITION MARKER COULD BE A PARTITION, so the listing refuses.
 		"a partition marker that cannot be read": func(m *machine) {
 			dir := filepath.Join(m.sys, "devices", "nvme1n1", "nvme1n1p3")
@@ -310,7 +334,7 @@ func TestADriveThatIsNotThePoolsAloneIsRefused(t *testing.T) {
 			change(m)
 			m.install()
 
-			if err := ProveDedicated(t.Context(), m.run, m.pool()); err == nil {
+			if _, err := ProveDedicated(t.Context(), m.run, m.pool()); err == nil {
 				t.Errorf("a drive with %s was proved dedicated", name)
 			}
 		})
@@ -328,7 +352,7 @@ func TestADataDeviceOnAnotherDriveIsRefused(t *testing.T) {
 	p := m.pool()
 	p.Data = filepath.Join(m.dev, "sdb1")
 
-	if err := ProveDedicated(t.Context(), m.run, p); err == nil {
+	if _, err := ProveDedicated(t.Context(), m.run, p); err == nil {
 		t.Error("a pool whose data is another drive's partition was proved dedicated")
 	}
 }
@@ -345,7 +369,7 @@ func TestAPoolOnWholeDrivesIsRefused(t *testing.T) {
 
 	p := &Pool{Name: "billet-roots", Metadata: filepath.Join(m.dev, "nvme5n1"), Data: filepath.Join(m.dev, "nvme6n1"),
 		run: m.run}
-	if err := ProveDedicated(t.Context(), m.run, p); err == nil {
+	if _, err := ProveDedicated(t.Context(), m.run, p); err == nil {
 		t.Error("a pool on whole drives was proved dedicated")
 	}
 }
@@ -412,6 +436,7 @@ func TestPreparingADriveGivesItTwoLabelledPartitions(t *testing.T) {
 		Metadata: filepath.Join(m.dev, "nvme2n1p1"), Data: filepath.Join(m.dev, "nvme2n1p2"),
 		MetadataLink: filepath.Join(m.dev, "by-partlabel", MetadataLabel),
 		DataLink:     filepath.Join(m.dev, "by-partlabel", DataLabel),
+		DiskSeq:      readFile(t, filepath.Join(m.sys, "devices", "nvme2n1", "diskseq")),
 	}
 	if prepared != want {
 		t.Errorf("PrepareDrive answered %+v, want %+v", prepared, want)
@@ -479,5 +504,68 @@ func TestExitStatusReadsAWrappedExit(t *testing.T) {
 
 	if got := exitStatus(errors.New("no exit here")); got != -1 {
 		t.Errorf("exitStatus = %d, want -1", got)
+	}
+}
+
+func (m *machine) remove(path string) {
+	m.t.Helper()
+
+	if err := os.Remove(path); err != nil {
+		m.t.Fatal(err)
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return strings.TrimSpace(string(b))
+}
+
+// A DRIVE ATTACHED AGAIN UNDER THE SAME NAME IS ANOTHER DRIVE: its diskseq is not the
+// one read before, which SameAttachment refuses, and a prepare that saw it change
+// before parted writes nothing.
+func TestADriveAttachedAgainIsAnotherDrive(t *testing.T) {
+	m := newMachine(t)
+	m.disk("nvme2n1")
+	m.size = 1 << 40
+	m.install()
+
+	seq, err := DiskSeq("nvme2n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SameAttachment("nvme2n1", seq); err != nil {
+		t.Errorf("the same attachment was refused: %v", err)
+	}
+
+	m.write(filepath.Join(m.sys, "devices", "nvme2n1", "diskseq"), "999")
+
+	if err := SameAttachment("nvme2n1", seq); err == nil {
+		t.Error("a drive attached again was taken for the one proved")
+	}
+
+	// THE PROOF READS blockdev AFTER IT; a drive attached again between them is
+	// never partitioned.
+	m.write(filepath.Join(m.sys, "devices", "nvme2n1", "diskseq"), seq)
+	run := func(ctx context.Context, bin string, args ...string) ([]byte, error) {
+		if bin == "blockdev" {
+			m.write(filepath.Join(m.sys, "devices", "nvme2n1", "diskseq"), "1000")
+		}
+
+		return m.run(ctx, bin, args...)
+	}
+
+	if _, err := PrepareDrive(t.Context(), run, "nvme2n1"); err == nil {
+		t.Error("a drive attached again during its prepare was answered")
+	}
+
+	if strings.Contains(strings.Join(m.ran, "\n"), "parted") {
+		t.Error("a drive attached again during its prepare was partitioned")
 	}
 }

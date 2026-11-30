@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -37,68 +38,115 @@ var (
 //
 // The data partition is not asked what it holds, since a guest's data can sit at any
 // of its offsets. Could not tell, for any of it, refuses.
-func ProveDedicated(ctx context.Context, run Runner, p *Pool) error {
+func ProveDedicated(ctx context.Context, run Runner, p *Pool) (Proved, error) {
 	used, err := inUse()
 	if err != nil {
-		return err
+		return Proved{}, err
 	}
 
 	meta, err := kernelName(p.Metadata)
 	if err != nil {
-		return err
+		return Proved{}, err
 	}
 
 	data, err := kernelName(p.Data)
 	if err != nil {
-		return err
+		return Proved{}, err
 	}
 
 	drive, err := wholeDisk(meta)
 	if err != nil {
-		return err
+		return Proved{}, err
 	}
 
 	if dataDrive, err := wholeDisk(data); err != nil {
-		return err
+		return Proved{}, err
 	} else if dataDrive != drive || meta == drive || data == drive || meta == data {
-		return fmt.Errorf("thinpool: the pool's metadata (%s) and data (%s) are not two partitions of one drive, "+
-			"which is what `billet node thin-pool init` makes", meta, data)
+		return Proved{}, fmt.Errorf("thinpool: the pool's metadata (%s) and data (%s) are not two partitions of "+
+			"one drive, which is what `billet node thin-pool init` makes", meta, data)
+	}
+
+	seq, err := DiskSeq(drive)
+	if err != nil {
+		return Proved{}, err
 	}
 
 	parts, err := partitions(drive)
 	if err != nil {
-		return err
+		return Proved{}, err
 	}
 
 	if len(parts) != 2 || !slices.Contains(parts, meta) || !slices.Contains(parts, data) {
-		return fmt.Errorf("thinpool: %s holds partitions %v, not the pool's two alone, so the drive is not "+
-			"billet's alone", drive, parts)
+		return Proved{}, fmt.Errorf("thinpool: %s holds partitions %v, not the pool's two alone, so the drive is "+
+			"not billet's alone", drive, parts)
 	}
 
 	if err := proveDrive(ctx, run, drive, used); err != nil {
-		return err
+		return Proved{}, err
 	}
 
 	for _, part := range []struct{ name, label string }{{meta, MetadataLabel}, {data, DataLabel}} {
 		fields, _, err := blkid(ctx, run, part.name)
 		if err != nil {
-			return err
+			return Proved{}, err
 		}
 
 		if fields["PART_ENTRY_NAME"] != part.label {
-			return fmt.Errorf("thinpool: %s is labelled %q, not %q", part.name, fields["PART_ENTRY_NAME"], part.label)
+			return Proved{}, fmt.Errorf("thinpool: %s is labelled %q, not %q", part.name, fields["PART_ENTRY_NAME"],
+				part.label)
 		}
 
 		if part.label == MetadataLabel && (fields["TYPE"] != "" || fields["PTTYPE"] != "") {
-			return fmt.Errorf("thinpool: the pool's metadata %s holds %s%s", part.name, fields["TYPE"], fields["PTTYPE"])
+			return Proved{}, fmt.Errorf("thinpool: the pool's metadata %s holds %s%s", part.name, fields["TYPE"],
+				fields["PTTYPE"])
+		}
+
+		// ANOTHER STORE'S LABEL ON THE DATA is a partition given to it since the pool
+		// was made: an OSD, an LVM volume group, an array, an encrypted volume or
+		// swap. A guest's own data can sit at any offset of the data and could
+		// carry one of these, which only refuses the node's start: the safe
+		// direction.
+		if part.label == DataLabel && slices.Contains(foreignStores, fields["TYPE"]) {
+			return Proved{}, fmt.Errorf("thinpool: the pool's data %s holds %s, so another store has it",
+				part.name, fields["TYPE"])
 		}
 
 		if err := proveUnheld(part.name, p.Name, used); err != nil {
-			return err
+			return Proved{}, err
 		}
 	}
 
-	return nil
+	if again, err := DiskSeq(drive); err != nil || again != seq {
+		return Proved{}, fmt.Errorf("thinpool: %s was attached again while it was proved (diskseq %s, then %s): %w",
+			drive, seq, again, err)
+	}
+
+	return Proved{Metadata: filepath.Join(devRoot, meta), Data: filepath.Join(devRoot, data), DiskSeq: seq}, nil
+}
+
+// Proved is a pool ProveDedicated proved: its two partitions by kernel path, and the
+// drive's diskseq, which names one attachment of it.
+type Proved struct {
+	Metadata, Data string
+	DiskSeq        string
+}
+
+// foreignStores are the signatures another store leaves on a partition it took.
+var foreignStores = []string{"ceph_bluestore", "LVM2_member", "linux_raid_member", "crypto_LUKS", "swap",
+	"zfs_member", "bcache"}
+
+// DiskSeq is a whole drive's diskseq: the kernel's number for one attachment of it,
+// which a drive removed and another attached under the same name does not share
+// (measured on kernel 7.0: loop5 read 222, kept it through parted, and read 224
+// attached again). A drive without one cannot be told from its replacement.
+func DiskSeq(drive string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(sysfsRoot, "class", "block", drive, "diskseq"))
+	if err != nil {
+		return "", fmt.Errorf("thinpool: read %s's diskseq, which tells it from a drive attached in its place: %w",
+			drive, err)
+	}
+
+	return strings.TrimSpace(string(b)), nil
 }
 
 // ProveBlank proves a whole drive holds nothing billet would erase by making a pool
@@ -292,11 +340,17 @@ func proveUnheld(name, pool string, used map[string]bool) error {
 // MEASURED on util-linux's blkid -p (kernel 7.0, 2026-11-30): a blank drive exits
 // 2 and prints nothing; a partitioned one exits 0 with PTTYPE alone; a blank
 // partition exits 0 with only PART_ENTRY_ fields; an ext4 partition adds TYPE. It
-// also exits 2, silently, for a path with no device node behind it, so the node is
-// proved the kernel's device first and exit 2 is believed only after that.
+// also exits 2, silently, for a path with no device node behind it and for a device
+// it could not open or read (util-linux's own source), so exit 2 is believed only
+// for a node proved the kernel's device and proved readable at both ends, where the
+// probes look.
 func blkid(ctx context.Context, run Runner, name string) (map[string]string, bool, error) {
 	node := filepath.Join(devRoot, name)
 	if err := sameDevice(node, name); err != nil {
+		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
+	}
+
+	if err := readable(node, name); err != nil {
 		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
 	}
 
@@ -319,6 +373,34 @@ func blkid(ctx context.Context, run Runner, name string) (map[string]string, boo
 	}
 
 	return fields, false, scanner.Err()
+}
+
+// readable proves a device can be read at its first and last 4 KiB.
+func readable(node, name string) error {
+	sectors, err := os.ReadFile(filepath.Join(sysfsRoot, "class", "block", name, "size"))
+	if err != nil {
+		return fmt.Errorf("read the size of %s: %w", name, err)
+	}
+
+	n, err := strconv.ParseInt(strings.TrimSpace(string(sectors)), 10, 64)
+	if err != nil || n*512 < 4096 {
+		return fmt.Errorf("%s's size is %q sectors", name, strings.TrimSpace(string(sectors)))
+	}
+
+	f, err := os.Open(node)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	buf := make([]byte, 4096)
+	for _, off := range []int64{0, n*512 - 4096} {
+		if _, err := f.ReadAt(buf, off); err != nil {
+			return fmt.Errorf("read %s at %d: %w", node, off, err)
+		}
+	}
+
+	return nil
 }
 
 // inUse is every block device mounted (by major:minor, from mountinfo) or used as

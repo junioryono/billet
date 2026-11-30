@@ -146,7 +146,7 @@ func TestTheRealPool(t *testing.T) {
 
 	// WHOLE DRIVES ARE NOT WHAT INIT MAKES: nothing binds a whole data drive to the
 	// metadata, so the proof refuses them, against the real sysfs and blkid.
-	if err := ProveDedicated(t.Context(), execRunner, pool); err == nil {
+	if _, err := ProveDedicated(t.Context(), execRunner, pool); err == nil {
 		t.Error("a pool on whole loop drives was proved dedicated")
 	}
 
@@ -333,8 +333,10 @@ func TestARealPreparedDrive(t *testing.T) {
 	}
 	t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", name) })
 
-	if err := ProveDedicated(t.Context(), execRunner, pool); err != nil {
-		t.Errorf("the prepared drive was not proved dedicated: %v", err)
+	proved, err := ProveDedicated(t.Context(), execRunner, pool)
+	if err != nil || proved.Metadata != prepared.Metadata || proved.Data != prepared.Data ||
+		proved.DiskSeq != prepared.DiskSeq {
+		t.Errorf("the prepared drive was proved %+v, %v; want %+v", proved, err, prepared)
 	}
 
 	// AND THROUGH THE LINKS A CONFIGURATION NAMES.
@@ -343,8 +345,8 @@ func TestARealPreparedDrive(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := ProveDedicated(t.Context(), execRunner, linked); err != nil {
-		t.Errorf("the prepared drive was not proved dedicated through its links: %v", err)
+	if again, err := ProveDedicated(t.Context(), execRunner, linked); err != nil || again != proved {
+		t.Errorf("through its links the prepared drive was proved %+v, %v; want %+v", again, err, proved)
 	}
 
 	if _, err := PrepareDrive(t.Context(), execRunner, filepath.Base(drive)); err == nil {
