@@ -14,7 +14,7 @@ import (
 // ListenDHCP opens the namespace's DHCP server socket on the guest's device: bound to
 // it, so it hears and answers only that device, and allowed to broadcast, since a guest
 // discovering has no address to be sent to.
-func (n *Namespace) ListenDHCP(device string) (net.PacketConn, error) {
+func (n *Namespace) ListenDHCP(ctx context.Context, device string) (net.PacketConn, error) {
 	if !ifaceRe.MatchString(device) {
 		return nil, fmt.Errorf("workspacenet: %q cannot name a guest's device", device)
 	}
@@ -44,7 +44,7 @@ func (n *Namespace) ListenDHCP(device string) (net.PacketConn, error) {
 
 		var err error
 
-		conn, err = lc.ListenPacket(context.Background(), "udp4", fmt.Sprintf("0.0.0.0:%d", serverPort))
+		conn, err = lc.ListenPacket(ctx, "udp4", fmt.Sprintf("0.0.0.0:%d", serverPort))
 
 		return err
 	})

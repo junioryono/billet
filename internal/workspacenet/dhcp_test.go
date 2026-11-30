@@ -25,18 +25,20 @@ func aLease() Lease {
 // request is a DHCP request written byte by byte from RFC 2131, not by this package's
 // encoder, so a defect the two shared could not pass both.
 func request(kind byte, mac net.HardwareAddr, ciaddr netip.Addr, opts ...[]byte) []byte {
-	b := make([]byte, 236)
-	b[0], b[1], b[2] = 1, 1, 6
-	binary.BigEndian.PutUint32(b[4:8], 0xdeadbeef)
-	binary.BigEndian.PutUint16(b[10:12], 0x8000)
+	var header [236]byte
+
+	header[0], header[1], header[2] = 1, 1, 6
+	binary.BigEndian.PutUint32(header[4:8], 0xdeadbeef)
+	binary.BigEndian.PutUint16(header[10:12], 0x8000)
 
 	if ciaddr.IsValid() {
 		a := ciaddr.As4()
-		copy(b[12:16], a[:])
+		copy(header[12:16], a[:])
 	}
 
-	copy(b[28:], mac)
-	b = append(b, 99, 130, 83, 99, 53, 1, kind)
+	copy(header[28:], mac)
+
+	b := append(header[:], 99, 130, 83, 99, 53, 1, kind)
 
 	for _, o := range opts {
 		b = append(b, o...)

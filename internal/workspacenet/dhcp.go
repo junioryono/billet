@@ -296,8 +296,9 @@ func ServeDHCP(ctx context.Context, conn net.PacketConn, lease Lease, log *slog.
 	for {
 		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
+			// THE END OF ctx IS THE ORDINARY END OF SERVING, not a failure to read.
 			if ctx.Err() != nil {
-				return nil //nolint:nilerr // the end of ctx is the ordinary end of serving
+				return nil
 			}
 
 			return fmt.Errorf("workspacenet: read the guest's DHCP: %w", err)

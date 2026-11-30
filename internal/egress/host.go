@@ -66,28 +66,6 @@ type Attachment struct {
 	Upstream netip.AddrPort
 }
 
-// gatewayOf is a's gateway, as given or read from its network.
-func (h *Host) gatewayOf(a Attachment) (netip.Prefix, error) {
-	if a.Gateway.IsValid() {
-		if !a.Gateway.Addr().Is4() {
-			return netip.Prefix{}, fmt.Errorf("egress: the gateway %s of %s is not IPv4", a.Gateway, a.Key)
-		}
-
-		return a.Gateway, nil
-	}
-
-	return h.addrOf(a.Network)
-}
-
-// upstreamOf is where a's resolver asks: as given, or the host's resolver on its gateway.
-func (h *Host) upstreamOf(a Attachment, gateway netip.Prefix) netip.AddrPort {
-	if a.Upstream.IsValid() {
-		return a.Upstream
-	}
-
-	return netip.AddrPortFrom(gateway.Addr(), h.upstreamPort)
-}
-
 // attached is one guest this process has rules for.
 type attached struct {
 	Attachment
@@ -218,6 +196,28 @@ func NewHost(stateDir string, log *slog.Logger, opts ...Option) *Host {
 	}
 
 	return h
+}
+
+// gatewayOf is a's gateway, as given or read from its network.
+func (h *Host) gatewayOf(a Attachment) (netip.Prefix, error) {
+	if a.Gateway.IsValid() {
+		if !a.Gateway.Addr().Is4() {
+			return netip.Prefix{}, fmt.Errorf("egress: the gateway %s of %s is not IPv4", a.Gateway, a.Key)
+		}
+
+		return a.Gateway, nil
+	}
+
+	return h.addrOf(a.Network)
+}
+
+// upstreamOf is where a's resolver asks: as given, or the host's resolver on its gateway.
+func (h *Host) upstreamOf(a Attachment, gateway netip.Prefix) netip.AddrPort {
+	if a.Upstream.IsValid() {
+		return a.Upstream
+	}
+
+	return netip.AddrPortFrom(gateway.Addr(), h.upstreamPort)
 }
 
 // interfaceAddress is a device's IPv4 address and prefix.

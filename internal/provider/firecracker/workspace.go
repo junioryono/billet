@@ -269,7 +269,7 @@ func (p *Provider) applyRules(ctx context.Context, staging, script string, in []
 type netNamespace interface {
 	Path() string
 	Dial(ctx context.Context, to netip.AddrPort) (net.Conn, error)
-	ListenDHCP(device string) (net.PacketConn, error)
+	ListenDHCP(ctx context.Context, device string) (net.PacketConn, error)
 	Close() error
 }
 
@@ -305,7 +305,8 @@ func (w *workspaceNet) close() {
 		w.stop()
 	}
 
-	_ = w.ns.Close() //nolint:errcheck // a handle that would not close lets nothing more go
+	// A HANDLE THAT WOULD NOT CLOSE lets nothing more go, and nothing here does better.
+	_ = w.ns.Close()
 }
 
 // makeWorkspaceNetwork makes a workspace's namespace and everything in it, up to the
@@ -421,7 +422,7 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 		}},
 		{"raise the tap", func() error { return inside(ipBinary, "link", "set", "dev", res.Tap, "up") }},
 		{"put the namespace's rules in force", func() error { return p.applyNamespaceRules(ctx, j, res, n, in) }},
-		{"serve the guest's DHCP", func() error { return p.serveWorkspace(w, res.Tap, n.lease) }},
+		{"serve the guest's DHCP", func() error { return p.serveWorkspace(ctx, w, res.Tap, n.lease) }},
 	}
 
 	for _, step := range steps {
@@ -509,14 +510,16 @@ func (p *Provider) applyNamespaceRules(ctx context.Context, j jail, res resource
 	return listed.Holds(script)
 }
 
-// serveWorkspace starts the guest's DHCP in its namespace, until w is closed.
-func (p *Provider) serveWorkspace(w *workspaceNet, tap string, lease workspacenet.Lease) error {
-	conn, err := w.ns.ListenDHCP(tap)
+// serveWorkspace starts the guest's DHCP in its namespace, until w is closed: WITHOUT THE
+// CALLER'S CANCELLATION, since a guest's DHCP lasts as long as the guest and the launch
+// that started it returns long before.
+func (p *Provider) serveWorkspace(ctx context.Context, w *workspaceNet, tap string, lease workspacenet.Lease) error {
+	conn, err := w.ns.ListenDHCP(ctx, tap)
 	if err != nil {
 		return err
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
 
 	go func() {
@@ -716,7 +719,7 @@ func (p *Provider) namespaceOfVMM(j jail) (netNamespace, error) {
 	}
 
 	if owns, err := p.pidOwner(pid, j.id); err != nil || !owns {
-		_ = ns.Close() //nolint:errcheck // a handle refused anyway
+		_ = ns.Close()
 
 		return nil, fmt.Errorf("firecracker: the vmm of %s (pid %d) changed hands while its namespace was opened",
 			j.id, pid)
@@ -729,7 +732,7 @@ func (p *Provider) namespaceOfVMM(j jail) (netNamespace, error) {
 // process, for the workspaces in running an earlier process started: their guests'
 // DHCP, and for any whose DHCP stopped. A workspace it cannot reach is said so, and asked
 // again at the next recovery.
-func (p *Provider) KeepWorkspaces(_ context.Context, running []*provider.Instance) {
+func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Instance) {
 	for _, inst := range running {
 		// ONE STILL SERVED IS LEFT AS IT IS; one whose DHCP stopped is served again.
 		if inst == nil || !inst.Running || p.workspaces.get(inst.Name).serving() {
@@ -761,7 +764,7 @@ func (p *Provider) KeepWorkspaces(_ context.Context, running []*provider.Instanc
 
 		w := &workspaceNet{ns: ns}
 
-		if err := p.serveWorkspace(w, res.Tap, n.lease); err != nil {
+		if err := p.serveWorkspace(ctx, w, res.Tap, n.lease); err != nil {
 			w.close()
 			p.log.Warn("could not serve a running workspace guest's DHCP; this is tried again at the next "+
 				"recovery", "runner", inst.Name, "error", err)

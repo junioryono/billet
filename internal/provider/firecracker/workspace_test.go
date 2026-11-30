@@ -109,6 +109,8 @@ func listing(counts workspacenet.RuleCounts, table string) []byte {
 
 // observe is the harness's refuse seam, used to see and change the fake host.
 func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) error {
+	t.Helper()
+
 	return func(bin string, args []string) error {
 		inside := false
 
@@ -202,13 +204,14 @@ func (n *fakeNS) Dial(_ context.Context, to netip.AddrPort) (net.Conn, error) {
 
 	n.dialed = append(n.dialed, to)
 
+	// THE FAR END IS NO GUEST.
 	a, b := net.Pipe()
-	_ = b.Close() //nolint:errcheck // the far end is no guest
+	_ = b.Close()
 
 	return a, nil
 }
 
-func (n *fakeNS) ListenDHCP(device string) (net.PacketConn, error) {
+func (n *fakeNS) ListenDHCP(_ context.Context, device string) (net.PacketConn, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -409,7 +412,9 @@ func TestAWorkspaceIsMadeInTheOrderThatLeavesNothingOpen(t *testing.T) {
 	load, _ := vmm.bodyPut("/snapshot/load")
 	overrides := field[[]any](t, load, "network_overrides")
 
-	if len(overrides) != 1 || overrides[0].(map[string]any)["host_dev_name"] != res.Tap {
+	if len(overrides) != 1 {
+		t.Errorf("the restore overrides %v, want one interface", overrides)
+	} else if override, ok := overrides[0].(map[string]any); !ok || override["host_dev_name"] != res.Tap {
 		t.Errorf("the restore points the guest at %v, want its own tap %s", overrides, res.Tap)
 	}
 
@@ -603,7 +608,7 @@ func TestAWorkspaceIsReachedOnlyOnAPreviewPort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DialWorkspace to the preview port: %v", err)
 	}
-	_ = conn.Close() //nolint:errcheck // a pipe
+	_ = conn.Close()
 
 	if _, _, dialed, _ := ns.state(); !slices.Equal(dialed, []netip.AddrPort{netip.MustParseAddrPort("172.31.0.57:8080")}) {
 		t.Errorf("dialed %v, want only the golden's address on the preview port", dialed)

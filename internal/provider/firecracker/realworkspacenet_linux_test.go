@@ -282,7 +282,7 @@ func realWorkspaceProvider(t *testing.T, host *egress.Host) *Provider {
 	base := t.TempDir()
 	bin := filepath.Join(base, "firecracker-v1.16.1")
 
-	if err := os.WriteFile(bin, []byte("#!/bin/true\n"), 0o755); err != nil { //nolint:gosec // a stub nothing runs
+	if err := os.WriteFile(bin, []byte("#!/bin/true\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -292,7 +292,7 @@ func realWorkspaceProvider(t *testing.T, host *egress.Host) *Provider {
 	}
 
 	kernel := filepath.Join(base, "vmlinux")
-	if err := os.WriteFile(kernel, []byte("no kernel"), 0o644); err != nil { //nolint:gosec // as a kernel is
+	if err := os.WriteFile(kernel, []byte("no kernel"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -460,7 +460,9 @@ func (n *realWorkspaceNet) resolve(t *testing.T, ns string) (netip.Addr, error) 
 	inNamed(t, ns, func() {
 		var conn net.Conn
 
-		conn, err = net.Dial("udp4", netip.AddrPortFrom(realWorkspaceGateway.Addr(), 53).String())
+		resolver := netip.AddrPortFrom(realWorkspaceGateway.Addr(), 53)
+
+		conn, err = (&net.Dialer{}).DialContext(t.Context(), "udp4", resolver.String())
 		if err != nil {
 			return
 		}
@@ -497,8 +499,8 @@ func (n *realWorkspaceNet) resolve(t *testing.T, ns string) (netip.Addr, error) 
 			return
 		}
 
-		for _, answer := range reply.Answers {
-			if a, ok := answer.Body.(*dnsmessage.AResource); ok {
+		for i := range reply.Answers {
+			if a, ok := reply.Answers[i].Body.(*dnsmessage.AResource); ok {
 				addr = netip.AddrFrom4(a.A)
 
 				return
@@ -604,7 +606,7 @@ func listenIn(t *testing.T, ns string, at netip.AddrPort, say string) {
 		err error
 	)
 
-	listen := func() { l, err = net.Listen("tcp4", at.String()) }
+	listen := func() { l, err = (&net.ListenConfig{}).Listen(t.Context(), "tcp4", at.String()) }
 
 	if ns == "" {
 		listen()
@@ -625,7 +627,7 @@ func listenIn(t *testing.T, ns string, at netip.AddrPort, say string) {
 				return
 			}
 
-			_, _ = conn.Write([]byte(say + "\n"))
+			_, _ = conn.Write([]byte(say + "\n")) //nolint:errcheck // a client that left fails for itself
 			_ = conn.Close()
 		}
 	}()
@@ -657,7 +659,7 @@ func serveDNS(t *testing.T, at netip.AddrPort) {
 				continue
 			}
 
-			msg.Header.Response, msg.Header.RecursionAvailable = true, true
+			msg.Response, msg.RecursionAvailable = true, true
 
 			if q := msg.Questions[0]; q.Name.String() == "allowed.test." && q.Type == dnsmessage.TypeA {
 				msg.Answers = []dnsmessage.Resource{{
@@ -667,7 +669,7 @@ func serveDNS(t *testing.T, at netip.AddrPort) {
 			}
 
 			if out, err := msg.Pack(); err == nil {
-				_, _ = conn.WriteToUDPAddrPort(out, from)
+				_, _ = conn.WriteToUDPAddrPort(out, from) //nolint:errcheck // a client that left fails for itself
 			}
 		}
 	}()
@@ -695,7 +697,7 @@ func renew(t *testing.T, ns string, broadcast bool) error {
 			return opErr
 		}}
 
-		pc, err := lc.ListenPacket(context.Background(), "udp4", netip.AddrPortFrom(realWorkspaceGuest, 68).String())
+		pc, err := lc.ListenPacket(t.Context(), "udp4", netip.AddrPortFrom(realWorkspaceGuest, 68).String())
 		if err != nil {
 			result = err
 
@@ -708,14 +710,21 @@ func renew(t *testing.T, ns string, broadcast bool) error {
 			to = netip.MustParseAddrPort("255.255.255.255:67")
 		}
 
-		req := make([]byte, 236)
-		req[0], req[1], req[2] = 1, 1, 6
-		binary.BigEndian.PutUint32(req[4:8], 0x5e5e5e5e)
-		copy(req[12:16], realWorkspaceGuest.AsSlice())
+		mac, err := net.ParseMAC(realWorkspaceGuestMAC)
+		if err != nil {
+			result = err
 
-		mac, _ := net.ParseMAC(realWorkspaceGuestMAC)
-		copy(req[28:], mac)
-		req = append(req, 99, 130, 83, 99, 53, 1, 3, 255)
+			return
+		}
+
+		var header [236]byte
+
+		header[0], header[1], header[2] = 1, 1, 6
+		binary.BigEndian.PutUint32(header[4:8], 0x5e5e5e5e)
+		copy(header[12:16], realWorkspaceGuest.AsSlice())
+		copy(header[28:], mac)
+
+		req := append(header[:], 99, 130, 83, 99, 53, 1, 3, 255)
 
 		if _, err := pc.WriteTo(req, net.UDPAddrFromAddrPort(to)); err != nil {
 			result = err
@@ -821,5 +830,5 @@ func sh(t *testing.T, args ...string) {
 
 // run runs a command whose failure is an answer.
 func run(args ...string) error {
-	return exec.Command(args[0], args[1:]...).Run() //nolint:noctx,gosec // a short command this test composes
+	return exec.Command(args[0], args[1:]...).Run() //nolint:noctx // a short command this test composes
 }

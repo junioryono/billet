@@ -2,7 +2,12 @@
 
 package workspacenet
 
-import "net"
+import (
+	"context"
+	"net"
+)
 
 // ListenDHCP refuses: there are no network namespaces here.
-func (*Namespace) ListenDHCP(string) (net.PacketConn, error) { return nil, errNoNamespaces }
+func (*Namespace) ListenDHCP(context.Context, string) (net.PacketConn, error) {
+	return nil, errNoNamespaces
+}
