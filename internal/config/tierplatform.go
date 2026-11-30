@@ -16,14 +16,16 @@ var (
 	imageUbuntu = regexp.MustCompile(`(?i)(^|[^a-z0-9])ubuntu[-_:]?(\d{2})\.?(\d{2})(\D|$)`)
 	// imageUbuntuTag finds an Ubuntu image released by its tag, as cirruslabs
 	// names them: `ubuntu-runner-arm64:24.04`.
-	imageUbuntuTag = regexp.MustCompile(`(?i)(^|/)ubuntu[a-z0-9._-]*:(\d{2})\.(\d{2})$`)
+	imageUbuntuTag = regexp.MustCompile(`(?i)(^)ubuntu[a-z0-9._-]*:(\d{2})\.(\d{2})$`)
 	// imageMacOS finds `macos-15` and `macos-26.5`.
 	imageMacOS = regexp.MustCompile(`(?i)(^|[^a-z0-9])macos[-_:]?(\d{2})(\D|$)`)
 )
 
 // macOSCodenames is the version of each macOS whose images are named for it rather
 // than numbered, as the images billet's tart tiers boot are.
-var macOSCodenames = map[string]string{"sonoma": "14", "sequoia": "15", "tahoe": "26", "golden-gate": "27"}
+var macOSCodenames = map[string]string{
+	"monterey": "12", "ventura": "13", "sonoma": "14", "sequoia": "15", "tahoe": "26", "golden-gate": "27",
+}
 
 // TierPlatform is what a tier's jobs run on, as far as its configuration fixes it:
 // the architecture and the operating system's version, each empty where it does
@@ -97,7 +99,20 @@ func (t Tier) platformVersion(images []string) string {
 	}
 }
 
+// imageReleasePart is the part of an image reference that can name a release:
+// its last path component, name and tag, with any digest or `@verified` taken
+// off. A registry's host and port and a namespace are the publisher's, so
+// `ubuntu:5000/acme/debian:trixie` and `ghcr.io/tahoe/macos-runner` name none.
+func imageReleasePart(image string) string {
+	part := image[strings.LastIndex(image, "/")+1:]
+	part, _, _ = strings.Cut(part, "@")
+
+	return part
+}
+
 func imageUbuntuVersion(image string) string {
+	image = imageReleasePart(image)
+
 	m := imageUbuntu.FindStringSubmatch(image)
 	if m == nil {
 		m = imageUbuntuTag.FindStringSubmatch(image)
@@ -119,6 +134,8 @@ func ImageUbuntuVersion(image string) string { return imageUbuntuVersion(image) 
 func ImageMacOSVersion(image string) string { return imageMacOSVersion(image) }
 
 func imageMacOSVersion(image string) string {
+	image = imageReleasePart(image)
+
 	if m := imageMacOS.FindStringSubmatch(image); m != nil {
 		return strconv.Itoa(mustTwoDigits(m[2]))
 	}
