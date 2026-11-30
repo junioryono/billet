@@ -118,12 +118,20 @@ type appKeyState struct {
 	slot  chan struct{}
 	token Token
 
-	// sentJWTs are the App JWTs this client has sent, newest last, so an answer
-	// that echoes one back is refused like one echoing the token: a server that
-	// saw a JWT at the token exchange could return it in any later answer. Guarded
-	// by sentMu, since reads run beside the exchange.
-	sentMu   sync.Mutex
-	sentJWTs []string
+	// sentCredentials are the App JWTs this client has sent and the installation
+	// tokens it was issued, newest last, each until GitHub could no longer accept
+	// it, so an answer that echoes one back is refused like one echoing the token.
+	// Guarded by sentMu, since reads run beside the exchange.
+	sentMu          sync.Mutex
+	sentCredentials []sentCredential
+}
+
+// sentCredential is a credential this source sent or was issued, a JWT it signed or an
+// installation token GitHub gave it, and until when GitHub could accept it: it is
+// forgotten only then.
+type sentCredential struct {
+	value string
+	until time.Time
 }
 
 // TokenScope narrows an installation token below what the installation holds.
@@ -380,29 +388,66 @@ func (s appKeyTokens) mint(ctx context.Context) (Token, error) {
 	}
 
 	s.token = NewToken(out.Token, expiresAt, out.Permissions)
+	s.remember(out.Token, expiresAt.Add(repositoryTokenSkew))
 
 	return s.token, nil
 }
 
-// rememberJWT keeps a JWT this source is about to send.
-func (s *appKeyState) rememberJWT(jwt string) {
-	s.sentMu.Lock()
-	defer s.sentMu.Unlock()
+// forget drops the cached token when it is bearer, which GitHub has just refused, so
+// the next caller mints another rather than presenting it until it ages out. A token
+// another caller has already replaced is left as it is.
+func (s *appKeyState) forget(ctx context.Context, bearer string) {
+	select {
+	case s.slot <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-s.slot }()
 
-	s.sentJWTs = append(s.sentJWTs, jwt)
-	if len(s.sentJWTs) > maxSentJWTs {
-		s.sentJWTs = s.sentJWTs[len(s.sentJWTs)-maxSentJWTs:]
+	if s.token.bearer == bearer {
+		s.token = Token{}
 	}
 }
 
-// carriesJWT reports whether a body holds any JWT this source has sent.
-func (s appKeyTokens) carriesJWT(body []byte) bool {
-	s.sentMu.Lock()
-	sent := slices.Clone(s.sentJWTs)
-	s.sentMu.Unlock()
+// rememberJWT keeps a JWT this source is about to send, once, until it could no
+// longer be valid: a count alone let a busy signer push a live one out (#512's
+// mints sign one each beside the token source's own).
+func (s *appKeyState) rememberJWT(jwt string) { s.remember(jwt, time.Now().Add(sentJWTRetention)) }
 
-	return slices.ContainsFunc(sent, func(jwt string) bool { return carries(body, jwt) })
+// remember keeps a credential this source sent or was issued until GitHub could no
+// longer accept it, once: so an answer that echoes one, whichever call of this
+// source's it came from, is refused, and none is mistaken for a token minted after it.
+func (s *appKeyState) remember(credential string, until time.Time) {
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+
+	now := time.Now()
+	s.sentCredentials = slices.DeleteFunc(s.sentCredentials, func(e sentCredential) bool {
+		return now.After(e.until) || e.value == credential
+	})
+
+	s.sentCredentials = append(s.sentCredentials, sentCredential{value: credential, until: until})
+	if len(s.sentCredentials) > maxSentCredentials {
+		s.sentCredentials = s.sentCredentials[len(s.sentCredentials)-maxSentCredentials:]
+	}
 }
+
+// sent is every credential this source remembers sending or being issued.
+func (s appKeyTokens) sent() []string {
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+
+	out := make([]string, 0, len(s.sentCredentials))
+	for _, e := range s.sentCredentials {
+		out = append(out, e.value)
+	}
+
+	return out
+}
+
+// carriesCredential reports whether a body holds any credential this source has
+// sent or been issued.
+func (s appKeyTokens) carriesCredential(body []byte) bool { return carriesAny(body, s.sent()) }
 
 const redactedTokenSource = "github.TokenSource{app key, credentials:[redacted]}"
 

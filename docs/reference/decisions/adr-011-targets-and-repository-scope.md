@@ -87,5 +87,5 @@ The getting-started walk of 2026-11-30 (#966) served a second private repository
 - For a repository of the owner the installation does not select, `GET /repos/{o}/{r}/installation` answered 404 and a mint naming it answered 422, "There is at least one repository that does not exist or is not accessible to the parent installation".
 - Both repositories were served through `app.NewScaleSetClients` from one config: each ensured its own scale set, proved its repository private, and opened and closed a message session, and both sets were deleted.
 
-Not measured live: the refusal of a repository made public, which `ValidatePrivatePool` holds against a fake and `billet check` runs on every untrusted Docker tier.
+The same day, with the second repository made public and the run repeated, `ValidatePrivatePool` refused it by name ("is public, and anyone's pull request against it would run in a container sharing this host's kernel") while the first stayed proved private; the narrowed token then read the public repository too (200), because a public repository's metadata answers any token, so it is the 404 for a private one that shows the narrowing. The repository was made private again afterwards.
 

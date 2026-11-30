@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -47,6 +48,8 @@ func GitHubApp(ctx context.Context, env cli.Env, args []string) error {
 		fmt.Fprintln(env.Stdout, "usage: billet github-app create --org <org> [--name <name>] [--key-path <path>]")
 		fmt.Fprintln(env.Stdout, "       billet github-app create --repository <owner/name> --target <name> "+
 			"--config <path> [--app <target> | --new-app]   (a further repository shares its owner's App)")
+		fmt.Fprintln(env.Stdout, "       billet github-app create --workspaces --config <path> [--target <name>]   "+
+			"(the target's workspaces App)")
 		fmt.Fprintln(env.Stdout, "       billet github-app store-key --from <path>   "+
 			"(publish an existing key to a store-backed deployment)")
 		return nil
@@ -99,8 +102,34 @@ func GitHubAppCreate(ctx context.Context, env cli.Env, args []string) error {
 	newApp := fs.Bool("new-app", false,
 		"create a new App for this repository even when the config holds one for the same owner")
 
+	workspaces := fs.Bool("workspaces", false,
+		"create the target's workspaces App (contents and pull requests write, for workspaces to push and open "+
+			"pull requests) and record it as the target's workspaces_app; needs --config, and takes its scope "+
+			"from the --target block")
+
 	if err := cli.Parse(fs, args); err != nil {
 		return err
+	}
+
+	if *workspaces {
+		// THE SCOPE IS THE TARGET'S, and the set is fixed: a flag that would say
+		// otherwise is refused by its name rather than ignored.
+		var refused error
+
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "org", "repository", "actions-read", "actions-write", "app", "new-app":
+				refused = errors.Join(refused, fmt.Errorf("--%s does not go with --workspaces: a workspaces App "+
+					"takes its scope from the --target block, and asks for no actions permission", f.Name))
+			}
+		})
+
+		if refused != nil {
+			return refused
+		}
+
+		return githubAppCreateWorkspaces(ctx, env, workspacesCreate{cfgPath: *cfgPath, target: *targetName,
+			name: *name, keyPath: *keyPath, noBrowser: *noBrowser, port: *port})
 	}
 
 	if *shareFrom != "" && *newApp {

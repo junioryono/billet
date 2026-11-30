@@ -24,8 +24,11 @@ import (
 type GoldenBuildRequest struct {
 	// Scope is the repository the golden is admitted for, owner/name.
 	Scope string
-	Image string
-	VCPU  int
+	// RepositoryID is GitHub's id for Scope, read through the target's workspaces
+	// App before the build is asked for (#512); required.
+	RepositoryID int64
+	Image        string
+	VCPU         int
 	// Memory is the guest's memory; a restore runs at exactly this shape.
 	Memory      config.ByteSize
 	RequestedBy string
@@ -47,6 +50,13 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 	if strings.TrimSpace(req.RequestedBy) == "" {
 		return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a golden build names who asked for it",
 			ErrWorkspaceRefused)
+	}
+
+	// THE REPOSITORY BY ITS ID, which every workspace restored from the golden is
+	// compared with: a name can be renamed and given to another repository.
+	if req.RepositoryID <= 0 {
+		return workspace.Golden{}, workspace.Compute{}, fmt.Errorf("%w: a golden's repository is named by "+
+			"GitHub's id, read through the target's workspaces App", ErrWorkspaceRefused)
 	}
 
 	var golden workspace.Golden
@@ -104,7 +114,8 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 		now := ts(a.now())
 
 		golden = workspace.Golden{
-			ID: goldenID, Scope: req.Scope, Image: req.Image, VCPU: req.VCPU, Memory: req.Memory,
+			ID: goldenID, Scope: req.Scope, RepositoryID: req.RepositoryID, Image: req.Image, VCPU: req.VCPU,
+			Memory:   req.Memory,
 			Provider: provider, BuilderCompute: computeID, Node: node, StoreID: chosen.store,
 			Snapshot: goldenID, State: workspace.GoldenBuilding, RequestedBy: req.RequestedBy, CreatedAt: now,
 		}
@@ -113,7 +124,7 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 			ID: golden.ID, Scope: golden.Scope, Image: golden.Image, Vcpu: int64(golden.VCPU),
 			Memory: int64(golden.Memory), Provider: string(golden.Provider), BuilderCompute: computeID,
 			Node: node, StoreID: golden.StoreID, Snapshot: golden.Snapshot, RequestedBy: golden.RequestedBy,
-			CreatedAt: now,
+			CreatedAt: now, RepositoryID: golden.RepositoryID,
 		}); err != nil {
 			return fmt.Errorf("alloc: record golden of %s: %w", req.Scope, err)
 		}
@@ -573,7 +584,8 @@ func readGoldenTx(ctx context.Context, q state.ReadOps, id string) (workspace.Go
 
 func goldenFrom(r ledgerdb.Golden) workspace.Golden {
 	return workspace.Golden{
-		ID: r.ID, Scope: r.Scope, Image: r.Image, VCPU: int(r.Vcpu), Memory: config.ByteSize(r.Memory),
+		ID: r.ID, Scope: r.Scope, RepositoryID: r.RepositoryID, Image: r.Image, VCPU: int(r.Vcpu),
+		Memory:   config.ByteSize(r.Memory),
 		Provider: config.ProviderKind(r.Provider), BuilderCompute: r.BuilderCompute, Node: r.Node,
 		StoreID: r.StoreID, Snapshot: r.Snapshot, State: workspace.GoldenState(r.State), Shared: r.Shared == 1,
 		RequestedBy: r.RequestedBy, CreatedAt: r.CreatedAt, PublishedAt: r.PublishedAt,

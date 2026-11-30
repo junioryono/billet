@@ -205,7 +205,16 @@ type Workspace struct {
 	ID           string
 	Owner        string
 	Organisation string
-	Repository   string
+	// OwnerID and OrganisationID are the owner's and the organisation's GitHub ids,
+	// resolved and proved when the workspace was created (#512): every later proof
+	// that the owner may write is by these, never the logins, which can be renamed
+	// and taken. Zero is a row from before they were recorded.
+	OwnerID        int64
+	OrganisationID int64
+	Repository     string
+	// RepositoryID is GitHub's id for Repository, read when the owner was proved
+	// (#512): a renamed repository whose name is given to another is not this one.
+	RepositoryID int64
 	Name         string
 	GoldenID     string
 	// Volume is the block image holding the checkout, and VolumeHolder the one
@@ -289,8 +298,12 @@ func (e GoldenEvidence) Complete() string {
 
 // Golden is a golden's ledger record.
 type Golden struct {
-	ID             string
-	Scope          string
+	ID    string
+	Scope string
+	// RepositoryID is GitHub's id for Scope when the build was asked for (#512): a
+	// workspace starts only from a golden of the repository its owner was proved
+	// against by id, never by a name that was renamed and reused.
+	RepositoryID   int64
 	Image          string
 	VCPU           int
 	Memory         config.ByteSize

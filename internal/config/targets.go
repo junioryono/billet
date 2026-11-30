@@ -60,6 +60,9 @@ type GitHubTarget struct {
 	// whose app_id, client_id, installation_id and key path are copied here.
 	// Empty for an `app` that names no target holding an App of its own.
 	AppHolder string
+	// WorkspacesApp is the target's workspaces App, nil when it has none. A copy, so
+	// a reader cannot reach back into the parsed config.
+	WorkspacesApp *WorkspacesAppConfig
 }
 
 // HoldsOwnApp reports whether this target holds its own App and key, rather than
@@ -150,6 +153,13 @@ func (t GitHubTarget) KeyName(base string) string {
 // writing one carries no App identity of its own.
 func targetOf(name string, g *GitHubConfig) GitHubTarget {
 	t := GitHubTarget{Name: name, Org: g.Org, Repository: g.Repository}
+
+	// THE WORKSPACES APP IS THE BLOCK'S OWN, whether or not its runner App is
+	// another target's.
+	if g.WorkspacesApp != nil {
+		copied := *g.WorkspacesApp
+		t.WorkspacesApp = &copied
+	}
 
 	if g.App != "" {
 		return t
@@ -674,6 +684,11 @@ func (g *GitHubConfig) validate(where string) []error {
 		}
 	}
 
+	// A WORKSPACES APP IS THE BLOCK'S OWN, checked whether or not its runner App is
+	// another target's; one shared with this block is refused where every target's
+	// runner App is known (validateWorkspacesAppKeyPaths).
+	errs = append(errs, validateWorkspacesApp(where, g.WorkspacesApp, g.AppID)...)
+
 	// A TARGET SHARING ANOTHER'S APP WRITES NO IDENTITY: its holder's is checked
 	// where it is written, and validateAppSharing refuses a second spelling here.
 	if g.App != "" {
@@ -700,7 +715,17 @@ func (c *Config) validateTargetKeyPaths() []error {
 	var errs []error
 
 	if c.Server == nil {
-		return nil
+		// A WORKSPACES APP IS CHECKED WHEREVER IT IS WRITTEN: its key is a credential
+		// of its own, against every runner key a target names.
+		keyPaths := map[string]string{}
+
+		for _, t := range c.GitHubTargets() {
+			if t.PrivateKeyPath != "" {
+				keyPaths[filepath.Clean(t.PrivateKeyPath)] = t.Where()
+			}
+		}
+
+		return c.validateWorkspacesAppKeyPaths(keyPaths)
 	}
 
 	// A BROKER HOLDS THE KEYS, so a path beside it is a key this host was told it
@@ -714,7 +739,7 @@ func (c *Config) validateTargetKeyPaths() []error {
 			}
 		}
 
-		return errs
+		return append(errs, c.validateWorkspacesAppKeyPaths(map[string]string{})...)
 	}
 
 	// ONE KEY FILE PER APP. Two targets naming one path would load one App's key
@@ -762,7 +787,14 @@ func (c *Config) validateTargetKeyPaths() []error {
 		}
 	}
 
-	return errs
+	// AFTER EVERY RUNNER KEY IS IN THE MAP, so a workspaces key naming any target's
+	// App key is refused whichever block was written first.
+	runnerKeys := make(map[string]string, len(keyPaths))
+	for path, t := range keyPaths {
+		runnerKeys[path] = t.Where()
+	}
+
+	return append(errs, c.validateWorkspacesAppKeyPaths(runnerKeys)...)
 }
 
 // validateTierTargets checks that every tier names a target the config
