@@ -12,13 +12,25 @@ import (
 var (
 	imageX64   = regexp.MustCompile(`(?i)(^|[^a-z0-9])(x64|amd64|x86[-_]64)([^a-z0-9]|$)`)
 	imageARM64 = regexp.MustCompile(`(?i)(^|[^a-z0-9])(arm64|aarch64)([^a-z0-9]|$)`)
-	// imageUbuntu finds `ubuntu-2404`, `ubuntu-24.04` and `ubuntu:24.04`.
-	imageUbuntu = regexp.MustCompile(`(?i)(^|[^a-z0-9])ubuntu[-_:]?(\d{2})\.?(\d{2})(\D|$)`)
+	// imageUbuntu finds `ubuntu-2404`, `ubuntu-24.04` and `ubuntu:24.04` as whole
+	// words of an image's name and tag, so `notubuntu-2404` and `ubuntu:24.04custom`
+	// name none.
+	imageUbuntu = regexp.MustCompile(`(?i)(^|[-_.:])ubuntu[-_.:]?(\d{2})\.?(\d{2})([-_.:]|$)`)
 	// imageUbuntuTag finds an Ubuntu image released by its tag, as cirruslabs
-	// names them: `ubuntu-runner-arm64:24.04`.
-	imageUbuntuTag = regexp.MustCompile(`(?i)(^)ubuntu[a-z0-9._-]*:(\d{2})\.(\d{2})$`)
-	// imageMacOS finds `macos-15` and `macos-26.5`.
-	imageMacOS = regexp.MustCompile(`(?i)(^|[^a-z0-9])macos[-_:]?(\d{2})(\D|$)`)
+	// names them: `ubuntu-runner-arm64:24.04`; `ubuntuless-runner:24.04` is not one.
+	imageUbuntuTag = regexp.MustCompile(`(?i)^ubuntu([-_.][a-z0-9]+)*:(\d{2})\.(\d{2})([-_.][a-z0-9]+)*$`)
+	// imageMacOS finds `macos-15` and `macos-26.5` as whole words.
+	imageMacOS = regexp.MustCompile(`(?i)(^|[-_.:])macos[-_.:]?(\d{2})([-_.:]|$)`)
+	// imageMacOSCodename finds each codename as a whole word, so `notventura`
+	// names none.
+	imageMacOSCodename = func() map[string]*regexp.Regexp {
+		out := make(map[string]*regexp.Regexp, len(macOSCodenames))
+		for name := range macOSCodenames {
+			out[name] = regexp.MustCompile(`(?i)(^|[-_.:])` + regexp.QuoteMeta(name) + `([-_.:]|$)`)
+		}
+
+		return out
+	}()
 )
 
 // macOSCodenames is the version of each macOS whose images are named for it rather
@@ -110,18 +122,32 @@ func imageReleasePart(image string) string {
 	return part
 }
 
+// oneRelease is the release every candidate names, empty when there is none or
+// two disagree: an image that claims two releases claims neither.
+func oneRelease(candidates []string) string {
+	var found string
+	for _, c := range candidates {
+		if found != "" && c != found {
+			return ""
+		}
+		found = c
+	}
+
+	return found
+}
+
 func imageUbuntuVersion(image string) string {
 	image = imageReleasePart(image)
 
-	m := imageUbuntu.FindStringSubmatch(image)
-	if m == nil {
-		m = imageUbuntuTag.FindStringSubmatch(image)
+	var candidates []string
+	for _, m := range imageUbuntu.FindAllStringSubmatch(image, -1) {
+		candidates = append(candidates, m[2]+"."+m[3])
 	}
-	if m == nil {
-		return ""
+	if m := imageUbuntuTag.FindStringSubmatch(image); m != nil {
+		candidates = append(candidates, m[2]+"."+m[3])
 	}
 
-	return m[2] + "." + m[3]
+	return oneRelease(candidates)
 }
 
 // ImageUbuntuVersion is the Ubuntu release an image's reference names ("24.04"),
@@ -136,23 +162,17 @@ func ImageMacOSVersion(image string) string { return imageMacOSVersion(image) }
 func imageMacOSVersion(image string) string {
 	image = imageReleasePart(image)
 
-	if m := imageMacOS.FindStringSubmatch(image); m != nil {
-		return strconv.Itoa(mustTwoDigits(m[2]))
+	var candidates []string
+	for _, m := range imageMacOS.FindAllStringSubmatch(image, -1) {
+		candidates = append(candidates, strconv.Itoa(mustTwoDigits(m[2])))
+	}
+	for name, re := range imageMacOSCodename {
+		if re.MatchString(image) {
+			candidates = append(candidates, macOSCodenames[name])
+		}
 	}
 
-	lower := strings.ToLower(image)
-	var found string
-	for name, version := range macOSCodenames {
-		if !strings.Contains(lower, name) {
-			continue
-		}
-		if found != "" {
-			return ""
-		}
-		found = version
-	}
-
-	return found
+	return oneRelease(candidates)
 }
 
 // mustTwoDigits reads what the pattern already proved is two ASCII digits.
