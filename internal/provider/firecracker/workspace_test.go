@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -68,8 +69,11 @@ func (w *workspaceHost) at(e string) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	return slices.Index(w.events, e)
+	return w.at0(e)
 }
+
+// at0 is at for a caller holding w.mu.
+func (w *workspaceHost) at0(e string) int { return slices.Index(w.events, e) }
 
 func (w *workspaceHost) linkAlias(name string) (string, bool, error) {
 	w.mu.Lock()
@@ -503,6 +507,16 @@ func TestAWorkspaceIsMadeInTheOrderThatLeavesNothingOpen(t *testing.T) {
 		if before, after := w.at(order[i-1]), w.at(order[i]); before < 0 || after < 0 || before > after {
 			t.Fatalf("%q (%d) is not before %q (%d): %q", order[i-1], before, order[i], after, w.events)
 		}
+	}
+
+	// AND THE HOST'S RULES ONCE MORE, after the namespace's and before the jailer, so a
+	// flush since they were first proved does not start the guest without them.
+	w.mu.Lock()
+	again := slices.Index(w.events[w.at0("namespace rules"):], "host rules")
+	w.mu.Unlock()
+
+	if again < 0 || w.at("namespace rules")+again > w.at("jailer") {
+		t.Errorf("the host's rules were not put in force again between the namespace's and the jailer: %q", w.events)
 	}
 
 	if w.netns != ns.path {
@@ -1201,10 +1215,23 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		"a catch-all in the local table": {`[{"dst":"0.0.0.0/1","dev":"tun0","table":"local"}]`, "", "before"},
 		// A THROW GOES ON TO THE NEXT RULE, wherever it is and whatever it covers; an
 		// unreachable route ahead of main drops what it covers (iproute2 6.1.0's listing).
+		// The local table's rule (a host's own, at priority 0) puts it ahead.
 		"a throw catch-all in the local table": {
-			`[{"type":"throw","dst":"default","table":"local","flags":[]},` +
-				`{"type":"throw","dst":"10.77.0.0/16","table":"52","flags":[]}]`, mesh, "",
+			`[{"type":"throw","dst":"default","table":"local","flags":[]}]`, "", "",
 		},
+		"a throw into the range ahead of main": {
+			`[{"type":"throw","dst":"10.77.0.0/16","table":"52","flags":[]}]`, mesh, "",
+		},
+		// A THROW IN MAIN MORE SPECIFIC THAN A VETH'S /30 SENDS THE LOOKUP PAST MAIN, to a
+		// later table's catch-all or to none.
+		"a throw in main into the range": {
+			`[{"type":"throw","dst":"10.77.0.2","flags":[]},{"dst":"default","dev":"eth0","table":"default"}]`, "",
+			"shadow",
+		},
+		"a throw in main, named": {
+			`[{"type":"throw","dst":"10.77.0.0/31","table":"main","flags":[]}]`, "", "shadow",
+		},
+		"a throw catch-all in main": {`[{"type":"throw","dst":"default","flags":[]}]`, "", ""},
 		"an unreachable catch-all ahead of main": {
 			`[{"type":"unreachable","dst":"0.0.0.0/1","table":"52","flags":[]}]`, mesh, "before",
 		},
@@ -2156,4 +2183,57 @@ func TestAPairWithoutItsNameIsUnmadeFromInside(t *testing.T) {
 			t.Errorf("the index of a make that made nothing is still claimed: %v", err)
 		}
 	})
+}
+
+// lockedBuffer is a log's writer that more than one goroutine may write.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	return l.b.String()
+}
+
+// A SWEEP JUDGES THE ROUTES AGAIN with a workspace running, and says so when a route put in
+// since its restore would take the range from its veths.
+func TestASweepJudgesTheRoutesAgain(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	logged := &lockedBuffer{}
+	h.p.log = slog.New(slog.NewTextHandler(logged, nil))
+
+	running := []*provider.Instance{{Name: theInstance, Running: true}}
+	h.p.KeepWorkspaces(t.Context(), running)
+
+	if strings.Contains(logged.String(), "no longer leave the workspace range") {
+		t.Fatalf("a sweep over routes that hold said they do not: %s", logged)
+	}
+
+	w.mu.Lock()
+	w.routes = `[{"dst":"` + h.p.pool.String() + `","dev":"mesh0","table":"65743"}]`
+	w.mu.Unlock()
+
+	h.p.KeepWorkspaces(t.Context(), running)
+
+	if !strings.Contains(logged.String(), "no longer leave the workspace range") {
+		t.Errorf("a sweep did not say a route now takes the range from its veths: %s", logged)
+	}
 }

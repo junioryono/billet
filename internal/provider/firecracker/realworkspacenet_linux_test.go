@@ -122,6 +122,19 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 	n.mustConnect(t, a.guestNS, netip.AddrPortFrom(realWorkspaceAllowed, 443), "the guest to an address its list admitted")
 	n.mustNotConnect(t, a.guestNS, netip.AddrPortFrom(realWorkspaceHardcoded, 443), "the guest to an address nothing admitted")
 
+	// AN INTERNAL RANGE IS NOT REACHED THOUGH THE LIST NAMES IT, and it is the host's rule
+	// for internal ranges that refuses it: the control is the host's own process reaching
+	// the same listener, and the rule counts the guest's attempt.
+	private := netip.AddrPortFrom(realWorkspacePrivate, 443)
+	n.mustConnect(t, "", private, "control: the host to an internal address")
+
+	internal := internalRangesCounter(t)
+	n.mustNotConnect(t, a.guestNS, private, "the guest to an internal range its list names")
+
+	if got := internalRangesCounter(t); got <= internal {
+		t.Errorf("the host's rule for internal ranges counted %d, then %d: it did not refuse the guest", internal, got)
+	}
+
 	// AND NOTHING OF THE HOST'S BUT ITS RESOLVER.
 	n.mustNotConnect(t, a.guestNS, netip.AddrPortFrom(n.hostPeerAddr, 9000), "the guest to the host")
 
@@ -166,8 +179,11 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 var (
 	realWorkspaceAllowed   = netip.MustParseAddr("203.0.113.10")
 	realWorkspaceHardcoded = netip.MustParseAddr("203.0.113.20")
-	realWorkspaceGateway   = netip.MustParsePrefix("172.31.0.1/24")
-	realWorkspaceGuest     = netip.MustParseAddr("172.31.0.57")
+	// realWorkspacePrivate is an internal address the list names by its range, which the
+	// host refuses a workspace whatever its list says, as the guard refuses a bridge guest.
+	realWorkspacePrivate = netip.MustParseAddr("192.168.77.10")
+	realWorkspaceGateway = netip.MustParsePrefix("172.31.0.1/24")
+	realWorkspaceGuest   = netip.MustParseAddr("172.31.0.57")
 )
 
 const realWorkspaceGuestMAC = "02:00:00:00:00:07"
@@ -427,7 +443,7 @@ func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
 	sh(t, "ip", "-n", "ws-outside", "link", "set", "lo", "up")
 	sh(t, "ip", "-n", "ws-outside", "route", "add", "default", "via", "192.0.2.1")
 
-	for _, a := range []netip.Addr{realWorkspaceAllowed, realWorkspaceHardcoded} {
+	for _, a := range []netip.Addr{realWorkspaceAllowed, realWorkspaceHardcoded, realWorkspacePrivate} {
 		sh(t, "ip", "-n", "ws-outside", "addr", "add", a.String()+"/32", "dev", "lo")
 		sh(t, "ip", "route", "add", a.String()+"/32", "via", "192.0.2.2")
 		listenIn(t, "ws-outside", netip.AddrPortFrom(a, 443), "outside")
@@ -527,7 +543,7 @@ func (n *realWorkspaceNet) workspace(t *testing.T, tag, name string) *realWorksp
 		t.Fatalf("claim the resources of %s: %v", name, err)
 	}
 
-	policy, err := egress.Compile([]string{"allowed.test"})
+	policy, err := egress.Compile([]string{"allowed.test", "192.168.77.0/24"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -717,6 +733,24 @@ func (n *realWorkspaceNet) resolve(t *testing.T, ns string) (netip.Addr, error) 
 func hostCounter(t *testing.T, chain string) int64 {
 	t.Helper()
 
+	// THE RULE THAT MATCHES A NEW CONNECTION TOWARD A WORKSPACE AND COUNTS: the first in
+	// either chain with a ct state match.
+	return hostCounterOf(t, chain, func(expr string) bool { return strings.Contains(expr, "state") })
+}
+
+// internalRangesCounter is how many new connections the host's rule refusing a
+// workspace's internal ranges has counted.
+func internalRangesCounter(t *testing.T) int64 {
+	t.Helper()
+
+	return hostCounterOf(t, "forward", func(expr string) bool { return strings.Contains(expr, "169.254.0.0") })
+}
+
+// hostCounterOf is the packet count of the first rule in one of the host's chains whose
+// expression the match accepts.
+func hostCounterOf(t *testing.T, chain string, match func(expr string) bool) int64 {
+	t.Helper()
+
 	out, err := exec.CommandContext(t.Context(), "nft", "-j", "list", "chain", "inet", "billet_workspace", chain).Output()
 	if err != nil {
 		t.Fatalf("list the host's %s chain: %v", chain, err)
@@ -734,10 +768,8 @@ func hostCounter(t *testing.T, chain string) int64 {
 		t.Fatal(err)
 	}
 
-	// THE RULE THAT MATCHES A NEW CONNECTION AND COUNTS: the only one in either chain
-	// with a ct state match.
 	for _, entry := range doc.Nftables {
-		if entry.Rule == nil || !strings.Contains(fmt.Sprint(entry.Rule.Expr), "state") {
+		if entry.Rule == nil || !match(fmt.Sprint(entry.Rule.Expr)) {
 			continue
 		}
 
@@ -750,7 +782,7 @@ func hostCounter(t *testing.T, chain string) int64 {
 		}
 	}
 
-	t.Fatalf("the host's %s chain has no counted rule for a new connection: %s", chain, out)
+	t.Fatalf("the host's %s chain has no counted rule of that kind: %s", chain, out)
 
 	return 0
 }

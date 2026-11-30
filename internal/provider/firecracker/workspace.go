@@ -530,6 +530,9 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 		}},
 		{"raise the tap", func() error { return inside(ipBinary, "link", "set", "dev", res.Tap, "up") }},
 		{"put the namespace's rules in force", func() error { return p.applyNamespaceRules(ctx, j, res, n, in) }},
+		// THE HOST'S RULES ONCE MORE, last before the VMM: they were proved before anything
+		// was claimed, and a flush since then would start the guest without them.
+		{"put the host's rules in force", func() error { return p.ensureHostRules(ctx) }},
 		{"serve the guest's DHCP", func() error { return p.serveWorkspace(ctx, w, res.Tap, n.lease) }},
 	}
 
@@ -1020,6 +1023,14 @@ func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Insta
 				"the host's refusal of new connections toward them may be gone; this is tried again at the next "+
 				"sweep", "error", err)
 		}
+
+		// AND THE ROUTES, judged at a restore, are judged again: an overlay that later
+		// routes the range ahead of the veths takes running workspaces' replies with it.
+		if err := p.checkPoolRoutes(ctx); err != nil {
+			p.log.Error("this host's routes no longer leave the workspace range to its veths, so running "+
+				"workspaces' replies may leave by another route; new workspaces are refused until it is fixed",
+				"error", err)
+		}
 	}
 }
 
@@ -1294,10 +1305,15 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 			dst = netip.PrefixFrom(addr, addr.BitLen())
 		}
 
-		// A THROW DECIDES NOTHING: the kernel goes on to the next rule as if its table held
-		// no route there (ip lists it as `"type":"throw"`, iproute2 6.1.0, 2026-11-30). An
-		// unreachable, blackhole or prohibit route does decide, by dropping.
-		if p.vethsOwnRoute(r.Dev, dst) || r.Type == "throw" {
+		// A THROW OUTSIDE THE MAIN TABLE DECIDES NOTHING: the kernel goes on to the next rule
+		// as if its table held no route there (ip lists it as `"type":"throw"`, iproute2
+		// 6.1.0, 2026-11-30). IN THE MAIN TABLE IT DOES: a throw more specific than a veth's
+		// /30 wins there and sends the lookup on past main to tables nothing here judged, so
+		// it is judged as any other route. An unreachable, blackhole or prohibit route
+		// decides wherever it is, by dropping.
+		inMain := r.Table == "" || r.Table == "main"
+
+		if p.vethsOwnRoute(r.Dev, dst) || (r.Type == "throw" && !inMain) {
 			continue
 		}
 
@@ -1310,7 +1326,7 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 		// nothing toward it.
 		if dst.Bits() <= 1 {
 			suppressed, isAhead := ahead[r.Table]
-			if r.Table == "" || r.Table == "main" || !isAhead || dst.Bits() <= suppressed || !dst.Overlaps(p.pool) {
+			if inMain || !isAhead || dst.Bits() <= suppressed || !dst.Overlaps(p.pool) {
 				continue
 			}
 

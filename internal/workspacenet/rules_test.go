@@ -126,6 +126,9 @@ func TestTheHostRulesKeepEveryWorkspaceToItself(t *testing.T) {
 	for _, want := range []string{
 		`forward iifname "bw-*" oifname "bw-*" counter drop`,
 		`forward oifname "bw-*" ct state new counter drop`,
+		// THE GUARD'S REFUSAL OF A BRIDGE GUEST'S INTERNAL RANGES, made for a workspace.
+		`forward iifname "bw-*" ct state new ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, ` +
+			`172.16.0.0/12, 192.168.0.0/16 } counter drop`,
 		`input iifname "bw-*" ct status dnat ct original proto-dst 53 accept`,
 		`input iifname "bw-*" counter drop`,
 		`output oifname "bw-*" ct state new counter drop`,
@@ -172,6 +175,7 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 	}
 	whole := []string{
 		rule("inet", "billet_workspace", "forward"), rule("inet", "billet_workspace", "forward"),
+		rule("inet", "billet_workspace", "forward"),
 		rule("inet", "billet_workspace", "input"), rule("inet", "billet_workspace", "input"),
 		rule("inet", "billet_workspace", "output"),
 		rule("ip", "billet_workspace_nat", "postrouting"),
@@ -194,12 +198,12 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := short.Holds(script); err == nil || !strings.Contains(err.Error(), "billet_workspace forward holds 1") {
+	if err := short.Holds(script); err == nil || !strings.Contains(err.Error(), "billet_workspace forward holds 2") {
 		t.Errorf("a forward chain short of its refusal is in force: %v", err)
 	}
 
 	// A CHAIN A FLUSH EMPTIED IS NOT IN THE LISTING AT ALL, and is held to its count.
-	emptied, err := ListedRules(listing(whole[:5]))
+	emptied, err := ListedRules(listing(whole[:len(whole)-1]))
 	if err != nil {
 		t.Fatal(err)
 	}

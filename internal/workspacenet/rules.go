@@ -20,6 +20,13 @@ const (
 	namespaceTable = "inet billet_ws"
 )
 
+// internalRanges are the IPv4 ranges no workspace opens a connection into: private
+// (RFC 1918), shared (RFC 6598) and link-local, where a cloud's metadata service is. They
+// are the host role's own defaults for what its guard refuses a bridge guest
+// (billet_guest_denied_ipv4); an operator's change to that variable does not reach a
+// workspace, which these rules judge. IPv6 never leaves a workspace at all.
+var internalRanges = []string{"10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"}
+
 // ifaceRe keeps what is rendered into a script to what is safe there: a device name
 // billet chose, checked against a shape rather than trusted to be careful.
 var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
@@ -141,6 +148,11 @@ func NamespaceScript(b Binding) (string, error) {
 // through its resolver, whose redirect the egress package makes; and what leaves for
 // anywhere else leaves under the host's address.
 //
+// AND NO WORKSPACE OPENS A CONNECTION INTO AN INTERNAL RANGE, whatever its list names:
+// the host role's guard refuses a bridge guest's forwarded packets to them whatever its
+// list says, and the guard judges bridges, not a veth, so these rules refuse them for a
+// workspace (internalRanges).
+//
 // THE MASQUERADE IS KEYED ON THE RANGE, and a workspace's veth is never its way out.
 func HostScript(pool netip.Prefix) (string, error) {
 	if !pool.IsValid() || !pool.Addr().Is4() || pool.Masked() != pool {
@@ -161,6 +173,8 @@ func HostScript(pool netip.Prefix) (string, error) {
 	chain(hostTable, "forward", "type filter hook forward priority filter; policy accept;")
 	line("add rule %s forward iifname %s oifname %s counter drop", hostTable, links, links)
 	line("add rule %s forward oifname %s ct state new counter drop", hostTable, links)
+	line("add rule %s forward iifname %s ct state new ip daddr { %s } counter drop", hostTable, links,
+		strings.Join(internalRanges, ", "))
 	chain(hostTable, "input", "type filter hook input priority filter; policy accept;")
 	line("add rule %s input iifname %s ct status dnat ct original proto-dst 53 accept", hostTable, links)
 	line("add rule %s input iifname %s counter drop", hostTable, links)
