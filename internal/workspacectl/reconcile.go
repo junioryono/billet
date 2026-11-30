@@ -577,7 +577,7 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 	// 89) is never started: its egress would be no list.
 	network, err := c.withinConfigured(ws.Network)
 	if err != nil {
-		return fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err)
+		return c.endStart(ctx, cmp, fmt.Errorf("workspace %s cannot be started: %w", ws.ID, err))
 	}
 
 	body := nodeapi.WorkspaceCommand{
@@ -708,6 +708,21 @@ func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool,
 	delete(c.lastFind, cmp.ID)
 
 	return true, c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
+}
+
+// endStart ends a start that must not go ahead (a workspace whose recorded network the
+// configuration no longer covers, or one recorded with none), and answers why. A
+// compute no host was ever asked to start is refused at once; one a launch was sent
+// for may already run, with the network it was sent, so it is stopped and released
+// only on the host's proof, never left waiting.
+func (c *Controller) endStart(ctx context.Context, cmp workspace.Compute, why error) error {
+	c.log.Warn("a start was ended rather than sent", "compute", cmp.ID, "node", cmp.Node, "reason", why)
+
+	if cmp.Phase == workspace.PhasePlaced {
+		return errors.Join(why, c.alloc.MarkComputeRefused(ctx, cmp.ID, cmp.Epoch, why.Error(), false))
+	}
+
+	return errors.Join(why, c.stop(ctx, cmp))
 }
 
 // resumeAnswerLost settles a resume whose answer never came back, without sending it

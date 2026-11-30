@@ -34,7 +34,10 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		// blkid is what blkid exits with, and what it prints on 0.
 		blkid int
 		fs    string
-		// never is a host that never writes checkout-bytes, waited for not at all.
+		// never is a host that never writes checkout-bytes, waited for a second; every other
+		// case waits as production does, without a bound. Within the second the key is
+		// asked once or twice, as the clock falls, so that case's asks are compared with
+		// repeats collapsed.
 		never bool
 		// chownFails is a chown that exits 1.
 		chownFails bool
@@ -48,16 +51,16 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
 		{name: "a workload that could not be read", workload: "?", want: []string{"fetch workload"}, exit: 1},
 		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
-			want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "cmp /dev/vdb", "mkfs.ext4 /dev/vdb",
+			want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
 				"mount /dev/vdb", "chown runner:runner"}},
 		// BLKID'S 2 IS ALSO A DEVICE IT COULD NOT READ: a checkout is formatted only on a
 		// whole read of zeros.
 		{name: "a checkout blkid could not read", workload: "workspace", bytes: size, sectors: "67108864",
-			blkid: 2, cmp: 2, want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "cmp /dev/vdb"},
+			blkid: 2, cmp: 2, want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"},
 			exit: 1},
 		{name: "a checkout holding what blkid does not name", workload: "workspace", bytes: size,
 			sectors: "67108864", blkid: 2, cmp: 1,
-			want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "cmp /dev/vdb"}, exit: 1},
+			want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"}, exit: 1},
 		{name: "a checkout from an earlier VMM", workload: "workspace", bytes: size, sectors: "67108864",
 			fs: "ext4", want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
 				"chown runner:runner"}},
@@ -66,8 +69,13 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"mount /dev/vdb", "chown runner:runner"}},
 		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
 			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, and the answer that follows is taken.
+		{name: "a read that got no answer, then one", workload: "workspace", bytes: "?-", sectors: "67108864",
+			fs: "ext4", want: []string{"fetch workload", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
+				"mount /dev/vdb", "chown runner:runner"}},
+		// AND WAITED OUT, as production does without a bound.
 		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
-			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+			never: true, want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
 		{name: "a size that is not one", workload: "workspace", bytes: "0", sectors: "0",
 			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
 		{name: "the placeholder still in the slot", workload: "workspace", bytes: size, sectors: "0", blkid: 2,
@@ -97,7 +105,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"blkid":     "echo blkid >>\"$CALLS\"\nif [ \"$BLKID\" -eq 0 ]; then echo \"$FS\"; fi\nexit \"$BLKID\"\n",
 				"mkfs.ext4": "echo \"mkfs.ext4 ${*: -1}\" >>\"$CALLS\"\n",
 				"mount":     "echo \"mount $3\" >>\"$CALLS\"\n",
-				"cmp":       "echo \"cmp $4\" >>\"$CALLS\"\nexit \"$CMP\"\n",
+				"cmp":       "echo \"cmp $*\" >>\"$CALLS\"\nexit \"$CMP\"\n",
 				"chown":     "echo \"chown $1\" >>\"$CALLS\"\nexit \"$CHOWN\"\n",
 			} {
 				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
@@ -129,6 +137,13 @@ fetch() {
 	if [ "$value" = "?" ]; then
 		return 1
 	fi
+	if [ "$value" = "?-" ]; then
+		if [ ! -e "$asked" ]; then
+			: >"$asked"
+			return 1
+		fi
+		value=` + size + `
+	fi
 	if [ "$value" = "-" ]; then
 		if [ ! -e "$asked" ]; then
 			: >"$asked"
@@ -148,7 +163,7 @@ echo after >>"$CALLS"
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
-				"FS="+tc.fs, "WITHIN="+map[bool]string{false: "5", true: "0"}[tc.never],
+				"FS="+tc.fs, "WITHIN="+map[bool]string{false: "0", true: "1"}[tc.never],
 				"CHOWN="+map[bool]string{false: "0", true: "1"}[tc.chownFails],
 				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp])
 
@@ -170,7 +185,12 @@ echo after >>"$CALLS"
 				t.Fatal(err)
 			}
 
-			if got := strings.Split(strings.TrimSpace(string(raw)), "\n"); !slices.Equal(got, tc.want) {
+			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if tc.never {
+				got = slices.Compact(got)
+			}
+
+			if !slices.Equal(got, tc.want) {
 				t.Errorf("the block asked %v, want %v\n%s", got, tc.want, out)
 			}
 		})

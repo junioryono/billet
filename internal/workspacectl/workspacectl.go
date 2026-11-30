@@ -163,6 +163,12 @@ type CreateRequest struct {
 // configuredNetwork is server.workspaces.network as a workspace's: the most any
 // workspace may reach, now.
 func (c *Controller) configuredNetwork() (workspace.Network, error) {
+	// A CONTROLLER WITH NO CONFIGURATION ONLY SETTLES WHAT IS OUTSTANDING, and starts
+	// nothing.
+	if c.cfg == nil {
+		return workspace.Network{}, ErrNotConfigured
+	}
+
 	if c.cfg.Network == nil || c.cfg.Network.Egress == nil {
 		return workspace.Network{}, errors.New("server.workspaces.network names no egress list, and a " +
 			"workspace's egress is always one")

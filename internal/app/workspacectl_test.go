@@ -32,8 +32,9 @@ type scriptedWire struct {
 	disks []nodeapi.GoldenDisk
 	// unattempted answers every start as one nothing acted on.
 	unattempted bool
-	// loseResume loses every resume's answer after the node took it.
-	loseResume bool
+	// loseResume loses every resume's answer after the node took it, and loseLaunch
+	// every launch's.
+	loseResume, loseLaunch bool
 	// found and running are what a find answers.
 	found, running bool
 	// incarnation is the node process registered now.
@@ -77,7 +78,8 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeap
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true}}, "", nil
 	}
 
-	if w.loseResume && kind == nodeapi.CommandWorkspaceResume {
+	if (w.loseResume && kind == nodeapi.CommandWorkspaceResume) ||
+		(w.loseLaunch && kind == nodeapi.CommandWorkspaceLaunch) {
 		return nodeapi.CommandResult{}, "", context.DeadlineExceeded
 	}
 
@@ -701,9 +703,11 @@ func TestAWorkspaceIsCreatedWithinTheConfiguredNetworkAndLaunchedWithIt(t *testi
 	}
 }
 
-// A NARROWED CONFIGURATION REACHES EVERY VMM STARTED AFTER IT (#976): a workspace whose
-// recorded network the configuration no longer covers is neither launched nor forked,
-// and one already running is left as it is.
+// A NARROWED CONFIGURATION REACHES EVERY VMM STARTED AFTER IT (#976): a start the
+// configuration no longer covers is ended rather than sent or left waiting (refused when
+// no host was asked, stopped on the host's proof when a launch whose answer was lost may
+// have started it), a workspace already running is left as it is, and no fork of one
+// is recorded.
 func TestANarrowedNetworkReachesEveryLaterLaunchAndFork(t *testing.T) {
 	t.Parallel()
 
@@ -713,14 +717,40 @@ func TestANarrowedNetworkReachesEveryLaterLaunchAndFork(t *testing.T) {
 	ctl, a, wire := controllerWith(t, cfg)
 	running := runningWorkspace(t, ctl, a)
 
-	waiting, err := ctl.Create(ctx, workspacectl.CreateRequest{
-		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "waiting", GoldenID: running.GoldenID,
-		By: "test",
-	})
-	if err != nil {
-		t.Fatalf("Create: %v", err)
+	create := func(name string) workspace.Workspace {
+		t.Helper()
+
+		ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name, GoldenID: running.GoldenID,
+			By: "test",
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+
+		return ws
 	}
 
+	// A START WHOSE LAUNCH WAS SENT AND ITS ANSWER LOST: launching, and possibly running.
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	sent := create("sent")
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, sent.CurrentCompute); err != nil || c.Phase != workspace.PhaseLaunching {
+		t.Fatalf("the start whose answer was lost is %s (%v), want launching", c.Phase, err)
+	}
+
+	wire.mu.Lock()
+	wire.loseLaunch = false
+	wire.mu.Unlock()
+
+	waiting := create("waiting")
 	launchesBefore := wire.count(nodeapi.CommandWorkspaceLaunch)
 
 	cfg.Network.Egress.Allow = []string{}
@@ -735,8 +765,24 @@ func TestANarrowedNetworkReachesEveryLaterLaunchAndFork(t *testing.T) {
 		t.Errorf("a workspace the narrowed configuration no longer covers was launched %d times", n-launchesBefore)
 	}
 
-	if got, err := a.Workspace(ctx, waiting.ID); err != nil || got.State != workspace.StateCreating {
-		t.Errorf("the workspace waiting to start is %s (%v), want still creating", got.State, err)
+	if c, err := a.WorkspaceCompute(ctx, waiting.CurrentCompute); err != nil || c.Phase != workspace.PhaseRefused {
+		t.Errorf("the start no host was asked for is %s (%v), want refused", c.Phase, err)
+	}
+
+	destroyed := false
+
+	wire.mu.Lock()
+	for _, c := range wire.asked {
+		if c.Kind == nodeapi.CommandWorkspaceDestroy && c.Workspace.Compute == sent.CurrentCompute {
+			destroyed = true
+		}
+	}
+	wire.mu.Unlock()
+
+	if c, err := a.WorkspaceCompute(ctx, sent.CurrentCompute); err != nil || !destroyed ||
+		c.Phase != workspace.PhaseGone || c.GoneProof != workspace.ProofTeardownStopped {
+		t.Errorf("the start whose answer was lost is %s on %q (%v, destroy asked %t), want stopped on the "+
+			"host's proof", c.Phase, c.GoneProof, err, destroyed)
 	}
 
 	if got, err := a.Workspace(ctx, running.ID); err != nil || got.State != workspace.StateRunning {
@@ -746,5 +792,46 @@ func TestANarrowedNetworkReachesEveryLaterLaunchAndFork(t *testing.T) {
 	if _, err := ctl.Fork(ctx, running.ID, "wider", "", "test"); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
 		!strings.Contains(err.Error(), "wider than server.workspaces.network") {
 		t.Errorf("a fork of a workspace wider than the configuration = %v, want it refused", err)
+	}
+}
+
+// A CONTROLLER WITH NO CONFIGURATION SETTLES WHAT IS OUTSTANDING AND STARTS NOTHING: with
+// server.workspaces removed, a start still placed is ended, never sent, and nothing
+// panics on the configuration's absence.
+func TestAControllerWithNoConfigurationStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	running := runningWorkspace(t, ctl, a)
+
+	waiting, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "waiting", GoldenID: running.GoldenID,
+		By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	unconfigured, err := workspacectl.New(a, wire, nil, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(grantedAccess{}))
+	if err != nil {
+		t.Fatalf("workspacectl.New with no configuration: %v", err)
+	}
+
+	launches := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	for range 3 {
+		if err := unconfigured.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != launches {
+		t.Errorf("a controller with no configuration sent %d launches", n-launches)
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, waiting.CurrentCompute); err != nil || c.Phase != workspace.PhaseRefused {
+		t.Errorf("the start no host was asked for is %s (%v), want refused", c.Phase, err)
 	}
 }

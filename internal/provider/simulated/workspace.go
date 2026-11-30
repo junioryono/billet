@@ -262,12 +262,17 @@ func (p *Provider) FailWorkspaces(err error) {
 	p.notReady = err
 }
 
-// checkWorkspace refuses a spec that is not a workspace's.
+// checkWorkspace refuses a spec that is not a workspace's, on a host that runs none.
 func (p *Provider) checkWorkspace(spec provider.Spec) error {
 	if err := p.ready(); err != nil {
 		return err
 	}
 
+	return p.checkWorkspaceSpec(spec)
+}
+
+// checkWorkspaceSpec refuses a spec that is not a workspace's, whatever the host.
+func (p *Provider) checkWorkspaceSpec(spec provider.Spec) error {
 	switch {
 	case spec.Workload != provider.WorkloadWorkspace || spec.Workspace == nil:
 		return fmt.Errorf("simulated: %s is not a workspace's spec", spec.Name)
@@ -305,7 +310,8 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 	if existing, ok := p.host.instances[spec.Name]; ok {
 		// THE SAME LAUNCH ASKED AGAIN is the same instance: the control plane asks
 		// whenever an answer is lost.
-		if existing.owner == p.owner && existing.workload == spec.Workload && existing.workspace == ws {
+		if existing.owner == p.owner && existing.workload == spec.Workload && existing.workspace == ws &&
+			existing.volume == volume {
 			return p.render(existing), nil
 		}
 
@@ -339,17 +345,23 @@ func (p *Provider) LaunchWorkspace(
 	}
 
 	if spec.Workspace != nil {
+		if err := p.checkWorkspaceSpec(spec); err != nil {
+			return nil, err
+		}
+
+		// FOUND AND ANSWERED UNDER ONE LOCK, so a destroy in between leaves nothing to
+		// answer, and the launch takes the validated path below.
 		p.host.mu.Lock()
 		existing, ok := p.host.instances[spec.Name]
-		p.host.mu.Unlock()
 
 		if ok && existing.owner == p.owner && existing.workload == spec.Workload &&
-			existing.workspace == spec.Workspace.WorkspaceID {
-			p.host.mu.Lock()
+			existing.workspace == spec.Workspace.WorkspaceID && existing.volume == spec.Workspace.Volume {
 			defer p.host.mu.Unlock()
 
-			return p.recordLocked(spec, spec.Workspace.WorkspaceID, existing.volume)
+			return p.render(existing), nil
 		}
+
+		p.host.mu.Unlock()
 	}
 
 	if err := p.checkWorkspace(spec); err != nil {

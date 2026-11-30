@@ -48,6 +48,15 @@ func TestALaunchAskedAgainIsTheSameInstanceWhateverItsGoldenBecame(t *testing.T)
 		t.Fatalf("LaunchWorkspace: %v", err)
 	}
 
+	// ONLY THE SAME LAUNCH: one naming another volume is no re-ask of this one, while the
+	// host is ready and the golden present, so nothing else refuses it.
+	other := spec(name)
+	other.Workspace.Volume = "workspace-" + strings.Repeat("e", 32)
+
+	if _, err := p.LaunchWorkspace(ctx, other, "gold-1", ev); err == nil {
+		t.Fatal("a launch of the same instance naming another volume was answered as the same launch")
+	}
+
 	if err := p.RemoveGolden(ctx, "gold-1", ev); err != nil {
 		t.Fatalf("RemoveGolden: %v", err)
 	}

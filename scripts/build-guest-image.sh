@@ -1549,7 +1549,11 @@ fi
 checkout_dev=/dev/vdb
 checkout_size=/sys/block/vdb/size
 checkout_dir=/workspace
-checkout_within=600
+# NO BOUND ON THE WAIT FOR THE HOST (0): a node that died between the restore and the
+# attach may come back after any time and attach then, and an agent that had given up
+# would leave that workspace running with its checkout attached and never mounted.
+# Waiting is harmless; an answer that is not "not yet" still refuses at once.
+checkout_within=0
 checkout_settle=30
 
 # BILLET_AGENT_WORKSPACE_BEGIN
@@ -1562,11 +1566,12 @@ mount_checkout() {
 		if [ "$got" -eq 0 ]; then
 			break
 		fi
+		# A READ THAT GOT NO ANSWER IS ASKED AGAIN, like "not yet": the metadata service
+		# is the fork's VMM's, which a node restarting may leave unanswered for a while.
 		if [ "$got" -ne 3 ]; then
-			log "could not read whether the host attached the checkout, so it is not mounted"
-			return 1
+			log "could not read whether the host attached the checkout; asking again"
 		fi
-		if [ "$SECONDS" -ge "$deadline" ]; then
+		if [ "$checkout_within" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then
 			log "the host did not attach the checkout in ${checkout_within}s, so it is not mounted"
 			return 1
 		fi

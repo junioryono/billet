@@ -371,6 +371,8 @@ type fakeDisk struct {
 	onClaim          func()
 	onMap            func()
 	onUnmap          func()
+	// mapAnswers are the devices successive maps answer, theCheckoutDevice once spent.
+	mapAnswers []string
 }
 
 // fakeShare is one golden's files in the fake store.

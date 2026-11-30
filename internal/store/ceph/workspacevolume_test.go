@@ -381,6 +381,22 @@ func TestAWorkspaceVolumeIsUnmappedOnlyOnTheKernelsProof(t *testing.T) {
 		t.Errorf("another image's mapping was let go of: %v", err)
 	}
 
+	// A DEVICE THAT WENT WHILE THE TABLE WAS READ IS GONE, and an unlabelled volume is
+	// still this deployment's to unmap.
+	gone := newWSFake(t)
+	gone.exists, gone.opens = true, true
+	gone.mapDevice("7", testWorkspaceVolume)
+
+	if err := os.Symlink(filepath.Join(gone.sysfs, "nowhere"), filepath.Join(gone.sysfs, "bus", "rbd", "devices",
+		"9")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := wsClient(t, gone).UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1"); err != nil ||
+		len(gone.mappedHere()) != 0 {
+		t.Errorf("an unmap beside a device that went = %v, still mapped as %v", err, gone.mappedHere())
+	}
+
 	for name, stage := range map[string]func(*wsFake){
 		"an unmap the kernel did not carry out": func(f *wsFake) { f.stuck = true },
 		"a kernel record unreadable":            func(f *wsFake) { f.breakRecord("7", "pool") },

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 // A workspace's checkout volume (ADR-017, "a workspace's checkout is on a volume the
@@ -272,7 +273,9 @@ type kernelMapping struct {
 //
 // THE KERNEL'S TABLE, NOT `rbd device list`, which skips a device whose attributes it
 // could not read and still succeeds (MappedDevice). A device whose attributes this
-// cannot read is could-not-tell, and one that went while it was read is gone.
+// cannot read is could-not-tell, and one that went while it was read is gone: an
+// attribute answering ENOENT or ENODEV (which kernfs answers for a node it is
+// removing), with the device's own directory then gone.
 func (c *Client) kernelMappings(name string) ([]kernelMapping, error) {
 	root := c.sysfs
 	if root == "" {
@@ -300,7 +303,7 @@ func (c *Client) kernelMappings(name string) ([]kernelMapping, error) {
 
 		for _, attr := range []string{"pool", "pool_ns", "name", "current_snap", "client_id"} {
 			raw, err := os.ReadFile(filepath.Join(device, attr))
-			if errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
 				if _, statErr := os.Stat(device); errors.Is(statErr, os.ErrNotExist) {
 					gone = true
 
@@ -342,9 +345,17 @@ func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name, deployment stri
 	handle := c.cfg.CachePool + "/" + name
 
 	// AN IMAGE THAT WILL NOT OPEN IS NO ONE'S TO PROTECT, and its mappings are still let
-	// go of; one that opens is unmapped only when it is this deployment's.
-	if err := c.requireWorkspaceOwner(ctx, handle, deployment); err != nil && !errors.Is(err, ErrNoSuchGolden) {
+	// go of; one that opens is unmapped only when it is this deployment's, or unlabelled,
+	// for the claim's reason.
+	owner, err := c.workspaceOwner(ctx, handle)
+
+	switch {
+	case errors.Is(err, ErrNoSuchGolden):
+	case err != nil:
 		return err
+	case owner != "" && owner != deployment:
+		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s, so this deployment does not unmap it",
+			handle, bounded(owner), bounded(deployment))
 	}
 
 	mapped, err := c.kernelMappings(name)

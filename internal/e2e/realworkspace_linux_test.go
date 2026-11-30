@@ -330,11 +330,17 @@ func TestRealFirecrackerWorkspaceLivesUntilItsOwnerDestroysIt(t *testing.T) {
 		t.Fatalf("BuildGolden: %v", err)
 	}
 
+	// THE CLEANUP KNOWS THE GOLDEN FROM ITS BUILD, refreshed while it is waited for, so a
+	// capture that published its disk and stalled is still removed.
+	golden = g
+
 	waitUntilWithin(t, 5*time.Minute, "golden "+g.ID+" to be published", func() bool {
 		got, err := s.alloc.Golden(t.Context(), g.ID)
 		if err != nil {
 			t.Fatalf("read golden: %v", err)
 		}
+
+		golden = got
 
 		return got.State == workspace.GoldenPublished
 	})

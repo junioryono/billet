@@ -63,6 +63,16 @@ func (d *fakeDisk) MapWorkspaceVolume(_ context.Context, name, deployment string
 		return "", err
 	}
 
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if len(d.mapAnswers) > 0 {
+		answer := d.mapAnswers[0]
+		d.mapAnswers = d.mapAnswers[1:]
+
+		return answer, nil
+	}
+
 	return theCheckoutDevice, nil
 }
 
@@ -224,6 +234,8 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 
 	if got, want := h.disk.calledVolumes(), []string{
 		fmt.Sprintf("claim %s %s %d", theCheckout, h.p.owner, int64(h.p.cfg.WorkspaceVolume)),
+		"map " + theCheckout + " " + h.p.owner,
+		// AGAIN, WITH THE DEVICE HELD OPEN, so the answer stays true through the swap.
 		"map " + theCheckout + " " + h.p.owner,
 	}; !slices.Equal(got, want) {
 		t.Errorf("the store was asked %q, want %q", got, want)
@@ -676,5 +688,100 @@ func TestACheckoutAnotherJailHoldsIsRefused(t *testing.T) {
 
 	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
 		t.Errorf("after the refusal the fork is found %t (%v), want it ended", found, err)
+	}
+}
+
+// A CHECKOUT WHOSE DEVICE MOVED BETWEEN ITS MAP AND THE SWAP IS NEVER SWAPPED IN: the
+// kernel is asked again with the device held open, and a number now another's is
+// refused, the fork ended, rather than a node made of whatever holds that number.
+func TestACheckoutWhoseDeviceMovedIsNeverSwappedIn(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	h.disk.mu.Lock()
+	h.disk.mapAnswers = []string{theCheckoutDevice, "/dev/rbd5"}
+	h.disk.mu.Unlock()
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err == nil || !strings.Contains(err.Error(), "is now at") {
+		t.Fatalf("a launch whose checkout moved = %v, want it refused", err)
+	}
+
+	if vmm != nil {
+		for _, p := range patched(vmm) {
+			if p.path == "/drives/cache0" {
+				t.Errorf("the slot was swapped to a device that had moved")
+			}
+		}
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Errorf("after the refusal the fork is found %t (%v), want it ended", found, err)
+	}
+}
+
+// A RE-ASKED LAUNCH WHOSE RECORD CANNOT BE READ ENDS NOTHING: whether its checkout is
+// attached is not known, so its guest may have written to it, and the fork is left
+// running with an error answered, wherever the unreadable record stopped it.
+func TestARelaunchWhoseRecordCannotBeReadLeavesItRunning(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	j := h.p.jailFor(theInstance)
+
+	saved, err := os.ReadFile(j.resourceFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(j.resourceFile(), []byte("not a record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want)
+
+	if restoreErr := os.WriteFile(j.resourceFile(), saved, 0o600); restoreErr != nil {
+		t.Fatal(restoreErr)
+	}
+
+	if err == nil || !strings.Contains(err.Error(), "resource record") {
+		t.Fatalf("a re-ask whose record could not be read = %v, want an error naming the record", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("after the re-ask the workspace is found %t (%v), want it running", found, err)
+	}
+}
+
+// A RE-ASKED LAUNCH ON A CONTEXT THAT ENDED ENDS NOTHING: the lease's lock is not had, so
+// the record that would prove the checkout never attached is never read, and an
+// attached workspace is left running.
+func TestARelaunchWhoseContextEndedLeavesItRunning(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, err := h.p.LaunchWorkspace(ended, aCheckoutSpec(t), "gold-1", want); err == nil {
+		t.Fatal("a re-ask on a context that ended succeeded")
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("after the re-ask the workspace is found %t (%v), want it running", found, err)
 	}
 }
