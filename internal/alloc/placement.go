@@ -176,6 +176,18 @@ func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, err
 		f.vcpu[n.name] = n.vcpu - u.VCPU
 		f.memory[n.name] = n.memory - u.Memory
 		f.macOS[n.name] = a.macOSLimit(n.name) - u.MacOS
+
+		// A GUARDED HOST IS ALSO HELD TO WHAT IT HAS AVAILABLE NOW (#754), here
+		// where every purchase, floor, hold and explanation measures it, so none of
+		// them can sell memory the host reports it does not have.
+		if n.guard.guarded() {
+			room, err := a.guardedMemory(ctx, tx, n)
+			if err != nil {
+				return nil, err
+			}
+
+			f.memory[n.name] = min(f.memory[n.name], room)
+		}
 	}
 
 	return f, nil

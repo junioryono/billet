@@ -98,7 +98,8 @@ UPDATE nodes
 -- a host that stays live, because its process still has running work to answer
 -- for; a re-registration clears both. The two columns answer different questions:
 -- can this host be reached, and does it take new work.
-SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures
+SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures,
+       incarnation, memory_guard_min_available, memory_guard_max_full_centi
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name;
@@ -326,11 +327,12 @@ SELECT name FROM nodes
 INSERT INTO nodes
    (name, provider, site, total_vcpu, total_memory, ec2_shapes, last_seen_at, live,
     node_release, wire_min, wire_max, wire_version, node_digest, codebuild_fleet,
-    codebuild_jit_path, codebuild_region, incarnation, highest_release, architectures, epoch, drained)
+    codebuild_jit_path, codebuild_region, incarnation, highest_release, architectures,
+    memory_guard_min_available, memory_guard_max_full_centi, epoch, drained)
 VALUES (@name, @provider, @site, @total_vcpu, @total_memory, @ec2_shapes, @last_seen_at, 1,
         @node_release, @wire_min, @wire_max, @wire_version, @node_digest,
         @codebuild_fleet, @codebuild_jit_path, @codebuild_region, @incarnation,
-        @highest_release, @architectures, 1,
+        @highest_release, @architectures, @memory_guard_min_available, @memory_guard_max_full_centi, 1,
         CASE WHEN EXISTS (
             SELECT 1 FROM pool_orders p
              WHERE (p.node_name = @name OR 'pool-' || p.order_id = @name)
@@ -354,6 +356,8 @@ ON CONFLICT (name) DO UPDATE SET
    incarnation  = excluded.incarnation,
    highest_release = excluded.highest_release,
    architectures   = excluded.architectures,
+   memory_guard_min_available  = excluded.memory_guard_min_available,
+   memory_guard_max_full_centi = excluded.memory_guard_max_full_centi,
    epoch        = nodes.epoch + 1,
    decommissioned_at   = '',
    decommission_proven = 0,
@@ -480,3 +484,16 @@ UPDATE nodes SET live = 0;
 -- survive with a matching epoch and read as current to everything that consults
 -- it.
 DELETE FROM node_inventory;
+
+-- name: MemoryChargedOnNodeSince :one
+-- The memory one host has been charged by leases and workspace computes bought after
+-- @since and still open: what a memory guard's reading, taken before them, cannot
+-- have seen (#754). Text order is time order, because every created_at is written in
+-- one fixed-width UTC layout.
+SELECT CAST(
+         (SELECT COALESCE(SUM(l.memory), 0) FROM leases l
+           WHERE l.phase NOT IN ('done','failed') AND COALESCE(l.node, l.target_node, '') = @host
+             AND l.created_at > @since)
+       + (SELECT COALESCE(SUM(w.memory), 0) FROM workspace_computes w
+           WHERE w.phase NOT IN ('gone','refused') AND w.node = @host AND w.created_at > @since)
+       AS BIGINT) AS memory;

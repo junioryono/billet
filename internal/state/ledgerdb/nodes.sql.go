@@ -496,21 +496,25 @@ func (q *Queries) ListOutstandingRemoteShapes(ctx context.Context) ([]ListOutsta
 }
 
 const listPlaceableNodes = `-- name: ListPlaceableNodes :many
-SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures
+SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures,
+       incarnation, memory_guard_min_available, memory_guard_max_full_centi
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
 `
 
 type ListPlaceableNodesRow struct {
-	Name          string
-	Provider      string
-	Site          string
-	TotalVcpu     int64
-	TotalMemory   int64
-	Ec2Shapes     string
-	WireVersion   int64
-	Architectures string
+	Name                    string
+	Provider                string
+	Site                    string
+	TotalVcpu               int64
+	TotalMemory             int64
+	Ec2Shapes               string
+	WireVersion             int64
+	Architectures           string
+	Incarnation             string
+	MemoryGuardMinAvailable int64
+	MemoryGuardMaxFullCenti int64
 }
 
 // The hosts a lease may be placed on at all.
@@ -548,6 +552,9 @@ func (q *Queries) ListPlaceableNodes(ctx context.Context) ([]ListPlaceableNodesR
 			&i.Ec2Shapes,
 			&i.WireVersion,
 			&i.Architectures,
+			&i.Incarnation,
+			&i.MemoryGuardMinAvailable,
+			&i.MemoryGuardMaxFullCenti,
 		); err != nil {
 			return nil, err
 		}
@@ -729,6 +736,32 @@ type MarkNodeNotLiveParams struct {
 func (q *Queries) MarkNodeNotLive(ctx context.Context, arg MarkNodeNotLiveParams) error {
 	_, err := q.db.ExecContext(ctx, markNodeNotLive, arg.Name, arg.Epoch)
 	return err
+}
+
+const memoryChargedOnNodeSince = `-- name: MemoryChargedOnNodeSince :one
+SELECT CAST(
+         (SELECT COALESCE(SUM(l.memory), 0) FROM leases l
+           WHERE l.phase NOT IN ('done','failed') AND COALESCE(l.node, l.target_node, '') = $1
+             AND l.created_at > $2)
+       + (SELECT COALESCE(SUM(w.memory), 0) FROM workspace_computes w
+           WHERE w.phase NOT IN ('gone','refused') AND w.node = $1 AND w.created_at > $2)
+       AS BIGINT) AS memory
+`
+
+type MemoryChargedOnNodeSinceParams struct {
+	Host  sql.NullString
+	Since string
+}
+
+// The memory one host has been charged by leases and workspace computes bought after
+// @since and still open: what a memory guard's reading, taken before them, cannot
+// have seen (#754). Text order is time order, because every created_at is written in
+// one fixed-width UTC layout.
+func (q *Queries) MemoryChargedOnNodeSince(ctx context.Context, arg MemoryChargedOnNodeSinceParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, memoryChargedOnNodeSince, arg.Host, arg.Since)
+	var memory int64
+	err := row.Scan(&memory)
+	return memory, err
 }
 
 const poolHostReleased = `-- name: PoolHostReleased :one
@@ -982,11 +1015,12 @@ const upsertNodeRegistration = `-- name: UpsertNodeRegistration :one
 INSERT INTO nodes
    (name, provider, site, total_vcpu, total_memory, ec2_shapes, last_seen_at, live,
     node_release, wire_min, wire_max, wire_version, node_digest, codebuild_fleet,
-    codebuild_jit_path, codebuild_region, incarnation, highest_release, architectures, epoch, drained)
+    codebuild_jit_path, codebuild_region, incarnation, highest_release, architectures,
+    memory_guard_min_available, memory_guard_max_full_centi, epoch, drained)
 VALUES ($1, $2, $3, $4, $5, $6, $7, 1,
         $8, $9, $10, $11, $12,
         $13, $14, $15, $16,
-        $17, $18, 1,
+        $17, $18, $19, $20, 1,
         CASE WHEN EXISTS (
             SELECT 1 FROM pool_orders p
              WHERE (p.node_name = $1 OR 'pool-' || p.order_id = $1)
@@ -1010,6 +1044,8 @@ ON CONFLICT (name) DO UPDATE SET
    incarnation  = excluded.incarnation,
    highest_release = excluded.highest_release,
    architectures   = excluded.architectures,
+   memory_guard_min_available  = excluded.memory_guard_min_available,
+   memory_guard_max_full_centi = excluded.memory_guard_max_full_centi,
    epoch        = nodes.epoch + 1,
    decommissioned_at   = '',
    decommission_proven = 0,
@@ -1022,24 +1058,26 @@ RETURNING epoch
 `
 
 type UpsertNodeRegistrationParams struct {
-	Name             string
-	Provider         string
-	Site             string
-	TotalVcpu        int64
-	TotalMemory      int64
-	Ec2Shapes        string
-	LastSeenAt       string
-	NodeRelease      string
-	WireMin          int64
-	WireMax          int64
-	WireVersion      int64
-	NodeDigest       string
-	CodebuildFleet   string
-	CodebuildJitPath string
-	CodebuildRegion  string
-	Incarnation      string
-	HighestRelease   string
-	Architectures    string
+	Name                    string
+	Provider                string
+	Site                    string
+	TotalVcpu               int64
+	TotalMemory             int64
+	Ec2Shapes               string
+	LastSeenAt              string
+	NodeRelease             string
+	WireMin                 int64
+	WireMax                 int64
+	WireVersion             int64
+	NodeDigest              string
+	CodebuildFleet          string
+	CodebuildJitPath        string
+	CodebuildRegion         string
+	Incarnation             string
+	HighestRelease          string
+	Architectures           string
+	MemoryGuardMinAvailable int64
+	MemoryGuardMaxFullCenti int64
 }
 
 // Register a host, or re-register one, and return its new fence.
@@ -1078,6 +1116,8 @@ func (q *Queries) UpsertNodeRegistration(ctx context.Context, arg UpsertNodeRegi
 		arg.Incarnation,
 		arg.HighestRelease,
 		arg.Architectures,
+		arg.MemoryGuardMinAvailable,
+		arg.MemoryGuardMaxFullCenti,
 	)
 	var epoch int64
 	err := row.Scan(&epoch)

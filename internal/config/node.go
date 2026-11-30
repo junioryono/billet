@@ -180,6 +180,9 @@ type NodeConfig struct {
 	// 2026-11-25, was an OSD the guests' offer left no room for. Only on a host
 	// whose guests run on it.
 	ReserveMemory ByteSize `yaml:"reserve_memory,omitempty"`
+	// MemoryGuard, when set, holds this host's purchases to the memory it has
+	// available now (#754). Absent, the host is not guarded.
+	MemoryGuard *MemoryGuard `yaml:"memory_guard,omitempty"`
 
 	// TLS is the certificate bundle this node presents, issued by the control
 	// plane's `billet ca issue`.
@@ -809,6 +812,7 @@ func (c *Config) validateNode() []error {
 	}
 
 	errs = append(errs, c.Node.checkReserveMemory()...)
+	errs = append(errs, c.Node.checkMemoryGuard()...)
 
 	// Parsed here so a typo is reported when the file is READ, rather than hours
 	// later when a wedged container needed reclaiming and the bound turned out to
