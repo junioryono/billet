@@ -6,10 +6,13 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -83,7 +86,9 @@ func TestAHomeIsNeverMountedWhereItShouldNotBe(t *testing.T) {
 func TestUnmountingWhereNoHomeIsMountedIsAnAnswer(t *testing.T) {
 	t.Parallel()
 
-	if err := Unmount(t.TempDir()); err != nil {
+	// NOT ROOT, ANOTHER USER'S NAMESPACE MAY BE UNREADABLE, which is could-not-tell.
+	if err := Unmount(t.TempDir()); err != nil &&
+		(os.Geteuid() == 0 || !strings.Contains(err.Error(), "whether a home is still mounted could not be told")) {
 		t.Errorf("Unmount of a plain directory: %v", err)
 	}
 
@@ -114,6 +119,70 @@ func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 		if _, err := parseMountIDs([]byte(line), cephType); err == nil {
 			t.Errorf("%s: read as a table", name)
 		}
+	}
+}
+
+// EVERY MOUNT NAMESPACE IS READ, ONCE: a home's mount copied into a sandbox's
+// namespace is found, a process that ended while it was read is passed over, and one
+// that cannot be read is could-not-tell.
+func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
+	t.Parallel()
+
+	proc := t.TempDir()
+	write := func(name, body string) {
+		t.Helper()
+
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(proc, name)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(filepath.Join(proc, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const host = "22 1 0:21 / /proc rw - proc proc rw\n"
+
+	write("1/ns/mnt", "")
+	write("1/mountinfo", host)
+	// THE SAME NAMESPACE, read once: its table is not read again.
+	if err := os.MkdirAll(filepath.Join(proc, "2", "ns"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Link(filepath.Join(proc, "1", "ns", "mnt"), filepath.Join(proc, "2", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+
+	write("2/mountinfo", "not a table\n")
+	// A SANDBOX'S NAMESPACE holding a copy of the home.
+	write("3/ns/mnt", "")
+	write("3/mountinfo", host+"600 29 0:70 /volumes/billet/h0/uuid /home/agent rw - ceph x rw\n")
+	// A PROCESS THAT ENDED: its namespace link leads nowhere.
+	if err := os.MkdirAll(filepath.Join(proc, "4", "ns"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink("nowhere", filepath.Join(proc, "4", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+
+	write("self/mountinfo", "not a table\n")
+
+	got, err := mountsEverywhere(proc, cephType)
+	if err != nil || len(got) != 1 || got[600] != "0:70" {
+		t.Fatalf("mounts %v, %v; want mount 600 on 0:70", got, err)
+	}
+
+	// UNREADABLE IS COULD-NOT-TELL, never a namespace without the home.
+	write("5/ns/mnt", "")
+
+	if err := os.MkdirAll(filepath.Join(proc, "5", "mountinfo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := mountsEverywhere(proc, cephType); err == nil {
+		t.Fatalf("a namespace whose mounts could not be read was passed over: %v", got)
 	}
 }
 
@@ -269,5 +338,59 @@ func TestAPinnedUnmountRemovesTheMountItNamesAndNothingElse(t *testing.T) {
 	err = unmountPinned(parent2, name2, []uint64{again}, "tmpfs")
 	if err == nil || !strings.Contains(err.Error(), "1 other mounts of the same filesystem remain") {
 		t.Fatalf("a pinned unmount that left a bind of the mount answered %v", err)
+	}
+
+	// A COPY IN ANOTHER MOUNT NAMESPACE KEEPS IT ALIVE TOO: a sandbox that cloned its
+	// namespace while the home was mounted.
+	third := mountTmpfs(target)
+
+	child := exec.CommandContext(t.Context(), "unshare", "-m", "--propagation", "private", "sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatalf("start a process in a namespace of its own: %v", err)
+	}
+
+	// KILLED, IT EXITS BY ITS SIGNAL; anything else is said.
+	t.Cleanup(func() {
+		if err := child.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Logf("kill the namespace's process: %v", err)
+		}
+
+		var exit *exec.ExitError
+		if err := child.Wait(); err != nil && !errors.As(err, &exit) {
+			t.Logf("wait for the namespace's process: %v", err)
+		}
+	})
+
+	own, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// THE CONDITION, WITH A BOUND THAT ONLY FAILS: unshare has made its namespace once
+	// its process's link differs from this one's.
+	deadline := time.Now().Add(10 * time.Second)
+
+	for {
+		ns, err := os.Readlink("/proc/" + strconv.Itoa(child.Process.Pid) + "/ns/mnt")
+		if err == nil && ns != own {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the child never entered a namespace of its own: %v", err)
+		}
+
+		runtime.Gosched()
+	}
+
+	parent3, name3, err := pinParent(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(parent3) }()
+
+	err = unmountPinned(parent3, name3, []uint64{third}, "tmpfs")
+	if err == nil || !strings.Contains(err.Error(), "other mounts of the same filesystem remain") {
+		t.Fatalf("a pinned unmount that left a copy in another namespace answered %v", err)
 	}
 }

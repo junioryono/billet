@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 )
 
 // StorageUnmarkedComment names the guard's rule that drops a guest's unmarked
@@ -17,8 +19,9 @@ const StorageUnmarkedComment = "billet guest storage unmarked"
 // storage network and nothing it must not. In both chains a guest's storage packets
 // cross (forward, to a daemon on another host, and input, to one on this host): the
 // whole storage rule, the mark, @storage_v4, an exclusion covering guestNet and an
-// accept. In forward: the drop of unmarked storage traffic ahead of every accept of
-// established flows. And a storage_v4 set covering every prefix of the network. A
+// accept. In forward: the whole drop of unmarked storage traffic, narrowed by
+// nothing, ahead of every rule that could let a packet on, the accept of
+// established flows among them. And a storage_v4 set covering every prefix of the network. A
 // guard short of any of them would drop the guest's mounts, let it reach another
 // guest, or pass it on another guest's storage connection, so it is refused, and
 // could-not-tell refuses too.
@@ -46,10 +49,9 @@ func checkStorageGuard(ctx context.Context, run runFunc, storage []netip.Prefix,
 		}
 
 		if chain == "forward" && !unmarkedDroppedFirst(rules) {
-			return fmt.Errorf("egress: the host role's guest firewall chain forward does not drop unmarked "+
-				"storage traffic (%q) before it accepts established flows, so a guest could pass on another "+
-				"guest's storage connection; converge the host with the collection from this release",
-				StorageUnmarkedComment)
+			return fmt.Errorf("egress: the host role's guest firewall chain forward does not drop all unmarked "+
+				"storage traffic (%q) before a rule that accepts, so a guest could pass on another guest's storage "+
+				"connection; converge the host with the collection from this release", StorageUnmarkedComment)
 		}
 	}
 
@@ -84,32 +86,60 @@ type guardRule struct {
 	inSet bool
 	// excluded is what a match of the destination unequal to excludes.
 	excluded []interval
-	// established is a match of the connection's state that names established.
-	established   bool
-	accept, drops bool
+	// ports is a match of the destination port that covers every one of StoragePorts.
+	ports bool
+	// unread is anything else the rule matches or does: an interface other than the
+	// guard's set of guest interfaces, a narrower port match, a connection's state.
+	unread bool
+	// passes is a verdict that can let a packet on: accept, jump or goto.
+	accept, passes, drops bool
 }
 
 // admitsStorage answers whether r is the whole storage rule, its exclusion covering
-// guestNet.
+// guestNet. What else it matches only narrows what it admits.
 func (r guardRule) admitsStorage(guestNet netip.Prefix) bool {
 	return r.comment == StorageRuleComment && r.markEq && r.inSet && r.accept &&
 		slices.ContainsFunc(r.excluded, func(iv interval) bool { return iv.covers(guestNet) })
 }
 
+// dropsUnmarked answers whether r is the whole drop of unmarked storage traffic:
+// the mark unequal, @storage_v4, every storage port, a drop, and nothing else that
+// narrows it, since a restriction (a connection's state, one interface) is traffic
+// it lets past.
+func (r guardRule) dropsUnmarked() bool {
+	return r.comment == StorageUnmarkedComment && r.markNe && r.inSet && r.ports && r.drops &&
+		!r.unread && !r.passes
+}
+
 // unmarkedDroppedFirst answers whether rules drop unmarked storage traffic before
-// any rule accepts established flows.
+// any rule could let a packet on.
 func unmarkedDroppedFirst(rules []guardRule) bool {
 	for _, r := range rules {
-		if r.comment == StorageUnmarkedComment && r.markNe && r.inSet && r.drops {
+		if r.dropsUnmarked() {
 			return true
 		}
 
-		if r.established && r.accept {
+		if r.passes {
 			return false
 		}
 	}
 
 	return false
+}
+
+// guardMatch is one match of a rule, as nft's JSON lists it.
+type guardMatch struct {
+	Op   string `json:"op"`
+	Left struct {
+		Meta *struct {
+			Key string `json:"key"`
+		} `json:"meta"`
+		Payload *struct {
+			Protocol string `json:"protocol"`
+			Field    string `json:"field"`
+		} `json:"payload"`
+	} `json:"left"`
+	Right json.RawMessage `json:"right"`
 }
 
 // guardRules reads a chain's listing into its rules, in order.
@@ -128,26 +158,8 @@ func guardRules(out []byte) ([]guardRule, error) {
 		}
 
 		var r struct {
-			Comment string `json:"comment"`
-			Expr    []struct {
-				Match *struct {
-					Op   string `json:"op"`
-					Left struct {
-						Meta *struct {
-							Key string `json:"key"`
-						} `json:"meta"`
-						Payload *struct {
-							Field string `json:"field"`
-						} `json:"payload"`
-						CT *struct {
-							Key string `json:"key"`
-						} `json:"ct"`
-					} `json:"left"`
-					Right json.RawMessage `json:"right"`
-				} `json:"match"`
-				Accept json.RawMessage `json:"accept"`
-				Drop   json.RawMessage `json:"drop"`
-			} `json:"expr"`
+			Comment string                       `json:"comment"`
+			Expr    []map[string]json.RawMessage `json:"expr"`
 		}
 		if err := json.Unmarshal(raw, &r); err != nil {
 			return nil, err
@@ -156,33 +168,33 @@ func guardRules(out []byte) ([]guardRule, error) {
 		rule := guardRule{comment: r.Comment}
 
 		for _, e := range r.Expr {
-			rule.accept = rule.accept || e.Accept != nil
-			rule.drops = rule.drops || e.Drop != nil
+			if len(e) != 1 {
+				rule.unread = true
 
-			m := e.Match
-			if m == nil {
 				continue
 			}
 
-			switch {
-			case m.Left.Meta != nil && m.Left.Meta.Key == "mark":
-				var mark uint64
-				if json.Unmarshal(m.Right, &mark) == nil && mark == uint64(StorageMark) {
-					rule.markEq = rule.markEq || m.Op == "=="
-					rule.markNe = rule.markNe || m.Op == "!="
-				}
-			case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "==":
-				var set string
-				rule.inSet = rule.inSet || (json.Unmarshal(m.Right, &set) == nil && set == "@storage_v4")
-			case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "!=":
-				excluded, err := intervalsOf(m.Right)
-				if err != nil {
-					return nil, err
-				}
+			for kind, body := range e {
+				switch kind {
+				case "accept":
+					rule.accept, rule.passes = true, true
+				case "jump", "goto":
+					rule.passes = true
+				case "drop":
+					rule.drops = true
+				case "counter":
+				case "match":
+					var m guardMatch
+					if err := json.Unmarshal(body, &m); err != nil {
+						return nil, err
+					}
 
-				rule.excluded = append(rule.excluded, excluded...)
-			case m.Left.CT != nil && m.Left.CT.Key == "state":
-				rule.established = rule.established || namesEstablished(m.Right)
+					if err := readMatch(&rule, m); err != nil {
+						return nil, err
+					}
+				default:
+					rule.unread = true
+				}
 			}
 		}
 
@@ -192,17 +204,118 @@ func guardRules(out []byte) ([]guardRule, error) {
 	return rules, nil
 }
 
-// namesEstablished answers whether a ct state match's right side names
-// established: one state, or a list of them.
-func namesEstablished(raw json.RawMessage) bool {
-	var state string
-	if json.Unmarshal(raw, &state) == nil {
-		return state == "established"
+// readMatch takes one match into r.
+func readMatch(r *guardRule, m guardMatch) error {
+	switch {
+	case m.Left.Meta != nil && m.Left.Meta.Key == "mark":
+		var mark uint64
+
+		ours := json.Unmarshal(m.Right, &mark) == nil && mark == uint64(StorageMark)
+		r.markEq = r.markEq || (ours && m.Op == "==")
+		r.markNe = r.markNe || (ours && m.Op == "!=")
+		r.unread = r.unread || !ours || (m.Op != "==" && m.Op != "!=")
+	case m.Left.Meta != nil && m.Left.Meta.Key == "iifname":
+		var set string
+		r.unread = r.unread || m.Op != "==" || json.Unmarshal(m.Right, &set) != nil || set != "@guest_ifaces"
+	case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "==":
+		var set string
+		if json.Unmarshal(m.Right, &set) == nil && set == "@storage_v4" {
+			r.inSet = true
+		} else {
+			r.unread = true
+		}
+	case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "!=":
+		excluded, err := intervalsOf(m.Right)
+		if err != nil {
+			return err
+		}
+
+		r.excluded = append(r.excluded, excluded...)
+	case m.Left.Payload != nil && m.Left.Payload.Protocol == "tcp" && m.Left.Payload.Field == "dport" && m.Op == "==":
+		if coversStoragePorts(m.Right) {
+			r.ports = true
+		} else {
+			r.unread = true
+		}
+	default:
+		r.unread = true
 	}
 
-	var states []string
+	return nil
+}
 
-	return json.Unmarshal(raw, &states) == nil && slices.Contains(states, "established")
+// coversStoragePorts answers whether a port match's right side (a port, or an
+// anonymous set of ports and ranges) holds every one of StoragePorts.
+func coversStoragePorts(raw json.RawMessage) bool {
+	var held [][2]int
+
+	add := func(e json.RawMessage) bool {
+		var port int
+		if json.Unmarshal(e, &port) == nil {
+			held = append(held, [2]int{port, port})
+
+			return true
+		}
+
+		var rng struct {
+			Range []int `json:"range"`
+		}
+		if json.Unmarshal(e, &rng) == nil && len(rng.Range) == 2 {
+			held = append(held, [2]int{rng.Range[0], rng.Range[1]})
+
+			return true
+		}
+
+		return false
+	}
+
+	var set struct {
+		Set []json.RawMessage `json:"set"`
+	}
+	if json.Unmarshal(raw, &set) == nil && set.Set != nil {
+		for _, e := range set.Set {
+			if !add(e) {
+				return false
+			}
+		}
+	} else if !add(raw) {
+		return false
+	}
+
+	want, ok := storagePortRanges()
+	if !ok {
+		return false
+	}
+
+	for _, w := range want {
+		if !slices.ContainsFunc(held, func(h [2]int) bool { return h[0] <= w[0] && w[1] <= h[1] }) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// storagePortRanges is StoragePorts as ranges, from the one spelling of it.
+func storagePortRanges() ([][2]int, bool) {
+	var out [][2]int
+
+	for _, part := range strings.Split(StoragePorts, ", ") {
+		first, last, isRange := strings.Cut(part, "-")
+		if !isRange {
+			last = first
+		}
+
+		a, err1 := strconv.Atoi(first)
+		b, err2 := strconv.Atoi(last)
+		if err1 != nil || err2 != nil || a > b {
+			return nil, false
+		}
+
+		out = append(out, [2]int{a, b})
+	}
+
+	return out, len(out) > 0
 }
 
 // intervalsOf reads a match's right side: one element, or an anonymous set of them.

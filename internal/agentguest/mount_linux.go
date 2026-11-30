@@ -24,6 +24,9 @@ const cephSuperMagic = 0x00c36400
 // mountInfo is where the kernel lists this process's mounts by id.
 const mountInfo = "/proc/self/mountinfo"
 
+// procRoot is where every process's mount namespace and mounts are read.
+const procRoot = "/proc"
+
 // cephType is CephFS's filesystem type as the mount table names it.
 const cephType = "ceph"
 
@@ -227,10 +230,11 @@ func unmountPinned(parent int, name string, want []uint64, fstype string) error 
 	}
 
 	// A BIND OF THE MOUNT IS ANOTHER MOUNT OF THE SAME FILESYSTEM, which the unmount
-	// left, and with it the client the unmount was to end.
+	// left, and with it the client the unmount was to end; so is its copy in another
+	// mount namespace.
 	dev := strconv.FormatUint(uint64(unix.Major(st.Dev)), 10) + ":" + strconv.FormatUint(uint64(unix.Minor(st.Dev)), 10)
 
-	now, err := mountIDs(fstype)
+	now, err := mountsEverywhere(procRoot, fstype)
 	if err != nil {
 		return fmt.Errorf("agentguest: whether %s is mounted elsewhere could not be told: %w", name, err)
 	}
@@ -312,9 +316,10 @@ func Unmount(target string) error {
 	return noCephLeft(target)
 }
 
-// noCephLeft answers whether the kernel lists no CephFS mount at all.
+// noCephLeft answers whether the kernel lists no CephFS mount in any mount
+// namespace.
 func noCephLeft(target string) error {
-	remaining, err := mountIDs(cephType)
+	remaining, err := mountsEverywhere(procRoot, cephType)
 	if err != nil {
 		return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
 	}
@@ -324,6 +329,67 @@ func noCephLeft(target string) error {
 	}
 
 	return nil
+}
+
+// mountsEverywhere is every mount of fstype in every mount namespace a process is in,
+// each namespace read once, by id with its device (a mount's id is unique across
+// namespaces). A mount copied into another namespace, a sandbox's cloned while the
+// home was mounted, keeps the filesystem's client alive after this namespace's is
+// unmounted. A process that ends while it is read is passed over; any other failure
+// to read one is could-not-tell, since its namespace may hold the home, and that
+// includes a caller that is not root.
+func mountsEverywhere(proc, fstype string) (map[uint64]string, error) {
+	entries, err := os.ReadDir(proc)
+	if err != nil {
+		return nil, fmt.Errorf("agentguest: list the processes: %w", err)
+	}
+
+	gone := func(err error) bool { return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) }
+
+	seen := map[[2]uint64]bool{}
+	all := map[uint64]string{}
+
+	for _, e := range entries {
+		if _, err := strconv.ParseUint(e.Name(), 10, 64); err != nil {
+			continue
+		}
+
+		var st unix.Stat_t
+		if err := unix.Stat(filepath.Join(proc, e.Name(), "ns", "mnt"), &st); err != nil {
+			if gone(err) {
+				continue
+			}
+
+			return nil, fmt.Errorf("agentguest: read the mount namespace of process %s: %w", e.Name(), err)
+		}
+
+		ns := [2]uint64{st.Dev, st.Ino}
+		if seen[ns] {
+			continue
+		}
+
+		raw, err := os.ReadFile(filepath.Join(proc, e.Name(), "mountinfo"))
+		if err != nil {
+			if gone(err) {
+				continue
+			}
+
+			return nil, fmt.Errorf("agentguest: read the mounts of process %s: %w", e.Name(), err)
+		}
+
+		ids, err := parseMountIDs(raw, fstype)
+		if err != nil {
+			return nil, err
+		}
+
+		seen[ns] = true
+
+		for id, dev := range ids {
+			all[id] = dev
+		}
+	}
+
+	return all, nil
 }
 
 // provedGone answers whether the kernel no longer lists any of ids among fstype.

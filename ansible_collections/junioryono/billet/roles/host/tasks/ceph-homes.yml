@@ -180,21 +180,28 @@
   no_log: true
   become: true
 
-# AN IDENTITY THAT IS THERE ALREADY IS THIS VOLUME'S AND GROUP'S, OR IT IS LEFT ALONE:
-# setting its caps would hand this deployment's authority to a key someone else holds.
-# Its caps must already name this volume and group, which only billet gives them.
-- name: Require an existing provisioning identity to be this volume's and group's
+# AN IDENTITY THAT IS THERE ALREADY HOLDS THESE HOMES' KEYS ALREADY, OR IT IS LEFT
+# ALONE: setting its caps would hand them to whoever holds its key. Naming the volume
+# and the group is not enough (an operator's identity confined to `getpath` there
+# names both); it must already read every home key of this volume's group (the mon's
+# entity prefix) and authorize only those (the mgr's auth_id prefix), which only the
+# provisioning identity carries, so setting its caps narrows or completes what it has
+# and gives its key nothing it could not take.
+- name: Require an existing provisioning identity to hold these homes' keys already
   ansible.builtin.assert:
     that:
-      # WHOLE NAMES: group billet must not be read in group_name=billet2.
+      # THE WHOLE PREFIX, ended where its cap ends: a longer one is narrower, and
+      # setting these caps would widen it.
       - >-
         billet_homes_existing.rc == 2 or
-        billet_homes_existing.stdout is search('[ "]vol_name=' ~ (billet_homes_fs | regex_escape) ~
-          ' group_name=' ~ (billet_homes_group | regex_escape) ~ '[ ,"]')
+        (billet_homes_existing.stdout is search(('entity prefix client.billet-home-' ~ billet_homes_fs ~ '-' ~
+          billet_homes_group ~ '-') | regex_escape ~ '[\\\\",]') and
+         billet_homes_existing.stdout is search(('auth_id prefix billet-home-' ~ billet_homes_fs ~ '-' ~
+          billet_homes_group ~ '-') | regex_escape ~ '[\\\\",]'))
     fail_msg: >-
-      client.{{ billet_homes_user }} exists and its caps are not for the volume {{ billet_homes_fs }} and group
-      {{ billet_homes_group }}, so its caps are not changed: name an identity of this deployment's own in
-      node.ceph.homes.user, or remove that one if it is this deployment's.
+      client.{{ billet_homes_user }} exists and does not already hold the keys of the homes in volume
+      {{ billet_homes_fs }}, group {{ billet_homes_group }}, so its caps are not changed: name an identity of this
+      deployment's own in node.ceph.homes.user, or remove that one if it is this deployment's.
   no_log: true
 
 - name: Create the provisioning identity

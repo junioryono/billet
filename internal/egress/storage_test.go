@@ -13,9 +13,10 @@ import (
 
 var cephNet = []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")}
 
-// The guard's rules as nft 1.0.9 lists them: the storage rule, excluding the guest
-// networks (the test host's gateway, 127.0.0.1/8, among them); the drop of unmarked
-// storage traffic; and the accept of established flows it must come before.
+// The guard's rules as nft 1.0.9 lists them (measured 2026-11-30): the storage rule,
+// excluding the guest networks (the test host's gateway, 127.0.0.1/8, among them);
+// the drop of unmarked storage traffic; and the accept of established flows it must
+// come before.
 const (
 	storageRule = `{"rule":{"comment":"` + StorageRuleComment + `","expr":[` +
 		`{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"@guest_ifaces"}},` +
@@ -28,6 +29,10 @@ const (
 		`{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"@guest_ifaces"}},` +
 		`{"match":{"op":"!=","left":{"meta":{"key":"mark"}},"right":2984771584}},` +
 		`{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"@storage_v4"}},` +
+		`{"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"set":[` +
+		`{"prefix":{"addr":"127.0.0.0","len":8}},{"prefix":{"addr":"172.31.0.0","len":24}}]}}},` +
+		`{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},` +
+		`"right":{"set":[3300,6789,{"range":[6800,7568]}]}}},` +
 		`{"counter":{"packets":0,"bytes":0}},{"drop":null}]}}`
 	establishedRule = `{"rule":{"expr":[{"match":{"op":"in","left":{"ct":{"key":"state"}},` +
 		`"right":["established","related"]}},{"accept":null}]}}`
@@ -39,9 +44,14 @@ func guardOf(rules ...string) string {
 	return `{"nftables":[` + strings.Join(rules, ",") + `]}`
 }
 
-// guardWithStorage is a guard chain's listing that carries every rule this package
-// looks for, in the order the role writes them.
-var guardWithStorage = guardOf(guardRule0, storageRule, unmarkedRule, establishedRule)
+// guardWithStorage is the guard's input chain, and guardForwardOf its forward chain
+// with unmarked as its drop of unmarked storage traffic, each in the order the role
+// writes them (network.nft.j2).
+var guardWithStorage = guardOf(guardRule0, storageRule)
+
+func guardForwardOf(unmarked string) string {
+	return guardOf(guardRule0, unmarked, establishedRule, storageRule)
+}
 
 // storageSetOf is the guard's storage_v4 set holding elems, as nft 1.0.9 lists them.
 func storageSetOf(elems string) string {
@@ -53,6 +63,7 @@ func storageSetOf(elems string) string {
 func guardAdmitting() *fakeNft {
 	f := newFakeNft()
 	f.guard = guardWithStorage
+	f.guardForward = guardForwardOf(unmarkedRule)
 	f.storageSet = storageSetOf(`{"prefix":{"addr":"10.20.0.0","len":24}}`)
 
 	return f
@@ -330,29 +341,95 @@ func TestAnAdoptedGuestKeepsItsStorageNetwork(t *testing.T) {
 	}
 }
 
-// A GUARD CONVERGED SINCE THE GUEST WAS ATTACHED IS PROVED AGAIN BEFORE ITS STORAGE
-// RULE GOES BACK: one without the unmarked drop leaves the guest quarantined, its rules
-// not rewritten.
-func TestAnAdoptedGuestOnAGuardThatNoLongerProvesIsQuarantined(t *testing.T) {
-	t.Parallel()
+// regressedForward is a guard's forward chain converged with the previous round's
+// collection: the whole storage rule, and no drop of unmarked storage traffic.
+var regressedForward = guardOf(guardRule0, establishedRule, storageRule)
 
-	f := guardAdmitting()
-	f.guardForward = guardOf(guardRule0, storageRule, establishedRule)
-	aFoundGuest(f, 0xb1e70009)
+// mustCarryNoStorage holds a script that installs the guest's rules to carry its list
+// and not its storage mark, and its file to keep the storage network for a guard
+// converged since.
+func mustCarryNoStorage(t *testing.T, f *fakeNft, h *Host, needle string) {
+	t.Helper()
 
-	h := aHost(t, f)
-	keepFile(t, h, aGuest(), withStorage(t, listed(t, "example.com"), cephNet...))
-	h.Prepare(t.Context())
-
-	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
-
-	for _, s := range f.allScripts() {
-		if strings.Contains(s, "flush chain bridge billet_egress job_"+guestKey) {
-			t.Fatalf("the guest's rules were rewritten on a guard that does not prove its storage network:\n%s", s)
-		}
+	script := scriptWith(t, f, needle)
+	if strings.Contains(script, "meta mark set 0xb1e80000") || !strings.Contains(script, "job_"+guestKey) {
+		t.Fatalf("on a guard that no longer proves it, the guest's rules went back with the storage mark:\n%s", script)
 	}
 
-	scriptWith(t, f, "add rule ip billet_egress_nat dns_"+guestKey+" drop")
+	file, err := h.readFile(guestKey)
+	if err != nil || !slices.Equal(file.Storage, []string{"10.20.0.0/24"}) {
+		t.Fatalf("the guest's file keeps storage %v, %v; want 10.20.0.0/24", file.Storage, err)
+	}
+}
+
+// A GUARD CONVERGED SINCE THE GUEST WAS ATTACHED IS PROVED AGAIN BEFORE ITS RULES GO
+// BACK, BY EVERY PATH: an adoption, a restore and a reinstall each put a running
+// guest's rules back without the storage mark on a guard that no longer proves it.
+func TestARunningGuestsRulesGoBackWithoutStorageOnAGuardThatNoLongerProves(t *testing.T) {
+	t.Parallel()
+
+	t.Run("adoption", func(t *testing.T) {
+		t.Parallel()
+
+		f := guardAdmitting()
+		f.guardForward = regressedForward
+		aFoundGuest(f, 0xb1e70009)
+
+		h := aHost(t, f)
+		keepFile(t, h, aGuest(), withStorage(t, listed(t, "example.com"), cephNet...))
+		h.Prepare(t.Context())
+
+		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+		mustCarryNoStorage(t, f, h, "flush chain bridge billet_egress job_"+guestKey)
+	})
+
+	t.Run("restore", func(t *testing.T) {
+		t.Parallel()
+
+		f := guardAdmitting()
+		f.guardForward = regressedForward
+		h := preparedHost(t, f)
+
+		if err := h.writeFile(aGuest(), withStorage(t, listed(t, "example.com"), cephNet...), 0xb1e70005); err != nil {
+			t.Fatal(err)
+		}
+
+		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+		if h.live[guestKey] == nil {
+			t.Fatal("the guest's rules were not restored")
+		}
+
+		mustCarryNoStorage(t, f, h, "add chain bridge billet_egress job_"+guestKey)
+	})
+
+	t.Run("reinstall", func(t *testing.T) {
+		t.Parallel()
+
+		f := guardAdmitting()
+		h := preparedHost(t, f)
+
+		if err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...)); err != nil {
+			t.Fatal(err)
+		}
+
+		before := len(f.allScripts())
+
+		f.mu.Lock()
+		f.guardForward = regressedForward
+		f.tableListing = func(string) string { return `{"nftables":[]}` }
+		f.mu.Unlock()
+
+		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+		got := f.allScripts()[before:]
+		if len(got) != 1 {
+			t.Fatalf("scripts = %q, want the guest's rules put back once", got)
+		}
+
+		mustCarryNoStorage(t, f, h, got[0])
+	})
 }
 
 // THE GUARD MUST ADMIT THIS GUEST'S STORAGE NETWORK, BY THE MARK, IN BOTH CHAINS: a
@@ -389,19 +466,40 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 		},
 		// THE PREVIOUS ROUND'S GUARD: every part of the storage rule, and no drop of
 		// unmarked storage traffic ahead of established flows.
-		"no unmarked drop": func(f *fakeNft) {
-			f.guardForward = guardOf(guardRule0, storageRule, establishedRule)
-		},
+		"no unmarked drop": func(f *fakeNft) { f.guardForward = regressedForward },
 		"the unmarked drop after established flows": func(f *fakeNft) {
-			f.guardForward = guardOf(guardRule0, storageRule, establishedRule, unmarkedRule)
+			f.guardForward = guardOf(guardRule0, establishedRule, unmarkedRule, storageRule)
 		},
 		"an unmarked rule that does not drop": func(f *fakeNft) {
-			f.guardForward = guardOf(guardRule0, storageRule,
-				strings.Replace(unmarkedRule, `{"drop":null}`, `{"accept":null}`, 1), establishedRule)
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `{"drop":null}`, `{"accept":null}`, 1))
+		},
+		// NARROWED, THE DROP LETS THROUGH WHAT IT DOES NOT MATCH: established traffic
+		// past a drop of new connections, another interface, ports it leaves out.
+		"an unmarked drop of new connections only": func(f *fakeNft) {
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `{"counter"`,
+				`{"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["new"]}},{"counter"`, 1))
+		},
+		"an unmarked drop on one interface": func(f *fakeNft) {
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `"right":"@guest_ifaces"`, `"right":"bt-7"`, 1))
+		},
+		"an unmarked drop of some of the ports": func(f *fakeNft) {
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `{"range":[6800,7568]}`, `{"range":[6800,7000]}`, 1))
+		},
+		"an unmarked drop with no port match": func(f *fakeNft) {
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule,
+				`{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},`+
+					`"right":{"set":[3300,6789,{"range":[6800,7568]}]}}},`, ``, 1))
+		},
+		"an accept before the unmarked drop": func(f *fakeNft) {
+			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[{"match":{"op":"==","left":{"meta":`+
+				`{"key":"iifname"}},"right":"@guest_ifaces"}},{"accept":null}]}}`, unmarkedRule, establishedRule, storageRule)
+		},
+		"a jump before the unmarked drop": func(f *fakeNft) {
+			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[{"jump":{"target":"elsewhere"}}]}}`, unmarkedRule,
+				establishedRule, storageRule)
 		},
 		"an unmarked rule that matches the mark": func(f *fakeNft) {
-			f.guardForward = guardOf(guardRule0, storageRule,
-				strings.Replace(unmarkedRule, `"op":"!=","left":{"meta"`, `"op":"==","left":{"meta"`, 1), establishedRule)
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `"op":"!=","left":{"meta"`, `"op":"==","left":{"meta"`, 1))
 		},
 		"the mark compared otherwise": func(f *fakeNft) {
 			f.guard = strings.Replace(guardWithStorage, `"op":"==","left":{"meta":{"key":"mark"}}`,
