@@ -78,12 +78,59 @@ func TestTheOwnerCapCountsByID(t *testing.T) {
 		t.Errorf("a second spelling of a capped owner: %v, want ErrWorkspaceRefused", err)
 	}
 
-	// ANOTHER USER IS ANOTHER COUNT, whatever its login.
+	// ANOTHER USER IS ANOTHER COUNT, whatever its login, and so is the same user in
+	// another organisation.
 	other := first
 	other.Name, other.OwnerID = "other", 583232
 
 	if _, _, err := a.CreateWorkspace(t.Context(), other); err != nil {
 		t.Errorf("another user's first workspace: %v", err)
+	}
+
+	elsewhere := first
+	elsewhere.Name, elsewhere.OrganisationID = "elsewhere", 9920
+
+	if _, _, err := a.CreateWorkspace(t.Context(), elsewhere); err != nil {
+		t.Errorf("the same user's first workspace in another organisation: %v", err)
+	}
+}
+
+// A ROW FROM BEFORE THE IDS WERE RECORDED STILL COUNTS, by its logins: an owner at
+// the cap is not given another workspace by an upgrade.
+func TestTheOwnerCapCountsARowFromBeforeTheIDs(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	legacy := CreateRequest{Name: "legacy", Owner: "octocat", Organisation: "acme", OwnerID: 583231,
+		OrganisationID: 9919, RepositoryID: 7777, Repository: "acme/test", GoldenID: g.ID, CreatedBy: "test"}
+
+	ws, _, err := a.CreateWorkspace(t.Context(), legacy)
+	if err != nil {
+		t.Fatalf("the legacy workspace: %v", err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE workspaces SET owner_id = 0, organisation_id = 0, `+
+			`repository_id = 0 WHERE id = $1`, ws.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	next := legacy
+	next.Name, next.MaxPerOwner = "next", 1
+
+	if _, _, err := a.CreateWorkspace(t.Context(), next); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Errorf("an owner at the cap by a row from before the ids: %v, want ErrWorkspaceRefused", err)
+	}
+
+	// ANOTHER LOGIN'S LEGACY ROW IS NOT THIS OWNER'S.
+	stranger := next
+	stranger.Owner, stranger.OwnerID = "hubot", 583232
+
+	if _, _, err := a.CreateWorkspace(t.Context(), stranger); err != nil {
+		t.Errorf("another owner beside a legacy row: %v", err)
 	}
 }
 

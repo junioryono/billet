@@ -120,7 +120,14 @@ type appKeyState struct {
 	// saw a JWT at the token exchange could return it in any later answer. Guarded
 	// by sentMu, since reads run beside the exchange.
 	sentMu   sync.Mutex
-	sentJWTs []string
+	sentJWTs []sentJWT
+}
+
+// sentJWT is a JWT this source signed and when, so it is forgotten only once GitHub
+// would refuse it anyway.
+type sentJWT struct {
+	jwt string
+	at  time.Time
 }
 
 // TokenScope narrows an installation token below what the installation holds.
@@ -261,25 +268,42 @@ func (s *appKeyState) forget(ctx context.Context, bearer string) {
 	}
 }
 
-// rememberJWT keeps a JWT this source is about to send.
+// rememberJWT keeps a JWT this source is about to send, once, until it could no
+// longer be valid: a count alone let a busy signer push a live one out (#512's
+// mints sign one each beside the token source's own).
 func (s *appKeyState) rememberJWT(jwt string) {
 	s.sentMu.Lock()
 	defer s.sentMu.Unlock()
 
-	s.sentJWTs = append(s.sentJWTs, jwt)
+	now := time.Now()
+	s.sentJWTs = slices.DeleteFunc(s.sentJWTs, func(e sentJWT) bool {
+		return now.Sub(e.at) > sentJWTRetention || e.jwt == jwt
+	})
+
+	s.sentJWTs = append(s.sentJWTs, sentJWT{jwt: jwt, at: now})
 	if len(s.sentJWTs) > maxSentJWTs {
 		s.sentJWTs = s.sentJWTs[len(s.sentJWTs)-maxSentJWTs:]
 	}
 }
 
-// carriesJWT reports whether a body holds any JWT this source has sent.
-func (s appKeyTokens) carriesJWT(body []byte) bool {
+// sent is every JWT this source remembers sending.
+func (s appKeyTokens) sent() []string {
 	s.sentMu.Lock()
-	sent := slices.Clone(s.sentJWTs)
-	s.sentMu.Unlock()
+	defer s.sentMu.Unlock()
 
-	return slices.ContainsFunc(sent, func(jwt string) bool { return carries(body, jwt) })
+	out := make([]string, 0, len(s.sentJWTs))
+	for _, e := range s.sentJWTs {
+		out = append(out, e.jwt)
+	}
+
+	return out
 }
+
+// carriesJWT reports whether a body holds any JWT this source has sent.
+func (s appKeyTokens) carriesJWT(body []byte) bool { return carriesAny(body, s.sent()) }
+
+// sentJWT reports whether value is a JWT this source has sent.
+func (s appKeyTokens) isSentJWT(value string) bool { return slices.Contains(s.sent(), value) }
 
 const redactedTokenSource = "github.TokenSource{app key, credentials:[redacted]}"
 

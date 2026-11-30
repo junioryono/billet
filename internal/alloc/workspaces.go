@@ -200,6 +200,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 		if req.MaxPerOwner > 0 {
 			open, err := q.CountOpenWorkspacesOfOwner(ctx, ledgerdb.CountOpenWorkspacesOfOwnerParams{
 				OrganisationID: req.OrganisationID, OwnerID: req.OwnerID,
+				Organisation: req.Organisation, Owner: req.Owner,
 			})
 			if err != nil {
 				return fmt.Errorf("alloc: count %s's workspaces: %w", req.Owner, err)

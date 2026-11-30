@@ -163,7 +163,7 @@ func TestLiveWorkspacesApp(t *testing.T) {
 	// token pushes to its own repository, the branch made in the other one to aim
 	// writes at, and the token itself. Each is cleaned on a bound of its own and on a
 	// context that outlives the test's, which is cancelled before cleanups run.
-	var ownBranch, otherBranch, revoked bool
+	var ownBranch, anyBranch, otherBranch, revoked bool
 
 	t.Cleanup(func() {
 		bounded := func(f func(context.Context)) {
@@ -174,14 +174,17 @@ func TestLiveWorkspacesApp(t *testing.T) {
 		}
 
 		// AS THE OWNER, whatever became of the token: the run may have revoked it.
-		for made, r := range map[*bool]string{&ownBranch: repo, &otherBranch: other} {
-			if !*made {
+		for _, left := range []struct {
+			made         *bool
+			repo, branch string
+		}{{&ownBranch, repo, branch}, {&anyBranch, repo, branch + "-any"}, {&otherBranch, other, branch}} {
+			if !*left.made {
 				continue
 			}
 
 			bounded(func(c context.Context) {
-				if out, err := ghAPI(c, "-X", "DELETE", "repos/"+r+"/git/refs/heads/"+branch); err != nil {
-					t.Errorf("deleting %s's branch %s with gh: %v: %s", r, branch, err, out)
+				if out, err := ghAPI(c, "-X", "DELETE", "repos/"+left.repo+"/git/refs/heads/"+left.branch); err != nil {
+					t.Errorf("deleting %s's branch %s with gh: %v: %s", left.repo, left.branch, err, out)
 				}
 			})
 		}
@@ -217,7 +220,19 @@ func TestLiveWorkspacesApp(t *testing.T) {
 		t.Errorf("billet's helper offered a credential for %s", other)
 	}
 
-	report.PushOther = gitPush(t, work, bareTokenHelper(t, helper), other, branch)
+	// THE SAME HELPER PUSHES TO ITS OWN REPOSITORY FIRST, so its refusal below is the
+	// token's scope and not a helper that offers some other credential.
+	anyPath := bareTokenHelper(t, helper)
+
+	report.PushOwnAnyPath = gitPush(t, work, anyPath, repo, branch+"-any")
+	if report.PushOwnAnyPath != "pushed" {
+		t.Fatalf("the positive control failed: the any-path helper could not push to %s: %s", repo,
+			report.PushOwnAnyPath)
+	}
+
+	anyBranch = true
+
+	report.PushOther = gitPush(t, work, anyPath, other, branch)
 
 	switch report.PushOther {
 	case "pushed":
@@ -343,6 +358,7 @@ type workspacesAppReport struct {
 	MintedFor      string    `json:"minted_for"`
 	Expires        time.Time `json:"expires"`
 	PushOwn        string    `json:"push_own"`
+	PushOwnAnyPath string    `json:"push_own_any_path"`
 	HelperForOther string    `json:"helper_for_other"`
 	PushOther      string    `json:"push_other"`
 	OwnWrite       int       `json:"own_write_status"`

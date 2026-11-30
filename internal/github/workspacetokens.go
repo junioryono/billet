@@ -12,7 +12,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 // A workspace's repository token (ADR-017, #512): minted by the target's workspaces
@@ -56,6 +59,9 @@ const (
 // revokeBound is how long a revocation billet starts itself is given, on a context
 // of its own: a refused token is ended even when the caller has given up.
 const revokeBound = 10 * time.Second
+
+// revokeConcurrency is how many revocations of one refused answer run at once.
+const revokeConcurrency = 4
 
 // mintedPermissions is what a repository token is asked for, and with
 // `metadata: read`, which GitHub may add, all it may hold.
@@ -331,7 +337,9 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// status, so a refusal of anything else can still revoke them: a field of the
 	// wrong type, or a body cut short or broken off, fails a whole decode, and a token
 	// nobody revokes is a write credential alive for an hour.
-	candidates := tokensOf(answer, jwt)
+	// A JWT THIS APP SENT IS NEVER A CANDIDATE, under any spelling: neither handed
+	// out nor sent to be revoked.
+	candidates := slices.DeleteFunc(tokensOf(answer, jwt), w.proof.isSentJWT)
 
 	revoke := func() string { return w.revokeMinted(ctx, status, candidates, proof.Repository) }
 
@@ -357,6 +365,12 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 			return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
 		}
 
+		// A SUCCESS OR A REDIRECT THAT IS NOT A MINT says nothing either way.
+		if status < http.StatusBadRequest {
+			return RepositoryToken{}, fmt.Errorf("%w: github: mint %s's token: HTTP %d, which is not a mint",
+				errNoAnswer, proof.Repository, status)
+		}
+
 		// THROTTLED OR NOT is read from GitHub's message, which is not shown.
 		throttled := false
 		if api, ok := errors.AsType[*APIError](apiError(status, answer)); ok {
@@ -365,6 +379,8 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository,
 			&APIError{Status: status, Message: "the answer to a mint is not shown", RateLimited: throttled})
+	case w.proof.carriesJWT(answer):
+		return refuse("the answer carried one of the App's JWTs, or could not be checked for them")
 	case len(candidates) != 1:
 		return refuse("the answer carried no one token")
 	case repeatsAKey(answer):
@@ -375,10 +391,6 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	tok := RepositoryToken{RepositoryID: proof.RepositoryID, Repository: proof.Repository,
 		token: NewToken(candidates[0], time.Time{}, nil)}
-
-	if carries(answer, jwt) {
-		return refuse("the answer carried the App's JWT, or could not be checked for it")
-	}
 
 	var out struct {
 		Token        string            `json:"token"`
@@ -437,16 +449,36 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeBound)
 	defer cancel()
 
-	unconfirmed := 0
+	// AT ONCE, a few at a time, so one revocation that stalls to the deadline does
+	// not leave the others unasked.
+	var (
+		unconfirmed atomic.Int32
+		wg          sync.WaitGroup
+	)
+
+	slots := make(chan struct{}, revokeConcurrency)
 
 	for _, bearer := range candidates {
-		if revokeAt(bounded, w.client, w.base, RepositoryToken{token: NewToken(bearer, time.Time{}, nil),
-			Repository: repository}) != nil {
-			unconfirmed++
-		}
+		wg.Go(func() {
+			select {
+			case slots <- struct{}{}:
+			case <-bounded.Done():
+				unconfirmed.Add(1)
+
+				return
+			}
+			defer func() { <-slots }()
+
+			if revokeAt(bounded, w.client, w.base, RepositoryToken{token: NewToken(bearer, time.Time{}, nil),
+				Repository: repository}) != nil {
+				unconfirmed.Add(1)
+			}
+		})
 	}
 
-	if unconfirmed > 0 {
+	wg.Wait()
+
+	if unconfirmed := unconfirmed.Load(); unconfirmed > 0 {
 		return fmt.Sprintf("the revocation of %d of its %d tokens could not be confirmed, so they may live "+
 			"out their hour", unconfirmed, len(candidates))
 	}
@@ -454,80 +486,175 @@ func (w WorkspaceTokens) revokeMinted(ctx context.Context, status int, candidate
 	return "GitHub confirmed it revoked"
 }
 
-// tokensOf reads every top-level `token` string of a mint's answer, under any
-// spelling encoding/json would also take for it, as the bytes are decoded: a body cut
-// short after one, or a later field of the wrong type, still yields it. jwt, the
-// request's own, is never one.
+// tokensOf reads every top-level `token` string of a mint's answer, in every
+// top-level object it holds, under any spelling encoding/json would also take for it,
+// as the bytes are decoded: a body cut short after one, a later field of the wrong
+// type, or a second document after the first still yields it. jwt, the request's
+// own, is never one.
 func tokensOf(body []byte, jwt string) []string {
 	dec := json.NewDecoder(bytes.NewReader(body))
-
-	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
-		return nil
-	}
 
 	var found []string
 
 	seen := map[string]bool{}
 
 	for {
-		key, err := dec.Token()
+		open, err := dec.Token()
 		if err != nil {
 			return found
 		}
 
-		name, ok := key.(string)
-		if !ok {
-			return found
+		switch open {
+		case json.Delim('{'):
+		case json.Delim('['):
+			if !skipRest(dec) {
+				return found
+			}
+
+			continue
+		default:
+			continue
 		}
 
-		// EVERY VALUE IS CONSUMED WHOLE, a token's included: an object or a list where
-		// a token was expected must not leave the scan reading inside it as though it
-		// were the top level.
-		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
-			return found
+		for dec.More() {
+			key, err := dec.Token()
+			if err != nil {
+				return found
+			}
+
+			name, ok := key.(string)
+			if !ok {
+				return found
+			}
+
+			// EVERY VALUE IS CONSUMED WHOLE, a token's included: an object or a list
+			// where a token was expected must not leave the scan reading inside it
+			// as though it were the top level.
+			var value json.RawMessage
+			if err := dec.Decode(&value); err != nil {
+				return found
+			}
+
+			var bearer string
+			if strings.EqualFold(name, "token") && json.Unmarshal(value, &bearer) == nil && bearer != "" &&
+				bearer != jwt && !seen[bearer] {
+				seen[bearer] = true
+				found = append(found, bearer)
+			}
 		}
 
-		var bearer string
-		if strings.EqualFold(name, "token") && json.Unmarshal(value, &bearer) == nil && bearer != "" &&
-			bearer != jwt && !seen[bearer] {
-			seen[bearer] = true
-			found = append(found, bearer)
+		if _, err := dec.Token(); err != nil {
+			return found
 		}
 	}
 }
 
-// repeatsAKey reports whether the answer's top level names a field twice, under any
-// spelling encoding/json would take for one, or cannot be read far enough to tell.
-func repeatsAKey(body []byte) bool {
-	dec := json.NewDecoder(bytes.NewReader(body))
+// skipRest consumes the rest of a list whose opening the decoder has just read.
+func skipRest(dec *json.Decoder) bool {
+	for depth := 1; depth > 0; {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
 
-	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
-		return true
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			depth++
+		case json.Delim('}'), json.Delim(']'):
+			depth--
+		}
 	}
 
-	seen := map[string]bool{}
+	return true
+}
 
-	for dec.More() {
-		key, err := dec.Token()
+// repeatsAKey reports whether an answer is ambiguous: an object anywhere in it
+// that names a field twice, under the folding encoding/json matches field names by
+// (Unicode simple folding, so the long s is an s), or anything but exactly one
+// document, or a body that cannot be read to its end. A typed decode keeps one of
+// two equal keys, so which grant it read would be the decoder's choice.
+func repeatsAKey(body []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+
+	type frame struct {
+		seen map[string]bool // nil for a list
+		key  bool            // an object's next token is a key
+	}
+
+	var (
+		stack     []*frame
+		documents int
+	)
+
+	valueDone := func() {
+		if len(stack) == 0 {
+			documents++
+		} else if top := stack[len(stack)-1]; top.seen != nil {
+			top.key = true
+		}
+	}
+
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return len(stack) != 0 || documents != 1
+		}
+
 		if err != nil {
 			return true
 		}
 
-		name, ok := key.(string)
-		if !ok || seen[strings.ToLower(name)] {
-			return true
+		if len(stack) > 0 && stack[len(stack)-1].key {
+			top := stack[len(stack)-1]
+
+			if tok == json.Delim('}') {
+				stack = stack[:len(stack)-1]
+				valueDone()
+
+				continue
+			}
+
+			name, ok := tok.(string)
+			if !ok || top.seen[foldKey(name)] {
+				return true
+			}
+
+			top.seen[foldKey(name)] = true
+			top.key = false
+
+			continue
 		}
 
-		seen[strings.ToLower(name)] = true
-
-		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
-			return true
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, &frame{seen: map[string]bool{}, key: true})
+		case json.Delim('['):
+			stack = append(stack, &frame{})
+		case json.Delim(']'):
+			stack = stack[:len(stack)-1]
+			valueDone()
+		default:
+			valueDone()
 		}
 	}
+}
 
-	return false
+// foldKey is name with every letter replaced by the least of its simple-folding
+// orbit, so two names encoding/json would match are one key.
+func foldKey(name string) string {
+	var b strings.Builder
+
+	for _, r := range name {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+
+		b.WriteRune(least)
+	}
+
+	return b.String()
 }
 
 // exactlyMinted reports whether a minted token's permissions are what was asked,
@@ -740,17 +867,17 @@ func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, log
 			boundedText(login), userID, answer.User.ID)
 	}
 
-	switch answer.Permission {
-	case "admin", "write":
-	default:
-		return "", fmt.Errorf("%w: user %d does not hold admin or write on repository %d", ErrNoWriteAccess,
-			userID, repositoryID)
+	// TWO FIELDS THAT DISAGREE ARE NOT AN ANSWER, in either direction: a role of
+	// write whose push flag is false, or a role of read whose push flag is true, says
+	// nothing either way.
+	writes := answer.Permission == "admin" || answer.Permission == "write"
+	if p := answer.User.Permissions; p != nil && p.Push != nil && *p.Push != writes {
+		return "", fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, userID)
 	}
 
-	// TWO FIELDS THAT DISAGREE ARE NOT AN ANSWER: a base role of write whose push
-	// flag is false says nothing either way.
-	if p := answer.User.Permissions; p != nil && p.Push != nil && !*p.Push {
-		return "", fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, userID)
+	if !writes {
+		return "", fmt.Errorf("%w: user %d does not hold admin or write on repository %d", ErrNoWriteAccess,
+			userID, repositoryID)
 	}
 
 	return answer.Permission, nil
@@ -806,6 +933,13 @@ func (w WorkspaceTokens) get(ctx context.Context, endpoint, operation string) (i
 	if len(body) > 0 && (carriesOne || w.proof.carriesJWT(body)) {
 		return 0, nil, fmt.Errorf("%w: %s: the answer carried the request's credential, or could not be "+
 			"checked for it, so it is not read", errNoAnswer, operation)
+	}
+
+	// AN ANSWER THAT SAYS TWO THINGS IS NOT ONE: a field named twice anywhere in a
+	// document the proof decides from.
+	if status == http.StatusOK && repeatsAKey(body) {
+		return 0, nil, fmt.Errorf("%w: %s: the answer names a field twice, or is not one document", errNoAnswer,
+			operation)
 	}
 
 	return status, body, nil

@@ -47,6 +47,12 @@ type workspacesFake struct {
 	readBearers []string
 	// revokedBearers is every bearer a revocation carried, exactly.
 	revokedBearers []string
+	// issued is every proof token the fake minted; proofJWTs every JWT a proof
+	// token's mint carried.
+	issued    map[string]bool
+	proofJWTs []string
+	// revokeHook, when set, answers a revocation of bearer in place of revokeStatus.
+	revokeHook func(r *http.Request, bearer string) int
 
 	proofMints     atomic.Int32
 	workspaceMints atomic.Int32
@@ -90,6 +96,12 @@ func newWorkspacesFake(t *testing.T) *workspacesFake {
 	}
 }
 
+// deny makes the permission answer a role without write, its push flag agreeing.
+func (f *workspacesFake) deny(role string) {
+	f.perm = map[string]any{"permission": role, "user": map[string]any{"id": fakeUserID,
+		"permissions": map[string]any{"push": false}}}
+}
+
 func (f *workspacesFake) answer(w http.ResponseWriter, status int, body any) {
 	w.WriteHeader(status)
 
@@ -114,6 +126,15 @@ func (f *workspacesFake) handler() http.Handler {
 			}
 
 			n := f.proofMints.Add(1)
+
+			f.mu.Lock()
+			if f.issued == nil {
+				f.issued = map[string]bool{}
+			}
+			f.issued[proofTok+strconv.Itoa(int(n))] = true
+			f.proofJWTs = append(f.proofJWTs, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+			f.mu.Unlock()
+
 			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok + strconv.Itoa(int(n)),
 				"expires_at":  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 				"permissions": map[string]any{"metadata": "read"}})
@@ -164,8 +185,14 @@ func (f *workspacesFake) handler() http.Handler {
 		f.answer(w, http.StatusCreated, f.minted(int64(id)))
 	})
 
+	// EXACTLY A TOKEN THIS FAKE ISSUED, never a prefix of one.
 	authorised := func(r *http.Request) bool {
-		return strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+proofTok)
+		f.mu.Lock()
+		defer f.mu.Unlock()
+
+		bearer, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+
+		return ok && f.issued[bearer]
 	}
 
 	mux.HandleFunc("GET /repos/{owner}/{name}", func(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +275,10 @@ func (f *workspacesFake) handler() http.Handler {
 		func(w http.ResponseWriter, r *http.Request) {
 			f.reads.Add(1)
 
+			if !authorised(r) {
+				f.t.Errorf("the permission was read with something other than the proof's token")
+			}
+
 			// BY THE REPOSITORY'S ID, so the permission is the proof's repository's.
 			if r.PathValue("id") != strconv.Itoa(fakeRepoID) || r.PathValue("login") != "ada" {
 				f.t.Errorf("the permission was asked of %s for %q, not repository %d for the login read by id",
@@ -259,12 +290,20 @@ func (f *workspacesFake) handler() http.Handler {
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, r *http.Request) {
 		f.revocations.Add(1)
 
+		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+
 		f.mu.Lock()
-		f.revokedBearers = append(f.revokedBearers, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+		f.revokedBearers = append(f.revokedBearers, bearer)
 		f.mu.Unlock()
 
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+mintedTok) {
+		if !strings.HasPrefix(bearer, mintedTok) {
 			f.t.Errorf("a revocation was not authenticated by the token it ends")
+		}
+
+		if f.revokeHook != nil {
+			w.WriteHeader(f.revokeHook(r, bearer))
+
+			return
 		}
 
 		w.WriteHeader(f.revokeStatus)
@@ -337,9 +376,9 @@ func TestAMintRefusedItsProofAsksForNoToken(t *testing.T) {
 		setup func(f *workspacesFake)
 		want  error
 	}{
-		{"read access", func(f *workspacesFake) { f.perm["permission"] = "read" }, ErrNoWriteAccess},
-		{"no access", func(f *workspacesFake) { f.perm["permission"] = "none" }, ErrNoWriteAccess},
-		{"maintain spelled as itself", func(f *workspacesFake) { f.perm["permission"] = "maintain" }, ErrNoWriteAccess},
+		{"read access", func(f *workspacesFake) { f.deny("read") }, ErrNoWriteAccess},
+		{"no access", func(f *workspacesFake) { f.deny("none") }, ErrNoWriteAccess},
+		{"maintain spelled as itself", func(f *workspacesFake) { f.deny("maintain") }, ErrNoWriteAccess},
 		{"no such user id", func(f *workspacesFake) { f.userStatus = http.StatusNotFound }, ErrNoWriteAccess},
 		{"an organisation as the owner", func(f *workspacesFake) { f.user["type"] = "Organization" }, ErrNoWriteAccess},
 		{"an archived repository", func(f *workspacesFake) { f.repo["archived"] = true }, ErrNoWriteAccess},
@@ -633,7 +672,7 @@ func TestEveryMintProvesAgain(t *testing.T) {
 		t.Fatalf("the first mint: %v", err)
 	}
 
-	f.perm["permission"] = "read"
+	f.deny("read")
 
 	if tok, err := w.Mint(t.Context(), adaOnWidgets); !errors.Is(err, ErrNoWriteAccess) || tok.Bearer() != "" {
 		t.Errorf("a mint after write access was withdrawn: %s, %v", tok, err)
@@ -904,6 +943,8 @@ func TestTokensOfReadsOnlyTheTopLevel(t *testing.T) {
 		{"one token twice", `{"token":"real","TOKEN":"real"}`, []string{"real"}},
 		{"cut off after the first", `{"token":"real","token":"oth`, []string{"real"}},
 		{"the request's JWT", `{"token":"the-jwt"}`, nil},
+		{"a second document", `{"token":"real"}{"token":"other"}`, []string{"real", "other"}},
+		{"a list first", `[{"token":"nested"}]{"token":"real"}`, []string{"real"}},
 	} {
 		if got := tokensOf([]byte(tc.body), "the-jwt"); !slices.Equal(got, tc.want) {
 			t.Errorf("%s: %d tokens, want %d", tc.name, len(got), len(tc.want))
@@ -952,33 +993,222 @@ func TestAWhole201WithNoTokenIsSaidToLive(t *testing.T) {
 func TestAThrottledMintIsUndecided(t *testing.T) {
 	t.Parallel()
 
-	f := newWorkspacesFake(t)
-	f.mintedRaw, f.mintedStatus = `{"message":"API rate limit exceeded for installation"}`, http.StatusForbidden
+	for _, tc := range []struct {
+		name, body string
+		throttled  bool
+	}{
+		{"throttled", `{"message":"API rate limit exceeded for installation"}`, true},
+		{"refused", `{"message":"Resource not accessible by integration"}`, false},
+	} {
+		f := newWorkspacesFake(t)
+		f.mintedRaw, f.mintedStatus = tc.body, http.StatusForbidden
 
-	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
-	if err == nil || !Undecided(err) || strings.Contains(err.Error(), "rate limit exceeded") {
-		t.Errorf("a throttled mint: %v", err)
+		_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+
+		api, ok := errors.AsType[*APIError](err)
+		if !ok || api.RateLimited != tc.throttled || Undecided(err) != tc.throttled ||
+			strings.Contains(err.Error(), "rate limit exceeded") || strings.Contains(err.Error(), "accessible") {
+			t.Errorf("%s: a 403 mint: %v", tc.name, err)
+		}
 	}
 }
 
-// THE MINT'S JWT IS REMEMBERED WHERE THE PROOF'S READS LOOK, so a later read whose
-// answer echoes it is refused like one echoing the proof's own.
-func TestTheMintsJWTIsRememberedForTheProof(t *testing.T) {
+// A SUCCESS OR A REDIRECT THAT IS NOT A MINT says nothing of the owner, just proved.
+func TestAMintAnsweredWithAnotherSuccessIsUndecided(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []int{http.StatusOK, http.StatusAccepted, http.StatusFound} {
+		f := newWorkspacesFake(t)
+		f.mintedRaw, f.mintedStatus = `{}`, status
+
+		_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+		if err == nil || !Undecided(err) {
+			t.Errorf("a mint answered %d: %v, want could-not-tell", status, err)
+		}
+	}
+}
+
+// A ROLE AND A PUSH FLAG THAT DISAGREE, either way, are no answer: neither a grant
+// nor a verdict that ends a workspace's access.
+func TestARoleAndPushFlagThatDisagreeAreUndecided(t *testing.T) {
+	t.Parallel()
+
+	for role, push := range map[string]bool{"read": true, "write": false} {
+		f := newWorkspacesFake(t)
+		f.perm = map[string]any{"permission": role, "user": map[string]any{"id": fakeUserID,
+			"permissions": map[string]any{"push": push}}}
+
+		_, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets)
+		if err == nil || !Undecided(err) || errors.Is(err, ErrNoWriteAccess) {
+			t.Errorf("role %s with push %v: %v, want could-not-tell", role, push, err)
+		}
+	}
+}
+
+// A PROOF'S ANSWER THAT NAMES A FIELD TWICE is no answer, whichever the decoder kept.
+func TestAProofAnswerNamingAFieldTwiceIsUndecided(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/permission") {
+			_, _ = w.Write([]byte(`{"permission":"read","permiſſion":"write","user":{"id":` +
+				strconv.Itoa(fakeUserID) + `}}`))
+
+			return
+		}
+
+		f.handler().ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := NewWorkspaceTokensAt(srv.URL, OrganizationTarget("acme"), 7, 42, testAppKey()).
+		ProveWriteAccess(t.Context(), adaOnWidgets)
+	if err == nil || !Undecided(err) {
+		t.Errorf("a permission named twice: %v, want could-not-tell", err)
+	}
+}
+
+// AMBIGUOUS IS ANY OBJECT, AT ANY DEPTH, NAMING A FIELD TWICE AS encoding/json
+// WOULD MATCH IT, or anything but one document.
+func TestRepeatsAKey(t *testing.T) {
+	t.Parallel()
+
+	for body, want := range map[string]bool{
+		`{"repositories":[{"id":1}],"token":"x"}`:                 false,
+		`{"repositories":[],"Repositories":[]}`:                   true,
+		`{"repositories":[],"repoſitories":[]}`:                   true,
+		`{"repositories":[{"id":1,"id":2}]}`:                      true,
+		`{"permissions":{"contents":"admin","contents":"write"}}`: true,
+		`{"a":1}{"a":1}`:      true,
+		`{"a":1`:              true,
+		`[{"a":1},{"a":1}]`:   false,
+		`{"a":{"b":1},"b":1}`: false,
+	} {
+		if got := repeatsAKey([]byte(body)); got != want {
+			t.Errorf("repeatsAKey(%s) = %v, want %v", body, got, want)
+		}
+	}
+}
+
+// AN APP JWT IS NEVER A REPOSITORY TOKEN: an answer handing back one the proof sent
+// earlier is refused, and the JWT is neither handed out nor sent to be revoked.
+func TestAMintAnswerEchoingAnEarlierJWTIsRefused(t *testing.T) {
 	t.Parallel()
 
 	f := newWorkspacesFake(t)
 	w := f.tokens(t, OrganizationTarget("acme"))
 
-	if _, err := w.Mint(t.Context(), adaOnWidgets); err != nil {
-		t.Fatalf("Mint: %v", err)
+	// SIGNED A MINUTE APART, so the mint's own JWT is not the proof's.
+	w.now = func() time.Time { return time.Now().Add(-time.Minute) }
+
+	base := f.minted
+	f.minted = func(id int64) map[string]any {
+		a := base(id)
+
+		f.mu.Lock()
+		a["token"] = f.proofJWTs[0]
+		f.mu.Unlock()
+
+		return a
 	}
 
-	w.proof.sentMu.Lock()
-	n := len(w.proof.sentJWTs)
-	w.proof.sentMu.Unlock()
+	tok, err := w.Mint(t.Context(), adaOnWidgets)
+	if err == nil || tok.Bearer() != "" {
+		t.Fatalf("an answer whose token is the proof's JWT: %v", err)
+	}
 
-	if n != 2 {
-		t.Errorf("%d JWTs remembered, want the proof token's and the mint's", n)
+	f.mu.Lock()
+	jwt := f.proofJWTs[0]
+	f.mu.Unlock()
+
+	if strings.Contains(err.Error(), jwt) || f.revocations.Load() != 0 {
+		t.Errorf("the JWT was quoted or sent to be revoked: %d revocations", f.revocations.Load())
+	}
+
+	// AND ANYWHERE ELSE IN AN ANSWER whose token is real: refused, the token revoked.
+	elsewhere := newWorkspacesFake(t)
+	we := elsewhere.tokens(t, OrganizationTarget("acme"))
+	we.now = w.now
+
+	base2 := elsewhere.minted
+	elsewhere.minted = func(id int64) map[string]any {
+		a := base2(id)
+
+		elsewhere.mu.Lock()
+		a["note"] = elsewhere.proofJWTs[0]
+		elsewhere.mu.Unlock()
+
+		return a
+	}
+
+	if _, err := we.Mint(t.Context(), adaOnWidgets); err == nil || !strings.Contains(err.Error(), "JWTs") ||
+		elsewhere.revocations.Load() != 1 {
+		t.Errorf("an answer carrying the proof's JWT beside a real token: %v, %d revocations", err,
+			elsewhere.revocations.Load())
+	}
+}
+
+// ONE REVOCATION THAT STALLS DOES NOT LEAVE THE OTHERS UNASKED: the first holds its
+// answer until the second has arrived, which only revocations run at once allow.
+func TestAStalledRevocationDoesNotStarveTheOthers(t *testing.T) {
+	t.Parallel()
+
+	// A BARRIER OF TWO: each revocation is answered only once both have arrived, so
+	// revocations run one at a time fail whichever goes first.
+	var arrived sync.WaitGroup
+
+	arrived.Add(2)
+
+	both := make(chan struct{})
+
+	go func() {
+		arrived.Wait()
+		close(both)
+	}()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = `{"token":"`+mintedTok+`","Token":"`+mintedTok+`-other"}`, http.StatusCreated
+	f.revokeHook = func(r *http.Request, _ string) int {
+		arrived.Done()
+
+		select {
+		case <-both:
+			return http.StatusNoContent
+		case <-time.After(5 * time.Second):
+			return http.StatusInternalServerError
+		case <-r.Context().Done():
+			return http.StatusInternalServerError
+		}
+	}
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !strings.Contains(err.Error(), "GitHub confirmed it revoked") {
+		t.Errorf("two tokens, the first's revocation held until the second's: %v", err)
+	}
+}
+
+// A SECOND DOCUMENT AFTER THE FIRST is scanned too, and its token revoked.
+func TestAMintAnswerOfTwoDocumentsRevokesBoth(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw = `{"token":"` + mintedTok + `"}{"token":"` + mintedTok + `-other"}`
+	f.mintedStatus = http.StatusCreated
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil {
+		t.Fatal("an answer of two documents was accepted")
+	}
+
+	f.mu.Lock()
+	revoked := slices.Clone(f.revokedBearers)
+	f.mu.Unlock()
+
+	slices.Sort(revoked)
+
+	if want := []string{mintedTok, mintedTok + "-other"}; !slices.Equal(revoked, want) {
+		t.Errorf("revoked %d bearers, want each of the two documents' tokens", len(revoked))
 	}
 }
 
