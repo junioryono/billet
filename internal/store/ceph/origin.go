@@ -137,10 +137,12 @@ func (d *OriginDevice) Close() error {
 // does not already, proves it generation's, and answers it held open. It never
 // clones: a name is made once.
 //
-// ONE CALLER AT A TIME PER NAME, which the caller provides. Mapping is not
-// idempotent (a second read-only map of an image gives it a second device,
-// measured on Ceph 20.2.0, 2026-11-30), so this reads the kernel's table first and
-// two callers reading it together would each map.
+// ONE CALL AT A TIME PER NAME, this or ReleaseOrigin, which the caller provides.
+// Mapping is not idempotent (a second read-only map of an image gives it a second
+// device, measured on Ceph 20.2.0, 2026-11-30), so this reads the kernel's table
+// first and two callers reading it together would each map; and an unmap racing
+// another unmap of the same origin can free its number for another image
+// (unmapOrigin).
 //
 // THE DEVICE IS PROVED THIS GENERATION'S ORIGIN BY THE IMAGE'S ID. The name is
 // resolved to an id, its record read, and the name resolved again to the same id;
@@ -284,7 +286,8 @@ func (c *Client) undoOriginMap(ctx context.Context, name string, held *OriginDev
 // dm-thin holds as an external origin answers EBUSY (measured on kernel 7.0 with
 // Ceph 20.2.0, 2026-11-30), so a release that races a volume fails rather than
 // taking the origin from under a running guest. That holds only if every mapping is
-// asked, so a table that cannot say whose a row is refuses the release.
+// asked, so a table that cannot say whose a row is refuses the release. One call at
+// a time per name, with MapOrigin, as MapOrigin says.
 func (c *Client) ReleaseOrigin(ctx context.Context, name string) error {
 	if err := checkOriginName(name); err != nil {
 		return err
@@ -372,8 +375,14 @@ func (c *Client) originRow(ctx context.Context, name string) (mappedDevice, bool
 //
 // BY THE IMAGE, NOT BY THE DEVICE: a number read from the table goes to the next
 // map once its own mapping goes, and an unmap by number would then release another
-// image. `rbd device unmap pool/name` resolves the name against the kernel's own
-// record at the moment it runs, and releases one mapping, so it runs once per row.
+// image. `rbd device unmap pool/name` releases one mapping, so it runs once per row.
+//
+// THE NAME IS RESOLVED TO A NUMBER INSIDE rbd TOO, and written to the kernel a
+// moment later (Ceph 20.2.0, krbd.cc, read rather than reproduced), so a second
+// unmap of the same origin between the two could free the number for another
+// image. None runs: the caller serialises every call naming an origin, and nothing
+// else in billet unmaps one (the kernel-mapping sweep keeps every mapped billet-*
+// head).
 func (c *Client) unmapOrigin(ctx context.Context, name string) error {
 	rows, err := c.originRows(ctx, name)
 	if err != nil {
