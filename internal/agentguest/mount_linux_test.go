@@ -86,10 +86,12 @@ func TestAHomeIsNeverMountedWhereItShouldNotBe(t *testing.T) {
 func TestUnmountingWhereNoHomeIsMountedIsAnAnswer(t *testing.T) {
 	t.Parallel()
 
-	// NOT ROOT, ANOTHER USER'S NAMESPACE MAY BE UNREADABLE, which is could-not-tell.
-	if err := Unmount(t.TempDir()); err != nil &&
-		(os.Geteuid() == 0 || !strings.Contains(err.Error(), "whether a home is still mounted could not be told")) {
-		t.Errorf("Unmount of a plain directory: %v", err)
+	// ONLY ROOT READS EVERY NAMESPACE; off root the answer is could-not-tell, which
+	// TestEveryMountNamespaceIsReadOnce holds through noCephLeft on a /proc of its own.
+	if os.Geteuid() == 0 {
+		if err := Unmount(t.TempDir()); err != nil {
+			t.Errorf("Unmount of a plain directory: %v", err)
+		}
 	}
 
 	if err := Unmount(filepath.Join(t.TempDir(), "absent")); err == nil {
@@ -219,6 +221,20 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		if err != nil || len(got) != 1 || got[600] != "0:70" {
 			t.Fatalf("mounts %v, %v; want mount 600 on 0:70", got, err)
 		}
+
+		// UNMOUNT'S LAST WORD READS EVERY NAMESPACE, so the sandbox's copy refuses it.
+		if err := noCephLeft(proc, "/home/agent"); err == nil || !strings.Contains(err.Error(), "1 CephFS mounts remain") {
+			t.Fatalf("noCephLeft with a copy in a sandbox's namespace answered %v", err)
+		}
+	})
+
+	t.Run("clear", func(t *testing.T) {
+		t.Parallel()
+
+		proc := build(t, []thread{{"1", "1", "a", "/", host}, {"7", "8", "b", "/", host}}, nil)
+		if err := noCephLeft(proc, "/home/agent"); err != nil {
+			t.Fatalf("noCephLeft with no CephFS mount anywhere answered %v", err)
+		}
 	})
 
 	for name, threads := range map[string][]thread{
@@ -241,8 +257,13 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 				}
 			}
 
-			if got, err := mountsEverywhere(proc, cephType); err == nil {
-				t.Fatalf("read as clear: %v", got)
+			want := map[string]string{
+				"a namespace only a chrooted thread is in": "a chrooted thread alone",
+				"a table that cannot be read":              "read the mounts of thread 5",
+			}[name]
+
+			if got, err := mountsEverywhere(proc, cephType); err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("answered %v, %v; want a refusal saying %q", got, err, want)
 			}
 		})
 	}
@@ -252,14 +273,14 @@ func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 		t.Parallel()
 
 		proc := build(t, []thread{{"1", "1", "a", "/", host}}, map[string]string{"1/5": "mnt:[4026532999]"})
-		if got, err := mountsEverywhere(proc, cephType); err == nil {
-			t.Fatalf("a namespace held by a handle alone was read as clear: %v", got)
+		if got, err := mountsEverywhere(proc, cephType); err == nil || !strings.Contains(err.Error(), "4026532999") {
+			t.Fatalf("a namespace held by a handle alone answered %v, %v", got, err)
 		}
 
 		proc = build(t, []thread{{"1", "1", "a", "/",
 			host + "700 22 0:4 mnt:[4026532998] /run/sandbox/ns rw - nsfs nsfs rw\n"}}, nil)
-		if got, err := mountsEverywhere(proc, cephType); err == nil {
-			t.Fatalf("a namespace held by a bind mount alone was read as clear: %v", got)
+		if got, err := mountsEverywhere(proc, cephType); err == nil || !strings.Contains(err.Error(), "4026532998") {
+			t.Fatalf("a namespace held by a bind mount alone answered %v, %v", got, err)
 		}
 	})
 }

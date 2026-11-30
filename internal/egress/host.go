@@ -644,6 +644,8 @@ func (h *Host) verify(ctx context.Context) {
 					}
 				case !held.enforces(a.binding(local)):
 					h.reinstall(ctx, a)
+				case a.storageOff:
+					h.reopenStorage(ctx, a, local)
 				}
 			}
 
@@ -653,6 +655,29 @@ func (h *Host) verify(ctx context.Context) {
 
 	h.log.Warn("could not read this node's firewall rules, so whether its guests' lists are in force "+
 		"is not known; this is asked again at the next sweep", "error", err)
+}
+
+// reopenStorage gives a running guest whose rules refuse its storage network the
+// network back, once the host's guard proves it again: a converge after a flush, say.
+// Its rules are replaced in one transaction, so a failure leaves them refusing it.
+// The caller holds the lifecycle lock.
+func (h *Host) reopenStorage(ctx context.Context, a *attached, local []netip.Addr) {
+	if err := checkStorageGuard(ctx, h.nft, a.policy.Storage(), a.gateway.Masked()); err != nil {
+		return
+	}
+
+	a.storageOff = false
+
+	if _, err := h.nft(ctx, baseScript()+attachScript(a.binding(local)), "-f", "-"); err != nil {
+		a.storageOff = true
+
+		h.log.Error("the host's guard proves a running guest's storage network again, and its rules could not be "+
+			"given it back; this is tried again at the next sweep", "guest", a.Key, "error", err)
+
+		return
+	}
+
+	h.log.Info("a running guest's storage network is reached again, the host's guard proving it", "guest", a.Key)
 }
 
 // binding is what a served guest's rules are made from.
@@ -676,7 +701,7 @@ func (h *Host) storageHolds(ctx context.Context, key string, storage []netip.Pre
 
 	if err := checkStorageGuard(ctx, h.nft, storage, guestNet); err != nil {
 		h.log.Error("the host's guard does not prove a running guest's storage network, so its rules go back "+
-			"refusing it and its home is unreachable; converge the host, and the node's next start puts it back",
+			"refusing it and its home is unreachable until a sweep finds the host converged",
 			"guest", key, "error", err)
 
 		return false

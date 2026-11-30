@@ -204,9 +204,7 @@ func guardRules(out []byte) ([]guardRule, error) {
 						return nil, err
 					}
 
-					if err := readMatch(&rule, m); err != nil {
-						return nil, err
-					}
+					readMatch(&rule, m)
 				default:
 					rule.unread, rule.passes = true, true
 				}
@@ -220,7 +218,7 @@ func guardRules(out []byte) ([]guardRule, error) {
 }
 
 // readMatch takes one match into r.
-func readMatch(r *guardRule, m guardMatch) error {
+func readMatch(r *guardRule, m guardMatch) {
 	switch {
 	case m.Left.Meta != nil && m.Left.Meta.Key == "mark":
 		var mark uint64
@@ -240,9 +238,14 @@ func readMatch(r *guardRule, m guardMatch) error {
 			r.unread = true
 		}
 	case m.Left.Payload != nil && m.Left.Payload.Field == "daddr" && m.Op == "!=":
+		// ONE BILLET CANNOT READ (a named set, an IPv6 one) IS AN UNREAD MATCH, which
+		// only narrows a storage rule and refuses an unmarked drop: never a chain
+		// that could not be read, which would refuse every home on the host.
 		excluded, err := intervalsOf(m.Right)
-		if err != nil {
-			return err
+		if err != nil || m.Left.Payload.Protocol != "ip" {
+			r.unread = true
+
+			return
 		}
 
 		r.excluded = append(r.excluded, excluded...)
@@ -255,8 +258,6 @@ func readMatch(r *guardRule, m guardMatch) error {
 	default:
 		r.unread = true
 	}
-
-	return nil
 }
 
 // coversStoragePorts answers whether a port match's right side (a port, or an

@@ -30,9 +30,9 @@ type CephHomesConfig struct {
 	Group string `yaml:"group"`
 
 	// User is the provisioning identity, WITHOUT the `client.` prefix. Its default
-	// is billet-homes-<fs>-<group>, one per volume and group: an identity two
-	// deployments shared would carry whichever's caps were set last, under one key
-	// both hold.
+	// is billet-homes-<fs>-<group>, one per volume and group: two deployments naming
+	// one identity would have the second refused by its converge (other caps) or
+	// handed the first's key.
 	User string `yaml:"user,omitempty"`
 
 	// KeyringPath holds that identity's secret. Empty means Ceph's own search path,

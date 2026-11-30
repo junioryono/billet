@@ -337,9 +337,11 @@ func attachScript(b binding) string {
 			// CLOSED, IT IS REFUSED HERE, ahead of every accept below: the list and the
 			// host's addresses would otherwise reach a daemon the guard no longer keeps
 			// apart, whatever that guard now holds.
+			// NOT THE LIST'S DENY CHAIN, whose set and counter report a list's refusals:
+			// a kernel client retrying its monitors would read as the job's.
 			if b.storageClosed {
-				rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } goto deny_%s",
-					strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts, b.key)
+				rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } counter reject with tcp reset",
+					strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts)
 			} else {
 				rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } meta mark set %#x accept",
 					strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts, StorageMark)

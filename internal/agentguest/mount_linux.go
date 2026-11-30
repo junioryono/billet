@@ -292,7 +292,7 @@ func Unmount(target string) error {
 	if !mounted {
 		_ = unix.Close(fd)
 
-		return noCephLeft(target)
+		return noCephLeft(procRoot, target)
 	}
 
 	id, err := mountID(fd)
@@ -318,13 +318,13 @@ func Unmount(target string) error {
 
 	// A GUEST HOLDS ONE HOME: a CephFS mount left anywhere is the home's client
 	// living on, whether a bind or a mount of its own.
-	return noCephLeft(target)
+	return noCephLeft(procRoot, target)
 }
 
 // noCephLeft answers whether the kernel lists no CephFS mount in any mount
 // namespace.
-func noCephLeft(target string) error {
-	remaining, err := mountsEverywhere(procRoot, cephType)
+func noCephLeft(proc, target string) error {
+	remaining, err := mountsEverywhere(proc, cephType)
 	if err != nil {
 		return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
 	}

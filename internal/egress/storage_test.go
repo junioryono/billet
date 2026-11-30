@@ -24,6 +24,8 @@ const (
 		`{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"@storage_v4"}},` +
 		`{"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"set":[` +
 		`{"prefix":{"addr":"127.0.0.0","len":8}},{"prefix":{"addr":"172.31.0.0","len":24}}]}}},` +
+		`{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},` +
+		`"right":{"set":[3300,6789,{"range":[6800,7568]}]}}},` +
 		`{"accept":null}]}}`
 	unmarkedRule = `{"rule":{"comment":"` + StorageUnmarkedComment + `","expr":[` +
 		`{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"@guest_ifaces"}},` +
@@ -358,11 +360,11 @@ func mustCarryNoStorage(t *testing.T, f *fakeNft, h *Host, needle string) {
 
 	// REFUSED BY THE GUEST'S OWN RULES, ahead of its list and the host's addresses,
 	// whatever the guard now holds.
-	refuse := "ip daddr { 10.20.0.0/24 } ip daddr != 127.0.0.0/8 tcp dport { " + StoragePorts + " } goto deny_" + guestKey
+	refuse := "ip daddr { 10.20.0.0/24 } ip daddr != 127.0.0.0/8 tcp dport { " + StoragePorts + " } counter reject with tcp reset"
 	at, list := strings.Index(script, refuse), strings.Index(script, "ip daddr @cidr_"+guestKey+" accept")
 	gateway := strings.Index(script, "ip daddr 127.0.0.1 accept")
 
-	if at < 0 || list < 0 || at > list || (gateway >= 0 && at > gateway) {
+	if at < 0 || list < 0 || gateway < 0 || at > list || at > gateway {
 		t.Fatalf("the storage network is not refused ahead of every accept (at %d, list %d, gateway %d):\n%s",
 			at, list, gateway, script)
 	}
@@ -473,7 +475,7 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 		},
 		"an exclusion billet cannot read": func(f *fakeNft) {
 			f.guard = strings.Replace(guardWithStorage, `{"prefix":{"addr":"127.0.0.0","len":8}},`,
-				`{"prefix":{"addr":"::","len":8}},`, 1)
+				`{"prefix":{"addr":"127.0.0.0","len":8}},{"prefix":{"addr":"::","len":8}},`, 1)
 		},
 		// THE PREVIOUS ROUND'S GUARD: every part of the storage rule, and no drop of
 		// unmarked storage traffic ahead of established flows.
@@ -483,6 +485,11 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 		},
 		"an unmarked rule that does not drop": func(f *fakeNft) {
 			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `{"drop":null}`, `{"accept":null}`, 1))
+		},
+		// COUNTED AND NOT DROPPED, unmarked traffic passes on to the accept of
+		// established flows.
+		"an unmarked rule that only counts": func(f *fakeNft) {
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `,{"drop":null}`, ``, 1))
 		},
 		// NARROWED, THE DROP LETS THROUGH WHAT IT DOES NOT MATCH: established traffic
 		// past a drop of new connections, another interface, ports it leaves out.
@@ -570,8 +577,19 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 			edit(f)
 			h := preparedHost(t, f)
 
-			if err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...)); err == nil {
+			err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...))
+			if err == nil {
 				t.Fatal("Attach accepted a storage network the guard does not admit")
+			}
+
+			// REFUSED FOR THE REASON THE CASE NAMES, not one an earlier check found first.
+			want, named := guardRefusals[name]
+			if !named {
+				t.Fatalf("no reason is named for %q", name)
+			}
+
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("refused for another reason: %v\nwant a refusal saying %q", err, want)
 			}
 
 			for _, s := range f.allScripts() {
@@ -581,6 +599,48 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The clause each refusal in TestAStorageNetworkTheGuardDoesNotAdmitIsRefused says.
+const (
+	refusedNoAdmit    = `has no rule "` + StorageRuleComment + `" that admits`
+	refusedUnmarked   = "does not drop all unmarked storage traffic"
+	refusedNetwork    = "admits no storage network covering 10.20.0.0/24"
+	refusedNoSet      = "could not read the host role's storage network"
+	refusedNoChain    = "could not read the host role's guest firewall chain forward"
+	refusedSetElement = "the host role's storage network could not be read"
+)
+
+var guardRefusals = map[string]string{
+	"no rule in forward":         refusedNoAdmit,
+	"another mark":               refusedNoAdmit,
+	"no accept":                  refusedNoAdmit,
+	"not the set":                refusedNoAdmit,
+	"no guest networks excluded": refusedNoAdmit,
+	"an exclusion that misses this guest's network":             refusedNoAdmit,
+	"an exclusion billet cannot read":                           refusedNoAdmit,
+	"the mark compared otherwise":                               refusedNoAdmit,
+	"no unmarked drop":                                          refusedUnmarked,
+	"the unmarked drop after established flows":                 refusedUnmarked,
+	"an unmarked rule that does not drop":                       refusedUnmarked,
+	"an unmarked rule that only counts":                         refusedUnmarked,
+	"an unmarked drop of new connections only":                  refusedUnmarked,
+	"an unmarked drop on one interface":                         refusedUnmarked,
+	"an unmarked drop of some of the ports":                     refusedUnmarked,
+	"an unmarked drop with no port match":                       refusedUnmarked,
+	"an accept before the unmarked drop":                        refusedUnmarked,
+	"a return before the unmarked drop":                         refusedUnmarked,
+	"a statement billet cannot read before the unmarked drop":   refusedUnmarked,
+	"an iptables rule before the unmarked drop":                 refusedUnmarked,
+	"an unmarked drop excluding the storage network":            refusedUnmarked,
+	"an unmarked drop excluding what the storage rule does not": refusedUnmarked,
+	"a jump before the unmarked drop":                           refusedUnmarked,
+	"an unmarked rule that matches the mark":                    refusedUnmarked,
+	"a smaller network":                                         refusedNetwork,
+	"another network":                                           refusedNetwork,
+	"no set":                                                    refusedNoSet,
+	"forward unreadable":                                        refusedNoChain,
+	"an element billet cannot read":                             refusedSetElement,
 }
 
 // A SET COVERS A NETWORK WITH ONE ELEMENT THAT HOLDS ALL OF IT, in any of the three
@@ -607,5 +667,180 @@ func TestAStorageSetIsReadInEveryShapeNftLists(t *testing.T) {
 		if got := slices.ContainsFunc(held, func(iv interval) bool { return iv.covers(pr) }); got != want {
 			t.Errorf("%s covered: %v, want %v", p, got, want)
 		}
+	}
+}
+
+// A GUEST WHOSE RULES REFUSE ITS STORAGE NETWORK HAS IT BACK AT THE SWEEP THAT FINDS
+// THE GUARD PROVING IT AGAIN, without a restart, and keeps refusing it until then.
+func TestAClosedStorageNetworkIsReopenedOnceTheGuardProvesIt(t *testing.T) {
+	t.Parallel()
+
+	f := guardAdmitting()
+	f.guardForward = regressedForward
+	h := preparedHost(t, f)
+
+	if err := h.writeFile(aGuest(), withStorage(t, listed(t, "example.com"), cephNet...), 0xb1e70005); err != nil {
+		t.Fatal(err)
+	}
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+	mustCarryNoStorage(t, f, h, "add chain bridge billet_egress job_"+guestKey)
+
+	guest := h.live[guestKey]
+	if guest == nil || !guest.storageOff {
+		t.Fatal("the restored guest's storage network is not refused")
+	}
+
+	// THE RULES ARE THERE, its storage rule among them, SO NOTHING IS PUT BACK: what a
+	// sweep owes is the storage alone.
+	f.mu.Lock()
+	f.tableListing = func(call string) string {
+		entries := enforcingEntries(call, guest.mark)
+		if strings.Contains(call, "bridge billet_egress") {
+			entries = append(entries, `{"rule":{"chain":"job_`+guestKey+`"}}`)
+		}
+
+		return `{"nftables":[` + strings.Join(entries, ",") + `]}`
+	}
+	f.mu.Unlock()
+
+	before := len(f.allScripts())
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	if got := f.allScripts()[before:]; len(got) != 0 {
+		t.Fatalf("a guard that still does not prove it reopened the storage network: %q", got)
+	}
+
+	f.mu.Lock()
+	f.guardForward = guardForwardOf(unmarkedRule)
+	f.mu.Unlock()
+
+	h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+	got := f.allScripts()[before:]
+	if len(got) != 1 || !strings.Contains(got[0], "meta mark set 0xb1e80000 accept") ||
+		strings.Contains(got[0], "tcp dport { "+StoragePorts+" } counter reject with tcp reset") {
+		t.Fatalf("scripts = %q, want the guest's rules marking its storage network again", got)
+	}
+
+	if guest.storageOff {
+		t.Fatal("the reopened guest is still recorded as refusing its storage network")
+	}
+}
+
+// A RULE WITH AN EXCLUSION BILLET CANNOT READ (a named set, an IPv6 one) IS AN UNREAD
+// MATCH, NOT AN UNREADABLE CHAIN: a drop that carries one, ahead of the unmarked drop,
+// leaves a guard that proves the storage network.
+func TestAnExclusionBilletCannotReadIsNotAnUnreadableChain(t *testing.T) {
+	t.Parallel()
+
+	for name, exclusion := range map[string]string{
+		"a named set": `{"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"@other"}}`,
+		"an IPv6 set": `{"match":{"op":"!=","left":{"payload":{"protocol":"ip6","field":"daddr"}},` +
+			`"right":{"set":[{"prefix":{"addr":"fc00::","len":7}}]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := guardAdmitting()
+			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[`+exclusion+`,{"drop":null}]}}`, unmarkedRule,
+				establishedRule, storageRule)
+			h := preparedHost(t, f)
+
+			if err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...)); err != nil {
+				t.Fatalf("a guard with a drop billet reads only in part was refused: %v", err)
+			}
+		})
+	}
+}
+
+// THE TWIN: ON A GUARD THAT PROVES IT, A RESTORE AND A REINSTALL PUT A RUNNING GUEST'S
+// RULES BACK MARKING ITS STORAGE NETWORK, and record it open.
+func TestARunningGuestsRulesGoBackWithStorageOnAGuardThatProvesIt(t *testing.T) {
+	t.Parallel()
+
+	mustMark := func(t *testing.T, script string, h *Host) {
+		t.Helper()
+
+		if !strings.Contains(script, "meta mark set 0xb1e80000 accept") ||
+			strings.Contains(script, "tcp dport { "+StoragePorts+" } counter reject with tcp reset") {
+			t.Fatalf("on a guard that proves it, the guest's rules went back without its storage network:\n%s", script)
+		}
+
+		if g := h.live[guestKey]; g == nil || g.storageOff {
+			t.Fatal("the guest is not on the books with its storage network open")
+		}
+	}
+
+	t.Run("restore", func(t *testing.T) {
+		t.Parallel()
+
+		f := guardAdmitting()
+		h := preparedHost(t, f)
+
+		if err := h.writeFile(aGuest(), withStorage(t, listed(t, "example.com"), cephNet...), 0xb1e70005); err != nil {
+			t.Fatal(err)
+		}
+
+		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+		mustMark(t, scriptWith(t, f, "add chain bridge billet_egress job_"+guestKey), h)
+	})
+
+	t.Run("reinstall", func(t *testing.T) {
+		t.Parallel()
+
+		f := guardAdmitting()
+		h := preparedHost(t, f)
+
+		if err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...)); err != nil {
+			t.Fatal(err)
+		}
+
+		before := len(f.allScripts())
+
+		f.mu.Lock()
+		f.tableListing = func(string) string { return `{"nftables":[]}` }
+		f.mu.Unlock()
+
+		h.Reconcile(t.Context(), map[string]bool{guestKey: true})
+
+		got := f.allScripts()[before:]
+		if len(got) != 1 {
+			t.Fatalf("scripts = %q, want the guest's rules put back once", got)
+		}
+
+		mustMark(t, got[0], h)
+	})
+}
+
+// THE ROLE'S OPTIONAL DROPS AHEAD OF THE UNMARKED DROP (the SMTP refusal and the three
+// rate limits, as nft lists them) let nothing on, so a guard that carries them proves
+// the storage network.
+func TestTheRolesOptionalDropsAheadOfTheUnmarkedDropAreNoPassage(t *testing.T) {
+	t.Parallel()
+
+	guests := `{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"@guest_ifaces"}},` +
+		`{"match":{"op":"!=","left":{"meta":{"key":"oifname"}},"right":"@guest_ifaces"}}`
+	smtp := `{"rule":{"comment":"billet guest smtp","expr":[` + guests + `,` +
+		`{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":25}},` +
+		`{"counter":{"packets":0,"bytes":0}},{"drop":null}]}}`
+	attempts := `{"rule":{"comment":"billet guests' connection attempts","expr":[` + guests + `,` +
+		`{"match":{"op":"in","left":{"ct":{"key":"state"}},"right":"new"}},` +
+		`{"limit":{"rate":50,"burst":100,"per":"second","inv":true}},` +
+		`{"counter":{"packets":0,"bytes":0}},{"drop":null}]}}`
+	packets := `{"rule":{"comment":"billet guests' packets","expr":[` + guests + `,` +
+		`{"limit":{"rate":2000,"burst":2000,"per":"second","inv":true}},` +
+		`{"counter":{"packets":0,"bytes":0}},{"drop":null}]}}`
+	bytes := `{"rule":{"comment":"billet guests' egress","expr":[` + guests + `,` +
+		`{"limit":{"rate":1000000,"burst":1000000,"per":"second","rate_unit":"bytes","burst_unit":"bytes","inv":true}},` +
+		`{"counter":{"packets":0,"bytes":0}},{"drop":null}]}}`
+
+	f := guardAdmitting()
+	f.guardForward = guardOf(guardRule0, smtp, attempts, packets, bytes, unmarkedRule, establishedRule, storageRule)
+	h := preparedHost(t, f)
+
+	if err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...)); err != nil {
+		t.Fatalf("a guard with the role's optional drops was refused: %v", err)
 	}
 }

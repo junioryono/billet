@@ -10,8 +10,8 @@
     billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('', true) }}"
 
 # ONE PROVISIONING IDENTITY PER VOLUME AND GROUP, config's default (DefaultHomesUser):
-# an identity two deployments shared would carry whichever's caps were set last, under
-# one key both hold.
+# two deployments naming one identity would have the second refused by get-or-create
+# (other caps) or handed the first's key.
 - name: Name the provisioning identity
   ansible.builtin.set_fact:
     billet_homes_user: >-
@@ -79,13 +79,33 @@
   changed_when: false
   become: true
 
+# A CREATE IS RECORDED BEFORE IT RUNS, under a config-key only an administrator can
+# write (the provisioning identity is refused, measured 2026-11-30, 20.2.0), and the
+# record is removed only once every pool carries the mark. A converge that stops
+# between the create and the last mark leaves the record, and the next one finishes
+# marking the volume it proves it made, rather than refusing it for ever as a volume
+# somebody else made.
+- name: Record that this converge creates the homes volume
+  ansible.builtin.command:
+    argv: [ceph, config-key, set, "billet/homes/creating/{{ billet_homes_fs }}", "{{ billet_homes_group }}"]
+  when: billet_homes_fs not in (billet_homes_volumes.stdout | from_json | map(attribute='name') | list)
+  changed_when: false
+  become: true
+
 # cephadm's orchestrator deploys the volume's MDS; the wait below is what proves one
 # is serving, whatever deployed it.
 - name: Create the homes volume
   ansible.builtin.command:
     argv: [ceph, fs, volume, create, "{{ billet_homes_fs }}"]
   when: billet_homes_fs not in (billet_homes_volumes.stdout | from_json | map(attribute='name') | list)
-  register: billet_homes_created
+  become: true
+
+- name: Read whether a converge was creating the homes volume
+  ansible.builtin.command:
+    argv: [ceph, config-key, get, "billet/homes/creating/{{ billet_homes_fs }}"]
+  register: billet_homes_creating
+  changed_when: false
+  failed_when: billet_homes_creating.rc not in [0, 2]
   become: true
 
 - name: Read the homes volume's pools
@@ -95,19 +115,18 @@
   changed_when: false
   become: true
 
-# A VOLUME THIS CONVERGE MADE IS MARKED BILLET'S, ON EVERY POOL, FOR THIS GROUP, at
-# once: before the MDS wait, so a wait that runs out never leaves a volume this
-# converge made unmarked for the next converge to refuse. One it did not make must
-# carry the mark already. Files at a volume's root are in no listing the node can
-# read, so the mark is the positive evidence that the volume was made for these
-# homes, which `billet check` and every Ensure require (ceph.OwnerMarker). Only an
-# administrator can set it: the provisioning identity is refused (measured
-# 2026-11-30, 20.2.0).
+# A VOLUME A CONVERGE OF THIS GROUP MADE IS MARKED BILLET'S, ON EVERY POOL, at once:
+# before the MDS wait, and again by the next converge while the record of its create
+# stands. One no converge made must carry the mark already. Files at a volume's root
+# are in no listing the node can read, so the mark is the positive evidence that the
+# volume was made for these homes, which `billet check` and every Ensure require
+# (ceph.OwnerMarker). Only an administrator can set it: the provisioning identity is
+# refused (measured 2026-11-30, 20.2.0).
 - name: Mark the homes volume's pools billet's
   ansible.builtin.command:
     argv: [ceph, osd, pool, application, set, "{{ item }}", cephfs, billet_homes, "{{ billet_homes_group }}"]
   loop: "{{ [billet_homes_volume.metadata_pool] + billet_homes_volume.data_pools }}"
-  when: billet_homes_created is changed
+  when: billet_homes_creating.rc == 0 and billet_homes_creating.stdout | trim == billet_homes_group
   vars:
     billet_homes_volume: "{{ billet_homes_volumes.stdout | from_json | selectattr('name', 'equalto', billet_homes_fs) | first }}"
   changed_when: false
@@ -147,6 +166,13 @@
   loop: "{{ billet_homes_marks.results }}"
   loop_control:
     label: "{{ item.item }}"
+
+- name: Remove the record of the homes volume's create, now every pool is marked
+  ansible.builtin.command:
+    argv: [ceph, config-key, rm, "billet/homes/creating/{{ billet_homes_fs }}"]
+  when: billet_homes_creating.rc == 0
+  changed_when: false
+  become: true
 
 - name: Hold every homes data pool to its quota
   ansible.builtin.command:
