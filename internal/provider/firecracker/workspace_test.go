@@ -38,7 +38,9 @@ type workspaceHost struct {
 	// shortHostLater is shortHost from the host rules' second application on, and
 	// hostApplied how many there have been.
 	shortHostLater string
-	hostApplied    int
+	// hostScript is the last ruleset the host's rules were put in force with.
+	hostScript  string
+	hostApplied int
 	// events is what happened, in order.
 	events []string
 	// netns is the --netns the jailer was given.
@@ -233,6 +235,10 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 				}
 
 				w.host = applied(t, path, short)
+
+				if raw, err := os.ReadFile(path); err == nil {
+					w.hostScript = string(raw)
+				}
 				w.hostApplied++
 				w.events = append(w.events, "host rules")
 			}
@@ -455,7 +461,7 @@ func aWorkspaceSpec(t *testing.T) provider.Spec {
 	spec.Egress = aList(t)
 	spec.Workload, spec.JITConfig = provider.WorkloadWorkspace, ""
 	spec.Workspace = &provider.WorkspaceSpec{
-		WorkspaceID: "ws-1", Volume: "ws-1-checkout", PreviewPorts: []uint16{8080},
+		WorkspaceID: "ws-1", PreviewPorts: []uint16{8080},
 	}
 
 	return spec
@@ -1691,7 +1697,7 @@ func TestTheHostRulesArePutInPlaceAtEveryRestore(t *testing.T) {
 	h, w, _ := workspaceHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
-	script, err := workspacenet.HostScript(netip.MustParsePrefix("10.200.0.0/18"), egress.StorageMark)
+	script, err := workspacenet.HostScript(netip.MustParsePrefix("10.200.0.0/18"), egress.StorageMark, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2355,6 +2361,7 @@ func TestAWorkspaceIsItsOwnKind(t *testing.T) {
 		}, "carries a workspace but asks to run a job"},
 		"one naming none":             {func(s *provider.Spec) { s.Workspace = nil }, "names none"},
 		"one carrying a registration": {func(s *provider.Spec) { s.JITConfig = "jit" }, "runner registration"},
+		"one naming a volume":         {func(s *provider.Spec) { s.Workspace.Volume = "ws-1-checkout" }, "with a volume"},
 	} {
 		h, w, _ := workspaceHarness(t)
 		want := publishWorkspaceGolden(t, h)
@@ -2371,5 +2378,58 @@ func TestAWorkspaceIsItsOwnKind(t *testing.T) {
 		if w.at("veth") >= 0 {
 			t.Errorf("%s: a refused workspace made something: %q", name, w.events)
 		}
+	}
+}
+
+// THE HOST'S RULES KEEP A WORKSPACE OUT OF THIS NODE'S BRIDGES, the storage mark's
+// packets included, and a bridge whose subnet cannot be read refuses them rather than
+// leave its guests out.
+func TestTheHostRulesKeepWorkspacesOutOfTheBridges(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	h.p.cfg.UntrustedBridge = "br1"
+	h.p.bridgeAddress = func(name string) (netip.Prefix, error) {
+		if name == "br1" {
+			return netip.MustParsePrefix("172.30.0.1/24"), nil
+		}
+
+		return netip.MustParsePrefix("172.31.0.1/24"), nil
+	}
+
+	if err := h.p.ensureHostRules(t.Context()); err != nil {
+		t.Fatalf("ensureHostRules: %v", err)
+	}
+
+	w.mu.Lock()
+	script := w.hostScript
+	w.mu.Unlock()
+
+	for _, net := range []string{"172.31.0.0/24", "172.30.0.0/24"} {
+		if !strings.Contains(script, net) {
+			t.Errorf("the host's rules keep workspaces out of no %s:\n%s", net, script)
+		}
+	}
+
+	h.p.bridgeAddress = func(string) (netip.Prefix, error) { return netip.Prefix{}, errors.New("no such device") }
+
+	if err := h.p.ensureHostRules(t.Context()); err == nil || !strings.Contains(err.Error(), "could not tell") {
+		t.Errorf("ensureHostRules with a bridge it cannot read = %v, want could-not-tell", err)
+	}
+}
+
+// A WORKSPACE RUNS ONLY WHERE IT IS TRUSTED, by its own rule as well as every restore's:
+// the restore's refuses untrusted work first today, and this one holds if that changes.
+func TestAWorkspaceIsRefusedUntrustedByItsOwnRule(t *testing.T) {
+	t.Parallel()
+
+	h, _, _ := workspaceHarness(t)
+
+	spec := aWorkspaceSpec(t)
+	spec.Trust = provider.TrustUntrusted
+
+	_, err := h.p.checkWorkspace(t.Context(), spec, "gold-1", compatibility{Network: theGoldenNetwork()})
+	if err == nil || !strings.Contains(err.Error(), "only where it is trusted") {
+		t.Errorf("checkWorkspace with an untrusted spec = %v, want it refused", err)
 	}
 }

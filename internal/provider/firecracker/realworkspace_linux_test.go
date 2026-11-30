@@ -149,7 +149,7 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 				Name: name, Image: env.image, VCPU: 2, Memory: 1 * config.GiB, Command: serve,
 				Trust: provider.TrustTrusted, Egress: policy, Workload: provider.WorkloadWorkspace,
 				Workspace: &provider.WorkspaceSpec{
-					WorkspaceID: name, Volume: name + "-checkout", PreviewPorts: []uint16{8080},
+					WorkspaceID: name, PreviewPorts: []uint16{8080},
 				},
 			}, snapshot, evidence)
 			took[i] = time.Since(began)

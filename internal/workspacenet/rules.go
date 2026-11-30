@@ -164,14 +164,30 @@ func NamespaceScript(b Binding) (string, error) {
 // because this package imports none of billet's but config): the guest's own chain sets
 // it only on a packet to its storage network on Ceph's ports, and a guest cannot set a
 // packet's mark. Such a packet passes the internal ranges' refusal, and reaches a daemon
-// on this host past the input chain's.
+// on this host past the input chain's, but never one in guestNets or the range.
 //
 // THE MASQUERADE IS KEYED ON THE RANGE, and a workspace's veth is never its way out.
-func HostScript(pool netip.Prefix, storageMark uint32) (string, error) {
+func HostScript(pool netip.Prefix, storageMark uint32, guestNets []netip.Prefix) (string, error) {
 	if !pool.IsValid() || !pool.Addr().Is4() || pool.Masked() != pool {
 		return "", fmt.Errorf("workspacenet: %s is not an IPv4 range", pool)
 	}
 
+	// EVERY GUEST NETWORK, the range and the node's bridges, which no packet from a
+	// workspace enters, the storage mark's included: a storage network wide enough to
+	// cover one would otherwise carry a workspace to a job's guest or to another
+	// workspace's veth on Ceph's ports, and the role's guard, which excludes them for a
+	// bridge guest, judges no veth.
+	guests := []string{pool.String()}
+
+	for _, n := range guestNets {
+		if !n.IsValid() || !n.Addr().Is4() {
+			return "", fmt.Errorf("workspacenet: %s is not an IPv4 guest network", n)
+		}
+
+		guests = append(guests, n.Masked().String())
+	}
+
+	guestSet := strings.Join(guests, ", ")
 	links := strconv.Quote(LinkPrefix + "*")
 
 	var s strings.Builder
@@ -186,11 +202,13 @@ func HostScript(pool netip.Prefix, storageMark uint32) (string, error) {
 	chain(hostTable, "forward", "type filter hook forward priority filter; policy accept;")
 	line("add rule %s forward iifname %s oifname %s counter drop", hostTable, links, links)
 	line("add rule %s forward oifname %s ct state new counter drop", hostTable, links)
+	line("add rule %s forward iifname %s ip daddr { %s } counter drop", hostTable, links, guestSet)
 	line("add rule %s forward iifname %s meta mark != %#x ip daddr { %s } counter drop", hostTable, links,
 		storageMark, strings.Join(internalRanges, ", "))
 	chain(hostTable, "input", "type filter hook input priority filter; policy accept;")
 	line("add rule %s input iifname %s ct status dnat ct original proto-dst 53 accept", hostTable, links)
-	line("add rule %s input iifname %s meta mark %#x accept", hostTable, links, storageMark)
+	line("add rule %s input iifname %s meta mark %#x ip daddr != { %s } accept", hostTable, links, storageMark,
+		guestSet)
 	line("add rule %s input iifname %s counter drop", hostTable, links)
 	chain(hostTable, "output", "type filter hook output priority filter; policy accept;")
 	line("add rule %s output oifname %s ct state new counter drop", hostTable, links)

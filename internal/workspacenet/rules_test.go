@@ -113,6 +113,9 @@ func TestABindingThatCannotRenderIsRefused(t *testing.T) {
 // testStorageMark is the egress package's StorageMark, which this package may not import.
 const testStorageMark = 0xb1e80000
 
+// testGuestNets are a node's bridges' subnets, given unmasked as an address is.
+var testGuestNets = []netip.Prefix{netip.MustParsePrefix("172.31.0.1/24"), netip.MustParsePrefix("172.30.0.1/24")}
+
 // THE HOST REFUSES EVERY NEW CONNECTION TOWARD A WORKSPACE, from anywhere, lets one reach
 // the host only through its resolver and its storage network's daemons by their mark,
 // and masquerades the range on its way out. Each base chain is flushed before its rules
@@ -120,7 +123,7 @@ const testStorageMark = 0xb1e80000
 func TestTheHostRulesKeepEveryWorkspaceToItself(t *testing.T) {
 	t.Parallel()
 
-	s, err := HostScript(netip.MustParsePrefix("10.77.0.0/18"), testStorageMark)
+	s, err := HostScript(netip.MustParsePrefix("10.77.0.0/18"), testStorageMark, testGuestNets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,12 +133,14 @@ func TestTheHostRulesKeepEveryWorkspaceToItself(t *testing.T) {
 	for _, want := range []string{
 		`forward iifname "bw-*" oifname "bw-*" counter drop`,
 		`forward oifname "bw-*" ct state new counter drop`,
+		// NO GUEST NETWORK, THE STORAGE MARK'S INCLUDED: the range and the bridges, masked.
+		`forward iifname "bw-*" ip daddr { 10.77.0.0/18, 172.31.0.0/24, 172.30.0.0/24 } counter drop`,
 		// THE GUARD'S REFUSAL OF A BRIDGE GUEST'S INTERNAL RANGES, made for a workspace.
 		// BUT ITS STORAGE NETWORK, by the mark its own chain set (#513).
 		`forward iifname "bw-*" meta mark != 0xb1e80000 ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, ` +
 			`172.16.0.0/12, 192.168.0.0/16 } counter drop`,
 		`input iifname "bw-*" ct status dnat ct original proto-dst 53 accept`,
-		`input iifname "bw-*" meta mark 0xb1e80000 accept`,
+		`input iifname "bw-*" meta mark 0xb1e80000 ip daddr != { 10.77.0.0/18, 172.31.0.0/24, 172.30.0.0/24 } accept`,
 		`input iifname "bw-*" counter drop`,
 		`output oifname "bw-*" ct state new counter drop`,
 		`postrouting ip saddr 10.77.0.0/18 oifname != "bw-*" masquerade`,
@@ -159,7 +164,7 @@ func TestTheHostRulesKeepEveryWorkspaceToItself(t *testing.T) {
 	}
 
 	for _, bad := range []string{"fd00::/48", "10.77.0.1/18"} {
-		if _, err := HostScript(netip.MustParsePrefix(bad), testStorageMark); err == nil || !strings.Contains(err.Error(), "not an IPv4 range") {
+		if _, err := HostScript(netip.MustParsePrefix(bad), testStorageMark, nil); err == nil || !strings.Contains(err.Error(), "not an IPv4 range") {
 			t.Errorf("the range %s rendered: %v", bad, err)
 		}
 	}
@@ -171,7 +176,7 @@ func TestTheHostRulesKeepEveryWorkspaceToItself(t *testing.T) {
 func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 	t.Parallel()
 
-	script, err := HostScript(netip.MustParsePrefix("10.77.0.0/18"), testStorageMark)
+	script, err := HostScript(netip.MustParsePrefix("10.77.0.0/18"), testStorageMark, testGuestNets)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +186,7 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 	}
 	whole := []string{
 		rule("inet", "billet_workspace", "forward"), rule("inet", "billet_workspace", "forward"),
-		rule("inet", "billet_workspace", "forward"),
+		rule("inet", "billet_workspace", "forward"), rule("inet", "billet_workspace", "forward"),
 		rule("inet", "billet_workspace", "input"), rule("inet", "billet_workspace", "input"),
 		rule("inet", "billet_workspace", "input"),
 		rule("inet", "billet_workspace", "output"),
@@ -205,7 +210,7 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := short.Holds(script); err == nil || !strings.Contains(err.Error(), "billet_workspace forward holds 2") {
+	if err := short.Holds(script); err == nil || !strings.Contains(err.Error(), "billet_workspace forward holds 3") {
 		t.Errorf("a forward chain short of its refusal is in force: %v", err)
 	}
 

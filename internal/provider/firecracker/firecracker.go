@@ -1319,6 +1319,13 @@ func checkWorkspaceWorkload(spec provider.Spec) error {
 			"workspace's VMM never has", spec.Name)
 	}
 
+	// A VOLUME THIS BACKEND DOES NOT YET ATTACH (#976) is refused, never run without: a
+	// workspace started without its checkout would look running and hold none of it.
+	if spec.Workspace.Volume != "" {
+		return fmt.Errorf("firecracker: %s is a workspace with a volume, which this backend does not attach "+
+			"yet", spec.Name)
+	}
+
 	return nil
 }
 

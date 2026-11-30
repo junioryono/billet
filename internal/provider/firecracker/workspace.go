@@ -242,8 +242,36 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 // not read them, so a masquerade still naming a range the node was configured with before
 // counts as whole. The script flushes each chain and adds its rules in one transaction,
 // so applying it again leaves no moment without them.
+// guestNetworks are the subnets of this node's bridges, where its other guests are, which
+// no packet from a workspace enters. A bridge whose address cannot be read is
+// could-not-tell, and refuses the host's rules rather than leave its guests out.
+func (p *Provider) guestNetworks() ([]netip.Prefix, error) {
+	var nets []netip.Prefix
+
+	for _, bridge := range []string{p.cfg.Bridge, p.cfg.UntrustedBridge} {
+		if bridge == "" {
+			continue
+		}
+
+		addr, err := p.bridgeAddress(bridge)
+		if err != nil {
+			return nil, fmt.Errorf("firecracker: could not tell which guests %s carries, to keep workspaces from "+
+				"them: %w", bridge, err)
+		}
+
+		nets = append(nets, addr.Masked())
+	}
+
+	return nets, nil
+}
+
 func (p *Provider) ensureHostRules(ctx context.Context) error {
-	script, err := workspacenet.HostScript(p.pool, egress.StorageMark)
+	guests, err := p.guestNetworks()
+	if err != nil {
+		return err
+	}
+
+	script, err := workspacenet.HostScript(p.pool, egress.StorageMark, guests)
 	if err != nil {
 		return err
 	}

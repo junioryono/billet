@@ -949,9 +949,10 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 	}
 
 	if len(p.Storage()) > 0 {
-		// THIS GUEST'S OWN NETWORK, which the guard's exclusion must cover; one that
-		// cannot be read refuses, as the attach itself would.
-		gateway, err := h.addrOf(a.Network)
+		// THIS GUEST'S OWN NETWORK, which the guard's exclusion must cover: the one the
+		// attach itself uses, given for a routed guest and read from the device
+		// otherwise; one that cannot be read refuses, as the attach itself would.
+		gateway, err := h.gatewayOf(a)
 		if err != nil {
 			return fmt.Errorf("egress: find the network of %s, which a storage network must not reach: %w", a.Key, err)
 		}
@@ -1857,6 +1858,13 @@ func (h *Host) readFile(key string) (attachmentFile, error) {
 	if (file.Schema != recordSchema && file.Schema != 1) || file.Key != key {
 		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is schema %d for %q", key, file.Schema,
 			file.Key)
+	}
+
+	// A SCHEMA 1 FILE NAMES NO GATEWAY OR UPSTREAM, and one that does is a schema 2 file:
+	// a field the schema it claims does not have is a file this cannot read as it says.
+	if file.Schema == 1 && (file.Gateway != "" || file.Upstream != "") {
+		return attachmentFile{}, fmt.Errorf("egress: the policy file of %s is schema 1 and names a gateway or "+
+			"upstream", key)
 	}
 
 	return file, nil

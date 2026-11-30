@@ -2866,3 +2866,44 @@ func TestParsingTheKernelsListings(t *testing.T) {
 		}
 	}
 }
+
+// A ROUTED GUEST'S STORAGE NETWORK IS MARKED AHEAD OF EVERY REFUSAL BUT ITS OWN SUBNET'S,
+// and the host's addresses, its gateway's subnet and the internal ranges are refused after
+// it; closed, it is reset first instead.
+func TestARoutedGuestsStorageComesAheadOfItsRefusals(t *testing.T) {
+	t.Parallel()
+
+	b := binding{
+		key: guestKey, iface: "bw-7", kind: Routed, gateway: netip.MustParsePrefix("10.77.0.29/30"),
+		mark: 0xb1e70007, port: 42751, listed: true,
+		storage: []netip.Prefix{netip.MustParsePrefix("192.168.40.0/24")},
+		local:   []netip.Addr{netip.MustParseAddr("10.77.0.29"), netip.MustParseAddr("192.0.2.5")},
+	}
+
+	s := attachScript(b)
+	at := -1
+
+	for _, want := range []string{
+		fmt.Sprintf("ip daddr { 192.168.40.0/24 } ip daddr != 10.77.0.28/30 tcp dport { %s } meta mark set %#x accept",
+			StoragePorts, StorageMark),
+		"meta l4proto { tcp, udp } th dport 53 counter name outside_c_" + guestKey + " goto deny_" + guestKey,
+		"ip daddr { 192.0.2.5 } goto deny_" + guestKey,
+		"ip daddr 10.77.0.28/30 goto deny_" + guestKey,
+		"ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } goto deny_" + guestKey,
+		"ip daddr @allow_" + guestKey + " accept",
+	} {
+		i := strings.Index(s, want)
+		if i <= at {
+			t.Fatalf("%q is missing or out of order:\n%s", want, s)
+		}
+
+		at = i
+	}
+
+	b.storageClosed = true
+	if closed := attachScript(b); !strings.Contains(closed, fmt.Sprintf(
+		"ip daddr { 192.168.40.0/24 } ip daddr != 10.77.0.28/30 tcp dport { %s } counter reject with tcp reset",
+		StoragePorts)) || strings.Contains(closed, "meta mark set 0xb1e80000") {
+		t.Errorf("a routed guest's closed storage network is not reset first:\n%s", closed)
+	}
+}

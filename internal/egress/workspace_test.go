@@ -157,6 +157,16 @@ func TestAnEarlierFileReadsAndABrokenOneDoesNot(t *testing.T) {
 		t.Errorf("a schema 3 file read as %v, want it refused", err)
 	}
 
+	// A SCHEMA 1 FILE NAMING WHAT ONLY SCHEMA 2 HAS is not read as it says.
+	for _, field := range []string{`"gateway":"10.77.0.1/30"`, `"upstream":"127.0.0.1:53"`} {
+		write(`{"schema":1,"key":"` + guestKey + `","interface":"bw-7","kind":"routed","network":"bw-7",` +
+			`"listed":true,` + field + `}`)
+
+		if _, err := h.readFile(guestKey); err == nil || !strings.Contains(err.Error(), "schema 1 and names") {
+			t.Errorf("a schema 1 file with %s read as %v, want it refused", field, err)
+		}
+	}
+
 	for field, value := range map[string]string{"gateway": "not-a-prefix", "upstream": "127.0.0.1"} {
 		write(`{"schema":2,"key":"` + guestKey + `","interface":"bw-7","kind":"routed","network":"bw-7",` +
 			`"listed":true,"` + field + `":"` + value + `"}`)
