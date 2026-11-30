@@ -325,6 +325,14 @@ func attachScript(b binding) string {
 		}
 
 		rule("job", "ip daddr %s goto deny_%s", b.gateway.Masked(), b.key)
+
+		// A WORKSPACE REACHES NO INTERNAL RANGE, whatever its list names: the host's own
+		// rules drop it as the guard does a bridge guest's, and refusing it here as well
+		// resets the connect at once and records it as this workspace's refusal.
+		if b.kind == Routed {
+			rule("job", "ip daddr { %s } goto deny_%s", strings.Join(workspacenet.InternalRanges(), ", "), b.key)
+		}
+
 		rule("job", "ip daddr @allow_%s accept", b.key)
 		rule("job", "ip daddr @cidr_%s accept", b.key)
 		rule("job", "goto deny_%s", b.key)

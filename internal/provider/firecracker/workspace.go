@@ -1026,9 +1026,17 @@ func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Insta
 
 		// AND THE ROUTES, judged at a restore, are judged again: an overlay that later
 		// routes the range ahead of the veths takes running workspaces' replies with it.
-		if err := p.checkPoolRoutes(ctx); err != nil {
+		// SAID AS WHAT IT IS: a route that takes the range, or a listing that could not tell,
+		// and nothing at all from a sweep whose own context has ended.
+		switch err := p.checkPoolRoutes(ctx); {
+		case err == nil || ctx.Err() != nil:
+		case errors.Is(err, errRangeRouted):
 			p.log.Error("this host's routes no longer leave the workspace range to its veths, so running "+
 				"workspaces' replies may leave by another route; new workspaces are refused until it is fixed",
+				"error", err)
+		default:
+			p.log.Error("could not tell whether this host's routes still leave the workspace range to its veths; "+
+				"new workspaces are refused while it cannot be told, and this is asked again at the next sweep",
 				"error", err)
 		}
 	}
@@ -1252,6 +1260,10 @@ func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefi
 	return nil
 }
 
+// errRangeRouted says a route was read and does take the workspace range from its veths,
+// apart from a listing that could not tell.
+var errRangeRouted = errors.New("a route takes the workspace range")
+
 // checkPoolRoutes refuses a workspace range that overlaps a route this host has in any
 // table, but a workspace veth's own, and a catch-all no policy rule puts ahead of the
 // veth's route.
@@ -1330,15 +1342,15 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 				continue
 			}
 
-			return fmt.Errorf("firecracker: a policy rule looks in table %s, which routes %s via %s, before the "+
-				"main table holding the workspace veths' routes, so a workspace's replies would leave by it; "+
-				"node.firecracker.workspace_network %s cannot be routed here", bounded(r.Table), dst, bounded(r.Dev),
-				p.pool)
+			return fmt.Errorf("firecracker: %w: a policy rule looks in table %s, which routes %s via %s, before "+
+				"the main table holding the workspace veths' routes, so a workspace's replies would leave by it; "+
+				"node.firecracker.workspace_network %s cannot be routed here", errRangeRouted, bounded(r.Table), dst,
+				bounded(r.Dev), p.pool)
 		}
 
 		if dst.Overlaps(p.pool) {
-			return fmt.Errorf("firecracker: node.firecracker.workspace_network %s overlaps the route to %s via %s, so "+
-				"a workspace's veth would shadow what that route reaches", p.pool, dst, bounded(r.Dev))
+			return fmt.Errorf("firecracker: %w: node.firecracker.workspace_network %s overlaps the route to %s via %s, "+
+				"so a workspace's veth would shadow what that route reaches", errRangeRouted, p.pool, dst, bounded(r.Dev))
 		}
 	}
 

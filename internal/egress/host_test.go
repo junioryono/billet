@@ -488,6 +488,9 @@ func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 		"meta l4proto { tcp, udp } th dport 53 counter name outside_c_" + guestKey + " goto deny_" + guestKey,
 		"ip daddr { 10.0.0.5 } goto deny_" + guestKey,
 		"ip daddr 172.21.0.0/30 goto deny_" + guestKey,
+		// NO INTERNAL RANGE, WHATEVER THE LIST NAMES, before anything the list admits.
+		"ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } goto deny_" +
+			guestKey,
 		"ip daddr @allow_" + guestKey + " accept",
 	} {
 		i := strings.Index(s, want)
@@ -496,6 +499,14 @@ func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 		}
 
 		at = i
+	}
+
+	// A BRIDGE GUEST'S INTERNAL RANGES ARE THE ROLE'S GUARD'S TO REFUSE, by its own list.
+	if bridge := attachScript(binding{
+		key: guestKey, iface: guestTap, kind: BridgePort, gateway: netip.MustParsePrefix("172.20.0.1/24"),
+		mark: 0xb1e70007, port: 42751, listed: true,
+	}); strings.Contains(bridge, "169.254.0.0/16") {
+		t.Errorf("a bridge guest's chain refuses the guard's internal ranges itself:\n%s", bridge)
 	}
 }
 

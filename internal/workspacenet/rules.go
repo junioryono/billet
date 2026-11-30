@@ -27,6 +27,10 @@ const (
 // workspace, which these rules judge. IPv6 never leaves a workspace at all.
 var internalRanges = []string{"10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16"}
 
+// InternalRanges is internalRanges for the egress package, which refuses them in a
+// workspace's own chain too. A copy, so a caller cannot change what the host refuses.
+func InternalRanges() []string { return slices.Clone(internalRanges) }
+
 // ifaceRe keeps what is rendered into a script to what is safe there: a device name
 // billet chose, checked against a shape rather than trusted to be careful.
 var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
@@ -148,10 +152,13 @@ func NamespaceScript(b Binding) (string, error) {
 // through its resolver, whose redirect the egress package makes; and what leaves for
 // anywhere else leaves under the host's address.
 //
-// AND NO WORKSPACE OPENS A CONNECTION INTO AN INTERNAL RANGE, whatever its list names:
-// the host role's guard refuses a bridge guest's forwarded packets to them whatever its
-// list says, and the guard judges bridges, not a veth, so these rules refuse them for a
-// workspace (internalRanges).
+// AND NO WORKSPACE SENDS A PACKET INTO AN INTERNAL RANGE, whatever its list names: the
+// host role's guard refuses a bridge guest's forwarded packets to them whatever its list
+// says, and the guard judges bridges, not a veth, so these rules refuse them for a
+// workspace (internalRanges). EVERY PACKET, NOT ONLY A NEW CONNECTION'S: one opened
+// before these rules were in force, by an earlier build or after a flush, is ended by
+// them too. Nothing a workspace needs goes there: its resolver is the host's input, its
+// DHCP and the relay are inside its namespace, and nothing internal opens one toward it.
 //
 // THE MASQUERADE IS KEYED ON THE RANGE, and a workspace's veth is never its way out.
 func HostScript(pool netip.Prefix) (string, error) {
@@ -173,7 +180,7 @@ func HostScript(pool netip.Prefix) (string, error) {
 	chain(hostTable, "forward", "type filter hook forward priority filter; policy accept;")
 	line("add rule %s forward iifname %s oifname %s counter drop", hostTable, links, links)
 	line("add rule %s forward oifname %s ct state new counter drop", hostTable, links)
-	line("add rule %s forward iifname %s ct state new ip daddr { %s } counter drop", hostTable, links,
+	line("add rule %s forward iifname %s ip daddr { %s } counter drop", hostTable, links,
 		strings.Join(internalRanges, ", "))
 	chain(hostTable, "input", "type filter hook input priority filter; policy accept;")
 	line("add rule %s input iifname %s ct status dnat ct original proto-dst 53 accept", hostTable, links)

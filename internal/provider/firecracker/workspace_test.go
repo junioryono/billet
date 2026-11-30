@@ -34,6 +34,10 @@ type workspaceHost struct {
 	// empty when they are applied, as a flush someone else ran would: listed with
 	// nothing in it, absent from the listing.
 	shortHost, shortInside string
+	// shortHostLater is shortHost from the host rules' second application on, and
+	// hostApplied how many there have been.
+	shortHostLater string
+	hostApplied    int
 	// events is what happened, in order.
 	events []string
 	// netns is the --netns the jailer was given.
@@ -222,7 +226,13 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 				w.inside = applied(t, path, w.shortInside)
 				w.events = append(w.events, "namespace rules")
 			} else {
-				w.host = applied(t, path, w.shortHost)
+				short := w.shortHost
+				if w.hostApplied > 0 && w.shortHostLater != "" {
+					short = w.shortHostLater
+				}
+
+				w.host = applied(t, path, short)
+				w.hostApplied++
 				w.events = append(w.events, "host rules")
 			}
 		}
@@ -2213,12 +2223,13 @@ func TestASweepJudgesTheRoutesAgain(t *testing.T) {
 	h, w, _ := workspaceHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
+	// THE LOG IS SET BEFORE THE RESTORE STARTS THE DHCP that reads it.
+	logged := &lockedBuffer{}
+	h.p.log = slog.New(slog.NewTextHandler(logged, nil))
+
 	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
-
-	logged := &lockedBuffer{}
-	h.p.log = slog.New(slog.NewTextHandler(logged, nil))
 
 	running := []*provider.Instance{{Name: theInstance, Running: true}}
 	h.p.KeepWorkspaces(t.Context(), running)
@@ -2235,5 +2246,47 @@ func TestASweepJudgesTheRoutesAgain(t *testing.T) {
 
 	if !strings.Contains(logged.String(), "no longer leave the workspace range") {
 		t.Errorf("a sweep did not say a route now takes the range from its veths: %s", logged)
+	}
+
+	// A LISTING THAT CANNOT BE READ IS SAID TO BE THAT, never a route that takes the range:
+	// what this sweep adds to the log, which the DHCP goroutine holds too, so it is never
+	// replaced.
+	before := len(logged.String())
+
+	w.mu.Lock()
+	w.routes = `[{"dst":`
+	w.mu.Unlock()
+
+	h.p.KeepWorkspaces(t.Context(), running)
+
+	if got := logged.String()[before:]; !strings.Contains(got, "could not tell whether this host's routes") ||
+		strings.Contains(got, "no longer leave the workspace range") {
+		t.Errorf("a sweep over a listing it could not read said: %s", got)
+	}
+}
+
+// THE HOST'S RULES PROVED AGAIN LAST BEFORE THE JAILER GATE IT: rules that came short at
+// that second proof start no VMM, and the launch is unwound, its veth with it.
+func TestTheHostRulesProvedLastGateTheVMM(t *testing.T) {
+	t.Parallel()
+
+	h, w, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	w.mu.Lock()
+	w.shortHostLater = "inet billet_workspace forward"
+	w.mu.Unlock()
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err == nil ||
+		!strings.Contains(err.Error(), "put the host's rules in force") {
+		t.Fatalf("Restore = %v, want the second proof of the host's rules refused", err)
+	}
+
+	if w.at("jailer") >= 0 {
+		t.Errorf("a VMM was started though the host's rules came short: %q", w.events)
+	}
+
+	if w.at("del bw-0") < 0 {
+		t.Errorf("the veth of a launch refused at the host's rules was left: %q", w.events)
 	}
 }

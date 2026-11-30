@@ -3,6 +3,7 @@
 package firecracker
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -122,17 +123,73 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 	n.mustConnect(t, a.guestNS, netip.AddrPortFrom(realWorkspaceAllowed, 443), "the guest to an address its list admitted")
 	n.mustNotConnect(t, a.guestNS, netip.AddrPortFrom(realWorkspaceHardcoded, 443), "the guest to an address nothing admitted")
 
-	// AN INTERNAL RANGE IS NOT REACHED THOUGH THE LIST NAMES IT, and it is the host's rule
-	// for internal ranges that refuses it: the control is the host's own process reaching
-	// the same listener, and the rule counts the guest's attempt.
+	// AN INTERNAL RANGE IS NOT REACHED THOUGH THE LIST NAMES IT: the workspace's own chain
+	// refuses it at once, a reset and not a timeout, so a connect fails as any refusal of
+	// its list does. The control is the host's own process reaching the same listener.
 	private := netip.AddrPortFrom(realWorkspacePrivate, 443)
 	n.mustConnect(t, "", private, "control: the host to an internal address")
 
+	if err := dialIn(t, a.guestNS, private); !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("the guest to an internal range its list names: %v, want it reset by its chain", err)
+	}
+
+	// AND THE HOST'S RULES REFUSE IT ALONE, with A's list off its veth: a fresh connection
+	// is counted by their rule for internal ranges, and one held from before they were in
+	// force is ended once they are, while one to a public address goes on. Both held ones
+	// are opened with the host's tables gone too (the controls). Everything is put back.
+	verdict := egressVerdict(t, a.link.Host)
+
+	t.Cleanup(func() {
+		lasting := context.WithoutCancel(t.Context())
+
+		if err := n.p.ensureHostRules(lasting); err != nil {
+			t.Errorf("put the host's rules back: %v", err)
+		}
+
+		if now, err := egressVerdictOf(lasting, a.link.Host); err == nil && now == "" {
+			if err := run("nft", "add", "element", "inet", "billet_egress_routed", "guests",
+				fmt.Sprintf("{ %q : %s }", a.link.Host, verdict)); err != nil {
+				t.Errorf("put A's list back on its veth: %v", err)
+			}
+		}
+	})
+
+	sh(t, "nft", "delete", "element", "inet", "billet_egress_routed", "guests", fmt.Sprintf("{ %q }", a.link.Host))
+
 	internal := internalRangesCounter(t)
-	n.mustNotConnect(t, a.guestNS, private, "the guest to an internal range its list names")
+	n.mustNotConnect(t, a.guestNS, private, "the guest to an internal range, past the host's rules alone")
 
 	if got := internalRangesCounter(t); got <= internal {
 		t.Errorf("the host's rule for internal ranges counted %d, then %d: it did not refuse the guest", internal, got)
+	}
+
+	for _, table := range workspacenet.HostTables() {
+		family, name, _ := strings.Cut(table, " ")
+		sh(t, "nft", "delete", "table", family, name)
+	}
+
+	heldPrivate := holdIn(t, a.guestNS, netip.AddrPortFrom(realWorkspacePrivate, realWorkspaceEchoPort))
+	heldPublic := holdIn(t, a.guestNS, netip.AddrPortFrom(realWorkspaceAllowed, realWorkspaceEchoPort))
+
+	if !echoes(heldPrivate, "before") || !echoes(heldPublic, "before") {
+		t.Fatal("control: a connection held with neither the list nor the host's rules did not echo")
+	}
+
+	if err := n.p.ensureHostRules(t.Context()); err != nil {
+		t.Fatalf("put the host's rules back: %v", err)
+	}
+
+	if echoes(heldPrivate, "after") {
+		t.Error("a connection into an internal range opened before the host's rules went on once they were in force")
+	}
+
+	if !echoes(heldPublic, "after") {
+		t.Error("a connection to a public address was ended by putting the host's rules back")
+	}
+
+	if err := run("nft", "add", "element", "inet", "billet_egress_routed", "guests",
+		fmt.Sprintf("{ %q : %s }", a.link.Host, verdict)); err != nil {
+		t.Fatalf("put A's list back on its veth: %v", err)
 	}
 
 	// AND NOTHING OF THE HOST'S BUT ITS RESOLVER.
@@ -182,8 +239,11 @@ var (
 	// realWorkspacePrivate is an internal address the list names by its range, which the
 	// host refuses a workspace whatever its list says, as the guard refuses a bridge guest.
 	realWorkspacePrivate = netip.MustParseAddr("192.168.77.10")
-	realWorkspaceGateway = netip.MustParsePrefix("172.31.0.1/24")
-	realWorkspaceGuest   = netip.MustParseAddr("172.31.0.57")
+	// realWorkspaceEchoPort echoes each line back, for a connection held across a change
+	// of the rules.
+	realWorkspaceEchoPort uint16 = 444
+	realWorkspaceGateway         = netip.MustParsePrefix("172.31.0.1/24")
+	realWorkspaceGuest           = netip.MustParseAddr("172.31.0.57")
 )
 
 const realWorkspaceGuestMAC = "02:00:00:00:00:07"
@@ -447,6 +507,7 @@ func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
 		sh(t, "ip", "-n", "ws-outside", "addr", "add", a.String()+"/32", "dev", "lo")
 		sh(t, "ip", "route", "add", a.String()+"/32", "via", "192.0.2.2")
 		listenIn(t, "ws-outside", netip.AddrPortFrom(a, 443), "outside")
+		echoIn(t, "ws-outside", netip.AddrPortFrom(a, realWorkspaceEchoPort))
 	}
 
 	// A PEER ON THE PHYSICAL NETWORK, which routes to the workspace range through the host.
@@ -903,6 +964,76 @@ func listenIn(t *testing.T, ns string, at netip.AddrPort, say string) {
 			_ = conn.Close()
 		}
 	}()
+}
+
+// echoIn echoes every line each connection on at sends, from a socket made in the named
+// namespace, until the test ends.
+func echoIn(t *testing.T, ns string, at netip.AddrPort) {
+	t.Helper()
+
+	var (
+		l   net.Listener
+		err error
+	)
+
+	inNamed(t, ns, func() { l, err = (&net.ListenConfig{}).Listen(t.Context(), "tcp4", at.String()) })
+
+	if err != nil {
+		t.Fatalf("listen on %s in %q: %v", at, ns, err)
+	}
+
+	t.Cleanup(func() { _ = l.Close() })
+
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+
+			go func() {
+				defer conn.Close()
+
+				_, _ = io.Copy(conn, conn) //nolint:errcheck // a client that left ends its copy
+			}()
+		}
+	}()
+}
+
+// holdIn opens a connection to to from a socket made in the named namespace, and closes
+// it when the test ends.
+func holdIn(t *testing.T, ns string, to netip.AddrPort) net.Conn {
+	t.Helper()
+
+	var (
+		conn net.Conn
+		err  error
+	)
+
+	inNamed(t, ns, func() { conn, err = (&net.Dialer{Timeout: 2 * time.Second}).Dial("tcp4", to.String()) })
+
+	if err != nil {
+		t.Fatalf("control: hold a connection to %s from %q: %v", to, ns, err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return conn
+}
+
+// echoes reports whether a line written on conn comes back within two seconds.
+func echoes(conn net.Conn, line string) bool {
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return false
+	}
+
+	if _, err := io.WriteString(conn, line+"\n"); err != nil {
+		return false
+	}
+
+	got, err := bufio.NewReader(conn).ReadString('\n')
+
+	return err == nil && got == line+"\n"
 }
 
 // serveDNS answers allowed.test with realWorkspaceAllowed on at, and every other name
