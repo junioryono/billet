@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 const (
@@ -41,7 +43,12 @@ type fakeNft struct {
 	// storageSet answers its storage_v4 set, which is absent when it is empty.
 	guardForward string
 	storageSet   string
-	guests       string
+	// guardTable answers a listing of the guard's whole table, which is absent when it
+	// is empty, as nft answers for a missing table.
+	guardTable string
+	guests     string
+	// routedGuests answers a listing of the routed table's guests map, when set.
+	routedGuests string
 	// owners and replies answer listings of those maps, with none empty.
 	owners, replies string
 	jobs            string
@@ -95,6 +102,12 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte,
 		return []byte(f.guardForward), nil
 	case strings.Contains(call, "chain inet billet_guard input"), strings.Contains(call, "chain inet billet_guard forward"):
 		return []byte(f.guard), nil
+	case strings.Contains(call, "list table inet billet_guard"):
+		if f.guardTable == "" {
+			return nil, errors.New("Error: No such file or directory")
+		}
+
+		return []byte(f.guardTable), nil
 	case strings.Contains(call, "set inet billet_guard storage_v4"):
 		if f.storageSet == "" {
 			return nil, errors.New("Error: No such file or directory")
@@ -111,6 +124,8 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte,
 		return []byte(f.jobs), nil
 	case strings.Contains(call, "list map bridge billet_egress guests"):
 		return []byte(f.guests), nil
+	case strings.Contains(call, "list map inet billet_egress_routed guests") && f.routedGuests != "":
+		return []byte(f.routedGuests), nil
 	case strings.Contains(call, "list map ip billet_egress_nat owners") && f.owners != "":
 		return []byte(f.owners), nil
 	case strings.Contains(call, "list map bridge billet_egress replies") && f.replies != "":
@@ -288,9 +303,10 @@ func TestPreparingLeavesTheTablesAsTheyShouldBe(t *testing.T) {
 	preparedHost(t, f)
 
 	got := f.allScripts()
-	if len(got) != 2 || !strings.HasPrefix(got[0], "-c -f -\n") || !strings.Contains(got[0], "add table bridge billet_egress") ||
-		!strings.HasPrefix(got[1], "-f -\n") || !strings.Contains(got[1], "add table bridge billet_egress") {
-		t.Fatalf("scripts = %q, want the dry run of tables and a guest, then the tables", got)
+	if len(got) != 3 || !strings.HasPrefix(got[0], "-c -f -\n") || !strings.Contains(got[0], "add table bridge billet_egress") ||
+		!strings.HasPrefix(got[1], "-c -f -\n") ||
+		!strings.HasPrefix(got[2], "-f -\n") || !strings.Contains(got[2], "add table bridge billet_egress") {
+		t.Fatalf("scripts = %q, want a dry run of tables and each kind of guest, then the tables", got)
 	}
 
 	lines := strings.Split(baseScript(), "\n")
@@ -453,14 +469,17 @@ func TestAListedGuestsRulesAreInTheOrderThePolicyNeeds(t *testing.T) {
 	}
 }
 
-// A ROUTED GUEST IS THE SAME POLICY ON ANOTHER HOOK, which is the whole of what #510
-// needs from this package: same rules, its own table, no bridge-only matches.
+// A ROUTED GUEST IS THE SAME POLICY ON ANOTHER HOOK, its own table and no bridge-only
+// matches, BUT A WORKSPACE IS OFFERED NOTHING OF THE HOST'S BUT ITS RESOLVER (#510): the
+// role's guard judges bridges only, so its gateway and the host's other addresses are
+// refused, in that order after DNS.
 func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 	t.Parallel()
 
 	s := attachScript(binding{
 		key: guestKey, iface: "veth7", kind: Routed, gateway: netip.MustParsePrefix("172.21.0.1/30"),
 		mark: 0xb1e70007, port: 42751, listed: true,
+		local: []netip.Addr{netip.MustParseAddr("172.21.0.1"), netip.MustParseAddr("10.0.0.5")},
 	})
 
 	for _, want := range []string{
@@ -474,10 +493,42 @@ func TestARoutedGuestIsTheSamePolicyOnAnotherHook(t *testing.T) {
 		}
 	}
 
-	for _, refused := range []string{"ether type", "bridge billet_egress", "add element inet billet_egress_routed cidr_"} {
+	for _, refused := range []string{
+		"ether type", "bridge billet_egress", "add element inet billet_egress_routed cidr_",
+		// NO ACCEPT OF THE HOST'S, WHICH NOTHING ELSE WOULD JUDGE.
+		"ip daddr 172.21.0.1 accept", "ip daddr { 10.0.0.5 } accept",
+	} {
 		if strings.Contains(s, refused) {
 			t.Errorf("the script holds %q:\n%s", refused, s)
 		}
+	}
+
+	at := -1
+
+	for _, want := range []string{
+		"ip daddr 172.21.0.1 meta l4proto { tcp, udp } th dport 53 meta mark set 0xb1e70007 accept",
+		"meta l4proto { tcp, udp } th dport 53 counter name outside_c_" + guestKey + " goto deny_" + guestKey,
+		"ip daddr { 10.0.0.5 } goto deny_" + guestKey,
+		"ip daddr 172.21.0.0/30 goto deny_" + guestKey,
+		// NO INTERNAL RANGE, WHATEVER THE LIST NAMES, before anything the list admits.
+		"ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } goto deny_" +
+			guestKey,
+		"ip daddr @allow_" + guestKey + " accept",
+	} {
+		i := strings.Index(s, want)
+		if i <= at {
+			t.Fatalf("%q is missing or out of order:\n%s", want, s)
+		}
+
+		at = i
+	}
+
+	// A BRIDGE GUEST'S INTERNAL RANGES ARE THE ROLE'S GUARD'S TO REFUSE, by its own list.
+	if bridge := attachScript(binding{
+		key: guestKey, iface: guestTap, kind: BridgePort, gateway: netip.MustParsePrefix("172.20.0.1/24"),
+		mark: 0xb1e70007, port: 42751, listed: true,
+	}); strings.Contains(bridge, "169.254.0.0/16") {
+		t.Errorf("a bridge guest's chain refuses the guard's internal ranges itself:\n%s", bridge)
 	}
 }
 
@@ -1830,7 +1881,7 @@ func enforcingEntries(call string, mark uint32) []string {
 		}
 	}
 
-	for chain, n := range countRules(baseScript() + attachScript(guestRules(mark))) {
+	for chain, n := range workspacenet.ScriptRules(baseScript() + attachScript(guestRules(mark))) {
 		if name, ours := strings.CutPrefix(chain, table); ours {
 			for range n {
 				entries = append(entries, `{"rule":{"chain":"`+name+`"}}`)
@@ -2823,5 +2874,46 @@ func TestParsingTheKernelsListings(t *testing.T) {
 		if bad() == nil {
 			t.Errorf("%s was read", name)
 		}
+	}
+}
+
+// A ROUTED GUEST'S STORAGE NETWORK IS MARKED AHEAD OF EVERY REFUSAL BUT ITS OWN SUBNET'S,
+// and the host's addresses, its gateway's subnet and the internal ranges are refused after
+// it; closed, it is reset first instead.
+func TestARoutedGuestsStorageComesAheadOfItsRefusals(t *testing.T) {
+	t.Parallel()
+
+	b := binding{
+		key: guestKey, iface: "bw-7", kind: Routed, gateway: netip.MustParsePrefix("10.77.0.29/30"),
+		mark: 0xb1e70007, port: 42751, listed: true,
+		storage: []netip.Prefix{netip.MustParsePrefix("192.168.40.0/24")},
+		local:   []netip.Addr{netip.MustParseAddr("10.77.0.29"), netip.MustParseAddr("192.0.2.5")},
+	}
+
+	s := attachScript(b)
+	at := -1
+
+	for _, want := range []string{
+		fmt.Sprintf("ip daddr { 192.168.40.0/24 } ip daddr != 10.77.0.28/30 tcp dport { %s } meta mark set %#x accept",
+			StoragePorts, StorageMark),
+		"meta l4proto { tcp, udp } th dport 53 counter name outside_c_" + guestKey + " goto deny_" + guestKey,
+		"ip daddr { 192.0.2.5 } goto deny_" + guestKey,
+		"ip daddr 10.77.0.28/30 goto deny_" + guestKey,
+		"ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } goto deny_" + guestKey,
+		"ip daddr @allow_" + guestKey + " accept",
+	} {
+		i := strings.Index(s, want)
+		if i <= at {
+			t.Fatalf("%q is missing or out of order:\n%s", want, s)
+		}
+
+		at = i
+	}
+
+	b.storageClosed = true
+	if closed := attachScript(b); !strings.Contains(closed, fmt.Sprintf(
+		"ip daddr { 192.168.40.0/24 } ip daddr != 10.77.0.28/30 tcp dport { %s } counter reject with tcp reset",
+		StoragePorts)) || strings.Contains(closed, "meta mark set 0xb1e80000") {
+		t.Errorf("a routed guest's closed storage network is not reset first:\n%s", closed)
 	}
 }

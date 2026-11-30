@@ -649,10 +649,16 @@ func TestRealEgress(t *testing.T) { //nolint:paralleltest // it owns the namespa
 				t.Fatal("a resolver other than the node's answered over UDP")
 			}
 
-			// THE HOST'S OTHER ADDRESSES ARE THE GUARD'S TO JUDGE: A SERVICE IT ADMITS IS
-			// REACHED, AS A GUEST ON THE OTHER BRIDGE REACHES THE NODE'S CACHE, AND THE
-			// HOST'S OTHER DNS IS NOT A WAY AROUND THE RESOLVER.
-			n.mustConnect(n.other, guestCachePort)
+			// A BRIDGE GUEST'S PACKETS TO THE HOST'S OTHER ADDRESSES ARE THE GUARD'S TO JUDGE:
+			// A SERVICE IT ADMITS IS REACHED, AS A GUEST ON THE OTHER BRIDGE REACHES THE NODE'S
+			// CACHE. A WORKSPACE'S ARE REFUSED, since the guard judges bridges only (#510).
+			// EITHER WAY THE HOST'S OTHER DNS IS NOT A WAY AROUND THE RESOLVER.
+			if kind == BridgePort {
+				n.mustConnect(n.other, guestCachePort)
+			} else {
+				n.mustBeRefused(n.other, guestCachePort)
+			}
+
 			n.mustBeRefused(n.other, upstreamDNSPort)
 
 			// IPv6 IS REFUSED AND COUNTED, NEVER UNWATCHED.
@@ -692,6 +698,9 @@ func TestRealEgress(t *testing.T) { //nolint:paralleltest // it owns the namespa
 				{Addr: n.other, Protocol: "tcp", Port: upstreamDNSPort},
 				{Addr: realOutside, Protocol: "tcp", Port: 53},
 				{Addr: realOutside, Protocol: "udp", Port: 53},
+			}
+			if kind == Routed {
+				wantDenied = append(wantDenied, Denied{Addr: n.other, Protocol: "tcp", Port: guestCachePort})
 			}
 			for _, want := range wantDenied {
 				if !slices.ContainsFunc(rec.Denied, func(d Denied) bool {

@@ -22,6 +22,9 @@ type egressKernel struct {
 	refuse   func(script string) error
 	onScript func(script string)
 	networks []string
+	// guardTable is a listing of the guard's whole table; empty, it is one with no
+	// storage network, and "-" is a table that is not there.
+	guardTable string
 }
 
 func (k *egressKernel) run(_ context.Context, script string, args ...string) ([]byte, error) {
@@ -49,6 +52,13 @@ func (k *egressKernel) run(_ context.Context, script string, args ...string) ([]
 	}
 
 	switch {
+	// NO STORAGE NETWORK, as nft answers for a guard the role gave none.
+	case strings.Contains(call, "list table inet billet_guard") && k.guardTable == "-":
+		return nil, errors.New("Error: No such file or directory")
+	case strings.Contains(call, "list table inet billet_guard") && k.guardTable != "":
+		return []byte(k.guardTable), nil
+	case strings.Contains(call, "list table inet billet_guard"):
+		return []byte(`{"nftables":[{"table":{"family":"inet","name":"billet_guard"}}]}`), nil
 	case strings.Contains(call, "billet_guard"):
 		return []byte(`{"nftables":[{"rule":{"comment":"` + egress.GuardRuleComment + `"}}]}`), nil
 	case strings.Contains(call, "list map"):

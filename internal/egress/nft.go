@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 const (
@@ -230,7 +232,9 @@ type binding struct {
 //     have the host send its bytes anywhere.
 //   - DNS to the gateway is marked for its redirect, and is the only DNS it gets.
 //   - Anything else to the gateway is the host's, and the role's guard judges it
-//     by port as it does every guest's.
+//     by port as it does every guest's. A workspace's (Routed) is refused: the guard
+//     judges bridges only, so the host offers a workspace nothing but its resolver,
+//     and its other addresses are refused for a workspace too.
 //   - DNS to anywhere else is an outside resolver, and refused whatever the list
 //     says of its address: a prefix must not be a way around the resolver, and
 //     neither may another bridge's dnsmasq, which the guard would admit.
@@ -348,14 +352,36 @@ func attachScript(b binding) string {
 			}
 		}
 
-		rule("job", "ip daddr %s accept", gateway)
+		// A WORKSPACE IS OFFERED NOTHING OF THE HOST'S BUT ITS RESOLVER, and its storage
+		// network's daemons by the mark above. A bridge guest's
+		// packets to the host are the role's guard's to judge by port, and the guard names
+		// bridges: a workspace's veth is no bridge, so nothing would judge them. Its gateway
+		// falls to the refusal of its own subnet below, and the host's other addresses are
+		// refused here.
+		if b.kind == BridgePort {
+			rule("job", "ip daddr %s accept", gateway)
+		}
+
 		rule("job", "meta l4proto { tcp, udp } th dport 53 counter name outside_c_%s goto deny_%s", b.key, b.key)
 
 		if others := otherAddresses(b); len(others) > 0 {
-			rule("job", "ip daddr { %s } accept", strings.Join(others, ", "))
+			verdict := "accept"
+			if b.kind == Routed {
+				verdict = "goto deny_" + b.key
+			}
+
+			rule("job", "ip daddr { %s } %s", strings.Join(others, ", "), verdict)
 		}
 
 		rule("job", "ip daddr %s goto deny_%s", b.gateway.Masked(), b.key)
+
+		// A WORKSPACE REACHES NO INTERNAL RANGE, whatever its list names: the host's own
+		// rules drop it as the guard does a bridge guest's, and refusing it here as well
+		// resets the connect at once and records it as this workspace's refusal.
+		if b.kind == Routed {
+			rule("job", "ip daddr { %s } goto deny_%s", strings.Join(workspacenet.InternalRanges(), ", "), b.key)
+		}
+
 		rule("job", "ip daddr @allow_%s accept", b.key)
 		rule("job", "ip daddr @cidr_%s accept", b.key)
 		rule("job", "goto deny_%s", b.key)
@@ -695,19 +721,6 @@ func parseRuleTable(out []byte) (ruleTable, error) {
 	return t, nil
 }
 
-// countRules is how many rules a script puts in each chain, by "family table chain".
-func countRules(script string) map[string]int {
-	out := map[string]int{}
-
-	for line := range strings.SplitSeq(script, "\n") {
-		if fields := strings.Fields(line); len(fields) > 4 && fields[0] == "add" && fields[1] == "rule" {
-			out[strings.Join(fields[2:5], " ")]++
-		}
-	}
-
-	return out
-}
-
 // heldRules is what the three tables hold.
 type heldRules struct {
 	bridge, routed, nat ruleTable
@@ -730,7 +743,7 @@ func (h heldRules) of(table string) ruleTable {
 // has lost the one rule that refuses, refuses nothing. It does not read the rules' text, so
 // a rule rewritten in place by hand reads as whole.
 func (h heldRules) enforces(b binding) bool {
-	for chain, want := range countRules(baseScript() + attachScript(b)) {
+	for chain, want := range workspacenet.ScriptRules(baseScript() + attachScript(b)) {
 		fields := strings.Fields(chain)
 		if h.of(fields[0] + " " + fields[1]).rules[fields[2]] != want {
 			return false
@@ -763,7 +776,8 @@ func (h heldRules) keepsOff(key, iface string, kind Kind, mark uint32) bool {
 
 	// EITHER IT WAS CLOSED, OR ITS LIST'S CHAIN STILL ENDS IN A REFUSAL: emptied, what that chain
 	// sends to it falls through to accept.
-	closed := guests.rules["job_"+key] == countRules(closedScript(key, iface, kind))[kind.table()+" job_"+key]
+	closedRules := workspacenet.ScriptRules(closedScript(key, iface, kind))
+	closed := guests.rules["job_"+key] == closedRules[kind.table()+" job_"+key]
 	held = held && (closed || guests.rules["deny_"+key] > 0)
 
 	if kind != BridgePort {

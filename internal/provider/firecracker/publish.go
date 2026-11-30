@@ -207,6 +207,16 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	record.DriveSlots = shape.DriveSlots
 
+	// THE GUEST'S NETWORK, which a fork resumes holding and a workspace's namespace
+	// recreates. Read from the host's records, never the guest; a capture that cannot
+	// read it publishes a golden no workspace can be restored from, and says so.
+	if network, err := p.goldenNet(res); err != nil {
+		p.log.Warn("captured a golden without its network, so it restores on a bridge and never as a workspace",
+			"runner", id, "error", err)
+	} else {
+		record.Network = network
+	}
+
 	// THE NAME FREE, BEFORE THE GUEST IS PAUSED: PublishRoot refuses a name a reclaim
 	// retired, for good, and finding that out after the pause would have stopped the
 	// guest for nothing.
