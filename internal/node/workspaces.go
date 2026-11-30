@@ -415,11 +415,14 @@ func (r *Runner) workspaceLaunch(
 		return err
 	}
 
-	// WHETHER IT ALREADY RUNS IS ASKED FIRST: a refusal below may claim nothing
-	// started only for a compute the provider finds no instance of.
-	started, err := r.alreadyStarted(ctx, name)
+	// WHETHER AN INSTANCE IS THERE IS ASKED FIRST: a refusal below may claim nothing
+	// started only for a compute the provider finds no instance of. One there and not
+	// running is not refused here: the provider reconciles it (a fork whose VMM ended
+	// is torn down on proof, its checkout kept), and only then can nothing started be
+	// said of it.
+	_, started, err := r.provider.Find(ctx, name)
 	if err != nil {
-		return err
+		return fmt.Errorf("find %s: %w", name, err)
 	}
 
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")

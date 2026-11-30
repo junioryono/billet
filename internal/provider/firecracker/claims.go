@@ -481,6 +481,10 @@ type resources struct {
 	// checkout, recorded only after it answered: the device node is renamed into the
 	// slot before the PATCH, so the slot alone proves nothing.
 	CheckoutDevice string `json:"checkout_device,omitempty"`
+	// Released is a restore's guest released from the hold its golden was captured
+	// at, recorded once the release was answered: a VMM that runs proves only that its
+	// load was resumed, and a node that died between the two leaves its guest held.
+	Released bool `json:"released,omitempty"`
 }
 
 // claimResources takes everything the host allocates for one microVM and records it

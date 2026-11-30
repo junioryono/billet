@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -182,17 +185,23 @@ func (p *Provider) LaunchWorkspace(
 			return nil, err
 		}
 	} else if !inst.Running {
-		// A FORK THAT IS NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT: Find answers not
-		// running only for a VMM proved gone or one not executing its guest (paused, as a
-		// restore cut short between its load and its resume leaves one), so nothing of
-		// the guest's is being written, and a fork left so would be asked to launch again
-		// for ever. Its end proved, the caller can say nothing started.
-		if _, err := p.Destroy(context.WithoutCancel(ctx), spec.Name); err != nil {
+		// A FORK THAT IS NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT, rather than asked
+		// to launch for ever, but only on what its VMM answers under the teardown's own
+		// hold of the lease's lock (destroyNotExecuting): Find's "not running" was read
+		// without it, while a launch in another node process may have been between its
+		// load and its resume. One running by then is finished like any other.
+		err := p.destroyNotExecuting(context.WithoutCancel(ctx), spec.Name)
+
+		switch {
+		case errors.Is(err, errExecutingNow):
+			inst = &Instance{ID: spec.Name, Name: spec.Name, Running: true}
+		case err != nil:
 			return nil, fmt.Errorf("firecracker: %s exists and is not running, and could not be torn down: %w",
 				spec.Name, err)
+		default:
+			return nil, fmt.Errorf("firecracker: %s was not executing, and was torn down, its checkout kept",
+				spec.Name)
 		}
-
-		return nil, fmt.Errorf("firecracker: %s had ended, and was torn down, its checkout kept", spec.Name)
 	}
 
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume); err != nil {
@@ -207,6 +216,10 @@ func (p *Provider) LaunchWorkspace(
 
 	return inst, nil
 }
+
+// errNeverReleased refuses to finish a fork whose release from its hold was never
+// recorded.
+var errNeverReleased = errors.New("its guest was never recorded released from its hold")
 
 // errAttachedSince refuses the end of a fork whose checkout a concurrent launch attached
 // after the failed one read its record.
@@ -224,6 +237,40 @@ func (p *Provider) destroyNeverAttached(ctx context.Context, name string) error 
 
 		if res.CheckoutDevice != "" {
 			return errAttachedSince
+		}
+
+		return nil
+	})
+}
+
+// errExecutingNow refuses the teardown of a fork whose VMM answers that it runs its guest.
+var errExecutingNow = errors.New("its VMM runs its guest now, so it is not torn down")
+
+// destroyNotExecuting ends a fork only while its VMM, asked under the same hold of the
+// lease's lock as the teardown, proves its guest is not executing: a process proved
+// exited, or a VMM of this jail that answers it is paused or not started. A VMM that
+// answers it runs is errExecutingNow; one that does not answer and whose process is not
+// proved exited is could-not-tell (a gone socket is not an exited process).
+func (p *Provider) destroyNotExecuting(ctx context.Context, name string) error {
+	return p.destroyGuarded(ctx, name, func(j jail) error {
+		res, err := resourcesOf(j)
+		if err != nil {
+			return err
+		}
+
+		// AS runState ASKS: whose VMM answers is checked, and a socket nothing answers
+		// on permits only with the process proved exited.
+		info, err := p.apiAs(j.socket(), res.UID).info(ctx)
+
+		switch {
+		case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmExited(j):
+			return nil
+		case err != nil:
+			return fmt.Errorf("firecracker: %s did not answer and is not proved exited: %w", j.id, err)
+		case info.ID != j.id:
+			return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
+		case info.State == stateRunning:
+			return errExecutingNow
 		}
 
 		return nil
@@ -265,12 +312,24 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
 	case res.Checkout != "" && res.Checkout != volume:
 		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
+	case res.CheckoutDevice == "" && !res.Released:
+		// A GUEST NEVER RECORDED RELEASED MAY WAIT AT ITS HOLD FOR EVER, and would never
+		// read what it is told; never attached, it is ended and restored afresh.
+		return errNeverReleased
 	}
 
 	device := res.CheckoutDevice
 
 	if device == "" || !p.slotHolds(j.volumePath(checkoutSlot), device) {
-		if device, err = p.mapCheckout(ctx, volumes, j, &res, volume); err != nil {
+		unlockCheckout, err := p.lockCheckout(ctx, volume)
+		if err != nil {
+			return err
+		}
+
+		device, err = p.mapCheckout(ctx, volumes, j, &res, volume)
+		unlockCheckout()
+
+		if err != nil {
 			return err
 		}
 	}
@@ -425,11 +484,47 @@ func (p *Provider) releaseCheckout(ctx context.Context, res resources) error {
 		return fmt.Errorf("firecracker: the checkout %s cannot be unmapped: %w", res.Checkout, err)
 	}
 
+	unlock, err := p.lockCheckout(ctx, res.Checkout)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if err := volumes.UnmapWorkspaceVolume(ctx, res.Checkout, p.owner); err != nil {
 		return fmt.Errorf("firecracker: unmap the checkout %s: %w", res.Checkout, err)
 	}
 
 	return nil
+}
+
+// lockCheckout holds one checkout's lock across every process on this host, taken
+// after the lease's lock where both are held. TWO LEASES CAN NAME ONE CHECKOUT (a
+// launch of a workspace's next compute while its last one's teardown runs), and rbd
+// resolves an unmap's image name to a device number in userspace before it writes it
+// (measured 2026-11-30): two unmaps of one image at once could both read one number,
+// and the second take whatever image the kernel gave that number to in between. Held
+// around every map, unmap and discard of the checkout, each reads the kernel's table
+// only after the last let go. Striped like the lease locks, so nothing accumulates.
+func (p *Provider) lockCheckout(ctx context.Context, volume string) (func(), error) {
+	stripes := filepath.Join(p.cfg.ChrootBase, ".billet-checkout-locks")
+	if err := os.MkdirAll(stripes, 0o700); err != nil {
+		return nil, fmt.Errorf("firecracker: create the checkout lock directory: %w", err)
+	}
+
+	lock, err := p.flockLifecycle(ctx, checkoutLockPath(stripes, volume), unix.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+
+	return func() { _ = lock.Close() }, nil
+}
+
+// checkoutLockPath is the stripe volume's lock is kept in, under stripes.
+func checkoutLockPath(stripes, volume string) string {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(volume))
+
+	return filepath.Join(stripes, strconv.Itoa(int(hash.Sum32()%leaseLockStripes))+".lock")
 }
 
 // DiscardWorkspace removes a destroyed workspace's checkout volume. Generations are
@@ -448,6 +543,12 @@ func (p *Provider) DiscardWorkspace(ctx context.Context, workspace, volume strin
 	if err != nil {
 		return err
 	}
+
+	unlock, err := p.lockCheckout(ctx, volume)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	if err := volumes.DiscardWorkspaceVolume(ctx, volume, p.owner); err != nil {
 		return fmt.Errorf("firecracker: discard workspace %s's volume: %w", workspace, err)

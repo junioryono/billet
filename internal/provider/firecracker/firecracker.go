@@ -1776,7 +1776,24 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 		return nil, err
 	}
 
-	return p.restoreInto(ctx, api, spec, res.Tap)
+	inst, err := p.restoreInto(ctx, api, spec, res.Tap)
+	if err != nil {
+		return nil, err
+	}
+
+	// UNDER THE LEASE'S LOCK THE START HOLDS, read again rather than taken from res.
+	recorded, err := resourcesOf(j)
+	if err != nil {
+		return nil, err
+	}
+
+	recorded.Released = true
+
+	if err := p.writeResources(j, recorded); err != nil {
+		return nil, err
+	}
+
+	return inst, nil
 }
 
 // startVMM runs the jailer, which chroots, drops privileges and execs the VMM, in the

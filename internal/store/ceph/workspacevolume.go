@@ -369,11 +369,13 @@ func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name, deployment stri
 	}
 
 	// BY THE IMAGE'S NAME, NEVER A DEVICE NUMBER: between the table's read and an unmap
-	// another teardown could unmap a device and the kernel give its number to another
-	// image, whose mapping an unmap by number would take. The kernel resolves a name to
-	// this image's mappings alone, one an unmap, so it is asked once a mapping read;
-	// one another teardown let go of first answers that nothing is mapped, and the
-	// table read after says what is left.
+	// (retries and their pauses included) another teardown could unmap a device and the
+	// kernel give its number to another image, whose mapping an unmap by number would
+	// take. rbd resolves a name itself, measured on ubuntu-01 on 2026-11-30: it reads
+	// /sys/bus/rbd/devices and writes the one id it found to remove_single_major, one
+	// mapping a call ("mapped more than once, unmapping /dev/rbdN only"), and exits 22
+	// when nothing is mapped. So the window is narrowed to rbd's own read and write, not
+	// closed; it is asked once a mapping read, and the table read after says what is left.
 	var unmapErrs []error
 
 	for range mapped {

@@ -255,3 +255,82 @@ func TestTheWorkspaceBranchComesBeforeAnythingOfAJob(t *testing.T) {
 		}
 	}
 }
+
+// THE AGENT'S OWN remint, EXECUTED: a fresh token is asked for with a PUT carrying the
+// 21600 s lifetime, and it replaces the one every later fetch sends; a service that does
+// not answer leaves the old token and the agent running, since a wait must outlive it.
+func TestTheAgentsRemintReplacesTheTokenOnlyWithAFreshOne(t *testing.T) {
+	t.Parallel()
+
+	body := guestAgentBody(t)
+
+	_, rest, found := strings.Cut(body, "\nremint() {\n")
+	if !found {
+		t.Fatal("the agent no longer defines remint")
+	}
+
+	fn, _, found := strings.Cut(rest, "\n}\n")
+	if !found {
+		t.Fatal("remint has no end")
+	}
+
+	for _, tc := range []struct {
+		name      string
+		answers   bool
+		wantToken string
+	}{
+		{name: "the service answers", answers: true, wantToken: "fresh-token"},
+		{name: "the service does not answer", wantToken: "old-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			asked := filepath.Join(dir, "asked")
+
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			curl := "#!/bin/bash\nprintf '%s\\n' \"$@\" >\"$ASKED\"\n" +
+				"if [ \"$ANSWERS\" = 1 ]; then printf fresh-token; exit 0; fi\nexit 7\n"
+			if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(curl), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			script := "set -euo pipefail\nMMDS=169.254.169.254\ntoken=old-token\nremint() {\n" + fn +
+				"\n}\nremint\nprintf '%s' \"$token\"\n"
+
+			answers := "0"
+			if tc.answers {
+				answers = "1"
+			}
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "ASKED="+asked, "ANSWERS="+answers)
+
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("remint ended the agent: %v", err)
+			}
+
+			if string(out) != tc.wantToken {
+				t.Errorf("after remint the token is %q, want %q", out, tc.wantToken)
+			}
+
+			raw, err := os.ReadFile(asked)
+			if err != nil {
+				t.Fatalf("remint never asked the service: %v", err)
+			}
+
+			args := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			for _, want := range []string{"PUT", "http://169.254.169.254/latest/api/token",
+				"X-metadata-token-ttl-seconds: 21600"} {
+				if !slices.Contains(args, want) {
+					t.Errorf("remint asked curl %q, which lacks %q", args, want)
+				}
+			}
+		})
+	}
+}

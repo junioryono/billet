@@ -21,6 +21,9 @@ type launchingHost struct {
 
 	mu       sync.Mutex
 	launched []provider.Spec
+	// tearsDown ends a launch of an instance that is there and not running, as the
+	// firecracker provider does on proof, and answers its error.
+	tearsDown bool
 }
 
 var errUnused = errors.New("not reached by these tests")
@@ -34,6 +37,12 @@ func (h *launchingHost) LaunchWorkspace(
 	defer h.mu.Unlock()
 
 	h.launched = append(h.launched, spec)
+
+	if inst, ok := h.live[spec.Name]; ok && !inst.Running && h.tearsDown {
+		delete(h.live, spec.Name)
+
+		return nil, errors.New("it was not executing, and was torn down")
+	}
 
 	return &provider.Instance{ID: spec.Name, Name: spec.Name, Running: true}, nil
 }
@@ -160,5 +169,31 @@ func TestALaunchOfARunningWorkspaceIsAskedToFinish(t *testing.T) {
 
 	if len(host.specs()) != 1 {
 		t.Fatalf("a running workspace's launch asked the backend %d times, want once", len(host.specs()))
+	}
+}
+
+// A LAUNCH OF A WORKSPACE THERE AND NOT RUNNING IS THE BACKEND'S TO RECONCILE, never
+// refused before it: the backend tears it down on proof, and only then is nothing
+// started said, from a Find that no longer finds it.
+func TestALaunchOfAStoppedWorkspaceIsReconciledByTheBackend(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	name := provider.InstanceName(cmd.Compute)
+
+	r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name}})
+	host.tearsDown = true
+
+	var out nodeapi.WorkspaceResult
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+		t.Fatal("the launch of a stopped workspace succeeded")
+	}
+
+	if len(host.specs()) != 1 {
+		t.Fatalf("a stopped workspace's launch asked the backend %d times, want once", len(host.specs()))
+	}
+
+	if !out.NothingStarted {
+		t.Error("the backend tore the stopped workspace down and nothing started was not said")
 	}
 }

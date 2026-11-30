@@ -73,6 +73,9 @@ type fakeVMM struct {
 	// many PATCHes of a drive still to come fail.
 	onPatch          func()
 	failDrivePatches int
+	// afterInfo runs once GET / is answered, holding mu, so a test can move the state
+	// between one question and the next.
+	afterInfo func()
 	// vcpus and memMiB are the guest shape it reports, as a loaded snapshot set it.
 	vcpus  int
 	memMiB int64
@@ -152,6 +155,10 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]string{
 			"id": v.id, "state": v.state, "vmm_version": "1.16.1", "app_name": "Firecracker",
 		})
+
+		if v.afterInfo != nil {
+			v.afterInfo()
+		}
 
 		return
 	}

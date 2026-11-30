@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -924,7 +927,7 @@ func TestAForkFoundNotExecutingIsTornDown(t *testing.T) {
 	vmm.stop()
 
 	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
-		!strings.Contains(err.Error(), "torn down") {
+		!strings.Contains(err.Error(), "was not executing, and was torn down") {
 		t.Fatalf("a launch of a fork whose VMM ended = %v, want it torn down", err)
 	}
 
@@ -1035,5 +1038,148 @@ func TestAFailedLaunchWhoseRecordWillNotReadEndsNothing(t *testing.T) {
 
 	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
 		t.Fatalf("after the failed launch the fork is found %t (%v), want it running", found, err)
+	}
+}
+
+// A FORK FOUND NOT EXECUTING IS JUDGED AGAIN UNDER THE TEARDOWN'S HOLD OF THE LOCK: one
+// paused then is torn down, and one a launch elsewhere resumed in between is finished,
+// never ended, since its guest may already be writing its checkout.
+func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		resumed bool
+	}{
+		{name: "still paused"},
+		{name: "resumed in between", resumed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h, _ := checkoutHarness(t)
+			want := publishWorkspaceGolden(t, h)
+
+			vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+			if err != nil {
+				t.Fatalf("LaunchWorkspace: %v", err)
+			}
+
+			vmm.mu.Lock()
+			vmm.state = "Paused"
+			if tc.resumed {
+				// FIND'S QUESTION IS ANSWERED PAUSED, every later one running.
+				vmm.afterInfo = func() {
+					vmm.state = "Running"
+					vmm.afterInfo = nil
+				}
+			}
+			vmm.mu.Unlock()
+
+			_, err = h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want)
+
+			_, found, ferr := h.p.Find(t.Context(), theInstance)
+			if ferr != nil {
+				t.Fatalf("Find: %v", ferr)
+			}
+
+			if !tc.resumed {
+				if err == nil || !strings.Contains(err.Error(), "was not executing, and was torn down") || found {
+					t.Fatalf("a fork paused under the lock = %v, found %t, want it torn down", err, found)
+				}
+
+				return
+			}
+
+			if err != nil || !found {
+				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t, want it finished", err, found)
+			}
+		})
+	}
+}
+
+// A FORK NEVER RECORDED RELEASED FROM ITS HOLD IS NEVER FINISHED: a node that died
+// between the resume and the release leaves a VMM that runs and a guest that waits at
+// its hold for ever, so a re-ask ends it, never attached, and the next restores afresh.
+func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	j := h.p.jailFor(theInstance)
+
+	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	res, err := resourcesOf(j)
+	if err != nil || !res.Released {
+		t.Fatalf("a launched fork's record says released %t (%v), want it recorded", res.Released, err)
+	}
+
+	res.Released, res.CheckoutDevice = false, ""
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "never recorded released") {
+		t.Fatalf("a re-ask of a fork never recorded released = %v, want it ended", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Fatalf("after the re-ask the fork is found %t (%v), want it ended", found, err)
+	}
+
+	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+		t.Fatalf("the launch after the fork was ended: %v", err)
+	}
+}
+
+// EVERY MAP AND UNMAP OF A CHECKOUT IS MADE UNDER ITS HOST-WIDE LOCK, so two leases'
+// unmaps of one image never both read one device number.
+func TestEveryMapAndUnmapOfACheckoutHoldsItsLock(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	path := checkoutLockPath(filepath.Join(h.p.cfg.ChrootBase, ".billet-checkout-locks"),
+		aCheckoutSpec(t).Workspace.Volume)
+
+	held := func(at string) func() {
+		return func() {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			if err != nil {
+				t.Errorf("at the %s the checkout's lock is not there: %v", at, err)
+
+				return
+			}
+			defer f.Close()
+
+			if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) {
+				t.Errorf("at the %s the checkout's lock was free (%v)", at, err)
+			}
+		}
+	}
+
+	var maps, unmaps int
+
+	h.disk.mu.Lock()
+	check := held("map")
+	h.disk.onMap = func() { maps++; check() }
+	checkUnmap := held("unmap")
+	h.disk.onUnmap = func() { unmaps++; checkUnmap() }
+	h.disk.mu.Unlock()
+
+	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if maps == 0 || unmaps == 0 {
+		t.Fatalf("the checkout was mapped %d and unmapped %d times, want both", maps, unmaps)
 	}
 }
