@@ -1,6 +1,6 @@
 # Configuration
 
-`billet.yaml` has ten top-level blocks. `billet server` reads `server`, `github`, `targets`, `tiers`, `nodes`, `sites`, `backup`, `images` and `release`; `billet node` reads `node` and `tiers` (and `server`, on a loopback node, to learn which deployment it joins). One machine running both roles reads one file. The annotated [`billet.example.yaml`](https://github.com/junioryono/billet/blob/main/billet.example.yaml) describes the measured Firecracker deployment; `billet init` writes a runnable file for any backend, and both are parsed by the test suite so they cannot drift from the schema.
+`billet.yaml` has ten top-level blocks. `billet server` reads `server`, `github`, `targets`, `tiers`, `nodes`, `sites`, `backup`, `images` and `release`; `billet node` reads `node` and `tiers` (and `server`, on a loopback node, to learn which deployment it joins). One machine running both roles reads one file. The annotated [`billet.example.yaml`](https://github.com/billet-dev/billet/blob/main/billet.example.yaml) describes the measured Firecracker deployment; `billet init` writes a runnable file for any backend, and both are parsed by the test suite so they cannot drift from the schema.
 
 Byte sizes are written as `32GiB`, `512MiB` and parsed exactly; durations as Go strings (`30m`, `6h`).
 

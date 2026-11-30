@@ -1392,7 +1392,7 @@ func renderHybridRequirements(p HybridParams) string {
 # billet_version in the inventory name the same release, or the node wire and
 # the host role describe different software.
 collections:
-  - name: git+https://github.com/junioryono/billet.git#/ansible_collections/junioryono/billet/
+  - name: git+https://github.com/billet-dev/billet.git#/ansible_collections/junioryono/billet/
     type: git
     version: %s
   - name: ansible.posix

@@ -32,10 +32,10 @@ func TestReleasePolicyBindsTheRepositoryUnlessTheSignerIsOverridden(t *testing.T
 			SigningIdentity: releasesource.DefaultSigningIdentity,
 			SigningIssuer:   imagesource.GitHubOIDCIssuer,
 		}, want: billets},
-		// The second home named in the config is still billet: both pairs, not a
+		// The previous home named in the config is still billet: both pairs, not a
 		// bare SAN with no repository bound to it.
-		{name: "explicit next home", release: &config.ReleaseConfig{
-			SigningIdentity: releasesource.NextSigningIdentity,
+		{name: "explicit previous home", release: &config.ReleaseConfig{
+			SigningIdentity: releasesource.PreviousSigningIdentity,
 			SigningIssuer:   imagesource.GitHubOIDCIssuer,
 		}, want: billets},
 		// A mirror's own signer replaces billet's whole: billet's repositories

@@ -28,7 +28,7 @@ else
 	# way. A plain assignment, so the resolver's refusal ends this under set -e.
 	expected_ref=$("$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/release-ref.sh")
 fi
-prefix='github.com/junioryono/billet//'
+prefix='github.com/billet-dev/billet//'
 
 # FROM THE TOP OF THE REPOSITORY, and said rather than assumed. Every path here
 # is repository-relative — git grep prints them relative to the working
@@ -152,7 +152,7 @@ done < <(git ls-files -- 'terraform/**/versions.tf' 'terraform/versions.tf')
 # a ref the operator chooses (@v0, a tag, a SHA) and are not rewritten; this
 # one's README is the block a consumer copies, and a block naming main inside
 # a release would run whatever main's roles are that day.
-action='junioryono/billet/actions/converge-fleet@'
+action='billet-dev/billet/actions/converge-fleet@'
 
 set +e
 # Quoted or bare: `uses: "junioryono/...@main"` is the same reference YAML reads.

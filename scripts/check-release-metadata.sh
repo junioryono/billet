@@ -31,7 +31,7 @@ while IFS= read -r ref; do
 	internal_refs="${internal_refs}${internal_refs:+
 }${ref}"
 	[[ $ref == *"@$tag" ]] || refs_are_exact=false
-done < <(grep -RhE --include='action.yml' '^[[:space:]]+uses: junioryono/billet/actions/[^[:space:]@]+@' actions || true)
+done < <(grep -RhE --include='action.yml' '^[[:space:]]+uses: billet-dev/billet/actions/[^[:space:]@]+@' actions || true)
 if [[ $internal_ref_count -ne 3 || $refs_are_exact != true ]]; then
 	printf 'release action references did not all resolve exactly to %s:\n%s\n' "$tag" "$internal_refs" >&2
 	exit 1

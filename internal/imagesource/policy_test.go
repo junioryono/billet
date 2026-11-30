@@ -32,9 +32,8 @@ func TestPolicyForTheDefaultSourceRequiresBilletsOwnIdentity(t *testing.T) {
 		t.Fatalf("the built-in identity is not a usable pattern: %v", err)
 	}
 
-	// The SAN a real signature from this project carries -- taken from the
-	// certificate of the first published release.
-	published := "https://github.com/junioryono/billet/.github/workflows/" +
+	// The SAN the publishing workflow's signature carries at billet's home.
+	published := "https://github.com/billet-dev/billet/.github/workflows/" +
 		"guest-image.yml@refs/heads/main"
 
 	if !pattern.MatchString(published) {
@@ -46,24 +45,33 @@ func TestPolicyForTheDefaultSourceRequiresBilletsOwnIdentity(t *testing.T) {
 	// lower bar to clear than compromising the release process, so pinning only the
 	// repository is not enough.
 	for _, wrong := range []string{
-		"https://github.com/junioryono/billet/.github/workflows/ci.yml@refs/heads/main",
-		"https://github.com/junioryono/billet/.github/workflows/attacker.yml@refs/pull/1/head",
+		"https://github.com/billet-dev/billet/.github/workflows/ci.yml@refs/heads/main",
+		"https://github.com/billet-dev/billet/.github/workflows/attacker.yml@refs/pull/1/head",
 		// THE ONE THAT SLIPPED THROUGH. The publishing workflow's own name, signed
 		// from a PULL REQUEST ref. A contributor who opens a pr modifying
 		// guest-image.yml gets a certificate with exactly this SAN, and a pattern
 		// ending `@refs/.+` accepts it -- which is a far lower bar to clear than
 		// compromising the release process.
-		"https://github.com/junioryono/billet/.github/workflows/guest-image.yml@refs/pull/1/head",
-		"https://github.com/junioryono/billet/.github/workflows/guest-image.yml@refs/heads/attacker",
-		"https://github.com/junioryono/billet/.github/workflows/guest-image.yml@refs/tags/v1",
+		"https://github.com/billet-dev/billet/.github/workflows/guest-image.yml@refs/pull/1/head",
+		"https://github.com/billet-dev/billet/.github/workflows/guest-image.yml@refs/heads/attacker",
+		"https://github.com/billet-dev/billet/.github/workflows/guest-image.yml@refs/tags/v1",
 		"https://github.com/someoneelse/billet/.github/workflows/guest-image.yml@refs/heads/main",
-		"https://github.com/junioryono/billet-evil/.github/workflows/guest-image.yml@refs/heads/main",
-		"https://evil.test/junioryono/billet/.github/workflows/guest-image.yml@refs/heads/main",
+		"https://github.com/billet-dev/billet-evil/.github/workflows/guest-image.yml@refs/heads/main",
+		"https://evil.test/billet-dev/billet/.github/workflows/guest-image.yml@refs/heads/main",
 	} {
 		if pattern.MatchString(wrong) {
 			t.Errorf("the built-in identity accepts %q, which is not this project's "+
 				"publishing workflow", wrong)
 		}
+	}
+
+	// AND BEFORE THE MOVE (#963): the SAN a real signature from this project
+	// carried, taken from the certificate of the first published release, is
+	// billet's previous signer, paired with its own repository.
+	if len(p.Also) != 1 || !regexp.MustCompile(p.Also[0].Identity).MatchString(
+		"https://github.com/junioryono/billet/.github/workflows/guest-image.yml@refs/heads/main") ||
+		p.Also[0].SourceRepositoryURI != "https://github.com/"+PreviousRepo {
+		t.Errorf("the default policy does not keep the previous home's signer: %+v", p.Also)
 	}
 
 	if p.Issuer != GitHubOIDCIssuer {
