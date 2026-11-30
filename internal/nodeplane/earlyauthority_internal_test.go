@@ -54,13 +54,21 @@ func TestAnEarlyAnswerIsReadAtMostSoOften(t *testing.T) {
 		t.Fatalf("read the run %d times in all, want at most %d", reads, earlyMaxReads)
 	}
 
+	// A LEASE ANSWERS FOR THE FIRST RUN IT NAMED: another is not read, so naming a
+	// new run is never a new budget.
+	before := reads
+	memory.resolve(t.Context(), "l1", 32, later.Add(time.Hour), notYet, log)
+	if reads != before {
+		t.Fatalf("another run named for the same lease was read")
+	}
+
 	proved := dispatch.CacheAuthority{LeaseID: "l2", JobID: "github-job-9", Proven: true, Provisional: true}
 	proving := func(context.Context) (dispatch.CacheAuthority, error) {
 		reads++
 
 		return proved, nil
 	}
-	before := reads
+	before = reads
 	for i := range 5 {
 		if a := memory.resolve(t.Context(), "l2", 31, now.Add(time.Duration(i)*time.Minute), proving, log); a != proved {
 			t.Fatalf("ask %d answered %+v, want the proved answer", i+1, a)

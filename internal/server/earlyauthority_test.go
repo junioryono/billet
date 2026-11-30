@@ -53,8 +53,14 @@ func TestAnEarlyAuthorityIsProvedByTheRunsRecordForReadsOnly(t *testing.T) {
 		jobs func(map[string]RunJobState)
 		want string
 	}{
-		{name: "a push reads its branch", run: func(r *WorkflowRun) { r.Event, r.PullRequests = "push", nil },
-			want: "refs/heads/feature "},
+		{name: "a push to the default branch reads it", run: func(r *WorkflowRun) {
+			r.Event, r.PullRequests, r.HeadBranch = "push", nil, "main"
+		}, want: "refs/heads/main "},
+		// A TAG'S PUSH RECORDS THE TAG'S NAME AS ITS HEAD BRANCH, so a push to any
+		// other branch waits for JobStarted, whose workflow ref tells them apart.
+		{name: "a push to another branch, or a tag of its name", run: func(r *WorkflowRun) {
+			r.Event, r.PullRequests, r.HeadBranch = "push", nil, "release"
+		}, want: "unbound"},
 		{name: "a pull_request_target reads the default branch", run: func(r *WorkflowRun) {
 			r.Event = "pull_request_target"
 		}, want: "refs/heads/main "},
@@ -69,8 +75,9 @@ func TestAnEarlyAuthorityIsProvedByTheRunsRecordForReadsOnly(t *testing.T) {
 		{name: "a pull request run naming two", run: func(r *WorkflowRun) {
 			r.PullRequests = append(r.PullRequests, RunPullRequest{Number: 8, Base: "main"})
 		}, want: "unbound"},
-		{name: "a push with no branch", run: func(r *WorkflowRun) { r.Event, r.HeadBranch = "push", "" },
-			want: "unbound"},
+		{name: "a push with no branch", run: func(r *WorkflowRun) {
+			r.Event, r.PullRequests, r.HeadBranch = "push", nil, ""
+		}, want: "unbound"},
 		{name: "no job of this lease's runner", jobs: func(j map[string]RunJobState) {
 			delete(j, "billet-"+earlyLease)
 		}, want: "unbound"},

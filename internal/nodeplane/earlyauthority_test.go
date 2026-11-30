@@ -40,9 +40,10 @@ func (e *earlyJIT) WorkflowRun(_ context.Context, _, _ string, runID int64) (ser
 func (e *earlyJIT) DefaultBranch(context.Context, string, string) (string, error) { return "main", nil }
 
 // A LEASE NOT YET BOUND IS ANSWERED FOR READS FROM THE RUN ITS NODE NAMES, and only
-// from that: a question naming no run, or a run with no job of the lease's runner,
-// is answered unbound as before, and once the lease is bound the run named is not
-// read at all.
+// from that: a question naming no run is answered unbound as before, a lease answers
+// for the first run it named and no other, and once JobStarted has bound the job the
+// run named is not read at all. The lease starts as every minted runner does, with
+// its row recorded and no job on it.
 func TestAnUnboundLeaseIsAnsweredForReadsFromTheRunItNames(t *testing.T) {
 	t.Parallel()
 
@@ -60,15 +61,16 @@ func TestAnUnboundLeaseIsAnsweredForReadsFromTheRunItNames(t *testing.T) {
 	srv := httptest.NewServer(nodeplane.Handler(log, p, store, jit))
 	t.Cleanup(srv.Close)
 	c := dial(t, srv.URL)
+	if err := store.RegisterPoolRunner(t.Context(), alloc.PoolRunner{
+		RunnerName: "billet-l1", LeaseID: "l1", Tier: "billet-2vcpu",
+	}); err != nil {
+		t.Fatalf("record the minted runner: %v", err)
+	}
 
 	if a, err := c.CacheAuthority(t.Context(), "l1"); err != nil || a.JobID != "" || a.Proven ||
 		jit.reads.Load() != 0 {
 		t.Fatalf("naming no run = %+v, err %v, after %d reads; want unbound and nothing read",
 			a, err, jit.reads.Load())
-	}
-
-	if a, err := c.CacheAuthorityFor(t.Context(), "l1", 32); err != nil || a.JobID != "" || a.Proven {
-		t.Fatalf("naming a run with no job of its runner = %+v, err %v; want unbound", a, err)
 	}
 
 	a, err := c.CacheAuthorityFor(t.Context(), "l1", 31)
@@ -77,12 +79,20 @@ func TestAnUnboundLeaseIsAnsweredForReadsFromTheRunItNames(t *testing.T) {
 		t.Fatalf("naming its run = %+v, err %v; want the run's refs, proven, provisional, no write", a, err)
 	}
 
-	if err := store.RegisterPoolRunner(t.Context(), alloc.PoolRunner{
-		RunnerName: "billet-l1", LeaseID: "l1", Tier: "billet-2vcpu", RunID: 31, JobID: "job-7",
-	}); err != nil {
-		t.Fatalf("bind the job: %v", err)
-	}
 	reads := jit.reads.Load()
+	if other, err := c.CacheAuthorityFor(t.Context(), "l1", 32); err != nil || other.JobID != "" ||
+		other.Proven || jit.reads.Load() != reads {
+		t.Fatalf("naming another run = %+v, err %v, after %d more reads; want unbound and nothing read",
+			other, err, jit.reads.Load()-reads)
+	}
+
+	// JOBSTARTED BINDS THE JOB onto the row the mint wrote.
+	store.mu.Lock()
+	row := store.pool["billet-l1"]
+	row.RunID, row.JobID = 31, "job-7"
+	store.pool["billet-l1"] = row
+	store.mu.Unlock()
+	reads = jit.reads.Load()
 	bound, err := c.CacheAuthorityFor(t.Context(), "l1", 31)
 	if err != nil || bound.JobID != "job-7" || bound.Provisional || jit.reads.Load() != reads {
 		t.Fatalf("once bound = %+v, err %v, after %d more reads; want job-7, not provisional, and the "+

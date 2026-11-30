@@ -2595,8 +2595,11 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 			Authority: *nodeapiAuthority(server.ScopedCacheAuthority(spec, a)),
 		})
 	}
+	// BOUND MEANS A JOB, NOT A ROW: the runner's row is written when its
+	// registration is minted, and names a job only once JobStarted has.
+	jobBound := bindingErr == nil && binding.JobID != ""
 	runHint := cacheRunHint(r)
-	if spec.Publish != config.CachePublishDefaultBranch || (bindingErr != nil && runHint <= 0) {
+	if spec.Publish != config.CachePublishDefaultBranch || (!jobBound && runHint <= 0) {
 		answer(unproven)
 		return
 	}
@@ -2612,7 +2615,7 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 	}
 	// NOT BOUND YET, AND THE NODE NAMED A RUN: GitHub's record of that run may prove
 	// the job before JobStarted does, for reads only (server.DecideEarlyCacheAuthority).
-	if bindingErr != nil {
+	if !jobBound {
 		runners, ok := src.(server.RunRunners)
 		if !ok {
 			answer(unproven)
@@ -2661,17 +2664,23 @@ const (
 	earlyMaxReads   = 8
 )
 
-// earlyAuthorities keeps, per lease and named run, the early answer once one is
-// proved, and when the record may next be read. One read at a time per entry: a
-// call that finds one in flight, or comes before the next read is due, or after
-// the last, is answered unbound and waits as it would have. The zero value is
-// ready.
+// earlyMaxLeases bounds how many leases the early answers are kept for at once,
+// far past a fleet's running jobs; a lease past it is answered unbound and
+// waits for its binding as before.
+const earlyMaxLeases = 4096
+
+// earlyAuthorities keeps, per lease, the run its node first named, the early
+// answer once one is proved, and when the record may next be read. One read at a
+// time per lease: a call that finds one in flight, or comes before the next read
+// is due, or after the last, or names another run than the lease's first, is
+// answered unbound and waits as it would have. The zero value is ready.
 type earlyAuthorities struct {
 	mu      sync.Mutex
 	entries map[string]*earlyAuthority
 }
 
 type earlyAuthority struct {
+	run     int64
 	proved  *dispatch.CacheAuthority
 	reads   int
 	next    time.Time
@@ -2684,24 +2693,36 @@ func (m *earlyAuthorities) resolve(
 	read func(context.Context) (dispatch.CacheAuthority, error), log *slog.Logger,
 ) dispatch.CacheAuthority {
 	unbound := dispatch.CacheAuthority{LeaseID: leaseID}
-	key := leaseID + "\x00" + strconv.FormatInt(runID, 10)
 
 	m.mu.Lock()
 	if m.entries == nil {
 		m.entries = make(map[string]*earlyAuthority)
 	}
-	for k, entry := range m.entries {
-		if !entry.asking && now.Sub(entry.touched) > authorityDecidedFor {
-			delete(m.entries, k)
-		}
-	}
-	entry := m.entries[key]
+	entry := m.entries[leaseID]
 	if entry == nil {
-		entry = &earlyAuthority{}
-		m.entries[key] = entry
+		// PRUNED ONLY WHEN A LEASE IS ADDED, so an ask about a known lease costs no
+		// walk of the map.
+		for k, old := range m.entries {
+			if !old.asking && now.Sub(old.touched) > authorityDecidedFor {
+				delete(m.entries, k)
+			}
+		}
+		if len(m.entries) >= earlyMaxLeases {
+			m.mu.Unlock()
+
+			return unbound
+		}
+		entry = &earlyAuthority{run: runID}
+		m.entries[leaseID] = entry
 	}
 	entry.touched = now
 	switch {
+	case entry.run != runID:
+		// A LEASE NAMES ONE RUN: another is not read, so naming a new run is never
+		// a new budget.
+		m.mu.Unlock()
+
+		return unbound
 	case entry.proved != nil:
 		answer := *entry.proved
 		m.mu.Unlock()

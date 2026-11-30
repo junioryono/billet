@@ -37,8 +37,9 @@ const runStatusInProgress = "in_progress"
 //
 // READS ONLY, AND PROVISIONAL. The refs are the run's own record's, as
 // DecideCacheAuthority reads them, with the fork and event rules unchanged; the
-// workflow ref that tells a reusable workflow from the run's own is JobStarted's
-// and is not known yet, so nothing here may write. A node keeps the answer for
+// workflow ref that tells a reusable workflow from the run's own, and a tag from
+// a branch of its name, is JobStarted's and is not known yet, so nothing here may
+// write, and a branch event is answered only on the default branch. A node keeps the answer for
 // reads and asks again before a save, which the binding then decides.
 func DecideEarlyCacheAuthority(
 	leaseID, runnerName string, runID int64, jobs map[string]RunJobState, run WorkflowRun,
@@ -72,10 +73,15 @@ func DecideEarlyCacheAuthority(
 		authority.Ref = "refs/pull/" + strconv.FormatInt(run.PullRequests[0].Number, 10) + "/merge"
 		authority.BaseRef = "refs/heads/" + run.PullRequests[0].Base
 	case branchEvents[run.Event]:
-		if run.HeadBranch == "" {
+		// ONLY THE DEFAULT BRANCH. A tag's push records the tag's name as its head
+		// branch, which nothing here can tell from a branch of that name; the late
+		// rule tells them apart by JobStarted's workflow ref. The default branch is
+		// read by every job, so a tag of its name is given nothing it would not have;
+		// any other branch waits for the binding.
+		if run.HeadBranch != defaultBranch {
 			return unbound
 		}
-		authority.Ref = "refs/heads/" + run.HeadBranch
+		authority.Ref = authority.DefaultRef
 	case defaultBranchReaders[run.Event]:
 		authority.Ref = authority.DefaultRef
 	default:
