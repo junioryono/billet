@@ -33,9 +33,12 @@
 #   4. Delete the `cache:` block. Docker guests cannot attach its block volumes,
 #      so it is refused on that provider rather than ignored.
 #   5. `image:` -> a Docker image that contains the GitHub runner, for example
-#      `ghcr.io/actions/actions-runner:latest`. The image name is passed
-#      straight to `docker run`, so `ubuntu-2404-x64@g1` below is a golden-image
-#      reference for Firecracker and is not pullable.
+#      `ghcr.io/actions/actions-runner:latest`, which is passed straight to
+#      `docker run`; or `ubuntu-2404-x64@verified` (with the tier's `arch:`),
+#      billet's guest image with the hosted runner's whole toolset, run as a
+#      container that `sudo billet images pull` makes on the node (ADR-037). Any
+#      other generation reference, such as `ubuntu-2404-x64@g1` below, is
+#      Firecracker's.
 #   6. Delete the `network:` block. Only a Firecracker guest's tap can carry an
 #      allowlist, and on Docker the job would run open, so it is refused.
 #
