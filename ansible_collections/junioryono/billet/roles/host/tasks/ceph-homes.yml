@@ -1,0 +1,273 @@
+---
+# A node that provisions workspace owners' credential homes (node.ceph.homes, #513):
+# the CephFS volume they live in with an active MDS, a quota on every data pool the
+# volume has, the subvolume group, and the provisioning identity with exactly the caps
+# internal/store/ceph's ProvisioningCaps names (TestTheRoleGrantsTheProvisioningCaps
+# holds the two together). `billet check` proves each of these again on the node.
+- name: Name this node's homes
+  ansible.builtin.set_fact:
+    billet_homes_fs: "{{ billet_effective_config.node.ceph.homes.fs | default('', true) }}"
+    billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('', true) }}"
+
+# ONE PROVISIONING IDENTITY PER VOLUME AND GROUP, config's default (DefaultHomesUser):
+# two deployments naming one identity would have the second refused by get-or-create
+# (other caps) or handed the first's key.
+- name: Name the provisioning identity
+  ansible.builtin.set_fact:
+    billet_homes_user: >-
+      {{ billet_effective_config.node.ceph.homes.user
+         | default('billet-homes-' ~ billet_homes_fs ~ '-' ~ billet_homes_group, true) }}
+
+# THE VOLUME AND THE GROUP ARE REQUIRED AND HOLD NEITHER '-' NOR '_': each ends its
+# name in a home key's name (client.billet-home-<fs>-<group>-<home>), which the
+# provisioning identity reads back by prefix, and the group ends it in a home's RADOS
+# namespace; config's rule (CheckCephHomes), and the reason neither is defaulted.
+- name: Require a volume, a group and an identity billet addresses
+  ansible.builtin.assert:
+    that:
+      - billet_homes_fs is match('^[A-Za-z0-9][A-Za-z0-9.]{0,62}$')
+      - billet_homes_group is match('^[A-Za-z0-9][A-Za-z0-9.]{0,62}$')
+      # BEFORE ANY CHANGE TO CEPH: its caps are about to be set, and those of the
+      # administrator or the node's rbd identity must never be.
+      - billet_homes_user != 'admin'
+      - billet_homes_user != billet_ceph_user
+      - not (billet_homes_user is match('^client[.]'))
+    fail_msg: >-
+      node.ceph.homes.fs and node.ceph.homes.group are required, one volume per deployment, each of letters,
+      digits and '.', with neither '-' nor '_'; and node.ceph.homes.user ({{ billet_homes_user }}) is neither
+      admin nor the node's rbd identity, and carries no client. prefix.
+
+# EXACTLY ProvisioningCaps' (TestTheRoleGrantsTheProvisioningCaps renders these and
+# compares): authorize only for its homes' keys, because without `auth_id prefix` an
+# authorize with --tenant_id and --allow-existing-id handed client.admin's key to an
+# identity confined to its volume and group (measured 2026-11-30, 20.2.0); and the
+# two listings of the volume `billet check` reads to prove the volume is this
+# deployment's alone.
+- name: Name the provisioning identity's keyring and caps
+  ansible.builtin.set_fact:
+    billet_homes_keyring: >-
+      {{ billet_effective_config.node.ceph.homes.keyring_path
+         | default('/etc/ceph/ceph.client.' ~ billet_homes_user ~ '.keyring', true) }}
+    billet_homes_mon_caps: >-
+      allow r, allow command "auth get" with entity prefix client.billet-home-{{ billet_homes_fs }}-{{ billet_homes_group }}-
+    billet_homes_mgr_caps: >-
+      allow command "fs subvolume create" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolume info" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolume authorize" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }} auth_id prefix billet-home-{{ billet_homes_fs }}-{{ billet_homes_group }}-,
+      allow command "fs subvolume deauthorize" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolume evict" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolumegroup getpath" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolumegroup ls" with vol_name={{ billet_homes_fs }},
+      allow command "fs subvolume ls" with vol_name={{ billet_homes_fs }}
+
+# A HOME'S OWN QUOTA IS ENFORCED BY ITS CLIENT, which is guest root holding RADOS
+# write access to its namespace, and writes past it (measured 2026-11-30, 19.2.3 and
+# 20.2.0). The pool's quota is what bounds every home together, short of the image
+# and cache pools, so it is never guessed.
+- name: Require a quota for the homes data pools
+  ansible.builtin.assert:
+    that:
+      - (billet_ceph_homes_pool_quota_gib | int) > 0
+    fail_msg: >-
+      node.ceph.homes is set, so set billet_ceph_homes_pool_quota_gib: the most every credential home
+      together may hold, which Ceph enforces on the volume's data pool.
+
+- name: Read the CephFS volumes
+  ansible.builtin.command:
+    argv: [ceph, fs, ls, --format, json]
+  register: billet_homes_volumes
+  changed_when: false
+  become: true
+
+# A CREATE IS RECORDED BEFORE IT RUNS, under a config-key only an administrator can
+# write (the provisioning identity is refused, measured 2026-11-30, 20.2.0), and the
+# record is removed only once every pool carries the mark. A converge that stops
+# between the create and the last mark leaves the record, and the next one finishes
+# marking the volume it proves it made, rather than refusing it for ever as a volume
+# somebody else made.
+- name: Record that this converge creates the homes volume
+  ansible.builtin.command:
+    argv: [ceph, config-key, set, "billet/homes/creating/{{ billet_homes_fs }}", "{{ billet_homes_group }}"]
+  when: billet_homes_fs not in (billet_homes_volumes.stdout | from_json | map(attribute='name') | list)
+  changed_when: false
+  become: true
+
+# cephadm's orchestrator deploys the volume's MDS; the wait below is what proves one
+# is serving, whatever deployed it.
+- name: Create the homes volume
+  ansible.builtin.command:
+    argv: [ceph, fs, volume, create, "{{ billet_homes_fs }}"]
+  when: billet_homes_fs not in (billet_homes_volumes.stdout | from_json | map(attribute='name') | list)
+  become: true
+
+- name: Read whether a converge was creating the homes volume
+  ansible.builtin.command:
+    argv: [ceph, config-key, get, "billet/homes/creating/{{ billet_homes_fs }}"]
+  register: billet_homes_creating
+  changed_when: false
+  failed_when: billet_homes_creating.rc not in [0, 2]
+  become: true
+
+- name: Read the homes volume's pools
+  ansible.builtin.command:
+    argv: [ceph, fs, ls, --format, json]
+  register: billet_homes_volumes
+  changed_when: false
+  become: true
+
+# A VOLUME A CONVERGE OF THIS GROUP MADE IS MARKED BILLET'S, ON EVERY POOL, at once:
+# before the MDS wait, and again by the next converge while the record of its create
+# stands. One no converge made must carry the mark already. Files at a volume's root
+# are in no listing the node can read, so the mark is the positive evidence that the
+# volume was made for these homes, which `billet check` and every Ensure require
+# (ceph.OwnerMarker). Only an administrator can set it: the provisioning identity is
+# refused (measured 2026-11-30, 20.2.0).
+- name: Mark the homes volume's pools billet's
+  ansible.builtin.command:
+    argv: [ceph, osd, pool, application, set, "{{ item }}", cephfs, billet_homes, "{{ billet_homes_group }}"]
+  loop: "{{ [billet_homes_volume.metadata_pool] + billet_homes_volume.data_pools }}"
+  when: billet_homes_creating.rc == 0 and billet_homes_creating.stdout | trim == billet_homes_group
+  vars:
+    billet_homes_volume: "{{ billet_homes_volumes.stdout | from_json | selectattr('name', 'equalto', billet_homes_fs) | first }}"
+  changed_when: false
+  become: true
+
+- name: Wait for the homes volume's MDS to serve
+  ansible.builtin.command:
+    argv: [ceph, fs, status, "{{ billet_homes_fs }}", --format, json]
+  register: billet_homes_status
+  until: >-
+    billet_homes_status.rc == 0 and
+    (billet_homes_status.stdout | from_json).mdsmap | selectattr('state', 'equalto', 'active') | list | length > 0
+  retries: 60
+  delay: 5
+  changed_when: false
+  become: true
+
+- name: Read the homes volume's pools' marks
+  ansible.builtin.command:
+    argv: [ceph, osd, pool, application, get, "{{ item }}", --format, json]
+  loop: "{{ [billet_homes_volume.metadata_pool] + billet_homes_volume.data_pools }}"
+  vars:
+    billet_homes_volume: "{{ billet_homes_volumes.stdout | from_json | selectattr('name', 'equalto', billet_homes_fs) | first }}"
+  register: billet_homes_marks
+  changed_when: false
+  become: true
+
+- name: Require a volume made for these homes
+  ansible.builtin.assert:
+    that:
+      - ((item.stdout | from_json).cephfs | default({})).billet_homes | default('') == billet_homes_group
+    fail_msg: >-
+      The pool {{ item.item }} of the volume {{ billet_homes_fs }} is not marked billet's homes volume for group
+      {{ billet_homes_group }}. billet's homes need a volume of their own, made for them: name one that does
+      not exist and this converge creates and marks it, or mark this one with `ceph osd pool application set
+      {{ item.item }} cephfs billet_homes {{ billet_homes_group }}` only if it holds nothing else.
+  loop: "{{ billet_homes_marks.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Remove the record of the homes volume's create, now every pool is marked
+  ansible.builtin.command:
+    argv: [ceph, config-key, rm, "billet/homes/creating/{{ billet_homes_fs }}"]
+  when: billet_homes_creating.rc == 0
+  changed_when: false
+  become: true
+
+- name: Hold every homes data pool to its quota
+  ansible.builtin.command:
+    argv: [ceph, osd, pool, set-quota, "{{ item }}", max_bytes, "{{ (billet_ceph_homes_pool_quota_gib | int) * 1073741824 }}"]
+  loop: >-
+    {{ (billet_homes_volumes.stdout | from_json | selectattr('name', 'equalto', billet_homes_fs) | first).data_pools }}
+  changed_when: false
+  become: true
+
+# Create on an existing group answers 0 (measured, 19.2.3 and 20.2.0).
+- name: Create the homes group
+  ansible.builtin.command:
+    argv: [ceph, fs, subvolumegroup, create, "{{ billet_homes_fs }}", "{{ billet_homes_group }}"]
+  changed_when: false
+  become: true
+
+# CREATED WITH EXACTLY THE CAPS ABOVE, OR FOUND WITH THEM: `get-or-create` refuses an
+# existing identity whose caps differ (`EINVAL: key for client.<name> exists but cap
+# ... does not match`, measured 2026-11-30, 20.2.0), which is Ceph's own exact
+# comparison. The role never sets an existing identity's caps: an identity of that
+# name with other caps belongs to someone else, or to an operator who changed it,
+# and either way whoever holds its key would be handed these homes' keys.
+#
+# NOT `-o <keyring>`: the ceph command truncates that file before it fails, so a
+# refused get-or-create left an empty keyring, mode 0644, where a working one had
+# been (measured 2026-11-30, 20.2.0). The keyring is read from `auth get`'s stdout,
+# which carries the key and so is never logged, and installed whole and 0600 only
+# once that succeeded; stderr, which carries no key, is what a failure says.
+- name: Create the provisioning identity, or find it with exactly its caps
+  ansible.builtin.command:
+    argv:
+      - ceph
+      - auth
+      - get-or-create
+      - "client.{{ billet_homes_user }}"
+      - mon
+      - "{{ billet_homes_mon_caps }}"
+      - mgr
+      - "{{ billet_homes_mgr_caps }}"
+  register: billet_homes_created_identity
+  changed_when: false
+  failed_when: false
+  no_log: true
+  become: true
+
+- name: Require the provisioning identity to hold exactly its caps
+  ansible.builtin.assert:
+    that:
+      - billet_homes_created_identity.rc == 0
+    fail_msg: >-
+      ceph auth get-or-create client.{{ billet_homes_user }} answered {{ billet_homes_created_identity.rc }}:
+      {{ billet_homes_created_identity.stderr | default('') }}. An identity of that name with other caps is not
+      changed: name an identity of this deployment's own in node.ceph.homes.user, or, if that one is this
+      deployment's, remove it and converge again.
+
+- name: Read the provisioning identity's keyring
+  ansible.builtin.command:
+    argv: [ceph, auth, get, "client.{{ billet_homes_user }}"]
+  register: billet_homes_identity
+  changed_when: false
+  failed_when: false
+  no_log: true
+  become: true
+
+- name: Require the provisioning identity's keyring
+  ansible.builtin.assert:
+    that:
+      - billet_homes_identity.rc == 0
+      - "'[client.' ~ billet_homes_user ~ ']' in billet_homes_identity.stdout"
+    fail_msg: >-
+      ceph auth get client.{{ billet_homes_user }} answered {{ billet_homes_identity.rc }}:
+      {{ billet_homes_identity.stderr | default('') }}
+
+- name: Install the provisioning identity's keyring
+  ansible.builtin.copy:
+    content: "{{ billet_homes_identity.stdout | trim }}\n"
+    dest: "{{ billet_homes_keyring }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  become: true
+
+- name: Verify the provisioning identity reaches its group
+  ansible.builtin.command:
+    argv:
+      - ceph
+      - --id
+      - "{{ billet_homes_user }}"
+      - --keyring
+      - "{{ billet_homes_keyring }}"
+      - fs
+      - subvolumegroup
+      - getpath
+      - "{{ billet_homes_fs }}"
+      - "{{ billet_homes_group }}"
+  changed_when: false
+  become: true
