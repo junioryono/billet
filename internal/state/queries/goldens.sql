@@ -23,6 +23,16 @@ SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id
  ORDER BY created_at DESC, id
  LIMIT CAST(@max_rows AS BIGINT);
 
+-- name: ListPublishedGoldens :many
+-- Every published golden, unbounded: the hosts' fingerprints are asked for each, and
+-- no listing's bound may leave one out.
+SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
+       deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
+       requested_by, created_at, published_at, retired_at, removed_at, detail
+  FROM goldens
+ WHERE state = 'published'
+ ORDER BY created_at, id;
+
 -- name: ListUnsettledGoldens :many
 -- Every golden the reconciler still has something to do for.
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,

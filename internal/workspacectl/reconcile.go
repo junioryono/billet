@@ -175,6 +175,22 @@ func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
 		left++
 
 		if _, ok := c.wire.WorkspaceTargetOf(node); !ok {
+			// A HOST AN OPERATOR DECOMMISSIONED TOOK ITS COPY WITH IT, on the operator's
+			// word, which is what a decommission is; a host merely out of contact is
+			// waited for.
+			gone, err := c.alloc.NodeDecommissioned(ctx, node)
+			if err != nil {
+				return err
+			}
+
+			if gone {
+				if err := c.alloc.MarkGoldenCopy(ctx, g.ID, node, workspace.CopyRemoved); err != nil {
+					return err
+				}
+
+				left--
+			}
+
 			continue
 		}
 

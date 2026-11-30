@@ -259,6 +259,7 @@ type ReadOps interface {
 	ListGoldenBuilders(ctx context.Context) ([]string, error)
 	ListGoldenCopies(ctx context.Context, goldenID string) ([]ledgerdb.GoldenCopy, error)
 	ListGoldens(ctx context.Context, arg ledgerdb.ListGoldensParams) ([]ledgerdb.Golden, error)
+	ListPublishedGoldens(ctx context.Context) ([]ledgerdb.Golden, error)
 	ListIdleWorkspaces(ctx context.Context, cutoff string) ([]ledgerdb.ListIdleWorkspacesRow, error)
 	ListNodeFingerprintsFor(ctx context.Context, image string) ([]ledgerdb.ListNodeFingerprintsForRow, error)
 	ListOpenWorkspaceComputeIDsOn(ctx context.Context, node string) ([]ledgerdb.ListOpenWorkspaceComputeIDsOnRow, error)

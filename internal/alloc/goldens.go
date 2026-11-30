@@ -408,6 +408,26 @@ func (a *Allocator) Goldens(ctx context.Context, includeRemoved bool, limit int)
 	return out, err
 }
 
+// PublishedGoldens is every published golden, unbounded.
+func (a *Allocator) PublishedGoldens(ctx context.Context) ([]workspace.Golden, error) {
+	var out []workspace.Golden
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListPublishedGoldens(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list published goldens: %w", err)
+		}
+
+		for i := range rows {
+			out = append(out, goldenFrom(rows[i]))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
 // UnsettledGoldens is every golden the reconciler still has something to do for.
 func (a *Allocator) UnsettledGoldens(ctx context.Context) ([]workspace.Golden, error) {
 	var out []workspace.Golden

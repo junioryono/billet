@@ -95,6 +95,29 @@ func (p *Plane) WorkspaceCommand(
 	}
 
 	res, err := p.dispatch(ctx, n, pend)
+
+	// A COMMAND NO NODE PROCESS EVER TOOK IS ONE NOTHING ACTED ON, and the plane knows
+	// it exactly: a pending command is taken off the queue under the mutex before its
+	// wait returns undelivered, whether a replacement process was refused it, its
+	// wire was too old, or its wait ran out. Said in its own field, so a start the
+	// plane never delivered goes back to placed rather than reading as one that may
+	// have begun.
+	p.mu.Lock()
+	delivered := pend.delivered
+	p.mu.Unlock()
+
+	if !delivered {
+		why := res.Error
+		if err != nil {
+			why = err.Error()
+		}
+
+		return nodeapi.CommandResult{
+			ID: id, Error: "no node process took the command: " + why,
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
+	}
+
 	if err != nil {
 		return nodeapi.CommandResult{}, "", fmt.Errorf("node %s: %w", nodeName, err)
 	}

@@ -216,6 +216,65 @@ func (q *Queries) ListGoldens(ctx context.Context, arg ListGoldensParams) ([]Gol
 	return items, nil
 }
 
+const listPublishedGoldens = `-- name: ListPublishedGoldens :many
+SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
+       deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,
+       requested_by, created_at, published_at, retired_at, removed_at, detail
+  FROM goldens
+ WHERE state = 'published'
+ ORDER BY created_at, id
+`
+
+// Every published golden, unbounded: the hosts' fingerprints are asked for each, and
+// no listing's bound may leave one out.
+func (q *Queries) ListPublishedGoldens(ctx context.Context) ([]Golden, error) {
+	rows, err := q.db.QueryContext(ctx, listPublishedGoldens)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Golden
+	for rows.Next() {
+		var i Golden
+		if err := rows.Scan(
+			&i.ID,
+			&i.Scope,
+			&i.Image,
+			&i.Vcpu,
+			&i.Memory,
+			&i.Provider,
+			&i.BuilderCompute,
+			&i.Node,
+			&i.StoreID,
+			&i.Snapshot,
+			&i.Deployment,
+			&i.Disk,
+			&i.Fingerprint,
+			&i.RecordDigest,
+			&i.StateDigest,
+			&i.MemoryDigest,
+			&i.State,
+			&i.Shared,
+			&i.RequestedBy,
+			&i.CreatedAt,
+			&i.PublishedAt,
+			&i.RetiredAt,
+			&i.RemovedAt,
+			&i.Detail,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listUnsettledGoldens = `-- name: ListUnsettledGoldens :many
 SELECT id, scope, image, vcpu, memory, provider, builder_compute, node, store_id, snapshot,
        deployment, disk, fingerprint, record_digest, state_digest, memory_digest, state, shared,

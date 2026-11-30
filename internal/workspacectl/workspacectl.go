@@ -317,20 +317,18 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 // suspended workspace resumes only on a host whose fingerprint for its image is known
 // under its current registration.
 func (c *Controller) neededGoldens(ctx context.Context) ([]workspace.Golden, error) {
-	published, err := c.alloc.Goldens(ctx, false, 4096)
+	published, err := c.alloc.PublishedGoldens(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	seen := map[string]bool{}
 
-	var out []workspace.Golden
+	out := make([]workspace.Golden, 0, len(published))
 
 	for idx := range published {
-		if published[idx].State == workspace.GoldenPublished {
-			seen[published[idx].ID] = true
-			out = append(out, published[idx])
-		}
+		seen[published[idx].ID] = true
+		out = append(out, published[idx])
 	}
 
 	open, err := c.alloc.OpenWorkspaces(ctx)
