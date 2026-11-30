@@ -11,11 +11,13 @@ import (
 )
 
 const countLiveWorkOnNode = `-- name: CountLiveWorkOnNode :one
-SELECT CAST(COUNT(*) AS BIGINT) FROM leases
- WHERE COALESCE(node, target_node) = CAST($1 AS TEXT)
-   AND phase NOT IN ('done','failed')
-   AND (phase IN ('launching','online','busy','custody','teardown','quarantine')
-        OR expires_at > $2)
+SELECT CAST((SELECT COUNT(*) FROM leases
+              WHERE COALESCE(node, target_node) = CAST($1 AS TEXT)
+                AND phase NOT IN ('done','failed')
+                AND (phase IN ('launching','online','busy','custody','teardown','quarantine')
+                     OR expires_at > $2))
+          + (SELECT COUNT(*) FROM workspace_computes
+              WHERE node = CAST($1 AS TEXT) AND phase NOT IN ('gone','refused')) AS BIGINT)
 `
 
 type CountLiveWorkOnNodeParams struct {
@@ -29,6 +31,9 @@ type CountLiveWorkOnNodeParams struct {
 // holds no compute and is about to be reaped, so it must not block a host from
 // correcting its own registration -- but anything past `launching` has compute
 // behind it whatever its TTL says.
+//
+// A WORKSPACE COMPUTE STILL CHARGED IS LIVE WORK whatever its phase: it has no TTL to
+// expire, and a placed one is about to be launched (migration 86).
 func (q *Queries) CountLiveWorkOnNode(ctx context.Context, arg CountLiveWorkOnNodeParams) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countLiveWorkOnNode, arg.Node, arg.Now)
 	var column_1 int64
@@ -38,31 +43,45 @@ func (q *Queries) CountLiveWorkOnNode(ctx context.Context, arg CountLiveWorkOnNo
 
 const countNodeHoldings = `-- name: CountNodeHoldings :one
 SELECT CAST(COUNT(*) AS BIGINT) AS outstanding,
-       CAST(COALESCE(SUM(CASE WHEN phase = 'quarantine' THEN 1 ELSE 0 END), 0) AS BIGINT) AS quarantine,
-       CAST(COALESCE(SUM(CASE WHEN phase = 'custody' THEN 1 ELSE 0 END), 0) AS BIGINT) AS custody
-  FROM leases
- WHERE COALESCE(node, target_node) = CAST($1 AS TEXT) AND phase NOT IN ('done','failed')
+       CAST(COALESCE(SUM(CASE WHEN c.phase = 'quarantine' THEN 1 ELSE 0 END), 0) AS BIGINT) AS quarantine,
+       CAST(COALESCE(SUM(CASE WHEN c.phase = 'custody' THEN 1 ELSE 0 END), 0) AS BIGINT) AS custody,
+       CAST(COALESCE(SUM(c.workspace), 0) AS BIGINT) AS workspaces
+  FROM (SELECT phase, 0 AS workspace FROM leases
+         WHERE COALESCE(node, target_node) = CAST($1 AS TEXT) AND phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT phase, 1 AS workspace FROM workspace_computes
+         WHERE node = CAST($1 AS TEXT) AND phase NOT IN ('gone','refused')) c
 `
 
 type CountNodeHoldingsRow struct {
 	Outstanding int64
 	Quarantine  int64
 	Custody     int64
+	Workspaces  int64
 }
 
 // What still holds a host, by lease phase: every outstanding lease, and of them the
 // quarantined ones and those in custody. COALESCE(node, target_node), as everywhere
-// here: an escrow aimed at a host has committed its room.
+// here: an escrow aimed at a host has committed its room. Every workspace compute
+// still charged there is outstanding too, and counted on its own, because only an
+// explicit request ends one (migration 86).
 func (q *Queries) CountNodeHoldings(ctx context.Context, node string) (CountNodeHoldingsRow, error) {
 	row := q.db.QueryRowContext(ctx, countNodeHoldings, node)
 	var i CountNodeHoldingsRow
-	err := row.Scan(&i.Outstanding, &i.Quarantine, &i.Custody)
+	err := row.Scan(
+		&i.Outstanding,
+		&i.Quarantine,
+		&i.Custody,
+		&i.Workspaces,
+	)
 	return i, err
 }
 
 const countOutstandingLeasesOnNode = `-- name: CountOutstandingLeasesOnNode :one
-SELECT CAST(COUNT(*) AS BIGINT) FROM leases
- WHERE COALESCE(node, target_node) = CAST($1 AS TEXT) AND phase NOT IN ('done','failed')
+SELECT CAST((SELECT COUNT(*) FROM leases
+              WHERE COALESCE(node, target_node) = CAST($1 AS TEXT) AND phase NOT IN ('done','failed'))
+          + (SELECT COUNT(*) FROM workspace_computes
+              WHERE node = CAST($1 AS TEXT) AND phase NOT IN ('gone','refused')) AS BIGINT)
 `
 
 // How many leases still charge capacity against one host.
@@ -70,6 +89,9 @@ SELECT CAST(COUNT(*) AS BIGINT) FROM leases
 // COALESCE(node, target_node), the way the rest of this package attributes a
 // lease: an escrow AIMED at a machine has already committed that machine's room
 // whether or not a container has started.
+//
+// AND EVERY WORKSPACE COMPUTE STILL CHARGED THERE (migration 86): a workspace's VMM
+// holds its host's room until it is proved gone, exactly as a lease's does.
 func (q *Queries) CountOutstandingLeasesOnNode(ctx context.Context, node string) (int64, error) {
 	row := q.db.QueryRowContext(ctx, countOutstandingLeasesOnNode, node)
 	var column_1 int64
@@ -1063,13 +1085,16 @@ func (q *Queries) UpsertNodeRegistration(ctx context.Context, arg UpsertNodeRegi
 }
 
 const usageByNode = `-- name: UsageByNode :many
-SELECT COALESCE(node, target_node, '') AS node,
-       CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
-       CAST(COALESCE(SUM(macos_slot), 0) AS BIGINT) AS macos_slots
-  FROM leases
- WHERE phase NOT IN ('done','failed')
- GROUP BY COALESCE(node, target_node, '')
+SELECT c.node,
+       CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
+       CAST(COALESCE(SUM(c.macos_slot), 0) AS BIGINT) AS macos_slots
+  FROM (SELECT COALESCE(node, target_node, '') AS node, vcpu, memory, macos_slot
+          FROM leases WHERE phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT node, vcpu, memory, 0 AS macos_slot
+          FROM workspace_computes WHERE phase NOT IN ('gone','refused')) c
+ GROUP BY c.node
 `
 
 type UsageByNodeRow struct {
@@ -1079,7 +1104,9 @@ type UsageByNodeRow struct {
 	MacosSlots int64
 }
 
-// Every host's committed capacity, keyed the way a lease is attributed.
+// Every host's committed capacity, keyed the way a lease is attributed, workspace
+// computes still charged included (migration 86): a capacity sum that read leases
+// alone would sell a running workspace's room.
 func (q *Queries) UsageByNode(ctx context.Context) ([]UsageByNodeRow, error) {
 	rows, err := q.db.QueryContext(ctx, usageByNode)
 	if err != nil {
@@ -1109,15 +1136,18 @@ func (q *Queries) UsageByNode(ctx context.Context) ([]UsageByNodeRow, error) {
 }
 
 const usageByNodeAndTier = `-- name: UsageByNodeAndTier :many
-SELECT COALESCE(node, target_node, '') AS node,
-       tier,
-       CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
-       CAST(COALESCE(SUM(macos_slot), 0) AS BIGINT) AS macos_slots,
+SELECT c.node,
+       c.tier,
+       CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
+       CAST(COALESCE(SUM(c.macos_slot), 0) AS BIGINT) AS macos_slots,
        CAST(COUNT(*) AS BIGINT) AS leases
-  FROM leases
- WHERE phase NOT IN ('done','failed')
- GROUP BY COALESCE(node, target_node, ''), tier
+  FROM (SELECT COALESCE(node, target_node, '') AS node, tier, vcpu, memory, macos_slot
+          FROM leases WHERE phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT node, '' AS tier, vcpu, memory, 0 AS macos_slot
+          FROM workspace_computes WHERE phase NOT IN ('gone','refused')) c
+ GROUP BY c.node, c.tier
 `
 
 type UsageByNodeAndTierRow struct {
@@ -1140,6 +1170,9 @@ type UsageByNodeAndTierRow struct {
 // at 4,096 leases. Without a floor UsageByNode is cheaper: four tiers' rows
 // for every host cost the purchase more to read than the second pass saved
 // (2026-10-25).
+//
+// A WORKSPACE COMPUTE IS A ROW OF TIER ”, which no tier's floor counts: it is
+// charged to its host and to no tier (migration 86).
 func (q *Queries) UsageByNodeAndTier(ctx context.Context) ([]UsageByNodeAndTierRow, error) {
 	rows, err := q.db.QueryContext(ctx, usageByNodeAndTier)
 	if err != nil {
@@ -1171,12 +1204,14 @@ func (q *Queries) UsageByNodeAndTier(ctx context.Context) ([]UsageByNodeAndTierR
 }
 
 const usageOnNode = `-- name: UsageOnNode :one
-SELECT CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
+SELECT CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
        CAST(COUNT(*) AS BIGINT) AS leases
-  FROM leases
- WHERE phase NOT IN ('done','failed')
-   AND COALESCE(node, target_node) = CAST($1 AS TEXT)
+  FROM (SELECT vcpu, memory FROM leases
+         WHERE phase NOT IN ('done','failed') AND COALESCE(node, target_node) = CAST($1 AS TEXT)
+        UNION ALL
+        SELECT vcpu, memory FROM workspace_computes
+         WHERE phase NOT IN ('gone','refused') AND node = CAST($1 AS TEXT)) c
 `
 
 type UsageOnNodeRow struct {
@@ -1185,7 +1220,7 @@ type UsageOnNodeRow struct {
 	Leases int64
 }
 
-// One host's committed capacity.
+// One host's committed capacity, workspace computes still charged included.
 func (q *Queries) UsageOnNode(ctx context.Context, node string) (UsageOnNodeRow, error) {
 	row := q.db.QueryRowContext(ctx, usageOnNode, node)
 	var i UsageOnNodeRow

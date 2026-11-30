@@ -60,8 +60,13 @@ SELECT live FROM nodes WHERE name = @name;
 -- COALESCE(node, target_node), the way the rest of this package attributes a
 -- lease: an escrow AIMED at a machine has already committed that machine's room
 -- whether or not a container has started.
-SELECT CAST(COUNT(*) AS BIGINT) FROM leases
- WHERE COALESCE(node, target_node) = CAST(@node AS TEXT) AND phase NOT IN ('done','failed');
+--
+-- AND EVERY WORKSPACE COMPUTE STILL CHARGED THERE (migration 86): a workspace's VMM
+-- holds its host's room until it is proved gone, exactly as a lease's does.
+SELECT CAST((SELECT COUNT(*) FROM leases
+              WHERE COALESCE(node, target_node) = CAST(@node AS TEXT) AND phase NOT IN ('done','failed'))
+          + (SELECT COUNT(*) FROM workspace_computes
+              WHERE node = CAST(@node AS TEXT) AND phase NOT IN ('gone','refused')) AS BIGINT);
 
 -- name: DecommissionNode :exec
 -- Stop expecting one host to answer.
@@ -163,14 +168,19 @@ SELECT COALESCE(l.node, l.target_node) AS node, l.instance_type,
  GROUP BY COALESCE(l.node, l.target_node), l.instance_type;
 
 -- name: UsageByNode :many
--- Every host's committed capacity, keyed the way a lease is attributed.
-SELECT COALESCE(node, target_node, '') AS node,
-       CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
-       CAST(COALESCE(SUM(macos_slot), 0) AS BIGINT) AS macos_slots
-  FROM leases
- WHERE phase NOT IN ('done','failed')
- GROUP BY COALESCE(node, target_node, '');
+-- Every host's committed capacity, keyed the way a lease is attributed, workspace
+-- computes still charged included (migration 86): a capacity sum that read leases
+-- alone would sell a running workspace's room.
+SELECT c.node,
+       CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
+       CAST(COALESCE(SUM(c.macos_slot), 0) AS BIGINT) AS macos_slots
+  FROM (SELECT COALESCE(node, target_node, '') AS node, vcpu, memory, macos_slot
+          FROM leases WHERE phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT node, vcpu, memory, 0 AS macos_slot
+          FROM workspace_computes WHERE phase NOT IN ('gone','refused')) c
+ GROUP BY c.node;
 
 -- name: UsageByNodeAndTier :many
 -- Every host's committed capacity, by tier, keyed the way a lease is
@@ -184,15 +194,21 @@ SELECT COALESCE(node, target_node, '') AS node,
 -- at 4,096 leases. Without a floor UsageByNode is cheaper: four tiers' rows
 -- for every host cost the purchase more to read than the second pass saved
 -- (2026-10-25).
-SELECT COALESCE(node, target_node, '') AS node,
-       tier,
-       CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
-       CAST(COALESCE(SUM(macos_slot), 0) AS BIGINT) AS macos_slots,
+--
+-- A WORKSPACE COMPUTE IS A ROW OF TIER '', which no tier's floor counts: it is
+-- charged to its host and to no tier (migration 86).
+SELECT c.node,
+       c.tier,
+       CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
+       CAST(COALESCE(SUM(c.macos_slot), 0) AS BIGINT) AS macos_slots,
        CAST(COUNT(*) AS BIGINT) AS leases
-  FROM leases
- WHERE phase NOT IN ('done','failed')
- GROUP BY COALESCE(node, target_node, ''), tier;
+  FROM (SELECT COALESCE(node, target_node, '') AS node, tier, vcpu, memory, macos_slot
+          FROM leases WHERE phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT node, '' AS tier, vcpu, memory, 0 AS macos_slot
+          FROM workspace_computes WHERE phase NOT IN ('gone','refused')) c
+ GROUP BY c.node, c.tier;
 
 -- name: ListLiveNodeNames :many
 -- Every host still in contact, draining or not: where a lease counts toward
@@ -200,13 +216,15 @@ SELECT COALESCE(node, target_node, '') AS node,
 SELECT name FROM nodes WHERE live = 1 ORDER BY name;
 
 -- name: UsageOnNode :one
--- One host's committed capacity.
-SELECT CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
+-- One host's committed capacity, workspace computes still charged included.
+SELECT CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
        CAST(COUNT(*) AS BIGINT) AS leases
-  FROM leases
- WHERE phase NOT IN ('done','failed')
-   AND COALESCE(node, target_node) = CAST(@node AS TEXT);
+  FROM (SELECT vcpu, memory FROM leases
+         WHERE phase NOT IN ('done','failed') AND COALESCE(node, target_node) = CAST(@node AS TEXT)
+        UNION ALL
+        SELECT vcpu, memory FROM workspace_computes
+         WHERE phase NOT IN ('gone','refused') AND node = CAST(@node AS TEXT)) c;
 
 -- name: ReadLeaseTargetSize :one
 -- One lease's target host, its cost, and whether that host is reachable.
@@ -257,11 +275,16 @@ SELECT name, codebuild_region, codebuild_jit_path, decommissioned_at
 -- holds no compute and is about to be reaped, so it must not block a host from
 -- correcting its own registration -- but anything past `launching` has compute
 -- behind it whatever its TTL says.
-SELECT CAST(COUNT(*) AS BIGINT) FROM leases
- WHERE COALESCE(node, target_node) = CAST(@node AS TEXT)
-   AND phase NOT IN ('done','failed')
-   AND (phase IN ('launching','online','busy','custody','teardown','quarantine')
-        OR expires_at > @now);
+--
+-- A WORKSPACE COMPUTE STILL CHARGED IS LIVE WORK whatever its phase: it has no TTL to
+-- expire, and a placed one is about to be launched (migration 86).
+SELECT CAST((SELECT COUNT(*) FROM leases
+              WHERE COALESCE(node, target_node) = CAST(@node AS TEXT)
+                AND phase NOT IN ('done','failed')
+                AND (phase IN ('launching','online','busy','custody','teardown','quarantine')
+                     OR expires_at > @now))
+          + (SELECT COUNT(*) FROM workspace_computes
+              WHERE node = CAST(@node AS TEXT) AND phase NOT IN ('gone','refused')) AS BIGINT);
 
 -- name: FleetClaimHolder :one
 -- Another host that still claims one reserved CodeBuild fleet.
@@ -428,12 +451,18 @@ SELECT n.epoch, n.dispatch_generation, n.decommission_proven, i.node_epoch, i.ru
 -- name: CountNodeHoldings :one
 -- What still holds a host, by lease phase: every outstanding lease, and of them the
 -- quarantined ones and those in custody. COALESCE(node, target_node), as everywhere
--- here: an escrow aimed at a host has committed its room.
+-- here: an escrow aimed at a host has committed its room. Every workspace compute
+-- still charged there is outstanding too, and counted on its own, because only an
+-- explicit request ends one (migration 86).
 SELECT CAST(COUNT(*) AS BIGINT) AS outstanding,
-       CAST(COALESCE(SUM(CASE WHEN phase = 'quarantine' THEN 1 ELSE 0 END), 0) AS BIGINT) AS quarantine,
-       CAST(COALESCE(SUM(CASE WHEN phase = 'custody' THEN 1 ELSE 0 END), 0) AS BIGINT) AS custody
-  FROM leases
- WHERE COALESCE(node, target_node) = CAST(@node AS TEXT) AND phase NOT IN ('done','failed');
+       CAST(COALESCE(SUM(CASE WHEN c.phase = 'quarantine' THEN 1 ELSE 0 END), 0) AS BIGINT) AS quarantine,
+       CAST(COALESCE(SUM(CASE WHEN c.phase = 'custody' THEN 1 ELSE 0 END), 0) AS BIGINT) AS custody,
+       CAST(COALESCE(SUM(c.workspace), 0) AS BIGINT) AS workspaces
+  FROM (SELECT phase, 0 AS workspace FROM leases
+         WHERE COALESCE(node, target_node) = CAST(@node AS TEXT) AND phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT phase, 1 AS workspace FROM workspace_computes
+         WHERE node = CAST(@node AS TEXT) AND phase NOT IN ('gone','refused')) c;
 
 -- name: ForgetEveryNode :exec
 -- Mark the whole fleet unreachable, which is what a control-plane start knows.
