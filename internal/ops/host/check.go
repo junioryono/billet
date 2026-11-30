@@ -253,6 +253,12 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		// THE WORST VERDICT WINS across targets: a deployment is verified only
 		// when every credential it holds is.
 		report.github = worseGitHubVerdict(report.github, verdict)
+
+		// THE TARGET'S WORKSPACES APP, if it has one: a verdict fails the check as
+		// the runner App's does, and could-not-tell and a missing key are said.
+		if err := checkWorkspacesApp(ctx, env, cfg, target, skipNetworkProbes); err != nil {
+			githubFailure = errors.Join(githubFailure, err)
+		}
 	}
 
 	// The live hosts each tier's shape fits, read with the fleet below, and how

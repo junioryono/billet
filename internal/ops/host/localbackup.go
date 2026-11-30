@@ -241,6 +241,7 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	}
 
 	printBackup(env, m, dest)
+	noteWorkspacesKeys(env, cfg)
 
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
 	// A backup nobody can see is not one, so the directory is always there before
@@ -347,6 +348,21 @@ func ledgerSource(ctx context.Context, cfg *config.Config, db *state.DB) (ledger
 	}
 
 	return ledgerCopy{dump: dump}, nil
+}
+
+// noteWorkspacesKeys says, one line a target, that a workspaces App's key is not in
+// the archive (#991): a restore leaves it missing, which refuses workspaces until a
+// new key is generated on the App's page, and nothing else.
+func noteWorkspacesKeys(env cli.Env, cfg *config.Config) {
+	for _, t := range cfg.GitHubTargets() {
+		if t.WorkspacesApp == nil {
+			continue
+		}
+
+		fmt.Fprintf(env.Stdout, "note     target %s's workspaces App key (%s) is NOT in this backup (%s): a "+
+			"restore refuses workspaces until a new key is generated on the App's page\n", t.Name,
+			t.WorkspacesApp.PrivateKeyPath, config.WorkspacesAppKeyFollowUp)
+	}
 }
 
 // printBackup reports what was captured, and what an archive is not.
