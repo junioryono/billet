@@ -23,8 +23,8 @@ import (
 // records no token: a person chose to end that job, and re-running it may undo why.
 //
 // DisruptionRootPoolFull IS ONE (ADR-033): the node stopped the job because its root
-// disk's pool ran out of space, which no job does alone (a volume holds at most its
-// tier's capacity, and launches stop past the pool's fill limit).
+// disk's pool ran out of space, which no job's own disk can do alone (a launch whose
+// root disk is larger than the pool's free data is refused).
 var RerunCauses = [...]Disruption{DisruptionReclaimed, DisruptionGuestAbsent, DisruptionRootPoolFull}
 
 // RerunDecision is what became of a job's chance of a re-run. Closed in Go, for

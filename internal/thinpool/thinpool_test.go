@@ -640,3 +640,46 @@ func TestAnObservationReadsWithoutCommitting(t *testing.T) {
 		t.Errorf("the reads were\n%s", got)
 	}
 }
+
+// A LOST-WRITES MARK IS DURABLE, MARKS EVERY VOLUME ONCE, AND GOES WITH ITS VOLUME.
+func TestTheRegistryMarksLostWritesDurably(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	r, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.RecordOrigin("o", "g"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"billet-root-a", "billet-root-b"} {
+		if _, err := r.Reserve(name, "o"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if n, err := r.MarkLostWrites(); err != nil || n != 2 {
+		t.Fatalf("MarkLostWrites marked %d, %v", n, err)
+	}
+
+	if n, err := r.MarkLostWrites(); err != nil || n != 0 {
+		t.Errorf("a second mark marked %d, %v", n, err)
+	}
+
+	if err := r.Forget("billet-root-a"); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := OpenRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vols := reopened.Volumes()
+	if len(vols) != 1 || vols[0].Name != "billet-root-b" || !vols[0].LostWrites {
+		t.Errorf("after a forget and a restart the volumes are %+v", vols)
+	}
+}

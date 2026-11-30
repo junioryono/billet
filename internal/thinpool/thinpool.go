@@ -355,6 +355,9 @@ func fraction(used, total int64) float64 {
 	return float64(used) / float64(total)
 }
 
+// BlockBytes is a data block's size in bytes: the unit of a pool's data counters.
+const BlockBytes = blockSectors * 512
+
 // Status reads the pool's fill and mode after committing its metadata, which is
 // what a change is judged by (requireHealthy).
 func (p *Pool) Status(ctx context.Context) (Status, error) {

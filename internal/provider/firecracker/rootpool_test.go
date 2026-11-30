@@ -9,18 +9,21 @@ import (
 	"github.com/junioryono/billet/internal/lease"
 )
 
-// A FULL POOL NAMES EVERY GUEST ONCE, WITH THE ROOT-POOL-FULL REASON, AND FORGETS A
-// GUEST NO LONGER LISTED, so a guest that comes back under the same name is named
-// again.
-func TestAFullPoolNamesEachGuestOnce(t *testing.T) {
+// A GUEST WHOSE ROOT DISK IS MARKED IS NAMED, WITH THE ROOT-POOL-FULL REASON; ONE
+// STILL RUNNING poolStopRepeat LATER IS NAMED AGAIN, SO A NOTICE THE NODE COULD NOT
+// ACT ON IS NEVER LOST; AN UNMARKED GUEST IS NEVER NAMED; A GUEST NO LONGER LISTED IS
+// FORGOTTEN.
+func TestAMarkedGuestIsNamedUntilItIsGone(t *testing.T) {
 	t.Parallel()
 
 	var s poolStops
-	a, b := &Instance{ID: "billet-a"}, &Instance{ID: "billet-b"}
+	a, b, c := &Instance{ID: "ia", Name: "billet-a"}, &Instance{ID: "ib", Name: "billet-b"}, &Instance{ID: "ic", Name: "billet-c"}
+	lost := []string{"billet-a", "billet-b"}
+	now := time.Unix(1_800_000_000, 0)
 
 	var named []string
-	for range 3 {
-		if n := s.next([]*Instance{a, b}); n != nil {
+	for range 4 {
+		if n := s.next([]*Instance{a, b, c}, lost, now); n != nil {
 			if n.Reason != lease.RootPoolFullReason || n.Action != "root-pool-full" {
 				t.Errorf("a notice for %s carried %+v", n.InstanceID, n)
 			}
@@ -29,59 +32,77 @@ func TestAFullPoolNamesEachGuestOnce(t *testing.T) {
 		}
 	}
 
-	if len(named) != 2 || named[0] != "billet-a" || named[1] != "billet-b" {
-		t.Fatalf("a full pool named %v, want each guest once", named)
+	if len(named) != 2 || named[0] != "ia" || named[1] != "ib" {
+		t.Fatalf("the marked guests were named %v, want each once within the repeat", named)
 	}
 
-	if n := s.next([]*Instance{b}); n != nil {
-		t.Errorf("a guest already named was named again: %+v", n)
+	if n := s.next([]*Instance{a, b, c}, lost, now.Add(poolStopRepeat)); n == nil || n.InstanceID != "ia" {
+		t.Errorf("a marked guest still running after the repeat was not named again: %+v", n)
 	}
 
-	if n := s.next([]*Instance{a, b}); n == nil || n.InstanceID != "billet-a" {
-		t.Errorf("a guest listed again after it went was not named: %+v", n)
+	if n := s.next([]*Instance{c}, lost, now.Add(2*poolStopRepeat)); n != nil {
+		t.Errorf("an unmarked guest was named: %+v", n)
+	}
+
+	if n := s.next([]*Instance{a}, lost, now.Add(2*poolStopRepeat)); n == nil || n.InstanceID != "ia" {
+		t.Errorf("a guest listed again after it went was not named at once: %+v", n)
 	}
 }
 
-// fullDisk is a root disk whose pool is or is not full.
-type fullDisk struct {
+// markedDisk is a root disk whose pool has marked some disks.
+type markedDisk struct {
 	RootDisk
-	full bool
+	lost []string
 	err  error
 	asks int
 }
 
-func (d *fullDisk) RootPoolFull(context.Context) (bool, error) {
+func (d *markedDisk) LostWrites(context.Context) ([]string, error) {
 	d.asks++
 
-	return d.full, d.err
+	return d.lost, d.err
 }
 
-// A DISK WITH NO POOL NEVER ANSWERS, AND A POOL WITH ROOM IS ASKED AGAIN UNTIL THE
-// CALLER GIVES UP; A POOL WHOSE STATE CANNOT BE READ IS AN ERROR, NEVER A FULL ONE.
-func TestNextInterruptionWaitsUntilThePoolIsFull(t *testing.T) {
+// THE PROVIDER NAMES A MARKED GUEST IT LISTS; IT WAITS WHILE NOTHING IS MARKED; A
+// DISK WITH NO POOL NEVER ANSWERS; A DISK OR A LISTING THAT FAILS IS AN ERROR.
+func TestNextInterruptionNamesTheMarkedGuests(t *testing.T) {
 	poll := poolFullPoll
 	poolFullPoll = 10 * time.Millisecond
 	t.Cleanup(func() { poolFullPoll = poll })
 
+	listed := []*Instance{{ID: "ia", Name: "billet-a"}, {ID: "ib", Name: "billet-b"}}
+	list := func(context.Context) ([]*Instance, error) { return listed, nil }
+
+	marked := &Provider{disk: &markedDisk{lost: []string{"billet-b"}}, listForStops: list}
+	if n, err := marked.NextInterruption(t.Context()); err != nil || n == nil || n.InstanceID != "ib" {
+		t.Errorf("a marked guest was answered %+v, %v", n, err)
+	}
+
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancel()
+
+	clean := &markedDisk{}
+	if n, err := (&Provider{disk: clean, listForStops: list}).NextInterruption(ctx); n != nil ||
+		!errors.Is(err, context.DeadlineExceeded) || clean.asks < 2 {
+		t.Errorf("a pool with nothing marked answered %+v, %v after %d asks", n, err, clean.asks)
+	}
+
+	ctx, cancel = context.WithTimeout(t.Context(), 30*time.Millisecond)
 	defer cancel()
 
 	if n, err := (&Provider{disk: noWatcherDisk{}}).NextInterruption(ctx); n != nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("a disk with no pool answered %+v, %v", n, err)
 	}
 
-	roomy := &fullDisk{}
-	ctx, cancel = context.WithTimeout(t.Context(), 60*time.Millisecond)
-	defer cancel()
-
-	if n, err := (&Provider{disk: roomy}).NextInterruption(ctx); n != nil || !errors.Is(err, context.DeadlineExceeded) ||
-		roomy.asks < 2 {
-		t.Errorf("a pool with room answered %+v, %v after %d asks", n, err, roomy.asks)
+	if n, err := (&Provider{disk: &markedDisk{err: errors.New("dmsetup: timed out")}, listForStops: list}).
+		NextInterruption(t.Context()); n != nil || err == nil {
+		t.Errorf("a pool that cannot be read answered %+v, %v", n, err)
 	}
 
-	broken := &fullDisk{err: errors.New("dmsetup: timed out")}
-	if n, err := (&Provider{disk: broken}).NextInterruption(t.Context()); n != nil || err == nil {
-		t.Errorf("a pool that cannot be read answered %+v, %v", n, err)
+	failing := func(context.Context) ([]*Instance, error) { return nil, errors.New("jails unreadable") }
+	if n, err := (&Provider{disk: &markedDisk{lost: []string{"billet-a"}}, listForStops: failing}).
+		NextInterruption(t.Context()); n != nil || err == nil {
+		t.Errorf("a listing that failed answered %+v, %v", n, err)
 	}
 }
 

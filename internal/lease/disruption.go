@@ -40,9 +40,9 @@ const (
 	DisruptionHeldPastLimit Disruption = "held-past-limit"
 	// DisruptionRootPoolFull means the node stopped the job because the pool its
 	// root disk was on ran out of space (ADR-033): a guest whose writes fail may go
-	// on to report success, so billet ends it rather than let it. No job fills a
-	// pool alone, since a volume holds at most its tier's capacity and launches stop
-	// past the pool's fill limit, so the cause is the node's, not the job's.
+	// on to report success, so billet ends it rather than let it. No job's own root
+	// disk can fill the pool alone, since a launch whose disk is larger than the
+	// pool's free data is refused, so the cause is the node's, not the job's.
 	DisruptionRootPoolFull Disruption = "root-pool-full"
 )
 

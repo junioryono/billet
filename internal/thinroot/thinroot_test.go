@@ -227,7 +227,7 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 			return []byte(h.status + "\n"), nil
 		}
 
-		return []byte("0 2097152 thin-pool 1 10/4096 0/16384 - rw discard_passdown error_if_no_space - 1024\n"), nil
+		return []byte("0 2097152 thin-pool 1 10/4096 0/16384000 - rw discard_passdown error_if_no_space - 1024\n"), nil
 	case bin == "dmsetup" && args[0] == "remove":
 		name := args[len(args)-1]
 		if _, ok := h.devices[name]; !ok {
@@ -726,11 +726,11 @@ func TestALaunchIsRefusedOnAPoolTooFullForIt(t *testing.T) {
 	t.Parallel()
 
 	for name, status := range map[string]string{
-		"data past the limit":     "0 2097152 thin-pool 1 10/4096 14000/16384 - rw discard_passdown error_if_no_space - 1024",
-		"metadata past the limit": "0 2097152 thin-pool 1 3600/4096 10/16384 - rw discard_passdown error_if_no_space - 1024",
-		"out of data space":       "0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024",
-		"read-only":               "0 2097152 thin-pool 1 10/4096 10/16384 - ro discard_passdown error_if_no_space - 1024",
-		"asking for a check":      "0 2097152 thin-pool 1 10/4096 10/16384 - rw discard_passdown error_if_no_space needs_check 1024",
+		"data past the limit":     "0 2097152 thin-pool 1 10/4096 14000000/16384000 - rw discard_passdown error_if_no_space - 1024",
+		"metadata past the limit": "0 2097152 thin-pool 1 3600/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024",
+		"out of data space":       "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024",
+		"read-only":               "0 2097152 thin-pool 1 10/4096 10000/16384000 - ro discard_passdown error_if_no_space - 1024",
+		"asking for a check":      "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space needs_check 1024",
 		"failed":                  "0 1 thin-pool Fail",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -750,7 +750,7 @@ func TestALaunchIsRefusedOnAPoolTooFullForIt(t *testing.T) {
 	}
 
 	h := newHarness(t)
-	h.host.status = "0 2097152 thin-pool 1 10/4096 13000/16384 - rw discard_passdown error_if_no_space - 1024"
+	h.host.status = "0 2097152 thin-pool 1 10/4096 13000000/16384000 - rw discard_passdown error_if_no_space - 1024"
 	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
 		t.Errorf("a launch on a pool under its limit was refused: %v", err)
 	}
@@ -762,8 +762,8 @@ func TestAPoolThatFillsDuringALaunchGivesNoRootDisk(t *testing.T) {
 	t.Parallel()
 
 	const (
-		healthy = "0 2097152 thin-pool 1 10/4096 10/16384 - rw discard_passdown error_if_no_space - 1024"
-		full    = "0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024"
+		healthy = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+		full    = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
 	)
 
 	for name, statuses := range map[string][]string{
@@ -806,30 +806,93 @@ func TestAFailedPoolsRefusalSaysItFailed(t *testing.T) {
 	}
 }
 
-// THE POOL IS FULL WHEN IT RAN OUT OF SPACE, ITS METADATA WENT READ-ONLY OR THE KERNEL
-// FAILED IT: each makes its guests' writes fail. A status that cannot be read is an
-// error, never a full pool, and a pool with room is not full.
-func TestTheRootPoolIsFullWhenItsGuestsWritesFail(t *testing.T) {
+// A FULL POOL MARKS EVERY VOLUME ON IT, DURABLY: the marks outlast the pool's room
+// coming back and a restart, a volume made once the pool has room again is not marked,
+// and a discarded volume's mark goes with it. A status that cannot be read is an error.
+func TestAFullPoolMarksEveryVolumeOnIt(t *testing.T) {
 	t.Parallel()
 
-	for status, full := range map[string]bool{
-		"0 2097152 thin-pool 1 10/4096 16384/16384 - out_of_data_space discard_passdown error_if_no_space - 1024": true,
-		"0 2097152 thin-pool 1 10/4096 10/16384 - ro discard_passdown error_if_no_space - 1024":                   true,
-		"0 1 thin-pool Fail": true,
-		"0 2097152 thin-pool 1 10/4096 15000/16384 - rw discard_passdown error_if_no_space - 1024": false,
-	} {
-		h := newHarness(t)
-		h.host.status = status
+	const (
+		roomy = "0 2097152 thin-pool 1 10/4096 10000/16384000 - rw discard_passdown error_if_no_space - 1024"
+		full  = "0 2097152 thin-pool 1 10/4096 16384000/16384000 - out_of_data_space discard_passdown error_if_no_space - 1024"
+	)
 
-		got, err := h.disk.RootPoolFull(t.Context())
-		if err != nil || got != full {
-			t.Errorf("a pool reading %q is full %v, %v; want %v", status, got, err, full)
+	h := newHarness(t)
+	h.host.status = roomy
+
+	for _, name := range []string{nameA, nameB} {
+		if _, err := h.disk.CloneRoot(t.Context(), generation, name, 0); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	h := newHarness(t)
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 0 {
+		t.Fatalf("a pool with room marked %v, %v", lost, err)
+	}
+
+	h.host.status = full
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || strings.Join(lost, ",") != nameA+","+nameB {
+		t.Fatalf("a full pool marked %v, %v; want both volumes", lost, err)
+	}
+
+	// THE ROOM COMES BACK, and a new process reads the same marks.
+	h.host.status = roomy
+	if lost, err := h.newDisk().LostWrites(t.Context()); err != nil || len(lost) != 2 {
+		t.Errorf("after the room came back and a restart the marks are %v, %v", lost, err)
+	}
+
+	third := "billet-33333333333333333333333333333333"
+	if _, err := h.disk.CloneRoot(t.Context(), generation, third, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.disk.DiscardRoot(t.Context(), nameA); err != nil {
+		t.Fatal(err)
+	}
+
+	if lost, err := h.disk.LostWrites(t.Context()); err != nil || strings.Join(lost, ",") != nameB {
+		t.Errorf("after a discard and a launch on a pool with room the marks are %v, %v; want only %s", lost, err, nameB)
+	}
+
+	for _, status := range []string{
+		"0 2097152 thin-pool 1 10/4096 10/16384000 - ro discard_passdown error_if_no_space - 1024",
+		"0 1 thin-pool Fail",
+	} {
+		h := newHarness(t)
+		h.host.status = roomy
+		if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err != nil {
+			t.Fatal(err)
+		}
+
+		h.host.status = status
+		if lost, err := h.disk.LostWrites(t.Context()); err != nil || len(lost) != 1 {
+			t.Errorf("a pool reading %q marked %v, %v", status, lost, err)
+		}
+	}
+
+	h = newHarness(t)
 	h.host.status = "not a status"
-	if full, err := h.disk.RootPoolFull(t.Context()); err == nil {
-		t.Errorf("an unreadable status answered full %v", full)
+	if lost, err := h.disk.LostWrites(t.Context()); err == nil {
+		t.Errorf("an unreadable status answered %v", lost)
+	}
+}
+
+// A ROOT DISK LARGER THAN THE POOL'S FREE DATA IS REFUSED: written in full, it would
+// fill the pool alone, and a re-run would fill it again.
+func TestARootDiskThatCouldFillThePoolAloneIsRefused(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	// An empty 10 GiB pool (163,840 blocks of 64 KiB), under its fill limit, and a
+	// 20 GiB root disk.
+	h.host.status = "0 2097152 thin-pool 1 10/4096 0/163840 - rw discard_passdown error_if_no_space - 1024"
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 20*config.GiB); !errors.Is(err, ErrPoolFull) ||
+		!strings.Contains(err.Error(), "alone") {
+		t.Fatalf("a root disk larger than the pool's free data answered %v", err)
+	}
+
+	if len(h.host.ids) != 0 {
+		t.Errorf("the refused root disk left ids %v", h.host.ids)
 	}
 }
