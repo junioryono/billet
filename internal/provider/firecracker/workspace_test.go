@@ -1199,8 +1199,17 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		"a /1 that misses the range": {`[{"dst":"128.0.0.0/1","dev":"tun0","table":"52"}]`, mesh, ""},
 		// THE LOCAL TABLE IS LOOKED IN FIRST (priority 0), and a catch-all there wins.
 		"a catch-all in the local table": {`[{"dst":"0.0.0.0/1","dev":"tun0","table":"local"}]`, "", "before"},
-		"rules ip could not tell":        {`[]`, `[{"priority":`, "could not tell"},
-		"no rule looks in main":          {`[]`, `[{"priority":0,"src":"all","table":"local"}]`, "could not tell"},
+		// A THROW GOES ON TO THE NEXT RULE, wherever it is and whatever it covers; an
+		// unreachable route ahead of main drops what it covers (iproute2 6.1.0's listing).
+		"a throw catch-all in the local table": {
+			`[{"type":"throw","dst":"default","table":"local","flags":[]},` +
+				`{"type":"throw","dst":"10.77.0.0/16","table":"52","flags":[]}]`, mesh, "",
+		},
+		"an unreachable catch-all ahead of main": {
+			`[{"type":"unreachable","dst":"0.0.0.0/1","table":"52","flags":[]}]`, mesh, "before",
+		},
+		"rules ip could not tell": {`[]`, `[{"priority":`, "could not tell"},
+		"no rule looks in main":   {`[]`, `[{"priority":0,"src":"all","table":"local"}]`, "could not tell"},
 	} {
 		h := newHarness(t)
 		h.p.pool = netip.MustParsePrefix("10.77.0.0/18")
@@ -2077,15 +2086,19 @@ func TestAPairWithoutItsNameIsUnmadeFromInside(t *testing.T) {
 			t.Fatalf("Restore = %v, want it cancelled", err)
 		}
 
-		if w.at("alias") >= 0 || w.at("unmake bwp-0") < 0 {
+		if w.at("unmake bwp-0") < 0 {
 			t.Errorf("the pair of a cancelled launch was not unmade from inside: %q", w.events)
+		}
+
+		if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the index of a cancelled launch's unmade pair is still claimed: %v", err)
 		}
 	})
 
 	t.Run("the rename refused and the delete failing", func(t *testing.T) {
 		t.Parallel()
 
-		h, w, _ := workspaceHarness(t)
+		h, w, ns := workspaceHarness(t)
 		want := publishWorkspaceGolden(t, h)
 
 		w.mu.Lock()
@@ -2104,6 +2117,43 @@ func TestAPairWithoutItsNameIsUnmadeFromInside(t *testing.T) {
 
 		if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); err != nil {
 			t.Errorf("the index of a taken device was given back: %v", err)
+		}
+
+		// WHAT THE FAILED DELETE LEFT GOES WITH THE NAMESPACE, which is let go.
+		if closed, _, _, _ := ns.state(); !closed {
+			t.Error("the namespace of a pair the delete left is still held")
+		}
+	})
+
+	// A MAKE THAT DID NOT ANSWER IS UNMADE FROM INSIDE all the same, since the kernel may
+	// have made the pair; and "no such device" there is nothing made.
+	t.Run("the make failing", func(t *testing.T) {
+		t.Parallel()
+
+		h, w, _ := workspaceHarness(t)
+		want := publishWorkspaceGolden(t, h)
+
+		h.mu.Lock()
+		h.refuse = func(bin string, args []string) error {
+			if bin == nsenterBinary && slices.Contains(args, "add") && slices.Contains(args, "veth") {
+				return errors.New("signal: killed")
+			}
+
+			return w.observe(t)(bin, args)
+		}
+		h.mu.Unlock()
+
+		if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err == nil ||
+			!strings.Contains(err.Error(), "make the veth") || strings.Contains(err.Error(), "delete the veth") {
+			t.Fatalf("Restore = %v, want the make's failure and no failed delete", err)
+		}
+
+		if !strings.Contains(h.everyArgument(), "-- ip link del dev "+workspacenet.Uplink) {
+			t.Errorf("a make that did not answer was not unmade from inside:\n%s", h.everyArgument())
+		}
+
+		if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the index of a make that made nothing is still claimed: %v", err)
 		}
 	})
 }

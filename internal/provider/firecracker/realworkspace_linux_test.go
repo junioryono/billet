@@ -374,6 +374,10 @@ func workspaceStatus(t *testing.T, p *Provider, name string) map[string]string {
 	deadline := time.Now().Add(30 * time.Second)
 
 	for {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s wrote no status within 30s of its restore", name)
+		}
+
 		code, body := readWorkspaceStatus(t, p, name)
 
 		switch {
@@ -387,7 +391,7 @@ func workspaceStatus(t *testing.T, p *Provider, name string) map[string]string {
 			}
 
 			return status
-		case code != http.StatusNotFound || time.Now().After(deadline):
+		case code != http.StatusNotFound:
 			t.Fatalf("%s's status: %d %q", name, code, body)
 		}
 

@@ -441,20 +441,11 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 	// holds, so a failure or a crash before it leaves nothing on the host.
 	pending := n.link.Pending
 
-	if err := inside(ipBinary, "link", "add", workspacenet.Uplink, "type", "veth", "peer", "name", pending,
-		"netns", hostNS.Path()); err != nil {
-		if isDeviceExists(err) {
-			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's to use",
-				errTapTaken, pending)
-		}
-
-		return fmt.Errorf("firecracker: make the veth %s of %s: %w", link, spec.Name, err)
-	}
-
 	// A PAIR NOT YET UNDER ITS NAME IS DELETED FROM INSIDE THE NAMESPACE on a failure: the
 	// namespace is this process's own, so its end needs no alias to be proved ours, and
 	// deleting it takes the host's end with it at once, where letting the namespace go
-	// leaves the host's end until the kernel's cleanup gets to it.
+	// leaves the host's end until the kernel's cleanup gets to it. No such device there is
+	// nothing made.
 	//
 	// ON A CONTEXT OF ITS OWN: a cancelled launch is the usual cause, and the launch's own
 	// context would refuse to run the very command that cleans up after it.
@@ -463,12 +454,24 @@ func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provi
 		defer cancel()
 
 		if _, err := p.run(cleanup, nsenterBinary, append(slices.Clone(in), ipBinary, "link", "del", "dev",
-			workspacenet.Uplink)); err != nil {
+			workspacenet.Uplink)); err != nil && !isNoSuchDevice(err) {
 			return errors.Join(cause, fmt.Errorf("firecracker: delete the veth %s of %s: %w", pending, spec.Name,
 				err))
 		}
 
 		return cause
+	}
+
+	if err := inside(ipBinary, "link", "add", workspacenet.Uplink, "type", "veth", "peer", "name", pending,
+		"netns", hostNS.Path()); err != nil {
+		if isDeviceExists(err) {
+			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's to use",
+				errTapTaken, pending)
+		}
+
+		// A MAKE THAT DID NOT ANSWER may have made the pair all the same (a launch
+		// cancelled with the command in flight kills ip, not what the kernel did).
+		return unmake(fmt.Errorf("firecracker: make the veth %s of %s: %w", link, spec.Name, err))
 	}
 
 	if err := host("link", "set", "dev", pending, "alias", workspacenet.LinkAlias(j.id)); err != nil {
@@ -706,9 +709,11 @@ func (r *workspaceRegistry) drop(name string) {
 // is handed a name it would fail on. An alias that cannot be read deletes nothing and
 // keeps the index.
 //
-// THE PENDING NAME TOO, bwp-<index>, by the same rule: a launch whose rename failed and
-// whose delete from inside the namespace failed too leaves one with this microVM's
-// alias, and one somebody else holds would fail every launch handed the index.
+// THE PENDING NAME TOO, bwp-<index>, by the same rule. One of billet's is there only
+// when a launch's delete from inside its namespace failed, and goes when that namespace
+// is let go; one with this microVM's alias is deleted here, one without (its alias never
+// set) is kept as any other, and one somebody else holds would fail every launch handed
+// the index, so it keeps it.
 func (p *Provider) removeWorkspaceLink(ctx context.Context, tap, jailID string) (resources, error) {
 	if tap == "" {
 		return resources{}, nil
@@ -1256,6 +1261,7 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 	}
 
 	var routes []struct {
+		Type  string `json:"type"`
 		Dst   string `json:"dst"`
 		Dev   string `json:"dev"`
 		Table string `json:"table"`
@@ -1288,7 +1294,10 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 			dst = netip.PrefixFrom(addr, addr.BitLen())
 		}
 
-		if p.vethsOwnRoute(r.Dev, dst) {
+		// A THROW DECIDES NOTHING: the kernel goes on to the next rule as if its table held
+		// no route there (ip lists it as `"type":"throw"`, iproute2 6.1.0, 2026-11-30). An
+		// unreachable, blackhole or prohibit route does decide, by dropping.
+		if p.vethsOwnRoute(r.Dev, dst) || r.Type == "throw" {
 			continue
 		}
 
