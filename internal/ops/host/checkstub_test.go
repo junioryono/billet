@@ -557,8 +557,12 @@ func defaultGroupServer(t *testing.T, visibility string, repos int) (*httptest.S
 			_, _ = fmt.Fprintf(w, `{"total_count":%d,"repositories":[]}`, repos)
 
 		case strings.Contains(r.URL.Path, "/actions/runner-groups/"):
+			// allows_public_repositories is in every group GitHub answers with
+			// (measured 2026-11-30), and these untrusted docker tiers are refused
+			// by `billet check` without it (ADR-034).
 			_, _ = fmt.Fprintf(w, `{"name":"Default","default":true,"visibility":%q,`+
-				`"restricted_to_workflows":false,"selected_workflows":[]}`, visibility)
+				`"restricted_to_workflows":false,"selected_workflows":[],`+
+				`"allows_public_repositories":false}`, visibility)
 
 		default:
 			_, _ = fmt.Fprint(w, `{"id": 42, "permissions": {

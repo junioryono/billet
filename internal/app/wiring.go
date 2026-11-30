@@ -125,6 +125,14 @@ func (p Provisioner) RemoveRunner(ctx context.Context, runnerID int64, runnerNam
 // workflow, whose ref only a shared commit relates to the run's, may read and
 // never write.
 var (
+	// WITHOUT IT AN UNTRUSTED DOCKER TIER IS REFUSED at startup and at every
+	// registration, both of which assert the method on these two (ADR-034).
+	_ interface {
+		ValidatePrivatePool(ctx context.Context, group string) error
+	} = Provisioner{}
+	_ interface {
+		ValidatePrivatePool(ctx context.Context, group string) error
+	} = NodeJIT{}
 	_ server.RunnerInspector = Provisioner{}
 	_ server.RunEvidence     = Provisioner{}
 	_ server.RunEvidence     = NodeJIT{}
@@ -199,6 +207,11 @@ func (p Provisioner) ValidateTrustedRunnerGroup(ctx context.Context, group strin
 	workflows []string,
 ) error {
 	return p.Client.ValidateTrustedRunnerGroup(ctx, group, workflows)
+}
+
+// ValidatePrivatePool proves GitHub keeps public repositories out of a pool.
+func (p Provisioner) ValidatePrivatePool(ctx context.Context, group string) error {
+	return p.Client.ValidatePrivatePool(ctx, group)
 }
 
 // JITSource adapts the client to what the node needs to mint registrations.
@@ -426,6 +439,12 @@ func (n NodeJIT) ValidateTrustedRunnerGroup(ctx context.Context, group string,
 	workflows []string,
 ) error {
 	return n.Client.ValidateTrustedRunnerGroup(ctx, group, workflows)
+}
+
+// ValidatePrivatePool proves, immediately before remote minting, that GitHub
+// keeps public repositories out of an untrusted container pool.
+func (n NodeJIT) ValidatePrivatePool(ctx context.Context, group string) error {
+	return n.Client.ValidatePrivatePool(ctx, group)
 }
 
 // JobsNamed reads whether a run is over and what its jobs of one name are doing.

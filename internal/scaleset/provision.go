@@ -73,6 +73,41 @@ func (c *Client) ValidateTrustedRunnerGroup(ctx context.Context, group string,
 	return nil
 }
 
+// ValidatePrivatePool proves GitHub keeps public repositories out of the pool a
+// tier's runners join: the tier's runner group (the default group when it names
+// none) on an organization, the repository itself on a repository target.
+func (c *Client) ValidatePrivatePool(ctx context.Context, group string) error {
+	if c.policy == nil {
+		return fmt.Errorf("scaleset: private-pool validation is not configured")
+	}
+
+	if c.target.Scope() == billetgithub.ScopeRepository {
+		if err := c.policy.ValidatePrivatePool(ctx, 0); err != nil {
+			return fmt.Errorf("scaleset: validate the private pool on %s: %w", c.target, err)
+		}
+
+		return nil
+	}
+
+	if group == "" {
+		group = DefaultRunnerGroup
+	}
+
+	rg, err := c.gh.GetRunnerGroupByName(ctx, group)
+	if err != nil {
+		return fmt.Errorf("scaleset: find runner group %q: %w", group, c.tokens.named(err))
+	}
+	if rg == nil {
+		return fmt.Errorf("scaleset: runner group %q does not exist", group)
+	}
+
+	if err := c.policy.ValidatePrivatePool(ctx, rg.ID); err != nil {
+		return fmt.Errorf("scaleset: validate the private pool of runner group %q: %w", group, err)
+	}
+
+	return nil
+}
+
 // RecoverRunner proves an exact legacy registration belongs to a scale set,
 // then reads its busy state through the credential-holding organization client.
 func (c *Client) RecoverRunner(

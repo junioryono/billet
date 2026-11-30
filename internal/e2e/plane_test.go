@@ -164,9 +164,13 @@ func (p *plane) route(w http.ResponseWriter, r *http.Request) {
 			map[string]any{"id": 1, "name": testGroup, "isDefaultGroup": false}))
 
 	case strings.Contains(path, "/actions/runner-groups/1"):
+		// allows_public_repositories IS IN EVERY ANSWER GitHub gives (measured
+		// 2026-11-30 on a fresh organization's groups), and an untrusted docker
+		// tier is refused at startup without it (ADR-034).
 		fakeactions.WriteJSON(p.t, w, map[string]any{
-			"restricted_to_workflows": true,
-			"selected_workflows":      []string{"acme/test/.github/workflows/e2e.yml@refs/heads/main"},
+			"restricted_to_workflows":    true,
+			"selected_workflows":         []string{"acme/test/.github/workflows/e2e.yml@refs/heads/main"},
+			"allows_public_repositories": false,
 		})
 
 	case strings.Contains(path, "acquirejobs"):

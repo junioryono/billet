@@ -39,7 +39,8 @@ Generate a `billet.yaml` that runs. It measures the host, writes a ceiling below
 | `--force` | overwrite the existing file even when it cannot be proved to be billet's own output |
 | `--provider docker\|firecracker\|tart\|ec2\|codebuild` | this host's backend (default `docker`) |
 | `--org` or `--repository` | the target: an organization, or one repository as `owner/name`; exactly one of the two |
-| `--runner-group`, `--workflow` (repeatable) | the trusted pool; required for docker, refused with `--repository` (a repository has no runner groups, so docker cannot serve one) |
+| `--accept-shared-kernel` | docker: untrusted tiers and `node.docker.untrusted_isolation: shared-kernel`, so every workflow of a private repository runs, pull requests included, in containers sharing the host's kernel; the control plane refuses a pool GitHub does not prove private ([ADR-034](decisions/adr-034-untrusted-docker-on-private-pools.md)). Works with `--org` and `--repository`; refused beside `--runner-group` or `--workflow`, and on any other backend |
+| `--runner-group`, `--workflow` (repeatable) | the trusted pool: only the listed workflows, on the listed refs, from a runner group GitHub restricts to them. Docker needs this or `--accept-shared-kernel`; refused with `--repository` (a repository has no runner groups). A pull request's run never matches such a list (measured 2026-11-30) |
 | `--listen` | the loopback address the server binds and the node dials (default `127.0.0.1:7717`) |
 | `--image` | the tier image (default: a runner container for docker, a golden generation for firecracker) |
 | `--emit file\|ansible` | write the file, or print the `billet_config` block for an inventory and write nothing |

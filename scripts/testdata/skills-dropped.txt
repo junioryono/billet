@@ -212,3 +212,4 @@ d340aa161466 ADR-029 (#541): a tier can now ask for a re-run, on GitHub's proof 
 4d79175bcca2 #922: the Ceph health check runs every five minutes, not hourly, because an OSD down for half an hour on 2026-11-25 fell between two hourly runs; the sentence now gives the interval and why more runs mail nothing more.
 5742ba43eb83 #911: the e2e list now ends with stranded_test.go, the end-to-end proof of a stranded job; the sentence names it with what it proves.
 2256df345681 A refused acknowledgement is now recovered by replacing the session; the sentence names only an Escrow error and a failed AcquireJobs as still stopping every tier.
+234e2c160800 ADR-034: a docker node admits untrusted work with node.docker.untrusted_isolation: shared-kernel, for a pool GitHub proves private before every registration; the rule is restated in privilege-and-trust.md

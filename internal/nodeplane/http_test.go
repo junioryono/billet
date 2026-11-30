@@ -606,6 +606,10 @@ func (*returnedJIT) JITConfig(context.Context, int, string, string) (nodeplane.J
 	return returnedRegistration{}, nil
 }
 
+// ValidatePrivatePool answers that GitHub keeps public repositories out, the
+// answer every untrusted docker tier in these tests needs before a mint.
+func (*returnedJIT) ValidatePrivatePool(context.Context, string) error { return nil }
+
 func (j *returnedJIT) RemoveRunner(_ context.Context, _ int64, name string) error {
 	j.removed = append(j.removed, name)
 	if j.onRemove != nil {

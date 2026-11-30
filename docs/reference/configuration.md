@@ -143,6 +143,10 @@ The per-sample series a node reports with each job records the wall time of its 
 
 `conf_path`, `user` (defaults to `billet`; `admin` is refused), `keyring_path`, `image_pool` (required), `cache_pool` (required).
 
+### `node.docker` (optional, docker only)
+
+`untrusted_isolation`: absent, this node runs only trusted tiers, as it always has. `shared-kernel` accepts untrusted work in containers that share this host's kernel, so every workflow of a private repository runs here, pull requests included, and a job that escapes its container is root on the host. The control plane mints such a job's registration only after GitHub proves the pool private: the tier's runner group (the default group when it names none) does not allow public repositories, or the repository target is not public. `billet check` asks the same, and refuses a config whose own docker node would refuse every job of an untrusted tier. `billet init --accept-shared-kernel` writes it. [ADR-034](decisions/adr-034-untrusted-docker-on-private-pools.md) says why.
+
 ### `node.tart` (optional)
 
 `untrusted_isolation` (`softnet`; absent means untrusted work is refused, and naming it makes `billet check` fatal until softnet is setuid root), `untrusted_dns`.

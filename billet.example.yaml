@@ -719,6 +719,18 @@ node:
     #
     # jail_user: billet
 
+  # THE CONTAINER BACKEND. Only read when provider is docker, and refused on any
+  # other. Omit it on a node that runs only a trusted pool's workflows.
+  #
+  # docker:
+  #   # UNTRUSTED WORK SHARES THIS HOST'S KERNEL. A container is not a security
+  #   # boundary: a job that escapes one is root here. Naming `shared-kernel`
+  #   # runs every workflow of your PRIVATE repositories, pull requests included,
+  #   # which a trusted pool's exact (workflow, branch) list never does. The
+  #   # control plane refuses a runner group that allows public repositories,
+  #   # or a public repository target, before every job (ADR-034).
+  #   untrusted_isolation: shared-kernel
+
   # THE APPLE SILICON BACKEND. Only read when provider is tart, and REFUSED on
   # any other, for the reason node.firecracker and node.ceph are refused: nothing
   # else consults it, so it would describe an isolation policy no launch applies.

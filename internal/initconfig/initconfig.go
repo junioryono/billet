@@ -283,6 +283,11 @@ type Params struct {
 	Repository string
 	// Provider is the compute backend. Docker, Firecracker and EC2 are all rendered.
 	Provider config.ProviderKind
+	// SharedKernel is --accept-shared-kernel: a docker generation with untrusted
+	// tiers and node.docker.untrusted_isolation: shared-kernel, for private
+	// repositories, in place of a trusted pool's runner group and allowlist
+	// (ADR-034). Refused for any other backend.
+	SharedKernel bool
 	// Image is the tier's image, handed verbatim to the backend: a container
 	// reference for docker, a published guest generation for firecracker. Empty
 	// selects the provider-appropriate default.
@@ -433,7 +438,18 @@ func Generate(p Params) (string, bool, error) {
 		return "", false, errRepositoryHasNoPool
 	}
 
-	if p.Repository != "" && p.Provider == config.ProviderDocker {
+	if p.SharedKernel && p.Provider != config.ProviderDocker {
+		return "", false, fmt.Errorf("--accept-shared-kernel is for the docker backend, whose "+
+			"containers share the host's kernel; %s isolates untrusted work behind a boundary of "+
+			"its own, so drop the flag", p.Provider)
+	}
+
+	if p.SharedKernel && (p.RunnerGroup != "" || len(p.Workflows) > 0) {
+		return "", false, errors.New("--accept-shared-kernel generates untrusted tiers, and " +
+			"--runner-group and --workflow name a trusted pool: give one or the other")
+	}
+
+	if p.Repository != "" && p.Provider == config.ProviderDocker && !p.SharedKernel {
 		return "", false, errDockerCannotServeRepository
 	}
 	// A BLANK-BUT-PRESENT VALUE IS NOT AN ABSENT ONE. Normalization trims, and a
@@ -497,7 +513,7 @@ func Generate(p Params) (string, bool, error) {
 		// A container shares the host kernel, so docker refuses anything that is
 		// not trusted — an untrusted docker trial is a config that loads and then
 		// refuses its first job. The policy is required, not optional.
-		if !trusted {
+		if !trusted && !p.SharedKernel {
 			return "", false, errDockerNeedsPolicy
 		}
 		if p.Image == "" {
@@ -707,12 +723,24 @@ func badImageRune(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(
 
 // errDockerNeedsPolicy is what a docker trial with no trusted-pool policy gets.
 var errDockerNeedsPolicy = errors.New(
-	"a docker trial needs --runner-group and at least one --workflow: docker shares the " +
-		"host kernel, so it refuses any workload that is not trusted, and a trusted pool is " +
-		"defined by a non-default GitHub runner group and an exact workflow allowlist. Create a " +
-		"runner group in your org (Settings → Actions → Runner groups), restrict it to the " +
-		"repositories and workflows you trust, and pass its name as --runner-group with each " +
-		"allowed workflow as --workflow owner/repo/.github/workflows/file.yml@refs/heads/main")
+	"docker shares the host kernel, so billet needs you to choose how much to trust:\n" +
+		"  --accept-shared-kernel   run every workflow from your PRIVATE repositories, pull " +
+		"requests included; billet refuses a runner group or repository that admits public " +
+		"ones. A job that escapes its container is root on this machine.\n" +
+		"  --runner-group G --workflow owner/repo/.github/workflows/file.yml@refs/heads/main\n" +
+		"                           run only the listed workflows on the listed branches, from " +
+		"a runner group you restrict in GitHub; pull-request runs never match such a list")
+
+// dockerSharedKernelBlock is the node.docker block --accept-shared-kernel writes.
+const dockerSharedKernelBlock = `
+  # UNTRUSTED WORK SHARES THIS MACHINE'S KERNEL. A container is not a security
+  # boundary: a job that escapes one is root here. Accepted for private
+  # repositories only; the control plane refuses a runner group that allows
+  # public repositories, or a public repository target, before every job.
+  # Remove this block to run only a trusted pool's workflows (ADR-034).
+  docker:
+    untrusted_isolation: shared-kernel
+`
 
 // errRepositoryHasNoPool is what --repository with a trusted-pool policy gets.
 var errRepositoryHasNoPool = errors.New(
@@ -725,12 +753,11 @@ var errRepositoryHasNoPool = errors.New(
 // gets: the one backend that admits only trusted work, on the one target kind
 // that cannot express any.
 var errDockerCannotServeRepository = errors.New(
-	"a docker trial cannot serve a repository target: docker shares the host kernel, so " +
-		"it refuses any workload that is not trusted, and a trusted pool is a runner group " +
-		"GitHub restricts, which a repository does not have. Use --org for a docker trial, " +
-		"or a backend that admits untrusted work behind a boundary of its own for " +
-		"--repository: firecracker (an untrusted bridge), tart (softnet isolation), ec2 " +
-		"(untrusted security groups)")
+	"a repository target's tiers are untrusted, because a repository has no runner groups " +
+		"to restrict, and docker shares the host kernel: pass --accept-shared-kernel to run a " +
+		"PRIVATE repository's workflows in containers anyway (billet refuses a public one), or " +
+		"use a backend with a boundary of its own: firecracker (an untrusted bridge), tart " +
+		"(softnet isolation), ec2 (untrusted security groups)")
 
 // trusted reports whether the tier policy makes a trusted pool, validating it
 // when any part is present. Absent policy is a legal untrusted pool (which
@@ -1206,6 +1233,14 @@ func renderConfig(p Params, trusted bool, appID, installationID int) string {
 		tierIntro = tartTierIntro(trusted)
 	} else {
 		tierBlock = renderTiers(tiers(ceilVCPU, ceilMemory), p, trusted)
+	}
+
+	if p.Provider == config.ProviderDocker && p.SharedKernel {
+		nodeBlocks = dockerSharedKernelBlock
+		tierIntro = "# These tiers are `trust: untrusted`: any workflow from a private repository\n" +
+			"# your App can see runs here, pull requests included, in a container that\n" +
+			"# shares this machine's kernel (node.docker above). The control plane checks\n" +
+			"# before every job that GitHub keeps public repositories out of the pool."
 	}
 
 	if p.Provider == config.ProviderFirecracker {

@@ -31,6 +31,10 @@ type targetJIT struct {
 	// removal answers.
 	recovery  nodeplane.JITRunnerRecovery
 	removeErr error
+	// privateErr is what the private-pool proof answers, and privateAsked how
+	// often it was asked.
+	privateErr   error
+	privateAsked int
 
 	mu           sync.Mutex
 	described    []string
@@ -109,6 +113,16 @@ func (j *targetJIT) ValidateTrustedRunnerGroup(_ context.Context, group string, 
 	j.validated = append(j.validated, group)
 
 	return nil
+}
+
+// ValidatePrivatePool answers privateErr, nil unless a test sets one.
+func (j *targetJIT) ValidatePrivatePool(context.Context, string) error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	j.privateAsked++
+
+	return j.privateErr
 }
 
 func (j *targetJIT) snapshot() (described, minted, validated []string) {

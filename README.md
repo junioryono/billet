@@ -74,7 +74,7 @@ The runner group must be workflow-restricted before `init`, and the App is creat
 | `tart` | Apple Silicon | a VM under Apple's hypervisor; macOS or arm64 Linux guests | with softnet isolation |
 | `ec2` | AWS | one instance per job, destroyed with it | with a separate security group |
 | `codebuild` | AWS | one build per job on managed hosts, Linux or Apple Silicon | refused |
-| `docker` | anywhere with Docker | a container sharing the host kernel | refused |
+| `docker` | anywhere with Docker | a container sharing the host kernel | refused; private repositories' pull requests only with `untrusted_isolation: shared-kernel` |
 
 Storage is a property of the site: a Ceph pool for Firecracker hosts, EBS snapshots with an S3 pointer for EC2. The ledger is SQLite on local disk by default, or PostgreSQL when the controller should be rebuildable rather than restored.
 
