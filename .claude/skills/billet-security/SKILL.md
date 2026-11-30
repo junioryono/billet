@@ -56,6 +56,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A cache publishes only what the ref GitHub proves may write, and reads are the pool's (#226, ADR-013).**
 - **The Git proxy holds a job's GitHub credentials for exactly one request.**
 - **No cache bearer is written where a job can read it after the fact.**
+- **The Actions runtime token is read for one claim and nothing else (#948).**
 
 ### The edge: [references/edge.md](references/edge.md)
 

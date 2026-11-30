@@ -185,7 +185,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 52
+	Version = 53
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -697,6 +697,20 @@ const (
 	// destroy the workspace as an orphan, so none is ever sent one. MinVersion does
 	// not move: nothing a pairing below this does changes.
 	VersionWorkspaces = 52
+
+	// VersionCacheRunHint is the version from which a node may name, on its
+	// cache-authority request, the run its job's own Actions token names
+	// (CacheAuthorityRunParam), and the plane may answer a lease not yet bound with
+	// an authority for reads only (CacheAuthority.Provisional), proved from GitHub's
+	// record of that run (#948).
+	//
+	// REPORTED, NOT REFUSED, IN BOTH DIRECTIONS. A node gates the parameter where it
+	// sends it, so an older plane is never named a run; one that were would ignore a
+	// query parameter it does not read and answer as it always did. A plane answers
+	// provisionally only a request that named a run, which a node below this never
+	// sends, so an older node is never given an answer it would keep for writes.
+	// MinVersion does not move.
+	VersionCacheRunHint = 53
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -1361,7 +1375,16 @@ type CacheAuthority struct {
 	Proven         bool   `json:"proven"`
 	WriteOwnRef    bool   `json:"write_own_ref"`
 	PublishDefault bool   `json:"publish_default"`
+	// Provisional is VersionCacheRunHint's: an answer for reads only, given before
+	// the job was bound, to a node that named its job's run. A plane below it
+	// never sends one, and a node below it never names a run to be given one.
+	Provisional bool `json:"provisional,omitempty"`
 }
+
+// CacheAuthorityRunParam is the cache-authority request's query parameter that
+// names the run the job's own Actions token names (VersionCacheRunHint). It is a
+// hint, never trusted: the plane proves the job from GitHub's record of that run.
+const CacheAuthorityRunParam = "run"
 
 // CacheAuthorityResponse answers a node asking what one of its leases' job may
 // do with a cache, while the job runs.

@@ -156,4 +156,8 @@ type CacheAuthority struct {
 	WriteOwnRef bool
 	// PublishDefault says the job may publish what the default branch reads.
 	PublishDefault bool
+	// Provisional says the authority was proved from GitHub's record of the run
+	// before JobStarted bound the job, and grants reads only: WriteOwnRef and
+	// PublishDefault are false, and a holder asks again before a write (#948).
+	Provisional bool
 }

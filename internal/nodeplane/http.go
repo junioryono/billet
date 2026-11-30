@@ -505,6 +505,9 @@ type handler struct {
 	// egress keeps egress reports; nil when the lease store keeps none, and the
 	// route refuses.
 	egress EgressReportStore
+	// early remembers what GitHub's record of a named run said about a lease not
+	// yet bound, and bounds how often it is asked (#948).
+	early earlyAuthorities
 	// authorities remembers what GitHub's record said about a running job, so a
 	// job whose cache calls cannot be proved does not ask GitHub on every call.
 	authorities authorityMemory
@@ -2592,7 +2595,8 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 			Authority: *nodeapiAuthority(server.ScopedCacheAuthority(spec, a)),
 		})
 	}
-	if spec.Publish != config.CachePublishDefaultBranch || bindingErr != nil {
+	runHint := cacheRunHint(r)
+	if spec.Publish != config.CachePublishDefaultBranch || (bindingErr != nil && runHint <= 0) {
 		answer(unproven)
 		return
 	}
@@ -2604,6 +2608,22 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 	evidence, ok := src.(server.RunEvidence)
 	if !ok {
 		answer(unproven)
+		return
+	}
+	// NOT BOUND YET, AND THE NODE NAMED A RUN: GitHub's record of that run may prove
+	// the job before JobStarted does, for reads only (server.DecideEarlyCacheAuthority).
+	if bindingErr != nil {
+		runners, ok := src.(server.RunRunners)
+		if !ok {
+			answer(unproven)
+			return
+		}
+		answer(h.early.resolve(r.Context(), leaseID, runHint, time.Now(), func(
+			ctx context.Context,
+		) (dispatch.CacheAuthority, error) {
+			return server.EarlyCacheAuthority(ctx, evidence, runners, leaseID,
+				provider.InstanceName(leaseID), runHint, spec.Owner, spec.Repository)
+		}, h.log))
 		return
 	}
 	authority := h.authorities.resolve(r.Context(), leaseID, binding, time.Now(), func(
@@ -2618,6 +2638,101 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 		return authority, err == nil
 	})
 	answer(authority)
+}
+
+// cacheRunHint is the run a cache-authority request names, or zero for none or
+// for one that is not a positive number. It is the guest's, and only says where
+// to look.
+func cacheRunHint(r *http.Request) int64 {
+	run, err := strconv.ParseInt(r.URL.Query().Get(nodeapi.CacheAuthorityRunParam), 10, 64)
+	if err != nil || run <= 0 {
+		return 0
+	}
+
+	return run
+}
+
+// How often a lease not yet bound may have a named run read, and how many times
+// in all. The record names a job's runner a median of 2 s and at most 4 s after
+// GitHub starts it (#948, 2026-11-29), so a few reads a few seconds apart find
+// it, and a run that never names this lease's runner stops costing reads.
+const (
+	earlyRetryAfter = 3 * time.Second
+	earlyMaxReads   = 8
+)
+
+// earlyAuthorities keeps, per lease and named run, the early answer once one is
+// proved, and when the record may next be read. One read at a time per entry: a
+// call that finds one in flight, or comes before the next read is due, or after
+// the last, is answered unbound and waits as it would have. The zero value is
+// ready.
+type earlyAuthorities struct {
+	mu      sync.Mutex
+	entries map[string]*earlyAuthority
+}
+
+type earlyAuthority struct {
+	proved  *dispatch.CacheAuthority
+	reads   int
+	next    time.Time
+	asking  bool
+	touched time.Time
+}
+
+func (m *earlyAuthorities) resolve(
+	ctx context.Context, leaseID string, runID int64, now time.Time,
+	read func(context.Context) (dispatch.CacheAuthority, error), log *slog.Logger,
+) dispatch.CacheAuthority {
+	unbound := dispatch.CacheAuthority{LeaseID: leaseID}
+	key := leaseID + "\x00" + strconv.FormatInt(runID, 10)
+
+	m.mu.Lock()
+	if m.entries == nil {
+		m.entries = make(map[string]*earlyAuthority)
+	}
+	for k, entry := range m.entries {
+		if !entry.asking && now.Sub(entry.touched) > authorityDecidedFor {
+			delete(m.entries, k)
+		}
+	}
+	entry := m.entries[key]
+	if entry == nil {
+		entry = &earlyAuthority{}
+		m.entries[key] = entry
+	}
+	entry.touched = now
+	switch {
+	case entry.proved != nil:
+		answer := *entry.proved
+		m.mu.Unlock()
+
+		return answer
+	case entry.asking, now.Before(entry.next), entry.reads >= earlyMaxReads:
+		m.mu.Unlock()
+
+		return unbound
+	}
+	entry.asking = true
+	entry.reads++
+	m.mu.Unlock()
+
+	authority, err := read(ctx)
+	if err != nil {
+		log.Warn("could not read GitHub's record of the run a job named; its first cache call waits for "+
+			"the job to be bound", "lease", leaseID, "run", runID, "error", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry.asking = false
+	entry.next = now.Add(earlyRetryAfter)
+	if err == nil && authority.Proven && authority.Provisional && authority.JobID != "" {
+		entry.proved = &authority
+
+		return authority
+	}
+
+	return unbound
 }
 
 // How long an answer about a running job stands. A decided one describes a
