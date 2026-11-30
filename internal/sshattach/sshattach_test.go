@@ -658,10 +658,10 @@ func TestATerminalsEndWaitsAMomentForTheClientsClose(t *testing.T) {
 				t.Errorf("the connection's deadline is %v, want %v", conn.deadline(), want)
 			}
 
+			// A CLIENT THAT NEVER CLOSES IS WAITED FOR UNTIL THE END RETURNS, so the bubble's
+			// clock says when that was, shortened or lengthened alike.
 			if clientCloses {
 				close(ended)
-			} else {
-				time.Sleep(time.Second)
 			}
 
 			<-done
