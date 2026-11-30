@@ -9,6 +9,9 @@
 <style>{{.Style}}</style>
 </head>
 <body>
+{{- with .Frame.Back}}
+<nav class="site"><a href="{{.}}">All jobs on this site</a></nav>
+{{- end}}
 {{- with .Page}}
 <header>
 <p class="kicker">billet job</p>
@@ -351,9 +354,9 @@
 {{- end}}
 {{- end}}
 </section>
-
-<footer>Rendered by <code>billet jobs show --html</code> from the ledger and GitHub's record of the run. Read-only: the page fetches nothing.</footer>
 {{- end}}
+
+<footer>Rendered by <code>{{.Frame.Command}}</code> from the ledger{{if .Frame.FromGitHub}} and GitHub's record of the run{{end}}. Read-only: the page fetches nothing.</footer>
 <script>{{.Script}}</script>
 </body>
 </html>
