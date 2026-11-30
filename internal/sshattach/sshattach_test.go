@@ -626,35 +626,39 @@ func TestAShellsStatusReachesAClientThroughAKeyExchange(t *testing.T) {
 
 // A TERMINAL'S END WAITS A MOMENT FOR THE CLIENT'S CLOSE before it closes the connection,
 // and no longer: what the end queued during a key exchange goes with a connection closed at
-// once. Its guest and channel are closed first, and the connection given the same moment.
+// once. Its guest is closed first, then the connection given the moment for reads and writes
+// alike before the channel's close can wait on it, then the channel closed. The moment is the
+// one it is given, never a second of its own.
 func TestATerminalsEndWaitsAMomentForTheClientsClose(t *testing.T) {
 	t.Parallel()
 
+	const moment = 3 * time.Second
+
 	for _, clientCloses := range []bool{true, false} {
 		synctest.Test(t, func(t *testing.T) {
-			guest, channel, conn := &fakeEnd{}, &fakeEnd{}, &fakeEnd{}
+			var steps endSteps
+
+			guest, channel, conn := &fakeEnd{name: "guest", steps: &steps}, &fakeEnd{name: "channel", steps: &steps},
+				&fakeEnd{name: "connection", steps: &steps}
 			ended := make(chan struct{})
 			start := time.Now()
-
 			done := make(chan struct{})
 
 			go func() {
 				defer close(done)
 
-				endTerminal(guest, channel, conn, ended, time.Second, func() {})
+				endTerminal(guest, channel, conn, ended, moment, func() { steps.add("told") })
 			}()
 
 			synctest.Wait()
 
-			if !guest.closed.Load() || !channel.closed.Load() {
-				t.Fatal("the guest and the channel were not closed first")
+			// NOTHING FATAL BEFORE THE JOIN, so a failure leaves nothing in the bubble waiting.
+			want := []string{"guest closed", "connection deadline", "channel closed", "told"}
+			if got := steps.so(); !slices.Equal(got, want) {
+				t.Errorf("before the client's close the end did %v, want %v", got, want)
 			}
 
-			if conn.closed.Load() {
-				t.Fatal("the connection was closed before the client's close or the moment")
-			}
-
-			if want := start.Add(time.Second); !conn.deadline().Equal(want) {
+			if want := start.Add(moment); !conn.deadline().Equal(want) {
 				t.Errorf("the connection's deadline is %v, want %v", conn.deadline(), want)
 			}
 
@@ -666,35 +670,59 @@ func TestATerminalsEndWaitsAMomentForTheClientsClose(t *testing.T) {
 
 			<-done
 
-			if !conn.closed.Load() {
-				t.Fatal("the connection was not closed")
+			if got := steps.so(); len(got) == 0 || got[len(got)-1] != "connection closed" {
+				t.Errorf("the end did %v, want the connection closed last", got)
 			}
 
-			if took, want := time.Since(start), map[bool]time.Duration{true: 0, false: time.Second}[clientCloses]; took != want {
+			if took, want := time.Since(start), map[bool]time.Duration{true: 0, false: moment}[clientCloses]; took != want {
 				t.Errorf("the client closing %t, the connection was closed after %v, want %v", clientCloses, took, want)
 			}
 		})
 	}
 }
 
-// fakeEnd is a guest, a channel or a connection a terminal's end closes.
+// endSteps is what a terminal's end did, in order.
+type endSteps struct {
+	mu   sync.Mutex
+	done []string
+}
+
+func (s *endSteps) add(step string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.done = append(s.done, step)
+}
+
+func (s *endSteps) so() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return slices.Clone(s.done)
+}
+
+// fakeEnd is a guest, a channel or a connection a terminal's end closes, noting what was done
+// to it.
 type fakeEnd struct {
-	closed atomic.Bool
-	mu     sync.Mutex
-	until  time.Time
+	name  string
+	steps *endSteps
+
+	mu    sync.Mutex
+	until time.Time
 }
 
 func (f *fakeEnd) Close() error {
-	f.closed.Store(true)
+	f.steps.add(f.name + " closed")
 
 	return nil
 }
 
 func (f *fakeEnd) SetDeadline(t time.Time) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	f.until = t
+	f.mu.Unlock()
+
+	f.steps.add(f.name + " deadline")
 
 	return nil
 }
