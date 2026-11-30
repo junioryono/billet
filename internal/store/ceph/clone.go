@@ -422,6 +422,8 @@ func (c *Client) removeClone(ctx context.Context, name string) error {
 // instead yields an empty string for every row, which reads as "nothing is
 // mapped" and silently skips the unmap.
 type mappedDevice struct {
+	// ID is the kernel's device id, the directory under /sys/bus/rbd/devices.
+	ID     string `json:"id"`
 	Pool   string `json:"pool"`
 	Name   string `json:"name"`
 	Device string `json:"device"`

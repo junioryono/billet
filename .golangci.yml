@@ -456,6 +456,17 @@ linters:
             - github.com/junioryono/billet/internal/durablefile$
             - github.com/junioryono/billet/internal/regularfile$
 
+        # A NODE'S THIN POOL FOR ROOT DISKS IS A LEAF (ADR-033). The Firecracker
+        # provider and the node both drive it, and it reaches neither: the standard
+        # library and the one durable install its volume registry is written through.
+        thinpool:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/thinpool/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/durablefile$
+
         # The node's record of its macOS limit: a leaf for the same reason (ADR-021).
         macoslimit:
           list-mode: strict
@@ -1296,6 +1307,25 @@ linters:
       # the cache off; main's lint passed on the same two files). A directive
       # would be reported unused on a smaller build, as for the files above.
       - path: (^|/)internal/ops/host/(checkneedrestart|serverretire)\.go$
+        linters:
+          - gosec
+        text: G703
+
+      # THE SAME REACH, IN THE CEPH STORE. origin.go's holdOrigin reads the kernel's
+      # sysfs record of an origin's device and compares it with what it expects, and
+      # the bytes it reads go nowhere else. From the commit that added that read
+      # (2026-11-30), gosec's taint analysis reports four sinks it does not reach,
+      # each unchanged: the runner of every rbd and ceph command (the configured
+      # binaries and billet's own arguments), debugfs and e2fsck on a device the
+      # kernel's table names, and the writeback check's open of a device it was
+      # given. Removing only that one read makes all four reports go, and reading
+      # through os.Open, a function value or raw bytes did not. Excluded by file
+      # and rule, like the files above.
+      - path: (^|/)internal/store/ceph/(ceph|arch|generationcheck)\.go$
+        linters:
+          - gosec
+        text: G702
+      - path: (^|/)internal/store/ceph/writtenback\.go$
         linters:
           - gosec
         text: G703
