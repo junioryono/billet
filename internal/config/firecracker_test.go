@@ -349,3 +349,58 @@ func TestACPUPlacementIsCompactSpreadPackedOrNothing(t *testing.T) {
 		t.Errorf("a padded placement normalized to %q, want %q", f.CPUPlacement, CPUPlacementSpread)
 	}
 }
+
+// A ROOT POOL NAMES TWO DIFFERENT DEVICES UNDER /dev THAT A TABLE CAN CARRY, AND A
+// FILL LIMIT THAT LEAVES ROOM; ITS DEFAULT IS ONE THAT DOES.
+func TestARootPoolIsTwoDevicesAndALimitThatLeavesRoom(t *testing.T) {
+	t.Parallel()
+
+	good := RootPoolConfig{
+		Metadata: "/dev/disk/by-partlabel/billet-thin-metadata",
+		Data:     "/dev/disk/by-partlabel/billet-thin-data",
+	}
+
+	f := validFirecracker()
+	f.RootPool = &good
+	f.Normalize()
+
+	if errs := CheckFirecracker(f); len(errs) != 0 {
+		t.Fatalf("a good root pool was refused: %v", errs)
+	}
+
+	if f.RootPool.FillLimitPercent != DefaultRootPoolFillLimit {
+		t.Errorf("an unset fill limit is %d, not the default", f.RootPool.FillLimitPercent)
+	}
+
+	for name, change := range map[string]func(*RootPoolConfig){
+		"no metadata device":     func(p *RootPoolConfig) { p.Metadata = "" },
+		"no data device":         func(p *RootPoolConfig) { p.Data = "" },
+		"a relative device":      func(p *RootPoolConfig) { p.Data = "disk/by-partlabel/x" },
+		"a path outside /dev":    func(p *RootPoolConfig) { p.Data = "/var/lib/billet/pool.img" },
+		"a path that climbs out": func(p *RootPoolConfig) { p.Data = "/dev/../etc/passwd" },
+		"whitespace inside":      func(p *RootPoolConfig) { p.Data = "/dev/disk/by-id/a b" },
+		"one device for both":    func(p *RootPoolConfig) { p.Data = p.Metadata },
+		"a zero limit":           func(p *RootPoolConfig) { p.FillLimitPercent = -1 },
+		"a full limit":           func(p *RootPoolConfig) { p.FillLimitPercent = 100 },
+	} {
+		pool := good
+		pool.FillLimitPercent = DefaultRootPoolFillLimit
+		change(&pool)
+
+		f := validFirecracker()
+		f.RootPool = &pool
+
+		if got := firecrackerErrors(f); !strings.Contains(got, "root_pool") {
+			t.Errorf("a root pool with %s was accepted (%q)", name, got)
+		}
+	}
+}
+
+// NO ROOT POOL IS THE DEFAULT, and RBD clones stay the root disks.
+func TestARootPoolIsOptional(t *testing.T) {
+	t.Parallel()
+
+	if f := validFirecracker(); f.RootPool != nil || len(CheckFirecracker(f)) != 0 {
+		t.Errorf("a block without a root pool reads %+v, %v", f.RootPool, CheckFirecracker(f))
+	}
+}

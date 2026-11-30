@@ -1,0 +1,987 @@
+package workspacectl
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// goldens carries every golden the ledger still has something to do for one step.
+func (c *Controller) goldens(ctx context.Context) error {
+	goldens, err := c.alloc.UnsettledGoldens(ctx)
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+
+	for idx := range goldens {
+		g := &goldens[idx]
+		var err error
+
+		switch g.State {
+		case workspace.GoldenBuilding:
+			err = c.build(ctx, *g)
+		case workspace.GoldenPublishing:
+			err = c.publish(ctx, *g)
+		case workspace.GoldenRetired:
+			if err = c.alloc.BeginGoldenRemoval(ctx, g.ID); errors.Is(err, alloc.ErrWorkspaceRefused) {
+				err = nil
+			}
+		case workspace.GoldenRemoving:
+			err = c.remove(ctx, *g)
+		}
+
+		if err != nil {
+			errs = append(errs, fmt.Errorf("golden %s: %w", g.ID, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// build starts a golden's builder, captures it once it runs, and records the
+// evidence only from the node process that took the builder's launch.
+func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
+	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
+	if err != nil {
+		return err
+	}
+
+	switch b.Phase {
+	case workspace.PhaseLaunching:
+		// A BUILD HANDED TO A PROCESS SINCE REPLACED IS NEVER HANDED TO ANOTHER: its
+		// evidence is accepted only from the process that took its launch, and a
+		// replacement that found that VMM running would vouch for compute it never
+		// started. The golden fails, and its builder is stopped on proof.
+		if target, ok := c.wire.WorkspaceTargetOf(b.Node); ok && b.HolderIncarnation != "" &&
+			target.Incarnation != b.HolderIncarnation {
+			return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+				"the node process its launch was handed to was replaced before the launch was answered")
+		}
+
+		_, err := c.launch(ctx, b, nodeapi.CommandGoldenBuild,
+			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
+
+		return err
+
+	case workspace.PhasePlaced:
+		_, err := c.launch(ctx, b, nodeapi.CommandGoldenBuild,
+			nodeapi.WorkspaceCommand{Image: g.Image, VCPU: g.VCPU, Memory: g.Memory})
+
+		return err
+
+	case workspace.PhaseRunning:
+	default:
+		return nil
+	}
+
+	target, ok := c.wire.WorkspaceTargetOf(b.Node)
+	if !ok {
+		return nil
+	}
+
+	// A BUILD WHOSE PROCESS WAS REPLACED CAN NEVER BE CAPTURED: its evidence is
+	// accepted only from the process that took the launch, and the capture is fenced
+	// to it. The golden fails, and its builder is stopped like any compute nothing
+	// waits for.
+	if target.Incarnation != b.HolderIncarnation {
+		c.log.Warn("a golden's build was started by a node process that has since been replaced; the "+
+			"build fails and its builder is stopped", "golden", g.ID, "builder", b.ID, "node", b.Node)
+
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+			"the node process that started its builder was replaced before it was captured")
+	}
+
+	res, incarnation, err := c.ask(ctx, b.Node, nodeapi.CommandGoldenCapture, nodeapi.WorkspaceCommand{
+		Compute: b.ID, Provider: b.Provider, Snapshot: g.Snapshot, Scope: g.Scope,
+	}, nodeplane.WorkspaceDispatch{Incarnation: b.HolderIncarnation, Provider: b.Provider})
+	if err != nil {
+		return err
+	}
+
+	// EVIDENCE TRAVELS WITH A CAPTURE THAT PUBLISHED, durable or not yet: a restore
+	// can already find it, so the record is written either way.
+	if res.Workspace.Evidence == nil {
+		return fmt.Errorf("capture of %s on %s: %s", b.ID, b.Node, res.Error)
+	}
+
+	ev := *res.Workspace.Evidence
+
+	err = c.alloc.RecordGoldenEvidence(ctx, b.ID, b.Epoch, incarnation, c.deployment, workspace.GoldenEvidence{
+		Deployment: ev.Deployment, Builder: ev.Builder, Scope: ev.Scope, Disk: ev.Disk,
+		Fingerprint: ev.Fingerprint, Record: ev.Record, State: ev.State, Memory: ev.Memory,
+	})
+	if errors.Is(err, alloc.ErrEvidenceRefused) {
+		c.log.Error("refused a golden's evidence; the build fails and its builder is stopped",
+			"golden", g.ID, "builder", b.ID, "node", b.Node, "error", err)
+
+		return errors.Join(err, c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding, err.Error()))
+	}
+
+	return err
+}
+
+// publish shares a golden through its store, stops its builder, and publishes it
+// once the builder is proved gone: the VMM a golden came from never runs again.
+func (c *Controller) publish(ctx context.Context, g workspace.Golden) error {
+	b, err := c.alloc.WorkspaceCompute(ctx, g.BuilderCompute)
+	if err != nil {
+		return err
+	}
+
+	if b.Phase.Charged() {
+		if _, ok := c.wire.WorkspaceTargetOf(g.Node); ok {
+			res, _, err := c.ask(ctx, g.Node, nodeapi.CommandGoldenShare, nodeapi.WorkspaceCommand{
+				Snapshot: g.Snapshot, Golden: goldenEvidence(g),
+			}, nodeplane.WorkspaceDispatch{})
+			if err != nil || !res.OK {
+				// SHARING ONLY LETS ANOTHER HOST FETCH IT: the golden is restorable where
+				// it was captured either way, and only there until a later share succeeds.
+				c.log.Warn("could not share a golden through its store; only its own host restores it until a "+
+					"later pass shares it", "golden", g.ID, "error", resultErr(res, err))
+			} else if err := c.alloc.MarkGoldenShared(ctx, g.ID); err != nil {
+				return err
+			}
+		}
+
+		return c.stop(ctx, b)
+	}
+
+	return c.alloc.PublishGolden(ctx, g.ID)
+}
+
+// remove takes a retired golden off every host that holds it, and then reclaims its
+// family from its store, recording it removed only on each proof.
+func (c *Controller) remove(ctx context.Context, g workspace.Golden) error {
+	copies, err := c.alloc.GoldenCopies(ctx, g.ID)
+	if err != nil {
+		return err
+	}
+
+	left := 0
+
+	for node, st := range copies {
+		if st == workspace.CopyRemoved {
+			continue
+		}
+
+		left++
+
+		if _, ok := c.wire.WorkspaceTargetOf(node); !ok {
+			// A HOST AN OPERATOR DECOMMISSIONED TOOK ITS COPY WITH IT, on the operator's
+			// word, which is what a decommission is; a host merely out of contact is
+			// waited for.
+			gone, err := c.alloc.NodeDecommissioned(ctx, node)
+			if err != nil {
+				return err
+			}
+
+			if gone {
+				if err := c.alloc.MarkGoldenCopy(ctx, g.ID, node, workspace.CopyRemoved); err != nil {
+					return err
+				}
+
+				left--
+			}
+
+			continue
+		}
+
+		res, _, err := c.ask(ctx, node, nodeapi.CommandGoldenRemove, nodeapi.WorkspaceCommand{
+			Snapshot: g.Snapshot, Golden: goldenEvidence(g),
+		}, nodeplane.WorkspaceDispatch{})
+		if err != nil {
+			return err
+		}
+
+		if !res.OK && !res.Workspace.Absent {
+			return fmt.Errorf("remove the copy on %s: %s", node, res.Error)
+		}
+
+		if err := c.alloc.MarkGoldenCopy(ctx, g.ID, node, workspace.CopyRemoved); err != nil {
+			return err
+		}
+
+		left--
+	}
+
+	if left > 0 {
+		return nil
+	}
+
+	node, ok := c.storeNode(ctx, g.StoreID, false)
+	if !ok {
+		return nil
+	}
+
+	res, _, err := c.ask(ctx, node, nodeapi.CommandGoldenReclaim,
+		nodeapi.WorkspaceCommand{Builders: []string{g.BuilderCompute}}, nodeplane.WorkspaceDispatch{})
+	if err != nil {
+		return err
+	}
+
+	if !res.OK || !slices.Contains(res.Workspace.Reclaimed, g.BuilderCompute) {
+		return fmt.Errorf("reclaim its family on %s: %s", node, res.Error)
+	}
+
+	return c.alloc.FinishGoldenRemoval(ctx, g.ID)
+}
+
+// storeNode is a host registered now whose golden store is store, and that runs
+// workspaces when runs is set (a workspace's storage is discarded only by one).
+func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (string, bool) {
+	if store == "" {
+		return "", false
+	}
+
+	nodes, err := c.alloc.WorkspaceNodes(ctx)
+	if err != nil {
+		return "", false
+	}
+
+	for _, n := range nodes {
+		if n.Store != store || n.Wire < nodeapi.VersionWorkspaces || (runs && !n.Runs) {
+			continue
+		}
+
+		if _, ok := c.wire.WorkspaceTargetOf(n.Name); ok {
+			return n.Name, true
+		}
+	}
+
+	return "", false
+}
+
+// workspaces carries every open workspace's explicit request one step further.
+func (c *Controller) workspaces(ctx context.Context) error {
+	open, err := c.alloc.OpenWorkspaces(ctx)
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+
+	for idx := range open {
+		ws := &open[idx]
+		var err error
+
+		switch {
+		case ws.Request == workspace.RequestDestroy && ws.State != workspace.StateDestroying:
+			err = c.alloc.BeginDestroy(ctx, ws.ID, ws.Epoch)
+		case ws.State == workspace.StateDestroying:
+			err = c.destroy(ctx, *ws)
+		case ws.State == workspace.StateRunning && ws.Request == workspace.RequestSuspend,
+			ws.State == workspace.StateSuspending:
+			err = c.suspend(ctx, *ws)
+		case ws.State == workspace.StateSuspended && ws.Request == workspace.RequestResume:
+			_, _, err = c.alloc.BeginResume(ctx, ws.ID, ws.Epoch)
+			if errors.Is(err, alloc.ErrNoCapacity) {
+				c.log.Warn("a workspace's resume waits for room on the host that holds its generation",
+					"workspace", ws.ID, "error", err)
+
+				err = nil
+			}
+		}
+
+		if err != nil {
+			errs = append(errs, fmt.Errorf("workspace %s: %w", ws.ID, err))
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// suspend asks a running workspace's host to capture a generation and then stop its
+// VMM, asking again with the same generation until an answer proves where it got.
+func (c *Controller) suspend(ctx context.Context, ws workspace.Workspace) error {
+	var gen workspace.Generation
+
+	if ws.State == workspace.StateRunning {
+		g, err := c.alloc.BeginSuspend(ctx, ws.ID, ws.Epoch)
+		if err != nil {
+			return err
+		}
+
+		gen = g
+	} else {
+		gens, err := c.alloc.Generations(ctx, ws.ID)
+		if err != nil {
+			return err
+		}
+
+		found := false
+
+		for i := len(gens) - 1; i >= 0; i-- {
+			if gens[i].State == workspace.GenerationWriting || gens[i].State == workspace.GenerationComplete {
+				gen, found = gens[i], true
+
+				break
+			}
+		}
+
+		if !found {
+			return nil
+		}
+	}
+
+	cmp, err := c.alloc.WorkspaceCompute(ctx, gen.SourceCompute)
+	if err != nil {
+		return err
+	}
+
+	if !cmp.Phase.Charged() {
+		return nil
+	}
+
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		return nil
+	}
+
+	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceSuspend, nodeapi.WorkspaceCommand{
+		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Generation: gen.ID,
+	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider})
+	if err != nil {
+		return err
+	}
+
+	if res.Workspace.Aborted {
+		current, err := c.alloc.Workspace(ctx, ws.ID)
+		if err != nil {
+			return err
+		}
+
+		return c.alloc.AbortSuspend(ctx, ws.ID, current.Epoch, gen.ID, true, res.Error)
+	}
+
+	if !res.OK || res.Workspace.Generation == nil {
+		// COULD-NOT-TELL: the next pass asks again with the same generation, which the
+		// node answers idempotently.
+		return fmt.Errorf("suspend on %s did not answer: %s", cmp.Node, res.Error)
+	}
+
+	ev := *res.Workspace.Generation
+
+	if gen.State == workspace.GenerationWriting {
+		if err := c.alloc.CompleteGeneration(ctx, gen.ID, workspace.GenerationEvidence{
+			Workspace: ev.Workspace, Generation: ev.Generation, Source: ev.Source, Fingerprint: ev.Fingerprint,
+			Record: ev.Record, State: ev.State, Memory: ev.Memory, SystemSnap: ev.SystemSnap, VolumeSnap: ev.VolumeSnap,
+		}); err != nil {
+			// EVIDENCE THE LEDGER REFUSES IS NO GENERATION, and a VMM the node proved
+			// stopped is still gone: it is released on that proof, which leaves the
+			// generation unwritten and the workspace needing recovery, rather than held
+			// charged for a VMM that is not there. Any other failure is asked again.
+			if !errors.Is(err, alloc.ErrEvidenceRefused) || !res.Workspace.Stopped {
+				return err
+			}
+
+			c.log.Warn("a suspend's evidence was refused and its VMM stopped; the workspace needs recovery",
+				"workspace", ws.ID, "generation", gen.ID, "error", err)
+		}
+	}
+
+	if !res.Workspace.Stopped {
+		return nil
+	}
+
+	return c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofTeardownStopped, "")
+}
+
+// destroy stops every compute a workspace being destroyed holds, each released on
+// its own proof, and then discards its storage on the hosts that hold it.
+func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error {
+	computes, err := c.alloc.WorkspaceComputesOf(ctx, ws.ID)
+	if err != nil {
+		return err
+	}
+
+	charged := false
+
+	var errs []error
+
+	for idx := range computes {
+		cmp := &computes[idx]
+		if !cmp.Phase.Charged() {
+			continue
+		}
+
+		charged = true
+
+		if err := c.stop(ctx, *cmp); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	if charged {
+		return errors.Join(errs...)
+	}
+
+	gens, err := c.alloc.Generations(ctx, ws.ID)
+	if err != nil {
+		return err
+	}
+
+	byNode := map[string][]string{}
+	for idx := range gens {
+		g := &gens[idx]
+		byNode[g.Node] = append(byNode[g.Node], g.ID)
+	}
+
+	volumeNode := ""
+	if len(computes) > 0 {
+		volumeNode = computes[len(computes)-1].Node
+	}
+
+	if volumeNode != "" {
+		if _, ok := byNode[volumeNode]; !ok {
+			byNode[volumeNode] = nil
+		}
+	}
+
+	for node, ids := range byNode {
+		if _, ok := c.wire.WorkspaceTargetOf(node); !ok {
+			// A HOST AN OPERATOR DECOMMISSIONED TOOK ITS GENERATIONS WITH IT: they were
+			// files on it, and it is gone on the operator's word. The volume lives in the
+			// store, so another host of that store discards it.
+			gone, err := c.alloc.NodeDecommissioned(ctx, node)
+			if err != nil || !gone {
+				return err
+			}
+
+			other, ok := c.storeNode(ctx, computes[len(computes)-1].StoreID, true)
+			if !ok {
+				return nil
+			}
+
+			node, ids = other, nil
+		}
+
+		res, _, err := c.ask(ctx, node, nodeapi.CommandWorkspaceDiscard, nodeapi.WorkspaceCommand{
+			Workspace: ws.ID, Volume: ws.Volume, Generations: ids,
+		}, nodeplane.WorkspaceDispatch{})
+		if err != nil {
+			return err
+		}
+
+		if !res.OK {
+			return fmt.Errorf("discard its storage on %s: %s", node, res.Error)
+		}
+	}
+
+	return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch)
+}
+
+// computes starts every compute lease placed for a workspace, asks again of one
+// whose start was not proved either way, finishes a start that ran, and stops a
+// builder or a compute nothing is waiting for.
+func (c *Controller) computes(ctx context.Context) error {
+	open, err := c.alloc.OpenWorkspaceComputes(ctx)
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+
+	ids := make(map[string]bool, len(open))
+
+	for idx := range open {
+		cmp := &open[idx]
+		ids[cmp.ID] = true
+
+		if err := c.compute(ctx, *cmp); err != nil {
+			errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))
+		}
+	}
+
+	c.forgetObservations(ids)
+
+	return errors.Join(errs...)
+}
+
+func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
+	if cmp.Kind == workspace.KindGoldenBuild {
+		if cmp.Phase == workspace.PhaseRunning {
+			if gone, err := c.presence(ctx, cmp); err != nil || gone {
+				return err
+			}
+		}
+
+		g, err := c.alloc.Golden(ctx, cmp.GoldenID)
+		if err != nil {
+			return err
+		}
+
+		if g.State != workspace.GoldenBuilding && g.State != workspace.GoldenPublishing {
+			return c.stop(ctx, cmp)
+		}
+
+		return nil
+	}
+
+	ws, err := c.alloc.Workspace(ctx, cmp.WorkspaceID)
+	if err != nil {
+		return err
+	}
+
+	// A SUSPENDING WORKSPACE'S VMM IS THE SUSPEND'S TO PROVE GONE: its generation is
+	// made eligible by the proof the suspend's own answer carries, and an absence
+	// proved here would invalidate a generation written but not yet acknowledged.
+	if cmp.Phase == workspace.PhaseRunning && ws.State != workspace.StateSuspending {
+		if gone, err := c.presence(ctx, cmp); err != nil || gone {
+			return err
+		}
+	} else {
+		delete(c.absentSince, cmp.ID)
+	}
+
+	switch {
+	case ws.State == workspace.StateDestroying:
+		return nil
+	case cmp.Phase == workspace.PhaseStopping:
+		return c.stop(ctx, cmp)
+	case ws.State.Terminal() || ws.CurrentCompute != cmp.ID:
+		return c.stop(ctx, cmp)
+	case ws.State == workspace.StateSuspending:
+		return nil
+	}
+
+	if cmp.Phase == workspace.PhaseRunning {
+		if ws.State == workspace.StateCreating || ws.State == workspace.StateResuming {
+			return c.alloc.FinishStart(ctx, ws.ID, ws.Epoch, cmp.ID)
+		}
+
+		return nil
+	}
+
+	if cmp.Phase != workspace.PhasePlaced && cmp.Phase != workspace.PhaseLaunching {
+		return nil
+	}
+
+	// A RESUME IS NEVER SENT TWICE. One sent before may have begun loading its
+	// generation even though its answer was lost, and a generation runs at most once,
+	// so the host is asked only whether the VMM runs: if it does, the resume
+	// succeeded; if it positively does not, the VMM is stopped and released on proof
+	// and the workspace needs recovery, its generation used.
+	if ws.State == workspace.StateResuming && cmp.Phase == workspace.PhaseLaunching {
+		return c.resumeAnswerLost(ctx, ws, cmp)
+	}
+
+	body := nodeapi.WorkspaceCommand{
+		Workspace: ws.ID, Volume: ws.Volume, Owner: ws.Owner, Organisation: ws.Organisation,
+		Repository: ws.Repository,
+	}
+
+	var kind nodeapi.CommandKind
+
+	switch ws.State {
+	case workspace.StateResuming:
+		gen, err := c.alloc.Generation(ctx, cmp.GenerationID)
+		if err != nil {
+			return err
+		}
+
+		g, err := c.alloc.Golden(ctx, ws.GoldenID)
+		if err != nil {
+			return err
+		}
+
+		kind = nodeapi.CommandWorkspaceResume
+		body.Image, body.VCPU, body.Memory = g.Image, g.VCPU, g.Memory
+		body.GenerationEvidence = generationEvidence(gen.Evidence)
+
+	case workspace.StateCreating:
+		g, err := c.alloc.Golden(ctx, ws.GoldenID)
+		if err != nil {
+			return err
+		}
+
+		// A FETCH IS ASKED ONLY FOR A START NOT YET HANDED TO ITS HOST, OF A GOLDEN ITS
+		// STORE SHARES. One already handed over is answered by the host itself (already
+		// started, or the golden absent, which refuses it), and an unshared golden has
+		// no copy in the store to fetch: neither may wait on a fetch that cannot happen.
+		if cmp.Phase == workspace.PhasePlaced && g.Shared {
+			if ready, err := c.ensureGolden(ctx, cmp.Node, g); err != nil || !ready {
+				return err
+			}
+		}
+
+		kind = nodeapi.CommandWorkspaceLaunch
+		body.Image, body.VCPU, body.Memory = g.Image, g.VCPU, g.Memory
+		body.Snapshot, body.Golden = g.Snapshot, goldenEvidence(g)
+
+		if ws.ForkedFrom != "" {
+			view, ready, err := c.forkView(ctx, ws)
+			if err != nil || !ready {
+				return err
+			}
+
+			kind = nodeapi.CommandWorkspaceFork
+			body.View, body.ViewWorkspace, body.ViewSnap, body.Branch = view.ID, view.WorkspaceID, view.Snap, ws.Branch
+		}
+
+	default:
+		return nil
+	}
+
+	started, err := c.launch(ctx, cmp, kind, body)
+	if err != nil || !started {
+		return err
+	}
+
+	current, err := c.alloc.Workspace(ctx, ws.ID)
+	if err != nil {
+		return err
+	}
+
+	return c.alloc.FinishStart(ctx, ws.ID, current.Epoch, cmp.ID)
+}
+
+// presence asks a running compute's host whether its instance still exists, and
+// records the compute gone when the host has positively found none twice, the two
+// answers at least the absence grace apart: a host that rebooted under a workspace.
+// It touches nothing on the host. An answer that is not a positive finding (an
+// error, a host not registered) starts the run again, because "could not tell" is
+// not "absent".
+func (c *Controller) presence(ctx context.Context, cmp workspace.Compute) (bool, error) {
+	now := c.now()
+
+	if last, ok := c.lastFind[cmp.ID]; ok && now.Sub(last) < c.findEvery {
+		return false, nil
+	}
+
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		delete(c.absentSince, cmp.ID)
+
+		return false, nil
+	}
+
+	c.lastFind[cmp.ID] = now
+
+	// THE GRACE RUNS FROM THE FIRST ABSENCE'S RECEIPT TO THE CONFIRMING ASK'S
+	// DISPATCH (now), so a slow first answer cannot fill it: the two observations are
+	// at least the grace apart in what the host saw.
+	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+	received := c.now()
+	if err != nil || !res.OK {
+		delete(c.absentSince, cmp.ID)
+
+		return false, resultErr(res, err)
+	}
+
+	if res.Workspace.Found {
+		delete(c.absentSince, cmp.ID)
+
+		return false, nil
+	}
+
+	first, seen := c.absentSince[cmp.ID]
+	if !seen {
+		c.absentSince[cmp.ID] = received
+
+		return false, nil
+	}
+
+	if now.Sub(first) < c.absenceGrace {
+		return false, nil
+	}
+
+	c.log.Warn("a running compute's host has found no instance for it twice, across the grace; it is "+
+		"recorded gone", "compute", cmp.ID, "node", cmp.Node, "kind", cmp.Kind, "absent_since", first)
+
+	delete(c.absentSince, cmp.ID)
+	delete(c.lastFind, cmp.ID)
+
+	return true, c.alloc.MarkComputeGone(ctx, cmp.ID, cmp.Epoch, workspace.ProofInventoryAbsent, "")
+}
+
+// resumeAnswerLost settles a resume whose answer never came back, without sending it
+// again.
+func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute) error {
+	if _, ok := c.wire.WorkspaceTargetOf(cmp.Node); !ok {
+		return nil
+	}
+
+	// THE PROCESS REGISTERED NOW IS ASKED, AND ITS ANSWER IS PROOF, even when the
+	// resume was handed to one it replaced: a node holds its host's deployment lock
+	// until its loop has returned, and its loop runs a workspace command to the end
+	// before it returns, so a process registered under a new incarnation proves the
+	// one before it ended, its command finished or killed with it.
+
+	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+	if err != nil || !res.OK {
+		return resultErr(res, err)
+	}
+
+	// ONLY A VMM THAT IS EXECUTING IS A RESUME THAT RAN: one found stopped, or none,
+	// is stopped and released on proof, and the workspace needs recovery.
+	if !res.Workspace.Found || !res.Workspace.Running {
+		c.log.Warn("a resume's answer was lost and its VMM is not running; it is not sent again, and the "+
+			"workspace needs recovery", "workspace", ws.ID, "compute", cmp.ID, "found", res.Workspace.Found)
+
+		return c.stop(ctx, cmp)
+	}
+
+	if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
+		return err
+	}
+
+	return c.alloc.FinishStart(ctx, ws.ID, ws.Epoch, cmp.ID)
+}
+
+// ensureGolden makes sure a host holds a golden before a restore of it is asked
+// there: published where it was captured, fetched elsewhere on the same store.
+func (c *Controller) ensureGolden(ctx context.Context, node string, g workspace.Golden) (bool, error) {
+	copies, err := c.alloc.GoldenCopies(ctx, g.ID)
+	if err != nil {
+		return false, err
+	}
+
+	if copies[node] == workspace.CopyPresent {
+		return true, nil
+	}
+
+	if _, ok := c.wire.WorkspaceTargetOf(node); !ok {
+		return false, nil
+	}
+
+	res, _, err := c.ask(ctx, node, nodeapi.CommandGoldenFetch, nodeapi.WorkspaceCommand{
+		Snapshot: g.Snapshot, Golden: goldenEvidence(g),
+	}, nodeplane.WorkspaceDispatch{})
+	if err != nil {
+		return false, err
+	}
+
+	if !res.OK {
+		return false, fmt.Errorf("fetch golden %s to %s: %s", g.ID, node, res.Error)
+	}
+
+	return true, c.alloc.MarkGoldenCopy(ctx, g.ID, node, workspace.CopyPresent)
+}
+
+// forkView takes a fork's view of its source's checkout on the source's host, once.
+func (c *Controller) forkView(ctx context.Context, ws workspace.Workspace) (workspace.View, bool, error) {
+	view, err := c.alloc.View(ctx, ws.ForkView)
+	if err != nil {
+		return workspace.View{}, false, err
+	}
+
+	switch view.State {
+	case workspace.ViewReady:
+		return view, true, nil
+	case workspace.ViewTaking:
+	default:
+		// THE VIEW IS GONE, so the fork can never be finished: it is destroyed like any
+		// workspace, on a request recorded in its name.
+		return view, false, c.alloc.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "billet: its fork view is "+
+			string(view.State))
+	}
+
+	source, err := c.alloc.WorkspaceCompute(ctx, view.ComputeID)
+	if err != nil {
+		return view, false, err
+	}
+
+	// A SOURCE THAT STOPPED BEFORE ITS VIEW WAS TAKEN LEAVES A FORK THAT CANNOT BE
+	// FINISHED, which is destroyed on a request recorded in its name. The view stays
+	// pending until its host releases it by id, since an earlier ask may have taken
+	// it with its answer lost.
+	if source.Phase != workspace.PhaseRunning {
+		return view, false, c.alloc.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy,
+			"billet: its fork's source stopped before its view was taken")
+	}
+
+	if _, ok := c.wire.WorkspaceTargetOf(source.Node); !ok {
+		return view, false, nil
+	}
+
+	res, _, err := c.ask(ctx, source.Node, nodeapi.CommandWorkspaceView, nodeapi.WorkspaceCommand{
+		Compute: source.ID, Provider: source.Provider, Workspace: view.WorkspaceID, View: view.ID,
+	}, nodeplane.WorkspaceDispatch{Provider: source.Provider})
+	if err != nil {
+		return view, false, err
+	}
+
+	if !res.OK || res.Workspace.ViewSnap == "" {
+		return view, false, fmt.Errorf("take view %s on %s: %s", view.ID, source.Node, res.Error)
+	}
+
+	if err := c.alloc.MarkViewReady(ctx, view.ID, res.Workspace.ViewSnap); err != nil {
+		return view, false, err
+	}
+
+	view.State, view.Snap = workspace.ViewReady, res.Workspace.ViewSnap
+
+	return view, true, nil
+}
+
+// views releases every view whose fork no longer needs it.
+func (c *Controller) views(ctx context.Context) error {
+	open, err := c.alloc.OpenViews(ctx)
+	if err != nil {
+		return err
+	}
+
+	var errs []error
+
+	for idx := range open {
+		v := &open[idx]
+		fork, err := c.alloc.Workspace(ctx, v.ForWorkspace)
+		if err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+
+		if fork.State == workspace.StateCreating {
+			continue
+		}
+
+		if _, ok := c.wire.WorkspaceTargetOf(v.Node); !ok {
+			continue
+		}
+
+		// A VIEW STILL BEING TAKEN MAY EXIST ON ITS HOST although its answer was lost,
+		// so it is released by its id, with no snapshot named, and recorded released
+		// only on the host's answer.
+
+		res, _, err := c.ask(ctx, v.Node, nodeapi.CommandWorkspaceReleaseView, nodeapi.WorkspaceCommand{
+			Workspace: v.WorkspaceID, View: v.ID, ViewWorkspace: v.WorkspaceID, ViewSnap: v.Snap,
+		}, nodeplane.WorkspaceDispatch{})
+		if err != nil || !res.OK {
+			errs = append(errs, fmt.Errorf("release view %s on %s: %w", v.ID, v.Node, resultErr(res, err)))
+
+			continue
+		}
+
+		errs = append(errs, c.alloc.ReleaseView(ctx, v.ID, v.State))
+	}
+
+	return errors.Join(errs...)
+}
+
+// idle warns each workspace's owner once per idle spell. It stops nothing.
+func (c *Controller) idle(ctx context.Context) error {
+	if c.cfg == nil {
+		return nil
+	}
+
+	now := c.now()
+
+	due, err := c.alloc.DueIdleWarnings(ctx, now.Add(-c.cfg.IdleWarningDuration()))
+	if err != nil {
+		return err
+	}
+
+	for _, w := range due {
+		marked, err := c.alloc.MarkIdleWarned(ctx, w.ID)
+		if err != nil {
+			return err
+		}
+
+		if !marked {
+			continue
+		}
+
+		c.log.Info("a workspace has been idle; its owner is warned and a suspension recommended, and "+
+			"nothing is stopped", "workspace", w.ID, "owner", w.Owner, "since", w.Since)
+
+		if c.notify != nil {
+			if err := c.notify.NotifyIdle(ctx, w, w.Since, now); err != nil {
+				c.log.Warn("could not deliver a workspace's idle warning; it stays recorded",
+					"workspace", w.ID, "error", err)
+			}
+		}
+	}
+
+	return nil
+}
+
+// reclaimSweep removes golden families from each store that this deployment's
+// ledger names no builder of, and reports, never touches, a family another
+// deployment owns or whose owner cannot be read.
+//
+// THE FAMILIES ARE LISTED BEFORE THE LEDGER IS READ, so a family a build publishes
+// meanwhile cannot be judged against a ledger that predates its builder: every
+// builder is charged in the ledger from before its capture can run, and passes are
+// serial, so a listed family's builder is in the read that follows it.
+func (c *Controller) reclaimSweep(ctx context.Context) error {
+	nodes, err := c.alloc.WorkspaceNodes(ctx)
+	if err != nil {
+		return err
+	}
+
+	asked := map[string]bool{}
+
+	var errs []error
+
+	for _, n := range nodes {
+		if n.Store == "" || asked[n.Store] || n.Wire < nodeapi.VersionWorkspaces || (!n.Builds && !n.Runs) {
+			continue
+		}
+
+		if _, ok := c.wire.WorkspaceTargetOf(n.Name); !ok {
+			continue
+		}
+
+		res, _, err := c.ask(ctx, n.Name, nodeapi.CommandGoldenDisks, nodeapi.WorkspaceCommand{},
+			nodeplane.WorkspaceDispatch{})
+		if err != nil || !res.OK {
+			errs = append(errs, fmt.Errorf("list golden families on %s: %w", n.Name, resultErr(res, err)))
+
+			continue
+		}
+
+		// A STORE IS ASKED OF ONE HOST THAT ANSWERS: another host of it is tried after
+		// one that failed.
+		asked[n.Store] = true
+
+		named, err := c.alloc.GoldenBuilders(ctx)
+		if err != nil {
+			return err
+		}
+
+		var reclaim []string
+
+		for _, d := range res.Workspace.Disks {
+			switch {
+			case d.Deployment != c.deployment:
+				c.log.Warn("left a golden family alone: this deployment does not own it, or its owner cannot "+
+					"be read", "store", n.Store, "builder", d.Builder, "deployment", d.Deployment)
+			case named[d.Builder]:
+			default:
+				reclaim = append(reclaim, d.Builder)
+			}
+		}
+
+		if len(reclaim) == 0 {
+			continue
+		}
+
+		res, _, err = c.ask(ctx, n.Name, nodeapi.CommandGoldenReclaim,
+			nodeapi.WorkspaceCommand{Builders: reclaim}, nodeplane.WorkspaceDispatch{})
+		if err != nil {
+			errs = append(errs, err)
+
+			continue
+		}
+
+		if len(res.Workspace.Reclaimed) > 0 {
+			c.log.Info("reclaimed golden families no golden in this deployment names",
+				"store", n.Store, "families", res.Workspace.Reclaimed)
+		}
+
+		if !res.OK {
+			errs = append(errs, fmt.Errorf("reclaim on %s: %s", n.Name, res.Error))
+		}
+	}
+
+	return errors.Join(errs...)
+}

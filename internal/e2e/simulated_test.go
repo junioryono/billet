@@ -43,7 +43,17 @@ type gatedProvider struct {
 	// signalled once when a Destroy reaches the gate.
 	hold    chan struct{}
 	entered chan struct{}
+
+	// requestOnlyOn makes every Destroy answer TeardownRequested and remove
+	// nothing, a backend that accepted the request and proved nothing, and
+	// requested counts those answers.
+	requestOnlyOn atomic.Bool
+	requested     atomic.Int64
 }
+
+// requestOnly makes Destroy answer TeardownRequested, removing nothing, until it is
+// called again with false.
+func (g *gatedProvider) requestOnly(on bool) { g.requestOnlyOn.Store(on) }
 
 // holdDestroys arms the gate. The first Destroy to arrive signals entered and
 // waits until release is closed.
@@ -103,6 +113,12 @@ func (g *gatedProvider) Destroy(ctx context.Context, id string) (provider.Teardo
 		case <-ctx.Done():
 			return provider.TeardownRequested, ctx.Err()
 		}
+	}
+
+	if g.requestOnlyOn.Load() {
+		g.requested.Add(1)
+
+		return provider.TeardownRequested, nil
 	}
 
 	return g.Provider.Destroy(ctx, id)

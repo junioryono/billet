@@ -75,29 +75,53 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 
 // home is `billet guest home mount|unmount`.
 func home(ctx context.Context, env cli.Env, args []string) error {
-	if len(args) == 0 || (args[0] != "mount" && args[0] != "unmount") {
-		return errors.New("usage: billet guest home <mount|unmount> --target DIR")
+	if len(args) > 0 {
+		switch args[0] {
+		case "mount":
+			return homeMount(ctx, env, args[1:])
+		case "unmount":
+			return homeUnmount(env, args[1:])
+		}
 	}
 
-	verb := args[0]
-	fs := cli.NewFlagSet("billet guest home "+verb, env.Stdout)
-	target := fs.String("target", "", "the directory the home is mounted at (required)")
-	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
-	owner := fs.String("owner", "", "UID[:GID] the home's root is given to on mount (GID defaults to UID); "+
-		"empty leaves it root's")
+	return errors.New("usage: billet guest home <mount|unmount> --target DIR")
+}
 
-	if err := cli.Parse(fs, args[1:]); err != nil {
+// errNoTarget is a home command run without --target. NEVER A DEFAULT: where an
+// agent keeps its login is the workspace image's to say, and a guess mounts over
+// somebody else's directory.
+var errNoTarget = errors.New("--target is required: the directory the home is mounted at")
+
+// homeUnmount is `billet guest home unmount`.
+func homeUnmount(env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest home unmount", env.Stdout)
+	target := fs.String("target", "", "the directory the home is mounted at (required)")
+
+	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
 
-	// NEVER A DEFAULT: where an agent keeps its login is the workspace image's to say,
-	// and a guess mounts over somebody else's directory.
 	if *target == "" {
-		return errors.New("--target is required: the directory the home is mounted at")
+		return errNoTarget
 	}
 
-	if verb == "unmount" {
-		return agentguest.Unmount(*target)
+	return agentguest.Unmount(*target)
+}
+
+// homeMount is `billet guest home mount`.
+func homeMount(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest home mount", env.Stdout)
+	target := fs.String("target", "", "the directory the home is mounted at (required)")
+	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
+	owner := fs.String("owner", "", "UID[:GID] the home's root is given to (GID defaults to UID); "+
+		"empty leaves it root's")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if *target == "" {
+		return errNoTarget
 	}
 
 	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataHome)

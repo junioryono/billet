@@ -145,6 +145,7 @@ func cmdStatus(ctx context.Context, env cli.Env, args []string) error {
 	host.PrintCredentialSweeps(ctx, env, a, db)
 
 	printReportedInventory(ctx, env, a)
+	printWorkspaces(ctx, env, a)
 	printCacheStores(ctx, env, a, now)
 	printComputeBarrier(ctx, env, a)
 	printWireWindow(ctx, env, a)

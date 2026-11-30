@@ -1,7 +1,6 @@
 package firecracker
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -241,7 +240,7 @@ func TestARestoreRefusesASnapshotTakenWhereItCannotRun(t *testing.T) {
 
 	for _, tc := range []struct {
 		name  string
-		stage func(t *testing.T, h *harness, dir string)
+		stage func(t *testing.T, h *harness, dir string) provider.SnapshotEvidence
 	}{
 		{"another CPU", editRecord(func(c *compatibility) { c.CPU = "vendor_id=GenuineIntel" })},
 		{"other CPU features", editRecord(func(c *compatibility) { c.CPUFeatures = "sha256:00" })},
@@ -250,12 +249,14 @@ func TestARestoreRefusesASnapshotTakenWhereItCannotRun(t *testing.T) {
 		{"another guest kernel", editRecord(func(c *compatibility) { c.GuestKernel = "sha256:00" })},
 		{"another record format", editRecord(func(c *compatibility) { c.Format = compatibilityFormat + 1 })},
 		{"a format 1 record, which names no disk", editRecord(func(c *compatibility) { c.Format = 1 })},
-		{"no record", func(t *testing.T, _ *harness, dir string) {
+		{"no record", func(t *testing.T, h *harness, dir string) provider.SnapshotEvidence {
 			t.Helper()
 
 			if err := os.Remove(filepath.Join(dir, compatibilityFile)); err != nil {
 				t.Fatal(err)
 			}
+
+			return h.theEvidence(t)
 		}},
 		{"a record with a field this billet does not know", hostRecordAnd(func(raw []byte) []byte {
 			return append(raw[:len(raw)-1], []byte(`,"tpm":"on"}`)...)
@@ -270,9 +271,10 @@ func TestARestoreRefusesASnapshotTakenWhereItCannotRun(t *testing.T) {
 
 			h := newHarness(t)
 			dir := publish(t, h, "gold-1", 0o444)
-			tc.stage(t, h, dir)
 
-			_, vmm, err := h.restoreWith(t, "gold-1")
+			// THE EVIDENCE OF THE RECORD AS STAGED, as the plane would hold for a golden
+			// captured there, so the refusal can only be the host's.
+			_, vmm, err := h.restoreExpecting(t, "gold-1", tc.stage(t, h, dir))
 			if !errors.Is(err, errSnapshotIncompatible) {
 				t.Fatalf("Restore = %v, want errSnapshotIncompatible", err)
 			}
@@ -341,9 +343,12 @@ func TestARestoreRefusesASnapshotAfterTheHostKernelChanged(t *testing.T) {
 	h := newHarness(t)
 	publish(t, h, "gold-1", 0o444)
 
+	// THE EVIDENCE AS IT WAS PUBLISHED, before the host changed under it.
+	want := h.theEvidence(t)
+
 	h.p.hostKernel = func() (string, error) { return "6.8.0 #2 SMP", nil }
 
-	_, vmm, err := h.restoreWith(t, "gold-1")
+	_, vmm, err := h.restoreExpecting(t, "gold-1", want)
 	if !errors.Is(err, errSnapshotIncompatible) || !strings.Contains(err.Error(), "host kernel") {
 		t.Fatalf("Restore = %v, want errSnapshotIncompatible naming the host kernel", err)
 	}
@@ -375,18 +380,20 @@ func assertNothingLoaded(t *testing.T, h *harness, vmm *fakeVMM) {
 	}
 }
 
-// editRecord stages a record that differs from the harness host by edit.
-func editRecord(edit func(*compatibility)) func(*testing.T, *harness, string) {
-	return func(t *testing.T, h *harness, dir string) {
+// editRecord stages a record that differs from the harness host by edit, and answers
+// its evidence.
+func editRecord(edit func(*compatibility)) func(*testing.T, *harness, string) provider.SnapshotEvidence {
+	return func(t *testing.T, h *harness, dir string) provider.SnapshotEvidence {
 		t.Helper()
 
-		writeCompatibility(t, h, dir, edit)
+		return writeCompatibility(t, h, dir, edit)
 	}
 }
 
-// writeRaw stages a record with exactly this content.
-func writeRaw(content string) func(*testing.T, *harness, string) {
-	return func(t *testing.T, _ *harness, dir string) {
+// writeRaw stages a record with exactly this content, which no capture wrote, so the
+// evidence answered is the harness's own.
+func writeRaw(content string) func(*testing.T, *harness, string) provider.SnapshotEvidence {
+	return func(t *testing.T, h *harness, dir string) provider.SnapshotEvidence {
 		t.Helper()
 
 		path := filepath.Join(dir, compatibilityFile)
@@ -401,37 +408,20 @@ func writeRaw(content string) func(*testing.T, *harness, string) {
 		if err := os.Chmod(path, 0o444); err != nil {
 			t.Fatal(err)
 		}
+
+		return h.theEvidence(t)
 	}
 }
 
 // hostRecordAnd stages this host's own record, changed only by edit, so a refusal can
 // only be for what edit did.
-func hostRecordAnd(edit func([]byte) []byte) func(*testing.T, *harness, string) {
-	return func(t *testing.T, h *harness, dir string) {
+func hostRecordAnd(edit func([]byte) []byte) func(*testing.T, *harness, string) provider.SnapshotEvidence {
+	return func(t *testing.T, h *harness, dir string) provider.SnapshotEvidence {
 		t.Helper()
 
-		guest, err := h.p.digests.of(h.p.cfg.KernelImage)
-		if err != nil {
-			t.Fatal(err)
-		}
+		_, raw := h.stagedRecord(t, func(*compatibility) {})
 
-		record, err := h.p.hostCompatibility(guest)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		record.VCPUs, record.Memory = aRestoreSpec().VCPU, int64(aRestoreSpec().Memory)
-		record.Image, record.Disk = aRestoreSpec().Image, testGoldenDisk
-		record.Deployment, record.Builder = h.p.owner, theBuilder
-		record.StateDigest = digestOf("captured " + snapshotStateFile)
-		record.MemoryDigest = digestOf("captured " + snapshotMemoryFile)
-
-		raw, err := json.Marshal(record)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		writeRaw(string(edit(raw)))(t, h, dir)
+		return writeRaw(string(edit(raw)))(t, h, dir)
 	}
 }
 
@@ -443,11 +433,14 @@ func TestARestoreRefusesASnapshotAfterTheGuestKernelChanged(t *testing.T) {
 	h := newHarness(t)
 	publish(t, h, "gold-1", 0o444)
 
+	// THE EVIDENCE AS IT WAS PUBLISHED, before the kernel was replaced.
+	want := h.theEvidence(t)
+
 	if err := os.WriteFile(h.p.cfg.KernelImage, []byte("another kernel entirely"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	_, vmm, err := h.restoreWith(t, "gold-1")
+	_, vmm, err := h.restoreExpecting(t, "gold-1", want)
 	if !errors.Is(err, errSnapshotIncompatible) || !strings.Contains(err.Error(), "guest kernel") {
 		t.Fatalf("Restore = %v, want errSnapshotIncompatible naming the guest kernel", err)
 	}
@@ -490,14 +483,14 @@ func TestPlaceSnapshotLinksNothingForASnapshotTakenElsewhere(t *testing.T) {
 
 	h := newHarness(t)
 	dir := publish(t, h, "gold-1", 0o444)
-	writeCompatibility(t, h, dir, func(c *compatibility) { c.HostKernel = "5.10.0 #1" })
+	want := writeCompatibility(t, h, dir, func(c *compatibility) { c.HostKernel = "5.10.0 #1" })
 
 	j := h.p.jailFor(theInstance)
 	if err := os.MkdirAll(j.root(), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	err := h.p.placeSnapshot(j, "gold-1", h.p.cfg.KernelImage, aRestoreSpec(), h.theEvidence())
+	err := h.p.placeSnapshot(j, "gold-1", h.p.cfg.KernelImage, aRestoreSpec(), want)
 	if !errors.Is(err, errSnapshotIncompatible) {
 		t.Fatalf("placeSnapshot = %v, want errSnapshotIncompatible", err)
 	}
@@ -527,7 +520,7 @@ func TestARestoreRefusesASpecOfAnotherShape(t *testing.T) {
 			h := newHarness(t)
 			publish(t, h, "gold-1", 0o444)
 
-			_, err := h.p.Restore(t.Context(), spec(), "gold-1", h.theEvidence())
+			_, err := h.p.Restore(t.Context(), spec(), "gold-1", h.theEvidence(t))
 			if !errors.Is(err, errSnapshotIncompatible) {
 				t.Fatalf("Restore = %v, want errSnapshotIncompatible", err)
 			}

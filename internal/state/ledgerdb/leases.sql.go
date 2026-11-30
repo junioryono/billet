@@ -1158,10 +1158,12 @@ func (q *Queries) SetLeasePhase(ctx context.Context, arg SetLeasePhaseParams) er
 }
 
 const totalUsage = `-- name: TotalUsage :one
-SELECT CAST(COALESCE(SUM(vcpu), 0) AS BIGINT) AS vcpu,
-       CAST(COALESCE(SUM(memory), 0) AS BIGINT) AS memory,
+SELECT CAST(COALESCE(SUM(c.vcpu), 0) AS BIGINT) AS vcpu,
+       CAST(COALESCE(SUM(c.memory), 0) AS BIGINT) AS memory,
        CAST(COUNT(*) AS BIGINT) AS leases
-  FROM leases WHERE phase NOT IN ('done','failed')
+  FROM (SELECT vcpu, memory FROM leases WHERE phase NOT IN ('done','failed')
+        UNION ALL
+        SELECT vcpu, memory FROM workspace_computes WHERE phase NOT IN ('gone','refused')) c
 `
 
 type TotalUsageRow struct {
@@ -1170,7 +1172,8 @@ type TotalUsageRow struct {
 	Leases int64
 }
 
-// What the whole deployment has committed.
+// What the whole deployment has committed, workspace computes still charged
+// included (migration 86).
 func (q *Queries) TotalUsage(ctx context.Context) (TotalUsageRow, error) {
 	row := q.db.QueryRowContext(ctx, totalUsage)
 	var i TotalUsageRow

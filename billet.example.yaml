@@ -257,6 +257,21 @@ server:
   #       cooldown: 4h
   #       notify: [oncall]
 
+  # WORKSPACES (ADR-017): long-lived VMs restored from a golden snapshot, one per
+  # task, which only an explicit request suspends or destroys. Absent, this control
+  # plane runs none. idle_warning warns the owner (through the alert destinations
+  # above) and recommends a suspension; it never stops a workspace. A golden boots
+  # only an image named here, at most max_vcpu and max_memory, and every workspace
+  # restored from it runs at that shape. NO BACKEND RUNS WORKSPACES YET, so this
+  # block is REFUSED until Firecracker's side lands (#976); it is shown for
+  # what it will be (docs/operating/workspaces.md).
+  # workspaces:
+  #   idle_warning: 4h
+  #   max_per_owner: 5
+  #   golden_images: [acme-web@verified]
+  #   max_vcpu: 8
+  #   max_memory: 16GiB
+
   # A workspace agent's Bedrock credential, for an owner who brings no
   # subscription login (#513): the control plane assumes the role the owner names,
   # for an hour at most, with an external id billet derives from the deployment
@@ -706,6 +721,22 @@ node:
     # unpinned rather than being refused.
     #
     # cpu_placement: spread
+
+    # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
+    # is an RBD clone in the cache pool, as before. Present, it is a thin volume on
+    # this node's dm-thin pool over a read-only clone of its generation, so a
+    # job's writes to its root stay on local NVMe and never reach Ceph. The drive
+    # must be DEDICATED: never an OSD and never the disks the host boots from,
+    # which the node proves at its start and `billet check` reports, never this
+    # file. Make the pool once with `billet node thin-pool init`, which erases
+    # the drive and refuses one that holds anything; a start only activates it.
+    # New launches are refused while the pool's data or metadata is past
+    # fill_limit_percent (default 85), so running guests keep room to write.
+    #
+    # root_pool:
+    #   metadata: /dev/disk/by-partlabel/billet-thin-metadata
+    #   data: /dev/disk/by-partlabel/billet-thin-data
+    #   fill_limit_percent: 85
 
     # WHERE THE BINARIES ARE, defaulted to where their own instructions put them
     # and where the reference host has them. The reference host installs them as

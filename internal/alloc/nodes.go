@@ -327,10 +327,17 @@ func (a *Allocator) Decommission(ctx context.Context, req DecommissionRequest) (
 		// decommissioned host is excluded from countOpenPerTier, so excluding one
 		// that still holds leases silently changes what every tier's floor believes
 		// is already met — and the capacity stays charged either way.
-		outstanding, err := q.CountOutstandingLeasesOnNode(ctx, req.Node)
+		//
+		// A WORKSPACE COMPUTE DOES NOT HOLD A DECOMMISSION BACK, because it is charged to
+		// no tier and so moves no floor, and because a decommission is the one ground on
+		// which an operator may assert one gone (`billet workspaces force-gone`) for a
+		// machine that is never coming back. Its capacity stays charged until then.
+		holdings, err := q.CountNodeHoldings(ctx, req.Node)
 		if err != nil {
 			return fmt.Errorf("alloc: count the leases on node %s: %w", req.Node, err)
 		}
+
+		outstanding := holdings.Outstanding - holdings.Workspaces
 
 		if outstanding > 0 {
 			return fmt.Errorf(
