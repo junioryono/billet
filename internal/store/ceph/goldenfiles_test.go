@@ -192,9 +192,26 @@ func TestTheCachePoolsGoldensAreListedWhole(t *testing.T) {
 	t.Parallel()
 
 	f := newGoldenFake()
-	f.answer["ls"] = answering(fmt.Sprintf(`[%q,%q,%q,%q,%q,%q,%q,%q]`, "billet-abc", testGolden,
-		testGolden+"-state", testGolden+"-memory", "golden-app", GoldenPrefix+otherBuilder,
-		GoldenPrefix+thirdBuilder+"-state", GoldenPrefix+strings.Repeat("a", 32)), nil)
+
+	// THE VANISHING DISK IS LISTED ONCE: the listing that proves it gone no longer has it.
+	listings := 0
+	f.answer["ls"] = func([]string) ([]byte, error) {
+		listings++
+
+		// ONE LISTING TO FIND THEM, AND ONE PROOF THE VANISHED DISK IS GONE.
+		if listings > 2 {
+			return nil, fmt.Errorf("the pool was listed %d times", listings)
+		}
+
+		vanishing := ""
+		if listings == 1 {
+			vanishing = fmt.Sprintf(",%q", GoldenPrefix+strings.Repeat("a", 32))
+		}
+
+		return fmt.Appendf(nil, `[%q,%q,%q,%q,%q,%q,%q%s]`, "billet-abc", testGolden, testGolden+"-state",
+			testGolden+"-memory", "golden-app", GoldenPrefix+otherBuilder, GoldenPrefix+thirdBuilder+"-state",
+			vanishing), nil
+	}
 	f.answer["image-meta list"] = byImage(map[string]string{
 		goldenPool + testGolden: `{"billet.golden.deployment":"dep-1","billet.golden.snapshot":"gold-1",` +
 			`"billet.golden.builder":"` + testBuilder + `","something.else":"x"}`,
@@ -313,8 +330,8 @@ func TestAReclaimRemovesItsFilesThenTheGenerationsThenTrashesTheDisk(t *testing.
 		t.Fatalf("ReclaimGolden: %v", err)
 	}
 
-	want := []string{"image-meta list", "status", "ls", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
-		"snap rm", "image-meta set", "trash mv"}
+	want := []string{"image-meta list", "status", "image-meta set", "ls", "image-meta list", "rm", "image-meta list", "rm",
+		"snap ls", "snap rm", "snap rm", "trash mv"}
 	if got := f.dataVerbs(); !slices.Equal(got, want) {
 		t.Fatalf("the reclaim ran %v, want %v", got, want)
 	}
@@ -1032,10 +1049,44 @@ func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 			t.Errorf("ReclaimGolden of a golden %s = %v, want open %t and %q", name, err, tc.open, tc.said)
 		}
 
+		// THE NAME IS RETIRED BEFORE THE BUILDER IS LOOKED FOR, and nothing removed after.
+		retires := strings.Contains(name, "builder's root disk")
+
 		for _, verb := range f.dataVerbs() {
-			if verb != "image-meta list" && verb != "status" && verb != "ls" {
+			if verb != "image-meta list" && verb != "status" && verb != "ls" && (!retires || verb != "image-meta set") {
 				t.Errorf("a refused reclaim of a golden %s ran %s", name, verb)
 			}
+		}
+	}
+}
+
+// A GOLDEN'S DISK THAT CANNOT BE OPENED BUT IS STILL LISTED IS NOT GONE: rbd answers
+// ENOENT alike for one it cannot open and for none, so the listing and the reclaim
+// refuse it as could-not-tell rather than report it gone or reclaim nothing.
+func TestAGoldenThatCannotBeOpenedButIsListedIsNotGone(t *testing.T) {
+	t.Parallel()
+
+	stuck := newGoldenFake()
+	stuck.answer["ls"] = answering(fmt.Sprintf(`[%q]`, testGolden), nil)
+	stuck.answer["image-meta list"] = byImage(map[string]string{})
+
+	if _, err := goldenFakeClient(t, stuck).ListGoldens(t.Context()); err == nil ||
+		!strings.Contains(err.Error(), "cannot be opened") {
+		t.Errorf("ListGoldens of a listed golden that cannot be opened = %v, want it refused", err)
+	}
+
+	reclaim := newGoldenFake()
+	reclaim.answer["ls"] = answering(fmt.Sprintf(`[%q]`, testGolden), nil)
+	reclaim.answer["image-meta list"] = byImage(map[string]string{})
+
+	if err := goldenFakeClient(t, reclaim).ReclaimGolden(t.Context(), testBuilder, "dep-1"); err == nil ||
+		!strings.Contains(err.Error(), "cannot be opened") {
+		t.Errorf("ReclaimGolden of a listed golden that cannot be opened = %v, want it refused", err)
+	}
+
+	for _, verb := range reclaim.dataVerbs() {
+		if verb != "image-meta list" && verb != "ls" {
+			t.Errorf("a refused reclaim of a golden that cannot be opened ran %s", verb)
 		}
 	}
 }
