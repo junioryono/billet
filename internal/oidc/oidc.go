@@ -32,6 +32,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/golang-jwt/jwt/v4"
 	"golang.org/x/sync/singleflight"
@@ -769,6 +770,21 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 	return "", nil, jwkIgnored
 }
 
+// foldName is name with every rune replaced by the least rune of its Unicode
+// simple case folding orbit, so two names encoding/json would take for one
+// (the long s and the Kelvin sign included, which strings.ToLower leaves alone
+// or folds differently) fold to one spelling.
+func foldName(name string) string {
+	return strings.Map(func(r rune) rune {
+		least := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			least = min(least, f)
+		}
+
+		return least
+	}, name)
+}
+
 // jwkMembers is a key's members by their exact names, false for anything but
 // one JSON object whose names are each written once, in any case.
 func jwkMembers(raw json.RawMessage) (map[string]json.RawMessage, bool) {
@@ -782,10 +798,10 @@ func jwkMembers(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	for dec.More() {
 		t, err := dec.Token()
 		name, isName := t.(string)
-		if err != nil || !isName || folded[strings.ToLower(name)] {
+		if err != nil || !isName || folded[foldName(name)] {
 			return nil, false
 		}
-		folded[strings.ToLower(name)] = true
+		folded[foldName(name)] = true
 
 		var v json.RawMessage
 		if dec.Decode(&v) != nil {

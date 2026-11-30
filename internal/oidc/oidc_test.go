@@ -504,10 +504,24 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// A PANIC READING THE ISSUER, THROUGH VERIFY, IS COULD-NOT-TELL AND IS BACKED
-// OFF FROM: a client that panics on an answer it did not expect neither ends the
-// process nor is asked again at once.
-func TestAPanicReadingTheIssuerIsCouldNotTellAndBacksOff(t *testing.T) {
+// panicOn is a transport that panics for a request to a path ending in suffix,
+// as a client parsing an answer it did not expect could, counts those requests,
+// and sends every other request on through next.
+func panicOn(next http.RoundTripper, suffix string, asked *atomic.Int32) http.RoundTripper {
+	return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(r.URL.Path, suffix) {
+			asked.Add(1)
+			panic("a malformed answer")
+		}
+
+		return next.RoundTrip(r)
+	})
+}
+
+// A PANIC READING THE ISSUER'S KEYS IS COULD-NOT-TELL AND IS BACKED OFF FROM:
+// the discovery document reads, the keys' read panics, and the next token does
+// not ask for them again within the backoff.
+func TestAPanicReadingTheIssuersKeysIsCouldNotTellAndBacksOff(t *testing.T) {
 	t.Parallel()
 
 	f := newFakeIssuer(t)
@@ -516,20 +530,39 @@ func TestAPanicReadingTheIssuerIsCouldNotTellAndBacksOff(t *testing.T) {
 	i := issuerFor(f, Config{Audience: "billet"})
 
 	var asked atomic.Int32
-	i.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
-		asked.Add(1)
-		panic("a malformed answer")
-	})
+	i.client.Transport = panicOn(i.client.Transport, "/keys", &asked)
 
 	now := time.Now()
 	raw := sign(t, jwt.SigningMethodRS256, "k1", claimsAt(f, now), key)
-	if _, err := i.Verify(t.Context(), raw, now); !errors.Is(err, ErrUnavailable) {
-		t.Fatalf("a token while reading the issuer panics: %v; want could-not-tell", err)
+	if _, err := i.Verify(t.Context(), raw, now); !errors.Is(err, ErrUnavailable) || asked.Load() != 1 {
+		t.Fatalf("a token while reading the keys panics: %v after %d reads of them; want could-not-tell after 1",
+			err, asked.Load())
 	}
-	before := asked.Load()
 	if _, err := i.Verify(t.Context(), raw, now.Add(time.Second)); !errors.Is(err, ErrUnavailable) ||
-		asked.Load() != before {
-		t.Errorf("the next token: %v, after asking the issuer %d more times", err, asked.Load()-before)
+		asked.Load() != 1 {
+		t.Errorf("the next token: %v, after %d reads of the keys; want could-not-tell and still 1", err, asked.Load())
+	}
+}
+
+// A PANIC READING THE ISSUER'S DISCOVERY DOCUMENT IS COULD-NOT-TELL AND IS BACKED
+// OFF FROM: a browser sign-in begun twice asks for it once.
+func TestAPanicReadingTheIssuersDiscoveryIsCouldNotTellAndBacksOff(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeIssuer(t)
+	i := issuerFor(f, Config{Audience: "billet", ClientID: "c", Secret: "cs"})
+
+	var asked atomic.Int32
+	i.client.Transport = panicOn(i.client.Transport, "/openid-configuration", &asked)
+
+	now := time.Now()
+	for n, at := range []time.Time{now, now.Add(time.Second)} {
+		if _, err := i.AuthorizeURL(t.Context(), "https://b.example/cb", "s", "n", "c", at); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("sign-in %d while reading discovery panics: %v; want could-not-tell", n+1, err)
+		}
+	}
+	if asked.Load() != 1 {
+		t.Errorf("two sign-ins within the backoff read the discovery document %d times; want 1", asked.Load())
 	}
 }
 
@@ -560,9 +593,14 @@ func TestEachKeyOfASetIsUsableIgnoredOrMalformed(t *testing.T) {
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","Use":"enc","use":"sig"}`: {"", jwkMalformed},
 		`{"kid":"a","KID":"b","kty":"RSA","n":"AQAB","e":"AQAB"}`:               {"", jwkMalformed},
 		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":null}`:              {"a", jwkMalformed},
-		`{"kid":7,"use":"enc"}`:                                     {"", jwkIgnored},
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB"} {}`:          {"", jwkMalformed},
-		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig"}`: {"a", jwkUsable},
+		`{"kid":7,"use":"enc"}`: {"", jwkIgnored},
+		// UNICODE CASE FOLDING, NOT strings.ToLower: the long s folds to s, the
+		// Kelvin sign to k, and an escaped name is the name it decodes to.
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","uſe":"enc"}`: {"", jwkMalformed},
+		`{"kid":"a","Kty":"oct","kty":"RSA","n":"AQAB","e":"AQAB"}`:             {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig","use":"enc"}`: {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB"} {}`:                      {"", jwkMalformed},
+		`{"kid":"a","kty":"RSA","n":"AQAB","e":"AQAB","use":"sig"}`:             {"a", jwkUsable},
 	} {
 		kid, _, verdict := parseJWK(json.RawMessage(raw))
 		if kid != want.kid || verdict != want.verdict {

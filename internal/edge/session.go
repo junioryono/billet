@@ -586,7 +586,10 @@ func (s *Server) Watch(ctx context.Context) {
 		if pass != nil {
 			switch s.reconcile(ctx, now, pass) {
 			case reconcileDone, reconcileFailed:
-				pass, reconciled = nil, now
+				// STAMPED WHEN IT ENDED, not when the look began: a pass whose reads
+				// were slow to fail would otherwise have spent the interval before
+				// it returned.
+				pass, reconciled = nil, s.opts.Now()
 			case reconcileGoesOn:
 			}
 		}
