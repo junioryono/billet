@@ -28,4 +28,23 @@ So `metadata: read` is enough for every read the proof makes, by name or by id, 
 
 ## A workspace token's mint and scope
 
-Not measured yet. `Mint` refuses any answer that is not exactly one document carrying one token, `repository_selection: selected`, exactly one `repositories` entry with the asked id and its `full_name`, `contents: write` and `pull_requests: write` (with or without `metadata: read`) and an expiry within the hour, so if GitHub's answer to a `repository_ids` mint differs from that shape, every mint fails closed rather than handing anything out. `TestLiveWorkspacesApp` (`internal/integration`, gated on `BILLET_LIVE_WORKSPACES_APP_*`) measures it against a real workspaces App and two repositories of one installation: whether `Mint` accepted a real answer and the permissions that answer named (with or without `metadata: read`), a push and a file write to the token's own repository, the same refused on the other repository while a control token minted for the other writes there, a read-only collaborator and a stranger refused, and a revoked token answering 401. Its results go here, with the date, when it has run.
+Measured 2026-11-30 by `TestLiveWorkspacesApp` (`internal/integration`), from a Mac, against a workspaces App created through `billet github-app create --workspaces` on the organisation `billet-testbed` (App 5995280) and installed with "Only select repositories" on two private repositories, `ws-proof-a` (the token's) and `ws-proof-b` (the other). `billet check` verified the installation before the run: exactly `contents: write` and `pull_requests: write` with `metadata: read`.
+
+| What was asked | What GitHub answered |
+|---|---|
+| The organisation's owner proved by id on `ws-proof-a` | proved: `admin` |
+| `octocat`, a stranger, proved on `ws-proof-a` | refused, `ErrNoWriteAccess`: `permission: none` |
+| A read-only collaborator | not measured: no second account was to hand |
+| `POST /app/installations/{id}/access_tokens` with `repository_ids: [ws-proof-a]` and `contents`/`pull_requests: write` | 201, accepted by every check `Mint` makes: one token, `repository_selection: selected`, one `repositories` entry with the asked id and its `full_name`, an expiry an hour out, and `permissions` `contents: write`, `pull_requests: write` **and `metadata: read`**, which GitHub adds to what was asked |
+| `git push` of a new branch to `ws-proof-a` through `billet guest repository-token` (git's credential helper, `useHttpPath`, the token read from a metadata service) | pushed |
+| The same push through a helper that offers the token for any path | pushed (the control for the next row) |
+| billet's helper asked for `ws-proof-b` | answered nothing |
+| `git push` to `ws-proof-b` with the token, through the any-path helper | refused for authorization |
+| `PUT /repos/billet-testbed/ws-proof-a/contents/…` on a disposable branch | 201 |
+| `GET /repos/billet-testbed/ws-proof-b` with the token | 404 |
+| The same `PUT` to `ws-proof-b`, on a disposable branch the owner made there | 404 |
+| The same `PUT` to `ws-proof-b` with a control token minted for `ws-proof-b` | 201, so the refusal above is the first token's scope, not a rule on `ws-proof-b` |
+| `DELETE /repos/billet-testbed/ws-proof-a/git/refs/heads/…` with the token | 204 |
+| `GET /repos/billet-testbed/ws-proof-a` with the token after `DELETE /installation/token` | 401 |
+
+So a token minted for one workspace's repository cannot push to or write any other repository of the same installation, GitHub answering the other repository as though it did not exist (404, not 403), and a user without write access is refused before any token is minted: #512's two claims, held by GitHub once billet asks as it does. GitHub adds `metadata: read` to a mint that does not ask for it, which `Mint` accepts and nothing else. Both repositories were left with `main` alone afterwards: every branch the run made was deleted, and both tokens were revoked.
