@@ -408,7 +408,7 @@ func TestLeasePicksExactlyTheJobsNamed(t *testing.T) {
 	if got, want := jobPages(files), []string{"a", "c"}; !slices.Equal(got, want) {
 		t.Errorf("the site holds pages for %v, want %v", got, want)
 	}
-	notice := "Only the 2 jobs named with --lease are listed, of the 4 jobs the window holds"
+	notice := "Only the 2 jobs named with --lease are listed, of 4 jobs the window holds"
 	if len(summary.notices) != 1 || !strings.HasPrefix(summary.notices[0], notice) {
 		t.Errorf("notices = %q, want one saying %q", summary.notices, notice)
 	}
@@ -500,6 +500,20 @@ func TestAPartialReadIsNeverWordedAsTheWholeWindow(t *testing.T) {
 	}
 	if !strings.Contains(page.String(), "No job was read in either window that this report counts") {
 		t.Errorf("an empty view of a partial read does not say it could not tell:\n%s", page.String())
+	}
+	// A COMPLETE READ KEEPS THE WORDS `billet jobs stats` HAS ALWAYS PRINTED, on
+	// its page and in its text.
+	page.Reset()
+	if err := renderJobStatsPage(&page, jobStats{By: statsByNode}); err != nil {
+		t.Fatalf("renderJobStatsPage: %v", err)
+	}
+	if !strings.Contains(page.String(), `<p class="why">No job started in either window.</p>`) {
+		t.Errorf("an empty complete view changed its words:\n%s", page.String())
+	}
+	var text bytes.Buffer
+	renderJobStats(&text, jobStats{By: statsByNode})
+	if !strings.Contains(text.String(), "\nno job started in either window\n") {
+		t.Errorf("an empty complete report changed its words:\n%s", text.String())
 	}
 
 	site := siteViewOf("nodes.html", statsByNode, siteSelection{listed: listed, partial: true})
@@ -760,7 +774,7 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 	if got, want := jobPages(readSite(t, chosen)), []string{"recent"}; !slices.Equal(got, want) {
 		t.Errorf("with --lease the site holds pages for %v, want %v", got, want)
 	}
-	if want := "billet jobs site: Only the 1 job named with --lease is listed, of the 3 jobs the window holds"; !strings.Contains(stderr.String(), want) {
+	if want := "billet jobs site: Only the 1 job named with --lease is listed, of 3 jobs the window holds"; !strings.Contains(stderr.String(), want) {
 		t.Errorf("stderr = %q, want it to say %q", stderr.String(), want)
 	}
 
@@ -817,8 +831,15 @@ func TestJobsSiteThroughTheCommand(t *testing.T) {
 	if err := os.Mkdir(here, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	// THROUGH A LINKED PARENT, a spelling no comparison of strings would catch:
+	// its last part is the real, empty directory, so only the file comparison
+	// refuses it.
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(dir, alias); err != nil {
+		t.Fatal(err)
+	}
 	t.Chdir(here)
-	for _, out := range []string{".", here, here + "/"} {
+	for _, out := range []string{".", here, here + "/", filepath.Join(alias, "here")} {
 		env, _, _ = siteEnv()
 		if err := Jobs(t.Context(), env, []string{"site", "--config", cfg, "--out", out}); err == nil ||
 			!strings.Contains(err.Error(), "is the working directory") {

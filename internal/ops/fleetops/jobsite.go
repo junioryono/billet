@@ -86,11 +86,10 @@ func cmdJobsSite(ctx context.Context, env cli.Env, args []string) error {
 	}
 	// THE SAME FILE, NOT THE SAME SPELLING: a path through a symbolic link (as
 	// /var is /private/var on macOS) names the working directory too.
-	if here, err := os.Stat("."); err == nil {
-		if there, err := os.Stat(dest); err == nil && os.SameFile(here, there) {
-			return fmt.Errorf("billet jobs site: --out %s is the working directory, which the site would "+
-				"replace; give a directory beside it", *out)
-		}
+	// COULD-NOT-TELL REFUSES: a working directory that cannot be read may still be
+	// --out, and a rename would replace it.
+	if err := notWorkingDirectory(dest); err != nil {
+		return fmt.Errorf("billet jobs site: --out %s: %w", *out, err)
 	}
 	if *repo != "" {
 		if _, _, ok := config.SplitRepository(*repo); !ok {
@@ -128,6 +127,27 @@ func cmdJobsSite(ctx context.Context, env cli.Env, args []string) error {
 	}
 	fmt.Fprintf(env.Stdout, "billet jobs site: %d job pages, the index and %d views written to %s\n",
 		summary.pages, len(siteViews), *out)
+
+	return nil
+}
+
+// notWorkingDirectory says dest is not the working directory, or why it may be:
+// it is, or one of the two could not be read. A dest that does not exist is
+// not.
+func notWorkingDirectory(dest string) error {
+	here, err := os.Stat(".")
+	if err != nil {
+		return fmt.Errorf("could not tell whether it is the working directory, which could not be read: %w", err)
+	}
+	there, err := os.Stat(dest)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("could not tell whether it is the working directory: %w", err)
+	case os.SameFile(here, there):
+		return errors.New("it is the working directory, which the site would replace; give a directory beside it")
+	}
 
 	return nil
 }
@@ -562,9 +582,9 @@ func siteIndexOf(q siteQuery, sel siteSelection) (siteIndexDocument, []string) {
 		}
 		scope := ""
 		if q.Repo != "" {
-			scope = " of " + strconv.Quote(q.Repo)
+			scope = " in " + strconv.Quote(q.Repo)
 		}
-		doc.Empty = "No job" + scope + " of the window was read that this index lists: the window holds more " +
+		doc.Empty = "No job of the window" + scope + " was read that this index lists: the window holds more " +
 			"jobs than one read takes, and its oldest were left out; shorten --since."
 	}
 	switch {
@@ -573,7 +593,7 @@ func siteIndexOf(q siteQuery, sel siteSelection) (siteIndexDocument, []string) {
 		if len(sel.listed) == 1 {
 			verb = "is"
 		}
-		doc.Notices = append(doc.Notices, fmt.Sprintf("Only the %s named with --lease %s listed, of the %s "+
+		doc.Notices = append(doc.Notices, fmt.Sprintf("Only the %s named with --lease %s listed, of %s "+
 			"jobs the window holds; %s.", jobsCount(len(sel.listed)), verb, held, views))
 	case sel.capped:
 		doc.Notices = append(doc.Notices, fmt.Sprintf("The window holds %s jobs; the newest %d are listed, "+
