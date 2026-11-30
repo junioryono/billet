@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,8 +22,8 @@ type workspacesFake struct {
 
 	repoStatus int
 	repo       map[string]any
-	// repoLocation, when set, is where a 3xx for the repository points: a path
-	// this fake answers 200 for, so a client that followed it would be satisfied.
+	// repoLocation, when set, is where a 3xx for the repository by name points: a
+	// path this fake answers 200 for, so a client that followed it would be satisfied.
 	repoLocation string
 	userStatus   int
 	user         map[string]any
@@ -37,16 +38,16 @@ type workspacesFake struct {
 	revocations    atomic.Int32
 	reads          atomic.Int32
 
-	mu        sync.Mutex
-	asked     map[string]any
-	proofTok  string
-	mintedTok string
+	mu    sync.Mutex
+	asked map[string]any
 }
 
 const (
 	fakeRepoID = 1428039985
 	fakeOrgID  = 345660645
 	fakeUserID = 19849174
+	proofTok   = "ghs_proof"
+	mintedTok  = "ghs_workspace"
 )
 
 func newWorkspacesFake(t *testing.T) *workspacesFake {
@@ -64,15 +65,13 @@ func newWorkspacesFake(t *testing.T) *workspacesFake {
 			"permissions": map[string]any{"push": true}}},
 		minted: func(repoID int64) map[string]any {
 			return map[string]any{
-				"token": "ghs_workspace", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				"token": mintedTok, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 				"permissions":          map[string]any{"contents": "write", "pull_requests": "write", "metadata": "read"},
 				"repository_selection": "selected",
 				"repositories":         []any{map[string]any{"id": repoID, "full_name": "acme/widgets"}},
 			}
 		},
 		revokeStatus: http.StatusNoContent,
-		proofTok:     "ghs_proof",
-		mintedTok:    "ghs_workspace",
 	}
 }
 
@@ -94,8 +93,13 @@ func (f *workspacesFake) handler() http.Handler {
 		}
 
 		if _, workspace := asked["repository_ids"]; !workspace {
+			// THE PROOF'S TOKEN ASKS FOR METADATA ALONE, and for no repository.
+			if got, _ := json.Marshal(asked); string(got) != `{"permissions":{"metadata":"read"}}` {
+				f.t.Errorf("the proof's token asked for %s, want metadata read alone", got)
+			}
+
 			f.proofMints.Add(1)
-			f.answer(w, http.StatusCreated, map[string]any{"token": f.proofTok,
+			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok,
 				"expires_at":  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 				"permissions": map[string]any{"metadata": "read"}})
 
@@ -112,9 +116,7 @@ func (f *workspacesFake) handler() http.Handler {
 		f.answer(w, http.StatusCreated, f.minted(int64(id)))
 	})
 
-	authorised := func(r *http.Request) bool {
-		return r.Header.Get("Authorization") == "Bearer "+f.proofTok
-	}
+	authorised := func(r *http.Request) bool { return r.Header.Get("Authorization") == "Bearer "+proofTok }
 
 	mux.HandleFunc("GET /repos/{owner}/{name}", func(w http.ResponseWriter, r *http.Request) {
 		f.reads.Add(1)
@@ -135,6 +137,21 @@ func (f *workspacesFake) handler() http.Handler {
 
 		f.answer(w, f.repoStatus, f.repo)
 	})
+	mux.HandleFunc("GET /repositories/{id}", func(w http.ResponseWriter, r *http.Request) {
+		f.reads.Add(1)
+
+		if !authorised(r) {
+			f.t.Errorf("the repository was read with something other than the proof's token")
+		}
+
+		if r.PathValue("id") != strconv.Itoa(fakeRepoID) {
+			f.answer(w, http.StatusNotFound, map[string]any{"message": "Not Found"})
+
+			return
+		}
+
+		f.answer(w, f.repoStatus, f.repo)
+	})
 	mux.HandleFunc("GET /users/{login}", func(w http.ResponseWriter, r *http.Request) {
 		f.reads.Add(1)
 
@@ -146,16 +163,18 @@ func (f *workspacesFake) handler() http.Handler {
 
 		f.answer(w, f.userStatus, f.user)
 	})
-	mux.HandleFunc("GET /user/{id}", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /user/{id}", func(w http.ResponseWriter, _ *http.Request) {
 		f.reads.Add(1)
 		f.answer(w, f.userStatus, f.user)
 	})
-	mux.HandleFunc("GET /repos/{owner}/{name}/collaborators/{login}/permission",
+	mux.HandleFunc("GET /repositories/{id}/collaborators/{login}/permission",
 		func(w http.ResponseWriter, r *http.Request) {
 			f.reads.Add(1)
 
-			if r.PathValue("login") != "ada" {
-				f.t.Errorf("the permission was asked for %q, not the login read by id", r.PathValue("login"))
+			// BY THE REPOSITORY'S ID, so the permission is the proof's repository's.
+			if r.PathValue("id") != strconv.Itoa(fakeRepoID) || r.PathValue("login") != "ada" {
+				f.t.Errorf("the permission was asked of %s for %q, not repository %d for the login read by id",
+					r.PathValue("id"), r.PathValue("login"), fakeRepoID)
 			}
 
 			f.answer(w, f.permStatus, f.perm)
@@ -163,7 +182,7 @@ func (f *workspacesFake) handler() http.Handler {
 	mux.HandleFunc("DELETE /installation/token", func(w http.ResponseWriter, r *http.Request) {
 		f.revocations.Add(1)
 
-		if r.Header.Get("Authorization") != "Bearer "+f.mintedTok {
+		if r.Header.Get("Authorization") != "Bearer "+mintedTok {
 			f.t.Errorf("a revocation was not authenticated by the token it ends")
 		}
 
@@ -173,16 +192,23 @@ func (f *workspacesFake) handler() http.Handler {
 	return mux
 }
 
-func (f *workspacesFake) tokens(t *testing.T, target Target) WorkspaceTokens {
+func (f *workspacesFake) server(t *testing.T) *httptest.Server {
 	t.Helper()
 
 	srv := httptest.NewServer(f.handler())
 	t.Cleanup(srv.Close)
 
-	return NewWorkspaceTokensAt(srv.URL, target, 7, 42, testAppKey())
+	return srv
 }
 
-var adaOnWidgets = WorkspaceRequest{Repository: "acme/widgets", OrgID: fakeOrgID, UserID: fakeUserID}
+func (f *workspacesFake) tokens(t *testing.T, target Target) WorkspaceTokens {
+	t.Helper()
+
+	return NewWorkspaceTokensAt(f.server(t).URL, target, 7, 42, testAppKey())
+}
+
+var adaOnWidgets = WorkspaceRequest{Repository: "acme/widgets", RepositoryID: fakeRepoID, OrgID: fakeOrgID,
+	UserID: fakeUserID}
 
 func TestAWriterIsProvedAndGetsATokenForTheOneRepository(t *testing.T) {
 	t.Parallel()
@@ -195,12 +221,13 @@ func TestAWriterIsProvedAndGetsATokenForTheOneRepository(t *testing.T) {
 		t.Fatalf("Mint: %v", err)
 	}
 
-	if tok.Bearer() != "ghs_workspace" || tok.RepositoryID != fakeRepoID || tok.Repository != "acme/widgets" {
+	if tok.Bearer() != mintedTok || tok.RepositoryID != fakeRepoID || tok.Repository != "acme/widgets" {
 		t.Errorf("the token is not the one minted for the repository: %s", tok)
 	}
 
-	if !tok.RenewBy().Equal(tok.ExpiresAt().Add(-RepositoryTokenRenewal)) {
-		t.Errorf("RenewBy = %s, want %s before %s", tok.RenewBy(), RepositoryTokenRenewal, tok.ExpiresAt())
+	// TWENTY MINUTES, independently of the constant that says so.
+	if got := tok.ExpiresAt().Sub(tok.RenewBy()); got != 20*time.Minute {
+		t.Errorf("a token is renewed %s before it expires, want 20m", got)
 	}
 
 	f.mu.Lock()
@@ -238,7 +265,7 @@ func TestAMintRefusedItsProofAsksForNoToken(t *testing.T) {
 		{"an archived repository", func(f *workspacesFake) { f.repo["archived"] = true }, ErrNoWriteAccess},
 		{"a repository the installation does not reach", func(f *workspacesFake) { f.repoStatus = http.StatusNotFound },
 			ErrNotCovered},
-		{"a repository of another organisation", func(f *workspacesFake) {
+		{"a repository transferred to another organisation", func(f *workspacesFake) {
 			f.repo["owner"] = map[string]any{"id": fakeOrgID + 1}
 		}, ErrOutsideTarget},
 	} {
@@ -279,9 +306,13 @@ func TestAProofGitHubCouldNotAnswerRefusesAsCouldNotTell(t *testing.T) {
 		{"a role and a push flag that disagree", func(f *workspacesFake) {
 			f.perm["user"] = map[string]any{"id": fakeUserID, "permissions": map[string]any{"push": false}}
 		}},
-		{"an answer for another repository", func(f *workspacesFake) { f.repo["full_name"] = "acme/gadgets" }},
+		{"a repository renamed since the workspace was made", func(f *workspacesFake) {
+			f.repo["full_name"] = "acme/gadgets"
+		}},
 		{"an answer that is not a repository", func(f *workspacesFake) { delete(f.repo, "archived") }},
-		{"a renamed repository's redirect", func(f *workspacesFake) { f.repoStatus = http.StatusMovedPermanently }},
+		{"an answer about a user with no type", func(f *workspacesFake) { delete(f.user, "type") }},
+		{"a permission answer with no permission", func(f *workspacesFake) { delete(f.perm, "permission") }},
+		{"a redirect", func(f *workspacesFake) { f.repoStatus = http.StatusMovedPermanently }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -292,6 +323,10 @@ func TestAProofGitHubCouldNotAnswerRefusesAsCouldNotTell(t *testing.T) {
 			_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
 			if err == nil {
 				t.Fatal("Mint succeeded without a proof")
+			}
+
+			if !Undecided(err) {
+				t.Errorf("could-not-tell does not read as could-not-tell: %v", err)
 			}
 
 			if errors.Is(err, ErrNoWriteAccess) || errors.Is(err, ErrNotCovered) {
@@ -305,6 +340,7 @@ func TestAProofGitHubCouldNotAnswerRefusesAsCouldNotTell(t *testing.T) {
 	}
 }
 
+// A RENAMED REPOSITORY'S REDIRECT IS NEVER FOLLOWED, when a name is resolved.
 func TestARenamedRepositorysRedirectIsNotFollowed(t *testing.T) {
 	t.Parallel()
 
@@ -312,9 +348,9 @@ func TestARenamedRepositorysRedirectIsNotFollowed(t *testing.T) {
 	f.repoStatus = http.StatusMovedPermanently
 	f.repoLocation = "/repos/acme/renamed"
 
-	_, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets)
-	if err == nil || !strings.Contains(err.Error(), "HTTP 301") {
-		t.Fatalf("a 301 was not refused as itself: %v", err)
+	_, err := f.tokens(t, OrganizationTarget("acme")).ResolveWorkspaceRequest(t.Context(), "acme/widgets", "ada")
+	if err == nil || !Undecided(err) || !strings.Contains(err.Error(), "HTTP 301") {
+		t.Fatalf("a 301 was not refused as could-not-tell: %v", err)
 	}
 
 	if n := f.reads.Load(); n != 1 {
@@ -333,11 +369,14 @@ func TestARepositoryOutsideTheTargetIsRefusedWithoutAsking(t *testing.T) {
 		want   error
 	}{
 		{"another owner", OrganizationTarget("acme"),
-			WorkspaceRequest{Repository: "other/widgets", OrgID: 1, UserID: 2}, ErrOutsideTarget},
+			WorkspaceRequest{Repository: "other/widgets", RepositoryID: 1, OrgID: 1, UserID: 2}, ErrOutsideTarget},
 		{"another repository of a repository target", RepositoryTarget("acme", "widgets"),
-			WorkspaceRequest{Repository: "acme/gadgets", OrgID: 1, UserID: 2}, ErrOutsideTarget},
+			WorkspaceRequest{Repository: "acme/gadgets", RepositoryID: 1, OrgID: 1, UserID: 2}, ErrOutsideTarget},
 		{"no ids", OrganizationTarget("acme"), WorkspaceRequest{Repository: "acme/widgets"}, nil},
-		{"not owner/name", OrganizationTarget("acme"), WorkspaceRequest{Repository: "acme", OrgID: 1, UserID: 2}, nil},
+		{"no repository id", OrganizationTarget("acme"),
+			WorkspaceRequest{Repository: "acme/widgets", OrgID: 1, UserID: 2}, nil},
+		{"not owner/name", OrganizationTarget("acme"),
+			WorkspaceRequest{Repository: "acme", RepositoryID: 1, OrgID: 1, UserID: 2}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -362,7 +401,8 @@ func TestARepositoryOutsideTheTargetIsRefusedWithoutAsking(t *testing.T) {
 	}
 }
 
-// A TOKEN THAT REACHES MORE THAN WAS ASKED IS REVOKED AND REFUSED.
+// A TOKEN WHOSE ANSWER IS ANYTHING BUT WHAT WAS ASKED IS REVOKED AND REFUSED, and the
+// refusal quotes nothing of the answer.
 func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 	t.Parallel()
 
@@ -376,12 +416,18 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 		{"another repository", func(a map[string]any) { a["repositories"] = []any{map[string]any{"id": 99}} }},
 		{"no repository named", func(a map[string]any) { delete(a, "repositories") }},
 		{"every repository", func(a map[string]any) { a["repository_selection"] = "all" }},
+		{"no selection said", func(a map[string]any) { delete(a, "repository_selection") }},
+		{"a selection echoing the token", func(a map[string]any) { a["repository_selection"] = mintedTok }},
 		{"administration", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "write", "pull_requests": "write", "administration": "write"}
+		}},
+		{"a permission named as the token", func(a map[string]any) {
+			a["permissions"] = map[string]any{"contents": "write", "pull_requests": "write", mintedTok: mintedTok}
 		}},
 		{"read where write was asked", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "read", "pull_requests": "write"}
 		}},
+		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }},
 		{"a day's life", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
 		}},
@@ -402,11 +448,11 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 			}
 
 			tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
-			if err == nil || !strings.Contains(err.Error(), "asked GitHub to revoke it") {
+			if err == nil || !strings.Contains(err.Error(), "GitHub confirmed it revoked") {
 				t.Fatalf("Mint = %s, %v; want a refusal that revoked the token", tok, err)
 			}
 
-			if strings.Contains(err.Error(), "ghs_workspace") {
+			if strings.Contains(err.Error(), mintedTok) {
 				t.Errorf("the refusal quotes the token: %v", err)
 			}
 
@@ -414,6 +460,26 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 				t.Errorf("the refused token was revoked %d times, want once", n)
 			}
 		})
+	}
+}
+
+// A REFUSED TOKEN WHOSE REVOCATION GITHUB DID NOT CONFIRM IS SAID TO BE ALIVE.
+func TestARefusedTokenWhoseRevocationFailedIsSaidToLive(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.revokeStatus = http.StatusInternalServerError
+	base := f.minted
+	f.minted = func(id int64) map[string]any {
+		a := base(id)
+		a["repository_selection"] = "all"
+
+		return a
+	}
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !strings.Contains(err.Error(), "may live out its hour") {
+		t.Errorf("a refusal whose revocation failed: %v", err)
 	}
 }
 
@@ -435,6 +501,29 @@ func TestAMintedTokenWithoutMetadataIsAccepted(t *testing.T) {
 	}
 }
 
+// EVERY MINT PROVES AGAIN: an owner whose write access is withdrawn between two mints
+// on one App is refused the second, and no second token is asked for.
+func TestEveryMintProvesAgain(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	w := f.tokens(t, OrganizationTarget("acme"))
+
+	if _, err := w.Mint(t.Context(), adaOnWidgets); err != nil {
+		t.Fatalf("the first mint: %v", err)
+	}
+
+	f.perm["permission"] = "read"
+
+	if tok, err := w.Mint(t.Context(), adaOnWidgets); !errors.Is(err, ErrNoWriteAccess) || tok.Bearer() != "" {
+		t.Errorf("a mint after write access was withdrawn: %s, %v", tok, err)
+	}
+
+	if n := f.workspaceMints.Load(); n != 1 {
+		t.Errorf("%d workspace tokens were asked for, want the first alone", n)
+	}
+}
+
 func TestARevocationOfAnEndedTokenIsDone(t *testing.T) {
 	t.Parallel()
 
@@ -443,20 +532,23 @@ func TestARevocationOfAnEndedTokenIsDone(t *testing.T) {
 		ok     bool
 	}{{http.StatusNoContent, true}, {http.StatusUnauthorized, true}, {http.StatusInternalServerError, false}} {
 		f := newWorkspacesFake(t)
-		f.revokeStatus = tc.status
-		w := f.tokens(t, OrganizationTarget("acme"))
+		srv := f.server(t)
+		w := NewWorkspaceTokensAt(srv.URL, OrganizationTarget("acme"), 7, 42, testAppKey())
 
 		tok, err := w.Mint(t.Context(), adaOnWidgets)
 		if err != nil {
 			t.Fatalf("Mint: %v", err)
 		}
 
-		err = w.Revoke(t.Context(), tok)
+		f.revokeStatus = tc.status
+
+		// WITH NO APP KEY: the token authenticates its own revocation.
+		err = RevokeRepositoryToken(t.Context(), srv.URL, tok)
 		if (err == nil) != tc.ok {
 			t.Errorf("a revocation answered %d returned %v", tc.status, err)
 		}
 
-		if err != nil && strings.Contains(err.Error(), "ghs_workspace") {
+		if err != nil && strings.Contains(err.Error(), mintedTok) {
 			t.Errorf("the revocation's error quotes the token: %v", err)
 		}
 	}
@@ -487,7 +579,7 @@ func TestARepositoryTokenAndItsAppRenderNoCredential(t *testing.T) {
 
 		for _, rendered := range []string{fmt.Sprintf("%v", v), fmt.Sprintf("%+v", v), fmt.Sprintf("%#v", v),
 			fmt.Sprintf("%s", v), fmt.Sprintf("%d", v), fmt.Sprintf("%x", v), string(marshalled), logged.String()} {
-			if strings.Contains(rendered, "ghs_workspace") || strings.Contains(rendered, "PRIVATE KEY") ||
+			if strings.Contains(rendered, mintedTok) || strings.Contains(rendered, "PRIVATE KEY") ||
 				strings.Contains(rendered, key[40:80]) {
 				t.Errorf("a rendering carries a credential: %s", rendered)
 			}
@@ -495,8 +587,8 @@ func TestARepositoryTokenAndItsAppRenderNoCredential(t *testing.T) {
 	}
 }
 
-// A NEW WORKSPACE'S OWNER IS NAMED BY GITHUB'S IDS, read once: the user's by their
-// login, the organisation's as the repository's owner.
+// A NEW WORKSPACE'S OWNER AND REPOSITORY ARE NAMED BY GITHUB'S IDS, read once: the
+// repository's and its owner's by its name, the user's by their login.
 func TestANewOwnerIsResolvedToGitHubsIDs(t *testing.T) {
 	t.Parallel()
 
@@ -516,8 +608,9 @@ func TestANewOwnerIsResolvedToGitHubsIDs(t *testing.T) {
 		setup             func(*workspacesFake)
 		want              error
 	}{
-		"an unknown login":           {"grace", "acme/widgets", func(*workspacesFake) {}, ErrNoWriteAccess},
-		"an uncovered repository":    {"ada", "acme/widgets", func(f *workspacesFake) { f.repoStatus = http.StatusNotFound }, ErrNotCovered},
+		"an unknown login": {"grace", "acme/widgets", func(*workspacesFake) {}, ErrNoWriteAccess},
+		"an uncovered repository": {"ada", "acme/widgets",
+			func(f *workspacesFake) { f.repoStatus = http.StatusNotFound }, ErrNotCovered},
 		"another owner's repository": {"ada", "other/widgets", func(*workspacesFake) {}, ErrOutsideTarget},
 		"a login that answers as another": {"ada", "acme/widgets",
 			func(f *workspacesFake) { f.user["login"] = "mallory" }, nil},

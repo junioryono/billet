@@ -93,6 +93,7 @@ type Golden struct {
 	RetiredAt      string
 	RemovedAt      string
 	Detail         string
+	RepositoryID   int64
 }
 
 type GoldenCopy struct {
@@ -322,6 +323,7 @@ type Workspace struct {
 	DestroyedAt    string
 	OwnerID        int64
 	OrganisationID int64
+	RepositoryID   int64
 }
 
 type WorkspaceCompute struct {

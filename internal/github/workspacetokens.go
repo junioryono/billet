@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +18,11 @@ import (
 // it. The App alone entitles no one: an installation covering a repository says
 // nothing about who may use it, so every mint and every renewal proves the owner
 // first, and could-not-tell refuses.
+//
+// EVERYTHING BY ID. A repository is named by owner/name once, when a workspace is
+// created or a golden is built, and read by GitHub's id from then on: a name can be
+// renamed and given to another repository, and a login renamed and given to another
+// user, and a proof that followed either would be about someone else.
 
 var (
 	// ErrNoWriteAccess is GitHub's answer that the owner may not write to the
@@ -47,17 +51,29 @@ const (
 	repositoryTokenSkew = 5 * time.Minute
 )
 
+// revokeBound is how long a revocation billet starts itself is given, on a context
+// of its own: a refused token is ended even when the caller has given up.
+const revokeBound = 10 * time.Second
+
 // mintedPermissions is what a repository token is asked for, and with
 // `metadata: read`, which GitHub may add, all it may hold.
 var mintedPermissions = map[string]string{"contents": "write", "pull_requests": "write"}
 
-// WorkspaceRequest is whose workspace a token is for and the repository it reaches.
-//
-// IDS, NOT LOGINS: a login can be renamed and then taken by someone else, and a
-// proof keyed by the old login would follow the name to its new holder.
+// RepositoryRef is a repository as GitHub names it: its id, the account that owns
+// it, and its owner/name now.
+type RepositoryRef struct {
+	ID       int64
+	OwnerID  int64
+	FullName string
+}
+
+// WorkspaceRequest is whose workspace a token is for and the repository it reaches,
+// all by GitHub's ids, with the repository's name as the workspace records it.
 type WorkspaceRequest struct {
-	// Repository is owner/name.
+	// Repository is owner/name, as the workspace was created for.
 	Repository string
+	// RepositoryID is GitHub's id for it, read when the workspace was created.
+	RepositoryID int64
 	// OrgID is the repository owner's account id, which the workspace's
 	// organisation must be.
 	OrgID int64
@@ -143,6 +159,16 @@ type workspaceTokensState struct {
 	now   func() time.Time
 }
 
+// newWorkspacesHTTPClient is the bounded client every workspaces request is made on.
+// A REDIRECT IS AN ANSWER, NEVER FOLLOWED: a renamed repository answers 301 to a
+// read by name, and following it would prove access to a repository nobody named.
+func newWorkspacesHTTPClient() *http.Client {
+	client := newPolicyHTTPClient(defaultPolicyBounds)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	return client
+}
+
 // NewWorkspaceTokensAt is a target's workspaces App on the REST API at base; empty
 // is the real GitHub. It holds key and reads nothing until it is asked.
 func NewWorkspaceTokensAt(base string, target Target, appID, installationID int64, key AppKey) WorkspaceTokens {
@@ -150,11 +176,7 @@ func NewWorkspaceTokensAt(base string, target Target, appID, installationID int6
 		base = apiBase
 	}
 
-	client := newPolicyHTTPClient(defaultPolicyBounds)
-
-	// A REDIRECT IS AN ANSWER, NEVER FOLLOWED: a renamed repository answers 301,
-	// and following it would prove access to a repository nobody named.
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client := newWorkspacesHTTPClient()
 
 	return WorkspaceTokens{&workspaceTokensState{
 		client: client, request: defaultPolicyBounds.request, base: base, target: target, appID: appID,
@@ -165,22 +187,92 @@ func NewWorkspaceTokensAt(base string, target Target, appID, installationID int6
 	}}
 }
 
+// ResolveRepository names a repository by GitHub's id, read by its owner/name
+// through the installation: what a golden build and a new workspace record, and
+// every proof after reads by. It proves nothing about anyone's access.
+func (w WorkspaceTokens) ResolveRepository(ctx context.Context, repository string) (RepositoryRef, error) {
+	owner, name, err := w.inScope(repository)
+	if err != nil {
+		return RepositoryRef{}, err
+	}
+
+	repo, err := w.readRepository(ctx, fmt.Sprintf("%s/repos/%s/%s", w.base, urlPathEscape(owner),
+		urlPathEscape(name)), repository)
+	if err != nil {
+		return RepositoryRef{}, err
+	}
+
+	return RepositoryRef{ID: repo.ID, OwnerID: repo.Owner.ID, FullName: repo.FullName}, nil
+}
+
+// ResolveWorkspaceRequest names a new workspace's owner and organisation by GitHub's
+// ids, read once through the installation: the repository to its id and its owner's
+// account id, and the owner's login to its user id. A workspace is recorded with
+// these, and every proof after (ProveWriteAccess, Mint) asks by them.
+func (w WorkspaceTokens) ResolveWorkspaceRequest(ctx context.Context, repository, ownerLogin string,
+) (WorkspaceRequest, error) {
+	ref, err := w.ResolveRepository(ctx, repository)
+	if err != nil {
+		return WorkspaceRequest{}, err
+	}
+
+	if ownerLogin == "" || strings.ContainsAny(ownerLogin, "/?#%") {
+		return WorkspaceRequest{}, fmt.Errorf("github: %s is not a GitHub login", boundedText(ownerLogin))
+	}
+
+	status, body, err := w.get(ctx, w.base+"/users/"+urlPathEscape(ownerLogin), "read the owner by login")
+	if err != nil {
+		return WorkspaceRequest{}, err
+	}
+
+	switch {
+	case status == http.StatusOK:
+	case status == http.StatusNotFound:
+		return WorkspaceRequest{}, fmt.Errorf("%w: GitHub knows no user %s", ErrNoWriteAccess, boundedText(ownerLogin))
+	default:
+		return WorkspaceRequest{}, notAnswered("read user "+boundedText(ownerLogin), status, body)
+	}
+
+	var user struct {
+		ID    int64  `json:"id"`
+		Login string `json:"login"`
+	}
+	if err := json.Unmarshal(body, &user); err != nil || user.ID <= 0 || !strings.EqualFold(user.Login, ownerLogin) {
+		return WorkspaceRequest{}, fmt.Errorf("%w: GitHub's answer for user %s was not that user", errNoAnswer,
+			boundedText(ownerLogin))
+	}
+
+	return WorkspaceRequest{Repository: repository, RepositoryID: ref.ID, OrgID: ref.OwnerID, UserID: user.ID}, nil
+}
+
 // ProveWriteAccess asks GitHub whether the request's owner may write to its
 // repository, through the workspaces App's installation, and answers how it knows.
 //
-// Every step is a read GitHub answers by id, so a login renamed between two of them
-// is caught by the id the second one carries. A refusal is ErrNoWriteAccess,
-// ErrNotCovered or ErrOutsideTarget; GitHub unable to answer is an error Undecided
-// reads as could-not-tell, which a caller refuses on just the same.
+// Every read is by id, and each answer carries the id it is about, so a rename of
+// the repository or the login between two of them is caught. A refusal is
+// ErrNoWriteAccess, ErrNotCovered or ErrOutsideTarget; GitHub unable to answer, or
+// answering for something else, is an error Undecided reads as could-not-tell,
+// which a caller refuses on just the same.
 func (w WorkspaceTokens) ProveWriteAccess(ctx context.Context, req WorkspaceRequest) (WriteProof, error) {
-	owner, name, err := w.inTarget(req)
+	if err := w.inTarget(req); err != nil {
+		return WriteProof{}, err
+	}
+
+	repo, err := w.readRepository(ctx, fmt.Sprintf("%s/repositories/%d", w.base, req.RepositoryID), req.Repository)
 	if err != nil {
 		return WriteProof{}, err
 	}
 
-	repo, err := w.repository(ctx, owner, name, req)
-	if err != nil {
-		return WriteProof{}, err
+	switch {
+	case repo.ID != req.RepositoryID:
+		return WriteProof{}, fmt.Errorf("%w: GitHub answered for repository %d, not %d", errNoAnswer, repo.ID,
+			req.RepositoryID)
+	case repo.Owner.ID != req.OrgID:
+		return WriteProof{}, fmt.Errorf("%w: %s belongs to account %d, not the workspace's organisation %d",
+			ErrOutsideTarget, repo.FullName, repo.Owner.ID, req.OrgID)
+	case *repo.Archived:
+		return WriteProof{}, fmt.Errorf("%w: %s is archived, and nothing can be pushed to it",
+			ErrNoWriteAccess, repo.FullName)
 	}
 
 	login, err := w.login(ctx, req.UserID)
@@ -188,7 +280,7 @@ func (w WorkspaceTokens) ProveWriteAccess(ctx context.Context, req WorkspaceRequ
 		return WriteProof{}, err
 	}
 
-	permission, err := w.permission(ctx, owner, name, login, req.UserID)
+	permission, err := w.permission(ctx, req.RepositoryID, login, req.UserID)
 	if err != nil {
 		return WriteProof{}, err
 	}
@@ -202,7 +294,7 @@ func (w WorkspaceTokens) ProveWriteAccess(ctx context.Context, req WorkspaceRequ
 // mint without a proof: a renewal is a Mint too.
 //
 // GitHub's answer is checked before the token is handed out, and a token whose
-// answer reaches more than was asked is revoked and refused.
+// answer is anything but what was asked is revoked and refused.
 func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (RepositoryToken, error) {
 	proof, err := w.ProveWriteAccess(ctx, req)
 	if err != nil {
@@ -234,91 +326,122 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 			apiErrorWithout(status, answer, jwt))
 	}
 
+	// THE TOKEN FIRST, ON ITS OWN, so a refusal of anything else in the answer can
+	// still revoke it: a field of the wrong type fails a whole decode, and a token
+	// nobody revokes is a write credential alive for an hour.
+	var head struct {
+		Token string `json:"token"`
+	}
+
+	_ = json.Unmarshal(answer, &head)
+
+	tok := RepositoryToken{RepositoryID: proof.RepositoryID, Repository: proof.Repository}
+	if head.Token != "" && head.Token != jwt {
+		tok.token = NewToken(head.Token, time.Time{}, nil)
+	}
+
+	refuse := func(problem string) (RepositoryToken, error) {
+		return RepositoryToken{}, fmt.Errorf("github: refused the token GitHub minted for %s: %s; %s",
+			proof.Repository, problem, w.revokeRefused(ctx, tok))
+	}
+
 	if carries(answer, jwt) {
-		return RepositoryToken{}, errors.New("github: mint a repository token: the answer carried the App's " +
-			"JWT, or could not be checked for it, so it is not read")
+		return refuse("the answer carried the App's JWT, or could not be checked for it")
 	}
 
 	var out struct {
 		Token        string            `json:"token"`
 		ExpiresAt    string            `json:"expires_at"`
 		Permissions  map[string]string `json:"permissions"`
-		Selection    string            `json:"repository_selection"`
-		Repositories []struct {
-			ID       int64  `json:"id"`
-			FullName string `json:"full_name"`
+		Selection    *string           `json:"repository_selection"`
+		Repositories *[]struct {
+			ID int64 `json:"id"`
 		} `json:"repositories"`
 	}
 	if err := json.Unmarshal(answer, &out); err != nil || out.Token == "" {
-		return RepositoryToken{}, errors.New("github: mint a repository token: the answer was not a token")
+		return refuse("the answer was not a token")
 	}
 
 	expires, parseErr := time.Parse(time.RFC3339, out.ExpiresAt)
-	tok := RepositoryToken{token: NewToken(out.Token, expires, out.Permissions), RepositoryID: proof.RepositoryID,
-		Repository: proof.Repository}
-
-	// FROM HERE A TOKEN EXISTS, so every refusal revokes it rather than leaving a
-	// credential nobody will use and nobody can find alive for an hour.
-	problem := ""
-
+	tok.token = NewToken(out.Token, expires, out.Permissions)
 	now := w.now()
 
+	// FIXED WORDS ONLY: a value from the answer could carry the token it came with.
 	switch {
 	case parseErr != nil || !expires.After(now) || expires.After(now.Add(repositoryTokenLife+repositoryTokenSkew)):
-		problem = "its expiry is not within the hour a token lasts"
-	case len(out.Repositories) != 1 || out.Repositories[0].ID != proof.RepositoryID:
-		problem = fmt.Sprintf("it reaches %d repositories, not exactly the one asked for", len(out.Repositories))
-	case out.Selection != "" && out.Selection != "selected":
-		problem = fmt.Sprintf("its repository selection is %q, not selected", out.Selection)
-	default:
-		problem = permissionsBeyond(out.Permissions)
-	}
-
-	if problem != "" {
-		// BEST EFFORT, and the refusal stands whatever it answers: an unrevoked token
-		// still dies within the hour.
-		_ = w.Revoke(ctx, tok)
-
-		return RepositoryToken{}, fmt.Errorf("github: refused the token GitHub minted for %s, and asked GitHub to "+
-			"revoke it: %s", proof.Repository, problem)
+		return refuse("its expiry is not within the hour a token lasts")
+	case out.Repositories == nil || len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
+		return refuse("it does not reach exactly the one repository asked for")
+	case out.Selection == nil || *out.Selection != "selected":
+		return refuse("its repository selection is not selected")
+	case !exactlyMinted(out.Permissions):
+		return refuse("its permissions are not exactly contents and pull requests write")
 	}
 
 	return tok, nil
 }
 
-// permissionsBeyond says how a minted token's permissions differ from what was asked,
-// or "" when they are exactly that with or without `metadata: read`.
-func permissionsBeyond(got map[string]string) string {
-	want := maps.Clone(mintedPermissions)
-
-	for name, level := range want {
+// exactlyMinted reports whether a minted token's permissions are what was asked,
+// with or without `metadata: read`.
+func exactlyMinted(got map[string]string) bool {
+	for name, level := range mintedPermissions {
 		if got[name] != level {
-			return fmt.Sprintf("it holds %s %q, not %s", name, got[name], level)
+			return false
 		}
 	}
 
 	for name, level := range got {
-		if _, asked := want[name]; asked || (name == "metadata" && level == "read") {
-			continue
+		if _, asked := mintedPermissions[name]; !asked && (name != "metadata" || level != "read") {
+			return false
 		}
-
-		return fmt.Sprintf("it also holds %s: %s, which was not asked for", name, level)
 	}
 
-	return ""
+	return true
 }
 
-// Revoke ends a repository token at GitHub, authenticated by the token itself. A
-// token GitHub no longer accepts (401, measured 2026-11-30 as the answer to a second
-// revocation) is already ended.
+// revokeRefused ends a token Mint refused, on a context of its own the caller's
+// cancellation does not reach, and says whether GitHub confirmed it.
+func (w WorkspaceTokens) revokeRefused(ctx context.Context, tok RepositoryToken) string {
+	if tok.Bearer() == "" {
+		return "no token was issued to revoke"
+	}
+
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeBound)
+	defer cancel()
+
+	if err := revokeAt(ctx, w.client, w.base, tok); err != nil {
+		return "its revocation could not be confirmed, so it may live out its hour"
+	}
+
+	return "GitHub confirmed it revoked"
+}
+
+// Revoke ends a repository token at GitHub.
 func (w WorkspaceTokens) Revoke(ctx context.Context, tok RepositoryToken) error {
+	return revokeAt(ctx, w.client, w.base, tok)
+}
+
+// RevokeRepositoryToken ends a repository token at GitHub's API at base (empty is
+// the real GitHub), authenticated by the token itself: it needs no App key and no
+// target, so a token whose target or key is gone can still be ended.
+func RevokeRepositoryToken(ctx context.Context, base string, tok RepositoryToken) error {
+	if base == "" {
+		base = apiBase
+	}
+
+	return revokeAt(ctx, newWorkspacesHTTPClient(), base, tok)
+}
+
+// revokeAt is the revocation itself. A token GitHub no longer accepts (401, measured
+// 2026-11-30 as the answer to a second revocation) is already ended.
+func revokeAt(ctx context.Context, client *http.Client, base string, tok RepositoryToken) error {
 	bearer := tok.Bearer()
 	if bearer == "" {
 		return nil
 	}
 
-	status, _, body, err := exchange(ctx, w.client, w.request, http.MethodDelete, w.base+"/installation/token",
-		bearer, nil)
+	status, _, body, err := exchange(ctx, client, defaultPolicyBounds.request, http.MethodDelete,
+		base+"/installation/token", bearer, nil)
 	if err != nil {
 		return fmt.Errorf("github: revoke %s's token: %w", tok.Repository, err)
 	}
@@ -331,65 +454,19 @@ func (w WorkspaceTokens) Revoke(ctx context.Context, tok RepositoryToken) error 
 	}
 }
 
-// ResolveWorkspaceRequest names a new workspace's owner and organisation by GitHub's
-// ids, read once through the installation: the owner's login to its user id, and the
-// repository to its owner's account id. A workspace is recorded with these, and
-// every proof after (ProveWriteAccess, Mint) asks by them, never by the login.
-func (w WorkspaceTokens) ResolveWorkspaceRequest(ctx context.Context, repository, ownerLogin string,
-) (WorkspaceRequest, error) {
-	owner, name, err := w.inScope(repository)
-	if err != nil {
-		return WorkspaceRequest{}, err
-	}
-
-	repo, err := w.readRepository(ctx, owner, name, repository)
-	if err != nil {
-		return WorkspaceRequest{}, err
-	}
-
-	if ownerLogin == "" || strings.ContainsAny(ownerLogin, "/?#") {
-		return WorkspaceRequest{}, fmt.Errorf("github: %s is not a GitHub login", boundedText(ownerLogin))
-	}
-
-	status, body, err := w.get(ctx, w.base+"/users/"+urlPathEscape(ownerLogin), "read the owner by login")
-	if err != nil {
-		return WorkspaceRequest{}, err
-	}
-
-	switch status {
-	case http.StatusOK:
-	case http.StatusNotFound:
-		return WorkspaceRequest{}, fmt.Errorf("%w: GitHub knows no user %s", ErrNoWriteAccess, boundedText(ownerLogin))
-	default:
-		return WorkspaceRequest{}, fmt.Errorf("github: read user %s: %w", boundedText(ownerLogin),
-			apiErrorWithout(status, body, ""))
-	}
-
-	var user struct {
-		ID    int64  `json:"id"`
-		Login string `json:"login"`
-	}
-	if err := json.Unmarshal(body, &user); err != nil || user.ID <= 0 || !strings.EqualFold(user.Login, ownerLogin) {
-		return WorkspaceRequest{}, fmt.Errorf("%w: GitHub's answer for user %s was not that user", errNoAnswer,
-			boundedText(ownerLogin))
-	}
-
-	return WorkspaceRequest{Repository: repository, OrgID: repo.Owner.ID, UserID: user.ID}, nil
-}
-
 // inTarget refuses a request this App cannot prove anything about, before GitHub is
 // asked: a repository outside the target, or ids that are not GitHub's.
-func (w WorkspaceTokens) inTarget(req WorkspaceRequest) (string, string, error) {
-	owner, name, err := w.inScope(req.Repository)
-	if err != nil {
-		return "", "", err
+func (w WorkspaceTokens) inTarget(req WorkspaceRequest) error {
+	if _, _, err := w.inScope(req.Repository); err != nil {
+		return err
 	}
 
-	if req.OrgID <= 0 || req.UserID <= 0 {
-		return "", "", errors.New("github: a workspace's owner is an organisation and a user, each by a positive id")
+	if req.RepositoryID <= 0 || req.OrgID <= 0 || req.UserID <= 0 {
+		return errors.New("github: a workspace's repository, organisation and owner are each named by a " +
+			"positive GitHub id")
 	}
 
-	return owner, name, nil
+	return nil
 }
 
 // inScope refuses a repository that is not owner/name inside the target.
@@ -421,45 +498,21 @@ type repositoryRecord struct {
 	} `json:"owner"`
 }
 
-// repository reads the repository through the installation, and refuses one that
-// is not the request's: another name, another owner, or archived.
-func (w WorkspaceTokens) repository(ctx context.Context, owner, name string, req WorkspaceRequest,
+// readRepository reads a repository through the installation, by name or by id, and
+// refuses an answer that is not the repository the workspace names.
+func (w WorkspaceTokens) readRepository(ctx context.Context, endpoint, repository string,
 ) (repositoryRecord, error) {
-	repo, err := w.readRepository(ctx, owner, name, req.Repository)
-	if err != nil {
-		return repositoryRecord{}, err
-	}
-
-	switch {
-	case repo.Owner.ID != req.OrgID:
-		return repositoryRecord{}, fmt.Errorf("%w: %s belongs to account %d, not the workspace's organisation %d",
-			ErrOutsideTarget, repo.FullName, repo.Owner.ID, req.OrgID)
-	case *repo.Archived:
-		return repositoryRecord{}, fmt.Errorf("%w: %s is archived, and nothing can be pushed to it",
-			ErrNoWriteAccess, repo.FullName)
-	}
-
-	return repo, nil
-}
-
-// readRepository reads the repository through the installation and refuses an answer
-// that is not the repository asked for.
-func (w WorkspaceTokens) readRepository(ctx context.Context, owner, name, repository string,
-) (repositoryRecord, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/%s", w.base, urlPathEscape(owner), urlPathEscape(name))
-
 	status, body, err := w.get(ctx, endpoint, "read the repository")
 	if err != nil {
 		return repositoryRecord{}, err
 	}
 
-	switch status {
-	case http.StatusOK:
-	case http.StatusNotFound:
+	switch {
+	case status == http.StatusOK:
+	case status == http.StatusNotFound:
 		return repositoryRecord{}, fmt.Errorf("%w: %s", ErrNotCovered, boundedText(repository))
 	default:
-		return repositoryRecord{}, fmt.Errorf("github: read the repository %s: %w", boundedText(repository),
-			apiErrorWithout(status, body, ""))
+		return repositoryRecord{}, notAnswered("read the repository "+boundedText(repository), status, body)
 	}
 
 	var repo repositoryRecord
@@ -468,11 +521,12 @@ func (w WorkspaceTokens) readRepository(ctx context.Context, owner, name, reposi
 			errNoAnswer)
 	}
 
-	// A RENAMED REPOSITORY IS ANSWERED BY ITS NEW NAME through a redirect this client
-	// never follows, so a different name here is a different repository.
+	// A RENAMED OR TRANSFERRED REPOSITORY IS ANSWERED BY ITS NEW NAME, and the
+	// workspace's checkout, its remote and the helper's path all still name the old
+	// one: could-not-tell, until the workspace is made again for the name it has.
 	if !strings.EqualFold(repo.FullName, repository) {
-		return repositoryRecord{}, fmt.Errorf("%w: GitHub answered for %s, not %s", errNoAnswer,
-			boundedText(repo.FullName), boundedText(repository))
+		return repositoryRecord{}, fmt.Errorf("%w: GitHub answered for %s, and the workspace names %s",
+			errNoAnswer, boundedText(repo.FullName), boundedText(repository))
 	}
 
 	return repo, nil
@@ -485,12 +539,12 @@ func (w WorkspaceTokens) login(ctx context.Context, userID int64) (string, error
 		return "", err
 	}
 
-	switch status {
-	case http.StatusOK:
-	case http.StatusNotFound:
+	switch {
+	case status == http.StatusOK:
+	case status == http.StatusNotFound:
 		return "", fmt.Errorf("%w: GitHub knows no user %d", ErrNoWriteAccess, userID)
 	default:
-		return "", fmt.Errorf("github: read user %d: %w", userID, apiErrorWithout(status, body, ""))
+		return "", notAnswered(fmt.Sprintf("read user %d", userID), status, body)
 	}
 
 	var user struct {
@@ -498,39 +552,38 @@ func (w WorkspaceTokens) login(ctx context.Context, userID int64) (string, error
 		Login string `json:"login"`
 		Type  string `json:"type"`
 	}
-	if err := json.Unmarshal(body, &user); err != nil || user.ID != userID || user.Login == "" {
+	if err := json.Unmarshal(body, &user); err != nil || user.ID != userID || user.Login == "" || user.Type == "" {
 		return "", fmt.Errorf("%w: GitHub's answer for user %d was not that user", errNoAnswer, userID)
 	}
 
 	// A WORKSPACE BELONGS TO A PERSON: an organisation or a bot holds no write
 	// access of its own to prove.
 	if user.Type != "User" {
-		return "", fmt.Errorf("%w: account %d is a %s, not a user", ErrNoWriteAccess, userID,
-			boundedText(user.Type))
+		return "", fmt.Errorf("%w: account %d is not a user", ErrNoWriteAccess, userID)
 	}
 
 	return user.Login, nil
 }
 
-// permission is the user's base role on the repository, admin or write, or a
-// refusal.
-func (w WorkspaceTokens) permission(ctx context.Context, owner, name, login string, userID int64) (string, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/collaborators/%s/permission", w.base, urlPathEscape(owner),
-		urlPathEscape(name), urlPathEscape(login))
+// permission is the user's base role on the repository, read by the repository's
+// id, admin or write, or a refusal.
+func (w WorkspaceTokens) permission(ctx context.Context, repositoryID int64, login string, userID int64,
+) (string, error) {
+	endpoint := fmt.Sprintf("%s/repositories/%d/collaborators/%s/permission", w.base, repositoryID,
+		urlPathEscape(login))
 
 	status, body, err := w.get(ctx, endpoint, "read the owner's permission")
 	if err != nil {
 		return "", err
 	}
 
-	switch status {
-	case http.StatusOK:
-	case http.StatusNotFound:
-		return "", fmt.Errorf("%w: GitHub knows no user %s on %s/%s", ErrNoWriteAccess, boundedText(login),
-			owner, name)
+	switch {
+	case status == http.StatusOK:
+	case status == http.StatusNotFound:
+		return "", fmt.Errorf("%w: GitHub knows no user %s on repository %d", ErrNoWriteAccess, boundedText(login),
+			repositoryID)
 	default:
-		return "", fmt.Errorf("github: read %s's permission: %w", boundedText(login),
-			apiErrorWithout(status, body, ""))
+		return "", notAnswered("read "+boundedText(login)+"'s permission", status, body)
 	}
 
 	var answer struct {
@@ -542,7 +595,7 @@ func (w WorkspaceTokens) permission(ctx context.Context, owner, name, login stri
 			} `json:"permissions"`
 		} `json:"user"`
 	}
-	if err := json.Unmarshal(body, &answer); err != nil || answer.User == nil {
+	if err := json.Unmarshal(body, &answer); err != nil || answer.User == nil || answer.Permission == "" {
 		return "", fmt.Errorf("%w: the permission's answer was not one billet can read", errNoAnswer)
 	}
 
@@ -556,18 +609,28 @@ func (w WorkspaceTokens) permission(ctx context.Context, owner, name, login stri
 	switch answer.Permission {
 	case "admin", "write":
 	default:
-		return "", fmt.Errorf("%w: user %d holds %q on %s/%s", ErrNoWriteAccess, userID,
-			boundedText(answer.Permission), owner, name)
+		return "", fmt.Errorf("%w: user %d does not hold admin or write on repository %d", ErrNoWriteAccess,
+			userID, repositoryID)
 	}
 
 	// TWO FIELDS THAT DISAGREE ARE NOT AN ANSWER: a base role of write whose push
 	// flag is false says nothing either way.
 	if p := answer.User.Permissions; p != nil && p.Push != nil && !*p.Push {
-		return "", fmt.Errorf("%w: user %d's role is %s and its push flag is false", errNoAnswer, userID,
-			answer.Permission)
+		return "", fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, userID)
 	}
 
 	return answer.Permission, nil
+}
+
+// notAnswered is a status that is no answer about access: a redirect, which this
+// client never follows, is could-not-tell, and anything else is GitHub's own error,
+// classified by Undecided.
+func notAnswered(operation string, status int, body []byte) error {
+	if status >= 300 && status < 400 {
+		return fmt.Errorf("%w: github: %s: HTTP %d, a redirect billet does not follow", errNoAnswer, operation, status)
+	}
+
+	return fmt.Errorf("github: %s: %w", operation, apiErrorWithout(status, body, ""))
 }
 
 // get reads one document with the proof's token, refusing an answer that carries
@@ -585,7 +648,8 @@ func (w WorkspaceTokens) get(ctx context.Context, endpoint, operation string) (i
 		return 0, nil, fmt.Errorf("github: %s: %w", operation, err)
 	}
 
-	if carries(body, bearer) || w.proof.carriesJWT(body) {
+	// AN EMPTY BODY CARRIES NOTHING, and is the answer a status alone gives.
+	if len(body) > 0 && (carries(body, bearer) || w.proof.carriesJWT(body)) {
 		return 0, nil, fmt.Errorf("%w: %s: the answer carried the request's credential, or could not be "+
 			"checked for it, so it is not read", errNoAnswer, operation)
 	}

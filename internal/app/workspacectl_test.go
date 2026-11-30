@@ -214,7 +214,7 @@ func TestTheReclaimSweepRemovesOnlyFamiliesNothingHereNames(t *testing.T) {
 	ctl, a, wire := controllerOver(t)
 
 	named, _, err := a.RequestGoldenBuild(t.Context(), alloc.GoldenBuildRequest{
-		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 	})
 	if err != nil {
 		t.Fatalf("RequestGoldenBuild: %v", err)
@@ -294,7 +294,7 @@ func TestAnUnattemptedRetryKeepsAPossiblyStartedCompute(t *testing.T) {
 	wire.unattempted = true
 
 	_, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
-		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 	})
 	if err != nil {
 		t.Fatalf("RequestGoldenBuild: %v", err)
@@ -351,7 +351,7 @@ func runningWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Alloc
 	ctx := t.Context()
 
 	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
-		Scope: "acme/web", Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 	})
 	if err != nil {
 		t.Fatalf("RequestGoldenBuild: %v", err)

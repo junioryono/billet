@@ -80,6 +80,12 @@ func computeMayMove(from, to workspace.Phase) bool {
 	return slices.Contains(computeTransitions[from], to)
 }
 
+// ProvedOwner is whom a proof found may write, by GitHub's ids: the owner, their
+// organisation and the repository (#512).
+type ProvedOwner struct {
+	User, Organisation, Repository int64
+}
+
 // CreateRequest is a request for a workspace from a golden.
 type CreateRequest struct {
 	Owner        string
@@ -89,9 +95,12 @@ type CreateRequest struct {
 	OwnerID        int64
 	OrganisationID int64
 	Repository     string
-	Name           string
-	GoldenID       string
-	CreatedBy      string
+	// RepositoryID is GitHub's id for Repository, read by the same proof; the
+	// golden's must be the same.
+	RepositoryID int64
+	Name         string
+	GoldenID     string
+	CreatedBy    string
 	// MaxPerOwner bounds an owner's open workspaces; zero is no bound.
 	MaxPerOwner int
 	// ForkedFrom and View name the workspace and the view of its checkout a fork
@@ -120,7 +129,7 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 
 	// A WORKSPACE IS RECORDED ONLY WITH ITS OWNER'S IDS, which are what proved the
 	// owner may write and what every later proof asks by.
-	if req.OwnerID <= 0 || req.OrganisationID <= 0 {
+	if req.OwnerID <= 0 || req.OrganisationID <= 0 || req.RepositoryID <= 0 {
 		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: a workspace's owner and organisation "+
 			"are recorded by GitHub's ids, proved before it is created", ErrWorkspaceRefused)
 	}
@@ -175,10 +184,17 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 		}
 
 		// THE GOLDEN'S SCOPE IS ITS REPOSITORY, and a workspace of another repository
-		// would start from data it was never admitted for (ADR-017).
+		// would start from data it was never admitted for (ADR-017). BY ID AS WELL AS
+		// BY NAME: a repository renamed and its name given to another is the case the
+		// name alone would let through (#512).
 		if !strings.EqualFold(golden.Scope, req.Repository) {
 			return fmt.Errorf("%w: golden %s was built for %s, not %s",
 				ErrWorkspaceRefused, golden.ID, golden.Scope, req.Repository)
+		}
+
+		if golden.RepositoryID <= 0 || golden.RepositoryID != req.RepositoryID {
+			return fmt.Errorf("%w: golden %s was built for repository %d, and %s is repository %d now",
+				ErrWorkspaceRefused, golden.ID, golden.RepositoryID, req.Repository, req.RepositoryID)
 		}
 
 		if req.MaxPerOwner > 0 {
@@ -242,7 +258,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		ws = workspace.Workspace{
 			ID: wsID, Owner: req.Owner, Organisation: req.Organisation, OwnerID: req.OwnerID,
-			OrganisationID: req.OrganisationID, Repository: req.Repository,
+			OrganisationID: req.OrganisationID, Repository: req.Repository, RepositoryID: req.RepositoryID,
 			Name: req.Name, GoldenID: golden.ID, Volume: workspace.VolumeName(wsID),
 			VolumeHolder: computeID, State: workspace.StateCreating, CurrentCompute: computeID,
 			ForkedFrom: req.ForkedFrom, ForkView: req.View, Branch: req.Branch,
@@ -254,7 +270,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			Name: ws.Name, GoldenID: ws.GoldenID, Volume: ws.Volume, VolumeHolder: ws.VolumeHolder,
 			State: string(ws.State), CurrentCompute: ws.CurrentCompute, ForkedFrom: ws.ForkedFrom,
 			ForkView: ws.ForkView, Branch: ws.Branch, CreatedBy: ws.CreatedBy, CreatedAt: now, UpdatedAt: now,
-			OwnerID: ws.OwnerID, OrganisationID: ws.OrganisationID,
+			OwnerID: ws.OwnerID, OrganisationID: ws.OrganisationID, RepositoryID: ws.RepositoryID,
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s: %w", ws.Name, err)
 		}
@@ -299,7 +315,7 @@ func goldenFingerprintHosts(ctx context.Context, q state.ReadOps, golden workspa
 // repository, read before this transaction because a proof asks GitHub; the source
 // must be theirs (#512).
 func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, by string, maxPerOwner int,
-	provedOwner, provedOrganisation int64,
+	proved ProvedOwner,
 ) (
 	workspace.Workspace, workspace.Compute, workspace.View, error,
 ) {
@@ -332,15 +348,17 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 
 		// THE FORK BELONGS TO THE SOURCE'S OWNER, BY THE IDS THE CALLER PROVED: a
 		// source recorded before its ids were is one nobody can prove anything about.
-		if source.OwnerID <= 0 || source.OrganisationID <= 0 {
+		if source.OwnerID <= 0 || source.OrganisationID <= 0 || source.RepositoryID <= 0 {
 			return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids, so nothing can prove "+
 				"they may still write to %s", ErrWorkspaceRefused, source.ID, source.Repository)
 		}
 
-		if source.OwnerID != provedOwner || source.OrganisationID != provedOrganisation {
-			return fmt.Errorf("%w: workspace %s belongs to user %d of organisation %d, and the proof was of "+
-				"user %d of organisation %d", ErrWorkspaceRefused, source.ID, source.OwnerID,
-				source.OrganisationID, provedOwner, provedOrganisation)
+		if (ProvedOwner{User: source.OwnerID, Organisation: source.OrganisationID,
+			Repository: source.RepositoryID}) != proved {
+			return fmt.Errorf("%w: workspace %s belongs to user %d of organisation %d on repository %d, and the "+
+				"proof was of user %d of organisation %d on repository %d", ErrWorkspaceRefused, source.ID,
+				source.OwnerID, source.OrganisationID, source.RepositoryID, proved.User, proved.Organisation,
+				proved.Repository)
 		}
 
 		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)
@@ -355,7 +373,7 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 
 		ws, compute, err = a.createWorkspaceTx(ctx, tx, CreateRequest{
 			Owner: source.Owner, Organisation: source.Organisation, OwnerID: source.OwnerID,
-			OrganisationID: source.OrganisationID, Repository: source.Repository,
+			OrganisationID: source.OrganisationID, Repository: source.Repository, RepositoryID: source.RepositoryID,
 			Name: name, GoldenID: source.GoldenID, CreatedBy: by, MaxPerOwner: maxPerOwner,
 			ForkedFrom: source.ID, View: viewID, Branch: branch,
 		})
@@ -1669,7 +1687,7 @@ func readGenerationTx(ctx context.Context, q state.ReadOps, id string) (workspac
 func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 	return workspace.Workspace{
 		ID: r.ID, Owner: r.Owner, Organisation: r.Organisation, OwnerID: r.OwnerID,
-		OrganisationID: r.OrganisationID, Repository: r.Repository, Name: r.Name,
+		OrganisationID: r.OrganisationID, Repository: r.Repository, RepositoryID: r.RepositoryID, Name: r.Name,
 		GoldenID: r.GoldenID, Volume: r.Volume, VolumeHolder: r.VolumeHolder, State: workspace.State(r.State),
 		Epoch: r.Epoch, CurrentCompute: r.CurrentCompute, Request: workspace.Request(r.Request),
 		RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt, ForkedFrom: r.ForkedFrom,

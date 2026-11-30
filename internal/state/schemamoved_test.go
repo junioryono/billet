@@ -17,6 +17,8 @@ const newestMigration = 87
 
 // undoWorkspaceOwnerIDs is what migration 87 added, taken back with its record.
 var undoWorkspaceOwnerIDs = []string{
+	`ALTER TABLE goldens DROP COLUMN repository_id`,
+	`ALTER TABLE workspaces DROP COLUMN repository_id`,
 	`ALTER TABLE workspaces DROP COLUMN organisation_id`,
 	`ALTER TABLE workspaces DROP COLUMN owner_id`,
 	`DELETE FROM schema_migrations WHERE version = 87`,

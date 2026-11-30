@@ -203,6 +203,22 @@ func KeyFilePaths(cfg *config.Config) []string {
 	return paths
 }
 
+// WorkspacesKeyFilePaths is every target's workspaces App key path (#512): among
+// KeyFilePaths for the lifecycle's hand-over, and apart from them for what reads a
+// key at startup, because a workspaces key is read per proof and its absence (a
+// restored host's state, #991) refuses workspaces and nothing else.
+func WorkspacesKeyFilePaths(cfg *config.Config) []string {
+	var paths []string
+
+	for _, target := range cfg.GitHubTargets() {
+		if w := target.WorkspacesApp; w != nil && w.PrivateKeyPath != "" {
+			paths = append(paths, w.PrivateKeyPath)
+		}
+	}
+
+	return paths
+}
+
 // githubAPIBase is the API base cmdCheck verifies the App against — a var
 // rather than the constant so tests can point it at a fake instead of the real
 // GitHub, which a unit test must never reach. Empty selects the default.

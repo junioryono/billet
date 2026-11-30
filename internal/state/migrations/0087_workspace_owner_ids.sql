@@ -12,6 +12,14 @@
 -- id. Zero is not recorded, which only a row from before this reads as, and a proof
 -- refuses it: nothing is minted for a workspace whose owner billet cannot name by id.
 --
+-- THE REPOSITORY BY ITS ID TOO, on a workspace and on the golden it starts from. A
+-- repository renamed, and its old name given to another, would otherwise let a
+-- writer on the new one start from a golden built from the old one's data, or keep a
+-- workspace of the old one minting tokens for the new one. repository_id is GitHub's
+-- id for the repository a golden was built for and a workspace was proved against;
+-- a create compares the two, every later proof reads the repository by it, and zero
+-- refuses as the owner's ids do.
+--
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
 
@@ -21,4 +29,12 @@ ALTER TABLE workspaces ADD COLUMN owner_id INTEGER NOT NULL DEFAULT 0 CHECK (own
 
 -- +billet:statement
 ALTER TABLE workspaces ADD COLUMN organisation_id INTEGER NOT NULL DEFAULT 0 CHECK (organisation_id >= 0)
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN repository_id INTEGER NOT NULL DEFAULT 0 CHECK (repository_id >= 0)
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE goldens ADD COLUMN repository_id INTEGER NOT NULL DEFAULT 0 CHECK (repository_id >= 0)
 -- +billet:end

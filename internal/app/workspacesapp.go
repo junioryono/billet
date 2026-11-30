@@ -1,22 +1,25 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
 
-// ErrNoWorkspacesApp is a repository whose target has no workspaces_app, or that
-// no target serves: nothing can prove its owner may write, so nothing is created or
-// minted for it.
-var ErrNoWorkspacesApp = errors.New("no target's workspaces App serves this repository")
+// ErrNoWorkspacesApp is a repository whose target has no workspaces_app, that no
+// target serves, or that two targets serve alike: nothing can prove its owner may
+// write, so nothing is created or minted for it.
+var ErrNoWorkspacesApp = errors.New("no one target's workspaces App serves this repository")
 
 // ResolveWorkspacesAppKey reads a target's workspaces App key (#512), through the
 // validating reader the runner App's file key goes through. Under a token broker or
@@ -36,10 +39,9 @@ func ResolveWorkspacesAppKey(cfg *config.Config, target config.GitHubTarget) (gi
 	return github.ReadPrivateKeyFile(w.PrivateKeyPath)
 }
 
-// NewWorkspaceTokensFor is a target's workspaces App, its key read now: the one
-// constructor of github.WorkspaceTokens a control plane uses. It is called per
-// proof and per mint, never at startup, so a key that is absent refuses workspaces
-// and nothing else.
+// NewWorkspaceTokensFor is a target's workspaces App, its key read now. WorkspaceAccess
+// is what a control plane proves and mints through; this is the one constructor of
+// github.WorkspaceTokens behind it.
 func NewWorkspaceTokensFor(cfg *config.Config, target config.GitHubTarget) (github.WorkspaceTokens, error) {
 	key, err := ResolveWorkspacesAppKey(cfg, target)
 	if err != nil {
@@ -51,91 +53,123 @@ func NewWorkspaceTokensFor(cfg *config.Config, target config.GitHubTarget) (gith
 }
 
 // WorkspacesTargetFor is the target whose workspaces App serves repository: a
-// repository target naming it exactly, before an organisation target owning it,
-// as GitHub's own scopes nest. A repository no target serves, or whose target has
-// no workspaces App, is ErrNoWorkspacesApp.
+// repository target naming it exactly, before an organisation target owning it, as
+// GitHub's own scopes nest. A repository no target serves, whose target has no
+// workspaces App, or that two equally specific targets serve, is ErrNoWorkspacesApp:
+// which App proves it never depends on the order the config was written in.
 func WorkspacesTargetFor(cfg *config.Config, repository string) (config.GitHubTarget, error) {
 	owner, _, ok := config.SplitRepository(repository)
 	if !ok {
 		return config.GitHubTarget{}, fmt.Errorf("%q is not a repository as owner/name", repository)
 	}
 
-	var byOwner *config.GitHubTarget
+	var exact, byOwner []config.GitHubTarget
 
 	for _, t := range cfg.GitHubTargets() {
 		switch {
 		case t.IsRepository() && strings.EqualFold(t.Repository, repository):
-			if t.WorkspacesApp == nil {
-				return config.GitHubTarget{}, fmt.Errorf("%w: target %s serves %s and has no workspaces_app",
-					ErrNoWorkspacesApp, t.Name, repository)
-			}
-
-			return t, nil
-		case !t.IsRepository() && strings.EqualFold(t.Org, owner) && byOwner == nil:
-			byOwner = &t
+			exact = append(exact, t)
+		case !t.IsRepository() && strings.EqualFold(t.Org, owner):
+			byOwner = append(byOwner, t)
 		}
 	}
 
-	switch {
-	case byOwner == nil:
-		return config.GitHubTarget{}, fmt.Errorf("%w: no target serves %s", ErrNoWorkspacesApp, repository)
-	case byOwner.WorkspacesApp == nil:
-		return config.GitHubTarget{}, fmt.Errorf("%w: target %s serves %s and has no workspaces_app",
-			ErrNoWorkspacesApp, byOwner.Name, repository)
+	matches := exact
+	if len(matches) == 0 {
+		matches = byOwner
 	}
 
-	return *byOwner, nil
+	switch {
+	case len(matches) == 0:
+		return config.GitHubTarget{}, fmt.Errorf("%w: no target serves %s", ErrNoWorkspacesApp, repository)
+	case len(matches) > 1:
+		return config.GitHubTarget{}, fmt.Errorf("%w: targets %s and %s both serve %s", ErrNoWorkspacesApp,
+			matches[0].Name, matches[1].Name, repository)
+	case matches[0].WorkspacesApp == nil:
+		return config.GitHubTarget{}, fmt.Errorf("%w: target %s serves %s and has no workspaces_app",
+			ErrNoWorkspacesApp, matches[0].Name, repository)
+	}
+
+	return matches[0], nil
 }
 
 // WorkspaceAccess is the control plane's proof that a workspace's owner may write,
 // and the mint of a workspace's repository token after it, through whichever
 // target's workspaces App serves the repository (ADR-017, #512).
+//
+// THE KEY IS READ ON EVERY CALL, never at startup, so a missing key refuses
+// workspaces and nothing else; the App built from it is kept per target while the
+// key's bytes are the same, so its proof token is reused rather than minted again.
 type WorkspaceAccess struct {
 	cfg *config.Config
+
+	mu   sync.Mutex
+	apps map[string]keptApp
+}
+
+type keptApp struct {
+	key    github.AppKey
+	tokens github.WorkspaceTokens
 }
 
 // The controller's proof is this; it fails the build if it stops being one.
-var _ workspacectl.WriteAccess = WorkspaceAccess{}
+var _ workspacectl.WriteAccess = (*WorkspaceAccess)(nil)
 
 // NewWorkspaceAccess is the workspaces Apps cfg declares, read when asked.
-func NewWorkspaceAccess(cfg *config.Config) WorkspaceAccess { return WorkspaceAccess{cfg: cfg} }
+func NewWorkspaceAccess(cfg *config.Config) *WorkspaceAccess {
+	return &WorkspaceAccess{cfg: cfg, apps: map[string]keptApp{}}
+}
 
-// ProveNewOwner resolves a new workspace's owner and organisation to GitHub's ids
-// and proves the owner may write to repository.
-func (a WorkspaceAccess) ProveNewOwner(ctx context.Context, owner, organisation, repository string,
-) (int64, int64, error) {
+// ResolveRepository names a repository by GitHub's id, for a golden built for it.
+func (a *WorkspaceAccess) ResolveRepository(ctx context.Context, repository string) (int64, error) {
 	tokens, err := a.tokensFor(repository)
 	if err != nil {
-		return 0, 0, err
+		return 0, err
+	}
+
+	ref, err := tokens.ResolveRepository(ctx, repository)
+	if err != nil {
+		return 0, err
+	}
+
+	return ref.ID, nil
+}
+
+// ProveNewOwner resolves a new workspace's owner, organisation and repository to
+// GitHub's ids and proves the owner may write to it.
+func (a *WorkspaceAccess) ProveNewOwner(ctx context.Context, owner, organisation, repository string,
+) (alloc.ProvedOwner, error) {
+	// THE ORGANISATION IS THE REPOSITORY'S OWNER: CheckOwner held the logins to that,
+	// and the id the resolution reads is what the workspace records.
+	if repoOwner, _, _ := config.SplitRepository(repository); !strings.EqualFold(repoOwner, organisation) {
+		return alloc.ProvedOwner{}, fmt.Errorf("%s is not in organisation %s", repository, organisation)
+	}
+
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return alloc.ProvedOwner{}, err
 	}
 
 	req, err := tokens.ResolveWorkspaceRequest(ctx, repository, owner)
 	if err != nil {
-		return 0, 0, err
-	}
-
-	// THE ORGANISATION IS THE REPOSITORY'S OWNER: CheckOwner held the logins to that,
-	// and the id the resolution read is what the workspace records.
-	if repoOwner, _, _ := config.SplitRepository(repository); !strings.EqualFold(repoOwner, organisation) {
-		return 0, 0, fmt.Errorf("%s is not in organisation %s", repository, organisation)
+		return alloc.ProvedOwner{}, err
 	}
 
 	if _, err := tokens.ProveWriteAccess(ctx, req); err != nil {
-		return 0, 0, err
+		return alloc.ProvedOwner{}, err
 	}
 
-	return req.UserID, req.OrgID, nil
+	return alloc.ProvedOwner{User: req.UserID, Organisation: req.OrgID, Repository: req.RepositoryID}, nil
 }
 
 // ProveOwner proves, by the ids a workspace recorded, that its owner may still write.
-func (a WorkspaceAccess) ProveOwner(ctx context.Context, repository string, ownerID, organisationID int64) error {
+func (a *WorkspaceAccess) ProveOwner(ctx context.Context, repository string, owner alloc.ProvedOwner) error {
 	tokens, err := a.tokensFor(repository)
 	if err != nil {
 		return err
 	}
 
-	_, err = tokens.ProveWriteAccess(ctx, github.WorkspaceRequest{Repository: repository, OrgID: organisationID,
-		UserID: ownerID})
+	_, err = tokens.ProveWriteAccess(ctx, requestFor(repository, owner))
 
 	return err
 }
@@ -143,34 +177,52 @@ func (a WorkspaceAccess) ProveOwner(ctx context.Context, repository string, owne
 // Mint proves a workspace's owner may still write and mints its repository token,
 // what a launch puts in the guest's metadata and every renewal replaces there
 // before github.RepositoryTokenRenewal is left on the last.
-func (a WorkspaceAccess) Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
+func (a *WorkspaceAccess) Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
 	tokens, err := a.tokensFor(ws.Repository)
 	if err != nil {
 		return github.RepositoryToken{}, err
 	}
 
-	return tokens.Mint(ctx, github.WorkspaceRequest{Repository: ws.Repository, OrgID: ws.OrganisationID,
-		UserID: ws.OwnerID})
+	return tokens.Mint(ctx, requestFor(ws.Repository, alloc.ProvedOwner{User: ws.OwnerID,
+		Organisation: ws.OrganisationID, Repository: ws.RepositoryID}))
 }
 
 // Revoke ends a workspace's repository token at GitHub, for a workspace destroyed
-// or an owner a renewal no longer proves.
-func (a WorkspaceAccess) Revoke(ctx context.Context, tok github.RepositoryToken) error {
-	tokens, err := a.tokensFor(tok.Repository)
-	if err != nil {
-		return err
-	}
-
-	return tokens.Revoke(ctx, tok)
+// or an owner a renewal no longer proves. The token authenticates its own
+// revocation, so a target removed or a key lost since does not keep it alive.
+func (a *WorkspaceAccess) Revoke(ctx context.Context, tok github.RepositoryToken) error {
+	return github.RevokeRepositoryToken(ctx, GitHubAPIBase, tok)
 }
 
-func (a WorkspaceAccess) tokensFor(repository string) (github.WorkspaceTokens, error) {
+func requestFor(repository string, owner alloc.ProvedOwner) github.WorkspaceRequest {
+	return github.WorkspaceRequest{Repository: repository, RepositoryID: owner.Repository,
+		OrgID: owner.Organisation, UserID: owner.User}
+}
+
+// tokensFor is the App serving repository, built again only when its key changed.
+func (a *WorkspaceAccess) tokensFor(repository string) (github.WorkspaceTokens, error) {
 	target, err := WorkspacesTargetFor(a.cfg, repository)
 	if err != nil {
 		return github.WorkspaceTokens{}, err
 	}
 
-	return NewWorkspaceTokensFor(a.cfg, target)
+	key, err := ResolveWorkspacesAppKey(a.cfg, target)
+	if err != nil {
+		return github.WorkspaceTokens{}, err
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if kept, ok := a.apps[target.Name]; ok && bytes.Equal(kept.key, key) {
+		return kept.tokens, nil
+	}
+
+	tokens := github.NewWorkspaceTokensAt(GitHubAPIBase, GitHubTargetOf(target), target.WorkspacesApp.AppID,
+		target.WorkspacesApp.InstallationID, key)
+	a.apps[target.Name] = keptApp{key: key, tokens: tokens}
+
+	return tokens, nil
 }
 
 // GuestRepositoryToken is a minted token as the guest's metadata carries it: the one

@@ -11,3 +11,11 @@ ALTER TABLE workspaces ADD COLUMN owner_id bigint NOT NULL DEFAULT 0 CHECK (owne
 -- +billet:statement
 ALTER TABLE workspaces ADD COLUMN organisation_id bigint NOT NULL DEFAULT 0 CHECK (organisation_id >= 0);
 -- +billet:end
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN repository_id bigint NOT NULL DEFAULT 0 CHECK (repository_id >= 0);
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE goldens ADD COLUMN repository_id bigint NOT NULL DEFAULT 0 CHECK (repository_id >= 0);
+-- +billet:end

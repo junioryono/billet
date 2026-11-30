@@ -94,7 +94,10 @@ func getInstallationAt(ctx context.Context, client *http.Client, base string, ap
 		// the caller polls through rather than treating as an error.
 		return nil, ErrNotInstalled
 	default:
-		return nil, fmt.Errorf("github: get installation for %s: %w", target, apiError(resp.StatusCode, body))
+		// THE JWT IS SCRUBBED FROM GITHUB'S MESSAGE: an answer can echo what the
+		// request carried, and this error reaches an operator's terminal.
+		return nil, fmt.Errorf("github: get installation for %s: %w", target,
+			apiErrorWithout(resp.StatusCode, body, jwt))
 	}
 
 	var inst Installation
