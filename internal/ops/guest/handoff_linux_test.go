@@ -162,7 +162,12 @@ func TestHoldReleasedChild(t *testing.T) {
 		ending = err.Error()
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "ended"), []byte(ending), 0o600); err != nil {
+	// WHOLE OR ABSENT, so the parent never reads a marker half written.
+	if err := os.WriteFile(filepath.Join(dir, "ended.tmp"), []byte(ending), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Rename(filepath.Join(dir, "ended.tmp"), filepath.Join(dir, "ended")); err != nil {
 		t.Fatal(err)
 	}
 }

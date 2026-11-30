@@ -1679,6 +1679,10 @@ func (c *Client) goneFromTrash(
 		}
 
 		gone++
+
+		if strings.HasPrefix(d.name, "billet-") {
+			c.rootPurges.Add(1)
+		}
 	}
 
 	return gone, unproved

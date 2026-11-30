@@ -674,3 +674,46 @@ func TestAReclaimedGoldenIsAskedAboutAgainOnceAForkDiskIsPurged(t *testing.T) {
 		t.Errorf("a held writer was asked %d times after a root disk was purged, want once", n)
 	}
 }
+
+// AND SO DOES A FORK'S DISK ANOTHER PURGE DELETED FIRST, once the listing proves it gone
+// (#951): the golden it held is due as surely as if this pass had deleted it.
+func TestAReclaimedGoldenIsDueOnceAForkDiskIsProvedGone(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	c := cacheClient(t, f)
+
+	clock := time.Now()
+	c.clock = func() time.Time { return clock }
+
+	const golden = "golden-0123456789abcdef0123456789abcdef"
+
+	f.trash["id-golden"] = golden
+	f.parents["billet-cache/billet-fork"] = "billet-cache/" + golden + "@g1"
+
+	asks := func() int { return f.countCalls("trash", "rm", "billet-cache/id-golden") }
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil || asks() != 1 {
+		t.Fatalf("first pass: %v, asked %d times, want the golden held", err, asks())
+	}
+
+	// ANOTHER NODE'S PURGE TAKES THE FORK'S DISK BETWEEN THIS ONE'S LISTING AND ITS ASK.
+	f.trash["id-fork"] = "billet-fork"
+	f.trashTakenFirst = map[string]bool{"billet-cache/id-fork": true}
+	delete(f.parents, "billet-cache/billet-fork")
+	clock = clock.Add(20 * time.Second)
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil || asks() != 1 {
+		t.Fatalf("second pass: %v, asked %d times, want the fork's disk counted gone", err, asks())
+	}
+
+	clock = clock.Add(time.Minute)
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, ok := f.trash["id-golden"]; ok {
+		t.Error("the golden is still in the trash after its fork's disk was proved gone")
+	}
+}
