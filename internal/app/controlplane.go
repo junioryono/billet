@@ -77,6 +77,9 @@ type Steering struct {
 	// Owner names this process to GitHub's message queue instead of the host
 	// name.
 	Owner string
+	// EdgeGitHub is where the edge's sign-in App asks GitHub, for a harness's
+	// stand-in; empty in a deployment, which asks github.com.
+	EdgeGitHub string
 }
 
 // ControlPlane is a control plane opened and not yet this deployment's

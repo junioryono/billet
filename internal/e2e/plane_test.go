@@ -526,6 +526,8 @@ type stackOpt func(*stackConfig)
 type stackConfig struct {
 	wire      bool
 	untrusted bool
+	// edgeGitHub is where the edge's sign-in App asks GitHub: a test's stand-in.
+	edgeGitHub string
 	// noFirstNode starts no node for a wire stack: its first node is the test's to
 	// start, through whatever is in front of the wire.
 	noFirstNode bool
@@ -659,6 +661,11 @@ func withPlane(opts ...nodeplane.Option) stackOpt {
 // withConfigure adjusts the control plane's config before it is assembled.
 func withConfigure(fn func(*config.Config)) stackOpt {
 	return func(c *stackConfig) { c.configure = fn }
+}
+
+// withEdgeGitHub points the edge's sign-in App at a stand-in for GitHub.
+func withEdgeGitHub(url string) stackOpt {
+	return func(c *stackConfig) { c.edgeGitHub = url }
 }
 
 // withRetryDisrupted sets retry.disrupted on every tier.
@@ -848,8 +855,9 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	}
 
 	steering := &app.Steering{
-		Plane: sc.plane,
-		Owner: harnessOwner,
+		Plane:      sc.plane,
+		Owner:      harnessOwner,
+		EdgeGitHub: sc.edgeGitHub,
 		Server: []server.ControlPlaneOption{
 			// Fast, because the sweep rides this tick and a test that waits a minute
 			// for it is a test nobody runs.

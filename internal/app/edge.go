@@ -68,7 +68,8 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 		return &ServingEdge{}, nil
 	}
 
-	served, err := serveEdge(ctx, cp.cfg, cp.allocator, os.Getenv, slog.Default(), c.loops.Background)
+	served, err := serveEdge(ctx, cp.cfg, cp.allocator, cp.steering.EdgeGitHub, os.Getenv, slog.Default(),
+		c.loops.Background)
 	if err != nil {
 		slog.Error("the edge is not served: sign-in and the API are unavailable until it is fixed and the "+
 			"control plane restarted", "error", err)
@@ -81,12 +82,12 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 
 // serveEdge builds the edge from cfg over the allocator, binds it, and runs it
 // and its loops through background until their context ends.
-func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, getenv func(string) string,
-	log *slog.Logger, background func(string, func(context.Context)),
+func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, githubBase string,
+	getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
 ) (*ServingEdge, error) {
 	e := cfg.Server.Edge
 
-	opts, err := edgeOptions(cfg, a, getenv, log)
+	opts, err := edgeOptions(cfg, a, githubBase, getenv, log)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +149,8 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, gete
 // edgeOptions is the edge's options from the configuration: the served scope,
 // the session store over the ledger, the API over the allocator, the sign-in App
 // and the issuers, with every secret read from where the configuration names.
-func edgeOptions(cfg *config.Config, a *alloc.Allocator, getenv func(string) string, log *slog.Logger,
+func edgeOptions(cfg *config.Config, a *alloc.Allocator, githubBase string, getenv func(string) string,
+	log *slog.Logger,
 ) (edge.Options, error) {
 	e := cfg.Server.Edge
 	owners, repos := cfg.ServedScope()
@@ -166,6 +168,9 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, getenv func(string) str
 			return edge.Options{}, err
 		}
 		opts.GitHub = github.NewUserAuth(g.ClientID, github.ClientSecret(secret))
+		if githubBase != "" {
+			opts.GitHub = github.NewUserAuthAt(githubBase, githubBase, g.ClientID, github.ClientSecret(secret))
+		}
 	}
 
 	for i := range e.OIDC {
