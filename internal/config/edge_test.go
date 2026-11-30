@@ -1,0 +1,217 @@
+package config
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// edgeYAML is validConfig, which serves the organisation acme, with a
+// `server.edge` block.
+func edgeYAML(block string) string {
+	indented := "  edge:\n"
+	for _, line := range strings.Split(strings.TrimRight(block, "\n"), "\n") {
+		indented += "    " + line + "\n"
+	}
+
+	return strings.Replace(validConfig, "  max_memory: 480GiB\n", "  max_memory: 480GiB\n"+indented, 1)
+}
+
+const goodEdge = `listen: 127.0.0.1:8443
+public_url: https://Billet.Example.com
+session_lifetime: 8h
+authorization_recheck: 2m
+github:
+  client_id: Iv23liExample
+  client_secret_file: /etc/billet/signin-client-secret
+oidc:
+  - name: corp
+    issuer: https://idp.example.com/realms/ci
+    audience: billet
+    client_id: billet-web
+    client_secret_env: BILLET_OIDC_SECRET
+    required_claim:
+      name: groups
+      value: ci-readers
+    grant:
+      owners: [acme]
+      repositories: [acme/infra]
+`
+
+func TestAGoodEdgeLoads(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(writeConfig(t, edgeYAML(goodEdge)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	e := cfg.Server.Edge
+	if e == nil {
+		t.Fatal("server.edge was not read")
+	}
+	if got := e.Origin(); got != "https://billet.example.com" {
+		t.Errorf("origin = %q; want the host lower-cased, with no path", got)
+	}
+	if !e.Secure() || e.Lifetime() != 8*time.Hour || e.Recheck() != 2*time.Minute {
+		t.Errorf("secure %v, lifetime %s, recheck %s", e.Secure(), e.Lifetime(), e.Recheck())
+	}
+	if len(e.OIDC) != 1 || e.OIDC[0].RequiredClaim == nil || e.OIDC[0].Grant.Repositories[0] != "acme/infra" {
+		t.Errorf("oidc = %+v", e.OIDC)
+	}
+
+	owners, repos := cfg.ServedScope()
+	if !slices.Equal(owners, []string{"acme"}) || len(repos) != 0 {
+		t.Errorf("served scope = %v, %v; want acme whole", owners, repos)
+	}
+}
+
+// THE DEFAULTS, for a block that writes neither duration.
+func TestAnEdgeWithoutDurationsTakesTheDefaults(t *testing.T) {
+	t.Parallel()
+
+	block := strings.Replace(goodEdge, "session_lifetime: 8h\nauthorization_recheck: 2m\n", "", 1)
+	cfg, err := Load(writeConfig(t, edgeYAML(block)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if e := cfg.Server.Edge; e.Lifetime() != DefaultSessionLifetime || e.Recheck() != DefaultAuthorizationRecheck {
+		t.Errorf("lifetime %s, recheck %s; want the defaults", e.Lifetime(), e.Recheck())
+	}
+}
+
+// EACH RULE IN BOTH DIRECTIONS: the edit that breaks it is refused with the
+// rule's own words, and the edit beside it that keeps it loads.
+func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, from, to string
+		// want is a clause of the refusal, or empty for an edit that loads.
+		want string
+	}{
+		{"a remote listen", "listen: 127.0.0.1:8443", "listen: 0.0.0.0:8443", "not a loopback address"},
+		{"a name for loopback", "listen: 127.0.0.1:8443", "listen: localhost:8443", "not a loopback address"},
+		{"a remote listen without TLS", "listen: 127.0.0.1:8443", "listen: 0.0.0.0:8443\nallow_remote: true",
+			"server.edge.tls is not set"},
+		{"a remote listen with TLS", "listen: 127.0.0.1:8443",
+			"listen: 0.0.0.0:8443\nallow_remote: true\ntls:\n  cert_file: /etc/billet/edge.crt\n  key_file: /etc/billet/edge.key",
+			""},
+		{"a relative certificate", "listen: 127.0.0.1:8443",
+			"listen: 127.0.0.1:8443\ntls:\n  cert_file: edge.crt\n  key_file: /etc/billet/edge.key",
+			"tls.cert_file must be an absolute path"},
+		{"the wire's socket", "listen: 127.0.0.1:8443", "listen: 127.0.0.1:7717", "which are the same socket"},
+		{"no public url", "public_url: https://Billet.Example.com\n", "", "public_url is required"},
+		{"http off this machine", "public_url: https://Billet.Example.com", "public_url: http://billet.example.com",
+			"is http on a host that is not this machine"},
+		{"http on loopback", "public_url: https://Billet.Example.com", "public_url: http://127.0.0.1:8443", ""},
+		{"http on localhost", "public_url: https://Billet.Example.com", "public_url: http://localhost:8443", ""},
+		{"a path", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com/billet",
+			"must be an origin alone"},
+		{"a query", "public_url: https://Billet.Example.com", "public_url: https://billet.example.com/?x=1",
+			"must be an origin alone"},
+		{"another scheme", "public_url: https://Billet.Example.com", "public_url: ftp://billet.example.com",
+			"must be https"},
+		{"a relative url", "public_url: https://Billet.Example.com", "public_url: billet.example.com",
+			"is not an absolute URL"},
+		{"a lifetime too short", "session_lifetime: 8h", "session_lifetime: 1m", "must be between"},
+		{"a lifetime too long", "session_lifetime: 8h", "session_lifetime: 400h", "must be between"},
+		{"a lifetime that is not a duration", "session_lifetime: 8h", "session_lifetime: a day",
+			"is not a Go duration"},
+		{"a recheck too short", "authorization_recheck: 2m", "authorization_recheck: 5s", "must be at least"},
+		{"a recheck past the lifetime", "authorization_recheck: 2m", "authorization_recheck: 9h",
+			"longer than the session's lifetime"},
+		{"nobody to sign in", goodEdge[strings.Index(goodEdge, "github:"):], "", "names neither github nor"},
+		{"a client id with a slash", "client_id: Iv23liExample", "client_id: Iv23/liExample",
+			"must be the sign-in App's client id"},
+		{"no secret", "  client_secret_file: /etc/billet/signin-client-secret\n", "",
+			"one of client_secret_env and client_secret_file is required"},
+		{"two secrets", "  client_secret_file: /etc/billet/signin-client-secret\n",
+			"  client_secret_file: /etc/billet/signin-client-secret\n  client_secret_env: SIGNIN\n", "both set"},
+		{"a relative secret file", "client_secret_file: /etc/billet/signin-client-secret",
+			"client_secret_file: signin-client-secret", "client_secret_file must be an absolute path"},
+		{"the secret itself as the variable", "client_secret_env: BILLET_OIDC_SECRET",
+			"client_secret_env: 0123abcd:secret", "not a legal environment variable name"},
+		{"an issuer over http", "issuer: https://idp.example.com/realms/ci", "issuer: http://idp.example.com",
+			"issuer must be an https URL"},
+		{"an issuer with a query", "issuer: https://idp.example.com/realms/ci",
+			"issuer: https://idp.example.com/?x", "issuer must be an https URL"},
+		{"no audience", "    audience: billet\n", "", "audience is required"},
+		{"a secret without a client", "    client_id: billet-web\n", "", "without a client_id"},
+		{"a client without a secret", "    client_secret_env: BILLET_OIDC_SECRET\n", "",
+			"one of client_secret_env and client_secret_file is required"},
+		{"a bearer-only issuer", "    client_id: billet-web\n    client_secret_env: BILLET_OIDC_SECRET\n", "", ""},
+		{"a claim with no value", "      value: ci-readers\n", "", "needs both a name and a value"},
+		{"an owner not served", "owners: [acme]", "owners: [globex]", "not an organisation this deployment serves"},
+		{"a repository not served", "repositories: [acme/infra]", "repositories: [globex/infra]",
+			"which this deployment does not serve"},
+		{"a repository of a served owner, any case", "repositories: [acme/infra]", "repositories: [ACME/infra]", ""},
+		{"a repository that is not owner/name", "repositories: [acme/infra]", "repositories: [infra]",
+			"is not owner/name"},
+		{"an empty grant", "      owners: [acme]\n      repositories: [acme/infra]\n", "      {}\n",
+			"names no owner and no repository"},
+		{"an issuer name that is not a name", "name: corp", "name: \"corp issuer\"", "name must be a letter"},
+	} {
+		if !strings.Contains(goodEdge, tc.from) {
+			t.Fatalf("%s: the good block has changed, so this edit tests nothing", tc.name)
+		}
+
+		_, err := Load(writeConfig(t, edgeYAML(strings.Replace(goodEdge, tc.from, tc.to, 1))))
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: err = %v; want one saying %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// TWO ISSUERS MAY NOT SHARE A NAME OR AN ISSUER, since a route and a token's iss
+// each pick exactly one.
+func TestTwoIssuersMayNotBeOne(t *testing.T) {
+	t.Parallel()
+
+	second := "  - name: corp\n    issuer: https://other.example.com\n    audience: billet\n" +
+		"    grant:\n      owners: [acme]\n"
+	sameIssuer := "  - name: other\n    issuer: https://idp.example.com/realms/ci\n    audience: billet\n" +
+		"    grant:\n      owners: [acme]\n"
+
+	for name, tc := range map[string]struct{ extra, want string }{
+		"a shared name":   {second, "is given to two issuers"},
+		"a shared issuer": {sameIssuer, "is named twice"},
+	} {
+		if _, err := Load(writeConfig(t, edgeYAML(goodEdge+tc.extra))); err == nil ||
+			!strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v; want one saying %q", name, err, tc.want)
+		}
+	}
+}
+
+// A REPOSITORY TARGET SERVES ITS ONE REPOSITORY, so a grant may name it and not
+// its owner.
+func TestARepositoryTargetIsServedAlone(t *testing.T) {
+	t.Parallel()
+
+	block := "listen: 127.0.0.1:8443\npublic_url: https://billet.example.com\noidc:\n" +
+		"  - name: corp\n    issuer: https://idp.example.com\n    audience: billet\n    grant:\n"
+
+	for name, tc := range map[string]struct{ grant, want string }{
+		"the repository":         {"      repositories: [someone/tool]\n", ""},
+		"its owner":              {"      owners: [someone]\n", "not an organisation this deployment serves whole"},
+		"another of its owner's": {"      repositories: [someone/other]\n", "which this deployment does not serve"},
+	} {
+		yaml := strings.Replace(edgeYAML(block+tc.grant), "  org: acme\n", "  repository: someone/tool\n", 1)
+		if !strings.Contains(yaml, "repository: someone/tool") {
+			t.Fatal("the base config has changed, so this edit tests nothing")
+		}
+
+		_, err := Load(writeConfig(t, yaml))
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: err = %v; want one saying %q", name, err, tc.want)
+		}
+	}
+}

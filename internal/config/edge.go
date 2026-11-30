@@ -1,0 +1,447 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"net"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// EdgeConfig is the control plane's edge (ADR-034): the one listener a browser
+// or a program reaches it on, which serves sign-in and the API. Absent, nothing
+// is served: there is no default address.
+type EdgeConfig struct {
+	// Listen is the address the edge binds. A literal loopback address unless
+	// AllowRemote is set, as server.metrics: a name is refused because the bind
+	// resolves it again.
+	Listen string `yaml:"listen"`
+	// AllowRemote admits a non-loopback Listen, which then needs TLS.
+	AllowRemote bool `yaml:"allow_remote,omitempty"`
+	// PublicURL is the origin people and programs reach the edge at, scheme and
+	// host and port only: https, or http on a loopback host for a browser on the
+	// same machine. The sign-in redirect, the cookies and the Origin check are all
+	// pinned to it, and a request's own Host header is never trusted for any of
+	// them.
+	PublicURL string `yaml:"public_url"`
+	// TLS is the certificate the edge serves. Required on a non-loopback Listen;
+	// on loopback it may be absent, for a TLS-terminating proxy on this host.
+	TLS *EdgeTLSConfig `yaml:"tls,omitempty"`
+	// SessionLifetime is how long a signed-in session lasts at most, a Go
+	// duration between 5m and 168h; absent, 12h.
+	SessionLifetime string `yaml:"session_lifetime,omitempty"`
+	// AuthorizationRecheck is how long what a person may see is trusted before it
+	// is read again from GitHub, a Go duration between 30s and the session's
+	// lifetime; absent, 5m.
+	AuthorizationRecheck string `yaml:"authorization_recheck,omitempty"`
+	// GitHub signs people in with the deployment's sign-in App (ADR-035).
+	GitHub *EdgeGitHubConfig `yaml:"github,omitempty"`
+	// OIDC names the issuers whose tokens the edge accepts, and through which it
+	// may sign people in.
+	OIDC []EdgeOIDCIssuer `yaml:"oidc,omitempty"`
+}
+
+// EdgeTLSConfig is the certificate and key files the edge serves.
+type EdgeTLSConfig struct {
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+}
+
+// EdgeGitHubConfig is the sign-in App's user authorisation: its client id, and
+// where its client secret is read from. The secret is a credential, so it is
+// named here and never written here.
+type EdgeGitHubConfig struct {
+	ClientID         string `yaml:"client_id"`
+	ClientSecretEnv  string `yaml:"client_secret_env,omitempty"`
+	ClientSecretFile string `yaml:"client_secret_file,omitempty"`
+}
+
+// EdgeOIDCIssuer is one OpenID Connect issuer the edge trusts, and what a
+// person or program it vouches for may see. It is generic: billet names no
+// provider.
+type EdgeOIDCIssuer struct {
+	// Name is how the edge's routes and its refusals name the issuer.
+	Name string `yaml:"name"`
+	// Issuer is the issuer's identifier, compared byte for byte with a token's
+	// iss and the base its discovery document is read from: https.
+	Issuer string `yaml:"issuer"`
+	// Audience is what a token's aud must contain.
+	Audience string `yaml:"audience"`
+	// ClientID and the client secret are only for signing people in through the
+	// issuer in a browser; a program's bearer token needs neither.
+	ClientID         string `yaml:"client_id,omitempty"`
+	ClientSecretEnv  string `yaml:"client_secret_env,omitempty"`
+	ClientSecretFile string `yaml:"client_secret_file,omitempty"`
+	// RequiredClaim, when set, is a claim a token must carry with this value: a
+	// string equal to it, or a list holding it.
+	RequiredClaim *EdgeClaim `yaml:"required_claim,omitempty"`
+	// Grant is what every subject this issuer vouches for may see.
+	Grant EdgeGrant `yaml:"grant"`
+}
+
+// EdgeClaim is one claim and the value it must carry.
+type EdgeClaim struct {
+	Name  string `yaml:"name"`
+	Value string `yaml:"value"`
+}
+
+// EdgeGrant is a static grant: whole organisations the deployment serves, and
+// single repositories it serves. Anything finer is not the core's.
+type EdgeGrant struct {
+	Owners       []string `yaml:"owners,omitempty"`
+	Repositories []string `yaml:"repositories,omitempty"`
+}
+
+// The edge's defaults and bounds.
+const (
+	DefaultSessionLifetime      = 12 * time.Hour
+	DefaultAuthorizationRecheck = 5 * time.Minute
+
+	minSessionLifetime      = 5 * time.Minute
+	maxSessionLifetime      = 168 * time.Hour
+	minAuthorizationRecheck = 30 * time.Second
+)
+
+// Lifetime is the session lifetime, the default when none is written. Valid
+// only after Validate.
+func (e *EdgeConfig) Lifetime() time.Duration {
+	d, err := durationOr(e.SessionLifetime, DefaultSessionLifetime)
+	if err != nil {
+		return DefaultSessionLifetime
+	}
+
+	return d
+}
+
+// Recheck is how long an authorisation is trusted before it is read again, the
+// default when none is written. Valid only after Validate.
+func (e *EdgeConfig) Recheck() time.Duration {
+	d, err := durationOr(e.AuthorizationRecheck, DefaultAuthorizationRecheck)
+	if err != nil {
+		return DefaultAuthorizationRecheck
+	}
+
+	return d
+}
+
+// Origin is PublicURL as a browser writes an Origin header: the scheme, the
+// host lower-cased and the port, with no path. Valid only after Validate.
+func (e *EdgeConfig) Origin() string {
+	u, err := url.Parse(e.PublicURL)
+	if err != nil {
+		return ""
+	}
+
+	return u.Scheme + "://" + strings.ToLower(u.Host)
+}
+
+// Secure says the public origin is https, so the edge marks its cookies Secure.
+// A loopback http origin is the one exception the configuration admits.
+func (e *EdgeConfig) Secure() bool { return strings.HasPrefix(e.Origin(), "https://") }
+
+// ServedScope is what the deployment serves, as the edge authorises against it:
+// the organisations it serves whole, and the single repositories it serves,
+// each lower-cased as GitHub compares names.
+func (c *Config) ServedScope() (owners, repositories []string) {
+	for _, t := range c.GitHubTargets() {
+		if t.IsRepository() {
+			repositories = append(repositories, strings.ToLower(t.Repository))
+			continue
+		}
+		owners = append(owners, strings.ToLower(t.Org))
+	}
+	slices.Sort(owners)
+	slices.Sort(repositories)
+
+	return slices.Compact(owners), slices.Compact(repositories)
+}
+
+// validateEdge checks server.edge.
+func (c *Config) validateEdge() []error {
+	if c.Server == nil || c.Server.Edge == nil {
+		return nil
+	}
+
+	e := c.Server.Edge
+
+	var errs []error
+
+	errs = append(errs, e.listenErrors(c)...)
+	errs = append(errs, e.publicURLErrors()...)
+
+	lifetime, err := durationOr(e.SessionLifetime, DefaultSessionLifetime)
+	switch {
+	case err != nil:
+		errs = append(errs, fmt.Errorf("server.edge.session_lifetime: %w", err))
+	case lifetime < minSessionLifetime || lifetime > maxSessionLifetime:
+		errs = append(errs, fmt.Errorf("server.edge.session_lifetime is %s; it must be between %s and %s",
+			lifetime, minSessionLifetime, maxSessionLifetime))
+	}
+
+	recheck, err := durationOr(e.AuthorizationRecheck, DefaultAuthorizationRecheck)
+	switch {
+	case err != nil:
+		errs = append(errs, fmt.Errorf("server.edge.authorization_recheck: %w", err))
+	case recheck < minAuthorizationRecheck:
+		errs = append(errs, fmt.Errorf("server.edge.authorization_recheck is %s; it must be at least %s, "+
+			"since each recheck asks GitHub on the person's behalf", recheck, minAuthorizationRecheck))
+	case lifetime > 0 && recheck > lifetime:
+		errs = append(errs, fmt.Errorf("server.edge.authorization_recheck is %s, longer than the session's "+
+			"lifetime of %s, so what a person may see would never be read again", recheck, lifetime))
+	}
+
+	if e.GitHub == nil && len(e.OIDC) == 0 {
+		errs = append(errs, errors.New("server.edge names neither github nor an oidc issuer, so nobody could "+
+			"sign in and every request would be refused; name the sign-in App under github, an issuer under "+
+			"oidc, or remove server.edge"))
+	}
+
+	if g := e.GitHub; g != nil {
+		if g.ClientID == "" || strings.ContainsAny(g.ClientID, " \t\r\n/:") {
+			errs = append(errs, errors.New("server.edge.github.client_id must be the sign-in App's client id, "+
+				"as its settings page shows it"))
+		}
+		errs = append(errs, secretSourceErrors("server.edge.github", g.ClientSecretEnv, g.ClientSecretFile, true)...)
+	}
+
+	errs = append(errs, c.oidcErrors(e.OIDC)...)
+
+	return errs
+}
+
+// listenErrors checks the edge's address: well formed, loopback unless remote
+// was asked for, TLS on anything that is not loopback, and no other listener's
+// socket.
+func (e *EdgeConfig) listenErrors(c *Config) []error {
+	addr := e.Listen
+
+	if addr != strings.TrimSpace(addr) {
+		return []error{fmt.Errorf("server.edge.listen %q has whitespace around it, which the bind would not "+
+			"accept; write the address alone", addr)}
+	}
+	if err := validateHostPort("server.edge.listen", addr); err != nil {
+		return []error{err}
+	}
+
+	var errs []error
+
+	loopback := literalLoopback(addr)
+
+	switch {
+	case !loopback && !e.AllowRemote:
+		errs = append(errs, fmt.Errorf("server.edge.listen is %q, which is not a loopback address (127.0.0.1 or "+
+			"[::1]; a name such as localhost is not accepted, because the bind resolves it again). Set "+
+			"server.edge.allow_remote to serve sign-in and the API off this machine", addr))
+	case !loopback && e.TLS == nil:
+		errs = append(errs, fmt.Errorf("server.edge.listen is %q, off this machine, and server.edge.tls is not "+
+			"set: sessions and tokens would cross the network in the clear. Name a certificate and key under "+
+			"server.edge.tls, or bind loopback behind a proxy that terminates TLS", addr))
+	}
+
+	if t := e.TLS; t != nil {
+		for field, path := range map[string]string{"cert_file": t.CertFile, "key_file": t.KeyFile} {
+			if path == "" || !filepath.IsAbs(path) {
+				errs = append(errs, fmt.Errorf("server.edge.tls.%s must be an absolute path: the service's "+
+					"working directory is not what an operator is looking at", field))
+			}
+		}
+	}
+
+	others := map[string]string{"server.listen": c.Server.Listen, "server.bootstrap_listen": c.Server.BootstrapListen}
+	if c.Server.Metrics != nil {
+		others["server.metrics.listen"] = c.Server.Metrics.Listen
+	}
+	if c.Node != nil && c.Node.Cache != nil {
+		others["node.cache.listen"] = c.Node.Cache.Listen
+	}
+	if c.Node != nil && c.Node.Metrics != nil {
+		others["node.metrics.listen"] = c.Node.Metrics.Listen
+	}
+	for _, key := range slices.Sorted(maps.Keys(others)) {
+		other := strings.TrimSpace(others[key])
+		if other != "" && addressesOverlap(addr, other) {
+			errs = append(errs, fmt.Errorf("server.edge.listen is %q and %s is %q, which are the same socket; "+
+				"give the edge a port of its own", addr, key, other))
+		}
+	}
+
+	return errs
+}
+
+// publicURLErrors checks the public origin: an absolute URL that is an origin
+// and nothing more, https unless its host is loopback.
+func (e *EdgeConfig) publicURLErrors() []error {
+	const field = "server.edge.public_url"
+
+	if e.PublicURL == "" {
+		return []error{fmt.Errorf("%s is required: the sign-in redirect, the cookies and the Origin check are "+
+			"pinned to it, never to what a request says its host is", field)}
+	}
+
+	u, err := url.Parse(e.PublicURL)
+	if err != nil || u.Host == "" || !u.IsAbs() {
+		return []error{fmt.Errorf("%s %q is not an absolute URL such as https://billet.example.com", field,
+			e.PublicURL)}
+	}
+
+	var errs []error
+
+	host := u.Hostname()
+	loopbackHost := host == "localhost"
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		loopbackHost = true
+	}
+
+	switch {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && loopbackHost:
+	case u.Scheme == "http":
+		errs = append(errs, fmt.Errorf("%s %q is http on a host that is not this machine: a browser would send "+
+			"its session in the clear and refuse the Secure cookie. Use https", field, e.PublicURL))
+	default:
+		errs = append(errs, fmt.Errorf("%s %q must be https (or http on a loopback host)", field, e.PublicURL))
+	}
+
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" ||
+		u.ForceQuery {
+		errs = append(errs, fmt.Errorf("%s %q must be an origin alone (scheme, host and port): the edge serves "+
+			"at the root of it, and a path, query, fragment or user would not reach a browser's Origin header",
+			field, e.PublicURL))
+	}
+
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		errs = append(errs, fmt.Errorf("%s %q names an unspecified address, which nobody can reach", field,
+			e.PublicURL))
+	}
+
+	return errs
+}
+
+// oidcErrors checks each issuer and its grant against what the deployment
+// serves.
+func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer) []error {
+	var errs []error
+
+	names, ids := map[string]bool{}, map[string]bool{}
+	servedOwners, servedRepos := c.ServedScope()
+
+	for i := range issuers {
+		o := &issuers[i]
+		where := fmt.Sprintf("server.edge.oidc[%d]", i)
+
+		if !alertName.MatchString(o.Name) {
+			errs = append(errs, fmt.Errorf("%s: name must be a letter or digit followed by at most 63 of "+
+				"letters, digits, `.`, `_` and `-`", where))
+		} else if names[o.Name] {
+			errs = append(errs, fmt.Errorf("%s: name %q is given to two issuers", where, o.Name))
+		}
+		names[o.Name] = true
+
+		u, err := url.Parse(o.Issuer)
+		switch {
+		case err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" ||
+			u.Fragment != "" || u.ForceQuery:
+			errs = append(errs, fmt.Errorf("%s: issuer must be an https URL with no user, query or fragment, "+
+				"exactly as the issuer's tokens write iss", where))
+		case ids[o.Issuer]:
+			errs = append(errs, fmt.Errorf("%s: issuer %q is named twice", where, o.Issuer))
+		}
+		ids[o.Issuer] = true
+
+		if strings.TrimSpace(o.Audience) == "" || o.Audience != strings.TrimSpace(o.Audience) {
+			errs = append(errs, fmt.Errorf("%s: audience is required, and is what a token's aud must contain",
+				where))
+		}
+
+		switch {
+		case o.ClientID == "" && (o.ClientSecretEnv != "" || o.ClientSecretFile != ""):
+			errs = append(errs, fmt.Errorf("%s: a client secret is named without a client_id", where))
+		case o.ClientID != "":
+			errs = append(errs, secretSourceErrors(where, o.ClientSecretEnv, o.ClientSecretFile, true)...)
+		}
+
+		if r := o.RequiredClaim; r != nil && (strings.TrimSpace(r.Name) == "" || r.Value == "") {
+			errs = append(errs, fmt.Errorf("%s: required_claim needs both a name and a value", where))
+		}
+
+		errs = append(errs, grantErrors(where, o.Grant, servedOwners, servedRepos)...)
+	}
+
+	return errs
+}
+
+// grantErrors refuses a grant that is empty or names what the deployment does
+// not serve: a grant can only narrow what is served, never widen it.
+func grantErrors(where string, g EdgeGrant, servedOwners, servedRepos []string) []error {
+	if len(g.Owners) == 0 && len(g.Repositories) == 0 {
+		return []error{fmt.Errorf("%s: grant names no owner and no repository, so every subject it vouched "+
+			"for would see nothing", where)}
+	}
+
+	var errs []error
+
+	for _, owner := range g.Owners {
+		if !slices.Contains(servedOwners, strings.ToLower(owner)) {
+			errs = append(errs, fmt.Errorf("%s: grant.owners names %q, which is not an organisation this "+
+				"deployment serves whole; name its repositories under grant.repositories instead", where, owner))
+		}
+	}
+
+	for _, repo := range g.Repositories {
+		owner, _, ok := SplitRepository(repo)
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Errorf("%s: grant.repositories names %q, which is not owner/name", where, repo))
+		case !slices.Contains(servedOwners, strings.ToLower(owner)) &&
+			!slices.Contains(servedRepos, strings.ToLower(repo)):
+			errs = append(errs, fmt.Errorf("%s: grant.repositories names %q, which this deployment does not "+
+				"serve", where, repo))
+		}
+	}
+
+	return errs
+}
+
+// secretSourceErrors checks where a credential is read from: exactly one of an
+// environment variable's name and an absolute file, and never the credential
+// itself, which is refused without being quoted.
+func secretSourceErrors(where, env, file string, required bool) []error {
+	switch {
+	case env == "" && file == "":
+		if !required {
+			return nil
+		}
+
+		return []error{fmt.Errorf("%s: one of client_secret_env and client_secret_file is required; the secret "+
+			"is a credential, so it is read from the environment or a file and never written here", where)}
+	case env != "" && file != "":
+		return []error{fmt.Errorf("%s: client_secret_env and client_secret_file are both set; name one", where)}
+	case env != "" && !envVarName.MatchString(env):
+		// NOT QUOTED: the likeliest mistake is the secret itself.
+		return []error{fmt.Errorf("%s: client_secret_env is not a legal environment variable name; write the "+
+			"name of the variable holding the secret, and keep the secret out of the config", where)}
+	case env == "" && !filepath.IsAbs(file):
+		return []error{fmt.Errorf("%s: client_secret_file must be an absolute path: the service's working "+
+			"directory is not what an operator is looking at", where)}
+	}
+
+	return nil
+}
+
+// durationOr parses a Go duration, or answers fallback for none written.
+func durationOr(s string, fallback time.Duration) (time.Duration, error) {
+	if s == "" {
+		return fallback, nil
+	}
+
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not a Go duration such as 12h or 90m", s)
+	}
+
+	return d, nil
+}

@@ -297,6 +297,9 @@ type ServerConfig struct {
 	// cancelled, ran or waited past a duration, or was disrupted. Absent, nothing is
 	// sent. See alerts.go.
 	Alerts *AlertsConfig `yaml:"alerts,omitempty"`
+	// Edge serves sign-in and the API to browsers and programs (ADR-034).
+	// Absent, nothing is served. See edge.go.
+	Edge *EdgeConfig `yaml:"edge,omitempty"`
 }
 
 // MetricsConfig is one role's Prometheus endpoint: /metrics, and the Go

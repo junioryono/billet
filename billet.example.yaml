@@ -257,6 +257,37 @@ server:
   #       cooldown: 4h
   #       notify: [oncall]
 
+  # The edge: sign-in and the HTTP API for the app, programs and, later, MCP
+  # (ADR-034, ADR-035). Absent, nothing is served. Served by the controller only.
+  # A literal loopback address unless allow_remote is true, and then only over
+  # the TLS named here; on loopback, tls may be left out for a proxy on this host
+  # that terminates it. public_url is the origin people reach the edge at: the
+  # sign-in redirect, the cookies and the Origin check are pinned to it. The
+  # service runs with no capabilities, so pick a port above 1023 or put a proxy
+  # in front. A person signs in with the deployment's sign-in GitHub App and sees
+  # the served repositories GitHub says they may see; an OIDC issuer's subjects
+  # see its grant, which can only narrow what is served. Every secret is named,
+  # never written here. See docs/operating/edge.md.
+  #
+  # edge:
+  #   listen: 127.0.0.1:8443
+  #   allow_remote: false
+  #   public_url: https://billet.example.com
+  #   tls: {cert_file: /etc/billet/edge.crt, key_file: /etc/billet/edge.key}
+  #   session_lifetime: 12h
+  #   authorization_recheck: 5m
+  #   github:
+  #     client_id: Iv23liExample
+  #     client_secret_file: /etc/billet/signin-client-secret
+  #   oidc:
+  #     - name: corp
+  #       issuer: https://idp.example.com
+  #       audience: billet
+  #       client_id: billet-web            # only for signing in through a browser
+  #       client_secret_env: BILLET_OIDC_SECRET
+  #       required_claim: {name: groups, value: ci-readers}
+  #       grant: {owners: [acme], repositories: []}
+
   # Hard ceiling on what the allocator will hand out across every tier combined.
   # Capacity is escrowed before each scale-set listener advertises to GitHub, so
   # this is what stops concurrent tiers from collectively overcommitting the box.
