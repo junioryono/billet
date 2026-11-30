@@ -40,6 +40,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A kernel mapping no job accounts for is unmapped on proof, never forced, and counted (#494).**
 - **A golden's system disk is the builder's clone, renamed in place, and nothing that sweeps the cache pool takes it (#508).**
 - **A breaker per node and store stops jobs asking a store that has stopped answering, and decides nothing else (#531).**
+- **A credential home's key is handed out only once its caps read back exactly confined, and a home's storage is bounded by its pool's quota, never its own (#513).**
 
 ### A store of whole objects, on EC2: [references/objects.md](references/objects.md)
 

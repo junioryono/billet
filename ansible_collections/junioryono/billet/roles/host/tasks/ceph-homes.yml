@@ -1,0 +1,155 @@
+---
+# A node that provisions workspace owners' credential homes (node.ceph.homes, #513):
+# the CephFS volume they live in with an active MDS, a quota on every data pool the
+# volume has, the subvolume group, and the provisioning identity with exactly the caps
+# internal/store/ceph's ProvisioningCaps names (TestTheRoleGrantsTheProvisioningCaps
+# holds the two together). `billet check` proves each of these again on the node.
+- name: Name this node's homes
+  ansible.builtin.set_fact:
+    billet_homes_fs: "{{ billet_effective_config.node.ceph.homes.fs }}"
+    billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('billet', true) }}"
+    billet_homes_user: "{{ billet_effective_config.node.ceph.homes.user | default('billet-homes', true) }}"
+
+- name: Name the provisioning identity's keyring and caps
+  ansible.builtin.set_fact:
+    billet_homes_keyring: >-
+      {{ billet_effective_config.node.ceph.homes.keyring_path
+         | default('/etc/ceph/ceph.client.' ~ billet_homes_user ~ '.keyring', true) }}
+    billet_homes_mon_caps: >-
+      allow r, allow command "auth get" with entity prefix client.billet-home-{{ billet_homes_group }}-
+    billet_homes_mgr_caps: >-
+      {{ billet_homes_mgr_commands
+         | map('regex_replace', '^(.*)$', 'allow command "\1" with vol_name=' ~ billet_homes_fs ~ ' group_name=' ~ billet_homes_group)
+         | join(', ') }}
+  vars:
+    # THE VOLUMES MODULE'S COMMANDS A NODE RUNS, in one volume and one group, and no
+    # other: it cannot remove a home, list the group, or name another group's.
+    billet_homes_mgr_commands:
+      - fs subvolume create
+      - fs subvolume info
+      - fs subvolume authorize
+      - fs subvolume deauthorize
+      - fs subvolume evict
+      - fs subvolumegroup getpath
+
+# A HOME'S OWN QUOTA IS ENFORCED BY ITS CLIENT, which is guest root holding RADOS
+# write access to its namespace, and writes past it (measured 2026-11-30, 19.2.3 and
+# 20.2.0). The pool's quota is what bounds every home together, short of the image
+# and cache pools, so it is never guessed.
+- name: Require a quota for the homes data pools
+  ansible.builtin.assert:
+    that:
+      - (billet_ceph_homes_pool_quota_gib | int) > 0
+    fail_msg: >-
+      node.ceph.homes is set, so set billet_ceph_homes_pool_quota_gib: the most every credential home
+      together may hold, which Ceph enforces on the volume's data pool.
+
+- name: Read the CephFS volumes
+  ansible.builtin.command:
+    argv: [ceph, fs, ls, --format, json]
+  register: billet_homes_volumes
+  changed_when: false
+  become: true
+
+# cephadm's orchestrator deploys the volume's MDS; the wait below is what proves one
+# is serving, whatever deployed it.
+- name: Create the homes volume
+  ansible.builtin.command:
+    argv: [ceph, fs, volume, create, "{{ billet_homes_fs }}"]
+  when: billet_homes_fs not in (billet_homes_volumes.stdout | from_json | map(attribute='name') | list)
+  become: true
+
+- name: Wait for the homes volume's MDS to serve
+  ansible.builtin.command:
+    argv: [ceph, fs, status, "{{ billet_homes_fs }}", --format, json]
+  register: billet_homes_status
+  until: >-
+    billet_homes_status.rc == 0 and
+    (billet_homes_status.stdout | from_json).mdsmap | selectattr('state', 'equalto', 'active') | list | length > 0
+  retries: 60
+  delay: 5
+  changed_when: false
+  become: true
+
+- name: Read the homes volume's data pools
+  ansible.builtin.command:
+    argv: [ceph, fs, ls, --format, json]
+  register: billet_homes_volumes
+  changed_when: false
+  become: true
+
+- name: Hold every homes data pool to its quota
+  ansible.builtin.command:
+    argv: [ceph, osd, pool, set-quota, "{{ item }}", max_bytes, "{{ (billet_ceph_homes_pool_quota_gib | int) * 1073741824 }}"]
+  loop: >-
+    {{ (billet_homes_volumes.stdout | from_json | selectattr('name', 'equalto', billet_homes_fs) | first).data_pools }}
+  changed_when: false
+  become: true
+
+# Create on an existing group answers 0 (measured, 19.2.3 and 20.2.0).
+- name: Create the homes group
+  ansible.builtin.command:
+    argv: [ceph, fs, subvolumegroup, create, "{{ billet_homes_fs }}", "{{ billet_homes_group }}"]
+  changed_when: false
+  become: true
+
+# get-or-create REFUSES an existing identity whose caps differ, so a provisioning
+# identity somebody widened by hand fails the converge rather than being kept.
+#
+# NOT `-o <keyring>`: the ceph command truncates that file before it fails, so a
+# refused get-or-create left an empty keyring, mode 0644, where a working one had
+# been (measured 2026-11-30, 20.2.0). The keyring is read from stdout, which carries
+# the key and so is never logged, and installed whole and 0600 only once the command
+# succeeded; its stderr, which carries no key, is what a refusal says.
+- name: Create the provisioning identity
+  ansible.builtin.command:
+    argv:
+      - ceph
+      - auth
+      - get-or-create
+      - "client.{{ billet_homes_user }}"
+      - mon
+      - "{{ billet_homes_mon_caps }}"
+      - mgr
+      - "{{ billet_homes_mgr_caps }}"
+  register: billet_homes_identity
+  changed_when: false
+  failed_when: false
+  no_log: true
+  become: true
+
+- name: Require the provisioning identity to have been created with exactly its caps
+  ansible.builtin.assert:
+    that:
+      - billet_homes_identity.rc == 0
+      - "'[client.' ~ billet_homes_user ~ ']' in billet_homes_identity.stdout"
+    fail_msg: >-
+      ceph auth get-or-create client.{{ billet_homes_user }} answered {{ billet_homes_identity.rc }}:
+      {{ billet_homes_identity.stderr | default('') }}. An identity that exists with other caps is refused, never
+      kept; give it the caps the operating page names, or remove it, and converge again.
+
+- name: Install the provisioning identity's keyring
+  ansible.builtin.copy:
+    content: "{{ billet_homes_identity.stdout | trim }}\n"
+    dest: "{{ billet_homes_keyring }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  become: true
+
+- name: Verify the provisioning identity reaches its group
+  ansible.builtin.command:
+    argv:
+      - ceph
+      - --id
+      - "{{ billet_homes_user }}"
+      - --keyring
+      - "{{ billet_homes_keyring }}"
+      - fs
+      - subvolumegroup
+      - getpath
+      - "{{ billet_homes_fs }}"
+      - "{{ billet_homes_group }}"
+  changed_when: false
+  become: true

@@ -1113,6 +1113,12 @@ jobs:
           fi
           scripts/gates/scenario.sh guest-limits-check
 
+      # A guest's storage network (#513), rendered without and with node.ceph.homes
+      # from the role's firewall template and checked by nft, installed above.
+      - name: Render the guests' storage network
+        if: matrix.group == 'shape'
+        run: scripts/gates/scenario.sh guest-storage-check
+
       # billet ships its units twice — the package installs deploy/*.service,
       # the role renders its own templates — and nothing compared them until
       # this. Hardening one and forgetting the other is the failure it catches.

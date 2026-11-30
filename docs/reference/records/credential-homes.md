@@ -1,0 +1,99 @@
+# Credential homes
+
+What Ceph, Firecracker and the guest firewall actually did for the facts [ADR-017](../decisions/adr-017-workspaces.md)'s credential homes rest on (#513), measured on 2026-11-30 on the shared Linux test host (Ubuntu 24.04, kernel 7.0.0-1014-aws, nftables 1.0.9). The clusters were throwaway single-node Ceph 19.2.3 (squid) and 20.2.0 (tentacle) clusters, each a monitor, a manager, one BlueStore OSD on a 20 GiB file and an MDS inside a container of its own, with no orchestrator. Nothing of the host's own configuration was changed, and the host's kernel CephFS client was not loaded, so the filesystem side was asked through `ceph-fuse`, which meets the same MDS enforcement a guest's kernel client does.
+
+## Ceph's volumes module and cephx
+
+| Question | 19.2.3 | 20.2.0 |
+|---|---|---|
+| `fs subvolume authorize`, `deauthorize` and `evict` exist | yes | yes |
+| What `authorize --access_level rw` writes for a `--namespace-isolated` subvolume | `mds "allow rw path=<subvolume path>"`, `mon "allow r"`, `osd "allow rw pool=<data pool> namespace=<pool_namespace>"`, nothing else | the same |
+| What `authorize` prints | nothing; the key is read back with `auth get` | nothing |
+| A second `authorize` of the same entity | exit 0, the same key | the same |
+| The isolated namespace's name | `fsvolumens_<name>` | **`fsvolumens__<group>_<name>`** |
+| `fs subvolume create` of a subvolume that exists | exit 0, and the size and mode it was given are applied | the same |
+| `fs subvolumegroup create` of a group that exists | exit 0 | exit 0 |
+| A second `deauthorize` | exit 2, `ENOENT: auth ID ... doesn't exist` | the same |
+| `evict` with no sessions | exit 0 | exit 0 |
+
+The namespace's name differs between the two releases, so billet reads `pool_namespace` from `fs subvolume info` and never derives it.
+
+### The provisioning identity
+
+An identity created with `mon 'allow r, allow command "auth get" with entity prefix client.billet-home-<group>-'` and `mgr` caps naming only `fs subvolume create`, `info`, `authorize`, `deauthorize`, `evict` and `fs subvolumegroup getpath`, each `with vol_name=<fs> group_name=<group>` (what `ProvisioningCaps` in `internal/store/ceph` writes), on both releases:
+- provisioned, authorized and read back a home in its own group;
+- was refused (`EACCES`) a subvolume in another group or in no group, `auth get-or-create` of any entity, `auth ls`, `auth get`, `auth export` and `auth print-key` of `client.admin`, `auth get` of its own entity, `fs subvolume rm`, `fs volume rm` and `config set`;
+- was refused (`EPERM: auth ID ... exists and not created by mgr plugin`) when it asked `authorize` to add a subvolume's caps to `client.admin` or to itself;
+- could read `fs ls`, `mon dump` and `osd pool get-quota`, which its `mon 'allow r'` covers.
+
+The `auth get` prefix includes the group, so one deployment's provisioning identity cannot read another's keys on a shared cluster as long as each has a group of its own.
+
+### The host role
+
+`ceph-homes.yml`, converged twice into the 20.2.0 cluster over a docker connection: the first pass created the volume, waited for its MDS, set a 4 GiB quota on its data pool, created the group and the identity with the caps above, and installed a 0600 keyring; the second changed nothing. An earlier pass met an identity of that name left with other caps by the probes, and `get-or-create` refused it (`EINVAL: key ... exists but cap mgr does not match`), as the role intends. That pass also showed `ceph ... -o <keyring>` truncating the file before the command failed, which left a 0-byte keyring, mode 0644, where a working one could have been; the role reads the keyring from stdout and installs it only on success. The rbd identity's task in `ceph.yml` still writes with `-o`.
+
+## Isolation, as guest root holding one owner's key
+
+With owner A's key and nothing else, on both releases:
+
+| Asked | Answer |
+|---|---|
+| write and read an object in A's own namespace | allowed |
+| list B's namespace, write into it | `Operation not permitted` |
+| list the data pool's default namespace, or every namespace | `Operation not permitted` |
+| list the metadata pool | `Operation not permitted` |
+| `auth ls`, `auth get client.admin`, `auth get` of B's key | `access denied` |
+| `fs subvolume ls` | `access denied` |
+| mount A's subvolume path, write a file | allowed |
+| mount B's subvolume path, the group's directory, or `/` | `mds.0 rejected us (non-allowable root ...)` |
+| set `ceph.quota.max_bytes` on A's own home | `Permission denied` |
+| make a snapshot (`.snap/x`) in A's own home | `Permission denied` |
+
+`TestAnOwnersHomeIsClosedToAnotherOwner` (`internal/store/ceph/realhomes_test.go`) asks all of these through `Homes.Ensure`. It passed against both clusters, with a provisioning identity created by hand from those caps, and against the 20.2.0 cluster with the one the host role's `ceph-homes.yml` created.
+
+## What does not bound a home
+
+| Question | Measured |
+|---|---|
+| Is a subvolume's quota a bound on the bytes its key can store? | **No.** With A's key, `rados put` wrote four 64 MiB objects into A's namespace (256 MiB) under a 100 MiB quota, on both releases. A CephFS quota is enforced by the client, and here the client is guest root. Through the filesystem, `dd` stopped at the quota with `Disk quota exceeded`. |
+| Does a pool quota bound it? | **Eventually.** On 19.2.3, with the data pool's quota at 512 MiB, twelve consecutive 64 MiB writes all succeeded, the pool held 1.1 GiB, and only then did the monitor flag it `full,full_quota` and report `POOL_FULL`. The quota is enforced on the statistics the OSDs report, so it lags by the writes made between two reports. |
+
+So a home's storage is bounded by the homes data pool's quota, all homes together and approximately, never by the subvolume quota. One owner can fill the homes pool and so deny every other owner a write to theirs. The image and cache pools are another pool's quota and are not touched. A per-owner bound is not something cephx can give; it belongs to storage admission (#516).
+
+## The guest's network
+
+| Question | Measured |
+|---|---|
+| Does a mark set in the `bridge` family's prerouting chain reach the `inet` filter hooks? | yes: `TestRealEgressReachesTheStorageNetworkOnlyByTheMark` (`internal/egress/realstorage_linux_test.go`), on kernel 7.0, reached a listener on the host's own address (the `input` hook) and one behind the host (`forward`) only through the mark, and was dropped at a port just past Ceph's range and when the guest's rules carried no storage network |
+| nft accepts the role's guard with the storage set and rule | yes, `nft -c` on both renderings (`tests/guest-storage-check.yml`) |
+
+## Firecracker's metadata
+
+| Question | Measured (v1.16.1) |
+|---|---|
+| Does `PATCH /mmds` replace the document or merge into it? | It merges: after a `PUT` of `command`, `jit-config`, `home` and `model-credential`, a `PATCH` naming only `model-credential` left the other three as they were. This is what `UpdateModelCredential` relies on. |
+
+## The guest kernel
+
+`make olddefconfig` on Linux 6.1.155 with `CEPH_LIB` and `CEPH_FS` enabled selects `NETFS_SUPPORT`, `CRYPTO_GCM`, `CRYPTO_GHASH` and `CRYPTO_GF128MUL`, and nothing else changes, for both `guest-kernel.config` and `guest-kernel-aarch64.config`. 6.1 has the mount syntax `<entity>@<fsid>.<fs>=<path>` with `mon_addr=` (5.17 and later) and msgr2's secure mode (5.11 and later).
+
+## A Bedrock user's role
+
+billet assumes the role an owner names with an external id it derives, `billet-<deployment>-<org id>-<user id>`, and a session named `billet-<org id>-<user id>`, for at most an hour (STS's ceiling when the caller is itself an assumed role). The role trusts the control plane's AWS principal and requires that external id, so an owner who names someone else's role is refused by that role:
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": {"AWS": "arn:aws:iam::<control plane's account>:role/<control plane's role>"},
+  "Action": "sts:AssumeRole",
+  "Condition": {"StringEquals": {"sts:ExternalId": "billet-<deployment>-<org id>-<user id>"}}
+}
+```
+
+Its permissions are the owner's to choose (`bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` on the models the agent uses). No live STS call was made for this record: `AssumeRole`'s request and response are tested against a stand-in.
+
+## Not measured here
+
+- A Firecracker guest mounting its home with the kernel client. That needs a guest kernel built from these configs and a workspace's launch path (#509), and the host's own kernel client was not loaded on the shared host.
+- The orchestrator's MDS deployment for `ceph fs volume create` under cephadm. These clusters had no orchestrator, and the host role waits for an active MDS rather than assuming one.
+- Two workspaces of one owner sharing a home while one is suspended and resumed (ADR-017's shared-home item), which needs suspension (#514).

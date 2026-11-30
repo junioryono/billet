@@ -87,7 +87,7 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte,
 		}
 
 		return nil, nil
-	case strings.Contains(call, "chain inet billet_guard input"):
+	case strings.Contains(call, "chain inet billet_guard input"), strings.Contains(call, "chain inet billet_guard forward"):
 		return []byte(f.guard), nil
 	case strings.Contains(call, "list table"):
 		if f.tableListing == nil {

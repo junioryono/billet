@@ -31,6 +31,22 @@ const (
 	// reaches its socket through this rule. Readiness finds it by this comment.
 	GuardRuleComment = "billet egress resolver"
 
+	// StorageMark is the mark a guest's rules put on its packets to its storage
+	// network on Ceph's ports, and the one thing the host role's guard admits them
+	// by (#513): the guard drops every guest packet to an internal address, and a
+	// drop in one table cannot be overruled from another. OUTSIDE markBase's range,
+	// so it is never read as a guest's DNS mark. The workspace tables #510 adds
+	// admit it by this value too, so it does not change.
+	StorageMark = uint32(0xb1e80000)
+
+	// StoragePorts are Ceph's ports in nft's syntax, as StoragePort answers them.
+	StoragePorts = "3300, 6789, 6800-7568"
+
+	// StorageRuleComment names the guard's rule that admits StorageMark. A guest
+	// given a storage network is refused on a host whose guard has no such rule,
+	// because its mount would be dropped.
+	StorageRuleComment = "billet guest storage"
+
 	// markBase and the guest's slot make the mark on its DNS packets, which is
 	// how the bridge family's chain, which can only see the interface, tells the
 	// ip family's nat, which can only redirect, whose query this is. Measured
@@ -188,6 +204,9 @@ type binding struct {
 	port     uint16
 	listed   bool
 	prefixes []netip.Prefix
+	// storage is the storage network the guest reaches on Ceph's ports, marked for
+	// the role's guard; nil for none.
+	storage []netip.Prefix
 	// local is every address this host answers on.
 	local []netip.Addr
 }
@@ -299,6 +318,20 @@ func attachScript(b binding) string {
 
 		rule("job", "ip saddr != %s goto deny_%s", b.gateway.Masked(), b.key)
 		rule("job", "%s accept", markDNS)
+
+		// BEFORE THE HOST'S OWN ADDRESSES ARE JUDGED, so a monitor or an OSD on this
+		// host is reached the way one on another is: by the mark, which the role's
+		// guard admits on Ceph's ports to its storage network and nothing else.
+		if len(b.storage) > 0 {
+			nets := make([]string, 0, len(b.storage))
+			for _, p := range b.storage {
+				nets = append(nets, p.String())
+			}
+
+			rule("job", "ip daddr { %s } tcp dport { %s } meta mark set %#x accept", strings.Join(nets, ", "),
+				StoragePorts, StorageMark)
+		}
+
 		rule("job", "ip daddr %s accept", gateway)
 		rule("job", "meta l4proto { tcp, udp } th dport 53 counter name outside_c_%s goto deny_%s", b.key, b.key)
 

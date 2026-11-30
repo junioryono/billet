@@ -1,0 +1,67 @@
+# Credential homes and the agent's own authentication
+
+A workspace's agent signs in as its user, never as billet. A user with a subscription signs in through the agent's own flow, once, and the agent keeps that login in the user's credential home: a CephFS directory that only that user's workspaces mount, and that billet never reads. A user with an API key or a Bedrock role is given a credential through the guest's metadata, which a key helper in the guest prints. The decision is [ADR-017](../reference/decisions/adr-017-workspaces.md); what it rests on was measured in [Credential homes](../reference/records/credential-homes.md).
+
+Workspaces themselves are not here yet (#509). What this page sets up is what a node needs before one can mount a home, and `billet check` proves it today.
+
+## How a home is kept apart
+
+Each home is a CephFS subvolume of its own, in its own RADOS namespace, and each has its own cephx key. The key's caps name that subvolume's path for the MDS and that namespace for the OSDs, and nothing else. The guest holds the key, and guest root can speak to the cluster directly, so the storage service is what refuses one user another's home, through the filesystem and through objects alike. Before a node hands a key to a guest, it reads the key's caps back and refuses one that is not exactly those three.
+
+The key never leaves the node except into that one guest's metadata. It is not in the ledger, on the node wire, in argv or in a file.
+
+A home's name comes from the deployment and the user's GitHub ids, never from a login, so a renamed account does not take its old home along.
+
+## Setting it up
+
+The host role does all of this when `billet_config` names `node.ceph.homes` and the inventory sets `billet_ceph_homes_pool_quota_gib`. By hand it is:
+
+1. **A CephFS volume.** `ceph fs volume create homes` (cephadm deploys its MDS), or an existing volume.
+2. **A quota on every data pool the volume has.** `ceph osd pool set-quota cephfs.homes.data max_bytes <bytes>`. A home's own quota is enforced by its client, which is the guest, and raw writes pass it; the pool's quota is what keeps every home together short of the image and cache pools. It is checked against statistics, so a burst can pass it by a few hundred MiB before the pool is flagged full. When it is full, every home's writes stop, not only the one that filled it.
+3. **A subvolume group for this deployment.** `ceph fs subvolumegroup create homes billet`. Give each deployment on a shared cluster a group of its own: the provisioning identity's caps name the group.
+4. **The provisioning identity**, with exactly these caps (`homes` and `billet` being the volume and the group):
+
+   ```bash
+   ceph auth get-or-create client.billet-homes \
+     mon 'allow r, allow command "auth get" with entity prefix client.billet-home-billet-' \
+     mgr 'allow command "fs subvolume create" with vol_name=homes group_name=billet, allow command "fs subvolume info" with vol_name=homes group_name=billet, allow command "fs subvolume authorize" with vol_name=homes group_name=billet, allow command "fs subvolume deauthorize" with vol_name=homes group_name=billet, allow command "fs subvolume evict" with vol_name=homes group_name=billet, allow command "fs subvolumegroup getpath" with vol_name=homes group_name=billet' \
+     -o /etc/ceph/ceph.client.billet-homes.keyring
+   chmod 0600 /etc/ceph/ceph.client.billet-homes.keyring
+   ```
+
+   It can create, inspect, authorize, deauthorize and evict homes in that group of that volume, and read back the keys it minted there. It cannot remove a home, read any other key, or reach another group.
+5. **The node's config:**
+
+   ```yaml
+   node:
+     ceph:
+       image_pool: billet-images
+       cache_pool: billet-cache
+       homes:
+         fs: homes
+         public_network: [10.20.0.0/24]
+   ```
+
+   `public_network` is the cluster's public network: where a guest carrying a home reaches its monitors, MDS and OSDs. See the [configuration reference](../reference/configuration.md) for the rest of the block.
+
+## The guest's network
+
+A guest is denied every internal address by the host role's guard, the Ceph network included. A guest carrying a home has a rule of its own that marks its packets to `public_network` on Ceph's ports (3300, 6789 and 6800 to 7568), and the guard admits exactly those marked packets, in its `input` chain for a daemon on this host and in `forward` for one on another. Nothing a guest does can set that mark. A job's guest never has the rule.
+
+A node refuses to give a guest a home on a host whose guard has no such rule, because every mount would be dropped. Converge the host with the collection from this release after setting `node.ceph.homes`; the guard reads `public_network` from the same block.
+
+## What `billet check` says
+
+```text
+homes    client.billet-homes -> volume homes, group billet, 1GiB each
+         data pool cephfs.homes.data: quota 512GiB
+         a guest reaches monitors [10.20.0.5:3300 10.20.0.6:3300] inside [10.20.0.0/24]
+```
+
+It fails when the volume or the group cannot be read, when a data pool has no quota, when a monitor is outside `public_network` or has no msgr2 address, and when the provisioning identity can read `client.admin`'s key or list every entity, which would make a node holding it able to read every home's key. Anything it could not tell fails the check too.
+
+## Model credentials
+
+A control plane with `server.agent_auth.bedrock` mints a Bedrock credential for a workspace by assuming the role its owner names, for an hour at most, with an external id billet derives from the deployment and the owner. The owner's role trusts the control plane's AWS principal and requires that id, so naming someone else's role fails at that role. [Credential homes](../reference/records/credential-homes.md) has the trust policy.
+
+In the guest, the agent's key helper is `billet guest model-credential --format api-key` for an API key, and `--format aws-json` or `--format credential-process` for a Bedrock credential. It reads the metadata fresh on every call, so a credential the node replaced before it expired is the one printed, and it fails rather than printing one that has expired.

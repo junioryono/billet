@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -18,6 +19,9 @@ type Policy struct {
 	exact    map[string]struct{}
 	below    []string
 	prefixes []netip.Prefix
+	// storage is the site storage network a guest carrying a credential home may
+	// reach on Ceph's ports (#513), nil for none.
+	storage []netip.Prefix
 }
 
 // Observe is the policy of a guest that may go anywhere and whose names are
@@ -70,4 +74,81 @@ func (p *Policy) AllowsName(name string) bool {
 	}
 
 	return false
+}
+
+// WithStorage is this listed policy with reach to the site's Ceph public network on
+// Ceph's ports, for a guest that mounts its owner's credential home (#513).
+//
+// LISTED ONLY. A workspace's egress is an allowlist (ADR-017), and a listed guest's
+// rules are the ones a node puts back after a restart or a flush and keeps watching;
+// an open guest's are taken off when its node restarts, which would cut its home.
+//
+// Overlapping prefixes are merged, because nft refuses an interval set whose members
+// overlap.
+func (p *Policy) WithStorage(prefixes []netip.Prefix) (*Policy, error) {
+	if !p.Listed() {
+		return nil, errors.New("egress: a storage network is reached only by a listed guest")
+	}
+
+	if len(prefixes) == 0 {
+		return nil, errors.New("egress: a storage network needs at least one prefix")
+	}
+
+	for _, pr := range prefixes {
+		if !pr.IsValid() || !pr.Addr().Is4() || pr != pr.Masked() {
+			return nil, fmt.Errorf("egress: %s is not an IPv4 network", pr)
+		}
+	}
+
+	merged := slices.Clone(prefixes)
+	slices.SortFunc(merged, func(a, b netip.Prefix) int { return a.Bits() - b.Bits() })
+
+	var keep []netip.Prefix
+
+	for _, pr := range merged {
+		if !slices.ContainsFunc(keep, func(k netip.Prefix) bool { return k.Contains(pr.Addr()) }) {
+			keep = append(keep, pr)
+		}
+	}
+
+	slices.SortFunc(keep, func(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) })
+
+	q := *p
+	q.storage = keep
+
+	return &q, nil
+}
+
+// Storage is the storage network this policy reaches, nil for none.
+func (p *Policy) Storage() []netip.Prefix {
+	if p == nil {
+		return nil
+	}
+
+	return slices.Clone(p.storage)
+}
+
+// ReachesStorage answers whether a guest under this policy reaches every one of
+// addrs: each inside its storage network and on one of Ceph's ports. A home whose
+// monitors it does not reach is refused before a guest is launched to fail its mount.
+func (p *Policy) ReachesStorage(addrs []netip.AddrPort) bool {
+	if p == nil || len(p.storage) == 0 || len(addrs) == 0 {
+		return false
+	}
+
+	for _, a := range addrs {
+		inside := slices.ContainsFunc(p.storage, func(pr netip.Prefix) bool { return pr.Contains(a.Addr()) })
+		if !inside || !StoragePort(a.Port()) {
+			return false
+		}
+	}
+
+	return true
+}
+
+// StoragePort answers whether port is one of Ceph's: the monitors' msgr2 and msgr1
+// ports, and the range every OSD and MDS binds in by default (ms_bind_port_min to
+// ms_bind_port_max).
+func StoragePort(port uint16) bool {
+	return port == 3300 || port == 6789 || (port >= 6800 && port <= 7568)
 }

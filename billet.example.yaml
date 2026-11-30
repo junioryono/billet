@@ -257,6 +257,17 @@ server:
   #       cooldown: 4h
   #       notify: [oncall]
 
+  # A workspace agent's Bedrock credential, for an owner who brings no
+  # subscription login (#513): the control plane assumes the role the owner names,
+  # for an hour at most, with an external id billet derives from the deployment
+  # and the owner, which that role's trust policy requires. The control plane's
+  # own AWS credential is the standard chain. `billet check` prints the principal
+  # an owner's role trusts. See docs/operating/credential-homes.md.
+  #
+  # agent_auth:
+  #   bedrock:
+  #     region: us-west-2
+
   # Hard ceiling on what the allocator will hand out across every tier combined.
   # Capacity is escrowed before each scale-set listener advertises to GitHub, so
   # this is what stops concurrent tiers from collectively overcommitting the box.
@@ -806,6 +817,21 @@ node:
     # one pool without being able to reach the other.
     image_pool: billet-images
     cache_pool: billet-cache
+
+    # WORKSPACE OWNERS' CREDENTIAL HOMES (#513): a CephFS subvolume per owner,
+    # provisioned by an identity of its own whose caps reach only the volumes
+    # module's subvolume commands in one group. A guest mounts its owner's home
+    # with a key confined to it, and reaches public_network on Ceph's ports and
+    # nothing else internal. The volume's data pool needs a quota: a home's own is
+    # enforced by its client, which is the guest. See
+    # docs/operating/credential-homes.md.
+    #
+    # homes:
+    #   fs: homes
+    #   group: billet                    # one per deployment on a shared cluster
+    #   user: billet-homes               # never admin, never the rbd user above
+    #   size: 1GiB                       # each home's quota
+    #   public_network: [10.20.0.0/24]   # the cluster's public network
 
   # THE PER-JOB CACHE API, bound to one literal address on the Firecracker guest
   # bridge. It is optional; without it guests still boot from Ceph but workflows

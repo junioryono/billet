@@ -54,6 +54,10 @@ type CephConfig struct {
 	// it, and a garbage collector walking one pool must not be able to reach the
 	// other.
 	CachePool string `yaml:"cache_pool"`
+
+	// Homes, when set, is where workspace owners' credential homes live (#513). Nil
+	// is a node that provisions none.
+	Homes *CephHomesConfig `yaml:"homes,omitempty"`
 }
 
 // validateCephNode reports everything wrong with this host's storage.
@@ -93,7 +97,12 @@ func (c *Config) validateCephNode() []error {
 			"with no cluster has nothing to boot a guest from")}
 	}
 
-	return CheckCeph(*c.Node.Ceph)
+	errs := CheckCeph(*c.Node.Ceph)
+	if c.Node.Ceph.Homes != nil {
+		errs = append(errs, CheckCephHomes(*c.Node.Ceph.Homes, c.Node.Ceph.User)...)
+	}
+
+	return errs
 }
 
 // cephRefusalReason says why THIS backend has no use for a storage block.
@@ -139,6 +148,8 @@ func (p *CephConfig) normalize() {
 	if p.User == "" {
 		p.User = DefaultCephUser
 	}
+
+	p.Homes.normalize()
 }
 
 // DefaultCephUser is the RADOS identity billet authenticates as when the config

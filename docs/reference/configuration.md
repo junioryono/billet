@@ -48,6 +48,8 @@ Byte sizes are written as `32GiB`, `512MiB` and parsed exactly; durations as Go 
 | `flight_recorder` | no | `true` keeps the last two minutes of the controller's execution trace in memory and writes them under `identity_dir/flight-recorder` when a heartbeat pass overruns or the claim is lost; off by default. See [Metrics](../operating/metrics.md#the-flight-recorder) |
 | `alerts.destinations[]` | no | where a rule's notices go: `name` (a letter or digit, then at most 63 of letters, digits, `.`, `_` and `-`; unique), `kind` (`webhook` or `slack`), and exactly one of `url_env`, the name of an environment variable holding the address, and `url_file`, an absolute path to a file holding it, readable only by its owner. The address is a credential and is never written here; it must be `https`, or plain `http` to a literal loopback host. See [Alerts](../operating/alerts.md) |
 | `alerts.rules[]` | no | what to tell them about: `name` (as a destination's, unique), `match` (`repository`, `workflow`, `job`, `tier`, `branch`, `step`, each a pattern with `*` and `?`; `branch` and `step` are read from GitHub and need `actions: read`, and `step` takes only `failed` and `cancelled`), `on` (at least one of `failed`, `cancelled`, `disrupted`, `running_longer_than`, `waited_longer_than` and `stranded`, the two durations positive), `in_a_row` (1 to 100, default 1), `cooldown` (a duration, default `1h`, `0s` for none), and `notify` (destination names, at least one) |
+| `agent_auth.bedrock.region` | with `agent_auth.bedrock` | the region the control plane asks STS in, and the region a workspace's Bedrock credential is for. The control plane's own AWS credential is the standard chain (environment, then the instance's role); without this block it mints no Bedrock credential ([Credential homes](../operating/credential-homes.md#model-credentials)) |
+| `agent_auth.bedrock.endpoint` | no | an STS endpoint in place of the regional one, for a VPC interface endpoint; `https`, naming only a scheme and a host |
 
 ## `github`
 
@@ -142,6 +144,17 @@ The per-sample series a node reports with each job records the wall time of its 
 ### `node.ceph` (required for firecracker, refused otherwise)
 
 `conf_path`, `user` (defaults to `billet`; `admin` is refused), `keyring_path`, `image_pool` (required), `cache_pool` (required).
+
+`node.ceph.homes` (optional) is where workspace owners' credential homes live ([Credential homes](../operating/credential-homes.md), #513). Its identity is the provisioning one, never the node's rbd identity.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `fs` | yes | the CephFS volume the homes live in; letters, digits, `_`, `.` and `-`, starting with a letter or digit, at most 63, because it lands in the identity's caps as one unquoted token |
+| `group` | no | the subvolume group holding this deployment's homes, by the same rule (default `billet`); one per deployment on a shared cluster |
+| `user` | no | the provisioning identity, without `client.` (default `billet-homes`); `admin` and `node.ceph.user` are refused |
+| `keyring_path` | no | that identity's keyring, absolute; absent, Ceph's search path |
+| `size` | no | each home's quota (default `1GiB`, at least `64MiB`). The filesystem's limit, not the storage's: the client enforces it, and a home's client is its guest, so the volume's data pool must carry a quota of its own, which `billet check` requires |
+| `public_network` | yes | the cluster's public network, as IPv4 prefixes no broader than a /8 and without host bits: where a guest carrying a home reaches its monitors, MDS and OSDs on Ceph's ports, and nothing else internal. Every monitor must be inside it |
 
 ### `node.tart` (optional)
 
