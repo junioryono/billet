@@ -354,6 +354,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		reportLocalBackupAge(ctx, env)
 		reportLedgerRoom(env, cfg)
 		reportBackupAge(ctx, env, cfg, skipNetworkProbes)
+		reportBedrockPrincipal(ctx, env, cfg, skipNetworkProbes, bedrockWhoami)
 		reportTimer(ctx, env, "updates", deploy.UpgradeTimerName,
 			"a recorded rollout waits on this host until somebody runs "+
 				"billet host-upgrade --from-rollout")
