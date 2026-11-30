@@ -216,3 +216,7 @@ d340aa161466 ADR-029 (#541): a tier can now ask for a re-run, on GitHub's proof 
 5f12c0688d5b ADR-034: init --repository with docker is refused unless --accept-shared-kernel accepts untrusted work for a private repository; the sentence now says so.
 56a78693bb74 The Codex review now names gpt-6.2-astra, which the owner asked every session to use on 2026-11-30; the command is otherwise unchanged.
 78c20df65da6 #512: the github row now names workspaces_app, a target's second App for workspaces; the rest of the row is unchanged.
+8b3d339ee3d8 #978 lets one App serve every repository target of an account, each token narrowed to its repository; billet-security's opening restates the keys billet holds per organization and per account.
+a62b8641abb2 #978 made the App key one per App rather than per target (a target sharing another's App reads its holder's parameter and file); billet-identity-and-ca's github-app reference states it.
+a9129e0fe04f #978 added `app:` to a targets entry; billet-config's blocks table states the targets row with it.
+d38275055b4b #978 made the archive carry one key per App and leave a target sharing another's App unlisted; billet-backup-restore's archive reference states it.

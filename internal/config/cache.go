@@ -420,8 +420,9 @@ func (c *Config) NeedsRunEvidence() bool {
 
 // TargetNeedsRunEvidence reports whether a tier of the named target publishes
 // from a default branch, which is what asks that target's GitHub App for
-// `actions: read`. PER TARGET, because each target has its own App, and one
-// target's cache policy must not make another's minimal App look deficient.
+// `actions: read`. PER TARGET, because each target's tokens carry their own grant
+// and one target's cache policy must not make another's minimal App look
+// deficient; an App several targets share is verified for the most any needs.
 func (c *Config) TargetNeedsRunEvidence(name string) bool {
 	for i := range c.Tiers {
 		target, ok := c.TierTarget(&c.Tiers[i])

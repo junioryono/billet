@@ -160,9 +160,11 @@ func newRunnerGroupPolicyClient(bounds policyBounds, base string, target Target,
 	c.client.CheckRedirect = c.rest.redirected
 
 	// ON THE CLIENT'S OWN CONNECTIONS, so a token exchange reuses the socket its
-	// reads hold and the redirect rule above covers it too.
+	// reads hold and the redirect rule above covers it too; and NARROWED TO A
+	// REPOSITORY TARGET'S ONE REPOSITORY, whatever else its App is installed on.
 	if len(privateKey) > 0 {
-		c.tokens = newAppKeyTokens(c.client, c.request, base, appID, installationID, privateKey, TokenScope{})
+		c.tokens = newAppKeyTokens(c.client, c.request, base, appID, installationID, privateKey,
+			RepositoryScope(target))
 	}
 
 	return c

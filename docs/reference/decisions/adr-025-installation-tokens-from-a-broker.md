@@ -34,13 +34,13 @@ Against real GitHub on 2026-11-04, with a test organization's App, and a deploym
 
 **A token registered without `actions_read` is refused GitHub's job records.** A key's token carries all the App holds and a broker's only what its stanza grants, which is why `billet broker client-key` prints the permission set.
 
-**Not measured:** a repository target's token on real GitHub. The test App holds an organization's permissions, so the broker correctly refused to mint for a repository registration (`installation-mismatch`), and the test organization has one repository, so nothing could show what such a token fails to reach. That its scope request names the repository alone is held by `TestABrokerScopesATokenToWhatTheDeploymentNeeds` against a fake.
+**Measured since (2026-11-30, through a deployment's own key, ADR-011's amendment):** a token minted with `repositories: [name]` reads that repository and answers 404 for another repository the same installation selects, and a mint naming a repository outside the installation answers 422. **Not measured here:** a repository target's token on real GitHub through the broker. The test App holds an organization's permissions, so the broker correctly refused to mint for a repository registration (`installation-mismatch`), and the test organization has one repository, so nothing could show what such a token fails to reach. That its scope request names the repository alone is held by `TestABrokerScopesATokenToWhatTheDeploymentNeeds` against a fake.
 
 ## What it does not do
 
 - It does not rotate an App's key, or manage its keys at all: an operator installs them, under the rules a key file always had.
 - It does not authenticate a deployment beyond the registered key. The registry is the trust decision, and the broker's operator makes it.
-- A deployment's own App key path stays exactly what it was, including the vendored client signing its own JWTs on it.
+- A deployment's own App key path stays what it was for an organization target, including the vendored client signing its own JWTs on it. Since 2026-11-30 a repository target's tokens are billet's own on the key, narrowed to its repository and passed through this decision's placeholder hook ([ADR-011](adr-011-targets-and-repository-scope.md)'s amendment, #978).
 
 ## Alternatives considered
 

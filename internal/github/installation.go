@@ -58,6 +58,30 @@ func GetInstallation(ctx context.Context, client *http.Client, appID int64, priv
 	return getInstallationAt(ctx, client, apiBase, appID, privateKeyPEM, target)
 }
 
+// GetInstallationAt is GetInstallation against the API at base, for a caller that
+// honours a configured base; empty means the real GitHub.
+func GetInstallationAt(ctx context.Context, client *http.Client, base string, appID int64, privateKeyPEM []byte,
+	target Target,
+) (*Installation, error) {
+	if base == "" {
+		base = apiBase
+	}
+
+	return getInstallationAt(ctx, client, base, appID, privateKeyPEM, target)
+}
+
+// WaitForInstallationAt is WaitForInstallation against the API at base; empty
+// means the real GitHub.
+func WaitForInstallationAt(ctx context.Context, client *http.Client, base string, appID int64,
+	privateKeyPEM []byte, target Target, every time.Duration,
+) (*Installation, error) {
+	if base == "" {
+		base = apiBase
+	}
+
+	return waitForInstallationAt(ctx, client, base, appID, privateKeyPEM, target, every)
+}
+
 // getInstallationAt is GetInstallation with an injectable base URL, so the
 // onboarding flow can be tested end to end without reaching GitHub.
 func getInstallationAt(ctx context.Context, client *http.Client, base string, appID int64, privateKeyPEM []byte, target Target) (*Installation, error) {

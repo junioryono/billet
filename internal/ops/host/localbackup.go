@@ -141,7 +141,15 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	// later with a bare 401.
 	further := make([]deployarchive.TargetKey, 0, len(targets))
 
+	//
+	// ONE KEY PER APP: a target sharing another's App has no key of its own, so
+	// it is not a further target of the archive. Its key is its holder's entry,
+	// and the config the archive carries says which App serves it.
 	for _, target := range targets[1:] {
+		if !target.HoldsOwnApp() {
+			continue
+		}
+
 		further = append(further, deployarchive.TargetKey{Name: target.Name, GitHub: archiveIdentity(target)})
 
 		if keysWithBroker {

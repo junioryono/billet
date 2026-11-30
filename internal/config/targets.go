@@ -55,10 +55,19 @@ type GitHubTarget struct {
 	// PrivateKeyPath is where this target's App key lives, when the deployment
 	// keeps keys in files.
 	PrivateKeyPath string
+	// AppHolder names the target whose App and key these are: Name itself for a
+	// target holding its own App, or the target a `targets:` entry's `app` names,
+	// whose app_id, client_id, installation_id and key path are copied here.
+	// Empty for an `app` that names no target holding an App of its own.
+	AppHolder string
 	// WorkspacesApp is the target's workspaces App, nil when it has none. A copy, so
 	// a reader cannot reach back into the parsed config.
 	WorkspacesApp *WorkspacesAppConfig
 }
+
+// HoldsOwnApp reports whether this target holds its own App and key, rather than
+// sharing another target's.
+func (t GitHubTarget) HoldsOwnApp() bool { return t.AppHolder == t.Name }
 
 // Scope reports whether this target is an organization or a repository.
 func (t GitHubTarget) Scope() TargetScope {
@@ -123,32 +132,67 @@ func (t GitHubTarget) Where() string {
 // KeyName names this target's App key in a store or a per-target file: the
 // bare leaf for the default target, so every deployment written before
 // targets existed keeps its key where it was, and a suffixed one for the rest.
+//
+// THE HOLDER'S NAME, NOT THE TARGET'S: a target sharing another's App reads that
+// App's one key, so a store holds one parameter per App however many
+// repositories it serves.
 func (t GitHubTarget) KeyName(base string) string {
-	if t.Name == DefaultTargetName {
+	holder := t.AppHolder
+	if holder == "" {
+		holder = t.Name
+	}
+
+	if holder == DefaultTargetName {
 		return base
 	}
 
-	return base + "-" + t.Name
+	return base + "-" + holder
 }
 
-// targetOf views one block as a target.
+// targetOf views one block as a target, before any `app` is resolved: a block
+// writing one carries no App identity of its own.
 func targetOf(name string, g *GitHubConfig) GitHubTarget {
-	var ws *WorkspacesAppConfig
+	t := GitHubTarget{Name: name, Org: g.Org, Repository: g.Repository}
+
+	// THE WORKSPACES APP IS THE BLOCK'S OWN, whether or not its runner App is
+	// another target's.
 	if g.WorkspacesApp != nil {
 		copied := *g.WorkspacesApp
-		ws = &copied
+		t.WorkspacesApp = &copied
 	}
 
-	return GitHubTarget{
-		WorkspacesApp:  ws,
-		Name:           name,
-		Org:            g.Org,
-		Repository:     g.Repository,
-		AppID:          g.AppID,
-		ClientID:       g.ClientID,
-		InstallationID: g.InstallationID,
-		PrivateKeyPath: g.PrivateKeyPath,
+	if g.App != "" {
+		return t
 	}
+
+	t.AppID = g.AppID
+	t.ClientID = g.ClientID
+	t.InstallationID = g.InstallationID
+	t.PrivateKeyPath = g.PrivateKeyPath
+	t.AppHolder = name
+
+	return t
+}
+
+// appHolderOf finds the block a sharing entry's `app` names, when that block
+// holds an App of its own: never the entry itself and never another sharer, so
+// a reference resolves in one step or not at all.
+func (c *Config) appHolderOf(app string) (GitHubTarget, bool) {
+	if app == DefaultTargetName {
+		if c.GitHub == nil || c.GitHub.App != "" {
+			return GitHubTarget{}, false
+		}
+
+		return targetOf(DefaultTargetName, c.GitHub), true
+	}
+
+	for i := range c.Targets {
+		if c.Targets[i].Name == app && c.Targets[i].App == "" {
+			return targetOf(app, &c.Targets[i]), true
+		}
+	}
+
+	return GitHubTarget{}, false
 }
 
 // GitHubTargets is every target this config serves, the `github:` block first
@@ -157,6 +201,11 @@ func targetOf(name string, g *GitHubConfig) GitHubTarget {
 // EVERY READER OF cfg.GitHub GOES THROUGH HERE. A reader of the block alone
 // serves one target and silently ignores the rest, which for a backup is a
 // credential never captured and for a check is a target never verified.
+//
+// A `targets:` entry writing `app` is RESOLVED here, so every reader sees the App
+// that serves it: its holder's app_id, client_id, installation_id and key path,
+// with AppHolder naming whose they are. A reference that does not resolve leaves
+// them zero, which validation refuses and nothing can mint with.
 func (c *Config) GitHubTargets() []GitHubTarget {
 	out := make([]GitHubTarget, 0, 1+len(c.Targets))
 
@@ -165,7 +214,39 @@ func (c *Config) GitHubTargets() []GitHubTarget {
 	}
 
 	for i := range c.Targets {
-		out = append(out, targetOf(c.Targets[i].Name, &c.Targets[i]))
+		t := targetOf(c.Targets[i].Name, &c.Targets[i])
+
+		if app := c.Targets[i].App; app != "" {
+			if holder, ok := c.appHolderOf(app); ok {
+				t.AppID = holder.AppID
+				t.ClientID = holder.ClientID
+				t.InstallationID = holder.InstallationID
+				t.PrivateKeyPath = holder.PrivateKeyPath
+				t.AppHolder = holder.Name
+			}
+		}
+
+		out = append(out, t)
+	}
+
+	return out
+}
+
+// AppSharers is every target the App serving the named target serves, the holder
+// among them, in config order; nil for a target that names no App. One
+// installation is one grant, so what it must hold is the most any of them needs.
+func (c *Config) AppSharers(name string) []GitHubTarget {
+	target, ok := c.GitHubTarget(name)
+	if !ok || target.AppHolder == "" {
+		return nil
+	}
+
+	var out []GitHubTarget
+
+	for _, t := range c.GitHubTargets() {
+		if t.AppHolder == target.AppHolder {
+			out = append(out, t)
+		}
 	}
 
 	return out
@@ -451,6 +532,15 @@ func (c *Config) validateTargets() []error {
 				"target named %q, and only a targets entry carries a name", DefaultTargetName))
 		}
 
+		// THE FIRST TARGET HOLDS ITS OWN APP, so the archive's default key entry and
+		// the store's bare parameter always exist, and a further repository shares
+		// that App by naming it rather than the other way round.
+		if c.GitHub.App != "" {
+			errs = append(errs, fmt.Errorf("github.app is written, and the github block always holds "+
+				"its own App: write the App's identity here, and `app: %s` on the targets entry of each "+
+				"further repository it serves", DefaultTargetName))
+		}
+
 		errs = append(errs, c.GitHub.validate("github")...)
 	}
 
@@ -482,6 +572,84 @@ func (c *Config) validateTargets() []error {
 		seen[t.Name] = struct{}{}
 
 		errs = append(errs, t.validate(where)...)
+
+		if t.App != "" {
+			errs = append(errs, c.validateAppSharing(where, t)...)
+		}
+	}
+
+	return errs
+}
+
+// repositoryServedElsewhere names another target serving g's repository, compared
+// without case, or "".
+func (c *Config) repositoryServedElsewhere(g *GitHubConfig) string {
+	for _, t := range c.GitHubTargets() {
+		if t.Name != g.Name && t.Repository != "" && strings.EqualFold(t.Repository, g.Repository) {
+			return t.Where()
+		}
+	}
+
+	return ""
+}
+
+// validateAppSharing checks a targets entry that names another target's App.
+//
+// ONE APP, ONE OWNER'S REPOSITORIES. GitHub installs an App on an account once,
+// on whichever of its repositories the installation selects, and a repository
+// target's App holds the repository permission set; so the entry and the App's
+// holder are both repositories of one owner, compared as GitHub compares logins,
+// without case. The App's identity is written once, on its holder: the same
+// fields beside `app` would be two spellings of it, and are refused. (Two entries
+// that each write one App's identity in full still load, as they did before
+// `app` existed; they are two Apps to every reader, and `app` is how one is said.)
+func (c *Config) validateAppSharing(where string, g *GitHubConfig) []error {
+	var errs []error
+
+	for _, field := range []struct {
+		name    string
+		written bool
+	}{
+		{"app_id", g.AppID != 0},
+		{"client_id", g.ClientID != ""},
+		{"installation_id", g.InstallationID != 0},
+		{"private_key_path", g.PrivateKeyPath != ""},
+	} {
+		if field.written {
+			errs = append(errs, fmt.Errorf("%s.%s is written beside app %q, which are two spellings of "+
+				"the App that serves this target: it is %s's, so remove it here", where, field.name, g.App, g.App))
+		}
+	}
+
+	holder, ok := c.appHolderOf(g.App)
+	if !ok {
+		return append(errs, fmt.Errorf("%s.app names %q, which is not another target of this config "+
+			"holding an App of its own; name the github block (%q) or the targets entry whose app_id, "+
+			"installation_id and key serve this repository", where, g.App, DefaultTargetName))
+	}
+
+	switch {
+	case g.Repository == "":
+		errs = append(errs, fmt.Errorf("%s.app is written on an organization target: one App serves "+
+			"several REPOSITORIES of one owner, and an organization's App is its own", where))
+	case !holder.IsRepository():
+		errs = append(errs, fmt.Errorf("%s.app names %s, an organization target, whose App holds the "+
+			"organization's permissions; a repository shares only another repository's App", where,
+			holder.Where()))
+	case c.repositoryServedElsewhere(g) != "":
+		// THE SAME REPOSITORY TWICE is two scale-set clients and two tier sets on
+		// one repository, which the job readers refuse as ambiguous; a tier is what
+		// adds runners to a repository, not a second target.
+		errs = append(errs, fmt.Errorf("%s.repository %s is already served by %s; give that target "+
+			"another tier rather than the repository a second target", where, g.Repository,
+			c.repositoryServedElsewhere(g)))
+	default:
+		owner, _, _ := SplitRepository(g.Repository)
+		if !strings.EqualFold(owner, holder.Owner()) {
+			errs = append(errs, fmt.Errorf("%s.app names %s, whose App is installed on %s, and this "+
+				"repository belongs to %s; an App's installation is on one account", where,
+				holder.Where(), holder.Owner(), owner))
+		}
 	}
 
 	return errs
@@ -516,6 +684,17 @@ func (g *GitHubConfig) validate(where string) []error {
 		}
 	}
 
+	// A WORKSPACES APP IS THE BLOCK'S OWN, checked whether or not its runner App is
+	// another target's; one shared with this block is refused where every target's
+	// runner App is known (validateWorkspacesAppKeyPaths).
+	errs = append(errs, validateWorkspacesApp(where, g.WorkspacesApp, g.AppID)...)
+
+	// A TARGET SHARING ANOTHER'S APP WRITES NO IDENTITY: its holder's is checked
+	// where it is written, and validateAppSharing refuses a second spelling here.
+	if g.App != "" {
+		return errs
+	}
+
 	if g.AppID <= 0 {
 		errs = append(errs, fmt.Errorf("%s.app_id is required; run `billet github-app create`", where))
 	}
@@ -524,8 +703,6 @@ func (g *GitHubConfig) validate(where string) []error {
 		errs = append(errs, fmt.Errorf("%s.installation_id is required; creating an App does not "+
 			"install it", where))
 	}
-
-	errs = append(errs, validateWorkspacesApp(where, g.WorkspacesApp, g.AppID)...)
 
 	return errs
 }
@@ -565,13 +742,18 @@ func (c *Config) validateTargetKeyPaths() []error {
 		return append(errs, c.validateWorkspacesAppKeyPaths(map[string]string{})...)
 	}
 
-	// ONE KEY FILE PER TARGET. Two targets naming one path would load one App's
-	// key for both identities, and a backup would archive the same bytes as two
+	// ONE KEY FILE PER APP. Two targets naming one path would load one App's key
+	// for two identities, and a backup would archive the same bytes as two
 	// credentials; the restore planner would then publish one and refuse the
-	// other behind a maintenance fence.
-	keyPaths := make(map[string]string, len(c.Targets)+1)
+	// other behind a maintenance fence. A further repository served by the same
+	// App says so with `app`, and names no path of its own (validateAppSharing).
+	keyPaths := make(map[string]GitHubTarget, len(c.Targets)+1)
 
 	for _, t := range c.GitHubTargets() {
+		if !t.HoldsOwnApp() {
+			continue
+		}
+
 		switch c.Server.IdentityBackendKind() {
 		case IdentityFile:
 			if t.PrivateKeyPath == "" {
@@ -583,10 +765,12 @@ func (c *Config) validateTargetKeyPaths() []error {
 			cleaned := filepath.Clean(t.PrivateKeyPath)
 			if other, dup := keyPaths[cleaned]; dup {
 				errs = append(errs, fmt.Errorf("%s.private_key_path names %s, which %s already "+
-					"names: every target holds its own App key", t.Where(), t.PrivateKeyPath, other))
+					"names: every App's key is named once, and a further repository the same App "+
+					"serves writes `app: %s` instead of an identity of its own", t.Where(), t.PrivateKeyPath,
+					other.Where(), other.Name))
 			}
 
-			keyPaths[cleaned] = t.Where()
+			keyPaths[cleaned] = t
 		case IdentitySSM:
 			// TWO SPELLINGS OF ONE VALUE, WHICH THIS FILE HAS ALREADY GOT WRONG THREE
 			// TIMES. With the App key in Parameter Store there is no path to read, and
@@ -605,7 +789,12 @@ func (c *Config) validateTargetKeyPaths() []error {
 
 	// AFTER EVERY RUNNER KEY IS IN THE MAP, so a workspaces key naming any target's
 	// App key is refused whichever block was written first.
-	return append(errs, c.validateWorkspacesAppKeyPaths(keyPaths)...)
+	runnerKeys := make(map[string]string, len(keyPaths))
+	for path, t := range keyPaths {
+		runnerKeys[path] = t.Where()
+	}
+
+	return append(errs, c.validateWorkspacesAppKeyPaths(runnerKeys)...)
 }
 
 // validateTierTargets checks that every tier names a target the config

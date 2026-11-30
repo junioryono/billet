@@ -220,3 +220,36 @@ func TestAWorkspacesAppIsRefusedWhereItsKeyHasNowhereToLive(t *testing.T) {
 		}
 	}
 }
+
+// A TARGET SHARING ANOTHER'S RUNNER APP NAMES ITS OWN WORKSPACES APP, held to the
+// same rules: its fields are checked, and the runner App it shares is no
+// workspaces App of its.
+func TestASharingTargetsWorkspacesAppIsChecked(t *testing.T) {
+	t.Parallel()
+
+	withWorkspaces := func(block string) string {
+		return gadgetsSharing + "    workspaces_app:\n" + block
+	}
+
+	cfg, err := Load(writeConfig(t, sharedAppConfig(t, withWorkspaces(
+		"      app_id: 777\n      installation_id: 888\n      private_key_path: /etc/billet/gadgets-ws.pem\n"))))
+	if err != nil {
+		t.Fatalf("a sharing target's own workspaces App: %v", err)
+	}
+
+	if sharer, ok := cfg.GitHubTarget("gadgets"); !ok || sharer.WorkspacesApp == nil || sharer.WorkspacesApp.AppID != 777 {
+		t.Errorf("the sharing target's workspaces App was lost in resolution: %+v", sharer)
+	}
+
+	for name, tc := range map[string]struct{ block, want string }{
+		"no app id": {"      installation_id: 888\n      private_key_path: /etc/billet/gadgets-ws.pem\n",
+			"gadgets].workspaces_app.app_id is required"},
+		"the shared runner App": {"      app_id: 12345\n      installation_id: 888\n" +
+			"      private_key_path: /etc/billet/gadgets-ws.pem\n", "runner App; workspaces need an App of their own"},
+	} {
+		if _, err := Load(writeConfig(t, sharedAppConfig(t, withWorkspaces(tc.block)))); err == nil ||
+			!strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v, want %q", name, err, tc.want)
+		}
+	}
+}

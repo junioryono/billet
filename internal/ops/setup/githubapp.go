@@ -46,6 +46,8 @@ func GitHubApp(ctx context.Context, env cli.Env, args []string) error {
 		return githubAppStoreKey(ctx, env, args[1:])
 	case "-h", "--help":
 		fmt.Fprintln(env.Stdout, "usage: billet github-app create --org <org> [--name <name>] [--key-path <path>]")
+		fmt.Fprintln(env.Stdout, "       billet github-app create --repository <owner/name> --target <name> "+
+			"--config <path> [--app <target> | --new-app]   (a further repository shares its owner's App)")
 		fmt.Fprintln(env.Stdout, "       billet github-app create --workspaces --config <path> [--target <name>]   "+
 			"(the target's workspaces App)")
 		fmt.Fprintln(env.Stdout, "       billet github-app store-key --from <path>   "+
@@ -94,6 +96,11 @@ func GitHubAppCreate(ctx context.Context, env cli.Env, args []string) error {
 			"disrupted, and one with retry.stranded to cancel and re-run a run whose job GitHub stopped "+
 			"offering; it includes read, and GitHub's grant also covers dispatching workflows and "+
 			"deleting logs, artifacts and caches, none of which billet does")
+	shareFrom := fs.String("app", "",
+		"serve this repository with the App the named target holds, adding it to that App's installation "+
+			"(default: the one App the config holds for a repository of the same owner, when there is one)")
+	newApp := fs.Bool("new-app", false,
+		"create a new App for this repository even when the config holds one for the same owner")
 
 	workspaces := fs.Bool("workspaces", false,
 		"create the target's workspaces App (contents and pull requests write, for workspaces to push and open "+
@@ -111,7 +118,7 @@ func GitHubAppCreate(ctx context.Context, env cli.Env, args []string) error {
 
 		fs.Visit(func(f *flag.Flag) {
 			switch f.Name {
-			case "org", "repository", "actions-read", "actions-write":
+			case "org", "repository", "actions-read", "actions-write", "app", "new-app":
 				refused = errors.Join(refused, fmt.Errorf("--%s does not go with --workspaces: a workspaces App "+
 					"takes its scope from the --target block, and asks for no actions permission", f.Name))
 			}
@@ -123,6 +130,10 @@ func GitHubAppCreate(ctx context.Context, env cli.Env, args []string) error {
 
 		return githubAppCreateWorkspaces(ctx, env, workspacesCreate{cfgPath: *cfgPath, target: *targetName,
 			name: *name, keyPath: *keyPath, noBrowser: *noBrowser, port: *port})
+	}
+
+	if *shareFrom != "" && *newApp {
+		return errors.New("--app shares an App the config holds and --new-app creates another; pass one")
 	}
 
 	// EXACTLY ONE SCOPE, held to the rule config validation applies, so a bad
@@ -185,6 +196,23 @@ func GitHubAppCreate(ctx context.Context, env cli.Env, args []string) error {
 	if config.PeekTokenBroker(plan.body) {
 		return fmt.Errorf("%s has server.token_broker, so this host holds no App key. Create the App where the "+
 			"broker's keys are, and register its installation there", *cfgPath)
+	}
+
+	// A FURTHER REPOSITORY OF AN OWNER THE CONFIG ALREADY HOLDS AN APP FOR IS
+	// SERVED BY THAT APP, decided before a key file is reserved or anything
+	// reaches GitHub: sharing spends no key and creates nothing, and a refusal
+	// here costs nothing either.
+	holder, err := decideShare(plan, identity, *shareFrom, *newApp)
+	if err != nil {
+		return err
+	}
+
+	if holder != "" {
+		if err := refuseNewAppFlags(fs); err != nil {
+			return err
+		}
+
+		return shareApp(ctx, env, plan, identity, holder, *noBrowser)
 	}
 
 	// THE RESOLVED PATH, so a symlinked --config defaults its key beside the file
@@ -430,6 +458,10 @@ type GitHubBlock struct {
 	ClientID       string
 	InstallationID int64
 	PrivateKeyPath string
+	// App names the target whose App serves this one, for a further repository
+	// sharing it; the four identity fields above are then empty, because they are
+	// written once, on that target.
+	App string
 }
 
 // reportIdentity prints the block to the first stream that will take it.
@@ -1800,7 +1832,13 @@ func sayConfigEdit(w io.Writer, edit configEdit) error {
 		}
 	}
 
-	if edit.hasApp {
+	if edit.hasApp && edit.existing.App != "" {
+		if _, err := fmt.Fprintf(w, "NOTE: %s serves target %s with target %s's App. Finishing this gives "+
+			"it a new App of its own instead.\n\n", edit.path, edit.existing.targetName(),
+			edit.existing.App); err != nil {
+			return sayFailed(err)
+		}
+	} else if edit.hasApp {
 		// SAID, NOT REFUSED. Minting a second App against a fresh --key-path is a
 		// deliberate thing an operator does and init's own guidance describes it —
 		// but replacing the identity a running deployment authenticates with is
@@ -2063,7 +2101,7 @@ func renderIdentity(raw []byte, b GitHubBlock) ([]byte, error) {
 	got, gotKeyPath, ok := existingIdentity(rendered, b.Target)
 	if !ok || got.AppID != b.AppID || got.InstallationID != b.InstallationID ||
 		got.Org != b.Org || got.Repository != b.Repository || got.ClientID != b.ClientID ||
-		gotKeyPath != b.PrivateKeyPath {
+		gotKeyPath != b.PrivateKeyPath || got.App != b.App {
 		return nil, errIdentityLost
 	}
 
@@ -2123,6 +2161,20 @@ func renderGitHubBlock(raw []byte, b GitHubBlock) ([]byte, error) {
 		RemoveScalar(gh, "repository")
 	}
 
+	// A TARGET SHARING ANOTHER'S APP CARRIES NO IDENTITY OF ITS OWN, and one that
+	// holds its own names no other: either way the other spelling goes, because
+	// config refuses the pair.
+	if b.App != "" {
+		SetScalar(gh, "app", b.App)
+
+		for _, field := range []string{"app_id", "installation_id", "private_key_path", "client_id"} {
+			RemoveScalar(gh, field)
+		}
+
+		return encodeConfig(&doc)
+	}
+
+	RemoveScalar(gh, "app")
 	SetScalar(gh, "app_id", strconv.FormatInt(b.AppID, 10))
 	SetScalar(gh, "installation_id", strconv.FormatInt(b.InstallationID, 10))
 	SetScalar(gh, "private_key_path", b.PrivateKeyPath)
@@ -2142,12 +2194,17 @@ func renderGitHubBlock(raw []byte, b GitHubBlock) ([]byte, error) {
 		RemoveScalar(gh, "client_id")
 	}
 
+	return encodeConfig(&doc)
+}
+
+// encodeConfig renders an edited config tree the one way this file writes one.
+func encodeConfig(doc *yaml.Node) ([]byte, error) {
 	var out bytes.Buffer
 
 	enc := yaml.NewEncoder(&out)
 	enc.SetIndent(2)
 
-	if err := enc.Encode(&doc); err != nil {
+	if err := enc.Encode(doc); err != nil {
 		return nil, fmt.Errorf("render: %w", err)
 	}
 

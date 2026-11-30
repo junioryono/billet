@@ -91,9 +91,13 @@ func (c *Config) validateWorkspacesAppKeyPaths(keyPaths map[string]string) []err
 
 	// NO TARGET'S RUNNER APP IS ANY TARGET'S WORKSPACES APP: one App in both roles,
 	// through two key files, is the widening the second App exists to refuse.
+	// BY THE TARGET HOLDING EACH, so a target sharing a runner App through `app` is
+	// told whose it is, never matched against itself.
 	runners := map[int64]string{}
 	for _, t := range c.GitHubTargets() {
-		runners[t.AppID] = t.Where()
+		if t.HoldsOwnApp() {
+			runners[t.AppID] = t.Where()
+		}
 	}
 
 	for _, t := range c.GitHubTargets() {
