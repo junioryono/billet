@@ -186,10 +186,12 @@ func checkWorkspaceStorageGuard(ctx context.Context, run runFunc, storage []neti
 		return fmt.Errorf("egress: the host role's guest firewall could not be read: %w", err)
 	}
 
-	held, found, err := guardTableStorage(doc)
+	g, err := guardTableStorage(doc)
 	if err != nil {
 		return err
 	}
+
+	held, found := g.held, g.found
 
 	if !found {
 		if len(storage) > 0 {
@@ -199,6 +201,21 @@ func checkWorkspaceStorageGuard(ctx context.Context, run runFunc, storage []neti
 		}
 
 		return nil
+	}
+
+	// THE DROP FILTERS ONLY IN A CHAIN THE KERNEL HOOKS: a regular chain named forward, one
+	// hooked elsewhere, or a table switched off (dormant) holds the rule and filters
+	// nothing.
+	if !g.forwardHooked {
+		return fmt.Errorf("egress: the host role's guest firewall has no chain forward of type filter on the "+
+			"forward hook, so its drop of unmarked storage traffic from a workspace's veth (%q) filters nothing; "+
+			"converge the host with the collection from this release", WorkspaceStorageUnmarkedComment)
+	}
+
+	if g.flagged {
+		return errors.New("egress: the host role's guest firewall table carries flags, which may switch its " +
+			"rules off (dormant), so whether it keeps a workspace off the storage network is not known; converge " +
+			"the host with the collection from this release")
 	}
 
 	rules, err := rulesIn(doc, "forward")
@@ -224,24 +241,47 @@ func checkWorkspaceStorageGuard(ctx context.Context, run runFunc, storage []neti
 	return nil
 }
 
-// guardTableStorage reads the storage_v4 set out of a listing of the guard's table,
-// and whether it holds one; a listing with no billet_guard table in it is an error.
-func guardTableStorage(doc nftDocument) ([]interval, bool, error) {
+// guardTable is what a listing of the guard's table says of it.
+type guardTable struct {
+	// held is its storage_v4 set's elements, and found whether it has that set.
+	held  []interval
+	found bool
+	// forwardHooked is a chain forward of type filter on the forward hook, and flagged
+	// the table carrying any flag: nft 1.0.9 lists dormant as the table's own name in
+	// "flags", never the word (measured 2026-11-30), and the role writes none.
+	forwardHooked, flagged bool
+}
+
+// guardTableStorage reads a listing of the guard's table; a listing with no
+// billet_guard table in it is an error.
+func guardTableStorage(doc nftDocument) (guardTable, error) {
 	table := false
 
-	var (
-		held  []interval
-		found bool
-	)
+	var g guardTable
 
 	for _, entry := range doc.Nftables {
 		if raw, ok := entry["table"]; ok {
 			var t struct {
-				Family string `json:"family"`
-				Name   string `json:"name"`
+				Family string          `json:"family"`
+				Name   string          `json:"name"`
+				Flags  json.RawMessage `json:"flags"`
 			}
 
-			table = table || (json.Unmarshal(raw, &t) == nil && t.Family == "inet" && t.Name == "billet_guard")
+			if json.Unmarshal(raw, &t) == nil && t.Family == "inet" && t.Name == "billet_guard" {
+				table = true
+				g.flagged = g.flagged || len(t.Flags) > 0
+			}
+		}
+
+		if raw, ok := entry["chain"]; ok {
+			var c struct {
+				Name string `json:"name"`
+				Type string `json:"type"`
+				Hook string `json:"hook"`
+			}
+
+			g.forwardHooked = g.forwardHooked || (json.Unmarshal(raw, &c) == nil && c.Name == "forward" &&
+				c.Type == "filter" && c.Hook == "forward")
 		}
 
 		raw, ok := entry["set"]
@@ -254,31 +294,31 @@ func guardTableStorage(doc nftDocument) ([]interval, bool, error) {
 			Elem []json.RawMessage `json:"elem"`
 		}
 		if err := json.Unmarshal(raw, &set); err != nil {
-			return nil, false, fmt.Errorf("egress: the host role's guest firewall could not be read: %w", err)
+			return guardTable{}, fmt.Errorf("egress: the host role's guest firewall could not be read: %w", err)
 		}
 
 		if set.Name != "storage_v4" {
 			continue
 		}
 
-		found = true
+		g.found = true
 
 		for _, e := range set.Elem {
 			iv, err := elementInterval(e)
 			if err != nil {
-				return nil, false, fmt.Errorf("egress: the host role's storage network could not be read: %w", err)
+				return guardTable{}, fmt.Errorf("egress: the host role's storage network could not be read: %w", err)
 			}
 
-			held = append(held, iv)
+			g.held = append(g.held, iv)
 		}
 	}
 
 	if !table {
-		return nil, false, errors.New("egress: nft's listing of the host role's guest firewall holds no table " +
+		return guardTable{}, errors.New("egress: nft's listing of the host role's guest firewall holds no table " +
 			"inet billet_guard, so whether it keeps a workspace off the storage network is not known")
 	}
 
-	return held, found, nil
+	return g, nil
 }
 
 // workspaceUnmarkedDroppedFirst answers whether rules drop unmarked storage traffic
@@ -379,7 +419,11 @@ func rulesIn(doc nftDocument, chain string) ([]guardRule, error) {
 					rule.passes = true
 				case "drop", "reject":
 					rule.drops = true
-				case "counter", "limit", "log":
+				case "limit":
+					// A LIMIT NARROWS WHAT A RULE MATCHES (a drop over a rate, or under it), and
+					// lets nothing on by itself: a limited drop is no whole drop.
+					rule.unread = true
+				case "counter", "log":
 				case "match":
 					var m guardMatch
 					if err := json.Unmarshal(body, &m); err != nil {

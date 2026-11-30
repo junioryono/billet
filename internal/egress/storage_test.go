@@ -864,9 +864,21 @@ const (
 		`"flags":["interval"],"elem":[{"prefix":{"addr":"10.20.0.0","len":24}},"198.51.100.7"]}}`
 )
 
+const (
+	guardTableEntry = `{"table":{"family":"inet","name":"billet_guard","handle":3}}`
+	forwardChain    = `{"chain":{"family":"inet","table":"billet_guard","name":"forward","handle":1,"type":"filter",` +
+		`"hook":"forward","prio":0,"policy":"accept"}}`
+)
+
 func guardTableOf(entries ...string) string {
-	return `{"nftables":[{"metainfo":{"version":"1.0.9"}},{"table":{"family":"inet","name":"billet_guard",` +
-		`"handle":3}}` + strings.Join(append([]string{""}, entries...), ",") + `]}`
+	return guardListing(guardTableEntry, forwardChain, entries...)
+}
+
+// guardListing is a listing of the guard's table with table and chain as its table's and
+// its forward chain's entries, and entries after them.
+func guardListing(table, chain string, entries ...string) string {
+	return `{"nftables":[{"metainfo":{"version":"1.0.9"}},` + table + `,` + chain +
+		strings.Join(append([]string{""}, entries...), ",") + `]}`
 }
 
 // A WORKSPACE'S STORAGE NETWORK IS PROVED BY THE GUARD'S DROP FOR EVERY VETH, never by
@@ -958,6 +970,32 @@ func TestTheGuardsDropForEveryVethIsReadWhole(t *testing.T) {
 		"the drop excluding a network": {
 			listing: guardTableOf(guardStorageSet, narrowed(`{"match":{"op":"!=","left":{"payload":`+
 				`{"protocol":"ip","field":"daddr"}},"right":{"set":[{"prefix":{"addr":"10.20.0.0","len":24}}]}}}`),
+				forwardAccept),
+			want: WorkspaceStorageUnmarkedComment,
+		},
+		"the drop in a chain no hook calls": {
+			listing: guardListing(guardTableEntry, `{"chain":{"family":"inet","table":"billet_guard","name":"forward",`+
+				`"handle":1}}`, guardStorageSet, workspaceDrop, forwardAccept),
+			want: "filters nothing",
+		},
+		"the drop in a chain on the input hook": {
+			listing: guardListing(guardTableEntry, strings.Replace(forwardChain, `"hook":"forward"`, `"hook":"input"`, 1),
+				guardStorageSet, workspaceDrop, forwardAccept),
+			want: "filters nothing",
+		},
+		"a table switched off": {
+			// AS nft 1.0.9 LISTS A DORMANT TABLE: its own name in flags (measured 2026-11-30).
+			listing: guardListing(`{"table":{"family":"inet","name":"billet_guard","handle":3,"flags":"billet_guard"}}`,
+				forwardChain, guardStorageSet, workspaceDrop, forwardAccept),
+			want: "carries flags",
+		},
+		"the drop over a rate": {
+			listing: guardTableOf(guardStorageSet, narrowed(`{"limit":{"rate":1,"burst":5,"per":"second","inv":true}}`),
+				forwardAccept),
+			want: WorkspaceStorageUnmarkedComment,
+		},
+		"the drop under a rate": {
+			listing: guardTableOf(guardStorageSet, narrowed(`{"limit":{"rate":1,"burst":5,"per":"second"}}`),
 				forwardAccept),
 			want: WorkspaceStorageUnmarkedComment,
 		},

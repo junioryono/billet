@@ -2445,7 +2445,8 @@ func TestTheHostRulesWaitForTheGuardsDropForEveryVeth(t *testing.T) {
 
 	set := `{"set":{"family":"inet","name":"storage_v4","table":"billet_guard","elem":[` +
 		`{"prefix":{"addr":"198.51.100.0","len":24}}]}}`
-	table := `{"table":{"family":"inet","name":"billet_guard"}}`
+	table := `{"table":{"family":"inet","name":"billet_guard"}},{"chain":{"family":"inet","table":"billet_guard",` +
+		`"name":"forward","type":"filter","hook":"forward","prio":0,"policy":"accept"}}`
 	drop := `{"rule":{"family":"inet","table":"billet_guard","chain":"forward","comment":"` +
 		egress.WorkspaceStorageUnmarkedComment + `","expr":[` +
 		`{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"` + workspacenet.LinkPrefix + `*"}},` +
