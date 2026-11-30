@@ -1,4 +1,4 @@
--- migration 86: edge_sessions
+-- migration 87: edge_sessions
 --
 -- THE SESSIONS THE EDGE HANDED OUT (ADR-036): a person signed in through the
 -- deployment's sign-in App or a configured OIDC issuer, and the browser holds a

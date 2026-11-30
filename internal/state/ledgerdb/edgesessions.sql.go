@@ -30,7 +30,7 @@ type CreateEdgeSessionParams struct {
 	ExpiresAt   string
 }
 
-// The sessions the edge hands out (migration 86, ADR-036). Nothing here is a
+// The sessions the edge hands out (migration 87, ADR-036). Nothing here is a
 // credential: the token and the CSRF token are kept as their SHA-256.
 // One session, written once a person's sign-in has been proved and what they may
 // see has been read, never before: nothing anonymous writes a row.

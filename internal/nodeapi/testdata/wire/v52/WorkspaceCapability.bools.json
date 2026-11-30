@@ -1,0 +1,10 @@
+{
+  "WorkspaceCapability.builds": {
+    "builds": true,
+    "store": "WorkspaceCapability.store"
+  },
+  "WorkspaceCapability.runs": {
+    "runs": true,
+    "store": "WorkspaceCapability.store"
+  }
+}

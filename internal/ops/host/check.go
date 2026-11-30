@@ -153,7 +153,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	checkGuard(env)
 
 	if runtime.GOOS == "linux" {
-		reportNeedrestart(env.Stdout, "/")
+		reportNeedrestart(ctx, env.Stdout, "/")
 	}
 
 	reportInstalledProvenance(env.Stdout, version.Version())
@@ -246,7 +246,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			default:
 				verdict = githubVerified
 				fmt.Fprintf(env.Stdout, "github   verified: installation %d on %s, permissions exactly as "+
-					"requested for a %s\n", inst.ID, target.Path(), target.Scope())
+					"requested for %s\n", inst.ID, target.Path(), cli.WithArticle(string(target.Scope())))
 			}
 		}
 
@@ -757,16 +757,17 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 					"groups, so the tier is untrusted and lands in the repository's own pool\n")
 			default:
 				group := fmt.Sprintf("runner group %q", t.RunnerGroup)
+				private := ", and GitHub keeps public repositories out of it"
+
 				switch {
 				case targetIsRepository(cfg, t):
-					group = "repository"
+					group, private = "repository", ", and GitHub says it is private"
 				case t.RunnerGroup == "":
 					group = "default runner group"
 				}
 
-				private := ""
-				if config.SharesHostKernel(*t) {
-					private = ", and GitHub keeps public repositories out of it"
+				if !config.SharesHostKernel(*t) {
+					private = ""
 				}
 
 				fmt.Fprintf(env.Stdout, "           %s verified%s\n", group, private)
@@ -1099,7 +1100,7 @@ func printNodeMemory(env cli.Env, cfg *config.Config, c config.Contribution) {
 	}
 
 	fmt.Fprintf(env.Stdout, "memory   offers %s to guests: %s detected, node.max_memory %s, %s\n",
-		c.Memory, c.DetectedMemory, declared, reserved)
+		c.Memory.Approx(), c.DetectedMemory.Approx(), declared, reserved)
 
 	for _, w := range c.Warnings {
 		fmt.Fprintf(env.Stdout, "         warning: %s\n", w)

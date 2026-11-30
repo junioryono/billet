@@ -127,7 +127,7 @@ func TestOnlyAJobOfACauseThatRanAndWentRedIsACandidate(t *testing.T) {
 		byLease[c.LeaseID] = c
 	}
 
-	want := []string{"cause-reclaimed", "cause-guest-absent", "assigned-run"}
+	want := []string{"cause-reclaimed", "cause-guest-absent", "cause-root-pool-full", "assigned-run"}
 	for _, lease := range want {
 		if _, ok := byLease[lease]; !ok {
 			t.Errorf("%s is not a candidate", lease)
@@ -167,7 +167,7 @@ func TestTheCausesAreTheClosedList(t *testing.T) {
 			t.Errorf("%q is not proof billet's infrastructure ended a job", cause)
 		}
 	}
-	if len(RerunCauses) != 2 {
+	if len(RerunCauses) != 3 {
 		t.Errorf("there are %d causes; a new one is a decision for ADR-029", len(RerunCauses))
 	}
 }

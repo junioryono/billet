@@ -127,7 +127,7 @@ func TestARealThinRoot(t *testing.T) {
 	t.Cleanup(func() { cleanup("dmsetup", "remove", "--retry", poolName) })
 
 	prefix := ceph.OriginPrefixFor("billet-test", strings.ToLower(rand.Text()))
-	disk, err := New(slog.New(slog.DiscardHandler), store, pool, t.TempDir(), prefix)
+	disk, err := New(slog.New(slog.DiscardHandler), store, pool, t.TempDir(), prefix, 85)
 	if err != nil {
 		t.Fatal(err)
 	}

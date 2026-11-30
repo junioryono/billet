@@ -78,7 +78,7 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 
 	captureStarted := time.Now()
 
-	evidence, err := golden.Capture(t.Context(), goldenName, name)
+	evidence, err := golden.Capture(t.Context(), goldenName, name, theScope)
 	if err != nil {
 		t.Fatalf("Capture the golden: %v", err)
 	}
@@ -95,9 +95,13 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 	// builder's clone, flushed while the guest was paused and renamed to the
 	// golden's name, which the record names for every restore.
 	var record compatibility
-	if raw, err := os.ReadFile(filepath.Join(published, compatibilityFile)); err != nil {
+
+	raw, err := os.ReadFile(filepath.Join(published, compatibilityFile))
+	if err != nil {
 		t.Fatal(err)
-	} else if err := json.Unmarshal(raw, &record); err != nil {
+	}
+
+	if err := json.Unmarshal(raw, &record); err != nil {
 		t.Fatalf("the record a real capture wrote: %v", err)
 	}
 
@@ -118,11 +122,13 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	want := Evidence{
-		Deployment: selftestDeployment, Builder: env.lease, Disk: record.Disk, State: state, Memory: memory,
+	want := provider.SnapshotEvidence{
+		Deployment: selftestDeployment, Builder: env.lease, Scope: theScope, Disk: record.Disk,
+		Fingerprint: record.fingerprint(), Record: recordDigest(raw), State: state, Memory: memory,
 	}
-	if evidence != want || record.evidence() != want {
-		t.Fatalf("Capture answered %+v and recorded %+v, want %+v", evidence, record.evidence(), want)
+	if evidence != want || record.evidence(recordDigest(raw)) != want {
+		t.Fatalf("Capture answered %+v and recorded %+v, want %+v", evidence,
+			record.evidence(recordDigest(raw)), want)
 	}
 
 	// THE SAME PROVIDER RESTORES: its restore clones the record's disk, wherever the
@@ -189,7 +195,7 @@ func TestRealFirecrackerRestoresACapturedMicroVM(t *testing.T) {
 		}
 	})
 
-	if _, err := forks.Capture(t.Context(), forkName, forkSnapshot); err != nil {
+	if _, err := forks.Capture(t.Context(), forkName, forkSnapshot, theScope); err != nil {
 		t.Errorf("Capture of a restored fork: %v", err)
 	} else if err := samePublished(filepath.Join(published, snapshotMemoryFile),
 		filepath.Join(fj.root(), snapshotMemoryFile)); err != nil {

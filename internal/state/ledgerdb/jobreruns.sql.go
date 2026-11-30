@@ -240,23 +240,24 @@ SELECT lease_id, tier, COALESCE(repo, '') AS repo,
        disruption, result_at, rerun_attempt
   FROM job_history
  WHERE disruption != ''
-   AND disruption IN (CAST($1 AS TEXT), CAST($2 AS TEXT))
+   AND disruption IN (CAST($1 AS TEXT), CAST($2 AS TEXT), CAST($3 AS TEXT))
    AND started_at IS NOT NULL
-   AND result != '' AND result != $3
-   AND result_at >= $4
+   AND result != '' AND result != $4
+   AND result_at >= $5
    AND rerun_decision = ''
    AND github_job_id != '' AND COALESCE(repo, '') != ''
    AND (github_run_id > 0 OR COALESCE(run_id, 0) > 0)
-   AND (CAST($5 AS TEXT) = ''
-        OR result_at < CAST($5 AS TEXT)
-        OR (result_at = CAST($5 AS TEXT) AND lease_id < CAST($6 AS TEXT)))
+   AND (CAST($6 AS TEXT) = ''
+        OR result_at < CAST($6 AS TEXT)
+        OR (result_at = CAST($6 AS TEXT) AND lease_id < CAST($7 AS TEXT)))
  ORDER BY result_at DESC, lease_id DESC
- LIMIT CAST($7 AS BIGINT)
+ LIMIT CAST($8 AS BIGINT)
 `
 
 type ListRerunCandidatesParams struct {
 	CauseOne     string
 	CauseTwo     string
+	CauseThree   string
 	Succeeded    string
 	Since        string
 	BeforeResult string
@@ -294,6 +295,7 @@ func (q *Queries) ListRerunCandidates(ctx context.Context, arg ListRerunCandidat
 	rows, err := q.db.QueryContext(ctx, listRerunCandidates,
 		arg.CauseOne,
 		arg.CauseTwo,
+		arg.CauseThree,
 		arg.Succeeded,
 		arg.Since,
 		arg.BeforeResult,
@@ -338,16 +340,16 @@ SELECT lease_id, tier, COALESCE(repo, '') AS repo,
  WHERE (github_run_id = $1 OR (github_run_id = 0 AND run_id = $1))
    AND COALESCE(repo, '') = CAST($2 AS TEXT)
    AND disruption != ''
-   AND disruption IN (CAST($3 AS TEXT), CAST($4 AS TEXT))
+   AND disruption IN (CAST($3 AS TEXT), CAST($4 AS TEXT), CAST($5 AS TEXT))
    AND started_at IS NOT NULL
-   AND result != '' AND result != $5
+   AND result != '' AND result != $6
    AND rerun_decision = ''
    AND github_job_id != ''
-   AND (CAST($6 AS TEXT) = ''
-        OR result_at < CAST($6 AS TEXT)
-        OR (result_at = CAST($6 AS TEXT) AND lease_id < CAST($7 AS TEXT)))
+   AND (CAST($7 AS TEXT) = ''
+        OR result_at < CAST($7 AS TEXT)
+        OR (result_at = CAST($7 AS TEXT) AND lease_id < CAST($8 AS TEXT)))
  ORDER BY result_at DESC, lease_id DESC
- LIMIT CAST($8 AS BIGINT)
+ LIMIT CAST($9 AS BIGINT)
 `
 
 type ListRerunCandidatesOfRunParams struct {
@@ -355,6 +357,7 @@ type ListRerunCandidatesOfRunParams struct {
 	Repo         string
 	CauseOne     string
 	CauseTwo     string
+	CauseThree   string
 	Succeeded    string
 	BeforeResult string
 	BeforeLease  string
@@ -380,6 +383,7 @@ func (q *Queries) ListRerunCandidatesOfRun(ctx context.Context, arg ListRerunCan
 		arg.Repo,
 		arg.CauseOne,
 		arg.CauseTwo,
+		arg.CauseThree,
 		arg.Succeeded,
 		arg.BeforeResult,
 		arg.BeforeLease,

@@ -120,6 +120,11 @@ type Provider struct {
 	cfg   config.FirecrackerConfig
 	disk  RootDisk
 
+	// poolStops is when each guest was last named for a full root pool, and
+	// listForStops lists the guests for it, nil meaning List; only a test sets it.
+	poolStops    poolStops
+	listForStops func(ctx context.Context) ([]*Instance, error)
+
 	// lifecycleGate stands in front of the host-wide flock inside this process: a
 	// launch or teardown takes one unit and List takes all of them. Its waiters are
 	// served in order, so a waiting List stops new launches, which flock alone does
@@ -553,7 +558,7 @@ func (p *Provider) bridgeFor(trust provider.TrustClass) string {
 // this repository was bitten by, where every signal reported success and no runner
 // ever started.
 func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, error) {
-	return p.start(ctx, spec, "", Evidence{})
+	return p.start(ctx, spec, "", provider.SnapshotEvidence{})
 }
 
 // Restore starts one microVM from a snapshot this node has published, rather than
@@ -568,9 +573,9 @@ func (p *Provider) Launch(ctx context.Context, spec provider.Spec) (*Instance, e
 //
 // ONLY THE GOLDEN want NAMES: the evidence its capture answered, which the caller
 // kept. A snapshot that is not that golden, and a restore given no evidence, are
-// refused before anything is claimed (see Evidence).
+// refused before anything is claimed (see provider.SnapshotEvidence).
 func (p *Provider) Restore(
-	ctx context.Context, spec provider.Spec, snapshot string, want Evidence,
+	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*Instance, error) {
 	if snapshot == "" {
 		return nil, fmt.Errorf("firecracker: %w: a restore of %s names no snapshot",
@@ -591,7 +596,7 @@ func (p *Provider) Restore(
 // start is Launch and Restore: a cold boot when snapshot is empty, a restore of
 // that published snapshot, which must be the golden want names, otherwise.
 func (p *Provider) start(
-	ctx context.Context, spec provider.Spec, snapshot string, want Evidence,
+	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
 ) (*Instance, error) {
 	if err := checkSpec(spec); err != nil {
 		return nil, err
@@ -787,7 +792,7 @@ func (p *Provider) start(
 // launch does the work Launch unwinds on failure.
 func (p *Provider) launch(
 	ctx context.Context, j jail, spec provider.Spec, device, kernel string, res resources, snapshot string,
-	want Evidence,
+	want provider.SnapshotEvidence,
 ) (*Instance, error) {
 	if err := p.build(j, device, kernel, res, spec.Volumes, spec.CacheEndpoint != ""); err != nil {
 		return nil, err
@@ -911,39 +916,18 @@ func checkSpec(spec provider.Spec) error {
 			"a golden image in the ceph image pool, written image@snapshot", spec.Name)
 	}
 
-	if spec.JITConfig == "" {
-		return fmt.Errorf("firecracker: %s has no JIT config, so nothing would register", spec.Name)
-	}
-
-	// REFUSED, not defaulted, for the reason every backend refuses it: a guest that
-	// boots without being told what to run is a microVM that starts, reports
-	// success, and never registers a runner, while the job sits queued until GitHub
-	// gives up on it.
-	if len(spec.Command) == 0 {
-		return fmt.Errorf("firecracker: %s has no command, so the guest would boot without ever "+
-			"starting a runner and the job would stay queued", spec.Name)
-	}
-
-	// AND EVERY ARGUMENT IS SOMETHING THAT CAN ARRIVE UNCHANGED, because the one
-	// promise this path makes about a command is that the guest runs the argv it was
-	// given. The command travels as JSON, and `json.Marshal` does not fail on a Go
-	// string holding invalid UTF-8 — it substitutes U+FFFD and returns success. So a
-	// byte billet cannot carry would otherwise be REWRITTEN in flight and the guest
-	// would run a subtly different command, silently, with nothing anywhere saying so.
-	//
-	// A NUL cannot be in an argv at all: execve's arguments are NUL-terminated, so an
-	// argument containing one is a request the kernel has no way to honour.
-	//
-	// Refusing is the whole point. Neither of these is a command somebody meant to
-	// write, and a launch that stops here names the tier that has to be fixed.
-	// AND THE FIRST ARGUMENT NAMES SOMETHING. An empty argv[0] passes every check
-	// above — it is a non-empty command, valid UTF-8, no NUL — and then costs a jail,
-	// a uid, a tap and a cloned disk before the guest fails to exec it. Refusing here
-	// spends nothing, and says which tier to fix instead of leaving a launch that
-	// failed inside a machine nobody can see into.
-	if spec.Command[0] == "" {
-		return fmt.Errorf("firecracker: %s has an empty program in its command, so there is "+
-			"nothing for the guest to exec", spec.Name)
+	switch spec.Workload {
+	case provider.WorkloadJob:
+		if err := checkJob(spec); err != nil {
+			return err
+		}
+	case provider.WorkloadGoldenBuild:
+		if err := checkGoldenBuild(spec); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("firecracker: %s asks to run a %s, which this backend does not know", spec.Name,
+			spec.Workload)
 	}
 
 	// AND THE WHOLE PAYLOAD FITS IN THE SERVICE THAT HAS TO HOLD IT, checked here
@@ -970,6 +954,18 @@ func checkSpec(spec provider.Spec) error {
 			mmdsSizeLimit)
 	}
 
+	// AND EVERY ARGUMENT IS SOMETHING THAT CAN ARRIVE UNCHANGED, because the one
+	// promise this path makes about a command is that the guest runs the argv it was
+	// given. The command travels as JSON, and `json.Marshal` does not fail on a Go
+	// string holding invalid UTF-8 — it substitutes U+FFFD and returns success. So a
+	// byte billet cannot carry would otherwise be REWRITTEN in flight and the guest
+	// would run a subtly different command, silently, with nothing anywhere saying so.
+	//
+	// A NUL cannot be in an argv at all: execve's arguments are NUL-terminated, so an
+	// argument containing one is a request the kernel has no way to honour.
+	//
+	// Refusing is the whole point. Neither of these is a command somebody meant to
+	// write, and a launch that stops here names the tier that has to be fixed.
 	for i, arg := range spec.Command {
 		if !utf8.ValidString(arg) {
 			return fmt.Errorf("firecracker: %s has argument %d with bytes that are not valid "+
@@ -1057,6 +1053,80 @@ func checkSpec(spec provider.Spec) error {
 	}
 	if strings.ContainsRune(spec.RegistryMirrorsCA, 0) {
 		return fmt.Errorf("firecracker: %s has a registry mirror authority containing a NUL", spec.Name)
+	}
+
+	return nil
+}
+
+// checkJob refuses a job that would start a microVM which never runs its runner.
+func checkJob(spec provider.Spec) error {
+	if spec.JITConfig == "" {
+		return fmt.Errorf("firecracker: %s has no JIT config, so nothing would register", spec.Name)
+	}
+
+	// REFUSED, not defaulted, for the reason every backend refuses it: a guest that
+	// boots without being told what to run is a microVM that starts, reports
+	// success, and never registers a runner, while the job sits queued until GitHub
+	// gives up on it.
+	if len(spec.Command) == 0 {
+		return fmt.Errorf("firecracker: %s has no command, so the guest would boot without ever "+
+			"starting a runner and the job would stay queued", spec.Name)
+	}
+
+	// AND THE FIRST ARGUMENT NAMES SOMETHING. An empty argv[0] passes every check
+	// above — it is a non-empty command, valid UTF-8, no NUL — and then costs a jail,
+	// a uid, a tap and a cloned disk before the guest fails to exec it. Refusing here
+	// spends nothing, and says which tier to fix instead of leaving a launch that
+	// failed inside a machine nobody can see into.
+	if spec.Command[0] == "" {
+		return fmt.Errorf("firecracker: %s has an empty program in its command, so there is "+
+			"nothing for the guest to exec", spec.Name)
+	}
+
+	return nil
+}
+
+// checkGoldenBuild refuses a golden build that would carry anything per-lease into
+// the golden.
+//
+// EVERY FORK RESUMES HOLDING WHAT THE GOLDEN HELD (ADR-017: the golden holds no
+// credential, key or token of any kind), so a registration, a cache session and its
+// bearer, an interception authority, a registry mirror's authority or a terminal
+// would be handed to every workspace and job restored from it. The guest's agent
+// holds before it reads any of them, and a fork reads its own after it is released;
+// these refusals make sure there is nothing of the builder's to read. Only trusted
+// work may be captured, because a fork runs whatever the golden's guest became.
+func checkGoldenBuild(spec provider.Spec) error {
+	refuse := func(what string) error {
+		return fmt.Errorf("firecracker: %s is a golden build and carries %s, which every fork of the "+
+			"golden would resume holding", spec.Name, what)
+	}
+
+	switch {
+	case spec.Trust != provider.TrustTrusted:
+		return fmt.Errorf("firecracker: %s is a golden build of %s work, and only trusted work is "+
+			"captured, because every fork runs what its guest became", spec.Name, spec.Trust)
+	case spec.JITConfig != "":
+		return refuse("a runner registration")
+	case len(spec.Command) != 0:
+		return fmt.Errorf("firecracker: %s is a golden build with a command, and its guest holds for "+
+			"capture before it runs anything; a fork runs its own", spec.Name)
+	case spec.CacheEndpoint != "" || spec.CacheToken != "":
+		return refuse("a cache session")
+	case len(spec.Volumes) != 0:
+		return refuse("cache volumes")
+	case spec.ActionsProxy != "" || spec.NpmProxy != "" || spec.ActionsCAPEM != "":
+		return refuse("an interception proxy")
+	case !spec.RegistryMirrors.Empty() || spec.RegistryMirrorsCA != "":
+		return refuse("registry mirrors")
+	case len(spec.GuestCaches) != 0 || spec.GuestMonitor:
+		return refuse("guest caches or a monitor")
+	case spec.GuestAttach || spec.GuestHold != "":
+		return refuse("a terminal")
+	case spec.Egress != nil:
+		return refuse("a network policy")
+	case spec.CompletionRoot:
+		return refuse("a completion root")
 	}
 
 	return nil

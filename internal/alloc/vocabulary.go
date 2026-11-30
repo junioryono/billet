@@ -72,6 +72,11 @@ const (
 	DisruptionGuestAbsent   = lease.DisruptionGuestAbsent
 	DisruptionReclaimed     = lease.DisruptionReclaimed
 	DisruptionHeldPastLimit = lease.DisruptionHeldPastLimit
+	DisruptionRootPoolFull  = lease.DisruptionRootPoolFull
+	// RootPoolFullReason marks a job its node stopped because the pool its root disk
+	// was on ran out of space (ADR-033). An older plane reads it as an external
+	// party's reason, a reclaim, which is a re-run cause too.
+	RootPoolFullReason      = lease.RootPoolFullReason
 	UsageCPU                = lease.UsageCPU
 	UsageMemory             = lease.UsageMemory
 	UsageOOM                = lease.UsageOOM

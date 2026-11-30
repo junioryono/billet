@@ -76,7 +76,32 @@ type FirecrackerConfig struct {
 	// CPUPlacementCompact, CPUPlacementSpread or CPUPlacementPacked. Empty, the
 	// default, lets every guest run on every cpu, as it always has.
 	CPUPlacement string `yaml:"cpu_placement,omitempty"`
+
+	// RootPool puts the node's root disks on a dm-thin pool it owns, on a drive of
+	// its own, instead of RBD clones in the cache pool (ADR-033). Absent, the
+	// default, a root disk is an RBD clone as it always was.
+	RootPool *RootPoolConfig `yaml:"root_pool,omitempty"`
 }
+
+// RootPoolConfig is a node's thin pool for its guests' root disks.
+//
+// WHAT MAKES A DRIVE DEDICATED IS PROVED ON THE HOST, never here: validation runs
+// on machines that are not the host, so it checks only the shape of what is named,
+// and the node's start and `billet check` judge the drive itself (ADR-033).
+type RootPoolConfig struct {
+	// Metadata and Data are the pool's devices, by a stable path under /dev (a
+	// /dev/disk/by-partlabel or by-id name, which survives a renumbering).
+	Metadata string `yaml:"metadata"`
+	Data     string `yaml:"data"`
+	// FillLimitPercent is how full the pool's data or metadata may be before the
+	// node refuses new launches, 1-99; 0 is DefaultRootPoolFillLimit.
+	FillLimitPercent int `yaml:"fill_limit_percent,omitempty"`
+}
+
+// DefaultRootPoolFillLimit is the fill past which a node refuses new launches on its
+// root pool: room for the guests already running to keep writing, since a full pool
+// fails their writes (ADR-033).
+const DefaultRootPoolFillLimit = 85
 
 // The cpu placements a Firecracker node may ask for. COMPACT gives a guest whole
 // cores, both SMT siblings, in the lowest last-level-cache group with room, so
@@ -172,6 +197,15 @@ func (f *FirecrackerConfig) Normalize() {
 	if f.ImageVerifyPort == 0 {
 		f.ImageVerifyPort = DefaultImageVerifyPort
 	}
+
+	if f.RootPool != nil {
+		f.RootPool.Metadata = strings.TrimSpace(f.RootPool.Metadata)
+		f.RootPool.Data = strings.TrimSpace(f.RootPool.Data)
+
+		if f.RootPool.FillLimitPercent == 0 {
+			f.RootPool.FillLimitPercent = DefaultRootPoolFillLimit
+		}
+	}
 }
 
 // CheckFirecracker refuses a microVM block billet cannot safely act on.
@@ -236,6 +270,45 @@ func CheckFirecracker(f FirecrackerConfig) []error {
 		errs = append(errs, fmt.Errorf("node.firecracker.cpu_placement is %q; expected %s, %s or %s, "+
 			"or nothing for guests that run on every cpu", f.CPUPlacement, CPUPlacementCompact,
 			CPUPlacementSpread, CPUPlacementPacked))
+	}
+
+	if f.RootPool != nil {
+		errs = append(errs, checkRootPool(*f.RootPool)...)
+	}
+
+	return errs
+}
+
+// checkRootPool refuses a root pool whose devices billet could not name to dmsetup
+// exactly, or whose fill limit leaves no room.
+func checkRootPool(p RootPoolConfig) []error {
+	var errs []error
+
+	for _, d := range []struct{ field, value string }{
+		{"metadata", p.Metadata},
+		{"data", p.Data},
+	} {
+		switch {
+		case d.value == "":
+			errs = append(errs, fmt.Errorf("node.firecracker.root_pool.%s is required", d.field))
+		case d.value != strings.TrimSpace(d.value) || strings.ContainsAny(d.value, " \t\n"):
+			errs = append(errs, fmt.Errorf("node.firecracker.root_pool.%s %q holds whitespace; billet "+
+				"writes it into a device-mapper table, whose fields whitespace separates", d.field, d.value))
+		case !strings.HasPrefix(d.value, "/dev/") || filepath.Clean(d.value) != d.value:
+			errs = append(errs, fmt.Errorf("node.firecracker.root_pool.%s %q is not a device path under "+
+				"/dev; name the drive by a stable path such as /dev/disk/by-partlabel/billet-thin-%s",
+				d.field, d.value, d.field))
+		}
+	}
+
+	if p.Metadata != "" && p.Metadata == p.Data {
+		errs = append(errs, fmt.Errorf("node.firecracker.root_pool.metadata and .data are both %q; a "+
+			"pool's metadata and its data are separate devices", p.Data))
+	}
+
+	if p.FillLimitPercent < 1 || p.FillLimitPercent > 99 {
+		errs = append(errs, fmt.Errorf("node.firecracker.root_pool.fill_limit_percent is %d; expected "+
+			"1-99, so the guests already running keep room to write", p.FillLimitPercent))
 	}
 
 	return errs

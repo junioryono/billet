@@ -786,7 +786,7 @@ func (f *onboardFlow) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writePage(w, "App created", "Now install it on the organization or account that owns the target. You can close this tab when the CLI says it is done.")
+	writePage(w, "App created", "Next, install it: the terminal prints the link to open (github.com/apps/<the name you chose>/installations/new) once it has exchanged this page's code. You can close this tab when the CLI says it is done.")
 }
 
 // handleInstalled is a wake-up signal and nothing more.

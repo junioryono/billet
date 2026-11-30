@@ -172,6 +172,19 @@ func reportLedgerRoom(env cli.Env, cfg *config.Config) {
 // filesystem a first transaction would create it on.
 func reportUpgradeRoom(env cli.Env, cfg *config.Config) {
 	ledger, err := sqliteLedgerBytes(cfg)
+	// NO LEDGER FILE IS SAID AS THAT, neither UNCHECKED, which reads as a fault on
+	// a server that has never started, nor an ordinary estimate, which would hide a
+	// ledger that went missing (a removed path, an unmounted volume). Any other
+	// failure to read it stays UNCHECKED, and the preflight that refuses keeps its
+	// own answer.
+	if errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(env.Stdout, "upgrades no ledger at %s yet, so nothing to size an upgrade by: a server "+
+			"that has never started has none, and one that has run has lost it\n",
+			filepath.Join(cfg.Server.IdentityDir, "billet.db"))
+
+		return
+	}
+
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "upgrades UNCHECKED: could not tell how large the ledger is, so not what the "+
 			"next upgrade needs under %s: %v\n", upgradeRoot, err)
