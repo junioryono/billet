@@ -71,6 +71,49 @@ var (
 	}
 )
 
+// workspacesPermissions is the complete set a workspaces App holds (ADR-017, #512):
+// what a workspace needs to push its branch and open its pull request, and the
+// read GitHub requires of every App. Read ONLY through workspacesPermissionSet, as
+// the runner sets are read only through permissionsFor.
+//
+// A SECOND APP, NEVER A WIDER RUNNER APP. Adding these to the runner sets would
+// give every runner deployment a code-write grant it never uses and end the
+// two-way check that catches an App pointed at the wrong job, so a workspaces App
+// is created and verified against this set alone. `metadata: read` is also what
+// the proof before every mint reads with (measured 2026-11-30: GET /user/{id}, GET
+// /repos/{o}/{r} and the collaborator-permission endpoint each answer an
+// installation token holding only it).
+var workspacesPermissions = map[string]string{
+	"metadata":      "read",
+	"contents":      "write",
+	"pull_requests": "write",
+}
+
+// workspacesPermissionSet is the ONE reader of workspacesPermissions.
+func workspacesPermissionSet() map[string]string {
+	out := make(map[string]string, len(workspacesPermissions))
+	for k, v := range workspacesPermissions {
+		out[k] = v
+	}
+
+	return out
+}
+
+// WorkspacesPermissions returns a copy of the permission set a workspaces App holds.
+func WorkspacesPermissions() map[string]string { return workspacesPermissionSet() }
+
+// AppRole is which of billet's two Apps a manifest, an onboarding or a check is
+// about. The zero value is the runner App, which every caller before workspaces
+// meant.
+type AppRole int
+
+const (
+	// RoleRunners is the App that registers a target's runners.
+	RoleRunners AppRole = iota
+	// RoleWorkspaces is a target's workspaces App (#512).
+	RoleWorkspaces
+)
+
 // actionsPermission is the name of the one permission ActionsAccess decides.
 const actionsPermission = "actions"
 
@@ -199,6 +242,18 @@ func NewManifest(name, redirectURL, setupURL string, scope Scope, actions Action
 		// land on a connection error with no explanation.
 		SetupOnUpdate: false,
 	}
+}
+
+// NewWorkspacesManifest builds the manifest for a target's workspaces App: the
+// workspaces set and nothing else, private, with the same inactive webhook as the
+// runner App's, because billet receives nothing from GitHub through either.
+func NewWorkspacesManifest(name, redirectURL, setupURL string) Manifest {
+	m := NewManifest(name, redirectURL, setupURL, ScopeOrganization, ActionsNone)
+	m.Description = "billet workspaces: pushes a workspace's branch and opens its pull request, " +
+		"in the one repository each workspace is for."
+	m.Permissions = workspacesPermissionSet()
+
+	return m
 }
 
 // webhookPlaceholderURL satisfies GitHub's requirement that hook_attributes

@@ -414,6 +414,17 @@ github:
   app_id: 0
   installation_id: 0
   private_key_path: /etc/billet/app-private-key.pem
+  # The target's workspaces App (ADR-017, #512): a SECOND App, with contents and
+  # pull requests write, that workspaces push their branch and open their pull
+  # request through, so the App above keeps no Contents permission. billet mints a
+  # workspace a token for its one repository, for an hour, and only after GitHub
+  # says the workspace's owner may write to it. `billet github-app create
+  # --workspaces --config <this file>` creates it and writes this block. File
+  # identity only, and not in backups yet (#991).
+  # workspaces_app:
+  #   app_id: 0
+  #   installation_id: 0
+  #   private_key_path: /etc/billet/workspaces-app-private-key.pem
 
 # Further targets, each an organization or a repository with its own App, or a
 # further repository served by the App another target holds for its owner. One

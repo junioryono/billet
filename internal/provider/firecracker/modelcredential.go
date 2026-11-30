@@ -16,6 +16,33 @@ import (
 // runs the workspace (#509's loop) mints the next one before the last expires and
 // hands it here. The guest's key helper reads MMDS on every call, so the next call
 // prints the new one.
+func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred agentauth.ModelCredential) error {
+	doc, err := cred.Document()
+	if err != nil {
+		return fmt.Errorf("firecracker: %w", err)
+	}
+
+	return p.mergeMetadata(ctx, id, agentauth.MetadataModelCredential, doc, "model credential")
+}
+
+// UpdateRepositoryToken replaces the repository token a running workspace's guest
+// pushes with, and nothing else in its metadata (#512).
+//
+// A TOKEN LASTS AN HOUR, so the control plane mints the next one, proving the
+// owner may still write, before github.RepositoryTokenRenewal is left on the last,
+// and hands it here; the guest's credential helper reads MMDS on every call.
+func (p *Provider) UpdateRepositoryToken(ctx context.Context, id string, tok agentauth.RepositoryToken) error {
+	doc, err := tok.Document()
+	if err != nil {
+		return fmt.Errorf("firecracker: %w", err)
+	}
+
+	return p.mergeMetadata(ctx, id, agentauth.MetadataRepositoryToken, doc, "repository token")
+}
+
+// mergeMetadata replaces one key under the guest's latest/meta-data/billet with
+// doc, which carries a credential, and leaves every other key as it was. what names
+// the credential in an error, which never carries it.
 //
 // A MERGE, MEASURED: on Firecracker v1.16.1 (2026-11-30) a PATCH of /mmds replaced
 // the one key it named and kept every sibling (the command, the runner's
@@ -24,12 +51,7 @@ import (
 // THE VMM IS ASKED WHO IT IS before it is given anything: through newVMMAPIAs, so
 // the socket's far end is the jail's account, and by its id, so a credential never
 // reaches a VMM this jail did not start.
-func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred agentauth.ModelCredential) error {
-	doc, err := cred.Document()
-	if err != nil {
-		return fmt.Errorf("firecracker: %w", err)
-	}
-
+func (p *Provider) mergeMetadata(ctx context.Context, id, key, doc, what string) error {
 	if _, ok := provider.LeaseOf(id); !ok {
 		return fmt.Errorf("firecracker: %q is not an instance billet names", id)
 	}
@@ -90,20 +112,20 @@ func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred ag
 	}
 
 	patch := map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": map[string]any{
-		agentauth.MetadataModelCredential: doc,
+		key: doc,
 	}}}}
 
 	// WHAT THE VMM ANSWERED IS NOT QUOTED: the client carries a refusal's text, and a
 	// VMM can echo the credential it was just sent. Only whose VMM answered is kept.
 	if err := api.patch(ctx, "/mmds", patch); err != nil {
 		if errors.Is(err, errVMMPeer) {
-			return fmt.Errorf("firecracker: give %s its model credential: %w", id, errVMMPeer)
+			return fmt.Errorf("firecracker: give %s its %s: %w", id, what, errVMMPeer)
 		}
 
 		// COULD NOT TELL, NOT "REFUSED": a timeout says nothing of whether the PATCH
 		// landed, and the client's errors carry no type to tell a refusal from one.
-		return fmt.Errorf("firecracker: whether %s took its model credential could not be told (its answer is "+
-			"not quoted, because it can carry what it was sent)", id)
+		return fmt.Errorf("firecracker: whether %s took its %s could not be told (its answer is "+
+			"not quoted, because it can carry what it was sent)", id, what)
 	}
 
 	return nil

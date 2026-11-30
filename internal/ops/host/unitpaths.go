@@ -365,13 +365,25 @@ func edgePaths(cfg *config.Config) []unitpath.Need {
 
 // configPaths is what the server and the backup both read: the configuration
 // and the App keys.
+//
+// NOT A WORKSPACES APP'S KEY: the backup never reads one, and the server reads it
+// per proof rather than at startup, so its absence (a restored host's state, #991)
+// refuses workspaces and must not read as a sandbox that cannot start. So `local
+// unit-paths` does not prove the sandbox can read it either: the server reads it
+// under the same read-only /etc/billet as the runner keys, and `billet check` reads
+// it as the service account.
 func configPaths(cfg *config.Config, cfgPath string) []unitpath.Need {
 	keys := app.KeyFilePaths(cfg)
+	workspaces := app.WorkspacesKeyFilePaths(cfg)
 
 	needs := make([]unitpath.Need, 0, 1+len(keys))
 	needs = append(needs, unitpath.Need{Path: cfgPath, Access: unitpath.Read, Why: "the configuration"})
 
 	for _, key := range keys {
+		if slices.Contains(workspaces, key) {
+			continue
+		}
+
 		needs = append(needs, unitpath.Need{Path: key, Access: unitpath.Read, Why: "a private key this service reads"})
 	}
 

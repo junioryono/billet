@@ -46,6 +46,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
 - **A credential home's key and a model credential reach one guest's metadata and nowhere else, and only `Document` renders them (#513).**
+- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
 

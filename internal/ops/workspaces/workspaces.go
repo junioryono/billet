@@ -366,14 +366,25 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	// THE REPOSITORY BY ITS ID, through the target's workspaces App, before the
+	// ledger is opened: every workspace restored from the golden is compared with it
+	// (#512), and a name alone can be renamed and given to another repository.
+	repositoryID, err := app.NewWorkspaceAccess(cfg).ResolveRepository(ctx, *scope)
+	if err != nil {
+		return fmt.Errorf("name %s by its GitHub id: %w", *scope, err)
+	}
+
+	// THE CONFIG ALREADY LOADED, not the path read again: the admission above and the
+	// ledger the build is recorded in are one deployment's.
+	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	defer closeDB()
 
 	g, _, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
-		Scope: *scope, Image: *image, VCPU: *vcpu, Memory: mem, RequestedBy: operatorName(*by),
+		Scope: *scope, RepositoryID: repositoryID, Image: *image, VCPU: *vcpu, Memory: mem,
+		RequestedBy: operatorName(*by),
 	})
 	if err != nil {
 		return err

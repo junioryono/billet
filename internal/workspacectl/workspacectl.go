@@ -40,6 +40,30 @@ type Notifier interface {
 	NotifyIdle(ctx context.Context, idle alloc.IdleWorkspace, since, now time.Time) error
 }
 
+// WriteAccess proves a workspace's owner may write to its repository, through the
+// workspaces App of the target the repository belongs to (ADR-017, #512). The App
+// alone entitles no one: an installation covering a repository says nothing about
+// who may use it, so a workspace is created, and forked, only on GitHub's word that
+// its owner may write.
+type WriteAccess interface {
+	// ResolveRepository names a repository by GitHub's id, read by its owner/name:
+	// what a golden is built for, and what every workspace restored from it is
+	// compared with. It proves nothing about anyone's access.
+	ResolveRepository(ctx context.Context, repository string) (int64, error)
+	// ProveNewOwner resolves the owner's login, the organisation and the repository
+	// to GitHub's ids, once, and proves by those ids that the owner may write. A
+	// refusal and could-not-tell are both errors.
+	ProveNewOwner(ctx context.Context, owner, organisation, repository string) (alloc.ProvedOwner, error)
+	// ProveOwner proves, by the ids recorded when the workspace was created, that
+	// its owner may still write to its repository, named as it was then.
+	ProveOwner(ctx context.Context, repository string, owner alloc.ProvedOwner) error
+}
+
+// ErrNoWriteProof is a create or a fork asked of a controller that can prove
+// nothing about who may write: no target's workspaces App serves workspaces.
+var ErrNoWriteProof = errors.New("workspacectl: nothing here can prove a workspace's owner may write to its " +
+	"repository: no target has a workspaces_app")
+
 // ErrNotConfigured is a request to a control plane whose server.workspaces is absent.
 var ErrNotConfigured = errors.New("workspacectl: this control plane runs no workspaces " +
 	"(server.workspaces is not configured)")
@@ -53,6 +77,8 @@ type Controller struct {
 	log        *slog.Logger
 	now        func() time.Time
 	notify     Notifier
+	// access proves an owner may write before a create or a fork; nil refuses both.
+	access     WriteAccess
 	every      time.Duration
 	sweepEvery time.Duration
 	lastSweep  time.Time
@@ -73,6 +99,10 @@ type Option func(*Controller)
 
 // WithNotifier delivers idle warnings.
 func WithNotifier(n Notifier) Option { return func(c *Controller) { c.notify = n } }
+
+// WithWriteAccess is what proves an owner may write before a workspace is created
+// or forked. Without it both are refused.
+func WithWriteAccess(w WriteAccess) Option { return func(c *Controller) { c.access = w } }
 
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
@@ -134,9 +164,29 @@ func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.W
 		return workspace.Workspace{}, ErrNotConfigured
 	}
 
+	if c.access == nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	// THE SHAPE FIRST, so a request GitHub could not name is refused before GitHub is
+	// asked about it.
+	if err := workspace.CheckOwner(req.Owner, req.Organisation, req.Repository); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	// BEFORE THE LEDGER IS TOUCHED, because a proof asks GitHub and a write
+	// transaction holds the single writer slot; and every refusal, could-not-tell
+	// included, records nothing.
+	proved, err := c.access.ProveNewOwner(ctx, req.Owner, req.Organisation, req.Repository)
+	if err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %s may not be given a workspace of %s: %w",
+			alloc.ErrWorkspaceRefused, req.Owner, req.Repository, err)
+	}
+
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
-		Owner: req.Owner, Organisation: req.Organisation, Repository: req.Repository, Name: req.Name,
-		GoldenID: req.GoldenID, CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner,
+		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
+		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
+		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner,
 	})
 
 	return ws, err
@@ -149,7 +199,31 @@ func (c *Controller) Fork(ctx context.Context, sourceID, name, branch, by string
 		return workspace.Workspace{}, ErrNotConfigured
 	}
 
-	ws, _, _, err := c.alloc.ForkWorkspace(ctx, sourceID, name, branch, by, c.cfg.MaxPerOwner)
+	if c.access == nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	source, err := c.alloc.Workspace(ctx, sourceID)
+	if err != nil {
+		return workspace.Workspace{}, err
+	}
+
+	proved := alloc.ProvedOwner{User: source.OwnerID, Organisation: source.OrganisationID,
+		Repository: source.RepositoryID}
+
+	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
+		return workspace.Workspace{}, fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids, so "+
+			"nothing can prove they may still write to %s", alloc.ErrWorkspaceRefused, source.ID, source.Repository)
+	}
+
+	// A FORK IS A NEW WORKSPACE, so its owner is proved again, by the ids the
+	// source recorded; the fork's transaction refuses a source that is not theirs.
+	if err := c.access.ProveOwner(ctx, source.Repository, proved); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %s may not be given a fork of %s: %w",
+			alloc.ErrWorkspaceRefused, source.Owner, source.ID, err)
+	}
+
+	ws, _, _, err := c.alloc.ForkWorkspace(ctx, sourceID, name, branch, by, c.cfg.MaxPerOwner, proved)
 
 	return ws, err
 }
@@ -174,6 +248,20 @@ func (c *Controller) BuildGolden(ctx context.Context, req alloc.GoldenBuildReque
 	if err := c.cfg.FitsGoldenShape(req.VCPU, req.Memory); err != nil {
 		return workspace.Golden{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
 	}
+
+	// THE GOLDEN'S REPOSITORY BY ITS ID, read before the ledger is touched: every
+	// workspace restored from it is compared with this, never with a name.
+	if c.access == nil {
+		return workspace.Golden{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	id, err := c.access.ResolveRepository(ctx, req.Scope)
+	if err != nil {
+		return workspace.Golden{}, fmt.Errorf("%w: %s cannot be named by its id: %w", alloc.ErrWorkspaceRefused,
+			req.Scope, err)
+	}
+
+	req.RepositoryID = id
 
 	g, _, err := c.alloc.RequestGoldenBuild(ctx, req)
 

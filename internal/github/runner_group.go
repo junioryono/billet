@@ -240,16 +240,19 @@ func exchange(ctx context.Context, client *http.Client, request time.Duration, m
 	}
 	defer resp.Body.Close()
 
+	// WHAT ARRIVED IS RETURNED WITH THE ERROR when the body breaks off or runs over:
+	// never an answer to read, but a mint must find a token in it to revoke one that
+	// was issued. A caller that reads a body checks the error first.
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPolicyResponse+1))
 	if err != nil {
 		// A TRAILER THE CLIENT COULD NOT PARSE is quoted in its error, so the
 		// bearer is replaced here as in a transport error.
-		return resp.StatusCode, resp.Header, nil, fmt.Errorf("%w: the response broke off: %w", errNoAnswer,
+		return resp.StatusCode, resp.Header, body, fmt.Errorf("%w: the response broke off: %w", errNoAnswer,
 			withoutBearerText(err, bearer))
 	}
 
 	if len(body) > maxPolicyResponse {
-		return resp.StatusCode, resp.Header, nil, fmt.Errorf("%w: the response exceeds %d bytes", errNoAnswer,
+		return resp.StatusCode, resp.Header, body, fmt.Errorf("%w: the response exceeds %d bytes", errNoAnswer,
 			maxPolicyResponse)
 	}
 
@@ -282,27 +285,38 @@ func (c *runnerGroupPolicyClient) get(ctx context.Context, token, endpoint, oper
 	return body, nil
 }
 
-// maxSentJWTs bounds the JWTs a source remembers. One is signed per token
-// exchange, so this spans far longer than any answer a server could still be
-// holding one for.
-const maxSentJWTs = 16
+// sentJWTRetention is how long a sent JWT is remembered: as long as GitHub could
+// still accept it, backdated as it is signed, with a minute's skew.
+const sentJWTRetention = appJWTLifetime + appJWTBackdate + time.Minute
+
+// maxSentCredentials bounds the memory of the credentials a source remembers. A JWT
+// is signed at most once a second and a token is minted far less often, so the
+// retention windows hold fewer than this.
+const maxSentCredentials = 1024
 
 // carriesAJWT reports whether a body holds a JWT this client's own source sent. A
 // source with no key signed none.
 func (c *runnerGroupPolicyClient) carriesAJWT(body []byte) bool {
 	source, ok := c.tokens.(appKeyTokens)
 
-	return ok && source.carriesJWT(body)
+	return ok && source.carriesCredential(body)
 }
 
 // carries reports whether a body holds bearer, as it was sent or in any JSON
 // string once decoded, where an escape can hide it from a byte search.
-func carries(body []byte, bearer string) bool {
-	if bearer == "" {
+func carries(body []byte, bearer string) bool { return carriesAny(body, []string{bearer}) }
+
+// carriesAny reports whether a body holds any of bearers, in one scan of it. With
+// none to look for, it carries none.
+func carriesAny(body []byte, bearers []string) bool {
+	bearers = slices.DeleteFunc(slices.Clone(bearers), func(b string) bool { return b == "" })
+	if len(bearers) == 0 {
 		return false
 	}
-	if bytes.Contains(body, []byte(bearer)) {
-		return true
+	for _, bearer := range bearers {
+		if bytes.Contains(body, []byte(bearer)) {
+			return true
+		}
 	}
 	// EVERY STRING TOKEN IS SCANNED AS THE DECODER MEETS IT, keys included, never
 	// a decoded value: decoding into a map keeps only the last of two equal keys,
@@ -331,8 +345,10 @@ func carries(body []byte, bearer string) bool {
 				depth--
 			}
 		case string:
-			if strings.Contains(tok, bearer) {
-				return true
+			for _, bearer := range bearers {
+				if strings.Contains(tok, bearer) {
+					return true
+				}
 			}
 		}
 		if depth == 0 {

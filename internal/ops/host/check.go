@@ -175,7 +175,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	// has reported: check is the command an operator reaches for when something
 	// is wrong, and a stale installation_id must not hide the local diagnostics.
 	// The node's cache verdict is deferred the same way and for the same reason.
-	var githubFailure, cacheFailure error
+	var githubFailure, cacheFailure, workspacesFailure error
 
 	// EVERY TARGET, EACH ON ITS OWN LINES. A deployment serving several owners
 	// holds one App per owner, and a check that verified one and reported "the
@@ -253,6 +253,14 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		// THE WORST VERDICT WINS across targets: a deployment is verified only
 		// when every credential it holds is.
 		report.github = worseGitHubVerdict(report.github, verdict)
+
+		// THE TARGET'S WORKSPACES APP, if it has one: a verdict fails the check as
+		// the runner App's does, and could-not-tell and a missing key are said.
+		// KEPT APART, so a runner-group check further down that reports only the first
+		// GitHub failure still reports its own.
+		if err := checkWorkspacesApp(ctx, env, cfg, target, skipNetworkProbes); err != nil {
+			workspacesFailure = errors.Join(workspacesFailure, err)
+		}
 	}
 
 	// The live hosts each tier's shape fits, read with the fleet below, and how
@@ -823,7 +831,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	// broken App — or with a cache store nothing can reach — is still a failed
 	// check. JOINED rather than ordered, because neither of them is the other's
 	// consequence and an operator with both has both to fix.
-	return report, errors.Join(githubFailure, cacheFailure, dockerFailure)
+	return report, errors.Join(githubFailure, workspacesFailure, cacheFailure, dockerFailure)
 }
 
 // checkTierRunnerGroup reaches the verdict the server reaches at startup for a

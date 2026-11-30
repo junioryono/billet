@@ -61,7 +61,9 @@ func BuildTargets(targets []Target) ([]server.Target, map[string]nodeplane.JITSo
 	servers := make([]server.Target, 0, len(targets))
 	jit := make(map[string]nodeplane.JITSource, len(targets))
 
-	for _, t := range targets {
+	for i := range targets {
+		t := &targets[i]
+
 		switch {
 		case t.Config.Name == "":
 			return nil, nil, errors.New("app: a target with no name")
