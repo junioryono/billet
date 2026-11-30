@@ -67,8 +67,12 @@ type fakeTools struct {
 	// will not remove.
 	unremovable   map[string]bool
 	refusedImages map[string]bool
-	// labelledImages are the image ids docker lists as this deployment's.
+	// labelledImages are the image ids docker lists as this deployment's, and
+	// imageLabels what Inspect answers as an image's labels where the pull made none.
 	labelledImages []string
+	imageLabels    map[string]map[string]string
+	// listed is every listing asked for, with its label and value.
+	listed []string
 
 	// What the host was asked to act on.
 	mountRaw, mountDir, importRoot, unmountDir string
@@ -140,6 +144,9 @@ func (f *fakeTools) Inspect(_ context.Context, id string) (imageConfig, error) {
 	}
 
 	cfg := imageConfig{Labels: map[string]string{}}
+	for k, v := range f.imageLabels[id] {
+		cfg.Labels[k] = v
+	}
 
 	unquote := func(v string) string {
 		v = strings.TrimSuffix(strings.TrimPrefix(v, `"`), `"`)
@@ -259,11 +266,15 @@ func (f *fakeTools) RemoveImage(_ context.Context, ref string) (bool, error) {
 	return true, nil
 }
 
-func (f *fakeTools) ContainersLabelled(_ context.Context, label, _ string) ([]string, error) {
+func (f *fakeTools) ContainersLabelled(_ context.Context, label, value string) ([]string, error) {
+	f.listed = append(f.listed, "containers "+label+"="+value)
+
 	return f.leftContainers[label], nil
 }
 
-func (f *fakeTools) ImagesLabelled(context.Context, string, string) ([]string, error) {
+func (f *fakeTools) ImagesLabelled(_ context.Context, label, value string) ([]string, error) {
+	f.listed = append(f.listed, "images "+label+"="+value)
+
 	return f.labelledImages, nil
 }
 

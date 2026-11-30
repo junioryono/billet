@@ -148,9 +148,13 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 
 	// WHAT A PULL MADE AND NEVER RECORDED goes too: nothing names it, so nothing else
 	// would ever find it.
-	if !dryRun {
-		sweepUnrecordedImages(ctx, env, tools, cfg, deployment)
+	// A PULL KILLED IN ITS PROBE OR COMPLETION LEFT A CONTAINER, which pins its image
+	// against the sweep below: the containers go first.
+	if err := sweepPullContainers(ctx, env, tools, deployment, dryRun); err != nil {
+		return fmt.Errorf("billet images reap: %w", err)
 	}
+
+	sweepUnrecordedImages(ctx, env, tools, cfg, deployment, dryRun)
 
 	var names []string
 

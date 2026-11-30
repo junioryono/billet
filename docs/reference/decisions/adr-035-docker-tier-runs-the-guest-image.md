@@ -39,7 +39,11 @@ A pull that fails anywhere removes every image it made and records nothing, with
 - an image owed is counted before docker is asked for it, because a CLI that failed may have left one;
 - a record write that failed after its rename names the image, so the image is kept unless the record is read and proved not to.
 
-A pull and a reap each start by removing what an earlier pull, killed between its import and its record, left: its probe and completion containers by their labels, and every image labelled this deployment's that the record does not name.
+A pull and a reap each start by removing what an earlier pull, killed between its import and its record, left:
+- first its probe and completion containers, by their labels, which pin their images;
+- then every image labelled this deployment's that the record does not name.
+
+The sweep spares an unrecorded image newer than anything recorded of its name: a state directory restored from before the last pull would otherwise cost that image. What a pull owes on its way out runs on a bounded context of its own, so a daemon that never answers cannot hold the mount and the lock.
 
 The mount is taken down whatever the mount answered. A mount that will not come down fails the pull and keeps its staging, which the raw image is under.
 

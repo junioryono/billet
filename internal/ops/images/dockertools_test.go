@@ -1,6 +1,7 @@
 package images
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -8,6 +9,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 // writeStub writes an executable under the fork lock, so no fork elsewhere in the
@@ -81,6 +83,8 @@ func TestTheImportPipeJudgesBothEnds(t *testing.T) {
 		"an answer that is not an id": {producer: good, answer: "garbage", says: "did not answer with an image id"},
 		"an answer past its bound":    {producer: good, answer: "flood", says: "more than billet reads"},
 		"an export's diagnostics":     {producer: cut, answer: id, says: "not quoted", noQuote: "Cannot read"},
+		"an export's import diagnostics": {producer: good, answer: "fail", says: "not quoted",
+			noQuote: "a file named in the archive"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stub, log := stubDockerCLI(t)
@@ -155,11 +159,25 @@ func TestTheImageListingRefusesWhatItCannotRead(t *testing.T) {
 		t.Fatal("a listing with a line that is not an id was read")
 	}
 
-	writeStub(t, stub, "#!/bin/sh\necho sha256:"+strings.Repeat("a", 64)+"\necho sha256:"+strings.Repeat("a", 64)+"\n")
+	argv := filepath.Join(dir, "argv")
+	writeStub(t, stub, "#!/bin/sh\necho \"$*\" > "+argv+"\necho sha256:"+strings.Repeat("a", 64)+
+		"\necho sha256:"+strings.Repeat("a", 64)+"\n")
 
 	ids, err := (hostContainerTools{docker: stub}).ImagesLabelled(t.Context(), "l", "v")
 	if err != nil || len(ids) != 1 {
 		t.Fatalf("a listing of one image twice answered %v, %v", ids, err)
+	}
+
+	// EVERY IMAGE, untagged ones included, by its whole id, and only those of the label.
+	asked, err := os.ReadFile(argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []string{"image ls", "--all", "--no-trunc", "--filter label=l=v", "--format {{.ID}}"} {
+		if !strings.Contains(string(asked), want) {
+			t.Errorf("the listing asked %q, without %q", asked, want)
+		}
 	}
 }
 
@@ -172,6 +190,8 @@ func TestAnUnmountOfNothingIsNoError(t *testing.T) {
 	for answer, wantErr := range map[string]bool{
 		"umount: /x: not mounted.":    false,
 		"umount: /x: target is busy.": true,
+		// A PATH HOLDING THE WORDS is not umount saying them.
+		"umount: /srv/not mounted/x: target is busy.": true,
 	} {
 		writeStub(t, filepath.Join(dir, "umount"), "#!/bin/sh\necho '"+answer+"' >&2\nexit 32\n")
 
@@ -179,5 +199,38 @@ func TestAnUnmountOfNothingIsNoError(t *testing.T) {
 		if (err != nil) != wantErr {
 			t.Errorf("%q answered %v", answer, err)
 		}
+	}
+}
+
+// A DAEMON THAT WILL NOT ANSWER DOES NOT HOLD THE PULL: an import that never ends is
+// cut off by the pull's context, and the removal it owes then is bounded too, so the
+// mount and the record's lock are released and the image is left to a later sweep.
+func TestAnImportADaemonNeverAnswersIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "docker")
+
+	// exec, so the kill reaches the sleep itself and no child holds the pipes open.
+	writeStub(t, stub, "#!/bin/sh\nexec sleep 300\n")
+
+	orig := cleanupWait
+	cleanupWait = 300 * time.Millisecond
+	t.Cleanup(func() { cleanupWait = orig })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	producer := filepath.Join(dir, "producer")
+	writeStub(t, producer, "#!/bin/sh\nhead -c 1024 /dev/zero\n")
+
+	_, err := (hostContainerTools{docker: stub}).pipeIntoImport(ctx, exec.CommandContext(ctx, producer), nil,
+		"billet.invalid/d/n:g1", true)
+	if err == nil || !strings.Contains(err.Error(), "was not removed") {
+		t.Fatalf("an import the daemon never answered said %v", err)
+	}
+
+	if took := time.Since(start); took > 30*time.Second {
+		t.Fatalf("the import held the pull for %s", took)
 	}
 }

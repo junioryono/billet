@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -149,6 +150,12 @@ func TestTheProbeAndTheCompletionRunWhereTheyMust(t *testing.T) {
 		t.Errorf("the probe ran as %v", p)
 	}
 
+	// AND RUNS THE SCRIPT TestTheProbeScriptReportsWhatItFinds EXECUTES, in the image the
+	// pull made, as bash.
+	if !adjacent(p, "--entrypoint", "/bin/bash") || !adjacent(p, fakeFinalID, "-c") || p[len(p)-1] != probeScript {
+		t.Errorf("the probe ran %v", p)
+	}
+
 	c := d.tools.completionArgs
 	if !adjacent(c, "--user", "0") || !adjacent(c, "--pull", "never") ||
 		!adjacent(c, "--entrypoint", "/opt/billet/complete/run") {
@@ -174,6 +181,7 @@ func TestAPullSweepsWhatAnEarlierPullLeft(t *testing.T) {
 	recorded := "sha256:" + strings.Repeat("4", 64)
 	orphan := "sha256:" + strings.Repeat("9", 64)
 	d.tools.labelledImages = []string{recorded, orphan}
+	d.tools.imageLabels = orphanLabels(orphan, "g20261101060001")
 	d.tools.leftContainers = map[string][]string{
 		labelCompletion: {"billetcomplete-old"}, labelProbe: {"billetprobe-old"},
 	}
@@ -191,6 +199,17 @@ func TestAPullSweepsWhatAnEarlierPullLeft(t *testing.T) {
 
 	if slices.Contains(d.tools.removed, recorded) {
 		t.Errorf("the sweep removed the recorded image: %v", d.tools.removed)
+	}
+
+	// EVERY LISTING IS THIS DEPLOYMENT'S, by its own label.
+	for _, want := range []string{
+		"containers " + labelCompletion + "=" + acceptanceDeployment,
+		"containers " + labelProbe + "=" + acceptanceDeployment,
+		"images " + labelImageDeployment + "=" + acceptanceDeployment,
+	} {
+		if !slices.Contains(d.tools.listed, want) {
+			t.Errorf("the sweep did not list %q: %v", want, d.tools.listed)
+		}
 	}
 
 	// A LEFTOVER CONTAINER NOT PROVED GONE STOPS THE PULL before it stages anything.
@@ -449,8 +468,8 @@ func TestADockerPullRefusesEarlyWhatItCanTell(t *testing.T) {
 		t.Fatalf("a clock behind the newest recorded image answered %v", err)
 	}
 
-	if slices.Contains(d.tools.calls, "mount") {
-		t.Fatalf("the pull mounted under a clock that stepped back: %v", d.tools.calls)
+	if _, err := os.Stat(d.fixture.staging); !errors.Is(err, os.ErrNotExist) || len(d.tools.calls) != 0 {
+		t.Fatalf("the pull staged (%v) or acted (%v) under a clock that stepped back", err, d.tools.calls)
 	}
 }
 
@@ -630,13 +649,70 @@ func TestADockerReapSweepsUnrecordedImages(t *testing.T) {
 
 	recorded := "sha256:" + strings.Repeat("4", 64)
 	orphan := "sha256:" + strings.Repeat("9", 64)
-	d.tools.labelledImages = []string{recorded, orphan}
+	newer := "sha256:" + strings.Repeat("8", 64)
+	unlabelled := "sha256:" + strings.Repeat("7", 64)
+	d.tools.labelledImages = []string{recorded, orphan, newer, unlabelled}
+	d.tools.imageLabels = orphanLabels(orphan, "g20261101060001")
+	maps.Copy(d.tools.imageLabels, orphanLabels(newer, "g20261129060000"))
+	d.tools.imageLabels[unlabelled] = map[string]string{}
+
+	// A DRY RUN SAYS WHAT IT WOULD SWEEP and removes nothing.
+	out := capture(t, func() {
+		if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath, "--dry-run"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	if !strings.Contains(out, "would remove "+shortID(orphan)) || len(d.tools.removed) != 0 {
+		t.Fatalf("a dry run said %q and removed %v", out, d.tools.removed)
+	}
 
 	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
 		t.Fatal(err)
 	}
 
-	if !slices.Contains(d.tools.removed, orphan) || slices.Contains(d.tools.removed, recorded) {
-		t.Fatalf("the reap removed %v, want the unrecorded image alone", d.tools.removed)
+	// THE OLDER UNRECORDED IMAGE GOES; the recorded one, one NEWER than anything recorded
+	// (a state directory restored from before the pull that made it), and one whose
+	// name cannot be told stay.
+	if !slices.Equal(d.tools.removed, []string{orphan}) {
+		t.Fatalf("the reap removed %v, want the older unrecorded image alone", d.tools.removed)
+	}
+}
+
+// orphanLabels are the labels a pull of this deployment gives an image of generation.
+func orphanLabels(id, generation string) map[string]map[string]string {
+	return map[string]map[string]string{id: {
+		labelImageDeployment: acceptanceDeployment, labelImageName: "ubuntu-2404-x64", labelImageGeneration: generation,
+	}}
+}
+
+// A REAP REMOVES WHAT A KILLED PULL'S CONTAINERS PIN, containers first, since docker will
+// not remove an image a container uses; a dry run says so and removes neither.
+func TestADockerReapRemovesAbandonedContainersBeforeTheirImages(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261122060004", time.Now(), nil)
+
+	orphan := "sha256:" + strings.Repeat("9", 64)
+	d.tools.labelledImages = []string{orphan}
+	d.tools.imageLabels = orphanLabels(orphan, "g20261101060001")
+	d.tools.leftContainers = map[string][]string{labelCompletion: {"billetcomplete-killed"}}
+
+	out := capture(t, func() {
+		if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath, "--dry-run"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	if !strings.Contains(out, "would remove billetcomplete-killed") || slices.Contains(d.tools.calls, "rm billetcomplete") {
+		t.Fatalf("a dry run said %q and did %v", out, d.tools.calls)
+	}
+
+	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath}); err != nil {
+		t.Fatal(err)
+	}
+
+	rm, rmi := slices.Index(d.tools.calls, "rm billetcomplete"), slices.Index(d.tools.calls, "rmi "+orphan)
+	if rm < 0 || rmi < 0 || rm > rmi {
+		t.Fatalf("the reap did %v, want the container removed before the image it pins", d.tools.calls)
 	}
 }

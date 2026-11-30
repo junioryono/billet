@@ -294,11 +294,11 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 		}
 	}()
 
-	if err := sweepPullContainers(ctx, env, tools, deployment); err != nil {
-		return err
+	if err := sweepPullContainers(ctx, env, tools, deployment, false); err != nil {
+		return fmt.Errorf("billet images pull: %w", err)
 	}
 
-	sweepUnrecordedImages(ctx, env, tools, cfg, deployment)
+	sweepUnrecordedImages(ctx, env, tools, cfg, deployment, false)
 
 	for _, name := range names {
 		if err := pullDockerImage(ctx, env, cfg, tools, deployment, name, accepted, opts); err != nil {
@@ -312,18 +312,26 @@ func pullDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, imag
 // sweepPullContainers removes the completion and probe containers an earlier pull of
 // this deployment left, under the lock that pull held, so none is mistaken for one of
 // this pull's.
-func sweepPullContainers(ctx context.Context, env cli.Env, tools containerTools, deployment string) error {
+func sweepPullContainers(ctx context.Context, env cli.Env, tools containerTools, deployment string,
+	dryRun bool,
+) error {
 	for _, label := range []string{labelCompletion, labelProbe} {
 		names, err := tools.ContainersLabelled(ctx, label, deployment)
 		if err != nil {
-			return fmt.Errorf("billet images pull: could not list the containers an earlier pull may "+
+			return fmt.Errorf("could not list the containers an earlier pull may "+
 				"have left: %w", err)
 		}
 
 		for _, name := range names {
+			if dryRun {
+				fmt.Fprintf(env.Stdout, "would remove %s, which an earlier pull left\n", name)
+
+				continue
+			}
+
 			gone, err := tools.RemoveContainer(ctx, name)
 			if err != nil || !gone {
-				return fmt.Errorf("billet images pull: %s, left by an earlier pull, could not be "+
+				return fmt.Errorf("%s, left by an earlier pull, could not be "+
 					"removed: %w", name, errors.Join(err, errors.New("not proved gone")))
 			}
 
@@ -336,12 +344,17 @@ func sweepPullContainers(ctx context.Context, env cli.Env, tools containerTools,
 
 // sweepUnrecordedImages removes every image this deployment's pulls made that its
 // record does not name: what a pull killed between its import and its record left,
-// about forty gigabytes each, which nothing else would ever find. Under the record's
+// about seventy gigabytes each, which nothing else would ever find. Under the record's
 // lock, which every pull holds from before its import to after its record, so an image
 // a pull is still making is never taken. docker refuses one a container uses, which is
 // left for the next sweep. REPORTED, NEVER FATAL: it is housekeeping.
+//
+// AN UNRECORDED IMAGE NEWER THAN THE NEWEST RECORDED OF ITS NAME IS SPARED: a state
+// directory restored from a backup older than the last pull has a record that does not
+// name the image every launch was running, and removing that would cost a pull. It is
+// left to a reap, which judges it only once the record moves past it.
 func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTools, cfg *config.Config,
-	deployment string,
+	deployment string, dryRun bool,
 ) {
 	rec, ok, err := containerimage.Read(cfg.Node.StateDir)
 	if err != nil {
@@ -371,6 +384,31 @@ func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTool
 			continue
 		}
 
+		// ITS NAME AND GENERATION FROM ITS OWN LABELS; one that cannot be read is kept,
+		// since could-not-tell is not "older".
+		got, err := tools.Inspect(ctx, id)
+		if err != nil {
+			fmt.Fprintf(env.Stdout, "warning: %s, made by an earlier pull and never recorded, was kept: "+
+				"its labels could not be read: %v\n", shortID(id), err)
+
+			continue
+		}
+
+		if newest, found := rec.Newest(got.Labels[labelImageName]); ok && rec.Deployment == deployment &&
+			(!found || got.Labels[labelImageGeneration] > newest.Generation) {
+			fmt.Fprintf(env.Stdout, "kept %s, made by a pull this node's record does not name and newer than "+
+				"anything it does (a restored state directory?); a reap removes it once a newer one is "+
+				"recorded\n", shortID(id))
+
+			continue
+		}
+
+		if dryRun {
+			fmt.Fprintf(env.Stdout, "would remove %s, made by an earlier pull and never recorded\n", shortID(id))
+
+			continue
+		}
+
 		if gone, err := tools.RemoveImage(ctx, id); err != nil || !gone {
 			fmt.Fprintf(env.Stdout, "warning: %s, made by an earlier pull and never recorded, was not "+
 				"removed: %v\n", shortID(id), err)
@@ -389,6 +427,18 @@ func sweepUnrecordedImages(ctx context.Context, env cli.Env, tools containerTool
 func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools containerTools,
 	deployment, name string, accepted []config.ImageComponent, opts dockerPullOptions,
 ) error {
+	generation := ceph.GenerationPrefix + pullNow().UTC().Format(ceph.GenerationLayout)
+
+	// A GENERATION IS NEWER THAN EVERY ONE RECORDED, or a clock that stepped back would
+	// move a recorded image's tag onto this one and leave the recorded image to a prune.
+	// Asked before anything is fetched.
+	if rec, ok, err := containerimage.Read(cfg.Node.StateDir); err != nil {
+		return fmt.Errorf("billet images pull: %w", err)
+	} else if newest, found := rec.Newest(name); ok && found && newest.Generation >= generation {
+		return fmt.Errorf("billet images pull: this host's clock says %s, which is not after %s@%s, the "+
+			"newest recorded; nothing was made", generation, name, newest.Generation)
+	}
+
 	manifest, dir, cleanup, err := stageImage(ctx, env, cfg, opts.stage)
 	if err != nil {
 		return err
@@ -420,16 +470,6 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 	}
 
 	plan := planCompletion(manifest, accepted)
-	generation := ceph.GenerationPrefix + pullNow().UTC().Format(ceph.GenerationLayout)
-
-	// A GENERATION IS NEWER THAN EVERY ONE RECORDED, or a clock that stepped back would
-	// move a recorded image's tag onto this one and leave the recorded image to a prune.
-	if rec, ok, err := containerimage.Read(cfg.Node.StateDir); err != nil {
-		return fmt.Errorf("billet images pull: %w", err)
-	} else if newest, found := rec.Newest(name); ok && found && newest.Generation >= generation {
-		return fmt.Errorf("billet images pull: this host's clock says %s, which is not after %s@%s, the "+
-			"newest recorded; nothing was made", generation, name, newest.Generation)
-	}
 	tag := fmt.Sprintf("billet.invalid/%s/%s:%s", deployment, name, generation)
 	labels := map[string]string{
 		labelImageDeployment: deployment,
@@ -447,9 +487,14 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 		}
 
 		for _, ref := range made {
-			if gone, rmErr := tools.RemoveImage(context.WithoutCancel(ctx), ref); rmErr != nil || !gone {
+			rctx, cancel := cleanupContext(ctx)
+			gone, rmErr := tools.RemoveImage(rctx, ref)
+
+			cancel()
+
+			if rmErr != nil || !gone {
 				fmt.Fprintf(env.Stdout, "warning: %s, which this pull made and did not record, was not "+
-					"removed: %v\n", ref, rmErr)
+					"removed, and the next pull or reap sweeps it: %v\n", ref, rmErr)
 			}
 		}
 	}()
@@ -496,7 +541,12 @@ func pullDockerImage(ctx context.Context, env cli.Env, cfg *config.Config, tools
 		// THE BASE GOES ONCE THE COMPLETED IMAGE STANDS ON ITS OWN, which a flattened
 		// import does; one that would not go stays among what this pull made, and the
 		// next pull's sweep takes it if this one cannot.
-		if gone, err := tools.RemoveImage(context.WithoutCancel(ctx), importTag); err == nil && gone {
+		rctx, cancel := cleanupContext(ctx)
+		gone, err := tools.RemoveImage(rctx, importTag)
+
+		cancel()
+
+		if err == nil && gone {
 			made = slices.DeleteFunc(made, func(ref string) bool { return ref == importTag })
 		} else {
 			fmt.Fprintf(env.Stdout, "warning: the base image %s was not removed: %v\n", importTag, err)
@@ -602,7 +652,7 @@ func importRootfs(ctx context.Context, env cli.Env, tools containerTools, raw, d
 
 	imageEnv, id, err := mountAndImport(ctx, env, tools, raw, mnt, labels, tag)
 
-	uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	uctx, cancel := cleanupContext(ctx)
 	defer cancel()
 
 	// A MOUNT THAT WOULD NOT COME DOWN FAILS THE PULL: it holds the raw image, which its
@@ -836,7 +886,7 @@ func probeContainerImage(ctx context.Context, env cli.Env, tools containerTools,
 		"--entrypoint", "/bin/bash", id, "-c", probeScript,
 	}, 4<<10)
 
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	rctx, cancel := cleanupContext(ctx)
 	defer cancel()
 
 	if gone, err := tools.RemoveContainer(rctx, name); err != nil || !gone {
@@ -936,7 +986,7 @@ func completeInContainer(ctx context.Context, env cli.Env, cfg *config.Config, t
 	// THE COMPLETER'S STATUS DECIDES NOTHING (completion contract 1); its report does.
 	// A run cut off by its bound, though, left a container that may still be writing.
 	removeCompletion := func() error {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		rctx, cancel := cleanupContext(ctx)
 		defer cancel()
 
 		gone, err := tools.RemoveContainer(rctx, name)
@@ -1000,7 +1050,10 @@ func completeInContainer(ctx context.Context, env cli.Env, cfg *config.Config, t
 }
 
 func removeImageQuietly(ctx context.Context, tools containerTools, ref string) error {
-	if gone, err := tools.RemoveImage(context.WithoutCancel(ctx), ref); err != nil || !gone {
+	rctx, cancel := cleanupContext(ctx)
+	defer cancel()
+
+	if gone, err := tools.RemoveImage(rctx, ref); err != nil || !gone {
 		return fmt.Errorf("%s was not removed: %w", ref, err)
 	}
 

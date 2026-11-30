@@ -32,6 +32,17 @@ const toolWaitDelay = 10 * time.Second
 // maxToolStderr is how much of a host tool's own diagnostics an error carries.
 const maxToolStderr = 2 << 10
 
+// cleanupWait bounds what a pull owes the host on its way out (removing an image or a
+// container it made, taking down a mount), so a daemon that will not answer never keeps
+// the mount and the record's lock.
+var cleanupWait = 2 * time.Minute
+
+// cleanupContext is a context for that cleanup: not ended by the pull's own, which may
+// be what is being cleaned up after, and bounded.
+func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), cleanupWait)
+}
+
 // imageIDPattern is what `docker import` answers.
 var imageIDPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
@@ -43,6 +54,10 @@ func (h hostContainerTools) command(ctx context.Context, name string, args ...st
 	// made, the image's environment it parsed and checked, and fixed flags. No shell.
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.WaitDelay = toolWaitDelay
+
+	// IN THE C LOCALE, because a few answers are read by their words (umount's "not
+	// mounted"), and util-linux translates them for a service whose LANG is not English.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 
 	return cmd
 }
@@ -103,15 +118,29 @@ func (h hostContainerTools) MountReadOnly(ctx context.Context, raw, dir string) 
 
 func (h hostContainerTools) Unmount(ctx context.Context, dir string) error {
 	// THE LOOP DEVICE GOES WITH IT: mount(8) sets autoclear on a device it attached.
-	_, err := h.run(h.command(ctx, "umount", dir), 0, true)
+	cmd := h.command(ctx, "umount", dir)
 
-	// NOTHING MOUNTED IS NOTHING TO UNDO, which a mount that failed before it mounted
-	// leaves; umount(8) says so in these words.
-	if err != nil && strings.Contains(err.Error(), "not mounted") {
+	var stderr boundedBuffer
+
+	stderr.limit = maxToolStderr
+	stderr.truncate = true
+	cmd.Stderr = &stderr
+
+	err := cmd.Run()
+	if err == nil {
 		return nil
 	}
 
-	return err
+	// NOTHING MOUNTED IS NOTHING TO UNDO, which a mount that failed before it mounted
+	// leaves. Judged by how umount(8)'s own diagnostic ENDS, in the C locale, never by a
+	// search of it: it names the path, and a path holding the words would read a busy
+	// mount as gone.
+	said := strings.TrimSpace(stderr.String())
+	if strings.HasSuffix(said, ": not mounted.") || strings.HasSuffix(said, ": not mounted") {
+		return nil
+	}
+
+	return fmt.Errorf("umount %s: %w: %s", dir, err, said)
 }
 
 func (h hostContainerTools) Import(ctx context.Context, root string, excludes, changes []string,
@@ -223,8 +252,13 @@ func (h hostContainerTools) pipeIntoImport(ctx context.Context, producer *exec.C
 	if prodErr != nil || consErr != nil {
 		// WHATEVER THE IMPORT MADE OF A PART IS REMOVED, by the tag it was given, even
 		// when docker failed: the daemon may have committed the image before the CLI
-		// could say so. An image that was never made is proof enough.
-		if gone, rmErr := h.RemoveImage(context.WithoutCancel(ctx), tag); rmErr != nil || !gone {
+		// could say so. An image that was never made is proof enough. BOUNDED: a daemon
+		// that will not answer must not keep the mount and the lock; an image left is
+		// labelled, and the next sweep takes it.
+		rctx, cancel := cleanupContext(ctx)
+		defer cancel()
+
+		if gone, rmErr := h.RemoveImage(rctx, tag); rmErr != nil || !gone {
 			prodErr = errors.Join(prodErr, fmt.Errorf("and whatever docker imported as %s was not "+
 				"removed: %w", tag, rmErr))
 		}
@@ -233,7 +267,10 @@ func (h hostContainerTools) pipeIntoImport(ctx context.Context, producer *exec.C
 	}
 
 	if !imageIDPattern.MatchString(id) {
-		_, rmErr := h.RemoveImage(context.WithoutCancel(ctx), tag)
+		rctx, cancel := cleanupContext(ctx)
+		defer cancel()
+
+		_, rmErr := h.RemoveImage(rctx, tag)
 
 		return "", errors.Join(errors.New("docker import did not answer with an image id"), rmErr)
 	}
