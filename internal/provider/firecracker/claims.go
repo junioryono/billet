@@ -13,7 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/config"
-	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // A microVM needs things that are scarce on a host rather than derivable from its
@@ -213,14 +212,16 @@ func (p *Provider) reapClaim(claim string) bool {
 		return false
 	}
 
-	// A DEVICE INDEX WHOSE WORKSPACE VETH IS STILL THERE IS NOT FREE, jail or no jail: a
-	// teardown that could not prove bw-<index> its own kept the claim so the index is not
-	// handed to a launch that would collide with it, and reaping it here would undo that.
-	// A veth billet cannot judge keeps it too.
+	// A DEVICE INDEX WHOSE WORKSPACE VETH IS STILL THERE IS NOT FREE, jail or no jail,
+	// under its own name or its pending one: a teardown that could not prove it its own
+	// kept the claim so the index is not handed to a launch that would collide with it,
+	// and reaping it here would undo that. A veth billet cannot judge keeps it too.
 	if filepath.Dir(claim) == p.claimsDir("taps") {
 		if index, err := tapIndex(filepath.Base(claim)); err == nil {
-			if _, present, err := p.linkAlias(workspacenet.LinkPrefix + strconv.Itoa(index)); err != nil || present {
-				return false
+			for _, link := range workspaceLinkNames(index) {
+				if _, present, err := p.linkAlias(link); err != nil || present {
+					return false
+				}
 			}
 		}
 	}

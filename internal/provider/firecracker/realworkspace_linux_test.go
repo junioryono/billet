@@ -185,6 +185,18 @@ func TestRealFirecrackerRestoresForksIntoNamespacesOfTheirOwn(t *testing.T) {
 		if links[i], err = workspacenet.LinkFor(p.pool, mustTapIndex(t, res.Tap)); err != nil {
 			t.Fatal(err)
 		}
+
+		// ITS ALIAS CAME THROUGH THE RENAME FROM ITS PENDING NAME, and nothing is left
+		// under that name.
+		if alias, present, err := sysLinkAlias(links[i].Host); err != nil || !present ||
+			alias != workspacenet.LinkAlias(names[i]) {
+			t.Errorf("%s carries the alias %q (present %v, %v), want %q", links[i].Host, alias, present, err,
+				workspacenet.LinkAlias(names[i]))
+		}
+
+		if _, present, err := sysLinkAlias(links[i].Pending); err != nil || present {
+			t.Errorf("%s is still on the host (%v)", links[i].Pending, err)
+		}
 	}
 
 	// THE RELAY REACHES EACH FORK'S PREVIEW PORT, the same address in each, through its
@@ -541,7 +553,7 @@ func removeWorkspaceTables(t *testing.T) {
 	}
 
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) {
+		if strings.HasPrefix(e.Name(), workspacenet.LinkPrefix) || strings.HasPrefix(e.Name(), workspacenet.PendingPrefix) {
 			t.Logf("a workspace veth %s is still on the host, so its tables stay", e.Name())
 
 			return

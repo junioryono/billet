@@ -43,6 +43,8 @@ type workspaceHost struct {
 	routes string
 	// rules is what `ip -4 -j rule show` lists; empty lists a host's three defaults.
 	rules string
+	// peer is the name of the host's end of the veth last made, as it is now.
+	peer string
 	// kernel is the egress host's fake nft, which holds what the lists did.
 	kernel *egressKernel
 }
@@ -153,7 +155,12 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 			}
 
 			w.aliases[link] = ""
+			w.peer = link
 			w.events = append(w.events, "veth")
+		case bin == ipBinary && inside && slices.Equal(args, []string{"link", "del", "dev", workspacenet.Uplink}):
+			// THE NAMESPACE'S END TAKES THE HOST'S WITH IT, whatever that is named by now.
+			delete(w.aliases, w.peer)
+			w.events = append(w.events, "unmake "+w.peer)
 		case bin == ipBinary && inside && args[0] == "tuntap":
 			w.events = append(w.events, "tap")
 		case bin == ipBinary && !inside && len(args) == 6 && args[1] == "set" && args[4] == "alias":
@@ -167,6 +174,10 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 
 			w.aliases[args[5]] = w.aliases[args[3]]
 			delete(w.aliases, args[3])
+
+			if w.peer == args[3] {
+				w.peer = args[5]
+			}
 			w.events = append(w.events, "rename "+args[5])
 		case bin == ipBinary && !inside && len(args) == 4 && args[0] == "link" && args[1] == "del":
 			delete(w.aliases, args[3])
@@ -234,13 +245,25 @@ type fakeNS struct {
 	conns    []*idleConn
 	// onClose sees the namespace let go, which is where a test records when.
 	onClose func()
+	// id is the namespace's identity, apart from its path as a real one's is: two
+	// handles on one namespace have different paths. Zero gives one of its own.
+	id uint64
+	// idErr fails a read of its identity.
+	idErr error
 }
 
 func (n *fakeNS) Path() string { return n.path }
 
-// Inode is the namespace's identity: its path's, so two fakes with one path are one
-// namespace.
+// Inode is the namespace's identity: id, or one of its own derived from its path.
 func (n *fakeNS) Inode() (uint64, error) {
+	if n.idErr != nil {
+		return 0, n.idErr
+	}
+
+	if n.id != 0 {
+		return n.id, nil
+	}
+
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(n.path))
 
@@ -353,7 +376,7 @@ func workspaceHarness(t *testing.T) (*harness, *workspaceHost, *fakeNS) {
 
 	h.p.pool = netip.MustParsePrefix("127.0.0.0/18")
 	h.p.createNS = func() (netNamespace, error) { return ns, nil }
-	h.p.openHostNS = func() (netNamespace, error) { return &fakeNS{path: "/proc/4242/fd/3"}, nil }
+	h.p.openHostNS = func() (netNamespace, error) { return &fakeNS{path: "/proc/4242/fd/3", id: hostNamespaceID}, nil }
 	h.p.linkAlias = w.linkAlias
 	h.p.bridgeAddress = func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }
 
@@ -1027,6 +1050,9 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 	}
 }
 
+// hostNamespaceID is the identity of the fake host's own network namespace.
+const hostNamespaceID = 0x4242
+
 // defaultRules is a host's three rules of its own, as `ip -4 -j rule show` lists them.
 const defaultRules = `[{"priority":0,"src":"all","table":"local"},{"priority":32766,"src":"all","table":"main"},` +
 	`{"priority":32767,"src":"all","table":"default"}]`
@@ -1048,11 +1074,19 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 			`{"priority":32766,"src":"all","table":"main"}]`
 		// The same rule for an address this host does not hold.
 		perOther = `[{"priority":10001,"src":"192.0.2.7","table":"10001"},{"priority":32766,"src":"all","table":"main"}]`
+		// The per-card rule and a main lookup as systemd-networkd writes them, which ip
+		// lists with the protocol that put them there (iproute2 6.1.0, 2026-11-30).
+		networkd = `[{"priority":10001,"src":"10.0.1.5","table":"10001","protocol":"static"},` +
+			`{"priority":20000,"src":"all","table":"main","suppress_prefixlen":0,"protocol":"static"},` +
+			`{"priority":20001,"src":"all","table":"20001","protocol":"static"},{"priority":32766,"src":"all","table":"main"}]`
 		// A mesh's table, looked in for every packet before the main one.
 		mesh = `[{"priority":5270,"src":"all","table":"52"},{"priority":32766,"src":"all","table":"main"}]`
-		// A VRF's table, which only its devices reach: ip lists its rule with no table
-		// (iproute2 6.1.0, 2026-11-30).
+		// A VRF's rule (ip lists it with no table, iproute2 6.1.0, 2026-11-30): its table is
+		// looked in for a reply arriving on a VRF's device, so it is could-not-tell.
 		vrf = `[{"priority":1000,"src":"all","l3mdev":null},{"priority":32766,"src":"all","table":"main"}]`
+		// A goto on a rule that names a table too, which the kernel follows all the same.
+		gotoWithTable = `[{"priority":100,"src":"all","table":"main","goto":300},` +
+			`{"priority":200,"src":"all","table":"main"},{"priority":300,"src":"all","table":"100"}]`
 		// A main lookup that sets a /30 aside decides nothing for a veth.
 		suppressed = `[{"priority":100,"src":"all","table":"main","suppress_prefixlen":30},` +
 			`{"priority":200,"src":"all","table":"100"},{"priority":32766,"src":"all","table":"main"}]`
@@ -1097,19 +1131,23 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		"a veth's route past its /30": {`[{"dst":"10.77.8.0/24","dev":"bw-1"}]`, "", "shadow"},
 		"a device named like a veth":  {`[{"dst":"10.77.0.4/30","dev":"bw-vpn"}]`, "", "shadow"},
 		// A CATCH-ALL IN ANOTHER TABLE, by the rules that look in it.
-		"wg-quick's full tunnel":            {`[{"dst":"default","dev":"wg0","table":"51820"}]`, wgQuick, ""},
-		"a card's table, by its address":    {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perCard, ""},
-		"a table by an address not held":    {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perOther, "before"},
+		"wg-quick's full tunnel":         {`[{"dst":"default","dev":"wg0","table":"51820"}]`, wgQuick, ""},
+		"a card's table, by its address": {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perCard, ""},
+		"a table by an address not held": {`[{"dst":"default","dev":"ens6","table":"10001"}]`, perOther, "before"},
+		"networkd's rules": {
+			`[{"dst":"default","dev":"ens6","table":"10001"},{"dst":"default","dev":"wg0","table":"20001"}]`, networkd, "",
+		},
 		"a mesh's exit, ahead of main":      {`[{"dst":"default","dev":"tailscale0","table":"52"}]`, mesh, "before"},
 		"a VPN's catch-all ahead of main":   {`[{"dst":"0.0.0.0/1","dev":"tun0","table":"52"}]`, mesh, "before"},
-		"a VRF's default":                   {`[{"dst":"default","dev":"vrf0","table":"10"}]`, vrf, ""},
+		"a VRF's default":                   {`[{"dst":"default","dev":"vrf0","table":"10"}]`, vrf, "(l3mdev)"},
 		"a main lookup setting a /30 aside": {`[{"dst":"default","dev":"eth1","table":"100"}]`, suppressed, "before"},
 		"an unknown selector":               {`[{"dst":"default","dev":"eth1","table":"100"}]`, unknown, "before"},
 		"through a device named like a veth": {
 			`[{"dst":"default","dev":"bw-vpn","table":"52"}]`, mesh, "before",
 		},
-		"a goto ahead of main": {`[{"dst":"default","dev":"eth1","table":"100"}]`, gotoAhead, "not one this can follow"},
-		"a goto after main":    {`[{"dst":"default","dev":"eth1","table":"100"}]`, gotoAfter, ""},
+		"a goto ahead of main":  {`[{"dst":"default","dev":"eth1","table":"100"}]`, gotoAhead, "(goto)"},
+		"a goto naming a table": {`[{"dst":"default","dev":"eth1","table":"100"}]`, gotoWithTable, "(goto)"},
+		"a goto after main":     {`[{"dst":"default","dev":"eth1","table":"100"}]`, gotoAfter, ""},
 		"an action ahead of main": {
 			`[{"dst":"default","dev":"eth1","table":"100"}]`,
 			`[{"priority":500,"src":"198.51.100.0","srclen":24,"action":"unreachable"},` +
@@ -1418,29 +1456,66 @@ func TestALaunchThatFailsAfterItsNamespaceUnwindsIt(t *testing.T) {
 	}
 }
 
-// A VETH NAME SOMEBODY ELSE HOLDS IS LEFT ALONE: the launch is refused as a taken device,
-// nothing under that name is deleted, and the index stays claimed so the next launch is not
-// handed it.
+// A VETH NAME SOMEBODY ELSE HOLDS IS LEFT ALONE, its own or its pending one: the launch is
+// refused as a taken device, nothing under that name is deleted, what the launch made
+// under the pending name is unmade at once and the namespace let go, and the index stays
+// claimed, past the reaper too, so the next launch is not handed it until the device is
+// gone.
 func TestAVethNameSomebodyElseHoldsIsLeftAlone(t *testing.T) {
 	t.Parallel()
 
-	h, w, _ := workspaceHarness(t)
-	want := publishWorkspaceGolden(t, h)
+	for held, made := range map[string]string{"bw-0": "bwp-0", "bwp-0": ""} {
+		t.Run(held, func(t *testing.T) {
+			t.Parallel()
 
-	w.mu.Lock()
-	w.aliases["bw-0"] = "somebody's own device"
-	w.mu.Unlock()
+			h, w, ns := workspaceHarness(t)
+			want := publishWorkspaceGolden(t, h)
 
-	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); !errors.Is(err, errTapTaken) {
-		t.Fatalf("Restore = %v, want a taken device", err)
-	}
+			w.mu.Lock()
+			w.aliases[held] = "somebody's own device"
+			w.mu.Unlock()
 
-	if w.at("del bw-0") >= 0 {
-		t.Errorf("a veth somebody else holds was deleted: %q", w.events)
-	}
+			if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); !errors.Is(err, errTapTaken) {
+				t.Fatalf("Restore = %v, want a taken device", err)
+			}
 
-	if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); err != nil {
-		t.Errorf("the index of a taken veth name was given back: %v", err)
+			if w.at("del "+held) >= 0 {
+				t.Errorf("a device somebody else holds was deleted: %q", w.events)
+			}
+
+			if closed, _, _, _ := ns.state(); !closed {
+				t.Error("the namespace of a launch refused a taken device is still held")
+			}
+
+			claim := filepath.Join(h.p.claimsDir("taps"), "bt-0")
+			if _, err := os.Stat(claim); err != nil {
+				t.Fatalf("the index of a taken veth name was given back: %v", err)
+			}
+
+			// WHAT THE LAUNCH MADE UNDER THE PENDING NAME IS UNMADE AT ONCE, from inside its
+			// namespace, not left for the kernel's cleanup of a namespace let go.
+			if made != "" {
+				w.mu.Lock()
+				_, left := w.aliases[made]
+				w.mu.Unlock()
+
+				if left || w.at("unmake "+made) < 0 {
+					t.Errorf("the launch's own %s was left (%v): %q", made, left, w.events)
+				}
+			}
+
+			if h.p.reapClaim(claim) {
+				t.Fatal("the reaper gave back the index of a device somebody else holds")
+			}
+
+			w.mu.Lock()
+			delete(w.aliases, held)
+			w.mu.Unlock()
+
+			if !h.p.reapClaim(claim) {
+				t.Error("the index was not reaped once the device had gone")
+			}
+		})
 	}
 }
 
@@ -1811,7 +1886,13 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 
 	h.p.workspaces.get(theInstance).ready.Store(false)
 
-	vmms := &fakeNS{path: "/proc/77/ns/net"}
+	// THE VMM'S NAMESPACE IS THE ONE HELD, opened under another path as a real one is.
+	heldID, err := held.Inode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vmms := &fakeNS{path: "/proc/77/ns/net", id: heldID}
 	h.p.openNS = func(int) (netNamespace, error) { return vmms, nil }
 
 	h.p.pidOwner = func(int, string) (bool, error) { return false, nil }
@@ -1823,17 +1904,26 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
 
 	// A PID PROVED WHOSE NAMESPACE IS THE HOST'S, a jailer not yet in --netns, is not a
-	// workspace's: the golden's address there is a bridge guest's.
-	hosts := &fakeNS{path: "/proc/4242/fd/3"}
-	h.p.openNS = func(int) (netNamespace, error) { return hosts, nil }
+	// workspace's: the golden's address there is a bridge guest's. The host's by its
+	// identity, opened under another path as a real one is; and one whose identity cannot
+	// be read is refused too. AND ONE THAT IS ANOTHER WORKSPACE'S, where the golden's
+	// address is that workspace's guest: a namespace held is proved the VMM's.
+	for says, other := range map[string]*fakeNS{
+		"host's network namespace": {path: "/proc/77/ns/net", id: hostNamespaceID},
+		"could not tell":           {path: "/proc/77/ns/net", idErr: errors.New("bad file descriptor")},
+		"other than the one held":  {path: "/proc/78/ns/net", id: heldID + 1},
+	} {
+		h.p.openNS = func(int) (netNamespace, error) { return other, nil }
 
-	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrWorkspaceNotReady) ||
-		!strings.Contains(err.Error(), "host's network namespace") {
-		t.Fatalf("DialWorkspace into the host's namespace = %v, want not ready", err)
-	}
+		if _, err := h.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err,
+			provider.ErrWorkspaceNotReady) || !strings.Contains(err.Error(), says) {
+			t.Fatalf("DialWorkspace into a namespace (%s) = %v, want not ready", says, err)
+		}
 
-	if closed, _, dialed, _ := hosts.state(); len(dialed) != 0 || !closed {
-		t.Errorf("the host's namespace was dialled %v and closed %v; want never dialled, and let go", dialed, closed)
+		if closed, _, dialed, _ := other.state(); len(dialed) != 0 || !closed {
+			t.Errorf("%s: the namespace was dialled %v and closed %v; want never dialled, and let go", says, dialed,
+				closed)
+		}
 	}
 
 	h.p.openNS = func(int) (netNamespace, error) { return vmms, nil }
@@ -1851,5 +1941,42 @@ func TestAWorkspaceNotMarkedReadyIsDialledOnItsVMMsProof(t *testing.T) {
 
 	if _, _, dialed, _ := held.state(); len(dialed) != 0 {
 		t.Errorf("the namespace not marked ready was dialled %v", dialed)
+	}
+}
+
+// A TEARDOWN JUDGES THE PENDING NAME AS IT JUDGES THE VETH'S: one carrying this microVM's
+// alias is deleted, somebody else's is left and keeps the index, and one that cannot be
+// read deletes nothing and keeps it.
+func TestATeardownJudgesThePendingNameToo(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		alias            string
+		aliasErr         error
+		deleted, claimed bool
+	}{
+		"this microVM's":     {alias: workspacenet.LinkAlias(theInstance), deleted: true},
+		"somebody else's":    {alias: "somebody's own device", claimed: true},
+		"one it cannot read": {aliasErr: errors.New("permission denied"), claimed: true},
+	} {
+		h, w, _ := workspaceHarness(t)
+
+		w.mu.Lock()
+		w.aliases["bwp-0"] = tc.alias
+		w.aliasErr = tc.aliasErr
+		w.mu.Unlock()
+
+		keep, err := h.p.removeWorkspaceLink(t.Context(), "bt-0", theInstance)
+		if (err != nil) != (tc.aliasErr != nil) {
+			t.Errorf("%s: removeWorkspaceLink = %v", name, err)
+		}
+
+		if deleted := w.at("del bwp-0") >= 0; deleted != tc.deleted {
+			t.Errorf("%s: deleted %v, want %v: %q", name, deleted, tc.deleted, w.events)
+		}
+
+		if claimed := keep.Tap != ""; claimed != tc.claimed {
+			t.Errorf("%s: kept the index %v, want %v", name, claimed, tc.claimed)
+		}
 	}
 }
