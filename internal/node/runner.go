@@ -62,6 +62,18 @@ type trustedRunnerGroupValidator interface {
 	ValidateTrustedRunnerGroup(ctx context.Context, tier, group string, wantWorkflows []string) error
 }
 
+// wireVersioned is a registration source across the node wire, which reports the
+// version it negotiated with the plane that mints.
+type wireVersioned interface {
+	WireVersion() int
+}
+
+// privatePoolValidator is a registration source that mints in this process, and
+// so proves a container pool private itself (ADR-034).
+type privatePoolValidator interface {
+	ValidatePrivatePool(ctx context.Context, tier, group string) error
+}
+
 // Set is the part of a scale set this package needs.
 type Set struct {
 	ID   int
@@ -441,6 +453,16 @@ func (r *Runner) Launch(
 
 	if err := r.provider.Accepts(trust); err != nil {
 		return fmt.Errorf("node: %w", err)
+	}
+
+	// A CONTAINER RUNS UNTRUSTED WORK ONLY FOR A PLANE THAT PROVES THE POOL
+	// PRIVATE before it mints (ADR-034). An older plane mints without asking, so
+	// below VersionPrivatePool, or where the version cannot be told, this node
+	// refuses before anything is minted.
+	if trust == provider.TrustUntrusted && r.provider.Kind() == config.ProviderDocker {
+		if err := r.privatePoolMinted(ctx, tier.Label, tier.RunnerGroup); err != nil {
+			return err
+		}
 	}
 
 	// ASKED HERE FOR ACCEPTS' REASON: a list this host cannot apply is refused before
@@ -2015,4 +2037,31 @@ func guestCachesFor(spec *config.CacheSpec) []provider.GuestCache {
 	}
 
 	return caches
+}
+
+// privatePoolMinted refuses unless the registration this launch is about to ask
+// for will be minted only for a pool GitHub proves private: by a plane at
+// VersionPrivatePool or later, which proves it before every mint, or by a local
+// source that proves it here.
+func (r *Runner) privatePoolMinted(ctx context.Context, label, group string) error {
+	switch source := r.jit.(type) {
+	case wireVersioned:
+		if v := source.WireVersion(); v < nodeapi.VersionPrivatePool {
+			return fmt.Errorf("node: tier %q is untrusted and this host runs it in a container, and the "+
+				"control plane (wire version %d) does not prove its pool private before it mints; "+
+				"upgrade the control plane to wire version %d", label, v, nodeapi.VersionPrivatePool)
+		}
+
+		return nil
+	case privatePoolValidator:
+		if err := source.ValidatePrivatePool(ctx, label, group); err != nil {
+			return fmt.Errorf("node: tier %q runs untrusted work in a container, and its pool is not "+
+				"proved private: %w", label, err)
+		}
+
+		return nil
+	default:
+		return fmt.Errorf("node: tier %q runs untrusted work in a container, and nothing here can "+
+			"prove its pool private before a registration is minted", label)
+	}
 }

@@ -733,6 +733,14 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 				fmt.Fprintf(env.Stdout, "           runner group UNVERIFIED: %v\n", err)
 				fmt.Fprintf(env.Stdout, "           (GitHub could not answer; this says nothing about the "+
 					"group, and nothing may treat it as a verdict)\n")
+
+				// BUT A CONTAINER POOL NOT PROVED PRIVATE IS ONE THE SERVER REFUSES
+				// (ADR-034), so could-not-tell fails the check here rather than passing
+				// it as advisory.
+				if config.SharesHostKernel(*t) && githubFailure == nil {
+					githubFailure = fmt.Errorf("tier %q runs untrusted work in a container, and GitHub "+
+						"could not be asked whether its pool keeps public repositories out: %w", t.Label, err)
+				}
 			case err != nil:
 				report.github = githubFailed
 				fmt.Fprintf(env.Stdout, "           runner group FAILED: %v\n", err)

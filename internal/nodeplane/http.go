@@ -39,9 +39,10 @@ type trustedRunnerGroupValidator interface {
 }
 
 // privatePoolValidator proves GitHub keeps public repositories out of an
-// untrusted pool a container may serve.
+// untrusted pool a container may serve: the runner group scale set scaleSetID is
+// in, which is the pool the registration joins.
 type privatePoolValidator interface {
-	ValidatePrivatePool(ctx context.Context, group string) error
+	ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error
 }
 
 // JITSet is a scale set, as the wire needs it.
@@ -2372,7 +2373,7 @@ func (h *handler) jitConfig(w http.ResponseWriter, r *http.Request) {
 				"a private pool cannot be verified before registration")
 			return
 		}
-		if err := validator.ValidatePrivatePool(r.Context(), known.RunnerGroup); err != nil {
+		if err := validator.ValidatePrivatePool(r.Context(), known.RunnerGroup, setID); err != nil {
 			h.log.Error("refused a registration for a container pool that is not proved private",
 				"node", r.PathValue("node"), "lease", leaseID, "tier", tier, "error", err)
 			writeErr(w, http.StatusForbidden, nodeapi.CodeRefused,

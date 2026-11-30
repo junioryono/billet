@@ -28,35 +28,34 @@ A box under your desk is the cheapest fast CI you will ever have, and the reason
 
 ## Quick start
 
-One Linux machine with Docker, a GitHub organization you own, and about fifteen minutes. (A personal account is served one repository at a time, with `--repository owner/name`, on a backend that admits untrusted work; the docs say why.)
+One Linux machine with Docker, a GitHub organization you own (or a private repository of yours), and about fifteen minutes.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
 
-billet init --org your-org --runner-group billet-trusted \
-  --workflow 'your-org/your-repo/.github/workflows/ci.yml@refs/heads/main' --config ~/billet.yaml
-billet github-app create --org your-org --config ~/billet.yaml   # creates and installs the App
-billet check --config ~/billet.yaml                              # proves the credential and the config
+billet init --org your-org --accept-shared-kernel --config ~/billet.yaml   # or --repository you/repo
+billet github-app create --org your-org --config ~/billet.yaml             # creates and installs the App, in a browser
+billet check --config ~/billet.yaml                                        # proves the credential and the config
 
 billet server --config ~/billet.yaml   # the control plane; and in a second terminal:
 billet node   --config ~/billet.yaml   # the machine that runs jobs
 ```
 
-Then, in a workflow:
+Then change one line in a workflow:
 
 ```yaml
 jobs:
   build:
-    runs-on: billet-2vcpu
+    runs-on: billet-2vcpu-ubuntu-2404   # was: ubuntu-latest
 ```
 
-The runner group must be workflow-restricted before `init`, and the App is created in a browser. [Get started](https://billet.readthedocs.io/en/latest/getting-started/index.html) walks every step, including the one that costs an hour.
+Pushes and pull requests run on your machine, in a fresh container each. `--accept-shared-kernel` is you agreeing that jobs from your **private** repositories share this machine's kernel; billet checks with GitHub before every job that no public repository can reach these runners. [Get started](https://billet.readthedocs.io/en/latest/getting-started/index.html) walks every step, and what to do when GitHub asks you to confirm access.
 
 ## Deployment shapes
 
 | Goal | Control plane | Compute | Guide |
 |---|---|---|---|
-| Try it on one computer | `billet server` and SQLite on it | Docker on the same machine, trusted workflows only | [Single host with Docker](https://billet.readthedocs.io/en/latest/deploying/single-host-docker.html) |
+| Try it on one computer | `billet server` and SQLite on it | Docker on the same machine, for private repositories | [Single host with Docker](https://billet.readthedocs.io/en/latest/deploying/single-host-docker.html) |
 | One Linux server, real isolation, a persistent cache | on the server | Firecracker guests and a Ceph pool on its disks, converged by Ansible | [A Linux Firecracker host](https://billet.readthedocs.io/en/latest/deploying/linux-firecracker-host.html) |
 | macOS or arm64 Linux jobs on a Mac you own | local, on the Mac, or in AWS | tart VMs on Apple Silicon | [Run jobs on a Mac](https://billet.readthedocs.io/en/latest/deploying/mac-tart.html) |
 | Everything in AWS | a small EC2 instance, SQLite on EBS | one EC2 instance per job | [AWS with EC2](https://billet.readthedocs.io/en/latest/deploying/aws-ec2.html) |
@@ -99,7 +98,7 @@ One binary, two roles. `billet server` creates one GitHub runner scale set per t
 
 ## Security
 
-billet is not a sandbox for untrusted code, and says so. Trust belongs to a runner pool, not to the event that scaled it up: every tier is untrusted unless promoted, and a trusted tier requires a workflow-restricted runner group that billet re-checks against GitHub before every registration it mints. Fork pull requests get arbitrary code execution on your hardware and are admitted only on a backend that is a real boundary with a network of its own; [GitHub's own guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) against self-hosted runners on public repositories applies. The App billet creates holds two permissions (metadata read, organization self-hosted runners read and write; for a repository target, metadata read and repository administration read and write, the only grant GitHub offers for the job) and cannot read your code. One deployment can serve several organizations and repositories, each through its own App. The control plane runs unprivileged; the Linux node runs as root because Firecracker and the Docker socket require it, and the jailer drops every VM to its own uid. Caches are a deliberate cross-job channel, so do not cache secrets. Read [Trust and isolation](https://billet.readthedocs.io/en/latest/concepts/trust-and-isolation.html) before pointing billet at anything. To report a vulnerability, email the maintainer rather than opening an issue.
+billet is not a sandbox for untrusted code, and says so. Trust belongs to a runner pool, not to the event that scaled it up: every tier is untrusted unless promoted, and a trusted tier requires a workflow-restricted runner group that billet re-checks against GitHub before every registration it mints. Fork pull requests get arbitrary code execution on your hardware and are admitted only on a backend that is a real boundary with a network of its own, or, on Docker, when you accept a shared kernel for private repositories, which billet proves with GitHub before every job; [GitHub's own guidance](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access) against self-hosted runners on public repositories applies. The App billet creates holds metadata read and organization self-hosted runners read and write (for a repository target, repository administration read and write, the only grant GitHub offers for the job), plus actions read where a cache's publication needs GitHub's record of a run, and cannot read your code. One deployment can serve several organizations and repositories, each through its own App. The control plane runs unprivileged; the Linux node runs as root because Firecracker and the Docker socket require it, and the jailer drops every VM to its own uid. Caches are a deliberate cross-job channel, so do not cache secrets. Read [Trust and isolation](https://billet.readthedocs.io/en/latest/concepts/trust-and-isolation.html) before pointing billet at anything. To report a vulnerability, email the maintainer rather than opening an issue.
 
 ## Documentation
 

@@ -385,8 +385,12 @@ func TestCheckValidatesATrustedTiersRunnerGroup(t *testing.T) {
 		var checkErr error
 		out := capture(t, func() { _, checkErr = runCheck(t.Context(), processEnv(), checkOptions{configPath: cfgPath}) })
 
-		if checkErr != nil {
-			t.Fatalf("GitHub failing to answer failed the check: %v\n%s", checkErr, out)
+		// THESE TIERS ARE UNTRUSTED DOCKER ONES, whose pool the server refuses to
+		// serve unless GitHub proves it private, so here could-not-tell fails the
+		// check (ADR-034); the later tier still says it was not probed.
+		if checkErr == nil || !strings.Contains(checkErr.Error(), "could not be asked") {
+			t.Fatalf("GitHub failing to answer for a container pool did not fail the check: %v\n%s",
+				checkErr, out)
 		}
 		if strings.Count(out, "runner group UNVERIFIED") != 1 {
 			t.Errorf("want exactly one UNVERIFIED lookup, the first tier's:\n%s", out)

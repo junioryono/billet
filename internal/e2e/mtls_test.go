@@ -331,7 +331,7 @@ func (alwaysMints) RemoveRunner(context.Context, int64, string) error { return n
 
 // ValidatePrivatePool answers that GitHub keeps public repositories out, which
 // an untrusted docker tier needs before every mint (ADR-034).
-func (alwaysMints) ValidatePrivatePool(context.Context, string) error { return nil }
+func (alwaysMints) ValidatePrivatePool(context.Context, string, int) error { return nil }
 
 func (alwaysMints) RecoverRunner(context.Context, string) (nodeplane.JITRunnerRecovery, error) {
 	return nodeplane.JITRunnerRecovery{}, nil

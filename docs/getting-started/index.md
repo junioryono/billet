@@ -1,25 +1,31 @@
 # Get started
 
-billet runs your GitHub Actions jobs on machines you control. This tutorial takes one Linux machine from nothing to a workflow completing on it, using the Docker backend because its only prerequisite is Docker. It takes about fifteen minutes, and roughly a third of that is in a browser.
+billet runs your GitHub Actions jobs on a machine you control. This tutorial takes one Linux machine with Docker from nothing to your existing workflow running on it, and the only change to the workflow is its `runs-on` line. It takes about fifteen minutes.
 
-Every step below was walked on a throwaway Ubuntu 24.04 host against a real organization. Where something is easy to get wrong, the page says so.
+Every step below was walked on 2026-11-30 on a fresh Ubuntu 24.04 machine, against a brand-new organization and against a private repository of a personal account.
 
 ## What you need
 
-- **A GitHub organization you own.** This tutorial uses the Docker backend, which runs only trusted work, and trusted work is a workflow-restricted runner group, which only an organization has. If you are not an owner, an owner has to do the two browser steps. A personal account is served **one repository at a time**, as a repository target (`--repository owner/name`) on a backend that admits untrusted work; [Trust and isolation](../concepts/trust-and-isolation.md) says which, and [ADR-011](../reference/decisions/adr-011-targets-and-repository-scope.md) says why.
-- **A Linux machine with Docker** that you can reach a shell on. A laptop is fine. `billet check` deliberately never touches Docker, so run `docker ps` yourself first: a missing daemon or a socket your user cannot reach only shows up when `billet node` starts.
-- **A browser that can reach the machine's loopback.** App registration completes through a callback on `127.0.0.1`. For a remote machine, forward the port with `ssh -L 8765:127.0.0.1:8765 <host>` and pass `--port 8765` when you create the App. Publishing the port does not work: the callback binds loopback only.
+- **A Linux machine with Docker** that you can reach a shell on. A laptop is fine. Run `docker ps` first: billet does not install Docker, and a daemon your user cannot reach only shows up when `billet node` starts.
+- **A GitHub organization you own, or a private repository of your own.** For an organization you need to be an owner, because you will install a GitHub App on it. A personal account is served one repository at a time.
+- **A browser.** Creating billet's GitHub App happens in a browser and calls back to the machine on `127.0.0.1`. If the machine is remote, forward the port first: `ssh -L 8765:127.0.0.1:8765 <host>`.
 
-## The pages
+## The steps
 
-| Page | Time | What you will have |
+| Step | Time | What you will have |
 |---|---|---|
-| [Installation](installation.md) | 1 min | the `billet` binary |
-| [The GitHub side](github-side.md) | 5 min | a workflow-restricted runner group, and a GitHub App billet created for you |
-| [Your first config](first-config.md) | 2 min | a `billet.yaml` that fits this machine |
-| [Your first job](first-job.md) | 5 min | a workflow that ran on your own hardware |
+| [Install](installation.md) | 1 min | the `billet` binary |
+| [Configure](first-config.md) | 1 min | a `billet.yaml` for this machine |
+| [Connect GitHub](github-side.md) | 3 min | a GitHub App billet created and installed for itself |
+| [Run your first job](first-job.md) | 5 min | your workflow, running on this machine |
 | [Next steps](next-steps.md) | 1 min | where to go for a real deployment |
+
+## What you are agreeing to
+
+This tutorial runs jobs in Docker containers, and a container shares the machine's kernel: a job that escapes its container is root on the machine. billet accepts that only when you say so (`--accept-shared-kernel`), and only for **private** repositories. Before every job it checks with GitHub that no public repository can reach these runners, and refuses the job otherwise. Anyone who can push to one of your private repositories, or open a pull request in it, can run code on this machine, as they could on a GitHub-hosted runner.
+
+When that is not acceptable, two other shapes exist: [a Firecracker host](../deploying/linux-firecracker-host.md) gives every job its own kernel, and a [trusted pool](github-side.md#run-only-workflows-you-list) runs only the workflows you list, on the branches you list.
 
 ## What this is not
 
-A single machine running both roles is the simplest shape and the right place to start. It is not highly available (the machine is the deployment), and jobs run in containers that share the host kernel, which is why the trust restrictions in the GitHub step are not optional. When you outgrow it, [Choose a shape](../deploying/choose-a-shape.md) covers a Firecracker host with real kernel isolation, a control plane on its own machine with nodes dialling in over mTLS, a Mac, and cloud fallback.
+One machine running both of billet's roles is the simplest shape and the right place to start. It is not highly available: the machine is the deployment. When you outgrow it, [Choose a shape](../deploying/choose-a-shape.md) covers a control plane on its own machine with nodes dialling in over mTLS, a Mac, and cloud fallback.

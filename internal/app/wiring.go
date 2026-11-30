@@ -131,7 +131,7 @@ var (
 		ValidatePrivatePool(ctx context.Context, group string) error
 	} = Provisioner{}
 	_ interface {
-		ValidatePrivatePool(ctx context.Context, group string) error
+		ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error
 	} = NodeJIT{}
 	_ server.RunnerInspector = Provisioner{}
 	_ server.RunEvidence     = Provisioner{}
@@ -211,7 +211,7 @@ func (p Provisioner) ValidateTrustedRunnerGroup(ctx context.Context, group strin
 
 // ValidatePrivatePool proves GitHub keeps public repositories out of a pool.
 func (p Provisioner) ValidatePrivatePool(ctx context.Context, group string) error {
-	return p.Client.ValidatePrivatePool(ctx, group)
+	return p.Client.ValidatePrivatePool(ctx, group, 0)
 }
 
 // JITSource adapts the client to what the node needs to mint registrations.
@@ -366,6 +366,12 @@ func (j JITSource) ValidateTrustedRunnerGroup(ctx context.Context, _ string, gro
 	return j.Client.ValidateTrustedRunnerGroup(ctx, group, workflows)
 }
 
+// ValidatePrivatePool proves, immediately before local minting, that GitHub keeps
+// public repositories out of an untrusted container pool (ADR-034).
+func (j JITSource) ValidatePrivatePool(ctx context.Context, _ string, group string) error {
+	return j.Client.ValidatePrivatePool(ctx, group, 0)
+}
+
 // NodeJIT is the same source, shaped for the node wire.
 //
 // TWO SHAPES FOR ONE THING, and the duplication is deliberate. internal/nodeplane
@@ -443,8 +449,8 @@ func (n NodeJIT) ValidateTrustedRunnerGroup(ctx context.Context, group string,
 
 // ValidatePrivatePool proves, immediately before remote minting, that GitHub
 // keeps public repositories out of an untrusted container pool.
-func (n NodeJIT) ValidatePrivatePool(ctx context.Context, group string) error {
-	return n.Client.ValidatePrivatePool(ctx, group)
+func (n NodeJIT) ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error {
+	return n.Client.ValidatePrivatePool(ctx, group, scaleSetID)
 }
 
 // JobsNamed reads whether a run is over and what its jobs of one name are doing.

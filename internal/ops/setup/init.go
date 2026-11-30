@@ -1009,6 +1009,7 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 					provider:        *provider,
 					image:           *image,
 					runnerGroup:     *group,
+					sharedKernel:    *sharedKernel,
 					workflows:       workflows,
 					listen:          *listen,
 					region:          *region,
@@ -1963,10 +1964,13 @@ func wantsAnsibleEmission(args []string) bool {
 type generationInputs struct {
 	org, repository, provider, image, runnerGroup, listen string
 	workflows                                             []string
-	region, subnet, maxMemory                             string
-	securityGroups, untrustedGroups                       []string
-	instanceTypes, priceOverrides                         []string
-	maxVCPU                                               int
+	// sharedKernel is --accept-shared-kernel: without it the re-emit of a docker
+	// generation with no trusted pool is refused for naming neither answer.
+	sharedKernel                    bool
+	region, subnet, maxMemory       string
+	securityGroups, untrustedGroups []string
+	instanceTypes, priceOverrides   []string
+	maxVCPU                         int
 	// state is where the ledger lives. It is NOT ec2 placement and not a tier
 	// property — it describes the control plane — but it belongs here for the same
 	// reason everything else does: the printed re-emit has to produce the same
@@ -2007,6 +2011,9 @@ func generationFlags(in generationInputs) []string {
 	add("repository", in.repository)
 	add("provider", in.provider)
 	add("image", in.image)
+	if in.sharedKernel {
+		out = append(out, "--accept-shared-kernel")
+	}
 	add("runner-group", in.runnerGroup)
 	addEach("workflow", in.workflows)
 	add("listen", in.listen)

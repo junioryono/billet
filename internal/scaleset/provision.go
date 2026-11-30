@@ -74,9 +74,15 @@ func (c *Client) ValidateTrustedRunnerGroup(ctx context.Context, group string,
 }
 
 // ValidatePrivatePool proves GitHub keeps public repositories out of the pool a
-// tier's runners join: the tier's runner group (the default group when it names
-// none) on an organization, the repository itself on a repository target.
-func (c *Client) ValidatePrivatePool(ctx context.Context, group string) error {
+// tier's runners join: on an organization, the runner group the scale set
+// scaleSetID is in, or before one exists (scaleSetID zero) the group the tier
+// names, the default group when it names none; on a repository target, the
+// repository itself.
+//
+// THE GROUP IS THE SCALE SET'S, NOT THE NAME'S, once there is a set: a
+// registration joins the set by its id, and a group renamed after the set was
+// made would otherwise answer for a pool the runner never enters.
+func (c *Client) ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error {
 	if c.policy == nil {
 		return fmt.Errorf("scaleset: private-pool validation is not configured")
 	}
@@ -84,6 +90,23 @@ func (c *Client) ValidatePrivatePool(ctx context.Context, group string) error {
 	if c.target.Scope() == billetgithub.ScopeRepository {
 		if err := c.policy.ValidatePrivatePool(ctx, 0); err != nil {
 			return fmt.Errorf("scaleset: validate the private pool on %s: %w", c.target, err)
+		}
+
+		return nil
+	}
+
+	if scaleSetID > 0 {
+		set, err := c.gh.GetRunnerScaleSetByID(ctx, scaleSetID)
+		if err != nil {
+			return fmt.Errorf("scaleset: read scale set %d: %w", scaleSetID, c.tokens.named(err))
+		}
+		if set == nil || set.RunnerGroupID <= 0 {
+			return fmt.Errorf("scaleset: scale set %d did not say which runner group it is in, so "+
+				"billet cannot tell whether a public repository could reach it", scaleSetID)
+		}
+
+		if err := c.policy.ValidatePrivatePool(ctx, set.RunnerGroupID); err != nil {
+			return fmt.Errorf("scaleset: validate the private pool of scale set %d: %w", scaleSetID, err)
 		}
 
 		return nil

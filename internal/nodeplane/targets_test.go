@@ -35,6 +35,8 @@ type targetJIT struct {
 	// often it was asked.
 	privateErr   error
 	privateAsked int
+	// privateSets is the scale set each proof was asked about.
+	privateSets []int
 
 	mu           sync.Mutex
 	described    []string
@@ -116,13 +118,22 @@ func (j *targetJIT) ValidateTrustedRunnerGroup(_ context.Context, group string, 
 }
 
 // ValidatePrivatePool answers privateErr, nil unless a test sets one.
-func (j *targetJIT) ValidatePrivatePool(context.Context, string) error {
+func (j *targetJIT) ValidatePrivatePool(_ context.Context, _ string, scaleSetID int) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 
 	j.privateAsked++
+	j.privateSets = append(j.privateSets, scaleSetID)
 
 	return j.privateErr
+}
+
+// setPrivateErr changes what the private-pool proof answers from now on.
+func (j *targetJIT) setPrivateErr(err error) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	j.privateErr = err
 }
 
 func (j *targetJIT) snapshot() (described, minted, validated []string) {
