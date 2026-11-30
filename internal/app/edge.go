@@ -353,18 +353,26 @@ func (p *priorsCache) at(ctx context.Context) jobrecord.Priors {
 		p.mu.Unlock()
 
 		// NOT THE FIRST CALLER'S CONTEXT ALONE: the learn is shared, and that caller
-		// going away must not fail every other waiting on it.
-		v, err, _ := p.group.Do(asOf.UTC().Format(time.RFC3339), func() (any, error) {
+		// going away must not fail every other waiting on it. Each caller still
+		// waits only as long as its own context lets it.
+		shared := p.group.DoChan(asOf.UTC().Format(time.RFC3339), func() (any, error) {
 			learn, cancel := context.WithTimeout(context.WithoutCancel(ctx), priorsBudget)
 			defer cancel()
 
 			return p.a.RuntimePriorsAsOf(learn, asOf)
 		})
-		if err != nil {
-			return nil, err
+
+		var got singleflight.Result
+		select {
+		case got = <-shared:
+		case <-ctx.Done():
+			return nil, context.Cause(ctx)
+		}
+		if got.Err != nil {
+			return nil, got.Err
 		}
 
-		learned, _ := v.(*alloc.RuntimePriors)
+		learned, _ := got.Val.(*alloc.RuntimePriors)
 
 		p.mu.Lock()
 		defer p.mu.Unlock()

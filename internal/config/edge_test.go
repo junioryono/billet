@@ -163,6 +163,7 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 		{"an issuer with a query", "issuer: https://idp.example.com/realms/ci",
 			"issuer: https://idp.example.com/?x", "issuer must be an https URL"},
 		{"no audience", "    audience: billet\n", "", "audience is required"},
+		{"an audience that is the client id", "    audience: billet\n", "    audience: billet-web\n", "must differ"},
 		{"a secret without a client", "    client_id: billet-web\n", "", "without a client_id"},
 		{"a client without a secret", "    client_secret_env: BILLET_OIDC_SECRET\n", "",
 			"server.edge.oidc[0]: one of client_secret_env and client_secret_file is required"},

@@ -221,7 +221,9 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: user.Login,
+	// THE LOGIN LOWER-CASED: GitHub compares logins without case, and an operator
+	// revoking `--subject Octocat` or `octocat` means one person.
+	p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: strings.ToLower(user.Login),
 		SubjectID: strconv.FormatInt(user.ID, 10), DisplayName: user.Name}
 
 	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return)
@@ -403,7 +405,15 @@ func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	token, ok := s.cookies.SessionToken(r)
-	if !ok {
+	switch {
+	case !ok && s.cookies.SessionPresented(r):
+		// TWO SESSION COOKIES, OR ONE UNREADABLE, END NOTHING: clearing them and
+		// answering 204 would tell the browser a session ended that still stands.
+		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
+			"the request carries more than one session cookie, or one that is not a session; nothing was signed out")
+
+		return
+	case !ok:
 		http.SetCookie(w, s.cookies.ClearSession())
 		http.SetCookie(w, s.cookies.ClearCSRF())
 		w.WriteHeader(http.StatusNoContent)

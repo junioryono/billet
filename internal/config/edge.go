@@ -406,6 +406,11 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer) []error {
 		switch {
 		case o.ClientID == "" && (o.ClientSecretEnv != "" || o.ClientSecretFile != ""):
 			errs = append(errs, fmt.Errorf("%s: a client secret is named without a client_id", where))
+		case o.ClientID != "" && o.ClientID == o.Audience:
+			// ONE VALUE FOR BOTH WOULD MAKE A BROWSER'S ID TOKEN A BEARER TOKEN and a
+			// program's access token a sign-in: the two are told apart by their aud.
+			errs = append(errs, fmt.Errorf("%s: client_id and audience are the same; a browser's ID token "+
+				"and a program's token are told apart by their audience, so the two must differ", where))
 		case o.ClientID != "":
 			errs = append(errs, secretSourceErrors(where, o.ClientSecretEnv, o.ClientSecretFile)...)
 		}

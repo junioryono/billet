@@ -111,6 +111,9 @@ func cmdSessionsList(ctx context.Context, env cli.Env, args []string) error {
 // names exactly one standing session.
 const minSessionPrefix = 8
 
+// sessionIDLength is a whole session id's length: 128 bits in hex.
+const sessionIDLength = 32
+
 func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet sessions revoke", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
@@ -153,12 +156,25 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 		}
 		fmt.Fprintf(env.Stdout, "Revoked %d sessions. Each is refused on its next request.\n", n)
 	case given["subject"]:
-		n, err := a.EndEdgeSessionsOf(ctx, *issuer, *subject, alloc.EdgeRevoked, by)
+		// A GITHUB LOGIN IS KEPT LOWER-CASED, as GitHub compares it; an issuer's sub
+		// is the issuer's, compared exactly.
+		who := *subject
+		if *issuer == "github" {
+			who = strings.ToLower(who)
+		}
+		n, err := a.EndEdgeSessionsOf(ctx, *issuer, who, alloc.EdgeRevoked, by)
 		if err != nil {
 			return err
 		}
+		// NOTHING ENDED IS NOT SUCCESS: an operator offboarding someone under a
+		// spelling no session has must not read that they were signed out.
+		if n == 0 {
+			return fmt.Errorf("billet sessions revoke: no standing session of %s from issuer %s; "+
+				"`billet sessions list` shows each session's subject and issuer as they are kept",
+				strconv.Quote(who), strconv.Quote(*issuer))
+		}
 		fmt.Fprintf(env.Stdout, "Revoked %d sessions of %s. Each is refused on its next request.\n", n,
-			strconv.Quote(*subject))
+			strconv.Quote(who))
 	default:
 		id, err := sessionNamed(ctx, a, fs.Arg(0))
 		if err != nil {
@@ -169,7 +185,7 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 			return err
 		}
 		if !ended {
-			return fmt.Errorf("billet sessions revoke: session %s had already ended", id)
+			return fmt.Errorf("billet sessions revoke: session %s had already ended, or there is none", id)
 		}
 		fmt.Fprintf(env.Stdout, "Revoked session %s. It is refused on its next request.\n", id)
 	}
@@ -183,6 +199,12 @@ func sessionNamed(ctx context.Context, a *alloc.Allocator, name string) (string,
 	if len(name) < minSessionPrefix || strings.Trim(name, "0123456789abcdef") != "" {
 		return "", fmt.Errorf("billet sessions revoke: %s is not a session id or a prefix of %d or more of its "+
 			"hex digits; `billet sessions list` shows them", strconv.Quote(name), minSessionPrefix)
+	}
+
+	// A WHOLE ID NAMES ITS SESSION WHEREVER IT IS IN THE LIST: only a prefix is
+	// looked up, among the newest sessionsListed.
+	if len(name) == sessionIDLength {
+		return name, nil
 	}
 
 	standing, err := a.EdgeSessions(ctx, time.Now(), sessionsListed)

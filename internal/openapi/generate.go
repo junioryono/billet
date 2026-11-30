@@ -14,6 +14,7 @@ package openapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/doc"
@@ -77,7 +78,7 @@ type Document struct {
 
 // Generate is the document, as indented JSON with a trailing newline.
 func Generate(d Document) ([]byte, error) {
-	g := &generator{schemas: map[string]any{}, docs: map[string]typeDoc{}}
+	g := &generator{schemas: map[string]any{}, docs: map[string]typeDoc{}, variants: map[string]string{}}
 	if err := g.readDocs(d.Sources); err != nil {
 		return nil, err
 	}
@@ -123,6 +124,9 @@ func Generate(d Document) ([]byte, error) {
 		}
 		paths[r.Pattern] = map[string]any{strings.ToLower(r.Method): op}
 	}
+	if len(g.problems) > 0 {
+		return nil, fmt.Errorf("openapi: %w", errors.Join(g.problems...))
+	}
 
 	out := map[string]any{
 		"openapi": "3.1.0",
@@ -165,6 +169,11 @@ type typeDoc struct {
 type generator struct {
 	schemas map[string]any
 	docs    map[string]typeDoc
+	// variants is the withheld paths each reader's component was written for, so
+	// a second route withholding other members of one type is refused rather
+	// than handed the first route's schema.
+	variants map[string]string
+	problems []error
 }
 
 // readDocs reads every type's and field's doc comment from each package's
@@ -296,15 +305,71 @@ func (g *generator) without(t reflect.Type, paths [][]string) map[string]any {
 		return map[string]any{"type": []any{"array", "null"}, "items": g.without(t.Elem(), paths)}
 	case reflect.Struct:
 		key := name(t) + "ForReader"
-		if _, ok := g.schemas[key]; !ok {
-			g.schemas[key] = map[string]any{} // reserves the name against recursion
-			g.schemas[key] = g.object(t, paths)
+		joined := make([]string, 0, len(paths))
+		for _, p := range paths {
+			joined = append(joined, strings.Join(p, "."))
 		}
+		slices.Sort(joined)
+		spelled := strings.Join(joined, ",")
+
+		if was, ok := g.variants[key]; ok {
+			if was != spelled {
+				g.problems = append(g.problems, fmt.Errorf("%s is withheld from as %q on one route and %q on "+
+					"another; one reader's component cannot be both", name(t), was, spelled))
+			}
+
+			return map[string]any{"$ref": "#/components/schemas/" + key}
+		}
+		g.variants[key] = spelled
+
+		members := jsonMembers(t)
+		for _, p := range paths {
+			if !members[p[0]] {
+				g.problems = append(g.problems, fmt.Errorf("a withheld path names %q, which %s has no member of",
+					strings.Join(p, "."), name(t)))
+			}
+		}
+
+		g.schemas[key] = map[string]any{} // reserves the name against recursion
+		g.schemas[key] = g.object(t, paths)
 
 		return map[string]any{"$ref": "#/components/schemas/" + key}
 	}
 
+	// A PATH THAT GOES ON THROUGH ANYTHING BUT AN OBJECT, AN ARRAY OR A POINTER is
+	// one the schema cannot follow: a map's keys are data, never member names.
+	for _, p := range paths {
+		g.problems = append(g.problems, fmt.Errorf("a withheld path goes on as %q through %s, which is not an "+
+			"object", strings.Join(p, "."), t))
+	}
+
 	return g.ref(t)
+}
+
+// jsonMembers is the names encoding/json writes t's members under, promoting an
+// embedded struct's.
+func jsonMembers(t reflect.Type) map[string]bool {
+	out := map[string]bool{}
+	for i := range t.NumField() {
+		f := t.Field(i)
+		tag := f.Tag.Get("json")
+		if tag == "-" || (!f.IsExported() && !f.Anonymous) {
+			continue
+		}
+
+		jsonName, _, _ := strings.Cut(tag, ",")
+		if f.Anonymous && jsonName == "" && f.Type.Kind() == reflect.Struct {
+			maps.Copy(out, jsonMembers(f.Type))
+
+			continue
+		}
+		if jsonName == "" {
+			jsonName = f.Name
+		}
+		out[jsonName] = true
+	}
+
+	return out
 }
 
 // under is what the withheld paths say of one member: the rest of each path that

@@ -282,6 +282,27 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 		t.Errorf("the job's record answers its runner request to a repository reader: %s", record)
 	}
 
+	// A MEMBER WHO SEES ANOTHER OF THE ORGANISATION'S REPOSITORIES is shown
+	// nothing of this job: it is not in their list, and opening it answers exactly
+	// as a lease that does not exist.
+	gh.sees("acme/other")
+	status, elsewhere := b.signIn()
+	if status != http.StatusSeeOther || elsewhere == nil {
+		t.Fatalf("a member of another repository's sign-in: %d, session %v", status, elsewhere)
+	}
+	if body := readAll(t, b.get("/api/v1/jobs", elsewhere)); bytes.Contains(body, []byte(leaseID)) {
+		t.Errorf("another repository's member lists the job: %s", body)
+	}
+	theirs := b.get("/api/v1/jobs/"+leaseID, elsewhere)
+	theirsBody := readAll(t, theirs)
+	unknown := b.get("/api/v1/jobs/00000000000000000000000000000000", elsewhere)
+	unknownBody := readAll(t, unknown)
+	if theirs.StatusCode != http.StatusNotFound || unknown.StatusCode != http.StatusNotFound ||
+		!bytes.Equal(theirsBody, unknownBody) {
+		t.Errorf("another repository's job answers %d %s, an unknown lease %d %s", theirs.StatusCode, theirsBody,
+			unknown.StatusCode, unknownBody)
+	}
+
 	gh.sees("globex/unserved")
 	if status, session := b.signIn(); status != http.StatusForbidden || session != nil {
 		t.Errorf("a person outside the served organisation: %d, session %v", status, session)
@@ -293,7 +314,7 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 		"--all"}); err != nil {
 		t.Fatalf("billet sessions revoke --all: %v", err)
 	}
-	if !strings.Contains(out.String(), "Revoked 1 sessions") {
+	if !strings.Contains(out.String(), "Revoked 2 sessions") {
 		t.Errorf("revoke said %q", out.String())
 	}
 	if resp := b.get("/api/v1/jobs", session); resp.StatusCode != http.StatusUnauthorized {

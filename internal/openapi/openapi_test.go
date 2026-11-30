@@ -104,3 +104,40 @@ func TestAnAnswerTheDocumentDoesNotDescribeIsRefused(t *testing.T) {
 		}
 	}
 }
+
+type sampleMapped struct {
+	ByName map[string]sampleCase `json:"by_name"`
+}
+
+// A WITHHELD PATH THE SCHEMA CANNOT FOLLOW IS REFUSED, never written as if it
+// were withheld: one naming no member, one going on through a map, and one type
+// withheld from differently on two routes.
+func TestAWithheldPathTheSchemaCannotFollowIsRefused(t *testing.T) {
+	t.Parallel()
+
+	route := func(pattern string, response any, withheld ...string) Route {
+		return Route{Method: "GET", Pattern: pattern, OperationID: pattern, Summary: "x", Response: response,
+			Withheld: withheld}
+	}
+	for name, c := range map[string]struct {
+		routes []Route
+		says   string
+	}{
+		"no such member": {[]Route{route("/x", sampleAnswer{}, "secrets")}, `names "secrets"`},
+		"through a map":  {[]Route{route("/x", sampleMapped{}, "by_name.message")}, "not an object"},
+		"two spellings": {[]Route{route("/x", sampleAnswer{}, "secret"), route("/y", sampleAnswer{}, "id")},
+			"cannot be both"},
+	} {
+		_, err := Generate(Document{Title: "t", Version: "1", Error: sampleError{}, SessionCookie: "s",
+			Routes: c.routes})
+		if err == nil || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+
+	same := []Route{route("/x", sampleAnswer{}, "secret"), route("/y", sampleAnswer{}, "secret")}
+	if _, err := Generate(Document{Title: "t", Version: "1", Error: sampleError{}, SessionCookie: "s",
+		Routes: same}); err != nil {
+		t.Errorf("two routes withholding the same members: %v", err)
+	}
+}

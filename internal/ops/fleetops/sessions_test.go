@@ -86,9 +86,14 @@ func TestSessionsAreRevokedByIDSubjectOrAll(t *testing.T) {
 		t.Error("revoking an ended session again succeeded")
 	}
 
-	if err := Sessions(t.Context(), env, []string{"revoke", "--config", cfg, "--subject", "octocat",
+	if err := Sessions(t.Context(), env, []string{"revoke", "--config", cfg, "--subject", "Octocat",
 		"--issuer", "github"}); err != nil {
 		t.Fatalf("revoke by subject: %v", err)
+	}
+	// A GITHUB LOGIN IS ONE PERSON IN ANY CASE, and a revoke that ends nothing says so.
+	if err := Sessions(t.Context(), env, []string{"revoke", "--config", cfg, "--subject", "octocat",
+		"--issuer", "github"}); err == nil || !strings.Contains(err.Error(), "no standing session") {
+		t.Errorf("revoking a subject with nothing left: %v", err)
 	}
 	if got := standingIDs(t, cfg); len(got) != 0 {
 		t.Errorf("standing after revoking everyone's = %v", got)

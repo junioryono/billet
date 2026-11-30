@@ -321,17 +321,23 @@ func (s *Server) recheck(ctx context.Context, row *Session, l *live, now time.Ti
 	}
 
 	// NOT THE REQUEST'S CONTEXT ALONE: the read is shared, and one caller going
-	// away must not fail the others waiting on it.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recheckBudget)
-	defer cancel()
+	// away must not fail the others waiting on it. Each caller still waits only
+	// as long as its own context lets it.
+	shared := s.sf.DoChan(row.ID, func() (any, error) {
+		read, cancel := context.WithTimeout(context.WithoutCancel(ctx), recheckBudget)
+		defer cancel()
 
-	result, _, _ := s.sf.Do(row.ID, func() (any, error) {
-		return s.reread(ctx, row, l, now), nil
+		return s.reread(read, row, l, now), nil
 	})
 
-	refused, _ := result.(*refusal)
+	select {
+	case got := <-shared:
+		refused, _ := got.Val.(*refusal)
 
-	return refused
+		return refused
+	case <-ctx.Done():
+		return refuseUnavailable
+	}
 }
 
 // reread is one recheck's work.

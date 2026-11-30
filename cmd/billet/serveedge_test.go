@@ -29,11 +29,11 @@ func freeLoopbackPort(t *testing.T) int {
 	return port
 }
 
-// THE CONTROLLER SERVES THE EDGE BEFORE IT SCHEDULES: with server.edge set, the
-// edge answers by the time the service manager is told the plane is serving, and
-// refuses an unauthenticated API request. A runServer that stopped calling
-// ServeEdge fails here.
-func TestTheControllerServesTheEdgeBeforeItSchedules(t *testing.T) {
+// THE CONTROLLER SERVES THE EDGE BY THE TIME IT IS READY: with server.edge set,
+// the edge answers by the time the service manager is told the plane is serving,
+// and refuses an unauthenticated API request. A runServer that stopped calling
+// ServeEdge fails here; where in the order it is called is not held by this test.
+func TestTheControllerServesTheEdgeByTheTimeItIsReady(t *testing.T) {
 	t.Parallel()
 
 	port := freeLoopbackPort(t)

@@ -61,7 +61,7 @@ A bearer token must be signed by the issuer (RS256, ES256 or EdDSA), name `audie
 
 ## Sessions and revoking them
 
-A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from their next request on, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again, which GitHub approves without asking.
+A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from the first request after the next recheck, so within that interval, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again; GitHub is expected to approve an App the person already authorised without asking, which is not yet measured ([the sign-in record](../reference/records/sign-in.md)).
 
 ```console
 $ billet sessions list
@@ -70,7 +70,7 @@ $ billet sessions revoke --subject octocat --issuer github
 $ billet sessions revoke --all
 ```
 
-A revoked session is refused on its next request, and the requests it had open end.
+A revoked session is refused on its next request, wherever it was revoked. The requests it had open on the controller end within about two seconds, when the edge's watch reads the revocation; an end stamped by a clock more than 30 seconds behind the controller's can be missed by the watch, and is still refused on the next request.
 
 ## Keeping it private
 

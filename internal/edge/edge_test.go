@@ -214,7 +214,7 @@ func (f *fakeGitHub) User(context.Context, github.UserToken) (github.SignInUser,
 		return github.SignInUser{}, f.userErr
 	}
 
-	return github.SignInUser{Login: "octocat", ID: 1001, Name: "Mona"}, nil
+	return github.SignInUser{Login: "OctoCat", ID: 1001, Name: "Mona"}, nil // the session keeps it lower-cased
 }
 
 // VisibleRepositories answers for the current access token alone, after the
@@ -684,6 +684,60 @@ func TestARevocationEndsWhatTheSessionAuthorised(t *testing.T) {
 	})
 }
 
+// A REVOCATION BEHIND A FULL PAGE OF ENDS STAMPED WITH ONE INSTANT STILL ENDS
+// WHAT ITS SESSION AUTHORISED: the watch pages through the instant by id rather
+// than reading its first page again.
+func TestTheWatchPagesThroughSessionsEndedInOneInstant(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Watch(ctx)
+
+		b := r.signIn()
+		live := r.store.only().ID
+		done := make(chan int, 1)
+		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", b.send).Code }()
+		<-r.api.entered
+
+		// EVERY ROW BELOW SORTS BEFORE THE LIVE SESSION ('!' is below every hex
+		// digit) and is stamped with the instant its revocation is, since the
+		// bubble's clock moves only when it sleeps.
+		at := time.Now()
+		r.store.mu.Lock()
+		for i := range watchBatch + 100 {
+			id := fmt.Sprintf("!%04d", i)
+			r.store.byID[id] = &Session{ID: id, EndedAt: at}
+		}
+		r.store.mu.Unlock()
+		if ended, err := r.store.End(t.Context(), live, EndRevoked, "root"); err != nil || !ended {
+			t.Fatalf("revoke: %v, %v", ended, err)
+		}
+
+		time.Sleep(3 * watchEvery)
+		synctest.Wait()
+
+		select {
+		case <-r.api.ended:
+		default:
+			t.Fatal("the request a session revoked behind a full page authorised is still running")
+		}
+		<-done
+		stop()
+	})
+}
+
+// holds says this process still keeps a grant for the session.
+func (s *Server) holds(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.live[id]
+
+	return ok
+}
+
 type countingStore struct {
 	*memStore
 	mu sync.Mutex
@@ -871,39 +925,52 @@ func TestANarrowerScopeEndsWhatTheWiderOneAuthorised(t *testing.T) {
 
 // A REVOCATION THE WATCH APPLIES WHILE A RECHECK READS GITHUB IS NOT UNDONE BY
 // THE RECHECK: the request that started it is refused, and so is the next.
+//
+// The revocation reaches this process the way it does in production, through
+// the watch reading the store while the recheck waits on GitHub.
 func TestARevocationDuringARecheckIsNotUndone(t *testing.T) {
 	t.Parallel()
 
-	r := newRig(t, nil)
-	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/api", "acme/web"} })
-	b := r.signIn()
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Watch(ctx)
 
-	gate, listing := make(chan struct{}), make(chan struct{}, 1)
-	r.gh.set(func(f *fakeGitHub) { f.gate, f.listing, f.repos = gate, listing, []string{"acme/web"} })
-	r.clock.advance(6 * time.Minute)
+		r.gh.set(func(f *fakeGitHub) { f.repos = []string{"acme/api", "acme/web"} })
+		b := r.signIn()
 
-	done := make(chan int, 1)
-	go func() { done <- r.do(http.MethodGet, "/api/v1/x", b.send).Code }()
+		gate, listing := make(chan struct{}), make(chan struct{}, 1)
+		r.gh.set(func(f *fakeGitHub) { f.gate, f.listing, f.repos = gate, listing, []string{"acme/web"} })
+		time.Sleep(6 * time.Minute)
 
-	select {
-	case <-listing:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the recheck never reached GitHub")
-	}
+		done := make(chan int, 1)
+		go func() { done <- r.do(http.MethodGet, "/api/v1/x", b.send).Code }()
+		<-listing
 
-	id := r.store.only().ID
-	if _, err := r.store.End(t.Context(), id, EndRevoked, "root"); err != nil {
-		t.Fatal(err)
-	}
-	r.srv.drop(id)
-	close(gate)
+		id := r.store.only().ID
+		if _, err := r.store.End(t.Context(), id, EndRevoked, "root"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * watchEvery)
+		synctest.Wait()
+		if r.srv.holds(id) {
+			t.Fatal("the watch never dropped the revoked session's grant")
+		}
+		close(gate)
+		synctest.Wait() // the shared read finishes, and applies whatever it would
 
-	if code := <-done; code == http.StatusOK {
-		t.Error("the request whose recheck raced the revocation was served")
-	}
-	if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized {
-		t.Errorf("the next request: %d", rec.Code)
-	}
+		if code := <-done; code == http.StatusOK {
+			t.Error("the request whose recheck raced the revocation was served")
+		}
+		if rec := r.do(http.MethodGet, "/api/v1/x", b.send); rec.Code != http.StatusUnauthorized {
+			t.Errorf("the next request: %d", rec.Code)
+		}
+		if r.srv.holds(id) {
+			t.Error("the recheck put a grant back on the revoked session")
+		}
+		stop()
+	})
 }
 
 // TWO SESSION COOKIES ARE NOBODY, AND BESIDE A BEARER TOKEN THEY ARE TWO
@@ -940,6 +1007,25 @@ func TestASignOutFromAnotherSiteChangesNothing(t *testing.T) {
 	})
 	if rec.Code != http.StatusForbidden || len(rec.Result().Cookies()) != 0 {
 		t.Errorf("a cross-site sign-out with no session: %d, cookies %v", rec.Code, rec.Result().Cookies())
+	}
+}
+
+// A SIGN-OUT CARRYING TWO SESSION COOKIES ENDS NOTHING, AND SAYS SO: clearing
+// them would tell the browser a session ended that still stands.
+func TestASignOutWithTwoSessionCookiesSaysNothingEnded(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	b := r.signIn()
+	rec := r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
+		b.send(req)
+		req.AddCookie(&http.Cookie{Name: "__Host-billet-session", Value: "planted"})
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	})
+	if rec.Code != http.StatusBadRequest || len(rec.Result().Cookies()) != 0 || !r.store.only().EndedAt.IsZero() {
+		t.Errorf("two session cookies: %d, cookies %v, ended %v", rec.Code, rec.Result().Cookies(),
+			r.store.only().EndedAt)
 	}
 }
 

@@ -353,7 +353,7 @@ func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.Pub
 		return nil, fmt.Errorf("%w: its keys could not be read a moment ago", ErrUnavailable)
 	}
 
-	if _, err, _ := i.group.Do("keys", func() (any, error) { return nil, i.readKeys(ctx, now) }); err != nil {
+	if _, err := wait(ctx, i.group.DoChan("keys", func() (any, error) { return nil, i.readKeys(ctx, now) })); err != nil {
 		return nil, err
 	}
 
@@ -365,6 +365,18 @@ func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.Pub
 	}
 
 	return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
+}
+
+// wait is what a shared read answered, or the caller's own context ending: a
+// caller waits on a read others share only as long as it would have waited on
+// its own.
+func wait(ctx context.Context, shared <-chan singleflight.Result) (any, error) {
+	select {
+	case got := <-shared:
+		return got.Val, got.Err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, context.Cause(ctx))
+	}
 }
 
 // shared is a context for a read several callers wait on: not the first
@@ -455,7 +467,7 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 		return nil, fmt.Errorf("%w: its discovery document could not be read a moment ago", ErrUnavailable)
 	}
 
-	v, err, _ := i.group.Do("discovery", func() (any, error) {
+	v, err := wait(ctx, i.group.DoChan("discovery", func() (any, error) {
 		ctx, cancel := shared(ctx)
 		defer cancel()
 
@@ -472,7 +484,7 @@ func (i *Issuer) discover(ctx context.Context, now time.Time) (*discovery, error
 		i.discovery, i.readAt, i.discFailed = read, now, time.Time{}
 
 		return read, nil
-	})
+	}))
 	if err != nil {
 		return nil, err
 	}
