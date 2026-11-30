@@ -1053,7 +1053,7 @@ provider "aws" {
 data "aws_caller_identity" "this" {}
 
 module "billet" {
-  source = "github.com/junioryono/billet//terraform/modules/billet?ref=%s"
+  source = "github.com/billet-dev/billet//terraform/modules/billet?ref=%s"
 
   name = %q
 

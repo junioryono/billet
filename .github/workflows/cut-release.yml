@@ -171,7 +171,7 @@ jobs:
           # against stdin and hangs the job. The list is captured, an empty one is
           # named, and each file is rewritten and staged in turn.
           set +e
-          module_sources=$(grep -rlE '"github\.com/junioryono/billet//terraform/[^"]*\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)"' --include='*.md' docs terraform)
+          module_sources=$(grep -rlE '"github\.com/billet-dev/billet//terraform/[^"]*\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)"' --include='*.md' docs terraform)
           grep_status=$?
           set -e
           if [ "${grep_status}" -gt 1 ] || [ -z "${module_sources}" ]; then
@@ -179,7 +179,7 @@ jobs:
             exit 1
           fi
           while IFS= read -r module_source_file; do
-            sed -E -i "s#(\"github\.com/junioryono/billet//terraform/[^\"]*)\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)\"#\\1?ref=${TAG}\"#g" "${module_source_file}"
+            sed -E -i "s#(\"github\.com/billet-dev/billet//terraform/[^\"]*)\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)\"#\\1?ref=${TAG}\"#g" "${module_source_file}"
             git add "${module_source_file}"
           done <<< "${module_sources}"
 

@@ -425,9 +425,9 @@ func TestTheModuleSourcesCheckExpectsTheTreesOwnRef(t *testing.T) {
 
 			files := map[string]string{
 				filepath.Join(module, "versions.tf"): "terraform {}\n",
-				filepath.Join(module, "README.md"): "  source = \"github.com/junioryono/billet//" +
+				filepath.Join(module, "README.md"): "  source = \"github.com/billet-dev/billet//" +
 					"terraform/modules/billet?ref=" + tc.documented + "\"\n",
-				filepath.Join(fleet, "README.md"): "- uses: junioryono/billet/actions/converge-fleet@" +
+				filepath.Join(fleet, "README.md"): "- uses: billet-dev/billet/actions/converge-fleet@" +
 					tc.documented + "\n",
 			}
 

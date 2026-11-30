@@ -155,7 +155,7 @@ done < <(git ls-files -- 'terraform/**/versions.tf' 'terraform/versions.tf')
 action='billet-dev/billet/actions/converge-fleet@'
 
 set +e
-# Quoted or bare: `uses: "junioryono/...@main"` is the same reference YAML reads.
+# Quoted or bare: `uses: "billet-dev/...@main"` is the same reference YAML reads.
 git grep -nE "uses: *[\"']?${action}[^[:space:]\"']+" -- '*.md' >"$work/action-matches"
 status=$?
 set -e

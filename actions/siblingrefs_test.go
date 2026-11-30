@@ -13,7 +13,7 @@ import (
 // siblingRef matches a `uses:` naming another action in this repository, and
 // captures the action name and the ref separately.
 var siblingRef = regexp.MustCompile(
-	`junioryono/billet/actions/([A-Za-z0-9._-]+)@([A-Za-z0-9._/-]+)`)
+	`billet-dev/billet/actions/([A-Za-z0-9._-]+)@([A-Za-z0-9._/-]+)`)
 
 // EVERY NESTED ACTION RESOLVES TO THE SAME BILLET AS THE ONE THAT CALLED IT.
 //
@@ -150,6 +150,7 @@ func TestEveryFileWithASiblingRefIsRewrittenAtReleaseTime(t *testing.T) {
 		t.Fatalf("ReadDir: %v", err)
 	}
 
+	composing := 0
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -169,6 +170,7 @@ func TestEveryFileWithASiblingRefIsRewrittenAtReleaseTime(t *testing.T) {
 		if !siblingRef.Match(body) {
 			continue
 		}
+		composing++
 
 		// The workflow names the file with a forward slash whatever this platform
 		// spells a separator as.
@@ -179,5 +181,12 @@ func TestEveryFileWithASiblingRefIsRewrittenAtReleaseTime(t *testing.T) {
 				"release will publish an immutable tag whose nested actions still point "+
 				"at main.", named)
 		}
+	}
+
+	// A pattern that names the wrong owner matches nothing and checks no file, so
+	// the actions known to compose a sibling must be found.
+	if composing == 0 {
+		t.Fatal("no action.yml composes a sibling action by siblingRef, so nothing was " +
+			"checked; the pattern no longer names the repository the actions are under")
 	}
 }
