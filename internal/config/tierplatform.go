@@ -14,6 +14,9 @@ var (
 	imageARM64 = regexp.MustCompile(`(?i)(^|[^a-z0-9])(arm64|aarch64)([^a-z0-9]|$)`)
 	// imageUbuntu finds `ubuntu-2404`, `ubuntu-24.04` and `ubuntu:24.04`.
 	imageUbuntu = regexp.MustCompile(`(?i)(^|[^a-z0-9])ubuntu[-_:]?(\d{2})\.?(\d{2})(\D|$)`)
+	// imageUbuntuTag finds an Ubuntu image released by its tag, as cirruslabs
+	// names them: `ubuntu-runner-arm64:24.04`.
+	imageUbuntuTag = regexp.MustCompile(`(?i)(^|/)ubuntu[a-z0-9._-]*:(\d{2})\.(\d{2})$`)
 	// imageMacOS finds `macos-15` and `macos-26.5`.
 	imageMacOS = regexp.MustCompile(`(?i)(^|[^a-z0-9])macos[-_:]?(\d{2})(\D|$)`)
 )
@@ -97,11 +100,23 @@ func (t Tier) platformVersion(images []string) string {
 func imageUbuntuVersion(image string) string {
 	m := imageUbuntu.FindStringSubmatch(image)
 	if m == nil {
+		m = imageUbuntuTag.FindStringSubmatch(image)
+	}
+	if m == nil {
 		return ""
 	}
 
 	return m[2] + "." + m[3]
 }
+
+// ImageUbuntuVersion is the Ubuntu release an image's reference names ("24.04"),
+// empty when it names none. `billet init` labels a tier by it, so a label and
+// what `billet migrate workflows` reads of the same image never disagree.
+func ImageUbuntuVersion(image string) string { return imageUbuntuVersion(image) }
+
+// ImageMacOSVersion is the macOS release an image's reference names, by number
+// or by codename ("26" for tahoe), empty when it names none or two.
+func ImageMacOSVersion(image string) string { return imageMacOSVersion(image) }
 
 func imageMacOSVersion(image string) string {
 	if m := imageMacOS.FindStringSubmatch(image); m != nil {

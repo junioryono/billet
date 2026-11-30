@@ -47,79 +47,27 @@ const (
 	DefaultTartLinuxImage = "ghcr.io/cirruslabs/ubuntu-runner-arm64:24.04"
 )
 
-// macOSReleases is the macOS version each release codename names, as cirruslabs
-// spells it in an image's name (macos-tahoe-xcode) or tag (macos-runner:tahoe).
-var macOSReleases = map[string]string{
-	"golden-gate": "27",
-	"tahoe":       "26",
-	"sequoia":     "15",
-	"sonoma":      "14",
-	"ventura":     "13",
-	"monterey":    "12",
-}
-
-// imageNameAndTag splits an image reference's last path segment into its name
-// and tag, ignoring a digest.
-func imageNameAndTag(image string) (string, string) {
-	last := image[strings.LastIndex(image, "/")+1:]
-	last, _, _ = strings.Cut(last, "@")
-	name, tag, _ := strings.Cut(last, ":")
-
-	return name, tag
-}
-
 // tartMacOSLabel names a generated macOS tier the way GitHub names its runners:
-// the size, then `macos`, then the release when the image's name says it
-// (billet-4vcpu-macos-27). An image whose name does not claims no release.
-//
-// The name decides before the tag, and a name and tag naming two different
-// releases claim neither, so the same image always gets the same label.
+// the size, then `macos`, then the release the image's reference names, read by
+// the rule `billet migrate workflows` reads it by (billet-4vcpu-macos-26). An
+// image that names none, or two, claims no release.
 func tartMacOSLabel(vcpu int, image string) string {
-	name, tag := imageNameAndTag(image)
-
-	var fromName, fromTag string
-	for codename, version := range macOSReleases {
-		if strings.HasPrefix(name, "macos-"+codename+"-") || name == "macos-"+codename {
-			fromName = version
-		}
-		if tag == codename {
-			fromTag = version
-		}
+	if version := config.ImageMacOSVersion(image); version != "" {
+		return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, version)
 	}
 
-	switch {
-	case fromName != "" && fromTag != "" && fromName != fromTag:
-		return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
-	case fromName != "":
-		return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, fromName)
-	case fromTag != "":
-		return fmt.Sprintf("billet-%dvcpu-macos-%s", vcpu, fromTag)
-	default:
-		return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
-	}
+	return fmt.Sprintf("billet-%dvcpu-macos", vcpu)
 }
 
 // tartLinuxLabel names a generated arm64 Linux tier: Ubuntu and its release when
-// the image is an Ubuntu image tagged with one (ubuntu-runner-arm64:24.04 is
+// the image's reference names one (ubuntu-runner-arm64:24.04 is
 // billet-4vcpu-ubuntu-2404-arm), plain `linux` otherwise.
 func tartLinuxLabel(vcpu int, image string) string {
-	name, tag := imageNameAndTag(image)
-	if major, minor, ok := strings.Cut(tag, "."); ok && strings.HasPrefix(name, "ubuntu") &&
-		len(major) == 2 && len(minor) == 2 && isDigits(major) && isDigits(minor) {
-		return fmt.Sprintf("billet-%dvcpu-ubuntu-%s%s-arm", vcpu, major, minor)
+	if version := config.ImageUbuntuVersion(image); version != "" {
+		return fmt.Sprintf("billet-%dvcpu-ubuntu-%s-arm", vcpu, strings.ReplaceAll(version, ".", ""))
 	}
 
 	return fmt.Sprintf("billet-%dvcpu-linux-arm", vcpu)
-}
-
-func isDigits(s string) bool {
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-
-	return s != ""
 }
 
 // TartParams is what an Apple-silicon config needs and billet cannot detect.
