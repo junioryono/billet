@@ -10,6 +10,8 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -223,5 +225,115 @@ tiers:
 		if !slices.Equal(got, []string{tc.want}) {
 			t.Errorf("a %s job exchanged tokens at %v, want only %s", tc.tier, got, tc.want)
 		}
+	}
+}
+
+// A JOB'S RECORDS ARE READ WITH THE TOKEN ITS TARGET MINTS: its one repository,
+// and never the `actions: write` another target sharing its App put on the
+// installation.
+func TestAJobOfASharedAppIsReadWithItsTargetsOwnToken(t *testing.T) {
+	dir := t.TempDir()
+
+	keyPath := filepath.Join(dir, "app.pem")
+	if err := os.WriteFile(keyPath, []byte(testPrivateKey(t)), 0o600); err != nil {
+		t.Fatalf("write the key: %v", err)
+	}
+
+	cfgPath := filepath.Join(dir, "billet.yaml")
+	body := `
+server:
+  listen: 127.0.0.1:7717
+  state_dir: ` + filepath.Join(dir, "state") + `
+  max_vcpu: 8
+  max_memory: 32GiB
+github:
+  repository: acme/widgets
+  app_id: 1
+  installation_id: 2
+  private_key_path: ` + keyPath + `
+targets:
+  - name: gadgets
+    repository: acme/gadgets
+    app: default
+tiers:
+  - label: widgets-2vcpu
+    target: default
+    provider: docker
+    vcpu: 2
+    memory: 8GiB
+    image: ubuntu:24.04
+  - label: gadgets-2vcpu
+    target: gadgets
+    provider: docker
+    vcpu: 2
+    memory: 8GiB
+    image: ubuntu:24.04
+    retry:
+      disrupted: 1
+`
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatalf("write the config: %v", err)
+	}
+
+	var (
+		mu     sync.Mutex
+		scopes []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/access_tokens") {
+			sent, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("read the token request: %v", err)
+			}
+
+			mu.Lock()
+			scopes = append(scopes, string(sent))
+			mu.Unlock()
+
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"token":"ghs_jobrecordstesttoken","expires_at":%q}`,
+				time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+
+			return
+		}
+
+		fmt.Fprint(w, `{"total_count":0,"jobs":[]}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	prev := GitHubAPIBase
+	GitHubAPIBase = srv.URL
+	t.Cleanup(func() { GitHubAPIBase = prev })
+
+	records, err := OpenJobRecords(t.Context(), cfgPath, "widgets-2vcpu", "acme/widgets")
+	if err != nil {
+		t.Fatalf("OpenJobRecords: %v", err)
+	}
+
+	if _, err := records.RunnerJob(t.Context(), "acme", "widgets", 31, "billet-l1"); !errors.Is(err,
+		billetgithub.ErrNoRunnerJob) {
+		t.Fatalf("RunnerJob = %v, want the fake's empty list", err)
+	}
+
+	mu.Lock()
+	got := slices.Clone(scopes)
+	mu.Unlock()
+
+	if len(got) != 1 {
+		t.Fatalf("the read minted %d tokens, want one", len(got))
+	}
+
+	var scope struct {
+		Repositories []string          `json:"repositories"`
+		Permissions  map[string]string `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(got[0]), &scope); err != nil {
+		t.Fatalf("the token request %q is not JSON: %v", got[0], err)
+	}
+
+	if want := billetgithub.Permissions(billetgithub.ScopeRepository, billetgithub.ActionsRead); !slices.Equal(
+		scope.Repositories, []string{"widgets"}) || !maps.Equal(scope.Permissions, want) {
+		t.Errorf("the read's token asked for %+v, want widgets alone with %v", scope, want)
 	}
 }

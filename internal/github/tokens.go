@@ -336,7 +336,14 @@ func (s appKeyTokens) mint(ctx context.Context) (Token, error) {
 	// headers are not the installation's account.
 	status, header, body, err := exchange(ctx, s.client, s.request, http.MethodPost, endpoint, jwt, request)
 	if err != nil {
-		return Token{}, fmt.Errorf("github: create installation token: %w", err)
+		// AN ANSWER WHOSE BODY BROKE OFF STILL SAID WHEN TO ASK AGAIN, in its
+		// headers, which exchange returns with the error.
+		err = fmt.Errorf("github: create installation token: %w", err)
+		if after, ok := retryAfter(status, header, time.Now()); ok {
+			return Token{}, retryAfterError{error: err, after: after}
+		}
+
+		return Token{}, err
 	}
 
 	if status != http.StatusCreated {

@@ -373,15 +373,17 @@ func pinTiersTo(raw []byte, name string) ([]byte, error) {
 				continue
 			}
 
-			named := false
-
-			for j := 0; j+1 < len(tier.Content); j += 2 {
-				if IsKey(tier.Content[j], "target") || IsKey(tier.Content[j], "targets") {
-					named = true
-				}
+			// DECODED, NOT SCANNED FOR KEYS: a merged anchor can carry either key, and
+			// an empty `target` names nothing, as a load reads it.
+			var named struct {
+				Target  string `yaml:"target"`
+				Targets any    `yaml:"targets"`
+			}
+			if err := tier.Decode(&named); err != nil {
+				return nil, fmt.Errorf("read a tier's target: %w", err)
 			}
 
-			if !named {
+			if named.Target == "" && named.Targets == nil {
 				SetScalar(tier, "target", name)
 			}
 		}

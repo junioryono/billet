@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
@@ -601,5 +603,60 @@ func TestAnEntryHoldsAnAppOrNamesOneNeverBoth(t *testing.T) {
 	got, keyPath, ok := existingIdentity(back, "gadgets")
 	if !ok || got.App != config.DefaultTargetName || got.AppID != 0 || got.InstallationID != 0 || keyPath != "" {
 		t.Errorf("the shared entry reads back as %+v (key %q), want the App named and no identity", got, keyPath)
+	}
+}
+
+// A TIER IS PINNED BY WHAT IT DECODES TO: an empty target names nothing and is
+// pinned, and a target or a set of them a merged anchor carries is the tier's own
+// and is left alone, so no tier ends up with both.
+func TestATierIsPinnedOnlyWhenItNamesNoTarget(t *testing.T) {
+	const body = `base: &one {target: other}
+many: &many {targets: all}
+tiers:
+  - label: bare
+  - label: empty
+    target: ""
+  - label: merged-target
+    <<: *one
+  - label: merged-targets
+    <<: *many
+  - label: own
+    target: mine
+`
+
+	rendered, err := pinTiersTo([]byte(body), "default")
+	if err != nil {
+		t.Fatalf("pinTiersTo: %v", err)
+	}
+
+	var doc struct {
+		Tiers []struct {
+			Label   string `yaml:"label"`
+			Target  string `yaml:"target"`
+			Targets any    `yaml:"targets"`
+		} `yaml:"tiers"`
+	}
+	if err := yaml.Unmarshal(rendered, &doc); err != nil {
+		t.Fatalf("the pinned config does not decode: %v\n%s", err, rendered)
+	}
+
+	want := map[string]struct {
+		target  string
+		targets bool
+	}{
+		"bare": {"default", false}, "empty": {"default", false}, "merged-target": {"other", false},
+		"merged-targets": {"", true}, "own": {"mine", false},
+	}
+
+	if len(doc.Tiers) != len(want) {
+		t.Fatalf("the pinned config has %d tiers, want %d:\n%s", len(doc.Tiers), len(want), rendered)
+	}
+
+	for _, tier := range doc.Tiers {
+		w := want[tier.Label]
+		if tier.Target != w.target || (tier.Targets != nil) != w.targets {
+			t.Errorf("tier %s reads as target %q targets %v, want target %q and targets %v", tier.Label,
+				tier.Target, tier.Targets, w.target, w.targets)
+		}
 	}
 }

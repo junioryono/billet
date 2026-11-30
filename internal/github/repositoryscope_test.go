@@ -21,6 +21,8 @@ type tokenRequests struct {
 	statuses []int
 	// retryAfter is the Retry-After every refusal carries, when set.
 	retryAfter string
+	// truncate cuts every refusal's body short of the length it declares.
+	truncate bool
 }
 
 func (r *tokenRequests) serve(t *testing.T, readPath string) string {
@@ -44,6 +46,12 @@ func (r *tokenRequests) serve(t *testing.T, readPath string) string {
 
 		if status != http.StatusCreated && r.retryAfter != "" {
 			w.Header().Set("Retry-After", r.retryAfter)
+		}
+
+		// A DECLARED LENGTH THE BODY NEVER REACHES: the server closes the
+		// connection, and the client's read of the body breaks off.
+		if status != http.StatusCreated && r.truncate {
+			w.Header().Set("Content-Length", "4096")
 		}
 
 		w.WriteHeader(status)
@@ -158,6 +166,7 @@ func TestADeploymentsOwnTokenSourceRetriesOnlyWhatGitHubCouldNotAnswer(t *testin
 	for name, tc := range map[string]struct {
 		statuses   []int
 		retryAfter string
+		truncate   bool
 		asked      int
 		minted     bool
 		waited     []time.Duration
@@ -172,6 +181,8 @@ func TestADeploymentsOwnTokenSourceRetriesOnlyWhatGitHubCouldNotAnswer(t *testin
 			minted: true, waited: []time.Duration{7 * time.Second}},
 		"a 502 naming a wait keeps its own schedule": {statuses: []int{http.StatusBadGateway}, retryAfter: "7",
 			asked: 2, minted: true, waited: []time.Duration{time.Second}},
+		"a 429 whose body broke off still names its wait": {statuses: []int{http.StatusTooManyRequests},
+			retryAfter: "9", truncate: true, asked: 2, minted: true, waited: []time.Duration{9 * time.Second}},
 		"a 503 naming a wait past the bound": {statuses: []int{http.StatusServiceUnavailable}, retryAfter: "3600",
 			asked: 2, minted: true, waited: []time.Duration{tokenRetryAfterMost}},
 	} {
@@ -180,7 +191,7 @@ func TestADeploymentsOwnTokenSourceRetriesOnlyWhatGitHubCouldNotAnswer(t *testin
 			waits = nil
 			waitsMu.Unlock()
 
-			requests := &tokenRequests{statuses: tc.statuses, retryAfter: tc.retryAfter}
+			requests := &tokenRequests{statuses: tc.statuses, retryAfter: tc.retryAfter, truncate: tc.truncate}
 			key, _ := testKeyPKCS1(t)
 			source := NewAppKeyTokens(requests.serve(t, "/unused"), 11, 22, AppKey(key),
 				RepositoryScope(RepositoryTarget("someone", "gadgets")))
