@@ -1074,3 +1074,37 @@ func TestAMountTakenElsewhereIsJudgedByWhere(t *testing.T) {
 		}
 	}
 }
+
+// A STAGING THROUGH A LINK TO NOTHING is refused before anything is done, never kept
+// with the link in it; a part still to be made under real directories is kept as it is.
+func TestAStagingThroughALinkToNothingIsRefused(t *testing.T) {
+	dir := t.TempDir()
+
+	base, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := resolveExisting(filepath.Join(base, "a", "b")); err != nil || got != filepath.Join(base, "a", "b") {
+		t.Fatalf("a staging still to be made resolved as %q, %v", got, err)
+	}
+
+	if err := os.Symlink(filepath.Join(base, "missing"), filepath.Join(base, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := resolveExisting(filepath.Join(base, "dangling", "new")); err == nil {
+		t.Fatalf("a staging through a link to nothing resolved as %q", got)
+	}
+
+	d := newDockerPull(t, "")
+
+	err = d.pull(t, "--staging-dir", filepath.Join(base, "dangling", "new"))
+	if err == nil || !strings.Contains(err.Error(), "a link to something that is not there") {
+		t.Fatalf("a pull through a link to nothing answered %v", err)
+	}
+
+	if len(d.tools.calls) != 0 {
+		t.Fatalf("the pull acted before refusing: %v", d.tools.calls)
+	}
+}

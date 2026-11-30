@@ -164,6 +164,11 @@ func resolveExisting(path string) (string, error) {
 			return "", err
 		}
 
+		// A LINK TO NOTHING is there, and is not a part still to be made.
+		if _, lerr := os.Lstat(dir); lerr == nil {
+			return "", fmt.Errorf("%s is a link to something that is not there", dir)
+		}
+
 		rest = append([]string{filepath.Base(dir)}, rest...)
 	}
 }
@@ -845,8 +850,8 @@ func mountGoneElsewhere(left containerimage.Mount, record string) (string, error
 
 	return "", fmt.Errorf("it was taken in mount namespace %s, which this process is not in, so whether it is "+
 		"still mounted cannot be told from here: if a pull run by hand took it, run `sudo billet images reap` "+
-		"from a shell on the host; otherwise remove %s once no /proc/<pid>/mountinfo names it, or reboot",
-		left.Namespace, record)
+		"from a shell on the host; if the refresh timer took it, only a reboot proves it gone, after which "+
+		"%s is cleared by itself", left.Namespace, record)
 }
 
 // mountAndImport is importRootfs between its mount point and its unmount.
