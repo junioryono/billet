@@ -22,7 +22,8 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		// hold is what the metadata says for hold-for-capture, "" for no such key.
+		// hold is what the metadata says for hold-for-capture, "" for no such key and
+		// "?" for a read that got no answer.
 		hold     string
 		holdExit int
 		want     []string
@@ -34,6 +35,7 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 			[]string{"fetch hold-for-capture", "billet guest hold"}, 1},
 		{"a job's guest", "", 0, []string{"fetch hold-for-capture", "after"}, 0},
 		{"a value that is not 1", "yes", 0, []string{"fetch hold-for-capture", "after"}, 0},
+		{"a key that could not be read", "?", 0, []string{"fetch hold-for-capture"}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -52,6 +54,9 @@ log() { echo "billet-agent: $*" >&2; }
 fetch_gave_up="` + filepath.Join(dir, "gave-up") + `"
 fetch() {
 	echo "fetch $1" >>"$CALLS"
+	if [ "$1" = hold-for-capture ] && [ "$HOLD" = "?" ]; then
+		return 1
+	fi
 	if [ "$1" = hold-for-capture ] && [ -n "$HOLD" ]; then
 		printf '%s' "$HOLD"
 		return 0

@@ -197,11 +197,13 @@ type GoldenDisk struct {
 	// read them.
 	Generations []string
 	Children    []string
-	// Disk reports whether the golden's system disk is there, and Shared whether its
-	// files are shared beside it: a golden with neither is gone, and one with files and
-	// no disk is a reclaim that stopped partway.
+	// Disk reports whether the golden's system disk is there, Shared whether its files
+	// are shared beside it whole, and Files whether any of them is: a golden with no
+	// disk and no files is gone, and one with files and no disk is a share or a reclaim
+	// that stopped partway.
 	Disk   bool
 	Shared bool
+	Files  bool
 }
 
 // GoldenHolder reports what still runs from a golden: the instances on this node

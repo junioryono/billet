@@ -3,6 +3,7 @@ package firecracker
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -45,8 +46,9 @@ type GoldenFileStore interface {
 	// SharedGolden reads a share before anything is copied: its record, the deployment
 	// that shared it and the exact size of each file.
 	SharedGolden(ctx context.Context, builder string) ([]byte, string, int64, int64, error)
-	// FetchGoldenFiles copies a share's state and memory to paths that do not exist.
-	FetchGoldenFiles(ctx context.Context, builder, stateDst, memoryDst string) error
+	// FetchGoldenFiles copies a share's state and memory to state and memory, refusing
+	// a byte past stateSize or memorySize, and anything short of them.
+	FetchGoldenFiles(ctx context.Context, builder string, state, memory io.Writer, stateSize, memorySize int64) error
 	// GoldenDisks lists the store's goldens.
 	GoldenDisks(ctx context.Context) ([]provider.GoldenDisk, error)
 	// ReclaimGolden removes a golden deployment published from the store.

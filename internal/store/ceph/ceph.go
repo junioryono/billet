@@ -183,6 +183,10 @@ type Client struct {
 	// undoBackoff is the wait before an undo of a half-done golden publication is
 	// tried again (undo); a test sets it to zero.
 	undoBackoff time.Duration
+
+	// stream runs rbd with its output written to a writer (execStreamer); a test
+	// stands in for it.
+	stream streamer
 }
 
 func (c *Client) now() time.Time {
@@ -317,7 +321,7 @@ func New(cfg config.CephConfig, opts ...Option) (*Client, error) {
 		purgeWorkers: trashPurgeWorkers, ioPressure: readHostIOPressure, pause: sleepFor,
 		purgeSlot: make(chan struct{}, 1), checkSlot: generationMapSlot, damaged: checkDamage,
 		machine: config.HostMachine(runtime.GOARCH), readProbe: readProbeWithDebugfs,
-		undoBackoff: undoBackoff}
+		undoBackoff: undoBackoff, stream: execStreamer}
 	for _, opt := range opts {
 		opt(c)
 	}

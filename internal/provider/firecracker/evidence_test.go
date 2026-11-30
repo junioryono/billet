@@ -3,6 +3,7 @@ package firecracker
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -231,6 +232,16 @@ func TestARestoreRefusalCarriesTheContractsSentinel(t *testing.T) {
 
 			return e
 		}, provider.ErrGoldenNotExpected},
+		{"not whole", func(t *testing.T, h *harness) provider.SnapshotEvidence {
+			t.Helper()
+
+			dir := publish(t, h, "gold-1", 0o444)
+			if err := os.Remove(filepath.Join(dir, snapshotMemoryFile)); err != nil {
+				t.Fatal(err)
+			}
+
+			return h.theEvidence(t)
+		}, errSnapshotNotPublished},
 		{"captured elsewhere", func(t *testing.T, h *harness) provider.SnapshotEvidence {
 			t.Helper()
 
@@ -247,6 +258,12 @@ func TestARestoreRefusalCarriesTheContractsSentinel(t *testing.T) {
 			_, _, err := h.restoreExpecting(t, "gold-1", tc.stage(t, h))
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("Restore = %v, want %v", err, tc.want)
+			}
+
+			// ABSENT ONLY WHEN THE GOLDEN IS NOT THERE: one that is there and not whole
+			// is no golden a fetch should bring again.
+			if absent := errors.Is(err, provider.ErrGoldenAbsent); absent != errors.Is(tc.want, provider.ErrGoldenAbsent) {
+				t.Errorf("Restore = %v, which says absent: %t", err, absent)
 			}
 		})
 	}

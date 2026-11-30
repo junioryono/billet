@@ -320,8 +320,11 @@ type Golden struct {
 	// of the image lists a clone of a generation already removed to the trash).
 	Generations []string
 	Children    []string
-	// Shared reports whether both of its shared files are in the pool.
+	// Shared reports whether both of its shared files are in the pool, and Files
+	// whether any of them is: a golden with no disk and no files is gone, and one with
+	// files and no disk is a reclaim or a share that stopped partway.
 	Shared bool
+	Files  bool
 }
 
 // goldenSuffixes are the names beside a golden's disk: its shared files.
@@ -397,11 +400,10 @@ func (c *Client) ListGoldens(ctx context.Context) ([]Golden, error) {
 			order = append(order, builder)
 		}
 
-		switch suffix {
-		case "":
+		if suffix == "" {
 			g.Disk = true
-		case goldenStateSuffix, goldenMemorySuffix:
-			// Shared only once both are seen; counted below.
+		} else {
+			g.Files = true
 		}
 	}
 
@@ -423,10 +425,54 @@ func (c *Client) ListGoldens(ctx context.Context) ([]Golden, error) {
 			}
 		}
 
+		// NO DISK TO SAY WHO PUBLISHED IT, so its files say, when they agree.
+		if !g.Disk && g.Files {
+			deployment, err := c.sharedDeployment(ctx, g.Builder)
+			if err != nil {
+				return nil, err
+			}
+
+			g.Meta = map[string]string{}
+			if deployment != "" {
+				g.Meta["deployment"] = deployment
+			}
+		}
+
 		goldens = append(goldens, *g)
 	}
 
 	return goldens, nil
+}
+
+// sharedDeployment is the deployment a golden's remaining shared files record, ""
+// when none records one, and an error when two record different ones or one cannot
+// be read.
+func (c *Client) sharedDeployment(ctx context.Context, builder string) (string, error) {
+	var deployment string
+
+	for _, suffix := range []string{goldenStateSuffix, goldenMemorySuffix} {
+		meta, err := c.rawMeta(ctx, c.cfg.CachePool+"/"+GoldenPrefix+builder+suffix)
+		if errors.Is(err, ErrNoSuchGolden) {
+			continue
+		}
+
+		if err != nil {
+			return "", err
+		}
+
+		owner := meta[goldenMetaPrefix+"deployment"]
+
+		switch {
+		case owner == "" || owner == deployment:
+		case deployment == "":
+			deployment = owner
+		default:
+			return "", fmt.Errorf("ceph: the shared files of %s%s record deployments %s and %s", GoldenPrefix,
+				builder, bounded(deployment), bounded(owner))
+		}
+	}
+
+	return deployment, nil
 }
 
 // readGolden fills in a golden's metadata, generations and children, answering
@@ -541,8 +587,8 @@ func (c *Client) goldenChildren(ctx context.Context, disk string) ([]string, err
 	return names, nil
 }
 
-// ReclaimGolden removes a golden from the cache pool: every generation of its disk,
-// then the disk itself to the trash, then its shared files.
+// ReclaimGolden removes a golden from the cache pool: its shared files, then every
+// generation of its disk, then the disk itself to the trash.
 //
 // THE CALLER HOLDS THE PERMISSION: the ledger's proof that nothing names this golden
 // and nothing will restore it. A node judging from what it sees would be proving
@@ -578,8 +624,9 @@ func (c *Client) ReclaimGolden(ctx context.Context, builder, deployment string) 
 
 	switch {
 	case errors.Is(err, ErrNoSuchGolden):
-		// THE DISK IS ALREADY GONE: a reclaim that stopped after the trash. Its shared
-		// files are removed only if they name the deployment themselves.
+		// THE DISK IS ALREADY GONE, which a reclaim leaves only after the shared files:
+		// what remains of them was shared without its disk, and is removed only if it
+		// names the deployment itself.
 		return c.removeSharedGolden(ctx, builder, deployment, false)
 	case err != nil:
 		return fmt.Errorf("ceph: reclaim %s: %w", disk, err)
@@ -589,6 +636,13 @@ func (c *Client) ReclaimGolden(ctx context.Context, builder, deployment string) 
 	case meta["deployment"] != deployment:
 		return fmt.Errorf("ceph: %s was published by deployment %s, not %s, and is not reclaimed", disk,
 			bounded(meta["deployment"]), bounded(deployment))
+	}
+
+	// THE SHARED FILES FIRST, while the labelled disk still proves the golden this
+	// deployment's: a share interrupted before its labels left an image that records
+	// nothing, and once the disk is gone nothing could prove it ours again.
+	if err := c.removeSharedGolden(ctx, builder, deployment, true); err != nil {
+		return err
 	}
 
 	out, err := c.rbdCmd(ctx, true, "snap", "ls", disk)
@@ -613,7 +667,7 @@ func (c *Client) ReclaimGolden(ctx context.Context, builder, deployment string) 
 		return fmt.Errorf("ceph: move %s to the trash as client.%s: %w", disk, c.cfg.User, err)
 	}
 
-	return c.removeSharedGolden(ctx, builder, deployment, true)
+	return nil
 }
 
 // goldenTrashName reports whether a trash entry is a golden's disk a reclaim moved

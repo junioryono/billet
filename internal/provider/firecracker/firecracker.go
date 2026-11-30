@@ -453,6 +453,14 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 		return nil, errors.New("firecracker: WithLogger was given no logger")
 	}
 
+	// A NODE NAME EVERY GOLDEN RECORDS, refused here rather than at a capture's end,
+	// after its guest was paused.
+	if p.nodeName != "" {
+		if err := checkLabel(p.nodeName, maxSnapshotName); err != nil {
+			return nil, fmt.Errorf("firecracker: WithNodeName: %w", err)
+		}
+	}
+
 	var err error
 
 	if p.execPath, p.execName, err = resolveExec(cfg.BinaryPath); err != nil {

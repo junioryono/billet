@@ -345,6 +345,9 @@ type fakeDisk struct {
 	storeErr   error
 	// goldenList is what GoldenDisks answers.
 	goldenList []provider.GoldenDisk
+	// onShared runs inside SharedGolden, so a test can hold a fetch between reading a
+	// share and taking the store's lock.
+	onShared func()
 }
 
 // fakeShare is one golden's files in the fake store.
@@ -413,6 +416,14 @@ func (d *fakeDisk) SharedGolden(_ context.Context, builder string) ([]byte, stri
 	}
 
 	d.mu.Lock()
+	hook := d.onShared
+	d.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	share, ok := d.shares[builder]
@@ -423,7 +434,9 @@ func (d *fakeDisk) SharedGolden(_ context.Context, builder string) ([]byte, stri
 	return share.record, share.deployment, int64(len(share.state)), int64(len(share.memory)), nil
 }
 
-func (d *fakeDisk) FetchGoldenFiles(_ context.Context, builder, stateDst, memoryDst string) error {
+func (d *fakeDisk) FetchGoldenFiles(
+	_ context.Context, builder string, state, memory io.Writer, stateSize, memorySize int64,
+) error {
 	if err := d.storeCall("fetch", builder); err != nil {
 		return err
 	}
@@ -436,22 +449,23 @@ func (d *fakeDisk) FetchGoldenFiles(_ context.Context, builder, stateDst, memory
 		return fmt.Errorf("no share of %s", builder)
 	}
 
-	// AS rbd export DOES: a destination that exists is refused.
+	// AS THE STORE DOES: a byte past the size given is refused before it is written,
+	// and fewer than it is refused after.
 	for _, f := range []struct {
-		path    string
+		w       io.Writer
 		content []byte
-	}{{stateDst, share.state}, {memoryDst, share.memory}} {
-		out, err := os.OpenFile(f.path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
+		size    int64
+	}{{state, share.state, stateSize}, {memory, share.memory, memorySize}} {
+		if int64(len(f.content)) > f.size {
+			return fmt.Errorf("the share is larger than its %d bytes", f.size)
+		}
+
+		if _, err := f.w.Write(f.content); err != nil {
 			return err
 		}
 
-		if _, err := out.Write(f.content); err != nil {
-			return errors.Join(err, out.Close())
-		}
-
-		if err := out.Close(); err != nil {
-			return err
+		if int64(len(f.content)) != f.size {
+			return fmt.Errorf("the share gave %d bytes of %d", len(f.content), f.size)
 		}
 	}
 
@@ -703,11 +717,15 @@ type fakeHold struct {
 	// at that moment.
 	beforeRelease func(instance string)
 	beforeHeld    func(instance string)
+	// loseReleased makes a released guest hang up without its "released", and then
+	// listen no more, as one whose answer was lost on the way.
+	loseReleased bool
+	released     bool
 }
 
 func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser, error) {
 	f.mu.Lock()
-	silent := f.silent
+	silent := f.silent || (f.loseReleased && f.released)
 	f.mu.Unlock()
 
 	if silent {
@@ -728,8 +746,6 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		}
 
 		if _, err := io.WriteString(guest, guesthold.Held+"\n"); err != nil {
-			f.record("held " + instance)
-
 			return
 		}
 
@@ -749,6 +765,15 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		}
 
 		f.record("released " + instance)
+
+		f.mu.Lock()
+		f.released = true
+		lose := f.loseReleased
+		f.mu.Unlock()
+
+		if lose {
+			return
+		}
 
 		if _, err := io.WriteString(guest, guesthold.Released+"\n"); err != nil {
 			f.record("unanswered " + instance)

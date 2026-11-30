@@ -1,13 +1,16 @@
 package firecracker
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/junioryono/billet/internal/guesthold"
+	"github.com/junioryono/billet/internal/provider"
 )
 
 // How long a node waits for a golden's guest at its hold.
@@ -23,6 +26,9 @@ const (
 	// of the protocol's lines may take once the guest is reached.
 	holdPoll     = 250 * time.Millisecond
 	holdExchange = 10 * time.Second
+	// holdRecheck bounds asking a guest once more, under its lease's lock, that it is
+	// still at the hold it answered at moments before.
+	holdRecheck = 10 * time.Second
 )
 
 // errNeverHeld is a golden build whose guest never answered at its hold: an image
@@ -42,7 +48,7 @@ func (p *Provider) dialHold(ctx context.Context, instance string) (io.ReadWriteC
 // holdTimeout, so a capture pauses a guest that holds nothing per-lease and has
 // nothing of a lease's left to do.
 func (p *Provider) awaitHold(ctx context.Context, instance string) error {
-	if err := p.askHold(ctx, instance, p.holdBound, guesthold.AwaitHeld); err != nil {
+	if err := p.askHold(ctx, instance, p.holdBound, guesthold.AwaitHeld, nil); err != nil {
 		return fmt.Errorf("firecracker: %w: %s did not answer at its hold (is its image's agent one that "+
 			"holds?): %w", errNeverHeld, instance, err)
 	}
@@ -53,14 +59,36 @@ func (p *Provider) awaitHold(ctx context.Context, instance string) error {
 // releaseHold releases a restored fork from the hold its golden was captured at, once
 // its own metadata is in place, so its agent reads the fork's registration and nothing
 // of the golden's.
+//
+// A RELEASE WRITTEN IS A RELEASE, ONCE THE GUEST STOPS LISTENING. The guest's hold
+// closes its listener only when it is released, so after "release" has been written on
+// any connection, a guest with nothing listening has gone on with the fork's metadata,
+// though its "released" was lost: unwinding it then would destroy a runner that may
+// already have registered.
 func (p *Provider) releaseHold(ctx context.Context, instance string) error {
+	var wrote atomic.Bool
+
 	if err := p.askHold(ctx, instance, p.releaseBound, func(stream io.Reader) error {
 		rw, ok := stream.(io.ReadWriter)
 		if !ok {
 			return errors.New("the guest's stream cannot be written")
 		}
 
-		return guesthold.ReleaseHeld(rw)
+		r := bufio.NewReader(rw)
+
+		if err := guesthold.Expect(r, guesthold.Held); err != nil {
+			return err
+		}
+
+		if _, err := io.WriteString(rw, guesthold.Release+"\n"); err != nil {
+			return fmt.Errorf("guesthold: write %q: %w", guesthold.Release, err)
+		}
+
+		wrote.Store(true)
+
+		return guesthold.Expect(r, guesthold.Released)
+	}, func(err error) bool {
+		return wrote.Load() && errors.Is(err, provider.ErrNoGuestListener)
 	}); err != nil {
 		return fmt.Errorf("firecracker: %s was restored and its agent was not released from its hold: %w",
 			instance, err)
@@ -77,9 +105,11 @@ type deadliner interface {
 // askHold dials a guest's hold and runs exchange on it until one succeeds, asking
 // again every holdPoll until bound or ctx ends, and answers the last failure. A guest
 // not yet listening, a connection a resume cut, and a word that is not the protocol's
-// are each asked about again: none of them is the guest at its hold.
+// are each asked about again: none of them is the guest at its hold. settled, when
+// given, says which failure is the outcome asked for after all.
 func (p *Provider) askHold(
 	ctx context.Context, instance string, bound time.Duration, exchange func(io.Reader) error,
+	settled func(error) bool,
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
@@ -88,7 +118,7 @@ func (p *Provider) askHold(
 
 	for {
 		last = p.askOnce(ctx, instance, exchange)
-		if last == nil {
+		if last == nil || (settled != nil && settled(last)) {
 			return nil
 		}
 

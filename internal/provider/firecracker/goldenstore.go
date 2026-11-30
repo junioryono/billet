@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -244,7 +245,14 @@ func (p *Provider) ReclaimGolden(ctx context.Context, builder string) error {
 
 // ShareGolden copies the golden published here as snapshot, which must be the one
 // want names, into the store beside its disk, so another node of the store can fetch
-// it. Under the publish lock, so a removal never takes the files from under the copy.
+// it.
+//
+// CHECKED UNDER THE PUBLISH LOCK, COPIED WITHOUT IT. The copy takes as long as the
+// guest's memory does, and a capture or a fetch waiting that long for the lock would
+// hold everything waiting behind it. A removal that runs during the copy renames the
+// directory away and unlinks its files, which either fails the copy or leaves rbd
+// reading the inode it opened, which is the golden's still; and a fetch digests what it
+// receives against the evidence either way.
 func (p *Provider) ShareGolden(ctx context.Context, snapshot string, want provider.SnapshotEvidence) error {
 	if err := checkSnapshotName(snapshot); err != nil {
 		return err
@@ -255,15 +263,28 @@ func (p *Provider) ShareGolden(ctx context.Context, snapshot string, want provid
 		return err
 	}
 
-	held, err := p.openStore(ctx)
+	statePath, memoryPath, raw, err := p.checkedForShare(ctx, snapshot, want)
 	if err != nil {
 		return err
+	}
+
+	return store.ShareGoldenFiles(ctx, want.Builder, p.owner, statePath, memoryPath, raw)
+}
+
+// checkedForShare proves, under the publish lock, that snapshot is the golden want
+// names and its files are published, and answers their paths and the record's bytes.
+func (p *Provider) checkedForShare(
+	ctx context.Context, snapshot string, want provider.SnapshotEvidence,
+) (string, string, []byte, error) {
+	held, err := p.openStore(ctx)
+	if err != nil {
+		return "", "", nil, err
 	}
 	defer held.close()
 
 	dirFD, err := openOwnedDir(held.fd, snapshot)
 	if err != nil {
-		return fmt.Errorf("firecracker: the snapshot %s: %w", snapshot, err)
+		return "", "", nil, fmt.Errorf("firecracker: the snapshot %s: %w", snapshot, err)
 	}
 
 	dir := os.NewFile(uintptr(dirFD), filepath.Join(held.path, snapshot))
@@ -271,24 +292,23 @@ func (p *Provider) ShareGolden(ctx context.Context, snapshot string, want provid
 
 	record, raw, err := readCompatibilityBytes(dir, filepath.Join(dir.Name(), compatibilityFile))
 	if err != nil {
-		return err
+		return "", "", nil, err
 	}
 
 	if err := record.expected(want, recordDigest(raw), p.owner, dir.Name()); err != nil {
-		return err
+		return "", "", nil, err
 	}
 
-	// THE PATHS ARE IN BILLET'S STORE, under a lock no removal passes, in a directory
-	// nobody else can write (openOwnedDir), and each was judged read-only at its
-	// publication; rbd reads them by path.
+	// THE PATHS ARE IN BILLET'S STORE, in a directory nobody else can write
+	// (openOwnedDir), and each was judged read-only at its publication; rbd reads them
+	// by path.
 	for _, file := range []string{snapshotStateFile, snapshotMemoryFile} {
 		if err := checkPublished(filepath.Join(dir.Name(), file)); err != nil {
-			return err
+			return "", "", nil, err
 		}
 	}
 
-	return store.ShareGoldenFiles(ctx, want.Builder, p.owner, filepath.Join(dir.Name(), snapshotStateFile),
-		filepath.Join(dir.Name(), snapshotMemoryFile), raw)
+	return filepath.Join(dir.Name(), snapshotStateFile), filepath.Join(dir.Name(), snapshotMemoryFile), raw, nil
 }
 
 // FetchGolden publishes here, as snapshot, the golden another node of this store
@@ -298,14 +318,19 @@ func (p *Provider) ShareGolden(ctx context.Context, snapshot string, want provid
 // store first, and must be the record want names (by its digest), this deployment's,
 // and of a guest this host can restore (its fingerprint, recomputed here); the files'
 // sizes must be within the bounds a capture copies within: a state's, and the
-// record's memory. Only then are they
-// copied, and a store holding another golden's bytes under these names fills nothing
-// but the size the record allows.
+// record's memory. Only then are they copied, each held to its size as it arrives
+// (the store refuses a byte past it), so a store holding another golden's bytes under
+// these names fills nothing but the size the record allows.
 //
 // AND DIGESTED ON ARRIVAL (ADR-017): a golden that moves between nodes crosses a trust
-// boundary, so the state and memory are digested as they arrived and must be want's.
-// The copy is published like a capture: staged under the publish lock, sealed 0444,
-// and renamed into place in one step that refuses an existing name.
+// boundary, so the state and memory are digested as they arrive and must be want's.
+// The copy is published like a capture: sealed 0444 in a staging directory and renamed
+// into place in one step that refuses an existing name.
+//
+// STAGED WITHOUT THE PUBLISH LOCK, which is taken only to publish: the copy takes as
+// long as the guest's memory does, and everything else that publishes would wait on
+// it. The staging directory is flocked while it fills, so a sweep under the lock
+// passes over it (sweepStaging), and one a killed fetch left is swept as before.
 //
 // IDEMPOTENT: the golden already published here as snapshot is success; another
 // golden published under that name is refused.
@@ -366,13 +391,7 @@ func (p *Provider) FetchGolden(ctx context.Context, snapshot string, want provid
 			"is a guest of %d", errSnapshotNotExpected, path, stateSize, memorySize, record.Memory)
 	}
 
-	held, err := p.openStore(ctx)
-	if err != nil {
-		return err
-	}
-	defer held.close()
-
-	return p.publishFetched(ctx, held, snapshot, want, raw, stateSize, memorySize)
+	return p.publishFetched(ctx, store, snapshot, want, raw, stateSize, memorySize)
 }
 
 // publishedAs reports whether the golden want names is already published as snapshot,
@@ -438,27 +457,32 @@ func (p *Provider) checkFetchedHost(ctx context.Context, record compatibility, p
 	return nil
 }
 
-// publishFetched copies a share into a staging directory, digests what arrived, seals
-// it and renames it into place as snapshot.
+// publishFetched copies a share into a staging directory it holds, digesting what
+// arrives, seals it, and renames it into place as snapshot under the publish lock.
 func (p *Provider) publishFetched(
-	ctx context.Context, held heldStore, snapshot string, want provider.SnapshotEvidence, raw []byte,
+	ctx context.Context, store GoldenFileStore, snapshot string, want provider.SnapshotEvidence, raw []byte,
 	stateSize, memorySize int64,
 ) error {
-	store, err := p.goldenFiles()
+	storePath := p.snapshotsDir()
+
+	if err := os.MkdirAll(storePath, 0o755); err != nil {
+		return fmt.Errorf("firecracker: create the snapshot store %s: %w", storePath, err)
+	}
+
+	storeFD, err := openOwnedDir(unix.AT_FDCWD, storePath)
 	if err != nil {
 		return err
 	}
-
-	p.sweepStaging(held.path)
+	defer unix.Close(storeFD)
 
 	staging, err := randomName(stagingPrefix)
 	if err != nil {
 		return err
 	}
 
-	stagingPath := filepath.Join(held.path, staging)
+	stagingPath := filepath.Join(storePath, staging)
 
-	if err := unix.Mkdirat(held.fd, staging, 0o700); err != nil {
+	if err := unix.Mkdirat(storeFD, staging, 0o700); err != nil {
 		return fmt.Errorf("firecracker: stage the fetched snapshot %s: %w", snapshot, err)
 	}
 
@@ -470,27 +494,20 @@ func (p *Provider) publishFetched(
 		return err
 	}
 
-	if err := store.FetchGoldenFiles(ctx, want.Builder, filepath.Join(stagingPath, snapshotStateFile),
-		filepath.Join(stagingPath, snapshotMemoryFile)); err != nil {
-		return fail(fmt.Errorf("firecracker: fetch the golden %s: %w", want.Builder, err))
-	}
-
-	stagingFD, err := unix.Openat(held.fd, staging, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	stagingFD, err := unix.Openat(storeFD, staging, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fail(fmt.Errorf("firecracker: open the staged snapshot %s: %w", staging, err))
 	}
 	defer unix.Close(stagingFD)
 
-	for _, f := range []struct {
-		name, want string
-		size       int64
-	}{
-		{snapshotStateFile, want.State, stateSize},
-		{snapshotMemoryFile, want.Memory, memorySize},
-	} {
-		if err := p.sealFetched(ctx, stagingFD, f.name, f.want, f.size); err != nil {
-			return fail(err)
-		}
+	// HELD UNTIL IT IS PUBLISHED OR REMOVED, so a sweep never takes a fetch that is
+	// still filling it; the descriptor's close releases it whatever happens.
+	if err := unix.Flock(stagingFD, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		return fail(fmt.Errorf("firecracker: hold the staged snapshot %s: %w", staging, err))
+	}
+
+	if err := p.fetchInto(ctx, store, stagingFD, want, stateSize, memorySize); err != nil {
+		return fail(err)
 	}
 
 	if err := p.writePublished(stagingFD, compatibilityFile, raw); err != nil {
@@ -503,6 +520,18 @@ func (p *Provider) publishFetched(
 
 	if err := unix.Fsync(stagingFD); err != nil {
 		return fail(fmt.Errorf("firecracker: sync the staged snapshot %s: %w", staging, err))
+	}
+
+	held, err := p.openStore(ctx)
+	if err != nil {
+		return fail(err)
+	}
+	defer held.close()
+
+	// ASKED AGAIN UNDER THE LOCK: a fetch of the same golden that took it first has
+	// published it by now, and this one is then already done.
+	if done, err := p.publishedAs(snapshot, want); done || err != nil {
+		return fail(err)
 	}
 
 	if err := renameNoReplace(held.fd, staging, held.fd, snapshot); err != nil {
@@ -521,46 +550,57 @@ func (p *Provider) publishFetched(
 	return nil
 }
 
-// sealFetched proves one fetched file is a regular file of exactly size bytes whose
-// SHA-256 is want, then makes it read-only and durable as a published file is.
-func (p *Provider) sealFetched(ctx context.Context, stagingFD int, name, want string, size int64) error {
-	fd, err := unix.Openat(stagingFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("firecracker: open the fetched %s: %w", name, err)
+// fetchInto copies a share's state and memory into new files in a staging directory,
+// each held to its size by the store and digested as it arrives, refuses either whose
+// digest is not want's, and seals both read-only and durable.
+func (p *Provider) fetchInto(
+	ctx context.Context, store GoldenFileStore, stagingFD int, want provider.SnapshotEvidence,
+	stateSize, memorySize int64,
+) error {
+	type fetched struct {
+		name, want string
+		file       *os.File
+		hash       hash.Hash
 	}
 
-	f := os.NewFile(uintptr(fd), name)
-	defer f.Close()
-
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return fmt.Errorf("firecracker: read the fetched %s: %w", name, err)
+	files := []*fetched{
+		{name: snapshotStateFile, want: want.State, hash: sha256.New()},
+		{name: snapshotMemoryFile, want: want.Memory, hash: sha256.New()},
 	}
 
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size != size {
-		return fmt.Errorf("firecracker: %w: the fetched %s is not a file of the %d bytes its share records",
-			errSnapshotNotExpected, name, size)
-	}
-
-	hash := sha256.New()
-
-	for copied := int64(0); copied < size; {
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("firecracker: digesting the fetched %s was canceled: %w", name, err)
+	defer func() {
+		for _, f := range files {
+			if f.file != nil {
+				f.file.Close()
+			}
 		}
+	}()
 
-		n, err := io.CopyN(hash, f, min(copyChunk, size-copied))
-		copied += n
-
+	for _, f := range files {
+		fd, err := unix.Openat(stagingFD, f.name,
+			unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o400)
 		if err != nil {
-			return fmt.Errorf("firecracker: digest the fetched %s: %w", name, err)
+			return fmt.Errorf("firecracker: stage the fetched %s: %w", f.name, err)
+		}
+
+		f.file = os.NewFile(uintptr(fd), f.name)
+	}
+
+	if err := store.FetchGoldenFiles(ctx, want.Builder, io.MultiWriter(files[0].file, files[0].hash),
+		io.MultiWriter(files[1].file, files[1].hash), stateSize, memorySize); err != nil {
+		return fmt.Errorf("firecracker: %w: fetch the golden %s: %w", errSnapshotNotExpected, want.Builder, err)
+	}
+
+	for _, f := range files {
+		if got := "sha256:" + hex.EncodeToString(f.hash.Sum(nil)); got != f.want {
+			return fmt.Errorf("firecracker: %w: the fetched %s has digest %s, and the golden's is %s",
+				errSnapshotNotExpected, f.name, got, bounded(f.want))
+		}
+
+		if err := p.sealPublished(f.file, f.name); err != nil {
+			return err
 		}
 	}
 
-	if got := "sha256:" + hex.EncodeToString(hash.Sum(nil)); got != want {
-		return fmt.Errorf("firecracker: %w: the fetched %s has digest %s, and the golden's is %s",
-			errSnapshotNotExpected, name, got, bounded(want))
-	}
-
-	return p.sealPublished(f, name)
+	return nil
 }

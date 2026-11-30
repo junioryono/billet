@@ -6,10 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -36,10 +35,15 @@ const ShareTimeout = 30 * time.Minute
 // fetch it (FetchGoldenFiles). deployment is the deployment sharing it, which a
 // reclaim is scoped by.
 //
-// IDEMPOTENT. A file already shared whole, at the size given and with this record, is
-// left as it is; one shared partially, or with another size or record, is removed and
-// shared again: the record is written last, so an interrupted share is one that never
-// finished.
+// ONLY A GOLDEN deployment PUBLISHED: the disk beside which the files go must record
+// deployment, so a share can neither attach files to another deployment's golden nor
+// replace files another deployment shared, which are refused as they are.
+//
+// THE MEMORY FIRST AND THE STATE'S RECORD LAST, so the record is the last thing a
+// share writes: a share interrupted anywhere before it is one SharedGolden finds
+// unfinished. IDEMPOTENT: a file already shared whole, at the size given and with this
+// record, is left as it is, and one of this deployment's shared partially, or with
+// another size or record, is removed and shared again.
 //
 // BY PATH, from billet's own store: `rbd import` reads the published file, which is
 // 0444 and owned by billet, and creates the image, refusing (exit 17, measured
@@ -61,14 +65,26 @@ func (c *Client) ShareGoldenFiles(
 			maxSharedRecord)
 	}
 
+	disk := c.cfg.CachePool + "/" + GoldenPrefix + builder
+
+	meta, err := c.goldenMeta(ctx, disk)
+	if err != nil {
+		return fmt.Errorf("ceph: share the files of %s: %w", disk, err)
+	}
+
+	if meta["deployment"] != deployment {
+		return fmt.Errorf("ceph: %s records deployment %s, not %s, so its files are not shared beside it",
+			disk, bounded(meta["deployment"]), bounded(deployment))
+	}
+
 	encoded := base64.StdEncoding.EncodeToString(record)
 
 	for _, f := range []struct {
 		path, suffix string
 		record       bool
 	}{
-		{statePath, goldenStateSuffix, true},
 		{memoryPath, goldenMemorySuffix, false},
+		{statePath, goldenStateSuffix, true},
 	} {
 		info, err := os.Stat(f.path)
 		if err != nil {
@@ -87,7 +103,7 @@ func (c *Client) ShareGoldenFiles(
 			want[goldenRecordKey] = encoded
 		}
 
-		if err := c.shareOne(ctx, image, f.path, want); err != nil {
+		if err := c.shareOne(ctx, image, f.path, deployment, want); err != nil {
 			return err
 		}
 	}
@@ -95,15 +111,21 @@ func (c *Client) ShareGoldenFiles(
 	return nil
 }
 
-// shareOne makes image a whole copy of path carrying want, the record key last.
-func (c *Client) shareOne(ctx context.Context, image, path string, want map[string]string) error {
+// shareOne makes image a whole copy of path carrying want, the record key last. An
+// image another deployment's label names is refused, never replaced.
+func (c *Client) shareOne(ctx context.Context, image, path, deployment string, want map[string]string) error {
 	have, err := c.rawMeta(ctx, image)
 
 	switch {
 	case err == nil && sameMeta(have, want):
 		return nil
+	case err == nil && have[goldenMetaPrefix+"deployment"] != "" &&
+		have[goldenMetaPrefix+"deployment"] != deployment:
+		return fmt.Errorf("ceph: %s was shared by deployment %s, and is not replaced by %s", image,
+			bounded(have[goldenMetaPrefix+"deployment"]), bounded(deployment))
 	case err == nil:
-		// THERE AND NOT WHOLE, or not this golden's: removed and shared again.
+		// THIS DEPLOYMENT'S, OR UNLABELLED BESIDE A DISK PROVED THIS DEPLOYMENT'S, and
+		// not whole: removed and shared again.
 		if err := c.removeShared(ctx, image); err != nil {
 			return err
 		}
@@ -252,32 +274,49 @@ func (c *Client) imageSize(ctx context.Context, image string) (int64, error) {
 	return info.Size, nil
 }
 
-// FetchGoldenFiles copies the shared state and memory of builder's golden to
-// stateDst and memoryDst, which must not exist: `rbd export` refuses an existing
-// destination (exit 17, measured 2026-11-30) and writes exactly the image's size.
-// Nothing here is trusted: the caller bounds the sizes first (SharedGolden) and
-// digests what arrived.
-func (c *Client) FetchGoldenFiles(ctx context.Context, builder, stateDst, memoryDst string) error {
+// FetchGoldenFiles copies the shared state and memory of builder's golden to state
+// and memory, at most stateSize and memorySize bytes each, and exactly that many.
+//
+// THE BOUND IS ENFORCED AS IT IS COPIED (`rbd export <image> -` through a capped
+// writer), never only checked afterwards: the sizes were read before the copy, and an
+// image resized or replaced since would otherwise fill the node's disk before anything
+// refused it. Nothing here is trusted beyond that: the caller digests what arrived.
+func (c *Client) FetchGoldenFiles(
+	ctx context.Context, builder string, state, memory io.Writer, stateSize, memorySize int64,
+) error {
 	if !isLeaseID(builder) {
 		return fmt.Errorf("ceph: %s does not name a golden's builder", bounded(builder))
 	}
 
-	for _, f := range []struct{ suffix, dst string }{
-		{goldenStateSuffix, stateDst},
-		{goldenMemorySuffix, memoryDst},
+	for _, f := range []struct {
+		suffix string
+		w      io.Writer
+		size   int64
+	}{
+		{goldenStateSuffix, state, stateSize},
+		{goldenMemorySuffix, memory, memorySize},
 	} {
-		if !filepath.IsAbs(f.dst) || strings.HasPrefix(filepath.Base(f.dst), "-") {
-			return fmt.Errorf("ceph: %s is not a destination billet chose", bounded(f.dst))
+		if f.size <= 0 {
+			return fmt.Errorf("ceph: a fetch of %s%s%s was given no size to hold it to", GoldenPrefix, builder,
+				f.suffix)
 		}
 
 		image := c.cfg.CachePool + "/" + GoldenPrefix + builder + f.suffix
+		capped := &cappedWriter{w: f.w, left: f.size}
 
-		if err := c.rbdCmdWithin(ctx, ShareTimeout, "export", image, f.dst); err != nil {
-			if isNoSuchFile(err) {
+		if err := c.streamWithin(ctx, ShareTimeout, capped, "export", image, "-"); err != nil {
+			switch {
+			case errors.Is(err, errOverBound):
+				return fmt.Errorf("ceph: %s is larger than the %d bytes its share recorded: %w", image, f.size, err)
+			case isNoSuchFile(err):
 				return fmt.Errorf("%w: %s could not be fetched: %w", ErrNoSuchGolden, image, err)
+			default:
+				return fmt.Errorf("ceph: fetch %s as client.%s: %w", image, c.cfg.User, err)
 			}
+		}
 
-			return fmt.Errorf("ceph: fetch %s as client.%s: %w", image, c.cfg.User, err)
+		if capped.written != f.size {
+			return fmt.Errorf("ceph: %s gave %d bytes, and its share recorded %d", image, capped.written, f.size)
 		}
 	}
 

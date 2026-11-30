@@ -154,7 +154,15 @@ func linkPublished(dir *os.File, root int, file, path, jailID string) error {
 func openOwnedDir(at int, name string) (int, error) {
 	fd, err := unix.Openat(at, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return -1, refusalOrUnknown(at, name, name, err)
+		// A DIRECTORY THAT IS NOT THERE IS A GOLDEN THIS NODE DOES NOT HOLD, which a
+		// fetch can bring; a file missing inside one that is there is a publication
+		// that is not whole, and stays only a refusal (linkPublished).
+		refusal := refusalOrUnknown(at, name, name, err)
+		if errors.Is(err, unix.ENOENT) {
+			return -1, fmt.Errorf("%w: %w", provider.ErrGoldenAbsent, refusal)
+		}
+
+		return -1, refusal
 	}
 
 	var st unix.Stat_t
@@ -191,8 +199,7 @@ func openOwnedDir(at int, name string) (int, error) {
 func refusalOrUnknown(at int, name, path string, err error) error {
 	switch {
 	case errors.Is(err, unix.ENOENT):
-		return fmt.Errorf("firecracker: %w: %w: %s does not exist", errSnapshotNotPublished,
-			provider.ErrGoldenAbsent, path)
+		return fmt.Errorf("firecracker: %w: %s does not exist", errSnapshotNotPublished, path)
 	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
 		var st unix.Stat_t
 		if statErr := unix.Fstatat(at, name, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil &&

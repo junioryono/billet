@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -96,6 +97,14 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	lease, _ := provider.LeaseOf(id)
 
+	// THE HOLD IS WAITED FOR BEFORE THE LEASE IS LOCKED: a lease's lock is part of the
+	// node's lifecycle gate, which a List takes whole, and a guest still booting (or one
+	// whose image's agent never holds) would keep every launch and teardown on the node
+	// waiting behind it. Everything is judged again under the lock below.
+	if err := p.goldenBuildAtHold(ctx, id); err != nil {
+		return provider.SnapshotEvidence{}, err
+	}
+
 	unlock, err := p.lockLease(ctx, id)
 	if err != nil {
 		return provider.SnapshotEvidence{}, err
@@ -151,11 +160,11 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 			"and only a golden build, which holds nothing per-lease, is captured", id)
 	}
 
-	// AT ITS HOLD BEFORE ANYTHING IS PAUSED OR TAKEN: a guest still booting has
-	// nothing to capture yet, and the store is not held while it boots, because a
-	// guest that never holds would keep every other capture and fetch waiting.
-	if err := p.awaitHold(ctx, id); err != nil {
-		return provider.SnapshotEvidence{}, err
+	// STILL AT ITS HOLD, now that the lease is locked: asked once more, briefly, so a
+	// guest that left it since (it never does but on a release) is never paused.
+	if err := p.askHold(ctx, id, holdRecheck, guesthold.AwaitHeld, nil); err != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: %w: %s no longer answers at its hold: %w",
+			errNeverHeld, id, err)
 	}
 
 	guest, err := p.jailKernelDigest(j)
@@ -240,6 +249,33 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 	return published.evidence(digest), nil
 }
 
+// goldenBuildAtHold refuses id unless it is a golden build of this deployment whose
+// guest answers at its hold, waiting for that within ctx and the hold's bound. It reads
+// only billet's own records and asks the guest; Capture judges all of it again under
+// the lease's lock.
+func (p *Provider) goldenBuildAtHold(ctx context.Context, id string) error {
+	j, found, err := p.findJail(id)
+	if err != nil {
+		return err
+	}
+
+	if !found {
+		return fmt.Errorf("firecracker: there is no microVM %s to capture", id)
+	}
+
+	shape, err := shapeOf(j)
+	if err != nil {
+		return err
+	}
+
+	if !shape.GoldenBuild {
+		return fmt.Errorf("firecracker: %s was not launched as a golden build, and only a golden build, "+
+			"which holds nothing per-lease, is captured", id)
+	}
+
+	return p.awaitHold(ctx, id)
+}
+
 // errPublishedNotDurable is a snapshot renamed into place whose directories could not
 // be synced after: it is visible and may be restored, and may not survive a crash.
 var errPublishedNotDurable = fmt.Errorf("the snapshot is published and not yet durable: %w",
@@ -279,12 +315,35 @@ func (p *Provider) openStore(ctx context.Context) (heldStore, error) {
 	return heldStore{path: store, fd: fd, unlock: unlock}, nil
 }
 
-// checkSnapshotName refuses a snapshot name that is not one plain directory entry, or
-// that begins with a dash, which the golden's disk records as a positional argument.
+// maxSnapshotName bounds a snapshot's name, which the golden's disk records.
+const maxSnapshotName = 200
+
+// checkSnapshotName refuses a snapshot name that is not one plain directory entry of
+// printable ASCII, at most maxSnapshotName bytes, that begins with neither a dot nor a
+// dash: the golden's disk records it as a positional argument, and a capture finding
+// that out after the pause would have stopped its guest for nothing.
 func checkSnapshotName(name string) error {
-	if name == "" || name != filepath.Base(name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "-") {
+	if err := checkLabel(name, maxSnapshotName); err != nil || name != filepath.Base(name) ||
+		strings.HasPrefix(name, ".") {
 		return fmt.Errorf("firecracker: %w: %s is not a plain snapshot name", errSnapshotNotPublished,
 			bounded(name))
+	}
+
+	return nil
+}
+
+// checkLabel refuses a value a golden's disk could not record as it is: empty, longer
+// than limit, beginning with a dash or a space, or holding anything but printable ASCII.
+func checkLabel(value string, limit int) error {
+	if value == "" || len(value) > limit || value[0] == '-' || value[0] == ' ' {
+		return fmt.Errorf("%s is empty, longer than %d bytes, or begins with a dash or a space", bounded(value),
+			limit)
+	}
+
+	for i := range len(value) {
+		if b := value[i]; b < 0x20 || b > 0x7e {
+			return fmt.Errorf("%s holds a byte that is not printable ASCII", bounded(value))
+		}
 	}
 
 	return nil
@@ -645,11 +704,46 @@ func (p *Provider) sweepStaging(store string) {
 			continue
 		}
 
+		// A FETCH FILLS ITS STAGING WITHOUT THE PUBLISH LOCK, holding a lock on the
+		// directory itself instead (publishFetched): one this cannot take is in use.
+		if busy, err := stagingInUse(filepath.Join(store, entry.Name())); busy || err != nil {
+			if err != nil {
+				p.log.Warn("could not tell whether snapshot staging is in use", "store", store,
+					"staging", entry.Name(), "error", err)
+			}
+
+			continue
+		}
+
 		if err := os.RemoveAll(filepath.Join(store, entry.Name())); err != nil {
 			p.log.Warn("could not remove abandoned snapshot staging", "store", store,
 				"staging", entry.Name(), "error", err)
 		}
 	}
+}
+
+// stagingInUse reports whether another holds the lock on a staging directory, which a
+// fetch holds while it fills one. A directory gone since it was listed is not in use.
+func stagingInUse(path string) (bool, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return false, nil
+		}
+
+		return false, err
+	}
+	defer unix.Close(fd)
+
+	if err := unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			return true, nil
+		}
+
+		return false, err
+	}
+
+	return false, nil
 }
 
 // jailWritten reports whether a file in a jail is owned by the account its VMM runs as.

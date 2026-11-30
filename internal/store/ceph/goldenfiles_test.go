@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -141,6 +142,8 @@ func TestTheCachePoolsGoldensAreListedWhole(t *testing.T) {
 		goldenPool + testGolden: `{"billet.golden.deployment":"dep-1","billet.golden.snapshot":"gold-1",` +
 			`"billet.golden.builder":"` + testBuilder + `","something.else":"x"}`,
 		goldenPool + GoldenPrefix + otherBuilder: ``,
+		// A SHARE WHOSE DISK IS GONE says who shared it.
+		goldenPool + GoldenPrefix + thirdBuilder + "-state": `{"billet.golden.deployment":"dep-1"}`,
 	})
 	f.answer["snap ls"] = byImage(map[string]string{
 		goldenPool + testGolden:                  `[{"id":4,"name":"g20261021030405","size":1}]`,
@@ -160,14 +163,16 @@ func TestTheCachePoolsGoldensAreListedWhole(t *testing.T) {
 	want := []Golden{
 		{Builder: otherBuilder, Disk: true, Meta: map[string]string{}, Children: []string{}},
 		{
-			Builder: testBuilder, Disk: true, Shared: true,
+			Builder: testBuilder, Disk: true, Shared: true, Files: true,
 			Meta:        map[string]string{"deployment": "dep-1", "snapshot": "gold-1", "builder": testBuilder},
 			Generations: []string{"g20261021030405"}, Children: []string{"billet-cache/billet-fork"},
 		},
 		// A DISK THAT VANISHED between the listing and its reading: aaaa… was listed
 		// and the table answers absent for it.
 		{Builder: strings.Repeat("a", 32)},
-		{Builder: thirdBuilder},
+		// A PARTIAL SHARE WITH NO DISK is listed with its files and who shared them,
+		// not as gone.
+		{Builder: thirdBuilder, Files: true, Meta: map[string]string{"deployment": "dep-1"}},
 	}
 
 	if len(goldens) != len(want) {
@@ -176,7 +181,7 @@ func TestTheCachePoolsGoldensAreListedWhole(t *testing.T) {
 
 	for i := range want {
 		g, w := goldens[i], want[i]
-		if g.Builder != w.Builder || g.Disk != w.Disk || g.Shared != w.Shared ||
+		if g.Builder != w.Builder || g.Disk != w.Disk || g.Shared != w.Shared || g.Files != w.Files ||
 			!mapsEqual(g.Meta, w.Meta) || !slices.Equal(g.Generations, w.Generations) ||
 			!slices.Equal(g.Children, w.Children) {
 			t.Errorf("golden %d = %+v, want %+v", i, g, w)
@@ -232,16 +237,18 @@ func TestAGoldenListingThatCannotBeReadIsAnError(t *testing.T) {
 	}
 }
 
-// A RECLAIM REMOVES EVERY GENERATION, THEN MOVES THE DISK TO THE TRASH, THEN REMOVES
-// THE SHARED FILES, and never asks `rbd rm` of the disk, which a clone of a removed
-// generation makes it refuse (measured, exit 39).
-func TestAReclaimRemovesTheGenerationsThenTrashesTheDiskThenItsFiles(t *testing.T) {
+// A RECLAIM REMOVES THE SHARED FILES WHILE THE DISK STILL PROVES THEM ITS OWN, THEN
+// EVERY GENERATION, THEN MOVES THE DISK TO THE TRASH, and never asks `rbd rm` of the
+// disk, which a clone of a removed generation makes it refuse (measured, exit 39). A
+// shared file an interrupted share left unlabelled goes too, since the disk proves it.
+func TestAReclaimRemovesItsFilesThenTheGenerationsThenTrashesTheDisk(t *testing.T) {
 	t.Parallel()
 
 	f := newGoldenFake()
 	f.answer["image-meta list"] = byImage(map[string]string{
-		goldenPool + testGolden:            `{"billet.golden.deployment":"dep-1"}`,
-		goldenPool + testGolden + "-state": `{"billet.golden.deployment":"dep-1"}`,
+		goldenPool + testGolden:             `{"billet.golden.deployment":"dep-1"}`,
+		goldenPool + testGolden + "-state":  `{"billet.golden.deployment":"dep-1"}`,
+		goldenPool + testGolden + "-memory": ``,
 	})
 	f.answer["snap ls"] = answering(`[{"name":"g20261021030405"},{"name":"g20261022030405"}]`, nil)
 
@@ -249,8 +256,8 @@ func TestAReclaimRemovesTheGenerationsThenTrashesTheDiskThenItsFiles(t *testing.
 		t.Fatalf("ReclaimGolden: %v", err)
 	}
 
-	want := []string{"image-meta list", "snap ls", "snap rm", "snap rm", "trash mv", "image-meta list", "rm",
-		"image-meta list"}
+	want := []string{"image-meta list", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
+		"snap rm", "trash mv"}
 	if got := f.verbs(); !slices.Equal(got, want) {
 		t.Fatalf("the reclaim ran %v, want %v", got, want)
 	}
@@ -264,8 +271,9 @@ func TestAReclaimRemovesTheGenerationsThenTrashesTheDiskThenItsFiles(t *testing.
 		t.Errorf("the reclaim trashed %v, want the golden's disk", trashed)
 	}
 
-	if rm := f.wordsOf("rm"); len(rm) != 1 || rm[0][1] != goldenPool+testGolden+"-state" {
-		t.Errorf("the reclaim removed %v, want only the shared state", rm)
+	if rm := f.wordsOf("rm"); len(rm) != 2 || rm[0][1] != goldenPool+testGolden+"-state" ||
+		rm[1][1] != goldenPool+testGolden+"-memory" {
+		t.Errorf("the reclaim removed %v, want the shared state and memory", rm)
 	}
 }
 
@@ -388,15 +396,19 @@ func goldenFiles(t *testing.T) (string, string) {
 
 var testRecord = []byte("{\"format\": 4}\n")
 
-// A SHARE IMPORTS EACH FILE, THEN LABELS IT, THE RECORD LAST: an interrupted share is
-// one whose record was never written, which a fetch takes for no share at all.
+// ourDisk is the golden's disk, labelled as dep-1's, which a share must find first.
+const ourDisk = `{"billet.golden.deployment":"dep-1"}`
+
+// A SHARE IMPORTS THE MEMORY, THEN THE STATE, LABELLING EACH, THE STATE'S RECORD LAST
+// OF ALL: an interrupted share is one whose record was never written, which a fetch
+// takes for no share at all.
 func TestAGoldensFilesAreSharedWithTheRecordLast(t *testing.T) {
 	t.Parallel()
 
 	state, memory := goldenFiles(t)
 
 	f := newGoldenFake()
-	f.answer["image-meta list"] = byImage(map[string]string{})
+	f.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
 
 	if err := goldenFakeClient(t, f).ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory,
 		testRecord); err != nil {
@@ -404,8 +416,8 @@ func TestAGoldensFilesAreSharedWithTheRecordLast(t *testing.T) {
 	}
 
 	imports := f.wordsOf("import")
-	if len(imports) != 2 || !slices.Equal(imports[0][1:], []string{state, goldenPool + testGolden + "-state"}) ||
-		!slices.Equal(imports[1][1:], []string{memory, goldenPool + testGolden + "-memory"}) {
+	if len(imports) != 2 || !slices.Equal(imports[0][1:], []string{memory, goldenPool + testGolden + "-memory"}) ||
+		!slices.Equal(imports[1][1:], []string{state, goldenPool + testGolden + "-state"}) {
 		t.Errorf("the share imported %v", imports)
 	}
 
@@ -415,11 +427,11 @@ func TestAGoldensFilesAreSharedWithTheRecordLast(t *testing.T) {
 	}
 
 	want := []string{
+		goldenPool + testGolden + "-memory billet.golden.size=4096",
+		goldenPool + testGolden + "-memory billet.golden.deployment=dep-1",
 		goldenPool + testGolden + "-state billet.golden.size=70001",
 		goldenPool + testGolden + "-state billet.golden.deployment=dep-1",
 		goldenPool + testGolden + "-state billet.golden.record=" + base64.StdEncoding.EncodeToString(testRecord),
-		goldenPool + testGolden + "-memory billet.golden.size=4096",
-		goldenPool + testGolden + "-memory billet.golden.deployment=dep-1",
 	}
 	if !slices.Equal(labels, want) {
 		t.Errorf("the share labelled %v, want %v", labels, want)
@@ -443,6 +455,7 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 
 	whole := newGoldenFake()
 	whole.answer["image-meta list"] = byImage(map[string]string{
+		goldenPool + testGolden: ourDisk,
 		goldenPool + testGolden + "-state": `{"billet.golden.size":"70001","billet.golden.deployment":"dep-1",` +
 			`"billet.golden.record":"` + record + `"}`,
 		goldenPool + testGolden + "-memory": `{"billet.golden.size":"4096","billet.golden.deployment":"dep-1"}`,
@@ -453,12 +466,13 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 		t.Fatalf("ShareGoldenFiles of a whole share: %v", err)
 	}
 
-	if got := whole.verbs(); !slices.Equal(got, []string{"image-meta list", "image-meta list"}) {
-		t.Errorf("a whole share ran %v, want only its two readings", got)
+	if got := whole.verbs(); !slices.Equal(got, []string{"image-meta list", "image-meta list", "image-meta list"}) {
+		t.Errorf("a whole share ran %v, want only its three readings", got)
 	}
 
 	partial := newGoldenFake()
 	partial.answer["image-meta list"] = byImage(map[string]string{
+		goldenPool + testGolden:             ourDisk,
 		goldenPool + testGolden + "-state":  `{"billet.golden.size":"70001"}`,
 		goldenPool + testGolden + "-memory": `{"billet.golden.size":"4096","billet.golden.deployment":"dep-1"}`,
 	})
@@ -474,6 +488,32 @@ func TestASharedGoldenIsSharedOnceAndAPartialOneAgain(t *testing.T) {
 
 	if imports := partial.wordsOf("import"); len(imports) != 1 || imports[0][2] != goldenPool+testGolden+"-state" {
 		t.Errorf("a partial share imported %v, want the state again", imports)
+	}
+
+	// ANOTHER DEPLOYMENT'S IS NEVER REPLACED, and nothing is shared beside a disk that
+	// is not this deployment's.
+	for name, meta := range map[string]map[string]string{
+		"a file another deployment shared": {
+			goldenPool + testGolden:             ourDisk,
+			goldenPool + testGolden + "-memory": `{"billet.golden.size":"1","billet.golden.deployment":"dep-2"}`,
+		},
+		"a disk another deployment published": {goldenPool + testGolden: `{"billet.golden.deployment":"dep-2"}`},
+		"a disk that records no deployment":   {goldenPool + testGolden: ``},
+		"no disk at all":                      {},
+	} {
+		f := newGoldenFake()
+		f.answer["image-meta list"] = byImage(meta)
+
+		if err := goldenFakeClient(t, f).ShareGoldenFiles(t.Context(), testBuilder, "dep-1", state, memory,
+			testRecord); err == nil {
+			t.Errorf("a share beside %s succeeded", name)
+		}
+
+		for _, verb := range f.verbs() {
+			if verb != "image-meta list" {
+				t.Errorf("a refused share beside %s ran %s", name, verb)
+			}
+		}
 	}
 
 	for name, share := range map[string]func(*Client) error{
@@ -559,39 +599,98 @@ func TestASharedGoldenIsReadWholeOrNotAtAll(t *testing.T) {
 	}
 }
 
-// A FETCH EXPORTS EACH FILE TO WHERE BILLET CHOSE, and a share that is not there is
-// told apart.
-func TestAGoldensFilesAreFetchedToWhereBilletChose(t *testing.T) {
+// A FETCH STREAMS EACH FILE OUT, HELD TO ITS SIZE AS IT ARRIVES: a byte past it, or
+// fewer than it, is refused; a share that is not there is told apart.
+func TestAGoldensFilesAreFetchedHeldToTheirSize(t *testing.T) {
 	t.Parallel()
 
-	f := newGoldenFake()
+	shares := map[string]string{
+		goldenPool + testGolden + "-state":  strings.Repeat("s", 70001),
+		goldenPool + testGolden + "-memory": strings.Repeat("m", 4096),
+	}
 
-	if err := goldenFakeClient(t, f).FetchGoldenFiles(t.Context(), testBuilder, "/srv/s/.staging-1/snapshot.state",
-		"/srv/s/.staging-1/snapshot.mem"); err != nil {
+	f := newGoldenFake()
+	c := goldenStreamClient(t, f, shares)
+
+	var state, memory bytes.Buffer
+
+	if err := c.FetchGoldenFiles(t.Context(), testBuilder, &state, &memory, 70001, 4096); err != nil {
 		t.Fatalf("FetchGoldenFiles: %v", err)
 	}
 
-	exports := f.wordsOf("export")
-	if len(exports) != 2 ||
-		!slices.Equal(exports[0][1:], []string{goldenPool + testGolden + "-state", "/srv/s/.staging-1/snapshot.state"}) ||
-		!slices.Equal(exports[1][1:], []string{goldenPool + testGolden + "-memory", "/srv/s/.staging-1/snapshot.mem"}) {
-		t.Errorf("the fetch exported %v", exports)
+	if state.String() != shares[goldenPool+testGolden+"-state"] ||
+		memory.String() != shares[goldenPool+testGolden+"-memory"] {
+		t.Errorf("the fetch wrote %d and %d bytes, want the shares", state.Len(), memory.Len())
 	}
 
-	gone := newGoldenFake()
-	gone.answer["export"] = answering("", absent(goldenPool+testGolden+"-state"))
-
-	if err := goldenFakeClient(t, gone).FetchGoldenFiles(t.Context(), testBuilder, "/srv/s/a", "/srv/s/b"); !errors.Is(err, ErrNoSuchGolden) {
-		t.Errorf("FetchGoldenFiles of a share that is not there = %v, want ErrNoSuchGolden", err)
+	// THE RAW ARGUMENTS, since dropFlags takes rbd's "-" (its standard output) for a flag.
+	if len(f.calls) != 2 ||
+		!slices.Equal(f.calls[0][len(f.calls[0])-3:], []string{"export", goldenPool + testGolden + "-state", "-"}) ||
+		!slices.Equal(f.calls[1][len(f.calls[1])-3:], []string{"export", goldenPool + testGolden + "-memory", "-"}) {
+		t.Errorf("the fetch exported %v", f.calls)
 	}
 
-	for _, dst := range []string{"relative/snapshot.state", "/srv/s/-state"} {
-		refused := newGoldenFake()
-		if err := goldenFakeClient(t, refused).FetchGoldenFiles(t.Context(), testBuilder, dst, "/srv/s/b"); err == nil ||
-			len(refused.calls) != 0 {
-			t.Errorf("FetchGoldenFiles to %q = %v, ran %v", dst, err, refused.calls)
+	for name, tc := range map[string]struct{ stateSize, memorySize int64 }{
+		"a memory larger than its share recorded": {70001, 4095},
+		"a state shorter than its share recorded": {70002, 4096},
+		"no size at all": {0, 4096},
+	} {
+		var state, memory bytes.Buffer
+
+		err := goldenStreamClient(t, newGoldenFake(), shares).FetchGoldenFiles(t.Context(), testBuilder, &state,
+			&memory, tc.stateSize, tc.memorySize)
+		if err == nil {
+			t.Errorf("FetchGoldenFiles with %s succeeded", name)
+		}
+
+		if int64(memory.Len()) > tc.memorySize || int64(state.Len()) > tc.stateSize {
+			t.Errorf("FetchGoldenFiles with %s wrote %d and %d bytes, past its bounds", name, state.Len(),
+				memory.Len())
 		}
 	}
+
+	var discard bytes.Buffer
+	if err := goldenStreamClient(t, newGoldenFake(), map[string]string{}).FetchGoldenFiles(t.Context(),
+		testBuilder, &discard, &discard, 1, 1); !errors.Is(err, ErrNoSuchGolden) {
+		t.Errorf("FetchGoldenFiles of a share that is not there = %v, want ErrNoSuchGolden", err)
+	}
+}
+
+// goldenStreamClient is a goldenFake's client whose streamed exports write the share
+// named by the image, through the writer they are given, and are recorded as calls.
+func goldenStreamClient(t *testing.T, f *goldenFake, shares map[string]string) *Client {
+	t.Helper()
+
+	c := goldenFakeClient(t, f)
+	c.stream = func(ctx context.Context, _ string, args []string, w io.Writer) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		f.calls = append(f.calls, args)
+
+		words := dropFlags(args)
+		image := words[1]
+
+		content, ok := shares[image]
+		if !ok {
+			return absent(image)
+		}
+
+		// IN CHUNKS, as rbd writes, so a cap refuses partway.
+		for content != "" {
+			n := min(len(content), 1024)
+			if _, err := io.WriteString(w, content[:n]); err != nil {
+				return err
+			}
+
+			content = content[n:]
+		}
+
+		return nil
+	}
+
+	return c
 }
 
 // NO SWEEP OF CACHE VOLUMES TAKES A GOLDEN'S IMAGES: the orphan report and the kernel

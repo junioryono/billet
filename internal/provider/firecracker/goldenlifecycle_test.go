@@ -2,13 +2,17 @@ package firecracker
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -135,18 +139,46 @@ func TestACaptureAsksTheHoldAndLabelsItsGolden(t *testing.T) {
 	h := newHarness(t, WithNodeName("ubuntu-01"))
 	_, vmm := h.launchGolden(t)
 
-	var stateAtHeld string
+	var (
+		stateAtHeld string
+		asked       int
+		lockedAt    error
+	)
 
 	h.hold.mu.Lock()
-	h.hold.beforeHeld = func(string) { stateAtHeld = vmm.currentState() }
+	h.hold.beforeHeld = func(string) {
+		asked++
+		if asked > 1 {
+			return
+		}
+
+		stateAtHeld = vmm.currentState()
+
+		// NOTHING OF THE NODE'S IS HELD WHILE THE HOLD IS WAITED FOR: the whole
+		// lifecycle gate, which a List takes and a lease's lock shares, is free.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+
+		unlock, err := h.p.lockLifecycle(ctx)
+		if err == nil {
+			unlock()
+		}
+
+		lockedAt = err
+	}
 	h.hold.mu.Unlock()
 
 	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
 
-	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance}) {
-		t.Errorf("the capture asked the hold %v, want it asked once and not released", events)
+	if lockedAt != nil {
+		t.Errorf("the node's lifecycle was held while the capture waited for the hold: %v", lockedAt)
+	}
+
+	// ASKED BEFORE THE LEASE IS LOCKED, AND ONCE MORE UNDER IT; NEVER RELEASED.
+	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance, "held " + theInstance}) {
+		t.Errorf("the capture asked the hold %v, want it asked twice and not released", events)
 	}
 
 	// THE HOLD CAME FIRST: the guest was running when it answered, and is paused now.
@@ -227,6 +259,28 @@ func TestAForkIsReleasedOnlyOnceItRunsWithItsOwnMetadata(t *testing.T) {
 	if err != nil || shape.RestoredFrom == nil || *shape.RestoredFrom != (restoredFrom{Snapshot: "gold-1",
 		Builder: theBuilder}) {
 		t.Errorf("the fork's shape record is %+v (%v), want it to name the golden it came from", shape, err)
+	}
+}
+
+// A FORK WHOSE "released" IS LOST IS STILL RELEASED: once the release was written, a
+// guest that stops listening has gone on with the fork's metadata, and unwinding it
+// would destroy a runner that may already have registered.
+func TestAForkWhoseAnswerIsLostIsStillReleased(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+	h.hold.mu.Lock()
+	h.hold.loseReleased = true
+	h.hold.mu.Unlock()
+
+	inst, _, err := h.restoreWith(t, "gold-1")
+	if err != nil || inst == nil || !inst.Running {
+		t.Fatalf("Restore of a fork whose answer was lost = %v, %v, want it running", inst, err)
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); err != nil {
+		t.Errorf("the released fork's jail is gone: %v", err)
 	}
 }
 
@@ -622,6 +676,49 @@ func TestAFetchRefusesAnythingButTheGoldenItsEvidenceNames(t *testing.T) {
 	}
 }
 
+// TWO FETCHES OF ONE GOLDEN AT ONCE BOTH SUCCEED, and leave it published once: each
+// copies without the store's lock, and the second, finding it published once it takes
+// the lock to publish, removes its own copy and is done.
+func TestTwoFetchesOfOneGoldenBothSucceedAndPublishItOnce(t *testing.T) {
+	t.Parallel()
+
+	from, to := newHarness(t), newHarness(t)
+	want := sharedFrom(t, from, to)
+
+	// BOTH READ THE SHARE BEFORE EITHER TAKES THE LOCK, so each found the golden
+	// absent before the lock, and only the check under it can tell the second.
+	var arrived sync.WaitGroup
+
+	arrived.Add(2)
+
+	to.disk.mu.Lock()
+	to.disk.onShared = func() {
+		arrived.Done()
+		arrived.Wait()
+	}
+	to.disk.mu.Unlock()
+
+	errs := make(chan error, 2)
+
+	for range 2 {
+		go func() { errs <- to.p.FetchGolden(t.Context(), "gold-9", want) }()
+	}
+
+	for range 2 {
+		if err := <-errs; err != nil {
+			t.Errorf("a fetch beside another of the same golden = %v", err)
+		}
+	}
+
+	for _, file := range []string{snapshotStateFile, snapshotMemoryFile, compatibilityFile} {
+		if err := checkPublished(filepath.Join(to.p.snapshotsDir(), "gold-9", file)); err != nil {
+			t.Errorf("the fetched %s: %v", file, err)
+		}
+	}
+
+	assertNoStaging(t, to)
+}
+
 // A FETCH NEVER REPLACES ANOTHER GOLDEN PUBLISHED UNDER ITS NAME.
 func TestAFetchNeverReplacesAnotherGolden(t *testing.T) {
 	t.Parallel()
@@ -682,13 +779,70 @@ func TestTheStoresGoldensAreReclaimedAsThisDeployments(t *testing.T) {
 	}
 }
 
-// A SNAPSHOT NAME THE GOLDEN'S DISK COULD NOT CARRY IS REFUSED.
-func TestASnapshotNameBeginningWithADashIsRefused(t *testing.T) {
+// A SNAPSHOT NAME OR A NODE NAME THE GOLDEN'S DISK COULD NOT CARRY IS REFUSED before
+// any guest is paused: a snapshot's by Capture's first check, a node's by New.
+func TestANameTheGoldensDiskCouldNotCarryIsRefused(t *testing.T) {
 	t.Parallel()
 
-	for _, name := range []string{"-gold", "", ".gold", "a/b"} {
+	for _, name := range []string{"-gold", "", ".gold", "a/b", " gold", "gold-\u00e9", strings.Repeat("g", 201)} {
 		if err := checkSnapshotName(name); err == nil {
 			t.Errorf("checkSnapshotName accepted %q", name)
 		}
+	}
+
+	if err := checkSnapshotName("gold-1." + strings.Repeat("g", 190)); err != nil {
+		t.Errorf("checkSnapshotName refused a plain name: %v", err)
+	}
+
+	for _, node := range []string{"ubuntu-\u00e9", "-ubuntu", "ubuntu\n01"} {
+		if _, err := tryHarness(t, WithNodeName(node)); err == nil || !strings.Contains(err.Error(), "WithNodeName") {
+			t.Errorf("New with the node name %q = %v, want it refused", node, err)
+		}
+	}
+}
+
+// A STAGING ANOTHER HOLDS IS NOT SWEPT: a fetch fills one without the publish lock,
+// holding a lock on the directory itself, and a capture's sweep under the publish lock
+// passes over it, while it takes one nobody holds.
+func TestASweepPassesOverAStagingAnotherHolds(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+
+	if err := os.MkdirAll(h.p.snapshotsDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	held := filepath.Join(h.p.snapshotsDir(), stagingPrefix+"held")
+	left := filepath.Join(h.p.snapshotsDir(), stagingPrefix+"left")
+
+	for _, dir := range []string{held, left} {
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fd, err := os.Open(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fd.Close()
+
+	if err := unix.Flock(int(fd.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+
+	h.launchGolden(t)
+
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	if _, err := os.Lstat(held); err != nil {
+		t.Errorf("the sweep took a staging another holds: %v", err)
+	}
+
+	if _, err := os.Lstat(left); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the sweep left a staging nobody holds: %v", err)
 	}
 }

@@ -127,6 +127,17 @@ func TestRealGoldenIsHeldSharedFetchedRestoredAndReclaimed(t *testing.T) {
 	}
 
 	evidence, err := p.Capture(t.Context(), builder, snapshot, "repository:billet-testbed/jobs")
+
+	// BOTH LOCAL COPIES GO WHATEVER THE TEST REACHES, each only if it is this golden: a
+	// removal of one already removed, or never fetched, is done.
+	t.Cleanup(func() {
+		for _, name := range []string{snapshot, fetched} {
+			if err := p.RemoveGolden(context.WithoutCancel(t.Context()), name, evidence); err != nil {
+				t.Errorf("remove the local copy %s in cleanup: %v", name, err)
+			}
+		}
+	})
+
 	if err != nil {
 		t.Fatalf("Capture the golden build at its hold: %v", err)
 	}

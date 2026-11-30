@@ -101,7 +101,7 @@ func TestACaptureThatCannotPublishItsDiskLeavesTheGuestRunning(t *testing.T) {
 				t.Helper()
 
 				if err := os.WriteFile(h.p.jailFor(theInstance).shapeFile(),
-					[]byte(`{"vcpus":2,"memory_bytes":2147483648}`+"\n"), 0o600); err != nil {
+					[]byte(`{"vcpus":2,"memory_bytes":2147483648,"golden_build":true}`+"\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},

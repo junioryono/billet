@@ -1515,7 +1515,14 @@ check_contract
 # BILLET_AGENT_HOLD_BEGIN — the block between these markers is extracted and EXECUTED
 # by TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased.
 hold_read=0
-hold=$(fetch hold-for-capture 2>/dev/null) || hold_read=$?
+hold=$(fetch hold-for-capture) || hold_read=$?
+# COULD NOT TELL IS NOT "NO HOLD": a golden build whose key went unread would carry
+# on as a job and read a lease's values into the golden. Only an absent key (3) or an
+# answer (0) goes on.
+if [ "$hold_read" -ne 0 ] && [ "$hold_read" -ne 3 ]; then
+	log "could not read whether this guest holds for a capture, so it runs nothing"
+	exit 1
+fi
 if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 	log "holding for a capture; nothing of a lease is read until this guest is released"
 	if ! "${GUEST_BILLET:-/opt/billet/bin/billet}" guest hold; then

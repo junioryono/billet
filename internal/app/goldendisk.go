@@ -45,7 +45,7 @@ func goldenDisksOf(goldens []ceph.Golden) []provider.GoldenDisk {
 		disks = append(disks, provider.GoldenDisk{
 			Builder: g.Builder, Deployment: g.Meta["deployment"], Node: g.Meta["node"],
 			Snapshot: g.Meta["snapshot"], Scope: g.Meta["scope"],
-			Generations: g.Generations, Children: g.Children, Disk: g.Disk, Shared: g.Shared,
+			Generations: g.Generations, Children: g.Children, Disk: g.Disk, Shared: g.Shared, Files: g.Files,
 		})
 	}
 

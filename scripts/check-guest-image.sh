@@ -1266,7 +1266,7 @@ fi
 # A GOLDEN BUILD HOLDS BEFORE IT READS ANYTHING PER-LEASE (ADR-017, #508), through
 # billet in the guest. An agent that cannot hold is a golden build its node can never
 # capture, and a fork that is never released.
-if [ -x "$GUEST_BILLET" ] && grep -Fq 'hold=$(fetch hold-for-capture 2>/dev/null)' "$AGENT" &&
+if [ -x "$GUEST_BILLET" ] && grep -Fq 'hold=$(fetch hold-for-capture)' "$AGENT" &&
 	grep -Fq '"${GUEST_BILLET:-/opt/billet/bin/billet}" guest hold' "$AGENT"; then
 	pass "the agent holds a golden build for its capture through billet guest hold"
 else
