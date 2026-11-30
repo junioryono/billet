@@ -202,6 +202,13 @@ func (d *Disk) DiscardRoot(ctx context.Context, name string) error {
 
 	volume, ok := reg.Lookup(name)
 	if !ok {
+		// THE ABSENCE MADE DURABLE FIRST: a process that died between a Forget's
+		// rename and its directory's flush left a removal a power loss could undo,
+		// and the provider removes the jail on this answer.
+		if err := reg.Sync(); err != nil {
+			return err
+		}
+
 		return d.store.DiscardRoot(ctx, name)
 	}
 

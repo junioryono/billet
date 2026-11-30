@@ -118,18 +118,20 @@ func (s registryState) check() error {
 	}
 
 	names := map[string]bool{}
+	ids := map[uint32]bool{}
 
 	for _, v := range s.Volumes {
 		switch {
-		case v.ID >= s.NextID:
-			return fmt.Errorf("thin id %d is at or past its next id %d", v.ID, s.NextID)
-		case names[v.Name]:
-			return fmt.Errorf("volume %s is recorded twice", v.Name)
+		case v.ID == 0 || v.ID >= s.NextID:
+			return fmt.Errorf("thin id %d is no id the registry handed out (next %d)", v.ID, s.NextID)
+		case names[v.Name] || ids[v.ID]:
+			return fmt.Errorf("volume %s or thin id %d is recorded twice", v.Name, v.ID)
 		case !origins[v.Origin]:
 			return fmt.Errorf("volume %s reads %s, which is no recorded origin", v.Name, v.Origin)
 		}
 
 		names[v.Name] = true
+		ids[v.ID] = true
 	}
 
 	return nil
@@ -213,6 +215,17 @@ func (r *Registry) ForgetOrigin(name string) error {
 	}
 
 	r.state = next
+
+	return nil
+}
+
+// Sync flushes the registry's directory, so an absence a reader saw is durable before
+// anything is done on it: a process that died between the registry's rename and its
+// directory's flush left a removal a power loss could still undo.
+func (r *Registry) Sync() error {
+	if err := (durablefile.Installer{}).SyncDirectory(r.dir); err != nil {
+		return fmt.Errorf("thinpool: flush the volume registry's directory: %w", err)
+	}
 
 	return nil
 }

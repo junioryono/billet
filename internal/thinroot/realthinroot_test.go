@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -168,11 +170,11 @@ func TestARealThinRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	// GROWN PAST THE GENERATION'S 256 MiB: 486,100,992 bytes on kernel 7.0's ext4.
-	var fs syscall.Statfs_t
-	if err := syscall.Statfs(mnt, &fs); err != nil {
+	var statfs syscall.Statfs_t
+	if err := syscall.Statfs(mnt, &statfs); err != nil {
 		t.Fatal(err)
 	}
-	if size := int64(fs.Blocks) * fs.Bsize; size < 400<<20 {
+	if size := int64(statfs.Blocks) * statfs.Bsize; size < 400<<20 {
 		t.Errorf("the grown filesystem holds %d bytes, not the root disk's", size)
 	}
 	run("umount", mnt)
@@ -183,8 +185,8 @@ func TestARealThinRoot(t *testing.T) {
 	}
 
 	run("mount", "-o", "ro,noload", b, mnt)
-	if _, err := os.Stat(filepath.Join(mnt, "job")); err == nil {
-		t.Error("the second root disk holds the first's write")
+	if _, err := os.Stat(filepath.Join(mnt, "job")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the second root disk holds the first's write, or cannot say: %v", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(mnt, "golden")); err != nil || !bytes.Equal(got, marker) {
 		t.Errorf("the second root disk does not hold the generation's file: %q, %v", got, err)
@@ -212,5 +214,15 @@ func TestARealThinRoot(t *testing.T) {
 
 	if strings.Contains(rbd("device", "list"), origins[0]) {
 		t.Error("the released origin is still mapped")
+	}
+
+	// THE PURGE DELETES THE RELEASED ORIGIN: it is in the trash, a clone child of the
+	// generation, until then.
+	if _, err := store.PurgeTrash(ctx); err != nil {
+		t.Fatalf("PurgeTrash: %v", err)
+	}
+
+	if trash := rbd("trash", "ls", cfg.CachePool); strings.Contains(trash, origins[0]) {
+		t.Errorf("the purge left the released origin in the trash: %s", trash)
 	}
 }

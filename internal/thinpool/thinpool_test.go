@@ -13,13 +13,40 @@ import (
 // fakeHost answers dmsetup and blockdev as a host with the given devices would.
 type fakeHost struct {
 	calls   [][]string
-	devices map[string]string // dm name -> table
+	devices map[string]string // dm name -> table, devices named by number as the kernel prints them
 	fail    map[string]error  // first argument after the command -> error
 	size    string
+	// status is what `dmsetup status` of the pool answers.
+	status string
 }
 
+// healthyStatus is a pool in read-write mode.
+const healthyStatus = "0 2097152 thin-pool 1 10/4096 0/16384 - rw discard_passdown error_if_no_space - 1024"
+
 func newFakeHost() *fakeHost {
-	return &fakeHost{devices: map[string]string{}, fail: map[string]error{}, size: "209715200\n"}
+	return &fakeHost{devices: map[string]string{}, fail: map[string]error{}, size: "209715200\n",
+		status: healthyStatus}
+}
+
+// kernelTable is a table as the kernel prints it back: every device by number,
+// the pool at 252:0 and any other device at 7:7.
+func kernelTable(table string) string {
+	lines := strings.Split(table, "\n")
+	for n, line := range lines {
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			switch {
+			case strings.HasPrefix(f, "/dev/mapper/"):
+				fields[i] = "252:0"
+			case strings.HasPrefix(f, "/dev/"):
+				fields[i] = "7:7"
+			}
+		}
+
+		lines[n] = strings.Join(fields, " ")
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, error) {
@@ -38,11 +65,19 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 			return nil, errors.New("device-mapper: table ioctl on " + args[1] + " failed: No such device or address")
 		}
 
+		if strings.Contains(table, " thin ") {
+			table = kernelTable(table)
+		}
+
 		return []byte(table + "\n"), nil
 	case bin == "dmsetup" && args[0] == "create":
 		h.devices[args[1]] = args[3]
 
 		return nil, nil
+	case bin == "dmsetup" && args[0] == "info":
+		return []byte("252:0\n"), nil
+	case bin == "dmsetup" && args[0] == "status":
+		return []byte(h.status + "\n"), nil
 	case bin == "dmsetup" && args[0] == "remove":
 		name := args[len(args)-1]
 		if _, ok := h.devices[name]; !ok {
@@ -405,6 +440,8 @@ func TestAnUnreadableRegistryIsRefused(t *testing.T) {
 		"a zero next id":          `{"next_id":0,"volumes":[],"origins":[]}`,
 		"a next id past 24 bits":  `{"next_id":16777217,"volumes":[],"origins":[]}`,
 		"an id past next id":      `{"next_id":2,"volumes":[{"name":"x","id":5,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a volume with no id":     `{"next_id":9,"volumes":[{"name":"x","origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
+		"a thin id twice":         `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"},{"name":"y","id":5,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
 		"a volume over no origin": `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"}],"origins":[]}`,
 		"a volume recorded twice": `{"next_id":9,"volumes":[{"name":"x","id":5,"origin":"o"},{"name":"x","id":6,"origin":"o"}],"origins":[{"name":"o","generation":"g"}]}`,
 		"a generation twice":      `{"next_id":9,"volumes":[],"origins":[{"name":"o","generation":"g"},{"name":"p","generation":"g"}]}`,
@@ -516,5 +553,54 @@ func TestTheRegistryRecordsOriginsAndKeepsTheOnesVolumesRead(t *testing.T) {
 
 	if got := reopened.Origins(); len(got) != 0 {
 		t.Errorf("after forgetting it the origins are %+v", got)
+	}
+}
+
+// A REMOVAL TOUCHES ONLY A DEVICE ITS TABLE PROVES THIS POOL'S THIN ID: another
+// device of the name, another id or another pool's volume is refused and left.
+func TestRemovingAVolumeRefusesADeviceThatIsNotIt(t *testing.T) {
+	t.Parallel()
+
+	for name, table := range map[string]string{
+		"another thin id":      "0 2048 thin 252:0 8 7:7",
+		"another pool's":       "0 2048 thin 252:9 7 7:7",
+		"not a thin device":    "0 2048 linear 7:7 0",
+		"a table of two lines": "0 2048 thin 252:0 7 7:7\n2048 2048 linear 7:7 0",
+	} {
+		h := newFakeHost()
+		h.devices["billet-root-a"] = table
+
+		if err := testPool(t, h).RemoveVolume(t.Context(), 7, "billet-root-a"); err == nil {
+			t.Errorf("a device that is %s was removed", name)
+		}
+
+		if _, ok := h.devices["billet-root-a"]; !ok || strings.Contains(h.commands(), "dmsetup remove") ||
+			strings.Contains(h.commands(), "delete 7") {
+			t.Errorf("a device that is %s was touched:\n%s", name, h.commands())
+		}
+	}
+}
+
+// A CHANGE IS BELIEVED ONLY WHILE THE POOL STAYS HEALTHY AFTER IT: a delete or a
+// create that answered success on a pool that went read-only is an error.
+func TestAChangeOnAPoolThatWentReadOnlyIsAnError(t *testing.T) {
+	t.Parallel()
+
+	for name, status := range map[string]string{
+		"read-only":   "0 2097152 thin-pool 1 10/4096 0/16384 - ro discard_passdown error_if_no_space - 1024",
+		"needs check": "0 2097152 thin-pool 1 10/4096 0/16384 - rw discard_passdown error_if_no_space needs_check 1024",
+		"failed":      "0 2097152 thin-pool Fail",
+	} {
+		h := newFakeHost()
+		h.status = status
+		pool := testPool(t, h)
+
+		if err := pool.CreateVolume(t.Context(), 7, "billet-root-a", "/dev/rbd0", 2048); err == nil {
+			t.Errorf("a volume made on a pool %s was answered", name)
+		}
+
+		if err := pool.RemoveVolume(t.Context(), 7, "billet-root-a"); err == nil {
+			t.Errorf("a volume removed from a pool %s was answered", name)
+		}
 	}
 }

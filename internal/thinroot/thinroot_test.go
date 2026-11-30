@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -188,6 +189,28 @@ func (h *fakeHost) run(_ context.Context, bin string, args ...string) ([]byte, e
 		h.devices[args[1]] = args[3]
 
 		return nil, nil
+	case bin == "dmsetup" && args[0] == "table":
+		table, ok := h.devices[args[1]]
+		if !ok {
+			return nil, errors.New("device-mapper: table ioctl on " + args[1] + " failed: No such device or address")
+		}
+
+		// AS THE KERNEL PRINTS IT: devices by number, the pool at 252:0.
+		fields := strings.Fields(table)
+		for i, f := range fields {
+			switch {
+			case strings.HasPrefix(f, "/dev/mapper/"):
+				fields[i] = "252:0"
+			case strings.HasPrefix(f, "/dev/"):
+				fields[i] = "7:7"
+			}
+		}
+
+		return []byte(strings.Join(fields, " ") + "\n"), nil
+	case bin == "dmsetup" && args[0] == "info":
+		return []byte("252:0\n"), nil
+	case bin == "dmsetup" && args[0] == "status":
+		return []byte("0 2097152 thin-pool 1 10/4096 0/16384 - rw discard_passdown error_if_no_space - 1024\n"), nil
 	case bin == "dmsetup" && args[0] == "remove":
 		name := args[len(args)-1]
 		if _, ok := h.devices[name]; !ok {
@@ -629,5 +652,51 @@ func TestWhatADiskCannotBeIsRefused(t *testing.T) {
 		if _, err := build(); err == nil {
 			t.Errorf("a disk with %s was made", name)
 		}
+	}
+}
+
+// A FAILED CREATE NEVER REMOVES A DEVICE OF THE NAME IT DID NOT MAKE: a create can
+// fail because another mapping holds the name.
+func TestAFailedRootDiskLeavesAnotherDeviceOfItsNameAlone(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.host.devices[nameA] = "0 2048 linear /dev/sdz 0"
+	h.host.createErr = errors.New("device-mapper: create ioctl on " + nameA + " failed: Device or resource busy")
+
+	if _, err := h.disk.CloneRoot(t.Context(), generation, nameA, 0); err == nil {
+		t.Fatal("a root disk whose name another device holds was answered")
+	}
+
+	if got := h.host.devices[nameA]; got != "0 2048 linear /dev/sdz 0" {
+		t.Errorf("the other device of the name is now %q", got)
+	}
+}
+
+// AN ABSENCE IS MADE DURABLE BEFORE IT IS ACTED ON: a discard of a name the registry
+// does not hold flushes its directory first, and one that cannot is refused.
+func TestADiscardOfAnAbsentNameNeedsADurableAbsence(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	if err := os.Chmod(h.dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chmod(h.dir, 0o700); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a directory whatever its mode")
+	}
+
+	if err := h.disk.DiscardRoot(t.Context(), nameA); err == nil {
+		t.Error("a discard whose absence could not be made durable was answered")
+	}
+
+	if len(h.store.discarded) != 0 {
+		t.Errorf("a discard acted on an absence it could not make durable: %v", h.store.discarded)
 	}
 }

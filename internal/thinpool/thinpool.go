@@ -221,24 +221,93 @@ func (p *Pool) CreateVolume(ctx context.Context, id uint32, name, origin string,
 		return created
 	}
 
+	return p.requireHealthy(ctx, fmt.Sprintf("making thin id %d", id))
+}
+
+// requireHealthy refuses a pool that is read-only, out of space or asking for a
+// check.
+//
+// A MESSAGE THAT SUCCEEDED PROVES NOTHING ON ITS OWN: the kernel's pool_message
+// discards the metadata commit's result, and a failed commit aborts the transaction
+// and switches the pool read-only while the message still answers success
+// (dm-thin.c, read rather than reproduced). So a change is believed only while the
+// pool still reports itself healthy after it.
+func (p *Pool) requireHealthy(ctx context.Context, after string) error {
+	status, err := p.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("thinpool: whether %s held after %s cannot be told: %w", p.Name, after, err)
+	}
+
+	if status.OutOfSpace || status.NeedsCheck {
+		return fmt.Errorf("thinpool: %s is read-only, out of space or needs a check after %s, so its metadata may "+
+			"not hold the change", p.Name, after)
+	}
+
 	return nil
 }
 
-// RemoveVolume removes the device name and deletes thin id from the pool. It is
-// idempotent: a device already gone and an id already deleted are each done.
+// ownsDevice reports whether the device name exists, and refuses one that is not thin
+// id over this pool: a thin target whose table names this pool's device number and
+// that id (measured on kernel 7.0: `0 131072 thin 252:0 7 7:7`, the pool, the id and
+// the origin).
+func (p *Pool) ownsDevice(ctx context.Context, id uint32, name string) (bool, error) {
+	out, err := p.run(ctx, "dmsetup", "table", name)
+	if err != nil {
+		if noSuchDevice(err) {
+			return false, nil
+		}
+
+		return false, fmt.Errorf("thinpool: read the table of %s: %w", name, err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	fields := strings.Fields(lines[0])
+
+	if len(lines) != 1 || len(fields) < 5 || fields[2] != "thin" || fields[4] != strconv.FormatUint(uint64(id), 10) {
+		return false, fmt.Errorf("thinpool: the device %s is not thin id %d, so it is not removed", name, id)
+	}
+
+	number, err := p.run(ctx, "dmsetup", "info", "-c", "--noheadings", "-o", "major,minor", p.Name)
+	if err != nil {
+		return false, fmt.Errorf("thinpool: read the device number of %s: %w", p.Name, err)
+	}
+
+	if fields[3] != strings.TrimSpace(string(number)) {
+		return false, fmt.Errorf("thinpool: the device %s is thin id %d of pool %s, not of %s (%s), so it is not removed",
+			name, id, fields[3], p.Name, strings.TrimSpace(string(number)))
+	}
+
+	return true, nil
+}
+
+// RemoveVolume removes the device name, once its table proves it thin id of this
+// pool, deletes the id, and then requires the pool to still be healthy, so a caller
+// forgets the volume only on proof it is gone. It is idempotent: a device already
+// gone and an id already deleted are each done.
 func (p *Pool) RemoveVolume(ctx context.Context, id uint32, name string) error {
 	if !validName(name) || name == p.Name {
 		return fmt.Errorf("thinpool: %q is not a volume name billet makes", name)
 	}
 
+	present, err := p.ownsDevice(ctx, id, name)
+	if err != nil {
+		return err
+	}
+
 	// --RETRY, because udev probes a device-mapper device it has just seen, and a
 	// removal that lands during the probe answers EBUSY (measured 2026-11-30 on
 	// kernel 7.0, on a removal right after a volume's first read).
-	if _, err := p.run(ctx, "dmsetup", "remove", "--retry", name); err != nil && !noSuchDevice(err) {
-		return fmt.Errorf("thinpool: remove the device %s: %w", name, err)
+	if present {
+		if _, err := p.run(ctx, "dmsetup", "remove", "--retry", name); err != nil && !noSuchDevice(err) {
+			return fmt.Errorf("thinpool: remove the device %s: %w", name, err)
+		}
 	}
 
-	return p.deleteID(ctx, id)
+	if err := p.deleteID(ctx, id); err != nil {
+		return err
+	}
+
+	return p.requireHealthy(ctx, fmt.Sprintf("deleting thin id %d", id))
 }
 
 // deleteID deletes thin id from the pool; an id the pool does not have is done.
