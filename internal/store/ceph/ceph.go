@@ -73,11 +73,14 @@ const mapRequestTimeout = 5 * time.Minute
 // cluster itself, and ceph-common ships both — so a host that has one has the
 // other, and a missing binary is one diagnostic rather than two.
 type Client struct {
-	cfg  config.CephConfig
-	bin  string // rbd
-	ceph string
-	run  runner
-	wait time.Duration
+	cfg config.CephConfig
+	// sysfs is where the kernel's tables are read, "" meaning /sys; only a test sets
+	// it (withSysfs).
+	sysfs string
+	bin   string // rbd
+	ceph  string
+	run   runner
+	wait  time.Duration
 	// cacheLockRetry overrides the cache-index contention retry delay. Zero means
 	// the production delay; only a test sets it, for the reason withRunner exists.
 	cacheLockRetry time.Duration
@@ -233,6 +236,11 @@ func withRunner(r runner) Option {
 			c.ioPressure = nil
 		}
 	}
+}
+
+// withSysfs reads the kernel's tables under dir instead of /sys.
+func withSysfs(dir string) Option {
+	return func(c *Client) { c.sysfs = dir }
 }
 
 // withIOPressure gives the purge a pressure reader and a pause of a test's own;

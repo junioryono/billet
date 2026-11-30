@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -51,7 +53,11 @@ func TestARealOrigin(t *testing.T) {
 	}
 
 	golden := "billet-test-origin-golden"
-	origin := OriginPrefix + "test-" + strings.ToLower(rand.Text()[:12])
+	prefix := OriginPrefixFor("billet-test", strings.ToLower(rand.Text()))
+	origin, err := NewOriginName(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
 	generation := golden + "@g1"
 
 	// A generation of 64 MiB and 4 KiB of random bytes.
@@ -123,13 +129,22 @@ func TestARealOrigin(t *testing.T) {
 	}
 	readsTheGeneration("mapped")
 
-	if f, err := os.OpenFile(device, os.O_WRONLY, 0); err == nil {
-		_, werr := f.Write(make([]byte, 4096))
-		_ = f.Close()
-		if werr == nil {
-			t.Error("a write to the read-only origin succeeded")
+	// THE KERNEL REFUSES THE WRITE, with EPERM on kernel 7.0, whether at the open or
+	// the write; any other failure says nothing about read-only.
+	if f, err := os.OpenFile(device, os.O_WRONLY, 0); err != nil {
+		if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EROFS) && !errors.Is(err, syscall.EACCES) {
+			t.Errorf("opening the origin to write failed for another reason: %v", err)
+		}
+	} else {
+		_, werr := f.WriteAt(make([]byte, 4096), 0)
+		if cerr := f.Close(); cerr != nil {
+			t.Logf("close: %v", cerr)
+		}
+		if !errors.Is(werr, syscall.EPERM) && !errors.Is(werr, syscall.EROFS) {
+			t.Errorf("a write to the read-only origin answered %v, not a refusal", werr)
 		}
 	}
+	readsTheGeneration("after a refused write")
 
 	again, _, err := c.EnsureOrigin(t.Context(), generation, origin)
 	if err != nil || again != device {
@@ -157,9 +172,14 @@ func TestARealOrigin(t *testing.T) {
 		t.Fatalf("dmsetup create: %v: %s", err, out)
 	}
 
-	if err := c.ReleaseOrigin(t.Context(), origin); err == nil {
-		t.Error("an origin a device-mapper target holds was released")
+	if err := c.ReleaseOrigin(t.Context(), origin); err == nil || !strings.Contains(err.Error(), "(16) Device or resource busy") {
+		t.Errorf("releasing an origin a device-mapper target holds answered %v, not the kernel's busy", err)
 	}
+
+	if listed, err := c.Origins(t.Context(), prefix); err != nil || len(listed) != 1 || listed[0] != origin {
+		t.Errorf("after the refused release the origins listed are %v, %v", listed, err)
+	}
+	readsTheGeneration("after the refused release")
 
 	if out, err := exec.CommandContext(t.Context(), "dmsetup", "remove", "--retry", holder).CombinedOutput(); err != nil {
 		t.Fatalf("dmsetup remove: %v: %s", err, out)
@@ -169,7 +189,7 @@ func TestARealOrigin(t *testing.T) {
 		t.Fatalf("ReleaseOrigin: %v", err)
 	}
 
-	if listed, err := c.Origins(t.Context(), OriginPrefix+"test-"); err != nil || len(listed) != 0 {
+	if listed, err := c.Origins(t.Context(), prefix); err != nil || len(listed) != 0 {
 		t.Errorf("after the release the origins listed are %v, %v", listed, err)
 	}
 
