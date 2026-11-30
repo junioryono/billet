@@ -530,6 +530,8 @@ type harness struct {
 	// fake VMM — the same ordering the real thing has.
 	onJailer func(id string)
 	refuse   func(bin string, args []string) error
+	// answer is what a command other than the jailer prints, when a test says.
+	answer func(bin string, args []string) []byte
 	// jailerErr makes the jailer fail.
 	jailerErr error
 	// chowned is every path billet asked to chown, in order.
@@ -779,6 +781,7 @@ func (h *harness) record(_ context.Context, bin string, args []string) ([]byte, 
 	jailer := h.onJailer
 	err := h.jailerErr
 	refuse := h.refuse
+	answer := h.answer
 	h.mu.Unlock()
 
 	// A SEAM FOR "THE HOST SAID NO". Several teardown properties are only about what
@@ -812,6 +815,12 @@ func (h *harness) record(_ context.Context, bin string, args []string) ([]byte, 
 		if jailer != nil {
 			jailer(idOf(args))
 		}
+
+		return nil, nil
+	}
+
+	if answer != nil {
+		return answer(bin, args), nil
 	}
 
 	return nil, nil

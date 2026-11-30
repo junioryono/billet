@@ -457,6 +457,9 @@ type resources struct {
 	// CPUs are the host cpus a placement pinned the guest to, in the kernel's
 	// cpu list form; empty for a guest that runs on every cpu.
 	CPUs string `json:"cpus,omitempty"`
+	// Workspace is a workspace's network, nil for a guest on a bridge. Recorded before
+	// any of it is made; its veth is named after Tap's index, which Tap's claim reserves.
+	Workspace *workspaceRecord `json:"workspace,omitempty"`
 }
 
 // claimResources takes everything the host allocates for one microVM and records it
@@ -622,7 +625,21 @@ func (p *Provider) releaseOrphaned(ctx context.Context, res resources, jailID st
 	// and finish the job.
 	keep, err := p.removeTapLocked(ctx, res, jailID)
 
-	return errors.Join(err, p.releaseResourcesLocked(releasable(res, keep), jailID))
+	// AND THE WORKSPACE VETH THE TAP'S INDEX NAMES, on the same proof, for a teardown
+	// stopped between removing the jail and releasing what it held.
+	linkKeep, linkErr := p.removeWorkspaceLink(ctx, res.Tap, jailID)
+	keep = keepEither(keep, linkKeep)
+
+	return errors.Join(err, linkErr, p.releaseResourcesLocked(releasable(res, keep), jailID))
+}
+
+// keepEither is what either of two teardown decisions says must stay claimed.
+func keepEither(a, b resources) resources {
+	if a.Tap == "" {
+		a.Tap = b.Tap
+	}
+
+	return a
 }
 
 const defaultProcMountsPath = "/proc/mounts"

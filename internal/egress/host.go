@@ -190,6 +190,14 @@ func WithLocalAddresses(local func() ([]netip.Addr, error)) Option {
 	return func(h *Host) { h.locals = local }
 }
 
+// WithFirstMark starts the search for a free mark at slot, for a second process sharing
+// a kernel with a node's (a real test on a node's host): each process knows only the
+// marks the kernel held when it started, so two that both start at the bottom collide
+// on the next guest either of them attaches.
+func WithFirstMark(slot uint16) Option {
+	return func(h *Host) { h.next = uint32(slot) }
+}
+
 // WithGateway replaces reading a device's address, for a test with no such device.
 func WithGateway(addrOf func(iface string) (netip.Prefix, error)) Option {
 	return func(h *Host) { h.addrOf = addrOf }

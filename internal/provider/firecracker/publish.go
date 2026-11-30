@@ -173,6 +173,16 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	record.VCPUs, record.Memory = shape.VCPUs, shape.Memory
 
+	// THE GUEST'S NETWORK, which a fork resumes holding and a workspace's namespace
+	// recreates. Read from the host's records, never the guest; a capture that cannot
+	// read it publishes a golden no workspace can be restored from, and says so.
+	if network, err := p.goldenNet(res); err != nil {
+		p.log.Warn("captured a golden without its network, so it restores on a bridge and never as a workspace",
+			"runner", id, "error", err)
+	} else {
+		record.Network = network
+	}
+
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.

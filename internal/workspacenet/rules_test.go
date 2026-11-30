@@ -1,0 +1,183 @@
+package workspacenet
+
+import (
+	"net/netip"
+	"strings"
+	"testing"
+)
+
+func aBinding() Binding {
+	return Binding{
+		Guest: "bt-7", Gateway: netip.MustParsePrefix("172.31.0.1/24"),
+		Resolver: netip.MustParseAddr("10.77.0.29"), PreviewPorts: []uint16{8080, 3000},
+	}
+}
+
+// THE NAMESPACE'S RULES ARE THE POLICY, in the order it needs: the guest's DNS to its
+// gateway goes to the host's resolver, nothing new reaches the guest from the veth, the
+// namespace answers DHCP and nothing else the guest sends it, and the only new
+// connection toward the guest is one made in the namespace to a preview port.
+func TestTheNamespaceRulesAdmitOnlyWhatAWorkspaceNeeds(t *testing.T) {
+	t.Parallel()
+
+	s, err := NamespaceScript(aBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	at := -1
+
+	for _, want := range []string{
+		"add table inet billet_ws",
+		"flush table inet billet_ws",
+		"add element inet billet_ws previews { 8080, 3000 }",
+		`prerouting iifname "bt-7" ip daddr 172.31.0.1 meta l4proto { tcp, udp } th dport 53 dnat ip to 10.77.0.29:53`,
+		`postrouting oifname "veth0" masquerade`,
+		"forward { type filter hook forward priority filter; policy drop; }",
+		"forward ct state established,related accept",
+		`forward iifname "bt-7" oifname "veth0" accept`,
+		"input { type filter hook input priority filter; policy drop; }",
+		`input iifname "lo" accept`,
+		"input ct state established,related accept",
+		`input iifname "bt-7" udp sport 68 udp dport 67 accept`,
+		`output oifname "bt-7" ct state established,related accept`,
+		`output oifname "bt-7" tcp dport @previews ct state new accept`,
+		`output oifname "bt-7" udp sport 67 udp dport 68 accept`,
+		`output oifname "bt-7" drop`,
+	} {
+		i := strings.Index(s, want)
+		if i <= at {
+			t.Fatalf("%q is missing or out of order:\n%s", want, s)
+		}
+
+		at = i
+	}
+
+	// NOTHING FROM THE VETH TOWARD THE GUEST BUT A REPLY: no forward rule names the veth
+	// as where a packet came from.
+	if strings.Contains(s, `iifname "veth0"`) {
+		t.Errorf("the namespace admits something from the veth by name:\n%s", s)
+	}
+
+	// NO PORT, NO ELEMENT, AND THE SET STILL THERE FOR THE RULE THAT NAMES IT.
+	b := aBinding()
+	b.PreviewPorts = nil
+
+	if s, err := NamespaceScript(b); err != nil || strings.Contains(s, "add element") ||
+		!strings.Contains(s, "add set inet billet_ws previews") {
+		t.Errorf("a workspace with no preview ports renders %v:\n%s", err, s)
+	}
+}
+
+// A BINDING THAT WOULD NOT RENDER AS IT SAYS IS REFUSED, never rendered.
+func TestABindingThatCannotRenderIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(*Binding){
+		"a device name that is an option": func(b *Binding) { b.Guest = "-bt" },
+		"a device name with a quote":      func(b *Binding) { b.Guest = `bt"7` },
+		"no gateway":                      func(b *Binding) { b.Gateway = netip.Prefix{} },
+		"an IPv6 gateway":                 func(b *Binding) { b.Gateway = netip.MustParsePrefix("fd00::1/64") },
+		"a gateway with no room":          func(b *Binding) { b.Gateway = netip.MustParsePrefix("172.31.0.1/31") },
+		"no resolver":                     func(b *Binding) { b.Resolver = netip.Addr{} },
+		"preview port zero":               func(b *Binding) { b.PreviewPorts = []uint16{0} },
+	} {
+		b := aBinding()
+		change(&b)
+
+		if s, err := NamespaceScript(b); err == nil {
+			t.Errorf("%s: rendered\n%s", name, s)
+		}
+	}
+}
+
+// THE HOST REFUSES EVERY NEW CONNECTION TOWARD A WORKSPACE, from anywhere, lets one reach
+// the host only through its resolver, and masquerades the range on its way out. Each
+// base chain is flushed before its rules go back, or a second run would double them.
+func TestTheHostRulesKeepEveryWorkspaceToItself(t *testing.T) {
+	t.Parallel()
+
+	s, err := HostScript(netip.MustParsePrefix("10.77.0.0/18"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	at := -1
+
+	for _, want := range []string{
+		`forward iifname "bw-*" oifname "bw-*" counter drop`,
+		`forward oifname "bw-*" ct state new counter drop`,
+		`input iifname "bw-*" ct status dnat ct original proto-dst 53 accept`,
+		`input iifname "bw-*" counter drop`,
+		`output oifname "bw-*" ct state new counter drop`,
+		`postrouting ip saddr 10.77.0.0/18 oifname != "bw-*" masquerade`,
+	} {
+		i := strings.Index(s, want)
+		if i <= at {
+			t.Fatalf("%q is missing or out of order:\n%s", want, s)
+		}
+
+		at = i
+	}
+
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		if fields := strings.Fields(line); len(fields) > 4 && fields[0] == "add" && fields[1] == "rule" {
+			flush := "flush chain " + strings.Join(fields[2:5], " ")
+			if !strings.Contains(strings.Join(lines[:i], "\n"), flush) {
+				t.Errorf("%q is not preceded by %q", line, flush)
+			}
+		}
+	}
+
+	if _, err := HostScript(netip.MustParsePrefix("fd00::/48")); err == nil {
+		t.Error("an IPv6 range rendered")
+	}
+}
+
+// RULES ARE IN FORCE ONLY WHEN EVERY CHAIN HOLDS AS MANY AS THE SCRIPT PUTS THERE: a chain
+// a flush emptied, or that lost its refusal, refuses nothing, and a listing that cannot
+// be read is not a table holding nothing.
+func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
+	t.Parallel()
+
+	script, err := HostScript(netip.MustParsePrefix("10.77.0.0/18"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rule := func(family, table, chain string) string {
+		return `{"rule":{"family":"` + family + `","table":"` + table + `","chain":"` + chain + `"}}`
+	}
+	whole := []string{
+		rule("inet", "billet_workspace", "forward"), rule("inet", "billet_workspace", "forward"),
+		rule("inet", "billet_workspace", "input"), rule("inet", "billet_workspace", "input"),
+		rule("inet", "billet_workspace", "output"),
+		rule("ip", "billet_workspace_nat", "postrouting"),
+	}
+	listing := func(entries []string) []byte {
+		return []byte(`{"nftables":[{"metainfo":{}},` + strings.Join(entries, ",") + `]}`)
+	}
+
+	counts, err := ListedRules(listing(whole))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := counts.Holds(script); err != nil {
+		t.Fatalf("the whole ruleset is not in force: %v", err)
+	}
+
+	short, err := ListedRules(listing(whole[1:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := short.Holds(script); err == nil || !strings.Contains(err.Error(), "billet_workspace forward holds 1") {
+		t.Errorf("a forward chain short of its refusal is in force: %v", err)
+	}
+
+	if _, err := ListedRules([]byte("Error: No such file or directory")); err == nil {
+		t.Error("a listing that is not one read as a table")
+	}
+}

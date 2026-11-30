@@ -134,6 +134,25 @@ func TestAnEarlierFileReadsAndABrokenOneDoesNot(t *testing.T) {
 	}
 }
 
+// A SECOND PROCESS ON A NODE'S KERNEL TAKES MARKS FROM WHERE IT IS TOLD, not from the
+// bottom the node's own process takes them from.
+func TestASecondProcessTakesMarksFromWhereItIsTold(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeNft()
+	h := aHost(t, f)
+	WithFirstMark(0xfff0)(h)
+	h.Prepare(t.Context())
+
+	if err := h.Attach(t.Context(), aGuest(), listed(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := h.live[guestKey].mark; got != markBase|0xfff1 {
+		t.Errorf("the first mark is %#x, want %#x", got, markBase|0xfff1)
+	}
+}
+
 // READINESS DRY-RUNS BOTH KINDS: a workspace's chain hangs off the inet family's hook, a
 // bridge guest's off the bridge family's, and a kernel can carry one and not the other.
 func TestReadinessDryRunsAWorkspacesRulesToo(t *testing.T) {

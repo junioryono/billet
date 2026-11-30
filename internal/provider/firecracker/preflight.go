@@ -88,6 +88,10 @@ func (p *Provider) CheckHost(ctx context.Context, needsRootResize bool) (HostRep
 		return report, err
 	}
 
+	if err := p.checkWorkspaceTools(); err != nil {
+		return report, err
+	}
+
 	// REPORTED HERE, NEVER FATAL HERE: accounting is monitoring's, and a host
 	// without it launches exactly as it always has. A node with node.monitoring
 	// is refused by RequireJobAccounting instead.
@@ -107,6 +111,26 @@ func (p *Provider) checkResize2fs(required bool) error {
 		return fmt.Errorf("firecracker: %s is not on PATH, so a tier's root disk capacity "+
 			"could not be made usable before boot: %w (install e2fsprogs)",
 			resize2fsBinary, err)
+	}
+
+	return nil
+}
+
+// checkWorkspaceTools proves a node given a workspace range has what makes a workspace's
+// namespace: a workspace on a host without them would fail at its first command, after
+// its root disk was cloned.
+func (p *Provider) checkWorkspaceTools() error {
+	if !p.pool.IsValid() {
+		return nil
+	}
+
+	for _, tool := range []struct{ bin, pkg string }{
+		{nsenterBinary, "util-linux"}, {sysctlBinary, "procps"}, {nftBinary, "nftables"},
+	} {
+		if _, err := p.lookPath(tool.bin); err != nil {
+			return fmt.Errorf("firecracker: %s is not on PATH, so node.firecracker.workspace_network is set "+
+				"and no workspace could be given a network: %w (install %s)", tool.bin, err, tool.pkg)
+		}
 	}
 
 	return nil

@@ -1,0 +1,916 @@
+package firecracker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/usage/flows"
+	"github.com/junioryono/billet/internal/workspacenet"
+)
+
+// A WORKSPACE IS A FORK IN A NETWORK NAMESPACE OF ITS OWN (ADR-017, #510).
+//
+// A restored guest keeps its golden's MAC and address, so forks on one bridge would
+// collide. Each runs instead in a namespace the node makes for it, the guest's tap
+// inside carrying the golden's gateway, a veth joining it to the host, and the
+// namespace's traffic leaving under the address of its end of the veth. What the
+// guest may reach, what may reach it and what keeps its address are workspacenet's
+// and egress's; what is here is the order they are made in and unmade, which is the
+// safety content:
+//
+//   - nothing is made until the host's rules around every workspace are proved in
+//     force, the golden's network is known and the list can be applied;
+//   - the namespace is held by the node until the VMM joins it, so a node that dies
+//     first leaves nothing, and is gone once the VMM is and the node lets go;
+//   - the guest's list is on the host's end of the veth before the tap exists, and the
+//     namespace's rules are proved in force before the VMM starts;
+//   - teardown deletes the host's end of a veth only when the kernel's alias on it
+//     names this microVM, and keeps the device index claimed otherwise.
+
+// nsenterBinary runs a command in a workspace's namespace, from util-linux, which
+// every distribution billet targets installs and the preflight checks.
+const nsenterBinary = "nsenter"
+
+// workspaceRecord is a workspace's network, recorded with its resources before any of
+// it is made, so a teardown after a crash knows what there is to find.
+type workspaceRecord struct {
+	// Link is the host's end of the veth, and HostAddr and NamespaceAddr its two ends'
+	// addresses, written address/length.
+	Link          string `json:"link"`
+	HostAddr      string `json:"host_addr"`
+	NamespaceAddr string `json:"namespace_addr"`
+	// Address, MAC, Gateway and GatewayMAC are the golden's network, which the guest
+	// resumes holding (goldenNetwork).
+	Address    string `json:"address"`
+	MAC        string `json:"mac"`
+	Gateway    string `json:"gateway"`
+	GatewayMAC string `json:"gateway_mac"`
+	// PreviewPorts are the ports a connection the node opens may reach.
+	PreviewPorts []uint16 `json:"preview_ports,omitempty"`
+}
+
+// workspaceNetwork is a workspace record parsed: what is rendered into commands and
+// rules, every field proved to be what its name says.
+type workspaceNetwork struct {
+	link        workspacenet.Link
+	lease       workspacenet.Lease
+	gatewayMAC  net.HardwareAddr
+	previews    provider.WorkspaceSpec
+	bindingFor  func(tap string) workspacenet.Binding
+	description string
+}
+
+// parse proves a workspace record names a network billet can make, refusing a field it
+// cannot read rather than making part of one.
+func (r workspaceRecord) parse() (workspaceNetwork, error) {
+	hostAddr, hostErr := netip.ParsePrefix(r.HostAddr)
+	nsAddr, nsErr := netip.ParsePrefix(r.NamespaceAddr)
+	address, addrErr := netip.ParseAddr(r.Address)
+	mac, macErr := net.ParseMAC(r.MAC)
+	gateway, gwErr := netip.ParsePrefix(r.Gateway)
+	gatewayMAC, gwMACErr := net.ParseMAC(r.GatewayMAC)
+
+	if err := errors.Join(hostErr, nsErr, addrErr, macErr, gwErr, gwMACErr); err != nil {
+		return workspaceNetwork{}, fmt.Errorf("firecracker: a workspace's network record does not read: %w", err)
+	}
+
+	if _, err := workspacenet.LinkIndex(r.Link); err != nil {
+		return workspaceNetwork{}, err
+	}
+
+	if len(gatewayMAC) != 6 {
+		return workspaceNetwork{}, fmt.Errorf("firecracker: %s is not an Ethernet address", r.GatewayMAC)
+	}
+
+	previews := provider.WorkspaceSpec{PreviewPorts: slices.Clone(r.PreviewPorts)}
+	if err := previews.Check(); err != nil {
+		return workspaceNetwork{}, fmt.Errorf("firecracker: %w", err)
+	}
+
+	lease := workspacenet.Lease{MAC: mac, Address: address, Gateway: gateway, Duration: workspacenet.DefaultLeaseTime}
+	if err := lease.Check(); err != nil {
+		return workspaceNetwork{}, err
+	}
+
+	n := workspaceNetwork{
+		link:        workspacenet.Link{Host: r.Link, HostAddr: hostAddr, NamespaceAddr: nsAddr},
+		lease:       lease,
+		gatewayMAC:  gatewayMAC,
+		previews:    previews,
+		description: fmt.Sprintf("%s (%s) behind %s", address, mac, r.Link),
+	}
+	n.bindingFor = func(tap string) workspacenet.Binding {
+		return workspacenet.Binding{
+			Guest: tap, Gateway: gateway, Resolver: hostAddr.Addr(), PreviewPorts: previews.PreviewPorts,
+		}
+	}
+
+	return n, nil
+}
+
+// errNotWorkspaceGolden marks a golden a workspace cannot be restored from: one whose
+// capture recorded no network.
+var errNotWorkspaceGolden = errors.New("the golden records no network, so no workspace can resume it")
+
+// checkWorkspace refuses a workspace this node cannot run, before anything is claimed:
+// only a restore of a golden whose network was recorded, on a trusted tier, with a
+// list, on a node given a range for its veths, whose host rules are proved in force.
+func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snapshot string, golden compatibility,
+) (goldenNetwork, error) {
+	switch {
+	case snapshot == "":
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace, which is a restore of a golden, "+
+			"never a cold boot", spec.Name)
+	case spec.Trust != provider.TrustTrusted:
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace on a %s tier, and a workspace runs "+
+			"only where it is trusted", spec.Name, spec.Trust)
+	case !spec.Egress.Listed():
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace with no network allowlist, and a "+
+			"workspace's egress is always a list", spec.Name)
+	case !p.pool.IsValid():
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace, and this node has no "+
+			"node.firecracker.workspace_network to give its veth an address in", spec.Name)
+	case golden.Network == nil:
+		return goldenNetwork{}, fmt.Errorf("firecracker: %w: %s", errNotWorkspaceGolden, snapshot)
+	}
+
+	if err := spec.Workspace.Check(); err != nil {
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s: %w", spec.Name, err)
+	}
+
+	if err := p.ensureHostRules(ctx); err != nil {
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace, and the host's rules around "+
+			"workspaces are not in force: %w", spec.Name, err)
+	}
+
+	return *golden.Network, nil
+}
+
+// workspaceRecordFor is the network a workspace will have, from the tap index it was
+// given and the golden's network.
+func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec provider.Spec,
+) (workspaceRecord, error) {
+	index, err := tapIndex(res.Tap)
+	if err != nil {
+		return workspaceRecord{}, fmt.Errorf("firecracker: the tap of %s: %w", spec.Name, err)
+	}
+
+	link, err := workspacenet.LinkFor(p.pool, index)
+	if err != nil {
+		return workspaceRecord{}, err
+	}
+
+	rec := workspaceRecord{
+		Link: link.Host, HostAddr: link.HostAddr.String(), NamespaceAddr: link.NamespaceAddr.String(),
+		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
+		PreviewPorts: slices.Clone(spec.Workspace.PreviewPorts),
+	}
+
+	// PARSED BEFORE IT IS RECORDED, so nothing is written that a teardown or a restart
+	// could not read back.
+	if _, err := rec.parse(); err != nil {
+		return workspaceRecord{}, err
+	}
+
+	return rec, nil
+}
+
+// ensureHostRules proves the host's rules around every workspace are in force, putting
+// them in place first if they are not, and refuses if it cannot prove them after.
+func (p *Provider) ensureHostRules(ctx context.Context) error {
+	script, err := workspacenet.HostScript(p.pool)
+	if err != nil {
+		return err
+	}
+
+	if p.hostRulesHold(ctx, script) == nil {
+		return nil
+	}
+
+	if err := p.applyRules(ctx, filepath.Join(p.cfg.ChrootBase, ".billet-workspace-"), script, nil); err != nil {
+		return err
+	}
+
+	return p.hostRulesHold(ctx, script)
+}
+
+// hostRulesHold says whether the host's tables hold every rule script makes.
+func (p *Provider) hostRulesHold(ctx context.Context, script string) error {
+	listed := workspacenet.RuleCounts{}
+
+	for _, table := range workspacenet.HostTables() {
+		family, name, _ := strings.Cut(table, " ")
+
+		out, err := p.run(ctx, nftBinary, []string{"-j", "list", "table", family, name})
+		if err != nil {
+			return fmt.Errorf("firecracker: list the host's table %s: %w", table, err)
+		}
+
+		counts, err := workspacenet.ListedRules(out)
+		if err != nil {
+			return err
+		}
+
+		for chain, n := range counts {
+			listed[chain] += n
+		}
+	}
+
+	return listed.Holds(script)
+}
+
+// nftBinary is nftables, which the host role installs for its guard.
+const nftBinary = "nft"
+
+// applyRules has nft run script from a file billet writes beside the jails, as root, in
+// the namespace prefix names (nil for the host's own), and removes the file after.
+func (p *Provider) applyRules(ctx context.Context, staging, script string, in []string) error {
+	f, err := os.CreateTemp(filepath.Dir(staging), filepath.Base(staging)+"*.nft")
+	if err != nil {
+		return fmt.Errorf("firecracker: stage a ruleset: %w", err)
+	}
+
+	defer os.Remove(f.Name())
+
+	if _, err := f.WriteString(script); err != nil {
+		return errors.Join(fmt.Errorf("firecracker: stage a ruleset: %w", err), f.Close())
+	}
+
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("firecracker: stage a ruleset: %w", err)
+	}
+
+	bin, args := nftBinary, []string{"-f", f.Name()}
+	if in != nil {
+		bin, args = nsenterBinary, append(append(slices.Clone(in), nftBinary), args...)
+	}
+
+	if _, err := p.run(ctx, bin, args); err != nil {
+		return fmt.Errorf("firecracker: apply a ruleset: %w", err)
+	}
+
+	return nil
+}
+
+// netNamespace is what the node does with a workspace's namespace: workspacenet's
+// Namespace, and a fake in the tests, which have no namespaces to make.
+type netNamespace interface {
+	Path() string
+	Dial(ctx context.Context, to netip.AddrPort) (net.Conn, error)
+	ListenDHCP(device string) (net.PacketConn, error)
+	Close() error
+}
+
+// workspaceNet is what the node holds of one running workspace: its namespace and the
+// DHCP it serves there.
+type workspaceNet struct {
+	ns   netNamespace
+	stop func()
+	// done is closed when its DHCP stops serving, for whatever reason.
+	done chan struct{}
+}
+
+// serving reports whether its DHCP is still being served.
+func (w *workspaceNet) serving() bool {
+	if w == nil || w.done == nil {
+		return false
+	}
+
+	select {
+	case <-w.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (w *workspaceNet) close() {
+	if w == nil {
+		return
+	}
+
+	if w.stop != nil {
+		w.stop()
+	}
+
+	_ = w.ns.Close() //nolint:errcheck // a handle that would not close lets nothing more go
+}
+
+// makeWorkspaceNetwork makes a workspace's namespace and everything in it, up to the
+// VMM, which the caller starts in it. On a failure it lets the namespace go, and the
+// caller's unwind deletes what is left on the host.
+//
+// THE ORDER IS THE SAFETY CONTENT:
+//
+//  1. The namespace, held by this process, so a crash before the VMM joins it takes
+//     its veth and tap with it.
+//  2. The veth, made inside it with the host's end placed in the host's namespace,
+//     which a name already taken there refuses; then the alias that names this
+//     microVM on the host's end, which is all a teardown deletes it on.
+//  3. The two ends' addresses and the namespace's own settings.
+//  4. The guest's list on the host's end, once it holds the address the list's
+//     resolver binds to, and before the tap: no guest can send before it.
+//  5. The tap, with the golden's gateway on it.
+//  6. The namespace's rules, proved in force by the kernel's own listing.
+//  7. The guest's DHCP, served before the guest can ask.
+func (p *Provider) makeWorkspaceNetwork(ctx context.Context, j jail, spec provider.Spec, res resources,
+) (*workspaceNet, error) {
+	n, err := res.Workspace.parse()
+	if err != nil {
+		return nil, err
+	}
+
+	ns, err := p.createNS()
+	if err != nil {
+		return nil, err
+	}
+
+	w := &workspaceNet{ns: ns}
+
+	if err := p.buildWorkspaceNetwork(ctx, j, spec, res, n, w); err != nil {
+		w.close()
+
+		return nil, err
+	}
+
+	return w, nil
+}
+
+func (p *Provider) buildWorkspaceNetwork(ctx context.Context, j jail, spec provider.Spec, res resources,
+	n workspaceNetwork, w *workspaceNet,
+) error {
+	in := []string{"--net=" + w.ns.Path(), "--"}
+	host := func(args ...string) error {
+		_, err := p.run(ctx, ipBinary, args)
+
+		return err
+	}
+	inside := func(bin string, args ...string) error {
+		_, err := p.run(ctx, nsenterBinary, append(append(slices.Clone(in), bin), args...))
+
+		return err
+	}
+
+	link := n.link.Host
+
+	hostNS, err := p.hostNamespace()
+	if err != nil {
+		return err
+	}
+
+	// THE HOST'S END GOES TO THE HOST'S NAMESPACE BY HANDLE, never by this process's pid,
+	// which names its main thread's namespace (workspacenet.Current).
+	if err := inside(ipBinary, "link", "add", workspacenet.Uplink, "type", "veth", "peer", "name", link,
+		"netns", hostNS.Path()); err != nil {
+		if isDeviceExists(err) {
+			return fmt.Errorf("%w: %s is already a device on this host, so it is not billet's to use",
+				errTapTaken, link)
+		}
+
+		return fmt.Errorf("firecracker: make the veth %s of %s: %w", link, spec.Name, err)
+	}
+
+	steps := []struct {
+		what string
+		run  func() error
+	}{
+		{"name the veth", func() error {
+			return host("link", "set", "dev", link, "alias", workspacenet.LinkAlias(j.id))
+		}},
+		{"address the host's end", func() error { return host("addr", "add", n.link.HostAddr.String(), "dev", link) }},
+		{"raise the host's end", func() error { return host("link", "set", "dev", link, "up") }},
+		// FORWARDING ON AND IPv6 OFF: a namespace starts with the kernel's defaults,
+		// not the host's.
+		{"configure the namespace", func() error {
+			return inside(sysctlBinary, "-q", "-w", "net.ipv4.ip_forward=1", "net.ipv6.conf.all.disable_ipv6=1",
+				"net.ipv6.conf.default.disable_ipv6=1")
+		}},
+		{"raise the namespace's loopback", func() error { return inside(ipBinary, "link", "set", "dev", "lo", "up") }},
+		{"address the namespace's end", func() error {
+			return inside(ipBinary, "addr", "add", n.link.NamespaceAddr.String(), "dev", workspacenet.Uplink)
+		}},
+		{"raise the namespace's end", func() error {
+			return inside(ipBinary, "link", "set", "dev", workspacenet.Uplink, "up")
+		}},
+		{"route the namespace through the host", func() error {
+			return inside(ipBinary, "route", "add", "default", "via", n.link.HostAddr.Addr().String(), "dev",
+				workspacenet.Uplink)
+		}},
+		{"put the guest's list on the veth", func() error { return p.attachWorkspaceEgress(ctx, spec, n) }},
+		{"make the guest's tap", func() error { return p.guestLink(inside, res.Tap, res.UID) }},
+		// THE GATEWAY'S HARDWARE ADDRESS, the bridge's, which the guest's neighbour cache
+		// holds: another would leave the guest sending to an address nothing answers
+		// until its cache gave up on it.
+		{"give the tap the gateway's hardware address", func() error {
+			return inside(ipBinary, "link", "set", "dev", res.Tap, "address", n.gatewayMAC.String())
+		}},
+		{"give the tap the gateway's address", func() error {
+			return inside(ipBinary, "addr", "add", n.lease.Gateway.String(), "dev", res.Tap)
+		}},
+		{"raise the tap", func() error { return inside(ipBinary, "link", "set", "dev", res.Tap, "up") }},
+		{"put the namespace's rules in force", func() error { return p.applyNamespaceRules(ctx, j, res, n, in) }},
+		{"serve the guest's DHCP", func() error { return p.serveWorkspace(w, res.Tap, n.lease) }},
+	}
+
+	for _, step := range steps {
+		if err := step.run(); err != nil {
+			return fmt.Errorf("firecracker: %s for %s: %w", step.what, spec.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// hostNamespace is this process's own network namespace, taken once.
+func (p *Provider) hostNamespace() (netNamespace, error) {
+	p.hostNSOnce.Do(func() { p.hostNS, p.hostNSErr = p.openHostNS() })
+
+	if p.hostNSErr != nil {
+		return nil, fmt.Errorf("firecracker: open this host's network namespace: %w", p.hostNSErr)
+	}
+
+	return p.hostNS, nil
+}
+
+// makeTap is the guest's tap in its workspace's namespace, handed to its jail's uid, as
+// addTap makes one on a bridge.
+func makeTap(inside func(bin string, args ...string) error, tap string, uid int) error {
+	return inside(ipBinary, "tuntap", "add", "dev", tap, "mode", "tap", "user", strconv.Itoa(uid))
+}
+
+// sysctlBinary sets a namespace's own settings, from procps.
+const sysctlBinary = "sysctl"
+
+// attachWorkspaceEgress puts a workspace's list on the host's end of its veth. Its
+// resolver binds to that end's address and asks the trusted bridge's.
+func (p *Provider) attachWorkspaceEgress(ctx context.Context, spec provider.Spec, n workspaceNetwork) error {
+	if p.egress == nil {
+		return fmt.Errorf("firecracker: %s has a network allowlist and this provider has no way to apply one",
+			spec.Name)
+	}
+
+	upstream, err := p.bridgeAddress(p.cfg.Bridge)
+	if err != nil {
+		return fmt.Errorf("firecracker: find the resolver on %s for %s: %w", p.cfg.Bridge, spec.Name, err)
+	}
+
+	return p.egress.Attach(ctx, egress.Attachment{
+		Key: spec.Name, Interface: n.link.Host, Network: n.link.Host, Kind: egress.Routed,
+		Gateway: n.link.HostAddr, Upstream: netip.AddrPortFrom(upstream.Addr(), 53),
+	}, spec.Egress)
+}
+
+// applyNamespaceRules puts the namespace's rules in force and proves it from the
+// kernel's listing of them.
+func (p *Provider) applyNamespaceRules(ctx context.Context, j jail, res resources, n workspaceNetwork,
+	in []string,
+) error {
+	script, err := workspacenet.NamespaceScript(n.bindingFor(res.Tap))
+	if err != nil {
+		return err
+	}
+
+	if err := p.applyRules(ctx, filepath.Join(j.dir(), ".billet-namespace-"), script, in); err != nil {
+		return err
+	}
+
+	listed := workspacenet.RuleCounts{}
+
+	for _, table := range workspacenet.NamespaceTables() {
+		family, name, _ := strings.Cut(table, " ")
+
+		out, err := p.run(ctx, nsenterBinary, append(slices.Clone(in), nftBinary, "-j", "list", "table", family, name))
+		if err != nil {
+			return fmt.Errorf("list the namespace's table %s: %w", table, err)
+		}
+
+		counts, err := workspacenet.ListedRules(out)
+		if err != nil {
+			return err
+		}
+
+		for chain, c := range counts {
+			listed[chain] += c
+		}
+	}
+
+	return listed.Holds(script)
+}
+
+// serveWorkspace starts the guest's DHCP in its namespace, until w is closed.
+func (p *Provider) serveWorkspace(w *workspaceNet, tap string, lease workspacenet.Lease) error {
+	conn, err := w.ns.ListenDHCP(tap)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		if err := workspacenet.ServeDHCP(ctx, conn, lease, p.log); err != nil {
+			p.log.Warn("stopped answering a workspace guest's DHCP; it keeps its address until its lease runs "+
+				"out, and the next recovery serves it again", "tap", tap, "error", err)
+		}
+	}()
+
+	w.done = done
+	w.stop = func() {
+		cancel()
+		<-done
+	}
+
+	return nil
+}
+
+// workspaceRegistry is the workspaces this process holds a namespace for.
+type workspaceRegistry struct {
+	mu   sync.Mutex
+	nets map[string]*workspaceNet
+}
+
+func (r *workspaceRegistry) put(name string, w *workspaceNet) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.nets == nil {
+		r.nets = map[string]*workspaceNet{}
+	}
+
+	if old := r.nets[name]; old != nil && old != w {
+		defer old.close()
+	}
+
+	r.nets[name] = w
+}
+
+func (r *workspaceRegistry) get(name string) *workspaceNet {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.nets[name]
+}
+
+// drop lets a workspace's namespace go, as far as this process holds it.
+func (r *workspaceRegistry) drop(name string) {
+	r.mu.Lock()
+	w := r.nets[name]
+	delete(r.nets, name)
+	r.mu.Unlock()
+
+	w.close()
+}
+
+// removeWorkspaceLink deletes the host's end of the veth a microVM holding tap made,
+// when the kernel's alias on it names jailID, and reports what must stay claimed.
+//
+// THE KERNEL DECIDES, AS IT DOES FOR A TAP (removeTap). Every guest device index names a
+// veth, bw-<index>, whether or not its microVM was a workspace, so every teardown asks;
+// one with no such device has nothing to remove. A device whose alias is not this
+// microVM's is somebody else's, left alone, and the index stays claimed so no launch
+// is handed a name it would fail on. An alias that cannot be read deletes nothing and
+// keeps the index.
+func (p *Provider) removeWorkspaceLink(ctx context.Context, tap, jailID string) (resources, error) {
+	if tap == "" {
+		return resources{}, nil
+	}
+
+	held := resources{Tap: tap}
+
+	index, err := tapIndex(tap)
+	if err != nil {
+		return held, fmt.Errorf("firecracker: %s: %w", bounded(tap), err)
+	}
+
+	link := workspacenet.LinkPrefix + strconv.Itoa(index)
+
+	alias, present, err := p.linkAlias(link)
+	if err != nil {
+		return held, fmt.Errorf("firecracker: could not tell whose device %s is: %w", link, err)
+	}
+
+	if !present {
+		return resources{}, nil
+	}
+
+	if alias != workspacenet.LinkAlias(jailID) {
+		p.log.Warn("left a network device billet did not make under a name its tap claim reserves",
+			"device", link, "runner", jailID)
+
+		return held, nil
+	}
+
+	if _, err := p.run(ctx, ipBinary, []string{"link", "del", "dev", link}); err != nil && !isNoSuchDevice(err) {
+		return held, fmt.Errorf("firecracker: remove the workspace veth %s: %w", link, err)
+	}
+
+	return resources{}, nil
+}
+
+// sysLinkAlias reads the alias the kernel keeps on a device, and whether the device
+// exists. A device gone between the two reads is absent.
+func sysLinkAlias(name string) (string, bool, error) {
+	if _, err := workspacenet.LinkIndex(name); err != nil {
+		return "", false, err
+	}
+
+	raw, err := os.ReadFile(filepath.Join(sysClassNet, name, "ifalias"))
+
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(raw)), true, nil
+	case errors.Is(err, os.ErrNotExist):
+		if _, statErr := os.Lstat(filepath.Join(sysClassNet, name)); statErr == nil {
+			return "", true, nil
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return "", false, statErr
+		}
+
+		return "", false, nil
+	default:
+		return "", false, err
+	}
+}
+
+var (
+	_ provider.WorkspaceDialer = (*Provider)(nil)
+	_ provider.WorkspaceKeeper = (*Provider)(nil)
+)
+
+// DialWorkspace opens a connection to a running workspace's guest on one of its preview
+// ports, from a socket made inside the workspace's own namespace: the only way any
+// connection reaches the guest. The namespace's rules refuse every other port whatever
+// asks, so this check is the first refusal, not the only one.
+func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint16) (net.Conn, error) {
+	if _, ours := provider.LeaseOf(instance); !ours {
+		return nil, fmt.Errorf("firecracker: %s does not name a lease", bounded(instance))
+	}
+
+	j := p.jailFor(instance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		return nil, err
+	}
+
+	if res.Workspace == nil {
+		return nil, fmt.Errorf("firecracker: %w: %s", provider.ErrNotWorkspace, instance)
+	}
+
+	n, err := res.Workspace.parse()
+	if err != nil {
+		return nil, err
+	}
+
+	if !n.previews.Permits(port) {
+		return nil, fmt.Errorf("firecracker: %w: %s, port %d", provider.ErrPortNotPermitted, instance, port)
+	}
+
+	to := netip.AddrPortFrom(n.lease.Address, port)
+
+	if w := p.workspaces.get(instance); w != nil {
+		return w.ns.Dial(ctx, to)
+	}
+
+	// A WORKSPACE AN EARLIER PROCESS STARTED, which KeepWorkspaces has not reached yet:
+	// its namespace is its VMM's, opened between two proofs that the pid is that VMM.
+	ns, err := p.namespaceOfVMM(j)
+	if err != nil {
+		return nil, err
+	}
+	defer ns.Close()
+
+	return ns.Dial(ctx, to)
+}
+
+// namespaceOfVMM opens the namespace a jail's running VMM is in, proving the pid is that
+// VMM before and after, so a number the kernel has handed to another process is never
+// read as the workspace's.
+func (p *Provider) namespaceOfVMM(j jail) (netNamespace, error) {
+	pid, err := p.vmmPID(j)
+	if err != nil {
+		return nil, err
+	}
+
+	if pid == 0 {
+		return nil, fmt.Errorf("firecracker: %s has no running vmm", j.id)
+	}
+
+	ns, err := p.openNS(pid)
+	if err != nil {
+		return nil, err
+	}
+
+	if owns, err := p.pidOwner(pid, j.id); err != nil || !owns {
+		_ = ns.Close() //nolint:errcheck // a handle refused anyway
+
+		return nil, fmt.Errorf("firecracker: the vmm of %s (pid %d) changed hands while its namespace was opened",
+			j.id, pid)
+	}
+
+	return ns, nil
+}
+
+// KeepWorkspaces serves again what a running workspace's namespace needs from this
+// process, for the workspaces in running an earlier process started: their guests'
+// DHCP, and for any whose DHCP stopped. A workspace it cannot reach is said so, and asked
+// again at the next recovery.
+func (p *Provider) KeepWorkspaces(_ context.Context, running []*provider.Instance) {
+	for _, inst := range running {
+		// ONE STILL SERVED IS LEFT AS IT IS; one whose DHCP stopped is served again.
+		if inst == nil || !inst.Running || p.workspaces.get(inst.Name).serving() {
+			continue
+		}
+
+		j := p.jailFor(inst.Name)
+
+		res, err := resourcesOf(j)
+		if err != nil || res.Workspace == nil {
+			continue
+		}
+
+		n, err := res.Workspace.parse()
+		if err != nil {
+			p.log.Warn("could not read a running workspace's network, so its guest's DHCP is not served",
+				"runner", inst.Name, "error", err)
+
+			continue
+		}
+
+		ns, err := p.namespaceOfVMM(j)
+		if err != nil {
+			p.log.Warn("could not reach a running workspace's namespace, so its guest's DHCP is not served; this "+
+				"is tried again at the next recovery", "runner", inst.Name, "error", err)
+
+			continue
+		}
+
+		w := &workspaceNet{ns: ns}
+
+		if err := p.serveWorkspace(w, res.Tap, n.lease); err != nil {
+			w.close()
+			p.log.Warn("could not serve a running workspace guest's DHCP; this is tried again at the next "+
+				"recovery", "runner", inst.Name, "error", err)
+
+			continue
+		}
+
+		p.workspaces.put(inst.Name, w)
+		p.log.Info("serving a running workspace's DHCP again", "runner", inst.Name, "network", n.description)
+	}
+}
+
+// readGoldenNetwork is a builder's network from the host's own records: the bridge its
+// tap is enslaved to, that bridge's address, and the address the bridge's DHCP leased
+// to the hardware address billet gave the guest.
+func (p *Provider) readGoldenNetwork(res resources) (*goldenNetwork, error) {
+	mac, err := guestMAC(res.Tap)
+	if err != nil {
+		return nil, err
+	}
+
+	bridge := tapBridge(sysClassNet, res.Tap)
+	if bridge == "" {
+		return nil, fmt.Errorf("firecracker: the tap %s is on no bridge billet can read", res.Tap)
+	}
+
+	gateway, err := p.bridgeAddress(bridge)
+	if err != nil {
+		return nil, err
+	}
+
+	gatewayMAC, err := os.ReadFile(filepath.Join(sysClassNet, bridge, "address"))
+	if err != nil {
+		return nil, fmt.Errorf("firecracker: read the hardware address of %s: %w", bridge, err)
+	}
+
+	leases, err := os.ReadFile(filepath.Join(config.DHCPLeaseDir, bridge, "dnsmasq.leases"))
+	if err != nil {
+		return nil, fmt.Errorf("firecracker: read the DHCP leases of %s: %w", bridge, err)
+	}
+
+	hw, err := net.ParseMAC(mac)
+	if err != nil {
+		return nil, err
+	}
+
+	address, err := flows.AddressFor(leases, hw)
+	if err != nil {
+		return nil, err
+	}
+
+	network := &goldenNetwork{
+		Address: address.String(), MAC: mac, Gateway: gateway.String(),
+		GatewayMAC: strings.TrimSpace(string(gatewayMAC)),
+	}
+
+	// WHAT IS RECORDED MUST READ BACK AS A NETWORK A WORKSPACE CAN BE MADE FROM, or every
+	// restore of the golden would be refused for a field nobody can fix.
+	if _, err := (workspaceRecord{
+		Link: workspacenet.LinkPrefix + "0", HostAddr: "192.0.2.1/30", NamespaceAddr: "192.0.2.2/30",
+		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
+	}).parse(); err != nil {
+		return nil, err
+	}
+
+	return network, nil
+}
+
+// interfaceIPv4 is a device's IPv4 address and prefix.
+func interfaceIPv4(name string) (netip.Prefix, error) {
+	dev, err := net.InterfaceByName(name)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("firecracker: find %s: %w", name, err)
+	}
+
+	addrs, err := dev.Addrs()
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("firecracker: read the addresses of %s: %w", name, err)
+	}
+
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if addr, ok := netip.AddrFromSlice(n.IP.To4()); ok {
+				bits, _ := n.Mask.Size()
+
+				return netip.PrefixFrom(addr, bits), nil
+			}
+		}
+	}
+
+	return netip.Prefix{}, fmt.Errorf("firecracker: %s has no IPv4 address", name)
+}
+
+// checkWorkspacePool refuses a workspace range that overlaps an address this host holds
+// on any device but a workspace veth's own, which are in it by design.
+func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefix, error)) error {
+	devices, err := held()
+	if err != nil {
+		return fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s overlaps "+
+			"this host's addresses: %w", pool, err)
+	}
+
+	names := make([]string, 0, len(devices))
+	for name := range devices {
+		names = append(names, name)
+	}
+
+	slices.Sort(names)
+
+	for _, name := range names {
+		if strings.HasPrefix(name, workspacenet.LinkPrefix) {
+			continue
+		}
+
+		for _, prefix := range devices[name] {
+			if prefix.Overlaps(pool) {
+				return fmt.Errorf("firecracker: node.firecracker.workspace_network %s overlaps %s on %s, so a "+
+					"workspace's veth would take an address this host already routes", pool, prefix, name)
+			}
+		}
+	}
+
+	return nil
+}
+
+// hostAddresses is every address on every device of this host, by device.
+func hostAddresses() (map[string][]netip.Prefix, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string][]netip.Prefix, len(ifaces))
+
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			return nil, fmt.Errorf("read the addresses of %s: %w", iface.Name, err)
+		}
+
+		for _, a := range addrs {
+			if n, ok := a.(*net.IPNet); ok {
+				if addr, ok := netip.AddrFromSlice(n.IP); ok {
+					bits, _ := n.Mask.Size()
+					out[iface.Name] = append(out[iface.Name], netip.PrefixFrom(addr.Unmap(), bits).Masked())
+				}
+			}
+		}
+	}
+
+	return out, nil
+}

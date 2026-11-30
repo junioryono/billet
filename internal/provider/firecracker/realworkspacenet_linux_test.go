@@ -1,0 +1,825 @@
+//go:build linux
+
+package firecracker
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"golang.org/x/net/dns/dnsmessage"
+	"golang.org/x/sys/unix"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/egress"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacenet"
+)
+
+// TWO WORKSPACES' NETWORKS, MADE BY THE PROVIDER'S OWN PATH ON A REAL KERNEL (#510).
+//
+// Everything a namespaced restore makes before its VMM is made here by
+// makeWorkspaceNetwork, with the real runner, the real egress host and real nftables:
+// the namespace, the veth and its alias, the addresses, the guest's list on the host's
+// end, the namespace's rules proved from the kernel's listing, the host's rules around
+// every workspace, and the guest's DHCP. Only the guest is a stand-in: a tap carries
+// frames only for a process holding it, and no VMM runs here, so the guest is a network
+// namespace of its own on a veth named as the tap would be (guestLink), holding the
+// golden's address and hardware address, as a fork resumes holding them.
+//
+// It proves what the issue is done on: a connection the relay opens (DialWorkspace)
+// reaches the guest's preview port and no other, and another workspace's guest, a peer
+// on the physical network and the host's own processes are all refused. And the rest of
+// what the namespace is for: the guest's egress is its list, its DNS answered by its own
+// resolver, its DHCP renewal granted the golden's address, and a teardown leaves no veth
+// and no namespace behind.
+//
+// IT CHANGES ROUTES, FIREWALL TABLES AND SYSCTLS, so it runs only in a network namespace
+// thrown away for it (billet-testing), with a sysfs of its own, because sysfs shows the
+// devices of the namespace that mounted it and a teardown reads a veth's alias there:
+// `go test -c`, then `sudo BILLET_TEST_WORKSPACENET_NETNS=1 unshare -nm sh -c 'mount -t
+// sysfs sysfs /sys && exec ./firecracker.test -test.run ^TestRealWorkspaceNetworks$'`.
+// It needs root, ip, nsenter, sysctl and nft.
+func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns the namespace's firewall.
+	n := newRealWorkspaceNet(t)
+
+	a := n.workspace(t, "a", provider.InstanceName("a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5"))
+	b := n.workspace(t, "b", provider.InstanceName("b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5"))
+
+	// THE CONTROLS: the peer is routed to the host, and each guest answers on its preview
+	// port, so a refusal below is the rules' and not a broken path.
+	n.mustConnect(t, n.peerNS, netip.AddrPortFrom(n.hostPeerAddr, 9000), "the peer to the host")
+
+	for _, w := range []*realWorkspace{a, b} {
+		if got := n.relay(t, w, 8080); got != w.tag {
+			t.Fatalf("the relay reached %q through %s's preview port, want %q", got, w.tag, w.tag)
+		}
+	}
+
+	// THE RELAY REACHES NO OTHER PORT: refused before a socket by DialWorkspace, and by
+	// the namespace's own rule for a socket opened there to any other port.
+	if _, err := n.p.DialWorkspace(t.Context(), a.name, 2222); !errors.Is(err, provider.ErrPortNotPermitted) {
+		t.Errorf("DialWorkspace to a port that is not a preview port: %v", err)
+	}
+
+	if err := dialFrom(t, a.net.ns, netip.AddrPortFrom(a.guest, 2222)); err == nil {
+		t.Error("a socket opened in the namespace reached a port that is not a preview port")
+	}
+
+	// NOTHING ELSE REACHES A WORKSPACE: another workspace's guest, a peer on the physical
+	// network, the host's own processes.
+	target := netip.AddrPortFrom(a.link.NamespaceAddr.Addr(), 8080)
+
+	n.mustNotConnect(t, b.guestNS, target, "another workspace's guest")
+
+	// AND IT IS THE HOST THAT REFUSES THEM, not only the namespace behind it: the host's
+	// own rule counts each attempt.
+	forward, output := hostCounter(t, "forward"), hostCounter(t, "output")
+
+	n.mustNotConnect(t, n.peerNS, target, "a peer on the physical network")
+
+	if got := hostCounter(t, "forward"); got <= forward {
+		t.Errorf("the host's forward rule counted %d new connections toward a workspace, then %d: it did not refuse "+
+			"the peer", forward, got)
+	}
+
+	n.mustNotConnect(t, "", target, "the host's own process")
+
+	if got := hostCounter(t, "output"); got <= output {
+		t.Errorf("the host's output rule counted %d, then %d: it did not refuse the host's own process", output, got)
+	}
+	n.mustNotConnect(t, b.guestNS, netip.AddrPortFrom(a.link.HostAddr.Addr(), 8080), "another workspace, at the host's end")
+
+	// THE GUEST'S EGRESS IS ITS LIST: a name on it resolves through its own resolver and
+	// its answer is reached; an address nothing answered is refused.
+	if addr, err := n.resolve(t, a.guestNS); err != nil || addr != realWorkspaceAllowed {
+		t.Fatalf("the guest resolved allowed.test to %s (%v), want %s", addr, err, realWorkspaceAllowed)
+	}
+
+	n.mustConnect(t, a.guestNS, netip.AddrPortFrom(realWorkspaceAllowed, 443), "the guest to an address its list admitted")
+	n.mustNotConnect(t, a.guestNS, netip.AddrPortFrom(realWorkspaceHardcoded, 443), "the guest to an address nothing admitted")
+
+	// AND NOTHING OF THE HOST'S BUT ITS RESOLVER.
+	n.mustNotConnect(t, a.guestNS, netip.AddrPortFrom(n.hostPeerAddr, 9000), "the guest to the host")
+
+	// ITS DHCP RENEWAL IS GRANTED THE GOLDEN'S ADDRESS, renewing and rebinding.
+	for _, broadcast := range []bool{false, true} {
+		if err := renew(t, a.guestNS, broadcast); err != nil {
+			t.Errorf("a DHCP renewal (broadcast %v): %v", broadcast, err)
+		}
+	}
+
+	// A TEARDOWN LEAVES NO VETH AND NO NAMESPACE: once nothing holds it, the namespace
+	// goes, and the guest's end of its link with it.
+	n.p.workspaces.drop(a.name)
+
+	if keep, err := n.p.removeWorkspaceLink(t.Context(), a.res.Tap, a.name); err != nil || keep.Tap != "" {
+		t.Fatalf("removeWorkspaceLink: keep %+v, %v", keep, err)
+	}
+
+	if run("ip", "link", "show", "dev", a.link.Host) == nil {
+		t.Errorf("%s is still on the host", a.link.Host)
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for run("ip", "-n", a.guestNS, "link", "show", "dev", "eth0") == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("the workspace's namespace outlived its handle by 10 s: the guest's link is still there")
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// AND THE OTHER WORKSPACE IS UNTOUCHED.
+	if got := n.relay(t, b, 8080); got != b.tag {
+		t.Errorf("after a's teardown, b answered %q", got)
+	}
+}
+
+// The addresses the outside world holds: one the list's name answers, one nothing does.
+var (
+	realWorkspaceAllowed   = netip.MustParseAddr("203.0.113.10")
+	realWorkspaceHardcoded = netip.MustParseAddr("203.0.113.20")
+	realWorkspaceGateway   = netip.MustParsePrefix("172.31.0.1/24")
+	realWorkspaceGuest     = netip.MustParseAddr("172.31.0.57")
+)
+
+const realWorkspaceGuestMAC = "02:00:00:00:00:07"
+
+// realWorkspaceNet is the host the workspaces are made on: a provider and egress host,
+// an outside world, a peer, and the resolver the guests' resolvers ask.
+type realWorkspaceNet struct {
+	p            *Provider
+	hostPeerAddr netip.Addr
+	peerNS       string
+}
+
+// realWorkspace is one workspace made by the provider, and its stand-in guest.
+type realWorkspace struct {
+	tag, name, guestNS string
+	res                resources
+	link               workspacenet.Link
+	guest              netip.Addr
+	net                *workspaceNet
+}
+
+func newRealWorkspaceNet(t *testing.T) *realWorkspaceNet {
+	t.Helper()
+
+	if os.Getenv("BILLET_TEST_WORKSPACENET_NETNS") != "1" {
+		t.Skip("set BILLET_TEST_WORKSPACENET_NETNS=1, as root, under unshare -n, to make real workspace networks")
+	}
+
+	if os.Geteuid() != 0 {
+		t.Skip("not root")
+	}
+
+	for _, bin := range []string{"ip", "nsenter", "sysctl", "nft"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("%s is not installed: %v", bin, err)
+		}
+	}
+
+	n := &realWorkspaceNet{hostPeerAddr: netip.MustParseAddr("198.18.0.1"), peerNS: "ws-peer"}
+
+	clearOut := func() {
+		for _, args := range [][]string{
+			{"ip", "netns", "del", "ws-guest-a"}, {"ip", "netns", "del", "ws-guest-b"},
+			{"ip", "netns", "del", n.peerNS}, {"ip", "netns", "del", "ws-outside"},
+			{"ip", "link", "del", "wsbr0"}, {"ip", "link", "del", "wsup"}, {"ip", "link", "del", "wspeer"},
+			{"nft", "delete", "table", "inet", "billet_guard"},
+		} {
+			_ = run(args...) //nolint:errcheck // what a killed run left, if anything
+		}
+	}
+
+	clearOut()
+	t.Cleanup(clearOut)
+
+	sh(t, "ip", "link", "set", "lo", "up")
+	sh(t, "sysctl", "-qw", "net.ipv4.ip_forward=1")
+
+	// THE TRUSTED BRIDGE, holding the address every guest's resolver asks: here a dummy,
+	// with a resolver of the test's own on it.
+	sh(t, "ip", "link", "add", "wsbr0", "type", "dummy")
+	sh(t, "ip", "addr", "add", realWorkspaceGateway.String(), "dev", "wsbr0")
+	sh(t, "ip", "link", "set", "wsbr0", "up")
+	serveDNS(t, netip.AddrPortFrom(realWorkspaceGateway.Addr(), 53))
+
+	// THE OUTSIDE WORLD, routed to through the host.
+	sh(t, "ip", "netns", "add", "ws-outside")
+	sh(t, "ip", "link", "add", "wsup", "type", "veth", "peer", "name", "wan", "netns", "ws-outside")
+	sh(t, "ip", "addr", "add", "192.0.2.1/24", "dev", "wsup")
+	sh(t, "ip", "link", "set", "wsup", "up")
+	sh(t, "ip", "-n", "ws-outside", "addr", "add", "192.0.2.2/24", "dev", "wan")
+	sh(t, "ip", "-n", "ws-outside", "link", "set", "wan", "up")
+	sh(t, "ip", "-n", "ws-outside", "link", "set", "lo", "up")
+	sh(t, "ip", "-n", "ws-outside", "route", "add", "default", "via", "192.0.2.1")
+
+	for _, a := range []netip.Addr{realWorkspaceAllowed, realWorkspaceHardcoded} {
+		sh(t, "ip", "-n", "ws-outside", "addr", "add", a.String()+"/32", "dev", "lo")
+		sh(t, "ip", "route", "add", a.String()+"/32", "via", "192.0.2.2")
+		listenIn(t, "ws-outside", netip.AddrPortFrom(a, 443), "outside")
+	}
+
+	// A PEER ON THE PHYSICAL NETWORK, which routes to the workspace range through the host.
+	sh(t, "ip", "netns", "add", n.peerNS)
+	sh(t, "ip", "link", "add", "wspeer", "type", "veth", "peer", "name", "eth0", "netns", n.peerNS)
+	sh(t, "ip", "addr", "add", n.hostPeerAddr.String()+"/24", "dev", "wspeer")
+	sh(t, "ip", "link", "set", "wspeer", "up")
+	sh(t, "ip", "-n", n.peerNS, "addr", "add", "198.18.0.2/24", "dev", "eth0")
+	sh(t, "ip", "-n", n.peerNS, "link", "set", "eth0", "up")
+	sh(t, "ip", "-n", n.peerNS, "link", "set", "lo", "up")
+	sh(t, "ip", "-n", n.peerNS, "route", "add", "10.231.0.0/18", "via", n.hostPeerAddr.String())
+	listenIn(t, "", netip.AddrPortFrom(n.hostPeerAddr, 9000), "host")
+
+	// THE ROLE'S GUARD, the rule the egress host needs to be ready.
+	guard := fmt.Sprintf("add table inet billet_guard\n"+
+		"add chain inet billet_guard input { type filter hook input priority filter; policy accept; }\n"+
+		"add rule inet billet_guard input iifname \"wsbr0\" ct status dnat ct original proto-dst 53 accept comment %q\n",
+		egress.GuardRuleComment)
+
+	cmd := exec.CommandContext(t.Context(), "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(guard)
+
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("install the guard: %v: %s", err, out)
+	}
+
+	host := egress.NewHost(t.TempDir(), slog.Default())
+	t.Cleanup(host.Close)
+	host.Prepare(t.Context())
+
+	if err := host.Ready(); err != nil {
+		t.Fatalf("the egress host is not ready: %v", err)
+	}
+
+	n.p = realWorkspaceProvider(t, host)
+
+	return n
+}
+
+// realWorkspaceProvider is a provider on this host with a stub VMM binary, which nothing
+// here runs, a workspace range and the egress host.
+func realWorkspaceProvider(t *testing.T, host *egress.Host) *Provider {
+	t.Helper()
+
+	base := t.TempDir()
+	bin := filepath.Join(base, "firecracker-v1.16.1")
+
+	if err := os.WriteFile(bin, []byte("#!/bin/true\n"), 0o755); err != nil { //nolint:gosec // a stub nothing runs
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(base, "firecracker")
+	if err := os.Symlink(bin, link); err != nil {
+		t.Fatal(err)
+	}
+
+	kernel := filepath.Join(base, "vmlinux")
+	if err := os.WriteFile(kernel, []byte("no kernel"), 0o644); err != nil { //nolint:gosec // as a kernel is
+		t.Fatal(err)
+	}
+
+	p, err := New(testDeployment, config.FirecrackerConfig{
+		BinaryPath: link, JailerPath: filepath.Join(base, "jailer"), KernelImage: kernel,
+		ChrootBase: shortDir(t), Bridge: "wsbr0", WorkspaceNetwork: "10.231.0.0/18",
+	}, &fakeDisk{device: "/dev/null"}, WithEgress(host))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	return p
+}
+
+// workspace has the provider make one workspace's network, with its guest in a namespace
+// of its own on a veth named as its tap, answering its tag on the preview port.
+func (n *realWorkspaceNet) workspace(t *testing.T, tag, name string) *realWorkspace {
+	t.Helper()
+
+	guestNS := "ws-guest-" + tag
+	sh(t, "ip", "netns", "add", guestNS)
+
+	p := n.p
+	p.guestLink = func(inside func(bin string, args ...string) error, tap string, _ int) error {
+		return inside("ip", "link", "add", tap, "type", "veth", "peer", "name", "eth0", "netns", guestNS)
+	}
+
+	j := p.jailFor(name)
+
+	if err := p.claim(j); err != nil {
+		t.Fatalf("claim the jail of %s: %v", name, err)
+	}
+
+	res, err := p.claimResources(j)
+	if err != nil {
+		t.Fatalf("claim the resources of %s: %v", name, err)
+	}
+
+	policy, err := egress.Compile([]string{"allowed.test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spec := provider.Spec{
+		Name: name, Trust: provider.TrustTrusted, Egress: policy,
+		Workspace: &provider.WorkspaceSpec{PreviewPorts: []uint16{8080}},
+	}
+
+	rec, err := p.workspaceRecordFor(res, goldenNetwork{
+		Address: realWorkspaceGuest.String(), MAC: realWorkspaceGuestMAC, Gateway: realWorkspaceGateway.String(),
+		GatewayMAC: "5a:91:3c:00:00:01",
+	}, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res.Workspace = &rec
+
+	if err := p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.ensureHostRules(t.Context()); err != nil {
+		t.Fatalf("the host's rules around workspaces: %v", err)
+	}
+
+	w, err := p.makeWorkspaceNetwork(t.Context(), j, spec, res)
+	if err != nil {
+		t.Fatalf("make the network of %s: %v", name, err)
+	}
+
+	p.workspaces.put(name, w)
+
+	t.Cleanup(func() {
+		p.workspaces.drop(name)
+		p.detachEgress(context.WithoutCancel(t.Context()), name)
+
+		if _, err := p.removeWorkspaceLink(context.WithoutCancel(t.Context()), res.Tap, name); err != nil {
+			t.Errorf("remove the veth of %s: %v", name, err)
+		}
+	})
+
+	// THE GUEST, AS A FORK RESUMES: the golden's address and hardware address, its route
+	// through the golden's gateway.
+	sh(t, "ip", "-n", guestNS, "link", "set", "eth0", "address", realWorkspaceGuestMAC)
+	sh(t, "ip", "-n", guestNS, "addr", "add", realWorkspaceGuest.String()+"/24", "dev", "eth0")
+	sh(t, "ip", "-n", guestNS, "link", "set", "eth0", "up")
+	sh(t, "ip", "-n", guestNS, "link", "set", "lo", "up")
+	sh(t, "ip", "-n", guestNS, "route", "add", "default", "via", realWorkspaceGateway.Addr().String())
+
+	for _, port := range []uint16{8080, 2222} {
+		listenIn(t, guestNS, netip.AddrPortFrom(realWorkspaceGuest, port), tag)
+	}
+
+	link, err := workspacenet.LinkFor(p.pool, mustTapIndex(t, res.Tap))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return &realWorkspace{tag: tag, name: name, guestNS: guestNS, res: res, link: link, guest: realWorkspaceGuest, net: w}
+}
+
+func mustTapIndex(t *testing.T, tap string) int {
+	t.Helper()
+
+	n, err := tapIndex(tap)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return n
+}
+
+// relay reads what a connection DialWorkspace opens to a workspace's port says.
+func (n *realWorkspaceNet) relay(t *testing.T, w *realWorkspace, port uint16) string {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	conn, err := n.p.DialWorkspace(ctx, w.name, port)
+	if err != nil {
+		t.Fatalf("DialWorkspace(%s, %d): %v", w.name, port, err)
+	}
+	defer conn.Close()
+
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck // the read below fails without it
+
+	got, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read from %s's port %d: %v", w.name, port, err)
+	}
+
+	return strings.TrimSpace(string(got))
+}
+
+func (n *realWorkspaceNet) mustConnect(t *testing.T, ns string, to netip.AddrPort, what string) {
+	t.Helper()
+
+	if err := dialIn(t, ns, to); err != nil {
+		t.Fatalf("control: %s (%s): %v", what, to, err)
+	}
+}
+
+func (n *realWorkspaceNet) mustNotConnect(t *testing.T, ns string, to netip.AddrPort, what string) {
+	t.Helper()
+
+	if err := dialIn(t, ns, to); err == nil {
+		t.Errorf("%s reached %s", what, to)
+	}
+}
+
+// resolve asks the guest's gateway, from the guest, what allowed.test is.
+func (n *realWorkspaceNet) resolve(t *testing.T, ns string) (netip.Addr, error) {
+	t.Helper()
+
+	var (
+		addr netip.Addr
+		err  error
+	)
+
+	// ONE EXCHANGE ON A SOCKET MADE HERE, never net.Resolver: it dials from goroutines of
+	// its own, on threads in whatever namespace they are in (measured: the host's, which
+	// reached the test's resolver directly and admitted nothing).
+	inNamed(t, ns, func() {
+		var conn net.Conn
+
+		conn, err = net.Dial("udp4", netip.AddrPortFrom(realWorkspaceGateway.Addr(), 53).String())
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		name := dnsmessage.MustNewName("allowed.test.")
+
+		var query []byte
+
+		query, err = (&dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: 0x5151, RecursionDesired: true},
+			Questions: []dnsmessage.Question{{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}},
+		}).Pack()
+		if err != nil {
+			return
+		}
+
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck // the read fails without it
+
+		if _, err = conn.Write(query); err != nil {
+			return
+		}
+
+		buf := make([]byte, 1500)
+
+		var n int
+
+		if n, err = conn.Read(buf); err != nil {
+			return
+		}
+
+		var reply dnsmessage.Message
+		if err = reply.Unpack(buf[:n]); err != nil {
+			return
+		}
+
+		for _, answer := range reply.Answers {
+			if a, ok := answer.Body.(*dnsmessage.AResource); ok {
+				addr = netip.AddrFrom4(a.A)
+
+				return
+			}
+		}
+
+		err = fmt.Errorf("an answer with no address, rcode %v", reply.RCode)
+	})
+
+	return addr, err
+}
+
+// hostCounter is how many packets the host's rule refusing a new connection toward a
+// workspace has counted in chain (forward or output) of its workspace table.
+func hostCounter(t *testing.T, chain string) int64 {
+	t.Helper()
+
+	out, err := exec.CommandContext(t.Context(), "nft", "-j", "list", "chain", "inet", "billet_workspace", chain).Output()
+	if err != nil {
+		t.Fatalf("list the host's %s chain: %v", chain, err)
+	}
+
+	var doc struct {
+		Nftables []struct {
+			Rule *struct {
+				Expr []map[string]any `json:"expr"`
+			} `json:"rule"`
+		} `json:"nftables"`
+	}
+
+	if err := json.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE RULE THAT MATCHES A NEW CONNECTION AND COUNTS: the only one in either chain
+	// with a ct state match.
+	for _, entry := range doc.Nftables {
+		if entry.Rule == nil || !strings.Contains(fmt.Sprint(entry.Rule.Expr), "state") {
+			continue
+		}
+
+		for _, expr := range entry.Rule.Expr {
+			if c, ok := expr["counter"].(map[string]any); ok {
+				if packets, ok := c["packets"].(float64); ok {
+					return int64(packets)
+				}
+			}
+		}
+	}
+
+	t.Fatalf("the host's %s chain has no counted rule for a new connection: %s", chain, out)
+
+	return 0
+}
+
+// dialIn connects to to from a socket made in the named namespace, "" for this one.
+func dialIn(t *testing.T, ns string, to netip.AddrPort) error {
+	t.Helper()
+
+	var err error
+
+	dial := func() {
+		var conn net.Conn
+
+		conn, err = (&net.Dialer{Timeout: 2 * time.Second}).Dial("tcp4", to.String())
+		if err == nil {
+			_ = conn.Close()
+		}
+	}
+
+	if ns == "" {
+		dial()
+	} else {
+		inNamed(t, ns, dial)
+	}
+
+	return err
+}
+
+// dialFrom connects to to from a socket made in a workspace's namespace, as the relay
+// does, but to any port: what the namespace's rule alone refuses.
+func dialFrom(t *testing.T, ns netNamespace, to netip.AddrPort) error {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	conn, err := ns.Dial(ctx, to)
+	if err == nil {
+		_ = conn.Close()
+	}
+
+	return err
+}
+
+// listenIn answers say to every connection on at, from a socket made in the named
+// namespace ("" for this one), until the test ends.
+func listenIn(t *testing.T, ns string, at netip.AddrPort, say string) {
+	t.Helper()
+
+	var (
+		l   net.Listener
+		err error
+	)
+
+	listen := func() { l, err = net.Listen("tcp4", at.String()) }
+
+	if ns == "" {
+		listen()
+	} else {
+		inNamed(t, ns, listen)
+	}
+
+	if err != nil {
+		t.Fatalf("listen on %s in %q: %v", at, ns, err)
+	}
+
+	t.Cleanup(func() { _ = l.Close() })
+
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+
+			_, _ = conn.Write([]byte(say + "\n"))
+			_ = conn.Close()
+		}
+	}()
+}
+
+// serveDNS answers allowed.test with realWorkspaceAllowed on at, and every other name
+// with nothing, until the test ends.
+func serveDNS(t *testing.T, at netip.AddrPort) {
+	t.Helper()
+
+	conn, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(at))
+	if err != nil {
+		t.Fatalf("listen for DNS on %s: %v", at, err)
+	}
+
+	t.Cleanup(func() { _ = conn.Close() })
+
+	go func() {
+		buf := make([]byte, 1500)
+
+		for {
+			n, from, err := conn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+
+			var msg dnsmessage.Message
+			if msg.Unpack(buf[:n]) != nil || len(msg.Questions) != 1 {
+				continue
+			}
+
+			msg.Header.Response, msg.Header.RecursionAvailable = true, true
+
+			if q := msg.Questions[0]; q.Name.String() == "allowed.test." && q.Type == dnsmessage.TypeA {
+				msg.Answers = []dnsmessage.Resource{{
+					Header: dnsmessage.ResourceHeader{Name: q.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+					Body:   &dnsmessage.AResource{A: realWorkspaceAllowed.As4()},
+				}}
+			}
+
+			if out, err := msg.Pack(); err == nil {
+				_, _ = conn.WriteToUDPAddrPort(out, from)
+			}
+		}
+	}()
+}
+
+// renew sends the guest's DHCP renewal from the guest, unicast to its server or broadcast
+// as a rebinding, and checks it is granted the golden's address.
+func renew(t *testing.T, ns string, broadcast bool) error {
+	t.Helper()
+
+	var result error
+
+	inNamed(t, ns, func() {
+		lc := net.ListenConfig{Control: func(_, _ string, raw syscall.RawConn) error {
+			var opErr error
+
+			if err := raw.Control(func(fd uintptr) {
+				if opErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); opErr == nil {
+					opErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_BROADCAST, 1)
+				}
+			}); err != nil {
+				return err
+			}
+
+			return opErr
+		}}
+
+		pc, err := lc.ListenPacket(context.Background(), "udp4", netip.AddrPortFrom(realWorkspaceGuest, 68).String())
+		if err != nil {
+			result = err
+
+			return
+		}
+		defer pc.Close()
+
+		to := netip.AddrPortFrom(realWorkspaceGateway.Addr(), 67)
+		if broadcast {
+			to = netip.MustParseAddrPort("255.255.255.255:67")
+		}
+
+		req := make([]byte, 236)
+		req[0], req[1], req[2] = 1, 1, 6
+		binary.BigEndian.PutUint32(req[4:8], 0x5e5e5e5e)
+		copy(req[12:16], realWorkspaceGuest.AsSlice())
+
+		mac, _ := net.ParseMAC(realWorkspaceGuestMAC)
+		copy(req[28:], mac)
+		req = append(req, 99, 130, 83, 99, 53, 1, 3, 255)
+
+		if _, err := pc.WriteTo(req, net.UDPAddrFromAddrPort(to)); err != nil {
+			result = err
+
+			return
+		}
+
+		_ = pc.SetReadDeadline(time.Now().Add(3 * time.Second)) //nolint:errcheck // the read fails without it
+
+		buf := make([]byte, 1500)
+
+		n, _, err := pc.ReadFrom(buf)
+		if err != nil {
+			result = fmt.Errorf("no answer: %w", err)
+
+			return
+		}
+
+		reply := buf[:n]
+
+		switch {
+		case n < 244 || reply[0] != 2 || binary.BigEndian.Uint32(reply[4:8]) != 0x5e5e5e5e:
+			result = fmt.Errorf("an answer that is not to this request: % x", reply[:min(n, 44)])
+		case !bytes.Equal(reply[16:20], realWorkspaceGuest.AsSlice()):
+			result = fmt.Errorf("granted %v, want %s", reply[16:20], realWorkspaceGuest)
+		case !bytes.Contains(reply[240:], []byte{53, 1, 5}):
+			result = errors.New("the answer is not an ACK")
+		}
+	})
+
+	return result
+}
+
+// inNamed runs fn on a thread in the named namespace, and puts the thread back after.
+//
+// PUT BACK, NEVER LEFT TO END LOCKED: the runtime never ends the main thread, so one left
+// locked in another namespace on it stays there, and everything that names this process
+// by its pid then names that namespace (measured: a veth sent to this pid landed in the
+// last namespace this helper entered, when it once left its threads locked).
+func inNamed(t *testing.T, name string, fn func()) {
+	t.Helper()
+
+	failed := make(chan error, 1)
+
+	go func() {
+		runtime.LockOSThread()
+
+		home, err := os.Open("/proc/thread-self/ns/net")
+		if err != nil {
+			runtime.UnlockOSThread()
+
+			failed <- err
+
+			return
+		}
+		defer home.Close()
+
+		ns, err := os.Open("/run/netns/" + name)
+		if err != nil {
+			runtime.UnlockOSThread()
+
+			failed <- err
+
+			return
+		}
+		defer ns.Close()
+
+		if err := unix.Setns(int(ns.Fd()), unix.CLONE_NEWNET); err != nil {
+			runtime.UnlockOSThread()
+
+			failed <- err
+
+			return
+		}
+
+		fn()
+
+		// A THREAD THAT CANNOT GO BACK ENDS LOCKED, which is the one case left above.
+		if err := unix.Setns(int(home.Fd()), unix.CLONE_NEWNET); err != nil {
+			failed <- fmt.Errorf("return from %s: %w", name, err)
+
+			return
+		}
+
+		runtime.UnlockOSThread()
+
+		failed <- nil
+	}()
+
+	if err := <-failed; err != nil {
+		t.Fatalf("enter namespace %s: %v", name, err)
+	}
+}
+
+// sh runs a command the test's network needs, failing the test on an error.
+func sh(t *testing.T, args ...string) {
+	t.Helper()
+
+	if out, err := exec.CommandContext(t.Context(), args[0], args[1:]...).CombinedOutput(); err != nil {
+		t.Fatalf("%s: %v: %s", strings.Join(args, " "), err, out)
+	}
+}
+
+// run runs a command whose failure is an answer.
+func run(args ...string) error {
+	return exec.Command(args[0], args[1:]...).Run() //nolint:noctx,gosec // a short command this test composes
+}

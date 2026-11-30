@@ -1,0 +1,796 @@
+package firecracker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacenet"
+)
+
+// workspaceHost stands in for what a workspace changes on a host: the devices under the
+// workspace veth names and the alias on each, the rules the host's tables and the
+// namespace's table hold, and the order things happened in.
+type workspaceHost struct {
+	mu sync.Mutex
+	// aliases is each device under a veth name and the alias the kernel keeps on it.
+	aliases map[string]string
+	// host and inside are what the host's tables and the namespace's hold.
+	host, inside workspacenet.RuleCounts
+	// shortHost and shortInside leave a chain one rule short when its rules are applied.
+	shortHost, shortInside bool
+	// events is what happened, in order.
+	events []string
+	// netns is the --netns the jailer was given.
+	netns string
+	// aliasErr fails a read of an alias.
+	aliasErr error
+}
+
+func (w *workspaceHost) event(e string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.events = append(w.events, e)
+}
+
+func (w *workspaceHost) at(e string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return slices.Index(w.events, e)
+}
+
+func (w *workspaceHost) linkAlias(name string) (string, bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.aliasErr != nil {
+		return "", false, w.aliasErr
+	}
+
+	alias, ok := w.aliases[name]
+
+	return alias, ok, nil
+}
+
+// applied reads the ruleset a command was given and what its tables hold after it.
+func applied(t *testing.T, path string, short bool) workspacenet.RuleCounts {
+	t.Helper()
+
+	script, err := os.ReadFile(path)
+	if err != nil {
+		t.Errorf("read the ruleset nft was given: %v", err)
+
+		return nil
+	}
+
+	counts := workspacenet.ScriptRules(string(script))
+
+	if short {
+		for chain := range counts {
+			counts[chain]--
+
+			break
+		}
+	}
+
+	return counts
+}
+
+// listing is what nft lists of table, from what it holds.
+func listing(counts workspacenet.RuleCounts, table string) []byte {
+	var entries []string
+
+	for chain, n := range counts {
+		if !strings.HasPrefix(chain, table+" ") {
+			continue
+		}
+
+		f := strings.Fields(chain)
+		for range n {
+			entries = append(entries, fmt.Sprintf(`{"rule":{"family":%q,"table":%q,"chain":%q}}`, f[0], f[1], f[2]))
+		}
+	}
+
+	return []byte(`{"nftables":[` + strings.Join(entries, ",") + `]}`)
+}
+
+// observe is the harness's refuse seam, used to see and change the fake host.
+func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) error {
+	return func(bin string, args []string) error {
+		inside := false
+
+		if bin == nsenterBinary {
+			i := slices.Index(args, "--")
+			if i < 0 || i+1 >= len(args) {
+				return errors.New("nsenter without a command")
+			}
+
+			bin, args, inside = args[i+1], args[i+2:], true
+		}
+
+		w.mu.Lock()
+		defer w.mu.Unlock()
+
+		switch {
+		case strings.HasSuffix(bin, "jailer"):
+			w.events = append(w.events, "jailer")
+
+			if i := slices.Index(args, "--netns"); i >= 0 && i+1 < len(args) {
+				w.netns = args[i+1]
+			}
+		case bin == ipBinary && inside && len(args) > 2 && args[0] == "link" && args[1] == "add":
+			link := args[slices.Index(args, "name")+1]
+			if _, taken := w.aliases[link]; taken {
+				return errors.New("RTNETLINK answers: File exists")
+			}
+
+			w.aliases[link] = ""
+			w.events = append(w.events, "veth")
+		case bin == ipBinary && inside && args[0] == "tuntap":
+			w.events = append(w.events, "tap")
+		case bin == ipBinary && !inside && len(args) == 6 && args[1] == "set" && args[4] == "alias":
+			w.aliases[args[3]] = args[5]
+			w.events = append(w.events, "alias")
+		case bin == ipBinary && !inside && len(args) == 4 && args[0] == "link" && args[1] == "del":
+			delete(w.aliases, args[3])
+			w.events = append(w.events, "del "+args[3])
+		case bin == nftBinary && slices.Contains(args, "-f"):
+			path := args[slices.Index(args, "-f")+1]
+			if inside {
+				w.inside = applied(t, path, w.shortInside)
+				w.events = append(w.events, "namespace rules")
+			} else {
+				w.host = applied(t, path, w.shortHost)
+				w.events = append(w.events, "host rules")
+			}
+		}
+
+		return nil
+	}
+}
+
+// answer is the harness's answer seam: nft's listings of what the fake tables hold.
+func (w *workspaceHost) answer(bin string, args []string) []byte {
+	inside := bin == nsenterBinary
+	if inside {
+		i := slices.Index(args, "--")
+		bin, args = args[i+1], args[i+2:]
+	}
+
+	if bin != nftBinary || len(args) != 5 || args[1] != "list" {
+		return nil
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if inside {
+		return listing(w.inside, args[3]+" "+args[4])
+	}
+
+	return listing(w.host, args[3]+" "+args[4])
+}
+
+// fakeNS is a workspace's namespace on a host with none: what was asked of it.
+type fakeNS struct {
+	mu       sync.Mutex
+	path     string
+	closed   bool
+	listened []string
+	dialed   []netip.AddrPort
+	conns    []*idleConn
+}
+
+func (n *fakeNS) Path() string { return n.path }
+
+func (n *fakeNS) Dial(_ context.Context, to netip.AddrPort) (net.Conn, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.dialed = append(n.dialed, to)
+
+	a, b := net.Pipe()
+	_ = b.Close() //nolint:errcheck // the far end is no guest
+
+	return a, nil
+}
+
+func (n *fakeNS) ListenDHCP(device string) (net.PacketConn, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.listened = append(n.listened, device)
+	c := &idleConn{closed: make(chan struct{})}
+	n.conns = append(n.conns, c)
+
+	return c, nil
+}
+
+func (n *fakeNS) Close() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	n.closed = true
+
+	return nil
+}
+
+func (n *fakeNS) state() (bool, []string, []netip.AddrPort, []*idleConn) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+
+	return n.closed, slices.Clone(n.listened), slices.Clone(n.dialed), slices.Clone(n.conns)
+}
+
+// idleConn is a DHCP socket no guest ever sends to: it waits until it is closed.
+type idleConn struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *idleConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closed
+
+	return 0, nil, net.ErrClosed
+}
+
+func (c *idleConn) WriteTo(b []byte, _ net.Addr) (int, error) { return len(b), nil }
+
+func (c *idleConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+
+	return nil
+}
+
+func (c *idleConn) isClosed() bool {
+	select {
+	case <-c.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *idleConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *idleConn) SetDeadline(time.Time) error      { return nil }
+func (c *idleConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *idleConn) SetWriteDeadline(time.Time) error { return nil }
+
+// theGoldenNetwork is what a captured guest's network was.
+func theGoldenNetwork() *goldenNetwork {
+	return &goldenNetwork{
+		Address: "172.31.0.57", MAC: "02:00:00:00:00:07", Gateway: "172.31.0.1/24",
+		GatewayMAC: "5a:91:3c:00:00:01",
+	}
+}
+
+// workspaceHarness is a harness ready to restore a workspace: a prepared egress host on
+// a fake kernel, a workspace range whose first /30 is on loopback (so the list's resolver
+// really binds), a fake host for the veth and the rules, and one namespace to make.
+func workspaceHarness(t *testing.T) (*harness, *workspaceHost, *fakeNS) {
+	t.Helper()
+
+	k := &egressKernel{}
+	h, _ := egressHarness(t, k)
+
+	w := &workspaceHost{aliases: map[string]string{}}
+	ns := &fakeNS{path: "/proc/4242/fd/9"}
+
+	k.onScript = func(script string) {
+		if strings.Contains(script, "add chain inet billet_egress_routed job_"+theInstance) {
+			w.event("egress")
+		}
+	}
+
+	h.p.pool = netip.MustParsePrefix("127.0.0.0/18")
+	h.p.createNS = func() (netNamespace, error) { return ns, nil }
+	h.p.openHostNS = func() (netNamespace, error) { return &fakeNS{path: "/proc/4242/fd/3"}, nil }
+	h.p.linkAlias = w.linkAlias
+	h.p.bridgeAddress = func(string) (netip.Prefix, error) { return netip.MustParsePrefix("127.0.0.1/8"), nil }
+
+	h.mu.Lock()
+	h.refuse = w.observe(t)
+	h.answer = w.answer
+	h.mu.Unlock()
+
+	return h, w, ns
+}
+
+// publishWorkspaceGolden publishes a golden whose capture recorded its network, and
+// answers its evidence.
+func publishWorkspaceGolden(t *testing.T, h *harness) provider.SnapshotEvidence {
+	t.Helper()
+
+	dir := publish(t, h, "gold-1", 0o444)
+
+	return writeCompatibility(t, h, dir, func(c *compatibility) { c.Network = theGoldenNetwork() })
+}
+
+// aWorkspaceSpec is a workspace restore that should succeed.
+func aWorkspaceSpec(t *testing.T) provider.Spec {
+	t.Helper()
+
+	spec := aRestoreSpec()
+	spec.Egress = aList(t)
+	spec.Workspace = &provider.WorkspaceSpec{PreviewPorts: []uint16{8080}}
+
+	return spec
+}
+
+// restoreWorkspace restores spec from gold-1 against a fake VMM.
+func restoreWorkspace(t *testing.T, h *harness, spec provider.Spec, want provider.SnapshotEvidence,
+) (*fakeVMM, error) {
+	t.Helper()
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { vmm = h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	_, err := h.p.Restore(t.Context(), spec, "gold-1", want)
+
+	return vmm, err
+}
+
+// A WORKSPACE'S NETWORK IS MADE IN THE ORDER THAT LEAVES NO MOMENT OPEN: the host's rules
+// proved first, the veth with this microVM's alias, the guest's list on the host's end
+// before its tap exists, the namespace's rules proved before the VMM starts, and the VMM
+// started in the namespace and pointed at its tap, which is on no bridge.
+func TestAWorkspaceIsMadeInTheOrderThatLeavesNothingOpen(t *testing.T) {
+	t.Parallel()
+
+	h, w, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	order := []string{"host rules", "veth", "alias", "egress", "tap", "namespace rules", "jailer"}
+	for i := 1; i < len(order); i++ {
+		if before, after := w.at(order[i-1]), w.at(order[i]); before < 0 || after < 0 || before > after {
+			t.Fatalf("%q (%d) is not before %q (%d): %q", order[i-1], before, order[i], after, w.events)
+		}
+	}
+
+	if w.netns != ns.path {
+		t.Errorf("the jailer joined %q, want the workspace's namespace %q", w.netns, ns.path)
+	}
+
+	res, err := resourcesOf(h.p.jailFor(theInstance))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if res.Workspace == nil || res.Workspace.Link != "bw-0" || res.Workspace.HostAddr != "127.0.0.1/30" ||
+		res.Workspace.Address != "172.31.0.57" || !slices.Equal(res.Workspace.PreviewPorts, []uint16{8080}) {
+		t.Fatalf("the workspace was recorded as %+v", res.Workspace)
+	}
+
+	if alias := w.aliases["bw-0"]; alias != workspacenet.LinkAlias(theInstance) {
+		t.Errorf("the host's end carries the alias %q, want %q", alias, workspacenet.LinkAlias(theInstance))
+	}
+
+	// THE TAP IS IN THE NAMESPACE, CARRYING THE GOLDEN'S GATEWAY, AND ON NO BRIDGE.
+	for _, run := range h.commands() {
+		line := run.bin + " " + strings.Join(run.args, " ")
+		if run.bin == ipBinary && (slices.Contains(run.args, "tuntap") || slices.Contains(run.args, "master")) {
+			t.Errorf("a tap was made or bridged in the host's namespace: %s", line)
+		}
+	}
+
+	for _, want := range []string{
+		// THE HOST'S END TO THE HOST'S NAMESPACE BY ITS HANDLE, never by a pid.
+		"nsenter --net=" + ns.path + " -- ip link add veth0 type veth peer name bw-0 netns /proc/4242/fd/3",
+		"nsenter --net=" + ns.path + " -- ip link set dev " + res.Tap + " address 5a:91:3c:00:00:01",
+		"nsenter --net=" + ns.path + " -- ip addr add 172.31.0.1/24 dev " + res.Tap,
+		"ip addr add 127.0.0.1/30 dev bw-0",
+	} {
+		if !strings.Contains(h.everyArgument(), want) {
+			t.Errorf("no command ran %q:\n%s", want, h.everyArgument())
+		}
+	}
+
+	load, _ := vmm.bodyPut("/snapshot/load")
+	overrides := field[[]any](t, load, "network_overrides")
+
+	if len(overrides) != 1 || overrides[0].(map[string]any)["host_dev_name"] != res.Tap {
+		t.Errorf("the restore points the guest at %v, want its own tap %s", overrides, res.Tap)
+	}
+
+	// SERVED THE GUEST'S DHCP ON ITS TAP, and still holding the namespace.
+	closed, listened, _, _ := ns.state()
+	if closed || !slices.Equal(listened, []string{res.Tap}) {
+		t.Errorf("the namespace is closed %v and served DHCP on %q, want it held and served on %s", closed,
+			listened, res.Tap)
+	}
+}
+
+// A WORKSPACE THIS NODE CANNOT RUN IS REFUSED BEFORE ANYTHING IS MADE: no clone, no
+// namespace, no command at all.
+func TestAWorkspaceThisNodeCannotRunIsRefusedBeforeAnythingIsMade(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		change func(*testing.T, *harness, *workspaceHost, *provider.Spec)
+		says   string
+	}{
+		"a cold boot": {func(_ *testing.T, _ *harness, _ *workspaceHost, s *provider.Spec) { s.Disk = 0 },
+			"never a cold boot"},
+		"no list": {func(_ *testing.T, _ *harness, _ *workspaceHost, s *provider.Spec) { s.Egress = nil },
+			"always a list"},
+		"no range": {func(_ *testing.T, h *harness, _ *workspaceHost, _ *provider.Spec) {
+			h.p.pool = netip.Prefix{}
+		}, "workspace_network"},
+		"a repeated preview port": {func(_ *testing.T, _ *harness, _ *workspaceHost, s *provider.Spec) {
+			s.Workspace.PreviewPorts = []uint16{8080, 8080}
+		}, "twice"},
+		"host rules that will not hold": {func(_ *testing.T, _ *harness, w *workspaceHost, _ *provider.Spec) {
+			w.shortHost = true
+		}, "not in force"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h, w, ns := workspaceHarness(t)
+			want := publishWorkspaceGolden(t, h)
+			spec := aWorkspaceSpec(t)
+			tc.change(t, h, w, &spec)
+
+			var err error
+			if name == "a cold boot" {
+				_, err = h.p.Launch(t.Context(), spec)
+			} else {
+				_, err = restoreWorkspace(t, h, spec, want)
+			}
+
+			if err == nil || !strings.Contains(err.Error(), tc.says) {
+				t.Fatalf("got %v, want a refusal saying %q", err, tc.says)
+			}
+
+			if _, _, cloned := h.disk.goldenCalls(); len(cloned) != 0 {
+				t.Errorf("a refused workspace cloned %v", cloned)
+			}
+
+			if w.at("veth") >= 0 || w.at("jailer") >= 0 || ns.path == "" {
+				t.Errorf("a refused workspace made something: %q", w.events)
+			}
+		})
+	}
+
+	// A GOLDEN WHOSE CAPTURE RECORDED NO NETWORK, which no workspace can resume.
+	h, w, _ := workspaceHarness(t)
+	dir := publish(t, h, "gold-1", 0o444)
+	want := writeCompatibility(t, h, dir, func(*compatibility) {})
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); !errors.Is(err, errNotWorkspaceGolden) {
+		t.Fatalf("a golden with no network restored as a workspace: %v", err)
+	}
+
+	if w.at("veth") >= 0 {
+		t.Errorf("a refused workspace made something: %q", w.events)
+	}
+}
+
+// A NAMESPACE WHOSE RULES ARE NOT PROVED IN FORCE REFUSES THE WORKSPACE: the VMM never
+// starts, the namespace is let go, and the veth made for it is deleted on its alias.
+func TestANamespaceWhoseRulesAreNotInForceRefusesTheWorkspace(t *testing.T) {
+	t.Parallel()
+
+	h, w, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	w.shortInside = true
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err == nil ||
+		!strings.Contains(err.Error(), "put the namespace's rules in force") {
+		t.Fatalf("Restore = %v, want it refused for the namespace's rules", err)
+	}
+
+	if w.at("jailer") >= 0 {
+		t.Fatalf("the VMM started without its namespace's rules: %q", w.events)
+	}
+
+	if closed, _, _, _ := ns.state(); !closed {
+		t.Error("the namespace of a refused workspace is still held")
+	}
+
+	if w.at("del bw-0") < 0 {
+		t.Errorf("the veth of a refused workspace was not deleted: %q", w.events)
+	}
+
+	if _, err := os.Stat(filepath.Join(h.p.claimsDir("taps"), "bt-0")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the tap index of a refused workspace is still claimed: %v", err)
+	}
+}
+
+// A TEARDOWN DELETES A WORKSPACE'S VETH ONLY ON THE KERNEL'S ALIAS NAMING IT, lets the
+// namespace and its DHCP go once the VMM is gone, and keeps the device index claimed
+// while a device under its name is somebody else's or cannot be judged.
+func TestATeardownDeletesAVethOnlyOnItsAlias(t *testing.T) {
+	t.Parallel()
+
+	h, w, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if w.at("del bw-0") < 0 {
+		t.Errorf("Destroy left the workspace's veth: %q", w.events)
+	}
+
+	closed, _, _, conns := ns.state()
+	if !closed || len(conns) != 1 || !conns[0].isClosed() {
+		t.Errorf("Destroy left the namespace held (%v) or its DHCP served", !closed)
+	}
+
+	for name, tc := range map[string]struct {
+		alias string
+		err   error
+	}{
+		"another microVM's": {alias: "billet:" + provider.InstanceName("0000"), err: nil},
+		"no alias":          {alias: "", err: nil},
+		"could not tell":    {err: errors.New("permission denied")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			w := &workspaceHost{aliases: map[string]string{"bw-3": tc.alias}, aliasErr: tc.err}
+			h.p.linkAlias = w.linkAlias
+
+			keep, err := h.p.removeWorkspaceLink(t.Context(), "bt-3", theInstance)
+			if (tc.err != nil) != (err != nil) {
+				t.Errorf("removeWorkspaceLink = %v", err)
+			}
+
+			if keep.Tap != "bt-3" {
+				t.Errorf("the device index was released while bw-3 is not proved this microVM's")
+			}
+
+			if h.ranWith("del") {
+				t.Errorf("a device not proved this microVM's was deleted:\n%s", h.everyArgument())
+			}
+		})
+	}
+
+	// NO DEVICE AT ALL IS NOTHING TO KEEP, and a guest that was never a workspace has none.
+	h2 := newHarness(t)
+	h2.p.linkAlias = (&workspaceHost{aliases: map[string]string{}}).linkAlias
+
+	if keep, err := h2.p.removeWorkspaceLink(t.Context(), "bt-3", theInstance); err != nil || keep.Tap != "" {
+		t.Errorf("with no device: keep %+v, %v", keep, err)
+	}
+}
+
+// A WORKSPACE IS REACHED ONLY ON A PREVIEW PORT, from inside its namespace, at the
+// golden's address; nothing that is not a workspace is reached at all.
+func TestAWorkspaceIsReachedOnlyOnAPreviewPort(t *testing.T) {
+	t.Parallel()
+
+	h, _, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if _, err := h.p.DialWorkspace(t.Context(), theInstance, 22); !errors.Is(err, provider.ErrPortNotPermitted) {
+		t.Errorf("DialWorkspace to port 22 = %v, want it refused", err)
+	}
+
+	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
+	if err != nil {
+		t.Fatalf("DialWorkspace to the preview port: %v", err)
+	}
+	_ = conn.Close() //nolint:errcheck // a pipe
+
+	if _, _, dialed, _ := ns.state(); !slices.Equal(dialed, []netip.AddrPort{netip.MustParseAddrPort("172.31.0.57:8080")}) {
+		t.Errorf("dialed %v, want only the golden's address on the preview port", dialed)
+	}
+
+	plain := newHarness(t)
+	plain.launch(t)
+
+	if _, err := plain.p.DialWorkspace(t.Context(), theInstance, 8080); !errors.Is(err, provider.ErrNotWorkspace) {
+		t.Errorf("DialWorkspace to a guest on a bridge = %v, want it refused as no workspace", err)
+	}
+}
+
+// AN EARLIER PROCESS'S WORKSPACE IS SERVED AGAIN, through its VMM's namespace opened
+// between two proofs of the pid, and one already served is left alone.
+func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
+	t.Parallel()
+
+	h, _, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	// THE PROCESS THAT STARTED IT IS GONE: nothing of its namespace is held here.
+	h.p.workspaces.drop(theInstance)
+
+	var opened []int
+
+	again := &fakeNS{path: "/proc/77/ns/net"}
+	h.p.openNS = func(pid int) (netNamespace, error) {
+		opened = append(opened, pid)
+
+		return again, nil
+	}
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	running := []*provider.Instance{{Name: theInstance, Running: true}}
+	h.p.KeepWorkspaces(t.Context(), running)
+
+	_, listened, _, _ := again.state()
+	if len(opened) != 1 || len(listened) != 1 {
+		t.Fatalf("opened %v and served on %v, want the VMM's namespace opened once and served", opened, listened)
+	}
+
+	h.p.KeepWorkspaces(t.Context(), running)
+
+	if len(opened) != 1 {
+		t.Errorf("a workspace still served was opened again: %v", opened)
+	}
+
+	// A PID THAT CHANGED HANDS WHILE ITS NAMESPACE WAS OPENED IS NOT SERVED.
+	h.p.workspaces.drop(theInstance)
+
+	calls := 0
+	h.p.pidOwner = func(int, string) (bool, error) {
+		calls++
+
+		return calls == 1, nil
+	}
+
+	h.p.KeepWorkspaces(t.Context(), running)
+
+	if h.p.workspaces.get(theInstance) != nil {
+		t.Error("a namespace opened under a pid that changed hands was served")
+	}
+}
+
+// A CAPTURE RECORDS THE GUEST'S NETWORK from the host's records, and one that cannot
+// read it still publishes, as a golden no workspace can be restored from.
+func TestACaptureRecordsTheGuestsNetwork(t *testing.T) {
+	t.Parallel()
+
+	for name, network := range map[string]*goldenNetwork{"read": theGoldenNetwork(), "unreadable": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t)
+			h.p.goldenNet = func(resources) (*goldenNetwork, error) {
+				if network == nil {
+					return nil, errors.New("no lease for that hardware address")
+				}
+
+				return network, nil
+			}
+			h.launch(t)
+
+			if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err != nil {
+				t.Fatalf("Capture: %v", err)
+			}
+
+			dir, err := os.Open(filepath.Join(h.p.snapshotsDir(), "gold-1"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.Close()
+
+			record, _, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
+			if err != nil {
+				t.Fatalf("read the published record: %v", err)
+			}
+
+			if record.Format != compatibilityFormat || compatibilityFormat != 5 {
+				t.Errorf("the record is format %d, want %d (5)", record.Format, compatibilityFormat)
+			}
+
+			if (network == nil) != (record.Network == nil) || (network != nil && *record.Network != *network) {
+				t.Errorf("the record holds the network %+v, want %+v", record.Network, network)
+			}
+		})
+	}
+}
+
+// A FORMAT 4 RECORD STILL READS, AS ONE WITH NO NETWORK, and one that names a network it
+// cannot have is refused.
+func TestAFormat4RecordReadsWithNoNetwork(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	dir := publish(t, h, "gold-1", 0o444)
+
+	writeCompatibility(t, h, dir, func(c *compatibility) { c.Format = 4 })
+
+	if _, _, err := h.restoreWith(t, "gold-1"); err == nil {
+		t.Fatal("the restore of a format 4 record, checked against a format 5 record's evidence, succeeded")
+	}
+
+	want := writeCompatibility(t, h, dir, func(c *compatibility) { c.Format = 4 })
+
+	if _, _, err := h.restoreExpecting(t, "gold-1", want); err != nil {
+		t.Fatalf("a format 4 record did not restore on the bridge: %v", err)
+	}
+
+	f, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	writeCompatibility(t, h, dir, func(c *compatibility) { c.Format, c.Network = 4, theGoldenNetwork() })
+
+	if _, _, err := readCompatibility(f, filepath.Join(dir, compatibilityFile)); !errors.Is(err, errSnapshotIncompatible) {
+		t.Errorf("a format 4 record naming a network read as %v", err)
+	}
+}
+
+// THE NAMES AND LIMITS THREE PACKAGES SHARE ARE ONE: a bridge config refuses is the
+// prefix this package deletes by, and every tap index has a veth.
+func TestTheWorkspaceNamesAgreeAcrossPackages(t *testing.T) {
+	t.Parallel()
+
+	if workspacenet.LinkPrefix != config.WorkspaceLinkPrefix {
+		t.Errorf("workspacenet names veths %q and config refuses bridges named %q", workspacenet.LinkPrefix,
+			config.WorkspaceLinkPrefix)
+	}
+
+	limits := []int{workspacenet.MaxLinks, config.MaxWorkspaceLinks, maxTaps}
+	if slices.Min(limits) != slices.Max(limits) {
+		t.Errorf("veths, config and taps hold %v: a tap index past the veths has no network", limits)
+	}
+}
+
+// A WORKSPACE RANGE OVERLAPPING AN ADDRESS THIS HOST HOLDS IS REFUSED, but not one its own
+// veths hold, which are in it by design; could not tell refuses too.
+func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
+	t.Parallel()
+
+	pool := netip.MustParsePrefix("10.77.0.0/18")
+	held := func(devices map[string][]netip.Prefix, err error) func() (map[string][]netip.Prefix, error) {
+		return func() (map[string][]netip.Prefix, error) { return devices, err }
+	}
+
+	for name, tc := range map[string]struct {
+		devices map[string][]netip.Prefix
+		err     error
+		refused bool
+	}{
+		"a bridge inside it":   {map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.0/24")}}, nil, true},
+		"a route around it":    {map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("10.0.0.0/8")}}, nil, true},
+		"its own veth":         {map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.12/30")}}, nil, false},
+		"elsewhere":            {map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("192.0.2.0/24")}}, nil, false},
+		"could not tell":       {nil, errors.New("netlink: permission denied"), true},
+		"an IPv6 address only": {map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("fd00::/8")}}, nil, false},
+	} {
+		if err := checkWorkspacePool(pool, held(tc.devices, tc.err)); (err != nil) != tc.refused {
+			t.Errorf("%s: checkWorkspacePool = %v, want refused %v", name, err, tc.refused)
+		}
+	}
+}

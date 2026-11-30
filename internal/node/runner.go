@@ -1332,8 +1332,9 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 	r.pruneCheckpoints(instances)
 
 	// AND SO ARE THE NETWORK RULES OF COMPUTE THE LIST NO LONGER SHOWS, while the
-	// ones it does show get a resolver again.
+	// ones it does show get a resolver again, and a workspace its DHCP.
 	r.reconcileEgress(ctx, instances)
+	r.keepWorkspaces(ctx, instances)
 
 	if len(instances) == 0 {
 		return nil
@@ -1709,8 +1710,10 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	}
 
 	// A HEALTHY NODE MAY NOT REGISTER AGAIN FOR THE LENGTH OF A JOB, and something that
-	// took a list's rules away has left that job open until something looks.
+	// took a list's rules away has left that job open until something looks. A
+	// workspace whose DHCP stopped is served again on the same look.
 	r.reconcileEgress(ctx, instances)
+	r.keepWorkspaces(ctx, instances)
 
 	// REPORTED EVERY SWEEP, INCLUDING WHEN THERE IS NOTHING TO REPORT.
 	//

@@ -1,0 +1,249 @@
+package workspacenet
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// The tables this package keeps. The host's two are billet's own, so the host role's
+// reload of its guard, which deletes and recreates its tables, never touches them; the
+// namespace's is the only table in a namespace nothing else configures.
+const (
+	hostTable      = "inet billet_workspace"
+	hostNATTable   = "ip billet_workspace_nat"
+	namespaceTable = "inet billet_ws"
+)
+
+// ifaceRe keeps what is rendered into a script to what is safe there: a device name
+// billet chose, checked against a shape rather than trusted to be careful.
+var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
+
+// Binding is what a workspace's namespace's rules are made from.
+type Binding struct {
+	// Guest is the guest's tap inside the namespace.
+	Guest string
+	// Gateway is the guest's gateway and its subnet, the golden's, which the tap
+	// carries: the guest resumes with its routes pointing at it.
+	Gateway netip.Prefix
+	// Resolver is the host's end of the veth, where the guest's DNS to its gateway is
+	// sent: the egress package's resolver for this workspace answers there.
+	Resolver netip.Addr
+	// PreviewPorts are the guest's TCP ports a connection the node opens may reach.
+	PreviewPorts []uint16
+}
+
+// Check refuses a binding that would not render into the rules it names.
+func (b Binding) Check() error {
+	switch {
+	case !ifaceRe.MatchString(b.Guest):
+		return fmt.Errorf("workspacenet: %q cannot name a guest's device", b.Guest)
+	case !b.Gateway.IsValid() || !b.Gateway.Addr().Is4() || b.Gateway.Bits() >= 31:
+		return fmt.Errorf("workspacenet: %s is not an IPv4 gateway with room for a guest", b.Gateway)
+	case !b.Resolver.IsValid() || !b.Resolver.Is4():
+		return fmt.Errorf("workspacenet: %s is not an IPv4 resolver", b.Resolver)
+	case slices.Contains(b.PreviewPorts, 0):
+		return errors.New("workspacenet: preview port 0")
+	}
+
+	return nil
+}
+
+// NamespaceScript is the namespace's rules, in one transaction over a table that holds
+// nothing else. RUN AGAIN IT REPAIRS THEM: the table is flushed first, which empties
+// every chain and set it holds, and a set and its chains are then made what they
+// should be.
+//
+// WHAT ENTERS AND LEAVES THE GUEST'S TAP, in this order:
+//
+//   - DNS the guest sends its gateway goes to the host's end of the veth, where its
+//     resolver answers: the gateway is the golden's, which nothing in the namespace
+//     serves.
+//   - What the guest sends anywhere else leaves through the veth, under the address
+//     of the namespace's end, and the host's rules on that veth decide where it may go.
+//   - Nothing new reaches the guest through the veth: only replies to what it sent.
+//   - The namespace itself answers the guest's DHCP and nothing else it sends there.
+//   - A connection opened in the namespace (the node's, which alone can enter it)
+//     reaches the guest only on a preview port, and the namespace's DHCP replies
+//     reach it; every other new connection toward the guest is dropped.
+//
+// IPv6 IS OFF IN THE NAMESPACE, and the forward and input chains drop what they do not
+// admit whatever its family, so nothing here depends on that.
+func NamespaceScript(b Binding) (string, error) {
+	if err := b.Check(); err != nil {
+		return "", err
+	}
+
+	var s strings.Builder
+
+	line := func(format string, args ...any) { fmt.Fprintf(&s, format+"\n", args...) }
+	rule := func(chain, format string, args ...any) {
+		line("add rule %s %s %s", namespaceTable, chain, fmt.Sprintf(format, args...))
+	}
+	guest := strconv.Quote(b.Guest)
+	uplink := strconv.Quote(Uplink)
+
+	line("add table %s", namespaceTable)
+	line("flush table %s", namespaceTable)
+	line("add set %s previews { type inet_service; }", namespaceTable)
+
+	if len(b.PreviewPorts) > 0 {
+		ports := make([]string, 0, len(b.PreviewPorts))
+		for _, p := range b.PreviewPorts {
+			ports = append(ports, strconv.Itoa(int(p)))
+		}
+
+		line("add element %s previews { %s }", namespaceTable, strings.Join(ports, ", "))
+	}
+
+	line("add chain %s prerouting { type nat hook prerouting priority dstnat; policy accept; }", namespaceTable)
+	rule("prerouting", "iifname %s ip daddr %s meta l4proto { tcp, udp } th dport 53 dnat ip to %s:53",
+		guest, b.Gateway.Addr(), b.Resolver)
+
+	line("add chain %s postrouting { type nat hook postrouting priority srcnat; policy accept; }", namespaceTable)
+	rule("postrouting", "oifname %s masquerade", uplink)
+
+	line("add chain %s forward { type filter hook forward priority filter; policy drop; }", namespaceTable)
+	rule("forward", "ct state established,related accept")
+	rule("forward", "iifname %s oifname %s accept", guest, uplink)
+
+	line("add chain %s input { type filter hook input priority filter; policy drop; }", namespaceTable)
+	rule("input", `iifname "lo" accept`)
+	rule("input", "ct state established,related accept")
+	rule("input", "iifname %s udp sport 68 udp dport 67 accept", guest)
+
+	line("add chain %s output { type filter hook output priority filter; policy accept; }", namespaceTable)
+	rule("output", "oifname %s ct state established,related accept", guest)
+	rule("output", "oifname %s tcp dport @previews ct state new accept", guest)
+	rule("output", "oifname %s udp sport 67 udp dport 68 accept", guest)
+	rule("output", "oifname %s drop", guest)
+
+	return s.String(), nil
+}
+
+// HostScript is the host's rules around every workspace, in one transaction: each base
+// chain holds only the rules here, so flushing it and adding them back leaves no moment
+// without them, and running it again changes nothing.
+//
+// THE HOST REFUSES EVERY NEW CONNECTION TOWARD A WORKSPACE, from another workspace, from
+// the physical network and from the host's own processes alike: a workspace is reached
+// only by a connection opened inside its own namespace. A workspace reaches the host only
+// through its resolver, whose redirect the egress package makes; and what leaves for
+// anywhere else leaves under the host's address.
+//
+// THE MASQUERADE IS KEYED ON THE RANGE, and a workspace's veth is never its way out.
+func HostScript(pool netip.Prefix) (string, error) {
+	if !pool.IsValid() || !pool.Addr().Is4() || pool.Masked() != pool {
+		return "", fmt.Errorf("workspacenet: %s is not an IPv4 range", pool)
+	}
+
+	links := strconv.Quote(LinkPrefix + "*")
+
+	var s strings.Builder
+
+	line := func(format string, args ...any) { fmt.Fprintf(&s, format+"\n", args...) }
+	chain := func(table, name, spec string) {
+		line("add chain %s %s { %s }", table, name, spec)
+		line("flush chain %s %s", table, name)
+	}
+
+	line("add table %s", hostTable)
+	chain(hostTable, "forward", "type filter hook forward priority filter; policy accept;")
+	line("add rule %s forward iifname %s oifname %s counter drop", hostTable, links, links)
+	line("add rule %s forward oifname %s ct state new counter drop", hostTable, links)
+	chain(hostTable, "input", "type filter hook input priority filter; policy accept;")
+	line("add rule %s input iifname %s ct status dnat ct original proto-dst 53 accept", hostTable, links)
+	line("add rule %s input iifname %s counter drop", hostTable, links)
+	chain(hostTable, "output", "type filter hook output priority filter; policy accept;")
+	line("add rule %s output oifname %s ct state new counter drop", hostTable, links)
+	line("add table %s", hostNATTable)
+	chain(hostNATTable, "postrouting", "type nat hook postrouting priority srcnat; policy accept;")
+	line("add rule %s postrouting ip saddr %s oifname != %s masquerade", hostNATTable, pool, links)
+
+	return s.String(), nil
+}
+
+// HostTables are the tables HostScript makes, written family name, for listing them.
+func HostTables() []string { return []string{hostTable, hostNATTable} }
+
+// NamespaceTables is the table NamespaceScript makes, for listing it.
+func NamespaceTables() []string { return []string{namespaceTable} }
+
+// RuleCounts is how many rules each chain holds, keyed "family table chain".
+type RuleCounts map[string]int
+
+// ScriptRules is how many rules a script puts in each chain.
+func ScriptRules(script string) RuleCounts {
+	out := RuleCounts{}
+
+	for line := range strings.SplitSeq(script, "\n") {
+		if fields := strings.Fields(line); len(fields) > 4 && fields[0] == "add" && fields[1] == "rule" {
+			out[strings.Join(fields[2:5], " ")]++
+		}
+	}
+
+	return out
+}
+
+// ListedRules is how many rules each chain of a table nft listed (`nft -j list table`)
+// holds. A listing this cannot read is an error, never a table holding nothing.
+func ListedRules(listing []byte) (RuleCounts, error) {
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+
+	if err := json.Unmarshal(listing, &doc); err != nil {
+		return nil, fmt.Errorf("workspacenet: read nft's listing: %w", err)
+	}
+
+	out := RuleCounts{}
+
+	for _, entry := range doc.Nftables {
+		raw, ok := entry["rule"]
+		if !ok {
+			continue
+		}
+
+		var r struct {
+			Family string `json:"family"`
+			Table  string `json:"table"`
+			Chain  string `json:"chain"`
+		}
+
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, fmt.Errorf("workspacenet: a rule in nft's listing: %w", err)
+		}
+
+		out[r.Family+" "+r.Table+" "+r.Chain]++
+	}
+
+	return out, nil
+}
+
+// Holds says whether what was listed holds every rule script makes, chain by chain:
+// nil, or which chain does not. A chain that a flush emptied, or that lost the rule
+// that refuses, refuses nothing, so a count short of the script's is not in force. It
+// does not read the rules' text, so a rule rewritten in place by hand reads as whole.
+func (listed RuleCounts) Holds(script string) error {
+	want := ScriptRules(script)
+
+	chains := make([]string, 0, len(want))
+	for chain := range want {
+		chains = append(chains, chain)
+	}
+
+	slices.Sort(chains)
+
+	for _, chain := range chains {
+		if got := listed[chain]; got != want[chain] {
+			return fmt.Errorf("workspacenet: chain %s holds %d rules, and is in force with %d", chain, got, want[chain])
+		}
+	}
+
+	return nil
+}
