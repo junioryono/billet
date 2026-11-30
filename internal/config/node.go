@@ -283,8 +283,8 @@ type NodeConfig struct {
 	// would kill legitimate long jobs for no reason visible in the logs. Billet warns
 	// hourly about held capacity regardless.
 	MaxCustody string `yaml:"max_custody,omitempty"`
-	// DrainTimeout bounds how long a stopping node waits for the compute it is still
-	// holding before letting the teardown destroy it. A Go duration string.
+	// DrainTimeout is when a stopping node starts reporting its drain as long. A Go
+	// duration string; never a deadline (see defaultDrainTimeout).
 	//
 	// Separate from the control plane's key: the two are restarted for different
 	// reasons and need not wait the same amount of time.

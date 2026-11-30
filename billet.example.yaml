@@ -710,14 +710,13 @@ node:
     # kernel_dir: /var/lib/billet/kernels
     # chroot_base: /srv/jailer
 
-    # THE ACCOUNT THE JAILER DROPS THE VMM TO, before it reads anything an
-    # operator or a job wrote. Defaults to `billet`, and root is REFUSED: dropping
-    # privileges is the whole reason to use the jailer, so running the VMM as root
-    # removes the point of it. Create one with
+    # THE UIDS THE JAILER DROPS EACH VMM TO, one per microVM, before it reads
+    # anything an operator or a job wrote, so no two guests share an account and
+    # none is root. The range sits above every uid a distribution or user
+    # namespaces hand out; nothing has to be created for it.
     #
-    #   useradd --system --no-create-home --shell /usr/sbin/nologin billet
-    #
-    # jail_user: billet
+    # jail_uid_min: 900000
+    # jail_uid_count: 1024
 
   # THE APPLE SILICON BACKEND. Only read when provider is tart, and REFUSED on
   # any other, for the reason node.firecracker and node.ceph are refused: nothing
