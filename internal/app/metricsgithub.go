@@ -55,7 +55,8 @@ func (cp *ControlPlane) GitHubMetrics() MetricsSource {
 func githubSource(targets []server.Target) MetricsSource {
 	var accounts []restAccount
 
-	for _, t := range targets {
+	for i := range targets {
+		t := &targets[i]
 		if p, ok := t.Provisioner.(Provisioner); ok && p.Client != nil {
 			accounts = append(accounts, restAccount{
 				installation: strconv.FormatInt(t.Config.InstallationID, 10), account: p.Client,

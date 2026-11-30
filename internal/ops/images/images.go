@@ -97,6 +97,15 @@ func cmdImagesCompatible(ctx context.Context, env cli.Env, args []string) error 
 		return err
 	}
 
+	// A CONTAINER RUNS NO GUEST AGENT, so no guest contract a release moves makes a
+	// docker node's image unusable, and a host upgrade has nothing to prepare here.
+	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
+		fmt.Fprintln(env.Stdout, "a docker node's images run no guest agent, so no guest contract "+
+			"decides them; nothing to prepare")
+
+		return nil
+	}
+
 	if cfg.Node == nil || cfg.Node.Ceph == nil {
 		return errors.New("billet images compatible: this config names no ceph cluster")
 	}
@@ -368,6 +377,11 @@ func cmdImagesDue(ctx context.Context, env cli.Env, args []string) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
+	}
+
+	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
+		return errors.New("billet images due: a docker node's images are taken up by `billet images " +
+			"refresh`, which compares them with the channel's; `billet images list` dates them")
 	}
 
 	if cfg.Node == nil || cfg.Node.Ceph == nil {
@@ -752,6 +766,11 @@ func cmdImagesVerify(ctx context.Context, env cli.Env, args []string) error {
 		}
 
 		return cmdImagesVerifyTart(ctx, env, cfg, rest, *digest, *noYield, *untrusted)
+	}
+
+	if cfg, err := config.Load(*cfgPath); err == nil && cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
+		return errors.New("billet images verify: on a docker node, `billet images pull` proves the " +
+			"image it makes before it records it; pull again to make and prove a new one")
 	}
 
 	if *noYield || *digest != "" || *untrusted {
@@ -1646,6 +1665,15 @@ func cmdImagesPromote(ctx context.Context, env cli.Env, args []string, verified 
 		return err
 	}
 
+	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
+		if verified {
+			return errors.New(name + ": on a docker node, `billet images pull` proves the image it " +
+				"makes and records it, which is what `@verified` resolves to")
+		}
+
+		return unpromoteDockerImage(ctx, env, cfg, rest)
+	}
+
 	if cfg.Node != nil && cfg.Node.Provider == config.ProviderTart {
 		if verified {
 			return errors.New(name + ": on a tart node, `billet images verify` makes the record a " +
@@ -1747,6 +1775,18 @@ func cmdImagesReap(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
+		dockerKeep := defaultDockerKeep
+
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "keep" {
+				dockerKeep = *keep
+			}
+		})
+
+		return reapDockerImages(ctx, env, cfg, rest, dockerKeep, *dryRun)
+	}
+
 	if cfg.Node == nil || cfg.Node.Ceph == nil {
 		return errors.New("billet images reap: this config names no ceph cluster")
 	}
@@ -1786,6 +1826,7 @@ type reapStore interface {
 	Generations(ctx context.Context, image string) ([]ceph.Generation, error)
 	VerifiedGenerations(ctx context.Context, image string) (map[string]bool, error)
 	GenerationGuestContracts(ctx context.Context, image string) (map[string]string, error)
+	GoldenGenerations(ctx context.Context, image string, all []ceph.Generation) ([]string, error)
 	Reap(
 		ctx context.Context,
 		image string,
@@ -1872,7 +1913,12 @@ func runImagesReap(
 		}
 	}
 
-	retention := ceph.Retention{Keep: keep, Pinned: pinned}
+	goldens, err := store.GoldenGenerations(ctx, image, all)
+	if err != nil {
+		return err
+	}
+
+	retention := ceph.Retention{Keep: keep, Pinned: pinned, Goldens: goldens}
 	plan := ceph.PlanReap(all, verified, contracts, retention)
 
 	for _, item := range plan {
@@ -2075,6 +2121,10 @@ func cmdImagesList(ctx context.Context, env cli.Env, args []string) error {
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		return err
+	}
+
+	if cfg.Node != nil && cfg.Node.Provider == config.ProviderDocker {
+		return listDockerImages(env, cfg, rest)
 	}
 
 	if cfg.Node == nil || cfg.Node.Ceph == nil {

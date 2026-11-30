@@ -62,8 +62,3 @@ TierSpec.egress tag omitempty
 TierSpec.egress pointer
 TierSpec.egress.allow slice
 TierSpec.egress.allow[] string
-TierSpec.ssh tag omitempty
-TierSpec.ssh pointer
-TierSpec.ssh.host string
-TierSpec.ssh.port int
-TierSpec.ssh.host_key string

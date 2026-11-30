@@ -39,6 +39,43 @@ func ActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 	}
 }
 
+// InstallationActionsAccessOf is how much of the `actions` permission the INSTALLATION a
+// target's App is installed as must hold: the most any target that App serves
+// needs, because one installation is one grant. A token's own need is
+// ActionsAccessOf, which KeyTokenScope holds a shared App's tokens to; what
+// verifies an installation asks this.
+func InstallationActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
+	most := ActionsAccessOf(cfg, name)
+
+	for _, t := range cfg.AppSharers(name) {
+		most = max(most, ActionsAccessOf(cfg, t.Name))
+	}
+
+	return most
+}
+
+// KeyTokenScope is what a token billet mints with the key for a target asks for:
+// a repository target's one repository, and, where the App's installation holds
+// `actions: write` for another target's re-runs and this target does not re-run,
+// billet's permissions with `actions: read`.
+//
+// READ, NOT NONE, AND ONLY THEN. The installation was verified to hold exactly
+// write there, so asking read is a narrowing GitHub grants; a deployment reads
+// GitHub's job records with it whether or not a tier asked. Anywhere else the
+// permissions stay the installation's, because asking for one the installation
+// lacks fails the mint, and an `actions: read` billet tolerates on an App is not
+// one any config asks for.
+func KeyTokenScope(cfg *config.Config, target config.GitHubTarget) github.TokenScope {
+	scope := github.RepositoryScope(GitHubTargetOf(target))
+
+	if target.IsRepository() && InstallationActionsAccessOf(cfg, target.Name) == github.ActionsWrite &&
+		ActionsAccessOf(cfg, target.Name) < github.ActionsWrite {
+		scope.Permissions = github.Permissions(github.ScopeRepository, github.ActionsRead)
+	}
+
+	return scope
+}
+
 // describeGitHubTarget names a target the way an operator reads it: its scope and
 // its GitHub path.
 func DescribeGitHubTarget(t config.GitHubTarget) string {
@@ -128,6 +165,27 @@ func NewScaleSetClientFor(ctx context.Context, cfg *config.Config, target config
 		return nil, err
 	}
 
+	// A REPOSITORY TARGET'S TOKENS ARE BILLET'S OWN, NARROWED TO ITS REPOSITORY.
+	// The vendored client mints for the whole installation, and one App may be
+	// installed on several of its owner's repositories, other targets' among them;
+	// so it is handed a source, as a broker's deployment is, and never the key.
+	if target.IsRepository() {
+		client, err := scaleset.New(scaleset.Config{
+			Target:         GitHubTargetOf(target),
+			GitHubURL:      ScaleSetGitHubURL,
+			APIURL:         GitHubAPIBase,
+			InstallationID: target.InstallationID,
+			Tokens: github.NewAppKeyTokens(GitHubAPIBase, target.AppID, target.InstallationID, key,
+				KeyTokenScope(cfg, target)),
+			AppID: target.AppID,
+		}, slog.Default())
+		if err != nil {
+			return nil, fmt.Errorf("target %s: %w", target.Name, err)
+		}
+
+		return client, nil
+	}
+
 	appIdentity := target.ClientID
 	if appIdentity == "" {
 		appIdentity = strconv.FormatInt(target.AppID, 10)
@@ -187,9 +245,33 @@ func KeyFilePaths(cfg *config.Config) []string {
 		paths = append(paths, cfg.Server.TokenBroker.ClientKeyPath)
 	}
 
+	// ONE PATH PER APP: a target sharing another's App names its holder's key.
 	for _, target := range cfg.GitHubTargets() {
-		if target.PrivateKeyPath != "" {
+		if target.PrivateKeyPath != "" && target.HoldsOwnApp() {
 			paths = append(paths, target.PrivateKeyPath)
+		}
+
+		// A WORKSPACES APP'S KEY IS READ BY THE SAME SERVICE (#512), so it is handed
+		// over and kept standing as the App key is; one that is absent is skipped by
+		// the hand-over and refuses workspaces alone.
+		if w := target.WorkspacesApp; w != nil && w.PrivateKeyPath != "" {
+			paths = append(paths, w.PrivateKeyPath)
+		}
+	}
+
+	return paths
+}
+
+// WorkspacesKeyFilePaths is every target's workspaces App key path (#512): among
+// KeyFilePaths for the lifecycle's hand-over, and apart from them for what reads a
+// key at startup, because a workspaces key is read per proof and its absence (a
+// restored host's state, #991) refuses workspaces and nothing else.
+func WorkspacesKeyFilePaths(cfg *config.Config) []string {
+	var paths []string
+
+	for _, target := range cfg.GitHubTargets() {
+		if w := target.WorkspacesApp; w != nil && w.PrivateKeyPath != "" {
+			paths = append(paths, w.PrivateKeyPath)
 		}
 	}
 

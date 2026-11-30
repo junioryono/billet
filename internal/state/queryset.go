@@ -195,6 +195,8 @@ type ReadOps interface {
 	ListJobsAwaitingQueueTime(ctx context.Context,
 		arg ledgerdb.ListJobsAwaitingQueueTimeParams) ([]ledgerdb.ListJobsAwaitingQueueTimeRow, error)
 	ListJobsOfRun(ctx context.Context, arg ledgerdb.ListJobsOfRunParams) ([]string, error)
+	ListJobSummaries(ctx context.Context,
+		arg ledgerdb.ListJobSummariesParams) ([]ledgerdb.ListJobSummariesRow, error)
 	ListLaunchMisses(ctx context.Context, arg ledgerdb.ListLaunchMissesParams) ([]ledgerdb.ListLaunchMissesRow, error)
 	ListStrandedTiers(ctx context.Context) ([]ledgerdb.StrandedTier, error)
 	ListStrandedToRecover(ctx context.Context,
@@ -252,6 +254,12 @@ type ReadOps interface {
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
+	ReadEdgeSession(ctx context.Context, tokenHash string) (ledgerdb.ReadEdgeSessionRow, error)
+	ListEdgeSessions(ctx context.Context, arg ledgerdb.ListEdgeSessionsParams) ([]ledgerdb.ListEdgeSessionsRow, error)
+	ListEdgeSessionsEndedSince(ctx context.Context,
+		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
+	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
+	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
 	// Workspaces and goldens (migration 86).
 	CountChargedComputesOfWorkspace(ctx context.Context, workspaceID string) (int64, error)
 	CountGoldenHolders(ctx context.Context, goldenID string) (ledgerdb.CountGoldenHoldersRow, error)
@@ -470,6 +478,11 @@ type WriteOps interface {
 	UpsertPendingCompletion(ctx context.Context, arg ledgerdb.UpsertPendingCompletionParams) error
 	UpsertScaleSet(ctx context.Context, arg ledgerdb.UpsertScaleSetParams) error
 	WithdrawNode(ctx context.Context, arg ledgerdb.WithdrawNodeParams) (int64, error)
+	CreateEdgeSession(ctx context.Context, arg ledgerdb.CreateEdgeSessionParams) error
+	EndEdgeSession(ctx context.Context, arg ledgerdb.EndEdgeSessionParams) (int64, error)
+	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)
+	EndAllEdgeSessions(ctx context.Context, arg ledgerdb.EndAllEdgeSessionsParams) (int64, error)
+	DeleteEdgeSessionsBefore(ctx context.Context, before string) (int64, error)
 
 	// Workspaces and goldens (migration 86).
 	ClaimWorkspaceGeneration(ctx context.Context, arg ledgerdb.ClaimWorkspaceGenerationParams) (int64, error)

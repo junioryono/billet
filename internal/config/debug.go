@@ -14,7 +14,7 @@ type TierDebug struct {
 	// own outbound connection (`billet jobs attach`).
 	Attach bool `yaml:"attach,omitempty"`
 	// SSH lets the user who triggered a job reach its VM through server.ssh_gateway, with a
-	// key listed on their GitHub account (#744, ADR-035). Needs Attach, and so a trusted
+	// key listed on their GitHub account (#744, ADR-038). Needs Attach, and so a trusted
 	// Linux Firecracker tier.
 	SSH bool `yaml:"ssh,omitempty"`
 	// HoldOnFailure keeps a failed job's VM for this long or until a session's shell has

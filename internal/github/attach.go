@@ -9,7 +9,7 @@ import (
 )
 
 // AttachRecords reads what deciding who may open a terminal in a job's VM over SSH needs
-// from GitHub's record of the run (#744, ADR-035): which attempt the job ran in, who
+// from GitHub's record of the run (#744, ADR-038): which attempt the job ran in, who
 // triggered that attempt, and what that person may do to the repository now.
 //
 // THE ATTEMPT'S OWN RECORD, NEVER THE RUN'S. The run's record is its latest attempt, so a

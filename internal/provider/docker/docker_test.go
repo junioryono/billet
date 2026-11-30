@@ -243,6 +243,21 @@ func TestLaunchRefusesANetworkPolicy(t *testing.T) {
 	}
 }
 
+// AND A WORKSPACE, which only a firecracker guest in a namespace of its own can be.
+func TestLaunchRefusesAWorkspace(t *testing.T) {
+	stub, _ := stubDocker(t)
+	p := New("billet-test", WithBinary(stub))
+
+	_, err := p.Launch(t.Context(), provider.Spec{
+		Name: "billet-runner-1", Image: "ghcr.io/actions/actions-runner:latest",
+		Trust: provider.TrustTrusted, JITConfig: "jit", Command: []string{"./run.sh"},
+		Workspace: &provider.WorkspaceSpec{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "runs only jobs") {
+		t.Fatalf("Launch = %v, want a refusal naming the workspace", err)
+	}
+}
+
 // A spec with no registration is refused rather than launched.
 //
 // A container that starts without one registers nothing, takes no job, and sits

@@ -3638,3 +3638,17 @@ func TestALaunchAskingForANetworkPolicyIsRefused(t *testing.T) {
 		t.Fatalf("Launch = %v, want a refusal naming the network policy", err)
 	}
 }
+
+// AND A WORKSPACE, which only a firecracker guest in a namespace of its own can be.
+func TestALaunchAskingForAWorkspaceIsRefused(t *testing.T) {
+	t.Parallel()
+
+	p := newTestProvider(t, newFakeEC2(t), nil)
+
+	_, err := p.Launch(t.Context(), provider.Spec{
+		Name: provider.InstanceName("abc"), Workspace: &provider.WorkspaceSpec{},
+	})
+	if err == nil || !strings.Contains(err.Error(), "runs only jobs") {
+		t.Fatalf("Launch = %v, want a refusal naming the workspace", err)
+	}
+}

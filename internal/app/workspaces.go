@@ -29,8 +29,15 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 		block = cfg.Server.Workspaces
 	}
 
-	opts := append([]workspacectl.Option{workspacectl.WithNotifier(alertNotifier{cfg: cfg, log: slog.Default()})},
-		steering...)
+	opts := []workspacectl.Option{workspacectl.WithNotifier(alertNotifier{cfg: cfg, log: slog.Default()})}
+
+	// NO WORKSPACES APP, NO CREATE: a controller without the proof refuses every
+	// create and fork, so one is given it only where a target can answer.
+	if anyWorkspacesApp(cfg) {
+		opts = append(opts, workspacectl.WithWriteAccess(NewWorkspaceAccess(cfg)))
+	}
+
+	opts = append(opts, steering...)
 
 	return workspacectl.New(a, plane, block, deployment, slog.Default(), opts...)
 }

@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,6 +58,7 @@ import (
 	"github.com/junioryono/billet/internal/deploymentid"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspacenet"
 )
 
 // Instance is provider.Instance, aliased so this file does not repeat the package
@@ -195,6 +197,17 @@ type Provider struct {
 	// which may no longer be the file at the configured path. A seam because it
 	// needs the kernel's socket credentials and /proc/<pid>/exe.
 	runningVMM func(ctx context.Context, j jail, res resources) (*os.File, error)
+
+	// holdDialer reaches a guest's hold for a test; nil is the guest's own vsock
+	// (dialHold).
+	holdDialer func(ctx context.Context, instance string) (io.ReadWriteCloser, error)
+	// holdBound and releaseBound bound waiting for a guest at its hold (holdTimeout,
+	// releaseTimeout); a test shortens them.
+	holdBound, releaseBound time.Duration
+
+	// nodeName is the node this provider runs on, written on every golden it publishes
+	// (WithNodeName); empty writes none.
+	nodeName string
 	// flushDisk writes a mapped device's dirty host pages back (flushDevice): a root
 	// disk's before a capture publishes it, and a cache volume's before its drive is
 	// replaced. A seam because a test's disks are no devices.
@@ -246,6 +259,33 @@ type Provider struct {
 	// openHandle takes the reference every signal goes through; a seam so a test
 	// can record which signals teardown sends, and in what order.
 	openHandle func(pid int) (signaller, bool, error)
+
+	// pool is node.firecracker.workspace_network, the range each workspace's veth takes
+	// a /30 of; the zero value, unset, refuses every workspace.
+	pool netip.Prefix
+	// workspaces are the workspace namespaces this process holds.
+	workspaces workspaceRegistry
+	// createNS and openNS make a workspace's namespace and open a running VMM's; seams,
+	// because a test host has no namespaces to make.
+	createNS func() (netNamespace, error)
+	openNS   func(pid int) (netNamespace, error)
+	// hostNS is this process's own network namespace, where each workspace veth's host
+	// end is sent by handle (workspacenet.Current), taken once it opens and kept;
+	// openHostNS takes it, a seam for the same reason.
+	hostNSMu   sync.Mutex
+	hostNS     netNamespace
+	openHostNS func() (netNamespace, error)
+	// linkAlias reads the alias the kernel keeps on a device (sysLinkAlias), and
+	// bridgeAddress a device's IPv4 address; seams because they read the host.
+	linkAlias     func(name string) (string, bool, error)
+	bridgeAddress func(name string) (netip.Prefix, error)
+	// goldenNet reads a builder's network for its capture (readGoldenNetwork), and
+	// hostAddrs every address on this host; seams for the same reason.
+	goldenNet func(res resources) (*goldenNetwork, error)
+	hostAddrs func() (map[string][]netip.Prefix, error)
+	// guestLink makes the guest's device in its workspace's namespace (makeTap); a seam
+	// so a real test with no VMM to carry a tap's frames can stand a guest in on a veth.
+	guestLink func(inside func(bin string, args ...string) error, tap string, uid int) error
 }
 
 // signaller is what stopVMM signals through: vmmHandle on linux.
@@ -274,6 +314,13 @@ type Option func(*Provider)
 // WithLogger sets the logger. The default is slog.Default().
 func WithLogger(log *slog.Logger) Option {
 	return func(p *Provider) { p.log = log }
+}
+
+// WithNodeName names the node this provider runs on, which every golden it publishes
+// records beside the deployment, so a golden in a cache pool several nodes share says
+// which of them captured it.
+func WithNodeName(name string) Option {
+	return func(p *Provider) { p.nodeName = strings.TrimSpace(name) }
 }
 
 // withRunner replaces process execution. Unexported because its parameter is.
@@ -315,6 +362,26 @@ func withTapOwner(f func(tap string) (int, bool, error)) Option {
 	return func(p *Provider) {
 		if f != nil {
 			p.tapOwner = f
+		}
+	}
+}
+
+// withHostAddrs replaces reading every address on this host, which New judges a
+// workspace range against.
+func withHostAddrs(f func() (map[string][]netip.Prefix, error)) Option {
+	return func(p *Provider) {
+		if f != nil {
+			p.hostAddrs = f
+		}
+	}
+}
+
+// withLinkAlias replaces the read of the alias the kernel keeps on a device, for tests on
+// a host without the devices they describe.
+func withLinkAlias(f func(name string) (string, bool, error)) Option {
+	return func(p *Provider) {
+		if f != nil {
+			p.linkAlias = f
 		}
 	}
 }
@@ -392,26 +459,28 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	}
 
 	p := &Provider{
-		log:         slog.Default(),
-		owner:       owner,
-		cfg:         cfg,
-		disk:        disk,
-		run:         execRunner,
-		lookPath:    exec.LookPath,
-		mknod:       mknodBlock,
-		chown:       chownTree,
-		chownOne:    os.Chown,
-		apiFor:      newVMMAPI,
-		apiAs:       newVMMAPIAs,
-		syncFile:    func(file *os.File) error { return file.Sync() },
-		syncDir:     syncDirectory,
-		pidOwner:    pidIsVMM,
-		tapOwner:    sysTapOwner,
-		cpuinfoPath: "/proc/cpuinfo",
-		hostKernel:  unameKernel,
-		goarch:      runtime.GOARCH,
-		jailWrote:   jailWritten,
-		bootWait:    DefaultBootWait,
+		log:          slog.Default(),
+		owner:        owner,
+		cfg:          cfg,
+		disk:         disk,
+		run:          execRunner,
+		lookPath:     exec.LookPath,
+		mknod:        mknodBlock,
+		chown:        chownTree,
+		chownOne:     os.Chown,
+		apiFor:       newVMMAPI,
+		apiAs:        newVMMAPIAs,
+		syncFile:     func(file *os.File) error { return file.Sync() },
+		syncDir:      syncDirectory,
+		pidOwner:     pidIsVMM,
+		tapOwner:     sysTapOwner,
+		cpuinfoPath:  "/proc/cpuinfo",
+		hostKernel:   unameKernel,
+		goarch:       runtime.GOARCH,
+		jailWrote:    jailWritten,
+		bootWait:     DefaultBootWait,
+		holdBound:    holdTimeout,
+		releaseBound: releaseTimeout,
 	}
 	p.removeCgroupFn = p.removeCgroup
 	p.runningVMM = func(ctx context.Context, j jail, res resources) (*os.File, error) {
@@ -427,6 +496,35 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	p.removeCgroupAtFn = p.removeCgroupAt
 	p.procMountsPath = defaultProcMountsPath
 	p.cpuSysfs = cpuSysfs
+	p.createNS = func() (netNamespace, error) {
+		ns, err := workspacenet.Create()
+		if err != nil {
+			return nil, err
+		}
+
+		return ns, nil
+	}
+	p.openNS = func(pid int) (netNamespace, error) {
+		ns, err := workspacenet.Open(pid)
+		if err != nil {
+			return nil, err
+		}
+
+		return ns, nil
+	}
+	p.openHostNS = func() (netNamespace, error) {
+		ns, err := workspacenet.Current()
+		if err != nil {
+			return nil, err
+		}
+
+		return ns, nil
+	}
+	p.linkAlias = sysLinkAlias
+	p.bridgeAddress = egress.InterfaceAddress
+	p.goldenNet = p.readGoldenNetwork
+	p.hostAddrs = hostAddresses
+	p.guestLink = makeTap
 
 	for _, opt := range opts {
 		opt(p)
@@ -436,6 +534,14 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	// arrived at after guarding one option while claiming the invariant.
 	if p.log == nil {
 		return nil, errors.New("firecracker: WithLogger was given no logger")
+	}
+
+	// A NODE NAME EVERY GOLDEN RECORDS, refused here rather than at a capture's end,
+	// after its guest was paused.
+	if p.nodeName != "" {
+		if err := checkLabel(p.nodeName, maxSnapshotName); err != nil {
+			return nil, fmt.Errorf("firecracker: WithNodeName: %w", err)
+		}
 	}
 
 	var err error
@@ -459,6 +565,20 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	// not prove is left off rather than attempted.
 	if p.wantAccounting {
 		p.accounting = p.hostAccounting()
+	}
+
+	// A WORKSPACE RANGE THAT OVERLAPS AN ADDRESS THIS HOST HOLDS IS REFUSED HERE: a veth
+	// given one would take a route the host already has, and the guest's traffic would
+	// go wherever that route went.
+	// AND A NODE WITH NO RANGE, OR ANOTHER, IS REFUSED while a workspace's veth is here.
+	if cfg.WorkspaceNetwork != "" {
+		if p.pool, err = config.ParseWorkspaceNetwork(cfg.WorkspaceNetwork); err != nil {
+			return nil, fmt.Errorf("firecracker: %w", err)
+		}
+	}
+
+	if err := checkWorkspacePool(p.pool, p.hostAddrs, p.linkAlias); err != nil {
+		return nil, err
 	}
 
 	// AND THE PLACEMENT'S TOPOLOGY, PROVED ONCE: a cpuset key the kernel cannot
@@ -582,6 +702,27 @@ func (p *Provider) Restore(
 			errSnapshotNotPublished, spec.Name)
 	}
 
+	// TRUSTED WORK ONLY, until a fork is made unique before it runs (#938): every fork
+	// of a golden shares its machine id, its Docker identity and anything else its
+	// userspace held, and carries the vsock device its hold was asked over.
+	if spec.Trust != provider.TrustTrusted {
+		return nil, fmt.Errorf("firecracker: %s is %s work, and only trusted work is restored from a golden "+
+			"until a fork is made unique before it runs", spec.Name, spec.Trust)
+	}
+
+	if spec.Workload == provider.WorkloadGoldenBuild {
+		return nil, fmt.Errorf("firecracker: %s is a golden build, which boots its image, never a golden",
+			spec.Name)
+	}
+
+	// A FORK'S CACHES ATTACH AFTER IT RUNS (VolumeAttacher), into the empty slots its
+	// golden declared: a volume named before boot would be opened by the VMM under a
+	// guest kernel that believes the slot empty.
+	if len(spec.Volumes) != 0 {
+		return nil, fmt.Errorf("firecracker: %s names %d cache volumes before boot, and a fork attaches its "+
+			"caches once it runs", spec.Name, len(spec.Volumes))
+	}
+
 	// NEVER GROWN. A restored guest's kernel already has the root filesystem mounted
 	// at the size it had when the snapshot was taken; resizing it underneath would
 	// change a filesystem the guest believes it knows.
@@ -623,7 +764,7 @@ func (p *Provider) start(
 	// disk was cloned from, which pairs the restore with the guest's kernel.
 	var golden compatibility
 
-	var goldens goldenDisk
+	var goldens GoldenRootDisk
 
 	if snapshot != "" {
 		var err error
@@ -636,6 +777,18 @@ func (p *Provider) start(
 		}
 
 		spec.Image = golden.Image
+	}
+
+	// A WORKSPACE'S NETWORK, PROVED POSSIBLE BEFORE ANYTHING IS CLAIMED: the golden's
+	// network known, a list to apply, a range for its veth, and the host's rules around
+	// every workspace in force.
+	var network goldenNetwork
+
+	if spec.Workspace != nil {
+		var err error
+		if network, err = p.checkWorkspace(ctx, spec, snapshot, golden); err != nil {
+			return nil, err
+		}
 	}
 
 	// TIMED BY PHASE, because a node launches one guest at a time and the phases
@@ -692,6 +845,21 @@ func (p *Provider) start(
 
 	if res, err = p.claimCPUs(j, res, spec.VCPU); err != nil {
 		return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+	}
+
+	// AND A WORKSPACE'S NETWORK, RECORDED BEFORE ANY OF IT IS MADE, so a teardown after a
+	// crash knows the veth there may be to find.
+	if spec.Workspace != nil {
+		rec, err := p.workspaceRecordFor(res, network, spec)
+		if err != nil {
+			return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+		}
+
+		res.Workspace = &rec
+
+		if err := p.writeResources(j, res); err != nil {
+			return nil, errors.Join(err, p.unwindBeforeClone(j, res))
+		}
 	}
 
 	// KEPT SO A VANISHED GENERATION CAN BE RE-RESOLVED. A tier naming `@verified` is
@@ -794,13 +962,24 @@ func (p *Provider) launch(
 	ctx context.Context, j jail, spec provider.Spec, device, kernel string, res resources, snapshot string,
 	want provider.SnapshotEvidence,
 ) (*Instance, error) {
-	if err := p.build(j, device, kernel, res, spec.Volumes, spec.CacheEndpoint != ""); err != nil {
+	// EVERY CACHE SLOT ON A GOLDEN AND ON EVERY FORK OF ONE: a golden build declares
+	// them all as empty placeholders, since a fork's cache attaches through slots the
+	// golden's devices already have, and a restored VMM reopens each by the path the
+	// state file names (ADR-017's unused drive slot).
+	slotted := everySlot(spec) || snapshot != ""
+
+	if err := p.build(j, device, kernel, res, spec.Volumes, slotted); err != nil {
 		return nil, err
 	}
 
 	// THE SIZE BILLET ASKED FOR, where the guest cannot rewrite it: what a capture of
 	// this microVM is bounded by, and what a restore from it must ask for again.
-	if err := p.writeShape(j, spec, device); err != nil {
+	var from *restoredFrom
+	if snapshot != "" {
+		from = &restoredFrom{Snapshot: snapshot, Builder: want.Builder}
+	}
+
+	if err := p.writeShape(j, spec, device, from); err != nil {
 		return nil, err
 	}
 
@@ -810,6 +989,37 @@ func (p *Provider) launch(
 		if err := p.placeSnapshot(j, snapshot, kernel, spec, want); err != nil {
 			return nil, err
 		}
+	}
+
+	// A WORKSPACE IS ON NO BRIDGE: its tap is in a namespace of its own, which is made,
+	// with its list and its rules, before its VMM starts in it (makeWorkspaceNetwork).
+	netns := ""
+
+	if spec.Workspace != nil {
+		// HELD FROM THE MOMENT IT EXISTS, then kept for the guest's DHCP and its dials. A
+		// launch that fails, at any step after the namespace was made, leaves it held for
+		// its unwind, which deletes the veth while the namespace is still this process's
+		// and only then lets it go (as Destroy does).
+		w, err := p.makeWorkspaceNetwork(ctx, j, spec, res)
+		if w != nil {
+			p.workspaces.put(spec.Name, w)
+		}
+
+		if err != nil {
+			return nil, err
+		}
+
+		netns = w.ns.Path()
+
+		inst, err := p.startAndRestore(ctx, j, spec, res, netns)
+		if err != nil {
+			return nil, err
+		}
+
+		// DIALLED ONLY NOW, its guest running behind every rule (workspaceNet.ready).
+		w.ready.Store(true)
+
+		return inst, nil
 	}
 
 	// BEFORE THE TAP EXISTS, because the rules match its name and need no device:
@@ -823,17 +1033,17 @@ func (p *Provider) launch(
 		return nil, err
 	}
 
-	if err := p.startVMM(ctx, j, res); err != nil {
+	if snapshot != "" {
+		return p.startAndRestore(ctx, j, spec, res, netns)
+	}
+
+	if err := p.startVMM(ctx, j, res, netns); err != nil {
 		return nil, err
 	}
 
 	api, err := p.awaitAPI(ctx, j, res)
 	if err != nil {
 		return nil, err
-	}
-
-	if snapshot != "" {
-		return p.restoreInto(ctx, api, spec, res.Tap)
 	}
 
 	if err := p.configure(ctx, api, spec, res.Tap); err != nil {
@@ -916,9 +1126,19 @@ func checkSpec(spec provider.Spec) error {
 			"a golden image in the ceph image pool, written image@snapshot", spec.Name)
 	}
 
+	// A WORKSPACE IS ITS OWN KIND, never a job carrying one (provider.CheckJobOnly's
+	// rule), and only a restore makes one (checkWorkspace).
+	if spec.Workload != provider.WorkloadWorkspace && spec.Workspace != nil {
+		return fmt.Errorf("firecracker: %s carries a workspace but asks to run a %s", spec.Name, spec.Workload)
+	}
+
 	switch spec.Workload {
 	case provider.WorkloadJob:
 		if err := checkJob(spec); err != nil {
+			return err
+		}
+	case provider.WorkloadWorkspace:
+		if err := checkWorkspaceWorkload(spec); err != nil {
 			return err
 		}
 	case provider.WorkloadGoldenBuild:
@@ -1086,6 +1306,29 @@ func checkJob(spec provider.Spec) error {
 	return nil
 }
 
+// checkWorkspaceWorkload refuses a workspace's spec that is not one: one naming no
+// workspace, or one carrying a runner registration, which a workspace's VMM never has
+// (provider.WorkloadWorkspace).
+func checkWorkspaceWorkload(spec provider.Spec) error {
+	if spec.Workspace == nil {
+		return fmt.Errorf("firecracker: %s asks to run a workspace and names none", spec.Name)
+	}
+
+	if spec.JITConfig != "" {
+		return fmt.Errorf("firecracker: %s is a workspace and carries a runner registration, which a "+
+			"workspace's VMM never has", spec.Name)
+	}
+
+	// A VOLUME THIS BACKEND DOES NOT YET ATTACH (#976) is refused, never run without: a
+	// workspace started without its checkout would look running and hold none of it.
+	if spec.Workspace.Volume != "" {
+		return fmt.Errorf("firecracker: %s is a workspace with a volume, which this backend does not attach "+
+			"yet", spec.Name)
+	}
+
+	return nil
+}
+
 // checkGoldenBuild refuses a golden build that would carry anything per-lease into
 // the golden.
 //
@@ -1216,10 +1459,7 @@ func (p *Provider) configure(
 		{"/mmds", md},
 	}
 
-	slots := len(spec.Volumes)
-	if spec.CacheEndpoint != "" {
-		slots = provider.MaxVolumes
-	}
+	slots := driveSlots(spec)
 
 	for slot := range slots {
 		id := provider.VolumeSlotID(slot)
@@ -1234,10 +1474,12 @@ func (p *Provider) configure(
 		}})
 	}
 
-	// A DEVICE ONLY WHERE THE TIER MAY BE ATTACHED TO, so every other guest has one thing fewer in
-	// its VMM. Nothing listens on it until the guest serves a terminal, and nothing outside the
-	// jail reaches it but this node.
-	if spec.GuestAttach {
+	// A DEVICE ONLY WHERE THE TIER MAY BE ATTACHED TO, so every other guest has one
+	// thing fewer in its VMM. Nothing listens on it until the guest serves a terminal,
+	// and nothing outside the jail reaches it but this node. AND ON A GOLDEN BUILD,
+	// whose hold a capture asks over it (guesthold), which every fork of the golden
+	// carries for its release.
+	if spec.GuestAttach || spec.Workload == provider.WorkloadGoldenBuild {
 		steps = append(steps, struct {
 			path string
 			body any
@@ -1284,6 +1526,25 @@ func (p *Provider) configure(
 // the tests walks this tree and fails on any leaf that is not a string, so a field
 // added later cannot reintroduce it.
 func metadata(spec provider.Spec) (map[string]any, error) {
+	// A GOLDEN BUILD IS TOLD ONLY TO HOLD (ADR-017): its agent holds for capture before
+	// it reads anything per-lease, and every fork of the golden reads its own document
+	// once it is released. An optional key, so not a contract change: an agent that
+	// predates it finds no registration and stops, and the capture that waits for its
+	// hold says so.
+	if spec.Workload == provider.WorkloadGoldenBuild {
+		return map[string]any{
+			"latest": map[string]any{
+				"meta-data": map[string]any{
+					"billet": map[string]any{
+						"contract":         GuestContract,
+						"runner-name":      spec.Name,
+						"hold-for-capture": "1",
+					},
+				},
+			},
+		}, nil
+	}
+
 	command, err := json.Marshal(spec.Command)
 	if err != nil {
 		return nil, fmt.Errorf("firecracker: encode command for %s: %w", spec.Name, err)
@@ -1483,9 +1744,26 @@ func tapIndex(tap string) (int, error) {
 // one every cloud uses, so a stock guest agent needs no special case.
 const mmdsAddress = "169.254.169.254"
 
-// startVMM runs the jailer, which chroots, drops privileges and execs the VMM.
-func (p *Provider) startVMM(ctx context.Context, j jail, res resources) error {
-	if _, err := p.run(ctx, p.cfg.JailerPath, p.jailerArgs(j, res)); err != nil {
+// startAndRestore starts a restore's VMM, in netns when it is a workspace's, and loads
+// the snapshot placed in its jail into it.
+func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Spec, res resources, netns string,
+) (*Instance, error) {
+	if err := p.startVMM(ctx, j, res, netns); err != nil {
+		return nil, err
+	}
+
+	api, err := p.awaitAPI(ctx, j, res)
+	if err != nil {
+		return nil, err
+	}
+
+	return p.restoreInto(ctx, api, spec, res.Tap)
+}
+
+// startVMM runs the jailer, which chroots, drops privileges and execs the VMM, in the
+// network namespace netns names when it names one.
+func (p *Provider) startVMM(ctx context.Context, j jail, res resources, netns string) error {
+	if _, err := p.run(ctx, p.cfg.JailerPath, p.jailerArgs(j, res, netns)); err != nil {
 		return fmt.Errorf("firecracker: start the jailer for %s: %w", j.id, err)
 	}
 
@@ -1509,7 +1787,10 @@ func (p *Provider) startVMM(ctx context.Context, j jail, res resources) error {
 //
 // WithJobAccounting adds the memory and io keys the host proved it can honour;
 // see Accounting.jailerAccountingArgs.
-func (p *Provider) jailerArgs(j jail, res resources) []string {
+//
+// netns, when set, is the workspace's network namespace the jailer joins before it
+// drops privileges, so the VMM opens its tap there; empty leaves it in the host's.
+func (p *Provider) jailerArgs(j jail, res resources, netns string) []string {
 	args := []string{
 		"--id", j.id,
 		"--exec-file", p.execPath,
@@ -1518,6 +1799,9 @@ func (p *Provider) jailerArgs(j jail, res resources) []string {
 		"--chroot-base-dir", p.cfg.ChrootBase,
 		"--cgroup-version", "2",
 		"--cgroup", "cpu.weight=100",
+	}
+	if netns != "" {
+		args = append(args, "--netns", netns)
 	}
 	args = append(args, p.accounting.jailerAccountingArgs()...)
 	// A PLACEMENT IS A cpuset KEY BESIDE THE OTHERS, so the jailer enables the
@@ -1692,7 +1976,13 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 		// named, and a root clone is addressed independently by lease id.
 		p.detachEgress(ctx, id)
 
-		return p.cleanupLifecycleOnly(ctx, id)
+		err := p.cleanupLifecycleOnly(ctx, id)
+
+		// NO JAIL IS NO VMM TO KEEP A NAMESPACE FOR: one this process still holds is let
+		// go, after the veth releaseOrphaned deleted while it was held.
+		p.workspaces.drop(id)
+
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("firecracker: destroy %s was canceled before stopping its microVM: %w", id, err)
@@ -1721,7 +2011,7 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 	// that nothing can find, nothing can kill, and that List no longer reports, so
 	// its capacity is handed back and sold to another job. That is the exact failure
 	// this backend's inventory exists to prevent, reached through its teardown.
-	if err := p.stopVMM(ctx, j); err != nil {
+	if err := p.stopVMM(ctx, j, true); err != nil {
 		return err
 	}
 
@@ -1732,10 +2022,25 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 
 	res, err := resourcesOf(j)
 	if err != nil {
+		p.workspaces.drop(id)
+
 		return err
 	}
 
 	var failures []error
+
+	// A WORKSPACE'S VETH FIRST, WHILE THIS PROCESS STILL HOLDS ITS NAMESPACE: the delete is
+	// then synchronous, and its alias is read from a device the kernel is not already
+	// unregistering. The tap's index names it, and the index stays claimed while a device
+	// under that name may be this microVM's. THEN THE NAMESPACE IS LET GO, once its VMM is
+	// proved gone: what this process holds of it (its DHCP's socket, its handle) would keep
+	// it alive.
+	linkKeep, err := p.removeWorkspaceLink(ctx, res.Tap, j.id)
+	if err != nil {
+		failures = append(failures, err)
+	}
+
+	p.workspaces.drop(id)
 
 	// THE NAME IS ONLY GIVEN BACK IF THE DEVICE ACTUALLY WENT. A device that would
 	// not delete is still attached to the bridge, and nothing enumerates orphan
@@ -1750,6 +2055,8 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 	if err != nil {
 		failures = append(failures, err)
 	}
+
+	keep = keepEither(keep, linkKeep)
 
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)
@@ -1831,7 +2138,10 @@ func (p *Provider) discardWith(ctx context.Context, id string, failures []error)
 // jailer's `--id`, measured, so it is checked first and a pid that cannot be
 // verified is not signalled at all. Failing closed there costs a jail that has to
 // be cleaned up by hand; failing open costs an arbitrary process on the host.
-func (p *Provider) stopVMM(ctx context.Context, j jail) error {
+//
+// observe is a destroy's: a VMM proved gone without billet's signal is counted as a
+// guest that ended first (noteEndedFirst).
+func (p *Provider) stopVMM(ctx context.Context, j jail, observe bool) error {
 	pid, err := p.vmmPID(j)
 	if err != nil {
 		return err
@@ -1840,6 +2150,10 @@ func (p *Provider) stopVMM(ctx context.Context, j jail) error {
 	if pid == 0 {
 		// No pid file, or no process answering to it. Either way there is nothing
 		// running — the idempotent case this runs into constantly.
+		if observe {
+			p.noteEndedFirst(j)
+		}
+
 		return nil
 	}
 
@@ -1857,6 +2171,10 @@ func (p *Provider) stopVMM(ctx context.Context, j jail) error {
 	}
 
 	if !alive {
+		if observe {
+			p.noteEndedFirst(j)
+		}
+
 		return nil
 	}
 
@@ -1872,12 +2190,20 @@ func (p *Provider) stopVMM(ctx context.Context, j jail) error {
 	}
 
 	if !owns {
+		if observe {
+			p.noteEndedFirst(j)
+		}
+
 		return nil
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("firecracker: stop the microVM %s was canceled before signalling it: %w",
 			j.id, err)
 	}
+
+	// BEFORE THE SIGNAL, so a destroy retried after this kill finds billet's mark and
+	// does not count the guest as having ended first.
+	p.markStopping(j)
 
 	// SIGKILL, AND NOTHING GENTLER FIRST. The jailer is always run with --new-pid-ns
 	// (jailerArgs), so the VMM is the init of its own pid namespace, and the kernel
@@ -2098,7 +2424,12 @@ func (p *Provider) unwind(
 
 	var failures []error
 
-	if err := p.stopVMM(ctx, j); err != nil {
+	// BILLET ENDS THIS ONE, whatever state its VMM is in: a launch that failed is not
+	// a guest that ended on its own, so a later destroy of a jail kept here does not
+	// count it (noteEndedFirst).
+	p.markStopping(j)
+
+	if err := p.stopVMM(ctx, j, false); err != nil {
 		// THE SAME GATE Destroy HAS, and for the same reason: everything below
 		// destroys the evidence needed to ever stop this VMM. A launch that failed
 		// after starting one is exactly the case where that matters.
@@ -2122,13 +2453,24 @@ func (p *Provider) unwind(
 	keep := resources{Tap: res.Tap}
 
 	if !errors.Is(cause, errTapTaken) {
-		var err error
+		// A WORKSPACE'S VETH, deleted only with the kernel's proof it is this microVM's
+		// (removeWorkspaceLink), so a name somebody else held is never taken; and while
+		// this process still holds the namespace, as Destroy does.
+		linkKeep, err := p.removeWorkspaceLink(ctx, res.Tap, j.id)
+		if err != nil {
+			failures = append(failures, err)
+		}
 
 		keep, err = p.removeTap(ctx, res, j.id)
 		if err != nil {
 			failures = append(failures, err)
 		}
+
+		keep = keepEither(keep, linkKeep)
 	}
+
+	// AND A WORKSPACE'S NAMESPACE IS LET GO, the VMM that may hold it proved gone.
+	p.workspaces.drop(spec.Name)
 
 	if err := p.removeCgroupFn(j); err != nil {
 		failures = append(failures, err)

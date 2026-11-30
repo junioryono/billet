@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 53
+	Version = 54
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -699,15 +699,26 @@ const (
 	// not move: nothing a pairing below this does changes.
 	VersionWorkspaces = 52
 
+	// VersionDockerVerified is the version from which a Docker node reads a tier's
+	// `<name>@verified` as the container its own `billet images pull` made from
+	// billet's published guest image of that name and proved (ADR-037).
+	//
+	// NOTHING NEW ON THE WIRE: the tier's image travels as it always did. CHECKED
+	// WHERE A LAUNCH IS SENT, because an older node hands `<name>@verified` to
+	// `docker run` as a reference, which docker refuses as invalid, so every launch
+	// fails: placement passes over a Docker host below this for a tier naming it
+	// (alloc.DockerVerifiedWireVersion, which a test holds equal), and such a tier is
+	// refused to one at dispatch and again at delivery. MinVersion does not move.
+	VersionDockerVerified = 53
 	// VersionSSHAttach is the version from which a launch's tier may name where its
 	// job's triggering user reaches the VM over SSH (TierSpec.SSH), which the job's log
-	// prints (#744, ADR-035).
+	// prints (#744, ADR-038).
 	//
 	// REPORTED, NOT REFUSED, and CHECKED WHERE IT IS SENT: the plane sends it only to a
 	// node at this version, and an older node, which would ignore it anyway, starts a guest
 	// whose log names the operator's way in and not the user's. The gateway works the same
 	// either way; only the line in the log is missing. MinVersion does not move.
-	VersionSSHAttach = 53
+	VersionSSHAttach = 54
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

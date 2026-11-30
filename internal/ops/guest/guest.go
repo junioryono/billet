@@ -5,9 +5,11 @@
 // exits 0 on every path the node's contract names, and the guest's agent ignores
 // their status besides.
 //
-// `billet guest home` mounts and unmounts a workspace owner's credential home, and
+// `billet guest home` mounts and unmounts a workspace owner's credential home,
 // `billet guest model-credential` is the key helper an agent runs for its model
-// credential (#513). Those do fail, because what calls them acts on the answer.
+// credential (#513), and `billet guest repository-token` is git's credential helper
+// for the workspace's repository (#512). Those do fail, because what calls them acts
+// on the answer.
 package guest
 
 import (
@@ -15,17 +17,22 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/agentguest"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
+	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/version"
 )
 
@@ -62,15 +69,118 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return flush(ctx, env, args[1:])
 		case "attach-serve":
 			return attachServe(ctx, env, args[1:])
+		case "hold":
+			return hold(ctx, env, args[1:])
+		case "hold-released":
+			return holdReleased(ctx, env, args[1:])
 		case "home":
 			return home(ctx, env, args[1:])
 		case "model-credential":
 			return modelCredential(ctx, env, args[1:])
+		case "repository-token":
+			return repositoryToken(ctx, env, args[1:])
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve|home|model-credential> [flags] " +
-		"(run inside a job's or a workspace's VM)")
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|hold|home|model-credential|" +
+		"repository-token> [flags] (run inside a job's or a workspace's VM)")
+}
+
+// hold is `billet guest hold`, which a golden build's agent runs before it reads
+// anything per-lease (ADR-017): it waits on vsock for its capture, and a restored fork
+// of it for its node's release, and exits 0 only on that release. Any other ending is
+// an error, and the agent stops rather than run as the golden.
+//
+// THE RELEASE GOES ON BEING ANSWERED after this returns: the listener is handed to a
+// `billet guest hold-released` of its own session, which answers every connection
+// "released" for releasedLinger, so a node that lost the first answer hears it again
+// rather than finding nothing listening.
+func hold(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest hold", env.Stdout)
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	log := slog.New(slog.NewTextHandler(env.Stderr, nil))
+
+	listener, err := guesthold.Serve(ctx, log)
+	if err != nil {
+		return fmt.Errorf("billet guest hold: the guest was not released: %w", err)
+	}
+	defer listener.Close()
+
+	// RELEASED WHATEVER HAPPENS NEXT: the node was told so, and the fork's own metadata
+	// is in place. A hand-off that fails leaves a node that lost its answer to unwind
+	// the fork, which is what it does for a fork it cannot tell was released.
+	if err := handOffRelease(ctx, listener); err != nil {
+		log.Warn("the release will not be answered again", "error", err)
+	}
+
+	return nil
+}
+
+// releasedLinger is how long a released guest goes on answering "released": far more
+// than a node spends asking again (its release is bounded at a minute).
+const releasedLinger = 2 * time.Minute
+
+// handOffRelease starts `billet guest hold-released` with the listener as its fd 3, in
+// a session of its own so it outlives this process, and does not wait for it.
+func handOffRelease(ctx context.Context, listener *os.File) error {
+	self, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("find billet to hand the release to: %w", err)
+	}
+
+	return startReleased(ctx, listener, self, []string{"guest", "hold-released"}, nil)
+}
+
+// startReleased starts name with args and env, the listener as its fd 3, in a session
+// of its own, and lets it go.
+func startReleased(ctx context.Context, listener *os.File, name string, args, env []string) error {
+	// NEVER ENDED BY THIS PROCESS'S CONTEXT: the child outlives it by design.
+	//nolint:gosec,nolintlint // linux only: name is this process's own executable, or in a test the test's binary
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), name, args...)
+	cmd.Env = env
+	cmd.ExtraFiles = []*os.File{listener}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start billet guest hold-released: %w", err)
+	}
+
+	return cmd.Process.Release()
+}
+
+// holdReleased is `billet guest hold-released`, which hold starts on a release with
+// its listener as fd 3: it answers every connection "released" for releasedLinger, and
+// exits 0.
+func holdReleased(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest hold-released", env.Stdout)
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	return serveReleased(ctx, env, 3, releasedLinger)
+}
+
+// serveReleased answers "released" on the listener at fd for linger.
+//
+// NON-BLOCKING AGAIN FIRST: the parent handed the descriptor over through exec, which
+// leaves it blocking, and an accept that blocked past a connection aborted after the
+// poll would hold this process beyond its linger.
+func serveReleased(ctx context.Context, env cli.Env, fd int, linger time.Duration) error {
+	if err := unix.SetNonblock(fd, true); err != nil {
+		return fmt.Errorf("billet guest hold-released: the listener it was handed: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, linger)
+	defer cancel()
+
+	return guesthold.ServeReleased(ctx, os.NewFile(uintptr(fd), "vsock-hold"),
+		slog.New(slog.NewTextHandler(env.Stderr, nil)))
 }
 
 // home is `billet guest home mount|unmount`.
@@ -192,6 +302,94 @@ func modelCredential(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	return agentguest.Print(env.Stdout, cred, *format, time.Now())
+}
+
+// The two shapes `billet guest repository-token` prints in.
+const (
+	formatGitCredential = "git-credential"
+	formatToken         = "token"
+)
+
+// repositoryToken is `billet guest repository-token`: git's credential helper for
+// the workspace's repository, configured as
+//
+//	git config --global credential.https://github.com.helper '!billet guest repository-token'
+//
+// git runs it with `get`, `store` or `erase` and its description of the credential
+// on stdin; only `get` answers, and only for https://github.com and the token's
+// repository. --format token prints the bare token instead, for GH_TOKEN. The token
+// is read fresh from the metadata service on every call, so one its node replaced is
+// the one printed.
+func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet guest repository-token", env.Stdout)
+	format := fs.String("format", formatGitCredential, "how to answer: "+formatGitCredential+
+		" (git's credential helper protocol, the operation as the argument) or "+formatToken+
+		" (the bare token on one line)")
+	metadata := fs.String("metadata-url", agentguest.DefaultMMDS, "where the guest's metadata service answers")
+
+	if err := cli.ParseWithArgs(fs, args, 1); err != nil {
+		return err
+	}
+
+	var req agentguest.CredentialRequest
+
+	switch *format {
+	case formatToken:
+		if fs.NArg() != 0 {
+			return errors.New("--format token takes no operation")
+		}
+	case formatGitCredential:
+		if fs.NArg() != 1 {
+			return errors.New("git's credential helper is run with one operation: get, store or erase")
+		}
+
+		switch fs.Arg(0) {
+		case "store", "erase":
+			// NOTHING TO KEEP OR FORGET: the node is the token's one source.
+			return nil
+		case "get":
+		default:
+			return errors.New("git's credential helper is run with get, store or erase")
+		}
+
+		if env.Stdin == nil {
+			return errors.New("git's description of the credential arrives on stdin, and there is none")
+		}
+
+		var err error
+		if req, err = agentguest.ReadCredentialRequest(env.Stdin); err != nil {
+			return err
+		}
+
+		// A REQUEST FOR ANYWHERE ELSE IS ANSWERED WITH NOTHING, before the metadata
+		// service is asked, so git asks its next helper; and one that names no
+		// repository is told how to configure git, without asking it either.
+		if !req.ForGitHub() {
+			return nil
+		}
+
+		if req.Path == "" {
+			return agentguest.ErrNoPath
+		}
+	default:
+		return fmt.Errorf("--format is %s or %s", formatGitCredential, formatToken)
+	}
+
+	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataRepositoryToken)
+	if err != nil {
+		return fmt.Errorf("read this guest's repository token: %w", err)
+	}
+
+	tok, err := agentauth.ParseRepositoryToken(doc)
+	if err != nil {
+		return err
+	}
+
+	if *format == formatToken {
+		return agentguest.PrintRepositoryToken(env.Stdout, tok, time.Now())
+	}
+
+	return agentguest.AnswerGitCredential(env.Stdout, req, tok, time.Now())
 }
 
 // attachServe is `billet guest attach-serve`, the terminal server the image's unit starts on a tier

@@ -498,7 +498,7 @@ func TestTwoTargetsCannotShareAKeyPath(t *testing.T) {
 		t.Fatal("Load accepted two targets naming one key file")
 	}
 
-	if !strings.Contains(err.Error(), "every target holds its own App key") {
+	if !strings.Contains(err.Error(), "every App's key is named once") {
 		t.Errorf("the refusal does not name the rule: %v", err)
 	}
 }

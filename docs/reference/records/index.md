@@ -19,6 +19,7 @@ shared-node-queue-wait
 ci-capacity
 job-logs
 job-attach
+sign-in
 ssh-attach
 assignment-protocol
 guest-release-removal
@@ -42,6 +43,8 @@ job-statistics
 cache-breaker
 docker-builder
 credential-homes
+workspaces-app
+docker-toolset-image
 ```
 
 | Record | Covers |
@@ -60,6 +63,7 @@ credential-homes
 | [Queue wait on a shared node](shared-node-queue-wait.md) | why an organization's jobs waited up to 55 minutes on 2026-10-16: a node full by memory at 120 of its 180 vCPU, a workload that tripled beside billet's own CI, the admission order and each tier's own backlog at GitHub, and what the cold lint runs and the uplink showed |
 | [CI capacity](ci-capacity.md) | what a pull request's CI reserves on the fleet it shares, what each host-lifecycle group uses measured from its own `/proc`, the move of every group to 2 vCPU and what it frees, and the options for a shorter Go verdict compared on those numbers (#237) |
 | [Job logs](job-logs.md) | what the runner writes for a job's log and when it goes, whether a line is masked before it is written, and what the index measured |
+| [Signing in](sign-in.md) | what GitHub answers a sign-in App's user token about the repositories a member may see, PKCE, refresh, revocation and re-approval, and what creating and installing a sign-in App takes (2026-11-29); a non-member not yet measured |
 | [Attaching to a job](job-attach.md) | a terminal in a real microVM during a job and after its runner exited (2026-11-05), and a failed job's VM held, attached to, released, kept across a restart and destroyed 15.4 s after its bound, through the whole stack (2026-11-07); and the same through the real `billet server` and real GitHub jobs on SQLite and PostgreSQL, including a drain that waited for a hold and one that cut it, and, on #794's branch, two restarts whose held VMs were destroyed about 24 s after their bounds while GitHub still refused the new session (2026-11-07) |
 | [Attaching over SSH](ssh-attach.md) | what GitHub answered on 2026-11-30 to the reads an SSH attach decides from, through billet's client for an App holding billet's runner permissions: a run attempt's triggering user with `actions: read`, a collaborator's permission with `metadata: read` alone and `none` with a 200 for an outsider, the keys page's shapes; and what the SSH library binds an identity to |
 | [What GitHub.com does with an assignment](assignment-protocol.md) | the protocol facts the steady advertisement rests on, measured 2026-10-21: how long an unrun assignment is kept (cancelled twice after about five minutes, then held at least 80 minutes), what the advertised ceiling counts, that lowering it to zero did not revoke fresh assignments early, how fast capacity is used, what a cancellation looks like, what a new session restores, and how many sessions one installation holds |
@@ -83,3 +87,5 @@ credential-homes
 | [A store that stops answering](cache-breaker.md) | the store breaker's deadlines, and a real Ceph site with its cache index's lock held, its cache pool's OSDs stopped and its monitors out of reach |
 | [What a Docker build's cache saves](docker-builder.md) | the persistent builder against a registry cache, `type=gha` and none, for four projects and four kinds of change on 2026-11-05; two Dockerfiles on one key; attach time against the state's size; and what the Docker image store saves a job using a 6 GB image (#542) |
 | [Credential homes](credential-homes.md) | what a workspace owner's credential home rests on, on throwaway Ceph 19.2.3 and 20.2.0 clusters on 2026-11-30: what `fs subvolume authorize` writes and that a provisioning identity confined to the volumes module cannot widen it, guest root holding one owner's key refused another's home through the filesystem and through objects, a subvolume quota that raw writes pass and a pool quota that catches them late, the storage mark reaching the guard's filter hooks, and `PATCH /mmds` merging on Firecracker v1.16.1 |
+| [The workspaces App](workspaces-app.md) | what a workspaces App's proof and tokens rest on, against api.github.com on 2026-11-30: that `metadata: read` alone answers the user, repository and collaborator-permission reads, that a stranger on a private repository is answered `permission: none` rather than 404, and that a revoked installation token answers 401 |
+| [A Docker tier on billet's guest image](docker-toolset-image.md) | what a Docker node making its runner container from billet's signed guest image measured on 2026-11-30: the pull's phases, time and peak disk, `docker import` against `docker load`, what the container keeps (capabilities, the runner account, the tool cache), docker's `--change` grammar, `--pull never` of a missing image, and a workflow written for `ubuntu-24.04` passing on GitHub's runner and on the tier |

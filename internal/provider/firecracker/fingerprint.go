@@ -27,9 +27,16 @@ import (
 // nothing a restore could clone is known to be the one its memory was taken with.
 // Format 3 added the evidence a restore is checked against: the deployment, the
 // builder's lease and the digests of the state and memory. Format 4 added the scope
-// the plane admitted the build for and the host's fingerprint, and a restore now also
-// checks the digest of the record itself (provider.SnapshotEvidence.Record).
-const compatibilityFormat = 4
+// the plane admitted the build for, the host's fingerprint and the count of empty
+// cache drive slots the golden's VMM declared, and a restore now also checks the
+// digest of the record itself (provider.SnapshotEvidence.Record). Format 5 added the
+// golden's network (goldenNetwork), which a restore into a workspace's own namespace
+// needs; a format 4 record still restores, on the bridge, and is refused a namespace.
+const compatibilityFormat = 5
+
+// minCompatibilityFormat is the earliest record this reads: format 4 is format 5 with
+// no network recorded.
+const minCompatibilityFormat = 4
 
 // compatibilityFile is the record beside a published snapshot's state and memory.
 const compatibilityFile = "compatibility.json"
@@ -89,6 +96,29 @@ type compatibility struct {
 	// compares with a node's before it places a restore there.
 	Scope       string `json:"scope"`
 	Fingerprint string `json:"fingerprint"`
+	// DriveSlots is how many empty cache drive slots the golden's VMM declared, which a
+	// fork's VMM reopens by path and its caches attach through: a restore refuses a
+	// golden whose count is not the one it gives a fork (provider.MaxVolumes).
+	DriveSlots int `json:"drive_slots"`
+	// Network is the captured guest's network, when the capture could read it, which a
+	// fork restored into a namespace of its own resumes holding. Bound by the record's
+	// digest like every field here. Absent, the golden restores only on the bridge.
+	Network *goldenNetwork `json:"network,omitempty"`
+}
+
+// goldenNetwork is what a captured guest's network was, from the host's own records: the
+// address the bridge's DHCP leased to the hardware address billet gave it, and the
+// bridge it leased it on. A fork resumes holding all of it, so a workspace's namespace
+// recreates it: a tap carrying the gateway's address and hardware address, and a DHCP
+// server granting the guest its address again.
+type goldenNetwork struct {
+	// Address is the guest's IPv4 address, and MAC its hardware address.
+	Address string `json:"address"`
+	MAC     string `json:"mac"`
+	// Gateway is the bridge's address and subnet, written address/length, and
+	// GatewayMAC the bridge's hardware address, which the guest's neighbour cache holds.
+	Gateway    string `json:"gateway"`
+	GatewayMAC string `json:"gateway_mac"`
 }
 
 // fingerprint is the digest of what a host must be for a snapshot taken on it to be
@@ -449,14 +479,24 @@ func (d *fileDigests) settled(st *unix.Stat_t) bool {
 // snapshot directory already held, judging it as the state and memory are judged,
 // and answers the digest of its bytes with it.
 func readCompatibility(dir *os.File, path string) (compatibility, string, error) {
+	record, raw, err := readCompatibilityBytes(dir, path)
+	if err != nil {
+		return compatibility{}, "", err
+	}
+
+	return record, recordDigest(raw), nil
+}
+
+// readCompatibilityBytes is readCompatibility, answering the record's bytes.
+func readCompatibilityBytes(dir *os.File, path string) (compatibility, []byte, error) {
 	fd, err := unix.Openat(int(dir.Fd()), compatibilityFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return compatibility{}, "", fmt.Errorf("firecracker: %w: %s has no compatibility record, so where "+
+			return compatibility{}, nil, fmt.Errorf("firecracker: %w: %s has no compatibility record, so where "+
 				"it can be restored is unknown", errSnapshotIncompatible, path)
 		}
 
-		return compatibility{}, "", fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
+		return compatibility{}, nil, fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
 	}
 
 	f := os.NewFile(uintptr(fd), path)
@@ -464,43 +504,63 @@ func readCompatibility(dir *os.File, path string) (compatibility, string, error)
 
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return compatibility{}, "", fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
+		return compatibility{}, nil, fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
 	}
 
 	if err := judgePublished(st, path); err != nil {
-		return compatibility{}, "", err
+		return compatibility{}, nil, err
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxCompatibilityRecord+1))
 	if err != nil {
-		return compatibility{}, "", fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
+		return compatibility{}, nil, fmt.Errorf("firecracker: could not tell where %s can be restored: %w", path, err)
 	}
 
 	if len(raw) > maxCompatibilityRecord {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is larger than any compatibility record",
+		return compatibility{}, nil, fmt.Errorf("firecracker: %w: %s is larger than any compatibility record",
 			errSnapshotIncompatible, path)
 	}
 
+	record, err := parseCompatibility(raw, path)
+	if err != nil {
+		return compatibility{}, nil, err
+	}
+
+	return record, raw, nil
+}
+
+// parseCompatibility reads a record's bytes, refusing a field this billet does not
+// know and any format but its own: one published here and one fetched from another
+// node are read alike.
+func parseCompatibility(raw []byte, path string) (compatibility, error) {
 	var record compatibility
 
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 
 	if err := decoder.Decode(&record); err != nil {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is not a compatibility record: %w",
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s is not a compatibility record: %w",
 			errSnapshotIncompatible, path, err)
 	}
 
-	if record.Format > 0 && record.Format < compatibilityFormat {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is compatibility record format %d, written "+
+	if record.Format > 0 && record.Format < minCompatibilityFormat {
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s is compatibility record format %d, written "+
 			"by an earlier billet, which recorded no evidence of what it published; capture the golden again",
 			errSnapshotIncompatible, path, record.Format)
 	}
 
-	if record.Format != compatibilityFormat {
-		return compatibility{}, "", fmt.Errorf("firecracker: %w: %s is compatibility record format %d, and "+
-			"this billet reads only %d", errSnapshotIncompatible, path, record.Format, compatibilityFormat)
+	if record.Format < minCompatibilityFormat || record.Format > compatibilityFormat {
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s is compatibility record format %d, and "+
+			"this billet reads %d to %d", errSnapshotIncompatible, path, record.Format, minCompatibilityFormat,
+			compatibilityFormat)
 	}
 
-	return record, recordDigest(raw), nil
+	// A FORMAT 4 RECORD NAMES NO NETWORK, and one that does is a format 5 record: a field
+	// the format it claims does not have is a record this cannot read as it says.
+	if record.Format < 5 && record.Network != nil {
+		return compatibility{}, fmt.Errorf("firecracker: %w: %s is format %d and names a network",
+			errSnapshotIncompatible, path, record.Format)
+	}
+
+	return record, nil
 }

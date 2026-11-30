@@ -1,6 +1,6 @@
 # Attaching over SSH as the user who triggered a job
 
-What GitHub answered to the reads [ADR-035](../decisions/adr-035-ssh-attach.md) decides who may attach from, and what the SSH library did with the shapes the gateway relies on.
+What GitHub answered to the reads [ADR-038](../decisions/adr-038-ssh-attach.md) decides who may attach from, and what the SSH library did with the shapes the gateway relies on.
 
 ## GitHub's record of a run attempt, a permission and a key page
 

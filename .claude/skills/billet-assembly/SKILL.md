@@ -20,6 +20,7 @@ Each invariant below is one line here and stated in full, with the failure behin
 - **The node's provider is built only under its deployment lock, and the lock is released on every path.**
 - **The harnesses assemble through internal/app and steer only through app.Steering and ScheduleOptions.NodeRunner.**
 - **The roles are built in one place, and lint says so.**
+- **The edge is the controller's, served after the authority is published and before scheduling, and an edge that cannot be served stops nothing.**
 
 ## Checklists
 

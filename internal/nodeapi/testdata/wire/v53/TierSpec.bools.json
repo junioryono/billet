@@ -54,11 +54,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.actions.enabled": {
@@ -115,11 +110,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.bazel.enabled": {
@@ -176,11 +166,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.docker.enabled": {
@@ -237,11 +222,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.git.enabled": {
@@ -298,11 +278,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.go.enabled": {
@@ -359,11 +334,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.go_test_results": {
@@ -421,11 +391,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.keep_logs": {
@@ -483,11 +448,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.npm": {
@@ -545,11 +505,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.cache.sticky_disks.enabled": {
@@ -606,11 +561,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   },
   "TierSpec.intercept": {
@@ -668,11 +618,6 @@
       "allow": [
         "TierSpec.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "TierSpec.ssh.host",
-      "port": 640335733,
-      "host_key": "TierSpec.ssh.host_key"
     }
   }
 }

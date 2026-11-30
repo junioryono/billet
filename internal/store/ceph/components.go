@@ -214,7 +214,23 @@ func (c *Client) snapshotList(ctx context.Context, image string) ([]snapshot, er
 	if err != nil {
 		if isNoSuchFile(err) {
 			_, infoErr := c.rbdCmd(ctx, true, "-p", c.cfg.ImagePool, "info", image)
+
+			// NO SNAPSHOTS ONLY FOR AN IMAGE THE POOL DOES NOT LIST: rbd answers ENOENT
+			// alike for an image it cannot open, and an empty answer for one still
+			// there would let a reap or the kernel reaper take what its goldens need.
 			if infoErr != nil && isNoSuchFile(infoErr) {
+				images, listErr := c.Images(ctx)
+				if listErr != nil {
+					return nil, fmt.Errorf("ceph: list the snapshots of %s/%s: %w (and whether the image "+
+						"is still in the pool could not be read: %w)", c.cfg.ImagePool, image, err, listErr)
+				}
+
+				if slices.Contains(images, image) {
+					return nil, fmt.Errorf("ceph: %s/%s is listed but cannot be opened, so its snapshots are "+
+						"unknown; if it is a removal cut short, finish it with `rbd rm %s/%s` once nothing uses it",
+						c.cfg.ImagePool, image, c.cfg.ImagePool, image)
+				}
+
 				return nil, nil
 			}
 			if infoErr != nil {
@@ -227,7 +243,7 @@ func (c *Client) snapshotList(ctx context.Context, image string) ([]snapshot, er
 	}
 
 	var snaps []snapshot
-	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil {
+	if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
 		return nil, fmt.Errorf("ceph: %s did not answer with a json snapshot list; is it the rbd command?", c.bin)
 	}
 

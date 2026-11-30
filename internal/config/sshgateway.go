@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-// SSHGatewayConfig is server.ssh_gateway (#744, ADR-035): an SSH endpoint the user who
+// SSHGatewayConfig is server.ssh_gateway (#744, ADR-038): an SSH endpoint the user who
 // triggered a job reaches with a key listed on their GitHub account, which lands them in
 // that job's VM on a tier that sets debug.ssh. Absent, nothing listens. Served by the
 // controller only, beside its operator socket.

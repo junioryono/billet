@@ -740,6 +740,15 @@ func (r *Runner) reconcileEgress(ctx context.Context, instances []*provider.Inst
 	r.egress.Reconcile(ctx, running)
 }
 
+// keepWorkspaces has the provider serve again what a running workspace's namespace
+// needs from this process (its guest's DHCP), given a List that succeeded: an earlier
+// process served it, and its sockets went with it.
+func (r *Runner) keepWorkspaces(ctx context.Context, instances []*provider.Instance) {
+	if keeper, ok := r.provider.(provider.WorkspaceKeeper); ok {
+		keeper.KeepWorkspaces(ctx, instances)
+	}
+}
+
 // reportEgress sends what the host saw of a job's network to the ledger, fenced on
 // the lease's epoch, once the guest has gone and its counters are final. Bounded and
 // never fatal, as the usage report is.

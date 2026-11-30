@@ -6,7 +6,7 @@
 // other, so nothing in a session can be quoted into their logs or decide anything there.
 // The ends are the only readers, and none quotes what the other sent in an error: the
 // operator's command, the guest's server, and the SSH gateway (internal/sshattach,
-// ADR-035), which runs in the controller's process, sends a data frame's bytes to its user
+// ADR-038), which runs in the controller's process, sends a data frame's bytes to its user
 // unread and decides only from an exit frame.
 //
 // One stream to a terminal, and a stream's frames need no number: workspaces' multiplexed

@@ -48,6 +48,7 @@
    operating/status-and-leases
    operating/metrics
    operating/alerts
+   operating/edge
    operating/attaching
    operating/workspaces
    operating/measurement-validation
@@ -58,6 +59,7 @@
    operating/actions-cache
    operating/egress
    operating/credential-homes
+   operating/workspaces-app
    operating/compatibility
    operating/upgrades
    operating/backup-restore-recover

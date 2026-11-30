@@ -20,6 +20,7 @@ import (
 	"github.com/junioryono/billet/internal/initconfig"
 	"github.com/junioryono/billet/internal/lifeops"
 	"github.com/junioryono/billet/internal/lifeops/launchd"
+	opsimages "github.com/junioryono/billet/internal/ops/images"
 	"github.com/junioryono/billet/internal/retirement"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/wirecert"
@@ -389,7 +390,9 @@ func enableTimers(ctx context.Context, env cli.Env, c converger, cfg *config.Con
 		timers = append(timers, deploy.BackupTimerName, deploy.UpgradeTimerName)
 	}
 
-	if cfg.Node != nil && cfg.Node.Provider == config.ProviderFirecracker && cfg.Node.Ceph != nil {
+	// A DOCKER NODE TAKES UP BILLET'S IMAGE TOO, when a tier runs it (ADR-037).
+	if cfg.Node != nil && (cfg.Node.Provider == config.ProviderFirecracker && cfg.Node.Ceph != nil ||
+		cfg.Node.Provider == config.ProviderDocker && len(opsimages.DockerTierImages(cfg)) > 0) {
 		timers = append(timers, deploy.ImagesRefreshTimerName)
 	}
 

@@ -21,6 +21,14 @@ The server registers one runner scale set per tier with GitHub; watch for `scale
 
 To keep them running across reboots, install the [Linux package](installation.md#the-linux-packages) instead and run `billet local up`, which does the same as a service ([Start and stop](../operating/draining-and-stopping.md)).
 
+If your tiers name the toolset image (`ubuntu-2404-x64@verified`, [Two images](first-config.md#two-images)), make it now, in a third terminal, once the node has registered:
+
+```bash
+sudo billet images pull --config ~/billet.yaml
+```
+
+It downloads billet's signed guest image, turns it into a container, proves the runner in it answers and records it; `billet images refresh` takes up each week's image after that, and `billet local up` runs it daily.
+
 ## Move a workflow
 
 Change one line:

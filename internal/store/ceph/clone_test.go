@@ -29,10 +29,25 @@ type cloneFake struct {
 	failSeq []error
 	// duringInfo runs while `rbd info` is answering, before its answer.
 	duringInfo func()
+	// onFail runs whenever failOn answers with an error, before the answer: a test
+	// cancels the caller's context there, as a deadline passing mid-command would.
+	onFail func()
+	// reclaimed says the share-lock image's metadata carries the retirement key, and
+	// trash is what `rbd trash list` reports, as json.
+	reclaimed bool
+	trash     string
+	// reaped says the clone's generation is gone from its image's snapshots, and
+	// lockCookie is who holds the generation lock.
+	reaped         bool
+	lockCookie     string
+	lockLsFails    bool
+	lockLsFailures int
+	// lockRmCommitsThenFails makes the next `lock rm` take effect and answer an error.
+	lockRmCommitsThenFails bool
 }
 
 func newCloneFake() *cloneFake {
-	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB)}
+	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB), trash: "[]"}
 }
 
 func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, error) {
@@ -42,6 +57,26 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// device listing instead and the test reported the wrong conclusion about the
 	// code. Found by that test.
 	sub := subcommandOf(args)
+
+	// THE GENERATION LOCK'S OWN METADATA (a publication's waiting token) IS ITS OWN VERB,
+	// so a test failing the label writes does not fail it, nor count it a label.
+	if sub == "image-meta" && slices.ContainsFunc(args, func(a string) bool {
+		return strings.HasSuffix(a, "/"+GenerationLockName)
+	}) {
+		sub = "lock-meta"
+	}
+
+	// A READ OF ONE KEY IS ITS OWN VERB here, so a test failing the label writes
+	// (failOn "image-meta") does not fail the read of a name's retirement before them.
+	if sub == "image-meta" && slices.Contains(args, "get") {
+		sub = "image-meta get"
+	}
+
+	// AND A LISTING OF SNAPSHOTS, so a test failing `snap create` (failOn "snap") does
+	// not fail the proof that the clone's generation is live.
+	if sub == "snap" && slices.Contains(args, "ls") {
+		sub = "snap ls"
+	}
 
 	if sub == "info" && f.duringInfo != nil {
 		f.duringInfo()
@@ -64,6 +99,10 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 		f.failSeq = f.failSeq[1:]
 
 		if err != nil {
+			if f.onFail != nil {
+				f.onFail()
+			}
+
 			return nil, err
 		}
 
@@ -76,6 +115,10 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 			err = errors.New("exit status 1")
 		}
 
+		if f.onFail != nil {
+			f.onFail()
+		}
+
 		return nil, err
 	}
 
@@ -85,7 +128,62 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	case "device list":
 		return []byte(f.mapped), nil
 	case "info":
-		return fmt.Appendf(nil, `{"size":%d}`, f.size), nil
+		return fmt.Appendf(nil, `{"size":%d,"parent":{"pool":"billet-images","image":"ubuntu",`+
+			`"snapshot":"g20261020000000"}}`, f.size), nil
+	case "snap ls":
+		if f.reaped {
+			return []byte(`[{"id":2,"name":"g20261021000000"}]`), nil
+		}
+
+		return []byte(`[{"id":1,"name":"g20261020000000"}]`), nil
+	case "lock":
+		switch {
+		case slices.Contains(args, "add"):
+			if f.lockCookie != "" {
+				return nil, errors.New("exit status 16: rbd: lock is already held")
+			}
+
+			f.lockCookie = args[len(args)-1]
+
+			return nil, nil
+		case slices.Contains(args, "ls"):
+			if f.lockLsFails || f.lockLsFailures > 0 {
+				f.lockLsFailures--
+
+				return nil, errors.New("rbd: (110) Connection timed out")
+			}
+
+			if f.lockCookie == "" {
+				return []byte("[]"), nil
+			}
+
+			return fmt.Appendf(nil, `[{"id":%q,"locker":"client.1"}]`, f.lockCookie), nil
+		default:
+			if !slices.Contains(args, f.lockCookie) {
+				return nil, nil
+			}
+
+			f.lockCookie = ""
+
+			if f.lockRmCommitsThenFails {
+				f.lockRmCommitsThenFails = false
+
+				return nil, errors.New("rbd did not answer: context deadline exceeded")
+			}
+
+			return nil, nil
+		}
+	case "ls":
+		// THE SHARE-LOCK IMAGE IS THERE, so a retirement key it lacks was never written.
+		return []byte(`["` + goldenShareLockName + `"]`), nil
+	case "image-meta get":
+		if f.reclaimed {
+			return []byte("dep-1\n"), nil
+		}
+
+		return nil, errors.New("rbd: failed to get metadata billet.reclaimed.x of image : (2) No such file or directory")
+	case "trash":
+		return []byte(f.trash), nil
 	default:
 		return nil, nil
 	}
@@ -122,12 +220,13 @@ func (f *cloneFake) ran(t *testing.T, fragments ...string) []string {
 	t.Helper()
 
 	for _, call := range f.calls {
-		joined := strings.Join(call, " ")
-
+		// EACH FRAGMENT AT THE START OF A WORD, never inside one, where "rm" matches
+		// "--format" (importFake.ranWith says the same); a fragment may span words.
+		joined := " " + strings.Join(call, " ")
 		matched := true
 
 		for _, fragment := range fragments {
-			if !strings.Contains(joined, fragment) {
+			if !strings.Contains(joined, " "+fragment) {
 				matched = false
 
 				break
@@ -144,11 +243,11 @@ func (f *cloneFake) ran(t *testing.T, fragments ...string) []string {
 	return nil
 }
 
-func cloneClient(t *testing.T, f *cloneFake) *Client {
+func cloneClient(t *testing.T, f *cloneFake, opts ...Option) *Client {
 	t.Helper()
 
-	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"),
-		withRunner(f.run))
+	c, err := New(valid(), append([]Option{WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"),
+		withRunner(f.run)}, opts...)...)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

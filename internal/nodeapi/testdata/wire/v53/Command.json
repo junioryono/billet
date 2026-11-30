@@ -107,11 +107,6 @@
       "allow": [
         "Command.tier.egress.allow[0]"
       ]
-    },
-    "ssh": {
-      "host": "Command.tier.ssh.host",
-      "port": 761353742,
-      "host_key": "Command.tier.ssh.host_key"
     }
   },
   "barrier_id": "Command.barrier_id",

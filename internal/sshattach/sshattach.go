@@ -1,4 +1,4 @@
-// Package sshattach is the SSH gateway (#744, ADR-035): an endpoint the user who
+// Package sshattach is the SSH gateway (#744, ADR-038): an endpoint the user who
 // triggered a job reaches with a key listed on their GitHub account, which lands them in
 // that job's VM. It is the only importer of golang.org/x/crypto/ssh.
 //

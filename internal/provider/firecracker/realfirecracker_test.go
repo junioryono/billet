@@ -578,7 +578,19 @@ func (d rbdDisk) GenerationGone(error) bool { return false }
 
 // PublishRoot, WithdrawRoot and CloneGolden are the store's (internal/store/ceph),
 // command for command, so the real test runs the cluster through what billet asks.
-func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string) (string, error) {
+// A REAL TEST'S DISK KEEPS GOLDENS, proved where it is declared: one that stopped would
+// leave every real capture refused on the host as a disk that keeps none.
+var _ GoldenRootDisk = rbdDisk{}
+
+// GoldenNameFree answers that every name is free: nothing reclaims a real test's
+// goldens, so none is ever retired.
+func (d rbdDisk) GoldenNameFree(context.Context, string) error { return nil }
+
+// GoldenSourceLive answers that every clone's generation is live: nothing reaps the
+// real test's generation while it runs.
+func (d rbdDisk) GoldenSourceLive(context.Context, string) error { return nil }
+
+func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error) {
 	generation := "g" + time.Now().UTC().Format("20060102150405")
 
 	if out, err := exec.CommandContext(ctx, "rbd", d.args("snap", "create",
@@ -594,6 +606,20 @@ func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string) (string, 
 
 		return "", errors.Join(renameErr,
 			d.WithdrawRoot(context.WithoutCancel(ctx), golden+"@"+generation, name))
+	}
+
+	for _, key := range []string{"deployment", "node", "snapshot", "scope", "builder"} {
+		if meta[key] == "" {
+			continue
+		}
+
+		if out, err := exec.CommandContext(ctx, "rbd", d.args("image-meta", "set", d.cache+"/"+golden,
+			"billet.golden."+key, meta[key])...).CombinedOutput(); err != nil {
+			labelErr := fmt.Errorf("label %s: %w: %s", golden, err, strings.TrimSpace(string(out)))
+
+			return "", errors.Join(labelErr,
+				d.WithdrawRoot(context.WithoutCancel(ctx), golden+"@"+generation, name))
+		}
 	}
 
 	return golden + "@" + generation, nil

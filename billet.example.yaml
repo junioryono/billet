@@ -33,9 +33,12 @@
 #   4. Delete the `cache:` block. Docker guests cannot attach its block volumes,
 #      so it is refused on that provider rather than ignored.
 #   5. `image:` -> a Docker image that contains the GitHub runner, for example
-#      `ghcr.io/actions/actions-runner:latest`. The image name is passed
-#      straight to `docker run`, so `ubuntu-2404-x64@g1` below is a golden-image
-#      reference for Firecracker and is not pullable.
+#      `ghcr.io/actions/actions-runner:latest`, which is passed straight to
+#      `docker run`; or `ubuntu-2404-x64@verified` (with the tier's `arch:`),
+#      billet's guest image with the hosted runner's whole toolset, run as a
+#      container that `sudo billet images pull` makes on the node (ADR-037). Any
+#      other generation reference, such as `ubuntu-2404-x64@g1` below, is
+#      Firecracker's.
 #   6. Delete the `network:` block. Only a Firecracker guest's tap can carry an
 #      allowlist, and on Docker the job would run open, so it is refused.
 #
@@ -257,6 +260,37 @@ server:
   #       cooldown: 4h
   #       notify: [oncall]
 
+  # The edge: sign-in and the HTTP API for the app, programs and, later, MCP
+  # (ADR-035, ADR-036). Absent, nothing is served. Served by the controller only.
+  # A literal loopback address unless allow_remote is true, and then only over
+  # the TLS named here; on loopback, tls may be left out for a proxy on this host
+  # that terminates it. public_url is the origin people reach the edge at: the
+  # sign-in redirect, the cookies and the Origin check are pinned to it. The
+  # service runs with no capabilities, so pick a port above 1023 or put a proxy
+  # in front. A person signs in with the deployment's sign-in GitHub App and sees
+  # the served repositories GitHub says they may see; an OIDC issuer's subjects
+  # see its grant, which can only narrow what is served. Every secret is named,
+  # never written here. See docs/operating/edge.md.
+  #
+  # edge:
+  #   listen: 127.0.0.1:8443
+  #   allow_remote: false
+  #   public_url: https://billet.example.com
+  #   tls: {cert_file: /etc/billet/edge.crt, key_file: /etc/billet/edge.key}
+  #   session_lifetime: 12h
+  #   authorization_recheck: 5m
+  #   github:
+  #     client_id: Iv23liExample
+  #     client_secret_file: /etc/billet/signin-client-secret
+  #   oidc:
+  #     - name: corp
+  #       issuer: https://idp.example.com
+  #       audience: billet
+  #       client_id: billet-web            # only for signing in through a browser
+  #       client_secret_env: BILLET_OIDC_SECRET
+  #       required_claim: {name: groups, value: ci-readers}
+  #       grant: {owners: [acme], repositories: []}
+
   # WORKSPACES (ADR-017): long-lived VMs restored from a golden snapshot, one per
   # task, which only an explicit request suspends or destroys. Absent, this control
   # plane runs none. idle_warning warns the owner (through the alert destinations
@@ -291,7 +325,7 @@ server:
   # write access to the repository now, never a fork's pull request. Open the
   # port in the firewall. Absent host_key, one is made under identity_dir; name
   # one file on every controller to keep it across a failover. See
-  # docs/operating/attaching.md and ADR-035.
+  # docs/operating/attaching.md and ADR-038.
   #
   # ssh_gateway:
   #   listen: 0.0.0.0:2222
@@ -379,7 +413,8 @@ server:
 #
 # This block is the target named `default`. A deployment serving several
 # organizations or repositories declares the rest under `targets:` below, each
-# with its own App, and every tier then names its target.
+# with its own App or, for a further repository of the same account, this
+# block's (`app: default`), and every tier then names its target.
 github:
   org: your-org
   # repository: your-account/your-repo
@@ -398,8 +433,20 @@ github:
   app_id: 0
   installation_id: 0
   private_key_path: /etc/billet/app-private-key.pem
+  # The target's workspaces App (ADR-017, #512): a SECOND App, with contents and
+  # pull requests write, that workspaces push their branch and open their pull
+  # request through, so the App above keeps no Contents permission. billet mints a
+  # workspace a token for its one repository, for an hour, and only after GitHub
+  # says the workspace's owner may write to it. `billet github-app create
+  # --workspaces --config <this file>` creates it and writes this block. File
+  # identity only, and not in backups yet (#991).
+  # workspaces_app:
+  #   app_id: 0
+  #   installation_id: 0
+  #   private_key_path: /etc/billet/workspaces-app-private-key.pem
 
-# Further targets, each an organization or a repository with its own App. One
+# Further targets, each an organization or a repository with its own App, or a
+# further repository served by the App another target holds for its owner. One
 # control plane, one fleet, one node-wire authority and one deployment identity
 # serve all of them; only the credential and the scale sets are per target.
 # Names are label-shaped and `default` is the github block above. Each tier
@@ -436,6 +483,14 @@ github:
 #     # one holding least per unit of weight buys first, so this one and a target
 #     # of weight 1 converge to 2:1. An idle target's weight claims nothing.
 #     weight: 2
+#   # A further repository of the same account, served by `personal`'s App:
+#   # one installation and one key, verified on each repository, and every
+#   # token billet mints for it reaches this repository alone. It writes no
+#   # app_id, installation_id or key of its own. `billet github-app create
+#   # --repository your-account/other --target other` writes it.
+#   - name: other
+#     repository: your-account/your-other-repo
+#     app: personal
 
 # Where `billet local backup` puts a copy that is NOT on the disk it protects.
 #
@@ -741,6 +796,18 @@ node:
     # unpinned rather than being refused.
     #
     # cpu_placement: spread
+
+    # THE RANGE A WORKSPACE'S VETH TAKES A /30 OF (ADR-017, #510): each workspace
+    # runs in a network namespace of its own with its golden's address, joined to
+    # the host by a veth named bw-<n>. A /18 or wider; no default, because any
+    # range a default named might be yours or an overlay this host is reached on.
+    # Absent, this node runs no workspace. One that overlaps an address on this
+    # host refuses the node, and so does a device named bw-* that is not one of
+    # billet's veths. A route that takes the range from the veths refuses each
+    # workspace; whatever its list names, a workspace never reaches a private,
+    # shared or link-local range.
+    #
+    # workspace_network: 10.231.0.0/18
 
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on

@@ -21,6 +21,7 @@ const (
 	apiKey     = "sk-ant-api03-DO-NOT-LEAK-THIS-KEY"
 	awsSecret  = "wJalrXUtnFEMI-SECRET-DO-NOT-LEAK"
 	awsToken   = "SESSION-TOKEN-DO-NOT-LEAK"
+	repoToken  = "ghs_REPOSITORY-TOKEN-DO-NOT-LEAK"
 	deployment = "0123456789abcdef0123456789abcdef"
 )
 
@@ -57,6 +58,7 @@ func TestEveryRenderingHidesTheSecret(t *testing.T) {
 		"api-key":           ModelCredential{Kind: KindAPIKey, APIKey: Secret(apiKey)},
 		"bedrock":           aBedrock(),
 		"BedrockCredential": aBedrock().Bedrock,
+		"RepositoryToken":   aRepositoryToken(),
 	}
 
 	for name, v := range values {
@@ -105,7 +107,7 @@ func TestEveryRenderingHidesTheSecret(t *testing.T) {
 		renderings["json.Marshal in a struct"] = string(b)
 
 		for how, got := range renderings {
-			for _, secret := range []string{cephKey, apiKey, awsSecret, awsToken} {
+			for _, secret := range []string{cephKey, apiKey, awsSecret, awsToken, repoToken} {
 				if strings.Contains(got, secret) {
 					t.Errorf("%s %s leaked a secret: %s", name, how, got)
 				}

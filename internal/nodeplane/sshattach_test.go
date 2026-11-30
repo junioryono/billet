@@ -71,26 +71,26 @@ func TestALaunchCarriesTheSSHGatewayOnlyWhereItShould(t *testing.T) {
 	operator := testTier()
 	operator.Debug = &config.TierDebug{Attach: true}
 
-	if got := launchedTier(t, ssh, 53, WithSSHAttach(testGateway)).SSH; got == nil || *got != testGateway {
-		t.Errorf("a v53 node on an SSH tier was given %+v, want the gateway", got)
+	if got := launchedTier(t, ssh, nodeapi.VersionSSHAttach, WithSSHAttach(testGateway)).SSH; got == nil || *got != testGateway {
+		t.Errorf("a node at VersionSSHAttach on an SSH tier was given %+v, want the gateway", got)
 	}
 
-	if got := launchedTier(t, ssh, 52, WithSSHAttach(testGateway)).SSH; got != nil {
-		t.Errorf("a v52 node was given %+v", got)
+	if got := launchedTier(t, ssh, nodeapi.VersionSSHAttach-1, WithSSHAttach(testGateway)).SSH; got != nil {
+		t.Errorf("a node below VersionSSHAttach was given %+v", got)
 	}
 
-	if got := launchedTier(t, operator, 53, WithSSHAttach(testGateway)).SSH; got != nil {
+	if got := launchedTier(t, operator, nodeapi.VersionSSHAttach, WithSSHAttach(testGateway)).SSH; got != nil {
 		t.Errorf("a tier that does not let its users in was given %+v", got)
 	}
 
-	if got := launchedTier(t, ssh, 53).SSH; got != nil {
+	if got := launchedTier(t, ssh, nodeapi.VersionSSHAttach).SSH; got != nil {
 		t.Errorf("a plane with no gateway gave %+v", got)
 	}
 
 	bad := testGateway
 	bad.Host = "ci.example.com;reboot"
 
-	if got := launchedTier(t, ssh, 53, WithSSHAttach(bad)).SSH; got != nil {
+	if got := launchedTier(t, ssh, nodeapi.VersionSSHAttach, WithSSHAttach(bad)).SSH; got != nil {
 		t.Errorf("a gateway not of a gateway's shape was carried: %+v", got)
 	}
 }

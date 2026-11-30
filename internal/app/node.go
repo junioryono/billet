@@ -20,6 +20,7 @@ import (
 	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awssig"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/containerimage"
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/macoslimit"
 	"github.com/junioryono/billet/internal/node"
@@ -799,7 +800,18 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 		// machine share a hostname — and therefore a default node name — while
 		// keeping separate state directories, so a node-name label would let each
 		// enumerate the other's containers and destroy them as orphans.
-		opts := []docker.Option{docker.WithLogger(slog.Default())}
+		stateDir := cfg.Node.StateDir
+
+		opts := []docker.Option{
+			docker.WithLogger(slog.Default()),
+			// READ AT EACH LAUNCH, because `billet images pull` records a new image while
+			// the node runs (ADR-037).
+			docker.WithVerifiedImages(func(name string) (docker.VerifiedImage, bool, error) {
+				img, found, err := containerimage.Newest(stateDir, deployment, name)
+
+				return docker.VerifiedImage{ID: img.ID, Generation: img.Generation}, found, err
+			}),
+		}
 		if cfg.Node.Docker.AcceptsUntrusted() {
 			opts = append(opts, docker.WithUntrustedSharedKernel())
 		}
@@ -866,7 +878,7 @@ func NewProvider(cfg *config.Config, deployment string) (provider.Provider, erro
 			return nil, err
 		}
 
-		return firecracker.New(deployment, *cfg.Node.Firecracker, store, FirecrackerOptions(cfg)...)
+		return firecracker.New(deployment, *cfg.Node.Firecracker, FirecrackerRootDisk(store), FirecrackerOptions(cfg)...)
 
 	case config.ProviderTart:
 		// Labelled with the DEPLOYMENT id for the docker backend's reason: two

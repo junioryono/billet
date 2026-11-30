@@ -15,7 +15,7 @@ The job's log names its lease. `debug.hold_on_failure` keeps a failed job's VM f
 
 ## As the user who triggered the job
 
-On a tier that also sets `debug.ssh`, the person who triggered the run attempt a job ran in reaches the same terminal from anywhere that can reach the control plane's SSH gateway, with a key their GitHub account lists ([ADR-035](../reference/decisions/adr-035-ssh-attach.md)). The job's log says how:
+On a tier that also sets `debug.ssh`, the person who triggered the run attempt a job ran in reaches the same terminal from anywhere that can reach the control plane's SSH gateway, with a key their GitHub account lists ([ADR-038](../reference/decisions/adr-038-ssh-attach.md)). The job's log says how:
 
 ```text
 billet: the user who triggered this run can open a terminal here with a key on their GitHub account: ssh -p 2222 <lease>@ci.example.com

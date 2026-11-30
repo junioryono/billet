@@ -47,6 +47,7 @@
     billet_github_key_path: ""
     billet_github_key_path_is_string: false
     billet_github_target_keys: []
+    billet_github_sharing_targets: []
     billet_effective_paths: []
     billet_service_types_by_unit: {}
     billet_unit_templates_by_unit: {}

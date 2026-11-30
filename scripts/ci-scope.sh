@@ -91,12 +91,14 @@ is_replay_input() {
 	internal/provider/* | internal/store/*) return 0 ;;
 	# The EC2 provider embeds this script's text for the image's guest caches.
 	scripts/build-guest-image.sh) return 0 ;;
-	internal/agentauth/* | internal/alerts/* | internal/alloc/* | internal/app/* | internal/awscreds/* | internal/awsjson/* | \
+	internal/agentauth/* | internal/alerts/* | internal/alloc/* | internal/api/* | internal/app/* | internal/awscreds/* | internal/awsjson/* | \
+		internal/cloudenergy/* | internal/edge/* | internal/humanize/* | internal/jobrecord/* | internal/oidc/* | \
+		internal/webauth/* | \
 		internal/awsquota/* | internal/awss3/* | internal/awssig/* | internal/awsssm/* | internal/awssts/* | internal/config/* | \
 		internal/deploymentid/* | internal/dispatch/* | internal/durablefile/* | \
 		internal/endpoint/* | internal/fakeactions/* | internal/flightrecorder/* | internal/github/* | internal/guestassets/* | \
-		internal/guestattach/* | internal/guestreport/* | internal/joblog/* | internal/peercred/* | internal/relay/* | \
-		internal/awsidentity/* | internal/egress/* | internal/hostauthority/* | internal/hostsource/* | internal/imageaccept/* | internal/jobtrace/* | internal/lifeops/* | \
+		internal/guestattach/* | internal/guesthold/* | internal/guestreport/* | internal/joblog/* | internal/peercred/* | internal/relay/* | \
+		internal/awsidentity/* | internal/containerimage/* | internal/egress/* | internal/hostauthority/* | internal/hostsource/* | internal/imageaccept/* | internal/jobtrace/* | internal/lifeops/* | \
 		internal/importcheck/* | internal/lease/* | internal/macoslimit/* | internal/metrics/* | internal/notices/* | \
 		internal/node/* | internal/nodeapi/* | internal/nodeclient/* | internal/nodeending/* | internal/nodeplane/* | \
 		internal/pool/* | internal/joinconsole/* | internal/releaseproof/* | internal/power/* | internal/imagesource/* | internal/provenance/* | internal/regularfile/* | internal/releasesource/* | \
@@ -104,7 +106,7 @@ is_replay_input() {
 		internal/rollout/* | internal/scaleset/* | internal/server/* | internal/sshattach/* | internal/state/* | internal/supervise/* | \
 		internal/thinpool/* | internal/thinroot/* | \
 		internal/tokenbroker/* | internal/usage/* | internal/version/* | internal/wallmeter/* | internal/wirecert/* | internal/wireshare/* | \
-		internal/workspace/* | internal/workspacectl/*) return 0 ;;
+		internal/workspace/* | internal/workspacectl/* | internal/thinpool/* | internal/thinroot/* | internal/workspacenet/*) return 0 ;;
 	# internal/lifeops embeds the units and plists, so the harness builds deploy.
 	deploy/*) return 0 ;;
 	# And the EC2 provider builds the top of scripts/, for the AMI's build it

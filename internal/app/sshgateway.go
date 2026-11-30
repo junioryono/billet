@@ -28,7 +28,7 @@ import (
 	"github.com/junioryono/billet/internal/sshattach"
 )
 
-// The SSH gateway (#744, ADR-035): the user who triggered a job on a tier that sets
+// The SSH gateway (#744, ADR-038): the user who triggered a job on a tier that sets
 // debug.ssh reaches its VM with a key listed on their GitHub account. internal/sshattach
 // proves the key; this decides whose keys a lease admits, from the ledger and GitHub's
 // record of the run, and reaches the guest through the node plane as the operator's

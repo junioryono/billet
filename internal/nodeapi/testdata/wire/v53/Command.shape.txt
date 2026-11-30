@@ -118,11 +118,6 @@ Command.tier.egress tag omitempty
 Command.tier.egress pointer
 Command.tier.egress.allow slice
 Command.tier.egress.allow[] string
-Command.tier.ssh tag omitempty
-Command.tier.ssh pointer
-Command.tier.ssh.host string
-Command.tier.ssh.port int
-Command.tier.ssh.host_key string
 Command.barrier_id tag omitempty
 Command.barrier_id string
 Command.request_id tag omitempty

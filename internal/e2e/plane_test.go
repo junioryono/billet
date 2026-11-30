@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -539,6 +540,11 @@ type stackOpt func(*stackConfig)
 type stackConfig struct {
 	wire      bool
 	untrusted bool
+	// edgeGitHub is where the edge's sign-in App asks GitHub: a test's stand-in.
+	edgeGitHub string
+	// edgeListener is what the edge serves on: a test binds it first so its port
+	// is the test's alone.
+	edgeListener net.Listener
 	// noFirstNode starts no node for a wire stack: its first node is the test's to
 	// start, through whatever is in front of the wire.
 	noFirstNode bool
@@ -678,6 +684,16 @@ func withPlane(opts ...nodeplane.Option) stackOpt {
 // withConfigure adjusts the control plane's config before it is assembled.
 func withConfigure(fn func(*config.Config)) stackOpt {
 	return func(c *stackConfig) { c.configure = fn }
+}
+
+// withEdgeGitHub points the edge's sign-in App at a stand-in for GitHub.
+func withEdgeGitHub(url string) stackOpt {
+	return func(c *stackConfig) { c.edgeGitHub = url }
+}
+
+// withEdgeListener serves the edge on a listener the test bound.
+func withEdgeListener(ln net.Listener) stackOpt {
+	return func(c *stackConfig) { c.edgeListener = ln }
 }
 
 // withRetryDisrupted sets retry.disrupted on every tier.
@@ -867,8 +883,10 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	}
 
 	steering := &app.Steering{
-		Plane: sc.plane,
-		Owner: harnessOwner,
+		Plane:        sc.plane,
+		Owner:        harnessOwner,
+		EdgeGitHub:   sc.edgeGitHub,
+		EdgeListener: sc.edgeListener,
 		Server: []server.ControlPlaneOption{
 			// Fast, because the sweep rides this tick and a test that waits a minute
 			// for it is a test nobody runs.
@@ -903,7 +921,11 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	// few seconds in a deployment.
 	steering.Workspaces = append(steering.Workspaces,
 		workspacectl.WithInterval(100*time.Millisecond, 500*time.Millisecond),
-		workspacectl.WithAbsence(100*time.Millisecond, time.Second))
+		workspacectl.WithAbsence(100*time.Millisecond, time.Second),
+		// THE STACK RUNS NO GITHUB OF WORKSPACES: fakeactions stands in for the
+		// scale-set API alone, so the owner's write access is granted here, and its
+		// proof is internal/github's and app's to test (#512).
+		workspacectl.WithWriteAccess(grantedWriteAccess{}))
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))
 	}

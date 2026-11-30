@@ -31,10 +31,5 @@
   },
   "egress": {
     "allow": []
-  },
-  "ssh": {
-    "host": "",
-    "port": 0,
-    "host_key": ""
   }
 }

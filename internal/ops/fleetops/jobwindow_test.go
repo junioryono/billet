@@ -6,12 +6,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/usage"
 )
 
 // showWindow runs `billet jobs show --json --window` as the CLI does and
 // decodes the window it answers.
-func showWindow(t *testing.T, cfg, lease, window string) *windowJSON {
+func showWindow(t *testing.T, cfg, lease, window string) *jobrecord.WindowJSON {
 	t.Helper()
 
 	out := capture(t, func() {
@@ -22,7 +23,7 @@ func showWindow(t *testing.T, cfg, lease, window string) *windowJSON {
 	})
 
 	var got struct {
-		Window *windowJSON `json:"window"`
+		Window *jobrecord.WindowJSON `json:"window"`
 	}
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("the answer is not one JSON object: %v\n%s", err, out)
@@ -66,8 +67,8 @@ func TestJobsShowWindowIntegratesTheSeries(t *testing.T) {
 
 	// EDGES ON SAMPLES ARE THEIR OWN BOUNDS: the whole intervals inside the
 	// window and over it are both the window itself.
-	for name, span := range map[string]*windowSpanJSON{"inner": w.Inner, "outer": w.Outer} {
-		if span == nil || span.From != wallStamp(from) || span.To != wallStamp(to) ||
+	for name, span := range map[string]*jobrecord.WindowSpanJSON{"inner": w.Inner, "outer": w.Outer} {
+		if span == nil || span.From != jobrecord.WallStamp(from) || span.To != jobrecord.WallStamp(to) ||
 			span.Usage.DiskWriteBytes != 400_000_000 {
 			t.Errorf("%s = %+v, want the window itself", name, span)
 		}
@@ -167,13 +168,13 @@ func TestJobsShowWindowBoundsWhatTheEdgesHold(t *testing.T) {
 		t.Errorf("split by time = %+v, want half of the burst", w.Usage)
 	}
 
-	if w.Inner == nil || w.Inner.Usage.DiskWriteBytes != 0 || w.Inner.From != wallStamp(pageStart.Add(4*time.Second)) ||
-		w.Inner.To != wallStamp(pageStart.Add(6*time.Second)) {
+	if w.Inner == nil || w.Inner.Usage.DiskWriteBytes != 0 || w.Inner.From != jobrecord.WallStamp(pageStart.Add(4*time.Second)) ||
+		w.Inner.To != jobrecord.WallStamp(pageStart.Add(6*time.Second)) {
 		t.Errorf("inner = %+v, want seconds 4 to 6 and nothing written", w.Inner)
 	}
 
 	if w.Outer == nil || w.Outer.Usage.DiskWriteBytes != 100_000_000 ||
-		w.Outer.From != wallStamp(pageStart.Add(3*time.Second)) || w.Outer.To != wallStamp(pageStart.Add(7*time.Second)) {
+		w.Outer.From != jobrecord.WallStamp(pageStart.Add(3*time.Second)) || w.Outer.To != jobrecord.WallStamp(pageStart.Add(7*time.Second)) {
 		t.Errorf("outer = %+v, want seconds 3 to 7 and the whole burst", w.Outer)
 	}
 

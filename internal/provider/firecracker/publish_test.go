@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/junioryono/billet/internal/provider"
 )
 
 // A CAPTURE PUBLISHES COPIES, READ-ONLY, WITH THE HOST IT WAS TAKEN ON, and leaves the
@@ -23,7 +25,7 @@ func TestACaptureIsPublishedAsReadOnlyCopiesARestoreAccepts(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	_, vmm := h.launch(t)
+	_, vmm := h.launchGolden(t)
 	root := h.p.jailFor(theInstance).root()
 
 	var written map[string]unix.Stat_t
@@ -109,6 +111,7 @@ func TestACaptureIsPublishedAsReadOnlyCopiesARestoreAccepts(t *testing.T) {
 	host.StateDigest = digestOf("written by the VMM at /" + captureStateFile)
 	host.MemoryDigest = digestOf("written by the VMM at /" + captureMemoryFile)
 	host.Fingerprint = host.fingerprint()
+	host.DriveSlots = provider.MaxVolumes
 
 	if err != nil || record != host {
 		t.Errorf("the published record = %+v (%v), want this host's %+v", record, err, host)
@@ -157,7 +160,7 @@ func TestACaptureNeverReplacesAnEmptyDirectoryOfTheSameName(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.launch(t)
+	h.launchGolden(t)
 
 	if err := os.MkdirAll(filepath.Join(h.p.snapshotsDir(), "gold-1"), 0o755); err != nil {
 		t.Fatal(err)
@@ -180,7 +183,7 @@ func TestACaptureThatCannotDescribeTheHostLeavesTheGuestRunning(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	_, vmm := h.launch(t)
+	_, vmm := h.launchGolden(t)
 	h.p.hostKernel = func() (string, error) { return "", errors.New("uname: not permitted") }
 
 	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
@@ -199,7 +202,7 @@ func TestACaptureNeverReplacesAPublishedSnapshot(t *testing.T) {
 
 	h := newHarness(t)
 	dir := publish(t, h, "gold-1", 0o444)
-	h.launch(t)
+	h.launchGolden(t)
 
 	before, err := os.ReadFile(filepath.Join(dir, snapshotMemoryFile))
 	if err != nil {
@@ -274,7 +277,7 @@ func TestACaptureRefusesWhatTheVMMLeftThatIsNotAFile(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
-			_, vmm := h.launch(t)
+			_, vmm := h.launchGolden(t)
 
 			vmm.mu.Lock()
 			vmm.onCreate = func(root string) { tamper(t, root) }
@@ -318,7 +321,7 @@ func TestACaptureRefusesAJailKernelThatIsNotBillets(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	_, vmm := h.launch(t)
+	_, vmm := h.launchGolden(t)
 
 	kernel := filepath.Join(h.p.jailFor(theInstance).root(), guestKernel)
 
@@ -349,7 +352,7 @@ func TestACaptureRefusesAJailOfAnotherVMMBuild(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	_, vmm := h.launch(t)
+	_, vmm := h.launchGolden(t)
 	h.p.execName = "firecracker-v1.17.0"
 
 	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
@@ -398,10 +401,11 @@ func TestOnlyARegularFileBilletOwnsCountsAsTheKernelItLinked(t *testing.T) {
 	}
 }
 
-// A RESTORED MICROVM CAN BE CAPTURED AGAIN, and its own snapshot is untouched. A
-// restored jail holds the snapshot it came from as billet's read-only links, so a
-// capture that asked the VMM to write those names would be refused after the pause.
-func TestARestoredMicroVMCanBeCapturedWithoutTouchingItsSnapshot(t *testing.T) {
+// A RESTORED MICROVM IS NO GOLDEN BUILD, so it is not captured as one: it ran with a
+// lease's registration in its metadata, which every fork of a golden taken from it
+// would resume holding. It stays running, nothing is paused or published, and the
+// snapshot it came from is untouched.
+func TestARestoredMicroVMIsNotCapturedAsAGolden(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
@@ -412,30 +416,31 @@ func TestARestoredMicroVMCanBeCapturedWithoutTouchingItsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, _, err := h.restoreWith(t, "gold-1"); err != nil {
+	_, vmm, err := h.restoreWith(t, "gold-1")
+	if err != nil {
 		t.Fatalf("Restore: %v", err)
 	}
 
-	// UNDER A DISK OF ITS OWN, named after the fork's lease: the golden it was
-	// restored from was built by another lease, and the fake disk refuses a second
-	// golden under one name as Ceph's rename does.
-	if _, err := h.p.Capture(t.Context(), theInstance, "gold-2", theScope); err != nil {
-		t.Fatalf("Capture of a restored microVM: %v", err)
+	_, err = h.p.Capture(t.Context(), theInstance, "gold-2", theScope)
+	if err == nil || !strings.Contains(err.Error(), "not launched as a golden build") {
+		t.Fatalf("Capture of a restored microVM = %v, want it refused", err)
 	}
 
-	if published, _, _ := h.disk.goldenCalls(); !slices.Equal(published,
-		[]string{theInstance + " -> " + capturedDisk}) || capturedDisk == testGoldenDisk {
-		t.Errorf("the fork's capture published %v, want its own disk %s beside the golden's %s", published,
-			capturedDisk, testGoldenDisk)
+	if state := vmm.currentState(); state != stateRunning {
+		t.Errorf("a refused capture left the fork %s, want it running", state)
+	}
+
+	if published, _, _ := h.disk.goldenCalls(); len(published) != 0 {
+		t.Errorf("a refused capture published %v", published)
 	}
 
 	after, err := os.ReadFile(filepath.Join(dir, snapshotMemoryFile))
 	if err != nil || !bytes.Equal(after, before) {
-		t.Errorf("capturing a fork changed the snapshot it was restored from: %q (%v)", after, err)
+		t.Errorf("a refused capture changed the snapshot the fork came from: %q (%v)", after, err)
 	}
 
-	if err := checkPublished(filepath.Join(h.p.snapshotsDir(), "gold-2", snapshotMemoryFile)); err != nil {
-		t.Errorf("the fork's own capture: %v", err)
+	if _, err := os.Lstat(filepath.Join(h.p.snapshotsDir(), "gold-2")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused capture published gold-2: %v", err)
 	}
 }
 
@@ -445,7 +450,7 @@ func TestACaptureRefusesAVMMRunningAReplacedBuild(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	_, vmm := h.launch(t)
+	_, vmm := h.launchGolden(t)
 
 	older := filepath.Join(t.TempDir(), "firecracker-v1.16.1")
 	if err := os.WriteFile(older, []byte("the build this VMM was started from"), 0o600); err != nil {
@@ -478,7 +483,7 @@ func TestACaptureRefusesFilesLargerThanItsGuestCouldWrite(t *testing.T) {
 			t.Parallel()
 
 			h := newHarness(t)
-			_, vmm := h.launch(t)
+			_, vmm := h.launchGolden(t)
 
 			vmm.mu.Lock()
 			vmm.onCreate = func(root string) {
@@ -509,7 +514,7 @@ func TestACaptureRefusesAJailWithNoRecordedShape(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	_, vmm := h.launch(t)
+	_, vmm := h.launchGolden(t)
 
 	if err := os.Remove(h.p.jailFor(theInstance).shapeFile()); err != nil {
 		t.Fatal(err)
@@ -530,7 +535,7 @@ func TestACaptureCopyStopsWhenCanceled(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.launch(t)
+	h.launchGolden(t)
 
 	j := h.p.jailFor(theInstance)
 	if err := os.WriteFile(filepath.Join(j.root(), captureMemoryFile), []byte("memory"), 0o600); err != nil {
@@ -568,7 +573,7 @@ func TestACaptureSweepsStagingAKilledPublishLeft(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.launch(t)
+	h.launchGolden(t)
 
 	left := filepath.Join(h.p.snapshotsDir(), stagingPrefix+"0123456789abcdef")
 	if err := os.MkdirAll(left, 0o700); err != nil {
@@ -616,7 +621,7 @@ func TestACapturePublishesDurably(t *testing.T) {
 
 			return syncDirectory(dir)
 		}))
-	h.launch(t)
+	h.launchGolden(t)
 
 	// ONLY WHAT THE CAPTURE SYNCS: a launch syncs directories of its own.
 	mu.Lock()
@@ -645,7 +650,7 @@ func TestACaptureWaitingForTheStoreCanBeAbandonedWithItsGuestRunning(t *testing.
 	t.Parallel()
 
 	h := newHarness(t)
-	_, vmm := h.launch(t)
+	_, vmm := h.launchGolden(t)
 
 	held, err := h.p.openStore(t.Context())
 	if err != nil {
@@ -672,7 +677,7 @@ func TestAPIDFileThatIsAFIFOIsRefusedWithoutWaiting(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.launch(t)
+	h.launchGolden(t)
 
 	j := h.p.jailFor(theInstance)
 	if err := os.Remove(j.pidFile()); err != nil {
@@ -706,7 +711,7 @@ func TestAPIDFileLongerThanAnyPIDIsRefused(t *testing.T) {
 	t.Parallel()
 
 	h := newHarness(t)
-	h.launch(t)
+	h.launchGolden(t)
 
 	j := h.p.jailFor(theInstance)
 	padded := "1" + strings.Repeat(" ", maxPIDFile) + "garbage"
