@@ -1283,6 +1283,7 @@ type identityDoc struct {
 	InstallationID int64  `yaml:"installation_id"`
 	ClientID       string `yaml:"client_id"`
 	PrivateKeyPath string `yaml:"private_key_path"`
+	App            string `yaml:"app"`
 }
 
 // existingIdentity reads one target's App identity out of a config: the github
@@ -1315,7 +1316,9 @@ func existingIdentity(raw []byte, target string) (GitHubBlock, string, bool) {
 		}
 	}
 
-	if found.AppID == 0 {
+	// AN ENTRY NAMING ANOTHER TARGET'S APP is an identity too: what serves it is
+	// recorded, only on its holder.
+	if found.AppID == 0 && found.App == "" {
 		return GitHubBlock{}, "", false
 	}
 
@@ -1326,6 +1329,7 @@ func existingIdentity(raw []byte, target string) (GitHubBlock, string, bool) {
 		AppID:          found.AppID,
 		InstallationID: found.InstallationID,
 		ClientID:       found.ClientID,
+		App:            found.App,
 	}, found.PrivateKeyPath, true
 }
 

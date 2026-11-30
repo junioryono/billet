@@ -101,6 +101,14 @@ func githubAppStoreKey(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	// A TARGET SHARING ANOTHER'S APP HAS NO KEY OF ITS OWN to publish: its key is
+	// its holder's, and publishing under the sharer's name would be publishing the
+	// holder's parameter on the strength of a name that does not own it.
+	if !target.HoldsOwnApp() {
+		return fmt.Errorf("target %s is served by target %s's App and holds no key of its own; publish "+
+			"that App's key with --target %s", target.Name, target.AppHolder, target.AppHolder)
+	}
+
 	pem, err := github.ReadPrivateKeyFile(*from)
 	if err != nil {
 		return err

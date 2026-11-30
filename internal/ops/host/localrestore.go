@@ -394,6 +394,19 @@ func archiveTargets(cfg *config.Config, target *deployarchive.Target) {
 	target.KeysWithBroker = cfg.Server != nil && cfg.Server.TokenBroker != nil
 
 	for _, further := range targets[1:] {
+		// A TARGET SHARING ANOTHER'S APP lands no key: its key path is its holder's,
+		// which the holder's own entry restores, and naming it here would install
+		// one App's key twice.
+		if !further.HoldsOwnApp() {
+			target.Targets = append(target.Targets, deployarchive.TargetPath{
+				Name:        further.Name,
+				GitHub:      archiveIdentity(further),
+				SharesAppOf: further.AppHolder,
+			})
+
+			continue
+		}
+
 		target.Targets = append(target.Targets, deployarchive.TargetPath{
 			Name:       further.Name,
 			AppKeyPath: further.PrivateKeyPath,

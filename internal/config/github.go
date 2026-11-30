@@ -47,4 +47,9 @@ type GitHubConfig struct {
 	// Weight is this target's claim on contended room, against the other targets
 	// waiting for it (TargetWeights). Zero is no weight written.
 	Weight int `yaml:"weight,omitempty"`
+	// App names the target whose App serves this one: a further repository of the
+	// same owner, installed on by the same installation, whose app_id, client_id,
+	// installation_id and key are that target's. Refused under `github:`, which
+	// always holds its own App, and beside any of those four fields.
+	App string `yaml:"app,omitempty"`
 }

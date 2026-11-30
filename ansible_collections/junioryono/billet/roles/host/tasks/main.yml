@@ -299,10 +299,47 @@
            else [] }}
       loop_control:
         label: "{{ item.name | default('?') }}"
+      # A TARGET SHARING ANOTHER'S APP (`app:`) holds no key of its own and names
+      # no path: billet reads its holder's, which that target's own fact covers.
+      when: (item.app | default('', true)) | length == 0
 
     - name: Settle the further targets' key facts when there are none
       ansible.builtin.set_fact:
         billet_github_target_keys: "{{ billet_github_target_keys | default([]) }}"
+
+    # Whether a key was SUPPLIED for a target that shares another's App, and never
+    # the source itself, for the refusal below, which has no no_log.
+    - name: Decide which further targets share another target's App
+      no_log: true
+      ansible.builtin.set_fact:
+        billet_github_sharing_targets: >-
+          {{ billet_github_sharing_targets | default([]) + [{
+               'name': item.name | default('', true),
+               'app': item.app,
+               'supplied': (billet_github_target_key_srcs[item.name | default('', true)] | default('', true))
+                           | length > 0
+             }] }}
+      loop: >-
+        {{ (billet_effective_config.targets | default([]))
+           if (billet_effective_config is mapping and (billet_effective_config.targets | default([])) is not none
+               and not (billet_github_tokens_from_broker | bool))
+           else [] }}
+      loop_control:
+        label: "{{ item.name | default('?') }}"
+      when: (item.app | default('', true)) | length > 0
+
+    - name: Refuse a key for a further target that shares another target's App
+      ansible.builtin.assert:
+        that:
+          - not item.supplied
+        fail_msg: >-
+          targets[{{ item.name }}] is served by target {{ item.app }}'s App and holds
+          no key of its own, so billet never reads the key passed as
+          billet_github_target_key_srcs.{{ item.name }}. Drop it: the App's one key is
+          installed for target {{ item.app }}.
+      loop: "{{ billet_github_sharing_targets | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
 
     - name: Validate billet host inputs
       ansible.builtin.assert:
