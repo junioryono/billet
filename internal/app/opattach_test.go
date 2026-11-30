@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -257,8 +258,9 @@ func TestAnOperatorsTerminalIsCountedAroundReachingItsGuest(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := &operatorServer{jobs: ledger, plane: nodeplane.New(slog.New(slog.DiscardHandler), "deployment", time.Minute),
-		log: slog.New(slog.DiscardHandler), book: book}
+	plane := &countingPlane{Plane: nodeplane.New(slog.New(slog.DiscardHandler), "deployment", time.Minute),
+		book: book}
+	s := &operatorServer{jobs: ledger, plane: plane, log: slog.New(slog.DiscardHandler), book: book}
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, operatorAttachPath+"?lease=l1", nil)
 	rec := httptest.NewRecorder()
@@ -267,6 +269,10 @@ func TestAnOperatorsTerminalIsCountedAroundReachingItsGuest(t *testing.T) {
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("answered %d: %s, want the unregistered node said", rec.Code, rec.Body.String())
+	}
+
+	if plane.counted != 2 {
+		t.Errorf("while the guest was reached %d terminals were counted, want this one and the other", plane.counted)
 	}
 
 	book.mu.Lock()
@@ -280,6 +286,23 @@ func TestAnOperatorsTerminalIsCountedAroundReachingItsGuest(t *testing.T) {
 	if len(ledger.ended) != 0 {
 		t.Errorf("a terminal that never opened ended %v", ledger.ended)
 	}
+}
+
+// countingPlane is the plane, noting how many terminals the book counted for a lease when its
+// guest was asked for.
+type countingPlane struct {
+	*nodeplane.Plane
+
+	book    *attachSessions
+	counted int
+}
+
+func (p *countingPlane) OpenGuestStream(ctx context.Context, nodeName, leaseID string) (io.ReadWriteCloser, error) {
+	p.book.mu.Lock()
+	p.counted = p.book.sessions[leaseID]
+	p.book.mu.Unlock()
+
+	return p.Plane.OpenGuestStream(ctx, nodeName, leaseID)
 }
 
 // A NODE'S CONFIG HAS NO CONTROL PLANE TO GO THROUGH, which is said rather than a panic.

@@ -9,14 +9,15 @@ import (
 )
 
 // AttachRecords reads what deciding who may open a terminal in a job's VM over SSH needs
-// from GitHub's record of the run (#744, ADR-035): who triggered the attempt the job ran
-// in, and what that person may do to the repository now.
+// from GitHub's record of the run (#744, ADR-035): which attempt the job ran in, who
+// triggered that attempt, and what that person may do to the repository now.
 //
 // THE ATTEMPT'S OWN RECORD, NEVER THE RUN'S. The run's record is its latest attempt, so a
 // re-run by somebody else would hand them a terminal in the VM an earlier attempt's job
 // left held. Needs the App's `actions: read` for the attempt and `metadata: read` for the
 // permission, measured on 2026-11-30 (docs/reference/records/ssh-attach.md).
 type AttachRecords interface {
+	WorkflowJob(ctx context.Context, owner, repository string, jobID int64) (WorkflowJobRecord, error)
 	RunAttempt(ctx context.Context, owner, repository string, runID, attempt int64) (RunAttemptRecord, error)
 	RepositoryPermission(ctx context.Context, owner, repository, login string) (string, error)
 }
@@ -27,6 +28,16 @@ type Actor struct {
 	ID    int64
 	// Type is GitHub's: `User` for a person, `Bot` for an App's account.
 	Type string
+}
+
+// WorkflowJobRecord is the part of one workflow job's record that says which attempt of its
+// run it was, and on which runner.
+type WorkflowJobRecord struct {
+	ID         int64
+	RunID      int64
+	RunAttempt int64
+	// RunnerName is empty while the job has no runner.
+	RunnerName string
 }
 
 // RunAttemptRecord is the part of one attempt's record an SSH attach is decided from.
@@ -58,6 +69,49 @@ var _ AttachRecords = (*runnerGroupPolicyClient)(nil)
 // errAttachRecordsUnavailable says the client was built without the credentials to read
 // anything.
 var errAttachRecordsUnavailable = errors.New("github: attach records are not configured")
+
+// WorkflowJob reads one workflow job: one read whatever the size of its run, where its
+// run's job list is paged.
+func (c *runnerGroupPolicyClient) WorkflowJob(
+	ctx context.Context, owner, repository string, jobID int64,
+) (WorkflowJobRecord, error) {
+	if !c.configured() {
+		return WorkflowJobRecord{}, errAttachRecordsUnavailable
+	}
+	if jobID <= 0 {
+		return WorkflowJobRecord{}, fmt.Errorf("github: a workflow job needs a positive id, not %d", jobID)
+	}
+	endpoint, err := repositoryEndpoint(c.base, owner, repository)
+	if err != nil {
+		return WorkflowJobRecord{}, err
+	}
+
+	var body struct {
+		ID         *int64  `json:"id"`
+		RunID      *int64  `json:"run_id"`
+		RunAttempt *int64  `json:"run_attempt"`
+		RunnerName *string `json:"runner_name"`
+	}
+	if err := c.getJSON(ctx, endpoint+"/actions/jobs/"+strconv.FormatInt(jobID, 10), "read workflow job",
+		&body); err != nil {
+		return WorkflowJobRecord{}, err
+	}
+
+	if body.ID == nil || body.RunID == nil || body.RunAttempt == nil || *body.RunID <= 0 || *body.RunAttempt <= 0 {
+		return WorkflowJobRecord{}, errors.New("github: the workflow job response was incomplete")
+	}
+	if *body.ID != jobID {
+		return WorkflowJobRecord{}, fmt.Errorf("github: asked for job %d and was answered with job %d", jobID,
+			*body.ID)
+	}
+
+	record := WorkflowJobRecord{ID: *body.ID, RunID: *body.RunID, RunAttempt: *body.RunAttempt}
+	if body.RunnerName != nil {
+		record.RunnerName = *body.RunnerName
+	}
+
+	return record, nil
+}
 
 // RunAttempt reads one attempt of a run.
 func (c *runnerGroupPolicyClient) RunAttempt(

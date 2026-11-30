@@ -147,6 +147,12 @@ var (
 	_ billetgithub.AttachRecords = Provisioner{}
 )
 
+// WorkflowJob reads one workflow job, for the SSH gateway.
+func (p Provisioner) WorkflowJob(ctx context.Context, owner, repository string, jobID int64,
+) (billetgithub.WorkflowJobRecord, error) {
+	return p.Client.WorkflowJob(ctx, owner, repository, jobID)
+}
+
 // RunAttempt reads one attempt of a run, for the SSH gateway.
 func (p Provisioner) RunAttempt(ctx context.Context, owner, repository string, runID, attempt int64,
 ) (billetgithub.RunAttemptRecord, error) {

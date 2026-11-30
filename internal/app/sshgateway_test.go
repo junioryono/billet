@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,7 +29,7 @@ import (
 	"github.com/junioryono/billet/internal/state/ledgertest"
 )
 
-// fakeRecords is a target's App client as the gateway reads it: one run's jobs, one
+// fakeRecords is a target's App client as the gateway reads it: one workflow job, one
 // attempt's record, one permission, and the budget GitHub last stated.
 type fakeRecords struct {
 	server.Provisioner
@@ -36,7 +37,8 @@ type fakeRecords struct {
 	mu         sync.Mutex
 	attempt    billetgithub.RunAttemptRecord
 	attemptErr error
-	jobs       map[string]server.RunJob
+	job        billetgithub.WorkflowJobRecord
+	jobErr     error
 	permission string
 	permErr    error
 	remaining  int64
@@ -88,10 +90,19 @@ func (f *fakeRecords) RepositoryPermission(_ context.Context, _, _, login string
 	return f.permission, f.permErr
 }
 
-func (f *fakeRecords) RunJobs(context.Context, string, string, int64) (map[string]server.RunJob, error) {
-	f.read("jobs")
+func (f *fakeRecords) WorkflowJob(_ context.Context, _, _ string, jobID int64,
+) (billetgithub.WorkflowJobRecord, error) {
+	f.read("job")
 
-	return f.jobs, nil
+	if f.jobErr != nil {
+		return billetgithub.WorkflowJobRecord{}, f.jobErr
+	}
+
+	if jobID != f.job.ID {
+		return billetgithub.WorkflowJobRecord{}, errors.New("no such job")
+	}
+
+	return f.job, nil
 }
 
 func (f *fakeRecords) RESTHeadroom() (int64, int64, time.Time, bool) {
@@ -125,6 +136,14 @@ type gatewayCase struct {
 func newGatewayCase(t *testing.T, attempt int64) *gatewayCase {
 	t.Helper()
 
+	return newGatewayCaseWithJob(t, attempt, "41")
+}
+
+// newGatewayCaseWithJob is newGatewayCase whose ledger records jobID as the lease's GitHub
+// job.
+func newGatewayCaseWithJob(t *testing.T, attempt int64, jobID string) *gatewayCase {
+	t.Helper()
+
 	a, leaseID := jobOn(t)
 
 	lease, err := a.Lease(t.Context(), leaseID)
@@ -136,7 +155,7 @@ func newGatewayCase(t *testing.T, attempt int64) *gatewayCase {
 		t.Fatal(err)
 	}
 
-	if err := a.RecordJobIdentity(t.Context(), leaseID, alloc.HistoryJob{JobID: "j1", Owner: "acme",
+	if err := a.RecordJobIdentity(t.Context(), leaseID, alloc.HistoryJob{JobID: jobID, Owner: "acme",
 		Repository: "api", RunID: 31, RunAttempt: attempt}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +167,7 @@ func newGatewayCase(t *testing.T, attempt int64) *gatewayCase {
 		records: &fakeRecords{
 			attempt: billetgithub.RunAttemptRecord{RunID: 31, Attempt: 2, Event: "push", Repository: "acme/api",
 				HeadRepository: "acme/api", TriggeringActor: billetgithub.Actor{Login: "mona", ID: 9, Type: "User"}},
-			jobs:       map[string]server.RunJob{"billet-" + leaseID: {RunAttempt: 2}},
+			job:        billetgithub.WorkflowJobRecord{ID: 41, RunID: 31, RunAttempt: 2, RunnerName: "billet-" + leaseID},
 			permission: billetgithub.PermissionWrite,
 			remaining:  4000,
 		},
@@ -173,8 +192,8 @@ func (c *gatewayCase) authority() *gatewayAuthority {
 }
 
 // THE ATTEMPT'S TRIGGERING USER IS ADMITTED WITH THEIR KEYS: the job's run from the ledger,
-// the attempt from the ledger where the queue-time sweep recorded it and from GitHub's list
-// by the runner's name where it has not.
+// the attempt from the ledger where the queue-time sweep recorded it and from GitHub's record
+// of the job where it has not.
 func TestTheTriggeringUserIsAdmittedWithTheirKeys(t *testing.T) {
 	t.Parallel()
 
@@ -190,9 +209,49 @@ func TestTheTriggeringUserIsAdmittedWithTheirKeys(t *testing.T) {
 			t.Errorf("attempt recorded %d: admitted %+v", recorded, got)
 		}
 
-		listed := strings.Contains(strings.Join(c.records.readsSoFar(), ","), "jobs")
-		if listed != (recorded == 0) {
-			t.Errorf("attempt recorded %d: the run's jobs were read %t", recorded, listed)
+		read := slices.Contains(c.records.readsSoFar(), "job")
+		if read != (recorded == 0) {
+			t.Errorf("attempt recorded %d: the job was read %t", recorded, read)
+		}
+	}
+}
+
+// WHICH ATTEMPT A JOB RAN IN IS GITHUB'S RECORD OF THE JOB, one read whatever the size of
+// its run, and only of a job its record puts in the lease's run on the lease's runner.
+func TestWhichAttemptAJobRanInIsGitHubsRecordOfTheJob(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		jobID   string
+		change  func(c *gatewayCase)
+		refused bool
+		says    string
+	}{
+		"another run's job": {"41", func(c *gatewayCase) { c.records.job.RunID = 32 }, true, "run 32"},
+		"another runner's job": {"41", func(c *gatewayCase) {
+			c.records.job.RunnerName = "billet-ffffffffffffffffffffffffffffffff"
+		}, true, "another runner"},
+		"a job with no runner yet": {"41", func(c *gatewayCase) { c.records.job.RunnerName = "" }, false, "no runner"},
+		"the job unread":           {"41", func(c *gatewayCase) { c.records.jobErr = errors.New("502") }, false, "read job 41"},
+		"no job recorded":          {"", func(*gatewayCase) {}, false, "no job has started"},
+		"a job id that is not one": {"j1", func(*gatewayCase) {}, false, "no GitHub job"},
+	} {
+		c := newGatewayCaseWithJob(t, 0, tc.jobID)
+		tc.change(c)
+
+		_, err := c.authority().Admit(t.Context(), c.lease)
+		if err == nil {
+			t.Errorf("%s: admitted", name)
+
+			continue
+		}
+
+		if errors.Is(err, sshattach.ErrRefused) != tc.refused || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("%s: %v, want refused %t saying %q", name, err, tc.refused, tc.says)
+		}
+
+		if slices.Contains(c.records.readsSoFar(), "attempt acme/api") {
+			t.Errorf("%s: the attempt was read for a job that is not the lease's", name)
 		}
 	}
 }
@@ -460,6 +519,64 @@ func TestAReadInFlightEndsWithTheGateway(t *testing.T) {
 		}
 	case <-time.After(admitWait / 2):
 		t.Fatal("a read in flight outlived the gateway's stop")
+	}
+
+	joined := make(chan struct{})
+
+	go func() {
+		g.wait()
+		close(joined)
+	}()
+
+	select {
+	case <-joined:
+	case <-time.After(admitWait / 2):
+		t.Fatal("the gateway's wait outlived its last read")
+	}
+
+	// NO READ STARTS ONCE THE WAIT HAS BEGUN: it would not be joined. What the ended read
+	// answered is kept, so the clock moves past it.
+	g.now = func() time.Time { return time.Now().Add(2 * attemptFor) }
+	reads := len(c.records.readsSoFar())
+
+	if _, err := g.Admit(t.Context(), c.lease); !errors.Is(err, errGatewayStopped) {
+		t.Errorf("a read asked after the gateway stopped answered %v, want %v", err, errGatewayStopped)
+	}
+
+	if got := len(c.records.readsSoFar()); got != reads {
+		t.Errorf("a read asked after the gateway stopped read GitHub %d times", got-reads)
+	}
+}
+
+// AN ATTEMPT THAT COULD NOT TELL IS KEPT A MINUTE, since naming a running lease is all a
+// stranger needs to ask for it, and while GitHub fails each ask is a REST read or several.
+func TestAnAttemptThatCouldNotTellIsKeptAMinute(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 2)
+	c.records.attemptErr = errors.New("502")
+
+	now := time.Now()
+	g := c.authority()
+	g.now = func() time.Time { return now }
+
+	for range 5 {
+		if _, err := g.Admit(t.Context(), c.lease); err == nil || errors.Is(err, sshattach.ErrRefused) {
+			t.Fatalf("an unread attempt answered %v, want could-not-tell", err)
+		}
+
+		now = now.Add(couldNotTellFor)
+	}
+
+	if got := len(c.records.readsSoFar()); got != 1 {
+		t.Errorf("five asks over %v read GitHub %d times, want once", 5*couldNotTellFor, got)
+	}
+
+	c.records.attemptErr = nil
+	now = now.Add(admissionFor)
+
+	if _, err := g.Admit(t.Context(), c.lease); err != nil {
+		t.Errorf("past a minute the attempt was not read again: %v", err)
 	}
 }
 

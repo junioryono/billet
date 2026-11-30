@@ -12,6 +12,21 @@ import (
 // deployment on a token broker needs nothing of its own for them.
 var _ billetgithub.AttachRecords = (*Client)(nil)
 
+// WorkflowJob reads one workflow job through the target's App client.
+func (c *Client) WorkflowJob(ctx context.Context, owner, repository string, jobID int64,
+) (billetgithub.WorkflowJobRecord, error) {
+	records, err := c.attachRecords()
+	if err != nil {
+		return billetgithub.WorkflowJobRecord{}, err
+	}
+	record, err := records.WorkflowJob(ctx, owner, repository, jobID)
+	if err != nil {
+		return billetgithub.WorkflowJobRecord{}, fmt.Errorf("scaleset: %w", err)
+	}
+
+	return record, nil
+}
+
 // RunAttempt reads one attempt of a run through the target's App client.
 func (c *Client) RunAttempt(
 	ctx context.Context, owner, repository string, runID, attempt int64,

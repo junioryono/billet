@@ -535,6 +535,34 @@ func TestAUserNameThatIsNotALeaseAsksNothing(t *testing.T) {
 	}
 }
 
+// A STRANGER CANNOT FILL THE JOURNAL: connections turned away at their handshake are said a
+// few a minute, and the rest counted.
+func TestRefusalsAreSaidAFewAMinute(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, nil)
+
+	for range refusalsSaid + 10 {
+		if client, err := dial(t, g.addr, "root", signer); err == nil {
+			client.Close()
+			t.Fatal("root was admitted")
+		}
+	}
+
+	// A REFUSAL IS SAID AFTER THE CLIENT HEARS IT, so every one is waited for.
+	waitFor(t, "every refusal to be said or counted", func() bool {
+		g.server.mu.Lock()
+		defer g.server.mu.Unlock()
+
+		return g.server.refusalsSaidIn+g.server.refusalsUnsaid == refusalsSaid+10
+	})
+
+	if said := strings.Count(g.logs.String(), "was not admitted"); said != refusalsSaid {
+		t.Errorf("%d refusals in a minute were said %d times, want %d", refusalsSaid+10, said, refusalsSaid)
+	}
+}
+
 // A REFUSAL AND A COULD-NOT-TELL BOTH REFUSE, and the log says which.
 func TestARefusalAndACouldNotTellBothRefuse(t *testing.T) {
 	t.Parallel()
@@ -936,6 +964,62 @@ func TestAHandshakeThatSaysNothingIsCut(t *testing.T) {
 	}
 }
 
+// A NAME THAT IS NOT A LEASE KEEPS THE KEY EXCHANGE'S BOUND: only a lease is asked about,
+// so only a lease is given the handshake's longer time, and a stranger who offers a key under
+// any other name and then says nothing holds a handshake slot no longer than one who never
+// asked to authenticate.
+func TestANameThatIsNotALeaseKeepsTheKeyExchangesBound(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, func(c *Config) {
+		c.keyExchange = 500 * time.Millisecond
+		c.HandshakeTimeout = 20 * time.Second
+	})
+
+	// THE SECOND OFFER NEVER COMES: the client's key is refused, and its retry waits.
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+
+	var offers atomic.Int32
+
+	keys := func() ([]ssh.Signer, error) {
+		if offers.Add(1) > 1 {
+			<-hold
+
+			return nil, errors.New("the test ended")
+		}
+
+		return []ssh.Signer{signer}, nil
+	}
+
+	go func() {
+		client, err := ssh.Dial("tcp", g.addr, &ssh.ClientConfig{
+			User:            "not-a-lease",
+			Auth:            []ssh.AuthMethod{ssh.RetryableAuthMethod(ssh.PublicKeysCallback(keys), 2)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			Timeout:         20 * time.Second,
+		})
+		if err == nil {
+			_ = client.Close()
+		}
+	}()
+
+	waitFor(t, "the client's second offer", func() bool { return offers.Load() > 1 })
+
+	start := time.Now()
+
+	waitFor(t, "the handshake to be cut", func() bool { return g.server.inHandshake() == 0 })
+
+	if took := time.Since(start); took > 3*time.Second {
+		t.Errorf("a name that is not a lease held its handshake %v past its offer", took)
+	}
+
+	if n := g.authority.count(); n != 0 {
+		t.Errorf("a name that is not a lease was asked about %d times", n)
+	}
+}
+
 // A TERMINAL WHOSE ADMISSION LAPSES IS ENDED, and its shell did not exit, so no hold ends
 // with it.
 func TestATerminalWhoseAdmissionLapsesIsEnded(t *testing.T) {
@@ -1161,6 +1245,70 @@ func (p *proxy) pass(ctx context.Context, to, from net.Conn, stops func() bool) 
 	}
 
 	<-ctx.Done()
+}
+
+// A CLIENT THAT KEEPS RESIZING WHILE ITS VM IS REACHED CANNOT STOP THE GATEWAY: the library
+// hands a channel's requests over by a blocking send into a buffer of sixteen, so requests
+// nothing reads after a VM could not be reached would leave the connection's goroutines, and
+// a gateway stopping, waiting for good. The gateway's cleanup fails the test if Serve does
+// not return.
+func TestAClientResizingWhileItsVMIsReachedCannotStopTheGateway(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	sent := make(chan struct{})
+	g := startGateway(t, []string{line}, func(c *Config) {
+		terminals, ok := c.Terminals.(*fakeTerminals)
+		if !ok {
+			t.Fatal("the gateway's terminals are not the fake")
+		}
+
+		terminals.err = errors.New("the VM has gone")
+		terminals.during = func() { <-sent }
+	})
+
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	channel, requests, err := client.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go ssh.DiscardRequests(requests)
+
+	if _, err := channel.SendRequest("shell", false, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	resize := ssh.Marshal(struct{ Cols, Rows, Width, Height uint32 }{80, 24, 0, 0})
+
+	for range 40 {
+		if _, err := channel.SendRequest("window-change", false, resize); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	close(sent)
+
+	// THE CONNECTION ENDS once its VM could not be reached.
+	ended := make(chan struct{})
+
+	go func() {
+		defer close(ended)
+
+		//nolint:errcheck // how the connection ended is not what this waits for, only that it did
+		client.Wait()
+	}()
+
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a terminal whose VM could not be reached kept its connection")
+	}
 }
 
 // A CLIENT THAT GOES ENDS NO HOLD: a dropped link says nothing of whether anyone has

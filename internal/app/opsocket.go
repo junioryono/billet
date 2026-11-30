@@ -123,11 +123,19 @@ type operatorLedger interface {
 // operatorServer is what the socket serves.
 type operatorServer struct {
 	jobs  operatorLedger
-	plane *nodeplane.Plane
+	plane operatorPlane
 	log   *slog.Logger
 	// book is the terminals open to each lease's VM, which the SSH gateway shares.
 	book *attachSessions
 }
+
+// operatorPlane is what the operator socket asks of the nodes, through the plane.
+type operatorPlane interface {
+	ReadJobLog(ctx context.Context, nodeName string, spec nodeapi.LogReadSpec) (nodeapi.LogReadResult, error)
+	OpenGuestStream(ctx context.Context, nodeName, leaseID string) (io.ReadWriteCloser, error)
+}
+
+var _ operatorPlane = (*nodeplane.Plane)(nil)
 
 // serveOperator serves the socket until ctx ends. A failure to listen is said and ends
 // only this.

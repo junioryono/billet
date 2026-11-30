@@ -54,4 +54,4 @@ tiers:
 
 ### What it costs
 
-Naming a running job's lease reads its run attempt once for the job's life and the user's key page, which costs the installation nothing; a client that proves it holds a listed key also has the user's permission read, kept a minute. Nothing is read while the installation's budget is down to the reserve scheduling needs. Each terminal is one of the eight streams a node holds open for the control plane, and a VM takes at most four.
+Naming a running job's lease reads its run attempt once for the job's life (a minute's wait when GitHub could not answer it) and the user's key page, which costs the installation nothing; a client that proves it holds a listed key also has the user's permission read, kept a minute. Nothing is read while the installation's budget is down to the reserve scheduling needs. The first attach to a job makes these reads within the handshake's thirty seconds, so when GitHub is slow it can be refused; what was read is kept, and trying again succeeds. Each terminal is one of the eight streams a node holds open for the control plane, and a VM takes at most four.

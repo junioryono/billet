@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +41,9 @@ const (
 	// attemptFor is how long what a run attempt says is kept: for the lease's life in
 	// practice, since the attempt a job ran in never changes. admissionFor is how long an
 	// account's keys and a user's permission are kept, a refusal included, and
-	// couldNotTellFor how long an answer that could not tell is, which a moment may change.
+	// couldNotTellFor how long an answer that could not tell is, which a moment may change;
+	// an attempt that could not tell is kept for admissionFor instead, since a stranger can
+	// ask for it and each ask may be several REST reads.
 	// The ledger's own answers are read afresh every time and never kept: they cost nothing
 	// billet spends elsewhere, and kept they would let names nobody holds push out the
 	// answers that read GitHub.
@@ -62,7 +65,6 @@ type gatewayLedger interface {
 // attachRecords is what the gateway reads of GitHub through a tier's target's App client.
 type attachRecords interface {
 	billetgithub.AttachRecords
-	server.QueueTimes
 	server.RESTHeadroom
 }
 
@@ -97,7 +99,10 @@ type gatewayAuthority struct {
 	flight   singleflight.Group
 	inflight sync.WaitGroup
 
-	mu       sync.Mutex
+	mu sync.Mutex
+	// stopped says wait has begun, after which no read starts: one starting then would not
+	// be joined.
+	stopped  bool
 	attempts map[string]kept[attemptAnswer]
 	keysOf   map[string]kept[[]string]
 	permits  map[string]kept[struct{}]
@@ -131,8 +136,32 @@ func newGatewayAuthority(stop <-chan struct{}, cfg *config.Config, jobs gatewayL
 		permits: map[string]kept[struct{}]{}}
 }
 
-// wait returns once every read in flight has, which a gateway that has stopped asks.
-func (g *gatewayAuthority) wait() { g.inflight.Wait() }
+// errGatewayStopped is the answer to a read asked for once the gateway has stopped.
+var errGatewayStopped = errors.New("the SSH gateway has stopped")
+
+// wait returns once every read in flight has, which a gateway that has stopped asks; no
+// read starts after it is asked.
+func (g *gatewayAuthority) wait() {
+	g.mu.Lock()
+	g.stopped = true
+	g.mu.Unlock()
+
+	g.inflight.Wait()
+}
+
+// begin counts a read in, false once the gateway has stopped.
+func (g *gatewayAuthority) begin() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	if g.stopped {
+		return false
+	}
+
+	g.inflight.Add(1)
+
+	return true
+}
 
 // keptRead answers from m[key] while it holds, and otherwise from one read in flight per
 // key, which looks again first, so two callers missing at once read once. What the read
@@ -147,7 +176,13 @@ func keptRead[T any](ctx context.Context, g *gatewayAuthority, m map[string]kept
 	}
 
 	result := g.flight.DoChan(key, func() (any, error) {
-		g.inflight.Add(1)
+		// COUNTED IN UNDER THE LOCK wait takes, since this runs on a goroutine of its own
+		// that may first be scheduled after wait has begun.
+		if !g.begin() {
+			var zero T
+
+			return zero, errGatewayStopped
+		}
 		defer g.inflight.Done()
 
 		if k, ok := lookupKept(g, m, key); ok {
@@ -228,11 +263,12 @@ func keep[T any](g *gatewayAuthority, m map[string]kept[T], key string, k kept[T
 	m[key] = k
 }
 
-// keepFor is how long an answer is kept: a definite one for long, could-not-tell briefly.
-func keepFor(definite time.Duration) func(error) time.Duration {
+// keepFor is how long an answer is kept: a definite one for definite, could-not-tell for
+// couldNotTell.
+func keepFor(definite, couldNotTell time.Duration) func(error) time.Duration {
 	return func(err error) time.Duration {
 		if err != nil && !errors.Is(err, sshattach.ErrRefused) {
-			return couldNotTellFor
+			return couldNotTell
 		}
 
 		return definite
@@ -253,7 +289,7 @@ func (g *gatewayAuthority) Admit(ctx context.Context, leaseID string) (sshattach
 
 	login := attempt.actor.Login
 
-	keys, err := keptRead(ctx, g, g.keysOf, "keys/"+login, keepFor(admissionFor),
+	keys, err := keptRead(ctx, g, g.keysOf, "keys/"+login, keepFor(admissionFor, couldNotTellFor),
 		func(ctx context.Context) ([]string, error) {
 			keys, err := g.keys.Keys(ctx, login)
 
@@ -293,7 +329,7 @@ func (g *gatewayAuthority) Authorize(ctx context.Context, leaseID string, admiss
 	// WRITE ACCESS NOW, whatever started the run: pull_request_target, issue_comment and
 	// workflow_run run the base repository's code for whoever triggered them, and an
 	// outside contributor typing into a trusted tier's VM is what attach refuses.
-	_, err = keptRead(ctx, g, g.permits, "permit/"+leaseID+"/"+login, keepFor(admissionFor),
+	_, err = keptRead(ctx, g, g.permits, "permit/"+leaseID+"/"+login, keepFor(admissionFor, couldNotTellFor),
 		func(ctx context.Context) (struct{}, error) {
 			if server.InReserve(records, g.now()) {
 				return struct{}{}, errReserve
@@ -349,7 +385,7 @@ func (g *gatewayAuthority) attempt(ctx context.Context, leaseID string) (*alloc.
 		return nil, attemptAnswer{}, err
 	}
 
-	answer, err := keptRead(ctx, g, g.attempts, "attempt/"+leaseID, keepFor(attemptFor),
+	answer, err := keptRead(ctx, g, g.attempts, "attempt/"+leaseID, keepFor(attemptFor, admissionFor),
 		func(ctx context.Context) (attemptAnswer, error) {
 			if server.InReserve(records, g.now()) {
 				return attemptAnswer{}, errReserve
@@ -416,8 +452,10 @@ func readAttempt(ctx context.Context, records attachRecords, job alloc.JobRecord
 }
 
 // runnerAttempt is the attempt of the run the job on this lease's runner ran in: the one the
-// ledger recorded, or, while it has none, GitHub's list of the run's jobs by the runner's
-// name, which settles a job a re-run carried forward to the attempt it really ran in.
+// ledger recorded, or, while it has none, GitHub's record of the job itself, one read
+// whatever the size of its run, which settles a job a re-run carried forward to the attempt
+// it really ran in. A job whose record names another run or another runner is not this
+// lease's.
 func runnerAttempt(ctx context.Context, records attachRecords, job alloc.JobRecord, owner, repository string,
 	runID int64, leaseID string,
 ) (int64, error) {
@@ -425,14 +463,22 @@ func runnerAttempt(ctx context.Context, records attachRecords, job alloc.JobReco
 		return job.Job.RunAttempt, nil
 	}
 
-	jobs, err := records.RunJobs(ctx, owner, repository, runID)
-	if err != nil {
-		return 0, fmt.Errorf("read run %d's jobs: %w", runID, err)
+	jobID, err := strconv.ParseInt(job.Job.JobID, 10, 64)
+	if err != nil || jobID <= 0 {
+		return 0, errors.New("the ledger records no GitHub job for this lease yet")
 	}
 
-	ran, ok := jobs[provider.InstanceName(leaseID)]
-	if !ok || ran.RunAttempt <= 0 {
-		return 0, fmt.Errorf("run %d's jobs do not say which attempt ran on this runner", runID)
+	ran, err := records.WorkflowJob(ctx, owner, repository, jobID)
+
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf("read job %d: %w", jobID, err)
+	case ran.RunID != runID:
+		return 0, refused("GitHub records job %d in run %d, not run %d", jobID, ran.RunID, runID)
+	case ran.RunnerName == "":
+		return 0, fmt.Errorf("GitHub records no runner for job %d yet", jobID)
+	case ran.RunnerName != provider.InstanceName(leaseID):
+		return 0, refused("GitHub records job %d on another runner", jobID)
 	}
 
 	return ran.RunAttempt, nil

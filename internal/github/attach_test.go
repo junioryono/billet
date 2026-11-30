@@ -18,6 +18,14 @@ func attachServer(t *testing.T, attempt, permission string, permissionStatus int
 ) {
 	t.Helper()
 
+	return attachServerWithJob(t, attempt, permission, permissionStatus, secondAttemptsJob)
+}
+
+// attachServerWithJob is attachServer whose job 41 answers jobBody.
+func attachServerWithJob(t *testing.T, attempt, permission string, permissionStatus int, jobBody string,
+) (*runnerGroupPolicyClient, *atomic.Int32) {
+	t.Helper()
+
 	key, _ := testKeyPKCS1(t)
 	var reads atomic.Int32
 	mux := http.NewServeMux()
@@ -25,6 +33,10 @@ func attachServer(t *testing.T, attempt, permission string, permissionStatus int
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprintf(w, `{"token":"installation-secret","expires_at":%q}`,
 			time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	})
+	mux.HandleFunc("GET /repos/acme/api/actions/jobs/41", func(w http.ResponseWriter, _ *http.Request) {
+		reads.Add(1)
+		fmt.Fprint(w, jobBody)
 	})
 	mux.HandleFunc("GET /repos/acme/api/actions/runs/31/attempts/2", func(w http.ResponseWriter, _ *http.Request) {
 		reads.Add(1)
@@ -44,6 +56,56 @@ func attachServer(t *testing.T, attempt, permission string, permissionStatus int
 	t.Cleanup(srv.Close)
 
 	return newRunnerGroupPolicyClient(defaultPolicyBounds, srv.URL, OrganizationTarget("acme"), 11, 22, key), &reads
+}
+
+// Job 41, which ran in the second attempt of run 31 on a billet runner, as GitHub records a
+// job (fields measured 2026-11-30).
+const secondAttemptsJob = `{"id":41,"run_id":31,"run_attempt":2,"status":"in_progress",
+	"runner_name":"billet-0123456789abcdef0123456789abcdef","runner_id":7}`
+
+// A JOB IS READ AS GITHUB RECORDS IT, and one without a runner yet reads with none.
+func TestAWorkflowJobIsReadAsGitHubRecordsIt(t *testing.T) {
+	t.Parallel()
+
+	c, _ := attachServer(t, secondAttempt, `{}`, http.StatusOK)
+
+	got, err := c.WorkflowJob(t.Context(), "acme", "api", 41)
+	if err != nil {
+		t.Fatalf("WorkflowJob: %v", err)
+	}
+
+	want := WorkflowJobRecord{ID: 41, RunID: 31, RunAttempt: 2, RunnerName: "billet-0123456789abcdef0123456789abcdef"}
+	if got != want {
+		t.Fatalf("WorkflowJob = %+v, want %+v", got, want)
+	}
+
+	queued := strings.Replace(secondAttemptsJob, `"billet-0123456789abcdef0123456789abcdef"`, "null", 1)
+	c, _ = attachServerWithJob(t, secondAttempt, `{}`, http.StatusOK, queued)
+
+	got, err = c.WorkflowJob(t.Context(), "acme", "api", 41)
+	if err != nil || got.RunnerName != "" {
+		t.Errorf("a job with no runner read as %+v, %v", got, err)
+	}
+}
+
+// AN INCOMPLETE OR ANOTHER JOB'S RECORD IS REFUSED: an absent attempt read as zero would be
+// no attempt, and another job's would be somebody else's.
+func TestAnIncompleteWorkflowJobIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for name, body := range map[string]string{
+		"no run":       strings.Replace(secondAttemptsJob, `"run_id":31,`, "", 1),
+		"no attempt":   strings.Replace(secondAttemptsJob, `"run_attempt":2,`, "", 1),
+		"no id":        strings.Replace(secondAttemptsJob, `"id":41,`, "", 1),
+		"zero attempt": strings.Replace(secondAttemptsJob, `"run_attempt":2`, `"run_attempt":0`, 1),
+		"another job":  strings.Replace(secondAttemptsJob, `"id":41`, `"id":42`, 1),
+	} {
+		c, _ := attachServerWithJob(t, secondAttempt, `{}`, http.StatusOK, body)
+
+		if _, err := c.WorkflowJob(t.Context(), "acme", "api", 41); err == nil {
+			t.Errorf("%s: read as a record", name)
+		}
+	}
 }
 
 // The second attempt of run 31, as GitHub records one (fields measured 2026-11-30).

@@ -101,6 +101,10 @@ type Config struct {
 	// Recheck is how often an open terminal's admission is asked again: a user whose
 	// access was revoked, or whose key was removed, keeps no terminal past it.
 	Recheck time.Duration
+
+	// keyExchange bounds a connection until it names a lease, keyExchangeTimeout but in a
+	// test.
+	keyExchange time.Duration
 }
 
 // Defaults for a Config field left zero.
@@ -127,6 +131,10 @@ const (
 	// acceptFailuresSaid is how many failed accepts in a row are said at Warn before they
 	// are said at Error.
 	acceptFailuresSaid = 10
+	// refusalsSaid is how many connections turned away at the handshake are said a
+	// minute: a stranger can make one a millisecond, and each said would be a journal line.
+	// The rest are counted, and the count is said when the minute is over.
+	refusalsSaid = 20
 )
 
 // The Permissions extensions the handshake carries the proved identity in.
@@ -153,6 +161,11 @@ type Server struct {
 	// refusals holds why a connection's keys were refused, by its remote address, until
 	// its handshake ends and the reason is logged once.
 	refusals map[string]string
+	// refusalMinute began the minute whose refusals refusalsSaidIn and refusalsUnsaid
+	// count.
+	refusalMinute  time.Time
+	refusalsSaidIn int
+	refusalsUnsaid int
 }
 
 // New builds a gateway.
@@ -171,6 +184,7 @@ func New(cfg Config) (*Server, error) {
 	cfg.MaxPerSource = positiveOr(cfg.MaxPerSource, DefaultMaxPerSource)
 	cfg.HandshakeTimeout = positiveOr(cfg.HandshakeTimeout, DefaultHandshakeTimeout)
 	cfg.Recheck = positiveOr(cfg.Recheck, DefaultRecheck)
+	cfg.keyExchange = positiveOr(cfg.keyExchange, keyExchangeTimeout)
 
 	return &Server{cfg: cfg, bySource: map[string]int{}, perLease: map[string]int{}, refusals: map[string]string{}},
 		nil
@@ -259,15 +273,19 @@ func (s *Server) sshConfig(ctx context.Context, raw net.Conn) *ssh.ServerConfig 
 		// PUBLIC KEYS ONLY: no password, no keyboard-interactive, and never no
 		// authentication at all.
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			extend.Do(func() {
-				if raw != nil {
-					extendErr = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
-				}
-			})
+			// ONLY A NAME WITH A LEASE'S SHAPE IS GIVEN THE HANDSHAKE'S TIME, since only it is
+			// asked about: any other is refused at once and keeps the key exchange's bound.
+			if IsLease(conn.User()) {
+				extend.Do(func() {
+					if raw != nil {
+						extendErr = raw.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
+					}
+				})
 
-			// A CONNECTION WHOSE DEADLINE CANNOT BE SET is one nothing bounds.
-			if extendErr != nil {
-				return nil, errNotAdmitted
+				// A CONNECTION WHOSE DEADLINE CANNOT BE SET is one nothing bounds.
+				if extendErr != nil {
+					return nil, errNotAdmitted
+				}
 			}
 
 			return s.approve(ctx, conn, key)
@@ -410,6 +428,38 @@ func (s *Server) refused(conn ssh.ConnMetadata, why string) {
 	s.refusals[conn.RemoteAddr().String()] = why
 }
 
+// sayRefusal logs a connection turned away at its handshake, refusalsSaid a minute, and
+// how many more there were once the minute is over.
+func (s *Server) sayRefusal(remote, why string) {
+	s.mu.Lock()
+
+	now := time.Now()
+	unsaid := 0
+
+	if now.Sub(s.refusalMinute) >= time.Minute {
+		unsaid = s.refusalsUnsaid
+		s.refusalMinute, s.refusalsSaidIn, s.refusalsUnsaid = now, 0, 0
+	}
+
+	say := s.refusalsSaidIn < refusalsSaid
+	if say {
+		s.refusalsSaidIn++
+	} else {
+		s.refusalsUnsaid++
+	}
+
+	s.mu.Unlock()
+
+	if unsaid > 0 {
+		s.cfg.Log.Info("more SSH connections to the gateway were not admitted than are said", "unsaid", unsaid,
+			"per_minute_said", refusalsSaid)
+	}
+
+	if say {
+		s.cfg.Log.Info("an SSH connection to the gateway was not admitted", "remote", remote, "reason", why)
+	}
+}
+
 func (s *Server) takeRefusal(remote string) string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -499,7 +549,7 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 
 	remote := conn.RemoteAddr().String()
 
-	if err := conn.SetDeadline(time.Now().Add(min(keyExchangeTimeout, s.cfg.HandshakeTimeout))); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(min(s.cfg.keyExchange, s.cfg.HandshakeTimeout))); err != nil {
 		s.endHandshake(source)
 
 		return
@@ -512,12 +562,19 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 
 	if err != nil {
 		if why != "" {
-			s.cfg.Log.Info("an SSH connection to the gateway was not admitted", "remote", remote, "reason", why)
+			s.sayRefusal(remote, why)
 		}
 
 		return
 	}
 	defer sconn.Close()
+
+	// EVERY QUEUE THE LIBRARY FILLS IS READ FROM HERE ON, whatever is decided below: it
+	// hands each request and channel over by a blocking send into a short buffer, and a
+	// send no one reads waits for good, a closed connection notwithstanding, so this
+	// connection's goroutines would never end. Global requests are refused, a port forward
+	// among them.
+	wg.Go(func() { ssh.DiscardRequests(requests) })
 
 	// ONLY WHAT THE HANDSHAKE PROVED: the Permissions the library returns are those of the
 	// key the client signed with, whatever other keys it offered first.
@@ -528,6 +585,7 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 	if !IsLease(id.lease) || id.login == "" || id.key == "" || id.lease != sconn.User() {
 		s.cfg.Log.Error("an SSH connection authenticated without the identity its key was admitted with; closed",
 			"remote", remote)
+		refuseChannels(channels, &wg, ssh.Prohibited, "this connection is closing")
 
 		return
 	}
@@ -535,15 +593,24 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn, source string) {
 	if !s.reserve() {
 		s.cfg.Log.Info("an SSH connection to the gateway was turned away: the gateway holds as many as it may",
 			"lease", id.lease, "login", id.login, "remote", remote)
+		refuseChannels(channels, &wg, ssh.ResourceShortage, "this gateway holds as many terminals as it may")
 
 		return
 	}
 	defer s.release()
 
-	// GLOBAL REQUESTS ARE REFUSED, a port forward among them.
-	wg.Go(func() { ssh.DiscardRequests(requests) })
-
 	s.serveChannels(ctx, conn, id, channels, &wg)
+}
+
+// refuseChannels refuses every channel a connection asks for until it ends.
+func refuseChannels(channels <-chan ssh.NewChannel, wg *sync.WaitGroup, reason ssh.RejectionReason,
+	message string,
+) {
+	wg.Go(func() {
+		for c := range channels {
+			reject(c, reason, message)
+		}
+	})
 }
 
 // identity is what one authenticated connection proved.
@@ -610,6 +677,8 @@ func (s *Server) serveChannels(ctx context.Context, conn net.Conn, id identity, 
 	for {
 		select {
 		case <-ctx.Done():
+			refuseChannels(channels, wg, ssh.ConnectionFailed, "this gateway is stopping")
+
 			return
 		case newChannel, ok := <-channels:
 			if !ok {
@@ -623,11 +692,7 @@ func (s *Server) serveChannels(ctx context.Context, conn net.Conn, id identity, 
 				reject(newChannel, ssh.ResourceShortage, "this job's VM has as many terminals open as it may")
 			default:
 				// REFUSED FROM HERE ON, while the terminal runs: one a connection.
-				wg.Go(func() {
-					for other := range channels {
-						reject(other, ssh.ResourceShortage, "one terminal a connection")
-					}
-				})
+				refuseChannels(channels, wg, ssh.ResourceShortage, "one terminal a connection")
 
 				s.serveSession(ctx, conn, id, newChannel, wg)
 				s.giveLease(id.lease)
@@ -652,48 +717,27 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 	}
 	defer channel.Close()
 
-	var (
-		size  window
-		shell *ssh.Request
-	)
+	terminal := newTerminalRequests()
 
-	for shell == nil {
-		var (
-			req *ssh.Request
-			ok  bool
-		)
+	// ONE READER OWNS THE CHANNEL'S REQUESTS FROM HERE UNTIL THEY END, whichever way this
+	// returns: the library hands each one over by a blocking send into a short buffer, so a
+	// client that keeps resizing its window while its VM is reached, or after it could not
+	// be, would otherwise stop the connection's every goroutine for good.
+	wg.Go(func() { terminal.serve(requests) })
 
-		// THE HANDSHAKE'S DEADLINE STILL HOLDS the connection, so a client that asks for
-		// nothing is closed by it.
-		select {
-		case <-ctx.Done():
-			return
-		case req, ok = <-requests:
-			if !ok {
-				return
-			}
-		}
+	var shell *ssh.Request
 
-		switch req.Type {
-		case "pty-req":
-			w, parsed := parsePty(req.Payload)
-			if parsed {
-				size = w
-			}
-
-			replyTo(req, parsed)
-		case "window-change":
-			if w, parsed := parseWindow(req.Payload); parsed {
-				size = w
-			}
-		case "shell":
-			shell = req
-		default:
-			// EXEC, A SUBSYSTEM (sftp), AN ENVIRONMENT, X11 OR AN AGENT: the gateway opens a
-			// terminal and nothing else.
-			replyTo(req, false)
-		}
+	// THE HANDSHAKE'S DEADLINE STILL HOLDS the connection, so a client that asks for nothing
+	// is closed by it.
+	select {
+	case <-ctx.Done():
+		return
+	case <-terminal.ended:
+		return
+	case shell = <-terminal.shell:
 	}
+
+	size := terminal.size()
 
 	// THE OPENING HAS A DEADLINE OF ITS OWN: reaching the guest's bound, and then noticeWait
 	// for the shell's answer and any notice, so a client that withholds its window or stops
@@ -745,7 +789,7 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 		"tier", id.tier, "login", id.login, "github_user_id", id.userID, "key", keyFingerprint(id.key),
 		"remote", id.remote, "session", id.session)
 
-	exited := s.bridge(ctx, id, conn, channel, requests, guest, size, wg)
+	exited := s.bridge(ctx, id, conn, channel, terminal, guest, size, wg)
 
 	s.cfg.Log.Info("a GitHub user's terminal in a job's VM ended", "lease", id.lease, "login", id.login,
 		"session", id.session, "duration", time.Since(began).Round(time.Second), "shell_exited", exited)
@@ -753,6 +797,85 @@ func (s *Server) serveSession(ctx context.Context, conn net.Conn, id identity, n
 	// THE SERVER'S OWN CONTEXT: Sessions tells a controller stopping from a shell that
 	// exited, and bounds its own write.
 	s.cfg.Sessions.Ended(ctx, id.lease, exited)
+}
+
+// terminalRequests reads a session channel's requests for as long as it has any: a pty's
+// and a window's size, the one shell, and a refusal for everything else, exec, a
+// subsystem (sftp), an environment, X11, an agent and a second shell among them.
+type terminalRequests struct {
+	mu     sync.Mutex
+	window window
+
+	// shell is the shell request, once; resized the newest window after it; ended is
+	// closed when the channel has no more requests.
+	shell   chan *ssh.Request
+	resized chan window
+	ended   chan struct{}
+}
+
+func newTerminalRequests() *terminalRequests {
+	return &terminalRequests{shell: make(chan *ssh.Request, 1), resized: make(chan window, 1),
+		ended: make(chan struct{})}
+}
+
+// size is the window the client asked for before its shell.
+func (t *terminalRequests) size() window {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	return t.window
+}
+
+// serve reads requests until they end, never waiting on whoever reads what it hands on.
+func (t *terminalRequests) serve(requests <-chan *ssh.Request) {
+	defer close(t.ended)
+
+	shelled := false
+
+	for req := range requests {
+		switch {
+		case req.Type == "pty-req" && !shelled:
+			w, parsed := parsePty(req.Payload)
+			if parsed {
+				t.setWindow(w)
+			}
+
+			replyTo(req, parsed)
+		case req.Type == "window-change":
+			w, parsed := parseWindow(req.Payload)
+
+			switch {
+			case !parsed:
+			case shelled:
+				t.resize(w)
+			default:
+				t.setWindow(w)
+			}
+		case req.Type == "shell" && !shelled:
+			shelled = true
+			t.shell <- req
+		default:
+			replyTo(req, false)
+		}
+	}
+}
+
+func (t *terminalRequests) setWindow(w window) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.window = w
+}
+
+// resize hands on the newest window, replacing one not yet taken. serve is its only
+// sender, so the second send always finds room.
+func (t *terminalRequests) resize(w window) {
+	select {
+	case <-t.resized:
+	default:
+	}
+
+	t.resized <- w
 }
 
 func replyTo(req *ssh.Request, ok bool) {
@@ -798,7 +921,7 @@ func keyFingerprint(encoded string) string {
 // is told, after its shell's status), and then the connection. The goroutines it starts
 // end with the connection.
 func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel ssh.Channel,
-	requests <-chan *ssh.Request, guest io.ReadWriteCloser, size window, wg *sync.WaitGroup,
+	terminal *terminalRequests, guest io.ReadWriteCloser, size window, wg *sync.WaitGroup,
 ) bool {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -850,22 +973,25 @@ func (s *Server) bridge(ctx context.Context, id identity, conn net.Conn, channel
 		}
 	})
 
-	// THE CLIENT'S REQUESTS: a window that changes is a resize frame, and everything else
-	// is refused, a second shell among them. Their end is the channel's.
+	// THE CLIENT'S WINDOW, as resize frames: the newest size, since one a client sent while
+	// another was being written is already out of date. Its requests' end is the channel's.
 	wg.Go(func() {
-		for req := range requests {
-			if req.Type == "window-change" {
-				if w, ok := parseWindow(req.Payload); ok && write(relay.KindResize, relay.ResizePayload(w.rows, w.cols)) != nil {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-terminal.ended:
+				cancel()
+
+				return
+			case w := <-terminal.resized:
+				if write(relay.KindResize, relay.ResizePayload(w.rows, w.cols)) != nil {
 					cancel()
+
+					return
 				}
-
-				continue
 			}
-
-			replyTo(req, false)
 		}
-
-		cancel()
 	})
 
 	// THE ADMISSION, AGAIN, on its own clock: revoked access, a removed key or an answer

@@ -20,13 +20,14 @@ import (
 // `organization_self_hosted_runners: write`), so a read that needs more fails here (#744).
 // Reads only: it creates no scale set and starts nothing.
 //
-// BILLET_LIVE_SSH_REPOSITORY names a repository the App is installed on, and
-// BILLET_LIVE_SSH_RUN a run of it whose first attempt a person triggered. The report
-// under BILLET_LIVE_REPORT_DIR records what GitHub answered.
+// BILLET_LIVE_SSH_REPOSITORY names a repository the App is installed on,
+// BILLET_LIVE_SSH_RUN a run of it whose first attempt a person triggered, and
+// BILLET_LIVE_SSH_JOB one of that run's jobs. The report under BILLET_LIVE_REPORT_DIR
+// records what GitHub answered.
 //
 //	BILLET_LIVE_ORG=org BILLET_LIVE_APP_ID=1 BILLET_LIVE_INSTALLATION_ID=2 \
 //	BILLET_LIVE_APP_KEY=/path/key.pem BILLET_LIVE_SSH_REPOSITORY=org/jobs \
-//	BILLET_LIVE_SSH_RUN=123 BILLET_LIVE_REPORT_DIR=/tmp/ssh \
+//	BILLET_LIVE_SSH_RUN=123 BILLET_LIVE_SSH_JOB=456 BILLET_LIVE_REPORT_DIR=/tmp/ssh \
 //	go test ./internal/integration/ -run TestLiveSSHAttachReads -v -count=1
 func TestLiveSSHAttachReads(t *testing.T) {
 	if os.Getenv("BILLET_LIVE_SSH_RUN") == "" {
@@ -45,7 +46,26 @@ func TestLiveSSHAttachReads(t *testing.T) {
 		t.Fatalf("BILLET_LIVE_SSH_RUN: %v", err)
 	}
 
+	jobID, err := strconv.ParseInt(required(t, "BILLET_LIVE_SSH_JOB"), 10, 64)
+	if err != nil {
+		t.Fatalf("BILLET_LIVE_SSH_JOB: %v", err)
+	}
+
 	report := map[string]any{"measured": time.Now().UTC().Format(time.RFC3339)}
+
+	// THE JOB'S OWN RECORD, with actions: read: its run, its attempt and its runner.
+	job, err := client.WorkflowJob(probeCtx(t), owner, repository, jobID)
+	if err != nil {
+		t.Fatalf("the App could not read job %d: %v", jobID, err)
+	}
+
+	report["job"] = map[string]any{"run_matches": job.RunID == runID, "run_attempt": job.RunAttempt,
+		"runner_named": job.RunnerName != ""}
+
+	if job.RunID != runID || job.RunAttempt != 1 {
+		t.Errorf("job %d reads as attempt %d of run %d, want attempt 1 of run %d", jobID, job.RunAttempt, job.RunID,
+			runID)
+	}
 
 	attempt, err := client.RunAttempt(probeCtx(t), owner, repository, runID, 1)
 	if err != nil {
