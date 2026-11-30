@@ -20,7 +20,7 @@ billet init --repository you/your-repo --accept-shared-kernel --config ~/billet.
 
 ## What the file says
 
-On a 16-vCPU, 32 GiB machine:
+On the 16-vCPU, 31 GiB machine this was walked on:
 
 ```yaml
 server:

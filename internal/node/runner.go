@@ -71,7 +71,7 @@ type wireVersioned interface {
 // privatePoolValidator is a registration source that mints in this process, and
 // so proves a container pool private itself (ADR-034).
 type privatePoolValidator interface {
-	ValidatePrivatePool(ctx context.Context, tier, group string) error
+	ValidatePrivatePool(ctx context.Context, tier, group string, scaleSetID int) error
 }
 
 // Set is the part of a scale set this package needs.
@@ -460,7 +460,7 @@ func (r *Runner) Launch(
 	// below VersionPrivatePool, or where the version cannot be told, this node
 	// refuses before anything is minted.
 	if trust == provider.TrustUntrusted && r.provider.Kind() == config.ProviderDocker {
-		if err := r.privatePoolMinted(ctx, tier.Label, tier.RunnerGroup); err != nil {
+		if err := r.privatePoolMintable(tier.Label); err != nil {
 			return err
 		}
 	}
@@ -513,6 +513,20 @@ func (r *Runner) Launch(
 	setID, err := r.scaleSetID(ctx, tier)
 	if err != nil {
 		return err
+	}
+
+	// A LOCAL SOURCE PROVES THE POOL ITSELF, for the scale set this registration
+	// joins, whenever a container may serve the tier, wherever this lease landed;
+	// across the wire the plane proves it at the mint.
+	if trust == provider.TrustUntrusted && slices.Contains(lease.Providers, config.ProviderDocker) {
+		if local, ok := r.jit.(privatePoolValidator); ok {
+			if _, remote := r.jit.(wireVersioned); !remote {
+				if err := local.ValidatePrivatePool(ctx, tier.Label, tier.RunnerGroup, setID); err != nil {
+					return fmt.Errorf("node: tier %q runs untrusted work in a container, and its pool is not "+
+						"proved private: %w", tier.Label, err)
+				}
+			}
+		}
 	}
 
 	// NAMED AFTER THE LEASE, which is unique and already exists.
@@ -2039,11 +2053,12 @@ func guestCachesFor(spec *config.CacheSpec) []provider.GuestCache {
 	return caches
 }
 
-// privatePoolMinted refuses unless the registration this launch is about to ask
-// for will be minted only for a pool GitHub proves private: by a plane at
-// VersionPrivatePool or later, which proves it before every mint, or by a local
-// source that proves it here.
-func (r *Runner) privatePoolMinted(ctx context.Context, label, group string) error {
+// privatePoolMintable refuses, before anything is bound or minted, unless the
+// registration this launch will ask for can be minted only for a pool GitHub
+// proves private: by a plane at VersionPrivatePool or later, which proves it
+// before every mint, or by a local source, which proves it once the scale set is
+// known.
+func (r *Runner) privatePoolMintable(label string) error {
 	switch source := r.jit.(type) {
 	case wireVersioned:
 		if v := source.WireVersion(); v < nodeapi.VersionPrivatePool {
@@ -2054,11 +2069,6 @@ func (r *Runner) privatePoolMinted(ctx context.Context, label, group string) err
 
 		return nil
 	case privatePoolValidator:
-		if err := source.ValidatePrivatePool(ctx, label, group); err != nil {
-			return fmt.Errorf("node: tier %q runs untrusted work in a container, and its pool is not "+
-				"proved private: %w", label, err)
-		}
-
 		return nil
 	default:
 		return fmt.Errorf("node: tier %q runs untrusted work in a container, and nothing here can "+

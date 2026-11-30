@@ -211,6 +211,14 @@ func (p *plane) route(w http.ResponseWriter, r *http.Request) {
 		exists := p.exists
 		p.mu.Unlock()
 
+		// A SCALE SET READ BY ITS ID is one object, as GitHub answers it (the
+		// private-pool proof reads its runnerGroupId, ADR-034); a search is a list.
+		if exists && strings.HasSuffix(path, fmt.Sprintf("/runnerscalesets/%d", p.setID)) {
+			fakeactions.WriteJSON(p.t, w, p.scaleSet())
+
+			return
+		}
+
 		if !exists {
 			fakeactions.WriteJSON(p.t, w, fakeactions.ListJSON())
 

@@ -47,7 +47,7 @@ type trustedRunnerGroupValidator interface {
 // privatePoolValidator proves GitHub keeps public repositories out of an
 // untrusted pool a container may serve.
 type privatePoolValidator interface {
-	ValidatePrivatePool(ctx context.Context, group string) error
+	ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error
 }
 
 // Server is billet's control plane: one listener per tier, one shared capacity
@@ -691,19 +691,6 @@ func (s *Server) reconcile(ctx context.Context) (map[string]*ScaleSet, map[strin
 			}
 		}
 
-		// AN UNTRUSTED POOL A CONTAINER MAY SERVE is proved private before the
-		// scale set is advertised, and again before every registration (ADR-034).
-		if config.SharesHostKernel(*t) {
-			validator, ok := prov.(privatePoolValidator)
-			if !ok {
-				return nil, nil, fmt.Errorf("server: tier %s is untrusted on docker, but its provisioner "+
-					"cannot verify that GitHub keeps public repositories out of its pool", t.Label)
-			}
-			if err := validator.ValidatePrivatePool(ctx, t.RunnerGroup); err != nil {
-				return nil, nil, fmt.Errorf("server: refuse untrusted docker tier %s: %w", t.Label, err)
-			}
-		}
-
 		set, err := prov.EnsureScaleSet(ctx, t.ScaleSetName(), t.RunnerGroup, []string{t.ScaleSetName()})
 		if err != nil {
 			return nil, nil, fmt.Errorf("server: reconcile scale set for tier %s: %w", t.Label, err)
@@ -711,6 +698,21 @@ func (s *Server) reconcile(ctx context.Context) (map[string]*ScaleSet, map[strin
 
 		if set == nil {
 			return nil, nil, fmt.Errorf("server: no scale set for tier %s and no error explaining why", t.Label)
+		}
+
+		// AN UNTRUSTED POOL A CONTAINER MAY SERVE is proved private before its
+		// session opens, and so before anything is advertised, and again before
+		// every registration (ADR-034): for the group the scale set is in, which
+		// the set's own record names, so a renamed group cannot answer for it.
+		if config.SharesHostKernel(*t) {
+			validator, ok := prov.(privatePoolValidator)
+			if !ok {
+				return nil, nil, fmt.Errorf("server: tier %s is untrusted on docker, but its provisioner "+
+					"cannot verify that GitHub keeps public repositories out of its pool", t.Label)
+			}
+			if err := validator.ValidatePrivatePool(ctx, t.RunnerGroup, set.ID); err != nil {
+				return nil, nil, fmt.Errorf("server: refuse untrusted docker tier %s: %w", t.Label, err)
+			}
 		}
 
 		sets[t.Label] = set

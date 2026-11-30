@@ -21,7 +21,7 @@ func (w *wireJIT) WireVersion() int { return w.wire }
 // unprovenJIT mints locally and cannot prove a pool private.
 type unprovenJIT struct{ fakeJIT }
 
-func (*unprovenJIT) ValidatePrivatePool(context.Context, string, string) error {
+func (*unprovenJIT) ValidatePrivatePool(context.Context, string, string, int) error {
 	return errors.New("runner group 1 allows public repositories")
 }
 

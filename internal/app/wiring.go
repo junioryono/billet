@@ -128,7 +128,7 @@ var (
 	// WITHOUT IT AN UNTRUSTED DOCKER TIER IS REFUSED at startup and at every
 	// registration, both of which assert the method on these two (ADR-034).
 	_ interface {
-		ValidatePrivatePool(ctx context.Context, group string) error
+		ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error
 	} = Provisioner{}
 	_ interface {
 		ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error
@@ -210,8 +210,8 @@ func (p Provisioner) ValidateTrustedRunnerGroup(ctx context.Context, group strin
 }
 
 // ValidatePrivatePool proves GitHub keeps public repositories out of a pool.
-func (p Provisioner) ValidatePrivatePool(ctx context.Context, group string) error {
-	return p.Client.ValidatePrivatePool(ctx, group, 0)
+func (p Provisioner) ValidatePrivatePool(ctx context.Context, group string, scaleSetID int) error {
+	return p.Client.ValidatePrivatePool(ctx, group, scaleSetID)
 }
 
 // JITSource adapts the client to what the node needs to mint registrations.
@@ -368,8 +368,8 @@ func (j JITSource) ValidateTrustedRunnerGroup(ctx context.Context, _ string, gro
 
 // ValidatePrivatePool proves, immediately before local minting, that GitHub keeps
 // public repositories out of an untrusted container pool (ADR-034).
-func (j JITSource) ValidatePrivatePool(ctx context.Context, _ string, group string) error {
-	return j.Client.ValidatePrivatePool(ctx, group, 0)
+func (j JITSource) ValidatePrivatePool(ctx context.Context, _ string, group string, scaleSetID int) error {
+	return j.Client.ValidatePrivatePool(ctx, group, scaleSetID)
 }
 
 // NodeJIT is the same source, shaped for the node wire.

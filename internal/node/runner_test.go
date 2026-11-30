@@ -1355,7 +1355,7 @@ func (f *fakeJIT) ValidateTrustedRunnerGroup(context.Context, string, string, []
 
 // ValidatePrivatePool proves a container pool private, as a local source does
 // before it mints for an untrusted docker tier (ADR-034).
-func (f *fakeJIT) ValidatePrivatePool(context.Context, string, string) error { return nil }
+func (f *fakeJIT) ValidatePrivatePool(context.Context, string, string, int) error { return nil }
 
 func (f *fakeJIT) JITConfig(_ context.Context, _ int, name, _ string) (Registration, error) {
 	f.names = append(f.names, name)

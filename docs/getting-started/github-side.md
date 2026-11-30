@@ -12,7 +12,7 @@ It prints a link to open in your browser (on a remote machine, add `--port 8765`
 
 1. **Confirm access**, when GitHub asks you to re-authenticate. Creating an App is a sensitive action. **After you confirm, GitHub may show an empty "Create GitHub App" form saying it did not find a manifest: open billet's link again**, and this time it goes straight through.
 2. **A name for the App.** Any name nobody on GitHub has used, such as `billet-your-org`. Then **Create GitHub App**.
-3. **Install.** For an organization, **All repositories** is fine: the App can do nothing with a repository but register runners. For a repository, choose **Only select repositories** and pick that one repository, because a repository's App holds `administration: write` on whatever it is installed on.
+3. **Install.** For an organization, **All repositories** is fine: the App registers runners, and reads a run's records, logs and artifacts (`actions: read`, below), on whatever it is installed on, and nothing else of a repository. For a repository, choose **Only select repositories** and pick that one repository, because a repository's App holds `administration: write` on whatever it is installed on.
 
 Back in the terminal, the command confirms the installation with GitHub and says where it saved the App's private key. **That key is issued once.** GitHub cannot reissue it, and billet will not overwrite it; back it up with the rest of the deployment ([Backup and restore](../operating/backup-restore-recover.md)).
 
@@ -23,7 +23,7 @@ Back in the terminal, the command confirms the installation with GitHub and says
 | an organization | metadata (read), organization self-hosted runners (read and write), actions (read) |
 | a repository | metadata (read), administration (read and write), actions (read) |
 
-There is no Contents permission: billet cannot read your code. `actions: read` lets it read a run's branch and event, which it needs to decide what a job may publish to a cache. A repository's App needs `administration` because it is the only permission GitHub offers for registering a repository's runners; billet uses it for that and nothing else.
+There is no Contents permission, so billet cannot read your repositories' code. `actions: read` lets it read a run's branch and event, which it needs to decide what a job may publish to a cache; the same permission reaches a run's logs and artifacts, which hold whatever a job printed or uploaded. A repository's App needs `administration` because it is the only permission GitHub offers for registering a repository's runners; billet uses it for that and nothing else.
 
 ## Where the runners appear
 
