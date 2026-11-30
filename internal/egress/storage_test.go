@@ -356,6 +356,17 @@ func mustCarryNoStorage(t *testing.T, f *fakeNft, h *Host, needle string) {
 		t.Fatalf("on a guard that no longer proves it, the guest's rules went back with the storage mark:\n%s", script)
 	}
 
+	// REFUSED BY THE GUEST'S OWN RULES, ahead of its list and the host's addresses,
+	// whatever the guard now holds.
+	refuse := "ip daddr { 10.20.0.0/24 } ip daddr != 127.0.0.0/8 tcp dport { " + StoragePorts + " } goto deny_" + guestKey
+	at, list := strings.Index(script, refuse), strings.Index(script, "ip daddr @cidr_"+guestKey+" accept")
+	gateway := strings.Index(script, "ip daddr 127.0.0.1 accept")
+
+	if at < 0 || list < 0 || at > list || (gateway >= 0 && at > gateway) {
+		t.Fatalf("the storage network is not refused ahead of every accept (at %d, list %d, gateway %d):\n%s",
+			at, list, gateway, script)
+	}
+
 	file, err := h.readFile(guestKey)
 	if err != nil || !slices.Equal(file.Storage, []string{"10.20.0.0/24"}) {
 		t.Fatalf("the guest's file keeps storage %v, %v; want 10.20.0.0/24", file.Storage, err)
@@ -493,6 +504,32 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 		"an accept before the unmarked drop": func(f *fakeNft) {
 			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[{"match":{"op":"==","left":{"meta":`+
 				`{"key":"iifname"}},"right":"@guest_ifaces"}},{"accept":null}]}}`, unmarkedRule, establishedRule, storageRule)
+		},
+		// A BASE CHAIN'S RETURN IS ITS POLICY, ACCEPT; a statement billet does not read
+		// may be a verdict too.
+		"a return before the unmarked drop": func(f *fakeNft) {
+			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[{"match":{"op":"in","left":{"ct":{"key":"state"}},`+
+				`"right":["established","related"]}},{"return":null}]}}`, unmarkedRule, establishedRule, storageRule)
+		},
+		"a statement billet cannot read before the unmarked drop": func(f *fakeNft) {
+			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[{"vmap":{"key":{"ct":{"key":"state"}},`+
+				`"data":{"set":[["established",{"accept":null}]]}}}]}}`, unmarkedRule, establishedRule, storageRule)
+		},
+		"an iptables rule before the unmarked drop": func(f *fakeNft) {
+			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[{"xt":{"type":"target","name":"ACCEPT"}}]}}`,
+				unmarkedRule, establishedRule, storageRule)
+		},
+		// ITS EXCLUSIONS ARE THE GUEST NETWORKS': one the storage rule does not share,
+		// or one that holds a whole storage network, exempts daemons from the drop.
+		"an unmarked drop excluding the storage network": func(f *fakeNft) {
+			f.guardForward = guardOf(guardRule0, strings.Replace(unmarkedRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`,
+				`{"prefix":{"addr":"172.31.0.0","len":24}},{"prefix":{"addr":"10.20.0.0","len":24}}`, 1), establishedRule,
+				strings.Replace(storageRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`,
+					`{"prefix":{"addr":"172.31.0.0","len":24}},{"prefix":{"addr":"10.20.0.0","len":24}}`, 1))
+		},
+		"an unmarked drop excluding what the storage rule does not": func(f *fakeNft) {
+			f.guardForward = guardForwardOf(strings.Replace(unmarkedRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`,
+				`{"prefix":{"addr":"172.31.0.0","len":24}},{"prefix":{"addr":"10.20.0.128","len":25}}`, 1))
 		},
 		"a jump before the unmarked drop": func(f *fakeNft) {
 			f.guardForward = guardOf(guardRule0, `{"rule":{"expr":[{"jump":{"target":"elsewhere"}}]}}`, unmarkedRule,

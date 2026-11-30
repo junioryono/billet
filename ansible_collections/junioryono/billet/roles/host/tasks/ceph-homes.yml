@@ -183,21 +183,24 @@
 # AN IDENTITY THAT IS THERE ALREADY HOLDS THESE HOMES' KEYS ALREADY, OR IT IS LEFT
 # ALONE: setting its caps would hand them to whoever holds its key. Naming the volume
 # and the group is not enough (an operator's identity confined to `getpath` there
-# names both); it must already read every home key of this volume's group (the mon's
-# entity prefix) and authorize only those (the mgr's auth_id prefix), which only the
-# provisioning identity carries, so setting its caps narrows or completes what it has
-# and gives its key nothing it could not take.
+# names both), and neither are the two prefixes on other commands (an `auth rm` or a
+# `deauthorize` confined to them reads no key); it must already hold the two grants
+# that read and mint these homes' keys, word for word as the role writes them: `auth
+# get` on the mon by entity prefix, and `fs subvolume authorize` on the mgr by
+# auth_id prefix, each ended where its cap ends. Setting its caps then narrows or
+# completes what it has and gives its key nothing it could not already take.
 - name: Require an existing provisioning identity to hold these homes' keys already
   ansible.builtin.assert:
     that:
-      # THE WHOLE PREFIX, ended where its cap ends: a longer one is narrower, and
-      # setting these caps would widen it.
       - >-
         billet_homes_existing.rc == 2 or
-        (billet_homes_existing.stdout is search(('entity prefix client.billet-home-' ~ billet_homes_fs ~ '-' ~
+        (billet_homes_existing.stdout is search((
+          'allow command \\"auth get\\" with entity prefix client.billet-home-' ~ billet_homes_fs ~ '-' ~
           billet_homes_group ~ '-') | regex_escape ~ '[\\\\",]') and
-         billet_homes_existing.stdout is search(('auth_id prefix billet-home-' ~ billet_homes_fs ~ '-' ~
-          billet_homes_group ~ '-') | regex_escape ~ '[\\\\",]'))
+         billet_homes_existing.stdout is search((
+          'allow command \\"fs subvolume authorize\\" with vol_name=' ~ billet_homes_fs ~ ' group_name=' ~
+          billet_homes_group ~ ' auth_id prefix billet-home-' ~ billet_homes_fs ~ '-' ~ billet_homes_group ~ '-') |
+          regex_escape ~ '[\\\\",]'))
     fail_msg: >-
       client.{{ billet_homes_user }} exists and does not already hold the keys of the homes in volume
       {{ billet_homes_fs }}, group {{ billet_homes_group }}, so its caps are not changed: name an identity of this

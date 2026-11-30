@@ -41,14 +41,15 @@ func checkStorageGuard(ctx context.Context, run runFunc, storage []netip.Prefix,
 			return fmt.Errorf("egress: the host role's guest firewall chain %s could not be read: %w", chain, err)
 		}
 
-		if !slices.ContainsFunc(rules, func(r guardRule) bool { return r.admitsStorage(guestNet) }) {
+		admit := slices.IndexFunc(rules, func(r guardRule) bool { return r.admitsStorage(guestNet) })
+		if admit < 0 {
 			return fmt.Errorf("egress: the host role's guest firewall chain %s has no rule %q that admits the "+
 				"storage mark to the storage network and not to %s, so a guest's storage traffic would be dropped "+
 				"or reach another guest; set node.ceph.homes.public_network in billet_config and converge the "+
 				"host with the collection from this release", chain, StorageRuleComment, guestNet)
 		}
 
-		if chain == "forward" && !unmarkedDroppedFirst(rules) {
+		if chain == "forward" && !unmarkedDroppedFirst(rules, storage, rules[admit].excluded) {
 			return fmt.Errorf("egress: the host role's guest firewall chain forward does not drop all unmarked "+
 				"storage traffic (%q) before a rule that accepts, so a guest could pass on another guest's storage "+
 				"connection; converge the host with the collection from this release", StorageUnmarkedComment)
@@ -91,7 +92,9 @@ type guardRule struct {
 	// unread is anything else the rule matches or does: an interface other than the
 	// guard's set of guest interfaces, a narrower port match, a connection's state.
 	unread bool
-	// passes is a verdict that can let a packet on: accept, jump or goto.
+	// passes is a verdict that can let a packet on: accept, jump, goto, return (a base
+	// chain's return is its policy, accept), a verdict map, or anything billet does
+	// not read, which may be one.
 	accept, passes, drops bool
 }
 
@@ -105,17 +108,29 @@ func (r guardRule) admitsStorage(guestNet netip.Prefix) bool {
 // dropsUnmarked answers whether r is the whole drop of unmarked storage traffic:
 // the mark unequal, @storage_v4, every storage port, a drop, and nothing else that
 // narrows it, since a restriction (a connection's state, one interface) is traffic
-// it lets past.
-func (r guardRule) dropsUnmarked() bool {
-	return r.comment == StorageUnmarkedComment && r.markNe && r.inSet && r.ports && r.drops &&
-		!r.unread && !r.passes
+// it lets past. ITS EXCLUSIONS ARE THE GUEST NETWORKS': each one the storage rule
+// excludes too (guests), and none the whole of a storage network, which would exempt
+// that network's daemons from the drop.
+func (r guardRule) dropsUnmarked(storage []netip.Prefix, guests []interval) bool {
+	if r.comment != StorageUnmarkedComment || !r.markNe || !r.inSet || !r.ports || !r.drops || r.unread || r.passes {
+		return false
+	}
+
+	for _, iv := range r.excluded {
+		if !slices.ContainsFunc(guests, func(g interval) bool { return g.holds(iv) }) ||
+			slices.ContainsFunc(storage, iv.covers) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // unmarkedDroppedFirst answers whether rules drop unmarked storage traffic before
 // any rule could let a packet on.
-func unmarkedDroppedFirst(rules []guardRule) bool {
+func unmarkedDroppedFirst(rules []guardRule, storage []netip.Prefix, guests []interval) bool {
 	for _, r := range rules {
-		if r.dropsUnmarked() {
+		if r.dropsUnmarked(storage, guests) {
 			return true
 		}
 
@@ -169,7 +184,7 @@ func guardRules(out []byte) ([]guardRule, error) {
 
 		for _, e := range r.Expr {
 			if len(e) != 1 {
-				rule.unread = true
+				rule.unread, rule.passes = true, true
 
 				continue
 			}
@@ -178,11 +193,11 @@ func guardRules(out []byte) ([]guardRule, error) {
 				switch kind {
 				case "accept":
 					rule.accept, rule.passes = true, true
-				case "jump", "goto":
+				case "jump", "goto", "return", "vmap", "queue":
 					rule.passes = true
-				case "drop":
+				case "drop", "reject":
 					rule.drops = true
-				case "counter":
+				case "counter", "limit", "log":
 				case "match":
 					var m guardMatch
 					if err := json.Unmarshal(body, &m); err != nil {
@@ -193,7 +208,7 @@ func guardRules(out []byte) ([]guardRule, error) {
 						return nil, err
 					}
 				default:
-					rule.unread = true
+					rule.unread, rule.passes = true, true
 				}
 			}
 		}
@@ -352,7 +367,12 @@ type interval struct{ first, last netip.Addr }
 func (iv interval) covers(p netip.Prefix) bool {
 	p = p.Masked()
 
-	return iv.first.Compare(p.Addr()) <= 0 && lastOf(p).Compare(iv.last) <= 0
+	return iv.holds(interval{p.Addr(), lastOf(p)})
+}
+
+// holds answers whether every address of o is in iv.
+func (iv interval) holds(o interval) bool {
+	return iv.first.Compare(o.first) <= 0 && o.last.Compare(iv.last) <= 0
 }
 
 // lastOf is the last address of an IPv4 prefix.

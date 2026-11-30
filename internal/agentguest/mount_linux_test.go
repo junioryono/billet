@@ -122,68 +122,146 @@ func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 	}
 }
 
-// EVERY MOUNT NAMESPACE IS READ, ONCE: a home's mount copied into a sandbox's
-// namespace is found, a process that ended while it was read is passed over, and one
-// that cannot be read is could-not-tell.
+// EVERY MOUNT NAMESPACE IS READ, ONCE, FROM A THREAD THAT SEES ALL OF IT: a home's
+// mount copied into a sandbox's namespace is found, a thread that ended while it was
+// read is passed over, and one that cannot be read, a namespace only a chrooted thread
+// is in, and one only a handle or a bind mount holds are could-not-tell.
 func TestEveryMountNamespaceIsReadOnce(t *testing.T) {
 	t.Parallel()
 
-	proc := t.TempDir()
-	write := func(name, body string) {
-		t.Helper()
-
-		if err := os.MkdirAll(filepath.Dir(filepath.Join(proc, name)), 0o700); err != nil {
-			t.Fatal(err)
-		}
-
-		if err := os.WriteFile(filepath.Join(proc, name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	const host = "22 1 0:21 / /proc rw - proc proc rw\n"
 
-	write("1/ns/mnt", "")
-	write("1/mountinfo", host)
-	// THE SAME NAMESPACE, read once: its table is not read again.
-	if err := os.MkdirAll(filepath.Join(proc, "2", "ns"), 0o700); err != nil {
-		t.Fatal(err)
+	type thread struct{ pid, tid, ns, root, mounts string }
+
+	build := func(t *testing.T, threads []thread, handles map[string]string) string {
+		t.Helper()
+
+		proc := t.TempDir()
+		ns := map[string]string{}
+		inode := map[string]uint64{}
+
+		for _, th := range threads {
+			dir := filepath.Join(proc, th.pid, "task", th.tid)
+			if err := os.MkdirAll(filepath.Join(dir, "ns"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			at := filepath.Join(dir, "ns", "mnt")
+
+			if first, ok := ns[th.ns]; ok {
+				if err := os.Link(first, at); err != nil {
+					t.Fatal(err)
+				}
+			} else if th.ns == "gone" {
+				if err := os.Symlink("nowhere", at); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.WriteFile(at, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+
+				var st unix.Stat_t
+				if err := unix.Stat(at, &st); err != nil {
+					t.Fatal(err)
+				}
+
+				ns[th.ns], inode[th.ns] = at, st.Ino
+			}
+
+			if err := os.Symlink(th.root, filepath.Join(dir, "root")); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(dir, "mountinfo"), []byte(th.mounts), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for pidFd, nsName := range handles {
+			pid, fd, _ := strings.Cut(pidFd, "/")
+			if err := os.MkdirAll(filepath.Join(proc, pid, "fd"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			to := nsName
+			if n, ok := inode[nsName]; ok {
+				to = "mnt:[" + strconv.FormatUint(n, 10) + "]"
+			}
+
+			if err := os.Symlink(to, filepath.Join(proc, pid, "fd", fd)); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		return proc
 	}
 
-	if err := os.Link(filepath.Join(proc, "1", "ns", "mnt"), filepath.Join(proc, "2", "ns", "mnt")); err != nil {
-		t.Fatal(err)
+	sandbox := host + "600 29 0:70 /volumes/billet/h0/uuid /home/agent rw - ceph x rw\n"
+
+	t.Run("found", func(t *testing.T) {
+		t.Parallel()
+
+		proc := build(t, []thread{
+			{"1", "1", "a", "/", host},
+			// THE SAME NAMESPACE, read once: its table is not read again.
+			{"1", "2", "a", "/", "not a table\n"},
+			// A THREAD IN A SANDBOX'S NAMESPACE its leader is not in, holding a copy.
+			{"7", "7", "a", "/", host},
+			{"7", "8", "b", "/", sandbox},
+			// A THREAD THAT ENDED.
+			{"9", "9", "gone", "/", "not a table\n"},
+			// A CHROOTED THREAD in a namespace another thread shows whole.
+			{"10", "10", "b", "/srv/jail", "not a table\n"},
+		}, map[string]string{"7/3": "b", "7/4": "socket:[123]"})
+
+		got, err := mountsEverywhere(proc, cephType)
+		if err != nil || len(got) != 1 || got[600] != "0:70" {
+			t.Fatalf("mounts %v, %v; want mount 600 on 0:70", got, err)
+		}
+	})
+
+	for name, threads := range map[string][]thread{
+		"a namespace only a chrooted thread is in": {{"1", "1", "a", "/", host}, {"5", "5", "c", "/srv/jail", sandbox}},
+		"a table that cannot be read":              {{"1", "1", "a", "/", host}, {"5", "5", "c", "/", ""}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			proc := build(t, threads, nil)
+
+			if name == "a table that cannot be read" {
+				at := filepath.Join(proc, "5", "task", "5", "mountinfo")
+				if err := os.Remove(at); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.Mkdir(at, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if got, err := mountsEverywhere(proc, cephType); err == nil {
+				t.Fatalf("read as clear: %v", got)
+			}
+		})
 	}
 
-	write("2/mountinfo", "not a table\n")
-	// A SANDBOX'S NAMESPACE holding a copy of the home.
-	write("3/ns/mnt", "")
-	write("3/mountinfo", host+"600 29 0:70 /volumes/billet/h0/uuid /home/agent rw - ceph x rw\n")
-	// A PROCESS THAT ENDED: its namespace link leads nowhere.
-	if err := os.MkdirAll(filepath.Join(proc, "4", "ns"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	// HELD BY A HANDLE OR A BIND MOUNT, A NAMESPACE NO THREAD IS IN IS NOT READ.
+	t.Run("held alone", func(t *testing.T) {
+		t.Parallel()
 
-	if err := os.Symlink("nowhere", filepath.Join(proc, "4", "ns", "mnt")); err != nil {
-		t.Fatal(err)
-	}
+		proc := build(t, []thread{{"1", "1", "a", "/", host}}, map[string]string{"1/5": "mnt:[4026532999]"})
+		if got, err := mountsEverywhere(proc, cephType); err == nil {
+			t.Fatalf("a namespace held by a handle alone was read as clear: %v", got)
+		}
 
-	write("self/mountinfo", "not a table\n")
-
-	got, err := mountsEverywhere(proc, cephType)
-	if err != nil || len(got) != 1 || got[600] != "0:70" {
-		t.Fatalf("mounts %v, %v; want mount 600 on 0:70", got, err)
-	}
-
-	// UNREADABLE IS COULD-NOT-TELL, never a namespace without the home.
-	write("5/ns/mnt", "")
-
-	if err := os.MkdirAll(filepath.Join(proc, "5", "mountinfo"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	if got, err := mountsEverywhere(proc, cephType); err == nil {
-		t.Fatalf("a namespace whose mounts could not be read was passed over: %v", got)
-	}
+		proc = build(t, []thread{{"1", "1", "a", "/",
+			host + "700 22 0:4 mnt:[4026532998] /run/sandbox/ns rw - nsfs nsfs rw\n"}}, nil)
+		if got, err := mountsEverywhere(proc, cephType); err == nil {
+			t.Fatalf("a namespace held by a bind mount alone was read as clear: %v", got)
+		}
+	})
 }
 
 // A MOUNT'S ID FROM statx IS ONE THE TABLE LISTS: what Unmount and a mount's

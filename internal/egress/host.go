@@ -74,7 +74,7 @@ type attached struct {
 	// unknown says nothing could tell whether these rules were a list, so the job's report says
 	// it had one and is incomplete, rather than nothing having been asked of it.
 	unknown bool
-	// storageOff says its rules are put back without its storage network, which the
+	// storageOff says its rules are put back refusing its storage network, which the
 	// host's guard no longer proved when they were; read and written under the
 	// lifecycle lock.
 	storageOff bool
@@ -657,22 +657,18 @@ func (h *Host) verify(ctx context.Context) {
 
 // binding is what a served guest's rules are made from.
 func (a *attached) binding(local []netip.Addr) binding {
-	storage := a.policy.Storage()
-	if a.storageOff {
-		storage = nil
-	}
-
 	return binding{
 		key: a.Key, iface: a.Interface, kind: a.Kind, gateway: a.gateway, mark: a.mark, port: a.fwd.port,
-		listed: a.listed, prefixes: a.policy.prefixes, storage: storage, local: local,
+		listed: a.listed, prefixes: a.policy.prefixes, storage: a.policy.Storage(), storageClosed: a.storageOff,
+		local: local,
 	}
 }
 
 // storageHolds answers whether the host's guard still proves a running guest's
 // storage network. A guest's rules that go back by any path other than Attach (an
-// adoption, a restore, a reinstall) are put back without the storage network when
-// it does not: the guest stays up, closed to the storage network, rather than
-// marked on a guard that no longer holds what the mark relies on.
+// adoption, a restore, a reinstall) refuse the storage network on Ceph's ports when
+// it does not: the guest stays up, closed to it by its own rules, rather than marked
+// on a guard that no longer holds what the mark relies on.
 func (h *Host) storageHolds(ctx context.Context, key string, storage []netip.Prefix, guestNet netip.Prefix) bool {
 	if len(storage) == 0 {
 		return true
@@ -680,7 +676,7 @@ func (h *Host) storageHolds(ctx context.Context, key string, storage []netip.Pre
 
 	if err := checkStorageGuard(ctx, h.nft, storage, guestNet); err != nil {
 		h.log.Error("the host's guard does not prove a running guest's storage network, so its rules go back "+
-			"without it and its home is unreachable; converge the host, and the node's next start puts it back",
+			"refusing it and its home is unreachable; converge the host, and the node's next start puts it back",
 			"guest", key, "error", err)
 
 		return false

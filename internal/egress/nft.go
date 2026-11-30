@@ -207,6 +207,9 @@ type binding struct {
 	// storage is the storage network the guest reaches on Ceph's ports, marked for
 	// the role's guard; nil for none.
 	storage []netip.Prefix
+	// storageClosed refuses the storage network on Ceph's ports instead of marking
+	// it, for a guest whose guard no longer proves it.
+	storageClosed bool
 	// local is every address this host answers on.
 	local []netip.Addr
 }
@@ -331,8 +334,16 @@ func attachScript(b binding) string {
 				nets = append(nets, p.String())
 			}
 
-			rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } meta mark set %#x accept",
-				strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts, StorageMark)
+			// CLOSED, IT IS REFUSED HERE, ahead of every accept below: the list and the
+			// host's addresses would otherwise reach a daemon the guard no longer keeps
+			// apart, whatever that guard now holds.
+			if b.storageClosed {
+				rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } goto deny_%s",
+					strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts, b.key)
+			} else {
+				rule("job", "ip daddr { %s } ip daddr != %s tcp dport { %s } meta mark set %#x accept",
+					strings.Join(nets, ", "), b.gateway.Masked(), StoragePorts, StorageMark)
+			}
 		}
 
 		rule("job", "ip daddr %s accept", gateway)

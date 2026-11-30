@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -331,65 +332,188 @@ func noCephLeft(target string) error {
 	return nil
 }
 
-// mountsEverywhere is every mount of fstype in every mount namespace a process is in,
-// each namespace read once, by id with its device (a mount's id is unique across
-// namespaces). A mount copied into another namespace, a sandbox's cloned while the
-// home was mounted, keeps the filesystem's client alive after this namespace's is
-// unmounted. A process that ends while it is read is passed over; any other failure
-// to read one is could-not-tell, since its namespace may hold the home, and that
-// includes a caller that is not root.
+// mountsEverywhere is every mount of fstype in every mount namespace a thread is in,
+// by id with its device (a mount's id is unique across namespaces). A mount copied
+// into another namespace, a sandbox's cloned while the home was mounted, keeps the
+// filesystem's client alive after this namespace's is unmounted.
+//
+// EVERY THREAD, since one may be in a namespace its process's leader is not. A
+// namespace is read from a thread whose root is its namespace's root, since the
+// kernel leaves out of a thread's table every mount outside its root; one only a
+// chrooted thread is in is could-not-tell. So is one held only by an open handle or
+// a bind mount of its namespace file, which no thread's table can show. A thread
+// that ends while it is read is passed over; any other failure is could-not-tell,
+// and that includes a caller that is not root.
 func mountsEverywhere(proc, fstype string) (map[uint64]string, error) {
-	entries, err := os.ReadDir(proc)
+	pids, err := os.ReadDir(proc)
 	if err != nil {
 		return nil, fmt.Errorf("agentguest: list the processes: %w", err)
 	}
 
 	gone := func(err error) bool { return errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ESRCH) }
+	numeric := func(name string) bool { _, err := strconv.ParseUint(name, 10, 64); return err == nil }
 
-	seen := map[[2]uint64]bool{}
+	read := map[uint64]bool{}       // namespaces whose whole table was read
+	unreadable := map[uint64]bool{} // namespaces seen only through a chrooted thread
+	held := map[uint64]bool{}       // namespaces a handle or a bind mount holds
 	all := map[uint64]string{}
 
-	for _, e := range entries {
-		if _, err := strconv.ParseUint(e.Name(), 10, 64); err != nil {
+	for _, pid := range pids {
+		if !numeric(pid.Name()) {
 			continue
 		}
 
-		var st unix.Stat_t
-		if err := unix.Stat(filepath.Join(proc, e.Name(), "ns", "mnt"), &st); err != nil {
-			if gone(err) {
-				continue
-			}
-
-			return nil, fmt.Errorf("agentguest: read the mount namespace of process %s: %w", e.Name(), err)
-		}
-
-		ns := [2]uint64{st.Dev, st.Ino}
-		if seen[ns] {
-			continue
-		}
-
-		raw, err := os.ReadFile(filepath.Join(proc, e.Name(), "mountinfo"))
+		tasks, err := os.ReadDir(filepath.Join(proc, pid.Name(), "task"))
 		if err != nil {
 			if gone(err) {
 				continue
 			}
 
-			return nil, fmt.Errorf("agentguest: read the mounts of process %s: %w", e.Name(), err)
+			return nil, fmt.Errorf("agentguest: list the threads of process %s: %w", pid.Name(), err)
 		}
 
-		ids, err := parseMountIDs(raw, fstype)
-		if err != nil {
+		for _, task := range tasks {
+			if !numeric(task.Name()) {
+				continue
+			}
+
+			dir := filepath.Join(proc, pid.Name(), "task", task.Name())
+
+			var st unix.Stat_t
+			if err := unix.Stat(filepath.Join(dir, "ns", "mnt"), &st); err != nil {
+				if gone(err) {
+					continue
+				}
+
+				return nil, fmt.Errorf("agentguest: read the mount namespace of thread %s: %w", task.Name(), err)
+			}
+
+			if read[st.Ino] {
+				continue
+			}
+
+			root, err := os.Readlink(filepath.Join(dir, "root"))
+			if err != nil {
+				if gone(err) {
+					continue
+				}
+
+				return nil, fmt.Errorf("agentguest: read the root of thread %s: %w", task.Name(), err)
+			}
+
+			if root != "/" {
+				unreadable[st.Ino] = true
+
+				continue
+			}
+
+			raw, err := os.ReadFile(filepath.Join(dir, "mountinfo"))
+			if err != nil {
+				if gone(err) {
+					continue
+				}
+
+				return nil, fmt.Errorf("agentguest: read the mounts of thread %s: %w", task.Name(), err)
+			}
+
+			ids, err := parseMountIDs(raw, fstype)
+			if err != nil {
+				return nil, err
+			}
+
+			for _, n := range boundNamespaces(raw) {
+				held[n] = true
+			}
+
+			read[st.Ino] = true
+
+			for id, dev := range ids {
+				all[id] = dev
+			}
+		}
+
+		if err := handledNamespaces(filepath.Join(proc, pid.Name(), "fd"), held, gone); err != nil {
 			return nil, err
 		}
+	}
 
-		seen[ns] = true
-
-		for id, dev := range ids {
-			all[id] = dev
+	for _, set := range []map[uint64]bool{unreadable, held} {
+		for ns := range set {
+			if !read[ns] {
+				return nil, fmt.Errorf("agentguest: mount namespace %d is held by a handle, a bind mount or a "+
+					"chrooted thread alone, so whether it holds a home could not be read", ns)
+			}
 		}
 	}
 
 	return all, nil
+}
+
+// handledNamespaces adds to held every mount namespace a process holds a handle to.
+func handledNamespaces(fds string, held map[uint64]bool, gone func(error) bool) error {
+	entries, err := os.ReadDir(fds)
+	if err != nil {
+		if gone(err) {
+			return nil
+		}
+
+		return fmt.Errorf("agentguest: list the handles of %s: %w", fds, err)
+	}
+
+	for _, e := range entries {
+		to, err := os.Readlink(filepath.Join(fds, e.Name()))
+		if err != nil {
+			if gone(err) {
+				continue
+			}
+
+			return fmt.Errorf("agentguest: read handle %s of %s: %w", e.Name(), fds, err)
+		}
+
+		if n, ok := namespaceNumber(to); ok {
+			held[n] = true
+		}
+	}
+
+	return nil
+}
+
+// boundNamespaces is every mount namespace a mount table shows bound to a path (an
+// nsfs mount whose root is mnt:[N]).
+func boundNamespaces(raw []byte) []uint64 {
+	var out []uint64
+
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+
+		sep := slices.Index(fields, "-")
+		if sep < 4 || sep+1 >= len(fields) || fields[sep+1] != "nsfs" {
+			continue
+		}
+
+		if n, ok := namespaceNumber(fields[3]); ok {
+			out = append(out, n)
+		}
+	}
+
+	return out
+}
+
+// namespaceNumber reads mnt:[N], the name the kernel gives a mount namespace.
+func namespaceNumber(name string) (uint64, bool) {
+	inner, ok := strings.CutPrefix(name, "mnt:[")
+	if !ok {
+		return 0, false
+	}
+
+	inner, ok = strings.CutSuffix(inner, "]")
+	if !ok {
+		return 0, false
+	}
+
+	n, err := strconv.ParseUint(inner, 10, 64)
+
+	return n, err == nil
 }
 
 // provedGone answers whether the kernel no longer lists any of ids among fstype.
