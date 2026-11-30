@@ -187,9 +187,11 @@ func TestANodeWithMonitoringRefusesAHostThatCannotAccountForAJob(t *testing.T) {
 // requireJobAccounting once, as a statement of its own body (not inside a
 // condition or a closure), in the shape
 // `if err := requireJobAccounting(p); err != nil { return err }`, after the
-// statement that calls NewProvider and before the one that keeps the
-// provider; and NewProvider's Firecracker case returns firecracker.New with
-// FirecrackerOptions(cfg)..., the options the table above is built with.
+// statement that calls nodeProvider and before the one that keeps the
+// provider; NewProvider's Firecracker case returns firecracker.New with
+// FirecrackerOptions(cfg)..., the options the table above is built with; and so
+// does nodeProvider's own return, the node's provider over a root pool, while its
+// every other path is NewProvider's.
 // Asserted on the source because OpenNode cannot build a Firecracker provider
 // without a Ceph cluster; the checkers are themselves tested against the
 // bypasses below.
@@ -202,6 +204,20 @@ func TestTheNodeRefusesUnprovedAccountingBeforeKeepingItsProvider(t *testing.T) 
 	if err := returnsOptionedFirecracker(nodeFunc(t, "node.go", "NewProvider").Body); err != nil {
 		t.Errorf("NewProvider: %v", err)
 	}
+
+	pooled := nodeFunc(t, "rootpool.go", "nodeProvider").Body
+	if !slices.ContainsFunc(pooled.List, returnsOptionedNew) {
+		t.Error("nodeProvider does not return firecracker.New(..., FirecrackerOptions(cfg)...) for a root pool")
+	}
+
+	for _, stmt := range pooled.List {
+		if ret, ok := stmt.(*ast.ReturnStmt); ok && !returnsOptionedNew(ret) {
+			call, ok := ret.Results[0].(*ast.CallExpr)
+			if ok && calleeName(call) != "NewProvider" {
+				t.Errorf("nodeProvider returns %s, neither NewProvider's provider nor the optioned one", calleeName(call))
+			}
+		}
+	}
 }
 
 // AND THE CHECKERS CATCH THE BYPASSES: a refusal inside a condition or a
@@ -210,7 +226,7 @@ func TestTheRefusalCheckersCatchTheirBypasses(t *testing.T) {
 	t.Parallel()
 
 	const keep = "\tn.client, n.provider = client, p\n\treturn nil\n}"
-	const build = "func open() error {\n\tp, err := NewProvider(cfg, n.deployment)\n\tif err != nil {\n\t\treturn err\n\t}\n"
+	const build = "func open() error {\n\tp, err := nodeProvider(ctx, cfg, n.deployment)\n\tif err != nil {\n\t\treturn err\n\t}\n"
 	const guard = "\tif err := requireJobAccounting(p); err != nil {\n\t\treturn err\n\t}\n"
 
 	for _, tc := range []struct {
@@ -297,7 +313,7 @@ func refusesBeforeKeeping(body *ast.BlockStmt) error {
 		switch x := stmt.(type) {
 		case *ast.AssignStmt:
 			for _, rhs := range x.Rhs {
-				if call, ok := rhs.(*ast.CallExpr); ok && calleeName(call) == "NewProvider" && built < 0 {
+				if call, ok := rhs.(*ast.CallExpr); ok && calleeName(call) == "nodeProvider" && built < 0 {
 					built = i
 				}
 			}
@@ -313,7 +329,7 @@ func refusesBeforeKeeping(body *ast.BlockStmt) error {
 		}
 	}
 	if built < 0 || guarded < 0 || kept < 0 || guarded < built || guarded > kept {
-		return fmt.Errorf("want NewProvider, then `if err := requireJobAccounting(p); err != nil { "+
+		return fmt.Errorf("want nodeProvider, then `if err := requireJobAccounting(p); err != nil { "+
 			"return err }`, then the provider kept, each a statement of the body (at %d, %d, %d)",
 			built, guarded, kept)
 	}

@@ -50,6 +50,9 @@ type Disk struct {
 	pool   *thinpool.Pool
 	dir    string
 	prefix string
+	// fillLimit is the fraction of the pool's data or metadata past which a launch is
+	// refused.
+	fillLimit float64
 
 	// mu serialises this process's calls; the lock file serialises processes, of
 	// which a node can have two during a handover.
@@ -58,8 +61,8 @@ type Disk struct {
 
 // New makes a Disk of pool's volumes over store's origins, recording them under
 // dir (node.state_dir), its origins named under prefix (ceph.OriginPrefixFor of the
-// deployment and node).
-func New(log *slog.Logger, store Store, pool *thinpool.Pool, dir, prefix string) (*Disk, error) {
+// deployment and node), refusing launches past fillLimitPercent of the pool.
+func New(log *slog.Logger, store Store, pool *thinpool.Pool, dir, prefix string, fillLimitPercent int) (*Disk, error) {
 	switch {
 	case log == nil || store == nil || pool == nil:
 		return nil, errors.New("thinroot: a disk needs a logger, a store and a pool")
@@ -67,9 +70,34 @@ func New(log *slog.Logger, store Store, pool *thinpool.Pool, dir, prefix string)
 		return nil, fmt.Errorf("thinroot: the state directory %q is not absolute", dir)
 	case prefix == "":
 		return nil, errors.New("thinroot: a disk needs the prefix its origins are named under")
+	case fillLimitPercent < 1 || fillLimitPercent > 99:
+		return nil, fmt.Errorf("thinroot: a fill limit of %d%% leaves no room or no pool", fillLimitPercent)
 	}
 
-	return &Disk{log: log, store: store, pool: pool, dir: dir, prefix: prefix}, nil
+	return &Disk{log: log, store: store, pool: pool, dir: dir, prefix: prefix,
+		fillLimit: float64(fillLimitPercent) / 100}, nil
+}
+
+// ErrPoolFull is a launch refused because the pool is past its fill limit, out of
+// space, read-only or asking for a check: the guests already running need its room.
+var ErrPoolFull = errors.New("thinroot: the root pool is too full for another root disk")
+
+// roomForAnother refuses a launch the pool has no room for, or whose room cannot be
+// told.
+func (d *Disk) roomForAnother(ctx context.Context) error {
+	status, err := d.pool.Status(ctx)
+	if err != nil {
+		return fmt.Errorf("thinroot: how full the root pool is cannot be told, so nothing is launched on it: %w", err)
+	}
+
+	if status.OutOfSpace || status.ReadOnly || status.NeedsCheck || status.DataFill() >= d.fillLimit ||
+		status.MetadataFill() >= d.fillLimit {
+		return fmt.Errorf("%w: data %.0f%%, metadata %.0f%% full against a limit of %.0f%%, out of space %v, "+
+			"read-only %v, needs a check %v", ErrPoolFull, 100*status.DataFill(), 100*status.MetadataFill(),
+			100*d.fillLimit, status.OutOfSpace, status.ReadOnly, status.NeedsCheck)
+	}
+
+	return nil
 }
 
 // ResolveGeneration asks the store.
@@ -106,6 +134,10 @@ func (d *Disk) CloneRoot(ctx context.Context, generation, name string, capacity 
 		return "", err
 	}
 	defer unlock()
+
+	if err := d.roomForAnother(ctx); err != nil {
+		return "", err
+	}
 
 	reg, err := thinpool.OpenRegistry(d.dir)
 	if err != nil {

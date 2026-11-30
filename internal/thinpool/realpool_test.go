@@ -144,6 +144,16 @@ func TestTheRealPool(t *testing.T) {
 		t.Fatalf("Activate over the active pool: %v", err)
 	}
 
+	// THE POOL'S DRIVES ARE ITS ALONE: whole loop drives the live pool holds, which
+	// the real sysfs, mountinfo and blkid must agree with.
+	if err := ProveDedicated(t.Context(), execRunner, pool); err != nil {
+		t.Errorf("the pool's own drives were not proved dedicated: %v", err)
+	}
+
+	if _, err := ProveBlank(t.Context(), execRunner, meta); err == nil {
+		t.Error("a drive a live pool holds was proved blank")
+	}
+
 	status, err := pool.Status(t.Context())
 	if err != nil || status.OutOfSpace || status.DataTotal != (256<<20)/(blockSectors*512) {
 		t.Fatalf("the new pool's status = %+v, %v", status, err)
@@ -280,5 +290,54 @@ func TestTheRealPool(t *testing.T) {
 
 	if err := pool.Activate(t.Context()); err != nil {
 		t.Fatalf("Activate over the pool's own metadata: %v", err)
+	}
+}
+
+// A REAL DRIVE PREPARED, FORMATTED AND PROVED: a blank loop drive given a GPT by
+// parted, its partitions found by udev's links, a pool formatted on them and proved
+// dedicated while it holds them, and the drive then refused as not blank. Opt-in
+// with TestTheRealPool's variable.
+func TestARealPreparedDrive(t *testing.T) {
+	if os.Getenv("BILLET_REAL_THINPOOL") != "1" {
+		t.Skip("BILLET_REAL_THINPOOL is unset; this test needs root and the dm_thin_pool module")
+	}
+
+	file := filepath.Join(t.TempDir(), "drive")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(file, 2<<30); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := execRunner(t.Context(), "losetup", "--find", "--show", "--partscan", file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drive := strings.TrimSpace(string(out))
+	t.Cleanup(func() { cleanup(t, "losetup", "-d", drive) })
+
+	metadata, data, err := PrepareDrive(t.Context(), execRunner, drive)
+	if err != nil {
+		t.Fatalf("PrepareDrive: %v", err)
+	}
+
+	name := "billet-test-prepared-" + strings.ToLower(rand.Text()[:8])
+	pool, err := New(name, metadata, data, execRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pool.Format(t.Context()); err != nil {
+		t.Fatalf("Format: %v", err)
+	}
+	t.Cleanup(func() { cleanup(t, "dmsetup", "remove", "--retry", name) })
+
+	if err := ProveDedicated(t.Context(), execRunner, pool); err != nil {
+		t.Errorf("the prepared drive was not proved dedicated: %v", err)
+	}
+
+	if _, _, err := PrepareDrive(t.Context(), execRunner, drive); err == nil {
+		t.Error("a drive a pool holds was prepared again")
 	}
 }

@@ -100,7 +100,7 @@ func TestEveryRoleAssembles(t *testing.T) {
 		cfg := openNodeConfig(t, t.TempDir(), t.TempDir())
 		cfg.Node.Provider = config.ProviderDocker
 
-		n, err := OpenNode(cfg, NodeOptions{})
+		n, err := OpenNode(t.Context(), cfg, NodeOptions{})
 		if err != nil {
 			t.Fatalf("OpenNode: %v", err)
 		}
