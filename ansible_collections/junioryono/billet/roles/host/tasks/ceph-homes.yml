@@ -6,22 +6,36 @@
 # holds the two together). `billet check` proves each of these again on the node.
 - name: Name this node's homes
   ansible.builtin.set_fact:
-    billet_homes_fs: "{{ billet_effective_config.node.ceph.homes.fs }}"
+    billet_homes_fs: "{{ billet_effective_config.node.ceph.homes.fs | default('', true) }}"
     billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('', true) }}"
-    billet_homes_user: "{{ billet_effective_config.node.ceph.homes.user | default('billet-homes', true) }}"
+
+# ONE PROVISIONING IDENTITY PER VOLUME AND GROUP, config's default (DefaultHomesUser):
+# an identity two deployments shared would carry whichever's caps were set last, under
+# one key both hold.
+- name: Name the provisioning identity
+  ansible.builtin.set_fact:
+    billet_homes_user: >-
+      {{ billet_effective_config.node.ceph.homes.user
+         | default('billet-homes-' ~ billet_homes_fs ~ '-' ~ billet_homes_group, true) }}
 
 # THE VOLUME AND THE GROUP ARE REQUIRED AND HOLD NEITHER '-' NOR '_': each ends its
 # name in a home key's name (client.billet-home-<fs>-<group>-<home>), which the
 # provisioning identity reads back by prefix, and the group ends it in a home's RADOS
 # namespace; config's rule (CheckCephHomes), and the reason neither is defaulted.
-- name: Require a volume and a group billet addresses
+- name: Require a volume, a group and an identity billet addresses
   ansible.builtin.assert:
     that:
       - billet_homes_fs is match('^[A-Za-z0-9][A-Za-z0-9.]{0,62}$')
       - billet_homes_group is match('^[A-Za-z0-9][A-Za-z0-9.]{0,62}$')
+      # BEFORE ANY CHANGE TO CEPH: its caps are about to be set, and those of the
+      # administrator or the node's rbd identity must never be.
+      - billet_homes_user != 'admin'
+      - billet_homes_user != billet_ceph_user
+      - not (billet_homes_user is match('^client[.]'))
     fail_msg: >-
       node.ceph.homes.fs and node.ceph.homes.group are required, one volume per deployment, each of letters,
-      digits and '.', with neither '-' nor '_'.
+      digits and '.', with neither '-' nor '_'; and node.ceph.homes.user ({{ billet_homes_user }}) is neither
+      admin nor the node's rbd identity, and carries no client. prefix.
 
 # EXACTLY ProvisioningCaps' (TestTheRoleGrantsTheProvisioningCaps renders these and
 # compares): authorize only for its homes' keys, because without `auth_id prefix` an
@@ -71,6 +85,7 @@
   ansible.builtin.command:
     argv: [ceph, fs, volume, create, "{{ billet_homes_fs }}"]
   when: billet_homes_fs not in (billet_homes_volumes.stdout | from_json | map(attribute='name') | list)
+  register: billet_homes_created
   become: true
 
 - name: Wait for the homes volume's MDS to serve
@@ -91,6 +106,45 @@
   register: billet_homes_volumes
   changed_when: false
   become: true
+
+# A VOLUME THIS CONVERGE MADE IS MARKED BILLET'S, ON EVERY POOL, FOR THIS GROUP; one
+# it did not make must carry that mark already. Files at a volume's root are in no
+# listing the node can read, so the mark is the positive evidence that the volume was
+# made for these homes, which `billet check` and every Ensure require
+# (ceph.OwnerMarker). Only an administrator can set it: the provisioning identity is
+# refused (measured 2026-11-30, 20.2.0).
+- name: Mark the homes volume's pools billet's
+  ansible.builtin.command:
+    argv: [ceph, osd, pool, application, set, "{{ item }}", cephfs, billet_homes, "{{ billet_homes_group }}"]
+  loop: "{{ [billet_homes_volume.metadata_pool] + billet_homes_volume.data_pools }}"
+  when: billet_homes_created is changed
+  vars:
+    billet_homes_volume: "{{ billet_homes_volumes.stdout | from_json | selectattr('name', 'equalto', billet_homes_fs) | first }}"
+  changed_when: false
+  become: true
+
+- name: Read the homes volume's pools' marks
+  ansible.builtin.command:
+    argv: [ceph, osd, pool, application, get, "{{ item }}", --format, json]
+  loop: "{{ [billet_homes_volume.metadata_pool] + billet_homes_volume.data_pools }}"
+  vars:
+    billet_homes_volume: "{{ billet_homes_volumes.stdout | from_json | selectattr('name', 'equalto', billet_homes_fs) | first }}"
+  register: billet_homes_marks
+  changed_when: false
+  become: true
+
+- name: Require a volume made for these homes
+  ansible.builtin.assert:
+    that:
+      - ((item.stdout | from_json).cephfs | default({})).billet_homes | default('') == billet_homes_group
+    fail_msg: >-
+      The pool {{ item.item }} of the volume {{ billet_homes_fs }} is not marked billet's homes volume for group
+      {{ billet_homes_group }}. billet's homes need a volume of their own, made for them: name one that does
+      not exist and this converge creates and marks it, or mark this one with `ceph osd pool application set
+      {{ item.item }} cephfs billet_homes {{ billet_homes_group }}` only if it holds nothing else.
+  loop: "{{ billet_homes_marks.results }}"
+  loop_control:
+    label: "{{ item.item }}"
 
 - name: Hold every homes data pool to its quota
   ansible.builtin.command:
@@ -125,6 +179,23 @@
   failed_when: billet_homes_existing.rc not in [0, 2]
   no_log: true
   become: true
+
+# AN IDENTITY THAT IS THERE ALREADY IS THIS VOLUME'S AND GROUP'S, OR IT IS LEFT ALONE:
+# setting its caps would hand this deployment's authority to a key someone else holds.
+# Its caps must already name this volume and group, which only billet gives them.
+- name: Require an existing provisioning identity to be this volume's and group's
+  ansible.builtin.assert:
+    that:
+      # WHOLE NAMES: group billet must not be read in group_name=billet2.
+      - >-
+        billet_homes_existing.rc == 2 or
+        billet_homes_existing.stdout is search('[ "]vol_name=' ~ (billet_homes_fs | regex_escape) ~
+          ' group_name=' ~ (billet_homes_group | regex_escape) ~ '[ ,"]')
+    fail_msg: >-
+      client.{{ billet_homes_user }} exists and its caps are not for the volume {{ billet_homes_fs }} and group
+      {{ billet_homes_group }}, so its caps are not changed: name an identity of this deployment's own in
+      node.ceph.homes.user, or remove that one if it is this deployment's.
+  no_log: true
 
 - name: Create the provisioning identity
   ansible.builtin.command:

@@ -29,7 +29,10 @@ type CephHomesConfig struct {
 	// provision each other's homes, which is why no default is guessed for it.
 	Group string `yaml:"group"`
 
-	// User is the provisioning identity, WITHOUT the `client.` prefix.
+	// User is the provisioning identity, WITHOUT the `client.` prefix. Its default
+	// is billet-homes-<fs>-<group>, one per volume and group: an identity two
+	// deployments shared would carry whichever's caps were set last, under one key
+	// both hold.
 	User string `yaml:"user,omitempty"`
 
 	// KeyringPath holds that identity's secret. Empty means Ceph's own search path,
@@ -49,7 +52,8 @@ type CephHomesConfig struct {
 }
 
 const (
-	// DefaultCephHomesUser is the provisioning identity when the config names none.
+	// DefaultCephHomesUser is the start of the provisioning identity's name when the
+	// config names none; DefaultHomesUser gives the whole name.
 	DefaultCephHomesUser = "billet-homes"
 	// DefaultCephHomeSize is a home's quota when the config names none: an agent's
 	// login and its session state, not a checkout.
@@ -88,12 +92,18 @@ func (h *CephHomesConfig) normalize() {
 	}
 
 	if h.User == "" {
-		h.User = DefaultCephHomesUser
+		h.User = DefaultHomesUser(h.FS, h.Group)
 	}
 
 	if h.Size == 0 {
 		h.Size = DefaultCephHomeSize
 	}
+}
+
+// DefaultHomesUser is the provisioning identity of a volume's group when the
+// config names none: billet-homes-<fs>-<group>, so no two deployments share one.
+func DefaultHomesUser(fs, group string) string {
+	return DefaultCephHomesUser + "-" + fs + "-" + group
 }
 
 // CheckCephHomes refuses a homes block billet cannot safely act on. rbdUser is the

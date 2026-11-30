@@ -40,7 +40,7 @@ func TestAnOwnersHomeIsClosedToAnotherOwner(t *testing.T) {
 
 	user := os.Getenv("BILLET_TEST_CEPHFS_USER")
 	if user == "" {
-		user = config.DefaultCephHomesUser
+		user = config.DefaultHomesUser(os.Getenv("BILLET_TEST_CEPHFS_FS"), os.Getenv("BILLET_TEST_CEPHFS_GROUP"))
 	}
 
 	cfg := config.CephConfig{ConfPath: conf, User: "billet", ImagePool: "unused-images", CachePool: "unused-cache",

@@ -151,7 +151,7 @@ The per-sample series a node reports with each job records the wall time of its 
 |---|---|---|
 | `fs` | yes | the CephFS volume the homes live in, this deployment's alone (it holds this deployment's group and nothing else, which `billet check` and every home's provisioning prove): letters, digits and `.`, starting with a letter or digit, at most 63, with neither `-` nor `_`, because it ends the volume in a home key's name |
 | `group` | yes | the subvolume group holding this deployment's homes, one per deployment on a shared cluster: letters, digits and `.`, starting with a letter or digit, at most 63, with neither `-` nor `_`, because each ends the group in a name that keeps one group's homes from another's (a key's name, which the provisioning identity reads back by prefix, and the home's RADOS namespace) |
-| `user` | no | the provisioning identity, without `client.` (default `billet-homes`); `admin` and `node.ceph.user` are refused |
+| `user` | no | the provisioning identity, without `client.` (default `billet-homes-<fs>-<group>`, one per volume and group, so no two deployments share one); `admin` and `node.ceph.user` are refused |
 | `keyring_path` | no | that identity's keyring, absolute; absent, Ceph's search path |
 | `size` | no | each home's quota (default `1GiB`, at least `64MiB`). The filesystem's limit, not the storage's: the client enforces it, and a home's client is its guest, so the volume's data pool must carry a quota of its own, which `billet check` requires |
 | `public_network` | yes | the cluster's public network, as IPv4 prefixes no broader than a /8 and without host bits: where a guest carrying a home reaches its monitors, MDS and OSDs on Ceph's ports, and nothing else internal. Every monitor must be inside it |

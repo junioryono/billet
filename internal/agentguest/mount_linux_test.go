@@ -92,7 +92,7 @@ func TestUnmountingWhereNoHomeIsMountedIsAnAnswer(t *testing.T) {
 	}
 }
 
-// THE MOUNT TABLE IS READ BY ID AND TYPE, and a line it cannot read is could-not-tell,
+// THE MOUNT TABLE IS READ BY ID, DEVICE AND TYPE, and a line it cannot read is could-not-tell,
 // never a table without the home in it.
 func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 	t.Parallel()
@@ -101,7 +101,7 @@ func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 		"512 29 0:55 /volumes/billet/h0/uuid /home/agent/.claude rw,nosuid,nodev shared:300 - ceph "+
 		"billet-home-billet-h0@3ca15a40.homes=/volumes/billet/h0/uuid rw,secret=<hidden>\n"+
 		"513 29 0:56 / /mnt/x rw - ceph x rw\n"), cephType)
-	if err != nil || len(ids) != 2 || !ids[512] || !ids[513] || ids[22] {
+	if err != nil || len(ids) != 2 || ids[512] != "0:55" || ids[513] != "0:56" {
 		t.Fatalf("ids %v, %v", ids, err)
 	}
 
@@ -109,6 +109,7 @@ func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 		"no separator": "22 1 0:21 / /proc rw proc proc rw\n",
 		"no type":      "22 1 0:21 / /proc rw -\n",
 		"no id":        "x 1 0:21 / /proc rw - proc proc rw\n",
+		"no device":    "22 1 - proc proc rw\n",
 	} {
 		if _, err := parseMountIDs([]byte(line), cephType); err == nil {
 			t.Errorf("%s: read as a table", name)
@@ -228,8 +229,45 @@ func TestAPinnedUnmountRemovesTheMountItNamesAndNothingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if now[home] || !now[elsewhere] {
+	_, homeLeft := now[home]
+	_, otherLeft := now[elsewhere]
+
+	if homeLeft || !otherLeft {
 		t.Errorf("after the unmount the home is mounted %v and the other mount %v; want false and true",
-			now[home], now[elsewhere])
+			homeLeft, otherLeft)
+	}
+
+	// A BIND OF THE MOUNT KEEPS ITS FILESYSTEM, AND ITS CLIENT, ALIVE: the unmount of
+	// the target says so rather than answering that the home is gone.
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	again := mountTmpfs(target)
+	alias := filepath.Join(t.TempDir(), "alias")
+
+	if err := os.MkdirAll(alias, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := unix.Mount(target, alias, "", unix.MS_BIND, ""); err != nil {
+		t.Fatalf("bind %s at %s: %v", target, alias, err)
+	}
+
+	t.Cleanup(func() {
+		if err := unix.Unmount(alias, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) {
+			t.Logf("unmount %s: %v", alias, err)
+		}
+	})
+
+	parent2, name2, err := pinParent(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(parent2) }()
+
+	err = unmountPinned(parent2, name2, []uint64{again}, "tmpfs")
+	if err == nil || !strings.Contains(err.Error(), "1 other mounts of the same filesystem remain") {
+		t.Fatalf("a pinned unmount that left a bind of the mount answered %v", err)
 	}
 }

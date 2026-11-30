@@ -16,18 +16,18 @@ A home's name comes from the deployment and the user's GitHub ids, never from a 
 
 The host role does all of this when `billet_config` names `node.ceph.homes` and the inventory sets `billet_ceph_homes_pool_quota_gib`. By hand it is:
 
-1. **A CephFS volume of this deployment's own.** `ceph fs volume create homes` (cephadm deploys its MDS). It holds this deployment's group and nothing else, which `billet check` and every home's provisioning prove: the provisioning identity's caps cannot require namespace isolation, so a node that lost that key could create an unisolated subvolume and be given a key to every object in the volume's data pool, which must then be only this deployment's homes. Volume names hold neither `-` nor `_`, for the reason groups do (below).
+1. **A CephFS volume of this deployment's own, marked as billet's.** `ceph fs volume create homes` (cephadm deploys its MDS), then, on its metadata pool and every data pool, `ceph osd pool application set <pool> cephfs billet_homes billet` (`billet` being the group). The provisioning identity's caps cannot require namespace isolation, so a node that lost that key could create an unisolated subvolume and be given a key to every object in the volume's pools, which must then hold only this deployment's homes. Files at a volume's root are in no listing the node can read, so the mark is the evidence that the volume was made for these homes; only an administrator can set it, and the provisioning identity is refused (measured). `billet check` and every home's provisioning require the mark on every pool, and that the volume holds this group and no other and no subvolume outside a group. The host role marks a volume it creates and refuses an existing one without the mark; mark an existing volume by hand only if it holds nothing else. Volume names hold neither `-` nor `_`, for the reason groups do (below).
 2. **A quota on every data pool the volume has.** `ceph osd pool set-quota cephfs.homes.data max_bytes <bytes>`. A home's own quota is enforced by its client, which is the guest, and raw writes pass it; the pool's quota is what keeps every home together short of the image and cache pools. It is checked against statistics, so a burst can pass it by a few hundred MiB before the pool is flagged full. When it is full, every home's writes stop, not only the one that filled it.
 3. **A subvolume group.** `ceph fs subvolumegroup create homes billet`. The provisioning identity's caps name the volume and the group, and a home key is `client.billet-home-<volume>-<group>-<home>`. A volume or a group is letters, digits and `.`, with neither `-` nor `_`: a dash would make one prefix the start of another's, and an underscore would let two groups share a home's RADOS namespace (`fsvolumens__<group>_<home>`).
-4. **The provisioning identity**, with exactly these caps (`homes` and `billet` being the volume and the group):
+4. **The provisioning identity**, one per volume and group, `client.billet-homes-<volume>-<group>` unless `node.ceph.homes.user` names another, with exactly these caps (`homes` and `billet` being the volume and the group). Two deployments never share one: an identity whose caps were set for the other would hand it this one's homes under a key both hold. The host role creates it when it is absent, sets exactly these caps on one whose caps already name this volume and group, and changes nothing about one that names another, `admin` or the node's rbd identity.
 
    ```bash
    umask 077
-   ceph auth get-or-create client.billet-homes \
+   ceph auth get-or-create client.billet-homes-homes-billet \
      mon 'allow r, allow command "auth get" with entity prefix client.billet-home-homes-billet-' \
      mgr 'allow command "fs subvolume create" with vol_name=homes group_name=billet, allow command "fs subvolume info" with vol_name=homes group_name=billet, allow command "fs subvolume authorize" with vol_name=homes group_name=billet auth_id prefix billet-home-homes-billet-, allow command "fs subvolume deauthorize" with vol_name=homes group_name=billet, allow command "fs subvolume evict" with vol_name=homes group_name=billet, allow command "fs subvolumegroup getpath" with vol_name=homes group_name=billet, allow command "fs subvolumegroup ls" with vol_name=homes, allow command "fs subvolume ls" with vol_name=homes' \
-     > /etc/ceph/ceph.client.billet-homes.keyring.new &&
-     mv /etc/ceph/ceph.client.billet-homes.keyring.new /etc/ceph/ceph.client.billet-homes.keyring
+     > /etc/ceph/ceph.client.billet-homes-homes-billet.keyring.new &&
+     mv /etc/ceph/ceph.client.billet-homes-homes-billet.keyring.new /etc/ceph/ceph.client.billet-homes-homes-billet.keyring
    ```
 
    Not `-o`: the ceph command truncates that file before it fails, so a refused `get-or-create` (an identity of that name with other caps) leaves an empty keyring where a working one was. `authorize` is confined to the homes' keys by `auth_id prefix`: without it, `authorize --tenant_id … --allow-existing-id` hands the caller an existing entity's key, `client.admin`'s included (measured). The identity can create, inspect, authorize, deauthorize and evict homes in that group of that volume, read back the keys it minted there, and list the volume's groups and ungrouped subvolumes. It cannot remove a home, read any other key, or reach another group or volume.
@@ -50,17 +50,17 @@ The host role does all of this when `billet_config` names `node.ceph.homes` and 
 
 A guest is denied every internal address by the host role's guard, the Ceph network included. A guest carrying a home has a rule of its own that marks its packets to `public_network` on Ceph's ports (3300, 6789 and 6800 to 7568), and the guard admits exactly those marked packets, in its `input` chain for a daemon on this host and in `forward` for one on another. Nothing a guest does can set that mark. A job's guest never has the rule. Neither rule ever opens a guest network, however broad `public_network` is, and the guard drops an unmarked packet to the storage network before it accepts established flows, because the kernel's connection tracker does not bind a flow to the interface that opened it.
 
-A node refuses to give a guest a home on a host whose guard has no such rule, because every mount would be dropped. Converge the host with the collection from this release after setting `node.ceph.homes`; the guard reads `public_network` from the same block.
+A node refuses to give a guest a home on a host whose guard does not have the whole rule, an exclusion covering that guest's own network, and the unmarked drop ahead of the accept of established flows; a guard converged with an older collection has the rule's comment and not all of that. A node that restarts proves the guard again before it gives a running guest its rule back, and leaves the guest's DNS going nowhere when it cannot. Converge the host with the collection from this release after setting `node.ceph.homes`; the guard reads `public_network` from the same block.
 
 ## What `billet check` says
 
 ```text
-homes    client.billet-homes -> volume homes, group billet, 1GiB each
+homes    client.billet-homes-homes-billet -> volume homes, group billet, 1GiB each
          data pool cephfs.homes.data: quota 512GiB
          a guest reaches monitors [10.20.0.5:3300 10.20.0.6:3300] inside [10.20.0.0/24]
 ```
 
-It fails when the volume or the group cannot be read, when the volume holds another group or a subvolume outside a group, when a data pool has no quota, when a manager runs a release older than 20, when a monitor is outside `public_network` or has no msgr2 address, and when the provisioning identity is wider than the caps above: it can read `client.admin`'s key, list every entity, read a key just outside its homes' prefix, reach a group just past its own, authorize a key outside its prefix, or list every volume. Anything it could not tell fails the check too.
+It fails when the volume or the group cannot be read, when a pool of the volume does not carry billet's mark for this group, when the volume holds another group or a subvolume outside a group, when a data pool has no quota, when a manager runs a release older than 20, when a monitor is outside `public_network` or has no msgr2 address, and when the provisioning identity is wider than the caps above: it can read `client.admin`'s key, list every entity, read a key just outside its homes' prefix, reach a group just past its own, authorize a key outside its prefix, or list every volume. Anything it could not tell fails the check too.
 
 ## Revoking a key
 

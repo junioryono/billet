@@ -43,9 +43,11 @@ func TestAMinimalHomesBlockLoadsWithItsDefaults(t *testing.T) {
 		t.Fatal("the homes block was dropped")
 	}
 
-	if h.User != DefaultCephHomesUser || h.Group != "billet" || h.Size != DefaultCephHomeSize {
-		t.Errorf("defaults: user %q group %q size %s, want %q billet %s", h.User, h.Group, h.Size,
-			DefaultCephHomesUser, DefaultCephHomeSize)
+	// THE PROVISIONING IDENTITY IS THE VOLUME'S AND THE GROUP'S OWN, never one two
+	// deployments would share.
+	if h.User != "billet-homes-homes-billet" || h.Group != "billet" || h.Size != DefaultCephHomeSize {
+		t.Errorf("defaults: user %q group %q size %s, want billet-homes-homes-billet billet %s", h.User, h.Group,
+			h.Size, DefaultCephHomeSize)
 	}
 }
 

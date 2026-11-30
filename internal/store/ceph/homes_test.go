@@ -118,6 +118,8 @@ func (f *homesFake) run(_ context.Context, _ string, args []string) ([]byte, err
 		return []byte(`[{"name": "homes", "metadata_pool": "cephfs.homes.meta", "data_pools": ["cephfs.homes.data"]}]`), nil
 	case strings.HasPrefix(key, "osd pool get-quota"):
 		return fmt.Appendf(nil, `{"pool_name": "cephfs.homes.data", "quota_max_objects": 0, "quota_max_bytes": %s}`, f.poolQuota), nil
+	case strings.HasPrefix(key, "osd pool application get "):
+		return []byte(`{"cephfs": {"billet_homes": "billet", "data": "homes"}}`), nil
 	case key == "fs subvolumegroup ls homes":
 		return []byte(`[{"name": "billet"}]`), nil
 	case key == "fs subvolume ls homes":
@@ -196,6 +198,9 @@ func TestEnsureProvisionsAnIsolatedHomeAndProvesItsKey(t *testing.T) {
 		"fs subvolume info homes " + name + " --group_name billet",
 		"fs subvolume authorize homes " + name + " billet-home-homes-billet-" + name + " --group_name billet --access_level rw",
 		"auth get client.billet-home-homes-billet-" + name,
+		"fs ls",
+		"osd pool application get cephfs.homes.data",
+		"osd pool application get cephfs.homes.meta",
 		"fs subvolumegroup ls homes",
 		"fs subvolume ls homes",
 		"mon dump",
@@ -520,6 +525,12 @@ func TestCheckFailsWhatAHomeCannotRestOn(t *testing.T) {
 			f.answer["fs subvolumegroup getpath homes billetx"] = reply{
 				err: cacheExitError{code: exitENOENT, message: "Error ENOENT: group does not exist"}}
 		}, "could not tell whether billet-homes can reach another group"},
+		"an unmarked pool": {func(f *homesFake) {
+			f.answer["osd pool application get cephfs.homes.meta"] = reply{out: []byte(`{"cephfs": {"data": "homes"}}`)}
+		}, "is not marked billet's homes volume for group billet"},
+		"another group's mark": {func(f *homesFake) {
+			f.answer["osd pool application get cephfs.homes.data"] = reply{out: []byte(`{"cephfs": {"billet_homes": "other"}}`)}
+		}, "is not marked billet's homes volume for group billet"},
 		"groups unreadable": {func(f *homesFake) {
 			f.answer["fs subvolumegroup ls homes"] = reply{err: cacheExitError{code: exitEACCES, message: "EACCES"}}
 		}, "could not list the groups"},
@@ -679,6 +690,11 @@ func TestEnsureRefusesAVolumeItDoesNotHoldAlone(t *testing.T) {
 	t.Parallel()
 
 	for label, edit := range map[string]func(*homesFake){
+		// FILES AT THE VOLUME'S ROOT ARE IN NO LISTING: only the marker says the
+		// volume was made for these homes.
+		"a volume not marked billet's": func(f *homesFake) {
+			f.answer["osd pool application get cephfs.homes.data"] = reply{out: []byte(`{"cephfs": {"data": "homes"}}`)}
+		},
 		"another group": func(f *homesFake) {
 			f.answer["fs subvolumegroup ls homes"] = reply{out: []byte(`[{"name": "billet"}, {"name": "other"}]`)}
 		},

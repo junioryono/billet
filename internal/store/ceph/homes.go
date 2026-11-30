@@ -511,8 +511,9 @@ func (h *Homes) Check(ctx context.Context) (HomesReport, error) {
 	return report, errors.Join(errs...)
 }
 
-// checkVolumeAlone proves the volume holds this deployment's group and nothing
-// else: no other group and no subvolume outside a group.
+// checkVolumeAlone proves the volume was made for this deployment's homes (its
+// pools carry the marker) and holds this deployment's group and nothing else: no
+// other group and no subvolume outside a group.
 //
 // THE VOLUME IS THE BOUNDARY AGAINST THIS NODE'S OWN IDENTITY. Its caps cannot
 // require `--namespace-isolated` (a cap naming namespace_isolated=true refused even
@@ -522,6 +523,10 @@ func (h *Homes) Check(ctx context.Context) (HomesReport, error) {
 // only this deployment's homes, whose keys the node can read already, as long as
 // the volume holds nothing else.
 func (h *Homes) checkVolumeAlone(ctx context.Context) error {
+	if err := h.checkMarked(ctx); err != nil {
+		return err
+	}
+
 	var groups []struct {
 		Name string `json:"name"`
 	}
@@ -619,31 +624,75 @@ func releaseMajor(v string) (int, bool) {
 
 // dataPools reads the volume's data pools.
 func (h *Homes) dataPools(ctx context.Context) ([]string, error) {
+	data, _, err := h.volumePools(ctx)
+
+	return data, err
+}
+
+// volumePools reads the volume's data pools and its metadata pool.
+func (h *Homes) volumePools(ctx context.Context) ([]string, string, error) {
 	out, err := h.cmd(ctx, "fs", "ls")
 	if err != nil {
-		return nil, fmt.Errorf("ceph: list the volumes: %w", err)
+		return nil, "", fmt.Errorf("ceph: list the volumes: %w", err)
 	}
 
 	var volumes []struct {
-		Name      string   `json:"name"`
-		DataPools []string `json:"data_pools"`
+		Name         string   `json:"name"`
+		MetadataPool string   `json:"metadata_pool"`
+		DataPools    []string `json:"data_pools"`
 	}
 	if err := json.Unmarshal(out, &volumes); err != nil {
-		return nil, errors.New("ceph: the volume list is not what `fs ls` prints")
+		return nil, "", errors.New("ceph: the volume list is not what `fs ls` prints")
 	}
 
 	for _, v := range volumes {
 		if v.Name == h.cfg.FS {
-			if len(v.DataPools) == 0 {
-				return nil, fmt.Errorf("ceph: the volume %s has no data pool", h.cfg.FS)
+			if len(v.DataPools) == 0 || v.MetadataPool == "" {
+				return nil, "", fmt.Errorf("ceph: the volume %s names no data pool or no metadata pool", h.cfg.FS)
 			}
 
-			return v.DataPools, nil
+			return v.DataPools, v.MetadataPool, nil
 		}
 	}
 
-	return nil, fmt.Errorf("ceph: there is no CephFS volume %s; create it with `ceph fs volume create %s`",
+	return nil, "", fmt.Errorf("ceph: there is no CephFS volume %s; create it with `ceph fs volume create %s`",
 		h.cfg.FS, h.cfg.FS)
+}
+
+// OwnerMarker is the pool application key the host role sets on a homes volume's
+// pools when it creates the volume, to the group, and that nothing but an
+// administrator can set (the provisioning identity is refused, measured).
+const OwnerMarker = "billet_homes"
+
+// checkMarked proves every pool of the volume carries billet's marker for this
+// group: the positive evidence that the volume was made for these homes, which a
+// listing of subvolumes is not (files at a volume's root are in no listing).
+func (h *Homes) checkMarked(ctx context.Context) error {
+	data, meta, err := h.volumePools(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, pool := range append(slices.Clone(data), meta) {
+		out, err := h.cmd(ctx, "osd", "pool", "application", "get", pool)
+		if err != nil {
+			return fmt.Errorf("ceph: could not read the applications of %s: %w", pool, err)
+		}
+
+		var apps map[string]map[string]string
+		if err := json.Unmarshal(out, &apps); err != nil {
+			return fmt.Errorf("ceph: the applications of %s are not what `osd pool application get` prints", pool)
+		}
+
+		if got := apps["cephfs"][OwnerMarker]; got != h.cfg.Group {
+			return fmt.Errorf("ceph: the pool %s of %s is not marked billet's homes volume for group %s (cephfs %s "+
+				"is %q); billet's homes need a volume made for them, which the host role marks with `ceph osd pool "+
+				"application set %s cephfs %s %s`", pool, h.cfg.FS, h.cfg.Group, OwnerMarker, got, pool, OwnerMarker,
+				h.cfg.Group)
+		}
+	}
+
+	return nil
 }
 
 func (h *Homes) poolQuota(ctx context.Context, pool string) (int64, error) {

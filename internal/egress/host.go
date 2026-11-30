@@ -840,7 +840,14 @@ func (h *Host) Attach(ctx context.Context, a Attachment, p *Policy) error {
 	}
 
 	if len(p.Storage()) > 0 {
-		if err := checkStorageGuard(ctx, h.nft, p.Storage()); err != nil {
+		// THIS GUEST'S OWN NETWORK, which the guard's exclusion must cover; one that
+		// cannot be read refuses, as the attach itself would.
+		gateway, err := h.addrOf(a.Network)
+		if err != nil {
+			return fmt.Errorf("egress: find the network of %s, which a storage network must not reach: %w", a.Key, err)
+		}
+
+		if err := checkStorageGuard(ctx, h.nft, p.Storage(), gateway.Masked()); err != nil {
 			return err
 		}
 	}
@@ -1522,6 +1529,17 @@ func (h *Host) adopt(ctx context.Context, a *attached, file attachmentFile) {
 		fail("find the gateway of", err)
 
 		return
+	}
+
+	// A GUEST'S STORAGE RULE IS PUT BACK ONLY ON A GUARD THAT STILL PROVES IT, as
+	// Attach requires: one converged since may no longer drop unmarked storage
+	// traffic or exclude this guest's network.
+	if len(p.Storage()) > 0 {
+		if err := checkStorageGuard(ctx, h.nft, p.Storage(), gateway.Masked()); err != nil {
+			fail("prove the host's guard admits the storage network of", err)
+
+			return
+		}
 	}
 
 	local, err := h.locals()

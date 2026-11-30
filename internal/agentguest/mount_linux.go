@@ -144,7 +144,7 @@ func pinParent(target string) (int, string, error) {
 }
 
 // newIDs is the mounts of fstype the kernel lists now and did not in before.
-func newIDs(before map[uint64]bool, fstype string) ([]uint64, error) {
+func newIDs(before map[uint64]string, fstype string) ([]uint64, error) {
 	now, err := mountIDs(fstype)
 	if err != nil {
 		return nil, err
@@ -153,7 +153,7 @@ func newIDs(before map[uint64]bool, fstype string) ([]uint64, error) {
 	var made []uint64
 
 	for id := range now {
-		if !before[id] {
+		if _, held := before[id]; !held {
 			made = append(made, id)
 		}
 	}
@@ -196,10 +196,19 @@ func unmountPinned(parent int, name string, want []uint64, fstype string) error 
 	}
 
 	id, err := mountID(fd)
+	if err != nil {
+		_ = unix.Close(fd)
+
+		return err
+	}
+
+	var st unix.Stat_t
+
+	err = unix.Fstat(fd, &st)
 	_ = unix.Close(fd)
 
 	if err != nil {
-		return err
+		return fmt.Errorf("agentguest: stat %s: %w", name, err)
 	}
 
 	if !contains(want, id) {
@@ -213,7 +222,33 @@ func unmountPinned(parent int, name string, want []uint64, fstype string) error 
 		return fmt.Errorf("agentguest: unmount %s: %w", name, err)
 	}
 
-	return provedGone(name, want, fstype)
+	if err := provedGone(name, want, fstype); err != nil {
+		return err
+	}
+
+	// A BIND OF THE MOUNT IS ANOTHER MOUNT OF THE SAME FILESYSTEM, which the unmount
+	// left, and with it the client the unmount was to end.
+	dev := strconv.FormatUint(uint64(unix.Major(st.Dev)), 10) + ":" + strconv.FormatUint(uint64(unix.Minor(st.Dev)), 10)
+
+	now, err := mountIDs(fstype)
+	if err != nil {
+		return fmt.Errorf("agentguest: whether %s is mounted elsewhere could not be told: %w", name, err)
+	}
+
+	aliases := 0
+
+	for _, d := range now {
+		if d == dev {
+			aliases++
+		}
+	}
+
+	if aliases > 0 {
+		return fmt.Errorf("agentguest: %s was unmounted, and %d other mounts of the same filesystem remain, so "+
+			"its client lives on", name, aliases)
+	}
+
+	return nil
 }
 
 // Unmount drains a home's writes and unmounts it, the step a suspension's barrier
@@ -248,17 +283,7 @@ func Unmount(target string) error {
 	if !mounted {
 		_ = unix.Close(fd)
 
-		remaining, err := mountIDs(cephType)
-		if err != nil {
-			return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
-		}
-
-		if len(remaining) > 0 {
-			return fmt.Errorf("agentguest: %s holds no home, and %d CephFS mounts remain that it does not lead to",
-				target, len(remaining))
-		}
-
-		return nil
+		return noCephLeft(target)
 	}
 
 	id, err := mountID(fd)
@@ -278,7 +303,27 @@ func Unmount(target string) error {
 		return fmt.Errorf("agentguest: close %s: %w", target, err)
 	}
 
-	return unmountPinned(parent, name, []uint64{id}, cephType)
+	if err := unmountPinned(parent, name, []uint64{id}, cephType); err != nil {
+		return err
+	}
+
+	// A GUEST HOLDS ONE HOME: a CephFS mount left anywhere is the home's client
+	// living on, whether a bind or a mount of its own.
+	return noCephLeft(target)
+}
+
+// noCephLeft answers whether the kernel lists no CephFS mount at all.
+func noCephLeft(target string) error {
+	remaining, err := mountIDs(cephType)
+	if err != nil {
+		return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
+	}
+
+	if len(remaining) > 0 {
+		return fmt.Errorf("agentguest: %s holds no home now, and %d CephFS mounts remain", target, len(remaining))
+	}
+
+	return nil
 }
 
 // provedGone answers whether the kernel no longer lists any of ids among fstype.
@@ -289,7 +334,7 @@ func provedGone(target string, ids []uint64, fstype string) error {
 	}
 
 	for _, id := range ids {
-		if now[id] {
+		if _, held := now[id]; held {
 			return fmt.Errorf("agentguest: the mount at %s is still mounted (mount %d)", target, id)
 		}
 	}
@@ -331,8 +376,9 @@ func mountID(fd int) (uint64, error) {
 	return stx.Mnt_id, nil
 }
 
-// mountIDs is the ids of every mount of fstype the kernel lists for this process.
-func mountIDs(fstype string) (map[uint64]bool, error) {
+// mountIDs is every mount of fstype the kernel lists for this process, by id, with
+// its device.
+func mountIDs(fstype string) (map[uint64]string, error) {
 	raw, err := os.ReadFile(mountInfo)
 	if err != nil {
 		return nil, fmt.Errorf("agentguest: read the mount table: %w", err)
@@ -341,10 +387,11 @@ func mountIDs(fstype string) (map[uint64]bool, error) {
 	return parseMountIDs(raw, fstype)
 }
 
-// parseMountIDs reads mountinfo: an id first, and the filesystem type after the
+// parseMountIDs reads mountinfo into each mount of fstype's id and its device
+// (major:minor): an id first, the device third, and the filesystem type after the
 // lone "-" that ends the optional fields.
-func parseMountIDs(raw []byte, fstype string) (map[uint64]bool, error) {
-	ids := map[uint64]bool{}
+func parseMountIDs(raw []byte, fstype string) (map[uint64]string, error) {
+	ids := map[uint64]string{}
 
 	sc := bufio.NewScanner(bytes.NewReader(raw))
 	sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
@@ -361,7 +408,7 @@ func parseMountIDs(raw []byte, fstype string) (map[uint64]bool, error) {
 			}
 		}
 
-		if len(fields) == 0 || sep < 0 || sep+1 >= len(fields) {
+		if sep < 3 || sep+1 >= len(fields) {
 			return nil, errors.New("agentguest: the mount table has a line it does not read")
 		}
 
@@ -371,7 +418,7 @@ func parseMountIDs(raw []byte, fstype string) (map[uint64]bool, error) {
 		}
 
 		if fields[sep+1] == fstype {
-			ids[id] = true
+			ids[id] = fields[2]
 		}
 	}
 
