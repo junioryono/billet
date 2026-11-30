@@ -120,15 +120,20 @@ func (h *Homes) Name(owner agentauth.Owner) string {
 }
 
 // Entity is the cephx name of the key for a home, without `client.`: under the
-// prefix the provisioning identity may read back, which names its group.
+// prefix the provisioning identity may read back, which names its volume and group.
 func (h *Homes) Entity(name string) string {
-	return EntityPrefix(h.cfg.Group) + name
+	return EntityPrefix(h.cfg.FS, h.cfg.Group) + name
 }
 
-// EntityPrefix is the start of every home key's name in a group, which the
-// provisioning identity's `auth get` cap is restricted to.
-func EntityPrefix(group string) string {
-	return "billet-home-" + group + "-"
+// EntityPrefix is the start of every home key's name in a volume's group, which the
+// provisioning identity's `auth get` and `authorize` caps are restricted to.
+//
+// THE VOLUME AND THE GROUP, EACH ENDED BY A DASH NEITHER MAY HOLD. Two deployments
+// on one cluster each have a volume of their own, and may name their groups alike;
+// a prefix of the group alone would let either read the other's keys. Neither name
+// holds a '-' (config's rule), so no deployment's prefix starts another's.
+func EntityPrefix(fs, group string) string {
+	return "billet-home-" + fs + "-" + group + "-"
 }
 
 // Network is the public network a guest carrying one of these homes may reach.
@@ -198,6 +203,13 @@ func (h *Homes) Ensure(ctx context.Context, owner agentauth.Owner) (agentauth.Ho
 	key, err := h.provedKey(ctx, entity, info)
 	if err != nil {
 		return agentauth.Home{}, err
+	}
+
+	// AND THE VOLUME STILL THIS DEPLOYMENT'S ALONE, at the moment a key is handed out:
+	// another group's identity in it could add its own caps to this key, or reach
+	// every object in it (checkVolumeAlone).
+	if err := h.checkVolumeAlone(ctx); err != nil {
+		return agentauth.Home{}, fmt.Errorf("%w: %w", ErrIsolationUnproved, err)
 	}
 
 	fsid, monitors, err := h.monitors(ctx)
@@ -383,6 +395,13 @@ func (h *Homes) inNetwork(a netip.Addr) bool {
 // AND PROVED GONE, NOT INFERRED. The volumes module answers ENOENT both for an auth
 // id it no longer has and for a subvolume or group it cannot find, and neither says
 // the cephx entity is gone, so `auth get` must answer that it does not exist.
+//
+// WHAT IT DOES NOT END: the volumes module evicts a session only when the root its
+// client reported is the subvolume's own path, so a guest that mounted a directory
+// inside its home keeps that session, and a RADOS client keeps the tickets it holds,
+// until they lapse (an hour by default) or its guest is gone. Fencing those needs an
+// MDS-capable identity this node does not hold; a workspace's own destruction ends
+// them, so an owner's key is revoked after their workspaces are destroyed.
 func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
 	if err := owner.Validate(); err != nil {
 		return err
@@ -398,9 +417,12 @@ func (h *Homes) Revoke(ctx context.Context, owner agentauth.Owner) error {
 		return fmt.Errorf("ceph: remove the home %s's key: %w", name, err)
 	}
 
+	// ANY FAILURE OF THE EVICTION IS COULD-NOT-TELL. With no session it answers 0
+	// (measured); ENOENT says the subvolume, group or volume was not found, which
+	// evicted nothing.
 	if _, err := h.cmd(ctx, "fs", "subvolume", "evict", h.cfg.FS, name, "--group_name", h.cfg.Group,
-		"--auth_id", entity); err != nil && !exitedWith(err, exitENOENT) {
-		return fmt.Errorf("ceph: evict the home %s's sessions: %w", name, err)
+		"--auth_id", entity); err != nil {
+		return fmt.Errorf("ceph: could not tell whether the home %s's sessions were evicted: %w", name, err)
 	}
 
 	// THE OUTPUT OF A KEY THAT IS STILL THERE CARRIES IT, and is dropped unread.
@@ -474,6 +496,10 @@ func (h *Homes) Check(ctx context.Context) (HomesReport, error) {
 			"mgr caps must name it: %w", h.cfg.Group, h.cfg.FS, h.cfg.User, err))
 	}
 
+	if err := h.checkVolumeAlone(ctx); err != nil {
+		errs = append(errs, err)
+	}
+
 	if _, monitors, err := h.monitors(ctx); err != nil {
 		errs = append(errs, err)
 	} else {
@@ -483,6 +509,61 @@ func (h *Homes) Check(ctx context.Context) (HomesReport, error) {
 	errs = append(errs, h.checkNarrow(ctx)...)
 
 	return report, errors.Join(errs...)
+}
+
+// checkVolumeAlone proves the volume holds this deployment's group and nothing
+// else: no other group and no subvolume outside a group.
+//
+// THE VOLUME IS THE BOUNDARY AGAINST THIS NODE'S OWN IDENTITY. Its caps cannot
+// require `--namespace-isolated` (a cap naming namespace_isolated=true refused even
+// an isolated create, measured), so a node that lost its provisioning key could
+// create an unisolated subvolume in its group, authorize a key under its prefix and
+// be given a pool-wide OSD cap: every object in the volume's data pool. That is
+// only this deployment's homes, whose keys the node can read already, as long as
+// the volume holds nothing else.
+func (h *Homes) checkVolumeAlone(ctx context.Context) error {
+	var groups []struct {
+		Name string `json:"name"`
+	}
+
+	out, err := h.cmd(ctx, "fs", "subvolumegroup", "ls", h.cfg.FS)
+	if err != nil {
+		return fmt.Errorf("ceph: could not list the groups in %s: %w", h.cfg.FS, err)
+	}
+
+	if err := json.Unmarshal(out, &groups); err != nil {
+		return fmt.Errorf("ceph: the groups in %s are not what `fs subvolumegroup ls` prints", h.cfg.FS)
+	}
+
+	for _, g := range groups {
+		if g.Name != h.cfg.Group {
+			return fmt.Errorf("ceph: the volume %s holds the group %q beside %s; credential homes need a volume "+
+				"of their own, because this node's provisioning identity could reach every object in it",
+				h.cfg.FS, g.Name, h.cfg.Group)
+		}
+	}
+
+	if len(groups) != 1 {
+		return fmt.Errorf("ceph: the volume %s does not hold the group %s", h.cfg.FS, h.cfg.Group)
+	}
+
+	var ungrouped []json.RawMessage
+
+	out, err = h.cmd(ctx, "fs", "subvolume", "ls", h.cfg.FS)
+	if err != nil {
+		return fmt.Errorf("ceph: could not list the subvolumes outside a group in %s: %w", h.cfg.FS, err)
+	}
+
+	if err := json.Unmarshal(out, &ungrouped); err != nil {
+		return fmt.Errorf("ceph: the subvolumes in %s are not what `fs subvolume ls` prints", h.cfg.FS)
+	}
+
+	if len(ungrouped) > 0 {
+		return fmt.Errorf("ceph: the volume %s holds %d subvolumes outside a group; credential homes need a "+
+			"volume of their own", h.cfg.FS, len(ungrouped))
+	}
+
+	return nil
 }
 
 // minHomesRelease is the oldest Ceph whose volumes module puts a subvolume's group
@@ -581,12 +662,15 @@ func (h *Homes) poolQuota(ctx context.Context, pool string) (int64, error) {
 	return *q.MaxBytes, nil
 }
 
+// checkAbsentSubvolume names no home: a home is h and 32 hex digits.
+const checkAbsentSubvolume = "billet-check-absent"
+
 // checkNarrow proves the provisioning identity is not an administrator, on both
 // sides of its caps: the monitors must refuse it another entity's key and the list
-// of every entity, and the manager must refuse it the volumes module's commands its
-// caps do not name, a listing of its own group's homes and of every volume (each
-// answered EACCES with these caps on 19.2.3 and 20.2.0, 2026-11-30). An identity
-// with `mgr "allow *"` passes the first two and fails the last two.
+// of every entity, and the manager must refuse it an authorize outside its homes'
+// prefix and a listing of every volume (each answered EACCES with these caps,
+// 2026-11-30). An identity with `mgr "allow *"` passes the first two and fails the
+// last two.
 //
 // FUNCTIONAL, because the identity cannot read its own caps (its `auth get` names
 // only its homes' prefix), so what it can do is asked of the cluster directly.
@@ -600,7 +684,19 @@ func (h *Homes) checkNarrow(ctx context.Context) []error {
 	}{
 		{"read client.admin's key", []string{"auth", "get", "client.admin"}},
 		{"list every entity", []string{"auth", "ls"}},
-		{"list its group's homes", []string{"fs", "subvolume", "ls", h.cfg.FS, "--group_name", h.cfg.Group}},
+		// A KEY JUST PAST ITS PREFIX: refused by `entity prefix client.billet-home-
+		// <fs>-<group>-`, answered ENOENT by any wider prefix.
+		{"read a key outside its homes' prefix", []string{"auth", "get",
+			"client." + strings.TrimSuffix(EntityPrefix(h.cfg.FS, h.cfg.Group), "-") + "x-probe"}},
+		// A GROUP JUST PAST ITS OWN: refused by `group_name=<group>`, answered ENOENT
+		// by caps that name the volume alone.
+		{"reach another group", []string{"fs", "subvolumegroup", "getpath", h.cfg.FS, h.cfg.Group + "x"}},
+		// AN ID OUTSIDE ITS PREFIX, FOR A SUBVOLUME NO HOME IS NAMED: refused (EACCES)
+		// by an authorize cap with `auth_id prefix`, and answered ENOENT by one
+		// without, which could be made to hand out client.admin's key. Harmless
+		// either way, because the subvolume does not exist.
+		{"authorize a key outside its homes' prefix", []string{"fs", "subvolume", "authorize", h.cfg.FS,
+			checkAbsentSubvolume, "billet-check-probe", "--group_name", h.cfg.Group, "--access_level", "r"}},
 		{"list every volume", []string{"fs", "volume", "ls"}},
 	} {
 		_, err := h.cmd(ctx, probe.command...)
@@ -624,15 +720,36 @@ func (h *Homes) checkNarrow(ctx context.Context) []error {
 var provisioningCommands = []string{"fs subvolume create", "fs subvolume info", "fs subvolume authorize",
 	"fs subvolume deauthorize", "fs subvolume evict", "fs subvolumegroup getpath"}
 
+// volumeCommands are the listings Check reads to prove the volume is this
+// deployment's alone, granted in the volume and no further.
+var volumeCommands = []string{"fs subvolumegroup ls", "fs subvolume ls"}
+
 // ProvisioningCaps is the caps the provisioning identity needs and no more, for
 // the operating page and the host role: read-only monitors plus `auth get` on its
-// homes' keys, and the volumes module's commands in its own volume and group.
+// homes' keys, the volumes module's commands in its own volume and group, and the
+// two listings of the volume Check reads.
+//
+// AUTHORIZE NAMES ONLY ITS HOMES' KEYS. With `--tenant_id` and
+// `--allow-existing-id`, `authorize` adds a subvolume's caps to an entity that
+// already exists and prints that entity's key: measured on 20.2.0 (2026-11-30), an
+// identity whose authorize cap named only the volume and group was handed
+// client.admin's key that way. `auth_id prefix` confines it to client.billet-home-
+// <group>-, and an authorize of any other id is refused (EACCES, measured).
 func ProvisioningCaps(fs, group string) (string, string) {
-	mon := `allow r, allow command "auth get" with entity prefix client.` + EntityPrefix(group)
+	mon := `allow r, allow command "auth get" with entity prefix client.` + EntityPrefix(fs, group)
 
-	grants := make([]string, 0, len(provisioningCommands))
+	grants := make([]string, 0, len(provisioningCommands)+len(volumeCommands))
 	for _, c := range provisioningCommands {
-		grants = append(grants, `allow command "`+c+`" with vol_name=`+fs+` group_name=`+group)
+		grant := `allow command "` + c + `" with vol_name=` + fs + ` group_name=` + group
+		if c == "fs subvolume authorize" {
+			grant += ` auth_id prefix ` + EntityPrefix(fs, group)
+		}
+
+		grants = append(grants, grant)
+	}
+
+	for _, c := range volumeCommands {
+		grants = append(grants, `allow command "`+c+`" with vol_name=`+fs)
 	}
 
 	return mon, strings.Join(grants, ", ")

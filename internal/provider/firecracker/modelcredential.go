@@ -73,14 +73,20 @@ func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred ag
 
 	api := p.apiAs(j.socket(), res.UID)
 
+	// NOTHING THE VMM ANSWERS IS QUOTED, from here on: one that holds a credential
+	// already (the last one it was given) could echo it into an answer, and the client
+	// carries an answer's text into its error.
 	info, err := api.info(ctx)
 	if err != nil {
-		return fmt.Errorf("firecracker: %s did not say who it is: %w", id, err)
+		if errors.Is(err, errVMMPeer) {
+			return fmt.Errorf("firecracker: %s did not say who it is: %w", id, errVMMPeer)
+		}
+
+		return fmt.Errorf("firecracker: %s did not say who it is (its answer is not quoted)", id)
 	}
 
 	if info.ID != j.id {
-		return fmt.Errorf("firecracker: the vmm at %s calls itself %s rather than %s", j.socket(),
-			bounded(info.ID), j.id)
+		return fmt.Errorf("firecracker: the vmm at %s does not call itself %s", j.socket(), j.id)
 	}
 
 	patch := map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": map[string]any{
@@ -94,8 +100,10 @@ func (p *Provider) UpdateModelCredential(ctx context.Context, id string, cred ag
 			return fmt.Errorf("firecracker: give %s its model credential: %w", id, errVMMPeer)
 		}
 
-		return fmt.Errorf("firecracker: %s did not take its model credential (its answer is not quoted, "+
-			"because it can carry what it was sent)", id)
+		// COULD NOT TELL, NOT "REFUSED": a timeout says nothing of whether the PATCH
+		// landed, and the client's errors carry no type to tell a refusal from one.
+		return fmt.Errorf("firecracker: whether %s took its model credential could not be told (its answer is "+
+			"not quoted, because it can carry what it was sent)", id)
 	}
 
 	return nil

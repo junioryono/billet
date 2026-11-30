@@ -149,7 +149,7 @@ The per-sample series a node reports with each job records the wall time of its 
 
 | Key | Required | Meaning |
 |---|---|---|
-| `fs` | yes | the CephFS volume the homes live in; letters, digits, `_`, `.` and `-`, starting with a letter or digit, at most 63, because it lands in the identity's caps as one unquoted token |
+| `fs` | yes | the CephFS volume the homes live in, this deployment's alone (it holds this deployment's group and nothing else, which `billet check` and every home's provisioning prove): letters, digits and `.`, starting with a letter or digit, at most 63, with neither `-` nor `_`, because it ends the volume in a home key's name |
 | `group` | yes | the subvolume group holding this deployment's homes, one per deployment on a shared cluster: letters, digits and `.`, starting with a letter or digit, at most 63, with neither `-` nor `_`, because each ends the group in a name that keeps one group's homes from another's (a key's name, which the provisioning identity reads back by prefix, and the home's RADOS namespace) |
 | `user` | no | the provisioning identity, without `client.` (default `billet-homes`); `admin` and `node.ceph.user` are refused |
 | `keyring_path` | no | that identity's keyring, absolute; absent, Ceph's search path |

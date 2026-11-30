@@ -19,7 +19,8 @@ import (
 // and read back the keys it minted there. Neither key can do the other's work, so a
 // leak of either is bounded by what that one alone could do.
 type CephHomesConfig struct {
-	// FS is the CephFS volume the homes live in.
+	// FS is the CephFS volume the homes live in: ONE PER DEPLOYMENT, holding this
+	// deployment's group and nothing else, which billet check and every Ensure prove.
 	FS string `yaml:"fs"`
 
 	// Group is the subvolume group holding this deployment's homes, and is
@@ -59,15 +60,6 @@ const (
 	// minCephPublicPrefix is the broadest prefix public_network accepts.
 	minCephPublicPrefix = 8
 )
-
-// cephNameRe is a volume or group name billet will address.
-//
-// PINNED TO THE CAP GRAMMAR, NOT TO WHAT CEPH WILL CREATE. Both names land in the
-// provisioning identity's mgr caps as `with vol_name=<fs> group_name=<group>`,
-// whose value ends at whitespace or a comma and cannot be quoted there, and in argv.
-// A name of letters, digits, `_`, `.` and `-`, starting with a letter or digit, is
-// one token everywhere it goes.
-var cephNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$`)
 
 // cephGroupRe is a group name: letters, digits and '.', and neither '-' nor '_'.
 //
@@ -130,10 +122,12 @@ func CheckCephHomes(h CephHomesConfig, rbdUser string) []error {
 		}
 	}
 
-	if !cephNameRe.MatchString(h.FS) {
-		errs = append(errs, fmt.Errorf("node.ceph.homes.fs %q is not a name billet addresses: it lands in "+
-			"the provisioning identity's caps as one unquoted token, so it is letters, digits, '_', '.' and "+
-			"'-', starting with a letter or digit, at most 63", h.FS))
+	// THE VOLUME TOO ENDS AT A DASH in a home key's name (client.billet-home-<fs>-
+	// <group>-<home>), so it holds none, as a group does not.
+	if !cephGroupRe.MatchString(h.FS) {
+		errs = append(errs, fmt.Errorf("node.ceph.homes.fs %q is not a volume billet addresses: letters, "+
+			"digits and '.', starting with a letter or digit, at most 63, and neither '-' nor '_', which end "+
+			"the volume in a home key's name", h.FS))
 	}
 
 	if h.Group == "" {

@@ -142,11 +142,9 @@ func TestHomeNeedsATargetAndADocument(t *testing.T) {
 		t.Errorf("a home document billet did not write: %v", err)
 	}
 
-	for _, owner := range []string{"x", "-1", "1:x", "1:2:3"} {
-		env, _, _ = testEnv()
-		if err := Run(t.Context(), env, []string{"home", "mount", "--target", t.TempDir(), "--owner", owner,
-			"--metadata-url", url}); err == nil {
-			t.Errorf("--owner %q was accepted", owner)
+	for _, owner := range []string{"x", "-1", "1:x", "1:2:3", "1:-2"} {
+		if _, _, err := parseOwner(owner); err == nil || !strings.Contains(err.Error(), "is not UID or UID:GID") {
+			t.Errorf("--owner %q: %v", owner, err)
 		}
 	}
 

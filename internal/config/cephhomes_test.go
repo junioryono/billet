@@ -61,6 +61,8 @@ func TestAHomesBlockBilletCannotUseIsRefused(t *testing.T) {
 		{"no fs", "      fs: homes\n", "", "node.ceph.homes.fs"},
 		{"fs with a space", "fs: homes", `fs: "ho mes"`, "node.ceph.homes.fs"},
 		{"fs with a comma", "fs: homes", `fs: "a,b"`, "node.ceph.homes.fs"},
+		// ONE VOLUME'S KEY PREFIX MAY NOT BE THE START OF ANOTHER'S: homes- of homes-b-.
+		{"fs with a dash", "fs: homes", "fs: homes-b", "neither '-' nor '_'"},
 		{"group with an equals", "group: billet", "group: a=b", "node.ceph.homes.group"},
 		// ONE GROUP'S KEY PREFIX MAY NOT BE THE START OF ANOTHER'S: billet- of billet-prod-.
 		{"group with a dash", "group: billet", "group: billet-prod", "neither '-' nor '_'"},
@@ -101,7 +103,7 @@ func TestAHomesBlockAtEachLimitLoads(t *testing.T) {
 		{"the smallest size", "fs: homes", "fs: homes\n      size: 64MiB"},
 		{"a /8", "10.20.0.0/24", "10.0.0.0/8"},
 		{"one address", "10.20.0.0/24", "10.20.0.5/32"},
-		{"dotted names", "fs: homes\n      group: billet", "fs: cephfs.homes-1\n      group: billet.dep1"},
+		{"dotted names", "fs: homes\n      group: billet", "fs: cephfs.homes1\n      group: billet.dep1"},
 		{"its own identity", "fs: homes", "fs: homes\n      user: homes-provisioner"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

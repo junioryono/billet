@@ -85,9 +85,13 @@ func admitsStorageMark(out []byte) (bool, error) {
 						Meta *struct {
 							Key string `json:"key"`
 						} `json:"meta"`
+						Payload *struct {
+							Field string `json:"field"`
+						} `json:"payload"`
 					} `json:"left"`
 					Right json.RawMessage `json:"right"`
 				} `json:"match"`
+				Accept json.RawMessage `json:"accept"`
 			} `json:"expr"`
 		}
 		if err := json.Unmarshal(raw, &r); err != nil {
@@ -98,16 +102,34 @@ func admitsStorageMark(out []byte) (bool, error) {
 			continue
 		}
 
+		// THE WHOLE RULE: the mark, the set, never a guest network, and an accept; a
+		// rule with the comment and less admits something else, or nothing.
+		var marked, inSet, excludes, accepts bool
+
 		for _, e := range r.Expr {
+			if e.Accept != nil {
+				accepts = true
+			}
+
 			m := e.Match
-			if m == nil || m.Op != "==" || m.Left.Meta == nil || m.Left.Meta.Key != "mark" {
+			if m == nil {
 				continue
 			}
 
-			var mark uint64
-			if json.Unmarshal(m.Right, &mark) == nil && mark == uint64(StorageMark) {
-				return true, nil
+			switch {
+			case m.Op == "==" && m.Left.Meta != nil && m.Left.Meta.Key == "mark":
+				var mark uint64
+				marked = marked || (json.Unmarshal(m.Right, &mark) == nil && mark == uint64(StorageMark))
+			case m.Op == "==" && m.Left.Payload != nil && m.Left.Payload.Field == "daddr":
+				var set string
+				inSet = inSet || (json.Unmarshal(m.Right, &set) == nil && set == "@storage_v4")
+			case m.Op == "!=" && m.Left.Payload != nil && m.Left.Payload.Field == "daddr":
+				excludes = true
 			}
+		}
+
+		if marked && inSet && excludes && accepts {
+			return true, nil
 		}
 	}
 

@@ -17,7 +17,10 @@ var cephNet = []netip.Prefix{netip.MustParsePrefix("10.20.0.0/24")}
 // looks for, the storage one matching the mark as nft 1.0.9 lists it.
 const guardWithStorage = `{"nftables":[{"rule":{"comment":"` + GuardRuleComment + `"}},{"rule":{"comment":"` +
 	StorageRuleComment + `","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"bt-7"}},` +
-	`{"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":2984771584}},{"accept":null}]}}]}`
+	`{"match":{"op":"==","left":{"meta":{"key":"mark"}},"right":2984771584}},` +
+	`{"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"@storage_v4"}},` +
+	`{"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":{"prefix":{"addr":"172.31.0.0","len":24}}}},` +
+	`{"accept":null}]}}]}`
 
 // storageSetOf is the guard's storage_v4 set holding elems, as nft 1.0.9 lists them.
 func storageSetOf(elems string) string {
@@ -271,6 +274,19 @@ func TestTheRolesGuardAdmitsTheStorageMark(t *testing.T) {
 		t.Fatalf("the rule is used at %d and %d; input at %d, its drop at %d, forward at %d, established at %d, "+
 			"the internal drop at %d", first, second, input, hostDrop, forward, established, internalDrop)
 	}
+
+	// AN UNMARKED PACKET TO THE STORAGE NETWORK IS DROPPED BEFORE THE ESTABLISHED FLOWS
+	// ARE ACCEPTED: conntrack binds no flow to the interface that opened it.
+	unmarked := fmt.Sprintf(`'iifname @guest_ifaces meta mark != %#x ip daddr @storage_v4 ip daddr != { ' ~ `+
+		`billet_guest_nets ~ ' } tcp dport { %s } counter drop comment "billet guest storage unmarked"'`,
+		StorageMark, StoragePorts)
+	const dropUse = "{{ billet_storage_unmarked }}"
+
+	at := strings.Index(guard, dropUse)
+	if strings.Count(guard, unmarked) != 1 || strings.Count(guard, dropUse) != 1 || at < forward || at > established {
+		t.Fatalf("the unmarked drop is defined %d times and used at %d; forward at %d, established at %d",
+			strings.Count(guard, unmarked), at, forward, established)
+	}
 }
 
 // A RUNNING GUEST WITH A STORAGE NETWORK GETS ITS RULE BACK WHEN A NEW PROCESS ADOPTS
@@ -306,6 +322,15 @@ func TestAStorageNetworkTheGuardDoesNotAdmitIsRefused(t *testing.T) {
 		},
 		"another mark": func(f *fakeNft) {
 			f.guard = strings.Replace(guardWithStorage, "2984771584", "2984771585", 1)
+		},
+		"no accept": func(f *fakeNft) {
+			f.guard = strings.Replace(guardWithStorage, `,{"accept":null}`, `,{"drop":null}`, 1)
+		},
+		"not the set": func(f *fakeNft) {
+			f.guard = strings.Replace(guardWithStorage, `"right":"@storage_v4"`, `"right":"@internal_v4"`, 1)
+		},
+		"no guest networks excluded": func(f *fakeNft) {
+			f.guard = strings.Replace(guardWithStorage, `"op":"!=","left":{"payload"`, `"op":"==","left":{"payload"`, 1)
 		},
 		"the mark compared otherwise": func(f *fakeNft) {
 			f.guard = strings.Replace(guardWithStorage, `"op":"==","left":{"meta":{"key":"mark"}}`,

@@ -17,6 +17,13 @@ delete table inet billet_guard
 #}
 {% set billet_guest_nets = billet_networks | map(attribute='address') | zip(billet_networks | map(attribute='prefix')) | map('join', '/') | join(', ') %}
 {% set billet_storage_rule = 'iifname @guest_ifaces meta mark 0xb1e80000 ip daddr @storage_v4 ip daddr != { ' ~ billet_guest_nets ~ ' } tcp dport { 3300, 6789, 6800-7568 } accept comment "billet guest storage"' %}
+{#
+  AND AN UNMARKED PACKET TO IT IS DROPPED BEFORE THE ESTABLISHED FLOWS ARE ACCEPTED:
+  conntrack does not bind a flow to the interface that opened it, so a guest forging
+  the tuple of another guest's storage connection would otherwise pass as
+  established. The guest that opened it marks every packet of it.
+#}
+{% set billet_storage_unmarked = 'iifname @guest_ifaces meta mark != 0xb1e80000 ip daddr @storage_v4 ip daddr != { ' ~ billet_guest_nets ~ ' } tcp dport { 3300, 6789, 6800-7568 } counter drop comment "billet guest storage unmarked"' %}
 table inet billet_guard {
   set guest_ifaces {
     type ifname
@@ -69,6 +76,9 @@ table inet billet_guard {
 {% endif %}
 {% if (billet_guest_egress_bytes_per_second | default(0)) > 0 %}
     iifname @guest_ifaces oifname != @guest_ifaces limit rate over {{ billet_guest_egress_bytes_per_second }} bytes/second burst {{ billet_guest_egress_bytes_per_second }} bytes counter drop comment "billet guests' egress"
+{% endif %}
+{% if billet_storage_v4 | length > 0 %}
+    {{ billet_storage_unmarked }}
 {% endif %}
     ct state established,related accept
 {% if billet_storage_v4 | length > 0 %}

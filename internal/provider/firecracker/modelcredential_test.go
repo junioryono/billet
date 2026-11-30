@@ -85,8 +85,12 @@ func TestAModelCredentialReachesOnlyTheJailsOwnVMM(t *testing.T) {
 	before := len(vmm.calls())
 
 	err := h.p.UpdateModelCredential(t.Context(), theInstance, aRefreshedCredential())
-	if err == nil || !strings.Contains(err.Error(), "calls itself") {
+	if err == nil || !strings.Contains(err.Error(), "does not call itself") {
 		t.Fatalf("a VMM with another id was given a credential: %v", err)
+	}
+
+	if strings.Contains(err.Error(), "someone-else") {
+		t.Errorf("the refusal quotes what the VMM called itself: %v", err)
 	}
 
 	if strings.Contains(err.Error(), refreshedSecret) {
@@ -119,7 +123,7 @@ func TestAVMMsRefusalOfACredentialIsNotQuoted(t *testing.T) {
 	vmm.mu.Unlock()
 
 	err := h.p.UpdateModelCredential(t.Context(), theInstance, aRefreshedCredential())
-	if err == nil || !strings.Contains(err.Error(), "did not take its model credential") {
+	if err == nil || !strings.Contains(err.Error(), "took its model credential could not be told") {
 		t.Fatalf("a refused PATCH answered %v", err)
 	}
 
@@ -153,21 +157,24 @@ func TestAModelCredentialIsNeverGivenToAnotherAccountsVMM(t *testing.T) {
 		t.Errorf("the VMM was sent %v", got)
 	}
 
-	for name, stage := range map[string]func(t *testing.T, h *harness){
-		"another deployment's": func(t *testing.T, h *harness) {
+	for name, tc := range map[string]struct {
+		stage func(t *testing.T, h *harness)
+		want  string
+	}{
+		"another deployment's": {func(t *testing.T, h *harness) {
 			t.Helper()
 
 			if err := os.WriteFile(h.p.jailFor(theInstance).ownerFile(), []byte("fedcba9876543210fedcba9876543210\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-		},
-		"no recorded account": func(t *testing.T, h *harness) {
+		}, "belongs to deployment"},
+		"no recorded account": {func(t *testing.T, h *harness) {
 			t.Helper()
 
 			if err := os.Remove(h.p.jailFor(theInstance).resourceFile()); err != nil {
 				t.Fatal(err)
 			}
-		},
+		}, "has no recorded account"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -176,10 +183,11 @@ func TestAModelCredentialIsNeverGivenToAnotherAccountsVMM(t *testing.T) {
 			_, vmm := h.launch(t)
 			before := len(vmm.calls())
 
-			stage(t, h)
+			tc.stage(t, h)
 
-			if err := h.p.UpdateModelCredential(t.Context(), theInstance, aRefreshedCredential()); err == nil {
-				t.Error("the credential was given")
+			if err := h.p.UpdateModelCredential(t.Context(), theInstance, aRefreshedCredential()); err == nil ||
+				!strings.Contains(err.Error(), tc.want) {
+				t.Errorf("%v, want it to say %q", err, tc.want)
 			}
 
 			if got := vmm.calls()[before:]; len(got) != 0 {

@@ -80,6 +80,10 @@ func (f *homesFake) run(_ context.Context, _ string, args []string) ([]byte, err
 	}
 
 	switch {
+	// AN AUTHORIZE OUTSIDE THE HOMES' PREFIX, refused by the cap, as on 20.2.0.
+	case strings.HasPrefix(key, "fs subvolume authorize homes billet-check-absent "),
+		key == "auth get client.billet-home-homes-billetx-probe", key == "fs subvolumegroup getpath homes billetx":
+		return nil, cacheExitError{code: exitEACCES, message: "exit status 13: Error EACCES: access denied"}
 	case strings.HasPrefix(key, "fs subvolume create"), strings.HasPrefix(key, "fs subvolume authorize"),
 		strings.HasPrefix(key, "fs subvolumegroup getpath"):
 		return nil, nil
@@ -93,7 +97,7 @@ func (f *homesFake) run(_ context.Context, _ string, args []string) ([]byte, err
 		return nil, cacheExitError{code: exitENOENT, message: "exit status 2: Error ENOENT: failed to find it in keyring"}
 	case strings.HasPrefix(key, "auth get client.billet-home-"):
 		entity := strings.TrimPrefix(words[2], "client.")
-		name := strings.TrimPrefix(entity, "billet-home-billet-")
+		name := strings.TrimPrefix(entity, "billet-home-homes-billet-")
 		caps := f.caps
 		if caps == "" {
 			caps = fmt.Sprintf(`{"mds": "allow rw path=/volumes/billet/%s/630acf60-1373-4b66-97ea-36306f84bb09", "mon": "allow r", "osd": "allow rw pool=cephfs.homes.data namespace=%s"}`,
@@ -114,7 +118,11 @@ func (f *homesFake) run(_ context.Context, _ string, args []string) ([]byte, err
 		return []byte(`[{"name": "homes", "metadata_pool": "cephfs.homes.meta", "data_pools": ["cephfs.homes.data"]}]`), nil
 	case strings.HasPrefix(key, "osd pool get-quota"):
 		return fmt.Appendf(nil, `{"pool_name": "cephfs.homes.data", "quota_max_objects": 0, "quota_max_bytes": %s}`, f.poolQuota), nil
-	case key == "auth get client.admin", key == "auth ls", strings.HasPrefix(key, "fs subvolume ls"), key == "fs volume ls":
+	case key == "fs subvolumegroup ls homes":
+		return []byte(`[{"name": "billet"}]`), nil
+	case key == "fs subvolume ls homes":
+		return []byte(`[]`), nil
+	case key == "auth get client.admin", key == "auth ls", key == "fs volume ls":
 		return nil, cacheExitError{code: exitEACCES, message: "exit status 13: Error EACCES: access denied"}
 	case strings.HasPrefix(key, "fs subvolume deauthorize"):
 		f.mu.Lock()
@@ -177,7 +185,7 @@ func TestEnsureProvisionsAnIsolatedHomeAndProvesItsKey(t *testing.T) {
 	}
 
 	name := h.Name(homeOwner)
-	if home.Key.Reveal() != homeKey || home.Entity != "billet-home-billet-"+name || home.FS != "homes" ||
+	if home.Key.Reveal() != homeKey || home.Entity != "billet-home-homes-billet-"+name || home.FS != "homes" ||
 		home.Monitors[0].String() != "10.20.0.5:3300" || !strings.HasPrefix(home.Path, "/volumes/billet/"+name+"/") {
 		t.Errorf("the home is not the one provisioned: %#v", home)
 	}
@@ -186,8 +194,10 @@ func TestEnsureProvisionsAnIsolatedHomeAndProvesItsKey(t *testing.T) {
 	want := []string{
 		"fs subvolume create homes " + name + " --group_name billet --size 1073741824 --namespace-isolated --mode 0700",
 		"fs subvolume info homes " + name + " --group_name billet",
-		"fs subvolume authorize homes " + name + " billet-home-billet-" + name + " --group_name billet --access_level rw",
-		"auth get client.billet-home-billet-" + name,
+		"fs subvolume authorize homes " + name + " billet-home-homes-billet-" + name + " --group_name billet --access_level rw",
+		"auth get client.billet-home-homes-billet-" + name,
+		"fs subvolumegroup ls homes",
+		"fs subvolume ls homes",
 		"mon dump",
 	}
 	if !slices.Equal(got, want) {
@@ -348,7 +358,7 @@ func TestEnsureRefusesAKeyItCouldNotRead(t *testing.T) {
 	entry := func(entity, key string) string {
 		return `{"entity": "` + entity + `", "key": "` + key + `", "caps": ` + confined + `}`
 	}
-	own := entry("client.billet-home-billet-"+name, homeKey)
+	own := entry("client.billet-home-homes-billet-"+name, homeKey)
 
 	for label, answer := range map[string]reply{
 		"a failure": {err: cacheExitError{code: 110, message: "timed out"}},
@@ -410,9 +420,9 @@ func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 
 	name := h.Name(homeOwner)
 	if got := f.commands(); !slices.Equal(got, []string{
-		"fs subvolume deauthorize homes " + name + " billet-home-billet-" + name + " --group_name billet",
-		"fs subvolume evict homes " + name + " --group_name billet --auth_id billet-home-billet-" + name,
-		"auth get client.billet-home-billet-" + name,
+		"fs subvolume deauthorize homes " + name + " billet-home-homes-billet-" + name + " --group_name billet",
+		"fs subvolume evict homes " + name + " --group_name billet --auth_id billet-home-homes-billet-" + name,
+		"auth get client.billet-home-homes-billet-" + name,
 	}) {
 		t.Errorf("commands: %q", got)
 	}
@@ -422,10 +432,17 @@ func TestRevokeEvictsThenRemovesTheKey(t *testing.T) {
 	f = newHomesFake()
 	f.revoked = true
 	f.answer["fs subvolume deauthorize"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT: auth ID doesn't exist"}}
-	f.answer["fs subvolume evict"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
 
 	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err != nil {
 		t.Errorf("a key already gone is not revoked: %v", err)
+	}
+
+	// AN EVICTION THAT FOUND NO SUBVOLUME EVICTED NOTHING: could not tell.
+	f = newHomesFake()
+	f.answer["fs subvolume evict"] = reply{err: cacheExitError{code: exitENOENT, message: "Error ENOENT"}}
+
+	if err := newTestHomes(t, f).Revoke(t.Context(), homeOwner); err == nil || !strings.Contains(err.Error(), "could not tell whether") {
+		t.Errorf("a failed eviction read as revoked: %v", err)
 	}
 
 	f = newHomesFake()
@@ -480,10 +497,32 @@ func TestCheckFailsWhatAHomeCannotRestOn(t *testing.T) {
 		"auth ls answers": {func(f *homesFake) {
 			f.answer["auth ls"] = reply{out: []byte(`[]`)}
 		}, "can list every entity, so a node holding it"},
-		// mgr "allow *": the monitors refuse it, the manager does not.
-		"the manager answers": {func(f *homesFake) {
-			f.answer["fs subvolume ls"] = reply{out: []byte(`[]`)}
-		}, "can list its group's homes, so a node holding it"},
+		// mgr "allow *", or an authorize cap without its prefix: the manager reaches
+		// the command and answers that the subvolume does not exist.
+		"authorize unprefixed": {func(f *homesFake) {
+			f.answer["fs subvolume authorize homes billet-check-absent"] = reply{
+				err: cacheExitError{code: exitENOENT, message: "Error ENOENT: subvolume does not exist"}}
+		}, "could not tell whether billet-homes can authorize a key outside its homes' prefix"},
+		"another group in the volume": {func(f *homesFake) {
+			f.answer["fs subvolumegroup ls homes"] = reply{out: []byte(`[{"name": "billet"}, {"name": "other"}]`)}
+		}, `holds the group "other"`},
+		"no group in the volume": {func(f *homesFake) {
+			f.answer["fs subvolumegroup ls homes"] = reply{out: []byte(`[]`)}
+		}, "does not hold the group billet"},
+		"a subvolume outside a group": {func(f *homesFake) {
+			f.answer["fs subvolume ls homes"] = reply{out: []byte(`[{"name": "x"}]`)}
+		}, "1 subvolumes outside a group"},
+		"a wider auth get prefix": {func(f *homesFake) {
+			f.answer["auth get client.billet-home-homes-billetx-probe"] = reply{
+				err: cacheExitError{code: exitENOENT, message: "Error ENOENT: failed to find"}}
+		}, "could not tell whether billet-homes can read a key outside its homes' prefix"},
+		"caps without the group": {func(f *homesFake) {
+			f.answer["fs subvolumegroup getpath homes billetx"] = reply{
+				err: cacheExitError{code: exitENOENT, message: "Error ENOENT: group does not exist"}}
+		}, "could not tell whether billet-homes can reach another group"},
+		"groups unreadable": {func(f *homesFake) {
+			f.answer["fs subvolumegroup ls homes"] = reply{err: cacheExitError{code: exitEACCES, message: "EACCES"}}
+		}, "could not list the groups"},
 		"every volume answers": {func(f *homesFake) {
 			f.answer["fs volume ls"] = reply{out: []byte(`[]`)}
 		}, "can list every volume, so a node holding it"},
@@ -523,13 +562,25 @@ func TestTheProvisioningCapsAreTheMeasuredOnes(t *testing.T) {
 	t.Parallel()
 
 	mon, mgr := ProvisioningCaps("homes", "billet")
-	if mon != `allow r, allow command "auth get" with entity prefix client.billet-home-billet-` {
+	if mon != `allow r, allow command "auth get" with entity prefix client.billet-home-homes-billet-` {
 		t.Errorf("mon caps %q", mon)
 	}
 
-	for _, c := range []string{"create", "info", "authorize", "deauthorize", "evict"} {
-		if !strings.Contains(mgr, `allow command "fs subvolume `+c+`" with vol_name=homes group_name=billet`) {
+	for _, c := range []string{"create", "info", "deauthorize", "evict"} {
+		if !strings.Contains(mgr, `allow command "fs subvolume `+c+`" with vol_name=homes group_name=billet,`) {
 			t.Errorf("mgr caps lack %s: %s", c, mgr)
+		}
+	}
+
+	// AUTHORIZE ONLY FOR ITS HOMES' KEYS: without the prefix it handed out client.admin's.
+	if !strings.Contains(mgr, `allow command "fs subvolume authorize" with vol_name=homes group_name=billet `+
+		`auth_id prefix billet-home-homes-billet-,`) {
+		t.Errorf("authorize is not confined to the homes' keys: %s", mgr)
+	}
+
+	for _, c := range []string{"fs subvolumegroup ls", "fs subvolume ls"} {
+		if !strings.Contains(mgr, `allow command "`+c+`" with vol_name=homes`) {
+			t.Errorf("mgr caps lack the listing %s: %s", c, mgr)
 		}
 	}
 
@@ -566,8 +617,8 @@ func TestNewHomesRefusesWhatItCannotUse(t *testing.T) {
 	}
 }
 
-// THE HOST ROLE GRANTS THE CAPS ProvisioningCaps NAMES: the same commands, in the
-// same volume and group, and the same entity prefix for `auth get`.
+// THE HOST ROLE GRANTS EXACTLY THE CAPS ProvisioningCaps NAMES: its two folded
+// scalars, rendered with a volume and a group, are the function's two strings.
 func TestTheRoleGrantsTheProvisioningCaps(t *testing.T) {
 	t.Parallel()
 
@@ -577,40 +628,77 @@ func TestTheRoleGrantsTheProvisioningCaps(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	role := string(raw)
+	// folded reads a `key: >-` scalar as YAML folds it: its lines, trimmed, joined by
+	// a space, up to the first line indented no deeper than the key.
+	folded := func(key string) string {
+		lines := strings.Split(string(raw), "\n")
 
-	start := strings.Index(role, "billet_homes_mgr_commands:\n")
-	if start < 0 {
-		t.Fatal("the role lists no billet_homes_mgr_commands")
-	}
+		for i, line := range lines {
+			if strings.TrimSpace(line) != key+": >-" {
+				continue
+			}
 
-	var listed []string
+			indent := len(line) - len(strings.TrimLeft(line, " "))
 
-	for _, line := range strings.Split(role[start:], "\n")[1:] {
-		item, ok := strings.CutPrefix(strings.TrimSpace(line), "- ")
-		if !ok {
-			break
+			var parts []string
+
+			for _, next := range lines[i+1:] {
+				if strings.TrimSpace(next) == "" || len(next)-len(strings.TrimLeft(next, " ")) <= indent {
+					break
+				}
+
+				parts = append(parts, strings.TrimSpace(next))
+			}
+
+			return strings.Join(parts, " ")
 		}
 
-		listed = append(listed, item)
+		t.Fatalf("the role has no %s", key)
+
+		return ""
 	}
 
-	if !slices.Equal(listed, provisioningCommands) {
-		t.Errorf("the role grants %q, and a node runs %q", listed, provisioningCommands)
-	}
-
-	for _, want := range []string{
-		`allow r, allow command "auth get" with entity prefix client.billet-home-{{ billet_homes_group }}-`,
-		`'allow command "\1" with vol_name=' ~ billet_homes_fs ~ ' group_name=' ~ billet_homes_group`,
-	} {
-		if !strings.Contains(role, want) {
-			t.Errorf("the role's caps do not carry %q", want)
-		}
+	render := func(s string) string {
+		return strings.NewReplacer("{{ billet_homes_fs }}", "FS", "{{ billet_homes_group }}", "GROUP").Replace(s)
 	}
 
 	mon, mgr := ProvisioningCaps("FS", "GROUP")
-	if mon != "allow r, allow command \"auth get\" with entity prefix client.billet-home-GROUP-" ||
-		!strings.HasPrefix(mgr, `allow command "fs subvolume create" with vol_name=FS group_name=GROUP, `) {
-		t.Errorf("ProvisioningCaps no longer has the shape the role renders: %q %q", mon, mgr)
+
+	if got := render(folded("billet_homes_mon_caps")); got != mon {
+		t.Errorf("the role's mon caps are\n%s\nand a node needs\n%s", got, mon)
+	}
+
+	if got := render(folded("billet_homes_mgr_caps")); got != mgr {
+		t.Errorf("the role's mgr caps are\n%s\nand a node needs\n%s", got, mgr)
+	}
+}
+
+// A VOLUME ANOTHER GROUP SHARES IS REFUSED AT THE MOMENT A KEY WOULD BE HANDED OUT:
+// that group's identity could add its own caps to the key, or reach every object.
+func TestEnsureRefusesAVolumeItDoesNotHoldAlone(t *testing.T) {
+	t.Parallel()
+
+	for label, edit := range map[string]func(*homesFake){
+		"another group": func(f *homesFake) {
+			f.answer["fs subvolumegroup ls homes"] = reply{out: []byte(`[{"name": "billet"}, {"name": "other"}]`)}
+		},
+		"a subvolume outside a group": func(f *homesFake) {
+			f.answer["fs subvolume ls homes"] = reply{out: []byte(`[{"name": "x"}]`)}
+		},
+		"unreadable": func(f *homesFake) {
+			f.answer["fs subvolume ls homes"] = reply{err: cacheExitError{code: 110, message: "timed out"}}
+		},
+	} {
+		f := newHomesFake()
+		edit(f)
+
+		home, err := newTestHomes(t, f).Ensure(t.Context(), homeOwner)
+		if !errors.Is(err, ErrIsolationUnproved) {
+			t.Errorf("%s: %v", label, err)
+		}
+
+		if home.Key.Reveal() != "" {
+			t.Errorf("%s: a key was handed out", label)
+		}
 	}
 }

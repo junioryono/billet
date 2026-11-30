@@ -133,10 +133,11 @@ func MintBedrock(ctx context.Context, sts Assumer, req MintRequest) (ModelCreden
 		return ModelCredential{}, fmt.Errorf("agentauth: assume the owner's role: %w", err)
 	}
 
-	// AN EXPIRY ALREADY PAST, OR LATER THAN ASKED, IS NOT THE ANSWER TO THIS REQUEST:
-	// the first would reach a guest dead, and the second says more than a role's
-	// session can last, so either is refused rather than handed on.
-	if !expires.After(now) || expires.After(now.Add(duration+expirySkew)) {
+	// AN EXPIRY SOONER THAN STS'S SHORTEST SESSION (LESS THE SKEW), OR LATER THAN
+	// ASKED, IS NOT THE ANSWER TO THIS REQUEST: the first could reach a guest dead or
+	// about to die, and the second says more than a role's session can last, so
+	// either is refused rather than handed on.
+	if expires.Before(now.Add(MinBedrockDuration-expirySkew)) || expires.After(now.Add(duration+expirySkew)) {
 		return ModelCredential{}, fmt.Errorf("agentauth: STS answered with a credential expiring at %s, and one "+
 			"asked for %s at %s expires within that", expires.UTC().Format(time.RFC3339), duration,
 			now.UTC().Format(time.RFC3339))

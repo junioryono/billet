@@ -11,8 +11,10 @@
   gather_facts: false
   vars:
     billet_gate_role: "{{ playbook_dir }}/../roles/host"
+    # TWO NETWORKS, so the exclusion's list is built from more than one.
     billet_networks:
       - {name: billetgate0, address: 192.0.2.1, prefix: 24}
+      - {name: billetgate1, address: 198.51.100.1, prefix: 24}
     billet_guest_denied_ipv4: [10.0.0.0/8, 169.254.0.0/16]
     billet_guest_denied_ipv6: [fc00::/7]
     billet_guest_host_tcp_ports: [53, 7718]
@@ -31,8 +33,11 @@
     # The rule internal/egress pins too (TestTheRolesGuardAdmitsTheStorageMark), by the
     # mark, the ports and the comment checkStorageGuard looks for.
     billet_gate_rule: >-
-      iifname @guest_ifaces meta mark 0xb1e80000 ip daddr @storage_v4 ip daddr != { 192.0.2.1/24 }
+      iifname @guest_ifaces meta mark 0xb1e80000 ip daddr @storage_v4 ip daddr != { 192.0.2.1/24, 198.51.100.1/24 }
       tcp dport { 3300, 6789, 6800-7568 } accept comment "billet guest storage"
+    billet_gate_unmarked: >-
+      iifname @guest_ifaces meta mark != 0xb1e80000 ip daddr @storage_v4 ip daddr != { 192.0.2.1/24, 198.51.100.1/24 }
+      tcp dport { 3300, 6789, 6800-7568 } counter drop comment "billet guest storage unmarked"
     billet_gate_set: |2
 
         set storage_v4 {
@@ -67,19 +72,21 @@
         internal_drop: "{{ billet_gate_on.index('counter drop comment \"billet guest -> internal v4\"') }}"
         first: "{{ billet_gate_on.index(billet_gate_rule) }}"
         second: "{{ billet_gate_on.rindex(billet_gate_rule) }}"
+        unmarked: "{{ billet_gate_on.index(billet_gate_unmarked) }}"
       ansible.builtin.assert:
         that:
           - billet_gate_on.count(billet_gate_rule) == 2
+          - billet_gate_on.count(billet_gate_unmarked) == 1
           - billet_gate_on.count(billet_gate_set) == 1
           - input_at | int < first | int < host_drop | int < forward_at | int
-          - established | int < second | int < internal_drop | int
+          - forward_at | int < unmarked | int < established | int < second | int < internal_drop | int
 
     - name: Require nothing else to differ
       ansible.builtin.assert:
         that:
           - >-
-            billet_gate_on.replace('    ' + billet_gate_rule + '\n', '').replace(billet_gate_set, '') ==
-            billet_gate_off
+            billet_gate_on.replace('    ' + billet_gate_rule + '\n', '').replace('    ' + billet_gate_unmarked + '\n', '')
+            .replace(billet_gate_set, '') == billet_gate_off
 
     - name: Find nft
       ansible.builtin.stat:

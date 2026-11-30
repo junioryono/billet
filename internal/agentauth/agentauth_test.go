@@ -373,11 +373,14 @@ func TestMintBedrockRefusesWhatSTSCannotGive(t *testing.T) {
 		expires time.Time
 		minted  bool
 	}{
-		"already past":          {mintNow.Add(-time.Second), false},
-		"now":                   {mintNow, false},
-		"a second ahead":        {mintNow.Add(time.Second), true},
-		"the hour and the skew": {mintNow.Add(time.Hour + expirySkew), true},
-		"past the skew":         {mintNow.Add(time.Hour + expirySkew + time.Second), false},
+		"already past":   {mintNow.Add(-time.Second), false},
+		"now":            {mintNow, false},
+		"a second ahead": {mintNow.Add(time.Second), false},
+		// STS's SHORTEST SESSION LESS THE SKEW, each side of it.
+		"just short of ten minutes": {mintNow.Add(MinBedrockDuration - expirySkew - time.Second), false},
+		"ten minutes":               {mintNow.Add(MinBedrockDuration - expirySkew), true},
+		"the hour and the skew":     {mintNow.Add(time.Hour + expirySkew), true},
+		"past the skew":             {mintNow.Add(time.Hour + expirySkew + time.Second), false},
 	} {
 		sts := goodSTS()
 		sts.expires = tc.expires

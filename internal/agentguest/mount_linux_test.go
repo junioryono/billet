@@ -3,6 +3,7 @@
 package agentguest
 
 import (
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -96,10 +97,10 @@ func TestUnmountingWhereNoHomeIsMountedIsAnAnswer(t *testing.T) {
 func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 	t.Parallel()
 
-	ids, err := parseCephMounts([]byte("22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n" +
-		"512 29 0:55 /volumes/billet/h0/uuid /home/agent/.claude rw,nosuid,nodev shared:300 - ceph " +
-		"billet-home-billet-h0@3ca15a40.homes=/volumes/billet/h0/uuid rw,secret=<hidden>\n" +
-		"513 29 0:56 / /mnt/x rw - ceph x rw\n"))
+	ids, err := parseMountIDs([]byte("22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n"+
+		"512 29 0:55 /volumes/billet/h0/uuid /home/agent/.claude rw,nosuid,nodev shared:300 - ceph "+
+		"billet-home-billet-h0@3ca15a40.homes=/volumes/billet/h0/uuid rw,secret=<hidden>\n"+
+		"513 29 0:56 / /mnt/x rw - ceph x rw\n"), cephType)
 	if err != nil || len(ids) != 2 || !ids[512] || !ids[513] || ids[22] {
 		t.Fatalf("ids %v, %v", ids, err)
 	}
@@ -109,7 +110,7 @@ func TestTheMountTableIsReadByIDAndType(t *testing.T) {
 		"no type":      "22 1 0:21 / /proc rw -\n",
 		"no id":        "x 1 0:21 / /proc rw - proc proc rw\n",
 	} {
-		if _, err := parseCephMounts([]byte(line)); err == nil {
+		if _, err := parseMountIDs([]byte(line), cephType); err == nil {
 			t.Errorf("%s: read as a table", name)
 		}
 	}
@@ -146,5 +147,89 @@ func TestAMountIDIsOneTheTableLists(t *testing.T) {
 
 	if !listed {
 		t.Errorf("mount %d is not in the table", id)
+	}
+}
+
+// A PINNED UNMOUNT REMOVES THE MOUNT IT NAMES AND NOTHING ELSE, even after an
+// ancestor of the target is renamed and a plain directory put where the target was:
+// on tmpfs, as root, in a mount namespace that is thrown away
+// (BILLET_TEST_MOUNT_NS=1 under `unshare -m --propagation private`).
+func TestAPinnedUnmountRemovesTheMountItNamesAndNothingElse(t *testing.T) {
+	if os.Getenv("BILLET_TEST_MOUNT_NS") == "" || os.Geteuid() != 0 {
+		t.Skip("set BILLET_TEST_MOUNT_NS=1 and run as root in a private mount namespace to run this")
+	}
+
+	base := filepath.Join(t.TempDir(), "agent")
+	target := filepath.Join(base, "home")
+	other := filepath.Join(t.TempDir(), "other")
+
+	for _, dir := range []string{target, other} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mountTmpfs := func(at string) uint64 {
+		t.Helper()
+
+		before, err := mountIDs("tmpfs")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := unix.Mount("tmpfs", at, "tmpfs", 0, "size=1m"); err != nil {
+			t.Fatalf("mount tmpfs at %s: %v", at, err)
+		}
+
+		// EINVAL IS A MOUNT THE TEST ALREADY TOOK; anything else is said.
+		t.Cleanup(func() {
+			if err := unix.Unmount(at, unix.MNT_DETACH); err != nil && !errors.Is(err, unix.EINVAL) {
+				t.Logf("unmount %s: %v", at, err)
+			}
+		})
+
+		made, err := newIDs(before, "tmpfs")
+		if err != nil || len(made) != 1 {
+			t.Fatalf("the new mount is %v, %v", made, err)
+		}
+
+		return made[0]
+	}
+
+	home, elsewhere := mountTmpfs(target), mountTmpfs(other)
+
+	parent, name, err := pinParent(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(parent) }()
+
+	// ASKED FOR ANOTHER MOUNT'S ID, IT UNMOUNTS NOTHING.
+	if err := unmountPinned(parent, name, []uint64{elsewhere}, "tmpfs"); err == nil {
+		t.Fatal("a pinned unmount took a mount it was not asked for")
+	}
+
+	// THE ANCESTOR MOVES, AND A PLAIN DIRECTORY TAKES THE TARGET'S PATH: the pinned
+	// parent still leads to the real mount, which is the one unmounted.
+	if err := os.Rename(base, base+".moved"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.MkdirAll(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := unmountPinned(parent, name, []uint64{home}, "tmpfs"); err != nil {
+		t.Fatalf("unmountPinned: %v", err)
+	}
+
+	now, err := mountIDs("tmpfs")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if now[home] || !now[elsewhere] {
+		t.Errorf("after the unmount the home is mounted %v and the other mount %v; want false and true",
+			now[home], now[elsewhere])
 	}
 }

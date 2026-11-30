@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -23,6 +24,9 @@ const cephSuperMagic = 0x00c36400
 // mountInfo is where the kernel lists this process's mounts by id.
 const mountInfo = "/proc/self/mountinfo"
 
+// cephType is CephFS's filesystem type as the mount table names it.
+const cephType = "ceph"
+
 // ErrMounted is a target that already holds a CephFS mount.
 var ErrMounted = errors.New("agentguest: a home is already mounted there")
 
@@ -34,13 +38,13 @@ var ErrMounted = errors.New("agentguest: a home is already mounted there")
 // argv (no mount.ceph helper runs) and never in a file. The kernel shows it as
 // hidden in /proc/mounts.
 //
-// THROUGH THE DESCRIPTOR OF THE DIRECTORY THAT WAS CHECKED: the target is opened
-// without following a symlink, proved an empty directory that holds no mount
-// already, and mounted on through /proc/self/fd, so a path swapped after the check
-// is not where the home lands. AND OWNERSHIP ONLY TO THE MOUNT JUST MADE: what the
-// path leads to afterwards is given to uid only when it is a CephFS mount whose id
-// the kernel did not list before this mount, which only this mount can be, because
-// only root mounts and the target's ancestors may be the agent user's to swap.
+// THROUGH DESCRIPTORS, NEVER A PATH WALKED TWICE. The target's parent is opened
+// with no symlink anywhere in its path and kept: every later step names the target
+// through it, so renaming an ancestor afterwards (the target may sit in the agent
+// user's own directories) moves nothing billet acts on, and a mountpoint cannot be
+// renamed out from under it. The target is proved an empty directory that holds no
+// mount, mounted on through its own descriptor, and given to uid only when what it
+// leads to is a CephFS mount the kernel did not list before this one.
 //
 // msgr2 IN SECURE MODE, so what the home carries (the agent's login) is encrypted
 // between the guest and the cluster, and noshare, so this mount's client is its own.
@@ -49,7 +53,13 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 		return err
 	}
 
-	fd, err := unix.Open(target, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	parent, name, err := pinParent(target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(parent) }()
+
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("agentguest: open %s as a directory: %w", target, err)
 	}
@@ -68,7 +78,7 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 	}
 
 	// BEFORE THE MOUNT, so the mount this makes is the one CephFS id not listed here.
-	before, err := cephMounts()
+	before, err := mountIDs(cephType)
 	if err != nil {
 		return err
 	}
@@ -81,7 +91,7 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 	source := home.Entity + "@" + home.FSID + "." + home.FS + "=" + home.Path
 	data := "mon_addr=" + strings.Join(monitors, "/") + ",secret=" + home.Key.Reveal() + ",ms_mode=secure,noshare"
 
-	if err := unix.Mount(source, "/proc/self/fd/"+strconv.Itoa(fd), "ceph", unix.MS_NOSUID|unix.MS_NODEV,
+	if err := unix.Mount(source, "/proc/self/fd/"+strconv.Itoa(fd), cephType, unix.MS_NOSUID|unix.MS_NODEV,
 		data); err != nil {
 		// THE ERRNO AND NOTHING OF THE DATA, which holds the key.
 		return fmt.Errorf("agentguest: mount the home at %s: %w", target, err)
@@ -91,8 +101,18 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 		return nil
 	}
 
-	if err := chownRoot(target, uid, gid, before); err != nil {
-		if unmountErr := unmountProved(target, before); unmountErr != nil {
+	made, err := newIDs(before, cephType)
+	if err == nil {
+		err = chownRoot(parent, name, uid, gid, made)
+	}
+
+	if err != nil {
+		if len(made) == 0 {
+			return errors.Join(err, fmt.Errorf("agentguest: and which mount at %s is the home could not be told, "+
+				"so it stays mounted", target))
+		}
+
+		if unmountErr := unmountPinned(parent, name, made, cephType); unmountErr != nil {
 			return errors.Join(err, unmountErr)
 		}
 
@@ -102,43 +122,32 @@ func Mount(home agentauth.Home, target string, uid, gid int) error {
 	return nil
 }
 
-// chownRoot gives the root of the mount just made at target to uid and gid: a
-// CephFS mount the kernel did not list in before.
-func chownRoot(target string, uid, gid int, before map[uint64]bool) error {
-	root, err := unix.Open(target, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+// pinParent opens target's parent with no symlink anywhere in its path, and names
+// target's last component, through which every later step reaches it.
+func pinParent(target string) (int, string, error) {
+	clean := filepath.Clean(target)
+	if !filepath.IsAbs(clean) || clean == "/" {
+		return -1, "", fmt.Errorf("agentguest: %s is not an absolute path to a directory", target)
+	}
+
+	dir, name := filepath.Split(clean)
+
+	parent, err := unix.Openat2(unix.AT_FDCWD, dir, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
+	})
 	if err != nil {
-		return fmt.Errorf("agentguest: open the home's root: %w", err)
-	}
-	defer func() { _ = unix.Close(root) }()
-
-	id, err := mountID(root)
-	if err != nil {
-		return err
+		return -1, "", fmt.Errorf("agentguest: open %s with no symlink in its path: %w", dir, err)
 	}
 
-	now, err := cephMounts()
-	if err != nil {
-		return err
-	}
-
-	if !now[id] || before[id] {
-		return fmt.Errorf("agentguest: %s does not lead to the home just mounted, so it is not given to %d:%d",
-			target, uid, gid)
-	}
-
-	if err := unix.Fchown(root, uid, gid); err != nil {
-		return fmt.Errorf("agentguest: give the home to %d:%d: %w", uid, gid, err)
-	}
-
-	return nil
+	return parent, name, nil
 }
 
-// unmountProved unmounts the CephFS mount at target that is not in before, and
-// proves it gone.
-func unmountProved(target string, before map[uint64]bool) error {
-	now, err := cephMounts()
+// newIDs is the mounts of fstype the kernel lists now and did not in before.
+func newIDs(before map[uint64]bool, fstype string) ([]uint64, error) {
+	now, err := mountIDs(fstype)
 	if err != nil {
-		return fmt.Errorf("agentguest: and whether the home at %s is still mounted could not be told: %w", target, err)
+		return nil, err
 	}
 
 	var made []uint64
@@ -149,34 +158,107 @@ func unmountProved(target string, before map[uint64]bool) error {
 		}
 	}
 
-	if err := unix.Unmount(target, unix.UMOUNT_NOFOLLOW); err != nil {
-		return fmt.Errorf("agentguest: and the home at %s stays mounted: %w", target, err)
+	return made, nil
+}
+
+// chownRoot gives the root of the mount at parent/name to uid and gid, when that
+// mount is one of made.
+func chownRoot(parent int, name string, uid, gid int, made []uint64) error {
+	root, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("agentguest: open the home's root: %w", err)
+	}
+	defer func() { _ = unix.Close(root) }()
+
+	id, err := mountID(root)
+	if err != nil {
+		return err
 	}
 
-	return provedGone(target, made)
+	if !contains(made, id) {
+		return fmt.Errorf("agentguest: %s does not lead to the home just mounted, so it is not given to %d:%d",
+			name, uid, gid)
+	}
+
+	if err := unix.Fchown(root, uid, gid); err != nil {
+		return fmt.Errorf("agentguest: give the home to %d:%d: %w", uid, gid, err)
+	}
+
+	return nil
+}
+
+// unmountPinned unmounts the mount at parent/name when it is one of want, through
+// the pinned parent, and proves it gone from the kernel's table of fstype mounts.
+func unmountPinned(parent int, name string, want []uint64, fstype string) error {
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("agentguest: open %s to unmount it: %w", name, err)
+	}
+
+	id, err := mountID(fd)
+	_ = unix.Close(fd)
+
+	if err != nil {
+		return err
+	}
+
+	if !contains(want, id) {
+		return fmt.Errorf("agentguest: %s does not lead to the mount to unmount (mount %d), so nothing is unmounted",
+			name, id)
+	}
+
+	// THROUGH THE PINNED PARENT: the magic link is the parent's inode, so no ancestor
+	// is walked again, and name is a mountpoint, which cannot be renamed.
+	if err := unix.Unmount("/proc/self/fd/"+strconv.Itoa(parent)+"/"+name, unix.UMOUNT_NOFOLLOW); err != nil {
+		return fmt.Errorf("agentguest: unmount %s: %w", name, err)
+	}
+
+	return provedGone(name, want, fstype)
 }
 
 // Unmount drains a home's writes and unmounts it, the step a suspension's barrier
 // takes before the guest is captured (ADR-017), so a restore never resumes a client
-// session of this mount. A target holding no home is an answer, not an error.
+// session of this mount.
 //
 // THE WRITES FIRST, AND A FAILURE KEEPS THE MOUNT: an unmount whose writes could
-// not be drained would lose what the agent last wrote to its login. AND THE MOUNT
-// WHOSE WRITES WERE DRAINED IS THE ONE PROVED GONE: its id is read from the
-// descriptor that was synced, and the unmount succeeds only once the kernel no
-// longer lists it, so a path swapped between the two cannot report a home unmounted
-// that is still mounted somewhere else.
+// not be drained would lose what the agent last wrote to its login. THE MOUNT
+// WHOSE WRITES WERE DRAINED IS THE ONE UNMOUNTED AND PROVED GONE, through the
+// pinned parent. AND NO HOME AT THE TARGET IS NOT "UNMOUNTED" WHILE A CEPHFS MOUNT
+// REMAINS: a target that stopped leading to the home leaves it mounted somewhere,
+// which the barrier must not read as done.
 func Unmount(target string) error {
-	fd, err := unix.Open(target, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	parent, name, err := pinParent(target)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(parent) }()
+
+	fd, err := unix.Openat(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("agentguest: open %s: %w", target, err)
 	}
 
 	mounted, err := isCeph(fd)
-	if err != nil || !mounted {
+	if err != nil {
 		_ = unix.Close(fd)
 
 		return err
+	}
+
+	if !mounted {
+		_ = unix.Close(fd)
+
+		remaining, err := mountIDs(cephType)
+		if err != nil {
+			return fmt.Errorf("agentguest: whether a home is still mounted could not be told: %w", err)
+		}
+
+		if len(remaining) > 0 {
+			return fmt.Errorf("agentguest: %s holds no home, and %d CephFS mounts remain that it does not lead to",
+				target, len(remaining))
+		}
+
+		return nil
 	}
 
 	id, err := mountID(fd)
@@ -196,28 +278,33 @@ func Unmount(target string) error {
 		return fmt.Errorf("agentguest: close %s: %w", target, err)
 	}
 
-	if err := unix.Unmount(target, unix.UMOUNT_NOFOLLOW); err != nil {
-		return fmt.Errorf("agentguest: unmount the home at %s: %w", target, err)
-	}
-
-	return provedGone(target, []uint64{id})
+	return unmountPinned(parent, name, []uint64{id}, cephType)
 }
 
-// provedGone answers whether the kernel no longer lists any of ids.
-func provedGone(target string, ids []uint64) error {
-	now, err := cephMounts()
+// provedGone answers whether the kernel no longer lists any of ids among fstype.
+func provedGone(target string, ids []uint64, fstype string) error {
+	now, err := mountIDs(fstype)
 	if err != nil {
-		return fmt.Errorf("agentguest: whether the home at %s is unmounted could not be told: %w", target, err)
+		return fmt.Errorf("agentguest: whether %s is unmounted could not be told: %w", target, err)
 	}
 
 	for _, id := range ids {
 		if now[id] {
-			return fmt.Errorf("agentguest: the home that was at %s is still mounted (mount %d): the path no "+
-				"longer leads to it", target, id)
+			return fmt.Errorf("agentguest: the mount at %s is still mounted (mount %d)", target, id)
 		}
 	}
 
 	return nil
+}
+
+func contains(ids []uint64, id uint64) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+
+	return false
 }
 
 // isCeph answers whether fd's filesystem is CephFS.
@@ -244,19 +331,19 @@ func mountID(fd int) (uint64, error) {
 	return stx.Mnt_id, nil
 }
 
-// cephMounts is the ids of every CephFS mount the kernel lists for this process.
-func cephMounts() (map[uint64]bool, error) {
+// mountIDs is the ids of every mount of fstype the kernel lists for this process.
+func mountIDs(fstype string) (map[uint64]bool, error) {
 	raw, err := os.ReadFile(mountInfo)
 	if err != nil {
 		return nil, fmt.Errorf("agentguest: read the mount table: %w", err)
 	}
 
-	return parseCephMounts(raw)
+	return parseMountIDs(raw, fstype)
 }
 
-// parseCephMounts reads mountinfo: an id first, and the filesystem type after the
+// parseMountIDs reads mountinfo: an id first, and the filesystem type after the
 // lone "-" that ends the optional fields.
-func parseCephMounts(raw []byte) (map[uint64]bool, error) {
+func parseMountIDs(raw []byte, fstype string) (map[uint64]bool, error) {
 	ids := map[uint64]bool{}
 
 	sc := bufio.NewScanner(bytes.NewReader(raw))
@@ -283,7 +370,7 @@ func parseCephMounts(raw []byte) (map[uint64]bool, error) {
 			return nil, errors.New("agentguest: the mount table has a line without an id")
 		}
 
-		if fields[sep+1] == "ceph" {
+		if fields[sep+1] == fstype {
 			ids[id] = true
 		}
 	}

@@ -41,6 +41,7 @@ func TestRealEgressReachesTheStorageNetworkOnlyByTheMark(t *testing.T) { //nolin
 	script := fmt.Sprintf(`add set inet billet_guard storage_v4 { type ipv4_addr; flags interval; auto-merge; elements = { %[3]s } }
 insert rule inet billet_guard input iifname %[1]q meta mark %#[2]x ip daddr @storage_v4 ip daddr != { %[7]s } tcp dport { %[4]s } accept comment %[5]q
 add chain inet billet_guard forward { type filter hook forward priority filter; policy accept; }
+add rule inet billet_guard forward iifname %[1]q meta mark != %#[2]x ip daddr @storage_v4 ip daddr != { %[7]s } tcp dport { %[4]s } counter drop comment "billet guest storage unmarked"
 add rule inet billet_guard forward ct state established,related accept
 add rule inet billet_guard forward iifname %[1]q meta mark %#[2]x ip daddr @storage_v4 ip daddr != { %[7]s } tcp dport { %[4]s } accept comment %[5]q
 add rule inet billet_guard forward iifname %[1]q ip daddr %[6]s counter drop

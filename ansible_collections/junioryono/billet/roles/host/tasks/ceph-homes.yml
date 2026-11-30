@@ -10,37 +10,41 @@
     billet_homes_group: "{{ billet_effective_config.node.ceph.homes.group | default('', true) }}"
     billet_homes_user: "{{ billet_effective_config.node.ceph.homes.user | default('billet-homes', true) }}"
 
-# THE GROUP IS REQUIRED AND HOLDS NEITHER '-' NOR '_': each ends the group in a name
-# that keeps one group's homes from another's (the key's prefix, the RADOS namespace),
-# config's rule (CheckCephHomes) and the reason it is never defaulted.
-- name: Require a group billet addresses
+# THE VOLUME AND THE GROUP ARE REQUIRED AND HOLD NEITHER '-' NOR '_': each ends its
+# name in a home key's name (client.billet-home-<fs>-<group>-<home>), which the
+# provisioning identity reads back by prefix, and the group ends it in a home's RADOS
+# namespace; config's rule (CheckCephHomes), and the reason neither is defaulted.
+- name: Require a volume and a group billet addresses
   ansible.builtin.assert:
     that:
+      - billet_homes_fs is match('^[A-Za-z0-9][A-Za-z0-9.]{0,62}$')
       - billet_homes_group is match('^[A-Za-z0-9][A-Za-z0-9.]{0,62}$')
     fail_msg: >-
-      node.ceph.homes.group is required, one per deployment, of letters, digits and '.', with neither '-' nor '_'.
+      node.ceph.homes.fs and node.ceph.homes.group are required, one volume per deployment, each of letters,
+      digits and '.', with neither '-' nor '_'.
 
+# EXACTLY ProvisioningCaps' (TestTheRoleGrantsTheProvisioningCaps renders these and
+# compares): authorize only for its homes' keys, because without `auth_id prefix` an
+# authorize with --tenant_id and --allow-existing-id handed client.admin's key to an
+# identity confined to its volume and group (measured 2026-11-30, 20.2.0); and the
+# two listings of the volume `billet check` reads to prove the volume is this
+# deployment's alone.
 - name: Name the provisioning identity's keyring and caps
   ansible.builtin.set_fact:
     billet_homes_keyring: >-
       {{ billet_effective_config.node.ceph.homes.keyring_path
          | default('/etc/ceph/ceph.client.' ~ billet_homes_user ~ '.keyring', true) }}
     billet_homes_mon_caps: >-
-      allow r, allow command "auth get" with entity prefix client.billet-home-{{ billet_homes_group }}-
+      allow r, allow command "auth get" with entity prefix client.billet-home-{{ billet_homes_fs }}-{{ billet_homes_group }}-
     billet_homes_mgr_caps: >-
-      {{ billet_homes_mgr_commands
-         | map('regex_replace', '^(.*)$', 'allow command "\1" with vol_name=' ~ billet_homes_fs ~ ' group_name=' ~ billet_homes_group)
-         | join(', ') }}
-  vars:
-    # THE VOLUMES MODULE'S COMMANDS A NODE RUNS, in one volume and one group, and no
-    # other: it cannot remove a home, list the group, or name another group's.
-    billet_homes_mgr_commands:
-      - fs subvolume create
-      - fs subvolume info
-      - fs subvolume authorize
-      - fs subvolume deauthorize
-      - fs subvolume evict
-      - fs subvolumegroup getpath
+      allow command "fs subvolume create" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolume info" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolume authorize" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }} auth_id prefix billet-home-{{ billet_homes_fs }}-{{ billet_homes_group }}-,
+      allow command "fs subvolume deauthorize" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolume evict" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolumegroup getpath" with vol_name={{ billet_homes_fs }} group_name={{ billet_homes_group }},
+      allow command "fs subvolumegroup ls" with vol_name={{ billet_homes_fs }},
+      allow command "fs subvolume ls" with vol_name={{ billet_homes_fs }}
 
 # A HOME'S OWN QUOTA IS ENFORCED BY ITS CLIENT, which is guest root holding RADOS
 # write access to its namespace, and writes past it (measured 2026-11-30, 19.2.3 and
@@ -103,14 +107,25 @@
   changed_when: false
   become: true
 
-# get-or-create REFUSES an existing identity whose caps differ, so a provisioning
-# identity somebody widened by hand fails the converge rather than being kept.
+# THE IDENTITY IS BILLET'S, SO ITS CAPS ARE SET, NOT COMPARED: created when it is not
+# there, then given exactly the caps above with `auth caps`, which replaces whatever it
+# held, so a converge narrows an identity somebody widened by hand and carries an
+# upgrade's new caps to an old one.
 #
 # NOT `-o <keyring>`: the ceph command truncates that file before it fails, so a
 # refused get-or-create left an empty keyring, mode 0644, where a working one had
-# been (measured 2026-11-30, 20.2.0). The keyring is read from stdout, which carries
-# the key and so is never logged, and installed whole and 0600 only once the command
-# succeeded; its stderr, which carries no key, is what a refusal says.
+# been (measured 2026-11-30, 20.2.0). The keyring is read from `auth get`'s stdout,
+# which carries the key and so is never logged, and installed whole and 0600 only
+# once that succeeded; stderr, which carries no key, is what a failure says.
+- name: Look for the provisioning identity
+  ansible.builtin.command:
+    argv: [ceph, auth, get, "client.{{ billet_homes_user }}"]
+  register: billet_homes_existing
+  changed_when: false
+  failed_when: billet_homes_existing.rc not in [0, 2]
+  no_log: true
+  become: true
+
 - name: Create the provisioning identity
   ansible.builtin.command:
     argv:
@@ -122,21 +137,41 @@
       - "{{ billet_homes_mon_caps }}"
       - mgr
       - "{{ billet_homes_mgr_caps }}"
+  when: billet_homes_existing.rc == 2
+  no_log: true
+  become: true
+
+- name: Give the provisioning identity exactly its caps
+  ansible.builtin.command:
+    argv:
+      - ceph
+      - auth
+      - caps
+      - "client.{{ billet_homes_user }}"
+      - mon
+      - "{{ billet_homes_mon_caps }}"
+      - mgr
+      - "{{ billet_homes_mgr_caps }}"
+  changed_when: false
+  become: true
+
+- name: Read the provisioning identity's keyring
+  ansible.builtin.command:
+    argv: [ceph, auth, get, "client.{{ billet_homes_user }}"]
   register: billet_homes_identity
   changed_when: false
   failed_when: false
   no_log: true
   become: true
 
-- name: Require the provisioning identity to have been created with exactly its caps
+- name: Require the provisioning identity's keyring
   ansible.builtin.assert:
     that:
       - billet_homes_identity.rc == 0
       - "'[client.' ~ billet_homes_user ~ ']' in billet_homes_identity.stdout"
     fail_msg: >-
-      ceph auth get-or-create client.{{ billet_homes_user }} answered {{ billet_homes_identity.rc }}:
-      {{ billet_homes_identity.stderr | default('') }}. An identity that exists with other caps is refused, never
-      kept; give it the caps the operating page names, or remove it, and converge again.
+      ceph auth get client.{{ billet_homes_user }} answered {{ billet_homes_identity.rc }}:
+      {{ billet_homes_identity.stderr | default('') }}
 
 - name: Install the provisioning identity's keyring
   ansible.builtin.copy:
