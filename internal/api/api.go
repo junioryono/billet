@@ -104,7 +104,7 @@ func Routes() []Route {
 			PathParameter: "id", Status: http.StatusAccepted,
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/resume", OperationID: "resumeWorkspace",
-			Summary: "Record a request to resume one of the caller's suspended workspaces",
+			Summary:  "Record a request to resume one of the caller's suspended workspaces",
 			Response: WorkspaceResponse{}, PathParameter: "id", Status: http.StatusAccepted,
 			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
 	}

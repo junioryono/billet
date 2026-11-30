@@ -1,0 +1,375 @@
+// Package ws is `billet ws`: a person's own workspaces (ADR-017, #517), from their
+// own terminal, through the control plane's edge. It signs the person in through
+// the edge's authorisation server (a browser on this machine, or a code entered in
+// one anywhere), keeps the token it is given in the person's configuration
+// directory, and lists, creates, forks, suspends, resumes, removes and attaches to
+// the workspaces the control plane says are theirs.
+//
+// IT OPENS NO LEDGER AND HOLDS NO CREDENTIAL BUT THE PERSON'S OWN. Everything it
+// does is a request the edge authorises for the person who signed in; the
+// operator's view and requests are `billet workspaces`, on the controller's host.
+package ws
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// Run is `billet ws`.
+func Run(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: billet ws login|logout|ls|show|new|fork|suspend|resume|rm|attach; " +
+			"`billet ws <command> -h` says more")
+	}
+
+	switch args[0] {
+	case "login":
+		return login(ctx, env, args[1:])
+	case "logout":
+		return logout(ctx, env, args[1:])
+	case "ls", "list":
+		return list(ctx, env, args[1:])
+	case "show":
+		return show(ctx, env, args[1:])
+	case "new", "create":
+		return create(ctx, env, args[1:])
+	case "fork":
+		return fork(ctx, env, args[1:])
+	case "suspend":
+		return request(ctx, env, args[1:], "suspend", workspace.StateSuspended)
+	case "resume":
+		return request(ctx, env, args[1:], "resume", workspace.StateRunning)
+	case "rm", "remove":
+		return request(ctx, env, args[1:], "rm", workspace.StateDestroyed)
+	case "attach":
+		return attach(ctx, env, args[1:])
+	}
+
+	return fmt.Errorf("unknown ws command %q; try login, logout, ls, show, new, fork, suspend, resume, rm or attach",
+		args[0])
+}
+
+// common is the flags every command after login takes.
+type common struct {
+	server  *string
+	asJSON  *bool
+	wait    *bool
+	timeout *time.Duration
+}
+
+func addCommon(fs *flag.FlagSet, waits bool) common {
+	c := common{
+		server: fs.String("server", "", "the control plane, when it must be the one signed in to"),
+		asJSON: fs.Bool("json", false, "print the workspace as JSON"),
+	}
+
+	if waits {
+		c.wait = fs.Bool("wait", false, "wait until the control plane has carried the request out")
+		c.timeout = fs.Duration("timeout", 10*time.Minute, "with --wait, how long to wait")
+	}
+
+	return c
+}
+
+func list(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet ws ls", env.Stdout)
+	c := addCommon(fs, false)
+	all := fs.Bool("all", false, "include destroyed and failed workspaces")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	cl, err := signedIn(ctx, env, *c.server)
+	if err != nil {
+		return err
+	}
+
+	path := "/api/v1/workspaces"
+	if *all {
+		path += "?all=true"
+	}
+
+	var out api.WorkspaceList
+	if err := cl.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return err
+	}
+
+	if *c.asJSON {
+		return printJSON(env.Stdout, out)
+	}
+
+	if len(out.Workspaces) == 0 {
+		fmt.Fprintln(env.Stdout, "No workspaces.")
+
+		return nil
+	}
+
+	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "WORKSPACE\tNAME\tREPOSITORY\tSTATE\tREQUEST\tCREATED")
+
+	for i := range out.Workspaces {
+		ws := &out.Workspaces[i]
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", ws.ID, ws.Name, ws.Repository, ws.State, dash(ws.Request),
+			dash(ws.CreatedAt))
+	}
+
+	return w.Flush()
+}
+
+func show(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet ws show", env.Stdout)
+	c := addCommon(fs, false)
+
+	id, err := oneID(fs, args, "billet ws show <workspace>")
+	if err != nil {
+		return err
+	}
+
+	cl, err := signedIn(ctx, env, *c.server)
+	if err != nil {
+		return err
+	}
+
+	ws, err := cl.get(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	return printWorkspace(env.Stdout, ws, *c.asJSON)
+}
+
+func create(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet ws new", env.Stdout)
+	c := addCommon(fs, true)
+	repository := fs.String("repository", "", "the repository, owner/name (required)")
+	name := fs.String("name", "", "the workspace's name, a lowercase DNS label (required)")
+	golden := fs.String("golden", "", "the golden to start from; absent, the newest of the repository")
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if *repository == "" || *name == "" {
+		return errors.New("usage: billet ws new --repository OWNER/NAME --name NAME [--golden ID] [--wait]")
+	}
+
+	cl, err := signedIn(ctx, env, *c.server)
+	if err != nil {
+		return err
+	}
+
+	var ws api.WorkspaceResponse
+	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces",
+		api.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden}, &ws); err != nil {
+		return err
+	}
+
+	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded workspace %s (%s); the control plane "+
+		"starts it.")
+}
+
+func fork(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet ws fork", env.Stdout)
+	c := addCommon(fs, true)
+	name := fs.String("name", "", "the fork's name, a lowercase DNS label (required)")
+	branch := fs.String("branch", "", "the fork's new branch; absent, billet/<name>")
+
+	id, err := oneID(fs, args, "billet ws fork <workspace> --name NAME [--branch BRANCH] [--wait]")
+	if err != nil {
+		return err
+	}
+
+	if *name == "" {
+		return errors.New("usage: billet ws fork <workspace> --name NAME [--branch BRANCH] [--wait]")
+	}
+
+	cl, err := signedIn(ctx, env, *c.server)
+	if err != nil {
+		return err
+	}
+
+	var ws api.WorkspaceResponse
+	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces/"+id+"/fork",
+		api.ForkWorkspaceRequest{Name: *name, Branch: *branch}, &ws); err != nil {
+		return err
+	}
+
+	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded fork %s (%s); the control plane "+
+		"starts it.")
+}
+
+// request is suspend, resume or rm: one explicit request for a workspace, and with
+// --wait the state it leads to.
+func request(ctx context.Context, env cli.Env, args []string, verb string, want workspace.State) error {
+	fs := cli.NewFlagSet("billet ws "+verb, env.Stdout)
+	c := addCommon(fs, true)
+
+	id, err := oneID(fs, args, "billet ws "+verb+" <workspace> [--wait]")
+	if err != nil {
+		return err
+	}
+
+	cl, err := signedIn(ctx, env, *c.server)
+	if err != nil {
+		return err
+	}
+
+	method, path := http.MethodPost, "/api/v1/workspaces/"+id+"/"+verb
+	if verb == "rm" {
+		method, path = http.MethodDelete, "/api/v1/workspaces/"+id
+	}
+
+	var ws api.WorkspaceResponse
+	if err := cl.do(ctx, method, path, nil, &ws); err != nil {
+		return err
+	}
+
+	words := map[string]string{"suspend": "Recorded a suspend of %s (%s); the control plane carries it out.",
+		"resume": "Recorded a resume of %s (%s); the control plane carries it out.",
+		"rm":     "Recorded the removal of %s (%s); the control plane destroys it."}[verb]
+
+	return cl.settle(ctx, env, c, ws, want, words)
+}
+
+// settle says what was recorded, and with --wait waits for the state it leads to.
+func (c *client) settle(ctx context.Context, env cli.Env, flags common, ws api.WorkspaceResponse,
+	want workspace.State, recorded string,
+) error {
+	if !*flags.wait {
+		if *flags.asJSON {
+			return printJSON(env.Stdout, ws)
+		}
+
+		fmt.Fprintf(env.Stdout, recorded+" `billet ws show %s` says where it got.\n", ws.ID, ws.Name, ws.ID)
+
+		return nil
+	}
+
+	settled, err := c.await(ctx, ws.ID, want, *flags.timeout)
+	if err != nil {
+		return err
+	}
+
+	return printWorkspace(env.Stdout, settled, *flags.asJSON)
+}
+
+// waitEvery is how often --wait reads the workspace.
+const waitEvery = 2 * time.Second
+
+// await reads a workspace until it is in want, or in a state it cannot leave for
+// want, or the timeout passes.
+func (c *client) await(ctx context.Context, id string, want workspace.State, timeout time.Duration,
+) (api.WorkspaceResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	for {
+		ws, err := c.get(ctx, id)
+		if err != nil {
+			return api.WorkspaceResponse{}, err
+		}
+
+		state := workspace.State(ws.State)
+
+		switch {
+		case state == want:
+			return ws, nil
+		case state == workspace.StateNeedsRecovery:
+			return ws, fmt.Errorf("workspace %s needs recovery (%s); an operator recovers it", id, dash(ws.Recovery))
+		case state.Terminal():
+			return ws, fmt.Errorf("workspace %s is %s, not %s", id, state, want)
+		}
+
+		timer := time.NewTimer(waitEvery)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+
+			return ws, fmt.Errorf("workspace %s is still %s; `billet ws show %s` says where it gets", id, state, id)
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *client) get(ctx context.Context, id string) (api.WorkspaceResponse, error) {
+	var ws api.WorkspaceResponse
+	err := c.do(ctx, http.MethodGet, "/api/v1/workspaces/"+id, nil, &ws)
+
+	return ws, err
+}
+
+func printWorkspace(out io.Writer, ws api.WorkspaceResponse, asJSON bool) error {
+	if asJSON {
+		return printJSON(out, ws)
+	}
+
+	fmt.Fprintf(out, "Workspace %s (%s)\n", ws.ID, ws.Name)
+	fmt.Fprintf(out, "  repository:  %s\n", ws.Repository)
+	fmt.Fprintf(out, "  state:       %s\n", ws.State)
+
+	if ws.Request != "" {
+		fmt.Fprintf(out, "  request:     %s, by %s at %s\n", ws.Request, ws.RequestedBy, ws.RequestedAt)
+	}
+	if ws.Recovery != "" {
+		fmt.Fprintf(out, "  recovery:    %s\n", ws.Recovery)
+	}
+	if ws.ForkedFrom != "" {
+		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)
+	}
+	if ws.IdleWarnedAt != "" {
+		fmt.Fprintf(out, "  idle warned: %s (a suspension is recommended; nothing is stopped)\n", ws.IdleWarnedAt)
+	}
+
+	fmt.Fprintf(out, "  golden:      %s\n", ws.Golden)
+	fmt.Fprintf(out, "  created:     %s\n", ws.CreatedAt)
+
+	return nil
+}
+
+func printJSON(out io.Writer, v any) error {
+	body, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	_, err = fmt.Fprintln(out, string(body))
+
+	return err
+}
+
+// oneID parses the flags and the one workspace a command names, which may come
+// before or after them.
+func oneID(fs *flag.FlagSet, args []string, usage string) (string, error) {
+	id, err := cli.ParseWithName(fs, args)
+	if err != nil {
+		return "", err
+	}
+
+	if err := workspace.CheckID(id); err != nil {
+		return "", fmt.Errorf("usage: %s: a workspace is named by its id, 32 lowercase hexadecimal digits "+
+			"(`billet ws ls` lists them)", usage)
+	}
+
+	return id, nil
+}
+
+func dash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+
+	return s
+}

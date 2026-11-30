@@ -1,0 +1,185 @@
+package ws
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// What `billet ws login` keeps, and where: one file, the person's own (0600), in
+// their configuration directory. It holds billet's tokens for one control plane and
+// how to reach it through Cloudflare Access, but never an Access secret, which is
+// read from where the person keeps it at every use.
+
+// credentialsFile is the file's name, under billet's directory of the person's
+// configuration directory.
+const credentialsFile = "ws.json"
+
+// stored is the file as it is written: the tokens in the clear, which is why the
+// file is the person's alone. Nothing renders it but save.
+type stored struct {
+	Server          string `json:"server"`
+	CAFile          string `json:"ca_file,omitempty"`
+	AccessToken     string `json:"access_token"`
+	AccessExpiresAt string `json:"access_expires_at"`
+	RefreshToken    string `json:"refresh_token"`
+	// Access is how to pass Cloudflare Access: "", "cloudflared" or "service-token";
+	// AccessClientID and AccessSecretFile name a service token's id and where its
+	// secret is read from.
+	Access           string `json:"access,omitempty"`
+	AccessClientID   string `json:"access_client_id,omitempty"`
+	AccessSecretFile string `json:"access_secret_file,omitempty"`
+}
+
+// credentials is the file as the command holds it: the tokens as secrets that
+// render redacted on every path but the file's.
+type credentials struct {
+	Server           string
+	CAFile           string
+	AccessToken      webauth.Secret
+	AccessExpiresAt  time.Time
+	RefreshToken     webauth.Secret
+	Access           string
+	AccessClientID   string
+	AccessSecretFile string
+}
+
+// credentialsDir is the directory the file lives in: $XDG_CONFIG_HOME/billet, else
+// ~/.config/billet. BILLET_WS_CONFIG_DIR names another, for a person who keeps
+// several control planes apart.
+func credentialsDir(env cli.Env) (string, error) {
+	if d := env.Getenv("BILLET_WS_CONFIG_DIR"); d != "" {
+		return d, nil
+	}
+
+	if d := env.Getenv("XDG_CONFIG_HOME"); d != "" && filepath.IsAbs(d) {
+		return filepath.Join(d, "billet"), nil
+	}
+
+	home := env.Getenv("HOME")
+	if home == "" || !filepath.IsAbs(home) {
+		return "", errors.New("neither XDG_CONFIG_HOME nor HOME names a directory to keep the sign-in in; " +
+			"set BILLET_WS_CONFIG_DIR")
+	}
+
+	return filepath.Join(home, ".config", "billet"), nil
+}
+
+// errNotSignedIn is a command run before `billet ws login`.
+var errNotSignedIn = errors.New("not signed in: run `billet ws login --server <the control plane's address>`")
+
+// loadCredentials reads the file, errNotSignedIn when there is none. A file another
+// user may read is refused: it holds the person's tokens.
+func loadCredentials(dir string) (credentials, error) {
+	path := filepath.Join(dir, credentialsFile)
+
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return credentials{}, errNotSignedIn
+	}
+	if err != nil {
+		return credentials{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return credentials{}, fmt.Errorf("read %s: %w", path, err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return credentials{}, fmt.Errorf("%s may be read by others than you (mode %#o); it holds your tokens, "+
+			"so it is not used: run `billet ws login` again", path, info.Mode().Perm())
+	}
+
+	var s stored
+	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&s); err != nil {
+		return credentials{}, fmt.Errorf("%s is not a sign-in this billet wrote; run `billet ws login` again", path)
+	}
+
+	// AN EXPIRY THAT DOES NOT PARSE IS ONE PAST: the token is refreshed before use.
+	expires, err := time.Parse(time.RFC3339, s.AccessExpiresAt)
+	if err != nil {
+		expires = time.Time{}
+	}
+
+	return credentials{Server: s.Server, CAFile: s.CAFile, AccessToken: webauth.Secret(s.AccessToken),
+		AccessExpiresAt: expires, RefreshToken: webauth.Secret(s.RefreshToken), Access: s.Access,
+		AccessClientID: s.AccessClientID, AccessSecretFile: s.AccessSecretFile}, nil
+}
+
+// saveCredentials writes the file durably, the person's alone.
+func saveCredentials(dir string, c *credentials) error {
+	var installer durablefile.Installer
+
+	if err := installer.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("make %s: %w", dir, err)
+	}
+
+	body, err := json.MarshalIndent(stored{Server: c.Server, CAFile: c.CAFile, AccessToken: c.AccessToken.Reveal(),
+		AccessExpiresAt: c.AccessExpiresAt.UTC().Format(time.RFC3339), RefreshToken: c.RefreshToken.Reveal(),
+		Access: c.Access, AccessClientID: c.AccessClientID, AccessSecretFile: c.AccessSecretFile}, "", "  ")
+	if err != nil {
+		return err
+	}
+
+	if _, err := installer.Install(dir, credentialsFile, 0o600, func(w io.Writer) error {
+		_, err := w.Write(append(body, '\n'))
+
+		return err
+	}); err != nil {
+		return fmt.Errorf("keep the sign-in in %s: %w", dir, err)
+	}
+
+	return nil
+}
+
+// removeCredentials removes the file; one already gone is removed.
+func removeCredentials(dir string) error {
+	err := os.Remove(filepath.Join(dir, credentialsFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+
+	return err
+}
+
+// lockCredentials takes the lock beside the file until the answer is called, so
+// two commands run at once never both spend one refresh token: the control plane
+// ends a grant whose replaced refresh token is presented again.
+func lockCredentials(dir string) (func(), error) {
+	var installer durablefile.Installer
+
+	if err := installer.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("make %s: %w", dir, err)
+	}
+
+	f, err := os.OpenFile(filepath.Join(dir, credentialsFile+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open the sign-in's lock: %w", err)
+	}
+
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		_ = f.Close()
+
+		return nil, fmt.Errorf("take the sign-in's lock: %w", err)
+	}
+
+	return func() {
+		// CLOSING THE DESCRIPTOR RELEASES THE LOCK whatever the unlock answered.
+		if err := unix.Flock(int(f.Fd()), unix.LOCK_UN); err != nil {
+			_ = err
+		}
+		_ = f.Close()
+	}, nil
+}

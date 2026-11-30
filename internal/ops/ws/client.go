@@ -1,0 +1,370 @@
+package ws
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/regularfile"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// cliClientID is billet's command line, as the edge's authorisation server knows it.
+const cliClientID = "billet-cli"
+
+// requestTimeout bounds one request to the edge.
+const requestTimeout = 60 * time.Second
+
+// refreshAhead is how long before its expiry an access token is replaced.
+const refreshAhead = time.Minute
+
+// maxAnswer bounds what is read of one answer.
+const maxAnswer = 4 << 20
+
+// metadata is what the authorisation server says of itself (RFC 8414), the parts
+// this command uses.
+type metadata struct {
+	Issuer              string `json:"issuer"`
+	AuthorizationURL    string `json:"authorization_endpoint"`
+	TokenURL            string `json:"token_endpoint"`
+	RevocationURL       string `json:"revocation_endpoint"`
+	DeviceAuthorization string `json:"device_authorization_endpoint"`
+}
+
+// client is one command's way to the edge: the person's sign-in, the HTTP client
+// that trusts the edge's certificate, and Cloudflare Access's credential if one is
+// needed.
+type client struct {
+	env    cli.Env
+	dir    string
+	creds  credentials
+	http   *http.Client
+	access *accessCredential
+	now    func() time.Time
+}
+
+// normalServer is the control plane's address as an origin: https, or http on a
+// loopback address; no path, query or user.
+func normalServer(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !u.IsAbs() || u.Host == "" {
+		return "", fmt.Errorf("--server is the control plane's address, such as https://billet.example.com")
+	}
+
+	switch {
+	case u.User != nil || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "":
+		return "", errors.New("--server is an origin alone: a scheme, a host and a port")
+	case u.Scheme == "https":
+	case u.Scheme == "http" && isLoopback(u.Hostname()):
+	default:
+		return "", errors.New("--server is https, or http on this machine's loopback address")
+	}
+
+	return u.Scheme + "://" + strings.ToLower(u.Host), nil
+}
+
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
+}
+
+// httpClient is a client that trusts the system's roots, or caFile's when given,
+// and follows no redirect: a redirect from the edge is either Access's sign-in or
+// nothing a program should follow with a token on it.
+func httpClient(caFile string) (*http.Client, error) {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return nil, errors.New("the default HTTP transport is not the standard library's")
+	}
+	transport := base.Clone()
+
+	if caFile != "" {
+		pem, err := regularfile.ReadFile(caFile, 1<<20, regularfile.Options{})
+		if err != nil {
+			return nil, fmt.Errorf("read --ca-file %s: %w", caFile, err)
+		}
+
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("--ca-file %s holds no PEM certificate", caFile)
+		}
+
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
+	}
+
+	return &http.Client{Transport: transport, Timeout: requestTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, nil
+}
+
+// signedIn is a client over the person's sign-in, with --server overriding the
+// one it names only when they agree: a token is for one control plane.
+func signedIn(ctx context.Context, env cli.Env, server string) (*client, error) {
+	dir, err := credentialsDir(env)
+	if err != nil {
+		return nil, err
+	}
+
+	creds, err := loadCredentials(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	if server != "" {
+		s, err := normalServer(server)
+		if err != nil {
+			return nil, err
+		}
+		if s != creds.Server {
+			return nil, fmt.Errorf("you are signed in to %s, not %s; run `billet ws login --server %s`",
+				creds.Server, s, s)
+		}
+	}
+
+	hc, err := httpClient(creds.CAFile)
+	if err != nil {
+		return nil, err
+	}
+
+	access, err := readAccess(ctx, env, &creds)
+	if err != nil {
+		return nil, err
+	}
+
+	return &client{env: env, dir: dir, creds: creds, http: hc, access: access, now: time.Now}, nil
+}
+
+// discover reads the authorisation server's metadata from server.
+func discover(ctx context.Context, hc *http.Client, access *accessCredential, server string) (metadata, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server+"/.well-known/oauth-authorization-server", http.NoBody)
+	if err != nil {
+		return metadata{}, err
+	}
+	access.apply(req.Header)
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return metadata{}, fmt.Errorf("reach %s: %w", server, err)
+	}
+	defer resp.Body.Close()
+
+	switch {
+	case accessIntercepted(resp):
+		return metadata{}, errBehindAccess
+	case resp.StatusCode == http.StatusNotFound:
+		return metadata{}, fmt.Errorf("%s mints no tokens: its edge has no server.edge.tokens", server)
+	case resp.StatusCode != http.StatusOK:
+		return metadata{}, fmt.Errorf("%s answered %d to a request for its authorisation server", server,
+			resp.StatusCode)
+	}
+
+	var m metadata
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&m); err != nil {
+		return metadata{}, fmt.Errorf("%s's authorisation server metadata is not JSON", server)
+	}
+
+	// THE ISSUER IS THE SERVER ASKED, AND EVERY ENDPOINT IS ON IT: a document that
+	// sends a token elsewhere is not this control plane's.
+	if m.Issuer != server {
+		return metadata{}, fmt.Errorf("%s's authorisation server names itself %q", server, m.Issuer)
+	}
+	for _, e := range []string{m.AuthorizationURL, m.TokenURL, m.RevocationURL, m.DeviceAuthorization} {
+		if e != "" && !strings.HasPrefix(e, server+"/") {
+			return metadata{}, fmt.Errorf("%s's authorisation server names an endpoint on another origin", server)
+		}
+	}
+
+	return m, nil
+}
+
+// tokenAnswer is the token endpoint's answer.
+type tokenAnswer struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int64  `json:"expires_in"`
+	Error        string `json:"error"`
+	Description  string `json:"error_description"`
+	Interval     int64  `json:"interval"`
+}
+
+// postToken posts form to the token endpoint and reads its answer, which is JSON
+// whatever its status.
+func postToken(ctx context.Context, hc *http.Client, access *accessCredential, server string, form url.Values,
+) (tokenAnswer, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, server+"/oauth/token",
+		strings.NewReader(form.Encode()))
+	if err != nil {
+		return tokenAnswer{}, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	access.apply(req.Header)
+
+	resp, err := hc.Do(req)
+	if err != nil {
+		return tokenAnswer{}, fmt.Errorf("reach %s: %w", server, err)
+	}
+	defer resp.Body.Close()
+
+	if accessIntercepted(resp) {
+		return tokenAnswer{}, errBehindAccess
+	}
+
+	var a tokenAnswer
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&a); err != nil {
+		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d, not as one", server, resp.StatusCode)
+	}
+
+	if resp.StatusCode == http.StatusOK && (a.AccessToken == "" || a.RefreshToken == "") {
+		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered no token", server)
+	}
+
+	return a, nil
+}
+
+// token is an access token good for the next request: the one held, or a fresh
+// one from a refresh taken under the sign-in's lock, the file read again after the
+// lock was taken so a refresh another command just made is used, never repeated.
+func (c *client) token(ctx context.Context) (webauth.Secret, error) {
+	if c.now().Add(refreshAhead).Before(c.creds.AccessExpiresAt) {
+		return c.creds.AccessToken, nil
+	}
+
+	unlock, err := lockCredentials(c.dir)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	fresh, err := loadCredentials(c.dir)
+	if err != nil {
+		return "", err
+	}
+	if fresh.Server != c.creds.Server {
+		return "", errors.New("the sign-in changed while this command ran; run it again")
+	}
+	c.creds = fresh
+
+	if c.now().Add(refreshAhead).Before(c.creds.AccessExpiresAt) {
+		return c.creds.AccessToken, nil
+	}
+
+	a, err := postToken(ctx, c.http, c.access, c.creds.Server, url.Values{"grant_type": {"refresh_token"},
+		"refresh_token": {c.creds.RefreshToken.Reveal()}, "client_id": {cliClientID},
+		"resource": {c.creds.Server + "/api/v1"}})
+	if err != nil {
+		return "", err
+	}
+	if a.Error != "" {
+		return "", fmt.Errorf("the sign-in has ended (%s); run `billet ws login` again", a.Error)
+	}
+
+	c.creds.AccessToken, c.creds.RefreshToken = webauth.Secret(a.AccessToken), webauth.Secret(a.RefreshToken)
+	c.creds.AccessExpiresAt = c.now().Add(time.Duration(a.ExpiresIn) * time.Second)
+
+	// KEPT BEFORE IT IS USED: the refresh token just spent is gone, and losing its
+	// successor would end the sign-in.
+	if err := saveCredentials(c.dir, &c.creds); err != nil {
+		return "", err
+	}
+
+	return c.creds.AccessToken, nil
+}
+
+// do sends one API request and decodes a success into out. A refusal is the
+// edge's own words; Access's refusal says so.
+func (c *client) do(ctx context.Context, method, path string, body, out any) error {
+	tok, err := c.token(ctx)
+	if err != nil {
+		return err
+	}
+
+	var reader io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = bytes.NewReader(b)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.creds.Server+path, reader)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+tok.Reveal())
+	c.access.apply(req.Header)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("reach %s: %w", c.creds.Server, err)
+	}
+	defer resp.Body.Close()
+
+	if accessIntercepted(resp) {
+		return errBehindAccess
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+	if err != nil {
+		return fmt.Errorf("read %s's answer: %w", c.creds.Server, err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return refusalFrom(resp.StatusCode, raw)
+	}
+
+	if out == nil {
+		return nil
+	}
+
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("%s's answer is not one this billet reads", c.creds.Server)
+	}
+
+	return nil
+}
+
+// apiError is a refusal the edge answered, in its words.
+type apiError struct {
+	status        int
+	code, message string
+}
+
+func (e *apiError) Error() string {
+	if e.status == http.StatusUnauthorized {
+		return e.message + "; run `billet ws login` again"
+	}
+
+	return e.message
+}
+
+// refusalFrom is an answer that is not a success: the edge's error body, or its
+// status alone when the body is not one.
+func refusalFrom(status int, raw []byte) error {
+	var body api.ErrorResponse
+	if json.Unmarshal(raw, &body) != nil || body.Error.Message == "" {
+		return &apiError{status: status, code: "", message: fmt.Sprintf("the control plane answered %d %s", status,
+			http.StatusText(status))}
+	}
+
+	return &apiError{status: status, code: body.Error.Code, message: body.Error.Message}
+}

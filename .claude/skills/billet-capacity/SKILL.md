@@ -81,6 +81,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A workspace is created or forked only after its owner is proved able to write, by GitHub's ids, which the row records (#512).**
 - **A generation is eligible only once its source is proved gone, and runs at most once: a claim is never undone.**
 - **A golden's evidence is accepted only from the node process that took its build, and it is published only once its builder is proved gone.**
+- **A workspace is its owner's by GitHub's id, and what grants new access is proved again (#517, ADR-039).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

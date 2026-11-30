@@ -176,12 +176,11 @@ func (o *WorkspaceOps) owner(g *webauth.Grant) (WorkspaceOwner, *Refusal) {
 // asRefusal is a backend's error as an answer: its own words when it worded one,
 // not_found for none, and could-not-tell for anything else.
 func asRefusal(err error) *Refusal {
-	var r *Refusal
-
-	switch {
-	case errors.As(err, &r):
+	if r, ok := errors.AsType[*Refusal](err); ok {
 		return r
-	case errors.Is(err, ErrNoWorkspace):
+	}
+
+	if errors.Is(err, ErrNoWorkspace) {
 		return refuseNoWorkspace
 	}
 

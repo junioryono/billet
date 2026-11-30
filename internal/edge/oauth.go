@@ -633,8 +633,8 @@ func (b *codeBook) issue(req authRequest, p webauth.Principal, now time.Time) (w
 	if b.codes == nil {
 		b.codes = map[string]pendingCode{}
 	}
-	for h, c := range b.codes {
-		if !now.Before(c.expires) {
+	for h := range b.codes {
+		if !now.Before(b.codes[h].expires) {
 			delete(b.codes, h)
 		}
 	}

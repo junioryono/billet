@@ -1,0 +1,78 @@
+// Package websocket is billet's one WebSocket: the only importer of
+// github.com/coder/websocket, which depguard holds, so the edge's relay endpoints
+// (#511) and the clients that reach them (`billet ws attach`, #517) speak through
+// one implementation. This half is the client's; the edge's side is added beside it.
+//
+// ONE RELAY FRAME IS ONE BINARY MESSAGE (the attach contract agreed between #511
+// and #517): a stream from Dial delivers each Write as one message, and relay's
+// WriteFrame writes a frame with one Write.
+package websocket
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+
+	ws "github.com/coder/websocket"
+)
+
+// The close codes the edge's relay endpoints end a stream with, beyond the
+// protocol's own (the attach contract, #511).
+const (
+	// CloseNormal follows the guest's exit.
+	CloseNormal = 1000
+	// CloseGoingAway is the edge shutting down.
+	CloseGoingAway = 1001
+	// CloseUnsupported is a text message or a frame of no known kind.
+	CloseUnsupported = 1003
+	// CloseAuthorisationEnded is the stream's grant ending: revoked, expired or
+	// narrowed. A client refreshes its token and connects again once.
+	CloseAuthorisationEnded = 4401
+	// CloseMoved is the workspace no longer running where the stream reached it:
+	// suspended, resumed elsewhere or stopped. A client reads the workspace again
+	// and connects only if it runs.
+	CloseMoved = 4409
+	// CloseRelayLost is the relay to the guest reset, as a snapshot's restore resets
+	// it. Connecting again, after a backoff, is normal.
+	CloseRelayLost = 4502
+)
+
+// Stream is one connection as a byte stream, each Write one binary message.
+type Stream struct {
+	conn *ws.Conn
+	io.ReadWriteCloser
+}
+
+// Dial connects to url, offering subprotocol, with header on the upgrade (a bearer
+// token, a Cloudflare Access credential), through client. A refusal before the
+// upgrade answers its response, whose body the caller reads and closes.
+func Dial(ctx context.Context, url, subprotocol string, header http.Header, client *http.Client,
+) (*Stream, *http.Response, error) {
+	conn, resp, err := ws.Dial(ctx, url, &ws.DialOptions{HTTPClient: client, HTTPHeader: header,
+		Subprotocols: []string{subprotocol}})
+	if err != nil {
+		return nil, resp, err
+	}
+
+	if conn.Subprotocol() != subprotocol {
+		_ = conn.Close(ws.StatusProtocolError, "the server did not take the subprotocol offered")
+
+		return nil, resp, errors.New("websocket: the server did not take the subprotocol offered")
+	}
+
+	// THE STREAM OUTLIVES DIAL'S CONTEXT: a caller ends it by closing it.
+	return &Stream{conn: conn, ReadWriteCloser: ws.NetConn(context.WithoutCancel(ctx), conn, ws.MessageBinary)},
+		resp, nil
+}
+
+// Close ends the stream normally.
+func (s *Stream) Close() error {
+	return s.conn.Close(ws.StatusNormalClosure, "")
+}
+
+// CloseCode is the code a stream's peer closed it with, found in the error a read
+// of it answered; -1 when the error says no close.
+func CloseCode(err error) int {
+	return int(ws.CloseStatus(err))
+}

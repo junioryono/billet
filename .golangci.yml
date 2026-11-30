@@ -205,6 +205,32 @@ linters:
             - pkg: "github.com/actions/scaleset"
               desc: "Consume GitHub's scale-set API through internal/scaleset, which adapts it to server.Session. The upstream module is a public preview."
 
+        # One MCP SDK, imported in one place (#517). internal/mcp serves the tools;
+        # the SDK's types stop there, and every call is authorised by the edge's
+        # grant, never by an SDK session or its own auth middleware. A test may
+        # drive the SDK's client against the endpoint.
+        mcpsdk:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/mcp/**"
+          deny:
+            - pkg: "github.com/modelcontextprotocol/go-sdk"
+              desc: "Serve MCP through internal/mcp, the SDK's only importer, which builds a server per request over the edge's grant (#517)."
+
+        # One WebSocket implementation, imported in one place: the edge's relay
+        # endpoints (#511) and the clients that reach them (`billet ws attach`, #517)
+        # speak through internal/websocket.
+        websocketlib:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/websocket/**"
+          deny:
+            - pkg: "github.com/coder/websocket"
+              desc: "Speak WebSocket through internal/websocket, the library's only importer (#511, #517)."
+
         # NOTHING OUTSIDE ee/ IMPORTS IT. Everything else is Apache-2.0 and must
         # build without the enterprise code (ee/LICENSE): an enterprise feature is
         # an addition to the open build, never a dependency of it. Held here while
@@ -910,9 +936,11 @@ linters:
             - golang.org/x/sync/singleflight$
             - github.com/golang-jwt/jwt/v4$
 
-        # THE API READS AND DECIDES NOTHING ELSE. It serves the jobs the allocator
-        # lists and the record jobrecord builds, to whom the request's grant says may
-        # see them; it opens no ledger, reaches no network and writes nothing.
+        # THE API DECIDES WHO MAY, AND ACTS ONLY THROUGH WHAT IT IS HANDED. It serves
+        # the jobs the allocator lists and the record jobrecord builds, to whom the
+        # request's grant says may see them, and a person's own workspaces through
+        # the backend the assembly gives it (#517); it opens no ledger, reaches no
+        # network and writes nothing itself.
         api:
           list-mode: strict
           files:
@@ -922,6 +950,21 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/alloc$
             - github.com/junioryono/billet/internal/jobrecord$
+            - github.com/junioryono/billet/internal/webauth$
+            - github.com/junioryono/billet/internal/workspace$
+
+        # MCP'S TOOLS ARE THE API'S OPERATIONS (#517). internal/mcp turns a tool call
+        # into a call of the API's WorkspaceOps for the request's grant, through the
+        # SDK, and reaches nothing else: no ledger, no network of its own.
+        mcp:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/mcp/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/modelcontextprotocol/go-sdk/mcp$
+            - github.com/junioryono/billet/internal/api$
             - github.com/junioryono/billet/internal/webauth$
 
         # THE EDGE IS HANDED WHAT IT REACHES. It authenticates through the sign-in

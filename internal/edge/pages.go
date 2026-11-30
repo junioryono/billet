@@ -111,5 +111,10 @@ func (s *Server) page(w http.ResponseWriter, status int, formTo string, data pag
 	h.Set("Content-Security-Policy", "default-src 'none'; form-action "+action+
 		"; frame-ancestors 'none'; base-uri 'none'")
 	w.WriteHeader(status)
-	api.WriteBody(w, buf.Bytes())
+
+	// html/template ESCAPED EVERY VALUE in its context; a write that fails is a
+	// connection that has gone, with nobody to tell.
+	if _, err := w.Write(buf.Bytes()); err != nil {
+		_ = err
+	}
 }

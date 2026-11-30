@@ -1,0 +1,496 @@
+package ws
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/cli"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// fakeEdge is the control plane's edge as the command reaches it: its
+// authorisation server and the workspace routes, scripted and counted.
+type fakeEdge struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu        sync.Mutex
+	challenge string
+	refreshes int
+	refresh   string
+	access    string
+	pending   int
+	slowDowns int
+	headers   []http.Header
+	// accessGate, when set, is what Cloudflare Access answers a request without
+	// the credential it wants.
+	accessGate func(http.Header) bool
+	// wrongState, when set, sends the browser back with another state.
+	wrongState bool
+}
+
+func newFakeEdge(t *testing.T) *fakeEdge {
+	t.Helper()
+
+	e := &fakeEdge{t: t, access: "bat_first", refresh: "brt_first"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/oauth-authorization-server", func(w http.ResponseWriter, _ *http.Request) {
+		o := e.srv.URL
+		writeJSON(w, http.StatusOK, map[string]string{"issuer": o, "authorization_endpoint": o + "/oauth/authorize",
+			"token_endpoint": o + "/oauth/token", "revocation_endpoint": o + "/oauth/revoke",
+			"device_authorization_endpoint": o + "/oauth/device_authorization"})
+	})
+	mux.HandleFunc("GET /oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		e.mu.Lock()
+		e.challenge = q.Get("code_challenge")
+		state := q.Get("state")
+		if e.wrongState {
+			state = "another"
+		}
+		e.mu.Unlock()
+		if q.Get("client_id") != cliClientID || q.Get("resource") != e.srv.URL+"/api/v1" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+
+			return
+		}
+		http.Redirect(w, r, q.Get("redirect_uri")+"?code=the-code&state="+url.QueryEscape(state)+
+			"&iss="+url.QueryEscape(e.srv.URL), http.StatusSeeOther)
+	})
+	mux.HandleFunc("POST /oauth/token", e.token)
+	mux.HandleFunc("POST /oauth/device_authorization", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"device_code": "bdc_x", "user_code": "BCDF-GHJK",
+			"verification_uri": e.srv.URL + "/oauth/device", "interval": 0, "expires_in": 600})
+	})
+	mux.HandleFunc("POST /oauth/revoke", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("GET /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		writeJSON(w, http.StatusOK, api.WorkspaceList{Workspaces: []api.WorkspaceResponse{
+			{ID: strings.Repeat("1", 32), Name: "feature-one", Repository: "acme/api", State: "running"}}})
+	})
+	mux.HandleFunc("GET /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		writeJSON(w, http.StatusOK, api.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one", State: "running"})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusNotFound, api.ErrorResponse{Error: api.ErrorBody{Code: "not_found",
+			Message: "no such route"}})
+	})
+
+	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		e.headers = append(e.headers, r.Header.Clone())
+		gate := e.accessGate
+		e.mu.Unlock()
+		// THE BROWSER'S LEG PASSES ACCESS AS ANY PAGE DOES, with the person's own
+		// Access cookie; only the command's own requests carry its credential.
+		if gate != nil && r.URL.Path != "/oauth/authorize" && !gate(r.Header) {
+			http.Redirect(w, r, "https://team.cloudflareaccess.com/cdn-cgi/access/login", http.StatusFound)
+
+			return
+		}
+		mux.ServeHTTP(w, r)
+	}))
+	t.Cleanup(e.srv.Close)
+
+	return e
+}
+
+func (e *fakeEdge) authorised(w http.ResponseWriter, r *http.Request) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if r.Header.Get("Authorization") != "Bearer "+e.access {
+		writeJSON(w, http.StatusUnauthorized, api.ErrorResponse{Error: api.ErrorBody{Code: "unauthenticated",
+			Message: "the bearer token is not one this control plane minted"}})
+
+		return false
+	}
+
+	return true
+}
+
+func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+
+		return
+	}
+	f := r.PostForm
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	switch f.Get("grant_type") {
+	case "authorization_code":
+		if f.Get("code") != "the-code" ||
+			webauth.Challenge(webauth.Secret(f.Get("code_verifier"))) != e.challenge {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+
+			return
+		}
+	case "refresh_token":
+		if f.Get("refresh_token") != e.refresh {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+
+			return
+		}
+		e.refreshes++
+		e.access, e.refresh = fmt.Sprintf("bat_%d", e.refreshes), fmt.Sprintf("brt_%d", e.refreshes)
+	case "urn:ietf:params:oauth:grant-type:device_code":
+		switch {
+		case e.pending > 0:
+			e.pending--
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "authorization_pending"})
+
+			return
+		case e.slowDowns > 0:
+			e.slowDowns--
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "slow_down"})
+
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"access_token": e.access, "refresh_token": e.refresh,
+		"expires_in": 3600, "token_type": "Bearer"})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		_ = err
+	}
+}
+
+// testEnv is an env whose configuration directory is a test's own.
+func testEnv(t *testing.T, out io.Writer, extra map[string]string) cli.Env {
+	t.Helper()
+
+	dir := t.TempDir()
+
+	return cli.Env{Stdout: out, Stderr: out, Stdin: strings.NewReader(""), Getenv: func(k string) string {
+		if v, ok := extra[k]; ok {
+			return v
+		}
+		if k == "BILLET_WS_CONFIG_DIR" {
+			return dir
+		}
+
+		return ""
+	}}
+}
+
+// configDir is where env keeps the sign-in.
+func configDir(t *testing.T, env cli.Env) string {
+	t.Helper()
+
+	dir, err := credentialsDir(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return dir
+}
+
+// syncBuffer is a buffer a command writes to while the test reads it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
+}
+
+var authorizeURL = regexp.MustCompile(`http://\S+/oauth/authorize\?\S+`)
+
+// browse plays the person's browser: it opens the address login printed and
+// follows the edge's redirect back to the command's loopback.
+func browse(t *testing.T, out *syncBuffer) {
+	t.Helper()
+
+	deadline := time.Now().Add(30 * time.Second)
+	var target string
+	for target == "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("login printed no address: %s", out.String())
+		}
+		target = authorizeURL.FindString(out.String())
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	resp, err := http.Get(target) //nolint:noctx // a test's browser
+	if err != nil {
+		t.Fatalf("the browser: %v", err)
+	}
+	_ = resp.Body.Close()
+}
+
+func loginWith(t *testing.T, e *fakeEdge, env cli.Env, out *syncBuffer, args ...string) error {
+	t.Helper()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(t.Context(), env, append([]string{"login", "--server", e.srv.URL, "--no-browser"}, args...))
+	}()
+	browse(t, out)
+
+	return <-done
+}
+
+// A SIGN-IN IS THE CODE FLOW WITH PKCE ON THIS MACHINE'S LOOPBACK, AND ITS TOKENS
+// ARE KEPT FOR THE PERSON ALONE: the code is exchanged with the verifier its
+// challenge was made from, the file is 0600, and a command then reaches the API
+// with the token.
+func TestASignInKeepsItsTokensForThePersonAlone(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	if err := loginWith(t, e, env, out); err != nil {
+		t.Fatalf("login: %v\n%s", err, out)
+	}
+
+	dir := configDir(t, env)
+	info, err := os.Stat(filepath.Join(dir, credentialsFile))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the sign-in file: %v, %v", info, err)
+	}
+	creds, err := loadCredentials(dir)
+	if err != nil || creds.AccessToken.Reveal() != "bat_first" || creds.Server != e.srv.URL {
+		t.Fatalf("the sign-in kept %+v, %v", creds, err)
+	}
+	if strings.Contains(fmt.Sprintf("%v %+v", creds, creds), "bat_first") {
+		t.Error("the sign-in renders its token")
+	}
+
+	var listed bytes.Buffer
+	lenv := env
+	lenv.Stdout = &listed
+	if err := Run(t.Context(), lenv, []string{"ls"}); err != nil || !strings.Contains(listed.String(), "feature-one") {
+		t.Errorf("ls: %v\n%s", err, listed.String())
+	}
+}
+
+// A SIGN-IN THAT COMES BACK WITH ANOTHER STATE IS REFUSED, and nothing is kept.
+func TestASignInWithAnotherStateIsRefused(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.wrongState = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	if err := loginWith(t, e, env, out); err == nil || !strings.Contains(err.Error(), "another state") {
+		t.Fatalf("login with another state: %v", err)
+	}
+	dir := configDir(t, env)
+	if _, err := loadCredentials(dir); !errors.Is(err, errNotSignedIn) {
+		t.Errorf("a refused sign-in kept %v", err)
+	}
+}
+
+// A DEVICE SIGN-IN POLLS UNTIL ITS PERSON APPROVES, AND SLOWS DOWN WHEN TOLD.
+func TestADeviceSignInPollsUntilApproved(t *testing.T) { //nolint:paralleltest // it shortens the poll floor
+	was := deviceMinInterval
+	deviceMinInterval = 10 * time.Millisecond
+	t.Cleanup(func() { deviceMinInterval = was })
+
+	e := newFakeEdge(t)
+	e.pending, e.slowDowns = 2, 1
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	start := time.Now()
+	if err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"}); err != nil {
+		t.Fatalf("a device login: %v\n%s", err, out)
+	}
+	if !strings.Contains(out.String(), "BCDF-GHJK") || !strings.Contains(out.String(), "/oauth/device") {
+		t.Errorf("the code was not shown: %s", out)
+	}
+	if time.Since(start) < 5*time.Second {
+		t.Errorf("a slow_down did not slow the polls down")
+	}
+}
+
+// TWO COMMANDS AT ONCE SPEND ONE REFRESH TOKEN ONCE: the second reads the token the
+// first one's refresh kept, under the lock, so the control plane never sees a
+// replaced refresh token again and never ends the sign-in.
+func TestCommandsAtOnceRefreshOnce(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, AccessToken: "bat_stale",
+		AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Go(func() { errs <- Run(t.Context(), env, []string{"ls"}) })
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("a command: %v", err)
+		}
+	}
+	if e.refreshes != 1 {
+		t.Errorf("six commands refreshed %d times", e.refreshes)
+	}
+}
+
+// A SERVICE TOKEN TRAVELS ON EVERY REQUEST BESIDE BILLET'S TOKEN, from the
+// environment, and its secret is never printed; a secret file others may read is
+// refused.
+func TestAServiceTokenTravelsOnEveryRequest(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.accessGate = func(h http.Header) bool {
+		return h.Get("Cf-Access-Client-Id") == "svc.access" && h.Get("Cf-Access-Client-Secret") == "the-secret"
+	}
+	out := &syncBuffer{}
+	env := testEnv(t, out, map[string]string{"BILLET_ACCESS_CLIENT_ID": "svc.access",
+		"BILLET_ACCESS_CLIENT_SECRET": "the-secret"})
+
+	if err := loginWith(t, e, env, out, "--access", "service-token"); err != nil {
+		t.Fatalf("login through Access: %v\n%s", err, out)
+	}
+	if err := Run(t.Context(), env, []string{"ls"}); err != nil {
+		t.Fatalf("ls through Access: %v", err)
+	}
+	if strings.Contains(out.String(), "the-secret") {
+		t.Error("the Access secret was printed")
+	}
+	dir := configDir(t, env)
+	if body, err := os.ReadFile(filepath.Join(dir, credentialsFile)); err != nil || bytes.Contains(body, []byte("the-secret")) {
+		t.Errorf("the Access secret was kept, or the sign-in could not be read: %v", err)
+	}
+
+	noSecret := testEnv(t, io.Discard, map[string]string{"BILLET_ACCESS_CLIENT_ID": "svc.access"})
+	if err := Run(t.Context(), noSecret, []string{"login", "--server", e.srv.URL, "--access", "service-token"}); err == nil ||
+		!strings.Contains(err.Error(), "needs its secret") {
+		t.Errorf("a service token with no secret: %v", err)
+	}
+
+	loose := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(loose, []byte("the-secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serviceSecret(testEnv(t, io.Discard, nil), loose); err == nil ||
+		!strings.Contains(err.Error(), "may be read by others") {
+		t.Errorf("a secret file others may read: %v", err)
+	}
+}
+
+// AN EDGE BEHIND ACCESS THAT REFUSES THE REQUEST IS SAID TO BE, never read as
+// billet's refusal.
+func TestAccesssRefusalIsSaidToBeAccesss(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.accessGate = func(http.Header) bool { return false }
+	err := Run(t.Context(), testEnv(t, io.Discard, nil), []string{"login", "--server", e.srv.URL, "--no-browser"})
+	if !errors.Is(err, errBehindAccess) {
+		t.Errorf("a login Access refused: %v", err)
+	}
+}
+
+// CLOUDFLARED'S TOKEN IS ASKED FOR THE SERVER ALONE AND SENT AS ACCESS'S TOKEN.
+func TestCloudflaredsTokenIsSent(t *testing.T) {
+	t.Parallel()
+
+	stub := filepath.Join(t.TempDir(), "cloudflared")
+	script := "#!/bin/sh\n[ \"$1 $2\" = \"access token\" ] || exit 2\necho \"$3\" > \"$0.args\"\necho eyJ.eyJ.sig\n"
+	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	e := newFakeEdge(t)
+	e.accessGate = func(h http.Header) bool { return h.Get("Cf-Access-Token") == "eyJ.eyJ.sig" }
+	out := &syncBuffer{}
+	env := testEnv(t, out, map[string]string{"BILLET_CLOUDFLARED": stub})
+
+	if err := loginWith(t, e, env, out, "--access", "cloudflared"); err != nil {
+		t.Fatalf("login with cloudflared: %v\n%s", err, out)
+	}
+	args, err := os.ReadFile(stub + ".args")
+	if err != nil || strings.TrimSpace(string(args)) != "-app="+e.srv.URL {
+		t.Errorf("cloudflared was asked %q, %v", args, err)
+	}
+}
+
+// ATTACH TO AN EDGE THAT OFFERS NONE SAYS SO, rather than reading as a workspace
+// that does not exist.
+func TestAttachToAnEdgeWithoutItSaysSo(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, AccessToken: "bat_first",
+		AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := Run(ctx, env, []string{"attach", strings.Repeat("1", 32)}); !errors.Is(err, errNotOffered) {
+		t.Errorf("attach to an edge without it: %v", err)
+	}
+}
+
+// A SIGN-IN FILE OTHERS MAY READ IS NOT USED.
+func TestASignInOthersMayReadIsNotUsed(t *testing.T) {
+	t.Parallel()
+
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: "https://billet.example.com", AccessToken: "bat_x",
+		RefreshToken: "brt_x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(dir, credentialsFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), env, []string{"ls"}); err == nil || !strings.Contains(err.Error(), "may be read by others") {
+		t.Errorf("ls with a sign-in others may read: %v", err)
+	}
+}

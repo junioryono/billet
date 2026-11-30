@@ -39,11 +39,30 @@ billet workspaces resume <workspace> --by alice
 billet workspaces destroy <workspace> --by alice
 ```
 
-Idle time produces a warning and a suspension recommendation, once per idle spell. What billet sees of a workspace being used is, for now, its start or resume and every request that names it; the guest's own activity (an attach, a preview, the agent) reaches the control plane with [#511](https://github.com/junioryono/billet/issues/511) and [#517](https://github.com/junioryono/billet/issues/517), and until then a workspace in steady use is warned once per `idle_warning` since its last start or request. The warning is recorded on the workspace (`IDLE WARNED` in the listing) and sent to every `server.alerts` destination as a `workspace-idle` notice. Nothing is stopped.
+Idle time produces a warning and a suspension recommendation, once per idle spell. What billet sees of a workspace being used is, for now, its start or resume and every request that names it; the guest's own activity (an attach, a preview, the agent) reaches the control plane with [#511](https://github.com/junioryono/billet/issues/511), and until then a workspace in steady use is warned once per `idle_warning` since its last start or request. The warning is recorded on the workspace (`IDLE WARNED` in the listing) and sent to every `server.alerts` destination as a `workspace-idle` notice. Nothing is stopped.
 
 A suspension writes one generation (the VM's memory and state, and snapshots of its system disk and its checkout volume), records it durably, and only then stops the VMM, keeping both disks. The generation may run only once its source VMM is proved gone, and it runs at most once: a resume claims it in the ledger before anything is loaded, a claim is never undone, and a resume is never sent twice. One whose answer was lost asks only whether its VMM runs: if it does, the resume ran; if not, the workspace needs recovery, never running. A resume nothing acted on (a host draining, or a command the plane never delivered) keeps its generation and is asked again, and a resume is placed only on the host holding the generation while that host still has its provider, store and fingerprint.
 
 A fork is a new workspace for the same owner, restored from the source's golden, with the files of an immutable view of the source's checkout copied in and a fresh branch (`billet/<name>` unless one is named). The source keeps running.
+
+## Your own workspaces: `billet ws`
+
+A workspace's owner reaches it from their own terminal with `billet ws`, and from their agent's tools through the edge's MCP endpoint ([ADR-039](../reference/decisions/adr-039-workspaces-for-their-owners.md)). Both need the edge with `server.edge.tokens` ([Tokens for programs, and MCP](edge.md#tokens-for-programs-and-mcp)), and act for a person signed in with GitHub, on that person's workspaces alone:
+
+```bash
+billet ws login --server https://billet.example.com           # a browser on this machine approves it
+billet ws login --server https://billet.example.com --device  # or a code entered in a browser anywhere
+billet ws new --repository acme/web --name fix-login --wait   # from acme/web's newest golden
+billet ws ls
+billet ws fork <workspace> --name fix-login-2
+billet ws suspend <workspace>
+billet ws resume <workspace>
+billet ws rm <workspace> --wait
+billet ws attach <workspace>                                  # once the edge's relay serves it (#511)
+billet ws logout
+```
+
+A workspace is its owner's by GitHub's id for them, so another person's is answered as one that does not exist, and so is one created before owners' ids were recorded, which only an operator reaches. A create, a fork and a resume are each checked with GitHub, through the repository's workspaces App, that the owner may still write to the repository; a suspend and a removal are not, so an owner who lost access, or a GitHub that does not answer, never keeps anybody from stopping their own workspace. An MCP client has the same seven operations as tools: `list_workspaces`, `get_workspace`, `create_workspace`, `fork_workspace`, `suspend_workspace`, `resume_workspace` and `remove_workspace`.
 
 ## Goldens
 
