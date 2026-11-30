@@ -32,12 +32,14 @@ type cloneFake struct {
 	// onFail runs whenever failOn answers with an error, before the answer: a test
 	// cancels the caller's context there, as a deadline passing mid-command would.
 	onFail func()
-	// reclaimed says `rbd image-meta get` finds the share-lock image's retirement key.
+	// reclaimed says the share-lock image's metadata carries the retirement key, and
+	// trash is what `rbd trash list` reports, as json.
 	reclaimed bool
+	trash     string
 }
 
 func newCloneFake() *cloneFake {
-	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB)}
+	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB), trash: "[]"}
 }
 
 func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, error) {
@@ -48,10 +50,10 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// code. Found by that test.
 	sub := subcommandOf(args)
 
-	// A READ OF ONE KEY IS ITS OWN VERB here, so a test failing the label writes
+	// A READ OF THE METADATA IS ITS OWN VERB here, so a test failing the label writes
 	// (failOn "image-meta") does not fail the read of a name's retirement before them.
-	if sub == "image-meta" && slices.Contains(args, "get") {
-		sub = "image-meta get"
+	if sub == "image-meta" && slices.Contains(args, "list") {
+		sub = "image-meta list"
 	}
 
 	if sub == "info" && f.duringInfo != nil {
@@ -108,12 +110,14 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	case "ls":
 		// THE SHARE-LOCK IMAGE IS THERE, so a retirement key it lacks was never written.
 		return []byte(`["` + goldenShareLockName + `"]`), nil
-	case "image-meta get":
+	case "image-meta list":
 		if f.reclaimed {
-			return []byte("dep-1\n"), nil
+			return []byte(`{"billet.reclaimed.` + testBuilder + `":"dep-1"}`), nil
 		}
 
-		return nil, errors.New("rbd: failed to get metadata billet.reclaimed.x of image : (2) No such file or directory")
+		return []byte(`{"billet.heartbeat.someone":"3"}`), nil
+	case "trash":
+		return []byte(f.trash), nil
 	default:
 		return nil, nil
 	}

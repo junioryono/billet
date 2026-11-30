@@ -455,6 +455,14 @@ func (c *Client) removeSharedGolden(ctx context.Context, builder, deployment str
 				if err := c.removeShared(ctx, image); err != nil {
 					return err
 				}
+
+				continue
+			}
+
+			// WITHOUT THE DISK'S PROOF, one that will not open is gone only as the pool's
+			// listing says; one still listed is left, its owner unread.
+			if gone, err := c.goldenGone(ctx, image); !gone {
+				return err
 			}
 
 			continue

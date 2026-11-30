@@ -89,7 +89,7 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 	// THE KERNEL CLIENT IS KEPT (#394): every one changes an image the paused guest's
 	// device still has mapped, but the reads of the name's retirement before them.
 	for _, call := range f.calls {
-		if !slices.Contains(call, "get") && subcommandOf(call) != "ls" && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
+		if !slices.Contains(call, "list") && subcommandOf(call) != "ls" && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
 			t.Errorf("%v may blocklist the kernel client that maps the clone", call)
 		}
 	}
@@ -548,7 +548,7 @@ func TestARetiredGoldenNameIsNeverPublishedAgain(t *testing.T) {
 		retired, works bool
 	}{
 		"its name was retired":          {reclaimed: true, retired: true, said: "never published again"},
-		"its retirement cannot be read": {failOn: "image-meta get", said: "could not tell"},
+		"its retirement cannot be read": {failOn: "image-meta list", said: "could not tell"},
 		"its name was never retired":    {works: true},
 	} {
 		f := newCloneFake()
@@ -562,9 +562,9 @@ func TestARetiredGoldenNameIsNeverPublishedAgain(t *testing.T) {
 				t.Errorf("PublishRoot when %s = %v, want it published", name, err)
 			}
 
-			if got := f.calls[0]; !slices.Contains(got, "billet-cache/"+goldenShareLockName) ||
-				!slices.Contains(got, "billet.reclaimed."+testGolden[len(GoldenPrefix):]) {
-				t.Errorf("PublishRoot first asked %v, want the share-lock image's retirement key", got)
+			if got := f.calls[1]; !slices.Contains(got, "billet-cache/"+goldenShareLockName) ||
+				!slices.Contains(got, "list") {
+				t.Errorf("PublishRoot asked %v second, want the share-lock image's metadata", got)
 			}
 
 			continue
@@ -581,40 +581,53 @@ func TestARetiredGoldenNameIsNeverPublishedAgain(t *testing.T) {
 	}
 }
 
-// A KEY MISSING FROM A LOCK IMAGE THAT IS THERE IS A NAME NEVER RETIRED; WITH NO LOCK
-// IMAGE, the trash decides: a reclaimed golden of that name there is retired still, as
-// one whose lock image an operator removed with every retirement on it would be, and
-// an empty pool's trash leaves the name free. A listing that cannot be read refuses.
-func TestARetirementLostWithItsLockImageIsReadFromTheTrash(t *testing.T) {
+// A NAME IS RETIRED BY EITHER RECORD, AND FREE ONLY WHEN BOTH ARE READ: the lock
+// image's keys, read by a listing that succeeds, and the trash, which keeps a
+// reclaimed golden until the purge deletes it; a lock image an operator removed, or
+// one recreated without its keys, still finds the golden in the trash. A lock image
+// listed but unreadable, or any read that fails, refuses.
+func TestAGoldenNameIsRetiredByEitherRecord(t *testing.T) {
 	t.Parallel()
 
 	builder := testGolden[len(GoldenPrefix):]
+	inTrash := `[{"id":"a","name":"` + testGolden + `"}]`
 
 	for name, tc := range map[string]struct {
-		images, trash string
-		failLs        bool
-		retired, free bool
-		said          string
+		meta, images, trash string
+		metaENOENT, failLs  bool
+		retired, free       bool
+		said                string
 	}{
-		"the lock image is there": {images: `["` + goldenShareLockName + `"]`, trash: `[{"id":"a","name":"` +
-			testGolden + `"}]`, free: true},
-		"no lock image, the golden in the trash": {images: `[]`, trash: `[{"id":"a","name":"` + testGolden + `"}]`,
+		"the key on a lock image, an empty trash": {meta: `{"billet.reclaimed.` + builder + `":"d"}`,
+			trash: `[]`, retired: true, said: "lease " + builder},
+		"a recreated lock image without the key, the golden in the trash": {meta: `{}`, trash: inTrash,
 			retired: true, said: "lease " + builder},
-		"no lock image, an empty trash":      {images: `[]`, trash: `[]`, free: true},
-		"a pool listing that cannot be read": {failLs: true, trash: `[]`, said: "could not tell"},
+		"no lock image, the golden in the trash": {metaENOENT: true, images: `[]`, trash: inTrash,
+			retired: true, said: "lease " + builder},
+		"a lock image without the key, an empty trash": {meta: `{"billet.heartbeat.x":"1"}`, trash: `[]`,
+			free: true},
+		"no lock image, an empty trash": {metaENOENT: true, images: `[]`, trash: `[]`, free: true},
+		"a lock image listed but unreadable": {metaENOENT: true, images: `["` + goldenShareLockName + `"]`,
+			trash: `[]`, said: "cannot be opened"},
+		"a pool listing that cannot be read": {metaENOENT: true, failLs: true, trash: `[]`, said: "could not tell"},
+		"a trash that cannot be read":        {meta: `{}`, trash: `nope`, said: "could not tell"},
 	} {
 		run := func(_ context.Context, _ string, args []string) ([]byte, error) {
 			switch {
-			case slices.Contains(args, "get"):
-				return nil, errors.New("rbd: (2) No such file or directory")
+			case slices.Contains(args, "image-meta"):
+				if tc.metaENOENT {
+					return nil, errors.New("rbd: error opening image golden-share-lock: (2) No such file or directory")
+				}
+
+				return []byte(tc.meta), nil
+			case slices.Contains(args, "trash"):
+				return []byte(tc.trash), nil
 			case slices.Contains(args, "ls"):
 				if tc.failLs {
 					return nil, errors.New("rbd: (110) timed out")
 				}
 
 				return []byte(tc.images), nil
-			case slices.Contains(args, "trash"):
-				return []byte(tc.trash), nil
 			default:
 				return nil, fmt.Errorf("unexpected rbd %v", args)
 			}

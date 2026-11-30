@@ -31,10 +31,15 @@ func TestTheStoresGoldensAreTranslatedFieldForField(t *testing.T) {
 			Generations: []string{"g20261021030405"}, Children: []string{"billet-cache/billet-fork"},
 		},
 		{Builder: "0123456789abcdef0123456789abcdef"},
+		{Builder: "fedcba9876543210fedcba9876543210", Disk: true, Unreadable: true},
 	})
 
-	if len(disks) != 2 {
-		t.Fatalf("goldenDisksOf answered %d goldens, want 2", len(disks))
+	if len(disks) != 3 {
+		t.Fatalf("goldenDisksOf answered %d goldens, want 3", len(disks))
+	}
+
+	if unreadable := disks[2]; !unreadable.Disk || !unreadable.Unreadable || disks[0].Unreadable {
+		t.Errorf("an unreadable golden became %+v, and a readable one %+v", unreadable, disks[0])
 	}
 
 	got := disks[0]
@@ -90,9 +95,10 @@ func TestTheNodesDiskReclaimsThroughTheTranslation(t *testing.T) {
 for word in "$@"; do last2="$last1"; last1="$word"; done
 case "$*" in
 *"lock ls"*) echo '[]' ;;
+*"image-meta list"*golden-share-lock*) echo '{"billet.reclaimed.0123456789abcdef0123456789abcdef":"dep-1"}' ;;
 *"image-meta list"*) echo '{"billet.golden.deployment":"dep-1"}' ;;
 *" status "*) echo '{"watchers":[{"address":"192.0.2.1:0/1","client":7}]}' ;;
-*"image-meta get"*) echo dep-1 ;;
+*"trash list"*) echo '[]' ;;
 *) exit 0 ;;
 esac
 `

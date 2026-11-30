@@ -1061,8 +1061,9 @@ func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 }
 
 // A GOLDEN'S DISK THAT CANNOT BE OPENED BUT IS STILL LISTED IS NOT GONE: rbd answers
-// ENOENT alike for one it cannot open and for none, so the listing and the reclaim
-// refuse it as could-not-tell rather than report it gone or reclaim nothing.
+// ENOENT alike for one it cannot open and for none, so the listing reports it as
+// unreadable, without failing every other golden's, and the reclaim refuses it as
+// could-not-tell rather than reclaim nothing.
 func TestAGoldenThatCannotBeOpenedButIsListedIsNotGone(t *testing.T) {
 	t.Parallel()
 
@@ -1070,9 +1071,29 @@ func TestAGoldenThatCannotBeOpenedButIsListedIsNotGone(t *testing.T) {
 	stuck.answer["ls"] = answering(fmt.Sprintf(`[%q]`, testGolden), nil)
 	stuck.answer["image-meta list"] = byImage(map[string]string{})
 
-	if _, err := goldenFakeClient(t, stuck).ListGoldens(t.Context()); err == nil ||
-		!strings.Contains(err.Error(), "cannot be opened") {
-		t.Errorf("ListGoldens of a listed golden that cannot be opened = %v, want it refused", err)
+	goldens, err := goldenFakeClient(t, stuck).ListGoldens(t.Context())
+	if err != nil || len(goldens) != 1 || !goldens[0].Unreadable || !goldens[0].Disk ||
+		goldens[0].Meta != nil {
+		t.Errorf("ListGoldens of a listed golden that cannot be opened = %+v, %v, want it listed as unreadable",
+			goldens, err)
+	}
+
+	// A LISTING THAT CANNOT BE READ AGAIN STILL FAILS THE WHOLE: could-not-tell is not
+	// unreadable.
+	failing := newGoldenFake()
+	lists := 0
+	failing.answer["ls"] = func([]string) ([]byte, error) {
+		lists++
+		if lists > 1 {
+			return nil, errors.New("rbd: (110) timed out")
+		}
+
+		return fmt.Appendf(nil, `[%q]`, testGolden), nil
+	}
+	failing.answer["image-meta list"] = byImage(map[string]string{})
+
+	if _, err := goldenFakeClient(t, failing).ListGoldens(t.Context()); err == nil {
+		t.Error("ListGoldens whose proof of a vanished golden could not be read succeeded")
 	}
 
 	reclaim := newGoldenFake()
@@ -1088,5 +1109,38 @@ func TestAGoldenThatCannotBeOpenedButIsListedIsNotGone(t *testing.T) {
 		if verb != "image-meta list" && verb != "ls" {
 			t.Errorf("a refused reclaim of a golden that cannot be opened ran %s", verb)
 		}
+	}
+}
+
+// WITH THE DISK GONE, A SHARED FILE THAT WILL NOT OPEN BUT IS STILL LISTED IS NEITHER
+// REMOVED NOR TAKEN FOR GONE: its owner cannot be read and no disk proves it ours, so
+// the reclaim refuses, and the listing reports it unreadable rather than fail.
+func TestASharedFileThatCannotBeOpenedWithoutItsDiskIsLeft(t *testing.T) {
+	t.Parallel()
+
+	state := GoldenPrefix + testBuilder + "-state"
+	listing := answering(fmt.Sprintf(`[%q]`, state), nil)
+
+	reclaim := newGoldenFake()
+	reclaim.answer["ls"] = listing
+	reclaim.answer["image-meta list"] = byImage(map[string]string{})
+
+	if err := goldenFakeClient(t, reclaim).ReclaimGolden(t.Context(), testBuilder, "dep-1"); err == nil ||
+		!strings.Contains(err.Error(), "cannot be opened") {
+		t.Errorf("ReclaimGolden beside a shared file that cannot be opened = %v, want it refused", err)
+	}
+
+	if rm := reclaim.wordsOf("rm"); len(rm) != 0 {
+		t.Errorf("the reclaim removed %v without proof whose they were", rm)
+	}
+
+	list := newGoldenFake()
+	list.answer["ls"] = listing
+	list.answer["image-meta list"] = byImage(map[string]string{})
+
+	goldens, err := goldenFakeClient(t, list).ListGoldens(t.Context())
+	if err != nil || len(goldens) != 1 || !goldens[0].Unreadable || goldens[0].Disk {
+		t.Errorf("ListGoldens beside a shared file that cannot be opened = %+v, %v, want it unreadable",
+			goldens, err)
 	}
 }
