@@ -670,8 +670,9 @@ func TestATerminalsEndWaitsAMomentForTheClientsClose(t *testing.T) {
 
 			<-done
 
-			if got := steps.so(); len(got) == 0 || got[len(got)-1] != "connection closed" {
-				t.Errorf("the end did %v, want the connection closed last", got)
+			// EVERY STEP, ONCE, the connection closed last and nothing after it.
+			if got, want := steps.so(), append(want, "connection closed"); !slices.Equal(got, want) {
+				t.Errorf("the end did %v, want %v", got, want)
 			}
 
 			if took, want := time.Since(start), map[bool]time.Duration{true: 0, false: moment}[clientCloses]; took != want {
