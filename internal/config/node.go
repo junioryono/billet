@@ -220,6 +220,9 @@ type NodeConfig struct {
 	// Tart configures the Apple Silicon backend. Optional: a node running only
 	// trusted tiers needs none of it.
 	Tart *TartConfig `yaml:"tart,omitempty"`
+	// Docker configures the container backend. Optional: a node running only
+	// trusted tiers needs none of it.
+	Docker *DockerConfig `yaml:"docker,omitempty"`
 	// EC2 is required when Provider is ProviderEC2.
 	EC2 *EC2Config `yaml:"ec2,omitempty"`
 	// CodeBuild is required when Provider is ProviderCodeBuild, and refused for
@@ -897,6 +900,7 @@ func (c *Config) validateNode() []error {
 	}
 
 	errs = append(errs, c.validateTartNode()...)
+	errs = append(errs, c.validateDockerNode()...)
 	errs = append(errs, c.validateCephNode()...)
 	errs = append(errs, c.validateEBSS3Node()...)
 	errs = append(errs, c.validateCacheNode()...)

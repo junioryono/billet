@@ -121,11 +121,15 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 		"compute backend for this host")
 	image := fs.String("image", "",
 		"tier image (default: a runner container for docker, a golden guest generation for firecracker)")
+	sharedKernel := fs.Bool("accept-shared-kernel", false,
+		"docker: run every workflow from your PRIVATE repositories, pull requests included, in "+
+			"containers that share this machine's kernel; billet refuses a pool that admits public "+
+			"repositories. The alternative is --runner-group with --workflow")
 	group := fs.String("runner-group", "",
-		"the GitHub runner group a trusted tier belongs to (required for docker)")
+		"the GitHub runner group a trusted tier belongs to (docker needs this or --accept-shared-kernel)")
 	var workflows repeatedString
 	fs.Var(&workflows, "workflow",
-		"a workflow ref a trusted tier may run (repeatable; required for docker)")
+		"a workflow ref a trusted tier may run (repeatable; docker needs this or --accept-shared-kernel)")
 	force := fs.Bool("force", false, "overwrite an existing config")
 	emit := fs.String("emit", string(emitFile),
 		"where the generation goes: file (write --config) or ansible (print the "+
@@ -598,13 +602,14 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	params := initconfig.Params{
-		Org:         *org,
-		Repository:  *repository,
-		Provider:    kind,
-		Image:       *image,
-		RunnerGroup: *group,
-		Workflows:   workflows,
-		Profile:     initconfig.Profile(*profile),
+		Org:          *org,
+		Repository:   *repository,
+		Provider:     kind,
+		SharedKernel: *sharedKernel,
+		Image:        *image,
+		RunnerGroup:  *group,
+		Workflows:    workflows,
+		Profile:      initconfig.Profile(*profile),
 		// THE PLATFORM THIS GENERATION IS FOR, so the service shape it writes is
 		// the one the services on that machine read. Without it the generator
 		// falls back to its own view of runtime.GOOS, which is the same answer
@@ -1037,6 +1042,7 @@ func Init(ctx context.Context, env cli.Env, args []string) error {
 					image:           *image,
 					arch:            strings.TrimSpace(*targetArch),
 					runnerGroup:     *group,
+					sharedKernel:    *sharedKernel,
 					workflows:       workflows,
 					listen:          *listen,
 					region:          *region,
@@ -1685,8 +1691,8 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 		fmt.Fprintf(env.Stdout, "       billet node   --config %s\n", pathArg)
 	}
 
-	// Untrusted is reachable on firecracker and ec2; docker always errors before
-	// here without a policy, so a docker config that got printed is trusted.
+	// Untrusted is reachable on every backend but codebuild; docker reaches it only
+	// with --accept-shared-kernel, having errored before here without either answer.
 	if !trusted && kind == config.ProviderFirecracker {
 		fmt.Fprintf(env.Stdout, "\nThe tiers are `trust: untrusted`: a firecracker guest runs under its own "+
 			"kernel on the untrusted bridge, so a fork's pull request is isolated from the host. "+
@@ -1700,6 +1706,15 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 			"kernel but not the bridge, and tart's default NAT reaches the host. Add a trusted "+
 			"tier only with a runner group and workflow allowlist.\n")
 
+		return
+	}
+
+	if !trusted && kind == config.ProviderDocker {
+		fmt.Fprintf(env.Stdout, "\nThe tiers are `trust: untrusted` and run in containers that share this "+
+			"machine's kernel (node.docker.untrusted_isolation): every workflow of your PRIVATE "+
+			"repositories runs here, pull requests included, and a job that escapes its container "+
+			"is root on this machine. The control plane refuses any runner group that allows "+
+			"public repositories, and any public repository, before every job.\n")
 		return
 	}
 
@@ -1982,8 +1997,11 @@ func wantsAnsibleEmission(args []string) bool {
 type generationInputs struct {
 	org, repository, provider, image, runnerGroup, listen string
 	// arch is --arch: the described machine's, which the re-emit must state again.
-	arch                            string
-	workflows                       []string
+	arch      string
+	workflows []string
+	// sharedKernel is --accept-shared-kernel: without it the re-emit of a docker
+	// generation with no trusted pool is refused for naming neither answer.
+	sharedKernel                    bool
 	region, subnet, maxMemory       string
 	securityGroups, untrustedGroups []string
 	instanceTypes, priceOverrides   []string
@@ -2029,6 +2047,9 @@ func generationFlags(in generationInputs) []string {
 	add("provider", in.provider)
 	add("image", in.image)
 	add("arch", in.arch)
+	if in.sharedKernel {
+		out = append(out, "--accept-shared-kernel")
+	}
 	add("runner-group", in.runnerGroup)
 	addEach("workflow", in.workflows)
 	add("listen", in.listen)

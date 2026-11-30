@@ -1,4 +1,4 @@
-# Your first job
+# Run your first job
 
 ## Check
 
@@ -6,44 +6,42 @@
 billet check --config ~/billet.yaml
 ```
 
-This proves the key signs a JWT GitHub accepts, the App is installed on the organization (or repository) you named, the permissions are exactly what was requested for that scope, and, for each trusted tier, that its runner group exists, is workflow-restricted to exactly your list, and grants at least one repository. It validates the config and the state directory too, and it works while a control plane is running, so it is the first thing to run whenever something looks wrong.
+It proves the App's key signs a JWT GitHub accepts, that the App is installed where you said with exactly the permissions billet asked for, and, for each tier, that GitHub keeps public repositories out of its runners. It also validates the config and the state directory. It works while billet is running, so it is the first thing to run whenever something looks wrong. A line that ends in `verified` is a pass; one that says `REFUSED` or `FAILED` says what to change.
 
 ## Start
 
-Two terminals:
+In two terminals:
 
 ```bash
 billet server --config ~/billet.yaml   # the control plane
 billet node   --config ~/billet.yaml   # the machine that runs jobs
 ```
 
-The server registers one scale set per tier and long-polls GitHub; watch for `scale set ready`. The node dials the server over loopback and calls `docker ps` before it takes any work, to re-adopt containers from a previous run; watch for `registered with the control plane`. Nothing is exposed to the network and no certificates are involved, because there is nothing between two processes on one box to authenticate.
+The server registers one runner scale set per tier with GitHub; watch for `scale set ready`. The node connects to it over loopback; watch for `registered with the control plane`. Nothing listens on the network.
 
-On a machine with the package installed, `billet local up` does the same as a service: it runs `billet check`, starts the server, then the node, proves each held its process, and only then enables the units. [Start and stop](../operating/draining-and-stopping.md) covers the rest of that lifecycle.
+To keep them running across reboots, install the [Linux package](installation.md#the-linux-packages) instead and run `billet local up`, which does the same as a service ([Start and stop](../operating/draining-and-stopping.md)).
 
-## Run something
+## Move a workflow
 
-Point a workflow at the tier's label. `billet status` lists them. A label names the size, the OS and its release, the way GitHub's own do: on a modest x64 machine you will have `billet-2vcpu-ubuntu-2404`, and on an arm64 one `billet-2vcpu-ubuntu-2404-arm`. Copy yours from `billet status`.
+Change one line:
 
 ```yaml
 jobs:
   build:
-    runs-on: billet-2vcpu-ubuntu-2404
-    steps:
-      - run: uname -a
+    runs-on: billet-2vcpu-ubuntu-2404   # was: ubuntu-latest
 ```
 
-Commit it on the branch your runner group allows, and dispatch. Within a minute the node logs `launched container` and then `destroyed container`, and the job goes green.
+The labels are the tiers in your `billet.yaml` (`billet status` lists them too); on an arm64 machine they end in `-arm`. Push, or open a pull request: within a minute the node logs `launched container`, the job runs, and the node logs `destroyed container`. Every job gets a fresh container.
 
 ## When a job just sits in the queue
 
-The failure mode of this system is a job that queues rather than an error, so this is the section you will actually use.
+The failure of this system is a job that waits rather than an error, so this is the section you will actually use.
 
-- **Check `billet status` first.** If your tier shows `0 available`, billet is advertising nothing and GitHub has nothing to assign. Usually another tier's reservation is holding the memory: reduce a tier, or raise the ceiling if the machine has room.
-- **Check the label matches a tier exactly.** `runs-on` matches the tier's label, which is the scale set's name (or its `runs_on`, when the tier sets one; `billet check` shows it).
-- **Check the runner group grants the repository.** A group with selected visibility and no repositories looks exactly like a healthy deployment from every other angle.
-- **Check the workflow is on the group's allowlist, including the ref.** `…/ci.yml@refs/heads/main` does not match a run on another branch.
-- **Cancel old queued runs before retrying.** A backlog of runs that were never assignable can keep new dispatches queued.
+- **Run `billet check`.** It names a tier GitHub cannot assign, a group that admits public repositories, or a node that would refuse the tier.
+- **Check the label is exactly a tier's.** `runs-on` must match the tier's `label` (or its `runs_on`).
+- **Look at the server's log.** `refused a registration for a container pool that is not proved private` means a runner group now allows public repositories, or a repository was made public; fix that, and the waiting job runs without a restart.
+- **On a trusted pool, check the workflow and the branch are on the group's list.** `…/ci.yml@refs/heads/main` does not match a pull request or another branch.
+- **Cancel old queued runs before retrying.** A backlog of runs that could never be assigned can keep new ones waiting.
 
 [Troubleshooting](../operating/troubleshooting.md) has the longer list.
 
