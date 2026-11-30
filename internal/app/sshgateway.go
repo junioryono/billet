@@ -133,8 +133,8 @@ func newGatewayAuthority(stop <-chan struct{}, cfg *config.Config, jobs gatewayL
 	keys accountKeys,
 ) *gatewayAuthority {
 	byName := make(map[string]server.Target, len(targets))
-	for _, t := range targets {
-		byName[t.Config.Name] = t
+	for i := range targets {
+		byName[targets[i].Config.Name] = targets[i]
 	}
 
 	return &gatewayAuthority{stop: stop, cfg: cfg, jobs: jobs, targets: byName, keys: keys, now: time.Now,
