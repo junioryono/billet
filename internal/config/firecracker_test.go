@@ -404,3 +404,28 @@ func TestARootPoolIsOptional(t *testing.T) {
 		t.Errorf("a block without a root pool reads %+v, %v", f.RootPool, CheckFirecracker(f))
 	}
 }
+
+// A WORKSPACE'S CHECKOUT VOLUME DEFAULTS TO 32 GiB, AND A SIZE NO CHECKOUT FITS IN, OR
+// ONE PAST ANY DRIVE, IS REFUSED AT LOAD rather than at a workspace's first launch.
+func TestTheWorkspaceVolumeSizeDefaultsAndIsBounded(t *testing.T) {
+	t.Parallel()
+
+	if f := validFirecracker(); f.WorkspaceVolume != 32<<30 {
+		t.Errorf("workspace_volume defaulted to %s, want 32 GiB", f.WorkspaceVolume)
+	}
+
+	for _, tc := range []struct {
+		size    ByteSize
+		refused bool
+	}{
+		{1 << 30, false}, {16 << 40, false}, {100 << 30, false},
+		{1<<30 - 1, true}, {16<<40 + 1, true}, {-1, true},
+	} {
+		f := validFirecracker()
+		f.WorkspaceVolume = tc.size
+
+		if refused := strings.Contains(firecrackerErrors(f), "workspace_volume"); refused != tc.refused {
+			t.Errorf("workspace_volume %d: refused %t, want %t", tc.size, refused, tc.refused)
+		}
+	}
+}

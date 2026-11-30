@@ -1523,7 +1523,7 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 
 	for _, image := range images {
 		if kind, _, ok := cacheImageName(image.Name); !strings.HasPrefix(image.Name, "billet-") &&
-			!goldenTrashName(image.Name) && (!ok || kind != "v") {
+			!goldenTrashName(image.Name) && !workspaceTrashName(image.Name) && (!ok || kind != "v") {
 			continue
 		}
 

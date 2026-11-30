@@ -790,6 +790,13 @@ node:
     #   data: /dev/disk/by-partlabel/billet-thin-data
     #   fill_limit_percent: 85
 
+    # A WORKSPACE'S CHECKOUT VOLUME (ADR-017, #976): the size its own volume in the
+    # site's Ceph cache pool is created at on the workspace's first launch, 1 GiB to
+    # 16 TiB. RBD allocates only what is written, so this is a ceiling; a volume
+    # that exists keeps its size.
+    #
+    # workspace_volume: 32GiB
+
     # WHERE THE BINARIES ARE, defaulted to where their own instructions put them
     # and where the reference host has them. The reference host installs them as
     # versioned filenames behind stable symlinks, so `firecracker --version`

@@ -1274,6 +1274,17 @@ else
         guest to hold it; no golden could be captured from this image"
 fi
 
+# A WORKSPACE MOUNTS ITS CHECKOUT ONLY AFTER THE HOST HAS SWAPPED IT IN (ADR-017, #976).
+# An agent without the branch reads a workspace's metadata as a job's, finds no
+# registration and stops, leaving a workspace that runs with no checkout.
+if grep -Fq 'workload=$(fetch workload)' "$AGENT" && grep -Fq 'bytes=$(fetch checkout-bytes)' "$AGENT" &&
+	grep -Fq 'mkfs.ext4 -q -E nodiscard -L billet-checkout "$checkout_dev"' "$AGENT"; then
+	pass "the agent mounts a workspace's checkout once the host has attached it"
+else
+	fail "the agent does not mount a workspace's checkout; a workspace launched from this image would
+        have none"
+fi
+
 buildx_plugin=""
 for candidate in \
 	usr/local/lib/docker/cli-plugins/docker-buildx \

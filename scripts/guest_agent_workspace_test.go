@@ -1,0 +1,193 @@
+package scripts_test
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// A WORKSPACE'S AGENT MOUNTS ITS CHECKOUT ONLY AFTER THE HOST PROVED THE SWAP (#976):
+// it waits for checkout-bytes, then for /dev/vdb to have exactly that size, formats it
+// only when blkid finds nothing on it, and mounts it at /workspace. A guest that is not
+// a workspace goes on to the runner; anything it cannot prove mounts nothing. The block
+// is executed against a fetch, a size file and a blkid, mkfs.ext4, mount and chown that
+// record what they were asked.
+func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_AGENT_WORKSPACE")
+
+	const size = "34359738368" // 32 GiB
+
+	for _, tc := range []struct {
+		name string
+		// workload is what the metadata says, "" for no such key and "?" for a read
+		// that got no answer; bytes the same for checkout-bytes, "-" for a host that
+		// says it after one 404.
+		workload, bytes string
+		// sectors is what /sys/block/vdb/size reads.
+		sectors string
+		// blkid is what blkid exits with, and what it prints on 0.
+		blkid int
+		fs    string
+		// never is a host that never writes checkout-bytes, waited for not at all.
+		never bool
+		// chownFails is a chown that exits 1.
+		chownFails bool
+		want       []string
+		exit  int
+	}{
+		{name: "a job's guest", want: []string{"fetch workload", "after"}},
+		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
+		{name: "a workload that could not be read", workload: "?", want: []string{"fetch workload"}, exit: 1},
+		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
+			want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "mkfs.ext4 /dev/vdb",
+				"mount /dev/vdb", "chown runner:runner"}},
+		{name: "a checkout from an earlier VMM", workload: "workspace", bytes: size, sectors: "67108864",
+			fs: "ext4", want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner"}},
+		{name: "a host that says it later", workload: "workspace", bytes: "-", sectors: "67108864", fs: "ext4",
+			want: []string{"fetch workload", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
+				"mount /dev/vdb", "chown runner:runner"}},
+		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
+			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
+			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+		{name: "a size that is not one", workload: "workspace", bytes: "0", sectors: "0",
+			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+		{name: "the placeholder still in the slot", workload: "workspace", bytes: size, sectors: "0", blkid: 2,
+			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+		{name: "another size in the slot", workload: "workspace", bytes: size, sectors: "2097152", blkid: 2,
+			want: []string{"fetch workload", "fetch checkout-bytes"}, exit: 1},
+		{name: "a probe that could not tell", workload: "workspace", bytes: size, sectors: "67108864", blkid: 8,
+			want: []string{"fetch workload", "fetch checkout-bytes", "blkid"}, exit: 1},
+		{name: "a chown that fails", workload: "workspace", bytes: size, sectors: "67108864", fs: "ext4",
+			chownFails: true, want: []string{"fetch workload", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner"}, exit: 1},
+		{name: "a filesystem that is not ext4", workload: "workspace", bytes: size, sectors: "67108864",
+			fs: "xfs", want: []string{"fetch workload", "fetch checkout-bytes", "blkid"}, exit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			bin := filepath.Join(dir, "bin")
+
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			for name, body := range map[string]string{
+				"blkid":     "echo blkid >>\"$CALLS\"\nif [ \"$BLKID\" -eq 0 ]; then echo \"$FS\"; fi\nexit \"$BLKID\"\n",
+				"mkfs.ext4": "echo \"mkfs.ext4 ${*: -1}\" >>\"$CALLS\"\n",
+				"mount":     "echo \"mount $3\" >>\"$CALLS\"\n",
+				"chown":     "echo \"chown $1\" >>\"$CALLS\"\nexit \"$CHOWN\"\n",
+			} {
+				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sectors := filepath.Join(dir, "size")
+			if err := os.WriteFile(sectors, []byte(tc.sectors+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			script := `set -euo pipefail
+log() { echo "billet-agent: $*" >&2; }
+checkout_dev=/dev/vdb
+checkout_size="` + sectors + `"
+checkout_dir="` + filepath.Join(dir, "workspace") + `"
+checkout_within=$WITHIN
+checkout_settle=1
+asked="` + filepath.Join(dir, "asked") + `"
+fetch() {
+	echo "fetch $1" >>"$CALLS"
+	local value
+	case "$1" in
+	workload) value=$WORKLOAD ;;
+	checkout-bytes) value=$BYTES ;;
+	*) return 3 ;;
+	esac
+	if [ "$value" = "?" ]; then
+		return 1
+	fi
+	if [ "$value" = "-" ]; then
+		if [ ! -e "$asked" ]; then
+			: >"$asked"
+			return 3
+		fi
+		value=` + size + `
+	fi
+	if [ -z "$value" ]; then
+		return 3
+	fi
+	printf '%s' "$value"
+}
+` + block + `
+echo after >>"$CALLS"
+`
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
+				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
+				"FS="+tc.fs, "WITHIN="+map[bool]string{false: "5", true: "0"}[tc.never],
+				"CHOWN="+map[bool]string{false: "0", true: "1"}[tc.chownFails])
+
+			out, err := cmd.CombinedOutput()
+
+			exit := 0
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				exit = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatalf("run the workspace block: %v\n%s", err, out)
+			}
+
+			if exit != tc.exit {
+				t.Errorf("the block exited %d, want %d\n%s", exit, tc.exit, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got := strings.Split(strings.TrimSpace(string(raw)), "\n"); !slices.Equal(got, tc.want) {
+				t.Errorf("the block asked %v, want %v\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+// A WORKSPACE READS NO REGISTRATION: its block comes after the hold, so what it reads is
+// the fork's own, and before the runner's registration and anything else per-job, which
+// it leaves by exiting.
+func TestTheWorkspaceBranchComesBeforeAnythingOfAJob(t *testing.T) {
+	t.Parallel()
+
+	body := guestAgentBody(t)
+
+	hold := strings.Index(body, "BILLET_AGENT_HOLD_END")
+	begin := strings.Index(body, "BILLET_AGENT_WORKSPACE_BEGIN")
+	end := strings.Index(body, "BILLET_AGENT_WORKSPACE_END")
+	jit := strings.Index(body, "jit=$(fetch jit-config)")
+
+	if hold < 0 || begin < 0 || end < 0 || jit < 0 {
+		t.Fatal("the agent no longer marks its hold, its workspace block or its registration")
+	}
+
+	if hold >= begin || end >= jit {
+		t.Error("the workspace block is not between the hold and the registration")
+	}
+
+	for _, key := range []string{"jit-config", "command", "cache-token", "registry-mirrors"} {
+		if strings.Contains(body[begin:end], key) {
+			t.Errorf("the workspace block reads %s, which is a job's", key)
+		}
+	}
+}

@@ -1536,6 +1536,109 @@ if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 fi
 # BILLET_AGENT_HOLD_END
 
+# A WORKSPACE RUNS NO RUNNER (ADR-017, #976). It is a fork of a golden released above,
+# and what it needs of this agent is its checkout: a volume of its own the host
+# attaches after the restore, by replacing cache slot 0 (/dev/vdb), whose placeholder
+# is empty. The guest must not touch the slot before the host has replaced it, so it
+# waits for checkout-bytes, which the host writes only after the swap succeeded, and
+# then for the device to have exactly that size, which the empty placeholder never
+# has. Only then is it formatted, when it holds no filesystem at all, and mounted at
+# /workspace. Anything else mounts nothing: a workspace without its checkout is
+# better than one whose checkout is the golden's placeholder. An optional key, so not
+# a contract change: an agent that predates it finds no registration and stops.
+checkout_dev=/dev/vdb
+checkout_size=/sys/block/vdb/size
+checkout_dir=/workspace
+checkout_within=600
+checkout_settle=30
+
+# BILLET_AGENT_WORKSPACE_BEGIN
+mount_checkout() {
+	local bytes deadline found got sectors type
+	deadline=$((SECONDS + checkout_within))
+	while :; do
+		got=0
+		bytes=$(fetch checkout-bytes) || got=$?
+		if [ "$got" -eq 0 ]; then
+			break
+		fi
+		if [ "$got" -ne 3 ]; then
+			log "could not read whether the host attached the checkout, so it is not mounted"
+			return 1
+		fi
+		if [ "$SECONDS" -ge "$deadline" ]; then
+			log "the host did not attach the checkout in ${checkout_within}s, so it is not mounted"
+			return 1
+		fi
+		sleep 1
+	done
+	if ! [[ "$bytes" =~ ^[1-9][0-9]{0,17}$ ]]; then
+		log "the host named no usable size for the checkout, so it is not mounted"
+		return 1
+	fi
+	# THE DEVICE THE HOST ATTACHED, NOT THE PLACEHOLDER: the virtio config change that
+	# announces the new capacity is asynchronous, so the size is waited for.
+	deadline=$((SECONDS + checkout_settle))
+	while :; do
+		sectors=$(cat "$checkout_size" 2>/dev/null) || sectors=0
+		if [[ "$sectors" =~ ^[0-9]+$ ]] && [ $((sectors * 512)) -eq "$bytes" ]; then
+			break
+		fi
+		if [ "$SECONDS" -ge "$deadline" ]; then
+			log "$checkout_dev never reached the checkout's $bytes bytes, so it is not mounted"
+			return 1
+		fi
+		sleep 0.2
+	done
+	# blkid -p ANSWERS 2 FOR A DEVICE WITH NOTHING ON IT, and anything but 0 or 2 is an
+	# answer that could not be had, which never formats.
+	found=0
+	type=$(blkid -p -o value -s TYPE "$checkout_dev" 2>/dev/null) || found=$?
+	if [ "$found" -eq 2 ]; then
+		log "formatting the new checkout"
+		if ! mkfs.ext4 -q -E nodiscard -L billet-checkout "$checkout_dev"; then
+			log "could not format the checkout"
+			return 1
+		fi
+		type=ext4
+	elif [ "$found" -ne 0 ]; then
+		log "could not tell whether the checkout holds a filesystem, so it is not mounted"
+		return 1
+	fi
+	if [ "$type" != ext4 ]; then
+		log "the checkout holds something other than ext4, so it is not mounted"
+		return 1
+	fi
+	# EVERY STEP CHECKED: this runs inside `if !`, where errexit does not.
+	if ! mkdir -p "$checkout_dir"; then
+		log "could not make $checkout_dir"
+		return 1
+	fi
+	if ! mount -o noatime "$checkout_dev" "$checkout_dir"; then
+		log "could not mount the checkout"
+		return 1
+	fi
+	if ! chown runner:runner "$checkout_dir"; then
+		log "the checkout is mounted, but could not be given to the runner account"
+		return 1
+	fi
+	log "the checkout is mounted at $checkout_dir"
+}
+
+workload_read=0
+workload=$(fetch workload) || workload_read=$?
+if [ "$workload_read" -ne 0 ] && [ "$workload_read" -ne 3 ]; then
+	log "could not read what this guest runs, so it runs nothing"
+	exit 1
+fi
+if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
+	if ! mount_checkout; then
+		exit 1
+	fi
+	exit 0
+fi
+# BILLET_AGENT_WORKSPACE_END
+
 jit_read=0
 jit=$(fetch jit-config) || jit_read=$?
 

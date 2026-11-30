@@ -164,6 +164,7 @@ The per-sample series a node reports with each job records the wall time of its 
 | `image_verify_port` | `7719` | the short-lived listener `billet images verify` uses |
 | `cpu_placement` | absent | see below |
 | `root_pool` | absent, which keeps RBD clones | a dm-thin pool on a drive of its own for the node's root disks (`metadata`, `data`, `fill_limit_percent`); see below |
+| `workspace_volume` | `32GiB` | the size a workspace's checkout volume is created at in the site's Ceph cache pool on its first launch, 1 GiB to 16 TiB; RBD allocates only what is written, and a volume that exists keeps its size ([ADR-017](decisions/adr-017-workspaces.md)) |
 
 `cpu_placement` pins each microVM's vCPUs to host cpus through its cgroup's `cpuset.cpus`, and is absent by default, which lets every guest run on every cpu. `compact` gives a guest whole cores, both SMT siblings, in the lowest last-level-cache group (an EPYC CCD) with room for it, so busy guests share as few groups as possible. `spread` gives it one thread per core, in the group with the most free cores. `packed` gives it one thread per core from the lowest group with a free core onward, so guests share no cores and fill as few groups as they can. Each cpu is claimed for one guest at a time, like its uid and tap, and recorded in its jail, so a restarted node keeps what each running guest holds. A guest the placement cannot fit runs on every cpu, with a warning, rather than being refused. The node refuses to start when the host's cpus cannot be read or its cgroup hierarchy has no `cpuset` controller.
 
