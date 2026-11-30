@@ -68,7 +68,7 @@ func TestNoWorkspacesBlockRunsNone(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 
-	var w *WorkspacesConfig = cfg.Server.Workspaces
+	w := cfg.Server.Workspaces
 	if w != nil {
 		t.Fatalf("a config naming no workspaces has a block: %+v", w)
 	}

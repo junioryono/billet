@@ -39,9 +39,9 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 	case "destroy":
 		return destroy(ctx, env, args[1:])
 	case "suspend":
-		return request(ctx, env, args[1:], workspace.RequestSuspend)
+		return suspend(ctx, env, args[1:])
 	case "resume":
-		return request(ctx, env, args[1:], workspace.RequestResume)
+		return resume(ctx, env, args[1:])
 	case "force-gone":
 		return forceGone(ctx, env, args[1:])
 	case "goldens":
@@ -81,7 +81,8 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(w, "WORKSPACE\tNAME\tOWNER\tREPOSITORY\tSTATE\tREQUEST\tCOMPUTE\tIDLE WARNED")
 
-	for _, ws := range list {
+	for idx := range list {
+		ws := &list[idx]
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", ws.ID, ws.Name, ws.Organisation+"/"+ws.Owner,
 			ws.Repository, ws.State, dash(string(ws.Request)), dash(ws.CurrentCompute), dash(ws.IdleWarnedAt))
 	}
@@ -155,7 +156,8 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
 		fmt.Fprintln(w, "  COMPUTE\tNODE\tVCPU\tMEMORY\tPHASE\tPROOF\tCREATED")
 
-		for _, c := range computes {
+		for idx := range computes {
+			c := &computes[idx]
 			fmt.Fprintf(w, "  %s\t%s\t%d\t%s\t%s\t%s\t%s\n", c.ID, c.Node, c.VCPU, c.Memory, c.Phase,
 				dash(string(c.GoneProof)), c.CreatedAt)
 		}
@@ -169,7 +171,8 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
 		fmt.Fprintln(w, "  GENERATION\tNODE\tSTATE\tSOURCE\tCREATED")
 
-		for _, g := range gens {
+		for idx := range gens {
+			g := &gens[idx]
 			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\t%s\n", g.ID, g.Node, g.State, g.SourceCompute, g.CreatedAt)
 		}
 
@@ -177,23 +180,54 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 	}
 }
 
-func request(ctx context.Context, env cli.Env, args []string, req workspace.Request) error {
-	fs := cli.NewFlagSet("billet workspaces "+string(req), env.Stdout)
+func suspend(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces suspend", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	by := fs.String("by", "", "who is asking, recorded with the request")
 
-	id, err := oneID(fs, args, "billet workspaces "+string(req)+" <workspace> --by NAME")
+	id, err := oneID(fs, args, "billet workspaces suspend <workspace> [--by NAME]")
 	if err != nil {
 		return err
 	}
 
-	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	return request(ctx, env, *cfgPath, id, workspace.RequestSuspend, *by)
+}
+
+func resume(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces resume", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	by := fs.String("by", "", "who is asking, recorded with the request")
+
+	id, err := oneID(fs, args, "billet workspaces resume <workspace> [--by NAME]")
+	if err != nil {
+		return err
+	}
+
+	return request(ctx, env, *cfgPath, id, workspace.RequestResume, *by)
+}
+
+func destroy(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces destroy", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	by := fs.String("by", "", "who is asking, recorded with the request")
+
+	id, err := oneID(fs, args, "billet workspaces destroy <workspace> [--by NAME]")
+	if err != nil {
+		return err
+	}
+
+	return request(ctx, env, *cfgPath, id, workspace.RequestDestroy, *by)
+}
+
+// request records one explicit request that names a workspace.
+func request(ctx context.Context, env cli.Env, cfgPath, id string, req workspace.Request, by string) error {
+	a, _, closeDB, err := app.OpenOperator(ctx, cfgPath)
 	if err != nil {
 		return err
 	}
 	defer closeDB()
 
-	if err := a.RequestWorkspace(ctx, id, req, operatorName(*by)); err != nil {
+	if err := a.RequestWorkspace(ctx, id, req, operatorName(by)); err != nil {
 		return err
 	}
 
@@ -201,10 +235,6 @@ func request(ctx context.Context, env cli.Env, args []string, req workspace.Requ
 		"`billet workspaces show %s` says where it got.\n", req, id, id)
 
 	return nil
-}
-
-func destroy(ctx context.Context, env cli.Env, args []string) error {
-	return request(ctx, env, args, workspace.RequestDestroy)
 }
 
 // forceGone records an operator's assertion that a workspace compute on a host it
@@ -255,9 +285,11 @@ func goldens(ctx context.Context, env cli.Env, args []string) error {
 		return buildGolden(ctx, env, args[1:])
 	case "retire":
 		return retireGolden(ctx, env, args[1:])
+	case "cancel":
+		return cancelGolden(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown goldens command %q; try ls, build or retire", args[0])
+	return fmt.Errorf("unknown goldens command %q; try ls, build, cancel or retire", args[0])
 }
 
 func listGoldens(ctx context.Context, env cli.Env, args []string) error {
@@ -289,7 +321,8 @@ func listGoldens(ctx context.Context, env cli.Env, args []string) error {
 	w := tabwriter.NewWriter(env.Stdout, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(w, "GOLDEN\tSCOPE\tIMAGE\tVCPU\tMEMORY\tNODE\tSTATE\tPUBLISHED")
 
-	for _, g := range list {
+	for idx := range list {
+		g := &list[idx]
 		fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", g.ID, g.Scope, g.Image, g.VCPU, g.Memory, g.Node,
 			g.State, dash(g.PublishedAt))
 	}
@@ -373,6 +406,44 @@ func retireGolden(ctx context.Context, env cli.Env, args []string) error {
 
 	fmt.Fprintf(env.Stdout, "Retired golden %s: no new workspace starts from it, and it is removed once "+
 		"nothing restored from it is still running.\n", id)
+
+	return nil
+}
+
+// cancelGolden fails a golden that is still being built or published: its builder
+// is then stopped by the control plane and released on proof, and the golden is
+// never restored.
+func cancelGolden(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces goldens cancel", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	by := fs.String("by", "", "who is cancelling it, recorded on the golden")
+
+	id, err := oneID(fs, args, "billet workspaces goldens cancel <golden>")
+	if err != nil {
+		return err
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	g, err := a.Golden(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	if g.State != workspace.GoldenBuilding && g.State != workspace.GoldenPublishing {
+		return fmt.Errorf("golden %s is %s; only one being built or published is cancelled (retire a published one)",
+			id, g.State)
+	}
+
+	if err := a.FailGolden(ctx, id, g.State, "cancelled by "+operatorName(*by)); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Cancelled golden %s; the control plane stops its builder and releases it on proof.\n", id)
 
 	return nil
 }

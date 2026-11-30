@@ -65,7 +65,7 @@ func (a *Allocator) RequestGoldenBuild(ctx context.Context, req GoldenBuildReque
 		var provider config.ProviderKind
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, req.VCPU, req.Memory,
-			func(n nodeRow, c workspaceCaps) bool {
+			func(_ nodeRow, c workspaceCaps) bool {
 				return c.builds && c.store != ""
 			})
 		if err != nil {
@@ -389,8 +389,9 @@ func (a *Allocator) Goldens(ctx context.Context, includeRemoved bool, limit int)
 			return fmt.Errorf("alloc: list goldens: %w", err)
 		}
 
-		for _, r := range rows {
-			out = append(out, goldenFrom(r))
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, goldenFrom(*r))
 		}
 
 		return nil
@@ -409,8 +410,9 @@ func (a *Allocator) UnsettledGoldens(ctx context.Context) ([]workspace.Golden, e
 			return fmt.Errorf("alloc: list unsettled goldens: %w", err)
 		}
 
-		for _, r := range rows {
-			out = append(out, goldenFrom(r))
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, goldenFrom(*r))
 		}
 
 		return nil

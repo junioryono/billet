@@ -120,6 +120,30 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 	var compute workspace.Compute
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		var err error
+		ws, compute, err = a.createWorkspaceTx(ctx, tx, req)
+
+		return err
+	})
+	if err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, err
+	}
+
+	return ws, compute, nil
+}
+
+// createWorkspaceTx is CreateWorkspace inside the caller's transaction, after its
+// arguments were checked: the golden read, the placement and both inserts are one
+// act with whatever else the caller writes.
+func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req CreateRequest) (
+	workspace.Workspace, workspace.Compute, error,
+) {
+	var (
+		ws      workspace.Workspace
+		compute workspace.Compute
+	)
+
+	err := func() error {
 		if err := refuseIfSealed(ctx, tx); err != nil {
 			return err
 		}
@@ -212,12 +236,9 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 		}
 
 		return insertComputeTx(ctx, q, compute)
-	})
-	if err != nil {
-		return workspace.Workspace{}, workspace.Compute{}, err
-	}
+	}()
 
-	return ws, compute, nil
+	return ws, compute, err
 }
 
 // goldenFingerprintHosts is the hosts whose fingerprint for the golden's image, asked
@@ -240,58 +261,76 @@ func goldenFingerprintHosts(ctx context.Context, q state.ReadOps, golden workspa
 
 // ForkWorkspace records a fork of a running workspace: a new workspace of the same
 // owner from the source's golden, and the view of the source's checkout it copies
-// (ADR-017, "fork is a new workspace for the same owner"). The view is taken on the
+// (ADR-017, "fork is a new workspace for the same owner"), in one transaction with
+// the read of the source, so a fork never exists without its view, nor a view of a
+// source that stopped running before it was recorded. The view is taken on the
 // source's host; the fork's compute is placed like any create.
 func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, by string, maxPerOwner int) (
 	workspace.Workspace, workspace.Compute, workspace.View, error,
 ) {
-	source, err := a.Workspace(ctx, sourceID)
-	if err != nil {
-		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, err
-	}
-
-	if source.State != workspace.StateRunning || source.CurrentCompute == "" {
-		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, fmt.Errorf(
-			"%w: workspace %s is %s, and only a running workspace has a checkout to fork",
-			ErrWorkspaceRefused, source.ID, source.State)
+	if err := workspace.CheckName(name); err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
 	}
 
 	if branch == "" {
 		branch = "billet/" + name
 	}
 
-	viewID, err := newLeaseID()
-	if err != nil {
-		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, err
-	}
+	var (
+		ws      workspace.Workspace
+		compute workspace.Compute
+		view    workspace.View
+	)
 
-	ws, compute, err := a.CreateWorkspace(ctx, CreateRequest{
-		Owner: source.Owner, Organisation: source.Organisation, Repository: source.Repository,
-		Name: name, GoldenID: source.GoldenID, CreatedBy: by, MaxPerOwner: maxPerOwner,
-		ForkedFrom: source.ID, View: viewID, Branch: branch,
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		source, err := readWorkspaceTx(ctx, q, sourceID)
+		if err != nil {
+			return err
+		}
+
+		if source.State != workspace.StateRunning || source.CurrentCompute == "" {
+			return fmt.Errorf("%w: workspace %s is %s, and only a running workspace has a checkout to fork",
+				ErrWorkspaceRefused, source.ID, source.State)
+		}
+
+		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)
+		if err != nil {
+			return err
+		}
+
+		viewID, err := newLeaseID()
+		if err != nil {
+			return err
+		}
+
+		ws, compute, err = a.createWorkspaceTx(ctx, tx, CreateRequest{
+			Owner: source.Owner, Organisation: source.Organisation, Repository: source.Repository,
+			Name: name, GoldenID: source.GoldenID, CreatedBy: by, MaxPerOwner: maxPerOwner,
+			ForkedFrom: source.ID, View: viewID, Branch: branch,
+		})
+		if err != nil {
+			return err
+		}
+
+		view = workspace.View{
+			ID: viewID, WorkspaceID: source.ID, ComputeID: srcCompute.ID, Node: srcCompute.Node,
+			StoreID: srcCompute.StoreID, ForWorkspace: ws.ID, State: workspace.ViewTaking,
+			CreatedAt: ts(a.now()),
+		}
+
+		if err := q.InsertWorkspaceView(ctx, ledgerdb.InsertWorkspaceViewParams{
+			ID: view.ID, WorkspaceID: view.WorkspaceID, ComputeID: view.ComputeID, Node: view.Node,
+			StoreID: view.StoreID, ForWorkspace: view.ForWorkspace, CreatedAt: view.CreatedAt,
+		}); err != nil {
+			return fmt.Errorf("alloc: record fork view: %w", err)
+		}
+
+		return nil
 	})
 	if err != nil {
 		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, err
-	}
-
-	srcCompute, err := a.WorkspaceCompute(ctx, source.CurrentCompute)
-	if err != nil {
-		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, err
-	}
-
-	view := workspace.View{
-		ID: viewID, WorkspaceID: source.ID, ComputeID: srcCompute.ID, Node: srcCompute.Node,
-		StoreID: srcCompute.StoreID, ForWorkspace: ws.ID, State: workspace.ViewTaking,
-		CreatedAt: ts(a.now()),
-	}
-
-	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		return state.WriteQueries(tx).InsertWorkspaceView(ctx, ledgerdb.InsertWorkspaceViewParams{
-			ID: view.ID, WorkspaceID: view.WorkspaceID, ComputeID: view.ComputeID, Node: view.Node,
-			StoreID: view.StoreID, ForWorkspace: view.ForWorkspace, CreatedAt: view.CreatedAt,
-		})
-	}); err != nil {
-		return workspace.Workspace{}, workspace.Compute{}, workspace.View{}, fmt.Errorf("alloc: record fork view: %w", err)
 	}
 
 	return ws, compute, view, nil
@@ -354,7 +393,8 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 				ErrWorkspaceRefused, ws.ID, ws.Request)
 		}
 
-		return nil
+		// A REQUEST IS SOMEONE USING IT.
+		return recordActivityTx(ctx, q, ws.ID, ts(a.now()))
 	})
 }
 
@@ -627,7 +667,8 @@ func (a *Allocator) afterComputeEndedTx(ctx context.Context, q state.WriteOps, c
 
 	eligible := ""
 
-	for _, g := range gens {
+	for idx := range gens {
+		g := &gens[idx]
 		if g.SourceCompute != c.ID {
 			continue
 		}
@@ -1026,8 +1067,28 @@ func (a *Allocator) FinishStart(ctx context.Context, id string, epoch int64, com
 			}
 		}
 
-		return a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch, To: workspace.StateRunning})
+		if err := a.moveWorkspaceTx(ctx, q, WorkspaceChange{ID: ws.ID, Epoch: epoch, To: workspace.StateRunning}); err != nil {
+			return err
+		}
+
+		// A START IS ACTIVITY: a workspace just started or resumed is not idle, whatever
+		// its age.
+		return recordActivityTx(ctx, q, ws.ID, ts(a.now()))
 	})
+}
+
+// recordActivityTx records a running workspace seen used at at, and lets a later idle
+// spell warn again.
+func recordActivityTx(ctx context.Context, q state.WriteOps, id, at string) error {
+	if _, err := q.RecordWorkspaceActivity(ctx, ledgerdb.RecordWorkspaceActivityParams{ID: id, At: at}); err != nil {
+		return fmt.Errorf("alloc: record activity of %s: %w", id, err)
+	}
+
+	if err := q.ClearWorkspaceIdleWarning(ctx, id); err != nil {
+		return fmt.Errorf("alloc: clear the idle warning of %s: %w", id, err)
+	}
+
+	return nil
 }
 
 // BeginDestroy answers a destroy request: the workspace moves to destroying. Its
@@ -1141,13 +1202,7 @@ func (a *Allocator) setView(ctx context.Context, id string, from, to workspace.V
 // observation: it decides no transition and stops nothing.
 func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at time.Time) error {
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		q := state.WriteQueries(tx)
-
-		if _, err := q.RecordWorkspaceActivity(ctx, ledgerdb.RecordWorkspaceActivityParams{ID: id, At: ts(at)}); err != nil {
-			return fmt.Errorf("alloc: record activity of %s: %w", id, err)
-		}
-
-		return q.ClearWorkspaceIdleWarning(ctx, id)
+		return recordActivityTx(ctx, state.WriteQueries(tx), id, ts(at))
 	})
 }
 
@@ -1238,8 +1293,9 @@ func (a *Allocator) Workspaces(ctx context.Context, includeEnded bool, limit int
 			return fmt.Errorf("alloc: list workspaces: %w", err)
 		}
 
-		for _, r := range rows {
-			out = append(out, workspaceFrom(r))
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, workspaceFrom(*r))
 		}
 
 		return nil
@@ -1272,8 +1328,9 @@ func (a *Allocator) WorkspaceComputesOf(ctx context.Context, id string) ([]works
 			return fmt.Errorf("alloc: list the computes of %s: %w", id, err)
 		}
 
-		for _, r := range rows {
-			out = append(out, computeFrom(r))
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, computeFrom(*r))
 		}
 
 		return nil
@@ -1292,8 +1349,9 @@ func (a *Allocator) OpenWorkspaceComputes(ctx context.Context) ([]workspace.Comp
 			return fmt.Errorf("alloc: list the open workspace computes: %w", err)
 		}
 
-		for _, r := range rows {
-			out = append(out, computeFrom(r))
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, computeFrom(*r))
 		}
 
 		return nil
@@ -1334,8 +1392,9 @@ func (a *Allocator) Generations(ctx context.Context, id string) ([]workspace.Gen
 			return fmt.Errorf("alloc: list the generations of %s: %w", id, err)
 		}
 
-		for _, r := range rows {
-			out = append(out, generationFrom(r))
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, generationFrom(*r))
 		}
 
 		return nil
@@ -1390,8 +1449,9 @@ func (a *Allocator) OpenViews(ctx context.Context) ([]workspace.View, error) {
 			return fmt.Errorf("alloc: list the open fork views: %w", err)
 		}
 
-		for _, r := range rows {
-			out = append(out, viewFrom(r))
+		for idx := range rows {
+			r := &rows[idx]
+			out = append(out, viewFrom(*r))
 		}
 
 		return nil

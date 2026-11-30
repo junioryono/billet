@@ -21,20 +21,21 @@ func (c *Controller) goldens(ctx context.Context) error {
 
 	var errs []error
 
-	for _, g := range goldens {
+	for idx := range goldens {
+		g := &goldens[idx]
 		var err error
 
 		switch g.State {
 		case workspace.GoldenBuilding:
-			err = c.build(ctx, g)
+			err = c.build(ctx, *g)
 		case workspace.GoldenPublishing:
-			err = c.publish(ctx, g)
+			err = c.publish(ctx, *g)
 		case workspace.GoldenRetired:
 			if err = c.alloc.BeginGoldenRemoval(ctx, g.ID); errors.Is(err, alloc.ErrWorkspaceRefused) {
 				err = nil
 			}
 		case workspace.GoldenRemoving:
-			err = c.remove(ctx, g)
+			err = c.remove(ctx, *g)
 		}
 
 		if err != nil {
@@ -63,6 +64,23 @@ func (c *Controller) build(ctx context.Context, g workspace.Golden) error {
 	case workspace.PhaseRunning:
 	default:
 		return nil
+	}
+
+	target, ok := c.wire.WorkspaceTargetOf(b.Node)
+	if !ok {
+		return nil
+	}
+
+	// A BUILD WHOSE PROCESS WAS REPLACED CAN NEVER BE CAPTURED: its evidence is
+	// accepted only from the process that took the launch, and the capture is fenced
+	// to it. The golden fails, and its builder is stopped like any compute nothing
+	// waits for.
+	if target.Incarnation != b.HolderIncarnation {
+		c.log.Warn("a golden's build was started by a node process that has since been replaced; the "+
+			"build fails and its builder is stopped", "golden", g.ID, "builder", b.ID, "node", b.Node)
+
+		return c.alloc.FailGolden(ctx, g.ID, workspace.GoldenBuilding,
+			"the node process that started its builder was replaced before it was captured")
 	}
 
 	res, incarnation, err := c.ask(ctx, b.Node, nodeapi.CommandGoldenCapture, nodeapi.WorkspaceCommand{
@@ -215,17 +233,18 @@ func (c *Controller) workspaces(ctx context.Context) error {
 
 	var errs []error
 
-	for _, ws := range open {
+	for idx := range open {
+		ws := &open[idx]
 		var err error
 
 		switch {
 		case ws.Request == workspace.RequestDestroy && ws.State != workspace.StateDestroying:
 			err = c.alloc.BeginDestroy(ctx, ws.ID, ws.Epoch)
 		case ws.State == workspace.StateDestroying:
-			err = c.destroy(ctx, ws)
+			err = c.destroy(ctx, *ws)
 		case ws.State == workspace.StateRunning && ws.Request == workspace.RequestSuspend,
 			ws.State == workspace.StateSuspending:
-			err = c.suspend(ctx, ws)
+			err = c.suspend(ctx, *ws)
 		case ws.State == workspace.StateSuspended && ws.Request == workspace.RequestResume:
 			_, _, err = c.alloc.BeginResume(ctx, ws.ID, ws.Epoch)
 			if errors.Is(err, alloc.ErrNoCapacity) {
@@ -342,14 +361,15 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 
 	var errs []error
 
-	for _, cmp := range computes {
+	for idx := range computes {
+		cmp := &computes[idx]
 		if !cmp.Phase.Charged() {
 			continue
 		}
 
 		charged = true
 
-		if err := c.stop(ctx, cmp); err != nil {
+		if err := c.stop(ctx, *cmp); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -364,7 +384,8 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 	}
 
 	byNode := map[string][]string{}
-	for _, g := range gens {
+	for idx := range gens {
+		g := &gens[idx]
 		byNode[g.Node] = append(byNode[g.Node], g.ID)
 	}
 
@@ -410,8 +431,9 @@ func (c *Controller) computes(ctx context.Context) error {
 
 	var errs []error
 
-	for _, cmp := range open {
-		if err := c.compute(ctx, cmp); err != nil {
+	for idx := range open {
+		cmp := &open[idx]
+		if err := c.compute(ctx, *cmp); err != nil {
 			errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))
 		}
 	}
@@ -615,7 +637,8 @@ func (c *Controller) views(ctx context.Context) error {
 
 	var errs []error
 
-	for _, v := range open {
+	for idx := range open {
+		v := &open[idx]
 		fork, err := c.alloc.Workspace(ctx, v.ForWorkspace)
 		if err != nil {
 			errs = append(errs, err)
@@ -708,7 +731,7 @@ func (c *Controller) reclaimSweep(ctx context.Context) error {
 	var errs []error
 
 	for _, n := range nodes {
-		if n.Store == "" || asked[n.Store] || n.Wire < nodeapi.VersionWorkspaces || !(n.Builds || n.Runs) {
+		if n.Store == "" || asked[n.Store] || n.Wire < nodeapi.VersionWorkspaces || (!n.Builds && !n.Runs) {
 			continue
 		}
 

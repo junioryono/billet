@@ -170,7 +170,7 @@ func (c *Controller) RetireGolden(ctx context.Context, id string) error {
 
 // Run passes until ctx ends. A pass that fails is logged and the next one runs:
 // every step is asked again until what it waits on is proved.
-func (c *Controller) Run(ctx context.Context) error {
+func (c *Controller) Run(ctx context.Context) {
 	ticker := time.NewTicker(c.every)
 	defer ticker.Stop()
 
@@ -181,7 +181,7 @@ func (c *Controller) Run(ctx context.Context) error {
 
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-ticker.C:
 		}
 	}
@@ -190,16 +190,11 @@ func (c *Controller) Run(ctx context.Context) error {
 // Pass carries every workspace and golden one step further, and answers every
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
-	var errs []error
-
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.
-	errs = append(errs, c.goldens(ctx))
-	errs = append(errs, c.fingerprints(ctx))
-	errs = append(errs, c.workspaces(ctx))
-	errs = append(errs, c.computes(ctx))
-	errs = append(errs, c.views(ctx))
-	errs = append(errs, c.idle(ctx))
+	errs := []error{
+		c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx), c.views(ctx), c.idle(ctx),
+	}
 
 	if c.lastSweep.IsZero() || c.now().Sub(c.lastSweep) >= c.sweepEvery {
 		if err := c.reclaimSweep(ctx); err != nil {
@@ -244,7 +239,8 @@ func (c *Controller) fingerprints(ctx context.Context) error {
 
 	var errs []error
 
-	for _, g := range goldens {
+	for idx := range goldens {
+		g := &goldens[idx]
 		if g.State != workspace.GoldenPublished {
 			continue
 		}

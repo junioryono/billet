@@ -680,7 +680,7 @@ func (c *Controller) Schedule(
 			return nil, err
 		}
 
-		c.loops.Background("workspaces", func(ctx context.Context) { _ = workspaces.Run(ctx) })
+		c.loops.Background("workspaces", workspaces.Run)
 	}
 
 	// THE REMOTE PLANE DRIVES ALL COMPUTE, and it is the only thing that can. A

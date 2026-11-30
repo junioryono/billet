@@ -1542,9 +1542,16 @@ func (c *Client) QuarantinedLeaseIDs(ctx context.Context, nodeName string) (map[
 // could-not-tell, and a caller deciding what to destroy stops on it.
 //
 // BELOW VersionWorkspaces THE ANSWER IS NONE, and truly: a plane at an older wire
-// never sends a workspace command, so nothing here can be one.
+// never sends a workspace command, so nothing here can be one. NO NEGOTIATED WIRE AT
+// ALL is could-not-tell: a registration not yet accepted, or one the plane forgot,
+// says nothing about which instances are workspaces', and the caller destroys on
+// what this answers.
 func (c *Client) OpenWorkspaceComputeIDs(ctx context.Context, nodeName string) (map[string]workspace.Kind, error) {
-	if c.WireVersion() < nodeapi.VersionWorkspaces {
+	switch v := c.WireVersion(); {
+	case v == 0:
+		return nil, errors.New("nodeclient: this node holds no accepted registration, so it cannot say " +
+			"which of its instances are workspaces'")
+	case v < nodeapi.VersionWorkspaces:
 		return map[string]workspace.Kind{}, nil
 	}
 

@@ -290,7 +290,8 @@ func (r *Runner) goldenDisks(ctx context.Context, out *nodeapi.WorkspaceResult) 
 		return err
 	}
 
-	for _, d := range disks {
+	for idx := range disks {
+		d := &disks[idx]
 		out.Disks = append(out.Disks, nodeapi.GoldenDisk{
 			Builder: d.Builder, Deployment: d.Deployment, Snapshot: d.Snapshot, Scope: d.Scope, Shared: d.Shared,
 		})

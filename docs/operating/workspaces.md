@@ -36,7 +36,7 @@ billet workspaces resume <workspace> --by alice
 billet workspaces destroy <workspace> --by alice
 ```
 
-Idle time produces a warning and a suspension recommendation, once per idle spell: recorded on the workspace (`IDLE WARNED` in the listing) and sent to every `server.alerts` destination as a `workspace-idle` notice. Nothing is stopped.
+Idle time produces a warning and a suspension recommendation, once per idle spell. What billet sees of a workspace being used is, for now, its start or resume and every request that names it; the guest's own activity (an attach, a preview, the agent) reaches the control plane with [#511](https://github.com/junioryono/billet/issues/511) and [#517](https://github.com/junioryono/billet/issues/517), and until then a workspace in steady use is warned once per `idle_warning` since its last start or request. The warning is recorded on the workspace (`IDLE WARNED` in the listing) and sent to every `server.alerts` destination as a `workspace-idle` notice. Nothing is stopped.
 
 A suspension writes one generation (the VM's memory and state, and snapshots of its system disk and its checkout volume), records it durably, and only then stops the VMM, keeping both disks. The generation may run only once its source VMM is proved gone, and it runs at most once: a resume claims it in the ledger before anything is loaded, and a claim is never undone, so a lost answer or a restart never loads it twice. A resume whose VMM ended before it was proved running leaves the workspace needing recovery, never running.
 

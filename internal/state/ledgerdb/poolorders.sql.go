@@ -308,6 +308,8 @@ SELECT p.order_id, p.node_name, p.clear_generation FROM pool_orders p
  WHERE p.state = 'placed' AND p.release_requested_at != '' AND p.node_name != ''
    AND NOT EXISTS (SELECT 1 FROM leases l
                     WHERE COALESCE(l.node, l.target_node) = p.node_name AND l.phase NOT IN ('done','failed'))
+   AND NOT EXISTS (SELECT 1 FROM workspace_computes w
+                    WHERE w.node = p.node_name AND w.phase NOT IN ('gone','refused'))
  ORDER BY p.order_id
 `
 
@@ -319,7 +321,7 @@ type ListPoolClearanceTargetsRow struct {
 
 // The orders whose node the control plane asks what it runs, for a release that proves
 // itself without the deployment's seal (migration 80): placed, a release asked for, a node
-// linked, and nothing in the ledger holding that node. A sealed order is never asked: its
+// linked, and nothing in the ledger holding that node, a workspace's compute included. A sealed order is never asked: its
 // node's certificates are revoked, a failed ask would end the run its proof is read from.
 func (q *Queries) ListPoolClearanceTargets(ctx context.Context) ([]ListPoolClearanceTargetsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listPoolClearanceTargets)
@@ -353,6 +355,8 @@ SELECT p.order_id, p.node_name, p.arch,
  WHERE p.state = 'placed' AND p.release_requested_at = '' AND p.node_name != '' AND p.join_hold = ''
    AND NOT EXISTS (SELECT 1 FROM leases l
                     WHERE COALESCE(l.node, l.target_node) = p.node_name AND l.phase NOT IN ('done','failed'))
+   AND NOT EXISTS (SELECT 1 FROM workspace_computes w
+                    WHERE w.node = p.node_name AND w.phase NOT IN ('gone','refused'))
  ORDER BY p.order_id
 `
 
@@ -368,7 +372,8 @@ type ListPoolIdleHostsRow struct {
 // its newest job and its node's admission, the later of which the scaler reads as the
 // start of its idleness (ADR-030). A host whose release was asked for, held for a person,
 // or not placed is none of them. COALESCE(node, target_node), as everywhere: an escrow
-// aimed at a host has committed its room.
+// aimed at a host has committed its room; and a workspace compute still charged there holds
+// it as surely (migration 86).
 func (q *Queries) ListPoolIdleHosts(ctx context.Context) ([]ListPoolIdleHostsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listPoolIdleHosts)
 	if err != nil {
@@ -642,6 +647,8 @@ SELECT p.order_id, p.node_name, p.arch,
    AND p.join_hold = ''
    AND NOT EXISTS (SELECT 1 FROM leases l
                     WHERE COALESCE(l.node, l.target_node) = p.node_name AND l.phase NOT IN ('done','failed'))
+   AND NOT EXISTS (SELECT 1 FROM workspace_computes w
+                    WHERE w.node = p.node_name AND w.phase NOT IN ('gone','refused'))
 `
 
 type ReadPoolIdleHostRow struct {

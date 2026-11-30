@@ -380,7 +380,7 @@ func TestAWorkspaceComputeIsReleasedOnlyOnProof(t *testing.T) {
 		t.Fatalf("a release under a stale epoch answered %v, want ErrFenced", err)
 	}
 
-	if u, _ := a.Usage(t.Context()); u.VCPU != g.VCPU {
+	if u := usedOf(t, a); u.VCPU != g.VCPU {
 		t.Fatalf("a refused release changed the charge to %d vCPU", u.VCPU)
 	}
 
@@ -406,7 +406,7 @@ func TestAGenerationRunsAtMostOnce(t *testing.T) {
 		t.Fatalf("RequestWorkspace: %v", err)
 	}
 
-	ws, _ = a.Workspace(ctx, ws.ID)
+	ws = wsOf(t, a, ws.ID)
 
 	gen, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch)
 	if err != nil {
@@ -423,7 +423,7 @@ func TestAGenerationRunsAtMostOnce(t *testing.T) {
 	}
 
 	// NOT ELIGIBLE WHILE ITS SOURCE MAY RUN.
-	if got, _ := a.Generation(ctx, gen.ID); got.State != workspace.GenerationComplete {
+	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationComplete {
 		t.Fatalf("before its source is proved gone the generation is %s, want complete", got.State)
 	}
 
@@ -431,7 +431,7 @@ func TestAGenerationRunsAtMostOnce(t *testing.T) {
 		t.Fatalf("MarkComputeGone: %v", err)
 	}
 
-	ws, _ = a.Workspace(ctx, ws.ID)
+	ws = wsOf(t, a, ws.ID)
 	if ws.State != workspace.StateSuspended || ws.VolumeHolder != gen.ID {
 		t.Fatalf("after its source is proved gone the workspace is %s holding %s, want suspended holding %s",
 			ws.State, ws.VolumeHolder, gen.ID)
@@ -441,7 +441,7 @@ func TestAGenerationRunsAtMostOnce(t *testing.T) {
 		t.Fatalf("RequestWorkspace: %v", err)
 	}
 
-	ws, _ = a.Workspace(ctx, ws.ID)
+	ws = wsOf(t, a, ws.ID)
 
 	first, claimed, err := a.BeginResume(ctx, ws.ID, ws.Epoch)
 	if err != nil {
@@ -463,11 +463,11 @@ func TestAGenerationRunsAtMostOnce(t *testing.T) {
 		t.Fatalf("MarkComputeRefused: %v", err)
 	}
 
-	if got, _ := a.Generation(ctx, gen.ID); got.State != workspace.GenerationClaimed {
+	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationClaimed {
 		t.Fatalf("a refused resume moved its claimed generation to %s", got.State)
 	}
 
-	ws, _ = a.Workspace(ctx, ws.ID)
+	ws = wsOf(t, a, ws.ID)
 	if ws.State != workspace.StateNeedsRecovery {
 		t.Fatalf("a resume that ended left the workspace %s, want needs_recovery", ws.State)
 	}
@@ -487,8 +487,7 @@ func TestGoldenEvidenceIsAcceptedOnlyFromItsBuilder(t *testing.T) {
 		t.Fatalf("RequestGoldenBuild: %v", err)
 	}
 
-	epoch, _ := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, wsHolder)
-	epoch, _ = a.MarkComputeRunning(ctx, b.ID, epoch)
+	epoch := launchedAndRunning(t, a, b.ID, b.Epoch, wsHolder)
 
 	good := evidenceFor(g, b.ID)
 
@@ -523,7 +522,7 @@ func TestGoldenEvidenceIsAcceptedOnlyFromItsBuilder(t *testing.T) {
 		}
 	}
 
-	if got, _ := a.Golden(ctx, g.ID); got.State != workspace.GoldenBuilding {
+	if got := goldenOf(t, a, g.ID); got.State != workspace.GoldenBuilding {
 		t.Fatalf("refused evidence moved the golden to %s", got.State)
 	}
 
@@ -597,7 +596,7 @@ func TestOnlyAFittingRequestIsRecorded(t *testing.T) {
 		t.Fatalf("destroy over an outstanding suspend: %v", err)
 	}
 
-	if got, _ := a.Workspace(ctx, ws.ID); got.Request != workspace.RequestDestroy || got.RequestedBy != "ops" {
+	if got := wsOf(t, a, ws.ID); got.Request != workspace.RequestDestroy || got.RequestedBy != "ops" {
 		t.Fatalf("the workspace holds request %q by %q, want destroy by ops", got.Request, got.RequestedBy)
 	}
 }
@@ -630,6 +629,19 @@ func TestEveryCapacitySumCountsWorkspaceComputes(t *testing.T) {
 			body := q
 
 			if !strings.Contains(body, "FROM leases") || exempt[name] {
+				continue
+			}
+
+			// AN EMPTINESS TEST written as "no open lease holds it" (a pool host's idleness
+			// and its release's clearance) is a count of what holds a host, by another name.
+			if strings.Contains(body, "NOT EXISTS (SELECT 1 FROM leases") {
+				counted++
+
+				if !strings.Contains(body, "workspace_computes") {
+					t.Errorf("%s (%s) judges a host empty by its leases alone; a workspace's compute holds it too",
+						name, filepath.Base(file))
+				}
+
 				continue
 			}
 
@@ -671,7 +683,7 @@ func TestAGenerationThatRanIsNeverClaimedAgain(t *testing.T) {
 		t.Fatalf("RequestWorkspace: %v", err)
 	}
 
-	ws, _ = a.Workspace(ctx, ws.ID)
+	ws = wsOf(t, a, ws.ID)
 
 	gen, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch)
 	if err != nil {
@@ -723,7 +735,7 @@ func TestAGenerationThatRanIsNeverClaimedAgain(t *testing.T) {
 		t.Fatalf("RequestWorkspace: %v", err)
 	}
 
-	ws, _ = a.Workspace(ctx, ws.ID)
+	ws = wsOf(t, a, ws.ID)
 
 	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); err == nil {
 		t.Fatalf("a resume claimed a generation that already ran")
@@ -732,4 +744,65 @@ func TestAGenerationThatRanIsNeverClaimedAgain(t *testing.T) {
 	if u, err := a.Usage(ctx); err != nil || u.VCPU != 0 {
 		t.Fatalf("a refused resume left %+v (%v) charged", u, err)
 	}
+}
+
+func wsOf(t *testing.T, a *Allocator, id string) workspace.Workspace {
+	t.Helper()
+
+	ws, err := a.Workspace(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Workspace %s: %v", id, err)
+	}
+
+	return ws
+}
+
+func genOf(t *testing.T, a *Allocator, id string) workspace.Generation {
+	t.Helper()
+
+	g, err := a.Generation(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Generation %s: %v", id, err)
+	}
+
+	return g
+}
+
+func goldenOf(t *testing.T, a *Allocator, id string) workspace.Golden {
+	t.Helper()
+
+	g, err := a.Golden(t.Context(), id)
+	if err != nil {
+		t.Fatalf("Golden %s: %v", id, err)
+	}
+
+	return g
+}
+
+func usedOf(t *testing.T, a *Allocator) Usage {
+	t.Helper()
+
+	u, err := a.Usage(t.Context())
+	if err != nil {
+		t.Fatalf("Usage: %v", err)
+	}
+
+	return u
+}
+
+// launchedAndRunning records a compute launching by holder and then running, and
+// answers its epoch.
+func launchedAndRunning(t *testing.T, a *Allocator, id string, epoch int64, holder string) int64 {
+	t.Helper()
+
+	epoch, err := a.MarkComputeLaunching(t.Context(), id, epoch, holder)
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(t.Context(), id, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	return epoch
 }
