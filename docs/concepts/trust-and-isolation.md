@@ -14,7 +14,7 @@ A trusted tier exists only under an **organization** target. A repository has no
 
 | Backend | Boundary | Untrusted work |
 |---|---|---|
-| `docker` | a container sharing the host kernel | **refused** |
+| `docker` | a container sharing the host kernel | admitted only with `node.docker.untrusted_isolation: shared-kernel`, and only for a pool GitHub keeps private: the control plane refuses a runner group that allows public repositories, or a public repository target, before every registration ([ADR-034](../reference/decisions/adr-034-untrusted-docker-on-private-pools.md)). A job that escapes its container is root on the host |
 | `firecracker` | a microVM under the jailer: its own kernel, chroot, unprivileged uid, cgroup, seccomp | admitted only with a separate `node.firecracker.untrusted_bridge` |
 | `tart` | a VM under Apple's hypervisor: its own kernel | admitted only with `node.tart.untrusted_isolation: softnet` |
 | `ec2` | one instance per job, destroyed with it | admitted only with `node.ec2.untrusted_security_group_ids` |

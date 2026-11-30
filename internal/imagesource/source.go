@@ -22,6 +22,17 @@ import (
 // registry in and then needed a second.
 const DefaultRepo = "junioryono/billet"
 
+// NextRepo is where DefaultRepo is moving (#963), and the second home whose
+// signatures billet's own policies accept.
+//
+// FETCHING STAYS ON DefaultRepo. After a transfer GitHub keeps answering the old
+// raw, release-download, API and git URLs, and the old raw path served a commit
+// pushed after the move within minutes (measured 2026-11-30, #963). What changes
+// at once is the certificate: a signature made after the move names NextRepo in
+// its SAN and its source repository, so a binary that trusts only DefaultRepo
+// refuses every image and release published from then on.
+const NextRepo = "billet-dev/billet"
+
 // DefaultChannelURL discovers the current immutable guest-image release.
 //
 // RELEASE IMMUTABILITY MAKES A MOVING RELEASE IMPOSSIBLE. A published release's

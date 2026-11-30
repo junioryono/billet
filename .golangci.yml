@@ -804,6 +804,32 @@ linters:
             - pkg: "github.com/junioryono/billet/internal/guestreport$"
               desc: "A guest report is the guest's own unverified view: only the agent, the node and the operator families that render it decode one; the ledger and the plane carry its bytes opaque."
 
+        # A WORKSPACE AGENT'S AUTHENTICATION IS WORDS AND A GUEST'S HALF (#513).
+        # internal/agentauth is what the server, the provider, the node and the
+        # guest's commands share, so it holds no HTTP client and no mount: the
+        # standard library, the signer's credential type and the deployment id's
+        # rule. internal/agentguest reads the metadata service and mounts the home
+        # inside the guest, so only `billet guest` runs it.
+        agentauth:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/agentauth/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/awssig$
+            - github.com/junioryono/billet/internal/deploymentid$
+        agentguestuse:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!$test"
+            - "!${config-path}/internal/agentguest/**"
+            - "!${config-path}/internal/ops/guest/**"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/agentguest$"
+              desc: "The guest's half of a workspace agent's authentication runs in the guest: only `billet guest` (internal/ops/guest) imports it."
+
         # THE GUEST REPORT IS A LEAF. The agent in the guest, the node and the
         # operator commands all import it, so it imports nothing of billet's that
         # one of them should not have: the standard library only.

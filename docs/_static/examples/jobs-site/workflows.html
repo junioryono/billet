@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src &#39;none&#39;; style-src &#39;unsafe-inline&#39;; base-uri &#39;none&#39;; form-action &#39;none&#39;">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>billet job statistics</title>
+<style>:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --rule: #d1d9e0;
+  --bad: #cf222e;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --fg: #e6edf3;
+    --muted: #9198a1;
+    --rule: #3d444d;
+    --bad: #f85149;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 72rem;
+  padding: 1rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 system-ui, sans-serif;
+}
+h1 { font-size: 1.25rem; margin: 0 0 0.5rem; overflow-wrap: anywhere; }
+h2 { font-size: 1rem; margin: 1.5rem 0 0.5rem; overflow-wrap: anywhere; }
+.kicker, .note, .why { color: var(--muted); }
+.kicker { margin: 0; }
+.partial { color: var(--bad); font-weight: 600; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th, td { border-bottom: 1px solid var(--rule); padding: 0.25rem 0.5rem; text-align: left; vertical-align: top; }
+tbody th { font-weight: 600; white-space: nowrap; }
+.unmeasured td { color: var(--muted); }
+</style>
+</head>
+<body>
+<nav class="site"><a href="index.html">All jobs</a> | <a href="nodes.html">Nodes</a> | <a href="tiers.html">Tiers</a></nav>
+<header>
+<p class="kicker">billet job statistics</p>
+<h1>Jobs that started from 2026-10-09T08:00:00Z to 2026-10-16T08:00:00Z, by workflow, against 2026-10-02T08:00:00Z to 2026-10-09T08:00:00Z</h1>
+<p class="note">Covers jobs GitHub started on a runner of this deployment: a job it never started has no row here. A job belongs to the window its start falls in. Rates are over the jobs with an outcome. Duration runs from billet&#39;s record of the start to its record of GitHub&#39;s result, without the lease&#39;s teardown; each percentile is nearest rank and names the lease that holds it, for `billet jobs show`. Queue wait runs from GitHub&#39;s queue time (GitHub&#39;s clock) to billet&#39;s start. billet&#39;s counts the jobs that did not succeed while billet&#39;s own infrastructure was disrupted or their lease failed: two facts, not a verdict. Flaky is a job that failed and then passed on a re-run of the same run, which is the same commit, counted over the job runs whose attempts are all recorded; both attempts must have run on this deployment. vCPU-hours is the charged vCPUs over the duration. Energy is what the host measured, per source, never summed across sources; a job on a bought shape that no host measured is estimated from its shape and duration, under the source estimate. Cloud cost is the price the lease recorded when it bought a shape, over the duration.</p>
+</header>
+<section>
+<h2>&#34;acme/api/.github/workflows/release.yml&#34;</h2>
+<p class="jobs"><a href="index.html#workflow=acme%2Fapi%2F.github%2Fworkflows%2Frelease.yml">List its 1 job in this window.</a></p>
+<div class="scroll">
+<table>
+<thead><tr><th scope="col"></th><th scope="col">This window</th><th scope="col">Previous window</th></tr></thead>
+<tbody>
+<tr><th scope="row">jobs</th><td>1</td><td>0</td></tr>
+<tr><th scope="row">succeeded</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">failed</th><td>100.0% (1)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">canceled</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">billet&#39;s</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">flaky</th><td>0.0% (0 of 1 job runs; attempt recorded for 1 of 1 jobs)</td><td>not recorded (attempt recorded for 0 of 0 jobs)</td></tr>
+<tr><th scope="row">duration</th><td>p50 7m0s on 3b9e41c07d2a4f68a1c5e0d9b7f2a614, p90 7m0s on 3b9e41c07d2a4f68a1c5e0d9b7f2a614, p99 7m0s on 3b9e41c07d2a4f68a1c5e0d9b7f2a614 (1 jobs)</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">queue wait</th><td>p99 42s (1 jobs)</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">vCPU-hours</th><td>0.5 over 1 of 1 jobs</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">energy</th><td>estimate: 3.6 kJ (not measured: each bought shape&#39;s vCPUs over its duration at an assumed 50% CPU, 0.74 to 3.50 W per vCPU, Cloud Carbon Footprint&#39;s AWS averages) over 1 jobs; not measured for 1 jobs, 1 of them estimated</td><td>not measured</td></tr>
+<tr><th scope="row">cloud cost</th><td>$0.02 over 1 of 1 jobs</td><td>no bought shape</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+<section>
+<h2>&#34;acme/api/.github/workflows/ci.yml&#34;</h2>
+<p class="jobs"><a href="index.html#workflow=acme%2Fapi%2F.github%2Fworkflows%2Fci.yml">List its 1 job in this window.</a></p>
+<div class="scroll">
+<table>
+<thead><tr><th scope="col"></th><th scope="col">This window</th><th scope="col">Previous window</th></tr></thead>
+<tbody>
+<tr><th scope="row">jobs</th><td>1</td><td>0</td></tr>
+<tr><th scope="row">succeeded</th><td>100.0% (1)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">failed</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">canceled</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">billet&#39;s</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr class="unmeasured"><th scope="row">flaky</th><td>not recorded (attempt recorded for 0 of 1 jobs)</td><td>not recorded (attempt recorded for 0 of 0 jobs)</td></tr>
+<tr><th scope="row">duration</th><td>p50 2m49s on 6f1c2a9e0b7d4c3e8a5f9d2b1c0e7a64, p90 2m49s on 6f1c2a9e0b7d4c3e8a5f9d2b1c0e7a64, p99 2m49s on 6f1c2a9e0b7d4c3e8a5f9d2b1c0e7a64 (1 jobs)</td><td>not recorded for any of 0 jobs</td></tr>
+<tr class="unmeasured"><th scope="row">queue wait</th><td>not recorded for any of 1 jobs</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">vCPU-hours</th><td>0.1 over 1 of 1 jobs</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">energy</th><td>rapl: 2.4 kJ active, 1.6 kJ idle (package RAPL, a model rather than a meter) over 1 jobs</td><td>not measured</td></tr>
+<tr class="unmeasured"><th scope="row">cloud cost</th><td>no bought shape</td><td>no bought shape</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+<section>
+<h2>&#34;acme/web/.github/workflows/ci.yml&#34;</h2>
+<p class="jobs"><a href="index.html#workflow=acme%2Fweb%2F.github%2Fworkflows%2Fci.yml">List its 1 job in this window.</a></p>
+<div class="scroll">
+<table>
+<thead><tr><th scope="col"></th><th scope="col">This window</th><th scope="col">Previous window</th></tr></thead>
+<tbody>
+<tr><th scope="row">jobs</th><td>1</td><td>0</td></tr>
+<tr><th scope="row">succeeded</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">failed</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">canceled</th><td>100.0% (1)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">billet&#39;s</th><td>0.0% (0)</td><td>no job has an outcome</td></tr>
+<tr><th scope="row">flaky</th><td>0.0% (0 of 1 job runs; attempt recorded for 1 of 1 jobs)</td><td>not recorded (attempt recorded for 0 of 0 jobs)</td></tr>
+<tr><th scope="row">duration</th><td>p50 40s on c41d8e2a9f0b4e37b6a2d5c1e8f3a079, p90 40s on c41d8e2a9f0b4e37b6a2d5c1e8f3a079, p99 40s on c41d8e2a9f0b4e37b6a2d5c1e8f3a079 (1 jobs)</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">queue wait</th><td>p99 3s (1 jobs)</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">vCPU-hours</th><td>0.0 over 1 of 1 jobs</td><td>not recorded for any of 0 jobs</td></tr>
+<tr><th scope="row">energy</th><td>rapl: 410.0 J active, 120.0 J idle (package RAPL, a model rather than a meter) over 1 jobs</td><td>not measured</td></tr>
+<tr class="unmeasured"><th scope="row">cloud cost</th><td>no bought shape</td><td>no bought shape</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+</body>
+</html>

@@ -4,17 +4,16 @@ One machine running both roles with the Docker backend. This is the [Get started
 
 ## What it is for
 
-Trusted workflows from private repositories, on a machine you already have. A container shares the host kernel, so billet refuses untrusted work on this backend outright; a fork pull request needs [a Firecracker host](linux-firecracker-host.md), [a Mac](mac-tart.md) or [EC2](aws-ec2.md).
+Every workflow of your private repositories, pull requests included, on a machine you already have. A container shares the host kernel, so billet runs untrusted work here only when you accept that (`--accept-shared-kernel`, which writes `node.docker.untrusted_isolation: shared-kernel`), and only for a pool GitHub proves private before every job ([ADR-034](../reference/decisions/adr-034-untrusted-docker-on-private-pools.md)). A public repository's fork pull request needs [a Firecracker host](linux-firecracker-host.md), [a Mac](mac-tart.md) or [EC2](aws-ec2.md); a [trusted pool](../getting-started/github-side.md#run-only-workflows-you-list) runs only the workflows you list.
 
 ## Steps
 
 1. Install the package ([Installation](../getting-started/installation.md)). It creates the `billet` account, `/etc/billet`, `/var/lib/billet`, the units, and a config template it does not start.
-2. Create the runner group and generate the config with the packaged paths:
+2. Generate the config with the packaged paths:
 
    ```bash
    sudo -H -u billet billet init --profile local-service \
-     --org your-org --runner-group billet-trusted \
-     --workflow 'your-org/your-repo/.github/workflows/ci.yml@refs/heads/main'
+     --org your-org --accept-shared-kernel
    ```
 
 3. Create the App. The private key must land somewhere the service user can write; `/etc/billet` is root-owned:

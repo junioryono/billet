@@ -185,7 +185,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 50
+	Version = 51
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -669,6 +669,17 @@ const (
 	// keeps them in line there. The header itself is additive: an older plane
 	// ignores it, and an older node sends none, which reads as holding nothing.
 	VersionDestroysBeside = 50
+
+	// VersionPrivatePool is the version from which the plane proves, before it
+	// mints every registration for an untrusted tier that names docker, that
+	// GitHub keeps public repositories out of the tier's pool (ADR-034).
+	//
+	// GATED BY THE NODE, because the node is where a container would start: a
+	// docker node that accepts untrusted work refuses such a launch below this
+	// version, since an older plane mints the registration without asking and a
+	// public repository's pull request would run on a shared kernel. Nothing is
+	// added to any body; the plane's half is the refusal it makes on its own.
+	VersionPrivatePool = 51
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

@@ -918,6 +918,10 @@ func checkCephCluster(ctx context.Context, env cli.Env, cfg *config.CephConfig) 
 
 	reportCachePoolFill(ctx, env, cfg, client)
 
+	if cfg.Homes != nil {
+		return checkCephHomes(ctx, env, cfg)
+	}
+
 	return nil
 }
 

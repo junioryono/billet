@@ -291,3 +291,7 @@
   changed_when: false
   when: not ansible_check_mode
   become: true
+
+- name: Provision what workspace owners' credential homes need
+  ansible.builtin.import_tasks: ceph-homes.yml
+  when: ((billet_effective_config.node | default({}, true)).ceph | default({}, true)).homes is defined
