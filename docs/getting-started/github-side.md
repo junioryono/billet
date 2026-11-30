@@ -1,59 +1,51 @@
-# The GitHub side
+# Connect GitHub
 
-Two things happen in GitHub before billet can run a job: you create a runner group that restricts who may use these runners, and billet creates a GitHub App for itself. Do the runner group first, because `billet init` refuses to write a Docker config without one.
-
-## 1. Create a workflow-restricted runner group
-
-A Docker container shares the host kernel, so billet will only run *trusted* work on it, and trusted means a pool GitHub itself restricts, not a promise billet makes. In your organization: **Settings → Actions → Runner groups → New runner group**.
-
-- Name it something you will recognise. This tutorial uses `billet-trusted`.
-- Set **Repository access** to the repositories you trust, not "All repositories".
-- Tick **Restrict this runner group to selected workflows** and add the workflow you will run, in full: `your-org/your-repo/.github/workflows/ci.yml@refs/heads/main`.
-
-Both restrictions matter. billet refuses a trusted tier whose group is the default group, is not workflow-restricted, or allows workflows the config does not list, and it re-checks that against GitHub before every registration it mints.
-
-```{admonition} The one that costs an hour
-:class: warning
-If you set repository access to selected repositories, make sure at least one repository is actually granted. A group with selected visibility and an empty list routes nothing and reports nothing: the scale set registers, capacity is advertised, and your job queues forever with no runner group attached. `billet check` refuses this, but it is easy to reach by editing the group over the REST API, where a `PATCH` that sets visibility without re-sending the repository ids clears the list.
-```
-
-## 2. Generate the config
-
-This is the next page, but it comes before the App because the App creation writes into the config file. See [Your first config](first-config.md), then come back here.
-
-## 3. Create the App
+billet talks to GitHub through a GitHub App it creates for itself. One command creates it, installs it, and writes its identity into your `billet.yaml`.
 
 ```bash
 billet github-app create --org your-org --config ~/billet.yaml
+# or, for a repository:
+billet github-app create --repository you/your-repo --config ~/billet.yaml
 ```
 
-This opens a browser, or prints a URL with `--no-browser`. GitHub asks you to re-authenticate first, because App creation is a sudo-mode action. On a remote machine, pass `--port 8765` to match your `ssh -L` forward.
+It prints a link to open in your browser (on a remote machine, add `--port 8765` to match your `ssh -L` forward). What you will see there, in order:
 
-The command says first what it will do to your file. It is the one command that **edits** a `billet.yaml` in place: it sets the App identity under `github:` and leaves every other value, your comments, the file's mode and its owner exactly as they were. If the config cannot take the block, or does not exist, it refuses before it reaches GitHub, because the App's private key is issued exactly once and a config that cannot record it is not something to find out afterwards.
+1. **Confirm access**, when GitHub asks you to re-authenticate. Creating an App is a sensitive action. **After you confirm, GitHub may show an empty "Create GitHub App" form saying it did not find a manifest: open billet's link again**, and this time it goes straight through.
+2. **A name for the App.** Any name nobody on GitHub has used, such as `billet-your-org`. Then **Create GitHub App**.
+3. **Install.** For an organization, **All repositories** is fine: the App registers runners, and reads a run's records, logs and artifacts (`actions: read`, below), on whatever it is installed on, and nothing else of a repository. For a repository, choose **Only select repositories** and pick that one repository, because a repository's App holds `administration: write` on whatever it is installed on.
 
-billet requests exactly two permissions:
+Back in the terminal, the command confirms the installation with GitHub and says where it saved the App's private key. **That key is issued once.** GitHub cannot reissue it, and billet will not overwrite it; back it up with the rest of the deployment ([Backup and restore](../operating/backup-restore-recover.md)).
 
-| Permission | Level |
+## What the App can do
+
+| Target | Permissions |
 |---|---|
-| Metadata | read |
-| Organization self-hosted runners | read and write |
+| an organization | metadata (read), organization self-hosted runners (read and write), actions (read) |
+| a repository | metadata (read), administration (read and write), actions (read) |
 
-There is no Contents permission. billet cannot read your code.
+There is no Contents permission, so billet cannot read your repositories' code. `actions: read` lets it read a run's branch and event, which it needs to decide what a job may publish to a cache; the same permission reaches a run's logs and artifacts, which hold whatever a job printed or uploaded. A repository's App needs `administration` because it is the only permission GitHub offers for registering a repository's runners; billet uses it for that and nothing else.
 
-Two things happen and the command says so: the App is created, and then it is *installed* on the organization. Creating an App does not install it, and an uninstalled App is why `installation_id` would stay zero.
+## Where the runners appear
 
-When it finishes, the App ids are in your config and the private key is saved beside it. **That key is issued once.** GitHub cannot reissue it, and billet will not overwrite it: re-running the command stops rather than minting a second App over the first one's key. Back it up with the rest of the deployment ([Backup and restore](../operating/backup-restore-recover.md)).
+For an organization, billet registers its runners in the organization's **Default** runner group, which GitHub creates with every organization and which excludes public repositories unless an owner changes that. billet checks that setting before every job and refuses the job if public repositories are allowed. For a repository, the runners are the repository's own, and billet checks before every job that the repository is private.
 
-## A repository instead of an organization
+## Run only workflows you list
 
-A deployment can also serve one repository, owned by a personal account or by an organization, with `billet github-app create --repository owner/name`. The differences, stated because each one is a trade:
+The stricter alternative to `--accept-shared-kernel` is a **trusted pool**: a runner group, other than Default, that you restrict in GitHub to an exact list of workflow files and branches, which billet re-checks before every job. Only an organization has runner groups.
 
-- The App asks for **repository administration, read and write**, beside metadata read. That is the only permission GitHub offers for registering a repository's runners, and it is far wider than the organization permission; billet uses it for runner registration and nothing else. In GitHub's installation form, choose **Only select repositories** and the one repository, not every repository the account owns.
-- The manifest form is the personal account's when the owner is a user (`github.com/settings/apps/new`); billet resolves the owner's type before opening the browser.
-- A repository has no runner groups, so every tier under a repository target is **untrusted**: no trusted pool, no cache interception. Docker refuses untrusted work, so a repository target needs a backend with a boundary of its own ([Trust and isolation](../concepts/trust-and-isolation.md)).
+It has a cost to know before you choose it: **GitHub matches each run's own branch against the list, so a pull request's run never matches** (measured 2026-11-30), and neither does a push to a branch you did not list. A trusted pool fits release and deploy workflows on a protected branch, not everyday CI.
 
-A second owner, organization or repository, is a second **target** with its own App in the same deployment: `billet github-app create --target NAME --repository owner/name` (or `--org`) writes it as a `targets:` entry, and each tier names the target it belongs to ([Configuration](../reference/configuration.md#targets)).
+1. In the organization: **Settings → Actions → Runner groups → New runner group**. Name it (`billet-trusted`).
+2. **Repository access** starts at "Selected repositories" with none selected: click the gear and tick your repository. A group with no repository routes nothing and reports nothing.
+3. **Workflow access → Selected workflows → Configure workflows**, enter each workflow as `your-org/your-repo/.github/workflows/release.yml@refs/heads/main`, and **Save**. GitHub accepts only a file that exists at that ref, with no wildcards.
+4. **Create group**, then generate the config with the same list:
+
+   ```bash
+   billet init --org your-org --runner-group billet-trusted \
+     --workflow 'your-org/your-repo/.github/workflows/release.yml@refs/heads/main' \
+     --config ~/billet.yaml
+   ```
 
 ## Next
 
-[Your first job](first-job.md): check, start, and run a workflow.
+[Run your first job](first-job.md).

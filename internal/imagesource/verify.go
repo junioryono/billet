@@ -98,11 +98,10 @@ func VerifySignature(manifest, bundleJSON []byte, p Policy) error {
 		return fmt.Errorf("imagesource: the signature bundle could not be read: %w", err)
 	}
 
-	identity, err := verify.NewShortCertificateIdentity(p.Issuer, "", "", p.Identity)
+	identities, err := certificateIdentities(p)
 	if err != nil {
-		return fmt.Errorf("imagesource: the signing policy is not usable: %w", err)
+		return err
 	}
-	identity.Extensions = certificate.Extensions{SourceRepositoryURI: p.SourceRepositoryURI}
 
 	verifier, err := verify.NewVerifier(tr,
 		// EACH OF THESE IS A SEPARATE CLAIM AND ALL THREE ARE REQUIRED.
@@ -121,15 +120,57 @@ func VerifySignature(manifest, bundleJSON []byte, p Policy) error {
 		return fmt.Errorf("imagesource: could not build a verifier: %w", err)
 	}
 
+	// One option per signer: the verifier accepts a certificate that matches any one
+	// of them whole.
+	options := make([]verify.PolicyOption, 0, len(identities))
+	for i := range identities {
+		options = append(options, verify.WithCertificateIdentity(identities[i]))
+	}
+
 	if _, err := verifier.Verify(&b, verify.NewPolicy(
-		verify.WithArtifact(bytes.NewReader(manifest)),
-		verify.WithCertificateIdentity(identity),
-	)); err != nil {
+		verify.WithArtifact(bytes.NewReader(manifest)), options...)); err != nil {
 		return fmt.Errorf("imagesource: the manifest's signature does not satisfy this "+
-			"source's policy (identity %s, issuer %s): %w", p.Identity, p.Issuer, err)
+			"source's policy (%s): %w", p.Accepted(), err)
 	}
 
 	return nil
+}
+
+// certificateIdentities turns each of a policy's signers into one identity the
+// verifier must match whole, so a SAN from one repository never passes alongside
+// another repository's extension.
+func certificateIdentities(p Policy) ([]verify.CertificateIdentity, error) {
+	signers := p.signers()
+	identities := make([]verify.CertificateIdentity, 0, len(signers))
+	for _, s := range signers {
+		identity, err := verify.NewShortCertificateIdentity(p.Issuer, "", "", s.Identity)
+		if err != nil {
+			return nil, fmt.Errorf("imagesource: the signing policy is not usable: %w", err)
+		}
+		identity.Extensions = certificate.Extensions{SourceRepositoryURI: s.SourceRepositoryURI}
+		identities = append(identities, identity)
+	}
+
+	return identities, nil
+}
+
+// Accepted says which signers the policy accepts, each SAN with the repository it
+// must come from, and the issuer: every pair, so a report never names one of them
+// as the only one.
+func (p Policy) Accepted() string {
+	var b strings.Builder
+	for i, s := range p.signers() {
+		if i > 0 {
+			b.WriteString(", or ")
+		}
+		b.WriteString("identity " + s.Identity)
+		if s.SourceRepositoryURI != "" {
+			b.WriteString(" from " + s.SourceRepositoryURI)
+		}
+	}
+	b.WriteString(", issuer " + p.Issuer)
+
+	return b.String()
 }
 
 // looksLegacy reports whether a bundle is cosign's pre-protobuf shape.

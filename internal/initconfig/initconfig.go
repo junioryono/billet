@@ -283,6 +283,11 @@ type Params struct {
 	Repository string
 	// Provider is the compute backend. Docker, Firecracker and EC2 are all rendered.
 	Provider config.ProviderKind
+	// SharedKernel is --accept-shared-kernel: a docker generation with untrusted
+	// tiers and node.docker.untrusted_isolation: shared-kernel, for private
+	// repositories, in place of a trusted pool's runner group and allowlist
+	// (ADR-034). Refused for any other backend.
+	SharedKernel bool
 	// Image is the tier's image, handed verbatim to the backend: a container
 	// reference for docker, a published guest generation for firecracker. Empty
 	// selects the provider-appropriate default.
@@ -433,7 +438,18 @@ func Generate(p Params) (string, bool, error) {
 		return "", false, errRepositoryHasNoPool
 	}
 
-	if p.Repository != "" && p.Provider == config.ProviderDocker {
+	if p.SharedKernel && p.Provider != config.ProviderDocker {
+		return "", false, fmt.Errorf("--accept-shared-kernel is for the docker backend, whose "+
+			"containers share the host's kernel; %s isolates untrusted work behind a boundary of "+
+			"its own, so drop the flag", p.Provider)
+	}
+
+	if p.SharedKernel && (p.RunnerGroup != "" || len(p.Workflows) > 0) {
+		return "", false, errors.New("--accept-shared-kernel generates untrusted tiers, and " +
+			"--runner-group and --workflow name a trusted pool: give one or the other")
+	}
+
+	if p.Repository != "" && p.Provider == config.ProviderDocker && !p.SharedKernel {
 		return "", false, errDockerCannotServeRepository
 	}
 	// A BLANK-BUT-PRESENT VALUE IS NOT AN ABSENT ONE. Normalization trims, and a
@@ -497,7 +513,7 @@ func Generate(p Params) (string, bool, error) {
 		// A container shares the host kernel, so docker refuses anything that is
 		// not trusted — an untrusted docker trial is a config that loads and then
 		// refuses its first job. The policy is required, not optional.
-		if !trusted {
+		if !trusted && !p.SharedKernel {
 			return "", false, errDockerNeedsPolicy
 		}
 		if p.Image == "" {
@@ -707,12 +723,24 @@ func badImageRune(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(
 
 // errDockerNeedsPolicy is what a docker trial with no trusted-pool policy gets.
 var errDockerNeedsPolicy = errors.New(
-	"a docker trial needs --runner-group and at least one --workflow: docker shares the " +
-		"host kernel, so it refuses any workload that is not trusted, and a trusted pool is " +
-		"defined by a non-default GitHub runner group and an exact workflow allowlist. Create a " +
-		"runner group in your org (Settings → Actions → Runner groups), restrict it to the " +
-		"repositories and workflows you trust, and pass its name as --runner-group with each " +
-		"allowed workflow as --workflow owner/repo/.github/workflows/file.yml@refs/heads/main")
+	"docker shares the host kernel, so billet needs you to choose how much to trust:\n" +
+		"  --accept-shared-kernel   run every workflow from your PRIVATE repositories, pull " +
+		"requests included; billet refuses a runner group or repository that admits public " +
+		"ones. A job that escapes its container is root on this machine.\n" +
+		"  --runner-group G --workflow owner/repo/.github/workflows/file.yml@refs/heads/main\n" +
+		"                           run only the listed workflows on the listed branches, from " +
+		"a runner group you restrict in GitHub; pull-request runs never match such a list")
+
+// dockerSharedKernelBlock is the node.docker block --accept-shared-kernel writes.
+const dockerSharedKernelBlock = `
+  # UNTRUSTED WORK SHARES THIS MACHINE'S KERNEL. A container is not a security
+  # boundary: a job that escapes one is root here. Accepted for private
+  # repositories only; the control plane refuses a runner group that allows
+  # public repositories, or a public repository target, before every job.
+  # Remove this block to run only a trusted pool's workflows (ADR-034).
+  docker:
+    untrusted_isolation: shared-kernel
+`
 
 // errRepositoryHasNoPool is what --repository with a trusted-pool policy gets.
 var errRepositoryHasNoPool = errors.New(
@@ -725,12 +753,11 @@ var errRepositoryHasNoPool = errors.New(
 // gets: the one backend that admits only trusted work, on the one target kind
 // that cannot express any.
 var errDockerCannotServeRepository = errors.New(
-	"a docker trial cannot serve a repository target: docker shares the host kernel, so " +
-		"it refuses any workload that is not trusted, and a trusted pool is a runner group " +
-		"GitHub restricts, which a repository does not have. Use --org for a docker trial, " +
-		"or a backend that admits untrusted work behind a boundary of its own for " +
-		"--repository: firecracker (an untrusted bridge), tart (softnet isolation), ec2 " +
-		"(untrusted security groups)")
+	"a repository target's tiers are untrusted, because a repository has no runner groups " +
+		"to restrict, and docker shares the host kernel: pass --accept-shared-kernel to run a " +
+		"PRIVATE repository's workflows in containers anyway (billet refuses a public one), or " +
+		"use a backend with a boundary of its own: firecracker (an untrusted bridge), tart " +
+		"(softnet isolation), ec2 (untrusted security groups)")
 
 // trusted reports whether the tier policy makes a trusted pool, validating it
 // when any part is present. Absent policy is a legal untrusted pool (which
@@ -848,18 +875,60 @@ type tier struct {
 	memory config.ByteSize
 }
 
-// tiers keeps every shape that could run on its own under the ceiling.
+// linuxTierLabel names a generated Linux tier the way GitHub and hosted-runner
+// vendors name theirs: the size, then the guest's OS and release, then `-arm` for
+// an arm64 guest (billet-4vcpu-ubuntu-2404, billet-4vcpu-ubuntu-2404-arm).
+//
+// THE RELEASE IS CLAIMED ONLY FOR AN IMAGE KNOWN TO BE IT. A job picks a label to
+// get a release, so a custom image of unknown release is `linux`, never a guess.
+func linuxTierLabel(vcpu int, ubuntu2404 bool, arch config.Arch) string {
+	label := fmt.Sprintf("billet-%dvcpu-linux", vcpu)
+	if ubuntu2404 {
+		label = fmt.Sprintf("billet-%dvcpu-ubuntu-2404", vcpu)
+	}
+
+	if arch == config.ArchARM64 {
+		label += "-arm"
+	}
+
+	return label
+}
+
+// isUbuntu2404 reports whether a docker or firecracker tier's image is one billet
+// knows is Ubuntu 24.04: the default runner container, or one of billet's own
+// published guest images.
+func isUbuntu2404(provider config.ProviderKind, image string) bool {
+	switch provider {
+	case config.ProviderDocker:
+		return image == DefaultRunnerImage
+	case config.ProviderFirecracker:
+		return strings.HasPrefix(image, "ubuntu-2404-")
+	default:
+		return false
+	}
+}
+
+// tiers keeps every shape that could run on its own under the ceiling, labelled
+// for p's image on a guest of p's architecture.
 //
 // CATALOGUE ENTRIES SHARE CAPACITY AT ADMISSION. Summing their sizes here would
 // delete a runnable label merely because another label could use the same room.
 // A host below the ladder still gets one tier sized to its usable ceiling.
-func tiers(ceilVCPU int, ceilMemory config.ByteSize) []tier {
+func tiers(ceilVCPU int, ceilMemory config.ByteSize, p Params) []tier {
+	goarch := p.GOARCH
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+
+	arch, _ := config.HostArch(goarch)
+	ubuntu := isUbuntu2404(p.Provider, p.Image)
+
 	var fit []tier
 
 	for _, vcpu := range tierLadder {
 		memory := config.ByteSize(vcpu) * tierMemoryPerVCPU
 		if vcpu <= ceilVCPU && memory <= ceilMemory {
-			fit = append(fit, tier{label: fmt.Sprintf("billet-%dvcpu", vcpu), vcpu: vcpu, memory: memory})
+			fit = append(fit, tier{label: linuxTierLabel(vcpu, ubuntu, arch), vcpu: vcpu, memory: memory})
 		}
 	}
 
@@ -868,7 +937,7 @@ func tiers(ceilVCPU int, ceilMemory config.ByteSize) []tier {
 	}
 
 	return []tier{{
-		label:  fmt.Sprintf("billet-%dvcpu", ceilVCPU),
+		label:  linuxTierLabel(ceilVCPU, ubuntu, arch),
 		vcpu:   ceilVCPU,
 		memory: min(ceilMemory, config.ByteSize(ceilVCPU)*tierMemoryPerVCPU),
 	}}
@@ -1205,7 +1274,15 @@ func renderConfig(p Params, trusted bool, appID, installationID int) string {
 		tierBlock = renderTartTiers(p.tartCatalogue, p, trusted)
 		tierIntro = tartTierIntro(trusted)
 	} else {
-		tierBlock = renderTiers(tiers(ceilVCPU, ceilMemory), p, trusted)
+		tierBlock = renderTiers(tiers(ceilVCPU, ceilMemory, p), p, trusted)
+	}
+
+	if p.Provider == config.ProviderDocker && p.SharedKernel {
+		nodeBlocks = dockerSharedKernelBlock
+		tierIntro = "# These tiers are `trust: untrusted`: any workflow from a private repository\n" +
+			"# your App can see runs here, pull requests included, in a container that\n" +
+			"# shares this machine's kernel (node.docker above). The control plane checks\n" +
+			"# before every job that GitHub keeps public repositories out of the pool."
 	}
 
 	if p.Provider == config.ProviderFirecracker {
@@ -1336,6 +1413,7 @@ func renderTiers(ts []tier, p Params, trusted bool) string {
 
 		fmt.Fprintf(&b, "  - label: %s\n    provider: %s\n    vcpu: %d\n    memory: %s\n    image: %s\n",
 			t.label, p.Provider, t.vcpu, t.memory, yamlScalar(p.Image))
+		renderArch(&b, localArch(p.GOARCH))
 
 		renderTierPolicy(&b, p, trusted)
 	}
@@ -1396,9 +1474,16 @@ func (p Params) validateEC2(trusted bool) error {
 // shape). A shape larger than the ceiling is skipped rather than made into a tier
 // that validation would refuse. Shapes that share a vcpu count collapse to one
 // tier, because a tier label must be unique and the size is what a job asks for.
+//
+// The label is Ubuntu 24.04 because the AMI `billet ami build` makes is, and
+// `-arm` only when every declared shape is arm64: one AMI is one architecture,
+// and a label per shape would advertise an arm64 tier that placement could
+// satisfy with an x64 shape of the same size.
 func ec2Tiers(shapes []config.EC2InstanceType, ceilVCPU int, ceilMemory config.ByteSize) []tier {
+	arch := ec2CatalogueArch(shapes)
+
 	return remoteTiers(shapes, ceilVCPU, ceilMemory, func(s config.RemoteShape) string {
-		return fmt.Sprintf("billet-ec2-%dvcpu", s.VCPU)
+		return linuxTierLabel(s.VCPU, true, arch)
 	})
 }
 
@@ -1732,6 +1817,7 @@ func renderEC2Tiers(ts []tier, p Params, trusted bool) string {
 
 		fmt.Fprintf(&b, "  - label: %s\n    provider: ec2\n    vcpu: %d\n    memory: %s\n    image: %s\n",
 			t.label, t.vcpu, t.memory, yamlScalar(p.Image))
+		renderArch(&b, ec2CatalogueArch(p.EC2.Shapes))
 
 		renderTierPolicy(&b, p, trusted)
 	}

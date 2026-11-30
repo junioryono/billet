@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{.Policy}}">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>billet jobs</title>
+<style>{{.Style}}</style>
+</head>
+<body>
+<header>
+<p class="kicker">billet jobs</p>
+<h1>{{.Heading}}</h1>
+<nav class="site">{{range $i, $l := .Nav}}{{if $i}} | {{end}}<a href="{{$l.Href}}">{{$l.Label}}</a>{{end}}</nav>
+{{- range .Notices}}
+<p class="notice">{{.}}</p>
+{{- end}}
+<p class="note">{{.Covers}}</p>
+</header>
+{{- if not .Rows}}
+<p class="why">{{.Empty}}</p>
+{{- else}}
+<p class="controls" id="controls" hidden><input type="search" id="filter" placeholder="Filter" aria-label="Show only the jobs whose row holds this text"></p>
+<p class="facet" id="facet" hidden><span id="facet-text"></span> <a href="#">Show every job</a></p>
+<p id="count">{{.Count}}</p>
+<div class="scroll">
+<table id="jobs">
+<thead><tr>
+<th scope="col" aria-sort="descending"><button type="button" data-col="0" data-type="num">Started</button></th>
+<th scope="col"><button type="button" data-col="1" data-type="text">Job</button></th>
+<th scope="col"><button type="button" data-col="2" data-type="text">Repository</button></th>
+<th scope="col"><button type="button" data-col="3" data-type="text">Workflow</button></th>
+<th scope="col"><button type="button" data-col="4" data-type="text">Result</button></th>
+<th scope="col"><button type="button" data-col="5" data-type="text">Tier</button></th>
+<th scope="col"><button type="button" data-col="6" data-type="text">Node</button></th>
+<th scope="col"><button type="button" data-col="7" data-type="num">Duration</button></th>
+<th scope="col"><button type="button" data-col="8" data-type="num">Queue wait</button></th>
+<th scope="col"><button type="button" data-col="9" data-type="num">CPU</button></th>
+<th scope="col"><button type="button" data-col="10" data-type="num">Energy</button></th>
+</tr></thead>
+<tbody>
+{{- range .Rows}}
+<tr data-repo="{{.RepoKey}}" data-workflow="{{.WorkflowKey}}" data-tier="{{.TierKey}}" data-node="{{.NodeKey}}" data-result="{{.ResultKey}}">
+{{- with .Started}}<td data-sort="{{.Sort}}">{{.Text}}</td>{{end -}}
+<th scope="row"><a href="{{.Href}}">{{.Job}}</a></th>
+<td{{if .MissingRepo}} class="missing"{{end}}>{{.Repo}}</td>
+<td{{if .MissingWorkflow}} class="missing"{{end}}{{with .WorkflowRef}} title="{{.}}"{{end}}>{{.Workflow}}</td>
+<td class="{{.ResultClass}}">{{.Result}}</td>
+<td{{if .MissingTier}} class="missing"{{end}}>{{.Tier}}</td>
+<td{{if .MissingNode}} class="missing"{{end}}>{{.Node}}</td>
+{{- with .Duration}}<td data-sort="{{.Sort}}"{{if .Missing}} class="missing"{{end}}>{{.Text}}</td>{{end -}}
+{{- with .Wait}}<td data-sort="{{.Sort}}"{{if .Missing}} class="missing"{{end}}>{{.Text}}</td>{{end -}}
+{{- with .CPU}}<td data-sort="{{.Sort}}"{{if .Missing}} class="missing"{{end}}>{{.Text}}</td>{{end -}}
+{{- with .Energy}}<td data-sort="{{.Sort}}"{{if .Missing}} class="missing"{{else if .Title}} class="estimate" title="{{.Title}}"{{end}}>{{.Text}}</td>{{end}}
+</tr>
+{{- end}}
+</tbody>
+</table>
+</div>
+{{- end}}
+<footer>Written by <code>billet jobs site</code> from the ledger. Read-only: the page fetches nothing, and its sorting and filtering run in the page.</footer>
+<script>{{.Script}}</script>
+</body>
+</html>

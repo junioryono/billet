@@ -94,3 +94,8 @@ VIRTIO_PCI_LEGACY
 
 # apparmor: ubuntu's userspace expects it and docker's default profile needs it.
 SECURITY_APPARMOR
+
+# cephfs: a workspace mounts its owner's credential home from the site's cluster with the kernel client, over msgr2 in secure mode, whose AES-GCM is what CRYPTO_GCM is here for (#513, ADR-017). Measured with make olddefconfig on 6.1.155: CEPH_LIB selects GCM, GHASH and GF128MUL, and CEPH_FS selects NETFS_SUPPORT.
+CEPH_LIB
+CEPH_FS
+CRYPTO_GCM

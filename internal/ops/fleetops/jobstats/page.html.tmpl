@@ -9,6 +9,9 @@
 <style>{{.Style}}</style>
 </head>
 <body>
+{{- with .Nav}}
+<nav class="site">{{range $i, $l := .}}{{if $i}} | {{end}}<a href="{{$l.Href}}">{{$l.Label}}</a>{{end}}</nav>
+{{- end}}
 <header>
 <p class="kicker">billet job statistics</p>
 <h1>{{.Heading}}</h1>
@@ -18,11 +21,16 @@
 <p class="note">{{.Covers}}</p>
 </header>
 {{- if not .Groups}}
-<p class="why">No job started in either window.</p>
+<p class="why">{{.Empty}}</p>
 {{- end}}
 {{- range .Groups}}
 <section>
 <h2>{{.Heading}}</h2>
+{{- if .Jobs}}
+<p class="jobs"><a href="{{.Jobs}}">{{.JobsText}}</a></p>
+{{- else if .JobsText}}
+<p class="jobs note">{{.JobsText}}</p>
+{{- end}}
 <div class="scroll">
 <table>
 <thead><tr><th scope="col"></th><th scope="col">This window</th><th scope="col">Previous window</th></tr></thead>

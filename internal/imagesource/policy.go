@@ -38,11 +38,17 @@ const PublishRef = "refs/heads/main"
 // matches `guest-image.yml.evil`; unescaped, `github.com` matches `githubXcom`.
 // Every literal here goes through QuoteMeta for that reason rather than being
 // trusted to contain no metacharacters today.
-var DefaultSigningIdentity = fmt.Sprintf(
-	`^https://github\.com/%s/%s@%s$`,
-	regexp.QuoteMeta(DefaultRepo),
-	regexp.QuoteMeta(PublishWorkflow),
-	regexp.QuoteMeta(PublishRef))
+var DefaultSigningIdentity = signingIdentity(DefaultRepo)
+
+// NextSigningIdentity is DefaultSigningIdentity once the project is at NextRepo.
+var NextSigningIdentity = signingIdentity(NextRepo)
+
+func signingIdentity(repo string) string {
+	return fmt.Sprintf(`^https://github\.com/%s/%s@%s$`,
+		regexp.QuoteMeta(repo),
+		regexp.QuoteMeta(PublishWorkflow),
+		regexp.QuoteMeta(PublishRef))
+}
 
 // Policy says what a source demands before its manifest may be trusted.
 type Policy struct {
@@ -54,6 +60,43 @@ type Policy struct {
 	Issuer string
 	// SourceRepositoryURI binds a reusable workflow to the repository it builds.
 	SourceRepositoryURI string
+	// Also names further signers accepted under the same issuer. A certificate
+	// satisfies the policy by matching one signer whole: its SAN and its source
+	// repository together, never one signer's SAN with another's repository.
+	Also []Signer
+}
+
+// Signer is a SAN pattern paired with the source repository it must come from.
+type Signer struct {
+	Identity            string
+	SourceRepositoryURI string
+}
+
+// signers lists every SAN and repository pair the policy accepts.
+func (p Policy) signers() []Signer {
+	return append([]Signer{{Identity: p.Identity, SourceRepositoryURI: p.SourceRepositoryURI}},
+		p.Also...)
+}
+
+// billetPolicy is what billet's own images must be signed by: the publishing
+// workflow at DefaultRepo, or the same workflow at NextRepo, each from its own
+// repository.
+//
+// NOT PINNED TO THE REPOSITORY'S NUMERIC ID, although a transfer keeps it. The
+// repository at DefaultRepo has carried two IDs: the signature in
+// testdata/signed-manifest.sigstore.json carries 1324755884 and v0.51.0's release
+// 1355631884 (read 2026-11-30), so a pin would refuse genuine older signatures.
+func billetPolicy() Policy {
+	return Policy{
+		Required:            true,
+		Identity:            DefaultSigningIdentity,
+		Issuer:              GitHubOIDCIssuer,
+		SourceRepositoryURI: "https://github.com/" + DefaultRepo,
+		Also: []Signer{{
+			Identity:            NextSigningIdentity,
+			SourceRepositoryURI: "https://github.com/" + NextRepo,
+		}},
+	}
 }
 
 // PolicyFor decides what verification a source demands.
@@ -81,12 +124,7 @@ func PolicyFor(src Source, identity, issuer string, skip bool) (Policy, error) {
 
 	if identity == "" && issuer == "" {
 		if src.IsDefault() {
-			return Policy{
-				Required:            true,
-				Identity:            DefaultSigningIdentity,
-				Issuer:              GitHubOIDCIssuer,
-				SourceRepositoryURI: "https://github.com/" + DefaultRepo,
-			}, nil
+			return billetPolicy(), nil
 		}
 
 		return Policy{}, fmt.Errorf("imagesource: %s is not billet's own image source, so "+
@@ -118,10 +156,10 @@ func PolicyFor(src Source, identity, issuer string, skip bool) (Policy, error) {
 			"usable pattern: %w", err)
 	}
 
-	policy := Policy{Required: true, Identity: identity, Issuer: issuer}
-	if identity == DefaultSigningIdentity && issuer == GitHubOIDCIssuer {
-		policy.SourceRepositoryURI = "https://github.com/" + DefaultRepo
+	if issuer == GitHubOIDCIssuer &&
+		(identity == DefaultSigningIdentity || identity == NextSigningIdentity) {
+		return billetPolicy(), nil
 	}
 
-	return policy, nil
+	return Policy{Required: true, Identity: identity, Issuer: issuer}, nil
 }
