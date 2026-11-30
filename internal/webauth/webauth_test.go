@@ -313,11 +313,12 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 	for name, header := range map[string]string{
 		"past the parser's limit": filler + "__Host-billet-session=t; __Host-billet-session=u",
 		"beside a malformed pair": "__Host-billet-session=t; __Host-billet-session=u\x7f",
+		"alone and malformed":     `__Host-billet-session="unterminated`,
 	} {
 		r := httptest.NewRequest(http.MethodGet, "/", nil)
 		r.Header.Set("Cookie", header)
 		if _, token := c.SessionToken(r); !c.SessionPresented(r) || token {
-			t.Errorf("%s: presented %v, token %v; want two presented and none taken", name,
+			t.Errorf("%s: presented %v, token %v; want it presented and not taken", name,
 				c.SessionPresented(r), token)
 		}
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +70,13 @@ var (
 func (s *Server) authenticated(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a := s.authenticate(r)
+		// A SESSION'S GRANT ENDED WHILE IT WAS AUTHENTICATED is asked about once more:
+		// a recheck that narrowed the session's scope ends the grant this request
+		// held and installs another, and the session itself still stands. What the
+		// second asking finds decides, an ended session's refusal included.
+		if a.refused == nil && !a.perRequest && !a.grant.Holds() {
+			a = s.authenticate(r)
+		}
 		if a.refused != nil {
 			a.refused.write(w, s.cookies)
 
@@ -95,12 +101,12 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 		ctx, cancel := a.grant.Bind(r.Context())
 		defer cancel()
 
-		// NO HANDLER RUNS UNDER A GRANT ALREADY OVER: one that expired or was ended
-		// while it was being authenticated is refused as if it had never held. A
-		// handler that reads its grant without asking its context would otherwise
-		// answer for it.
+		// NO HANDLER RUNS UNDER A GRANT ALREADY OVER. A bearer token's is over when
+		// the token expired; a session's, asked about twice, is over only when it
+		// ended again in between, which says nothing of whether the session stands,
+		// so its cookies are left alone and the request may be made again.
 		if !a.grant.Holds() {
-			over := refuseNoSession
+			over := refuseUnavailable
 			if a.perRequest {
 				over = refuseExpired
 			}
@@ -514,9 +520,9 @@ const (
 	// committed later than the overlap, or stamped by a clock further behind, is
 	// not missed until the grant's own expiry.
 	reconcileEvery = 30 * time.Second
-	// reconcilePages bounds one reconciliation; one that cannot finish ends
-	// nothing, since a session it did not reach is not one it saw ended.
-	reconcilePages = 200
+	// reconcilePages bounds what one look reads of a reconciliation; a pass with
+	// more to read goes on at the next look.
+	reconcilePages = 20
 	sweepEvery     = time.Hour
 	sessionsKept   = 30 * 24 * time.Hour
 )
@@ -530,6 +536,7 @@ func (s *Server) Watch(ctx context.Context) {
 
 	since, after := s.opts.Now().Add(-watchOverlap), ""
 	reconciled := s.opts.Now()
+	var pass *reconciliation
 
 	for {
 		select {
@@ -548,66 +555,71 @@ func (s *Server) Watch(ctx context.Context) {
 
 		since, after = s.look(ctx, since, after, now)
 
-		if now.Sub(reconciled) >= reconcileEvery {
-			s.reconcile(ctx, now)
-			reconciled = now
+		if pass == nil && now.Sub(reconciled) >= reconcileEvery {
+			pass = &reconciliation{}
+		}
+		if pass != nil && s.reconcile(ctx, now, pass) {
+			pass, reconciled = nil, now
 		}
 	}
 }
 
-// reconcile ends every grant this process holds whose session the store does not
-// list as standing at now. A read that fails, or a list too long to finish, ends
-// nothing: a session it did not see is not one it saw ended.
-func (s *Server) reconcile(ctx context.Context, now time.Time) {
-	s.mu.Lock()
-	held := make([]string, 0, len(s.live))
-	for id := range s.live {
-		held = append(held, id)
-	}
-	s.mu.Unlock()
+// reconciliation is one pass of reconcile: how far through the standing
+// sessions, in id order, it has read.
+type reconciliation struct {
+	after string
+}
 
-	if len(held) == 0 {
-		return
-	}
-	slices.Sort(held)
-
-	// FROM JUST BELOW THE LOWEST ID HELD TO THE HIGHEST: a prefix of an id sorts
-	// before it, and nothing outside that range is asked about.
-	after, last := "", held[len(held)-1]
-	if first := held[0]; first != "" {
-		after = first[:len(first)-1]
-	}
-	standing := map[string]bool{}
-	finished := false
-
+// reconcile reads on through the sessions standing at now, in id order, a page
+// at a time, and ends every grant this process holds whose session falls in an
+// id range a page read in full and is not in it. It answers whether the pass is
+// done; one that is not goes on from where it stopped at the next look, so no
+// number of standing sessions keeps it from finishing. A read that fails ends
+// nothing more: a session in a range it did not read is not one it saw ended.
+func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliation) bool {
 	for range reconcilePages {
-		ids, err := s.opts.Store.Standing(ctx, now, after, watchBatch)
+		// ONLY GRANTS HELD BEFORE THE READ ARE JUDGED BY IT: a session signed in
+		// after the page was read is not on it, and is not one that ended.
+		s.mu.Lock()
+		held := make([]string, 0, len(s.live))
+		for id := range s.live {
+			held = append(held, id)
+		}
+		s.mu.Unlock()
+
+		ids, err := s.opts.Store.Standing(ctx, now, pass.after, watchBatch)
 		if err != nil {
 			s.opts.Log.Warn("which sessions stand could not be read", "error", err)
 
-			return
+			return false
 		}
+
+		// WHAT THIS PAGE COVERS: every id after the last page's, up to its own last
+		// one, or every id after the last page's when it came back short, so the
+		// standing sessions ran out within it.
+		full := len(ids) == watchBatch
+		upTo := ""
+		if full {
+			upTo = ids[len(ids)-1]
+		}
+		standing := make(map[string]bool, len(ids))
 		for _, id := range ids {
 			standing[id] = true
 		}
-		if len(ids) < watchBatch || ids[len(ids)-1] >= last {
-			finished = true
 
-			break
+		for _, id := range held {
+			if id > pass.after && (!full || id <= upTo) && !standing[id] {
+				s.drop(id)
+			}
 		}
-		after = ids[len(ids)-1]
-	}
-	if !finished {
-		s.opts.Log.Warn("too many sessions stand to reconcile the grants held against them in one look")
 
-		return
-	}
-
-	for _, id := range held {
-		if !standing[id] {
-			s.drop(id)
+		if !full {
+			return true
 		}
+		pass.after = upTo
 	}
+
+	return false
 }
 
 // look reads the sessions ended after the cursor (since, after), a page at a

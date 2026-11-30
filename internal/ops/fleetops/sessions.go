@@ -155,6 +155,13 @@ func cmdSessionsRevoke(ctx context.Context, env cli.Env, args []string) error {
 		if err != nil {
 			return err
 		}
+		// NOBODY SIGNED IN IS WHAT --all ASKS FOR, so finding nobody is no failure;
+		// it is said rather than counted as zero revocations.
+		if n == 0 {
+			fmt.Fprintln(env.Stdout, "Nobody was signed in; nothing was revoked.")
+
+			return nil
+		}
 		fmt.Fprintf(env.Stdout, "Revoked %d sessions. Each is refused on its next request.\n", n)
 	case given["subject"]:
 		// A GITHUB LOGIN IS KEPT LOWER-CASED, as GitHub compares it; an issuer's sub

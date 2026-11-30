@@ -767,8 +767,9 @@ func TestAnEndStampedBehindTheOverlapIsStillReconciled(t *testing.T) {
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", b.send).Code }()
 		<-r.api.entered
 
+		ended := r.store.only()
 		r.store.mu.Lock()
-		r.store.only().EndedAt = time.Now().Add(-time.Minute)
+		ended.EndedAt = time.Now().Add(-time.Minute)
 		r.store.mu.Unlock()
 
 		time.Sleep(2 * watchEvery)
@@ -789,6 +790,90 @@ func TestAnEndStampedBehindTheOverlapIsStillReconciled(t *testing.T) {
 		<-done
 		stop()
 	})
+}
+
+// A RECONCILIATION LONGER THAN ONE LOOK READS GOES ON AT THE NEXT, and still
+// ends what a session ended behind the overlap authorised: more sessions stand
+// before it, in id order, than one look reads.
+func TestAReconciliationLongerThanALookGoesOn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, time.Now)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+
+		reads := &standingCounter{memStore: r.store}
+		r.srv.opts.Store = reads
+		go r.srv.Watch(ctx)
+
+		b := r.signIn()
+		done := make(chan int, 1)
+		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", b.send).Code }()
+		<-r.api.entered
+
+		// '!' SORTS BELOW EVERY HEX DIGIT, so each of these stands before the
+		// signed-in session and the pass reads them all before it reaches it.
+		far := time.Now().Add(time.Hour)
+		r.store.mu.Lock()
+		for i := range reconcilePages*watchBatch + watchBatch {
+			id := fmt.Sprintf("!%06d", i)
+			r.store.byID[id] = &Session{ID: id, ExpiresAt: far}
+		}
+		r.store.mu.Unlock()
+
+		// THE SIGNED-IN SESSION ENDS BEHIND THE OVERLAP, so only the pass can see it.
+		r.store.mu.Lock()
+		for _, s := range r.store.byID {
+			if !strings.HasPrefix(s.ID, "!") {
+				s.EndedAt = time.Now().Add(-time.Minute)
+			}
+		}
+		r.store.mu.Unlock()
+
+		time.Sleep(reconcileEvery)
+		synctest.Wait()
+		select {
+		case <-r.api.ended:
+			t.Fatal("the session's request ended within one look; this test proves nothing about a pass going on")
+		default:
+		}
+		if reads.standing() != reconcilePages {
+			t.Fatalf("the first look read %d pages of what stands; want %d", reads.standing(), reconcilePages)
+		}
+
+		time.Sleep(watchEvery)
+		synctest.Wait()
+		select {
+		case <-r.api.ended:
+		default:
+			t.Fatal("the pass did not go on to the session ended behind the overlap")
+		}
+		<-done
+		stop()
+	})
+}
+
+// standingCounter counts the pages of standing sessions read.
+type standingCounter struct {
+	*memStore
+	mu sync.Mutex
+	n  int
+}
+
+func (c *standingCounter) Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error) {
+	c.mu.Lock()
+	c.n++
+	c.mu.Unlock()
+
+	return c.memStore.Standing(ctx, now, afterID, limit)
+}
+
+func (c *standingCounter) standing() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.n
 }
 
 // holds says this process still keeps a grant for the session.

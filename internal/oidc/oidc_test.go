@@ -444,4 +444,22 @@ func TestAKeyThatDoesNotParseIsCouldNotTell(t *testing.T) {
 		now); !errors.Is(err, ErrRefused) {
 		t.Errorf("a token naming a key of a curve this package does not verify with: %v; want refused", err)
 	}
+
+	// AN EC KEY THAT DOES NOT SAY ITS CURVE says nothing of whether it is one this
+	// package verifies with.
+	f.setKeys(map[string]string{"kty": "EC", "kid": "nocurve", "x": "AA", "y": "AA"})
+	nocurve := issuerFor(f, Config{Audience: "billet"})
+	if _, err := nocurve.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "nocurve", claimsAt(f, now), good),
+		now); !errors.Is(err, ErrUnavailable) {
+		t.Errorf("a token naming an EC key with no curve: %v; want could-not-tell", err)
+	}
+
+	// A KEY THE ISSUER REPAIRS IS TRUSTED AGAIN ONCE THE KEYS MAY BE READ AGAIN,
+	// not only past their life.
+	f.setKeys(rsaJWK("good", &good.PublicKey), rsaJWK("broken", &good.PublicKey))
+	later := now.Add(keyRefetchEvery + time.Second)
+	if _, err := i.Verify(t.Context(), sign(t, jwt.SigningMethodRS256, "broken", claimsAt(f, later), good),
+		later); err != nil {
+		t.Errorf("the key once the issuer repaired it, a minute on: %v", err)
+	}
 }

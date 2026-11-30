@@ -106,6 +106,24 @@ func TestSessionsAreRevokedByIDSubjectOrAll(t *testing.T) {
 	if got := standingIDs(t, cfg); len(got) != 0 {
 		t.Errorf("standing after --all = %v", got)
 	}
+
+	// --all WITH NOBODY SIGNED IN HAS WHAT IT ASKED FOR, and says so.
+	quiet, said := bufferedEnv()
+	if err := Sessions(t.Context(), quiet, []string{"revoke", "--config", cfg, "--all"}); err != nil {
+		t.Fatalf("revoke --all with nobody signed in: %v", err)
+	}
+	if !strings.Contains(said.String(), "Nobody was signed in") {
+		t.Errorf("revoke --all with nobody signed in said %q", said)
+	}
+
+	// THE ID MAY COME BEFORE ITS FLAGS OR AFTER THEM.
+	seedSessions(t, cfg, map[string]string{"eeee5555eeee5555eeee5555eeee5555": "x"})
+	if err := Sessions(t.Context(), env, []string{"revoke", "eeee5555", "--config", cfg}); err != nil {
+		t.Fatalf("revoke with the id before --config: %v", err)
+	}
+	if got := standingIDs(t, cfg); len(got) != 0 {
+		t.Errorf("standing after revoking by an id given first = %v", got)
+	}
 }
 
 // A REVOKE THAT DOES NOT SAY EXACTLY WHAT TO END IS REFUSED, each with its own

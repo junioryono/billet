@@ -116,11 +116,28 @@ func (c Cookies) SignInState(r *http.Request) (string, bool) {
 // the same name is what a cookie planted by a sibling path or host looks like.
 func (c Cookies) read(r *http.Request, base string) (Secret, bool) {
 	found := presented(r, c.name(base))
-	if len(found) != 1 || found[0] == "" {
+	if len(found) != 1 || !cookieValue(found[0]) {
 		return "", false
 	}
 
 	return Secret(found[0]), true
+}
+
+// cookieValue says v is a cookie's value as RFC 6265 writes one, its quotes
+// taken off: not empty, and nothing but the octets a value may hold. A value
+// that is not one is a cookie presented and not read.
+func cookieValue(v string) bool {
+	if v == "" {
+		return false
+	}
+	for i := range len(v) {
+		b := v[i]
+		if b <= 0x20 || b >= 0x7f || b == '"' || b == ',' || b == ';' || b == '\\' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // presented is the value of every cookie named name the request carries, read

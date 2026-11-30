@@ -12,6 +12,7 @@
 package oidc
 
 import (
+	"bytes"
 	"context"
 	"crypto"
 	"crypto/ecdsa"
@@ -344,9 +345,16 @@ func (i *Issuer) key(ctx context.Context, kid string, now time.Time) (crypto.Pub
 	backingOff := !i.keysFailed.IsZero() && now.Sub(i.keysFailed) < failureBackoff
 	i.mu.Unlock()
 
+	// A KEY THAT DID NOT PARSE IS NOT HELD: it is read again on the same schedule
+	// as a key not published at all, so an issuer that repairs it is trusted again
+	// within a minute rather than within the keys' life.
+	_, broken := k.(unreadableKey)
+
 	switch {
-	case fresh && held:
-		return usable(k)
+	case fresh && held && !broken:
+		return k, nil
+	case fresh && recent && broken:
+		return nil, fmt.Errorf("%w: the key the token names does not parse", ErrUnavailable)
 	case fresh && recent:
 		return nil, fmt.Errorf("%w: the token names a key the issuer does not have", ErrRefused)
 	case backingOff:
@@ -635,8 +643,15 @@ func parseJWK(raw json.RawMessage) (string, crypto.PublicKey, jwkVerdict) {
 		X   string `json:"x"`
 		Y   string `json:"y"`
 	}
-	if json.Unmarshal(raw, &k) != nil {
+	// NOT AN OBJECT, OR ONE WITHOUT WHAT SAYS WHICH KIND IT IS, is malformed, never
+	// a kind this package does not use: JSON's null decodes into the zero struct,
+	// and a key with no kty, or an EC or OKP key with no curve, says nothing of
+	// whether it is one this package verifies with.
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '{' || json.Unmarshal(raw, &k) != nil {
 		return "", nil, jwkMalformed
+	}
+	if k.Kty == "" || ((k.Kty == "EC" || k.Kty == "OKP") && k.Crv == "") {
+		return k.Kid, nil, jwkMalformed
 	}
 	if k.Use != "" && k.Use != "sig" {
 		return "", nil, jwkIgnored
@@ -723,8 +738,9 @@ func (i *Issuer) AuthorizeURL(ctx context.Context, redirect, state, nonce, chall
 // verify, are ErrRefused; an issuer that cannot be asked is ErrUnavailable.
 func (i *Issuer) Exchange(ctx context.Context, code, redirect, verifier, nonce string, now time.Time,
 ) (Claims, error) {
-	d, err := i.discover(ctx, now)
+	started := time.Now()
 
+	d, err := i.discover(ctx, now)
 	if err != nil {
 		return Claims{}, err
 	}
@@ -748,7 +764,9 @@ func (i *Issuer) Exchange(ctx context.Context, code, redirect, verifier, nonce s
 	// AN ID TOKEN IS FOR THE CLIENT, not for the audience a program's access token
 	// names: verified against the client id, and against azp when it names a party,
 	// so the two kinds of token are never one another's.
-	claims, err := i.verify(ctx, raw, now, i.cfg.ClientID)
+	// THE CLOCK MOVED ON while discovery and the token request ran: the token is
+	// judged, and a key read for it stamped, at the time it arrived.
+	claims, err := i.verify(ctx, raw, now.Add(time.Since(started)), i.cfg.ClientID)
 	if err != nil {
 		return Claims{}, err
 	}
