@@ -214,6 +214,12 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", id, err)
 	}
 
+	// AND ITS GENERATION STILL LIVE, for the same reason: one a reap removed is refused
+	// by PublishRoot, after the pause.
+	if err := goldens.GoldenSourceLive(ctx, id); err != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", id, err)
+	}
+
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.
@@ -240,6 +246,15 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 		"deployment": p.owner, "node": p.nodeName, "snapshot": snapshot, "scope": scope, "builder": lease,
 	})
 	if err != nil {
+		// A GENERATION ANSWERED WITH THE ERROR IS A DISK PUBLISHED, which nothing will
+		// name: withdrawn, so the builder's teardown discards it.
+		if disk != "" {
+			if withdrawErr := goldens.WithdrawRoot(context.WithoutCancel(ctx), disk, id); withdrawErr != nil {
+				return provider.SnapshotEvidence{}, errors.Join(err, fmt.Errorf("firecracker: and the golden's "+
+					"system disk %s stays published with no snapshot naming it: %w", disk, withdrawErr))
+			}
+		}
+
 		return provider.SnapshotEvidence{}, err
 	}
 

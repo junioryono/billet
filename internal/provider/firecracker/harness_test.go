@@ -328,8 +328,11 @@ type fakeDisk struct {
 	withdrawn    []string
 	goldenClones []string
 	publishErr   error
-	// nameErr is what GoldenNameFree answers.
+	// nameErr is what GoldenNameFree answers, sourceErr GoldenSourceLive, and
+	// publishRefErr an error PublishRoot answers beside the generation it published.
 	nameErr        error
+	sourceErr      error
+	publishRefErr  error
 	withdrawErr    error
 	cloneGoldenErr error
 	// onCloneGolden runs inside CloneGolden, after the restore read the snapshot's
@@ -523,6 +526,13 @@ func (d *fakeDisk) ReclaimGolden(_ context.Context, builder, deployment string) 
 // fakeGeneration is the generation every fake publication answers.
 const fakeGeneration = "g20261021000000"
 
+func (d *fakeDisk) GoldenSourceLive(context.Context, string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.sourceErr
+}
+
 func (d *fakeDisk) GoldenNameFree(context.Context, string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -555,7 +565,7 @@ func (d *fakeDisk) PublishRoot(_ context.Context, name, golden string, meta map[
 	ref := golden + "@" + fakeGeneration
 	d.published = append(d.published, name+" -> "+ref)
 
-	return ref, nil
+	return ref, d.publishRefErr
 }
 
 func (d *fakeDisk) WithdrawRoot(_ context.Context, ref, name string) error {

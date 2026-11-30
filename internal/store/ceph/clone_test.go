@@ -38,8 +38,9 @@ type cloneFake struct {
 	trash     string
 	// reaped says the clone's generation is gone from its image's snapshots, and
 	// lockCookie is who holds the generation lock.
-	reaped     bool
-	lockCookie string
+	reaped      bool
+	lockCookie  string
+	lockLsFails bool
 }
 
 func newCloneFake() *cloneFake {
@@ -135,6 +136,10 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 
 			return nil, nil
 		case slices.Contains(args, "ls"):
+			if f.lockLsFails {
+				return nil, errors.New("rbd: (110) Connection timed out")
+			}
+
 			if f.lockCookie == "" {
 				return []byte("[]"), nil
 			}

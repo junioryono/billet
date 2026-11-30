@@ -757,3 +757,18 @@ func TestAClonOfAReapedGenerationIsNotPublished(t *testing.T) {
 			live.calls)
 	}
 }
+
+// A RELEASE OF THE GENERATION LOCK THAT FAILS AFTER A PUBLICATION SUCCEEDED FAILS
+// NOTHING: the caller would otherwise hold a golden it was told was not published.
+func TestAFailedReleaseAfterAPublicationIsNoFailure(t *testing.T) {
+	t.Parallel()
+
+	f := newCloneFake()
+	f.lockLsFails = true
+
+	ref, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
+		testPublishedAt)
+	if err != nil || ref == "" {
+		t.Fatalf("PublishRoot whose lock release failed = %q, %v, want it published", ref, err)
+	}
+}

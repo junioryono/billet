@@ -1127,3 +1127,25 @@ func TestASweepPassesOverAStagingAnotherHolds(t *testing.T) {
 		t.Errorf("the sweep left a staging nobody holds: %v", err)
 	}
 }
+
+// A PUBLICATION THAT ANSWERS ITS GENERATION WITH AN ERROR IS WITHDRAWN: the golden's
+// disk was published, and no snapshot will name it, so the builder's teardown must
+// find its clone again.
+func TestAPublicationAnsweredWithAnErrorIsWithdrawn(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	h.launchGolden(t)
+
+	h.disk.mu.Lock()
+	h.disk.publishRefErr = errors.New("ceph: something after the rename failed")
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.Capture(t.Context(), theInstance, "gold-1", theScope); err == nil {
+		t.Fatal("Capture whose publication failed succeeded")
+	}
+
+	if _, withdrawn, _ := h.disk.goldenCalls(); len(withdrawn) != 1 {
+		t.Errorf("the disk published with an error was withdrawn %d times, want once", len(withdrawn))
+	}
+}

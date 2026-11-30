@@ -35,6 +35,10 @@ type GoldenRootDisk interface {
 	// provider.ErrGoldenRetired for a name a reclaim retired; PublishRoot refuses the
 	// same, and this asks before a guest is paused.
 	GoldenNameFree(ctx context.Context, golden string) error
+	// GoldenSourceLive answers nil when the root disk name is still a clone of a live
+	// generation of its image; PublishRoot refuses the same, and this asks before a
+	// guest is paused.
+	GoldenSourceLive(ctx context.Context, name string) error
 }
 
 // GoldenFileStore is a root disk whose store keeps goldens' files beside their disks, so

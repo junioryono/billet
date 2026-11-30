@@ -95,16 +95,26 @@ func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release 
 	// clone's own generation is proved still there before the clone takes a golden's
 	// name: a reap that read the clones while this was still a builder's would remove
 	// it otherwise, and with it the kernel pairing every restore of the golden reads.
-	lock, err := c.takeGoldenLock(ctx, goldenGenerationLockName, generationLockStaleAfter)
+	//
+	// THE WAIT IS BOUNDED, since the caller's guest is paused through it: a reap's
+	// removals take seconds, and one stuck past generationLockWait is not waited out.
+	lockCtx, cancelLock := context.WithTimeout(ctx, generationLockWait)
+	lock, err := c.takeGoldenLock(lockCtx, goldenGenerationLockName, generationLockStaleAfter)
+
+	cancelLock()
+
 	if err != nil {
 		return "", err
 	}
 
+	// A RELEASE THAT FAILS FAILS NOTHING THAT SUCCEEDED: it already gives up the cookie,
+	// which the stale bound recovers, and an error here after the rename would leave the
+	// caller holding a golden it was told was not published, which nothing withdraws.
 	defer func() {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
 		defer cancel()
 
-		if releaseErr := lock.Release(releaseCtx); releaseErr != nil {
+		if releaseErr := lock.Release(releaseCtx); releaseErr != nil && err != nil {
 			err = errors.Join(err, fmt.Errorf("ceph: release the generation lock: %w", releaseErr))
 		}
 	}()
@@ -1103,6 +1113,21 @@ const goldenGenerationLockName = GoldenPrefix + "generation-lock"
 // broken: a publication holds it for a few rbd calls and a reap for one removal per
 // generation, so ten minutes outlasts either.
 const generationLockStaleAfter = 10 * time.Minute
+
+// generationLockWait bounds how long a publication, whose guest is paused, waits for
+// the generation lock.
+const generationLockWait = 2 * time.Minute
+
+// GoldenSourceLive answers nil only when the builder's root disk name is still a
+// clone of a live generation: what PublishRoot proves again under the generation
+// lock, asked before a capture pauses its guest.
+func (c *Client) GoldenSourceLive(ctx context.Context, name string) error {
+	if err := checkCloneName(name); err != nil {
+		return err
+	}
+
+	return c.sourceGenerationLive(ctx, c.cfg.CachePool+"/"+name)
+}
 
 // sourceGenerationLive answers nil only when clone's parent generation is still one
 // of its image's live snapshots: a reap removes it with `snap rm`, after which it

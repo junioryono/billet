@@ -586,6 +586,10 @@ var _ GoldenRootDisk = rbdDisk{}
 // goldens, so none is ever retired.
 func (d rbdDisk) GoldenNameFree(context.Context, string) error { return nil }
 
+// GoldenSourceLive answers that every clone's generation is live: nothing reaps the
+// real test's generation while it runs.
+func (d rbdDisk) GoldenSourceLive(context.Context, string) error { return nil }
+
 func (d rbdDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string, error) {
 	generation := "g" + time.Now().UTC().Format("20060102150405")
 

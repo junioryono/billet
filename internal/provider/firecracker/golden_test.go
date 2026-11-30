@@ -153,6 +153,15 @@ func TestACaptureThatCannotPublishItsDiskLeavesTheGuestRunning(t *testing.T) {
 			},
 			want: "a golden of this builder was reclaimed",
 		},
+		{
+			name: "a builder whose generation was reaped", snapshot: "gold-1",
+			stage: func(_ *testing.T, h *harness) {
+				h.disk.mu.Lock()
+				h.disk.sourceErr = errors.New("the generation ubuntu@g1 that billet-x was cloned from was reaped")
+				h.disk.mu.Unlock()
+			},
+			want: "was reaped",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
