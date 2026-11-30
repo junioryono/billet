@@ -756,3 +756,34 @@ func TestADockerSweepWithNoRecordRemovesNoImage(t *testing.T) {
 		t.Fatalf("a node with no record removed %v", d.tools.removed)
 	}
 }
+
+// A REAP OF ONE NAME REMOVES ONLY THAT NAME'S WITHDRAWN IMAGES, as it reaps only that
+// name's others.
+func TestAReapOfOneNameLeavesAnothersWithdrawnImages(t *testing.T) {
+	d := newDockerPull(t, "")
+	recordDocker(t, d, "g20261115060003", time.Now(), nil)
+	recordDocker(t, d, "g20261122060004", time.Now(), nil)
+
+	other := containerimage.Image{
+		Name: "ubuntu-2404-other", Generation: "g20261122060007", ID: "sha256:" + strings.Repeat("7", 64),
+		Tag: "billet.invalid/x/ubuntu-2404-other:g20261122060007", Machine: hostArch(), BuiltAt: time.Now(),
+		VerifiedAt: time.Now(), RunnerVersion: fixtureRunner, GuestContract: "10",
+	}
+	if err := containerimage.Add(d.node, acceptanceDeployment, other); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, w := range [][2]string{{"ubuntu-2404-x64", "g20261122060004"}, {"ubuntu-2404-other", "g20261122060007"}} {
+		if err := containerimage.Withdraw(d.node, acceptanceDeployment, w[0], w[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := cmdImagesReap(t.Context(), processEnv(), []string{"--config", d.fixture.cfgPath, "ubuntu-2404-x64"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Contains(d.tools.removed, "sha256:"+strings.Repeat("4", 64)) || slices.Contains(d.tools.removed, other.ID) {
+		t.Fatalf("a reap of ubuntu-2404-x64 removed %v", d.tools.removed)
+	}
+}

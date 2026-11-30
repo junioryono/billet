@@ -179,6 +179,11 @@ func reapDockerImages(ctx context.Context, env cli.Env, cfg *config.Config, only
 	for i := range withdrawn {
 		img := &withdrawn[i]
 
+		// A REAP OF ONE NAME is of that name's images only.
+		if only != "" && img.Name != only {
+			continue
+		}
+
 		if dryRun {
 			fmt.Fprintf(env.Stdout, "would remove %s@%s, withdrawn\n", img.Name, img.Generation)
 
