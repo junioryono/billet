@@ -299,3 +299,60 @@ func refusedWith(plan Plan, text string) bool {
 
 	return false
 }
+
+// A TARGET SHARING ANOTHER'S APP needs nothing from the archive: a single-key
+// archive restores beside it and lands the one key, and nothing is planned at a
+// path of its own.
+func TestATargetSharingAnAppRestoresFromItsHoldersKey(t *testing.T) {
+	src := newDeployment(t)
+	dest := filepath.Join(t.TempDir(), "archive")
+	backupTo(t, src, dest)
+
+	a, err := Open(t.Context(), dest)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	tgt := newTarget(t, src.github)
+	tgt.Targets = []TargetPath{{Name: "gadgets", GitHub: src.github, SharesAppOf: "default"}}
+
+	restoreInto(t, a, tgt)
+
+	if got := read(t, tgt.AppKeyPath); !bytes.Equal(got, src.appKey) {
+		t.Error("the holder's key did not land")
+	}
+
+	plan, err := PlanRestore(t.Context(), a, tgt)
+	if err != nil {
+		t.Fatalf("PlanRestore again: %v", err)
+	}
+
+	if len(plan.Refusals) > 0 || !plan.Nothing() {
+		t.Errorf("the second plan is not a no-op: refusals %v, actions %+v", plan.Refusals, plan.Actions)
+	}
+}
+
+// AN ARCHIVE'S OWN KEY FOR A TARGET THE CONFIG NOW SERVES WITH ANOTHER APP has
+// nowhere to go, and is refused rather than installed where nothing reads it.
+func TestAKeyOfItsOwnForATargetTheConfigSharesIsRefused(t *testing.T) {
+	src := newDeployment(t)
+	dest := filepath.Join(t.TempDir(), "archive")
+	backupWithTargets(t, src, dest, otherAppKeyPEM(t))
+
+	a, err := Open(t.Context(), dest)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	tgt := newTarget(t, GitHubIdentity{Org: "acme", AppID: 42, InstallationID: 4242})
+	tgt.Targets = []TargetPath{{Name: "personal", GitHub: personal, SharesAppOf: "default"}}
+
+	plan, err := PlanRestore(t.Context(), a, tgt)
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+
+	if !refusedWith(plan, `serves that target with target "default"'s App`) {
+		t.Errorf("refusals: %+v", plan.Refusals)
+	}
+}
