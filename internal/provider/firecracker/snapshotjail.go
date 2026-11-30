@@ -61,7 +61,7 @@ var errSnapshotNotPublished = errors.New("not a published snapshot")
 // THE EVIDENCE AGAIN, through the directory the files are linked from: goldenOf
 // checked it before anything was claimed, by name, and the name could hold another
 // snapshot by now.
-func (p *Provider) placeSnapshot(j jail, name, kernel string, spec provider.Spec, want Evidence) error {
+func (p *Provider) placeSnapshot(j jail, name, kernel string, spec provider.Spec, want provider.SnapshotEvidence) error {
 	if err := checkSnapshotName(name); err != nil {
 		return err
 	}
@@ -191,7 +191,8 @@ func openOwnedDir(at int, name string) (int, error) {
 func refusalOrUnknown(at int, name, path string, err error) error {
 	switch {
 	case errors.Is(err, unix.ENOENT):
-		return fmt.Errorf("firecracker: %w: %s does not exist", errSnapshotNotPublished, path)
+		return fmt.Errorf("firecracker: %w: %w: %s does not exist", errSnapshotNotPublished,
+			provider.ErrGoldenAbsent, path)
 	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOTDIR):
 		var st unix.Stat_t
 		if statErr := unix.Fstatat(at, name, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil &&
@@ -320,13 +321,13 @@ func (p *Provider) restoreInto(
 
 // checkCompatibility refuses a snapshot whose record does not match this host, or
 // is not the golden want names.
-func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider.Spec, want Evidence) error {
-	record, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
+func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider.Spec, want provider.SnapshotEvidence) error {
+	record, digest, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
 	if err != nil {
 		return err
 	}
 
-	if err := record.expected(want, p.owner, dir.Name()); err != nil {
+	if err := record.expected(want, digest, p.owner, dir.Name()); err != nil {
 		return err
 	}
 
@@ -367,7 +368,7 @@ func (p *Provider) checkCompatibility(dir *os.File, kernel string, spec provider
 //
 // AND THE SNAPSHOT MUST BE THE GOLDEN THE CALLER EXPECTS (want), checked here so a
 // snapshot of another deployment or other bytes claims nothing.
-func (p *Provider) goldenOf(name string, spec provider.Spec, want Evidence) (compatibility, error) {
+func (p *Provider) goldenOf(name string, spec provider.Spec, want provider.SnapshotEvidence) (compatibility, error) {
 	if err := checkSnapshotName(name); err != nil {
 		return compatibility{}, err
 	}
@@ -386,7 +387,7 @@ func (p *Provider) goldenOf(name string, spec provider.Spec, want Evidence) (com
 	dir := os.NewFile(uintptr(dirFD), filepath.Join(p.snapshotsDir(), name))
 	defer dir.Close()
 
-	record, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
+	record, digest, err := readCompatibility(dir, filepath.Join(dir.Name(), compatibilityFile))
 	if err != nil {
 		return compatibility{}, err
 	}
@@ -402,7 +403,7 @@ func (p *Provider) goldenOf(name string, spec provider.Spec, want Evidence) (com
 			"names %s", errSnapshotIncompatible, dir.Name(), bounded(record.Image), bounded(spec.Image))
 	}
 
-	if err := record.expected(want, p.owner, dir.Name()); err != nil {
+	if err := record.expected(want, digest, p.owner, dir.Name()); err != nil {
 		return compatibility{}, err
 	}
 

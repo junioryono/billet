@@ -255,7 +255,7 @@ func TestRealSnapshotStartExperiment(t *testing.T) {
 	captureStarted := time.Now()
 	captureCtx, cancelCapture := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancelCapture()
-	evidence, err := goldens.Capture(captureCtx, builder, snapshot)
+	evidence, err := goldens.Capture(captureCtx, builder, snapshot, theScope)
 	if err != nil {
 		t.Fatalf("Capture the golden: %v", err)
 	}
@@ -317,7 +317,7 @@ var errLeaseLost = errors.New("the golden's address is no longer leased to it")
 type startTrial struct {
 	index                       int
 	arm, jits, leases, snapshot string
-	evidence                    Evidence
+	evidence                    provider.SnapshotEvidence
 	goldenMAC, goldenAddr       string
 	captured                    time.Time
 	outstanding                 map[string]bool

@@ -222,6 +222,9 @@ type Spec struct {
 	// route somewhere weak by omission rather than by decision.
 	Trust TrustClass
 
+	// Workload is what this spec runs: a job, the zero value, or a golden's build.
+	Workload Workload
+
 	// JITConfig is the single-use runner registration.
 	//
 	// IT IS A CREDENTIAL until the runner consumes it, and it is the reason this
