@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -337,87 +337,83 @@ func proveUnheld(name, pool string, used map[string]bool) error {
 
 // blkid reads what blkid finds on a device, and whether it found nothing at all.
 //
-// MEASURED on util-linux's blkid -p (kernel 7.0, 2026-11-30): a blank drive exits
-// 2 and prints nothing; a partitioned one exits 0 with PTTYPE alone; a blank
-// partition exits 0 with only PART_ENTRY_ fields; an ext4 partition adds TYPE. It
-// also exits 2, silently, for a path with no device node behind it and for a device
-// it could not open or read (util-linux's own source), so exit 2 is believed only
-// for a node proved the kernel's device and proved readable at both ends, where the
-// probes look.
+// MEASURED on util-linux 2.39.3's blkid -p (kernel 7.0, 2026-11-30): a blank drive
+// exits 2 and prints nothing; a partitioned one exits 0 with PTTYPE alone; a blank
+// partition exits 0 with only PART_ENTRY_ fields; an ext4 partition adds TYPE.
+//
+// ITS SILENCE IS NOT BLANKNESS ON ITS OWN: it exits 2, silently, for a path with no
+// device behind it and for a device whose probes could not read, an ext4 device
+// with an I/O error at bytes 4096 to 8191 or a VMFS one at 2 MiB answering exactly
+// as a blank one. So the node is proved the kernel's device first, and blkid runs
+// with libblkid's probe log (LIBBLKID_DEBUG=lowprobe), which says `read failed:
+// Input/output error` and leaves its probing loop with a negative status for a read
+// that failed, wherever the probe read; a log naming a failure, or no log at all,
+// is could not tell.
 func blkid(ctx context.Context, run Runner, name string) (map[string]string, bool, error) {
 	node := filepath.Join(devRoot, name)
 	if err := sameDevice(node, name); err != nil {
 		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
 	}
 
-	if err := readable(node, name); err != nil {
-		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
-	}
+	out, err := run(ctx, "sh", "-c", blkidScript, "sh", node)
+	blank := false
 
-	out, err := run(ctx, "blkid", "-p", "-o", "export", node)
 	if err != nil {
-		if exitStatus(err) == 2 {
-			return map[string]string{}, true, nil
+		if exitStatus(err) != 2 {
+			return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
 		}
 
-		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: %w", name, err)
+		blank = true
 	}
 
 	fields := map[string]string{}
+	logged := false
 
 	scanner := bufio.NewScanner(bytes.NewReader(out))
 	for scanner.Scan() {
-		if key, value, ok := strings.Cut(scanner.Text(), "="); ok {
+		line := scanner.Text()
+
+		if strings.Contains(line, "libblkid:") {
+			logged = true
+
+			if strings.Contains(line, "read failed") || probeFailed.MatchString(line) {
+				return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid's probe failed to read "+
+					"it (%s)", name, strings.TrimSpace(line))
+			}
+
+			continue
+		}
+
+		if key, value, ok := strings.Cut(line, "="); ok {
 			fields[key] = value
 		}
 	}
 
-	return fields, false, scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, false, err
+	}
+
+	if !logged {
+		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid printed no probe log, so "+
+			"whether every probe read cannot be told", name)
+	}
+
+	if blank && len(fields) > 0 {
+		return nil, false, fmt.Errorf("thinpool: what %s holds cannot be told: blkid exited 2 and printed %v", name,
+			fields)
+	}
+
+	return fields, blank, nil
 }
 
-// probeSpan is how much of each end of a device readable reads: every signature
-// blkid probes lives in a drive's first or last MiB (a filesystem's or BlueStore's
-// or LUKS's header, LVM's label, md's 1.1 and 1.2 superblocks and btrfs's in the
-// first; GPT's backup header, md's 0.90 and 1.0 superblocks and ZFS's last labels in
-// the last).
-const probeSpan = 1 << 20
+// blkidScript runs blkid -p on its argument with libblkid's probe log on, the log
+// and the answer on one stream.
+const blkidScript = `LIBBLKID_DEBUG=lowprobe exec blkid -p -o export "$1" 2>&1`
 
-// readable proves a device reads without error across the regions blkid probes.
-//
-// BLKID CANNOT SAY IT COULD NOT READ: an ext4 device with an I/O error at bytes 4096
-// to 8191 made util-linux 2.39.3's blkid -p exit 2 with nothing printed, and wipefs
-// --no-act exit 0 listing nothing, both exactly as for a blank device (measured on
-// kernel 7.0, 2026-11-30, with a device-mapper error target). So the regions are
-// read here, whole, and a failed read is could not tell.
-func readable(node, name string) error {
-	sectors, err := os.ReadFile(filepath.Join(sysfsRoot, "class", "block", name, "size"))
-	if err != nil {
-		return fmt.Errorf("read the size of %s: %w", name, err)
-	}
-
-	n, err := strconv.ParseInt(strings.TrimSpace(string(sectors)), 10, 64)
-	if err != nil || n <= 0 {
-		return fmt.Errorf("%s's size is %q sectors", name, strings.TrimSpace(string(sectors)))
-	}
-
-	size := n * 512
-	span := min(int64(probeSpan), size)
-
-	f, err := os.Open(node)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-
-	buf := make([]byte, span)
-	for _, off := range []int64{0, size - span} {
-		if _, err := f.ReadAt(buf, off); err != nil {
-			return fmt.Errorf("read %s's %d bytes at %d: %w", node, span, off, err)
-		}
-	}
-
-	return nil
-}
+// probeFailed is the probe log's line for a probing loop that ended on an error: a
+// negative status, where 1 is "nothing found" (measured: failed=-25 for an I/O
+// error, failed=1 on every intact device).
+var probeFailed = regexp.MustCompile(`leaving probing loop \(failed=-\d+\)`)
 
 // inUse is every block device mounted (by major:minor, from mountinfo) or used as
 // swap (by kernel name, from /proc/swaps).

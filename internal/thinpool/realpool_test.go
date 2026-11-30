@@ -396,16 +396,16 @@ func TestARealDriveWithAReadErrorIsNotBlank(t *testing.T) {
 		t.Logf("blkid now answers %q, %v; the rule below no longer rests on its silence", out, err)
 	}
 
-	// READ HERE, the device's own reads fail. ProveBlank would refuse a
-	// device-mapper device earlier, as made of other devices, so readable is asked
-	// directly: it is what stands between blkid's silence and a blank drive.
+	// ITS PROBE LOG NAMES THE FAILED READ. ProveBlank would refuse a device-mapper
+	// device earlier, as made of other devices, so blkid is asked directly: it is
+	// what stands between blkid's silence and a blank drive.
 	kname, err := DriveName("/dev/mapper/" + name)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := readable("/dev/"+kname, kname); err == nil || !strings.Contains(err.Error(), "input/output error") {
-		t.Errorf("a device whose superblock region fails to read was read without error: %v", err)
+	if _, blank, err := blkid(t.Context(), execRunner, kname); err == nil || !strings.Contains(err.Error(), "read failed") {
+		t.Errorf("a device whose probe failed to read answered blank %v, %v", blank, err)
 	}
 
 	intact, err := DriveName(fs)
@@ -413,7 +413,7 @@ func TestARealDriveWithAReadErrorIsNotBlank(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := readable(fs, intact); err != nil {
-		t.Errorf("the intact drive beneath it could not be read: %v", err)
+	if fields, _, err := blkid(t.Context(), execRunner, intact); err != nil || fields["TYPE"] != "ext4" {
+		t.Errorf("the intact drive beneath it read as %v, %v", fields, err)
 	}
 }

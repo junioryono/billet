@@ -34,6 +34,10 @@ type machine struct {
 	minor   int
 	size    int64 // what blockdev answers for a drive's size
 	ran     []string
+	// unreadable makes blkid's probe fail to read a device, as it answers one with
+	// an I/O error: exit 2 and silence but for its log; nolog drops the log.
+	unreadable map[string]bool
+	nolog      map[string]bool
 }
 
 func newMachine(t *testing.T) *machine {
@@ -42,7 +46,7 @@ func newMachine(t *testing.T) *machine {
 	root := t.TempDir()
 	m := &machine{t: t, sys: filepath.Join(root, "sys"), proc: filepath.Join(root, "proc"),
 		dev: filepath.Join(root, "dev"), blkid: map[string]string{}, fail: map[string]error{},
-		numbers: map[string]string{}}
+		numbers: map[string]string{}, unreadable: map[string]bool{}, nolog: map[string]bool{}}
 
 	for _, dir := range []string{filepath.Join(m.sys, "class", "block"), filepath.Join(m.sys, "devices"),
 		filepath.Join(m.proc, "self"), m.dev} {
@@ -173,22 +177,36 @@ func (m *machine) run(_ context.Context, bin string, args ...string) ([]byte, er
 		}
 
 		return nil, nil
-	case "blkid":
+	case "sh":
+		if len(args) != 4 || args[1] != blkidScript {
+			return nil, fmt.Errorf("unexpected sh %v", args)
+		}
 	default:
 		return nil, fmt.Errorf("unexpected %s", bin)
 	}
 
+	// blkid with its probe log, as libblkid writes one: a failed read where the
+	// machine says, and otherwise the loop's ordinary ending.
 	name := filepath.Base(args[len(args)-1])
 	if err := m.fail[name]; err != nil {
 		return nil, err
 	}
 
-	out, ok := m.blkid[name]
-	if !ok {
-		return nil, fmt.Errorf("blkid: %w", exitErr(2))
+	log := "4242: libblkid: LOWPROBE: <-- leaving probing loop (failed=1) [SUBLKS idx=78]\n"
+	if m.unreadable[name] {
+		log = "4242: libblkid: LOWPROBE: \tread failed: Input/output error\n" +
+			"4242: libblkid: LOWPROBE: <-- leaving probing loop (failed=-25) [SUBLKS idx=1]\n"
+	}
+	if m.nolog[name] {
+		log = ""
 	}
 
-	return []byte(out), nil
+	out, ok := m.blkid[name]
+	if !ok || m.unreadable[name] {
+		return []byte(log), fmt.Errorf("blkid: %w", exitErr(2))
+	}
+
+	return []byte(log + out), nil
 }
 
 // install points the package at the machine's tables. Not parallel: the roots are
@@ -309,15 +327,13 @@ func TestADriveThatIsNotThePoolsAloneIsRefused(t *testing.T) {
 			}
 		},
 		"the data's node another device": func(m *machine) { m.numbers["nvme1n1p2"] = "8:16" },
-		// BLKID'S EXIT 2 IS ALSO ITS ANSWER FOR A DEVICE IT COULD NOT READ.
-		"the drive unreadable at its end": func(m *machine) {
-			if err := os.Truncate(filepath.Join(m.dev, "nvme1n1"), 4096); err != nil {
-				m.t.Fatal(err)
-			}
-		},
-		"an OSD on the data":       func(m *machine) { m.label("nvme1n1p2", DataLabel, "TYPE=ceph_bluestore\n") },
-		"an LVM group on the data": func(m *machine) { m.label("nvme1n1p2", DataLabel, "TYPE=LVM2_member\n") },
-		"no diskseq":               func(m *machine) { m.remove(filepath.Join(m.sys, "devices", "nvme1n1", "diskseq")) },
+		// BLKID'S SILENCE FOR A READ THAT FAILED, which its probe log names.
+		"the drive's probe failing to read":    func(m *machine) { m.unreadable["nvme1n1"] = true },
+		"the metadata's probe failing to read": func(m *machine) { m.unreadable["nvme1n1p1"] = true },
+		"blkid printing no probe log":          func(m *machine) { m.nolog["nvme1n1"] = true },
+		"an OSD on the data":                   func(m *machine) { m.label("nvme1n1p2", DataLabel, "TYPE=ceph_bluestore\n") },
+		"an LVM group on the data":             func(m *machine) { m.label("nvme1n1p2", DataLabel, "TYPE=LVM2_member\n") },
+		"no diskseq":                           func(m *machine) { m.remove(filepath.Join(m.sys, "devices", "nvme1n1", "diskseq")) },
 		// AN UNREADABLE PARTITION MARKER COULD BE A PARTITION, so the listing refuses.
 		"a partition marker that cannot be read": func(m *machine) {
 			dir := filepath.Join(m.sys, "devices", "nvme1n1", "nvme1n1p3")
@@ -567,5 +583,19 @@ func TestADriveAttachedAgainIsAnotherDrive(t *testing.T) {
 
 	if strings.Contains(strings.Join(m.ran, "\n"), "parted") {
 		t.Error("a drive attached again during its prepare was partitioned")
+	}
+}
+
+// A DRIVE WHOSE PROBE FAILED TO READ IS NEVER BLANK, though blkid says nothing: an
+// init would otherwise erase what it could not read.
+func TestADriveWhoseProbeFailedIsNotBlank(t *testing.T) {
+	m := newMachine(t)
+	m.disk("nvme2n1")
+	m.unreadable["nvme2n1"] = true
+	m.install()
+
+	if _, err := ProveBlank(t.Context(), m.run, filepath.Join(m.dev, "nvme2n1")); err == nil ||
+		!strings.Contains(err.Error(), "read failed") {
+		t.Errorf("a drive whose probe failed to read answered %v", err)
 	}
 }
