@@ -170,6 +170,8 @@ func TestADeploymentsOwnTokenSourceRetriesOnlyWhatGitHubCouldNotAnswer(t *testin
 			waited: []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second}},
 		"a 429 naming its wait": {statuses: []int{http.StatusTooManyRequests}, retryAfter: "7", asked: 2,
 			minted: true, waited: []time.Duration{7 * time.Second}},
+		"a 502 naming a wait keeps its own schedule": {statuses: []int{http.StatusBadGateway}, retryAfter: "7",
+			asked: 2, minted: true, waited: []time.Duration{time.Second}},
 		"a 503 naming a wait past the bound": {statuses: []int{http.StatusServiceUnavailable}, retryAfter: "3600",
 			asked: 2, minted: true, waited: []time.Duration{tokenRetryAfterMost}},
 	} {

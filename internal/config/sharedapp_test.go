@@ -106,6 +106,11 @@ func TestAnAppIsSharedOnlyBetweenRepositoriesOfOneOwner(t *testing.T) {
 			want:  "targets[gadgets].app_id is written beside app",
 		},
 		{
+			name:  "installation id beside app",
+			entry: gadgetsSharing + "    installation_id: 67890\n",
+			want:  "targets[gadgets].installation_id is written beside app",
+		},
+		{
 			name:  "key path beside app",
 			entry: gadgetsSharing + "    private_key_path: /etc/billet/app.pem\n",
 			want:  "targets[gadgets].private_key_path is written beside app",

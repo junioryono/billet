@@ -2,12 +2,15 @@ package setup
 
 import (
 	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -47,7 +50,6 @@ github:
   private_key_path: ` + f.keyPath + `
 tiers:
   - label: plain
-    target: default
     provider: docker
     trust: untrusted
     vcpu: 2
@@ -75,12 +77,17 @@ type installations struct {
 	ids    map[string]int64
 	misses map[string]int
 	asked  map[string]int
+	// issuers is the App each repository was asked about as, from the JWT's iss.
+	issuers map[string][]string
+	// answers replaces a repository's whole answer, for a case about its content.
+	answers map[string]string
 }
 
 func serveInstallations(t *testing.T, ids map[string]int64, misses map[string]int) *installations {
 	t.Helper()
 
-	inst := &installations{ids: ids, misses: misses, asked: map[string]int{}}
+	inst := &installations{ids: ids, misses: misses, asked: map[string]int{}, issuers: map[string][]string{},
+		answers: map[string]string{}}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		repository, ok := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/repos/"), "/installation")
@@ -93,12 +100,20 @@ func serveInstallations(t *testing.T, ids map[string]int64, misses map[string]in
 
 		inst.mu.Lock()
 		inst.asked[repository]++
+		inst.issuers[repository] = append(inst.issuers[repository], jwtIssuer(t, r.Header.Get("Authorization")))
 		id, known := inst.ids[repository]
 		missed := inst.asked[repository] <= inst.misses[repository]
+		answer, replaced := inst.answers[repository]
 		inst.mu.Unlock()
 
 		if !known || missed {
 			http.NotFound(w, r)
+
+			return
+		}
+
+		if replaced {
+			_, _ = fmt.Fprint(w, answer)
 
 			return
 		}
@@ -121,6 +136,50 @@ func (i *installations) askedOf(repository string) int {
 	defer i.mu.Unlock()
 
 	return i.asked[repository]
+}
+
+func (i *installations) issuersOf(repository string) []string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	return slices.Clone(i.issuers[repository])
+}
+
+// answer replaces a repository's whole answer.
+func (i *installations) answer(repository, body string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	i.answers[repository] = body
+}
+
+// jwtIssuer is the `iss` of the App JWT a bearer header carries, read without
+// verifying it: the fake proves which App billet asked as, not GitHub's auth.
+func jwtIssuer(t *testing.T, authorization string) string {
+	t.Helper()
+
+	parts := strings.Split(strings.TrimPrefix(authorization, "Bearer "), ".")
+	if len(parts) != 3 {
+		t.Errorf("a request carried no App JWT: %q", authorization)
+
+		return ""
+	}
+
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		t.Errorf("decode the JWT's claims: %v", err)
+
+		return ""
+	}
+
+	var claims struct {
+		Issuer any `json:"iss"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Errorf("parse the JWT's claims: %v", err)
+	}
+
+	return fmt.Sprint(claims.Issuer)
 }
 
 func shareEnv() (cli.Env, *bytes.Buffer) {
@@ -174,6 +233,14 @@ func TestCreateSharesTheOwnersAppForAFurtherRepository(t *testing.T) {
 				t.Errorf("GitHub was asked about acme/gadgets %d times, want %d", got, misses+1)
 			}
 
+			// AS THE HOLDER'S APP: every read of the new repository's installation is
+			// signed with the holder's app_id.
+			for _, issuer := range inst.issuersOf("acme/gadgets") {
+				if issuer != "4242" {
+					t.Errorf("acme/gadgets was asked about as App %s, want the holder's, 4242", issuer)
+				}
+			}
+
 			if misses > 0 && !strings.Contains(out.String(), "/settings/installations/99") {
 				t.Errorf("the operator was not sent to the installation's page:\n%s", out)
 			}
@@ -183,22 +250,15 @@ func TestCreateSharesTheOwnersAppForAFurtherRepository(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// The tier needs a target once there are two, which an operator adds
-			// with the tier that runs the new repository's jobs.
-			loadable := strings.Replace(string(body), "  - label: plain\n    target: default\n",
-				"  - label: plain\n    target: gadgets\n", 1)
-
-			if loadable == string(body) {
-				t.Fatalf("the written config's tier changed shape:\n%s", body)
-			}
-
-			if err := os.WriteFile(f.cfgPath, []byte(loadable), 0o600); err != nil {
-				t.Fatal(err)
-			}
-
+			// AS WRITTEN: the tier that named no target belonged to the only one, and
+			// is written naming it, so the second target leaves the file loadable.
 			cfg, err := config.Load(f.cfgPath)
 			if err != nil {
 				t.Fatalf("the written config does not load: %v\n%s", err, body)
+			}
+
+			if tier, ok := cfg.TierByLabel("plain"); !ok || tier.Target != config.DefaultTargetName {
+				t.Errorf("the existing tier now belongs to %+v, want the target it had", tier)
 			}
 
 			sharer, ok := cfg.GitHubTarget("gadgets")
@@ -213,29 +273,52 @@ func TestCreateSharesTheOwnersAppForAFurtherRepository(t *testing.T) {
 // What GitHub says decides: a repository in another installation, or an
 // installation that never reports it, leaves the config as it was.
 func TestASharedRepositoryOutsideTheAppsInstallationIsRefused(t *testing.T) {
-	f := newShareFixture(t, "")
-	serveInstallations(t, map[string]int64{"acme/widgets": 99, "acme/gadgets": 100}, nil)
-	stubOnboard(t, testKey(t), errors.New("the share path created an App"))
-	env, out := shareEnv()
+	for name, tc := range map[string]struct {
+		answer string
+		refuse string
+	}{
+		"another installation": {
+			answer: `{"id": 100, "permissions": {"metadata": "read", "administration": "write"}}`,
+			refuse: "through installation 100",
+		},
+		"a suspended installation": {
+			answer: `{"id": 99, "suspended_at": "2026-11-30T00:00:00Z",
+				"permissions": {"metadata": "read", "administration": "write"}}`,
+			refuse: "SUSPENDED",
+		},
+		"a permission billet never asked for": {
+			answer: `{"id": 99, "permissions": {"metadata": "read", "administration": "write",
+				"contents": "read"}}`,
+			refuse: "permissions differ from what billet requested",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newShareFixture(t, "")
+			inst := serveInstallations(t, map[string]int64{"acme/widgets": 99, "acme/gadgets": 99}, nil)
+			inst.answer("acme/gadgets", tc.answer)
+			stubOnboard(t, testKey(t), errors.New("the share path created an App"))
+			env, out := shareEnv()
 
-	before, err := os.ReadFile(f.cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+			before, err := os.ReadFile(f.cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	err = GitHubAppCreate(t.Context(), env, []string{"--config", f.cfgPath, "--repository", "acme/gadgets",
-		"--target", "gadgets", "--no-browser"})
-	if err == nil || !strings.Contains(err.Error(), "through installation 100") {
-		t.Fatalf("github-app create: %v, want the other installation named\n%s", err, out)
-	}
+			err = GitHubAppCreate(t.Context(), env, []string{"--config", f.cfgPath, "--repository", "acme/gadgets",
+				"--target", "gadgets", "--no-browser"})
+			if err == nil || !strings.Contains(err.Error(), tc.refuse) {
+				t.Fatalf("github-app create: %v, want %q\n%s", err, tc.refuse, out)
+			}
 
-	after, err := os.ReadFile(f.cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+			after, err := os.ReadFile(f.cfgPath)
+			if err != nil {
+				t.Fatal(err)
+			}
 
-	if !bytes.Equal(before, after) {
-		t.Errorf("the config changed on a refused share:\n%s", after)
+			if !bytes.Equal(before, after) {
+				t.Errorf("the config changed on a refused share:\n%s", after)
+			}
+		})
 	}
 }
 
@@ -260,8 +343,18 @@ func TestTheAppToShareIsNamedWhenThereAreSeveral(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if err := os.WriteFile(f.cfgPath, append(body, []byte(tools+toolsKey+"\n")...), 0o600); err != nil {
+		// TWO TARGETS, so the tier names its own.
+		pinned := strings.Replace(string(body), "  - label: plain\n", "  - label: plain\n    target: default\n", 1)
+		if pinned == string(body) {
+			t.Fatal("the fixture's tier has changed, so this case patches nothing")
+		}
+
+		if err := os.WriteFile(f.cfgPath, []byte(pinned+tools+toolsKey+"\n"), 0o600); err != nil {
 			t.Fatal(err)
+		}
+
+		if _, err := config.Load(f.cfgPath); err != nil {
+			t.Fatalf("the fixture does not load: %v", err)
 		}
 
 		return f
@@ -283,7 +376,7 @@ func TestTheAppToShareIsNamedWhenThereAreSeveral(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := fixture(t)
-			serveInstallations(t, map[string]int64{"acme/widgets": 99, "acme/tools": 88, "acme/gadgets": 88}, nil)
+			inst := serveInstallations(t, map[string]int64{"acme/widgets": 99, "acme/tools": 88, "acme/gadgets": 88}, nil)
 			onboarded := stubOnboard(t, testKey(t), errors.New("the share path created an App"))
 			env, out := shareEnv()
 
@@ -299,6 +392,10 @@ func TestTheAppToShareIsNamedWhenThereAreSeveral(t *testing.T) {
 			if tc.refuse != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.refuse) {
 					t.Fatalf("github-app create: %v, want %q\n%s", err, tc.refuse, out)
+				}
+
+				if got := inst.askedOf("acme/tools") + inst.askedOf("acme/gadgets"); got != 0 {
+					t.Errorf("a refused share asked GitHub %d times before refusing", got)
 				}
 
 				return
@@ -317,6 +414,11 @@ func TestTheAppToShareIsNamedWhenThereAreSeveral(t *testing.T) {
 			if !ok || got.App != tc.holder || got.AppID != 0 {
 				t.Errorf("the entry written is %+v, want app %s and no identity of its own", got, tc.holder)
 			}
+
+			if issuers := inst.issuersOf("acme/gadgets"); len(issuers) == 0 || slices.ContainsFunc(issuers,
+				func(issuer string) bool { return issuer != "777" }) {
+				t.Errorf("acme/gadgets was asked about as %v, want tools' App, 777, every time", issuers)
+			}
 		})
 	}
 }
@@ -330,9 +432,17 @@ func TestCreateSharesOnlyWhereItShould(t *testing.T) {
 		args    []string
 		created bool
 		refuse  string
+		// says is what the run must have told the operator before the App exists.
+		says string
 	}{
 		"--new-app": {
 			args: []string{"--repository", "acme/gadgets", "--target", "gadgets", "--new-app"}, created: true,
+		},
+		"--new-app over a sharer": {
+			extra:   "targets:\n  - name: gadgets\n    repository: acme/gadgets\n    app: default\n",
+			args:    []string{"--repository", "acme/gadgets", "--target", "gadgets", "--new-app"},
+			created: true,
+			says:    "serves target gadgets with target default's App. Finishing this gives it a new App of its own",
 		},
 		"another owner": {
 			args: []string{"--repository", "someone/gadgets", "--target", "gadgets"}, created: true,
@@ -345,6 +455,23 @@ func TestCreateSharesOnlyWhereItShould(t *testing.T) {
 		},
 		"--app on an organization": {
 			args: []string{"--org", "acme", "--target", "org", "--app", "default"}, refuse: "organization target",
+		},
+		"replacing an App another target shares": {
+			extra:  "targets:\n  - name: gadgets\n    repository: acme/gadgets\n    app: default\n",
+			args:   []string{"--repository", "acme/widgets"},
+			refuse: "target default's App also serves gadgets",
+		},
+		"moving a sharer to another App": {
+			extra: "targets:\n  - name: tools\n    repository: acme/tools\n    app_id: 777\n" +
+				"    installation_id: 88\n    private_key_path: /etc/billet/app-tools.pem\n" +
+				"  - name: gadgets\n    repository: acme/gadgets\n    app: default\n",
+			args:   []string{"--repository", "acme/gadgets", "--target", "gadgets", "--app", "tools"},
+			refuse: "already shares target default's App",
+		},
+		"targets it cannot read": {
+			extra:  "targets:\n  - name: gadgets\n    repository: acme/gadgets\n    app_id: pending\n",
+			args:   []string{"--repository", "acme/gadgets", "--target", "gadgets"},
+			refuse: "read its targets",
 		},
 		"an entry with an App of its own": {
 			extra: "targets:\n  - name: gadgets\n    repository: acme/gadgets\n    app_id: 5\n" +
@@ -388,12 +515,20 @@ func TestCreateSharesOnlyWhereItShould(t *testing.T) {
 					t.Errorf("a run creating an App asked GitHub about a shared installation %d times", got)
 				}
 
+				if !strings.Contains(out.String(), tc.says) {
+					t.Errorf("the run did not say %q before creating the App:\n%s", tc.says, out)
+				}
+
 				return
 			}
 
 			if *onboarded != 0 || err == nil || !strings.Contains(err.Error(), tc.refuse) {
 				t.Errorf("onboarded %d times with %v, want %q refused before anything\n%s", *onboarded, err,
 					tc.refuse, out)
+			}
+
+			if got := inst.askedOf("acme/widgets") + inst.askedOf("acme/gadgets"); got != 0 {
+				t.Errorf("a refused run asked GitHub %d times before refusing", got)
 			}
 		})
 	}
@@ -434,5 +569,37 @@ targets:
 		filepath.Join(dir, "unread.pem")})
 	if err == nil || !strings.Contains(err.Error(), "publish that App's key with --target default") {
 		t.Errorf("store-key: %v, want the holder named\n%s", err, out)
+	}
+}
+
+// THE TWO SPELLINGS NEVER SHARE AN ENTRY: an App of its own written over a sharer
+// drops its `app`, and a share written over an entry drops the identity, either
+// way readable back as exactly what was written.
+func TestAnEntryHoldsAnAppOrNamesOneNeverBoth(t *testing.T) {
+	const sharing = "github: {repository: acme/widgets, app_id: 1, installation_id: 2}\n" +
+		"targets:\n  - name: gadgets\n    repository: acme/gadgets\n    app: default\n"
+
+	own := GitHubBlock{Target: "gadgets", Repository: "acme/gadgets", AppID: 7, InstallationID: 8,
+		PrivateKeyPath: "/etc/billet/app-private-key-gadgets.pem"}
+
+	rendered, err := renderIdentity([]byte(sharing), own)
+	if err != nil {
+		t.Fatalf("render an App of its own over a sharer: %v", err)
+	}
+
+	if strings.Contains(string(rendered), "app: default") {
+		t.Errorf("the entry kept its `app` beside an App of its own:\n%s", rendered)
+	}
+
+	shared := GitHubBlock{Target: "gadgets", Repository: "acme/gadgets", App: config.DefaultTargetName}
+
+	back, err := renderIdentity(rendered, shared)
+	if err != nil {
+		t.Fatalf("render a share over an App of its own: %v", err)
+	}
+
+	got, keyPath, ok := existingIdentity(back, "gadgets")
+	if !ok || got.App != config.DefaultTargetName || got.AppID != 0 || got.InstallationID != 0 || keyPath != "" {
+		t.Errorf("the shared entry reads back as %+v (key %q), want the App named and no identity", got, keyPath)
 	}
 }

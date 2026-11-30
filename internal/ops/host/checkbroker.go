@@ -30,6 +30,14 @@ func checkPolicyClient(ctx context.Context, cfg *config.Config, target config.Gi
 		return nil, err
 	}
 
+	// A REPOSITORY TARGET ASKS WITH THE TOKENS THE CONTROL PLANE MINTS FOR IT, so
+	// what the check proves is what the server will hold.
+	if target.IsRepository() {
+		return github.NewRunnerGroupPolicyClientWith(app.GitHubAPIBase, app.GitHubTargetOf(target), target.AppID,
+			target.InstallationID, github.NewAppKeyTokens(app.GitHubAPIBase, target.AppID, target.InstallationID,
+				key, app.KeyTokenScope(cfg, target))), nil
+	}
+
 	return github.NewRunnerGroupPolicyClientAt(app.GitHubAPIBase, app.GitHubTargetOf(target), target.AppID,
 		target.InstallationID, key), nil
 }

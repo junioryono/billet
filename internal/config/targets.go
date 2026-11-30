@@ -167,11 +167,7 @@ func targetOf(name string, g *GitHubConfig) GitHubTarget {
 // appHolderOf finds the block a sharing entry's `app` names, when that block
 // holds an App of its own: never the entry itself and never another sharer, so
 // a reference resolves in one step or not at all.
-func (c *Config) appHolderOf(name, app string) (GitHubTarget, bool) {
-	if app == name {
-		return GitHubTarget{}, false
-	}
-
+func (c *Config) appHolderOf(app string) (GitHubTarget, bool) {
 	if app == DefaultTargetName {
 		if c.GitHub == nil || c.GitHub.App != "" {
 			return GitHubTarget{}, false
@@ -211,7 +207,7 @@ func (c *Config) GitHubTargets() []GitHubTarget {
 		t := targetOf(c.Targets[i].Name, &c.Targets[i])
 
 		if app := c.Targets[i].App; app != "" {
-			if holder, ok := c.appHolderOf(t.Name, app); ok {
+			if holder, ok := c.appHolderOf(app); ok {
 				t.AppID = holder.AppID
 				t.ClientID = holder.ClientID
 				t.InstallationID = holder.InstallationID
@@ -582,8 +578,9 @@ func (c *Config) validateTargets() []error {
 // target's App holds the repository permission set; so the entry and the App's
 // holder are both repositories of one owner, compared as GitHub compares logins,
 // without case. The App's identity is written once, on its holder: the same
-// fields here would be two spellings of it, which this package refuses wherever
-// it finds them.
+// fields beside `app` would be two spellings of it, and are refused. (Two entries
+// that each write one App's identity in full still load, as they did before
+// `app` existed; they are two Apps to every reader, and `app` is how one is said.)
 func (c *Config) validateAppSharing(where string, g *GitHubConfig) []error {
 	var errs []error
 
@@ -602,7 +599,7 @@ func (c *Config) validateAppSharing(where string, g *GitHubConfig) []error {
 		}
 	}
 
-	holder, ok := c.appHolderOf(g.Name, g.App)
+	holder, ok := c.appHolderOf(g.App)
 	if !ok {
 		return append(errs, fmt.Errorf("%s.app names %q, which is not another target of this config "+
 			"holding an App of its own; name the github block (%q) or the targets entry whose app_id, "+

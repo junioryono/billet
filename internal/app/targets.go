@@ -42,7 +42,8 @@ func ActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 // AppActionsAccessOf is how much of the `actions` permission the INSTALLATION a
 // target's App is installed as must hold: the most any target that App serves
 // needs, because one installation is one grant. A token's own need is
-// ActionsAccessOf; what verifies an installation asks this.
+// ActionsAccessOf, which KeyTokenScope holds a shared App's tokens to; what
+// verifies an installation asks this.
 func AppActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 	most := ActionsAccessOf(cfg, name)
 
@@ -51,6 +52,28 @@ func AppActionsAccessOf(cfg *config.Config, name string) github.ActionsAccess {
 	}
 
 	return most
+}
+
+// KeyTokenScope is what a token billet mints with the key for a target asks for:
+// a repository target's one repository, and, where the App's installation holds
+// `actions: write` for another target's re-runs and this target does not re-run,
+// billet's permissions with `actions: read`.
+//
+// READ, NOT NONE, AND ONLY THEN. The installation was verified to hold exactly
+// write there, so asking read is a narrowing GitHub grants; a deployment reads
+// GitHub's job records with it whether or not a tier asked. Anywhere else the
+// permissions stay the installation's, because asking for one the installation
+// lacks fails the mint, and an `actions: read` billet tolerates on an App is not
+// one any config asks for.
+func KeyTokenScope(cfg *config.Config, target config.GitHubTarget) github.TokenScope {
+	scope := github.RepositoryScope(GitHubTargetOf(target))
+
+	if target.IsRepository() && AppActionsAccessOf(cfg, target.Name) == github.ActionsWrite &&
+		ActionsAccessOf(cfg, target.Name) < github.ActionsWrite {
+		scope.Permissions = github.Permissions(github.ScopeRepository, github.ActionsRead)
+	}
+
+	return scope
 }
 
 // describeGitHubTarget names a target the way an operator reads it: its scope and
@@ -153,7 +176,7 @@ func NewScaleSetClientFor(ctx context.Context, cfg *config.Config, target config
 			APIURL:         GitHubAPIBase,
 			InstallationID: target.InstallationID,
 			Tokens: github.NewAppKeyTokens(GitHubAPIBase, target.AppID, target.InstallationID, key,
-				github.RepositoryScope(GitHubTargetOf(target))),
+				KeyTokenScope(cfg, target)),
 			AppID: target.AppID,
 		}, slog.Default())
 		if err != nil {

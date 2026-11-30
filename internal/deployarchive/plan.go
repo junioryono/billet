@@ -414,8 +414,11 @@ func (p *Plan) checkConfigNamesEveryTarget() {
 
 		// A KEY OF ITS OWN THE CONFIG NO LONGER GIVES IT is a key with nowhere to
 		// go: the config serves this target with another target's App, and
-		// installing it anywhere would leave a credential nothing reads.
-		if configured.SharesAppOf != "" {
+		// installing it anywhere would leave a credential nothing reads. Only a key
+		// the archive carries: one a broker held lists the target with none, and is
+		// held to its identity below like any other.
+		_, carried := p.Archive.Entry(EntryAppKeyFor(archived.Name))
+		if configured.SharesAppOf != "" && carried {
 			p.refuse(lifeops.Refusal{
 				What: fmt.Sprintf("this backup carries an App key of its own for target %q (%s), and %s "+
 					"serves that target with target %q's App", archived.Name, archived.GitHubIdentity,

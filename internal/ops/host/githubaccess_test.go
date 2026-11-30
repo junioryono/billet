@@ -270,3 +270,41 @@ func TestAVerifiedRepositoryAppIsClearedWhateverItsClientId(t *testing.T) {
 			"scale-set client never signs with:\n%v", got)
 	}
 }
+
+// ONE INSTALLATION IS ONE GRANT: an App whose sharer re-runs jobs holds
+// `actions: write`, and the holder, which re-runs nothing, is verified for what
+// the installation must hold rather than refused for a write it never asked for.
+func TestASharedAppIsVerifiedForWhatEveryTargetItServesNeeds(t *testing.T) {
+	asked := map[string]int{}
+
+	pointGitHubAt(t, func(w http.ResponseWriter, r *http.Request) {
+		asked[r.URL.Path]++
+
+		switch r.URL.Path {
+		case "/repos/acme/widgets/installation", "/repos/acme/gadgets/installation":
+			_, _ = fmt.Fprint(w, `{"id": 42, "permissions": {"metadata": "read", "administration": "write",
+				"actions": "write"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	cfg := githubAccessConfig(t)
+	cfg.GitHub.Org, cfg.GitHub.Repository = "", "acme/widgets"
+	cfg.Targets = []config.GitHubConfig{{Name: "gadgets", Repository: "acme/gadgets", App: config.DefaultTargetName}}
+	cfg.Tiers = append(cfg.Tiers, config.Tier{Label: "rerun", Target: "gadgets",
+		Retry: &config.TierRetry{Disrupted: 1}})
+
+	got := ExplainGitHubAccess(t.Context(), cfg, errStartupFailure)
+
+	keepsTheFailure(t, got)
+
+	text := got.Error()
+	if strings.Count(text, "not the problem") != 2 || strings.Contains(text, "never requested") {
+		t.Errorf("both repositories of one App were not cleared for the grant its sharer needs:\n%v", got)
+	}
+
+	if asked["/repos/acme/widgets/installation"] == 0 || asked["/repos/acme/gadgets/installation"] == 0 {
+		t.Errorf("each repository was not verified on its own: %v", asked)
+	}
+}

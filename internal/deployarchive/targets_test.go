@@ -352,7 +352,8 @@ func TestAKeyOfItsOwnForATargetTheConfigSharesIsRefused(t *testing.T) {
 		t.Fatalf("PlanRestore: %v", err)
 	}
 
-	if !refusedWith(plan, `serves that target with target "default"'s App`) {
+	// ONE REFUSAL: a key with nowhere to go is not also planned at no path.
+	if !refusedWith(plan, `serves that target with target "default"'s App`) || len(plan.Refusals) != 1 {
 		t.Errorf("refusals: %+v", plan.Refusals)
 	}
 }

@@ -30,6 +30,51 @@ var shareInstallPoll = 3 * time.Second
 // config holds several such Apps, --app names one; guessing between credentials
 // is the mistake the flag exists to make impossible.
 func decideShare(plan configEdit, identity GitHubBlock, named string, newApp bool) (string, error) {
+	// AN UNREADABLE SET OF TARGETS DECIDES NOTHING. Read as none, it would send the
+	// run on to create an App, which spends a key GitHub issues once.
+	var blocks []targetBlock
+
+	if plan.path != "" {
+		read, err := readTargetBlocks(plan.body)
+		if err != nil {
+			return "", fmt.Errorf("%s: read its targets to decide whether an App it holds serves %s: %w",
+				plan.path, identity.Repository, err)
+		}
+
+		blocks = read
+	}
+
+	holder, err := chooseHolder(plan, identity, blocks, named, newApp)
+	if err != nil {
+		return "", err
+	}
+
+	switch {
+	// AN APP OTHER TARGETS SHARE IS NOT REPLACED HERE: they would resolve to the new
+	// App, which is installed on none of their repositories, and every one of them
+	// would fail its first registration.
+	case holder == "":
+		if sharers := sharersOf(blocks, identity.targetName()); len(sharers) > 0 {
+			return "", fmt.Errorf("target %s's App also serves %s (app: %s), and a new App for %s would be "+
+				"installed on none of their repositories. Move them first: remove their `app:` and give each an "+
+				"App, or share another, then run this again", identity.targetName(), strings.Join(sharers, ", "),
+				identity.targetName(), identity.targetName())
+		}
+
+	// A TARGET ALREADY SHARING ONE APP IS NOT MOVED ONTO ANOTHER: the installation
+	// it leaves was verified for its needs and the one it joins was not.
+	case plan.hasApp && plan.existing.App != "" && plan.existing.App != holder:
+		return "", fmt.Errorf("target %s already shares target %s's App; remove its `app:` and run this "+
+			"again to move it to target %s's", identity.targetName(), plan.existing.App, holder)
+	}
+
+	return holder, nil
+}
+
+// chooseHolder is decideShare's choice between sharing a candidate's App and
+// creating one, before the checks that hold either way.
+func chooseHolder(plan configEdit, identity GitHubBlock, blocks []targetBlock, named string, newApp bool,
+) (string, error) {
 	if newApp {
 		return "", nil
 	}
@@ -51,7 +96,7 @@ func decideShare(plan configEdit, identity GitHubBlock, named string, newApp boo
 		return "", nil
 	}
 
-	candidates := shareCandidates(plan.body, identity)
+	candidates := shareCandidates(blocks, identity)
 
 	// AN ENTRY THAT ALREADY HOLDS AN APP OF ITS OWN is not quietly moved onto
 	// another: its key would stay on disk, named by nothing, while its App stayed
@@ -99,10 +144,15 @@ func (b GitHubBlock) owner() string {
 	return owner
 }
 
-// shareCandidates is every target of a config holding an App of its own for a
-// repository of the new one's owner, other than the target being written, read
-// leniently and in config order.
-func shareCandidates(raw []byte, identity GitHubBlock) []string {
+// targetBlock is one target's identity as a config not yet valid writes it.
+type targetBlock struct {
+	name string
+	doc  identityDoc
+}
+
+// readTargetBlocks reads the github block and every targets entry leniently, in
+// config order. A config that does not decode is an error, never no targets.
+func readTargetBlocks(raw []byte) ([]targetBlock, error) {
 	var doc struct {
 		GitHub  identityDoc `yaml:"github"`
 		Targets []struct {
@@ -111,21 +161,33 @@ func shareCandidates(raw []byte, identity GitHubBlock) []string {
 		} `yaml:"targets"`
 	}
 	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return nil
+		return nil, err
 	}
 
-	blocks := []struct {
-		name string
-		doc  identityDoc
-	}{{config.DefaultTargetName, doc.GitHub}}
-
+	blocks := []targetBlock{{config.DefaultTargetName, doc.GitHub}}
 	for _, entry := range doc.Targets {
-		blocks = append(blocks, struct {
-			name string
-			doc  identityDoc
-		}{entry.Name, entry.identityDoc})
+		blocks = append(blocks, targetBlock{entry.Name, entry.identityDoc})
 	}
 
+	return blocks, nil
+}
+
+// sharersOf names every target whose `app` is the named one.
+func sharersOf(blocks []targetBlock, holder string) []string {
+	var out []string
+
+	for _, block := range blocks {
+		if block.doc.App == holder && block.name != holder {
+			out = append(out, block.name)
+		}
+	}
+
+	return out
+}
+
+// shareCandidates is every target holding an App of its own for a repository of
+// the new one's owner, other than the target being written, in config order.
+func shareCandidates(blocks []targetBlock, identity GitHubBlock) []string {
 	var out []string
 
 	for _, block := range blocks {
@@ -187,8 +249,11 @@ func shareApp(ctx context.Context, env cli.Env, plan configEdit, identity GitHub
 
 	shared := GitHubBlock{Target: identity.Target, Repository: identity.Repository, App: holderName}
 
-	if _, err := renderIdentity(plan.body, shared); err != nil {
-		return fmt.Errorf("%s cannot take the targets entry: %w", plan.path, err)
+	// THE WHOLE EDIT, RENDERED AND LOADED BEFORE ANYTHING IS ASKED OF GITHUB, so a
+	// config this run would leave unloadable is refused while it is untouched.
+	rendered, proposed, err := renderShare(plan, shared, cfg)
+	if err != nil {
+		return err
 	}
 
 	key, err := app.ResolveAppKey(ctx, cfg, holder)
@@ -197,8 +262,9 @@ func shareApp(ctx context.Context, env cli.Env, plan configEdit, identity GitHub
 	}
 
 	// THE INSTALLATION IS ONE GRANT, so it is held to what every target it will
-	// serve needs, as `billet check` holds it.
-	actions := app.AppActionsAccessOf(cfg, holderName)
+	// serve needs, as `billet check` holds it: the new one's included, which is
+	// why this asks the config as it will be.
+	actions := app.AppActionsAccessOf(proposed, holderName)
 
 	held, err := github.VerifyAppAt(ctx, nil, app.GitHubAPIBase, holder.AppID, key,
 		app.GitHubTargetOf(holder), holder.InstallationID, actions)
@@ -244,11 +310,6 @@ func shareApp(ctx context.Context, env cli.Env, plan configEdit, identity GitHub
 			inst.ID, strings.Join(problems, "\n  "))
 	}
 
-	rendered, err := renderIdentity(plan.body, shared)
-	if err != nil {
-		return fmt.Errorf("%s cannot take the targets entry: %w", plan.path, err)
-	}
-
 	if err := ReplaceConfig(env, plan.path, plan.body, rendered); err != nil {
 		return err
 	}
@@ -259,6 +320,74 @@ func shareApp(ctx context.Context, env cli.Env, plan configEdit, identity GitHub
 	fmt.Fprintf(env.Stdout, "\nThen run: billet check --config %s\n", plan.path)
 
 	return nil
+}
+
+// renderShare is the config as the share leaves it, and that config loaded.
+//
+// A TIER THAT NAMED NO TARGET BELONGED TO THE ONLY ONE, and the second target this
+// adds would leave it naming none of two, which config refuses; so each such tier
+// is written with the target it already had, which is what a load made of it.
+func renderShare(plan configEdit, shared GitHubBlock, cfg *config.Config) ([]byte, *config.Config, error) {
+	rendered, err := renderIdentity(plan.body, shared)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s cannot take the targets entry: %w", plan.path, err)
+	}
+
+	if targets := cfg.GitHubTargets(); len(targets) == 1 {
+		rendered, err = pinTiersTo(rendered, targets[0].Name)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: name its tiers' target: %w", plan.path, err)
+		}
+	}
+
+	proposed, err := config.Parse(plan.path, rendered)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s would not load with targets[%s] added, so it was not changed: %w",
+			plan.path, shared.targetName(), err)
+	}
+
+	return rendered, proposed, nil
+}
+
+// pinTiersTo writes `target: name` on every tier that names neither a target nor
+// a set of them.
+func pinTiersTo(raw []byte, name string) ([]byte, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse: %w", err)
+	}
+
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 || doc.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("the config is not a mapping")
+	}
+
+	root := doc.Content[0]
+
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if !IsKey(root.Content[i], "tiers") || root.Content[i+1].Kind != yaml.SequenceNode {
+			continue
+		}
+
+		for _, tier := range root.Content[i+1].Content {
+			if tier.Kind != yaml.MappingNode {
+				continue
+			}
+
+			named := false
+
+			for j := 0; j+1 < len(tier.Content); j += 2 {
+				if IsKey(tier.Content[j], "target") || IsKey(tier.Content[j], "targets") {
+					named = true
+				}
+			}
+
+			if !named {
+				SetScalar(tier, "target", name)
+			}
+		}
+	}
+
+	return encodeConfig(&doc)
 }
 
 // waitForSharedRepository sends the operator to the installation's settings page

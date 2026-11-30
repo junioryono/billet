@@ -203,3 +203,42 @@ func TestAHostOnABrokerTakesNoKeyFromAnOlderArchive(t *testing.T) {
 		}
 	}
 }
+
+// A BROKER'S ARCHIVE LISTS A FURTHER TARGET WITH NO KEY, so a config that now serves
+// that target with another target's App takes nothing from it and is held to the
+// identity alone; refusing it as a key with nowhere to go would refuse a key that
+// is not there.
+func TestABrokersKeylessTargetMayBeSharedOnRestore(t *testing.T) {
+	d := newDeployment(t)
+	dest := filepath.Join(t.TempDir(), "archive")
+
+	if _, err := Write(t.Context(), BackupRequest{
+		Dest: dest, StateDir: d.stateDir, ConfigPath: d.configPath, DeploymentID: d.id, GitHub: d.github,
+		KeysWithBroker: true, Targets: []TargetKey{{Name: "personal", GitHub: personal}},
+		ConfigBody:     []byte("server: {}\n"),
+		ExternalLedger: &ExternalLedger{Backend: "postgres", DSNEnv: "BILLET_STATE_DSN"},
+		Now:            nowStub, Hostname: "test-host",
+	}); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	a, err := Open(t.Context(), dest)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	onBroker := externalTarget(t, true)
+	onBroker.GitHub = a.Manifest.GitHub
+	onBroker.AppKeyPath = ""
+	onBroker.KeysWithBroker = true
+	onBroker.Targets = []TargetPath{{Name: "personal", GitHub: personal, SharesAppOf: "default"}}
+
+	p, err := PlanRestore(t.Context(), a, onBroker)
+	if err != nil {
+		t.Fatalf("PlanRestore: %v", err)
+	}
+
+	if len(p.Refusals) != 0 {
+		t.Errorf("a keyless target the config shares was refused: %+v", p.Refusals)
+	}
+}
