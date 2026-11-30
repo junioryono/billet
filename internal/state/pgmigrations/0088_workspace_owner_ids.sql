@@ -1,6 +1,6 @@
--- migration 87: workspace_owner_ids, for PostgreSQL
+-- migration 88: workspace_owner_ids, for PostgreSQL
 --
--- The twin of migrations/0087_workspace_owner_ids.sql, which says why. Everything
+-- The twin of migrations/0088_workspace_owner_ids.sql, which says why. Everything
 -- between the markers below is PUBLISHED BYTES; the prose is not. Reformat one tab
 -- and every ledger that applied this migration refuses to open.
 

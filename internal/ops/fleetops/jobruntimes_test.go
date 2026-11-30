@@ -11,6 +11,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/state"
 )
 
@@ -269,9 +270,13 @@ func TestJobsShowSaysWhyAJobWasNotPredicted(t *testing.T) {
 		t.Errorf("the report does not say %q:\n%s", want, out.String())
 	}
 
+	record, err := jobrecord.Read(t.Context(), a, leases[0], jobrecord.ReadOptions{Priors: unreadable})
+	if err != nil {
+		t.Fatalf("a job whose prediction could not be read was not read as its record: %v", err)
+	}
 	out.Reset()
-	if _, err := showJob(t.Context(), &out, a, unreadable, leases[0], jobShow{asJSON: true, noSteps: noSteps}); err != nil {
-		t.Fatalf("a job whose prediction could not be read was not shown as JSON: %v", err)
+	if err := record.Encode(&out); err != nil {
+		t.Fatalf("encode the record: %v", err)
 	}
 
 	var rec jobJSON

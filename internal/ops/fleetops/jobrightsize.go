@@ -16,6 +16,7 @@ import (
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/jobrecord"
 	"github.com/junioryono/billet/internal/usage"
 )
 
@@ -387,14 +388,14 @@ func guestMemoryOf(ctx context.Context, a *alloc.Allocator, f *alloc.JobFact) (f
 	case err != nil:
 		return 0, 0, false, err
 	}
-	g := judgeGuest(row)
-	if g.verdict != guestComplete || g.report == nil {
+	g := jobrecord.JudgeGuest(row)
+	if g.Verdict != jobrecord.GuestComplete || g.Report == nil {
 		return 0, 0, false, nil
 	}
 
 	best, need, seen := 0.0, int64(0), false
-	for i := range g.report.Samples {
-		s := &g.report.Samples[i]
+	for i := range g.Report.Samples {
+		s := &g.Report.Samples[i]
 		total := s.MemUsedBytes + s.MemAvailableBytes
 		if s.MemUsedBytes < 0 || s.MemAvailableBytes < 0 || total <= 0 {
 			continue
@@ -709,7 +710,7 @@ func renderRightsize(w io.Writer, r rightsizeReport) {
 			line("vm memory", "not reported (no measured run has a whole report from the job's own VM)")
 		} else {
 			line("vm memory", "%s at p95 over %d runs, as the job's own VM reported it: %s",
-				percentOrNotMeasured(job.GuestP95), job.GuestRuns, guestBanner)
+				percentOrNotMeasured(job.GuestP95), job.GuestRuns, jobrecord.GuestBanner)
 		}
 		if job.HostPeakP95 == nil {
 			line("host memory", "not measured")

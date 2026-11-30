@@ -87,7 +87,7 @@ func TestThePoolPreludeFetchesTheHostsOwnArchitecturesBillet(t *testing.T) {
 			f.command(t, "sha256sum", fakePreludeChecksum)
 			script := filepath.Join(t.TempDir(), "prelude.sh")
 			body := strings.Replace(string(template), work, "work="+t.TempDir()+"\n", 1)
-			if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+			if err := forkSafeWriteFile(script, []byte(body), 0o700); err != nil {
 				t.Fatal(err)
 			}
 			out, code := f.run(t, script, append([]string{"REAL_SHA256SUM=" + realSum}, c.env...))

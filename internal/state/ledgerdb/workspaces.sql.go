@@ -107,7 +107,7 @@ type CountOpenWorkspacesOfOwnerParams struct {
 
 // By the owner's and the organisation's ids, which the create proved: a login is
 // spelled as the request spelled it, and two spellings of one user are one owner. A
-// row from before the ids were recorded (migration 87) is counted by its logins,
+// row from before the ids were recorded (migration 88) is counted by its logins,
 // folded as GitHub folds them, so an owner at the cap is not given another by an
 // upgrade or by spelling a login otherwise.
 func (q *Queries) CountOpenWorkspacesOfOwner(ctx context.Context, arg CountOpenWorkspacesOfOwnerParams) (int64, error) {

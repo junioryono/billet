@@ -1,4 +1,4 @@
--- migration 87: workspace_owner_ids
+-- migration 88: workspace_owner_ids
 --
 -- WHO A WORKSPACE BELONGS TO, BY GITHUB'S IDS (#512). Migration 86 records a
 -- workspace's owner and organisation as logins, which is how a request names them
