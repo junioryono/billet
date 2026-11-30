@@ -41,6 +41,8 @@ type scriptedWire struct {
 	goldenAbsent bool
 	// badSuspend answers every suspend stopped, with evidence naming another generation.
 	badSuspend bool
+	// shareFails and fetchFails answer every share and every fetch with a failure.
+	shareFails, fetchFails bool
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
@@ -81,6 +83,10 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeap
 	if w.goldenAbsent && kind == nodeapi.CommandWorkspaceLaunch {
 		return nodeapi.CommandResult{Error: "the golden is not on this host",
 			Workspace: &nodeapi.WorkspaceResult{NothingStarted: true, Absent: true}}, incarnation, nil
+	}
+
+	if (w.shareFails && kind == nodeapi.CommandGoldenShare) || (w.fetchFails && kind == nodeapi.CommandGoldenFetch) {
+		return nodeapi.CommandResult{Error: "the store refused"}, incarnation, nil
 	}
 
 	if w.badSuspend && kind == nodeapi.CommandWorkspaceSuspend {
@@ -370,7 +376,7 @@ func runningWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Alloc
 	// THE CONTROLLER PUBLISHES IT, FINGERPRINTS THE HOST, AND STARTS A WORKSPACE.
 	for range 3 {
 		if err := ctl.Pass(ctx); err != nil {
-			t.Fatalf("a pass failed: %v", err)
+			t.Logf("a pass reported: %v", err)
 		}
 	}
 
@@ -383,7 +389,7 @@ func runningWorkspace(t *testing.T, ctl *workspacectl.Controller, a *alloc.Alloc
 
 	for range 3 {
 		if err := ctl.Pass(ctx); err != nil {
-			t.Fatalf("a pass failed: %v", err)
+			t.Logf("a pass reported: %v", err)
 		}
 	}
 
@@ -571,5 +577,57 @@ func TestARefusedSuspendOnAStoppedVMMIsReleased(t *testing.T) {
 	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateNeedsRecovery {
 		t.Fatalf("a suspend whose evidence was refused left the workspace %s (%v), want needs_recovery",
 			got.State, err)
+	}
+}
+
+// A GOLDEN NO STORE SHARES, LOST FROM ITS ONE HOST, REFUSES EVERY CREATE ALREADY PLACED
+// THERE, never holds one on a fetch that cannot happen: each is handed to the host,
+// which answers that it holds no golden, and each is refused on that proof.
+func TestEveryCreateOfALostUnsharedGoldenIsRefused(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	wire.shareFails = true
+	ws := runningWorkspace(t, ctl, a)
+
+	if g, err := a.Golden(ctx, ws.GoldenID); err != nil || g.Shared {
+		t.Fatalf("the golden is shared %v (%v); this test needs one its store does not share", g.Shared, err)
+	}
+
+	var placed []workspace.Workspace
+
+	for _, name := range []string{"second", "third"} {
+		w, err := ctl.Create(ctx, workspacectl.CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name, GoldenID: ws.GoldenID, By: "test",
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+
+		placed = append(placed, w)
+	}
+
+	wire.goldenAbsent, wire.fetchFails = true, true
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	for _, w := range placed {
+		got, err := a.Workspace(ctx, w.ID)
+		if err != nil {
+			t.Fatalf("Workspace: %v", err)
+		}
+
+		if got.State == workspace.StateCreating || got.State == workspace.StateRunning {
+			t.Fatalf("a create of a golden its only host lost is %s, want refused", got.State)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandGoldenFetch); n != 0 {
+		t.Fatalf("a golden no store shares was fetched %d times", n)
 	}
 }

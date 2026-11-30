@@ -601,8 +601,14 @@ func (c *Controller) compute(ctx context.Context, cmp workspace.Compute) error {
 			return err
 		}
 
-		if ready, err := c.ensureGolden(ctx, cmp.Node, g); err != nil || !ready {
-			return err
+		// A FETCH IS ASKED ONLY FOR A START NOT YET HANDED TO ITS HOST, OF A GOLDEN ITS
+		// STORE SHARES. One already handed over is answered by the host itself (already
+		// started, or the golden absent, which refuses it), and an unshared golden has
+		// no copy in the store to fetch: neither may wait on a fetch that cannot happen.
+		if cmp.Phase == workspace.PhasePlaced && g.Shared {
+			if ready, err := c.ensureGolden(ctx, cmp.Node, g); err != nil || !ready {
+				return err
+			}
 		}
 
 		kind = nodeapi.CommandWorkspaceLaunch
