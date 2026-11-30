@@ -2,7 +2,6 @@ package ceph
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -230,43 +229,14 @@ func (c *Client) Reap( //nolint:nonamedreturns // the deferred release reports t
 
 	removed = make([]string, 0, len(doomed))
 
-	// THE GENERATION LOCK, which a publication of a golden holds from proving its
-	// generation live to its rename: with it, a builder renamed a golden after the
-	// clones were read cannot lose its generation to this reap, which reads each
-	// generation's clones again just before removing it.
-	genLock, err := c.takeGoldenLock(ctx, c.generationLock(), generationLockStaleAfter)
-	if err != nil {
-		return nil, err
-	}
-
-	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
-		defer cancel()
-
-		if releaseErr := genLock.Release(releaseCtx); releaseErr != nil && err == nil {
-			err = releaseErr
-		}
-	}()
-
 	for _, gen := range doomed {
-		held, err := c.GoldenGenerations(ctx, name, []Generation{gen})
+		gone, err := c.removeUnlessGolden(ctx, name, gen.Name)
 		if err != nil {
 			return removed, err
 		}
 
-		if len(held) > 0 {
+		if !gone {
 			continue
-		}
-
-		if _, err := c.rbdCmd(ctx, false, "snap", "rm",
-			c.cfg.ImagePool+"/"+name+"@"+gen.Name); err != nil {
-			if isNoSuchFile(err) {
-				// Already gone, which is the ordinary answer when two nodes reap at
-				// once and not a reason to stop.
-				continue
-			}
-
-			return removed, fmt.Errorf("ceph: remove the generation %s@%s: %w", name, gen.Name, err)
 		}
 
 		// AND ALL OF ITS METADATA, or the keys outlive the thing they describe: a
@@ -436,32 +406,58 @@ func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Gene
 }
 
 // generationGone answers whether image's generation is no longer one of its
-// snapshots: from a listing of them that succeeds, or, when the image will not open,
-// from the image pool's listing, which must not have it. One listed that will not
-// open, or any listing that cannot be read, is an error, never "gone".
+// snapshots (snapshotList, which answers none only for an image the pool does not
+// list); any listing that cannot be read is an error, never "gone".
 func (c *Client) generationGone(ctx context.Context, image, generation string) (bool, error) {
-	out, err := c.rbdCmd(ctx, true, "-p", c.cfg.ImagePool, "snap", "ls", image)
-	if err == nil {
-		var snaps []snapshot
-		if err := json.Unmarshal(trimSpace(out), &snaps); err != nil || snaps == nil {
-			return false, fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, image)
-		}
-
-		return !slices.ContainsFunc(snaps, func(s snapshot) bool { return s.Name == generation }), nil
-	}
-
-	if !isNoSuchFile(err) {
+	snaps, err := c.snapshotList(ctx, image)
+	if err != nil {
 		return false, fmt.Errorf("ceph: tell whether %s@%s is still a generation: %w", image, generation, err)
 	}
 
-	images, err := c.Images(ctx)
+	return !slices.ContainsFunc(snaps, func(s snapshot) bool { return s.Name == generation }), nil
+}
+
+// removeUnlessGolden removes image's generation unless a golden is cloned from it,
+// answering whether it removed it (or found it already removed).
+//
+// UNDER THE GENERATION LOCK, which a publication of a golden holds from proving its
+// generation live to its rename, and for this one generation only: a builder renamed
+// a golden after the reap first read the clones cannot lose its generation, since
+// they are read again here, and a publication whose guest is paused waits for one
+// generation's removal at most, never a whole reap's. The metadata goes after the
+// lock: once the snapshot is gone, no publication proves it live.
+func (c *Client) removeUnlessGolden(ctx context.Context, image, generation string) (removed bool, err error) { //nolint:nonamedreturns // the deferred release reports through the return value
+	lock, err := c.takeGoldenLock(ctx, c.generationLock(), generationLockStaleAfter)
 	if err != nil {
-		return false, fmt.Errorf("ceph: tell whether %s is still in %s: %w", image, c.cfg.ImagePool, err)
+		return false, err
 	}
 
-	if slices.Contains(images, image) {
-		return false, fmt.Errorf("ceph: %s/%s is listed but cannot be opened, so nothing of it is reaped",
-			c.cfg.ImagePool, image)
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
+		defer cancel()
+
+		if releaseErr := lock.Release(releaseCtx); releaseErr != nil && err == nil {
+			err = releaseErr
+		}
+	}()
+
+	held, err := c.GoldenGenerations(ctx, image, []Generation{{Name: generation}})
+	if err != nil {
+		return false, err
+	}
+
+	if len(held) > 0 {
+		return false, nil
+	}
+
+	if _, err := c.rbdCmd(ctx, false, "snap", "rm", c.cfg.ImagePool+"/"+image+"@"+generation); err != nil {
+		if isNoSuchFile(err) {
+			// Already gone, which is the ordinary answer when two nodes reap at once and
+			// not a reason to stop.
+			return false, nil
+		}
+
+		return false, fmt.Errorf("ceph: remove the generation %s@%s: %w", image, generation, err)
 	}
 
 	return true, nil

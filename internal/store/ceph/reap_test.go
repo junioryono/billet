@@ -599,3 +599,59 @@ func TestReapReadsAGenerationsClonesAgainBeforeRemovingIt(t *testing.T) {
 		t.Error("the reap kept the generation lock")
 	}
 }
+
+// THE GENERATION LOCK IS HELD FOR ONE GENERATION AT A TIME, so a publication whose
+// guest is paused waits for one removal at most: it is let go before the next
+// generation's clones are read.
+func TestReapHoldsTheGenerationLockOneGenerationAtATime(t *testing.T) {
+	all := gens("g20260815000000", "g20260816000000")
+	plan := PlanReap(all, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	f := &importFake{snapshots: []string{all[0].Name, all[1].Name}}
+
+	lock := "billet-images/" + GenerationLockName
+	var holders []string
+
+	f.childrenFor = func(string) string {
+		holders = append(holders, f.otherLocks[lock])
+
+		return "[]"
+	}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+
+	if len(removed) != 2 {
+		t.Fatalf("removed %v, want both generations", removed)
+	}
+
+	// THE LAST TWO READS ARE THE REMOVALS', each under a lock of its own.
+	if n := len(holders); n < 2 || holders[n-1] == "" || holders[n-2] == "" || holders[n-1] == holders[n-2] {
+		t.Errorf("the generation lock at each removal's read was %q, want one taken per generation", holders)
+	}
+}
+
+// AN IMAGE THE POOL STILL LISTS BUT RBD CANNOT OPEN HAS UNKNOWN GENERATIONS, NEVER
+// NONE: snap ls and info both answer ENOENT for it, and an empty answer would let the
+// reap and the kernel reaper take what its goldens need. One the pool does not list
+// has none, as a first import finds.
+func TestAListedImageThatCannotOpenHasUnknownGenerations(t *testing.T) {
+	t.Parallel()
+
+	snapENOENT := func(f *importFake) { f.snapListENOENT = true }
+
+	listed := &importFake{poolImages: `["ubuntu-2404-x64"]`}
+	snapENOENT(listed)
+
+	if all, err := importClient(t, listed).Generations(t.Context(), "ubuntu-2404-x64"); err == nil {
+		t.Errorf("Generations of a listed image that cannot open = %v, want an error", all)
+	}
+
+	absent := &importFake{}
+	snapENOENT(absent)
+
+	if all, err := importClient(t, absent).Generations(t.Context(), "ubuntu-2404-x64"); err != nil || len(all) != 0 {
+		t.Errorf("Generations of an image the pool does not list = %v, %v, want none", all, err)
+	}
+}

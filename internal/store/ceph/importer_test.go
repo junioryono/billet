@@ -25,7 +25,9 @@ type importFake struct {
 	// otherLocks the holders of locks on images other than the publish lock's.
 	children    map[string]string
 	childrenFor func(spec string) string
-	otherLocks  map[string]string
+	// poolImages is what the image pool's listing answers, as json; none when empty.
+	poolImages string
+	otherLocks map[string]string
 
 	// deadlines is parallel to calls: deadlines[i] is the bound the context of
 	// calls[i] carried, zero when it carried none. APPENDED IN THE ONE PLACE
@@ -234,6 +236,10 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 		// absent POOL -- rbd answers ENOENT for both.
 		if f.poolMissing {
 			return nil, errors.New("rbd: error opening pool 'billet-images': (2) No such file or directory")
+		}
+
+		if f.poolImages != "" {
+			return []byte(f.poolImages), nil
 		}
 
 		return []byte("[]"), nil
