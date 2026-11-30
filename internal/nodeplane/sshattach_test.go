@@ -1,6 +1,7 @@
 package nodeplane
 
 import (
+	"context"
 	"log/slog"
 	"testing"
 	"time"
@@ -29,10 +30,25 @@ func launchedTier(t *testing.T, tier config.Tier, version int, opts ...Option) *
 		t.Fatalf("register at wire %d: %v", version, err)
 	}
 
-	// BUFFERED AND NEVER READ: the node never answers, and the test is about what was delivered.
+	// THE LAUNCH IS ENDED AND JOINED WHEN THE TEST ENDS: the node never answers, and the test
+	// is about what was delivered, so its launch is cancelled and its answer read then.
+	launchCtx, cancel := context.WithCancel(t.Context())
 	launched := make(chan error, 1)
 
-	go func() { launched <- p.NewRunner().Launch(t.Context(), testLease(), dispatch.Job{RequestID: 7}) }()
+	go func() { launched <- p.NewRunner().Launch(launchCtx, testLease(), dispatch.Job{RequestID: 7}) }()
+
+	t.Cleanup(func() {
+		cancel()
+
+		select {
+		case err := <-launched:
+			if err == nil {
+				t.Error("a launch nobody answered reported success")
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("the launch did not end once cancelled")
+		}
+	})
 
 	cmd, took, err := p.Poll(t.Context(), "n1", "i1")
 	if err != nil || !took || cmd.Kind != nodeapi.CommandLaunch || cmd.Tier == nil {

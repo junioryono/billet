@@ -64,8 +64,14 @@ func (s *operatorServer) attach(ctx context.Context, cfg *config.Config, w http.
 		return
 	}
 
+	// COUNTED BEFORE THE GUEST IS REACHED, so a hold cannot end between the guest opening
+	// and the count, which would destroy the VM under a terminal just opened; one that is
+	// not reached is counted out again, ending nothing.
+	s.book.Began(leaseID)
+
 	guest, err := s.plane.OpenGuestStream(openCtx, lease.Node, leaseID)
 	if err != nil {
+		s.book.Ended(ctx, leaseID, false)
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 
 		return
@@ -74,6 +80,7 @@ func (s *operatorServer) attach(ctx context.Context, cfg *config.Config, w http.
 	operator, err := nodeplane.UpgradeStream(w, operatorAttachProtocol)
 	if err != nil {
 		_ = guest.Close()
+		s.book.Ended(ctx, leaseID, false)
 		s.log.Warn("could not take a terminal's connection on the operator socket", "error", err)
 
 		return
@@ -81,7 +88,6 @@ func (s *operatorServer) attach(ctx context.Context, cfg *config.Config, w http.
 
 	s.log.Info("an operator attached to a job's VM", "lease", leaseID, "node", lease.Node, "tier", lease.Tier)
 
-	s.sessionBegan(leaseID)
 	defer s.sessionEnded(ctx, leaseID)
 
 	relay.Bridge(ctx, operator, guest)

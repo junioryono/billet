@@ -99,14 +99,15 @@ func TestStoppedIsProvedByTheServicesOwnLocks(t *testing.T) {
 		t.Errorf("once both locks are released: %v", err)
 	}
 
-	// A NODE ALLOWED TO RUN UNLOCKED is proved stopped by its state directory's lock,
-	// which it holds whatever that setting says, and live while it holds it.
+	// A NODE ALLOWED TO RUN UNLOCKED is not proved stopped by free locks: an older node
+	// never takes the state directory's and may hold no deployment lock. It is live while
+	// it holds its state directory's.
 	unlocked := *cfg.Node
 	unlocked.AllowUnlockedDeployment = true
 	loose := *cfg
 	loose.Node = &unlocked
-	if err := acceptanceStopped(&loose, ws.DeploymentID); err != nil {
-		t.Errorf("a node allowed to run unlocked, its state directory free, answered %v", err)
+	if err := acceptanceStopped(&loose, ws.DeploymentID); err == nil || errors.Is(err, errAcceptanceLive) {
+		t.Errorf("a node allowed to run unlocked, its locks free, answered %v, want could not tell", err)
 	}
 	nodeState, err = state.LockNodeStateDir(cfg.Node.StateDir)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -39,6 +40,9 @@ type fakeRecords struct {
 	permErr    error
 	remaining  int64
 	reads      []string
+	// blocked, when set, is told when the attempt's read begins, which then waits for its
+	// context to end.
+	blocked chan struct{}
 }
 
 func (f *fakeRecords) read(what string) {
@@ -55,9 +59,16 @@ func (f *fakeRecords) readsSoFar() []string {
 	return append([]string(nil), f.reads...)
 }
 
-func (f *fakeRecords) RunAttempt(_ context.Context, owner, repository string, runID, attempt int64,
+func (f *fakeRecords) RunAttempt(ctx context.Context, owner, repository string, runID, attempt int64,
 ) (billetgithub.RunAttemptRecord, error) {
 	f.read("attempt " + owner + "/" + repository)
+
+	if f.blocked != nil {
+		close(f.blocked)
+		<-ctx.Done()
+
+		return billetgithub.RunAttemptRecord{}, ctx.Err()
+	}
 
 	if f.attemptErr != nil {
 		return billetgithub.RunAttemptRecord{}, f.attemptErr
@@ -97,6 +108,7 @@ func (f fakeKeys) Keys(context.Context, string) ([]string, error) { return f.key
 // gatewayCase is a lease running on an SSH tier, the GitHub records of its job, and the
 // gateway authority over them.
 type gatewayCase struct {
+	ctx     context.Context
 	a       *alloc.Allocator
 	lease   string
 	cfg     *config.Config
@@ -124,7 +136,7 @@ func newGatewayCase(t *testing.T, attempt int64) *gatewayCase {
 	}
 
 	return &gatewayCase{
-		a: a, lease: leaseID,
+		ctx: t.Context(), a: a, lease: leaseID,
 		cfg: &config.Config{Targets: []config.GitHubConfig{{Name: "main", Org: "acme"}},
 			Tiers: []config.Tier{{Label: "t", Debug: &config.TierDebug{Attach: true, SSH: true}}}},
 		records: &fakeRecords{
@@ -139,7 +151,7 @@ func newGatewayCase(t *testing.T, attempt int64) *gatewayCase {
 }
 
 func (c *gatewayCase) authority() *gatewayAuthority {
-	return newGatewayAuthority(c.cfg, c.a, []server.Target{{Config: config.GitHubTarget{Name: "main"},
+	return newGatewayAuthority(c.ctx.Done(), c.cfg, c.a, []server.Target{{Config: config.GitHubTarget{Name: "main"},
 		Provisioner: c.records}}, c.keys)
 }
 
@@ -308,6 +320,79 @@ func TestAnAnswerIsKeptForItsTime(t *testing.T) {
 
 	if _, err := g.Admit(t.Context(), c.lease); err != nil {
 		t.Errorf("a could-not-tell outlived its seconds: %v", err)
+	}
+}
+
+// NAMES NOBODY HOLDS DO NOT PUSH OUT A RUNNING LEASE'S ANSWER: a stranger naming hundreds
+// of made-up leases costs the ledger a read each and keeps nothing, so the real lease's
+// answer stays kept and naming it again reads nothing more of GitHub.
+func TestMadeUpLeasesDoNotPushOutARealOnesAnswer(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 2)
+	g := c.authority()
+
+	if _, err := g.Admit(t.Context(), c.lease); err != nil {
+		t.Fatal(err)
+	}
+
+	reads := len(c.records.readsSoFar())
+
+	for i := range maxAdmissions + 100 {
+		made := fmt.Sprintf("%032x", i+1)
+		if _, err := g.Admit(t.Context(), made); !errors.Is(err, sshattach.ErrRefused) {
+			t.Fatalf("a made-up lease answered %v", err)
+		}
+	}
+
+	if _, err := g.Admit(t.Context(), c.lease); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(c.records.readsSoFar()); got != reads {
+		t.Errorf("naming the real lease again after %d made-up ones read GitHub %d more times", maxAdmissions+100,
+			got-reads)
+	}
+
+	g.mu.Lock()
+	kept := len(g.answers)
+	g.mu.Unlock()
+
+	if kept != 1 {
+		t.Errorf("%d answers are kept, want the one that read GitHub", kept)
+	}
+}
+
+// A READ IN FLIGHT ENDS WITH THE GATEWAY, not with the caller that started it and not only
+// at its own bound: a gateway that stops does not leave reads of the ledger and GitHub
+// running behind it.
+func TestAReadInFlightEndsWithTheGateway(t *testing.T) {
+	t.Parallel()
+
+	c := newGatewayCase(t, 2)
+	c.records.blocked = make(chan struct{})
+
+	stop := make(chan struct{})
+	g := newGatewayAuthority(stop, c.cfg, c.a, []server.Target{{Config: config.GitHubTarget{Name: "main"},
+		Provisioner: c.records}}, c.keys)
+
+	answered := make(chan error, 1)
+
+	go func() {
+		_, err := g.Admit(t.Context(), c.lease)
+		answered <- err
+	}()
+
+	<-c.records.blocked
+	close(stop)
+
+	select {
+	case err := <-answered:
+		if err == nil || errors.Is(err, sshattach.ErrRefused) {
+			t.Errorf("a read the gateway's stop ended answered %v, want could-not-tell", err)
+		}
+	case <-time.After(admitWait / 2):
+		t.Fatal("a read in flight outlived the gateway's stop")
 	}
 }
 

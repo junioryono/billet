@@ -89,7 +89,10 @@ func LockNodeStateDir(stateDir string) (*NodeStateLock, error) {
 var nodeStateEUID = os.Geteuid
 
 // giveToDirectoryOwner chowns the open lock file to the owner of the directory it is in,
-// by its descriptor, when they differ.
+// by its descriptor, and only a file root made: a regular file root owns with no other
+// name. A file somebody else owns is theirs already and is left alone; one root owns under
+// a second name is refused, because the directory's owner could have linked any of root's
+// files here as node.lock, and handing that over would give them it.
 func giveToDirectoryOwner(f *os.File, dir string) error {
 	dirInfo, err := os.Stat(dir)
 	if err != nil {
@@ -104,12 +107,15 @@ func giveToDirectoryOwner(f *os.File, dir string) error {
 	want, ok1 := dirInfo.Sys().(*syscall.Stat_t)
 	got, ok2 := fileInfo.Sys().(*syscall.Stat_t)
 
-	if !ok1 || !ok2 {
+	switch {
+	case !ok1 || !ok2:
 		return errors.New("the platform did not report the owners")
-	}
-
-	if got.Uid == want.Uid && got.Gid == want.Gid {
+	case got.Uid != 0 || got.Uid == want.Uid && got.Gid == want.Gid:
 		return nil
+	case !fileInfo.Mode().IsRegular():
+		return fmt.Errorf("it is not a regular file (%s)", fileInfo.Mode().Type())
+	case got.Nlink != 1:
+		return fmt.Errorf("root owns it under %d names, so it is not one this lock made", got.Nlink)
 	}
 
 	return f.Chown(int(want.Uid), int(want.Gid))

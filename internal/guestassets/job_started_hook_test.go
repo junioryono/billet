@@ -66,7 +66,8 @@ func TestTheJobStartedHookSaysTheHold(t *testing.T) {
 }
 
 // AND THE TRIGGERING USER'S WAY IN, only with all three of host, port and host key (#744), an IPv6
-// host bracketed so the command reads as one user@host, and the operator's line still there.
+// host unbracketed since OpenSSH resolves brackets in user@[host] as part of the name, and the
+// operator's line still there.
 func TestTheJobStartedHookSaysTheTriggeringUsersWayIn(t *testing.T) {
 	t.Parallel()
 
@@ -81,7 +82,7 @@ func TestTheJobStartedHookSaysTheTriggeringUsersWayIn(t *testing.T) {
 
 	out, _ = runJobStartedHook(t, "RUNNER_NAME=billet-0123abcd", "BILLET_ATTACH_SSH_HOST=2001:db8::1",
 		"BILLET_ATTACH_SSH_PORT=2222", "BILLET_ATTACH_SSH_HOST_KEY="+key)
-	if !strings.Contains(out, ": ssh -p 2222 0123abcd@[2001:db8::1]\n") {
+	if !strings.Contains(out, ": ssh -p 2222 0123abcd@2001:db8::1\n") {
 		t.Errorf("an IPv6 gateway's command is %q", out)
 	}
 

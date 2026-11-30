@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,6 +117,13 @@ func TestForkScanHelper(t *testing.T) {
 func TestAForkBesideAnOpenInheritsNothing(t *testing.T) {
 	if testing.Short() {
 		t.Skip("forks a few hundred children")
+	}
+
+	// LINUX REOPENS THROUGH /proc/self/fd WITH O_CLOEXEC IN THE ONE CALL, so the dup this
+	// probes is not there, and the probe is not cheap: 303 s under -race on the shared Linux
+	// host (2026-11-30). The structural test above holds every platform's source.
+	if runtime.GOOS == "linux" {
+		t.Skip("the dup this probes is Darwin's; Linux reopens with close-on-exec in one call")
 	}
 
 	path := filepath.Join(t.TempDir(), "file")

@@ -114,6 +114,53 @@ func TestARootCreatedNodeStateLockIsHandedToItsDirectorysOwner(t *testing.T) {
 	}
 }
 
+// A ROOT FILE LINKED IN AS THE LOCK IS NOT HANDED OVER: the directory's owner could link
+// any of root's files there as node.lock, and the hand-back would give it to them. Only root
+// can stage it.
+func TestARootFileLinkedInAsTheLockIsNotHandedOver(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root owns a file another account's directory can link")
+	}
+
+	base := t.TempDir()
+	dir := filepath.Join(base, "node")
+
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	const nobody = 65534
+	if err := os.Chown(dir, nobody, nobody); err != nil {
+		t.Fatal(err)
+	}
+
+	roots := filepath.Join(base, "roots")
+	if err := os.WriteFile(roots, []byte("root's own\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Link(roots, NodeStateLockPath(dir)); err != nil {
+		t.Fatal(err)
+	}
+
+	if lock, err := LockNodeStateDir(dir); err == nil {
+		if rerr := lock.Release(); rerr != nil {
+			t.Error(rerr)
+		}
+
+		t.Fatal("a root file linked in as the lock was taken and handed over")
+	}
+
+	info, err := os.Stat(roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != 0 {
+		t.Errorf("root's file was handed to %d", st.Uid)
+	}
+}
+
 // THE HAND-BACK CHANGES NOTHING WHERE THE OWNERS ALREADY AGREE, so a root node whose
 // directory is root's own is not refused by it. The seam stands in for root.
 func TestTheHandBackLeavesAnAgreeingOwnerAlone(t *testing.T) {

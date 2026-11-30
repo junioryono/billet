@@ -64,9 +64,9 @@ func acceptanceStopped(cfg *config.Config, deployment string) error {
 	}
 
 	if cfg.Node != nil {
-		// THE NODE'S STATE DIRECTORY LOCK FIRST (#982): a node holds it for its whole life
-		// whatever node.allow_unlocked_deployment says, so a free one proves the node ended
-		// even where the deployment lock could not.
+		// THE NODE'S STATE DIRECTORY LOCK (#982), which a node holds for its whole life: held
+		// is a live node. Free proves nothing on its own, since a node older than the lock
+		// never takes it.
 		if cfg.Node.StateDir == "" {
 			return errors.New("could not tell whether this run's node has ended: its config names no " +
 				"node.state_dir")
@@ -80,10 +80,11 @@ func acceptanceStopped(cfg *config.Config, deployment string) error {
 			return fmt.Errorf("%w: its node holds %s", errAcceptanceLive, statePath)
 		}
 
-		// A NODE ALLOWED TO RUN UNLOCKED may hold no deployment lock, and its state
-		// directory's lock has answered already.
+		// A NODE ALLOWED TO RUN UNLOCKED proves nothing by a free deployment lock: it starts
+		// without one when none could be placed.
 		if cfg.Node.AllowUnlockedDeployment {
-			return nil
+			return errors.New("could not tell whether this run's node has ended: its config allows it to " +
+				"run without the deployment lock (node.allow_unlocked_deployment)")
 		}
 		if deployment == "" {
 			return errors.New("could not tell whether this run's node has ended: the workspace records " +

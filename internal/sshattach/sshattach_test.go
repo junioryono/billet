@@ -12,6 +12,8 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -77,14 +79,25 @@ func (a *fakeAuthority) count() int {
 }
 
 // fakeGuest is a terminal server on the far end of a pipe: it echoes data, records each
-// window, and answers a line "exit N" with an exit frame of status N.
+// window, and answers a line "exit N" with an exit frame of status N. With flood set it
+// writes output without end from its first window on, as a busy shell would. Each serve
+// that returns is sent on ended.
 type fakeGuest struct {
 	mu      sync.Mutex
 	windows [][2]uint16
+	flood   bool
+	ended   chan struct{}
 }
 
 func (g *fakeGuest) serve(conn net.Conn) {
+	defer func() {
+		if g.ended != nil {
+			g.ended <- struct{}{}
+		}
+	}()
 	defer conn.Close()
+
+	flooding := false
 
 	var line bytes.Buffer
 
@@ -104,7 +117,21 @@ func (g *fakeGuest) serve(conn net.Conn) {
 			g.mu.Lock()
 			g.windows = append(g.windows, [2]uint16{rows, cols})
 			g.mu.Unlock()
+
+			if g.flood && !flooding {
+				flooding = true
+
+				go func() {
+					chunk := bytes.Repeat([]byte("x"), 32<<10)
+					for relay.WriteFrame(conn, relay.KindData, chunk) == nil {
+					}
+				}()
+			}
 		case relay.KindData:
+			if flooding {
+				continue
+			}
+
 			if err := relay.WriteFrame(conn, relay.KindData, frame.Payload); err != nil {
 				return
 			}
@@ -134,16 +161,31 @@ func (g *fakeGuest) seen() [][2]uint16 {
 	return append([][2]uint16(nil), g.windows...)
 }
 
-// fakeTerminals opens a fake guest, or fails.
+// fakeTerminals opens a fake guest, or fails, noting whether Sessions had counted the
+// terminal in by then.
 type fakeTerminals struct {
-	guest  *fakeGuest
-	err    error
-	opened chan string
+	guest    *fakeGuest
+	err      error
+	opened   chan string
+	sessions *fakeSessions
+
+	mu      sync.Mutex
+	counted []bool
 }
 
 func (f *fakeTerminals) Open(_ context.Context, lease string) (io.ReadWriteCloser, error) {
 	if f.opened != nil {
 		f.opened <- lease
+	}
+
+	if f.sessions != nil {
+		f.sessions.mu.Lock()
+		counted := slices.Contains(f.sessions.began, lease)
+		f.sessions.mu.Unlock()
+
+		f.mu.Lock()
+		f.counted = append(f.counted, counted)
+		f.mu.Unlock()
 	}
 
 	if f.err != nil {
@@ -176,6 +218,7 @@ func (f *fakeSessions) Ended(_ context.Context, _ string, exited bool) { f.ended
 
 // gateway is a running gateway on loopback and what it was given.
 type gateway struct {
+	server    *Server
 	addr      string
 	authority *fakeAuthority
 	terminals *fakeTerminals
@@ -223,7 +266,7 @@ func startGateway(t *testing.T, keys []string, tune func(*Config)) *gateway {
 		sessions:  newFakeSessions(),
 		logs:      &lockedBuffer{},
 	}
-	g.terminals = &fakeTerminals{guest: g.guest}
+	g.terminals = &fakeTerminals{guest: g.guest, sessions: g.sessions}
 
 	cfg := Config{HostKey: hostKey, Authority: g.authority, Terminals: g.terminals, Sessions: g.sessions,
 		Log: slog.New(slog.NewJSONHandler(g.logs, nil)), HandshakeTimeout: 5 * time.Second}
@@ -235,6 +278,8 @@ func startGateway(t *testing.T, keys []string, tune func(*Config)) *gateway {
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	g.server = srv
 
 	var listen net.ListenConfig
 
@@ -598,6 +643,16 @@ func TestPermissionsAreKeptOnlyForTheKeyTheyNamed(t *testing.T) {
 	if got, err := s.verified(fakeMeta{user: testLease}, signer.PublicKey(), perms, ""); err != nil || got != perms {
 		t.Errorf("the key's own permissions were refused: %v", err)
 	}
+
+	// AND IT IS THE ONE EVERY CONNECTION'S HANDSHAKE RUNS.
+	wired := s.sshConfig(t.Context()).VerifiedPublicKeyCallback
+	if wired == nil {
+		t.Fatal("a connection's handshake runs no check after the signature")
+	}
+
+	if _, err := wired(fakeMeta{user: testLease}, other.PublicKey(), perms, ""); err == nil {
+		t.Error("the handshake's callback kept permissions approved for another key")
+	}
 }
 
 // fakeMeta is a connection as the callbacks see it.
@@ -657,13 +712,13 @@ func TestTheBoundsHold(t *testing.T) {
 	}
 }
 
-// A FULL HANDSHAKE QUEUE CLOSES THE NEXT CONNECTION at once, and a slot comes back when
-// a connection that held one goes.
-func TestAFullHandshakeQueueClosesTheNextConnection(t *testing.T) {
+// ONE ADDRESS HOLDS NO MORE HANDSHAKES THAN ITS BOUND: a connection past it is closed at
+// once, and the slot comes back when a connection that held one goes.
+func TestOneAddressHoldsNoMoreHandshakesThanItsBound(t *testing.T) {
 	t.Parallel()
 
 	signer, line := newKey(t)
-	g := startGateway(t, []string{line}, func(c *Config) { c.MaxUnauthenticated = 1 })
+	g := startGateway(t, []string{line}, func(c *Config) { c.MaxPerSource = 1 })
 
 	var d net.Dialer
 
@@ -672,36 +727,81 @@ func TestAFullHandshakeQueueClosesTheNextConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// THE SILENT CONNECTION HOLDS THE SLOT once the gateway has read the client's
-	// version, which it waits for: until then a dial may still be accepted.
-	if _, err := io.WriteString(silent, "SSH-2.0-silent\r\n"); err != nil {
-		t.Fatal(err)
-	}
-
-	time.Sleep(100 * time.Millisecond)
+	// THE SLOT IS TAKEN AT ACCEPT, which runs on the gateway's own goroutine: wait for it
+	// rather than for a guessed time.
+	waitFor(t, "the silent connection to be accepted", func() bool { return g.server.inHandshake() == 1 })
 
 	if client, err := dial(t, g.addr, testLease, signer); err == nil {
 		client.Close()
-		t.Error("a connection past the handshake bound was served")
+		t.Error("a connection past its address's bound was served")
 	}
 
 	silent.Close()
 
-	deadline := time.Now().Add(5 * time.Second)
+	waitFor(t, "the silent connection's slot to come back", func() bool { return g.server.inHandshake() == 0 })
 
-	for {
-		client, err := dial(t, g.addr, testLease, signer)
-		if err == nil {
-			client.Close()
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatalf("the slot came back and the next connection was still refused: %v", err)
+	}
 
-			break
+	client.Close()
+}
+
+// THE GATEWAY'S HANDSHAKE BOUND: an address past its own bound is refused, the gateway past
+// its bound refuses everyone, and below half of it nobody is dropped at random.
+func TestTheHandshakeBounds(t *testing.T) {
+	t.Parallel()
+
+	s := &Server{cfg: Config{MaxUnauthenticated: 8, MaxPerSource: 2}, bySource: map[string]int{}}
+
+	for range 2 {
+		if !s.beginHandshake("a") {
+			t.Fatal("an address under its bound was refused")
 		}
+	}
 
+	if s.beginHandshake("a") {
+		t.Error("an address past its bound was admitted")
+	}
+
+	if !s.beginHandshake("b") {
+		t.Error("another address was refused below half the gateway's bound")
+	}
+
+	for _, source := range []string{"c", "c", "d", "d", "e"} {
+		s.beginHandshake(source)
+	}
+
+	for range 50 {
+		if s.handshakes < 8 {
+			s.beginHandshake("f" + strconv.Itoa(s.handshakes))
+		}
+	}
+
+	if s.handshakes != 8 || s.beginHandshake("z") {
+		t.Errorf("the gateway holds %d handshakes and admitted past its bound of 8", s.handshakes)
+	}
+
+	s.endHandshake("a")
+
+	if s.bySource["a"] != 1 {
+		t.Errorf("an ended handshake left its address holding %d", s.bySource["a"])
+	}
+}
+
+// waitFor waits for a condition, failing at a generous bound.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatalf("the slot never came back: %v", err)
+			t.Fatalf("waited for %s", what)
 		}
 
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -759,6 +859,142 @@ func TestATerminalWhoseAdmissionLapsesIsEnded(t *testing.T) {
 	if waitEnded(t, g.sessions) {
 		t.Error("a terminal ended for its admission was told as a shell that exited")
 	}
+
+	if logs := g.logs.String(); !strings.Contains(logs, "admission no longer holds") ||
+		!strings.Contains(logs, "no longer listed") {
+		t.Errorf("the terminal ended without its admission's lapse said:\n%s", logs)
+	}
+}
+
+// A CLIENT THAT STOPS ANSWERING CANNOT KEEP A TERMINAL ITS ADMISSION NO LONGER HOLDS. A proxy
+// between it and the gateway stops passing the client's bytes, as a client would that stops
+// adjusting its window and acknowledges no close: the guest's output fills the window, the
+// notice to the client cannot be written, closing the channel is never acknowledged, and the
+// terminal and its guest end all the same, and the end is told.
+func TestAClientThatStopsAnsweringCannotOutliveItsAdmission(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, func(c *Config) { c.Recheck = 50 * time.Millisecond })
+	g.guest.flood = true
+	g.guest.ended = make(chan struct{}, 1)
+
+	proxy := freezingProxy(t, g.addr)
+
+	client, err := dial(t, proxy.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	session, _, _ := terminal(t, client, 24, 80)
+	defer session.Close()
+
+	proxy.freeze()
+	g.authority.set(Admission{Login: "mona", UserID: 9}, nil)
+
+	select {
+	case <-g.guest.ended:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the guest stream stayed open behind a client that stopped answering")
+	}
+
+	select {
+	case exited := <-g.sessions.ended:
+		if exited {
+			t.Error("a terminal ended for its admission was told as a shell that exited")
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("the terminal of a client that stopped answering never ended, so its slots stay held")
+	}
+}
+
+// proxy passes bytes both ways between a client and the gateway until frozen, after which
+// it passes nothing more from the client.
+type proxy struct {
+	addr   string
+	frozen chan struct{}
+	once   sync.Once
+}
+
+func (p *proxy) freeze() { p.once.Do(func() { close(p.frozen) }) }
+
+func freezingProxy(t *testing.T, target string) *proxy {
+	t.Helper()
+
+	var listen net.ListenConfig
+
+	ln, err := listen.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p := &proxy{addr: ln.Addr().String(), frozen: make(chan struct{})}
+
+	var wg sync.WaitGroup
+
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+
+	wg.Go(func() {
+		for {
+			down, err := ln.Accept()
+			if err != nil {
+				return
+			}
+
+			var d net.Dialer
+
+			up, err := d.DialContext(t.Context(), "tcp", target)
+			if err != nil {
+				_ = down.Close()
+
+				return
+			}
+
+			stop := context.AfterFunc(t.Context(), func() {
+				_ = up.Close()
+				_ = down.Close()
+			})
+
+			wg.Go(func() {
+				defer stop()
+
+				//nolint:errcheck // either end going is all this waits for
+				io.Copy(down, up)
+			})
+
+			wg.Go(func() {
+				buf := make([]byte, 32<<10)
+
+				for {
+					n, err := down.Read(buf)
+
+					select {
+					case <-p.frozen:
+						<-t.Context().Done()
+
+						return
+					default:
+					}
+
+					if n > 0 {
+						if _, werr := up.Write(buf[:n]); werr != nil {
+							return
+						}
+					}
+
+					if err != nil {
+						return
+					}
+				}
+			})
+		}
+	})
+
+	return p
 }
 
 // A CLIENT THAT GOES ENDS NO HOLD: a dropped link says nothing of whether anyone has
@@ -816,10 +1052,51 @@ func TestAnUnreachableVMRefusesTheShell(t *testing.T) {
 		t.Errorf("the client was told the node's error: %q", stderr.String())
 	}
 
-	select {
-	case <-g.sessions.ended:
-		t.Error("a terminal that never opened was told as ended")
-	default:
+	// COUNTED IN BEFORE THE GUEST WAS ASKED, AND OUT AGAIN, ending nothing.
+	if waitEnded(t, g.sessions) {
+		t.Error("a terminal that never opened was told as a shell that exited")
+	}
+
+	g.terminals.mu.Lock()
+	counted := slices.Clone(g.terminals.counted)
+	g.terminals.mu.Unlock()
+
+	if !slices.Equal(counted, []bool{true}) {
+		t.Errorf("the guest was asked for with the terminal counted %v, want counted first", counted)
+	}
+}
+
+// A TERMINAL IS COUNTED BEFORE ITS GUEST IS REACHED, so a hold cannot end between the guest
+// opening and the count, which would destroy the VM under a terminal just opened.
+func TestATerminalIsCountedBeforeItsGuestIsReached(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+	g := startGateway(t, []string{line}, nil)
+
+	client, err := dial(t, g.addr, testLease, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	session, stdin, _ := terminal(t, client, 24, 80)
+	defer session.Close()
+
+	if _, err := io.WriteString(stdin, "exit 0\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := session.Wait(); err != nil {
+		t.Errorf("the shell ended %v", err)
+	}
+
+	g.terminals.mu.Lock()
+	counted := slices.Clone(g.terminals.counted)
+	g.terminals.mu.Unlock()
+
+	if !slices.Equal(counted, []bool{true}) {
+		t.Errorf("the guest was reached with the terminal counted %v, want counted first", counted)
 	}
 }
 
@@ -899,5 +1176,88 @@ func TestIsLease(t *testing.T) {
 		if IsLease(name) != want {
 			t.Errorf("IsLease(%q) = %v", name, !want)
 		}
+	}
+}
+
+// failingListener fails its first accepts, as a host out of descriptors does, then accepts.
+type failingListener struct {
+	net.Listener
+
+	mu       sync.Mutex
+	failures int
+}
+
+func (l *failingListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	failing := l.failures > 0
+	if failing {
+		l.failures--
+	}
+	l.mu.Unlock()
+
+	if failing {
+		return nil, errors.New("accept: too many open files")
+	}
+
+	return l.Listener.Accept()
+}
+
+// A FAILED ACCEPT IS NOT THE GATEWAY'S END: it pauses and accepts again, and a stop still
+// closes the listener and returns.
+func TestAFailedAcceptDoesNotStopTheGateway(t *testing.T) {
+	t.Parallel()
+
+	signer, line := newKey(t)
+
+	raw, err := NewHostKeyPEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hostKey, err := ParseHostKey(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessions := newFakeSessions()
+	srv, err := New(Config{HostKey: hostKey, Authority: &fakeAuthority{admission: Admission{Login: "mona", UserID: 9,
+		Keys: []string{line}}}, Terminals: &fakeTerminals{guest: &fakeGuest{}}, Sessions: sessions,
+		Log: slog.New(slog.DiscardHandler)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var listen net.ListenConfig
+
+	inner, err := listen.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln := &failingListener{Listener: inner, failures: 3}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+
+	go func() { done <- srv.Serve(ctx, ln) }()
+
+	client, err := dial(t, inner.Addr().String(), testLease, signer)
+	if err != nil {
+		t.Fatalf("the gateway stopped serving after a failed accept: %v", err)
+	}
+
+	client.Close()
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Serve returned %v on a stop", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Serve did not return once stopped")
+	}
+
+	if _, err := inner.Accept(); err == nil {
+		t.Error("the listener was left open")
 	}
 }

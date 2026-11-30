@@ -22,7 +22,7 @@ billet: the user who triggered this run can open a terminal here with a key on t
 billet: the gateway's host key is SHA256:...
 ```
 
-Who is let in, every time a terminal opens and every five minutes while it is open:
+Who is let in, when a terminal opens (an answer is kept for a minute) and every five minutes while it is open:
 - the triggering user of the run attempt the job ran in, never the run's first actor when somebody re-ran it;
 - with write access to the repository now;
 - never for a fork's pull request, and never for an App's account;
