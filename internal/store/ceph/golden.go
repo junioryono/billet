@@ -83,7 +83,7 @@ func (c *Client) publishRootAt(
 		return "", err
 	}
 
-	if err := c.goldenNameFree(ctx, golden); err != nil {
+	if err := c.GoldenNameFree(ctx, golden); err != nil {
 		return "", err
 	}
 
@@ -736,13 +736,13 @@ func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
 		"reclaimed", ErrGoldenOpen, disk, strings.Join(holders, ", "))
 }
 
-// goldenNameFree answers nil only when the cache pool's trash holds no entry named
+// GoldenNameFree answers nil only when the cache pool's trash holds no entry named
 // golden. One there is a golden of this builder a reclaim moved, which the purge may
 // still be finishing by its name (resumeTrashMove): publishing the name again would
 // let that finish take the new golden. The entry exists from the start of the move to
 // its deletion, so no publication of the name lands while a resume could act. A
 // listing that cannot be read is refused.
-func (c *Client) goldenNameFree(ctx context.Context, golden string) error {
+func (c *Client) GoldenNameFree(ctx context.Context, golden string) error {
 	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
 	if err != nil {
 		return fmt.Errorf("ceph: could not tell whether a reclaimed %s is still in the trash, so it is not "+
@@ -771,16 +771,18 @@ func (c *Client) goldenNameFree(ctx context.Context, golden string) error {
 func (c *Client) goldenBuilderAbsent(ctx context.Context, builder string) error {
 	root := c.cfg.CachePool + "/billet-" + builder
 
-	_, err := c.rbdCmd(ctx, true, "info", root)
+	// THE POOL'S LISTING, NOT AN OPEN: rbd answers ENOENT alike for an image it cannot
+	// open and for none (imageExists), and one that cannot open is still there.
+	exists, err := c.imageExists(ctx, root)
 
 	switch {
-	case err == nil:
+	case err != nil:
+		return fmt.Errorf("ceph: could not tell whether the builder's root disk %s is in the pool: %w", root, err)
+	case exists:
 		return fmt.Errorf("ceph: %w: the builder's root disk %s is in the pool, so its build may publish "+
 			"again under the golden's name", ErrGoldenOpen, root)
-	case isNoSuchFile(err):
-		return nil
 	default:
-		return fmt.Errorf("ceph: could not tell whether the builder's root disk %s is in the pool: %w", root, err)
+		return nil
 	}
 }
 

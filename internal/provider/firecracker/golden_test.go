@@ -144,6 +144,15 @@ func TestACaptureThatCannotPublishItsDiskLeavesTheGuestRunning(t *testing.T) {
 			},
 			want: "launch the golden build again",
 		},
+		{
+			name: "a golden name the store is still removing", snapshot: "gold-1",
+			stage: func(_ *testing.T, h *harness) {
+				h.disk.mu.Lock()
+				h.disk.nameErr = fmt.Errorf("%w: a golden of this builder was reclaimed", provider.ErrGoldenInUse)
+				h.disk.mu.Unlock()
+			},
+			want: "a golden of this builder was reclaimed",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

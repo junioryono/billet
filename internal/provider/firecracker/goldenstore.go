@@ -241,13 +241,15 @@ func (p *Provider) ReclaimGolden(ctx context.Context, builder string) error {
 	// NOT WHILE THIS NODE STILL HOLDS ITS BUILDER: a jail is a builder not yet
 	// destroyed, whose device may still map the golden's disk though the store sees no
 	// watch on it for a moment (a lapsed watch the kernel registers again).
-	switch _, err := os.Lstat(p.jailFor(provider.InstanceName(builder)).dir()); {
-	case err == nil:
-		return fmt.Errorf("firecracker: %w: this node still holds the builder %s, so its golden is not "+
-			"reclaimed until it is destroyed", provider.ErrGoldenInUse, provider.InstanceName(builder))
-	case !errors.Is(err, os.ErrNotExist):
+	// UNDER EVERY FIRECRACKER BUILD'S DIRECTORY, since a builder launched before an
+	// upgrade of the VMM lives under the old one's.
+	switch _, held, err := p.findJail(provider.InstanceName(builder)); {
+	case err != nil:
 		return fmt.Errorf("firecracker: could not tell whether this node still holds the builder of %s: %w",
 			builder, err)
+	case held:
+		return fmt.Errorf("firecracker: %w: this node still holds the builder %s, so its golden is not "+
+			"reclaimed until it is destroyed", provider.ErrGoldenInUse, provider.InstanceName(builder))
 	}
 
 	store, err := p.goldenFiles()

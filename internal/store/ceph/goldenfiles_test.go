@@ -46,7 +46,7 @@ func newGoldenFake() *goldenFake {
 	// NOTHING HAS A GOLDEN OPEN, AND NO BUILDER'S ROOT DISK IS IN THE POOL, unless a
 	// test says so.
 	f.answer["status"] = answering(`{"watchers":[]}`, nil)
-	f.answer["info"] = func(words []string) ([]byte, error) { return []byte{}, absent(words[len(words)-1]) }
+	f.answer["ls"] = answering(`[]`, nil)
 	f.answer["lock rm"] = func(words []string) ([]byte, error) {
 		if !slices.Contains(words, cookie) {
 			return nil, fmt.Errorf("lock rm of a cookie that does not hold the lock: %v", words)
@@ -313,7 +313,7 @@ func TestAReclaimRemovesItsFilesThenTheGenerationsThenTrashesTheDisk(t *testing.
 		t.Fatalf("ReclaimGolden: %v", err)
 	}
 
-	want := []string{"image-meta list", "status", "info", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
+	want := []string{"image-meta list", "status", "ls", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
 		"snap rm", "trash mv"}
 	if got := f.dataVerbs(); !slices.Equal(got, want) {
 		t.Fatalf("the reclaim ran %v, want %v", got, want)
@@ -987,7 +987,7 @@ func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		status, info func([]string) ([]byte, error)
+		status, ls func([]string) ([]byte, error)
 		// open says the refusal is ErrGoldenOpen, and said the clause it carries.
 		open bool
 		said string
@@ -1002,10 +1002,10 @@ func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 		},
 		"whose answer names no watchers": {status: answering(`{}`, nil), said: "did not name the watchers"},
 		"whose builder's root disk is back in the pool": {
-			info: answering(`{"name":"billet-x"}`, nil), open: true, said: "billet-" + testBuilder,
+			ls: answering(`["billet-`+testBuilder+`"]`, nil), open: true, said: "billet-" + testBuilder,
 		},
 		"whose builder's root disk cannot be asked about": {
-			info: func([]string) ([]byte, error) { return nil, errors.New("rbd: (110) timed out") },
+			ls:   func([]string) ([]byte, error) { return nil, errors.New("rbd: (110) timed out") },
 			said: "could not tell whether the builder's root disk",
 		},
 	} {
@@ -1016,8 +1016,8 @@ func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 			f.answer["status"] = tc.status
 		}
 
-		if tc.info != nil {
-			f.answer["info"] = tc.info
+		if tc.ls != nil {
+			f.answer["ls"] = tc.ls
 		}
 
 		err := goldenFakeClient(t, f).ReclaimGolden(t.Context(), testBuilder, "dep-1")
@@ -1026,7 +1026,7 @@ func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 		}
 
 		for _, verb := range f.dataVerbs() {
-			if verb != "image-meta list" && verb != "status" && verb != "info" {
+			if verb != "image-meta list" && verb != "status" && verb != "ls" {
 				t.Errorf("a refused reclaim of a golden %s ran %s", name, verb)
 			}
 		}

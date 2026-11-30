@@ -85,6 +85,7 @@ case "$*" in
 *"lock ls"*) echo '[]' ;;
 *"image-meta list"*) echo '{"billet.golden.deployment":"dep-1"}' ;;
 *" status "*) echo '{"watchers":[{"address":"192.0.2.1:0/1","client":7}]}' ;;
+*"trash list"*) echo '[{"id":"abc","name":"golden-0123456789abcdef0123456789abcdef"}]' ;;
 *) exit 0 ;;
 esac
 `
@@ -106,5 +107,28 @@ esac
 	err = disk.ReclaimGolden(t.Context(), "0123456789abcdef0123456789abcdef", "dep-1")
 	if !errors.Is(err, provider.ErrGoldenInUse) || !strings.Contains(err.Error(), "client.7") {
 		t.Fatalf("ReclaimGolden of a mapped golden = %v, want ErrGoldenInUse naming who maps it", err)
+	}
+
+	// AND A NAME THE TRASH STILL HOLDS, asked before a capture pauses its guest and again
+	// as it publishes, is in use in the provider's words too.
+	root, ok := FirecrackerRootDisk(client).(firecracker.GoldenRootDisk)
+	if !ok {
+		t.Fatal("a Firecracker node's root disk keeps no goldens")
+	}
+
+	golden := "golden-0123456789abcdef0123456789abcdef"
+
+	if err := root.GoldenNameFree(t.Context(), golden); !errors.Is(err, provider.ErrGoldenInUse) {
+		t.Errorf("GoldenNameFree of a name the trash holds = %v, want ErrGoldenInUse", err)
+	}
+
+	meta := map[string]string{
+		"deployment": "dep-1", "node": "n", "snapshot": "s", "scope": "repository:a/b",
+		"builder": "0123456789abcdef0123456789abcdef",
+	}
+
+	if _, err := root.PublishRoot(t.Context(), "billet-0123456789abcdef0123456789abcdef", golden,
+		meta); !errors.Is(err, provider.ErrGoldenInUse) {
+		t.Errorf("PublishRoot of a name the trash holds = %v, want ErrGoldenInUse", err)
 	}
 }

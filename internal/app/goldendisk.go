@@ -36,13 +36,30 @@ func (d cephRootDisk) ReclaimGolden(ctx context.Context, builder, deployment str
 	return reclaimRefusal(d.Client.ReclaimGolden(ctx, builder, deployment))
 }
 
-// reclaimRefusal is the store's reclaim error in the provider's words.
+// reclaimRefusal is the store's refusal of a golden still in use, by a reclaim or a
+// publication, in the provider's words.
 func reclaimRefusal(err error) error {
 	if errors.Is(err, ceph.ErrGoldenOpen) {
 		return fmt.Errorf("%w: %w", provider.ErrGoldenInUse, err)
 	}
 
 	return err
+}
+
+// PublishRoot publishes a builder's root disk as its golden, a name the store refuses
+// as still in use answered as the provider's ErrGoldenInUse.
+func (d cephRootDisk) PublishRoot(ctx context.Context, name, golden string, meta map[string]string) (string,
+	error,
+) {
+	ref, err := d.Client.PublishRoot(ctx, name, golden, meta)
+
+	return ref, reclaimRefusal(err)
+}
+
+// GoldenNameFree answers whether golden may be published, a name the store refuses as
+// still in use answered as the provider's ErrGoldenInUse.
+func (d cephRootDisk) GoldenNameFree(ctx context.Context, golden string) error {
+	return reclaimRefusal(d.Client.GoldenNameFree(ctx, golden))
 }
 
 // GoldenDisks lists the cache pool's goldens.

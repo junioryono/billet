@@ -1010,6 +1010,19 @@ func TestTheStoresGoldensAreReclaimedAsThisDeployments(t *testing.T) {
 		t.Errorf("the store was asked %v while this node holds the builder", got)
 	}
 
+	// NOR WHEN THE BUILDER'S JAIL IS UNDER ANOTHER FIRECRACKER BUILD'S DIRECTORY, as one
+	// launched before an upgrade of the VMM is.
+	upgraded := newHarness(t)
+	old := jail{base: upgraded.p.cfg.ChrootBase, execName: "firecracker-v1.15.0", id: provider.InstanceName(theBuilder)}
+
+	if err := os.MkdirAll(old.dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := upgraded.p.ReclaimGolden(t.Context(), theBuilder); !errors.Is(err, provider.ErrGoldenInUse) {
+		t.Errorf("ReclaimGolden while an older VMM's jail holds the builder = %v, want ErrGoldenInUse", err)
+	}
+
 	h.p.disk = plainDisk{h.disk}
 
 	for name, call := range map[string]func() error{

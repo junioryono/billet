@@ -207,6 +207,13 @@ func (p *Provider) Capture(ctx context.Context, id, snapshot, scope string) (pro
 
 	record.DriveSlots = shape.DriveSlots
 
+	// THE NAME FREE, BEFORE THE GUEST IS PAUSED: PublishRoot refuses a golden name the
+	// store is still removing, and finding that out after the pause would have stopped
+	// the guest for nothing.
+	if err := goldens.GoldenNameFree(ctx, goldenName); err != nil {
+		return provider.SnapshotEvidence{}, fmt.Errorf("firecracker: capture %s: %w", id, err)
+	}
+
 	// THE STORE IS TAKEN BEFORE THE GUEST IS PAUSED, and the wait for it can be
 	// abandoned: a capture queued behind another's multi-GiB copy holds this lease's
 	// lock while it waits, and a guest paused for that long has stopped for nothing.

@@ -31,6 +31,10 @@ type GoldenRootDisk interface {
 	// CloneGolden clones a golden's generation for a restore and maps it, answering
 	// the host device.
 	CloneGolden(ctx context.Context, ref, name string) (string, error)
+	// GoldenNameFree answers nil when golden may be published, and
+	// provider.ErrGoldenInUse when a reclaimed golden of that name is still being
+	// removed; PublishRoot refuses the same, and this asks before a guest is paused.
+	GoldenNameFree(ctx context.Context, golden string) error
 }
 
 // GoldenFileStore is a root disk whose store keeps goldens' files beside their disks, so

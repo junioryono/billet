@@ -324,10 +324,12 @@ type fakeDisk struct {
 
 	// published, withdrawn and goldenClones record the golden disk calls, each as
 	// "from -> to"; publishErr, withdrawErr and cloneGoldenErr fail them.
-	published      []string
-	withdrawn      []string
-	goldenClones   []string
-	publishErr     error
+	published    []string
+	withdrawn    []string
+	goldenClones []string
+	publishErr   error
+	// nameErr is what GoldenNameFree answers.
+	nameErr        error
 	withdrawErr    error
 	cloneGoldenErr error
 	// onCloneGolden runs inside CloneGolden, after the restore read the snapshot's
@@ -507,6 +509,13 @@ func (d *fakeDisk) ReclaimGolden(_ context.Context, builder, deployment string) 
 
 // fakeGeneration is the generation every fake publication answers.
 const fakeGeneration = "g20261021000000"
+
+func (d *fakeDisk) GoldenNameFree(context.Context, string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	return d.nameErr
+}
 
 func (d *fakeDisk) PublishRoot(_ context.Context, name, golden string, meta map[string]string) (string, error) {
 	d.mu.Lock()
