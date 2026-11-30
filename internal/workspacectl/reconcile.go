@@ -702,9 +702,11 @@ func (c *Controller) resumeAnswerLost(ctx context.Context, ws workspace.Workspac
 		return nil
 	}
 
-	if settled, err := c.holderSettled(ctx, cmp); err != nil || !settled {
-		return err
-	}
+	// THE PROCESS REGISTERED NOW IS ASKED, AND ITS ANSWER IS PROOF, even when the
+	// resume was handed to one it replaced: a node holds its host's deployment lock
+	// until its loop has returned, and its loop runs a workspace command to the end
+	// before it returns, so a process registered under a new incarnation proves the
+	// one before it ended, its command finished or killed with it.
 
 	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
 		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})

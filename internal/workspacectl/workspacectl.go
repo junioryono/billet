@@ -66,11 +66,6 @@ type Controller struct {
 	absenceGrace time.Duration
 	absentSince  map[string]time.Time
 	lastFind     map[string]time.Time
-	// holderGrace is how long a start or stop handed to a node process since replaced
-	// waits on its replacement's positive absences before the replacement's word is
-	// taken for it, and holderAbsent the first of them, by compute.
-	holderGrace  time.Duration
-	holderAbsent map[string]time.Time
 }
 
 // Option configures a Controller.
@@ -86,13 +81,6 @@ func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now
 // exists, and the grace two absences must span to prove it gone.
 func WithAbsence(every, grace time.Duration) Option {
 	return func(c *Controller) { c.findEvery, c.absenceGrace = every, grace }
-}
-
-// WithHolderGrace sets how long a start or stop handed to a node process since
-// replaced waits on the replacement's absences (ten minutes, the plane's command
-// timeout, by default).
-func WithHolderGrace(grace time.Duration) Option {
-	return func(c *Controller) { c.holderGrace = grace }
 }
 
 // WithInterval sets how often the reconciler passes, and how often the reclaim sweep
@@ -125,7 +113,6 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		absentSince: map[string]time.Time{}, lastFind: map[string]time.Time{},
-		holderGrace: 10 * time.Minute, holderAbsent: map[string]time.Time{},
 	}
 
 	for _, opt := range opts {
@@ -370,65 +357,10 @@ func (c *Controller) neededGoldens(ctx context.Context) ([]workspace.Golden, err
 	return out, nil
 }
 
-// holderSettled reports whether a launching or stopping compute's outcome may be
-// judged by the node process registered now. The process its start was handed to
-// may have been replaced while it was starting the VMM: the replacement cannot see
-// what the other is still building, so its "nothing here" proves nothing until it
-// has said so twice, holderGrace apart, or has found the VMM executing.
-func (c *Controller) holderSettled(ctx context.Context, cmp workspace.Compute) (bool, error) {
-	if (cmp.Phase != workspace.PhaseLaunching && cmp.Phase != workspace.PhaseStopping) ||
-		cmp.HolderIncarnation == "" {
-		return true, nil
-	}
-
-	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
-	if !ok {
-		return false, nil
-	}
-
-	if target.Incarnation == cmp.HolderIncarnation {
-		delete(c.holderAbsent, cmp.ID)
-
-		return true, nil
-	}
-
-	asked := c.now()
-
-	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceFind,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
-	received := c.now()
-
-	if err != nil || !res.OK {
-		delete(c.holderAbsent, cmp.ID)
-
-		return false, resultErr(res, err)
-	}
-
-	if res.Workspace.Found && res.Workspace.Running {
-		delete(c.holderAbsent, cmp.ID)
-
-		return true, nil
-	}
-
-	first, seen := c.holderAbsent[cmp.ID]
-	if !seen {
-		c.holderAbsent[cmp.ID] = received
-		c.log.Info("a start was handed to a node process since replaced; its replacement is not taken at "+
-			"its word until it has found nothing for a while", "compute", cmp.ID, "node", cmp.Node,
-			"holder", cmp.HolderIncarnation, "grace", c.holderGrace)
-
-		return false, nil
-	}
-
-	// SETTLED STAYS SETTLED until the compute closes (forgetObservations), so the
-	// stop a settled resume leads to is not made to wait the grace again.
-	return asked.Sub(first) >= c.holderGrace, nil
-}
-
 // forgetObservations drops what this process observed of computes that are no
 // longer open, so a later run of absences never pairs with an earlier one.
 func (c *Controller) forgetObservations(open map[string]bool) {
-	for _, m := range []map[string]time.Time{c.absentSince, c.lastFind, c.holderAbsent} {
+	for _, m := range []map[string]time.Time{c.absentSince, c.lastFind} {
 		for id := range m {
 			if !open[id] {
 				delete(m, id)
@@ -464,10 +396,6 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 	target, ok := c.wire.WorkspaceTargetOf(cmp.Node)
 	if !ok {
 		return false, nil
-	}
-
-	if settled, err := c.holderSettled(ctx, cmp); err != nil || !settled {
-		return false, err
 	}
 
 	epoch, err := c.alloc.MarkComputeLaunching(ctx, cmp.ID, cmp.Epoch, target.Incarnation)
@@ -513,15 +441,13 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 
 		return false, c.alloc.MarkComputeUnattempted(recordCtx, cmp.ID, epoch)
 	case res.Workspace.NothingStarted:
-		// A HOST THAT NO LONGER HOLDS THE GOLDEN is recorded so, so that no later create
-		// of an unshared golden is placed where the restore cannot start.
-		if res.Workspace.Absent && cmp.GoldenID != "" && kind != nodeapi.CommandGoldenBuild {
-			if err := c.alloc.MarkGoldenCopy(ctx, cmp.GoldenID, cmp.Node, workspace.CopyRemoved); err != nil {
-				return false, err
-			}
-		}
+		// A HOST THAT NO LONGER HOLDS THE GOLDEN is recorded so, in the transaction that
+		// refuses the start, so that no later create of an unshared golden is placed
+		// where its restore cannot start and no refusal waits on a fetch that cannot be.
+		goldenAbsent := res.Workspace.Absent && kind != nodeapi.CommandGoldenBuild
 
-		return false, c.alloc.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error)
+		return false, c.alloc.MarkComputeRefused(ctx, cmp.ID, epoch, "the node proved nothing started: "+res.Error,
+			goldenAbsent)
 	default:
 		return false, fmt.Errorf("%s of %s on %s did not answer whether anything started: %s",
 			kind, cmp.ID, cmp.Node, res.Error)
@@ -533,11 +459,7 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 func (c *Controller) stop(ctx context.Context, cmp workspace.Compute) error {
 	if cmp.Phase == workspace.PhasePlaced {
 		// NEVER ASKED OF ANY HOST, so nothing can have started for it.
-		return c.alloc.MarkComputeRefused(ctx, cmp.ID, cmp.Epoch, "stopped before any host was asked to start it")
-	}
-
-	if settled, err := c.holderSettled(ctx, cmp); err != nil || !settled {
-		return err
+		return c.alloc.MarkComputeRefused(ctx, cmp.ID, cmp.Epoch, "stopped before any host was asked to start it", false)
 	}
 
 	epoch, err := c.alloc.MarkComputeStopping(ctx, cmp.ID, cmp.Epoch)

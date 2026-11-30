@@ -585,13 +585,26 @@ func (a *Allocator) MarkComputeStopping(ctx context.Context, id string, epoch in
 // MarkComputeRefused records a launch whose result proved nothing started, which
 // ends its charge. A launch whose result was lost or ambiguous is never refused: it
 // may be running, and it stays charged until something proves it gone.
-func (a *Allocator) MarkComputeRefused(ctx context.Context, id string, epoch int64, detail string) error {
+//
+// goldenAbsent records, in the same transaction, that the compute's host no longer
+// holds the golden it was to restore: the reason its start proved nothing.
+func (a *Allocator) MarkComputeRefused(ctx context.Context, id string, epoch int64, detail string,
+	goldenAbsent bool,
+) error {
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
 		c, err := readComputeTx(ctx, q, id)
 		if err != nil {
 			return err
+		}
+
+		if goldenAbsent && c.GoldenID != "" && c.Kind == workspace.KindWorkspace {
+			if err := q.UpsertGoldenCopy(ctx, ledgerdb.UpsertGoldenCopyParams{
+				GoldenID: c.GoldenID, Node: c.Node, State: string(workspace.CopyRemoved), UpdatedAt: ts(a.now()),
+			}); err != nil {
+				return fmt.Errorf("alloc: record golden %s gone from %s: %w", c.GoldenID, c.Node, err)
+			}
 		}
 
 		if c.Epoch != epoch {

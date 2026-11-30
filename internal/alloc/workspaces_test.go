@@ -214,7 +214,7 @@ func TestAWorkspaceIsChargedAgainstTheRoomATierBuysFrom(t *testing.T) {
 			"would let a tier sell its room", got)
 	}
 
-	if err := a.MarkComputeRefused(t.Context(), c.ID, c.Epoch, "test"); err != nil {
+	if err := a.MarkComputeRefused(t.Context(), c.ID, c.Epoch, "test", false); err != nil {
 		t.Fatalf("MarkComputeRefused: %v", err)
 	}
 
@@ -582,7 +582,7 @@ func TestAGenerationRunsAtMostOnce(t *testing.T) {
 	}
 
 	// AND A RESUME THAT ENDED WITHOUT RUNNING DOES NOT MAKE THE GENERATION LOADABLE.
-	if err := a.MarkComputeRefused(ctx, first.ID, first.Epoch, "refused"); err != nil {
+	if err := a.MarkComputeRefused(ctx, first.ID, first.Epoch, "refused", false); err != nil {
 		t.Fatalf("MarkComputeRefused: %v", err)
 	}
 
