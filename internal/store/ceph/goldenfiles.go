@@ -85,10 +85,7 @@ func (c *Client) withShareLock(ctx context.Context, fn func() error) error {
 
 	fnErr := fn()
 
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
-	defer cancel()
-
-	if releaseErr := lock.Release(releaseCtx); releaseErr != nil {
+	if releaseErr := c.releaseGoldenLock(ctx, lock); releaseErr != nil {
 		return errors.Join(fnErr, fmt.Errorf("ceph: release the share lock of %s: %w", c.cfg.CachePool,
 			releaseErr))
 	}
@@ -171,6 +168,18 @@ const shareLockStaleAfter = 2*(ShareTimeout+PurgeTimeout) + 10*time.Minute
 func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 	return c.takeGoldenLock(ctx, c.cfg.CachePool+"/"+goldenShareLockName, shareLockStaleAfter, shareLockRetry,
 		shareLockRetryMax)
+}
+
+// releaseGoldenLock lets lock go, trying undoAttempts times on a context of its own
+// before it gives the cookie up: one left behind holds every waiter until the stale
+// bound, and for the generation lock a capture's guest waits paused through it.
+func (c *Client) releaseGoldenLock(ctx context.Context, lock *PublishLock) error {
+	return c.undo(ctx, func(ctx context.Context) error {
+		releaseCtx, cancel := context.WithTimeout(ctx, c.wait)
+		defer cancel()
+
+		return lock.Release(releaseCtx)
+	})
 }
 
 // takeGoldenLock takes the advisory lock on image, a pool/name spec, waiting for a

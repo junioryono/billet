@@ -112,10 +112,7 @@ func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release 
 	// which the stale bound recovers, and an error here after the rename would leave the
 	// caller holding a golden it was told was not published, which nothing withdraws.
 	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
-		defer cancel()
-
-		if releaseErr := lock.Release(releaseCtx); releaseErr != nil && err != nil {
+		if releaseErr := c.releaseGoldenLock(ctx, lock); releaseErr != nil && err != nil {
 			err = errors.Join(err, fmt.Errorf("ceph: release the generation lock: %w", releaseErr))
 		}
 	}()
@@ -1116,10 +1113,12 @@ const GenerationLockName = ".golden-generation-lock"
 // generationLock is the generation lock's spec.
 func (c *Client) generationLock() string { return c.cfg.ImagePool + "/" + GenerationLockName }
 
-// generationLockStaleAfter is how long a silent generation lock is held before it is
-// broken: a publication holds it for a few rbd calls and a reap for one removal per
-// generation, so ten minutes outlasts either.
-const generationLockStaleAfter = 10 * time.Minute
+// generationLockStaleAfter is how old a generation lock must be before a silent one is
+// broken: a publication holds it for a few rbd calls and a reap for one generation's
+// removal, each beating every HeartbeatInterval, and a break also waits out
+// HeartbeatObservation of silence; so a holder that died costs a paused capture about
+// two and a half minutes, which its own two-minute wait mostly outlasts.
+const generationLockStaleAfter = time.Minute
 
 // generationLockWait bounds how long a publication, whose guest is paused, waits for
 // the generation lock.

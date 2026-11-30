@@ -778,9 +778,23 @@ func TestAFailedReleaseAfterAPublicationIsNoFailure(t *testing.T) {
 	f := newCloneFake()
 	f.lockLsFails = true
 
-	ref, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
-		testPublishedAt)
+	ref, err := cloneClient(t, f, noUndoBackoff).publishRootAt(t.Context(), "billet-abc", testGolden,
+		testGoldenMeta(), testPublishedAt)
 	if err != nil || ref == "" {
 		t.Fatalf("PublishRoot whose lock release failed = %q, %v, want it published", ref, err)
+	}
+
+	// A RELEASE THAT FAILS ONCE IS TRIED AGAIN, and the lock is let go: one left behind
+	// would hold every paused capture until the stale bound.
+	once := newCloneFake()
+	once.lockLsFailures = 1
+
+	if _, err := cloneClient(t, once, noUndoBackoff).publishRootAt(t.Context(), "billet-abc", testGolden,
+		testGoldenMeta(), testPublishedAt); err != nil {
+		t.Fatalf("PublishRoot whose release failed once = %v", err)
+	}
+
+	if once.lockCookie != "" {
+		t.Error("a release that failed once was not tried again, and the generation lock is still held")
 	}
 }

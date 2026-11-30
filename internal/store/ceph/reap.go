@@ -447,10 +447,7 @@ func (c *Client) removeUnlessGolden(ctx context.Context, image, generation strin
 	// which the stale bound recovers, and an error after the removal would skip the
 	// generation's metadata, which no later reap could find again.
 	defer func() {
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
-		defer cancel()
-
-		if releaseErr := lock.Release(releaseCtx); releaseErr != nil && err != nil {
+		if releaseErr := c.releaseGoldenLock(ctx, lock); releaseErr != nil && err != nil {
 			err = errors.Join(err, fmt.Errorf("ceph: release the generation lock: %w", releaseErr))
 		}
 	}()
