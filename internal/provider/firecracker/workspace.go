@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/egress"
@@ -310,6 +311,9 @@ func (p *Provider) applyRules(ctx context.Context, staging, script string, in []
 // netNamespace is what the node does with a workspace's namespace: workspacenet's
 // Namespace, and a fake in the tests, which have no namespaces to make.
 type netNamespace interface {
+	// Path is read, and the child it is handed to run, only under the lease's lock or
+	// before the namespace is registered: every Close of a registered namespace is under
+	// that lock, and a path read past a Close names whatever took its descriptor's number.
 	Path() string
 	Dial(ctx context.Context, to netip.AddrPort) (net.Conn, error)
 	ListenDHCP(ctx context.Context, device string) (net.PacketConn, error)
@@ -323,6 +327,12 @@ type workspaceNet struct {
 	stop func()
 	// done is closed when its DHCP stops serving, for whatever reason.
 	done chan struct{}
+	// ready says the workspace's guest runs in the namespace, every rule in force: only
+	// then may a dial go through it. A namespace is held from the moment it exists, so a
+	// failed launch's unwind can let it go in order, and holding it is no permission to
+	// dial: before the tap and its rules a dial to the golden's address would leave by the
+	// namespace's uplink and reach whatever holds that address elsewhere.
+	ready atomic.Bool
 }
 
 // serving reports whether its DHCP is still being served.
@@ -602,17 +612,20 @@ type workspaceRegistry struct {
 
 func (r *workspaceRegistry) put(name string, w *workspaceNet) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	if r.nets == nil {
 		r.nets = map[string]*workspaceNet{}
 	}
 
-	if old := r.nets[name]; old != nil && old != w {
-		defer old.close()
-	}
-
+	old := r.nets[name]
 	r.nets[name] = w
+	r.mu.Unlock()
+
+	// CLOSED OUTSIDE THE LOCK, as drop does: closing waits for its DHCP to stop, and every
+	// get would wait with it.
+	if old != nil && old != w {
+		old.close()
+	}
 }
 
 func (r *workspaceRegistry) get(name string) *workspaceNet {
@@ -725,6 +738,11 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 	to := netip.AddrPortFrom(n.lease.Address, port)
 
 	if w := p.workspaces.get(instance); w != nil {
+		if !w.ready.Load() {
+			return nil, fmt.Errorf("firecracker: %w: %s is not running yet, and its namespace is not dialled until "+
+				"it is", provider.ErrNotWorkspace, instance)
+		}
+
 		return w.ns.Dial(ctx, to)
 	}
 
@@ -827,6 +845,12 @@ func (p *Provider) namespaceOfVMM(j jail) (netNamespace, error) {
 // and each list still hold without them, but a flush that took them took the masquerade
 // and the host's refusal of new connections toward every workspace with it.
 func (p *Provider) KeepWorkspaces(ctx context.Context, running []*provider.Instance) {
+	// A NODE WITH NO RANGE RUNS NO WORKSPACE: New refuses to start one without a range
+	// while a veth of billet's is on the host.
+	if !p.pool.IsValid() {
+		return
+	}
+
 	anyWorkspace := false
 
 	for _, inst := range running {
@@ -880,8 +904,10 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 	case errors.Is(err, provider.ErrNotWorkspace):
 		return false
 	case err != nil:
-		p.log.Warn("could not read a running workspace's network, so its guest's DHCP is not served",
-			"runner", name, "error", err)
+		// COULD NOT TELL WHETHER IT IS ONE, which is counted as one: the host's rules are
+		// put back, which costs nothing if no workspace runs.
+		p.log.Warn("could not tell whether a running microVM is a workspace, so a workspace guest's DHCP may not "+
+			"be served", "runner", name, "error", err)
 
 		return true
 	case p.workspaces.get(name).serving():
@@ -907,6 +933,8 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 		return true
 	}
 
+	// ITS VMM IS RUNNING IN IT, proved by the pid twice, every rule made before that VMM.
+	w.ready.Store(true)
 	p.workspaces.put(name, w)
 	p.log.Info("serving a running workspace's DHCP again", "runner", name, "network", n.description)
 
@@ -970,8 +998,11 @@ func (p *Provider) readGoldenNetwork(res resources) (*goldenNetwork, error) {
 }
 
 // checkWorkspacePool refuses a workspace range that overlaps an address this host holds
-// on any device but a workspace veth's own, which are in it by design.
-func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefix, error)) error {
+// on any device but a workspace veth's own, which are in it by design, and refuses a
+// range changed or removed while one of those veths is on the host.
+func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefix, error),
+	alias func(name string) (string, bool, error),
+) error {
 	devices, err := held()
 	if err != nil {
 		return fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s overlaps "+
@@ -987,17 +1018,36 @@ func checkWorkspacePool(pool netip.Prefix, held func() (map[string][]netip.Prefi
 
 	for _, name := range names {
 		// A WORKSPACE VETH IS IN THE RANGE BY DESIGN, AND MUST BE IN THIS ONE: a range
-		// changed under a running workspace would leave its veth outside the masquerade
-		// the host's rules now name, and its egress would leave unmasqueraded.
-		if strings.HasPrefix(name, workspacenet.LinkPrefix) {
-			for _, prefix := range devices[name] {
-				if prefix.Addr().Is4() && !pool.Contains(prefix.Addr()) {
-					return fmt.Errorf("firecracker: the workspace veth %s holds %s, outside "+
-						"node.firecracker.workspace_network %s; destroy its workspace before changing the range",
-						name, prefix, pool)
-				}
+		// changed or removed under a running workspace would leave its veth outside the
+		// masquerade the host's rules name, and its egress would leave unmasqueraded. A
+		// veth is billet's by the kernel's alias on it under a name that is a veth's
+		// (LinkIndex), never by the prefix alone; anything else is any other device.
+		if _, err := workspacenet.LinkIndex(name); err == nil {
+			got, present, err := alias(name)
+			if err != nil {
+				return fmt.Errorf("firecracker: could not tell whether %s is a running workspace's veth: %w", name, err)
 			}
 
+			if present && strings.HasPrefix(got, workspacenet.LinkAlias("")) {
+				if !pool.IsValid() {
+					return fmt.Errorf("firecracker: the workspace veth %s is on this host and "+
+						"node.firecracker.workspace_network is not set; destroy its workspace before removing the "+
+						"range", name)
+				}
+
+				for _, prefix := range devices[name] {
+					if prefix.Addr().Is4() && !pool.Contains(prefix.Addr()) {
+						return fmt.Errorf("firecracker: the workspace veth %s holds %s, outside "+
+							"node.firecracker.workspace_network %s; destroy its workspace before changing the range",
+							name, prefix, pool)
+					}
+				}
+
+				continue
+			}
+		}
+
+		if !pool.IsValid() {
 			continue
 		}
 
@@ -1027,8 +1077,9 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 	}
 
 	var routes []struct {
-		Dst string `json:"dst"`
-		Dev string `json:"dev"`
+		Dst   string `json:"dst"`
+		Dev   string `json:"dev"`
+		Table string `json:"table"`
 	}
 
 	if err := json.Unmarshal(out, &routes); err != nil {
@@ -1037,12 +1088,20 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 	}
 
 	for _, r := range routes {
-		if r.Dst == "default" || strings.HasPrefix(r.Dev, workspacenet.LinkPrefix) {
+		if strings.HasPrefix(r.Dev, workspacenet.LinkPrefix) {
 			continue
 		}
 
+		// THE MAIN TABLE'S IS THE TABLE A WORKSPACE'S VETH ROUTE IS IN (ip lists it with
+		// no table), and only there does the more specific route win.
+		main := r.Table == "" || r.Table == "main"
+
 		dst, err := netip.ParsePrefix(r.Dst)
-		if err != nil {
+
+		switch {
+		case r.Dst == "default":
+			dst = netip.MustParsePrefix("0.0.0.0/0")
+		case err != nil:
 			addr, addrErr := netip.ParseAddr(r.Dst)
 			if addrErr != nil {
 				return fmt.Errorf("firecracker: could not tell whether node.firecracker.workspace_network %s overlaps "+
@@ -1052,9 +1111,11 @@ func (p *Provider) checkPoolRoutes(ctx context.Context) error {
 			dst = netip.PrefixFrom(addr, addr.BitLen())
 		}
 
-		// A CATCH-ALL IS A DEFAULT ROUTE TOO: a VPN's 0.0.0.0/1 and 128.0.0.0/1 cover
-		// everything as the default does, and a veth's /30 is more specific than either.
-		if dst.Bits() <= 1 {
+		// A DEFAULT OR A CATCH-ALL IN THE MAIN TABLE is beaten there by a veth's /30: a
+		// VPN's 0.0.0.0/1 and 128.0.0.0/1 cover everything as the default does. ONE IN
+		// ANOTHER TABLE IS NOT: a policy rule can select that table before the main one
+		// is looked in, and a workspace's replies would leave by it.
+		if main && dst.Bits() <= 1 {
 			continue
 		}
 

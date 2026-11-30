@@ -131,7 +131,9 @@ func NamespaceScript(b Binding) (string, error) {
 
 // HostScript is the host's rules around every workspace, in one transaction: each base
 // chain holds only the rules here, so flushing it and adding them back leaves no moment
-// without them, and running it again changes nothing.
+// without them, and running it again changes nothing but its counters, which start again
+// from zero: the node runs it at every workspace launch and every sweep with one running,
+// so a count read from them is a count since the last of those, never a total.
 //
 // THE HOST REFUSES EVERY NEW CONNECTION TOWARD A WORKSPACE, from another workspace, from
 // the physical network and from the host's own processes alike: a workspace is reached

@@ -411,17 +411,21 @@ func TestServingAnswersARenewalPastWhatItSkips(t *testing.T) {
 		t.Errorf("replied type % x to %s, want an ACK to 172.31.0.57:68", replyOption(t, got.b, 53), got.to)
 	}
 
-	// A LEASE THAT CANNOT BE GRANTED AS IT SAYS IS REFUSED BEFORE A READ, on a socket
-	// already closed so a missing check fails on the read's error rather than hanging.
-	closed := newFakeConn()
-	_ = closed.Close()
+	// A LEASE THAT CANNOT BE GRANTED AS IT SAYS IS REFUSED BEFORE A READ, and its socket,
+	// handed over open, is closed all the same: it would hold the namespace. Its reads
+	// fail, so a missing check fails on the read's error rather than hanging.
+	open := &failingConn{fakeConn: fakeConn{closed: make(chan struct{})}}
 
 	bad := aLease()
 	bad.Address = netip.MustParseAddr("10.0.0.5")
 
-	if err := ServeDHCP(t.Context(), closed, bad, slog.Default()); err == nil ||
+	if err := ServeDHCP(t.Context(), open, bad, slog.Default()); err == nil ||
 		!strings.Contains(err.Error(), "not a gateway") {
 		t.Errorf("a lease off its gateway's subnet was served: %v", err)
+	}
+
+	if !open.closedAfter {
+		t.Error("the socket handed over with a refused lease was left open")
 	}
 }
 

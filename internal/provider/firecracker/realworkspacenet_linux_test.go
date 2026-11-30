@@ -111,37 +111,7 @@ func TestRealWorkspaceNetworks(t *testing.T) { //nolint:paralleltest // it owns 
 		t.Errorf("the host's output rule counted %d, then %d: it did not refuse the host's own process", output, got)
 	}
 
-	// EACH LAYER REFUSES ON ITS OWN. With the namespace's rules taken away, the host's
-	// alone keep the peer and the host's own process out, and B out by its list; with the
-	// host's taken away, the namespace's alone keep the peer and the host out. Each is
-	// put back after.
-	sh(t, "nsenter", "--net="+a.net.ns.Path(), "--", "nft", "delete", "table", "inet", "billet_ws")
-
-	n.mustNotConnect(t, n.peerNS, target, "a peer, past the host's rules alone")
-	n.mustNotConnect(t, "", target, "the host's own process, past the host's rules alone")
-	n.mustNotConnect(t, b.guestNS, target, "another workspace's guest, past the host's rules alone")
-
-	rec, err := a.res.Workspace.parse()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := n.p.applyNamespaceRules(t.Context(), n.p.jailFor(a.name), a.res, rec,
-		[]string{"--net=" + a.net.ns.Path(), "--"}); err != nil {
-		t.Fatalf("put the namespace's rules back: %v", err)
-	}
-
-	for _, table := range workspacenet.HostTables() {
-		family, name, _ := strings.Cut(table, " ")
-		sh(t, "nft", "delete", "table", family, name)
-	}
-
-	n.mustNotConnect(t, n.peerNS, target, "a peer, past the namespace's rules alone")
-	n.mustNotConnect(t, "", target, "the host's own process, past the namespace's rules alone")
-
-	if err := n.p.ensureHostRules(t.Context()); err != nil {
-		t.Fatalf("put the host's rules back: %v", err)
-	}
+	n.layers(t, a, target)
 
 	// THE GUEST'S EGRESS IS ITS LIST: a name on it resolves through its own resolver and
 	// its answer is reached; an address nothing answered is refused.
@@ -208,6 +178,176 @@ type realWorkspaceNet struct {
 	p            *Provider
 	hostPeerAddr netip.Addr
 	peerNS       string
+}
+
+// layers proves each layer refuses on its own, the host's rules and the namespace's,
+// both at a listener on the namespace's end of the veth (the namespace's input) and at the
+// guest's own (the namespace's forward, reached by a route this test adds).
+//
+// A's list is taken off its veth for the length of it: it judges every packet the veth
+// brings the host, a reply included, and would refuse the listener's answer to the peer
+// and to the host whatever the layer under test did. With it and both layers off, the
+// peer and the host connect, which is the control that makes each refusal the layer's.
+// Everything is put back, on the way out by a cleanup too.
+func (n *realWorkspaceNet) layers(t *testing.T, a *realWorkspace, target netip.AddrPort) {
+	t.Helper()
+
+	rec, err := a.res.Workspace.parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A CLEANUP RUNS AFTER THE TEST'S CONTEXT ENDS, and puts things back all the same.
+	lasting := context.WithoutCancel(t.Context())
+
+	putBack := func() error {
+		in := []string{"--net=" + a.net.ns.Path(), "--"}
+		if err := n.p.applyNamespaceRules(lasting, n.p.jailFor(a.name), a.res, rec, in); err != nil {
+			return fmt.Errorf("put the namespace's rules back: %w", err)
+		}
+
+		if err := n.p.ensureHostRules(lasting); err != nil {
+			return fmt.Errorf("put the host's rules back: %w", err)
+		}
+
+		return nil
+	}
+
+	verdict := egressVerdict(t, a.link.Host)
+	reattach := func() error {
+		return run("nft", "add", "element", "inet", "billet_egress_routed", "guests",
+			fmt.Sprintf("{ %q : %s }", a.link.Host, verdict))
+	}
+
+	guest := netip.AddrPortFrom(a.guest, 8080)
+
+	// ONLY WHAT A STOP PART WAY THROUGH LEFT: once put back, the test goes on to tear A
+	// down, and its namespace is not there to put anything into.
+	restored := false
+
+	t.Cleanup(func() {
+		if restored {
+			return
+		}
+
+		if err := run("ip", "route", "del", a.guest.String()+"/32"); err != nil {
+			t.Logf("the test's route to the guest was not there to delete: %v", err)
+		}
+
+		if err := putBack(); err != nil {
+			t.Error(err)
+		}
+
+		if egressVerdict(t, a.link.Host) == "" {
+			if err := reattach(); err != nil {
+				t.Errorf("put A's list back on its veth: %v", err)
+			}
+		}
+	})
+
+	sh(t, "nft", "delete", "element", "inet", "billet_egress_routed", "guests", fmt.Sprintf("{ %q }", a.link.Host))
+	sh(t, "ip", "route", "add", a.guest.String()+"/32", "via", a.link.NamespaceAddr.Addr().String(), "dev", a.link.Host)
+
+	// THE HOST'S RULES ALONE, the namespace's taken away.
+	sh(t, "nsenter", "--net="+a.net.ns.Path(), "--", "nft", "delete", "table", "inet", "billet_ws")
+
+	forward, output := hostCounter(t, "forward"), hostCounter(t, "output")
+
+	n.mustNotConnect(t, n.peerNS, target, "a peer, past the host's rules alone")
+	n.mustNotConnect(t, "", target, "the host's own process, past the host's rules alone")
+	n.mustNotConnect(t, "", guest, "the host's own process to the guest, past the host's rules alone")
+
+	if got := hostCounter(t, "forward"); got <= forward {
+		t.Errorf("with the host's rules alone, their forward rule counted %d, then %d", forward, got)
+	}
+
+	if got := hostCounter(t, "output"); got <= output {
+		t.Errorf("with the host's rules alone, their output rule counted %d, then %d", output, got)
+	}
+
+	// THE CONTROL: neither layer, and everything connects.
+	for _, table := range workspacenet.HostTables() {
+		family, name, _ := strings.Cut(table, " ")
+		sh(t, "nft", "delete", "table", family, name)
+	}
+
+	n.mustConnect(t, n.peerNS, target, "a peer, with neither layer")
+	n.mustConnect(t, "", target, "the host's own process, with neither layer")
+	n.mustConnect(t, "", guest, "the host's own process to the guest, with neither layer")
+
+	// THE NAMESPACE'S RULES ALONE.
+	in := []string{"--net=" + a.net.ns.Path(), "--"}
+	if err := n.p.applyNamespaceRules(t.Context(), n.p.jailFor(a.name), a.res, rec, in); err != nil {
+		t.Fatalf("put the namespace's rules back: %v", err)
+	}
+
+	n.mustNotConnect(t, n.peerNS, target, "a peer, past the namespace's rules alone")
+	n.mustNotConnect(t, "", target, "the host's own process, past the namespace's rules alone")
+	n.mustNotConnect(t, "", guest, "the host's own process to the guest, past the namespace's rules alone")
+
+	sh(t, "ip", "route", "del", a.guest.String()+"/32")
+
+	if err := putBack(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reattach(); err != nil {
+		t.Fatalf("put A's list back on its veth: %v", err)
+	}
+
+	restored = true
+}
+
+// egressVerdict is the verdict the egress table's map holds for a veth, or "" for none.
+func egressVerdict(t *testing.T, link string) string {
+	t.Helper()
+
+	ctx := context.WithoutCancel(t.Context())
+
+	out, err := exec.CommandContext(ctx, "nft", "-j", "list", "map", "inet", "billet_egress_routed",
+		"guests").Output()
+	if err != nil {
+		t.Fatalf("list the egress table's map: %v", err)
+	}
+
+	var listed struct {
+		Nftables []struct {
+			Map *struct {
+				Elem [][]json.RawMessage `json:"elem"`
+			} `json:"map"`
+		} `json:"nftables"`
+	}
+
+	if err := json.Unmarshal(out, &listed); err != nil {
+		t.Fatalf("read the egress table's map: %v", err)
+	}
+
+	for _, entry := range listed.Nftables {
+		if entry.Map == nil {
+			continue
+		}
+
+		for _, elem := range entry.Map.Elem {
+			var key string
+			if len(elem) != 2 || json.Unmarshal(elem[0], &key) != nil || key != link {
+				continue
+			}
+
+			var v struct {
+				Jump *struct {
+					Target string `json:"target"`
+				} `json:"jump"`
+			}
+
+			if err := json.Unmarshal(elem[1], &v); err != nil || v.Jump == nil {
+				t.Fatalf("the egress table's verdict for %s is %s, not a jump", link, elem[1])
+			}
+
+			return "jump " + v.Jump.Target
+		}
+	}
+
+	return ""
 }
 
 // realWorkspace is one workspace made by the provider, and its stand-in guest.
@@ -432,6 +572,9 @@ func (n *realWorkspaceNet) workspace(t *testing.T, tag, name string) *realWorksp
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// ITS GUEST RUNS, so it is dialled, as a launch marks it once its restore has.
+	w.ready.Store(true)
 
 	return &realWorkspace{tag: tag, name: name, guestNS: guestNS, res: res, link: link, guest: realWorkspaceGuest, net: w}
 }

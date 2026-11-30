@@ -303,19 +303,17 @@ func addr4(a netip.Addr) []byte {
 // until ctx ends or conn fails. What the guest sends that this does not answer is
 // dropped without a word: a log line per malformed datagram is a log a guest writes.
 func ServeDHCP(ctx context.Context, conn net.PacketConn, lease Lease, log *slog.Logger) error {
+	// THE SOCKET IS CLOSED ON EVERY WAY OUT, a refused lease's and a failed read's
+	// included: it is in the namespace, and an open one would keep the namespace alive
+	// past its workspace.
+	defer func() { _ = conn.Close() }()
+
 	if err := lease.Check(); err != nil {
 		return err
 	}
 
-	// THE SOCKET IS CLOSED ON EVERY WAY OUT, a failed read's included: it is in the
-	// namespace, and an open one would keep the namespace alive past its workspace.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-
-	defer func() {
-		stop()
-
-		_ = conn.Close()
-	}()
+	defer stop()
 
 	buf := make([]byte, maxMessage+1)
 	warned := false

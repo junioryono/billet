@@ -363,13 +363,21 @@ func aWorkspaceSpec(t *testing.T) provider.Spec {
 
 // restoreWorkspace restores spec from gold-1 against a fake VMM.
 func restoreWorkspace(t *testing.T, h *harness, spec provider.Spec, want provider.SnapshotEvidence,
+	whileJailed ...func(),
 ) (*fakeVMM, error) {
 	t.Helper()
 
 	var vmm *fakeVMM
 
 	h.mu.Lock()
-	h.onJailer = func(id string) { vmm = h.serveVMM(t, id) }
+	h.onJailer = func(id string) {
+		// WHAT A TEST ASKS WHILE THE JAILER RUNS, before the restore has a guest running.
+		for _, f := range whileJailed {
+			f()
+		}
+
+		vmm = h.serveVMM(t, id)
+	}
 	h.mu.Unlock()
 
 	_, err := h.p.Restore(t.Context(), spec, "gold-1", want)
@@ -888,20 +896,68 @@ func TestAWorkspaceRangeOverlappingTheHostIsRefused(t *testing.T) {
 		return func() (map[string][]netip.Prefix, error) { return devices, err }
 	}
 
+	// THE KERNEL'S ALIAS SAYS WHICH VETH IS BILLET'S: bw-3 is, bw-4 is somebody's, and
+	// bw-5's cannot be read. Nothing else is asked, a device not named as a veth least of
+	// all, so asking about one cannot be told.
+	alias := func(name string) (string, bool, error) {
+		switch name {
+		case "bw-3":
+			return workspacenet.LinkAlias(theInstance), true, nil
+		case "bw-4":
+			return "somebody's own device", true, nil
+		}
+
+		return "", false, errors.New("permission denied")
+	}
+
 	for name, tc := range map[string]struct {
+		pool    netip.Prefix
 		devices map[string][]netip.Prefix
 		err     error
-		refused bool
+		says    string
 	}{
-		"a bridge inside it":   {map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.0/24")}}, nil, true},
-		"a route around it":    {map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("10.0.0.0/8")}}, nil, true},
-		"its own veth":         {map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.12/30")}}, nil, false},
-		"elsewhere":            {map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("192.0.2.0/24")}}, nil, false},
-		"could not tell":       {nil, errors.New("netlink: permission denied"), true},
-		"an IPv6 address only": {map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("fd00::/8")}}, nil, false},
+		"a bridge inside it": {pool, map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.0/24")}}, nil,
+			"overlaps"},
+		"a route around it": {pool, map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("10.0.0.0/8")}}, nil,
+			"overlaps"},
+		"its own veth":   {pool, map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.12/30")}}, nil, ""},
+		"elsewhere":      {pool, map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("192.0.2.0/24")}}, nil, ""},
+		"could not tell": {pool, nil, errors.New("netlink: permission denied"), "could not tell"},
+		"an IPv6 address only": {pool, map[string][]netip.Prefix{"eth0": {netip.MustParsePrefix("fd00::/8")}}, nil,
+			""},
+		// A NAME WITH THE PREFIX IS NOT A VETH OF BILLET'S BY THAT ALONE.
+		"a device named like one inside it": {
+			pool, map[string][]netip.Prefix{"bw-vpn": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "overlaps",
+		},
+		"somebody's bw-4 inside it": {
+			pool, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("10.77.8.1/24")}}, nil, "overlaps",
+		},
+		"somebody's bw-4 outside it": {
+			pool, map[string][]netip.Prefix{"bw-4": {netip.MustParsePrefix("192.0.2.1/24")}}, nil, "",
+		},
+		"a veth whose alias cannot be read": {
+			pool, map[string][]netip.Prefix{"bw-5": {netip.MustParsePrefix("10.77.0.20/30")}}, nil, "could not tell",
+		},
+		// A RANGE CHANGED OR REMOVED UNDER A RUNNING WORKSPACE.
+		"its veth outside it": {
+			pool, map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.200.0.12/30")}}, nil,
+			"destroy its workspace",
+		},
+		"no range, and its veth here": {
+			netip.Prefix{}, map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.12/30")}}, nil,
+			"not set",
+		},
+		"no range, and nothing of billet's": {
+			netip.Prefix{}, map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.0/24")}}, nil, "",
+		},
 	} {
-		if err := checkWorkspacePool(pool, held(tc.devices, tc.err)); (err != nil) != tc.refused {
-			t.Errorf("%s: checkWorkspacePool = %v, want refused %v", name, err, tc.refused)
+		err := checkWorkspacePool(tc.pool, held(tc.devices, tc.err), alias)
+
+		switch {
+		case tc.says == "" && err != nil:
+			t.Errorf("%s: checkWorkspacePool = %v, want none refused", name, err)
+		case tc.says != "" && (err == nil || !strings.Contains(err.Error(), tc.says)):
+			t.Errorf("%s: checkWorkspacePool = %v, want a refusal saying %q", name, err, tc.says)
 		}
 	}
 }
@@ -916,9 +972,13 @@ func TestAWorkspaceRangeShadowingARouteIsRefused(t *testing.T) {
 		// address among them: none is refused.
 		`[{"dst":"default","dev":"eth0"},{"dst":"0.0.0.0/1","dev":"tun0"},{"dst":"128.0.0.0/1","dev":"tun0"},` +
 			`{"dst":"10.77.0.4/30","dev":"bw-1"},{"dst":"192.0.2.0/24","dev":"eth0"},{"dst":"192.0.2.9","dev":"tun0"}]`: "",
-		`[{"dst":"10.0.0.0/8","dev":"mesh0","table":"65743"}]`: "shadow",
-		`[{"dst":"10.77.3.9","dev":"tun0"}]`:                   "shadow",
-		`[{"dst":"a route","dev":"eth0"}]`:                     "could not tell",
+		`[{"dst":"default","dev":"eth0","table":"main"},{"dst":"0.0.0.0/1","dev":"tun0","table":"main"}]`: "",
+		`[{"dst":"10.0.0.0/8","dev":"mesh0","table":"65743"}]`:                                            "shadow",
+		// A CATCH-ALL OR A DEFAULT IN A TABLE A POLICY RULE MAY SELECT FIRST is refused.
+		`[{"dst":"0.0.0.0/1","dev":"tun0","table":"100"}]`: "shadow",
+		`[{"dst":"default","dev":"wg0","table":"51820"}]`:  "shadow",
+		`[{"dst":"10.77.3.9","dev":"tun0"}]`:               "shadow",
+		`[{"dst":"a route","dev":"eth0"}]`:                 "could not tell",
 	} {
 		h := newHarness(t)
 		h.p.pool = netip.MustParsePrefix("10.77.0.0/18")
@@ -1400,7 +1460,8 @@ func newWorkspaceProvider(t *testing.T, network string, held map[string][]netip.
 	_, err := New(testDeployment, config.FirecrackerConfig{
 		BinaryPath: link, JailerPath: filepath.Join(base, "jailer"), KernelImage: filepath.Join(base, "vmlinux"),
 		ChrootBase: shortDir(t), Bridge: "br0", WorkspaceNetwork: network,
-	}, &fakeDisk{device: "/dev/rbd0"}, withHostAddrs(func() (map[string][]netip.Prefix, error) { return held, nil }))
+	}, &fakeDisk{device: "/dev/rbd0"}, withHostAddrs(func() (map[string][]netip.Prefix, error) { return held, nil }),
+		withLinkAlias(func(string) (string, bool, error) { return workspacenet.LinkAlias(theInstance), true, nil }))
 
 	return err
 }
@@ -1411,16 +1472,29 @@ func TestANodeRefusesARangeItCannotGiveOut(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		held map[string][]netip.Prefix
-		says string
+		network string
+		held    map[string][]netip.Prefix
+		says    string
 	}{
-		"a bridge inside it": {map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.1/24")}}, "overlaps"},
-		"a running workspace's veth outside it": {
-			map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.200.0.13/30")}}, "destroy its workspace",
+		"a bridge inside it": {
+			"10.77.0.0/18", map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.1/24")}}, "overlaps",
 		},
-		"its own veth in it": {map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.13/30")}}, ""},
+		"a running workspace's veth outside it": {
+			"10.77.0.0/18", map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.200.0.13/30")}},
+			"destroy its workspace",
+		},
+		"its own veth in it": {
+			"10.77.0.0/18", map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.13/30")}}, "",
+		},
+		// THE RANGE REMOVED UNDER A RUNNING WORKSPACE, and a node that never had one.
+		"no range, and a running workspace's veth": {
+			"", map[string][]netip.Prefix{"bw-3": {netip.MustParsePrefix("10.77.0.13/30")}}, "not set",
+		},
+		"no range, and nothing of billet's": {
+			"", map[string][]netip.Prefix{"br0": {netip.MustParsePrefix("10.77.4.1/24")}}, "",
+		},
 	} {
-		err := newWorkspaceProvider(t, "10.77.0.0/18", tc.held)
+		err := newWorkspaceProvider(t, tc.network, tc.held)
 
 		switch {
 		case tc.says == "" && err != nil:
@@ -1428,5 +1502,121 @@ func TestANodeRefusesARangeItCannotGiveOut(t *testing.T) {
 		case tc.says != "" && (err == nil || !strings.Contains(err.Error(), tc.says)):
 			t.Errorf("%s: New = %v, want a refusal saying %q", name, err, tc.says)
 		}
+	}
+}
+
+// A NAMESPACE HELD BEFORE ITS GUEST RUNS IS NO PERMISSION TO DIAL IT: from the moment it
+// exists until the restore has its guest running behind every rule, a dial is refused and
+// never reaches the namespace, where the golden's address could leave by the uplink and
+// reach whatever holds it elsewhere. Once the guest runs, the dial goes through.
+func TestANamespaceIsNotDialledUntilItsGuestRuns(t *testing.T) {
+	t.Parallel()
+
+	h, _, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var early error
+
+	whileJailed := func() {
+		if h.p.workspaces.get(theInstance) == nil {
+			early = errors.New("no namespace was held while the jailer ran")
+
+			return
+		}
+
+		conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
+		if err == nil {
+			_ = conn.Close()
+			early = errors.New("a dial went through before the guest ran")
+		} else if !errors.Is(err, provider.ErrNotWorkspace) {
+			early = err
+		}
+	}
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want, whileJailed); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if early != nil {
+		t.Fatal(early)
+	}
+
+	if _, _, dialed, _ := ns.state(); len(dialed) != 0 {
+		t.Fatalf("the namespace was dialled %v before its guest ran", dialed)
+	}
+
+	conn, err := h.p.DialWorkspace(t.Context(), theInstance, 8080)
+	if err != nil {
+		t.Fatalf("DialWorkspace once the guest runs: %v", err)
+	}
+
+	_ = conn.Close()
+}
+
+// A NODE WITH NO RANGE RUNS NO WORKSPACE, so a sweep asks nothing of one and puts no rules
+// in place: New refuses such a node while a workspace's veth is on the host.
+func TestASweepOnANodeWithNoRangeDoesNothing(t *testing.T) {
+	t.Parallel()
+
+	h, w, ns := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	h.p.workspaces.drop(theInstance)
+	h.p.pool = netip.Prefix{}
+
+	w.mu.Lock()
+	w.events = nil
+	w.mu.Unlock()
+
+	again := &fakeNS{path: "/proc/77/ns/net"}
+	h.p.openNS = func(int) (netNamespace, error) { return again, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	if w.at("host rules") >= 0 {
+		t.Errorf("a node with no range put host rules in place: %q", w.events)
+	}
+
+	if _, listened, _, _ := again.state(); len(listened) != 0 {
+		t.Errorf("a node with no range served a workspace's DHCP on %v", listened)
+	}
+
+	if closed, _, _, _ := ns.state(); !closed {
+		t.Error("the dropped namespace is still held")
+	}
+}
+
+// A DESTROY THAT FINDS NO JAIL LETS GO OF A NAMESPACE THIS PROCESS STILL HOLDS FOR IT, after
+// its veth: no jail is no VMM to keep it for.
+func TestADestroyThatFindsNoJailLetsTheNamespaceGo(t *testing.T) {
+	t.Parallel()
+
+	h, w, ns := workspaceHarness(t)
+	recordClose(w, ns)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if err := os.RemoveAll(h.p.jailFor(theInstance).dir()); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+
+	if h.p.workspaces.get(theInstance) != nil {
+		t.Error("a Destroy that found no jail kept its namespace")
+	}
+
+	if del, gone := w.at("del bw-0"), w.at("namespace let go"); del < 0 || gone < 0 || del > gone {
+		t.Errorf("the veth was deleted at %d and the namespace let go at %d: %q", del, gone, w.events)
 	}
 }

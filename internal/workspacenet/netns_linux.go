@@ -130,7 +130,9 @@ func (n *Namespace) Do(fn func() error) error {
 // NEVER A BARE Fd(): a Close on another goroutine between reading the number and using it
 // frees the number, the next open anywhere in the process can take it, and setns would
 // then enter whatever namespace that open is, another workspace's included. The raw
-// connection's Control holds a reference a Close waits for.
+// connection's Control holds a reference on the descriptor: a Close during the call
+// returns at once (an nsfs file is not pollable, so nothing waits), but the number is not
+// given back to the kernel until Control returns, and a Control after a Close fails.
 func (n *Namespace) withFD(fn func(fd int) error) error {
 	raw, err := n.file.SyscallConn()
 	if err != nil {

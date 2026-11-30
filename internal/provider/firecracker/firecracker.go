@@ -353,6 +353,16 @@ func withHostAddrs(f func() (map[string][]netip.Prefix, error)) Option {
 	}
 }
 
+// withLinkAlias replaces the read of the alias the kernel keeps on a device, for tests on
+// a host without the devices they describe.
+func withLinkAlias(f func(name string) (string, bool, error)) Option {
+	return func(p *Provider) {
+		if f != nil {
+			p.linkAlias = f
+		}
+	}
+}
+
 // withAPIAs replaces the client for a VMM that must answer as a uid, for tests whose
 // fake VMMs answer as the test's own account.
 func withAPIAs(f func(socket string, uid int) *vmmAPI) Option {
@@ -527,14 +537,15 @@ func New(owner string, cfg config.FirecrackerConfig, disk RootDisk, opts ...Opti
 	// A WORKSPACE RANGE THAT OVERLAPS AN ADDRESS THIS HOST HOLDS IS REFUSED HERE: a veth
 	// given one would take a route the host already has, and the guest's traffic would
 	// go wherever that route went.
+	// AND A NODE WITH NO RANGE, OR ANOTHER, IS REFUSED while a workspace's veth is here.
 	if cfg.WorkspaceNetwork != "" {
 		if p.pool, err = config.ParseWorkspaceNetwork(cfg.WorkspaceNetwork); err != nil {
 			return nil, fmt.Errorf("firecracker: %w", err)
 		}
+	}
 
-		if err := checkWorkspacePool(p.pool, p.hostAddrs); err != nil {
-			return nil, err
-		}
+	if err := checkWorkspacePool(p.pool, p.hostAddrs, p.linkAlias); err != nil {
+		return nil, err
 	}
 
 	// AND THE PLACEMENT'S TOPOLOGY, PROVED ONCE: a cpuset key the kernel cannot
@@ -935,7 +946,15 @@ func (p *Provider) launch(
 
 		netns = w.ns.Path()
 
-		return p.startAndRestore(ctx, j, spec, res, netns)
+		inst, err := p.startAndRestore(ctx, j, spec, res, netns)
+		if err != nil {
+			return nil, err
+		}
+
+		// DIALLED ONLY NOW, its guest running behind every rule (workspaceNet.ready).
+		w.ready.Store(true)
+
+		return inst, nil
 	}
 
 	// BEFORE THE TAP EXISTS, because the rules match its name and need no device:
@@ -1834,7 +1853,13 @@ func (p *Provider) destroy(ctx context.Context, id string) error {
 		// named, and a root clone is addressed independently by lease id.
 		p.detachEgress(ctx, id)
 
-		return p.cleanupLifecycleOnly(ctx, id)
+		err := p.cleanupLifecycleOnly(ctx, id)
+
+		// NO JAIL IS NO VMM TO KEEP A NAMESPACE FOR: one this process still holds is let
+		// go, after the veth releaseOrphaned deleted while it was held.
+		p.workspaces.drop(id)
+
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("firecracker: destroy %s was canceled before stopping its microVM: %w", id, err)
