@@ -717,3 +717,40 @@ func TestAReclaimedGoldenIsDueOnceAForkDiskIsProvedGone(t *testing.T) {
 		t.Error("the golden is still in the trash after its fork's disk was proved gone")
 	}
 }
+
+// A CACHE IMAGE REMOVED DOES NOT MAKE A HELD GOLDEN DUE SOONER THAN goldenHeldRecheck
+// either: eviction removes generations between purges, and every held golden would
+// otherwise be asked again on each.
+func TestACacheRemovalWaitsOutAHeldGoldensFloor(t *testing.T) {
+	t.Parallel()
+
+	f := newCacheFake()
+	c := cacheClient(t, f)
+
+	clock := time.Now()
+	c.clock = func() time.Time { return clock }
+
+	const golden = "golden-0123456789abcdef0123456789abcdef"
+
+	f.trash["id-golden"] = golden
+	f.parents["billet-cache/billet-fork"] = "billet-cache/" + golden + "@g1"
+
+	asks := func() int { return f.countCalls("trash", "rm", "billet-cache/id-golden") }
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil || asks() != 1 {
+		t.Fatalf("first pass: %v, asked %d times, want the golden held", err, asks())
+	}
+
+	c.cacheRemovals.Add(1)
+	clock = clock.Add(20 * time.Second)
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil || asks() != 1 {
+		t.Fatalf("a pass 20s after a cache removal: %v, asked %d times, want the golden left", err, asks())
+	}
+
+	clock = clock.Add(time.Minute)
+
+	if _, err := c.PurgeTrash(t.Context()); err != nil || asks() != 2 {
+		t.Fatalf("a pass past the floor: %v, asked %d times, want the golden asked again", err, asks())
+	}
+}

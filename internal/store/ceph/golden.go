@@ -22,6 +22,11 @@ const GoldenPrefix = "golden-"
 // cache pool.
 var ErrNoSuchGolden = errors.New("the golden's system disk or its generation is not in the cache pool")
 
+// ErrGoldenOpen is a golden a reclaim refused because something has its disk open, or
+// its builder's root disk is back in the pool: a reason to ask again later, apart from
+// an answer that could not tell.
+var ErrGoldenOpen = errors.New("the golden is still open, or its build may run again")
+
 // goldenMetaPrefix begins the metadata a golden's disk carries about who published
 // it, and goldenMetaKeys are the keys after it a publication may write.
 const goldenMetaPrefix = "billet.golden."
@@ -75,6 +80,10 @@ func (c *Client) publishRootAt(
 	}
 
 	if err := checkGoldenMeta(meta); err != nil {
+		return "", err
+	}
+
+	if err := c.goldenNameFree(ctx, golden); err != nil {
 		return "", err
 	}
 
@@ -654,6 +663,10 @@ func (c *Client) reclaimLocked(ctx context.Context, builder, deployment string) 
 		return err
 	}
 
+	if err := c.goldenBuilderAbsent(ctx, builder); err != nil {
+		return err
+	}
+
 	// THE SHARED FILES FIRST, while the labelled disk still proves the golden this
 	// deployment's: a share interrupted before its labels left an image that records
 	// nothing, and once the disk is gone nothing could prove it ours again.
@@ -686,8 +699,9 @@ func (c *Client) reclaimLocked(ctx context.Context, builder, deployment string) 
 	return nil
 }
 
-// goldenUnwatched answers nil only when rbd names no watcher of disk; one watched, or
-// whose watchers it cannot name, is refused.
+// goldenUnwatched answers nil only when rbd names no watcher of disk; one watched is
+// ErrGoldenOpen, naming who has it, and one whose watchers it cannot name is refused
+// as could-not-tell.
 func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
 	out, err := c.rbdCmd(ctx, true, "status", disk)
 	if err != nil {
@@ -695,19 +709,79 @@ func (c *Client) goldenUnwatched(ctx context.Context, disk string) error {
 			err)
 	}
 
+	type watcher struct {
+		Address string `json:"address"`
+		Client  int64  `json:"client"`
+	}
+
 	var status struct {
-		Watchers *[]json.RawMessage `json:"watchers"`
+		Watchers *[]watcher `json:"watchers"`
 	}
 	if err := json.Unmarshal(out, &status); err != nil || status.Watchers == nil {
 		return fmt.Errorf("ceph: %s did not name the watchers of %s, so it is not reclaimed", c.bin, disk)
 	}
 
-	if len(*status.Watchers) > 0 {
-		return fmt.Errorf("ceph: %s is still open, as its builder has it while the build runs, so it is not "+
-			"reclaimed", disk)
+	if len(*status.Watchers) == 0 {
+		return nil
+	}
+
+	// THE CLUSTER'S OWN RECORD OF WHO HAS IT, so an operator can find a mapping a
+	// teardown left behind (`rbd device list` on that host).
+	holders := make([]string, 0, len(*status.Watchers))
+	for _, w := range *status.Watchers {
+		holders = append(holders, fmt.Sprintf("client.%d at %s", w.Client, bounded(w.Address)))
+	}
+
+	return fmt.Errorf("ceph: %w: %s is mapped by %s (its builder, or a mapping a teardown left), so it is not "+
+		"reclaimed", ErrGoldenOpen, disk, strings.Join(holders, ", "))
+}
+
+// goldenNameFree answers nil only when the cache pool's trash holds no entry named
+// golden. One there is a golden of this builder a reclaim moved, which the purge may
+// still be finishing by its name (resumeTrashMove): publishing the name again would
+// let that finish take the new golden. The entry exists from the start of the move to
+// its deletion, so no publication of the name lands while a resume could act. A
+// listing that cannot be read is refused.
+func (c *Client) goldenNameFree(ctx context.Context, golden string) error {
+	out, err := c.rbdCmd(ctx, true, "trash", "list", c.cfg.CachePool)
+	if err != nil {
+		return fmt.Errorf("ceph: could not tell whether a reclaimed %s is still in the trash, so it is not "+
+			"published again: %w", golden, err)
+	}
+
+	var entries []cacheTrashImage
+	if err := json.Unmarshal(out, &entries); err != nil || entries == nil {
+		return fmt.Errorf("ceph: %s did not answer with a json trash list, so %s is not published", c.bin, golden)
+	}
+
+	for _, entry := range entries {
+		if entry.Name == golden {
+			return fmt.Errorf("ceph: %w: a golden of this builder was reclaimed and %s is still in the trash, "+
+				"so its name is not published again; capture a new build", ErrGoldenOpen, golden)
+		}
 	}
 
 	return nil
+}
+
+// goldenBuilderAbsent answers nil only when the cache pool has no root disk for the
+// golden's builder: one there is a build launched again under its lease, which could
+// publish a golden of the same name, and is ErrGoldenOpen; an answer that cannot tell
+// is refused.
+func (c *Client) goldenBuilderAbsent(ctx context.Context, builder string) error {
+	root := c.cfg.CachePool + "/billet-" + builder
+
+	_, err := c.rbdCmd(ctx, true, "info", root)
+
+	switch {
+	case err == nil:
+		return fmt.Errorf("ceph: %w: the builder's root disk %s is in the pool, so its build may publish "+
+			"again under the golden's name", ErrGoldenOpen, root)
+	case isNoSuchFile(err):
+		return nil
+	default:
+		return fmt.Errorf("ceph: could not tell whether the builder's root disk %s is in the pool: %w", root, err)
+	}
 }
 
 // goldenTrashName reports whether a trash entry is a golden's disk a reclaim moved

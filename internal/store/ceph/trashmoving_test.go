@@ -242,4 +242,20 @@ func TestAnInterruptedMoveOfAReclaimedGoldenIsFinishedAndDeleted(t *testing.T) {
 	if !live.images["billet-cache/"+golden] || live.countCalls("trash", "mv") != 0 {
 		t.Fatal("a live golden of the same name was moved into the trash")
 	}
+
+	// NOR WHILE ITS BUILDER'S ROOT DISK IS IN THE POOL: a build launched again under its
+	// lease could capture and take the name between the proof and the move.
+	relaunched := newCacheFake()
+	relaunched.trashMoving = map[string]bool{"id-golden": true}
+	relaunched.trash["id-golden"] = golden
+	relaunched.images["billet-cache/billet-0123456789abcdef0123456789abcdef"] = true
+
+	if _, err := cacheClient(t, relaunched).PurgeTrash(t.Context()); err == nil ||
+		!strings.Contains(err.Error(), "build may publish again") {
+		t.Fatalf("PurgeTrash beside the golden's relaunched builder = %v, want the resume refused", err)
+	}
+
+	if relaunched.countCalls("trash", "mv") != 0 || !relaunched.trashMoving["id-golden"] {
+		t.Fatal("a golden's interrupted move was resumed while its builder's root disk is in the pool")
+	}
 }

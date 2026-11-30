@@ -132,6 +132,10 @@ var (
 	// publication could not be made durable. A capture answers its evidence with it,
 	// because a restore can already find the golden.
 	ErrGoldenNotDurable = errors.New("the golden is published and not yet durable")
+	// ErrGoldenInUse is a golden a reclaim refused because its store sees it still in
+	// use: its disk open, or its build able to publish again. Asked again later; it is
+	// not an answer that could not tell.
+	ErrGoldenInUse = errors.New("the golden is still in use by its store")
 )
 
 // GoldenCapturer captures a running golden build (WorkloadGoldenBuild) and
@@ -176,8 +180,9 @@ type GoldenRemover interface {
 // golden, its system disk and anything shared beside it, and is asked only on the
 // ledger's proof that nothing names that golden and nothing will restore it: a node
 // judging from what it sees would be proving abandonment from absence. It refuses a
-// golden its deployment did not publish. A microVM already restored from it keeps
-// running, reading what the store keeps for it.
+// golden its deployment did not publish, and answers ErrGoldenInUse for one its store
+// still sees in use. A microVM already restored from it keeps running, reading what
+// the store keeps for it.
 type GoldenReclaimer interface {
 	GoldenDisks(ctx context.Context) ([]GoldenDisk, error)
 	ReclaimGolden(ctx context.Context, builder string) error

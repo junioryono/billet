@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"slices"
@@ -144,9 +145,15 @@ func TestRealGoldenIsHeldSharedFetchedRestoredAndReclaimed(t *testing.T) {
 
 	t.Logf("booted, held and captured a 1 GiB golden build in %s", time.Since(booted).Round(time.Millisecond))
 
-	// NOT RECLAIMED WHILE ITS BUILDER HAS IT OPEN: the builder's mapping is a watcher.
-	if err := p.ReclaimGolden(t.Context(), builderLease); err == nil || !strings.Contains(err.Error(), "still open") {
-		t.Fatalf("ReclaimGolden while its builder runs = %v, want it refused as still open", err)
+	// NOT RECLAIMED WHILE ITS BUILDER LIVES: this node holds its jail, and the store sees
+	// the builder's mapping as a watcher, each refusing on its own.
+	if err := p.ReclaimGolden(t.Context(), builderLease); !errors.Is(err, provider.ErrGoldenInUse) {
+		t.Fatalf("ReclaimGolden while its builder runs = %v, want ErrGoldenInUse", err)
+	}
+
+	if err := client.ReclaimGolden(t.Context(), builderLease, deployment); !errors.Is(err, ceph.ErrGoldenOpen) ||
+		!strings.Contains(err.Error(), "is mapped by client.") {
+		t.Fatalf("the store's reclaim while the builder maps the golden = %v, want it refused as mapped", err)
 	}
 
 	if _, err := p.Destroy(t.Context(), builder); err != nil {

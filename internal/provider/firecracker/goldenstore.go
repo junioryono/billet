@@ -238,6 +238,18 @@ func (p *Provider) ReclaimGolden(ctx context.Context, builder string) error {
 		return fmt.Errorf("firecracker: %s does not name a golden's builder", bounded(builder))
 	}
 
+	// NOT WHILE THIS NODE STILL HOLDS ITS BUILDER: a jail is a builder not yet
+	// destroyed, whose device may still map the golden's disk though the store sees no
+	// watch on it for a moment (a lapsed watch the kernel registers again).
+	switch _, err := os.Lstat(p.jailFor(provider.InstanceName(builder)).dir()); {
+	case err == nil:
+		return fmt.Errorf("firecracker: %w: this node still holds the builder %s, so its golden is not "+
+			"reclaimed until it is destroyed", provider.ErrGoldenInUse, provider.InstanceName(builder))
+	case !errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("firecracker: could not tell whether this node still holds the builder of %s: %w",
+			builder, err)
+	}
+
 	store, err := p.goldenFiles()
 	if err != nil {
 		return err

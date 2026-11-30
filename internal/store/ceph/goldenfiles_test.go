@@ -43,8 +43,10 @@ func newGoldenFake() *goldenFake {
 
 		return []byte{}, nil
 	}
-	// NOTHING HAS A GOLDEN OPEN unless a test says so.
+	// NOTHING HAS A GOLDEN OPEN, AND NO BUILDER'S ROOT DISK IS IN THE POOL, unless a
+	// test says so.
 	f.answer["status"] = answering(`{"watchers":[]}`, nil)
+	f.answer["info"] = func(words []string) ([]byte, error) { return []byte{}, absent(words[len(words)-1]) }
 	f.answer["lock rm"] = func(words []string) ([]byte, error) {
 		if !slices.Contains(words, cookie) {
 			return nil, fmt.Errorf("lock rm of a cookie that does not hold the lock: %v", words)
@@ -311,7 +313,7 @@ func TestAReclaimRemovesItsFilesThenTheGenerationsThenTrashesTheDisk(t *testing.
 		t.Fatalf("ReclaimGolden: %v", err)
 	}
 
-	want := []string{"image-meta list", "status", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
+	want := []string{"image-meta list", "status", "info", "image-meta list", "rm", "image-meta list", "rm", "snap ls", "snap rm",
 		"snap rm", "trash mv"}
 	if got := f.dataVerbs(); !slices.Equal(got, want) {
 		t.Fatalf("the reclaim ran %v, want %v", got, want)
@@ -984,23 +986,47 @@ func TestANameNothingCanOpenIsFinishedBeforeAShareOrAReclaim(t *testing.T) {
 func TestAGoldenStillOpenIsNotReclaimed(t *testing.T) {
 	t.Parallel()
 
-	for name, status := range map[string]func([]string) ([]byte, error){
-		"watched": answering(`{"watchers":[{"address":"192.168.1.126:0/1","client":1,"cookie":1}]}`, nil),
-		"whose watchers cannot be read": func([]string) ([]byte, error) {
-			return nil, errors.New("rbd: (110) timed out")
+	for name, tc := range map[string]struct {
+		status, info func([]string) ([]byte, error)
+		// open says the refusal is ErrGoldenOpen, and said the clause it carries.
+		open bool
+		said string
+	}{
+		"watched": {
+			status: answering(`{"watchers":[{"address":"192.168.1.126:0/1","client":4127,"cookie":1}]}`, nil),
+			open:   true, said: `client.4127 at "192.168.1.126:0/1"`,
 		},
-		"whose answer names no watchers": answering(`{}`, nil),
+		"whose watchers cannot be read": {
+			status: func([]string) ([]byte, error) { return nil, errors.New("rbd: (110) timed out") },
+			said:   "could not tell",
+		},
+		"whose answer names no watchers": {status: answering(`{}`, nil), said: "did not name the watchers"},
+		"whose builder's root disk is back in the pool": {
+			info: answering(`{"name":"billet-x"}`, nil), open: true, said: "billet-" + testBuilder,
+		},
+		"whose builder's root disk cannot be asked about": {
+			info: func([]string) ([]byte, error) { return nil, errors.New("rbd: (110) timed out") },
+			said: "could not tell whether the builder's root disk",
+		},
 	} {
 		f := newGoldenFake()
 		f.answer["image-meta list"] = byImage(map[string]string{goldenPool + testGolden: ourDisk})
-		f.answer["status"] = status
 
-		if err := goldenFakeClient(t, f).ReclaimGolden(t.Context(), testBuilder, "dep-1"); err == nil {
-			t.Errorf("ReclaimGolden of a golden %s succeeded", name)
+		if tc.status != nil {
+			f.answer["status"] = tc.status
+		}
+
+		if tc.info != nil {
+			f.answer["info"] = tc.info
+		}
+
+		err := goldenFakeClient(t, f).ReclaimGolden(t.Context(), testBuilder, "dep-1")
+		if err == nil || errors.Is(err, ErrGoldenOpen) != tc.open || !strings.Contains(err.Error(), tc.said) {
+			t.Errorf("ReclaimGolden of a golden %s = %v, want open %t and %q", name, err, tc.open, tc.said)
 		}
 
 		for _, verb := range f.dataVerbs() {
-			if verb != "image-meta list" && verb != "status" {
+			if verb != "image-meta list" && verb != "status" && verb != "info" {
 				t.Errorf("a refused reclaim of a golden %s ran %s", name, verb)
 			}
 		}

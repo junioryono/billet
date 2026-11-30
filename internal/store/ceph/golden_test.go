@@ -86,9 +86,9 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 	}
 
 	// THE KERNEL CLIENT IS KEPT (#394): every one changes an image the paused guest's
-	// device still has mapped.
+	// device still has mapped, but the trash listing before them, which reads.
 	for _, call := range f.calls {
-		if !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
+		if subcommandOf(call) != "trash" && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
 			t.Errorf("%v may blocklist the kernel client that maps the clone", call)
 		}
 	}
@@ -532,4 +532,44 @@ func dropFlags(args []string) []string {
 	}
 
 	return words
+}
+
+// A GOLDEN'S NAME IS NOT PUBLISHED AGAIN WHILE A RECLAIMED ONE OF THAT NAME IS IN THE
+// TRASH, where the purge may still finish its move by name and would take the new one;
+// nor when the trash cannot be read. Nothing is snapshotted or renamed.
+func TestAGoldensNameIsNotPublishedWhileTheTrashHoldsIt(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		trash, failOn, said string
+		open                bool
+	}{
+		"the trash holds it": {trash: `[{"id":"abc","name":"` + testGolden + `"}]`, open: true,
+			said: "still in the trash"},
+		"the trash cannot be read":    {trash: "[]", failOn: "trash", said: "could not tell"},
+		"the trash is not json":       {trash: "nope", said: "json trash list"},
+		"the trash holds another one": {trash: `[{"id":"abc","name":"golden-other"}]`},
+	} {
+		f := newCloneFake()
+		f.trash, f.failOn = tc.trash, tc.failOn
+
+		_, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
+			testPublishedAt)
+
+		if tc.said == "" {
+			if err != nil {
+				t.Errorf("PublishRoot when %s = %v, want it published", name, err)
+			}
+
+			continue
+		}
+
+		if err == nil || errors.Is(err, ErrGoldenOpen) != tc.open || !strings.Contains(err.Error(), tc.said) {
+			t.Errorf("PublishRoot when %s = %v, want %q", name, err, tc.said)
+		}
+
+		if callIndex(f, "snap create") >= 0 || callIndex(f, "rename") >= 0 {
+			t.Errorf("PublishRoot when %s went on to publish: %v", name, f.calls)
+		}
+	}
 }

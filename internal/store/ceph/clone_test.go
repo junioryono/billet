@@ -32,10 +32,12 @@ type cloneFake struct {
 	// onFail runs whenever failOn answers with an error, before the answer: a test
 	// cancels the caller's context there, as a deadline passing mid-command would.
 	onFail func()
+	// trash is what `rbd trash list` reports, as json.
+	trash string
 }
 
 func newCloneFake() *cloneFake {
-	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB)}
+	return &cloneFake{device: "/dev/rbd0", mapped: "[]", size: 4 * int64(config.GiB), trash: "[]"}
 }
 
 func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, error) {
@@ -97,6 +99,8 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 		return []byte(f.mapped), nil
 	case "info":
 		return fmt.Appendf(nil, `{"size":%d}`, f.size), nil
+	case "trash":
+		return []byte(f.trash), nil
 	default:
 		return nil, nil
 	}

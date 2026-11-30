@@ -1436,14 +1436,22 @@ func (c *Client) holdTrash(handle string, hold trashHold) {
 // of them is often purged in the very pass that found the golden held (measured on
 // ubuntu-01, 2026-11-30), which would otherwise leave it for an hour.
 //
-// NO SOONER THAN goldenHeldRecheck after it was last asked, since a busy node purges a
-// root disk nearly every pass, and every held golden would otherwise be asked again
-// each time. The counter is this client's: a fork's disk another node purges makes
+// NO SOONER THAN goldenHeldRecheck after it was last asked, on either count, since a
+// busy node purges a root disk nearly every pass and removes cache images between
+// them, and every held golden would otherwise be asked again each time. The counter is this client's: a fork's disk another node purges makes
 // the golden due here only by the hour.
 func (c *Client) trashHeldDue(hold trashHold, now time.Time) bool {
-	rootPurged := hold.golden && c.rootPurges.Load() != hold.rootPurges && now.Sub(hold.at) >= goldenHeldRecheck
+	if now.Sub(hold.at) >= trashHeldRecheck {
+		return true
+	}
 
-	return c.cacheRemovals.Load() != hold.removals || rootPurged || now.Sub(hold.at) >= trashHeldRecheck
+	if hold.golden {
+		changed := c.cacheRemovals.Load() != hold.removals || c.rootPurges.Load() != hold.rootPurges
+
+		return changed && now.Sub(hold.at) >= goldenHeldRecheck
+	}
+
+	return c.cacheRemovals.Load() != hold.removals
 }
 
 // goldenHeldRecheck is the least time between two asks of a held golden that a purged
@@ -2847,11 +2855,17 @@ func isTrashMovePending(err error) bool {
 // is overtaken; a root disk's (billet-<lease>) is made again by a relaunch of its
 // lease, which could land between the proof and the move, so one is reported and
 // left for an operator. A reclaimed golden's (golden-<lease>) is finished like a
-// cache volume's: its name is made only by capturing its builder's lease, and a
-// reclaim moves it only once nothing has it open (ReclaimGolden), which a build
-// does, so nothing makes it again. Anything else, a live image of another id or an answer that cannot
-// tell, finishes nothing.
+// cache volume's while its builder's root disk is not in the pool: its name is made
+// only by capturing a builder, which needs that disk mapped for its boot and its hold
+// first, and a reclaim moved it only once nothing had it open. Anything else, a live
+// image of another id or an answer that cannot tell, finishes nothing.
 func (c *Client) resumeTrashMove(ctx context.Context, name, idInTrash string) error {
+	if builder, _, golden := goldenBuilderOf(name); golden && goldenTrashName(name) {
+		if err := c.goldenBuilderAbsent(ctx, builder); err != nil {
+			return fmt.Errorf("ceph: the interrupted trash move of %s is not resumed: %w", bounded(name), err)
+		}
+	}
+
 	if kind, _, ok := cacheImageName(name); !goldenTrashName(name) && (!ok || kind != "v") {
 		return fmt.Errorf("ceph: %s is not a cache volume, whose name is never made again, so its "+
 			"interrupted trash move is left for an operator (`rbd trash mv` of the name, once nothing can "+

@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/provider/firecracker"
@@ -26,6 +28,22 @@ var (
 	_ firecracker.GoldenRootDisk  = cephRootDisk{}
 	_ firecracker.GoldenFileStore = cephRootDisk{}
 )
+
+// ReclaimGolden reclaims builder's golden, answering the store's refusal of one still
+// open as the provider's ErrGoldenInUse, so a caller can tell ask-again from could-not-
+// tell without knowing the store.
+func (d cephRootDisk) ReclaimGolden(ctx context.Context, builder, deployment string) error {
+	return reclaimRefusal(d.Client.ReclaimGolden(ctx, builder, deployment))
+}
+
+// reclaimRefusal is the store's reclaim error in the provider's words.
+func reclaimRefusal(err error) error {
+	if errors.Is(err, ceph.ErrGoldenOpen) {
+		return fmt.Errorf("%w: %w", provider.ErrGoldenInUse, err)
+	}
+
+	return err
+}
 
 // GoldenDisks lists the cache pool's goldens.
 func (d cephRootDisk) GoldenDisks(ctx context.Context) ([]provider.GoldenDisk, error) {

@@ -995,6 +995,21 @@ func TestTheStoresGoldensAreReclaimedAsThisDeployments(t *testing.T) {
 		t.Errorf("the store was asked %v, want %v", got, want)
 	}
 
+	// NOT WHILE THIS NODE STILL HOLDS THE BUILDER, whose jail is there until it is
+	// destroyed: the store is not asked.
+	held := newHarness(t)
+	if err := os.MkdirAll(held.p.jailFor(provider.InstanceName(theBuilder)).dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := held.p.ReclaimGolden(t.Context(), theBuilder); !errors.Is(err, provider.ErrGoldenInUse) {
+		t.Errorf("ReclaimGolden while this node holds the builder = %v, want ErrGoldenInUse", err)
+	}
+
+	if got := held.disk.calledStore(); slices.Contains(got, "reclaim "+testDeployment+" "+theBuilder) {
+		t.Errorf("the store was asked %v while this node holds the builder", got)
+	}
+
 	h.p.disk = plainDisk{h.disk}
 
 	for name, call := range map[string]func() error{

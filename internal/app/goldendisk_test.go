@@ -1,9 +1,17 @@
 package app
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/store/ceph"
 )
 
@@ -39,5 +47,64 @@ func TestTheStoresGoldensAreTranslatedFieldForField(t *testing.T) {
 
 	if bare := disks[1]; bare.Disk || bare.Shared || bare.Deployment != "" {
 		t.Errorf("a golden with nothing recorded became %+v", bare)
+	}
+}
+
+// A RECLAIM THE STORE REFUSED AS STILL OPEN IS THE PROVIDER'S ErrGoldenInUse, which a
+// caller asks again; any other refusal stays what it was, never in use.
+func TestAReclaimOfAGoldenStillOpenIsInUse(t *testing.T) {
+	t.Parallel()
+
+	open := fmt.Errorf("ceph: %w: billet-cache/golden-x is mapped by client.1", ceph.ErrGoldenOpen)
+	if err := reclaimRefusal(open); !errors.Is(err, provider.ErrGoldenInUse) || !errors.Is(err, ceph.ErrGoldenOpen) {
+		t.Errorf("reclaimRefusal(open) = %v, want ErrGoldenInUse wrapping the store's", err)
+	}
+
+	unknown := errors.New("ceph: could not tell whether anything has billet-cache/golden-x open")
+	if err := reclaimRefusal(unknown); errors.Is(err, provider.ErrGoldenInUse) || !errors.Is(err, unknown) {
+		t.Errorf("reclaimRefusal(could not tell) = %v, want it unchanged", err)
+	}
+
+	if err := reclaimRefusal(nil); err != nil {
+		t.Errorf("reclaimRefusal(nil) = %v", err)
+	}
+}
+
+// AND THE NODE'S DISK ANSWERS THROUGH IT: a Firecracker node's root disk, over an rbd
+// that says something has the golden mapped, refuses as ErrGoldenInUse, so the
+// translation is the method a node calls and not the store's, promoted beside it.
+//
+// NOT PARALLEL: it writes an executable and runs it, which a parallel test's fork can
+// find still open for writing.
+func TestTheNodesDiskReclaimsThroughTheTranslation(t *testing.T) {
+	rbd := filepath.Join(t.TempDir(), "rbd")
+
+	script := `#!/bin/sh
+for word in "$@"; do last2="$last1"; last1="$word"; done
+case "$*" in
+*"lock ls"*) echo '[]' ;;
+*"image-meta list"*) echo '{"billet.golden.deployment":"dep-1"}' ;;
+*" status "*) echo '{"watchers":[{"address":"192.0.2.1:0/1","client":7}]}' ;;
+*) exit 0 ;;
+esac
+`
+	if err := os.WriteFile(rbd, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := ceph.New(config.CephConfig{User: "site-reader", ImagePool: "billet-images",
+		CachePool: "billet-cache"}, ceph.WithBinary(rbd), ceph.WithCephBinary(rbd))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	disk, ok := FirecrackerRootDisk(client).(firecracker.GoldenFileStore)
+	if !ok {
+		t.Fatal("a Firecracker node's root disk keeps no golden files")
+	}
+
+	err = disk.ReclaimGolden(t.Context(), "0123456789abcdef0123456789abcdef", "dep-1")
+	if !errors.Is(err, provider.ErrGoldenInUse) || !strings.Contains(err.Error(), "client.7") {
+		t.Fatalf("ReclaimGolden of a mapped golden = %v, want ErrGoldenInUse naming who maps it", err)
 	}
 }
