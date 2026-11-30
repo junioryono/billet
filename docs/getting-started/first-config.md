@@ -61,7 +61,25 @@ tiers:
 
 A `server` block for the control plane, a `github` block for the App, a `node` block for this machine as the one that runs jobs, and `tiers`, where each tier is one `runs-on` label. A label reads the way GitHub's own do: size, then OS and release (`billet-4vcpu-ubuntu-2404`), with `-arm` on an arm64 machine, where `arch:` says `arm64`. [Configuration](../reference/configuration.md) documents every key.
 
-**The image is GitHub's runner and not GitHub's whole toolset.** `ghcr.io/actions/actions-runner` is the runner on Ubuntu 24.04. Tools a hosted runner has preinstalled (JDKs, browsers, the tool cache) arrive through their `setup-*` actions, which download them on first use; `actions/setup-node`, `setup-python` and the rest work unchanged. A container cannot run `docker build` inside a job. A [Firecracker host](../deploying/linux-firecracker-host.md) boots GitHub's full toolset image and can.
+## Two images
+
+**`ghcr.io/actions/actions-runner:latest`, what `init` writes, is GitHub's runner and not GitHub's toolset.** It is the runner on Ubuntu 24.04 and runs as soon as the node starts. A tool a hosted runner has preinstalled (Node, Python, Java, Go, .NET, the tool cache) arrives through its `setup-*` action, which downloads it on every job. A workflow that calls `node` or `java` without one fails here.
+
+**`ubuntu-2404-x64@verified` is the hosted runner's toolset.** It is the image billet builds each week from GitHub's own `ubuntu-24.04` template for Firecracker, run as a container: a workflow written for `ubuntu-24.04` that uses what that image has preinstalled runs unchanged, and `setup-*` actions find their tools in its cache. Choose it when your workflows assume a hosted runner; it costs a download of about 15 GiB, about 70 GB of disk for docker to keep it, and about 150 GB free while a pull makes it (measured in [the record](../reference/records/docker-toolset-image.md)). On an arm64 machine it is `ubuntu-2404-arm64@verified`. Generate it with:
+
+```bash
+billet init --org your-org --accept-shared-kernel --image ubuntu-2404-x64@verified --config ~/billet.yaml
+```
+
+and, once the node is running and has registered ([Run your first job](first-job.md)), make it on the node, as root because it mounts billet's image (Linux only):
+
+```bash
+sudo billet images pull --config ~/billet.yaml
+```
+
+Until then its tiers refuse every job, and `billet check` says so. The image leaves out the Android SDK, CodeQL, Firefox, Chrome and Edge, whose licenses forbid billet redistributing them; [Guest images](../operating/guest-images.md#components-the-image-leaves-out) says how a deployment that accepts them has them installed. [ADR-037](../reference/decisions/adr-037-docker-tier-runs-the-guest-image.md) records the design.
+
+**Neither can run `docker build` inside a job**: a container has no daemon of its own. A [Firecracker host](../deploying/linux-firecracker-host.md) boots the same toolset in a microVM with Docker running, and can.
 
 ## Two rules about the file
 

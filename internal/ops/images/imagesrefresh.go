@@ -3,6 +3,7 @@ package images
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"strconv"
 	"strings"
@@ -69,7 +70,7 @@ func cmdImagesRefresh(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet images refresh", env.Stdout)
 	cfgPath := cli.AddConfigFlag(fs)
 	keep := fs.Int("keep", 3, "how many verified generations to leave per guest contract "+
-		"after a pull; 0 reaps nothing")
+		"after a pull, or on a docker node how many images of each name (default 2 there); 0 reaps nothing")
 	dryRun := fs.Bool("dry-run", false, "say what would be pulled and pull nothing")
 
 	if err := cli.Parse(fs, args); err != nil {
@@ -128,6 +129,18 @@ func cmdImagesRefresh(ctx context.Context, env cli.Env, args []string) error {
 
 	case config.ProviderFirecracker:
 		return refreshFirecrackerImages(ctx, env, cfg, *cfgPath, *keep, *dryRun)
+
+	case config.ProviderDocker:
+		// EACH IMAGE IS THE WHOLE TOOLSET, so a docker node keeps two unless told.
+		dockerKeep := defaultDockerKeep
+
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "keep" {
+				dockerKeep = *keep
+			}
+		})
+
+		return refreshDockerImages(ctx, env, cfg, *cfgPath, dockerKeep, *dryRun)
 
 	default:
 		fmt.Fprintf(env.Stdout, "a %s node boots no image billet publishes; nothing to do.\n",

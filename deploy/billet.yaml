@@ -134,6 +134,9 @@ tiers:
     vcpu: 2
     memory: 8GiB
     disk: 40GiB
+    # GitHub's runner and not its toolset; `ubuntu-2404-x64@verified`, with
+    # `arch: x64`, runs billet's image of the hosted runner's whole toolset once
+    # `sudo billet images pull` has made it on this node (ADR-037).
     image: ghcr.io/actions/actions-runner:latest
     command: ["./run.sh"]
 

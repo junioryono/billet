@@ -1695,6 +1695,19 @@ func printInitNext(env cli.Env, cfgPath string, p initconfig.Params, trusted boo
 		fmt.Fprintf(env.Stdout, "       billet node --config %s\n", pathArg)
 	}
 
+	// A DOCKER TIER RUNNING BILLET'S IMAGE HAS NOTHING TO RUN UNTIL A PULL MAKES IT
+	// (ADR-037), which needs the node registered first: it reads what the deployment
+	// accepts from the record a registration writes.
+	if name, verified := config.DockerVerifiedImage(p.Image); verified && kind == config.ProviderDocker {
+		fmt.Fprintf(env.Stdout, "\nThe tiers run %s, billet's image of the hosted runner's toolset, as a "+
+			"container this node makes from billet's published guest image. Once the node has "+
+			"registered, make it (a download of about 15 GiB, about 70 GB for docker to keep it and about "+
+			"150 GB free while it is made; root, because "+
+			"it mounts the image):\n\n", name)
+		fmt.Fprintf(env.Stdout, "       sudo billet images pull --config %s\n\n", pathArg)
+		fmt.Fprintf(env.Stdout, "Until then those tiers refuse every job, naming that command.\n")
+	}
+
 	// Untrusted is reachable on every backend but codebuild; docker reaches it only
 	// with --accept-shared-kernel, having errored before here without either answer.
 	if !trusted && kind == config.ProviderFirecracker {

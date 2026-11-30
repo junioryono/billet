@@ -739,7 +739,9 @@ func (t Tier) ImageOptionErrors(where string) []error {
 		}
 	}
 
-	return append(errs, t.tartImageErrors(where)...)
+	errs = append(errs, t.tartImageErrors(where)...)
+
+	return append(errs, t.dockerImageErrors(where)...)
 }
 
 // tartImageErrors refuses a `@verified` the image Tart would boot cannot mean: on another
@@ -956,6 +958,7 @@ func (c *Config) validateTiers() []error {
 		}
 		errs = append(errs, t.LaunchErrors(where)...)
 		errs = append(errs, t.tartImageErrors(where)...)
+		errs = append(errs, t.dockerImageErrors(where)...)
 		if t.WarmPool < 0 {
 			errs = append(errs, fmt.Errorf("%s: warm_pool must not be negative", where))
 		} else if t.WarmPool > 0 {
