@@ -31,4 +31,13 @@ func TestArchIsOnlyForAnotherMachineAndTravelsWithTheReEmit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "another machine") {
 		t.Errorf("an empty --arch on a generation for this machine was not refused: %v", err)
 	}
+
+	// ON THE BLOCK IT IS FOR, an empty one is refused as a value it cannot use,
+	// not read as absent and answered with this machine's or a request for one.
+	declared := append(emitAnsibleArgs(filepath.Join(t.TempDir(), "billet.yaml")),
+		"--max-vcpu", "8", "--max-memory", "32GiB", "--arch", "")
+	_ = captureStderr(t, func() { _ = capture(t, func() { err = Init(t.Context(), processEnv(), declared) }) })
+	if err == nil || !strings.Contains(err.Error(), `--arch is ""`) {
+		t.Errorf("an empty --arch on another machine's block was not refused as a value: %v", err)
+	}
 }

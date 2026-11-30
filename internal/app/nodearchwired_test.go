@@ -8,12 +8,12 @@ import (
 )
 
 // THE NODE'S REGISTRATION CARRIES NodeArchitectures: Node.Run hands its loop
-// `Architectures: NodeArchitectures(<cfg>, runtime.GOARCH)`. A node that left it
-// out would register no architecture, and every tier naming one (each tier
-// `billet init` writes) would place nowhere, while the e2e harness, which builds
-// its own loop, went on passing. Asserted on the source for the reason
-// TestNodeRunHandsTheLoopTheRecordWriter is: a running loop needs a control plane
-// this package's tests do not stand up.
+// `Architectures: NodeArchitectures(cfg, runtime.GOARCH)`, cfg being n.cfg. A
+// node that left it out would register no architecture, and every tier naming
+// one (each tier `billet init` writes) would place nowhere, while the e2e
+// harness, which builds its own loop, went on passing. Asserted on the source for
+// the reason TestNodeRunHandsTheLoopTheRecordWriter is: a running loop needs a
+// control plane this package's tests do not stand up.
 func TestNodeRunRegistersItsArchitectures(t *testing.T) {
 	t.Parallel()
 
@@ -22,16 +22,11 @@ func TestNodeRunRegistersItsArchitectures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var run *ast.FuncDecl
+	run := nodeRun(t, file)
 
-	for _, d := range file.Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "Run" && fd.Recv != nil {
-			run = fd
-		}
-	}
-
-	if run == nil {
-		t.Fatal("node.go has no Node.Run")
+	// cfg is n.cfg: `cfg, p := n.cfg, n.provider` binds it first.
+	if !bindsConfig(run) {
+		t.Fatal("Node.Run no longer binds cfg to n.cfg first, so this test cannot tell which config it reports")
 	}
 
 	found := false
@@ -84,10 +79,59 @@ func TestNodeRunRegistersItsArchitectures(t *testing.T) {
 	}
 }
 
-// isGOARCHCall says call is `<name>(<anything>, runtime.GOARCH)`.
+func nodeRun(t *testing.T, file *ast.File) *ast.FuncDecl {
+	t.Helper()
+
+	for _, d := range file.Decls {
+		if fd, ok := d.(*ast.FuncDecl); ok && fd.Name.Name == "Run" && fd.Recv != nil {
+			return fd
+		}
+	}
+
+	t.Fatal("node.go has no Node.Run")
+
+	return nil
+}
+
+// bindsConfig says Run's first statement assigns `<recv>.cfg` to cfg.
+func bindsConfig(run *ast.FuncDecl) bool {
+	if len(run.Body.List) == 0 || len(run.Recv.List) == 0 || len(run.Recv.List[0].Names) == 0 {
+		return false
+	}
+
+	assign, ok := run.Body.List[0].(*ast.AssignStmt)
+	if !ok || len(assign.Lhs) != len(assign.Rhs) {
+		return false
+	}
+
+	recv := run.Recv.List[0].Names[0].Name
+
+	for i, lhs := range assign.Lhs {
+		if name, ok := lhs.(*ast.Ident); !ok || name.Name != "cfg" {
+			continue
+		}
+
+		sel, ok := assign.Rhs[i].(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "cfg" {
+			return false
+		}
+
+		x, ok := sel.X.(*ast.Ident)
+
+		return ok && x.Name == recv
+	}
+
+	return false
+}
+
+// isGOARCHCall says call is `<name>(cfg, runtime.GOARCH)`.
 func isGOARCHCall(call *ast.CallExpr, name string) bool {
 	fn, ok := call.Fun.(*ast.Ident)
 	if !ok || fn.Name != name || len(call.Args) != 2 {
+		return false
+	}
+
+	if cfg, ok := call.Args[0].(*ast.Ident); !ok || cfg.Name != "cfg" {
 		return false
 	}
 
