@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/app"
@@ -24,6 +25,9 @@ type backupOptions struct {
 	configPath string
 	out        string
 	noUpload   bool
+	// secretKeysTo is where the archive of the workspace secrets' keys goes, which
+	// is never the ledger's archive (#1008).
+	secretKeysTo string
 }
 
 // cmdLocalBackup captures this deployment as ONE unit.
@@ -51,6 +55,9 @@ func cmdLocalBackup(ctx context.Context, env cli.Env, args []string) error {
 	out := fs.String("out", "", "the directory to write the backup to (created, must be empty)")
 	noUpload := fs.Bool("no-upload", false,
 		"write the archive and do NOT copy it to backup.s3, even though the config names one")
+	secretKeysTo := fs.String("secret-keys-to", "",
+		"the directory to write the workspace secrets' key archive under, never the ledger's archive "+
+			"(required once the ledger names a secret key)")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -62,7 +69,7 @@ func cmdLocalBackup(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	return runLocalBackup(ctx, env, backupOptions{
-		configPath: *cfgPath, out: *out, noUpload: *noUpload,
+		configPath: *cfgPath, out: *out, noUpload: *noUpload, secretKeysTo: *secretKeysTo,
 	})
 }
 
@@ -88,6 +95,11 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	dest, err := filepath.Abs(o.out)
 	if err != nil {
 		return fmt.Errorf("resolve --out %s: %w", o.out, err)
+	}
+
+	keysTo, err := secretKeysDestination(o.secretKeysTo, dest)
+	if err != nil {
+		return err
 	}
 
 	// THE BLANKET REFUSAL THAT USED TO BE HERE IS GONE, and deleting it is half of
@@ -251,6 +263,11 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	printBackup(env, m, dest)
 	noteWorkspacesKeys(env, cfg)
 
+	// THE KEYS BESIDE THE LEDGER, NEVER IN ITS ARCHIVE, under the exclusion this
+	// backup already holds. A failure here is reported after the ledger's archive is
+	// safe and sent, as a missing ledger is.
+	keysErr := backupSecretKeys(ctx, env, cfg, db, deployment, keysTo)
+
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
 	// A backup nobody can see is not one, so the directory is always there before
 	// anything is asked of a network.
@@ -259,10 +276,79 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 		fmt.Fprintf(env.Stdout, "note     --no-upload: this archive was NOT copied to backup.s3, so it is on\n")
 		fmt.Fprintf(env.Stdout, "         the same disk as the deployment it protects\n")
 
-		return src.missingLedger(dest)
+		return errors.Join(src.missingLedger(dest), keysErr)
 	}
 
-	return errors.Join(uploadArchive(ctx, env, cfg, dest, deployment), src.missingLedger(dest))
+	return errors.Join(uploadArchive(ctx, env, cfg, dest, deployment), src.missingLedger(dest), keysErr)
+}
+
+// secretKeysDestination resolves --secret-keys-to, refusing one inside the ledger's
+// archive: the two never travel together (#1008).
+func secretKeysDestination(given, dest string) (string, error) {
+	if given == "" {
+		return "", nil
+	}
+
+	keysTo, err := filepath.Abs(given)
+	if err != nil {
+		return "", fmt.Errorf("resolve --secret-keys-to %s: %w", given, err)
+	}
+
+	if rel, err := filepath.Rel(dest, keysTo); err == nil && rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("--secret-keys-to %s is inside the ledger's archive %s; the ledger and the keys "+
+			"that open its values never travel in one archive", keysTo, dest)
+	}
+
+	return keysTo, nil
+}
+
+// backupSecretKeys writes the archive of every workspace secret key the ledger
+// names under keysTo, and refuses (after the ledger's archive is written) a ledger
+// that names one when no keysTo was given: a backup that kept the ledger and lost
+// its keys restores values nothing opens.
+func backupSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment,
+	keysTo string,
+) error {
+	a, err := app.NewAllocator(cfg, db)
+	if err != nil {
+		return fmt.Errorf("read the workspace secrets' keys: %w", err)
+	}
+
+	keys, err := a.SecretKeys(ctx)
+	if err != nil {
+		return fmt.Errorf("read the workspace secrets' keys: %w", err)
+	}
+
+	if len(keys) == 0 {
+		return nil
+	}
+
+	fmt.Fprintln(env.Stdout)
+
+	if keysTo == "" {
+		fmt.Fprintf(env.Stdout, "warn     the ledger names %d workspace secret keys, and no --secret-keys-to was "+
+			"given\n", len(keys))
+
+		return fmt.Errorf("the ledger names %d workspace secret keys and this backup did not archive them: pass "+
+			"--secret-keys-to <dir>, apart from the ledger's archives, or run `billet workspaces secrets key "+
+			"export`", len(keys))
+	}
+
+	path, written, err := app.ArchiveSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment, keysTo, time.Now())
+	if err != nil {
+		return fmt.Errorf("archive the workspace secrets' keys: %w", err)
+	}
+
+	if written {
+		fmt.Fprintf(env.Stdout, "keys     wrote %s (%d keys), apart from the ledger's archive\n", path, len(keys))
+	} else {
+		fmt.Fprintf(env.Stdout, "keys     %s already holds these %d keys\n", path, len(keys))
+	}
+
+	fmt.Fprintf(env.Stdout, "         it is NOT copied to backup.s3: keep it somewhere the ledger's archives are not\n")
+
+	return nil
 }
 
 // ledgerCopy is how a backup's ledger travels: exactly one of the three is set.

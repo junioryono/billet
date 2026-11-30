@@ -13,6 +13,7 @@ import (
 	"github.com/junioryono/billet/internal/ops/setup"
 
 	"github.com/junioryono/billet/internal/ops/fleetops"
+	"github.com/junioryono/billet/internal/ops/workspaces"
 
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
@@ -20,6 +21,7 @@ import (
 	"github.com/junioryono/billet/internal/hostauthority"
 	"github.com/junioryono/billet/internal/initconfig"
 	"github.com/junioryono/billet/internal/lifeops"
+	"github.com/junioryono/billet/internal/secretkeys"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/wirecert"
 )
@@ -45,6 +47,9 @@ type restoreOptions struct {
 	fromBackup string
 	deployment string
 	into       string
+	// secretKeys is the archive of the workspace secrets' keys to import beside
+	// the deployment (#1008), which never travels in the deployment's archive.
+	secretKeys string
 }
 
 // cmdLocalRestore puts a backup back, as one unit or not at all.
@@ -82,6 +87,9 @@ func cmdLocalRestore(ctx context.Context, env cli.Env, args []string) error {
 	ledgerAttached := fs.Bool("external-ledger-attached", false,
 		"assert that the external ledger this backup's identity belongs to has been restored "+
 			"and this host's config points at it")
+	secretKeys := fs.String("secret-keys", "",
+		"the archive of the workspace secrets' keys to import beside the deployment; without it, the "+
+			"restored ledger opens no workspace secret until they are imported")
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
@@ -111,7 +119,7 @@ func cmdLocalRestore(ctx context.Context, env cli.Env, args []string) error {
 	return runLocalRestore(ctx, env, restoreOptions{
 		configPath: *cfgPath, from: *from, dryRun: *dryRun,
 		fenced: *fenced, abandon: *abandon, ledgerAttached: *ledgerAttached,
-		fromBackup: *fromBackup, deployment: *deployment, into: *into,
+		fromBackup: *fromBackup, deployment: *deployment, into: *into, secretKeys: *secretKeys,
 	})
 }
 
@@ -176,6 +184,18 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	printArchive(env, archive)
 	printRestorePlan(env, plan)
 
+	// THE KEY ARCHIVE IS VERIFIED BEFORE ANYTHING IS INSTALLED, so one of another
+	// deployment, or altered, refuses the restore rather than failing after it.
+	if o.secretKeys != "" {
+		m, _, err := secretkeys.ReadArchive(o.secretKeys, archive.Manifest.DeploymentID)
+		if err != nil {
+			return fmt.Errorf("--secret-keys %s: %w", o.secretKeys, err)
+		}
+
+		fmt.Fprintf(env.Stdout, "\nkeys     %s holds %d workspace secret keys of this deployment, imported once "+
+			"the restore is complete\n", o.secretKeys, len(m.Keys))
+	}
+
 	if len(plan.Refusals) > 0 {
 		return refusedRestore(plan.Refusals)
 	}
@@ -239,6 +259,16 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 		Now:           time.Now,
 		Actor:         fleetops.Actor(env),
 	})
+
+	// THE KEYS ONLY ONTO A COMPLETE RESTORE, under the exclusion it still holds; and
+	// their failure is kept apart from the restore's, which is finished and correct
+	// whatever happens here (--abandon is no answer to a key that did not import).
+	var keysErr error
+
+	if err == nil && o.secretKeys != "" {
+		keysErr = importRestoredSecretKeys(env, plan.Target.StateDir, archive.Manifest.DeploymentID, o.secretKeys)
+	}
+
 	if rerr := acc.Release(); rerr != nil {
 		err = errors.Join(err, rerr)
 	}
@@ -252,6 +282,37 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	repairRestoredOwnership(env, plan)
 
 	printRestored(env, archive, target, res)
+
+	if o.secretKeys == "" {
+		fmt.Fprintf(env.Stdout, "\nnote     no --secret-keys was given: if this deployment's ledger names workspace "+
+			"secret keys, it opens\n         none of their values until `billet workspaces secrets key import` puts "+
+			"them back\n")
+	}
+
+	return keysErr
+}
+
+// importRestoredSecretKeys installs a key archive beside a deployment just restored,
+// and hands what it wrote to the service account.
+func importRestoredSecretKeys(env cli.Env, stateDir, deployment, from string) error {
+	got, err := workspaces.ImportSecretKeys(stateDir, deployment, from)
+	if err != nil {
+		return fmt.Errorf("the restore is COMPLETE, and the workspace secrets' keys were not imported: %w; run "+
+			"`billet workspaces secrets key import --from %s` once the cause is fixed", err, from)
+	}
+
+	for _, id := range got.Installed {
+		fmt.Fprintf(env.Stdout, "keys     imported workspace secret key %s\n", id)
+	}
+
+	for _, id := range got.Already {
+		fmt.Fprintf(env.Stdout, "keys     workspace secret key %s was already here\n", id)
+	}
+
+	if err := workspaces.HandBackSecretKeys(stateDir, got.Installed); err != nil {
+		return fmt.Errorf("the restore is COMPLETE and the keys are imported, and they could not all be given to "+
+			"the service account: %w", err)
+	}
 
 	return nil
 }

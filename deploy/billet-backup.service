@@ -52,7 +52,13 @@ EnvironmentFile=-/etc/billet/server.env
 # The archive is a directory of 0600 files inside a 0700 directory, and it holds
 # TWO private keys. StateDirectory= creates this owned by the service account
 # with the mode below and nothing else on the machine can read it.
-StateDirectory=billet/backups
+#
+# THE WORKSPACE SECRETS' KEYS GO TO A DIRECTORY OF THEIR OWN (#1008), never into
+# the ledger's archive or beside it in this one: an archive of the ledger and one
+# of the keys together open every workspace secret, so no single copy of either
+# directory carries both. Written only when the ledger names a key, and once per
+# set of keys.
+StateDirectory=billet/backups billet/secret-key-backups
 StateDirectoryMode=0700
 
 # EACH RUN WRITES A NEW DIRECTORY, because `billet local backup` refuses a
@@ -62,7 +68,7 @@ StateDirectoryMode=0700
 # date's own %Y, %m, %d, %H, %M and %S; nothing here is a systemd specifier, and
 # the hostname is not part of the name); an operator wanting a different scheme
 # edits this line.
-ExecStart=/usr/bin/sh -c '/usr/bin/billet local backup --config /etc/billet/billet.yaml --out /var/lib/billet/backups/$(date -u +%%Y-%%m-%%dT%%H-%%M-%%SZ)'
+ExecStart=/usr/bin/sh -c '/usr/bin/billet local backup --config /etc/billet/billet.yaml --out /var/lib/billet/backups/$(date -u +%%Y-%%m-%%dT%%H-%%M-%%SZ) --secret-keys-to /var/lib/billet/secret-key-backups'
 
 # LOCAL COPIES ARE NOT PRUNED BY BILLET. Nothing here deletes an archive: every
 # one holds a copy of the GitHub App private key GitHub issues exactly once, and

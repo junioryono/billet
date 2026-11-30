@@ -54,14 +54,17 @@ EnvironmentFile=-{{ billet_server_environment_path }}
 # The archive is a directory of 0600 files inside a 0700 directory, and it holds
 # TWO private keys. StateDirectory= creates this owned by the service account
 # with the mode below and nothing else on the machine can read it.
-StateDirectory=billet/backups
+#
+# The workspace secrets' keys go to a directory of their own (#1008), never into
+# the ledger's archive: the two together open every workspace secret.
+StateDirectory=billet/backups billet/secret-key-backups
 StateDirectoryMode=0700
 
 # EACH RUN WRITES A NEW DIRECTORY, because `billet local backup` refuses a
 # destination that is not empty. The name is the UTC time to the second (the
 # doubled percent signs are systemd's escape for date's own fields; the hostname
 # is not part of the name).
-ExecStart=/usr/bin/sh -c '/usr/bin/billet local backup --config /etc/billet/billet.yaml --out /var/lib/billet/backups/$(date -u +%%Y-%%m-%%dT%%H-%%M-%%SZ)'
+ExecStart=/usr/bin/sh -c '/usr/bin/billet local backup --config /etc/billet/billet.yaml --out /var/lib/billet/backups/$(date -u +%%Y-%%m-%%dT%%H-%%M-%%SZ) --secret-keys-to /var/lib/billet/secret-key-backups'
 
 # LOCAL COPIES ARE NOT PRUNED BY BILLET. Every archive holds a copy of the GitHub
 # App private key GitHub issues exactly once, and a unit that removes credentials

@@ -262,44 +262,52 @@ func Read(dir, deployment, id string) (Key, error) {
 		return Key{}, err
 	}
 
-	k, err := readOne(filepath.Join(dir, FileName(id)), deployment, id)
-	if !errors.Is(err, fs.ErrNotExist) {
-		return k, err
-	}
-
-	k, err = readOne(filepath.Join(dir, RetiredName, FileName(id)), deployment, id)
-	if errors.Is(err, fs.ErrNotExist) {
-		return Key{}, fmt.Errorf("%w: key %s", ErrKeyAbsent, id)
-	}
+	k, _, err := readFile(dir, deployment, id)
 
 	return k, err
 }
 
-func readOne(path, deployment, id string) (Key, error) {
+// readFile is a key and the file's bytes, from dir or its retired keys, under Read's
+// rules.
+func readFile(dir, deployment, id string) (Key, []byte, error) {
+	k, body, err := readOne(filepath.Join(dir, FileName(id)), deployment, id)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return k, body, err
+	}
+
+	k, body, err = readOne(filepath.Join(dir, RetiredName, FileName(id)), deployment, id)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Key{}, nil, fmt.Errorf("%w: key %s", ErrKeyAbsent, id)
+	}
+
+	return k, body, err
+}
+
+func readOne(path, deployment, id string) (Key, []byte, error) {
 	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 	if err != nil {
 		// THE NOT-THERE CASE ALONE IS ABSENCE; every other failure says so, wrapped
 		// as itself.
-		return Key{}, fmt.Errorf("secretkeys: open %s: %w", path, err)
+		return Key{}, nil, fmt.Errorf("secretkeys: open %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 
 	if info.Mode().Perm()&0o077 != 0 {
-		return Key{}, fmt.Errorf("secretkeys: %s is mode %o; a key file is its owner's alone (0600)", path,
+		return Key{}, nil, fmt.Errorf("secretkeys: %s is mode %o; a key file is its owner's alone (0600)", path,
 			info.Mode().Perm())
 	}
 
 	body, err := regularfile.ReadAllLimited(f, path, maxKeyFile)
 	if err != nil {
-		return Key{}, fmt.Errorf("secretkeys: read %s: %w", path, err)
+		return Key{}, nil, fmt.Errorf("secretkeys: read %s: %w", path, err)
 	}
 
 	k, err := Decode(body, deployment, id)
 	if err != nil {
-		return Key{}, fmt.Errorf("%s: %w", path, err)
+		return Key{}, nil, fmt.Errorf("%s: %w", path, err)
 	}
 
-	return k, nil
+	return k, body, nil
 }
 
 // Retire moves a key's file into dir's retired keys, which it creates mode 0700, and
@@ -345,13 +353,13 @@ func Retire(inst durablefile.Installer, dir, id string) error {
 // Present is the ids of the key files in dir and in its retired keys, each sorted:
 // what `billet workspaces secrets key status` compares with the ledger's registry.
 // A name that is not a key file's is not listed.
-func Present(dir string) (current, retired []string, err error) {
-	current, err = keyFilesIn(dir)
+func Present(dir string) ([]string, []string, error) {
+	current, err := keyFilesIn(dir)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	retired, err = keyFilesIn(filepath.Join(dir, RetiredName))
+	retired, err := keyFilesIn(filepath.Join(dir, RetiredName))
 
 	return current, retired, err
 }

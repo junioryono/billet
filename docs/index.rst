@@ -59,6 +59,7 @@
    operating/egress
    operating/credential-homes
    operating/workspaces-app
+   operating/workspace-secrets
    operating/compatibility
    operating/upgrades
    operating/backup-restore-recover

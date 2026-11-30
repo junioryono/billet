@@ -502,9 +502,9 @@ func TestNoKeyIsRendered(t *testing.T) {
 	}
 
 	for verb, rendered := range map[string]string{
-		"%v": fmt.Sprintf("%v", k), "%x": fmt.Sprintf("%x", k), "%#v": fmt.Sprintf("%#v", k),
+		"%v": fmt.Sprintf("[%v]", k), "%x": fmt.Sprintf("%x", k), "%#v": fmt.Sprintf("%#v", k),
 		"%+v holder": fmt.Sprintf("%+v", holder), "%#v holder": fmt.Sprintf("%#v", holder),
-		"%v ring": fmt.Sprintf("%v", ring), "%#v ring": fmt.Sprintf("%#v", ring), "json": string(marshalled),
+		"%v ring": fmt.Sprintf("[%v]", ring), "%#v ring": fmt.Sprintf("%#v", ring), "json": string(marshalled),
 		"slog": logged.String(),
 	} {
 		if strings.Contains(rendered, hexKey) || strings.Contains(rendered, string(raw)) {

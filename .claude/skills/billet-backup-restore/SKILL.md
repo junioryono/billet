@@ -25,6 +25,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Publication goes file by file, hashes through a descriptor, and the identity check precedes the close.**
 - **A failed restore leaves the ledger fenced with a journal.**
 - **A restore runs as root and hands back what it wrote.**
+- **The ledger and the keys that open its workspace secrets never travel in one archive (#1008).**
 
 ### Recover: [references/recover.md](references/recover.md)
 

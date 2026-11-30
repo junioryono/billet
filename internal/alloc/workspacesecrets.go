@@ -198,7 +198,9 @@ func (a *Allocator) SecretKeys(ctx context.Context) ([]SecretKey, error) {
 			return fmt.Errorf("alloc: list the secret keys: %w", err)
 		}
 
-		for _, r := range rows {
+		for i := range rows {
+			r := &rows[i]
+
 			out = append(out, SecretKey{ID: r.ID, State: SecretKeyState(r.State), CreatedBy: r.CreatedBy,
 				CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt})
 		}
@@ -819,7 +821,9 @@ func (a *Allocator) ListWorkspaceSecrets(ctx context.Context, scope *workspacese
 			return fmt.Errorf("alloc: list the workspace secrets: %w", err)
 		}
 
-		for _, r := range rows {
+		for i := range rows {
+			r := &rows[i]
+
 			s, err := secretFrom(ledgerdb.ReadWorkspaceSecretRow{
 				ID: r.ID, ScopeKind: r.ScopeKind, ScopeID: r.ScopeID, ScopeName: r.ScopeName,
 				TargetKind: r.TargetKind, Name: r.Name, Confirmed: r.Confirmed, Source: r.Source,
@@ -852,7 +856,9 @@ func (a *Allocator) SecretRepositories(ctx context.Context, id string) ([]Secret
 			return fmt.Errorf("alloc: list %s's repositories: %w", id, err)
 		}
 
-		for _, r := range rows {
+		for i := range rows {
+			r := &rows[i]
+
 			out = append(out, SecretRepository{ID: r.RepositoryID, Name: r.Repository})
 		}
 
@@ -898,7 +904,9 @@ func (a *Allocator) SecretEvents(ctx context.Context, scope *workspacesecret.Sco
 			return fmt.Errorf("alloc: read the workspace secrets' audit record: %w", err)
 		}
 
-		for _, r := range rows {
+		for i := range rows {
+			r := &rows[i]
+
 			e := SecretEvent{ID: r.ID, At: r.At, Kind: SecretEventKind(r.Kind), SecretID: r.SecretID,
 				Target: workspacesecret.TargetKind(r.TargetKind), Name: r.Name, Actor: r.Actor,
 				Workspace: r.WorkspaceID, Compute: r.ComputeID, Detail: r.Detail}
@@ -1009,7 +1017,9 @@ func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) WorkspaceSecrets {
 
 	won := map[string]int{}
 
-	for _, r := range rows {
+	for i := range rows {
+		r := &rows[i]
+
 		target := workspacesecret.TargetKind(r.TargetKind)
 
 		scope, err := workspacesecret.ParseScope(workspacesecret.ScopeKind(r.ScopeKind), r.ScopeID)

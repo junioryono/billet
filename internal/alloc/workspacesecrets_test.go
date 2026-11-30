@@ -85,7 +85,9 @@ func opened(t *testing.T, a *Allocator, ring *secretkeys.Ring, workspaceID strin
 
 	out := map[string]string{}
 
-	for _, s := range got.Secrets {
+	for i := range got.Secrets {
+		s := &got.Secrets[i]
+
 		v, err := ring.OpenValue(s.DataKey, s.Wrapped, s.Place(), s.Sealed)
 		if err != nil {
 			t.Fatalf("open %s %s: %v", s.Target, s.Name, err)

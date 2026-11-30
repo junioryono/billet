@@ -252,7 +252,7 @@ func TestAValueIsNeverRendered(t *testing.T) {
 	}
 
 	for verb, rendered := range map[string]string{
-		"%v": fmt.Sprintf("%v", v), "%s": fmt.Sprintf("%s", v), "%q": fmt.Sprintf("%q", v),
+		"%v": fmt.Sprintf("[%v]", v), "%s": fmt.Sprintf("[%s]", v), "%q": fmt.Sprintf("%q", v),
 		"%x": fmt.Sprintf("%x", v), "%#v": fmt.Sprintf("%#v", v), "%+v holder": fmt.Sprintf("%+v", holder),
 		"%#v holder": fmt.Sprintf("%#v", holder), "json": string(marshalled), "text": string(text),
 		"slog": logged.String(),

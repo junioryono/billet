@@ -17,11 +17,13 @@ import (
 	opsimages "github.com/junioryono/billet/internal/ops/images"
 
 	"github.com/junioryono/billet/deploy"
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/hostauthority"
+	"github.com/junioryono/billet/internal/secretkeys"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/wirecert"
@@ -371,6 +373,9 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		if err != nil {
 			return report, fmt.Errorf("capacity allocator: %w", err)
 		}
+
+		reportSecretKeys(ctx, env, cfg, a)
+
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.
 		if !opts.maintenanceProbe {
@@ -1022,10 +1027,63 @@ func reportTimer(ctx context.Context, env cli.Env, label, timer, consequence str
 	}
 }
 
+// reportSecretKeys says whether this host holds every workspace secret key its
+// ledger names (#1008): a promoted standby or a restore without its keys runs on,
+// and opens no value sealed under a key it lacks. ADVISORY, as the backups are: a
+// control plane runs without its keys, and only the values wait for them.
+func reportSecretKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *alloc.Allocator) {
+	keys, err := a.SecretKeys(ctx)
+
+	switch {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "secrets  could not read the workspace secrets' keys from the ledger: %v\n", err)
+
+		return
+	case len(keys) == 0:
+		return
+	}
+
+	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
+	if err != nil || !found {
+		fmt.Fprintf(env.Stdout, "secrets  the ledger names %d workspace secret keys, and this host's identity "+
+			"could not be read to open them (%v)\n", len(keys), err)
+
+		return
+	}
+
+	report, err := app.ReadSecretKeys(ctx, a, cfg.Server.IdentityDir, deployment)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "secrets  could not compare the ledger's keys with this host's: %v\n", err)
+
+		return
+	}
+
+	missing := report.Missing()
+	if len(missing) == 0 {
+		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d workspace secret keys\n",
+			len(report.Keys))
+	}
+
+	for _, k := range missing {
+		why := "unreadable: " + k.Held.Error()
+		if errors.Is(k.Held, secretkeys.ErrKeyAbsent) {
+			why = "absent"
+		}
+
+		fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is %s here: no value sealed under it opens on this "+
+			"host until `billet workspaces secrets key import --from <archive>`\n", k.Key.ID, k.Key.State, why)
+	}
+}
+
 // localBackupDir is where the packaged backup unit writes, one directory per
 // run; the unit's ExecStart is the one spelling of it. A variable so a test can
 // stand a directory in for it.
 var localBackupDir = "/var/lib/billet/backups"
+
+// localSecretKeyBackupDir is where the packaged backup unit writes the archive of
+// workspace secrets' keys (#1008): beside the ledger's archives and never among them,
+// so no copy of that directory carries a ledger and its keys together.
+var localSecretKeyBackupDir = "/var/lib/billet/secret-key-backups"
 
 // localBackupStale is two missed daily runs.
 const localBackupStale = 48 * time.Hour

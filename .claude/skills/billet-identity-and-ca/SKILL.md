@@ -24,6 +24,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Revocation is by serial and renewal by the certificate being replaced.**
 - **The CA is a slow cliff.**
 - **A shared identity is replication over the file layout; moving the authority into a store is the refused answer.**
+- **Workspace secrets' key-encryption keys are files in the identity directory, named by the ledger, retired aside and never deleted (#1008).**
 
 ### The GitHub App: [references/github-app.md](references/github-app.md)
 

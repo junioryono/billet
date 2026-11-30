@@ -369,6 +369,31 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
+        # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
+        # checks a declaration by them, and the guest checks a delivery by the same
+        # ones, so whatever this imported both would; the standard library only.
+        workspacesecret:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/workspacesecret/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/workspacesecret$
+
+        # THE KEYS THAT SEAL WORKSPACE SECRETS ARE FILES, and their package reaches
+        # nothing but the file primitives it installs and reads them through and the
+        # words it seals for (#1008). A ledger writer is handed a sealer, never this.
+        secretkeys:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/secretkeys/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
+            - github.com/junioryono/billet/internal/secretkeys$
+            - github.com/junioryono/billet/internal/workspacesecret$
+
         # THE WORKLOAD FORMAT IS A FORMAT, NOT A LAYER (#526). `billet jobs export`
         # writes it from the ledger and the replay harness reads it, so whatever it
         # imported both sides would; it may use the standard library and
@@ -1101,6 +1126,8 @@ linters:
               desc: "The ledger is a lower layer than a node's root disks; an rbd or dmsetup call inside a transaction holds the single writer slot."
             - pkg: "github.com/junioryono/billet/internal/tokenbroker"
               desc: "The ledger is a lower layer than the token broker; a token asked for inside a transaction holds the writer slot across a network round trip."
+            - pkg: "github.com/junioryono/billet/internal/secretkeys"
+              desc: "The ledger never holds a workspace secret's key: a writer is handed an alloc.SecretSealer, and the key files stay the identity directory's (#1008)."
             - pkg: "github.com/junioryono/billet/internal/github"
               desc: "The ledger is a lower layer than the GitHub client; a token mint inside a transaction holds the single writer slot across a network round trip."
             - pkg: "github.com/junioryono/billet/internal/scaleset"
