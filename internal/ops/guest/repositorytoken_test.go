@@ -56,10 +56,16 @@ func TestGitIsAnsweredWithTheTokenForTheRepository(t *testing.T) {
 		t.Errorf("stdout %q, stderr %q; want stdout %q", stdout, stderr, want)
 	}
 
-	// WITHOUT A PATH, as git asks by default, the host is enough.
-	stdout, _, err = runHelper(t, "protocol=https\nhost=github.com\n", "--metadata-url", url, "get")
-	if err != nil || !strings.Contains(stdout, "password="+pushToken) {
-		t.Errorf("a get without a path: %q, %v", stdout, err)
+	// WITHOUT A PATH git is asking for every repository on github.com alike, so it
+	// gets nothing, and is told how to name the repository (credential.useHttpPath).
+	for name, stdin := range map[string]string{
+		"no path":       "protocol=https\nhost=github.com\n",
+		"an empty path": "protocol=https\nhost=github.com\npath=\n",
+	} {
+		stdout, _, err = runHelper(t, stdin, "--metadata-url", url, "get")
+		if stdout != "" || err == nil || !strings.Contains(err.Error(), "useHttpPath") {
+			t.Errorf("%s: answered %q, %v; want nothing and the setting named", name, stdout, err)
+		}
 	}
 }
 
@@ -77,6 +83,8 @@ func TestAnotherHostOrRepositoryIsAnsweredWithNothing(t *testing.T) {
 		"another repository":       "protocol=https\nhost=github.com\npath=acme/gadgets.git\n",
 		"another account's name":   "protocol=https\nhost=github.com\nusername=mallory\n",
 		"a repository in its path": "protocol=https\nhost=github.com\npath=acme/widgets-fork\n",
+		"a whole url beside":       "protocol=https\nhost=github.com\npath=acme/widgets.git\nurl=https://evil.example/x\n",
+		"a whole url alone":        "url=https://github.com/acme/widgets.git\n",
 	} {
 		stdout, _, err := runHelper(t, stdin, "--metadata-url", url, "get")
 		if err != nil || stdout != "" {
@@ -121,7 +129,8 @@ func TestAnExpiredTokenIsNeverHandedToGit(t *testing.T) {
 
 	url := tokenMetadata(t, time.Now().Add(-time.Minute))
 
-	stdout, _, err := runHelper(t, "protocol=https\nhost=github.com\n", "--metadata-url", url, "get")
+	stdout, _, err := runHelper(t, "protocol=https\nhost=github.com\npath=acme/widgets\n", "--metadata-url", url,
+		"get")
 	if err == nil || stdout != "" || !strings.Contains(err.Error(), "has expired") {
 		t.Errorf("an expired token: %q, %v", stdout, err)
 	}
@@ -159,6 +168,11 @@ func TestTheHelperRefusesWhatGitNeverSends(t *testing.T) {
 		"two operations":           {"", []string{"get", "get"}},
 		"an operation for a token": {"", []string{"--format", "token", "get"}},
 		"a line without =":         {"protocol=https\nSECRET-LINE\n", []string{"get"}},
+		"a carriage return":        {"protocol=https\r\nhost=github.com\r\npath=acme/widgets\r\n", []string{"get"}},
+		// THE BOUND IS ON THE BYTES, NOT THE LINES: a description cut short by it is
+		// refused whole, never answered as far as it got.
+		"a host line past the bound": {"protocol=https\nhost=github.com\npath=acme/widgets\n" +
+			strings.Repeat("x=\n", 6<<10) + "host=evil.example\n", []string{"get"}},
 		"a description too long": {"protocol=https\nhost=github.com\npath=" + strings.Repeat("a", 20<<10) + "\n",
 			[]string{"get"}},
 		"an unknown format": {"", []string{"--format", "netrc"}},

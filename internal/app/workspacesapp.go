@@ -1,8 +1,8 @@
 package app
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -107,9 +107,11 @@ type WorkspaceAccess struct {
 	apps map[string]keptApp
 }
 
+// keptApp is a target's App and the digest of the key it was built from: a digest,
+// never the key, so nothing that renders the access by reflection can reach it.
 type keptApp struct {
-	key    github.AppKey
-	tokens github.WorkspaceTokens
+	keyDigest [sha256.Size]byte
+	tokens    github.WorkspaceTokens
 }
 
 // The controller's proof is this; it fails the build if it stops being one.
@@ -214,13 +216,15 @@ func (a *WorkspaceAccess) tokensFor(repository string) (github.WorkspaceTokens, 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if kept, ok := a.apps[target.Name]; ok && bytes.Equal(kept.key, key) {
+	digest := sha256.Sum256(key)
+
+	if kept, ok := a.apps[target.Name]; ok && kept.keyDigest == digest {
 		return kept.tokens, nil
 	}
 
 	tokens := github.NewWorkspaceTokensAt(GitHubAPIBase, GitHubTargetOf(target), target.WorkspacesApp.AppID,
 		target.WorkspacesApp.InstallationID, key)
-	a.apps[target.Name] = keptApp{key: key, tokens: tokens}
+	a.apps[target.Name] = keptApp{keyDigest: digest, tokens: tokens}
 
 	return tokens, nil
 }

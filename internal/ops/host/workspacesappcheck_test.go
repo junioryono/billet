@@ -20,6 +20,13 @@ import (
 func withWorkspacesApp(t *testing.T, cfgPath string, missing bool) string {
 	t.Helper()
 
+	return withWorkspacesAppMode(t, cfgPath, missing, 0o600)
+}
+
+// withWorkspacesAppMode is withWorkspacesApp with the key written at mode.
+func withWorkspacesAppMode(t *testing.T, cfgPath string, missing bool, mode os.FileMode) string {
+	t.Helper()
+
 	keyPath := filepath.Join(filepath.Dir(cfgPath), "app-private-key-workspaces.pem")
 
 	if !missing {
@@ -30,6 +37,10 @@ func withWorkspacesApp(t *testing.T, cfgPath string, missing bool) string {
 
 		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY",
 			Bytes: x509.MarshalPKCS1PrivateKey(key)}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(keyPath, mode); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -92,6 +103,7 @@ func TestTheCheckProvesEachTargetsWorkspacesApp(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
+		mode       os.FileMode
 		missingKey bool
 		workspaces http.HandlerFunc
 		want       string
@@ -109,6 +121,11 @@ func TestTheCheckProvesEachTargetsWorkspacesApp(t *testing.T) {
 			}},
 		{name: "an unreachable GitHub is said and decides nothing", want: "workspaces  UNVERIFIED",
 			workspaces: func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }},
+		{name: "a key others can read fails the check", mode: 0o644, want: "workspaces  FAILED", fails: true,
+			workspaces: func(w http.ResponseWriter, _ *http.Request) {
+				t.Error("GitHub was asked about a workspaces App whose key is refused")
+				w.WriteHeader(http.StatusInternalServerError)
+			}},
 		{name: "a missing key is said and stops no runner", missingKey: true, want: "workspaces  key missing at",
 			workspaces: func(w http.ResponseWriter, _ *http.Request) {
 				t.Error("GitHub was asked about a workspaces App whose key is missing")
@@ -116,7 +133,12 @@ func TestTheCheckProvesEachTargetsWorkspacesApp(t *testing.T) {
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfgPath := withWorkspacesApp(t, checkConfigFixture(t), tc.missingKey)
+			mode := tc.mode
+			if mode == 0 {
+				mode = 0o600
+			}
+
+			cfgPath := withWorkspacesAppMode(t, checkConfigFixture(t), tc.missingKey, mode)
 			pointGitHubAt(t, eachApp(tc.workspaces))
 
 			var (
@@ -141,5 +163,30 @@ func TestTheCheckProvesEachTargetsWorkspacesApp(t *testing.T) {
 				t.Errorf("the runner App's verdict is %s, want verified:\n%s", report.github, out)
 			}
 		})
+	}
+}
+
+// DURING MAINTENANCE NOTHING IS ASKED OF GITHUB about a workspaces App, as nothing is
+// about the runner App.
+func TestAMaintenanceCheckAsksNothingOfTheWorkspacesApp(t *testing.T) {
+	t.Setenv("BILLET_MAINTENANCE", "1")
+
+	cfgPath := withWorkspacesApp(t, checkConfigFixture(t), false)
+	pointGitHubAt(t, eachApp(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("GitHub was asked about the workspaces App during maintenance")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+
+	var err error
+
+	out := capture(t, func() {
+		_, err = runCheck(t.Context(), processEnv(), checkOptions{configPath: cfgPath})
+	})
+	if err != nil {
+		t.Fatalf("the check failed: %v\n%s", err, out)
+	}
+
+	if !strings.Contains(out, "workspaces  (verification skipped during maintenance)") {
+		t.Errorf("the check does not say the workspaces App was skipped:\n%s", out)
 	}
 }

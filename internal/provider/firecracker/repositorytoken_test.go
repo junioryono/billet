@@ -38,23 +38,29 @@ func TestARunningGuestsRepositoryTokenIsReplacedAndNothingElse(t *testing.T) {
 		t.Fatalf("calls after the launch: %v", vmm.calls()[before:])
 	}
 
-	billet := puts[0].body
+	// THE WHOLE PATCH IS ONE KEY DEEP AT EVERY LEVEL: a sibling anywhere in it would
+	// overwrite something the guest was given.
+	node := puts[0].body
 	for _, key := range []string{"latest", "meta-data", "billet"} {
-		next, ok := billet[key].(map[string]any)
+		if len(node) != 1 {
+			t.Fatalf("the patch names more than one key beside %s: %v", key, puts[0].body)
+		}
+
+		next, ok := node[key].(map[string]any)
 		if !ok {
 			t.Fatalf("the patch has no %s object: %v", key, puts[0].body)
 		}
 
-		billet = next
+		node = next
 	}
 
-	if len(billet) != 1 {
-		t.Errorf("the patch names more than the token, so it could overwrite what the guest has: %v", billet)
+	if len(node) != 1 {
+		t.Errorf("the patch names more than the token, so it could overwrite what the guest has: %v", node)
 	}
 
-	doc, ok := billet[agentauth.MetadataRepositoryToken].(string)
+	doc, ok := node[agentauth.MetadataRepositoryToken].(string)
 	if !ok {
-		t.Fatalf("the patch carries no repository token: %v", billet)
+		t.Fatalf("the patch carries no repository token: %v", node)
 	}
 
 	got, err := agentauth.ParseRepositoryToken(doc)
@@ -87,8 +93,18 @@ func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 		t.Errorf("the VMM was sent %v", got)
 	}
 
-	if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, agentauth.RepositoryToken{}); err == nil {
-		t.Error("an empty token was sent")
+	// A TOKEN A GUEST COULD NOT USE IS NEVER SENT, asked of a VMM that would take it.
+	healthy := newHarness(t)
+	_, good := healthy.launch(t)
+	before = len(good.calls())
+
+	if err := healthy.p.UpdateRepositoryToken(t.Context(), theInstance, agentauth.RepositoryToken{}); err == nil ||
+		!strings.Contains(err.Error(), "agentauth: a repository token") {
+		t.Errorf("an empty token: %v, want the token's own refusal", err)
+	}
+
+	if got := good.calls()[before:]; len(got) != 0 {
+		t.Errorf("an empty token reached the VMM: %v", got)
 	}
 
 	h2 := newHarness(t)

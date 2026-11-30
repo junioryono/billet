@@ -1,6 +1,7 @@
 package github
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,9 +30,15 @@ type workspacesFake struct {
 	user         map[string]any
 	permStatus   int
 	perm         map[string]any
-	// minted is the answer to a workspace mint, given the asked repository id.
+	// minted is the answer to a workspace mint, given the asked repository id;
+	// mintedRaw, when set, is answered instead, as bytes, with mintedStatus.
 	minted       func(repoID int64) map[string]any
+	mintedRaw    string
+	mintedStatus int
 	revokeStatus int
+	// unauthorisedOnce answers the first read of a repository by id 401, as GitHub
+	// does a proof token it no longer accepts.
+	unauthorisedOnce atomic.Bool
 
 	proofMints     atomic.Int32
 	workspaceMints atomic.Int32
@@ -111,6 +118,13 @@ func (f *workspacesFake) handler() http.Handler {
 		f.asked = asked
 		f.mu.Unlock()
 
+		if f.mintedRaw != "" {
+			w.WriteHeader(f.mintedStatus)
+			_, _ = w.Write([]byte(f.mintedRaw))
+
+			return
+		}
+
 		ids, _ := asked["repository_ids"].([]any)
 		id, _ := ids[0].(float64)
 		f.answer(w, http.StatusCreated, f.minted(int64(id)))
@@ -146,6 +160,12 @@ func (f *workspacesFake) handler() http.Handler {
 
 		if r.PathValue("id") != strconv.Itoa(fakeRepoID) {
 			f.answer(w, http.StatusNotFound, map[string]any{"message": "Not Found"})
+
+			return
+		}
+
+		if f.unauthorisedOnce.CompareAndSwap(true, false) {
+			f.answer(w, http.StatusUnauthorized, map[string]any{"message": "Bad credentials"})
 
 			return
 		}
@@ -313,6 +333,7 @@ func TestAProofGitHubCouldNotAnswerRefusesAsCouldNotTell(t *testing.T) {
 		{"an answer about a user with no type", func(f *workspacesFake) { delete(f.user, "type") }},
 		{"a permission answer with no permission", func(f *workspacesFake) { delete(f.perm, "permission") }},
 		{"a redirect", func(f *workspacesFake) { f.repoStatus = http.StatusMovedPermanently }},
+		{"an answer by id about another repository", func(f *workspacesFake) { f.repo["id"] = fakeRepoID + 1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -428,6 +449,9 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 			a["permissions"] = map[string]any{"contents": "read", "pull_requests": "write"}
 		}},
 		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }},
+		{"the repository renamed since the proof", func(a map[string]any) {
+			a["repositories"] = []any{map[string]any{"id": fakeRepoID, "full_name": "acme/gadgets"}}
+		}},
 		{"a day's life", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
 		}},
@@ -627,5 +651,81 @@ func TestANewOwnerIsResolvedToGitHubsIDs(t *testing.T) {
 				t.Errorf("ResolveWorkspaceRequest = %v, want a refusal %v", err, tc.want)
 			}
 		})
+	}
+}
+
+// A TOKEN IN AN ANSWER BILLET CANNOT READ WHOLE IS STILL REVOKED: a body cut short
+// after it, and an error status that carries one, which is not quoted.
+func TestATokenInAnUnreadableAnswerIsRevoked(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status int
+		raw    string
+	}{
+		"a body cut short": {http.StatusCreated, `{"token":"` + mintedTok + `","expires_at":"2099-01-01T00:00:00Z",` +
+			`"permissions":{"contents"`},
+		"an error status with a token in it": {http.StatusUnprocessableEntity, `{"token":"` + mintedTok +
+			`","message":"` + mintedTok + `"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			f := newWorkspacesFake(t)
+			f.mintedRaw, f.mintedStatus = tc.raw, tc.status
+
+			_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+			if err == nil || !strings.Contains(err.Error(), "GitHub confirmed it revoked") {
+				t.Fatalf("Mint = %v, want a refusal that revoked the token", err)
+			}
+
+			if strings.Contains(err.Error(), mintedTok) {
+				t.Errorf("the refusal quotes the token: %v", err)
+			}
+
+			if n := f.revocations.Load(); n != 1 {
+				t.Errorf("the token was revoked %d times, want once", n)
+			}
+		})
+	}
+}
+
+// A REFUSED TOKEN IS REVOKED THOUGH ITS CALLER HAS GIVEN UP.
+func TestARefusedTokenIsRevokedOnAContextOfItsOwn(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	w := f.tokens(t, OrganizationTarget("acme"))
+
+	tok, err := w.Mint(t.Context(), adaOnWidgets)
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if said := w.revokeRefused(gone, tok); said != "GitHub confirmed it revoked" {
+		t.Errorf("a revocation on a cancelled context: %s", said)
+	}
+
+	if n := f.revocations.Load(); n != 1 {
+		t.Errorf("the token was revoked %d times, want once", n)
+	}
+}
+
+// A PROOF TOKEN GITHUB REFUSES IS MINTED AGAIN, and the read asked once more.
+func TestARefusedProofTokenIsReplaced(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.unauthorisedOnce.Store(true)
+
+	if _, err := f.tokens(t, OrganizationTarget("acme")).ProveWriteAccess(t.Context(), adaOnWidgets); err != nil {
+		t.Fatalf("a proof whose first token GitHub refused: %v", err)
+	}
+
+	if n := f.proofMints.Load(); n != 2 {
+		t.Errorf("the proof token was minted %d times, want twice", n)
 	}
 }

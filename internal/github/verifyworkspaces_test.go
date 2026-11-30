@@ -2,7 +2,9 @@ package github
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -79,5 +81,28 @@ func TestVerifyWorkspacesAppClassifiesAsTheRunnerAppDoes(t *testing.T) {
 	if _, err := VerifyWorkspacesAppAt(t.Context(), srv.Client(), srv.URL, 7, testAppKey(),
 		OrganizationTarget("acme"), 42); !errors.Is(err, ErrNotInstalled) {
 		t.Errorf("an uninstalled App was not ErrNotInstalled: %v", err)
+	}
+}
+
+// AN INSTALLATION ANSWER THAT ECHOES THE APP'S JWT IS NOT READ, so no field of it
+// reaches the error or a diagnostic.
+func TestAnInstallationAnswerEchoingTheJWTIsNotRead(t *testing.T) {
+	t.Parallel()
+
+	var sent string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sent = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		_, _ = fmt.Fprintf(w, `{"id": 42, "suspended_at": %q, "permissions": {"metadata": %q}}`, sent, sent)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := VerifyWorkspacesAppAt(t.Context(), srv.Client(), srv.URL, 7, testAppKey(), OrganizationTarget("acme"), 42)
+	if err == nil || sent == "" || strings.Contains(err.Error(), sent) {
+		t.Fatalf("an answer echoing the JWT: %v", err)
+	}
+
+	if !errors.Is(err, ErrAppUnverifiable) {
+		t.Errorf("an answer that is not GitHub's was not could-not-tell: %v", err)
 	}
 }

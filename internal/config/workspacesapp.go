@@ -64,9 +64,18 @@ func validateWorkspacesApp(where string, w *WorkspacesAppConfig, ownAppID int64)
 // validateWorkspacesAppKeyPaths applies the identity-backend rule to every target's
 // workspaces App: a file path under the file backend, and the block refused where
 // its key has nowhere to live yet. keyPaths holds every runner key's cleaned path
-// and is extended here, so no two credentials share a file.
+// and is extended here, so no two credentials share a file. It is asked of every
+// config with a workspaces App, a control plane's or not, since the block is the
+// same credential wherever it is written.
 func (c *Config) validateWorkspacesAppKeyPaths(keyPaths map[string]string) []error {
 	var errs []error
+
+	// NO TARGET'S RUNNER APP IS ANY TARGET'S WORKSPACES APP: one App in both roles,
+	// through two key files, is the widening the second App exists to refuse.
+	runners := map[int64]string{}
+	for _, t := range c.GitHubTargets() {
+		runners[t.AppID] = t.Where()
+	}
 
 	for _, t := range c.GitHubTargets() {
 		w := t.WorkspacesApp
@@ -76,14 +85,19 @@ func (c *Config) validateWorkspacesAppKeyPaths(keyPaths map[string]string) []err
 
 		where := t.Where() + ".workspaces_app"
 
+		if other, ok := runners[w.AppID]; ok && w.AppID > 0 && other != t.Where() {
+			errs = append(errs, fmt.Errorf("%s.app_id %d is %s's runner App; workspaces need an App of their own",
+				where, w.AppID, other))
+		}
+
 		switch {
-		case c.Server.TokenBroker != nil:
+		case c.Server != nil && c.Server.TokenBroker != nil:
 			errs = append(errs, fmt.Errorf("%s is written and server.token_broker is set: a broker mints no "+
 				"workspace token yet, and a workspaces App's key is kept only in a file on this host (%s)",
 				where, WorkspacesAppKeyFollowUp))
 
 			continue
-		case c.Server.IdentityBackendKind() == IdentitySSM:
+		case c.Server != nil && c.Server.IdentityBackendKind() == IdentitySSM:
 			errs = append(errs, fmt.Errorf("%s is written and server.identity.backend is %s: a workspaces "+
 				"App's key is kept only in a file under the file backend so far (%s)", where, IdentitySSM,
 				WorkspacesAppKeyFollowUp))

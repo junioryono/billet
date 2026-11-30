@@ -1,7 +1,6 @@
 package agentguest
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +28,12 @@ const maxCredentialRequest = 16 << 10
 // that names nothing billet did.
 var ErrTokenExpired = errors.New("agentguest: the repository token has expired, and its node has not given the next one")
 
+// ErrNoPath is a request for github.com with no repository named: git was not told
+// credential.useHttpPath, so it would ask the same token for every repository. The
+// helper answers nothing and says how to configure git.
+var ErrNoPath = errors.New("agentguest: git named no repository, so no token is offered; set " +
+	"`git config --global credential.https://github.com.useHttpPath true`, so git asks per repository")
+
 // CredentialRequest is what git asked a credential helper for (gitcredentials(7)):
 // the protocol, the host, and the path when credential.useHttpPath is set.
 type CredentialRequest struct {
@@ -36,28 +41,38 @@ type CredentialRequest struct {
 	Host     string
 	Path     string
 	Username string
+	// URL is set when git described the credential by a whole URL, which this
+	// helper does not parse: such a request is answered with nothing.
+	URL bool
 }
 
 // ReadCredentialRequest reads git's description of the credential it wants, up to a
 // blank line or the end of input. Its errors quote none of what it read.
+//
+// READ WHOLE BEFORE IT IS PARSED, and refused past the bound: a description cut at
+// the bound and parsed as far as it went could leave out the line that names
+// another host.
 func ReadCredentialRequest(in io.Reader) (CredentialRequest, error) {
+	raw, err := io.ReadAll(io.LimitReader(in, maxCredentialRequest+1))
+	if err != nil {
+		return CredentialRequest{}, errors.New("agentguest: git's description of a credential could not be read whole")
+	}
+
+	if len(raw) > maxCredentialRequest {
+		return CredentialRequest{}, errors.New("agentguest: git's description of a credential is over 16 KiB")
+	}
+
 	var req CredentialRequest
 
-	sc := bufio.NewScanner(io.LimitReader(in, maxCredentialRequest+1))
-	sc.Buffer(make([]byte, 0, 4096), maxCredentialRequest+1)
-
-	read := 0
-
-	for sc.Scan() {
-		line := sc.Text()
-		read += len(line) + 1
-
-		if read > maxCredentialRequest {
-			return CredentialRequest{}, errors.New("agentguest: git's description of a credential is over 16 KiB")
-		}
-
+	for line := range strings.SplitSeq(string(raw), "\n") {
 		if line == "" {
 			break
+		}
+
+		// ONE LINE IS ONE ATTRIBUTE, as git writes it: a carriage return or a NUL in
+		// one is something else speaking.
+		if strings.ContainsAny(line, "\r\x00") {
+			return CredentialRequest{}, errors.New("agentguest: a line of git's description is not one attribute")
 		}
 
 		key, value, ok := strings.Cut(line, "=")
@@ -74,21 +89,20 @@ func ReadCredentialRequest(in io.Reader) (CredentialRequest, error) {
 			req.Path = value
 		case "username":
 			req.Username = value
+		case "url":
+			req.URL = true
 		}
-	}
-
-	if err := sc.Err(); err != nil {
-		return CredentialRequest{}, errors.New("agentguest: git's description of a credential could not be read whole")
 	}
 
 	return req, nil
 }
 
 // ForGitHub reports whether the request is one a repository token could answer:
-// HTTPS to github.com itself, no port, and no account but the token's own. A request
-// for anywhere else is answered with nothing, so git asks its next helper.
+// HTTPS to github.com itself, no port, no account but the token's own, and not a
+// whole URL this helper would have to parse. A request for anywhere else is answered
+// with nothing, so git asks its next helper.
 func (r CredentialRequest) ForGitHub() bool {
-	return r.Protocol == "https" && r.Host == gitHost && (r.Username == "" || r.Username == gitUsername)
+	return !r.URL && r.Protocol == "https" && r.Host == gitHost && (r.Username == "" || r.Username == gitUsername)
 }
 
 // AnswerGitCredential writes the answer to a git `get`: the token as the password,
@@ -103,14 +117,17 @@ func AnswerGitCredential(w io.Writer, req CredentialRequest, tok agentauth.Repos
 		return nil
 	}
 
-	// A PATH IS SENT ONLY UNDER credential.useHttpPath, and when it is sent it must
-	// be the token's repository: the token reaches no other, and offering it for one
-	// would only fail there with GitHub's 403 in place of git's next helper.
-	if req.Path != "" {
-		path := strings.TrimSuffix(strings.TrimPrefix(req.Path, "/"), ".git")
-		if !strings.EqualFold(path, tok.Repository) {
-			return nil
-		}
+	// ONLY FOR THE TOKEN'S REPOSITORY, SO ONLY WITH A PATH: git sends one only under
+	// credential.useHttpPath, and without it every repository on github.com (a
+	// dependency, a submodule) would be offered a token that reaches none of them,
+	// failing there with GitHub's 404 in place of git's next helper.
+	if req.Path == "" {
+		return ErrNoPath
+	}
+
+	if path := strings.TrimSuffix(strings.TrimPrefix(req.Path, "/"), ".git"); !strings.EqualFold(path,
+		tok.Repository) {
+		return nil
 	}
 
 	if !now.Before(tok.Expiration) {

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -86,6 +85,14 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 		o.keyPath = filepath.Join(filepath.Dir(plan.path), workspacesKeyFile(target.Name))
 	}
 
+	// ABSOLUTE, because the service reads it from its own working directory, which
+	// is not the operator's.
+	if abs, err := filepath.Abs(o.keyPath); err == nil {
+		o.keyPath = abs
+	} else {
+		return fmt.Errorf("--key-path %s: %w", o.keyPath, err)
+	}
+
 	// AND THE BLOCK ITSELF, rendered into this file and loaded back as billet loads
 	// it, in both shapes the real write can take, before the App exists.
 	for _, probe := range []WorkspacesBlock{
@@ -114,6 +121,8 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 
 	keyWritten := false
 
+	var created *github.App
+
 	result, err := Onboard(ctx, github.OnboardOptions{
 		Role:        github.RoleWorkspaces,
 		Target:      app.GitHubTargetOf(target),
@@ -121,8 +130,10 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 		Port:        o.port,
 		OpenBrowser: open,
 		Log:         func(format string, a ...any) { fmt.Fprintf(env.Stdout, format+"\n", a...) },
-		OnAppCreated: func(created *github.App) error {
-			return WriteKeyAtomically(env, keyFile, o.keyPath, []byte(created.PEM), func() {
+		OnAppCreated: func(app *github.App) error {
+			created = app
+
+			return WriteKeyAtomically(env, keyFile, o.keyPath, []byte(app.PEM), func() {
 				keyWritten = true
 
 				fmt.Fprintf(env.Stdout, "Saved the private key to %s\n", o.keyPath)
@@ -130,9 +141,17 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 		},
 	})
 	if err != nil {
-		if keyWritten {
-			fmt.Fprintf(env.Stderr, "\nThe workspaces App was created and its key saved to %s.\nFix the problem "+
-				"above, then install it on %s and run `billet check`.\n", o.keyPath, target.Path())
+		// THE APP EXISTS ONCE ITS CREDENTIALS DID, and what is known of it is said, so
+		// the record survives what failed after: as the runner App's create does.
+		if created != nil {
+			fmt.Fprintf(env.Stderr, "\nThe workspaces App %d was created", created.ID)
+
+			if keyWritten {
+				fmt.Fprintf(env.Stderr, " and its key saved to %s", o.keyPath)
+			}
+
+			fmt.Fprintf(env.Stderr, ".\nFix the problem above, install it on %s, and add its workspaces_app "+
+				"block under %s with the installation's id; then run `billet check`.\n", target.Path(), target.Where())
 		}
 
 		return err
@@ -144,10 +163,11 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 	fmt.Fprintf(env.Stdout, "\nDone.\n\n  private key      %s\n", o.keyPath)
 
 	// NOT FATAL, AND THE BLOCK IS PRINTED, when the write fails: the App exists and a
-	// non-zero exit reads as "run it again", which would mint a second one.
-	if err := writeWorkspacesApp(env, plan.path, block); err != nil {
-		fmt.Fprintf(env.Stderr, "\ncould not update %s: %v\nAdd this under %s:\n\n", plan.path, err, target.Where())
-		printWorkspacesBlock(env.Stderr, block)
+	// non-zero exit reads as "run it again", which would mint a second one. AGAINST
+	// THE FILE AS IT WAS PLANNED: one another run or an operator changed meanwhile is
+	// left as it is, never overwritten with an edit of what it used to say.
+	if err := writeWorkspacesApp(env, plan.path, plan.body, block); err != nil {
+		reportWorkspacesBlock(block, fmt.Sprintf("\ncould not update %s: %v\n", plan.path, err), env.Stderr, env.Stdout)
 
 		return nil
 	}
@@ -160,12 +180,15 @@ func githubAppCreateWorkspaces(ctx context.Context, env cli.Env, o workspacesCre
 
 // workspacesKeyFile is a target's workspaces App key's default name beside the
 // config, never one an App key defaults to.
+//
+// A NAME OF ITS OWN, NOT app-private-key-*: a runner target named `workspaces`
+// defaults to app-private-key-workspaces.pem, and the two keys would be one file.
 func workspacesKeyFile(target string) string {
 	if target == "" || target == config.DefaultTargetName {
-		return "app-private-key-workspaces.pem"
+		return "workspaces-app-private-key.pem"
 	}
 
-	return "app-private-key-workspaces-" + target + ".pem"
+	return "workspaces-app-private-key-" + target + ".pem"
 }
 
 // sayWorkspacesPermissions discloses the workspaces set before anything is created.
@@ -192,19 +215,16 @@ func sayWorkspacesPermissions(w io.Writer, target config.GitHubTarget) {
 		"GitHub allows one hour to finish; if it lapses, just run this again.\n\n")
 }
 
-// writeWorkspacesApp records the block in the config at path, in place.
-func writeWorkspacesApp(env cli.Env, path string, b WorkspacesBlock) error {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
-	}
-
-	rendered, err := renderWorkspacesApp(raw, b)
+// writeWorkspacesApp records the block in the config at path, in place, rendered
+// from planned, the bytes the preflight read: ReplaceConfig refuses a file that no
+// longer says them.
+func writeWorkspacesApp(env cli.Env, path string, planned []byte, b WorkspacesBlock) error {
+	rendered, err := renderWorkspacesApp(planned, b)
 	if err != nil {
 		return err
 	}
 
-	return ReplaceConfig(env, path, raw, rendered)
+	return ReplaceConfig(env, path, planned, rendered)
 }
 
 // renderWorkspacesApp sets a target's workspaces_app in a config's bytes, leaving
@@ -284,14 +304,38 @@ func renderWorkspacesApp(raw []byte, b WorkspacesBlock) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// printWorkspacesBlock writes the block as YAML, for an operator to paste.
-func printWorkspacesBlock(w io.Writer, b WorkspacesBlock) {
-	fmt.Fprintf(w, "  workspaces_app:\n    app_id: %d\n", b.AppID)
+// reportWorkspacesBlock writes why and the block to the first stream that takes them
+// whole: the only record of an App that exists, so a stream that fails is not the end.
+func reportWorkspacesBlock(b WorkspacesBlock, why string, streams ...io.Writer) {
+	for _, w := range streams {
+		if _, err := io.WriteString(w, why); err != nil {
+			continue
+		}
 
-	if b.ClientID != "" {
-		fmt.Fprintf(w, "    client_id: %s\n", strconv.Quote(b.ClientID))
+		if printWorkspacesBlock(w, b) == nil {
+			return
+		}
+	}
+}
+
+// printWorkspacesBlock writes the block as YAML for an operator to paste, indented
+// for where it goes: under `github:`, or inside the target's `targets:` entry.
+func printWorkspacesBlock(w io.Writer, b WorkspacesBlock) error {
+	where, indent := "Add this under github:", "  "
+	if b.Target != "" && b.Target != config.DefaultTargetName {
+		where, indent = "Add this inside the targets entry named "+b.Target+":", "    "
 	}
 
-	fmt.Fprintf(w, "    installation_id: %d\n    private_key_path: %s\n", b.InstallationID,
-		strconv.Quote(b.PrivateKeyPath))
+	text := where + "\n\n" + indent + "workspaces_app:\n" + indent + "  app_id: " + strconv.FormatInt(b.AppID, 10) + "\n"
+
+	if b.ClientID != "" {
+		text += indent + "  client_id: " + strconv.Quote(b.ClientID) + "\n"
+	}
+
+	text += indent + "  installation_id: " + strconv.FormatInt(b.InstallationID, 10) + "\n" + indent +
+		"  private_key_path: " + strconv.Quote(b.PrivateKeyPath) + "\n"
+
+	_, err := io.WriteString(w, text)
+
+	return err
 }

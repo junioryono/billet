@@ -392,7 +392,7 @@ github:
   # workspaces_app:
   #   app_id: 0
   #   installation_id: 0
-  #   private_key_path: /etc/billet/app-private-key-workspaces.pem
+  #   private_key_path: /etc/billet/workspaces-app-private-key.pem
 
 # Further targets, each an organization or a repository with its own App. One
 # control plane, one fleet, one node-wire authority and one deployment identity

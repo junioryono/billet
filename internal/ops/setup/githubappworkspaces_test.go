@@ -3,6 +3,7 @@ package setup
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,19 +14,31 @@ import (
 	"github.com/junioryono/billet/internal/github"
 )
 
-// stubWorkspacesOnboard is the manifest flow for a workspaces App: it holds the
-// role and the target it was asked for, saves the key, and answers app 4242.
-func stubWorkspacesOnboard(t *testing.T, wantOwner string) *int {
+// workspacesOnboard is the manifest flow for a workspaces App as a test scripts it.
+type workspacesOnboard struct {
+	calls int
+	// seen is what the command had printed when the flow was entered.
+	seen string
+	// during runs inside the flow, after the App's credentials exist.
+	during func()
+	// fail ends the flow with an error after the key was saved.
+	fail error
+}
+
+// stubWorkspacesOnboard is the manifest flow: it holds the role and the target it
+// was asked for, saves the key, and answers app 4242.
+func stubWorkspacesOnboard(t *testing.T, wantOwner string, out *bytes.Buffer) *workspacesOnboard {
 	t.Helper()
 
-	calls := 0
+	s := &workspacesOnboard{}
 	key := testKey(t)
 
 	prev := Onboard
 	t.Cleanup(func() { Onboard = prev })
 
 	Onboard = func(_ context.Context, opts github.OnboardOptions) (*github.Onboarding, error) {
-		calls++
+		s.calls++
+		s.seen = out.String()
 
 		if opts.Role != github.RoleWorkspaces || opts.Actions != github.ActionsNone {
 			t.Errorf("the flow was asked for role %d with actions %d, want the workspaces role and none",
@@ -41,10 +54,18 @@ func stubWorkspacesOnboard(t *testing.T, wantOwner string) *int {
 			return nil, err
 		}
 
+		if s.during != nil {
+			s.during()
+		}
+
+		if s.fail != nil {
+			return nil, s.fail
+		}
+
 		return &github.Onboarding{App: app, Installation: &github.Installation{ID: 8484}}, nil
 	}
 
-	return &calls
+	return s
 }
 
 // workspacesFixture is a config that loads, with the runner App for acme and a
@@ -68,33 +89,36 @@ func workspacesFixture(t *testing.T, extra string) string {
 	return path
 }
 
-func runCreate(t *testing.T, args ...string) (string, error) {
+func runCreate(t *testing.T, out *bytes.Buffer, args ...string) error {
 	t.Helper()
 
-	var out bytes.Buffer
-
-	err := GitHubAppCreate(t.Context(), cli.Env{Stdout: &out, Stderr: &out, Getenv: func(string) string { return "" }},
+	return GitHubAppCreate(t.Context(), cli.Env{Stdout: out, Stderr: out, Getenv: func(string) string { return "" }},
 		append([]string{"--no-browser"}, args...))
-
-	return out.String(), err
 }
 
 func TestAWorkspacesAppIsRecordedUnderItsTarget(t *testing.T) {
 	for _, tc := range []struct{ target, owner, keyFile string }{
-		{config.DefaultTargetName, "acme", "app-private-key-workspaces.pem"},
-		{"beta", "beta", "app-private-key-workspaces-beta.pem"},
+		{config.DefaultTargetName, "acme", "workspaces-app-private-key.pem"},
+		{"beta", "beta", "workspaces-app-private-key-beta.pem"},
 	} {
 		t.Run(tc.target, func(t *testing.T) {
 			path := workspacesFixture(t, "")
-			calls := stubWorkspacesOnboard(t, tc.owner)
 
-			out, err := runCreate(t, "--workspaces", "--config", path, "--target", tc.target)
-			if err != nil {
-				t.Fatalf("create: %v\n%s", err, out)
+			var out bytes.Buffer
+
+			flow := stubWorkspacesOnboard(t, tc.owner, &out)
+
+			if err := runCreate(t, &out, "--workspaces", "--config", path, "--target", tc.target); err != nil {
+				t.Fatalf("create: %v\n%s", err, out.String())
 			}
 
-			if *calls != 1 {
-				t.Errorf("the flow ran %d times", *calls)
+			if flow.calls != 1 {
+				t.Errorf("the flow ran %d times", flow.calls)
+			}
+
+			// DISCLOSED BEFORE THE FLOW, not after it.
+			if !strings.Contains(flow.seen, "contents") || !strings.Contains(flow.seen, "pull_requests") {
+				t.Errorf("the permissions were not disclosed before the flow:\n%s", flow.seen)
 			}
 
 			cfg, err := config.Load(path)
@@ -122,11 +146,88 @@ func TestAWorkspacesAppIsRecordedUnderItsTarget(t *testing.T) {
 			if !strings.Contains(string(body), "# operators' note: keep me") {
 				t.Errorf("the edit lost the operator's comment:\n%s", body)
 			}
-
-			if !strings.Contains(out, "contents") || !strings.Contains(out, "pull_requests") {
-				t.Errorf("the permissions were not disclosed before the flow:\n%s", out)
-			}
 		})
+	}
+}
+
+// A CONFIG CHANGED WHILE THE BROWSER WAS OPEN IS LEFT AS IT IS: the App exists, so
+// the run exits 0 and prints the block where it goes, never an edit of what the
+// file used to say.
+func TestAConfigChangedDuringTheFlowIsNotOverwritten(t *testing.T) {
+	path := workspacesFixture(t, "")
+
+	var out bytes.Buffer
+
+	flow := stubWorkspacesOnboard(t, "beta", &out)
+	flow.during = func() {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, _ = f.WriteString("# another run's edit\n")
+		_ = f.Close()
+	}
+
+	if err := runCreate(t, &out, "--workspaces", "--config", path, "--target", "beta"); err != nil {
+		t.Fatalf("a run whose config write failed exited with %v, which reads as \"run it again\"", err)
+	}
+
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(body), "workspaces_app") || !strings.Contains(string(body), "# another run's edit") {
+		t.Errorf("the changed config was overwritten:\n%s", body)
+	}
+
+	want := "Add this inside the targets entry named beta:\n\n    workspaces_app:\n      app_id: 4242\n"
+	if !strings.Contains(out.String(), want) {
+		t.Errorf("the block was not printed where it goes; want %q in:\n%s", want, out.String())
+	}
+}
+
+// A FAILURE AFTER THE APP EXISTS NAMES IT, so the record of it survives.
+func TestAFailureAfterTheAppExistsNamesIt(t *testing.T) {
+	path := workspacesFixture(t, "")
+
+	var out bytes.Buffer
+
+	flow := stubWorkspacesOnboard(t, "acme", &out)
+	flow.fail = errors.New("the installation never arrived")
+
+	err := runCreate(t, &out, "--workspaces", "--config", path)
+	if err == nil {
+		t.Fatal("the installation's failure was not returned")
+	}
+
+	if !strings.Contains(out.String(), "The workspaces App 4242 was created and its key saved to") {
+		t.Errorf("the failure does not name the App that exists:\n%s", out.String())
+	}
+}
+
+// A RELATIVE --config STILL RECORDS AN ABSOLUTE KEY PATH: the service reads it from
+// its own working directory.
+func TestTheKeyPathRecordedIsAbsolute(t *testing.T) {
+	path := workspacesFixture(t, "")
+	t.Chdir(filepath.Dir(path))
+
+	var out bytes.Buffer
+
+	stubWorkspacesOnboard(t, "acme", &out)
+
+	if err := runCreate(t, &out, "--workspaces", "--config", "billet.yaml"); err != nil {
+		t.Fatalf("create: %v\n%s", err, out.String())
+	}
+
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if w := cfg.GitHub.WorkspacesApp; w == nil || !filepath.IsAbs(w.PrivateKeyPath) {
+		t.Errorf("the recorded key path is not absolute: %+v", w)
 	}
 }
 
@@ -180,7 +281,9 @@ func TestAWorkspacesCreateRefusesBeforeTheAppExists(t *testing.T) {
 		}, nil, "keeps its keys in Parameter Store"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			calls := stubWorkspacesOnboard(t, "acme")
+			var out bytes.Buffer
+
+			flow := stubWorkspacesOnboard(t, "acme", &out)
 
 			path := tc.cfg(t)
 			args := []string{"--workspaces"}
@@ -193,13 +296,13 @@ func TestAWorkspacesCreateRefusesBeforeTheAppExists(t *testing.T) {
 				args = append(args, strings.ReplaceAll(a, "APPKEY", filepath.Join(filepath.Dir(path), "app.pem")))
 			}
 
-			out, err := runCreate(t, args...)
+			err := runCreate(t, &out, args...)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("create = %v, want it to say %q\n%s", err, tc.want, out)
+				t.Fatalf("create = %v, want it to say %q\n%s", err, tc.want, out.String())
 			}
 
-			if *calls != 0 {
-				t.Errorf("the App was created (%d flows) before the refusal", *calls)
+			if flow.calls != 0 {
+				t.Errorf("the App was created (%d flows) before the refusal", flow.calls)
 			}
 		})
 	}

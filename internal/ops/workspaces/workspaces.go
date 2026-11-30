@@ -374,7 +374,9 @@ func buildGolden(ctx context.Context, env cli.Env, args []string) error {
 		return fmt.Errorf("name %s by its GitHub id: %w", *scope, err)
 	}
 
-	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	// THE CONFIG ALREADY LOADED, not the path read again: the admission above and the
+	// ledger the build is recorded in are one deployment's.
+	a, _, closeDB, err := app.OpenOperatorWith(ctx, cfg)
 	if err != nil {
 		return err
 	}

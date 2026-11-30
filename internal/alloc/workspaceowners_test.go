@@ -3,6 +3,7 @@ package alloc
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/config"
@@ -123,9 +124,10 @@ func TestAForkIsRecordedOnlyForTheSourcesProvedOwner(t *testing.T) {
 		zeroed := wsOf(t, a, source.ID)
 		matching := ProvedOwner{zeroed.OwnerID, zeroed.OrganisationID, zeroed.RepositoryID}
 
+		// THE UNRECORDED SOURCE'S OWN REFUSAL, not a later one a zero id would also meet.
 		if _, _, _, err := a.ForkWorkspace(t.Context(), source.ID, "unrecorded", "", "test", 0, matching); !errors.Is(err,
-			ErrWorkspaceRefused) {
-			t.Errorf("a fork of a source with no recorded %s: %v, want ErrWorkspaceRefused", column, err)
+			ErrWorkspaceRefused) || !strings.Contains(err.Error(), "never recorded by GitHub's ids") {
+			t.Errorf("a fork of a source with no recorded %s: %v, want the unrecorded-source refusal", column, err)
 		}
 	}
 }

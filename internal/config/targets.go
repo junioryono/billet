@@ -538,7 +538,17 @@ func (c *Config) validateTargetKeyPaths() []error {
 	var errs []error
 
 	if c.Server == nil {
-		return nil
+		// A WORKSPACES APP IS CHECKED WHEREVER IT IS WRITTEN: its key is a credential
+		// of its own, against every runner key a target names.
+		keyPaths := map[string]string{}
+
+		for _, t := range c.GitHubTargets() {
+			if t.PrivateKeyPath != "" {
+				keyPaths[filepath.Clean(t.PrivateKeyPath)] = t.Where()
+			}
+		}
+
+		return c.validateWorkspacesAppKeyPaths(keyPaths)
 	}
 
 	// A BROKER HOLDS THE KEYS, so a path beside it is a key this host was told it

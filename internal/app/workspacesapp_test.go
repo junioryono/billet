@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -317,8 +318,28 @@ func TestAMintedTokenBecomesTheGuestsDocumentAndIsRevokedWithoutTheKey(t *testin
 		t.Error("a workspace with no recorded owner was minted a token")
 	}
 
+	// THE ACCESS KEEPS NO KEY a reflective rendering could reach.
+	pem, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, rendered := range []string{fmt.Sprintf("%#v", access), fmt.Sprintf("%+v", access),
+		fmt.Sprintf("%+v", access.apps)} {
+		if strings.Contains(rendered, "PRIVATE KEY") || strings.Contains(rendered, string(pem[40:80])) {
+			t.Errorf("a rendering of the access carries the key: %s", rendered)
+		}
+	}
+
 	if err := os.Remove(keyPath); err != nil {
 		t.Fatal(err)
+	}
+
+	// THE KEY IS READ ON EVERY CALL, so a warm App does not mint without one.
+	asked := gh.requests.Load()
+
+	if _, err := access.Mint(t.Context(), ws); err == nil || gh.requests.Load() != asked {
+		t.Errorf("a mint after the key was removed: %v, %d requests", err, gh.requests.Load()-asked)
 	}
 
 	if err := access.Revoke(t.Context(), tok); err != nil || gh.revocations.Load() != 1 {

@@ -19,5 +19,9 @@ Measured with the organisation's runner App (`billet-testbed-ci`), installed on 
 | the same for `octocat`, who has no access to the private repository | 200, not 404: `permission` `none`, `role_name` `""`, `user.id` 583231, every `user.permissions` flag `false` |
 | the same for a login no account has | 404, `"<login> is not a user"` |
 | `DELETE /installation/token` with the token itself | 204; the same token then answers 401, and a second `DELETE` answers 401 |
+| `GET /repositories/1428039985` (the same repository, by id) | 200, `full_name` and `owner.id` as by name |
+| `GET /repositories/1428039985/collaborators/<the owner>/permission` | 200, `permission` `admin`, the owner's `user.id` |
+| the same for `octocat` | 200, `permission` `none`, `user.id` 583231 |
+| `GET /repositories/<an id no repository has>/collaborators/<the owner>/permission` | 404 |
 
-So `metadata: read` is enough for every read the proof makes, and the workspaces App's set is `metadata: read`, `contents: write` and `pull_requests: write`, nothing more. A stranger is answered with `permission: none`, not a 404, which billet refuses like any answer but `admin` and `write`. A revocation answered 401 is a token already ended.
+So `metadata: read` is enough for every read the proof makes, by name or by id, and the workspaces App's set is `metadata: read`, `contents: write` and `pull_requests: write`, nothing more. A stranger is answered with `permission: none`, not a 404, which billet refuses like any answer but `admin` and `write`. A revocation answered 401 is a token already ended.

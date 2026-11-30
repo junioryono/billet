@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -318,31 +319,38 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	status, _, answer, err := exchange(ctx, w.client, w.request, http.MethodPost, endpoint, jwt, body)
 	if err != nil {
+		// A 201 WHOSE BODY BROKE OFF issued a token nobody can read, so nobody can
+		// revoke it: said, never passed over.
+		if status == http.StatusCreated {
+			return RepositoryToken{}, fmt.Errorf("github: mint %s's token: GitHub answered 201 and the token "+
+				"could not be read, so it could not be revoked and may live out its hour: %w", proof.Repository, err)
+		}
+
 		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository, err)
 	}
 
-	if status != http.StatusCreated {
-		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository,
-			apiErrorWithout(status, answer, jwt))
-	}
-
-	// THE TOKEN FIRST, ON ITS OWN, so a refusal of anything else in the answer can
-	// still revoke it: a field of the wrong type fails a whole decode, and a token
-	// nobody revokes is a write credential alive for an hour.
-	var head struct {
-		Token string `json:"token"`
-	}
-
-	_ = json.Unmarshal(answer, &head)
-
+	// THE TOKEN FIRST, ON ITS OWN AND WHATEVER THE STATUS, so a refusal of anything
+	// else in the answer can still revoke it: a field of the wrong type, or a body
+	// cut short, fails a whole decode, and a token nobody revokes is a write
+	// credential alive for an hour.
 	tok := RepositoryToken{RepositoryID: proof.RepositoryID, Repository: proof.Repository}
-	if head.Token != "" && head.Token != jwt {
-		tok.token = NewToken(head.Token, time.Time{}, nil)
+	if bearer := tokenOf(answer); bearer != "" && bearer != jwt {
+		tok.token = NewToken(bearer, time.Time{}, nil)
 	}
 
 	refuse := func(problem string) (RepositoryToken, error) {
 		return RepositoryToken{}, fmt.Errorf("github: refused the token GitHub minted for %s: %s; %s",
 			proof.Repository, problem, w.revokeRefused(ctx, tok))
+	}
+
+	if status != http.StatusCreated {
+		// AN ANSWER THAT CARRIES A TOKEN IS NOT QUOTED AT ALL: its message could be it.
+		if tok.Bearer() != "" {
+			return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
+		}
+
+		return RepositoryToken{}, fmt.Errorf("github: mint %s's token: %w", proof.Repository,
+			apiErrorWithout(status, answer, jwt))
 	}
 
 	if carries(answer, jwt) {
@@ -355,7 +363,8 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		Permissions  map[string]string `json:"permissions"`
 		Selection    *string           `json:"repository_selection"`
 		Repositories *[]struct {
-			ID int64 `json:"id"`
+			ID       int64  `json:"id"`
+			FullName string `json:"full_name"`
 		} `json:"repositories"`
 	}
 	if err := json.Unmarshal(answer, &out); err != nil || out.Token == "" {
@@ -372,6 +381,10 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		return refuse("its expiry is not within the hour a token lasts")
 	case out.Repositories == nil || len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
 		return refuse("it does not reach exactly the one repository asked for")
+	case (*out.Repositories)[0].FullName != "" && !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
+		// RENAMED SINCE THE PROOF: the grant is still the one repository, and the
+		// workspace's checkout names it otherwise.
+		return refuse("the repository it reaches has been renamed since the proof")
 	case out.Selection == nil || *out.Selection != "selected":
 		return refuse("its repository selection is not selected")
 	case !exactlyMinted(out.Permissions):
@@ -379,6 +392,42 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	}
 
 	return tok, nil
+}
+
+// tokenOf reads the top-level `token` string of a mint's answer as it is decoded,
+// so a body cut short after it, or a later field of the wrong type, still yields it.
+func tokenOf(body []byte) string {
+	dec := json.NewDecoder(bytes.NewReader(body))
+
+	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
+		return ""
+	}
+
+	for {
+		key, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+
+		name, ok := key.(string)
+		if !ok {
+			return ""
+		}
+
+		if name == "token" {
+			value, err := dec.Token()
+			if bearer, ok := value.(string); err == nil && ok {
+				return bearer
+			}
+
+			return ""
+		}
+
+		var skip json.RawMessage
+		if err := dec.Decode(&skip); err != nil {
+			return ""
+		}
+	}
 }
 
 // exactlyMinted reports whether a minted token's permissions are what was asked,
@@ -634,18 +683,34 @@ func notAnswered(operation string, status int, body []byte) error {
 }
 
 // get reads one document with the proof's token, refusing an answer that carries
-// the token or a JWT this App sent.
+// the token or a JWT this App sent. A token GitHub refuses (401) is forgotten and the
+// read asked once more with a new one, since the App kept across calls would
+// otherwise present it until it aged out.
 func (w WorkspaceTokens) get(ctx context.Context, endpoint, operation string) (int, []byte, error) {
-	token, err := w.proof.InstallationToken(ctx)
-	if err != nil {
-		return 0, nil, fmt.Errorf("github: %s: %w", operation, err)
-	}
+	var (
+		status int
+		body   []byte
+		bearer string
+	)
 
-	bearer := token.Bearer()
+	for attempt := 0; attempt < 2; attempt++ {
+		token, err := w.proof.InstallationToken(ctx)
+		if err != nil {
+			return 0, nil, fmt.Errorf("github: %s: %w", operation, err)
+		}
 
-	status, _, body, err := exchange(ctx, w.client, w.request, http.MethodGet, endpoint, bearer, nil)
-	if err != nil {
-		return 0, nil, fmt.Errorf("github: %s: %w", operation, err)
+		bearer = token.Bearer()
+
+		status, _, body, err = exchange(ctx, w.client, w.request, http.MethodGet, endpoint, bearer, nil)
+		if err != nil {
+			return 0, nil, fmt.Errorf("github: %s: %w", operation, err)
+		}
+
+		if status != http.StatusUnauthorized {
+			break
+		}
+
+		w.proof.forget(ctx, bearer)
 	}
 
 	// AN EMPTY BODY CARRIES NOTHING, and is the answer a status alone gives.

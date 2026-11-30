@@ -13,7 +13,7 @@ billet github-app create --workspaces --config /etc/billet/billet.yaml          
 billet github-app create --workspaces --config /etc/billet/billet.yaml --target beta
 ```
 
-It discloses the three permissions (`metadata: read`, `contents: write`, `pull_requests: write`), opens GitHub's form for the target's owner, saves the private key the moment GitHub issues it (beside the config as `app-private-key-workspaces.pem`, or `app-private-key-workspaces-<target>.pem`, mode 0600), waits for the installation, and records the App under the target:
+It discloses the three permissions (`metadata: read`, `contents: write`, `pull_requests: write`), opens GitHub's form for the target's owner, saves the private key the moment GitHub issues it (beside the config as `workspaces-app-private-key.pem`, or `workspaces-app-private-key-<target>.pem`, mode 0600, recorded by its absolute path), waits for the installation, and records the App under the target. It writes the block only into the file as it read it before the browser opened: a config changed meanwhile is left alone, and the block is printed for you to add, since the App exists by then.
 
 ```yaml
 github:
@@ -25,12 +25,12 @@ github:
     app_id: 777
     client_id: Iv23liExample
     installation_id: 888
-    private_key_path: /etc/billet/app-private-key-workspaces.pem
+    private_key_path: /etc/billet/workspaces-app-private-key.pem
 ```
 
 **Install it on the repositories workspaces may be made for, and no others.** The installation's repository selection is the target's policy: a repository it does not reach is refused. For a repository target, the App serves that one repository whatever its installation reaches.
 
-Everything the command can refuse, it refuses before GitHub is asked anything, because GitHub issues an App's private key once: a target the config does not declare, a target that already has one, `--org`, `--repository` or an `--actions-*` flag beside `--workspaces`, a key path another App already uses, and a config the block cannot be written into and loaded back from.
+Everything the command can refuse, it refuses before GitHub is asked anything, because GitHub issues an App's private key once: a target the config does not declare, a target that already has one, `--org`, `--repository` or an `--actions-*` flag beside `--workspaces`, a key path another App already uses, and a config the block cannot be written into and loaded back from. Config also refuses a workspaces App that is any target's runner App, and two targets serving one repository alike, since which App proves it must not depend on the order the file was written in.
 
 ## What `billet check` says
 
@@ -38,18 +38,18 @@ Everything the command can refuse, it refuses before GitHub is asked anything, b
 
 ## What billet proves before every token
 
-A workspace is recorded with its owner and its organisation by GitHub's numeric ids, resolved once when it is created, because a login can be renamed and then taken by someone else. Every proof after that asks by id, through the workspaces App's installation, with a token that holds only `metadata: read` and never leaves the control plane:
+A repository is named by its owner/name once, when a golden is built for it or a workspace is created, and by GitHub's numeric id from then on; so are the workspace's owner and organisation. A repository can be renamed and its old name given to another, and a login renamed and taken by someone else, and a proof that followed either would be about someone else. The ids are recorded on the workspace and on the golden, and a workspace starts only from a golden of the same repository id. Every proof asks through the workspaces App's installation, with a token that holds only `metadata: read` and never leaves the control plane:
 
 1. the repository is inside the target (its owner, or for a repository target that repository alone), checked before GitHub is asked;
-2. `GET /repos/{owner}/{repo}` answers that repository by that name (a renamed repository's redirect is never followed), owned by the workspace's organisation, and not archived;
+2. `GET /repositories/{id}` answers that repository, still by the name the workspace was made for (a renamed or transferred repository is could-not-tell until the workspace is made again for the name it has), owned by the workspace's organisation, and not archived;
 3. `GET /user/{id}` gives the owner's login now;
-4. `GET /repos/{owner}/{repo}/collaborators/{login}/permission` answers that same user id with `admin` or `write`.
+4. `GET /repositories/{id}/collaborators/{login}/permission` answers that same user id with `admin` or `write`.
 
-Read, none, a login GitHub does not know, a 404 and an answer that contradicts itself all refuse. GitHub unavailable is could-not-tell, which refuses too.
+Read, none, a login GitHub does not know, a 404 and an archived repository refuse. GitHub unavailable, a redirect, an answer missing what the proof reads and an answer that contradicts itself are could-not-tell, which refuses too.
 
 ## What a token reaches
 
-A token is minted with `repository_ids` naming the one repository the proof read and the permissions `contents: write` and `pull_requests: write`. GitHub's answer is checked before the token is used: it must name exactly that repository, those permissions (with `metadata: read`, which GitHub may add), and an expiry within the hour. A token whose answer reaches more is revoked at once and refused. Tokens last an hour. The loop that runs a workspace ([#976](https://github.com/billet-dev/billet/issues/976)) mints the next one twenty minutes before the last expires, which proves the owner again, and revokes a token when its workspace is destroyed or a renewal no longer proves its owner; a renewal is a mint, so there is no way to renew without the proof.
+A token is minted with `repository_ids` naming the one repository the proof read and the permissions `contents: write` and `pull_requests: write`. GitHub's answer is checked before the token is used: it must name exactly that repository, a `selected` repository selection, those permissions (with `metadata: read`, which GitHub may add), and an expiry within the hour. A token whose answer is anything else is revoked at once, on a context of its own, and refused; the refusal says whether GitHub confirmed the revocation and quotes nothing of the answer. A revocation is authenticated by the token itself, so a token whose target or key has gone can still be ended. Tokens last an hour. The loop that runs a workspace ([#976](https://github.com/billet-dev/billet/issues/976)) mints the next one twenty minutes before the last expires, which proves the owner again, and revokes a token when its workspace is destroyed or a renewal no longer proves its owner; a renewal is a mint, so there is no way to renew without the proof.
 
 ## In the guest
 
@@ -57,10 +57,11 @@ The token reaches the guest only through its metadata (`latest/meta-data/billet/
 
 ```bash
 git config --global credential.https://github.com.helper '!billet guest repository-token'
-export GH_TOKEN="$(billet guest repository-token --format token)"   # for tools that read a token
+git config --global credential.https://github.com.useHttpPath true
+GH_TOKEN="$(billet guest repository-token --format token)" gh pr create ...   # read it again for each command
 ```
 
-It answers git only for `https://github.com`, and when git sends a path (`credential.useHttpPath`), only for the token's repository; anything else gets no answer, so git asks its next helper. It never hands git an expired token, and `store` and `erase` do nothing.
+It answers git only for `https://github.com` with no port, and only for the token's own repository, which git names only with `useHttpPath`: without it git asks for every github.com repository alike, so the helper answers nothing and says to set it. Anything else, a request described by a whole `url=` and input that is not git's, gets no answer either, so git asks its next helper. It never hands git an expired token, and `store` and `erase` do nothing. A token read into the environment is a copy that stops working within the hour, so read it again for each command rather than exporting it once.
 
 ## What is not here yet
 

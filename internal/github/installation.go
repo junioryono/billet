@@ -100,6 +100,13 @@ func getInstallationAt(ctx context.Context, client *http.Client, base string, ap
 			apiErrorWithout(resp.StatusCode, body, jwt))
 	}
 
+	// AN ANSWER THAT CARRIES THE JWT IS NOT READ: a field of it decoded into a time or
+	// a permission would put the credential in the error or the diagnostic.
+	if carries(body, jwt) {
+		return nil, fmt.Errorf("%w: the answer carried the App's JWT, or could not be checked for it",
+			errInstallationShape)
+	}
+
 	var inst Installation
 	if err := json.Unmarshal(body, &inst); err != nil {
 		return nil, fmt.Errorf("%w: %w", errInstallationShape, err)

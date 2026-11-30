@@ -245,6 +245,22 @@ func (s appKeyTokens) InstallationToken(ctx context.Context) (Token, error) {
 	return s.token, nil
 }
 
+// forget drops the cached token when it is bearer, which GitHub has just refused, so
+// the next caller mints another rather than presenting it until it ages out. A token
+// another caller has already replaced is left as it is.
+func (s appKeyTokens) forget(ctx context.Context, bearer string) {
+	select {
+	case s.slot <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-s.slot }()
+
+	if s.token.bearer == bearer {
+		s.token = Token{}
+	}
+}
+
 // rememberJWT keeps a JWT this source is about to send.
 func (s *appKeyState) rememberJWT(jwt string) {
 	s.sentMu.Lock()
