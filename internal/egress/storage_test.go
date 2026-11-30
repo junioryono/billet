@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -1157,5 +1158,108 @@ func TestTheRolesGuardDropsEveryVethsUnmarkedStorage(t *testing.T) {
 		closes < 0 {
 		t.Fatalf("the veths' drop is used at %d; forward at %d, established at %d, its block opened at %d", at,
 			forward, established, opens)
+	}
+}
+
+// THE UNMARKED DROP EXEMPTS PART OF A STORAGE NETWORK ONLY WHERE THAT PART IS ONE OF THE
+// NODE'S OWN GUEST NETWORKS, read from its bridges, never because the storage rule
+// excludes it too: a /25 of the storage network both rules exclude refuses on a node
+// with no bridge there, proves on one whose bridge holds it, refuses where that bridge
+// cannot be read, and two bridges that together hold all of it still refuse.
+func TestTheUnmarkedDropExemptsOnlyTheNodesOwnGuestNetworks(t *testing.T) {
+	t.Parallel()
+
+	sharing := func(extra string) *fakeNft {
+		f := guardAdmitting()
+		both := `{"prefix":{"addr":"172.31.0.0","len":24}},` + extra
+		f.guard = guardOf(guardRule0, strings.Replace(storageRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, both, 1))
+		f.guardForward = guardOf(guardRule0,
+			strings.Replace(unmarkedRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, both, 1), establishedRule,
+			strings.Replace(storageRule, `{"prefix":{"addr":"172.31.0.0","len":24}}`, both, 1))
+
+		return f
+	}
+
+	half := `{"prefix":{"addr":"10.20.0.128","len":25}}`
+	halves := `{"prefix":{"addr":"10.20.0.0","len":25}},` + half
+
+	for _, c := range []struct {
+		name    string
+		f       *fakeNft
+		bridges map[string]string // a bridge's address, or "" for one that cannot be read
+		want    string            // "" is a proof
+	}{
+		{name: "a shared exclusion no bridge holds", f: sharing(half), want: refusedUnmarked},
+		{name: "a shared exclusion a bridge holds", f: sharing(half), bridges: map[string]string{"br1": "10.20.0.129/25"}},
+		{
+			name: "a bridge that cannot be read", f: sharing(half), bridges: map[string]string{"br1": ""},
+			want: "could not read the guest network of bridge br1",
+		},
+		{
+			name: "two bridges that hold all of it", f: sharing(halves),
+			bridges: map[string]string{"br1": "10.20.0.1/25", "br2": "10.20.0.129/25"}, want: refusedUnmarked,
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := preparedHost(t, c.f)
+
+			h.mu.Lock()
+			h.guestBridges = slices.Sorted(maps.Keys(c.bridges))
+			h.addrOf = func(name string) (netip.Prefix, error) {
+				addr, ok := c.bridges[name]
+
+				switch {
+				case !ok:
+					return netip.MustParsePrefix("127.0.0.1/8"), nil
+				case addr == "":
+					return netip.Prefix{}, errors.New("no such device")
+				}
+
+				return netip.MustParsePrefix(addr), nil
+			}
+			h.mu.Unlock()
+
+			err := h.Attach(t.Context(), aGuest(), withStorage(t, listed(t, "example.com"), cephNet...))
+
+			switch {
+			case c.want == "" && err != nil:
+				t.Fatalf("refused: %v", err)
+			case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+				t.Fatalf("Attach = %v, want a refusal saying %q", err, c.want)
+			}
+		})
+	}
+}
+
+// THE GUARD IS READ IN ONE LISTING OF ITS TABLE AND NOTHING ELSE, so the chains, rules and
+// set it is proved by are ones one transaction wrote together, never two generations of
+// it read a moment apart.
+func TestTheGuardIsProvedFromOneListing(t *testing.T) {
+	t.Parallel()
+
+	listing := composed(guardAdmitting())
+
+	var calls []string
+
+	run := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+		call := strings.Join(args, " ")
+		calls = append(calls, call)
+
+		if call != "-j list table inet billet_guard" || len(calls) > 1 {
+			return nil, fmt.Errorf("a read the proof must not make: %q", call)
+		}
+
+		return []byte(listing), nil
+	}
+
+	if err := checkStorageGuard(t.Context(), run, BridgePort, cephNet, netip.MustParsePrefix("172.31.0.0/24"),
+		nil); err != nil {
+		t.Fatalf("a whole guard read in one listing was refused: %v", err)
+	}
+
+	if len(calls) != 1 {
+		t.Errorf("the proof made %d reads (%q), want one listing of the table", len(calls), calls)
 	}
 }

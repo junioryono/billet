@@ -42,8 +42,13 @@ const workspaceLinks = workspacenet.LinkPrefix + "*"
 // A ROUTED GUEST IS JUDGED BY THE GUARD'S DROP FOR EVERY VETH
 // (checkWorkspaceStorageGuard), never by these rules, which match only the guard's
 // guest interfaces and whose exclusions no veth's /30 is in.
+//
+// GUESTS ARE THE NODE'S GUEST NETWORKS AS ITS BRIDGES' OWN ADDRESSES SAY, never as the
+// guard says: the unmarked drop may exempt part of a storage network only where that
+// part is one of them, since an exclusion the storage rule merely shares proves nothing
+// of what is behind it.
 func checkStorageGuard(ctx context.Context, run runFunc, kind Kind, storage []netip.Prefix,
-	guestNet netip.Prefix,
+	guestNet netip.Prefix, guests []netip.Prefix,
 ) error {
 	if kind == Routed {
 		return checkWorkspaceStorageGuard(ctx, run, storage)
@@ -80,7 +85,8 @@ func checkStorageGuard(ctx context.Context, run runFunc, kind Kind, storage []ne
 				"host with the collection from this release", chain, StorageRuleComment, guestNet)
 		}
 
-		if chain == "forward" && !unmarkedDroppedFirst(rules, storage, rules[admit].excluded) {
+		if chain == "forward" && !unmarkedDroppedFirst(rules, storage, rules[admit].excluded,
+			append([]netip.Prefix{guestNet}, guests...)) {
 			return fmt.Errorf("egress: the host role's guest firewall chain forward does not drop all unmarked "+
 				"storage traffic (%q) before a rule that accepts, so a guest could pass on another guest's storage "+
 				"connection; converge the host with the collection from this release", StorageUnmarkedComment)
@@ -168,14 +174,21 @@ func (r guardRule) admitsStorage(guestNet netip.Prefix) bool {
 // it lets past. ITS EXCLUSIONS ARE THE GUEST NETWORKS': each one the storage rule
 // excludes too (guests), and none the whole of a storage network, which would exempt
 // that network's daemons from the drop.
-func (r guardRule) dropsUnmarked(storage []netip.Prefix, guests []interval) bool {
+func (r guardRule) dropsUnmarked(storage []netip.Prefix, shared []interval, guests []netip.Prefix) bool {
 	if r.comment != StorageUnmarkedComment || r.iface != "@guest_ifaces" || !r.markNe || !r.inSet || !r.ports ||
 		!r.drops || r.unread || r.passes {
 		return false
 	}
 
 	for _, iv := range r.excluded {
-		if !slices.ContainsFunc(guests, func(g interval) bool { return g.holds(iv) }) {
+		if !slices.ContainsFunc(shared, func(g interval) bool { return g.holds(iv) }) {
+			return false
+		}
+
+		// ONE REACHING INTO A STORAGE NETWORK IS A GUEST NETWORK THE NODE READ ITSELF, or
+		// it exempts storage daemons behind it from the drop.
+		if slices.ContainsFunc(storage, iv.overlaps) &&
+			!slices.ContainsFunc(guests, func(g netip.Prefix) bool { return intervalOf(g).holds(iv) }) {
 			return false
 		}
 	}
@@ -400,9 +413,11 @@ func workspaceUnmarkedDroppedFirst(rules []guardRule) bool {
 
 // unmarkedDroppedFirst answers whether rules drop unmarked storage traffic before
 // any rule could let a packet on.
-func unmarkedDroppedFirst(rules []guardRule, storage []netip.Prefix, guests []interval) bool {
+func unmarkedDroppedFirst(rules []guardRule, storage []netip.Prefix, shared []interval,
+	guests []netip.Prefix,
+) bool {
 	for _, r := range rules {
-		if r.dropsUnmarked(storage, guests) {
+		if r.dropsUnmarked(storage, shared, guests) {
 			return true
 		}
 
@@ -656,6 +671,20 @@ func (iv interval) covers(p netip.Prefix) bool {
 	p = p.Masked()
 
 	return iv.holds(interval{p.Addr(), lastOf(p)})
+}
+
+// overlaps answers whether iv holds any address of p.
+func (iv interval) overlaps(p netip.Prefix) bool {
+	o := intervalOf(p)
+
+	return iv.first.Compare(o.last) <= 0 && o.first.Compare(iv.last) <= 0
+}
+
+// intervalOf is an IPv4 prefix's addresses.
+func intervalOf(p netip.Prefix) interval {
+	p = p.Masked()
+
+	return interval{p.Addr(), lastOf(p)}
 }
 
 // holds answers whether every address of o is in iv.
