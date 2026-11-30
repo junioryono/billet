@@ -36,6 +36,10 @@ type cloneFake struct {
 	// trash is what `rbd trash list` reports, as json.
 	reclaimed bool
 	trash     string
+	// reaped says the clone's generation is gone from its image's snapshots, and
+	// lockCookie is who holds the generation lock.
+	reaped     bool
+	lockCookie string
 }
 
 func newCloneFake() *cloneFake {
@@ -54,6 +58,12 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	// (failOn "image-meta") does not fail the read of a name's retirement before them.
 	if sub == "image-meta" && slices.Contains(args, "get") {
 		sub = "image-meta get"
+	}
+
+	// AND A LISTING OF SNAPSHOTS, so a test failing `snap create` (failOn "snap") does
+	// not fail the proof that the clone's generation is live.
+	if sub == "snap" && slices.Contains(args, "ls") {
+		sub = "snap ls"
 	}
 
 	if sub == "info" && f.duringInfo != nil {
@@ -106,7 +116,35 @@ func (f *cloneFake) run(ctx context.Context, _ string, args []string) ([]byte, e
 	case "device list":
 		return []byte(f.mapped), nil
 	case "info":
-		return fmt.Appendf(nil, `{"size":%d}`, f.size), nil
+		return fmt.Appendf(nil, `{"size":%d,"parent":{"pool":"billet-images","image":"ubuntu",`+
+			`"snapshot":"g20261020000000"}}`, f.size), nil
+	case "snap ls":
+		if f.reaped {
+			return []byte(`[{"id":2,"name":"g20261021000000"}]`), nil
+		}
+
+		return []byte(`[{"id":1,"name":"g20261020000000"}]`), nil
+	case "lock":
+		switch {
+		case slices.Contains(args, "add"):
+			if f.lockCookie != "" {
+				return nil, errors.New("exit status 16: rbd: lock is already held")
+			}
+
+			f.lockCookie = args[len(args)-1]
+
+			return nil, nil
+		case slices.Contains(args, "ls"):
+			if f.lockCookie == "" {
+				return []byte("[]"), nil
+			}
+
+			return fmt.Appendf(nil, `[{"id":%q,"locker":"client.1"}]`, f.lockCookie), nil
+		default:
+			f.lockCookie = ""
+
+			return nil, nil
+		}
 	case "ls":
 		// THE SHARE-LOCK IMAGE IS THERE, so a retirement key it lacks was never written.
 		return []byte(`["` + goldenShareLockName + `"]`), nil
@@ -154,12 +192,13 @@ func (f *cloneFake) ran(t *testing.T, fragments ...string) []string {
 	t.Helper()
 
 	for _, call := range f.calls {
-		joined := strings.Join(call, " ")
-
+		// EACH FRAGMENT AT THE START OF A WORD, never inside one, where "rm" matches
+		// "--format" (importFake.ranWith says the same); a fragment may span words.
+		joined := " " + strings.Join(call, " ")
 		matched := true
 
 		for _, fragment := range fragments {
-			if !strings.Contains(joined, fragment) {
+			if !strings.Contains(joined, " "+fragment) {
 				matched = false
 
 				break

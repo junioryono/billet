@@ -229,7 +229,34 @@ func (c *Client) Reap( //nolint:nonamedreturns // the deferred release reports t
 
 	removed = make([]string, 0, len(doomed))
 
+	// THE GENERATION LOCK, which a publication of a golden holds from proving its
+	// generation live to its rename: with it, a builder renamed a golden after the
+	// clones were read cannot lose its generation to this reap, which reads each
+	// generation's clones again just before removing it.
+	genLock, err := c.takeGoldenLock(ctx, goldenGenerationLockName, generationLockStaleAfter)
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
+		defer cancel()
+
+		if releaseErr := genLock.Release(releaseCtx); releaseErr != nil && err == nil {
+			err = releaseErr
+		}
+	}()
+
 	for _, gen := range doomed {
+		held, err := c.GoldenGenerations(ctx, name, []Generation{gen})
+		if err != nil {
+			return removed, err
+		}
+
+		if len(held) > 0 {
+			continue
+		}
+
 		if _, err := c.rbdCmd(ctx, false, "snap", "rm",
 			c.cfg.ImagePool+"/"+name+"@"+gen.Name); err != nil {
 			if isNoSuchFile(err) {
@@ -371,8 +398,21 @@ func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Gene
 
 	for _, gen := range all {
 		children, err := c.goldenChildren(ctx, c.cfg.ImagePool+"/"+name+"@"+gen.Name)
+
+		// ENOENT IS A GENERATION GONE ONLY AS A FRESH LISTING OF THEM SAYS: rbd answers
+		// it alike for one it cannot open.
 		if errors.Is(err, ErrNoSuchGolden) {
-			continue
+			gone, goneErr := c.generationGone(ctx, name, gen.Name)
+			if goneErr != nil {
+				return nil, goneErr
+			}
+
+			if gone {
+				continue
+			}
+
+			return nil, fmt.Errorf("ceph: the clones of %s@%s cannot be read though it is still a generation, "+
+				"so nothing is reaped", name, gen.Name)
 		}
 
 		if err != nil {
@@ -392,4 +432,15 @@ func (c *Client) GoldenGenerations(ctx context.Context, image string, all []Gene
 	}
 
 	return held, nil
+}
+
+// generationGone answers whether image's generation is no longer one of its
+// snapshots, from a fresh listing; one that cannot be read is an error.
+func (c *Client) generationGone(ctx context.Context, image, generation string) (bool, error) {
+	all, err := c.Generations(ctx, image)
+	if err != nil {
+		return false, fmt.Errorf("ceph: tell whether %s@%s is still a generation: %w", image, generation, err)
+	}
+
+	return !slices.ContainsFunc(all, func(g Generation) bool { return g.Name == generation }), nil
 }

@@ -89,8 +89,9 @@ func TestARootDiskIsPublishedAsAGoldenInPlace(t *testing.T) {
 	// THE KERNEL CLIENT IS KEPT (#394): every one changes an image the paused guest's
 	// device still has mapped, but the reads of the name's retirement before them.
 	for _, call := range f.calls {
-		if !slices.Contains(call, "list") && !slices.Contains(call, "get") && subcommandOf(call) != "ls" &&
-			subcommandOf(call) != "info" && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
+		if sub := subcommandOf(call); !slices.Contains(call, "list") && !slices.Contains(call, "get") &&
+			sub != "ls" && sub != "info" && sub != "lock" && sub != "create" && !slices.Contains(call, "ls") &&
+			!slices.Contains(call, "remove") && !strings.Contains(strings.Join(call, " "), "--rbd_blocklist_on_break_lock false") {
 			t.Errorf("%v may blocklist the kernel client that maps the clone", call)
 		}
 	}
@@ -718,5 +719,41 @@ func TestAReclaimedGoldensClonesAreReadFromTheTrash(t *testing.T) {
 		case err != nil || !slices.Equal(clones, tc.want):
 			t.Errorf("TrashedGoldenClones when %s = %v, %v, want %v", name, clones, err, tc.want)
 		}
+	}
+}
+
+// A CLONE WHOSE GENERATION A REAP REMOVED IS NEVER PUBLISHED AS A GOLDEN: its kernel
+// pairing went with it. The proof and the rename are made under the generation lock
+// a reap holds, which is let go after.
+func TestAClonOfAReapedGenerationIsNotPublished(t *testing.T) {
+	t.Parallel()
+
+	f := newCloneFake()
+	f.reaped = true
+
+	_, err := cloneClient(t, f).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
+		testPublishedAt)
+	if err == nil || !strings.Contains(err.Error(), "was reaped") {
+		t.Fatalf("PublishRoot of a clone whose generation was reaped = %v, want it refused", err)
+	}
+
+	if callIndex(f, "rename") >= 0 {
+		t.Errorf("PublishRoot renamed a clone whose generation was reaped: %v", f.calls)
+	}
+
+	if f.lockCookie != "" {
+		t.Error("the refused publication kept the generation lock")
+	}
+
+	live := newCloneFake()
+	if _, err := cloneClient(t, live).publishRootAt(t.Context(), "billet-abc", testGolden, testGoldenMeta(),
+		testPublishedAt); err != nil {
+		t.Fatalf("PublishRoot: %v", err)
+	}
+
+	lock, proof, rename := callIndex(live, "lock"), callIndex(live, "snap ls"), callIndex(live, "rename")
+	if lock < 0 || proof < lock || rename < proof || live.lockCookie != "" {
+		t.Errorf("PublishRoot ran %v, want the generation lock, the proof, the rename, and the lock let go",
+			live.calls)
 	}
 }

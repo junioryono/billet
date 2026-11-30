@@ -72,9 +72,9 @@ func (c *Client) PublishRoot(ctx context.Context, name, golden string, meta map[
 	return c.publishRootAt(ctx, name, golden, meta, time.Now())
 }
 
-func (c *Client) publishRootAt(
+func (c *Client) publishRootAt( //nolint:nonamedreturns // the deferred release of the generation lock reports through the return value
 	ctx context.Context, name, golden string, meta map[string]string, now time.Time,
-) (string, error) {
+) (ref string, err error) {
 	if err := checkCloneName(name); err != nil {
 		return "", err
 	}
@@ -88,6 +88,28 @@ func (c *Client) publishRootAt(
 	}
 
 	if err := c.GoldenNameFree(ctx, golden); err != nil {
+		return "", err
+	}
+
+	// UNDER THE GENERATION LOCK, WHICH A REAP HOLDS WHILE IT REMOVES GENERATIONS, the
+	// clone's own generation is proved still there before the clone takes a golden's
+	// name: a reap that read the clones while this was still a builder's would remove
+	// it otherwise, and with it the kernel pairing every restore of the golden reads.
+	lock, err := c.takeGoldenLock(ctx, goldenGenerationLockName, generationLockStaleAfter)
+	if err != nil {
+		return "", err
+	}
+
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.wait)
+		defer cancel()
+
+		if releaseErr := lock.Release(releaseCtx); releaseErr != nil {
+			err = errors.Join(err, fmt.Errorf("ceph: release the generation lock: %w", releaseErr))
+		}
+	}()
+
+	if err := c.sourceGenerationLive(ctx, c.cfg.CachePool+"/"+name); err != nil {
 		return "", err
 	}
 
@@ -118,17 +140,17 @@ func (c *Client) publishRootAt(
 		return "", err
 	}
 
-	withdraw := func(err error) (string, error) {
+	withdraw := func(err error) error {
 		if undoErr := c.WithdrawRoot(ctx, golden+"@"+generation, name); undoErr != nil {
-			return "", fmt.Errorf("%w (and it could not be undone, so %s may hold the builder's disk with "+
+			return fmt.Errorf("%w (and it could not be undone, so %s may hold the builder's disk with "+
 				"nothing naming it: %w)", err, disk, undoErr)
 		}
 
-		return "", err
+		return err
 	}
 
 	if _, err := c.rbdCmd(ctx, false, noBlocklist("rename", clone, disk)...); err != nil {
-		return withdraw(fmt.Errorf("ceph: rename %s to %s as client.%s: %w", clone, disk, c.cfg.User, err))
+		return "", withdraw(fmt.Errorf("ceph: rename %s to %s as client.%s: %w", clone, disk, c.cfg.User, err))
 	}
 
 	// IN A FIXED ORDER, so a failure partway is the same failure every time.
@@ -140,7 +162,7 @@ func (c *Client) publishRootAt(
 
 		if _, err := c.rbdCmd(ctx, false, noBlocklist("image-meta", "set", disk, goldenMetaPrefix+key,
 			value)...); err != nil {
-			return withdraw(fmt.Errorf("ceph: record who published %s as client.%s: %w", disk, c.cfg.User,
+			return "", withdraw(fmt.Errorf("ceph: record who published %s as client.%s: %w", disk, c.cfg.User,
 				err))
 		}
 	}
@@ -1069,4 +1091,58 @@ func (c *Client) TrashedGoldenClones(ctx context.Context, builder string) ([]str
 	slices.Sort(clones)
 
 	return clones, nil
+}
+
+// goldenGenerationLockName is the cache-pool image whose advisory lock a reap holds
+// while it removes generations and a publication holds from proving its clone's
+// generation live to renaming the clone a golden. Not golden-<lease id>, so no listing
+// of goldens takes it for one. It stays for good, as the share lock's image does.
+const goldenGenerationLockName = GoldenPrefix + "generation-lock"
+
+// generationLockStaleAfter is how long a silent generation lock is held before it is
+// broken: a publication holds it for a few rbd calls and a reap for one removal per
+// generation, so ten minutes outlasts either.
+const generationLockStaleAfter = 10 * time.Minute
+
+// sourceGenerationLive answers nil only when clone's parent generation is still one
+// of its image's live snapshots: a reap removes it with `snap rm`, after which it
+// lives on only in the snapshot trash for clones already made, with its kernel
+// pairing gone. Anything that cannot tell is refused.
+func (c *Client) sourceGenerationLive(ctx context.Context, clone string) error {
+	out, err := c.rbdCmd(ctx, true, "info", clone)
+	if err != nil {
+		return fmt.Errorf("ceph: could not tell which generation %s was cloned from: %w", clone, err)
+	}
+
+	var info struct {
+		Parent *struct {
+			Pool     string `json:"pool"`
+			Image    string `json:"image"`
+			Snapshot string `json:"snapshot"`
+		} `json:"parent"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil || info.Parent == nil || info.Parent.Image == "" ||
+		info.Parent.Snapshot == "" {
+		return fmt.Errorf("ceph: %s did not name the generation %s was cloned from", c.bin, clone)
+	}
+
+	source := info.Parent.Pool + "/" + info.Parent.Image
+
+	snaps, err := c.rbdCmd(ctx, true, "snap", "ls", source)
+	if err != nil {
+		return fmt.Errorf("ceph: could not tell whether %s@%s is still a generation: %w", source,
+			info.Parent.Snapshot, err)
+	}
+
+	var live []snapshot
+	if err := json.Unmarshal(trimSpace(snaps), &live); err != nil || live == nil {
+		return fmt.Errorf("ceph: %s did not answer with a json snapshot list for %s", c.bin, source)
+	}
+
+	if !slices.ContainsFunc(live, func(s snapshot) bool { return s.Name == info.Parent.Snapshot }) {
+		return fmt.Errorf("ceph: the generation %s@%s that %s was cloned from was reaped, so it is not published "+
+			"as a golden; launch the build again", source, info.Parent.Snapshot, clone)
+	}
+
+	return nil
 }

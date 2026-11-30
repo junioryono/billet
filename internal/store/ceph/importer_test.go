@@ -21,8 +21,11 @@ import (
 type importFake struct {
 	calls [][]string
 
-	// children is what `rbd children` answers for a generation, by its spec.
-	children map[string]string
+	// children is what `rbd children` answers for a generation, by its spec, and
+	// otherLocks the holders of locks on images other than the publish lock's.
+	children    map[string]string
+	childrenFor func(spec string) string
+	otherLocks  map[string]string
 
 	// deadlines is parallel to calls: deadlines[i] is the bound the context of
 	// calls[i] carried, zero when it carried none. APPENDED IN THE ONE PLACE
@@ -197,6 +200,10 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 
 	switch sub {
 	case "children":
+		if f.childrenFor != nil {
+			return []byte(f.childrenFor(args[len(args)-1])), nil
+		}
+
 		if out, ok := f.children[args[len(args)-1]]; ok {
 			return []byte(out), nil
 		}
@@ -323,7 +330,7 @@ func (f *importFake) run(ctx context.Context, _ string, args []string) ([]byte, 
 // can assert that a lock taken is a lock released rather than merely that some
 // lock command was issued.
 func (f *importFake) lock(args []string) ([]byte, error) {
-	verb, cookie := "", ""
+	verb, image, cookie := "", "", ""
 
 	for i, a := range args {
 		if a != "lock" {
@@ -334,11 +341,46 @@ func (f *importFake) lock(args []string) ([]byte, error) {
 			verb = args[i+1]
 		}
 
+		if i+2 < len(args) {
+			image = args[i+2]
+		}
+
 		if i+3 < len(args) {
 			cookie = args[i+3]
 		}
 
 		break
+	}
+
+	// ANY OTHER IMAGE'S LOCK, such as the generation lock a reap takes beside the
+	// publish lock, is held apart: one holder each, released by its own cookie.
+	if image != "" && !strings.HasSuffix(image, "/"+LockImageName) {
+		if f.otherLocks == nil {
+			f.otherLocks = map[string]string{}
+		}
+
+		switch verb {
+		case "add":
+			if f.otherLocks[image] != "" {
+				return nil, cacheExitError{code: 16, message: "exit status 16"}
+			}
+
+			f.otherLocks[image] = cookie
+
+			return []byte(""), nil
+		case "ls":
+			if f.otherLocks[image] == "" {
+				return []byte("[]"), nil
+			}
+
+			return fmt.Appendf(nil, `[{"id":%q,"locker":"client.4242"}]`, f.otherLocks[image]), nil
+		case "rm":
+			if f.otherLocks[image] == cookie {
+				delete(f.otherLocks, image)
+			}
+
+			return []byte(""), nil
+		}
 	}
 
 	switch verb {

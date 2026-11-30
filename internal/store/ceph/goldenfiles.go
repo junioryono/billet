@@ -169,7 +169,13 @@ const shareLockStaleAfter = 2*(ShareTimeout+PurgeTimeout) + 10*time.Minute
 // until ctx ends. A holder that died is found stale and its lock broken by the lock's
 // own rules (takeLock, shareLockStaleAfter and the heartbeat).
 func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
-	image := c.cfg.CachePool + "/" + goldenShareLockName
+	return c.takeGoldenLock(ctx, goldenShareLockName, shareLockStaleAfter)
+}
+
+// takeGoldenLock takes the advisory lock on the cache pool's image name, waiting for
+// a holder until ctx ends and breaking one silent past staleAfter (takeLock).
+func (c *Client) takeGoldenLock(ctx context.Context, name string, staleAfter time.Duration) (*PublishLock, error) {
+	image := c.cfg.CachePool + "/" + name
 	retry := shareLockRetry
 
 	for {
@@ -178,13 +184,13 @@ func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 			return nil, err
 		}
 
-		lock, err := c.takeLock(ctx, image, cookie, c.now(), shareLockStaleAfter)
+		lock, err := c.takeLock(ctx, image, cookie, c.now(), staleAfter)
 		if err == nil {
 			return lock, nil
 		}
 
 		if !errors.Is(err, errLockContended) {
-			return nil, fmt.Errorf("ceph: take the share lock of %s: %w", c.cfg.CachePool, err)
+			return nil, fmt.Errorf("ceph: take the lock %s: %w", image, err)
 		}
 
 		wait := time.NewTimer(retry)
@@ -194,7 +200,7 @@ func (c *Client) takeShareLock(ctx context.Context) (*PublishLock, error) {
 		case <-ctx.Done():
 			wait.Stop()
 
-			return nil, fmt.Errorf("ceph: wait for the share lock of %s: %w", c.cfg.CachePool, ctx.Err())
+			return nil, fmt.Errorf("ceph: wait for the lock %s: %w", image, ctx.Err())
 		case <-wait.C:
 		}
 	}

@@ -447,21 +447,28 @@ func TestAGenerationAGoldenClonesIsKept(t *testing.T) {
 func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
 	t.Parallel()
 
-	all := []Generation{{Name: "g1"}, {Name: "g2"}, {Name: "g3"}, {Name: "g4"}, {Name: "g5"}}
+	all := gens("g20261101000000", "g20261102000000", "g20261103000000", "g20261104000000", "g20261105000000")
 	children := map[string]string{
-		"billet-images/ubuntu@g1": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"}]`,
-		"billet-images/ubuntu@g2": `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`,
-		"billet-images/ubuntu@g3": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-app"},` +
+		"billet-images/ubuntu@g20261101000000": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"}]`,
+		"billet-images/ubuntu@g20261102000000": `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`,
+		"billet-images/ubuntu@g20261103000000": `[{"pool":"billet-cache","pool_namespace":"","image":"golden-app"},` +
 			`{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef-state"}]`,
 		// ANOTHER SITE'S CACHE POOL, sharing this image pool: its golden holds the
 		// generation too.
-		"billet-images/ubuntu@g4": `[{"pool":"site-b-cache","pool_namespace":"","image":"golden-fedcba9876543210fedcba9876543210"}]`,
+		"billet-images/ubuntu@g20261104000000": `[{"pool":"site-b-cache","pool_namespace":"","image":"golden-fedcba9876543210fedcba9876543210"}]`,
 	}
 
 	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
 		spec := args[len(args)-1]
 		if out, ok := children[spec]; ok {
 			return []byte(out), nil
+		}
+
+		// THE LISTING OF GENERATIONS no longer has the fifth, which is how its ENOENT is
+		// gone.
+		if slices.Contains(args, "snap") {
+			return []byte(`[{"id":1,"name":"g20261101000000"},{"id":2,"name":"g20261102000000"},` +
+				`{"id":3,"name":"g20261103000000"},{"id":4,"name":"g20261104000000"}]`), nil
 		}
 
 		return nil, errors.New("rbd: error opening image ubuntu: (2) No such file or directory")
@@ -473,7 +480,7 @@ func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
 	}
 
 	held, err := c.GoldenGenerations(t.Context(), "ubuntu@g9", all)
-	if err != nil || !slices.Equal(held, []string{"g1", "g4"}) {
+	if err != nil || !slices.Equal(held, []string{"g20261101000000", "g20261104000000"}) {
 		t.Errorf("GoldenGenerations = %v, %v, want only the generations a golden clones, in any pool", held, err)
 	}
 
@@ -490,3 +497,67 @@ func TestTheGenerationsAGoldenClonesAreReadFromTheirClones(t *testing.T) {
 		t.Errorf("GoldenGenerations whose clones could not be read = %v, want an error", held)
 	}
 }
+
+// AN ENOENT FOR A GENERATION'S CLONES THAT A FRESH LISTING STILL HAS IS NOT A GENERATION
+// GONE: rbd answers it alike for one it cannot open, so the reap refuses rather than
+// remove what a golden may read.
+func TestUnreadableClonesOfALiveGenerationRefuseTheReap(t *testing.T) {
+	t.Parallel()
+
+	run := func(_ context.Context, _ string, args []string) ([]byte, error) {
+		if slices.Contains(args, "snap") {
+			return []byte(`[{"id":1,"name":"g20261101000000"}]`), nil
+		}
+
+		return nil, errors.New("rbd: error opening image ubuntu: (2) No such file or directory")
+	}
+
+	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"), withRunner(run))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if held, err := c.GoldenGenerations(t.Context(), "ubuntu", gens("g20261101000000")); err == nil {
+		t.Errorf("GoldenGenerations of a live generation whose clones cannot be read = %v, want an error", held)
+	}
+}
+
+// A GOLDEN THAT APPEARS BETWEEN THE REPLAN AND A GENERATION'S REMOVAL KEEPS IT: each
+// generation's clones are read again, under the generation lock, just before it goes.
+func TestReapReadsAGenerationsClonesAgainBeforeRemovingIt(t *testing.T) {
+	gen := gens("g20260815000000")[0]
+	plan := PlanReap([]Generation{gen}, map[string]bool{}, map[string]string{}, Retention{Keep: 0})
+	spec := "billet-images/ubuntu-2404-x64@" + gen.Name
+	f := &importFake{snapshots: []string{gen.Name}, children: map[string]string{}}
+
+	// THE FIRST READ, IN THE REPLAN, FINDS A BUILDER; THE SECOND, a golden it became.
+	reads := 0
+	f.childrenFor = func(asked string) string {
+		if asked != spec {
+			return "[]"
+		}
+
+		reads++
+		if reads == 1 {
+			return `[{"pool":"billet-cache","pool_namespace":"","image":"billet-0123456789abcdef0123456789abcdef"}]`
+		}
+
+		return `[{"pool":"billet-cache","pool_namespace":"","image":"golden-0123456789abcdef0123456789abcdef"}]`
+	}
+
+	removed, err := importClient(t, f).Reap(t.Context(), "ubuntu-2404-x64", plan, Retention{Keep: 0})
+	if err != nil {
+		t.Fatalf("reap: %v", err)
+	}
+
+	if len(removed) != 0 || reads < 2 {
+		t.Fatalf("removed %v after reading its clones %d times, want it kept for the golden", removed, reads)
+	}
+
+	if f.otherLocks[goldenPoolPath(goldenGenerationLockName)] != "" {
+		t.Error("the reap kept the generation lock")
+	}
+}
+
+// goldenPoolPath is name in the test configuration's cache pool.
+func goldenPoolPath(name string) string { return "billet-cache/" + name }
