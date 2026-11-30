@@ -23,6 +23,10 @@ type Volume struct {
 	Name   string `json:"name"`
 	ID     uint32 `json:"id"`
 	Origin string `json:"origin"`
+	// LostWrites marks a volume that was on the pool while it was out of space, so
+	// its guest's writes may have failed where the guest never saw them. It stays
+	// until the volume is forgotten, whatever the pool does next (ADR-033).
+	LostWrites bool `json:"lost_writes,omitempty"`
 }
 
 // Origin is one external origin the node made: its name, never a device (a device
@@ -217,6 +221,44 @@ func (r *Registry) ForgetOrigin(name string) error {
 	r.state = next
 
 	return nil
+}
+
+// MarkLostWrites marks every recorded volume as having been on the pool while it was
+// out of space, durably, and answers how many were not marked before.
+func (r *Registry) MarkLostWrites() (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	next := r.state
+	next.Volumes = append([]Volume(nil), r.state.Volumes...)
+	marked := 0
+
+	for i := range next.Volumes {
+		if !next.Volumes[i].LostWrites {
+			next.Volumes[i].LostWrites = true
+			marked++
+		}
+	}
+
+	// MARKS ALREADY READ ARE FLUSHED AGAIN: a process that died between the
+	// registry's rename and its directory's flush left marks a power loss could take.
+	if marked == 0 {
+		if len(next.Volumes) > 0 {
+			if err := (durablefile.Installer{}).SyncDirectory(r.dir); err != nil {
+				return 0, fmt.Errorf("thinpool: flush the volume registry's directory: %w", err)
+			}
+		}
+
+		return 0, nil
+	}
+
+	if err := r.write(next); err != nil {
+		return 0, err
+	}
+
+	r.state = next
+
+	return marked, nil
 }
 
 // Sync flushes the registry's directory, so an absence a reader saw is durable before

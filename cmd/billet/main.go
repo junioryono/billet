@@ -197,6 +197,8 @@ func cmdNode(ctx context.Context, env cli.Env, lc *cli.Lifecycle, args []string)
 			return host.NodeEnding(ctx, env, args[1:])
 		case "config-change":
 			return host.NodeConfigChange(ctx, env, args[1:])
+		case "thin-pool":
+			return host.NodeThinPool(ctx, env, args[1:])
 		}
 	}
 
@@ -252,7 +254,7 @@ func cmdNode(ctx context.Context, env cli.Env, lc *cli.Lifecycle, args []string)
 	}
 
 	// THE IDENTITY, ITS LOCK AND THE PROVIDER, IN THAT ORDER: see app.OpenNode.
-	n, err := app.OpenNode(cfg, app.NodeOptions{
+	n, err := app.OpenNode(ctx, cfg, app.NodeOptions{
 		Upgrader: upgrader, Probe: *upgradeProbe,
 		// systemd's name for this process, which its ending is recorded under.
 		InvocationID: env.Getenv("INVOCATION_ID"),
@@ -278,7 +280,8 @@ func cmdNode(ctx context.Context, env cli.Env, lc *cli.Lifecycle, args []string)
 
 	// AFTER THE PROBE, which runs beside the service that holds the port.
 	served, err := app.ServeMetrics(ctx, "node", cfg.Node.Metrics,
-		n.UsageMetrics(), n.KernelMappingMetrics(), n.GitMetrics(), n.PowerMetrics(), n.CacheBreakerMetrics())
+		n.UsageMetrics(), n.KernelMappingMetrics(), n.GitMetrics(), n.PowerMetrics(), n.CacheBreakerMetrics(),
+		n.RootPoolMetrics())
 	if err != nil {
 		return err
 	}

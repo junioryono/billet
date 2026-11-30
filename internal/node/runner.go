@@ -1179,6 +1179,9 @@ func (r *Runner) handleInterruption(ctx context.Context, notice *provider.Interr
 	r.mu.Unlock()
 
 	reason := "ec2 spot interruption: " + notice.Action
+	if notice.Reason != "" {
+		reason = notice.Reason
+	}
 	if lease != nil {
 		if err := r.alloc.MarkFailure(ctx, lease.ID, lease.Epoch, reason); err != nil {
 			return fmt.Errorf("node: record interruption of lease %s: %w", lease.ID, err)

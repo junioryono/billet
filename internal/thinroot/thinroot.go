@@ -50,6 +50,9 @@ type Disk struct {
 	pool   *thinpool.Pool
 	dir    string
 	prefix string
+	// fillLimit is the fraction of the pool's data or metadata past which a launch is
+	// refused.
+	fillLimit float64
 
 	// mu serialises this process's calls; the lock file serialises processes, of
 	// which a node can have two during a handover.
@@ -58,8 +61,8 @@ type Disk struct {
 
 // New makes a Disk of pool's volumes over store's origins, recording them under
 // dir (node.state_dir), its origins named under prefix (ceph.OriginPrefixFor of the
-// deployment and node).
-func New(log *slog.Logger, store Store, pool *thinpool.Pool, dir, prefix string) (*Disk, error) {
+// deployment and node), refusing launches past fillLimitPercent of the pool.
+func New(log *slog.Logger, store Store, pool *thinpool.Pool, dir, prefix string, fillLimitPercent int) (*Disk, error) {
 	switch {
 	case log == nil || store == nil || pool == nil:
 		return nil, errors.New("thinroot: a disk needs a logger, a store and a pool")
@@ -67,9 +70,134 @@ func New(log *slog.Logger, store Store, pool *thinpool.Pool, dir, prefix string)
 		return nil, fmt.Errorf("thinroot: the state directory %q is not absolute", dir)
 	case prefix == "":
 		return nil, errors.New("thinroot: a disk needs the prefix its origins are named under")
+	case fillLimitPercent < 1 || fillLimitPercent > 99:
+		return nil, fmt.Errorf("thinroot: a fill limit of %d%% leaves no room or no pool", fillLimitPercent)
 	}
 
-	return &Disk{log: log, store: store, pool: pool, dir: dir, prefix: prefix}, nil
+	return &Disk{log: log, store: store, pool: pool, dir: dir, prefix: prefix,
+		fillLimit: float64(fillLimitPercent) / 100}, nil
+}
+
+// ErrPoolFull is a launch refused because the pool is past its fill limit, out of
+// space, read-only or asking for a check: the guests already running need its room.
+var ErrPoolFull = errors.New("thinroot: the root pool is too full for another root disk")
+
+// roomForAnother refuses a launch the pool has no room for, or whose room cannot be
+// told.
+func (d *Disk) roomForAnother(ctx context.Context) error {
+	status, err := d.pool.Observe(ctx)
+	if err != nil {
+		return fmt.Errorf("thinroot: how full the root pool is cannot be told, so nothing is launched on it: %w", err)
+	}
+
+	// A FAILED POOL REPORTS NO COUNTERS: its fill is unknown, not full.
+	if status.Failed {
+		return fmt.Errorf("%w: the kernel has failed it, and its fill is unknown", ErrPoolFull)
+	}
+
+	if status.OutOfSpace || status.ReadOnly || status.NeedsCheck || status.DataFill() >= d.fillLimit ||
+		status.MetadataFill() >= d.fillLimit {
+		return fmt.Errorf("%w: data %.0f%%, metadata %.0f%% full against a limit of %.0f%%, out of space %v, "+
+			"read-only %v, needs a check %v", ErrPoolFull, 100*status.DataFill(), 100*status.MetadataFill(),
+			100*d.fillLimit, status.OutOfSpace, status.ReadOnly, status.NeedsCheck)
+	}
+
+	return nil
+}
+
+// LostWrites answers the root disks whose guests may have lost writes to a full
+// pool, which the provider stops (ADR-033). While the pool is out of space, its
+// metadata read-only or failed, every recorded volume is marked so, durably; a mark
+// stays until its volume is discarded, so a pool that frees room as the first guests
+// stop, or a node that restarts, still stops the rest.
+//
+// THE MARK, NOT THE POOL'S PRESENT STATE, IS THE OBLIGATION: a guest's writes that
+// failed while the pool was full are lost whether or not it has room now.
+func (d *Disk) LostWrites(ctx context.Context) ([]string, error) {
+	unlock, err := d.lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	reg, err := thinpool.OpenRegistry(d.dir)
+	if err != nil {
+		return nil, err
+	}
+
+	// A STATUS THAT CANNOT BE READ MARKS NOTHING NEW, and hides nothing already
+	// marked: a mark is an obligation whatever the pool says now.
+	status, err := d.pool.Observe(ctx)
+	if err != nil {
+		lost := markedVolumes(reg)
+		if len(lost) == 0 {
+			return nil, fmt.Errorf("thinroot: whether the root pool ran out of space cannot be told: %w", err)
+		}
+
+		d.log.Warn("the root pool's status cannot be read; stopping the guests it already marked", "error", err)
+
+		return durableMarks(reg, lost)
+	}
+
+	if status.OutOfSpace || status.ReadOnly || status.Failed {
+		marked, err := reg.MarkLostWrites()
+		if err != nil {
+			return nil, err
+		}
+
+		if marked > 0 {
+			d.log.Error("the root pool ran out of space or failed, so every guest on it may have lost writes and "+
+				"will be stopped", "marked", marked, "out_of_space", status.OutOfSpace, "read_only", status.ReadOnly,
+				"failed", status.Failed)
+		}
+	}
+
+	return durableMarks(reg, markedVolumes(reg))
+}
+
+// durableMarks answers marks once the registry's directory is flushed: marks a crash
+// left between the registry's rename and that flush are obligations a power loss
+// could otherwise take.
+func durableMarks(reg *thinpool.Registry, lost []string) ([]string, error) {
+	if len(lost) == 0 {
+		return nil, nil
+	}
+
+	if err := reg.Sync(); err != nil {
+		return nil, err
+	}
+
+	return lost, nil
+}
+
+// markedVolumes is the volumes the registry marks as having lost writes, by name.
+func markedVolumes(reg *thinpool.Registry) []string {
+	var lost []string
+
+	for _, v := range reg.Volumes() {
+		if v.LostWrites {
+			lost = append(lost, v.Name)
+		}
+	}
+
+	return lost
+}
+
+// roomFor refuses a volume of sectors larger than the pool's free data: written in
+// full, it would fill the pool alone.
+func (d *Disk) roomFor(ctx context.Context, sectors int64) error {
+	status, err := d.pool.Observe(ctx)
+	if err != nil {
+		return fmt.Errorf("thinroot: how full the root pool is cannot be told, so nothing is launched on it: %w", err)
+	}
+
+	free := (status.DataTotal - status.DataUsed) * thinpool.BlockBytes
+	if sectors*512 > free {
+		return fmt.Errorf("%w: a root disk of %d bytes is larger than the pool's %d free bytes, so it alone could "+
+			"fill the pool", ErrPoolFull, sectors*512, free)
+	}
+
+	return nil
 }
 
 // ResolveGeneration asks the store.
@@ -107,6 +235,10 @@ func (d *Disk) CloneRoot(ctx context.Context, generation, name string, capacity 
 	}
 	defer unlock()
 
+	if err := d.roomForAnother(ctx); err != nil {
+		return "", err
+	}
+
 	reg, err := thinpool.OpenRegistry(d.dir)
 	if err != nil {
 		return "", err
@@ -136,15 +268,34 @@ func (d *Disk) CloneRoot(ctx context.Context, generation, name string, capacity 
 		}
 	}()
 
+	size := max(int64(capacity), held.Size)
+	sectors := (size-1)/512 + 1
+
+	// ASKED AGAIN AFTER THE ORIGIN, which can take an rbd clone and a map: the
+	// guests already running go on writing meanwhile. And the volume must fit in the
+	// room left, so no job's own disk can fill the pool alone (ADR-029's amendment).
+	if err := d.roomForAnother(ctx); err != nil {
+		return "", err
+	}
+
+	if err := d.roomFor(ctx, sectors); err != nil {
+		return "", err
+	}
+
 	volume, err := reg.Reserve(name, origin)
 	if err != nil {
 		return "", err
 	}
 
-	size := max(int64(capacity), held.Size)
-	sectors := (size-1)/512 + 1
+	err = d.pool.CreateVolume(ctx, volume.ID, name, held.Path, sectors)
 
-	if err := d.pool.CreateVolume(ctx, volume.ID, name, held.Path, sectors); err != nil {
+	// AND ONCE MORE AFTER THE VOLUME: a pool that filled while it was made gives no
+	// root disk, since the guest's first writes would fail.
+	if err == nil {
+		err = d.roomForAnother(ctx)
+	}
+
+	if err != nil {
 		// THE RECORD GOES ONLY WITH THE VOLUME: a failure can leave the thin id in
 		// the pool (CreateVolume joins its deletion's failure), and a record that
 		// went first would leave it to nobody. The removal is idempotent; one that

@@ -285,6 +285,10 @@ type InterruptionNotice struct {
 	InstanceID string
 	Action     string
 	Receipt    string
+	// Reason, when set, is the failure reason billet records for the job, one of
+	// alloc's own (a host-backed provider stopping a guest for its own cause names
+	// it here); empty is an external party's warning, recorded from Action.
+	Reason string
 	// Problem is set when the queue delivered something that was not a usable
 	// interruption event. It is safe diagnostic prose, never the message body.
 	Problem string
