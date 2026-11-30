@@ -53,6 +53,7 @@ import (
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgertest"
 	"github.com/junioryono/billet/internal/wirecert"
+	"github.com/junioryono/billet/internal/workspacectl"
 )
 
 // A registered host in these tests is deliberately larger than any budget they
@@ -587,7 +588,13 @@ type stackConfig struct {
 	// its guests' own reports (node.monitoring.guest), built as the node command
 	// builds it over a store that holds no volumes.
 	guestReports bool
+	// leaseTTL, when set, replaces the allocator's lease TTL, so a test can outlive
+	// it.
+	leaseTTL time.Duration
 }
+
+// withLeaseTTL gives the stack's allocator a lease TTL a test can outlive.
+func withLeaseTTL(d time.Duration) stackOpt { return func(c *stackConfig) { c.leaseTTL = d } }
 
 // secondTarget is a repository target beside the harness's organization.
 type secondTarget struct {
@@ -877,6 +884,13 @@ func newStackIn(t *testing.T, dir string, p *plane, opts ...stackOpt) *stack {
 	if sc.now != nil {
 		steering.Allocator = append(steering.Allocator, alloc.WithClock(sc.now))
 	}
+	if sc.leaseTTL > 0 {
+		steering.Allocator = append(steering.Allocator, alloc.WithLeaseTTL(sc.leaseTTL))
+	}
+	// A PACE A TEST CAN WAIT OUT for the workspace controller, which passes every
+	// few seconds in a deployment.
+	steering.Workspaces = append(steering.Workspaces,
+		workspacectl.WithInterval(100*time.Millisecond, 500*time.Millisecond))
 	if sc.strandedAfter > 0 {
 		steering.Server = append(steering.Server, server.WithStrandedAfter(sc.strandedAfter))
 	}
@@ -1112,8 +1126,12 @@ func startNodeLoop(t *testing.T, log *slog.Logger, addr string, np nodeProcess) 
 			VCPU:      testNodeVCPU,
 			Memory:    testNodeMemory,
 			EC2Shapes: np.shapes,
-			Log:       log,
-			Backoff:   50 * time.Millisecond,
+			// WHAT IT CAN DO WITH WORKSPACES, read from its provider as `billet node`
+			// reads it: nothing on docker, goldens and workspaces on the simulated
+			// backend.
+			Workspaces: app.NodeWorkspaceCapability(ctx, np.provider, log),
+			Log:        log,
+			Backoff:    50 * time.Millisecond,
 			// The node's drain_timeout, when a scenario sets one; zero leaves the
 			// loop's own default.
 			DrainTimeout: np.drainTimeout,

@@ -192,8 +192,10 @@ func (c *Controller) Run(ctx context.Context) error {
 func (c *Controller) Pass(ctx context.Context) error {
 	var errs []error
 
-	errs = append(errs, c.fingerprints(ctx))
+	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
+	// asked in this pass too, and a workspace can be created from it at once.
 	errs = append(errs, c.goldens(ctx))
+	errs = append(errs, c.fingerprints(ctx))
 	errs = append(errs, c.workspaces(ctx))
 	errs = append(errs, c.computes(ctx))
 	errs = append(errs, c.views(ctx))
