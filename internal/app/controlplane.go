@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"time"
@@ -78,6 +79,13 @@ type Steering struct {
 	// Owner names this process to GitHub's message queue instead of the host
 	// name.
 	Owner string
+	// EdgeGitHub is where the edge's sign-in App asks GitHub, for a harness's
+	// stand-in; empty in a deployment, which asks github.com.
+	EdgeGitHub string
+	// EdgeListener, when set, is what the edge serves on instead of binding
+	// server.edge.listen: a harness binds it first and names its own port in the
+	// edge's public_url, so no other process can take the port between the two.
+	EdgeListener net.Listener
 	// Workspaces are options for the workspace controller, after its notifier.
 	Workspaces []workspacectl.Option
 }
