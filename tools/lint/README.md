@@ -69,11 +69,11 @@ In `_test.go` files (by the file's own name, not a `//line` directive's), it rep
 - its mode is **not a constant**, or not an argument of its own (`os.WriteFile(args())`), because a helper that takes the mode as a parameter is how a bare executable write hides (46 `0o755` writes in `internal/ops/host` and `scripts/` did), and could-not-tell is never safe;
 - either function is **taken as a value**, because its mode is then chosen wherever it is called.
 
-An `os.OpenFile` whose constant flags are read-only makes no write descriptor and is not reported, whatever its mode. A method expression, `(*os.Root).OpenFile(root, …)`, passes the receiver first, and the flags and the mode are read one argument along.
+An `os.OpenFile` whose constant flags are read-only (no write access in `O_ACCMODE`, read as a signed int) makes no write descriptor and is not reported, whatever its mode. A method expression, `(*os.Root).OpenFile(root, …)`, passes the receiver first, and the flags and the mode are read one argument along.
 
 **The exemption is the lock, not a name.** A write passes when its innermost enclosing function has called `syscall.ForkLock.Lock()` in an earlier top-level statement with no top-level `syscall.ForkLock.Unlock()` since (a deferred Unlock leaves it held). So `forkSafeWriteFile` passes because it locks, a helper of that name that forgot to lock is reported, and a stub writer of another name that locks, writes and unlocks passes.
 
-**Only the plain shape is credited.** Every mention of `syscall.ForkLock` in the function, closures included, must be one of those top-level statements, and the function must have no `goto`. An `Unlock()` inside an `if`, the lock through an alias or a closure, an `RLock()`, or a jump over the `Lock()` would each need a proof about which paths run, so a function that does any of them is credited nothing.
+**Only the plain shape is credited.** Every mention of `syscall.ForkLock` in the function, closures included, must be one of those top-level statements, and the function must have no `goto` and no `*sync.RWMutex` variable, which may be the lock by another name (`mu := &syscall.ForkLock` in an enclosing function). An `Unlock()` inside an `if`, the lock through an alias or a closure, an `RLock()`, or a jump over the `Lock()` would each need a proof about which paths run, so a function that does any of them is credited nothing.
 
 **When the write runs, not where it is written.** A function literal is its own function, because a closure handed to `t.Cleanup` or a goroutine runs after its parent's lock is gone. A write that is itself the call of a `go` or `defer` statement is never under the lock either: the goroutine may start after the `Unlock()`, and a deferred write runs after a `defer syscall.ForkLock.Unlock()` declared later.
 
@@ -105,4 +105,4 @@ All of billet's ledger SQL lives in `internal/state/queries/*.sql`, is compiled 
 - `_test.go` files. The same exemption `depguard`'s `ledgerwriters` rule already makes, for the same reason: the invariant is about what a transaction does in a deployment, and a test binary is not that. `internal/state`'s own tests assert things about the ledger's schema that can only be asked directly.
 - Generated files, as `go/ast` reports them. `internal/state/ledgerdb` **is** the compiled query set; its statements are the `.sql` files.
 
-Thirteen sites in `internal/state` are exempt by directive, each listed in the allowlist table in `internal/state/queries/README.md` — and `TestTheAllowlistTableNamesEveryRawStatement` compares the table against the directives in both directions, because two records of one fact drift.
+The sites in `internal/state` that are exempt by directive are each listed in the allowlist table in `internal/state/queries/README.md` — and `TestTheAllowlistTableNamesEveryRawStatement` compares the table against the directives in both directions, because two records of one fact drift.

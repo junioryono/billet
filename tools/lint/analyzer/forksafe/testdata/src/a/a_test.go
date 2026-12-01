@@ -117,6 +117,34 @@ func throughAMethodExpression(root *os.Root) error {
 	return f.Close()
 }
 
+// A METHOD EXPRESSION AS THE CALL OF A go STATEMENT is judged on its own path,
+// which shifts the mode along by the receiver too: unshifted, its mode would be
+// the nil data, and the diagnostic would not name 0o755.
+func methodExpressionInAGoroutine(root *os.Root) {
+	go (*os.Root).WriteFile(root, "run.sh", nil, 0o755) // want `os.WriteFile writes an executable \(mode 0o755\)`
+}
+
+// A METHOD EXPRESSION'S FLAGS SHIFT TOO: read unshifted they would be the name,
+// which is no constant, and this read-only open would be judged by its mode.
+func readOnlyThroughAMethodExpression(root *os.Root, mode os.FileMode) error {
+	f, err := (*os.Root).OpenFile(root, "data", os.O_RDONLY, mode)
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// NEGATIVE FLAGS ARE STILL A SET OF BITS, and -4 asks for no writing.
+func negativeFlags(path string) error {
+	f, err := os.OpenFile(path, -4, 0o755)
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
 // AN OPEN FOR READING AND WRITING makes a write descriptor as surely as one for
 // writing only.
 func readWrite(path string) error {
@@ -227,6 +255,19 @@ func lockedThenReleasedThroughAnAlias(path string) error {
 	l.Unlock()
 
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// AN ALIAS AN ENCLOSING FUNCTION TOOK is the lock by another name, and a closure
+// that unlocks through it mentions syscall.ForkLock only in its plain Lock.
+func capturedAlias(path string) func() error {
+	mu := &syscall.ForkLock
+
+	return func() error {
+		syscall.ForkLock.Lock()
+		mu.Unlock()
+
+		return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+	}
 }
 
 // A READ LOCK is not the shape billet's helpers take. forkExec takes the write
