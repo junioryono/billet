@@ -167,6 +167,11 @@ func (p *Provider) askOnce(ctx context.Context, instance string, per time.Durati
 	}
 	defer stream.Close()
 
+	// A CONTEXT THAT ENDS ENDS THE EXCHANGE, not only the next dial: an answer that
+	// arrives after its caller gave up is never read.
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	defer stop()
+
 	if d, ok := stream.(deadliner); ok {
 		deadline := time.Now().Add(per)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {

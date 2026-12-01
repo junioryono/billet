@@ -507,15 +507,21 @@ func TestAForkThatCannotBeMadeUniqueIsNeverReleased(t *testing.T) {
 	h.hold.mu.Unlock()
 	h.p.proveBound = time.Minute
 
-	began := time.Now()
-
 	_, _, err := h.restoreWith(t, "gold-1")
 	if !errors.Is(err, errNeverUnique) || !errors.Is(err, guesthold.ErrNotUnique) {
 		t.Fatalf("Restore of a fork that cannot be made unique = %v, want it refused as not unique", err)
 	}
 
-	if took := time.Since(began); took > 20*time.Second {
-		t.Errorf("a final refusal was asked about for %s, want it taken at once", took)
+	asked := 0
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "unique ") {
+			asked++
+		}
+	}
+
+	if asked != 1 {
+		t.Errorf("a final refusal was asked for %d times, want once: %v", asked, h.hold.events())
 	}
 
 	for _, event := range h.hold.events() {
@@ -526,6 +532,41 @@ func TestAForkThatCannotBeMadeUniqueIsNeverReleased(t *testing.T) {
 
 	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a fork that is not unique left its jail: %v", err)
+	}
+}
+
+// A FORK WHOSE RESTORE WAS ABANDONED WHILE IT PROVED ITSELF IS NEVER RELEASED: the
+// proof that arrives after its caller gave up releases nothing, and the fork is
+// unwound.
+func TestAForkWhoseRestoreWasAbandonedIsNeverReleased(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) { cancel() }
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore abandoned while it proved its fork = %v, want the caller's cancellation", err)
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a fork whose restore was abandoned was asked to release: %v", h.hold.events())
+		}
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a fork whose restore was abandoned left its jail: %v", err)
 	}
 }
 

@@ -37,6 +37,7 @@ func New(logger *slog.Logger) (*Barrier, error) {
 		random:   fromRandom,
 		output:   output,
 		running:  func(context.Context) ([]string, error) { return Units(cgroupRoot) },
+		kill:     kill,
 		sleep:    time.Sleep,
 		logger:   logger,
 	}
@@ -89,6 +90,31 @@ func readKernelLog() ([]Record, error) {
 	}
 }
 
+// kill sends SIGKILL to pid through a descriptor that pins it, once same says the
+// pinned process is the one found: a pid freed and reused between the finding and the
+// kill is never signalled. One already gone is no error.
+func kill(pid int, same func() bool) error {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+
+	if !same() {
+		return nil
+	}
+
+	if err := unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0); err != nil && !errors.Is(err, unix.ESRCH) {
+		return err
+	}
+
+	return nil
+}
+
 // setClock sets the wall clock.
 func setClock(t time.Time) error {
 	ts := unix.NsecToTimespec(t.UnixNano())
@@ -106,6 +132,8 @@ func output(ctx context.Context, bound time.Duration, name string, args ...strin
 
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	// A CHILD THAT KEPT ITS OUTPUT OPEN cannot hold Run past the kill.
+	cmd.WaitDelay = 5 * time.Second
 
 	if err := cmd.Run(); err != nil {
 		return stdout.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err,

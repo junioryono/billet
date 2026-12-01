@@ -786,6 +786,8 @@ type fakeHold struct {
 	neverProves bool
 	proved      map[string]bool
 	hosts       []time.Time
+	// whileProving runs as a guest has proved itself, before it answers.
+	whileProving func(instance string)
 }
 
 // provedIdentity is the identity a fake guest proves: its own, from its name.
@@ -947,6 +949,14 @@ func (f *fakeHold) prove(guest io.Writer, instance, host string) {
 
 		f.proved[instance] = true
 		f.mu.Unlock()
+	}
+
+	f.mu.Lock()
+	hook := f.whileProving
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook(instance)
 	}
 
 	if _, err := io.WriteString(guest, answer+"\n"); err != nil {

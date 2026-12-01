@@ -214,16 +214,30 @@ func Expect(r *bufio.Reader, want string) error {
 	return nil
 }
 
+// refusalIn is the final refusal a line of the guest's says, wherever in an exchange it
+// is read: "unfit" (ErrUnfit) or "not-unique" (ErrNotUnique), with its closed reason.
+// Nil for any other line.
+func refusalIn(line string) error {
+	switch word, reason, _ := strings.Cut(line, " "); word {
+	case Unfit:
+		return refusalOf(ErrUnfit, reason)
+	case NotUnique:
+		return refusalOf(ErrNotUnique, reason)
+	default:
+		return nil
+	}
+}
+
 // AwaitHeld reads a guest's "held" from stream: the guest is at its hold. A guest that
-// answers "unfit" is refused for good (ErrUnfit).
+// answers a refusal is refused for good.
 func AwaitHeld(stream io.Reader) error {
 	first, err := ReadLine(bufio.NewReader(stream))
 	if err != nil {
 		return fmt.Errorf("guesthold: read %q: %w", Held, err)
 	}
 
-	if word, reason, _ := strings.Cut(first, " "); word == Unfit {
-		return refusalOf(ErrUnfit, reason)
+	if err := refusalIn(first); err != nil {
+		return err
 	}
 
 	if first != Held {
@@ -247,11 +261,13 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 		return Identity{}, fmt.Errorf("guesthold: read %q: %w", Held, err)
 	}
 
-	switch word, reason, _ := strings.Cut(first, " "); {
+	if err := refusalIn(first); err != nil {
+		return Identity{}, err
+	}
+
+	switch {
 	case first == Released:
 		return Identity{}, ErrReleasedUnproved
-	case word == Unfit:
-		return Identity{}, refusalOf(ErrUnfit, reason)
 	case first != Held:
 		return Identity{}, fmt.Errorf("%w: expected %q", ErrNotHeld, Held)
 	}
@@ -266,6 +282,10 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 	}
 
 	arrived := now()
+
+	if err := refusalIn(answer); err != nil {
+		return Identity{}, err
+	}
 
 	word, rest, _ := strings.Cut(answer, " ")
 
@@ -293,8 +313,6 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 		}
 
 		return id, nil
-	case word == NotUnique:
-		return Identity{}, refusalOf(ErrNotUnique, rest)
 	default:
 		// NEVER QUOTED: the line is the guest's.
 		return Identity{}, fmt.Errorf("%w: expected %q or %q", ErrNotHeld, Unique, NotUnique)
@@ -316,8 +334,8 @@ func ReleaseHeld(stream io.ReadWriter) error {
 		return nil
 	}
 
-	if word, reason, _ := strings.Cut(first, " "); word == Unfit {
-		return refusalOf(ErrUnfit, reason)
+	if err := refusalIn(first); err != nil {
+		return err
 	}
 
 	if first != Held {
@@ -329,7 +347,21 @@ func ReleaseHeld(stream io.ReadWriter) error {
 		return fmt.Errorf("guesthold: write %q: %w", Release, err)
 	}
 
-	return Expect(r, Released)
+	answer, err := ReadLine(r)
+	if err != nil {
+		return fmt.Errorf("guesthold: read %q: %w", Released, err)
+	}
+
+	if err := refusalIn(answer); err != nil {
+		return err
+	}
+
+	if answer != Released {
+		// NEVER QUOTED: the line is the guest's.
+		return fmt.Errorf("%w: expected %q", ErrNotHeld, Released)
+	}
+
+	return nil
 }
 
 // AnswerReleased is a released guest's half of one connection: "released", and nothing
@@ -354,8 +386,8 @@ func nodeTime(s string) (time.Time, bool) {
 }
 
 // Fork is what a guest at its hold knows of being made unique: whether it could be a
-// golden at all, and the barrier that makes a fork of it unique, run each time a node
-// asks until it passes, and that pass answered every time after.
+// golden at all, and the barrier that makes a fork of it unique, run the first time a
+// node asks and answered the same every time after.
 type Fork struct {
 	// Unfit, asked on every connection until the fork has proved itself, says why this
 	// guest cannot be a golden, one of the closed set, or nothing: an unfit guest
@@ -367,34 +399,37 @@ type Fork struct {
 	// given, and answers its identity, or why it could not.
 	Prove func(host time.Time, received time.Time) (Identity, string)
 
-	mu     sync.Mutex
-	passed bool
-	id     Identity
+	mu      sync.Mutex
+	asked   bool
+	passed  bool
+	id      Identity
+	refusal string
 }
 
-// prove runs the barrier until it passes, and answers that pass every time after.
+// prove runs the barrier the first time it is asked, and answers what that run ended in
+// every time after.
 //
-// ONLY A PASS IS KEPT: a refusal is final at the node, which asks no more, and one
-// kept would outlive what caused it, a question asked of the golden before its capture
-// among them, into every fork of it. A pass is kept from the barrier's own return, so
-// nothing that ended it early can leave the fork counted as unique.
+// THE FIRST OUTCOME IS KEPT, A REFUSAL'S TOO: a barrier that refused may have changed
+// the guest before it did (removed the golden's host keys, stopped a service), and run
+// again it would start from what it changed, not from the golden, and could pass on it.
+// A node whose answer was lost asks again and hears the same refusal. Only a restored
+// fork is asked (a capture asks only whether the guest is held), so nothing a golden
+// keeps reaches its forks.
 func (f *Fork) prove(host, received time.Time) (Identity, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if f.passed {
-		return f.id, ""
+	if !f.asked {
+		f.asked = true
+
+		id, refusal := f.Prove(host, received)
+		f.passed, f.id, f.refusal = refusal == "", id, refusal
 	}
 
-	id, refusal := f.Prove(host, received)
-	if refusal == "" {
-		f.passed, f.id = true, id
-	}
-
-	return id, refusal
+	return f.id, f.refusal
 }
 
-// proven reports whether the barrier passed.
+// proven reports whether the barrier ran and passed.
 func (f *Fork) proven() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()

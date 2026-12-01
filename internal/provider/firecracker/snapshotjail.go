@@ -349,6 +349,13 @@ func (p *Provider) restoreInto(
 		return nil, err
 	}
 
+	// NOT RELEASED FOR A CALLER THAT GAVE UP while it was proved: once a release begins
+	// it is carried through on a context of its own (releaseHold), so this is the last
+	// point at which the restore's own ending decides.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// ONLY ONCE IT RUNS WITH ITS OWN METADATA: a fork released before that would read
 	// an empty document, and one never released runs nothing, which the unwind ends.
 	if err := p.releaseHold(ctx, spec.Name); err != nil {
