@@ -46,6 +46,8 @@ jobs:
           - { package: ./internal/egress, fuzz: FuzzReadQuestion }
           - { package: ./internal/egress, fuzz: FuzzReadAnswer }
           - { package: ./internal/workspacenet, fuzz: FuzzParseMessage }
+          - { package: ./internal/relay/mux, fuzz: FuzzReadFrame }
+          - { package: ./internal/relay/mux, fuzz: FuzzAcceptAPeer }
     steps:
       - uses: actions/checkout@v6
 

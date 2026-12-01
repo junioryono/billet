@@ -1,0 +1,9 @@
+GoldenDisk.builder string
+GoldenDisk.deployment tag omitempty
+GoldenDisk.deployment string
+GoldenDisk.snapshot tag omitempty
+GoldenDisk.snapshot string
+GoldenDisk.scope tag omitempty
+GoldenDisk.scope string
+GoldenDisk.shared tag omitempty
+GoldenDisk.shared bool

@@ -94,21 +94,36 @@ func (g *gatedCompute) peak() (int, int) {
 func runLoopWith(t *testing.T, c *nodeclient.Client, compute nodeclient.Compute, concurrency int) {
 	t.Helper()
 
+	runLoopWithOptions(t, c, compute, concurrency, nil)
+}
+
+// runLoopWithOptions is runLoopWith with the loop's options changed by set first.
+func runLoopWithOptions(t *testing.T, c *nodeclient.Client, compute nodeclient.Compute, concurrency int,
+	set func(*nodeclient.LoopOptions),
+) {
+	t.Helper()
+
 	ctx, cancel := context.WithCancel(t.Context())
+
+	opts := nodeclient.LoopOptions{
+		VCPU:              testNodeVCPU,
+		Memory:            testNodeMemory,
+		Provider:          config.ProviderDocker,
+		GuestOS:           []config.GuestOS{config.GuestLinux},
+		Deployment:        deployment,
+		Log:               slog.New(slog.DiscardHandler),
+		Backoff:           20 * time.Millisecond,
+		LaunchConcurrency: concurrency,
+	}
+
+	if set != nil {
+		set(&opts)
+	}
 
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
-		err := nodeclient.Run(ctx, c, compute, nodeclient.LoopOptions{
-			VCPU:              testNodeVCPU,
-			Memory:            testNodeMemory,
-			Provider:          config.ProviderDocker,
-			GuestOS:           []config.GuestOS{config.GuestLinux},
-			Deployment:        deployment,
-			Log:               slog.New(slog.DiscardHandler),
-			Backoff:           20 * time.Millisecond,
-			LaunchConcurrency: concurrency,
-		})
+		err := nodeclient.Run(ctx, c, compute, opts)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Errorf("the loop stopped for a reason other than shutdown: %v", err)
 		}

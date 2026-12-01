@@ -40,6 +40,7 @@ var wireTypes = map[string]any{
 	"CacheAuthority":                CacheAuthority{},
 	"CacheAuthorityResponse":        CacheAuthorityResponse{},
 	"AttachSpec":                    AttachSpec{},
+	"StreamOpen":                    StreamOpen{},
 	"CacheObservationRequest":       CacheObservationRequest{},
 	"LogChunkRequest":               LogChunkRequest{},
 	"LogLine":                       LogLine{},
@@ -117,7 +118,9 @@ func directionOf(name string) direction {
 	switch {
 	case strings.HasSuffix(name, "Request"), name == "CommandResult":
 		return toPlane
-	case strings.HasSuffix(name, "Response"), name == "Command":
+	// A STREAM'S OPEN is the plane asking a node, as a command is, inside a relay
+	// frame rather than a response.
+	case strings.HasSuffix(name, "Response"), name == "Command", name == "StreamOpen":
 		return toNode
 	default:
 		return insideOther
@@ -1179,7 +1182,9 @@ func TestMissingNamesWhatALaterEncodingLost(t *testing.T) {
 // wire encodes, with why. A declaration that is neither here nor in wireTypes
 // fails, so a new body cannot travel unpinned by being declared some other way.
 var notWire = map[string]string{
-	"CommandKind": "a string the Command struct carries",
+	"CommandKind":  "a string the Command struct carries",
+	"StreamKind":   "a string the StreamOpen struct carries",
+	"ChannelClass": "a path segment of the channel route, never a body",
 }
 
 // EVERY EXPORTED TYPE IS CLASSIFIED, AND EVERY PINNED ENTRY IS THE TYPE ITS NAME
