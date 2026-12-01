@@ -46,12 +46,12 @@ billet sealing key rotate --by alice                                            
    "Resource": ["arn:aws:kms:<region>:<account>:key/<id>"]}
   ```
 
-  The key must be symmetric (`SYMMETRIC_DEFAULT`, `ENCRYPT_DECRYPT`), and is named by its full ARN, never an alias.
-- **A key is named only once it answers.** `key init --kms` and `key rotate --kms` ask KMS for a data key and open it again before the ledger names the key; `key status` and `billet check` ask the same way, and say what KMS answered.
+  The key must be symmetric (`SYMMETRIC_DEFAULT`, `ENCRYPT_DECRYPT`), and is named by its full ARN, never an alias: a partition, a region, a 12-digit account and a key id, with no policy variable. billet refuses a redirect from KMS rather than follow it, and never quotes what KMS answered beyond an error code it is known to send.
+- **A key is named only once it answers.** `key init --kms` and `key rotate --kms` ask KMS for a data key and open it again before the ledger names the key; `key status` and `billet check` ask the same way, and say which of three things KMS answered: the key opened what it made, KMS refused the key (disabled, pending deletion, or it opened another data key), or it could not be asked (denied, throttled, unreachable), which is never read as a refusal. `key import` does not ask, and says so.
 - **Every open asks KMS,** so the moment KMS refuses the key (you disable it, or schedule its deletion), nothing sealed under it opens anywhere. That is also a KMS call for every open.
 - **The binding is not secret.** KMS logs each data key's encryption context in CloudTrail in the clear, and billet puts only names and ids there (the deployment, the domain, the owner, the data key's and the key's ids), never a value.
-- **Retiring a key in KMS** is the ledger's proof that it wraps nothing; the key itself is yours to disable, or to schedule for deletion, in AWS. A key pending deletion is refused at once, and destroyed when its waiting period ends; until then its deletion can still be cancelled.
-- **Under the store identity backend** (`server.identity.backend: aws-ssm`), where key files are refused, a key in KMS is the answer.
+- **Retiring a key in KMS** is the ledger's proof that it wraps nothing; the key itself is yours to disable, or to schedule for deletion, in AWS. A key pending deletion is refused at once, and destroyed when its waiting period ends; until then its deletion can still be cancelled. Because a retirement is what tells you that, the same KMS key named again under another id (a rotation out of KMS and back) keeps both from retiring while either is current or wraps a data key, and a KMS key once retired is never named again.
+- **Under the store identity backend** (`server.identity.backend: aws-ssm`), where key files are refused, a key in KMS is the answer. `key status` and `billet check` report any key file the ledger still names as refused there, and still ask KMS about the rest; retiring a key file, or rotating away from a current one, is refused there before anything changes.
 
 What was measured against a real key is in [the record](../reference/records/sealing-kms.md).
 

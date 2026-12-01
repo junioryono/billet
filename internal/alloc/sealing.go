@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
 )
@@ -96,13 +97,28 @@ func (k newSealingKey) check() error {
 	}
 }
 
-// checkKMSKeyARN refuses a reference that is not a KMS key's ARN: never an alias or a
-// bare id, because the ARN is what a role's grant names.
+// refuseRetiredRef refuses a key in KMS whose ARN a retired key names: retiring it told
+// an operator the key in AWS may be disabled or deleted, so it is never named again.
+func refuseRetiredRef(keys []ledgerdb.SealingKey, k newSealingKey) error {
+	if k.provider != SealingAWSKMS {
+		return nil
+	}
+
+	if i := slices.IndexFunc(keys, func(r ledgerdb.SealingKey) bool {
+		return r.Ref == k.ref && r.State == string(SealingKeyRetired)
+	}); i >= 0 {
+		return fmt.Errorf("%w: KMS key %s was retired as key %s, which told its operator it may be destroyed; "+
+			"it is never named again", ErrSealingKeyRefused, k.ref, keys[i].ID)
+	}
+
+	return nil
+}
+
+// checkKMSKeyARN refuses a reference that is not one KMS key's literal ARN: never an
+// alias or a bare id, because the ARN is what a role's grant names, and never one whose
+// region could carry a request elsewhere (config.ValidKMSKeyARN).
 func checkKMSKeyARN(ref string) error {
-	parts := strings.SplitN(ref, ":", 6)
-	if len(ref) > 2048 || len(parts) != 6 || parts[0] != "arn" || parts[1] == "" || parts[2] != "kms" ||
-		parts[3] == "" || parts[4] == "" || !strings.HasPrefix(parts[5], "key/") || len(parts[5]) == len("key/") ||
-		strings.ContainsFunc(ref, func(r rune) bool { return r <= ' ' || r == 0x7f }) {
+	if !config.ValidKMSKeyARN(ref) {
 		return fmt.Errorf("%w: %q is not a KMS key ARN (arn:<partition>:kms:<region>:<account>:key/<id>)",
 			ErrSealingKeyRefused, ref)
 	}
@@ -368,6 +384,10 @@ func (a *Allocator) rotateSealingKey(ctx context.Context, fromID string, to newS
 				toID)
 		}
 
+		if err := refuseRetiredRef(keys, to); err != nil {
+			return err
+		}
+
 		dataKeys, err := q.ListSealingDataKeys(ctx)
 		if err != nil {
 			return fmt.Errorf("alloc: list the data keys: %w", err)
@@ -461,6 +481,29 @@ func (a *Allocator) RetireSealingKey(ctx context.Context, id, by string) error {
 			return fmt.Errorf("%w: key %s is current; rotate first", ErrSealingKeyRefused, id)
 		default:
 			return fmt.Errorf("%w: key %s is in a state billet does not write", ErrSealingKeyRefused, id)
+		}
+
+		// A KEY IN KMS IS RETIRED ONLY WHEN NO OTHER KEY NAMING ITS ARN IS IN USE: a
+		// retirement is what tells an operator the key may be disabled or deleted in AWS,
+		// and the same key under another id (a rotation out of KMS and back in) may be
+		// current, or still wrap that id's data keys.
+		if keys[i].Provider == string(SealingAWSKMS) {
+			for j := range keys {
+				k := &keys[j]
+				if k.ID == id || k.Ref != keys[i].Ref || k.State == string(SealingKeyRetired) {
+					continue
+				}
+
+				wraps, err := q.CountDataKeysUnder(ctx, k.ID)
+				if err != nil {
+					return fmt.Errorf("alloc: count the data keys under %s: %w", k.ID, err)
+				}
+
+				if k.State == string(SealingKeyCurrent) || wraps != 0 {
+					return fmt.Errorf("%w: key %s's KMS key is also key %s, which is %s and wraps %d data keys; "+
+						"rotate away from it first", ErrSealingKeyRefused, id, k.ID, k.State, wraps)
+				}
+			}
 		}
 
 		// THE PROOF COMES FIRST, for a key already retired too: the caller moves the

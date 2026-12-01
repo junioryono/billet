@@ -60,6 +60,8 @@ func TestASealingKeyThatIsNotAKeysARNIsRefused(t *testing.T) {
 		"a wildcard":        {"arn:aws:kms:us-west-2:000000000000:key/*"},
 		"another service":   {"arn:aws:s3:us-west-2:000000000000:key/x"},
 		"another partition": {strings.Replace(sealingKey, "arn:aws:", "arn:aws-cn:", 1)},
+		"a policy variable": {"arn:aws:kms:us-west-2:000000000000:key/${aws:username}"},
+		"no account":        {"arn:aws:kms:us-west-2::key/1234abcd"},
 	} {
 		if _, err := (Inputs{NoCompute: true, Sealing: &Sealing{KMSKeyARNs: keys}}).Build(); err == nil {
 			t.Errorf("%s: built", name)

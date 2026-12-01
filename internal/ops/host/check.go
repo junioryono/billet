@@ -1053,15 +1053,6 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		return
 	}
 
-	if local := app.LocalSealingKeys(keys); len(local) > 0 {
-		if err := app.SealingKeysHere(cfg); err != nil {
-			fmt.Fprintf(env.Stdout, "secrets  WARN the ledger names %d sealing key files, and none opens here: %v\n",
-				len(local), err)
-
-			return
-		}
-	}
-
 	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
 	if err != nil || !found {
 		fmt.Fprintf(env.Stdout, "secrets  the ledger names %d sealing keys, and this host's identity "+
@@ -1077,7 +1068,9 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
 	}
 
-	// A KEY HELD IN KMS IS ASKED, never looked for as a file.
+	// A KEY HELD IN KMS IS ASKED, never looked for as a file; under the store identity
+	// backend every key file is refused, and a key in KMS is still asked.
+	app.RefuseKeyFiles(&report, app.SealingKeysHere(cfg))
 	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
 	missing := report.Missing()
@@ -1096,9 +1089,21 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 	for i := range missing {
 		k := &missing[i]
 
-		if k.Remote {
-			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s), held in AWS KMS as %s, does not answer from this "+
-				"host, so nothing sealed under it opens here: %v\n", k.Key.ID, k.Key.State, k.Key.Ref, k.Held)
+		switch {
+		case k.Remote && (errors.Is(k.Held, sealing.ErrKeyUnusable) || errors.Is(k.Held, sealing.ErrWrongKey)):
+			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s), held in AWS KMS as %s, is refused by KMS, so nothing "+
+				"sealed under it opens here: %v\n", k.Key.ID, k.Key.State, k.Key.Ref, k.Held)
+
+			continue
+		case k.Remote:
+			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s), held in AWS KMS as %s, could not be asked from this "+
+				"host, so whether what is sealed under it opens here is not known: %v\n", k.Key.ID, k.Key.State,
+				k.Key.Ref, k.Held)
+
+			continue
+		case errors.Is(k.Held, app.ErrSealingKeysNotHere):
+			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is a key file, which the store identity backend "+
+				"refuses: nothing sealed under it opens here\n", k.Key.ID, k.Key.State)
 
 			continue
 		}

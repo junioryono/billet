@@ -192,7 +192,9 @@ func liveKMSUse(t *testing.T, keyARN, region, stateDir string, report map[string
 		}
 	})
 
-	report["phase_use"] = "passed"
+	if !t.Failed() {
+		report["phase_use"] = "passed"
+	}
 }
 
 func liveKMSPending(t *testing.T, stateDir string, report map[string]any) {
@@ -238,7 +240,9 @@ func liveKMSPending(t *testing.T, stateDir string, report map[string]any) {
 			"ErrKeyUnusable with KMSInvalidStateException", got, err)
 	}
 
-	report["phase_pending"] = "passed"
+	if !t.Failed() {
+		report["phase_pending"] = "passed"
+	}
 }
 
 // liveDeniedAction asks KMS to describe the key, which the role is not granted, and
@@ -296,7 +300,16 @@ func liveContextLimit(t *testing.T, keyARN, region string) map[string]any {
 			continue
 		}
 
+		// ONLY A REFUSAL OF THE SIZE IS A BOUNDARY: a denial, a throttle or a timeout
+		// says nothing of it.
 		code, _ := awsjson.CodeOf(err)
+		if code != "ValidationException" {
+			found["inconclusive_at_owner_bytes"] = n
+			found["inconclusive_code"] = code
+
+			break
+		}
+
 		found["first_refused_owner_bytes"] = n
 		found["refused_code"] = code
 

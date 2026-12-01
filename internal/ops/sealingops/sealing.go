@@ -176,6 +176,7 @@ func keyStatus(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
+	app.RefuseKeyFiles(&report, app.SealingKeysHere(cfg))
 	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
 	printKeyReport(env.Stdout, report, sealing.Dir(cfg.Server.IdentityDir))
@@ -198,6 +199,8 @@ func heldWords(held error, dir string) string {
 		return "ABSENT: no file under " + dir + " holds it"
 	case errors.Is(held, sealing.ErrKeyMismatch):
 		return "WRONG KEY: the file under its name is not the key the ledger recorded"
+	case errors.Is(held, app.ErrSealingKeysNotHere):
+		return "REFUSED: the store identity backend keeps no key files"
 	default:
 		return "UNREADABLE: " + held.Error()
 	}
@@ -213,7 +216,7 @@ func printKeyReport(out io.Writer, report app.SealingKeysReport, dir string) {
 
 		held := heldWords(k.Held, dir)
 		if k.Remote {
-			held = remoteWords(k.Held, k.Key.Ref)
+			held = remoteWords(k.Held, k.Probed, k.Key.Ref)
 		}
 
 		fmt.Fprintf(out, "key %s  %-8s  made %s by %s  %s\n", k.Key.ID, k.Key.State, k.Key.CreatedAt,
@@ -228,16 +231,43 @@ func printKeyReport(out io.Writer, report app.SealingKeysReport, dir string) {
 
 // remoteWords says what this host can do with a key held in AWS KMS, as a probe
 // answered.
-func remoteWords(held error, ref string) string {
+func remoteWords(held error, probed bool, ref string) string {
 	switch {
+	case !probed:
+		return "held in AWS KMS as " + ref + "; not asked here"
 	case held == nil:
 		return "held in AWS KMS as " + ref + ", and answers from this host"
 	case errors.Is(held, sealing.ErrKeyUnusable):
 		return "held in AWS KMS as " + ref + ", which REFUSES to use it (disabled, pending deletion or gone): " +
 			held.Error()
+	case errors.Is(held, sealing.ErrWrongKey):
+		return "held in AWS KMS as " + ref + ", which opened another data key than it made: " + held.Error()
 	default:
-		return "held in AWS KMS as " + ref + ", and DOES NOT ANSWER from this host: " + held.Error()
+		return "held in AWS KMS as " + ref + ", and COULD NOT BE ASKED from this host, so whether it opens here is " +
+			"not known: " + held.Error()
 	}
+}
+
+// refuseKeyFile refuses an act on key id when it is a key file and the store identity
+// backend keeps none.
+func refuseKeyFile(ctx context.Context, cfg *config.Config, a *alloc.Allocator, id string) error {
+	why := app.SealingKeysHere(cfg)
+	if why == nil {
+		return nil
+	}
+
+	keys, err := a.SealingKeys(ctx)
+	if err != nil {
+		return err
+	}
+
+	for i := range keys {
+		if keys[i].ID == id && keys[i].Provider != alloc.SealingAWSKMS {
+			return fmt.Errorf("key %s is a key file: %w", id, why)
+		}
+	}
+
+	return nil
 }
 
 // onlyHere is said after a key is made: until it is exported, this host holds the
@@ -264,6 +294,13 @@ func keyInit(ctx context.Context, env cli.Env, args []string) error {
 		[]string, error,
 	) {
 		if *kms != "" {
+			// A CURRENT KEY FILE IS NOT ANSWERED UNDER THE STORE IDENTITY BACKEND.
+			if current, err := a.CurrentSealingKey(ctx); err == nil {
+				if err := refuseKeyFile(ctx, cfg, a, current); err != nil {
+					return nil, err
+				}
+			}
+
 			id, minted, err := app.MintKMSSealingKey(ctx, a, cfg.Server.IdentityDir, deployment, *kms,
 				operatorName(*by))
 			if err != nil {
@@ -369,6 +406,13 @@ func keyRetire(ctx context.Context, env cli.Env, args []string) error {
 	return withKeys(ctx, env, *cfgPath, false, func(cfg *config.Config, deployment string, a *alloc.Allocator) (
 		[]string, error,
 	) {
+		// A KEY FILE IS NEVER RETIRED UNDER THE STORE IDENTITY BACKEND, which keeps none:
+		// its file is not this deployment's to move. A key in KMS is retired by the
+		// ledger's proof alone, under either backend.
+		if err := refuseKeyFile(ctx, cfg, a, id); err != nil {
+			return nil, err
+		}
+
 		// NO FILE IS NAMED FOR HAND-BACK: a retirement moves a key by a hard link, which
 		// keeps its owner, and the directory it may make is handed back with the others.
 		moved, err := app.RetireSealingKey(ctx, a, cfg.Server.IdentityDir, deployment, id, operatorName(*by))

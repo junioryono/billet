@@ -798,10 +798,15 @@ func (r Ring) ExpectRemote(id, ref string) {
 func (r Ring) where(id string) (location, error) {
 	r.mu.Lock()
 	at, ok := r.located[id]
-	locate := r.locate
+	locate, service := r.locate, r.service
 	r.mu.Unlock()
 
 	if ok || locate == nil {
+		if at.remote && service == nil {
+			return location{}, fmt.Errorf("%w: key %s is held in a key-management service this ring was not given",
+				ErrKeyAbsent, id)
+		}
+
 		return at, nil
 	}
 

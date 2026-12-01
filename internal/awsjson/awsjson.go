@@ -32,6 +32,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -327,15 +328,16 @@ func (c *Client) Invoke(
 				return nil
 			}
 
-			if err = json.Unmarshal(payload, out); err == nil {
+			// EACH ATTEMPT DECODES INTO FRESH STORAGE, published only once its whole
+			// answer decoded: json.Unmarshal keeps fields an answer leaves out, and
+			// sets fields before it fails on a later one, so one shared target could
+			// combine two incomplete answers into a success neither was.
+			if err = decodeFresh(payload, out); err == nil {
 				return nil
 			}
 
 			// A TRUNCATED BODY IS WORTH RETRYING — it is a transfer that failed
-			// rather than an answer billet disagrees with. Unlike encoding/xml,
-			// encoding/json REPLACES a slice rather than appending to it, so a
-			// partial decode into a shared target cannot leave rows from the
-			// previous attempt behind.
+			// rather than an answer billet disagrees with.
 			err = fmt.Errorf("%s: parse the %s response: %w", c.name, action, err)
 		}
 
@@ -471,6 +473,24 @@ func ParseAPIError(service string, payload []byte, status int) error {
 		Message: message,
 		Status:  status,
 	}
+}
+
+// decodeFresh decodes payload into a new value of out's type and, only once that
+// succeeded, copies it into out, which must be a non-nil pointer.
+func decodeFresh(payload []byte, out any) error {
+	target := reflect.ValueOf(out)
+	if target.Kind() != reflect.Pointer || target.IsNil() {
+		return errors.New("the decode target is not a pointer")
+	}
+
+	fresh := reflect.New(target.Elem().Type())
+	if err := json.Unmarshal(payload, fresh.Interface()); err != nil {
+		return err
+	}
+
+	target.Elem().Set(fresh.Elem())
+
+	return nil
 }
 
 // EndpointFor derives the regional endpoint for one service.

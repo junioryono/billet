@@ -18,20 +18,36 @@ import (
 // credentials. A variable so a test can stand a fake in for KMS.
 var kmsKeyService = func() sealing.KeyService { return newKMSService(awscreds.Default()) }
 
+// kmsAPI is the three KMS operations the provider calls, which billet's own client
+// (*awskms.Client) answers.
+type kmsAPI interface {
+	GenerateDataKey(ctx context.Context, keyARN string, encryptionContext map[string]string) (awskms.Plaintext,
+		[]byte, error)
+	Encrypt(ctx context.Context, keyARN string, plaintext awskms.Plaintext, encryptionContext map[string]string) (
+		[]byte, error)
+	Decrypt(ctx context.Context, keyARN string, ciphertext []byte, encryptionContext map[string]string) (
+		awskms.Plaintext, error)
+}
+
 // kmsService is the AWS KMS key provider (#1024): sealing.KeyService over billet's own
-// KMS client, one client a region, the region read from each key's ARN.
+// KMS client, one client a region, the region read from each key's ARN. It keeps no
+// data key: every unwrap asks KMS.
 type kmsService struct {
-	creds awscreds.Source
+	// clientFor is billet's KMS client for a region.
+	clientFor func(region string) kmsAPI
 
 	mu      sync.Mutex
-	clients map[string]*awskms.Client
+	clients map[string]kmsAPI
 }
 
 func newKMSService(creds awscreds.Source) *kmsService {
-	return &kmsService{creds: creds, clients: map[string]*awskms.Client{}}
+	return &kmsService{
+		clientFor: func(region string) kmsAPI { return awskms.New(region, creds) },
+		clients:   map[string]kmsAPI{},
+	}
 }
 
-func (s *kmsService) client(ref string) (*awskms.Client, error) {
+func (s *kmsService) client(ref string) (kmsAPI, error) {
 	region, err := awskms.RegionOf(ref)
 	if err != nil {
 		return nil, err
@@ -42,7 +58,7 @@ func (s *kmsService) client(ref string) (*awskms.Client, error) {
 
 	c, ok := s.clients[region]
 	if !ok {
-		c = awskms.New(region, s.creds)
+		c = s.clientFor(region)
 		s.clients[region] = c
 	}
 

@@ -1622,4 +1622,26 @@ func TestALedgerWhoseKeysAreInKMSNeedsNoKeyArchive(t *testing.T) {
 	if _, err := deployarchive.Open(t.Context(), dest); err != nil {
 		t.Errorf("the ledger's archive does not open: %v", err)
 	}
+
+	// ITS ARCHIVE IS STILL NEVER PUT AMONG KEY ARCHIVES: where the packaged key archives
+	// are kept refuses it, though it has no key file of its own.
+	keys := filepath.Join(t.TempDir(), "sealing-key-backups")
+	if err := os.Mkdir(keys, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	old := localSealingKeyBackupDir
+	localSealingKeyBackupDir = keys
+
+	t.Cleanup(func() { localSealingKeyBackupDir = old })
+
+	inside := filepath.Join(keys, "ledger")
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", inside,
+		"--no-upload"}); !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("a KMS-only ledger's archive inside where key archives are kept: %v, want the refusal", err)
+	}
+
+	if _, err := os.Lstat(inside); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused backup wrote %s: %v", inside, err)
+	}
 }

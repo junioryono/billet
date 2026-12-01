@@ -1,16 +1,21 @@
 package app
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"maps"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/awscreds"
+	"github.com/junioryono/billet/internal/awskms"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
@@ -97,9 +102,10 @@ func (f *fakeKMS) Unwrap(_ context.Context, ref, wrapped string, binding map[str
 	return w.dek, nil
 }
 
-func (f *fakeKMS) refuse(ref string) {
+// refuse makes KMS refuse the test's key from now on.
+func (f *fakeKMS) refuse() {
 	f.mu.Lock()
-	f.unusable[ref] = true
+	f.unusable[kmsKeyARN] = true
 	f.mu.Unlock()
 }
 
@@ -183,7 +189,7 @@ func TestAKeyHeldInKMSIsNamedOnlyOnceItAnswers(t *testing.T) {
 	kms := withFakeKMS(t)
 	a, cfg := sealingLedger(t)
 
-	kms.refuse(kmsKeyARN)
+	kms.refuse()
 
 	if _, _, err := MintKMSSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, kmsKeyARN,
 		"operator test"); !errors.Is(err, sealing.ErrKeyUnusable) {
@@ -238,7 +244,7 @@ func TestAKeyInKMSOpensNothingOnceKMSRefusesIt(t *testing.T) {
 		t.Fatalf("before KMS refused the key: %q, %v", got, err)
 	}
 
-	kms.refuse(kmsKeyARN)
+	kms.refuse()
 
 	if got, err := open(ring); !errors.Is(err, sealing.ErrKeyUnusable) {
 		t.Errorf("after KMS refused the key, the same ring opened %q, %v; want ErrKeyUnusable", got, err)
@@ -312,7 +318,7 @@ func TestAKeyInKMSIsReportedByAProbeAndArchivedNowhere(t *testing.T) {
 		t.Errorf("a key KMS answers for was probed as %v", report.Keys[0].Held)
 	}
 
-	kms.refuse(kmsKeyARN)
+	kms.refuse()
 	ProbeRemoteSealingKeys(t.Context(), kmsDeployment, &report)
 
 	if blocking := report.Blocking(); len(blocking) != 1 || !errors.Is(blocking[0].Held, sealing.ErrKeyUnusable) {
@@ -350,5 +356,263 @@ func TestAKeyInKMSServesUnderTheStoreIdentityBackend(t *testing.T) {
 
 	if got, err := open(SealingRing(t.Context(), &stored, kmsDeployment, a)); err != nil || got != "v" {
 		t.Errorf("a key in KMS under the store identity backend opened %q, %v", got, err)
+	}
+}
+
+// fakeKMSAPI is billet's KMS client as a test answers it: one data key, the plaintext
+// it wraps as its ciphertext's suffix, and a refusal the test can turn on.
+type fakeKMSAPI struct {
+	mu       sync.Mutex
+	decrypts int
+	refuse   error
+}
+
+func (f *fakeKMSAPI) GenerateDataKey(_ context.Context, _ string, _ map[string]string) (awskms.Plaintext, []byte,
+	error,
+) {
+	if f.refuse != nil {
+		return awskms.Plaintext{}, nil, f.refuse
+	}
+
+	dek := bytes.Repeat([]byte{0x5a}, awskms.DataKeyLen)
+
+	return awskms.NewPlaintext(dek), append([]byte("blob:"), dek...), nil
+}
+
+func (f *fakeKMSAPI) Encrypt(_ context.Context, _ string, p awskms.Plaintext, _ map[string]string) ([]byte, error) {
+	if f.refuse != nil {
+		return nil, f.refuse
+	}
+
+	return append([]byte("blob:"), p.Reveal()...), nil
+}
+
+func (f *fakeKMSAPI) Decrypt(_ context.Context, _ string, blob []byte, _ map[string]string) (awskms.Plaintext, error) {
+	f.mu.Lock()
+	f.decrypts++
+	refuse := f.refuse
+	f.mu.Unlock()
+
+	if refuse != nil {
+		return awskms.Plaintext{}, refuse
+	}
+
+	return awskms.NewPlaintext(bytes.TrimPrefix(blob, []byte("blob:"))), nil
+}
+
+// THE KMS SERVICE SAYS KMS'S ANSWERS IN SEALING'S WORDS, opens nothing it cannot
+// decode, and asks KMS for every unwrap: once KMS refuses, the next unwrap fails.
+func TestTheKMSServiceAsksKMSEveryTimeAndSaysItsAnswers(t *testing.T) {
+	t.Parallel()
+
+	api := &fakeKMSAPI{}
+	service := &kmsService{clientFor: func(string) kmsAPI { return api }, clients: map[string]kmsAPI{}}
+	binding := map[string]string{"billet": "sealed-dek/1"}
+
+	dek, wrapped, err := service.NewDataKey(t.Context(), kmsKeyARN, binding)
+	if err != nil {
+		t.Fatalf("NewDataKey: %v", err)
+	}
+
+	for range 2 {
+		got, err := service.Unwrap(t.Context(), kmsKeyARN, wrapped, binding)
+		if err != nil || !bytes.Equal(got.Reveal(), dek.Reveal()) {
+			t.Fatalf("Unwrap: %v", err)
+		}
+	}
+
+	if api.decrypts != 2 {
+		t.Errorf("two unwraps asked KMS %d times, want twice: no data key is kept", api.decrypts)
+	}
+
+	if _, err := service.Unwrap(t.Context(), kmsKeyARN, "not base64!", binding); !errors.Is(err,
+		sealing.ErrWrongKey) || api.decrypts != 2 {
+		t.Errorf("a wrapping that is not base64: %v (KMS asked %d times), want ErrWrongKey and no call", err,
+			api.decrypts)
+	}
+
+	for cause, want := range map[error]error{
+		fmt.Errorf("%w: InvalidCiphertextException", awskms.ErrWrongCiphertext): sealing.ErrWrongKey,
+		fmt.Errorf("%w: KMSInvalidStateException", awskms.ErrKeyUnusable):       sealing.ErrKeyUnusable,
+		errors.New("awskms: Decrypt: AccessDeniedException"):                    nil,
+	} {
+		api.refuse = cause
+
+		_, err := service.Unwrap(t.Context(), kmsKeyARN, wrapped, binding)
+
+		switch {
+		case want != nil && !errors.Is(err, want):
+			t.Errorf("KMS answering %v: %v, want %v", cause, err, want)
+		case want == nil && (err == nil || errors.Is(err, sealing.ErrWrongKey) || errors.Is(err, sealing.ErrKeyUnusable)):
+			t.Errorf("KMS answering %v: %v, want neither a wrong key nor an unusable one", cause, err)
+		}
+	}
+}
+
+// serviceKMS stands a sealing.KeyService in for KMS for one test.
+func serviceKMS(t *testing.T, service sealing.KeyService) {
+	t.Helper()
+
+	old := kmsKeyService
+	kmsKeyService = func() sealing.KeyService { return service }
+
+	t.Cleanup(func() { kmsKeyService = old })
+}
+
+// swappingKMS answers a probe's data key with another one when it is opened again.
+type swappingKMS struct{ *fakeKMS }
+
+func (s swappingKMS) Unwrap(ctx context.Context, ref, wrapped string, binding map[string]string) (sealing.Key, error) {
+	return sealing.NewKey()
+}
+
+// A KEY IN KMS THAT OPENS ANOTHER DATA KEY THAN IT MADE IS NEVER NAMED, and a rotation
+// to a key KMS refuses names nothing, even with no data key to re-wrap.
+func TestAKMSKeyIsNamedOnlyWhenItOpensWhatItMade(t *testing.T) {
+	a, cfg := sealingLedger(t)
+
+	serviceKMS(t, swappingKMS{&fakeKMS{wrapped: map[string]kmsWrapping{}, unusable: map[string]bool{}}})
+
+	if _, _, err := MintKMSSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, kmsKeyARN,
+		"test"); !errors.Is(err, sealing.ErrWrongKey) {
+		t.Errorf("a key that opens another data key: %v, want ErrWrongKey", err)
+	}
+
+	kms := withFakeKMS(t)
+
+	if _, _, _, err := MintSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, "test"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
+
+	kms.refuse()
+
+	before, err := a.SealingKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeys: %v", err)
+	}
+
+	if _, _, err := RotateToKMSSealingKey(t.Context(), a, SealingRing(t.Context(), cfg, kmsDeployment, a),
+		cfg.Server.IdentityDir, kmsKeyARN, "test"); !errors.Is(err, sealing.ErrKeyUnusable) {
+		t.Errorf("a rotation to a key KMS refuses: %v, want ErrKeyUnusable", err)
+	}
+
+	if after, err := a.SealingKeys(t.Context()); err != nil || len(after) != len(before) {
+		t.Errorf("the refused rotation named a key: %+v, %v", after, err)
+	}
+}
+
+// A REPORT SAYS WHETHER IT ASKED: a key in KMS not yet probed is neither usable nor
+// missing, and under the store identity backend every key file is refused while a key
+// in KMS is still asked.
+func TestAReportSaysWhatItAskedAndWhatItRefused(t *testing.T) {
+	withFakeKMS(t)
+	a, cfg := sealingLedger(t)
+
+	if _, _, _, err := MintSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, "test"); err != nil {
+		t.Fatalf("MintSealingKey: %v", err)
+	}
+
+	if _, _, err := RotateToKMSSealingKey(t.Context(), a, SealingRing(t.Context(), cfg, kmsDeployment, a),
+		cfg.Server.IdentityDir, kmsKeyARN, "test"); err != nil {
+		t.Fatalf("RotateToKMSSealingKey: %v", err)
+	}
+
+	report, err := ReadSealingKeys(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment)
+	if err != nil || len(report.Keys) != 2 {
+		t.Fatalf("ReadSealingKeys: %+v, %v", report, err)
+	}
+
+	if remote := report.Keys[1]; !remote.Remote || remote.Probed {
+		t.Errorf("an unprobed key in KMS: %+v, want remote and not probed", remote)
+	}
+
+	RefuseKeyFiles(&report, ErrSealingKeysNotHere)
+	ProbeRemoteSealingKeys(t.Context(), kmsDeployment, &report)
+
+	if file := report.Keys[0]; !errors.Is(file.Held, ErrSealingKeysNotHere) {
+		t.Errorf("a key file under the store identity backend: %v, want ErrSealingKeysNotHere", file.Held)
+	}
+
+	if remote := report.Keys[1]; !remote.Probed || remote.Held != nil {
+		t.Errorf("a probed key in KMS that answers: %+v", remote)
+	}
+}
+
+// A KEY HELD WHERE BILLET HOLDS NONE IS REFUSED, never read as a file and never left out
+// of a backup's keys.
+func TestAKeyHeldWhereBilletHoldsNoneIsRefused(t *testing.T) {
+	withFakeKMS(t)
+
+	db, err := state.Open(t.Context(), ledgertest.Dir(t))
+	if err != nil {
+		t.Fatalf("open the ledger: %v", err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_keys (id, provider, ref, fingerprint, state,
+			created_by, created_at, retired_at) VALUES ('cccccccccccccccccccccccccccccccc', 'vault', 'secret/x', '',
+			'current', 'test', '2026-12-01T00:00:00Z', '')`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("seed a key held elsewhere: %v", err)
+	}
+
+	tier := config.Tier{Label: "t", Provider: config.ProviderDocker, GuestOS: config.GuestLinux, VCPU: 2,
+		Memory: 8 * config.GiB, Image: "ubuntu:24.04"}
+
+	a, err := alloc.New(db, alloc.Limits{MaxVCPU: 16, MaxMemory: 64 * config.GiB}, []config.Tier{tier})
+	if err != nil {
+		t.Fatalf("alloc.New: %v", err)
+	}
+
+	cfg := &config.Config{Server: &config.ServerConfig{IdentityDir: t.TempDir()}}
+
+	if _, err := DataKeyFor(t.Context(), a, SealingRing(t.Context(), cfg, kmsDeployment, a),
+		sealing.DomainWorkspaceSecrets, "repository:1"); !errors.Is(err, ErrUnknownProvider) {
+		t.Errorf("a data key under a key held elsewhere: %v, want ErrUnknownProvider", err)
+	}
+
+	keys, err := a.SealingKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeys: %v", err)
+	}
+
+	if _, err := LocalSealingKeys(keys); !errors.Is(err, ErrUnknownProvider) {
+		t.Errorf("the key files of a registry naming a key held elsewhere: %v, want ErrUnknownProvider", err)
+	}
+
+	if report, err := CompareSealingKeys(keys, cfg.Server.IdentityDir, kmsDeployment); err != nil ||
+		len(report.Keys) != 1 || !errors.Is(report.Keys[0].Held, ErrUnknownProvider) {
+		t.Errorf("a report of a key held elsewhere: %+v, %v", report, err)
+	}
+}
+
+// THE KMS SERVICE RENDERS NO CREDENTIAL under any verb, with a client made: what it
+// keeps is a constructor and the clients, each of which redacts itself.
+func TestTheKMSServiceRendersNoCredential(t *testing.T) {
+	t.Parallel()
+
+	const secret, token = "kms-service-secret-marker", "kms-service-token-marker"
+
+	service := newKMSService(awscreds.Static{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: secret,
+		SessionToken: token})
+
+	if _, err := service.client(kmsKeyARN); err != nil {
+		t.Fatalf("client: %v", err)
+	}
+
+	if len(service.clients) != 1 {
+		t.Fatalf("the service holds %d clients, want the one it made", len(service.clients))
+	}
+
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%x", "%t", "%d"} {
+		for name, v := range map[string]any{"service": service, "clients": service.clients} {
+			if got := fmt.Sprintf(verb, v); strings.Contains(got, secret) || strings.Contains(got, token) {
+				t.Errorf("%s under %s renders the credential: %s", name, verb, got)
+			}
+		}
 	}
 }

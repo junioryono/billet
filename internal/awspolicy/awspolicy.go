@@ -182,6 +182,7 @@ import (
 
 	"github.com/junioryono/billet/internal/archivestore"
 	"github.com/junioryono/billet/internal/awskms"
+	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider/codebuild"
 	"github.com/junioryono/billet/internal/provider/ec2"
 	"github.com/junioryono/billet/internal/store/ebss3"
@@ -1610,6 +1611,12 @@ func sealingStatement(partition string, s Sealing) (Statement, error) {
 	for _, arn := range keys {
 		if err := requireARN(arn, "kms", "key/", partition, ""); err != nil {
 			return Statement{}, fmt.Errorf("sealing KMS key: %w", err)
+		}
+
+		// ONE KEY'S LITERAL ARN, the rule the ledger holds it to: a concrete region,
+		// account and id, and no IAM policy variable that resolves per principal.
+		if !config.ValidKMSKeyARN(arn) {
+			return Statement{}, fmt.Errorf("awspolicy: sealing KMS key %q is not one key's literal ARN", arn)
 		}
 	}
 

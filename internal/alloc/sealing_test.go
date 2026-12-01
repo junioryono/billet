@@ -723,3 +723,63 @@ func TestAKeyHeldInKMSIsRecordedByItsARN(t *testing.T) {
 		t.Errorf("after the rotation the registry holds %+v, %v", keys, err)
 	}
 }
+
+// A KEY IN KMS IS RETIRED ONLY WHEN NO OTHER KEY NAMES ITS ARN, and an ARN a retired
+// key named is never named again: a retirement tells an operator the key may be
+// destroyed in AWS.
+func TestAKeyInKMSIsRetiredOnlyWhenNothingElseNamesItsARN(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	identity := t.TempDir()
+
+	first, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	if err := a.RegisterKMSSealingKey(t.Context(), first, kmsKeyARN, "test"); err != nil {
+		t.Fatalf("RegisterKMSSealingKey: %v", err)
+	}
+
+	// OUT OF KMS TO A KEY FILE, AND BACK IN UNDER ANOTHER ID, as the live run does.
+	file, fp := installKey(t, identity)
+	if _, err := a.RotateSealingKey(t.Context(), first, file, fp, "test", nil, map[string]string{}); err != nil {
+		t.Fatalf("rotate out of KMS: %v", err)
+	}
+
+	again, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	if _, err := a.RotateToKMSSealingKey(t.Context(), file, again, kmsKeyARN, "test", nil,
+		map[string]string{}); err != nil {
+		t.Fatalf("rotate back into KMS: %v", err)
+	}
+
+	if err := a.RetireSealingKey(t.Context(), first, "test"); !errors.Is(err, ErrSealingKeyRefused) ||
+		!strings.Contains(err.Error(), "is also key") {
+		t.Errorf("retiring a key whose ARN the current key names: %v, want it refused", err)
+	}
+
+	// RETIRED ONCE NOTHING ELSE NAMES IT, and never named again.
+	next, nextFP := installKey(t, identity)
+	if _, err := a.RotateSealingKey(t.Context(), again, next, nextFP, "test", nil, map[string]string{}); err != nil {
+		t.Fatalf("rotate out of KMS again: %v", err)
+	}
+
+	for _, id := range []string{again, first} {
+		if err := a.RetireSealingKey(t.Context(), id, "test"); err != nil {
+			t.Fatalf("retire %s: %v", id, err)
+		}
+	}
+
+	reused, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	if _, err := a.RotateToKMSSealingKey(t.Context(), next, reused, kmsKeyARN, "test", nil,
+		map[string]string{}); !errors.Is(err, ErrSealingKeyRefused) || !strings.Contains(err.Error(), "never named again") {
+		t.Errorf("naming a retired KMS key again: %v, want it refused", err)
+	}
+}

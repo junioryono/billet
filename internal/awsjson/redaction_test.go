@@ -153,3 +153,25 @@ func TestARefusedVerbShowsNoCredential(t *testing.T) {
 		t.Errorf("the client no longer holds its source: %#v", c.CredentialSource())
 	}
 }
+
+// AN ANSWER THAT DOES NOT DECODE CHANGES NOTHING: a field set before a later one fails
+// is never left behind for a retry's answer to complete.
+func TestAnAnswerThatDoesNotDecodeChangesNothing(t *testing.T) {
+	var out struct {
+		KeyID     string `json:"KeyId"`
+		Plaintext []byte `json:"Plaintext"`
+	}
+
+	if err := decodeFresh([]byte(`{"KeyId":"from-a-broken-answer","Plaintext":42}`), &out); err == nil {
+		t.Fatal("an answer with a field of the wrong type decoded")
+	}
+
+	if out.KeyID != "" {
+		t.Errorf("a broken answer left KeyId %q behind", out.KeyID)
+	}
+
+	if err := decodeFresh([]byte(`{"Plaintext":"YQ=="}`), &out); err != nil || out.KeyID != "" ||
+		string(out.Plaintext) != "a" {
+		t.Errorf("the next answer: %+v, %v; want only its own fields", out, err)
+	}
+}

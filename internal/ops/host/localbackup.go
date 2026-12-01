@@ -318,9 +318,13 @@ func ledgerNamesSealingKeys(ctx context.Context, cfg *config.Config, db *state.D
 		return false, fmt.Errorf("read the sealing keys: %w", err)
 	}
 
-	// KEY FILES ONLY: a key held in KMS travels with nothing, so a ledger whose keys
-	// are all there has no key archive to keep apart.
-	return len(app.LocalSealingKeys(keys)) > 0, nil
+	// ANY KEY, a key in KMS included: its ledger's archive is still never put among key
+	// archives, though only key files travel in one (backupSealingKeys).
+	if _, err := app.LocalSealingKeys(keys); err != nil {
+		return false, err
+	}
+
+	return len(keys) > 0, nil
 }
 
 // archivePlacement refuses a backup whose two destinations a copy of one directory
@@ -400,7 +404,12 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 	}
 
 	// A KEY HELD IN KMS IS NO FILE, and is archived nowhere: only key files travel.
-	if keys = app.LocalSealingKeys(keys); len(keys) == 0 {
+	keys, err = app.LocalSealingKeys(keys)
+	if err != nil {
+		return err
+	}
+
+	if len(keys) == 0 {
 		return nil
 	}
 

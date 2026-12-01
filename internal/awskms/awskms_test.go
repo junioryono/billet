@@ -278,6 +278,7 @@ func TestNoRenderingShowsADataKeyOrACredential(t *testing.T) {
 
 	rendered := map[string]string{
 		"%v": fmt.Sprintf("[%v]", p), "%x": fmt.Sprintf("%x", p), "%#v": fmt.Sprintf("%#v", p),
+		"%#v hidden": fmt.Sprintf("%#v", hidden),
 		"client %+v": fmt.Sprintf("%+v", *c), "json": string(marshalled), "slog": logged.String(),
 	}
 
@@ -289,10 +290,79 @@ func TestNoRenderingShowsADataKeyOrACredential(t *testing.T) {
 
 	for name, out := range rendered {
 		for _, form := range []string{b64(theDataKey), fmt.Sprintf("%x", theDataKey), decimal[1 : len(decimal)-1],
-			theSecret, theToken} {
+			"0xd7, 0xd7", theSecret, theToken} {
 			if strings.Contains(out, form) {
 				t.Errorf("%s rendered %q: %s", name, form, out)
 			}
+		}
+	}
+}
+
+// A REDIRECT IS REFUSED, NEVER FOLLOWED: Encrypt's body carries a data key, and a 307
+// would carry it to wherever the redirect pointed.
+func TestARedirectIsRefusedNotFollowed(t *testing.T) {
+	t.Parallel()
+
+	var hits int
+
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hits++ }))
+	t.Cleanup(elsewhere.Close)
+
+	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(redirecting.Close)
+
+	c := New("us-west-2", storedCreds{secret: theSecret, token: theToken})
+	c.endpoint = redirecting.URL + "/"
+
+	if _, err := c.Encrypt(t.Context(), theKey, newPlaintext(theDataKey), binding); !errors.Is(err,
+		awsjson.ErrRedirected) {
+		t.Errorf("Encrypt answered with a redirect: %v, want ErrRedirected", err)
+	}
+
+	if hits != 0 {
+		t.Errorf("the redirect was followed %d times", hits)
+	}
+}
+
+// AN ANSWER IS NEVER QUOTED: neither a key id KMS answered nor an error code it is not
+// known to send reaches an error.
+func TestAnAnswerIsNeverQuoted(t *testing.T) {
+	t.Parallel()
+
+	marker := b64(theDataKey)
+
+	f, c := newFake(t)
+	f.reply = fmt.Sprintf(`{"Plaintext":%q,"KeyId":%q}`, b64(theDataKey), marker)
+
+	if _, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding); err == nil ||
+		strings.Contains(err.Error(), marker) {
+		t.Errorf("a key id answered for another key: %v, want it refused without quoting it", err)
+	}
+
+	f2, c2 := newFake(t)
+	f2.status = http.StatusBadRequest
+	f2.reply = fmt.Sprintf(`{"__type":%q,"message":"x"}`, marker)
+
+	if _, err := c2.Decrypt(t.Context(), theKey, []byte("x"), binding); err == nil ||
+		strings.Contains(err.Error(), marker) {
+		t.Errorf("an error code KMS is not known to send: %v, want it never quoted", err)
+	}
+}
+
+// A KEY ARN WHOSE REGION COULD CARRY A REQUEST ELSEWHERE IS REFUSED.
+func TestAKeyARNThatCouldRedirectARequestIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, bad := range []string{
+		"arn:aws:kms:x@attacker.example/?:000000000000:key/1234abcd",
+		"arn:aws:kms:us-west-2:000000000000:key/${aws:username}",
+		"arn:aws:kms:us-west-2:0000:key/1234abcd",
+		"arn:aws:kms:uswest2:000000000000:key/1234abcd",
+	} {
+		if _, err := RegionOf(bad); err == nil {
+			t.Errorf("RegionOf(%q) answered", bad)
 		}
 	}
 }

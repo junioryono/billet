@@ -6,6 +6,7 @@ import (
 	"maps"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 
@@ -139,8 +140,9 @@ func TestAKeyHeldInAServiceSealsThroughIt(t *testing.T) {
 		t.Fatalf("OpenValue = %q, %v", got.Reveal(), err)
 	}
 
-	// EVERY FIELD OF THE PLACE IS BOUND: the service refuses a data key asked for
-	// under another owner, domain or id.
+	// EVERY FIELD OF THE PLACE IS BOUND BY THE SERVICE: a data key re-wrapped as though
+	// it were another owner's, domain's or id's is refused by the service itself, which
+	// a re-wrap asks with no value's binding in the way.
 	for name, moved := range map[string]func(sealing.DataKeyPlace) sealing.DataKeyPlace{
 		"another owner":  func(p sealing.DataKeyPlace) sealing.DataKeyPlace { p.Owner = "repository:43"; return p },
 		"another domain": func(p sealing.DataKeyPlace) sealing.DataKeyPlace { p.Domain = sealing.DomainBrowserContexts; return p },
@@ -149,13 +151,9 @@ func TestAKeyHeldInAServiceSealsThroughIt(t *testing.T) {
 			return p
 		},
 	} {
-		other := moved(dk)
-		otherPlace := place
-		otherPlace.Domain, otherPlace.Owner, otherPlace.DataKeyID = other.Domain, other.Owner, other.DataKeyID
-
-		if _, err := ring.OpenValue(t.Context(), other, wrapped, otherPlace, sealed); !errors.Is(err,
+		if _, err := ring.RewrapDataKey(t.Context(), moved(dk), wrapped, remoteID); !errors.Is(err,
 			sealing.ErrWrongKey) {
-			t.Errorf("%s: %v, want ErrWrongKey", name, err)
+			t.Errorf("%s: %v, want the service's ErrWrongKey", name, err)
 		}
 	}
 
@@ -231,14 +229,26 @@ func TestAServiceIsAskedForItsKeysAndOnlyThose(t *testing.T) {
 	unserved := sealing.NewRing(t.TempDir(), deployment, nil).WithService(nil,
 		func(string) (string, bool, error) { return remoteRef, true, nil })
 
-	if _, err := unserved.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err, sealing.ErrKeyAbsent) {
-		t.Errorf("a remote key with no service: %v, want ErrKeyAbsent", err)
+	if _, err := unserved.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err, sealing.ErrKeyAbsent) ||
+		!strings.Contains(err.Error(), "this ring was not given") {
+		t.Errorf("a remote key with no service: %v, want it refused for the service it lacks", err)
 	}
 
-	service.refuse = errors.New("the service cannot tell")
+	// A KEY STATED REMOTE, ON A RING WITH NO SERVICE, IS REFUSED THE SAME WAY, never
+	// handed to a service that is not there.
+	stated := sealing.NewRing(t.TempDir(), deployment, nil)
+	stated.ExpectRemote(remoteID, remoteRef)
 
-	if _, err := refused.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); err == nil ||
-		errors.Is(err, sealing.ErrKeyAbsent) {
-		t.Errorf("a service that cannot tell: %v, want its own error, never absence", err)
+	if _, err := stated.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err, sealing.ErrKeyAbsent) ||
+		!strings.Contains(err.Error(), "this ring was not given") {
+		t.Errorf("a key stated remote on a ring with no service: %v, want it refused", err)
+	}
+
+	cannotTell := errors.New("the service cannot tell")
+	service.refuse = cannotTell
+
+	if _, err := refused.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err, cannotTell) ||
+		errors.Is(err, sealing.ErrKeyAbsent) || errors.Is(err, why) {
+		t.Errorf("a service that cannot tell: %v, want its own error, never absence or the file refusal", err)
 	}
 }

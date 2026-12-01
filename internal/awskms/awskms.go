@@ -29,11 +29,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awsjson"
+	"github.com/junioryono/billet/internal/config"
 )
 
 const (
@@ -73,12 +75,16 @@ type Client struct {
 //
 // THE ENDPOINT IS DERIVED AND NOT CONFIGURABLE, for awsssm's reason: an override
 // would be a way to send a deployment's data keys to a host of somebody's choosing.
+//
+// A REDIRECT IS REFUSED, never followed: a 307 replays the request's body, and
+// Encrypt's carries a data key. KMS does not redirect, so one is not KMS answering.
 func New(region string, creds awscreds.Source) *Client {
-	return &Client{
-		api:      awsjson.New("awskms", region, creds),
-		endpoint: awsjson.EndpointFor(service, region),
-		region:   region,
+	api := awsjson.New("awskms", region, creds)
+	api.HTTPClient().CheckRedirect = func(req *http.Request, _ []*http.Request) error {
+		return fmt.Errorf("%w to host %q", awsjson.ErrRedirected, req.URL.Hostname())
 	}
+
+	return &Client{api: api, endpoint: awsjson.EndpointFor(service, region), region: region}
 }
 
 // String covers %v and %s; the client holds a credential source in an unexported
@@ -101,14 +107,31 @@ func (c Client) LogValue() slog.Value { return slog.StringValue(c.String()) }
 // Only a key ARN is accepted, never an alias or a bare id: the ARN is what the ledger
 // records and what the role's grant names.
 func RegionOf(keyARN string) (string, error) {
-	parts := strings.SplitN(keyARN, ":", 6)
-	if len(parts) != 6 || parts[0] != "arn" || parts[1] == "" || parts[2] != service || parts[3] == "" ||
-		parts[4] == "" || !strings.HasPrefix(parts[5], "key/") || len(parts[5]) == len("key/") {
+	if !ValidKeyARN(keyARN) {
 		return "", fmt.Errorf("awskms: %q is not a KMS key ARN (arn:<partition>:kms:<region>:<account>:key/<id>)",
 			keyARN)
 	}
 
-	return parts[3], nil
+	return strings.SplitN(keyARN, ":", 6)[3], nil
+}
+
+// ValidKeyARN reports whether keyARN is one KMS key's literal ARN
+// (config.ValidKMSKeyARN, the one rule the ledger, this client and the IAM billet
+// renders hold a key ARN to).
+func ValidKeyARN(keyARN string) bool { return config.ValidKMSKeyARN(keyARN) }
+
+// knownCodes are the error codes KMS documents for these operations, and the common
+// ones every AWS API answers; another code is said as unrecognized, never quoted,
+// because whatever answered chose it.
+var knownCodes = map[string]bool{
+	"InvalidCiphertextException": true, "IncorrectKeyException": true, "DisabledException": true,
+	"KMSInvalidStateException": true, "NotFoundException": true, "InvalidKeyUsageException": true,
+	"KeyUnavailableException": true, "KMSInternalException": true, "DependencyTimeoutException": true,
+	"InvalidGrantTokenException": true, "DryRunOperationException": true, "AccessDeniedException": true,
+	"ThrottlingException": true, "ValidationException": true, "UnrecognizedClientException": true,
+	"ExpiredTokenException": true, "IncompleteSignature": true, "InvalidSignatureException": true,
+	"LimitExceededException": true, "RequestLimitExceeded": true, "ServiceUnavailableException": true,
+	"InternalFailure": true,
 }
 
 // Plaintext is a data key's bytes as KMS answered them. It redacts itself on every
@@ -193,7 +216,7 @@ func (c *Client) GenerateDataKey(ctx context.Context, keyARN string, encryptionC
 	}
 
 	if out.KeyID != keyARN {
-		return Plaintext{}, nil, fmt.Errorf("awskms: GenerateDataKey answered for key %q, not %q", out.KeyID, keyARN)
+		return Plaintext{}, nil, fmt.Errorf("awskms: GenerateDataKey answered for another key than %s", keyARN)
 	}
 
 	return plaintext, out.CiphertextBlob, nil
@@ -222,7 +245,7 @@ func (c *Client) Encrypt(ctx context.Context, keyARN string, plaintext Plaintext
 	}
 
 	if out.KeyID != keyARN {
-		return nil, fmt.Errorf("awskms: Encrypt answered for key %q, not %q", out.KeyID, keyARN)
+		return nil, fmt.Errorf("awskms: Encrypt answered for another key than %s", keyARN)
 	}
 
 	return out.CiphertextBlob, nil
@@ -249,7 +272,7 @@ func (c *Client) Decrypt(ctx context.Context, keyARN string, ciphertext []byte,
 	clear(out.Plaintext)
 
 	if out.KeyID != keyARN {
-		return Plaintext{}, fmt.Errorf("awskms: Decrypt answered for key %q, not %q", out.KeyID, keyARN)
+		return Plaintext{}, fmt.Errorf("awskms: Decrypt answered for another key than %s", keyARN)
 	}
 
 	return plaintext, nil
@@ -279,7 +302,8 @@ func (c *Client) call(ctx context.Context, action, keyARN string, in, out any) e
 }
 
 // redactedCause reduces an error from a call whose request or answer carried a data
-// key to the parts that cannot have come from either: AWS's code and the status.
+// key to the parts that cannot have come from either: AWS's code, when it is one KMS
+// is known to send, and the status.
 func redactedCause(err error) error {
 	code, ok := awsjson.CodeOf(err)
 	if !ok {
@@ -289,6 +313,10 @@ func redactedCause(err error) error {
 	}
 
 	status, _ := awsjson.StatusOf(err)
+
+	if !knownCodes[code] {
+		return &awsjson.APIError{Service: "awskms", Message: "an error code KMS is not known to send", Status: status}
+	}
 
 	return &awsjson.APIError{Service: "awskms", Code: code, Status: status}
 }
