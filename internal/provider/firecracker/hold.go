@@ -112,7 +112,8 @@ func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.
 func (p *Provider) releaseHold(ctx context.Context, instance string) error {
 	// WRITTEN WHOLE ONCE, the release's delivery is unknown and the caller's ending
 	// decides nothing more: it is confirmed to its own bound. Until then, a caller that
-	// gave up interrupts the exchange it is in and is a fork never released.
+	// gave up is a fork never released, and its ending ends the dial, the handshake and
+	// the exchange it is in.
 	var written atomic.Bool
 
 	abandoned := func() error {
@@ -123,33 +124,76 @@ func (p *Provider) releaseHold(ctx context.Context, instance string) error {
 		return nil
 	}
 
-	if err := p.askHold(context.WithoutCancel(ctx), instance, p.releaseBound, holdExchange, func(stream io.Reader) error {
-		if err := abandoned(); err != nil {
-			return err
-		}
-
-		rw, ok := stream.(io.ReadWriteCloser)
+	exchange := func(stream io.Reader) error {
+		rw, ok := stream.(io.ReadWriter)
 		if !ok {
 			return errors.New("the guest's stream cannot be written")
 		}
 
-		// THE CALLER'S ENDING INTERRUPTS THIS EXCHANGE, whatever it is waiting on; whether
-		// it then goes on is the write's to decide, by whether it was whole.
-		stop := context.AfterFunc(ctx, func() { _ = rw.Close() })
-		defer stop()
+		return guesthold.ReleaseHeldIf(rw, abandoned, func() { written.Store(true) })
+	}
 
-		err := guesthold.ReleaseHeldIf(rw, abandoned, func() { written.Store(true) })
-		if err != nil && !written.Load() && ctx.Err() != nil {
-			return fmt.Errorf("%w: %w", errAbandoned, ctx.Err())
+	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.releaseBound)
+	defer cancel()
+
+	var last error
+
+	for {
+		if err := abandoned(); err != nil {
+			last = err
+
+			break
 		}
 
-		return err
-	}); err != nil {
+		last = p.releaseOnce(ctx, bounded, &written, instance, exchange)
+		if last == nil || guesthold.Final(last) {
+			break
+		}
+
+		if errors.Is(last, context.Canceled) && abandoned() != nil {
+			last = errors.Join(errAbandoned, last)
+
+			break
+		}
+
+		wait := time.NewTimer(holdPoll)
+
+		select {
+		case <-bounded.Done():
+			wait.Stop()
+
+			return fmt.Errorf("firecracker: %s was restored and its agent was not released from its hold: %w",
+				instance, errors.Join(last, bounded.Err()))
+		case <-wait.C:
+		}
+	}
+
+	if last != nil {
 		return fmt.Errorf("firecracker: %s was restored and its agent was not released from its hold: %w",
-			instance, err)
+			instance, last)
 	}
 
 	return nil
+}
+
+// releaseOnce is one connection of a release: on the release's own bound, and, until
+// "release" is written whole, on its caller's too, so the caller's ending interrupts
+// the dial, the handshake or the exchange it is in, and once it is written the
+// confirmation goes on whatever the caller does.
+func (p *Provider) releaseOnce(
+	caller, bounded context.Context, written *atomic.Bool, instance string, exchange func(io.Reader) error,
+) error {
+	if written.Load() {
+		return p.askOnce(bounded, instance, holdExchange, exchange)
+	}
+
+	once, cancel := context.WithCancel(bounded)
+	defer cancel()
+
+	stop := context.AfterFunc(caller, cancel)
+	defer stop()
+
+	return p.askOnce(once, instance, holdExchange, exchange)
 }
 
 // errAbandoned is a release whose caller gave up before its "release" was written: the

@@ -115,6 +115,12 @@ type Barrier struct {
 	settled bool
 	// made is what regenerate made the fork, which the barrier proves again last.
 	made made
+	// quieted is the on-demand sockets the golden stopped once it settled, which the fork
+	// opens again once it is proved (quiet, reopen).
+	quieted  []string
+	quietErr error
+	// goldenName is the hostname the golden had, which the fork's must replace everywhere.
+	goldenName string
 
 	log      func() ([]Record, error)
 	now      func() time.Time
@@ -170,6 +176,7 @@ func (b *Barrier) Settle(ctx context.Context) {
 	switch strings.TrimSpace(state) {
 	case "running", "degraded":
 		b.settled = true
+		b.quieted, b.quietErr = b.quiet(ctx)
 	default:
 		b.logger.Warn("the guest's boot could not be proved finished, so it cannot be a golden",
 			"state", strings.TrimSpace(state), "error", err)
@@ -182,6 +189,12 @@ func (b *Barrier) Settle(ctx context.Context) {
 func (b *Barrier) Unfit(ctx context.Context) string {
 	if !b.settled {
 		return guesthold.RefusedUnsettled
+	}
+
+	if b.quietErr != nil {
+		b.logger.Warn("could not stop what starts a service on demand", "error", b.quietErr)
+
+		return guesthold.RefusedServices
 	}
 
 	// A HOLD THAT READ NO RECORD OF THE KERNEL'S has no point a fork's reseed could be
@@ -279,14 +292,12 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
-	// THE BUS AND SYSTEMD FIRST, before the clock's step fires a timer: a unit started
-	// before they are the fork's would be told the golden's bus id, or the golden's
-	// machine id by systemd. What starts outside the units started again before the second
-	// mark is refused (sweep).
-	first, rest := splitFirst(names)
-
-	if err := b.restart(ctx, first); err != nil {
-		b.logger.Warn("the bus or systemd did not come back on the fork's identity", "error", err)
+	// EVERY SERVICE STARTED AGAIN BEFORE THE CLOCK STEPS, the bus and systemd first: a
+	// step fires every timer that came due, and a unit it starts must find nothing of the
+	// golden's left to ask, no bus, no systemd and no service. What starts outside the
+	// units started again before the second mark is refused (sweep, newcomers).
+	if err := b.restart(ctx, names); err != nil {
+		b.logger.Warn("a service did not come back on the fork's identity", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
@@ -300,25 +311,6 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 
 	if !b.clockCurrent(host, received) {
 		return guesthold.Identity{}, guesthold.RefusedClock
-	}
-
-	stopped, err := b.quiesce(ctx)
-	if err != nil {
-		b.logger.Warn("could not stop what starts a service on demand", "error", err)
-
-		return guesthold.Identity{}, guesthold.RefusedServices
-	}
-
-	if err := b.restart(ctx, rest); err != nil {
-		b.logger.Warn("a service did not come back on the fork's identity", "error", err)
-
-		return guesthold.Identity{}, guesthold.RefusedServices
-	}
-
-	if err := b.reopen(ctx, stopped); err != nil {
-		b.logger.Warn("what starts a service on demand did not come back", "error", err)
-
-		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
 	if err := b.sweep(ctx, mark, settled, names); err != nil {
@@ -344,14 +336,6 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
-	// WHAT MAY HAVE CHANGED WHILE THE BARRIER RAN is judged again, and a barrier past its
-	// bound passes nothing.
-	if b.heldDeviceKey() {
-		b.logger.Warn("snapd made a key of the device's own while the barrier ran")
-
-		return guesthold.Identity{}, guesthold.RefusedIdentity
-	}
-
 	// THE IDENTITY AS IT NOW IS, after every service started again: what is recorded is
 	// what the fork holds, and each part of it proved again where it is kept.
 	now, err := b.identity()
@@ -361,6 +345,14 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 
 	if err := errors.Join(err, b.reprove(ctx)); err != nil {
 		b.logger.Warn("the fork's identity changed while its services started again", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedIdentity
+	}
+
+	// WHAT MAY HAVE CHANGED WHILE THE BARRIER RAN is judged again, last, and a barrier
+	// past its bound passes nothing.
+	if b.heldDeviceKey() {
+		b.logger.Warn("snapd made a key of the device's own while the barrier ran")
 
 		return guesthold.Identity{}, guesthold.RefusedIdentity
 	}
@@ -375,6 +367,15 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		b.logger.Warn("could not mark this fork unique", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedIdentity
+	}
+
+	// THE SOCKETS THE GOLDEN QUIETED opened again only now, the fork proved: nothing the
+	// golden queued on one was ever served (Settle).
+	if err := b.reopen(ctx, b.quieted); err != nil {
+		b.logger.Warn("what starts a service on demand did not come back", "error",
+			errors.Join(err, os.Remove(b.path(MarkerPath))))
+
+		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
 	// A MARKER WRITTEN PAST THE BOUND is taken back: the node has stopped waiting.
@@ -825,9 +826,25 @@ func (b *Barrier) reprove(ctx context.Context) error {
 	}
 
 	for _, key := range loaded {
-		if _, err := os.Lstat(b.path(key)); err == nil && !slices.Contains(b.made.keys, b.path(key)) {
+		_, err := os.Lstat(b.path(key))
+
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return fmt.Errorf("could not tell whether the SSH server would load %s: %w", filepath.Base(key), err)
+		case !slices.Contains(b.made.keys, b.path(key)):
 			return fmt.Errorf("the SSH server would load %s, which the barrier did not make", filepath.Base(key))
 		}
+	}
+
+	// DOCKER'S OLDER KEY, which no service started again may have put back.
+	if _, err := os.Lstat(b.path(dockerKey)); !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("the older Docker key is there, or cannot be told not to be: %w", err)
+	}
+
+	// THE GOLDEN'S NAME nowhere /etc/hosts gives a name.
+	if err := b.hostsFree(); err != nil {
+		return err
 	}
 
 	if err := b.systemdHolds(ctx); err != nil {
@@ -909,7 +926,7 @@ func (b *Barrier) rename(machineID string) error {
 	}
 
 	name := "billet-" + machineID[:12]
-	b.made.hostname = name
+	b.made.hostname, b.goldenName = name, old
 
 	if err := b.setHost(name); err != nil {
 		return fmt.Errorf("set the hostname: %w", err)
@@ -930,8 +947,11 @@ func (b *Barrier) rename(machineID string) error {
 
 	lines := strings.Split(hosts, "\n")
 	for i, line := range lines {
-		fields := strings.Fields(line)
-		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") || !slices.Contains(fields[1:], old) {
+		// A COMMENT BEGINS AT ANY "#", even one against a name, and is kept as it was.
+		entry, comment, commented := strings.Cut(line, "#")
+
+		fields := strings.Fields(entry)
+		if len(fields) < 2 || !slices.Contains(fields[1:], old) {
 			continue
 		}
 
@@ -942,10 +962,36 @@ func (b *Barrier) rename(machineID string) error {
 		}
 
 		lines[i] = strings.Join(fields, " ")
+		if commented {
+			lines[i] += " #" + comment
+		}
 	}
 
 	if err := writeFile(b.path("/etc/hosts"), strings.Join(lines, "\n"), 0o644); err != nil {
 		return fmt.Errorf("write /etc/hosts: %w", err)
+	}
+
+	return nil
+}
+
+// hostsFree refuses an /etc/hosts that still gives the golden's name, outside a
+// comment.
+func (b *Barrier) hostsFree() error {
+	hosts, err := readRegular(b.path("/etc/hosts"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+
+	if err != nil {
+		return fmt.Errorf("read /etc/hosts: %w", err)
+	}
+
+	for _, line := range strings.Split(hosts, "\n") {
+		entry, _, _ := strings.Cut(line, "#")
+
+		if fields := strings.Fields(entry); len(fields) > 1 && slices.Contains(fields[1:], b.goldenName) {
+			return errors.New("/etc/hosts still gives the golden's name")
+		}
 	}
 
 	return nil
@@ -956,7 +1002,7 @@ func (b *Barrier) rename(machineID string) error {
 // of it shared (measured), and the key older engines kept.
 func (b *Barrier) dockerIdentity() error {
 	// THE KEY OLDER ENGINES KEPT, whether or not this guest has a root for one.
-	if err := os.Remove(b.path("/etc/docker/key.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := os.Remove(b.path(dockerKey)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove Docker's key: %w", err)
 	}
 
@@ -988,6 +1034,9 @@ func (b *Barrier) dockerIdentity() error {
 
 	return nil
 }
+
+// dockerKey is the identity older Docker engines kept.
+const dockerKey = "/etc/docker/key.json"
 
 // dockerConfig is where the Docker engine's configuration names its root.
 const dockerConfig = "/etc/docker/daemon.json"
@@ -1044,6 +1093,10 @@ func (b *Barrier) layouts(ctx context.Context) error {
 
 	// A DIRECT START, every argument accounted for: a variable systemd expands, a wrapper
 	// or a flag the barrier does not know could put the engine's root anywhere.
+	if err := b.ownFiles(ctx, "docker.service"); err != nil {
+		return err
+	}
+
 	for _, start := range starts {
 		if start.path != dockerd || start.argv[0] != dockerd {
 			return errors.New("the Docker engine's unit starts something the barrier does not know")
@@ -1162,13 +1215,18 @@ func (b *Barrier) sshdStart(ctx context.Context) error {
 			}
 		}
 
-		environment, err := b.output(ctx, commandBound, "systemctl", "show", "--property=Environment", "--value", unit)
+		environment, err := b.output(ctx, commandBound, "systemctl", "show", "--property=Environment",
+			"--property=PassEnvironment", "--value", unit)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", unit, err)
 		}
 
 		if strings.Contains(environment, "SSHD_OPTS") {
 			return errors.New("the SSH server's unit sets its options itself")
+		}
+
+		if err := b.ownFiles(ctx, unit); err != nil {
+			return err
 		}
 
 		files, err := b.output(ctx, commandBound, "systemctl", "show", "--property=EnvironmentFiles", "--value", unit)
@@ -1181,6 +1239,16 @@ func (b *Barrier) sshdStart(ctx context.Context) error {
 				return errors.New("the SSH server's unit reads its environment from a file the barrier does not")
 			}
 		}
+	}
+
+	// NOR FROM SYSTEMD'S OWN ENVIRONMENT, which every unit it starts inherits.
+	manager, err := b.output(ctx, commandBound, "systemctl", "show-environment")
+	if err != nil {
+		return fmt.Errorf("read systemd's environment: %w", err)
+	}
+
+	if strings.Contains(manager, "SSHD_OPTS") {
+		return errors.New("systemd's environment sets the SSH server's options")
 	}
 
 	// ITS OPTIONS EMPTY, in the one form the barrier reads: anything else naming them, a
@@ -1199,6 +1267,23 @@ func (b *Barrier) sshdStart(ctx context.Context) error {
 		if line != "SSHD_OPTS=" && line != `SSHD_OPTS=""` && line != "SSHD_OPTS=''" {
 			return errors.New("the SSH server is given options the barrier does not read")
 		}
+	}
+
+	return nil
+}
+
+// ownFiles refuses a unit that would see other files at the paths the barrier makes
+// new: a root of its own, or paths bound or mounted over the guest's.
+func (b *Barrier) ownFiles(ctx context.Context, unit string) error {
+	shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=RootDirectory",
+		"--property=RootImage", "--property=BindPaths", "--property=BindReadOnlyPaths",
+		"--property=TemporaryFileSystem", "--property=MountImages", "--value", unit)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", unit, err)
+	}
+
+	if strings.TrimSpace(shown) != "" {
+		return fmt.Errorf("%s sees files of its own where the barrier makes them new", unit)
 	}
 
 	return nil
@@ -1278,30 +1363,36 @@ func (b *Barrier) execStarts(ctx context.Context, unit string) ([]execStart, err
 
 	var starts []execStart
 
-	for rest := shown; ; {
-		_, after, ok := strings.Cut(rest, "path=")
-		if !ok {
-			// EVERY START READ, or the unit starts something the barrier cannot see.
-			if strings.Count(shown, "argv[]=") != len(starts) {
-				return nil, fmt.Errorf("%s starts a command the barrier cannot read", unit)
-			}
-
-			return starts, nil
-		}
-
-		executable, after, _ := strings.Cut(after, " ;")
-		_, after, _ = strings.Cut(after, "argv[]=")
-		argv, tail, _ := strings.Cut(after, " ;")
-
-		// A START WHOSE PROGRAM OR ARGUMENTS CANNOT BE READ is not one the barrier knows.
-		fields := strings.Fields(argv)
-		if strings.TrimSpace(executable) == "" || len(fields) == 0 {
+	// ONE RECORD A START, "{ path=... ; argv[]=... ; ... }", each read whole and on its
+	// own: anything outside one, or a record without both, is a start the barrier cannot
+	// read.
+	for rest := strings.TrimSpace(shown); rest != ""; {
+		record, tail, ok := strings.Cut(strings.TrimPrefix(rest, "{"), "}")
+		if !strings.HasPrefix(rest, "{") || !ok {
 			return nil, fmt.Errorf("%s starts a command the barrier cannot read", unit)
 		}
 
-		starts = append(starts, execStart{path: strings.TrimSpace(executable), argv: fields})
-		rest = tail
+		var start execStart
+
+		for _, field := range strings.Split(record, " ; ") {
+			field = strings.TrimSpace(field)
+
+			if executable, isPath := strings.CutPrefix(field, "path="); isPath {
+				start.path = executable
+			} else if argv, isArgv := strings.CutPrefix(field, "argv[]="); isArgv {
+				start.argv = strings.Fields(argv)
+			}
+		}
+
+		if start.path == "" || len(start.argv) == 0 {
+			return nil, fmt.Errorf("%s starts a command the barrier cannot read", unit)
+		}
+
+		starts = append(starts, start)
+		rest = strings.TrimSpace(tail)
 	}
+
+	return starts, nil
 }
 
 // execStart is one command a unit starts: the executable systemd runs, which need not
@@ -1541,15 +1632,17 @@ func (b *Barrier) end(ctx context.Context, p string) error {
 	return nil
 }
 
-// onDemandSockets is the socket each service started on demand is started from: what
-// the golden left queued on one would start the service again to serve the golden's
-// request, whether or not the service was running.
+// onDemandSockets is the sockets the reference image starts a service from on demand
+// (snapd's and podman's): what the golden left queued on one would start that service
+// to serve the golden's request, in every fork.
 var onDemandSockets = []string{"podman.socket", "snapd.socket"}
 
-// quiesce stops every on-demand socket that is listening, asked for without waiting,
-// since its stop stops the service it starts too, which a graceful stop waits on (end),
-// and answers those it stopped.
-func (b *Barrier) quiesce(ctx context.Context) ([]string, error) {
+// quiet stops every on-demand socket that is listening, in the golden, once its boot
+// has settled, and answers those it stopped: a fork resumes with none listening, so
+// nothing queued on one is served before the barrier has proved the fork and opened it
+// again. A socket in any state but listening or stopped cannot be told, and is not
+// quieted.
+func (b *Barrier) quiet(ctx context.Context) ([]string, error) {
 	var stopped []string
 
 	for _, socket := range onDemandSockets {
@@ -1558,11 +1651,15 @@ func (b *Barrier) quiesce(ctx context.Context) ([]string, error) {
 			return nil, fmt.Errorf("read %s: %w", socket, err)
 		}
 
-		if strings.TrimSpace(state) != "active" {
+		switch strings.TrimSpace(state) {
+		case "inactive":
 			continue
+		case "active":
+		default:
+			return nil, fmt.Errorf("%s is %s, which the barrier cannot quiet", socket, strings.TrimSpace(state))
 		}
 
-		if err := b.run(ctx, "systemctl", "stop", "--no-block", socket); err != nil {
+		if err := b.run(ctx, "systemctl", "stop", socket); err != nil {
 			return nil, fmt.Errorf("stop %s: %w", socket, err)
 		}
 
@@ -1572,11 +1669,10 @@ func (b *Barrier) quiesce(ctx context.Context) ([]string, error) {
 	return stopped, nil
 }
 
-// reopen waits for each socket quiesce stopped to be stopped, which discards what was
-// queued on it, and starts it again, proved listening.
+// reopen starts each socket the golden quieted again, proved listening.
 func (b *Barrier) reopen(ctx context.Context, sockets []string) error {
 	for _, socket := range sockets {
-		for _, step := range [][]string{{"stop", socket}, {"start", socket}, {"is-active", "--quiet", socket}} {
+		for _, step := range [][]string{{"start", socket}, {"is-active", "--quiet", socket}} {
 			if err := b.run(ctx, "systemctl", step...); err != nil {
 				return fmt.Errorf("open %s again: %w", socket, err)
 			}
@@ -1722,15 +1818,19 @@ func (b *Barrier) statOf(pid int) (proc, bool, error) {
 
 // userProcesses is every process in a cgroup's own cgroup.procs that is not a thread of
 // the kernel's.
-func (b *Barrier) userProcesses(group string) ([]int, error) {
+func (b *Barrier) userProcesses(ctx context.Context, group string) ([]process, error) {
 	procs, err := os.ReadFile(filepath.Join(group, "cgroup.procs"))
 	if err != nil {
 		return nil, err
 	}
 
-	var user []int
+	var user []process
 
 	for _, line := range strings.Fields(string(procs)) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		pid, err := strconv.Atoi(line)
 		if err != nil {
 			return nil, errors.New("a cgroup holds a process that is not a number")
@@ -1742,11 +1842,17 @@ func (b *Barrier) userProcesses(group string) ([]int, error) {
 		}
 
 		if ok && p.flags&kernelThread == 0 {
-			user = append(user, pid)
+			user = append(user, process{pid: pid, start: p.start})
 		}
 	}
 
 	return user, nil
+}
+
+// process is a userspace process found in a cgroup, and when it started.
+type process struct {
+	pid   int
+	start uint64
 }
 
 // survivor is a process the golden started, found in a cgroup, named by its path below
@@ -1800,7 +1906,7 @@ func (b *Barrier) survivors(ctx context.Context, mark uint64) ([]survivor, error
 		}
 
 		// THE ROOT'S OWN are the kernel's threads, and any userspace process put there.
-		pids, err := b.userProcesses(path)
+		pids, err := b.userProcesses(ctx, path)
 		if errors.Is(err, fs.ErrNotExist) && path != root {
 			return goneUnlessThere(path)
 		}
@@ -1809,16 +1915,11 @@ func (b *Barrier) survivors(ctx context.Context, mark uint64) ([]survivor, error
 			return fmt.Errorf("read the processes of %q: %w", group, err)
 		}
 
-		for _, pid := range pids {
-			start, ok, err := b.startOf(pid)
-			if err != nil {
-				return err
-			}
-
+		for _, p := range pids {
 			// THE MARK'S OWN TICK IS THE GOLDEN'S: /proc counts in ticks, so a process
 			// that started in it may have started before it.
-			if ok && start <= mark {
-				found = append(found, survivor{group: group, pid: pid, start: start})
+			if p.start <= mark {
+				found = append(found, survivor{group: group, pid: p.pid, start: p.start})
 			}
 		}
 
@@ -1915,22 +2016,6 @@ func (b *Barrier) past() (uint64, error) {
 	return at, nil
 }
 
-// splitFirst is the bus and systemd, which start again before the clock steps, and the
-// rest.
-func splitFirst(paths []string) ([]string, []string) {
-	var first, rest []string
-
-	for _, p := range paths {
-		if p == systemdScope || p == "system.slice/"+busService {
-			first = append(first, p)
-		} else {
-			rest = append(rest, p)
-		}
-	}
-
-	return first, rest
-}
-
 // newcomers refuses a unit running now that the barrier did not start again, unless
 // systemd says it was started after settled: a cgroup no unit names, a unit systemd
 // cannot date, or one it started earlier.
@@ -1938,6 +2023,11 @@ func (b *Barrier) newcomers(ctx context.Context, names []string, settled uint64)
 	now, err := b.running(ctx)
 	if err != nil {
 		return err
+	}
+
+	// AN EMPTY VIEW IS NOT AN EMPTY GUEST, at the end as at the start (judge).
+	if !slices.Contains(now, systemdScope) || !slices.Contains(now, agentPath) {
+		return errors.New("the cgroup hierarchy shows neither systemd nor the agent, so what runs cannot be told")
 	}
 
 	for _, p := range now {
@@ -2050,7 +2140,7 @@ func Units(ctx context.Context, guest string) ([]string, error) {
 	b := &Barrier{root: guest}
 	dir := b.path(cgroupRoot)
 
-	root, err := b.userProcesses(dir)
+	root, err := b.userProcesses(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("read the root cgroup's processes: %w", err)
 	}

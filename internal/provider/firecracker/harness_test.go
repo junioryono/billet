@@ -786,6 +786,12 @@ type fakeHold struct {
 	neverProves bool
 	proved      map[string]bool
 	hosts       []time.Time
+	// blockDials makes every dial wait until its context ends, after running; onUnreachable
+	// runs at a dial that finds nothing listening, and slowReleasedAgain delays a
+	// released guest's answer to a later connection.
+	blockDials        func(instance string)
+	onUnreachable     func(instance string)
+	slowReleasedAgain time.Duration
 	// whileProving runs as a guest has proved itself, before it answers, and
 	// silentUntilClosed makes it answer nothing until the node hangs up.
 	whileProving      func(instance string)
@@ -800,12 +806,28 @@ func provedIdentity(instance string) guesthold.Identity {
 	return guesthold.Identity{MachineID: h[0:16], HostKeys: h[16:32], Hostname: h[32:48], Docker: h[48:64]}
 }
 
-func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser, error) {
+func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteCloser, error) {
 	f.mu.Lock()
-	silent, released := f.silent || f.vanished, f.released
+	blocked := f.blockDials
+	f.mu.Unlock()
+
+	// A DIAL THAT NEVER ANSWERS, until its caller gives up.
+	if blocked != nil {
+		blocked(instance)
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	f.mu.Lock()
+	silent, released, unreachable := f.silent || f.vanished, f.released, f.onUnreachable
 	f.mu.Unlock()
 
 	if silent {
+		if unreachable != nil {
+			unreachable(instance)
+		}
+
 		return nil, provider.ErrNoGuestListener
 	}
 
@@ -819,6 +841,12 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 			// RECORDED BEFORE THE ANSWER, so a node that has read it has also been seen
 			// asking.
 			f.record("released again " + instance)
+
+			f.mu.Lock()
+			slow := f.slowReleasedAgain
+			f.mu.Unlock()
+
+			time.Sleep(slow)
 
 			if err := guesthold.AnswerReleased(guest); err != nil {
 				f.record("unanswered " + instance)

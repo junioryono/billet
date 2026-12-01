@@ -802,6 +802,39 @@ func (w *shortWriter) Write(p []byte) (int, error) {
 	return w.accept, errors.New("short write")
 }
 
+// A GUEST WHOSE HOLD IS ENDING IS NEVER RELEASED, proved or not: nothing starts in a
+// guest that is stopping.
+func TestAGuestWhoseHoldIsEndingIsNeverReleased(t *testing.T) {
+	t.Parallel()
+
+	fork, _, _ := aFork(anIdentity)
+
+	node, _ := answer(t, fork)
+	if _, err := ProveUnique(node, time.Now); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	fork.Stopping = func() bool { return true }
+
+	node, released := answer(t, fork)
+
+	if err := ReleaseHeld(node); err == nil {
+		t.Error("a guest whose hold is ending said it was released")
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if <-released {
+		t.Error("a guest whose hold is ending was released")
+	}
+}
+
 // A FORK ALREADY RELEASED IS RELEASED: its "released" at once is the answer, and it is
 // told nothing more.
 func TestAForkAlreadyReleasedIsReleased(t *testing.T) {

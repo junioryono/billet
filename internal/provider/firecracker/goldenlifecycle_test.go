@@ -690,8 +690,11 @@ func TestAReleaseWrittenWholeIsConfirmedAfterItsCallerGaveUp(t *testing.T) {
 	defer cancel()
 
 	// THE GUEST HAS THE RELEASE; the caller gives up then, and the guest's answer is lost.
+	// Its answer to the next connection comes after the node is reading, so a confirmation
+	// the caller's ending cut short would never hear it.
 	h.hold.mu.Lock()
 	h.hold.loseReleased = true
+	h.hold.slowReleasedAgain = 200 * time.Millisecond
 	h.hold.beforeRelease = func(string) { cancel() }
 	h.hold.mu.Unlock()
 
@@ -709,6 +712,46 @@ func TestAReleaseWrittenWholeIsConfirmedAfterItsCallerGaveUp(t *testing.T) {
 
 	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); err != nil {
 		t.Errorf("a fork that may run a lease was unwound: %v", err)
+	}
+}
+
+// A RELEASE WHOSE GUEST CANNOT BE REACHED ENDS WITH ITS CALLER: nothing was written, so
+// a caller that gave up while every dial failed is a fork never released, and is not
+// waited on for the release's own bound.
+func TestAReleaseThatCannotReachItsGuestEndsWithItsCaller(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+	h.p.releaseBound = time.Minute
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// PROVED, THEN UNREACHABLE: the release's dial never answers, and the caller gives up
+	// while it waits.
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) {
+		h.hold.mu.Lock()
+		h.hold.blockDials = func(string) { cancel() }
+		h.hold.mu.Unlock()
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	began := time.Now()
+
+	_, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore whose guest could not be reached when its caller gave up = %v, want the cancellation", err)
+	}
+
+	// A FAILURE GUARD, not the condition: the release's own bound is a minute.
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("a release abandoned while its guest was unreachable was waited on for %s", took)
 	}
 }
 

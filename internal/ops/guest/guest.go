@@ -135,6 +135,7 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 
 			return barrier.Prove(ctx, host, received)
 		},
+		Stopping: func() bool { return ctx.Err() != nil },
 	}
 
 	listener, err := guesthold.Serve(ctx, fork, log)

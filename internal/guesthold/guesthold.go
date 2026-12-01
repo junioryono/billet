@@ -499,6 +499,9 @@ type Fork struct {
 	// Prove makes the fork unique against the node's time, received at the instant
 	// given, and answers its identity, or why it could not.
 	Prove func(host time.Time, received time.Time) (Identity, string)
+	// Stopping reports whether the guest's hold is ending: a release then is refused, so
+	// nothing starts in a guest that is stopping. Nil never stops.
+	Stopping func() bool
 
 	mu      sync.Mutex
 	asked   bool
@@ -613,7 +616,7 @@ func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
 		}
 
 		return false, nil
-	case got == Release && fork.proven():
+	case got == Release && fork.proven() && (fork.Stopping == nil || !fork.Stopping()):
 		if _, err := io.WriteString(stream, Released+"\n"); err != nil {
 			return false, fmt.Errorf("guesthold: write %q: %w", Released, err)
 		}

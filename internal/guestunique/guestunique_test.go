@@ -518,40 +518,35 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 	}
 
 	// IN THIS ORDER: the SSH server's and Docker engine's units judged, the golden's keys
-	// read, the new ones made and proved; the bus and systemd before the clock; the clock;
-	// the on-demand sockets stopped; the rest, each killed whole first, and snapd ended;
-	// the sockets opened again; every one still running, each on its own; the layouts,
-	// the keys the SSH server would load, systemd's machine id and the keys proved again.
+	// read, the new ones made and proved; every service started again, the bus and systemd
+	// first, each killed whole first and snapd ended; then the clock; every one still
+	// running, each on its own; the layouts, the keys the SSH server would load,
+	// systemd's machine id and the keys proved again.
 	busctl := "busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer GetMachineId"
 	execStart := func(unit string) string { return "systemctl show --property=ExecStart --value " + unit }
 	active := func(unit string) string { return "systemctl is-active --quiet " + unit }
 
-	layouts := []string{
-		execStart("ssh.service"), "systemctl show --property=Environment --value ssh.service",
-		"systemctl show --property=EnvironmentFiles --value ssh.service",
-		execStart("sshd.service"), "systemctl show --property=Environment --value sshd.service",
-		"systemctl show --property=EnvironmentFiles --value sshd.service",
-		"/usr/sbin/sshd -T", execStart("docker.service"),
+	files := func(unit string) string {
+		return "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths " +
+			"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages --value " + unit
 	}
-	socket := func(socket string) []string {
-		return []string{"systemctl show --property=ActiveState --value " + socket, "systemctl stop --no-block " + socket}
+	sshUnit := func(unit string) []string {
+		return []string{execStart(unit), "systemctl show --property=Environment --property=PassEnvironment --value " + unit,
+			files(unit), "systemctl show --property=EnvironmentFiles --value " + unit}
 	}
-	reopen := func(socket string) []string {
-		return []string{"systemctl stop " + socket, "systemctl start " + socket, active(socket)}
-	}
+	layouts := slices.Concat(sshUnit("ssh.service"), sshUnit("sshd.service"),
+		[]string{"systemctl show-environment", "/usr/sbin/sshd -T", execStart("docker.service"), files("docker.service")})
 
 	wantRan := slices.Concat(
 		layouts,
 		[]string{keygen("ecdsa"), keygen("ed25519"), "ssh-keygen -A", keygen("ecdsa"), keygen("ed25519")},
 		again("dbus.service"),
-		[]string{"systemctl daemon-reexec", busctl, "set the clock"},
-		socket("podman.socket"), socket("snapd.socket"),
+		[]string{"systemctl daemon-reexec", busctl},
 		again("cron.service"), again("rsyslog.service"),
 		[]string{"systemctl stop --no-block snapd.service", show("snapd.service"), "systemctl stop snapd.service",
 			"systemctl reset-failed snapd.service"},
 		again("systemd-journald.service"), again("systemd-networkd.service"), again("systemd-timesyncd.service"),
-		reopen("podman.socket"), reopen("snapd.socket"),
-		[]string{active("cron.service"), active("dbus.service"), active("rsyslog.service"),
+		[]string{"set the clock", active("cron.service"), active("dbus.service"), active("rsyslog.service"),
 			active("systemd-journald.service"), active("systemd-networkd.service"), active("systemd-timesyncd.service")},
 		layouts,
 		[]string{"/usr/sbin/sshd -T", busctl, keygen("ecdsa"), keygen("ed25519")},
@@ -749,8 +744,9 @@ func TestWhatStartedBeforeTheBusWasTheForksIsRefused(t *testing.T) {
 		back uint64
 		want string
 	}{
-		"while systemd re-executed": {"systemctl daemon-reexec", 2, guesthold.RefusedServices},
-		"after the second mark":     {"systemctl show --property=ControlGroup --value cron.service", 0, ""},
+		"while systemd re-executed":  {"systemctl daemon-reexec", 2, guesthold.RefusedServices},
+		"while the services started": {"systemctl restart cron.service", 0, guesthold.RefusedServices},
+		"after the second mark":      {"set the clock", 0, ""},
 	} {
 		g := newGuest(t)
 
@@ -776,7 +772,22 @@ func TestWhatStartedBeforeTheBusWasTheForksIsRefused(t *testing.T) {
 			return output(ctx, bound, cmd, args...)
 		}
 
-		if _, refusal := g.b.Prove(t.Context(), g.clock, time.Now()); refusal != c.want {
+		// THE CLOCK'S STEP, after the second mark, fires a timer.
+		setClock := g.b.setClock
+		g.b.setClock = func(to time.Time) error {
+			if c.at == "set the clock" {
+				now, err := g.b.uptimeTicks()
+				if err != nil {
+					return err
+				}
+
+				g.process(t, "system.slice/apt-daily.service", 980, now)
+			}
+
+			return setClock(to)
+		}
+
+		if _, refusal := g.b.Prove(t.Context(), g.clock.Add(time.Minute), time.Now()); refusal != c.want {
 			t.Errorf("a unit a timer started %s: Prove = %q, want %q", name, refusal, c.want)
 		}
 	}
@@ -831,34 +842,73 @@ func TestAUnitThatCameWhileTheBarrierRanIsDated(t *testing.T) {
 	}
 }
 
-// AN ON-DEMAND SOCKET THAT IS NOT LISTENING IS LEFT ALONE: only one that is is stopped
-// and opened again.
-func TestAnOnDemandSocketNotListeningIsLeftAlone(t *testing.T) {
+// THE GOLDEN QUIETS THE ON-DEMAND SOCKETS ONCE IT SETTLES, and a fork opens them only
+// once it is proved: nothing the golden queued on one is served in a fork. A socket not
+// listening is left alone, and one in a state the barrier cannot tell makes the golden
+// unfit.
+func TestTheGoldenQuietsTheOnDemandSockets(t *testing.T) {
 	t.Parallel()
 
 	g := newGuest(t)
+	g.b.settled = false
+
+	state := map[string]string{"podman.socket": "inactive\n", "snapd.socket": "active\n"}
 
 	output := g.b.output
 	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
-		if strings.Join(append([]string{cmd}, args...), " ") == "systemctl show --property=ActiveState --value podman.socket" {
-			return "inactive\n", nil
+		if cmd == "systemctl" && args[0] == "show" && args[1] == "--property=ActiveState" {
+			return state[args[3]], nil
 		}
 
 		return output(ctx, bound, cmd, args...)
 	}
 
+	g.b.Settle(t.Context())
+
+	if why := g.b.Unfit(t.Context()); why != "" {
+		t.Fatalf("a golden that quieted its sockets: Unfit = %q", why)
+	}
+
+	if !slices.Contains(g.ran, "systemctl stop snapd.socket") || slices.Contains(g.ran, "systemctl stop podman.socket") {
+		t.Errorf("the golden stopped %v, want only the socket that was listening", g.ran)
+	}
+
+	g.ran = nil
+
 	if refusal := g.prove(t); refusal != "" {
 		t.Fatalf("Prove refused %q", refusal)
 	}
 
-	for _, line := range g.ran {
-		if strings.HasSuffix(line, " podman.socket") && !strings.HasPrefix(line, "systemctl show") {
-			t.Errorf("a socket not listening was touched: %s", line)
-		}
+	start := slices.Index(g.ran, "systemctl start snapd.socket")
+	if start < 0 || slices.Contains(g.ran, "systemctl start podman.socket") {
+		t.Fatalf("the fork opened %v, want only the socket the golden quieted", g.ran)
 	}
 
-	if !slices.Contains(g.ran, "systemctl start snapd.socket") {
-		t.Error("a listening socket was not opened again")
+	// OPENED LAST, the fork proved: nothing the barrier runs after it.
+	if rest := g.ran[start:]; len(rest) != 2 || rest[1] != "systemctl is-active --quiet snapd.socket" {
+		t.Errorf("after the socket was opened the barrier ran %v, want only its proof", rest)
+	}
+
+	if _, err := os.Stat(g.b.path(MarkerPath)); err != nil {
+		t.Fatalf("the fork was not marked unique: %v", err)
+	}
+
+	g = newGuest(t)
+	g.b.settled = false
+
+	output = g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if cmd == "systemctl" && args[0] == "show" && args[1] == "--property=ActiveState" {
+			return "deactivating\n", nil
+		}
+
+		return output(ctx, bound, cmd, args...)
+	}
+
+	g.b.Settle(t.Context())
+
+	if why := g.b.Unfit(t.Context()); why != guesthold.RefusedServices {
+		t.Errorf("a socket in a state the barrier cannot tell: Unfit = %q, want %q", why, guesthold.RefusedServices)
 	}
 }
 
@@ -986,7 +1036,8 @@ func TestWhatTheDaemonsWouldLoadIsAccountedFor(t *testing.T) {
 			answer(g, "systemctl show --property=ExecStart --value docker.service", "{ argv[]=/usr/bin/dockerd ; }\n")
 		}, guesthold.RefusedIdentity},
 		"options in the unit": {func(g *aGuest) {
-			answer(g, "systemctl show --property=Environment --value ssh.service", "SSHD_OPTS=-h/srv/key\n")
+			answer(g, "systemctl show --property=Environment --property=PassEnvironment --value ssh.service",
+				"SSHD_OPTS=-h/srv/key\n")
 		}, guesthold.RefusedIdentity},
 		"options from another file": {func(g *aGuest) {
 			answer(g, "systemctl show --property=EnvironmentFiles --value ssh.service",
@@ -1002,6 +1053,40 @@ func TestWhatTheDaemonsWouldLoadIsAccountedFor(t *testing.T) {
 		"a key the barrier did not make": {func(g *aGuest) {
 			during(g, func() { write(g, "/etc/ssh/ssh_host_dsa_key", "ssh-dss GOLDEN-DSA") })
 		}, guesthold.RefusedIdentity},
+		"a root of the SSH server's own": {func(g *aGuest) {
+			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages --value ssh.service",
+				"/srv/root\n")
+		}, guesthold.RefusedIdentity},
+		"paths bound over the Docker engine's": {func(g *aGuest) {
+			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages --value docker.service",
+				"/srv/docker:/var/lib/docker\n")
+		}, guesthold.RefusedIdentity},
+		"options passed from systemd": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Environment --property=PassEnvironment --value ssh.service",
+				"\nSSHD_OPTS\n")
+		}, guesthold.RefusedIdentity},
+		"options in systemd's environment": {func(g *aGuest) {
+			answer(g, "systemctl show-environment", "PATH=/usr/bin\nSSHD_OPTS=-h /srv/key\n")
+		}, guesthold.RefusedIdentity},
+		"a path in one record and its arguments in the next": {func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value ssh.service",
+				"{ path=/usr/sbin/sshd ; ignore_errors=no } { argv[]=/usr/sbin/sshd -D ; }\n")
+		}, guesthold.RefusedIdentity},
+		"a start outside a record": {func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value docker.service",
+				"path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// }\n")
+		}, guesthold.RefusedIdentity},
+		"a start that is no record": {func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value docker.service", "/srv/wrapper\n")
+		}, guesthold.RefusedIdentity},
+		"Docker's older key put back": {func(g *aGuest) {
+			during(g, func() { write(g, dockerKey, "{}") })
+		}, guesthold.RefusedIdentity},
+		"the golden's name put back in /etc/hosts": {func(g *aGuest) {
+			during(g, func() { write(g, "/etc/hosts", "127.0.1.1 billet-guest\n") })
+		}, guesthold.RefusedIdentity},
 		"an empty option and a comment": {func(g *aGuest) {
 			write(g, sshdOptions, "# SSHD_OPTS=-h /srv/key\nSSHD_OPTS=\"\"\n")
 		}, ""},
@@ -1012,6 +1097,68 @@ func TestWhatTheDaemonsWouldLoadIsAccountedFor(t *testing.T) {
 		if refusal := g.prove(t); refusal != c.want {
 			t.Errorf("%s: Prove = %q, want %q", name, refusal, c.want)
 		}
+	}
+}
+
+// A COMMENT IN /etc/hosts BEGINS AT ANY "#", one against a name among them: the name
+// before it is replaced and the comment kept.
+func TestACommentInHostsIsTheCommentsOwn(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+
+	if err := os.WriteFile(g.b.path("/etc/hosts"), []byte("127.0.1.1 billet-guest#the guest\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("Prove refused %q", refusal)
+	}
+
+	if hosts, want := g.read(t, "/etc/hosts"), "127.0.1.1 "+g.hostname+" #the guest\n"; hosts != want {
+		t.Errorf("/etc/hosts is %q, want %q", hosts, want)
+	}
+}
+
+// THE LAST VIEW OF WHAT RUNS MUST BE THE GUEST'S TOO: one that shows neither systemd
+// nor the agent says nothing of what came while the barrier ran.
+func TestTheLastViewIsTheGuestsToo(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+	running := g.b.running
+	judged := false
+
+	g.b.running = func(ctx context.Context) ([]string, error) {
+		if !judged {
+			judged = true
+
+			return running(ctx)
+		}
+
+		return nil, nil
+	}
+
+	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
+		t.Errorf("an empty last view: Prove = %q, want %q", refusal, guesthold.RefusedServices)
+	}
+}
+
+// A WALK OF THE CGROUPS ENDS WITH THE BARRIER'S BOUND.
+func TestAWalkOfTheCgroupsEndsWithTheBound(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if units, err := Units(ctx, g.b.root); !errors.Is(err, context.Canceled) {
+		t.Errorf("Units past its bound = %v, %v; want the bound", units, err)
+	}
+
+	if found, err := g.b.survivors(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Errorf("survivors past its bound = %v, %v; want the bound", found, err)
 	}
 }
 
