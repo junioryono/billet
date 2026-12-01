@@ -410,6 +410,13 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		return errNeverProved
 	}
 
+	// ITS NAMESPACE AS ITS RECORD SAYS, OPEN, BEFORE IT IS GIVEN ITS CHECKOUT: a launch
+	// whose open failed after the release, and whose unwind could not end the fork, left
+	// it running held, and the launch asked again finds it so (#1070).
+	if err := p.openWorkspaceNetwork(ctx, name); err != nil {
+		return err
+	}
+
 	device := res.CheckoutDevice
 
 	if device == "" || !p.slotHolds(j.volumePath(checkoutSlot), device) {

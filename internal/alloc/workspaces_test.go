@@ -3,6 +3,7 @@ package alloc
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,7 +39,7 @@ func newWorkspaceAllocator(t *testing.T, opts ...Option) (*Allocator, int64) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces = true
 
@@ -284,7 +285,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// says nothing now.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 		reg.SuspendsWorkspaces = true
 
@@ -380,7 +381,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		other := testRegistration("ws-other", config.ProviderFirecracker)
 		other.VCPU, other.Memory = 8, 16*config.GiB
-		other.WireMax, other.WireVersion = SuspendsWireVersion, SuspendsWireVersion
+		other.WireMax, other.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
 		other.SuspendsWorkspaces = true
 
@@ -564,7 +565,7 @@ func TestAForkIsPlacedOnlyWhereItsCopyCanBeMade(t *testing.T) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces = true
 
@@ -642,7 +643,7 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 	// THE HOST RESTARTS: its fingerprint was asked under the registration before.
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces = true
 
@@ -1442,5 +1443,73 @@ func TestASuspendAskedAgainIsTheSameActOnlyWhileCarriedOut(t *testing.T) {
 	}
 	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); !errors.Is(err, ErrWorkspaceRefused) {
 		t.Errorf("a suspend of a workspace that needs recovery answered %v; want a refusal", err)
+	}
+}
+
+// A NODE BELOW THE HELD NETWORK'S WIRE IS REFUSED ON A HOST HOLDING A WORKSPACE'S VMM
+// (#1070): it would recover an unproved fork with its namespace open. A golden build
+// boots, and holds its host only to the wire that knows workspaces.
+func TestANodeThatDoesNotHoldAForksNetworkIsRefusedWhereOneRuns(t *testing.T) {
+	ctx := t.Context()
+
+	older := testRegistration(wsHost, config.ProviderFirecracker)
+	older.VCPU, older.Memory = 8, 16*config.GiB
+	older.WireMax, older.WireVersion = WorkspaceWireVersion-1, WorkspaceWireVersion-1
+
+	building, _ := newWorkspaceAllocator(t)
+
+	if _, _, err := building.RequestGoldenBuild(ctx, GoldenBuildRequest{
+		Scope: "acme/test", RepositoryID: 7777, Image: wsImage, VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	}); err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	if _, err := building.RegisterNode(ctx, older); err != nil {
+		t.Errorf("a node at wire %d on a host building a golden was refused: %v", older.WireVersion, err)
+	}
+
+	running, epoch := newWorkspaceAllocator(t)
+	runningWorkspace(t, running, publishedGolden(t, running, epoch), "held")
+
+	if _, err := running.RegisterNode(ctx, older); !errors.Is(err, ErrWorkspacesHeld) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("below %d", WorkspaceWireVersion)) {
+		t.Errorf("a node at wire %d on a host running a workspace registered: %v, want ErrWorkspacesHeld below %d",
+			older.WireVersion, err, WorkspaceWireVersion)
+	}
+}
+
+// A SUSPEND IS ASKED ONLY OF A HOST AT THE WIRE ITS RESUME IS SENT AT (#1070): a host at
+// the suspending wire says it suspends, but a generation it made would be pinned to a
+// host no resume reaches.
+func TestASuspendIsAskedOnlyWhereItsResumeCanRun(t *testing.T) {
+	ctx := t.Context()
+
+	a, _ := newWorkspaceAllocator(t)
+
+	for name, c := range map[string]struct {
+		wire int
+		ok   bool
+	}{
+		"at the resume's wire":   {WorkspaceWireVersion, true},
+		"at the suspending wire": {SuspendsWireVersion, false},
+	} {
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = c.wire, c.wire
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+		reg.SuspendsWorkspaces = true
+
+		if _, err := a.RegisterNode(ctx, reg); err != nil {
+			t.Fatalf("%s: RegisterNode: %v", name, err)
+		}
+
+		err := a.db.View(ctx, func(tx querier) error { return hostSuspends(ctx, tx, wsHost, "suspend a workspace") })
+
+		switch {
+		case c.ok && err != nil:
+			t.Errorf("%s: refused: %v", name, err)
+		case !c.ok && (!errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), "resumes at")):
+			t.Errorf("%s: answered %v, want a refusal naming the resume's wire", name, err)
+		}
 	}
 }

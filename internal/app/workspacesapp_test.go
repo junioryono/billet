@@ -505,7 +505,7 @@ func TestAProofHoldsNoWriterSlot(t *testing.T) {
 	go func() {
 		_, err := a.RegisterNode(context.WithoutCancel(t.Context()), alloc.NodeRegistration{
 			Name: "beside", Provider: config.ProviderFirecracker, VCPU: 2, Memory: 4 * config.GiB,
-			WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionRestoreBarrier, WireVersion: nodeapi.VersionRestoreBarrier,
+			WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionHeldNetwork, WireVersion: nodeapi.VersionHeldNetwork,
 		})
 		wrote <- err
 	}()

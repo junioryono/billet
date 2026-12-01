@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,10 @@ type workspaceHost struct {
 	aliases map[string]string
 	// host and inside are what the host's tables and the namespace's hold.
 	host, inside workspacenet.RuleCounts
+	// insideScripts is every namespace ruleset applied, in order, and onInside is told
+	// each as it is applied.
+	insideScripts []string
+	onInside      func(script string)
 	// shortHost and shortInside name a chain ("family table chain") its rules leave
 	// empty when they are applied, as a flush someone else ran would: listed with
 	// nothing in it, absent from the listing.
@@ -230,6 +235,14 @@ func (w *workspaceHost) observe(t *testing.T) func(bin string, args []string) er
 			if inside {
 				w.inside = applied(t, path, w.shortInside)
 				w.events = append(w.events, "namespace rules")
+
+				if raw, err := os.ReadFile(path); err == nil {
+					w.insideScripts = append(w.insideScripts, string(raw))
+
+					if w.onInside != nil {
+						w.onInside(string(raw))
+					}
+				}
 			} else {
 				short := w.shortHost
 				if w.hostApplied > 0 && w.shortHostLater != "" {
@@ -303,8 +316,9 @@ type fakeNS struct {
 	// id is the namespace's identity, apart from its path as a real one's is: two
 	// handles on one namespace have different paths. Zero gives one of its own.
 	id uint64
-	// idErr fails a read of its identity.
-	idErr error
+	// idErr fails a read of its identity, and listenErr a DHCP listener in it.
+	idErr     error
+	listenErr error
 }
 
 func (n *fakeNS) Path() string { return n.path }
@@ -349,6 +363,10 @@ func (n *fakeNS) Dial(_ context.Context, to netip.AddrPort) (net.Conn, error) {
 func (n *fakeNS) ListenDHCP(_ context.Context, device string) (net.PacketConn, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+
+	if n.listenErr != nil {
+		return nil, n.listenErr
+	}
 
 	n.listened = append(n.listened, device)
 	c := &idleConn{closed: make(chan struct{})}
@@ -993,12 +1011,122 @@ func TestAWorkspacesForkIsReachedAtItsHoldAloneUntilProved(t *testing.T) {
 	}
 }
 
+// wayOut reports whether a namespace ruleset lets the guest out of its namespace.
+func wayOut(script string) bool {
+	return strings.Contains(script, "forward iifname") && strings.Contains(script, "oifname \""+workspacenet.Uplink+"\" accept")
+}
+
+// A RESTORED FORK REACHES NOTHING BEYOND ITS NAMESPACE UNTIL IT IS RELEASED (#1070): its
+// rules are put in force held before its VMM, and opened only once its release is
+// recorded.
+func TestAForkReachesNothingBeyondItsNamespaceUntilReleased(t *testing.T) {
+	t.Parallel()
+
+	h, host, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var heldAtRelease bool
+
+	// AT EVERY APPLY, AN OPEN RULESET ONLY OVER A RECORD THAT SAYS PROVED AND RELEASED, so
+	// an open between the guest's release and its durable record is seen.
+	spec := aWorkspaceSpec(t)
+
+	var openedEarly atomic.Bool
+
+	host.mu.Lock()
+	host.onInside = func(script string) {
+		if !wayOut(script) {
+			return
+		}
+
+		if res, err := resourcesOf(h.p.jailFor(spec.Name)); err != nil || !res.Released || !res.Unique.proved() {
+			openedEarly.Store(true)
+		}
+	}
+	host.mu.Unlock()
+
+	h.hold.mu.Lock()
+	h.hold.beforeRelease = func(string) {
+		host.mu.Lock()
+		defer host.mu.Unlock()
+
+		scripts := host.insideScripts
+		heldAtRelease = len(scripts) > 0 && !wayOut(scripts[len(scripts)-1])
+	}
+	h.hold.mu.Unlock()
+
+	if _, err := restoreWorkspace(t, h, spec, want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	host.mu.Lock()
+	scripts := slices.Clone(host.insideScripts)
+	host.mu.Unlock()
+
+	if openedEarly.Load() {
+		t.Error("the fork's namespace was opened over a record that did not say it was proved and released")
+	}
+
+	if !heldAtRelease {
+		t.Error("the fork's namespace let it out before its release")
+	}
+
+	if len(scripts) < 2 || wayOut(scripts[0]) || !wayOut(scripts[len(scripts)-1]) {
+		t.Errorf("the namespace's rules were applied %d times, the first open %t, the last open %t; want held, "+
+			"then open", len(scripts), len(scripts) > 0 && wayOut(scripts[0]),
+			len(scripts) > 0 && wayOut(scripts[len(scripts)-1]))
+	}
+}
+
+// A RECOVERY PUTS A WORKSPACE'S RULES IN FORCE AS ITS RECORD SAYS EVEN WHERE ITS DHCP
+// CANNOT BE SERVED (#1070): a node that died between a fork's release and opening its
+// namespace left it held, and its namespace is opened before anything else is tried.
+func TestARecoveryOpensAReleasedForksNamespaceWhateverItsDHCP(t *testing.T) {
+	t.Parallel()
+
+	h, wsHost, _ := workspaceHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	j, res, n, err := h.p.workspaceJail(theInstance)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unreleased := res
+	unreleased.Released = false
+
+	if err := h.p.applyNamespaceRules(t.Context(), j, unreleased, n,
+		[]string{"--net=" + h.p.workspaces.get(theInstance).ns.Path(), "--"}); err != nil {
+		t.Fatalf("hold the released fork's namespace: %v", err)
+	}
+
+	h.p.workspaces.drop(theInstance)
+
+	again := &fakeNS{path: "/proc/77/ns/net", listenErr: errors.New("address already in use")}
+	h.p.openNS = func(int) (netNamespace, error) { return again, nil }
+	h.p.pidOwner = func(int, string) (bool, error) { return true, nil }
+
+	h.p.KeepWorkspaces(t.Context(), []*provider.Instance{{Name: theInstance, Running: true}})
+
+	wsHost.mu.Lock()
+	last := wsHost.insideScripts[len(wsHost.insideScripts)-1]
+	wsHost.mu.Unlock()
+
+	if !wayOut(last) {
+		t.Error("a recovery whose DHCP failed left a released fork's namespace held")
+	}
+}
+
 // AN EARLIER PROCESS'S WORKSPACE IS SERVED AGAIN, through its VMM's namespace opened
 // between two proofs of the pid, and one already served is left alone.
 func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
 	t.Parallel()
 
-	h, _, _ := workspaceHarness(t)
+	h, wsHost, _ := workspaceHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
 	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
@@ -1024,6 +1152,15 @@ func TestKeepWorkspacesServesAnEarlierProcesssWorkspace(t *testing.T) {
 	_, listened, _, _ := again.state()
 	if len(opened) != 1 || len(listened) != 1 {
 		t.Fatalf("opened %v and served on %v, want the VMM's namespace opened once and served", opened, listened)
+	}
+
+	// ITS RULES PUT IN FORCE AS ITS RECORD SAYS: released, open.
+	wsHost.mu.Lock()
+	scripts := slices.Clone(wsHost.insideScripts)
+	wsHost.mu.Unlock()
+
+	if len(scripts) < 3 || !wayOut(scripts[len(scripts)-1]) {
+		t.Errorf("a recovered released workspace's namespace is not open")
 	}
 
 	h.p.KeepWorkspaces(t.Context(), running)

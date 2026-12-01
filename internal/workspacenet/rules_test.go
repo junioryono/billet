@@ -2,6 +2,7 @@ package workspacenet
 
 import (
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -232,5 +233,93 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 
 	if _, err := ListedRules([]byte("Error: No such file or directory")); err == nil {
 		t.Error("a listing that is not one read as a table")
+	}
+}
+
+// A HELD GUEST REACHES NOTHING BEYOND ITS NAMESPACE, ITS RESOLVER AMONG IT (#1070): the
+// forward chain, whose policy drops, has no rule letting the guest out, and an open one
+// has exactly one; its DHCP and its preview ports are unchanged.
+func TestAHeldGuestReachesNothingBeyondItsNamespace(t *testing.T) {
+	t.Parallel()
+
+	b := aBinding()
+	out := "add rule " + namespaceTable + " forward iifname " + strconv.Quote(b.Guest) + " oifname " +
+		strconv.Quote(Uplink) + " accept"
+
+	open, err := NamespaceScript(aBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	held := aBinding()
+	held.Held = true
+
+	closed, err := NamespaceScript(held)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Count(open, out) != 1 {
+		t.Errorf("an open guest's rules hold %d ways out, want one:\n%s", strings.Count(open, out), open)
+	}
+
+	if strings.Contains(closed, out) || !strings.Contains(closed, "forward { type filter hook forward priority filter; policy drop; }") {
+		t.Errorf("a held guest's rules let it out, or do not drop what they do not admit:\n%s", closed)
+	}
+
+	// A HELD FORWARD CHAIN IS EMPTY, so its policy drops everything; the other chains are
+	// the open ones'.
+	heldRules, opened := ScriptRules(closed), ScriptRules(open)
+	for chain, n := range opened {
+		want := n
+		if chain == namespaceTable+" forward" {
+			want = 0
+		}
+
+		if heldRules[chain] != want {
+			t.Errorf("a held guest's %s chain holds %d rules, want %d", chain, heldRules[chain], want)
+		}
+	}
+
+	if strings.Contains(closed, "forward ct state") {
+		t.Errorf("a held guest's forward chain admits an established flow:\n%s", closed)
+	}
+
+	for _, kept := range []string{"udp sport 67 udp dport 68", "tcp dport @previews", "udp sport 68 udp dport 67"} {
+		if !strings.Contains(closed, kept) {
+			t.Errorf("a held guest's rules lost %q", kept)
+		}
+	}
+}
+
+// A LISTING OF THE OPEN RULES IS NOT THE HELD ONES (#1070): a held script declares its
+// forward chain and puts no rule in it, so a forward chain that lists the open rules is
+// not in force as held, and one that lists none is.
+func TestAnOpenListingDoesNotHoldTheHeldRules(t *testing.T) {
+	t.Parallel()
+
+	open, err := NamespaceScript(aBinding())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b := aBinding()
+	b.Held = true
+
+	held, err := NamespaceScript(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ScriptRules(open).Holds(held); err == nil || !strings.Contains(err.Error(), "forward") {
+		t.Errorf("the open rules held the held script: %v", err)
+	}
+
+	if err := ScriptRules(held).Holds(held); err != nil {
+		t.Errorf("the held rules did not hold their own script: %v", err)
+	}
+
+	if err := ScriptRules(held).Holds(open); err == nil {
+		t.Error("the held rules held the open script")
 	}
 }
