@@ -1,12 +1,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -479,15 +482,29 @@ func (a *API) getWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Gr
 	WriteJSON(w, http.StatusOK, ws)
 }
 
-// readBody reads a request's one JSON object, refusing a member it does not name.
+// readBody reads a request's one JSON object, refusing a member it does not name,
+// one named in another case (encoding/json matches names without regard to case)
+// and one named twice (it keeps the last).
 func readBody(r *http.Request, into any) *Refusal {
-	dec := json.NewDecoder(r.Body)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body could not be read whole"}
+	}
+
+	if !exactMembers(body, into) {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"the body names a member this route does not read, or names one twice"}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(into); err != nil {
 		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body is not the JSON object this route reads"}
 	}
-	if dec.More() {
+	// THE BODY ENDS WITH THE OBJECT: More answers false for a stray closing bracket and
+	// for a read that failed, so nothing but the end of the body is the end.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body holds more than one JSON value"}
 	}
 
@@ -566,4 +583,67 @@ func (a *API) requestWorkspace(
 
 		WriteJSON(w, http.StatusAccepted, ws)
 	}
+}
+
+// exactMembers reports whether body is a JSON object, or null, whose members each
+// name one of into's members exactly, as its json tags spell them, once, and none
+// null but a pointer's: encoding/json would read a null string as an empty one.
+func exactMembers(body []byte, into any) bool {
+	// names maps each member to whether it may be null: only a pointer's, which is
+	// how a route tells a member given as nothing from one not given.
+	names := map[string]bool{}
+
+	t := reflect.TypeOf(into)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+
+	for i := range t.NumField() {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+
+		if f.IsExported() && name != "" && name != "-" {
+			names[name] = f.Type.Kind() == reflect.Pointer
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+
+	if tok == nil {
+		return true
+	}
+
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] {
+			return false
+		}
+
+		nullable, named := names[key]
+		if !named {
+			return false
+		}
+
+		seen[key] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil || (string(value) == "null" && !nullable) {
+			return false
+		}
+	}
+
+	return true
 }
