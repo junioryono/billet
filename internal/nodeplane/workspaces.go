@@ -131,11 +131,13 @@ func (p *Plane) WorkspaceCommand(
 	}
 
 	// A RESTORE OF A GOLDEN ONLY TO A PROCESS THAT PROVES ITS FORK UNIQUE before it
-	// releases it (#938), and holds its network until then (VersionHeldNetwork, #1070):
-	// an older one would release a fork that still holds its golden's machine id, keys
-	// and random state, or let it reach the network meanwhile.
+	// releases it (#938), holds its network until then (VersionHeldNetwork, #1070), and
+	// claims its checkout only in the store it names (VersionWorkspaceStore, #1085): an
+	// older one would release a fork that still holds its golden's machine id, keys and
+	// random state, let it reach the network meanwhile, or claim its checkout in a store
+	// the ledger does not name.
 	if nodeapi.LaunchesWorkspace(kind) {
-		pend.minWire = max(pend.minWire, nodeapi.VersionHeldNetwork)
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceStore)
 	}
 
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it

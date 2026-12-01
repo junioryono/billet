@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 61
+	Version = 62
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -812,6 +812,19 @@ const (
 	// placed only on a host registered at it (alloc.WorkspaceWireVersion, which a test
 	// holds equal). Nothing on the wire changes shape. MinVersion does not move.
 	VersionHeldNetwork = 61
+
+	// VersionWorkspaceStore is the version from which a workspace's start and discard
+	// name the store its checkout is in (WorkspaceCommand.Store, #1085), and a node on
+	// another refuses them rather than claim the checkout in one store or answer it gone
+	// from another; and from which a Firecracker node records the chroot base it runs
+	// under and refuses to start under another while that one holds a microVM, so its
+	// answer that a workspace's VMM is gone is a proof.
+	//
+	// REFUSED, NEVER REPORTED: the plane sends a workspace's launch, fork, resume,
+	// destroy and discard only to a process at this version, and a workspace is placed
+	// only on a host registered at it (alloc.WorkspaceWireVersion, which a test holds
+	// equal). MinVersion does not move.
+	VersionWorkspaceStore = 62
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

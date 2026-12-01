@@ -2,6 +2,7 @@ package workspacenet
 
 import (
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -198,8 +199,18 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 		rule("inet", "billet_workspace", "output"),
 		rule("ip", "billet_workspace_nat", "postrouting"),
 	}
+	// EVERY CHAIN THE TABLES HOLD IS LISTED, with no rules as well as with some, as nft
+	// lists them; a test that leaves one out says so.
+	chains := []string{}
+	for line := range strings.SplitSeq(script, "\n") {
+		if f := strings.Fields(line); len(f) > 4 && f[0] == "add" && f[1] == "chain" {
+			chains = append(chains, `{"chain":{"family":"`+f[2]+`","table":"`+f[3]+`","name":"`+f[4]+`"}}`)
+		}
+	}
+
 	listing := func(entries []string) []byte {
-		return []byte(`{"nftables":[{"metainfo":{}},` + strings.Join(entries, ",") + `]}`)
+		return []byte(`{"nftables":[{"metainfo":{}},` + strings.Join(append(slices.Clone(chains), entries...), ",") +
+			`]}`)
 	}
 
 	counts, err := ListedRules(listing(whole))
@@ -220,7 +231,7 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 		t.Errorf("a forward chain short of its refusal is in force: %v", err)
 	}
 
-	// A CHAIN A FLUSH EMPTIED IS NOT IN THE LISTING AT ALL, and is held to its count.
+	// A CHAIN A FLUSH EMPTIED IS LISTED WITH NO RULES, and is held to its count.
 	emptied, err := ListedRules(listing(whole[:len(whole)-1]))
 	if err != nil {
 		t.Fatal(err)
@@ -231,9 +242,35 @@ func TestRulesAreInForceOnlyWhenEveryChainHoldsThem(t *testing.T) {
 		t.Errorf("a ruleset whose masquerade chain was emptied is in force: %v", err)
 	}
 
+	// A CHAIN DELETED IS NOT LISTED AT ALL, and refuses nothing, whatever it was owed.
+	chains = chains[:len(chains)-1]
+
+	gone, err := ListedRules(listing(whole[:len(whole)-1]))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := gone.Holds(script); err == nil || !strings.Contains(err.Error(), "is not in force") {
+		t.Errorf("a ruleset whose masquerade chain is gone is in force: %v", err)
+	}
+
 	if _, err := ListedRules([]byte("Error: No such file or directory")); err == nil {
 		t.Error("a listing that is not one read as a table")
 	}
+}
+
+// listedOf is what nft would list of the tables a script makes: every chain it
+// declares, and the rules it puts there.
+func listedOf(script string) RuleCounts {
+	out := ScriptRules(script)
+
+	for line := range strings.SplitSeq(script, "\n") {
+		if f := strings.Fields(line); len(f) > 4 && f[0] == "add" && f[1] == "chain" {
+			out[strings.Join(f[2:5], " ")] += 0
+		}
+	}
+
+	return out
 }
 
 // A HELD GUEST REACHES NOTHING BEYOND ITS NAMESPACE, ITS RESOLVER AMONG IT (#1070): the
@@ -311,15 +348,23 @@ func TestAnOpenListingDoesNotHoldTheHeldRules(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := ScriptRules(open).Holds(held); err == nil || !strings.Contains(err.Error(), "forward") {
+	if err := listedOf(open).Holds(held); err == nil || !strings.Contains(err.Error(), "forward") {
 		t.Errorf("the open rules held the held script: %v", err)
 	}
 
-	if err := ScriptRules(held).Holds(held); err != nil {
+	if err := listedOf(held).Holds(held); err != nil {
 		t.Errorf("the held rules did not hold their own script: %v", err)
 	}
 
-	if err := ScriptRules(held).Holds(open); err == nil {
+	if err := listedOf(held).Holds(open); err == nil {
 		t.Error("the held rules held the open script")
+	}
+
+	// AN EMPTY FORWARD CHAIN IS HELD ONLY WHILE IT IS THERE: gone, it is no hook at all.
+	noForward := listedOf(held)
+	delete(noForward, namespaceTable+" forward")
+
+	if err := noForward.Holds(held); err == nil || !strings.Contains(err.Error(), "forward is not in force") {
+		t.Errorf("a listing with no forward chain held the held script: %v", err)
 	}
 }
