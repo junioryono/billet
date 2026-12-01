@@ -1,1 +1,0 @@
-CachePolicyResponse.allowed bool

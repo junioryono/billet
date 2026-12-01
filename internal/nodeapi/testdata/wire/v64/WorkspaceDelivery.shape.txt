@@ -1,7 +1,0 @@
-WorkspaceDelivery.kind string
-WorkspaceDelivery.repository tag omitempty
-WorkspaceDelivery.repository string
-WorkspaceDelivery.token tag omitempty
-WorkspaceDelivery.token string
-WorkspaceDelivery.expires_at tag omitzero
-WorkspaceDelivery.expires_at time

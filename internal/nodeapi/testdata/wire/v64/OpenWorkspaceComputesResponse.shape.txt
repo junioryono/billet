@@ -1,3 +1,0 @@
-OpenWorkspaceComputesResponse.computes slice
-OpenWorkspaceComputesResponse.computes[].id string
-OpenWorkspaceComputesResponse.computes[].kind string
