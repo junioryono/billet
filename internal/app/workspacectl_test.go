@@ -50,6 +50,10 @@ type scriptedWire struct {
 	shareFails, fetchFails bool
 	// deliverFails answers every deliver as one whose answer cannot be told.
 	deliverFails bool
+	// stopUnproved answers every destroy as a stop only requested, its VMM not proved gone.
+	stopUnproved bool
+	// onDeliver runs while a deliver is held by the node, before it is answered.
+	onDeliver func()
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -101,7 +105,12 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	if !said {
 		speaks = nodeapi.Version
 	}
+	onDeliver := w.onDeliver
 	w.mu.Unlock()
+
+	if onDeliver != nil && kind == nodeapi.CommandWorkspaceDeliver {
+		onDeliver()
+	}
 
 	if dispatch.MinWire > speaks {
 		return nodeapi.CommandResult{Error: "was not delivered: the host is below the command's wire",
@@ -165,7 +174,7 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	case nodeapi.CommandNodeFingerprint:
 		res.Workspace.Fingerprint = "sha256:fp"
 	case nodeapi.CommandWorkspaceDestroy:
-		res.Workspace.Stopped = true
+		res.Workspace.Stopped = !w.stopUnproved
 	}
 
 	return res, incarnation, nil

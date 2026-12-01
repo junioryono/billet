@@ -74,8 +74,12 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 // hostSuspends refuses unless node is a host in contact that said it suspends a
 // workspace, takes views and forks one (#1070), read in the caller's transaction: a
 // host that did not, or that cannot be read, is never given a suspend, a view or a
-// fork, which would leave a generation, a view or a compute nothing can discard.
-func hostSuspends(ctx context.Context, tx querier, node, what string) error {
+// fork, which would leave a generation, a view or a compute nothing can discard. floor
+// is the wire what is asked needs: a suspend, the one a workspace resumes at, since a
+// generation is pinned to the host that made it; a fork's view of its source, the one
+// that recovers the source's VMM, since the view starts nothing and the fork's own VMM is
+// placed at the workspace's wire wherever it goes.
+func hostSuspends(ctx context.Context, tx querier, node, what string, floor int64) error {
 	caps, err := readWorkspaceCaps(ctx, tx)
 	if err != nil {
 		return err
@@ -84,11 +88,11 @@ func hostSuspends(ctx context.Context, tx querier, node, what string) error {
 	if c, ok := caps[node]; !ok || !c.suspends {
 		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
 			what)
-	} else if c.wire < WorkspaceWireVersion {
-		// AND ONLY AT THE WIRE ITS RESUME IS SENT AT: a generation is pinned to the host
-		// that made it, and one below would hold a suspension nothing can resume.
-		return fmt.Errorf("%w: host %s speaks wire %d, below the %d a workspace resumes at, so it is not asked "+
-			"to %s", ErrWorkspaceRefused, node, c.wire, WorkspaceWireVersion, what)
+	} else if c.wire < floor {
+		// AND ONLY AT THE WIRE WHAT IS ASKED NEEDS: one below would hold a suspension
+		// nothing can resume.
+		return fmt.Errorf("%w: host %s speaks wire %d, below the %d it needs, so it is not asked to %s",
+			ErrWorkspaceRefused, node, c.wire, floor, what)
 	}
 
 	return nil

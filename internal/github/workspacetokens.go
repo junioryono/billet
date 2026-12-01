@@ -423,6 +423,10 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// AN ANSWER THAT ECHOES A CREDENTIAL, OR SAYS TWO THINGS, decides nothing:
 		// neither a refusal nor a throttle is read from it.
 		return refuse(fmt.Sprintf("GitHub answered HTTP %d with a credential in it, or ambiguously", status))
+	case status != http.StatusCreated && len(candidates) > 0:
+		// A TOKEN IN ANY ANSWER BUT A MINT'S is revoked before the status is read, so no
+		// reading of a refusal, a 403 without a reason included, passes over one.
+		return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
 	case status == http.StatusForbidden && !throttledBy(header) && !saysWhy(answer):
 		// A 403 THAT DOES NOT SAY WHAT IT IS, no message and no throttle's headers,
 		// is neither a refusal of the App nor a throttle.
@@ -431,10 +435,6 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	case status != http.StatusCreated:
 		// NOTHING OF A REFUSAL IS QUOTED: a mint's answer could carry a token under
 		// any spelling. Its status still says whether GitHub could answer.
-		if len(candidates) > 0 {
-			return refuse(fmt.Sprintf("GitHub answered HTTP %d with a token in it", status))
-		}
-
 		// A SUCCESS OR A REDIRECT THAT IS NOT A MINT says nothing either way.
 		if status < http.StatusBadRequest {
 			return RepositoryToken{}, fmt.Errorf("%w: github: mint %s's token: HTTP %d, which is not a mint",
@@ -462,7 +462,7 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		Permissions  map[string]string `json:"permissions"`
 		Selection    *string           `json:"repository_selection"`
 		Repositories *[]struct {
-			ID       int64  `json:"id"`
+			ID       *int64 `json:"id"`
 			FullName string `json:"full_name"`
 		} `json:"repositories"`
 	}
@@ -481,27 +481,77 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// PAST ITS RENEWAL POINT ALREADY is as useless as expired: the loop would
 		// replace it at once.
 		return refuse("its expiry is not within the hour a token lasts, past its renewal")
-	case out.Repositories == nil:
-		// NO REPOSITORIES NAMED IS AN ANSWER MISSING ITS EVIDENCE, not a grant other than
-		// the one asked: refused as could-not-tell, and asked again soon.
-		return refuse("it names no repositories it reaches")
-	case len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
-		return refuseScope("it does not reach exactly the one repository asked for")
+	case !validBearer(out.Token):
+		// A TOKEN NO GUEST COULD HAND GIT is refused here, revoked, rather than refused by
+		// the node after a start was sent for it.
+		return refuse("its token is not printable ASCII on one line, at most 4096 bytes")
+	case statesAnotherGrant(out.Selection, out.Permissions, out.Repositories, proof.RepositoryID):
+		// A GRANT STATED AND OTHER THAN THE ONE ASKED is the installation's configuration,
+		// checked before anything the answer leaves out.
+		return refuseScope("it states a grant other than the one repository and two permissions asked")
+	case out.Repositories == nil || out.Selection == nil || out.Permissions == nil ||
+		len(*out.Repositories) != 1 || (*out.Repositories)[0].ID == nil:
+		// AN ANSWER MISSING ITS EVIDENCE is not a grant other than the one asked: refused as
+		// could-not-tell, and asked again soon.
+		return refuse("it does not say all of what it grants")
 	case !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
 		// RENAMED SINCE THE PROOF: the grant is still the one repository, and the
 		// workspace's checkout names it otherwise.
 		return refuse("the repository it reaches has been renamed since the proof")
-	case out.Selection == nil:
-		return refuse("it does not say its repository selection")
-	case *out.Selection != "selected":
-		return refuseScope("its repository selection is not selected")
-	case out.Permissions == nil:
-		return refuse("it does not say its permissions")
-	case !exactlyMinted(out.Permissions):
-		return refuseScope("its permissions are not exactly contents and pull requests write")
 	}
 
 	return tok, nil
+}
+
+// validBearer reports whether a minted token is one a guest's credential helper can hand
+// git as written: printable ASCII with no space, at most 4096 bytes, the rule the
+// guest's document holds (agentauth.RepositoryToken.Validate).
+func validBearer(bearer string) bool {
+	if bearer == "" || len(bearer) > 4096 {
+		return false
+	}
+
+	for i := range len(bearer) {
+		if bearer[i] < 0x21 || bearer[i] > 0x7e {
+			return false
+		}
+	}
+
+	return true
+}
+
+// statesAnotherGrant reports whether a mint's answer states, in a field it gives, a grant
+// other than the one asked: a selection other than selected, permissions other than the
+// two, or a repository other than the one, or more than one. A field it leaves out states
+// nothing.
+func statesAnotherGrant(selection *string, permissions map[string]string, repositories *[]struct {
+	ID       *int64 `json:"id"`
+	FullName string `json:"full_name"`
+}, asked int64,
+) bool {
+	if selection != nil && *selection != "selected" {
+		return true
+	}
+
+	if permissions != nil && !exactlyMinted(permissions) {
+		return true
+	}
+
+	if repositories == nil {
+		return false
+	}
+
+	if len(*repositories) > 1 {
+		return true
+	}
+
+	for _, r := range *repositories {
+		if r.ID != nil && *r.ID != asked {
+			return true
+		}
+	}
+
+	return false
 }
 
 // revokeMinted ends every token a refused mint's answer carried, under one deadline

@@ -384,7 +384,7 @@ func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
 
 			res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
 			if res.OK || !strings.Contains(res.Error, "deliver") || res.Workspace == nil ||
-				res.Workspace.NothingStarted || res.Workspace.Stopped {
+				res.Workspace.NothingStarted || res.Workspace.Stopped || !res.Workspace.NotAttempted {
 				t.Errorf("%s naming %s = %+v (%s), want it refused, answered neither", kind, why, res.Workspace,
 					res.Error)
 			}
@@ -592,6 +592,68 @@ func TestAResumeAskedAgainIsStartedOnlyOnceReleased(t *testing.T) {
 		if !released && (res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted) {
 			t.Errorf("a resume found running and not released answered %+v, want neither", res.Workspace)
 		}
+	}
+}
+
+// renewingSuspender is a suspending host that also replaces a running guest's token.
+type renewingSuspender struct {
+	*suspendingHost
+
+	renewed []string
+}
+
+func (h *renewingSuspender) UpdateRepositoryToken(_ context.Context, instance, ws string,
+	tok agentauth.RepositoryToken,
+) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.renewed = append(h.renewed, instance+" "+ws+" "+tok.Token.Reveal())
+
+	return nil
+}
+
+// A RESUME ASKED AGAIN AND FOUND RUNNING IS ANSWERED ONLY ONCE ITS GUEST HOLDS THE TOKEN
+// IT CARRIES (#1001): handed over as a renewal is, never acknowledged unapplied, and a
+// backend that cannot hand it over says so rather than answer started.
+func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Repository = "acme/web"
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
+	name := provider.InstanceName(cmd.Compute)
+
+	running := func() *suspendingHost {
+		return &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
+			kind: config.ProviderFirecracker, live: map[string]*provider.Instance{
+				name: {ID: name, Name: name, Running: true},
+			}}}, released: true}
+	}
+
+	plain := running()
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, plain, nil)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); res.OK ||
+		!strings.Contains(res.Error, "cannot renew") {
+		t.Errorf("a resume found running on a backend that cannot hand its token over = %+v (%s), want refused",
+			res.Workspace, res.Error)
+	}
+
+	renewing := &renewingSuspender{suspendingHost: running()}
+	a, node = newAllocatorWithHost(t)
+	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); !res.OK {
+		t.Fatalf("a resume found running = %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if want := name + " " + cmd.Workspace + " ghs_delivered"; len(renewing.renewed) != 1 || renewing.renewed[0] != want ||
+		renewing.resumed != 0 {
+		t.Errorf("the resume found running handed over %q and resumed %d times, want %q once and none",
+			renewing.renewed, renewing.resumed, want)
 	}
 }
 

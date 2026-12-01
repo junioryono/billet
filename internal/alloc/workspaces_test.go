@@ -1521,12 +1521,14 @@ func TestASuspendIsAskedOnlyWhereItsResumeCanRun(t *testing.T) {
 			t.Fatalf("%s: RegisterNode: %v", name, err)
 		}
 
-		err := a.db.View(ctx, func(tx querier) error { return hostSuspends(ctx, tx, wsHost, "suspend a workspace") })
+		err := a.db.View(ctx, func(tx querier) error {
+			return hostSuspends(ctx, tx, wsHost, "suspend a workspace", WorkspaceWireVersion)
+		})
 
 		switch {
 		case c.ok && err != nil:
 			t.Errorf("%s: refused: %v", name, err)
-		case !c.ok && (!errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), "resumes at")):
+		case !c.ok && (!errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), fmt.Sprintf("below the %d", WorkspaceWireVersion))):
 			t.Errorf("%s: answered %v, want a refusal naming the resume's wire", name, err)
 		}
 	}
@@ -1820,8 +1822,9 @@ func TestATokenRefusalIsRecordedWithoutMovingTheEpoch(t *testing.T) {
 			got.TokenRefusal, got.Epoch, got.UpdatedAt, workspace.TokenNoWriteAccess, before.Epoch, before.UpdatedAt)
 	}
 
-	if err := a.SetWorkspaceTokenRefusal(ctx, ws.ID, "ghs_not-a-reason"); err == nil {
-		t.Error("a value outside the reasons was recorded")
+	if err := a.SetWorkspaceTokenRefusal(ctx, ws.ID, "ghs_not-a-reason"); err == nil ||
+		strings.Contains(err.Error(), "ghs_") {
+		t.Errorf("a value outside the reasons was recorded, or echoed: %v", err)
 	}
 
 	if got := wsOf(t, a, ws.ID); got.TokenRefusal != workspace.TokenNoWriteAccess {

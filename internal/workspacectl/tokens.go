@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/junioryono/billet/internal/github"
@@ -22,37 +23,53 @@ import (
 // every running workspace a fresh one on its first pass; a token an earlier process
 // minted lives out its hour unrevoked, which is the one window this leaves (#1104).
 //
-// NOTHING HERE WAITS LONG ON GITHUB INSIDE A PASS: a mint is bounded, a revocation is
-// queued and at most tokenRevokesAPass of them are asked a pass, each bounded, so a
-// GitHub that stalls delays tokens and never the rest of the reconciler.
+// NOTHING HERE WAITS LONG ON GITHUB OR A NODE INSIDE A PASS: a mint and a delivery are
+// each bounded, the renewals a pass starts are bounded by time and taken in turn across
+// passes, and revocations are a queue asked a few at a time, due ones before any
+// renewal, so a GitHub or a node that stalls delays tokens and never the reconciler.
 
 const (
 	// tokenRetry is how long a mint or a delivery GitHub or the node could not answer
 	// first waits before it is asked again; each further failure doubles it, up to
-	// tokenRefusedRetry, so a fault that persists costs few proofs.
+	// tokenRefusedRetry, and never past a quarter of what the guest's token has left.
 	tokenRetry = 30 * time.Second
 	// tokenRefusedRetry is how long an owner GitHub refused, or an installation whose
 	// grant was not the one asked, waits before it is proved again: neither changes
 	// by being asked at once.
 	tokenRefusedRetry = github.RepositoryTokenRenewal
-	// tokenMintBound bounds one mint, its proof's reads included.
-	tokenMintBound = 90 * time.Second
+	// tokenMintBound bounds one mint, its proof's reads included, and tokenDeliverBound
+	// one delivery, which a lost answer leaves to be delivered again.
+	tokenMintBound    = 90 * time.Second
+	tokenDeliverBound = time.Minute
+	// tokenRenewBudget bounds the renewals one pass starts, by the wall clock: what is
+	// left is taken first on the next pass.
+	tokenRenewBudget = 2 * time.Minute
 	// tokenRevokeBound is how long one revocation billet starts itself is given, on a
 	// context the pass's cancellation does not reach, and tokenRevokesAPass how many are
-	// asked in one pass.
+	// asked in one pass. tokenDrainBound bounds a stopping controller's last revocations,
+	// all asked at once, tokenDrainWorkers at a time.
 	tokenRevokeBound  = 10 * time.Second
 	tokenRevokesAPass = 8
+	tokenDrainBound   = 15 * time.Second
+	tokenDrainWorkers = 4
+	// tokenSkew is how long past its expiry, by this clock, a token is still revoked
+	// rather than forgotten: GitHub's clock may be this far behind, as Mint allows.
+	tokenSkew = 5 * time.Minute
 )
+
+// liveToken is one token minted for a compute, and whether its delivery to the guest
+// was proved: its start or its deliver answered OK under the claim.
+type liveToken struct {
+	tok       github.RepositoryToken
+	delivered bool
+}
 
 // computeTokens is what this process knows of one workspace compute's tokens.
 type computeTokens struct {
-	// live is every token minted for the compute that has not expired, newest last:
-	// each may be in its guest, so each is revoked when the compute ends or its owner
-	// is refused.
-	live []github.RepositoryToken
-	// delivered says the newest is proved in the guest: its start or its deliver was
-	// answered OK.
-	delivered bool
+	// live is every token minted for the compute that GitHub may still accept, newest
+	// last: each may be in its guest, so each is revoked when the compute ends or its
+	// owner is refused, and each undelivered one when the controller stops.
+	live []liveToken
 	// retryAt is when a mint or a delivery that failed is asked again, and failures how
 	// many have failed in a row since the last outcome GitHub decided.
 	retryAt  time.Time
@@ -75,29 +92,45 @@ type pendingRevocation struct {
 }
 
 // newest is the newest live token, and whether there is one.
-func (s *computeTokens) newest() (github.RepositoryToken, bool) {
+func (s *computeTokens) newest() (liveToken, bool) {
 	if len(s.live) == 0 {
-		return github.RepositoryToken{}, false
+		return liveToken{}, false
 	}
 
 	return s.live[len(s.live)-1], true
 }
 
-// prune drops the tokens that have expired, which nothing needs to revoke.
+// dropNewest forgets the newest token, which the caller has queued for revocation.
+func (s *computeTokens) dropNewest() { s.live = s.live[:len(s.live)-1] }
+
+// prune drops the tokens GitHub no longer accepts even on a clock tokenSkew behind
+// this one, which nothing needs to revoke.
 func (s *computeTokens) prune(now time.Time) {
 	kept := s.live[:0]
 
-	for _, tok := range s.live {
-		if now.Before(tok.ExpiresAt()) {
-			kept = append(kept, tok)
+	for _, lt := range s.live {
+		if now.Before(lt.tok.ExpiresAt().Add(tokenSkew)) {
+			kept = append(kept, lt)
 		}
 	}
 
-	if len(kept) == 0 {
-		s.delivered = false
+	s.live = kept
+}
+
+// wait is how long the failures-th failure in a row waits: tokenRetry, doubled for each
+// further one, never past tokenRefusedRetry, and, while the guest holds a token, never
+// past a quarter of what that token has left, so a fault that clears is noticed before
+// the guest's token runs out.
+func (s *computeTokens) wait(now time.Time) time.Duration {
+	wait := backoff(s.failures)
+
+	if lt, ok := s.newest(); ok && lt.delivered {
+		if left := lt.tok.ExpiresAt().Sub(now) / 4; left < wait {
+			wait = max(left, tokenRetry)
+		}
 	}
 
-	s.live = kept
+	return wait
 }
 
 // backoff is how long the failures-th failure in a row waits: tokenRetry, doubled for
@@ -163,16 +196,16 @@ const (
 
 // mint proves ws's owner may still write and mints the compute's next token, recording
 // what came of it: a token is kept as live, undelivered; a definite refusal revokes
-// every live token and records why; anything else waits, longer each time.
+// every live token and records why; anything else waits, longer each time. Every wait
+// runs from when the answer came, never from when it was asked.
 func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
 	st *computeTokens,
 ) (github.RepositoryToken, mintOutcome) {
-	now := c.now()
-
 	mintCtx, cancel := context.WithTimeout(ctx, tokenMintBound)
 	defer cancel()
 
 	tok, err := c.access.Mint(mintCtx, ws)
+	now := c.now()
 
 	// WHAT A REFUSED ANSWER CARRIED AND GITHUB DID NOT CONFIRM REVOKED is asked again
 	// until it expires, whatever else came of the mint: it may reach more than was asked.
@@ -184,8 +217,8 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 
 	switch why := refusalOf(err); {
 	case err == nil:
-		st.live = append(st.live, tok)
-		st.delivered, st.retryAt, st.failures = false, time.Time{}, 0
+		st.live = append(st.live, liveToken{tok: tok})
+		st.retryAt, st.failures = time.Time{}, 0
 
 		return tok, mintMinted
 	case why != "":
@@ -214,7 +247,7 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 		return github.RepositoryToken{}, mintUndecided
 	default:
 		st.failures++
-		wait := backoff(st.failures)
+		wait := st.wait(now)
 
 		c.log.Warn("could not mint a workspace's repository token; it is asked again", "workspace", ws.ID,
 			"compute", cmp.ID, "repository", ws.Repository, "asked_again_in", wait, "error", err)
@@ -241,11 +274,11 @@ func (c *Controller) recordRefusal(ctx context.Context, ws workspace.Workspace, 
 
 // revokeAll queues every live token of a compute for revocation and forgets them.
 func (c *Controller) revokeAll(st *computeTokens, now time.Time) {
-	for _, tok := range st.live {
-		c.queueRevocation(tok, now)
+	for _, lt := range st.live {
+		c.queueRevocation(lt.tok, now)
 	}
 
-	st.live, st.delivered = nil, false
+	st.live = nil
 }
 
 // queueRevocation puts a token on the revocation queue, asked at once.
@@ -256,7 +289,7 @@ func (c *Controller) queueRevocation(tok github.RepositoryToken, now time.Time) 
 // revokeQueued asks GitHub to revoke what is due on the queue, at most
 // tokenRevokesAPass of them and each on a bounded context of its own, leaving the rest
 // for later passes: a token not confirmed revoked is asked again after a wait that
-// grows, and one that has expired is dropped, since GitHub no longer accepts it.
+// grows, and one GitHub no longer accepts, even on a clock tokenSkew behind, is dropped.
 func (c *Controller) revokeQueued(ctx context.Context) {
 	if c.access == nil || len(c.revoking) == 0 {
 		return
@@ -268,7 +301,7 @@ func (c *Controller) revokeQueued(ctx context.Context) {
 
 	for _, p := range c.revoking {
 		switch {
-		case !now.Before(p.tok.ExpiresAt()):
+		case !now.Before(p.tok.ExpiresAt().Add(tokenSkew)):
 			continue
 		case asked >= tokenRevokesAPass || now.Before(p.nextTry) || ctx.Err() != nil:
 			kept = append(kept, p)
@@ -285,7 +318,7 @@ func (c *Controller) revokeQueued(ctx context.Context) {
 
 		if err != nil {
 			p.tries++
-			p.nextTry = now.Add(backoff(p.tries))
+			p.nextTry = c.now().Add(backoff(p.tries))
 
 			c.log.Warn("could not revoke a workspace's repository token; it is asked again until it expires",
 				"repository", p.tok.Repository, "expires", p.tok.ExpiresAt(), "asked_again_in", backoff(p.tries),
@@ -298,20 +331,93 @@ func (c *Controller) revokeQueued(ctx context.Context) {
 	c.revoking = kept
 }
 
-// revokeUndelivered queues every token this process minted that was never proved
-// delivered, and asks GitHub to revoke them: what a controller does as it stops, so a
-// token minted for a start or a renewal it will never carry out does not live its hour.
+// drainRevocations asks GitHub to revoke everything on the queue that it may still
+// accept, every entry at once whatever its wait, tokenDrainWorkers at a time, within
+// tokenDrainBound: what a stopping controller does, since no later pass of its own will.
+// It says how many it could not confirm.
+func (c *Controller) drainRevocations(ctx context.Context) {
+	if c.access == nil || len(c.revoking) == 0 {
+		return
+	}
+
+	now := c.now()
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tokenDrainBound)
+	defer cancel()
+
+	work := make(chan github.RepositoryToken)
+
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		unknown int
+	)
+
+	for range tokenDrainWorkers {
+		wg.Go(func() {
+			for tok := range work {
+				attempt, done := context.WithTimeout(drainCtx, tokenRevokeBound)
+				err := c.access.Revoke(attempt, tok)
+
+				done()
+
+				if err != nil {
+					mu.Lock()
+					unknown++
+					mu.Unlock()
+				}
+			}
+		})
+	}
+
+	for _, p := range c.revoking {
+		if !now.Before(p.tok.ExpiresAt().Add(tokenSkew)) {
+			continue
+		}
+
+		select {
+		case work <- p.tok:
+		case <-drainCtx.Done():
+			mu.Lock()
+			unknown++
+			mu.Unlock()
+		}
+	}
+
+	close(work)
+	wg.Wait()
+
+	c.revoking = nil
+
+	if unknown > 0 {
+		c.log.Warn("a stopping controller could not confirm every revocation; those tokens may live out their "+
+			"hour", "unconfirmed", unknown)
+	}
+}
+
+// revokeUndelivered queues every token this process minted and never proved delivered,
+// and drains the queue: what a controller does as it stops, so a token minted for a
+// start or a renewal it will never carry out, and every revocation it still owed, is
+// asked of GitHub before it goes.
 func (c *Controller) revokeUndelivered(ctx context.Context) {
 	now := c.now()
 
 	for _, st := range c.tokens {
-		if tok, ok := st.newest(); ok && !st.delivered {
-			c.queueRevocation(tok, now)
-			st.live = st.live[:len(st.live)-1]
+		kept := st.live[:0]
+
+		for _, lt := range st.live {
+			if lt.delivered {
+				kept = append(kept, lt)
+
+				continue
+			}
+
+			c.queueRevocation(lt.tok, now)
 		}
+
+		st.live = kept
 	}
 
-	c.revokeQueued(ctx)
+	c.drainRevocations(ctx)
 }
 
 // forgetTokens revokes the tokens of every compute not in open: its VMM is gone, and a
@@ -332,26 +438,34 @@ func (c *Controller) forgetTokens(open map[string]bool) {
 	}
 }
 
+// hasIDs says ws's owner was recorded by GitHub's ids, so a mint can prove them.
+func hasIDs(ws workspace.Workspace) bool {
+	return ws.OwnerID > 0 && ws.OrganisationID > 0 && ws.RepositoryID > 0
+}
+
 // startToken is what a workspace's start delivers: its repository token, minted now or
 // one minted for this compute and not yet at its renewal point (a start asked again
 // after a lost answer). ready false is a start that waits for its token, GitHub having
-// not answered; a start whose owner GitHub's latest word refused goes ahead without one
-// (#1001).
+// not answered, or nothing here able to ask it; a start whose owner GitHub's latest word
+// refused goes ahead without one, and so does one whose owner was never recorded by
+// GitHub's ids, whom nothing can prove (#1001).
 func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
 	target nodeplane.WorkspaceTarget,
 ) ([]nodeapi.WorkspaceDelivery, bool) {
-	if c.access == nil {
-		// NOTHING HERE CAN MINT: no target has a workspaces App now.
+	if !hasIDs(ws) {
+		if c.access != nil {
+			st := c.tokensOf(cmp.ID)
+			st.refused, st.refusal, st.known = true, workspace.TokenIDsUnrecorded, true
+			c.recordRefusal(ctx, ws, workspace.TokenIDsUnrecorded)
+		}
+
 		return nil, true
 	}
 
-	st := c.tokensOf(cmp.ID)
-
-	if ws.OwnerID <= 0 || ws.OrganisationID <= 0 || ws.RepositoryID <= 0 {
-		st.refused, st.refusal, st.known = true, workspace.TokenIDsUnrecorded, true
-		c.recordRefusal(ctx, ws, workspace.TokenIDsUnrecorded)
-
-		return nil, true
+	// AN OWNER RECORDED BY GITHUB'S IDS IS STARTED ONLY ON GITHUB'S WORD: with no
+	// workspaces App left to ask, as with one GitHub does not answer, the start waits.
+	if c.access == nil {
+		return nil, false
 	}
 
 	// A PROCESS BELOW THE TOKEN'S WIRE IS SENT NO START, so it is minted nothing that
@@ -360,11 +474,12 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 		return nil, false
 	}
 
+	st := c.tokensOf(cmp.ID)
 	now := c.now()
 	st.prune(now)
 
-	if tok, ok := st.newest(); ok && now.Before(tok.RenewBy()) {
-		return []nodeapi.WorkspaceDelivery{tokenDelivery(tok)}, true
+	if lt, ok := st.newest(); ok && now.Before(lt.tok.RenewBy()) {
+		return []nodeapi.WorkspaceDelivery{tokenDelivery(lt.tok)}, true
 	}
 
 	if now.Before(st.retryAt) {
@@ -395,17 +510,23 @@ func (c *Controller) startedWithToken(ctx context.Context, ws workspace.Workspac
 	}
 
 	st := c.tokensOf(cmp.ID)
-	st.delivered, st.refused, st.refusal, st.known = true, false, "", true
+	if n := len(st.live); n > 0 && st.live[n-1].tok.Bearer() == deliveries[0].Token.Reveal() {
+		st.live[n-1].delivered = true
+	}
+
+	st.refused, st.refusal, st.known = false, "", true
 	c.recordRefusal(ctx, ws, "")
 }
 
-// renewTokens carries every running workspace's token one step further. It first
+// renewTokens carries every workspace compute's tokens one step further. It first
 // revokes the tokens of every compute that has ended, by a read made now, so one proved
-// gone earlier in this pass does not keep its token to the next; then a token due for
-// renewal, or none known (a controller that started since), is minted, proving the
-// owner again, and delivered; a token minted and not yet proved delivered is delivered
-// again; an owner GitHub refused is proved again only after a wait. Last, it asks
-// GitHub to revoke what is due on the queue.
+// gone earlier in this pass does not keep its token to the next, and of every compute
+// stopping, which never runs again; asks GitHub to revoke what is due; then, within a
+// time budget and taking the computes in turn across passes, renews each running
+// workspace's token: one due for renewal, or none known (a controller that started
+// since), is minted, proving the owner again, and delivered; one minted and not yet
+// proved delivered is delivered again; an owner GitHub refused is proved again only
+// after a wait. Last, it asks GitHub to revoke what the renewals queued.
 func (c *Controller) renewTokens(ctx context.Context) error {
 	open, err := c.alloc.OpenWorkspaceComputes(ctx)
 	if err != nil {
@@ -421,16 +542,44 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 
 	c.forgetTokens(ids)
 
+	now := c.now()
+
+	var running []workspace.Compute
+
+	for idx := range open {
+		cmp := &open[idx]
+
+		switch {
+		case cmp.Kind != workspace.KindWorkspace:
+		case cmp.Phase == workspace.PhaseStopping:
+			// A VMM BEING STOPPED NEVER RUNS AGAIN, and its guest may outlive the stop for
+			// as long as its node takes to answer.
+			if st, ok := c.tokens[cmp.ID]; ok && c.access != nil {
+				c.revokeAll(st, now)
+			}
+		case cmp.Phase == workspace.PhaseRunning:
+			running = append(running, *cmp)
+		}
+	}
+
+	c.revokeQueued(ctx)
+
 	var errs []error
 
-	if c.access != nil {
-		for idx := range open {
-			cmp := &open[idx]
-			if cmp.Kind != workspace.KindWorkspace || cmp.Phase != workspace.PhaseRunning {
-				continue
+	if c.access != nil && len(running) > 0 {
+		started := time.Now()
+		first := c.renewNext % len(running)
+
+		for i := range running {
+			if time.Since(started) > tokenRenewBudget {
+				// WHAT IS LEFT IS TAKEN FIRST ON THE NEXT PASS.
+				c.renewNext = (first + i) % len(running)
+
+				break
 			}
 
-			if err := c.renewToken(ctx, *cmp); err != nil {
+			cmp := running[(first+i)%len(running)]
+			if err := c.renewToken(ctx, cmp); err != nil {
 				errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))
 			}
 		}
@@ -448,15 +597,24 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		return err
 	}
 
-	// ONLY A RUNNING WORKSPACE'S CURRENT VMM: one starting is given its token by its
-	// start, and one suspending or being destroyed is about to end, its tokens revoked.
-	if ws.State != workspace.StateRunning || ws.CurrentCompute != cmp.ID {
+	st := c.tokensOf(cmp.ID)
+
+	// ONLY A RUNNING OR STARTING WORKSPACE'S CURRENT VMM KEEPS ITS TOKENS: one suspending,
+	// being destroyed, needing recovery or superseded is about to end, or is no
+	// workspace's, and its guest gives up what it holds now rather than when its end is
+	// proved. A starting one is given its token by its start.
+	switch {
+	case ws.CurrentCompute != cmp.ID ||
+		(ws.State != workspace.StateRunning && ws.State != workspace.StateCreating &&
+			ws.State != workspace.StateResuming):
+		c.revokeAll(st, c.now())
+
+		return nil
+	case ws.State != workspace.StateRunning:
 		return nil
 	}
 
-	st := c.tokensOf(cmp.ID)
-
-	if ws.OwnerID <= 0 || ws.OrganisationID <= 0 || ws.RepositoryID <= 0 {
+	if !hasIDs(ws) {
 		st.refused, st.refusal, st.known = true, workspace.TokenIDsUnrecorded, true
 		c.recordRefusal(ctx, ws, workspace.TokenIDsUnrecorded)
 
@@ -480,15 +638,15 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	newest, has := st.newest()
 
 	switch {
-	case has && st.delivered && now.Before(newest.RenewBy()):
+	case has && newest.delivered && now.Before(newest.tok.RenewBy()):
 		return nil
 	case now.Before(st.retryAt):
 		return nil
 	}
 
-	tok, minted := newest, false
+	tok, minted := newest.tok, false
 
-	if !has || !now.Before(newest.RenewBy()) {
+	if !has || !now.Before(newest.tok.RenewBy()) {
 		next, outcome := c.mint(ctx, ws, cmp, st)
 		if outcome != mintMinted {
 			return nil
@@ -501,17 +659,24 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	// asked hands no guest a token it minted since, and revokes it.
 	if err := c.alloc.ConfirmComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
 		if minted {
-			c.queueRevocation(tok, now)
-			st.live = st.live[:len(st.live)-1]
+			c.queueRevocation(tok, c.now())
+			st.dropNewest()
 		}
+
+		st.failures++
+		st.retryAt = c.now().Add(st.wait(c.now()))
 
 		return fmt.Errorf("deliver %s's repository token: %w", ws.ID, err)
 	}
 
-	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
+	deliverCtx, cancel := context.WithTimeout(ctx, tokenDeliverBound)
+	res, _, err := c.ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,
 		Deliveries: []nodeapi.WorkspaceDelivery{tokenDelivery(tok)},
 	}, nodeplane.WorkspaceDispatch{Provider: cmp.Provider, MinWire: nodeapi.VersionRepositoryToken})
+
+	cancel()
+
 	if err == nil && !res.OK {
 		err = errors.New(res.Error)
 	}
@@ -520,12 +685,26 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		// COULD-NOT-TELL: the token may be in the guest, so it stays live, and it is
 		// delivered again, not minted again, while it is before its renewal point.
 		st.failures++
-		st.retryAt = now.Add(backoff(st.failures))
+		st.retryAt = c.now().Add(st.wait(c.now()))
 
 		return fmt.Errorf("deliver %s's repository token on %s: %w", ws.ID, cmp.Node, err)
 	}
 
-	st.delivered, st.refused, st.refusal, st.known = true, false, "", true
+	// AND STILL UNDER THE CLAIM ONCE THE NODE ANSWERED: a successor that took the claim
+	// while the node held the command finds the token revoked, and mints its own.
+	if err := c.alloc.ConfirmComputeRunning(ctx, cmp.ID, cmp.Epoch); err != nil {
+		c.queueRevocation(tok, c.now())
+		st.dropNewest()
+
+		st.failures++
+		st.retryAt = c.now().Add(st.wait(c.now()))
+
+		return fmt.Errorf("the delivery of %s's repository token was answered after its claim or its compute "+
+			"moved on, so it is revoked: %w", ws.ID, err)
+	}
+
+	st.live[len(st.live)-1].delivered = true
+	st.refused, st.refusal, st.known = false, "", true
 	st.retryAt, st.failures = time.Time{}, 0
 	c.recordRefusal(ctx, ws, "")
 

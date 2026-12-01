@@ -81,6 +81,9 @@ func (r *Runner) WorkspaceCommand(
 	deliveries, err := deliveriesOf(kind, cmd)
 	if err != nil {
 		res.Error = err.Error()
+		// NOT ATTEMPTED, AND SAID SO: nothing was asked of the backend, so a start the
+		// plane had placed goes back to placed rather than read as one that may have run.
+		res.Workspace.NotAttempted = true
 
 		return res
 	}
@@ -610,8 +613,25 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 	// A RESUME ASKED AGAIN IS STARTED ONLY ONCE ITS FORK WAS RELEASED, never because its
 	// VMM runs: a restored fork runs before it is proved unique, and one that is never
 	// proved is never released (#938).
-	if started, err := r.resumeStarted(ctx, host, name); err != nil || started {
+	started, err := r.resumeStarted(ctx, host, name)
+	if err != nil {
 		return err
+	}
+
+	// A RESUME ASKED AGAIN AND FOUND RUNNING IS ANSWERED ONLY ONCE ITS GUEST HOLDS WHAT IT
+	// CARRIES (#1001): the token is handed over as a renewal is, or the resume says it could
+	// not tell, rather than acknowledge a token the guest never got.
+	if started {
+		if deliveries.RepositoryToken == nil {
+			return nil
+		}
+
+		holder, err := capability[provider.RepositoryTokenHolder](r.provider, "renew a workspace's repository token")
+		if err != nil {
+			return err
+		}
+
+		return holder.UpdateRepositoryToken(ctx, name, cmd.Workspace, *deliveries.RepositoryToken)
 	}
 
 	if err := host.WorkspaceReady(ctx); err != nil {

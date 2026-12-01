@@ -129,3 +129,48 @@ func TestALostLeadershipFreesNoCapacity(t *testing.T) {
 			final.Leases, before.Leases)
 	}
 }
+
+// A RENEWAL'S DELIVERY IS FENCED BY THE CLAIM (#1001): ConfirmComputeRunning answers in a
+// write transaction, so a controller a successor replaced is refused before it reads,
+// with the claim's own sentinel, and hands no guest a token it minted after the takeover.
+func TestConfirmingAComputeRunningIsFencedByTheClaim(t *testing.T) {
+	plane, other := openTestLedgerPair(t, true)
+
+	a, err := New(plane, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB},
+		[]config.Tier{tier("small", 2, 4*config.GiB)})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+	epoch, err := a.RegisterNode(t.Context(), reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	_, cmp := runningWorkspace(t, a, publishedGolden(t, a, epoch), "fenced")
+
+	running, err := a.WorkspaceCompute(t.Context(), cmp.ID)
+	if err != nil {
+		t.Fatalf("read the compute: %v", err)
+	}
+
+	if _, err := plane.ClaimController(t.Context(), incumbentHolder, "deployment-under-test"); err != nil {
+		t.Fatalf("ClaimController: %v", err)
+	}
+
+	if err := a.ConfirmComputeRunning(t.Context(), cmp.ID, running.Epoch); err != nil {
+		t.Fatalf("the controller holding the claim was refused: %v", err)
+	}
+
+	stageSuccessorClaim(t, other)
+
+	if err := a.ConfirmComputeRunning(t.Context(), cmp.ID, running.Epoch); !errors.Is(err,
+		state.ErrLeadershipLost) {
+		t.Errorf("a replaced controller confirmed its compute: %v, want ErrLeadershipLost", err)
+	}
+}

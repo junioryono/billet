@@ -330,7 +330,11 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 	if spec.Workspace != nil {
 		r.previews = slices.Clone(spec.Workspace.PreviewPorts)
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
-		r.token = deliveredToken(spec)
+		r.repository = spec.Workspace.Repository
+
+		if r.token = deliveredToken(spec); r.token != nil {
+			r.tokenVia = tokenByStart
+		}
 	}
 	p.host.instances[spec.Name] = r
 
@@ -364,9 +368,15 @@ func (p *Provider) LaunchWorkspace(
 			existing.workspace == spec.Workspace.WorkspaceID && existing.volume == spec.Workspace.Volume {
 			defer p.host.mu.Unlock()
 
-			// AND HANDED ITS TOKEN AGAIN, as a launch asked again delivers it (#1001).
+			// AND HANDED ITS TOKEN AGAIN, as a launch asked again delivers it (#1001), only
+			// for the repository it was started for.
 			if tok := deliveredToken(spec); tok != nil {
-				existing.token = tok
+				if !strings.EqualFold(tok.Repository, existing.repository) {
+					return nil, fmt.Errorf("simulated: %s is %s's, and was handed a token for %s", spec.Name,
+						existing.repository, tok.Repository)
+				}
+
+				existing.token, existing.tokenVia = tok, tokenByStart
 			}
 
 			return p.render(existing), nil
@@ -481,8 +491,16 @@ func (p *Provider) ResumeWorkspace(
 	}
 
 	if existing, running := p.host.instances[spec.Name]; running && existing.owner == p.owner {
+		// THE SAME CHECKS AS A RENEWAL'S, before a token is handed over: this workspace's
+		// VMM, for its own repository.
 		if tok := deliveredToken(spec); tok != nil {
-			existing.token = tok
+			if existing.workload != provider.WorkloadWorkspace || existing.workspace != spec.Workspace.WorkspaceID ||
+				!strings.EqualFold(tok.Repository, existing.repository) {
+				return nil, fmt.Errorf("simulated: %s is not workspace %s's VMM for %s", spec.Name,
+					spec.Workspace.WorkspaceID, tok.Repository)
+			}
+
+			existing.token, existing.tokenVia = tok, tokenByStart
 		}
 
 		return p.render(existing), nil
@@ -710,28 +728,31 @@ func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance, workspac
 	defer p.host.mu.Unlock()
 
 	r, ok := p.host.instances[instance]
-	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace {
-		return fmt.Errorf("simulated: there is no VMM %s of workspace %s to give a repository token", instance, workspace)
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace ||
+		!strings.EqualFold(r.repository, tok.Repository) {
+		return fmt.Errorf("simulated: there is no VMM %s of workspace %s, for %s, to give a repository token",
+			instance, workspace, tok.Repository)
 	}
 
-	r.token = &tok
+	r.token, r.tokenVia = &tok, tokenByRenewal
 
 	return nil
 }
 
 // RepositoryToken is the repository token the guest of the running VMM of workspace
-// was last handed, and whether one runs and was handed one.
-func (h *Host) RepositoryToken(workspace string) (agentauth.RepositoryToken, bool) {
+// was last handed, whether its start handed it (rather than a renewal), and whether one
+// runs and was handed one.
+func (h *Host) RepositoryToken(workspace string) (agentauth.RepositoryToken, bool, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	for _, r := range h.instances {
 		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace && r.token != nil {
-			return *r.token, true
+			return *r.token, r.tokenVia == tokenByStart, true
 		}
 	}
 
-	return agentauth.RepositoryToken{}, false
+	return agentauth.RepositoryToken{}, false, false
 }
 
 // RestoredReleased reports a resumed instance released once it runs: the simulated

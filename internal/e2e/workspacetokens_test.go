@@ -13,8 +13,10 @@ import (
 )
 
 // guestToken waits until the guest of workspace's running VMM holds a repository token
-// for which accept is true, and answers it.
-func guestToken(t *testing.T, host *simulated.Host, ws string, what string,
+// for which accept is true, handed by a start when byStart and by a renewal otherwise,
+// and answers it: what installed it is part of what is asserted, so a renewal can never
+// stand in for the token a start was to carry.
+func guestToken(t *testing.T, host *simulated.Host, ws string, what string, byStart bool,
 	accept func(agentauth.RepositoryToken) bool,
 ) agentauth.RepositoryToken {
 	t.Helper()
@@ -22,8 +24,8 @@ func guestToken(t *testing.T, host *simulated.Host, ws string, what string,
 	var got agentauth.RepositoryToken
 
 	waitUntil(t, what, func() bool {
-		tok, ok := host.RepositoryToken(ws)
-		if ok && accept(tok) {
+		tok, viaStart, ok := host.RepositoryToken(ws)
+		if ok && viaStart == byStart && accept(tok) {
 			got = tok
 
 			return true
@@ -85,7 +87,7 @@ func TestAWorkspacesTokenReachesItsGuestAndIsRenewed(t *testing.T) {
 	}
 
 	// THE FIRST TOKEN MINTED IS THE ONE THE START CARRIED INTO THE GUEST.
-	first := guestToken(t, host, ws.ID, "the guest to hold the token its start carried",
+	first := guestToken(t, host, ws.ID, "the guest to hold the token its start carried", true,
 		func(tok agentauth.RepositoryToken) bool { return tok.Token.Reveal() == mintedAt(0) })
 
 	if first.Repository != "acme/test" || first.Validate() != nil {
@@ -93,7 +95,7 @@ func TestAWorkspacesTokenReachesItsGuestAndIsRenewed(t *testing.T) {
 	}
 
 	// RENEWED: the second token minted, in the running guest.
-	renewed := guestToken(t, host, ws.ID, "the guest to hold the renewed token",
+	renewed := guestToken(t, host, ws.ID, "the guest to hold the renewed token", false,
 		func(tok agentauth.RepositoryToken) bool { return tok.Token.Reveal() == mintedAt(1) })
 
 	if !renewed.Expiration.After(first.Expiration) {
@@ -134,7 +136,7 @@ func TestAWorkspacesTokenReachesItsGuestAndIsRenewed(t *testing.T) {
 
 	awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
-	resumed := guestToken(t, host, ws.ID, "the resumed guest to hold the token its resume carried",
+	resumed := guestToken(t, host, ws.ID, "the resumed guest to hold the token its resume carried", true,
 		func(tok agentauth.RepositoryToken) bool { return tok.Token.Reveal() == mintedAt(len(given)) })
 
 	if slices.Contains(given, resumed.Token.Reveal()) {

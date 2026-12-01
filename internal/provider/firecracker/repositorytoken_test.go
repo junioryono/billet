@@ -188,6 +188,44 @@ func TestARepositoryTokenReachesOnlyItsOwnWorkspace(t *testing.T) {
 	}
 }
 
+// A LAUNCH THAT PAIRS ONE WORKSPACE'S VMM WITH ANOTHER'S CHECKOUT MAPS NOTHING INTO IT
+// (#1001): the host's record of whose VMM it is is read before the network is opened or
+// any volume is touched, and the VMM, another workspace's, is left running, never ended.
+func TestALaunchNamingAnotherWorkspaceTouchesNothingOfThisOne(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	before := len(patched(vmm))
+	disk := len(h.disk.calledVolumes())
+
+	other := strings.Repeat("e", 32)
+	spec := aTokenSpec(t)
+	spec.Workspace.WorkspaceID, spec.Workspace.Volume = other, workspaceVolumePrefix+other
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); !errors.Is(err, errNotThisWorkspace) {
+		t.Fatalf("a launch naming another workspace on this VMM = %v, want it refused as another's", err)
+	}
+
+	if got := patched(vmm)[before:]; len(got) != 0 {
+		t.Errorf("the other workspace's VMM was sent %v", got)
+	}
+
+	if got := h.disk.calledVolumes()[disk:]; len(got) != 0 {
+		t.Errorf("the store was asked %q for a VMM recorded as another workspace's", got)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Errorf("the other workspace's VMM is found %t (%v), want it left running", found, err)
+	}
+}
+
 // THE SAME GATES AS A MODEL CREDENTIAL'S, through the one merge both go through: a
 // VMM that is not the jail's, a socket another account answers, and an answer that
 // echoes the token, each send nothing or quote nothing.

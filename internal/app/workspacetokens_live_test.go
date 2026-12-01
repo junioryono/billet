@@ -113,8 +113,11 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 			deleted := false
 
 			for _, tok := range slices.Backward(tokens) {
-				if status := githubCall(cleanup, tok, http.MethodDelete,
-					"/repos/"+repo+"/git/refs/heads/"+branch, nil); status == http.StatusNoContent {
+				status := githubCall(cleanup, tok, http.MethodDelete, "/repos/"+repo+"/git/refs/heads/"+branch, nil)
+
+				// 204 deleted it, and 422 is a ref that does not exist: a create whose answer
+				// was lost before it made one.
+				if status == http.StatusNoContent || status == http.StatusUnprocessableEntity {
 					report.Deleted = append(report.Deleted, branch)
 					deleted = true
 
@@ -184,16 +187,14 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 	main := head.Object.SHA
 	stamp := strconv.FormatInt(time.Now().Unix(), 10)
 
+	// A BRANCH IS RESERVED FOR CLEANUP BEFORE IT IS ASKED FOR, so a create whose answer
+	// was lost, and that made the ref, is still deleted.
 	branch := func(tok, suffix string) int {
 		name := "billet-renewal-" + stamp + "-" + suffix
-		status := githubCall(ctx, tok, http.MethodPost, "/repos/"+repo+"/git/refs",
+		branches = append(branches, name)
+
+		return githubCall(ctx, tok, http.MethodPost, "/repos/"+repo+"/git/refs",
 			map[string]string{"ref": "refs/heads/" + name, "sha": main})
-
-		if status == http.StatusCreated {
-			branches = append(branches, name)
-		}
-
-		return status
 	}
 
 	report.FirstWrite = branch(first, "first")
@@ -237,6 +238,13 @@ func TestLiveWorkspaceTokenRenewal(t *testing.T) {
 
 	report.RenewedBeforeExpiry = report.RenewedAt.Before(firstExpires)
 
+	// THE FIRST TOKEN STILL WORKS ONCE ITS RENEWAL IS IN THE GUEST, and before its hour is
+	// out: a renewal revokes nothing, so the 401 measured below is its expiry's.
+	report.FirstAfterRenewal = githubCall(ctx, first, http.MethodGet, "/repos/"+repo, nil)
+	if report.FirstAfterRenewal != http.StatusOK {
+		t.Errorf("the first token, renewed and not yet expired, answered HTTP %d, want 200", report.FirstAfterRenewal)
+	}
+
 	// PAST THE FIRST TOKEN'S HOUR: it is refused, and the renewed one still writes.
 	time.Sleep(time.Until(firstExpires.Add(2 * time.Minute)))
 
@@ -266,6 +274,7 @@ type renewalReport struct {
 	FirstWrite          int       `json:"first_write"`
 	RenewedAt           time.Time `json:"renewed_at"`
 	RenewedBeforeExpiry bool      `json:"renewed_before_expiry"`
+	FirstAfterRenewal   int       `json:"first_after_renewal"`
 	FirstAfterExpiry    int       `json:"first_after_expiry"`
 	RenewedWrite        int       `json:"renewed_write"`
 	MeasuredAt          time.Time `json:"measured_at"`

@@ -391,7 +391,8 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 
 		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
 		// refused before the fork or its view is recorded (#1070).
-		if err := hostSuspends(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout"); err != nil {
+		if err := hostSuspends(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout",
+			WorkspaceRecoveryWireVersion); err != nil {
 			return err
 		}
 
@@ -475,7 +476,7 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 					return err
 				}
 
-				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace"); err != nil {
+				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
 					return err
 				}
 			}
@@ -1017,7 +1018,7 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 
 		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
 		// registered since the request saying it no longer suspends is asked nothing.
-		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace"); err != nil {
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace", WorkspaceWireVersion); err != nil {
 			return err
 		}
 
@@ -1669,7 +1670,7 @@ func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at t
 // closed set is refused, so nothing but a reason is ever kept.
 func (a *Allocator) SetWorkspaceTokenRefusal(ctx context.Context, id string, why workspace.TokenRefusal) error {
 	if why != "" && !why.Valid() {
-		return fmt.Errorf("alloc: %q is not a reason a workspace's token is refused", why)
+		return errors.New("alloc: a workspace's token refusal is one of its closed reasons, and this is none")
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {

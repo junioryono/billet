@@ -609,6 +609,16 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 			a["permissions"] = map[string]any{"contents": "read", "pull_requests": "write"}
 		}, true},
 		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }, false},
+		// A GRANT STATED IS JUDGED BEFORE ANYTHING LEFT OUT (#1001): every repository with
+		// no list says it, and a repository with no id says nothing.
+		{"every repository, its list left out", func(a map[string]any) {
+			a["repository_selection"] = "all"
+			delete(a, "repositories")
+		}, true},
+		{"no repository id", func(a map[string]any) {
+			a["repositories"] = []any{map[string]any{"full_name": "acme/widgets"}}
+		}, false},
+		{"a token no guest could hand git", func(a map[string]any) { a["token"] = mintedTok + " and more" }, false},
 		{"no repository name", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID}}
 		}, false},
@@ -662,6 +672,28 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 				t.Errorf("the refused token was revoked %d times, want once", n)
 			}
 		})
+	}
+}
+
+// A 403 THAT CARRIES A TOKEN AND SAYS NOTHING ELSE IS STILL CLEANED UP (#1001): the
+// token is revoked before the status is read, and the answer stays could-not-tell.
+func TestAReasonless403CarryingATokenIsRevoked(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.mintedRaw, f.mintedStatus = `{"token":"`+mintedTok+`"}`, http.StatusForbidden
+
+	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || !Undecided(err) || errors.Is(err, ErrNoWriteAccess) {
+		t.Errorf("a reasonless 403 carrying a token = %v, want could-not-tell", err)
+	}
+
+	if n := f.revocations.Load(); n != 1 {
+		t.Errorf("the token a reasonless 403 carried was revoked %d times, want once", n)
+	}
+
+	if err != nil && strings.Contains(err.Error(), mintedTok) {
+		t.Errorf("the refusal quotes the token: %v", err)
 	}
 }
 

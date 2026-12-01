@@ -133,9 +133,19 @@ type record struct {
 	// and previewURLs what its guest was told each one's URL is.
 	previews    []uint16
 	previewURLs []provider.PreviewURL
-	// token is the repository token its guest was last handed (#1001), nil for none.
-	token *agentauth.RepositoryToken
+	// token is the repository token its guest was last handed (#1001), nil for none,
+	// tokenVia how it was handed (tokenByStart or tokenByRenewal), and repository the
+	// workspace's, which a token must be for.
+	token      *agentauth.RepositoryToken
+	tokenVia   string
+	repository string
 }
+
+// How a simulated guest was handed its token.
+const (
+	tokenByStart   = "start"
+	tokenByRenewal = "renewal"
+)
 
 // Provider is the simulated backend for one deployment.
 type Provider struct {

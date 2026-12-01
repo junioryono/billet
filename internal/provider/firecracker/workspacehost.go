@@ -256,6 +256,11 @@ func (p *Provider) launchWorkspaceOnce(
 
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
 		spec.Workspace.Deliveries); err != nil {
+		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
+		if errors.Is(err, errNotThisWorkspace) {
+			return nil, err
+		}
+
 		unproved := errors.Is(err, errNeverReleased) || errors.Is(err, errNeverProved)
 
 		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name, unproved); derr != nil {
@@ -275,6 +280,10 @@ func (p *Provider) launchWorkspaceOnce(
 
 	return inst, nil
 }
+
+// errNotThisWorkspace refuses to finish, or end, a VMM the host recorded as another
+// workspace's.
+var errNotThisWorkspace = errors.New("the microVM is recorded as another workspace's")
 
 // errNeverReleased refuses to finish a fork whose release from its hold was never
 // recorded.
@@ -404,6 +413,12 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID
 	switch {
 	case res.Workspace == nil:
 		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
+	case res.Workspace.WorkspaceID != "" && res.Workspace.WorkspaceID != workspaceID:
+		// ANOTHER WORKSPACE'S VMM, BY THE HOST'S OWN RECORD (#1001): asked before its
+		// network is opened or any volume is touched, so a command that pairs one
+		// workspace's compute with another's checkout maps nothing into it.
+		return fmt.Errorf("firecracker: %s is recorded as workspace %s's microVM, not %s: %w", name,
+			bounded(res.Workspace.WorkspaceID), bounded(workspaceID), errNotThisWorkspace)
 	case res.Checkout != "" && res.Checkout != volume:
 		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
 	case res.CheckoutDevice == "" && !res.Released:
