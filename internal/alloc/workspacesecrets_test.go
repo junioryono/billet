@@ -1009,8 +1009,12 @@ func TestAnAccessListRefusesANameOutsideGitHubsLetters(t *testing.T) {
 		Repositories: []SecretRepository{thisRepository}})
 
 	// A NAME PAST GITHUB'S LONGEST, ENDING IN A DIGIT, would spill into the next
-	// record's id; a name at the bound is read back exactly beside the next.
-	long := "acme/" + strings.Repeat("r", secretRepositoryWidth-len("acme/")-1) + "7"
+	// record's id; a name at the bound, GitHub's longest owner and repository, is
+	// read back exactly beside the next.
+	long := strings.Repeat("o", 39) + "/" + strings.Repeat("r", 99) + "7"
+	if len(long) != secretRepositoryWidth {
+		t.Fatalf("the name at the bound is %d characters, not %d", len(long), secretRepositoryWidth)
+	}
 
 	if err := a.SetSecretRepositories(t.Context(), s.ID, PolicySelected,
 		[]SecretRepository{{ID: 4242, Name: long + "1"}, {ID: 4343, Name: "acme/next"}}, "test"); !errors.Is(err,
