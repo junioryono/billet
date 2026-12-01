@@ -287,9 +287,15 @@ type Server struct {
 	// lost is when GitHub last ended each person's access, by GitHub's id: a grant
 	// made, or an approval given, before it is refused, whether or not the ledger
 	// could be written then.
-	lostMu    sync.Mutex
-	lost      map[string]time.Time
-	endedHere map[string]time.Time
+	lostMu sync.Mutex
+	// accountGates are the locks a link of a GitHub account holds from its loss
+	// check through its ledger write, which recording the account's loss takes
+	// too: a loss is recorded before a link's check or after its commit, never
+	// between. A fixed stripe chosen by the id's hash, so they cost nothing per
+	// account; two accounts sharing one only wait on each other.
+	accountGates [64]sync.Mutex
+	lost         map[string]time.Time
+	endedHere    map[string]time.Time
 
 	pendMu        sync.Mutex
 	pendingPeople map[string]pendingEnd

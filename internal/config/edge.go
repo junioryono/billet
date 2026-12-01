@@ -543,8 +543,14 @@ var headersBilletReads = []string{"Authorization", "Connection", "Content-Length
 	"Expect", "Host", "Keep-Alive", "Origin", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "TE",
 	"Trailer", "Transfer-Encoding", "Upgrade", "X-Billet-CSRF",
 	// WHAT THE MCP ENDPOINT READS, which would otherwise be handed the token, and
-	// quote it in a refusal, or be refused for want of the media types it needs.
-	"Accept", "Last-Event-ID", "Mcp-Protocol-Version", "Mcp-Session-Id"}
+	// quote it in a refusal, or be refused for want of the media types it needs;
+	// every Mcp- header besides, by reservedHeaderPrefixes.
+	"Accept", "Last-Event-ID"}
+
+// reservedHeaderPrefixes are the prefixes of every header a proxy's assertion may
+// not be named as, compared without case: the MCP endpoint reads, and quotes in
+// its refusals, any header of its own protocol.
+var reservedHeaderPrefixes = []string{"mcp-"}
 
 // assertionErrors checks where a proxy's assertion is read from: a header that
 // is a token and none the edge reads for itself, and a cookie, if named, that is
@@ -556,7 +562,10 @@ func assertionErrors(where string, a *EdgeAssertion) []error {
 	case !httpToken.MatchString(a.Header):
 		errs = append(errs, fmt.Errorf("%s: assertion.header must be the name of the request header the proxy "+
 			"puts its token in, such as Cf-Access-Jwt-Assertion", where))
-	case slices.ContainsFunc(headersBilletReads, func(h string) bool { return strings.EqualFold(h, a.Header) }):
+	case slices.ContainsFunc(headersBilletReads, func(h string) bool { return strings.EqualFold(h, a.Header) }),
+		slices.ContainsFunc(reservedHeaderPrefixes, func(p string) bool {
+			return strings.HasPrefix(strings.ToLower(a.Header), p)
+		}):
 		errs = append(errs, fmt.Errorf("%s: assertion.header %s is a header the edge reads for itself; name the "+
 			"header the proxy adds", where, a.Header))
 	}

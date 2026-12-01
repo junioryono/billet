@@ -470,7 +470,7 @@ func TestAnUnlinkIsHeldToTheProxyLikeAnyRequest(t *testing.T) {
 	b := r.proxySignIn("tok-ursula")
 	r.linkInLedger(r.sessionIDOf(b))
 
-	victor := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+	victor := r.do(http.MethodPost, "/auth/link/github/remove?account=1001", func(req *http.Request) {
 		both(b, "tok-victor")(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set(webauth.CSRFHeader, b.csrf)
@@ -483,7 +483,7 @@ func TestAnUnlinkIsHeldToTheProxyLikeAnyRequest(t *testing.T) {
 		t.Fatal("another person's token removed the link")
 	}
 
-	past := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+	past := r.do(http.MethodPost, "/auth/link/github/remove?account=1001", func(req *http.Request) {
 		b.send(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set(webauth.CSRFHeader, b.csrf)
@@ -501,7 +501,7 @@ func TestAnUnlinkIsHeldToTheProxyLikeAnyRequest(t *testing.T) {
 		req.Header.Set(webauth.CSRFHeader, b.csrf)
 	}
 	r.proxy.set(func(f *tokenIssuer) { f.err = oidc.ErrUnavailable })
-	if rec := r.do(http.MethodPost, "/auth/link/github/remove", unlink); rec.Code != http.StatusServiceUnavailable {
+	if rec := r.do(http.MethodPost, "/auth/link/github/remove?account=1001", unlink); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("an unlink while the issuer cannot be asked: %d %s; want 503", rec.Code, rec.Body)
 	}
 	if _, ok := r.linkOf("u-1"); !ok {
@@ -509,7 +509,7 @@ func TestAnUnlinkIsHeldToTheProxyLikeAnyRequest(t *testing.T) {
 	}
 
 	r.proxy.set(func(f *tokenIssuer) { f.err = nil })
-	if rec := r.do(http.MethodPost, "/auth/link/github/remove", unlink); rec.Code != http.StatusNoContent {
+	if rec := r.do(http.MethodPost, "/auth/link/github/remove?account=1001", unlink); rec.Code != http.StatusNoContent {
 		t.Errorf("an unlink through the proxy: %d %s; want it done", rec.Code, rec.Body)
 	}
 	if _, ok := r.linkOf("u-1"); ok {
@@ -532,7 +532,7 @@ func TestAnUnconfirmedUnlinkEndsWhatThePersonRan(t *testing.T) {
 	r.store.unlinkAppliedErr = errors.New("the commit's answer was lost")
 	r.store.mu.Unlock()
 
-	rec := r.doForm("/auth/link/github/remove", nil, csrfOf(first))
+	rec := r.doForm("/auth/link/github/remove?account=1001", nil, csrfOf(first))
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "could not be confirmed") {
 		t.Errorf("an unlink whose outcome is unknown: %d %s", rec.Code, rec.Body)
 	}
@@ -837,7 +837,7 @@ func TestAnUnlinkEndsWhatEverySessionOfThePersonRan(t *testing.T) {
 	second := r.proxySignIn("tok-ursula")
 	waiting := r.holdOpen(second)
 
-	if rec := r.doForm("/auth/link/github/remove", nil, csrfOf(first)); rec.Code != http.StatusNoContent {
+	if rec := r.doForm("/auth/link/github/remove?account=1001", nil, csrfOf(first)); rec.Code != http.StatusNoContent {
 		t.Fatalf("unlinking: %d %s", rec.Code, rec.Body)
 	}
 	select {
@@ -961,6 +961,7 @@ func TestAnUnlinkPastItsProxyTokenRemovesNothing(t *testing.T) {
 		"while its form was read": func(r *rig, req *http.Request) {
 			// A FORM, which carries its token in the body the edge must read.
 			req.Header.Del(webauth.CSRFHeader)
+			req.URL.RawQuery = "" // the account is the form's
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			session := r.store.byHash[webauth.Secret(cookieValue(req, "__Host-billet-session")).Hash()].ID
 			req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" +
@@ -983,7 +984,7 @@ func TestAnUnlinkPastItsProxyTokenRemovesNothing(t *testing.T) {
 				f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: r.clock.Now().Add(time.Minute)}
 			})
 
-			rec := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+			rec := r.do(http.MethodPost, "/auth/link/github/remove?account=1001", func(req *http.Request) {
 				both(b, "tok-brief")(req)
 				req.Header.Set("Origin", origin)
 				req.Header.Set(webauth.CSRFHeader, b.csrf)

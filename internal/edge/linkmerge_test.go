@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/junioryono/billet/internal/github"
+	"github.com/junioryono/billet/internal/oidc"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -86,8 +87,8 @@ func TestALinkIsNotWrittenForAnAccountLostMeanwhile(t *testing.T) {
 	select {
 	case rec := <-done:
 		done <- rec // for the cleanup's join
-		if rec.Code != http.StatusServiceUnavailable {
-			t.Errorf("a callback for an account lost meanwhile: %d %s; want 503", rec.Code, rec.Body)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "ended that account's access") {
+			t.Errorf("a callback for an account lost meanwhile: %d %s; want 403", rec.Code, rec.Body)
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the callback never answered")
@@ -227,5 +228,141 @@ func TestConsentIsAGitHubSignInsAlone(t *testing.T) {
 	if rec.Code != http.StatusFound || !cleared(rec) {
 		t.Errorf("consent from a session that ended: %d, cookies %v; want sent to sign in, the cookies cleared",
 			rec.Code, cookiesOf(rec))
+	}
+}
+
+// A GITHUB READ THE PROXY'S TOKEN CUT SHORT FENCES NOBODY: what ended it was the
+// token, not GitHub refusing the account, so the account's GitHub sessions go on.
+func TestALinkReadCutShortByTheProxysTokenFencesNobody(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	person := r.signIn() // octocat (1001), through GitHub
+	b := r.proxySignIn("tok-ursula")
+	r.proxy.set(func(f *tokenIssuer) {
+		f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: time.Now().Add(1500 * time.Millisecond)}
+	})
+	signin, state := r.beginLink(b)
+	r.gh.mu.Lock()
+	r.gh.stall = true
+	r.gh.mu.Unlock()
+
+	if rec := r.finishLink(b, "tok-brief", signin, state); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a callback whose read the token cut short: %d %s; want 401", rec.Code, rec.Body)
+	}
+	r.gh.mu.Lock()
+	r.gh.stall = false
+	r.gh.mu.Unlock()
+	if rec := r.do(http.MethodGet, "/api/v1/who", person.send); rec.Code != http.StatusOK {
+		t.Errorf("the account's GitHub session after a read the proxy's token cut short: %d %s; want it standing",
+			rec.Code, rec.Body)
+	}
+}
+
+// A REMOVAL SENT WITH THE CSRF HEADER names its account too: one sent for octocat
+// after the session relinked to hubot is answered that the link changed, and
+// hubot's link stands.
+func TestAnOldRemovalByTheCSRFHeaderRemovesNoNewerLink(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	id := r.sessionIDOf(b)
+	r.linkInLedger(id)
+	r.linkAs(id, GitHubLink{ID: 2002, Login: "hubot"})
+	r.srv.relinked(accessIssuer, "u-1", GitHubLink{ID: 2002, Login: "hubot"})
+
+	for name, target := range map[string]string{"the old account": "/auth/link/github/remove?account=1001",
+		"no account": "/auth/link/github/remove"} {
+		rec := r.do(http.MethodPost, target, func(req *http.Request) {
+			both(b, "tok-ursula")(req)
+			req.Header.Set("Origin", origin)
+			req.Header.Set(webauth.CSRFHeader, b.csrf)
+		})
+		if want := map[string]int{"the old account": http.StatusConflict,
+			"no account": http.StatusBadRequest}[name]; rec.Code != want {
+			t.Errorf("a removal by the CSRF header naming %s after a relink: %d %s; want %d", name, rec.Code,
+				rec.Body, want)
+		}
+	}
+	if l, ok := r.linkOf("u-1"); !ok || l.ID != 2002 {
+		t.Errorf("the link after = %+v, %v; want hubot's kept", l, ok)
+	}
+}
+
+// A REMOVAL WHOSE FORM CANNOT BE READ removes nothing, though what was read of
+// it before the fault carries a valid token and account.
+func TestARemovalWhoseFormCannotBeReadRemovesNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.linkInLedger(r.sessionIDOf(b))
+	form := r.removeForm(b).Encode() + "&broken=%zz"
+
+	rec := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+		both(b, "tok-ursula")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Body = readCloser(form)
+		req.ContentLength = int64(len(form))
+	})
+	r.store.mu.Lock()
+	asked := r.store.unlinks
+	r.store.mu.Unlock()
+	if rec.Code != http.StatusBadRequest || asked != 0 {
+		t.Errorf("a removal whose form cannot be read: %d %s, %d unlinks asked; want 400, none", rec.Code,
+			rec.Body, asked)
+	}
+	if _, ok := r.linkOf("u-1"); !ok {
+		t.Error("a removal whose form cannot be read removed the link")
+	}
+}
+
+// A LINK HOLDS ITS ACCOUNT'S GATE FROM ITS LOSS CHECK THROUGH ITS WRITE, and
+// recording the account's loss takes the same gate: a loss lands before a link's
+// check, which refuses it, or after its commit, never between.
+func TestALinkAndTheAccountsLossAreOrdered(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	signin, state := r.beginLink(b)
+
+	heldAtWrite := make(chan bool, 1)
+	r.store.mu.Lock()
+	r.store.beforeWrite = func() {
+		gate := r.srv.accountGate("1001")
+		free := gate.TryLock()
+		if free {
+			gate.Unlock()
+		}
+		heldAtWrite <- !free
+	}
+	r.store.mu.Unlock()
+	if rec := r.finishLink(b, "tok-ursula", signin, state); rec.Code != http.StatusSeeOther {
+		t.Fatalf("the link: %d %s", rec.Code, rec.Body)
+	}
+	if !<-heldAtWrite {
+		t.Error("the link's write ran without the account's gate")
+	}
+
+	gate := r.srv.accountGate("1001")
+	gate.Lock()
+	recorded := make(chan struct{})
+	go func() {
+		r.srv.fenceTokensOf("1001")
+		close(recorded)
+	}()
+	select {
+	case <-recorded:
+		t.Error("an account's loss was recorded while a link held its gate")
+	case <-time.After(100 * time.Millisecond):
+	}
+	gate.Unlock()
+	select {
+	case <-recorded:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the account's loss was never recorded once the gate was free")
 	}
 }

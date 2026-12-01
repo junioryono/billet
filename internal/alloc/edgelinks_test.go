@@ -824,4 +824,20 @@ func TestAnUnlinkOfAnAccountNoLongerLinkedRemovesNothing(t *testing.T) {
 	if s := sessionRow(t, a, sessionA); !s.StandsAt(now) {
 		t.Error("an unlink of an account no longer linked ended the session")
 	}
+
+	// A LATE REQUEST IS TOLD IT IS LATE, never which account is linked now: the
+	// mismatch is answered only to a request still vouched for.
+	asked := 0
+	a.now = func() time.Time {
+		asked++
+		if asked == 1 {
+			return now
+		}
+
+		return now.Add(time.Hour)
+	}
+	if _, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, now.Add(time.Minute),
+		1001); !errors.Is(err, ErrLinkTooLate) {
+		t.Errorf("a late unlink of an account no longer linked = %v; want ErrLinkTooLate", err)
+	}
 }

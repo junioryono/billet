@@ -418,7 +418,7 @@ func TestUnlinkingEndsEverySessionOfThePerson(t *testing.T) {
 	r := newProxyRig(t)
 	b := r.proxySignIn("tok-ursula")
 
-	if rec := r.doForm("/auth/link/github/remove", nil, csrfOf(b)); rec.Code != http.StatusNotFound {
+	if rec := r.doForm("/auth/link/github/remove?account=1001", nil, csrfOf(b)); rec.Code != http.StatusNotFound {
 		t.Errorf("unlinking with no link: %d %s", rec.Code, rec.Body)
 	}
 
@@ -428,7 +428,7 @@ func TestUnlinkingEndsEverySessionOfThePerson(t *testing.T) {
 	}
 	other := r.proxySignIn("tok-ursula")
 
-	if rec := r.doForm("/auth/link/github/remove", nil, originOf(b, origin)); rec.Code != http.StatusForbidden {
+	if rec := r.doForm("/auth/link/github/remove?account=1001", nil, originOf(b, origin)); rec.Code != http.StatusForbidden {
 		t.Errorf("unlinking without the session's token: %d %s", rec.Code, rec.Body)
 	}
 
@@ -440,7 +440,7 @@ func TestUnlinkingEndsEverySessionOfThePerson(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if rec := r.doForm("/auth/link/github/remove", nil, csrfOf(other)); rec.Code != http.StatusUnauthorized {
+	if rec := r.doForm("/auth/link/github/remove?account=1001", nil, csrfOf(other)); rec.Code != http.StatusUnauthorized {
 		t.Errorf("unlinking from a session revoked meanwhile: %d %s; want it refused", rec.Code, rec.Body)
 	}
 	r.store.beforeWrite = nil

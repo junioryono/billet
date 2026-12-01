@@ -317,8 +317,19 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	// What a write already admitted meets, the ledger orders: an unknown unlink of
 	// the same session concurrent with it resolves as the unlink, then the link.
 	// NOR FOR AN ACCOUNT WHOSE LOSS OF ACCESS was learnt after this callback began
-	// asking GitHub, by any session.
-	if !s.admitsLink(g) || s.lostSince(strconv.FormatInt(user.ID, 10), proved) {
+	// asking GitHub, by any session: a no, said as one. THE ACCOUNT'S GATE IS HELD
+	// FROM HERE THROUGH THE WRITE, so a loss is recorded before this check or after
+	// the link's commit, never between.
+	gate := s.accountGate(strconv.FormatInt(user.ID, 10))
+	gate.Lock()
+	defer gate.Unlock()
+	if s.lostSince(strconv.FormatInt(user.ID, 10), proved) {
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
+			"GitHub ended that account's access while it was being linked; nothing was linked")
+
+		return
+	}
+	if !s.admitsLink(g) {
 		refuseUnavailable.write(w, s.cookies)
 
 		return
@@ -407,11 +418,23 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 	// form names and its token is bound to, or for the app, which sends its CSRF
 	// header, the one its session counts as. The ledger removes it only while it is
 	// still the link.
-	expect, purpose := row.LinkedID, row.SessionID
+	// NAMED BY THE CALLER ON EITHER PATH (the form's field, or with the CSRF
+	// header a parameter), read once: the account they saw, never the one the
+	// session counts as now, which a relink in another tab may have changed.
+	if err := r.ParseForm(); err != nil {
+		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the removal could not be read")
+
+		return
+	}
+	accounts := r.Form[linkAccountField]
+	if len(accounts) != 1 {
+		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
+			"a removal names the one GitHub account it removes, as `account`")
+
+		return
+	}
+	expect, purpose := accounts[0], row.SessionID
 	if len(r.Header.Values(webauth.CSRFHeader)) == 0 {
-		if err := r.ParseForm(); err == nil {
-			expect = r.PostForm.Get(linkAccountField)
-		}
 		purpose = removePurpose(row.SessionID, expect)
 	}
 	if err := s.checkLinkMutation(r, purpose, csrf); err != nil {

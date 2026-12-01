@@ -9,7 +9,7 @@ The edge is the control plane's listener for browsers and programs: people sign 
 | `GET /auth/github/start`, `/auth/github/callback` | anyone | sign in with the deployment's sign-in GitHub App |
 | `GET /auth/oidc/<name>/start`, `/auth/oidc/<name>/callback` | anyone | sign in through a configured OpenID Connect issuer that has a client; for an issuer with an `assertion`, `start` signs the person in at once from the token the proxy in front of the edge put on the request, and there is no callback |
 | `GET /auth/link/github`, `POST /auth/link/github` | a browser an issuer with `link_github` signed in | the page, and its form, that link the person's GitHub account through the sign-in App; the post needs the public origin in `Origin` and the page's form token or the session's CSRF token in `X-Billet-CSRF`, and comes back through `/auth/github/callback` |
-| `POST /auth/link/github/remove` | the same | remove the person's link, which ends every session of theirs; the same `Origin` and token |
+| `POST /auth/link/github/remove` | the same | remove the person's link, which ends every session of theirs; the same `Origin` and token, and `account`, the GitHub id the caller saw linked: a link that has changed since is answered 409 and kept |
 | `POST /auth/sign-out` | a signed-in browser | end its session; needs the public origin in `Origin` and the session's CSRF token in `X-Billet-CSRF` |
 | `GET /api/v1/session` | a session or a bearer token | who the request is for and which repositories they see |
 | `GET /api/v1/jobs` | a session or a bearer token | the jobs they may see, newest assignment first, narrowed by `repository`, `workflow`, `tier`, `since` and `until`, a page of `limit` (at most 200) at a time, continued by `cursor` |

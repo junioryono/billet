@@ -346,6 +346,11 @@ func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID
 			case err != nil:
 				return err
 			case current.GitHubID != expect:
+				// ANSWERED ONLY TO A REQUEST STILL VOUCHED FOR, as every other answer.
+				if err := stillVouched(a.now(), notAfter, expires); err != nil {
+					return err
+				}
+
 				return ErrGitHubLinkChanged
 			}
 		}

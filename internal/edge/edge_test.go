@@ -145,6 +145,14 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 			return 0, ErrLinkedElsewhere
 		}
 	}
+	// STILL VOUCHED FOR, by a clock read last, as the ledger's transaction ends.
+	if last := m.now(); (!l.NotAfter.IsZero() && !last.Before(l.NotAfter)) || !s.standsAt(last) {
+		if !s.standsAt(last) {
+			return 0, ErrNoSession
+		}
+
+		return 0, ErrLinkTooLate
+	}
 	s.Linked = l.GitHub
 	s.LinkVersion++
 	m.links[[2]string{l.Issuer, l.Subject}] = l.GitHub
@@ -184,6 +192,9 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, 
 	if m.linkErr != nil {
 		return false, 0, m.linkErr
 	}
+	if expect <= 0 {
+		return false, 0, fmt.Errorf("an unlink names the account it removes, not %d", expect)
+	}
 	if !notAfter.IsZero() && !m.now().Before(notAfter) {
 		return false, 0, ErrLinkTooLate
 	}
@@ -194,7 +205,11 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, 
 	}
 	current, ok := m.links[[2]string{issuer, subject}]
 	switch {
-	case ok && expect > 0 && current.ID != expect:
+	case ok && current.ID != expect:
+		if !notAfter.IsZero() && !m.now().Before(notAfter) {
+			return false, 0, ErrLinkTooLate
+		}
+
 		return false, 0, ErrLinkChanged
 	case !ok:
 		// NOTHING TO REMOVE is answered only to a request still vouched for, judged
@@ -204,6 +219,11 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, 
 		}
 
 		return false, 0, nil
+	}
+	if last := m.now(); !notAfter.IsZero() && !last.Before(notAfter) {
+		return false, 0, ErrLinkTooLate
+	} else if !from.standsAt(last) {
+		return false, 0, ErrNoSession
 	}
 	delete(m.links, [2]string{issuer, subject})
 
