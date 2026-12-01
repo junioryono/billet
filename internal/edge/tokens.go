@@ -246,152 +246,26 @@ func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webaut
 	return g, nil
 }
 
-// inflight is the grants of token-authenticated requests still being served,
-// by token id, so the watch can end what a revoked token is running: an attach
-// stream, a long MCP call. A grant is dropped when its request ends.
-type inflight struct {
-	mu     sync.Mutex
-	grants map[string]map[*webauth.Grant]struct{}
-}
-
-func (f *inflight) add(id string, g *webauth.Grant) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if f.grants == nil {
-		f.grants = map[string]map[*webauth.Grant]struct{}{}
-	}
-	if f.grants[id] == nil {
-		f.grants[id] = map[*webauth.Grant]struct{}{}
-	}
-	f.grants[id][g] = struct{}{}
-}
-
-func (f *inflight) remove(id string, g *webauth.Grant) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	delete(f.grants[id], g)
-	if len(f.grants[id]) == 0 {
-		delete(f.grants, id)
-	}
-}
-
-// endPerson ends every in-flight grant of one person's tokens.
-func (f *inflight) endPerson(subjectID string) {
-	f.mu.Lock()
-	var held []*webauth.Grant
-	for id, grants := range f.grants {
-		for g := range grants {
-			if g.Principal.SubjectID == subjectID {
-				held = append(held, g)
-				delete(grants, g)
+// tokenSource is the tokens as a held source: a row that does not stand, or that
+// this process refuses whatever it says (fenced), ends what it authorised.
+func (s *Server) tokenSource() heldSource {
+	return heldSource{what: "token", set: &s.inflight, endedSince: s.opts.Tokens.Store.EndedSince,
+		stands: func(ctx context.Context, id string, now time.Time) (bool, error) {
+			t, err := s.opts.Tokens.Store.ByID(ctx, id)
+			switch {
+			case errors.Is(err, ErrNoToken):
+				return false, nil
+			case err != nil:
+				return false, err
 			}
-		}
-		if len(grants) == 0 {
-			delete(f.grants, id)
-		}
-	}
-	f.mu.Unlock()
 
-	for _, g := range held {
-		g.End()
-	}
+			return t.standsAt(now) && !s.fenced(&t), nil
+		}}
 }
 
-// end ends every in-flight grant of a token.
-func (f *inflight) end(id string) {
-	f.mu.Lock()
-	held := f.grants[id]
-	delete(f.grants, id)
-	f.mu.Unlock()
-
-	for g := range held {
-		g.End()
-	}
-}
-
-// ids is the tokens with a request in flight.
-func (f *inflight) ids() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	out := make([]string, 0, len(f.grants))
-	for id := range f.grants {
-		out = append(out, id)
-	}
-
-	return out
-}
-
-// lookTokens reads the grants ended after the cursor, a page at a time, ending
-// each one's in-flight requests, and answers where the next look starts, as look
-// does for sessions.
-func (s *Server) lookTokens(ctx context.Context, since time.Time, after string, now time.Time) (time.Time, string) {
-	for range watchPages {
-		ended, err := s.opts.Tokens.Store.EndedSince(ctx, since, after, watchBatch)
-		if err != nil {
-			s.opts.Log.Warn("the tokens ended since the last look could not be read", "error", err)
-
-			return since, after
-		}
-
-		for _, e := range ended {
-			s.inflight.end(e.ID)
-			since, after = e.EndedAt, e.ID
-		}
-
-		if len(ended) < watchBatch {
-			return now.Add(-watchOverlap), ""
-		}
-	}
-
-	return since, after
-}
-
-// reconcileTokens reads the row of each token ids names, those with a request in
-// flight, and ends those that no longer stand: an end committed later than the
-// watch's overlap, or stamped by a clock further behind, is still seen. A read
-// that fails ends nothing. It answers the ids its budget left unread, which the
-// next pass reads first, or nil when it read them all.
+// reconcileTokens is reconcileHeld for the tokens.
 func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []string) []string {
-	for i, id := range ids {
-		if ctx.Err() != nil {
-			return ids[i:]
-		}
-
-		// EACH ROW BOUNDED, so one that keeps running long is moved behind the rows
-		// not yet read rather than read first on every pass.
-		row, cancel := context.WithTimeout(ctx, retryCallBudget)
-		t, err := s.opts.Tokens.Store.ByID(row, id)
-		ranLong := err != nil && !errors.Is(err, ErrNoToken) && errors.Is(row.Err(), context.DeadlineExceeded) &&
-			ctx.Err() == nil
-		cancel()
-		if ranLong {
-			// The rows not yet read go first next pass; a row left alone is not
-			// carried, so it never stands between the pass and its end.
-			s.opts.Log.Warn("a token in use took too long to read", "token", id)
-			if i+1 < len(ids) {
-				return append(append([]string(nil), ids[i+1:]...), id)
-			}
-
-			continue
-		}
-
-		switch {
-		case errors.Is(err, ErrNoToken):
-			s.inflight.end(id)
-		case err != nil:
-			if ctx.Err() != nil {
-				return ids[i:]
-			}
-			s.opts.Log.Warn("a token in use could not be read", "token", id, "error", err)
-		case !t.standsAt(now), s.fenced(&t):
-			s.inflight.end(id)
-		}
-	}
-
-	return nil
+	return s.reconcileHeld(ctx, s.tokenSource(), now, ids)
 }
 
 // fenceTokensOf refuses, in this process and from now, every grant of a person

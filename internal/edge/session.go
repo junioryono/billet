@@ -1269,9 +1269,7 @@ func (s *Server) Watch(ctx context.Context) {
 	// THE TOKENS' OWN CURSOR AND RECONCILIATION, never the sessions': a token's
 	// grant is no session, and the sessions' reconciliation ends every held id
 	// that is not a standing session.
-	tSince, tAfter := since, ""
-	tReconciled := reconciled
-	var tPass tokenPass
+	tokens := newHeldPhase(reconciled)
 
 	for {
 		select {
@@ -1301,17 +1299,7 @@ func (s *Server) Watch(ctx context.Context) {
 		if s.tokensOn() {
 			tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
 			s.retryEnds(tick)
-
-			if len(s.inflight.ids()) == 0 {
-				tSince, tAfter, tPass = now.Add(-watchOverlap), "", tokenPass{}
-			} else {
-				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
-				if tPass.underway() || now.Sub(tReconciled) >= reconcileEvery {
-					if tPass.after(s.reconcileTokens(tick, now, tPass.next(s.inflight.ids()))) {
-						tReconciled = s.opts.Now()
-					}
-				}
-			}
+			s.tick(tick, s.tokenSource(), &tokens, now)
 			endTick()
 		}
 
