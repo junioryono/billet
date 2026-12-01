@@ -36,6 +36,8 @@ import (
 var wireTypes = map[string]any{
 	"AdvanceRequest":                AdvanceRequest{},
 	"BindRequest":                   BindRequest{},
+	"BrowserStart":                  BrowserStart{},
+	"BrowserStarted":                BrowserStarted{},
 	"CAResponse":                    CAResponse{},
 	"CacheAuthority":                CacheAuthority{},
 	"CacheAuthorityResponse":        CacheAuthorityResponse{},
@@ -95,6 +97,7 @@ var wireTypes = map[string]any{
 	"GoldenDisk":                    GoldenDisk{},
 	"WorkspaceNetwork":              WorkspaceNetwork{},
 	"WorkspaceDelivery":             WorkspaceDelivery{},
+	"PreviewURL":                    PreviewURL{},
 	"OpenWorkspaceCompute":          OpenWorkspaceCompute{},
 	"OpenWorkspaceComputesResponse": OpenWorkspaceComputesResponse{},
 }
@@ -1184,9 +1187,11 @@ func TestMissingNamesWhatALaterEncodingLost(t *testing.T) {
 // wire encodes, with why. A declaration that is neither here nor in wireTypes
 // fails, so a new body cannot travel unpinned by being declared some other way.
 var notWire = map[string]string{
-	"CommandKind":  "a string the Command struct carries",
-	"StreamKind":   "a string the StreamOpen struct carries",
-	"ChannelClass": "a path segment of the channel route, never a body",
+	"CommandKind":         "a string the Command struct carries",
+	"StreamKind":          "a string the StreamOpen struct carries",
+	"ChannelClass":        "a path segment of the channel route, never a body",
+	"Credential":          "a string WorkspaceDelivery carries by pointer, pinned in its bytes",
+	"WorkspaceDeliveries": "the list WorkspaceCommand carries, pinned in its bytes",
 }
 
 // EVERY EXPORTED TYPE IS CLASSIFIED, AND EVERY PINNED ENTRY IS THE TYPE ITS NAME
@@ -1278,7 +1283,7 @@ func TestEveryTopLevelBodyHasADirection(t *testing.T) {
 	nested := []string{"Range", "TierSpec", "UpgradeSpec", "CacheAuthority", "Job", "LogLine", "LogLineRange",
 		"LogReadResult", "LogReadSpec", "AttachSpec", "WorkspaceCommand", "WorkspaceResult", "WorkspaceCapability",
 		"SnapshotEvidence", "GenerationEvidence", "GoldenDisk", "OpenWorkspaceCompute", "SSHAttachSpec", "MemoryGuard",
-		"WorkspaceNetwork", "WorkspaceDelivery"}
+		"WorkspaceNetwork", "WorkspaceDelivery", "PreviewURL", "BrowserStart", "BrowserStarted"}
 
 	for _, name := range nested {
 		if directionOf(name) != insideOther {

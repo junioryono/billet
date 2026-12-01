@@ -48,7 +48,54 @@ type Session struct {
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	EndedAt     time.Time
+	// Linked is the GitHub account an issuer's subject linked, which the session
+	// carries; zero for none.
+	Linked GitHubLink
+	// ByAssertion says an identity-aware proxy's token made the session, which
+	// is then held to one on every request.
+	ByAssertion bool
+	// LinkVersion counts the changes to the session's link, so of two reads of one
+	// session the newer can be told.
+	LinkVersion int64
 }
+
+// GitHubLink is a GitHub account by GitHub's id and login; the zero value is
+// none.
+type GitHubLink struct {
+	ID    int64
+	Login string
+}
+
+// NewLink is a link to write: the subject of an issuer, the GitHub account
+// GitHub just proved is theirs, and the standing session the proof began from.
+type NewLink struct {
+	Issuer    string
+	Subject   string
+	GitHub    GitHubLink
+	SessionID string
+	// NotAfter, when set, is when the request asking for the link stops being
+	// vouched for: the store refuses, ErrLinkTooLate, a write it would make then or
+	// later.
+	NotAfter time.Time
+}
+
+// ErrLinkChanged is an unlink of an account no longer the one linked.
+var ErrLinkChanged = errors.New("edge: the linked GitHub account is not the one the request names")
+
+// ErrLinkTooLate is a link the store would have written after its request
+// stopped being vouched for.
+var ErrLinkTooLate = errors.New("edge: the request asking for this link is no longer vouched for")
+
+// ErrSessionExpired is a session whose own expiry passed before the store
+// reached it to write it: nothing was written, and the person signs in again.
+var ErrSessionExpired = errors.New("edge: the session would have expired before it was written")
+
+// ErrTooManySessions is a person already holding as many sessions from a proxy's
+// assertion as one may.
+var ErrTooManySessions = errors.New("edge: this person holds as many sessions as one may")
+
+// ErrLinkedElsewhere is a GitHub account another subject of the issuer linked.
+var ErrLinkedElsewhere = errors.New("edge: that GitHub account is linked to another identity at this issuer")
 
 // standsAt says the session authorises requests at now.
 func (s *Session) standsAt(now time.Time) bool {
@@ -68,6 +115,7 @@ type NewSession struct {
 	DisplayName string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
+	ByAssertion bool
 }
 
 // EndedSession is a session that ended, and when.
@@ -80,6 +128,10 @@ type EndedSession struct {
 const (
 	EndSignedOut = "signed_out"
 	EndRevoked   = "revoked"
+	// EndLinkUnconfirmed is a session whose link write may or may not have
+	// committed: it is ended, and the person signs in again to a session whose row
+	// says which.
+	EndLinkUnconfirmed = "link_unconfirmed"
 )
 
 // SessionStore is where sessions are kept: the ledger, in a deployment.
@@ -100,6 +152,23 @@ type SessionStore interface {
 	Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error)
 	// Forget deletes the sessions that expired or ended before before.
 	Forget(ctx context.Context, before time.Time) (int64, error)
+
+	// CreateLinked writes a session an issuer signed in, carrying the GitHub
+	// account its subject linked, read in the same transaction, which it answers
+	// (the zero GitHubLink for none).
+	CreateLinked(ctx context.Context, s NewSession) (GitHubLink, error)
+	// Link links a subject to a GitHub account from the standing session that
+	// proved it, ending the subject's other sessions not carrying it, and
+	// answers how many. ErrLinkedElsewhere for an account another subject holds,
+	// ErrNoSession for a session that no longer stands; nothing is written for
+	// either.
+	Link(ctx context.Context, l NewLink) (int64, error)
+	// Unlink removes a subject's link from their own session and ends every
+	// session of theirs, answering whether there was one and how many sessions
+	// ended; ErrNoSession, with nothing removed, for a session that no longer
+	// stands when the store runs it.
+	Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time, expect int64,
+	) (bool, int64, error)
 }
 
 // GitHub is the sign-in App's user authorisation (*github.UserAuth).
@@ -126,6 +195,19 @@ type Issuer struct {
 	Route    string
 	Verifier Verifier
 	Grant    webauth.Scope
+	// Assertion, when set, is where an identity-aware proxy in front of the edge
+	// puts this issuer's token: the issuer signs people in from it, and holds
+	// each session it made to it on every request (ADR-036).
+	Assertion *AssertionSource
+	// LinkGitHub lets a person this issuer signed in link their GitHub account.
+	LinkGitHub bool
+}
+
+// AssertionSource is the request header a proxy puts its token in, and the
+// cookie read when the header is absent, empty for none.
+type AssertionSource struct {
+	Header string
+	Cookie string
 }
 
 // Options is what the edge is built from.
@@ -151,9 +233,20 @@ type Options struct {
 	// Previews serves workspaces' previews on a domain of their own (ADR-040); nil
 	// serves none.
 	Previews *PreviewOptions
+	// Attach opens a terminal in a person's own running workspace over the edge
+	// (ADR-040); nil serves no attach, which the API answers as a route it has not.
+	Attach AttachSource
 	// Tokens, when set, is the edge's authorisation server and MCP endpoint
 	// (#517); nil serves neither.
 	Tokens *TokenOptions
+	// Applications, when set, accepts applications' keys on the API (#1025); nil
+	// answers one as a bearer token nobody vouches for.
+	Applications *ApplicationOptions
+	// ForgetApplicationKeys forgets keys that ended before a time, whether or not
+	// keys are accepted: an edge whose applications block was taken away still
+	// keeps the ledger's retention of the keys revoked before. Nil, the sweep
+	// forgets through Applications' store when keys are accepted.
+	ForgetApplicationKeys func(ctx context.Context, before time.Time) (int64, error)
 	// Now is the clock; Log where the edge says what it did.
 	Now func() time.Time
 	Log *slog.Logger
@@ -173,20 +266,59 @@ type Server struct {
 
 	mu   sync.Mutex
 	live map[string]*live
-	sf   singleflight.Group
+	// gen counts what this process has invalidated for a session's or a person's
+	// sake (a link, an unlink, a revocation, an end), under mu, and invalidations
+	// names the newest of them: a request that read its session's row before one
+	// that concerns it builds no grant from it.
+	gen           uint64
+	invalidated   map[string]invalidation
+	prunedThrough uint64
+	// invalidatedPruneAt and seenPruneAt are the sizes at which each map is next
+	// pruned: twice what it held after the last prune.
+	invalidatedPruneAt, seenPruneAt int
+	// barred names, under mu, the sessions whose link this process could not
+	// confirm, until when: none is served again by this process, whether or not
+	// its end reached the ledger. A restart forgets them, and reads a row whose
+	// write has long since resolved.
+	barred map[string]time.Time
+	// seen names, under mu, the ended sessions this process has already observed,
+	// and when, so an end is recorded the first time it is seen and never again.
+	seen map[string]time.Time
+	// unsettled names, under mu, the people (subjectKey) a link of whose outcome is
+	// unknown left unsettled, with the sessions whose end is still to be written:
+	// none of their sessions is served until each write the ledger orders behind
+	// such a link succeeds. settleEvery is how often that write is
+	// tried again.
+	unsettled   map[string]map[string]bool
+	settleEvery time.Duration
+	sf          singleflight.Group
 
 	previews previews
+	attaches attaches
 	// codes and devices are the authorisation server's approvals waiting to be
 	// exchanged, and inflight the token grants of requests being served.
 	codes    codeBook
 	devices  deviceBook
 	inflight inflight
+	// keys is the grants held under applications' keys (#1025), which the watch
+	// ends when a key is revoked; touched is when this process last recorded each
+	// key's use, and touching the slots of those writes.
+	keys     inflight
+	touchMu  sync.Mutex
+	touched  map[string]time.Time
+	touching chan struct{}
 	// lost is when GitHub last ended each person's access, by GitHub's id: a grant
 	// made, or an approval given, before it is refused, whether or not the ledger
 	// could be written then.
-	lostMu    sync.Mutex
-	lost      map[string]time.Time
-	endedHere map[string]time.Time
+	lostMu sync.Mutex
+	// accountGates are the locks a link of a GitHub account holds from its loss
+	// check through its ledger write, which recording the account's loss takes
+	// too: a loss is recorded before a link's check or after its commit, never
+	// between. A fixed stripe chosen by the id's hash, so they cost nothing per
+	// account; two accounts sharing one only wait on each other.
+	accountGates [64]sync.Mutex
+	lost         map[string]time.Time
+	endedHere    map[string]time.Time
 
 	pendMu        sync.Mutex
 	pendingPeople map[string]pendingEnd
@@ -212,6 +344,8 @@ func New(base context.Context, o Options) (*Server, error) {
 		return nil, errors.New("edge: previews need a domain, a parse, an origin and a source")
 	case o.Tokens != nil && (o.Tokens.Store == nil || o.Tokens.RefreshLifetime <= 0 || o.GitHub == nil):
 		return nil, errors.New("edge: tokens need a store, a refresh lifetime and GitHub sign-in")
+	case o.Applications != nil && o.Applications.Store == nil:
+		return nil, errors.New("edge: applications' keys need a store")
 	}
 
 	key := make([]byte, 32)
@@ -220,9 +354,13 @@ func New(base context.Context, o Options) (*Server, error) {
 	}
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
+		settleEvery: 2 * time.Second, touched: map[string]time.Time{}, touching: make(chan struct{}, touchesAtOnce),
 		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
 			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
-			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{}}}, nil
+			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{},
+			tickets: map[string]*brokerTicket{}, ticketsInflight: map[string]int{}},
+		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll),
+			recheckWait: attachRecheckWait}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.
@@ -239,11 +377,26 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.Handle("/api/v1/", s.authenticated(s.opts.API, resourceAPI))
 
+	// ATTACH, AHEAD OF THE API, behind its authentication: an upgrade the API's
+	// document cannot describe, decided by the API's own rule (ADR-040).
+	if s.opts.Attach != nil {
+		mux.Handle("/api/v1/workspaces/{id}/attach",
+			s.attachGate(s.authenticated(http.HandlerFunc(s.attach), resourceAPI)))
+	}
+
 	mux.Handle("GET /auth/github/start", approval(s.githubStart))
 	mux.Handle("GET /auth/github/callback", approval(s.githubCallback))
 	mux.Handle("GET /auth/oidc/{name}/start", approval(s.oidcStart))
 	mux.Handle("GET /auth/oidc/{name}/callback", approval(s.oidcCallback))
 	mux.HandleFunc("POST /auth/sign-out", s.signOut)
+
+	// LINKING ONLY WHERE IT CAN HAPPEN: the sign-in App proves the account, and an
+	// issuer must allow it.
+	if s.linksOn() {
+		mux.Handle("GET /auth/link/github", postsItself(s.linkPage))
+		mux.Handle("POST /auth/link/github", postsItself(s.linkStart))
+		mux.Handle("POST /auth/link/github/remove", postsItself(s.unlink))
+	}
 
 	// THE AUTHORISATION SERVER AND MCP ONLY WHEN ASKED FOR (server.edge.tokens):
 	// their anonymous routes never appear on an edge that did not configure them.
@@ -278,6 +431,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	mux.HandleFunc("GET /previews/authorize", s.previewAuthorize)
+	mux.HandleFunc("GET "+BrokerCallbackPath, s.brokerCallback)
 
 	guarded := s.guarded(mux)
 
@@ -295,7 +449,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 // maxRequestBody bounds what the edge reads of a request: none of its routes
-// takes more than a small form.
+// takes more than a small form, but the few the API says read more
+// (api.BodyLimit: a workspace secret's value).
 const maxRequestBody = 64 << 10
 
 // guarded is every response's headers and every request's bound.
@@ -312,7 +467,12 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 		if s.opts.Secure {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
+		limit := int64(maxRequestBody)
+		if n := api.BodyLimit(r.Method, r.URL.EscapedPath()); n > limit {
+			limit = n
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 
 		next.ServeHTTP(w, r)
 	})
@@ -329,9 +489,19 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 // keeps its handle on it.
 func approval(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
+		w.Header().Set("Cross-Origin-Opener-Policy", "unsafe-none")
+
+		postsItself(next).ServeHTTP(w, r)
+	})
+}
+
+// postsItself is a page whose own form posts back to the edge, and the post: it
+// sends its own origin, as approval does, but keeps the edge's opener policy,
+// since no client opens it in a popup to keep a handle on (a GitHub link's pages,
+// whose removal is person-wide).
+func postsItself(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Referrer-Policy", "same-origin")
 
 		next(w, r)
 	})

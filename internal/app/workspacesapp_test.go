@@ -21,7 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
@@ -46,6 +45,15 @@ func (grantedAccess) ProveNewOwner(context.Context, string, string, string) (all
 }
 
 func (grantedAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) error { return nil }
+
+// grantedToken is the token grantedAccess mints: an hour, for the workspace's repository.
+const grantedToken = "ghs_granted-token"
+
+func (grantedAccess) Mint(_ context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
+	return github.NewRepositoryToken(grantedToken, time.Now().Add(time.Hour), ws.RepositoryID, ws.Repository), nil
+}
+
+func (grantedAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
 
 // writeTestKey writes an App key the validating reader accepts.
 func writeTestKey(t *testing.T) string {
@@ -304,15 +312,8 @@ func TestAMintedTokenBecomesTheGuestsDocumentAndIsRevokedWithoutTheKey(t *testin
 		t.Errorf("the proof's token was minted %d times for two mints, want once", n)
 	}
 
-	doc, err := GuestRepositoryToken(tok).Document()
-	if err != nil {
-		t.Fatalf("Document: %v", err)
-	}
-
-	back, err := agentauth.ParseRepositoryToken(doc)
-	if err != nil || back.Token.Reveal() != "ghs_minted" || back.Repository != "acme/web" ||
-		!back.Expiration.Equal(tok.ExpiresAt()) {
-		t.Errorf("the guest would read %s, %v", back, err)
+	if tok.Bearer() != "ghs_minted" || tok.Repository != "acme/web" || tok.RepositoryID != 7777 {
+		t.Errorf("the mint answered %s", tok)
 	}
 
 	// A WORKSPACE RECORDED WITHOUT ITS IDS IS MINTED NOTHING.
@@ -435,6 +436,14 @@ func (r *recordingAccess) ProveOwner(_ context.Context, repository string, owner
 		strconv.FormatInt(owner.Organisation, 10) + " " + strconv.FormatInt(owner.Repository, 10))
 }
 
+// Mint grants as grantedAccess does, recording nothing: these tests are about the
+// proofs before anything is recorded.
+func (r *recordingAccess) Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error) {
+	return grantedAccess{}.Mint(ctx, ws)
+}
+
+func (r *recordingAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
+
 // A CREATE AND A FORK ARE EACH PROVED BEFORE ANYTHING IS RECORDED: the create by the
 // logins it names, which the workspace then records as ids, and the fork by those
 // ids; a refusal of either records nothing.
@@ -505,7 +514,7 @@ func TestAProofHoldsNoWriterSlot(t *testing.T) {
 	go func() {
 		_, err := a.RegisterNode(context.WithoutCancel(t.Context()), alloc.NodeRegistration{
 			Name: "beside", Provider: config.ProviderFirecracker, VCPU: 2, Memory: 4 * config.GiB,
-			WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceNetwork, WireVersion: nodeapi.VersionWorkspaceNetwork,
+			WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionStartOnStore, WireVersion: nodeapi.VersionStartOnStore,
 		})
 		wrote <- err
 	}()
@@ -521,4 +530,38 @@ func TestAProofHoldsNoWriterSlot(t *testing.T) {
 
 	close(access.release)
 	<-done
+}
+
+// THE REAL ACCESS GIVES A STARTING WORKSPACE ITS TOKEN, AND TAKES IT BACK FROM AN OWNER
+// GITHUB SAYS MAY ONLY READ (#1001): the launch carries what the workspaces App minted,
+// and a renewal that GitHub's proof refuses revokes the token in the guest, through
+// GitHub, and records why the workspace runs on without one.
+func TestTheRealAccessGivesAndTakesBackTheToken(t *testing.T) {
+	gh := githubForWorkspaces(t, "write")
+
+	clock := &tokenClock{t: time.Now()}
+	ctl, a, wire := controllerOver(t, workspacectl.WithWriteAccess(NewWorkspaceAccess(workspacesConfig(writeTestKey(t)))),
+		workspacectl.WithClock(clock.now))
+
+	ws := runningWorkspace(t, ctl, a)
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceLaunch); !slices.Equal(got, []string{"ghs_minted"}) {
+		t.Fatalf("the launch carried %q, want the token the workspaces App minted", got)
+	}
+
+	gh.permission.Store("read")
+	clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Minute)
+	passes(t, ctl, 1)
+
+	if n := gh.revocations.Load(); n != 1 {
+		t.Errorf("GitHub was asked to revoke %d tokens, want the one in the guest", n)
+	}
+
+	if why := tokenRefusalOf(t, a, ws.ID); why != workspace.TokenNoWriteAccess {
+		t.Errorf("the workspace says %q, want that its owner may not write", why)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != 0 {
+		t.Errorf("an owner who may only read was delivered %d tokens", n)
+	}
 }

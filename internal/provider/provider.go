@@ -229,8 +229,12 @@ type Spec struct {
 	// Workload is what this spec runs: a job, the zero value, a golden's build, or a
 	// workspace's VMM.
 	Workload Workload
-	// Workspace is what a WorkloadWorkspace spec's VMM runs, and nil for any other.
+	// Workspace is what a WorkloadWorkspace spec's VMM runs, and the namespace a
+	// WorkloadBrowser spec's runs in (with no volume and no preview port); nil for any
+	// other.
 	Workspace *WorkspaceSpec
+	// Browser is the session a WorkloadBrowser spec's VMM runs, and nil for any other.
+	Browser *BrowserSpec
 
 	// JITConfig is the single-use runner registration.
 	//

@@ -21,6 +21,7 @@
 package nodeapi
 
 import (
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -186,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 59
+	Version = 66
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -781,13 +782,104 @@ const (
 	// writes "release". A node below it releases a fork still holding its golden's
 	// machine id, keys and random state.
 	//
-	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume, each a restore of
-	// a golden, go only to a process at this version (the pending command's minWire),
-	// and a workspace is placed only on a host registered at it
-	// (alloc.WorkspaceWireVersion, which a test holds equal). Nothing on the wire changes
-	// shape; what changes is what a node does with a restore. A golden build, which
-	// boots, is unchanged. MinVersion does not move.
+	// REFUSED, NEVER REPORTED: a workspace's stream goes only to a process at this
+	// version, and its launch, fork and resume, each a restore of a golden, only to one
+	// at VersionHeldNetwork, above it. Nothing on the wire changes shape; what changes is
+	// what a node does with a restore. A golden build, which boots, is unchanged.
+	// MinVersion does not move.
 	VersionRestoreBarrier = 59
+
+	// VersionWorkspaceSuspends is the version from which a registration says whether its
+	// node suspends a workspace (WorkspaceCapability.Suspends, #1070): a provider that
+	// suspends, resumes, takes views and forks, and answers whether a resumed fork was
+	// released (provider.WorkspaceSuspender).
+	//
+	// REFUSED BY ITS ABSENCE, NEVER GUESSED: a capability from a pairing below it says
+	// nothing of suspending, so the plane drops the field and the node is taken to
+	// suspend nothing, and a suspend, a fork or a resume is placed on no such host
+	// (alloc). An older plane refuses a registration naming the field (strict decoding),
+	// so a fleet upgrades its server first. MinVersion does not move.
+	VersionWorkspaceSuspends = 60
+
+	// VersionHeldNetwork is the version from which a node holds a workspace's fork inside
+	// its namespace until the fork is proved unique and released (#1070): the
+	// namespace's rules let nothing out, its resolver included, until the release is
+	// recorded, and a recovery puts them back as the record says. A node below it, at
+	// the restore barrier's wire, lets the golden's resumed services out for the
+	// seconds the barrier takes.
+	//
+	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume go only to a
+	// process at this version (the pending command's minWire), and a workspace is
+	// placed only on a host registered at it (alloc.WorkspaceWireVersion, which a test
+	// holds equal). Nothing on the wire changes shape. MinVersion does not move.
+	VersionHeldNetwork = 61
+
+	// VersionWorkspaceStore is the version from which a workspace's start and discard
+	// name the store its checkout is in (WorkspaceCommand.Store, #1085), and a node on
+	// another refuses them rather than claim the checkout in one store or answer it gone
+	// from another; and from which a Firecracker node records the chroot base it runs
+	// under and refuses to start under another while that one holds a microVM, so its
+	// answer that a workspace's VMM is gone is a proof.
+	//
+	// REFUSED, NEVER REPORTED: the plane sends a workspace's launch, fork, resume,
+	// destroy and discard only to a process at this version, and a workspace is placed
+	// only on a host registered at it (alloc.WorkspaceWireVersion, which a test holds
+	// equal). MinVersion does not move.
+	VersionWorkspaceStore = 62
+
+	// VersionPreviewURLs is the version from which a workspace's network names each
+	// preview port's URL as a browser opens it (WorkspaceNetwork.Previews, #511), which
+	// the node puts in the guest's metadata so its application can name its own origin.
+	//
+	// REPORTED, NEVER REFUSED: a node below it decodes its command leniently and ignores
+	// the field, and its guest is told no URLs, which an application learns from its own
+	// requests instead. Nothing else on the wire changes shape. MinVersion does not move.
+	VersionPreviewURLs = 63
+
+	// VersionStartOnStore is the version from which a workspace's start refused because
+	// its node is on another store, or cannot say which, answers that it cannot tell, or
+	// that its VMM is gone with the checkout kept when no instance is there, and never
+	// that nothing started (#1085): a node at VersionWorkspaceStore answered nothing
+	// started, and a create asked again after an earlier attempt had attached the
+	// checkout was failed and its checkout discarded.
+	//
+	// REFUSED, NEVER REPORTED: a workspace's launch, fork and resume go only to a process
+	// at this version, and a node below it is refused on a host holding a workspace's VMM
+	// (alloc.WorkspaceRecoveryWireVersion, which a test holds equal). Nothing on the wire
+	// changes shape. MinVersion does not move.
+	VersionStartOnStore = 64
+
+	// VersionRepositoryToken is the version from which a workspace's launch, fork and
+	// resume may carry its repository token as a delivery (WorkspaceDelivery of kind
+	// DeliveryRepositoryToken, #1001), which the node merges into the guest's metadata
+	// only once the fork is recorded proved unique and released, and from which the plane
+	// sends CommandWorkspaceDeliver, the renewal of that token in a running workspace.
+	//
+	// REFUSED, NEVER REPORTED: an older node refuses every delivery when it takes the
+	// command, so a workspace started there would never be given a token, and could never
+	// be given one later. So every launch, fork, resume and deliver of a workspace goes
+	// only to a process at this version (the pending command's minWire), token or not,
+	// and a workspace is placed only on a host registered at it (alloc.WorkspaceWireVersion,
+	// which a test holds equal), while a node at VersionStartOnStore still registers on a
+	// host holding one (alloc.WorkspaceRecoveryWireVersion). MinVersion does not move.
+	VersionRepositoryToken = 65
+
+	// VersionBrowserSessions is the version from which a node runs an application's
+	// browser session (#1022): a fork of a browser golden in a network namespace of its
+	// own, whose guest engine (#1021, ADR-042) the node starts over vsock
+	// (CommandBrowserLaunch, WorkspaceCommand.Browser), and whose CDP and live view the
+	// plane opens as relay streams (StreamBrowserCDP on the interactive channel,
+	// StreamBrowserView and StreamBrowserInput on the bulk channel, which a node dials
+	// from this version). A registration may say it runs them
+	// (WorkspaceCapability.Browsers).
+	//
+	// REFUSED, NEVER REPORTED: an older node would decode a browser launch leniently,
+	// ignore its Browser and start nothing it could answer for, and would refuse the
+	// browser kinds by StreamUnknownKind; so the plane sends a browser launch, and opens a
+	// browser stream, only to a process at this version, and an older plane refuses a
+	// registration naming Browsers (strict decoding), so a fleet upgrades its server
+	// first. MinVersion does not move.
+	VersionBrowserSessions = 66
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -1190,6 +1282,13 @@ type Command struct {
 
 	// Workspace is what a workspace or golden command asks (VersionWorkspaces).
 	Workspace *WorkspaceCommand `json:"workspace,omitempty"`
+}
+
+// LogValue renders a command by its id and kind alone: slog's JSON handler encodes a
+// struct with encoding/json, which writes every credential a command carries (an
+// attach's stream token, a workspace's repository token) as the wire does.
+func (c Command) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("id", c.ID), slog.String("kind", string(c.Kind)))
 }
 
 // AttachSpec names a lease's guest, and the stream to carry it on: a name and a single-use token,

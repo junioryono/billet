@@ -105,4 +105,10 @@ var pgMigrationsAreFrozen = map[int]struct{ Name, Sum string }{
 	90: {"sealing", "3fe240fe3ca2942734aad36244064437149874ab5445b2039dfab65a9b708445"},
 	91: {"workspace_network", "7352b6adfd72a5141cc07ff4e8d4ece8ef4bc15594419dbda5a94a3dbc1dad2a"},
 	92: {"edge_tokens", "cb858444612f23fac77bf744bb98e3bf8c798b5167e90afe24357bdc7d7d1466"},
+	93: {"edge_github_links", "54db809522f0970c37a266b1345fbb7fb50e495a07f74f1b9b99862d09e91b21"},
+	94: {"workspace_suspends", "1ff10cdf23a3760d203a8cf88ed25d4e7a2d40b9133d182ecdbef7d212ec2a6d"},
+	95: {"workspace_secrets", "8ffe24152c2c5a2a57019532c4a7bffd03683cc00b53525b9784d5bd54015475"},
+	96: {"workspace_destroy_proofs", "58d03cb4a3f2b061c5c6ae7740aadc11d0849e5fe9236a6fcb53ff22ba401508"},
+	97: {"workspace_token_refusal", "7fac5cf7ddb10bda6aa1345baf35f69013476c7cfc9c906b448d5666332c111d"},
+	98: {"applications", "d4836461b69af3535277dbae6db26029fc7cbf77ad3d3fd535b95fab928f1c81"},
 }

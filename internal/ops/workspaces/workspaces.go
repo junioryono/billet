@@ -44,12 +44,16 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		return resume(ctx, env, args[1:])
 	case "force-gone":
 		return forceGone(ctx, env, args[1:])
+	case "forget-store":
+		return forgetStore(ctx, env, args[1:])
 	case "goldens":
 		return goldens(ctx, env, args[1:])
+	case "secrets":
+		return secrets(ctx, env, args[1:])
 	}
 
-	return fmt.Errorf("unknown workspaces command %q; try ls, show, suspend, resume, destroy, force-gone "+
-		"or goldens", args[0])
+	return fmt.Errorf("unknown workspaces command %q; try ls, show, suspend, resume, destroy, force-gone, "+
+		"forget-store, goldens or secrets", args[0])
 }
 
 func list(ctx context.Context, env cli.Env, args []string) error {
@@ -84,7 +88,7 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 	for idx := range list {
 		ws := &list[idx]
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", ws.ID, ws.Name, ws.Organisation+"/"+ws.Owner,
-			ws.Repository, ws.State, dash(string(ws.Request)), dash(ws.CurrentCompute), dash(ws.IdleWarnedAt))
+			ws.Repository, ws.ShownState(), dash(string(ws.Request)), dash(ws.CurrentCompute), dash(ws.IdleWarnedAt))
 	}
 
 	return w.Flush()
@@ -130,7 +134,11 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 	fmt.Fprintf(out, "  owner:       %s in %s\n", ws.Owner, ws.Organisation)
 	fmt.Fprintf(out, "  repository:  %s\n", ws.Repository)
 	fmt.Fprintf(out, "  golden:      %s\n", ws.GoldenID)
-	fmt.Fprintf(out, "  state:       %s\n", ws.State)
+	fmt.Fprintf(out, "  state:       %s\n", ws.ShownState())
+
+	if storage := ws.DestroyProof.Describe(); storage != "" {
+		fmt.Fprintf(out, "  storage:     %s\n", storage)
+	}
 
 	if ws.Request != workspace.RequestNone {
 		fmt.Fprintf(out, "  request:     %s, by %s at %s\n", ws.Request, ws.RequestedBy, ws.RequestedAt)
@@ -138,6 +146,10 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 
 	if ws.Recovery != "" {
 		fmt.Fprintf(out, "  recovery:    %s\n", ws.Recovery)
+	}
+
+	if why := ws.TokenRefusal.Describe(); why != "" {
+		fmt.Fprintf(out, "  repository token: none: %s\n", why)
 	}
 
 	if ws.ForkedFrom != "" {
@@ -154,12 +166,12 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 		fmt.Fprintln(out, "\nCompute leases:")
 
 		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(w, "  COMPUTE\tNODE\tVCPU\tMEMORY\tPHASE\tPROOF\tCREATED")
+		fmt.Fprintln(w, "  COMPUTE\tNODE\tSTORE\tVCPU\tMEMORY\tPHASE\tPROOF\tCREATED")
 
 		for idx := range computes {
 			c := &computes[idx]
-			fmt.Fprintf(w, "  %s\t%s\t%d\t%s\t%s\t%s\t%s\n", c.ID, c.Node, c.VCPU, c.Memory, c.Phase,
-				dash(string(c.GoneProof)), c.CreatedAt)
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", c.ID, c.Node, dash(c.StoreID), c.VCPU, c.Memory,
+				c.Phase, dash(string(c.GoneProof)), c.CreatedAt)
 		}
 
 		_ = w.Flush()
@@ -269,6 +281,56 @@ func forceGone(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	fmt.Fprintf(env.Stdout, "Released compute %s on %s on your assertion that it is gone.\n", c.ID, c.Node)
+
+	return nil
+}
+
+// forgetStore records an operator's acknowledgement that a store is gone for good
+// (#1085): destroys waiting only on a discard in it then settle without one, shown as
+// store_lost, never destroyed. Refused while any host not decommissioned registers the
+// store; a registration naming it ends the acknowledgement.
+func forgetStore(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet workspaces forget-store", env.Stdout)
+	cfgPath := cli.AddConfigFlag(fs)
+	by := fs.String("by", "", "the operator acknowledging it, recorded with it (required)")
+	reason := fs.String("reason", "", "why the store is gone for good, recorded with it (required)")
+
+	const usage = `billet workspaces forget-store <store> --by NAME --reason "..."`
+
+	var store string
+
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		store, args = args[0], args[1:]
+	}
+
+	if err := cli.Parse(fs, args); err != nil {
+		return err
+	}
+
+	if store == "" && fs.NArg() == 1 {
+		store = fs.Arg(0)
+	} else if fs.NArg() > 0 || store == "" {
+		return fmt.Errorf("usage: %s", usage)
+	}
+
+	if strings.TrimSpace(*by) == "" || strings.TrimSpace(*reason) == "" {
+		return fmt.Errorf("an acknowledgement that a store is lost names who and why: %s", usage)
+	}
+
+	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
+	if err != nil {
+		return err
+	}
+	defer closeDB()
+
+	ack, err := a.AcknowledgeLostStore(ctx, store, operatorName(*by), *reason)
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(env.Stdout, "Recorded store %s as lost (%s), on your acknowledgement. A workspace destroy waiting "+
+		"only on a discard there now ends without it, shown as %s; a host registering the store ends this.\n",
+		ack.Store, ack.ID, workspace.StoreLostState)
 
 	return nil
 }

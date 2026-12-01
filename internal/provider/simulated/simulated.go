@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -103,6 +104,17 @@ type Host struct {
 	views       map[string]map[string]string
 	// serving is what each guest's ports answer (relay.go).
 	serving map[guestKey]Serve
+	// installed is every repository token a guest was handed, oldest first, so what a
+	// start carried can be read after a renewal replaced it (#1001).
+	installed []InstalledToken
+}
+
+// InstalledToken is one repository token a workspace's guest was handed, and whether its
+// start handed it, rather than a renewal.
+type InstalledToken struct {
+	Workspace string
+	Token     agentauth.RepositoryToken
+	ByStart   bool
 }
 
 // NewHost builds an empty host.
@@ -128,9 +140,23 @@ type record struct {
 	workspace, volume string
 	// image is what it booted, which its host's fingerprint is for.
 	image string
-	// previews are a workspace VMM's preview ports, the only ones DialWorkspace reaches.
-	previews []uint16
+	// previews are a workspace VMM's preview ports, the only ones DialWorkspace reaches,
+	// and previewURLs what its guest was told each one's URL is.
+	previews    []uint16
+	previewURLs []provider.PreviewURL
+	// token is the repository token its guest was last handed (#1001), nil for none,
+	// tokenVia how it was handed (tokenByStart or tokenByRenewal), and repository the
+	// workspace's, which a token must be for.
+	token      *agentauth.RepositoryToken
+	tokenVia   string
+	repository string
 }
+
+// How a simulated guest was handed its token.
+const (
+	tokenByStart   = "start"
+	tokenByRenewal = "renewal"
+)
 
 // Provider is the simulated backend for one deployment.
 type Provider struct {

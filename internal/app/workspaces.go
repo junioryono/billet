@@ -37,6 +37,11 @@ func newWorkspaceController(cfg *config.Config, a *alloc.Allocator, plane *nodep
 		opts = append(opts, workspacectl.WithWriteAccess(NewWorkspaceAccess(cfg)))
 	}
 
+	// EACH PREVIEW'S URL, as the edge spells it, which a workspace's guest is told.
+	if cfg.Server != nil && cfg.Server.Edge != nil && cfg.Server.Edge.Previews != nil {
+		opts = append(opts, workspacectl.WithPreviewOrigins(cfg.Server.Edge.PreviewOrigin))
+	}
+
 	opts = append(opts, steering...)
 
 	return workspacectl.New(a, plane, block, deployment, slog.Default(), opts...)
@@ -118,7 +123,23 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 		}
 	}
 
-	if !c.Builds && !c.Runs {
+	// SUSPENDING IS THE INTERFACE, AND NOTHING ELSE SAYS IT (#1070): a provider that
+	// suspends answers whether a resumed fork was released too, which that interface
+	// carries, so no backend says it suspends without it.
+	_, suspends := p.(provider.WorkspaceSuspender)
+	c.Suspends = c.Runs && suspends
+
+	// A BROWSER SESSION IS A RESTORE OF A GOLDEN THIS HOST CAN FINGERPRINT, in a
+	// namespace its network can make now (#1022).
+	if host, ok := p.(provider.BrowserHost); ok {
+		if err := host.BrowserReady(ctx); err != nil {
+			log.Info("this node runs no browser session yet", "reason", err)
+		} else {
+			c.Browsers = fingerprints
+		}
+	}
+
+	if !c.Builds && !c.Runs && !c.Browsers {
 		return nil
 	}
 

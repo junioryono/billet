@@ -16,6 +16,9 @@ type ErrorResponse struct {
 type ErrorBody struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// Quota names the quota that refused a request answered 429 quota_exceeded:
+	// contexts, concurrent_sessions or sessions_per_minute. Absent otherwise.
+	Quota string `json:"quota,omitempty"`
 }
 
 // The codes a refusal carries.
@@ -25,8 +28,10 @@ const (
 	CodeSignInAgain      = "sign_in_again"
 	CodeForbidden        = "forbidden"
 	CodeNotFound         = "not_found"
+	CodeTooManySessions  = "too_many_sessions"
 	CodeUnavailable      = "unavailable"
 	CodeMethodNotAllowed = "method_not_allowed"
+	CodeTooManyRequests  = "too_many_requests"
 )
 
 // WriteError writes one refusal.

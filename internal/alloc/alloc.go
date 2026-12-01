@@ -32,6 +32,7 @@ import (
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/version"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // querier is state.Querier under a local name.
@@ -150,6 +151,12 @@ var (
 	// ErrPoolHostReleased means a node registered under a pool order whose host is sealed,
 	// released or gone (ADR-030). Nothing on the node resolves it, so it is a refusal.
 	ErrPoolHostReleased = errors.New("alloc: that pool host was released")
+	// ErrWorkspacesHeld means a node registered below the wire that knows workspaces
+	// (WorkspacesWireVersion) on a host the ledger charges workspace computes to (#1070):
+	// such a node knows no workspace VMM from an orphan, and would sweep it. Nothing on
+	// that node resolves it, so it is a refusal; upgrading it, or ending the workspaces
+	// there first, does.
+	ErrWorkspacesHeld = errors.New("alloc: the host holds workspaces, and this node's billet does not know them")
 )
 
 // Limits is the global ceiling the allocator escrows against.
@@ -2290,6 +2297,10 @@ type NodeRegistration struct {
 	RunsWorkspaces bool
 	BuildsGoldens  bool
 	GoldenStore    string
+	// SuspendsWorkspaces is what the node said about suspending a workspace, taking a
+	// view of one and forking one (nodeapi.VersionWorkspaceSuspends): a suspend, a fork or
+	// a resume is placed only on a host that said it.
+	SuspendsWorkspaces bool
 }
 
 // droppedArchitectures is what a non-empty report leaves out of the recorded list,
@@ -2494,6 +2505,40 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		// THE ZERO ROW IS THE FIRST-REGISTRATION CASE, and reading the fields
 		// unconditionally is safe for exactly that reason: on sql.ErrNoRows every
 		// one of them is empty, which is what "nothing to contradict" looks like.
+		// A NODE BELOW THE WIRE A COMPUTE ON ITS HOST NEEDS is refused before anything is
+		// written (#1070): below the wire that knows workspaces it would recover any of
+		// their VMMs as orphans, and below the held network's it would recover a
+		// workspace's unproved fork with its namespace open. A golden build boots, and
+		// holds its host only to the first.
+		if reg.WireVersion < WorkspaceRecoveryWireVersion {
+			held, err := q.ListOpenWorkspaceComputeIDsOn(ctx, name)
+			if err != nil {
+				return fmt.Errorf("alloc: list the workspace computes on %s: %w", name, err)
+			}
+
+			needs, floor := 0, WorkspacesWireVersion
+
+			for i := range held {
+				// A PLACED ONE WAS NEVER ASKED OF THIS HOST, and its start goes only to a
+				// process at the floor, so there is nothing of it to recover.
+				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace &&
+					workspace.Phase(held[i].Phase) != workspace.PhasePlaced
+				if workspaceVMM {
+					floor = WorkspaceRecoveryWireVersion
+				}
+
+				if reg.WireVersion < WorkspacesWireVersion || workspaceVMM {
+					needs++
+				}
+			}
+
+			if needs > 0 {
+				return fmt.Errorf("%w: node %s registers at wire %d, below %d, and its host holds %d workspace "+
+					"computes that need it; upgrade its billet, or end the workspaces there first", ErrWorkspacesHeld,
+					name, reg.WireVersion, floor, needs)
+			}
+		}
+
 		existing, err := q.ReadNodeRegistration(ctx, name)
 		current, currentSite := existing.Provider, existing.Site
 		currentShapes, currentFleet := existing.Ec2Shapes, existing.CodebuildFleet
@@ -2829,8 +2874,21 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		if err := q.RecordNodeWorkspaceCapability(ctx, ledgerdb.RecordNodeWorkspaceCapabilityParams{
 			Name: name, RunsWorkspaces: boolInt(reg.RunsWorkspaces), BuildsGoldens: boolInt(reg.BuildsGoldens),
 			GoldenStore: strings.TrimSpace(reg.GoldenStore),
+			SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces && reg.RunsWorkspaces &&
+				reg.WireVersion >= SuspendsWireVersion),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
+		}
+
+		// A STORE A HOST REGISTERS IS NOT LOST, whatever was acknowledged of it before
+		// (#1085): its open acknowledgement ends here, so it never settles a checkout made
+		// since it came back.
+		if store := strings.TrimSpace(reg.GoldenStore); store != "" {
+			if _, err := q.EndLostWorkspaceStores(ctx, ledgerdb.EndLostWorkspaceStoresParams{
+				StoreID: store, EndedAt: ts(a.now()), EndedBy: "registration of node " + name,
+			}); err != nil {
+				return fmt.Errorf("alloc: end what was acknowledged lost of store %s: %w", store, err)
+			}
 		}
 
 		epoch = registered

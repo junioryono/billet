@@ -332,7 +332,12 @@ func restoredSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a
 		later = "`billet sealing key import --from " + archive.Path + "`"
 	}
 
-	keys, behind, err := app.PeekSealingKeys(ctx, cfg)
+	keys, dangling, behind, err := app.PeekSealingKeys(ctx, cfg)
+
+	if err == nil && len(dangling) > 0 {
+		fmt.Fprintf(env.Stdout, "\nWARN     the restored ledger wraps data keys under %d keys it does not register "+
+			"(%s): nothing sealed under them opens anywhere\n", len(dangling), strings.Join(dangling, ", "))
+	}
 
 	switch {
 	case err != nil:
@@ -360,11 +365,26 @@ func restoredSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a
 
 	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
 	// listing only finds files the ledger does not name.
-	report, err := app.CompareSealingKeys(keys, stateDir, deployment)
+	report, err := app.CompareSealingKeys(keys, stateDir, deployment, app.SealingKeysHere(cfg))
 
 	blocking := report.Blocking()
 	for i := range blocking {
 		k := &blocking[i]
+
+		switch {
+		case !app.ProvedUnusable(k.Held):
+			fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which could not be read here "+
+				"(%v): whether what is sealed under it opens is not known\n", k.Key.ID, k.Key.State, k.Held)
+
+			continue
+		case errors.Is(k.Held, app.ErrSealingKeysNotHere):
+			fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), a key file, which the store "+
+				"identity backend refuses: what is sealed under it opens only on a host of the file identity backend "+
+				"holding that key\n", k.Key.ID, k.Key.State)
+
+			continue
+		}
+
 		fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which this host does not hold as "+
 			"recorded (%v): no value sealed under it opens here until an archive holding it is imported\n", k.Key.ID,
 			k.Key.State, k.Held)

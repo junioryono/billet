@@ -2,11 +2,18 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
+	"regexp"
 	"slices"
+	"strconv"
+	"strings"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 )
 
@@ -33,6 +40,112 @@ type WorkspaceSpec struct {
 	// inside the workspace's own network namespace (#510), the only way any connection
 	// reaches the guest. Empty admits none.
 	PreviewPorts []uint16
+	// PreviewURLs is each preview port's URL as a browser opens it, which the guest is
+	// told so its application can name its own origin; empty tells it none.
+	PreviewURLs []PreviewURL
+	// Deliveries are what the guest's delivery stage receives (#976): handed to it only
+	// once its fork is proved unique and released, never in what a restore installs.
+	Deliveries WorkspaceDeliveries
+}
+
+// WorkspaceDeliveries is what a workspace's guest is handed at its delivery stage: a
+// repository token (#1001), and nothing else yet. Each is a credential, so the guest is
+// given it only after its fork is recorded proved unique and released (#938); what the
+// guest may read before then names its kinds alone (KindsDocument).
+type WorkspaceDeliveries struct {
+	RepositoryToken *agentauth.RepositoryToken
+}
+
+// The delivery stage's kinds, as the guest's agent reads them.
+const deliveryRepositoryToken = "repository-token"
+
+// Kinds are the kinds delivered, in a fixed order.
+func (d WorkspaceDeliveries) Kinds() []string {
+	var kinds []string
+	if d.RepositoryToken != nil {
+		kinds = append(kinds, deliveryRepositoryToken)
+	}
+
+	return kinds
+}
+
+// KindsDocument is the kinds delivered as the guest's agent reads them before anything is
+// handed over, a JSON list of {"kind": ...} with nothing secret in it: "[]" for none, and
+// `[{"kind":"repository-token"}]` for a token, byte for byte, which the agent compares.
+func (d WorkspaceDeliveries) KindsDocument() string {
+	type entry struct {
+		Kind string `json:"kind"`
+	}
+
+	kinds := d.Kinds()
+	entries := make([]entry, 0, len(kinds))
+
+	for _, k := range kinds {
+		entries = append(entries, entry{Kind: k})
+	}
+
+	out, err := json.Marshal(entries)
+	if err != nil {
+		// A list of fixed strings always encodes.
+		return "[]"
+	}
+
+	return string(out)
+}
+
+// Withheld is the deliveries with every credential taken out, their kinds kept: what a
+// restore is handed, since it runs before the fork is proved unique and needs to name
+// the kinds alone.
+func (d WorkspaceDeliveries) Withheld() WorkspaceDeliveries {
+	if d.RepositoryToken != nil {
+		tok := *d.RepositoryToken
+		tok.Token = ""
+		d.RepositoryToken = &tok
+	}
+
+	return d
+}
+
+func (d WorkspaceDeliveries) redacted() string {
+	return "provider.WorkspaceDeliveries{kinds:" + strings.Join(d.Kinds(), ",") + "}"
+}
+
+// String covers %v and %s, naming the kinds alone.
+func (d WorkspaceDeliveries) String() string { return d.redacted() }
+
+// GoString covers %#v.
+func (d WorkspaceDeliveries) GoString() string { return d.redacted() }
+
+// Format catches every other verb.
+func (d WorkspaceDeliveries) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, d.redacted()); err != nil {
+		return
+	}
+}
+
+// MarshalJSON keeps a structural serializer from writing a credential.
+func (d WorkspaceDeliveries) MarshalJSON() ([]byte, error) { return json.Marshal(d.redacted()) }
+
+// LogValue is the slog-safe rendering.
+func (d WorkspaceDeliveries) LogValue() slog.Value { return slog.StringValue(d.redacted()) }
+
+// RepositoryTokenHolder is a WorkspaceHost that replaces the repository token in a
+// running workspace's guest, and nothing else of it: the renewal of the token its
+// delivery stage received (#1001). It refuses an instance that is not a workspace whose
+// fork was recorded proved unique and released, before the token reaches it.
+//
+// AN OPTIONAL CAPABILITY THAT CARRIES NO SAFETY INVARIANT by its absence: a backend
+// without it is never sent a renewal, and its workspace's token runs out.
+type RepositoryTokenHolder interface {
+	// UpdateRepositoryToken replaces the token in instance's guest, refusing an instance
+	// the backend has not recorded as workspace's, for the token's repository.
+	UpdateRepositoryToken(ctx context.Context, instance, workspace string, tok agentauth.RepositoryToken) error
+}
+
+// PreviewURL is one preview port's URL.
+type PreviewURL struct {
+	Port uint16 `json:"port"`
+	URL  string `json:"url"`
 }
 
 // maxPreviewPorts bounds a workspace's preview ports, which are rendered into a rule:
@@ -58,6 +171,54 @@ func (w WorkspaceSpec) CheckPreviewPorts() error {
 	}
 
 	return nil
+}
+
+// maxPreviewURL bounds one preview URL's length.
+const maxPreviewURL = 512
+
+// CheckPreviewURLs refuses preview URLs the guest could be misled by: one for a port that
+// is not a preview port or named twice, or one that is not an http or https origin alone
+// (a host and port, no user, path, query or fragment) of printable characters a shell
+// reads as one word, which the guest writes into an environment file.
+func (w WorkspaceSpec) CheckPreviewURLs() error {
+	for i, p := range w.PreviewURLs {
+		if !w.Permits(p.Port) {
+			return fmt.Errorf("a preview URL names port %d, which is not a preview port", p.Port)
+		}
+
+		if slices.ContainsFunc(w.PreviewURLs[:i], func(q PreviewURL) bool { return q.Port == p.Port }) {
+			return fmt.Errorf("two preview URLs name port %d", p.Port)
+		}
+
+		if !previewOrigin(p.URL) {
+			return fmt.Errorf("the preview URL of port %d is not an http or https origin alone", p.Port)
+		}
+	}
+
+	return nil
+}
+
+// previewOriginGrammar is a preview's origin as the guest agent accepts one, written in the
+// same expression there (BILLET_GUEST_WORKSPACE_PREVIEWS), so a URL the node accepts is one
+// the guest writes: http or https, a host of ASCII letters, digits, dots and hyphens, and a
+// port; no user, path, query or fragment, and nothing a shell would expand.
+var previewOriginGrammar = regexp.MustCompile(
+	`^https?://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::([1-9][0-9]{0,4}))?$`)
+
+// previewOrigin says raw is a preview's origin as the guest accepts one, its port in range.
+func previewOrigin(raw string) bool {
+	m := previewOriginGrammar.FindStringSubmatch(raw)
+	if len(raw) > maxPreviewURL || m == nil {
+		return false
+	}
+
+	if m[1] == "" {
+		return true
+	}
+
+	port, err := strconv.Atoi(m[1])
+
+	return err == nil && port <= 65535
 }
 
 // Permits reports whether port is one of the preview ports.
@@ -135,6 +296,33 @@ type WorkspaceHost interface {
 	// anything in the guest may use it.
 	LaunchWorkspace(ctx context.Context, spec Spec, snapshot string, want SnapshotEvidence) (*Instance, error)
 
+	// DiscardWorkspace removes a destroyed workspace's storage on this host: its
+	// volume and the generations named. Called only once every VMM that could
+	// reach them is proved gone. Idempotent.
+	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
+
+	// CheckoutMayHoldData answers whether a workspace's volume may hold what a guest
+	// wrote, from any attempt on any host: false only on proof no guest was ever told it,
+	// an error for could-not-tell. A start that failed and left no instance is answered
+	// as one that started nothing only on that proof, since the plane then destroys the
+	// workspace and discards the volume; a launch whose answer was lost after its guest
+	// ran, and whose VMM then ended, leaves nothing else that remembers it (#976).
+	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
+}
+
+// WorkspaceSuspender is a WorkspaceHost that also suspends and resumes a workspace,
+// takes views of its checkout and forks one: what a node says it can do with its
+// `suspends` capability (nodeapi.VersionWorkspaceSuspends), computed from this
+// interface and nothing else, so a backend without it is never sent one and a
+// workspace on it can never be stranded by a suspend or a fork it cannot do (#1070).
+//
+// A RESUME IS A RESTORE, and a restored fork runs nothing of a lease until it is proved
+// unique and released (#938): RestoredReleased is how a node asked again for a resume
+// finds out whether the one it started finished, never from the VMM running alone. It
+// is part of this interface so no backend can suspend without answering it.
+type WorkspaceSuspender interface {
+	WorkspaceHost
+
 	// SuspendWorkspace captures one generation of a running workspace behind the
 	// guest's barrier, records it durably, and only then stops the VMM, keeping
 	// its disks. It answers the generation's evidence and how far the stop got;
@@ -164,25 +352,17 @@ type WorkspaceHost interface {
 	// published.
 	ForkCheckout(ctx context.Context, instance string, from CheckoutView, branch string) error
 
-	// DiscardWorkspace removes a destroyed workspace's storage on this host: its
-	// volume and the generations named. Called only once every VMM that could
-	// reach them is proved gone. Idempotent.
-	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
-
-	// CheckoutMayHoldData answers whether a workspace's volume may hold what a guest
-	// wrote, from any attempt on any host: false only on proof no guest was ever told it,
-	// an error for could-not-tell. A start that failed and left no instance is answered
-	// as one that started nothing only on that proof, since the plane then destroys the
-	// workspace and discards the volume; a launch whose answer was lost after its guest
-	// ran, and whose VMM then ended, leaves nothing else that remembers it (#976).
-	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
+	// RestoredReleased reports whether instance, a VMM this backend restored for a
+	// resume, was proved unique and released from its hold: false while it is still
+	// proving, or was never released; an error for could-not-tell.
+	RestoredReleased(ctx context.Context, instance string) (bool, error)
 }
 
 // CheckJobOnly refuses a spec that is not a job, for a backend that runs nothing
 // else: a golden build or a workspace handed to one would start as a job with no
 // registration, or as one with none of the boundary a workspace needs.
 func CheckJobOnly(backend string, spec Spec) error {
-	if spec.Workload != WorkloadJob || spec.Workspace != nil {
+	if spec.Workload != WorkloadJob || spec.Workspace != nil || spec.Browser != nil {
 		return fmt.Errorf("%s: %s asks to run a %s, and this backend runs only jobs", backend, spec.Name,
 			spec.Workload)
 	}

@@ -540,11 +540,22 @@ func TestAPreviewIsOnlyItsOwnersOnAListedPort(t *testing.T) {
 	}
 }
 
-// ONLY A GITHUB PERSON IS AN OWNER, BY THEIR NUMERIC ID: an issuer's subject, a person
-// with no id, or the right login with another id previews nothing.
-func TestOnlyAGitHubPersonsIDOwnsAPreview(t *testing.T) {
+// ONLY THE OWNER'S GITHUB ID OWNS A PREVIEW: a GitHub person's, or the GitHub account an
+// issuer's person linked; an unlinked issuer's subject, a person with no id, or the right
+// login with another id previews nothing, and nor does a session an issuer holds to its
+// proxy's assertion, which a preview's requests cannot carry, nor one of an issuer the edge
+// no longer serves.
+func TestOnlyTheOwnersGitHubIDOwnsAPreview(t *testing.T) {
 	t.Parallel()
 
+	pr := newPreviewRig(t)
+
+	// A PROXY'S ISSUER beside the rig's own, which holds its sessions to its assertion.
+	proxy := &fakeIssuer{name: "https://proxy.example"}
+	pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "proxy", Verifier: proxy,
+		Assertion: &AssertionSource{Header: "Cf-Access-Jwt-Assertion"}})
+
+	ours := pr.issuer.Name()
 	target := PreviewTarget{Repository: "acme/api", OwnerID: 1001, Ports: []uint16{3000}}
 	scope := webauth.NewScope([]string{"acme"}, nil)
 	far := time.Now().Add(time.Hour)
@@ -553,14 +564,25 @@ func TestOnlyAGitHubPersonsIDOwnsAPreview(t *testing.T) {
 		p    webauth.Principal
 		want bool
 	}{
-		"the owner":          {webauth.Principal{Kind: webauth.KindGitHub, Subject: "octocat", SubjectID: "1001"}, true},
-		"another id":         {webauth.Principal{Kind: webauth.KindGitHub, Subject: "octocat", SubjectID: "1002"}, false},
-		"no id":              {webauth.Principal{Kind: webauth.KindGitHub, Subject: "octocat"}, false},
-		"an issuer, same id": {webauth.Principal{Kind: webauth.KindOIDC, Subject: "1001", SubjectID: "1001"}, false},
+		"the owner": {webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat",
+			SubjectID: "1001"}, true},
+		"another id": {webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat",
+			SubjectID: "1002"}, false},
+		"no id": {webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat"}, false},
+		"an issuer's person linked to the owner": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: ours,
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1001", LinkedLogin: "octocat"}, true},
+		"an issuer's person linked to another": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: ours,
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1002", LinkedLogin: "hubot"}, false},
+		"an unlinked issuer's subject, the same id": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: ours,
+			Subject: "1001", SubjectID: "1001"}, false},
+		"a proxy's person linked to the owner": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: proxy.Name(),
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1001", LinkedLogin: "octocat"}, false},
+		"an issuer no longer served": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: "https://gone.example",
+			Subject: "u-1", SubjectID: "u-1", LinkedID: "1001", LinkedLogin: "octocat"}, false},
 	} {
 		g := webauth.NewGrant(t.Context(), tc.p, scope, far)
 
-		if got := mayPreview(g, target, 3000); got != tc.want {
+		if got := pr.srv.mayPreview(g, target, 3000); got != tc.want {
 			t.Errorf("%s: may preview %t, want %t", name, got, tc.want)
 		}
 	}
@@ -572,6 +594,14 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 	t.Parallel()
 
 	issuerToken := unsignedToken(`{"iss":"https://idp.example.com","sub":"u-1"}`)
+	// A BASIC CREDENTIAL ONLY THE UNPADDED URL-SAFE ALPHABET DECODES: its encoding
+	// holds a character the standard one does not, and its padded form differs.
+	basicText := []byte("????:bak_" + strings.Repeat("A", 43))
+	urlBasic := base64.RawURLEncoding.EncodeToString(basicText)
+	if !strings.ContainsAny(urlBasic, "-_") || urlBasic == base64.URLEncoding.EncodeToString(basicText) {
+		t.Fatalf("%q needs no unpadded URL-safe decoder", urlBasic)
+	}
+	wholeKey := "bak_" + strings.Repeat("Q", 43)
 
 	for name, tc := range map[string]struct {
 		authorization []string
@@ -588,12 +618,47 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 		"an issuer's after a tab":          {[]string{"Bearer\t " + issuerToken}, false},
 		"a billet token as another scheme": {[]string{"Token bat_abcdef"}, false},
 		"a billet token with no scheme":    {[]string{"brt_abcdef"}, false},
-		"a billet token in a second field": {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
+		"a device code":                    {[]string{"Bearer bdc_abcdef"}, false},
+		"an authorisation code":            {[]string{"Bearer bac_abcdef"}, false},
+		"an application's key":             {[]string{"Bearer bak_abcdef"}, false},
+		"an application's key, any case":   {[]string{"BEARER bak_abcdef"}, false},
+		"an application's key, no scheme":  {[]string{"bak_abcdef"}, false},
+		"an application's key folded after the application's own": {
+			[]string{"Bearer app-token-123, Bearer bak_abcdef"}, false},
+		"a billet token folded after the application's own": {[]string{"Basic dXNlcjpwYXNz,Bearer bat_abcdef"}, false},
+		"a trusted issuer's token folded after the application's own": {
+			[]string{"Bearer app-token-123, Bearer " + issuerToken}, false},
+		"the application's own, naming bak_ inside a word": {[]string{"Bearer mybak_abcdef"}, true},
+		"an application's key as a Basic password": {
+			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte("app:bak_"+strings.Repeat("Q", 43)))}, false},
+		"an application's key as a Basic user": {
+			[]string{"basic " + base64.StdEncoding.EncodeToString([]byte("bak_"+strings.Repeat("Q", 43)+":x"))}, false},
+		"a Digest username beginning bak_": {[]string{`Digest username="bak_admin", realm="app", nonce="n"`}, true},
+		"an application's key in an unpadded Basic": {[]string{"Basic " +
+			base64.RawStdEncoding.EncodeToString([]byte("a:bak_"+strings.Repeat("A", 43)))}, false},
+		"an application's key in a URL-safe Basic": {[]string{"Basic " + urlBasic}, false},
+		"a trusted issuer's token as a Basic user": {
+			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte(issuerToken+":x-oauth-basic"))}, false},
+		"a whole key after a semicolon":             {[]string{"Custom a;bak_" + strings.Repeat("A", 43)}, false},
+		"a whole key after a token's own character": {[]string{`Digest realm="x/abak_` + strings.Repeat("A", 43) + `"`}, false},
+		"the application's JWT holding bak_ mid-signature": {[]string{"Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1In0." +
+			strings.Repeat("Zq", 20) + "Kbak_" + strings.Repeat("x9", 30)}, true},
+		"a Basic user the application named bak_admin": {
+			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte("bak_admin:secret"))}, true},
+		"a trusted issuer's token folded before a space": {[]string{"Bearer app-token-123, " + issuerToken + " , Basic eA=="}, false},
+		"a whole key as a quoted parameter":              {[]string{`Digest username="bak_` + strings.Repeat("A", 43) + `"`}, false},
+		"a trusted issuer's token under another scheme":  {[]string{"DPoP " + issuerToken}, false},
+		"a trusted issuer's token folded with no scheme": {[]string{"Bearer app-token-123, " + issuerToken}, false},
+		"a billet token in a second field":               {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			pr := newPreviewRig(t)
+			// ANOTHER PROXY'S ASSERTION a configured issuer reads, before anything is served.
+			pr.srv.opts.Issuers = append(slices.Clone(pr.srv.opts.Issuers), Issuer{Route: "iap",
+				Verifier: pr.issuer, Assertion: &AssertionSource{Header: "X-Goog-Iap-Jwt-Assertion",
+					Cookie: "GCP_IAP_UID"}})
 			b := pr.signIn()
 			cookie := pr.openPreview(b)
 
@@ -615,6 +680,27 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				req.Header.Set("X-Forwarded-User", "someone-else")
 				req.Header.Set("X-Forwarded-Proto", "http")
 				req.Header.Set("Forwarded", "for=6.6.6.6")
+				// A KEY IN ANY OTHER FIELD, as a client's X-Api-Key or a hop's copy of the
+				// original Authorization, and in a cookie of its own.
+				req.Header.Set("X-Api-Key", wholeKey)
+				req.Header.Set("X-Original-Authorization", "Bearer bat_"+strings.Repeat("Z", 43))
+				req.Header.Set("X-App-Key", "mine-123")
+				// ANOTHER PROXY'S ASSERTION, which a configured issuer reads, is the
+				// edge's: its header and its cookie.
+				req.Header.Set("X-Goog-Iap-Jwt-Assertion", "iap-jwt")
+				req.AddCookie(&http.Cookie{Name: "GCP_IAP_UID", Value: "iap"})
+				// A TOKEN OF A TRUSTED ISSUER'S IN A FIELD OR A COOKIE OF THE APPLICATION'S
+				// OWN is the application's: one signed in at the same identity provider
+				// keeps its own token so (#1118 designs what a front proxy's copy needs).
+				req.Header.Set("X-App-Id-Token", issuerToken)
+				req.AddCookie(&http.Cookie{Name: "idp_token", Value: issuerToken})
+				// A COPY OF AN AUTHORIZATION IS READ AS ONE: Basic and a trusted issuer's
+				// token included, and an ordinary credential of the application's forwarded.
+				req.Header.Set("X-Upstream-Authorization", "Basic "+base64.StdEncoding.EncodeToString(
+					[]byte("app:"+wholeKey)))
+				req.Header.Set("X-Copied-Authorization", "Bearer "+issuerToken)
+				req.Header.Set("X-Client-Authorization", "Bearer app-token-123")
+				req.AddCookie(&http.Cookie{Name: "stolen", Value: wholeKey})
 				req.RemoteAddr = "192.0.2.7:4321"
 
 				for _, v := range tc.authorization {
@@ -627,15 +713,28 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 
 			sent := pr.guest.last()
 
-			if c := sent.Header.Get("Cookie"); c != "app=mine" {
+			if c := strings.Join(sent.Header.Values("Cookie"), "; "); c != "app=mine; idp_token="+issuerToken {
 				t.Errorf("the guest was sent the cookies %q, want the application's alone", c)
+			}
+			if sent.Header.Get("X-App-Id-Token") != issuerToken {
+				t.Errorf("the application's own token from a trusted issuer was not forwarded: %q",
+					sent.Header.Get("X-App-Id-Token"))
 			}
 
 			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
-				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded"} {
+				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded", "X-Api-Key",
+				"X-Original-Authorization", "X-Upstream-Authorization", "X-Copied-Authorization",
+				"X-Goog-Iap-Jwt-Assertion"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}
+			}
+			if sent.Header.Get("X-Client-Authorization") != "Bearer app-token-123" {
+				t.Errorf("the application's own copied credential was not forwarded: %q",
+					sent.Header.Get("X-Client-Authorization"))
+			}
+			if sent.Header.Get("X-App-Key") != "mine-123" {
+				t.Errorf("the application's own key field was not forwarded: %q", sent.Header.Get("X-App-Key"))
 			}
 
 			auth := sent.Header.Values("Authorization")
@@ -2453,5 +2552,58 @@ func TestAMarkedNavigationIsHandedOff(t *testing.T) {
 	})
 	if minted.Code != http.StatusSeeOther || !strings.Contains(minted.Header().Get("Location"), previewSessionPath) {
 		t.Fatalf("a marked navigation was minted no code: %d", minted.Code)
+	}
+}
+
+// A PERSON SIGNED IN THROUGH AN ISSUER, LINKED TO THE OWNER'S GITHUB ACCOUNT, OPENS THEIR
+// OWN PREVIEW through the whole hand-off; the same person unlinked is refused.
+func TestALinkedIssuersPersonOpensTheirOwnPreview(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	host := previewHostOf(3000, aWorkspace)
+
+	// THE WORKSPACE IN A REPOSITORY THE ISSUER'S GRANT SEES, which a link does not widen.
+	pr.source.mu.Lock()
+	ws := pr.source.targets[aWorkspace]
+	ws.Repository = "acme/infra"
+	pr.source.targets[aWorkspace] = ws
+	pr.source.mu.Unlock()
+
+	// AN ISSUER THAT LETS ITS PEOPLE LINK GITHUB, without a proxy's assertion.
+	pr.srv.opts.Issuers = slices.Clone(pr.srv.opts.Issuers)
+	pr.srv.opts.Issuers[0].LinkGitHub = true
+
+	b := pr.signInOIDC()
+
+	// UNLINKED: their issuer's subject is no GitHub id.
+	first := pr.at(http.MethodGet, host, "/", nil)
+	to, err := url.Parse(first.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if auth := pr.do(http.MethodGet, to.RequestURI(), b.send); auth.Code == http.StatusSeeOther {
+		t.Fatalf("an unlinked issuer's person was handed a preview: %q", auth.Header().Get("Location"))
+	}
+
+	// LINKED to octocat (1001), the owner.
+	pr.issuer.mu.Lock()
+	subject := pr.issuer.claims.Subject
+	pr.issuer.mu.Unlock()
+
+	account := GitHubLink{ID: 1001, Login: "octocat"}
+	if _, err := pr.store.Link(t.Context(), NewLink{Issuer: pr.issuer.Name(), Subject: subject, GitHub: account,
+		SessionID: pr.store.only().ID}); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	pr.srv.relinked(pr.issuer.Name(), subject, account)
+
+	cookie := pr.openPreview(b)
+
+	got := pr.at(http.MethodGet, host, "/page", func(req *http.Request) { req.AddCookie(cookie) })
+	if got.Code != http.StatusOK || got.Body.String() != "guest /page" {
+		t.Fatalf("a linked owner's preview answered %d %q, want the guest's page", got.Code, got.Body)
 	}
 }

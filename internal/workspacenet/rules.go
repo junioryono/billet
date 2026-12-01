@@ -58,6 +58,11 @@ type Binding struct {
 	Resolver netip.Addr
 	// PreviewPorts are the guest's TCP ports a connection the node opens may reach.
 	PreviewPorts []uint16
+	// Held keeps the guest from everything beyond its namespace, its resolver among it:
+	// a restored fork before it is proved unique and released runs its golden's services,
+	// and nothing of them reaches anywhere (#938, #1070). Its DHCP and the node's
+	// connections to its preview ports are inside the namespace, and are unchanged.
+	Held bool
 }
 
 // Check refuses a binding that would not render into the rules it names.
@@ -131,8 +136,12 @@ func NamespaceScript(b Binding) (string, error) {
 	rule("postrouting", "oifname %s masquerade", uplink)
 
 	line("add chain %s forward { type filter hook forward priority filter; policy drop; }", namespaceTable)
-	rule("forward", "ct state established,related accept")
-	rule("forward", "iifname %s oifname %s accept", guest, uplink)
+	// THE GUEST'S ONLY WAY OUT, ITS RESOLVER'S INCLUDED, and none while it is held: not
+	// even a flow a namespace's earlier rules admitted.
+	if !b.Held {
+		rule("forward", "ct state established,related accept")
+		rule("forward", "iifname %s oifname %s accept", guest, uplink)
+	}
 
 	line("add chain %s input { type filter hook input priority filter; policy drop; }", namespaceTable)
 	rule("input", `iifname "lo" accept`)
@@ -269,6 +278,24 @@ func ListedRules(listing []byte) (RuleCounts, error) {
 	out := RuleCounts{}
 
 	for _, entry := range doc.Nftables {
+		// A CHAIN IS LISTED WITH NO RULES AS WELL AS WITH SOME, and a declared chain
+		// missing from the listing refuses nothing (Holds).
+		if raw, ok := entry["chain"]; ok {
+			var c struct {
+				Family string `json:"family"`
+				Table  string `json:"table"`
+				Name   string `json:"name"`
+			}
+
+			if err := json.Unmarshal(raw, &c); err != nil {
+				return nil, fmt.Errorf("workspacenet: a chain in nft's listing: %w", err)
+			}
+
+			out[c.Family+" "+c.Table+" "+c.Name] += 0
+
+			continue
+		}
+
 		raw, ok := entry["rule"]
 		if !ok {
 			continue
@@ -292,10 +319,28 @@ func ListedRules(listing []byte) (RuleCounts, error) {
 
 // Holds says whether what was listed holds every rule script makes, chain by chain:
 // nil, or which chain does not. A chain that a flush emptied, or that lost the rule
-// that refuses, refuses nothing, so a count short of the script's is not in force. It
-// does not read the rules' text, so a rule rewritten in place by hand reads as whole.
+// that refuses, refuses nothing, so a count short of the script's is not in force; and
+// a chain the script declares with no rule must list none, since a held namespace's
+// forward chain is empty and the open one's rules listed there are not it. It does not
+// read the rules' text or a chain's policy, so a rule or a policy rewritten in place by
+// hand reads as whole.
 func (listed RuleCounts) Holds(script string) error {
 	want := ScriptRules(script)
+
+	for line := range strings.SplitSeq(script, "\n") {
+		if fields := strings.Fields(line); len(fields) > 4 && fields[0] == "add" && fields[1] == "chain" {
+			chain := strings.Join(fields[2:5], " ")
+			if want[chain] == 0 {
+				want[chain] = 0
+			}
+
+			// A DECLARED CHAIN NOT LISTED AT ALL is no hook: a forward chain gone lets
+			// everything through, whatever count it was owed.
+			if _, listedChain := listed[chain]; !listedChain {
+				return fmt.Errorf("workspacenet: chain %s is not in force", chain)
+			}
+		}
+	}
 
 	chains := make([]string, 0, len(want))
 	for chain := range want {

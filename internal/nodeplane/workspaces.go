@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -77,16 +78,15 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
 	}
 
-	// A DELIVERY OF A KIND NOTHING DEFINES is refused before anything is queued, as the
-	// node refuses it when it is taken: each kind's issue (#513, #1001, #1008) defines its
-	// own, delivered only to a fork recorded proved unique and released (#938), and none
-	// is defined yet.
-	if len(body.Deliveries) > 0 {
-		// ANSWERED, NOT AN ERROR: nothing acted on it, which the controller records as a
-		// start not attempted rather than leave the compute launching for ever.
+	// A DELIVERY OF A KIND NOTHING DEFINES, OR ONE TO A COMMAND THAT DELIVERS NOTHING, is
+	// refused before anything is queued, as the node refuses it when it is taken: each
+	// kind's issue (#513, #1001, #1008) defines its own, delivered only to a fork recorded
+	// proved unique and released (#938). ANSWERED, NOT AN ERROR: nothing acted on it,
+	// which the controller records as a start not attempted rather than leave the compute
+	// launching for ever.
+	if why := refusedDeliveries(kind, body); why != "" {
 		return nodeapi.CommandResult{
-			Error: fmt.Sprintf("nodeplane: a %s delivers %d things to a workspace, of a kind no delivery is defined "+
-				"for yet", kind, len(body.Deliveries)),
+			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
 		}, "", nil
 	}
@@ -96,6 +96,10 @@ func (p *Plane) WorkspaceCommand(
 	if nodeapi.LaunchesWorkspace(kind) && body.Network == nil {
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: a %s names the workspace's network, and this "+
 			"one names none", kind)
+	}
+
+	if err := checkBrowserStart(kind, body); err != nil {
+		return nodeapi.CommandResult{}, "", err
 	}
 
 	id, err := commandID()
@@ -131,10 +135,37 @@ func (p *Plane) WorkspaceCommand(
 	}
 
 	// A RESTORE OF A GOLDEN ONLY TO A PROCESS THAT PROVES ITS FORK UNIQUE before it
-	// releases it (VersionRestoreBarrier, #938): an older one would release a fork that
-	// still holds its golden's machine id, keys and random state.
+	// releases it (#938), holds its network until then (VersionHeldNetwork, #1070), and
+	// claims its checkout only in the store it names (VersionWorkspaceStore, #1085): an
+	// older one would release a fork that still holds its golden's machine id, keys and
+	// random state, let it reach the network meanwhile, claim its checkout in a store the
+	// ledger does not name, or answer such a start as one that started nothing
+	// (VersionStartOnStore).
 	if nodeapi.LaunchesWorkspace(kind) {
-		pend.minWire = max(pend.minWire, nodeapi.VersionRestoreBarrier)
+		pend.minWire = max(pend.minWire, nodeapi.VersionStartOnStore)
+	}
+
+	// A WORKSPACE'S START, TOKEN OR NOT, AND ITS TOKEN'S RENEWAL, only to a process that
+	// takes the token (VersionRepositoryToken, #1001): an older one refuses every delivery,
+	// so a start carrying one would never run, and one started without could never be
+	// given one later.
+	if nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver {
+		pend.minWire = max(pend.minWire, nodeapi.VersionRepositoryToken)
+	}
+
+	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
+	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
+	// replacement would be asked of a backend that never said it can.
+	switch kind {
+	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume, nodeapi.CommandWorkspaceFork,
+		nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
+	}
+
+	// A BROWSER SESSION ONLY TO A PROCESS THAT KNOWS ONE (VersionBrowserSessions, #1022):
+	// an older one would ignore its Browser and start nothing it could answer for.
+	if kind == nodeapi.CommandBrowserLaunch {
+		pend.minWire = max(pend.minWire, nodeapi.VersionBrowserSessions)
 	}
 
 	if fence.MinWire > pend.minWire {
@@ -172,6 +203,74 @@ func (p *Plane) WorkspaceCommand(
 	incarnation, _ := p.tookCommand(pend)
 
 	return res, incarnation, nil
+}
+
+// checkBrowserStart refuses, before anything is queued, a browser session's launch that
+// names no session or no identity, or whose egress is not said open with no network, and
+// a browser start on any other command (#1022).
+func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) error {
+	if kind != nodeapi.CommandBrowserLaunch {
+		if body.Browser != nil {
+			return fmt.Errorf("nodeplane: a %s carries a browser session's start, which only a %s does", kind,
+				nodeapi.CommandBrowserLaunch)
+		}
+
+		return nil
+	}
+
+	switch b := body.Browser; {
+	case b == nil:
+		return fmt.Errorf("nodeplane: a %s names the browser session it starts, and this one names none", kind)
+	case workspace.CheckID(b.Session) != nil || workspace.CheckID(body.Compute) != nil:
+		return fmt.Errorf("nodeplane: a %s names its session and its compute by their ids", kind)
+	case b.Identity == "":
+		return fmt.Errorf("nodeplane: a %s names the identity its browser starts with, and this one names none", kind)
+	case !b.Open || body.Network != nil:
+		// OPEN IS SAID, NEVER INFERRED, and a list is not offered: a list is compiled with
+		// GitHub's runner endpoints added, which a session's own list must not carry
+		// unseen. Its namespace refuses every internal range either way.
+		return fmt.Errorf("nodeplane: a %s says its egress is open and names no network, and this one does not",
+			kind)
+	case body.Volume != "" || body.Workspace != "":
+		return fmt.Errorf("nodeplane: a %s names a workspace or its checkout, which a browser session has none of",
+			kind)
+	}
+
+	return nil
+}
+
+// refusedDeliveries says why a command's deliveries are refused, or "" when they are
+// not: only a workspace's start and a deliver carry any, a deliver carries at least one,
+// and each must be of a kind defined, whole (nodeapi.WorkspaceDelivery.Check).
+func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
+	deliveries := body.Deliveries
+	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
+
+	switch {
+	case kind == nodeapi.CommandWorkspaceDeliver && len(deliveries) == 0:
+		return "delivers nothing"
+	case !carries && len(deliveries) > 0:
+		return fmt.Sprintf("carries %d deliveries, and only a workspace's start or a deliver carries any",
+			len(deliveries))
+	}
+
+	for i, d := range deliveries {
+		if err := d.Check(); err != nil {
+			return fmt.Sprintf("carries a delivery (%d) that is refused: %v", i, err)
+		}
+
+		// AS THE NODE JUDGES IT, so nothing is queued that the node would refuse unanswered:
+		// one token, for the workspace's own repository.
+		if i > 0 {
+			return "carries more than one repository token"
+		}
+
+		if !strings.EqualFold(d.Repository, body.Repository) {
+			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
+		}
+	}
+
+	return ""
 }
 
 // WorkspaceComputeStore answers which workspace computes the ledger charges to a
@@ -229,5 +328,19 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		return nodeapi.WorkspaceCapability{}
 	}
 
-	return *capability
+	out := *capability
+
+	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT (VersionWorkspaceSuspends): below it, a
+	// node is taken to suspend nothing.
+	if negotiated < nodeapi.VersionWorkspaceSuspends {
+		out.Suspends = false
+	}
+
+	// BROWSER SESSIONS ONLY AT THE WIRE THAT CARRIES THEM (VersionBrowserSessions): below
+	// it, a node is taken to run none.
+	if negotiated < nodeapi.VersionBrowserSessions {
+		out.Browsers = false
+	}
+
+	return out
 }

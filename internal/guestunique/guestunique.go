@@ -1942,12 +1942,19 @@ func (b *Barrier) end(ctx context.Context, p string) error {
 // to serve the golden's request, in every fork.
 var onDemandSockets = []string{"podman.socket", "snapd.socket"}
 
+// quietBound bounds every stop the golden's quiet makes, together: with the boot's own
+// settle it stays inside the time a node waits for a golden to reach its hold.
+const quietBound = 4 * time.Minute
+
 // quiet stops every on-demand socket that is listening, in the golden, once its boot
 // has settled, and answers those it stopped: a fork resumes with none listening, so
 // nothing queued on one is served before the barrier has proved the fork and opened it
 // again. A socket in any state but listening or stopped cannot be told, and is not
-// quieted.
+// quieted. A stop not proved done in its bound is could-not-tell, never assumed done.
 func (b *Barrier) quiet(ctx context.Context) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, quietBound)
+	defer cancel()
+
 	var stopped []string
 
 	for _, socket := range onDemandSockets {
@@ -1964,14 +1971,110 @@ func (b *Barrier) quiet(ctx context.Context) ([]string, error) {
 			return nil, fmt.Errorf("%s is %s, which the barrier cannot quiet", socket, strings.TrimSpace(state))
 		}
 
-		if err := b.run(ctx, "systemctl", "stop", socket); err != nil {
-			return nil, fmt.Errorf("stop %s: %w", socket, err)
+		bound, err := b.stopBound(ctx, socket)
+		if err != nil {
+			return nil, err
+		}
+
+		if _, err := b.output(ctx, bound, "systemctl", "stop", socket); err != nil {
+			return nil, fmt.Errorf("stop %s in %s: %w", socket, bound, err)
 		}
 
 		stopped = append(stopped, socket)
 	}
 
 	return stopped, b.stillQuiet(ctx)
+}
+
+// stopBound is how long the stop of socket is given (#1110): commandBound, and twice the
+// stop timeout of every unit it starts, which a socket's stop stops first and systemd
+// ends by its kill signal once that timeout passes, waiting as long again for it to go.
+// Measured on the reference node's guests at a host load average of 39 to 42
+// (2026-12-01), snapd.socket's stop took 3 to 15 seconds with snapd.service running and
+// a stop timeout of 90 seconds; under a golden build's own load it has passed 30. A unit
+// whose stop systemd does not bound is given what is left of quietBound; one whose
+// timeout cannot be read is could-not-tell.
+func (b *Barrier) stopBound(ctx context.Context, socket string) (time.Duration, error) {
+	triggers, err := b.output(ctx, commandBound, "systemctl", "show", "--property=Triggers", "--value", socket)
+	if err != nil {
+		return 0, fmt.Errorf("read what %s starts: %w", socket, err)
+	}
+
+	bound := commandBound
+
+	for _, unit := range strings.Fields(triggers) {
+		shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=TimeoutStopUSec", "--value", unit)
+		if err != nil {
+			return 0, fmt.Errorf("read how long %s may take to stop: %w", unit, err)
+		}
+
+		timeout, bounded, err := systemdSpan(strings.TrimSpace(shown))
+		if err != nil {
+			return 0, fmt.Errorf("read how long %s may take to stop: %w", unit, err)
+		}
+
+		if !bounded {
+			return quietBound, nil
+		}
+
+		bound += 2 * timeout
+	}
+
+	return min(bound, quietBound), nil
+}
+
+// systemdSpan reads a time span as systemctl show prints one ("1min 30s", "90s", "100ms",
+// "infinity"), and whether it is bounded at all.
+func systemdSpan(s string) (time.Duration, bool, error) {
+	if s == "infinity" {
+		return 0, false, nil
+	}
+
+	if s == "" {
+		return 0, false, errors.New("no time span")
+	}
+
+	units := []struct {
+		suffix string
+		unit   time.Duration
+	}{
+		{"month", 30*24*time.Hour + 10*time.Hour + 30*time.Minute}, {"min", time.Minute}, {"ms", time.Millisecond},
+		{"us", time.Microsecond}, {"y", 365*24*time.Hour + 6*time.Hour}, {"w", 7 * 24 * time.Hour},
+		{"d", 24 * time.Hour}, {"h", time.Hour}, {"s", time.Second},
+	}
+
+	var total time.Duration
+
+	for _, field := range strings.Fields(s) {
+		matched := false
+
+		for _, u := range units {
+			digits, ok := strings.CutSuffix(field, u.suffix)
+			if !ok || digits == "" {
+				continue
+			}
+
+			n, err := strconv.ParseUint(digits, 10, 32)
+			if err != nil {
+				continue
+			}
+
+			total += time.Duration(n) * u.unit
+			matched = true
+
+			break
+		}
+
+		if !matched {
+			if s == "0" {
+				return 0, true, nil
+			}
+
+			return 0, false, fmt.Errorf("%q is not a time span systemctl prints", s)
+		}
+	}
+
+	return total, true, nil
 }
 
 // stillQuiet refuses unless every on-demand socket is stopped, or could not tell.

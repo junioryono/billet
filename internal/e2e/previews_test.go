@@ -73,6 +73,7 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	addr := ln.Addr().String()
 	_, port, _ := net.SplitHostPort(addr) //nolint:errcheck // a listener's own address splits
 	origin := "https://" + addr
+	gh.registers(origin + "/auth/github/callback")
 
 	host := simulated.NewHost()
 	gate := &gatedProvider{}
@@ -108,6 +109,16 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	}
 
 	ws = awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
+
+	// THE GUEST IS TOLD EACH PREVIEW'S URL, as the edge spells it, through the plane, the
+	// node and its backend.
+	want := (&config.EdgeConfig{PublicURL: origin, Previews: &config.EdgePreviewsConfig{Domain: previewsDomain}}).
+		PreviewOrigin(workspacePorts[0], ws.ID)
+
+	if told, running := host.PreviewURLs(ws.ID); !running || len(told) != 1 || told[0].Port != workspacePorts[0] ||
+		told[0].URL != want || want == "" {
+		t.Fatalf("the workspace's guest was told the preview URLs %+v (running %t), want %s", told, running, want)
+	}
 
 	// THE GUEST'S DEV SERVER, on the workspace's listed port, answering with its path, and on
 	// /events?stream=N streaming a line each time the test pokes stream N, until its

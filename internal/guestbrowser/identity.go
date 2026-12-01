@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -178,13 +179,118 @@ func (id Identity) withDefaults() Identity {
 	return id
 }
 
+// GuestFields are the fields the guest decides and a caller may ask the engine to learn
+// (#1022): the build of the Chrome its golden carries, the user agent that build reports,
+// and what the VM's shape, its renderer and its fonts make a page read. A context (#1023)
+// pins them once learned; a start that learns them reads each from its page, never
+// guesses it.
+var GuestFields = []string{"chrome", "user_agent", "cpus", "device_memory", "webgl_renderer", "fonts"}
+
+// Chosen is id with every guest field cleared: what a caller chooses, and what a start
+// that learns is sent.
+func (id Identity) Chosen() Identity {
+	id = id.clone()
+	id.Chrome, id.UserAgent, id.WebGLRenderer, id.Fonts = "", "", "", ""
+	id.CPUs, id.DeviceMemory = 0, 0
+
+	return id
+}
+
+// SameChoices reports whether a and b chose the same, their defaults filled: a learned
+// identity is the one asked for, with only its guest fields read from the guest.
+func SameChoices(a, b Identity) bool {
+	ca, cb := a.withDefaults().Chosen(), b.withDefaults().Chosen()
+
+	return reflect.DeepEqual(ca, cb)
+}
+
+// learned is id with its guest fields as Chrome and the page reported them, and fonts as
+// the engine read them: what a start that learns verifies and answers.
+func (id Identity) learned(v version, o observed, fonts string) Identity {
+	id = id.clone()
+	id.Chrome = strings.TrimPrefix(v.Product, "Chrome/")
+	id.UserAgent = v.UserAgent
+	id.CPUs = o.CPUs
+	id.DeviceMemory = o.DeviceMemory
+	id.WebGLRenderer = o.WebGLRenderer
+	id.Fonts = fonts
+
+	return id
+}
+
+// DecodeChosenIdentity reads one identity a start that learns is sent, as DecodeIdentity
+// reads a whole one, refusing one that names any guest field: a learn never takes a
+// value the caller offered as the guest's.
+func DecodeChosenIdentity(data []byte) (Identity, error) {
+	if len(data) > maxIdentity {
+		return Identity{}, ErrIdentityInvalid
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+
+	var id Identity
+	if err := dec.Decode(&id); err != nil {
+		return Identity{}, ErrIdentityInvalid
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return Identity{}, ErrIdentityInvalid
+	}
+
+	id = id.withDefaults()
+
+	return id, id.ValidateChosen()
+}
+
+// ValidateChosen refuses an identity to learn from: one naming a guest field, by that
+// field, or one whose chosen fields Validate would refuse, by the first.
+func (id Identity) ValidateChosen() error {
+	guest := []struct {
+		field string
+		empty bool
+	}{
+		{"chrome", id.Chrome == ""}, {"user_agent", id.UserAgent == ""}, {"cpus", id.CPUs == 0},
+		{"device_memory", id.DeviceMemory == 0}, {"webgl_renderer", id.WebGLRenderer == ""},
+		{"fonts", id.Fonts == ""},
+	}
+
+	for _, g := range guest {
+		if !g.empty {
+			return invalid(g.field)
+		}
+	}
+
+	for _, c := range id.checks() {
+		if !slices.Contains(GuestFields, c.field) && !c.ok {
+			return invalid(c.field)
+		}
+	}
+
+	return nil
+}
+
 // Validate refuses an identity the engine cannot apply exactly, naming the first field
 // it refuses.
 func (id Identity) Validate() error {
-	checks := []struct {
-		field string
-		ok    bool
-	}{
+	for _, c := range id.checks() {
+		if !c.ok {
+			return invalid(c.field)
+		}
+	}
+
+	return nil
+}
+
+// fieldCheck is one field's verdict.
+type fieldCheck struct {
+	field string
+	ok    bool
+}
+
+// checks are every field's verdict, in the order a refusal names the first.
+func (id Identity) checks() []fieldCheck {
+	return []fieldCheck{
 		{"chrome", chromeBuild.MatchString(id.Chrome)},
 		{"user_agent", printable(id.UserAgent)},
 		{"locale", localeTag.MatchString(id.Locale)},
@@ -203,14 +309,6 @@ func (id Identity) Validate() error {
 		{"webgl_renderer", printable(id.WebGLRenderer)},
 		{"fonts", fontsDigest.MatchString(id.Fonts)},
 	}
-
-	for _, c := range checks {
-		if !c.ok {
-			return invalid(c.field)
-		}
-	}
-
-	return nil
 }
 
 func printable(s string) bool {

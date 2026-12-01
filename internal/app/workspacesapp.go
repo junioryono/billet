@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
@@ -20,6 +19,10 @@ import (
 // target serves, or that two targets serve alike: nothing can prove its owner may
 // write, so nothing is created or minted for it.
 var ErrNoWorkspacesApp = errors.New("no one target's workspaces App serves this repository")
+
+// ErrWorkspacesAppAmbiguous is a repository two targets serve: the controller cannot
+// tell whose workspaces App to ask, which says nothing about the repository.
+var ErrWorkspacesAppAmbiguous = errors.New("more than one target serves this repository")
 
 // ResolveWorkspacesAppKey reads a target's workspaces App key (#512), through the
 // validating reader the runner App's file key goes through. Under a token broker or
@@ -70,8 +73,8 @@ func WorkspacesTargetFor(cfg *config.Config, repository string) (config.GitHubTa
 	case len(matches) == 0:
 		return config.GitHubTarget{}, fmt.Errorf("%w: no target serves %s", ErrNoWorkspacesApp, repository)
 	case len(matches) > 1:
-		return config.GitHubTarget{}, fmt.Errorf("%w: targets %s and %s both serve %s", ErrNoWorkspacesApp,
-			matches[0].Name, matches[1].Name, repository)
+		return config.GitHubTarget{}, fmt.Errorf("%w: %w: targets %s and %s both serve %s", ErrNoWorkspacesApp,
+			ErrWorkspacesAppAmbiguous, matches[0].Name, matches[1].Name, repository)
 	case matches[0].WorkspacesApp == nil:
 		return config.GitHubTarget{}, fmt.Errorf("%w: target %s serves %s and has no workspaces_app",
 			ErrNoWorkspacesApp, matches[0].Name, repository)
@@ -165,6 +168,43 @@ func (a *WorkspaceAccess) ProveOwner(ctx context.Context, repository string, own
 	return err
 }
 
+// ResolveRef names a repository by GitHub's ids, read by its owner/name through the
+// App serving it. It proves nothing about anyone's access.
+func (a *WorkspaceAccess) ResolveRef(ctx context.Context, repository string) (github.RepositoryRef, error) {
+	tokens, err := a.tokensFor(repository)
+	if err != nil {
+		return github.RepositoryRef{}, err
+	}
+
+	return tokens.ResolveRepository(ctx, repository)
+}
+
+// ProveAdmin proves the user by GitHub's id an admin of the repository ref names.
+func (a *WorkspaceAccess) ProveAdmin(ctx context.Context, ref github.RepositoryRef, userID int64) error {
+	tokens, err := a.tokensFor(ref.FullName)
+	if err != nil {
+		return err
+	}
+
+	_, err = tokens.ProveRepositoryAdmin(ctx, github.WorkspaceRequest{Repository: ref.FullName,
+		RepositoryID: ref.ID, OrgID: ref.OwnerID, UserID: userID})
+
+	return err
+}
+
+// ProveWriter proves the user by GitHub's id may write to the repository ref names.
+func (a *WorkspaceAccess) ProveWriter(ctx context.Context, ref github.RepositoryRef, userID int64) error {
+	tokens, err := a.tokensFor(ref.FullName)
+	if err != nil {
+		return err
+	}
+
+	_, err = tokens.ProveWriteAccess(ctx, github.WorkspaceRequest{Repository: ref.FullName,
+		RepositoryID: ref.ID, OrgID: ref.OwnerID, UserID: userID})
+
+	return err
+}
+
 // Mint proves a workspace's owner may still write and mints its repository token,
 // what a launch puts in the guest's metadata and every renewal replaces there
 // before github.RepositoryTokenRenewal is left on the last.
@@ -216,14 +256,6 @@ func (a *WorkspaceAccess) tokensFor(repository string) (github.WorkspaceTokens, 
 	a.apps[target.Name] = keptApp{keyDigest: digest, tokens: tokens}
 
 	return tokens, nil
-}
-
-// GuestRepositoryToken is a minted token as the guest's metadata carries it: the one
-// place a github.RepositoryToken becomes agentauth's, so internal/github stays free
-// of the guest's words and nothing else hand-rolls the conversion.
-func GuestRepositoryToken(tok github.RepositoryToken) agentauth.RepositoryToken {
-	return agentauth.RepositoryToken{Repository: tok.Repository, Token: agentauth.Secret(tok.Bearer()),
-		Expiration: tok.ExpiresAt()}
 }
 
 // anyWorkspacesApp reports whether some target declares a workspaces App.

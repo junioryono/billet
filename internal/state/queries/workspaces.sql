@@ -17,7 +17,7 @@ VALUES (@id, @owner, @organisation, @repository, @name, @golden_id, @volume, @vo
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces WHERE id = @id;
 
 -- name: ListWorkspaces :many
@@ -26,7 +26,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -39,7 +39,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE owner_id = @owner_id AND owner_id > 0
    AND (CAST(@include_ended AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -52,7 +52,7 @@ SELECT id, owner, organisation, repository, name, golden_id, volume, volume_hold
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id;
@@ -76,6 +76,14 @@ UPDATE workspaces
        request = @request, recovery = @recovery, fork_view = @fork_view,
        updated_at = @updated_at, destroyed_at = @destroyed_at, epoch = epoch + 1
  WHERE id = @id AND epoch = @epoch;
+
+-- name: SetWorkspaceTokenRefusal :execrows
+-- Why a running workspace has no repository token (#1001), a closed reason code, or
+-- empty once one is delivered. An observation, as an activity is: it moves no epoch,
+-- so it never fences a decision a controller read the row for, and it is written only
+-- when it changes.
+UPDATE workspaces SET token_refusal = @token_refusal
+ WHERE id = @id AND token_refusal <> @token_refusal;
 
 -- name: RequestWorkspace :execrows
 -- Record an explicit request that names a workspace. Only an open workspace with no
@@ -228,7 +236,7 @@ SELECT id, workspace_id, compute_id, node, store_id, snap, for_workspace, state,
 -- The hosts a workspace or a golden build may be placed on: in contact, taking
 -- work, and saying what they can do with workspaces.
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
-       runs_workspaces, builds_goldens, golden_store
+       runs_workspaces, builds_goldens, golden_store, suspends_workspaces
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name;
@@ -238,7 +246,7 @@ SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectur
 -- own transaction, so a re-registration that says less is held to it at once.
 UPDATE nodes
    SET runs_workspaces = @runs_workspaces, builds_goldens = @builds_goldens,
-       golden_store = @golden_store
+       golden_store = @golden_store, suspends_workspaces = @suspends_workspaces
  WHERE name = @name;
 
 -- name: UpsertNodeFingerprint :exec
@@ -260,3 +268,67 @@ SELECT f.node, f.fingerprint
 -- When an operator took one host out of the fleet, or '' while it is a member: the
 -- one case an operator may assert a workspace compute there is gone.
 SELECT decommissioned_at FROM nodes WHERE name = @name;
+
+-- name: RecordWorkspaceDispatch :exec
+-- That a start of a workspace's VMM was handed to a host, recorded once and never
+-- cleared (migration 96): only its absence proves no checkout was ever claimed. A start
+-- is handed over only at the store's wire, so it is store-checked; an earlier row,
+-- unchecked, is kept.
+INSERT INTO workspace_dispatches (workspace_id, first_at, store_checked)
+VALUES (@workspace_id, @first_at, 1)
+ON CONFLICT (workspace_id) DO NOTHING;
+
+-- name: ReadWorkspaceDispatch :one
+-- Whether a start of a workspace's VMM was ever handed to a host, and whether every
+-- one was store-checked.
+SELECT first_at, store_checked FROM workspace_dispatches WHERE workspace_id = @workspace_id;
+
+-- name: InsertWorkspaceDestroyProof :exec
+-- The proof a workspace's destroy was settled on, written in the transaction that ends
+-- it.
+INSERT INTO workspace_destroy_proofs (workspace_id, proof, lost_store, recorded_at)
+VALUES (@workspace_id, @proof, @lost_store, @recorded_at);
+
+-- name: ReadWorkspaceDestroyProof :one
+-- What a destroyed workspace's storage was settled on.
+SELECT proof, lost_store, recorded_at FROM workspace_destroy_proofs WHERE workspace_id = @workspace_id;
+
+-- name: ListWorkspaceComputeStores :many
+-- Every store a workspace's VMMs were placed on.
+SELECT DISTINCT store_id FROM workspace_computes
+ WHERE workspace_id = @workspace_id AND store_id <> ''
+ ORDER BY store_id;
+
+-- name: InsertLostWorkspaceStore :exec
+-- An operator's acknowledgement that a store is gone for good.
+INSERT INTO lost_workspace_stores (id, store_id, reason, acknowledged_by, acknowledged_at)
+VALUES (@id, @store_id, @reason, @acknowledged_by, @acknowledged_at);
+
+-- name: ReadOpenLostWorkspaceStore :one
+-- A store's acknowledgement no registration has ended since.
+SELECT id, store_id, reason, acknowledged_by, acknowledged_at FROM lost_workspace_stores
+ WHERE store_id = @store_id AND ended_at = '';
+
+-- name: EndLostWorkspaceStores :execrows
+-- A registration naming a store ends its open acknowledgement, in the registration's own
+-- transaction.
+UPDATE lost_workspace_stores SET ended_at = @ended_at, ended_by = @ended_by
+ WHERE store_id = @store_id AND ended_at = '';
+
+-- name: CountStoreMembers :one
+-- How many hosts not decommissioned, live or not, drained or not, are on a store: one
+-- that says so, or one a workspace's VMM was ever placed on there that now says no store
+-- at all (a failed probe of its store registers none). One that says another store
+-- left this one.
+SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
+ WHERE n.decommissioned_at = ''
+   AND (n.golden_store = @store_id
+        OR (n.golden_store = ''
+            AND EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = @store_id)));
+
+-- name: ListStoreHosts :many
+-- The hosts in contact that say they are on a store, drained or not: any of them can
+-- discard a checkout in it once every VMM that held it is proved gone.
+SELECT name, wire_version FROM nodes
+ WHERE live = 1 AND decommissioned_at = '' AND golden_store = @store_id
+ ORDER BY name;

@@ -90,14 +90,7 @@ func (c *Config) validateWorkspaces() []error {
 
 	w := c.Server.Workspaces
 
-	// A FORK IS PROVED UNIQUE BEFORE IT IS RELEASED (#938), and placed only on a node
-	// that proves it, but #976's operations can still strand a workspace or reach a fork
-	// before its proof (#1070). So the block that would turn workspaces on is refused
-	// rather than accepted; the checks below still run, so a block written now says
-	// everything that is wrong with it at once.
-	errs := []error{errors.New("server.workspaces is refused: a Firecracker workspace can still be stranded, " +
-		"or its fork reached before it is proved unique, which #1070 tracks, and this block becomes usable when " +
-		"it is fixed")}
+	var errs []error
 
 	// A WORKSPACE'S EGRESS IS ALWAYS A LIST (ADR-017), so a control plane that runs
 	// workspaces names the one they get, and the most any may ask for.

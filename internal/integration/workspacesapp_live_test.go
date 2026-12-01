@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 )
@@ -468,7 +468,9 @@ func guestHelper(t *testing.T, tok github.RepositoryToken) string {
 		t.Fatalf("build billet: %v\n%s", err, out)
 	}
 
-	doc, err := app.GuestRepositoryToken(tok).Document()
+	// AS THE NODE HANDS IT THE GUEST: the guest's document, from the token minted.
+	doc, err := agentauth.RepositoryToken{Repository: tok.Repository, Token: agentauth.Secret(tok.Bearer()),
+		Expiration: tok.ExpiresAt()}.Document()
 	if err != nil {
 		t.Fatalf("the token's document: %v", err)
 	}

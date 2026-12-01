@@ -1557,6 +1557,16 @@ else
         debug.attach could not be attached to, and a held VM would serve nothing"
 fi
 
+GUEST_ATTACH_WORKSPACE_UNIT="$MNT/etc/systemd/system/billet-guest-attach-workspace.service"
+if [ -f "$GUEST_ATTACH_WORKSPACE_UNIT" ] &&
+	grep -Fxq 'ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout' \
+		"$GUEST_ATTACH_WORKSPACE_UNIT"; then
+	pass "a workspace's terminal server is a unit of its own, starting in its checkout"
+else
+	fail "no billet-guest-attach-workspace.service running billet guest attach-serve in the checkout;
+        a workspace could not be attached to"
+fi
+
 DOCKER_CACHE="$MNT/usr/local/bin/billet-docker-cache"
 if [ -x "$DOCKER_CACHE" ] && grep -Fq '[ "$status" = 100 ]' "$DOCKER_CACHE" &&
 	grep -Fq '/v1/docker-store' "$DOCKER_CACHE" &&
@@ -1726,6 +1736,16 @@ if grep -Fq 'if ! receive_deliveries; then' "$AGENT" && grep -Fq 'deliveries=$(f
 else
 	fail "the agent has no delivery stage; what is delivered to a workspace launched from this image would be
         left unread"
+fi
+
+# A WORKSPACE'S GIT ASKS BILLET FOR ITS REPOSITORY TOKEN (#1001): an agent that does not
+# tell it to would leave the token its host delivers unused, and every push would fail.
+if grep -Fq 'configure_git' "$AGENT" && grep -Fq 'guest repository-token' "$AGENT" &&
+	grep -Fq 'credential.https://github.com.useHttpPath true' "$AGENT"; then
+	pass "the agent tells a workspace's git to ask billet for its repository token"
+else
+	fail "the agent does not tell a workspace's git to ask billet for its repository token; a workspace
+        launched from this image could not push"
 fi
 
 buildx_plugin=""

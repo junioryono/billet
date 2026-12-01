@@ -11,8 +11,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/junioryono/billet/internal/state/ledgerdb"
 )
 
 // postgresDSNEnv names the environment variable that points these tests at a
@@ -463,6 +466,274 @@ func TestTwoHandlesOnOneLedgerShareItsLockKey(t *testing.T) {
 	if firstKey != secondKey {
 		t.Errorf("two handles on one ledger have lock keys %d and %d, so they would take "+
 			"different advisory locks and write concurrently", firstKey, secondKey)
+	}
+}
+
+// scenarioBound bounds one isolation scenario from its open to its last
+// assertion, so a stalled server fails the test rather than the package's
+// timeout.
+const scenarioBound = time.Minute
+
+// isolationDefaults are the session defaults a write must not inherit: the two
+// whose snapshot is taken at a transaction's first statement.
+var isolationDefaults = []struct{ name, level string }{
+	{"repeatable_read", "repeatable read"},
+	{"serializable", "serializable"},
+}
+
+// openPostgresAtDefault opens and claims a control plane whose every session
+// defaults to level, as a role's or a database's default_transaction_isolation
+// would make it, and proves the default took on the writer.
+//
+// A STARTUP PARAMETER IN THE TEST'S OWN DSN, never ALTER ROLE: the role is the
+// CI server's shared one, and a transaction inherits the session's default
+// whichever of the two set it. ctx bounds the open, the claim and the read.
+func openPostgresAtDefault(ctx context.Context, t *testing.T, level string) *DB {
+	t.Helper()
+
+	u, err := url.Parse(string(requirePostgres(t)))
+	if err != nil {
+		t.Fatalf("parse the test DSN: %v", err)
+	}
+
+	q := u.Query()
+	q.Set("default_transaction_isolation", level)
+	u.RawQuery = q.Encode()
+
+	db, err := OpenPostgres(ctx, t.TempDir(), DSN(u.String()))
+	if err != nil {
+		t.Fatalf("OpenPostgres under a %s default: %v", level, err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	if _, err := db.ClaimController(ctx, "host-a", testDeployment); err != nil {
+		t.Fatalf("ClaimController under a %s default: %v", level, err)
+	}
+
+	var got string
+	if err := db.w.QueryRowContext(ctx, `SHOW default_transaction_isolation`).Scan(&got); err != nil {
+		t.Fatalf("read the writer's default isolation: %v", err)
+	}
+
+	if got != level {
+		t.Fatalf("the writer's default_transaction_isolation is %q, want %q; the test would "+
+			"prove nothing about a default it never had", got, level)
+	}
+
+	return db
+}
+
+// A WRITE RUNS AT READ COMMITTED WHATEVER THE SESSION'S DEFAULT (#1052).
+//
+// The direct statement of the mechanism: the isolation is stated in the BEGIN,
+// so a role, database or connection default cannot reach it.
+func TestAPostgresWriteRunsAtReadCommittedWhateverTheDefault(t *testing.T) {
+	for _, d := range append([]struct{ name, level string }{{"read_committed", "read committed"}},
+		isolationDefaults...) {
+		t.Run(d.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), scenarioBound)
+			t.Cleanup(cancel)
+
+			db := openPostgresAtDefault(ctx, t, d.level)
+
+			var got string
+			if err := db.Tx(ctx, func(tx *sql.Tx) error {
+				return tx.QueryRowContext(ctx, `SHOW transaction_isolation`).Scan(&got)
+			}); err != nil {
+				t.Fatalf("Tx: %v", err)
+			}
+
+			if got != "read committed" {
+				t.Errorf("a write transaction under a %s default ran at %q, want read committed",
+					d.level, got)
+			}
+		})
+	}
+}
+
+// A WRITER SEES THE COMMIT IT WAITED BEHIND, WHICH IS WHAT THE EPOCH FENCE IS (#1052).
+//
+// checkLeadership's proof is that a successor's claim takes the writer's lock,
+// so a write that wins the lock after it reads the successor's epoch. At
+// REPEATABLE READ or SERIALIZABLE the snapshot is taken at the first statement,
+// the advisory lock itself, before the lock is granted, and the fenced
+// controller reads its own epoch, passes, and writes.
+//
+// THE PLANE IS OBSERVED WAITING INSIDE THE LOCK STATEMENT, BLOCKED BY THE
+// HOLDER, BEFORE THE HOLDER COMMITS, because that is the window: a commit
+// before the plane asked would be seen at any isolation, and the test would pass
+// without the fix. For the same reason the write must win the lock on the
+// attempt that was observed: its writer's lock_timeout is widened past the
+// scenario's own bound, and the observer must see no retry, since a retry begins
+// a new transaction whose snapshot could follow the commit.
+func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
+	for _, d := range isolationDefaults {
+		t.Run(d.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), scenarioBound)
+			t.Cleanup(cancel)
+
+			plane := openPostgresAtDefault(ctx, t, d.level)
+
+			// LONGER THAN THE SCENARIO, so within it the observed wait can only
+			// end in the lock.
+			if _, err := plane.w.ExecContext(ctx, `SET lock_timeout = '120s'`); err != nil {
+				t.Fatalf("widen the writer's lock_timeout: %v", err)
+			}
+
+			var writerPID int64
+			if err := plane.w.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&writerPID); err != nil {
+				t.Fatalf("read the writer's backend pid: %v", err)
+			}
+
+			// THE SUCCESSOR'S CLAIM, as ClaimController writes it: under the
+			// writer's lock, advancing the epoch. A session of its own, so it is
+			// another process as far as the server can tell.
+			successor, err := sql.Open("pgx", string(postgresDSNOf(t, plane)))
+			if err != nil {
+				t.Fatalf("open the successor's session: %v", err)
+			}
+
+			t.Cleanup(func() { _ = successor.Close() })
+
+			// NOT ctx: the cleanup below rolls the claim back after t.Context()
+			// is cancelled, and database/sql binds a transaction to the context
+			// it began on. Bounded all the same; database/sql rolls the
+			// transaction back when this one ends.
+			holderCtx, cancelHolder := context.WithTimeout(context.WithoutCancel(t.Context()), scenarioBound)
+			t.Cleanup(cancelHolder)
+
+			claim, err := successor.BeginTx(holderCtx, nil)
+			if err != nil {
+				t.Fatalf("begin the successor's claim: %v", err)
+			}
+
+			// After the commit this is ErrTxDone; anything else is the writer's
+			// lock still held by a test that failed before committing.
+			t.Cleanup(func() {
+				if err := claim.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+					t.Errorf("release the successor's claim: %v", err)
+				}
+			})
+
+			var holderPID int64
+			if err := claim.QueryRowContext(holderCtx, `SELECT pg_backend_pid()`).Scan(&holderPID); err != nil {
+				t.Fatalf("read the successor's backend pid: %v", err)
+			}
+
+			if err := plane.backend.beginWrite(holderCtx, claim); err != nil {
+				t.Fatalf("take the writer's lock for the successor: %v", err)
+			}
+
+			epoch, err := WriteQueries(claim).ClaimController(holderCtx, ledgerdb.ClaimControllerParams{
+				Holder:    "host-b",
+				ClaimedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			})
+			if err != nil {
+				t.Fatalf("advance the epoch for the successor: %v", err)
+			}
+
+			if epoch != 2 {
+				t.Fatalf("the successor's epoch is %d, want 2", epoch)
+			}
+
+			obs := &recordingObserver{}
+			plane.Observe(obs)
+
+			var (
+				ran      atomic.Bool
+				written  error
+				finished = make(chan struct{})
+			)
+
+			go func() {
+				defer close(finished)
+
+				written = plane.Tx(ctx, func(*sql.Tx) error {
+					ran.Store(true)
+
+					return nil
+				})
+			}()
+
+			// JOINED ON EVERY PATH, before the pools close: a Fatal below
+			// cancels the write and waits for it.
+			t.Cleanup(func() {
+				cancel()
+				<-finished
+			})
+
+			awaitTheWriterBlockedBy(ctx, t, successor, plane, writerPID, holderPID)
+
+			if err := claim.Commit(); err != nil {
+				t.Fatalf("commit the successor's claim: %v", err)
+			}
+
+			<-finished
+
+			if ran.Load() {
+				t.Fatalf("under a %s default the replaced controller's write passed its fence and "+
+					"ran (Tx returned %v): its snapshot was taken before the lock was granted, so it "+
+					"never saw the successor's claim it waited behind", d.level, written)
+			}
+
+			if !errors.Is(written, ErrLeadershipLost) {
+				t.Fatalf("the replaced controller's write = %v, want ErrLeadershipLost", written)
+			}
+
+			if _, _, retries := obs.snapshot(); retries != 0 {
+				t.Fatalf("the write retried its BEGIN %d times, so the test cannot establish that "+
+					"the attempt observed waiting is the one that won the lock", retries)
+			}
+		})
+	}
+}
+
+// postgresDSNOf is the DSN plane was opened with, isolation default and
+// all, so a second session is the same kind of session.
+func postgresDSNOf(t *testing.T, plane *DB) DSN {
+	t.Helper()
+
+	be, ok := plane.backend.(*postgresBackend)
+	if !ok {
+		t.Fatalf("this handle is on the %s backend", plane.backend.engine())
+	}
+
+	return be.dsn
+}
+
+// awaitTheWriterBlockedBy blocks until the session writerPID is waiting for
+// plane's writer lock and the server names holderPID as what blocks it, which is
+// the proof the write under test is inside pg_advisory_xact_lock, behind the
+// holder, rather than not yet asking or waiting on something else. ctx bounds
+// the wait.
+func awaitTheWriterBlockedBy(
+	ctx context.Context, t *testing.T, observer *sql.DB, plane *DB, writerPID, holderPID int64,
+) {
+	t.Helper()
+
+	// pg_locks shows the two int4 keys of pg_advisory_xact_lock(int4, int4) as
+	// the oids classid and objid, with objsubid 2.
+	class := int64(uint32(advisoryClassWriter))
+	key := int64(uint32(int32(postgresLockKey(t, plane))))
+
+	for {
+		var blocked bool
+
+		if err := observer.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND locktype = 'advisory' `+
+				`AND NOT granted AND classid::bigint = $2 AND objid::bigint = $3 AND objsubid = 2) `+
+				`AND $4::int = ANY (pg_blocking_pids($1))`,
+			writerPID, class, key, holderPID).Scan(&blocked); err != nil {
+			t.Fatalf("the write was never seen blocked on the writer's lock by the successor, so "+
+				"committing the successor would prove nothing about what it saw: %v", err)
+		}
+
+		if blocked {
+			return
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

@@ -14,6 +14,8 @@ shared-uplink
 cache-parity
 ledger-write-budget
 workspace-snapshots
+sealing-kms
+workspace-secrets
 snapshot-start
 shared-node-queue-wait
 ci-capacity
@@ -22,6 +24,7 @@ job-attach
 sign-in
 ssh-attach
 browser-engine
+browser-sessions
 assignment-protocol
 guest-release-removal
 job-reruns
@@ -59,6 +62,8 @@ docker-toolset-image
 | [Cache parity](cache-parity.md) | what each cache costs without billet on the reference deployment, what git and GitHub measurably do that the Git proxy's design rests on, and what is still to be measured once the caches are deployed |
 | [The stale rollout that downgraded a control plane](stale-rollout-downgrade.md) | the day a real control plane was moved backwards by its own updater: the three defects that had to line up, what each guard should have said, and what an operator does to a host left that way |
 | [The ledger's write budget](ledger-write-budget.md) | what a renewal, a purchase and a placement cost against the ledger's one writer slot on both engines, on a laptop and then at the target fleet on server hardware with SQLite and a PostgreSQL on its own machine, each on network block storage and on NVMe; why a listener renews its leases in one commit a pass, and how placement stopped growing with the fleet squared |
+| [A sealing key held in AWS KMS](sealing-kms.md) | what billet's sealing did with a key-encryption key held in AWS KMS, under a role granted only Encrypt, Decrypt and GenerateDataKey on one key: the commands, a denied fourth action, the encryption context KMS accepts, a rotation out to a key file and back, and a backup from before a shred opening nothing once the key's deletion was pending |
+| [Workspace secrets](workspace-secrets.md) | what GitHub answered the workspaces App's `metadata: read` token for the proof of who may declare a workspace secret: a repository's admin proved by the collaborator-permission endpoint, and an organisation's by nothing the App holds |
 | [Workspace snapshots](workspace-snapshots.md) | what Firecracker did when one warm guest was snapshotted and restored many times: millisecond restores, per-fork memory, VMGenID driver binding, differing kernel random samples and duplicated userspace RNG state, MMDS and logging order, clone networking, vsock and the clock across a snapshot, and the memory file under the jailer |
 | [Starting a runner from a snapshot](snapshot-start.md) | real GitHub jobs run from guests booted cold and from forks of a golden captured with its runner waiting for a registration, on the reference node beside production on 2026-11-14: a restored guest having its runner's registration a median 0.76 s after billet was asked against 6.5 s cold, GitHub starting the job 5 s sooner, and the restored VMM holding 310 MiB PSS at that point against 651 MiB, 250 MiB of it file-backed |
 | [Queue wait on a shared node](shared-node-queue-wait.md) | why an organization's jobs waited up to 55 minutes on 2026-10-16: a node full by memory at 120 of its 180 vCPU, a workload that tripled beside billet's own CI, the admission order and each tier's own backlog at GitHub, and what the cold lint runs and the uplink showed |
@@ -68,6 +73,7 @@ docker-toolset-image
 | [Attaching to a job](job-attach.md) | a terminal in a real microVM during a job and after its runner exited (2026-11-05), and a failed job's VM held, attached to, released, kept across a restart and destroyed 15.4 s after its bound, through the whole stack (2026-11-07); and the same through the real `billet server` and real GitHub jobs on SQLite and PostgreSQL, including a drain that waited for a hold and one that cut it, and, on #794's branch, two restarts whose held VMs were destroyed about 24 s after their bounds while GitHub still refused the new session (2026-11-07) |
 | [Attaching over SSH](ssh-attach.md) | what GitHub answered on 2026-11-30 to the reads an SSH attach decides from, through billet's client for an App holding billet's runner permissions: a run attempt's triggering user with `actions: read`, a collaborator's permission with `metadata: read` alone and `none` with a 200 for an outsider, the keys page's shapes; and what the SSH library binds an identity to |
 | [The browser engine](browser-engine.md) | what Google Chrome 158 did in a guest-like container on 2026-12-01: its DevTools port and pipe, its headless product and user agent, the narrowest window it makes, a compact page by emulation, Xvfb's socket, a screencast, why the focused field is polled; what a sign-in leaves in a profile and what restores from the allowlisted files on another host, with and without the policy; and what the engine's real tests prove on every run |
+| [Browser sessions](browser-sessions.md) | an application's browser session in a real Firecracker guest on ubuntu-01, 2026-12-01: the restore, the engine and Chrome's start timed to a usable CDP endpoint, what the guest reported as its own, a page from the network through the session's namespace; and the three faults the measurement found first: Chrome's path on a billet image, the CDP proxy over vsock, and the barrier's bound on snapd under load |
 | [What GitHub.com does with an assignment](assignment-protocol.md) | the protocol facts the steady advertisement rests on, measured 2026-10-21: how long an unrun assignment is kept (cancelled twice after about five minutes, then held at least 80 minutes), what the advertised ceiling counts, that lowering it to zero did not revoke fresh assignments early, how fast capacity is used, what a cancellation looks like, what a new session restores, and how many sessions one installation holds |
 | [Removing the guest releases published before #584](guest-release-removal.md) | the 19 `guest-*` releases removed on 2026-10-22 because they carried components billet may not redistribute and no corresponding source, the release that replaced them, and what that does to a deployment |
 | [CPU placement and idle power](cpu-placement.md) | what pinning microVMs to host cpus (`compact`, `spread`, `packed`) and capping the cpu while idle did to run time and power on the reference node on 2026-10-23, in three drained sessions with the wall meter beside RAPL: compact slower than spread on every load spread could hold, but using less energy on a memory-bound load at half the threads; sharing a CCD's L3 costing little and idle CCDs showing no energy saving; no cpu ceiling showing an idle saving; boost off saving energy under compact and costing it under spread; `node.power` restoring a launch's ceiling in about 20 ms; and billet's energy attribution at a mean 0.89 of the package's energy above idle, the shortfall tracking the host's own CPU |

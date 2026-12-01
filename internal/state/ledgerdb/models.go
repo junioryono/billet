@@ -25,6 +25,31 @@ type AlertRule struct {
 	MutedBy     string
 }
 
+type Application struct {
+	ApplicationID         string
+	Name                  string
+	OwnerID               int64
+	OwnerLogin            string
+	OwnerType             string
+	MaxContexts           int64
+	MaxConcurrentSessions int64
+	MaxSessionsPerMinute  int64
+	CreatedAt             string
+	CreatedBy             string
+	RemovedAt             string
+	RemovedBy             string
+}
+
+type ApplicationEvent struct {
+	ID            string
+	At            string
+	Kind          string
+	ApplicationID string
+	KeyID         string
+	Actor         string
+	Detail        string
+}
+
 type CacheBlock struct {
 	Kind       string
 	ScopeType  string
@@ -56,6 +81,15 @@ type CredentialSweep struct {
 	Unaccounted  int64
 	ForeignNames int64
 	Error        string
+}
+
+type EdgeGithubLink struct {
+	Issuer        string
+	Subject       string
+	GithubID      int64
+	GithubLogin   string
+	LinkedAt      string
+	LinkedSession string
 }
 
 type ForceDestroy struct {
@@ -347,6 +381,7 @@ type Workspace struct {
 	OrganisationID int64
 	RepositoryID   int64
 	Network        string
+	TokenRefusal   string
 }
 
 type WorkspaceCompute struct {
@@ -391,6 +426,21 @@ type WorkspaceGeneration struct {
 	CompletedAt   string
 	ClaimedAt     string
 	Detail        string
+}
+
+type WorkspaceSecretEvent struct {
+	ID          string
+	At          string
+	Kind        string
+	ScopeKind   string
+	ScopeID     string
+	SecretID    string
+	TargetKind  string
+	Name        string
+	Actor       string
+	WorkspaceID string
+	ComputeID   string
+	Detail      string
 }
 
 type WorkspaceView struct {

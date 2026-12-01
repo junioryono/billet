@@ -18,7 +18,13 @@ const (
 	KindGitHub Kind = "github"
 	// KindOIDC is a person or program a configured issuer vouched for.
 	KindOIDC Kind = "oidc"
+	// KindApplication is a program an operator registered, by one of its keys
+	// (#1025): no person, and never counted as one.
+	KindApplication Kind = "application"
 )
+
+// IssuerApplication is the Issuer of an application's principal.
+const IssuerApplication = "application"
 
 // Principal is who a request is for. The zero value is nobody.
 type Principal struct {
@@ -32,35 +38,68 @@ type Principal struct {
 	DisplayName string
 	// SessionID is the session the request presented, empty for a bearer token.
 	SessionID string
+	// LinkedID and LinkedLogin are the GitHub account an issuer's subject linked
+	// (ADR-036), GitHub's decimal id and login, empty for none and for a GitHub
+	// person, who is themselves.
+	LinkedID    string
+	LinkedLogin string
 	// TokenID is the grant a billet-minted token names, empty for anything else.
 	// A token acts for the GitHub person who approved it, so Kind is KindGitHub.
 	TokenID string
+	// ApplicationID and KeyID are the application and the key of a request an
+	// application's key authenticated (KindApplication), empty for anything else.
+	// Its Subject is the application's name and its Issuer IssuerApplication. What
+	// it acts on is scoped by ApplicationID alone, never by anything the request
+	// says.
+	ApplicationID string
+	KeyID         string
 }
 
-// GitHubID is GitHub's numeric id for a GitHub person, false for anybody else:
-// an issuer's subject, or a session from before ids were kept.
+// GitHubID is GitHub's numeric id for the GitHub person a request counts as: a
+// GitHub person's own, or the account an issuer's subject linked. False for
+// anybody else, an unlinked issuer's subject and a session from before ids were
+// kept included; never a guess at one.
 func (p Principal) GitHubID() (int64, bool) {
-	if p.Kind != KindGitHub || p.SubjectID == "" {
+	switch p.Kind {
+	case KindGitHub:
+		return githubID(p.SubjectID)
+	case KindOIDC:
+		return githubID(p.LinkedID)
+	}
+
+	return 0, false
+}
+
+// GitHubLogin is the GitHub login of the person GitHubID names, false whenever
+// GitHubID is: a GitHub sign-in's subject, or the login an issuer's subject
+// linked. Read it rather than Subject, which is an issuer's own name for anyone
+// else.
+func (p Principal) GitHubLogin() (string, bool) {
+	if _, ok := p.GitHubID(); !ok {
+		return "", false
+	}
+
+	login := p.Subject
+	if p.Kind == KindOIDC {
+		login = p.LinkedLogin
+	}
+
+	return login, login != ""
+}
+
+// githubID is a GitHub id as a session keeps it: a positive decimal written
+// plainly, and nothing else.
+func githubID(s string) (int64, bool) {
+	if s == "" {
 		return 0, false
 	}
 
-	n, err := strconv.ParseInt(p.SubjectID, 10, 64)
-	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != p.SubjectID {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != s {
 		return 0, false
 	}
 
 	return n, true
-}
-
-// GitHubLogin is the GitHub login the principal acts as, beside GitHubID: a
-// GitHub sign-in's subject. Read it rather than Subject, which is an issuer's own
-// name for anyone else.
-func (p Principal) GitHubLogin() (string, bool) {
-	if _, ok := p.GitHubID(); !ok || p.Kind != KindGitHub || p.Subject == "" {
-		return "", false
-	}
-
-	return p.Subject, true
 }
 
 // Scope is what a principal may see: whole organisations and single
@@ -148,8 +187,9 @@ type Grant struct {
 	Principal Principal
 	ExpiresAt time.Time
 	// Resource is the one resource a billet-minted token was approved for (an
-	// origin's /mcp or /api/v1), and Scopes what it was approved to do there; both
-	// empty for a session or an issuer's token, which is the person themselves.
+	// origin's /mcp or /api/v1), and Scopes what it was approved to do there, or
+	// what an application's key carries; both empty for a session or an issuer's
+	// token, which is the person themselves.
 	Resource string
 	Scopes   []string
 
@@ -167,6 +207,23 @@ func NewGrant(ctx context.Context, p Principal, scope Scope, expiresAt time.Time
 	return &Grant{Principal: p, ExpiresAt: expiresAt, scope: scope, done: done, cancel: cancel}
 }
 
+// NewApplicationGrant is a grant for an application's key: it permits the key's
+// scopes and nothing else. A zero expiresAt is a key made with no expiry, whose
+// grant holds until it is ended (a revocation, the edge stopping).
+func NewApplicationGrant(ctx context.Context, p Principal, scopes []string, expiresAt time.Time) *Grant {
+	var (
+		done   context.Context
+		cancel context.CancelFunc
+	)
+	if expiresAt.IsZero() {
+		done, cancel = context.WithCancel(ctx)
+	} else {
+		done, cancel = context.WithDeadline(ctx, expiresAt)
+	}
+
+	return &Grant{Principal: p, ExpiresAt: expiresAt, Scopes: slices.Clone(scopes), done: done, cancel: cancel}
+}
+
 // NewTokenGrant is a grant for a billet-minted token: NewGrant, bound to the
 // resource and scopes the person approved.
 func NewTokenGrant(ctx context.Context, p Principal, resource string, scopes []string, expiresAt time.Time,
@@ -180,11 +237,15 @@ func NewTokenGrant(ctx context.Context, p Principal, resource string, scopes []s
 // IsToken says the grant is a billet-minted token's.
 func (g *Grant) IsToken() bool { return g.Principal.TokenID != "" }
 
+// IsApplication says the grant is an application's key's.
+func (g *Grant) IsApplication() bool { return g.Principal.Kind == KindApplication }
+
 // Permits says the grant may do what scope names: a session or an issuer's
 // token is its person, and may do whatever the route allows that person; a
-// billet-minted token only what it was approved for.
+// billet-minted token only what it was approved for, and an application's key
+// only the scopes it carries.
 func (g *Grant) Permits(scope string) bool {
-	if !g.IsToken() {
+	if !g.IsToken() && !g.IsApplication() {
 		return true
 	}
 

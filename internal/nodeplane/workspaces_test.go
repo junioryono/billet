@@ -29,6 +29,18 @@ func TestAWorkspaceCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); got != (nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a registration that said nothing has a capability: %+v", got)
 	}
+
+	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT: below, the rest is kept and it is not.
+	suspends := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true}
+
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); got != *said {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends-1, got, *said)
+	}
+
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); got != *suspends {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends, got,
+			*suspends)
+	}
 }
 
 // A WORKSPACE COMMAND IS NEVER QUEUED FOR A NODE THE PLANE DOES NOT KNOW, and says
@@ -115,9 +127,10 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 
 	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
 		nodeapi.CommandWorkspaceResume} {
-		// AT THE NETWORK'S WIRE AND BELOW THE RESTORE BARRIER'S: it reads the list, and
-		// would release a fork it never proved unique (#938).
-		register(nodeapi.VersionRestoreBarrier-1, "older-"+string(kind))
+		// AT THE START-ON-STORE WIRE AND BELOW THE TOKEN'S: it would refuse the workspace's
+		// token, and a start without one could never be given one later (#1001); every older
+		// wire is refused for more besides (#1085).
+		register(nodeapi.VersionRepositoryToken-1, "older-"+string(kind))
 		answered := send(kind)
 
 		if cmd, took, err := p.Poll(t.Context(), "n1", "older-"+string(kind)); err != nil || took {
@@ -130,9 +143,9 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 		}
 
 		// QUEUED UNDER A PROCESS AT THE BARRIER, polled by an older one that replaced it.
-		register(nodeapi.VersionRestoreBarrier, "current-"+string(kind))
+		register(nodeapi.Version, "current-"+string(kind))
 		answered = send(kind)
-		register(nodeapi.VersionRestoreBarrier-1, "replacement-"+string(kind))
+		register(nodeapi.VersionRepositoryToken-1, "replacement-"+string(kind))
 
 		if cmd, took, err := p.Poll(t.Context(), "n1", "replacement-"+string(kind)); err != nil || took {
 			t.Fatalf("an older process that replaced one at the barrier was handed %s, %t, %v", cmd.Kind, took, err)
@@ -142,7 +155,7 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 			t.Fatalf("the %s an older replacement was not handed answered %+v, want not attempted", kind, res)
 		}
 
-		register(nodeapi.VersionRestoreBarrier, "current-"+string(kind))
+		register(nodeapi.Version, "current-"+string(kind))
 		answered = send(kind)
 
 		cmd, took, err := p.Poll(t.Context(), "n1", "current-"+string(kind))
@@ -158,6 +171,49 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 
 		if res := <-answered; !res.OK {
 			t.Fatalf("the delivered %s answered %+v", kind, res)
+		}
+	}
+}
+
+// WHAT ONLY A NODE THAT SUSPENDS DOES GOES ONLY TO A PROCESS AT THE WIRE THAT SAYS IT
+// (VersionWorkspaceSuspends, #1070): one at the restore barrier's wire is not handed it.
+func TestWhatOnlyASuspendingNodeDoesGoesOnlyToAProcessThatSaysIt(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume,
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView} {
+		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+			WithCommandTimeout(5*time.Second))
+		p.SetPollWindowForTest(50 * time.Millisecond)
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceSuspends-1, nodeapi.MinVersion, "older"
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
+				Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}}, WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+			t.Fatalf("a process below the suspending wire was handed %s, %t, %v", cmd.Kind, took, err)
+		}
+
+		if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+			t.Fatalf("the %s an older process was not handed answered %+v, want not delivered", kind, res)
 		}
 	}
 }
@@ -230,23 +286,135 @@ func TestADispatchsFloorIsHeld(t *testing.T) {
 	}
 }
 
-// A DELIVERY OF A KIND NOTHING DEFINES is refused before anything is queued, whatever
-// the command: none is defined yet.
+// aToken is a repository token's delivery, whole.
+func aToken() nodeapi.WorkspaceDelivery {
+	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryRepositoryToken, Repository: "acme/web",
+		Token: nodeapi.NewCredential("ghs_delivered"), ExpiresAt: time.Now().Add(time.Hour)}
+}
+
+// A DELIVERY THE PLANE DOES NOT DEFINE, OR ONE A COMMAND DOES NOT CARRY, is refused
+// before anything is queued, answered not attempted: a kind nothing defines, a
+// repository token missing what it reads, a delivery on a command that is not a
+// workspace's start, and a deliver that delivers nothing (#1001).
 func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 	t.Parallel()
 
 	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
 		WithCommandTimeout(5*time.Second))
 
-	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandGoldenBuild,
-		nodeapi.CommandWorkspaceResume} {
-		res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
-			Network:    &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
-			Deliveries: []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}}, WorkspaceDispatch{})
-		if err != nil || res.OK || !strings.Contains(res.Error, "no delivery is defined") || res.Workspace == nil ||
-			!res.Workspace.NotAttempted {
-			t.Errorf("a %s naming a delivery = %+v, %v; want it answered not attempted, before anything is queued",
-				kind, res, err)
+	network := &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}
+	unknown := aToken()
+	unknown.Kind = "model-credential"
+	noRepository := aToken()
+	noRepository.Repository = ""
+	noToken := aToken()
+	noToken.Token = nodeapi.NewCredential("")
+	noExpiry := aToken()
+	noExpiry.ExpiresAt = time.Time{}
+
+	for name, c := range map[string]struct {
+		kind       nodeapi.CommandKind
+		deliveries []nodeapi.WorkspaceDelivery
+		says       string
+		// repository is the workspace's, acme/web where empty.
+		repository string
+	}{
+		"a kind nothing defines":          {nodeapi.CommandWorkspaceLaunch, []nodeapi.WorkspaceDelivery{unknown}, "which nothing defines", ""},
+		"a token naming no repository":    {nodeapi.CommandWorkspaceFork, []nodeapi.WorkspaceDelivery{noRepository}, "names no repository", ""},
+		"a token with no token":           {nodeapi.CommandWorkspaceResume, []nodeapi.WorkspaceDelivery{noToken}, "carries no token", ""},
+		"a token with no expiry":          {nodeapi.CommandWorkspaceDeliver, []nodeapi.WorkspaceDelivery{noExpiry}, "when it expires", ""},
+		"a delivery to a golden build":    {nodeapi.CommandGoldenBuild, []nodeapi.WorkspaceDelivery{aToken()}, "only a workspace's start", ""},
+		"a delivery to a destroy":         {nodeapi.CommandWorkspaceDestroy, []nodeapi.WorkspaceDelivery{aToken()}, "only a workspace's start", ""},
+		"a deliver that delivers nothing": {nodeapi.CommandWorkspaceDeliver, nil, "delivers nothing", ""},
+		"two tokens":                      {nodeapi.CommandWorkspaceDeliver, []nodeapi.WorkspaceDelivery{aToken(), aToken()}, "more than one", ""},
+		"another repository's token":      {nodeapi.CommandWorkspaceLaunch, []nodeapi.WorkspaceDelivery{aToken()}, "to a workspace of acme/other", "acme/other"},
+	} {
+		if c.repository == "" {
+			c.repository = "acme/web"
 		}
+
+		res, _, err := p.WorkspaceCommand(t.Context(), "n1", c.kind, nodeapi.WorkspaceCommand{Compute: "c1",
+			Network: network, Repository: c.repository,
+			Deliveries: c.deliveries}, WorkspaceDispatch{})
+		if err != nil || res.OK || !strings.Contains(res.Error, c.says) || res.Workspace == nil ||
+			!res.Workspace.NotAttempted {
+			t.Errorf("%s = %+v, %v; want it answered not attempted saying %q, before anything is queued", name, res,
+				err, c.says)
+		}
+
+		if strings.Contains(res.Error, "ghs_delivered") {
+			t.Errorf("%s quoted the token: %s", name, res.Error)
+		}
+	}
+}
+
+// A WORKSPACE'S TOKEN GOES ONLY TO A PROCESS THAT TAKES IT (VersionRepositoryToken,
+// #1001): a deliver is never handed to a process below it, which would refuse it, and
+// is handed, the token whole, to one at it.
+func TestATokensDeliveryGoesOnlyToAProcessThatTakesIt(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(version int, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %d: %v", version, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDeliver,
+				nodeapi.WorkspaceCommand{Compute: "c1", Repository: "acme/web",
+					Deliveries: []nodeapi.WorkspaceDelivery{aToken()}}, WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(nodeapi.VersionRepositoryToken-1, "older")
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the token's wire was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") || res.Workspace == nil ||
+		!res.Workspace.NotAttempted {
+		t.Fatalf("the deliver an older process was not handed answered %+v, want not delivered", res)
+	}
+
+	register(nodeapi.VersionRepositoryToken, "current")
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceDeliver || cmd.Workspace == nil ||
+		len(cmd.Workspace.Deliveries) != 1 || cmd.Workspace.Deliveries[0].Token.Reveal() != "ghs_delivered" {
+		t.Fatalf("a process at the token's wire polled %+v, %t, %v, want the deliver with its token", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered deliver answered %+v", res)
 	}
 }

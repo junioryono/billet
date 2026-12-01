@@ -62,6 +62,12 @@ type workspaceRecord struct {
 	GatewayMAC string `json:"gateway_mac"`
 	// PreviewPorts are the ports a connection the node opens may reach.
 	PreviewPorts []uint16 `json:"preview_ports,omitempty"`
+	// WorkspaceID and Repository are whose VMM this is, recorded by the host as it
+	// starts it (#1001): a repository token is given only to the jail recorded for the
+	// workspace and the repository it names. Empty on a record from before them, which
+	// is given none.
+	WorkspaceID string `json:"workspace_id,omitempty"`
+	Repository  string `json:"repository,omitempty"`
 }
 
 // workspaceNetwork is a workspace record parsed: what is rendered into commands and
@@ -143,9 +149,14 @@ func (p *Provider) checkWorkspace(ctx context.Context, spec provider.Spec, snaps
 	case spec.Trust != provider.TrustTrusted:
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace on a %s tier, and a workspace runs "+
 			"only where it is trusted", spec.Name, spec.Trust)
-	case !spec.Egress.Listed():
+	case spec.Workload != provider.WorkloadBrowser && !spec.Egress.Listed():
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace with no network allowlist, and a "+
 			"workspace's egress is always a list", spec.Name)
+	case spec.Workload == provider.WorkloadBrowser && spec.Egress == nil:
+		// A BROWSER SESSION'S EGRESS IS WATCHED, never unnamed: open is egress.Observe,
+		// said on purpose (provider.CheckBrowser refuses a list). Its namespace refuses
+		// every internal range (workspacenet).
+		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a browser session with no network policy", spec.Name)
 	case !p.pool.IsValid():
 		return goldenNetwork{}, fmt.Errorf("firecracker: %s is a workspace, and this node has no "+
 			"node.firecracker.workspace_network to give its veth an address in", spec.Name)
@@ -224,6 +235,7 @@ func (p *Provider) workspaceRecordFor(res resources, network goldenNetwork, spec
 		Link: link.Host, HostAddr: link.HostAddr.String(), NamespaceAddr: link.NamespaceAddr.String(),
 		Address: network.Address, MAC: network.MAC, Gateway: network.Gateway, GatewayMAC: network.GatewayMAC,
 		PreviewPorts: slices.Clone(spec.Workspace.PreviewPorts),
+		WorkspaceID:  spec.Workspace.WorkspaceID, Repository: spec.Workspace.Repository,
 	}
 
 	// PARSED BEFORE IT IS RECORDED, so nothing is written that a teardown or a restart
@@ -636,11 +648,17 @@ func (p *Provider) attachWorkspaceEgress(ctx context.Context, spec provider.Spec
 }
 
 // applyNamespaceRules puts the namespace's rules in force and proves it from the
-// kernel's listing of them.
+// kernel's listing of them: HELD, the guest reaching nothing beyond its namespace, until
+// its record says its fork was proved unique and released (#938, #1070), so a restored
+// fork's golden services reach nothing in the seconds its barrier takes, and every
+// caller, a launch, its release and a recovery, puts the same rules in force.
 func (p *Provider) applyNamespaceRules(ctx context.Context, j jail, res resources, n workspaceNetwork,
 	in []string,
 ) error {
-	script, err := workspacenet.NamespaceScript(n.bindingFor(res.Tap))
+	binding := n.bindingFor(res.Tap)
+	binding.Held = !res.Released || !res.Unique.proved()
+
+	script, err := workspacenet.NamespaceScript(binding)
 	if err != nil {
 		return err
 	}
@@ -927,7 +945,12 @@ func (p *Provider) DialWorkspace(ctx context.Context, instance string, port uint
 // provedFork refuses unless instance's record says its fork was proved unique and
 // released, or could not be read.
 func (p *Provider) provedFork(instance string) error {
-	res, err := resourcesOf(p.jailFor(instance))
+	j, err := p.jailOf(instance)
+	if err != nil {
+		return fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotRunning, instance, err)
+	}
+
+	res, err := resourcesOf(j)
 	if err != nil {
 		return fmt.Errorf("firecracker: %w: %s: %w", provider.ErrWorkspaceNotRunning, instance, err)
 	}
@@ -935,6 +958,35 @@ func (p *Provider) provedFork(instance string) error {
 	if !res.Released || !res.Unique.proved() {
 		return fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
 			provider.ErrWorkspaceNotRunning, instance)
+	}
+
+	return nil
+}
+
+// openWorkspaceNetwork puts a released fork's namespace rules in force as its record now
+// says, which opens its way out: called once its release is recorded.
+func (p *Provider) openWorkspaceNetwork(ctx context.Context, name string) error {
+	j, res, n, err := p.workspaceJail(name)
+	if err != nil {
+		return err
+	}
+
+	var ns netNamespace
+
+	if w := p.workspaces.get(name); w != nil && w.ns != nil {
+		ns = w.ns
+	} else {
+		held, err := p.namespaceOfVMM(j)
+		if err != nil {
+			return fmt.Errorf("firecracker: reach %s's namespace to open it: %w", name, err)
+		}
+		defer held.Close()
+
+		ns = held
+	}
+
+	if err := p.applyNamespaceRules(ctx, j, res, n, []string{"--net=" + ns.Path(), "--"}); err != nil {
+		return fmt.Errorf("firecracker: open %s's namespace: %w", name, err)
 	}
 
 	return nil
@@ -1180,6 +1232,17 @@ func (p *Provider) keepWorkspace(ctx context.Context, name string) bool {
 	}
 
 	w := &workspaceNet{ns: ns}
+
+	// THE NAMESPACE'S RULES AS ITS RECORD SAYS, FIRST, whatever becomes of its DHCP: a
+	// node that died between a fork's release and opening its namespace left it held,
+	// and one never released is held, whatever rules an earlier billet left there.
+	if err := p.applyNamespaceRules(ctx, j, res, n, []string{"--net=" + ns.Path(), "--"}); err != nil {
+		w.close()
+		p.log.Warn("could not put a running workspace's namespace rules in force; this is tried again at the "+
+			"next recovery", "runner", name, "error", err)
+
+		return true
+	}
 
 	if err := p.serveWorkspace(ctx, w, res.Tap, n.lease); err != nil {
 		w.close()

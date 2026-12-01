@@ -50,6 +50,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
 - **A credential home's key and a model credential reach one guest's metadata and nowhere else, and only `Document` renders them (#513).**
 - **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
+- **A credential the node wire carries renders redacted everywhere but on the wire, and nothing logs a command whole (#1001).**
 - **What billet keeps at rest is sealed for its owner and row under a key the ledger never holds, and a key the ledger names is never answered by minting another (#1024).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
@@ -72,14 +73,20 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A cursor shows nothing of the rows it passed.**
 - **What a repository reader is not shown is one list.**
 - **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
+- **A proxy's assertion is never a credential on its own, and holds a session it made on every request.**
+- **A link is written only after GitHub proves the account in a flow begun from, and returning to, the session it links, and an issuer's grant follows its row.**
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
 - **A preview is its owner's, on an origin of its own, and carries none of billet's credentials to its guest (ADR-040).**
+- **A terminal in a workspace is its owner's, proved again by GitHub's ids when it opens and at every recheck, and refused before its upgrade (ADR-040).**
+- **An application's sign-in is brokered only to the session that started it, and the edge sends no code of its own to itself or a preview (ADR-040).**
+- **A guest's preview URLs are origins alone, and its own.**
 - **The edge's own tokens are hashes, act for a GitHub person by id, and are bound to one resource (#517, ADR-041).**
 - **A registration writes nothing, and consent is bound to its session and its exact request; nothing is redirected before the person decides, and the approval pages send their origin.**
 - **The device grant is the command line's alone, behind a confirmation naming what asked.**
 - **MCP takes only a token minted for it, and the SDK decides nothing.**
 - **In-flight token grants are held apart from sessions.**
+- **An application's key is a hash, the API's alone, permits only its scopes and no person's route, and its revocation ends what it is running (#1025, ADR-044).**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 

@@ -128,7 +128,7 @@ func sealOne(t *testing.T, cfgPath, value string) sealedValue {
 		t.Fatalf("DataKeyFor: %v", err)
 	}
 
-	sealed, err := ring.SealValue(dataKeyPlace(dk), dk.Wrapped, testPlace(owner, dk.ID),
+	sealed, err := ring.SealValue(t.Context(), dataKeyPlace(dk), dk.Wrapped, testPlace(owner, dk.ID),
 		sealing.NewValue([]byte(value)))
 	if err != nil {
 		t.Fatalf("seal: %v", err)
@@ -162,7 +162,7 @@ func openStored(t *testing.T, cfgPath string, v sealedValue) (string, error) {
 		t.Fatalf("ExistingDataKey: %v", err)
 	}
 
-	opened, err := app.SealingRing(t.Context(), cfg, keysDeployment, a).OpenValue(dataKeyPlace(dk), dk.Wrapped,
+	opened, err := app.SealingRing(t.Context(), cfg, keysDeployment, a).OpenValue(t.Context(), dataKeyPlace(dk), dk.Wrapped,
 		testPlace(v.Owner, dk.ID), v.Sealed)
 
 	return string(opened.Reveal()), err
@@ -652,5 +652,291 @@ func TestKeyInitWritesNothingPastARegistryWithNoneCurrent(t *testing.T) {
 
 	if after, _, err := sealing.Present(sealing.Dir(stateDir)); err != nil || !slices.Equal(after, before) {
 		t.Errorf("the refused init left key files %v (%v), not %v", after, err, before)
+	}
+}
+
+// toIdentityStore rewrites the file-backed config at cfgPath, beside it, as the same
+// host under the store identity backend: the same state and identity directory, and
+// the App key held in the store.
+func toIdentityStore(t *testing.T, cfgPath string) string {
+	t.Helper()
+
+	body, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	var kept []string
+
+	for _, line := range strings.Split(string(body), "\n") {
+		if strings.Contains(line, "private_key_path") {
+			continue
+		}
+
+		kept = append(kept, line)
+
+		if strings.HasPrefix(line, "  max_memory:") {
+			kept = append(kept, "  identity:", "    backend: aws-ssm", "    aws_ssm:", "      region: us-east-1",
+				"      prefix: /billet/test")
+		}
+	}
+
+	ssm := filepath.Join(filepath.Dir(cfgPath), "billet-ssm.yaml")
+	if err := os.WriteFile(ssm, []byte(strings.Join(kept, "\n")), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	return ssm
+}
+
+// UNDER THE STORE IDENTITY BACKEND A KEY FILE THE LEDGER STILL NAMES IS NEVER ACTED
+// ON: a rotation away from it into KMS, a first key in KMS past it and its retirement
+// are each refused before anything changes, its file still matching; and `key status`
+// reports each refused without reading one or listing their directory.
+func TestAKeyFileIsNeverActedOnUnderAnIdentityStore(t *testing.T) {
+	cfgPath, _ := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "key", "init", "--config", cfgPath, "--by", "test"); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	if out, err := runKeys(t, "key", "rotate", "--config", cfgPath, "--by", "test"); err != nil {
+		t.Fatalf("key rotate: %v\n%s", err, out)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	registry := func() ([]alloc.SealingKey, []alloc.SealingEvent) {
+		t.Helper()
+
+		a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer closeDB()
+
+		keys, err := a.SealingKeys(t.Context())
+		if err != nil {
+			t.Fatalf("SealingKeys: %v", err)
+		}
+
+		events, err := a.SealingEvents(t.Context(), 100)
+		if err != nil {
+			t.Fatalf("SealingEvents: %v", err)
+		}
+
+		return keys, events
+	}
+
+	keys, events := registry()
+	if len(keys) != 2 || keys[0].State != alloc.SealingKeyPrevious {
+		t.Fatalf("the staged registry: %+v", keys)
+	}
+
+	ssm := toIdentityStore(t, cfgPath)
+	arn := "arn:aws:kms:us-west-2:000000000000:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+	for name, args := range map[string][]string{
+		"rotate --kms": {"key", "rotate", "--config", ssm, "--kms", arn, "--by", "test"},
+		"init --kms":   {"key", "init", "--config", ssm, "--kms", arn, "--by", "test"},
+		"retire":       {"key", "retire", keys[0].ID, "--config", ssm, "--by", "test"},
+	} {
+		if out, err := runKeys(t, args...); !errors.Is(err, app.ErrSealingKeysNotHere) {
+			t.Errorf("%s under the store backend: %v, want ErrSealingKeysNotHere\n%s", name, err, out)
+		}
+	}
+
+	if after, afterEvents := registry(); !slices.EqualFunc(after, keys, func(x, y alloc.SealingKey) bool {
+		return x.ID == y.ID && x.State == y.State
+	}) || len(afterEvents) != len(events) {
+		t.Errorf("a refused act changed the registry or the audit: %+v, %d events against %d", after,
+			len(afterEvents), len(events))
+	}
+
+	// THE KEY DIRECTORY CANNOT EVEN BE LISTED, and status does not try.
+	dir := sealing.Dir(cfg.Server.IdentityDir)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	out, err := runKeys(t, "key", "status", "--config", ssm)
+	if err == nil || strings.Count(out, "REFUSED: the store identity backend keeps no key files") != 2 ||
+		strings.Contains(out, "could not list") {
+		t.Errorf("key status under the store backend: %v\n%s", err, out)
+	}
+}
+
+// A KEY IN KMS NOT ASKED IS SAID TO BE NOT ASKED, never to answer.
+func TestAnUnaskedKeyInKMSIsNotSaidToAnswer(t *testing.T) {
+	t.Parallel()
+
+	got := remoteWords(nil, false, "arn")
+	if !strings.Contains(got, "not asked here") || strings.Contains(got, "answers") {
+		t.Errorf("an unasked key in KMS: %q", got)
+	}
+
+	if got := remoteWords(nil, true, "arn"); !strings.Contains(got, "answers from this host") {
+		t.Errorf("an asked key in KMS that answered: %q", got)
+	}
+}
+
+// KEY STATUS FAILS ON WHAT VALUES WAIT ON AND SAYS WHICH: a key proved unusable, a key
+// that could not be checked, a retired key a data key was put back under, and a data
+// key under a key the ledger does not register; a previous key that wraps nothing
+// fails nothing.
+func TestKeyStatusTellsAProvedRefusalFromAnUnaskedKey(t *testing.T) {
+	t.Parallel()
+
+	key := func(state alloc.SealingKeyState, wraps int, held error) app.SealingKeyFile {
+		return app.SealingKeyFile{Key: alloc.SealingKey{ID: "a", State: state, Provider: alloc.SealingAWSKMS,
+			Wraps: wraps, UseKnown: true}, Remote: true, Probed: true, Held: held}
+	}
+
+	unusable := fmt.Errorf("%w: disabled", sealing.ErrKeyUnusable)
+	denied := errors.New("AccessDeniedException")
+	unreadable := errors.New("read sealing-keys/a.key: input/output error")
+
+	for name, c := range map[string]struct {
+		keys     []app.SealingKeyFile
+		dangling []string
+		want     string
+	}{
+		"a current key KMS refuses": {[]app.SealingKeyFile{key(alloc.SealingKeyCurrent, 0, unusable)}, nil,
+			"cannot be opened"},
+		"a current key KMS was not asked": {[]app.SealingKeyFile{key(alloc.SealingKeyCurrent, 0, denied)}, nil,
+			"is not known"},
+		"a current key file that could not be read": {[]app.SealingKeyFile{{Key: alloc.SealingKey{ID: "a",
+			State: alloc.SealingKeyCurrent, Provider: alloc.SealingLocal}, Held: unreadable}}, nil, "is not known"},
+		"a retired key a data key was put back under": {[]app.SealingKeyFile{key(alloc.SealingKeyRetired, 1,
+			unusable)}, nil, "cannot be opened"},
+		"a data key under a key the ledger does not register": {nil, []string{"b"}, "does not register"},
+		"a previous key wrapping nothing": {[]app.SealingKeyFile{key(alloc.SealingKeyPrevious, 0, unusable)}, nil,
+			""},
+	} {
+		err := keyVerdict(app.SealingKeysReport{Keys: c.keys, Dangling: c.dangling})
+
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v, want no failure", name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
+	}
+}
+
+// AN EXPORT REQUIRES EVERY KEY A DATA KEY STILL NAMES, a retired one included, and
+// refuses a ledger whose data keys name a key it does not register.
+func TestAnExportRequiresWhatValuesWaitOn(t *testing.T) {
+	cfgPath, stateDir := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "key", "init", "--config", cfgPath, "--by", "test"); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	sealOne(t, cfgPath, "v")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	stage := func(query string) {
+		t.Helper()
+
+		_, db, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer closeDB()
+
+		if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), query)
+
+			return err
+		}); err != nil {
+			t.Fatalf("stage: %v", err)
+		}
+	}
+
+	current, _, err := sealing.Present(sealing.Dir(stateDir))
+	if err != nil || len(current) != 1 {
+		t.Fatalf("the keys: %v, %v", current, err)
+	}
+
+	stage(`UPDATE sealing_keys SET state = 'retired', retired_at = '2026-12-01T00:00:00Z'`)
+
+	if err := os.Remove(filepath.Join(sealing.Dir(stateDir), sealing.FileName(current[0]))); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); !errors.Is(err,
+		sealing.ErrKeyAbsent) {
+		t.Errorf("an export without the file of a retired key a data key still names: %v, want ErrKeyAbsent\n%s",
+			err, out)
+	}
+
+	stage(`INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped, created_at) VALUES
+		('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:9', 'ffffffffffffffffffffffffffffffff',
+		'x', '2026-12-01T00:00:00Z')`)
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); err == nil ||
+		!strings.Contains(err.Error(), "ffffffffffffffffffffffffffffffff") {
+		t.Errorf("an export of a ledger with a data key under an unregistered key: %v, want it refused\n%s", err, out)
+	}
+
+	if out, err := runKeys(t, "key", "status", "--config", cfgPath); err == nil ||
+		!strings.Contains(err.Error(), "does not register (ffffffffffffffffffffffffffffffff)") {
+		t.Errorf("key status of a ledger with a data key under an unregistered key: %v, want it failed\n%s", err, out)
+	}
+
+	// NOTHING WAITS ON THE RETIRED KEY ONCE NO DATA KEY NAMES IT: nothing to export, and
+	// said so, never as a ledger that names no key.
+	stage(`DELETE FROM sealing_data_keys`)
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); err != nil ||
+		!strings.Contains(out, "No key archive is needed") || !strings.Contains(out, current[0]) {
+		t.Errorf("an export of retired key files that wrap nothing and are held by no file: %v\n%s", err, out)
+	}
+}
+
+// AN EXPORT OF A LEDGER WHOSE KEYS ARE ALL IN KMS NEEDS NO ARCHIVE, and says so: every
+// controller uses those keys with its own AWS credentials.
+func TestAnExportOfKeysAllInKMSNeedsNoArchive(t *testing.T) {
+	cfgPath, _ := keyHostConfig(t, "")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	_, db, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	err = db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_keys (id, provider, ref, fingerprint, state,
+			created_by, created_at, retired_at) VALUES ('cccccccccccccccccccccccccccccccc', 'aws-kms',
+			'arn:aws:kms:us-west-2:000000000000:key/1234abcd', '', 'current', 'test', '2026-12-01T00:00:00Z', '')`)
+
+		return err
+	})
+
+	closeDB()
+
+	if err != nil {
+		t.Fatalf("stage a key in KMS: %v", err)
+	}
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); err != nil ||
+		!strings.Contains(out, "every key the ledger names is held in AWS KMS") {
+		t.Errorf("an export of a ledger whose keys are all in KMS: %v\n%s", err, out)
 	}
 }

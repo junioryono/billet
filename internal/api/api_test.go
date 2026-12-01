@@ -147,7 +147,7 @@ func schema(t *testing.T) []byte {
 func newAPI(t *testing.T, jobs api.Jobs) *api.API {
 	t.Helper()
 
-	a, err := api.New(jobs, nil, func() time.Time { return now })
+	a, err := api.New(jobs, nil, nil, nil, func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("api.New: %v", err)
 	}
@@ -235,6 +235,39 @@ func TestTheSessionRouteSaysWhoAndWhat(t *testing.T) {
 		strings.Join(s.Scope.Repositories, ",") != "acme/api,acme/web" || len(s.Scope.Owners) != 0 ||
 		s.ExpiresAt != now.Add(time.Hour).Format(time.RFC3339) {
 		t.Errorf("session = %+v", s)
+	}
+}
+
+// THE SESSION ROUTE NAMES THE GITHUB PERSON THE REQUEST COUNTS AS: a GitHub
+// person themselves, an issuer's subject by the account it linked, and nobody
+// for an unlinked one.
+func TestTheSessionRouteNamesTheGitHubPersonItCountsAs(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		p      webauth.Principal
+		login  string
+		id     int64
+		linked bool
+	}{
+		"a GitHub person": {webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: "octocat",
+			SubjectID: "1001"}, "octocat", 1001, false},
+		"a linked issuer's subject": {webauth.Principal{Kind: webauth.KindOIDC, Issuer: "https://idp.example.com",
+			Subject: "u-1", LinkedID: "1001", LinkedLogin: "octocat"}, "octocat", 1001, true},
+		"an unlinked issuer's subject": {webauth.Principal{Kind: webauth.KindOIDC,
+			Issuer: "https://idp.example.com", Subject: "u-1"}, "", 0, false},
+	} {
+		g := webauth.NewGrant(t.Context(), tc.p, webauth.NewScope(nil, []string{"acme/api"}), now.Add(time.Hour))
+		t.Cleanup(g.End)
+
+		code, body := get(t, newAPI(t, &fakeJobs{}), g, "/api/v1/session", "/api/v1/session")
+		var s api.SessionResponse
+		if err := json.Unmarshal(body, &s); err != nil || code != http.StatusOK {
+			t.Fatalf("%s: %d %v %s", name, code, err, body)
+		}
+		if s.GitHubLogin != tc.login || s.GitHubID != tc.id || s.Linked != tc.linked {
+			t.Errorf("%s: session = %+v; want GitHub %q (%d), linked %v", name, s, tc.login, tc.id, tc.linked)
+		}
 	}
 }
 

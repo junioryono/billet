@@ -1,0 +1,8 @@
+{
+  "computes": [
+    {
+      "id": "OpenWorkspaceComputesResponse.computes[0].id",
+      "kind": "OpenWorkspaceComputesResponse.computes[0].kind"
+    }
+  ]
+}

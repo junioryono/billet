@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
@@ -94,13 +96,41 @@ func (h *launchingHost) DiscardWorkspace(context.Context, string, string, []stri
 	return errUnused
 }
 
+// suspendingHost is a launchingHost that suspends, its resumed forks released as
+// released says.
+type suspendingHost struct {
+	*launchingHost
+
+	released bool
+	resumed  int
+}
+
+func (h *suspendingHost) RestoredReleased(context.Context, string) (bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	return h.released, nil
+}
+
+func (h *suspendingHost) ResumeWorkspace(_ context.Context, spec provider.Spec, _ provider.GenerationEvidence) (
+	*provider.Instance, error,
+) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.resumed++
+
+	return &provider.Instance{ID: spec.Name, Name: spec.Name, Running: true}, nil
+}
+
 // aLaunch is a workspace's launch command naming its network.
 func aLaunch() nodeapi.WorkspaceCommand {
 	return nodeapi.WorkspaceCommand{
 		Compute: strings.Repeat("b", workspace.IDLength), Provider: config.ProviderFirecracker,
 		Workspace: strings.Repeat("c", workspace.IDLength), Volume: "workspace-" + strings.Repeat("c", workspace.IDLength),
 		Image: "golden", VCPU: 2, Memory: config.GiB, Snapshot: "gold-1", Golden: &nodeapi.SnapshotEvidence{},
-		Network: &nodeapi.WorkspaceNetwork{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}},
+		Network: &nodeapi.WorkspaceNetwork{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000},
+			Previews: []nodeapi.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}},
 	}
 }
 
@@ -126,7 +156,7 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 	r, host := launchingRunner(t, nil)
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), &out); err != nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), provider.WorkspaceDeliveries{}, &out); err != nil {
 		t.Fatalf("workspaceLaunch: %v", err)
 	}
 
@@ -144,10 +174,22 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		t.Errorf("the spec's preview ports are %+v, want [3000]", spec.Workspace)
 	}
 
+	// AND ITS PREVIEWS' URLS, which its guest is told.
+	if spec.Workspace == nil || !slices.Equal(spec.Workspace.PreviewURLs,
+		[]provider.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}) {
+		t.Errorf("the spec's preview URLs are %+v, want the command's", spec.Workspace)
+	}
+
 	for name, change := range map[string]func(*nodeapi.WorkspaceCommand){
 		"no network":         func(c *nodeapi.WorkspaceCommand) { c.Network = nil },
 		"an unread entry":    func(c *nodeapi.WorkspaceCommand) { c.Network.Allow = []string{"not a name!"} },
 		"a port named twice": func(c *nodeapi.WorkspaceCommand) { c.Network.PreviewPorts = []uint16{3000, 3000} },
+		"a URL that is no origin": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Previews = []nodeapi.PreviewURL{{Port: 3000, URL: "https://a.example/$(id)"}}
+		},
+		"a URL of no preview port": func(c *nodeapi.WorkspaceCommand) {
+			c.Network.Previews = []nodeapi.PreviewURL{{Port: 22, URL: "https://a.example"}}
+		},
 	} {
 		r, host := launchingRunner(t, nil)
 
@@ -155,7 +197,7 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		change(&cmd)
 
 		var out nodeapi.WorkspaceResult
-		if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+		if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
 			t.Errorf("%s: the launch succeeded", name)
 		}
 
@@ -177,7 +219,7 @@ func TestALaunchOfARunningWorkspaceIsAskedToFinish(t *testing.T) {
 	r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err != nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err != nil {
 		t.Fatalf("workspaceLaunch: %v", err)
 	}
 
@@ -199,7 +241,7 @@ func TestALaunchOfAStoppedWorkspaceIsReconciledByTheBackend(t *testing.T) {
 	host.tearsDown = true
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
 		t.Fatal("the launch of a stopped workspace succeeded")
 	}
 
@@ -255,7 +297,7 @@ func TestAFailedStartSaysNothingStartedOnlyOnTheCheckoutsProof(t *testing.T) {
 			host.tearsDown, host.held, host.heldErr = true, tc.held, tc.heldErr
 
 			var out nodeapi.WorkspaceResult
-			if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+			if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
 				t.Fatal("the failed start succeeded")
 			}
 
@@ -304,31 +346,471 @@ func TestAStartForAnotherBackendIsAnsweredNeither(t *testing.T) {
 	}
 }
 
-// A DELIVERY OF A KIND NOTHING DEFINES (none is yet; each is delivered only to a fork
-// recorded proved unique and released, #938): a start naming any delivery is refused
-// when the command is taken, the launch, the fork and a resume of a compute
-// already running alike, before the backend is asked anything and before any answer a
-// start gives itself.
+// aDelivered is a repository token's delivery for aLaunch's repository.
+func aDelivered() nodeapi.WorkspaceDelivery {
+	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryRepositoryToken, Repository: "acme/web",
+		Token: nodeapi.NewCredential("ghs_delivered"), ExpiresAt: time.Now().Add(time.Hour).Truncate(time.Second)}
+}
+
+// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE (each is delivered only to a fork
+// recorded proved unique and released, #938): a start naming one is refused when the
+// command is taken, the launch, the fork and a resume of a compute already running
+// alike, before the backend is asked anything and before any answer a start gives
+// itself, and the refusal quotes no token.
 func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
+	t.Parallel()
+
+	unknown := aDelivered()
+	unknown.Kind = "model-credential"
+	another := aDelivered()
+	another.Repository = "acme/other"
+	unprintable := aDelivered()
+	unprintable.Token = nodeapi.NewCredential("ghs delivered")
+
+	for why, deliveries := range map[string][]nodeapi.WorkspaceDelivery{
+		"a kind nothing defines":         {unknown},
+		"another repository's token":     {another},
+		"a token git could not be given": {unprintable},
+		"two tokens":                     {aDelivered(), aDelivered()},
+	} {
+		cmd := aLaunch()
+		cmd.Repository = "acme/web"
+		name := provider.InstanceName(cmd.Compute)
+		cmd.Deliveries = deliveries
+
+		// A DRAINING NODE REFUSES IT THE SAME WAY, before it looks for what is there: an
+		// absent instance would otherwise answer the start as one that started nothing.
+		for _, draining := range []bool{false, true} {
+			for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
+				nodeapi.CommandWorkspaceResume} {
+				live := map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}
+				if draining {
+					live = nil
+				}
+
+				r, host := launchingRunner(t, live)
+
+				res := r.WorkspaceCommand(t.Context(), kind, cmd, draining)
+				if res.OK || !strings.Contains(res.Error, "deliver") || res.Workspace == nil ||
+					res.Workspace.NothingStarted || res.Workspace.Stopped || !res.Workspace.NotAttempted {
+					t.Errorf("%s naming %s, draining %t = %+v (%s), want it refused, answered not attempted", kind,
+						why, draining, res.Workspace, res.Error)
+				}
+
+				if strings.Contains(res.Error, "ghs") {
+					t.Errorf("%s naming %s quoted the token: %s", kind, why, res.Error)
+				}
+
+				if len(host.specs()) != 0 {
+					t.Errorf("%s naming %s asked the backend %d times", kind, why, len(host.specs()))
+				}
+			}
+		}
+	}
+}
+
+// A WORKSPACE'S TOKEN REACHES ITS BACKEND WITH ITS START, AS THE GUEST'S DOCUMENT CARRIES
+// IT (#1001), and a delivery to anything but a workspace's start is refused unasked.
+func TestATokenReachesTheBackendWithTheStart(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Repository = "acme/web"
+	// CAPTURED ONCE, so the expiry compared is the one sent.
+	want := aDelivered()
+	cmd.Deliveries = []nodeapi.WorkspaceDelivery{want}
+
+	r, host := launchingRunner(t, nil)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); !res.OK {
+		t.Fatalf("a launch with a token = %+v (%s)", res.Workspace, res.Error)
+	}
+
+	specs := host.specs()
+	if len(specs) != 1 || specs[0].Workspace == nil || specs[0].Workspace.Deliveries.RepositoryToken == nil {
+		t.Fatalf("the backend was asked %d starts, and the token reached none of them", len(specs))
+	}
+
+	got := *specs[0].Workspace.Deliveries.RepositoryToken
+
+	if got.Repository != "acme/web" || got.Token.Reveal() != "ghs_delivered" || !got.Expiration.Equal(want.ExpiresAt) {
+		t.Errorf("the backend was given %s", got)
+	}
+
+	// THE ONE CONVERSION IS THE GUEST'S DOCUMENT, WHOLE: what the backend merges reads back.
+	doc, err := got.Document()
+	if err != nil {
+		t.Fatalf("Document: %v", err)
+	}
+
+	if back, err := agentauth.ParseRepositoryToken(doc); err != nil || back.Token.Reveal() != "ghs_delivered" {
+		t.Errorf("the guest would read %s, %v", back, err)
+	}
+
+	build := aLaunch()
+	build.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenBuild, build, false); res.OK ||
+		!strings.Contains(res.Error, "only a workspace's start") {
+		t.Errorf("a golden build carrying a token = %+v (%s), want it refused", res.Workspace, res.Error)
+	}
+
+	if n := len(host.specs()); n != 1 {
+		t.Errorf("a refused golden build asked the backend; %d starts in all", n)
+	}
+}
+
+// tokenHost is a launching host that also renews a running workspace's token.
+type tokenHost struct {
+	*launchingHost
+
+	renewed []string
+	err     error
+}
+
+func (h *tokenHost) UpdateRepositoryToken(_ context.Context, instance, ws string,
+	tok agentauth.RepositoryToken,
+) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.renewed = append(h.renewed, instance+" "+ws+" "+tok.Token.Reveal())
+
+	return h.err
+}
+
+// A DELIVER RENEWS THE TOKEN THROUGH THE BACKEND, and only one that can (#1001): it is
+// answered by the backend's word, and a backend that cannot renew is refused by name.
+func TestADeliverRenewsTheTokenThroughTheBackend(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.WorkspaceCommand{Compute: strings.Repeat("b", workspace.IDLength),
+		Workspace: strings.Repeat("c", workspace.IDLength), Repository: "acme/web",
+		Provider: config.ProviderFirecracker, Deliveries: []nodeapi.WorkspaceDelivery{aDelivered()}}
+
+	r, host := launchingRunner(t, nil)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, true); res.OK ||
+		!strings.Contains(res.Error, "cannot renew") {
+		t.Errorf("a deliver to a backend that cannot renew = %+v (%s), want it refused", res.Workspace, res.Error)
+	}
+
+	renewing := &tokenHost{launchingHost: host}
+	a, node := newAllocatorWithHost(t)
+	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil)
+
+	// ON A DRAINING NODE TOO: a renewal starts nothing.
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, true); !res.OK {
+		t.Fatalf("a deliver = %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if want := provider.InstanceName(cmd.Compute) + " " + cmd.Workspace + " ghs_delivered"; len(renewing.renewed) != 1 ||
+		renewing.renewed[0] != want {
+		t.Errorf("the backend renewed %q, want %q", renewing.renewed, want)
+	}
+
+	renewing.err = errors.New("whether it took its repository token could not be told")
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false); res.OK ||
+		!strings.Contains(res.Error, "could not be told") {
+		t.Errorf("a deliver the backend could not prove = %+v (%s), want its error", res.Workspace, res.Error)
+	}
+
+	// A DELIVER NAMING NO WORKSPACE IS REFUSED BEFORE THE BACKEND IS ASKED: the backend
+	// holds the name against its own record of the instance.
+	asked := len(renewing.renewed)
+	nameless := cmd
+	nameless.Workspace = ""
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, nameless, false); res.OK ||
+		!strings.Contains(res.Error, "the deliver's workspace") || len(renewing.renewed) != asked {
+		t.Errorf("a deliver naming no workspace = %+v (%s), %d renewals", res.Workspace, res.Error,
+			len(renewing.renewed)-asked)
+	}
+
+	empty := cmd
+	empty.Deliveries = nil
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, empty, false); res.OK ||
+		!strings.Contains(res.Error, "nothing to deliver") {
+		t.Errorf("a deliver of nothing = %+v (%s), want it refused", res.Workspace, res.Error)
+	}
+}
+
+// A BACKEND THAT DOES NOT SUSPEND IS ASKED NO SUSPEND, RESUME, VIEW OR FORK (#1070): each
+// is refused, a resume and a fork as not attempted, and a fork restores nothing.
+func TestABackendThatDoesNotSuspendIsAskedNothingOfIt(t *testing.T) {
+	t.Parallel()
+
+	r, host := launchingRunner(t, nil)
+
+	if _, suspends := any(host).(provider.WorkspaceSuspender); suspends {
+		t.Fatal("the test's host suspends; it must not")
+	}
+
+	cmd := aLaunch()
+	cmd.Generation, cmd.View, cmd.ViewSnap, cmd.Branch = strings.Repeat("d", workspace.IDLength),
+		strings.Repeat("e", workspace.IDLength), "snap", "billet/fork"
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume,
+		nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView, nodeapi.CommandWorkspaceFork} {
+		res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
+		if res.OK || !strings.Contains(res.Error, "cannot") {
+			t.Errorf("%s on a backend that does not suspend = %+v (%s), want it refused", kind, res.Workspace,
+				res.Error)
+		}
+
+		starts := kind == nodeapi.CommandWorkspaceResume || kind == nodeapi.CommandWorkspaceFork
+		if starts && (res.Workspace == nil || !res.Workspace.NotAttempted) {
+			t.Errorf("%s on a backend that does not suspend = %+v, want it not attempted", kind, res.Workspace)
+		}
+	}
+
+	if specs := host.specs(); len(specs) != 0 {
+		t.Errorf("a refused fork restored %d VMMs", len(specs))
+	}
+}
+
+// A RESUME ASKED AGAIN IS STARTED ONLY ONCE ITS FORK WAS RELEASED (#938, #1070): a VMM
+// that runs and is not yet released is neither started nor absent, and is not resumed
+// a second time either.
+func TestAResumeAskedAgainIsStartedOnlyOnceReleased(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+	name := provider.InstanceName(cmd.Compute)
+
+	for _, released := range []bool{false, true} {
+		live := map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}
+		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
+			kind: config.ProviderFirecracker, live: live}}, released: released}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
+		if res.OK != released {
+			t.Errorf("a resume found running, released %t: OK %t (%s), want %t", released, res.OK, res.Error, released)
+		}
+
+		if host.resumed != 0 {
+			t.Errorf("a resume found running, released %t, was resumed again", released)
+		}
+
+		if !released && (res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted) {
+			t.Errorf("a resume found running and not released answered %+v, want neither", res.Workspace)
+		}
+	}
+}
+
+// renewingSuspender is a suspending host that also replaces a running guest's token.
+type renewingSuspender struct {
+	*suspendingHost
+
+	renewed []string
+}
+
+func (h *renewingSuspender) UpdateRepositoryToken(_ context.Context, instance, ws string,
+	tok agentauth.RepositoryToken,
+) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.renewed = append(h.renewed, instance+" "+ws+" "+tok.Token.Reveal())
+
+	return nil
+}
+
+// A RESUME ASKED AGAIN AND FOUND RUNNING IS ANSWERED ONLY ONCE ITS GUEST HOLDS THE TOKEN
+// IT CARRIES (#1001): handed over as a renewal is, never acknowledged unapplied, and a
+// backend that cannot hand it over says so rather than answer started.
+func TestAResumeAskedAgainHandsOverItsToken(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.Repository = "acme/web"
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
+	name := provider.InstanceName(cmd.Compute)
+
+	running := func() *suspendingHost {
+		return &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
+			kind: config.ProviderFirecracker, live: map[string]*provider.Instance{
+				name: {ID: name, Name: name, Running: true},
+			}}}, released: true}
+	}
+
+	plain := running()
+	a, node := newAllocatorWithHost(t)
+	r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, plain, nil)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); res.OK ||
+		!strings.Contains(res.Error, "cannot renew") {
+		t.Errorf("a resume found running on a backend that cannot hand its token over = %+v (%s), want refused",
+			res.Workspace, res.Error)
+	}
+
+	renewing := &renewingSuspender{suspendingHost: running()}
+	a, node = newAllocatorWithHost(t)
+	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false); !res.OK {
+		t.Fatalf("a resume found running = %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if want := name + " " + cmd.Workspace + " ghs_delivered"; len(renewing.renewed) != 1 || renewing.renewed[0] != want ||
+		renewing.resumed != 0 {
+		t.Errorf("the resume found running handed over %q and resumed %d times, want %q once and none",
+			renewing.renewed, renewing.resumed, want)
+	}
+}
+
+// A FIND ANSWERS A RESTORED FORK RUNNING ONLY ONCE IT WAS RELEASED, where the backend can
+// say (#938, #1070): the plane finishes a resume whose answer was lost on this answer.
+// Not yet released is could-not-tell.
+func TestAFindAnswersAForkRunningOnlyOnceReleased(t *testing.T) {
 	t.Parallel()
 
 	cmd := aLaunch()
 	name := provider.InstanceName(cmd.Compute)
-	cmd.Deliveries = []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}
 
-	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
-		nodeapi.CommandWorkspaceResume} {
-		r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
+	for _, released := range []bool{false, true} {
+		live := map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}
+		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
+			kind: config.ProviderFirecracker, live: live}}, released: released}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
 
-		res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
-		if res.OK || !strings.Contains(res.Error, "no delivery is") || res.Workspace == nil || res.Workspace.NothingStarted ||
-			res.Workspace.Stopped {
-			t.Errorf("%s naming a delivery = %+v (%s), want it refused, answered neither", kind, res.Workspace,
-				res.Error)
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceFind, cmd, false)
+		if res.OK != released || (released && (res.Workspace == nil || !res.Workspace.Running)) {
+			t.Errorf("a find of a running fork, released %t = %+v (%s), want answered running only once released",
+				released, res.Workspace, res.Error)
 		}
+	}
+}
 
-		if len(host.specs()) != 0 {
-			t.Errorf("%s naming a delivery asked the backend %d times", kind, len(host.specs()))
+// A RESUME REFUSED BY A BACKEND THAT DOES NOT SUSPEND claims nothing started only where
+// nothing is there: an instance found may be what an earlier process started.
+func TestARefusedResumeClaimsNothingStartedOnlyOnAbsence(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+	name := provider.InstanceName(cmd.Compute)
+
+	r, _ := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
+	if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted {
+		t.Errorf("a refused resume with its instance there = %+v (%s), want neither", res.Workspace, res.Error)
+	}
+}
+
+// discardingHost is a launchingHost on a golden store, which records the discards it
+// carries out.
+type discardingHost struct {
+	*launchingHost
+
+	store     string
+	storeErr  error
+	discarded int
+}
+
+func (h *discardingHost) StoreID(context.Context) (string, error) { return h.store, h.storeErr }
+
+func (h *discardingHost) DiscardWorkspace(context.Context, string, string, []string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.discarded++
+
+	return nil
+}
+
+// A CHECKOUT IS DISCARDED ONLY BY A NODE ON THE STORE IT IS IN (#1085): one that has
+// moved to another store, or cannot say which it is on, discards nothing and says so,
+// since it would answer the volume gone from its own pool while it survives in the one
+// named, and so is a discard naming none, from a plane below the store's wire; one on
+// the named store is carried out.
+func TestACheckoutIsDiscardedOnlyByANodeOnItsStore(t *testing.T) {
+	t.Parallel()
+
+	const here, there = "ceph:fsid/pool-a", "ceph:fsid/pool-b"
+
+	for name, c := range map[string]struct {
+		store    string
+		storeErr error
+		named    string
+		discards bool
+		says     string
+	}{
+		"on the named store":     {here, nil, here, true, ""},
+		"naming none":            {there, nil, "", false, "names no store"},
+		"moved to another store": {there, nil, here, false, "is on store " + there},
+		"unable to say":          {"", errors.New("the cluster did not answer"), here, false, "read which store"},
+	} {
+		host := &discardingHost{launchingHost: &launchingHost{
+			fakeProvider: &fakeProvider{kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}},
+		}, store: c.store, storeErr: c.storeErr}
+
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		cmd := aLaunch()
+		cmd.Store = c.named
+
+		err := r.workspaceDiscard(t.Context(), cmd)
+
+		switch {
+		case c.discards && (err != nil || host.discarded != 1):
+			t.Errorf("%s: discarded %d times, %v; want once", name, host.discarded, err)
+		case !c.discards && (err == nil || !strings.Contains(err.Error(), c.says) || host.discarded != 0):
+			t.Errorf("%s: discarded %d times, %v; want none and an error saying %q", name, host.discarded, err, c.says)
+		}
+	}
+}
+
+// A WORKSPACE IS STARTED ONLY ON THE STORE ITS START NAMES (#1085): a node now on another
+// store, or that cannot say which it is on, starts nothing, so its checkout is never
+// claimed where the ledger does not say it is, and never answers that nothing started:
+// an earlier attempt may have attached the checkout. With no instance there, its VMM is
+// gone and the checkout kept for recovery.
+func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
+	t.Parallel()
+
+	const here, there = "ceph:fsid/pool-a", "ceph:fsid/pool-b"
+
+	for name, c := range map[string]struct {
+		store    string
+		storeErr error
+		starts   bool
+	}{
+		"on the named store":     {here, nil, true},
+		"moved to another store": {there, nil, false},
+		"unable to say":          {"", errors.New("the cluster did not answer"), false},
+	} {
+		host := &discardingHost{launchingHost: &launchingHost{
+			fakeProvider: &fakeProvider{kind: config.ProviderFirecracker, live: map[string]*provider.Instance{}},
+		}, store: c.store, storeErr: c.storeErr}
+
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		cmd := aLaunch()
+		cmd.Store = here
+
+		var out nodeapi.WorkspaceResult
+
+		err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out)
+
+		switch {
+		case c.starts && (err != nil || len(host.specs()) != 1):
+			t.Errorf("%s: started %d, %v; want one", name, len(host.specs()), err)
+		case !c.starts && (err == nil || out.NothingStarted || out.NotAttempted || !out.Stopped ||
+			len(host.specs()) != 0):
+			t.Errorf("%s: started %d, nothing started %t, not attempted %t, stopped %t, %v; want none, gone with "+
+				"its checkout kept", name, len(host.specs()), out.NothingStarted, out.NotAttempted, out.Stopped, err)
 		}
 	}
 }

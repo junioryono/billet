@@ -46,6 +46,9 @@ type Route struct {
 	// Refusals are the error statuses the route answers with besides the edge's
 	// own, which every route can (edgeRefusals).
 	Refusals []int
+	// BearerOnly says the route is reached only with a bearer token, and the
+	// operation offers only that scheme.
+	BearerOnly bool
 }
 
 // edgeRefusals are what the edge answers any route with before the route sees
@@ -62,10 +65,11 @@ func refusalsOf(own []int) []int {
 	return slices.Compact(out)
 }
 
-// Parameter is one query parameter: its name, its words, and an OpenAPI format
-// for a string that is a date-time or an integer.
+// Parameter is one query parameter: its name, its words, an OpenAPI format for a
+// string that is a date-time or an integer, and whether a request must give it.
 type Parameter struct {
 	Name, Description, Format string
+	Required                  bool
 }
 
 // Document describes the API being written.
@@ -124,13 +128,16 @@ func Generate(d Document) ([]byte, error) {
 			case "int32":
 				schema = map[string]any{"type": "integer", "format": "int32"}
 			}
-			params = append(params, map[string]any{"name": p.Name, "in": "query", "required": false,
+			params = append(params, map[string]any{"name": p.Name, "in": "query", "required": p.Required,
 				"description": p.Description, "schema": schema})
 		}
 
 		op := map[string]any{"operationId": r.OperationID, "summary": r.Summary, "responses": responses}
 		if params != nil {
 			op["parameters"] = params
+		}
+		if r.BearerOnly {
+			op["security"] = []any{map[string]any{"bearer": []any{}}}
 		}
 		if r.Request != nil {
 			op["requestBody"] = map[string]any{"required": true,
@@ -164,8 +171,9 @@ func Generate(d Document) ([]byte, error) {
 					"description": "a browser's session, from signing in at /auth/github/start or /auth/oidc/{name}/start"},
 				"bearer": map[string]any{"type": "http", "scheme": "bearer",
 					"description": "a token from an OpenID Connect issuer the control plane is configured to " +
-						"trust, or one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
-						"person's own workspaces only"},
+						"trust, one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
+						"person's own workspaces only, or an application's key (bak_...), which acts for that " +
+						"application within the scopes it carries"},
 			},
 		},
 		"security": []any{map[string]any{"session": []any{}}, map[string]any{"bearer": []any{}}},
@@ -463,6 +471,9 @@ func (g *generator) members(t reflect.Type, withheld [][]string, props map[strin
 		}
 
 		schema := g.ref(f.Type)
+		if f.Tag.Get("nullable") == "false" {
+			schema = g.nonNull(f.Type)
+		}
 		if len(deeper) > 0 {
 			schema = g.without(f.Type, deeper)
 		}
@@ -479,4 +490,17 @@ func (g *generator) members(t reflect.Type, withheld [][]string, props map[strin
 			*required = append(*required, jsonName)
 		}
 	}
+}
+
+// nonNull is t's schema for a member a request must give and never as null: a
+// pointer's element, or a slice as an array.
+func (g *generator) nonNull(t reflect.Type) map[string]any {
+	switch t.Kind() {
+	case reflect.Pointer:
+		return g.ref(t.Elem())
+	case reflect.Slice:
+		return map[string]any{"type": "array", "items": g.ref(t.Elem())}
+	}
+
+	return g.ref(t)
 }

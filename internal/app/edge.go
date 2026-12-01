@@ -40,7 +40,10 @@ const (
 	edgeMaxHeaderBytes    = 64 << 10
 	edgeMaxConnections    = 1024
 	edgeShutdown          = 10 * time.Second
-	maxEdgeSecretBytes    = 4096
+	// edgeTerminalsClose bounds the wait for terminals to close once the edge stops: a
+	// close's own five seconds, and as long again for the guest's stream to end.
+	edgeTerminalsClose = 10 * time.Second
+	maxEdgeSecretBytes = 4096
 )
 
 // ServingEdge is the edge a controller serves: its address, or none when the
@@ -99,20 +102,33 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	e := cfg.Server.Edge
 	bound := steering.EdgeListener
 
-	opts, err := edgeOptions(cfg, a, steering, getenv, log)
+	opts, served, workspaces, err := edgeOptions(cfg, a, steering, getenv, log)
 	if err != nil {
 		return nil, err
 	}
 
-	var previews *edgePreviews
+	// A WORKSPACE IS REACHED ONLY OVER ITS NODE'S RELAY CHANNEL, and what reaches it is
+	// bound to the compute it runs on by one binding loop: a terminal always, wherever
+	// the node wire is served, and previews where they are configured.
+	var bindings *edgePreviews
+	attach := &edgeAttach{ops: served.Workspaces(), prover: workspaces.req, computes: a, base: ctx}
+
+	if plane != nil {
+		bindings = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
+		attach.plane, attach.bindings = plane, bindings
+	}
+
+	// ATTACH IS SERVED WHETHER OR NOT A NODE WIRE IS: one that is not answers not offered,
+	// once the person is known to own the workspace.
+	opts.Attach = attach
+
 	if e.Previews != nil {
 		if plane == nil {
 			return nil, errors.New("server.edge.previews: no node wire is served to reach a workspace through")
 		}
 
-		previews = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
 		opts.Previews = &edge.PreviewOptions{Domain: e.Previews.Domain, Parse: e.ParsePreviewHost,
-			Origin: e.PreviewOrigin, Source: previews}
+			Origin: e.PreviewOrigin, Source: bindings}
 	}
 
 	tlsConfig, err := edgeTLS(e)
@@ -120,8 +136,16 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		return nil, err
 	}
 
-	srv, err := edge.New(ctx, opts)
+	// THE EDGE'S OWN LIFE, which its stopping ends before it waits for its terminals: every
+	// grant, binding and terminal derives from it, so each terminal is told the edge is
+	// stopping rather than outliving the wait.
+	life, stop := context.WithCancel(ctx)
+	attach.base = life
+
+	srv, err := edge.New(life, opts)
 	if err != nil {
+		stop()
+
 		return nil, err
 	}
 
@@ -129,6 +153,8 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	if ln == nil {
 		var lc net.ListenConfig
 		if ln, err = lc.Listen(ctx, "tcp", e.Listen); err != nil {
+			stop()
+
 			return nil, fmt.Errorf("server.edge.listen %s: %w", e.Listen, err)
 		}
 	}
@@ -141,7 +167,7 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	httpServer := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: edgeReadHeaderTimeout,
 		ReadTimeout: edgeReadTimeout, WriteTimeout: edgeWriteTimeout, IdleTimeout: edgeIdleTimeout,
 		MaxHeaderBytes: edgeMaxHeaderBytes, ErrorLog: slog.NewLogLogger(log.Handler(), slog.LevelWarn),
-		BaseContext: func(net.Listener) context.Context { return ctx }}
+		BaseContext: func(net.Listener) context.Context { return life }}
 
 	background("edge", func(loop context.Context) {
 		stopped := make(chan struct{})
@@ -155,6 +181,16 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 			if err := httpServer.Shutdown(shut); err != nil {
 				log.Warn("the edge did not drain in time; closing what it still serves", "error", err)
 			}
+
+			// THE TERMINALS TOO, which a shutdown does not wait for: the edge's life ends, so
+			// each is closed with 1001, and they are waited for within a bound of their own,
+			// which a slow request's drain above cannot spend.
+			stop()
+
+			closing, cancelClosing := context.WithTimeout(context.WithoutCancel(loop), edgeTerminalsClose)
+			defer cancelClosing()
+
+			srv.WaitAttaches(closing)
 		}()
 
 		if err := httpServer.Serve(limited); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -165,8 +201,8 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	background("edge session watch", srv.Watch)
 	background("edge session sweep", srv.Sweep)
 
-	if previews != nil {
-		background("edge preview bindings", previews.Run)
+	if bindings != nil {
+		background("edge workspace bindings", bindings.Run)
 	}
 
 	log.Info("serving the edge", "listen", ln.Addr().String(), "origin", e.Origin(), "tls", tlsConfig != nil)
@@ -176,10 +212,11 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 
 // edgeOptions is the edge's options from the configuration: the served scope,
 // the session store over the ledger, the API over the allocator, the sign-in App
-// and the issuers, with every secret read from where the configuration names.
+// and the issuers, with every secret read from where the configuration names; and
+// the API and the workspaces' request side it built, which attach asks too.
 func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, getenv func(string) string,
 	log *slog.Logger,
-) (edge.Options, error) {
+) (edge.Options, *api.API, *edgeWorkspaces, error) {
 	e := cfg.Server.Edge
 	owners, repos := cfg.ServedScope()
 	githubBase := steering.EdgeGitHub
@@ -189,12 +226,21 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	// reconciler carries out (#517).
 	workspaces, err := newEdgeWorkspaces(cfg, a, steering.Workspaces)
 	if err != nil {
-		return edge.Options{}, err
+		return edge.Options{}, nil, nil, err
 	}
 
-	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, time.Now)
+	// AN APPLICATION'S KEYS ONLY WHEN server.edge.applications ASKS FOR THEM (#1025):
+	// without it a key is a bearer token nobody vouches for, and the API reads no
+	// application.
+	var apps api.Applications
+	if e.Applications != nil {
+		apps = edgeApplications{a: a, now: time.Now}
+	}
+
+	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, newEdgeSecrets(cfg, a), apps,
+		time.Now)
 	if err != nil {
-		return edge.Options{}, err
+		return edge.Options{}, nil, nil, err
 	}
 
 	opts := edge.Options{
@@ -210,10 +256,17 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 			MCP: mcp.Handler(served.Workspaces(), version.Version())}
 	}
 
+	// A KEY'S RETENTION HOLDS WITH OR WITHOUT THE BLOCK: an operator may revoke keys
+	// and then take keys away, and the ledger still forgets them thirty days on.
+	opts.ForgetApplicationKeys = edgeApplications{a: a, now: time.Now}.Forget
+	if e.Applications != nil {
+		opts.Applications = &edge.ApplicationOptions{Store: edgeApplications{a: a, now: time.Now}}
+	}
+
 	if g := e.GitHub; g != nil {
 		secret, err := edgeSecret("server.edge.github", g.ClientSecretEnv, g.ClientSecretFile, getenv)
 		if err != nil {
-			return edge.Options{}, err
+			return edge.Options{}, nil, nil, err
 		}
 		opts.GitHub = github.NewUserAuth(g.ClientID, github.ClientSecret(secret))
 		if githubBase != "" {
@@ -225,23 +278,27 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		o := &e.OIDC[i]
 		where := fmt.Sprintf("server.edge.oidc[%d]", i)
 
-		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID}
+		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID, RootCAs: steering.EdgeIssuerRoots}
 		if o.RequiredClaim != nil {
 			oc.ClaimName, oc.ClaimValue = o.RequiredClaim.Name, o.RequiredClaim.Value
 		}
 		if o.ClientID != "" {
 			secret, err := edgeSecret(where, o.ClientSecretEnv, o.ClientSecretFile, getenv)
 			if err != nil {
-				return edge.Options{}, err
+				return edge.Options{}, nil, nil, err
 			}
 			oc.Secret = oidc.Secret(secret)
 		}
 
-		opts.Issuers = append(opts.Issuers, edge.Issuer{Route: o.Name, Verifier: oidc.New(oc),
-			Grant: webauth.NewScope(o.Grant.Owners, o.Grant.Repositories)})
+		issuer := edge.Issuer{Route: o.Name, Verifier: oidc.New(oc),
+			Grant: webauth.NewScope(o.Grant.Owners, o.Grant.Repositories), LinkGitHub: o.LinkGitHub}
+		if a := o.Assertion; a != nil {
+			issuer.Assertion = &edge.AssertionSource{Header: a.Header, Cookie: a.Cookie}
+		}
+		opts.Issuers = append(opts.Issuers, issuer)
 	}
 
-	return opts, nil
+	return opts, served, workspaces, nil
 }
 
 // edgeSecret is a client secret from the environment variable or the file the
@@ -331,9 +388,22 @@ func loadEdgeCertificate(where string, t *config.EdgeTLSConfig) (tls.Certificate
 type edgeSessions struct{ a *alloc.Allocator }
 
 func (s edgeSessions) Create(ctx context.Context, n edge.NewSession) error {
-	return s.a.CreateEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash, CSRFHash: n.CSRFHash,
+	return tooMany(s.a.CreateEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash, CSRFHash: n.CSRFHash,
 		Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject, SubjectID: n.SubjectID,
-		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt})
+		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt, ByAssertion: n.ByAssertion}))
+}
+
+// tooMany is err with the ledger's bound on a person's sessions in the edge's
+// words.
+func tooMany(err error) error {
+	switch {
+	case errors.Is(err, alloc.ErrTooManyEdgeSessions):
+		return edge.ErrTooManySessions
+	case errors.Is(err, alloc.ErrEdgeSessionExpired):
+		return edge.ErrSessionExpired
+	}
+
+	return err
 }
 
 func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session, error) {
@@ -347,7 +417,52 @@ func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session,
 
 	return edge.Session{ID: r.ID, CSRFHash: r.CSRFHash, Kind: webauth.Kind(r.Kind), Issuer: r.Issuer,
 		Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName, CreatedAt: r.CreatedAt,
-		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt}, nil
+		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt,
+		Linked: edge.GitHubLink{ID: r.LinkedID, Login: r.LinkedLogin}, ByAssertion: r.ByAssertion,
+		LinkVersion: r.LinkVersion}, nil
+}
+
+func (s edgeSessions) CreateLinked(ctx context.Context, n edge.NewSession) (edge.GitHubLink, error) {
+	link, found, err := s.a.CreateLinkedEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash,
+		CSRFHash: n.CSRFHash, Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject,
+		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt,
+		ByAssertion: n.ByAssertion})
+	if err != nil || !found {
+		return edge.GitHubLink{}, tooMany(err)
+	}
+
+	return edge.GitHubLink{ID: link.GitHubID, Login: link.GitHubLogin}, nil
+}
+
+func (s edgeSessions) Link(ctx context.Context, l edge.NewLink) (int64, error) {
+	n, err := s.a.LinkGitHub(ctx, alloc.NewGitHubLink{Issuer: l.Issuer, Subject: l.Subject, GitHubID: l.GitHub.ID,
+		GitHubLogin: l.GitHub.Login, SessionID: l.SessionID, NotAfter: l.NotAfter})
+	switch {
+	case errors.Is(err, alloc.ErrGitHubLinkedElsewhere):
+		return 0, edge.ErrLinkedElsewhere
+	case errors.Is(err, alloc.ErrLinkTooLate):
+		return 0, edge.ErrLinkTooLate
+	case errors.Is(err, alloc.ErrEdgeSessionNotFound):
+		return 0, edge.ErrNoSession
+	}
+
+	return n, err
+}
+
+func (s edgeSessions) Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time,
+	expect int64,
+) (bool, int64, error) {
+	removed, ended, err := s.a.UnlinkGitHubFrom(ctx, issuer, subject, sessionID, notAfter, expect)
+	switch {
+	case errors.Is(err, alloc.ErrGitHubLinkChanged):
+		return false, 0, edge.ErrLinkChanged
+	case errors.Is(err, alloc.ErrEdgeSessionNotFound):
+		return false, 0, edge.ErrNoSession
+	case errors.Is(err, alloc.ErrLinkTooLate):
+		return false, 0, edge.ErrLinkTooLate
+	}
+
+	return removed, ended, err
 }
 
 func (s edgeSessions) End(ctx context.Context, id, why, by string) (bool, error) {

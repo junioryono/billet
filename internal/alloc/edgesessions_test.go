@@ -140,7 +140,8 @@ func TestRetentionForgetsOnlyWhatIsOver(t *testing.T) {
 	ended := sessionFor(sessionB, "octocat", now)
 	ended.ExpiresAt = now.Add(48 * time.Hour)
 	standing := sessionFor(sessionC, "hubot", now)
-	for _, s := range []NewEdgeSession{old, ended, standing} {
+	writtenAt(t, a, &now, old)
+	for _, s := range []NewEdgeSession{ended, standing} {
 		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
 			t.Fatalf("CreateEdgeSession %s: %v", s.ID, err)
 		}

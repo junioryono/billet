@@ -90,10 +90,16 @@ const (
 	KindWorkspace Kind = "workspace"
 	// KindGoldenBuild is the VMM a golden is captured from, which is never resumed.
 	KindGoldenBuild Kind = "golden_build"
+	// KindBrowserSession is an application's browser session's VMM (#1022): a restore of
+	// a browser golden in a namespace of its own, with no checkout, never suspended,
+	// destroyed when its session ends and released only on proof it is gone.
+	KindBrowserSession Kind = "browser_session"
 )
 
 // Valid reports whether k is one of the closed vocabulary.
-func (k Kind) Valid() bool { return k == KindWorkspace || k == KindGoldenBuild }
+func (k Kind) Valid() bool {
+	return k == KindWorkspace || k == KindGoldenBuild || k == KindBrowserSession
+}
 
 // Phase is where a compute lease is.
 type Phase string
@@ -241,6 +247,104 @@ type Workspace struct {
 	CreatedAt      string
 	UpdatedAt      string
 	DestroyedAt    string
+	// DestroyProof is what a destroyed workspace's storage was settled on, empty for
+	// one destroyed before it was recorded (migration 96).
+	DestroyProof DestroyProof
+	// TokenRefusal is why its running VMM has no repository token, empty when none was
+	// refused (migration 97, #1001).
+	TokenRefusal TokenRefusal
+}
+
+// TokenRefusal is why a running workspace was given no repository token (#1001): a
+// closed set of reasons, never a token and never GitHub's words. The zero value is no
+// refusal.
+type TokenRefusal string
+
+const (
+	// TokenNoWriteAccess is GitHub saying the owner may not write to the repository.
+	TokenNoWriteAccess TokenRefusal = "no_write_access"
+	// TokenNotCovered is the workspaces App's installation not reaching the repository.
+	TokenNotCovered TokenRefusal = "not_covered"
+	// TokenOutsideTarget is the repository no longer inside the workspaces App's target.
+	TokenOutsideTarget TokenRefusal = "outside_target"
+	// TokenIDsUnrecorded is a workspace whose owner was never recorded by GitHub's ids
+	// (a row from before migration 88), whom nothing can prove.
+	TokenIDsUnrecorded TokenRefusal = "ids_unrecorded"
+)
+
+// Valid reports whether r is one of the reasons.
+func (r TokenRefusal) Valid() bool {
+	switch r {
+	case TokenNoWriteAccess, TokenNotCovered, TokenOutsideTarget, TokenIDsUnrecorded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Describe is how a refusal is shown to the owner and an operator, or "" for none.
+func (r TokenRefusal) Describe() string {
+	switch r {
+	case TokenNoWriteAccess:
+		return "GitHub says its owner may not write to the repository"
+	case TokenNotCovered:
+		return "the workspaces App's installation does not reach the repository"
+	case TokenOutsideTarget:
+		return "the repository is not inside the workspaces App's target"
+	case TokenIDsUnrecorded:
+		return "its owner was never recorded by GitHub's ids, so nothing can prove they may write"
+	}
+
+	return ""
+}
+
+// DestroyProof is what a destroyed workspace's storage was settled on (#1085). The zero
+// value proves nothing.
+type DestroyProof string
+
+const (
+	// DestroyDiscarded is a host of its checkout's store discarding the checkout.
+	DestroyDiscarded DestroyProof = "discarded"
+	// DestroyNeverDispatched is no start of any VMM of it ever handed to a host, so no
+	// checkout of it can exist.
+	DestroyNeverDispatched DestroyProof = "never_dispatched"
+	// DestroyStoreLost is its checkout's store acknowledged lost by an operator: the
+	// discard was never performed, and the workspace is never shown destroyed.
+	DestroyStoreLost DestroyProof = "store_lost"
+)
+
+// StoreLostState is the state a workspace destroyed on its store's loss is shown in:
+// never destroyed, since its checkout was never discarded.
+const StoreLostState = "store_lost"
+
+// ShownState is the state ws is shown in: StoreLostState for one destroyed on its
+// store's loss, its own otherwise.
+func (ws *Workspace) ShownState() string {
+	if ws.State == StateDestroyed && ws.DestroyProof == DestroyStoreLost {
+		return StoreLostState
+	}
+
+	return string(ws.State)
+}
+
+// Valid reports whether p is a proof at all.
+func (p DestroyProof) Valid() bool {
+	return p == DestroyDiscarded || p == DestroyNeverDispatched || p == DestroyStoreLost
+}
+
+// Describe is how a destroyed workspace's storage is shown, or "" when nothing was
+// recorded.
+func (p DestroyProof) Describe() string {
+	switch p {
+	case DestroyDiscarded:
+		return "its checkout discarded"
+	case DestroyNeverDispatched:
+		return "nothing of it was ever started, so it had no checkout"
+	case DestroyStoreLost:
+		return "discard not performed: store acknowledged lost"
+	}
+
+	return ""
 }
 
 // Compute is one compute lease: one VMM a workspace or a golden build ran.

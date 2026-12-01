@@ -172,23 +172,71 @@ func (p *Provider) LaunchWorkspace(
 		return nil, err
 	}
 
+	// RESTORED AFRESH, ONCE, IN THIS CALL, when the fork found was ended on proof no guest
+	// was ever given its checkout (#1070): answered as an error, the node would say
+	// nothing started and the plane would destroy a workspace still being created.
+	inst, err := p.launchWorkspaceOnce(ctx, spec, snapshot, want)
+	if errors.Is(err, errEndedAfresh) && ctx.Err() == nil {
+		p.log.Info("a workspace's fork was ended before any guest was given its checkout; restoring it afresh",
+			"runner", spec.Name, "reason", err)
+
+		inst, err = p.launchWorkspaceOnce(ctx, spec, snapshot, want)
+		if errors.Is(err, errEndedAfresh) {
+			return nil, fmt.Errorf("firecracker: %s was restored afresh and ended again: %w", spec.Name, err)
+		}
+	}
+
+	return inst, err
+}
+
+// errEndedAfresh is a fork ended on proof no guest was ever given its checkout, which a
+// launch restores afresh rather than answer.
+var errEndedAfresh = errors.New("its fork was ended before any guest was given its checkout")
+
+// launchWorkspaceOnce is one attempt of LaunchWorkspace, answering errEndedAfresh for a
+// fork it ended on proof no guest was given its checkout.
+func (p *Provider) launchWorkspaceOnce(
+	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
+) (*Instance, error) {
 	inst, found, err := p.Find(ctx, spec.Name)
 	if err != nil {
 		return nil, err
 	}
 
+	// A VMM THE HOST RECORDED AS ANOTHER GUEST'S IS NOT THIS LAUNCH'S, to finish or to end
+	// (#1001): read before anything is torn down, opened or attached, and refused, the
+	// VMM left as it is.
+	if found {
+		if err := p.ownedByWorkspace(spec.Name, spec.Workspace.WorkspaceID); err != nil {
+			return nil, err
+		}
+	}
+
 	if !found {
 		// THE RESTORE ATTACHES NOTHING: its VMM's slots are the golden's empty
 		// placeholders, and the checkout replaces one below.
+		// NOR IS IT HANDED A CREDENTIAL: it runs before the fork is proved unique, and its
+		// metadata names what is delivered by kind alone (#1001); the token is merged once
+		// the fork is recorded proved and released, below.
 		restore := spec
 		ws := *spec.Workspace
 		ws.Volume = ""
+		ws.Deliveries = ws.Deliveries.Withheld()
 		restore.Workspace = &ws
 
 		if inst, err = p.Restore(ctx, restore, snapshot, want); err != nil {
 			return nil, err
 		}
 	} else if !inst.Running {
+		// WHETHER A GUEST WAS EVER GIVEN ITS CHECKOUT, read before anything is torn down:
+		// a read that fails tears nothing down, and the start is asked again, so a fork
+		// a guest may have written to is never answered as one that started nothing.
+		held, herr := p.CheckoutMayHoldData(ctx, spec.Workspace.Volume)
+		if herr != nil {
+			return nil, fmt.Errorf("firecracker: %s is not running, and whether a guest was given its checkout "+
+				"cannot be told: %w", spec.Name, herr)
+		}
+
 		// A FORK THAT IS NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT, rather than asked
 		// to launch for ever, but only on what its VMM answers under the teardown's own
 		// hold of the lease's lock (destroyNotExecuting): Find's "not running" was read
@@ -203,15 +251,36 @@ func (p *Provider) LaunchWorkspace(
 			return nil, fmt.Errorf("firecracker: %s exists and is not running, and could not be torn down: %w",
 				spec.Name, err)
 		default:
+			// A CHECKOUT NO GUEST WAS EVER GIVEN is restored afresh; one a guest may have
+			// written to is answered, and the workspace goes to recovery.
+			if !held {
+				return nil, fmt.Errorf("firecracker: %s was not executing, and was torn down: %w", spec.Name,
+					errEndedAfresh)
+			}
+
 			return nil, fmt.Errorf("firecracker: %s was not executing, and was torn down, its checkout kept",
 				spec.Name)
 		}
 	}
 
-	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume); err != nil {
-		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name); derr != nil {
+	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.WorkspaceID,
+		spec.Workspace.Deliveries); err != nil {
+		// ANOTHER WORKSPACE'S VMM IS NOT THIS LAUNCH'S TO END: it is refused and left as it is.
+		if errors.Is(err, errNotThisWorkspace) {
+			return nil, err
+		}
+
+		unproved := errors.Is(err, errNeverReleased) || errors.Is(err, errNeverProved)
+
+		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name, unproved); derr != nil {
 			return nil, errors.Join(err, fmt.Errorf("firecracker: %s may have its checkout attached, and "+
 				"finishing its launch failed, so it is left running: %w", spec.Name, derr))
+		}
+
+		// A FORK NEVER RELEASED OR NEVER PROVED, ended on proof its checkout was never
+		// attached, is restored afresh (#938, #1070).
+		if unproved {
+			return nil, fmt.Errorf("firecracker: %s was ended: %w: %w", spec.Name, err, errEndedAfresh)
 		}
 
 		return nil, fmt.Errorf("firecracker: %s was ended, because its checkout could not be attached: %w",
@@ -219,6 +288,35 @@ func (p *Provider) LaunchWorkspace(
 	}
 
 	return inst, nil
+}
+
+// errNotThisWorkspace refuses to finish, or end, a VMM the host recorded as another
+// workspace's.
+var errNotThisWorkspace = errors.New("the microVM is recorded as another workspace's")
+
+// ownedByWorkspace refuses a jail its own record names as another workspace's. Only a
+// record that names one is judged: a jail with no record, or one whose restore has not
+// yet recorded its workspace (claimResources writes the uid and tap first), is this
+// launch's own half-made restore as far as anything here can tell, and is torn down and
+// restored afresh as before. A job's jail is named by its lease, never a compute, so a
+// workspace's launch cannot name one.
+func (p *Provider) ownedByWorkspace(name, workspaceID string) error {
+	j, err := p.jailOf(name)
+	if err != nil {
+		return err
+	}
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		return err
+	}
+
+	if res.Workspace != nil && res.Workspace.WorkspaceID != "" && res.Workspace.WorkspaceID != workspaceID {
+		return fmt.Errorf("firecracker: %s is recorded as workspace %s's microVM, not %s: %w", name,
+			bounded(res.Workspace.WorkspaceID), bounded(workspaceID), errNotThisWorkspace)
+	}
+
+	return nil
 }
 
 // errNeverReleased refuses to finish a fork whose release from its hold was never
@@ -236,7 +334,7 @@ var errAttachedSince = errors.New("its guest may have been told its checkout, so
 // destroyNeverAttached ends a fork only while its record, read under the same hold of
 // the lease's lock as the teardown, still says its checkout was never attached: a
 // launch asked twice at once may attach in one while the other fails.
-func (p *Provider) destroyNeverAttached(ctx context.Context, name string) error {
+func (p *Provider) destroyNeverAttached(ctx context.Context, name string, unproved bool) error {
 	return p.destroyGuarded(ctx, name, func(j jail) error {
 		res, err := resourcesOf(j)
 		if err != nil {
@@ -247,9 +345,25 @@ func (p *Provider) destroyNeverAttached(ctx context.Context, name string) error 
 			return errAttachedSince
 		}
 
+		// A BROWSER SESSION'S FORK IS NOT A WORKSPACE'S TO END (#1022).
+		if res.Browser != "" {
+			return errNotThisSession
+		}
+
+		// ENDED FOR ITS MISSING PROOF ONLY WHILE IT STILL LACKS ONE, read under the same
+		// hold of the lease's lock: a launch beside this one may have ended that fork and
+		// restored a proved, released one under the same name since (#1070).
+		if unproved && res.Released && res.Unique.proved() {
+			return errProvedSince
+		}
+
 		return nil
 	})
 }
+
+// errProvedSince refuses to end, for a missing proof, a fork recorded proved and released
+// since that was read.
+var errProvedSince = errors.New("it was proved unique and released since, so it is not ended")
 
 // errExecutingNow refuses the teardown of a fork whose VMM answers that it runs its guest.
 var errExecutingNow = errors.New("its VMM runs its guest now, so it is not torn down")
@@ -266,30 +380,42 @@ func (p *Provider) destroyNotExecuting(ctx context.Context, name string) error {
 			return err
 		}
 
-		// AS runState ASKS: whose VMM answers is checked, and a socket nothing answers
-		// on permits only with the VMM proved gone: its process exited, or, as stopVMM
-		// accepts, no VMM ever started (no pid file and a socket provably absent, a start
-		// that ended before its jailer ran).
-		info, err := p.apiAs(j.socket(), res.UID).info(ctx)
-
-		switch {
-		case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmNeverStartedOrExited(j):
-			return nil
-		case err != nil:
-			return fmt.Errorf("firecracker: %s did not answer and is not proved exited: %w", j.id, err)
-		case info.ID != j.id:
-			return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
-		case info.State == stateRunning:
-			return errExecutingNow
-		case info.State == statePaused, info.State == stateNotStarted:
-			return nil
+		// A BROWSER SESSION'S FORK IS NOT A WORKSPACE'S TO END (#1022): its own launch ends
+		// it, judged by its session.
+		if res.Browser != "" {
+			return errNotThisSession
 		}
 
-		// ONLY THE TWO STATES THAT ARE NOT EXECUTING PERMIT: an answer the API does not
-		// document (none, or one a later version adds) proves nothing stopped.
-		return fmt.Errorf("firecracker: %s answers the state %s, which is not one billet knows to be stopped",
-			j.id, bounded(info.State))
+		return p.notExecuting(ctx, j, res)
 	})
+}
+
+// notExecuting is destroyNotExecuting's judgement of j's VMM, read under the teardown's own
+// hold of the lease's lock: nil only for one proved not executing its guest.
+func (p *Provider) notExecuting(ctx context.Context, j jail, res resources) error {
+	// AS runState ASKS: whose VMM answers is checked, and a socket nothing answers
+	// on permits only with the VMM proved gone: its process exited, or, as stopVMM
+	// accepts, no VMM ever started (no pid file and a socket provably absent, a start
+	// that ended before its jailer ran).
+	info, err := p.apiAs(j.socket(), res.UID).info(ctx)
+
+	switch {
+	case err != nil && !errors.Is(err, errVMMPeer) && gone(err) && p.vmmNeverStartedOrExited(j):
+		return nil
+	case err != nil:
+		return fmt.Errorf("firecracker: %s did not answer and is not proved exited: %w", j.id, err)
+	case info.ID != j.id:
+		return fmt.Errorf("firecracker: the vmm answering for %s calls itself %s", j.id, bounded(info.ID))
+	case info.State == stateRunning:
+		return errExecutingNow
+	case info.State == statePaused, info.State == stateNotStarted:
+		return nil
+	}
+
+	// ONLY THE TWO STATES THAT ARE NOT EXECUTING PERMIT: an answer the API does not
+	// document (none, or one a later version adds) proves nothing stopped.
+	return fmt.Errorf("firecracker: %s answers the state %s, which is not one billet knows to be stopped",
+		j.id, bounded(info.State))
 }
 
 // vmmNeverStartedOrExited is whether j's VMM is proved gone: never started (vmmPID's
@@ -311,11 +437,14 @@ func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
 //     attachment (CheckoutDevice), unless that record and the slot both already say
 //     so: the device node is renamed into the slot before the PATCH, so a slot that
 //     holds the device proves nothing about what the VMM has open;
+//   - its deliveries handed over (#1001), the fork proved unique and released;
 //   - and only then the guest told.
 //
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
-// recorded attachment the slot still holds only tells the guest again.
-func (p *Provider) attachCheckout(ctx context.Context, name, volume string) error {
+// recorded attachment the slot still holds only delivers and tells the guest again.
+func (p *Provider) attachCheckout(ctx context.Context, name, volume, workspaceID string,
+	deliveries provider.WorkspaceDeliveries,
+) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
 		return err
@@ -335,6 +464,15 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 	switch {
 	case res.Workspace == nil:
 		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
+	case res.Browser != "":
+		// A BROWSER SESSION'S FORK IS NEVER GIVEN A CHECKOUT (#1022): it is no workspace's.
+		return fmt.Errorf("firecracker: %s is a browser session's microVM, which takes no checkout", name)
+	case res.Workspace.WorkspaceID != "" && res.Workspace.WorkspaceID != workspaceID:
+		// ANOTHER WORKSPACE'S VMM, BY THE HOST'S OWN RECORD (#1001): asked before its
+		// network is opened or any volume is touched, so a command that pairs one
+		// workspace's compute with another's checkout maps nothing into it.
+		return fmt.Errorf("firecracker: %s is recorded as workspace %s's microVM, not %s: %w", name,
+			bounded(res.Workspace.WorkspaceID), bounded(workspaceID), errNotThisWorkspace)
 	case res.Checkout != "" && res.Checkout != volume:
 		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
 	case res.CheckoutDevice == "" && !res.Released:
@@ -347,6 +485,13 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		// already, by an earlier billet, it is left running for recovery
 		// (destroyNeverAttached), since its guest may have written to it.
 		return errNeverProved
+	}
+
+	// ITS NAMESPACE AS ITS RECORD SAYS, OPEN, BEFORE IT IS GIVEN ITS CHECKOUT: a launch
+	// whose open failed after the release, and whose unwind could not end the fork, left
+	// it running held, and the launch asked again finds it so (#1070).
+	if err := p.openWorkspaceNetwork(ctx, name); err != nil {
+		return err
 	}
 
 	device := res.CheckoutDevice
@@ -388,6 +533,18 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		res.CheckoutMarked = true
 
 		if err := p.writeResources(j, res); err != nil {
+			return err
+		}
+	}
+
+	// THE DELIVERY STAGE'S CREDENTIALS, BEFORE THE GUEST IS TOLD ITS CHECKOUT (#1001): the
+	// fork was checked proved unique and released above, under this hold of the lease's
+	// lock, and its agent touches nothing of the workspace until checkout-bytes, so a token
+	// is in place before anything could ask for it. A merge that fails is could-not-tell:
+	// the checkout is marked, so the fork is left running, and the launch asked again
+	// delivers it again.
+	if tok := deliveries.RepositoryToken; tok != nil {
+		if err := p.repositoryTokenLocked(ctx, j, res, workspaceID, *tok); err != nil {
 			return err
 		}
 	}
@@ -660,35 +817,7 @@ func (p *Provider) DiscardWorkspace(ctx context.Context, workspace, volume strin
 	return nil
 }
 
-// errNotYet is a workspace operation this backend does not carry out yet.
-var errNotYet = errors.New("firecracker: not yet carried out by this backend")
-
-// SuspendWorkspace is #514's.
-func (p *Provider) SuspendWorkspace(context.Context, string, string) (provider.GenerationEvidence,
-	provider.Teardown, error,
-) {
-	return provider.GenerationEvidence{}, provider.TeardownRequested,
-		fmt.Errorf("%w: suspending a workspace is #514", errNotYet)
-}
-
-// ResumeWorkspace is #514's.
-func (p *Provider) ResumeWorkspace(context.Context, provider.Spec, provider.GenerationEvidence) (*Instance,
-	error,
-) {
-	return nil, fmt.Errorf("%w: resuming a workspace is #514", errNotYet)
-}
-
-// TakeView is #515's.
-func (p *Provider) TakeView(context.Context, string, string) (string, error) {
-	return "", fmt.Errorf("%w: a view of a checkout is #515", errNotYet)
-}
-
-// ReleaseView is #515's.
-func (p *Provider) ReleaseView(context.Context, provider.CheckoutView) error {
-	return fmt.Errorf("%w: a view of a checkout is #515", errNotYet)
-}
-
-// ForkCheckout is #515's.
-func (p *Provider) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
-	return fmt.Errorf("%w: forking a checkout is #515", errNotYet)
-}
+// NO SUSPEND, RESUME, VIEW OR FORK YET (#514, #515): this backend is no
+// provider.WorkspaceSuspender, so its node never says it suspends and none is ever
+// placed here. Suspending will mean answering RestoredReleased from the jail's record,
+// as a launch's restore is proved and released (#938).

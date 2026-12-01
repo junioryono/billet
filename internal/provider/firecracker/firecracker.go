@@ -863,6 +863,10 @@ func (p *Provider) start(
 
 		res.Workspace = &rec
 
+		if spec.Browser != nil {
+			res.Browser = spec.Browser.SessionID
+		}
+
 		if err := p.writeResources(j, res); err != nil {
 			return nil, errors.Join(err, p.unwindBeforeClone(j, res))
 		}
@@ -1134,8 +1138,14 @@ func checkSpec(spec provider.Spec) error {
 
 	// A WORKSPACE IS ITS OWN KIND, never a job carrying one (provider.CheckJobOnly's
 	// rule), and only a restore makes one (checkWorkspace).
-	if spec.Workload != provider.WorkloadWorkspace && spec.Workspace != nil {
+	if spec.Workload != provider.WorkloadWorkspace && spec.Workload != provider.WorkloadBrowser &&
+		spec.Workspace != nil {
 		return fmt.Errorf("firecracker: %s carries a workspace but asks to run a %s", spec.Name, spec.Workload)
+	}
+
+	if spec.Workload != provider.WorkloadBrowser && spec.Browser != nil {
+		return fmt.Errorf("firecracker: %s carries a browser session but asks to run a %s", spec.Name,
+			spec.Workload)
 	}
 
 	switch spec.Workload {
@@ -1150,6 +1160,10 @@ func checkSpec(spec provider.Spec) error {
 	case provider.WorkloadGoldenBuild:
 		if err := checkGoldenBuild(spec); err != nil {
 			return err
+		}
+	case provider.WorkloadBrowser:
+		if err := provider.CheckBrowser(spec); err != nil {
+			return fmt.Errorf("firecracker: %w", err)
 		}
 	default:
 		return fmt.Errorf("firecracker: %s asks to run a %s, which this backend does not know", spec.Name,
@@ -1386,6 +1400,32 @@ func (p *Provider) jailFor(name string) jail {
 	return jail{base: p.cfg.ChrootBase, execName: p.execName, id: name}
 }
 
+// jailOf is where an existing microVM's jail is, wherever a jailer put it: one started by
+// an earlier Firecracker binary is under that binary's directory, which jailFor does not
+// name. One found is this deployment's by its owner's marker, or refused; one found
+// nowhere is jailFor's, whose reads then find nothing and refuse.
+func (p *Provider) jailOf(name string) (jail, error) {
+	j, found, err := p.findJail(name)
+	if err != nil {
+		return jail{}, err
+	}
+
+	if !found {
+		return p.jailFor(name), nil
+	}
+
+	owner, err := ownerOf(j)
+	if err != nil {
+		return jail{}, fmt.Errorf("firecracker: read which deployment owns %s: %w", j.dir(), err)
+	}
+
+	if owner != p.owner {
+		return jail{}, fmt.Errorf("firecracker: %s is another deployment's", j.dir())
+	}
+
+	return j, nil
+}
+
 // configure places every resource the guest needs, while it is still stopped.
 //
 // THE ORDER IS NOT ARBITRARY. The metadata service has to be configured against a
@@ -1572,22 +1612,55 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 			return nil, fmt.Errorf("firecracker: %w", err)
 		}
 
-		return map[string]any{
-			"latest": map[string]any{
-				"meta-data": map[string]any{
-					"billet": map[string]any{
-						"contract":     GuestContract,
-						"runner-name":  spec.Name,
-						"workload":     "workspace",
-						"workspace":    spec.Workspace.WorkspaceID,
-						"owner":        spec.Workspace.Owner,
-						"organisation": spec.Workspace.Organisation,
-						"repository":   spec.Workspace.Repository,
-						"checkout-dir": checkoutDir,
-					},
-				},
-			},
-		}, nil
+		billet := map[string]any{
+			"contract":     GuestContract,
+			"runner-name":  spec.Name,
+			"workload":     "workspace",
+			"workspace":    spec.Workspace.WorkspaceID,
+			"owner":        spec.Workspace.Owner,
+			"organisation": spec.Workspace.Organisation,
+			"repository":   spec.Workspace.Repository,
+			"checkout-dir": checkoutDir,
+			// A WORKSPACE'S TERMINAL, always (#511): its owner reaches it through the edge,
+			// as the owner alone may. An optional key: an image older than this reads no
+			// such key and serves none, which attach answers as not offered.
+			"guest-attach": "1",
+			// WHAT ITS DELIVERY STAGE RECEIVES, BY KIND ALONE (#976, #1001): this document
+			// is installed before the fork is proved unique, so it names no credential, and
+			// each is merged once the fork is recorded proved and released. The agent
+			// refuses a kind it does not receive; "[]" delivers nothing.
+			"deliveries": spec.Workspace.Deliveries.KindsDocument(),
+		}
+
+		// EACH PREVIEW'S URL (#511), which the guest writes where its application can read
+		// it. An optional key, encoded as one string as registry-mirrors is: an image
+		// older than this reads no such key, and its application is told nothing.
+		if len(spec.Workspace.PreviewURLs) > 0 {
+			previews, err := json.Marshal(spec.Workspace.PreviewURLs)
+			if err != nil {
+				return nil, fmt.Errorf("firecracker: encode the preview URLs of %s: %w", spec.Name, err)
+			}
+
+			billet["previews"] = string(previews)
+		}
+
+		return map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": billet}}}, nil
+	}
+
+	// A BROWSER SESSION IS TOLD IT IS ONE, and nothing of a job's or a workspace's
+	// (#1022): its agent runs no runner, takes no checkout and serves no terminal, and
+	// starts its browser engine, which itself starts no Chrome until the fork's hold made
+	// it unique. Optional keys, so not a contract change: an agent that predates them
+	// finds no registration and stops, which the node's start of the engine answers as
+	// nothing listening.
+	if spec.Workload == provider.WorkloadBrowser && spec.Browser != nil {
+		return map[string]any{"latest": map[string]any{"meta-data": map[string]any{"billet": map[string]any{
+			"contract":      GuestContract,
+			"runner-name":   spec.Name,
+			"workload":      "browser",
+			"session":       spec.Browser.SessionID,
+			"guest-browser": "1",
+		}}}}, nil
 	}
 
 	command, err := json.Marshal(spec.Command)
@@ -1823,6 +1896,14 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 
 	if err := p.writeResources(j, recorded); err != nil {
 		return nil, err
+	}
+
+	// A WORKSPACE'S FORK REACHES BEYOND ITS NAMESPACE ONLY NOW, proved and released
+	// (#1070): its rules were put in force held, before the VMM.
+	if recorded.Workspace != nil {
+		if err := p.openWorkspaceNetwork(ctx, j.id); err != nil {
+			return nil, err
+		}
 	}
 
 	return inst, nil

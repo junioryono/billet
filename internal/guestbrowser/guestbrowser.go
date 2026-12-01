@@ -47,6 +47,12 @@ const (
 	InputPort   = 5156
 )
 
+// HardenedMarker is the file `billet guest browser harden` writes, root's and regular, once
+// it has taken Chrome's whole path (#1022), and removes before it begins: the engine runs
+// no Chrome without it, so a walk that stopped part-way, which may have taken the program
+// and left a library beside it, starts none.
+const HardenedMarker = "/run/billet/browser-path"
+
 // UniqueMarker is the file the hold writes, root's and regular, once a fork has passed
 // the barrier (#938) and before it answers "released"; only its presence is read.
 const UniqueMarker = "/run/billet/unique"
@@ -120,6 +126,12 @@ var (
 	ErrInternal         = &Error{Code: CodeInternal}
 	ErrUnknown          = &Error{Code: CodeUnknown}
 )
+
+// ErrEngineTooOld is a start that learns refused as a request the engine cannot read:
+// an engine older than learning (#1022) refuses the field strictly, so its image
+// predates browser sessions. The node's own request is well formed by construction.
+var ErrEngineTooOld = errors.New("guestbrowser: the guest's engine cannot learn an identity, so its image " +
+	"predates browser sessions")
 
 // refusal is err as a code and a field for the wire: an *Error as itself, anything else
 // as internal, so nothing but the vocabulary leaves the guest.

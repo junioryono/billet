@@ -14,18 +14,42 @@ import (
 const WorkspacesWireVersion = 52
 
 // WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node proves a restored fork unique before it releases it
-// (nodeapi.VersionRestoreBarrier, mirrored for the same reason and held equal by the
-// same test), above the first that carries a workspace's network (58). An older node
-// would release a fork holding its golden's identity, or start it without its list. A
-// golden build boots, and is placed from WorkspacesWireVersion.
-const WorkspaceWireVersion = 59
+// whose node takes the workspace's repository token, at its start and renewed
+// (nodeapi.VersionRepositoryToken, mirrored for the same reason and held equal by the
+// same test), above the first that never answers a start refused for its store as one
+// that started nothing (64), claims its checkout only in the store it names (62), holds
+// a fork's network (61), proves it (59) and carries its network (58). An older node
+// would start a workspace that could never be given a token, fail a create whose
+// checkout an earlier attempt attached, claim a checkout in a store the ledger does not
+// name, let a fork reach the network before its proof, or release it unproved. A golden
+// build boots, and is placed from WorkspacesWireVersion.
+const WorkspaceWireVersion = 65
+
+// WorkspaceRecoveryWireVersion is the oldest wire a node may register at on a host
+// holding a workspace's VMM: the first that recovers one as the ledger says, its
+// checkout in the store it names, its fork's network held until its proof, and a start
+// refused for its store never answered as one that started nothing
+// (nodeapi.VersionStartOnStore, mirrored and held equal by the same test). It is below
+// WorkspaceWireVersion on purpose: a node a version short of the token's wire recovers a
+// running workspace correctly, and refusing it would stop every such node a server-first
+// upgrade meets. What it cannot do until it is upgraded is take a token: a workspace
+// running there goes without its renewal, so it has none once its token's hour is out,
+// and a start of one there, never sent or with its answer lost, waits.
+const WorkspaceRecoveryWireVersion = 64
+
+// SuspendsWireVersion is the oldest wire a registration says it suspends at
+// (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
+// same test): a claim from a pairing below it, or from a node that runs no workspace,
+// is recorded as suspending nothing.
+const SuspendsWireVersion = 60
 
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {
-	runs   bool
-	builds bool
-	store  string
+	runs     bool
+	builds   bool
+	store    string
+	suspends bool
+	wire     int64
 }
 
 // readWorkspaceCaps reads every placeable host's workspace capability.
@@ -36,13 +60,42 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 	}
 
 	out := make(map[string]workspaceCaps, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
+			suspends: row.SuspendsWorkspaces == 1, wire: row.WireVersion,
 		}
 	}
 
 	return out, nil
+}
+
+// hostSuspends refuses unless node is a host in contact that said it suspends a
+// workspace, takes views and forks one (#1070), read in the caller's transaction: a
+// host that did not, or that cannot be read, is never given a suspend, a view or a
+// fork, which would leave a generation, a view or a compute nothing can discard. floor
+// is the wire what is asked needs: a suspend, the one a workspace resumes at, since a
+// generation is pinned to the host that made it; a fork's view of its source, the one
+// that recovers the source's VMM, since the view starts nothing and the fork's own VMM is
+// placed at the workspace's wire wherever it goes.
+func hostSuspends(ctx context.Context, tx querier, node, what string, floor int64) error {
+	caps, err := readWorkspaceCaps(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	if c, ok := caps[node]; !ok || !c.suspends {
+		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
+			what)
+	} else if c.wire < floor {
+		// AND ONLY AT THE WIRE WHAT IS ASKED NEEDS: one below would hold a suspension
+		// nothing can resume.
+		return fmt.Errorf("%w: host %s speaks wire %d, below the %d it needs, so it is not asked to %s",
+			ErrWorkspaceRefused, node, c.wire, floor, what)
+	}
+
+	return nil
 }
 
 // workspaceShape is the synthetic tier a workspace compute is placed as: its shape,

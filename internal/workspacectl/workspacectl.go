@@ -13,12 +13,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -57,6 +59,13 @@ type WriteAccess interface {
 	// ProveOwner proves, by the ids recorded when the workspace was created, that
 	// its owner may still write to its repository, named as it was then.
 	ProveOwner(ctx context.Context, repository string, owner alloc.ProvedOwner) error
+	// Mint proves, by the ids the workspace recorded, that its owner may still write,
+	// and mints its repository token for that one repository (#1001). GitHub's refusal
+	// is github.ErrNoWriteAccess, ErrNotCovered or ErrOutsideTarget; a grant other than
+	// the one asked is github.ErrScopeMismatch; anything else is could-not-tell.
+	Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error)
+	// Revoke ends a repository token at GitHub.
+	Revoke(ctx context.Context, tok github.RepositoryToken) error
 }
 
 // ErrNoWriteProof is a create or a fork asked of a controller that can prove
@@ -123,6 +132,25 @@ type Controller struct {
 	absenceGrace time.Duration
 	absentSince  map[string]time.Time
 	lastFind     map[string]time.Time
+
+	// previewOrigin is each preview port's URL, nil when the edge serves no previews.
+	previewOrigin func(port uint16, workspace string) string
+
+	// tokens is every workspace compute's repository tokens, by compute id, and
+	// revoking the tokens whose revocation GitHub did not confirm (tokens.go). Only the
+	// pass reads or writes them, and passes are serial.
+	tokens   map[string]*computeTokens
+	revoking []pendingRevocation
+	// renewNext is where the next pass's renewals begin, so a pass that ran out of time
+	// leaves none to wait behind the same ones again.
+	renewNext int
+	// startMints is the wall-clock time this pass has spent minting starts' tokens, and
+	// revokesLeft how many revocations it may still ask: each is the pass's whole
+	// allowance, so neither a backlog of starts nor two sweeps of the queue take the time
+	// a running guest's renewal needs.
+	startMints  time.Duration
+	renewSpent  time.Duration
+	revokesLeft int
 }
 
 // Option configures a Controller.
@@ -134,6 +162,13 @@ func WithNotifier(n Notifier) Option { return func(c *Controller) { c.notify = n
 // WithWriteAccess is what proves an owner may write before a workspace is created
 // or forked. Without it both are refused.
 func WithWriteAccess(w WriteAccess) Option { return func(c *Controller) { c.access = w } }
+
+// WithPreviewOrigins names each preview port's URL as a browser opens it, the edge's own
+// spelling (config.EdgeConfig.PreviewOrigin), which a workspace's guest is told. Without
+// it the guest is told none.
+func WithPreviewOrigins(origin func(port uint16, workspace string) string) Option {
+	return func(c *Controller) { c.previewOrigin = origin }
+}
 
 // WithClock replaces the clock.
 func WithClock(now func() time.Time) Option { return func(c *Controller) { c.now = now } }
@@ -174,6 +209,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		absentSince: map[string]time.Time{}, lastFind: map[string]time.Time{},
+		tokens: map[string]*computeTokens{},
 	}
 
 	for _, opt := range opts {
@@ -445,18 +481,35 @@ func (c *Requests) Resume(ctx context.Context, id, by string) error {
 		return err
 	}
 
-	proved := alloc.ProvedOwner{User: ws.OwnerID, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
-	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
-		return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids; an operator resumes it",
-			alloc.ErrWorkspaceRefused, ws.ID)
-	}
-
-	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
-		return fmt.Errorf("%w: %w: %s may not resume %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner,
-			ws.ID, err)
+	if err := c.ProveOwner(ctx, ws, "resume"); err != nil {
+		return err
 	}
 
 	return c.alloc.RequestWorkspace(ctx, id, workspace.RequestResume, by)
+}
+
+// ProveOwner proves ws's owner, by the ids it recorded, still able to write to its
+// repository, before what is done to it: a resume, or a terminal in it (#511), which
+// is write access to its checkout. Nothing proves an owner whose ids were never
+// recorded, or a control plane with no workspaces App to ask; ErrNotProved is GitHub's
+// refusal, and any other error could-not-tell.
+func (c *Requests) ProveOwner(ctx context.Context, ws workspace.Workspace, what string) error {
+	if c.access == nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	proved := alloc.ProvedOwner{User: ws.OwnerID, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
+	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
+		return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids; an operator may %s it",
+			alloc.ErrWorkspaceRefused, ws.ID, what)
+	}
+
+	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
+		return fmt.Errorf("%w: %w: %s may not %s %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner, what,
+			ws.ID, err)
+	}
+
+	return nil
 }
 
 // Configured says this control plane runs workspaces.
@@ -509,6 +562,11 @@ func (c *Controller) Run(ctx context.Context) {
 	ticker := time.NewTicker(c.every)
 	defer ticker.Stop()
 
+	// A CONTROLLER THAT STOPS, ITS CLAIM LOST OR ITS PROCESS ENDING, revokes every token
+	// it minted and never proved delivered, which no later pass of its own will carry out
+	// (#1001); a token a guest holds is left, the window #1104 names.
+	defer c.revokeUndelivered(context.WithoutCancel(ctx))
+
 	for {
 		if err := c.Pass(ctx); err != nil && ctx.Err() == nil {
 			c.log.Warn("a workspace pass did not finish; the next one carries on", "error", err)
@@ -522,13 +580,41 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 }
 
+// String, GoString, Format and LogValue render a Controller by name alone: it holds the
+// repository tokens it minted, which nothing but the wire may carry.
+func (c *Controller) String() string {
+	return "workspacectl.Controller{[redacted]}"
+}
+
+func (c *Controller) GoString() string {
+	return "workspacectl.Controller{[redacted]}"
+}
+
+func (c *Controller) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "workspacectl.Controller{[redacted]}"); err != nil {
+		return
+	}
+}
+
+func (c *Controller) LogValue() slog.Value {
+	return slog.StringValue("workspacectl.Controller{[redacted]}")
+}
+
 // Pass carries every workspace and golden one step further, and answers every
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
+	c.startMints, c.renewSpent, c.revokesLeft = 0, 0, tokenRevokesAPass
+
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.
+	//
+	// TOKENS BEFORE ANYTHING ELSE, AND AGAIN AFTER THE COMPUTES: the first renews what is due
+	// before any other node is asked anything, so a host that stalls a command cannot hold a
+	// running guest past its token's hour; the second revokes, in this pass, the tokens of a
+	// compute proved gone or stopped by it.
 	errs := []error{
-		c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx), c.views(ctx), c.idle(ctx),
+		c.renewTokens(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx),
+		c.renewTokens(ctx), c.views(ctx), c.idle(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a
@@ -729,9 +815,18 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		return false, err
 	}
 
+	// WHAT THE NODE SAID IS LOGGED AND RECORDED BELOW, and never with a token the start
+	// carried in it.
+	res.Error = scrubbed(res.Error, body.Deliveries)
+
 	switch {
 	case res.OK:
-		if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, epoch); err != nil {
+		// RECORDED THOUGH THE PASS WAS CANCELLED: the node took the start, and whatever it
+		// carried is in its guest; only the claim and the compute's epoch fence the write.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		defer cancel()
+
+		if _, err := c.alloc.MarkComputeRunning(recordCtx, cmp.ID, epoch); err != nil {
 			return false, err
 		}
 
@@ -797,12 +892,14 @@ func (c *Controller) stop(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
-	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT: an
-	// older one, a host downgraded under it, would stop the VMM, answer stopped and leave
-	// the checkout mapped, so the stop waits, charged, until the host speaks it.
+	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
+	// WHOSE "GONE" IS A PROOF: an older one, a host downgraded under it, would stop the
+	// VMM, answer stopped and leave the checkout mapped, or answer absent a VMM under a
+	// chroot base it no longer searches (#1085), so the stop waits, charged, until the
+	// host speaks the store's wire.
 	dispatch := nodeplane.WorkspaceDispatch{}
 	if cmp.Kind == workspace.KindWorkspace {
-		dispatch.MinWire = nodeapi.VersionWorkspaceNetwork
+		dispatch.MinWire = nodeapi.VersionWorkspaceStore
 	}
 
 	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,

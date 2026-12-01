@@ -263,6 +263,16 @@ type ReadOps interface {
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
 	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
+	// The GitHub accounts people an issuer signed in have linked (migration 93).
+	ReadEdgeGitHubLink(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkParams) (ledgerdb.ReadEdgeGitHubLinkRow, error)
+	ReadEdgeGitHubLinkSubject(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkSubjectParams) (string, error)
+	ListEdgeGitHubLinks(ctx context.Context,
+		arg ledgerdb.ListEdgeGitHubLinksParams) ([]ledgerdb.EdgeGithubLink, error)
+	ReadStandingIssuerSession(ctx context.Context, arg ledgerdb.ReadStandingIssuerSessionParams) (string, error)
+	CountStandingAssertionSessionsOf(ctx context.Context,
+		arg ledgerdb.CountStandingAssertionSessionsOfParams) (int64, error)
+	CountRecentAssertionSessionsOf(ctx context.Context,
+		arg ledgerdb.CountRecentAssertionSessionsOfParams) (int64, error)
 	// The edge's tokens (migration 92).
 	ReadEdgeToken(ctx context.Context, tokenID string) (ledgerdb.ReadEdgeTokenRow, error)
 	ReadEdgeTokenByAccess(ctx context.Context, accessHash string) (ledgerdb.ReadEdgeTokenByAccessRow, error)
@@ -301,14 +311,50 @@ type ReadOps interface {
 	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
+	// How a destroyed workspace's storage was settled (migration 96, #1085).
+	ReadWorkspaceDispatch(ctx context.Context, workspaceID string) (ledgerdb.ReadWorkspaceDispatchRow, error)
+	ReadWorkspaceDestroyProof(ctx context.Context, workspaceID string) (ledgerdb.ReadWorkspaceDestroyProofRow, error)
+	ListWorkspaceComputeStores(ctx context.Context, workspaceID string) ([]string, error)
+	ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ledgerdb.ReadOpenLostWorkspaceStoreRow, error)
+	CountStoreMembers(ctx context.Context, storeID string) (int64, error)
+	ListStoreHosts(ctx context.Context, storeID string) ([]ledgerdb.ListStoreHostsRow, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
+	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
+	// Workspace secrets (migration 95, #1008).
+	FindWorkspaceSecret(ctx context.Context, arg ledgerdb.FindWorkspaceSecretParams) (string, error)
+	ListWorkspaceSecretEvents(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSecretEventsParams) ([]ledgerdb.WorkspaceSecretEvent, error)
+	ListWorkspaceSecretRepositories(ctx context.Context,
+		secretID string) ([]ledgerdb.ListWorkspaceSecretRepositoriesRow, error)
+	ListWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
+	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
+	ReadWorkspaceSecretAndReach(ctx context.Context, id string) ([]ledgerdb.ReadWorkspaceSecretAndReachRow, error)
+	ResolveWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ResolveWorkspaceSecretsParams) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
+	ReadSealedWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ReadSealedWorkspaceSecretsParams) ([]ledgerdb.ReadSealedWorkspaceSecretsRow, error)
 	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
 	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
 	ListSealingEvents(ctx context.Context, maxRows int64) ([]ledgerdb.SealingEvent, error)
 	ListSealingKeys(ctx context.Context) ([]ledgerdb.SealingKey, error)
 	ReadSealingDataKey(ctx context.Context, arg ledgerdb.ReadSealingDataKeyParams) (ledgerdb.ReadSealingDataKeyRow,
 		error)
+	// Applications and their keys (migration 98, #1025).
+	ReadApplication(ctx context.Context, applicationID string) (ledgerdb.Application, error)
+	ReadStandingApplicationNamed(ctx context.Context, name string) (ledgerdb.Application, error)
+	ListApplications(ctx context.Context, maxRows int64) ([]ledgerdb.Application, error)
+	CountStandingApplicationKeys(ctx context.Context, arg ledgerdb.CountStandingApplicationKeysParams) (int64, error)
+	ReadApplicationKey(ctx context.Context, keyID string) (ledgerdb.ReadApplicationKeyRow, error)
+	ReadApplicationKeyByHash(ctx context.Context, keyHash string) (ledgerdb.ReadApplicationKeyByHashRow, error)
+	ListApplicationKeys(ctx context.Context,
+		arg ledgerdb.ListApplicationKeysParams) ([]ledgerdb.ListApplicationKeysRow, error)
+	ListStandingApplicationKeysNamed(ctx context.Context, prefix string) ([]string, error)
+	ListApplicationKeysEndedSince(ctx context.Context,
+		arg ledgerdb.ListApplicationKeysEndedSinceParams) ([]ledgerdb.ListApplicationKeysEndedSinceRow, error)
+	ListApplicationEvents(ctx context.Context,
+		arg ledgerdb.ListApplicationEventsParams) ([]ledgerdb.ApplicationEvent, error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -507,6 +553,13 @@ type WriteOps interface {
 	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)
 	EndAllEdgeSessions(ctx context.Context, arg ledgerdb.EndAllEdgeSessionsParams) (int64, error)
 	DeleteEdgeSessionsBefore(ctx context.Context, before string) (int64, error)
+	// The GitHub accounts people an issuer signed in have linked (migration 93).
+	UpsertEdgeGitHubLink(ctx context.Context, arg ledgerdb.UpsertEdgeGitHubLinkParams) error
+	DeleteEdgeGitHubLink(ctx context.Context, arg ledgerdb.DeleteEdgeGitHubLinkParams) (int64, error)
+	SetEdgeSessionLink(ctx context.Context, arg ledgerdb.SetEdgeSessionLinkParams) (int64, error)
+	EndEdgeSessionsNotLinkedTo(ctx context.Context, arg ledgerdb.EndEdgeSessionsNotLinkedToParams) (int64, error)
+	EndStandingEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndStandingEdgeSessionsOfParams) (int64, error)
+	RenameEdgeSessionsLinkedTo(ctx context.Context, arg ledgerdb.RenameEdgeSessionsLinkedToParams) (int64, error)
 	CreateEdgeToken(ctx context.Context, arg ledgerdb.CreateEdgeTokenParams) error
 	RotateEdgeToken(ctx context.Context, arg ledgerdb.RotateEdgeTokenParams) (int64, error)
 	EndEdgeToken(ctx context.Context, arg ledgerdb.EndEdgeTokenParams) (int64, error)
@@ -532,9 +585,14 @@ type WriteOps interface {
 	RecordGoldenEvidence(ctx context.Context, arg ledgerdb.RecordGoldenEvidenceParams) (int64, error)
 	RecordNodeWorkspaceCapability(ctx context.Context, arg ledgerdb.RecordNodeWorkspaceCapabilityParams) error
 	RecordWorkspaceActivity(ctx context.Context, arg ledgerdb.RecordWorkspaceActivityParams) (int64, error)
+	SetWorkspaceTokenRefusal(ctx context.Context, arg ledgerdb.SetWorkspaceTokenRefusalParams) (int64, error)
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
+	RecordWorkspaceDispatch(ctx context.Context, arg ledgerdb.RecordWorkspaceDispatchParams) error
+	InsertWorkspaceDestroyProof(ctx context.Context, arg ledgerdb.InsertWorkspaceDestroyProofParams) error
+	InsertLostWorkspaceStore(ctx context.Context, arg ledgerdb.InsertLostWorkspaceStoreParams) error
+	EndLostWorkspaceStores(ctx context.Context, arg ledgerdb.EndLostWorkspaceStoresParams) (int64, error)
 	SetWorkspaceGenerationState(ctx context.Context, arg ledgerdb.SetWorkspaceGenerationStateParams) (int64, error)
 	SetWorkspaceState(ctx context.Context, arg ledgerdb.SetWorkspaceStateParams) (int64, error)
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)
@@ -544,10 +602,27 @@ type WriteOps interface {
 	// Sealing (migration 90).
 	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
 	InsertSealingEvent(ctx context.Context, arg ledgerdb.InsertSealingEventParams) error
+	// Workspace secrets (migration 95, #1008).
+	DeleteWorkspaceSecretRepositories(ctx context.Context, secretID string) error
+	InsertWorkspaceSecret(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretParams) error
+	InsertWorkspaceSecretEvent(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretEventParams) error
+	InsertWorkspaceSecretRepositories(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretRepositoriesParams) error
+	RemoveWorkspaceSecret(ctx context.Context, arg ledgerdb.RemoveWorkspaceSecretParams) (int64, error)
+	SetWorkspaceSecretPolicy(ctx context.Context, arg ledgerdb.SetWorkspaceSecretPolicyParams) (int64, error)
+	SetWorkspaceSecretValue(ctx context.Context, arg ledgerdb.SetWorkspaceSecretValueParams) (int64, error)
 	InsertSealingKey(ctx context.Context, arg ledgerdb.InsertSealingKeyParams) error
 	RewrapSealingDataKey(ctx context.Context, arg ledgerdb.RewrapSealingDataKeyParams) (int64, error)
 	SetSealingKeyState(ctx context.Context, arg ledgerdb.SetSealingKeyStateParams) (int64, error)
 	ShredSealingDataKey(ctx context.Context, arg ledgerdb.ShredSealingDataKeyParams) (int64, error)
+	CreateApplication(ctx context.Context, arg ledgerdb.CreateApplicationParams) error
+	SetApplicationQuotas(ctx context.Context, arg ledgerdb.SetApplicationQuotasParams) (int64, error)
+	RemoveApplication(ctx context.Context, arg ledgerdb.RemoveApplicationParams) (int64, error)
+	CreateApplicationKey(ctx context.Context, arg ledgerdb.CreateApplicationKeyParams) error
+	RevokeApplicationKey(ctx context.Context, arg ledgerdb.RevokeApplicationKeyParams) (int64, error)
+	RevokeApplicationKeysOf(ctx context.Context, arg ledgerdb.RevokeApplicationKeysOfParams) (int64, error)
+	TouchApplicationKey(ctx context.Context, arg ledgerdb.TouchApplicationKeyParams) (int64, error)
+	DeleteApplicationKeysBefore(ctx context.Context, before string) (int64, error)
+	CreateApplicationEvent(ctx context.Context, arg ledgerdb.CreateApplicationEventParams) error
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

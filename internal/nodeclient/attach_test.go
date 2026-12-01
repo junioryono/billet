@@ -460,3 +460,67 @@ func TestAClientWithATimeoutStillDialsItsChannel(t *testing.T) {
 		t.Errorf("dialling changed the node's client's Timeout to %v", client.Timeout)
 	}
 }
+
+// A NODE DIALS ITS BULK CHANNEL ONLY AT THE BROWSER SESSIONS' WIRE (#1022), beside its
+// interactive one, and a browser session's live view reaches it there: below the wire it
+// dials the interactive channel alone, which an older plane serves.
+func TestANodeDialsItsBulkChannelOnlyAtTheBrowserSessionsWire(t *testing.T) {
+	t.Parallel()
+
+	for name, ceiling := range map[string]int{
+		"at the browser sessions' wire": nodeapi.VersionBrowserSessions,
+		"below it":                      nodeapi.VersionBrowserSessions - 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var interactive, bulk atomic.Int64
+
+			p, c := harnessBehind(t, 30*time.Second, func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case strings.HasSuffix(r.URL.Path, "/channels/interactive"):
+						interactive.Add(1)
+					case strings.HasSuffix(r.URL.Path, "/channels/bulk"):
+						bulk.Add(1)
+					}
+
+					next.ServeHTTP(w, r)
+				})
+			})
+			c.SetWireCeilingForTest(ceiling)
+
+			compute := &guestTerminal{fakeCompute: &fakeCompute{}}
+			runLoopWith(t, c, compute, 1)
+			waitFor(t, func() bool { return len(p.Nodes()) == 1 && interactive.Load() > 0 })
+
+			view := nodeapi.StreamOpen{Kind: nodeapi.StreamBrowserView, Compute: strings.Repeat("a", 32)}
+
+			if ceiling < nodeapi.VersionBrowserSessions {
+				if _, err := p.OpenNodeStream(t.Context(), p.Nodes()[0], view); !errors.Is(err,
+					nodeplane.ErrChannelTooOld) {
+					t.Errorf("a live view to a node below the wire answered %v, want ErrChannelTooOld", err)
+				}
+
+				if n := bulk.Load(); n != 0 {
+					t.Errorf("a node below the browser sessions' wire dialled its bulk channel %d times", n)
+				}
+
+				return
+			}
+
+			waitFor(t, func() bool { return bulk.Load() > 0 })
+
+			// THE VIEW IS ASKED OF THE NODE, on its bulk channel, which refuses it as this
+			// compute refuses every kind but a job's terminal.
+			if _, err := p.OpenNodeStream(t.Context(), p.Nodes()[0], view); !errors.Is(err,
+				nodeplane.ErrStreamUnknownKind) {
+				t.Errorf("a live view answered %v, want the node's own refusal", err)
+			}
+
+			if kinds := compute.streamKinds(); len(kinds) != 1 || kinds[0] != nodeapi.StreamBrowserView {
+				t.Errorf("the node was asked %v, want the live view once", kinds)
+			}
+		})
+	}
+}

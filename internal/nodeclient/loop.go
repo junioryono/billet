@@ -1543,7 +1543,13 @@ func serve(ctx context.Context, c *Client, compute Compute, log *slog.Logger, op
 	started := false
 
 	if opener, ok := compute.(StreamOpener); ok && c.WireVersion() >= nodeapi.VersionRelayChannel {
-		sessions.Go(func() { keepChannel(channelCtx, c, opener, log, mux.Options{}) })
+		sessions.Go(func() { keepChannel(channelCtx, c, nodeapi.ChannelInteractive, opener, log, mux.Options{}) })
+
+		// AND THE BULK CHANNEL, for a browser session's live view (VersionBrowserSessions):
+		// a connection of its own, so a screencast never sits in front of a keystroke.
+		if c.WireVersion() >= nodeapi.VersionBrowserSessions {
+			sessions.Go(func() { keepChannel(channelCtx, c, nodeapi.ChannelBulk, opener, log, mux.Options{}) })
+		}
 
 		started = true
 	}
@@ -2011,7 +2017,7 @@ func executePolled(
 func finishedOnceBegun(kind nodeapi.CommandKind) bool {
 	switch kind {
 	case nodeapi.CommandGoldenBuild, nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceResume,
-		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend:
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceSuspend, nodeapi.CommandBrowserLaunch:
 		return true
 	default:
 		return false
@@ -2042,6 +2048,18 @@ func execute(
 			res.Error = fmt.Sprintf("this node runs no workspaces, so it cannot %s", cmd.Kind)
 		case cmd.Workspace == nil:
 			res.Error = fmt.Sprintf("command %q arrived without what it asks", cmd.Kind)
+		case (cmd.Kind == nodeapi.CommandWorkspaceDeliver || len(cmd.Workspace.Deliveries) > 0) &&
+			negotiated < nodeapi.VersionRepositoryToken:
+			// A TOKEN ONLY ON THE WIRE THAT CARRIES IT (#1001): a plane that negotiated below
+			// it never sends one, and one that does is refused rather than believed. A start
+			// with nothing to deliver goes on as an older plane sends it.
+			res.Error = fmt.Sprintf("command %q delivers to a workspace, which needs protocol %d, and this "+
+				"registration negotiated %d", cmd.Kind, nodeapi.VersionRepositoryToken, negotiated)
+		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
+			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
+			// never sends one, and its answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionBrowserSessions, negotiated)
 		default:
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID

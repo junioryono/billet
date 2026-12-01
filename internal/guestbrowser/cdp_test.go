@@ -244,7 +244,9 @@ func TestACallToAChromeThatStoppedReadingEnds(t *testing.T) {
 
 	c := newCDP(outR, inW)
 
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	// A DEADLINE THE WRITE BEGINS WELL INSIDE, however loaded the machine: one that passed
+	// before the write began would rightly send nothing and leave the connection open.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
@@ -257,14 +259,30 @@ func TestACallToAChromeThatStoppedReadingEnds(t *testing.T) {
 	select {
 	case err := <-done:
 		if !errors.Is(err, errCDPClosed) {
-			t.Errorf("Call = %v, want errCDPClosed", err)
+			t.Fatalf("Call = %v, want errCDPClosed: the write was not cut short in the pipe", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("a write nobody reads held the call")
 	}
 
-	if err := c.Call(t.Context(), "", "Browser.getVersion", nil, nil); !errors.Is(err, errCDPClosed) {
-		t.Errorf("a call after: %v, want errCDPClosed", err)
+	// HALF A MESSAGE IN THE PIPE ENDS THE CONNECTION, whatever the next call would do.
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+
+	if !closed {
+		t.Fatal("a write cut short in the pipe left the connection open")
+	}
+
+	// AND A CALL AFTER IS REFUSED AT ONCE, never written: bounded all the same, so a
+	// connection left open fails here by name rather than waiting on a reply.
+	after, cancelAfter := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelAfter()
+
+	began := time.Now()
+
+	if err := c.Call(after, "", "Browser.getVersion", nil, nil); !errors.Is(err, errCDPClosed) || time.Since(began) > time.Second {
+		t.Errorf("a call after a write cut short in the pipe: %v after %v, want errCDPClosed at once", err, time.Since(began))
 	}
 }
 

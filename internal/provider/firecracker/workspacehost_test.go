@@ -354,9 +354,10 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		t.Fatalf("the restore's metadata has no latest/meta-data/billet: %v", body)
 	}
 	if billet["workload"] != "workspace" || billet["workspace"] != theWorkspaceID ||
-		billet["repository"] != "acme/widgets" || billet["checkout-dir"] != "/work/acme/widgets" {
-		t.Errorf("the workspace's metadata is %v, want it named a workspace, for whom, and where its "+
-			"checkout is", billet)
+		billet["repository"] != "acme/widgets" || billet["checkout-dir"] != "/work/acme/widgets" ||
+		billet["guest-attach"] != "1" {
+		t.Errorf("the workspace's metadata is %v, want it named a workspace, for whom, where its checkout is, "+
+			"and its terminal asked for", billet)
 	}
 
 	for _, key := range []string{"jit-config", "command", "cache-token", checkoutBytesKey} {
@@ -717,28 +718,17 @@ func TestAWorkspaceIsReadyOnlyWhereEverythingItNeedsIs(t *testing.T) {
 	}
 }
 
-// WHAT THIS BACKEND DOES NOT YET CARRY OUT IS REFUSED, NAMING THE ISSUE THAT WILL.
-func TestWhatIsNotYetCarriedOutIsRefused(t *testing.T) {
+// THIS BACKEND SUSPENDS, RESUMES, TAKES VIEWS AND FORKS NOTHING YET (#514, #515), so it
+// is no WorkspaceSuspender, its node never says it suspends, and none is ever placed
+// here (#1070). The day it is one, it answers RestoredReleased too, which that interface
+// carries, and this test changes with it.
+func TestThisBackendIsNoWorkspaceSuspender(t *testing.T) {
 	t.Parallel()
 
 	h, _ := checkoutHarness(t)
-	ctx := t.Context()
 
-	_, _, suspendErr := h.p.SuspendWorkspace(ctx, theInstance, "g")
-	_, resumeErr := h.p.ResumeWorkspace(ctx, aCheckoutSpec(t), provider.GenerationEvidence{})
-	_, viewErr := h.p.TakeView(ctx, theInstance, "v")
-
-	for name, tc := range map[string]struct {
-		err   error
-		issue string
-	}{
-		"suspend": {suspendErr, "#514"}, "resume": {resumeErr, "#514"}, "view": {viewErr, "#515"},
-		"release": {h.p.ReleaseView(ctx, provider.CheckoutView{}), "#515"},
-		"fork":    {h.p.ForkCheckout(ctx, theInstance, provider.CheckoutView{}, "b"), "#515"},
-	} {
-		if !errors.Is(tc.err, errNotYet) || !strings.Contains(tc.err.Error(), tc.issue) {
-			t.Errorf("%s = %v, want errNotYet naming %s", name, tc.err, tc.issue)
-		}
+	if _, suspends := any(h.p).(provider.WorkspaceSuspender); suspends {
+		t.Error("the Firecracker provider is a WorkspaceSuspender before it suspends anything (#514, #515)")
 	}
 }
 
@@ -987,6 +977,82 @@ func TestAFailedLaunchNeverEndsAForkAnotherAttachedSince(t *testing.T) {
 	}
 }
 
+// A FORK FOUND NOT EXECUTING THAT NO GUEST WAS EVER GIVEN ITS CHECKOUT IS RESTORED AFRESH
+// in the same call (#1070): answered as an error, the plane would destroy a workspace
+// still being created.
+func TestAForkFoundNotExecutingBeforeItsCheckoutIsRestoredAfresh(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	// RESTORED, NEVER GIVEN ITS CHECKOUT, AND ITS VMM ENDED.
+	vmm, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	vmm.stop()
+
+	proofs := countEvents(h.hold.events(), "unique "+theInstance)
+
+	inst, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil || inst == nil {
+		t.Fatalf("a launch of a fork found not executing before its checkout = %v, want it restored afresh", err)
+	}
+
+	if got := countEvents(h.hold.events(), "unique "+theInstance); got != proofs+1 {
+		t.Errorf("the launch asked %d proofs, want the fresh fork's one", got-proofs)
+	}
+
+	if found, ok, err := h.p.Find(t.Context(), theInstance); err != nil || !ok || !found.Running {
+		t.Fatalf("after the launch the fork is found %t (%v), want it running", ok, err)
+	}
+
+	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || res.CheckoutDevice == "" {
+		t.Errorf("the fresh fork holds no checkout: %q (%v)", res.CheckoutDevice, err)
+	}
+}
+
+// A RESTORE CUT OFF BEFORE IT RECORDED ITS WORKSPACE IS ITS OWN, NOT ANOTHER GUEST'S
+// (#1001): a node killed between claiming the jail's uid and tap and recording the
+// workspace's network leaves a jail whose record names no workspace and no VMM, and the
+// launch asked again tears it down and restores afresh rather than refusing it for ever.
+func TestARestoreCutOffBeforeItsWorkspaceWasRecordedIsRestoredAfresh(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	vmm.stop()
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// WHAT claimResources HAS WRITTEN BY THEN, and nothing after it.
+	if err := h.p.writeResources(j, resources{UID: res.UID, GID: res.GID, Tap: res.Tap}); err != nil {
+		t.Fatal(err)
+	}
+
+	if inst, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil || inst == nil {
+		t.Fatalf("a launch over a restore cut off before its workspace was recorded = %v, want it restored afresh",
+			err)
+	}
+
+	if found, ok, err := h.p.Find(t.Context(), theInstance); err != nil || !ok || !found.Running {
+		t.Fatalf("after the launch the fork is found %t (%v), want it running", ok, err)
+	}
+}
+
 // A FORK FOUND NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT, rather than asked to launch
 // for ever: its end is proved, so the next ask finds nothing and nothing started.
 func TestAForkFoundNotExecutingIsTornDown(t *testing.T) {
@@ -1150,7 +1216,12 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 
 			lease := stripePath(filepath.Join(h.p.cfg.ChrootBase, ".billet-lifecycle-leases"), theInstance)
 
-			var askedUnlocked bool
+			// infos counts the VMM's state asked, and lockedAtResume is whether the lease's lock
+			// was held when the teardown asked it, both under vmm.mu.
+			var (
+				infos          int
+				lockedAtResume bool
+			)
 
 			vmm.mu.Lock()
 			vmm.state = "Paused"
@@ -1158,16 +1229,20 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				vmm.state = strings.TrimSpace(tc.state)
 			}
 			if tc.resumed {
-				// FIND'S QUESTION IS ANSWERED PAUSED, and the first asked under the lease's
-				// lock running, as a launch elsewhere resumed it in between: one asked again without it stays paused, so a guard that
-				// asked before taking the lock would tear down what had resumed.
+				// FIND'S QUESTION, THE FIRST, IS ANSWERED PAUSED, AND THE TEARDOWN'S, THE
+				// SECOND, RUNNING, as a launch elsewhere resumed it in between: the second must
+				// be asked under the lease's lock, or a guard that asked before taking it would
+				// tear down what had resumed. The two are told apart by their order, and the lock
+				// is probed only at the second, where it must be held: a probe answers held
+				// whenever it is, and the first's answer is not what this test is about.
 				vmm.beforeInfo = func() {
-					if !lockedElsewhere(t, lease) {
-						askedUnlocked = true
+					infos++
 
+					if infos < 2 {
 						return
 					}
 
+					lockedAtResume = lockedElsewhere(t, lease)
 					vmm.state = "Running"
 					vmm.beforeInfo = nil
 				}
@@ -1198,84 +1273,146 @@ func TestAForkFoundNotExecutingIsJudgedAgainUnderTheLock(t *testing.T) {
 				return
 			}
 
-			if err != nil || !found || !askedUnlocked {
-				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t (Find asked unlocked %t), "+
-					"want it finished", err, found, askedUnlocked)
+			vmm.mu.Lock()
+			asked, locked := infos, lockedAtResume
+			vmm.mu.Unlock()
+
+			if err != nil || !found || asked != 2 || !locked {
+				t.Fatalf("a fork resumed before the teardown's lock = %v, found %t (its state asked %d times, the "+
+					"teardown's under the lease's lock %t), want it finished, asked twice, the second under the lock",
+					err, found, asked, locked)
 			}
 		})
 	}
 }
 
-// A FORK NEVER RECORDED RELEASED FROM ITS HOLD IS NEVER FINISHED: a node that died
-// between the resume and the release leaves a VMM that runs and a guest that waits at
-// its hold for ever, so a re-ask ends it, never attached, and the next restores afresh.
+// A FORK NEVER RECORDED RELEASED FROM ITS HOLD, OR NEVER RECORDED PROVED UNIQUE, IS NEVER
+// FINISHED: a node that died between the resume and the release leaves a VMM that runs
+// and a guest that waits at its hold for ever, and one an earlier billet released holds
+// no proof. A launch ends it, never given its checkout, and restores afresh in the same
+// call (#1070): answered as an error, the plane would destroy a workspace being created.
 func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
 	t.Parallel()
 
-	h, _ := checkoutHarness(t)
-	want := publishWorkspaceGolden(t, h)
-	j := h.p.jailFor(theInstance)
+	for name, change := range map[string]func(*resources){
+		"never recorded released": func(res *resources) { res.Released = false },
+		"no proof":                func(res *resources) { res.Unique = nil },
+		"an empty proof":          func(res *resources) { res.Unique = &uniqueRecord{} },
+	} {
+		h, _ := checkoutHarness(t)
+		want := publishWorkspaceGolden(t, h)
+		j := h.p.jailFor(theInstance)
 
-	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
-		t.Fatalf("LaunchWorkspace: %v", err)
-	}
+		// RESTORED, NEVER GIVEN ITS CHECKOUT: no volume marked, no checkout told.
+		if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+			t.Fatalf("%s: Restore: %v", name, err)
+		}
 
-	res, err := resourcesOf(j)
-	if err != nil || !res.Released {
-		t.Fatalf("a launched fork's record says released %t (%v), want it recorded", res.Released, err)
-	}
+		res, err := resourcesOf(j)
+		if err != nil || !res.Released || !res.Unique.proved() || res.CheckoutDevice != "" {
+			t.Fatalf("%s: the restored fork's record says released %t, proved %t, checkout %q (%v)", name,
+				res.Released, res.Unique.proved(), res.CheckoutDevice, err)
+		}
 
-	res.Released, res.CheckoutDevice, res.CheckoutMarked = false, "", false
-	if err := h.p.writeResources(j, res); err != nil {
-		t.Fatal(err)
-	}
+		if held, err := h.p.CheckoutMayHoldData(t.Context(), aCheckoutSpec(t).Workspace.Volume); err != nil || held {
+			t.Fatalf("%s: the checkout may hold data %t (%v) before any guest was given it", name, held, err)
+		}
 
-	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
-		!strings.Contains(err.Error(), "never recorded released") {
-		t.Fatalf("a re-ask of a fork never recorded released = %v, want it ended", err)
-	}
+		change(&res)
 
-	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
-		t.Fatalf("after the re-ask the fork is found %t (%v), want it ended", found, err)
-	}
-
-	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
-		t.Fatalf("the launch after the fork was ended: %v", err)
-	}
-
-	// RECORDED RELEASED WITH NO PROOF IT IS UNIQUE, as a node before #938 recorded one:
-	// ended and restored afresh too, never given a checkout.
-	res, err = resourcesOf(j)
-	if err != nil || res.Unique == nil {
-		t.Fatalf("a launched fork's record holds proof %v (%v), want it recorded", res.Unique, err)
-	}
-
-	for name, proof := range map[string]*uniqueRecord{"no proof": nil, "an empty proof": {}} {
-		res.Unique, res.CheckoutDevice, res.CheckoutMarked = proof, "", false
 		if err := h.p.writeResources(j, res); err != nil {
 			t.Fatal(err)
 		}
 
-		if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
-			!errors.Is(err, errNeverProved) {
-			t.Fatalf("a re-ask of a fork recorded with %s = %v, want it ended", name, err)
+		proofs := countEvents(h.hold.events(), "unique "+theInstance)
+
+		vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+		if err != nil || vmm == nil {
+			t.Fatalf("%s: a launch = %v, want the fork restored afresh", name, err)
 		}
 
-		if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
-			t.Fatalf("after the re-ask of a fork with %s it is found %t (%v), want it ended", name, found, err)
+		if got := countEvents(h.hold.events(), "unique "+theInstance); got != proofs+1 {
+			t.Errorf("%s: the launch asked %d proofs, want the fresh fork's one", name, got-proofs)
 		}
 
-		if after, err := resourcesOf(j); err != nil || after.CheckoutDevice != "" {
-			t.Errorf("a fork with %s was given its checkout: %q (%v)", name, after.CheckoutDevice, err)
+		after, err := resourcesOf(j)
+		if err != nil || !after.Released || !after.Unique.proved() || after.CheckoutDevice == "" {
+			t.Errorf("%s: the fresh fork's record says released %t, proved %t, checkout %q (%v), want all",
+				name, after.Released, after.Unique.proved(), after.CheckoutDevice, err)
 		}
 
-		if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
-			t.Fatalf("the launch after the fork with %s was ended: %v", name, err)
+		// ONLY THE FRESH FORK WAS TOLD ITS CHECKOUT.
+		told := 0
+
+		for _, put := range patched(vmm) {
+			if checkoutSignal(put) != "" {
+				told++
+			}
 		}
 
-		if res, err = resourcesOf(j); err != nil {
-			t.Fatal(err)
+		if told != 1 {
+			t.Errorf("%s: the fresh fork was told its checkout %d times, want once", name, told)
 		}
+	}
+}
+
+// A FORK ENDED FOR ITS MISSING PROOF IS ENDED ONLY WHILE IT STILL LACKS ONE: a launch
+// beside this one may have restored a proved, released fork under the same name since.
+func TestAForkProvedSinceIsNotEndedForItsMissingProof(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	if err := h.p.destroyNeverAttached(t.Context(), theInstance, true); !errors.Is(err, errProvedSince) {
+		t.Fatalf("ending a proved, released fork for its missing proof = %v, want errProvedSince", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("the proved fork is found %t (%v), want it running", found, err)
+	}
+
+	// ENDED FOR ANOTHER REASON, never given its checkout, it is.
+	if err := h.p.destroyNeverAttached(t.Context(), theInstance, false); err != nil {
+		t.Fatalf("ending a fork never given its checkout: %v", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Fatalf("the ended fork is found %t (%v), want it gone", found, err)
+	}
+}
+
+// A FORK FOUND NOT EXECUTING WHOSE CHECKOUT CANNOT BE TOLD IS TORN DOWN NOT AT ALL: the
+// start is asked again, and a fork a guest may have written to is never answered as one
+// that started nothing.
+func TestAForkWhoseCheckoutCannotBeToldIsKept(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	vmm.stop()
+
+	h.disk.mu.Lock()
+	h.disk.attachedErr = errors.New("ceph: the metadata read did not answer")
+	h.disk.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "cannot be told") {
+		t.Fatalf("a launch whose checkout cannot be told = %v, want it refused", err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found {
+		t.Fatalf("the fork is found %t (%v), want it kept", found, err)
 	}
 }
 
@@ -1599,5 +1736,139 @@ func TestAForkWhoseDriveWasRefusedLeavesNoMark(t *testing.T) {
 
 	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
 		t.Errorf("the fork whose drive was refused is found %t (%v), want it ended", found, err)
+	}
+}
+
+// countEvents counts the events that are want.
+func countEvents(events []string, want string) int {
+	n := 0
+
+	for _, e := range events {
+		if e == want {
+			n++
+		}
+	}
+
+	return n
+}
+
+// A RELEASED FORK LEFT HELD IS OPENED BY THE LAUNCH ASKED AGAIN, before it is given its
+// checkout (#1070): a launch whose open failed after the release, and whose unwind could
+// not end the fork, left it running held with its checkout never attached, and nothing
+// else opens it while its DHCP is served. The namespace is opened before the checkout's
+// first map.
+func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
+	t.Parallel()
+
+	h, host := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	spec := aCheckoutSpec(t)
+
+	// RELEASED, ITS CHECKOUT NEVER ATTACHED, ITS NAMESPACE HELD: restored as a launch
+	// restores it, before it is given its checkout.
+	restored := spec
+	bare := *spec.Workspace
+	bare.Volume = ""
+	restored.Workspace = &bare
+
+	if _, err := restoreWorkspace(t, h, restored, want); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	j, res, n, err := h.p.workspaceJail(spec.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !res.Released || res.CheckoutDevice != "" {
+		t.Fatalf("the fork is recorded released %t with the checkout %q, want released and none", res.Released,
+			res.CheckoutDevice)
+	}
+
+	unreleased := res
+	unreleased.Released = false
+	ns := h.p.workspaces.get(spec.Name).ns
+
+	if err := h.p.applyNamespaceRules(t.Context(), j, unreleased, n, []string{"--net=" + ns.Path(), "--"}); err != nil {
+		t.Fatalf("hold the released fork's namespace: %v", err)
+	}
+
+	var (
+		mu    sync.Mutex
+		order []string
+	)
+
+	host.mu.Lock()
+	host.onInside = func(script string) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		if wayOut(script) {
+			order = append(order, "open")
+		}
+	}
+	host.mu.Unlock()
+
+	h.disk.onMap = func() {
+		mu.Lock()
+		defer mu.Unlock()
+
+		order = append(order, "map")
+	}
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); err != nil {
+		t.Fatalf("LaunchWorkspace asked again: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if len(order) < 2 || order[0] != "open" || !slices.Contains(order, "map") {
+		t.Errorf("the launch asked again did %v, want the namespace opened before the checkout's first map", order)
+	}
+}
+
+// A WORKSPACE'S GUEST IS TOLD ITS PREVIEW URLS, one string of JSON as registry-mirrors is,
+// and nothing when it has none.
+func TestAWorkspacesMetadataNamesItsPreviewURLs(t *testing.T) {
+	t.Parallel()
+
+	spec := provider.Spec{Name: "billet-ws", Workload: provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: theWorkspaceID, Repository: "acme/widgets",
+			PreviewPorts: []uint16{3000}}}
+
+	billetOf := func(t *testing.T) map[string]any {
+		t.Helper()
+
+		md, err := metadata(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		latest, _ := md["latest"].(map[string]any)      //nolint:errcheck // a missing level fails below
+		meta, _ := latest["meta-data"].(map[string]any) //nolint:errcheck // a missing level fails below
+		billet, _ := meta["billet"].(map[string]any)    //nolint:errcheck // a missing level fails below
+
+		if billet == nil {
+			t.Fatalf("the metadata has no latest/meta-data/billet: %v", md)
+		}
+
+		return billet
+	}
+
+	if _, has := billetOf(t)["previews"]; has {
+		t.Error("a workspace with no preview URLs was told some")
+	}
+
+	spec.Workspace.PreviewURLs = []provider.PreviewURL{{Port: 3000, URL: "https://p3000-ws.previews.example"}}
+
+	raw, ok := billetOf(t)["previews"].(string)
+	if !ok {
+		t.Fatalf("the preview URLs are %v, want one string", billetOf(t)["previews"])
+	}
+
+	var got []provider.PreviewURL
+	if err := json.Unmarshal([]byte(raw), &got); err != nil || !slices.Equal(got, spec.Workspace.PreviewURLs) {
+		t.Errorf("the preview URLs read %+v (%v), want %+v", got, err, spec.Workspace.PreviewURLs)
 	}
 }

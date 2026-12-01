@@ -329,6 +329,16 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 		switch {
 		case state == want:
 			return ws, nil
+		case ws.State == workspace.StoreLostState && want == workspace.StateDestroyed:
+			// REMOVED WITHOUT ITS DISCARD, its store acknowledged lost (#1085): the removal
+			// is over, and is shown as what it is, never as destroyed.
+			return ws, nil
+		case ws.State == workspace.StoreLostState:
+			return ws, fmt.Errorf("workspace %s is %s (%s), not %s", id, ws.State, ws.Storage, want)
+		case state == workspace.StateNeedsRecovery && want == workspace.StateDestroyed &&
+			workspace.Request(ws.Request) == workspace.RequestDestroy:
+			// A REMOVAL OF ONE THAT NEEDS RECOVERY, recorded and not yet carried out: the
+			// controller ends it, and the wait goes on.
 		case state == workspace.StateNeedsRecovery:
 			return ws, fmt.Errorf("workspace %s needs recovery (%s); an operator recovers it", id, dash(ws.Recovery))
 		case state.Terminal():
@@ -369,11 +379,18 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	fmt.Fprintf(out, "  repository:  %s\n", ws.Repository)
 	fmt.Fprintf(out, "  state:       %s\n", ws.State)
 
+	if ws.Storage != "" {
+		fmt.Fprintf(out, "  storage:     %s\n", ws.Storage)
+	}
+
 	if ws.Request != "" {
 		fmt.Fprintf(out, "  request:     %s, by %s at %s\n", ws.Request, ws.RequestedBy, ws.RequestedAt)
 	}
 	if ws.Recovery != "" {
 		fmt.Fprintf(out, "  recovery:    %s\n", ws.Recovery)
+	}
+	if ws.TokenRefusal != "" {
+		fmt.Fprintf(out, "  repository token: none: %s\n", ws.TokenRefusal)
 	}
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)

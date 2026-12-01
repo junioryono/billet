@@ -32,9 +32,15 @@ type fakeBrowsers struct {
 	saved    []byte
 	report   Report
 	stops    []string
+	// learns are the starts that asked to learn, and guest the identity whose guest fields a
+	// learning start is answered with (validIdentity when zero).
+	learns []bool
+	guest  Identity
+	// answer, when set, is the identity a learning start answers whatever it was asked.
+	answer *Identity
 }
 
-func (f *fakeBrowsers) Start(_ context.Context, id Identity, pack io.Reader) (Started, error) {
+func (f *fakeBrowsers) Start(_ context.Context, id Identity, learn bool, pack io.Reader) (Started, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -54,13 +60,29 @@ func (f *fakeBrowsers) Start(_ context.Context, id Identity, pack io.Reader) (St
 	}
 
 	f.started = append(f.started, id)
+	f.learns = append(f.learns, learn)
+
+	if learn {
+		guest := f.guest
+		if guest.Chrome == "" {
+			guest = validIdentity()
+		}
+
+		id = id.learned(version{Product: guest.product(), UserAgent: guest.UserAgent},
+			observed{CPUs: guest.CPUs, DeviceMemory: guest.DeviceMemory, WebGLRenderer: guest.WebGLRenderer},
+			guest.Fonts)
+	}
+
+	if f.answer != nil {
+		id = *f.answer
+	}
 
 	product := id.product()
 	if f.product != "" {
 		product = f.product
 	}
 
-	return Started{Product: product, Launch: testLaunch}, nil
+	return Started{Product: product, Launch: testLaunch, Identity: id}, nil
 }
 
 func (f *fakeBrowsers) Stop(_ context.Context, launch string, save bool) (*Saved, error) {

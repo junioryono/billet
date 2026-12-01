@@ -3,6 +3,7 @@ package edge
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
@@ -13,7 +14,6 @@ import (
 	"net/textproto"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -118,10 +118,10 @@ const (
 // dials ignore it.
 const previewAuthority = "workspace.preview.invalid"
 
-// billetTokenPrefixes are how every credential billet mints begins (#517), none of which
-// is forwarded to a guest.
+// billetTokenPrefixes are how every credential billet mints begins (#517), an
+// application's key included (#1025), none of which is forwarded to a guest.
 var billetTokenPrefixes = []string{webauth.AccessTokenPrefix, webauth.RefreshTokenPrefix, webauth.DeviceCodePrefix,
-	webauth.CodePrefix}
+	webauth.CodePrefix, webauth.ApplicationKeyPrefix}
 
 // previewCode is a hand-off from a control-plane session to one preview origin, single
 // use, redeemable only by the browser holding the hand-off secret its proof is the hash
@@ -181,6 +181,13 @@ type previews struct {
 	// inflight is each parent session's hand-offs being authorised now, counted with its
 	// codes against previewPerParent.
 	inflight map[string]int
+	// tickets is the application sign-ins on their way through a provider, by the hash of
+	// the ticket each carries as its state; ticketsInflight each parent session's being
+	// started now, and ticketsReserved every session's, counted with the tickets against
+	// previewPerParent and previewHeld.
+	tickets         map[string]*brokerTicket
+	ticketsInflight map[string]int
+	ticketsReserved int
 }
 
 // underPreviewDomain says host is the preview domain or a name under it.
@@ -276,6 +283,13 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, host stri
 	ps, ok := s.previewSessionFor(r, host)
 	if !ok {
 		s.toAuthorize(w, r, host)
+
+		return
+	}
+
+	// AN APPLICATION'S SIGN-IN STARTS HERE, the edge's own path, never the guest's.
+	if r.URL.Path == brokerStartPath {
+		s.brokerStart(w, r, ps, host, port, workspace)
 
 		return
 	}
@@ -415,7 +429,7 @@ func (s *Server) recheckWhileOpen(ctx context.Context, cancel context.CancelFunc
 
 		// COULD-NOT-TELL ENDS THE STREAM TOO, as it refuses a new request: the parent
 		// session is kept, and the person reconnects once it can be told.
-		if g, _, refused := s.sessionByHash(ctx, ps.parentHash); refused != nil || !mayPreview(g, b.target, port) {
+		if g, _, refused := s.sessionByHash(ctx, ps.parentHash); refused != nil || !s.mayPreview(g, b.target, port) {
 			cancel()
 
 			return
@@ -521,7 +535,7 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	grant, _, refused := s.session(r.Context(), token)
+	grant, _, _, refused := s.session(r, token)
 	switch {
 	case refused == refuseNoSession || refused == refuseSignInAgain:
 		s.toSignIn(w, r)
@@ -576,7 +590,8 @@ func hashShaped(v string) bool {
 }
 
 // toSignIn sends a person to sign in with GitHub and back to this request; a preview is
-// reached only by its owner, by their GitHub id, so there is nowhere else to sign in.
+// reached only by its owner, by their GitHub id, so GitHub is where a person with no
+// session signs in (one signed in through an issuer and linked brings their session).
 func (s *Server) toSignIn(w http.ResponseWriter, r *http.Request) {
 	if s.opts.GitHub == nil {
 		http.Error(w, "a preview is opened by its owner signed in with GitHub, which this control plane does not "+
@@ -670,7 +685,7 @@ func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port ui
 		s.opts.Log.Warn("a preview's workspace could not be read", "workspace", workspace, "error", err)
 
 		return PreviewTarget{}, http.StatusServiceUnavailable
-	case !mayPreview(g, t, port):
+	case !s.mayPreview(g, t, port):
 		return PreviewTarget{}, http.StatusNotFound
 	case errors.Is(err, ErrWorkspaceNotRunning):
 		return PreviewTarget{}, http.StatusConflict
@@ -679,15 +694,29 @@ func (s *Server) authorizePreview(ctx context.Context, g *webauth.Grant, port ui
 	return t, http.StatusOK
 }
 
-// mayPreview says g may reach port of t: its owner, by GitHub's numeric id, while the
-// grant still sees the workspace's repository, on a port the workspace lets a preview
-// reach. Nothing is a yes by default: no owner, no id, no repository or no ports refuse.
-func mayPreview(g *webauth.Grant, t PreviewTarget, port uint16) bool {
+// mayPreview says g may reach port of t: its owner, by GitHub's numeric id (a GitHub
+// sign-in's, or the GitHub account an issuer's subject linked), while the grant still sees
+// the workspace's repository, on a port the workspace lets a preview reach. Nothing is a
+// yes by default: no owner, no id, no repository or no ports refuse.
+//
+// NEVER A SESSION HELD TO A PROXY'S ASSERTION (#1077): a preview's own requests reach the
+// preview's origin, which the proxy's token is not sent to, so its parent session is read
+// without the assertion it is held to (sessionByHash). A session of an issuer that holds
+// its sessions to an assertion, or of one this edge no longer serves, previews nothing.
+func (s *Server) mayPreview(g *webauth.Grant, t PreviewTarget, port uint16) bool {
 	p := g.Principal
 
-	return p.Kind == webauth.KindGitHub && p.SubjectID != "" && t.OwnerID != 0 &&
-		p.SubjectID == strconv.FormatInt(t.OwnerID, 10) && t.Repository != "" &&
-		g.Scope().Sees(t.Repository) && slices.Contains(t.Ports, port)
+	if p.Kind == webauth.KindOIDC {
+		issuer, ok := s.issuerNamed(p.Issuer)
+		if !ok || issuer.Assertion != nil {
+			return false
+		}
+	}
+
+	id, ok := p.GitHubID()
+
+	return ok && t.OwnerID != 0 && id == t.OwnerID && t.Repository != "" && g.Scope().Sees(t.Repository) &&
+		slices.Contains(t.Ports, port)
 }
 
 // previewRefusal is the words a refused preview is answered with, which quote nothing.
@@ -714,7 +743,7 @@ func (s *Server) bindPreview(ctx context.Context, ps *previewSession, g *webauth
 	// still stands and no other binding was installed meanwhile, which may since have
 	// been ended by a move: a read that raced one is made again, never installed stale.
 	for range previewBindTries {
-		b, status, done, generation := ps.current(g, port, s.opts.Now())
+		b, status, done, generation := ps.current(g, port, s.opts.Now(), s.mayPreview)
 		if done {
 			return b, status
 		}
@@ -782,6 +811,7 @@ func (s *Server) install(ps *previewSession, t PreviewTarget, port uint16, gener
 // the generation its bindings have reached, when there is none and one must be made. An
 // ended session answers http.StatusUnauthorized.
 func (ps *previewSession) current(g *webauth.Grant, port uint16, now time.Time,
+	may func(*webauth.Grant, PreviewTarget, uint16) bool,
 ) (*previewBinding, int, bool, uint64) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -799,7 +829,7 @@ func (ps *previewSession) current(g *webauth.Grant, port uint16, now time.Time,
 
 	// THE GRANT IS JUDGED AT EVERY REQUEST, the binding only when it ends: a narrowed
 	// scope or another person's session refuses at once.
-	if !mayPreview(g, b.target, port) {
+	if !may(g, b.target, port) {
 		return nil, http.StatusNotFound, true, 0
 	}
 
@@ -1005,10 +1035,12 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	h := pr.Out.Header
 	webauth.StripCookies(h)
 	webauth.StripFrontDoor(h)
+	s.stripAssertions(h)
 
 	if s.billetCredential(h.Values("Authorization")) {
 		h.Del("Authorization")
 	}
+	s.stripMintedTokens(h)
 
 	// THE FORWARDING HEADERS ARE THE EDGE'S ALONE: whatever the browser or a hop before
 	// wrote is dropped, and the scheme is the preview origin's, not the relay's.
@@ -1029,13 +1061,173 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	h.Set("X-Forwarded-Proto", proto)
 }
 
+// stripAssertions takes out the header and the cookie each configured issuer reads
+// a proxy's assertion from, whatever proxy it is: a front door that also covers
+// the preview domain would otherwise hand the guest a token the edge accepts as
+// the person's bearer. Cloudflare's are StripFrontDoor's.
+func (s *Server) stripAssertions(h http.Header) {
+	for _, issuer := range s.opts.Issuers {
+		if issuer.Assertion == nil {
+			continue
+		}
+		if issuer.Assertion.Header != "" {
+			h.Del(issuer.Assertion.Header)
+		}
+		if issuer.Assertion.Cookie != "" {
+			dropCookies(h, func(name, _ string) bool { return name == issuer.Assertion.Cookie })
+		}
+	}
+}
+
+// dropCookies rebuilds the Cookie field without the cookies drop names, joined as
+// a browser joins them.
+func dropCookies(h http.Header, drop func(name, cookie string) bool) {
+	lines := h.Values("Cookie")
+	if len(lines) == 0 {
+		return
+	}
+
+	var kept []string
+	for _, line := range lines {
+		for _, cookie := range strings.Split(line, ";") {
+			c := strings.TrimSpace(cookie)
+			name, _, _ := strings.Cut(c, "=")
+			// THE NAME AS THE EDGE READS IT, trimmed of spaces and tabs.
+			name = strings.Trim(name, " \t")
+			if c != "" && !drop(name, c) {
+				kept = append(kept, c)
+			}
+		}
+	}
+	h.Del("Cookie")
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+// stripMintedTokens takes a whole billet token out of every field a guest would be
+// sent, not only Authorization: a client that sends its key as X-API-Key would
+// otherwise hand the guest the key. A field whose name says it carries an
+// authorization, as a hop's copy of the original (X-Original-Authorization) does,
+// is read as Authorization is, Basic and a trusted issuer's token included. A field
+// holding one is dropped; a cookie holding one is dropped alone, so the
+// application's other cookies still reach it.
+func (s *Server) stripMintedTokens(h http.Header) {
+	for name, values := range h {
+		canonical := http.CanonicalHeaderKey(name)
+		if canonical == "Cookie" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(canonical), "authorization") && s.billetCredential(values) {
+			delete(h, name)
+
+			continue
+		}
+		for _, v := range values {
+			if holdsBilletToken(v) {
+				delete(h, name)
+
+				break
+			}
+		}
+	}
+
+	dropCookies(h, func(_, cookie string) bool { return holdsBilletToken(cookie) })
+}
+
+// mintedTokenChars is how many characters follow a billet token's prefix: 256 bits
+// in base64url. An occurrence inside a value that is not a credential's start is
+// taken for billet's only at that length, so an application's own parameter that
+// happens to begin with a prefix (a Digest username of bak_admin) is forwarded.
+const mintedTokenChars = 43
+
+// holdsBilletToken says v holds a whole billet token anywhere, at its whole length
+// and whatever precedes it, as a parameter, a Basic credential or a folded field
+// would carry one.
+func holdsBilletToken(v string) bool {
+	for _, prefix := range billetTokenPrefixes {
+		for i := 0; ; {
+			at := strings.Index(v[i:], prefix)
+			if at < 0 {
+				break
+			}
+			at += i
+			// A WHOLE MINTED TOKEN, whatever precedes it: a guest handed "x" and a key
+			// need only drop the "x". After a character a token is not written in, a run
+			// of at least its length is one; after one it is, only a run of exactly its
+			// length that then ends is, so the middle of an application's own random
+			// token (a JWT's signature) is not taken for billet's one time in ten
+			// thousand.
+			run := tokenRun(v[at+len(prefix):])
+			bounded := at == 0 || tokenRun(v[at-1:at]) == 0
+			if (bounded && run >= mintedTokenChars) || run == mintedTokenChars {
+				return true
+			}
+			i = at + 1
+		}
+	}
+
+	return false
+}
+
+// tokenRun is how many base64url characters s begins with, counted no further than
+// one past a minted token's length: the rule asks only fewer, exactly or more, and a
+// scan that walked a long run again at each prefix inside it would be quadratic.
+func tokenRun(s string) int {
+	n := 0
+	for _, c := range s {
+		if n > mintedTokenChars ||
+			!strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c) {
+			break
+		}
+		n++
+	}
+
+	return n
+}
+
+// decodeBasic is a Basic credential's user and password as it encodes them, read in
+// any of base64's alphabets, padded or not: a client that writes it unpadded or
+// URL-safe still sends what it encodes.
+func decodeBasic(credential string) (string, bool) {
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding,
+		base64.RawURLEncoding} {
+		if decoded, err := enc.DecodeString(credential); err == nil {
+			return string(decoded), true
+		}
+	}
+
+	return "", false
+}
+
+// startsBilletToken says a credential begins with one of billet's prefixes.
+func startsBilletToken(credential string) bool {
+	for _, prefix := range billetTokenPrefixes {
+		if strings.HasPrefix(credential, prefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // billetCredential says an Authorization header carries a credential of billet's own: a
-// billet token, or a bearer token from an issuer this control plane trusts. The scheme is
-// read as RFC 9110 writes it, in any case and after any space or tab, so no spelling of it
-// carries a billet token through. Anything else is the application's, and is forwarded.
+// billet token, or a token from an issuer this control plane trusts. The scheme is read
+// as RFC 9110 writes it, in any case and after any space or tab, so no spelling of it
+// carries a billet token through; a Basic credential is read decoded, its user and its
+// password each; and a value a hop folded from two fields is read as each. Anything else
+// is the application's, and is forwarded.
 func (s *Server) billetCredential(values []string) bool {
+	var parts []string
 	for _, v := range values {
-		v = strings.TrimLeft(v, " \t")
+		if holdsBilletToken(v) {
+			return true
+		}
+		parts = append(parts, strings.Split(v, ",")...)
+	}
+
+	for _, v := range parts {
+		v = strings.Trim(v, " \t")
 
 		// THE SCHEME ENDS AT THE FIRST SPACE OR TAB; a value with none is a credential alone.
 		scheme, credential := "", v
@@ -1044,25 +1236,41 @@ func (s *Server) billetCredential(values []string) bool {
 		}
 
 		// A BILLET TOKEN IS BILLET'S UNDER ANY SCHEME, or none: the edge accepts it only as a
-		// bearer token, and a guest is sent it under no other either.
-		for _, prefix := range billetTokenPrefixes {
-			if strings.HasPrefix(credential, prefix) {
-				return true
+		// bearer token, and a guest is sent it under no other either. So is a trusted
+		// issuer's token, which the edge accepts as a bearer token and a guest could replay.
+		if startsBilletToken(credential) || s.trustedIssuerToken(credential) {
+			return true
+		}
+
+		// A BASIC CREDENTIAL IS READ AS WHAT IT ENCODES: a key given as its user or its
+		// password is still the key, held to the whole-length rule a parameter is, so an
+		// account the application named bak_admin is its own.
+		if strings.EqualFold(scheme, "Basic") {
+			decoded, ok := decodeBasic(credential)
+			if !ok {
+				continue
 			}
-		}
-
-		if !strings.EqualFold(scheme, "Bearer") {
-			continue
-		}
-
-		if iss, ok := oidc.IssuerOf(credential); ok {
-			if _, trusted := s.issuerNamed(iss); trusted {
+			user, password, _ := strings.Cut(decoded, ":")
+			if holdsBilletToken(decoded) ||
+				s.trustedIssuerToken(user) || s.trustedIssuerToken(password) {
 				return true
 			}
 		}
 	}
 
 	return false
+}
+
+// trustedIssuerToken says a credential is a token naming an issuer this control
+// plane trusts.
+func (s *Server) trustedIssuerToken(credential string) bool {
+	iss, ok := oidc.IssuerOf(credential)
+	if !ok {
+		return false
+	}
+	_, trusted := s.issuerNamed(iss)
+
+	return trusted
 }
 
 // modifyPreviewResponse is a guest's answer as a browser is sent it: kept out of every
@@ -1335,6 +1543,12 @@ func (s *Server) reapPreviews(now time.Time) {
 	for h, c := range s.previews.codes {
 		if !now.Before(c.expires) {
 			delete(s.previews.codes, h)
+		}
+	}
+
+	for h, t := range s.previews.tickets {
+		if !now.Before(t.expires) {
+			delete(s.previews.tickets, h)
 		}
 	}
 

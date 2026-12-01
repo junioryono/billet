@@ -1891,7 +1891,7 @@ func (db *DB) beginWrite(ctx context.Context) (*sql.Tx, error) {
 			}
 		}
 
-		tx, err := db.w.BeginTx(ctx, nil)
+		tx, err := db.w.BeginTx(ctx, db.backend.writeTxOptions())
 		if err == nil {
 			// TAKING THE WRITE LOCK IS PART OF BEGINNING, on every engine, and it
 			// belongs INSIDE this loop rather than after it. SQLite has already

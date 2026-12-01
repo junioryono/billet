@@ -122,6 +122,71 @@ func (q *Queries) CountOpenWorkspacesOfOwner(ctx context.Context, arg CountOpenW
 	return column_1, err
 }
 
+const countStoreMembers = `-- name: CountStoreMembers :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
+ WHERE n.decommissioned_at = ''
+   AND (n.golden_store = $1
+        OR (n.golden_store = ''
+            AND EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = $1)))
+`
+
+// How many hosts not decommissioned, live or not, drained or not, are on a store: one
+// that says so, or one a workspace's VMM was ever placed on there that now says no store
+// at all (a failed probe of its store registers none). One that says another store
+// left this one.
+func (q *Queries) CountStoreMembers(ctx context.Context, storeID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countStoreMembers, storeID)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const endLostWorkspaceStores = `-- name: EndLostWorkspaceStores :execrows
+UPDATE lost_workspace_stores SET ended_at = $1, ended_by = $2
+ WHERE store_id = $3 AND ended_at = ''
+`
+
+type EndLostWorkspaceStoresParams struct {
+	EndedAt string
+	EndedBy string
+	StoreID string
+}
+
+// A registration naming a store ends its open acknowledgement, in the registration's own
+// transaction.
+func (q *Queries) EndLostWorkspaceStores(ctx context.Context, arg EndLostWorkspaceStoresParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, endLostWorkspaceStores, arg.EndedAt, arg.EndedBy, arg.StoreID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const insertLostWorkspaceStore = `-- name: InsertLostWorkspaceStore :exec
+INSERT INTO lost_workspace_stores (id, store_id, reason, acknowledged_by, acknowledged_at)
+VALUES ($1, $2, $3, $4, $5)
+`
+
+type InsertLostWorkspaceStoreParams struct {
+	ID             string
+	StoreID        string
+	Reason         string
+	AcknowledgedBy string
+	AcknowledgedAt string
+}
+
+// An operator's acknowledgement that a store is gone for good.
+func (q *Queries) InsertLostWorkspaceStore(ctx context.Context, arg InsertLostWorkspaceStoreParams) error {
+	_, err := q.db.ExecContext(ctx, insertLostWorkspaceStore,
+		arg.ID,
+		arg.StoreID,
+		arg.Reason,
+		arg.AcknowledgedBy,
+		arg.AcknowledgedAt,
+	)
+	return err
+}
+
 const insertWorkspace = `-- name: InsertWorkspace :exec
 
 INSERT INTO workspaces
@@ -226,6 +291,30 @@ func (q *Queries) InsertWorkspaceCompute(ctx context.Context, arg InsertWorkspac
 		arg.Memory,
 		arg.Phase,
 		arg.CreatedAt,
+	)
+	return err
+}
+
+const insertWorkspaceDestroyProof = `-- name: InsertWorkspaceDestroyProof :exec
+INSERT INTO workspace_destroy_proofs (workspace_id, proof, lost_store, recorded_at)
+VALUES ($1, $2, $3, $4)
+`
+
+type InsertWorkspaceDestroyProofParams struct {
+	WorkspaceID string
+	Proof       string
+	LostStore   string
+	RecordedAt  string
+}
+
+// The proof a workspace's destroy was settled on, written in the transaction that ends
+// it.
+func (q *Queries) InsertWorkspaceDestroyProof(ctx context.Context, arg InsertWorkspaceDestroyProofParams) error {
+	_, err := q.db.ExecContext(ctx, insertWorkspaceDestroyProof,
+		arg.WorkspaceID,
+		arg.Proof,
+		arg.LostStore,
+		arg.RecordedAt,
 	)
 	return err
 }
@@ -530,7 +619,7 @@ const listOpenWorkspaces = `-- name: ListOpenWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -576,10 +665,77 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.OrganisationID,
 			&i.RepositoryID,
 			&i.Network,
+			&i.TokenRefusal,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listStoreHosts = `-- name: ListStoreHosts :many
+SELECT name, wire_version FROM nodes
+ WHERE live = 1 AND decommissioned_at = '' AND golden_store = $1
+ ORDER BY name
+`
+
+type ListStoreHostsRow struct {
+	Name        string
+	WireVersion int64
+}
+
+// The hosts in contact that say they are on a store, drained or not: any of them can
+// discard a checkout in it once every VMM that held it is proved gone.
+func (q *Queries) ListStoreHosts(ctx context.Context, storeID string) ([]ListStoreHostsRow, error) {
+	rows, err := q.db.QueryContext(ctx, listStoreHosts, storeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListStoreHostsRow
+	for rows.Next() {
+		var i ListStoreHostsRow
+		if err := rows.Scan(&i.Name, &i.WireVersion); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkspaceComputeStores = `-- name: ListWorkspaceComputeStores :many
+SELECT DISTINCT store_id FROM workspace_computes
+ WHERE workspace_id = $1 AND store_id <> ''
+ ORDER BY store_id
+`
+
+// Every store a workspace's VMMs were placed on.
+func (q *Queries) ListWorkspaceComputeStores(ctx context.Context, workspaceID string) ([]string, error) {
+	rows, err := q.db.QueryContext(ctx, listWorkspaceComputeStores, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var store_id string
+		if err := rows.Scan(&store_id); err != nil {
+			return nil, err
+		}
+		items = append(items, store_id)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -697,23 +853,24 @@ func (q *Queries) ListWorkspaceGenerations(ctx context.Context, workspaceID stri
 
 const listWorkspaceNodes = `-- name: ListWorkspaceNodes :many
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
-       runs_workspaces, builds_goldens, golden_store
+       runs_workspaces, builds_goldens, golden_store, suspends_workspaces
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
 `
 
 type ListWorkspaceNodesRow struct {
-	Name           string
-	Provider       string
-	Site           string
-	TotalVcpu      int64
-	TotalMemory    int64
-	WireVersion    int64
-	Architectures  string
-	RunsWorkspaces int64
-	BuildsGoldens  int64
-	GoldenStore    string
+	Name               string
+	Provider           string
+	Site               string
+	TotalVcpu          int64
+	TotalMemory        int64
+	WireVersion        int64
+	Architectures      string
+	RunsWorkspaces     int64
+	BuildsGoldens      int64
+	GoldenStore        string
+	SuspendsWorkspaces int64
 }
 
 // The hosts a workspace or a golden build may be placed on: in contact, taking
@@ -738,6 +895,7 @@ func (q *Queries) ListWorkspaceNodes(ctx context.Context) ([]ListWorkspaceNodesR
 			&i.RunsWorkspaces,
 			&i.BuildsGoldens,
 			&i.GoldenStore,
+			&i.SuspendsWorkspaces,
 		); err != nil {
 			return nil, err
 		}
@@ -756,7 +914,7 @@ const listWorkspaces = `-- name: ListWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -808,6 +966,7 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.OrganisationID,
 			&i.RepositoryID,
 			&i.Network,
+			&i.TokenRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -826,7 +985,7 @@ const listWorkspacesOfOwner = `-- name: ListWorkspacesOfOwner :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces
  WHERE owner_id = $1 AND owner_id > 0
    AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
@@ -881,6 +1040,7 @@ func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesO
 			&i.OrganisationID,
 			&i.RepositoryID,
 			&i.Network,
+			&i.TokenRefusal,
 		); err != nil {
 			return nil, err
 		}
@@ -926,11 +1086,38 @@ func (q *Queries) ReadNodeDecommissionedAt(ctx context.Context, name string) (st
 	return decommissioned_at, err
 }
 
+const readOpenLostWorkspaceStore = `-- name: ReadOpenLostWorkspaceStore :one
+SELECT id, store_id, reason, acknowledged_by, acknowledged_at FROM lost_workspace_stores
+ WHERE store_id = $1 AND ended_at = ''
+`
+
+type ReadOpenLostWorkspaceStoreRow struct {
+	ID             string
+	StoreID        string
+	Reason         string
+	AcknowledgedBy string
+	AcknowledgedAt string
+}
+
+// A store's acknowledgement no registration has ended since.
+func (q *Queries) ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ReadOpenLostWorkspaceStoreRow, error) {
+	row := q.db.QueryRowContext(ctx, readOpenLostWorkspaceStore, storeID)
+	var i ReadOpenLostWorkspaceStoreRow
+	err := row.Scan(
+		&i.ID,
+		&i.StoreID,
+		&i.Reason,
+		&i.AcknowledgedBy,
+		&i.AcknowledgedAt,
+	)
+	return i, err
+}
+
 const readWorkspace = `-- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network, token_refusal
   FROM workspaces WHERE id = $1
 `
 
@@ -966,6 +1153,7 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.OrganisationID,
 		&i.RepositoryID,
 		&i.Network,
+		&i.TokenRefusal,
 	)
 	return i, err
 }
@@ -1003,6 +1191,42 @@ func (q *Queries) ReadWorkspaceCompute(ctx context.Context, id string) (Workspac
 		&i.Operator,
 		&i.Detail,
 	)
+	return i, err
+}
+
+const readWorkspaceDestroyProof = `-- name: ReadWorkspaceDestroyProof :one
+SELECT proof, lost_store, recorded_at FROM workspace_destroy_proofs WHERE workspace_id = $1
+`
+
+type ReadWorkspaceDestroyProofRow struct {
+	Proof      string
+	LostStore  string
+	RecordedAt string
+}
+
+// What a destroyed workspace's storage was settled on.
+func (q *Queries) ReadWorkspaceDestroyProof(ctx context.Context, workspaceID string) (ReadWorkspaceDestroyProofRow, error) {
+	row := q.db.QueryRowContext(ctx, readWorkspaceDestroyProof, workspaceID)
+	var i ReadWorkspaceDestroyProofRow
+	err := row.Scan(&i.Proof, &i.LostStore, &i.RecordedAt)
+	return i, err
+}
+
+const readWorkspaceDispatch = `-- name: ReadWorkspaceDispatch :one
+SELECT first_at, store_checked FROM workspace_dispatches WHERE workspace_id = $1
+`
+
+type ReadWorkspaceDispatchRow struct {
+	FirstAt      string
+	StoreChecked int64
+}
+
+// Whether a start of a workspace's VMM was ever handed to a host, and whether every
+// one was store-checked.
+func (q *Queries) ReadWorkspaceDispatch(ctx context.Context, workspaceID string) (ReadWorkspaceDispatchRow, error) {
+	row := q.db.QueryRowContext(ctx, readWorkspaceDispatch, workspaceID)
+	var i ReadWorkspaceDispatchRow
+	err := row.Scan(&i.FirstAt, &i.StoreChecked)
 	return i, err
 }
 
@@ -1064,15 +1288,16 @@ func (q *Queries) ReadWorkspaceView(ctx context.Context, id string) (WorkspaceVi
 const recordNodeWorkspaceCapability = `-- name: RecordNodeWorkspaceCapability :exec
 UPDATE nodes
    SET runs_workspaces = $1, builds_goldens = $2,
-       golden_store = $3
- WHERE name = $4
+       golden_store = $3, suspends_workspaces = $4
+ WHERE name = $5
 `
 
 type RecordNodeWorkspaceCapabilityParams struct {
-	RunsWorkspaces int64
-	BuildsGoldens  int64
-	GoldenStore    string
-	Name           string
+	RunsWorkspaces     int64
+	BuildsGoldens      int64
+	GoldenStore        string
+	SuspendsWorkspaces int64
+	Name               string
 }
 
 // What a registration said it can do with workspaces, written in the registration's
@@ -1082,6 +1307,7 @@ func (q *Queries) RecordNodeWorkspaceCapability(ctx context.Context, arg RecordN
 		arg.RunsWorkspaces,
 		arg.BuildsGoldens,
 		arg.GoldenStore,
+		arg.SuspendsWorkspaces,
 		arg.Name,
 	)
 	return err
@@ -1105,6 +1331,26 @@ func (q *Queries) RecordWorkspaceActivity(ctx context.Context, arg RecordWorkspa
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const recordWorkspaceDispatch = `-- name: RecordWorkspaceDispatch :exec
+INSERT INTO workspace_dispatches (workspace_id, first_at, store_checked)
+VALUES ($1, $2, 1)
+ON CONFLICT (workspace_id) DO NOTHING
+`
+
+type RecordWorkspaceDispatchParams struct {
+	WorkspaceID string
+	FirstAt     string
+}
+
+// That a start of a workspace's VMM was handed to a host, recorded once and never
+// cleared (migration 96): only its absence proves no checkout was ever claimed. A start
+// is handed over only at the store's wire, so it is store-checked; an earlier row,
+// unchecked, is kept.
+func (q *Queries) RecordWorkspaceDispatch(ctx context.Context, arg RecordWorkspaceDispatchParams) error {
+	_, err := q.db.ExecContext(ctx, recordWorkspaceDispatch, arg.WorkspaceID, arg.FirstAt)
+	return err
 }
 
 const requestWorkspace = `-- name: RequestWorkspace :execrows
@@ -1241,6 +1487,28 @@ func (q *Queries) SetWorkspaceState(ctx context.Context, arg SetWorkspaceStatePa
 		arg.ID,
 		arg.Epoch,
 	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const setWorkspaceTokenRefusal = `-- name: SetWorkspaceTokenRefusal :execrows
+UPDATE workspaces SET token_refusal = $1
+ WHERE id = $2 AND token_refusal <> $1
+`
+
+type SetWorkspaceTokenRefusalParams struct {
+	TokenRefusal string
+	ID           string
+}
+
+// Why a running workspace has no repository token (#1001), a closed reason code, or
+// empty once one is delivered. An observation, as an activity is: it moves no epoch,
+// so it never fences a decision a controller read the row for, and it is written only
+// when it changes.
+func (q *Queries) SetWorkspaceTokenRefusal(ctx context.Context, arg SetWorkspaceTokenRefusalParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, setWorkspaceTokenRefusal, arg.TokenRefusal, arg.ID)
 	if err != nil {
 		return 0, err
 	}

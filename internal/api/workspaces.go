@@ -1,12 +1,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -81,7 +84,8 @@ type Refusal struct {
 
 func (r *Refusal) Error() string { return r.Message }
 
-// The codes only the workspace routes answer with.
+// The codes the workspace routes answer with; a GitHub link the edge refuses as
+// held elsewhere answers CodeConflict too.
 const (
 	CodeConflict   = apiwire.CodeConflict
 	CodeNotOffered = apiwire.CodeNotOffered
@@ -113,7 +117,8 @@ func NewWorkspaceOps(ws Workspaces) *WorkspaceOps { return &WorkspaceOps{ws: ws}
 var (
 	refuseNotOffered = &Refusal{http.StatusNotImplemented, CodeNotOffered,
 		"this control plane's edge offers no workspaces"}
-	refuseNotGitHub = &Refusal{http.StatusForbidden, CodeForbidden,
+	refuseNotRunning = &Refusal{http.StatusConflict, CodeConflict, "the workspace is not running"}
+	refuseNotGitHub  = &Refusal{http.StatusForbidden, CodeForbidden,
 		"a workspace belongs to a GitHub user; sign in with GitHub"}
 	refuseNoScope = &Refusal{http.StatusForbidden, CodeForbidden,
 		"this token was not approved for workspaces"}
@@ -126,6 +131,10 @@ var (
 func (o *WorkspaceOps) owner(g *webauth.Grant) (WorkspaceOwner, *Refusal) {
 	if o == nil || o.ws == nil {
 		return WorkspaceOwner{}, refuseNotOffered
+	}
+
+	if g.IsApplication() {
+		return WorkspaceOwner{}, refuseApplicationOnPerson
 	}
 
 	if !g.Permits(webauth.ScopeWorkspaces) {
@@ -214,6 +223,28 @@ func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (Wo
 	}
 
 	return workspaceResponse(&ws), nil
+}
+
+// Attachable is one of the grant's person's workspaces that runs now, which they may
+// attach a terminal to once their write access is proved again (#511, ADR-040): the
+// same decision every workspace route makes, and the one attach asks.
+func (o *WorkspaceOps) Attachable(ctx context.Context, g *webauth.Grant, id string,
+) (workspace.Workspace, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return workspace.Workspace{}, refused
+	}
+
+	ws, refused := o.own(ctx, owner, id)
+	if refused != nil {
+		return workspace.Workspace{}, refused
+	}
+
+	if ws.State != workspace.StateRunning || ws.CurrentCompute == "" {
+		return workspace.Workspace{}, refuseNotRunning
+	}
+
+	return ws, nil
 }
 
 // Create records a workspace for the grant's person.
@@ -397,10 +428,12 @@ func (o *WorkspaceOps) request(ctx context.Context, g *webauth.Grant, id string,
 
 func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
 	return WorkspaceResponse{ID: ws.ID, Name: ws.Name, Repository: ws.Repository, Organisation: ws.Organisation,
-		Owner: ws.Owner, Golden: ws.GoldenID, State: string(ws.State), Request: string(ws.Request),
+		Owner: ws.Owner, Golden: ws.GoldenID, State: ws.ShownState(), Storage: ws.DestroyProof.Describe(),
+		Request:     string(ws.Request),
 		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
 		ForkedFrom: ws.ForkedFrom, Recovery: ws.Recovery, IdleWarnedAt: stamp(ws.IdleWarnedAt),
-		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
+		TokenRefusal: ws.TokenRefusal.Describe(),
+		CreatedAt:    stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
 }
 
 // stamp is a ledger time as RFC 3339 in UTC, or as the ledger wrote it when it does
@@ -453,15 +486,29 @@ func (a *API) getWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Gr
 	WriteJSON(w, http.StatusOK, ws)
 }
 
-// readBody reads a request's one JSON object, refusing a member it does not name.
+// readBody reads a request's one JSON object, refusing a member it does not name,
+// one named in another case (encoding/json matches names without regard to case)
+// and one named twice (it keeps the last).
 func readBody(r *http.Request, into any) *Refusal {
-	dec := json.NewDecoder(r.Body)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body could not be read whole"}
+	}
+
+	if !exactMembers(body, into) {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"the body names a member this route does not read, or names one twice"}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(into); err != nil {
 		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body is not the JSON object this route reads"}
 	}
-	if dec.More() {
+	// THE BODY ENDS WITH THE OBJECT: More answers false for a stray closing bracket and
+	// for a read that failed, so nothing but the end of the body is the end.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body holds more than one JSON value"}
 	}
 
@@ -540,4 +587,67 @@ func (a *API) requestWorkspace(
 
 		WriteJSON(w, http.StatusAccepted, ws)
 	}
+}
+
+// exactMembers reports whether body is a JSON object, or null, whose members each
+// name one of into's members exactly, as its json tags spell them, once, and none
+// null but a pointer's: encoding/json would read a null string as an empty one.
+func exactMembers(body []byte, into any) bool {
+	// names maps each member to whether it may be null: only a pointer's, which is
+	// how a route tells a member given as nothing from one not given.
+	names := map[string]bool{}
+
+	t := reflect.TypeOf(into)
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+
+	for i := range t.NumField() {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+
+		if f.IsExported() && name != "" && name != "-" {
+			names[name] = f.Type.Kind() == reflect.Pointer
+		}
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(body))
+
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+
+	if tok == nil {
+		return true
+	}
+
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return false
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		tok, err := dec.Token()
+
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] {
+			return false
+		}
+
+		nullable, named := names[key]
+		if !named {
+			return false
+		}
+
+		seen[key] = true
+
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil || (string(value) == "null" && !nullable) {
+			return false
+		}
+	}
+
+	return true
 }

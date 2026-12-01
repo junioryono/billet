@@ -343,6 +343,95 @@ func TestPresentedCookiesAndTheOrigin(t *testing.T) {
 	}
 }
 
+// A PROXY'S ASSERTION IS ITS HEADER'S ONE VALUE, else the one cookie, never a
+// mix: the header wins over any cookie, the cookie is read only when no header
+// came, and two of either, or an empty one, is unreadable rather than resolved.
+func TestAProxysAssertionIsOneHeaderElseOneCookie(t *testing.T) {
+	t.Parallel()
+
+	const header, cookie = "Cf-Access-Jwt-Assertion", "CF_Authorization"
+
+	for name, tc := range map[string]struct {
+		headers []string
+		cookies string
+		named   string
+		want    string
+		found   AssertionFound
+	}{
+		"nothing":                       {nil, "", cookie, "", AssertionNone},
+		"the header":                    {[]string{"h.e.ader"}, "", cookie, "h.e.ader", AssertionOne},
+		"the header, padded":            {[]string{" h.e.ader "}, "", cookie, "h.e.ader", AssertionOne},
+		"the header twice":              {[]string{"h.1", "h.2"}, "", cookie, "", AssertionUnreadable},
+		"the header empty":              {[]string{" "}, "", cookie, "", AssertionUnreadable},
+		"the header twice, folded":      {[]string{"h.1, h.2"}, "", cookie, "", AssertionUnreadable},
+		"the header beside a cookie":    {[]string{"h.e.ader"}, "CF_Authorization=c.oo.kie", cookie, "h.e.ader", AssertionOne},
+		"the header twice, a cookie":    {[]string{"h.1", "h.2"}, "CF_Authorization=c.oo.kie", cookie, "", AssertionUnreadable},
+		"the cookie":                    {nil, "CF_Authorization=c.oo.kie", cookie, "c.oo.kie", AssertionOne},
+		"the cookie twice":              {nil, "CF_Authorization=c.1; CF_Authorization=c.2", cookie, "", AssertionUnreadable},
+		"the cookie malformed":          {nil, `CF_Authorization="c.1`, cookie, "", AssertionUnreadable},
+		"the cookie, none named":        {nil, "CF_Authorization=c.oo.kie", "", "", AssertionNone},
+		"another cookie":                {nil, "cf_authorization=c.oo.kie", cookie, "", AssertionNone},
+		"the header named in lowercase": {[]string{"h.e.ader"}, "", cookie, "h.e.ader", AssertionOne},
+	} {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", http.NoBody)
+		for _, h := range tc.headers {
+			r.Header.Add(header, h)
+		}
+		if tc.cookies != "" {
+			r.Header.Set("Cookie", tc.cookies)
+		}
+
+		named := header
+		if name == "the header named in lowercase" {
+			named = strings.ToLower(header)
+		}
+		got, found := Assertion(r, named, tc.named)
+		if got != tc.want || found != tc.found {
+			t.Errorf("%s: Assertion = %q, %v; want %q, %v", name, got, found, tc.want, tc.found)
+		}
+	}
+}
+
+// THE GITHUB PERSON A REQUEST COUNTS AS: a GitHub person themselves, an issuer's
+// subject by the account it linked, and nobody otherwise, never a guess. An id
+// is a positive decimal written plainly, and a GitHub person's row never lends
+// its link.
+func TestAPrincipalCountsAsOneGitHubPersonOrNone(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		p       Principal
+		id      int64
+		idOK    bool
+		login   string
+		loginOK bool
+	}{
+		"a GitHub person": {Principal{Kind: KindGitHub, Subject: "octocat", SubjectID: "1001"}, 1001, true,
+			"octocat", true},
+		"a GitHub person from before ids were kept": {Principal{Kind: KindGitHub, Subject: "octocat"}, 0, false,
+			"", false},
+		"a GitHub person with a link on the side": {Principal{Kind: KindGitHub, Subject: "octocat",
+			SubjectID: "1001", LinkedID: "2002", LinkedLogin: "hubot"}, 1001, true, "octocat", true},
+		"a linked issuer's subject": {Principal{Kind: KindOIDC, Subject: "u-1", LinkedID: "1001",
+			LinkedLogin: "octocat"}, 1001, true, "octocat", true},
+		"an unlinked issuer's subject": {Principal{Kind: KindOIDC, Subject: "u-1", SubjectID: "1001"}, 0, false,
+			"", false},
+		"a padded id":         {Principal{Kind: KindOIDC, LinkedID: "01001", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a signed id":         {Principal{Kind: KindOIDC, LinkedID: "+1001", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a zero id":           {Principal{Kind: KindOIDC, LinkedID: "0", LinkedLogin: "octocat"}, 0, false, "", false},
+		"a negative id":       {Principal{Kind: KindOIDC, LinkedID: "-7", LinkedLogin: "octocat"}, 0, false, "", false},
+		"an id with no login": {Principal{Kind: KindOIDC, LinkedID: "1001"}, 1001, true, "", false},
+		"nobody":              {Principal{}, 0, false, "", false},
+	} {
+		id, idOK := tc.p.GitHubID()
+		login, loginOK := tc.p.GitHubLogin()
+		if id != tc.id || idOK != tc.idOK || login != tc.login || loginOK != tc.loginOK {
+			t.Errorf("%s: GitHubID = %d, %v; GitHubLogin = %q, %v; want %d, %v and %q, %v", name, id, idOK, login,
+				loginOK, tc.id, tc.idOK, tc.login, tc.loginOK)
+		}
+	}
+}
+
 // secretFor is a new secret, the test failing if one cannot be drawn.
 func secretFor(t *testing.T) Secret {
 	t.Helper()
@@ -430,6 +519,110 @@ func TestATokenPermitsOnlyItsScopes(t *testing.T) {
 	if tok, err := NewToken(AccessTokenPrefix); err != nil || !strings.HasPrefix(tok.Reveal(), AccessTokenPrefix) ||
 		tok.String() != "[redacted]" || fmt.Sprintf("%#v", tok) != "[redacted]" {
 		t.Errorf("NewToken renders %v, %v", tok, err)
+	}
+}
+
+// AN APPLICATION'S KEY PERMITS ITS SCOPES AND NOTHING ELSE, a workspace's
+// included, and counts as no GitHub person; its grant without an expiry holds
+// until it is ended, and one with an expiry ends then.
+func TestAnApplicationsKeyPermitsOnlyItsScopes(t *testing.T) {
+	t.Parallel()
+
+	p := Principal{Kind: KindApplication, Issuer: IssuerApplication, Subject: "backend", ApplicationID: "a",
+		KeyID: "k"}
+	scopes := []string{ScopeBrowserSessions}
+	g := NewApplicationGrant(t.Context(), p, scopes, time.Time{})
+	scopes[0] = ScopeEventsRead
+
+	switch {
+	case !g.IsApplication() || g.IsToken():
+		t.Error("an application's grant is not told apart from a token's")
+	case !g.Permits(ScopeBrowserSessions):
+		t.Error("an application's key does not permit the scope it carries")
+	case g.Permits(ScopeEventsRead), g.Permits(ScopeWorkspaces), g.Permits(ScopeBrowserContexts):
+		t.Errorf("an application's key carrying %v permits another scope", g.Scopes)
+	case !g.Holds():
+		t.Error("a key with no expiry made a grant that does not hold")
+	}
+	if _, ok := g.Principal.GitHubID(); ok {
+		t.Error("an application counts as a GitHub person")
+	}
+	g.End()
+	if g.Holds() {
+		t.Error("an ended application grant holds")
+	}
+
+	expired := NewApplicationGrant(t.Context(), p, []string{ScopeBrowserSessions}, time.Now().Add(-time.Second))
+	defer expired.End()
+	if expired.Holds() {
+		t.Error("a grant past its key's expiry holds")
+	}
+
+	none := NewApplicationGrant(t.Context(), p, nil, time.Time{})
+	defer none.End()
+	for _, s := range append(ApplicationScopes(), ScopeWorkspaces, "") {
+		if none.Permits(s) {
+			t.Errorf("a key carrying no scope permits %q", s)
+		}
+	}
+}
+
+// A KEY'S SCOPES ARE THE CLOSED SET, each once, at least one, kept sorted.
+func TestAKeysScopesAreReadStrictly(t *testing.T) {
+	t.Parallel()
+
+	got, err := ParseApplicationScopes("events:read, browser:sessions")
+	if err != nil || strings.Join(got, " ") != "browser:sessions events:read" {
+		t.Errorf("two scopes read as %v, %v", got, err)
+	}
+
+	for _, bad := range []string{"", " , ", "browser:session", "workspaces", "browser:sessions browser:sessions",
+		"BROWSER:SESSIONS"} {
+		if got, err := ParseApplicationScopes(bad); err == nil {
+			t.Errorf("scopes %q were read as %v", bad, got)
+		}
+	}
+
+	// TOO LONG, whatever it holds: scopes that would otherwise read are refused for
+	// their length alone.
+	long := strings.Repeat(",", 300) + ScopeBrowserSessions
+	if got, err := ParseApplicationScopes(long); err == nil || !strings.Contains(err.Error(), "at most 256 bytes") {
+		t.Errorf("%d bytes of scopes read as %v, %v", len(long), got, err)
+	}
+}
+
+// A KEY'S STORED SCOPES ARE READ AS THEY ARE KEPT, each element one scope exactly:
+// two joined in one element grant neither.
+func TestStoredScopesAreReadElementByElement(t *testing.T) {
+	t.Parallel()
+
+	if got, ok := StoredApplicationScopes([]string{ScopeEventsRead, ScopeBrowserSessions}); !ok ||
+		strings.Join(got, " ") != "browser:sessions events:read" {
+		t.Errorf("two stored scopes read as %v, %v", got, ok)
+	}
+	for _, bad := range [][]string{nil, {}, {"browser:contexts,events:read"}, {"browser:contexts events:read"},
+		{ScopeEventsRead, ScopeEventsRead}, {"workspaces"}, {""}} {
+		if got, ok := StoredApplicationScopes(bad); ok {
+			t.Errorf("stored %q read as %v", bad, got)
+		}
+	}
+}
+
+// A KEY IS LISTED BY ITS PREFIX AND ITS FIRST CHARACTERS, never more, and a
+// secret that is no key is listed as nothing.
+func TestAKeyIsListedByItsPrefix(t *testing.T) {
+	t.Parallel()
+
+	key, err := NewToken(ApplicationKeyPrefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := KeyDisplayPrefix(key)
+	if len(shown) != len(ApplicationKeyPrefix)+keyDisplayChars || !strings.HasPrefix(key.Reveal(), shown) {
+		t.Errorf("key listed as %q", shown)
+	}
+	if KeyDisplayPrefix(Secret("bat_abcdefghijk")) != "" || KeyDisplayPrefix(Secret("bak_abc")) != "" {
+		t.Error("a secret that is no application key is listed as one")
 	}
 }
 
