@@ -136,7 +136,7 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 		t.Fatal(err)
 	}
 
-	if err := os.WriteFile(bin, []byte("billet"), 0o755); err != nil {
+	if err := forkSafeWriteFile(bin, []byte("billet"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 

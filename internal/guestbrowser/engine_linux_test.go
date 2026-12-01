@@ -52,7 +52,7 @@ func tripwire(t *testing.T) (string, string) {
 		}
 	}
 
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755); err != nil {
+	if err := forkSafeWriteFile(bin, []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1247,7 +1247,7 @@ func TestAProgramAnotherAccountCouldReplaceIsRefused(t *testing.T) {
 	}
 
 	program := filepath.Join(open, "chrome")
-	if err := os.WriteFile(program, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := forkSafeWriteFile(program, []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
