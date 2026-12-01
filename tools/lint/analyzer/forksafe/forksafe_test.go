@@ -24,7 +24,8 @@ import (
 // writes an executable bare, and must stay quiet too.
 //
 // Each rule was broken once and this went red (#995): the //line file name, the
-// plain-shape and goto checks, an alias's mention of the lock, the report of
+// goto check, a mention that ends the hold and a deferred Unlock that does not,
+// a go or defer write judged twice, an alias's mention of the lock, the report of
 // every unplain mention and a deferred Unlock counted as one, a lock matched by its
 // name alone, the generated-file filter, go and defer, the read-only open both
 // ways, its access mask narrowed to write-only, its flags read unsigned or judged

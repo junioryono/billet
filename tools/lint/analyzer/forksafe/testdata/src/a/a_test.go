@@ -320,7 +320,15 @@ func aliasedAndIndexed(path string) (func() error, func() error) {
 		}
 }
 
-var packageUnlock = syscall.ForkLock.Unlock // want `syscall.ForkLock used other than as a top-level`
+// A PACKAGE-LEVEL ALIAS taken in another file, which writes nothing, releases the
+// lock here; this function's own mentions are plain, and the alias is reported
+// where it is taken, in alias_test.go.
+func throughAPackageAlias(path string) error {
+	syscall.ForkLock.Lock()
+	packageUnlock()
+
+	return os.WriteFile(path, nil, 0o755)
+}
 
 func methodValueAndLocker() (func(), sync.Locker) {
 	unlock := syscall.ForkLock.Unlock // want `syscall.ForkLock used other than as a top-level`
@@ -338,6 +346,45 @@ func lookalikeLock(path string) error {
 	defer ForkLock.Unlock()
 
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// A SUBTEST DECLARED AFTER THE WRITE AND ITS UNLOCK takes nothing from it, even
+// when it locks for itself: the write before it was under the lock.
+func parentThenSubtest(path string, run func(func())) error {
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(path, nil, 0o755)
+	syscall.ForkLock.Unlock()
+
+	run(func() {
+		syscall.ForkLock.Lock()
+		defer syscall.ForkLock.Unlock()
+	})
+
+	return err
+}
+
+// A CLOSURE INVOKED ON THE SPOT THAT UNLOCKS ends the hold before the write.
+func unlockedByAnImmediateClosure(path string) error {
+	syscall.ForkLock.Lock()
+	func() { syscall.ForkLock.Unlock() }()
+
+	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// A FUNCTION VALUE TAKEN UNDER THE LOCK is called after it, when the deferred
+// Unlock has run.
+func valueTakenUnderTheLock(root *os.Root) func(string, []byte, os.FileMode) error {
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
+	return root.WriteFile // want `os.WriteFile taken as a value`
+}
+
+// AN UNLOCKED go OR defer WRITE is reported once, by its own path, and not again
+// by the ordinary walk of the call inside it.
+func unlockedGoAndDefer(path string) {
+	go os.WriteFile(path, nil, 0o755)    // want `writes an executable \(mode 0o755\)`
+	defer os.WriteFile(path, nil, 0o700) // want `writes an executable \(mode 0o700\)`
 }
 
 // A CLOSURE THAT TAKES THE LOCK ITSELF EARNS IT, whatever pointers it captures: an

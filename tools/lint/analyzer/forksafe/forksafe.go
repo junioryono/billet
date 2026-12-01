@@ -41,15 +41,16 @@
 // writes and unlocks) is not.
 //
 // ONLY THE PLAIN SHAPE IS CREDITED. A function holds the lock for this analyzer
-// only when every mention of syscall.ForkLock in it, closures included, is one of
-// those three top-level statements, and it has no goto. An Unlock inside an if, a
-// lock reached through an alias or a closure, an RLock, or a jump over the Lock
-// would each need a proof about which paths run, and a function that does any of
-// them is judged as holding nothing, which can only report more. Every helper in
-// billet takes the plain shape. And because an alias taken in one function can
-// release the lock in another (`unlock := syscall.ForkLock.Unlock`, captured by
-// a closure that locks plainly), every mention of syscall.ForkLock in a test file
-// that is not one of the plain statements is itself reported, where it is.
+// from a top-level Lock until a top-level Unlock or until any other top-level
+// statement that mentions syscall.ForkLock, a closure it declares or calls
+// included, and never in a function with a goto. An Unlock inside an if, a lock
+// reached through an alias or a closure, an RLock, or a jump over the Lock would
+// each need a proof about which paths run, so each ends the hold or prevents it,
+// which can only report more. Every helper in billet takes the plain shape. And
+// because an alias taken in one function can release the lock in another
+// (`unlock := syscall.ForkLock.Unlock`, captured by a closure that locks
+// plainly), every mention of syscall.ForkLock in a test file that is not one of
+// the plain statements is itself reported, where it is.
 //
 // WHEN THE WRITE RUNS, NOT WHERE IT IS WRITTEN. A function literal is its own
 // function and starts unlocked, because a closure handed to t.Cleanup or a
@@ -184,17 +185,30 @@ type checker struct {
 
 // walkBody judges one function's body, tracking whether it holds ForkLock across
 // its own top-level statements.
+//
+// IN ORDER, AND ONLY WHILE NOTHING ELSE TOUCHES THE LOCK. It holds from a
+// top-level Lock until a top-level Unlock, or until any other top-level statement
+// that mentions syscall.ForkLock, in a closure it declares or calls too: a closure
+// invoked on the spot that unlocks ends the hold, and a subtest declared after
+// the write and its Unlock, locking for itself, takes nothing from the write
+// before it. A function with a goto holds nothing, since a jump can skip the
+// Lock. A deferred Unlock leaves the lock held for the rest of the body.
 func (c *checker) walkBody(body *ast.BlockStmt) {
-	plain := c.plainLockUse(body)
+	jumps := c.hasGoto(body)
 	held := false
 
 	for _, stmt := range body.List {
 		switch {
 		case c.isForkLockStmt(stmt, "Lock"):
-			held = plain
+			held = !jumps
 		case c.isForkLockStmt(stmt, "Unlock"):
 			held = false
+		case c.isDeferredUnlock(stmt):
 		default:
+			if c.mentionsForkLock(stmt) {
+				held = false
+			}
+
 			c.inspect(stmt, held)
 		}
 	}
@@ -374,43 +388,42 @@ func (c *checker) writer(ident *ast.Ident) (int, bool) {
 	return at, ok
 }
 
-// plainLockUse reports whether every mention of syscall.ForkLock under body, in
-// closures too, is a top-level Lock, Unlock or deferred Unlock statement of body,
-// and body has no goto: the one shape whose lock walkBody can follow by position.
-func (c *checker) plainLockUse(body *ast.BlockStmt) bool {
-	plain := 0
-
-	for _, stmt := range body.List {
-		if c.isForkLockStmt(stmt, "Lock") || c.isForkLockStmt(stmt, "Unlock") {
-			plain++
-
-			continue
-		}
-
-		if d, ok := stmt.(*ast.DeferStmt); ok && c.isForkLockCall(d.Call, "Unlock") {
-			plain++
-		}
-	}
-
-	mentions := 0
-	unplain := false
+// hasGoto reports whether body has a goto, in closures too: walkBody follows the
+// lock by position, and a jump can skip the Lock.
+func (c *checker) hasGoto(body *ast.BlockStmt) bool {
+	found := false
 
 	ast.Inspect(body, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.Ident:
-			if c.isForkLock(n) {
-				mentions++
-			}
-		case *ast.BranchStmt:
-			if n.Tok == token.GOTO {
-				unplain = true
-			}
+		if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO {
+			found = true
 		}
 
-		return true
+		return !found
 	})
 
-	return mentions == plain && !unplain
+	return found
+}
+
+// mentionsForkLock reports whether syscall.ForkLock appears anywhere under n.
+func (c *checker) mentionsForkLock(n ast.Node) bool {
+	found := false
+
+	ast.Inspect(n, func(n ast.Node) bool {
+		if ident, ok := n.(*ast.Ident); ok && c.isForkLock(ident) {
+			found = true
+		}
+
+		return !found
+	})
+
+	return found
+}
+
+// isDeferredUnlock reports whether stmt is exactly `defer syscall.ForkLock.Unlock()`.
+func (c *checker) isDeferredUnlock(stmt ast.Stmt) bool {
+	d, ok := stmt.(*ast.DeferStmt)
+
+	return ok && c.isForkLockCall(d.Call, "Unlock")
 }
 
 // reportUnplainLockUse reports every mention of syscall.ForkLock in file that is
