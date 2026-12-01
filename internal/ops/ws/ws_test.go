@@ -11,14 +11,16 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/webauth"
 )
@@ -36,7 +38,12 @@ type fakeEdge struct {
 	access    string
 	pending   int
 	slowDowns int
-	headers   []http.Header
+	// interval is what the device grant tells the command to wait between polls,
+	// and polls when each poll came.
+	interval int
+	polls    []time.Time
+	revoked  []string
+	headers  []http.Header
 	// accessGate, when set, is what Cloudflare Access answers a request without
 	// the credential it wants.
 	accessGate func(http.Header) bool
@@ -73,27 +80,46 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			"&iss="+url.QueryEscape(e.srv.URL), http.StatusSeeOther)
 	})
 	mux.HandleFunc("POST /oauth/token", e.token)
-	mux.HandleFunc("POST /oauth/device_authorization", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("POST /oauth/device_authorization", func(w http.ResponseWriter, r *http.Request) {
+		if r.ParseForm() != nil || r.PostForm.Get("client_id") != cliClientID ||
+			r.PostForm.Get("resource") != e.srv.URL+"/api/v1" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unauthorized_client"})
+
+			return
+		}
+		e.mu.Lock()
+		interval := e.interval
+		e.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"device_code": "bdc_x", "user_code": "BCDF-GHJK",
-			"verification_uri": e.srv.URL + "/oauth/device", "interval": 0, "expires_in": 600})
+			"verification_uri": e.srv.URL + "/oauth/device", "interval": interval, "expires_in": 600})
 	})
-	mux.HandleFunc("POST /oauth/revoke", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("POST /oauth/revoke", func(w http.ResponseWriter, r *http.Request) {
+		if r.ParseForm() != nil || r.PostForm.Get("client_id") != cliClientID {
+			http.Error(w, "bad request", http.StatusBadRequest)
+
+			return
+		}
+		e.mu.Lock()
+		e.revoked = append(e.revoked, r.PostForm.Get("token"))
+		e.mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
 	mux.HandleFunc("GET /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
 			return
 		}
-		writeJSON(w, http.StatusOK, api.WorkspaceList{Workspaces: []api.WorkspaceResponse{
+		writeJSON(w, http.StatusOK, apiwire.WorkspaceList{Workspaces: []apiwire.WorkspaceResponse{
 			{ID: strings.Repeat("1", 32), Name: "feature-one", Repository: "acme/api", State: "running"}}})
 	})
 	mux.HandleFunc("GET /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
 			return
 		}
-		writeJSON(w, http.StatusOK, api.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one", State: "running"})
+		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one", State: "running"})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusNotFound, api.ErrorResponse{Error: api.ErrorBody{Code: "not_found",
-			Message: "no such route"}})
+		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"code": "not_found",
+			"message": apiwire.NoSuchRoute}})
 	})
 
 	e.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -119,8 +145,8 @@ func (e *fakeEdge) authorised(w http.ResponseWriter, r *http.Request) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if r.Header.Get("Authorization") != "Bearer "+e.access {
-		writeJSON(w, http.StatusUnauthorized, api.ErrorResponse{Error: api.ErrorBody{Code: "unauthenticated",
-			Message: "the bearer token is not one this control plane minted"}})
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": map[string]string{"code": "unauthenticated",
+			"message": "the bearer token is not one this control plane minted"}})
 
 		return false
 	}
@@ -139,6 +165,12 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if f.Get("client_id") != cliClientID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client"})
+
+		return
+	}
+
 	switch f.Get("grant_type") {
 	case "authorization_code":
 		if f.Get("code") != "the-code" ||
@@ -148,7 +180,7 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "refresh_token":
-		if f.Get("refresh_token") != e.refresh {
+		if f.Get("refresh_token") != e.refresh || f.Get("resource") != e.srv.URL+"/api/v1" {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
 
 			return
@@ -156,7 +188,12 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 		e.refreshes++
 		e.access, e.refresh = fmt.Sprintf("bat_%d", e.refreshes), fmt.Sprintf("brt_%d", e.refreshes)
 	case "urn:ietf:params:oauth:grant-type:device_code":
+		e.polls = append(e.polls, time.Now())
 		switch {
+		case f.Get("device_code") != "bdc_x":
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expired_token"})
+
+			return
 		case e.pending > 0:
 			e.pending--
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "authorization_pending"})
@@ -304,8 +341,11 @@ func TestASignInKeepsItsTokensForThePersonAlone(t *testing.T) {
 	}
 }
 
-// A SIGN-IN THAT COMES BACK WITH ANOTHER STATE IS REFUSED, and nothing is kept.
-func TestASignInWithAnotherStateIsRefused(t *testing.T) {
+// A CALLBACK THAT IS NOT THE SIGN-IN'S IS IGNORED, AND THE SIGN-IN GOES ON: a page
+// on this machine that knows only the port cannot end it, and the browser coming
+// back with the right state still signs the command in. One without the issuer is
+// refused, and nothing is kept.
+func TestACallbackThatIsNotTheSignInsIsIgnored(t *testing.T) {
 	t.Parallel()
 
 	e := newFakeEdge(t)
@@ -313,35 +353,70 @@ func TestASignInWithAnotherStateIsRefused(t *testing.T) {
 	out := &syncBuffer{}
 	env := testEnv(t, out, nil)
 
-	if err := loginWith(t, e, env, out); err == nil || !strings.Contains(err.Error(), "another state") {
-		t.Fatalf("login with another state: %v", err)
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--no-browser"}) }()
+	browse(t, out)
+
+	select {
+	case err := <-done:
+		t.Fatalf("a callback with another state ended the login: %v", err)
+	case <-time.After(200 * time.Millisecond):
 	}
-	dir := configDir(t, env)
-	if _, err := loadCredentials(dir); !errors.Is(err, errNotSignedIn) {
+
+	target := authorizeURL.FindString(out.String())
+	u, err := url.Parse(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	missingIss := q.Get("redirect_uri") + "?code=the-code&state=" + url.QueryEscape(q.Get("state"))
+	resp, err := http.Get(missingIss) //nolint:noctx // a test's browser
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "did not say which") {
+			t.Errorf("a callback without the issuer: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the login did not end on its own callback")
+	}
+	if _, err := loadCredentials(configDir(t, env)); !errors.Is(err, errNotSignedIn) {
 		t.Errorf("a refused sign-in kept %v", err)
 	}
 }
 
-// A DEVICE SIGN-IN POLLS UNTIL ITS PERSON APPROVES, AND SLOWS DOWN WHEN TOLD.
+// A DEVICE SIGN-IN POLLS UNTIL ITS PERSON APPROVES, NO FASTER THAN IT IS TOLD, AND
+// SLOWS DOWN WHEN TOLD.
 func TestADeviceSignInPollsUntilApproved(t *testing.T) { //nolint:paralleltest // it shortens the poll floor
 	was := deviceMinInterval
 	deviceMinInterval = 10 * time.Millisecond
 	t.Cleanup(func() { deviceMinInterval = was })
 
 	e := newFakeEdge(t)
-	e.pending, e.slowDowns = 2, 1
+	e.pending, e.slowDowns, e.interval = 1, 1, 1
 	out := &syncBuffer{}
 	env := testEnv(t, out, nil)
 
-	start := time.Now()
 	if err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"}); err != nil {
 		t.Fatalf("a device login: %v\n%s", err, out)
 	}
 	if !strings.Contains(out.String(), "BCDF-GHJK") || !strings.Contains(out.String(), "/oauth/device") {
 		t.Errorf("the code was not shown: %s", out)
 	}
-	if time.Since(start) < 5*time.Second {
-		t.Errorf("a slow_down did not slow the polls down")
+
+	// pending at the first poll, slow_down at the second, the tokens at the third.
+	if len(e.polls) != 3 {
+		t.Fatalf("%d polls", len(e.polls))
+	}
+	if gap := e.polls[1].Sub(e.polls[0]); gap < time.Second {
+		t.Errorf("the second poll came %s after the first; the edge said to wait a second", gap)
+	}
+	if gap := e.polls[2].Sub(e.polls[1]); gap < 6*time.Second {
+		t.Errorf("the poll after slow_down came %s later; it should wait five seconds more", gap)
 	}
 }
 
@@ -439,7 +514,7 @@ func TestCloudflaredsTokenIsSent(t *testing.T) {
 
 	stub := filepath.Join(t.TempDir(), "cloudflared")
 	script := "#!/bin/sh\n[ \"$1 $2\" = \"access token\" ] || exit 2\necho \"$3\" > \"$0.args\"\necho eyJ.eyJ.sig\n"
-	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+	if err := forkSafeWriteFile(stub, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -493,4 +568,242 @@ func TestASignInOthersMayReadIsNotUsed(t *testing.T) {
 	if err := Run(t.Context(), env, []string{"ls"}); err == nil || !strings.Contains(err.Error(), "may be read by others") {
 		t.Errorf("ls with a sign-in others may read: %v", err)
 	}
+}
+
+// A SERVICE TOKEN'S SECRET FILE IS READ AT EVERY COMMAND, never kept: login and ls
+// both send it from the file the login named.
+func TestAServiceTokensSecretFileIsReadAtEveryCommand(t *testing.T) {
+	t.Parallel()
+
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("from-the-file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	e := newFakeEdge(t)
+	e.accessGate = func(h http.Header) bool {
+		return h.Get("Cf-Access-Client-Id") == "svc.access" && h.Get("Cf-Access-Client-Secret") == "from-the-file"
+	}
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+
+	if err := loginWith(t, e, env, out, "--access", "service-token", "--access-client-id", "svc.access",
+		"--access-secret-file", secret); err != nil {
+		t.Fatalf("login with a secret file: %v\n%s", err, out)
+	}
+	if err := Run(t.Context(), env, []string{"ls"}); err != nil {
+		t.Fatalf("ls with the secret file: %v", err)
+	}
+	if body, err := os.ReadFile(filepath.Join(configDir(t, env), credentialsFile)); err != nil ||
+		bytes.Contains(body, []byte("from-the-file")) {
+		t.Errorf("the secret was kept, or the sign-in could not be read: %v", err)
+	}
+}
+
+// LOGOUT REVOKES THE GRANT, THEN FORGETS THE SIGN-IN.
+func TestLogoutRevokesThenForgets(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, AccessToken: "bat_first",
+		AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(t.Context(), env, []string{"logout"}); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	if len(e.revoked) != 1 || e.revoked[0] != "brt_first" {
+		t.Errorf("logout revoked %v", e.revoked)
+	}
+	if _, err := loadCredentials(dir); !errors.Is(err, errNotSignedIn) {
+		t.Errorf("logout kept the sign-in: %v", err)
+	}
+}
+
+// A FORCED REFRESH REFRESHES A TOKEN THE EDGE REFUSED THOUGH IT HAD NOT EXPIRED, and
+// uses another command's refresh rather than spending the refresh token twice.
+func TestAForcedRefreshReplacesARejectedToken(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, AccessToken: "bat_first",
+		AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := signedIn(t.Context(), env, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := c.refresh(t.Context(), "bat_first")
+	if err != nil || tok.Reveal() != "bat_1" || e.refreshes != 1 {
+		t.Fatalf("a forced refresh: %v, %v after %d refreshes", tok.Reveal(), err, e.refreshes)
+	}
+
+	again, err := c.refresh(t.Context(), "bat_first")
+	if err != nil || again.Reveal() != "bat_1" || e.refreshes != 1 {
+		t.Errorf("a forced refresh of a token already replaced: %v, %v after %d refreshes", again.Reveal(), err,
+			e.refreshes)
+	}
+}
+
+// WHAT IS TYPED REACHES THE NEXT SESSION IN THE ORDER IT WAS TYPED, and a session
+// that ended takes nothing more.
+func TestTypingReachesTheNextSessionInOrder(t *testing.T) {
+	t.Parallel()
+
+	in, typing := io.Pipe()
+	defer typing.Close()
+	pump := newInputPump(in)
+
+	first := pump.session()
+	go func() { _, _ = typing.Write([]byte("a")) }() //nolint:errcheck // what the session reads is what is checked
+	buf := make([]byte, 8)
+	if n, err := first.Read(buf); err != nil || string(buf[:n]) != "a" {
+		t.Fatalf("the first session read %q, %v", buf[:n], err)
+	}
+	// TYPED WHILE THE FIRST SESSION ENDS: it waits in the queue, and the ended
+	// session, though it reads again, takes none of it.
+	for _, b := range []string{"b", "c", "d"} {
+		if _, err := typing.Write([]byte(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for queued := 0; queued < 3; {
+		pump.mu.Lock()
+		queued = len(pump.queue)
+		pump.mu.Unlock()
+	}
+	first.end()
+	if _, err := first.Read(buf); !errors.Is(err, io.EOF) {
+		t.Errorf("an ended session read on: %v", err)
+	}
+	second := pump.session()
+	read := make(chan string, 1)
+	go func() {
+		var got strings.Builder
+		for got.Len() < 3 {
+			n, err := second.Read(buf)
+			if err != nil {
+				break
+			}
+			got.Write(buf[:n])
+		}
+		read <- got.String()
+	}()
+
+	select {
+	case got := <-read:
+		if got != "bcd" {
+			t.Errorf("the next session read %q, want what was typed in order", got)
+		}
+	case <-time.After(10 * time.Second):
+		second.end()
+		t.Fatal("the next session never read all that was typed; the ended one took some")
+	}
+}
+
+// AN UPGRADE THAT HAPPENED HAS NO REFUSAL TO READ: the dial's own error is said, and
+// nothing reads a body that is not there.
+func TestAnUpgradeWithoutARefusalIsItsDialsError(t *testing.T) {
+	t.Parallel()
+
+	c := &client{creds: credentials{Server: "https://billet.example.com"}}
+	dial := errors.New("websocket: the server did not take the subprotocol offered")
+	for _, resp := range []*http.Response{nil, {StatusCode: http.StatusSwitchingProtocols},
+		{StatusCode: http.StatusSwitchingProtocols, Body: io.NopCloser(strings.NewReader(""))}} {
+		if err := c.refusedUpgrade(resp, dial); !errors.Is(err, dial) {
+			t.Errorf("an upgrade answered %+v: %v", resp, err)
+		}
+	}
+}
+
+// THE REFRESH TOKEN IS SPENT ONCE ACROSS PROCESSES: while another process holds the
+// sign-in's lock, a command waits rather than refreshing.
+func TestTheSignInsLockHoldsAcrossProcesses(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, AccessToken: "bat_stale",
+		AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestHoldTheSignInsLock$")
+	child.Env = append(os.Environ(), "BILLET_WS_TEST_HOLD="+dir)
+	stdin, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		if err := child.Wait(); err != nil {
+			t.Logf("the child that held the lock: %v", err)
+		}
+	})
+
+	held := make([]byte, 4)
+	if _, err := io.ReadFull(stdout, held); err != nil || string(held) != "held" {
+		t.Fatalf("the child did not take the lock: %q, %v", held, err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- Run(t.Context(), env, []string{"ls"}) }()
+
+	select {
+	case err := <-done:
+		t.Fatalf("ls ran while another process held the lock: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if e.refreshes != 0 {
+		t.Fatalf("%d refreshes while another process held the lock", e.refreshes)
+	}
+
+	_ = stdin.Close()
+	if err := <-done; err != nil || e.refreshes != 1 {
+		t.Errorf("ls after the lock was released: %v after %d refreshes", err, e.refreshes)
+	}
+}
+
+// TestHoldTheSignInsLock is the other process: it takes the lock on the directory
+// it is given, says so, and holds it until its input closes.
+func TestHoldTheSignInsLock(t *testing.T) { //nolint:paralleltest // a child process's whole run
+	dir := os.Getenv("BILLET_WS_TEST_HOLD")
+	if dir == "" {
+		t.Skip("run only as another process's child")
+	}
+
+	unlock, err := lockCredentials(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	if _, err := os.Stdout.WriteString("held"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, os.Stdin) //nolint:errcheck // its end is the release
+}
+
+// forkSafeWriteFile writes an executable a test is about to run, under
+// syscall.ForkLock, so no fork by a parallel test inherits it open (ETXTBSY).
+func forkSafeWriteFile(name string, data []byte, perm os.FileMode) error {
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
+	return os.WriteFile(name, data, perm)
 }

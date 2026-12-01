@@ -158,13 +158,20 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 
 			q := r.URL.Query()
 
+			// NOT THIS SIGN-IN'S: a request without its state (another page on this
+			// machine, a stale tab) is refused and the sign-in goes on waiting, so
+			// nobody who knows only the port can end it.
+			if len(q["state"]) != 1 || !webauth.SameHash(webauth.HashOf(q.Get("state")), state.Hash()) {
+				http.Error(w, "billet: this is not the sign-in this command is waiting for", http.StatusBadRequest)
+
+				return
+			}
+
 			var c caught
 
 			switch {
-			case len(q["state"]) != 1 || !webauth.SameHash(webauth.HashOf(q.Get("state")), state.Hash()):
-				c.err = errors.New("the sign-in came back with another state; begin it again")
-			case q.Get("iss") != "" && q.Get("iss") != origin:
-				c.err = errors.New("the sign-in came back from another server; begin it again")
+			case len(q["iss"]) != 1 || q.Get("iss") != origin:
+				c.err = errors.New("the sign-in came back from another server, or did not say which; begin it again")
 			case q.Get("error") != "":
 				c.err = errors.New("the sign-in was declined")
 			case q.Get("code") == "":
@@ -346,14 +353,26 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 }
 
 // logout is `billet ws logout`: the grant revoked at the control plane, then the
-// sign-in forgotten here. A revocation that cannot be made is said, and the
-// sign-in is forgotten anyway.
+// sign-in forgotten here, all under the sign-in's lock, so a login or a refresh
+// running at once neither loses its new tokens nor writes back revoked ones. A
+// revocation that cannot be made is said, and the sign-in is forgotten anyway.
 func logout(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws logout", env.Stdout)
 
 	if err := cli.Parse(fs, args); err != nil {
 		return err
 	}
+
+	dir, err := credentialsDir(env)
+	if err != nil {
+		return err
+	}
+
+	unlock, err := lockCredentials(dir)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	c, err := signedIn(ctx, env, "")
 	if errors.Is(err, errNotSignedIn) {

@@ -20,14 +20,27 @@ SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, gra
  WHERE access_hash = @access_hash;
 
 -- name: ReadEdgeTokenByRefresh :one
--- The grant a refresh token names, as its current refresh token or as the one the
--- last rotation replaced: the caller tells the two apart by refresh_hash, and a
--- replaced one presented again ends the grant.
-SELECT token_id, refresh_hash, client_id, client_name, redirect_origin, grant_type, resource, scope,
-       subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
+-- The grant whose current refresh token a hash is.
+SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, grant_type, resource,
+       scope, subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
   FROM edge_tokens
- WHERE refresh_hash = @hash OR previous_refresh_hash = @hash
- LIMIT 1;
+ WHERE refresh_hash = @refresh_hash;
+
+-- name: ReadRetiredEdgeToken :one
+-- The grant a refresh token a rotation replaced belonged to: one presented again
+-- ends that grant, however many rotations ago it was replaced.
+SELECT token_id FROM edge_token_retired WHERE refresh_hash = @refresh_hash;
+
+-- name: RetireEdgeToken :exec
+-- Keeps a replaced refresh token's hash against its grant, in the transaction that
+-- replaced it.
+INSERT INTO edge_token_retired (refresh_hash, token_id) VALUES (@refresh_hash, @token_id);
+
+-- name: CountStandingEdgeTokensOf :one
+-- How many grants one person holds standing at @now, which bounds what one
+-- signed-in person's approvals write.
+SELECT CAST(COUNT(*) AS BIGINT) FROM edge_tokens
+ WHERE subject_id = @subject_id AND ended_at = '' AND expires_at > CAST(@now AS TEXT);
 
 -- name: ReadEdgeToken :one
 -- One grant by its public id, what the watch asks of a token a request is using.
@@ -42,7 +55,7 @@ SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, gra
 -- and the loser reads zero rows.
 UPDATE edge_tokens
    SET access_hash = CAST(@access_hash AS TEXT), access_expires_at = CAST(@access_expires_at AS TEXT),
-       previous_refresh_hash = refresh_hash, refresh_hash = CAST(@refresh_hash AS TEXT)
+       refresh_hash = CAST(@refresh_hash AS TEXT)
  WHERE token_id = @token_id AND refresh_hash = CAST(@presented AS TEXT) AND ended_at = ''
    AND expires_at > CAST(@now AS TEXT);
 
@@ -102,6 +115,11 @@ SELECT token_id, ended_at
 DELETE FROM edge_tokens
  WHERE expires_at < CAST(@before AS TEXT)
     OR (ended_at <> '' AND ended_at < CAST(@before AS TEXT));
+
+-- name: DeleteRetiredEdgeTokensOfNoGrant :execrows
+-- Forgets the retired refresh tokens of grants already forgotten.
+DELETE FROM edge_token_retired
+ WHERE token_id NOT IN (SELECT token_id FROM edge_tokens);
 
 -- name: ListEdgeTokensWithPrefix :many
 -- The standing grants at @now whose id starts with @prefix, at most two, for a

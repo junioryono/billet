@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -66,71 +67,21 @@ func (r *Refusal) Error() string { return r.Message }
 
 // The codes only the workspace routes answer with.
 const (
-	CodeConflict   = "conflict"
-	CodeNotOffered = "not_offered"
+	CodeConflict   = apiwire.CodeConflict
+	CodeNotOffered = apiwire.CodeNotOffered
 )
 
 // workspacesListed bounds a list of one person's workspaces.
 const workspacesListed = 500
 
-// WorkspaceResponse is a workspace as its owner is shown it. Every empty string is
-// "not recorded"; the times are the ledger's, RFC 3339 in UTC. Where it runs (its
-// host, its volume, its compute leases) is the operator's and is not shown.
-type WorkspaceResponse struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	// Repository is owner/name, and Organisation its owner.
-	Repository   string `json:"repository"`
-	Organisation string `json:"organisation"`
-	// Owner is the owner's GitHub login when the workspace was created.
-	Owner string `json:"owner"`
-	// Golden is the golden snapshot it was restored from.
-	Golden string `json:"golden"`
-	// State is creating, running, suspending, suspended, resuming, destroying,
-	// destroyed, failed or needs_recovery.
-	State string `json:"state"`
-	// Request is an explicit request not yet carried out: suspend, resume, destroy
-	// or empty; RequestedBy and RequestedAt say who asked and when.
-	Request     string `json:"request"`
-	RequestedBy string `json:"requested_by"`
-	RequestedAt string `json:"requested_at"`
-	// Branch is the branch a fork was given, and ForkedFrom the workspace it was
-	// forked from.
-	Branch     string `json:"branch"`
-	ForkedFrom string `json:"forked_from"`
-	// Recovery says why a workspace needs recovery, which only an operator gives it.
-	Recovery string `json:"recovery"`
-	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
-	// recommended, and nothing is stopped.
-	IdleWarnedAt string `json:"idle_warned_at"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
-	DestroyedAt  string `json:"destroyed_at"`
-}
-
-// WorkspaceList is one person's workspaces.
-type WorkspaceList struct {
-	Workspaces []WorkspaceResponse `json:"workspaces"`
-}
-
-// CreateWorkspaceRequest asks for a workspace.
-type CreateWorkspaceRequest struct {
-	// Repository is owner/name, a repository the deployment serves and its owner's
-	// workspaces App reaches.
-	Repository string `json:"repository"`
-	// Name is a lowercase DNS label, unique among the owner's open workspaces.
-	Name string `json:"name"`
-	// Golden is the golden to restore from; empty is the newest published golden of
-	// the repository.
-	Golden string `json:"golden,omitempty"`
-}
-
-// ForkWorkspaceRequest asks for a fork of a running workspace.
-type ForkWorkspaceRequest struct {
-	Name string `json:"name"`
-	// Branch is the fork's new branch; empty is billet/<name>.
-	Branch string `json:"branch,omitempty"`
-}
+// The workspace routes' bodies are apiwire's, a leaf billet's command line reads
+// too without linking the server.
+type (
+	WorkspaceResponse      = apiwire.WorkspaceResponse
+	WorkspaceList          = apiwire.WorkspaceList
+	CreateWorkspaceRequest = apiwire.CreateWorkspaceRequest
+	ForkWorkspaceRequest   = apiwire.ForkWorkspaceRequest
+)
 
 // WorkspaceOps decides who may act on which workspace, and acts through the
 // backend. The HTTP routes and the MCP tools both call it, so there is one place

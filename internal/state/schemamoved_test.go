@@ -18,7 +18,8 @@ const newestMigration = 89
 // undoEdgeTokens is what migration 89 added, taken back with its record: the
 // indexes first, since they name the table.
 var undoEdgeTokens = []string{
-	`DROP INDEX edge_tokens_previous_refresh_idx`,
+	`DROP INDEX edge_token_retired_token_idx`,
+	`DROP TABLE edge_token_retired`,
 	`DROP INDEX edge_tokens_expires_idx`,
 	`DROP INDEX edge_tokens_ended_idx`,
 	`DROP TABLE edge_tokens`,

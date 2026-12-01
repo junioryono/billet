@@ -203,6 +203,11 @@ func TestAWorkspaceIsItsOwnersByID(t *testing.T) {
 	if code != http.StatusNotFound || len(ws.requests) != 0 {
 		t.Errorf("removing another's workspace: %d, requests %v", code, ws.requests)
 	}
+	code, _ = send(t, a, me, http.MethodPost, "/api/v1/workspaces/{id}/fork", "/api/v1/workspaces/"+wsID(2)+"/fork",
+		`{"name":"mine-now"}`)
+	if code != http.StatusNotFound || len(ws.created) != 0 {
+		t.Errorf("forking another's workspace: %d, created %v", code, ws.created)
+	}
 
 	ws.readErr = errors.New("ledger busy")
 	if code, _ := send(t, a, me, http.MethodGet, "/api/v1/workspaces/{id}", "/api/v1/workspaces/"+wsID(2), ""); code != http.StatusServiceUnavailable {
@@ -244,7 +249,7 @@ func TestOnlyAGitHubPersonActsOnWorkspaces(t *testing.T) {
 	a := workspacesAPI(t, ws)
 
 	issuer := webauth.NewGrant(t.Context(), webauth.Principal{Kind: webauth.KindOIDC, Issuer: "https://idp.test",
-		Subject: "1001"}, webauth.NewScope([]string{"acme"}, nil), now.Add(time.Hour))
+		Subject: "1001", SubjectID: "1001"}, webauth.NewScope([]string{"acme"}, nil), now.Add(time.Hour))
 	t.Cleanup(issuer.End)
 	if code, _ := send(t, a, issuer, http.MethodGet, "/api/v1/workspaces", "/api/v1/workspaces", ""); code != http.StatusForbidden {
 		t.Errorf("an issuer's subject listed workspaces: %d", code)

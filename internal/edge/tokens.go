@@ -90,6 +90,8 @@ type TokenStore interface {
 	Rotate(ctx context.Context, id, presentedHash string, r Rotation, now time.Time) (bool, error)
 	// End ends one grant once.
 	End(ctx context.Context, id, why, by string) (bool, error)
+	// StandingOf is how many grants one person holds standing at now.
+	StandingOf(ctx context.Context, subjectID string, now time.Time) (int64, error)
 	// EndOfPerson ends every standing grant of one person, by GitHub's id.
 	EndOfPerson(ctx context.Context, subjectID, why, by string) (int64, error)
 	// EndedSince is the grants ended after the cursor, as SessionStore's.
@@ -107,6 +109,34 @@ type TokenOptions struct {
 	RefreshLifetime time.Duration
 	// MCP, when set, is served at /mcp to a token approved for it.
 	MCP http.Handler
+}
+
+// anyOrigin is a cookieless route any origin may call: it answers a preflight,
+// allows the one method each route takes (GET for a document, POST for the rest),
+// and refuses any other.
+func anyOrigin(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := http.MethodPost
+		if strings.HasPrefix(r.URL.Path, "/.well-known/") {
+			method = http.MethodGet
+		}
+
+		hd := w.Header()
+		hd.Set("Access-Control-Allow-Origin", "*")
+		hd.Set("Access-Control-Allow-Methods", method)
+		hd.Set("Access-Control-Allow-Headers", "Content-Type, Authorization, MCP-Protocol-Version")
+		hd.Set("Access-Control-Max-Age", "600")
+
+		switch r.Method {
+		case http.MethodOptions:
+			w.WriteHeader(http.StatusNoContent)
+		case method:
+			h.ServeHTTP(w, r)
+		default:
+			hd.Set("Allow", method)
+			api.WriteError(w, http.StatusMethodNotAllowed, api.CodeMethodNotAllowed, "this route takes "+method)
+		}
+	})
 }
 
 // accessLifetime is how long an access token lives. Short, because what a
@@ -164,7 +194,7 @@ func (s *Server) tokenBearer(ctx context.Context, raw, resource string) (*webaut
 	now := s.opts.Now()
 
 	switch {
-	case !t.standsAt(now):
+	case !t.standsAt(now), s.lostSince(t.SubjectID, t.CreatedAt):
 		return nil, refuseBearer
 	case !now.Before(t.AccessExpiresAt):
 		return nil, refuseTokenExpired
@@ -214,6 +244,28 @@ func (f *inflight) remove(id string, g *webauth.Grant) {
 	delete(f.grants[id], g)
 	if len(f.grants[id]) == 0 {
 		delete(f.grants, id)
+	}
+}
+
+// endPerson ends every in-flight grant of one person's tokens.
+func (f *inflight) endPerson(subjectID string) {
+	f.mu.Lock()
+	var held []*webauth.Grant
+	for id, grants := range f.grants {
+		for g := range grants {
+			if g.Principal.SubjectID == subjectID {
+				held = append(held, g)
+				delete(grants, g)
+			}
+		}
+		if len(grants) == 0 {
+			delete(f.grants, id)
+		}
+	}
+	f.mu.Unlock()
+
+	for _, g := range held {
+		g.End()
 	}
 }
 
@@ -286,15 +338,52 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time) {
 
 // endTokensOf ends every token of a person GitHub no longer signs in, and what
 // they are running.
+//
+// THE FENCE FIRST, THEN THE LEDGER: from the moment it is recorded, this process
+// refuses every grant of theirs made before it and every approval of theirs given
+// before it, so an approval still waiting to be exchanged, and a ledger write that
+// fails, leave nothing the person's lost access could still use here.
 func (s *Server) endTokensOf(ctx context.Context, subjectID, by string) {
 	if !s.tokensOn() || subjectID == "" {
 		return
 	}
 
+	s.loseAccess(subjectID, s.opts.Now())
+	s.inflight.endPerson(subjectID)
+
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
 	if _, err := s.opts.Tokens.Store.EndOfPerson(ctx, subjectID, EndTokenLost, by); err != nil {
-		s.opts.Log.Warn("a person's tokens could not be ended in the ledger", "subject_id", subjectID, "error", err)
+		s.opts.Log.Warn("a person's tokens could not be ended in the ledger; this process refuses them",
+			"subject_id", subjectID, "error", err)
 	}
+}
+
+// loseAccess records that GitHub ended a person's access at at, forgetting what
+// is older than any grant's life.
+func (s *Server) loseAccess(subjectID string, at time.Time) {
+	s.lostMu.Lock()
+	defer s.lostMu.Unlock()
+
+	if s.lost == nil {
+		s.lost = map[string]time.Time{}
+	}
+	for id, when := range s.lost {
+		if at.Sub(when) > s.opts.Tokens.RefreshLifetime {
+			delete(s.lost, id)
+		}
+	}
+	s.lost[subjectID] = at
+}
+
+// lostSince says GitHub ended a person's access at or after since: whatever they
+// were granted, or approved, at since no longer holds.
+func (s *Server) lostSince(subjectID string, since time.Time) bool {
+	s.lostMu.Lock()
+	defer s.lostMu.Unlock()
+
+	when, ok := s.lost[subjectID]
+
+	return ok && !when.Before(since)
 }

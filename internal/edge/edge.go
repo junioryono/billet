@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -177,6 +178,11 @@ type Server struct {
 	codes    codeBook
 	devices  deviceBook
 	inflight inflight
+	// lost is when GitHub last ended each person's access, by GitHub's id: a grant
+	// made, or an approval given, before it is refused, whether or not the ledger
+	// could be written then.
+	lostMu sync.Mutex
+	lost   map[string]time.Time
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.
@@ -228,21 +234,27 @@ func (s *Server) Handler() http.Handler {
 	// THE AUTHORISATION SERVER AND MCP ONLY WHEN ASKED FOR (server.edge.tokens):
 	// their anonymous routes never appear on an edge that did not configure them.
 	if s.tokensOn() {
-		mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.authServerMetadata)
-		mux.HandleFunc("GET /.well-known/oauth-protected-resource/api/v1",
-			s.resourceMetadata(resourceAPI, "billet control plane API"))
-		mux.HandleFunc("POST /oauth/register", s.register)
+		// THE ROUTES A CLIENT CALLS WITHOUT A COOKIE answer any origin, for a client
+		// that runs in a browser: none reads a cookie or acts on one.
+		for pattern, h := range map[string]http.HandlerFunc{
+			"/.well-known/oauth-authorization-server": s.authServerMetadata,
+			"/.well-known/oauth-protected-resource/api/v1": s.resourceMetadata(resourceAPI,
+				"billet control plane API"),
+			"/oauth/register": s.register,
+			"/oauth/token":    s.tokenEndpoint,
+			"/oauth/revoke":   s.revokeToken,
+		} {
+			mux.Handle(pattern, anyOrigin(h))
+		}
 		mux.HandleFunc("GET /oauth/authorize", s.authorizeGet)
 		mux.HandleFunc("POST /oauth/authorize", s.authorizePost)
-		mux.HandleFunc("POST /oauth/token", s.tokenEndpoint)
-		mux.HandleFunc("POST /oauth/revoke", s.revokeToken)
 		mux.HandleFunc("POST /oauth/device_authorization", s.deviceAuthorization)
 		mux.HandleFunc("GET /oauth/device", s.deviceGet)
 		mux.HandleFunc("POST /oauth/device", s.devicePost)
 
 		if s.opts.Tokens.MCP != nil {
-			mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp",
-				s.resourceMetadata(resourceMCP, "billet workspaces (MCP)"))
+			mux.Handle("/.well-known/oauth-protected-resource/mcp",
+				anyOrigin(s.resourceMetadata(resourceMCP, "billet workspaces (MCP)")))
 			mux.Handle("/mcp", s.authenticated(s.opts.Tokens.MCP, resourceMCP))
 		}
 	}
@@ -265,6 +277,16 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		// THE PAGES A PERSON APPROVES ON, AND THE SIGN-IN THEY PASS THROUGH, keep their
+		// opener and send their own origin. A browser posting a form under
+		// no-referrer writes Origin: null (the Fetch standard's Origin header for a
+		// request not in cors mode), which the Origin check refuses, so no approval
+		// could ever be posted; same-origin still sends nothing to another site. And
+		// a client that opened the approval in a popup keeps its handle on it.
+		if strings.HasPrefix(r.URL.Path, "/oauth/") || strings.HasPrefix(r.URL.Path, "/auth/") {
+			h.Set("Referrer-Policy", "same-origin")
+			h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
+		}
 		if s.opts.Secure {
 			h.Set("Strict-Transport-Security", "max-age=31536000")
 		}

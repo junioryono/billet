@@ -76,55 +76,10 @@ func (e *edgeWorkspaces) Create(ctx context.Context, owner api.WorkspaceOwner, r
 			Message: "repository is owner/name"}
 	}
 
-	if golden == "" {
-		g, err := e.newestGolden(ctx, repository)
-		if err != nil {
-			return workspace.Workspace{}, err
-		}
-		golden = g
-	}
-
 	ws, err := e.req.Create(ctx, workspacectl.CreateRequest{Owner: owner.Login, Organisation: organisation,
 		Repository: repository, Name: name, GoldenID: golden, By: owner.Login, OwnerID: owner.ID})
 
 	return ws, workspaceRefusal(err, repository)
-}
-
-// newestGolden is the most recently published golden built for repository.
-func (e *edgeWorkspaces) newestGolden(ctx context.Context, repository string) (string, error) {
-	published, err := e.a.PublishedGoldens(ctx)
-	if err != nil {
-		return "", err
-	}
-
-	var (
-		newest string
-		at     time.Time
-	)
-
-	for i := range published {
-		g := &published[i]
-		if !strings.EqualFold(g.Scope, repository) {
-			continue
-		}
-
-		when, err := time.Parse(time.RFC3339Nano, g.PublishedAt)
-		if err != nil {
-			continue
-		}
-
-		if newest == "" || when.After(at) {
-			newest, at = g.ID, when
-		}
-	}
-
-	if newest == "" {
-		return "", &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict,
-			Message: "no golden of " + repository + " is published; an operator builds one with " +
-				"`billet workspaces goldens build`"}
-	}
-
-	return newest, nil
 }
 
 func (e *edgeWorkspaces) Fork(ctx context.Context, owner api.WorkspaceOwner, sourceID, name, branch string,
@@ -184,6 +139,9 @@ func workspaceRefusal(err error, repository string) error {
 	case errors.Is(err, workspacectl.ErrNotProved):
 		return refuse(http.StatusServiceUnavailable, api.CodeUnavailable,
 			"GitHub could not be asked whether you may write to "+repository+"; try again")
+	case errors.Is(err, workspacectl.ErrNoGolden):
+		return refuse(http.StatusConflict, api.CodeConflict, "no golden of "+repository+" is published; an operator "+
+			"builds one with `billet workspaces goldens build`")
 	case errors.Is(err, alloc.ErrWorkspaceNotFound):
 		return api.ErrNoWorkspace
 	case errors.Is(err, alloc.ErrGoldenNotFound):
@@ -267,6 +225,10 @@ func (s edgeTokens) Rotate(ctx context.Context, id, presentedHash string, r edge
 
 func (s edgeTokens) End(ctx context.Context, id, why, by string) (bool, error) {
 	return s.a.EndEdgeToken(ctx, id, alloc.EdgeTokenEnd(why), by)
+}
+
+func (s edgeTokens) StandingOf(ctx context.Context, subjectID string, now time.Time) (int64, error) {
+	return s.a.StandingEdgeTokensOf(ctx, subjectID, now)
 }
 
 func (s edgeTokens) EndOfPerson(ctx context.Context, subjectID, why, by string) (int64, error) {

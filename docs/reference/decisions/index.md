@@ -42,6 +42,7 @@ adr-034-untrusted-docker-on-private-pools
 adr-035-control-plane-api
 adr-036-sign-in
 adr-037-docker-tier-runs-the-guest-image
+adr-039-workspaces-for-their-owners
 ```
 
 | Record | Decides |

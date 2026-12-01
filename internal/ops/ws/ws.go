@@ -22,7 +22,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/workspace"
 )
@@ -48,11 +48,11 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 	case "fork":
 		return fork(ctx, env, args[1:])
 	case "suspend":
-		return request(ctx, env, args[1:], "suspend", workspace.StateSuspended)
+		return suspend(ctx, env, args[1:])
 	case "resume":
-		return request(ctx, env, args[1:], "resume", workspace.StateRunning)
+		return resume(ctx, env, args[1:])
 	case "rm", "remove":
-		return request(ctx, env, args[1:], "rm", workspace.StateDestroyed)
+		return remove(ctx, env, args[1:])
 	case "attach":
 		return attach(ctx, env, args[1:])
 	}
@@ -69,23 +69,22 @@ type common struct {
 	timeout *time.Duration
 }
 
-func addCommon(fs *flag.FlagSet, waits bool) common {
-	c := common{
+func addCommon(fs *flag.FlagSet) common {
+	return common{
 		server: fs.String("server", "", "the control plane, when it must be the one signed in to"),
 		asJSON: fs.Bool("json", false, "print the workspace as JSON"),
 	}
+}
 
-	if waits {
-		c.wait = fs.Bool("wait", false, "wait until the control plane has carried the request out")
-		c.timeout = fs.Duration("timeout", 10*time.Minute, "with --wait, how long to wait")
-	}
-
-	return c
+// addWait is the flags of a command that records a request: --wait and its bound.
+func addWait(fs *flag.FlagSet, c *common) {
+	c.wait = fs.Bool("wait", false, "wait until the control plane has carried the request out")
+	c.timeout = fs.Duration("timeout", 10*time.Minute, "with --wait, how long to wait")
 }
 
 func list(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws ls", env.Stdout)
-	c := addCommon(fs, false)
+	c := addCommon(fs)
 	all := fs.Bool("all", false, "include destroyed and failed workspaces")
 
 	if err := cli.Parse(fs, args); err != nil {
@@ -102,7 +101,7 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 		path += "?all=true"
 	}
 
-	var out api.WorkspaceList
+	var out apiwire.WorkspaceList
 	if err := cl.do(ctx, http.MethodGet, path, nil, &out); err != nil {
 		return err
 	}
@@ -131,7 +130,7 @@ func list(ctx context.Context, env cli.Env, args []string) error {
 
 func show(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws show", env.Stdout)
-	c := addCommon(fs, false)
+	c := addCommon(fs)
 
 	id, err := oneID(fs, args, "billet ws show <workspace>")
 	if err != nil {
@@ -153,7 +152,8 @@ func show(ctx context.Context, env cli.Env, args []string) error {
 
 func create(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws new", env.Stdout)
-	c := addCommon(fs, true)
+	c := addCommon(fs)
+	addWait(fs, &c)
 	repository := fs.String("repository", "", "the repository, owner/name (required)")
 	name := fs.String("name", "", "the workspace's name, a lowercase DNS label (required)")
 	golden := fs.String("golden", "", "the golden to start from; absent, the newest of the repository")
@@ -171,9 +171,9 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	var ws api.WorkspaceResponse
+	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces",
-		api.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden}, &ws); err != nil {
+		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden}, &ws); err != nil {
 		return err
 	}
 
@@ -183,7 +183,8 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 
 func fork(ctx context.Context, env cli.Env, args []string) error {
 	fs := cli.NewFlagSet("billet ws fork", env.Stdout)
-	c := addCommon(fs, true)
+	c := addCommon(fs)
+	addWait(fs, &c)
 	name := fs.String("name", "", "the fork's name, a lowercase DNS label (required)")
 	branch := fs.String("branch", "", "the fork's new branch; absent, billet/<name>")
 
@@ -201,9 +202,9 @@ func fork(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	var ws api.WorkspaceResponse
+	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces/"+id+"/fork",
-		api.ForkWorkspaceRequest{Name: *name, Branch: *branch}, &ws); err != nil {
+		apiwire.ForkWorkspaceRequest{Name: *name, Branch: *branch}, &ws); err != nil {
 		return err
 	}
 
@@ -211,11 +212,31 @@ func fork(ctx context.Context, env cli.Env, args []string) error {
 		"starts it.")
 }
 
+func suspend(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet ws suspend", env.Stdout)
+
+	return request(ctx, env, fs, args, "suspend", workspace.StateSuspended)
+}
+
+func resume(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet ws resume", env.Stdout)
+
+	return request(ctx, env, fs, args, "resume", workspace.StateRunning)
+}
+
+func remove(ctx context.Context, env cli.Env, args []string) error {
+	fs := cli.NewFlagSet("billet ws rm", env.Stdout)
+
+	return request(ctx, env, fs, args, "rm", workspace.StateDestroyed)
+}
+
 // request is suspend, resume or rm: one explicit request for a workspace, and with
 // --wait the state it leads to.
-func request(ctx context.Context, env cli.Env, args []string, verb string, want workspace.State) error {
-	fs := cli.NewFlagSet("billet ws "+verb, env.Stdout)
-	c := addCommon(fs, true)
+func request(ctx context.Context, env cli.Env, fs *flag.FlagSet, args []string, verb string,
+	want workspace.State,
+) error {
+	c := addCommon(fs)
+	addWait(fs, &c)
 
 	id, err := oneID(fs, args, "billet ws "+verb+" <workspace> [--wait]")
 	if err != nil {
@@ -232,7 +253,7 @@ func request(ctx context.Context, env cli.Env, args []string, verb string, want 
 		method, path = http.MethodDelete, "/api/v1/workspaces/"+id
 	}
 
-	var ws api.WorkspaceResponse
+	var ws apiwire.WorkspaceResponse
 	if err := cl.do(ctx, method, path, nil, &ws); err != nil {
 		return err
 	}
@@ -245,7 +266,7 @@ func request(ctx context.Context, env cli.Env, args []string, verb string, want 
 }
 
 // settle says what was recorded, and with --wait waits for the state it leads to.
-func (c *client) settle(ctx context.Context, env cli.Env, flags common, ws api.WorkspaceResponse,
+func (c *client) settle(ctx context.Context, env cli.Env, flags common, ws apiwire.WorkspaceResponse,
 	want workspace.State, recorded string,
 ) error {
 	if !*flags.wait {
@@ -272,14 +293,14 @@ const waitEvery = 2 * time.Second
 // await reads a workspace until it is in want, or in a state it cannot leave for
 // want, or the timeout passes.
 func (c *client) await(ctx context.Context, id string, want workspace.State, timeout time.Duration,
-) (api.WorkspaceResponse, error) {
+) (apiwire.WorkspaceResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	for {
 		ws, err := c.get(ctx, id)
 		if err != nil {
-			return api.WorkspaceResponse{}, err
+			return apiwire.WorkspaceResponse{}, err
 		}
 
 		state := workspace.State(ws.State)
@@ -304,14 +325,14 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 	}
 }
 
-func (c *client) get(ctx context.Context, id string) (api.WorkspaceResponse, error) {
-	var ws api.WorkspaceResponse
+func (c *client) get(ctx context.Context, id string) (apiwire.WorkspaceResponse, error) {
+	var ws apiwire.WorkspaceResponse
 	err := c.do(ctx, http.MethodGet, "/api/v1/workspaces/"+id, nil, &ws)
 
 	return ws, err
 }
 
-func printWorkspace(out io.Writer, ws api.WorkspaceResponse, asJSON bool) error {
+func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) error {
 	if asJSON {
 		return printJSON(out, ws)
 	}

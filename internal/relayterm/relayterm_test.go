@@ -2,6 +2,7 @@ package relayterm
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -116,8 +117,8 @@ func TestAStreamEndingWithoutAStatusIsAnError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if end := awaitSession(t, done); end.err == nil {
-		t.Errorf("a stream that ended read as status %d", end.status)
+	if end := awaitSession(t, done); !errors.Is(end.err, ErrNoStatus) {
+		t.Errorf("a stream that ended read as status %d, %v; want ErrNoStatus", end.status, end.err)
 	}
 }
 

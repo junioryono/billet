@@ -9,6 +9,25 @@ import (
 	"context"
 )
 
+const countStandingEdgeTokensOf = `-- name: CountStandingEdgeTokensOf :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM edge_tokens
+ WHERE subject_id = $1 AND ended_at = '' AND expires_at > CAST($2 AS TEXT)
+`
+
+type CountStandingEdgeTokensOfParams struct {
+	SubjectID string
+	Now       string
+}
+
+// How many grants one person holds standing at @now, which bounds what one
+// signed-in person's approvals write.
+func (q *Queries) CountStandingEdgeTokensOf(ctx context.Context, arg CountStandingEdgeTokensOfParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countStandingEdgeTokensOf, arg.SubjectID, arg.Now)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const createEdgeToken = `-- name: CreateEdgeToken :exec
 
 INSERT INTO edge_tokens (token_id, access_hash, access_expires_at, refresh_hash, client_id, client_name,
@@ -71,6 +90,20 @@ DELETE FROM edge_tokens
 // Forgets grants that expired, or ended, before @before.
 func (q *Queries) DeleteEdgeTokensBefore(ctx context.Context, before string) (int64, error) {
 	result, err := q.db.ExecContext(ctx, deleteEdgeTokensBefore, before)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
+const deleteRetiredEdgeTokensOfNoGrant = `-- name: DeleteRetiredEdgeTokensOfNoGrant :execrows
+DELETE FROM edge_token_retired
+ WHERE token_id NOT IN (SELECT token_id FROM edge_tokens)
+`
+
+// Forgets the retired refresh tokens of grants already forgotten.
+func (q *Queries) DeleteRetiredEdgeTokensOfNoGrant(ctx context.Context) (int64, error) {
+	result, err := q.db.ExecContext(ctx, deleteRetiredEdgeTokensOfNoGrant)
 	if err != nil {
 		return 0, err
 	}
@@ -437,40 +470,37 @@ func (q *Queries) ReadEdgeTokenByAccess(ctx context.Context, accessHash string) 
 }
 
 const readEdgeTokenByRefresh = `-- name: ReadEdgeTokenByRefresh :one
-SELECT token_id, refresh_hash, client_id, client_name, redirect_origin, grant_type, resource, scope,
-       subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
+SELECT token_id, access_expires_at, client_id, client_name, redirect_origin, grant_type, resource,
+       scope, subject, subject_id, display_name, created_at, expires_at, ended_at, ended_reason
   FROM edge_tokens
- WHERE refresh_hash = $1 OR previous_refresh_hash = $1
- LIMIT 1
+ WHERE refresh_hash = $1
 `
 
 type ReadEdgeTokenByRefreshRow struct {
-	TokenID        string
-	RefreshHash    string
-	ClientID       string
-	ClientName     string
-	RedirectOrigin string
-	GrantType      string
-	Resource       string
-	Scope          string
-	Subject        string
-	SubjectID      string
-	DisplayName    string
-	CreatedAt      string
-	ExpiresAt      string
-	EndedAt        string
-	EndedReason    string
+	TokenID         string
+	AccessExpiresAt string
+	ClientID        string
+	ClientName      string
+	RedirectOrigin  string
+	GrantType       string
+	Resource        string
+	Scope           string
+	Subject         string
+	SubjectID       string
+	DisplayName     string
+	CreatedAt       string
+	ExpiresAt       string
+	EndedAt         string
+	EndedReason     string
 }
 
-// The grant a refresh token names, as its current refresh token or as the one the
-// last rotation replaced: the caller tells the two apart by refresh_hash, and a
-// replaced one presented again ends the grant.
-func (q *Queries) ReadEdgeTokenByRefresh(ctx context.Context, hash string) (ReadEdgeTokenByRefreshRow, error) {
-	row := q.db.QueryRowContext(ctx, readEdgeTokenByRefresh, hash)
+// The grant whose current refresh token a hash is.
+func (q *Queries) ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string) (ReadEdgeTokenByRefreshRow, error) {
+	row := q.db.QueryRowContext(ctx, readEdgeTokenByRefresh, refreshHash)
 	var i ReadEdgeTokenByRefreshRow
 	err := row.Scan(
 		&i.TokenID,
-		&i.RefreshHash,
+		&i.AccessExpiresAt,
 		&i.ClientID,
 		&i.ClientName,
 		&i.RedirectOrigin,
@@ -488,10 +518,39 @@ func (q *Queries) ReadEdgeTokenByRefresh(ctx context.Context, hash string) (Read
 	return i, err
 }
 
+const readRetiredEdgeToken = `-- name: ReadRetiredEdgeToken :one
+SELECT token_id FROM edge_token_retired WHERE refresh_hash = $1
+`
+
+// The grant a refresh token a rotation replaced belonged to: one presented again
+// ends that grant, however many rotations ago it was replaced.
+func (q *Queries) ReadRetiredEdgeToken(ctx context.Context, refreshHash string) (string, error) {
+	row := q.db.QueryRowContext(ctx, readRetiredEdgeToken, refreshHash)
+	var token_id string
+	err := row.Scan(&token_id)
+	return token_id, err
+}
+
+const retireEdgeToken = `-- name: RetireEdgeToken :exec
+INSERT INTO edge_token_retired (refresh_hash, token_id) VALUES ($1, $2)
+`
+
+type RetireEdgeTokenParams struct {
+	RefreshHash string
+	TokenID     string
+}
+
+// Keeps a replaced refresh token's hash against its grant, in the transaction that
+// replaced it.
+func (q *Queries) RetireEdgeToken(ctx context.Context, arg RetireEdgeTokenParams) error {
+	_, err := q.db.ExecContext(ctx, retireEdgeToken, arg.RefreshHash, arg.TokenID)
+	return err
+}
+
 const rotateEdgeToken = `-- name: RotateEdgeToken :execrows
 UPDATE edge_tokens
    SET access_hash = CAST($1 AS TEXT), access_expires_at = CAST($2 AS TEXT),
-       previous_refresh_hash = refresh_hash, refresh_hash = CAST($3 AS TEXT)
+       refresh_hash = CAST($3 AS TEXT)
  WHERE token_id = $4 AND refresh_hash = CAST($5 AS TEXT) AND ended_at = ''
    AND expires_at > CAST($6 AS TEXT)
 `

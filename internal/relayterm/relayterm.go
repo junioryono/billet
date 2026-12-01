@@ -133,11 +133,22 @@ func Session(stream io.ReadWriter, in io.Reader, out io.Writer, resizes <-chan [
 		}
 	}()
 
+	// THE WINDOW'S SENDER ENDS WITH THE SESSION: its channel outlives a session that
+	// a reconnecting attach follows with another, and a sender left ranging over it
+	// would take the next session's window.
+	ended := make(chan struct{})
+	defer close(ended)
+
 	if resizes != nil {
 		go func() {
-			for size := range resizes {
-				if write(relay.KindResize, relay.ResizePayload(size[0], size[1])) != nil {
+			for {
+				select {
+				case <-ended:
 					return
+				case size := <-resizes:
+					if write(relay.KindResize, relay.ResizePayload(size[0], size[1])) != nil {
+						return
+					}
 				}
 			}
 		}()

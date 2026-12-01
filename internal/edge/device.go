@@ -63,6 +63,7 @@ type deviceRequest struct {
 	lastPoll   time.Time
 	state      deviceState
 	person     webauth.Principal
+	approvedAt time.Time
 	codeHashed string
 }
 
@@ -290,7 +291,7 @@ func (s *Server) exchangeDevice(w http.ResponseWriter, r *http.Request, f url.Va
 	b.mu.Unlock()
 
 	c, _ := s.clientNamed(cliClientID)
-	s.mint(w, r, d.person, c, grantDevice, "", d.resource, webauth.ScopeWorkspaces)
+	s.mint(w, r, d.person, d.approvedAt, c, grantDevice, "", d.resource, webauth.ScopeWorkspaces)
 }
 
 // deviceGet is the page a person enters a code on.
@@ -360,7 +361,7 @@ func (s *Server) devicePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	d.state, d.person = deviceApproved, g.Principal
+	d.state, d.person, d.approvedAt = deviceApproved, g.Principal, now
 	s.opts.Log.Info("a person approved a device sign-in", "subject", g.Principal.Subject, "address", d.address)
 	s.page(w, http.StatusOK, "", donePage{Title: "Approved",
 		Words: "billet's command line is signed in as you. You can close this page."})
@@ -385,6 +386,14 @@ func (s *Server) deviceLookup(w http.ResponseWriter, g *webauth.Grant, f url.Val
 		b.guesses = map[string][]time.Time{}
 	}
 
+	// EVERY SESSION'S STALE GUESSES ARE FORGOTTEN, so sessions that came and went
+	// leave nothing behind.
+	for other, at := range b.guesses {
+		if len(at) == 0 || now.Sub(at[len(at)-1]) >= userCodeWindow {
+			delete(b.guesses, other)
+		}
+	}
+
 	recent := b.guesses[session][:0]
 	for _, at := range b.guesses[session] {
 		if now.Sub(at) < userCodeWindow {
@@ -392,6 +401,9 @@ func (s *Server) deviceLookup(w http.ResponseWriter, g *webauth.Grant, f url.Val
 		}
 	}
 	b.guesses[session] = recent
+	if len(recent) == 0 {
+		delete(b.guesses, session)
+	}
 
 	if len(recent) >= userCodeGuesses {
 		b.mu.Unlock()

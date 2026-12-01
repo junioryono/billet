@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/junioryono/billet/internal/api/apiwire"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/relayterm"
 	"github.com/junioryono/billet/internal/websocket"
@@ -98,7 +99,9 @@ func attach(ctx context.Context, env cli.Env, args []string) error {
 			}
 
 			refreshed = true
-			cl.creds.AccessExpiresAt = time.Time{}
+			if _, err := cl.refresh(ctx, cl.creds.AccessToken); err != nil {
+				return err
+			}
 		default:
 			return err
 		}
@@ -142,7 +145,9 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 
 // refusedUpgrade is an upgrade the edge, or Access, refused, in their words.
 func (c *client) refusedUpgrade(resp *http.Response, err error) error {
-	if resp == nil {
+	// NO RESPONSE, OR ONE THAT UPGRADED, is no refusal to read: the dial's own
+	// error says what went wrong.
+	if resp == nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
 		return fmt.Errorf("reach %s: %w", c.creds.Server, err)
 	}
 	defer resp.Body.Close()
@@ -161,7 +166,7 @@ func (c *client) refusedUpgrade(resp *http.Response, err error) error {
 	// NOT OFFERED: the edge's own answer, or an edge from before attach, which knows
 	// the workspace (it was just read) and no route to attach to it.
 	if e, ok := errors.AsType[*apiError](refused); ok &&
-		(e.code == "not_offered" || (e.status == http.StatusNotFound && e.message == "no such route")) {
+		(e.code == "not_offered" || (e.status == http.StatusNotFound && e.message == apiwire.NoSuchRoute)) {
 		return errNotOffered
 	}
 
@@ -183,26 +188,38 @@ func sleep(ctx context.Context, d time.Duration) bool {
 // inputPump is the one reader of what the person types, for every session of one
 // attach: a terminal's read cannot be interrupted, so a session that ended would
 // otherwise keep a reader that takes the next keystroke from the one that follows.
+// What it reads waits in one queue, in order, for whichever session reads next.
 type inputPump struct {
-	chunks chan []byte
-
-	mu   sync.Mutex
-	left []byte
+	mu     sync.Mutex
+	queue  [][]byte
+	closed bool
+	// ready is signalled when the queue gains a chunk or the input ends.
+	ready chan struct{}
 }
 
 func newInputPump(in io.Reader) *inputPump {
-	p := &inputPump{chunks: make(chan []byte)}
+	p := &inputPump{ready: make(chan struct{}, 1)}
 
 	go func() {
-		defer close(p.chunks)
-
 		for {
 			buf := make([]byte, 4096)
 
 			n, err := in.Read(buf)
+
+			p.mu.Lock()
 			if n > 0 {
-				p.chunks <- buf[:n]
+				p.queue = append(p.queue, buf[:n])
 			}
+			if err != nil {
+				p.closed = true
+			}
+			p.mu.Unlock()
+
+			select {
+			case p.ready <- struct{}{}:
+			default:
+			}
+
 			if err != nil {
 				return
 			}
@@ -217,7 +234,6 @@ type pumpReader struct {
 	p    *inputPump
 	done chan struct{}
 	once sync.Once
-	rest []byte
 }
 
 func (p *inputPump) session() *pumpReader {
@@ -226,39 +242,39 @@ func (p *inputPump) session() *pumpReader {
 
 func (r *pumpReader) end() { r.once.Do(func() { close(r.done) }) }
 
+// Read takes from the front of the queue, never once its session has ended, so
+// what one session left unread is the next one's, in the order it was typed.
 func (r *pumpReader) Read(b []byte) (int, error) {
-	if len(r.rest) == 0 {
-		r.p.mu.Lock()
-		r.rest, r.p.left = r.p.left, nil
-		r.p.mu.Unlock()
-	}
-
-	if len(r.rest) == 0 {
+	for {
 		select {
 		case <-r.done:
 			return 0, io.EOF
-		case chunk, ok := <-r.p.chunks:
-			if !ok {
-				return 0, io.EOF
+		default:
+		}
+
+		r.p.mu.Lock()
+		if len(r.p.queue) > 0 {
+			n := copy(b, r.p.queue[0])
+			if n == len(r.p.queue[0]) {
+				r.p.queue = r.p.queue[1:]
+			} else {
+				r.p.queue[0] = r.p.queue[0][n:]
 			}
+			r.p.mu.Unlock()
 
-			// A KEYSTROKE TAKEN AS ITS SESSION ENDED is kept for the next one.
-			select {
-			case <-r.done:
-				r.p.mu.Lock()
-				r.p.left = append(r.p.left, chunk...)
-				r.p.mu.Unlock()
+			return n, nil
+		}
+		closed := r.p.closed
+		r.p.mu.Unlock()
 
-				return 0, io.EOF
-			default:
-			}
+		if closed {
+			return 0, io.EOF
+		}
 
-			r.rest = chunk
+		select {
+		case <-r.done:
+			return 0, io.EOF
+		case <-r.p.ready:
 		}
 	}
-
-	n := copy(b, r.rest)
-	r.rest = r.rest[n:]
-
-	return n, nil
 }

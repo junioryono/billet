@@ -102,11 +102,13 @@ $ billet sessions revoke 7c1e09ab                       # one token, by its id
 $ billet sessions revoke --subject octocat --issuer github   # every session and token of a person
 ```
 
-GitHub ending a person's session (their GitHub token refused, or no served repository left) ends their tokens too. Signing a browser out does not: it ends that browser's session alone.
+GitHub ending a person's session (their GitHub token refused, or no served repository left) ends their tokens too, and an approval of theirs still waiting to be exchanged. Behind a proxy on the same host, every device sign-in comes from the proxy's address, so the eight a single address may hold at once are the whole deployment's, and the confirmation page names the proxy's address. Signing a browser out does not: it ends that browser's session alone.
 
 ### Adding the endpoint to an MCP client
 
 Give the client the address `https://<your edge>/mcp`. A client that supports MCP's authorisation (a hosted assistant's custom connector, an agent's MCP configuration) finds the authorisation server from the first 401, registers itself, and sends you to the consent page, where you sign in with GitHub if you have not and approve it. The page names the client as it named itself, which anybody can claim, and the origin the approval is sent to, which is what to check.
+
+A client that registers itself is shown on the consent page by the name it gave and the origin its approval goes to; a redirect to an IPv6 literal is refused (use `127.0.0.1` for loopback). A request with anything wrong is refused on a page, never sent back to the client, so the edge is no open redirector.
 
 A hosted assistant connects from its own cloud, so it must reach these routes: `/mcp`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/token` and `/oauth/revoke`. `/oauth/authorize` and sign-in are reached by your own browser. An edge kept private (below) exposes exactly those six routes through its proxy, or admits the assistant's published address ranges for them.
 

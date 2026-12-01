@@ -139,8 +139,8 @@ func Generate(d Document) ([]byte, error) {
 
 		// SEVERAL METHODS ON ONE PATH share its item: a second route on a pattern
 		// adds its method, and one method named twice is refused.
-		item, _ := paths[r.Pattern].(map[string]any)
-		if item == nil {
+		item, ok := paths[r.Pattern].(map[string]any)
+		if !ok {
 			item = map[string]any{}
 			paths[r.Pattern] = item
 		}

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/workspace"
 )
 
@@ -142,6 +144,9 @@ func TestAGrantIsRefusedWhatItMayNotKeep(t *testing.T) {
 			t.Errorf("%s was written", name)
 		}
 	}
+	if got, err := a.EdgeTokens(t.Context(), now, 10); err != nil || len(got) != 0 {
+		t.Errorf("refused grants left %d rows, %v", len(got), err)
+	}
 }
 
 // insertWorkspaceRow writes a workspace row as a ledger holds one, owner by login
@@ -168,10 +173,6 @@ func TestAPersonsWorkspacesAreReadByTheirID(t *testing.T) {
 	now := time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 
-	if got, err := a.WorkspacesOfOwner(t.Context(), 0, true, 10); err != nil || len(got) != 0 {
-		t.Errorf("owner id 0 lists %v, %v", got, err)
-	}
-
 	insertWorkspaceRow(t, a, "11111111111111111111111111111111", "octocat", 1001, workspace.StateRunning)
 	insertWorkspaceRow(t, a, "22222222222222222222222222222222", "octocat", 0, workspace.StateRunning)
 	insertWorkspaceRow(t, a, "33333333333333333333333333333333", "hubot", 2002, workspace.StateRunning)
@@ -184,5 +185,25 @@ func TestAPersonsWorkspacesAreReadByTheirID(t *testing.T) {
 	all, err := a.WorkspacesOfOwner(t.Context(), 1001, true, 10)
 	if err != nil || len(all) != 2 {
 		t.Errorf("user 1001's workspaces, ended included: %v, %v", all, err)
+	}
+
+	// A ROW FROM BEFORE THE IDS IS NOBODY'S, asked either way: through the allocator,
+	// and through the statement itself.
+	if got, err := a.WorkspacesOfOwner(t.Context(), 0, true, 10); err != nil || len(got) != 0 {
+		t.Errorf("owner id 0 lists %v, %v", got, err)
+	}
+	if err := a.db.View(t.Context(), func(q querier) error {
+		rows, err := state.ReadQueries(q).ListWorkspacesOfOwner(t.Context(), ledgerdb.ListWorkspacesOfOwnerParams{
+			OwnerID: 0, IncludeEnded: 1, MaxRows: 10})
+		if err != nil {
+			return err
+		}
+		if len(rows) != 0 {
+			t.Errorf("the statement lists owner id 0's rows: %d", len(rows))
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

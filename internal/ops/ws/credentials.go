@@ -164,7 +164,7 @@ func lockCredentials(dir string) (func(), error) {
 		return nil, fmt.Errorf("make %s: %w", dir, err)
 	}
 
-	f, err := os.OpenFile(filepath.Join(dir, credentialsFile+".lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, credentialsFile+".lock"), os.O_CREATE|os.O_RDWR, 0o600) //nolint:gosec // G703: the person's own configuration directory, from their own environment
 	if err != nil {
 		return nil, fmt.Errorf("open the sign-in's lock: %w", err)
 	}

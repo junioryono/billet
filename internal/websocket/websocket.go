@@ -58,7 +58,8 @@ func Dial(ctx context.Context, url, subprotocol string, header http.Header, clie
 	if conn.Subprotocol() != subprotocol {
 		_ = conn.Close(ws.StatusProtocolError, "the server did not take the subprotocol offered")
 
-		return nil, resp, errors.New("websocket: the server did not take the subprotocol offered")
+		// NO RESPONSE: the upgrade happened, and there is no refusal for a caller to read.
+		return nil, nil, errors.New("websocket: the server did not take the subprotocol offered")
 	}
 
 	// THE STREAM OUTLIVES DIAL'S CONTEXT: a caller ends it by closing it.

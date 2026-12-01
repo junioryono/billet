@@ -103,7 +103,10 @@ func (b *browser) post(path string, form url.Values, cookies ...*http.Cookie) re
 		b.t.Fatalf("POST %s: %v", path, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		b.t.Fatalf("read POST %s: %v", path, err)
+	}
 
 	return reply{StatusCode: resp.StatusCode, Header: resp.Header, Body: body, cookies: resp.Cookies()}
 }
@@ -228,8 +231,13 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 		t.Fatalf("the browser returning to the command: %v", err)
 	}
 	_ = resp.Body.Close()
-	if err := <-loginDone; err != nil {
-		t.Fatalf("login: %v\n%s", err, out)
+	select {
+	case err := <-loginDone:
+		if err != nil {
+			t.Fatalf("login: %v\n%s", err, out)
+		}
+	case <-time.After(time.Minute):
+		t.Fatalf("login did not end after its approval:\n%s", out)
 	}
 
 	printed, err := wsRun(t, env, "new", "--repository", "acme/test", "--name", "from-the-cli", "--wait",
@@ -276,10 +284,17 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 		t.Fatalf("hubot's sign-in: %d", status)
 	}
 	hubot := o.mcpSession(t, o.mcpToken(t, b, theirs))
-	if res := callTool(t, hubot, "get_workspace", map[string]any{"id": created.ID}); !res.IsError {
+	var theirList api.WorkspaceList
+	structuredInto(t, callTool(t, hubot, "list_workspaces", nil), &theirList)
+	if len(theirList.Workspaces) != 0 {
+		t.Errorf("another person lists %d workspaces, octocat's among them", len(theirList.Workspaces))
+	}
+	if res := callTool(t, hubot, "get_workspace", map[string]any{"id": created.ID}); !res.IsError ||
+		!strings.Contains(toolText(res), "no such workspace") {
 		t.Errorf("another person opened octocat's workspace: %+v", res)
 	}
-	if res := callTool(t, hubot, "remove_workspace", map[string]any{"id": other.ID}); !res.IsError {
+	if res := callTool(t, hubot, "remove_workspace", map[string]any{"id": other.ID}); !res.IsError ||
+		!strings.Contains(toolText(res), "no such workspace") {
 		t.Errorf("another person removed octocat's workspace: %+v", res)
 	}
 
@@ -306,8 +321,9 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 			}
 		}
 	}
-	if _, err := mcp.CallTool(t.Context(), &sdk.CallToolParams{Name: "list_workspaces"}); err == nil {
-		t.Error("a revoked token's call was answered")
+	if _, err := mcp.CallTool(t.Context(), &sdk.CallToolParams{Name: "list_workspaces"}); err == nil ||
+		!strings.Contains(err.Error(), "401") && !strings.Contains(strings.ToLower(err.Error()), "unauthorized") {
+		t.Errorf("a revoked token's call answered %v; want the edge's 401", err)
 	}
 }
 
@@ -410,4 +426,16 @@ func structuredInto(t *testing.T, res *sdk.CallToolResult, into any) {
 	if err != nil || json.Unmarshal(body, into) != nil {
 		t.Fatalf("the structured content is %v", res.StructuredContent)
 	}
+}
+
+// toolText is a tool result's text.
+func toolText(res *sdk.CallToolResult) string {
+	var b strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(*sdk.TextContent); ok {
+			b.WriteString(tc.Text)
+		}
+	}
+
+	return b.String()
 }

@@ -38,29 +38,6 @@
         ],
         "type": "object"
       },
-      "api.CreateWorkspaceRequest": {
-        "additionalProperties": false,
-        "description": "CreateWorkspaceRequest asks for a workspace.",
-        "properties": {
-          "golden": {
-            "description": "Golden is the golden to restore from; empty is the newest published golden of the repository.",
-            "type": "string"
-          },
-          "name": {
-            "description": "Name is a lowercase DNS label, unique among the owner's open workspaces.",
-            "type": "string"
-          },
-          "repository": {
-            "description": "Repository is owner/name, a repository the deployment serves and its owner's workspaces App reaches.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "name",
-          "repository"
-        ],
-        "type": "object"
-      },
       "api.ErrorBody": {
         "additionalProperties": false,
         "description": "ErrorBody is what was refused and why. Code is one word a program reads; Message is billet's own words for a person, and never quotes what a request, GitHub or a guest wrote.",
@@ -88,23 +65,6 @@
         },
         "required": [
           "error"
-        ],
-        "type": "object"
-      },
-      "api.ForkWorkspaceRequest": {
-        "additionalProperties": false,
-        "description": "ForkWorkspaceRequest asks for a fork of a running workspace.",
-        "properties": {
-          "branch": {
-            "description": "Branch is the fork's new branch; empty is billet/\u003cname\u003e.",
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          }
-        },
-        "required": [
-          "name"
         ],
         "type": "object"
       },
@@ -350,13 +310,53 @@
         ],
         "type": "object"
       },
-      "api.WorkspaceList": {
+      "apiwire.CreateWorkspaceRequest": {
+        "additionalProperties": false,
+        "description": "CreateWorkspaceRequest asks for a workspace.",
+        "properties": {
+          "golden": {
+            "description": "Golden is the golden to restore from; empty is the newest published golden of the repository.",
+            "type": "string"
+          },
+          "name": {
+            "description": "Name is a lowercase DNS label, unique among the owner's open workspaces.",
+            "type": "string"
+          },
+          "repository": {
+            "description": "Repository is owner/name, a repository the deployment serves and its owner's workspaces App reaches.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "repository"
+        ],
+        "type": "object"
+      },
+      "apiwire.ForkWorkspaceRequest": {
+        "additionalProperties": false,
+        "description": "ForkWorkspaceRequest asks for a fork of a running workspace.",
+        "properties": {
+          "branch": {
+            "description": "Branch is the fork's new branch; empty is billet/\u003cname\u003e.",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "apiwire.WorkspaceList": {
         "additionalProperties": false,
         "description": "WorkspaceList is one person's workspaces.",
         "properties": {
           "workspaces": {
             "items": {
-              "$ref": "#/components/schemas/api.WorkspaceResponse"
+              "$ref": "#/components/schemas/apiwire.WorkspaceResponse"
             },
             "type": [
               "array",
@@ -369,7 +369,7 @@
         ],
         "type": "object"
       },
-      "api.WorkspaceResponse": {
+      "apiwire.WorkspaceResponse": {
         "additionalProperties": false,
         "description": "WorkspaceResponse is a workspace as its owner is shown it. Every empty string is \"not recorded\"; the times are the ledger's, RFC 3339 in UTC. Where it runs (its host, its volume, its compute leases) is the operator's and is not shown.",
         "properties": {
@@ -3025,7 +3025,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.WorkspaceList"
+                  "$ref": "#/components/schemas/apiwire.WorkspaceList"
                 }
               }
             },
@@ -3090,7 +3090,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/api.CreateWorkspaceRequest"
+                "$ref": "#/components/schemas/apiwire.CreateWorkspaceRequest"
               }
             }
           },
@@ -3101,7 +3101,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.WorkspaceResponse"
+                  "$ref": "#/components/schemas/apiwire.WorkspaceResponse"
                 }
               }
             },
@@ -3189,7 +3189,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.WorkspaceResponse"
+                  "$ref": "#/components/schemas/apiwire.WorkspaceResponse"
                 }
               }
             },
@@ -3285,7 +3285,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.WorkspaceResponse"
+                  "$ref": "#/components/schemas/apiwire.WorkspaceResponse"
                 }
               }
             },
@@ -3372,7 +3372,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/api.ForkWorkspaceRequest"
+                "$ref": "#/components/schemas/apiwire.ForkWorkspaceRequest"
               }
             }
           },
@@ -3383,7 +3383,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.WorkspaceResponse"
+                  "$ref": "#/components/schemas/apiwire.WorkspaceResponse"
                 }
               }
             },
@@ -3481,7 +3481,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.WorkspaceResponse"
+                  "$ref": "#/components/schemas/apiwire.WorkspaceResponse"
                 }
               }
             },
@@ -3579,7 +3579,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/api.WorkspaceResponse"
+                  "$ref": "#/components/schemas/apiwire.WorkspaceResponse"
                 }
               }
             },

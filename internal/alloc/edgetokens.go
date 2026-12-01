@@ -189,7 +189,7 @@ func (a *Allocator) EdgeToken(ctx context.Context, id string) (EdgeToken, error)
 
 // EdgeTokenByRefresh reads the grant a refresh token's SHA-256 names, and whether
 // it is the grant's current refresh token: false is one a rotation replaced,
-// presented again.
+// presented again, however many rotations ago.
 func (a *Allocator) EdgeTokenByRefresh(ctx context.Context, refreshHash string) (EdgeToken, bool, error) {
 	if !edgeSessionHash.MatchString(refreshHash) {
 		return EdgeToken{}, false, ErrEdgeTokenNotFound
@@ -201,25 +201,59 @@ func (a *Allocator) EdgeTokenByRefresh(ctx context.Context, refreshHash string) 
 	)
 
 	err := a.db.View(ctx, func(q querier) error {
-		r, err := state.ReadQueries(q).ReadEdgeTokenByRefresh(ctx, refreshHash)
+		rq := state.ReadQueries(q)
+
+		r, err := rq.ReadEdgeTokenByRefresh(ctx, refreshHash)
+		switch {
+		case err == nil:
+			current, out = true, edgeTokenFrom(ledgerdb.ReadEdgeTokenRow(r))
+
+			return nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return fmt.Errorf("alloc: read a token: %w", err)
+		}
+
+		id, err := rq.ReadRetiredEdgeToken(ctx, refreshHash)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			return ErrEdgeTokenNotFound
 		case err != nil:
-			return fmt.Errorf("alloc: read a token: %w", err)
+			return fmt.Errorf("alloc: read a retired token: %w", err)
 		}
 
-		current = r.RefreshHash == refreshHash
-		out = EdgeToken{ID: r.TokenID, ClientID: r.ClientID, ClientName: r.ClientName,
-			RedirectOrigin: r.RedirectOrigin, GrantType: r.GrantType, Resource: r.Resource, Scope: r.Scope,
-			Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName,
-			CreatedAt: parseStamp(r.CreatedAt), ExpiresAt: parseStamp(r.ExpiresAt), EndedAt: endedStamp(r.EndedAt),
-			EndedReason: EdgeTokenEnd(r.EndedReason)}
+		row, err := rq.ReadEdgeToken(ctx, id)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrEdgeTokenNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read token %s: %w", id, err)
+		}
+
+		out = edgeTokenFrom(row)
 
 		return nil
 	})
 
 	return out, current, err
+}
+
+// StandingEdgeTokensOf is how many grants one person holds standing at now.
+func (a *Allocator) StandingEdgeTokensOf(ctx context.Context, subjectID string, now time.Time) (int64, error) {
+	var n int64
+
+	err := a.db.View(ctx, func(q querier) error {
+		count, err := state.ReadQueries(q).CountStandingEdgeTokensOf(ctx, ledgerdb.CountStandingEdgeTokensOfParams{
+			SubjectID: subjectID, Now: ts(now),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: count the tokens of GitHub user %s: %w", subjectID, err)
+		}
+		n = count
+
+		return nil
+	})
+
+	return n, err
 }
 
 func edgeTokenFrom(r ledgerdb.ReadEdgeTokenRow) EdgeToken {
@@ -256,7 +290,9 @@ func (a *Allocator) RotateEdgeToken(ctx context.Context, id, presentedHash strin
 	var rotated int64
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		n, err := state.WriteQueries(tx).RotateEdgeToken(ctx, ledgerdb.RotateEdgeTokenParams{
+		q := state.WriteQueries(tx)
+
+		n, err := q.RotateEdgeToken(ctx, ledgerdb.RotateEdgeTokenParams{
 			AccessHash: r.AccessHash, AccessExpiresAt: ts(r.AccessExpiresAt), RefreshHash: r.RefreshHash,
 			TokenID: id, Presented: presentedHash, Now: ts(now),
 		})
@@ -264,6 +300,15 @@ func (a *Allocator) RotateEdgeToken(ctx context.Context, id, presentedHash strin
 			return fmt.Errorf("alloc: rotate token %s: %w", id, err)
 		}
 		rotated = n
+
+		// THE REPLACED REFRESH TOKEN IS KEPT, in the same transaction, so a client
+		// presenting it again, however many rotations later, ends the grant.
+		if n > 0 {
+			if err := q.RetireEdgeToken(ctx, ledgerdb.RetireEdgeTokenParams{RefreshHash: presentedHash,
+				TokenID: id}); err != nil {
+				return fmt.Errorf("alloc: retire token %s's refresh token: %w", id, err)
+			}
+		}
 
 		return nil
 	})
@@ -454,11 +499,17 @@ func (a *Allocator) ForgetEdgeTokensBefore(ctx context.Context, before time.Time
 	var forgot int64
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		n, err := state.WriteQueries(tx).DeleteEdgeTokensBefore(ctx, ts(before))
+		q := state.WriteQueries(tx)
+
+		n, err := q.DeleteEdgeTokensBefore(ctx, ts(before))
 		if err != nil {
 			return fmt.Errorf("alloc: forget the tokens that ended before %s: %w", ts(before), err)
 		}
 		forgot = n
+
+		if _, err := q.DeleteRetiredEdgeTokensOfNoGrant(ctx); err != nil {
+			return fmt.Errorf("alloc: forget the retired tokens of forgotten grants: %w", err)
+		}
 
 		return nil
 	})

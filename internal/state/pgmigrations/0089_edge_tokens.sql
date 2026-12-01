@@ -11,7 +11,6 @@ CREATE TABLE edge_tokens (
     access_hash text NOT NULL UNIQUE,
     access_expires_at text NOT NULL,
     refresh_hash text NOT NULL UNIQUE,
-    previous_refresh_hash text NOT NULL DEFAULT '',
     client_id text NOT NULL,
     client_name text NOT NULL DEFAULT '',
     redirect_origin text NOT NULL DEFAULT '',
@@ -39,6 +38,12 @@ CREATE INDEX edge_tokens_expires_idx ON edge_tokens(expires_at);
 -- +billet:end
 
 -- +billet:statement
-CREATE INDEX edge_tokens_previous_refresh_idx ON edge_tokens(previous_refresh_hash)
-    WHERE previous_refresh_hash <> '';
+CREATE TABLE edge_token_retired (
+    refresh_hash text PRIMARY KEY NOT NULL,
+    token_id text NOT NULL
+);
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX edge_token_retired_token_idx ON edge_token_retired(token_id);
 -- +billet:end

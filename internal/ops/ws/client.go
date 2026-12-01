@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/regularfile"
 	"github.com/junioryono/billet/internal/webauth"
@@ -245,6 +244,14 @@ func (c *client) token(ctx context.Context) (webauth.Secret, error) {
 		return c.creds.AccessToken, nil
 	}
 
+	return c.refresh(ctx, "")
+}
+
+// refresh replaces the access token under the sign-in's lock. rejected, when set,
+// is a token the edge refused although it had not expired (an attach whose
+// authorisation ended): it is refreshed whatever its expiry says, unless another
+// command already replaced it, whose token is then used.
+func (c *client) refresh(ctx context.Context, rejected webauth.Secret) (webauth.Secret, error) {
 	unlock, err := lockCredentials(c.dir)
 	if err != nil {
 		return "", err
@@ -260,7 +267,8 @@ func (c *client) token(ctx context.Context) (webauth.Secret, error) {
 	}
 	c.creds = fresh
 
-	if c.now().Add(refreshAhead).Before(c.creds.AccessExpiresAt) {
+	replaced := !rejected.Empty() && c.creds.AccessToken.Reveal() != rejected.Reveal()
+	if replaced || (rejected.Empty() && c.now().Add(refreshAhead).Before(c.creds.AccessExpiresAt)) {
 		return c.creds.AccessToken, nil
 	}
 
@@ -270,8 +278,15 @@ func (c *client) token(ctx context.Context) (webauth.Secret, error) {
 	if err != nil {
 		return "", err
 	}
-	if a.Error != "" {
+
+	// ONLY THE CONTROL PLANE'S REFUSAL ENDS THE SIGN-IN: anything else (it could not
+	// answer just now) is could-not-tell, and the sign-in is kept to try again.
+	switch a.Error {
+	case "":
+	case "invalid_grant", "invalid_client", "unauthorized_client":
 		return "", fmt.Errorf("the sign-in has ended (%s); run `billet ws login` again", a.Error)
+	default:
+		return "", fmt.Errorf("the control plane could not refresh the sign-in just now (%s); try again", a.Error)
 	}
 
 	c.creds.AccessToken, c.creds.RefreshToken = webauth.Secret(a.AccessToken), webauth.Secret(a.RefreshToken)
@@ -343,6 +358,15 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 	return nil
 }
 
+// errorBody is the edge's refusal as the API documents it (api.ErrorResponse):
+// read here by its shape, so the command line links nothing of the server.
+type errorBody struct {
+	Error struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
 // apiError is a refusal the edge answered, in its words.
 type apiError struct {
 	status        int
@@ -360,7 +384,7 @@ func (e *apiError) Error() string {
 // refusalFrom is an answer that is not a success: the edge's error body, or its
 // status alone when the body is not one.
 func refusalFrom(status int, raw []byte) error {
-	var body api.ErrorResponse
+	var body errorBody
 	if json.Unmarshal(raw, &body) != nil || body.Error.Message == "" {
 		return &apiError{status: status, code: "", message: fmt.Sprintf("the control plane answered %d %s", status,
 			http.StatusText(status))}

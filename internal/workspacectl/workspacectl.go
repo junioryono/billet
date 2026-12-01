@@ -193,6 +193,10 @@ type CreateRequest struct {
 	OwnerID int64
 }
 
+// ErrNoGolden is a create that names no golden, of a repository with none
+// published.
+var ErrNoGolden = errors.New("workspacectl: no golden of the repository is published")
+
 // ErrNotTheOwner is a create whose owner's login GitHub resolves to somebody other
 // than the person who asked.
 var ErrNotTheOwner = errors.New("workspacectl: the owner's login names another GitHub user than the one asking")
@@ -225,6 +229,16 @@ func (c *Requests) Create(ctx context.Context, req CreateRequest) (workspace.Wor
 
 	if req.OwnerID > 0 && proved.User != req.OwnerID {
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNotTheOwner)
+	}
+
+	// THE GOLDEN IS CHOSEN ONLY ONCE THE OWNER IS PROVED, so which repositories have
+	// one is told only to somebody who may write to them.
+	if req.GoldenID == "" {
+		golden, err := c.newestGolden(ctx, req.Repository, proved.Repository)
+		if err != nil {
+			return workspace.Workspace{}, err
+		}
+		req.GoldenID = golden
 	}
 
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
@@ -270,6 +284,42 @@ func (c *Requests) Fork(ctx context.Context, sourceID, name, branch, by string) 
 	ws, _, _, err := c.alloc.ForkWorkspace(ctx, sourceID, name, branch, by, c.cfg.MaxPerOwner, proved)
 
 	return ws, err
+}
+
+// newestGolden is the most recently published golden built for repository, by
+// GitHub's id for it.
+func (c *Requests) newestGolden(ctx context.Context, repository string, repositoryID int64) (string, error) {
+	published, err := c.alloc.PublishedGoldens(ctx)
+	if err != nil {
+		return "", err
+	}
+
+	var (
+		newest string
+		at     time.Time
+	)
+
+	for i := range published {
+		g := &published[i]
+		if g.RepositoryID != repositoryID || !strings.EqualFold(g.Scope, repository) {
+			continue
+		}
+
+		when, err := time.Parse(time.RFC3339Nano, g.PublishedAt)
+		if err != nil {
+			continue
+		}
+
+		if newest == "" || when.After(at) {
+			newest, at = g.ID, when
+		}
+	}
+
+	if newest == "" {
+		return "", fmt.Errorf("%w: %w: %s", alloc.ErrWorkspaceRefused, ErrNoGolden, repository)
+	}
+
+	return newest, nil
 }
 
 // Request records an explicit request that names a workspace.

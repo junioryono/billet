@@ -19,6 +19,7 @@ const Committed = "internal/api/openapi.json"
 // repository: their doc comments are the document's descriptions.
 var sources = map[string]string{
 	"github.com/junioryono/billet/internal/api":         "internal/api",
+	"github.com/junioryono/billet/internal/api/apiwire": "internal/api/apiwire",
 	"github.com/junioryono/billet/internal/jobrecord":   "internal/jobrecord",
 	"github.com/junioryono/billet/internal/lease":       "internal/lease",
 	"github.com/junioryono/billet/internal/guestreport": "internal/guestreport",

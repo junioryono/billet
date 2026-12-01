@@ -9,11 +9,13 @@
 --
 -- ONLY HASHES OF WHAT THE CLIENT HOLDS, as edge_sessions keeps (migration 87):
 -- access_hash and refresh_hash are the SHA-256 of the tokens, so a copy of the
--- ledger authorises nobody. previous_refresh_hash is the refresh token the last
--- rotation replaced: a client presenting it again is either replaying a stolen
--- token or racing its own refresh, and the grant is ended rather than guessed
--- about. token_id is the public name an operator lists and revokes by. Nothing
--- of the person's GitHub credential is here, and a token needs none: what it
+-- ledger authorises nobody. edge_token_retired keeps the hash of every refresh
+-- token a rotation replaced, against its grant: a client presenting any of them
+-- again is either replaying a stolen token or racing its own refresh, however
+-- many rotations ago, and the grant is ended rather than guessed about. Its rows
+-- go with their grant. token_id is the public name an operator lists and revokes
+-- by. Nothing of the person's GitHub credential is here, and a token needs none:
+-- what it
 -- authorises (the person's own workspaces) is decided by GitHub's ids, proved
 -- through the workspaces App when anything new is granted.
 --
@@ -22,8 +24,8 @@
 -- Go rather than by a CHECK, for the reason migration 35 gives.
 --
 -- The partial index serves the edge's watch for grants ended since it last looked,
--- which ends whatever requests they authorised; the others serve the retention
--- sweep and the refresh path's reuse check.
+-- which ends whatever requests they authorised; the other serves the retention
+-- sweep, and the retired table's serves forgetting a grant's retired tokens.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
@@ -34,7 +36,6 @@ CREATE TABLE edge_tokens (
     access_hash TEXT NOT NULL UNIQUE,
     access_expires_at TEXT NOT NULL,
     refresh_hash TEXT NOT NULL UNIQUE,
-    previous_refresh_hash TEXT NOT NULL DEFAULT '',
     client_id TEXT NOT NULL,
     client_name TEXT NOT NULL DEFAULT '',
     redirect_origin TEXT NOT NULL DEFAULT '',
@@ -62,6 +63,12 @@ CREATE INDEX edge_tokens_expires_idx ON edge_tokens(expires_at)
 -- +billet:end
 
 -- +billet:statement
-CREATE INDEX edge_tokens_previous_refresh_idx ON edge_tokens(previous_refresh_hash)
-    WHERE previous_refresh_hash <> ''
+CREATE TABLE edge_token_retired (
+    refresh_hash TEXT PRIMARY KEY NOT NULL,
+    token_id TEXT NOT NULL
+) STRICT
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX edge_token_retired_token_idx ON edge_token_retired(token_id)
 -- +billet:end
