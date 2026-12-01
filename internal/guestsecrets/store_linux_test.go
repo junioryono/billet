@@ -200,15 +200,18 @@ func TestAFileIsALinkPlacedOnlyWhereNothingElseStands(t *testing.T) {
 func TestALinkIsNeverPlacedThroughALink(t *testing.T) {
 	t.Parallel()
 
-	for name, target := range map[string]func(s *Store) string{
-		"out of the root": func(*Store) string { return t.TempDir() },
-		"within the root": func(s *Store) string { return filepath.Join(s.Home, "hooks") },
+	// Each case is where the link's target is and what the link says: an absolute path
+	// out of the root, and a relative one that stays in it, which RESOLVE_BENEATH alone
+	// would follow.
+	for name, link := range map[string]func(s *Store) (string, string){
+		"out of the root": func(*Store) (string, string) { dir := t.TempDir(); return dir, dir },
+		"within the root": func(s *Store) (string, string) { return filepath.Join(s.Home, "hooks"), "../hooks" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
 			s, _ := testStore(t)
-			elsewhere := target(s)
+			elsewhere, says := link(s)
 
 			for _, d := range []string{elsewhere, filepath.Join(s.Home, ".billet")} {
 				if err := os.MkdirAll(d, 0o755); err != nil {
@@ -216,7 +219,7 @@ func TestALinkIsNeverPlacedThroughALink(t *testing.T) {
 				}
 			}
 
-			if err := os.Symlink(elsewhere, filepath.Join(s.Home, ".billet/secrets")); err != nil {
+			if err := os.Symlink(says, filepath.Join(s.Home, ".billet/secrets")); err != nil {
 				t.Fatal(err)
 			}
 
