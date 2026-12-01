@@ -1239,3 +1239,24 @@ func CheckRestoreTarget(identityDir, keyArchive string) error {
 
 	return disjoint(identityDir, resolved, "the key archive the restore brings", []string{keyArchive})
 }
+
+// SealingDeployment is the deployment whose identity directory holds cfg's keys,
+// peeked and never minted: a command that seals or reads keys does not commission
+// a host.
+func SealingDeployment(cfg *config.Config) (string, error) {
+	if cfg.Server == nil {
+		return "", errors.New("sealing keys are the control plane's, and this config has no server section")
+	}
+
+	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
+	if err != nil {
+		return "", err
+	}
+
+	if !found {
+		return "", fmt.Errorf("%s holds no deployment identity yet; a control plane mints one the first time it starts",
+			cfg.Server.IdentityDir)
+	}
+
+	return deployment, nil
+}
