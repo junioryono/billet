@@ -48,7 +48,7 @@ func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, er
 	go func() {
 		defer guest.Close()
 
-		_ = guestsecrets.Receive(guest, func(s guestsecrets.Set) guestsecrets.Answer {
+		if err := guestsecrets.Receive(guest, func(s guestsecrets.Set) guestsecrets.Answer {
 			told := false
 
 			if f.vmm != nil {
@@ -79,10 +79,20 @@ func (f *fakeReceiver) dial(_ context.Context, _ string) (io.ReadWriteCloser, er
 			}
 
 			return guestsecrets.Answer{Outcome: guestsecrets.Applied}
-		})
+		}); err != nil {
+			return
+		}
 	}()
 
 	return node, nil
+}
+
+// dialled is how many times the receiver was dialled.
+func (f *fakeReceiver) dialled() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.dials
 }
 
 // secretsHarness is a checkout harness whose guests' receivers are r, and whose launches
@@ -226,8 +236,8 @@ func TestAGuestThatRunsNoReceiverIsPushedNothing(t *testing.T) {
 		t.Errorf("a set to an older golden = %+v, %v; want NotReceived", out, err)
 	}
 
-	if r.dials != 0 {
-		t.Errorf("a guest that runs no receiver was dialled %d times", r.dials)
+	if n := r.dialled(); n != 0 {
+		t.Errorf("a guest that runs no receiver was dialled %d times", n)
 	}
 }
 
@@ -236,11 +246,14 @@ func TestAGuestThatRunsNoReceiverIsPushedNothing(t *testing.T) {
 func TestASetReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 	t.Parallel()
 
-	for name, change := range map[string]func(*resources){
-		"never recorded proved":          func(res *resources) { res.Unique = nil },
-		"never recorded released":        func(res *resources) { res.Released = false },
-		"recorded for another workspace": func(res *resources) { res.Workspace.WorkspaceID = strings.Repeat("e", 32) },
-		"a browser session's":            func(res *resources) { res.Browser = "session" },
+	for name, c := range map[string]struct {
+		change func(*resources)
+		says   string
+	}{
+		"never recorded proved":          {func(res *resources) { res.Unique = nil }, "never recorded proved unique"},
+		"never recorded released":        {func(res *resources) { res.Released = false }, "never recorded proved unique"},
+		"recorded for another workspace": {func(res *resources) { res.Workspace.WorkspaceID = strings.Repeat("e", 32) }, "not recorded as workspace"},
+		"a browser session's":            {func(res *resources) { res.Browser = "session" }, "only a workspace is given"},
 	} {
 		h, r, launch := secretsHarness(t)
 
@@ -255,18 +268,18 @@ func TestASetReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		change(&res)
+		c.change(&res)
 
 		if err := h.p.writeResources(j, res); err != nil {
 			t.Fatal(err)
 		}
 
 		_, err = h.p.DeliverWorkspaceSecrets(t.Context(), theInstance, theWorkspaceID, aSecretSet(2))
-		if err == nil || strings.Contains(err.Error(), deliveredValue) {
-			t.Errorf("a fork %s was handed a set: %v", name, err)
+		if err == nil || !strings.Contains(err.Error(), c.says) || strings.Contains(err.Error(), deliveredValue) {
+			t.Errorf("a fork %s was handed a set: %v, want it refused saying %q", name, err, c.says)
 		}
 
-		if r.dials != 0 {
+		if r.dialled() != 0 {
 			t.Errorf("the receiver of a fork %s was dialled", name)
 		}
 	}
@@ -308,8 +321,8 @@ func TestAnUnansweredPushLeavesTheForkRunningAndAsksAgain(t *testing.T) {
 		t.Fatalf("the start asked again: %v", err)
 	}
 
-	if r.dials != 2 {
-		t.Errorf("the receiver was dialled %d times, want once a start", r.dials)
+	if n := r.dialled(); n != 2 {
+		t.Errorf("the receiver was dialled %d times, want once a start", n)
 	}
 }
 
@@ -346,5 +359,40 @@ func TestNoStreamReachesTheSecretsReceiver(t *testing.T) {
 	if _, err := h.p.DialGuest(t.Context(), theInstance, guestsecrets.Port); err == nil ||
 		!strings.Contains(err.Error(), "secrets' receiver") {
 		t.Errorf("a stream reached the receiver's port: %v", err)
+	}
+}
+
+// A SET THE GUEST'S OWN RULES REFUSE IS AN OLDER GOLDEN'S BILLET, which asking again
+// never changes: answered as one that cannot receive it, the start going on, where a
+// refusal to store it is could-not-tell.
+func TestASetTheGuestsRulesRefuseIsNotReceived(t *testing.T) {
+	t.Parallel()
+
+	h, r, launch := secretsHarness(t)
+
+	if _, err := launch(aCheckoutSpec(t)); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	r.mu.Lock()
+	r.answer = func(guestsecrets.Set) guestsecrets.Answer {
+		return guestsecrets.Answer{Outcome: guestsecrets.Refused, Reason: guestsecrets.ReasonRules}
+	}
+	r.mu.Unlock()
+
+	if out, err := h.p.DeliverWorkspaceSecrets(t.Context(), theInstance, theWorkspaceID, aSecretSet(2)); err != nil ||
+		!out.NotReceived {
+		t.Errorf("a set the guest's rules refuse = %+v, %v; want NotReceived", out, err)
+	}
+
+	r.mu.Lock()
+	r.answer = func(guestsecrets.Set) guestsecrets.Answer {
+		return guestsecrets.Answer{Outcome: guestsecrets.Refused, Reason: guestsecrets.ReasonStore}
+	}
+	r.mu.Unlock()
+
+	if _, err := h.p.DeliverWorkspaceSecrets(t.Context(), theInstance, theWorkspaceID, aSecretSet(3)); !errors.Is(err,
+		errSecretsUnanswered) {
+		t.Errorf("a set the guest could not store = %v, want errSecretsUnanswered", err)
 	}
 }

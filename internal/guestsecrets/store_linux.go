@@ -119,7 +119,16 @@ func (s *Store) Apply(set Set) Answer {
 		}
 	}
 
-	return Answer{Outcome: Applied, Unplaced: s.place()}
+	unplaced, err := s.place()
+	if err != nil {
+		// A SET WHOSE MANIFEST CANNOT BE READ BACK IS HELD, ITS LINKS NOT PLACED: never
+		// answered as one whose every file stands where it should.
+		s.Log.Warn("could not place the set's links", "error", err)
+
+		return Answer{Outcome: Refused, Reason: ReasonStore}
+	}
+
+	return Answer{Outcome: Applied, Unplaced: unplaced}
 }
 
 // Place records checkout as where the workspace's checkout is mounted and places every
@@ -140,7 +149,7 @@ func (s *Store) Place(checkout string) (int, error) {
 		return 0, err
 	}
 
-	return s.place(), nil
+	return s.place()
 }
 
 // lock makes the store's root, a ramfs when Ramfs says so, and holds its lock, which
@@ -284,7 +293,7 @@ func (s *Store) write(set Set) error {
 		return err
 	}
 
-	raw, err := json.Marshal(m)
+	raw, err := marshal(m)
 	if err != nil {
 		return fmt.Errorf("guestsecrets: encode the manifest: %w", err)
 	}
@@ -468,7 +477,7 @@ func readSmall(path string, most int64) ([]byte, error) {
 // lists the checkout's links in its git exclude file, and answers how many of its files
 // have something else standing at their path. A file in the checkout before the
 // checkout is mounted is placed by Place, and not counted.
-func (s *Store) place() int {
+func (s *Store) place() (int, error) {
 	var want manifest
 
 	raw, err := readSmall(filepath.Join(s.Root, setName, manifestName), maxRecord)
@@ -476,24 +485,24 @@ func (s *Store) place() int {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		s.Log.Warn("could not read the set's manifest", "error", err)
-
-		return 0
+		return 0, fmt.Errorf("read the set's manifest: %w", err)
 	default:
 		if err := json.Unmarshal(raw, &want); err != nil {
-			s.Log.Warn("the set's manifest is not one", "error", err)
-
-			return 0
+			return 0, fmt.Errorf("the set's manifest is not one: %w", err)
 		}
 	}
 
 	var had []placement
 
-	if raw, err := readSmall(filepath.Join(s.Root, placedName), maxRecord); err == nil {
-		if err := json.Unmarshal(raw, &had); err != nil {
-			s.Log.Warn("the record of placed links is not one; placing afresh", "error", err)
+	raw, err = readSmall(filepath.Join(s.Root, placedName), maxRecord)
 
-			had = nil
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
+		return 0, fmt.Errorf("read the record of placed links: %w", err)
+	default:
+		if err := json.Unmarshal(raw, &had); err != nil {
+			return 0, fmt.Errorf("the record of placed links is not one: %w", err)
 		}
 	}
 
@@ -563,13 +572,13 @@ func (s *Store) place() int {
 		}
 	}
 
-	if raw, err := json.Marshal(placed); err == nil {
+	if raw, err := marshal(placed); err == nil {
 		if err := s.writeRecord(placedName, raw); err != nil {
 			s.Log.Warn("could not record the links placed", "error", err)
 		}
 	}
 
-	return unplaced
+	return unplaced, nil
 }
 
 // checkout is the checkout's directory as Place recorded it, "" when none is, or when
@@ -658,13 +667,18 @@ func (s *Store) walk(dir, rel string, mk bool) (int, string, error) {
 				return -1, "", fmt.Errorf("make a directory: %w", merr)
 			}
 
-			if cerr := unix.Fchownat(fd, c, s.UID, s.GID, unix.AT_SYMLINK_NOFOLLOW); cerr != nil {
-				_ = unix.Close(fd)
-
-				return -1, "", fmt.Errorf("give a directory to the workspace user: %w", cerr)
-			}
-
 			next, err = openDir(fd, c)
+
+			// GIVEN THROUGH THE DESCRIPTOR OF THE DIRECTORY OPENED, never by its name, which
+			// another account writing here could have swapped for a link to a file of root's.
+			if err == nil {
+				if cerr := chownFD(next, s.UID, s.GID); cerr != nil {
+					_ = unix.Close(next)
+					_ = unix.Close(fd)
+
+					return -1, "", fmt.Errorf("give a directory to the workspace user: %w", cerr)
+				}
+			}
 		}
 
 		_ = unix.Close(fd)
@@ -704,11 +718,31 @@ func (s *Store) placeLink(dir, rel, target string) (bool, error) {
 		return false, fmt.Errorf("make a link: %w", err)
 	}
 
-	if err := unix.Fchownat(fd, base, s.UID, s.GID, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	// GIVEN THROUGH A DESCRIPTOR OF THE LINK ITSELF, read again as a link, never by its
+	// name, which another account writing here could have swapped meanwhile.
+	lfd, err := unix.Openat2(fd, base, &unix.OpenHow{Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+		Resolve: beneath})
+	if err != nil {
+		return true, fmt.Errorf("open the link placed: %w", err)
+	}
+	defer unix.Close(lfd)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(lfd, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK {
+		return false, nil
+	}
+
+	if err := chownFD(lfd, s.UID, s.GID); err != nil {
 		return true, fmt.Errorf("give a link to the workspace user: %w", err)
 	}
 
 	return true, nil
+}
+
+// chownFD gives what fd, opened O_PATH or otherwise, names to uid and gid, through the
+// descriptor alone.
+func chownFD(fd, uid, gid int) error {
+	return unix.Fchownat(fd, "", uid, gid, unix.AT_EMPTY_PATH|unix.AT_SYMLINK_NOFOLLOW)
 }
 
 // removeLink removes rel beneath dir when it is a link to target, and leaves anything
@@ -794,11 +828,14 @@ func (s *Store) exclude(checkout string, rels []string) error {
 			return fmt.Errorf("make .git/info: %w", err)
 		}
 
-		if err := unix.Fchownat(git, "info", s.UID, s.GID, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return fmt.Errorf("give .git/info to the workspace user: %w", err)
-		}
-
 		info, err = openDir(git, "info")
+		if err == nil {
+			if cerr := chownFD(info, s.UID, s.GID); cerr != nil {
+				_ = unix.Close(info)
+
+				return fmt.Errorf("give .git/info to the workspace user: %w", cerr)
+			}
+		}
 	}
 
 	if err != nil {

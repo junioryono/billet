@@ -72,7 +72,7 @@ func TestTheAgentPlacesSecretsThroughItsBillet(t *testing.T) {
 			}
 
 			if !tc.noBillet {
-				if err := os.WriteFile(billet, []byte("#!/bin/sh\necho \"$*\" >>\""+calls+"\"\nexit "+status+"\n"),
+				if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\necho \"$*\" >>\""+calls+"\"\nexit "+status+"\n"),
 					0o755); err != nil {
 					t.Fatal(err)
 				}

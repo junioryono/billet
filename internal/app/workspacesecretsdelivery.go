@@ -55,7 +55,8 @@ func (s *workspaceSecretSets) OpenWorkspaceSecrets(ctx context.Context, workspac
 	ring := SealingRing(ctx, s.cfg, s.deployment, s.a)
 	out := make([]workspacesecret.Delivered, 0, len(union.Secrets))
 
-	for _, sec := range union.Secrets {
+	for i := range union.Secrets {
+		sec := &union.Secrets[i]
 		dk := alloc.DataKey{ID: sec.DataKeyID, Domain: string(sealing.DomainWorkspaceSecrets),
 			Owner: sec.Scope.SealingOwner(), KeyID: sec.KeyID, Wrapped: sec.Wrapped}
 
@@ -81,7 +82,7 @@ func (s *workspaceSecretSets) OpenWorkspaceSecrets(ctx context.Context, workspac
 }
 
 // refuse records once that sec's value does not open, so it is delivered to nobody.
-func (s *workspaceSecretSets) refuse(ctx context.Context, sec alloc.SealedSecret) {
+func (s *workspaceSecretSets) refuse(ctx context.Context, sec *alloc.SealedSecret) {
 	key := fmt.Sprintf("%s/%d", sec.ID, sec.Version)
 
 	s.mu.Lock()

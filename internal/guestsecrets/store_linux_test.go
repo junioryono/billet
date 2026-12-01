@@ -4,6 +4,7 @@ package guestsecrets
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
@@ -417,5 +418,33 @@ func TestAStoreWhoseRootIsNoDirectoryIsRefused(t *testing.T) {
 	var st unix.Stat_t
 	if err := unix.Lstat(s.Root, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFLNK {
 		t.Errorf("the link at the store's root changed: %v", err)
+	}
+}
+
+// THE LARGEST SET THE RULES ALLOW IS HELD AND ITS MANIFEST READ BACK: names of the
+// characters JSON writes longest fit the records the store reads its own back to.
+func TestTheLargestSetIsHeldWhole(t *testing.T) {
+	t.Parallel()
+
+	s, checkout := testStore(t)
+
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.Place(checkout); err != nil {
+		t.Fatal(err)
+	}
+
+	set := largest()
+	if a := s.Apply(set); a.Outcome != Applied || a.Unplaced != 0 {
+		t.Fatalf("the largest set answered %+v", a)
+	}
+
+	var m manifest
+
+	raw, err := readSmall(filepath.Join(s.Root, setName, manifestName), maxRecord)
+	if err != nil || json.Unmarshal(raw, &m) != nil || len(m.Files) != len(set.Entries) {
+		t.Errorf("the manifest read back %d of %d files, %v", len(m.Files), len(set.Entries), err)
 	}
 }

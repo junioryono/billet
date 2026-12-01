@@ -57,6 +57,9 @@ type scriptedWire struct {
 	// echoToken answers every deliver, and every start carrying a token, as a refusal
 	// whose text quotes the token it carried: a node or backend that leaks.
 	echoToken bool
+	// secretsNotReceived answers every command carrying a set as one whose guest runs no
+	// receiver, its golden older than the receiver.
+	secretsNotReceived bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -121,6 +124,10 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	}
 
 	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
+
+	if w.secretsNotReceived && nodeapi.WorkspaceDeliveries(body.Deliveries).Has(nodeapi.DeliveryWorkspaceSecrets) {
+		res.Workspace.SecretsNotReceived = true
+	}
 
 	if w.unattempted && (kind == nodeapi.CommandGoldenBuild || kind == nodeapi.CommandWorkspaceLaunch ||
 		kind == nodeapi.CommandWorkspaceResume || kind == nodeapi.CommandWorkspaceFork) {

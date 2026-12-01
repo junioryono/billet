@@ -109,6 +109,13 @@ type computeTokens struct {
 	secretsCleared    bool
 	secretsUnreceived bool
 	withdrawAt        time.Time
+	// secretsRefusedWhole says the last set made for the compute was the empty set in
+	// place of a union the rules refuse whole, which its owner is shown.
+	secretsRefusedWhole bool
+	// withdrawOwed says a refusal of the owner owes its guest the empty set: cleared only
+	// once the guest is proved cleared or GitHub proves the owner again, never by an
+	// answer GitHub did not give (#1008).
+	withdrawOwed bool
 }
 
 // pendingRevocation is a token GitHub has not confirmed revoked, asked again at
@@ -276,17 +283,28 @@ func tokenDelivery(tok github.RepositoryToken) nodeapi.WorkspaceDelivery {
 // would otherwise reach a log, an error or the ledger through the controller.
 func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 	for _, d := range deliveries {
-		if d.Token == nil {
-			continue
+		if d.Token != nil {
+			if bearer := d.Token.Reveal(); bearer != "" {
+				text = strings.ReplaceAll(text, bearer, "[redacted]")
+			}
 		}
 
-		if bearer := d.Token.Reveal(); bearer != "" {
-			text = strings.ReplaceAll(text, bearer, "[redacted]")
+		// A SECRET'S VALUE TOO, defence in depth: a node composes its own words, and a value
+		// too short to tell from them is left, since replacing it would garble the text.
+		if d.Secrets != nil {
+			for _, e := range d.Secrets.Entries {
+				if e.Value != nil && len(*e.Value) >= minScrubbed {
+					text = strings.ReplaceAll(text, string(*e.Value), "[redacted]")
+				}
+			}
 		}
 	}
 
 	return text
 }
+
+// minScrubbed is the shortest value scrubbed from a node's words.
+const minScrubbed = 8
 
 // refusalOf is GitHub's definite refusal err carries, or "" for none: anything else,
 // a scope mismatch included, is could-not-tell.
@@ -392,6 +410,19 @@ func (c *Controller) recordRefusal(ctx context.Context, ws workspace.Workspace, 
 
 	if err := c.alloc.SetWorkspaceTokenRefusal(ctx, ws.ID, why); err != nil {
 		c.log.Warn("could not record why a workspace has no repository token; it is written again next pass",
+			"workspace", ws.ID, "error", err)
+	}
+}
+
+// recordSecretsRefusal records why ws holds none of its secrets, or clears it, when the
+// ledger says otherwise: best effort, as recordRefusal is.
+func (c *Controller) recordSecretsRefusal(ctx context.Context, ws workspace.Workspace, why workspace.SecretsRefusal) {
+	if ws.SecretsRefusal == why {
+		return
+	}
+
+	if err := c.alloc.SetWorkspaceSecretsRefusal(ctx, ws.ID, why); err != nil {
+		c.log.Warn("could not record why a workspace holds none of its secrets; it is written again next time",
 			"workspace", ws.ID, "error", err)
 	}
 }
@@ -831,8 +862,9 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	}
 
 	// AN OWNER GITHUB'S LATEST WORD REFUSED KEEPS NO SECRETS (#1008): removed until its
-	// guest is proved cleared, at a pace of its own, never on could-not-tell.
-	if st.refused {
+	// guest is proved cleared, at a pace of its own, whatever GitHub answers meanwhile short
+	// of proving the owner again.
+	if st.refused || st.withdrawOwed {
 		if err := c.withdrawSecrets(ctx, ws, cmp, target, st); err != nil {
 			return err
 		}
@@ -945,6 +977,11 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 	st.retryAt, st.failures = time.Time{}, 0
 	c.recordRefusal(ctx, ws, "")
 	c.secretsDelivered(ctx, ws, cmp, st, deliveries, res.Workspace)
+
+	// THE OWNER PROVED AGAIN, and their set delivered with the token: nothing is owed.
+	if deliveries.Has(nodeapi.DeliveryWorkspaceSecrets) {
+		st.withdrawOwed = false
+	}
 
 	return nil
 }

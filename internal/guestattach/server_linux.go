@@ -347,20 +347,23 @@ func shellCommand(ctx context.Context, cfg Config, terminal *os.File) (*exec.Cmd
 	//nolint:gosec // G204: the shell the guest's own unit names (attach-serve's --shell), not anything a session sends
 	cmd := exec.CommandContext(ctx, cfg.Shell, "-l")
 	cmd.Dir = cfg.Dir
-	cmd.Env = []string{"HOME=" + account.HomeDir, "USER=" + account.Username, "LOGNAME=" + account.Username,
-		"SHELL=" + cfg.Shell, "TERM=xterm-256color", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+	// A WORKSPACE'S SECRETS, AS ITS GUEST HOLDS THEM WHEN THE SESSION STARTS (#1008), FIRST:
+	// exec keeps the last of a name given twice, so every variable billet sets below wins
+	// over a secret of the same name; and a store that cannot be read starts no session,
+	// rather than one missing what its owner declared.
+	cmd.Env = nil
 
-	// A WORKSPACE'S SECRETS, AS ITS GUEST HOLDS THEM WHEN THE SESSION STARTS (#1008): never a
-	// name billet sets, which the rules refuse, and a store that cannot be read starts no
-	// session, rather than one missing what its owner declared.
 	if cfg.Secrets != "" {
 		secrets, err := guestsecrets.ReadEnvironment(cfg.Secrets)
 		if err != nil {
 			return nil, fmt.Errorf("guestattach: %w", err)
 		}
 
-		cmd.Env = append(cmd.Env, secrets...)
+		cmd.Env = secrets
 	}
+
+	cmd.Env = append(cmd.Env, "HOME="+account.HomeDir, "USER="+account.Username, "LOGNAME="+account.Username,
+		"SHELL="+cfg.Shell, "TERM=xterm-256color", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = terminal, terminal, terminal
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 

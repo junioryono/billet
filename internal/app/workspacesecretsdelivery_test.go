@@ -13,6 +13,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
@@ -48,11 +49,20 @@ func twoSecrets() []workspacesecret.Delivered {
 	}
 }
 
+// secretsFixture is a controller delivering secrets, and what a test steers it by.
+type secretsFixture struct {
+	ctl    *workspacectl.Controller
+	a      *alloc.Allocator
+	wire   *scriptedWire
+	access *tokenAccess
+	clock  *tokenClock
+	sets   *fakeSets
+	epoch  int64
+}
+
 // secretsController is tokenController delivering secrets fakeSets opens, under a
 // controller claim of its own, so its sets are numbered.
-func secretsController(t *testing.T) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire, *tokenAccess,
-	*tokenClock, *fakeSets, int64,
-) {
+func secretsController(t *testing.T) secretsFixture {
 	t.Helper()
 
 	clock := &tokenClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
@@ -68,7 +78,7 @@ func secretsController(t *testing.T) (*workspacectl.Controller, *alloc.Allocator
 		t.Fatalf("claim the controller: %v", err)
 	}
 
-	return ctl, a, wire, access, clock, sets, claim.Epoch
+	return secretsFixture{ctl: ctl, a: a, wire: wire, access: access, clock: clock, sets: sets, epoch: claim.Epoch}
 }
 
 // setsSent is the set each command of kind carried, nil for one that carried none.
@@ -119,7 +129,8 @@ func names(s *nodeapi.SecretSet) string {
 func TestAStartCarriesItsSecretsAndEachRenewalCarriesThemAgain(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, _, clock, _, epoch := secretsController(t)
+	f := secretsController(t)
+	ctl, a, wire, clock, epoch := f.ctl, f.a, f.wire, f.clock, f.epoch
 	ws := runningWorkspace(t, ctl, a)
 
 	launched := wire.setsSent(nodeapi.CommandWorkspaceLaunch)
@@ -181,7 +192,8 @@ func TestAStartCarriesItsSecretsAndEachRenewalCarriesThemAgain(t *testing.T) {
 func TestARefusedOwnersSecretsAreRemovedOnce(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, access, clock, _, _ := secretsController(t)
+	f := secretsController(t)
+	ctl, a, wire, access, clock := f.ctl, f.a, f.wire, f.access, f.clock
 	_ = runningWorkspace(t, ctl, a)
 
 	access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
@@ -227,7 +239,8 @@ func TestARefusedOwnersSecretsAreRemovedOnce(t *testing.T) {
 func TestAnUnansweredOwnerKeepsTheSecretsTheGuestHolds(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, access, clock, _, _ := secretsController(t)
+	f := secretsController(t)
+	ctl, a, wire, access, clock := f.ctl, f.a, f.wire, f.access, f.clock
 	_ = runningWorkspace(t, ctl, a)
 
 	access.set(errors.New("github: the installation's token could not be minted: timeout"))
@@ -247,7 +260,8 @@ func TestASetThatCannotBeOpenedWaitsAndOneRefusedWholeIsEmpty(t *testing.T) {
 	t.Run("could not tell", func(t *testing.T) {
 		t.Parallel()
 
-		ctl, a, wire, _, _, sets, _ := secretsController(t)
+		f := secretsController(t)
+		ctl, a, wire, sets := f.ctl, f.a, f.wire, f.sets
 		sets.set(nil, errors.New("the key service did not answer"))
 
 		g := publishedGoldenThrough(t, ctl, a)
@@ -274,7 +288,8 @@ func TestASetThatCannotBeOpenedWaitsAndOneRefusedWholeIsEmpty(t *testing.T) {
 	t.Run("refused whole", func(t *testing.T) {
 		t.Parallel()
 
-		ctl, a, wire, _, _, sets, _ := secretsController(t)
+		f := secretsController(t)
+		ctl, a, wire, sets := f.ctl, f.a, f.wire, f.sets
 		sets.set(nil, fmt.Errorf("%w: past its bound", alloc.ErrSecretRefused))
 		_ = runningWorkspace(t, ctl, a)
 
@@ -290,7 +305,8 @@ func TestASetThatCannotBeOpenedWaitsAndOneRefusedWholeIsEmpty(t *testing.T) {
 func TestANodeBelowTheSecretsWireStillHasItsTokensRenewed(t *testing.T) {
 	t.Parallel()
 
-	ctl, a, wire, _, clock, sets, _ := secretsController(t)
+	f := secretsController(t)
+	ctl, a, wire, clock, sets := f.ctl, f.a, f.wire, f.clock, f.sets
 	_ = runningWorkspace(t, ctl, a)
 
 	wire.mu.Lock()
@@ -320,5 +336,99 @@ func TestANodeBelowTheSecretsWireStillHasItsTokensRenewed(t *testing.T) {
 
 	if sets.opened != opened {
 		t.Errorf("a set a node cannot take was opened %d times", sets.opened-opened)
+	}
+}
+
+// A WORKSPACE THAT RUNS WITHOUT ITS SECRETS SAYS WHY WHERE ITS OWNER LOOKS (#1008): one
+// whose golden predates the receiver names that golden to rebuild, one whose union is
+// refused whole says so, and the record clears once a set is applied.
+func TestAWorkspaceWithoutItsSecretsSaysWhy(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	f.wire.mu.Lock()
+	f.wire.secretsNotReceived = true
+	f.wire.mu.Unlock()
+
+	ws := runningWorkspace(t, f.ctl, f.a)
+
+	got, err := f.a.Workspace(t.Context(), ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.SecretsRefusal != workspace.SecretsGoldenPredates {
+		t.Fatalf("a workspace whose guest runs no receiver records %q", got.SecretsRefusal)
+	}
+
+	if why := got.SecretsRefusal.Describe(got.GoldenID); !strings.Contains(why, got.GoldenID) ||
+		!strings.Contains(why, "rebuild") {
+		t.Errorf("its owner is shown %q, without the golden to rebuild", why)
+	}
+
+	// A SET APPLIED CLEARS IT; one refused whole says that instead.
+	f.wire.mu.Lock()
+	f.wire.secretsNotReceived = false
+	f.wire.mu.Unlock()
+
+	f.sets.set(nil, fmt.Errorf("%w: past its bound", alloc.ErrSecretRefused))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 2)
+
+	if got, err := f.a.Workspace(t.Context(), ws.ID); err != nil || got.SecretsRefusal != workspace.SecretsRefusedWhole {
+		t.Errorf("a workspace whose union is refused whole records %q, %v", got.SecretsRefusal, err)
+	}
+
+	f.sets.set(twoSecrets(), nil)
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal + time.Second)
+	passes(t, f.ctl, 2)
+
+	if got, err := f.a.Workspace(t.Context(), ws.ID); err != nil || got.SecretsRefusal != "" {
+		t.Errorf("a workspace holding its set still records %q, %v", got.SecretsRefusal, err)
+	}
+}
+
+// A REMOVAL OWED TO A REFUSED OWNER OUTLIVES A LATER NON-ANSWER (#1008): GitHub not
+// answering after its refusal is no word that the owner may write, so the guest is
+// still cleared, at the removal's own pace.
+func TestARefusedOwnersRemovalOutlivesALaterNonAnswer(t *testing.T) {
+	t.Parallel()
+
+	f := secretsController(t)
+	_ = runningWorkspace(t, f.ctl, f.a)
+
+	f.access.set(fmt.Errorf("github: proved acme/web: %w", github.ErrNoWriteAccess))
+	f.clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+	f.wire.mu.Lock()
+	f.wire.deliverFails = true
+	f.wire.mu.Unlock()
+
+	passes(t, f.ctl, 1)
+
+	if n := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)); n != 1 {
+		t.Fatalf("a refused owner's removal was asked %d times, want once", n)
+	}
+
+	// GITHUB STOPS ANSWERING, past the refusal's wait, while the node still does not
+	// answer: the owner is asked again and nothing is decided.
+	f.access.set(errors.New("github: the installation's token could not be minted: timeout"))
+	f.clock.advance(github.RepositoryTokenRenewal + time.Minute)
+	passes(t, f.ctl, 1)
+
+	asked := len(f.wire.setsSent(nodeapi.CommandWorkspaceDeliver))
+
+	// THE NODE ANSWERS AGAIN: the removal still owed is delivered.
+	f.wire.mu.Lock()
+	f.wire.deliverFails = false
+	f.wire.mu.Unlock()
+
+	f.clock.advance(5 * time.Minute)
+	passes(t, f.ctl, 2)
+
+	sent := f.wire.setsSent(nodeapi.CommandWorkspaceDeliver)
+	if len(sent) <= asked || sent[len(sent)-1] == nil || len(sent[len(sent)-1].Entries) != 0 {
+		t.Errorf("after GitHub stopped answering, the refused owner's guest was sent %v, want the empty set again",
+			sent[asked:])
 	}
 }

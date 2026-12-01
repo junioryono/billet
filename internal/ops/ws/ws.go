@@ -392,6 +392,9 @@ func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) er
 	if ws.TokenRefusal != "" {
 		fmt.Fprintf(out, "  repository token: none: %s\n", ws.TokenRefusal)
 	}
+	if ws.SecretsRefusal != "" {
+		fmt.Fprintf(out, "  secrets:     %s\n", ws.SecretsRefusal)
+	}
 	if ws.ForkedFrom != "" {
 		fmt.Fprintf(out, "  forked from: %s, on branch %s\n", ws.ForkedFrom, ws.Branch)
 	}

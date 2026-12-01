@@ -888,11 +888,13 @@ const (
 	// and from which a deliver may carry secrets and no token (a refused owner's empty
 	// set).
 	//
-	// REFUSED, NEVER REPORTED, as VersionRepositoryToken is: an older node refuses the
-	// kind when it takes the command, so a workspace started there could never be given
-	// its secrets later. So every launch, fork, resume and deliver of a workspace goes
-	// only to a process at this version, secrets or not, and a workspace is placed only
-	// on a host registered at it (alloc.WorkspaceWireVersion). MinVersion does not move.
+	// REFUSED, NEVER REPORTED, and only for a command that carries a set: an older node
+	// refuses the kind when it takes the command, so a command carrying one goes only to a
+	// process at this version, while one without goes where the token goes
+	// (VersionRepositoryToken), so a running workspace on a node a version behind keeps its
+	// token through a server-first upgrade. A workspace is placed only on a host
+	// registered at this version (alloc.WorkspaceWireVersion), so it can always be given
+	// its secrets. MinVersion does not move.
 	VersionWorkspaceSecrets = 67
 )
 

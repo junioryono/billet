@@ -16,7 +16,8 @@ import (
 )
 
 // largestSet is a deliver carrying a set at every bound at once: every value of the
-// union's bound, and every other name a path at its longest.
+// union's bound, and every other name a path at its longest, of the characters JSON
+// writes longest.
 func largestSet() nodeapi.Command {
 	set := &nodeapi.SecretSet{Epoch: 1, Sequence: 1}
 
@@ -27,8 +28,14 @@ func largestSet() nodeapi.Command {
 	}
 
 	for i := len(set.Entries); i < workspacesecret.MaxEntries; i++ {
-		name := fmt.Sprintf("d/%04d/", i) + strings.Repeat("p", 200) + "/" + strings.Repeat("q", 200) + "/" +
-			strings.Repeat("r", 200) + "/" + strings.Repeat("s", 200) + "/" + strings.Repeat("t", 150)
+		// FOUR COMPONENTS OF AT MOST 255 BYTES, of the characters the wire's JSON writes
+		// longest: `&`, six bytes each, and U+2028, three written as six.
+		part := strings.Repeat("&", 250)
+		if i%2 == 1 {
+			part = strings.Repeat("\u2028", 83)
+		}
+
+		name := fmt.Sprintf("d/%04d/", i) + strings.Join([]string{part, part, part, part}, "/")
 		set.Entries = append(set.Entries, nodeapi.SecretEntry{Target: "file", Name: name,
 			Value: nodeapi.NewSecretBytes(nil)})
 	}

@@ -33,7 +33,6 @@ var startSecretsReceiver = func(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, secretsStartBound)
 	defer cancel()
 
-	//nolint:gosec // linux only: systemctl by its absolute path, and a unit name of billet's own
 	cmd := exec.CommandContext(ctx, systemctlPath, "start", secretsUnit)
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 

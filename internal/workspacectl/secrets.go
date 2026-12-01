@@ -51,6 +51,8 @@ func (c *Controller) secretsDelivery(ctx context.Context, ws workspace.Workspace
 
 	var entries []workspacesecret.Delivered
 
+	refusedWhole := false
+
 	if proved {
 		opened, err := c.secrets.OpenWorkspaceSecrets(ctx, ws.ID)
 
@@ -63,6 +65,8 @@ func (c *Controller) secretsDelivery(ctx context.Context, ws workspace.Workspace
 			// is removed.
 			c.log.Warn("a workspace's secrets are refused whole, so it is delivered none", "workspace", ws.ID,
 				"error", err)
+
+			refusedWhole = true
 		case err != nil:
 			c.log.Warn("could not open a workspace's secrets; its guest keeps what it holds", "workspace", ws.ID,
 				"error", err)
@@ -78,11 +82,12 @@ func (c *Controller) secretsDelivery(ctx context.Context, ws workspace.Workspace
 			c.log.Warn("a workspace's secrets are refused whole, so it is delivered none", "workspace", ws.ID,
 				"error", err)
 
-			entries = nil
+			entries, refusedWhole = nil, true
 		}
 	}
 
 	st.secretsSequence++
+	st.secretsRefusedWhole = refusedWhole
 
 	set := &nodeapi.SecretSet{Epoch: epoch, Sequence: st.secretsSequence, Entries: make([]nodeapi.SecretEntry, 0,
 		len(entries))}
@@ -111,8 +116,11 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 
 		switch {
 		case res != nil && res.SecretsNotReceived:
-			// THE GUEST RUNS NO RECEIVER: it holds none, and is shown so once.
+			// THE GUEST RUNS NO RECEIVER: it holds none, its owner is shown why, naming the
+			// golden to rebuild, and an operator is told once.
 			st.secretsCleared = true
+
+			c.recordSecretsRefusal(ctx, ws, workspace.SecretsGoldenPredates)
 
 			if !st.secretsUnreceived {
 				st.secretsUnreceived = true
@@ -124,6 +132,13 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 
 			continue
 		case res != nil && res.SecretsHeld != nil:
+			// A SET OF THIS CLAIM'S, NEWER, numbers the next after it: this process's count
+			// was behind its own earlier sets (a restart under the same claim never happens,
+			// but a sequence lost is healed rather than refused again).
+			if res.SecretsHeld.Epoch == d.Secrets.Epoch {
+				st.secretsSequence = max(st.secretsSequence, res.SecretsHeld.Sequence)
+			}
+
 			if res.SecretsHeld.Epoch > d.Secrets.Epoch {
 				c.log.Error("a workspace's guest holds a set of secrets numbered after this controller's claim, so "+
 					"it keeps it in place of every set this controller sends: was the ledger restored behind it?",
@@ -141,6 +156,15 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 
 		st.secretsCleared = len(names) == 0
 
+		// WHAT ITS OWNER IS SHOWN FOLLOWS WHAT THE GUEST HOLDS: nothing to say once a set is
+		// applied, unless it is the empty set in place of a union refused whole.
+		why := workspace.SecretsRefusal("")
+		if st.secretsRefusedWhole {
+			why = workspace.SecretsRefusedWhole
+		}
+
+		c.recordSecretsRefusal(ctx, ws, why)
+
 		if err := c.alloc.RecordSecretsDelivered(ctx, ws.ID, cmp.ID, d.Secrets.Epoch, d.Secrets.Sequence,
 			names); err != nil {
 			c.log.Warn("could not record a workspace's secrets as delivered", "workspace", ws.ID, "error", err)
@@ -156,7 +180,11 @@ func (c *Controller) secretsDelivered(ctx context.Context, ws workspace.Workspac
 func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
 	target nodeplane.WorkspaceTarget, st *computeTokens,
 ) error {
+	st.withdrawOwed = true
+
 	if st.secretsCleared {
+		st.withdrawOwed = false
+
 		return nil
 	}
 
@@ -183,6 +211,10 @@ func (c *Controller) withdrawSecrets(ctx context.Context, ws workspace.Workspace
 	}
 
 	c.secretsDelivered(ctx, ws, cmp, st, deliveries, res.Workspace)
+
+	if st.secretsCleared {
+		st.withdrawOwed = false
+	}
 
 	return nil
 }

@@ -134,15 +134,22 @@ func TestAReceiverThatClosesWithoutAnAnswerIsUnanswered(t *testing.T) {
 	} {
 		node, guest := pipe(t)
 
+		// WHAT THE NODE WROTE IS READ AND DROPPED, and the reply written and the stream
+		// closed; an error on either is the stream the test closes.
 		go func() {
 			defer guest.Close()
 
-			_, _ = io.Copy(io.Discard, io.LimitReader(guest, int64(maxFrame)))
+			if _, err := io.Copy(io.Discard, io.LimitReader(guest, int64(maxFrame))); err != nil {
+				return
+			}
 		}()
 
 		go func() {
-			_, _ = io.WriteString(guest, reply)
-			_ = guest.Close()
+			defer guest.Close()
+
+			if _, err := io.WriteString(guest, reply); err != nil {
+				return
+			}
 		}()
 
 		_, err := Push(t.Context(), node, sample())
@@ -225,16 +232,24 @@ func receiveRaw(t *testing.T, frame string, apply func(Set) Answer) string {
 		t.Fatal(err)
 	}
 
+	received := make(chan error, 1)
+
 	go func() {
 		defer guest.Close()
 
-		_ = Receive(guest, apply)
+		received <- Receive(guest, apply)
 	}()
 
-	go func() { _, _ = io.WriteString(node, frame) }()
+	go func() {
+		if _, err := io.WriteString(node, frame); err != nil {
+			return
+		}
+	}()
 
 	line, err := bufio.NewReader(node).ReadString('\n')
-	_ = node.Close()
+
+	// THE RECEIVER'S OWN ERROR IS ITS REFUSAL'S, which the answer says.
+	<-received
 
 	if err != nil {
 		t.Fatalf("no answer: %v", err)
@@ -290,7 +305,10 @@ func TestTheLargestSetIsOneFrame(t *testing.T) {
 	}
 }
 
-// largest is a set at every bound at once.
+// largest is a set at every bound at once: every value of the union's bound, and every
+// other name a path at its longest, of the characters JSON writes longest (`&`, which
+// encoding/json escapes for HTML as six bytes unless told not to, and U+2028, three
+// bytes written as six whatever it is told).
 func largest() Set {
 	set := Set{Epoch: 1, Sequence: 1}
 
@@ -301,8 +319,14 @@ func largest() Set {
 	}
 
 	for i := len(set.Entries); i < workspacesecret.MaxEntries; i++ {
-		name := fmt.Sprintf("d/%04d/", i) + strings.Repeat("p", 200) + "/" + strings.Repeat("q", 200) + "/" +
-			strings.Repeat("r", 200) + "/" + strings.Repeat("s", 200) + "/" + strings.Repeat("t", 150)
+		// FOUR COMPONENTS OF AT MOST 255 BYTES, the longest a path holds.
+		part := strings.Repeat("&", 250)
+		if i%2 == 1 {
+			part = strings.Repeat("\u2028", 83)
+		}
+
+		name := fmt.Sprintf("d/%04d/", i) + strings.Join([]string{part, part, part, part}, "/")
+
 		set.Entries = append(set.Entries, workspacesecret.Delivered{Target: workspacesecret.TargetFile, Name: name,
 			Value: workspacesecret.NewValue(nil)})
 	}
@@ -336,7 +360,11 @@ func TestACancelledPushEnds(t *testing.T) {
 	node, guest := pipe(t)
 	defer guest.Close()
 
-	go func() { _, _ = io.Copy(io.Discard, guest) }()
+	go func() {
+		if _, err := io.Copy(io.Discard, guest); err != nil {
+			return
+		}
+	}()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -361,7 +389,11 @@ func pipe(t *testing.T) (net.Conn, net.Conn) {
 		t.Fatal(err)
 	}
 
-	t.Cleanup(func() { _ = errors.Join(node.Close(), guest.Close()) })
+	t.Cleanup(func() {
+		if err := errors.Join(node.Close(), guest.Close()); err != nil {
+			t.Logf("close the pipe: %v", err)
+		}
+	})
 
 	return node, guest
 }

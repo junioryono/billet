@@ -161,7 +161,7 @@ func encode(s Set) ([]byte, error) {
 		w.Entries = append(w.Entries, wireEntry{Target: string(e.Target), Name: e.Name, Value: e.Value.Reveal()})
 	}
 
-	body, err := json.Marshal(w)
+	body, err := marshal(w)
 	if err != nil {
 		return nil, fmt.Errorf("guestsecrets: encode the set: %w", err)
 	}
@@ -174,6 +174,23 @@ func encode(s Set) ([]byte, error) {
 	frame = append(frame, "set "+strconv.Itoa(len(body))+"\n"...)
 
 	return append(frame, body...), nil
+}
+
+// marshal is v's JSON with nothing escaped for HTML: encoding/json writes `&`, `<` and
+// `>` as six bytes each, which a path may hold a thousand of, and the bounds a frame and
+// a record are read to allow a name twice its length (U+2028 and U+2029, three bytes
+// each, are written as six whatever is asked).
+func marshal(v any) ([]byte, error) {
+	var b bytes.Buffer
+
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
 }
 
 // decode reads one frame from r: its header and its JSON, strictly, bounded.
@@ -275,7 +292,7 @@ func parseAnswer(line string) (Answer, error) {
 }
 
 // deadliner is a stream whose reads and writes can be bounded.
-type deadliner interface{ SetDeadline(time.Time) error }
+type deadliner interface{ SetDeadline(t time.Time) error }
 
 // Push hands set to the receiver at the far end of stream and reads its answer: the
 // node's half. Any error is ErrUnanswered or a stream's own, and says the guest may or

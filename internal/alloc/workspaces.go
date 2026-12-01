@@ -1684,6 +1684,26 @@ func (a *Allocator) SetWorkspaceTokenRefusal(ctx context.Context, id string, why
 	})
 }
 
+// SetWorkspaceSecretsRefusal records why a workspace's running VMM holds none of its
+// secrets (#1008), or clears it with the zero refusal once a set is applied: an
+// observation, as the token's refusal is, which moves no epoch and writes nothing the
+// ledger already holds. A reason outside the closed set is refused.
+func (a *Allocator) SetWorkspaceSecretsRefusal(ctx context.Context, id string, why workspace.SecretsRefusal) error {
+	if why != "" && !why.Valid() {
+		return errors.New("alloc: a workspace's secrets refusal is one of its closed reasons, and this is none")
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceSecretsRefusal(ctx, ledgerdb.SetWorkspaceSecretsRefusalParams{
+			ID: id, SecretsRefusal: string(why),
+		}); err != nil {
+			return fmt.Errorf("alloc: record why workspace %s holds none of its secrets: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
 // IdleWorkspace is a running workspace nothing has been seen to use.
 type IdleWorkspace struct {
 	ID, Owner, Organisation, Repository, Name string
@@ -2116,7 +2136,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		ForkView: r.ForkView, Branch: r.Branch, Recovery: r.Recovery, LastActivityAt: r.LastActivityAt,
 		IdleWarnedAt: r.IdleWarnedAt, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
-		TokenRefusal: workspace.TokenRefusal(r.TokenRefusal),
+		TokenRefusal:   workspace.TokenRefusal(r.TokenRefusal),
+		SecretsRefusal: workspace.SecretsRefusal(r.SecretsRefusal),
 	}
 }
 

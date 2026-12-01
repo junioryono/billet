@@ -14,6 +14,10 @@ import (
 // A running workspace's secrets reach its guest here; this fails the build if it stops.
 var _ provider.WorkspaceSecretsHolder = (*Provider)(nil)
 
+// secretsPushBound bounds a push's whole exchange, which holds the lease's lock: a set
+// is a few MiB written to the guest's memory.
+const secretsPushBound = 20 * time.Second
+
 // secretsListenerWait is how long a push asks again of a guest whose receiver is not
 // listening. Its hold started the receiver and saw it listen before it answered its
 // proof, so a receiver missing after the release is one that ended, and the push is
@@ -77,6 +81,9 @@ func (p *Provider) pushSecretsLocked(ctx context.Context, j jail, res resources,
 		return provider.SecretsOutcome{NotReceived: len(set.Entries) > 0}, nil
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, secretsPushBound)
+	defer cancel()
+
 	stream, err := p.dialReceiver(ctx, j, res)
 	if err != nil {
 		return provider.SecretsOutcome{}, fmt.Errorf("%w: %w", errSecretsUnanswered, err)
@@ -101,6 +108,16 @@ func (p *Provider) pushSecretsLocked(ctx context.Context, j jail, res resources,
 		held := answer.Held
 
 		return provider.SecretsOutcome{Held: &held}, nil
+	case guestsecrets.Refused:
+		// A SET THE GUEST'S OWN RULES REFUSE is a golden whose billet is older than the
+		// controller's rules, and asking again changes nothing: it runs without the set,
+		// answered as one that cannot receive it, which names the golden to rebuild.
+		if answer.Reason == guestsecrets.ReasonRules && len(set.Entries) > 0 {
+			return provider.SecretsOutcome{NotReceived: true}, nil
+		}
+
+		return provider.SecretsOutcome{}, fmt.Errorf("firecracker: %s's receiver refused its secrets (%s): %w", j.id,
+			answer.Reason, errSecretsUnanswered)
 	default:
 		// THE REASON IS ONE OF A CLOSED SET, the guest's word, never anything it wrote.
 		return provider.SecretsOutcome{}, fmt.Errorf("firecracker: %s's receiver refused its secrets (%s): %w", j.id,
@@ -127,10 +144,14 @@ func (p *Provider) dialReceiver(ctx context.Context, j jail, res resources) (io.
 			return nil, fmt.Errorf("firecracker: reach %s's secrets receiver: %w", j.id, err)
 		}
 
+		pause := time.NewTimer(250 * time.Millisecond)
+
 		select {
 		case <-ctx.Done():
+			pause.Stop()
+
 			return nil, fmt.Errorf("firecracker: reach %s's secrets receiver: %w", j.id, ctx.Err())
-		case <-time.After(250 * time.Millisecond):
+		case <-pause.C:
 		}
 	}
 }

@@ -69,10 +69,14 @@ func Serve(ctx context.Context, listener *os.File, apply func(Set) Answer, log *
 
 			log.Warn("could not accept a connection at the receiver; trying again", "error", err)
 
+			pause := time.NewTimer(acceptRetry)
+
 			select {
 			case <-ctx.Done():
-			case <-time.After(acceptRetry):
+			case <-pause.C:
 			}
+
+			pause.Stop()
 
 			continue
 		}
