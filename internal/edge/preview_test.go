@@ -2390,3 +2390,68 @@ func (stalledSource) Dial(ctx context.Context, _ PreviewTarget, _ uint16) (net.C
 
 	return nil, ctx.Err()
 }
+
+// A REFUSAL ON THE PREVIEW DOMAIN SPENDS THE CODE A REDEMPTION CARRIED, however it is
+// refused: on another name's connection, or as a service worker's fetch.
+func TestARefusalOnThePreviewDomainSpendsItsCode(t *testing.T) {
+	t.Parallel()
+
+	for name, edit := range map[string]func(*http.Request){
+		"another name's connection": func(req *http.Request) {
+			req.TLS = &tls.ConnectionState{ServerName: previewHostOf(3001, aWorkspace)}
+		},
+		"a service worker's fetch": func(req *http.Request) { req.Header.Set("Service-Worker", "script") },
+		"a malformed query":        func(req *http.Request) { req.URL.RawQuery += "&%zz=1" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pr := newPreviewRig(t)
+			host := previewHostOf(3000, aWorkspace)
+			handoff, back := pr.handOff(pr.signIn(), host)
+
+			refused := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) {
+				req.AddCookie(handoff)
+				edit(req)
+			})
+			if refused.Code < 400 || cookiesOf(refused)["__Host-billet-preview"] != nil {
+				t.Fatalf("%s: answered %d", name, refused.Code)
+			}
+
+			if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) }); got.Code != http.StatusForbidden {
+				t.Errorf("%s: the code redeemed afterwards: %d", name, got.Code)
+			}
+		})
+	}
+}
+
+// A BROWSER'S OWN NAVIGATION, MARKED AS ONE, IS HANDED OFF AT BOTH ENDS.
+func TestAMarkedNavigationIsHandedOff(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	host := previewHostOf(3000, aWorkspace)
+	mark := func(req *http.Request) {
+		req.Header.Set("Sec-Fetch-Mode", "navigate")
+		req.Header.Set("Sec-Fetch-Dest", "document")
+	}
+
+	first := pr.at(http.MethodGet, host, "/", mark)
+	if first.Code != http.StatusSeeOther || handoffOf(first) == nil {
+		t.Fatalf("a marked navigation began no hand-off: %d", first.Code)
+	}
+
+	to, err := url.Parse(first.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	minted := pr.do(http.MethodGet, to.RequestURI(), func(req *http.Request) {
+		b.send(req)
+		mark(req)
+	})
+	if minted.Code != http.StatusSeeOther || !strings.Contains(minted.Header().Get("Location"), previewSessionPath) {
+		t.Fatalf("a marked navigation was minted no code: %d", minted.Code)
+	}
+}

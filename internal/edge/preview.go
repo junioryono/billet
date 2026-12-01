@@ -209,29 +209,35 @@ func (s *Server) routePreview(w http.ResponseWriter, r *http.Request) bool {
 
 	noStore(w)
 
-	// THE NAME THE CONNECTION WAS OPENED FOR IS THE NAME THE REQUEST IS FOR, in either
-	// direction: a request for one preview on a connection made for another, or for the
-	// control plane, is refused, not served.
-	if r.TLS != nil && sni != host {
-		http.Error(w, "this connection was not made for this host", http.StatusMisdirectedRequest)
+	// EVERY REFUSAL HERE SPENDS THE CODES A REDEMPTION CARRIED, as any attempt does: a
+	// document is about to commit at its URL.
+	refuse := func(msg string, status int) bool {
+		if r.URL.Path == previewSessionPath {
+			s.spendCodes(w, r)
+		}
+
+		http.Error(w, msg, status)
 
 		return true
 	}
 
+	// THE NAME THE CONNECTION WAS OPENED FOR IS THE NAME THE REQUEST IS FOR, in either
+	// direction: a request for one preview on a connection made for another, or for the
+	// control plane, is refused, not served.
+	if r.TLS != nil && sni != host {
+		return refuse("this connection was not made for this host", http.StatusMisdirectedRequest)
+	}
+
 	port, workspace, ok := s.opts.Previews.Parse(host)
 	if !ok {
-		http.Error(w, "no such preview", http.StatusNotFound)
-
-		return true
+		return refuse("no such preview", http.StatusNotFound)
 	}
 
 	// NO SERVICE WORKER RUNS ON A PREVIEW ORIGIN: one would see every navigation there,
 	// a hand-off code in its URL among them, before the edge does. A browser fetches a
 	// worker's script, and every update of it, with this header.
 	if len(r.Header.Values("Service-Worker")) > 0 {
-		http.Error(w, "a preview may not register a service worker", http.StatusForbidden)
-
-		return true
+		return refuse("a preview may not register a service worker", http.StatusForbidden)
 	}
 
 	s.handlePreview(w, r, host, port, workspace)
@@ -586,15 +592,16 @@ func (s *Server) toSignIn(w http.ResponseWriter, r *http.Request) {
 // for, once, for the browser holding the hand-off secret the code is bound to: a code
 // seen by a guest's script or service worker redeems nothing elsewhere.
 func (s *Server) redeemPreview(w http.ResponseWriter, r *http.Request, host string) {
-	// EVERY CODE THE URL CARRIES IS SPENT before it is judged, so none outlives a refusal.
+	// EVERY CODE THE URL CARRIES IS SPENT before it is judged, so none outlives a refusal;
+	// one code alone, in a query that reads whole, is redeemed.
 	codes := s.spendCodes(w, r)
-	if len(r.URL.Query()["code"]) != 1 {
+	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil || len(codes) != 1 || codes[0].raw == "" {
 		http.Error(w, "no hand-off code", http.StatusBadRequest)
 
 		return
 	}
 
-	code, ok := codes[0], codes[0] != nil
+	code, ok := codes[0].held, codes[0].held != nil
 
 	now := s.opts.Now()
 
@@ -1229,18 +1236,35 @@ func (s *Server) releaseHandOff(parent string) {
 	}
 }
 
-// spendCodes removes every hand-off code r's URL carries, and clears each one's hand-off
-// cookie: answered in the URL's order, nil for one this control plane does not hold.
-func (s *Server) spendCodes(w http.ResponseWriter, r *http.Request) []*previewCode {
-	raws := r.URL.Query()["code"]
-	codes := make([]*previewCode, 0, len(raws))
+// spentCode is one code a redemption's URL carried, and the hand-off it was, nil for one
+// this control plane does not hold.
+type spentCode struct {
+	raw  string
+	held *previewCode
+}
 
-	for _, raw := range raws {
-		var c *previewCode
+// spendCodes removes every hand-off code r's URL carries, read field by field so that a
+// malformed field elsewhere hides none, and clears each one's hand-off cookie: answered
+// in the URL's order.
+func (s *Server) spendCodes(w http.ResponseWriter, r *http.Request) []spentCode {
+	var codes []spentCode
+
+	for field := range strings.SplitSeq(r.URL.RawQuery, "&") {
+		key, value, _ := strings.Cut(field, "=")
+		if k, err := url.QueryUnescape(key); err != nil || k != "code" {
+			continue
+		}
+
+		raw, err := url.QueryUnescape(value)
+		if err != nil {
+			raw = ""
+		}
+
+		c := spentCode{raw: raw}
 
 		if raw != "" {
 			if held, ok := s.takeCode(webauth.Secret(raw).Hash()); ok {
-				c = held
+				c.held = held
 				http.SetCookie(w, s.cookies.ClearHandoff(held.proof))
 			}
 		}
