@@ -76,6 +76,10 @@ func (p *Provider) CheckHost(ctx context.Context, needsRootResize bool) (HostRep
 		*bin.into = firstLine(string(out))
 	}
 
+	if err := p.RequirePageReporting(ctx); err != nil {
+		return report, err
+	}
+
 	if err := p.checkResize2fs(needsRootResize); err != nil {
 		return report, err
 	}

@@ -34,7 +34,7 @@ func runBoot(t *testing.T, boot []byte, env ...string) (args []string, stderr st
 	t.Helper()
 	dir := t.TempDir()
 	script := filepath.Join(dir, "boot.sh")
-	if err := os.WriteFile(script, []byte(strings.ReplaceAll(string(boot), "/run/", dir+"/")), 0o700); err != nil {
+	if err := forkSafeWriteFile(script, []byte(strings.ReplaceAll(string(boot), "/run/", dir+"/")), 0o700); err != nil {
 		t.Fatalf("write the boot: %v", err)
 	}
 	argsFile := filepath.Join(dir, "args")
@@ -102,7 +102,7 @@ func TestAPreludeThatFailsStopsTheBootBeforeTheJoin(t *testing.T) {
 			}
 			dir := t.TempDir()
 			script := filepath.Join(dir, "boot.sh")
-			if err := os.WriteFile(script, []byte(strings.ReplaceAll(string(boot), "/run/", dir+"/")), 0o700); err != nil {
+			if err := forkSafeWriteFile(script, []byte(strings.ReplaceAll(string(boot), "/run/", dir+"/")), 0o700); err != nil {
 				t.Fatalf("write the boot: %v", err)
 			}
 			argsFile := filepath.Join(dir, "args")

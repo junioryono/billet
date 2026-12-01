@@ -1494,6 +1494,15 @@ func (p *Provider) configure(
 		}})
 	}
 
+	// A BALLOON ONLY WHERE THE NODE ASKS (#753), and only at a cold boot: a restore
+	// takes its devices from the snapshot, and none can be added after the boot.
+	if p.cfg.FreePageReporting {
+		steps = append(steps, struct {
+			path string
+			body any
+		}{"/balloon", balloon()})
+	}
+
 	for _, step := range steps {
 		if err := api.put(ctx, step.path, step.body); err != nil {
 			return fmt.Errorf("firecracker: configure %s for %s: %w", step.path, spec.Name, err)

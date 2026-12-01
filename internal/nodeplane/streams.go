@@ -16,9 +16,10 @@ import (
 	"github.com/junioryono/billet/internal/nodeapi"
 )
 
-// A stream is one connection a node dials back on command, so a terminal reaches its guest with
-// no port open on the node (ADR-017, "Access"; #511 can multiplex these later without changing
-// what they carry). The plane reads none of what a stream carries.
+// A stream is one connection a node below VersionRelayChannel dials back on command, so a terminal
+// reaches its guest with no port open on the node (ADR-032). From VersionRelayChannel a terminal is
+// a stream on the node's relay channel instead (channels.go), carrying the same frames. The plane
+// reads none of what a stream carries.
 //
 // maxStreamsPerNode bounds what one node holds open.
 const maxStreamsPerNode = 8
@@ -154,16 +155,34 @@ func (s *countedStream) Close() error {
 	return err
 }
 
-// OpenGuestStream asks a node for a stream to a lease's guest, and answers it with the node dialled
-// back. A node that is not registered here is ErrNoNode; one older than the wire is told by the
-// pending command's minWire; either is could-not-tell about the guest. The caller closes it.
+// OpenGuestStream asks a node for a stream to a lease's guest's terminal. FROM
+// VersionRelayChannel IT IS A STREAM ON THE NODE'S RELAY CHANNEL; below it, a command the node
+// answers by dialling one connection back. A node that is not registered here is ErrNoNode; one
+// older than the wire is told by the pending command's minWire; either is could-not-tell about
+// the guest. The caller closes it.
 func (p *Plane) OpenGuestStream(ctx context.Context, nodeName, leaseID string) (io.ReadWriteCloser, error) {
+	// THE RELAY PATH IS CHOSEN FROM THE CHANNELS' OWN RECORD, never under the plane's mutex,
+	// which another node's registration may hold across a ledger write.
+	if _, version, ok := p.registeredFor(nodeName); ok && version >= nodeapi.VersionRelayChannel {
+		return p.OpenNodeStream(ctx, nodeName, nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: leaseID})
+	}
+
 	p.mu.Lock()
 	n, known := p.nodes[nodeName]
+
+	var version int
+	if known {
+		version = n.wireVersion
+	}
 	p.mu.Unlock()
 
 	if !known {
 		return nil, fmt.Errorf("%w: node %s is not registered", ErrNoNode, nodeName)
+	}
+
+	// REGISTERED AGAIN AT THE CHANNEL'S WIRE since the record was read: the relay, still.
+	if version >= nodeapi.VersionRelayChannel {
+		return p.OpenNodeStream(ctx, nodeName, nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal, Lease: leaseID})
 	}
 
 	id, wait, err := p.streams.begin(nodeName)

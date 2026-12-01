@@ -13,8 +13,9 @@
 #
 # WHY POLLING RATHER THAN BEING TOLD. A `repository_dispatch` from actions/runner
 # would need a token with write access to this repository held by somebody else, and
-# a dependency pointing the wrong way. Polling costs one unauthenticated request a
-# day.
+# a dependency pointing the wrong way. Polling costs one request a day, made with this
+# run's own read token: an anonymous request shares the hosted runner's address's 60
+# an hour with every other tenant on it, and on 2026-12-01 it was refused with 403.
 name: Runner release
 
 on:
@@ -37,11 +38,14 @@ jobs:
 
       - name: Read the newest release and the current pin
         id: read
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
           body=$(curl -sSf --connect-timeout 10 --max-time 60 --retry 2 \
             -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GH_TOKEN" \
             https://api.github.com/repos/actions/runner/releases/latest)
 
           version=$(printf '%s' "$body" | jq -r '.tag_name' | sed 's/^v//')

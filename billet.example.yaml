@@ -620,6 +620,19 @@ node:
   #
   # reserve_memory: 69GiB
 
+  # HOLD THIS HOST TO THE MEMORY IT HAS NOW (#754), beside what its leases charge:
+  # the node reports MemAvailable and memory pressure every few seconds, and the
+  # control plane sells it no more than it reported available less min_available
+  # (and every charge the reading does not name running), and nothing while the
+  # pressure (`full avg10`, percent) is above max_full_pressure or the reading is
+  # missing or old. Absent, the host buys as before. What makes a smaller tier
+  # memory, or a max_memory above the machine, safe; refused where the guests do
+  # not run on this host.
+  #
+  # memory_guard:
+  #   min_available: 16GiB
+  #   max_full_pressure: 5
+
   # WHERE THIS MACHINE IS, naming one of the control plane's declared sites
   # below. Optional, and only meaningful once a deployment has more than one
   # place. A node claiming a site the control plane does not declare is refused
@@ -815,6 +828,15 @@ node:
     # shared or link-local range.
     #
     # workspace_network: 10.231.0.0/18
+
+    # GIVE A GUEST'S FREED MEMORY BACK TO THE HOST (#753). Every guest this node
+    # boots gets a balloon left deflated, with free page reporting on, so memory a
+    # guest frees stops being resident here instead of staying until its VMM ends.
+    # Off by default until its cost to a job is measured. Needs Firecracker v1.14
+    # or later, which the node proves at its start. A fork restored from a golden
+    # built without it has none.
+    #
+    # free_page_reporting: true
 
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on

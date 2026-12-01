@@ -378,6 +378,62 @@ func (a *Access) handBack() error {
 	return errors.Join(handBackSet(a.dir, acct, IdentityArtefacts), handBackSet(a.dir, acct, LedgerArtefacts))
 }
 
+// ErrNotHandedBack is what root wrote under the identity directory on a host with no
+// recorded service account: it is left root's, which a caller reports rather than
+// fails on, as a control plane run as root reads it.
+var ErrNotHandedBack = errors.New("no service account is recorded on this host, so what root wrote stays root's")
+
+// HandBackNamed gives the service account entries a privileged command wrote inside
+// the identity directory under this access, beyond the fixed identity and ledger
+// sets: dirs are directories and files regular files, each named relative to the
+// directory, never walked. Through the same repair as Release's hand-back, so only a
+// root-owned entry with one link on the directory's mount changes owner, and naming
+// one that is already the account's, or absent, does nothing. The account is read
+// here, under the locks still held; for anyone but root nothing happens, and on a host
+// with no record nothing is changed and ErrNotHandedBack says so, because what root
+// wrote then stays root's.
+func (a *Access) HandBackNamed(dirs, files []string) error {
+	if a == nil || os.Geteuid() != 0 || a.lock == nil || a.dirMoved || len(dirs)+len(files) == 0 {
+		return nil
+	}
+
+	// ROOT ON A HOST WITH NO SERVICE-ACCOUNT RECORD AT ALL (macOS keeps none) leaves
+	// what it wrote root's, and says so rather than nothing.
+	if !retirement.SupportedHere() {
+		return fmt.Errorf("%w: %d entries under %s", ErrNotHandedBack, len(dirs)+len(files), a.dir)
+	}
+
+	acct, err := retirement.ReadServiceAccount()
+
+	switch {
+	case errors.Is(err, retirement.ErrNoServiceAccount):
+		return fmt.Errorf("%w: %d entries under %s", ErrNotHandedBack, len(dirs)+len(files), a.dir)
+	case err != nil:
+		return fmt.Errorf("billet: what was written under %s could not be handed back to the service account, "+
+			"because its record could not be read: %w", a.dir, err)
+	}
+
+	targets := make([]lifeops.RepairTarget, 0, len(dirs)+len(files))
+
+	for _, d := range dirs {
+		targets = append(targets, lifeops.RepairTarget{Name: filepath.ToSlash(d), Dir: true})
+	}
+
+	for _, f := range files {
+		targets = append(targets, lifeops.RepairTarget{Name: filepath.ToSlash(f)})
+	}
+
+	for _, t := range targets {
+		if filepath.IsAbs(t.Name) || t.Name == ".." || strings.HasPrefix(t.Name, "../") {
+			return fmt.Errorf("billet: %s is not under %s, so it is not handed back", t.Name, a.dir)
+		}
+	}
+
+	_, err = repairPaths(a.dir, targets, acct.UID, acct.GID)
+
+	return err
+}
+
 // ServerAccess is the control plane's own take on the exclusion, with
 // the one exemption the protocol keeps: an UNPRIVILEGED server on a host no
 // installer has prepared (no record, positively no global lock) starts as it

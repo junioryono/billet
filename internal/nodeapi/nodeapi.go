@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 56
+	Version = 58
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -734,6 +734,32 @@ const (
 	// MinVersion does not move.
 	VersionCacheRunHint = 55
 
+	// VersionMemoryGuard is the version from which a registration may carry the
+	// node's memory guard (RegisterRequest.MemoryGuard) and a node reports its host's
+	// memory (POST /v1/nodes/{node}/memory) every alloc.MemoryReportEvery (#754).
+	//
+	// REFUSED BY AN OLDER PLANE for the registration field, whose strict decoder
+	// refuses it, so the upgrade is server first; and CHECKED BY THE PLANE AFTER
+	// NEGOTIATION, which drops a guard a pairing below this sends, so a host is
+	// held to its readings only where the plane can receive them. A node reports
+	// only from this version: an older plane has no such route. An unguarded node
+	// sends neither. MinVersion does not move.
+	VersionMemoryGuard = 56
+
+	// VersionRelayChannel is the version from which a node dials a relay channel
+	// (POST /v1/nodes/{node}/channels/{class}, upgraded to ChannelProtocol) after it
+	// registers, on which the plane opens a stream to a guest with no command for each
+	// one (StreamOpen, internal/relay/mux): a job's terminal, a workspace's terminal or
+	// a workspace's preview port (#511, ADR-040).
+	//
+	// A FEATURE AN OLDER PEER CANNOT OFFER, reported rather than refused. GATED BY THE
+	// NODE, which dials only at this version, because an older plane answers the route
+	// with a bare 404; and BY THE PLANE where a stream is wanted: a node below it has no
+	// channel, so a job's terminal goes on through CommandAttach and a workspace's
+	// terminal and previews answer that they are not offered. Nothing is added to any
+	// body the older peers exchange. MinVersion does not move.
+	VersionRelayChannel = 57
+
 	// VersionWorkspaceNetwork is the version from which a workspace's launch, fork and
 	// resume carry its network (WorkspaceCommand.Network, ADR-017, #976): the egress
 	// list and preview ports recorded on the workspace, which its node enforces.
@@ -747,7 +773,7 @@ const (
 	// node lets go of a workspace's checkout at its teardown (#976), so a workspace
 	// compute's destroy goes only to a process at it (WorkspaceDispatch.MinWire): an
 	// older one would stop the VMM and leave the checkout mapped.
-	VersionWorkspaceNetwork = 56
+	VersionWorkspaceNetwork = 58
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -927,6 +953,9 @@ type RegisterRequest struct {
 	// From VersionArchitectures; empty is "reports none", which places the node
 	// only for tiers that name no architecture.
 	Architectures []config.Arch `json:"architectures,omitempty"`
+	// MemoryGuard is what this node's memory guard holds its purchases to
+	// (VersionMemoryGuard, #754), absent for a node that is not guarded.
+	MemoryGuard *MemoryGuard `json:"memory_guard,omitempty"`
 	// Site is where this machine is, or empty in a deployment that has one place.
 	Site string `json:"site,omitempty"`
 	// SiteStore is the store this node's caches use, sent from VersionSiteStore by a
@@ -1067,6 +1096,13 @@ type RegisterResponse struct {
 // registration is where an incarnation is CLAIMED; this is how each later
 // request proves it is still the process that claimed it.
 const HeaderIncarnation = "Billet-Incarnation"
+
+// HeaderChannelDial carries, on a relay channel's dial, the dialling process's own
+// number for it: one more than its last dial, from 1. THE NODE NUMBERS IT, before the
+// request leaves, because only the node knows which of two dials it gave up on; a
+// number the plane gave as each arrived would rank a dial that was stalled on the way
+// above the retry that replaced it (#511, VersionRelayChannel).
+const HeaderChannelDial = "Billet-Channel-Dial"
 
 // HeaderDestroysRunning carries, on a poll, the command ids of the destroys the
 // node holds: queued or running beside its loop. The plane gives back as lost only
@@ -1548,3 +1584,26 @@ type CommandResult struct {
 	// Workspace is a workspace or golden command's answer (VersionWorkspaces).
 	Workspace *WorkspaceResult `json:"workspace,omitempty"`
 }
+
+// MemoryGuard is a node's memory guard as its registration states it (#754).
+type MemoryGuard struct {
+	MinAvailableBytes int64   `json:"min_available_bytes"`
+	MaxFullPressure   float64 `json:"max_full_pressure"`
+}
+
+// MemoryReportRequest is one reading of a guarded node's host memory
+// (VersionMemoryGuard): the kernel's MemAvailable, its memory `full avg10` in
+// percent, and the leases whose guests it had running. The plane stamps it with its
+// own clock when it arrives.
+type MemoryReportRequest struct {
+	AvailableBytes int64   `json:"available_bytes"`
+	FullPressure   float64 `json:"full_pressure"`
+	// RunningLeases are the leases whose guests the node had running when it
+	// measured, snapshotted before MemAvailable: the only open charges the reading
+	// includes. Every other charge on the host counts against it.
+	RunningLeases []string `json:"running_leases,omitempty"`
+}
+
+// MaxRunningLeases bounds a memory report's running leases: far past what one host
+// runs at once.
+const MaxRunningLeases = 4096

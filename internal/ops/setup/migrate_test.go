@@ -803,7 +803,7 @@ func stubGH(t *testing.T, exit string) string {
 	record := filepath.Join(dir, "args")
 	script := "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\" >> '" + record + "'; done\n" +
 		"cat > '" + record + ".body'\necho https://github.com/acme/api/pull/7\n" + exit + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "gh"), []byte(script), 0o755); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(dir, "gh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -1146,7 +1146,7 @@ func TestMigrateWorkflowsOpenPRWantsTheBranchSent(t *testing.T) {
 
 	stub := t.TempDir()
 	script := "#!/bin/sh\nif [ \"$1\" = push ]; then printf 'To elsewhere\\nDone\\n'; exit 0; fi\nexec '" + gitPath + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(stub, "git"), []byte(script), 0o755); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(stub, "git"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", stub+string(os.PathListSeparator)+os.Getenv("PATH"))

@@ -12,6 +12,10 @@
     "architectures": [
       "RegisterRequest.architectures[0]"
     ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
     "site": "RegisterRequest.site",
     "site_store": "RegisterRequest.site_store",
     "vcpu": 1432503943,
@@ -51,6 +55,10 @@
     "architectures": [
       "RegisterRequest.architectures[0]"
     ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
     "site": "RegisterRequest.site",
     "site_store": "RegisterRequest.site_store",
     "vcpu": 1432503943,
@@ -90,6 +98,10 @@
     "architectures": [
       "RegisterRequest.architectures[0]"
     ],
+    "memory_guard": {
+      "min_available_bytes": 1354857396,
+      "max_full_pressure": 5246.375
+    },
     "site": "RegisterRequest.site",
     "site_store": "RegisterRequest.site_store",
     "vcpu": 1432503943,

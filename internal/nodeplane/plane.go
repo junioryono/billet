@@ -76,6 +76,9 @@ const defaultPollTimeout = 50 * time.Second
 
 // Plane tracks nodes and routes commands to them.
 type Plane struct {
+	// memory is each guarded node's newest memory reading (#754), which the
+	// allocator asks through MemoryReading.
+	memory memoryReadings
 	// owners records which incarnation was given the launch for each lease.
 	//
 	// A SUPERSEDED PROCESS MAY MAINTAIN WHAT IT HOLDS AND NOTHING ELSE. Routing by node
@@ -164,8 +167,13 @@ type Plane struct {
 	sshAttach *nodeapi.SSHAttachSpec
 	// logIndexID names the index of job logs this control plane holds, empty for none.
 	logIndexID string
-	// streams are the connections nodes dial back on command.
+	// streams are the connections nodes below VersionRelayChannel dial back on command.
 	streams streamBook
+	// channels are the relay channels nodes dial after they register (VersionRelayChannel).
+	channels channelBook
+	// regMu guards regs, each node's registration as the relay channels read it.
+	regMu sync.Mutex
+	regs  map[string]*registered
 	// macOSLimit is the macOS guests the deployment places on a named node, which a
 	// registration's answer carries; nil answers none, as a plane in a test does.
 	macOSLimit func(node string) int
@@ -500,6 +508,7 @@ func (p *Plane) ForgetForTest(name string) {
 	defer p.mu.Unlock()
 
 	delete(p.nodes, name)
+	p.unpublishRegistration(name)
 }
 
 // RegistrationSettledForTest reports whether the named node is installed and no
@@ -646,7 +655,97 @@ func New(log *slog.Logger, deployment string, leaseTTL time.Duration, opts ...Op
 		o(p)
 	}
 
+	p.channels.claim = p.claimDial
+
 	return p
+}
+
+// registered is what the relay channels read of a node's registration, kept apart from the
+// node's record: the channel book reads it under its own lock, and the plane's mutex may be
+// held across a ledger write. regMu is a leaf, never held across anything.
+type registered struct {
+	incarnation string
+	version     int
+	// dial is the newest relay channel dial this incarnation's process numbered that the
+	// plane took, zero for none; it starts again with each incarnation, as the process's
+	// numbering does, and goes with the registration.
+	dial uint64
+	// gone is closed when this registration ends, by a successor's or by the node being
+	// forgotten: every channel taken under it closes then.
+	gone chan struct{}
+	// forgotten is a record kept after its node was forgotten, for its dial number alone:
+	// the same process registering again goes on from it, so a dial it gave up on before
+	// is never taken. Kept per node name, as the plane's tombstones are.
+	forgotten bool
+}
+
+// publishRegistration records n's registration for the relay channels. Caller holds p.mu,
+// so the record changes in the order the registrations do.
+func (p *Plane) publishRegistration(n *node) {
+	p.regMu.Lock()
+	defer p.regMu.Unlock()
+
+	if p.regs == nil {
+		p.regs = map[string]*registered{}
+	}
+
+	r, ok := p.regs[n.name]
+
+	switch {
+	case !ok || r.incarnation != n.incarnation:
+		if ok && !r.forgotten {
+			close(r.gone)
+		}
+
+		r = &registered{gone: make(chan struct{})}
+		p.regs[n.name] = r
+	case r.forgotten:
+		// THE SAME PROCESS, REGISTERED AGAIN: its dial number goes on.
+		r.gone, r.forgotten = make(chan struct{}), false
+	}
+
+	r.incarnation, r.version = n.incarnation, n.wireVersion
+}
+
+// unpublishRegistration forgets a node's registration for the relay channels.
+func (p *Plane) unpublishRegistration(name string) {
+	p.regMu.Lock()
+	defer p.regMu.Unlock()
+
+	r, ok := p.regs[name]
+	if !ok || r.forgotten {
+		return
+	}
+
+	close(r.gone)
+
+	// KEPT ONLY FOR A DIAL NUMBER TO GO ON FROM: a node that never dialled leaves nothing.
+	if r.dial == 0 {
+		delete(p.regs, name)
+
+		return
+	}
+
+	r.forgotten = true
+}
+
+// claimDial records dial as the newest relay channel dial of node's process incarnation,
+// and answers the channel closed when that registration ends; nil for another process, for
+// a wire below the channel's, and for a dial no newer than one already taken, all read in
+// the one critical section.
+func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) <-chan struct{} {
+	p.regMu.Lock()
+	defer p.regMu.Unlock()
+
+	r, ok := p.regs[nodeName]
+	if !ok || r.forgotten || r.incarnation != incarnation || r.version < nodeapi.VersionRelayChannel ||
+		dial <= r.dial {
+		return nil
+	}
+
+	r.dial = dial
+
+	return r.gone
 }
 
 // Watch expires silent nodes until the context ends.
@@ -998,7 +1097,20 @@ func (p *Plane) Register(
 	intent := p.beginRegistration(req.Node)
 	defer p.finishRegistration(req.Node, intent)
 
-	return p.register(ctx, req, intent, negotiated, nodeWire)
+	resp, err := p.register(ctx, req, intent, negotiated, nodeWire)
+	if err == nil {
+		p.registered(req.Node)
+	}
+
+	return resp, err
+}
+
+// registered is what follows every accepted registration, on each path that accepts one
+// (Register, and the wire's handler.register), once register has let the plane's mutex go:
+// the book's lock comes first. A SUPERSEDED PROCESS'S RELAY CHANNEL GOES WITH ITS
+// REGISTRATION, with every stream on it, not at the next open that finds it.
+func (p *Plane) registered(node string) {
+	p.channels.dropSuperseded(node, p.registrationOf(node))
 }
 
 // ArrivingForRegistration discards what a host had PROVED to a compute barrier,
@@ -1421,6 +1533,7 @@ func (p *Plane) register(
 			Release:          safeRelease(req.Release),
 			Digest:           negotiatedDigest(req.InstalledDigest, negotiated),
 			Architectures:    negotiatedArchitectures(req.Architectures, negotiated),
+			MemoryGuard:      negotiatedMemoryGuard(req.MemoryGuard, negotiated),
 			WireMin:          nodeWire.Min,
 			WireMax:          nodeWire.Max,
 			WireVersion:      negotiated,
@@ -1560,6 +1673,7 @@ func (p *Plane) register(
 	// in a separate process with no view of this map; this copy is what dispatch
 	// consults before sending a command a host's wire may not have.
 	n.wireVersion = negotiated
+	p.publishRegistration(n)
 	// NOR DOES IT SAY WHAT THE NAME'S PROCESS LAUNCHES, which a registration
 	// claiming no incarnation does not replace. Below VersionArchitectures it
 	// still clears the list, the direction that refuses rather than misplaces.
@@ -3149,6 +3263,7 @@ func (p *Plane) forgetNodeLocked(n *node) {
 	}
 
 	delete(p.nodes, n.name)
+	p.unpublishRegistration(n.name)
 }
 
 // rememberLateLocked keeps one tombstone past its node record, within the

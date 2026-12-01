@@ -1,0 +1,21 @@
+-- migration 91: workspace_network
+--
+-- WHAT A WORKSPACE MAY REACH, AND WHAT MAY REACH IT, IS ITS OWN (ADR-017, #976). A
+-- workspace's egress is always an allowlist, enforced by its node on the host's end of
+-- its veth (#510), and the relay reaches its guest only on a permitted preview port.
+-- Neither is a node's to choose, and both must be the same on every VMM the workspace
+-- ever runs in, so they are recorded on the workspace when it is created: the request's
+-- list, or server.workspaces.network when it names none, refused unless the configured
+-- one covers it. A fork records its source's.
+--
+-- network is that list and those ports as JSON, {"allow":[...],"preview_ports":[...]}
+-- (workspace.Network). Empty is a row from before this migration, and a node is never
+-- asked to launch one: a workspace without a list would run open, which is the one
+-- outcome the list exists to prevent.
+--
+-- Everything between the markers below is PUBLISHED BYTES; the prose is not.
+-- Reformat one tab and every ledger that applied this migration refuses to open.
+
+-- +billet:statement
+ALTER TABLE workspaces ADD COLUMN network TEXT NOT NULL DEFAULT ''
+-- +billet:end

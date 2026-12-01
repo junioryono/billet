@@ -19,7 +19,7 @@ type Network struct {
 }
 
 // ErrNoNetwork is a workspace recorded with no network: one from before it was
-// recorded (migration 89), which no node is asked to launch, since a workspace's
+// recorded (migration 91), which no node is asked to launch, since a workspace's
 // egress is always a list.
 var ErrNoNetwork = errors.New("the workspace records no network")
 

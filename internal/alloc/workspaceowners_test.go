@@ -192,7 +192,7 @@ func TestAForkIsRecordedOnlyForTheSourcesProvedOwner(t *testing.T) {
 	}
 
 	// AND ITS NETWORK, which reaches what the source's does and no more; a source
-	// recorded with none (a row from before migration 89) forks nothing.
+	// recorded with none (a row from before migration 91) forks nothing.
 	if src := wsOf(t, a, source.ID).Network; back.Network == "" || back.Network != src {
 		t.Errorf("the fork recorded network %q, want the source's %q", back.Network, src)
 	}

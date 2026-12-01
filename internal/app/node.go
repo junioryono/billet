@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awssig"
 	"github.com/junioryono/billet/internal/config"
@@ -24,6 +25,7 @@ import (
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/macoslimit"
 	"github.com/junioryono/billet/internal/node"
+	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeclient"
 	"github.com/junioryono/billet/internal/nodeending"
 	"github.com/junioryono/billet/internal/power"
@@ -33,6 +35,7 @@ import (
 	"github.com/junioryono/billet/internal/provider/ec2"
 	"github.com/junioryono/billet/internal/provider/firecracker"
 	"github.com/junioryono/billet/internal/provider/tart"
+	"github.com/junioryono/billet/internal/psi"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/store/ceph"
 	jobusage "github.com/junioryono/billet/internal/usage"
@@ -259,6 +262,10 @@ func (n *Node) open(ctx context.Context, bundle *wirecert.Bundle) error {
 		return err
 	}
 
+	if err := requirePageReporting(ctx, p); err != nil {
+		return err
+	}
+
 	n.client, n.provider = client, p
 
 	return nil
@@ -305,6 +312,14 @@ var _ nodeclient.HandingOver = (*node.Runner)(nil)
 // AND ITS CUSTODY, so a signature that drifted would leave a superseded process
 // refused its own leases by a controller that replaced the one it knew (#685).
 var _ nodeclient.CustodyFollower = (*node.Runner)(nil)
+
+// AND WHAT A RELAY STREAM REACHES, and the terminal a command below the relay channel
+// reaches, so a signature that drifted would leave a node dialling a channel and
+// refusing every stream on it (#511), or answering no attach at all.
+var (
+	_ nodeclient.StreamOpener  = (*node.Runner)(nil)
+	_ nodeclient.GuestAttacher = (*node.Runner)(nil)
+)
 
 // NodeHost is what the node takes from this process and machine.
 type NodeHost struct {
@@ -449,6 +464,9 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 	if err := host.Ready(); err != nil {
 		return fmt.Errorf("node readiness: %w", err)
 	}
+	if err := checkNodeMemoryGuard(cfg, hostMeminfoPath, psi.MemoryPath); err != nil {
+		return err
+	}
 
 	err = RunNodeLoop(ctx, n.client, runner, nodeclient.LoopOptions{
 		Provider:       cfg.Node.Provider,
@@ -461,6 +479,13 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		EC2Shapes:      RemoteShapes(cfg),
 		Architectures:  NodeArchitectures(cfg, runtime.GOARCH),
 		CodeBuildFleet: codeBuildFleet(cfg),
+		// WHAT ITS MEMORY GUARD HOLDS IT TO, and how it reads its host (#754); none for
+		// a node that is not guarded.
+		MemoryGuard: NodeMemoryGuard(cfg),
+		ReadMemory: func() (nodeapi.MemoryReportRequest, bool) {
+			return nodeMemoryReading(runner, hostMeminfoPath, psi.MemoryPath, memorySampleBound)
+		},
+		MemoryEvery: alloc.MemoryReportEvery,
 		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend
 		// that runs none says nothing, and is placed none (ADR-017).
 		Workspaces: NodeWorkspaceCapability(ctx, n.provider, slog.Default()),
