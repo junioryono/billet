@@ -2,6 +2,7 @@ package ws
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -74,7 +75,14 @@ type fakeEdge struct {
 	// clientRefused answers every refresh 401 naming invalid_client; nullList
 	// answers a list with no array. deviceAsked counts device requests.
 	limited, deviceRefused, clientRefused, nullList bool
-	deviceAsked                                     int
+	// answerID, when set, is the workspace a suspend or a read is answered with;
+	// deviceStatus and deviceBody, when set, are the device endpoint's answer.
+	answerID string
+	// clientStatus, when set, is the status clientRefused answers with.
+	clientStatus int
+	deviceStatus int
+	deviceBody   map[string]any
+	deviceAsked  int
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -125,7 +133,13 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		e.mu.Lock()
 		e.deviceAsked++
 		interval, failing, refused := e.interval, e.deviceFailing, e.deviceRefused
+		status, body := e.deviceStatus, e.deviceBody
 		e.mu.Unlock()
+		if body != nil {
+			writeJSON(w, status, body)
+
+			return
+		}
 		if refused {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "made_up_word",
 				"error_description": "echoed-sekrit"})
@@ -171,7 +185,26 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		if !e.authorised(w, r) {
 			return
 		}
-		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one", State: "running"})
+		e.mu.Lock()
+		id := e.answerID
+		e.mu.Unlock()
+		if id == "" {
+			id = r.PathValue("id")
+		}
+		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: "running"})
+	})
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		e.mu.Lock()
+		id := e.answerID
+		e.mu.Unlock()
+		if id == "" {
+			id = r.PathValue("id")
+		}
+		writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: "running",
+			Request: "suspend"})
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": map[string]string{"code": "not_found",
@@ -295,7 +328,7 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if e.clientRefused {
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_client"})
+			writeJSON(w, cmp.Or(e.clientStatus, http.StatusUnauthorized), map[string]string{"error": "invalid_client"})
 
 			return
 		}
@@ -1931,6 +1964,27 @@ func TestARefreshAnsweredOtherThanTheEdgeDoesIsNoRefusal(t *testing.T) {
 	}
 }
 
+// INVALID_CLIENT ON A 400 IS NO END OF A SIGN-IN EITHER: only invalid_grant is.
+func TestARefreshRefusedForItsClientIsNoEnd(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.clientRefused, e.clientStatus = true, http.StatusBadRequest
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(t.Context(), env, []string{"ls"})
+	if err == nil || !strings.Contains(err.Error(), "try again") || strings.Contains(err.Error(), "ended") {
+		t.Errorf("a refresh answered 400 invalid_client: %v", err)
+	}
+	if kept, err := loadCredentials(dir); err != nil || kept.RefreshToken != "brt_first" {
+		t.Errorf("the sign-in was not kept: %v", err)
+	}
+}
+
 // LOGOUT FORGETS A FILE THAT IS NOT A WHOLE SIGN-IN, revoking what survives in it.
 func TestLogoutForgetsAHalfWrittenSignIn(t *testing.T) {
 	t.Parallel()
@@ -1968,5 +2022,144 @@ func TestAListWithoutItsArrayIsNotEmpty(t *testing.T) {
 	}
 	if err := Run(t.Context(), env, []string{"ls"}); err == nil || strings.Contains(out.String(), "No workspaces") {
 		t.Errorf("a list without its array: %v, %q", err, out.String())
+	}
+}
+
+// AN ANSWER NAMING ANOTHER WORKSPACE is not the request's: nothing is said to be
+// recorded.
+func TestAMutationAnsweredForAnotherWorkspaceIsNotRecorded(t *testing.T) {
+	t.Parallel()
+
+	for name, answer := range map[string]string{"this one": "", "another": strings.Repeat("2", 32), "none": "-"} {
+		e := newFakeEdge(t)
+		if answer == "-" {
+			answer = " "
+		}
+		e.answerID = answer
+		out := &syncBuffer{}
+		env := testEnv(t, out, nil)
+		if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+			AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+			t.Fatal(err)
+		}
+		err := Run(t.Context(), env, []string{"suspend", strings.Repeat("1", 32)})
+		if recorded := strings.Contains(out.String(), "Recorded"); (name == "this one") != (err == nil && recorded) {
+			t.Errorf("a suspend answered for %s: %v, %q", name, err, out.String())
+		}
+	}
+}
+
+// LOGOUT NEVER FOLLOWS A SIGN-IN FILE OTHERS MAY WRITE: nothing in it is sent
+// anywhere, and the file goes.
+func TestLogoutSendsNothingFromAFileOthersMayWrite(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	path := filepath.Join(dir, credentialsFile)
+	body := `{"server":"` + e.srv.URL + `","login_id":"one","refresh_token":"brt_left"}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(t.Context(), env, []string{"logout"}); err != nil {
+		t.Fatalf("logout of a file others may write: %v", err)
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 0 {
+		t.Errorf("a token from a file others may write was sent: %v", revoked)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the file was kept: %v", err)
+	}
+}
+
+// A DEVICE ANSWER THAT IS NOT PLAINLY ONE OR THE OTHER is could-not-tell: an error
+// on a 200, a refusal beside codes.
+func TestADeviceAnswerThatContradictsItselfIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for name, a := range map[string]struct {
+		status int
+		body   map[string]any
+	}{
+		"an error on a 200": {http.StatusOK, map[string]any{"error": "access_denied", "device_code": "bdc_x",
+			"user_code": "BCDF-GHJK"}},
+		"a refusal beside codes": {http.StatusBadRequest, map[string]any{"error": "access_denied",
+			"device_code": "bdc_x", "user_code": "BCDF-GHJK"}},
+	} {
+		e := newFakeEdge(t)
+		e.deviceStatus, e.deviceBody = a.status, a.body
+		env := testEnv(t, io.Discard, nil)
+		err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"})
+		if err == nil || !strings.Contains(err.Error(), "try again") || strings.Contains(err.Error(), "refused") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+
+	e := newFakeEdge(t)
+	e.deviceStatus, e.deviceBody = http.StatusBadRequest, map[string]any{"error": "access_denied"}
+	env := testEnv(t, io.Discard, nil)
+	if err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"}); err == nil ||
+		!strings.Contains(err.Error(), "refused") {
+		t.Errorf("a plain refusal: %v", err)
+	}
+}
+
+// A READ OF ONE WORKSPACE ANSWERED FOR ANOTHER is not its state, so show and every
+// wait refuse it.
+func TestAReadAnsweredForAnotherWorkspaceIsNotItsState(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.answerID = strings.Repeat("2", 32)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), env, []string{"show", strings.Repeat("1", 32)}); err == nil ||
+		strings.Contains(out.String(), "feature-one") {
+		t.Errorf("a read answered for another workspace: %v, %q", err, out.String())
+	}
+}
+
+// LOGOUT OF A SIGN-IN THAT KEPT ONLY ITS ACCESS TOKEN ends the grant with that.
+func TestLogoutRevokesWithTheAccessTokenWhenThatIsAllThatIsLeft(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	body := `{"server":"` + e.srv.URL + `","login_id":"one","access_token":"bat_left"}`
+	if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(t.Context(), env, []string{"logout"}); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "bat_left" {
+		t.Errorf("the access token that was left was not revoked: %v", revoked)
+	}
+}
+
+// THE CLI'S ANSWERS SERIALISED RENDER NOTHING OF THEIR TOKENS OR CODES.
+func TestTheAnswersSerialisedRenderNoSecret(t *testing.T) {
+	t.Parallel()
+
+	for _, v := range []any{tokenAnswer{AccessToken: "s3cret-a", RefreshToken: "s3cret-r"},
+		&tokenAnswer{AccessToken: "s3cret-a"}, deviceAnswer{DeviceCode: "s3cret-d"}, &deviceAnswer{DeviceCode: "s3cret-d"}} {
+		body, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "s3cret") {
+			t.Errorf("%T serialised its secret: %s", v, body)
+		}
 	}
 }

@@ -252,6 +252,9 @@ func (tokenAnswer) LogValue() slog.Value { return slog.StringValue("[redacted]")
 // Format renders an answer [redacted] under every verb.
 func (tokenAnswer) Format(f fmt.State, _ rune) { writeRedacted(f) }
 
+// MarshalJSON renders nothing of the answer's tokens either.
+func (tokenAnswer) MarshalJSON() ([]byte, error) { return []byte(`"[redacted]"`), nil }
+
 // postToken posts form to the token endpoint and reads its answer, which is JSON
 // whatever its status.
 func postToken(ctx context.Context, hc *http.Client, access *accessCredential, server string, form url.Values,

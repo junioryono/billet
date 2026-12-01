@@ -557,21 +557,6 @@ func (s *Server) lose(ctx context.Context, row *Session, by string) {
 	s.endTokensOf(ctx, row.SubjectID, madeBy, by)
 }
 
-// appendNew is ids and then those of more it does not hold already.
-func appendNew(ids, more []string) []string {
-	have := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		have[id] = true
-	}
-	for _, id := range more {
-		if !have[id] {
-			ids = append(ids, id)
-		}
-	}
-
-	return ids
-}
-
 // dropPerson drops every GitHub session of a person this process holds: GitHub
 // ended their access, which no session of theirs outlives here, each signing in
 // again to be proved afresh.
@@ -708,8 +693,10 @@ func (s *Server) Watch(ctx context.Context) {
 	tSince, tAfter := since, ""
 	tReconciled := reconciled
 	// tLeft is a token reconciliation its budget cut short: the rows it did not
-	// read, read first on the next pass.
+	// read, read first on the next pass; tPass every row the pass took up, read or
+	// not, so it goes on with only what came into flight since.
 	var tLeft []string
+	var tPass map[string]bool
 
 	for {
 		select {
@@ -731,20 +718,17 @@ func (s *Server) Watch(ctx context.Context) {
 			s.retryEnds(tick)
 
 			if len(s.inflight.ids()) == 0 {
-				tSince, tAfter, tLeft = now.Add(-watchOverlap), "", nil
+				tSince, tAfter, tLeft, tPass = now.Add(-watchOverlap), "", nil, nil
 			} else {
 				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
 				if tLeft != nil || now.Sub(tReconciled) >= reconcileEvery {
-					// WHAT A CUT PASS LEFT, THEN WHAT IS IN FLIGHT NOW: a row that keeps
-					// failing never keeps a grant that came into flight since unread.
-					ids := tLeft
-					if ids != nil {
-						ids = appendNew(ids, s.inflight.ids())
-					} else {
-						ids = s.inflight.ids()
-					}
+					// WHAT A CUT PASS LEFT, THEN WHAT CAME INTO FLIGHT SINCE IT BEGAN: a
+					// grant that came into flight is never kept unread behind a slow row,
+					// and a row this pass already read is not read again, so a pass ends.
+					var ids []string
+					ids, tPass = passOf(tLeft, tPass, s.inflight.ids())
 					if tLeft = s.reconcileTokens(tick, now, ids); tLeft == nil {
-						tReconciled = s.opts.Now()
+						tReconciled, tPass = s.opts.Now(), nil
 					}
 				}
 			}
@@ -970,4 +954,23 @@ func (s *Server) Sweep(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// passOf is what a token reconciliation reads next: what the pass left unread, then
+// whatever in flight the pass has not taken up, which it now has. A pass with
+// nothing left begins again with everything in flight.
+func passOf(left []string, pass map[string]bool, inflight []string) ([]string, map[string]bool) {
+	if left == nil {
+		pass = map[string]bool{}
+	}
+
+	ids := left
+	for _, id := range inflight {
+		if !pass[id] {
+			pass[id] = true
+			ids = append(ids, id)
+		}
+	}
+
+	return ids, pass
 }

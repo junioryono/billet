@@ -518,6 +518,9 @@ func (deviceAnswer) LogValue() slog.Value { return slog.StringValue("[redacted]"
 // Format renders an answer [redacted] under every verb.
 func (deviceAnswer) Format(f fmt.State, _ rune) { writeRedacted(f) }
 
+// MarshalJSON renders nothing of the answer's codes either.
+func (deviceAnswer) MarshalJSON() ([]byte, error) { return []byte(`"[redacted]"`), nil }
+
 // deviceLogin is the device authorization grant (RFC 8628): a code the person
 // enters in a browser anywhere, and polling until they approve it.
 func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *accessCredential, origin string,
@@ -555,12 +558,12 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in; try again", origin, resp.StatusCode)
 	case decodeErr != nil:
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in, not as one", origin, resp.StatusCode)
-	case resp.StatusCode != http.StatusOK && (resp.StatusCode != http.StatusBadRequest || !oauthWords[d.Error]):
+	case resp.StatusCode == http.StatusBadRequest && oauthWords[d.Error] && d.DeviceCode == "" && d.UserCode == "":
+		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s)", oauthWord(d.Error))
+	case resp.StatusCode != http.StatusOK || d.Error != "":
+		// ANYTHING ELSE THAT IS NOT A PLAIN ANSWER, an error on a 200 or a refusal
+		// beside codes, is could-not-tell.
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in; try again", origin, resp.StatusCode)
-	case resp.StatusCode != http.StatusOK:
-		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s)", oauthWord(d.Error))
-	case d.Error != "":
-		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s)", oauthWord(d.Error))
 	case d.DeviceCode == "" || d.UserCode == "" || !strings.HasPrefix(d.VerificationURI, origin+"/"):
 		return tokenAnswer{}, fmt.Errorf("%s's device sign-in answered without a code or on another origin", origin)
 	}
@@ -632,9 +635,11 @@ func logout(ctx context.Context, env cli.Env, args []string) error {
 		return nil
 	}
 	if err != nil {
-		// A FILE THAT IS NOT A WHOLE SIGN-IN is still the person's to forget: what
-		// can be revoked with what survives in it is, and the file goes either way.
-		left, ok := leftoverSignIn(dir)
+		// A FILE THAT IS NOT A WHOLE SIGN-IN is still the person's to forget: one read
+		// whole, private and theirs, is revoked with the refresh token that survives
+		// in it, and any other goes without the control plane being told.
+		left, ok := creds, errors.Is(err, errPartialSignIn) && creds.Server != "" &&
+			(creds.RefreshToken != "" || creds.AccessToken != "")
 		if !ok {
 			fmt.Fprintf(env.Stderr, "the sign-in could not be read (%v), so the control plane was not told to end "+
 				"it; an operator ends it with `billet sessions revoke`\n", err)
@@ -671,7 +676,13 @@ func logout(ctx context.Context, env cli.Env, args []string) error {
 
 // revoke ends the sign-in's grant at the control plane (RFC 7009).
 func (c *client) revoke(ctx context.Context) error {
-	form := url.Values{"token": {c.creds.RefreshToken.Reveal()}, "client_id": {cliClientID}}
+	// THE REFRESH TOKEN ENDS THE WHOLE GRANT; a sign-in that kept only its access
+	// token ends the grant with that.
+	token := c.creds.RefreshToken
+	if token == "" {
+		token = c.creds.AccessToken
+	}
+	form := url.Values{"token": {token.Reveal()}, "client_id": {cliClientID}}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.creds.Server+"/oauth/revoke",
 		strings.NewReader(form.Encode()))

@@ -366,6 +366,12 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 		return
 	}
 
+	if p.Kind == webauth.KindGitHub && s.lostSince(p.SubjectID, proved) {
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
+			"GitHub ended your access while you were signing in; sign in again")
+
+		return
+	}
 	if err := s.opts.Store.Create(r.Context(), NewSession{ID: id, TokenHash: secret.Hash(), CSRFHash: csrf.Hash(),
 		Kind: p.Kind, Issuer: p.Issuer, Subject: p.Subject, SubjectID: p.SubjectID, DisplayName: p.DisplayName,
 		CreatedAt: now, ExpiresAt: expires}); err != nil {

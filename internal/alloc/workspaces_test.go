@@ -1002,3 +1002,28 @@ func TestADestroyRecordedMidStartSurvivesTheStart(t *testing.T) {
 			got.State, got.Request)
 	}
 }
+
+// THE SAME REQUEST AGAIN IS THE SAME ACT: who asked first, and the epoch, stand, so
+// two removals racing record one.
+func TestTheSameRequestAgainRecordsNothingMore(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := runningWorkspace(t, a, g, "again")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+	first := wsOf(t, a, ws.ID)
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "hubot"); err != nil {
+		t.Fatalf("the same request again: %v", err)
+	}
+	again := wsOf(t, a, ws.ID)
+
+	if again.Epoch != first.Epoch || again.RequestedBy != "octocat" || again.RequestedAt != first.RequestedAt {
+		t.Errorf("the same request again moved the record: epoch %d to %d, by %q, at %q to %q", first.Epoch,
+			again.Epoch, again.RequestedBy, first.RequestedAt, again.RequestedAt)
+	}
+}

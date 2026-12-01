@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/webauth"
 )
@@ -1643,16 +1644,15 @@ func TestASignInIsProvedAsOfItsQuestion(t *testing.T) {
 	if cb.Code != http.StatusForbidden || cookiesOf(cb)["__Host-billet-session"] != nil {
 		t.Fatalf("a sign-in proved before the end answered %d with cookies %v", cb.Code, cookiesOf(cb))
 	}
+	// NO ROW IS MADE: the sign-in is judged before it is written.
 	r.store.mu.Lock()
-	var standing []string
-	for id, row := range r.store.byID {
-		if row.EndedAt.IsZero() {
-			standing = append(standing, id)
-		}
+	var rows []string
+	for id := range r.store.byID {
+		rows = append(rows, id)
 	}
 	r.store.mu.Unlock()
-	if len(standing) != 0 {
-		t.Errorf("sessions still stand after a sign-in proved before the end: %v", standing)
+	if len(rows) != 0 {
+		t.Errorf("a sign-in proved before the end wrote sessions %v", rows)
 	}
 	_ = a
 }
@@ -2240,8 +2240,10 @@ func TestLostAccessReachesEverySessionOfThePerson(t *testing.T) {
 		t.Fatalf("the first session, asked again, answered %d", rec.Code)
 	}
 
-	if rec := r.do(http.MethodGet, "/api/v1/jobs", second.send); rec.Code == http.StatusOK {
-		t.Error("another session of the person's was served after GitHub ended their access")
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", second.send); rec.Code != http.StatusUnauthorized ||
+		!strings.Contains(rec.Body.String(), string(api.CodeSignInAgain)) {
+		t.Errorf("another session of the person's answered %d (%s) after GitHub ended their access; want a sign-in",
+			rec.Code, rec.Body.String())
 	}
 }
 
@@ -2260,7 +2262,32 @@ func TestLostAccessReachesEverySessionWithoutTokens(t *testing.T) {
 	if rec := r.do(http.MethodGet, "/api/v1/jobs", first.send); rec.Code != http.StatusForbidden {
 		t.Fatalf("the first session, asked again, answered %d", rec.Code)
 	}
-	if rec := r.do(http.MethodGet, "/api/v1/jobs", second.send); rec.Code == http.StatusOK {
-		t.Error("another session of the person's was served after GitHub ended their access")
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", second.send); rec.Code != http.StatusUnauthorized ||
+		!strings.Contains(rec.Body.String(), string(api.CodeSignInAgain)) {
+		t.Errorf("another session of the person's answered %d (%s) after GitHub ended their access; want a sign-in",
+			rec.Code, rec.Body.String())
+	}
+}
+
+// A PASS CUT SHORT GOES ON WITH WHAT IT LEFT and what came into flight since it
+// began, never again with what it already read, so a pass over a set that holds
+// still ends.
+func TestAPassGoesOnWithWhatItLeftAndWhatIsNew(t *testing.T) {
+	t.Parallel()
+
+	ids, pass := passOf(nil, nil, []string{"a", "b", "c", "d"})
+	if strings.Join(ids, ",") != "a,b,c,d" {
+		t.Fatalf("a new pass reads %v", ids)
+	}
+
+	// A, B READ; C, D LEFT; E CAME INTO FLIGHT; A, B, C, D STILL IN FLIGHT.
+	ids, pass = passOf([]string{"c", "d"}, pass, []string{"a", "b", "c", "d", "e"})
+	if strings.Join(ids, ",") != "c,d,e" {
+		t.Errorf("a pass going on reads %v; want c,d,e", ids)
+	}
+
+	// THE PASS ENDED: the next begins with everything in flight.
+	if ids, _ = passOf(nil, pass, []string{"a", "e"}); strings.Join(ids, ",") != "a,e" {
+		t.Errorf("a pass after an ended one reads %v; want a,e", ids)
 	}
 }

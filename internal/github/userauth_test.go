@@ -31,8 +31,10 @@ type signInGitHub struct {
 	// installation 78's repositories, listed beside 77's.
 	listJSON          string
 	installationsJSON string
-	secondRepos       []string
-	tokenBody         string
+	// userJSON, when set, is the person's record in place of octocat's.
+	userJSON    string
+	secondRepos []string
+	tokenBody   string
 	// tokenStatus, when set, is the token answer's status in place of 200.
 	tokenStatus int
 	userStatus  int
@@ -64,6 +66,11 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 		g.asked.Add(1)
 		if !g.authorised(r) || g.userStatus != http.StatusOK {
 			w.WriteHeader(max(g.userStatus, http.StatusUnauthorized))
+			return
+		}
+		if g.userJSON != "" {
+			answer(w, []byte(g.userJSON))
+
 			return
 		}
 		answer(w, []byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
@@ -362,6 +369,9 @@ func TestAListThatRepeatsOrMisnamesIsCouldNotTell(t *testing.T) {
 		"a leading space": {"acme/web", " acme/api"},
 		"a dot":           {"acme/web", "acme/."},
 		"two dots":        {"acme/web", "acme/.."},
+		"a next line":     {"acme/web", "acme/app\u0085"},
+		"a no-break":      {"acme/web", "acme/app\u00a0"},
+		"a kelvin sign":   {"acme/web", "\u212acme/app"},
 	} {
 		g := newSignInGitHub(t)
 		g.names = names
@@ -461,8 +471,8 @@ func TestInstallationsThatOverlapOrLackTheirArrayAreCouldNotTell(t *testing.T) {
 		t.Errorf("a repository two installations list: %v; want could-not-tell", got)
 	}
 
-	for _, body := range []string{`{"total_count":0}`, `{"total_count":1,"installations":[{"id":77}],` +
-		`"installations":[]}`} {
+	for _, body := range []string{`{"total_count":0}`, `{"total_count":1,"installations":[{"id":78}],` +
+		`"installations":[{"id":77}]}`} {
 		g := newSignInGitHub(t)
 		g.installationsJSON = body
 		if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
@@ -497,5 +507,64 @@ func TestATokenAnswerSerialisedRendersNoSecret(t *testing.T) {
 	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "answer", a)
 	if strings.Contains(string(body), "s3cret") || strings.Contains(logged.String(), "s3cret") {
 		t.Errorf("a token answer rendered its tokens: %s %s", body, logged.String())
+	}
+}
+
+// AN ANSWER THAT NAMES A MEMBER TWICE AT ANY DEPTH, OR BY A NAME GO'S DECODER
+// FOLDS, IS COULD-NOT-TELL, the person's own record included.
+func TestAnAnswerNamingAMemberTwiceAnywhereIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{
+		`{"total_count":1,"repositories":[{"full_name":"acme/a","FULL_NAME":"acme/b"}]}`,
+		`{"total_count":1,"repositories":[{"full_name":"acme/a","full_n\u0061me":"acme/b"}]}`,
+		`{"total_count":1,"repositories":[{"full_name":"acme/a"}],"tot\u017fal_count":1}`,
+	} {
+		g := newSignInGitHub(t)
+		g.listJSON = body
+		if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+			t.Errorf("a list %s: %v; want could-not-tell", body, got)
+		}
+	}
+
+	g := newSignInGitHub(t)
+	g.userJSON = `{"login":"octocat","id":1001,"LOGIN":"hubot"}`
+	if got, err := g.auth().User(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+		t.Errorf("a person's record naming its login twice was read as %v", got)
+	}
+	if uniqueKeys([]byte(`{"a":` + strings.Repeat("[", maxAnswerDepth+1) + strings.Repeat("]", maxAnswerDepth+1) + `}`)) {
+		t.Error("an answer deeper than any of GitHub's was followed")
+	}
+	if !uniqueKeys([]byte(`{"login":"octocat","id":1001,"plan":{"name":"free"},"orgs":[{"login":"a"},{"login":"b"}]}`)) {
+		t.Error("a person's record with the same member in two objects was refused")
+	}
+}
+
+// A REPOSITORY A PAGE REPEATS is could-not-tell at once, never the definite answer
+// that the person sees more than billet reads.
+func TestARepeatedPageIsCouldNotTellBeforeThePageBound(t *testing.T) {
+	t.Parallel()
+
+	// A WHOLE PAGE, so the read goes on to the next, which repeats it.
+	g := newSignInGitHub(t)
+	for i := range signInPage {
+		g.names = append(g.names, fmt.Sprintf("acme/web-%d", i))
+	}
+	g.claimTotal = 1 << 30
+	_, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"})
+	if err == nil || errors.Is(err, ErrTooManyRepositories) {
+		t.Errorf("pages that repeat one repository: %v; want could-not-tell", err)
+	}
+}
+
+// A USER CREDENTIAL RENDERS NOTHING under any verb, a mismatched one included.
+func TestAUserCredentialRendersNothingUnderAnyVerb(t *testing.T) {
+	t.Parallel()
+
+	for _, verb := range []string{"%d", "%x", "%q", "%v", "%s", "%#v"} {
+		if got := fmt.Sprintf(verb, UserCredential("s3cret-user")); strings.Contains(got, "s3cret") ||
+			strings.Contains(got, "73336372") {
+			t.Errorf("%s rendered %q", verb, got)
+		}
 	}
 }

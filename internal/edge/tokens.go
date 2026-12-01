@@ -362,7 +362,8 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []strin
 		// not yet read rather than read first on every pass.
 		row, cancel := context.WithTimeout(ctx, retryCallBudget)
 		t, err := s.opts.Tokens.Store.ByID(row, id)
-		ranLong := err != nil && errors.Is(row.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		ranLong := err != nil && !errors.Is(err, ErrNoToken) && errors.Is(row.Err(), context.DeadlineExceeded) &&
+			ctx.Err() == nil
 		cancel()
 		if ranLong {
 			// The rows not yet read go first next pass; a row left alone is not

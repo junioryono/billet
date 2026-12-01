@@ -302,7 +302,7 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 
 	// ALREADY ASKED FOR, OR UNDER WAY: the removal stands as it was accepted, and
 	// asking again neither reads the checkout nor records anything.
-	if ws.Request == workspace.RequestDestroy || ws.State == workspace.StateDestroying {
+	if !ws.State.Terminal() && (ws.Request == workspace.RequestDestroy || ws.State == workspace.StateDestroying) {
 		return workspaceResponse(&ws), nil
 	}
 

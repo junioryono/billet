@@ -340,9 +340,16 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 
 func (c *client) get(ctx context.Context, id string) (apiwire.WorkspaceResponse, error) {
 	var ws apiwire.WorkspaceResponse
-	err := c.do(ctx, http.MethodGet, "/api/v1/workspaces/"+id, nil, &ws)
+	if err := c.do(ctx, http.MethodGet, "/api/v1/workspaces/"+id, nil, &ws); err != nil {
+		return apiwire.WorkspaceResponse{}, err
+	}
+	// AN ANSWER FOR ANOTHER WORKSPACE is not this one's state.
+	if ws.ID != id {
+		return apiwire.WorkspaceResponse{}, fmt.Errorf("the control plane's answer about %s names %q; try again", id,
+			ws.ID)
+	}
 
-	return ws, err
+	return ws, nil
 }
 
 func printWorkspace(out io.Writer, ws apiwire.WorkspaceResponse, asJSON bool) error {

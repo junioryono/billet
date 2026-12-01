@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // A person signs in to the control plane's edge with the deployment's sign-in
@@ -44,6 +45,13 @@ func (c UserCredential) LogValue() slog.Value { return slog.StringValue("[redact
 
 // MarshalText is what encoding/json writes.
 func (c UserCredential) MarshalText() ([]byte, error) { return []byte("[redacted]"), nil }
+
+// Format renders [redacted] under every verb, fmt's diagnostics included.
+func (c UserCredential) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "[redacted]"); err != nil {
+		return
+	}
+}
 
 // ClientSecret is the sign-in App's client secret.
 type ClientSecret = UserCredential
@@ -307,7 +315,7 @@ func (u *UserAuth) User(ctx context.Context, t UserToken) (SignInUser, error) {
 		ID    int64  `json:"id"`
 		Name  string `json:"name"`
 	}
-	if err := json.Unmarshal(body, &got); err != nil || got.Login == "" || got.ID <= 0 {
+	if err := json.Unmarshal(body, &got); err != nil || !uniqueKeys(body) || got.Login == "" || got.ID <= 0 {
 		return SignInUser{}, fmt.Errorf("%w: GitHub's answer for the signed-in user names nobody", errNoAnswer)
 	}
 
@@ -387,11 +395,11 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 }
 
 // repositoryName is the shape of a repository's full name, and no claim about
-// which characters GitHub allows in one: an owner and a name, neither empty, with
-// no whitespace, control character or further slash, so nothing a later step
-// trims or folds makes a malformed answer read as a served repository. Neither part
-// is . or .. either (validName).
-var repositoryName = regexp.MustCompile(`^[^/[:space:][:cntrl:]]+/[^/[:space:][:cntrl:]]+$`)
+// which characters GitHub allows in one: an owner and a name, neither empty, each
+// of printable ASCII other than a space and a slash, so nothing a later step trims
+// or folds (Unicode's spaces and case folds included) makes a malformed answer read
+// as a served repository. Neither part is . or .. either (validName).
+var repositoryName = regexp.MustCompile(`^[\x21-\x2e\x30-\x7e]+/[\x21-\x2e\x30-\x7e]+$`)
 
 // validName is a repository's full name of repositoryName's shape whose parts are
 // not . or ..: a path segment, never a repository.
@@ -404,29 +412,61 @@ func validName(full string) bool {
 	return owner != "." && owner != ".." && name != "." && name != ".."
 }
 
-// uniqueKeys says body is a JSON object that names no member twice, case aside, as
-// Go's decoder would read into one field: an answer that does is contradictory,
-// and nothing is decided from it.
+// uniqueKeys says body is a JSON object in which no object, at any depth, names a
+// member twice, case aside, and every member's name is ASCII, so Go's decoder,
+// which folds Unicode's cases, reads no two into one field: an answer that does is
+// contradictory, and nothing is decided from it.
 func uniqueKeys(body []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return false
 	}
+	if !uniqueWithin(dec, json.Delim('{'), 1) {
+		return false
+	}
+	_, err := dec.Token()
+
+	return errors.Is(err, io.EOF)
+}
+
+// maxAnswerDepth bounds how deep uniqueWithin follows an answer: GitHub's are two
+// or three objects deep.
+const maxAnswerDepth = 16
+
+// uniqueWithin reads the rest of the object or array open began, to its close.
+func uniqueWithin(dec *json.Decoder, open json.Delim, depth int) bool {
+	if depth > maxAnswerDepth {
+		return false
+	}
 
 	seen := map[string]bool{}
 	for dec.More() {
+		if open == json.Delim('{') {
+			tok, err := dec.Token()
+			key, ok := tok.(string)
+			if err != nil || !ok || !isASCII(key) || seen[strings.ToLower(key)] {
+				return false
+			}
+			seen[strings.ToLower(key)] = true
+		}
+
 		tok, err := dec.Token()
 		if err != nil {
 			return false
 		}
-		key, ok := tok.(string)
-		if !ok || seen[strings.ToLower(key)] {
+		if d, ok := tok.(json.Delim); ok && !uniqueWithin(dec, d, depth+1) {
 			return false
 		}
-		seen[strings.ToLower(key)] = true
+	}
+	_, err := dec.Token()
 
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
+	return err == nil
+}
+
+// isASCII says s is ASCII alone.
+func isASCII(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
 			return false
 		}
 	}

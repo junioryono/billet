@@ -466,4 +466,16 @@ func TestDiscardIsOneUnambiguousTrue(t *testing.T) {
 				code, raw, ws.checkouts, ws.requests)
 		}
 	}
+
+	// A WORKSPACE THAT IS OVER is not answered as one being removed, though its
+	// destroy request was never cleared: the ledger decides what asking means.
+	ws := backend()
+	row := ws.rows[wsID(1)]
+	row.State, row.Request = workspace.StateFailed, workspace.RequestDestroy
+	ws.rows[wsID(1)] = row
+	send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+		"/api/v1/workspaces/"+wsID(1), "")
+	if len(ws.requests) != 1 {
+		t.Errorf("a removal of a failed workspace was answered as one under way: requests %v", ws.requests)
+	}
 }
