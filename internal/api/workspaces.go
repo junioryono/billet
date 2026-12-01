@@ -133,6 +133,10 @@ func (o *WorkspaceOps) owner(g *webauth.Grant) (WorkspaceOwner, *Refusal) {
 		return WorkspaceOwner{}, refuseNotOffered
 	}
 
+	if g.IsApplication() {
+		return WorkspaceOwner{}, refuseApplicationOnPerson
+	}
+
 	if !g.Permits(webauth.ScopeWorkspaces) {
 		return WorkspaceOwner{}, refuseNoScope
 	}

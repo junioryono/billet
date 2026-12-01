@@ -86,6 +86,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The device grant is the command line's alone, behind a confirmation naming what asked.**
 - **MCP takes only a token minted for it, and the SDK decides nothing.**
 - **In-flight token grants are held apart from sessions.**
+- **An application's key is a hash, the API's alone, permits only its scopes and no person's route, and its revocation ends what it is running (#1025, ADR-044).**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 

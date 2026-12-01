@@ -46,6 +46,9 @@ type Route struct {
 	// Refusals are the error statuses the route answers with besides the edge's
 	// own, which every route can (edgeRefusals).
 	Refusals []int
+	// BearerOnly says the route is reached only with a bearer token, and the
+	// operation offers only that scheme.
+	BearerOnly bool
 }
 
 // edgeRefusals are what the edge answers any route with before the route sees
@@ -133,6 +136,9 @@ func Generate(d Document) ([]byte, error) {
 		if params != nil {
 			op["parameters"] = params
 		}
+		if r.BearerOnly {
+			op["security"] = []any{map[string]any{"bearer": []any{}}}
+		}
 		if r.Request != nil {
 			op["requestBody"] = map[string]any{"required": true,
 				"content": map[string]any{"application/json": map[string]any{"schema": g.ref(reflect.TypeOf(r.Request))}}}
@@ -165,8 +171,9 @@ func Generate(d Document) ([]byte, error) {
 					"description": "a browser's session, from signing in at /auth/github/start or /auth/oidc/{name}/start"},
 				"bearer": map[string]any{"type": "http", "scheme": "bearer",
 					"description": "a token from an OpenID Connect issuer the control plane is configured to " +
-						"trust, or one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
-						"person's own workspaces only"},
+						"trust, one its own authorisation server minted for /api/v1 (bat_...), which acts on its " +
+						"person's own workspaces only, or an application's key (bak_...), which acts for that " +
+						"application within the scopes it carries"},
 			},
 		},
 		"security": []any{map[string]any{"session": []any{}}, map[string]any{"bearer": []any{}}},

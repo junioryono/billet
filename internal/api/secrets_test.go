@@ -258,7 +258,7 @@ func (f *fakeSecrets) RecordRefusal(_ context.Context, scope workspacesecret.Sco
 func secretsAPI(t *testing.T, s api.Secrets) *api.API {
 	t.Helper()
 
-	a, err := api.New(&fakeJobs{}, nil, s, func() time.Time { return now })
+	a, err := api.New(&fakeJobs{}, nil, s, nil, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}

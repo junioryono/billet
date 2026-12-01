@@ -1,6 +1,137 @@
 {
   "components": {
     "schemas": {
+      "api.ApplicationKeyResponse": {
+        "additionalProperties": false,
+        "description": "ApplicationKeyResponse is a key as it is listed.",
+        "properties": {
+          "created_at": {
+            "description": "CreatedAt and ExpiresAt are RFC 3339; ExpiresAt is absent for a key made with no expiry.",
+            "type": "string"
+          },
+          "expires_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "prefix": {
+            "description": "Prefix is the key's own first characters.",
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "created_at",
+          "id",
+          "label",
+          "prefix",
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "api.ApplicationOwner": {
+        "additionalProperties": false,
+        "description": "ApplicationOwner is a GitHub account.",
+        "properties": {
+          "id": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "login": {
+            "type": "string"
+          },
+          "type": {
+            "description": "Type is User or Organization.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "login",
+          "type"
+        ],
+        "type": "object"
+      },
+      "api.ApplicationQuotas": {
+        "additionalProperties": false,
+        "description": "ApplicationQuotas are an application's quotas.",
+        "properties": {
+          "concurrent_sessions": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "contexts": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "sessions_per_minute": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "concurrent_sessions",
+          "contexts",
+          "sessions_per_minute"
+        ],
+        "type": "object"
+      },
+      "api.ApplicationResponse": {
+        "additionalProperties": false,
+        "description": "ApplicationResponse is the application a key belongs to, and that key: never the key itself, which nothing but its holder has.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "key": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/api.ApplicationKeyResponse"
+              }
+            ],
+            "description": "Key is the key this request presented."
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/api.ApplicationOwner"
+              }
+            ],
+            "description": "Owner is the GitHub account the application belongs to, by GitHub's id, as it was named when the application was registered."
+          },
+          "quotas": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/api.ApplicationQuotas"
+              }
+            ],
+            "description": "Quotas are what the application may hold at once, and start in a minute."
+          }
+        },
+        "required": [
+          "id",
+          "key",
+          "name",
+          "owner",
+          "quotas"
+        ],
+        "type": "object"
+      },
       "api.CacheSummary": {
         "additionalProperties": false,
         "description": "CacheSummary is what each cache did for the job, as the node observed it; an empty token was not observed.",
@@ -85,6 +216,10 @@
             "type": "string"
           },
           "message": {
+            "type": "string"
+          },
+          "quota": {
+            "description": "Quota names the quota that refused a request answered 429 quota_exceeded: contexts, concurrent_sessions or sessions_per_minute. Absent otherwise.",
             "type": "string"
           }
         },
@@ -2948,7 +3083,7 @@
     },
     "securitySchemes": {
       "bearer": {
-        "description": "a token from an OpenID Connect issuer the control plane is configured to trust, or one its own authorisation server minted for /api/v1 (bat_...), which acts on its person's own workspaces only",
+        "description": "a token from an OpenID Connect issuer the control plane is configured to trust, one its own authorisation server minted for /api/v1 (bat_...), which acts on its person's own workspaces only, or an application's key (bak_...), which acts for that application within the scopes it carries",
         "scheme": "bearer",
         "type": "http"
       },
@@ -2967,6 +3102,79 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/v1/application": {
+      "get": {
+        "operationId": "getApplication",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ApplicationResponse"
+                }
+              }
+            },
+            "description": "The application whose key the request presented, its quotas, and that key"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not one this route understands"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request carries no authentication the control plane accepts"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "the request is not allowed"
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "this control plane does not offer what was asked"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/api.ErrorResponse"
+                }
+              }
+            },
+            "description": "who the caller is, what they may see, or what they asked for could not be read just now"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The application whose key the request presented, its quotas, and that key"
+      }
+    },
     "/api/v1/jobs": {
       "get": {
         "operationId": "listJobs",

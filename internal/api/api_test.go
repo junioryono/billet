@@ -147,7 +147,7 @@ func schema(t *testing.T) []byte {
 func newAPI(t *testing.T, jobs api.Jobs) *api.API {
 	t.Helper()
 
-	a, err := api.New(jobs, nil, nil, func() time.Time { return now })
+	a, err := api.New(jobs, nil, nil, nil, func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("api.New: %v", err)
 	}
