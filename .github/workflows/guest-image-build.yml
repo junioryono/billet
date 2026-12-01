@@ -151,7 +151,7 @@ jobs:
           # THE IMAGE, ITS COMPRESSED FORM AND ITS PARTS can all exist at once, so
           # the floor is the image and half again, plus a few GB for the kernel build
           # tree and the base tarball. There is no boot check's copy here any more:
-          # a Firecracker guest has no KVM to boot one in (see below).
+          # the builder has no KVM to boot one in (see below).
           size_mb=$(sed -n 's/^SIZE_MB="\${SIZE_MB:-\([0-9]*\)}"$/\1/p' \
             scripts/build-guest-image.sh)
 
@@ -487,8 +487,7 @@ jobs:
       # THE RELEASE GATE. Nothing below this runs against an image that fails it.
       #
       # AN IMAGE THAT REACHES A RELEASE IS ONE EVERY DEPLOYMENT PULLS, and a bad one
-      # is not a local problem: it fans out to everybody on the next refresh, and
-      # the thing that would rebuild it is itself a guest booting the image. So the
+      # is not a local problem: it fans out to everybody on the next refresh. So the
       # question "is this fit to publish" is asked here, before the upload, rather
       # than discovered afterwards by somebody whose jobs stopped working.
       #
@@ -515,9 +514,10 @@ jobs:
             "$WORK/$IMAGE_NAME.ext4" \
             "$GITHUB_WORKSPACE/out/manifest$SUFFIX.json"
 
-      # THE BOOT IS PROVED ON THE FLEET, NOT HERE. This job runs in a Firecracker
-      # guest, which has no KVM to boot another in, so the Firecracker boot this job
-      # used to make on a hosted runner cannot happen here. What proves a generation
+      # THE BOOT IS PROVED ON THE FLEET, NOT HERE. This job runs on a builder with
+      # no KVM to boot a guest in (an EC2 instance, and a Firecracker guest before
+      # it), so the Firecracker boot this job used to make on a hosted runner cannot
+      # happen here. What proves a generation
       # boots is what always decided whether the fleet uses it: `billet images pull
       # --verify` on a node boots it, on a disk grown the way a launch grows one,
       # and only a generation that passes becomes @verified. One that does not is

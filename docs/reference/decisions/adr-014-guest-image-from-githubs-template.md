@@ -14,7 +14,7 @@ The reason ADR-005 gave for not running the scripts was that they need Packer's 
 
 **Everything billet does differently is one file.** `scripts/runner-images/differences.tsv` lists each `skip` and each `prepare:<name>` the runner performs before a step, with its reason: the Azure agent's deprovisioning and `waagent.conf`, snapd, the build user GitHub's Homebrew step runs as, Docker's classic store for billet's fenced `/var/lib/docker`, the system tests that assert Azure's disks and the root mount options GRUB passes there, the apt test that assumes GitHub's mirror list where billet names two mirrors, and a self-removing stand-in for the `update-grub` call a cloud root filesystem without GRUB cannot answer. An entry naming a step the plan does not have stops the build before anything runs.
 
-**The build runs on a fleet tier.** GitHub's image does not fit a hosted runner's disk. `guest-image.yml` runs it on `billet-image-builder-ubuntu-2404` (16 vCPU, 64GiB, 320GiB), a Firecracker guest with no `/dev/kvm`, which nspawn does not need. Since 2026-12-01 (#1049) the x86_64 leg runs on `billet-image-builder-ubuntu-2404-x64`, an EC2 tier of the same size, as the aarch64 leg already did: the artifact is about 19 GB and its upload's signed URL lasts an hour, and the Firecracker guest's host held its upload to 40 Mbit/s, under which it could not finish. Every generation is still booted by `billet images pull --verify` before a tier can resolve `@verified` to it.
+**The build runs on a fleet tier.** GitHub's image does not fit a hosted runner's disk. `guest-image.yml` ran it on `billet-image-builder-ubuntu-2404` (16 vCPU, 64GiB, 320GiB), a Firecracker guest with no `/dev/kvm`, which nspawn does not need. Since 2026-12-01 (#1049) the x86_64 leg runs on `billet-image-builder-ubuntu-2404-x64`, an EC2 tier of the same size, as the aarch64 leg already did: the artifact is about 19 GB and its upload's signed URL lasts an hour, and the Firecracker guest's host held its upload to 40 Mbit/s, under which it could not finish. Every generation is still booted by `billet images pull --verify` before a tier can resolve `@verified` to it.
 
 ## Measured
 
@@ -33,4 +33,4 @@ The reason ADR-005 gave for not running the scripts was that they need Packer's 
 
 - **Keep reimplementing.** Every gap found so far was a script not copied, and the next one is found by a user's workflow.
 - **Run the Packer template itself.** Its only builder is `azure-arm`.
-- **Boot the base in Firecracker in CI.** The builder is a Firecracker guest without KVM, and nspawn needs none.
+- **Boot the base in Firecracker in CI.** The builder was a Firecracker guest without KVM, and is now an EC2 instance without it; nspawn needs none.
