@@ -1209,6 +1209,11 @@ func TestAFrameReadBeforeACommitNeverShowsTheNewDocument(t *testing.T) {
 		return slices.Contains(caller.of("Page.screencastFrameAck"), "S9")
 	})
 
+	// THE STALE FRAME IS ACKNOWLEDGED ALL THE SAME: Chrome sends nothing more until it is.
+	if !slices.Contains(caller.of("Page.screencastFrameAck"), "S1") {
+		t.Fatal("the frame read before the commit was never acknowledged")
+	}
+
 	if shown() {
 		t.Fatal("a frame read before the commit showed the new document")
 	}

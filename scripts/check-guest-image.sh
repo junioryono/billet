@@ -380,7 +380,7 @@ check_github_cli() {
 # and .. never above it, as the guest's kernel would resolve it. It fails on a link it
 # cannot read and on a chain longer than the kernel follows.
 resolve_in_image() {
-	local root=$1 rest=$2 trace=${3:-} out="" comp link hops=0
+	local root=$1 rest=$2 trace=${3:-} out="" comp link hops=0 missing=""
 
 	while [ -n "$rest" ]; do
 		rest=${rest#/}
@@ -394,6 +394,9 @@ resolve_in_image() {
 		case "$comp" in
 		"" | .) continue ;;
 		..)
+			# NOT PAST A NAME THAT IS NOT THERE, which the kernel refuses: one that a booted
+			# guest's mounts make, a link among them, would lead it elsewhere.
+			[ -z "$missing" ] || return 1
 			out=${out%/*}
 			continue
 			;;
@@ -419,6 +422,7 @@ resolve_in_image() {
 			esac
 			rest="$link${rest:+/$rest}"
 		else
+			[ -e "$root$out/$comp" ] || missing=1
 			out="$out/$comp"
 		fi
 	done

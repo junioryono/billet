@@ -404,6 +404,8 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 			files: map[string]string{"opt/tools/gen": "\x7fELF\x00\x00binary"},
 			links: map[string]string{"usr/lib/systemd/system-generators/gen": "/opt/tools/gen"},
 			modes: map[string]os.FileMode{"opt/tools": 0o777}},
+		"a mask reached by backing out of a name that is not there": {unit: built, passwd: browserAccount,
+			links: map[string]string{"etc/systemd/system/x.service": "/dev/shm/x/../../null"}},
 		"a udev search root linked into shared memory": {unit: built, passwd: browserAccount,
 			links: map[string]string{"usr/local/lib/udev": "/dev/shm/rules"}},
 		"a unit linked through a hop under /run": {unit: built, passwd: browserAccount,

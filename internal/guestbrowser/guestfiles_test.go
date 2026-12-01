@@ -586,3 +586,20 @@ func TestWhereADirectoryLinkLeadsIsPartOfTheDigest(t *testing.T) {
 		t.Error("a directory link turned to another directory left the digest as it was")
 	}
 }
+
+// A FONT ROOT THAT IS A LINK TO NOTHING HOLDS NO FONTS: it is digested, never an error that
+// would refuse every launch.
+func TestAFontRootThatLeadsNowhereIsDigested(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	root := filepath.Join(dir, "fonts")
+
+	if err := os.Symlink(filepath.Join(dir, "gone"), root); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := FontDigest([]string{root}); err != nil {
+		t.Errorf("a font root that leads nowhere: %v", err)
+	}
+}

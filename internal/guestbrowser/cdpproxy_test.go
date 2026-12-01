@@ -528,6 +528,8 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 
 	clientWriteBound, cdpConnLimit = 300*time.Millisecond, 1
 
+	release := make(chan struct{})
+
 	flood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
@@ -542,6 +544,9 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 		if rw.Flush() != nil {
 			return
 		}
+
+		// QUIET UNTIL RELEASED, so the upgraded connection lives and holds its slot.
+		<-release
 
 		chunk := make([]byte, 64<<10)
 
@@ -586,33 +591,53 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 	// THE STALLED CLIENT HOLDS ITS END OPEN, reading nothing, to the test's end.
 	defer conn.Close()
 
-	// ANOTHER IS ADMITTED ONLY ONCE THE ONE SLOT IS BACK: until then each is closed at
-	// accept, unanswered.
-	admitted := false
-
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	probe := func() bool {
 		other, err := (&net.Dialer{}).DialContext(t.Context(), l.Addr().Network(), l.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer other.Close()
 
 		_ = other.SetDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck // judged by the answer read
 
-		if _, err := io.WriteString(other, "GET /json/version HTTP/1.1\r\nHost: x\r\n\r\n"); err == nil {
-			if resp, err := http.ReadResponse(bufio.NewReader(other), nil); err == nil {
-				_ = resp.Body.Close()
-				admitted = true
-			}
+		if _, err := io.WriteString(other, "GET /json/version HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+			return false
 		}
 
-		_ = other.Close()
-
-		if admitted {
-			break
+		resp, err := http.ReadResponse(bufio.NewReader(other), nil)
+		if err != nil {
+			return false
 		}
+
+		_ = resp.Body.Close()
+
+		return true
+	}
+
+	// WHILE THE UPGRADE LIVES IT HOLDS THE ONE SLOT: another is closed at accept.
+	if probe() {
+		t.Fatal("another connection was admitted while the upgraded one held the only slot")
+	}
+
+	close(release)
+
+	// ANOTHER IS ADMITTED ONLY ONCE THE STALLED CLIENT'S SLOT IS BACK.
+	admitted := false
+
+	for deadline := time.Now().Add(20 * time.Second); !admitted && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		admitted = probe()
 	}
 
 	if !admitted {
 		t.Error("the stalled client's slot was never given back: no other connection was admitted")
+	}
+
+	// AND THE PROXY ENDED THE STALLED CONNECTION: what was buffered drains to its end.
+	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Errorf("the stalled connection was not ended by the proxy: %v", err)
 	}
 }
