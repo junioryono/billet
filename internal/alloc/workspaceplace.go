@@ -21,6 +21,12 @@ const WorkspacesWireVersion = 52
 // golden build boots, and is placed from WorkspacesWireVersion.
 const WorkspaceWireVersion = 59
 
+// SuspendsWireVersion is the oldest wire a registration says it suspends at
+// (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
+// same test): a claim from a pairing below it, or from a node that runs no workspace,
+// is recorded as suspending nothing.
+const SuspendsWireVersion = 60
+
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {
 	runs     bool
@@ -37,7 +43,8 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 	}
 
 	out := make(map[string]workspaceCaps, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
 			suspends: row.SuspendsWorkspaces == 1,

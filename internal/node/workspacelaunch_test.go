@@ -426,3 +426,44 @@ func TestAResumeAskedAgainIsStartedOnlyOnceReleased(t *testing.T) {
 		}
 	}
 }
+
+// A FIND ANSWERS A RESTORED FORK RUNNING ONLY ONCE IT WAS RELEASED, where the backend can
+// say (#938, #1070): the plane finishes a resume whose answer was lost on this answer.
+// Not yet released is could-not-tell.
+func TestAFindAnswersAForkRunningOnlyOnceReleased(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	name := provider.InstanceName(cmd.Compute)
+
+	for _, released := range []bool{false, true} {
+		live := map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}}
+		host := &suspendingHost{launchingHost: &launchingHost{fakeProvider: &fakeProvider{
+			kind: config.ProviderFirecracker, live: live}}, released: released}
+		a, node := newAllocatorWithHost(t)
+		r := New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, host, nil)
+
+		res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceFind, cmd, false)
+		if res.OK != released || (released && (res.Workspace == nil || !res.Workspace.Running)) {
+			t.Errorf("a find of a running fork, released %t = %+v (%s), want answered running only once released",
+				released, res.Workspace, res.Error)
+		}
+	}
+}
+
+// A RESUME REFUSED BY A BACKEND THAT DOES NOT SUSPEND claims nothing started only where
+// nothing is there: an instance found may be what an earlier process started.
+func TestARefusedResumeClaimsNothingStartedOnlyOnAbsence(t *testing.T) {
+	t.Parallel()
+
+	cmd := aLaunch()
+	cmd.GenerationEvidence = &nodeapi.GenerationEvidence{}
+	name := provider.InstanceName(cmd.Compute)
+
+	r, _ := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
+
+	res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceResume, cmd, false)
+	if res.OK || res.Workspace == nil || res.Workspace.NothingStarted || res.Workspace.NotAttempted {
+		t.Errorf("a refused resume with its instance there = %+v (%s), want neither", res.Workspace, res.Error)
+	}
+}

@@ -137,6 +137,15 @@ func (p *Plane) WorkspaceCommand(
 		pend.minWire = max(pend.minWire, nodeapi.VersionRestoreBarrier)
 	}
 
+	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
+	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
+	// replacement would be asked of a backend that never said it can.
+	switch kind {
+	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume, nodeapi.CommandWorkspaceFork,
+		nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
+	}
+
 	if fence.MinWire > pend.minWire {
 		pend.minWire = fence.MinWire
 	}

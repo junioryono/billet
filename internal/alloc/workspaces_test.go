@@ -38,7 +38,7 @@ func newWorkspaceAllocator(t *testing.T, opts ...Option) (*Allocator, int64) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces = true
 
@@ -284,7 +284,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// says nothing now.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+		reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 		reg.SuspendsWorkspaces = true
 
@@ -380,7 +380,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		other := testRegistration("ws-other", config.ProviderFirecracker)
 		other.VCPU, other.Memory = 8, 16*config.GiB
-		other.WireMax, other.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+		other.WireMax, other.WireVersion = SuspendsWireVersion, SuspendsWireVersion
 		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
 		other.SuspendsWorkspaces = true
 
@@ -468,7 +468,7 @@ func TestNothingIsSuspendedForkedOrResumedOnAHostThatCannot(t *testing.T) {
 		t.Errorf("a refused suspend request was recorded: %q", back.Request)
 	}
 
-	before, err := a.Workspaces(ctx, true, 0)
+	before, err := a.Workspaces(ctx, true, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -478,8 +478,51 @@ func TestNothingIsSuspendedForkedOrResumedOnAHostThatCannot(t *testing.T) {
 		t.Errorf("a fork of a workspace on a host that does not take views = %v, want ErrWorkspaceRefused", err)
 	}
 
-	if after, err := a.Workspaces(ctx, true, 0); err != nil || len(after) != len(before) {
+	if after, err := a.Workspaces(ctx, true, 1000); err != nil || len(after) != len(before) || len(before) != 2 {
 		t.Errorf("a refused fork recorded a workspace: %d before, %d after (%v)", len(before), len(after), err)
+	}
+}
+
+// A HOST IS RECORDED AS SUSPENDING ONLY WHERE THE WIRE COULD SAY IT: a claim from a node
+// that runs no workspace, or from a pairing below the suspending wire, suspends nothing.
+func TestAHostSuspendsOnlyWhereTheWireCouldSayIt(t *testing.T) {
+	ctx := t.Context()
+
+	a, _ := newWorkspaceAllocator(t)
+
+	for name, c := range map[string]struct {
+		runs     bool
+		wire     int
+		suspends bool
+	}{
+		"at the suspending wire": {true, SuspendsWireVersion, true},
+		"below it":               {true, SuspendsWireVersion - 1, false},
+		"running no workspace":   {false, SuspendsWireVersion, false},
+	} {
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = c.wire, c.wire
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = c.runs, true, wsStore
+		reg.SuspendsWorkspaces = true
+
+		if _, err := a.RegisterNode(ctx, reg); err != nil {
+			t.Fatalf("%s: RegisterNode: %v", name, err)
+		}
+
+		var caps map[string]workspaceCaps
+
+		if err := a.db.View(ctx, func(tx querier) error {
+			var err error
+			caps, err = readWorkspaceCaps(ctx, tx)
+
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := caps[wsHost].suspends; got != c.suspends {
+			t.Errorf("%s: recorded suspending %t, want %t", name, got, c.suspends)
+		}
 	}
 }
 
@@ -493,7 +536,7 @@ func TestAForkIsPlacedOnlyWhereItsCopyCanBeMade(t *testing.T) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces = true
 
@@ -571,7 +614,7 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 	// THE HOST RESTARTS: its fingerprint was asked under the registration before.
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.WireMax, reg.WireVersion = SuspendsWireVersion, SuspendsWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 	reg.SuspendsWorkspaces = true
 

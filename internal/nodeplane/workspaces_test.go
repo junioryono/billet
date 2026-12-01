@@ -142,7 +142,7 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 		}
 
 		// QUEUED UNDER A PROCESS AT THE BARRIER, polled by an older one that replaced it.
-		register(nodeapi.VersionRestoreBarrier, "current-"+string(kind))
+		register(nodeapi.Version, "current-"+string(kind))
 		answered = send(kind)
 		register(nodeapi.VersionRestoreBarrier-1, "replacement-"+string(kind))
 
@@ -154,7 +154,7 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 			t.Fatalf("the %s an older replacement was not handed answered %+v, want not attempted", kind, res)
 		}
 
-		register(nodeapi.VersionRestoreBarrier, "current-"+string(kind))
+		register(nodeapi.Version, "current-"+string(kind))
 		answered = send(kind)
 
 		cmd, took, err := p.Poll(t.Context(), "n1", "current-"+string(kind))
@@ -170,6 +170,49 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 
 		if res := <-answered; !res.OK {
 			t.Fatalf("the delivered %s answered %+v", kind, res)
+		}
+	}
+}
+
+// WHAT ONLY A NODE THAT SUSPENDS DOES GOES ONLY TO A PROCESS AT THE WIRE THAT SAYS IT
+// (VersionWorkspaceSuspends, #1070): one at the restore barrier's wire is not handed it.
+func TestWhatOnlyASuspendingNodeDoesGoesOnlyToAProcessThatSaysIt(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume,
+		nodeapi.CommandWorkspaceFork, nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView} {
+		p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+			WithCommandTimeout(5*time.Second))
+		p.SetPollWindowForTest(50 * time.Millisecond)
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = nodeapi.VersionWorkspaceSuspends-1, nodeapi.MinVersion, "older"
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
+				Network: &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}}}, WorkspaceDispatch{})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+			t.Fatalf("a process below the suspending wire was handed %s, %t, %v", cmd.Kind, took, err)
+		}
+
+		if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+			t.Fatalf("the %s an older process was not handed answered %+v, want not delivered", kind, res)
 		}
 	}
 }

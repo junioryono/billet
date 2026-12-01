@@ -2832,7 +2832,9 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		// is held to it at once, and every one says it again.
 		if err := q.RecordNodeWorkspaceCapability(ctx, ledgerdb.RecordNodeWorkspaceCapabilityParams{
 			Name: name, RunsWorkspaces: boolInt(reg.RunsWorkspaces), BuildsGoldens: boolInt(reg.BuildsGoldens),
-			GoldenStore: strings.TrimSpace(reg.GoldenStore), SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces),
+			GoldenStore: strings.TrimSpace(reg.GoldenStore),
+			SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces && reg.RunsWorkspaces &&
+				reg.WireVersion >= SuspendsWireVersion),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
 		}

@@ -463,20 +463,6 @@ func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, er
 	}, nil
 }
 
-// workspaceHost is the provider as a WorkspaceHost that can start a workspace now.
-func (r *Runner) workspaceHost(ctx context.Context) (provider.WorkspaceHost, error) {
-	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
-	if err != nil {
-		return nil, err
-	}
-
-	if err := host.WorkspaceReady(ctx); err != nil {
-		return nil, err
-	}
-
-	return host, nil
-}
-
 func (r *Runner) workspaceLaunch(
 	ctx context.Context, kind nodeapi.CommandKind, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult,
 ) error {
@@ -583,8 +569,10 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 
 	host, err := capability[provider.WorkspaceSuspender](r.provider, "resume a workspace")
 	if err != nil {
-		// NO GENERATION EVER RAN ON A BACKEND THAT CANNOT RESUME ONE.
-		out.NothingStarted, out.NotAttempted = true, true
+		// NOTHING STARTED ONLY WHERE NOTHING IS THERE: an instance found, or one the
+		// backend cannot say about, may be what an earlier process started.
+		absent := r.provablyAbsent(ctx, cmd.Compute)
+		out.NothingStarted, out.NotAttempted = absent, absent
 
 		return err
 	}
@@ -737,6 +725,21 @@ func (r *Runner) workspaceFind(ctx context.Context, cmd nodeapi.WorkspaceCommand
 
 	out.Found = found
 	out.Running = found && inst.Running
+
+	// RUNNING ONLY ONCE RELEASED, where the backend can say (#938, #1070): the plane
+	// finishes a resume whose answer was lost on this answer, and a restored fork runs
+	// before it is proved unique. Not yet released, or unreadable, is could-not-tell,
+	// and the plane asks again.
+	if suspender, ok := r.provider.(provider.WorkspaceSuspender); ok && out.Running {
+		released, err := suspender.RestoredReleased(ctx, name)
+
+		switch {
+		case err != nil:
+			return fmt.Errorf("ask whether %s was released: %w", name, err)
+		case !released:
+			return fmt.Errorf("%s runs and is not yet proved unique and released", name)
+		}
+	}
 
 	return nil
 }
