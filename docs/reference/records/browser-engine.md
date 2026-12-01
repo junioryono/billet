@@ -19,14 +19,14 @@ The shared Linux test host (Ubuntu 24.04, kernel 7.0, 16 vCPU, 32 GiB), in `ubun
 | `navigator.webdriver` | `true` under either debugging switch |
 | Is `about:blank` a secure context? | no: `deviceMemory` and `userAgentData` are undefined there, and defined on `http://127.0.0.1:<port>/` |
 | How narrow a window does Chrome make? | 500 CSS pixels: asked for 360, headful and headless |
-| A headful window as large as its Xvfb screen | one device pixel smaller each way (1920x1080 became 1919x1079) at every scale; headless was exact |
+| A headful window as large as its Xvfb screen | one device pixel smaller each way (1920x1080 became 1919x1079) at scale 1, and the same rounded away at 1.25; headless was exact. So a headful window is held to less than its screen, and a compact device's display has a margin round its window |
 | A compact page by `Emulation.setDeviceMetricsOverride` and `setTouchEmulationEnabled` | the viewport, screen and scale asked for, `maxTouchPoints` 5, `ontouchstart`, `pointer: coarse` |
 | Timezone and languages | `TZ` sets Intl's zone; `--lang` and `--accept-lang=de-DE,de,en` give `navigator.languages` `[de-DE, de, en]` and `Accept-Language: de-DE,de;q=0.9,en;q=0.8` |
 | The WebGL renderer under SwiftShader | `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)` |
 | `deviceMemory` on a 32 GiB host | 32 |
 | Xvfb without `/tmp/.X11-unix` writable | it listens on an abstract socket |
 | A screencast on headful Xvfb | 30 JPEG frames in three seconds of a page repainting every 100 ms |
-| A binding exposed to an isolated world | no `Runtime.bindingCalled` without `Runtime.enable`; one with it |
+| A binding exposed to an isolated world | no `Runtime.bindingCalled` without `Runtime.enable`; one with it. So the focused field is polled from an isolated world the engine makes, never by a binding |
 | Focus events in a window without the display's focus (no window manager) | none reached an isolated world's listener; `document.activeElement` was the focused field |
 
 ## What a sign-in leaves in a profile

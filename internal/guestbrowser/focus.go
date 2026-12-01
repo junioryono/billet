@@ -21,15 +21,18 @@ import (
 // liveWorld names the engine's isolated world.
 const liveWorld = "billet-live"
 
-// focusExpression is the focused field's tag, type, inputmode and autocomplete, as JSON.
+// focusExpression is the focused field's tag, type, inputmode and autocomplete, as JSON,
+// each attribute cut short in the page before it is serialized: what a page puts in an
+// attribute is not to grow the engine's one CDP connection past its bound.
 const focusExpression = `(() => {
   const el = document.activeElement;
   if (!el || !(el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) return '{}';
+  const attr = (name, n) => String(el.getAttribute(name) || '').slice(0, n);
   return JSON.stringify({
     tag: el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.tagName.toLowerCase() : 'contenteditable',
-    type: el.tagName === 'INPUT' ? String(el.getAttribute('type') || 'text') : '',
-    inputmode: String(el.getAttribute('inputmode') || ''),
-    autocomplete: String(el.getAttribute('autocomplete') || ''),
+    type: el.tagName === 'INPUT' ? (attr('type', 32) || 'text') : '',
+    inputmode: attr('inputmode', 32),
+    autocomplete: attr('autocomplete', 512),
   });
 })()`
 
@@ -66,10 +69,10 @@ var (
 	}
 )
 
-// maxFocusPayload bounds what a binding call may carry.
+// maxFocusPayload bounds what one reading of the focused field may carry.
 const maxFocusPayload = 2048
 
-// parseFocus is a binding's payload held to the vocabularies.
+// parseFocus is one reading of the focused field held to the vocabularies.
 func parseFocus(payload string) Focus {
 	if len(payload) > maxFocusPayload {
 		return Focus{}

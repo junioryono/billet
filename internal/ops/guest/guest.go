@@ -60,11 +60,12 @@ const (
 	defaultAttachDir   = "/home/runner/runner/_work"
 	// The browser engine's: Google Chrome's own binary rather than its wrapper script,
 	// the image's display server, the account the image makes for it, and a directory on
-	// the guest's tmpfs, so nothing of a profile outlives the guest.
+	// the guest's own disk rather than its small tmpfs, which an engine clears of an
+	// earlier engine's launches when it starts.
 	defaultBrowserChrome = "/opt/google/chrome/chrome"
 	defaultBrowserXvfb   = "/usr/bin/Xvfb"
 	defaultBrowserUser   = "billet-browser"
-	defaultBrowserState  = "/run/billet/browser"
+	defaultBrowserState  = "/var/lib/billet/browser"
 	// defaultNice is low enough that a job's own threads win the CPU, and high
 	// enough that the final flush still finishes inside its 3 s on a guest
 	// whose every CPU is busy.

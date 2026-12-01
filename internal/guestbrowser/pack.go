@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -83,12 +84,47 @@ func packAncestor(name string) bool {
 	return false
 }
 
-// Pack writes the saved part of the profile under root to w as a gzip tar: directories
-// and regular files only, each named by its slash path, the files read without
-// following a link. A link or anything else that is not a file inside a saved tree
-// refuses the pack, since what it stands for would be missing from it.
+// packKind is whether name may be a directory, and whether a regular file: a listed
+// file is a file, a tree's root and a directory on the way to anything saved are
+// directories, inside a tree either, and anything else neither.
+func packKind(name string) (bool, bool) {
+	switch {
+	case slices.Contains(packFiles, name):
+		return false, true
+	case slices.Contains(packTrees, name) || packAncestor(name):
+		return true, false
+	case packAllowed(name):
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+// limitWriter refuses what would take w past n bytes.
+type limitWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (l *limitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.n {
+		return 0, ErrPackTooLarge
+	}
+
+	n, err := l.w.Write(p)
+	l.n -= int64(n)
+
+	return n, err
+}
+
+// Pack writes the saved part of the profile under root to w as a gzip tar of at most
+// MaxPack bytes: directories and regular files only, each of the kind its place on the
+// allowlist names, each named as Unpack reads it, the files opened without following a
+// link or waiting on one that is not a file, and each the only name of its file.
+// Anything else in a saved place refuses the pack, since what it stands for would be
+// missing from it or would not restore.
 func Pack(root *os.Root, w io.Writer) error {
-	zw := gzip.NewWriter(w)
+	zw := gzip.NewWriter(&limitWriter{w: w, n: MaxPack})
 	tw := tar.NewWriter(zw)
 
 	var total int64
@@ -104,8 +140,8 @@ func Pack(root *os.Root, w io.Writer) error {
 			return nil
 		}
 
-		saved, ancestor := packAllowed(name), packAncestor(name)
-		if !saved && !ancestor {
+		dir, file := packKind(name)
+		if !dir && !file {
 			if d.IsDir() {
 				return fs.SkipDir
 			}
@@ -114,17 +150,23 @@ func Pack(root *os.Root, w io.Writer) error {
 		}
 
 		entries++
-		if entries > maxPackEntries || len(name) > maxPackName {
+		if entries > maxPackEntries {
 			return ErrPackTooLarge
 		}
 
 		switch {
-		case d.IsDir():
+		case d.IsDir() && dir:
+			if _, ok := packName(name+"/", tar.TypeDir); !ok {
+				return ErrPackInvalid
+			}
+
 			return tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: name + "/", Mode: 0o700,
 				ModTime: modTime(d), Format: tar.FormatPAX})
-		case !saved:
-			return nil
-		case !d.Type().IsRegular():
+		case d.Type().IsRegular() && file:
+			if _, ok := packName(name, tar.TypeReg); !ok {
+				return ErrPackInvalid
+			}
+		default:
 			return ErrPackInvalid
 		}
 
@@ -145,10 +187,11 @@ func Pack(root *os.Root, w io.Writer) error {
 	return zw.Close()
 }
 
-// packFile writes one regular file, opened without following a link and proved regular
-// on the descriptor, of at most budget bytes.
+// packFile writes one regular file of at most budget bytes, opened without following a
+// link or waiting on a FIFO and proved regular, and its file's only name, on the
+// descriptor.
 func packFile(root *os.Root, tw *tar.Writer, name string, budget int64) (int64, error) {
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return 0, err
 	}
@@ -159,7 +202,8 @@ func packFile(root *os.Root, tw *tar.Writer, name string, budget int64) (int64, 
 		return 0, err
 	}
 
-	if !info.Mode().IsRegular() {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok || uint64(st.Nlink) != 1 {
 		return 0, ErrPackInvalid
 	}
 
@@ -174,9 +218,7 @@ func packFile(root *os.Root, tw *tar.Writer, name string, budget int64) (int64, 
 
 	// A FILE THAT GREW SINCE ITS STAT is written to the size the header promised; one
 	// that shrank fails the copy, and so the pack.
-	n, err := io.CopyN(tw, f, info.Size())
-
-	return n, err
+	return io.CopyN(tw, f, info.Size())
 }
 
 func modTime(d fs.DirEntry) time.Time {
@@ -187,7 +229,7 @@ func modTime(d fs.DirEntry) time.Time {
 	return time.Time{}
 }
 
-// countingReader counts what has been read through it, to bound a compressed stream.
+// countingReader counts what has been read through it, to bound a stream.
 type countingReader struct {
 	r     io.Reader
 	n     int64
@@ -205,17 +247,47 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// tarOverhead is what a pack's headers and padding may add to its files' bytes once
+// decompressed: a block of header and one of padding for each of its entries at most,
+// and room for its extended headers.
+const tarOverhead = maxPackEntries*1024 + 16<<20
+
+// errLocal marks a failure of the guest's own filesystem while restoring, which says
+// nothing of the pack; errArchive marks a failure reading the pack.
+var (
+	errLocal   = errors.New("the guest's own filesystem")
+	errArchive = errors.New("the pack")
+)
+
+// local is err marked as the guest's filesystem's.
+func local(err error) error { return fmt.Errorf("%w: %w", errLocal, err) }
+
+// archiveReader marks what fails reading the pack apart from what fails writing it.
+type archiveReader struct{ r io.Reader }
+
+func (a archiveReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return n, fmt.Errorf("%w: %w", errArchive, err)
+	}
+
+	return n, err
+}
+
 // Unpack writes a pack read from r into the empty profile directory root, giving every
 // entry to uid and gid (a negative uid leaves them the caller's). It refuses anything a
 // Pack would not have written: a name that is not clean and relative, one off the
-// allowlist, a link, a device, a duplicate, a size past the bounds, or bytes after the
-// stream. A refusal leaves a partial profile, which the caller removes.
+// allowlist or of another kind than its place names, a link, a device, a name twice
+// (which the directory's or the file's own creation refuses), a size past the bounds,
+// or bytes after the stream; a failure of the guest's own filesystem is ErrInternal. A
+// refusal leaves a partial profile, which the caller removes.
 func Unpack(r io.Reader, root *os.Root, uid, gid int) error {
-	return unpack(r, root, uid, gid, MaxPack, maxProfile)
+	return unpack(r, root, uid, gid, MaxPack, maxProfile, maxProfile+tarOverhead)
 }
 
-// unpack is Unpack with its bounds: limit compressed bytes, profile unpacked.
-func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile int64) error {
+// unpack is Unpack with its bounds: limit compressed bytes, profile bytes of files, and
+// expand bytes of the tar they decompress to, headers and all.
+func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile, expand int64) error {
 	// ONE BUFFER, OURS, so whatever gzip read past its stream is still here to be found.
 	buffered := bufio.NewReader(&countingReader{r: r, limit: limit})
 
@@ -226,7 +298,9 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile int64) erro
 
 	zr.Multistream(false)
 
-	tr := tar.NewReader(zr)
+	// BOUNDED BEFORE THE TAR READER, which reads extended headers inside Next: a small
+	// stream may not expand without end before any entry is counted.
+	tr := tar.NewReader(&countingReader{r: zr, limit: expand})
 
 	var total int64
 
@@ -249,24 +323,18 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile int64) erro
 			return ErrPackInvalid
 		}
 
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if !packAllowed(name) && !packAncestor(name) {
-				return ErrPackInvalid
-			}
+		dir, file := packKind(name)
 
-			if err := root.Mkdir(name, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-				return packErr(err)
-			}
+		switch {
+		case hdr.Typeflag == tar.TypeDir && dir:
+			if err := root.Mkdir(name, 0o700); err != nil {
+				if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
+					return ErrPackInvalid
+				}
 
-			if info, err := root.Lstat(name); err != nil || !info.IsDir() {
-				return ErrPackInvalid
+				return packErr(local(err))
 			}
-		case tar.TypeReg:
-			if !packAllowed(name) {
-				return ErrPackInvalid
-			}
-
+		case hdr.Typeflag == tar.TypeReg && file:
 			if hdr.Size < 0 || hdr.Size > profile-total {
 				return ErrPackTooLarge
 			}
@@ -282,7 +350,7 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile int64) erro
 
 		if uid >= 0 {
 			if err := root.Lchown(name, uid, gid); err != nil {
-				return packErr(err)
+				return packErr(local(err))
 			}
 		}
 
@@ -328,27 +396,46 @@ func packName(name string, typ byte) (string, bool) {
 func unpackFile(root *os.Root, name string, r io.Reader, size int64) error {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return ErrPackInvalid
+		if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
+			return ErrPackInvalid
+		}
+
+		return packErr(local(err))
 	}
 
-	_, copyErr := io.CopyN(f, r, size)
+	_, copyErr := io.CopyN(f, archiveReader{r}, size)
 	closeErr := f.Close()
 
 	if copyErr != nil {
-		return packErr(copyErr)
+		if errors.Is(copyErr, errArchive) || errors.Is(copyErr, io.EOF) {
+			return packErr(copyErr)
+		}
+
+		return packErr(local(copyErr))
 	}
 
-	return packErr(closeErr)
+	if closeErr != nil {
+		return packErr(local(closeErr))
+	}
+
+	return nil
 }
 
-// packErr is err as a refusal of the pack, keeping a bound's own refusal.
+// packErr is err as a refusal: a bound's own, the guest's filesystem's as internal,
+// and anything else as a pack that is not one.
 func packErr(err error) error {
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, ErrPackTooLarge):
 		return ErrPackTooLarge
-	default:
-		return ErrPackInvalid
+	case errors.Is(err, ErrInternal):
+		return ErrInternal
 	}
+
+	if errors.Is(err, errLocal) {
+		return ErrInternal
+	}
+
+	return ErrPackInvalid
 }

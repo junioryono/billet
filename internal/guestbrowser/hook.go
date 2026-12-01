@@ -44,6 +44,8 @@ var reservedSwitches = []string{
 	"no-first-run", "no-default-browser-check", "disable-component-update",
 	"policy", "enable-automation", "disable-web-security", "user-data-migrated",
 	"load-extension", "disable-extensions-except", "enable-logging", "log-file", "v", "vmodule",
+	"log-net-log", "net-log-capture-mode", "net-log-max-size-mb", "log-level", "enable-crash-reporter",
+	"disk-cache-dir", "remote-debugging-socket-name",
 }
 
 // reservedEnv are the environment names a hook may not set.

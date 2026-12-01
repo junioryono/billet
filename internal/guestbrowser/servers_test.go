@@ -107,15 +107,23 @@ func TestAPagesNewAddressIsToldToViewers(t *testing.T) {
 	h.addPage("S1", "T1", "https://a.example/", "A")
 
 	v, _ := h.join(false)
-	ctrlKinds(v)
+	drain(v)
 
 	h.updatePage("T1", "https://a.example/next", "Next")
+
+	d := drain(v)
+	if !slices.Equal(d.kinds, []byte{kindPages}) {
+		t.Fatalf("told %q, want the pages", d.kinds)
+	}
+
+	payloads := d.payloads
+
+	// THE SAME AGAIN, OR A PAGE THERE IS NOT, TELLS NOTHING.
 	h.updatePage("T1", "https://a.example/next", "Next")
 	h.updatePage("T9", "https://b.example/", "B")
 
-	kinds, payloads := ctrlKinds(v)
-	if !slices.Equal(kinds, []byte{kindPages}) {
-		t.Fatalf("told %q, want the pages once", kinds)
+	if again := drain(v); len(again.kinds) != 0 {
+		t.Errorf("an unchanged page, or one there is not, told %q", again.kinds)
 	}
 
 	var pages struct {
@@ -190,4 +198,82 @@ func TestEvaluationsAreHeldToWhatThePageAnswered(t *testing.T) {
 			t.Errorf("a loaded page: %v", err)
 		}
 	})
+}
+
+// THE FOUR PORTS ARE WIRED AS THEY SAY: control answers on the control listener, and on
+// the view listener nothing is typed while on the input listener it is. All four end
+// with their context, and then the engine is ended.
+func TestTheFourPortsAreWiredAsTheySay(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeCaller{}
+	h := newHub(f, quiet())
+	h.addPage("S1", "T1", "", "")
+
+	h.mu.Lock()
+	h.casting = "S1"
+	h.mu.Unlock()
+
+	ls := Listeners{Control: listen(t), CDP: listen(t), View: listen(t), Input: listen(t)}
+	b := &fakeBrowsers{report: Report{State: StateIdle}}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	ended := make(chan struct{})
+	served := make(chan error, 1)
+
+	go func() {
+		served <- serveAll(ctx, b, func() (int, string, bool) { return 0, "", false }, func() *hub { return h },
+			ls, quiet(), func(context.Context) { close(ended) })
+	}()
+
+	if report, err := Status(t.Context(), dial(t, ls.Control.Addr().String())); err != nil || report.State != StateIdle {
+		t.Errorf("the control listener answered %+v, %v", report, err)
+	}
+
+	for _, port := range []struct {
+		l    net.Listener
+		text string
+	}{{ls.View, "from-the-view"}, {ls.Input, "from-the-input"}} {
+		conn := dial(t, port.l.Addr().String())
+		readUntil(t, conn, kindInput, func([]byte) bool { return true })
+
+		if err := writeLiveFrame(conn, kindText, []byte(`{"page":"T1","text":"`+port.text+`"}`)); err != nil {
+			t.Fatal(err)
+		}
+
+		// A CHOICE OF PAGE THAT IS ANSWERED marks every frame before it read.
+		if err := writeLiveFrame(conn, kindSelect, []byte(`{"id":"T1"}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !slices.Contains(f.texts(), "from-the-input") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := f.texts(); !slices.Equal(got, []string{"from-the-input"}) {
+		t.Errorf("the page was typed %q, want what the input listener sent alone", got)
+	}
+
+	if code, _, _ := request(t, ls.CDP.Addr().String(), upgrade("/devtools/browser", "")); code != 503 {
+		t.Errorf("the CDP listener answered %d with no browser, want 503", code)
+	}
+
+	cancel()
+
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Errorf("serveAll = %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("serveAll waited on its connections past its end")
+	}
+
+	select {
+	case <-ended:
+	default:
+		t.Error("the engine was not ended")
+	}
 }

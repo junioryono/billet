@@ -38,15 +38,19 @@ type vsockListener struct {
 	f      *os.File
 	raw    syscall.RawConn
 	addr   vsockAddr
+	peer   uint32
 	closed atomic.Bool
 }
 
-// ListenVsock listens on port for any CID.
+// ListenVsock listens on port for any CID and accepts only the host's connections: the
+// node, through its VMM. A guest built with vsock's loopback transport could otherwise
+// reach the node's ports from inside itself.
 func ListenVsock(port uint32) (net.Listener, error) {
-	return listenVsock(unix.VMADDR_CID_ANY, port)
+	return listenVsock(unix.VMADDR_CID_ANY, port, unix.VMADDR_CID_HOST)
 }
 
-func listenVsock(cid, port uint32) (net.Listener, error) {
+// listenVsock listens on port at cid and accepts only connections from peer's CID.
+func listenVsock(cid, port, peer uint32) (net.Listener, error) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("guestbrowser: open a vsock socket: %w", err)
@@ -73,7 +77,7 @@ func listenVsock(cid, port uint32) (net.Listener, error) {
 		return nil, err
 	}
 
-	return &vsockListener{f: f, raw: raw, addr: vsockAddr{cid: cid, port: port}}, nil
+	return &vsockListener{f: f, raw: raw, addr: vsockAddr{cid: cid, port: port}, peer: peer}, nil
 }
 
 func (l *vsockListener) Accept() (net.Conn, error) {
@@ -107,12 +111,16 @@ func (l *vsockListener) Accept() (net.Conn, error) {
 			return nil, aerr
 		}
 
-		remote := vsockAddr{}
-		if vm, ok := peer.(*unix.SockaddrVM); ok {
-			remote = vsockAddr{cid: vm.CID, port: vm.Port}
+		// ONLY THE PEER THE LISTENER ADMITS, and one whose address is not a vsock one is
+		// not that.
+		vm, ok := peer.(*unix.SockaddrVM)
+		if !ok || vm.CID != l.peer {
+			_ = unix.Close(nfd)
+
+			continue
 		}
 
-		return newVsockConn(nfd, l.addr, remote), nil
+		return newVsockConn(nfd, l.addr, vsockAddr{cid: vm.CID, port: vm.Port}), nil
 	}
 }
 

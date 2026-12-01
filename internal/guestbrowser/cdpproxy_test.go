@@ -177,9 +177,6 @@ func TestAWebSocketIsProxiedToChromesLoopbackEndpoint(t *testing.T) {
 func TestTheProxyRefusesEverythingElse(t *testing.T) {
 	t.Parallel()
 
-	f := newFakeDevTools(t)
-	addr := proxyFor(t, f)
-
 	cases := map[string]struct {
 		raw  string
 		want int
@@ -197,17 +194,20 @@ func TestTheProxyRefusesEverythingElse(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			if code, _, _ := request(t, addr, c.raw); code != c.want {
+			// A CHROME OF THE CASE'S OWN, so its never being reached is the case's to say.
+			f := newFakeDevTools(t)
+
+			if code, _, _ := request(t, proxyFor(t, f), c.raw); code != c.want {
 				t.Errorf("%d, want %d", code, c.want)
 			}
+
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if len(f.paths) != 0 {
+				t.Errorf("Chrome was reached by %v", f.paths)
+			}
 		})
-	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	if len(f.paths) != 0 {
-		t.Errorf("Chrome was reached by %v", f.paths)
 	}
 
 	if code, _, _ := request(t, proxyFor(t, nil), upgrade("/devtools/browser", "")); code != http.StatusServiceUnavailable {

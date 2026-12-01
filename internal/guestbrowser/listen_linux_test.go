@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -35,38 +36,34 @@ func dialVsock(cid, port uint32) (net.Conn, error) {
 	return newVsockConn(fd, vsockAddr{}, vsockAddr{cid: cid, port: port}), nil
 }
 
-// loopbackListener listens on a random high port over vsock's loopback transport, or
-// skips where the host has none: vsock is not namespaced, so a fixed port would meet
-// another test's.
-func loopbackListener(t *testing.T) (net.Listener, uint32) {
+// unavailable says err is a host without vsock's loopback transport, which skips; any
+// other failure is the listener's, and fails.
+func unavailable(err error) bool {
+	return errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.ENODEV) || errors.Is(err, unix.ENETUNREACH) ||
+		errors.Is(err, unix.EADDRNOTAVAIL) || errors.Is(err, unix.ECONNRESET) || errors.Is(err, unix.ENOENT)
+}
+
+// loopbackListener listens on a random high port over vsock's loopback transport,
+// admitting peer, or skips where the host has no such transport: vsock is not
+// namespaced, so a fixed port would meet another test's.
+func loopbackListener(t *testing.T, peer uint32) (net.Listener, uint32) {
 	t.Helper()
 
 	for range 8 {
 		port := 40000 + rand.Uint32N(20000)
 
-		l, err := listenVsock(unix.VMADDR_CID_LOCAL, port)
+		l, err := listenVsock(unix.VMADDR_CID_LOCAL, port, peer)
 		if errors.Is(err, unix.EADDRINUSE) {
 			continue
 		}
 
 		if err != nil {
-			t.Skipf("no vsock loopback on this host: %v", err)
-		}
+			if unavailable(err) {
+				t.Skipf("no vsock loopback on this host: %v", err)
+			}
 
-		conn, err := dialVsock(unix.VMADDR_CID_LOCAL, port)
-		if err != nil {
-			_ = l.Close()
-
-			t.Skipf("no vsock loopback on this host: %v", err)
-		}
-
-		accepted, err := l.Accept()
-		if err != nil {
 			t.Fatal(err)
 		}
-
-		_ = accepted.Close()
-		_ = conn.Close()
 
 		t.Cleanup(func() { _ = l.Close() })
 
@@ -78,12 +75,9 @@ func loopbackListener(t *testing.T) (net.Listener, uint32) {
 	return nil, 0
 }
 
-// THE LISTENER IS A net.Listener ON VSOCK: it accepts, carries bytes both ways with a
-// half-close passed through, and a Close ends an accept that is waiting.
-func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
-	t.Parallel()
-
-	l, port := loopbackListener(t)
+// acceptOne accepts one connection in the background.
+func acceptOne(t *testing.T, l net.Listener) <-chan net.Conn {
+	t.Helper()
 
 	accepted := make(chan net.Conn, 1)
 
@@ -98,8 +92,23 @@ func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
 		accepted <- c
 	}()
 
+	return accepted
+}
+
+// THE LISTENER IS A net.Listener ON VSOCK: it accepts, carries bytes both ways with a
+// half-close passed through, and a Close ends an accept that is waiting.
+func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
+	t.Parallel()
+
+	l, port := loopbackListener(t, unix.VMADDR_CID_LOCAL)
+	accepted := acceptOne(t, l)
+
 	client, err := dialVsock(unix.VMADDR_CID_LOCAL, port)
 	if err != nil {
+		if unavailable(err) {
+			t.Skipf("no vsock loopback on this host: %v", err)
+		}
+
 		t.Fatal(err)
 	}
 	defer client.Close()
@@ -139,18 +148,13 @@ func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
 		t.Errorf("the client read %q, %v", reply, err)
 	}
 
-	if err := server.SetReadDeadline(time.Now()); err == nil {
-		t.Error("a closed connection took a deadline")
-	}
-
+	// A CLOSE ENDS AN ACCEPT: one waiting, or one that comes after, with net.ErrClosed.
 	waiting := make(chan error, 1)
 
 	go func() {
 		_, err := l.Accept()
 		waiting <- err
 	}()
-
-	time.Sleep(50 * time.Millisecond)
 
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
@@ -159,10 +163,47 @@ func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
 	select {
 	case err := <-waiting:
 		if !errors.Is(err, net.ErrClosed) {
-			t.Errorf("the waiting accept ended with %v, want net.ErrClosed", err)
+			t.Errorf("the accept ended with %v, want net.ErrClosed", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("closing the listener did not end a waiting accept")
+		t.Fatal("closing the listener did not end an accept")
+	}
+}
+
+// ONLY THE PEER THE LISTENER ADMITS IS HANDED OVER: a connection from any other CID is
+// closed and never accepted, as a guest's own processes are on the node's ports.
+func TestTheVsockListenerAdmitsOnlyItsPeer(t *testing.T) {
+	t.Parallel()
+
+	l, port := loopbackListener(t, unix.VMADDR_CID_HOST)
+	accepted := acceptOne(t, l)
+
+	client, err := dialVsock(unix.VMADDR_CID_LOCAL, port)
+	if err != nil {
+		if unavailable(err) {
+			t.Skipf("no vsock loopback on this host: %v", err)
+		}
+
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	if err := client.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, unix.ECONNRESET) {
+		t.Errorf("a peer the listener does not admit read %v, want its connection closed", err)
+	}
+
+	select {
+	case c, ok := <-accepted:
+		if ok {
+			_ = c.Close()
+
+			t.Error("a peer the listener does not admit was accepted")
+		}
+	default:
 	}
 }
 
@@ -170,30 +211,29 @@ func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
 func TestAVsockConnectionHonoursItsDeadline(t *testing.T) {
 	t.Parallel()
 
-	l, port := loopbackListener(t)
-
-	go func() {
-		c, err := l.Accept()
-		if err == nil {
-			defer c.Close()
-
-			time.Sleep(5 * time.Second)
-		}
-	}()
+	l, port := loopbackListener(t, unix.VMADDR_CID_LOCAL)
+	accepted := acceptOne(t, l)
 
 	client, err := dialVsock(unix.VMADDR_CID_LOCAL, port)
 	if err != nil {
+		if unavailable(err) {
+			t.Skipf("no vsock loopback on this host: %v", err)
+		}
+
 		t.Fatal(err)
 	}
 	defer client.Close()
+
+	// THE PEER SAYS NOTHING AND STAYS until the test ends, so only the deadline ends the read.
+	if peer, ok := <-accepted; ok {
+		t.Cleanup(func() { _ = peer.Close() })
+	}
 
 	if err := client.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
 
-	start := time.Now()
-
-	if _, err := client.Read(make([]byte, 1)); err == nil || time.Since(start) > 4*time.Second {
-		t.Errorf("a read past its deadline: %v after %v", err, time.Since(start))
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("a read past its deadline: %v, want os.ErrDeadlineExceeded", err)
 	}
 }

@@ -2,6 +2,7 @@ package guestbrowser
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -23,6 +24,23 @@ func observedOf(id Identity) observed {
 
 func versionOf(id Identity) version {
 	return version{Product: id.product(), UserAgent: id.UserAgent}
+}
+
+// THE HEADER CHROME SENDS FOR A LIST OF LANGUAGES: the first unweighted, and each after
+// it a tenth less (measured with de-DE, de and en, 2026-12-01).
+func TestTheAcceptLanguageHeaderIsWeighedAsChromeWeighsIt(t *testing.T) {
+	t.Parallel()
+
+	for languages, want := range map[string]string{
+		"de-DE":       "de-DE",
+		"de-DE,de,en": "de-DE,de;q=0.9,en;q=0.8",
+		"en-US,en,de,fr,it,es,nl,pl,pt,sv": "en-US,en;q=0.9,de;q=0.8,fr;q=0.7,it;q=0.6,es;q=0.5,nl;q=0.4,pl;q=0.3," +
+			"pt;q=0.2,sv;q=0.1",
+	} {
+		if got := acceptLanguage(strings.Split(languages, ",")); got != want {
+			t.Errorf("acceptLanguage(%s) = %q, want %q", languages, got, want)
+		}
+	}
 }
 
 // A LAUNCH THAT DIFFERS ANYWHERE IS REFUSED ON THAT FIELD.

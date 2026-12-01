@@ -101,6 +101,10 @@ func (c *cdpConn) read(r io.Reader) {
 	defer close(c.events)
 	defer c.failAll()
 
+	// A CONNECTION NOTHING CAN READ IS OVER: its pipe closes, and Chrome, whose CDP it
+	// was, exits with it rather than running on unwatched.
+	defer func() { _ = c.w.Close() }()
+
 	br := bufio.NewReaderSize(r, 64<<10)
 
 	for {
@@ -216,7 +220,17 @@ func (c *cdpConn) Call(ctx context.Context, session, method string, params, resu
 	// stop. The write is bounded by the call's deadline, and one that did not finish
 	// may have left half a message in the pipe, so the connection goes, and with it
 	// the wedged Chrome.
+	//
+	// A CALL WHOSE CONTEXT ENDED WHILE IT WAITED TO WRITE never writes, and a write that
+	// sent nothing leaves the connection as it was: only half a message ends it.
 	c.wmu.Lock()
+
+	if err := ctx.Err(); err != nil {
+		c.wmu.Unlock()
+		c.forget(id)
+
+		return err
+	}
 
 	if d, ok := c.w.(interface{ SetWriteDeadline(t time.Time) error }); ok {
 		deadline, set := ctx.Deadline()
@@ -227,12 +241,15 @@ func (c *cdpConn) Call(ctx context.Context, session, method string, params, resu
 		_ = d.SetWriteDeadline(deadline) //nolint:errcheck // a pipe that takes none is bounded by Chrome alone
 	}
 
-	_, err = c.w.Write(append(body, 0))
+	n, err := c.w.Write(append(body, 0))
 	c.wmu.Unlock()
 
 	if err != nil {
 		c.forget(id)
-		_ = c.Close()
+
+		if n > 0 {
+			_ = c.Close()
+		}
 
 		return errCDPClosed
 	}

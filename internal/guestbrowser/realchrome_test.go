@@ -92,7 +92,8 @@ func newRealEngine(t *testing.T) *realEngine {
 	// THE ACCOUNT MUST REACH ITS PROFILE, as it does under /run/billet in a guest: a test's
 	// temporary directories are root's alone.
 	state := t.TempDir()
-	for dir := state; dir != os.TempDir() && dir != "/"; dir = filepath.Dir(dir) {
+	// ONLY WHAT THE TEST MADE: its directory and the one testing made above it.
+	for _, dir := range []string{state, filepath.Dir(state)} {
 		if err := os.Chmod(dir, 0o711); err != nil {
 			t.Fatal(err)
 		}
@@ -199,8 +200,8 @@ func (r *realEngine) learned(t *testing.T, id Identity) Identity {
 		t.Fatalf("a launch with a CPU count the guest has not: %v, want a mismatch on cpus", err)
 	}
 
-	if r.Status() != StateIdle {
-		t.Fatalf("Status = %q after a refused launch", r.Status())
+	if got := r.Status(); got.State != StateIdle {
+		t.Fatalf("Status = %+v after a refused launch", got)
 	}
 
 	o := <-r.observed
@@ -219,6 +220,7 @@ func (r *realEngine) learned(t *testing.T, id Identity) Identity {
 type site struct {
 	mu             sync.Mutex
 	acceptLanguage string
+	addressPosts   int
 	server         *http.Server
 }
 
@@ -263,6 +265,13 @@ func startSite(t *testing.T) *site {
 	})
 	mux.HandleFunc("/address", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
+			if r.ParseForm() == nil && r.PostForm.Get("name") == "Alice Example" &&
+				r.PostForm.Get("address") == "1 Main Street" && r.PostForm.Get("freeform") == "free text value" {
+				s.mu.Lock()
+				s.addressPosts++
+				s.mu.Unlock()
+			}
+
 			writeBody(w, "<!doctype html><body>saved</body>")
 
 			return
@@ -467,12 +476,12 @@ func TestRealChromeAppliesTheIdentityAPageReads(t *testing.T) {
 				t.Errorf("the site was sent Accept-Language %q", header)
 			}
 
-			if _, err := r.Stop(t.Context(), false); err != nil {
+			if _, err := r.Stop(t.Context(), started.Launch, false); err != nil {
 				t.Fatalf("Stop: %v", err)
 			}
 
-			if r.Status() != StateIdle {
-				t.Errorf("Status = %q after a stop", r.Status())
+			if got := r.Status(); got.State != StateIdle {
+				t.Errorf("Status = %+v after a stop", got)
 			}
 
 			if entries, err := os.ReadDir(r.cfg.State); err != nil || slices.ContainsFunc(entries,
@@ -619,12 +628,14 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	to := func(name string) net.Conn { return dial(t, addrs[name]) }
 
-	if _, err := Start(t.Context(), to("control"), id, nil, 0); err != nil {
+	started, err := Start(t.Context(), to("control"), id, nil, 0)
+	if err != nil {
 		t.Fatalf("the node's Start: %v", err)
 	}
 
-	if state, err := Status(t.Context(), to("control")); err != nil || state != StateRunning {
-		t.Fatalf("Status = %q, %v", state, err)
+	if report, err := Status(t.Context(), to("control")); err != nil ||
+		report != (Report{State: StateRunning, Launch: started.Launch}) {
+		t.Fatalf("Status = %+v, %v", report, err)
 	}
 
 	conn, br := wsDial(t, addrs["cdp"], "/devtools/browser")
@@ -649,6 +660,7 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	var (
 		gotFrame bool
+		page     string
 		focus    Focus
 	)
 
@@ -669,8 +681,14 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 		switch kind {
 		case kindFrame:
 			n := binary.BigEndian.Uint32(payload[:4])
-			if img := payload[4+n:]; len(img) > 2 && img[0] == 0xff && img[1] == 0xd8 {
-				gotFrame = true
+
+			var meta frameMeta
+			if err := json.Unmarshal(payload[4:4+n], &meta); err != nil {
+				t.Fatalf("a frame's meta is not JSON: %v", err)
+			}
+
+			if img := payload[4+n:]; len(img) > 2 && img[0] == 0xff && img[1] == 0xd8 && meta.Page != "" {
+				gotFrame, page = true, meta.Page
 			}
 		case kindFocus:
 			if err := json.Unmarshal(payload, &focus); err != nil {
@@ -699,11 +717,13 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	deadline = time.Now().Add(30 * time.Second)
 
-	if err := writeLiveFrame(input, kindText, mustMarshal(t, map[string]string{"text": secret})); err != nil {
+	// THE VIEW'S FIRST, so that by the time the input's has arrived, the view's, sent on
+	// a connection read in order, has had every chance to.
+	if err := writeLiveFrame(view, kindText, mustMarshal(t, map[string]string{"page": page, "text": "from-the-view"})); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := writeLiveFrame(view, kindText, mustMarshal(t, map[string]string{"text": "from-the-view"})); err != nil {
+	if err := writeLiveFrame(input, kindText, mustMarshal(t, map[string]string{"page": page, "text": secret})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -719,6 +739,10 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
+	// AND A WHILE MORE, as a bound on a late arrival, never as the condition.
+	time.Sleep(500 * time.Millisecond)
+	r.eval(t, session, `document.getElementById('f').value`, &value)
+
 	if value != secret {
 		t.Errorf("the field holds %q, want what the input port typed and nothing from the view", value)
 	}
@@ -727,12 +751,12 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 		t.Errorf("the engine's log carries what was typed: %s", r.logged())
 	}
 
-	if n, err := Stop(t.Context(), to("control"), false, io.Discard); err != nil || n != 0 {
+	if n, err := Stop(t.Context(), to("control"), started.Launch, false, io.Discard); err != nil || n != 0 {
 		t.Errorf("the node's Stop = %d, %v", n, err)
 	}
 
-	if state, err := Status(t.Context(), to("control")); err != nil || state != StateIdle {
-		t.Errorf("Status after a stop = %q, %v", state, err)
+	if report, err := Status(t.Context(), to("control")); err != nil || report != (Report{State: StateIdle}) {
+		t.Errorf("Status after a stop = %+v, %v", report, err)
 	}
 }
 
@@ -771,6 +795,12 @@ func (r *realEngine) signIn(t *testing.T) {
 	}
 
 	r.submit(t, session, "http://"+siteAddr+"/address")
+
+	r.eval(t, session, "document.body.innerText", &body)
+
+	if body != "saved" {
+		t.Fatalf("the address form left %q, not its answer", body)
+	}
 }
 
 // sqliteCount counts the rows of table in the database at path, read-only.
@@ -790,15 +820,24 @@ func sqliteCount(t *testing.T, path, table string) string {
 // databases hold nothing either; it restores the sign-in, its session cookie included.
 func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 	r := newRealEngine(t)
-	_ = startSite(t)
+	s := startSite(t)
 
 	id := r.learned(t, desktopIdentity())
 
-	if _, err := r.Start(t.Context(), id, nil); err != nil {
+	started, err := r.Start(t.Context(), id, nil)
+	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 
 	r.signIn(t)
+
+	s.mu.Lock()
+	posted := s.addressPosts
+	s.mu.Unlock()
+
+	if posted != 1 {
+		t.Fatalf("the site was sent %d address forms whole, want the one", posted)
+	}
 
 	r.exitedBy = func(profile string) {
 		for db, tables := range map[string][]string{"Login Data": {"logins"}, "Web Data": {"autofill", "addresses"}} {
@@ -810,7 +849,7 @@ func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 		}
 	}
 
-	saved, err := r.Stop(t.Context(), true)
+	saved, err := r.Stop(t.Context(), started.Launch, true)
 	if err != nil {
 		t.Fatalf("Stop with a save: %v", err)
 	}
@@ -839,7 +878,7 @@ func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 	t.Logf("the pack is %d bytes of %d entries", len(pack), len(names))
 
 	// THE KEPT PACK IS ANSWERED AGAIN, to a node that lost the first answer.
-	again, err := r.Stop(t.Context(), true)
+	again, err := r.Stop(t.Context(), started.Launch, true)
 	if err != nil {
 		t.Fatalf("a second save: %v", err)
 	}

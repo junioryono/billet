@@ -33,9 +33,10 @@ func browserUnit(t *testing.T) string {
 
 // browserRoot is a mounted image's files as far as the browser check reads them.
 type browserRoot struct {
-	unit    string // "" for none
-	passwd  string
-	wantsAt string // a .wants directory holding a link to the unit, or ""
+	unit   string // "" for none
+	passwd string
+	linkAt string            // a directory, from the root, holding a link to the unit, or ""
+	files  map[string]string // other files, by their path from the root
 }
 
 // runBrowserCheck runs check_browser_engine, as the gate carries it, against r, and
@@ -56,14 +57,25 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 		}
 	}
 
-	if r.wantsAt != "" {
-		wants := filepath.Join(root, "etc", "systemd", filepath.FromSlash(r.wantsAt))
-		if err := os.MkdirAll(wants, 0o755); err != nil {
+	if r.linkAt != "" {
+		at := filepath.Join(root, filepath.FromSlash(r.linkAt))
+		if err := os.MkdirAll(at, 0o755); err != nil {
 			t.Fatal(err)
 		}
 
 		if err := os.Symlink("/etc/systemd/system/billet-guest-browser.service",
-			filepath.Join(wants, "billet-guest-browser.service")); err != nil {
+			filepath.Join(at, "billet-guest-browser.service")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for rel, body := range r.files {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -114,15 +126,36 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		t.Fatalf("the unit the build writes, with its account, failed the gate:\n%s", out)
 	}
 
+	// A UNIT THAT ONLY ORDERS ITSELF AFTER THE ENGINE STARTS NOTHING, and passes.
+	ordered := browserRoot{unit: built, passwd: browserAccount,
+		files: map[string]string{"etc/systemd/system/other.service": "[Unit]\nAfter=billet-guest-browser.service\n"}}
+	if failed, out := runBrowserCheck(t, ordered); failed {
+		t.Fatalf("a unit ordered after the engine failed the gate:\n%s", out)
+	}
+
 	cases := map[string]browserRoot{
 		"no unit": {passwd: browserAccount},
 		"a unit that runs something else": {unit: strings.Replace(built, "browser serve", "attach-serve", 1),
 			passwd: browserAccount},
 		"a unit a target wants": {unit: built + "\n[Install]\nWantedBy=multi-user.target\n", passwd: browserAccount},
+		"a unit a target requires": {unit: built + "\n[Install]\nRequiredBy=multi-user.target\n",
+			passwd: browserAccount},
+		"a unit with an alias": {unit: built + "\n[Install]\nAlias=browser.service\n", passwd: browserAccount},
 		"a unit enabled by a link": {unit: built, passwd: browserAccount,
-			wantsAt: "system/multi-user.target.wants"},
+			linkAt: "etc/systemd/system/multi-user.target.wants"},
 		"a unit enabled by a link elsewhere": {unit: built, passwd: browserAccount,
-			wantsAt: "system/sysinit.target.wants"},
+			linkAt: "etc/systemd/system/sysinit.target.wants"},
+		"a unit a target requires by a link": {unit: built, passwd: browserAccount,
+			linkAt: "etc/systemd/system/multi-user.target.requires"},
+		"a unit the vendor enables": {unit: built, passwd: browserAccount,
+			linkAt: "usr/lib/systemd/system/multi-user.target.wants"},
+		"a unit another unit wants": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/billet-agent.service": "[Unit]\nWants=billet-guest-browser.service\n"}},
+		"a unit a vendor unit requires": {unit: built, passwd: browserAccount,
+			files: map[string]string{"usr/lib/systemd/system/x.service": "[Unit]\nRequires=a.service billet-guest-browser.service\n"}},
+		"two accounts": {unit: built, passwd: browserAccount + "billet-browser:x:999:999::/x:/bin/bash\n"},
+		"an account with no number for a uid": {unit: built,
+			passwd: "billet-browser:x:x:998::/var/lib/billet-browser:/usr/sbin/nologin\n"},
 		"no account": {unit: built, passwd: "root:x:0:0:root:/root:/bin/bash\n"},
 		"an account that is root": {unit: built,
 			passwd: "billet-browser:x:0:0::/var/lib/billet-browser:/usr/sbin/nologin\n"},

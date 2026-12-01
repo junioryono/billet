@@ -7,10 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -38,7 +38,8 @@ const (
 	exitBound       = 30 * time.Second
 	xvfbExitBound   = 5 * time.Second
 	portFileName    = "DevToolsActivePort"
-	savedPackName   = "saved.pack"
+	launchPrefix    = "launch-"
+	savedPrefix     = "saved-"
 	maxPortFile     = 512
 	maxDisplayLine  = 16
 	stateDirMode    = 0o711
@@ -47,6 +48,13 @@ const (
 	savedPackMode   = 0o600
 	verifyPageTitle = "billet"
 )
+
+// kept is a saved pack, answered again to a stop of its launch that asks again.
+type kept struct {
+	launch string
+	path   string
+	size   int64
+}
 
 // Engine runs one browser at a time and answers the control server.
 //
@@ -65,13 +73,15 @@ type Engine struct {
 	exitedBy   func(profile string)
 
 	op       sync.Mutex
-	kept     string
-	keptSize int64
+	kept     *kept
+	pending  *browser
 	launches int
 
 	mu       sync.Mutex
 	cur      *browser
 	starting bool
+	stopping bool
+	unsaved  string
 }
 
 // NewEngine is an engine with cfg's defaults filled.
@@ -94,8 +104,10 @@ func NewEngine(cfg Config) *Engine {
 // browser is one launch.
 type browser struct {
 	id      Identity
+	launch  string
 	dir     string
 	profile string
+	home    string
 	chrome  *exec.Cmd
 	xvfb    *exec.Cmd
 	cdp     *cdpConn
@@ -108,6 +120,7 @@ type browser struct {
 
 	attachMu sync.Mutex
 	attached map[string]string
+	ready    map[string]bool
 	waiting  map[string]chan string
 }
 
@@ -151,55 +164,115 @@ func killGroup(cmd *exec.Cmd, sig syscall.Signal) {
 	_ = syscall.Kill(-cmd.Process.Pid, sig) //nolint:errcheck // a group already gone
 }
 
-// account is the browser account's uid, gid and home.
-func (e *Engine) account() (int, int, string, error) {
-	u, err := user.Lookup(e.cfg.User)
-	if err != nil {
-		return 0, 0, "", err
+// ioClass names what kind of failure err was, for a log line that must not carry a
+// profile's path: an IndexedDB directory is named for the site that made it.
+func ioClass(err error) string {
+	switch {
+	case err == nil:
+		return "none"
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return "no space"
+	case errors.Is(err, fs.ErrPermission):
+		return "permission"
+	case errors.Is(err, fs.ErrNotExist):
+		return "missing"
+	case errors.Is(err, syscall.EROFS):
+		return "read-only"
+	case errors.Is(err, ErrPackTooLarge):
+		return "too large"
+	case errors.Is(err, ErrPackInvalid):
+		return "not a profile pack can hold"
+	default:
+		return "other"
 	}
-
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return 0, 0, "", err
-	}
-
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return 0, 0, "", err
-	}
-
-	if uid == 0 {
-		return 0, 0, "", errors.New("guestbrowser: the browser account is root")
-	}
-
-	return uid, gid, u.HomeDir, nil
 }
 
-// executable says path is a regular file someone may run.
-func executable(path string) bool {
-	info, err := os.Stat(path)
+// account is the browser account's uid and gid: 32-bit, not root, and not the invalid
+// id, read so no larger number can narrow to root.
+func (e *Engine) account() (uint32, uint32, error) {
+	u, err := user.Lookup(e.cfg.User)
+	if err != nil {
+		return 0, 0, err
+	}
 
-	return err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0
+	return parseIDs(u.Uid, u.Gid)
+}
+
+// parseIDs reads an account's uid and gid as 32-bit numbers, refusing root's and the
+// invalid id's.
+func parseIDs(uidText, gidText string) (uint32, uint32, error) {
+	uid, err := strconv.ParseUint(uidText, 10, 32)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	gid, err := strconv.ParseUint(gidText, 10, 32)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if uid == 0 || gid == 0 || uid == math.MaxUint32 || gid == math.MaxUint32 {
+		return 0, 0, errors.New("guestbrowser: the browser account is root or not a valid id")
+	}
+
+	return uint32(uid), uint32(gid), nil
+}
+
+// executable answers whether path is a regular file someone may run: false for one
+// absent, an error for one whose answer could not be read.
+func executable(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+
+	return info.Mode().IsRegular() && info.Mode()&0o111 != 0, nil
+}
+
+// traversable answers whether every directory from / to dir lets another account pass,
+// as the browser account must to reach its profile under a root-owned state directory.
+func traversable(dir string) error {
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		info, err := os.Stat(p)
+		if err != nil {
+			return err
+		}
+
+		if !info.IsDir() || info.Mode()&0o001 == 0 {
+			return errors.New("guestbrowser: the browser account cannot pass " + p)
+		}
+
+		if p == "/" || p == "." {
+			return nil
+		}
+	}
 }
 
 // Status is what the engine is doing.
-func (e *Engine) Status() State {
+func (e *Engine) Status() Report {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.starting {
-		return StateStarting
-	}
-
-	if e.cur == nil {
-		return StateIdle
+	switch {
+	case e.starting:
+		return Report{State: StateStarting}
+	case e.cur == nil && e.unsaved != "":
+		return Report{State: StateUnsaved, Launch: e.unsaved}
+	case e.cur == nil:
+		return Report{State: StateIdle}
+	case e.stopping:
+		return Report{State: StateStopping, Launch: e.cur.launch}
 	}
 
 	select {
 	case <-e.cur.exited:
-		return StateExited
+		return Report{State: StateExited, Launch: e.cur.launch}
 	default:
-		return StateRunning
+		return Report{State: StateRunning, Launch: e.cur.launch}
 	}
 }
 
@@ -225,71 +298,26 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 		e.mu.Unlock()
 	}()
 
-	// NOTHING STARTS BEFORE THE BARRIER: not even the pack is read.
+	// NOTHING STARTS BEFORE THE BARRIER: nothing of the pack is unpacked and nothing run.
 	if err := proveUnique(e.marker, e.markerOwner); err != nil {
 		return Started{}, err
 	}
 
-	if err := id.Validate(); err != nil {
+	b, add, err := e.admit(id)
+	if err != nil {
 		return Started{}, err
 	}
 
-	if !executable(e.cfg.Chrome) {
-		return Started{}, ErrChromeAbsent
-	}
-
-	if id.Mode == ModeHeadful && !executable(e.cfg.Xvfb) {
-		return Started{}, ErrStartFailed
-	}
-
-	fonts, err := FontDigest(e.cfg.FontDirs)
-	if err != nil {
-		e.cfg.Log.Warn("could not read the guest's fonts", "error", err)
-
-		return Started{}, ErrInternal
-	}
-
-	if fonts != id.Fonts {
-		return Started{}, &Error{Code: CodeIdentityMismatch, Field: "fonts"}
-	}
-
-	var add Addition
-
-	if e.cfg.Hook != nil {
-		if add, err = e.cfg.Hook.Launch(id); err != nil {
-			return Started{}, ErrStartFailed
-		}
-
-		if err := checkAddition(add); err != nil {
-			return Started{}, err
-		}
-	}
-
-	if err := installPolicy(e.cfg.PolicyDir); err != nil {
-		e.cfg.Log.Warn("could not install the browser policy", "error", err)
-
-		return Started{}, ErrInternal
-	}
-
-	uid, gid, home, err := e.account()
-	if err != nil {
-		e.cfg.Log.Warn("could not find the browser account", "error", err)
-
-		return Started{}, ErrStartFailed
-	}
-
-	e.dropKept()
-
-	b, err := e.prepare(id, pack, uid, gid)
-	if err != nil {
+	if err := e.prepare(b, pack); err != nil {
 		return Started{}, err
 	}
 
 	b.scripts = add.DocumentScripts
 
-	started, err := e.launch(ctx, b, add, uid, gid, home)
+	started, err := e.launch(ctx, b, add)
 	if err != nil {
-		e.teardown(b)
+		e.stopProcesses(b)
+		e.removeDir(b)
 
 		return Started{}, err
 	}
@@ -303,64 +331,153 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 	return started, nil
 }
 
-// prepare makes the launch's directory and profile, restoring pack into the profile.
-func (e *Engine) prepare(id Identity, pack io.Reader, uid, gid int) (*browser, error) {
-	if err := os.MkdirAll(e.cfg.State, stateDirMode); err != nil {
-		e.cfg.Log.Warn("could not make the browser state directory", "error", err)
+// admit checks everything a launch needs before anything is made for it, and answers
+// the launch to make.
+func (e *Engine) admit(id Identity) (*browser, Addition, error) {
+	if err := id.Validate(); err != nil {
+		return nil, Addition{}, err
+	}
 
-		return nil, ErrInternal
+	switch ok, err := executable(e.cfg.Chrome); {
+	case err != nil:
+		e.cfg.Log.Warn("could not tell whether Chrome is installed", "error", ioClass(err))
+
+		return nil, Addition{}, ErrInternal
+	case !ok:
+		return nil, Addition{}, ErrChromeAbsent
+	}
+
+	if id.Mode == ModeHeadful {
+		if ok, err := executable(e.cfg.Xvfb); err != nil || !ok {
+			return nil, Addition{}, ErrStartFailed
+		}
+	}
+
+	fonts, err := FontDigest(e.cfg.FontDirs)
+	if err != nil {
+		e.cfg.Log.Warn("could not read the guest's fonts", "error", ioClass(err))
+
+		return nil, Addition{}, ErrInternal
+	}
+
+	if fonts != id.Fonts {
+		return nil, Addition{}, &Error{Code: CodeIdentityMismatch, Field: "fonts"}
+	}
+
+	var add Addition
+
+	if e.cfg.Hook != nil {
+		if add, err = e.cfg.Hook.Launch(id); err != nil {
+			return nil, Addition{}, ErrStartFailed
+		}
+
+		if err := checkAddition(add); err != nil {
+			return nil, Addition{}, err
+		}
+	}
+
+	if err := installPolicy(e.cfg.PolicyDir); err != nil {
+		e.cfg.Log.Warn("could not install the browser policy", "error", err)
+
+		return nil, Addition{}, ErrInternal
+	}
+
+	launch, err := newLaunch()
+	if err != nil {
+		return nil, Addition{}, ErrInternal
+	}
+
+	// A NEW LAUNCH ENDS WHAT THE LAST ONE LEFT: its kept pack, or its profile kept for a
+	// save asked again, neither of which a stop of this launch could name.
+	e.dropKept()
+	e.dropPending()
+
+	return &browser{id: id, launch: launch, exited: make(chan struct{}), attached: map[string]string{},
+		ready: map[string]bool{}, waiting: map[string]chan string{}}, add, nil
+}
+
+// prepare makes the launch's directory, its profile and a home of its own, and restores
+// pack into the profile.
+func (e *Engine) prepare(b *browser, pack io.Reader) error {
+	uid, gid, err := e.account()
+	if err != nil {
+		e.cfg.Log.Warn("could not find the browser account", "error", err)
+
+		return ErrStartFailed
+	}
+
+	if err := os.MkdirAll(e.cfg.State, stateDirMode); err != nil {
+		e.cfg.Log.Warn("could not make the browser state directory", "error", ioClass(err))
+
+		return ErrInternal
+	}
+
+	if err := traversable(e.cfg.State); err != nil {
+		e.cfg.Log.Warn("the browser account cannot reach the browser state directory", "error", err)
+
+		return ErrInternal
 	}
 
 	e.launches++
-	dir := filepath.Join(e.cfg.State, "launch-"+strconv.Itoa(e.launches))
+	b.dir = filepath.Join(e.cfg.State, launchPrefix+strconv.Itoa(e.launches))
+	b.profile = filepath.Join(b.dir, "profile")
+	b.home = filepath.Join(b.dir, "home")
 
 	// A LEFTOVER OF AN EARLIER ENGINE is not this launch's: gone before it is made.
-	_ = os.RemoveAll(dir)
+	_ = os.RemoveAll(b.dir)
 
-	if err := os.Mkdir(dir, stateDirMode); err != nil {
-		e.cfg.Log.Warn("could not make a launch directory", "error", err)
+	if err := os.Mkdir(b.dir, stateDirMode); err != nil {
+		e.cfg.Log.Warn("could not make a launch directory", "error", ioClass(err))
 
-		return nil, ErrInternal
+		return ErrInternal
 	}
 
-	b := &browser{id: id, dir: dir, profile: filepath.Join(dir, "profile"), exited: make(chan struct{}),
-		attached: map[string]string{}, waiting: map[string]chan string{}}
+	// A HOME OF THE LAUNCH'S OWN, so nothing a session wrote there (a font, a font
+	// configuration, a cache) reaches the next.
+	for _, d := range []string{b.profile, b.home} {
+		if err := os.Mkdir(d, profileDirMode); err != nil || os.Chown(d, int(uid), int(gid)) != nil {
+			e.removeDir(b)
 
-	if err := os.Mkdir(b.profile, profileDirMode); err != nil || os.Chown(b.profile, uid, gid) != nil {
-		_ = os.RemoveAll(dir)
-
-		return nil, ErrInternal
-	}
-
-	if pack != nil {
-		root, err := os.OpenRoot(b.profile)
-		if err != nil {
-			_ = os.RemoveAll(dir)
-
-			return nil, ErrInternal
-		}
-
-		err = Unpack(pack, root, uid, gid)
-		_ = root.Close()
-
-		if err != nil {
-			_ = os.RemoveAll(dir)
-
-			return nil, packErr(err)
+			return ErrInternal
 		}
 	}
 
-	return b, nil
+	if pack == nil {
+		return nil
+	}
+
+	root, err := os.OpenRoot(b.profile)
+	if err != nil {
+		e.removeDir(b)
+
+		return ErrInternal
+	}
+
+	err = Unpack(pack, root, int(uid), int(gid))
+	_ = root.Close()
+
+	if err != nil {
+		e.cfg.Log.Info("a profile pack was refused", "error", ioClass(err))
+		e.removeDir(b)
+
+		return packErr(err)
+	}
+
+	return nil
 }
 
 // launch starts the display and Chrome, prepares every page, and verifies the identity.
-func (e *Engine) launch(ctx context.Context, b *browser, add Addition, uid, gid int, home string) (Started, error) {
-	cred := &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}
+func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started, error) {
+	uid, gid, err := e.account()
+	if err != nil {
+		return Started{}, ErrStartFailed
+	}
+
+	cred := &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}}
 
 	display, xauth := "", ""
 
 	if b.id.Mode == ModeHeadful {
-		var err error
 		if display, xauth, err = e.startDisplay(ctx, b, cred); err != nil {
 			e.cfg.Log.Warn("could not start the virtual display", "error", err)
 
@@ -368,7 +485,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition, uid, gid 
 		}
 	}
 
-	if err := e.startChrome(ctx, b, add, cred, home, display, xauth); err != nil {
+	if err := e.startChrome(ctx, b, add, cred, display, xauth); err != nil {
 		e.cfg.Log.Warn("could not start the browser", "error", err)
 
 		return Started{}, ErrStartFailed
@@ -380,6 +497,17 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition, uid, gid 
 
 	go b.hub.run(loops)
 	go e.events(loops, b)
+
+	// A BROWSER THAT ENDS ON ITS OWN ENDS ITS VIEWERS, and its CDP connection, whose
+	// reader then ends; the stop that follows reaps it.
+	go func() {
+		select {
+		case <-b.exited:
+			b.hub.close()
+			_ = b.cdp.Close()
+		case <-loops.Done():
+		}
+	}()
 
 	var v version
 
@@ -393,7 +521,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition, uid, gid 
 	}
 
 	if err := e.readPortFile(vctx, b); err != nil {
-		e.cfg.Log.Warn("the browser did not say where DevTools is", "error", err)
+		e.cfg.Log.Warn("the browser did not say where DevTools is", "error", ioClass(err))
 
 		return Started{}, ErrStartFailed
 	}
@@ -418,7 +546,7 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition, uid, gid 
 		return Started{}, &Error{Code: CodeIdentityMismatch, Field: field}
 	}
 
-	return Started{Product: v.Product}, nil
+	return Started{Product: v.Product, Launch: b.launch}, nil
 }
 
 // startDisplay starts Xvfb as the account on a display it chooses, admitting only the
@@ -431,12 +559,10 @@ func (e *Engine) startDisplay(ctx context.Context, b *browser, cred *syscall.Cre
 
 	xauth := filepath.Join(b.dir, "Xauthority")
 
-	//nolint:gosec // G703: the launch's own directory, which the engine made under its state root
 	if err := os.WriteFile(xauth, cookie, xauthorityMode); err != nil {
 		return "", "", err
 	}
 
-	//nolint:gosec // G703: the file just written there
 	if err := os.Chown(xauth, int(cred.Uid), int(cred.Gid)); err != nil {
 		return "", "", err
 	}
@@ -451,9 +577,10 @@ func (e *Engine) startDisplay(ctx context.Context, b *browser, cred *syscall.Cre
 
 	// ITS LIFE IS THE LAUNCH'S, not the request's that started it: teardown ends it.
 	//nolint:gosec // G204: the configured Xvfb, with the engine's own arguments
-	cmd := exec.CommandContext(context.WithoutCancel(ctx), e.cfg.Xvfb, "-displayfd", "3", "-auth", xauth, "-nolisten", "tcp",
-		"-screen", "0", strconv.Itoa(size.Width)+"x"+strconv.Itoa(size.Height)+"x24")
-	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), e.cfg.Xvfb, "-displayfd", "3", "-auth", xauth,
+		"-nolisten", "tcp", "-screen", "0", strconv.Itoa(size.Width)+"x"+strconv.Itoa(size.Height)+"x24")
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + b.home}
+	cmd.Dir = b.home
 	cmd.ExtraFiles = []*os.File{w}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred, Setpgid: true, Pdeathsig: syscall.SIGKILL}
 
@@ -493,8 +620,9 @@ func (e *Engine) startDisplay(ctx context.Context, b *browser, cred *syscall.Cre
 	}
 }
 
-// startChrome starts Chrome as the account with its CDP pipe on fds 3 and 4.
-func (e *Engine) startChrome(ctx context.Context, b *browser, add Addition, cred *syscall.Credential, home, display,
+// startChrome starts Chrome as the account, in the launch's own home, with its CDP pipe
+// on fds 3 and 4.
+func (e *Engine) startChrome(ctx context.Context, b *browser, add Addition, cred *syscall.Credential, display,
 	xauth string,
 ) error {
 	toChrome, ours, err := os.Pipe()
@@ -516,8 +644,8 @@ func (e *Engine) startChrome(ctx context.Context, b *browser, add Addition, cred
 	// ITS LIFE IS THE LAUNCH'S, not the request's that started it: a stop ends it.
 	//nolint:gosec // G204: the configured Chrome, with the engine's own arguments and the hook's checked ones
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), e.cfg.Chrome, args...)
-	cmd.Env = append(b.id.chromeEnv(home, display, xauth), add.Env...)
-	cmd.Dir = home
+	cmd.Env = append(b.id.chromeEnv(b.home, display, xauth), add.Env...)
+	cmd.Dir = b.home
 	cmd.ExtraFiles = []*os.File{toChrome, fromChrome}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred, Setpgid: true, Pdeathsig: syscall.SIGKILL}
 
@@ -590,7 +718,17 @@ func parsePortFile(s string) (int, string, bool) {
 	return port, path, err == nil && port > 0 && port < 65536 && validBrowserPath(path)
 }
 
-// events handles the browser's events until its connection ends.
+// targetInfo is the parts of a TargetInfo the engine reads.
+type targetInfo struct {
+	TargetID string `json:"targetId"`
+	Type     string `json:"type"`
+	URL      string `json:"url"`
+	Title    string `json:"title"`
+}
+
+// events handles the browser's events until its connection ends. What a page's
+// lifetime is (attached, gone) is recorded here, in the order Chrome said it, so a
+// page's preparation, which runs apart, never publishes a page already gone.
 func (e *Engine) events(ctx context.Context, b *browser) {
 	for ev := range b.cdp.Events() {
 		switch ev.Method {
@@ -601,9 +739,13 @@ func (e *Engine) events(ctx context.Context, b *browser) {
 				Waiting    bool       `json:"waitingForDebugger"`
 			}
 
-			if json.Unmarshal(ev.Params, &p) != nil || p.SessionID == "" {
+			if json.Unmarshal(ev.Params, &p) != nil || p.SessionID == "" || p.TargetInfo.TargetID == "" {
 				continue
 			}
+
+			b.attachMu.Lock()
+			b.attached[p.TargetInfo.TargetID] = p.SessionID
+			b.attachMu.Unlock()
 
 			go e.setupPage(ctx, b, p.SessionID, p.TargetInfo, p.Waiting)
 		case "Target.detachedFromTarget":
@@ -613,6 +755,7 @@ func (e *Engine) events(ctx context.Context, b *browser) {
 			}
 
 			if json.Unmarshal(ev.Params, &p) == nil {
+				b.forget(p.TargetID, p.SessionID)
 				b.hub.removePage(p.SessionID, p.TargetID)
 			}
 		case "Target.targetDestroyed":
@@ -621,6 +764,7 @@ func (e *Engine) events(ctx context.Context, b *browser) {
 			}
 
 			if json.Unmarshal(ev.Params, &p) == nil {
+				b.forget(p.TargetID, "")
 				b.hub.removePage("", p.TargetID)
 			}
 		case "Target.targetInfoChanged":
@@ -637,84 +781,99 @@ func (e *Engine) events(ctx context.Context, b *browser) {
 	}
 }
 
-// targetInfo is the parts of a TargetInfo the engine reads.
-type targetInfo struct {
-	TargetID string `json:"targetId"`
-	Type     string `json:"type"`
-	URL      string `json:"url"`
-	Title    string `json:"title"`
+// forget is a page gone: its records go with it.
+func (b *browser) forget(target, session string) {
+	b.attachMu.Lock()
+	defer b.attachMu.Unlock()
+
+	if s, ok := b.attached[target]; ok && (session == "" || s == session) {
+		delete(b.attached, target)
+		delete(b.ready, target)
+	}
+}
+
+// pageStep is one command a page is given before it runs.
+type pageStep struct {
+	method string
+	params any
 }
 
 // setupPage gives an attached page what every page gets before it runs: its page
 // events, which a screencast needs, the hook's scripts and a compact device's
-// emulation; then lets it run, whatever of that failed, since a page held for ever is
-// no better.
+// emulation, and then lets it run. A page any of that failed for is closed rather than
+// let run with less than the identity, and is never shown to a viewer.
 func (e *Engine) setupPage(ctx context.Context, b *browser, session string, info targetInfo, waiting bool) {
-	ctx, cancel := context.WithTimeout(ctx, setupBound)
-	defer cancel()
-
-	steps := []struct {
-		method string
-		params any
-	}{
-		{"Page.enable", nil},
-	}
+	steps := []pageStep{{"Page.enable", nil}}
 
 	for _, s := range b.scripts {
-		steps = append(steps, struct {
-			method string
-			params any
-		}{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": s, "runImmediately": true}})
+		steps = append(steps, pageStep{"Page.addScriptToEvaluateOnNewDocument",
+			map[string]any{"source": s, "runImmediately": true}})
 	}
 
 	if em := b.id.emulated(); em != nil {
 		steps = append(steps,
-			struct {
-				method string
-				params any
-			}{"Emulation.setDeviceMetricsOverride", map[string]any{"width": em.viewport.Width,
+			pageStep{"Emulation.setDeviceMetricsOverride", map[string]any{"width": em.viewport.Width,
 				"height": em.viewport.Height, "deviceScaleFactor": em.scale, "mobile": false,
 				"screenWidth": em.screen.Width, "screenHeight": em.screen.Height}},
-			struct {
-				method string
-				params any
-			}{"Emulation.setTouchEmulationEnabled", map[string]any{"enabled": true, "maxTouchPoints": em.touch}},
+			pageStep{"Emulation.setTouchEmulationEnabled", map[string]any{"enabled": true, "maxTouchPoints": em.touch}},
 		)
 	}
 
-	failed := false
+	prepared := true
+
+	sctx, cancel := context.WithTimeout(ctx, setupBound)
 
 	for _, s := range steps {
-		if err := b.cdp.Call(ctx, session, s.method, s.params, nil); err != nil {
-			failed = true
+		if err := b.cdp.Call(sctx, session, s.method, s.params, nil); err != nil {
+			prepared = false
+
+			break
 		}
 	}
 
-	if waiting {
-		_ = b.cdp.Call(ctx, session, "Runtime.runIfWaitingForDebugger", nil, nil) //nolint:errcheck // a page already gone
+	cancel()
+
+	// A FRESH BOUND for what follows, whatever the steps took of theirs.
+	rctx, rcancel := context.WithTimeout(ctx, setupBound)
+	defer rcancel()
+
+	if !prepared {
+		e.cfg.Log.Info("a page could not be prepared, so it was closed")
+		callBounded(rctx, b.cdp, "", "Target.closeTarget", map[string]any{"targetId": info.TargetID})
+
+		return
 	}
 
-	if failed {
-		e.cfg.Log.Info("a page was not wholly prepared")
+	if waiting {
+		if err := b.cdp.Call(rctx, session, "Runtime.runIfWaitingForDebugger", nil, nil); err != nil {
+			return
+		}
 	}
 
 	b.attachMu.Lock()
-	b.attached[info.TargetID] = session
+	current := b.attached[info.TargetID] == session
 
-	if ch, ok := b.waiting[info.TargetID]; ok {
-		ch <- session
-		delete(b.waiting, info.TargetID)
+	if current {
+		b.ready[info.TargetID] = true
+
+		if ch, ok := b.waiting[info.TargetID]; ok {
+			ch <- session
+			delete(b.waiting, info.TargetID)
+		}
 	}
 	b.attachMu.Unlock()
 
-	b.hub.addPage(session, info.TargetID, info.URL, info.Title)
+	if current {
+		b.hub.addPage(session, info.TargetID, info.URL, info.Title)
+	}
 }
 
 // sessionFor waits for target's session, once its page is prepared.
 func (b *browser) sessionFor(ctx context.Context, target string) (string, error) {
 	b.attachMu.Lock()
 
-	if s, ok := b.attached[target]; ok {
+	if b.ready[target] {
+		s := b.attached[target]
 		b.attachMu.Unlock()
 
 		return s, nil
@@ -728,12 +887,17 @@ func (b *browser) sessionFor(ctx context.Context, target string) (string, error)
 	case s := <-ch:
 		return s, nil
 	case <-ctx.Done():
+		b.attachMu.Lock()
+		delete(b.waiting, target)
+		b.attachMu.Unlock()
+
 		return "", ctx.Err()
 	}
 }
 
 // verify opens the engine's own page on the guest's loopback and reads the identity
-// back from it, answering the first field that differs.
+// back from it and from the request Chrome sent for it, answering the first field that
+// differs.
 func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, verifyBound)
 	defer cancel()
@@ -743,8 +907,19 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 		return "", err
 	}
 
+	var (
+		headerMu sync.Mutex
+		header   string
+	)
+
 	srv := &http.Server{
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/" {
+				headerMu.Lock()
+				header = r.Header.Get("Accept-Language")
+				headerMu.Unlock()
+			}
+
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 
 			if _, err := io.WriteString(w, "<!doctype html><title>"+verifyPageTitle+"</title>"); err != nil {
@@ -792,49 +967,75 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 		e.observedBy(v, o)
 	}
 
-	return b.id.mismatch(v, o), nil
+	if field := b.id.mismatch(v, o); field != "" {
+		return field, nil
+	}
+
+	headerMu.Lock()
+	defer headerMu.Unlock()
+
+	if header != acceptLanguage(b.id.Languages) {
+		return "languages", nil
+	}
+
+	return "", nil
 }
 
-// Stop ends the browser and, if save, packs its profile.
-func (e *Engine) Stop(ctx context.Context, save bool) (*Saved, error) {
+// Stop ends launch's browser and, if save, packs its profile.
+func (e *Engine) Stop(ctx context.Context, launch string, save bool) (*Saved, error) {
 	if !e.op.TryLock() {
 		return nil, ErrBusy
 	}
 	defer e.op.Unlock()
 
-	return e.stopLocked(ctx, save)
-}
-
-// stopLocked is Stop under op.
-func (e *Engine) stopLocked(ctx context.Context, save bool) (*Saved, error) {
 	e.mu.Lock()
 	b := e.cur
-	e.cur = nil
+
+	if b != nil && b.launch == launch {
+		e.stopping = true
+	}
 	e.mu.Unlock()
 
-	if b == nil {
+	switch {
+	case b != nil && b.launch == launch:
+		return e.stopRunning(ctx, b, save)
+	case e.pending != nil && e.pending.launch == launch:
+		return e.retryPending(save)
+	case e.kept != nil && e.kept.launch == launch:
 		if !save {
+			e.dropKept()
+
 			return nil, nil //nolint:nilnil // a stop without a save answers no pack and no refusal
 		}
 
-		if e.kept == "" {
-			return nil, ErrNotRunning
-		}
-
 		return e.openKept()
+	default:
+		return nil, ErrNotRunning
 	}
+}
+
+// stopRunning ends the running browser b and, if save, packs its profile; a pack that
+// could not be made leaves the profile, cleanly closed, for a save asked again.
+func (e *Engine) stopRunning(ctx context.Context, b *browser, save bool) (*Saved, error) {
+	defer func() {
+		e.mu.Lock()
+		e.cur = nil
+		e.stopping = false
+		e.mu.Unlock()
+	}()
 
 	clean := e.end(ctx, b)
-
-	defer e.teardown(b)
+	e.stopProcesses(b)
 
 	if !save {
+		e.removeDir(b)
 		e.cfg.Log.Info("a browser stopped")
 
 		return nil, nil //nolint:nilnil // a stop without a save answers no pack and no refusal
 	}
 
 	if !clean {
+		e.removeDir(b)
 		e.cfg.Log.Info("a browser stopped uncleanly, so its profile is not saved")
 
 		return nil, ErrUncleanExit
@@ -845,19 +1046,58 @@ func (e *Engine) stopLocked(ctx context.Context, save bool) (*Saved, error) {
 	}
 
 	if err := e.save(b); err != nil {
-		e.cfg.Log.Warn("a profile could not be packed", "error", err)
-
-		code, _ := refusal(err)
-		if code == CodeInternal {
-			return nil, ErrInternal
-		}
+		e.keepPending(b)
 
 		return nil, err
 	}
 
+	e.removeDir(b)
 	e.cfg.Log.Info("a browser stopped and its profile was packed")
 
 	return e.openKept()
+}
+
+// retryPending is a stop of the launch whose profile is kept for a save asked again:
+// packed now, or discarded without a save.
+func (e *Engine) retryPending(save bool) (*Saved, error) {
+	b := e.pending
+
+	if !save {
+		e.dropPending()
+
+		return nil, nil //nolint:nilnil // a stop without a save answers no pack and no refusal
+	}
+
+	if err := e.save(b); err != nil {
+		return nil, err
+	}
+
+	e.dropPending()
+	e.cfg.Log.Info("a kept profile was packed")
+
+	return e.openKept()
+}
+
+// keepPending keeps b's profile for a save asked again.
+func (e *Engine) keepPending(b *browser) {
+	e.pending = b
+
+	e.mu.Lock()
+	e.unsaved = b.launch
+	e.mu.Unlock()
+}
+
+// dropPending discards a profile kept for a save asked again.
+func (e *Engine) dropPending() {
+	if e.pending != nil {
+		e.removeDir(e.pending)
+	}
+
+	e.pending = nil
+
+	e.mu.Lock()
+	e.unsaved = ""
+	e.mu.Unlock()
 }
 
 // end closes the browser and reaps it, answering whether it exited cleanly: closed
@@ -885,8 +1125,9 @@ func (e *Engine) end(ctx context.Context, b *browser) bool {
 	return asked && err == nil
 }
 
-// teardown ends what a launch left and removes its directory.
-func (e *Engine) teardown(b *browser) {
+// stopProcesses ends what a launch runs and reaps it: its viewers, its loops, Chrome if
+// it is still there, and its display.
+func (e *Engine) stopProcesses(b *browser) {
 	if b.hub != nil {
 		b.hub.close()
 	}
@@ -904,7 +1145,7 @@ func (e *Engine) teardown(b *browser) {
 		_ = b.chrome.Wait() //nolint:errcheck // reaped, whatever its status
 	}
 
-	if b.xvfb != nil {
+	if b.xvfb != nil && b.xvfb.ProcessState == nil {
 		exited := child(b.xvfb)
 		killGroup(b.xvfb, syscall.SIGTERM)
 
@@ -912,20 +1153,30 @@ func (e *Engine) teardown(b *browser) {
 		killGroup(b.xvfb, syscall.SIGKILL)
 		_ = b.xvfb.Wait() //nolint:errcheck // reaped, whatever its status
 	}
+}
 
-	//nolint:gosec // G703: the launch's own directory, which the engine made under its state root
+// removeDir removes a launch's directory, its profile and home with it.
+func (e *Engine) removeDir(b *browser) {
+	if b.dir == "" {
+		return
+	}
+
 	if err := os.RemoveAll(b.dir); err != nil {
-		e.cfg.Log.Warn("a launch directory was not removed", "error", err)
+		e.cfg.Log.Warn("a launch directory was not removed", "error", ioClass(err))
 	}
 }
 
-// save packs b's profile into the kept pack.
+// save packs b's profile into a kept pack of b's launch.
 func (e *Engine) save(b *browser) error {
-	path := filepath.Join(e.cfg.State, savedPackName)
+	e.dropKept()
+
+	path := filepath.Join(e.cfg.State, savedPrefix+b.launch)
 
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, savedPackMode)
 	if err != nil {
-		return err
+		e.cfg.Log.Warn("a profile could not be packed", "error", ioClass(err))
+
+		return ErrInternal
 	}
 
 	root, err := os.OpenRoot(b.profile)
@@ -933,7 +1184,7 @@ func (e *Engine) save(b *browser) error {
 		_ = f.Close()
 		_ = os.Remove(path)
 
-		return err
+		return ErrInternal
 	}
 
 	err = Pack(root, f)
@@ -950,53 +1201,81 @@ func (e *Engine) save(b *browser) error {
 		err = statErr
 	}
 
-	if err == nil && info.Size() > MaxPack {
-		err = ErrPackTooLarge
-	}
-
 	if err != nil {
 		_ = os.Remove(path)
 
-		return err
+		e.cfg.Log.Warn("a profile could not be packed", "error", ioClass(err))
+
+		if errors.Is(err, ErrPackTooLarge) || errors.Is(err, ErrPackInvalid) {
+			return packErr(err)
+		}
+
+		return ErrInternal
 	}
 
-	e.kept, e.keptSize = path, info.Size()
+	e.kept = &kept{launch: b.launch, path: path, size: info.Size()}
 
 	return nil
 }
 
 // openKept is the kept pack, to be answered.
 func (e *Engine) openKept() (*Saved, error) {
-	f, err := os.OpenFile(e.kept, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(e.kept.path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		e.kept = ""
+		e.kept = nil
 
 		return nil, ErrInternal
 	}
 
-	return &Saved{Size: e.keptSize, Body: f}, nil
+	return &Saved{Size: e.kept.size, Body: f}, nil
 }
 
-// dropKept forgets the kept pack: a new launch is starting.
+// dropKept forgets the kept pack.
 func (e *Engine) dropKept() {
-	if e.kept != "" {
-		_ = os.Remove(e.kept)
+	if e.kept != nil {
+		_ = os.Remove(e.kept.path)
 	}
 
-	e.kept = ""
-	e.keptSize = 0
-
-	// AN EARLIER ENGINE'S is not answered either.
-	_ = os.Remove(filepath.Join(e.cfg.State, savedPackName))
+	e.kept = nil
 }
 
-// Shutdown ends any browser without saving, for the engine's own stop, waiting for a
-// start or stop under way to finish first.
+// reclaim removes what an earlier engine left in the state directory: a launch's
+// directory, its profile among it, and a saved pack, none of which this engine's
+// stops can name.
+func (e *Engine) reclaim() {
+	entries, err := os.ReadDir(e.cfg.State)
+	if err != nil {
+		return
+	}
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, launchPrefix) && !strings.HasPrefix(name, savedPrefix) {
+			continue
+		}
+
+		if err := os.RemoveAll(filepath.Join(e.cfg.State, name)); err != nil {
+			e.cfg.Log.Warn("an earlier engine's launch was not removed", "error", ioClass(err))
+		}
+	}
+}
+
+// Shutdown ends any browser without saving, and discards what was kept, for the
+// engine's own stop, waiting for a start or stop under way to finish first.
 func (e *Engine) Shutdown(ctx context.Context) {
 	e.op.Lock()
 	defer e.op.Unlock()
 
-	_, _ = e.stopLocked(ctx, false) //nolint:errcheck // a stop without a save refuses nothing
+	e.mu.Lock()
+	b := e.cur
+	e.mu.Unlock()
+
+	if b != nil {
+		_, _ = e.stopRunning(ctx, b, false) //nolint:errcheck // a stop without a save refuses nothing
+	}
+
+	e.dropPending()
+	e.dropKept()
 }
 
 // devtools is where the running browser's DevTools endpoint is.
@@ -1004,7 +1283,7 @@ func (e *Engine) devtools() (int, string, bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.cur == nil {
+	if e.cur == nil || e.stopping {
 		return 0, "", false
 	}
 
@@ -1022,66 +1301,29 @@ func (e *Engine) liveHub() *hub {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if e.cur == nil {
+	if e.cur == nil || e.stopping {
 		return nil
+	}
+
+	select {
+	case <-e.cur.exited:
+		return nil
+	default:
 	}
 
 	return e.cur.hub
 }
 
-// Listeners are the four ports' listeners.
-type Listeners struct {
-	Control, CDP, View, Input net.Listener
-}
-
 // ServeOn serves the engine on ls until ctx ends or one of them fails, then ends any
-// browser without saving.
+// browser without saving. What an earlier engine left is removed first.
 func ServeOn(ctx context.Context, e *Engine, ls Listeners) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	e.reclaim()
 
-	errs := make(chan error, 4)
-
-	var wg sync.WaitGroup
-
-	run := func(f func() error) {
-		wg.Go(func() {
-			err := f()
-			if err != nil {
-				cancel()
-			}
-
-			errs <- err
-		})
-	}
-
-	log := e.cfg.Log
-
-	run(func() error { return ServeControl(ctx, ls.Control, e, log) })
-	run(func() error { return serveCDP(ctx, ls.CDP, e.devtools, log) })
-	run(func() error { return serveLive(ctx, ls.View, e.liveHub, false, log) })
-	run(func() error { return serveLive(ctx, ls.Input, e.liveHub, true, log) })
-
-	wg.Wait()
-	close(errs)
-	e.Shutdown(context.WithoutCancel(ctx))
-
-	var first error
-
-	for err := range errs {
-		if err != nil && first == nil {
-			first = err
-		}
-	}
-
-	if first != nil {
-		return fmt.Errorf("guestbrowser: a listener failed: %w", first)
-	}
-
-	return nil
+	return serveAll(ctx, e, e.devtools, e.liveHub, ls, e.cfg.Log, e.Shutdown)
 }
 
-// Serve listens on the four vsock ports and serves the engine on them until ctx ends.
+// Serve listens on the four vsock ports, admitting only the host, and serves the
+// engine on them until ctx ends.
 func Serve(ctx context.Context, cfg Config) error {
 	var ls Listeners
 

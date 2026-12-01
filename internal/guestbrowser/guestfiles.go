@@ -84,8 +84,10 @@ func installPolicy(dir string) error {
 	return nil
 }
 
-// FontDirs are where a guest's fonts and fontconfig's configuration are.
-var FontDirs = []string{"/etc/fonts", "/usr/local/share/fonts", "/usr/share/fonts"}
+// FontDirs are where a guest's fonts and fontconfig's configuration are: the links in
+// /etc/fonts/conf.d lead into /usr/share/fontconfig, so it is read too. A launch's home
+// is its own and starts empty, so no font of a user's own is there to read.
+var FontDirs = []string{"/etc/fonts", "/usr/local/share/fonts", "/usr/share/fontconfig", "/usr/share/fonts"}
 
 // The digest's bounds.
 const (

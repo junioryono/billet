@@ -109,7 +109,7 @@ const (
 	minWindowH     = 300
 	maxSide        = 8192
 	minViewport    = 240
-	maxLanguages   = 16
+	maxLanguages   = 10
 	maxTouchPoints = 10
 	maxCPUs        = 1024
 	maxText        = 512

@@ -6,11 +6,13 @@
 // server and the node's client, as guesthold does.
 //
 // FOUR VSOCK PORTS, which a node reaches through the VMM's own socket and nothing on any
-// network can. ControlPort is the node's alone, driven by its commands and never a
-// stream kind: start from an identity with an optional profile pack, stop with or
-// without one, status. CDPPort is HTTP and WebSocket bytes, proxied to Chrome's DevTools
-// endpoint on the guest's loopback. ViewPort is the live view, frames out and nothing
-// in; InputPort is the same view taking input, one holder at a time. The relay that
+// network can, accepting the host's CID alone. ControlPort is the node's, driven by its
+// commands and never a stream kind: start from an identity with an optional profile
+// pack, which answers a launch id; stop that launch with or without a pack; status.
+// CDPPort is HTTP and WebSocket bytes, proxied to Chrome's DevTools endpoint on the
+// guest's loopback. ViewPort is the live view, frames out and nothing it is sent acted
+// on; InputPort is the same view taking input and the choice of page, from the viewer
+// that joined last. The relay that
 // carries a stream to one of them reads none of it (#511), so a view that may not type
 // is a view opened on ViewPort, and the guest, not the stream, enforces it.
 //

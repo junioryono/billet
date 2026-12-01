@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -153,4 +154,23 @@ func awaitReady(ctx context.Context, c cdpCaller, session, url string) error {
 		case <-wait.C:
 		}
 	}
+}
+
+// acceptLanguage is the Accept-Language header Chrome sends for languages: each in
+// order, the first unweighted and each after it a tenth less (measured with three,
+// 2026-12-01).
+func acceptLanguage(languages []string) string {
+	parts := make([]string, 0, len(languages))
+
+	for i, l := range languages {
+		if i == 0 {
+			parts = append(parts, l)
+
+			continue
+		}
+
+		parts = append(parts, l+";q=0."+strconv.Itoa(10-i))
+	}
+
+	return strings.Join(parts, ",")
 }

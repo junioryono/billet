@@ -101,14 +101,17 @@ func TestEachFieldIsRefusedByName(t *testing.T) {
 		"languages not led by the locale":  {"languages", func(id *Identity) { id.Languages = []string{"en", "de-DE"} }},
 		"a language twice":                 {"languages", func(id *Identity) { id.Languages = []string{"de-DE", "de", "de"} }},
 		"no languages":                     {"languages", func(id *Identity) { id.Languages = nil }},
-		"a zone that does not exist":       {"timezone", func(id *Identity) { id.Timezone = "Europe/Atlantis" }},
-		"a zone that is a path":            {"timezone", func(id *Identity) { id.Timezone = "../../etc/passwd" }},
-		"a screen too small":               {"screen", func(id *Identity) { id.Screen.Width = 100 }},
-		"a scale too large":                {"scale", func(id *Identity) { id.Scale = 5 }},
-		"a scale finer than a thousandth":  {"scale", func(id *Identity) { id.Scale = 1.0001 }},
-		"a mode there is not":              {"mode", func(id *Identity) { id.Mode = "kiosk" }},
-		"hardware rendering":               {"rendering", func(id *Identity) { id.Rendering = "gpu" }},
-		"a device class there is not":      {"device", func(id *Identity) { id.Device = "phone" }},
+		"more languages than Chrome weighs": {"languages", func(id *Identity) {
+			id.Languages = []string{"de-DE", "de", "en", "fr", "it", "es", "nl", "pl", "pt", "sv", "da"}
+		}},
+		"a zone that does not exist":      {"timezone", func(id *Identity) { id.Timezone = "Europe/Atlantis" }},
+		"a zone that is a path":           {"timezone", func(id *Identity) { id.Timezone = "../../etc/passwd" }},
+		"a screen too small":              {"screen", func(id *Identity) { id.Screen.Width = 100 }},
+		"a scale too large":               {"scale", func(id *Identity) { id.Scale = 5 }},
+		"a scale finer than a thousandth": {"scale", func(id *Identity) { id.Scale = 1.0001 }},
+		"a mode there is not":             {"mode", func(id *Identity) { id.Mode = "kiosk" }},
+		"hardware rendering":              {"rendering", func(id *Identity) { id.Rendering = "gpu" }},
+		"a device class there is not":     {"device", func(id *Identity) { id.Device = "phone" }},
 		"a window narrower than Chrome makes": {"window", func(id *Identity) {
 			id.Window.Width = MinWindowWidth - 1
 		}},
@@ -189,10 +192,11 @@ func TestDecodingRefusesWhatAnIdentityDoesNotSay(t *testing.T) {
 	good := mustMarshal(t, validIdentity())
 
 	cases := map[string][]byte{
-		"an unknown field":   []byte(strings.Replace(string(good), `{"chrome"`, `{"stealth":true,"chrome"`, 1)),
-		"trailing data":      append(append([]byte{}, good...), []byte(` {}`)...),
-		"not JSON":           []byte("chrome=158"),
-		"larger than 16 KiB": []byte(`{"user_agent":"` + strings.Repeat("a", maxIdentity) + `"}`),
+		"an unknown field": []byte(strings.Replace(string(good), `{"chrome"`, `{"stealth":true,"chrome"`, 1)),
+		"trailing data":    append(append([]byte{}, good...), []byte(` {}`)...),
+		"not JSON":         []byte("chrome=158"),
+		// VALID BUT FOR ITS SIZE, so only the bound can refuse it.
+		"larger than 16 KiB": append(append([]byte{}, good...), []byte(strings.Repeat(" ", maxIdentity))...),
 	}
 
 	for name, data := range cases {
@@ -212,9 +216,9 @@ func TestTheLaunchCarriesTheEnginesOwnSwitches(t *testing.T) {
 	t.Parallel()
 
 	for _, id := range []Identity{validIdentity(), compactIdentity(), headless(validIdentity()), headless(compactIdentity())} {
-		args := id.chromeArgs("/run/billet/browser/launch-1/profile")
+		args := id.chromeArgs("/var/lib/billet/browser/launch-1/profile")
 
-		for _, want := range []string{"--user-data-dir=/run/billet/browser/launch-1/profile", "--remote-debugging-pipe",
+		for _, want := range []string{"--user-data-dir=/var/lib/billet/browser/launch-1/profile", "--remote-debugging-pipe",
 			"--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--password-store=basic",
 			"--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--lang=de-DE", "--accept-lang=de-DE,de,en"} {
 			if !slices.Contains(args, want) {

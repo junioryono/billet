@@ -267,6 +267,36 @@ func TestACallToAChromeThatStoppedReadingEnds(t *testing.T) {
 	}
 }
 
+// A CALL WHOSE CONTEXT ENDED BEFORE IT WROTE NEVER WRITES, and leaves a healthy
+// connection as it was.
+func TestACallThatExpiredBeforeItsWriteLeavesTheConnection(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if err := f.conn.Call(ctx, "", "Browser.close", nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("an expired call: %v, want context.Canceled", err)
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- f.conn.Call(t.Context(), "", "Browser.getVersion", nil, nil) }()
+
+	m := f.next(t)
+	if m["method"] != "Browser.getVersion" {
+		t.Fatalf("the first command Chrome saw was %v, not the live one", m["method"])
+	}
+
+	f.write(t, `{"id":`+jsonNum(m["id"])+`,"result":{}}`)
+
+	if err := <-done; err != nil {
+		t.Errorf("a call after an expired one: %v", err)
+	}
+}
+
 // A MESSAGE PAST THE BOUND ENDS THE CONNECTION rather than growing without one.
 func TestAMessagePastTheBoundEndsTheConnection(t *testing.T) {
 	t.Parallel()

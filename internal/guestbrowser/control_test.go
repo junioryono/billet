@@ -11,20 +11,26 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 )
+
+const testLaunch = "0123456789abcdef0123456789abcdef"
 
 // fakeBrowsers is the engine as a control test drives it.
 type fakeBrowsers struct {
 	mu       sync.Mutex
 	started  []Identity
 	pack     []byte
+	packErr  error
 	readPack bool
 	startErr error
+	product  string
 	stopErr  error
 	saved    []byte
-	state    State
-	saves    []bool
+	report   Report
+	stops    []string
 }
 
 func (f *fakeBrowsers) Start(_ context.Context, id Identity, pack io.Reader) (Started, error) {
@@ -38,7 +44,9 @@ func (f *fakeBrowsers) Start(_ context.Context, id Identity, pack io.Reader) (St
 	if pack != nil && f.readPack {
 		b, err := io.ReadAll(pack)
 		if err != nil {
-			return Started{}, err
+			f.packErr = err
+
+			return Started{}, ErrPackInvalid
 		}
 
 		f.pack = b
@@ -46,14 +54,19 @@ func (f *fakeBrowsers) Start(_ context.Context, id Identity, pack io.Reader) (St
 
 	f.started = append(f.started, id)
 
-	return Started{Product: id.product()}, nil
+	product := id.product()
+	if f.product != "" {
+		product = f.product
+	}
+
+	return Started{Product: product, Launch: testLaunch}, nil
 }
 
-func (f *fakeBrowsers) Stop(_ context.Context, save bool) (*Saved, error) {
+func (f *fakeBrowsers) Stop(_ context.Context, launch string, save bool) (*Saved, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.saves = append(f.saves, save)
+	f.stops = append(f.stops, launch)
 
 	if f.stopErr != nil {
 		return nil, f.stopErr
@@ -66,11 +79,11 @@ func (f *fakeBrowsers) Stop(_ context.Context, save bool) (*Saved, error) {
 	return &Saved{Size: int64(len(f.saved)), Body: io.NopCloser(bytes.NewReader(f.saved))}, nil
 }
 
-func (f *fakeBrowsers) Status() State {
+func (f *fakeBrowsers) Status() Report {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.state
+	return f.report
 }
 
 // answering runs the guest's half on one end of a pipe and answers the other.
@@ -96,12 +109,14 @@ func answering(t *testing.T, b Browsers) net.Conn {
 	return node
 }
 
-// THE TWO HALVES SPEAK ONE PROTOCOL: a start carries its identity and its pack, a stop
-// with a save brings the pack back, and a status is the engine's.
+// THE TWO HALVES SPEAK ONE PROTOCOL: a start carries its identity and its pack and
+// answers its launch, a stop names the launch and with a save brings the pack back, and
+// a status is the engine's.
 func TestTheNodesHalfDrivesTheGuestsHalf(t *testing.T) {
 	t.Parallel()
 
-	f := &fakeBrowsers{readPack: true, saved: []byte("a saved pack"), state: StateRunning}
+	f := &fakeBrowsers{readPack: true, saved: []byte("a saved pack"),
+		report: Report{State: StateRunning, Launch: testLaunch}}
 	pack := []byte("a pack to restore")
 
 	started, err := Start(t.Context(), answering(t, f), validIdentity(), bytes.NewReader(pack), int64(len(pack)))
@@ -109,24 +124,28 @@ func TestTheNodesHalfDrivesTheGuestsHalf(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 
-	if started.Product != "Chrome/158.0.8127.88" || len(f.started) != 1 || f.started[0].Locale != "de-DE" ||
-		!bytes.Equal(f.pack, pack) {
+	if started.Product != "Chrome/158.0.8127.88" || started.Launch != testLaunch || len(f.started) != 1 ||
+		f.started[0].Locale != "de-DE" || !bytes.Equal(f.pack, pack) {
 		t.Errorf("started %+v; the engine had %+v and the pack %q", started, f.started, f.pack)
 	}
 
 	var out bytes.Buffer
 
-	n, err := Stop(t.Context(), answering(t, f), true, &out)
+	n, err := Stop(t.Context(), answering(t, f), testLaunch, true, &out)
 	if err != nil || n != int64(len("a saved pack")) || out.String() != "a saved pack" {
 		t.Errorf("Stop = %d, %v, the pack %q", n, err, out.String())
 	}
 
-	if n, err := Stop(t.Context(), answering(t, f), false, &out); err != nil || n != 0 {
+	if n, err := Stop(t.Context(), answering(t, f), testLaunch, false, &out); err != nil || n != 0 {
 		t.Errorf("a stop without a save = %d, %v", n, err)
 	}
 
-	if state, err := Status(t.Context(), answering(t, f)); err != nil || state != StateRunning {
-		t.Errorf("Status = %q, %v", state, err)
+	if !slices.Equal(f.stops, []string{testLaunch, testLaunch}) {
+		t.Errorf("the engine was asked to stop %q", f.stops)
+	}
+
+	if report, err := Status(t.Context(), answering(t, f)); err != nil || report != (Report{State: StateRunning, Launch: testLaunch}) {
+		t.Errorf("Status = %+v, %v", report, err)
 	}
 }
 
@@ -146,12 +165,12 @@ func TestARefusalArrivesAsItsCodeAndField(t *testing.T) {
 	}
 
 	f = &fakeBrowsers{stopErr: ErrUncleanExit}
-	if _, err := Stop(t.Context(), answering(t, f), true, io.Discard); !errors.Is(err, ErrUncleanExit) {
+	if _, err := Stop(t.Context(), answering(t, f), testLaunch, true, io.Discard); !errors.Is(err, ErrUncleanExit) {
 		t.Errorf("Stop = %v, want ErrUncleanExit", err)
 	}
 
 	// AN ERROR OF THE ENGINE'S OWN leaves the guest as internal, saying nothing more.
-	f = &fakeBrowsers{startErr: errors.New("open /run/billet/browser/launch-1/profile: no space")}
+	f = &fakeBrowsers{startErr: errors.New("open /var/lib/billet/browser/launch-1/profile: no space")}
 	if _, err := Start(t.Context(), answering(t, f), validIdentity(), nil, 0); !errors.Is(err, ErrInternal) ||
 		strings.Contains(err.Error(), "no space") {
 		t.Errorf("Start = %v, want ErrInternal and nothing of the engine's error", err)
@@ -188,13 +207,56 @@ func TestARefusalBeforeThePackIsHeardOverTheUnreadPack(t *testing.T) {
 	}
 }
 
+// A PACK THAT ENDS BEFORE IT SAID IS NEITHER A DEADLOCK NOR A SHORTER PACK: the node
+// closes the connection and says so, and the guest's reader calls it cut short.
+func TestAPackThatEndsEarlyIsNoPack(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeBrowsers{readPack: true}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := Start(t.Context(), answering(t, f), validIdentity(), strings.NewReader("short"), 1000)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("a pack that ended early started a browser")
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a pack that ended early held both halves")
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if len(f.started) != 0 {
+		t.Error("the engine started from a pack cut short")
+	}
+
+	r := &exactReader{r: strings.NewReader("short"), n: 1000}
+	if _, err := io.ReadAll(r); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("an exact read of a short stream: %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	r = &exactReader{r: strings.NewReader("exactly"), n: 7}
+	if b, err := io.ReadAll(r); err != nil || string(b) != "exactly" {
+		t.Errorf("an exact read of the whole stream: %q, %v", b, err)
+	}
+}
+
 // scripted answers one request with reply, as a guest that says what it likes.
 func scripted(t *testing.T, reply string) net.Conn {
 	t.Helper()
 
 	node, guest := net.Pipe()
+	done := make(chan struct{})
 
 	go func() {
+		defer close(done)
 		defer guest.Close()
 
 		br := bufio.NewReader(guest)
@@ -210,24 +272,40 @@ func scripted(t *testing.T, reply string) net.Conn {
 		_, _ = io.WriteString(guest, reply) //nolint:errcheck // a node that hung up has its answer
 	}()
 
-	t.Cleanup(func() { _ = node.Close() })
+	t.Cleanup(func() {
+		_ = node.Close()
+		<-done
+	})
 
 	return node
 }
 
-// WHAT A GUEST SAYS OUTSIDE THE VOCABULARY IS ErrUnknown, and nothing of it is quoted.
+const okStart = `{"ok":true,"state":"running","product":"Chrome/158.0.8127.88","launch":"` + testLaunch + `"}`
+
+// WHAT A GUEST SAYS OUTSIDE THE VOCABULARY OR ITS SHAPE IS ErrUnknown, and nothing of it
+// is quoted.
 func TestTheNodeNeverBelievesOrQuotesTheGuest(t *testing.T) {
 	t.Parallel()
 
+	if _, err := Start(t.Context(), scripted(t, okStart+"\n"), validIdentity(), nil, 0); err != nil {
+		t.Fatalf("a start's answer was refused: %v", err)
+	}
+
 	cases := map[string]string{
-		"a code it does not know":    `{"ok":false,"error":"rm -rf /"}` + "\n",
-		"an unknown field":           `{"ok":true,"state":"running","product":"Chrome/1.2.3.4","secret":"x"}` + "\n",
-		"a product of another shape": `{"ok":true,"state":"running","product":"<script>evil</script>"}` + "\n",
-		"a state there is not":       `{"ok":true,"state":"pwned","product":"Chrome/1.2.3.4"}` + "\n",
-		"a line past the bound":      `{"ok":false,"error":"` + strings.Repeat("evil", maxReplyLine) + `"}` + "\n",
-		"no line at all":             "evil",
-		"not JSON":                   "evil\n",
-		"a start that did not run":   `{"ok":true,"state":"idle","product":"Chrome/1.2.3.4"}` + "\n",
+		"a code it does not know":            `{"ok":false,"error":"rm -rf /evil"}` + "\n",
+		"an unknown field":                   strings.TrimSuffix(okStart, "}") + `,"secret":"evil"}` + "\n",
+		"a product of another shape":         strings.Replace(okStart, "Chrome/158.0.8127.88", "<script>evil</script>", 1) + "\n",
+		"another build than asked":           strings.Replace(okStart, "158.0.8127.88", "158.0.8127.89", 1) + "\n",
+		"no launch":                          strings.Replace(okStart, `,"launch":"`+testLaunch+`"`, "", 1) + "\n",
+		"a launch of another shape":          strings.Replace(okStart, testLaunch, "evil", 1) + "\n",
+		"a state there is not":               strings.Replace(okStart, `"running"`, `"evil"`, 1) + "\n",
+		"a line past the bound":              okStart + strings.Repeat(" ", maxReplyLine) + "\n",
+		"no line at all":                     "evil",
+		"not JSON":                           "evil\n",
+		"a start that did not run":           strings.Replace(okStart, `"running"`, `"idle"`, 1) + "\n",
+		"a refusal with a success's state":   `{"ok":false,"error":"busy","state":"running"}` + "\n",
+		"a field on a refusal that has none": `{"ok":false,"error":"busy","field":"timezone"}` + "\n",
+		"a field that is not an identity's":  `{"ok":false,"error":"identity_mismatch","field":"evil"}` + "\n",
 	}
 
 	for name, reply := range cases {
@@ -245,36 +323,87 @@ func TestTheNodeNeverBelievesOrQuotesTheGuest(t *testing.T) {
 		})
 	}
 
-	// A FIELD THAT IS NOT AN IDENTITY'S IS DROPPED, the code kept.
-	_, err := Start(t.Context(), scripted(t, `{"ok":false,"error":"identity_mismatch","field":"evil"}`+"\n"),
-		validIdentity(), nil, 0)
-	if e, ok := errors.AsType[*Error](err); !ok || e.Code != CodeIdentityMismatch || e.Field != "" {
-		t.Errorf("Start = %v, want identity_mismatch with no field", err)
-	}
-
-	// A SAVE THE GUEST CUTS SHORT IS NOT A PACK.
-	var out bytes.Buffer
-	if _, err := Stop(t.Context(), scripted(t, `{"ok":true,"state":"idle","profile":100}`+"\nshort"), true, &out); !errors.Is(err, ErrUnknown) {
-		t.Errorf("a short pack: %v, want ErrUnknown", err)
-	}
-
-	if _, err := Stop(t.Context(), scripted(t, `{"ok":true,"state":"idle","profile":`+
-		"999999999999"+`}`+"\n"), true, &out); !errors.Is(err, ErrUnknown) {
-		t.Errorf("a pack past the bound: %v, want ErrUnknown", err)
+	if _, err := Status(t.Context(), scripted(t, `{"ok":true,"state":"evil"}`+"\n")); !errors.Is(err, ErrUnknown) {
+		t.Errorf("a status of a state there is not: %v, want ErrUnknown", err)
 	}
 }
 
+// A SAVED PACK IS ONE THAT ARRIVED WHOLE AND ENDED WHERE IT SAID.
+func TestASavedPackIsHeldToItsLength(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+
+	n, err := Stop(t.Context(), scripted(t, `{"ok":true,"state":"idle","profile":4}`+"\npack"), testLaunch, true, &out)
+	if err != nil || n != 4 || out.String() != "pack" {
+		t.Fatalf("a whole pack: %d, %v, %q", n, err, out.String())
+	}
+
+	for name, reply := range map[string]string{
+		"cut short":           `{"ok":true,"state":"idle","profile":100}` + "\nshort",
+		"with bytes after it": `{"ok":true,"state":"idle","profile":4}` + "\npackmore",
+		"past the bound":      `{"ok":true,"state":"idle","profile":999999999999}` + "\npack",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			if _, err := Stop(t.Context(), scripted(t, reply), testLaunch, true, io.Discard); !errors.Is(err, ErrUnknown) {
+				t.Errorf("Stop = %v, want ErrUnknown", err)
+			}
+		})
+	}
+
+	if _, err := Stop(t.Context(), scripted(t, `{"ok":true,"state":"idle"}`+"\n"), "evil", true, io.Discard); !errors.Is(err, ErrRequestInvalid) {
+		t.Errorf("a stop of a launch of another shape: %v, want ErrRequestInvalid", err)
+	}
+}
+
+// A NODE THAT ASKED NOTHING OF ITS OWN DEADLINE STILL HAS ONE.
+func TestTheNodesHalfHasADeadlineOfItsOwn(t *testing.T) {
+	t.Parallel()
+
+	node, guest := net.Pipe()
+	t.Cleanup(func() {
+		_ = node.Close()
+		_ = guest.Close()
+	})
+
+	go func() { _, _ = io.Copy(io.Discard, guest) }() //nolint:errcheck // a guest that never answers
+
+	unbind := bound(context.Background(), node, 50*time.Millisecond) //nolint:usetesting // a context with no deadline is the case
+	defer unbind()
+
+	if _, err := node.Read(make([]byte, 1)); err == nil || !errors.Is(err, context.DeadlineExceeded) && !isTimeout(err) {
+		t.Errorf("a read of a silent guest: %v, want its deadline", err)
+	}
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// THE GUEST REFUSES WHAT A REQUEST MAY NOT CARRY, WITH THE REFUSAL IT IS, AND ACTS ON
+// NONE OF IT.
 func TestTheGuestRefusesARequestItDoesNotKnow(t *testing.T) {
 	t.Parallel()
 
-	for name, req := range map[string]string{
-		"an operation there is not": `{"op":"exec"}`,
-		"an unknown field":          `{"op":"status","shell":"sh"}`,
-		"a start with a save":       `{"op":"start","save":true}`,
-		"a stop with an identity":   `{"op":"stop","identity":{}}`,
-		"a negative pack":           `{"op":"start","identity":` + string(mustMarshal(t, validIdentity())) + `,"profile":-1}`,
-		"a pack past the bound": `{"op":"start","identity":` + string(mustMarshal(t, validIdentity())) +
-			`,"profile":` + "999999999999" + `}`,
+	ident := string(mustMarshal(t, validIdentity()))
+
+	for name, c := range map[string]struct {
+		req  string
+		want error
+	}{
+		"an operation there is not": {`{"op":"exec"}`, ErrRequestInvalid},
+		"an unknown field":          {`{"op":"status","shell":"sh"}`, ErrRequestInvalid},
+		"a start with a save":       {`{"op":"start","identity":` + ident + `,"save":true}`, ErrRequestInvalid},
+		"a start naming a launch":   {`{"op":"start","identity":` + ident + `,"launch":"` + testLaunch + `"}`, ErrRequestInvalid},
+		"a stop with an identity":   {`{"op":"stop","launch":"` + testLaunch + `","identity":{}}`, ErrRequestInvalid},
+		"a stop naming no launch":   {`{"op":"stop","save":true}`, ErrRequestInvalid},
+		"a status naming a launch":  {`{"op":"status","launch":"` + testLaunch + `"}`, ErrRequestInvalid},
+		"a negative pack":           {`{"op":"start","identity":` + ident + `,"profile":-1}`, ErrRequestInvalid},
+		"a pack past the bound":     {`{"op":"start","identity":` + ident + `,"profile":999999999999}`, ErrPackTooLarge},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -282,23 +411,26 @@ func TestTheGuestRefusesARequestItDoesNotKnow(t *testing.T) {
 			f := &fakeBrowsers{}
 			conn := answering(t, f)
 
-			if _, err := io.WriteString(conn, req+"\n"); err != nil {
+			if _, err := io.WriteString(conn, c.req+"\n"); err != nil {
 				t.Fatal(err)
 			}
 
-			r, err := readReply(bufio.NewReader(conn))
-			if err == nil || r.OK {
-				t.Fatalf("the guest accepted %s", req)
+			if _, err := readReply(bufio.NewReader(conn)); !errors.Is(err, c.want) {
+				t.Errorf("the guest answered %v, want %v", err, c.want)
 			}
 
-			if len(f.started) != 0 || len(f.saves) != 0 {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+
+			if len(f.started) != 0 || len(f.stops) != 0 {
 				t.Error("the engine acted on it")
 			}
 		})
 	}
 }
 
-// SERVED, THE CONTROL PORT TAKES A FEW CONNECTIONS AT A TIME AND ENDS WITH ITS CONTEXT.
+// SERVED, THE CONTROL PORT TAKES A FEW CONNECTIONS AT A TIME, AND WHEN ITS CONTEXT ENDS
+// IT ENDS, its connections with it, a start whose pack never comes among them.
 func TestServeControlAnswersUntilItsContextEnds(t *testing.T) {
 	t.Parallel()
 
@@ -307,29 +439,65 @@ func TestServeControlAnswersUntilItsContextEnds(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan error, 1)
 
-	go func() { served <- ServeControl(ctx, l, &fakeBrowsers{state: StateIdle}, slog.New(slog.DiscardHandler)) }()
+	f := &fakeBrowsers{readPack: true, report: Report{State: StateIdle}}
 
-	conn := dial(t, l.Addr().String())
+	go func() { served <- ServeControl(ctx, l, f, slog.New(slog.DiscardHandler)) }()
 
-	if state, err := Status(t.Context(), conn); err != nil || state != StateIdle {
-		t.Errorf("Status = %q, %v", state, err)
+	// A FEW AT A TIME: connections that hold their slots, and one past them turned away.
+	var held []net.Conn
+
+	for range maxControlConns {
+		c := dial(t, l.Addr().String())
+		held = append(held, c)
+
+		if _, err := io.WriteString(c, `{"op":"start","identity":`+string(mustMarshal(t, validIdentity()))+
+			`,"profile":1000}`+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	extra := dial(t, l.Addr().String())
+	if err := extra.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := extra.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Errorf("a connection past the slots: %v, want it closed", err)
 	}
 
 	cancel()
 
-	if err := <-served; err != nil {
-		t.Errorf("ServeControl = %v after its context ended", err)
+	select {
+	case err := <-served:
+		if err != nil {
+			t.Errorf("ServeControl = %v after its context ended", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("ServeControl waited on connections whose packs never came")
+	}
+
+	for _, c := range held {
+		if err := c.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		// ENDED, BY A CLOSE OR, WITH WHAT IT SENT STILL UNREAD, A RESET; only a deadline is
+		// a connection left open.
+		if _, err := io.ReadAll(c); err != nil && !errors.Is(err, syscall.ECONNRESET) {
+			t.Errorf("a held connection did not end: %v", err)
+		}
 	}
 }
 
 // FuzzReadReply holds the node's reading of a guest's reply to its property: whatever a
-// guest writes, the answer is a refusal in the vocabulary, ErrUnknown, or a reply whose
-// every field is one the node accepts.
+// guest writes, the answer is a refusal in the vocabulary with a field only where one
+// belongs, ErrUnknown, or a reply whose every field is one the node accepts.
 func FuzzReadReply(f *testing.F) {
 	for _, seed := range []string{
-		`{"ok":true,"state":"running","product":"Chrome/158.0.8127.88"}` + "\n",
+		okStart + "\n",
 		`{"ok":true,"state":"idle","profile":30067}` + "\n",
 		`{"ok":false,"error":"identity_mismatch","field":"timezone"}` + "\n",
+		`{"ok":false,"error":"busy"}` + "\n",
 		`{"ok":false,"error":"rm -rf /"}` + "\n",
 		"evil",
 	} {
@@ -344,16 +512,53 @@ func FuzzReadReply(f *testing.F) {
 				t.Fatalf("a refusal outside the vocabulary: %v", err)
 			}
 
-			if e.Field != "" && !slices.Contains(Fields, e.Field) {
-				t.Fatalf("a field outside the identity's: %q", e.Field)
+			if e.Field != "" && (!slices.Contains(Fields, e.Field) || !slices.Contains(identityFields, e.Code)) {
+				t.Fatalf("a field where none belongs: %v", err)
 			}
 
 			return
 		}
 
-		if !r.OK || r.Error != "" || r.Profile < 0 || r.Profile > MaxPack ||
-			(r.Product != "" && !productShape.MatchString(r.Product)) {
+		if !r.OK || r.Error != "" || r.Field != "" || !slices.Contains(states, r.State) || r.Profile < 0 ||
+			r.Profile > MaxPack || (r.Product != "" && !productShape.MatchString(r.Product)) ||
+			(r.Launch != "" && !launchShape.MatchString(r.Launch)) {
 			t.Fatalf("a reply the node should not have accepted: %+v", r)
 		}
 	})
+}
+
+// A LAUNCH ID IS FRESH EACH TIME, AND OF THE SHAPE BOTH HALVES HOLD IT TO.
+func TestALaunchIDIsFreshAndOfItsShape(t *testing.T) {
+	t.Parallel()
+
+	a, err := newLaunch()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := newLaunch()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if a == b || !launchShape.MatchString(a) || !launchShape.MatchString(b) {
+		t.Errorf("launch ids %q and %q", a, b)
+	}
+}
+
+// THE FUZZ PROPERTY CAN FAIL: a reader that refused everything would satisfy its refusal
+// half, so its seeds of a good answer are read as answers.
+func TestReadReplyAcceptsWhatAGuestShouldSay(t *testing.T) {
+	t.Parallel()
+
+	for _, good := range []string{okStart, `{"ok":true,"state":"idle","profile":30067}`} {
+		if _, err := readReply(bufio.NewReader(strings.NewReader(good + "\n"))); err != nil {
+			t.Errorf("%s was refused: %v", good, err)
+		}
+	}
+
+	_, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"identity_mismatch","field":"timezone"}` + "\n")))
+	if e, ok := errors.AsType[*Error](err); !ok || e.Code != CodeIdentityMismatch || e.Field != "timezone" {
+		t.Errorf("a refusal on a field: %v", err)
+	}
 }
