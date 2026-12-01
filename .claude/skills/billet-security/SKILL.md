@@ -49,6 +49,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
 - **A credential home's key and a model credential reach one guest's metadata and nowhere else, and only `Document` renders them (#513).**
 - **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
+- **What billet keeps at rest is sealed for its owner and row under a key the ledger never holds, and a key the ledger names is never answered by minting another (#1024).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
 
@@ -57,6 +58,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A cache publishes only what the ref GitHub proves may write, and reads are the pool's (#226, ADR-013).**
 - **The Git proxy holds a job's GitHub credentials for exactly one request.**
 - **No cache bearer is written where a job can read it after the fact.**
+- **The Actions runtime token is read for one claim and nothing else (#948).**
 
 ### The edge: [references/edge.md](references/edge.md)
 

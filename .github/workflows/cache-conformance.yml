@@ -18,7 +18,7 @@ on:
       billet_repository:
         description: Billet repository containing the conformance fixture action
         required: false
-        default: junioryono/billet
+        default: billet-dev/billet
         type: string
       billet_ref:
         description: Exact Billet tag or commit containing this reusable workflow
@@ -46,7 +46,7 @@ on:
       billet_repository:
         description: Billet repository containing the conformance fixture action
         required: false
-        default: junioryono/billet
+        default: billet-dev/billet
         type: string
       billet_ref:
         description: Exact Billet tag or commit containing this workflow

@@ -220,6 +220,17 @@ func TestTheNodeRefusesUnprovedAccountingBeforeKeepingItsProvider(t *testing.T) 
 	}
 }
 
+// AND IT REFUSES A VMM THAT WOULD REFUSE THE BALLOON BEFORE IT KEEPS ITS PROVIDER
+// (#753), in the same shape, so a node asked for free page reporting accepts no
+// launch its VMM would fail at configuration.
+func TestTheNodeProvesPageReportingBeforeKeepingItsProvider(t *testing.T) {
+	t.Parallel()
+
+	if err := guardsBeforeKeeping(nodeFunc(t, "node.go", "open").Body, "requirePageReporting", "ctx", "p"); err != nil {
+		t.Errorf("Node.open: %v", err)
+	}
+}
+
 // AND THE CHECKERS CATCH THE BYPASSES: a refusal inside a condition or a
 // closure, a discarded error, and options built where nothing returns them.
 func TestTheRefusalCheckersCatchTheirBypasses(t *testing.T) {
@@ -296,16 +307,23 @@ func parsedFunc(t *testing.T, src string) *ast.FuncDecl {
 // err }` between the top-level statement that calls NewProvider and the one
 // that assigns the provider.
 func refusesBeforeKeeping(body *ast.BlockStmt) error {
+	return guardsBeforeKeeping(body, "requireJobAccounting", "p")
+}
+
+// guardsBeforeKeeping is nil when body calls fn once, as a statement of its own,
+// `if err := fn(args...); err != nil { return err }`, after the statement that
+// calls nodeProvider and before the one that keeps the provider.
+func guardsBeforeKeeping(body *ast.BlockStmt, fn string, args ...string) error {
 	calls := 0
 	ast.Inspect(body, func(n ast.Node) bool {
-		if call, ok := n.(*ast.CallExpr); ok && calleeName(call) == "requireJobAccounting" {
+		if call, ok := n.(*ast.CallExpr); ok && calleeName(call) == fn {
 			calls++
 		}
 
 		return true
 	})
 	if calls != 1 {
-		return fmt.Errorf("requireJobAccounting is called %d times, want once", calls)
+		return fmt.Errorf("%s is called %d times, want once", fn, calls)
 	}
 
 	built, guarded, kept := -1, -1, -1
@@ -323,15 +341,15 @@ func refusesBeforeKeeping(body *ast.BlockStmt) error {
 				}
 			}
 		case *ast.IfStmt:
-			if refusesWith(x, "requireJobAccounting", "p") {
+			if refusesWith(x, fn, args...) {
 				guarded = i
 			}
 		}
 	}
 	if built < 0 || guarded < 0 || kept < 0 || guarded < built || guarded > kept {
-		return fmt.Errorf("want nodeProvider, then `if err := requireJobAccounting(p); err != nil { "+
+		return fmt.Errorf("want nodeProvider, then `if err := %s(%s); err != nil { "+
 			"return err }`, then the provider kept, each a statement of the body (at %d, %d, %d)",
-			built, guarded, kept)
+			fn, strings.Join(args, ", "), built, guarded, kept)
 	}
 
 	return nil
@@ -396,18 +414,20 @@ func returnsOptionedNew(stmt ast.Stmt) bool {
 
 // refusesWith reports whether stmt is exactly `if err := fn(arg); err != nil {
 // return err }`: the call's error bound, tested, and returned first.
-func refusesWith(stmt *ast.IfStmt, fn, arg string) bool {
+func refusesWith(stmt *ast.IfStmt, fn string, args ...string) bool {
 	assign, ok := stmt.Init.(*ast.AssignStmt)
 	if !ok || assign.Tok != token.DEFINE || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
 		return false
 	}
 	bound, ok := assign.Lhs[0].(*ast.Ident)
 	call, isCall := assign.Rhs[0].(*ast.CallExpr)
-	if !ok || !isCall || calleeName(call) != fn || len(call.Args) != 1 {
+	if !ok || !isCall || calleeName(call) != fn || len(call.Args) != len(args) {
 		return false
 	}
-	if a, ok := call.Args[0].(*ast.Ident); !ok || a.Name != arg {
-		return false
+	for i, arg := range args {
+		if a, ok := call.Args[i].(*ast.Ident); !ok || a.Name != arg {
+			return false
+		}
 	}
 	cond, ok := stmt.Cond.(*ast.BinaryExpr)
 	if !ok || cond.Op != token.NEQ {

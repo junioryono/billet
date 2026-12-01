@@ -40,8 +40,9 @@ const PublishRef = "refs/heads/main"
 // trusted to contain no metacharacters today.
 var DefaultSigningIdentity = signingIdentity(DefaultRepo)
 
-// NextSigningIdentity is DefaultSigningIdentity once the project is at NextRepo.
-var NextSigningIdentity = signingIdentity(NextRepo)
+// PreviousSigningIdentity is what billet's images were signed as before the move
+// to DefaultRepo (#963).
+var PreviousSigningIdentity = signingIdentity(PreviousRepo)
 
 func signingIdentity(repo string) string {
 	return fmt.Sprintf(`^https://github\.com/%s/%s@%s$`,
@@ -79,8 +80,8 @@ func (p Policy) signers() []Signer {
 }
 
 // billetPolicy is what billet's own images must be signed by: the publishing
-// workflow at DefaultRepo, or the same workflow at NextRepo, each from its own
-// repository.
+// workflow at DefaultRepo, or the same workflow at PreviousRepo for what was
+// published before the move, each from its own repository.
 //
 // NOT PINNED TO THE REPOSITORY'S NUMERIC ID, although a transfer keeps it. The
 // repository at DefaultRepo has carried two IDs: the signature in
@@ -93,8 +94,8 @@ func billetPolicy() Policy {
 		Issuer:              GitHubOIDCIssuer,
 		SourceRepositoryURI: "https://github.com/" + DefaultRepo,
 		Also: []Signer{{
-			Identity:            NextSigningIdentity,
-			SourceRepositoryURI: "https://github.com/" + NextRepo,
+			Identity:            PreviousSigningIdentity,
+			SourceRepositoryURI: "https://github.com/" + PreviousRepo,
 		}},
 	}
 }
@@ -157,7 +158,7 @@ func PolicyFor(src Source, identity, issuer string, skip bool) (Policy, error) {
 	}
 
 	if issuer == GitHubOIDCIssuer &&
-		(identity == DefaultSigningIdentity || identity == NextSigningIdentity) {
+		(identity == DefaultSigningIdentity || identity == PreviousSigningIdentity) {
 		return billetPolicy(), nil
 	}
 

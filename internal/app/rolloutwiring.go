@@ -140,7 +140,7 @@ func ReleasePolicyFor(cfg *config.Config, skipVerify bool) (releasesource.Policy
 	identity := cfg.Release.SigningIdentity
 	billets := cfg.Release.SigningIssuer == policy.Issuer &&
 		(identity == releasesource.DefaultSigningIdentity ||
-			identity == releasesource.NextSigningIdentity)
+			identity == releasesource.PreviousSigningIdentity)
 	if identity != "" && !billets {
 		return releasesource.Policy{
 			Required: true,

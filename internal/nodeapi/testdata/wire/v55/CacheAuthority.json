@@ -10,5 +10,6 @@
   "default_ref": "CacheAuthority.default_ref",
   "proven": true,
   "write_own_ref": true,
-  "publish_default": true
+  "publish_default": true,
+  "provisional": true
 }

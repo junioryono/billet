@@ -1,6 +1,6 @@
-# ADR-039: A relay channel the node dials, and a preview edge in front of it
+# ADR-040: A relay channel the node dials, and a preview edge in front of it
 
-Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in three parts. The relay channel (wire 55) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge and the OAuth callback broker with attach over the edge follow, each in a pull request of its own, and each part's paragraphs below say whether it is built.
+Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in three parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge and the OAuth callback broker with attach over the edge follow, each in a pull request of its own, and each part's paragraphs below say whether it is built.
 
 ## Context
 
@@ -13,7 +13,7 @@ That shape does not carry a preview. A page is dozens of requests, each a connec
 ### The relay channel (built)
 
 **The node dials one channel, and the plane opens streams on it.**
-- After each accepted registration at wire 55 or later, a node dials `POST /v1/nodes/{node}/channels/interactive` on its own identity, with `Upgrade: billet-channel`, and keeps it for as long as that registration stands. A node process holds one channel at a time: when it drops, every stream on it ends, and the node dials again after 1 s, backing off to 30 s while dials fail.
+- After each accepted registration at wire 57 or later, a node dials `POST /v1/nodes/{node}/channels/interactive` on its own identity, with `Upgrade: billet-channel`, and keeps it for as long as that registration stands. A node process holds one channel at a time: when it drops, every stream on it ends, and the node dials again after 1 s, backing off to 30 s while dials fail.
 - The plane takes the connection and opens streams on it. No command is sent through the long-poll for any of them, and no connection is made per stream.
 - The node never opens a stream. A registration proves who a node is, and only what the plane asks proves what the node may do; an open is that asking.
 
@@ -43,13 +43,13 @@ The vocabulary is closed. A kind the node does not know is refused by its own co
 - A job's terminal is reached only for an id shaped as a lease's that the ledger does not charge as a workspace's or a golden build's compute.
 - A channel dialled again replaces the old one, which the plane closes with every stream on it. A node dials again only once its channel has ended, so the one replaced is either a connection cut on the way that the plane has not yet heard end, or a superseded process's, and no stream may go on through either. A successor's registration closes the superseded process's channel at once, on every path a registration takes, and returns only once it has closed, whoever began the close; a registration below the channel's wire closes the channel too, and an open waiting for a channel reads the registration again, so a successor below the channel's wire is answered as too old at once. The node numbers its own dials (`Billet-Channel-Dial`), and the plane never takes one no newer than a dial it has taken from that process. Only the node knows which dial it gave up on, so a dial stalled on the way, even one the plane first hears of after the retry, cannot replace the retry's channel with a connection the node has already let go. The newest number is kept on the node's record and goes with it. A person whose terminal was on a dropped channel reconnects.
 - A channel ends with the registration it was taken under: the node expired or withdrawn, or a successor registered. The channel book reads registrations from a record of its own, never through the mutex a registration holds across a ledger write; the wire's shared fence, which a dial and a node's check of its workspace computes pass first, still does (#1041), and the newest dial number outlives the node being forgotten, so the same process registering again goes on from it.
-- At wire 55 a job's terminal goes only by the channel; there is no fallback to the per-stream command of ADR-032, so a node whose compute cannot open streams answers that it has no channel. A per-stream command queued for a node below 55 can still be delivered to a successor at 55 (#1042).
+- At wire 57 a job's terminal goes only by the channel; there is no fallback to the per-stream command of ADR-032, so a node whose compute cannot open streams answers that it has no channel. A per-stream command queued for a node below 57 can still be delivered to a successor at 57 (#1042).
 - A stopping control plane cuts every connection still being upgraded and waits for its handler, closes every channel, waits for those being closed and for every certificate check in progress, an open's or the periodic one, which a channel's close ends, takes none after, and wakes every open waiting for one. A session's close returns only once every stream on it has ended. A hijacked connection outlives the server's shutdown, and the nodes dial whichever controller serves next.
 
 **Classes are connections of their own.** The `interactive` class carries terminals and previews. A `bulk` class is reserved for streams of megabits each (#1010's screens), so that they never sit in front of a person's keystrokes or share a connection with commands.
 
 **Compatibility.** The channel is reported, not refused, and nothing is added to any body older peers exchange:
-- A node below 55 dials none. A job's terminal there still goes by `CommandAttach`, and a workspace's terminal or preview answers that it is not offered.
+- A node below 57 dials none. A job's terminal there still goes by `CommandAttach`, and a workspace's terminal or preview answers that it is not offered.
 - An older plane answers the route with a bare 404, so a node dials only at the version it negotiated.
 
 ### The preview edge (proposed)

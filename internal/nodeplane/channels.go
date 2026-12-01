@@ -19,7 +19,7 @@ import (
 )
 
 // A relay channel is one connection a node dials after it registers, on which the plane
-// opens streams to the node's guests without a command for each (#511, ADR-039): a job's
+// opens streams to the node's guests without a command for each (#511, ADR-040): a job's
 // terminal, a workspace's terminal, a workspace's preview port. The node dials and the
 // plane opens, so nothing on the node listens, and an open is the plane's asking, which
 // the node answers only for an instance it holds. NEITHER END READS WHAT A STREAM CARRIES.

@@ -13,3 +13,5 @@ CacheAuthorityResponse.authority.default_ref string
 CacheAuthorityResponse.authority.proven bool
 CacheAuthorityResponse.authority.write_own_ref bool
 CacheAuthorityResponse.authority.publish_default bool
+CacheAuthorityResponse.authority.provisional tag omitempty
+CacheAuthorityResponse.authority.provisional bool

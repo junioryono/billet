@@ -76,7 +76,7 @@ nfpms:
   - id: billet
     package_name: billet
     vendor: junioryono
-    homepage: https://github.com/junioryono/billet
+    homepage: https://github.com/billet-dev/billet
     maintainer: junioryono <junioryono@users.noreply.github.com>
     description: |-
       Self-hosted GitHub Actions runners on your own hardware.

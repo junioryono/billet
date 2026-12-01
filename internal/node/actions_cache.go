@@ -275,7 +275,9 @@ func (s *CacheService) actionsResponse(
 		return nil, false, nil
 	}
 
-	keys, disposition := s.actionsKeysFor(req.Context(), session)
+	keys, disposition := s.actionsKeysForCall(req.Context(), session, authorityCall{
+		runHint: actionsRunHint(req), write: req.URL.Path == actionsCreatePath,
+	})
 	if disposition != "" {
 		if cacheCall {
 			s.observeActions(req.Context(), session, disposition)
@@ -548,6 +550,20 @@ type actionsKeys struct {
 func (s *CacheService) actionsKeysFor(
 	ctx context.Context, session *cacheSession,
 ) (actionsKeys, alloc.ActionsCache) {
+	return s.actionsKeysForCall(ctx, session, authorityCall{})
+}
+
+// authorityCall is what one Actions cache call tells the authority it is asked for:
+// the run its token names, and whether it is a save.
+type authorityCall struct {
+	runHint int64
+	write   bool
+}
+
+// actionsKeysForCall is actionsKeysFor for one call.
+func (s *CacheService) actionsKeysForCall(
+	ctx context.Context, session *cacheSession, call authorityCall,
+) (actionsKeys, alloc.ActionsCache) {
 	if sessionPolicy(session) != config.CachePublishDefaultBranch {
 		// Untrusted work never writes a generation that trusted work can read.
 		if session.trust != provider.TrustTrusted || s.actionRule == nil {
@@ -577,7 +593,7 @@ func (s *CacheService) actionsKeysFor(
 		}}, ""
 	}
 
-	authority, ok := s.sessionActionsAuthority(ctx, session)
+	authority, ok := s.sessionAuthorityFor(ctx, session, call)
 	if !ok {
 		return actionsKeys{}, alloc.ActionsCacheSpliced
 	}
@@ -603,7 +619,7 @@ func (s *CacheService) actionsKeysFor(
 
 		return prefixes
 	}}
-	if authority.WriteOwnRef {
+	if authority.WriteOwnRef && !authority.Provisional {
 		keys.write = func(version string) string { return prefix(authority.Ref, version) }
 	}
 
@@ -616,11 +632,50 @@ func (s *CacheService) actionsKeysFor(
 func (s *CacheService) sessionActionsAuthority(
 	ctx context.Context, session *cacheSession,
 ) (dispatch.CacheAuthority, bool) {
+	return s.sessionAuthorityFor(ctx, session, authorityCall{})
+}
+
+// sessionAuthorityFor is sessionActionsAuthority for one call.
+//
+// A PROVISIONAL ANSWER SERVES READS AND NO SAVE. The plane gives one before the
+// job is bound, from GitHub's record of the run the job's token names (#948), so
+// a restore need not wait for JobStarted. A save that holds only one waits, once
+// a session, for the bound answer that can grant it a write, as the first restore
+// used to wait for any answer; past that it goes to GitHub.
+func (s *CacheService) sessionAuthorityFor(
+	ctx context.Context, session *cacheSession, call authorityCall,
+) (dispatch.CacheAuthority, bool) {
 	// A CALL QUEUED BEHIND ANOTHER'S WAIT FOR THE BINDING keeps its own deadline.
 	if err := lockCacheMutex(ctx, &session.authorityMu); err != nil {
 		return dispatch.CacheAuthority{}, false
 	}
 	defer session.authorityMu.Unlock()
+	if call.runHint > 0 && session.runHint == 0 {
+		session.runHint = call.runHint
+	}
+
+	authority, ok := s.keptOrAskedAuthority(ctx, session)
+	if !ok || !authority.Provisional || !call.write || session.writeWaited {
+		return authority, ok
+	}
+	bound, err := s.awaitAuthority(ctx, session, authority, provisionalAuthority)
+	// A CALLER THAT GAVE UP leaves the wait to the session's next save.
+	if ctx.Err() == nil {
+		session.writeWaited = true
+	}
+	if err != nil || !bound.Proven || bound.Provisional || !s.authorityIsTheSessions(session, bound) {
+		return authority, true
+	}
+	session.actionsAuthority = &bound
+
+	return bound, true
+}
+
+// keptOrAskedAuthority is the session's kept authority, or the plane's answer,
+// waited for once if the job is not bound yet. Under authorityMu.
+func (s *CacheService) keptOrAskedAuthority(
+	ctx context.Context, session *cacheSession,
+) (dispatch.CacheAuthority, bool) {
 	if session.actionsAuthority != nil {
 		return *session.actionsAuthority, true
 	}
@@ -635,7 +690,7 @@ func (s *CacheService) sessionActionsAuthority(
 	// unproven then is spliced, and a restore is one call: its whole archive comes
 	// from GitHub over the site's line instead of from the site's store.
 	if err == nil && !session.bindingWaited && unboundAuthority(authority, session.leaseID) {
-		authority, err = s.awaitBinding(ctx, session, authority)
+		authority, err = s.awaitAuthority(ctx, session, authority, unboundAuthority)
 	}
 	if err != nil {
 		s.log.Warn("could not ask what this job may do with the Actions cache; it goes to GitHub",
@@ -643,9 +698,7 @@ func (s *CacheService) sessionActionsAuthority(
 
 		return dispatch.CacheAuthority{}, false
 	}
-	if !authority.Proven || authority.LeaseID != session.leaseID ||
-		!strings.EqualFold(authority.Owner, session.cache.Owner) ||
-		!strings.EqualFold(authority.Repository, session.cache.Repository) {
+	if !authority.Proven || !s.authorityIsTheSessions(session, authority) {
 		// AN UNPROVEN ANSWER STANDS A LITTLE WHILE: a job that cannot be proved
 		// (a fork's pull request, another repository's job) makes many cache calls,
 		// and each ask costs the control plane GitHub requests.
@@ -658,14 +711,39 @@ func (s *CacheService) sessionActionsAuthority(
 	return authority, true
 }
 
-// askActionsAuthority asks the control plane once.
+// authorityIsTheSessions reports whether an answer is about this session's lease
+// and its tier's cache repository.
+func (s *CacheService) authorityIsTheSessions(session *cacheSession, authority dispatch.CacheAuthority) bool {
+	return authority.LeaseID == session.leaseID &&
+		strings.EqualFold(authority.Owner, session.cache.Owner) &&
+		strings.EqualFold(authority.Repository, session.cache.Repository)
+}
+
+// HintedAuthorityReader is a CacheAuthorityReader that can name the run the
+// job's own token names (#948). The node client implements it.
+type HintedAuthorityReader interface {
+	CacheAuthorityFor(ctx context.Context, leaseID string, runHint int64) (dispatch.CacheAuthority, error)
+}
+
+// askActionsAuthority asks the control plane once, naming the run the job's token
+// named when the reader can. Under authorityMu.
 func (s *CacheService) askActionsAuthority(
 	ctx context.Context, session *cacheSession,
 ) (dispatch.CacheAuthority, error) {
 	askCtx, cancel := context.WithTimeout(ctx, actionsPolicyLimit)
 	defer cancel()
 
+	if hinted, ok := s.authority.(HintedAuthorityReader); ok && session.runHint > 0 {
+		return hinted.CacheAuthorityFor(askCtx, session.leaseID, session.runHint)
+	}
+
 	return s.authority.CacheAuthority(askCtx, session.leaseID)
+}
+
+// provisionalAuthority is an answer for reads only, given before the job was
+// bound.
+func provisionalAuthority(authority dispatch.CacheAuthority, _ string) bool {
+	return authority.Proven && authority.Provisional
 }
 
 // unboundAuthority is an answer about this lease that names no job: the plane
@@ -675,13 +753,15 @@ func unboundAuthority(authority dispatch.CacheAuthority, leaseID string) bool {
 	return !authority.Proven && authority.LeaseID == leaseID && authority.JobID == ""
 }
 
-// awaitBinding asks again every actionsBindingPoll until the plane names the
-// job, for at most actionsBindingWait, and returns the last answer. A caller
-// that gives up first gets its context's error, which sends the call to GitHub
-// as a failed ask does, and leaves the wait to the session's next call; a plane
-// that fails meanwhile ends the session's wait as running out of time does.
-func (s *CacheService) awaitBinding(
+// awaitAuthority asks again every actionsBindingPoll while waiting says the
+// answer is not the one wanted (unboundAuthority, for the job to be bound;
+// provisionalAuthority, for a bound answer a save can use), for at most
+// actionsBindingWait, and returns the last answer. A caller that gives up first
+// gets its context's error, which sends the call to GitHub as a failed ask does;
+// a plane that fails meanwhile ends the wait as running out of time does.
+func (s *CacheService) awaitAuthority(
 	ctx context.Context, session *cacheSession, authority dispatch.CacheAuthority,
+	waiting func(dispatch.CacheAuthority, string) bool,
 ) (dispatch.CacheAuthority, error) {
 	started := time.Now()
 	waitCtx, cancel := context.WithTimeout(ctx, actionsBindingWait)
@@ -690,7 +770,7 @@ func (s *CacheService) awaitBinding(
 	poll := time.NewTicker(actionsBindingPoll)
 	defer poll.Stop()
 
-	for unboundAuthority(authority, session.leaseID) {
+	for waiting(authority, session.leaseID) {
 		select {
 		case <-waitCtx.Done():
 			if ctx.Err() != nil {
@@ -721,7 +801,7 @@ func (s *CacheService) awaitBinding(
 	session.bindingWaited = true
 	s.log.Info("waited for the control plane to learn this job before its first Actions cache call",
 		"instance", session.instance, "waited", time.Since(started).Round(time.Second),
-		"proven", authority.Proven)
+		"proven", authority.Proven, "provisional", authority.Provisional)
 
 	return authority, nil
 }

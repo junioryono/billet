@@ -8,7 +8,7 @@ import (
 )
 
 // DefaultRepo is the repository billet's releases come from.
-const DefaultRepo = "junioryono/billet"
+const DefaultRepo = "billet-dev/billet"
 
 // The named channels billet publishes.
 //

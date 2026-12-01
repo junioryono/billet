@@ -632,14 +632,18 @@ func (p *protocolProbe) startRunner(image string) {
 // assignments' five minutes takes, and when (#950). Whoever runs it queues two
 // jobs on the scale set, the second after the first is assigned. The probe
 // advertises 2 and acknowledges both assignments with no runner, as billet does
-// when it declines one, then BILLET_LIVE_RUNNER_DELAY (default 1m) after the
-// second starts one runner, and records which job it starts and when, for the
+// when it declines one, then BILLET_LIVE_RUNNER_DELAY (default 1m; 0 is as soon
+// as the second is assigned, as billet's launch for that message would be) after
+// the second starts one runner, and records which job it starts and when, for the
 // window (10 minutes by default). A start of the first job says a new runner
 // takes the oldest waiting assignment; a start before the first's five minutes
 // say a declined assignment is not held to GitHub's deadline.
 func (p *protocolProbe) measureU8() {
 	image := required(p.t, "BILLET_LIVE_RUNNER_IMAGE")
 	delay := durationOr("BILLET_LIVE_RUNNER_DELAY", time.Minute)
+	if v := os.Getenv("BILLET_LIVE_RUNNER_DELAY"); v == "0" || v == "0s" {
+		delay = 0
+	}
 	window := durationOr("BILLET_LIVE_WINDOW", 10*time.Minute)
 
 	p.open()
@@ -648,12 +652,20 @@ func (p *protocolProbe) measureU8() {
 	var assignedAt []time.Time
 	var runnerAt time.Time
 
-	for end := time.Now().Add(window); time.Now().Before(end) && p.t.Context().Err() == nil; {
+	// ASKED BEFORE A POLL AND AGAIN AS SOON AS AN ASSIGNMENT IS RECORDED: a poll
+	// holds for up to a minute, so with a zero delay the runner starts as billet's
+	// launch for the second assignment's message would, not a poll later.
+	startDue := func() {
 		if runnerAt.IsZero() && len(order) == 2 && time.Since(assignedAt[1]) >= delay {
 			p.startRunner(image)
 			runnerAt = time.Now()
 			p.find("u8_runner_after_first_assignment", runnerAt.Sub(assignedAt[0]).Round(time.Second).String())
+			p.find("u8_runner_after_second_assignment", runnerAt.Sub(assignedAt[1]).Round(time.Second).String())
 		}
+	}
+
+	for end := time.Now().Add(window); time.Now().Before(end) && p.t.Context().Err() == nil; {
+		startDue()
 
 		msg := p.poll(2)
 		if msg == nil {
@@ -666,6 +678,8 @@ func (p *protocolProbe) measureU8() {
 				assignedAt = append(assignedAt, time.Now())
 			}
 		}
+
+		startDue()
 
 		for i := range msg.Started {
 			id := msg.Started[i].JobID

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -337,6 +338,12 @@ func TestUnitPathsReportsWhatTheCommandTouches(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the backup's paths do not say %s:\n%s", want, out.String())
 		}
+	}
+
+	// THE KEY ARCHIVES ARE WRITTEN, so the unit's sandbox must let it write there.
+	keys := regexp.MustCompile(`"path": "` + regexp.QuoteMeta(localSealingKeyBackupDir) + `",\s*"access": "write"`)
+	if !keys.MatchString(out.String()) {
+		t.Errorf("the backup does not write %s:\n%s", localSealingKeyBackupDir, out.String())
 	}
 }
 

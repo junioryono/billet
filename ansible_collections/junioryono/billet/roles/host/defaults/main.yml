@@ -238,12 +238,12 @@ billet_allow_downgrade: false
 # Where the signed channel statements are served from. Point this at an internal
 # mirror alongside billet_release_url_base for a fleet that cannot reach
 # raw.githubusercontent.com.
-billet_release_channel_base: https://raw.githubusercontent.com/junioryono/billet/release-channel
+billet_release_channel_base: https://raw.githubusercontent.com/billet-dev/billet/release-channel
 
 # Where a fetched release comes from. Point this at an internal mirror that
 # carries the same archives and checksums.txt for a fleet that cannot reach
 # github.com.
-billet_release_url_base: https://github.com/junioryono/billet/releases/download
+billet_release_url_base: https://github.com/billet-dev/billet/releases/download
 
 # The same staging directory Firecracker uses, under a name that says what it is
 # for. One value, so an operator who moves the staging area moves both.

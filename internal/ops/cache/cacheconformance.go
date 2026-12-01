@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	defaultConformanceRepository  = "junioryono/billet"
+	defaultConformanceRepository  = "billet-dev/billet"
 	defaultConformanceOutput      = ".github/workflows/billet-cache-conformance.yml"
 	defaultConformanceWorkflowRef = "refs/heads/main"
 	maxConformanceWorkflowSize    = 1 << 20

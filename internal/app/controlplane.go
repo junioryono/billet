@@ -95,10 +95,13 @@ type Steering struct {
 // invocation call for, its allocator built (which validates the config). It
 // has done nothing authoritative, and the only way on is BecomeController.
 type ControlPlane struct {
-	cfg        *config.Config
-	host       Host
-	db         *state.DB
-	allocator  *alloc.Allocator
+	cfg       *config.Config
+	host      Host
+	db        *state.DB
+	allocator *alloc.Allocator
+	// memory is where the allocator asks guarded hosts' readings, installed with
+	// the node plane that receives them (#754).
+	memory     *planeMemoryReadings
 	deployment string
 	standby    bool
 	targets    []server.Target
@@ -210,8 +213,11 @@ func OpenControlPlane(
 	// startup rather than at a failover, which is the one moment nobody wants to
 	// discover a config error. The scheduler's options are read from the config
 	// here for the same reason.
+	memory := &planeMemoryReadings{}
 	allocator, err := alloc.New(db, allocatorLimits(cfg), cfg.Tiers,
-		append([]alloc.Option{alloc.WithPlacement(cfg.Server.Placement)}, steering.Allocator...)...)
+		append([]alloc.Option{
+			alloc.WithPlacement(cfg.Server.Placement), alloc.WithMemoryReadings(memory),
+		}, steering.Allocator...)...)
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("capacity allocator: %w", err), db.UnclaimedMove(), db.Close())
 	}
@@ -240,6 +246,7 @@ func OpenControlPlane(
 		host:       host,
 		db:         db,
 		allocator:  allocator,
+		memory:     memory,
 		deployment: deployment,
 		standby:    standby,
 		targets:    serverTargets,
@@ -547,6 +554,7 @@ func (c *Controller) ServeWire(ctx context.Context, fleet FleetForgotten, adopte
 	}
 
 	nodes := nodeplane.New(slog.Default(), cp.deployment, cp.allocator.LeaseTTL(), planeOpts...)
+	cp.memory.plane.Store(nodes)
 
 	// A FALLBACK'S LARGER SHAPE ASKS THE ADMISSION ORDER (#172), which Schedule
 	// binds to this once it has built the scheduler.

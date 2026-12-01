@@ -13,7 +13,7 @@
 # one that is working, and that is the failure worth catching.
 [Unit]
 Description=billet deployment backup
-Documentation=https://github.com/junioryono/billet/blob/main/docs/reference/records/restore-rehearsal.md
+Documentation=https://github.com/billet-dev/billet/blob/main/docs/reference/records/restore-rehearsal.md
 After=network-online.target
 Wants=network-online.target
 {% if billet_ledger_volume_id | default('') | length > 0 %}
@@ -54,14 +54,17 @@ EnvironmentFile=-{{ billet_server_environment_path }}
 # The archive is a directory of 0600 files inside a 0700 directory, and it holds
 # TWO private keys. StateDirectory= creates this owned by the service account
 # with the mode below and nothing else on the machine can read it.
-StateDirectory=billet/backups
+#
+# The sealing keys go to a directory of their own (#1024), never into the
+# ledger's archive: the two together open everything sealed.
+StateDirectory=billet/backups billet/sealing-key-backups
 StateDirectoryMode=0700
 
 # EACH RUN WRITES A NEW DIRECTORY, because `billet local backup` refuses a
 # destination that is not empty. The name is the UTC time to the second (the
 # doubled percent signs are systemd's escape for date's own fields; the hostname
 # is not part of the name).
-ExecStart=/usr/bin/sh -c '/usr/bin/billet local backup --config /etc/billet/billet.yaml --out /var/lib/billet/backups/$(date -u +%%Y-%%m-%%dT%%H-%%M-%%SZ)'
+ExecStart=/usr/bin/sh -c '/usr/bin/billet local backup --config /etc/billet/billet.yaml --out /var/lib/billet/backups/$(date -u +%%Y-%%m-%%dT%%H-%%M-%%SZ) --sealing-keys-to /var/lib/billet/sealing-key-backups'
 
 # LOCAL COPIES ARE NOT PRUNED BY BILLET. Every archive holds a copy of the GitHub
 # App private key GitHub issues exactly once, and a unit that removes credentials

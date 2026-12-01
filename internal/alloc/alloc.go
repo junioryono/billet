@@ -222,6 +222,10 @@ type Allocator struct {
 
 	// runtimes is what the history taught of how long jobs run (RuntimePriors).
 	runtimes runtimeBook
+
+	// memory is where a guarded host's newest memory reading is asked (#754); see
+	// WithMemoryReadings.
+	memory MemoryReadings
 }
 
 // Option configures an Allocator.
@@ -2214,6 +2218,9 @@ type NodeRegistration struct {
 	// (nodeapi.VersionArchitectures), or empty for a node that reports none, which
 	// is placed only for tiers that name no architecture (ADR-022).
 	Architectures []config.Arch
+	// MemoryGuard is what this node's memory guard holds its purchases to (#754),
+	// or the zero value for a node that is not guarded.
+	MemoryGuard NodeMemoryGuard
 	// Incarnation is the value this node PROCESS minted for its whole life and
 	// presents on every request, or empty for a host that presented none.
 	//
@@ -2791,14 +2798,18 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			TotalMemory:    int64(reg.Memory),
 			Ec2Shapes:      encodedShapes,
 			Architectures:  config.JoinArchs(reg.Architectures),
-			LastSeenAt:     now,
-			NodeRelease:    strings.TrimSpace(reg.Release),
-			WireMin:        int64(max(reg.WireMin, 0)),
-			WireMax:        int64(max(reg.WireMax, 0)),
-			WireVersion:    int64(max(reg.WireVersion, 0)),
-			NodeDigest:     strings.TrimSpace(reg.Digest),
-			CodebuildFleet: fleet,
-			Incarnation:    strings.TrimSpace(reg.Incarnation),
+			// THE GUARD IS WHAT THIS REGISTRATION SAID, like the release: a node that
+			// dropped its guard is unguarded from its next registration.
+			MemoryGuardMinAvailable: int64(max(reg.MemoryGuard.MinAvailable, 0)),
+			MemoryGuardMaxFullCenti: max(guardCenti(reg.MemoryGuard.MaxFullPressure), 0),
+			LastSeenAt:              now,
+			NodeRelease:             strings.TrimSpace(reg.Release),
+			WireMin:                 int64(max(reg.WireMin, 0)),
+			WireMax:                 int64(max(reg.WireMax, 0)),
+			WireVersion:             int64(max(reg.WireVersion, 0)),
+			NodeDigest:              strings.TrimSpace(reg.Digest),
+			CodebuildFleet:          fleet,
+			Incarnation:             strings.TrimSpace(reg.Incarnation),
 			// OVERWRITTEN ON EVERY REGISTRATION, like the release: the answer to
 			// "where does this host stage registrations" is whatever it just said.
 			// A host that moves paths leaves the old one unswept, which is said in

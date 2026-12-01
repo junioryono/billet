@@ -1,6 +1,6 @@
 # billet
 
-[![CI](https://github.com/junioryono/billet/actions/workflows/ci.yml/badge.svg)](https://github.com/junioryono/billet/actions/workflows/ci.yml) [![Coverage](https://codecov.io/gh/junioryono/billet/branch/main/graph/badge.svg)](https://codecov.io/gh/junioryono/billet) [![Go Reference](https://pkg.go.dev/badge/github.com/junioryono/billet.svg)](https://pkg.go.dev/github.com/junioryono/billet) [![Docs](https://img.shields.io/badge/docs-billet.readthedocs.io-2980B9)](https://billet.readthedocs.io/en/latest/) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/billet-dev/billet/actions/workflows/ci.yml/badge.svg)](https://github.com/billet-dev/billet/actions/workflows/ci.yml) [![Coverage](https://codecov.io/gh/junioryono/billet/branch/main/graph/badge.svg)](https://codecov.io/gh/junioryono/billet) [![Go Reference](https://pkg.go.dev/badge/github.com/junioryono/billet.svg)](https://pkg.go.dev/github.com/junioryono/billet) [![Docs](https://img.shields.io/badge/docs-billet.readthedocs.io-2980B9)](https://billet.readthedocs.io/en/latest/) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 **Fast GitHub Actions runners on machines you own, with the cloud as fallback and caches beside the jobs.**
 
@@ -61,7 +61,7 @@ From billet's own dated records; each links its hardware, method and raw numbers
 One Linux machine with Docker, a GitHub organization you own (or a private repository of yours), and about fifteen minutes.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/billet-dev/billet/main/scripts/install.sh | sh
 
 billet init --org your-org --accept-shared-kernel --config ~/billet.yaml   # or --repository you/repo
 billet github-app create --org your-org --config ~/billet.yaml             # creates and installs the App, in a browser

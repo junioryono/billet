@@ -217,6 +217,8 @@ Capture a deployment as one unit, put it back as one unit or not at all, or put 
 |---|---|---|
 | `--out <dir>` | backup | the destination, created and empty |
 | `--no-upload` | backup | write the archive and do not copy it to `backup.s3` |
+| `--sealing-keys-to <dir>` | backup | where the archive of the sealing keys goes, apart from the ledger's archives; required once the ledger names a key, and not copied to `backup.s3` ([Sealing](../operating/sealing.md)) |
+| `--sealing-keys <archive>` | restore | a sealing key archive to import beside the deployment, checked before anything is installed and imported once the restore is complete |
 | `--from <dir>` | restore, recover | a backup directory |
 | `--from-backup <name\|latest>` | restore, recover | fetch an archive from `backup.s3` |
 | `--into <dir>` | restore, recover | where a fetched archive is kept |
@@ -270,6 +272,12 @@ Capture a deployment as one unit, put it back as one unit or not at all, or put 
 | `billet workspaces goldens build --scope OWNER/NAME --image IMAGE --vcpu N --memory SIZE [--by NAME]` | record a golden build of an image `server.workspaces.golden_images` names, within its `max_vcpu` and `max_memory`; the control plane builds, captures and publishes it |
 | `billet workspaces goldens cancel <golden> [--by NAME]` | fail a golden still being built or published; the control plane stops its builder and releases it on proof, and the golden is never restored |
 | `billet workspaces goldens retire <golden>` | start no new workspace from a golden; it is removed once nothing restored from it is still charged |
+| `billet sealing key status` | every sealing key the ledger names, its state, who made it and whether this host holds it as recorded, and every key file the ledger names in no row; exits non-zero while a named key cannot be opened here ([Sealing](../operating/sealing.md)) |
+| `billet sealing key init [--by NAME]` | make the ledger's first sealing key under `sealing-keys/` in the identity directory, written durably before the ledger names it; nothing when one is current |
+| `billet sealing key rotate [--by NAME]` | make a new current key and re-wrap every data key under it in one transaction, touching nothing sealed |
+| `billet sealing key retire <key> [--by NAME]` | retire a previous key, permitted only when the ledger proves no data key is wrapped under it, and move its file to `sealing-keys/retired/`, never deleting it |
+| `billet sealing key export --to DIR` | write an archive of every key the ledger names under `DIR` (created 0700), named for the set; kept apart from the ledger's archives |
+| `billet sealing key import --from ARCHIVE` | install a key archive's keys this host does not hold, after checking it is this deployment's and every file is the key the ledger recorded; a key here with other bytes refuses the whole import |
 | `billet drain [--reason] [--wait] [--timeout] [--without-compute-proof] [--cut-holds]` | seal admission and, with `--wait`, wait for the ledger and then every host to prove nothing is running. A failed job's VM held under `debug.hold_on_failure` is compute like any other, so a drain says how many it is waiting for and until when; `--cut-holds` ends them now and says it did. It says `Drained` only when no tier has work GitHub assigned it waiting to start, as each tier's listener counted it since the seal and since that tier's last lease closed, because a lease released after a count may have been a runner it had covering a job (a quiet ledger waits up to three minutes for fresh counts; one it still cannot trust is reported unknown): a seal buys nothing, so such a job holds no lease, waits at GitHub and starts after `billet resume`, and the verdict names each tier with some, or whose count could not be read, instead. That work is reported, not waited for, since it cannot start while the seal holds. Exit 2: still draining or interrupted; the seal remains |
 | `billet resume` | open admission again |
 | `billet force-destroy [--tier] [--node] --reason --yes` | destroy compute still running a job, failing those builds. Refuses unless admission is sealed by `billet drain`; without `--yes` it only reports. Exit 2: refused, nothing destroyed |

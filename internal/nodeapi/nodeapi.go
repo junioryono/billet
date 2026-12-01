@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 55
+	Version = 57
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -720,11 +720,37 @@ const (
 	// either way; only the line in the log is missing. MinVersion does not move.
 	VersionSSHAttach = 54
 
+	// VersionCacheRunHint is the version from which a node may name, on its
+	// cache-authority request, the run its job's own Actions token names
+	// (CacheAuthorityRunParam), and the plane may answer a lease not yet bound with
+	// an authority for reads only (CacheAuthority.Provisional), proved from GitHub's
+	// record of that run (#948).
+	//
+	// REPORTED, NOT REFUSED, IN BOTH DIRECTIONS. A node gates the parameter where it
+	// sends it, so an older plane is never named a run; one that were would ignore a
+	// query parameter it does not read and answer as it always did. A plane answers
+	// provisionally only a request that named a run, which a node below this never
+	// sends, so an older node is never given an answer it would keep for writes.
+	// MinVersion does not move.
+	VersionCacheRunHint = 55
+
+	// VersionMemoryGuard is the version from which a registration may carry the
+	// node's memory guard (RegisterRequest.MemoryGuard) and a node reports its host's
+	// memory (POST /v1/nodes/{node}/memory) every alloc.MemoryReportEvery (#754).
+	//
+	// REFUSED BY AN OLDER PLANE for the registration field, whose strict decoder
+	// refuses it, so the upgrade is server first; and CHECKED BY THE PLANE AFTER
+	// NEGOTIATION, which drops a guard a pairing below this sends, so a host is
+	// held to its readings only where the plane can receive them. A node reports
+	// only from this version: an older plane has no such route. An unguarded node
+	// sends neither. MinVersion does not move.
+	VersionMemoryGuard = 56
+
 	// VersionRelayChannel is the version from which a node dials a relay channel
 	// (POST /v1/nodes/{node}/channels/{class}, upgraded to ChannelProtocol) after it
 	// registers, on which the plane opens a stream to a guest with no command for each
 	// one (StreamOpen, internal/relay/mux): a job's terminal, a workspace's terminal or
-	// a workspace's preview port (#511, ADR-039).
+	// a workspace's preview port (#511, ADR-040).
 	//
 	// A FEATURE AN OLDER PEER CANNOT OFFER, reported rather than refused. GATED BY THE
 	// NODE, which dials only at this version, because an older plane answers the route
@@ -732,7 +758,7 @@ const (
 	// channel, so a job's terminal goes on through CommandAttach and a workspace's
 	// terminal and previews answer that they are not offered. Nothing is added to any
 	// body the older peers exchange. MinVersion does not move.
-	VersionRelayChannel = 55
+	VersionRelayChannel = 57
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -912,6 +938,9 @@ type RegisterRequest struct {
 	// From VersionArchitectures; empty is "reports none", which places the node
 	// only for tiers that name no architecture.
 	Architectures []config.Arch `json:"architectures,omitempty"`
+	// MemoryGuard is what this node's memory guard holds its purchases to
+	// (VersionMemoryGuard, #754), absent for a node that is not guarded.
+	MemoryGuard *MemoryGuard `json:"memory_guard,omitempty"`
 	// Site is where this machine is, or empty in a deployment that has one place.
 	Site string `json:"site,omitempty"`
 	// SiteStore is the store this node's caches use, sent from VersionSiteStore by a
@@ -1450,7 +1479,16 @@ type CacheAuthority struct {
 	Proven         bool   `json:"proven"`
 	WriteOwnRef    bool   `json:"write_own_ref"`
 	PublishDefault bool   `json:"publish_default"`
+	// Provisional is VersionCacheRunHint's: an answer for reads only, given before
+	// the job was bound, to a node that named its job's run. A plane below it
+	// never sends one, and a node below it never names a run to be given one.
+	Provisional bool `json:"provisional,omitempty"`
 }
+
+// CacheAuthorityRunParam is the cache-authority request's query parameter that
+// names the run the job's own Actions token names (VersionCacheRunHint). It is a
+// hint, never trusted: the plane proves the job from GitHub's record of that run.
+const CacheAuthorityRunParam = "run"
 
 // CacheAuthorityResponse answers a node asking what one of its leases' job may
 // do with a cache, while the job runs.
@@ -1531,3 +1569,26 @@ type CommandResult struct {
 	// Workspace is a workspace or golden command's answer (VersionWorkspaces).
 	Workspace *WorkspaceResult `json:"workspace,omitempty"`
 }
+
+// MemoryGuard is a node's memory guard as its registration states it (#754).
+type MemoryGuard struct {
+	MinAvailableBytes int64   `json:"min_available_bytes"`
+	MaxFullPressure   float64 `json:"max_full_pressure"`
+}
+
+// MemoryReportRequest is one reading of a guarded node's host memory
+// (VersionMemoryGuard): the kernel's MemAvailable, its memory `full avg10` in
+// percent, and the leases whose guests it had running. The plane stamps it with its
+// own clock when it arrives.
+type MemoryReportRequest struct {
+	AvailableBytes int64   `json:"available_bytes"`
+	FullPressure   float64 `json:"full_pressure"`
+	// RunningLeases are the leases whose guests the node had running when it
+	// measured, snapshotted before MemAvailable: the only open charges the reading
+	// includes. Every other charge on the host counts against it.
+	RunningLeases []string `json:"running_leases,omitempty"`
+}
+
+// MaxRunningLeases bounds a memory report's running leases: far past what one host
+// runs at once.
+const MaxRunningLeases = 4096

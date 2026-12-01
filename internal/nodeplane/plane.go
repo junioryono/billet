@@ -76,6 +76,9 @@ const defaultPollTimeout = 50 * time.Second
 
 // Plane tracks nodes and routes commands to them.
 type Plane struct {
+	// memory is each guarded node's newest memory reading (#754), which the
+	// allocator asks through MemoryReading.
+	memory memoryReadings
 	// owners records which incarnation was given the launch for each lease.
 	//
 	// A SUPERSEDED PROCESS MAY MAINTAIN WHAT IT HOLDS AND NOTHING ELSE. Routing by node
@@ -1530,6 +1533,7 @@ func (p *Plane) register(
 			Release:          safeRelease(req.Release),
 			Digest:           negotiatedDigest(req.InstalledDigest, negotiated),
 			Architectures:    negotiatedArchitectures(req.Architectures, negotiated),
+			MemoryGuard:      negotiatedMemoryGuard(req.MemoryGuard, negotiated),
 			WireMin:          nodeWire.Min,
 			WireMax:          nodeWire.Max,
 			WireVersion:      negotiated,

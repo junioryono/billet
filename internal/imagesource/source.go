@@ -20,18 +20,15 @@ import (
 // public internet at all — must not have to patch a constant to do it. Retro-
 // fitting that is the specific thing that hurt other projects who baked one
 // registry in and then needed a second.
-const DefaultRepo = "junioryono/billet"
+const DefaultRepo = "billet-dev/billet"
 
-// NextRepo is where DefaultRepo is moving (#963), and the second home whose
-// signatures billet's own policies accept.
-//
-// FETCHING STAYS ON DefaultRepo. After a transfer GitHub keeps answering the old
-// raw, release-download, API and git URLs, and the old raw path served a commit
-// pushed after the move within minutes (measured 2026-11-30, #963). What changes
-// at once is the certificate: a signature made after the move names NextRepo in
-// its SAN and its source repository, so a binary that trusts only DefaultRepo
-// refuses every image and release published from then on.
-const NextRepo = "billet-dev/billet"
+// PreviousRepo is where billet lived until it moved to DefaultRepo on 2026-11-30
+// (#963). Everything published before the move is signed as PreviousRepo's
+// workflows, so billet's own policies keep accepting that signer, each SAN only
+// with its own repository, and a dated release URL under PreviousRepo is still
+// billet's own source. A transfer changes a certificate's SAN and source
+// repository together (measured on a transferred repository, #963).
+const PreviousRepo = "junioryono/billet"
 
 // DefaultChannelURL discovers the current immutable guest-image release.
 //
@@ -47,6 +44,10 @@ const DefaultChannelURL = "https://raw.githubusercontent.com/" + DefaultRepo + "
 const DefaultChannelBundleURL = "https://raw.githubusercontent.com/" + DefaultRepo + "/guest-channel/current.sigstore.json"
 
 const defaultDownloadPrefix = "https://github.com/" + DefaultRepo + "/releases/download/"
+
+// previousDownloadPrefix is where releases were published before the move; a
+// deployment that names a dated release there still gets billet's own policy.
+const previousDownloadPrefix = "https://github.com/" + PreviousRepo + "/releases/download/"
 
 var guestReleasePattern = regexp.MustCompile(`^guest-\d{8}-\d{6}$`)
 
@@ -177,9 +178,13 @@ func ParseSource(raw string) (Source, error) {
 }
 
 func isOfficialDatedSource(raw string) bool {
-	tag, ok := strings.CutPrefix(raw, defaultDownloadPrefix)
+	for _, prefix := range []string{defaultDownloadPrefix, previousDownloadPrefix} {
+		if tag, ok := strings.CutPrefix(raw, prefix); ok {
+			return guestReleasePattern.MatchString(tag)
+		}
+	}
 
-	return ok && guestReleasePattern.MatchString(tag)
+	return false
 }
 
 // AssetURL is where a named file within the release lives.
