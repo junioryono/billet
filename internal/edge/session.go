@@ -336,8 +336,8 @@ func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant,
 // sessionByHash is session for the hash of a session's token: what a preview
 // session holds of its parent's, never the token itself. It holds no session to a
 // proxy's assertion, having no request to the control plane's origin to read one
-// from; a preview is a GitHub sign-in's alone (mayPreview), never an issuer's
-// session, so none it reads was made from one.
+// from; a preview is never a session's that is held to one (mayPreview), so none it
+// reads needs one.
 func (s *Server) sessionByHash(ctx context.Context, tokenHash string) (*webauth.Grant, string, *refusal) {
 	g, csrf, _, refused := s.sessionRead(ctx, nil, tokenHash)
 
