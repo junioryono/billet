@@ -163,13 +163,20 @@ func createEdgeSession(ctx context.Context, tx *sql.Tx, s NewEdgeSession, link E
 	if s.ByAssertion {
 		byAssertion = 1
 
-		n, err := state.ReadQueries(tx).CountAssertionSessionsOf(ctx, ledgerdb.CountAssertionSessionsOfParams{
-			Issuer: s.Issuer, Subject: s.Subject, Now: ts(s.CreatedAt), Since: ts(s.CreatedAt.Add(-time.Hour)),
+		q := state.ReadQueries(tx)
+		standing, err := q.CountStandingAssertionSessionsOf(ctx, ledgerdb.CountStandingAssertionSessionsOfParams{
+			Issuer: s.Issuer, Subject: s.Subject, Now: ts(s.CreatedAt),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: count the standing sessions of %s: %w", s.Subject, err)
+		}
+		recent, err := q.CountRecentAssertionSessionsOf(ctx, ledgerdb.CountRecentAssertionSessionsOfParams{
+			Issuer: s.Issuer, Subject: s.Subject, Since: ts(s.CreatedAt.Add(-time.Hour)),
 		})
 		switch {
 		case err != nil:
-			return fmt.Errorf("alloc: count the sessions of %s: %w", s.Subject, err)
-		case n.Standing >= MaxAssertionSessions || n.Recent >= MaxAssertionSessionsPerHour:
+			return fmt.Errorf("alloc: count the sessions %s made in the last hour: %w", s.Subject, err)
+		case standing >= MaxAssertionSessions || recent >= MaxAssertionSessionsPerHour:
 			return ErrTooManyEdgeSessions
 		}
 	}

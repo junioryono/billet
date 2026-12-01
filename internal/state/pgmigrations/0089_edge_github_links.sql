@@ -37,5 +37,9 @@ ALTER TABLE edge_sessions ADD COLUMN link_version bigint NOT NULL DEFAULT 0 CHEC
 -- +billet:end
 
 -- +billet:statement
-CREATE INDEX edge_sessions_subject_idx ON edge_sessions(issuer, subject);
+CREATE INDEX edge_sessions_subject_idx ON edge_sessions(issuer, subject, ended_at, expires_at);
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX edge_sessions_subject_created_idx ON edge_sessions(issuer, subject, created_at);
 -- +billet:end

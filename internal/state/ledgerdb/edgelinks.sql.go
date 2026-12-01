@@ -9,40 +9,49 @@ import (
 	"context"
 )
 
-const countAssertionSessionsOf = `-- name: CountAssertionSessionsOf :one
-SELECT CAST(COALESCE(SUM(CASE WHEN ended_at = '' AND expires_at > CAST($1 AS TEXT) THEN 1 ELSE 0 END), 0)
-            AS BIGINT) AS standing,
-       CAST(COALESCE(SUM(CASE WHEN created_at > CAST($2 AS TEXT) THEN 1 ELSE 0 END), 0) AS BIGINT) AS recent
+const countRecentAssertionSessionsOf = `-- name: CountRecentAssertionSessionsOf :one
+SELECT CAST(COUNT(*) AS BIGINT)
   FROM edge_sessions
- WHERE issuer = $3 AND subject = $4 AND by_assertion = 1
+ WHERE issuer = $1 AND subject = $2 AND created_at > CAST($3 AS TEXT) AND by_assertion = 1
 `
 
-type CountAssertionSessionsOfParams struct {
-	Now     string
-	Since   string
+type CountRecentAssertionSessionsOfParams struct {
 	Issuer  string
 	Subject string
+	Since   string
 }
 
-type CountAssertionSessionsOfRow struct {
-	Standing int64
-	Recent   int64
+// How many sessions a proxy's assertion made for one subject of one issuer since a
+// time, standing or not: every row is kept past its end, so the ledger bounds how
+// many one person's sign-ins write. A range of edge_sessions_subject_created_idx.
+func (q *Queries) CountRecentAssertionSessionsOf(ctx context.Context, arg CountRecentAssertionSessionsOfParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countRecentAssertionSessionsOf, arg.Issuer, arg.Subject, arg.Since)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const countStandingAssertionSessionsOf = `-- name: CountStandingAssertionSessionsOf :one
+SELECT CAST(COUNT(*) AS BIGINT)
+  FROM edge_sessions
+ WHERE issuer = $1 AND subject = $2 AND ended_at = '' AND expires_at > CAST($3 AS TEXT)
+   AND by_assertion = 1
+`
+
+type CountStandingAssertionSessionsOfParams struct {
+	Issuer  string
+	Subject string
+	Now     string
 }
 
 // How many sessions a proxy's assertion made for one subject of one issuer still
-// stand, and how many it made since a time, standing or not: a sign-in from a
-// proxy's token costs a request, so the ledger bounds both what one person's hold
-// at once and how many rows their sign-ins write, every one of which is kept.
-func (q *Queries) CountAssertionSessionsOf(ctx context.Context, arg CountAssertionSessionsOfParams) (CountAssertionSessionsOfRow, error) {
-	row := q.db.QueryRowContext(ctx, countAssertionSessionsOf,
-		arg.Now,
-		arg.Since,
-		arg.Issuer,
-		arg.Subject,
-	)
-	var i CountAssertionSessionsOfRow
-	err := row.Scan(&i.Standing, &i.Recent)
-	return i, err
+// stand: a sign-in from a proxy's token costs a request, so the ledger bounds what
+// one person's hold at once. A range of edge_sessions_subject_idx.
+func (q *Queries) CountStandingAssertionSessionsOf(ctx context.Context, arg CountStandingAssertionSessionsOfParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countStandingAssertionSessionsOf, arg.Issuer, arg.Subject, arg.Now)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
 }
 
 const deleteEdgeGitHubLink = `-- name: DeleteEdgeGitHubLink :execrows

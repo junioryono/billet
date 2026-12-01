@@ -232,7 +232,7 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	// THE PAGE AS A BROWSER SUBMITS IT: its own form's action and token, posted
 	// with the Origin a browser writes under the page's referrer policy, which must
 	// let it send one at all.
-	page := b.call(http.MethodGet, "/auth/link/github?return=/", through, nil, session)
+	page := b.call(http.MethodGet, "/auth/link/github?return=/jobs/after-link", through, nil, session)
 	form := regexp.MustCompile(`<form method="post" action="([^"]+)">\s*<input type="hidden" name="form_token" ` +
 		`value="([^"]+)">`).FindSubmatch(page.Body)
 	if page.StatusCode != http.StatusOK || form == nil || page.Header.Get("Referrer-Policy") != "same-origin" {
@@ -256,8 +256,9 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	back := b.call(http.MethodGet, "/auth/github/callback?code=a-code&state="+
 		url.QueryEscape(location.Query().Get("state")), through, nil, session,
 		cookieNamed(begin, "__Host-billet-signin"))
-	if back.StatusCode != http.StatusSeeOther {
-		t.Fatalf("the link's callback: %d %s", back.StatusCode, back.Body)
+	if back.StatusCode != http.StatusSeeOther || back.Header.Get("Location") != origin+"/jobs/after-link" {
+		t.Fatalf("the link's callback: %d to %q %s; want it sent back where the page was asked from",
+			back.StatusCode, back.Header.Get("Location"), back.Body)
 	}
 
 	who = sessionOf(t, b.call(http.MethodGet, "/api/v1/session", through, nil, session))

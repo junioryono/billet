@@ -75,13 +75,32 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 		}
 		answerWith(w, []byte(`{"access_token":"ghu_person","expires_in":28800,"token_type":"bearer"}`))
 	})
-	mux.HandleFunc("GET /user", func(w http.ResponseWriter, _ *http.Request) {
-		answerWith(w, []byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
+	// EVERY READ ABOUT THE PERSON NEEDS THE TOKEN THE EXCHANGE ISSUED, as GitHub's
+	// do: an edge that lost it, or asked with another, is refused.
+	issued := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Header.Get("Authorization") != "Bearer ghu_person" {
+			w.WriteHeader(http.StatusUnauthorized)
+			answerWith(w, []byte(`{"message":"Bad credentials"}`))
+
+			return false
+		}
+
+		return true
+	}
+	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
+		if issued(w, r) {
+			answerWith(w, []byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
+		}
 	})
-	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, _ *http.Request) {
-		answerWith(w, []byte(`{"total_count":1,"installations":[{"id":9}]}`))
+	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, r *http.Request) {
+		if issued(w, r) {
+			answerWith(w, []byte(`{"total_count":1,"installations":[{"id":9}]}`))
+		}
 	})
-	mux.HandleFunc("GET /user/installations/9/repositories", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /user/installations/9/repositories", func(w http.ResponseWriter, r *http.Request) {
+		if !issued(w, r) {
+			return
+		}
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		var list []map[string]string

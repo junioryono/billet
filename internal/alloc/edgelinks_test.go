@@ -508,3 +508,40 @@ func TestAPersonsUnlinkNeedsTheirSessionStanding(t *testing.T) {
 			removed, ended, err)
 	}
 }
+
+// A DEADLINE THAT PASSES WHILE THE LINK'S WRITES RUN rolls them back: the link is
+// judged again before its commit, against the clock then, not only on entry.
+func TestALinkWhoseDeadlinePassesMidTransactionIsRolledBack(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	if err := a.CreateEdgeSession(t.Context(), issuerSessionFor(sessionA, accessIssuer, "s-1", now)); err != nil {
+		t.Fatal(err)
+	}
+
+	asked := 0
+	a.now = func() time.Time {
+		asked++
+		if asked == 1 {
+			return now
+		}
+
+		return now.Add(time.Hour)
+	}
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA, NotAfter: now.Add(time.Minute)}); !errors.Is(err,
+		ErrLinkTooLate) {
+		t.Fatalf("a link whose deadline passed mid-transaction = %v; want ErrLinkTooLate", err)
+	}
+	if asked < 2 {
+		t.Fatalf("the clock was read %d times; the deadline was never judged again", asked)
+	}
+
+	a.now = func() time.Time { return now }
+	if _, err := a.GitHubLink(t.Context(), accessIssuer, "s-1"); !errors.Is(err, ErrNoGitHubLink) {
+		t.Errorf("after the rolled-back link, the link = %v; want none", err)
+	}
+	if s := sessionRow(t, a, sessionA); s.LinkedID != 0 || s.LinkVersion != 0 {
+		t.Errorf("the session after the rolled-back link = %+v; want it untouched", s)
+	}
+}

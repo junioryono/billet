@@ -280,6 +280,9 @@ func TestALinkThatCannotBeProvedWritesNothing(t *testing.T) {
 			if rec.Code != tc.status || codeOf(rec) != tc.code {
 				t.Errorf("%d %s; want %d %s", rec.Code, rec.Body, tc.status, tc.code)
 			}
+			if tc.status == http.StatusUnauthorized && r.grantOf(r.sessionIDOf(b)) != nil {
+				t.Error("the ledger said the session no longer stands, and its grant is still held")
+			}
 			if _, ok := r.linkOf("u-1"); ok {
 				t.Error("a link was written")
 			}

@@ -19,6 +19,10 @@ import (
 // its cookie and CSRF token, and on each later request of a session that route
 // made, where it can only refuse.
 
+// errProxyTokenOver is the cause a context carries when the proxy's token its
+// request came through expired.
+var errProxyTokenOver = errors.New("edge: the proxy's token this request came through has expired")
+
 var (
 	refuseThroughProxy = &refusal{http.StatusUnauthorized, api.CodeUnauthenticated,
 		"this session was signed in through the proxy in front of this control plane, and this request did not " +

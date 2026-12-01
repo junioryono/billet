@@ -150,11 +150,7 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 	var superseded int64
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		// JUDGED INSIDE THE WRITER, after whatever it waited for, so a request whose
-		// proxy token expired while it waited writes nothing.
-		if !l.NotAfter.IsZero() && !a.now().Before(l.NotAfter) {
-			return ErrLinkTooLate
-		}
+		at := a.now()
 
 		holder, err := state.ReadQueries(tx).ReadEdgeGitHubLinkSubject(ctx, ledgerdb.ReadEdgeGitHubLinkSubjectParams{
 			Issuer: l.Issuer, GithubID: l.GitHubID,
@@ -167,7 +163,7 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 			return ErrGitHubLinkedElsewhere
 		}
 
-		now := ts(a.now())
+		now := ts(at)
 		w := state.WriteQueries(tx)
 
 		set, err := w.SetEdgeSessionLink(ctx, ledgerdb.SetEdgeSessionLinkParams{
@@ -203,6 +199,14 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: end the sessions of %s the link superseded: %w", l.Subject, err)
+		}
+
+		// JUDGED INSIDE THE WRITER, LAST, before the commit, by a clock read after the
+		// one the writes were stamped with: a request whose proxy token expired while
+		// it waited for the writer, or while the writes ran, rolls them back, so no
+		// link is committed after its request stopped being vouched for.
+		if !l.NotAfter.IsZero() && !a.now().Before(l.NotAfter) {
+			return ErrLinkTooLate
 		}
 
 		return nil

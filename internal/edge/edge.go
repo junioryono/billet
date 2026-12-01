@@ -241,11 +241,18 @@ type Server struct {
 
 	mu   sync.Mutex
 	live map[string]*live
-	// gen counts the grants this process has ended for a session's sake (a link,
-	// an unlink, a revocation, an end), under mu: a request that read its session's
-	// row before one builds no grant from it.
-	gen uint64
-	sf  singleflight.Group
+	// gen counts what this process has invalidated for a session's or a person's
+	// sake (a link, an unlink, a revocation, an end), under mu, and invalidations
+	// names the newest of them: a request that read its session's row before one
+	// that concerns it builds no grant from it.
+	gen           uint64
+	invalidations []invalidation
+	// barred names, under mu, the sessions whose link this process could not
+	// confirm, until when: none is served again by this process, whether or not
+	// its end reached the ledger. A restart forgets them, and reads a row whose
+	// write has long since resolved.
+	barred map[string]time.Time
+	sf     singleflight.Group
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.

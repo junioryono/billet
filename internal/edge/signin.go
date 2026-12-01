@@ -396,7 +396,8 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	}
 	if errors.Is(err, ErrTooManySessions) {
 		api.WriteError(w, http.StatusTooManyRequests, api.CodeTooManySessions,
-			"you hold as many sessions as one person may; sign out of one, or wait for one to expire")
+			"you hold, or have signed in to, as many sessions as one person may at once or in an hour; sign out "+
+				"of one, or try again later")
 
 		return
 	}
@@ -514,7 +515,7 @@ func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
-	s.drop(row.ID)
+	s.ended(row.ID)
 
 	http.SetCookie(w, s.cookies.ClearSession())
 	http.SetCookie(w, s.cookies.ClearCSRF())

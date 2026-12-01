@@ -36,10 +36,12 @@
 -- a grant built from one version, never replaces it from a row read before a
 -- newer one: two reads of one session cannot otherwise be told apart in time.
 --
--- A PERSON'S SESSIONS ARE FOUND BY THEIR SUBJECT. A link, an unlink and a sign-in
--- from a proxy's assertion each count or end the standing sessions of one subject
--- of one issuer inside the ledger's single writer, so they are indexed by it
--- rather than read past every other session.
+-- A PERSON'S SESSIONS ARE FOUND BY THEIR SUBJECT, as two bounded ranges. A link,
+-- an unlink and a sign-in from a proxy's assertion each count or end the standing
+-- sessions of one subject of one issuer inside the ledger's single writer, and a
+-- sign-in also counts those made in the last hour, so each reads a range of one
+-- index (standing: ended_at empty, expires_at after now; recent: created_at after
+-- an hour ago), never every session the person ever held, which retention keeps.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
@@ -77,5 +79,9 @@ ALTER TABLE edge_sessions ADD COLUMN link_version INTEGER NOT NULL DEFAULT 0 CHE
 -- +billet:end
 
 -- +billet:statement
-CREATE INDEX edge_sessions_subject_idx ON edge_sessions(issuer, subject)
+CREATE INDEX edge_sessions_subject_idx ON edge_sessions(issuer, subject, ended_at, expires_at)
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX edge_sessions_subject_created_idx ON edge_sessions(issuer, subject, created_at)
 -- +billet:end

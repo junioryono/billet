@@ -55,14 +55,14 @@ func (r *rig) grantOf(id string) *webauth.Grant {
 	return nil
 }
 
-// holdOpen starts a request on b through token that the API holds open until
+// holdOpen starts a request on b through Ursula's token that the API holds open until
 // its context ends, and waits for it to arrive; the channel answers when it is
 // over.
-func (r *rig) holdOpen(b signedIn, token string) chan *httptest.ResponseRecorder {
+func (r *rig) holdOpen(b signedIn) chan *httptest.ResponseRecorder {
 	r.t.Helper()
 
 	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() { done <- r.do(http.MethodGet, "/api/v1/wait", both(b, token)) }()
+	go func() { done <- r.do(http.MethodGet, "/api/v1/wait", both(b, "tok-ursula")) }()
 	select {
 	case <-r.api.entered:
 	case rec := <-done:
@@ -168,30 +168,81 @@ func TestARowReadBeforeALinkBuildsNothing(t *testing.T) {
 }
 
 // A ROW READ BEFORE A REVOCATION BUILDS NOTHING: a request that read a standing
-// row and resumed after an unlink, or a revocation, this process saw through
-// (which drops the session's grant) is refused, never served from what the row
-// said before.
+// row and resumed after an unlink, or an end this process wrote, is refused,
+// never served from what the row said before, whether or not a grant was held.
 func TestARowReadBeforeARevocationBuildsNothing(t *testing.T) {
 	t.Parallel()
 
+	for name, revoke := range map[string]func(r *rig, id string){
+		"an unlink": func(r *rig, id string) {
+			if _, _, err := r.store.Unlink(r.t.Context(), accessIssuer, "u-1", id); err != nil {
+				r.t.Errorf("Unlink: %v", err)
+			}
+			r.srv.unlinked(accessIssuer, "u-1")
+		},
+		"an end": func(r *rig, id string) {
+			if _, err := r.store.End(r.t.Context(), id, EndRevoked, "root"); err != nil {
+				r.t.Errorf("End: %v", err)
+			}
+			r.srv.ended(id)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newProxyRig(t)
+			b := r.proxySignIn("tok-ursula")
+			id := r.sessionIDOf(b)
+			r.linkInLedger(id) // which leaves no grant held: the next request builds one
+
+			r.store.mu.Lock()
+			r.store.afterRead = func() { revoke(r, id) }
+			r.store.mu.Unlock()
+
+			rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula"))
+			if rec.Code != http.StatusUnauthorized || r.grantOf(id) != nil {
+				t.Errorf("a request that read the row before %s: %d %s, grant %v; want it refused, nothing held",
+					name, rec.Code, rec.Body, r.grantOf(id))
+			}
+		})
+	}
+}
+
+// AN ENDED SESSION'S COOKIE REPLAYED INVALIDATES NOTHING: requests on a session
+// that already ended, as many as arrive while another person's row is read, keep
+// no one else's grant from being built.
+func TestAnEndedSessionsCookieKeepsNoOneElseOut(t *testing.T) {
+	t.Parallel()
+
 	r := newProxyRig(t)
+	old := r.proxySignIn("tok-victor")
+	if rec := r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
+		both(old, "tok-victor")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, old.csrf)
+	}); rec.Code != http.StatusNoContent {
+		t.Fatalf("signing the old session out: %d %s", rec.Code, rec.Body)
+	}
+
 	b := r.proxySignIn("tok-ursula")
 	id := r.sessionIDOf(b)
-	r.linkInLedger(id)
+	r.srv.drop(id) // the next request builds the grant, as the first after a restart does
 
 	r.store.mu.Lock()
-	r.store.afterRead = func() {
-		if _, _, err := r.store.Unlink(t.Context(), accessIssuer, "u-1", id); err != nil {
-			t.Errorf("Unlink: %v", err)
+	r.store.onRead.hash = webauth.Secret(b.session).Hash()
+	r.store.onRead.run = func() {
+		for range 5 {
+			if rec := r.do(http.MethodGet, "/api/v1/who", both(old, "tok-victor")); rec.Code !=
+				http.StatusUnauthorized {
+				t.Errorf("a request on the ended session: %d %s", rec.Code, rec.Body)
+			}
 		}
-		r.srv.drop(id)
 	}
 	r.store.mu.Unlock()
 
-	rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula"))
-	if rec.Code != http.StatusUnauthorized || r.grantOf(id) != nil {
-		t.Errorf("a request that read the row before the unlink: %d %s, grant %v; want it refused, nothing held",
-			rec.Code, rec.Body, r.grantOf(id))
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
+		t.Errorf("a person's request while an ended session's cookie was replayed: %d %s; want it served", rec.Code,
+			rec.Body)
 	}
 }
 
@@ -209,7 +260,7 @@ func TestARenameEndsWhatTheOtherSessionsRan(t *testing.T) {
 		t.Fatalf("the person's second session before the rename is %v", who)
 	}
 
-	waiting := r.holdOpen(second, "tok-ursula")
+	waiting := r.holdOpen(second)
 	r.linkAs(r.sessionIDOf(first), GitHubLink{ID: 1001, Login: "mona"})
 	r.srv.relinked(accessIssuer, "u-1", GitHubLink{ID: 1001, Login: "mona"})
 	select {
@@ -255,7 +306,7 @@ func TestALinkWhoseWriteWasNotConfirmedEndsTheSession(t *testing.T) {
 	r := newProxyRig(t)
 	b := r.proxySignIn("tok-ursula")
 	id := r.sessionIDOf(b)
-	waiting := r.holdOpen(b, "tok-ursula")
+	waiting := r.holdOpen(b)
 
 	signin, state := r.beginLink(b)
 	r.store.mu.Lock()
@@ -281,6 +332,107 @@ func TestALinkWhoseWriteWasNotConfirmedEndsTheSession(t *testing.T) {
 	}
 	if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusUnauthorized {
 		t.Errorf("the session's next request: %d %s; want it refused", rec.Code, rec.Body)
+	}
+}
+
+// A SESSION WHOSE LINK COULD NOT BE CONFIRMED IS NOT SERVED AGAIN even when its
+// end could not be written either, and what the person's other sessions ran
+// under the account before ends with it.
+func TestAnUnconfirmedLinkWhoseEndFailedServesNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.linkInLedger(r.sessionIDOf(b))
+	other := r.proxySignIn("tok-ursula")
+	waiting := r.holdOpen(other)
+
+	signin, state := r.beginLink(b)
+	r.store.mu.Lock()
+	r.store.linkAppliedErr = errors.New("the commit's answer was lost")
+	r.store.endErr = errors.New("the ledger is away")
+	r.store.mu.Unlock()
+
+	rec := r.finishLink(b, "tok-ursula", signin, state)
+	if rec.Code != http.StatusServiceUnavailable || !cleared(rec) {
+		t.Fatalf("a link whose write and end both failed: %d %s; want 503 and the cookies cleared", rec.Code,
+			rec.Body)
+	}
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a request on the person's other session went on after a link that may have renamed it")
+	}
+
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusUnauthorized {
+		t.Errorf("the barred session's next request: %d %s; want it refused though its row stands", rec.Code,
+			rec.Body)
+	}
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(other, "tok-ursula")); rec.Code != http.StatusOK {
+		t.Errorf("the person's other session's next request: %d %s; want it rebuilt from its row", rec.Code,
+			rec.Body)
+	}
+}
+
+// A GITHUB READ CUT SHORT BY THE PROXY'S TOKEN EXPIRING is the token's expiry,
+// a 401 that keeps the session, never GitHub being away.
+func TestAGitHubReadCutShortByTheProxysTokenIsTheTokens(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.proxy.set(func(f *tokenIssuer) {
+		f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: time.Now().Add(1500 * time.Millisecond)}
+	})
+	signin, state := r.beginLink(b)
+	r.gh.mu.Lock()
+	r.gh.stall = true
+	r.gh.mu.Unlock()
+
+	rec := r.finishLink(b, "tok-brief", signin, state)
+	set := cookiesOf(rec)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "not one its issuer vouches for") ||
+		set["__Host-billet-session"] != nil {
+		t.Errorf("a callback whose GitHub read the token's expiry cut short: %d %s, cookies %v; want 401, the "+
+			"session's cookies kept", rec.Code, rec.Body, set)
+	}
+	if _, ok := r.linkOf("u-1"); ok {
+		t.Error("a link was written")
+	}
+}
+
+// AN UNLINK GIVES AUTHORITY UP, so it needs no proxy token beside the session, as
+// a sign-out needs none; another person's token still refuses it.
+func TestAnUnlinkNeedsNoProxyToken(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.linkInLedger(r.sessionIDOf(b))
+
+	victor := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+		both(b, "tok-victor")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	})
+	if victor.Code != http.StatusUnauthorized || !cleared(victor) {
+		t.Errorf("an unlink with another person's token: %d %s; want it refused and the cookies cleared",
+			victor.Code, victor.Body)
+	}
+	if _, ok := r.linkOf("u-1"); !ok {
+		t.Fatal("another person's token removed the link")
+	}
+
+	rec := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+		b.send(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("an unlink with no proxy token: %d %s; want it done", rec.Code, rec.Body)
+	}
+	if _, ok := r.linkOf("u-1"); ok {
+		t.Error("the link is still there")
 	}
 }
 
@@ -462,5 +614,27 @@ func TestAStartReusesTheBrowsersSessionAndIsBounded(t *testing.T) {
 	bounded := r.do(http.MethodGet, "/auth/oidc/access/start", through("tok-ursula"))
 	if bounded.Code != http.StatusTooManyRequests || codeOf(bounded) != "too_many_sessions" {
 		t.Errorf("a start past the bound: %d %s; want too many sessions", bounded.Code, bounded.Body)
+	}
+}
+
+// AN UNLINK ENDS WHAT EVERY SESSION OF THE PERSON WAS RUNNING, at once: a request
+// held open on another of their sessions ends with the unlink, not when a watch
+// next looks.
+func TestAnUnlinkEndsWhatEverySessionOfThePersonRan(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	first := r.proxySignIn("tok-ursula")
+	r.linkInLedger(r.sessionIDOf(first))
+	second := r.proxySignIn("tok-ursula")
+	waiting := r.holdOpen(second)
+
+	if rec := r.doForm("/auth/link/github/remove", nil, csrfOf(first)); rec.Code != http.StatusNoContent {
+		t.Fatalf("unlinking: %d %s", rec.Code, rec.Body)
+	}
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a request on another session of the person went on after the unlink")
 	}
 }

@@ -313,6 +313,9 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 
 		return nil, "", time.Time{}, refuseNoSession, false
 	}
+	if s.isBarred(row.ID, now) {
+		return nil, "", time.Time{}, refuseSignInAgain, false
+	}
 
 	l, ok, stale := s.liveFor(&row, gen)
 	switch {
@@ -346,13 +349,119 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 	return l.grant, row.CSRFHash, until, nil, false
 }
 
-// generation is how many times this process has ended grants for a session's
-// sake.
+// generation is how many invalidations this process has recorded.
 func (s *Server) generation() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return s.gen
+}
+
+// invalidation is one thing this process ended for a session's sake, or for a
+// person's: a request that read a row of that session, or of that person, before
+// it builds no grant from the row.
+type invalidation struct {
+	gen     uint64
+	id      string
+	subject string
+}
+
+// invalidationsKept bounds the invalidations named; a request that read its row
+// before the oldest kept is treated as concerned by one, which only reads it again.
+const invalidationsKept = 1024
+
+// subjectKey names one subject of one issuer among the invalidations.
+func subjectKey(issuer, subject string) string {
+	return issuer + "\x00" + subject
+}
+
+// invalidate records an invalidation of session id or of subject (a subjectKey),
+// under s.mu.
+//
+// ONLY WHAT ENDED SOMETHING IS RECORDED, never a request's own cleanup of a row
+// that already ended: the generation is shared, and a cookie of an ended session
+// replayed at request rate would otherwise keep every other session's grant from
+// being built (each such request reading its row again, then giving up).
+func (s *Server) invalidate(id, subject string) {
+	s.gen++
+	s.invalidations = append(s.invalidations, invalidation{gen: s.gen, id: id, subject: subject})
+	if len(s.invalidations) > 2*invalidationsKept {
+		s.invalidations = append([]invalidation(nil), s.invalidations[len(s.invalidations)-invalidationsKept:]...)
+	}
+}
+
+// invalidatedSince says, under s.mu, whether an invalidation recorded after gen
+// concerns the session of row or its subject.
+func (s *Server) invalidatedSince(gen uint64, row *Session) bool {
+	if s.gen == gen {
+		return false
+	}
+	if len(s.invalidations) == 0 || s.invalidations[0].gen > gen+1 {
+		return true
+	}
+
+	key := subjectKey(row.Issuer, row.Subject)
+	for i := len(s.invalidations) - 1; i >= 0 && s.invalidations[i].gen > gen; i-- {
+		if e := s.invalidations[i]; e.id == row.ID || e.subject == key {
+			return true
+		}
+	}
+
+	return false
+}
+
+// bar keeps this process from serving session id again before until, and
+// forgets the bars that have run out.
+func (s *Server) bar(id string, until time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.opts.Now()
+	if s.barred == nil {
+		s.barred = make(map[string]time.Time)
+	}
+	for k, t := range s.barred {
+		if !t.After(now) {
+			delete(s.barred, k)
+		}
+	}
+	s.barred[id] = until
+}
+
+// isBarred says whether session id is barred at now.
+func (s *Server) isBarred(id string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t, ok := s.barred[id]
+
+	return ok && t.After(now)
+}
+
+// endGrants ends, outside s.mu, the grants taken from the live map under it.
+func endGrants(ending []*live) {
+	for _, l := range ending {
+		l.mu.Lock()
+		l.grant.End()
+		l.mu.Unlock()
+	}
+}
+
+// heldFor takes from the live map, under s.mu, every grant of an issuer's
+// subject that keep does not keep, each read under its own lock.
+func (s *Server) heldFor(issuer, subject string, keep func(webauth.Principal) bool) []*live {
+	var ending []*live
+	for id, l := range s.live {
+		l.mu.Lock()
+		p := l.grant.Principal
+		l.mu.Unlock()
+		if p.Kind == webauth.KindOIDC && p.Issuer == issuer && p.Subject == subject && !keep(p) {
+			ending = append(ending, l)
+			delete(s.live, id)
+		}
+	}
+
+	return ending
 }
 
 // relinked ends every grant this process holds for one subject of one issuer
@@ -365,22 +474,23 @@ func (s *Server) relinked(issuer, subject string, now GitHubLink) {
 	want := webauth.Principal{LinkedID: strconv.FormatInt(now.ID, 10), LinkedLogin: now.Login}
 
 	s.mu.Lock()
-	s.gen++
-	var ending []*live
-	for id, l := range s.live {
-		p := l.grant.Principal
-		if p.Kind == webauth.KindOIDC && p.Issuer == issuer && p.Subject == subject && !sameGitHub(p, want) {
-			ending = append(ending, l)
-			delete(s.live, id)
-		}
-	}
+	s.invalidate("", subjectKey(issuer, subject))
+	ending := s.heldFor(issuer, subject, func(p webauth.Principal) bool { return sameGitHub(p, want) })
 	s.mu.Unlock()
 
-	for _, l := range ending {
-		l.mu.Lock()
-		l.grant.End()
-		l.mu.Unlock()
-	}
+	endGrants(ending)
+}
+
+// unlinked ends every grant this process holds for one subject of one issuer,
+// whose link was removed and every session with it, and records it, so a request
+// that read a row of theirs before builds nothing from it.
+func (s *Server) unlinked(issuer, subject string) {
+	s.mu.Lock()
+	s.invalidate("", subjectKey(issuer, subject))
+	ending := s.heldFor(issuer, subject, func(webauth.Principal) bool { return false })
+	s.mu.Unlock()
+
+	endGrants(ending)
 }
 
 // liveFor is the live entry for a standing session. An issuer's session is
@@ -403,7 +513,7 @@ func (s *Server) liveFor(row *Session, gen uint64) (*live, bool, bool) {
 	defer s.mu.Unlock()
 
 	issuer, known := s.issuerNamed(row.Issuer)
-	movedOn := row.Kind == webauth.KindOIDC && s.gen != gen
+	movedOn := row.Kind == webauth.KindOIDC && s.invalidatedSince(gen, row)
 
 	if l, ok := s.live[row.ID]; ok {
 		l.mu.Lock()
@@ -660,21 +770,39 @@ func (s *Server) revoke(ctx context.Context, row *Session, by string) {
 	if _, err := s.opts.Store.End(ctx, row.ID, EndRevoked, by); err != nil {
 		s.opts.Log.Warn("a session could not be ended in the ledger", "session", row.ID, "error", err)
 	}
-	s.drop(row.ID)
+	s.ended(row.ID)
 }
 
-// drop ends the grant this process holds for a session and forgets it.
+// drop ends the grant this process holds for a session that ended and forgets
+// it, recording an invalidation only when there was one to end: a request's
+// cleanup of a row it found ended, and the watch seeing again an end it already
+// saw, invalidate nothing.
 func (s *Server) drop(id string) {
 	s.mu.Lock()
-	s.gen++
+	l, ok := s.live[id]
+	if ok {
+		s.invalidate(id, "")
+		delete(s.live, id)
+	}
+	s.mu.Unlock()
+
+	if ok {
+		endGrants([]*live{l})
+	}
+}
+
+// ended is drop for an end this process wrote itself (a sign-out, a revocation,
+// a link it could not confirm), recorded whether or not a grant was held, so a
+// request that read the session's row before the end builds nothing from it.
+func (s *Server) ended(id string) {
+	s.mu.Lock()
+	s.invalidate(id, "")
 	l, ok := s.live[id]
 	delete(s.live, id)
 	s.mu.Unlock()
 
 	if ok {
-		l.mu.Lock()
-		l.grant.End()
-		l.mu.Unlock()
+		endGrants([]*live{l})
 	}
 }
 

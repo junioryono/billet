@@ -66,16 +66,22 @@ UPDATE edge_sessions
  WHERE issuer = @issuer AND subject = @subject AND linked_id = CAST(@linked_id AS BIGINT)
    AND linked_login <> CAST(@linked_login AS TEXT) AND ended_at = '' AND expires_at > CAST(@now AS TEXT);
 
--- name: CountAssertionSessionsOf :one
+-- name: CountStandingAssertionSessionsOf :one
 -- How many sessions a proxy's assertion made for one subject of one issuer still
--- stand, and how many it made since a time, standing or not: a sign-in from a
--- proxy's token costs a request, so the ledger bounds both what one person's hold
--- at once and how many rows their sign-ins write, every one of which is kept.
-SELECT CAST(COALESCE(SUM(CASE WHEN ended_at = '' AND expires_at > CAST(@now AS TEXT) THEN 1 ELSE 0 END), 0)
-            AS BIGINT) AS standing,
-       CAST(COALESCE(SUM(CASE WHEN created_at > CAST(@since AS TEXT) THEN 1 ELSE 0 END), 0) AS BIGINT) AS recent
+-- stand: a sign-in from a proxy's token costs a request, so the ledger bounds what
+-- one person's hold at once. A range of edge_sessions_subject_idx.
+SELECT CAST(COUNT(*) AS BIGINT)
   FROM edge_sessions
- WHERE issuer = @issuer AND subject = @subject AND by_assertion = 1;
+ WHERE issuer = @issuer AND subject = @subject AND ended_at = '' AND expires_at > CAST(@now AS TEXT)
+   AND by_assertion = 1;
+
+-- name: CountRecentAssertionSessionsOf :one
+-- How many sessions a proxy's assertion made for one subject of one issuer since a
+-- time, standing or not: every row is kept past its end, so the ledger bounds how
+-- many one person's sign-ins write. A range of edge_sessions_subject_created_idx.
+SELECT CAST(COUNT(*) AS BIGINT)
+  FROM edge_sessions
+ WHERE issuer = @issuer AND subject = @subject AND created_at > CAST(@since AS TEXT) AND by_assertion = 1;
 
 -- name: EndStandingEdgeSessionsOf :execrows
 -- Ends every session of one subject of one issuer standing at @ended_at: an

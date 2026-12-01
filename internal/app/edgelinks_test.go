@@ -45,8 +45,22 @@ func TestTheEdgesStoreTranslatesTheLedgersLinkAnswers(t *testing.T) {
 
 	octocat := edge.GitHubLink{ID: 1001, Login: "octocat"}
 	if _, err := store.Link(t.Context(), edge.NewLink{Issuer: issuer, Subject: "u-1", GitHub: octocat,
+		SessionID: ursula, NotAfter: time.Now().Add(-time.Minute)}); !errors.Is(err, edge.ErrLinkTooLate) {
+		t.Errorf("a link past its request's deadline = %v; want edge.ErrLinkTooLate (a 401 that keeps the session, "+
+			"never the unconfirmed path that ends it)", err)
+	}
+	if _, err := store.Link(t.Context(), edge.NewLink{Issuer: issuer, Subject: "u-1", GitHub: octocat,
 		SessionID: ursula}); err != nil {
 		t.Fatalf("Link: %v", err)
+	}
+
+	sumOf := func(id string) string {
+		sum := sha256.Sum256([]byte("token-" + id))
+
+		return hex.EncodeToString(sum[:])
+	}
+	if row, err := store.Read(t.Context(), sumOf(ursula)); err != nil || row.Linked != octocat || row.LinkVersion != 1 {
+		t.Errorf("the linking session's row = %+v, %v; want it carrying octocat at link version 1", row, err)
 	}
 
 	if _, err := store.Link(t.Context(), edge.NewLink{Issuer: issuer, Subject: "u-2", GitHub: octocat,

@@ -63,9 +63,17 @@ type memStore struct {
 	// afterRead, when set, runs once as the next read of a session returns: what
 	// lands between a request reading its row and building its grant.
 	afterRead func()
+	// onRead, when set, runs as every read of the session whose token hash it names
+	// returns.
+	onRead struct {
+		hash string
+		run  func()
+	}
 	// linkAppliedErr, when set, is answered by a link after it was applied, as a
 	// commit whose answer was lost is.
 	linkAppliedErr error
+	// endErr, when set, is answered by every End.
+	endErr error
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -206,10 +214,14 @@ func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 	}
 	after := m.afterRead
 	m.afterRead = nil
+	every := m.onRead
 	m.mu.Unlock()
 
 	if after != nil {
 		after()
+	}
+	if every.run != nil && every.hash == hash {
+		every.run()
 	}
 	if !ok {
 		return Session{}, ErrNoSession
@@ -221,6 +233,9 @@ func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.endErr != nil {
+		return false, m.endErr
+	}
 	s, ok := m.byID[id]
 	if !ok || !s.EndedAt.IsZero() {
 		return false, nil
@@ -302,6 +317,9 @@ type fakeGitHub struct {
 	gate     chan struct{}
 	// listing, when set, is told each time a listing reaches the gate.
 	listing chan struct{}
+	// stall makes VisibleRepositories wait for its caller's context to end, and
+	// answer what ended it.
+	stall bool
 }
 
 func (f *fakeGitHub) AuthorizeURL(redirect, state, challenge string) string {
@@ -369,10 +387,15 @@ func (f *fakeGitHub) User(context.Context, github.UserToken) (github.SignInUser,
 
 // VisibleRepositories answers for the current access token alone, after the
 // gate opens when one is set.
-func (f *fakeGitHub) VisibleRepositories(_ context.Context, t github.UserToken) ([]string, error) {
+func (f *fakeGitHub) VisibleRepositories(ctx context.Context, t github.UserToken) ([]string, error) {
 	f.mu.Lock()
-	gate, listing := f.gate, f.listing
+	gate, listing, stall := f.gate, f.listing, f.stall
 	f.mu.Unlock()
+	if stall {
+		<-ctx.Done()
+
+		return nil, fmt.Errorf("%w: %w", github.ErrSignInAgain, ctx.Err())
+	}
 	if gate != nil {
 		if listing != nil {
 			listing <- struct{}{}
