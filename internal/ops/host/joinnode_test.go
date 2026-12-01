@@ -69,11 +69,11 @@ func stageJoin(t *testing.T, f *joinFakes) string {
 	cellar := filepath.Join(dir, "Cellar")
 	softnetFile := filepath.Join(cellar, "softnet", "0.23.0", "bin", "softnet")
 	mustOK(t, os.MkdirAll(filepath.Dir(softnetFile), 0o755))
-	mustOK(t, os.WriteFile(softnetFile, []byte("#!/bin/sh\n"), 0o755))
+	mustOK(t, forkSafeWriteFile(softnetFile, []byte("#!/bin/sh\n"), 0o755))
 	bin := filepath.Join(dir, "bin")
 	mustOK(t, os.MkdirAll(bin, 0o755))
 	mustOK(t, os.Symlink(softnetFile, filepath.Join(bin, "softnet")))
-	mustOK(t, os.WriteFile(filepath.Join(bin, "tart"), nil, 0o755))
+	mustOK(t, forkSafeWriteFile(filepath.Join(bin, "tart"), nil, 0o755))
 
 	owned := filepath.Join(dir, "usr-local-bin")
 	mustOK(t, os.Mkdir(owned, 0o755))

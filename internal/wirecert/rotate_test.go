@@ -38,6 +38,11 @@ func TestAtomicWriteSetsTheModeOnAnExistingFile(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "bundle.pem")
 
 			if tc.existed != 0 {
+				if tc.existed&0o111 != 0 {
+					t.Fatalf("seed mode %#o is executable, and no bundle is", tc.existed)
+				}
+
+				//billet:ignore forksafe // the mode is refused above when it has an execute bit, so this writes data only
 				if err := os.WriteFile(path, []byte("old"), tc.existed); err != nil {
 					t.Fatalf("seed: %v", err)
 				}

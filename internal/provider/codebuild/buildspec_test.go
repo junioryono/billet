@@ -673,7 +673,7 @@ func payloadTarball(t *testing.T, dir string) (string, string) {
 		t.Fatalf("create the payload dir: %v", err)
 	}
 
-	if err := os.WriteFile(filepath.Join(payload, "run.sh"),
+	if err := forkSafeWriteFile(filepath.Join(payload, "run.sh"),
 		[]byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
 		t.Fatalf("write the payload runner: %v", err)
 	}
@@ -1588,7 +1588,7 @@ func TestALostRunnerDirectoryFailsRatherThanRunningWhateverIsToHand(t *testing.T
 	ran := filepath.Join(dir, "decoy-ran")
 
 	// The wrong `run.sh` — the one a build that lost its variable would find.
-	if err := os.WriteFile(filepath.Join(dir, "run.sh"),
+	if err := forkSafeWriteFile(filepath.Join(dir, "run.sh"),
 		[]byte("#!/bin/sh\necho decoy > "+shellSingleQuote(ran)+"\nexit 0\n"), 0o700); err != nil {
 		t.Fatalf("write the decoy: %v", err)
 	}

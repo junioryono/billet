@@ -44,7 +44,7 @@ func TestTheAgentReadsNothingPerLeaseUntilItsHoldIsReleased(t *testing.T) {
 			calls := filepath.Join(dir, "calls")
 			billet := filepath.Join(dir, "billet")
 
-			if err := os.WriteFile(billet, []byte("#!/bin/bash\necho \"billet $*\" >>\""+calls+
+			if err := forkSafeWriteFile(billet, []byte("#!/bin/bash\necho \"billet $*\" >>\""+calls+
 				"\"\nexit \"$HOLD_EXIT\"\n"), 0o755); err != nil {
 				t.Fatal(err)
 			}

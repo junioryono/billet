@@ -204,7 +204,7 @@ func TestTheMarkIsLoweredBeforeTheCandidateIsProbed(t *testing.T) {
 	// THE STAND-IN ANSWERS THE USAGE QUESTION TOO, and records it as its own step,
 	// because the probe now asks a server or node candidate which protocol it
 	// speaks before running it; the lowering has to precede both.
-	if err := os.WriteFile(installedBinary, []byte("#!/bin/sh\n"+
+	if err := forkSafeWriteFile(installedBinary, []byte("#!/bin/sh\n"+
 		"if [ \"$2\" = -h ]; then printf 'usage %s\\n' \"$1\" >> "+record+
 		"; echo '  -upgrade-probe-hold'; exit 0; fi\n"+
 		"printf 'candidate %s\\n' \"$1\" >> "+record+"\n"), 0o755); err != nil {

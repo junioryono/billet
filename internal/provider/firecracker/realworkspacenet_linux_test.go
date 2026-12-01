@@ -572,7 +572,7 @@ func realWorkspaceProvider(t *testing.T, host *egress.Host) *Provider {
 	base := t.TempDir()
 	bin := filepath.Join(base, "firecracker-v1.16.1")
 
-	if err := os.WriteFile(bin, []byte("#!/bin/true\n"), 0o755); err != nil {
+	if err := forkSafeWriteFile(bin, []byte("#!/bin/true\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 

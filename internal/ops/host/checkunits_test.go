@@ -18,7 +18,7 @@ func fakeSystemctl(t *testing.T, out string, status int) string {
 	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + argsFile + "\nprintf '" + strings.ReplaceAll(out, "\n", `\n`) +
 		"'\nexit " + string(rune('0'+status)) + "\n"
 
-	if err := os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0o755); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
 

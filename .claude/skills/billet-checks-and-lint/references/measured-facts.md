@@ -12,4 +12,5 @@ Part of the `billet-checks-and-lint` skill: what was measured, dated where it wa
 - `wsl_v5`: 5882 findings on this tree. Rejected.
 - `ledgerwriters`: zero violations at introduction.
 - `parallelshared`: zero helpers on this tree make a `T` parallel, zero take more than one.
+- `forksafe` (#995): its first run on main (2026-12-01) reported 48 writes on linux/amd64, 11 of them with a mode it could not read, where the issue's grep had found 29; zero after the conversions, on all 72 packages whose tests write a file or mention `syscall.ForkLock`, for darwin/arm64 and linux/amd64.
 - Pins: golangci-lint v2.12.2, goreleaser v2.17.1, sqlc v1.31.1, tflint v0.64.0, trivy v0.74.0 (`GOEXPERIMENT=jsonv2` is required to install trivy, measured against Go 1.26).

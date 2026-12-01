@@ -79,6 +79,10 @@ jobs:
         run: scripts/ci-scope.sh >>"$GITHUB_OUTPUT"
   test:
     runs-on: billet-16vcpu-ubuntu-2404
+    # id-token only for the coverage upload's OIDC proof (the Codecov step below).
+    permissions:
+      contents: read
+      id-token: write
     # THIS JOB RUNS THE SUITE TWICE AND TALKS TO TWO REAL SERVICES, so it is the
     # one job whose runtime is not mostly Go. `-race -covermode=atomic` over the
     # whole tree, against a real Docker daemon for internal/e2e and a real
@@ -340,12 +344,22 @@ jobs:
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -1
 
+      # THE UPLOAD PROVES ITSELF WITH THIS RUN'S OIDC TOKEN, NOT A STORED SECRET.
+      # Codecov accepts GitHub's token for the repository it names, so there is no
+      # upload token to keep, rotate or leak, and none to lose when the repository
+      # moves (on 2026-12-01 every upload failed "Token required" after the move to
+      # billet-dev, until this). The token cannot pass for a release signer: billet
+      # verifies a release's certificate against release.yml's and guest-image.yml's
+      # own paths, never this workflow's, and the AWS roles trust only the
+      # acceptance environment's subject, which this job does not declare.
+      # disable_search: only coverage.out is a coverage report; the search also
+      # picked up a JUnit fixture under internal/guestagent/testdata.
       - uses: codecov/codecov-action@v7
         with:
           files: coverage.out
+          disable_search: true
+          use_oidc: true
           fail_ci_if_error: false
-        env:
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
   # THE DATABASE-BACKED SUITES, AS THEIR OWN JOB. THE POSTGRESQL BACKEND IS
   # TESTED AGAINST A REAL SERVER OR NOT AT ALL: every fact internal/state pins

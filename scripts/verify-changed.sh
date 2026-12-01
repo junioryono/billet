@@ -31,7 +31,11 @@
 #     platform, with --allow-serial-runners because its lock is machine-wide and
 #     a second run without it fails rather than waits. Packages, never files: a
 #     single file is type-checked without the rest of its package (22 bogus
-#     `undefined` errors on one file, measured 2026-10-15).
+#     `undefined` errors on one file, measured 2026-10-15);
+#   - billetlint's forksafe on the same packages, for darwin/arm64 and
+#     linux/amd64 as lint-custom.sh does, built from this checkout's tools/lint
+#     through Go's build cache: every session admin-merges, and a bare executable
+#     write in a test is a flake nothing else here would name.
 # A changed docs/ file runs scripts/gates/docs.sh when sphinx-build is on PATH (15 s and
 # 150 MB, measured 2026-10-15) and otherwise says CI's docs job runs it. A
 # changed .tf file runs `terraform fmt -check` on it when terraform is on PATH
@@ -64,11 +68,19 @@ if ! base=$(git merge-base "$base_ref" HEAD 2>/dev/null); then
 	cannot_tell "no merge base between $base_ref and HEAD; run \`git fetch origin main\`, or name the base in VERIFY_BASE"
 fi
 
-if ! list=$(mktemp "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
-	cannot_tell "could not make a temporary file"
+# ONE PRIVATE DIRECTORY for the run's files, so no name in it is one another
+# process could claim first. ABSOLUTE, because billetlint is built from inside
+# tools/lint: a relative TMPDIR would put the binary in the checkout, where the
+# trap below never looks.
+if ! work=$(mktemp -d "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
+	cannot_tell "could not make a temporary directory"
 fi
-sorted=$list.sorted
-trap 'rm -f "$list" "$sorted"' EXIT
+trap 'rm -rf "$work"' EXIT
+if ! work=$(CDPATH='' cd -- "$work" && pwd -P); then
+	cannot_tell "could not resolve the temporary directory"
+fi
+list=$work/changed
+sorted=$work/changed.sorted
 
 # --no-renames lists both sides of a rename, so a file moved out of a package
 # still selects the package it left.
@@ -148,6 +160,42 @@ module_of() {
 		[ "$d" = . ] && return 1
 		d=$(dirname "$d")
 	done
+}
+
+# billetlint_binary builds billetlint from this checkout's tools/lint into the
+# run's own directory and prints its path, and only its path: everything it says
+# goes to stderr.
+#
+# EVERY RUN, THROUGH GO'S BUILD CACHE. That cache keys a build by every input it
+# reads (sources, the toolchain, GOFLAGS), so an unchanged analyzer is a link of
+# about two seconds (measured 2026-12-01) and an edited one, committed or not, is
+# never answered with a stale binary. A cache of our own keyed by a hash of the
+# file list missed inputs four ways in review. Built for this host, whatever
+# GOOS the caller exported, and from tools/lint by its absolute path, never
+# through CDPATH.
+billetlint_binary() {
+	if [ ! -f "$root/tools/lint/go.mod" ]; then
+		say "tools/lint/go.mod is missing, so billetlint cannot be built" >&2
+		return 1
+	fi
+
+	# FOR THIS HOST BY NAME: unsetting GOOS would still leave one `go env -w`
+	# saved. TMPDIR is the run's own, absolute, since a relative one breaks once
+	# the build is inside tools/lint.
+	local host
+	if ! host=$(go env GOHOSTOS GOHOSTARCH) || [ -z "$host" ]; then
+		say "could not read this host's GOOS and GOARCH from go env" >&2
+		return 1
+	fi
+
+	say "building billetlint from tools/lint" >&2
+	if ! (CDPATH='' cd -- "$root/tools/lint" &&
+		GOOS=${host%%$'\n'*} GOARCH=${host#*$'\n'} TMPDIR=$work \
+			go build -o "$work/billetlint" ./cmd/billetlint) >&2; then
+		return 1
+	fi
+
+	printf '%s' "$work/billetlint"
 }
 
 go_files=()
@@ -322,6 +370,18 @@ for m in ${modules[@]+"${modules[@]}"}; do
 			say "golangci-lint is not installed; scripts/gates/tools.sh installs the pinned version"
 			fail "golangci-lint (not installed)"
 		fi
+
+		# billetlint's forksafe, for both platforms CI lints, because a test that
+		# writes an executable bare is a flake on a later push and nothing here
+		# would say so; the whole tree is lint-custom's, in CI.
+		if billetlint=$(billetlint_binary); then
+			for target in darwin/arm64 linux/amd64; do
+				run "billetlint forksafe $target" env GOOS="${target%/*}" GOARCH="${target#*/}" \
+					"$billetlint" -forksafe "${pkgs[@]}"
+			done
+		else
+			fail "billetlint (could not build tools/lint)"
+		fi
 	fi
 done
 
@@ -351,7 +411,7 @@ if [ "${#tf_files[@]}" -gt 0 ]; then
 	fi
 fi
 
-say "not run here, run by CI on every push: the race suite with coverage, the linux lint pass, billetlint, the cross builds, PostgreSQL and the rehearsals"
+say "not run here, run by CI on every push: the race suite with coverage, the linux lint pass, billetlint over the whole tree, the cross builds, PostgreSQL and the rehearsals"
 
 if [ "${#failed[@]}" -gt 0 ]; then
 	say "FAILED: ${failed[*]}"
