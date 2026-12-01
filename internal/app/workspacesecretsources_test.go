@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -504,12 +505,49 @@ func TestASyncThatCouldNotSetUpRecordsNothing(t *testing.T) {
 		t.Fatalf("the first sync: %v", err)
 	}
 
+	// WHAT A RECORDED SYNC WOULD MOVE: the source's revision and the audit.
+	before, err := a.WorkspaceSecretSource(t.Context(), src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	events, err := a.SecretEvents(t.Context(), &secretScope, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unmoved := func(what string) {
+		t.Helper()
+
+		after, err := a.WorkspaceSecretSource(t.Context(), src.ID)
+		if err != nil || after.Revision != before.Revision || after.SyncState != before.SyncState {
+			t.Errorf("%s moved the source: %+v, %v; it was %+v", what, after, err, before)
+		}
+
+		if now, err := a.SecretEvents(t.Context(), &secretScope, 100); err != nil || len(now) != len(events) {
+			t.Errorf("%s recorded %d events, %v", what, len(now)-len(events), err)
+		}
+	}
+
+	// A RUNNER WHOSE TIME RUNS OUT BEFORE OP STARTS, the sync's own context still live.
+	late := onepassword.Runner{Path: op, Max: workspacesecret.MaxFileValue, Timeout: time.Nanosecond}
+
+	if _, err := SyncSecretSource(t.Context(), a, ring, late, src.ID, "test"); !errors.Is(err,
+		onepassword.ErrOpNotRun) || errors.Is(err, ErrSyncFailed) {
+		t.Errorf("a sync whose read's time ran out before op started: %v, want ErrOpNotRun and nothing recorded",
+			err)
+	}
+
+	unmoved("a read whose time ran out before op started")
+
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "absent"))
 
 	if _, err := SyncSecretSource(t.Context(), a, ring, runner, src.ID, "test"); !errors.Is(err,
 		onepassword.ErrOpNotRun) || errors.Is(err, ErrSyncFailed) {
 		t.Fatalf("a sync whose read could not set up: %v, want ErrOpNotRun and nothing recorded", err)
 	}
+
+	unmoved("a read that could not set up")
 
 	if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != alloc.SecretCurrent {
 		t.Errorf("the value after a read that never ran: %+v, %v; want current", back, err)

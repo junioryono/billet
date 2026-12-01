@@ -269,8 +269,9 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 		return nil, err
 	}
 
+	// A READ WHOSE TIME RAN OUT BEFORE OP STARTED NEVER ASKED 1PASSWORD.
 	if ctx.Err() != nil {
-		return nil, ErrUnread
+		return nil, ErrOpNotRun
 	}
 
 	home, err := newHome()
@@ -575,37 +576,36 @@ func (b *bounded) clear() {
 	b.buf.Reset()
 }
 
-// checkOp refuses an op another user could have replaced: following its links, the
-// file and every directory above it, as given and as resolved, must be owned by root
-// or by this process's user and writable by no other, a directory writable by others
-// only when it is sticky (as /tmp is), where no other user can rename an entry it
-// does not own. Anything it cannot read is refused.
+// checkOp refuses an op another user could have replaced, answering the path to run:
+// the one its links resolve to, every entry of which, the file and each directory
+// above it, is read without following anything and must be no link, owned by root
+// or by this process's user, and writable by no other user, a directory writable by
+// others only when sticky (as /tmp is), where no other user can rename an entry it
+// does not own. No other user then owns, or can replace, any entry on that path, so
+// starting it reaches the file that was checked; the link it was named by is never
+// followed again. Anything it cannot read is refused.
 //
-// It answers the path its links resolved to, every directory of which it checked,
-// so no other user can change what that path names: the path to run. macOS's ACLs
-// are not read (they are not readable without cgo), so a write an administrator
-// granted another user by an ACL is not seen.
+// macOS's ACLs are not read (they are not readable without cgo), so a write an
+// administrator granted another user by an ACL is not seen.
 func checkOp(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
+	if err != nil || !filepath.IsAbs(resolved) {
 		return "", ErrUntrustedOp
 	}
 
-	fi, err := os.Stat(resolved)
+	fi, err := os.Lstat(resolved)
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) {
 		return "", ErrUntrustedOp
 	}
 
-	for _, p := range []string{path, resolved} {
-		for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
-			di, err := os.Stat(dir)
-			if err != nil || !di.IsDir() || !trustedEntry(di, true) {
-				return "", ErrUntrustedOp
-			}
+	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
+		di, err := os.Lstat(dir)
+		if err != nil || !di.IsDir() || !trustedEntry(di, true) {
+			return "", ErrUntrustedOp
+		}
 
-			if dir == filepath.Dir(dir) {
-				break
-			}
+		if dir == filepath.Dir(dir) {
+			break
 		}
 	}
 

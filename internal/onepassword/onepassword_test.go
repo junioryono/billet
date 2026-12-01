@@ -661,10 +661,10 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 	}
 
 	for name, op := range map[string]string{
-		"in a directory others can write":        inWritable,
-		"not executable":                         notExecutable,
-		"a link in a directory others can write": link,
-		"absent":                                 filepath.Join(dir, "none"),
+		"in a directory others can write": inWritable,
+		"not executable":                  notExecutable,
+
+		"absent": filepath.Join(dir, "none"),
 	} {
 		if got, err := (Runner{Path: op, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) ||
 			got != nil {
