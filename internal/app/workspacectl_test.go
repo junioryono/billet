@@ -213,7 +213,7 @@ func controllerWith(
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
 		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionRestoreBarrier, WireVersion: nodeapi.VersionRestoreBarrier,
-		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore,
+		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
 		t.Fatalf("RegisterNode: %v", err)

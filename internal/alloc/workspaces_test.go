@@ -40,6 +40,7 @@ func newWorkspaceAllocator(t *testing.T, opts ...Option) (*Allocator, int64) {
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
 	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+	reg.SuspendsWorkspaces = true
 
 	epoch, err := a.RegisterNode(t.Context(), reg)
 	if err != nil {
@@ -285,6 +286,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
 		reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+		reg.SuspendsWorkspaces = true
 
 		if _, err := a.RegisterNode(t.Context(), reg); err != nil {
 			t.Fatalf("RegisterNode: %v", err)
@@ -337,6 +339,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
 		reg.WireMax, reg.WireVersion = WorkspaceWireVersion-1, WorkspaceWireVersion-1
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+		reg.SuspendsWorkspaces = true
 
 		next, err := a.RegisterNode(t.Context(), reg)
 		if err != nil {
@@ -379,6 +382,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		other.VCPU, other.Memory = 8, 16*config.GiB
 		other.WireMax, other.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
+		other.SuspendsWorkspaces = true
 
 		otherEpoch, err := a.RegisterNode(ctx, other)
 		if err != nil {
@@ -411,6 +415,125 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 			t.Fatalf("the shared golden's workspace went to %q, want ws-other", c.Node)
 		}
 	})
+}
+
+// NOTHING IS SUSPENDED, FORKED OR RESUMED ON A HOST THAT DID NOT SAY IT SUSPENDS (#1070):
+// a suspend request, a fork and a generation are refused before anything is recorded,
+// so nothing is left that a destroy cannot discard, and a resume is placed nowhere.
+func TestNothingIsSuspendedForkedOrResumedOnAHostThatCannot(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := runningWorkspace(t, a, g, "plain")
+
+	// THE SUSPEND IS RECORDED WHILE THE HOST SAID IT SUSPENDS, then the host registers
+	// again saying it does not.
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+	next, err := a.RegisterNode(ctx, reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, next, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, err := a.BeginSuspend(ctx, ws.ID, ws.Epoch); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("BeginSuspend on a host that does not suspend = %v, want ErrWorkspaceRefused", err)
+	}
+
+	if after := wsOf(t, a, ws.ID); after.State != workspace.StateRunning || after.Epoch != ws.Epoch {
+		t.Errorf("a refused suspend moved the workspace to %s at epoch %d", after.State, after.Epoch)
+	}
+
+	// A SECOND WORKSPACE: its suspend request and its fork are refused outright.
+	other, _ := runningWorkspace(t, a, g, "other")
+
+	if err := a.RequestWorkspace(ctx, other.ID, workspace.RequestSuspend, "octocat"); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Errorf("a suspend request on a host that does not suspend = %v, want ErrWorkspaceRefused", err)
+	}
+
+	if back := wsOf(t, a, other.ID); back.Request != workspace.RequestNone {
+		t.Errorf("a refused suspend request was recorded: %q", back.Request)
+	}
+
+	before, err := a.Workspaces(ctx, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := a.ForkWorkspace(ctx, other.ID, "forked", "", "test", 0, octocatOnTest); !errors.Is(err,
+		ErrWorkspaceRefused) {
+		t.Errorf("a fork of a workspace on a host that does not take views = %v, want ErrWorkspaceRefused", err)
+	}
+
+	if after, err := a.Workspaces(ctx, true, 0); err != nil || len(after) != len(before) {
+		t.Errorf("a refused fork recorded a workspace: %d before, %d after (%v)", len(before), len(after), err)
+	}
+}
+
+// A FORK IS PLACED ONLY WHERE ITS COPY CAN BE MADE (#1070): with its source's host full,
+// a host with room that does not say it suspends is not given it.
+func TestAForkIsPlacedOnlyWhereItsCopyCanBeMade(t *testing.T) {
+	ctx := t.Context()
+
+	a := newBareAllocator(t, Limits{MaxVCPU: 16, MaxMemory: 32 * config.GiB},
+		[]config.Tier{tier("small", 2, 4*config.GiB)})
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+	reg.SuspendsWorkspaces = true
+
+	epoch, err := a.RegisterNode(ctx, reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	g := publishedGolden(t, a, epoch)
+
+	if err := a.MarkGoldenShared(ctx, g.ID); err != nil {
+		t.Fatalf("MarkGoldenShared: %v", err)
+	}
+
+	// THE SOURCE'S HOST FULL: four workspaces of two vCPU on its eight.
+	source, _ := runningWorkspace(t, a, g, "source")
+	for _, name := range []string{"second", "third", "fourth"} {
+		runningWorkspace(t, a, g, name)
+	}
+
+	// A HOST WITH ROOM THAT RUNS WORKSPACES AND DOES NOT SAY IT SUSPENDS.
+	other := testRegistration("ws-other", config.ProviderFirecracker)
+	other.VCPU, other.Memory = 8, 16*config.GiB
+	other.WireMax, other.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
+	other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
+
+	otherEpoch, err := a.RegisterNode(ctx, other)
+	if err != nil {
+		t.Fatalf("RegisterNode ws-other: %v", err)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, "ws-other", otherEpoch, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	if _, c, _, err := a.ForkWorkspace(ctx, source.ID, "forked", "", "test", 0, octocatOnTest); !errors.Is(err,
+		ErrNoCapacity) {
+		t.Fatalf("a fork whose only host with room does not suspend answered %v (placed on %q), want ErrNoCapacity",
+			err, c.Node)
+	}
 }
 
 // A RESUME IS PLACED ONLY WHERE ITS GENERATION CAN STILL BE LOADED, and that is asked
@@ -450,6 +573,7 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
 	reg.WireMax, reg.WireVersion = WorkspaceWireVersion, WorkspaceWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+	reg.SuspendsWorkspaces = true
 
 	if _, err := a.RegisterNode(ctx, reg); err != nil {
 		t.Fatalf("RegisterNode: %v", err)
@@ -467,6 +591,26 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 
 	if got := genOf(t, a, gen.ID); got.State != workspace.GenerationEligible {
 		t.Fatalf("a refused resume left the generation %s, want eligible", got.State)
+	}
+
+	// A HOST THAT NO LONGER SAYS IT SUSPENDS, its fingerprint matching, is placed no
+	// resume (#1070).
+	quiet := reg
+	quiet.SuspendsWorkspaces = false
+
+	quietEpoch, err := a.RegisterNode(ctx, quiet)
+	if err != nil {
+		t.Fatalf("RegisterNode without suspending: %v", err)
+	}
+
+	if err := a.RecordNodeFingerprint(ctx, wsHost, quietEpoch, wsImage, wsFingerprint); err != nil {
+		t.Fatalf("RecordNodeFingerprint: %v", err)
+	}
+
+	ws = wsOf(t, a, ws.ID)
+
+	if _, _, err := a.BeginResume(ctx, ws.ID, ws.Epoch); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("a resume on a host that does not suspend answered %v, want ErrNoCapacity", err)
 	}
 
 	// BELOW THE RESTORE BARRIER'S WIRE, its fingerprint matching: a node that would release
@@ -1073,6 +1217,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItsNetworkIsRead(t *testing.T) {
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
 		reg.WireMax, reg.WireVersion = wire, wire
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+		reg.SuspendsWorkspaces = true
 
 		e, err := a.RegisterNode(ctx, reg)
 		if err != nil {

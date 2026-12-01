@@ -29,6 +29,18 @@ func TestAWorkspaceCapabilityCountsOnlyAtTheWireThatCarriesIt(t *testing.T) {
 	if got := negotiatedWorkspaces(nil, nodeapi.VersionWorkspaces); got != (nodeapi.WorkspaceCapability{}) {
 		t.Fatalf("a registration that said nothing has a capability: %+v", got)
 	}
+
+	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT: below, the rest is kept and it is not.
+	suspends := &nodeapi.WorkspaceCapability{Runs: true, Builds: true, Store: "ceph:fsid/pool", Suspends: true}
+
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends-1); got != *said {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends-1, got, *said)
+	}
+
+	if got := negotiatedWorkspaces(suspends, nodeapi.VersionWorkspaceSuspends); got != *suspends {
+		t.Fatalf("a capability negotiated at %d was %+v, want %+v", nodeapi.VersionWorkspaceSuspends, got,
+			*suspends)
+	}
 }
 
 // A WORKSPACE COMMAND IS NEVER QUEUED FOR A NODE THE PLANE DOES NOT KNOW, and says
