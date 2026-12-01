@@ -283,10 +283,15 @@ type perPerson struct {
 }
 
 // take says whether key's next one is within its limit, and counts it if so.
-func (b *perPerson) take(key string) bool { return b.takeN(key, 1) }
+func (b *perPerson) take(key string) bool {
+	_, ok := b.takeN(key, 1)
 
-// takeN says whether key's next n fit within its limit, and counts them if so.
-func (b *perPerson) takeN(key string, n int) bool {
+	return ok
+}
+
+// takeN says whether key's next n fit within its limit, and counts them if so,
+// answering the window they were counted in.
+func (b *perPerson) takeN(key string, n int) (time.Time, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -296,20 +301,21 @@ func (b *perPerson) takeN(key string, n int) bool {
 
 	had, counted := b.counts[key]
 	if (!counted && len(b.counts) >= peopleCounted) || had+n > b.limit {
-		return false
+		return time.Time{}, false
 	}
 
 	b.counts[key] = had + n
 
-	return true
+	return b.start, true
 }
 
-// give back n of key's, for a charge one budget took and another refused.
-func (b *perPerson) give(key string, n int) {
+// give back n of key's counted in the window that began at window, and nothing once
+// another window has begun: what was given back there would be another hour's.
+func (b *perPerson) give(key string, n int, window time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.counts[key] >= n {
+	if b.start.Equal(window) && b.counts[key] >= n {
 		b.counts[key] -= n
 	}
 }
@@ -358,31 +364,42 @@ func (o *SecretOps) admit(g *webauth.Grant) (secretPerson, *Refusal) {
 // errTooManyProofs is a read of GitHub past the person's budget, or everyone's.
 var errTooManyProofs = errors.New("api: too many reads of GitHub just now")
 
-// ask charges reads of GitHub to the person and to everyone's, or refuses them;
-// none is charged for nothing.
-func (o *SecretOps) ask(p secretPerson, reads int) error {
-	if reads <= 0 {
-		return nil
-	}
-
-	if !o.proofs.takeN(p.key(), reads) {
-		return errTooManyProofs
-	}
-
-	if !o.allProofs.takeN("", reads) {
-		o.proofs.give(p.key(), reads)
-
-		return errTooManyProofs
-	}
-
-	return nil
+// reservation is reads of GitHub charged to a person and to everyone's, and the
+// windows each was charged in, so a refund is given back where it was taken.
+type reservation struct {
+	p                secretPerson
+	person, everyone time.Time
 }
 
-// refund gives back reads a request reserved and never asked.
-func (o *SecretOps) refund(p secretPerson, reads int) {
+// ask charges reads of GitHub to the person and to everyone's, or refuses them;
+// none is charged for nothing.
+func (o *SecretOps) ask(p secretPerson, reads int) (reservation, error) {
+	r := reservation{p: p}
+
+	if reads <= 0 {
+		return r, nil
+	}
+
+	var ok bool
+
+	if r.person, ok = o.proofs.takeN(p.key(), reads); !ok {
+		return r, errTooManyProofs
+	}
+
+	if r.everyone, ok = o.allProofs.takeN("", reads); !ok {
+		o.proofs.give(p.key(), reads, r.person)
+
+		return r, errTooManyProofs
+	}
+
+	return r, nil
+}
+
+// refund gives back reads a reservation took and its request never asked.
+func (o *SecretOps) refund(r reservation, reads int) {
 	if reads > 0 {
-		o.proofs.give(p.key(), reads)
-		o.allProofs.give("", reads)
+		o.proofs.give(r.p.key(), reads, r.person)
+		o.allProofs.give("", reads, r.everyone)
 	}
 }
 
@@ -396,19 +413,20 @@ var errRepositoryMoved = errors.New("api: the repository is not the one by that 
 // answered with the repository it resolved.
 func (o *SecretOps) provedAdmin(ctx context.Context, p secretPerson, repository string, expect int64,
 ) (SecretRepository, error) {
-	if err := o.ask(p, resolveReads+proofReads); err != nil {
+	res, err := o.ask(p, resolveReads+proofReads)
+	if err != nil {
 		return SecretRepository{}, err
 	}
 
 	ref, err := o.s.Resolve(ctx, repository)
 	if err != nil {
-		o.refund(p, proofReads)
+		o.refund(res, proofReads)
 
 		return SecretRepository{}, err
 	}
 
 	if expect != 0 && ref.ID != expect {
-		o.refund(p, proofReads)
+		o.refund(res, proofReads)
 
 		return SecretRepository{}, errRepositoryMoved
 	}
@@ -662,14 +680,16 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 	// nothing, rather than spending what it can before it is refused; and what it
 	// did not ask, however it ended, is given back.
 	reserved, asked := len(names)*(resolveReads+proofReads), 0
-	if err := o.ask(p, reserved); err != nil {
+
+	res, err := o.ask(p, reserved)
+	if err != nil {
 		return nil, organisation, proofRefusal(err, "")
 	}
 
-	defer func() { o.refund(p, reserved-asked) }()
+	defer func() { o.refund(res, reserved-asked) }()
 
 	repos := slices.Clone(kept)
-	seen := map[int64]bool{}
+	seen, proved := map[int64]bool{}, map[int64]bool{}
 
 	for _, r := range kept {
 		seen[r.ID] = true
@@ -692,18 +712,23 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 				"an owner's secret reaches repositories of one organisation"}
 		}
 
+		// EVERY NAME ADDED IS PROVED, whether or not the reach holds it already: an
+		// answer that depended on what it holds would tell which ids it holds. Once
+		// a repository, however often this request names it.
+		if !proved[ref.ID] {
+			proved[ref.ID] = true
+			asked += proofReads
+
+			if err := o.s.ProveWriter(ctx, ref, p.ID); err != nil {
+				return nil, organisation, proofRefusal(err, "able to write to "+ref.Name)
+			}
+		}
+
 		if seen[ref.ID] {
 			continue
 		}
 
 		seen[ref.ID] = true
-
-		asked += proofReads
-
-		if err := o.s.ProveWriter(ctx, ref, p.ID); err != nil {
-			return nil, organisation, proofRefusal(err, "able to write to "+ref.Name)
-		}
-
 		repos = append(repos, alloc.SecretRepository{ID: ref.ID, Name: ref.Name})
 	}
 

@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -122,19 +123,28 @@ func TestAnOwnersDeclarationGivesBackWhatItDidNotAsk(t *testing.T) {
 		}
 	}
 
-	// ONE THE PERSON DOES NOT SEE: refused, and reserves nothing.
+	// ONE THE PERSON DOES NOT SEE: refused, asking GitHub nothing and reserving nothing.
+	asked := len(f.saw("resolve")) + len(f.saw("writer"))
+
 	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
 		`{"scope":"owner","repositories":["acme/r0","globex/hidden"],"env":"Y"}`); code != http.StatusNotFound {
 		t.Errorf("a repository the person does not see: %d, want 404", code)
 	}
 
-	// 128 + 9 x 5 = 173: a question of 4 still fits.
-	if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
-		`{"scope":"owner","repositories":["acme/r1"],"env":"Z"}`); code != http.StatusCreated {
-		t.Errorf("a declaration within what was given back: %d %s", code, resp)
+	if after := len(f.saw("resolve")) + len(f.saw("writer")); after != asked {
+		t.Errorf("a request naming an unseen repository asked GitHub %d times", after-asked)
 	}
 
-	if got := f.saw("resolve globex"); len(got) != 0 {
-		t.Errorf("GitHub was asked about an unseen repository: %v", got)
+	// 128 + 9 x 5 = 173 OF 200: exactly six questions of 4 still fit, and no seventh.
+	for i := range 6 {
+		if code, resp := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+			fmt.Sprintf(`{"scope":"owner","repositories":["acme/r%d"],"env":"Z%d"}`, i+1, i)); code != http.StatusCreated {
+			t.Errorf("question %d within what was given back: %d %s", i+1, code, resp)
+		}
+	}
+
+	if code, _ := send(t, a, g, http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+		`{"scope":"owner","repositories":["acme/r9"],"env":"PAST"}`); code != http.StatusTooManyRequests {
+		t.Errorf("a seventh question: %d, want 429", code)
 	}
 }

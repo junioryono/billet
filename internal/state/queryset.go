@@ -323,6 +323,7 @@ type ReadOps interface {
 	ListWorkspaceSecrets(ctx context.Context,
 		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
 	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
+	ReadWorkspaceSecretAndReach(ctx context.Context, id string) ([]ledgerdb.ReadWorkspaceSecretAndReachRow, error)
 	ResolveWorkspaceSecrets(ctx context.Context,
 		arg ledgerdb.ResolveWorkspaceSecretsParams) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
 	ReadSealedWorkspaceSecrets(ctx context.Context,

@@ -896,6 +896,17 @@ func TestAnOwnersReachProvesOnlyWhatItAdds(t *testing.T) {
 		t.Errorf("a reused name: %d, reach %v, want it proved and refused", code, ids(f.reach[id]))
 	}
 
+	// A REPOSITORY KEPT AND ADDED BY NAME IS PROVED all the same: an answer that
+	// skipped the proof for what the reach holds would tell which ids it holds.
+	delete(f.writers[me], webRepo)
+
+	if code, _ := send(t, a, g, http.MethodPut, pattern, reach, fmt.Sprintf(`{"keep":[%d,%d],"add":["acme/web"]}`,
+		apiRepo, webRepo)); code != http.StatusForbidden {
+		t.Errorf("a kept repository added by name, which they may not write to: %d, want 403", code)
+	}
+
+	f.writers[me][webRepo] = true
+
 	// NARROWING asks GitHub nothing, and a missing keep is no list.
 	before := len(f.saw("resolve")) + len(f.saw("writer"))
 

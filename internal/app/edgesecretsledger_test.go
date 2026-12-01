@@ -68,6 +68,17 @@ func TestTheEdgesSecretsActOnTheLedger(t *testing.T) {
 		t.Errorf("a read answered the reach %v, %v", got, err)
 	}
 
+	// A DECLARATION THAT REACHES NOTHING BY A LIST is read with no reach at all.
+	repo, err := e.Declare(t.Context(), alloc.DeclareSecretRequest{Scope: workspacesecret.Repository(7777),
+		ScopeName: "Acme/API", Target: workspacesecret.TargetEnv, Name: "REPOS", Policy: alloc.PolicySelected, By: by})
+	if err != nil {
+		t.Fatalf("Declare a repository's: %v", err)
+	}
+
+	if got, none, err := e.Get(t.Context(), repo.ID); err != nil || got.ID != repo.ID || none != nil {
+		t.Errorf("a repository's secret read back %+v with reach %v, %v", got, none, err)
+	}
+
 	// A REACH NARROWED SINCE IT WAS READ is never restored.
 	if err := a.SetSecretRepositories(t.Context(), s.ID, alloc.PolicySelected, []alloc.SecretRepository{web},
 		"operator"); err != nil {

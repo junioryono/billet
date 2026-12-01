@@ -1031,7 +1031,8 @@ func TestAnAccessListRefusesANameOutsideGitHubsLetters(t *testing.T) {
 		t.Errorf("the list at the bound read back %+v, %v; want %+v", repos, err, atBound)
 	}
 
-	for _, name := range []string{"acme/caf\xc3\xa9", "acme/a\xc3\x80\x80\x80", "acme", "/x", "acme/a b", "acme/"} {
+	for _, name := range []string{"acme/caf\xc3\xa9", "acme/a\xc3\x80\x80\x80", "acme", "/x", "acme/a b", "acme/",
+		"acme/" + strings.Repeat("r", 101), "acme/..", "ac_me/x"} {
 		if err := a.SetSecretRepositories(t.Context(), s.ID, PolicySelected,
 			[]SecretRepository{{ID: 4242, Name: name}}, "test"); !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("repository name %q: %v, want ErrSecretRefused", name, err)

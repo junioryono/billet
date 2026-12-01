@@ -656,48 +656,24 @@ func (a *Allocator) RecordSecretRefusal(ctx context.Context, scope workspacesecr
 
 // WorkspaceSecret is one declaration, removed or not, without its value.
 func (a *Allocator) WorkspaceSecret(ctx context.Context, id string) (WorkspaceSecret, error) {
-	s, _, err := a.workspaceSecret(ctx, id, false)
+	var out WorkspaceSecret
 
-	return s, err
+	err := a.db.View(ctx, func(tx querier) error {
+		s, err := readSecretRow(ctx, state.ReadQueries(tx), id)
+		out = s
+
+		return err
+	})
+
+	return out, err
 }
 
-// WorkspaceSecretAndReach is one declaration and the repositories it reaches as one
-// state of the ledger, so a removal between two reads is never answered as a
-// standing declaration that reaches nothing.
-//
-// A READ, A SECOND READ, AND THE FIRST AGAIN: on PostgreSQL an ordinary read
-// transaction is READ COMMITTED, each statement its own snapshot, and every write
-// that changes a reach changes its declaration's row too (its updated or removed
-// stamp), so the row read the same on both sides of the reach is the reach's own.
-// One that moved is read again, a few times, and then is could-not-tell.
+// WorkspaceSecretAndReach is one declaration and the repositories it reaches, read
+// in ONE STATEMENT, so they are one state of the ledger even where a read transaction
+// is READ COMMITTED, as PostgreSQL's ordinary one is: a removal between two reads is
+// never answered as a standing declaration that reaches nothing.
 func (a *Allocator) WorkspaceSecretAndReach(ctx context.Context, id string) (WorkspaceSecret, []SecretRepository,
 	error,
-) {
-	for range secretReadAttempts {
-		s, reach, err := a.workspaceSecret(ctx, id, true)
-		if err != nil {
-			return WorkspaceSecret{}, nil, err
-		}
-
-		again, err := a.WorkspaceSecret(ctx, id)
-		if err != nil {
-			return WorkspaceSecret{}, nil, err
-		}
-
-		if again == s {
-			return s, reach, nil
-		}
-	}
-
-	return WorkspaceSecret{}, nil, fmt.Errorf("alloc: %s changed under %d reads of its reach", id, secretReadAttempts)
-}
-
-// secretReadAttempts is how many times a declaration and its reach are read before
-// a declaration that keeps changing is could-not-tell.
-const secretReadAttempts = 3
-
-func (a *Allocator) workspaceSecret(ctx context.Context, id string, withReach bool) (WorkspaceSecret,
-	[]SecretRepository, error,
 ) {
 	var (
 		out   WorkspaceSecret
@@ -705,23 +681,39 @@ func (a *Allocator) workspaceSecret(ctx context.Context, id string, withReach bo
 	)
 
 	err := a.db.View(ctx, func(tx querier) error {
-		q := state.ReadQueries(tx)
-
-		s, err := readSecretRow(ctx, q, id)
+		rows, err := state.ReadQueries(tx).ReadWorkspaceSecretAndReach(ctx, id)
 		if err != nil {
+			return fmt.Errorf("alloc: read workspace secret %s: %w", id, err)
+		}
+
+		if len(rows) == 0 {
+			return fmt.Errorf("%w: %s", ErrSecretNotFound, id)
+		}
+
+		r := &rows[0]
+		if out, err = secretFrom(ledgerdb.ReadWorkspaceSecretRow{ID: r.ID, ScopeKind: r.ScopeKind, ScopeID: r.ScopeID,
+			ScopeName: r.ScopeName, TargetKind: r.TargetKind, Name: r.Name, Confirmed: r.Confirmed, Source: r.Source,
+			SourceID: r.SourceID, Reference: r.Reference, RepositoryPolicy: r.RepositoryPolicy, Version: r.Version,
+			DataKeyID: r.DataKeyID, ValueState: r.ValueState, StaleReason: r.StaleReason, ValueAt: r.ValueAt,
+			DeclaredBy: r.DeclaredBy, DeclaredAt: r.DeclaredAt, UpdatedBy: r.UpdatedBy, UpdatedAt: r.UpdatedAt,
+			RemovedBy: r.RemovedBy, RemovedAt: r.RemovedAt}); err != nil {
 			return err
 		}
 
-		out = s
-
-		if withReach {
-			reach, err = secretRepositoriesTx(ctx, q, id)
+		// A ROW WITH REPOSITORY 0 IS THE JOIN FINDING NONE: ids are positive.
+		for i := range rows {
+			if rows[i].RepositoryID > 0 {
+				reach = append(reach, SecretRepository{ID: rows[i].RepositoryID, Name: rows[i].Repository})
+			}
 		}
 
-		return err
+		return nil
 	})
+	if err != nil {
+		return WorkspaceSecret{}, nil, err
+	}
 
-	return out, reach, err
+	return out, reach, nil
 }
 
 // ListWorkspaceSecrets is the standing declarations at scope, or at every scope when

@@ -372,7 +372,7 @@ func (w WorkspaceTokens) ProveRepositoryAdmin(ctx context.Context, req Workspace
 		return AdminProof{}, fmt.Errorf("%w: user %d's flags are not booleans", errNoAnswer, req.UserID)
 	case adminFlag != nil && *adminFlag != admin:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its admin flag disagree", errNoAnswer, req.UserID)
-	case pullFlag != nil && !*pullFlag && role.permission != "none":
+	case pullFlag != nil && *pullFlag != (role.permission != "none"):
 		return AdminProof{}, fmt.Errorf("%w: user %d's role reads nothing", errNoAnswer, req.UserID)
 	case pushFlag != nil && *pushFlag != writes:
 		return AdminProof{}, fmt.Errorf("%w: user %d's role and its push flag disagree", errNoAnswer, req.UserID)
