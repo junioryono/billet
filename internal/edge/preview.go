@@ -1058,12 +1058,43 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	h.Set("X-Forwarded-Proto", proto)
 }
 
+// holdsBilletToken says v holds a billet token anywhere a credential could begin:
+// its start, or after a space, a tab, a comma, an equals sign or a quote.
+func holdsBilletToken(v string) bool {
+	for _, prefix := range billetTokenPrefixes {
+		for i := 0; ; {
+			at := strings.Index(v[i:], prefix)
+			if at < 0 {
+				break
+			}
+			at += i
+			if at == 0 || strings.ContainsRune(" \t,=\"'", rune(v[at-1])) {
+				return true
+			}
+			i = at + 1
+		}
+	}
+
+	return false
+}
+
 // billetCredential says an Authorization header carries a credential of billet's own: a
 // billet token, or a bearer token from an issuer this control plane trusts. The scheme is
 // read as RFC 9110 writes it, in any case and after any space or tab, so no spelling of it
 // carries a billet token through. Anything else is the application's, and is forwarded.
 func (s *Server) billetCredential(values []string) bool {
+	// A VALUE IS READ AS EVERY CREDENTIAL IT COULD HOLD: a hop that folds two
+	// Authorization fields into one joins them with a comma, and a billet token after
+	// the application's own is still billet's.
+	var parts []string
 	for _, v := range values {
+		if holdsBilletToken(v) {
+			return true
+		}
+		parts = append(parts, strings.Split(v, ",")...)
+	}
+
+	for _, v := range parts {
 		v = strings.TrimLeft(v, " \t")
 
 		// THE SCHEME ENDS AT THE FIRST SPACE OR TAB; a value with none is a credential alone.

@@ -249,9 +249,28 @@ func (s *Server) challenge(w http.ResponseWriter, a authentication, resource str
 
 // isApplicationKey says a request's one bearer token is an application's key.
 func isApplicationKey(header []string) bool {
-	raw, ok := strings.CutPrefix(header[0], "Bearer ")
+	raw, ok := bearerToken(header)
 
-	return len(header) == 1 && ok && strings.HasPrefix(raw, webauth.ApplicationKeyPrefix)
+	return ok && strings.HasPrefix(raw, webauth.ApplicationKeyPrefix)
+}
+
+// bearerToken is the token of a request's one Authorization field under the
+// Bearer scheme, read as RFC 9110 and RFC 6750 write it: the scheme in any case,
+// then one or more spaces. False for none, several fields, another scheme or no
+// token.
+func bearerToken(header []string) (string, bool) {
+	if len(header) != 1 {
+		return "", false
+	}
+
+	scheme, rest, ok := strings.Cut(header[0], " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") {
+		return "", false
+	}
+
+	raw := strings.TrimLeft(rest, " ")
+
+	return raw, raw != ""
 }
 
 // bearer is a bearer token's grant, and how the hold it was given under its
@@ -259,8 +278,8 @@ func isApplicationKey(header []string) bool {
 // does not trust is refused before anything is asked of anyone.
 func (s *Server) bearer(ctx context.Context, header []string, resource string,
 ) (*webauth.Grant, func(), *refusal) {
-	raw, ok := strings.CutPrefix(header[0], "Bearer ")
-	if len(header) != 1 || !ok || raw == "" {
+	raw, ok := bearerToken(header)
+	if !ok {
 		return nil, nil, refuseBearer
 	}
 

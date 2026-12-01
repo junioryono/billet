@@ -196,15 +196,38 @@ func (s *Server) tick(ctx context.Context, src heldSource, p *heldPhase, now tim
 		return
 	}
 
-	// THE LOOK HAS HALF THE PHASE, the reconciliation what is left: a look that keeps
-	// stalling would otherwise spend the whole budget every pass, and the one check
-	// that does not depend on it would never run.
-	look, endLook := context.WithTimeout(ctx, watchPhaseBudget/2)
+	// A RECONCILIATION DUE IS KNOWN BEFORE THE LOOK, and the look then has half of what
+	// is left of the phase (the tokens' retries may have spent some of it), the
+	// reconciliation the rest: a look that keeps stalling would otherwise spend the
+	// whole budget every pass, and the one check that does not depend on it would
+	// never run. A pass with no reconciliation due gives the look all of it.
+	due := p.pass.underway() || now.Sub(p.reconciled) >= reconcileEvery
+	look, endLook := ctx, context.CancelFunc(func() {})
+	if due {
+		look, endLook = context.WithTimeout(ctx, halfLeft(ctx))
+	}
 	p.since, p.after = s.lookHeld(look, src, p.since, p.after, now)
 	endLook()
-	if p.pass.underway() || now.Sub(p.reconciled) >= reconcileEvery {
+
+	// ONE THAT FELL DUE WHILE THE LOOK RAN is taken in this pass, with what is left,
+	// rather than a pass later behind another look.
+	if !due && s.opts.Now().Sub(p.reconciled) >= reconcileEvery {
+		due = true
+	}
+	if due {
 		if p.pass.after(s.reconcileHeld(ctx, src, now, p.pass.next(src.set.ids()))) {
 			p.reconciled = s.opts.Now()
 		}
 	}
+}
+
+// halfLeft is half of what is left of ctx's deadline, half the phase's budget for
+// a context with none.
+func halfLeft(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return watchPhaseBudget / 2
+	}
+
+	return time.Until(deadline) / 2
 }

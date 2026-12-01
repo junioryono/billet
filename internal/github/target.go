@@ -179,8 +179,10 @@ func resolveOwnerTypeAt(ctx context.Context, client *http.Client, base, owner st
 
 // readAccountAt is one read of `GET /users/{owner}`, the one reader of an account by
 // its login: with bearer when one is given, else unauthenticated. It answers the
-// status and at most a MiB of the body; a redirect is answered as its own status,
-// never followed, so a bearer never travels further than the URL it was sent to.
+// status and the body, refusing one past a MiB. With a bearer a redirect is
+// answered as its own status, never followed, so the bearer never travels further
+// than the URL it was sent to; the unauthenticated read follows one, as it always
+// has.
 func readAccountAt(ctx context.Context, client *http.Client, base, owner, bearer string) (int, []byte, error) {
 	return readAt(ctx, client, fmt.Sprintf("%s/users/%s", base, url.PathEscape(owner)), "owner "+strconv.Quote(owner),
 		bearer)
@@ -205,19 +207,38 @@ func readAt(ctx context.Context, client *http.Client, endpoint, what, bearer str
 		client = &noRedirects
 	}
 
+	// A READ CARRYING A TOKEN QUOTES NOTHING THE TRANSPORT WROTE, which can repeat a
+	// location or a trailer the server chose: only the class of what failed.
+	scrub := func(err error) error {
+		if bearer == "" {
+			return err
+		}
+
+		return withoutBearerText(err, bearer)
+	}
+
 	resp, err := doWithTimeout(client, req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("github: look up %s: %w", what, err)
+		return 0, nil, fmt.Errorf("github: look up %s: %w", what, scrub(err))
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return 0, nil, fmt.Errorf("github: read %s: %w", what, err)
+	// ONE BYTE PAST THE BOUND IS READ, so an answer cut at the bound is never taken
+	// for a whole one.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAccountAnswer+1))
+	switch {
+	case err != nil:
+		return 0, nil, fmt.Errorf("github: read %s: %w", what, scrub(err))
+	case len(body) > maxAccountAnswer:
+		return 0, nil, fmt.Errorf("%w: github: %s answered more than %d bytes", errNoAnswer, what, maxAccountAnswer)
 	}
 
 	return resp.StatusCode, body, nil
 }
+
+// maxAccountAnswer bounds an answer about an account or an installation's
+// repositories.
+const maxAccountAnswer = 1 << 20
 
 // Account is a GitHub account as GitHub named it: its numeric id, its login and
 // its type (User or Organization).
@@ -276,7 +297,7 @@ func readAccount(ctx context.Context, client *http.Client, base string, tokens T
 		Login string `json:"login"`
 		Type  string `json:"type"`
 	}
-	if err := json.Unmarshal(body, &account); err != nil || account.ID <= 0 ||
+	if err := json.Unmarshal(body, &account); err != nil || !uniqueKeys(body) || account.ID <= 0 ||
 		!strings.EqualFold(account.Login, login) ||
 		(account.Type != string(OwnerUser) && account.Type != string(OwnerOrganization)) {
 		return Account{}, fmt.Errorf("%w: GitHub's answer for account %s was not that account", errNoAnswer,
@@ -323,7 +344,7 @@ func installationAccount(ctx context.Context, client *http.Client, base, bearer 
 			} `json:"owner"`
 		} `json:"repositories"`
 	}
-	if err := json.Unmarshal(body, &page); err != nil || page.Repositories == nil {
+	if err := json.Unmarshal(body, &page); err != nil || !uniqueKeys(body) || page.Repositories == nil {
 		return 0, fmt.Errorf("%w: GitHub's list of the installation's repositories was not one", errNoAnswer)
 	}
 	if len(page.Repositories) == 0 || page.Repositories[0].Owner.ID <= 0 {

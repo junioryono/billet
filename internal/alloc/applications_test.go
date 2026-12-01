@@ -319,6 +319,35 @@ func TestAnApplicationHoldsABoundedNumberOfKeys(t *testing.T) {
 	}
 }
 
+// A STANDING KEY IS LISTED BEFORE THE HISTORY OF ROTATIONS, however many newer
+// keys were made and revoked since.
+func TestAStandingKeyIsListedFirst(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+	ctx := t.Context()
+	app := newApp(t, a)
+
+	old, err := a.CreateApplicationKey(ctx, keyFor(app, "oldkey00"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		now = now.Add(time.Minute)
+		k, err := a.CreateApplicationKey(ctx, keyFor(app, fmt.Sprintf("rot%05d", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.RevokeApplicationKey(ctx, k.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if keys := mustRead[[]ApplicationKey](t)(a.ApplicationKeys(ctx, app.ID, 1)); len(keys) != 1 ||
+		keys[0].ID != old.ID {
+		t.Errorf("a list of one holds %+v; want the standing key", keys)
+	}
+}
+
 // QUOTAS ARE HELD TO THEIR CEILING, a change leaves the quotas it does not name as
 // they stand in the ledger when it writes, so two operators' changes of different
 // quotas both land, and each change is recorded.
@@ -372,33 +401,64 @@ func TestAnApplicationsQuotasAreHeldToTheirCeiling(t *testing.T) {
 	}
 }
 
-// A KEY IS NAMED BY ITS ID'S START OR ITS LISTED PREFIX, among those not revoked.
-func TestAKeyIsNamedByItsIDOrItsPrefix(t *testing.T) {
+// A KEY IS REVOKED BY ITS ID'S START OR ITS LISTED PREFIX, resolved among those not
+// revoked in the write that revokes it: a name two keys answer to revokes neither,
+// one none answers to revokes nothing, and a revoked key answers to no name.
+func TestAKeyIsRevokedByItsIDOrItsPrefix(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
 	app := newApp(t, a)
 
-	n := keyFor(app, "one")
-	n.Prefix = prefixOf("one")
-	k, err := a.CreateApplicationKey(ctx, n)
+	made := func(n string) ApplicationKey {
+		t.Helper()
+		k, err := a.CreateApplicationKey(ctx, keyFor(app, n))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return k
+	}
+	standing := func(k ApplicationKey) bool {
+		t.Helper()
+
+		return mustRead[ApplicationKey](t)(a.ApplicationKey(ctx, k.ID)).RevokedAt.IsZero()
+	}
+
+	byPrefix, byID, whole := made("one"), made("two"), made("three")
+	for _, c := range []struct {
+		name string
+		k    ApplicationKey
+	}{{prefixOf("one"), byPrefix}, {byID.ID[:8], byID}, {whole.ID, whole}} {
+		id, err := a.RevokeApplicationKeyNamed(ctx, c.name, ApplicationKeyRevoked, "operator ops")
+		if err != nil || id != c.k.ID || standing(c.k) {
+			t.Errorf("%s revoked %s, %v; want %s revoked", c.name, id, err, c.k.ID)
+		}
+	}
+
+	if _, err := a.RevokeApplicationKeyNamed(ctx, "bak_nothing0", ApplicationKeyRevoked, "operator ops"); !errors.Is(
+		err, ErrApplicationKeyNotFound) {
+		t.Errorf("an unknown prefix: %v", err)
+	}
+	if _, err := a.RevokeApplicationKeyNamed(ctx, whole.ID, ApplicationKeyRevoked, "operator ops"); !errors.Is(err,
+		ErrApplicationKeyNotFound) {
+		t.Errorf("a revoked key's id: %v", err)
+	}
+
+	// TWO KEYS ANSWERING TO ONE LISTED PREFIX: neither is revoked.
+	twin1, twin2 := keyFor(app, "twin1"), keyFor(app, "twin2")
+	twin1.Prefix, twin2.Prefix = "bak_samesame", "bak_samesame"
+	k1, err := a.CreateApplicationKey(ctx, twin1)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	for _, name := range []string{k.ID, k.ID[:8], prefixOf("one")} {
-		if ids, err := a.ApplicationKeysNamed(ctx, name); err != nil || !slices.Equal(ids, []string{k.ID}) {
-			t.Errorf("%s names %v, %v", name, ids, err)
-		}
-	}
-	if ids := mustRead[[]string](t)(a.ApplicationKeysNamed(ctx, "bak_nothing")); len(ids) != 0 {
-		t.Errorf("an unknown prefix names %v", ids)
-	}
-	if _, err := a.RevokeApplicationKey(ctx, k.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
+	k2, err := a.CreateApplicationKey(ctx, twin2)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if ids := mustRead[[]string](t)(a.ApplicationKeysNamed(ctx, k.ID)); len(ids) != 0 {
-		t.Errorf("a revoked key is still named: %v", ids)
+	if _, err := a.RevokeApplicationKeyNamed(ctx, "bak_samesame", ApplicationKeyRevoked, "operator ops"); !errors.Is(
+		err, ErrApplicationKeyAmbiguous) || !standing(k1) || !standing(k2) {
+		t.Errorf("an ambiguous prefix: %v; both must still stand", err)
 	}
 }
 

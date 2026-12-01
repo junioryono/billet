@@ -372,7 +372,7 @@ func cmdApplicationsCreate(ctx context.Context, env cli.Env, args []string, reso
 	if fs.NArg() != 0 {
 		return errors.New("billet applications create takes --name and --owner, and no other argument")
 	}
-	if err := application.CheckName(*name, true); err != nil {
+	if err := alloc.CheckApplicationName(*name); err != nil {
 		return fmt.Errorf("billet applications create --name: %w", err)
 	}
 	if *owner == "" {
@@ -572,7 +572,7 @@ func cmdApplicationsRemove(ctx context.Context, env cli.Env, args []string) erro
 		return err
 	}
 
-	fmt.Fprintf(env.Stdout, "Removed application %s and revoked its %d standing keys. Each is refused on its next "+
+	fmt.Fprintf(env.Stdout, "Removed application %s and revoked its %d keys not yet revoked. Each is refused on its next "+
 		"request, and the edge ends what it was running.\n", strconv.Quote(ap.Name), revoked)
 
 	return nil
@@ -670,16 +670,20 @@ func cmdKeysCreate(ctx context.Context, env cli.Env, args []string) error {
 	} else {
 		shown = []byte(key.Reveal() + "\n")
 	}
+	// WHAT WAS MADE IS SAID ON STDERR FIRST, before stdout is touched: a stdout whose
+	// reader has gone can end the process at the write (SIGPIPE), and the operator
+	// still knows which key to revoke.
+	fmt.Fprintf(env.Stderr, "Made key %s (%s) of application %s, carrying %s. If it does not reach where it "+
+		"goes, revoke it with `billet applications keys revoke %s`.\n", made.ID, made.Prefix,
+		strconv.Quote(ap.Name), strings.Join(made.Scopes, ", "), made.ID)
+	fmt.Fprintln(env.Stderr, "WARNING: this key is shown once and never again; billet keeps only its hash. Store it "+
+		"now where the application reads it.")
+
 	if _, err := env.Stdout.Write(shown); err != nil {
 		return fmt.Errorf("billet applications keys create: key %s was made, but it could not be written out, and "+
 			"billet keeps no copy; revoke it with `billet applications keys revoke %s` and make another: %w",
 			made.ID, made.ID, err)
 	}
-
-	fmt.Fprintf(env.Stderr, "Made key %s (%s) of application %s, carrying %s.\n", made.ID, made.Prefix,
-		strconv.Quote(ap.Name), strings.Join(made.Scopes, ", "))
-	fmt.Fprintln(env.Stderr, "WARNING: this key is shown once and never again; billet keeps only its hash. Store it "+
-		"now where the application reads it.")
 
 	return nil
 }
@@ -723,16 +727,14 @@ func cmdKeysList(ctx context.Context, env cli.Env, args []string) error {
 	return nil
 }
 
-// holdsWholeKey says an argument carries more of an application's key than its
-// listed prefix, anywhere in it (a flag's value included), so it may be the key.
+// holdsWholeKey says an argument carries a whole application key, anywhere in it (a
+// flag's value included).
 func holdsWholeKey(arg string) bool {
 	i := strings.Index(arg, webauth.ApplicationKeyPrefix)
 	if i < 0 {
 		return false
 	}
 
-	// THE LISTED PREFIX IS bak_ AND EIGHT CHARACTERS: a run of key characters past
-	// that is more of a key than an operator is ever shown.
 	run := 0
 	for _, c := range arg[i+len(webauth.ApplicationKeyPrefix):] {
 		if !isKeyChar(c) {
@@ -741,13 +743,18 @@ func holdsWholeKey(arg string) bool {
 		run++
 	}
 
-	return run > keyListedChars || holdsWholeKey(arg[i+len(webauth.ApplicationKeyPrefix):])
+	return run >= wholeKeyChars || holdsWholeKey(arg[i+len(webauth.ApplicationKeyPrefix):])
 }
 
 // isKeyChar says c is one of the base64url characters a key is written in.
 func isKeyChar(c rune) bool {
 	return strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c)
 }
+
+// wholeKeyChars is how many key characters after bak_ the guard takes for a whole
+// key: a key has 43 (256 bits in base64url), so a run of 40 is one with at most a
+// few lost to a cut, and nothing an operator names a label, a path or a prefix by.
+const wholeKeyChars = 40
 
 // keyListedChars is how many of a key's characters its listed prefix shows.
 const keyListedChars = 8
@@ -773,6 +780,13 @@ func cmdKeysRevoke(ctx context.Context, env cli.Env, args []string) error {
 		return errors.New("usage: billet applications keys revoke <key id or prefix> | --stdin")
 	}
 
+	name := ""
+	if !*fromStdin {
+		if name, err = keyNamed(named); err != nil {
+			return err
+		}
+	}
+
 	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
@@ -781,21 +795,30 @@ func cmdKeysRevoke(ctx context.Context, env cli.Env, args []string) error {
 
 	var id string
 	if *fromStdin {
-		id, err = keyFromStdin(ctx, env, a)
-	} else {
-		id, err = keyNamed(ctx, a, named)
-	}
-	if err != nil {
-		return err
-	}
+		if id, err = keyFromStdin(ctx, env, a); err != nil {
+			return err
+		}
 
-	revoked, err := a.RevokeApplicationKey(ctx, id, alloc.ApplicationKeyRevoked, operatorBy())
-	if err != nil {
-		return err
-	}
-	if !revoked {
-		return fmt.Errorf("billet applications keys revoke: key %s had already been revoked, or there is no such key",
-			id)
+		revoked, err := a.RevokeApplicationKey(ctx, id, alloc.ApplicationKeyRevoked, operatorBy())
+		if err != nil {
+			return err
+		}
+		if !revoked {
+			return fmt.Errorf("billet applications keys revoke: key %s had already been revoked", id)
+		}
+	} else {
+		// THE NAME IS RESOLVED IN THE TRANSACTION THAT REVOKES, so a key made meanwhile
+		// that shares it makes it ambiguous rather than leaving the first one revoked.
+		id, err = a.RevokeApplicationKeyNamed(ctx, name, alloc.ApplicationKeyRevoked, operatorBy())
+		switch {
+		case errors.Is(err, alloc.ErrApplicationKeyNotFound):
+			return fmt.Errorf("billet applications keys revoke: no key not yet revoked is named %s", name)
+		case errors.Is(err, alloc.ErrApplicationKeyAmbiguous):
+			return fmt.Errorf("billet applications keys revoke: more than one key is named %s; give more of its id",
+				name)
+		case err != nil:
+			return err
+		}
 	}
 
 	fmt.Fprintf(env.Stdout, "Revoked key %s. It is refused on its next request, and the edge ends what it was "+
@@ -806,31 +829,25 @@ func cmdKeysRevoke(ctx context.Context, env cli.Env, args []string) error {
 
 // keyNamed is the one key not yet revoked an id, a prefix of 8 or more of an id's
 // digits, or a listed prefix names.
-func keyNamed(ctx context.Context, a *alloc.Allocator, name string) (string, error) {
-	isPrefix := strings.HasPrefix(name, webauth.ApplicationKeyPrefix)
-	if !isPrefix {
-		name = strings.ToLower(name)
-		if len(name) < minSessionPrefix || len(name) > sessionIDLength || strings.Trim(name, "0123456789abcdef") != "" {
-			return "", fmt.Errorf("billet applications keys revoke: %s is not a key's id, a prefix of %d or more of "+
-				"its digits, or its listed prefix; `billet applications keys list` shows them", strconv.Quote(name),
-				minSessionPrefix)
+func keyNamed(name string) (string, error) {
+	// NOTHING GIVEN HERE IS QUOTED BACK unless it is a name's shape: what is not could
+	// be a key pasted without its prefix, which a log would then keep.
+	if strings.HasPrefix(name, webauth.ApplicationKeyPrefix) {
+		if len(name) != len(webauth.ApplicationKeyPrefix)+keyListedChars {
+			return "", errors.New("billet applications keys revoke: a name beginning bak_ is a key's listed prefix, " +
+				"bak_ and eight characters; `billet applications keys list` shows them")
 		}
+
+		return name, nil
 	}
 
-	found, err := a.ApplicationKeysNamed(ctx, name)
-	if err != nil {
-		return "", err
+	name = strings.ToLower(name)
+	if len(name) < minSessionPrefix || len(name) > sessionIDLength || strings.Trim(name, "0123456789abcdef") != "" {
+		return "", fmt.Errorf("billet applications keys revoke: what was given is not a key's id, a prefix of %d or "+
+			"more of its digits, or its listed prefix; `billet applications keys list` shows them", minSessionPrefix)
 	}
 
-	switch len(found) {
-	case 0:
-		return "", fmt.Errorf("billet applications keys revoke: no key not yet revoked is named %s", name)
-	case 1:
-		return found[0], nil
-	}
-
-	return "", fmt.Errorf("billet applications keys revoke: more than one key is named %s; give more of its id",
-		name)
+	return name, nil
 }
 
 // keyFromStdin is the key whose whole self is on stdin, read by its hash.

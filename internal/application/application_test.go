@@ -61,6 +61,12 @@ func TestEachQuotaRefusesAtItsLimitAndSaysWhich(t *testing.T) {
 		t.Errorf("a stale oldest start waits %v, want a second at least", ex.RetryAfter)
 	}
 
+	// QUOTAS BUILT BY HAND, BELOW ONE, refuse rather than index past what was given.
+	if err := (Quotas{ConcurrentSessions: 1}).AdmitSession(0, startsAgo(now, s), now); !errors.As(err, &ex) ||
+		ex.Which != QuotaSessionsPerMinute {
+		t.Errorf("a rate of none: %#v", err)
+	}
+
 	if err := q.AdmitContext(2); err != nil {
 		t.Errorf("below the context limit: %v", err)
 	}

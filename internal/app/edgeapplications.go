@@ -20,7 +20,7 @@ type edgeApplications struct {
 
 func edgeKeyFrom(k *alloc.ApplicationKey) edge.ApplicationKey {
 	return edge.ApplicationKey{ID: k.ID, ApplicationID: k.ApplicationID, ApplicationName: k.ApplicationName,
-		Scopes: k.Scopes, ExpiresAt: k.ExpiresAt, LastUsedAt: k.LastUsedAt, RevokedAt: k.RevokedAt,
+		Scopes: k.Scopes, CreatedAt: k.CreatedAt, ExpiresAt: k.ExpiresAt, LastUsedAt: k.LastUsedAt, RevokedAt: k.RevokedAt,
 		ApplicationRemovedAt: k.ApplicationRemovedAt}
 }
 

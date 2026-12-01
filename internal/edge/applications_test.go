@@ -178,7 +178,7 @@ func newKeyRig(t *testing.T, now func() time.Time, withTokens bool) *keyRig {
 	}
 	r.srv, r.h = srv, srv.Handler()
 
-	r.keys.add(appKey, ApplicationKey{ID: keyID, ApplicationID: appID, ApplicationName: "backend",
+	r.keys.add(appKey, ApplicationKey{ID: keyID, ApplicationID: appID, ApplicationName: "backend", CreatedAt: time.Unix(1, 0),
 		Scopes: []string{webauth.ScopeBrowserSessions, webauth.ScopeEventsRead}})
 
 	return r
@@ -234,6 +234,7 @@ func TestAnApplicationsKeyIsRefusedUnlessItStands(t *testing.T) {
 		"an expired key":      {edit: func(k *ApplicationKey) { k.ExpiresAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "ask the operator for another"},
 		"an unknown scope":    {edit: func(k *ApplicationKey) { k.Scopes = []string{"browser:everything"} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
 		"no scope at all":     {edit: func(k *ApplicationKey) { k.Scopes = nil }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
+		"no time it was made": {edit: func(k *ApplicationKey) { k.CreatedAt = time.Time{} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
 		"a ledger that fails": {fail: true, status: http.StatusServiceUnavailable, words: "could not be checked"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -441,6 +442,26 @@ func TestAKeysStampOfUseIsForgottenOnceOld(t *testing.T) {
 	}
 	if _, ok := r.srv.touched["recent"]; !ok {
 		t.Error("a stamp under two minutes old was forgotten")
+	}
+}
+
+// THE SCHEME IS READ IN ANY CASE AND AFTER ANY SPACES, as RFC 9110 and RFC 6750
+// write it: a key so sent is the application's, and one so sent and refused is
+// still never challenged.
+func TestAKeyIsReadUnderAnySpellingOfBearer(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, true)
+	for _, scheme := range []string{"bearer ", "BEARER ", "Bearer   "} {
+		send := func(req *http.Request) { req.Header.Set("Authorization", scheme+appKey) }
+		if rec := r.do(http.MethodGet, "/api/v1/who", send); rec.Code != http.StatusOK {
+			t.Errorf("%q: %d %s", scheme, rec.Code, rec.Body)
+		}
+		unknown := func(req *http.Request) { req.Header.Set("Authorization", scheme+otherKey) }
+		if rec := r.do(http.MethodGet, "/api/v1/who", unknown); rec.Code != http.StatusUnauthorized ||
+			rec.Header().Get("WWW-Authenticate") != "" {
+			t.Errorf("%q, an unknown key: %d, challenged %q", scheme, rec.Code, rec.Header().Get("WWW-Authenticate"))
+		}
 	}
 }
 

@@ -200,7 +200,7 @@ SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.create
   FROM application_keys k
   JOIN applications a ON a.application_id = k.application_id
  WHERE k.application_id = $1
- ORDER BY k.created_at DESC, k.key_id DESC
+ ORDER BY CASE WHEN k.revoked_at = '' THEN 0 ELSE 1 END, k.created_at DESC, k.key_id DESC
  LIMIT CAST($2 AS BIGINT)
 `
 
@@ -226,7 +226,9 @@ type ListApplicationKeysRow struct {
 	ApplicationRemovedAt string
 }
 
-// One application's keys, ended or not, newest first, bounded.
+// One application's keys, ended or not, those not revoked first (at most twenty
+// stand at once, so none hides behind the history of rotations), then newest
+// first, bounded.
 func (q *Queries) ListApplicationKeys(ctx context.Context, arg ListApplicationKeysParams) ([]ListApplicationKeysRow, error) {
 	rows, err := q.db.QueryContext(ctx, listApplicationKeys, arg.ApplicationID, arg.MaxRows)
 	if err != nil {

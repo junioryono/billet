@@ -164,17 +164,28 @@ func checkActor(by string) error {
 	return nil
 }
 
+// CheckApplicationName says name is one an application may be registered under:
+// one application.CheckName keeps, and never 32 hexadecimal digits, since the
+// commands take an application by its id or its name, and a name another's id
+// could be would name that other one.
+func CheckApplicationName(name string) error {
+	if err := application.CheckName(name, true); err != nil {
+		return fmt.Errorf("alloc: %w", err)
+	}
+	if edgeSessionID.MatchString(strings.ToLower(name)) {
+		return errors.New("alloc: an application's name is not 32 hexadecimal digits, which is how an " +
+			"application's id is written")
+	}
+
+	return nil
+}
+
 // CreateApplication registers an application, refusing a name a standing one
 // holds, and records it, in one transaction.
 func (a *Allocator) CreateApplication(ctx context.Context, n NewApplication) (Application, error) {
 	switch {
-	case application.CheckName(n.Name, true) != nil:
-		return Application{}, fmt.Errorf("alloc: %w", application.CheckName(n.Name, true))
-	case edgeSessionID.MatchString(strings.ToLower(n.Name)):
-		// AN ID'S SHAPE IS NO NAME: the commands take an application by its id or its
-		// name, and a name another's id could be would name that other one.
-		return Application{}, errors.New("alloc: an application's name is not 32 hexadecimal digits, which is " +
-			"how an application's id is written")
+	case CheckApplicationName(n.Name) != nil:
+		return Application{}, CheckApplicationName(n.Name)
 	case n.Owner.ID <= 0 || n.Owner.Login == "" || len(n.Owner.Login) > 39 || !slices.Contains(ownerTypes, n.Owner.Type):
 		return Application{}, errors.New("alloc: an application's owner is a GitHub account by its numeric id, " +
 			"its login and its type")
@@ -637,8 +648,8 @@ func (a *Allocator) ApplicationKey(ctx context.Context, id string) (ApplicationK
 	return out, err
 }
 
-// ApplicationKeys is one application's keys, ended or not, newest first, at most
-// limit.
+// ApplicationKeys is one application's keys, ended or not, those not revoked
+// first, then newest first, at most limit.
 func (a *Allocator) ApplicationKeys(ctx context.Context, applicationID string, limit int) ([]ApplicationKey, error) {
 	if limit <= 0 {
 		return nil, errors.New("alloc: a list of keys holds at least one")
@@ -666,28 +677,6 @@ func (a *Allocator) ApplicationKeys(ctx context.Context, applicationID string, l
 	return out, err
 }
 
-// ApplicationKeysNamed is the ids of at most two keys not yet revoked whose id
-// starts with name or whose listed prefix is name.
-func (a *Allocator) ApplicationKeysNamed(ctx context.Context, name string) ([]string, error) {
-	if name == "" {
-		return nil, errors.New("alloc: an empty name names every key")
-	}
-
-	var out []string
-
-	err := a.db.View(ctx, func(q querier) error {
-		ids, err := state.ReadQueries(q).ListStandingApplicationKeysNamed(ctx, name)
-		if err != nil {
-			return fmt.Errorf("alloc: find the keys %s names: %w", strconv.Quote(name), err)
-		}
-		out = ids
-
-		return nil
-	})
-
-	return out, err
-}
-
 // RevokeApplicationKey revokes one key, once, recording it in the same
 // transaction, and answers whether this call revoked it.
 func (a *Allocator) RevokeApplicationKey(ctx context.Context, id string, why ApplicationKeyEnd, by string,
@@ -702,32 +691,86 @@ func (a *Allocator) RevokeApplicationKey(ctx context.Context, id string, why App
 	var revoked bool
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		q := state.WriteQueries(tx)
+		var err error
+		revoked, err = a.revokeKeyTx(ctx, state.WriteQueries(tx), id, why, by)
 
-		r, err := q.ReadApplicationKey(ctx, id)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			return nil
-		case err != nil:
-			return fmt.Errorf("alloc: read application key %s: %w", id, err)
-		}
-
-		n, err := q.RevokeApplicationKey(ctx, ledgerdb.RevokeApplicationKeyParams{
-			RevokedAt: ts(a.now()), RevokedReason: string(why), RevokedBy: by, KeyID: id,
-		})
-		if err != nil {
-			return fmt.Errorf("alloc: revoke application key %s: %w", id, err)
-		}
-		if n == 0 {
-			return nil
-		}
-		revoked = true
-
-		return a.recordApplicationEventTx(ctx, q, r.ApplicationID, application.EventKeyRevoked, id, by,
-			r.DisplayPrefix+", "+string(why))
+		return err
 	})
 
 	return revoked, err
+}
+
+// ErrApplicationKeyAmbiguous is a name more than one key not yet revoked answers
+// to.
+var ErrApplicationKeyAmbiguous = errors.New("alloc: more than one key is named so")
+
+// RevokeApplicationKeyNamed revokes the one key not yet revoked whose id starts
+// with name or whose listed prefix is name, resolved in the transaction that
+// revokes it, and answers its id: ErrApplicationKeyNotFound for none, and
+// ErrApplicationKeyAmbiguous for more than one, nothing revoked.
+func (a *Allocator) RevokeApplicationKeyNamed(ctx context.Context, name string, why ApplicationKeyEnd, by string,
+) (string, error) {
+	switch {
+	case name == "":
+		return "", errors.New("alloc: an empty name names every key")
+	case checkActor(by) != nil:
+		return "", checkActor(by)
+	}
+
+	var id string
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		q := state.WriteQueries(tx)
+
+		ids, err := q.ListStandingApplicationKeysNamed(ctx, name)
+		switch {
+		case err != nil:
+			return fmt.Errorf("alloc: find the keys %s names: %w", strconv.Quote(name), err)
+		case len(ids) == 0:
+			return ErrApplicationKeyNotFound
+		case len(ids) > 1:
+			return ErrApplicationKeyAmbiguous
+		}
+
+		revoked, err := a.revokeKeyTx(ctx, q, ids[0], why, by)
+		switch {
+		case err != nil:
+			return err
+		case !revoked:
+			return ErrApplicationKeyNotFound
+		}
+		id = ids[0]
+
+		return nil
+	})
+
+	return id, err
+}
+
+// revokeKeyTx revokes key id once and records it, inside a write, answering
+// whether this call revoked it.
+func (a *Allocator) revokeKeyTx(ctx context.Context, q state.WriteOps, id string, why ApplicationKeyEnd, by string,
+) (bool, error) {
+	r, err := q.ReadApplicationKey(ctx, id)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("alloc: read application key %s: %w", id, err)
+	}
+
+	n, err := q.RevokeApplicationKey(ctx, ledgerdb.RevokeApplicationKeyParams{
+		RevokedAt: ts(a.now()), RevokedReason: string(why), RevokedBy: by, KeyID: id,
+	})
+	if err != nil {
+		return false, fmt.Errorf("alloc: revoke application key %s: %w", id, err)
+	}
+	if n == 0 {
+		return false, nil
+	}
+
+	return true, a.recordApplicationEventTx(ctx, q, r.ApplicationID, application.EventKeyRevoked, id, by,
+		r.DisplayPrefix+", "+string(why))
 }
 
 // TouchApplicationKey records that a key was used at at, only ever moving later

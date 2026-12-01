@@ -22,6 +22,9 @@ type ApplicationKey struct {
 	ApplicationID   string
 	ApplicationName string
 	Scopes          []string
+	// CreatedAt is when it was made; zero is a row that does not read, which stands
+	// for nothing.
+	CreatedAt time.Time
 	// ExpiresAt is zero for a key made with no expiry.
 	ExpiresAt  time.Time
 	LastUsedAt time.Time
@@ -31,9 +34,10 @@ type ApplicationKey struct {
 	ApplicationRemovedAt time.Time
 }
 
-// revoked says the key, or its application, was ended.
+// revoked says the key, or its application, was ended, or its row does not read as
+// a key made: the one standing rule the ledger's ApplicationKey.StandsAt keeps too.
 func (k *ApplicationKey) revoked() bool {
-	return !k.RevokedAt.IsZero() || !k.ApplicationRemovedAt.IsZero()
+	return !k.RevokedAt.IsZero() || !k.ApplicationRemovedAt.IsZero() || k.CreatedAt.IsZero()
 }
 
 // expiredAt says the key's own expiry has come.

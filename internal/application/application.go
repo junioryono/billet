@@ -100,6 +100,11 @@ func (q Quotas) AdmitSession(open int, starts []time.Time, now time.Time) error 
 		return &Exceeded{Which: QuotaConcurrentSessions, Limit: q.ConcurrentSessions}
 	}
 
+	// A RATE OF NONE ADMITS NONE, never indexes past the starts: quotas are at least
+	// one where billet writes them, and a caller that built its own is refused.
+	if q.SessionsPerMinute < 1 {
+		return &Exceeded{Which: QuotaSessionsPerMinute, Limit: q.SessionsPerMinute}
+	}
 	if len(starts) < q.SessionsPerMinute {
 		return nil
 	}

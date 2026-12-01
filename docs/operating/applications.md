@@ -35,12 +35,12 @@ Registration is the operator's alone for now: an organisation's admin cannot reg
 ## Keys
 
 ```console
-$ (umask 077; billet applications keys create backend --scopes browser:sessions,browser:live-view --label production > backend.key)
+$ (umask 077; set -o noclobber; billet applications keys create backend --scopes browser:sessions,browser:live-view --label production > backend-2026-12.key)
 Made key 0e9a… (bak_Xq3v9LmP) of application "backend", carrying browser:live-view, browser:sessions.
 WARNING: this key is shown once and never again; billet keeps only its hash. Store it now where the application reads it.
 ```
 
-The key is printed once, alone on stdout, so it can go straight to where the application reads it (the `umask` keeps a file the shell makes for it readable by you alone); billet keeps only its SHA-256 and cannot show it again. If stdout cannot be written, the command fails and names the key it made, for you to revoke. `--expires-in`, when given, is a positive duration; leave it out for a key that lasts until revoked. A key carries one or more of these scopes, fixed when it is made:
+The key is printed once, alone on stdout, so it can go straight to where the application reads it (the `umask` makes the file the shell creates for it readable by you alone, and `noclobber` refuses to write over a file already there, so an earlier key is never lost and a file someone else could read is never reused); billet keeps only its SHA-256 and cannot show it again. If stdout cannot be written, the command fails and names the key it made, for you to revoke. `--expires-in`, when given, is a positive duration; leave it out for a key that lasts until revoked. A key carries one or more of these scopes, fixed when it is made:
 
 | Scope | Lets the application |
 |---|---|
@@ -62,7 +62,7 @@ Revoked key 0e9a…. It is refused on its next request, and the edge ends what i
 
 A key is named by its id, by eight or more of its id's first digits, or by its listed prefix. A key that leaked is revoked by itself without knowing its id: pipe it in, `billet applications keys revoke --stdin < leaked.key`. A whole key is never given as an argument, where every process on the host could read it, and the command refuses one.
 
-A revoked key is refused on its next request. What it is running (a browser session's CDP connection, a live view) is ended by the edge within about two seconds, and within thirty seconds even when another controller's clock stamped the revocation; the browser session itself is not released, and ends by its own release or timeout.
+A revoked key is refused on its next request. What it is running (a browser session's CDP connection, a live view) is ended by the edge within about two seconds, and within about thirty seconds even when another controller's clock stamped the revocation, while the ledger answers (one that does not answer holds every check back, and the request is refused at its next one); the browser session itself is not released, and ends by its own release or timeout.
 
 ## Quotas
 
@@ -78,7 +78,7 @@ A request past a quota is refused with `429 Too Many Requests`, the code `quota_
 
 ```console
 $ billet applications remove backend
-Removed application "backend" and revoked its 2 standing keys. Each is refused on its next request, and the edge ends what it was running.
+Removed application "backend" and revoked its 2 keys not yet revoked. Each is refused on its next request, and the edge ends what it was running.
 ```
 
 A removal is for good. The application's record stays, with when and by whom, and its name may be used again. `billet applications show backend` lists its keys and what was done to it (registered, its quotas changed, keys made and revoked, removed), never a key and never what a key was used for.

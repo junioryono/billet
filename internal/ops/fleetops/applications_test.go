@@ -207,6 +207,37 @@ func TestAnOperatorRevokesAKeyWithoutNamingItInArgv(t *testing.T) {
 	if revoked(short) {
 		t.Error("a command refused for a whole key in its arguments revoked it")
 	}
+
+	// A KEY PASTED WITHOUT ITS PREFIX is refused as no name, and not quoted back.
+	bare := strings.TrimPrefix(short, webauth.ApplicationKeyPrefix)
+	if err := appsErr(t, cfg, "", "keys", "revoke", bare); err == nil || strings.Contains(err.Error(), bare) ||
+		strings.Contains(err.Error(), strings.ToLower(bare)) {
+		t.Errorf("a key without its prefix: %v", err)
+	}
+
+	// WHAT ONLY LOOKS LIKE THE START OF A KEY IS AN ORDINARY ARGUMENT.
+	if _, notes := apps(t, cfg, "", "keys", "create", "backend", "--scopes", "browser:sessions", "--label",
+		"bak_production"); !strings.Contains(notes, "Made key") {
+		t.Errorf("a label beginning bak_ was refused: %q", notes)
+	}
+}
+
+// A NAME SHAPED AS AN ID IS REFUSED BEFORE GITHUB IS ASKED ANYTHING.
+func TestAnIDShapedNameAsksGitHubNothing(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+
+	asked := 0
+	resolve := func(ctx context.Context, cfg *config.Config, login string) (github.Account, error) {
+		asked++
+
+		return acmeOwner(ctx, cfg, login)
+	}
+	env, _, _ := appsEnv("")
+	err := runApplications(t.Context(), env, []string{"create", "--name", strings.Repeat("ab", 16), "--owner",
+		"acme", "--config", cfg}, resolve)
+	if err == nil || !strings.Contains(err.Error(), "not 32 hexadecimal digits") || asked != 0 {
+		t.Errorf("an id-shaped name: %v, GitHub asked %d times", err, asked)
+	}
 }
 
 // failingWriter is a stdout whose every write fails, as a full disk's does.
@@ -230,6 +261,11 @@ func TestAKeyIsNeverMadeSilentlyLostOrForever(t *testing.T) {
 	keys := mustKeys(t, cfg)
 	if len(keys) != 1 || !strings.Contains(err.Error(), "keys revoke "+keys[0].ID) {
 		t.Errorf("the failure %v does not name the one key made, %v", err, keys)
+	}
+	// SAID ON STDERR BEFORE STDOUT WAS TOUCHED, which a closed pipe can end the
+	// process at before any error is returned.
+	if len(keys) == 1 && !strings.Contains(errs.String(), "keys revoke "+keys[0].ID) {
+		t.Errorf("stderr did not name the key made before stdout was written: %q", errs.String())
 	}
 
 	for _, bad := range []string{"0s", "-1h", "43801h"} {
@@ -328,7 +364,7 @@ func TestAnOperatorSetsQuotasAndRemovesAnApplication(t *testing.T) {
 	}
 
 	out, _ := apps(t, cfg, "", "remove", "backend")
-	if !strings.Contains(out, "revoked its 1 standing keys") {
+	if !strings.Contains(out, "revoked its 1 keys not yet revoked") {
 		t.Errorf("remove said %q", out)
 	}
 	k, err := a.ApplicationKeyByHash(t.Context(), webauth.Secret(key).Hash())

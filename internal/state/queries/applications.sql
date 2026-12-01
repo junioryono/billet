@@ -81,14 +81,16 @@ SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.create
  WHERE k.key_id = @key_id;
 
 -- name: ListApplicationKeys :many
--- One application's keys, ended or not, newest first, bounded.
+-- One application's keys, ended or not, those not revoked first (at most twenty
+-- stand at once, so none hides behind the history of rotations), then newest
+-- first, bounded.
 SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.created_at, k.created_by,
        k.expires_at, k.last_used_at, k.revoked_at, k.revoked_reason, k.revoked_by,
        a.name AS application_name, a.removed_at AS application_removed_at
   FROM application_keys k
   JOIN applications a ON a.application_id = k.application_id
  WHERE k.application_id = @application_id
- ORDER BY k.created_at DESC, k.key_id DESC
+ ORDER BY CASE WHEN k.revoked_at = '' THEN 0 ELSE 1 END, k.created_at DESC, k.key_id DESC
  LIMIT CAST(@max_rows AS BIGINT);
 
 -- name: ListStandingApplicationKeysNamed :many
