@@ -297,6 +297,11 @@ func (p *Provider) destroyNeverAttached(ctx context.Context, name string, unprov
 			return errAttachedSince
 		}
 
+		// A BROWSER SESSION'S FORK IS NOT A WORKSPACE'S TO END (#1022).
+		if res.Browser != "" {
+			return errNotThisSession
+		}
+
 		// ENDED FOR ITS MISSING PROOF ONLY WHILE IT STILL LACKS ONE, read under the same
 		// hold of the lease's lock: a launch beside this one may have ended that fork and
 		// restored a proved, released one under the same name since (#1070).
@@ -325,6 +330,12 @@ func (p *Provider) destroyNotExecuting(ctx context.Context, name string) error {
 		res, err := resourcesOf(j)
 		if err != nil {
 			return err
+		}
+
+		// A BROWSER SESSION'S FORK IS NOT A WORKSPACE'S TO END (#1022): its own launch ends
+		// it, judged by its session.
+		if res.Browser != "" {
+			return errNotThisSession
 		}
 
 		return p.notExecuting(ctx, j, res)
@@ -402,6 +413,9 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 	switch {
 	case res.Workspace == nil:
 		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
+	case res.Browser != "":
+		// A BROWSER SESSION'S FORK IS NEVER GIVEN A CHECKOUT (#1022): it is no workspace's.
+		return fmt.Errorf("firecracker: %s is a browser session's microVM, which takes no checkout", name)
 	case res.Checkout != "" && res.Checkout != volume:
 		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
 	case res.CheckoutDevice == "" && !res.Released:

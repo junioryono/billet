@@ -364,3 +364,28 @@ func TestABrowserSessionIsReadyOnlyWhereItsNetworkIs(t *testing.T) {
 		t.Errorf("readiness asked the store about volumes: %q", calls)
 	}
 }
+
+// A BROWSER SESSION'S FORK IS NEVER GIVEN A CHECKOUT: a workspace's launch under its name
+// refuses it before the store is asked anything, and leaves it running.
+func TestABrowserSessionsForkIsNeverGivenACheckout(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	if _, err := launchBrowser(t, h, aBrowserSpec(), want); err != nil {
+		t.Fatalf("LaunchBrowser: %v", err)
+	}
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil {
+		t.Fatal("a workspace's launch over a browser session's fork succeeded")
+	}
+
+	if calls := h.disk.calledVolumes(); len(calls) != 0 {
+		t.Errorf("the store was asked %q for a browser session's fork", calls)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Errorf("the session's fork is found %t (%v), want it left running", found, err)
+	}
+}

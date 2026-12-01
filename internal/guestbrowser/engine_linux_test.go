@@ -93,7 +93,7 @@ func testEngine(t *testing.T) (*Engine, string, string) {
 
 	// CHROME'S PATH TAKEN, so these tests reach what they test.
 	e.hardened = filepath.Join(t.TempDir(), "hardened")
-	if err := os.WriteFile(e.hardened, nil, 0o644); err != nil {
+	if err := os.WriteFile(e.hardened, proofOf(bin), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1512,4 +1512,24 @@ func TestAStartWithoutTheHardeningsProofRunsNoChrome(t *testing.T) {
 	}
 
 	notRun(t, ran, "without the hardening's proof")
+}
+
+// A PROOF OF ANOTHER CHROME ADMITS NOT THIS ONE: an engine whose Chrome is not the one the
+// proof names runs none.
+func TestAProofOfAnotherChromeAdmitsNone(t *testing.T) {
+	e, marker, ran := testEngine(t)
+
+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(e.hardened, proofOf("/opt/other/chrome"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, ErrChromeAbsent) {
+		t.Errorf("Start with a proof of another Chrome = %v, want ErrChromeAbsent", err)
+	}
+
+	notRun(t, ran, "with a proof of another Chrome")
 }

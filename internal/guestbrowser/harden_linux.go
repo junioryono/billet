@@ -3,12 +3,14 @@
 package guestbrowser
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -119,23 +121,35 @@ func harden(chrome string, owner uint32, marker string) error {
 		return ErrChromeAbsent
 	}
 
-	return writeProof(marker)
+	return writeProof(marker, chrome)
 }
 
-// writeProof writes the proof Chrome's path was taken, whole or not at all: a file of its
-// own beside it, renamed over its name.
-func writeProof(marker string) error {
+// proofOf is what the proof says: the Chrome whose path was taken, so an engine running
+// another Chrome is never admitted by it.
+func proofOf(chrome string) []byte { return []byte(chrome + "\n") }
+
+// writeProof writes the proof chrome's path was taken, whole or not at all: a file of this
+// process's own beside it, renamed over its name.
+func writeProof(marker, chrome string) error {
 	dir := filepath.Dir(marker)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("guestbrowser: make the proof's directory: %w", err)
 	}
 
-	tmp := filepath.Join(dir, "."+filepath.Base(marker)+".new")
-	// AN EARLIER ATTEMPT'S IS REMOVED, and its absence the exclusive open below holds.
+	tmp := filepath.Join(dir, "."+filepath.Base(marker)+".new."+strconv.Itoa(os.Getpid()))
+	// AN EARLIER ATTEMPT'S OF THIS PID IS REMOVED, and its absence the exclusive open below
+	// holds.
 	_ = os.Remove(tmp)
 
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o644)
 	if err != nil {
+		return fmt.Errorf("guestbrowser: write the proof Chrome's path was taken: %w", err)
+	}
+
+	if _, err := f.Write(proofOf(chrome)); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+
 		return fmt.Errorf("guestbrowser: write the proof Chrome's path was taken: %w", err)
 	}
 
@@ -191,12 +205,14 @@ func mountOf(fd int) (regularfile.Mount, error) {
 		return regularfile.Mount{}, fmt.Errorf("guestbrowser: read which mount a name of Chrome's is on: %w", err)
 	}
 
-	m := regularfile.Mount{Dev: unix.Mkdev(stx.Dev_major, stx.Dev_minor)}
-	if stx.Mask&unix.STATX_MNT_ID != 0 {
-		m.Known, m.ID = true, stx.Mnt_id
+	// A MOUNT THE KERNEL DOES NOT NAME IS NOT JUDGED BY ITS DEVICE ALONE, which a bind mount
+	// of the same filesystem shares: this walk changes modes as root.
+	if stx.Mask&unix.STATX_MNT_ID == 0 {
+		return regularfile.Mount{}, errors.New("guestbrowser: the kernel does not say which mount a name of " +
+			"Chrome's is on")
 	}
 
-	return m, nil
+	return regularfile.Mount{Dev: unix.Mkdev(stx.Dev_major, stx.Dev_minor), Known: true, ID: stx.Mnt_id}, nil
 }
 
 // unshare takes group and other write from the directory fd, at rel below Chrome's
@@ -381,4 +397,37 @@ func takeWrite(fd int, owner uint32) error {
 	}
 
 	return nil
+}
+
+// maxProof bounds the proof read back.
+const maxProof = 4096
+
+// pathTaken answers whether the proof at marker says chrome's path was taken: a regular
+// file owner owns, in a directory the engine trusts, naming chrome. A proof that is not
+// there, or not one of those, is no; one that could not be read is an error, never no.
+func pathTaken(marker string, owner uint32, chrome string) (bool, error) {
+	if trusted(filepath.Dir(marker), owner) != nil {
+		return false, nil
+	}
+
+	f, info, err := regularfile.Open(marker, regularfile.Options{NoFollow: true})
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Uid != owner {
+		return false, nil
+	}
+
+	body, err := io.ReadAll(io.LimitReader(f, maxProof))
+	if err != nil {
+		return false, err
+	}
+
+	return bytes.Equal(body, proofOf(chrome)), nil
 }

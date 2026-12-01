@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -176,13 +177,12 @@ func (p *Provider) finishBrowser(ctx context.Context, name, session string) erro
 		return err
 	}
 
-	switch {
-	case res.Browser != session || res.Checkout != "":
-		return fmt.Errorf("firecracker: %s: %w", name, errNotThisSession)
-	case !res.Released:
-		return errNeverReleased
-	case !res.Unique.proved():
-		return errNeverProved
+	if err := judgeBrowser(res, session); err != nil {
+		if errors.Is(err, errNotThisSession) {
+			return fmt.Errorf("firecracker: %s: %w", name, err)
+		}
+
+		return err
 	}
 
 	return p.openWorkspaceNetwork(ctx, name)
@@ -210,26 +210,23 @@ func (p *Provider) destroyUnproved(ctx context.Context, name, session string) er
 	})
 }
 
-// DialBrowser connects to port of session's guest. The record is judged under the lease's
-// lock, and read again once the handshake is done: the dial stands only if the same VMM
-// (its claim's uid, which no other microVM is given while it holds it) is still the
-// session's, proved unique and released, so a VMM replaced meanwhile under the name is
-// never answered for. The lock is not held across the handshake, so a slow guest holds
-// up no teardown, restore or inventory. The jail is found wherever it is, and only this
+// browserConnectBound bounds the local connect to a VMM's vsock socket, which DialBrowser
+// makes holding the lease's lock.
+const browserConnectBound = 5 * time.Second
+
+// DialBrowser connects to port of session's guest. The record is judged, and the VMM's own
+// vsock socket connected, under the lease's lock, so the connection is to the process that
+// record describes and no other: a VMM replaced afterwards under the name has a socket of
+// its own, and a uid of its own claim proves nothing, since the lowest free one is handed
+// out again. The guest's handshake follows with the lock let go, so a slow guest holds up
+// no teardown, restore or inventory. The jail is found wherever it is, and only this
 // deployment's.
 func (p *Provider) DialBrowser(ctx context.Context, instance, session string, port int) (io.ReadWriteCloser,
 	error,
 ) {
-	j, res, err := p.browserRecord(ctx, instance, session)
+	conn, res, err := p.browserConn(ctx, instance, session)
 	if err != nil {
 		return nil, err
-	}
-
-	var d net.Dialer
-
-	conn, err := d.DialContext(ctx, "unix", j.vsockPath())
-	if err != nil {
-		return nil, fmt.Errorf("firecracker: reach %s's vsock: %w", instance, err)
 	}
 
 	stream, err := handshakeVsock(ctx, conn, res.UID, port)
@@ -239,43 +236,62 @@ func (p *Provider) DialBrowser(ctx context.Context, instance, session string, po
 		return nil, fmt.Errorf("firecracker: %s: %w", instance, err)
 	}
 
-	_, again, err := p.browserRecord(ctx, instance, session)
-	if err != nil || again.UID != res.UID {
-		_ = stream.Close()
-
-		return nil, fmt.Errorf("firecracker: %w: %s changed while it was dialled", provider.ErrWorkspaceNotRunning,
-			instance)
-	}
-
 	return stream, nil
 }
 
-// browserRecord is instance's jail and record, read under the lease's lock, when it is a
-// fork of session proved unique and released.
-func (p *Provider) browserRecord(ctx context.Context, instance, session string) (jail, resources, error) {
+// browserConn connects to instance's VMM's vsock socket under the lease's lock, when the
+// record says the instance is a fork of session proved unique and released.
+func (p *Provider) browserConn(ctx context.Context, instance, session string) (net.Conn, resources, error) {
 	if !provider.SessionID(session) {
-		return jail{}, resources{}, fmt.Errorf("firecracker: %w: the dial names no session", provider.ErrNotWorkspace)
+		return nil, resources{}, fmt.Errorf("firecracker: %w: the dial names no session", provider.ErrNotWorkspace)
 	}
 
 	unlock, err := p.lockLease(ctx, instance)
 	if err != nil {
-		return jail{}, resources{}, err
+		return nil, resources{}, err
 	}
 	defer unlock()
 
 	j, res, _, err := p.workspaceJail(instance)
 	if err != nil {
-		return jail{}, resources{}, err
+		return nil, resources{}, err
 	}
 
-	switch {
-	case res.Browser != session:
-		return jail{}, resources{}, fmt.Errorf("firecracker: %w: %s runs no such browser session",
-			provider.ErrNotWorkspace, instance)
-	case !res.Released || !res.Unique.proved():
-		return jail{}, resources{}, fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
+	if err := judgeBrowser(res, session); err != nil {
+		if errors.Is(err, errNotThisSession) {
+			return nil, resources{}, fmt.Errorf("firecracker: %w: %s runs no such browser session",
+				provider.ErrNotWorkspace, instance)
+		}
+
+		return nil, resources{}, fmt.Errorf("firecracker: %w: %s is not yet recorded proved unique and released",
 			provider.ErrWorkspaceNotRunning, instance)
 	}
 
-	return j, res, nil
+	dial, cancel := context.WithTimeout(ctx, browserConnectBound)
+	defer cancel()
+
+	var d net.Dialer
+
+	conn, err := d.DialContext(dial, "unix", j.vsockPath())
+	if err != nil {
+		return nil, resources{}, fmt.Errorf("firecracker: reach %s's vsock: %w", instance, err)
+	}
+
+	return conn, res, nil
+}
+
+// judgeBrowser is nil when res is a fork of session, with no checkout, proved unique and
+// released: errNotThisSession for a record of another session, none, or a workspace's
+// checkout, and errNeverReleased or errNeverProved for one not yet released.
+func judgeBrowser(res resources, session string) error {
+	switch {
+	case res.Workspace == nil || res.Browser != session || res.Checkout != "":
+		return errNotThisSession
+	case !res.Released:
+		return errNeverReleased
+	case !res.Unique.proved():
+		return errNeverProved
+	}
+
+	return nil
 }

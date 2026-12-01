@@ -500,8 +500,14 @@ func (e *Engine) admit(id Identity, learn bool) (*browser, Addition, error) {
 	}
 
 	// NO CHROME WHOSE WHOLE PATH WAS NOT TAKEN: the program's own path may be root's while
-	// a library beside it is not, which the check below never reads (#1022).
-	if err := proveUnique(e.hardened, e.markerOwner); err != nil {
+	// a library beside it is not, which the check below never reads (#1022). The proof names
+	// the Chrome it took, and a proof that could not be read is could-not-tell.
+	switch taken, err := pathTaken(e.hardened, e.markerOwner, e.cfg.Chrome); {
+	case err != nil:
+		e.cfg.Log.Warn("could not read whether Chrome's path was taken", "error", ioClass(err))
+
+		return nil, Addition{}, ErrInternal
+	case !taken:
 		e.cfg.Log.Warn("Chrome's path was not taken, so it is not run")
 
 		return nil, Addition{}, ErrChromeAbsent

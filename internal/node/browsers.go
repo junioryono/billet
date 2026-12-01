@@ -79,8 +79,13 @@ func (b *browserStarts) forget(compute string) {
 }
 
 // askedOf is what a start asks, as one comparable value: its session, its identity as the
-// engine reads it (defaults filled, spelling aside) and whether it learns.
+// engine is sent it (defaults filled, spelling aside, and a learning start's chosen fields
+// alone) and whether it learns.
 func askedOf(b *nodeapi.BrowserStart, id guestbrowser.Identity) (string, error) {
+	if b.Learn {
+		id = id.Chosen()
+	}
+
 	identity, err := json.Marshal(id)
 	if err != nil {
 		return "", fmt.Errorf("encode the browser session's identity: %w", err)

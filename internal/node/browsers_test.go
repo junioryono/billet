@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/guestbrowser"
@@ -245,9 +246,11 @@ type browsingHost struct {
 	mu        sync.Mutex
 	launched  []provider.Spec
 	launchErr error
-	ready     error
-	listener  *pipeListener
-	engine    *fakeEngine
+	// firstLaunchTakes is how long the first launch takes.
+	firstLaunchTakes time.Duration
+	ready            error
+	listener         *pipeListener
+	engine           *fakeEngine
 	// silentDials is how many dials of the control port find nothing listening first.
 	silentDials int
 	dialed      []int
@@ -287,6 +290,10 @@ func (h *browsingHost) LaunchBrowser(_ context.Context, spec provider.Spec, _ st
 
 	if h.launchErr != nil {
 		return nil, h.launchErr
+	}
+
+	if len(h.launched) == 1 && h.firstLaunchTakes > 0 {
+		time.Sleep(h.firstLaunchTakes)
 	}
 
 	inst := &provider.Instance{ID: spec.Name, Name: spec.Name, Running: true}
@@ -526,14 +533,19 @@ func TestABrowserWhoseEngineWillNeverStartEndsItsFork(t *testing.T) {
 				t.Fatal("a refused start answered OK")
 			}
 
-			ended := len(host.destroyAttempts) == 1 && host.destroyAttempts[0] == provider.InstanceName(
-				strings.Repeat("b", workspace.IDLength))
+			// EXACTLY ONE END, OF THIS FORK, OR NONE.
+			var want []string
+			if tc.ended {
+				want = []string{provider.InstanceName(strings.Repeat("b", workspace.IDLength))}
+			}
+
+			if !slices.Equal(host.destroyAttempts, want) || res.Workspace.NothingStarted != tc.nothingStarted {
+				t.Errorf("tried to end %v and answered nothing started %t, want %v and %t", host.destroyAttempts,
+					res.Workspace.NothingStarted, want, tc.nothingStarted)
+			}
+
 			if tc.destroyErr != nil && len(host.live) != 1 {
 				t.Errorf("a fork whose end failed is gone from the backend: %v", host.live)
-			}
-			if ended != tc.ended || res.Workspace.NothingStarted != tc.nothingStarted {
-				t.Errorf("destroyed %v and answered nothing started %t, want ended %t and %t", host.destroyed,
-					res.Workspace.NothingStarted, tc.ended, tc.nothingStarted)
 			}
 		})
 	}
@@ -666,20 +678,27 @@ func TestAReplayIsMatchedByWhatItAsks(t *testing.T) {
 
 	engine := &fakeEngine{}
 	host := newBrowsingHost(t, engine)
+	// THE FIRST RESTORE TAKES A WHILE, so its answer's timings are its own and a replay's
+	// would differ.
+	host.firstLaunchTakes = 30 * time.Millisecond
 	r := browsingRunner(t, host)
 
 	first := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false)
-	if !first.OK {
-		t.Fatalf("the launch failed: %s", first.Error)
+	if !first.OK || first.Workspace.Browser.RestoreMillis < 30 {
+		t.Fatalf("the launch answered %+v (%s), want a restore of at least 30 ms", first.Workspace.Browser,
+			first.Error)
 	}
 
-	// THE SAME IDENTITY, SPELLED OTHERWISE: its defaults written out, its members reordered.
+	// THE SAME IDENTITY, SPELLED OTHERWISE: its defaults left for the engine to fill, its
+	// members reordered and indented.
 	var fields map[string]any
 	if err := json.Unmarshal([]byte(aBrowserLaunch(t).Browser.Identity), &fields); err != nil {
 		t.Fatal(err)
 	}
 
-	fields["mode"], fields["device"], fields["rendering"] = "headful", "desktop", "software"
+	delete(fields, "mode")
+	delete(fields, "device")
+	delete(fields, "rendering")
 
 	respelled, err := json.MarshalIndent(fields, "", "  ")
 	if err != nil {

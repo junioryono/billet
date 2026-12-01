@@ -83,9 +83,13 @@ func TestHardenTakesChromesPathForTheEngine(t *testing.T) {
 		t.Fatalf("harden: %v", err)
 	}
 
-	// THE PROOF IS WRITTEN once the whole path was taken.
-	if info, err := os.Lstat(proof); err != nil || !info.Mode().IsRegular() {
-		t.Errorf("the proof Chrome's path was taken is %v, %v, want a regular file", info, err)
+	// THE PROOF IS WRITTEN once the whole path was taken, and names this Chrome.
+	if taken, err := pathTaken(proof, owner, chrome); err != nil || !taken {
+		t.Errorf("the proof says Chrome's path was taken %t (%v), want it to", taken, err)
+	}
+
+	if taken, err := pathTaken(proof, owner, filepath.Join(base, "other", "chrome")); err != nil || taken {
+		t.Errorf("the proof admits another Chrome %t (%v), want it not to", taken, err)
 	}
 
 	dir := filepath.Dir(chrome)
