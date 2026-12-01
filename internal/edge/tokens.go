@@ -3,7 +3,9 @@ package edge
 import (
 	"context"
 	"errors"
+	"hash/fnv"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -404,14 +406,36 @@ func (s *Server) fenceTokensOf(subjectID string) time.Time {
 	}
 
 	// EVERY SESSION OF THE PERSON'S, and the fence a sign-in in flight is judged
-	// by, whether or not this edge mints tokens.
+	// by, whether or not this edge mints tokens: recorded under the account's gate,
+	// so no link of the account is between its check and its commit meanwhile.
+	gate := s.accountGate(subjectID)
+	gate.Lock()
 	s.loseAccess(subjectID, at)
+	gate.Unlock()
 	s.dropPerson(subjectID)
 	if s.tokensOn() {
 		s.inflight.endPerson(subjectID)
 	}
 
 	return at
+}
+
+// accountGate is the lock of GitHub account id that a link and the recording of
+// the account's loss share.
+func (s *Server) accountGate(id string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id)) // a hash's Write never fails
+
+	return &s.accountGates[h.Sum32()%uint32(len(s.accountGates))]
+}
+
+// githubLost is what GitHub refusing a person it has named sets off, whichever
+// callback or recheck learns it: every GitHub session and approval of theirs this
+// process holds ends, the fence a sign-in in flight is judged by is set, and their
+// grants end in the ledger.
+func (s *Server) githubLost(ctx context.Context, githubID int64, by string) {
+	id := strconv.FormatInt(githubID, 10)
+	s.endTokensOf(ctx, id, s.fenceTokensOf(id), by)
 }
 
 // endTokensOf ends in the ledger every grant of a person made by the fence set

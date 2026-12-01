@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,8 +21,10 @@ import (
 // entry this process does not hold, as after a restart, is asked to sign in
 // again rather than trusted on its row alone.
 type live struct {
-	mu        sync.Mutex
-	grant     *webauth.Grant
+	mu    sync.Mutex
+	grant *webauth.Grant
+	// version is the link version of the row the grant was built from.
+	version   int64
 	token     github.UserToken
 	checkedAt time.Time
 	// failedAt is when the last recheck GitHub did not answer was, zero once one
@@ -118,6 +121,30 @@ func (s *Server) authenticated(next http.Handler, resource string) http.Handler 
 		ctx, cancel := a.grant.Bind(r.Context())
 		defer cancel()
 
+		// NO LONGER THAN THE PROXY'S TOKEN IT CAME THROUGH: a later token can expire
+		// sooner than the one that made the session, and the request it admitted ends
+		// with it, while the session and other requests go on.
+		if !a.until.IsZero() {
+			var cancelUntil context.CancelFunc
+			ctx, cancelUntil = context.WithDeadlineCause(ctx, a.until, errProxyTokenOver)
+			defer cancelUntil()
+
+			// A TOKEN THAT LAPSED SINCE IT WAS VERIFIED admits nothing: the handler is
+			// never started on a context already over, which one that answers without
+			// reading it would not notice. Told by the token's own deadline and the
+			// clock, never by the request's: the cookies stay, and the next request
+			// through the proxy carries a token that holds.
+			if errors.Is(context.Cause(ctx), errProxyTokenOver) || !a.until.After(s.opts.Now()) {
+				refuseProxyToken.write(w, s.cookies)
+
+				return
+			}
+		}
+		// A REQUEST ITS CLIENT ALREADY GAVE UP is not dispatched.
+		if r.Context().Err() != nil {
+			return
+		}
+
 		// NO HANDLER RUNS UNDER A GRANT ALREADY OVER. A bearer token's is over when
 		// the token expired; a session's, asked about twice, is over only when it
 		// ended again in between, which says nothing of whether the session stands,
@@ -157,6 +184,9 @@ type authentication struct {
 	perRequest bool
 	csrfHash   string
 	refused    *refusal
+	// until, when set, is when the proxy's token this request came through
+	// expires: the request ends then, though its session goes on.
+	until time.Time
 	// bearer says a bearer token was presented, which a refusal's challenge
 	// names as invalid.
 	bearer bool
@@ -184,9 +214,9 @@ func (s *Server) authenticate(r *http.Request, resource string) authentication {
 
 		return authentication{grant: g, perRequest: true, refused: refused, bearer: true}
 	case hasSession:
-		g, csrf, refused := s.session(r.Context(), token)
+		g, csrf, until, refused := s.session(r, token)
 
-		return authentication{grant: g, csrfHash: csrf, refused: refused}
+		return authentication{grant: g, csrfHash: csrf, refused: refused, until: until}
 	}
 
 	return authentication{refused: refuseNoCredential}
@@ -232,8 +262,12 @@ func (s *Server) bearer(ctx context.Context, header []string, resource string) (
 		return nil, refuseBearer
 	}
 
+	// A PROXY'S TOKEN IS A BROWSER'S, AND NEVER A BEARER TOKEN: it rides every
+	// request the proxy lets through, where an origin, a log or a hop can see it,
+	// and a session made from it is held to it and revocable, which a bearer token
+	// is neither. The rule is the configuration's client_id-is-not-audience one.
 	issuer, ok := s.issuerNamed(iss)
-	if !ok {
+	if !ok || issuer.Assertion != nil {
 		return nil, refuseBearer
 	}
 
@@ -284,101 +318,614 @@ func (s *Server) issuerNamed(iss string) (Issuer, bool) {
 	return Issuer{}, false
 }
 
+// sessionReads bounds how many times one request reads its session's row: a
+// grant that ended while the request was being authenticated, or a link that
+// moved on after the row was read, is read again, and a session that keeps
+// changing under its request is answered could-not-tell.
+const sessionReads = 3
+
 // session is a session token's grant: the row read at every request, so a
 // session ended anywhere is refused on its next request, and the grant this
 // process holds for it, read again from GitHub once it is older than the
-// recheck.
-func (s *Server) session(ctx context.Context, token webauth.Secret) (*webauth.Grant, string, *refusal) {
-	return s.sessionByHash(ctx, token.Hash())
+// recheck. A session an issuer with an assertion made is held to a matching
+// assertion on the request, whose expiry it also answers, zero for none.
+func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant, string, time.Time, *refusal) {
+	return s.sessionRead(r.Context(), r, token.Hash())
 }
 
-// sessionByHash is session for the hash of a session's token: what a preview session
-// holds of its parent's, never the token itself.
+// sessionByHash is session for the hash of a session's token: what a preview
+// session holds of its parent's, never the token itself. It holds no session to a
+// proxy's assertion, having no request to the control plane's origin to read one
+// from; a preview is a GitHub sign-in's alone (mayPreview), never an issuer's
+// session, so none it reads was made from one.
 func (s *Server) sessionByHash(ctx context.Context, tokenHash string) (*webauth.Grant, string, *refusal) {
+	g, csrf, _, refused := s.sessionRead(ctx, nil, tokenHash)
+
+	return g, csrf, refused
+}
+
+// sessionRead reads a session by its token's hash until a reading holds, at most
+// sessionReads times; r, when given, is the request it is held to an assertion
+// on.
+func (s *Server) sessionRead(ctx context.Context, r *http.Request, tokenHash string,
+) (*webauth.Grant, string, time.Time, *refusal) {
+	for range sessionReads {
+		g, csrf, until, refused, again := s.sessionOnce(ctx, r, tokenHash)
+		if !again {
+			return g, csrf, until, refused
+		}
+	}
+
+	return nil, "", time.Time{}, refuseUnavailable
+}
+
+// sessionOnce is one reading of a session for a request; again says the reading
+// went stale before it was done and the row is to be read again.
+func (s *Server) sessionOnce(ctx context.Context, r *http.Request, tokenHash string,
+) (*webauth.Grant, string, time.Time, *refusal, bool) {
+	// THE GENERATION BEFORE THE ROW IS READ: a link, an unlink or an end this
+	// process sees through after this read moves it, and liveFor then builds
+	// nothing from the older row.
+	gen := s.generation()
+
 	row, err := s.opts.Store.Read(ctx, tokenHash)
 	switch {
 	case errors.Is(err, ErrNoSession):
-		return nil, "", refuseNoSession
+		return nil, "", time.Time{}, refuseNoSession, false
 	case err != nil:
 		s.opts.Log.Warn("a session could not be read", "error", err)
 
-		return nil, "", refuseUnavailable
+		return nil, "", time.Time{}, refuseUnavailable, false
 	}
 
 	now := s.opts.Now()
 	if !row.standsAt(now) {
 		s.drop(row.ID)
 
-		return nil, "", refuseNoSession
+		return nil, "", time.Time{}, refuseNoSession, false
+	}
+	if refused := s.heldBack(&row); refused != nil {
+		return nil, "", time.Time{}, refused, false
 	}
 
-	l, ok := s.liveFor(&row)
-	if !ok {
-		return nil, "", refuseSignInAgain
+	l, ok, stale := s.liveFor(&row, gen)
+	switch {
+	case stale:
+		return nil, "", time.Time{}, nil, true
+	case !ok:
+		return nil, "", time.Time{}, refuseSignInAgain, false
+	}
+
+	var until time.Time
+	if r != nil {
+		var refused *refusal
+		if until, refused = s.holdsAssertion(r, &row); refused != nil {
+			return nil, "", time.Time{}, refused, false
+		}
 	}
 
 	if row.Kind == webauth.KindGitHub {
 		if refused := s.recheck(ctx, &row, l, now); refused != nil {
-			return nil, "", refused
+			return nil, "", time.Time{}, refused, false
 		}
+	}
+
+	// ADMITTED UNDER THE EDGE'S LOCK, LAST, after the proxy's token was verified,
+	// which takes time: an issuer's session is not served once its person was
+	// marked unsettled or the session barred meanwhile, nor on a grant this
+	// process no longer holds for it (one unknownOutcome took, and ends just after
+	// the lock is released).
+	if refused, again := s.admitted(&row, l); refused != nil || again {
+		return nil, "", time.Time{}, refused, again
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	// A GRANT THAT ENDED WHILE THE REQUEST WAS AUTHENTICATED says nothing of the
+	// session by itself (a link, or a narrower recheck, replaces it): the row is
+	// read again, and only a row that no longer stands refuses the session.
 	if !l.grant.Holds() {
-		return nil, "", refuseNoSession
+		return nil, "", time.Time{}, nil, true
 	}
 
-	return l.grant, row.CSRFHash, nil
+	return l.grant, row.CSRFHash, until, nil, false
 }
 
-// liveFor is the live entry for a standing session. An issuer's session is
-// rebuilt from the issuer's grant, which the configuration holds; a GitHub
-// person's cannot be, since only this process held their token.
-func (s *Server) liveFor(row *Session) (*live, bool) {
+// heldBack is heldBackLocked under s.mu.
+func (s *Server) heldBack(row *Session) *refusal {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if l, ok := s.live[row.ID]; ok {
-		l.mu.Lock()
-		holds := l.grant.Holds()
-		l.mu.Unlock()
+	return s.heldBackLocked(row)
+}
 
-		if holds {
-			return l, true
-		}
-
-		delete(s.live, row.ID)
-		if row.Kind == webauth.KindGitHub {
-			return nil, false
+// heldBackLocked is the one decision both of a request's admissions make, read
+// under s.mu at once: THE BAR FIRST, so the session whose link's outcome is
+// unknown signs in again while its person's other sessions wait (503).
+func (s *Server) heldBackLocked(row *Session) *refusal {
+	if until, barred := s.barred[row.ID]; barred && until.After(s.opts.Now()) {
+		return refuseSignInAgain
+	}
+	if row.Kind == webauth.KindOIDC {
+		if _, unsettled := s.unsettled[subjectKey(row.Issuer, row.Subject)]; unsettled {
+			return refuseUnavailable
 		}
 	}
 
+	return nil
+}
+
+// admitted is a request's last admission for an issuer's session, under s.mu: a
+// refusal for a person unsettled or a session barred, and again for a grant no
+// longer the one held, which the request reads its row to rebuild.
+func (s *Server) admitted(row *Session, l *live) (*refusal, bool) {
 	if row.Kind != webauth.KindOIDC {
 		return nil, false
 	}
 
-	issuer, ok := s.issuerNamed(row.Issuer)
-	if !ok {
-		return nil, false
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if refused := s.heldBackLocked(row); refused != nil {
+		return refused, false
+	}
+
+	return nil, s.live[row.ID] != l
+}
+
+// generation is how many invalidations this process has recorded.
+func (s *Server) generation() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.gen
+}
+
+// invalidation is when this process last ended something for a session's sake,
+// or for a person's: a request that read a row of that session, or of that
+// person, before it builds no grant from the row.
+type invalidation struct {
+	gen uint64
+	at  time.Time
+}
+
+// How long an invalidation is kept, and past how many they are pruned: far past
+// any one request's reading of its row, which is all an invalidation is for. A
+// request whose reading began before the newest one pruned is treated as
+// concerned, which only reads its row again; time, never a count, decides what is
+// pruned, so a burst of ends cannot push out what a reading needs.
+const (
+	invalidationsFor  = time.Minute
+	invalidationsKept = 4096
+)
+
+// subjectKey names one subject of one issuer among the invalidations.
+func subjectKey(issuer, subject string) string {
+	return issuer + "\x00" + subject
+}
+
+// invalidate records an invalidation of session id or of subject (a subjectKey),
+// under s.mu.
+//
+// ONLY WHAT ENDED SOMETHING IS RECORDED, never a request's own cleanup of a row
+// that already ended, and each names what it concerns: the generation is shared,
+// and a cookie of an ended session replayed at request rate would otherwise keep
+// every other session's grant from being built.
+func (s *Server) invalidate(id, subject string) {
+	s.gen++
+	now := s.opts.Now()
+	if s.invalidated == nil {
+		s.invalidated = make(map[string]invalidation)
+	}
+	// PRUNED ONLY ONCE THE MAP HAS DOUBLED since it last was, so a burst of ends
+	// younger than the window costs each one its insert, never a walk of the map.
+	if len(s.invalidated) >= max(invalidationsKept, s.invalidatedPruneAt) {
+		for k, v := range s.invalidated {
+			if now.Sub(v.at) > invalidationsFor {
+				s.prunedThrough = max(s.prunedThrough, v.gen)
+				delete(s.invalidated, k)
+			}
+		}
+		s.invalidatedPruneAt = 2 * len(s.invalidated)
+	}
+
+	if id != "" {
+		s.invalidated["session\x00"+id] = invalidation{gen: s.gen, at: now}
+	}
+	if subject != "" {
+		s.invalidated["subject\x00"+subject] = invalidation{gen: s.gen, at: now}
+	}
+}
+
+// invalidatedSince says, under s.mu, whether an invalidation recorded after gen
+// concerns the session of row or its subject.
+func (s *Server) invalidatedSince(gen uint64, row *Session) bool {
+	switch {
+	case s.gen == gen:
+		return false
+	case gen < s.prunedThrough:
+		return true
+	}
+
+	return s.invalidated["session\x00"+row.ID].gen > gen ||
+		s.invalidated["subject\x00"+subjectKey(row.Issuer, row.Subject)].gen > gen
+}
+
+// barLocked keeps this process from serving session id again before until, under
+// s.mu; pruneRecords forgets the bars that have run out.
+func (s *Server) barLocked(id string, until time.Time) {
+	if s.barred == nil {
+		s.barred = make(map[string]time.Time)
+	}
+	s.barred[id] = until
+}
+
+// admitsLink says, under s.mu, whether a link may still be written for grant g:
+// it holds, its session is not barred, and its person is not unsettled. The bar
+// and the unsettled mark cover the moment after unknownOutcome marks them and
+// before the grants it took are ended, which happens outside the lock.
+func (s *Server) admitsLink(g *webauth.Grant) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := g.Principal
+	until, barred := s.barred[p.SessionID]
+	_, unsettled := s.unsettled[subjectKey(p.Issuer, p.Subject)]
+	// THE GRANT THIS PROCESS HOLDS FOR THE SESSION NOW, not one a link or an unlink
+	// took under this lock and ends just after releasing it.
+	l, held := s.live[p.SessionID]
+
+	return g.Holds() && held && l.grant == g && (!barred || !until.After(s.opts.Now())) && !unsettled
+}
+
+// pruneRecords forgets, under s.mu, the invalidations and observed ends older than
+// their windows, whatever the maps' sizes, and rebuilds a map left far smaller
+// than it was, so a burst's storage is given back; the watch runs it now and
+// then.
+func (s *Server) pruneRecords() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.opts.Now()
+	before := len(s.invalidated)
+	kept := make(map[string]invalidation)
+	for k, v := range s.invalidated {
+		if now.Sub(v.at) > invalidationsFor {
+			s.prunedThrough = max(s.prunedThrough, v.gen)
+
+			continue
+		}
+		kept[k] = v
+	}
+	// REBUILT, never trimmed in place, so a map a burst grew gives its storage back.
+	if len(kept) < before {
+		s.invalidated = kept
+	}
+	s.invalidatedPruneAt = 2 * len(s.invalidated)
+
+	for k, t := range s.barred {
+		if !t.After(now) {
+			delete(s.barred, k)
+		}
+	}
+
+	seen := make(map[string]time.Time)
+	for k, t := range s.seen {
+		if now.Sub(t) <= endsSeenFor {
+			seen[k] = t
+		}
+	}
+	if len(seen) < len(s.seen) {
+		s.seen = seen
+	}
+	s.seenPruneAt = 2 * len(s.seen)
+}
+
+// isUnsettled says whether a link of unknown outcome left a person unsettled.
+func (s *Server) isUnsettled(issuer, subject string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, ok := s.unsettled[subjectKey(issuer, subject)]
+
+	return ok
+}
+
+// unknownOutcome answers a write of a person's link (made or removed) whose
+// outcome is not known: it may have committed with its answer lost, and a read
+// beside the writer could still see the rows before it, then the commit land.
+//
+// AT ONCE AND UNDER ONE LOCK, BEFORE ANY WRITE IS TRIED: session id is barred for
+// as long as its row could stand (until), the person is unsettled with id
+// pending, so none of their sessions is served, and every grant of theirs is
+// invalidated and ended. Then id's end, a write the ledger orders behind the
+// unknown one, is tried now and, until it succeeds, every settleEvery on the
+// edge's own life; the person is settled, under the lock that invalidates them
+// again, only once every session pending for them is ended, so every row of
+// theirs read after says how each write went.
+func (s *Server) unknownOutcome(id, issuer, subject string, until time.Time) {
+	key := subjectKey(issuer, subject)
+
+	s.mu.Lock()
+	s.barLocked(id, until)
+	if s.unsettled == nil {
+		s.unsettled = make(map[string]map[string]bool)
+	}
+	pending, running := s.unsettled[key]
+	if !running {
+		pending = make(map[string]bool)
+		s.unsettled[key] = pending
+	}
+	pending[id] = true
+	// THE PERSON, NOT ONLY THE SESSION: a sibling's request that passed the
+	// unsettled check just before this lock, its row already read, finds the
+	// generation moved for its subject and reads again, meeting the check.
+	s.invalidate(id, key)
+	ending := s.heldFor(issuer, subject, func(webauth.Principal) bool { return false })
+	every := s.settleEvery
+	s.mu.Unlock()
+	endGrants(ending)
+
+	if running {
+		return
+	}
+	if s.settleOnce(key) && s.settled(key, issuer, subject) {
+		return
+	}
+
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+
+		for {
+			select {
+			case <-s.base.Done():
+				return
+			case <-t.C:
+			}
+
+			if s.settleOnce(key) && s.settled(key, issuer, subject) {
+				return
+			}
+		}
+	}()
+}
+
+// settled clears a person no session of whose is pending, under the lock that
+// invalidates them and ends what their grants run, and says whether it did.
+func (s *Server) settled(key, issuer, subject string) bool {
+	s.mu.Lock()
+	if len(s.unsettled[key]) != 0 {
+		s.mu.Unlock()
+
+		return false
+	}
+	s.invalidate("", key)
+	ending := s.heldFor(issuer, subject, func(webauth.Principal) bool { return false })
+	delete(s.unsettled, key)
+	s.mu.Unlock()
+	endGrants(ending)
+
+	return true
+}
+
+// settleOnce tries to end each session pending for a person once, and says
+// whether none is left pending.
+func (s *Server) settleOnce(key string) bool {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.unsettled[key]))
+	for id := range s.unsettled[key] {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+
+	for _, id := range ids {
+		ctx, cancel := context.WithTimeout(s.base, 10*time.Second)
+		_, err := s.opts.Store.End(ctx, id, EndLinkUnconfirmed, "")
+		cancel()
+		if err != nil {
+			s.opts.Log.Warn("a session whose link could not be confirmed could not be ended", "session", id,
+				"error", err)
+
+			continue
+		}
+
+		s.mu.Lock()
+		delete(s.unsettled[key], id)
+		s.mu.Unlock()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return len(s.unsettled[key]) == 0
+}
+
+// sawEnd records, under s.mu, that this process observed session id's end, and
+// says whether it had already; each is kept for endsSeenFor, pruned by time once
+// there are many, never forgotten whole, so the watch seeing a large revocation
+// again within its overlap records none of it twice.
+func (s *Server) sawEnd(id string) bool {
+	if _, ok := s.seen[id]; ok {
+		return true
+	}
+
+	now := s.opts.Now()
+	if s.seen == nil {
+		s.seen = make(map[string]time.Time)
+	}
+	if len(s.seen) >= max(endsSeenKept, s.seenPruneAt) {
+		for k, t := range s.seen {
+			if now.Sub(t) > endsSeenFor {
+				delete(s.seen, k)
+			}
+		}
+		s.seenPruneAt = 2 * len(s.seen)
+	}
+	s.seen[id] = now
+
+	return false
+}
+
+// Past how many observed ends they are pruned, and how long each is kept: well
+// past the watch's overlap, which sees an end again for 30 s after it.
+const (
+	endsSeenKept = 4096
+	endsSeenFor  = 10 * time.Minute
+)
+
+// isBarred says whether session id is barred at now.
+func (s *Server) isBarred(id string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	t, ok := s.barred[id]
+
+	return ok && t.After(now)
+}
+
+// endGrants ends, outside s.mu, the grants taken from the live map under it.
+func endGrants(ending []*live) {
+	for _, l := range ending {
+		l.mu.Lock()
+		l.grant.End()
+		l.mu.Unlock()
+	}
+}
+
+// heldFor takes from the live map, under s.mu, every grant of an issuer's
+// subject that keep does not keep, each read under its own lock.
+func (s *Server) heldFor(issuer, subject string, keep func(webauth.Principal) bool) []*live {
+	var ending []*live
+	for id, l := range s.live {
+		l.mu.Lock()
+		p := l.grant.Principal
+		l.mu.Unlock()
+		if p.Kind == webauth.KindOIDC && p.Issuer == issuer && p.Subject == subject && !keep(p) {
+			ending = append(ending, l)
+			delete(s.live, id)
+		}
+	}
+
+	return ending
+}
+
+// relinked ends every grant this process holds for one subject of one issuer
+// that does not count as the GitHub account a link just committed, on every
+// session of theirs (a link can rename the account on each, or end them), and
+// moves the generation, so a request that read a row of theirs before the link
+// builds nothing from it. A grant that already counts as the account, one a
+// request built from the committed row, goes on.
+func (s *Server) relinked(issuer, subject string, now GitHubLink) {
+	want := webauth.Principal{LinkedID: strconv.FormatInt(now.ID, 10), LinkedLogin: now.Login}
+
+	s.mu.Lock()
+	s.invalidate("", subjectKey(issuer, subject))
+	ending := s.heldFor(issuer, subject, func(p webauth.Principal) bool { return sameGitHub(p, want) })
+	s.mu.Unlock()
+
+	endGrants(ending)
+}
+
+// unlinked ends every grant this process holds for one subject of one issuer,
+// whose link was removed and every session with it, and records it, so a request
+// that read a row of theirs before builds nothing from it.
+func (s *Server) unlinked(issuer, subject string) {
+	s.mu.Lock()
+	s.invalidate("", subjectKey(issuer, subject))
+	ending := s.heldFor(issuer, subject, func(webauth.Principal) bool { return false })
+	s.mu.Unlock()
+
+	endGrants(ending)
+}
+
+// liveFor is the live entry for a standing session. An issuer's session is
+// rebuilt from the issuer's grant, which the configuration holds; a GitHub
+// person's cannot be, since only this process held their token. stale says the
+// row was read before a link this process saw through, and nothing was built.
+//
+// AN ISSUER'S SESSION'S GRANT FOLLOWS ITS ROW, under s.mu: a held grant naming
+// another GitHub person than a NEWER row and the configuration give (a link made
+// or renamed, or linking turned off) is ended, with whatever it authorised, and
+// rebuilt from the row. A held grant built from a newer row than this one, by its
+// link version, is the one served: a request that read the row before a link
+// never ends the grant built after it. A ROW READ BEFORE THE GENERATION MOVED IS
+// NOT ONE TO BUILD FROM: once it has moved since gen, taken before the row was
+// read, an issuer's grant is neither built nor replaced from it, so a request
+// that read the row before a link, an unlink or an end cannot install what the
+// row said then; it reads the row again.
+func (s *Server) liveFor(row *Session, gen uint64) (*live, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	issuer, known := s.issuerNamed(row.Issuer)
+	movedOn := row.Kind == webauth.KindOIDC && s.invalidatedSince(gen, row)
+
+	if l, ok := s.live[row.ID]; ok {
+		l.mu.Lock()
+		holds := l.grant.Holds()
+		older := row.Kind == webauth.KindOIDC && row.LinkVersion < l.version
+		same := row.Kind != webauth.KindOIDC || sameGitHub(l.grant.Principal, principalOf(row, issuer.LinkGitHub))
+		switch {
+		case holds && (older || same):
+			l.version = max(l.version, row.LinkVersion)
+			l.mu.Unlock()
+
+			return l, true, false
+		case holds && movedOn:
+			l.mu.Unlock()
+
+			return nil, false, true
+		case holds:
+			l.grant.End()
+		}
+		l.mu.Unlock()
+
+		delete(s.live, row.ID)
+		if row.Kind == webauth.KindGitHub {
+			return nil, false, false
+		}
+	}
+
+	switch {
+	case row.Kind != webauth.KindOIDC || !known:
+		return nil, false, false
+	case movedOn:
+		return nil, false, true
 	}
 
 	scope := issuer.Grant.Within(s.opts.Served)
 	if scope.Empty() {
-		return nil, false
+		return nil, false, false
 	}
 
-	l := &live{grant: webauth.NewGrant(s.base, principalOf(row), scope, row.ExpiresAt), checkedAt: s.opts.Now()}
+	l := &live{grant: webauth.NewGrant(s.base, principalOf(row, issuer.LinkGitHub), scope, row.ExpiresAt),
+		version: row.LinkVersion, checkedAt: s.opts.Now()}
 	s.live[row.ID] = l
 
-	return l, true
+	return l, true, false
 }
 
-// principalOf is who a session row is for.
-func principalOf(row *Session) webauth.Principal {
-	return webauth.Principal{Kind: row.Kind, Issuer: row.Issuer, Subject: row.Subject, SubjectID: row.SubjectID,
+// sameGitHub says two principals count as the same GitHub person, or both as
+// none.
+func sameGitHub(a, b webauth.Principal) bool {
+	return a.LinkedID == b.LinkedID && a.LinkedLogin == b.LinkedLogin
+}
+
+// principalOf is who a session row is for. linking says the row's issuer lets
+// its people link GitHub: a link is read only then, so turning linking off ends
+// every link's authority at the session's next request.
+func principalOf(row *Session, linking bool) webauth.Principal {
+	p := webauth.Principal{Kind: row.Kind, Issuer: row.Issuer, Subject: row.Subject, SubjectID: row.SubjectID,
 		DisplayName: row.DisplayName, SessionID: row.ID}
+	// A LINK IS AN ISSUER'S SUBJECT'S ALONE: a GitHub person's row never carries
+	// one, and one that somehow did is not read.
+	if linking && row.Kind == webauth.KindOIDC && row.Linked.ID > 0 && row.Linked.Login != "" {
+		p.LinkedID, p.LinkedLogin = strconv.FormatInt(row.Linked.ID, 10), row.Linked.Login
+	}
+
+	return p
 }
 
 // recheckBudget bounds one recheck, which may refresh a token and read every
@@ -546,7 +1093,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	// the session on: a request running for a repository the person can no longer
 	// see must not keep running.
 	if !l.grant.Rescope(scope) {
-		l.grant = webauth.NewGrant(s.base, principalOf(row), scope, row.ExpiresAt) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
+		l.grant = webauth.NewGrant(s.base, principalOf(row, false), scope, row.ExpiresAt) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 	}
 
 	return nil
@@ -631,19 +1178,41 @@ func (s *Server) revoke(ctx context.Context, row *Session, by string) {
 	if _, err := s.opts.Store.End(ctx, row.ID, EndRevoked, by); err != nil {
 		s.opts.Log.Warn("a session could not be ended in the ledger", "session", row.ID, "error", err)
 	}
+	s.ended(row.ID)
 }
 
-// drop ends the grant this process holds for a session and forgets it.
+// drop ends the grant this process holds for a session that ended and forgets
+// it, recording an invalidation when there was a grant to end or this is the
+// first time this process sees the end (a request that read the row before it
+// then builds nothing from it): a request's cleanup of a row it found ended, and
+// the watch seeing again an end it already saw, invalidate nothing more.
 func (s *Server) drop(id string) {
 	s.mu.Lock()
+	l, ok := s.live[id]
+	if first := !s.sawEnd(id); ok || first {
+		s.invalidate(id, "")
+	}
+	delete(s.live, id)
+	s.mu.Unlock()
+
+	if ok {
+		endGrants([]*live{l})
+	}
+}
+
+// ended is drop for an end this process wrote itself (a sign-out, a revocation,
+// a link it could not confirm), recorded whether or not a grant was held, so a
+// request that read the session's row before the end builds nothing from it.
+func (s *Server) ended(id string) {
+	s.mu.Lock()
+	s.sawEnd(id)
+	s.invalidate(id, "")
 	l, ok := s.live[id]
 	delete(s.live, id)
 	s.mu.Unlock()
 
 	if ok {
-		l.mu.Lock()
-		l.grant.End()
-		l.mu.Unlock()
+		endGrants([]*live{l})
 	}
 }
 
@@ -671,6 +1240,9 @@ const (
 	// committed later than the overlap, or stamped by a clock further behind, is
 	// not missed until the grant's own expiry.
 	reconcileEvery = 30 * time.Second
+	// pruneEvery is how often the watch forgets what is past its window in the
+	// records of invalidations and observed ends.
+	pruneEvery = time.Minute
 	// reconcilePages bounds what one look reads of a reconciliation; a pass with
 	// more to read goes on at the next look.
 	reconcilePages = 20
@@ -691,6 +1263,7 @@ func (s *Server) Watch(ctx context.Context) {
 
 	since, after := s.opts.Now().Add(-watchOverlap), ""
 	reconciled := s.opts.Now()
+	pruned := reconciled
 	var pass *reconciliation
 
 	// THE TOKENS' OWN CURSOR AND RECONCILIATION, never the sessions': a token's
@@ -709,6 +1282,12 @@ func (s *Server) Watch(ctx context.Context) {
 
 		now := s.opts.Now()
 
+		// THE RECORDS ARE PRUNED WHETHER OR NOT A GRANT IS HELD: an edge left idle
+		// after a burst of ends gives back what the burst took.
+		if now.Sub(pruned) >= pruneEvery {
+			s.pruneRecords()
+			pruned = now
+		}
 		if s.opts.Previews != nil {
 			s.reapPreviews(now)
 		}

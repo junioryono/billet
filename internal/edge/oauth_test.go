@@ -705,7 +705,7 @@ func TestAnUntrustedRedirectIsNeverSentAnything(t *testing.T) {
 		}
 	}
 
-	oidcOnly := r.signInOIDC(time.Hour)
+	oidcOnly := r.signInOIDC()
 	ok := newAuthorization(t, client, "https://good.test/cb", "")
 	if rec := r.do(http.MethodGet, "/oauth/authorize?"+ok.values().Encode(), oidcOnly.send); rec.Code != http.StatusForbidden {
 		t.Errorf("an issuer's session approving a client: %d", rec.Code)

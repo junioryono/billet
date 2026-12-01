@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/state"
@@ -33,6 +34,14 @@ type EdgeSessionEnd string
 const (
 	EdgeSignedOut EdgeSessionEnd = "signed_out"
 	EdgeRevoked   EdgeSessionEnd = "revoked"
+	// EdgeSuperseded is a session whose subject linked a GitHub account other
+	// than the one it carries, or carries none of, after it began.
+	EdgeSuperseded EdgeSessionEnd = "superseded"
+	// EdgeUnlinked is a session whose subject's link was removed.
+	EdgeUnlinked EdgeSessionEnd = "unlinked"
+	// EdgeLinkUnconfirmed is a session whose link write's outcome its edge could
+	// not learn.
+	EdgeLinkUnconfirmed EdgeSessionEnd = "link_unconfirmed"
 )
 
 // edgeSessionHash is what a stored hash and a session id look like: lower-case
@@ -56,6 +65,9 @@ type NewEdgeSession struct {
 	DisplayName string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
+	// ByAssertion says an issuer signed the person in from an identity-aware
+	// proxy's token, which the edge then holds the session to. An issuer's alone.
+	ByAssertion bool
 }
 
 // EdgeSession is one session as the ledger holds it. EndedAt is zero while it
@@ -72,6 +84,14 @@ type EdgeSession struct {
 	ExpiresAt   time.Time
 	EndedAt     time.Time
 	EndedReason EdgeSessionEnd
+	// LinkedID and LinkedLogin are the GitHub account the session counts as, which
+	// only a link read from the ledger puts there; zero and empty for none.
+	LinkedID    int64
+	LinkedLogin string
+	ByAssertion bool
+	// LinkVersion counts the changes to the session's link, so a reader can tell
+	// which of two reads of it is the newer.
+	LinkVersion int64
 }
 
 // StandsAt says the session authorises requests at now: it has not ended and
@@ -86,9 +106,34 @@ type EndedEdgeSession struct {
 	EndedAt time.Time
 }
 
-// CreateEdgeSession writes one session. It is written only after the person's
-// sign-in and what they may see were proved, outside this transaction.
+// CreateEdgeSession writes one session, carrying no GitHub link: only
+// CreateLinkedEdgeSession, which reads the link from the ledger, writes one. It
+// is written only after the person's sign-in and what they may see were proved,
+// outside this transaction.
 func (a *Allocator) CreateEdgeSession(ctx context.Context, s NewEdgeSession) error {
+	if err := checkNewEdgeSession(&s); err != nil {
+		return err
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		// COUNTED AT THE WRITER'S TIME, not the request's: a slot freed, or an hour
+		// passed, while the request waited for the writer is one it may have.
+		at := a.now()
+		if !s.ExpiresAt.After(at) {
+			return ErrEdgeSessionExpired
+		}
+
+		return createEdgeSession(ctx, tx, s, EdgeGitHubLink{}, at)
+	})
+}
+
+// ErrEdgeSessionExpired is a session the writer reached at or after the time it
+// would have expired: nothing is written, and no bound is spent on it.
+var ErrEdgeSessionExpired = errors.New("alloc: the session would have expired before it was written")
+
+// checkNewEdgeSession refuses a session the ledger should not keep, before
+// anything is written.
+func checkNewEdgeSession(s *NewEdgeSession) error {
 	switch {
 	case !edgeSessionID.MatchString(s.ID):
 		return errors.New("alloc: a session's id is 32 lower-case hex digits")
@@ -98,21 +143,70 @@ func (a *Allocator) CreateEdgeSession(ctx context.Context, s NewEdgeSession) err
 		return fmt.Errorf("alloc: a session is signed in through github or oidc, not %q", s.Kind)
 	case s.Issuer == "" || s.Subject == "":
 		return errors.New("alloc: a session names its issuer and its subject")
+	case strings.ContainsRune(s.Issuer, 0) || strings.ContainsRune(s.Subject, 0):
+		return errors.New("alloc: a session's issuer and subject hold no NUL, which PostgreSQL cannot store")
 	case s.CreatedAt.IsZero() || !s.ExpiresAt.After(s.CreatedAt):
 		return errors.New("alloc: a session expires after it was created")
+	case s.ByAssertion && s.Kind != EdgeSessionOIDC:
+		return errors.New("alloc: only a session an issuer signed in is made from a proxy's assertion")
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if err := state.WriteQueries(tx).CreateEdgeSession(ctx, ledgerdb.CreateEdgeSessionParams{
-			SessionID: s.ID, TokenHash: s.TokenHash, CsrfHash: s.CSRFHash, Kind: string(s.Kind),
-			Issuer: s.Issuer, Subject: s.Subject, SubjectID: s.SubjectID, DisplayName: s.DisplayName,
-			CreatedAt: ts(s.CreatedAt), ExpiresAt: ts(s.ExpiresAt),
-		}); err != nil {
-			return fmt.Errorf("alloc: write a session: %w", err)
-		}
+	return nil
+}
 
-		return nil
-	})
+// The bounds on the sessions a proxy's assertion makes for one subject of one
+// issuer: such a sign-in costs a request and nothing else. MaxAssertionSessions
+// may stand at once, and MaxAssertionSessionsPerHour may be written in an hour,
+// standing or not, since every row is kept past its end until retention removes
+// it, so a sign-in and sign-out repeated would otherwise fill the ledger.
+const (
+	MaxAssertionSessions        = 32
+	MaxAssertionSessionsPerHour = 120
+)
+
+// ErrTooManyEdgeSessions is a subject past either bound.
+var ErrTooManyEdgeSessions = errors.New("alloc: this person holds, or has made, as many sessions as one may")
+
+// createEdgeSession writes one session inside tx, stamped with the writer's time
+// at, which its bounds are counted at too, carrying link, which is the
+// zero link or one this transaction read from the ledger, and nothing a caller
+// said. A session a proxy's assertion made is refused, ErrTooManyEdgeSessions,
+// once its subject holds MaxAssertionSessions standing or made
+// MaxAssertionSessionsPerHour in the hour before it, counted in tx.
+func createEdgeSession(ctx context.Context, tx *sql.Tx, s NewEdgeSession, link EdgeGitHubLink, at time.Time,
+) error {
+	byAssertion := int64(0)
+	if s.ByAssertion {
+		byAssertion = 1
+
+		q := state.ReadQueries(tx)
+		standing, err := q.CountStandingAssertionSessionsOf(ctx, ledgerdb.CountStandingAssertionSessionsOfParams{
+			Issuer: s.Issuer, Subject: s.Subject, Now: ts(at),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: count the standing sessions of %s: %w", s.Subject, err)
+		}
+		recent, err := q.CountRecentAssertionSessionsOf(ctx, ledgerdb.CountRecentAssertionSessionsOfParams{
+			Issuer: s.Issuer, Subject: s.Subject, Since: ts(at.Add(-time.Hour)),
+		})
+		switch {
+		case err != nil:
+			return fmt.Errorf("alloc: count the sessions %s made in the last hour: %w", s.Subject, err)
+		case standing >= MaxAssertionSessions || recent >= MaxAssertionSessionsPerHour:
+			return ErrTooManyEdgeSessions
+		}
+	}
+
+	if err := state.WriteQueries(tx).CreateEdgeSession(ctx, ledgerdb.CreateEdgeSessionParams{
+		SessionID: s.ID, TokenHash: s.TokenHash, CsrfHash: s.CSRFHash, Kind: string(s.Kind),
+		Issuer: s.Issuer, Subject: s.Subject, SubjectID: s.SubjectID, DisplayName: s.DisplayName,
+		CreatedAt: ts(at), ExpiresAt: ts(s.ExpiresAt), LinkedID: link.GitHubID,
+		LinkedLogin: link.GitHubLogin, ByAssertion: byAssertion,
+	}); err != nil {
+		return fmt.Errorf("alloc: write a session: %w", err)
+	}
+
+	return nil
 }
 
 // EdgeSession reads the session a token's SHA-256 names. ErrEdgeSessionNotFound
@@ -139,6 +233,8 @@ func (a *Allocator) EdgeSession(ctx context.Context, tokenHash string) (EdgeSess
 			Subject: row.Subject, SubjectID: row.SubjectID, DisplayName: row.DisplayName,
 			CreatedAt: parseStamp(row.CreatedAt), ExpiresAt: parseStamp(row.ExpiresAt),
 			EndedAt: parseStamp(row.EndedAt), EndedReason: EdgeSessionEnd(row.EndedReason),
+			LinkedID: row.LinkedID, LinkedLogin: row.LinkedLogin, ByAssertion: row.ByAssertion == 1,
+			LinkVersion: row.LinkVersion,
 		}
 		// AN END THAT WAS WRITTEN AND DOES NOT PARSE IS STILL AN END: a session
 		// whose ended_at is unreadable has ended, at a time nobody can say.
@@ -242,7 +338,8 @@ func (a *Allocator) EdgeSessions(ctx context.Context, now time.Time, limit int) 
 			r := &rows[i]
 			out = append(out, EdgeSession{ID: r.SessionID, Kind: EdgeSessionKind(r.Kind), Issuer: r.Issuer,
 				Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName,
-				CreatedAt: parseStamp(r.CreatedAt), ExpiresAt: parseStamp(r.ExpiresAt)})
+				CreatedAt: parseStamp(r.CreatedAt), ExpiresAt: parseStamp(r.ExpiresAt), LinkedID: r.LinkedID,
+				LinkedLogin: r.LinkedLogin})
 		}
 
 		return nil

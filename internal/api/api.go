@@ -212,6 +212,13 @@ type SessionResponse struct {
 	SessionID string `json:"session_id"`
 	// ExpiresAt is when the authentication ends, RFC 3339.
 	ExpiresAt string `json:"expires_at"`
+	// GitHubLogin and GitHubID are the GitHub person the request counts as: a
+	// GitHub person themselves, or the account an issuer's subject linked
+	// (ADR-036). Absent for anybody else.
+	GitHubLogin string `json:"github_login,omitempty"`
+	GitHubID    int64  `json:"github_id,omitempty"`
+	// Linked says an issuer's subject counts as GitHubLogin through a link.
+	Linked bool `json:"linked"`
 	// Scope is what they may see now, which a recheck can narrow.
 	Scope ScopeResponse `json:"scope"`
 }
@@ -227,7 +234,14 @@ func (a *API) session(w http.ResponseWriter, g *webauth.Grant) {
 	scope := g.Scope()
 	p := g.Principal
 
-	WriteJSON(w, http.StatusOK, SessionResponse{Kind: string(p.Kind), Issuer: p.Issuer, Subject: p.Subject,
+	out := SessionResponse{Kind: string(p.Kind), Issuer: p.Issuer, Subject: p.Subject,
 		DisplayName: p.DisplayName, SessionID: p.SessionID, ExpiresAt: g.ExpiresAt.UTC().Format(time.RFC3339),
-		Scope: ScopeResponse{Owners: scope.Owners(), Repositories: scope.Repositories()}})
+		Scope: ScopeResponse{Owners: scope.Owners(), Repositories: scope.Repositories()}}
+	if id, ok := p.GitHubID(); ok {
+		out.GitHubID = id
+		out.GitHubLogin, _ = p.GitHubLogin()
+		out.Linked = p.Kind == webauth.KindOIDC
+	}
+
+	WriteJSON(w, http.StatusOK, out)
 }

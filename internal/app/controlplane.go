@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -82,6 +83,10 @@ type Steering struct {
 	// EdgeGitHub is where the edge's sign-in App asks GitHub, for a harness's
 	// stand-in; empty in a deployment, which asks github.com.
 	EdgeGitHub string
+	// EdgeIssuerRoots, when set, is the only authority an OpenID Connect issuer's
+	// certificate is trusted under, for a harness's issuer of its own; nil is the
+	// system's roots.
+	EdgeIssuerRoots *x509.CertPool
 	// EdgeListener, when set, is what the edge serves on instead of binding
 	// server.edge.listen: a harness binds it first and names its own port in the
 	// edge's public_url, so no other process can take the port between the two.

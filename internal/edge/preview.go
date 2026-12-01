@@ -521,7 +521,7 @@ func (s *Server) previewAuthorize(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	grant, _, refused := s.session(r.Context(), token)
+	grant, _, _, refused := s.session(r, token)
 	switch {
 	case refused == refuseNoSession || refused == refuseSignInAgain:
 		s.toSignIn(w, r)

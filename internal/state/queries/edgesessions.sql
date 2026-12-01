@@ -5,15 +5,16 @@
 -- One session, written once a person's sign-in has been proved and what they may
 -- see has been read, never before: nothing anonymous writes a row.
 INSERT INTO edge_sessions (session_id, token_hash, csrf_hash, kind, issuer, subject, subject_id,
-                           display_name, created_at, expires_at)
+                           display_name, created_at, expires_at, linked_id, linked_login, by_assertion)
 VALUES (@session_id, @token_hash, @csrf_hash, @kind, @issuer, @subject, @subject_id,
-        @display_name, @created_at, @expires_at);
+        @display_name, @created_at, @expires_at, CAST(@linked_id AS BIGINT), @linked_login,
+        CAST(@by_assertion AS BIGINT));
 
 -- name: ReadEdgeSession :one
 -- The session a token names. sql.ErrNoRows is a token no session was handed out
 -- for, or one deleted past retention; either way nobody.
 SELECT session_id, csrf_hash, kind, issuer, subject, subject_id, display_name, created_at,
-       expires_at, ended_at, ended_reason
+       expires_at, ended_at, ended_reason, linked_id, linked_login, by_assertion, link_version
   FROM edge_sessions
  WHERE token_hash = @token_hash;
 
@@ -51,7 +52,8 @@ UPDATE edge_sessions
 -- name: ListEdgeSessions :many
 -- The sessions still standing at @now (not ended, not expired), newest first,
 -- bounded: what `billet sessions list` prints and revokes by.
-SELECT session_id, kind, issuer, subject, subject_id, display_name, created_at, expires_at
+SELECT session_id, kind, issuer, subject, subject_id, display_name, created_at, expires_at,
+       linked_id, linked_login
   FROM edge_sessions
  WHERE ended_at = '' AND expires_at > CAST(@now AS TEXT)
  ORDER BY created_at DESC, session_id DESC
