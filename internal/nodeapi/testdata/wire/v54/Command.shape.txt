@@ -118,6 +118,11 @@ Command.tier.egress tag omitempty
 Command.tier.egress pointer
 Command.tier.egress.allow slice
 Command.tier.egress.allow[] string
+Command.tier.ssh tag omitempty
+Command.tier.ssh pointer
+Command.tier.ssh.host string
+Command.tier.ssh.port int
+Command.tier.ssh.host_key string
 Command.barrier_id tag omitempty
 Command.barrier_id string
 Command.request_id tag omitempty
@@ -141,8 +146,6 @@ Command.cache_authority.default_ref string
 Command.cache_authority.proven bool
 Command.cache_authority.write_own_ref bool
 Command.cache_authority.publish_default bool
-Command.cache_authority.provisional tag omitempty
-Command.cache_authority.provisional bool
 Command.upgrade tag omitempty
 Command.upgrade pointer
 Command.upgrade.version string

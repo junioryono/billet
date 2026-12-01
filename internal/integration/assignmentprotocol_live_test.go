@@ -45,6 +45,8 @@ import (
 //	BILLET_LIVE_DISPATCH_TOKEN_FILE=/path/token \
 //	go test ./internal/integration/ -run TestLiveAssignmentProtocol -v -count=1 -timeout 4h
 //
+// U8's jobs are queued by whoever runs it, so it needs no dispatch variables.
+//
 // The workflow takes a `runs_on` input naming the scale set and a
 // `sleep_seconds` input, and its one job sleeps. U2 also needs
 // BILLET_LIVE_RUNNER_IMAGE, a runner image `docker run IMAGE ./run.sh
@@ -56,7 +58,7 @@ import (
 func TestLiveAssignmentProtocol(t *testing.T) {
 	measure := strings.ToUpper(os.Getenv("BILLET_LIVE_MEASURE"))
 	if measure == "" {
-		t.Skip("BILLET_LIVE_MEASURE is unset; this measurement is opt-in (U2, U3, U4, U4-DROP, U6, U7, C1, C2, C3)")
+		t.Skip("BILLET_LIVE_MEASURE is unset; this measurement is opt-in (U2, U3, U4, U4-DROP, U6, U7, U8, C1, C2, C3)")
 	}
 
 	client, set := liveScaleSet(t)
@@ -67,9 +69,11 @@ func TestLiveAssignmentProtocol(t *testing.T) {
 			Measure: measure, Organization: os.Getenv("BILLET_LIVE_ORG"), ScaleSet: set.Name,
 			ScaleSetID: set.ID, StartedAt: time.Now().UTC(), Findings: map[string]any{},
 		},
-		dispatch: liveDispatcher(t),
 	}
-	p.dispatch.label = set.Name
+	if measure != "U8" {
+		p.dispatch = liveDispatcher(t)
+		p.dispatch.label = set.Name
+	}
 
 	t.Cleanup(p.finish)
 
@@ -86,6 +90,8 @@ func TestLiveAssignmentProtocol(t *testing.T) {
 		p.measureU3()
 	case "U7":
 		p.measureU7()
+	case "U8":
+		p.measureU8()
 	case "C1":
 		p.measureC1()
 	case "C2":
@@ -370,8 +376,13 @@ func (p *protocolProbe) pollFor(d time.Duration, capacity func(time.Duration) in
 	}
 }
 
-// sampleJobs records each dispatched job whose status changed.
+// sampleJobs records each dispatched job whose status changed. A measurement
+// with no dispatcher reads its jobs from the messages alone.
 func (p *protocolProbe) sampleJobs() {
+	if p.dispatch == nil {
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(p.t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -615,6 +626,69 @@ func (p *protocolProbe) startRunner(image string) {
 	p.mu.Unlock()
 
 	p.record(protocolEvent{Error: "started runner " + name})
+}
+
+// measureU8 asks which waiting assignment a runner registered inside the
+// assignments' five minutes takes, and when (#950). Whoever runs it queues two
+// jobs on the scale set, the second after the first is assigned. The probe
+// advertises 2 and acknowledges both assignments with no runner, as billet does
+// when it declines one, then BILLET_LIVE_RUNNER_DELAY (default 1m) after the
+// second starts one runner, and records which job it starts and when, for the
+// window (10 minutes by default). A start of the first job says a new runner
+// takes the oldest waiting assignment; a start before the first's five minutes
+// say a declined assignment is not held to GitHub's deadline.
+func (p *protocolProbe) measureU8() {
+	image := required(p.t, "BILLET_LIVE_RUNNER_IMAGE")
+	delay := durationOr("BILLET_LIVE_RUNNER_DELAY", time.Minute)
+	window := durationOr("BILLET_LIVE_WINDOW", 10*time.Minute)
+
+	p.open()
+
+	var order []string
+	var assignedAt []time.Time
+	var runnerAt time.Time
+
+	for end := time.Now().Add(window); time.Now().Before(end) && p.t.Context().Err() == nil; {
+		if runnerAt.IsZero() && len(order) == 2 && time.Since(assignedAt[1]) >= delay {
+			p.startRunner(image)
+			runnerAt = time.Now()
+			p.find("u8_runner_after_first_assignment", runnerAt.Sub(assignedAt[0]).Round(time.Second).String())
+		}
+
+		msg := p.poll(2)
+		if msg == nil {
+			continue
+		}
+
+		for i := range msg.Assigned {
+			if id := msg.Assigned[i].JobID; len(order) < 2 && !slices.Contains(order, id) {
+				order = append(order, id)
+				assignedAt = append(assignedAt, time.Now())
+			}
+		}
+
+		for i := range msg.Started {
+			id := msg.Started[i].JobID
+			which := "a reassignment"
+			switch {
+			case len(order) > 0 && id == order[0]:
+				which = "the first assignment"
+			case len(order) > 1 && id == order[1]:
+				which = "the second assignment"
+			}
+
+			p.find("u8_started", which)
+			p.find("u8_started_after_first_assignment", time.Since(assignedAt[0]).Round(time.Second).String())
+
+			if !runnerAt.IsZero() {
+				p.find("u8_started_after_runner", time.Since(runnerAt).Round(time.Second).String())
+			}
+
+			return
+		}
+	}
+
+	p.find("u8_started", "nothing in the window")
 }
 
 // measureU3 asks whether lowering the advertised capacity takes an assignment

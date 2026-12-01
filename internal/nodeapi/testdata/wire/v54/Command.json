@@ -107,6 +107,11 @@
       "allow": [
         "Command.tier.egress.allow[0]"
       ]
+    },
+    "ssh": {
+      "host": "Command.tier.ssh.host",
+      "port": 761353742,
+      "host_key": "Command.tier.ssh.host_key"
     }
   },
   "barrier_id": "Command.barrier_id",
@@ -124,8 +129,7 @@
     "default_ref": "Command.cache_authority.default_ref",
     "proven": true,
     "write_own_ref": true,
-    "publish_default": true,
-    "provisional": true
+    "publish_default": true
   },
   "upgrade": {
     "version": "Command.upgrade.version",

@@ -24,7 +24,7 @@ func claimConfig(t *testing.T, stateDir, lockDir string) *config.Config {
 	}}
 }
 
-func claimDeployment(cfg *config.Config) (string, *state.DeploymentLock, error) {
+func claimDeployment(cfg *config.Config) (string, *NodeLock, error) {
 	return ClaimNodeDeployment(cfg, nil)
 }
 
@@ -96,15 +96,16 @@ func TestAClaimIsRefusedBeforeAnyDatabaseIsCreated(t *testing.T) {
 	}
 
 	// NOTHING WAS WRITTEN. The copy carried only the identity file it was given;
-	// a database, a WAL, or a lock file here would mean the refusal came too late
-	// to be worth anything.
+	// a database, a WAL, or any other file here would mean the refusal came too late
+	// to be worth anything. The one exception is the state directory's own lock
+	// (#982), which is how the claim begins and holds no data.
 	entries, err := os.ReadDir(copied)
 	if err != nil {
 		t.Fatalf("readdir: %v", err)
 	}
 
 	for _, e := range entries {
-		if e.Name() != "deployment-id" {
+		if e.Name() != "deployment-id" && e.Name() != filepath.Base(state.NodeStateLockPath(copied)) {
 			t.Errorf("the refused copy had %q created in its state directory, so it wrote "+
 				"before it was refused", e.Name())
 		}
@@ -217,8 +218,10 @@ func TestTwoNodesOnOneHostCollide(t *testing.T) {
 		Name: "host-2", StateDir: stateDir, LockDir: lockDir,
 	}}
 
-	if _, _, err := ClaimNodeDeployment(second, nil); !errors.Is(err, state.ErrDeploymentLocked) {
-		t.Fatalf("a second node started alongside one holding the same identity: %v", err)
+	// ONE STATE DIRECTORY, SO ITS OWN LOCK REFUSES FIRST (#982), before the identity
+	// is read or the deployment lock is asked.
+	if _, _, err := ClaimNodeDeployment(second, nil); !errors.Is(err, state.ErrNodeStateLocked) {
+		t.Fatalf("a second node started alongside one holding the same state directory: %v", err)
 	}
 }
 
