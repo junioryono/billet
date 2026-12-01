@@ -1,0 +1,83 @@
+package guestbrowser
+
+import (
+	"slices"
+	"testing"
+)
+
+// observedOf is what a page reports of a launch that applied id exactly.
+func observedOf(id Identity) observed {
+	o := observed{
+		UserAgent: id.UserAgent, Language: id.Locale, Languages: slices.Clone(id.Languages),
+		Timezone: id.Timezone, Screen: id.Screen, Window: id.Window, Scale: id.Scale,
+		TouchPoints: id.TouchPoints, CPUs: id.CPUs, DeviceMemory: id.DeviceMemory,
+		WebGLRenderer: id.WebGLRenderer, Secure: true, Viewport: Size{Width: 1200, Height: 700},
+	}
+
+	if id.Viewport != nil {
+		o.Viewport = *id.Viewport
+	}
+
+	return o
+}
+
+func versionOf(id Identity) version {
+	return version{Product: id.product(), UserAgent: id.UserAgent}
+}
+
+// A LAUNCH THAT DIFFERS ANYWHERE IS REFUSED ON THAT FIELD.
+func TestAVerificationNamesTheFieldThatDiffers(t *testing.T) {
+	t.Parallel()
+
+	for _, id := range []Identity{validIdentity(), compactIdentity(), headless(validIdentity())} {
+		if got := id.mismatch(versionOf(id), observedOf(id)); got != "" {
+			t.Errorf("%s %s: a launch that applied it exactly differs on %q", id.Mode, id.Device, got)
+		}
+	}
+
+	id := compactIdentity()
+
+	cases := map[string]struct {
+		edit func(*version, *observed)
+		want string
+	}{
+		"another build":              {func(v *version, _ *observed) { v.Product = "Chrome/158.0.8127.89" }, "chrome"},
+		"a product of another name":  {func(v *version, _ *observed) { v.Product = "Chromium/" + id.Chrome }, "chrome"},
+		"the version's agent":        {func(v *version, _ *observed) { v.UserAgent += " x" }, "user_agent"},
+		"the page's agent":           {func(_ *version, o *observed) { o.UserAgent += " x" }, "user_agent"},
+		"another language":           {func(_ *version, o *observed) { o.Language = "en-US" }, "locale"},
+		"languages in another order": {func(_ *version, o *observed) { o.Languages = []string{"de-DE", "en", "de"} }, "languages"},
+		"another zone":               {func(_ *version, o *observed) { o.Timezone = "UTC" }, "timezone"},
+		"another screen":             {func(_ *version, o *observed) { o.Screen.Width++ }, "screen"},
+		"another window":             {func(_ *version, o *observed) { o.Window.Height-- }, "window"},
+		"another scale":              {func(_ *version, o *observed) { o.Scale = 3 }, "scale"},
+		"another viewport":           {func(_ *version, o *observed) { o.Viewport.Width = 500 }, "viewport"},
+		"no touch":                   {func(_ *version, o *observed) { o.TouchPoints = 0 }, "touch_points"},
+		"more CPUs":                  {func(_ *version, o *observed) { o.CPUs = 16 }, "cpus"},
+		"more memory":                {func(_ *version, o *observed) { o.DeviceMemory = 32 }, "device_memory"},
+		"not a secure context":       {func(_ *version, o *observed) { o.Secure = false }, "device_memory"},
+		"another renderer":           {func(_ *version, o *observed) { o.WebGLRenderer = "llvmpipe" }, "webgl_renderer"},
+	}
+
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			v, o := versionOf(id), observedOf(id)
+			c.edit(&v, &o)
+
+			if got := id.mismatch(v, o); got != c.want {
+				t.Errorf("mismatch = %q, want %q", got, c.want)
+			}
+		})
+	}
+
+	// A DESKTOP'S VIEWPORT IS WHATEVER ITS WINDOW LEAVES, and is not held.
+	desktop := validIdentity()
+	o := observedOf(desktop)
+	o.Viewport = Size{Width: 1, Height: 1}
+
+	if got := desktop.mismatch(versionOf(desktop), o); got != "" {
+		t.Errorf("a desktop is held to its viewport: %q", got)
+	}
+}

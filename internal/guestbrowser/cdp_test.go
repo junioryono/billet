@@ -1,0 +1,240 @@
+package guestbrowser
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+)
+
+// fakeChrome is the other end of a cdpConn: it reads the commands the engine writes and
+// writes what a test tells it to.
+type fakeChrome struct {
+	conn     *cdpConn
+	commands chan map[string]any
+	out      *io.PipeWriter
+	in       *io.PipeReader
+}
+
+func newFakeChrome(t *testing.T) *fakeChrome {
+	t.Helper()
+
+	outR, outW := io.Pipe()
+	inR, inW := io.Pipe()
+
+	f := &fakeChrome{conn: newCDP(outR, inW), commands: make(chan map[string]any, 64), out: outW, in: inR}
+
+	go func() {
+		br := bufio.NewReader(inR)
+
+		for {
+			msg, err := readNUL(br, maxCDPMessage)
+			if err != nil {
+				close(f.commands)
+
+				return
+			}
+
+			var m map[string]any
+			if json.Unmarshal(msg, &m) == nil {
+				f.commands <- m
+			}
+		}
+	}()
+
+	t.Cleanup(func() {
+		_ = outW.Close()
+		_ = f.conn.Close()
+	})
+
+	return f
+}
+
+func (f *fakeChrome) write(t *testing.T, msg string) {
+	t.Helper()
+
+	if _, err := io.WriteString(f.out, msg+"\x00"); err != nil {
+		t.Fatalf("the fake could not write: %v", err)
+	}
+}
+
+func (f *fakeChrome) next(t *testing.T) map[string]any {
+	t.Helper()
+
+	select {
+	case m, ok := <-f.commands:
+		if !ok {
+			t.Fatal("the engine's pipe closed")
+		}
+
+		return m
+	case <-time.After(10 * time.Second):
+		t.Fatal("no command arrived")
+
+		return nil
+	}
+}
+
+// A REPLY IS MATCHED BY ITS ID, in whatever order Chrome answers.
+func TestCallsAreAnsweredByTheirOwnReplies(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+
+	type answer struct {
+		v   struct{ Product string }
+		err error
+	}
+
+	first, second := make(chan answer, 1), make(chan answer, 1)
+
+	go func() {
+		var a answer
+		a.err = f.conn.Call(t.Context(), "", "Browser.getVersion", nil, &a.v)
+		first <- a
+	}()
+
+	one := f.next(t)
+
+	go func() {
+		var a answer
+		a.err = f.conn.Call(t.Context(), "S1", "Page.enable", map[string]any{}, &a.v)
+		second <- a
+	}()
+
+	two := f.next(t)
+
+	if two["sessionId"] != "S1" || one["method"] != "Browser.getVersion" {
+		t.Fatalf("commands: %v then %v", one, two)
+	}
+
+	// ANSWERED IN THE OTHER ORDER.
+	f.write(t, `{"id":`+jsonNum(two["id"])+`,"result":{"Product":"second"}}`)
+	f.write(t, `{"id":`+jsonNum(one["id"])+`,"result":{"Product":"first"}}`)
+
+	if a := <-first; a.err != nil || a.v.Product != "first" {
+		t.Errorf("first call: %+v", a)
+	}
+
+	if a := <-second; a.err != nil || a.v.Product != "second" {
+		t.Errorf("second call: %+v", a)
+	}
+}
+
+func jsonNum(v any) string {
+	b, _ := json.Marshal(v)
+
+	return string(b)
+}
+
+// A REFUSAL NAMES THE METHOD AND CHROME'S CODE, never its message, which can carry what a
+// page put there.
+func TestARefusalNeverQuotesChromesMessage(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+	done := make(chan error, 1)
+
+	go func() { done <- f.conn.Call(t.Context(), "S", "Runtime.evaluate", nil, nil) }()
+
+	m := f.next(t)
+	f.write(t, `{"id":`+jsonNum(m["id"])+`,"error":{"code":-32000,"message":"page secret hunter2"}}`)
+
+	err := <-done
+	if err == nil || strings.Contains(err.Error(), "hunter2") || !strings.Contains(err.Error(), "-32000") {
+		t.Errorf("Call = %v, want a refusal naming the code and not the message", err)
+	}
+}
+
+func TestEventsArriveInOrderWithTheirSession(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+
+	f.write(t, `{"method":"Target.attachedToTarget","params":{"n":1}}`)
+	f.write(t, `{"method":"Page.screencastFrame","sessionId":"S2","params":{"n":2}}`)
+
+	for i, want := range []cdpEvent{{Method: "Target.attachedToTarget"}, {Method: "Page.screencastFrame", Session: "S2"}} {
+		select {
+		case ev := <-f.conn.Events():
+			if ev.Method != want.Method || ev.Session != want.Session {
+				t.Errorf("event %d: %+v, want %+v", i, ev, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("event %d never arrived", i)
+		}
+	}
+}
+
+// A CALL WAITING WHEN CHROME GOES IS ENDED, and so is every call after.
+func TestCallsEndWhenChromeGoes(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+	done := make(chan error, 1)
+
+	go func() { done <- f.conn.Call(t.Context(), "", "Browser.close", nil, nil) }()
+
+	f.next(t)
+
+	if err := f.out.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-done; !errors.Is(err, errCDPClosed) {
+		t.Errorf("a waiting call: %v, want errCDPClosed", err)
+	}
+
+	<-f.conn.Done()
+
+	if err := f.conn.Call(t.Context(), "", "Browser.getVersion", nil, nil); !errors.Is(err, errCDPClosed) {
+		t.Errorf("a call after: %v, want errCDPClosed", err)
+	}
+
+	if _, open := <-f.conn.Events(); open {
+		t.Error("the events stayed open")
+	}
+}
+
+func TestACallEndsWithItsContext(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+
+	go func() { done <- f.conn.Call(ctx, "", "Browser.getVersion", nil, nil) }()
+
+	f.next(t)
+	cancel()
+
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("Call = %v, want context.Canceled", err)
+	}
+}
+
+// A MESSAGE PAST THE BOUND ENDS THE CONNECTION rather than growing without one.
+func TestAMessagePastTheBoundEndsTheConnection(t *testing.T) {
+	t.Parallel()
+
+	br := bufio.NewReaderSize(strings.NewReader(strings.Repeat("a", 100)+"\x00"), 16)
+
+	if _, err := readNUL(br, 50); err == nil {
+		t.Error("a message over the bound was read")
+	}
+
+	br = bufio.NewReaderSize(strings.NewReader(strings.Repeat("a", 50)+"\x00next\x00"), 16)
+
+	msg, err := readNUL(br, 50)
+	if err != nil || len(msg) != 50 {
+		t.Errorf("a message at the bound: %d bytes, %v", len(msg), err)
+	}
+
+	if msg, err := readNUL(br, 50); err != nil || string(msg) != "next" {
+		t.Errorf("the next message: %q, %v", msg, err)
+	}
+}

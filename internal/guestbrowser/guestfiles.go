@@ -1,0 +1,209 @@
+package guestbrowser
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/junioryono/billet/internal/durablefile"
+	"github.com/junioryono/billet/internal/regularfile"
+)
+
+// THE BARRIER'S PROOF. proveUnique answers whether the marker at path is a regular file
+// owner owns, opened without following a link and without waiting on a FIFO. Absent,
+// anything else, another owner, or a read that failed: ErrNotUnique, since a guest that
+// cannot show it passed the barrier may be a golden, or a fork not yet made unique.
+func proveUnique(path string, owner uint32) error {
+	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
+	if err != nil {
+		return ErrNotUnique
+	}
+
+	_ = f.Close()
+
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || st.Uid != owner {
+		return ErrNotUnique
+	}
+
+	return nil
+}
+
+// THE POLICY THE ENGINE INSTALLS BEFORE EVERY LAUNCH, where Chrome on Linux reads its
+// mandatory policy (chromeenterprise.google, read 2026-12-01). Saving passwords and
+// autofill addresses and cards are off, so nothing is stored to begin with: without
+// them, one form submitted put eight typed values in Web Data's autofill table, and with
+// them none (measured 2026-12-01). RestoreOnStartup is "continue where you left off",
+// which keeps a session cookie across a restored profile as a person's Chrome keeps it
+// across a restart: without it, a sign-in held by a cookie with no expiry did not
+// survive a pack (measured).
+
+// PolicyDir is where Google Chrome on Linux reads mandatory policy.
+const PolicyDir = "/etc/opt/chrome/policies/managed"
+
+// policyFile is the engine's file there.
+const policyFile = "billet-browser.json"
+
+// policyBytes is the policy, exactly as it is written and read back.
+var policyBytes = func() []byte {
+	b, err := json.Marshal(map[string]any{
+		"PasswordManagerEnabled":    false,
+		"AutofillAddressEnabled":    false,
+		"AutofillCreditCardEnabled": false,
+		"RestoreOnStartup":          1,
+	})
+	if err != nil {
+		panic(err)
+	}
+
+	return append(b, '\n')
+}()
+
+// installPolicy writes the policy into dir durably, then reads it back and refuses
+// unless it is what was written.
+func installPolicy(dir string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("guestbrowser: make the policy directory: %w", err)
+	}
+
+	if _, err := (durablefile.Installer{}).Install(dir, policyFile, 0o644, func(w io.Writer) error {
+		_, err := w.Write(policyBytes)
+
+		return err
+	}); err != nil {
+		return fmt.Errorf("guestbrowser: install the policy: %w", err)
+	}
+
+	got, err := regularfile.ReadFile(filepath.Join(dir, policyFile), 64<<10, regularfile.Options{NoFollow: true})
+	if err != nil {
+		return fmt.Errorf("guestbrowser: read the policy back: %w", err)
+	}
+
+	if !bytes.Equal(got, policyBytes) {
+		return errors.New("guestbrowser: the policy read back is not the one written")
+	}
+
+	return nil
+}
+
+// FontDirs are where a guest's fonts and fontconfig's configuration are.
+var FontDirs = []string{"/etc/fonts", "/usr/local/share/fonts", "/usr/share/fonts"}
+
+// The digest's bounds.
+const (
+	maxFontEntries = 50_000
+	maxFontFile    = 256 << 20
+)
+
+// FontDigest is the digest of the fonts under dirs: every directory, every link by its
+// target, unfollowed, and every regular file by its contents, sorted by path. An absent
+// directory is part of the answer; one that cannot be read is no answer.
+func FontDigest(dirs []string) (string, error) {
+	h := sha256.New()
+	entries := 0
+
+	for _, dir := range dirs {
+		if _, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(h, "absent %q\n", dir)
+
+			continue
+		}
+
+		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+
+			entries++
+			if entries > maxFontEntries {
+				return errors.New("guestbrowser: more fonts than the digest reads")
+			}
+
+			switch {
+			case d.IsDir():
+				fmt.Fprintf(h, "dir %q\n", path)
+			case d.Type()&fs.ModeSymlink != 0:
+				target, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+
+				fmt.Fprintf(h, "link %q %q\n", path, target)
+			case d.Type().IsRegular():
+				sum, err := fileDigest(path)
+				if err != nil {
+					return err
+				}
+
+				fmt.Fprintf(h, "file %q %s\n", path, sum)
+			default:
+				fmt.Fprintf(h, "other %q\n", path)
+			}
+
+			return nil
+		})
+		if err != nil {
+			return "", fmt.Errorf("guestbrowser: read the fonts: %w", err)
+		}
+	}
+
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileDigest(path string) (string, error) {
+	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	if info.Size() > maxFontFile {
+		return "", errors.New("guestbrowser: a font larger than the digest reads")
+	}
+
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxFontFile+1)); err != nil {
+		return "", err
+	}
+
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// THE DISPLAY'S COOKIE. Xvfb listens on an abstract socket when it cannot make
+// /tmp/.X11-unix, and any process in the guest can reach an abstract socket (measured
+// 2026-12-01), so the display admits only the holder of a cookie in a file the browser
+// account alone can read.
+
+// xauthority is an Xauthority file holding one MIT-MAGIC-COOKIE-1 for every display
+// (family FamilyWild, no address, no number), with a fresh random cookie.
+func xauthority() ([]byte, error) {
+	cookie := make([]byte, 16)
+	if _, err := rand.Read(cookie); err != nil {
+		return nil, err
+	}
+
+	var b bytes.Buffer
+
+	field := func(data []byte) {
+		_ = binary.Write(&b, binary.BigEndian, uint16(len(data))) //nolint:gosec,errcheck // a few bytes into a buffer
+		b.Write(data)
+	}
+
+	_ = binary.Write(&b, binary.BigEndian, uint16(0xffff)) //nolint:errcheck // into a buffer
+	field(nil)
+	field(nil)
+	field([]byte("MIT-MAGIC-COOKIE-1"))
+	field(cookie)
+
+	return b.Bytes(), nil
+}
