@@ -33,8 +33,9 @@ import (
 )
 
 // Port is the receiver's vsock port: below 1024, so a process in the guest without
-// CAP_NET_BIND_SERVICE cannot bind it (measured: EACCES for an unprivileged bind of
-// ports 900 and 1023, and a bind of 1024 and 5152, on Linux 7.0, 2026-12-01).
+// CAP_NET_BIND_SERVICE cannot bind it. Measured on 2026-12-01 on billet's guest kernel
+// 6.1.155 in a Firecracker v1.16.1 microVM: root bound 1008, and uid 1000 was refused
+// 1008 and 1023 with EACCES and bound 1024 and 5152; the same on Linux 7.0.
 const Port = 1008
 
 // ExchangeBound is how long one exchange may take, the set's apply included: a set is

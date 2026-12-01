@@ -314,6 +314,7 @@ func (s *Store) swap(next string) error {
 		return nil
 	}
 
+	// ONE EXCHANGE, which ramfs on the guest's 6.1.155 kernel takes (measured 2026-12-01).
 	err := unix.Renameat2(unix.AT_FDCWD, next, unix.AT_FDCWD, held, unix.RENAME_EXCHANGE)
 	if errors.Is(err, unix.EINVAL) {
 		// NO EXCHANGE ON THIS FILESYSTEM: the held set is moved aside and the next takes its
