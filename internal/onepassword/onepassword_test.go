@@ -152,6 +152,7 @@ func fakeOp(t *testing.T, body string) (string, string) {
 		"[ \"$PATH\" = /usr/bin:/bin ] && echo path >> '" + dir + "/checks'\n" +
 		"[ \"$HOME\" = \"$XDG_CONFIG_HOME\" ] && echo homes >> '" + dir + "/checks'\n" +
 		"printf '%s' \"$HOME\" > '" + dir + "/home'\n" +
+		"/bin/pwd -P > '" + dir + "/pwd'\n" +
 		"/bin/cat > '" + dir + "/stdin'\n" +
 		strings.ReplaceAll(body, "$DIR", dir) + "\n"
 
@@ -218,6 +219,12 @@ func TestAReadRunsOpWithNothingButWhatItNeeds(t *testing.T) {
 	home := lines(t, dir+"/home")[0]
 	if !filepath.IsAbs(home) || !strings.Contains(home, "billet-op-") {
 		t.Errorf("op's home is %q, want a directory of its own", home)
+	}
+
+	// OP RUNS IN ITS HOME, compared by name since the temporary directory may be
+	// reached through a link (macOS's /var is /private/var).
+	if pwd := lines(t, dir+"/pwd")[0]; filepath.Base(pwd) != filepath.Base(home) {
+		t.Errorf("op ran in %q, want its home %q", pwd, home)
 	}
 
 	if _, err := os.Stat(home); !os.IsNotExist(err) {
@@ -324,20 +331,33 @@ func TestAReadPastItsTimeEndsEverythingOpStarted(t *testing.T) {
 	gone(t, childPid(t, dir))
 }
 
-// OP EXITING FIRST ENDS WHAT IT LEFT BEHIND: a child holding its output, or its token,
-// does not outlive the read, nor write into its value.
-func TestWhatOpLeftBehindEndsWithIt(t *testing.T) {
-	path, dir := fakeOp(t, `(/bin/sleep 1; printf ' and more') & echo $! > '$DIR/child'; printf value; exit 0`)
+// OP EXITING WHILE SOMETHING IT LEFT STILL HOLDS ITS OUTPUT IS UNREAD: what was
+// written so far may be a value cut short. What op left ends with the read, at once.
+func TestOpExitingWhileItsOutputIsHeldIsUnread(t *testing.T) {
+	path, dir := fakeOp(t, `(/bin/sleep 300) & echo $! > '$DIR/child'; printf value; exit 0`)
 
 	start := time.Now()
 
 	got, err := Runner{Path: path, Max: 64, Timeout: 30 * time.Second}.Read(t.Context(), tok(t), field)
-	if err != nil || string(got) != "value" {
-		t.Errorf("a read whose op left a child: %q, %v; want just what op wrote", got, err)
+	if !errors.Is(err, ErrUnread) || got != nil {
+		t.Errorf("a read whose output op left held: %q, %v; want ErrUnread", got, err)
 	}
 
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Errorf("the read waited %s on what op left behind", elapsed)
+	}
+
+	gone(t, childPid(t, dir))
+}
+
+// WHAT OP LEFT THAT HOLDS NO OUTPUT ENDS WITH THE READ, and the value op wrote is
+// answered whole.
+func TestWhatOpLeftBehindEndsWithIt(t *testing.T) {
+	path, dir := fakeOp(t, `(exec >&- 2>&-; /bin/sleep 300) & echo $! > '$DIR/child'; printf value; exit 0`)
+
+	got, err := Runner{Path: path, Max: 64, Timeout: 30 * time.Second}.Read(t.Context(), tok(t), field)
+	if err != nil || string(got) != "value" {
+		t.Errorf("a read whose op left a child holding nothing: %q, %v; want what op wrote", got, err)
 	}
 
 	gone(t, childPid(t, dir))

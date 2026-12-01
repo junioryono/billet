@@ -159,8 +159,16 @@ func TestASecretValueTheRulesRefuseIsNeverSealed(t *testing.T) {
 
 	ring := SealingRing(t.Context(), cfg, kmsDeployment, a)
 	s := declareSecret(t, a, alloc.DeclareSecretRequest{Name: "API_KEY"})
-	ref := declareSecret(t, a, alloc.DeclareSecretRequest{Name: "FROM_VAULT", Source: alloc.SecretFromReference,
-		SourceID: "source-1", Reference: "op://vault/item/credential"})
+	// THE REFERENCE IS ANOTHER SCOPE'S, whose source made its own data key.
+	otherScope := workspacesecret.Repository(8888)
+
+	src, err := RegisterSecretSource(t.Context(), a, ring, otherScope, "vault", opToken(t, "ops_x"), "test")
+	if err != nil {
+		t.Fatalf("RegisterSecretSource: %v", err)
+	}
+
+	ref := declareSecret(t, a, alloc.DeclareSecretRequest{Scope: otherScope, ScopeName: "acme/other",
+		Name: "FROM_VAULT", Source: alloc.SecretFromReference, SourceID: src.ID, Reference: opRef("credential")})
 
 	big := workspacesecret.NewValue([]byte(strings.Repeat("x", workspacesecret.MaxEnvValue+1)))
 

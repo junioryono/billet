@@ -14,6 +14,7 @@ CREATE TABLE workspace_secret_sources (
     data_key_id text NOT NULL,
     sealed_token text NOT NULL,
     token_version bigint NOT NULL CHECK (token_version >= 1),
+    revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
     sync_state text NOT NULL,
     sync_reason text NOT NULL DEFAULT '',
     synced_at text NOT NULL DEFAULT '',
@@ -26,5 +27,10 @@ CREATE TABLE workspace_secret_sources (
 
 -- +billet:statement
 CREATE UNIQUE INDEX workspace_secret_sources_name_idx ON workspace_secret_sources(scope_kind, scope_id, name)
+    WHERE removed_at = '';
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX workspace_secrets_source_idx ON workspace_secrets(source_id)
     WHERE removed_at = '';
 -- +billet:end

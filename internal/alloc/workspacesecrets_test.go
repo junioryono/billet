@@ -263,7 +263,7 @@ func TestADeclarationIsRefusedWhereTheRulesRefuseIt(t *testing.T) {
 		"everything and a list": {Scope: orgScope, Target: env, Name: "X", Policy: PolicyAll,
 			Repositories: []SecretRepository{otherRepo}},
 		"a reference without a source": {Scope: repoScope, Target: env, Name: "X", Source: SecretFromReference,
-			Reference: "op://vault/item/field"},
+			Reference: opReference("field")},
 		"billet's value with a reference": {Scope: repoScope, Target: env, Name: "X", Reference: "op://v/i/f"},
 		"a repository named twice": {Scope: ownerScope, Target: env, Name: "X",
 			Repositories: []SecretRepository{thisRepository, thisRepository}},

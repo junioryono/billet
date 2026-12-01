@@ -15,10 +15,11 @@ import (
 // newestMigration is the version rewindNewest takes back off a ledger.
 const newestMigration = 97
 
-// undoWorkspaceSecretSources is what migration 97 added, taken back with its record.
-// Dropping a table drops its index.
+// undoWorkspaceSecretSources is what migration 97 added, taken back with its record:
+// its table, with its index, and the index it put on migration 95's table.
 var undoWorkspaceSecretSources = []string{
 	`DROP TABLE workspace_secret_sources`,
+	`DROP INDEX workspace_secrets_source_idx`,
 	`DELETE FROM schema_migrations WHERE version = 97`,
 }
 

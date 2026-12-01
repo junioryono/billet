@@ -531,6 +531,19 @@ func (a *Allocator) RemovedSecret(ctx context.Context, id, by string) (Workspace
 			return fmt.Errorf("alloc: forget %s's repositories: %w", s.Name, err)
 		}
 
+		// A SOURCE'S DECLARATIONS CHANGED: a sync that read it with this one is not
+		// recorded.
+		if s.Source == SecretFromReference {
+			src, err := readStandingSourceTx(ctx, q, s.SourceID)
+			if err != nil {
+				return err
+			}
+
+			if err := bumpSourceTx(ctx, q, src); err != nil {
+				return err
+			}
+		}
+
 		if err := a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventRemove, Scope: s.Scope, SecretID: s.ID,
 			Target: s.Target, Name: s.Name, Actor: by}); err != nil {
 			return err

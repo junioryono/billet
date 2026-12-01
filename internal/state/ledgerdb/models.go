@@ -426,6 +426,7 @@ type WorkspaceSecretSource struct {
 	DataKeyID    string
 	SealedToken  string
 	TokenVersion int64
+	Revision     int64
 	SyncState    string
 	SyncReason   string
 	SyncedAt     string

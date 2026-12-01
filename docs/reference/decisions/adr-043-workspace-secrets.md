@@ -1,6 +1,6 @@
 # ADR-043: Workspace secrets
 
-Accepted, 2026-12-01. Issue #1008, part of #520. Being implemented in stages: the store and the measurement of what proves an admin are built (stage 1); declarations through the API and the CLI (stage 2), the 1Password source (stage 3) and delivery into a running workspace (stage 4) are not yet. Sealing and the custody of its keys are [ADR-039](adr-039-sealing.md)'s, which this record uses and does not restate.
+Accepted, 2026-12-01. Issue #1008, part of #520. Being implemented in stages: the store and the measurement of what proves an admin (stage 1), declarations through the API and the CLI (stage 2) and the 1Password source with its operator-run sync (stage 3) are built; delivery into a running workspace (stage 4) is not yet. Sealing and the custody of its keys are [ADR-039](adr-039-sealing.md)'s, which this record uses and does not restate.
 
 ## Context
 
@@ -61,7 +61,17 @@ Each value is sealed through `internal/sealing` ([ADR-039](adr-039-sealing.md)) 
 
 ### Outside sources (stage 3)
 
-An outside source is a credential class of its own: a 1Password service-account token, stored sealed by billet, redacted on every path, used only by the control plane's sync, and never in any workspace's delivery union. A source is bound to a scope, and a declaration may name only a source registered at its own scope, so a repository's admin cannot point a reference at a deployment-wide token. The control plane runs 1Password's `op` CLI as a subprocess, with the token in its environment and never in its arguments; the Go SDK would add about 15 MB to every billet binary, every node included. A sync resolves every reference before it writes anything; any reference it cannot read (an authentication failure, a missing item, an empty or partial listing, a rate limit, anything it cannot classify) fails the whole sync, keeps every last good value, and reports it stale with the reason. A sync never deletes on absence; removing a secret is an explicit act. 1Password's limits are per day across the account (1,000 reads on its individual and family plans, 5,000 on Teams, 50,000 on Business) with an hourly limit per token as well ([1password.dev](https://www.1password.dev/service-accounts/rate-limits), read 2026-11-30), so a sync reads the remaining budget first and refuses one it cannot finish.
+An outside source is a credential class of its own: a 1Password service-account token, sealed by billet under its scope's data key, redacted on every path, opened only by a sync, and never in any workspace's delivery union. It is bound to an owner's or a repository's scope, never an organisation's, and a declaration may name only a standing source registered at its own scope, so a repository's admin cannot point a reference at a token another scope registered. The token is sealed bound to the source's id and its version under field names no value's binding uses, so a token never opens as a value nor a value as a token, though both are under the scope's one data key. A source is removed only once no standing declaration names it, and its removal erases the token from the ledger.
+
+**A reference is billet's grammar, by ids.** `op://<vault id>/<item id>/<field>` reads one field with `op read --no-newline`, and `op://<vault id>/<item id>` reads a document item's file with `op document get <item id> --vault <vault id>`, which prints to standard output ([read](https://developer.1password.com/docs/cli/reference/commands/read/) and [document](https://developer.1password.com/docs/cli/reference/management-commands/document/), read 2026-12-01). Ids are 26 lowercase letters and digits; names are refused, so renaming an item in the vault never moves a reference. Query parameters (an attribute, an OTP) and nested paths are refused.
+
+**`op` is run as one closed, bounded reader** (`internal/onepassword`): named by an absolute path and never looked up; an environment built from nothing but `PATH=/usr/bin:/bin`, a private `HOME` and `XDG_CONFIG_HOME` removed afterwards, `LC_ALL=C` and the token in `OP_SERVICE_ACCOUNT_TOKEN`, never in its arguments; standard input and standard error the null device; in a process group of its own, killed whole once op is reaped. A read answers a value only when op exited 0 having written something within the bound (1 MiB, a file's) and the read's time, and its output reached its end before anything was killed: something op left still holding its output when op exited may have written a value cut short, so that read is unread. Anything else is unread, never an absence. The Go SDK would add about 15 MB to every billet binary, every node included.
+
+**A sync is recorded whole or not at all.** It reads every reference its source's declarations name, holds each value to its target's bounds, compares it with the value held now (one at a time, never every ciphertext at once), seals each that changed as its declaration's next version, and records them in one transaction. That transaction records them only over the source's revision the sync read: every token replacement, every declaration naming the source added or removed, and every recorded outcome takes the revision further, so a sync, whole or failed, is never recorded over a source it did not read, and a late outcome never overwrites a newer one. It also refuses values under a data key that is no longer the scope's, so a shred while a sync read is never followed by a value nothing opens. A sync that cannot read every value (a token that does not open, a reference it does not read, a read with no value, a value past the bound or not one its target holds) writes no value, keeps every last good value, and marks the source and its current values stale with billet's own words for why, from a closed set naming the declaration by id, never a word op wrote. A sync never removes on absence; removing a secret is an explicit act. A stale value is still delivered: it is the last value the source gave, and a workspace without it would fail where one with it works.
+
+**A sync is the operator's to run, and bounded.** `billet workspaces secrets sync <source> --op <path>` reads once per declaration, and a source is named by at most 256 standing declarations, refused at the 257th. 1Password's limits are per day across the account (1,000 reads on its individual and family plans, 5,000 on Teams, 50,000 on Business) with an hourly limit per token as well ([1password.dev](https://www.1password.dev/service-accounts/rate-limits), read 2026-11-30). billet does not read the remaining budget before a sync: how `op` reports it was not measured, and a sync that runs out reads no value for the rest, which is the could-not-tell above and keeps every value. A scheduled sync in the controller, an import that proposes declarations from a vault, and source routes in the API are later work.
+
+**Pinned to documentation, not measured.** No 1Password account was available to billet's tests: how `op` answers a missing item, an expired token or a rate limit is not measured, and billet does not tell them apart; each is a read with no value. A real account's run is owed before a deployment relies on it, and the live test that would run one is not written yet.
 
 ### Delivery (stage 4)
 
@@ -80,6 +90,20 @@ Not guaranteed, and said so:
 - A writer of the live ledger is trusted for who receives what; a rollback of a value and its ciphertext together is not detected.
 - Declarations and values reach the store from stage 2, through `billet workspaces secrets` and the edge's API; nothing delivers a value into a guest until stage 4.
 - A value set through the API passes through the edge's JSON decoder, whose copy of it is a Go string that is not cleared; it lives in the control plane's memory until it is collected.
+
+### What stage 3 guarantees, and what it does not
+
+Guaranteed, each by a check that refuses rather than proceeds:
+- A reference names only a standing source of its own scope, an owner's or a repository's, and at most 256 declarations name one source.
+- A token opens only as its source's token at its version, never as a value, and is never in a delivery union, a listing, an error or the audit.
+- A sync is recorded only over the revision it read and the data key its token opened under; a late one, whole or failed, writes nothing.
+- A sync that cannot read every value writes no value and removes none.
+- A value read from a source is held to its target's bounds before it is sealed; `billet workspaces secrets set` and the API refuse to write a reference's value.
+
+Not guaranteed, and said so:
+- How `op` behaves against a real account is documentation, not measurement.
+- A token, once opened for a sync, is a Go string in the operator's process and in op's environment for that sync, and is not cleared.
+- A process op starts that leaves its process group survives the read, the token in its environment.
 
 ### What this does not do, said plainly
 

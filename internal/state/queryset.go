@@ -337,6 +337,7 @@ type ReadOps interface {
 	ListWorkspaceSecretSources(ctx context.Context,
 		arg ledgerdb.ListWorkspaceSecretSourcesParams) ([]ledgerdb.ListWorkspaceSecretSourcesRow, error)
 	CountSourceDeclarations(ctx context.Context, sourceID string) (int64, error)
+	ReadWorkspaceSecretSealed(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretSealedRow, error)
 	ListSourceDeclarations(ctx context.Context,
 		arg ledgerdb.ListSourceDeclarationsParams) ([]ledgerdb.ListSourceDeclarationsRow, error)
 	ResolveWorkspaceSecrets(ctx context.Context,
@@ -606,6 +607,7 @@ type WriteOps interface {
 	StaleSourceDeclarations(ctx context.Context, arg ledgerdb.StaleSourceDeclarationsParams) (int64, error)
 	MarkWorkspaceSecretCurrent(ctx context.Context, arg ledgerdb.MarkWorkspaceSecretCurrentParams) (int64, error)
 	SetWorkspaceSecretSourceToken(ctx context.Context, arg ledgerdb.SetWorkspaceSecretSourceTokenParams) (int64, error)
+	BumpWorkspaceSecretSource(ctx context.Context, id string) (int64, error)
 	InsertWorkspaceSecretRepositories(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretRepositoriesParams) error
 	RemoveWorkspaceSecret(ctx context.Context, arg ledgerdb.RemoveWorkspaceSecretParams) (int64, error)
 	SetWorkspaceSecretPolicy(ctx context.Context, arg ledgerdb.SetWorkspaceSecretPolicyParams) (int64, error)

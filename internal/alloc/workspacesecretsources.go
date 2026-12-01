@@ -47,15 +47,70 @@ const (
 	SourceStale SourceSyncState = "stale"
 )
 
-// The bounds of a source: its name, the reason a sync could not read it, and how
-// many declarations one sync reads and records in one transaction.
+// The bounds of a source: its name, its sealed token, and how many standing
+// declarations may name it, each of which one sync reads and records in one
+// transaction.
 const (
-	maxSourceName          = 64
-	maxSyncReason          = 200
-	MaxSourceDeclarations  = 256
-	maxSealedToken         = 16 << 10
-	sourceEventDetailLimit = 256
+	maxSourceName         = 64
+	MaxSourceDeclarations = 256
+	maxSealedToken        = 16 << 10
 )
+
+// SyncFailure is why a sync could not read every value, closed in Go: what the
+// ledger keeps as a reason is billet's own words for it, never a word the source or
+// its CLI wrote, so nothing a caller passes can carry a value into the audit.
+type SyncFailure string
+
+// The reasons a sync fails.
+const (
+	// SyncTokenUnopened is a token that does not open, or is under a data key its
+	// scope no longer has.
+	SyncTokenUnopened SyncFailure = "token"
+	// SyncBadReference is a reference that is not one its source's kind reads.
+	SyncBadReference SyncFailure = "reference"
+	// SyncUnread is a read the source's CLI did not answer with a value.
+	SyncUnread SyncFailure = "unread"
+	// SyncTooLarge is a value past the bound billet reads.
+	SyncTooLarge SyncFailure = "too-large"
+	// SyncNotTargets is a value its declaration's target does not hold.
+	SyncNotTargets SyncFailure = "target"
+)
+
+// FailedSync is a sync that could not read every value: the revision of the source
+// it read, why, and which declaration, when one did.
+type FailedSync struct {
+	SourceID string
+	Revision int64
+	Failure  SyncFailure
+	SecretID string
+}
+
+// words is a failure's reason as the ledger keeps it.
+func (f FailedSync) words() (string, error) {
+	if f.SecretID != "" && checkHexID(f.SecretID) != nil {
+		return "", fmt.Errorf("%w: a sync's failure names a declaration by its id", ErrSecretRefused)
+	}
+
+	of := ""
+	if f.SecretID != "" {
+		of = " (secret " + f.SecretID + ")"
+	}
+
+	switch f.Failure {
+	case SyncTokenUnopened:
+		return "the source's token does not open under its scope's data key", nil
+	case SyncBadReference:
+		return "a reference is not one its source reads" + of, nil
+	case SyncUnread:
+		return "the source's CLI read no value" + of, nil
+	case SyncTooLarge:
+		return "a value is past the bound billet reads" + of, nil
+	case SyncNotTargets:
+		return "a value is not one its target holds" + of, nil
+	}
+
+	return "", fmt.Errorf("%w: %q is not why a sync fails", ErrSecretRefused, f.Failure)
+}
 
 // WorkspaceSecretSource is a source as the ledger holds it, without its token.
 type WorkspaceSecretSource struct {
@@ -64,13 +119,16 @@ type WorkspaceSecretSource struct {
 	Kind         SourceKind
 	Name         string
 	TokenVersion int64
-	SyncState    SourceSyncState
-	SyncReason   string
-	SyncedAt     string
-	CreatedBy    string
-	CreatedAt    string
-	RemovedBy    string
-	RemovedAt    string
+	// Revision is what a sync is recorded against: every change of the token, of
+	// the declarations naming the source and of a recorded outcome takes it further.
+	Revision   int64
+	SyncState  SourceSyncState
+	SyncReason string
+	SyncedAt   string
+	CreatedBy  string
+	CreatedAt  string
+	RemovedBy  string
+	RemovedAt  string
 }
 
 // SealedSourceToken is a source's token sealed under its scope's data key, by
@@ -110,14 +168,30 @@ func SourceName(name string) bool {
 	return true
 }
 
+// sourceScope refuses a scope a source may not be registered at: one that names no
+// one, or an organisation's, whose admin nothing the workspaces App holds proves.
+func sourceScope(scope workspacesecret.Scope) error {
+	if err := scope.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrSecretRefused, err)
+	}
+
+	if scope.Kind != workspacesecret.ScopeOwner && scope.Kind != workspacesecret.ScopeRepository {
+		return fmt.Errorf("%w: a source is an owner's or a repository's, never %s's", ErrSecretRefused, scope.Kind)
+	}
+
+	return nil
+}
+
 // checkSealedToken holds a sealed token to its shape: the next version of a source
-// with an id, sealed under a data key, at a scope that names someone.
+// with an id, sealed under a data key, at an owner's or a repository's scope.
 func checkSealedToken(t SealedSourceToken) error {
+	if err := sourceScope(t.Scope); err != nil {
+		return err
+	}
+
 	switch {
 	case checkHexID(t.SourceID) != nil:
 		return fmt.Errorf("%w: a source's id is 32 lowercase hexadecimal digits", ErrSecretRefused)
-	case t.Scope.Validate() != nil:
-		return fmt.Errorf("%w: %w", ErrSecretRefused, t.Scope.Validate())
 	case t.Version != t.PriorVersion+1 || t.PriorVersion < 0:
 		return fmt.Errorf("%w: a token is its source's next version", ErrSecretRefused)
 	case t.Sealed == "" || len(t.Sealed) > maxSealedToken || checkHexID(t.DataKeyID) != nil:
@@ -341,8 +415,8 @@ func (a *Allocator) ListWorkspaceSecretSources(ctx context.Context, scope *works
 
 			s, err := sourceFrom(ledgerdb.WorkspaceSecretSource{
 				ID: r.ID, ScopeKind: r.ScopeKind, ScopeID: r.ScopeID, Kind: r.Kind, Name: r.Name,
-				SyncState: r.SyncState, SyncReason: r.SyncReason, SyncedAt: r.SyncedAt, CreatedBy: r.CreatedBy,
-				CreatedAt: r.CreatedAt,
+				TokenVersion: r.TokenVersion, Revision: r.Revision, SyncState: r.SyncState, SyncReason: r.SyncReason,
+				SyncedAt: r.SyncedAt, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
 			})
 			if err != nil {
 				return err
@@ -358,8 +432,8 @@ func (a *Allocator) ListWorkspaceSecretSources(ctx context.Context, scope *works
 }
 
 // SourceDeclaration is one standing declaration a source's sync reads for: its
-// reference and its current value, sealed, to compare what the source holds now
-// against.
+// reference, and the version and data key of the value it holds now, without the
+// value (SealedSecretValue reads that, one at a time).
 type SourceDeclaration struct {
 	SecretID   string
 	Scope      workspacesecret.Scope
@@ -368,7 +442,6 @@ type SourceDeclaration struct {
 	Reference  string
 	Version    int64
 	DataKeyID  string
-	Sealed     string
 	ValueState SecretValueState
 }
 
@@ -381,7 +454,7 @@ type SourceSnapshot struct {
 }
 
 // ReadSourceForSync reads a standing source, its sealed token and its declarations
-// to sync from, refusing a source more declarations name than one sync records.
+// to sync from, without their values.
 func (a *Allocator) ReadSourceForSync(ctx context.Context, id string) (SourceSnapshot, error) {
 	var out SourceSnapshot
 
@@ -430,6 +503,10 @@ func sourceSnapshotTx(ctx context.Context, q state.ReadOps, id string) (SourceSn
 			ErrSecretRefused, MaxSourceDeclarations, s.Name)
 	}
 
+	if err := sourceScope(s.Scope); err != nil {
+		return SourceSnapshot{}, err
+	}
+
 	out := SourceSnapshot{Source: s, Token: SealedSourceToken{
 		SourceID: s.ID, Scope: s.Scope, Version: r.TokenVersion, PriorVersion: r.TokenVersion - 1,
 		DataKeyID: r.DataKeyID, Sealed: r.SealedToken,
@@ -443,17 +520,26 @@ func sourceSnapshotTx(ctx context.Context, q state.ReadOps, id string) (SourceSn
 			return SourceSnapshot{}, fmt.Errorf("alloc: workspace secret %s: %w", d.ID, err)
 		}
 
-		// A DECLARATION NAMES A SOURCE OF ITS OWN SCOPE, as DeclareSecret holds it: one
-		// that does not is refused rather than read with another scope's token.
-		if scope != s.Scope {
+		// A DECLARATION NAMES A SOURCE OF ITS OWN SCOPE, as DeclareSecret holds it, and
+		// its value is the reference's, in a state billet wrote: one that is not is
+		// refused rather than read with another scope's token or made current.
+		valueState := SecretValueState(d.ValueState)
+
+		switch {
+		case scope != s.Scope:
 			return SourceSnapshot{}, fmt.Errorf("%w: secret %s at %s names source %s of %s", ErrSecretRefused, d.ID,
 				scope, s.Name, s.Scope)
+		case SecretSource(d.Source) != SecretFromReference:
+			return SourceSnapshot{}, fmt.Errorf("%w: secret %s names source %s, and its value is not a reference's",
+				ErrSecretRefused, d.ID, s.Name)
+		case valueState != SecretUnset && valueState != SecretCurrent && valueState != SecretStale:
+			return SourceSnapshot{}, fmt.Errorf("%w: secret %s's value is %q, not a state billet writes",
+				ErrSecretRefused, d.ID, d.ValueState)
 		}
 
 		out.Declarations = append(out.Declarations, SourceDeclaration{
 			SecretID: d.ID, Scope: scope, Target: workspacesecret.TargetKind(d.TargetKind), Name: d.Name,
-			Reference: d.Reference, Version: d.Version, DataKeyID: d.DataKeyID, Sealed: d.Sealed,
-			ValueState: SecretValueState(d.ValueState),
+			Reference: d.Reference, Version: d.Version, DataKeyID: d.DataKeyID, ValueState: valueState,
 		})
 	}
 
@@ -464,11 +550,14 @@ func sourceSnapshotTx(ctx context.Context, q state.ReadOps, id string) (SourceSn
 // the snapshot it began from held, each either a changed value sealed as its next
 // version or unchanged at the version it was compared against.
 type SyncedSource struct {
-	SourceID     string
-	TokenVersion int64
-	Changed      []SealedValue
-	Unchanged    []UnchangedValue
-	By           string
+	SourceID string
+	Revision int64
+	// DataKeyID is the data key the token was opened under, which every changed
+	// value is sealed under and every unchanged one holds.
+	DataKeyID string
+	Changed   []SealedValue
+	Unchanged []UnchangedValue
+	By        string
 }
 
 // UnchangedValue is a declaration a sync read again and found unchanged, at the
@@ -480,9 +569,10 @@ type UnchangedValue struct {
 
 // RecordSync records a sync that read every value its source's declarations
 // reference: each changed value as its declaration's next version, each unchanged one
-// current again, and the source current. Only while the source, its token and its
-// declarations are still what the sync read; ErrSourceMoved otherwise, with nothing
-// written.
+// current again, and the source current. Only while the source is still at the
+// revision the sync read, so its token, its declarations and its last outcome are
+// what the sync began from, and its scope's data key the one the token opened under:
+// ErrSourceMoved or ErrSecretValueMoved otherwise, with nothing written.
 func (a *Allocator) RecordSync(ctx context.Context, s SyncedSource) error {
 	if strings.TrimSpace(s.By) == "" {
 		return fmt.Errorf("%w: a sync names who ran it", ErrSecretRefused)
@@ -491,9 +581,14 @@ func (a *Allocator) RecordSync(ctx context.Context, s SyncedSource) error {
 	for i := range s.Changed {
 		v := &s.Changed[i]
 
-		if v.Version != v.PriorVersion+1 || v.Sealed == "" || checkHexID(v.DataKeyID) != nil {
-			return fmt.Errorf("%w: a value is the next version, sealed under a data key", ErrSecretRefused)
+		if v.Version != v.PriorVersion+1 || v.Sealed == "" || v.DataKeyID != s.DataKeyID {
+			return fmt.Errorf("%w: a value is the next version, sealed under the data key the token opened under",
+				ErrSecretRefused)
 		}
+	}
+
+	if checkHexID(s.DataKeyID) != nil {
+		return fmt.Errorf("%w: a sync names the data key its token opened under", ErrSecretRefused)
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
@@ -504,9 +599,21 @@ func (a *Allocator) RecordSync(ctx context.Context, s SyncedSource) error {
 			return err
 		}
 
-		if snap.Token.Version != s.TokenVersion {
-			return fmt.Errorf("%w: source %s's token is at version %d, and the sync read with %d", ErrSourceMoved,
-				snap.Source.Name, snap.Token.Version, s.TokenVersion)
+		if snap.Source.Revision != s.Revision {
+			return fmt.Errorf("%w: source %s is at revision %d, and the sync read it at %d", ErrSourceMoved,
+				snap.Source.Name, snap.Source.Revision, s.Revision)
+		}
+
+		// THE TOKEN AND EVERY VALUE ARE UNDER THE SCOPE'S DATA KEY NOW: one shredded,
+		// or replaced, since the token was opened would leave values nothing opens, or
+		// read with a token that no longer stands.
+		if snap.Token.DataKeyID != s.DataKeyID {
+			return fmt.Errorf("%w: source %s's token is under data key %s, and the sync opened it under %s",
+				ErrSecretValueMoved, snap.Source.Name, snap.Token.DataKeyID, s.DataKeyID)
+		}
+
+		if err := dataKeyIsTx(ctx, q, snap.Source.Scope, s.DataKeyID); err != nil {
+			return err
 		}
 
 		if err := syncCovers(snap, s); err != nil {
@@ -518,10 +625,6 @@ func (a *Allocator) RecordSync(ctx context.Context, s SyncedSource) error {
 
 		for i := range s.Changed {
 			v := &s.Changed[i]
-
-			if err := dataKeyIsTx(ctx, q, snap.Source.Scope, v.DataKeyID); err != nil {
-				return err
-			}
 
 			rows, err := q.SetWorkspaceSecretValue(ctx, ledgerdb.SetWorkspaceSecretValueParams{
 				ID: v.SecretID, PriorVersion: v.PriorVersion, Version: v.Version, DataKeyID: v.DataKeyID,
@@ -555,7 +658,7 @@ func (a *Allocator) RecordSync(ctx context.Context, s SyncedSource) error {
 			}
 		}
 
-		if err := setSourceSyncTx(ctx, q, snap.Source, SourceSynced, "", now); err != nil {
+		if err := setSourceSyncTx(ctx, q, snap.Source, s.Revision, SourceSynced, "", now); err != nil {
 			return err
 		}
 
@@ -597,14 +700,19 @@ func syncCovers(snap SourceSnapshot, s SyncedSource) error {
 		seen[v.SecretID] = true
 	}
 
-	for _, u := range s.Unchanged {
+	for i := range s.Unchanged {
+		u := &s.Unchanged[i]
+
 		d, ok := standing[u.SecretID]
 
 		switch {
 		case !ok || seen[u.SecretID]:
 			return moved("secret %s is not one of source %s's declarations once", u.SecretID, snap.Source.Name)
-		case d.Version != u.Version || d.ValueState == SecretUnset:
+		case d.Version != u.Version || (d.ValueState != SecretCurrent && d.ValueState != SecretStale):
 			return moved("%s is at version %d, and the sync compared it at %d", d.Name, d.Version, u.Version)
+		case d.DataKeyID != s.DataKeyID:
+			return fmt.Errorf("%w: %s's value is under data key %s, not %s", ErrSecretValueMoved, d.Name, d.DataKeyID,
+				s.DataKeyID)
 		}
 
 		seen[u.SecretID] = true
@@ -628,74 +736,72 @@ func syncCovers(snap SourceSnapshot, s SyncedSource) error {
 }
 
 // RecordSyncFailure records a sync that could not read every value: the source
-// stale with reason, every current value of its declarations kept and stale with it,
-// nothing removed and no value written. A source already stale keeps the first
-// reason's values stale and takes the newest reason.
-func (a *Allocator) RecordSyncFailure(ctx context.Context, sourceID, reason, by string) error {
+// stale with billet's words for why, every current value of its declarations kept
+// and stale with it, nothing removed and no value written. Only while the source is
+// still at the revision the sync read: a late failure never marks stale what a newer
+// sync recorded (ErrSourceMoved, nothing written).
+func (a *Allocator) RecordSyncFailure(ctx context.Context, f FailedSync, by string) error {
 	if strings.TrimSpace(by) == "" {
 		return fmt.Errorf("%w: a sync names who ran it", ErrSecretRefused)
 	}
 
-	if reason == "" || len(reason) > maxSyncReason || strings.ContainsFunc(reason, func(r rune) bool {
-		return r < ' ' || r == 0x7f
-	}) {
-		return fmt.Errorf("%w: a sync's reason is one line of at most %d bytes", ErrSecretRefused, maxSyncReason)
+	reason, err := f.words()
+	if err != nil {
+		return err
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		s, err := readStandingSourceTx(ctx, q, sourceID)
+		s, err := readStandingSourceTx(ctx, q, f.SourceID)
 		if err != nil {
 			return err
+		}
+
+		if s.Revision != f.Revision {
+			return fmt.Errorf("%w: source %s is at revision %d, and the sync read it at %d", ErrSourceMoved, s.Name,
+				s.Revision, f.Revision)
 		}
 
 		now := ts(a.now())
 
 		staled, err := q.StaleSourceDeclarations(ctx, ledgerdb.StaleSourceDeclarationsParams{
-			SourceID: s.ID, StaleReason: reason, UpdatedAt: now,
+			SourceID: s.ID, StaleReason: reason, UpdatedAt: now, ScopeKind: string(s.Scope.Kind), ScopeID: s.Scope.ID(),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: mark source %s's values stale: %w", s.Name, err)
 		}
 
-		if err := setSourceSyncTx(ctx, q, s, SourceStale, reason, now); err != nil {
+		if err := setSourceSyncTx(ctx, q, s, f.Revision, SourceStale, reason, now); err != nil {
 			return err
 		}
 
 		return a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventSync, Scope: s.Scope, Name: s.Name,
-			Actor: by, Detail: truncateDetail(fmt.Sprintf("stale, %d values kept: %s", staled, reason))})
+			Actor: by, Detail: fmt.Sprintf("stale, %d values kept: %s", staled, reason)})
 	})
 }
 
-func truncateDetail(s string) string {
-	if len(s) <= sourceEventDetailLimit {
-		return s
-	}
-
-	return s[:sourceEventDetailLimit]
-}
-
-func setSourceSyncTx(ctx context.Context, q state.WriteOps, s WorkspaceSecretSource, st SourceSyncState,
-	reason, now string,
+func setSourceSyncTx(ctx context.Context, q state.WriteOps, s WorkspaceSecretSource, revision int64,
+	st SourceSyncState, reason, now string,
 ) error {
 	rows, err := q.SetWorkspaceSecretSourceSync(ctx, ledgerdb.SetWorkspaceSecretSourceSyncParams{
-		ID: s.ID, SyncState: string(st), SyncReason: reason, SyncedAt: now,
+		ID: s.ID, SyncState: string(st), SyncReason: reason, SyncedAt: now, Revision: revision,
 	})
 	if err != nil {
 		return fmt.Errorf("alloc: record source %s's sync: %w", s.Name, err)
 	}
 
 	if rows != 1 {
-		return fmt.Errorf("%w: source %s was removed while it was synced", ErrSourceMoved, s.Name)
+		return fmt.Errorf("%w: source %s moved while it was synced", ErrSourceMoved, s.Name)
 	}
 
 	return nil
 }
 
 // sourceOfScopeTx refuses a reference that names no standing source of its own
-// scope: a repository's admin cannot point a reference at a token another scope
-// registered.
+// scope, or one already named by as many declarations as one sync records: a
+// repository's admin cannot point a reference at a token another scope registered.
+// The source admitted takes its revision further, since its declarations change.
 func sourceOfScopeTx(ctx context.Context, q state.WriteOps, id string, scope workspacesecret.Scope) error {
 	s, err := readStandingSourceTx(ctx, q, id)
 	if errors.Is(err, ErrSourceNotFound) {
@@ -711,7 +817,58 @@ func sourceOfScopeTx(ctx context.Context, q state.WriteOps, id string, scope wor
 			ErrSecretRefused, scope, s.Name, s.Scope)
 	}
 
+	n, err := q.CountSourceDeclarations(ctx, s.ID)
+	if err != nil {
+		return fmt.Errorf("alloc: count source %s's declarations: %w", s.Name, err)
+	}
+
+	if n >= MaxSourceDeclarations {
+		return fmt.Errorf("%w: %d declarations name source %s already, as many as one sync records", ErrSecretRefused,
+			n, s.Name)
+	}
+
+	return bumpSourceTx(ctx, q, s)
+}
+
+// bumpSourceTx takes a standing source's revision further: the declarations naming
+// it changed, so a sync that read the old set is not recorded.
+func bumpSourceTx(ctx context.Context, q state.WriteOps, s WorkspaceSecretSource) error {
+	rows, err := q.BumpWorkspaceSecretSource(ctx, s.ID)
+	if err != nil {
+		return fmt.Errorf("alloc: record source %s's declarations moved: %w", s.Name, err)
+	}
+
+	if rows != 1 {
+		return fmt.Errorf("%w: source %s was removed", ErrSourceNotFound, s.ID)
+	}
+
 	return nil
+}
+
+// SealedSecretValue is a standing declaration's sealed value at the version it holds
+// now, which a sync compares what it read against, one value at a time: its version,
+// its data key, the ciphertext and its state.
+func (a *Allocator) SealedSecretValue(ctx context.Context, id string) (int64, string, string, SecretValueState,
+	error,
+) {
+	var r ledgerdb.ReadWorkspaceSecretSealedRow
+
+	err := a.db.View(ctx, func(tx querier) error {
+		var err error
+
+		r, err = state.ReadQueries(tx).ReadWorkspaceSecretSealed(ctx, id)
+
+		return err
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", "", "", fmt.Errorf("%w: %s", ErrSecretNotFound, id)
+	}
+
+	if err != nil {
+		return 0, "", "", "", fmt.Errorf("alloc: read %s's sealed value: %w", id, err)
+	}
+
+	return r.Version, r.DataKeyID, r.Sealed, SecretValueState(r.ValueState), nil
 }
 
 func readStandingSourceTx(ctx context.Context, q state.ReadOps, id string) (WorkspaceSecretSource, error) {
@@ -748,7 +905,7 @@ func sourceFrom(r ledgerdb.WorkspaceSecretSource) (WorkspaceSecretSource, error)
 
 	return WorkspaceSecretSource{
 		ID: r.ID, Scope: scope, Kind: SourceKind(r.Kind), Name: r.Name, TokenVersion: r.TokenVersion,
-		SyncState: SourceSyncState(r.SyncState), SyncReason: r.SyncReason, SyncedAt: r.SyncedAt,
+		Revision: r.Revision, SyncState: SourceSyncState(r.SyncState), SyncReason: r.SyncReason, SyncedAt: r.SyncedAt,
 		CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt, RemovedBy: r.RemovedBy, RemovedAt: r.RemovedAt,
 	}, nil
 }

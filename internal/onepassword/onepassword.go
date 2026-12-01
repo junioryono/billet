@@ -236,6 +236,14 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 		return nil, cerr
 	}
 
+	// NOTHING IS ANSWERED PAST THE READ'S TIME, its removal of the home included, nor
+	// in the moment before the context says so.
+	if deadline, _ := ctx.Deadline(); err == nil && (ctx.Err() != nil || !time.Now().Before(deadline)) {
+		clear(value)
+
+		return nil, ErrUnread
+	}
+
 	return value, err
 }
 
@@ -284,6 +292,27 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 	waitErr := cmd.Wait()
 
+	// THE OUTPUT IS WHOLE ONLY ONCE NOTHING HOLDS IT: an end of file reached before
+	// anything is killed proves no process op left can still write into the value. A
+	// value op's helpers still held when op exited is withheld, never cut short by the
+	// kill below and answered.
+	var copyErr error
+
+	settled := false
+
+	if waitErr == nil {
+		grace := time.NewTimer(settleGrace)
+
+		select {
+		case copyErr = <-copied:
+			settled = true
+		case <-grace.C:
+		case <-ctx.Done():
+		}
+
+		grace.Stop()
+	}
+
 	// EVERYTHING OP STARTED ENDS WITH IT, whether it exited or was ended: a process it
 	// left holding stdout, or the token in its environment, outlives no read. The
 	// group's id is not given to another while any of it lives, and ESRCH is a group
@@ -292,17 +321,13 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 		waitErr = errors.Join(waitErr, err)
 	}
 
-	var copyErr error
-
-	select {
-	case copyErr = <-copied:
-	case <-ctx.Done():
+	if !settled {
 		_ = pr.Close()
-		copyErr = <-copied
+		<-copied
 	}
 
 	switch {
-	case waitErr != nil || copyErr != nil || ctx.Err() != nil:
+	case waitErr != nil || !settled || copyErr != nil || ctx.Err() != nil:
 		out.clear()
 
 		return nil, ErrUnread
@@ -321,6 +346,10 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 // maxRead bounds any runner's Max, well past the largest a secret holds.
 const maxRead = 64 << 20
+
+// settleGrace is how long op's output may take to reach its end once op has exited:
+// only draining what is already written, unless something op left still holds it.
+const settleGrace = time.Second
 
 // privateHome is op's home for one read: a directory of its own, under an absolute
 // parent, removed after only if it is still the directory that was made.

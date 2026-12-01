@@ -9,6 +9,22 @@ import (
 	"context"
 )
 
+const bumpWorkspaceSecretSource = `-- name: BumpWorkspaceSecretSource :execrows
+UPDATE workspace_secret_sources
+   SET revision = revision + 1
+ WHERE id = $1 AND removed_at = ''
+`
+
+// Takes a standing source's revision one further: the standing declarations naming
+// it changed.
+func (q *Queries) BumpWorkspaceSecretSource(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.ExecContext(ctx, bumpWorkspaceSecretSource, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 const countSourceDeclarations = `-- name: CountSourceDeclarations :one
 SELECT CAST(COUNT(*) AS BIGINT) AS declarations
   FROM workspace_secrets
@@ -237,7 +253,7 @@ func (q *Queries) InsertWorkspaceSecretSource(ctx context.Context, arg InsertWor
 }
 
 const listSourceDeclarations = `-- name: ListSourceDeclarations :many
-SELECT id, scope_kind, scope_id, target_kind, name, reference, version, data_key_id, sealed, value_state
+SELECT id, scope_kind, scope_id, source, target_kind, name, reference, version, data_key_id, value_state
   FROM workspace_secrets
  WHERE source_id = $1 AND removed_at = ''
  ORDER BY target_kind, name
@@ -253,17 +269,17 @@ type ListSourceDeclarationsRow struct {
 	ID         string
 	ScopeKind  string
 	ScopeID    string
+	Source     string
 	TargetKind string
 	Name       string
 	Reference  string
 	Version    int64
 	DataKeyID  string
-	Sealed     string
 	ValueState string
 }
 
-// A source's standing declarations, with their sealed values, what a sync reads
-// against and writes, bounded.
+// A source's standing declarations without their values, what a sync reads for and
+// is recorded against, bounded.
 func (q *Queries) ListSourceDeclarations(ctx context.Context, arg ListSourceDeclarationsParams) ([]ListSourceDeclarationsRow, error) {
 	rows, err := q.db.QueryContext(ctx, listSourceDeclarations, arg.SourceID, arg.MaxRows)
 	if err != nil {
@@ -277,12 +293,12 @@ func (q *Queries) ListSourceDeclarations(ctx context.Context, arg ListSourceDecl
 			&i.ID,
 			&i.ScopeKind,
 			&i.ScopeID,
+			&i.Source,
 			&i.TargetKind,
 			&i.Name,
 			&i.Reference,
 			&i.Version,
 			&i.DataKeyID,
-			&i.Sealed,
 			&i.ValueState,
 		); err != nil {
 			return nil, err
@@ -387,7 +403,8 @@ func (q *Queries) ListWorkspaceSecretRepositories(ctx context.Context, secretID 
 }
 
 const listWorkspaceSecretSources = `-- name: ListWorkspaceSecretSources :many
-SELECT id, scope_kind, scope_id, kind, name, sync_state, sync_reason, synced_at, created_by, created_at
+SELECT id, scope_kind, scope_id, kind, name, token_version, revision, sync_state, sync_reason, synced_at,
+       created_by, created_at
   FROM workspace_secret_sources
  WHERE removed_at = ''
    AND (CAST($1 AS TEXT) = '' OR (scope_kind = CAST($1 AS TEXT)
@@ -403,16 +420,18 @@ type ListWorkspaceSecretSourcesParams struct {
 }
 
 type ListWorkspaceSecretSourcesRow struct {
-	ID         string
-	ScopeKind  string
-	ScopeID    string
-	Kind       string
-	Name       string
-	SyncState  string
-	SyncReason string
-	SyncedAt   string
-	CreatedBy  string
-	CreatedAt  string
+	ID           string
+	ScopeKind    string
+	ScopeID      string
+	Kind         string
+	Name         string
+	TokenVersion int64
+	Revision     int64
+	SyncState    string
+	SyncReason   string
+	SyncedAt     string
+	CreatedBy    string
+	CreatedAt    string
 }
 
 // The standing sources, without their tokens, bounded. An empty @scope_kind lists
@@ -432,6 +451,8 @@ func (q *Queries) ListWorkspaceSecretSources(ctx context.Context, arg ListWorksp
 			&i.ScopeID,
 			&i.Kind,
 			&i.Name,
+			&i.TokenVersion,
+			&i.Revision,
 			&i.SyncState,
 			&i.SyncReason,
 			&i.SyncedAt,
@@ -539,7 +560,8 @@ func (q *Queries) ListWorkspaceSecrets(ctx context.Context, arg ListWorkspaceSec
 const markWorkspaceSecretCurrent = `-- name: MarkWorkspaceSecretCurrent :execrows
 UPDATE workspace_secrets
    SET value_state = 'current', stale_reason = '', updated_at = CAST($1 AS TEXT)
- WHERE id = $2 AND removed_at = '' AND version = CAST($3 AS BIGINT) AND value_state <> 'unset'
+ WHERE id = $2 AND removed_at = '' AND version = CAST($3 AS BIGINT)
+   AND value_state IN ('current', 'stale')
 `
 
 type MarkWorkspaceSecretCurrentParams struct {
@@ -769,9 +791,36 @@ func (q *Queries) ReadWorkspaceSecretAndReach(ctx context.Context, id string) ([
 	return items, nil
 }
 
+const readWorkspaceSecretSealed = `-- name: ReadWorkspaceSecretSealed :one
+SELECT version, data_key_id, sealed, value_state
+  FROM workspace_secrets
+ WHERE id = $1 AND removed_at = ''
+`
+
+type ReadWorkspaceSecretSealedRow struct {
+	Version    int64
+	DataKeyID  string
+	Sealed     string
+	ValueState string
+}
+
+// One standing declaration's sealed value, at the version it holds: what a sync
+// compares what it read against, one value at a time.
+func (q *Queries) ReadWorkspaceSecretSealed(ctx context.Context, id string) (ReadWorkspaceSecretSealedRow, error) {
+	row := q.db.QueryRowContext(ctx, readWorkspaceSecretSealed, id)
+	var i ReadWorkspaceSecretSealedRow
+	err := row.Scan(
+		&i.Version,
+		&i.DataKeyID,
+		&i.Sealed,
+		&i.ValueState,
+	)
+	return i, err
+}
+
 const readWorkspaceSecretSource = `-- name: ReadWorkspaceSecretSource :one
-SELECT id, scope_kind, scope_id, kind, name, data_key_id, sealed_token, token_version, sync_state, sync_reason,
-       synced_at, created_by, created_at, removed_by, removed_at
+SELECT id, scope_kind, scope_id, kind, name, data_key_id, sealed_token, token_version, revision, sync_state,
+       sync_reason, synced_at, created_by, created_at, removed_by, removed_at
   FROM workspace_secret_sources
  WHERE id = $1
 `
@@ -789,6 +838,7 @@ func (q *Queries) ReadWorkspaceSecretSource(ctx context.Context, id string) (Wor
 		&i.DataKeyID,
 		&i.SealedToken,
 		&i.TokenVersion,
+		&i.Revision,
 		&i.SyncState,
 		&i.SyncReason,
 		&i.SyncedAt,
@@ -984,8 +1034,8 @@ func (q *Queries) SetWorkspaceSecretPolicy(ctx context.Context, arg SetWorkspace
 const setWorkspaceSecretSourceSync = `-- name: SetWorkspaceSecretSourceSync :execrows
 UPDATE workspace_secret_sources
    SET sync_state = CAST($1 AS TEXT), sync_reason = CAST($2 AS TEXT),
-       synced_at = CAST($3 AS TEXT)
- WHERE id = $4 AND removed_at = ''
+       synced_at = CAST($3 AS TEXT), revision = revision + 1
+ WHERE id = $4 AND removed_at = '' AND revision = CAST($5 AS BIGINT)
 `
 
 type SetWorkspaceSecretSourceSyncParams struct {
@@ -993,15 +1043,18 @@ type SetWorkspaceSecretSourceSyncParams struct {
 	SyncReason string
 	SyncedAt   string
 	ID         string
+	Revision   int64
 }
 
-// Records how a standing source's last sync ended.
+// Records how a standing source's sync ended, once, over the revision it read: the
+// count says whether the source was still at @revision.
 func (q *Queries) SetWorkspaceSecretSourceSync(ctx context.Context, arg SetWorkspaceSecretSourceSyncParams) (int64, error) {
 	result, err := q.db.ExecContext(ctx, setWorkspaceSecretSourceSync,
 		arg.SyncState,
 		arg.SyncReason,
 		arg.SyncedAt,
 		arg.ID,
+		arg.Revision,
 	)
 	if err != nil {
 		return 0, err
@@ -1012,7 +1065,7 @@ func (q *Queries) SetWorkspaceSecretSourceSync(ctx context.Context, arg SetWorks
 const setWorkspaceSecretSourceToken = `-- name: SetWorkspaceSecretSourceToken :execrows
 UPDATE workspace_secret_sources
    SET data_key_id = CAST($1 AS TEXT), sealed_token = CAST($2 AS TEXT),
-       token_version = CAST($3 AS BIGINT)
+       token_version = CAST($3 AS BIGINT), revision = revision + 1
  WHERE id = $4 AND removed_at = '' AND token_version = CAST($5 AS BIGINT)
 `
 
@@ -1081,19 +1134,28 @@ func (q *Queries) SetWorkspaceSecretValue(ctx context.Context, arg SetWorkspaceS
 const staleSourceDeclarations = `-- name: StaleSourceDeclarations :execrows
 UPDATE workspace_secrets
    SET value_state = 'stale', stale_reason = CAST($1 AS TEXT), updated_at = CAST($2 AS TEXT)
- WHERE source_id = $3 AND removed_at = '' AND value_state = 'current'
+ WHERE source_id = $3 AND removed_at = '' AND value_state = 'current' AND source = 'reference'
+   AND scope_kind = CAST($4 AS TEXT) AND scope_id = CAST($5 AS TEXT)
 `
 
 type StaleSourceDeclarationsParams struct {
 	StaleReason string
 	UpdatedAt   string
 	SourceID    string
+	ScopeKind   string
+	ScopeID     string
 }
 
 // A source's current values, kept and reported stale: a sync that could not read them
 // removes nothing.
 func (q *Queries) StaleSourceDeclarations(ctx context.Context, arg StaleSourceDeclarationsParams) (int64, error) {
-	result, err := q.db.ExecContext(ctx, staleSourceDeclarations, arg.StaleReason, arg.UpdatedAt, arg.SourceID)
+	result, err := q.db.ExecContext(ctx, staleSourceDeclarations,
+		arg.StaleReason,
+		arg.UpdatedAt,
+		arg.SourceID,
+		arg.ScopeKind,
+		arg.ScopeID,
+	)
 	if err != nil {
 		return 0, err
 	}

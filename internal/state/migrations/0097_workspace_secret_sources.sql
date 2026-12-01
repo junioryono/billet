@@ -13,6 +13,12 @@
 -- this table alone, which no statement that resolves a workspace's secrets reads, so
 -- no token is ever delivered.
 --
+-- REVISION IS WHAT A SYNC IS RECORDED AGAINST: every change of the token, of the
+-- standing declarations naming the source and of a sync's recorded outcome takes it
+-- one further, so a sync, whole or failed, is recorded only over the source it read,
+-- and a late one never overwrites a newer outcome. The index on workspace_secrets
+-- finds a source's declarations without reading every scope's.
+--
 -- sync_state is never, current or stale: whether the last sync read every value it
 -- references (current), could not (stale, with sync_reason, every last good value kept
 -- and its declarations stale too), or none has run. A sync never removes a value or a
@@ -34,6 +40,7 @@ CREATE TABLE workspace_secret_sources (
     data_key_id TEXT NOT NULL,
     sealed_token TEXT NOT NULL,
     token_version INTEGER NOT NULL CHECK (token_version >= 1),
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0),
     sync_state TEXT NOT NULL,
     sync_reason TEXT NOT NULL DEFAULT '',
     synced_at TEXT NOT NULL DEFAULT '',
@@ -46,5 +53,10 @@ CREATE TABLE workspace_secret_sources (
 
 -- +billet:statement
 CREATE UNIQUE INDEX workspace_secret_sources_name_idx ON workspace_secret_sources(scope_kind, scope_id, name)
+    WHERE removed_at = ''
+-- +billet:end
+
+-- +billet:statement
+CREATE INDEX workspace_secrets_source_idx ON workspace_secrets(source_id)
     WHERE removed_at = ''
 -- +billet:end

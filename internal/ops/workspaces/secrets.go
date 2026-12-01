@@ -68,9 +68,14 @@ func dispatchSecrets(ctx context.Context, env cli.Env, args []string) error {
 		return accessSecret(ctx, env, args[1:])
 	case "audit":
 		return auditSecrets(ctx, env, args[1:])
+	case "source":
+		return sourceCommand(ctx, env, args[1:])
+	case "sync":
+		return syncSource(ctx, env, args[1:])
 	}
 
-	return errors.New("unknown workspaces secrets command; try ls, show, declare, set, remove, access or audit")
+	return errors.New("unknown workspaces secrets command; try ls, show, declare, set, remove, access, audit, " +
+		"source or sync")
 }
 
 // ErrOrganisationScope is a declaration at an organisation's scope, which nothing the
@@ -236,6 +241,10 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 	file := fs.String("file", "", "the path the value becomes: in the checkout (api/.env) or under ~/.billet/secrets/")
 	confirm := fs.Bool("confirm", false, "confirm a path a tool executes or reads on entry (.envrc, a Makefile, a "+
 		"hook directory)")
+	source := fs.String("source", "", "a source of the same scope the value is read from (`source ls`); billet "+
+		"holds the value when omitted")
+	reference := fs.String("reference", "", "with --source, what the value is read from there: "+
+		"op://<vault id>/<item id>/<field>, or op://<vault id>/<item id> for a document")
 	by := fs.String("by", "", "who is asking, recorded in the audit record")
 
 	var repos repositoriesFlag
@@ -262,9 +271,9 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 		target, name = workspacesecret.TargetFile, *file
 	}
 
-	if (*envName == "") == (*file == "") {
-		return errors.New("usage: billet workspaces secrets declare --scope S (--env NAME | --file PATH) [--repo " +
-			"ID:OWNER/NAME ...] [--confirm] [--by NAME]")
+	if (*envName == "") == (*file == "") || (*source == "") != (*reference == "") {
+		return errors.New("usage: billet workspaces secrets declare --scope S (--env NAME | --file PATH) [--source " +
+			"ID --reference REF] [--repo ID:OWNER/NAME ...] [--confirm] [--by NAME]")
 	}
 
 	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
@@ -273,10 +282,27 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	s, err := a.DeclareSecret(ctx, alloc.DeclareSecretRequest{
+	req := alloc.DeclareSecretRequest{
 		Scope: scope, ScopeName: *scopeName, Target: target, Name: name, Confirmed: *confirm,
 		Policy: alloc.PolicySelected, Repositories: repos, By: operatorName(*by),
-	})
+	}
+
+	if *source != "" {
+		req.SourceID, req.Reference = *source, *reference
+
+		s, err := app.DeclareSecretReference(ctx, a, req)
+		if err != nil {
+			return err
+		}
+
+		fmt.Fprintf(env.Stdout, "Declared %s %s at %s as secret %s, read from source %s, recorded as made by %s, "+
+			"unproved by GitHub. It has no value until `billet workspaces secrets sync %s`.\n", s.Target, s.Name,
+			s.Scope, s.ID, s.SourceID, s.DeclaredBy, s.SourceID)
+
+		return nil
+	}
+
+	s, err := a.DeclareSecret(ctx, req)
 	if err != nil {
 		return err
 	}

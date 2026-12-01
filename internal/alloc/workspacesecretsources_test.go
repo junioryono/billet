@@ -1,12 +1,31 @@
 package alloc
 
 import (
+	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
+
+// opReference is a reference in 1Password's grammar as billet writes it, by vault and
+// item id, which alloc records without reading.
+func opReference(field string) string {
+	return "op://abcdefghijklmnopqrstuvwxyz/0123456789abcdefghijklmnop/" + field
+}
+
+func newID(t *testing.T) string {
+	t.Helper()
+
+	id, err := newLeaseID()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return id
+}
 
 // sealToken seals token as source id's next token after prior under scope's data key,
 // made when the scope has none, before any transaction, as internal/app does.
@@ -39,13 +58,8 @@ func registerSource(t *testing.T, a *Allocator, ring sealing.Ring, scope workspa
 ) WorkspaceSecretSource {
 	t.Helper()
 
-	id, err := newLeaseID()
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	s, err := a.RegisterSource(t.Context(), RegisterSourceRequest{Kind: SourceOnePassword, Name: name,
-		Token: sealToken(t, a, ring, scope, id, 0, "ops_token"), By: "operator test"})
+		Token: sealToken(t, a, ring, scope, newID(t), 0, "ops_token"), By: "operator test"})
 	if err != nil {
 		t.Fatalf("RegisterSource %s at %s: %v", name, scope, err)
 	}
@@ -57,26 +71,23 @@ func reference(t *testing.T, a *Allocator, src WorkspaceSecretSource, name strin
 	t.Helper()
 
 	return declare(t, a, DeclareSecretRequest{Scope: src.Scope, Target: workspacesecret.TargetEnv, Name: name,
-		Source: SecretFromReference, SourceID: src.ID, Reference: "op://vault/item/" + name})
+		Source: SecretFromReference, SourceID: src.ID, Reference: opReference(name)})
 }
 
-// A SOURCE IS REGISTERED ONCE BY NAME AT ITS SCOPE, under a name and a kind billet
-// knows, with its token sealed under the scope's data key; and it is listed without
-// its token.
+// A SOURCE IS REGISTERED ONCE BY NAME AT AN OWNER'S OR A REPOSITORY'S SCOPE, under a
+// name and a kind billet knows, with its token sealed under the scope's data key; and
+// it is listed without its token, as it reads.
 func TestASourceIsRegisteredOnceByNameAtItsScope(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)
 	ring, _, _ := keyed(t, a)
 
 	src := registerSource(t, a, ring, repoScope, "vault")
 	if src.Scope != repoScope || src.Kind != SourceOnePassword || src.SyncState != SourceNeverSynced ||
-		src.TokenVersion != 1 || src.CreatedBy != "operator test" {
+		src.TokenVersion != 1 || src.Revision != 0 || src.CreatedBy != "operator test" {
 		t.Errorf("the source was recorded as %+v", src)
 	}
 
-	id, err := newLeaseID()
-	if err != nil {
-		t.Fatal(err)
-	}
+	id := newID(t)
 
 	for name, req := range map[string]RegisterSourceRequest{
 		"the same name again": {Kind: SourceOnePassword, Name: "vault",
@@ -92,6 +103,8 @@ func TestASourceIsRegisteredOnceByNameAtItsScope(t *testing.T) {
 			Token: sealToken(t, a, ring, repoScope, id, 1, "t"), By: "test"},
 		"no id": {Kind: SourceOnePassword, Name: "other",
 			Token: sealToken(t, a, ring, repoScope, "not-an-id", 0, "t"), By: "test"},
+		"an organisation's": {Kind: SourceOnePassword, Name: "other",
+			Token: sealToken(t, a, ring, orgScope, id, 0, "t"), By: "test"},
 	} {
 		if _, err := a.RegisterSource(t.Context(), req); !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("%s: %v, want ErrSecretRefused", name, err)
@@ -102,7 +115,22 @@ func TestASourceIsRegisteredOnceByNameAtItsScope(t *testing.T) {
 
 	listed, err := a.ListWorkspaceSecretSources(t.Context(), &repoScope, 10)
 	if err != nil || len(listed) != 1 || listed[0].ID != src.ID {
-		t.Errorf("repository's sources: %+v, %v; want only %s", listed, err, src.ID)
+		t.Fatalf("repository's sources: %+v, %v; want only %s", listed, err, src.ID)
+	}
+
+	// LISTED AS IT READS, so a rotation from a listing is against the version there.
+	if err := a.ReplaceSourceToken(t.Context(), sealToken(t, a, ring, repoScope, src.ID, 1, "t2"), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	one, err := a.WorkspaceSecretSource(t.Context(), src.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err = a.ListWorkspaceSecretSources(t.Context(), &repoScope, 10)
+	if err != nil || len(listed) != 1 || listed[0] != one || one.TokenVersion != 2 || one.Revision != 1 {
+		t.Errorf("listed %+v, read %+v, %v; want the same, at token 2 and revision 1", listed, one, err)
 	}
 
 	all, err := a.ListWorkspaceSecretSources(t.Context(), nil, 10)
@@ -117,12 +145,7 @@ func TestATokenSealedUnderAnotherDataKeyIsNotRecorded(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)
 	ring, _, _ := keyed(t, a)
 
-	id, err := newLeaseID()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	tok := sealToken(t, a, ring, repoScope, id, 0, "t")
+	tok := sealToken(t, a, ring, repoScope, newID(t), 0, "t")
 	tok.DataKeyID = "0123456789abcdef0123456789abcdef"
 
 	if _, err := a.RegisterSource(t.Context(), RegisterSourceRequest{Kind: SourceOnePassword, Name: "vault",
@@ -136,7 +159,8 @@ func TestATokenSealedUnderAnotherDataKeyIsNotRecorded(t *testing.T) {
 }
 
 // A REFERENCE NAMES A STANDING SOURCE OF ITS OWN SCOPE, never another scope's, an
-// unknown one or a removed one.
+// unknown one or a removed one, and one source is named by at most as many
+// declarations as one sync records.
 func TestAReferenceNamesAStandingSourceOfItsOwnScope(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)
 	ring, _, _ := keyed(t, a)
@@ -156,13 +180,27 @@ func TestAReferenceNamesAStandingSourceOfItsOwnScope(t *testing.T) {
 	} {
 		if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, ScopeName: "acme/test",
 			Target: workspacesecret.TargetEnv, Name: "API_KEY", Source: SecretFromReference, SourceID: id,
-			Reference: "op://vault/item/credential", By: "test"}); !errors.Is(err, ErrSecretRefused) {
+			Reference: opReference("credential"), By: "test"}); !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("%s: %v, want ErrSecretRefused", name, err)
 		}
 	}
 
 	if s := reference(t, a, mine, "API_KEY"); s.SourceID != mine.ID || s.ValueState != SecretUnset {
 		t.Errorf("a reference to its own scope's source: %+v", s)
+	}
+
+	for i := 1; i < MaxSourceDeclarations; i++ {
+		reference(t, a, mine, "V"+strings.Repeat("X", i))
+	}
+
+	if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, ScopeName: "acme/test",
+		Target: workspacesecret.TargetEnv, Name: "ONE_TOO_MANY", Source: SecretFromReference, SourceID: mine.ID,
+		Reference: opReference("credential"), By: "test"}); !errors.Is(err, ErrSecretRefused) {
+		t.Errorf("a reference past a source's bound: %v, want ErrSecretRefused", err)
+	}
+
+	if snap := snapshot(t, a, mine.ID); len(snap.Declarations) != MaxSourceDeclarations {
+		t.Errorf("the source's snapshot holds %d declarations, want %d", len(snap.Declarations), MaxSourceDeclarations)
 	}
 }
 
@@ -204,12 +242,19 @@ func TestASourceIsRemovedOnlyOnceNothingNamesIt(t *testing.T) {
 	}
 }
 
-// synced is a sync of everything snap holds, each name in changed sealed as its next
-// value and every other one unchanged.
+// synced is a sync of everything snap holds as it was read: each name in changed
+// sealed as the next value after the version the snapshot holds, every other one
+// unchanged at it.
 func synced(t *testing.T, a *Allocator, ring sealing.Ring, snap SourceSnapshot, changed map[string]string) SyncedSource {
 	t.Helper()
 
-	out := SyncedSource{SourceID: snap.Source.ID, TokenVersion: snap.Token.Version, By: "operator test"}
+	dk, err := dataKeyFor(t, a, ring, secretsDomain, snap.Source.Scope.SealingOwner())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out := SyncedSource{SourceID: snap.Source.ID, Revision: snap.Source.Revision, DataKeyID: snap.Token.DataKeyID,
+		By: "operator test"}
 
 	for i := range snap.Declarations {
 		d := &snap.Declarations[i]
@@ -221,12 +266,14 @@ func synced(t *testing.T, a *Allocator, ring sealing.Ring, snap SourceSnapshot, 
 			continue
 		}
 
-		s, err := a.WorkspaceSecret(t.Context(), d.SecretID)
+		sealed, err := ring.SealValue(t.Context(), placeOf(dk), dk.Wrapped, secretPlace(d.SecretID, d.Scope, d.Target,
+			d.Name, d.Version+1, dk.ID), sealing.NewValue([]byte(v)))
 		if err != nil {
 			t.Fatal(err)
 		}
 
-		out.Changed = append(out.Changed, sealNext(t, a, ring, s, v))
+		out.Changed = append(out.Changed, SealedValue{SecretID: d.SecretID, Scope: d.Scope, Target: d.Target,
+			Name: d.Name, PriorVersion: d.Version, Version: d.Version + 1, DataKeyID: dk.ID, Sealed: sealed})
 	}
 
 	return out
@@ -260,9 +307,14 @@ func versions(t *testing.T, a *Allocator, ids ...string) []int64 {
 	return out
 }
 
+func failed(snap SourceSnapshot) FailedSync {
+	return FailedSync{SourceID: snap.Source.ID, Revision: snap.Source.Revision, Failure: SyncUnread,
+		SecretID: snap.Declarations[0].SecretID}
+}
+
 // A SYNC IS RECORDED WHOLE OR NOT AT ALL: every declaration of its source once, at the
-// version it has, with the token it was read with; and what it records is delivered
-// and opens.
+// version it has, over the revision it read; and what it records is delivered and
+// opens.
 func TestASyncIsRecordedWholeOrNotAtAll(t *testing.T) {
 	a, epoch := newWorkspaceAllocator(t)
 	ring, _, _ := keyed(t, a)
@@ -273,8 +325,8 @@ func TestASyncIsRecordedWholeOrNotAtAll(t *testing.T) {
 	second := reference(t, a, src, "SECOND")
 
 	snap := snapshot(t, a, src.ID)
-	if len(snap.Declarations) != 2 || snap.Token.Version != 1 || snap.Token.Sealed == "" {
-		t.Fatalf("the snapshot is %+v", snap)
+	if len(snap.Declarations) != 2 || snap.Token.Version != 1 || snap.Token.Sealed == "" || snap.Source.Revision != 2 {
+		t.Fatalf("the snapshot is %+v, want two declarations at revision 2", snap)
 	}
 
 	// AN UNSET VALUE IS NEVER UNCHANGED: it has no value to keep.
@@ -291,11 +343,11 @@ func TestASyncIsRecordedWholeOrNotAtAll(t *testing.T) {
 	twice := whole
 	twice.Changed = append([]SealedValue{whole.Changed[0]}, whole.Changed...)
 
-	oldToken := whole
-	oldToken.TokenVersion = 2
+	stale := whole
+	stale.Revision--
 
 	for name, s := range map[string]SyncedSource{"one declaration short": partial, "one declaration twice": twice,
-		"another token": oldToken} {
+		"another revision": stale} {
 		if err := a.RecordSync(t.Context(), s); !errors.Is(err, ErrSourceMoved) {
 			t.Errorf("%s: %v, want ErrSourceMoved", name, err)
 		}
@@ -317,12 +369,12 @@ func TestASyncIsRecordedWholeOrNotAtAll(t *testing.T) {
 		t.Errorf("the source after a sync: %+v, %v", s, err)
 	}
 
-	// THE SAME SYNC AGAIN IS AGAINST VERSIONS THAT MOVED.
+	// THE SAME SYNC AGAIN IS OVER A REVISION ITS OWN RECORD MOVED.
 	if err := a.RecordSync(t.Context(), whole); !errors.Is(err, ErrSourceMoved) {
 		t.Errorf("a sync recorded twice: %v, want ErrSourceMoved", err)
 	}
 
-	// A DECLARATION ADDED WHILE A SYNC READ IS ONE IT DID NOT READ.
+	// A DECLARATION ADDED, OR REMOVED, WHILE A SYNC READ IS ONE IT DID NOT READ.
 	snap = snapshot(t, a, src.ID)
 	next := synced(t, a, ring, snap, map[string]string{"SECOND": "second's, rotated"})
 	third := reference(t, a, src, "THIRD")
@@ -335,7 +387,12 @@ func TestASyncIsRecordedWholeOrNotAtAll(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := a.RecordSync(t.Context(), next); err != nil {
+	if err := a.RecordSync(t.Context(), next); !errors.Is(err, ErrSourceMoved) {
+		t.Errorf("a sync over a set that moved and moved back: %v, want ErrSourceMoved", err)
+	}
+
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, snapshot(t, a, src.ID),
+		map[string]string{"SECOND": "second's, rotated"})); err != nil {
 		t.Fatalf("RecordSync of one change: %v", err)
 	}
 
@@ -348,8 +405,142 @@ func TestASyncIsRecordedWholeOrNotAtAll(t *testing.T) {
 	}
 }
 
-// A SYNC THAT COULD NOT READ KEEPS EVERY VALUE, STALE, removing nothing; and the next
-// whole sync makes them current again.
+// A SYNC READ WITH A TOKEN SINCE REPLACED IS NOT RECORDED, whole or failed: its
+// values, its outcome and the audit stay as the newer token left them.
+func TestASyncReadWithAReplacedTokenIsNotRecorded(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+
+	src := registerSource(t, a, ring, repoScope, "vault")
+	s := reference(t, a, src, "API_KEY")
+
+	old := snapshot(t, a, src.ID)
+	oldSync := synced(t, a, ring, old, map[string]string{"API_KEY": "read with the old token"})
+
+	if err := a.ReplaceSourceToken(t.Context(), sealToken(t, a, ring, repoScope, src.ID, 1, "ops_new"), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := a.SecretEvents(t.Context(), &repoScope, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RecordSync(t.Context(), oldSync); !errors.Is(err, ErrSourceMoved) {
+		t.Errorf("a sync read with the old token: %v, want ErrSourceMoved", err)
+	}
+
+	if err := a.RecordSyncFailure(t.Context(), failed(old), "test"); !errors.Is(err, ErrSourceMoved) {
+		t.Errorf("a failure read with the old token: %v, want ErrSourceMoved", err)
+	}
+
+	if got := versions(t, a, s.ID); got[0] != 0 {
+		t.Errorf("a late sync wrote version %d", got[0])
+	}
+
+	after, err := a.SecretEvents(t.Context(), &repoScope, 100)
+	if err != nil || len(after) != len(before) {
+		t.Errorf("a late sync recorded %d events, %v", len(after)-len(before), err)
+	}
+}
+
+// A LATE FAILURE NEVER MARKS STALE WHAT A NEWER SYNC RECORDED, and a late whole sync
+// never clears a newer failure.
+func TestALateOutcomeNeverOverwritesANewerOne(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+
+	src := registerSource(t, a, ring, repoScope, "vault")
+	s := reference(t, a, src, "API_KEY")
+
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, snapshot(t, a, src.ID),
+		map[string]string{"API_KEY": "v1"})); err != nil {
+		t.Fatal(err)
+	}
+
+	// TWO SYNCS READ THE SAME SOURCE; THE SECOND TO FINISH IS RECORDED FIRST.
+	read := snapshot(t, a, src.ID)
+
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, read, nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RecordSyncFailure(t.Context(), failed(read), "test"); !errors.Is(err, ErrSourceMoved) {
+		t.Errorf("a late failure: %v, want ErrSourceMoved", err)
+	}
+
+	if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != SecretCurrent {
+		t.Errorf("a late failure staled a newer sync's value: %+v, %v", back, err)
+	}
+
+	read = snapshot(t, a, src.ID)
+
+	if err := a.RecordSyncFailure(t.Context(), failed(read), "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, read, nil)); !errors.Is(err, ErrSourceMoved) {
+		t.Errorf("a late whole sync: %v, want ErrSourceMoved", err)
+	}
+
+	if back, err := a.WorkspaceSecretSource(t.Context(), src.ID); err != nil || back.SyncState != SourceStale {
+		t.Errorf("a late whole sync cleared a newer failure: %+v, %v", back, err)
+	}
+
+	// A FAILURE READ OVER A DECLARATION SINCE REMOVED IS OVER A SET THAT IS GONE.
+	extra := reference(t, a, src, "EXTRA")
+	read = snapshot(t, a, src.ID)
+
+	if err := a.RemoveSecret(t.Context(), extra.ID, "test"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RecordSyncFailure(t.Context(), failed(read), "test"); !errors.Is(err, ErrSourceMoved) {
+		t.Errorf("a failure over a removed declaration: %v, want ErrSourceMoved", err)
+	}
+}
+
+// A SYNC WHOSE SCOPE'S DATA KEY WAS SHREDDED WHILE IT READ IS NOT RECORDED, not even
+// one that changed nothing.
+func TestASyncOverAShreddedDataKeyIsNotRecorded(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+
+	src := registerSource(t, a, ring, repoScope, "vault")
+	reference(t, a, src, "API_KEY")
+
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, snapshot(t, a, src.ID),
+		map[string]string{"API_KEY": "v1"})); err != nil {
+		t.Fatal(err)
+	}
+
+	read := snapshot(t, a, src.ID)
+	unchanged := synced(t, a, ring, read, nil)
+
+	if err := a.ShredDataKey(t.Context(), secretsDomain, repoScope.SealingOwner(), "operator test"); err != nil {
+		t.Fatalf("ShredDataKey: %v", err)
+	}
+
+	if err := a.RecordSync(t.Context(), unchanged); !errors.Is(err, ErrSecretValueMoved) {
+		t.Errorf("an unchanged sync over a shredded key: %v, want ErrSecretValueMoved", err)
+	}
+
+	// A NEW DATA KEY MADE SINCE IS NOT THE ONE THE TOKEN OPENED UNDER.
+	if _, err := dataKeyFor(t, a, ring, secretsDomain, repoScope.SealingOwner()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RecordSync(t.Context(), unchanged); !errors.Is(err, ErrSecretValueMoved) {
+		t.Errorf("an unchanged sync under a newer key: %v, want ErrSecretValueMoved", err)
+	}
+
+	if back, err := a.WorkspaceSecretSource(t.Context(), src.ID); err != nil || back.Revision != read.Source.Revision {
+		t.Errorf("a refused sync moved the source: %+v, %v", back, err)
+	}
+}
+
+// A SYNC THAT COULD NOT READ KEEPS EVERY VALUE, STALE, in billet's own words and
+// removing nothing; and the next whole sync makes them current again.
 func TestASyncThatCouldNotReadKeepsEveryValueStale(t *testing.T) {
 	a, epoch := newWorkspaceAllocator(t)
 	ring, _, _ := keyed(t, a)
@@ -357,36 +548,33 @@ func TestASyncThatCouldNotReadKeepsEveryValueStale(t *testing.T) {
 
 	src := registerSource(t, a, ring, repoScope, "vault")
 	s := reference(t, a, src, "API_KEY")
-	unset := reference(t, a, src, "NEVER_READ")
 
-	if err := a.RecordSyncFailure(t.Context(), src.ID, "op could not read", "operator test"); err != nil {
-		t.Fatalf("RecordSyncFailure: %v", err)
-	}
-
-	snap := snapshot(t, a, src.ID)
-	if err := a.RecordSync(t.Context(), synced(t, a, ring, snap, map[string]string{"API_KEY": "v1",
-		"NEVER_READ": "n"})); err != nil {
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, snapshot(t, a, src.ID),
+		map[string]string{"API_KEY": "v1"})); err != nil {
 		t.Fatalf("RecordSync: %v", err)
 	}
 
-	if err := a.RemoveSecret(t.Context(), unset.ID, "test"); err != nil {
-		t.Fatal(err)
-	}
+	read := snapshot(t, a, src.ID)
 
-	for name, reason := range map[string]string{"no reason": "", "two lines": "a\nb",
-		"past its bound": string(make([]byte, maxSyncReason+1))} {
-		if err := a.RecordSyncFailure(t.Context(), src.ID, reason, "test"); !errors.Is(err, ErrSecretRefused) {
+	for name, f := range map[string]FailedSync{
+		"an unknown failure": {SourceID: src.ID, Revision: read.Source.Revision, Failure: "op said: s3cret"},
+		"no declaration's id": {SourceID: src.ID, Revision: read.Source.Revision, Failure: SyncUnread,
+			SecretID: "s3cret"},
+	} {
+		if err := a.RecordSyncFailure(t.Context(), f, "test"); !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("%s: %v, want ErrSecretRefused", name, err)
 		}
 	}
 
-	if err := a.RecordSyncFailure(t.Context(), src.ID, "op could not read", "operator test"); err != nil {
+	if err := a.RecordSyncFailure(t.Context(), failed(read), "operator test"); err != nil {
 		t.Fatalf("RecordSyncFailure: %v", err)
 	}
 
+	const words = "the source's CLI read no value (secret "
+
 	back, err := a.WorkspaceSecret(t.Context(), s.ID)
-	if err != nil || back.ValueState != SecretStale || back.StaleReason != "op could not read" || back.Version != 1 {
-		t.Errorf("a value a sync could not read: %+v, %v; want version 1, stale with the reason", back, err)
+	if err != nil || back.ValueState != SecretStale || !strings.HasPrefix(back.StaleReason, words) || back.Version != 1 {
+		t.Errorf("a value a sync could not read: %+v, %v; want version 1, stale in billet's words", back, err)
 	}
 
 	if got := opened(t, a, ring, ws.ID); got["env API_KEY"] != "v1" {
@@ -394,7 +582,7 @@ func TestASyncThatCouldNotReadKeepsEveryValueStale(t *testing.T) {
 	}
 
 	if s, err := a.WorkspaceSecretSource(t.Context(), src.ID); err != nil || s.SyncState != SourceStale ||
-		s.SyncReason != "op could not read" {
+		!strings.HasPrefix(s.SyncReason, words) {
 		t.Errorf("the source after a failed sync: %+v, %v", s, err)
 	}
 
@@ -405,6 +593,43 @@ func TestASyncThatCouldNotReadKeepsEveryValueStale(t *testing.T) {
 	if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != SecretCurrent ||
 		back.StaleReason != "" || back.Version != 1 {
 		t.Errorf("an unchanged value read again: %+v, %v; want current at version 1", back, err)
+	}
+}
+
+// A VALUE IN NO STATE BILLET WRITES IS NEVER MADE CURRENT BY A SYNC: its source is
+// refused until it is removed.
+func TestAValueInAnUnknownStateIsNeverMadeCurrent(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+
+	src := registerSource(t, a, ring, repoScope, "vault")
+	s := reference(t, a, src, "API_KEY")
+
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, snapshot(t, a, src.ID),
+		map[string]string{"API_KEY": "v1"})); err != nil {
+		t.Fatal(err)
+	}
+
+	read := snapshot(t, a, src.ID)
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE workspace_secrets SET value_state = 'restored' WHERE id = $1`, s.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := a.ReadSourceForSync(t.Context(), src.ID); !errors.Is(err, ErrSecretRefused) {
+		t.Errorf("a snapshot over an unknown state: %v, want ErrSecretRefused", err)
+	}
+
+	if err := a.RecordSync(t.Context(), synced(t, a, ring, read, nil)); !errors.Is(err, ErrSecretRefused) {
+		t.Errorf("an unchanged sync over an unknown state: %v, want ErrSecretRefused", err)
+	}
+
+	if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != "restored" {
+		t.Errorf("the value after a refused sync: %+v, %v", back, err)
 	}
 }
 
@@ -442,7 +667,8 @@ func TestTheAuditRecordsASourcesLife(t *testing.T) {
 
 	src := registerSource(t, a, ring, repoScope, "vault")
 
-	if err := a.RecordSyncFailure(t.Context(), src.ID, "op could not read", "operator test"); err != nil {
+	if err := a.RecordSyncFailure(t.Context(), FailedSync{SourceID: src.ID, Revision: src.Revision,
+		Failure: SyncTokenUnopened}, "operator test"); err != nil {
 		t.Fatal(err)
 	}
 
