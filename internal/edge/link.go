@@ -181,15 +181,17 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 
 	// AGAIN AFTER THE FORM WAS READ, which a slow body can stretch: no flow is begun
 	// for a grant that ended, or a proxy token that expired, meanwhile.
+	// THE TOKEN FIRST: a token that lapsed with the grant it made is the token's
+	// expiry, not a grant some other change ended.
 	switch {
+	case !until.IsZero() && !until.After(s.opts.Now()):
+		refuseProxyToken.write(w, s.cookies)
+
+		return
 	case !g.Holds():
 		// THE GRANT ENDED, which a link or a rename does to a session that still
 		// stands: the request is refused as one to make again, and the cookies stay.
 		refuseUnavailable.write(w, s.cookies)
-
-		return
-	case !until.IsZero() && !until.After(s.opts.Now()):
-		refuseProxyToken.write(w, s.cookies)
 
 		return
 	}
@@ -238,7 +240,7 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 		defer cancelUntil()
 	}
 	refuse := func(what string, err error, refused ...error) {
-		if errors.Is(context.Cause(ctx), errProxyTokenOver) {
+		if errors.Is(context.Cause(ctx), errProxyTokenOver) || (!until.IsZero() && !until.After(s.opts.Now())) {
 			refuseProxyToken.write(w, s.cookies)
 
 			return
@@ -371,17 +373,19 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// AGAIN AFTER THE FORM WAS READ, and by the ledger inside its writer: no removal
-	// is made for a grant that ended, or a proxy token that expired, meanwhile.
+	// AGAIN AFTER THE FORM WAS READ, under the edge's lock as a link's write is,
+	// and by the ledger inside its writer: no removal is made for a proxy token
+	// that expired, a grant that ended, a session barred or a person unsettled
+	// meanwhile.
 	switch {
-	case !g.Holds():
-		// THE GRANT ENDED, which a link or a rename does to a session that still
-		// stands: the request is refused as one to make again, and the cookies stay.
-		refuseUnavailable.write(w, s.cookies)
-
-		return
 	case !until.IsZero() && !until.After(s.opts.Now()):
 		refuseProxyToken.write(w, s.cookies)
+
+		return
+	case !s.admitsLink(g):
+		// THE GRANT ENDED, or the person is unsettled, while the session stands: the
+		// request is refused as one to make again, and the cookies stay.
+		refuseUnavailable.write(w, s.cookies)
 
 		return
 	}

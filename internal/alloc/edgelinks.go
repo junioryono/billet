@@ -106,7 +106,8 @@ func (a *Allocator) CreateLinkedEdgeSession(ctx context.Context, s NewEdgeSessio
 	)
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if !s.ExpiresAt.After(a.now()) {
+		at := a.now()
+		if !s.ExpiresAt.After(at) {
 			return ErrEdgeSessionExpired
 		}
 
@@ -119,7 +120,7 @@ func (a *Allocator) CreateLinkedEdgeSession(ctx context.Context, s NewEdgeSessio
 			link, found = got, true
 		}
 
-		return createEdgeSession(ctx, tx, s, link)
+		return createEdgeSession(ctx, tx, s, link, at)
 	})
 	if err != nil {
 		return EdgeGitHubLink{}, false, err
@@ -143,6 +144,10 @@ func (a *Allocator) CreateLinkedEdgeSession(ctx context.Context, s NewEdgeSessio
 //     as somebody the subject no longer is, or as nobody at GitHub.
 func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, error) {
 	switch {
+	case strings.ContainsRune(l.Issuer, 0) || strings.ContainsRune(l.Subject, 0):
+		// A LINK OUTLIVES ITS SESSION, so one for a subject no sign-in can make again
+		// and no command line can name to remove would hold the account for good.
+		return 0, errors.New("alloc: a link's issuer and subject hold no NUL")
 	case l.Issuer == "" || l.Subject == "":
 		return 0, errors.New("alloc: a link names its issuer and its subject")
 	case l.GitHubID <= 0 || strings.TrimSpace(l.GitHubLogin) == "":

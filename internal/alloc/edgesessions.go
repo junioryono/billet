@@ -116,11 +116,14 @@ func (a *Allocator) CreateEdgeSession(ctx context.Context, s NewEdgeSession) err
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
-		if !s.ExpiresAt.After(a.now()) {
+		// COUNTED AT THE WRITER'S TIME, not the request's: a slot freed, or an hour
+		// passed, while the request waited for the writer is one it may have.
+		at := a.now()
+		if !s.ExpiresAt.After(at) {
 			return ErrEdgeSessionExpired
 		}
 
-		return createEdgeSession(ctx, tx, s, EdgeGitHubLink{})
+		return createEdgeSession(ctx, tx, s, EdgeGitHubLink{}, at)
 	})
 }
 
@@ -169,20 +172,21 @@ var ErrTooManyEdgeSessions = errors.New("alloc: this person holds, or has made, 
 // said. A session a proxy's assertion made is refused, ErrTooManyEdgeSessions,
 // once its subject holds MaxAssertionSessions standing or made
 // MaxAssertionSessionsPerHour in the hour before it, counted in tx.
-func createEdgeSession(ctx context.Context, tx *sql.Tx, s NewEdgeSession, link EdgeGitHubLink) error {
+func createEdgeSession(ctx context.Context, tx *sql.Tx, s NewEdgeSession, link EdgeGitHubLink, at time.Time,
+) error {
 	byAssertion := int64(0)
 	if s.ByAssertion {
 		byAssertion = 1
 
 		q := state.ReadQueries(tx)
 		standing, err := q.CountStandingAssertionSessionsOf(ctx, ledgerdb.CountStandingAssertionSessionsOfParams{
-			Issuer: s.Issuer, Subject: s.Subject, Now: ts(s.CreatedAt),
+			Issuer: s.Issuer, Subject: s.Subject, Now: ts(at),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: count the standing sessions of %s: %w", s.Subject, err)
 		}
 		recent, err := q.CountRecentAssertionSessionsOf(ctx, ledgerdb.CountRecentAssertionSessionsOfParams{
-			Issuer: s.Issuer, Subject: s.Subject, Since: ts(s.CreatedAt.Add(-time.Hour)),
+			Issuer: s.Issuer, Subject: s.Subject, Since: ts(at.Add(-time.Hour)),
 		})
 		switch {
 		case err != nil:

@@ -282,8 +282,11 @@ func (s edgeSessions) Create(ctx context.Context, n edge.NewSession) error {
 // tooMany is err with the ledger's bound on a person's sessions in the edge's
 // words.
 func tooMany(err error) error {
-	if errors.Is(err, alloc.ErrTooManyEdgeSessions) {
+	switch {
+	case errors.Is(err, alloc.ErrTooManyEdgeSessions):
 		return edge.ErrTooManySessions
+	case errors.Is(err, alloc.ErrEdgeSessionExpired):
+		return edge.ErrSessionExpired
 	}
 
 	return err

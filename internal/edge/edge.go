@@ -83,6 +83,10 @@ type NewLink struct {
 // stopped being vouched for.
 var ErrLinkTooLate = errors.New("edge: the request asking for this link is no longer vouched for")
 
+// ErrSessionExpired is a session whose own expiry passed before the store
+// reached it to write it: nothing was written, and the person signs in again.
+var ErrSessionExpired = errors.New("edge: the session would have expired before it was written")
+
 // ErrTooManySessions is a person already holding as many sessions from a proxy's
 // assertion as one may.
 var ErrTooManySessions = errors.New("edge: this person holds as many sessions as one may")

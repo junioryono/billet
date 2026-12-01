@@ -130,8 +130,14 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 
 			return
 		}
-		// JUDGED BY A CLOCK READ AFTER THE ROW, which a slow read may have outlived.
+		// JUDGED BY A CLOCK READ AFTER THE ROW, which a slow read may have outlived:
+		// the incoming token as well as the stored session.
 		after := s.opts.Now()
+		if !claims.Expiry.After(after) {
+			api.WriteError(w, http.StatusForbidden, api.CodeForbidden, "the proxy's token has already expired")
+
+			return
+		}
 		if err == nil && row.standsAt(after) && !s.isBarred(row.ID, after) && row.Kind == webauth.KindOIDC &&
 			row.ByAssertion &&
 			row.Issuer == issuer.Verifier.Name() && row.Subject == claims.Subject &&
@@ -140,6 +146,19 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 
 			return
 		}
+	}
+
+	// THE NEW SESSION'S EXPIRY FROM A CLOCK READ NOW, after whatever the reuse
+	// read took, so it never ends before it begins.
+	now = s.opts.Now()
+	expires = now.Add(s.opts.Lifetime)
+	if claims.Expiry.Before(expires) {
+		expires = claims.Expiry
+	}
+	if !expires.After(now) {
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, "the proxy's token has already expired")
+
+		return
 	}
 
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,

@@ -125,12 +125,12 @@ func cmdSessionsLinks(ctx context.Context, env cli.Env, args []string) error {
 
 	// EVERY NAME A PERSON, THEIR ISSUER OR GITHUB CHOSE IS QUOTED, so none can forge
 	// a line of this list.
-	fmt.Fprintf(dst, "%-38s  %-24s  %-20s  %s\n", "SUBJECT", "GITHUB", "LINKED", "ISSUER")
+	fmt.Fprintf(dst, "%-38s  %-24s  %-20s  %-32s  %s\n", "SUBJECT", "GITHUB", "LINKED", "FROM SESSION", "ISSUER")
 	for i := range links {
 		l := &links[i]
-		fmt.Fprintf(dst, "%-38s  %-24s  %-20s  %s\n", strconv.Quote(l.Subject),
+		fmt.Fprintf(dst, "%-38s  %-24s  %-20s  %-32s  %s\n", strconv.Quote(l.Subject),
 			strconv.Quote(l.GitHubLogin)+" ("+strconv.FormatInt(l.GitHubID, 10)+")",
-			l.LinkedAt.UTC().Format(time.RFC3339), strconv.Quote(l.Issuer))
+			l.LinkedAt.UTC().Format(time.RFC3339), l.LinkedSession, strconv.Quote(l.Issuer))
 	}
 
 	return dst.err

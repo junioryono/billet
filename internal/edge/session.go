@@ -470,7 +470,7 @@ func (s *Server) pruneRecords() {
 
 	now := s.opts.Now()
 	before := len(s.invalidated)
-	kept := make(map[string]invalidation, len(s.invalidated))
+	kept := make(map[string]invalidation)
 	for k, v := range s.invalidated {
 		if now.Sub(v.at) > invalidationsFor {
 			s.prunedThrough = max(s.prunedThrough, v.gen)
@@ -479,12 +479,13 @@ func (s *Server) pruneRecords() {
 		}
 		kept[k] = v
 	}
+	// REBUILT, never trimmed in place, so a map a burst grew gives its storage back.
 	if len(kept) < before {
 		s.invalidated = kept
 	}
 	s.invalidatedPruneAt = 2 * len(s.invalidated)
 
-	seen := make(map[string]time.Time, len(s.seen))
+	seen := make(map[string]time.Time)
 	for k, t := range s.seen {
 		if now.Sub(t) <= endsSeenFor {
 			seen[k] = t
@@ -1084,6 +1085,13 @@ func (s *Server) Watch(ctx context.Context) {
 
 		now := s.opts.Now()
 
+		// THE RECORDS ARE PRUNED WHETHER OR NOT A GRANT IS HELD: an edge left idle
+		// after a burst of ends gives back what the burst took.
+		if now.Sub(pruned) >= pruneEvery {
+			s.pruneRecords()
+			pruned = now
+		}
+
 		if !s.prune() {
 			// NOTHING HELD, NOTHING TO RECONCILE: a pass begun over grants that have
 			// all gone is dropped, and the next begins over what is held then.
@@ -1093,10 +1101,6 @@ func (s *Server) Watch(ctx context.Context) {
 		}
 
 		since, after = s.look(ctx, since, after, now)
-		if now.Sub(pruned) >= pruneEvery {
-			s.pruneRecords()
-			pruned = now
-		}
 
 		if pass == nil && now.Sub(reconciled) >= reconcileEvery {
 			pass = s.newReconciliation()

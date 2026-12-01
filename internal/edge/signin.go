@@ -133,16 +133,24 @@ func (s *Server) begin(w http.ResponseWriter, r *http.Request, flow, session str
 // anything is asked of anyone: the sealed state this process issued, echoed by
 // the provider, and a code. The sign-in cookie is cleared whatever the outcome.
 func (s *Server) returned(w http.ResponseWriter, r *http.Request, flows ...string) (signInState, string, bool) {
-	http.SetCookie(w, s.cookies.ClearSignIn())
-
 	st, ok := s.unseal(r, flows...)
 	q := r.URL.Query()
+
+	// THE SIGN-IN COOKIE IS SPENT ONLY BY ITS OWN FLOW: one that cannot be read is
+	// cleared, and one whose state this callback does not carry is left for the
+	// callback that does, a flow begun later in another tab, whose callback would
+	// otherwise fail too.
+	stateMatches := ok && len(q["state"]) == 1 &&
+		webauth.SameHash(webauth.HashOf(q.Get("state")), webauth.HashOf(st.State))
+	if !ok || stateMatches {
+		http.SetCookie(w, s.cookies.ClearSignIn())
+	}
 
 	switch {
 	case !ok:
 		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest,
 			"this sign-in was not begun here, or took too long; begin it again")
-	case len(q["state"]) != 1 || !webauth.SameHash(webauth.HashOf(q.Get("state")), webauth.HashOf(st.State)):
+	case !stateMatches:
 		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the sign-in's state does not match; begin it again")
 	case q.Get("error") != "":
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, "the sign-in was declined")
@@ -393,6 +401,12 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 		}
 	} else {
 		err = s.opts.Store.Create(r.Context(), row)
+	}
+	if errors.Is(err, ErrSessionExpired) {
+		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated,
+			"the sign-in expired before it could be kept; sign in again")
+
+		return
 	}
 	if errors.Is(err, ErrTooManySessions) {
 		api.WriteError(w, http.StatusTooManyRequests, api.CodeTooManySessions,

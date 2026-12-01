@@ -81,8 +81,8 @@ type memStore struct {
 	beforeEnd func()
 	// unlinkAppliedErr, when set, is answered by an unlink after it was applied.
 	unlinkAppliedErr error
-	// unlinks counts the unlinks asked of the store.
-	unlinks int
+	// unlinks and linksAsked count the unlinks and links asked of the store.
+	unlinks, linksAsked int
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -116,6 +116,7 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.linksAsked++
 	if m.linkErr != nil {
 		return 0, m.linkErr
 	}
@@ -423,6 +424,9 @@ func (f *fakeGitHub) VisibleRepositories(ctx context.Context, t github.UserToken
 	gate, listing, stall := f.gate, f.listing, f.stall
 	f.mu.Unlock()
 	if stall {
+		if listing != nil {
+			listing <- struct{}{}
+		}
 		<-ctx.Done()
 
 		return nil, fmt.Errorf("%w: %w", github.ErrSignInAgain, ctx.Err())

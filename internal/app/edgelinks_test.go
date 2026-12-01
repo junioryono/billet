@@ -114,6 +114,11 @@ func TestTheEdgesStoreTranslatesTheLedgersLinkAnswers(t *testing.T) {
 	}
 	past := session(fmt.Sprintf("%032x", 0x200), "u-3")
 	past.ByAssertion = true
+	expired := session(fmt.Sprintf("%032x", 0x300), "u-4")
+	expired.CreatedAt, expired.ExpiresAt = now.Add(-2*time.Hour), now.Add(-time.Hour)
+	if err := store.Create(t.Context(), expired); !errors.Is(err, edge.ErrSessionExpired) {
+		t.Errorf("Create of a session already expired = %v; want edge.ErrSessionExpired", err)
+	}
 	if err := store.Create(t.Context(), past); !errors.Is(err, edge.ErrTooManySessions) {
 		t.Errorf("Create past the bound = %v; want edge.ErrTooManySessions", err)
 	}

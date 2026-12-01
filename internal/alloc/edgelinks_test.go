@@ -728,3 +728,39 @@ func TestASessionWithANulIsNotWritten(t *testing.T) {
 		}
 	}
 }
+
+// A PROXY'S SESSIONS ARE COUNTED AT THE WRITER'S TIME: a session that expired
+// while the request waited for the writer frees its slot for it.
+func TestTheBoundsAreCountedWhenTheWriterRuns(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	for n := range MaxAssertionSessions {
+		s := issuerSessionFor(fmt.Sprintf("%032x", n+1), accessIssuer, "s-1", now)
+		s.ByAssertion = true
+		s.ExpiresAt = now.Add(time.Minute)
+		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+			t.Fatalf("session %d: %v", n+1, err)
+		}
+	}
+
+	// THE REQUEST WAS STAMPED BEFORE THE OTHERS EXPIRED; THE WRITER RUNS AFTER.
+	late := issuerSessionFor(fmt.Sprintf("%032x", 100), accessIssuer, "s-1", now)
+	late.ByAssertion = true
+	now = now.Add(2 * time.Minute)
+	if err := a.CreateEdgeSession(t.Context(), late); err != nil {
+		t.Errorf("a session whose request was stamped while the bound was full, written after it emptied: %v", err)
+	}
+}
+
+// NO LINK IS WRITTEN FOR A SUBJECT HOLDING A NUL: it would outlive its session
+// for an identity no sign-in makes again and no command line can name.
+func TestNoLinkIsWrittenForASubjectHoldingANul(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "u-1\x00", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA}); err == nil || !strings.Contains(err.Error(), "NUL") {
+		t.Errorf("a link for a subject holding a NUL = %v; want it refused", err)
+	}
+}
