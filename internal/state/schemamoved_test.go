@@ -266,6 +266,61 @@ func ledgerAt78(t *testing.T) string {
 	return dir
 }
 
+// AN OPEN THROUGH A VERSION STOPS THERE, and the next open applies what is left
+// and says so (#1130). The ledger it leaves records exactly the versions up to
+// the bound, so a later open's report is {bound, newest}.
+func TestAnOpenThroughAVersionStopsThere(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	behind := LatestSchemaVersion() - 1
+
+	db, err := Open(t.Context(), dir, WithSchemaThrough(behind))
+	if err != nil {
+		t.Fatalf("Open through version %d: %v", behind, err)
+	}
+
+	applied, err := readAppliedMigrations(t.Context(), ReadQueries(db.Reader()))
+	if err != nil {
+		t.Fatalf("read schema_migrations: %v", err)
+	}
+
+	if moved, ok := errors.AsType[*SchemaMoved](db.UnclaimedMove()); !ok || moved.From != 0 || moved.To != behind {
+		t.Errorf("the open through %d reports %v, want {0, %d}", behind, db.UnclaimedMove(), behind)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	if len(applied) != behind {
+		t.Errorf("the open through %d recorded %d migrations", behind, len(applied))
+	}
+
+	for v := 1; v <= behind; v++ {
+		if _, ok := applied[v]; !ok {
+			t.Errorf("migration %d is not recorded", v)
+		}
+	}
+
+	if _, ok := applied[behind+1]; ok {
+		t.Errorf("migration %d was applied past the bound", behind+1)
+	}
+
+	again, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+
+	t.Cleanup(func() { _ = again.Close() })
+
+	moved, ok := errors.AsType[*SchemaMoved](again.UnclaimedMove())
+	if !ok || moved.From != behind || moved.To != LatestSchemaVersion() || moved.Unknown {
+		t.Errorf("the open after one through %d reports %v, want {%d, %d}", behind, again.UnclaimedMove(),
+			behind, LatestSchemaVersion())
+	}
+}
+
 // rewoundLedger is a SQLite ledger in a fresh directory, migrated and then one
 // version behind this binary.
 func rewoundLedger(t *testing.T) string {

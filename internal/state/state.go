@@ -93,6 +93,10 @@ type DB struct {
 	// at promotion takes for itself and its timeout names. See budget.
 	startupBudget time.Duration
 
+	// schemaThrough is the newest migration this handle applies, zero meaning
+	// every one this binary has. See WithSchemaThrough.
+	schemaThrough int
+
 	// admin marks a handle belonging to a ONE-SHOT OPERATOR COMMAND, whether or
 	// not it managed to take the directory lock. It decides how patient the
 	// handle is: a command has a person waiting on it and gives up, a control
@@ -275,6 +279,10 @@ type openMode struct {
 	// startupBudget replaces startupTimeout for this open when positive. See
 	// WithStartupBudget.
 	startupBudget time.Duration
+
+	// schemaThrough stops this open's migration after that version when
+	// positive. See WithSchemaThrough.
+	schemaThrough int
 }
 
 // budget is how long this open's startup may take.
@@ -285,6 +293,9 @@ func (m openMode) budget() time.Duration {
 
 	return startupTimeout
 }
+
+// through is the newest migration this open applies, zero meaning all of them.
+func (m openMode) through() int { return m.schemaThrough }
 
 // records reports whether a handle opened in this mode is the one that moves the
 // release watermark forward, which it does in ClaimController and never at open.
@@ -482,6 +493,7 @@ func openDir(
 		runningRelease:    mode.release,
 		recordsRelease:    mode.records(),
 		startupBudget:     mode.budget(),
+		schemaThrough:     mode.through(),
 		fencedCh:          make(chan struct{}),
 	}
 
@@ -745,6 +757,20 @@ const defaultStartupTimeout = 30 * time.Second
 // open a production ledger with a longer guard.
 func WithStartupBudget(d time.Duration) OpenOption {
 	return func(m *openMode) { m.startupBudget = d }
+}
+
+// WithSchemaThrough stops one open's migration after version, so the ledger it
+// leaves is the schema a binary one or more migrations older would have made,
+// for a test's throwaway ledger and nothing else.
+//
+// A TEST OF WHAT AN OPEN MIGRATED NEEDS A LEDGER BEHIND THE BINARY, and the only
+// other way to get one is to migrate it from empty, the whole set inside the
+// production startup budget, which a loaded race run missed (#1130). Only
+// internal/state/ledgertest may pass it, which
+// TestOnlyTheTestLedgerMigratesShortOfTheSchema holds, so no billet process can
+// leave a production ledger behind the binary serving it.
+func WithSchemaThrough(version int) OpenOption {
+	return func(m *openMode) { m.schemaThrough = version }
 }
 
 // budget is the startup budget this handle was opened with, or startupTimeout
@@ -2074,6 +2100,12 @@ func (db *DB) migrate(ctx context.Context) (*SchemaMoved, error) {
 		}
 
 		for _, m := range db.backend.timeline().migrations {
+			// The timeline is in version order, so nothing after this one is
+			// applied either. See WithSchemaThrough.
+			if db.schemaThrough > 0 && m.Version > db.schemaThrough {
+				break
+			}
+
 			if rec, ok := seen[m.Version]; ok {
 				if rec.checksum != m.checksum() {
 					return fmt.Errorf(
