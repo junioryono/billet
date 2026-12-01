@@ -257,4 +257,17 @@ func TestARingUnderTheStoreIdentityBackendHoldsNoKey(t *testing.T) {
 	if _, err := ring.Key(id); !errors.Is(err, ErrSealingKeysNotHere) {
 		t.Errorf("a key under the store identity backend: %v, want ErrSealingKeysNotHere", err)
 	}
+
+	// NOR BY A FINGERPRINT STATED FOR IT, as a rotation states its new key's.
+	ring.Expect(id, sealing.Fingerprint(deployment, id, k))
+
+	if _, err := ring.Key(id); !errors.Is(err, ErrSealingKeysNotHere) {
+		t.Errorf("a key with a stated fingerprint under the store identity backend: %v, want ErrSealingKeysNotHere",
+			err)
+	}
+
+	if _, err := ring.WrapNewDataKey(sealing.DataKeyPlace{Domain: sealing.DomainBrowserContexts, Owner: "context:1",
+		DataKeyID: strings.Repeat("d", 32), KeyID: id}); !errors.Is(err, ErrSealingKeysNotHere) {
+		t.Errorf("a new data key under the store identity backend: %v, want ErrSealingKeysNotHere", err)
+	}
 }

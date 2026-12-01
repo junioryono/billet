@@ -59,9 +59,7 @@ func SealingKeysHere(cfg *config.Config) error {
 // moved its identity into a store is never sealed under.
 func SealingRing(ctx context.Context, cfg *config.Config, deployment string, a *alloc.Allocator) sealing.Ring {
 	if err := SealingKeysHere(cfg); err != nil {
-		return sealing.NewRing(cfg.Server.IdentityDir, deployment, func(string) (string, error) {
-			return "", err
-		})
+		return sealing.NewRefusedRing(cfg.Server.IdentityDir, deployment, err)
 	}
 
 	return sealing.NewRing(cfg.Server.IdentityDir, deployment, func(id string) (string, error) {
@@ -689,9 +687,11 @@ func notInsideKind(shown, resolved, kind string) error {
 // holdsNoneOf refuses dir when it directly holds an archive of kind. An entry it
 // cannot read is passed over (see the rule above).
 func holdsNoneOf(shown, dir, kind string) error {
-	entries, err := os.ReadDir(existingPart(dir))
+	// THE DIRECTORY ITSELF, never the nearest one that exists: a collection not made
+	// yet holds nothing, and its parent's entries are its siblings.
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil //nolint:nilerr // a directory this account cannot list is passed over, as the rule says.
+		return nil //nolint:nilerr // absent holds nothing; one this account cannot list is passed over, as the rule says.
 	}
 
 	for _, e := range entries {
@@ -699,7 +699,7 @@ func holdsNoneOf(shown, dir, kind string) error {
 			continue
 		}
 
-		if child := filepath.Join(existingPart(dir), e.Name()); archiveKindOf(child) == kind {
+		if child := filepath.Join(dir, e.Name()); archiveKindOf(child) == kind {
 			return fmt.Errorf("%w: %s would sit with %s, an archive of the other kind", ErrKeyArchivePlacement, shown,
 				child)
 		}

@@ -281,18 +281,64 @@ func TestARestoreNeverFetchesTheLedgerIntoItsKeyArchive(t *testing.T) {
 	}
 
 	keyArchive := filepath.Join(keys, entries[0].Name())
-	into := filepath.Join(keyArchive, "download")
 
 	tgt := newBackupFixture(t, false)
 
-	err = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from-backup", "latest",
-		"--into", into, "--sealing-keys", keyArchive, "--old-controller-fenced", "--dry-run"})
-	if !errors.Is(err, app.ErrKeyArchivePlacement) {
-		t.Errorf("a fetch into the key archive: %v, want the refusal", err)
+	// The identity directory, there, through a link to it; and the collection the
+	// key archive sits in, below a directory already there.
+	if err := os.MkdirAll(tgt.stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
 	}
 
-	if _, err := os.Lstat(into); !errors.Is(err, fs.ErrNotExist) {
-		t.Errorf("the refused fetch wrote %s: %v", into, err)
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(tgt.stateDir, alias); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := os.Mkdir(filepath.Join(keys, "incoming"), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	for name, into := range map[string]string{
+		"the key archive":              filepath.Join(keyArchive, "download"),
+		"the key archive's collection": filepath.Join(keys, "incoming", "night"),
+		"the identity directory":       filepath.Join(alias, "night"),
+	} {
+		err = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from-backup",
+			"latest", "--into", into, "--sealing-keys", keyArchive, "--old-controller-fenced", "--dry-run"})
+		if !errors.Is(err, app.ErrKeyArchivePlacement) {
+			t.Errorf("a fetch into %s: %v, want the refusal", name, err)
+		}
+
+		if _, err := os.Lstat(into); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("the refused fetch into %s wrote %s: %v", name, into, err)
+		}
+	}
+}
+
+// A COLLECTION NOT MADE YET HOLDS NOTHING: the first backup of a restored host, whose
+// fetched archive sits beside the identity directory before the key collection is
+// made there, is not refused for what the collection's parent holds.
+func TestAKeyCollectionNotMadeYetHoldsNothing(t *testing.T) {
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	root := t.TempDir()
+
+	fetched := filepath.Join(root, "billet-backup-fetched")
+	if err := os.Mkdir(fetched, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(fetched, "manifest.json"), []byte(`{"kind":"billet-deployment-backup"}`),
+		0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+		filepath.Join(root, "backups", "night"), "--no-upload", "--sealing-keys-to",
+		filepath.Join(root, "sealing-key-backups")}); err != nil {
+		t.Errorf("the first backup beside a fetched archive, its key collection not made yet: %v", err)
 	}
 }
 

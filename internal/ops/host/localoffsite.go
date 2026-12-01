@@ -306,11 +306,17 @@ func fetchFromBackup(ctx context.Context, env cli.Env, cfg *config.Config, o res
 	}
 
 	// A RESTORE THAT BRINGS ITS KEYS fetches the ledger's archive only where a backup
-	// would write one: never into, or holding, the key archive or where key archives
-	// are kept.
+	// would write one: never into, or holding, the key archive, the collection it sits
+	// in, where key archives are kept, or the identity directory, however spelt.
 	var keyCollections []string
+
 	if o.sealingKeys != "" {
-		keyCollections = []string{localSealingKeyBackupDir, o.sealingKeys}
+		keys, err := filepath.Abs(o.sealingKeys)
+		if err != nil {
+			return "", fmt.Errorf("resolve --sealing-keys %s: %w", o.sealingKeys, err)
+		}
+
+		keyCollections = []string{localSealingKeyBackupDir, keys, filepath.Dir(keys), cfg.Server.IdentityDir}
 	}
 
 	dir, err := fetchBackup(ctx, env, store, chosen, o.into, cfg.Server.IdentityDir, keyCollections...)

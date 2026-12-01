@@ -708,6 +708,9 @@ type ringState struct {
 	// stated are fingerprints the caller gave for keys it wrote and the ledger does
 	// not name yet: a rotation's new key, inside the transaction that names it.
 	stated map[string]string
+	// refused, when set, is the answer to every key asked of the ring, before any
+	// file is read and whatever fingerprint was stated.
+	refused error
 }
 
 // NewRing is the ring of the keys under identityDir, for deployment, holding each
@@ -716,6 +719,15 @@ type ringState struct {
 func NewRing(identityDir, deployment string, expect Fingerprints) Ring {
 	return Ring{&ringState{deployment: deployment, dir: Dir(identityDir), expect: expect, keys: map[string]Key{},
 		stated: map[string]string{}}}
+}
+
+// NewRefusedRing is a ring that holds no key: every key asked of it is answered with
+// why, before any file is read and whatever fingerprint Expect states.
+func NewRefusedRing(identityDir, deployment string, why error) Ring {
+	r := NewRing(identityDir, deployment, nil)
+	r.refused = why
+
+	return r
 }
 
 // Expect states the fingerprint of a key this process wrote and the ledger does not
@@ -757,6 +769,10 @@ func (r Ring) Key(id string) (Key, error) {
 
 // read reads a key's file and holds it to the ledger's fingerprint.
 func (r Ring) read(id string) (Key, error) {
+	if r.refused != nil {
+		return Key{}, r.refused
+	}
+
 	k, err := Read(r.dir, r.deployment, id)
 	if err != nil {
 		return Key{}, err
