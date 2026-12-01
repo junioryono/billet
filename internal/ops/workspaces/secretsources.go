@@ -211,7 +211,8 @@ func replaceSourceToken(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	fmt.Fprintf(env.Stdout, "Sealed version %d of source %s's token. The next sync reads with it.\n", version, id)
+	fmt.Fprintf(env.Stdout, "Sealed version %d of source %s's token. The next sync reads with it. The token it "+
+		"replaces is still valid until you revoke it in 1Password.\n", version, id)
 
 	return nil
 }
@@ -236,7 +237,8 @@ func removeSource(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	fmt.Fprintf(env.Stdout, "Removed source %s and erased its token from the ledger.\n", id)
+	fmt.Fprintf(env.Stdout, "Removed source %s and erased its token from the ledger's row. Archives taken before "+
+		"still hold it sealed, and the token itself is still valid: revoke it in 1Password.\n", id)
 
 	return nil
 }

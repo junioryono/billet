@@ -53,6 +53,16 @@ var ErrBadToken = errors.New("onepassword: a service-account token is one line o
 // value.
 var ErrBadRunner = errors.New("onepassword: op is named by an absolute path, and a read is bounded")
 
+// ErrUntrustedOp is an `op` that another user could have replaced: not a regular
+// executable file owned by root or by billet's own user, or writable by another
+// user, or in a directory another user could write and is not sticky. 1Password was
+// never asked.
+var ErrUntrustedOp = errors.New("onepassword: op, or a directory it is in, is not one only root or this " +
+	"user can replace")
+
+// ErrOpNotRun is an `op` that could not be started: 1Password was never asked.
+var ErrOpNotRun = errors.New("onepassword: op could not be run")
+
 // Reference is one value in 1Password, by the ids of its vault and its item, which
 // a rename does not move: a field of the item, or, with no field, a Document item's
 // file.
@@ -203,8 +213,10 @@ type Runner struct {
 // hooks let a test make one read give up on op's group, and hold the supervisor it
 // then starts as it begins.
 type hooks struct {
-	untilAlone  func(pgid int, deadline time.Time) bool
-	supervising func()
+	untilAlone func(pgid int, deadline time.Time) bool
+	// superviseUntilAlone is the supervisor's own killing until op is alone, which a
+	// test holds, signalling nothing, to see op still unreaped in its hands.
+	superviseUntilAlone func(pgid int, deadline time.Time) bool
 }
 
 func (r Runner) untilAlone(pgid int, deadline time.Time) bool {
@@ -215,12 +227,12 @@ func (r Runner) untilAlone(pgid int, deadline time.Time) bool {
 	return killUntilAlone(pgid, deadline)
 }
 
-func (r Runner) supervising() func() {
-	if r.hooks != nil && r.hooks.supervising != nil {
-		return r.hooks.supervising
+func (r Runner) superviseUntilAlone() func(int, time.Time) bool {
+	if r.hooks != nil && r.hooks.superviseUntilAlone != nil {
+		return r.hooks.superviseUntilAlone
 	}
 
-	return func() {}
+	return killUntilAlone
 }
 
 // defaultTimeout bounds one read of 1Password.
@@ -238,6 +250,11 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 
 	if !isID(ref.Vault) || !isID(ref.Item) || (!ref.Document() && !isField(ref.Field)) {
 		return nil, ErrBadReference
+	}
+
+	// THE TOKEN GOES ONLY TO AN OP NO OTHER USER COULD HAVE PUT THERE.
+	if err := checkOp(r.Path); err != nil {
+		return nil, err
 	}
 
 	timeout := r.Timeout
@@ -315,13 +332,13 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 		groupKilled = true
 
 		// ESRCH is a group already empty. EPERM is macOS's answer for a group whose one
-		// member is op, exited and unreaped (measured 2026-12-01, macOS 27), taken as
-		// empty only when the process table says the group is that alone; Linux
-		// answers that group ESRCH. Any other answer is a member this kill could not
-		// reach, and withholds the value.
+		// member is op, exited and unreaped (measured 2026-12-01, macOS 27), and for
+		// one whose op is exiting; there it decides nothing, because the process
+		// table is asked next (killUntilAlone) and the group's end after the reap, and
+		// either withholds the value. Linux answers a zombie's group ESRCH, so EPERM
+		// there is a member this kill could not reach, and withholds the value.
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if err == nil || errors.Is(err, syscall.ESRCH) ||
-			(errors.Is(err, syscall.EPERM) && onlyZombieLeader(cmd.Process.Pid)) {
+		if err == nil || errors.Is(err, syscall.ESRCH) || (errors.Is(err, syscall.EPERM) && epermProvedLater) {
 			return nil
 		}
 
@@ -345,7 +362,7 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	if err := cmd.Start(); err != nil {
 		_ = pw.Close()
 
-		return nil, ErrUnread
+		return nil, ErrOpNotRun
 	}
 
 	_ = pw.Close()
@@ -389,7 +406,7 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	// with op alone is not reaped here, which would free its id with a member in it:
 	// a supervisor of its own goes on killing it, and reaps op only once it is alone.
 	if !r.untilAlone(cmd.Process.Pid, cleanup) {
-		go supervise(cmd, r.supervising())
+		go supervise(cmd, r.superviseUntilAlone())
 		out.clear()
 
 		return nil, ErrUnread
@@ -441,9 +458,8 @@ const superviseFor = 10 * time.Minute
 
 // supervise goes on killing op's group until op is alone in it, or superviseFor has
 // passed, and then reaps op: the only waiter op has once a read gave up on it.
-func supervise(cmd *exec.Cmd, supervising func()) {
-	supervising()
-	killUntilAlone(cmd.Process.Pid, time.Now().Add(superviseFor))
+func supervise(cmd *exec.Cmd, untilAlone func(int, time.Time) bool) {
+	untilAlone(cmd.Process.Pid, time.Now().Add(superviseFor))
 
 	_ = cmd.Wait() //nolint:errcheck // nothing waits on this answer; the read already withheld its value.
 }
@@ -546,4 +562,51 @@ func (b *bounded) Write(p []byte) (int, error) {
 func (b *bounded) clear() {
 	clear(b.buf.Bytes())
 	b.buf.Reset()
+}
+
+// checkOp refuses an op another user could have replaced: following its links, the
+// file and every directory above it, as given and as resolved, must be owned by root
+// or by this process's user and writable by no other, a directory writable by others
+// only when it is sticky (as /tmp is), where no other user can rename an entry it
+// does not own. Anything it cannot read is refused.
+func checkOp(path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return ErrUntrustedOp
+	}
+
+	fi, err := os.Stat(resolved)
+	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) {
+		return ErrUntrustedOp
+	}
+
+	for _, p := range []string{path, resolved} {
+		for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
+			di, err := os.Stat(dir)
+			if err != nil || !di.IsDir() || !trustedEntry(di, true) {
+				return ErrUntrustedOp
+			}
+
+			if dir == filepath.Dir(dir) {
+				break
+			}
+		}
+	}
+
+	return nil
+}
+
+// trustedEntry is a file or a directory owned by root or by this process's user
+// and writable by no other user, a directory writable by others only when sticky.
+func trustedEntry(fi os.FileInfo, dir bool) bool {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || (st.Uid != 0 && int(st.Uid) != os.Getuid()) {
+		return false
+	}
+
+	if fi.Mode().Perm()&0o022 == 0 {
+		return true
+	}
+
+	return dir && fi.Mode()&os.ModeSticky != 0
 }

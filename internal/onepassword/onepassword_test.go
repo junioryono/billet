@@ -457,9 +457,13 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 
 			return killUntilAlone(pgid, deadline)
 		},
-		supervising: func() {
+		// THE SUPERVISOR'S OWN KILLING IS HELD, AND SIGNALS NOTHING: were op reaped
+		// already, its group's id is no longer its own to signal.
+		superviseUntilAlone: func(int, time.Time) bool {
 			close(started)
 			<-hold
+
+			return true
 		},
 	}}
 
@@ -603,5 +607,76 @@ func TestARunnerRefusesBeforeItRuns(t *testing.T) {
 
 	if _, err := os.Stat(dir + "/args"); !os.IsNotExist(err) {
 		t.Error("op ran for a refused read")
+	}
+}
+
+// AN OP ANOTHER USER COULD HAVE REPLACED IS NEVER RUN: a file, or a directory above
+// it, writable by others is refused before the token goes anywhere, as is one that is
+// not an executable file; a directory writable by others but sticky, as /tmp is,
+// lets no other user replace an entry it does not own.
+func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
+	path, dir := fakeOp(t, `printf v`)
+
+	writable := filepath.Join(t.TempDir(), "open")
+	if err := os.Mkdir(writable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// SET AFTER CREATION: the umask would take the other bits away.
+	if err := os.Chmod(writable, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	inWritable := filepath.Join(writable, "op")
+	if err := forkSafeWriteFile(inWritable, []byte("#!/bin/sh\nprintf v\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	sticky := filepath.Join(t.TempDir(), "sticky")
+	if err := os.Mkdir(sticky, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+
+	inSticky := filepath.Join(sticky, "op")
+	if err := forkSafeWriteFile(inSticky, []byte("#!/bin/sh\nprintf v\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	notExecutable := filepath.Join(t.TempDir(), "op")
+	if err := os.WriteFile(notExecutable, []byte("#!/bin/sh\nprintf v\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(writable, "link")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, op := range map[string]string{
+		"in a directory others can write":        inWritable,
+		"not executable":                         notExecutable,
+		"a link in a directory others can write": link,
+		"absent":                                 filepath.Join(dir, "none"),
+	} {
+		if got, err := (Runner{Path: op, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) ||
+			got != nil {
+			t.Errorf("%s: %q, %v; want ErrUntrustedOp", name, got, err)
+		}
+	}
+
+	if err := os.Chmod(path, 0o722); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := (Runner{Path: path, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) {
+		t.Errorf("an op others can write: %v, want ErrUntrustedOp", err)
+	}
+
+	if got, err := (Runner{Path: inSticky, Max: 64}).Read(t.Context(), tok(t), field); err != nil || string(got) != "v" {
+		t.Errorf("an op in a sticky directory: %q, %v; want it run", got, err)
 	}
 }

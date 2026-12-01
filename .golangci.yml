@@ -504,7 +504,8 @@ linters:
         # 1PASSWORD'S CLI IS RUN BY ONE PACKAGE, AND THAT PACKAGE BY TWO (#1008): the
         # control plane's sync in internal/app and the operator's `billet workspaces
         # secrets` run `op` with a service account's token, and nothing else does,
-        # least of all a ledger writer or a node. It is the standard library alone.
+        # least of all a ledger writer or a node. It is the standard library and, for
+        # macOS's process table, x/sys/unix.
         onepasswordconsumers:
           list-mode: lax
           files:

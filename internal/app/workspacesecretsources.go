@@ -317,6 +317,11 @@ func readSource(ctx context.Context, a *alloc.Allocator, ring sealing.Ring, r So
 			clear(raw)
 
 			return out, read, nil, ctx.Err()
+		case errors.Is(err, onepassword.ErrBadRunner), errors.Is(err, onepassword.ErrUntrustedOp),
+			errors.Is(err, onepassword.ErrOpNotRun):
+			// 1PASSWORD WAS NEVER ASKED: the op this host named is the operator's to
+			// fix, and says nothing of the source, so nothing is recorded against it.
+			return out, read, nil, err
 		case errors.Is(err, onepassword.ErrTooLarge):
 			return fail(alloc.SyncTooLarge, d.SecretID)
 		case err != nil:

@@ -460,6 +460,32 @@ func TestATokenThatDoesNotOpenIsReadWithByNothing(t *testing.T) {
 
 // A CANCELLED SYNC RECORDS NOTHING: the caller stopped it, which says nothing of the
 // source.
+// AN OP THAT NEVER RAN SAYS NOTHING OF THE SOURCE: a runner the operator named
+// wrongly, an op another user could replace, or one that would not start is answered
+// as the error it is, and nothing is recorded against the source.
+func TestAnOpThatNeverRanRecordsNothing(t *testing.T) {
+	for _, want := range []error{onepassword.ErrBadRunner, onepassword.ErrUntrustedOp, onepassword.ErrOpNotRun} {
+		a, ring, _, src := sourceLedger(t)
+		s := declareReference(t, a, src, "API_KEY", opRef("credential"))
+
+		op := &fakeSource{errs: map[string]error{opRef("credential"): want}}
+
+		if _, err := SyncSecretSource(t.Context(), a, ring, op, src.ID, "test"); !errors.Is(err, want) ||
+			errors.Is(err, ErrSyncFailed) {
+			t.Errorf("%v: %v, want it answered and not recorded", want, err)
+		}
+
+		if back, err := a.WorkspaceSecretSource(t.Context(), src.ID); err != nil ||
+			back.SyncState != alloc.SourceNeverSynced {
+			t.Errorf("%v: the source was recorded %+v, %v", want, back, err)
+		}
+
+		if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != alloc.SecretUnset {
+			t.Errorf("%v: the value moved: %+v, %v", want, back, err)
+		}
+	}
+}
+
 func TestACancelledSyncRecordsNothing(t *testing.T) {
 	a, ring, _, src := sourceLedger(t)
 	s := declareReference(t, a, src, "API_KEY", opRef("credential"))

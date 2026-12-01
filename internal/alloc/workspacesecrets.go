@@ -533,14 +533,19 @@ func (a *Allocator) RemovedSecret(ctx context.Context, id, by string) (Workspace
 
 		// A SOURCE'S DECLARATIONS CHANGED: a sync that read it with this one is not
 		// recorded.
+		// A REFERENCE WHOSE SOURCE IS GONE IS STILL REMOVED: removal is an explicit act
+		// nothing may refuse, and a source no longer standing has no sync to move.
 		if s.Source == SecretFromReference {
 			src, err := readStandingSourceTx(ctx, q, s.SourceID)
-			if err != nil {
-				return err
-			}
 
-			if err := bumpSourceTx(ctx, q, src); err != nil {
+			switch {
+			case errors.Is(err, ErrSourceNotFound):
+			case err != nil:
 				return err
+			default:
+				if err := bumpSourceTx(ctx, q, src); err != nil {
+					return err
+				}
 			}
 		}
 

@@ -10,6 +10,10 @@ import (
 // szomb is a process that has exited and not been reaped (macOS's sys/proc.h).
 const szomb = 5
 
+// epermProvedLater is that macOS's EPERM from a group's kill is judged by the
+// process table and the group's end, which the read asks after it.
+const epermProvedLater = true
+
 // onlyZombieLeader reports whether group pgid holds its leader alone, exited and
 // unreaped: the group macOS answers a kill with EPERM though nothing in it can be
 // signalled. A listing that cannot be read says no.

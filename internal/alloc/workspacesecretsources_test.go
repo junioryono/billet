@@ -892,3 +892,31 @@ func TestAFailedSyncLeavesAnUnsetValueUnset(t *testing.T) {
 		t.Errorf("an unset value called unchanged after a failure: %v, want ErrSourceMoved", err)
 	}
 }
+
+// A REFERENCE WHOSE SOURCE IS NOT STANDING IS STILL REMOVED: removal is an explicit
+// act nothing refuses, whatever its source became.
+func TestAReferenceWhoseSourceIsGoneIsStillRemoved(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+
+	src := registerSource(t, a, ring, repoScope, "vault")
+	s := reference(t, a, src, "API_KEY")
+
+	// A ROW NAMING A SOURCE NO LONGER THERE, as a ledger writer could leave one.
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE workspace_secrets SET source_id = $1 WHERE id = $2`,
+			"0123456789abcdef0123456789abcdef", s.ID)
+
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := a.RemoveSecret(t.Context(), s.ID, "test"); err != nil {
+		t.Errorf("removing a reference whose source is gone: %v", err)
+	}
+
+	if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.RemovedAt == "" {
+		t.Errorf("the reference after its removal: %+v, %v", back, err)
+	}
+}
