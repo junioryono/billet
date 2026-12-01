@@ -692,15 +692,7 @@ func (s *Server) Watch(ctx context.Context) {
 	// that is not a standing session.
 	tSince, tAfter := since, ""
 	tReconciled := reconciled
-	// tLeft is a token reconciliation its budget cut short: the rows it did not
-	// read, read first on the next pass; tPass every row the pass took up, read or
-	// not, so it goes on with only what came into flight since.
-	var tLeft []string
-	var tPass map[string]bool
-	// tCuts is how many times in a row the pass was cut short: at maxCuts it starts
-	// over with everything in flight, so rows that keep running long never keep a
-	// row the pass read once from being read again.
-	var tCuts int
+	var tPass tokenPass
 
 	for {
 		select {
@@ -722,23 +714,12 @@ func (s *Server) Watch(ctx context.Context) {
 			s.retryEnds(tick)
 
 			if len(s.inflight.ids()) == 0 {
-				tSince, tAfter, tLeft, tPass, tCuts = now.Add(-watchOverlap), "", nil, nil, 0
+				tSince, tAfter, tPass = now.Add(-watchOverlap), "", tokenPass{}
 			} else {
 				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
-				if tLeft != nil || now.Sub(tReconciled) >= reconcileEvery {
-					// WHAT A CUT PASS LEFT, THEN WHAT CAME INTO FLIGHT SINCE IT BEGAN: a
-					// grant that came into flight is never kept unread behind a slow row,
-					// and a row this pass already read is not read again, so a pass ends.
-					var ids []string
-					again := tCuts >= maxCuts
-					if again {
-						tCuts = 0
-					}
-					ids, tPass = passOf(tLeft, tPass, again, s.inflight.ids())
-					if tLeft = s.reconcileTokens(tick, now, ids); tLeft == nil {
-						tReconciled, tPass, tCuts = s.opts.Now(), nil, 0
-					} else {
-						tCuts++
+				if tPass.underway() || now.Sub(tReconciled) >= reconcileEvery {
+					if tPass.after(s.reconcileTokens(tick, now, tPass.next(s.inflight.ids()))) {
+						tReconciled = s.opts.Now()
 					}
 				}
 			}
@@ -971,8 +952,13 @@ func (s *Server) Sweep(ctx context.Context) {
 // nothing left, or told to begin again (it was cut short too often), begins again
 // with everything in flight.
 func passOf(left []string, pass map[string]bool, again bool, inflight []string) ([]string, map[string]bool) {
+	// BEGUN AGAIN, what it left unread still goes first: only what it read is taken
+	// up once more, after.
 	if left == nil || again {
-		left, pass = nil, map[string]bool{}
+		pass = map[string]bool{}
+		for _, id := range left {
+			pass[id] = true
+		}
 	}
 
 	ids := left
@@ -984,4 +970,44 @@ func passOf(left []string, pass map[string]bool, again bool, inflight []string) 
 	}
 
 	return ids, pass
+}
+
+// tokenPass is a token reconciliation across the watch's ticks: what its budget
+// left unread, read first on the next tick; every row it took up, read or not, so
+// it goes on with only what came into flight since; and how many times in a row it
+// was cut short, at maxCuts beginning again with everything in flight, so rows that
+// keep running long never keep a row it read once from being read again.
+type tokenPass struct {
+	left []string
+	read map[string]bool
+	cuts int
+}
+
+// underway says a pass was cut short and goes on.
+func (p *tokenPass) underway() bool { return p.left != nil }
+
+// next is what the pass reads on this tick.
+func (p *tokenPass) next(inflight []string) []string {
+	again := p.cuts >= maxCuts
+	if again {
+		p.cuts = 0
+	}
+
+	var ids []string
+	ids, p.read = passOf(p.left, p.read, again, inflight)
+
+	return ids
+}
+
+// after takes what this tick left unread, and says the pass ended.
+func (p *tokenPass) after(left []string) bool {
+	if left == nil {
+		*p = tokenPass{}
+
+		return true
+	}
+	p.left = left
+	p.cuts++
+
+	return false
 }

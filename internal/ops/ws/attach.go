@@ -171,7 +171,7 @@ func (c *client) refusedUpgrade(resp *http.Response, err error, sent http.Header
 	// NO RESPONSE, OR ONE THAT UPGRADED, is no refusal to read: the dial's own
 	// error says what went wrong.
 	if resp == nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
-		return fmt.Errorf("reach %s: %w", c.creds.Server, err)
+		return unreached(c.creds.Server, err, sent)
 	}
 	defer resp.Body.Close()
 

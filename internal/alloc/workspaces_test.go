@@ -1055,3 +1055,43 @@ func TestADestroyOfAWorkspaceBeingDestroyedRecordsNothing(t *testing.T) {
 			before.Epoch, after.Epoch, after.Request, after.RequestedBy)
 	}
 }
+
+// A SUSPEND ASKED AGAIN WHILE IT IS CARRIED OUT is the one already asked; one left on
+// a workspace that needs recovery is no act, and asking again is refused.
+func TestASuspendAskedAgainIsTheSameActOnlyWhileCarriedOut(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := runningWorkspace(t, a, g, "suspending")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+	cur := wsOf(t, a, ws.ID)
+	gen, err := a.BeginSuspend(ctx, ws.ID, cur.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+	before := wsOf(t, a, ws.ID)
+	if before.State != workspace.StateSuspending {
+		t.Fatalf("a begun suspend left the workspace %s", before.State)
+	}
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "hubot"); err != nil {
+		t.Errorf("a suspend asked again while suspending: %v", err)
+	}
+	if after := wsOf(t, a, ws.ID); after.Epoch != before.Epoch || after.RequestedBy != "octocat" {
+		t.Errorf("a suspend asked again while suspending moved the record: epoch %d to %d, by %q", before.Epoch,
+			after.Epoch, after.RequestedBy)
+	}
+
+	if err := a.AbortSuspend(ctx, ws.ID, before.Epoch, gen.ID, false, "the VMM ended"); err != nil {
+		t.Fatalf("AbortSuspend: %v", err)
+	}
+	if cur := wsOf(t, a, ws.ID); cur.State != workspace.StateNeedsRecovery || cur.Request != workspace.RequestSuspend {
+		t.Fatalf("an aborted suspend left %s with request %q", cur.State, cur.Request)
+	}
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Errorf("a suspend of a workspace that needs recovery answered %v; want a refusal", err)
+	}
+}

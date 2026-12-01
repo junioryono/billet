@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1191,7 +1192,7 @@ func TestOnePersonsApprovalsAreBounded(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if status, tok := r.exchange(a, r.approve(b, a)); status != http.StatusBadRequest || tok.Error != "access_denied" {
+	if status, tok := r.exchange(a, r.approve(b, a)); status != http.StatusBadRequest || tok.Error != "invalid_grant" {
 		t.Errorf("an exchange past the person's grants: %d %+v", status, tok)
 	}
 }
@@ -2293,8 +2294,8 @@ func TestAPassGoesOnWithWhatItLeftAndWhatIsNew(t *testing.T) {
 
 	// CUT SHORT TOO OFTEN (two rows that keep running long): it begins again, so a
 	// row it read once is read again.
-	if ids, _ = passOf([]string{"c", "d"}, pass, true, []string{"a", "c", "d"}); strings.Join(ids, ",") != "a,c,d" {
-		t.Errorf("a pass begun again reads %v; want a,c,d", ids)
+	if ids, _ = passOf([]string{"c", "d"}, pass, true, []string{"a", "c", "d"}); strings.Join(ids, ",") != "c,d,a" {
+		t.Errorf("a pass begun again reads %v; want c,d,a: what it left first", ids)
 	}
 }
 
@@ -2371,5 +2372,56 @@ func TestACallbackWithAnErrorAndACodeIsNoAnswer(t *testing.T) {
 		func(req *http.Request) { req.AddCookie(signin) })
 	if cb.Code != http.StatusServiceUnavailable || cookiesOf(cb)["__Host-billet-session"] != nil {
 		t.Errorf("a callback with an error and a code answered %d", cb.Code)
+	}
+}
+
+// A PASS CUT SHORT EVERY TICK BY TWO SLOW ROWS reads a row it read once again by the
+// tick after its third cut, and one that ends forgets what it read.
+func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
+	t.Parallel()
+
+	var p tokenPass
+	inflight := []string{"h", "a", "b"}
+	if got := strings.Join(p.next(inflight), ","); got != "h,a,b" {
+		t.Fatalf("the first tick reads %s", got)
+	}
+
+	// H IS READ; A AND B RUN LONG, tick after tick.
+	reread := false
+	for tick := range maxCuts + 1 {
+		if p.after([]string{"b", "a"}) {
+			t.Fatal("a pass cut short ended")
+		}
+		ids := p.next(inflight)
+		if slices.Contains(ids, "h") {
+			reread = true
+			if tick < maxCuts-1 {
+				t.Errorf("h was read again after only %d cuts", tick+1)
+			}
+
+			break
+		}
+	}
+	if !reread {
+		t.Error("a row read once was never read again while two rows kept running long")
+	}
+
+	if !p.after(nil) || p.underway() || p.read != nil {
+		t.Errorf("a pass that ended kept %+v", p)
+	}
+}
+
+// A CALLBACK WHOSE QUERY DOES NOT PARSE is read as none: no session.
+func TestACallbackWhoseQueryDoesNotParseIsNone(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	signin := cookiesOf(start)["__Host-billet-signin"]
+	cb := r.do(http.MethodGet, "/auth/github/callback?code=the-code&error=%zz&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(signin) })
+	if cb.Code == http.StatusSeeOther || cookiesOf(cb)["__Host-billet-session"] != nil {
+		t.Errorf("a callback whose query does not parse answered %d", cb.Code)
 	}
 }

@@ -147,6 +147,15 @@ func loadCredentials(dir string) (credentials, error) {
 		expires = time.Time{}
 	}
 
+	// A SERVER LOGIN WOULD NOT HAVE TAKEN (plain http off this machine, a path) is
+	// no sign-in's: nothing is sent to it, logout's revocation included.
+	if s.Server != "" {
+		if normal, err := normalServer(s.Server); err != nil || normal != s.Server {
+			return credentials{}, fmt.Errorf("%s names a server this billet would not sign in to; run `billet ws "+
+				"login` again", path)
+		}
+	}
+
 	creds := credentials{Server: s.Server, LoginID: s.LoginID, CAFile: s.CAFile,
 		AccessToken: webauth.Secret(s.AccessToken), AccessExpiresAt: expires,
 		RefreshToken: webauth.Secret(s.RefreshToken), Access: s.Access, AccessClientID: s.AccessClientID,
@@ -184,6 +193,10 @@ func saveCredentials(dir string, c *credentials) error {
 		Access: c.Access, AccessClientID: c.AccessClientID, AccessSecretFile: c.AccessSecretFile}, "", "  ")
 	if err != nil {
 		return err
+	}
+	if len(body)+1 > maxSignInFile {
+		return fmt.Errorf("the sign-in would be %d bytes, past the %d this command reads back; nothing was kept",
+			len(body)+1, maxSignInFile)
 	}
 
 	if _, err := installer.Install(dir, credentialsFile, 0o600, func(w io.Writer) error {

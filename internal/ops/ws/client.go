@@ -278,7 +278,7 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 	}
 
 	var a tokenAnswer
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&a); err != nil {
+	if err := wholeAnswer(resp.Body, &a); err != nil {
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d, not as one", server, resp.StatusCode)
 	}
 
@@ -420,7 +420,7 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("reach %s: %w", c.creds.Server, err)
+		return unreached(c.creds.Server, err, req.Header)
 	}
 	defer resp.Body.Close()
 
@@ -490,11 +490,37 @@ func echoes(words string, sent http.Header) bool {
 	for _, name := range []string{"Authorization", "Cf-Access-Token", "Cf-Access-Client-Secret"} {
 		for _, v := range sent.Values(name) {
 			v = strings.TrimPrefix(v, "Bearer ")
-			if len(v) >= 8 && strings.Contains(words, v) {
+			if v != "" && strings.Contains(words, v) {
 				return true
 			}
 		}
 	}
 
 	return false
+}
+
+// unreached is a request that got no answer, its error shown unless it repeats a
+// credential the request carried (a malformed redirect's address, a handshake's
+// key), when only that it failed is.
+func unreached(server string, err error, sent http.Header) error {
+	if echoes(err.Error(), sent) {
+		return fmt.Errorf("reach %s: the connection failed", server)
+	}
+
+	return fmt.Errorf("reach %s: %w", server, err)
+}
+
+// wholeAnswer decodes one JSON document that is the whole of body and no more than
+// maxAnswer bytes: a first document followed by another, or cut at the bound, is
+// no answer to decide from.
+func wholeAnswer(body io.Reader, v any) error {
+	raw, err := io.ReadAll(io.LimitReader(body, maxAnswer+1))
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxAnswer {
+		return errors.New("the answer exceeds its bound")
+	}
+
+	return json.Unmarshal(raw, v)
 }

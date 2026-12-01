@@ -424,11 +424,12 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 			return err
 		}
 
-		// THE SAME REQUEST AGAIN IS THE SAME ACT, while the workspace is not over, and
-		// so is a destroy of a workspace already being destroyed: nothing more is
-		// recorded, so who asked first, and when, stands, and the epoch does not move.
-		if !ws.State.Terminal() && (ws.Request == req ||
-			(req == workspace.RequestDestroy && ws.State == workspace.StateDestroying)) {
+		// THE SAME REQUEST AGAIN IS THE SAME ACT while the workspace is carrying it
+		// out, and so is a destroy of a workspace already being destroyed: nothing
+		// more is recorded, so who asked first, and when, stands, and the epoch does
+		// not move. A request left on a workspace that can no longer carry it out (one
+		// that needs recovery) is no act, and asking again is refused below.
+		if carries(ws, req) {
 			return nil
 		}
 
@@ -1784,4 +1785,19 @@ func boundDetail(s string) string {
 	}
 
 	return s[:limit]
+}
+
+// carries says the workspace is carrying out req already: asked and in a state
+// that leads where req does, or, for a destroy, being destroyed.
+func carries(ws workspace.Workspace, req workspace.Request) bool {
+	switch req {
+	case workspace.RequestSuspend:
+		return ws.Request == req && (ws.State == workspace.StateRunning || ws.State == workspace.StateSuspending)
+	case workspace.RequestResume:
+		return ws.Request == req && (ws.State == workspace.StateSuspended || ws.State == workspace.StateResuming)
+	case workspace.RequestDestroy:
+		return !ws.State.Terminal() && (ws.Request == req || ws.State == workspace.StateDestroying)
+	default:
+		return false
+	}
 }

@@ -568,7 +568,8 @@ func (s *Server) authorizePost(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !oneDecision(r.PostForm) {
-		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the answer is neither one approval nor one denial")
+		s.page(w, http.StatusBadRequest, "", errorPage{Title: "This answer cannot be read",
+			Words: "it is neither one approval nor one denial; begin again from the client"})
 
 		return
 	}
@@ -832,7 +833,7 @@ func (s *Server) mint(w http.ResponseWriter, r *http.Request, person webauth.Pri
 
 		return
 	case errors.Is(err, ErrTooManyTokens):
-		writeOAuthError(w, http.StatusBadRequest, "access_denied", fmt.Sprintf("this person holds %d approvals "+
+		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", fmt.Sprintf("this person holds %d approvals "+
 			"already; revoke some (`billet sessions`) before approving another", maxGrantsPerPerson))
 
 		return

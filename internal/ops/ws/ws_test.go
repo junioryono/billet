@@ -80,8 +80,14 @@ type fakeEdge struct {
 	// deviceStatus and deviceBody, when set, are the device endpoint's answer.
 	answerID string
 	// pollID, when set, is the workspace a read is answered with, in the state
-	// suspended.
-	pollID string
+	// suspended; createAnswer a create's answer; trailing answers a refresh with an
+	// invalid_grant and a second document after it; revokePage answers a revocation
+	// with a page. reads and creates count those requests.
+	pollID         string
+	createAnswer   *apiwire.WorkspaceResponse
+	trailing       bool
+	revokePage     bool
+	reads, creates int
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
 	deviceStatus int
@@ -167,8 +173,14 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		e.revoked = append(e.revoked, r.PostForm.Get("token"))
+		page := e.revokePage
 		e.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
+		if page {
+			if _, err := io.WriteString(w, "<html>sign in to the proxy</html>"); err != nil {
+				return
+			}
+		}
 	})
 	mux.HandleFunc("GET /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -191,6 +203,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		id, poll := e.answerID, e.pollID
+		e.reads++
 		e.mu.Unlock()
 		state := "running"
 		switch {
@@ -205,7 +218,16 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		if !e.authorised(w, r) {
 			return
 		}
-		writeJSON(w, http.StatusAccepted, map[string]any{})
+		e.mu.Lock()
+		e.creates++
+		answer := e.createAnswer
+		e.mu.Unlock()
+		if answer == nil {
+			writeJSON(w, http.StatusAccepted, map[string]any{})
+
+			return
+		}
+		writeJSON(w, http.StatusAccepted, answer)
 	})
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -329,6 +351,15 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	case "refresh_token":
+		if e.trailing {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			if _, err := io.WriteString(w, `{"error":"invalid_grant"}{"access_token":"x"}`); err != nil {
+				return
+			}
+
+			return
+		}
 		if e.proxied {
 			writeJSON(w, http.StatusBadGateway, map[string]string{"message": "bad gateway"})
 
@@ -436,6 +467,12 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 	defer b.mu.Unlock()
 
 	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
 }
 
 func (b *syncBuffer) String() string {
@@ -2088,8 +2125,12 @@ func TestAWaitAnsweredForAnotherWorkspaceDoesNotEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := Run(t.Context(), env, []string{"suspend", strings.Repeat("1", 32), "--wait", "--timeout", "5s"})
-	if err == nil || strings.Contains(out.String(), "is suspended") {
-		t.Errorf("a wait answered for another workspace: %v, %q", err, out.String())
+	e.mu.Lock()
+	polls := e.reads
+	e.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "names \""+strings.Repeat("2", 32)+"\"") || polls == 0 ||
+		strings.Contains(out.String(), "suspended") {
+		t.Errorf("a wait answered for another workspace after %d polls: %v, %q", polls, err, out.String())
 	}
 }
 
@@ -2291,8 +2332,122 @@ func TestANewWorkspaceAnsweredWithNoneIsNotRecorded(t *testing.T) {
 		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
 		t.Fatal(err)
 	}
+	asked := func() int {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+
+		return e.creates
+	}
 	err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature"})
-	if err == nil || strings.Contains(out.String(), "Recorded") {
+	if err == nil || !strings.Contains(err.Error(), "not the workspace asked for") || asked() != 1 ||
+		strings.Contains(out.String(), "Recorded") {
 		t.Errorf("a new workspace answered with none: %v, %q", err, out.String())
+	}
+
+	// ANOTHER REPOSITORY'S, OR THE ONE ASKED FOR.
+	for name, a := range map[string]apiwire.WorkspaceResponse{
+		"another repository's": {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/web"},
+		"the one asked for":    {ID: strings.Repeat("3", 32), Name: "feature", Repository: "acme/api"},
+	} {
+		e.mu.Lock()
+		e.createAnswer = &a
+		e.mu.Unlock()
+		out.Reset()
+		err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature"})
+		if ok := err == nil && strings.Contains(out.String(), "Recorded"); ok != (name == "the one asked for") {
+			t.Errorf("a new workspace answered with %s: %v, %q", name, err, out.String())
+		}
+	}
+}
+
+// A REFRESH ANSWERED WITH A REFUSAL AND MORE AFTER IT is no refusal: try again.
+func TestARefreshAnsweredWithMoreThanOneDocumentIsNoRefusal(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.trailing = true
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := saveCredentials(dir, &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(t.Context(), env, []string{"ls"})
+	if err == nil || strings.Contains(err.Error(), "ended") || !strings.Contains(err.Error(), "not as one") {
+		t.Errorf("a refresh answered with two documents: %v", err)
+	}
+}
+
+// A REVOCATION ANSWERED WITH A PAGE is no word that the grant ended.
+func TestARevocationAnsweredWithAPageIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.revokePage = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), env, []string{"logout"}); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	if !strings.Contains(out.String(), "could not be told") {
+		t.Errorf("a revocation answered with a page was taken: %q", out.String())
+	}
+}
+
+// A SIGN-IN NAMING A SERVER LOGIN WOULD NOT TAKE is not used, logout included.
+func TestASignInNamingAServerLoginWouldNotTakeIsNotUsed(t *testing.T) {
+	t.Parallel()
+
+	for _, server := range []string{"http://billet.example.com", "https://billet.example.com/path",
+		"https://BILLET.example.com"} {
+		env := testEnv(t, io.Discard, nil)
+		dir := configDir(t, env)
+		body := `{"server":"` + server + `","login_id":"one","access_token":"bat_x","refresh_token":"brt_x"}`
+		if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadCredentials(dir); err == nil || errors.Is(err, errPartialSignIn) {
+			t.Errorf("a sign-in naming %s read as %v", server, err)
+		}
+	}
+}
+
+// A SIGN-IN TOO LARGE TO READ BACK is never written.
+func TestASignInTooLargeToReadBackIsNotKept(t *testing.T) {
+	t.Parallel()
+
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	err := saveCredentials(dir, &credentials{Server: "https://billet.example.com", LoginID: "one",
+		AccessToken: "bat_x", RefreshToken: "brt_x", AccessClientID: strings.Repeat("x", maxSignInFile)})
+	if err == nil {
+		t.Error("a sign-in past the bound was kept")
+	}
+	if _, err := os.Stat(filepath.Join(dir, credentialsFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a file was written: %v", err)
+	}
+}
+
+// A CONNECTION ERROR THAT REPEATS A CREDENTIAL, however short, says only that it
+// failed.
+func TestAnUnreachedRequestRepeatsNoCredential(t *testing.T) {
+	t.Parallel()
+
+	sent := http.Header{}
+	sent.Set("Authorization", "Bearer bat_x")
+	sent.Set("Cf-Access-Client-Secret", "s3")
+	for _, words := range []string{"bad location bat_x", "accept key s3 is wrong"} {
+		if err := unreached("https://billet.example.com", errors.New(words), sent); strings.Contains(err.Error(),
+			"bat_x") || strings.Contains(err.Error(), "s3 ") || !strings.Contains(err.Error(), "failed") {
+			t.Errorf("an error %q rendered %v", words, err)
+		}
+	}
+	plain := errors.New("connection refused")
+	if err := unreached("https://billet.example.com", plain, sent); !errors.Is(err, plain) {
+		t.Errorf("a plain connection error lost its cause: %v", err)
 	}
 }

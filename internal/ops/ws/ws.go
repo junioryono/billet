@@ -180,8 +180,9 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden}, &ws); err != nil {
 		return err
 	}
-	if err := workspace.CheckID(ws.ID); err != nil {
-		return errors.New("the control plane's answer names no workspace; whether it was recorded is not known")
+	if workspace.CheckID(ws.ID) != nil || ws.Name != *name || !strings.EqualFold(ws.Repository, *repository) {
+		return errors.New("the control plane's answer is not the workspace asked for; whether it was recorded is " +
+			"not known")
 	}
 
 	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded workspace %s (%s); the control plane "+
@@ -214,8 +215,9 @@ func fork(ctx context.Context, env cli.Env, args []string) error {
 		apiwire.ForkWorkspaceRequest{Name: *name, Branch: *branch}, &ws); err != nil {
 		return err
 	}
-	if err := workspace.CheckID(ws.ID); err != nil || ws.ID == id {
-		return errors.New("the control plane's answer names no new workspace; whether it was recorded is not known")
+	if workspace.CheckID(ws.ID) != nil || ws.ID == id || ws.Name != *name || ws.ForkedFrom != id {
+		return errors.New("the control plane's answer is not the fork asked for; whether it was recorded is not " +
+			"known")
 	}
 
 	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded fork %s (%s); the control plane "+

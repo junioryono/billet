@@ -2,7 +2,6 @@ package ws
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -298,7 +297,14 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 				return
 			}
 
-			q := r.URL.Query()
+			// A QUERY THAT DOES NOT PARSE is not this sign-in's answer, which goes on
+			// waiting: nothing is read from what parsed of it.
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil {
+				http.Error(w, "billet: this is not the sign-in this command is waiting for", http.StatusBadRequest)
+
+				return
+			}
 
 			// NOT THIS SIGN-IN'S: a request without its state (another page on this
 			// machine, a stale tab) is refused and the sign-in goes on waiting, so
@@ -507,13 +513,13 @@ var launch = func(ctx context.Context, name, target string) error {
 	return exec.CommandContext(ctx, name, target).Start()
 }
 
-// deviceAnswer is the device authorization endpoint's answer.
 // deviceWords are the refusals billet's edge gives a device authorization's
 // request, as distinct from its polling.
 var deviceWords = map[string]bool{
 	"invalid_request": true, "unauthorized_client": true, "invalid_scope": true, "invalid_target": true,
 }
 
+// deviceAnswer is the device authorization endpoint's answer.
 type deviceAnswer struct {
 	DeviceCode              string `json:"device_code"`
 	UserCode                string `json:"user_code"`
@@ -562,7 +568,7 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 	}
 
 	var d deviceAnswer
-	decodeErr := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&d)
+	decodeErr := wholeAnswer(resp.Body, &d)
 	intercepted := accessIntercepted(resp)
 	_ = resp.Body.Close()
 
@@ -612,6 +618,8 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 		case "slow_down":
 			interval += 5 * time.Second
 		case "access_denied":
+			// THE PERSON'S NO: the edge writes any refusal of its own to issue as
+			// another word.
 			return tokenAnswer{}, errors.New("the sign-in was declined")
 		case "expired_token":
 			return tokenAnswer{}, errors.New("the code expired before it was approved; begin the sign-in again")
@@ -715,8 +723,11 @@ func (c *client) revoke(ctx context.Context) error {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return err
+		return unreached(c.creds.Server, err, nil)
 	}
+	// BILLET'S EDGE ANSWERS A REVOCATION WITH AN EMPTY 200: a page a proxy served
+	// with a 200 is no word that the grant ended.
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 	_ = resp.Body.Close()
 
 	switch {
@@ -724,6 +735,8 @@ func (c *client) revoke(ctx context.Context) error {
 		return errBehindAccess
 	case resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("it answered %d", resp.StatusCode)
+	case readErr != nil || strings.TrimSpace(string(raw)) != "":
+		return errors.New("it answered with a page that is not the control plane's")
 	}
 
 	return nil

@@ -370,7 +370,8 @@ func (s *Server) devicePost(w http.ResponseWriter, r *http.Request) {
 	d.state, d.person, d.approvedAt = deviceApproved, g.Principal, proved
 	s.opts.Log.Info("a person approved a device sign-in", "subject", g.Principal.Subject, "address", d.address)
 	s.page(w, http.StatusOK, "", donePage{Title: "Approved",
-		Words: "billet's command line is signed in as you. You can close this page."})
+		Words: "Your approval is recorded; the command finishes signing in, and your terminal says how it ended. " +
+			"You can close this page."})
 }
 
 // deviceLookup finds the request a typed code names and shows what asked, for

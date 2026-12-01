@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -130,7 +131,12 @@ func (s *Server) returned(w http.ResponseWriter, r *http.Request, flow string) (
 	http.SetCookie(w, s.cookies.ClearSignIn())
 
 	st, ok := s.unseal(r, flow)
-	q := r.URL.Query()
+	// A QUERY THAT DOES NOT PARSE is read as none: nothing is decided from the part
+	// of it that did.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		q = url.Values{}
+	}
 
 	switch {
 	case !ok:
