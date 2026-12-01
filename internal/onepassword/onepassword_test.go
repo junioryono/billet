@@ -448,9 +448,12 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 	}
 
 	// THE SUPERVISOR IS HELD AS IT BEGINS: the read must answer without waiting on it.
-	hold := make(chan struct{})
+	hold, started := make(chan struct{}), make(chan struct{})
 	wasSupervising := supervising
-	supervising = func() { <-hold }
+	supervising = func() {
+		close(started)
+		<-hold
+	}
 
 	t.Cleanup(func() {
 		untilAlone, supervising = was, wasSupervising
@@ -478,6 +481,9 @@ func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
 		t.Fatal("the read waited on its supervisor")
 	}
 
+	// THE SUPERVISOR HAS BEGUN, so its reading of the hook is before the test's
+	// putting it back.
+	<-started
 	close(hold)
 
 	// REAPED, not merely killed: a zombie still answers a signal that sends nothing,
