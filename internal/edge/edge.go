@@ -340,7 +340,8 @@ func New(base context.Context, o Options) (*Server, error) {
 		settleEvery: 2 * time.Second,
 		live:        map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
 			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
-			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{}},
+			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{},
+			tickets: map[string]*brokerTicket{}, ticketsInflight: map[string]int{}},
 		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll),
 			recheckWait: attachRecheckWait}}, nil
 }
@@ -413,6 +414,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	mux.HandleFunc("GET /previews/authorize", s.previewAuthorize)
+	mux.HandleFunc("GET "+BrokerCallbackPath, s.brokerCallback)
 
 	guarded := s.guarded(mux)
 
