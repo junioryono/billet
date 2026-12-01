@@ -92,7 +92,10 @@ func FuzzAcceptAPeer(f *testing.F) {
 
 		s.Wait()
 
-		if err := s.Err(); err != nil && !errors.Is(err, ErrClosed) && !errors.Is(err, ErrProtocol) {
+		// A FULL CONTROL QUEUE ENDS THE SESSION AS DEAD, by design: a peer that floods it is
+		// one the session gives up on.
+		if err := s.Err(); err != nil && !errors.Is(err, ErrClosed) && !errors.Is(err, ErrProtocol) &&
+			!errors.Is(err, ErrDead) {
 			t.Fatalf("the session ended with %v", err)
 		}
 	})
