@@ -153,7 +153,10 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # THE x86_64 BUILD GATES THE RELEASE (ADR-022), and it keeps the names every deployed
-  # reader reads.
+  # reader reads. ON EC2, as the aarch64 leg is: its artifact is about 19 GB, and the
+  # upload's signed URL lasts an hour, so the leg needs an uplink of its own. On a
+  # Firecracker guest of a host whose uplink was capped at 40 Mbit/s it could not
+  # finish (#1049).
   x64:
     name: Build x86_64
     needs: resolve
@@ -162,7 +165,7 @@ jobs:
       contents: read
     with:
       machine: x86_64
-      runs_on: billet-image-builder-ubuntu-2404
+      runs_on: billet-image-builder-ubuntu-2404-x64
       image_name: ubuntu-2404-x64
       source_tag: ${{ needs.resolve.outputs.source_tag }}
       source_sha: ${{ needs.resolve.outputs.source_sha }}
