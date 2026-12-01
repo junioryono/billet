@@ -17,6 +17,7 @@
 package guestunique
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -643,8 +644,10 @@ func (b *Barrier) hostKeys(ctx context.Context) error {
 
 // sshFiles is the SSH host keys under /etc/ssh: each private key's path, and every file
 // of theirs. A directory that cannot be read is not one without keys.
-func (b *Barrier) sshFiles() (keys, all []string, err error) {
+func (b *Barrier) sshFiles() ([]string, []string, error) {
 	dir := b.path("/etc/ssh")
+
+	var keys, all []string
 
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -985,7 +988,7 @@ func (b *Barrier) startOf(pid int) (uint64, bool, error) {
 
 	// THE NAME IS THE PROCESS'S OWN, between the first '(' and the last ')', and may hold
 	// either; the start is the 22nd field, the 20th after it.
-	end := strings.LastIndexByte(string(raw), ')')
+	end := bytes.LastIndexByte(raw, ')')
 	if end < 0 {
 		return 0, false, fmt.Errorf("process %d's stat has no name", pid)
 	}

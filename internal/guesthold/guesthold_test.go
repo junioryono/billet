@@ -42,7 +42,10 @@ func answer(t *testing.T, fork *Fork) (net.Conn, <-chan bool) {
 	go func() {
 		defer guest.Close()
 
-		ok, _ := Answer(guest, fork)
+		// A WRITE THE NODE HUNG UP ON is not what the guest decided, so only the decision
+		// is reported.
+		ok, err := Answer(guest, fork)
+		_ = err
 		released <- ok
 	}()
 
