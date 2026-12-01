@@ -109,10 +109,13 @@ func githubFixture(t *testing.T, api *githubAPI, token string) (runnerFixture, s
 		t.Fatal(err)
 	}
 	port := api.URL[strings.LastIndex(api.URL, ":")+1:]
-	// CURL_HOME AN EMPTY DIRECTORY, so a step told of no credential reads none, not
-	// whatever the machine running the test configured.
+	// CURL_HOME A DIRECTORY WITH AN EMPTY .curlrc, so a step told of no credential
+	// reads none: curl reads the first configuration it finds, and with none there
+	// would go on to the machine's own.
+	isolated := t.TempDir()
+	writeTreeFile(t, isolated, ".curlrc", "")
 	fx.env = append(fx.env, "BILLET_RI_GITHUB_TOKEN_FILE="+filepath.Join(tokenDir, "token"),
-		"BILLET_RI_GITHUB_DIR="+filepath.Join(fx.root, "run", "billet-ri"), "CURL_HOME="+t.TempDir(),
+		"BILLET_RI_GITHUB_DIR="+filepath.Join(fx.root, "run", "billet-ri"), "CURL_HOME="+isolated,
 		"BILLET_GITHUB_API=http://127.0.0.1:"+port, "BILLET_TEST_OTHER=http://localhost:"+port)
 
 	return fx, tokenDir
@@ -243,8 +246,9 @@ func TestTheTemplatesGitHubLookupsCarryTheTokenToTheAPIAlone(t *testing.T) {
 	for _, place := range []struct{ name, text string }{
 		{"the target's argv", strings.Join(calls, "\n")}, {"the build's output", output},
 	} {
-		if strings.Contains(place.text, aToken) || strings.Contains(place.text, aToken[:40]) {
-			t.Errorf("the token is in %s", place.name)
+		if strings.Contains(place.text, aToken) || strings.Contains(place.text, aToken[:40]) ||
+			strings.Contains(place.text, strings.TrimPrefix(basic, "Basic ")) {
+			t.Errorf("the token, or the Authorization made of it, is in %s", place.name)
 		}
 	}
 	if left := credentialsLeft(t, fx); len(left) != 1 || filepath.Base(left[0]) != "github.before" {
@@ -273,9 +277,16 @@ func TestAMissingTokenLeavesTheBuildAnonymous(t *testing.T) {
 	if steps := readSteps(t, fx); strings.Contains(steps, "/github.") {
 		t.Errorf("a step was handed the credential's CURL_HOME with no token given:\n%s", steps)
 	}
+	asked := map[string]bool{}
 	for _, r := range api.seen() {
+		asked[r.path] = true
 		if r.auth != "" || r.path == "/rate_limit" {
 			t.Errorf("an anonymous build asked for %s with credentials: %v", r.path, r.auth != "")
+		}
+	}
+	for _, path := range []string{"/repos/SeleniumHQ/selenium/releases", "/other", "/redirect", "/landed"} {
+		if !asked[path] {
+			t.Errorf("the anonymous build never asked for %s, so its lookups proved nothing", path)
 		}
 	}
 }
@@ -328,9 +339,16 @@ func TestTheCredentialPrepareRefusesWhatItCannotProve(t *testing.T) {
 			rateLimit: answer(200, `{"resources":{"core":{"limit":-99999999999999999999999}}}`),
 			clause:    "the token was not sent", copied: true,
 		},
-		"an error":    {rateLimit: answer(503, `{}`), clause: "answered HTTP 503", copied: true},
-		"no limit":    {rateLimit: answer(200, `{}`), clause: "answered without a limit", copied: true},
-		"no JSON":     {rateLimit: answer(200, `<html>`), clause: "answered without a limit", copied: true},
+		"an error": {rateLimit: answer(503, `{}`), clause: "answered HTTP 503", copied: true},
+		"no limit": {rateLimit: answer(200, `{}`), clause: "answered without a limit", copied: true},
+		"no JSON":  {rateLimit: answer(200, `<html>`), clause: "answered without a limit", copied: true},
+		"two answers": {
+			rateLimit: answer(200, `{"resources":{"core":{"limit":1000}}}{"resources":{"core":{"limit":60}}}`),
+			clause:    "answered without a limit", copied: true,
+		},
+		"a fractional limit": {
+			rateLimit: answer(200, `{"resources":{"core":{"limit":1000.5}}}`), clause: "answered without a limit", copied: true,
+		},
 		"not a token": {token: "ghs_has a space!", clause: "holds a character a GitHub token does not"},
 	} {
 		api := newGitHubAPI(t, tc.rateLimit)
@@ -364,6 +382,48 @@ func TestTheCredentialPrepareRefusesWhatItCannotProve(t *testing.T) {
 		}
 		onlyTheToken(t, name, tokenDir)
 	}
+}
+
+// A NAME THE TARGET'S ANSWER CUT SHORT IS NO NAME: what the runner did not hear
+// whole it does not take for this run's, so its exit removes nothing on the
+// strength of it, and the prepare refuses before the token goes anywhere.
+func TestACredentialDirectoryNamedInPartIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	api := newGitHubAPI(t, nil)
+	fx, tokenDir := githubFixture(t, api, aToken)
+	parent := filepath.Join(fx.root, "run", "billet-ri")
+	fx.env = append(fx.env, "BILLET_TEST_CUT_NAME="+strconv.Itoa(len(parent+"/github.")+3))
+	output, calls, err := runRunner(t, fx)
+	if err == nil || !strings.Contains(output, "something other than a new one under") {
+		t.Errorf("a name cut short answered %v:\n%s", err, output)
+	}
+	if slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "exec|rm|") }) {
+		t.Errorf("the runner removed something on the strength of a name it did not hear whole:\n%s", strings.Join(calls, "\n"))
+	}
+	if slices.ContainsFunc(calls, func(c string) bool { return strings.HasPrefix(c, "copy-in|") && strings.HasSuffix(c, "/netrc") }) {
+		t.Errorf("the token was copied in under a name heard in part")
+	}
+	onlyTheToken(t, "after a name cut short", tokenDir)
+}
+
+// THE CREDENTIAL IS PREPARED ONCE: a second prepare, before the first was removed,
+// would make a second directory, of which only one is ever removed; it is refused.
+func TestASecondCredentialPrepareIsRefused(t *testing.T) {
+	t.Parallel()
+
+	api := newGitHubAPI(t, nil)
+	fx, tokenDir := githubFixture(t, api, aToken)
+	fx.differences = "prepare:github-api-credentials\tfile:/imagegeneration/asset.txt\tguest-x64\tthe first\n" +
+		"prepare:github-api-credentials\tlookup.sh\tguest-x64\tthe second\n"
+	output, _, err := runRunner(t, fx)
+	if err == nil || !strings.Contains(output, "is already staged; it is prepared once") {
+		t.Errorf("a second prepare answered %v:\n%s", err, output)
+	}
+	if left := credentialsLeft(t, fx); len(left) != 0 {
+		t.Errorf("the first prepare's directory is still in the target: %v", left)
+	}
+	onlyTheToken(t, "after a second prepare", tokenDir)
 }
 
 // retryFixture is a runner fixture whose second step is NAME, a script with BODY,
@@ -435,6 +495,16 @@ func TestARetriedStepRunsAgainOnlyFromWhereItStarted(t *testing.T) {
 		t.Errorf("a step that never passes: %v after %d attempts:\n%s", err, attempts(t, fx, "never.sh"), output)
 	}
 
+	// AN ANSWER OF NOTHING IS NO DIGEST: two of them would compare equal.
+	fx = retryFixture(t, "flaky.sh", flaky, true)
+	fx.env = append(fx.env, "BILLET_TEST_CKSUM=empty")
+	output, _, err = runRunner(t, fx)
+	if err == nil || attempts(t, fx, "flaky.sh") != 0 ||
+		!strings.Contains(output, "could not read /etc/environment before an attempt it may retry") {
+		t.Errorf("a retry whose digest came back empty: %v after %d attempts:\n%s",
+			err, attempts(t, fx, "flaky.sh"), output)
+	}
+
 	fx = retryFixture(t, "flaky.sh", flaky, true)
 	if err := os.Remove(filepath.Join(fx.root, "etc", "environment")); err != nil {
 		t.Fatal(err)
@@ -448,18 +518,25 @@ func TestARetriedStepRunsAgainOnlyFromWhereItStarted(t *testing.T) {
 }
 
 // A RETRY WAITS, AND LOOKS AGAIN BEFORE IT RUNS: an attempt that failed with
-// /etc/environment as it found it, and then changed it while the retry waited, as
-// an attempt its driver lost may still be running and do, is not run again.
+// /etc/environment as it found it, which then changed while the retry waited, as an
+// attempt its driver lost may still be running and change it, is not run again.
+// The wait is a stand-in that makes the change itself, so nothing here races.
 func TestARetryLooksAgainBeforeItRuns(t *testing.T) {
 	t.Parallel()
 
-	fx := retryFixture(t, "lingers.sh", "( sleep 1; echo LATE=1 >>\"$BILLET_TEST_ROOT/etc/environment\" ) >/dev/null 2>&1 &\nexit 5\n", true)
-	fx.env = append(fx.env, "BILLET_RI_RETRY_WAIT=3")
+	fx := retryFixture(t, "lingers.sh", "exit 5\n", true)
+	fakes := t.TempDir()
+	writeExecutable(t, filepath.Join(fakes, "sleep"),
+		"#!/bin/sh\necho \"slept $1\" >>\"$BILLET_TEST_ROOT/slept\"\necho LATE=1 >>\"$BILLET_TEST_ROOT/etc/environment\"\n")
+	fx.env = append(fx.env, "BILLET_RI_RETRY_WAIT=7", "PATH="+fakes+":"+os.Getenv("PATH"))
 	output, _, err := runRunner(t, fx)
 	if err == nil || attempts(t, fx, "lingers.sh") != 1 ||
 		!strings.Contains(output, "changed while its retry waited, so an attempt may still be running") {
-		t.Errorf("a step whose attempt changed /etc/environment during the wait: %v after %d attempts:\n%s",
+		t.Errorf("a step whose /etc/environment changed during the wait: %v after %d attempts:\n%s",
 			err, attempts(t, fx, "lingers.sh"), output)
+	}
+	if slept, err := os.ReadFile(filepath.Join(fx.root, "slept")); err != nil || string(slept) != "slept 7\n" {
+		t.Errorf("the retry waited %q (%v), want once for its seven seconds", slept, err)
 	}
 }
 
@@ -620,26 +697,29 @@ func TestTheGitHubCredentialWriterLeaksTheTokenNowhere(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// BOUNDED, so a writer that opened the FIFO fails here rather than at the suite's
-	// timeout.
+	// BOUNDED, AND IN A GROUP OF ITS OWN, so a writer that opened the FIFO fails here
+	// rather than at the suite's timeout, and leaves no reader of it behind.
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "./github-api-credentials.sh", fifo, t.TempDir(), "/run/billet-ri/github")
-	// AND ITS OUTPUT GIVEN UP ON: a reader of the FIFO the kill does not reach holds
-	// the pipe open.
-	cmd.WaitDelay = time.Second
-	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "not a regular file of a token's size") {
+	inGroup(cmd)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("the writer was still reading the FIFO when its bound ran out")
+	}
+	if err == nil || !strings.Contains(string(out), "not a regular file of a token's size") {
 		t.Errorf("a FIFO was answered %v:\n%s", err, out)
 	}
 }
 
-// THE BUILD HOLDS THE TOKEN ON A tmpfs, COPIED FROM THE FILE IT IS NAMED (#993):
-// given a token file and a tmpfs, the credential directory holds the token and the
-// curl configuration, each its owner's alone; a /run not shown to be a tmpfs, or
-// one whose filesystem cannot be read, and a token file that cannot be read are
-// refused with nothing written; no token file is an anonymous build, said so; and
-// forgetting removes the directory. What is on the tmpfs is read before the forget
-// whatever the outcome, so a write before a refusal shows.
+// THE BUILD COPIES THE TOKEN BESIDE IT, ON THE tmpfs ITS GIVER KEEPS IT ON (#993):
+// given a token file on a tmpfs, a fresh directory beside it holds a copy and the
+// curl configuration, each its owner's alone; a token directory not shown to be a
+// tmpfs, or one whose filesystem cannot be read, a token file that cannot be read,
+// and one larger than a token are refused with nothing written; no token file is an
+// anonymous build, said so; and forgetting removes the copy and leaves the token
+// its giver owns. What is beside the token is read before the forget whatever the
+// outcome, so a write before a refusal shows.
 func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 	t.Parallel()
 
@@ -653,7 +733,7 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 		refused, written        bool
 	}{
 		"a tmpfs":   {fs: "tmpfs", file: true, written: true},
-		"a disk":    {fs: "ext2/ext3", file: true, clause: "not a tmpfs; refusing to write the GitHub API token", refused: true},
+		"a disk":    {fs: "ext2/ext3", file: true, clause: "not a tmpfs; refusing to write copies of it to a disk", refused: true},
 		"no answer": {fs: "fail", file: true, clause: "could not tell what filesystem", refused: true},
 		"no file":   {fs: "tmpfs", file: true, unreadable: true, clause: "which cannot be read", refused: true},
 		// THE BUILD'S OWN REFUSAL, before anything is copied: the writer would refuse
@@ -661,8 +741,10 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 		"too large": {fs: "tmpfs", file: true, large: true, clause: "which is not a regular file of a token's size", refused: true},
 		"no token":  {fs: "tmpfs", clause: "ask GitHub's API anonymously"},
 	} {
-		run, fakes, given := t.TempDir(), t.TempDir(), t.TempDir()
-		writeExecutable(t, filepath.Join(fakes, "stat"), "#!/bin/sh\n[ \"$BILLET_TEST_FS\" != fail ] || exit 1\necho \"$BILLET_TEST_FS\"\n")
+		given, fakes, kept := t.TempDir(), t.TempDir(), t.TempDir()
+		writeExecutable(t, filepath.Join(fakes, "stat"), "#!/bin/sh\nfor last; do :; done\n"+
+			"[ \"$last\" = \""+given+"\" ] || { echo \"stat asked about $last\" >&2; exit 1; }\n"+
+			"[ \"$BILLET_TEST_FS\" != fail ] || exit 1\necho \"$BILLET_TEST_FS\"\n")
 		tokenFile := ""
 		if tc.file {
 			tokenFile = filepath.Join(given, "token")
@@ -676,11 +758,11 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 				}
 			}
 		}
-		script := "set -euo pipefail\nSCRIPT_DIR=" + scriptsDir + "\nGITHUB_CREDENTIALS=''\nGITHUB_CREDENTIALS_RUN=" + run + "\n" +
+		script := "set -euo pipefail\nSCRIPT_DIR=" + scriptsDir + "\nGITHUB_CREDENTIALS=''\n" +
 			"GITHUB_API_TOKEN_FILE=$BILLET_TEST_TOKEN_FILE\n" +
 			guestImageFunction(t, "prepare_github_credentials") + "\n" + guestImageFunction(t, "forget_github_credentials") + "\n" +
 			"status=0\nprepare_github_credentials || status=$?\necho \"status=$status\"\n" +
-			"for f in \"" + run + "\"/*/* \"" + run + "\"/*/.curlrc; do [ ! -e \"$f\" ] || cp -p \"$f\" " + fakes + "/; done\n" +
+			"for f in \"" + given + "\"/build.*/* \"" + given + "\"/build.*/.curlrc; do [ ! -e \"$f\" ] || cp -p \"$f\" " + kept + "/; done\n" +
 			"forget_github_credentials\n"
 		cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 		cmd.Env = append(os.Environ(), "PATH="+fakes+":"+os.Getenv("PATH"), "BILLET_TEST_FS="+tc.fs, "BILLET_TEST_TOKEN_FILE="+tokenFile)
@@ -700,23 +782,29 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 		if strings.Contains(output, aToken[:20]) {
 			t.Errorf("%s: the output quotes the token", name)
 		}
-		_, statErr := os.Stat(filepath.Join(fakes, "netrc"))
+		_, statErr := os.Stat(filepath.Join(kept, "netrc"))
 		if written := statErr == nil; written != tc.written {
 			t.Errorf("%s: the credential was written: %v, want %v", name, written, tc.written)
 		}
 		if tc.written {
 			for file, want := range map[string]string{"token": aToken + "\n", "netrc": "machine api.github.com login x-access-token password " + aToken + "\n"} {
-				got, err := os.ReadFile(filepath.Join(fakes, file))
+				got, err := os.ReadFile(filepath.Join(kept, file))
 				if err != nil || string(got) != want {
 					t.Errorf("%s: %s holds %d bytes (%v), not what was given", name, file, len(got), err)
 				}
-				if info, err := os.Stat(filepath.Join(fakes, file)); err != nil || info.Mode().Perm() != 0o600 {
+				if info, err := os.Stat(filepath.Join(kept, file)); err != nil || info.Mode().Perm() != 0o600 {
 					t.Errorf("%s: %s is not its owner's alone (%v)", name, file, err)
 				}
 			}
 		}
-		if left, err := os.ReadDir(run); err != nil || len(left) != 0 {
-			t.Errorf("%s: forgetting left %d entries on the tmpfs (%v)", name, len(left), err)
+		left, err := os.ReadDir(given)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range left {
+			if e.Name() != "token" {
+				t.Errorf("%s: forgetting left %s beside the token", name, e.Name())
+			}
 		}
 	}
 }
@@ -782,32 +870,29 @@ func TestTheGuestBuildHoldsItsCredentialFromBeforeTheTemplateToAfterTheTrial(t *
 		return i
 	}
 	prepare, template := at("\tprepare_github_credentials\n"), at("run_runner_images_build \"$rootfs\"")
-	trial, forget := at("trial_completion \"$img\""), at("\tforget_github_credentials\n")
+	trial, forget := at("trial_completion \"$img\""), at("\tforget_github_credentials || exit 1\n")
 	if prepare >= template || template >= trial || trial >= forget {
 		t.Errorf("main prepares at %d, runs the template at %d, the trial at %d and forgets at %d; want them in that order",
 			prepare, template, trial, forget)
 	}
 }
 
-// THE WORKFLOW ON MAIN GIVES THE BUILD ITS TOKEN AS A FILE, AND THE SOURCE FETCH A
-// DEADLINE (#993): a step of its own writes the job's token to a file on the
-// builder's /run through stdin, the root filesystem's step hands the build that
-// file's path across sudo by name and holds no token itself, a step that always
-// runs removes it, and the fetch step is bounded past the fetcher's own deadline,
-// so the fetcher names what it was still fetching before the runner cuts it off.
-func TestTheGuestBuildIsGivenItsTokenAndTheFetchADeadline(t *testing.T) {
-	t.Parallel()
+// guestBuildStep is one step of the guest build's job, as the tests read it.
+type guestBuildStep struct {
+	Name    string            `yaml:"name"`
+	If      string            `yaml:"if"`
+	Run     string            `yaml:"run"`
+	Env     map[string]string `yaml:"env"`
+	Timeout int               `yaml:"timeout-minutes"`
+}
 
-	type step struct {
-		Name    string            `yaml:"name"`
-		If      string            `yaml:"if"`
-		Run     string            `yaml:"run"`
-		Env     map[string]string `yaml:"env"`
-		Timeout int               `yaml:"timeout-minutes"`
-	}
+// guestBuildSteps are the build job's steps in order.
+func guestBuildSteps(t *testing.T) []guestBuildStep {
+	t.Helper()
+
 	var workflow struct {
 		Jobs map[string]struct {
-			Steps []step `yaml:"steps"`
+			Steps []guestBuildStep `yaml:"steps"`
 		} `yaml:"jobs"`
 	}
 	raw, err := os.ReadFile(filepath.Join("..", ".github", "workflows", "guest-image-build.yml"))
@@ -817,6 +902,19 @@ func TestTheGuestBuildIsGivenItsTokenAndTheFetchADeadline(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &workflow); err != nil {
 		t.Fatal(err)
 	}
+
+	return workflow.Jobs["build"].Steps
+}
+
+// THE WORKFLOW ON MAIN HANDS THE BUILD ITS TOKEN AS A FILE, AND THE SOURCE FETCH A
+// DEADLINE (#993): the token's step comes just before the build, which holds no
+// credential in its own environment and keeps the file's path across sudo by name;
+// a removal that always runs comes after it; and the fetch step is cut off at 120
+// minutes, past the fetcher's own deadline, so the fetcher names what it was still
+// fetching before the runner ends it.
+func TestTheGuestBuildIsGivenItsTokenAndTheFetchADeadline(t *testing.T) {
+	t.Parallel()
+
 	fetcher, err := os.ReadFile("fetch-image-sources.py")
 	if err != nil {
 		t.Fatal(err)
@@ -830,46 +928,191 @@ func TestTheGuestBuildIsGivenItsTokenAndTheFetchADeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const tokenFile = "/var/lib/billet-guest-api-token/token"
-	steps, order := map[string]step{}, map[string]int{}
-	for i, s := range workflow.Jobs["build"].Steps {
+	steps, order := map[string]guestBuildStep{}, map[string]int{}
+	for i, s := range guestBuildSteps(t) {
 		steps[s.Name] = s
 		order[s.Name] = i + 1
 	}
-	// IN THIS ORDER, the token's write the step before the build that reads it.
 	if h, b, r := order["Hand the build GitHub's API token"], order["Build the root filesystem"],
-		order["Remove the GitHub API token"]; h == 0 || b != h+1 || r <= b {
-		t.Errorf("the token is handed at step %d, the build is step %d and the removal step %d", h, b, r)
+		order["Remove the GitHub API token"]; h == 0 || b != h+1 || r != b+1 {
+		t.Errorf("the token is handed at step %d, the build is step %d and the removal step %d; want them in a row",
+			h, b, r)
 	}
 	hand, build, remove, fetch := steps["Hand the build GitHub's API token"], steps["Build the root filesystem"],
 		steps["Remove the GitHub API token"], steps["Fetch the corresponding source"]
-
-	mount := strings.Index(hand.Run, "mount -t tmpfs")
-	proof := strings.Index(hand.Run, "stat -f -c %T /var/lib/billet-guest-api-token")
-	write := strings.Index(hand.Run, "cat >"+tokenFile)
-	if hand.Env["API_TOKEN"] != "${{ github.token }}" || strings.Contains(hand.Run, "${{") ||
-		mount < 0 || proof < mount || write < proof {
-		t.Errorf("the token is not written to %s through stdin from the job's own, on a tmpfs mounted and proved first:\n%+v",
-			tokenFile, hand)
-	}
-	if build.Env["BILLET_GITHUB_API_TOKEN_FILE"] != tokenFile {
-		t.Errorf("the build is handed %q as its token file, want %s", build.Env["BILLET_GITHUB_API_TOKEN_FILE"], tokenFile)
+	if hand.Env["API_TOKEN"] != "${{ github.token }}" || strings.Contains(hand.Run, "${{") {
+		t.Errorf("the token is not the job's own, handed to its step's shell alone: %+v", hand.Env)
 	}
 	for k, v := range build.Env {
-		if strings.Contains(v, "github.token") || strings.Contains(v, "secrets.") {
-			t.Errorf("the build's own environment holds a credential in %s", k)
+		if strings.Contains(v, "github.token") || strings.Contains(v, "secrets.") || strings.Contains(k, "TOKEN") {
+			t.Errorf("the build's own environment names a credential in %s", k)
 		}
 	}
 	preserved := regexp.MustCompile(`sudo --preserve-env=([A-Z_,]+) `).FindStringSubmatch(build.Run)
 	if len(preserved) < 2 || !slices.Contains(strings.Split(preserved[1], ","), "BILLET_GITHUB_API_TOKEN_FILE") {
 		t.Errorf("sudo does not keep BILLET_GITHUB_API_TOKEN_FILE for the build: %q", build.Run)
 	}
-	if remove.If != "always()" || !strings.Contains(remove.Run, "umount /var/lib/billet-guest-api-token") ||
-		!strings.Contains(remove.Run, "rm -rf /var/lib/billet-guest-api-token /run/billet-guest-github.*") {
-		t.Errorf("nothing always removes the token, the build's own copy included: %+v", remove)
+	if remove.If != "always()" {
+		t.Errorf("the token's removal does not always run: %q", remove.If)
 	}
-	if fetch.Timeout*60 <= deadline {
-		t.Errorf("the fetch step is cut off at %d minutes, at or before the fetcher's own deadline of %d seconds",
+	if fetch.Timeout != 120 || fetch.Timeout*60 <= deadline {
+		t.Errorf("the fetch step is cut off at %d minutes, want 120, past the fetcher's own deadline of %d seconds",
 			fetch.Timeout, deadline)
+	}
+}
+
+// tokenSteps runs the workflow's token step, and then its removal, as GitHub's
+// runner runs a step (bash -eo pipefail), against stand-ins for sudo, mktemp,
+// mount, umount, mountpoint and stat that keep the mount table in a file and log
+// every argv and whether each saw API_TOKEN. MOUNT says how mount answers (ok or
+// fail), FS what stat says, UMOUNT how umount answers (ok or busy), and STALE how
+// many mounts an earlier job left on the directory the step makes. HANDED false
+// runs the removal as a job whose token step never ran.
+type tokenRun struct {
+	root, dir, env, hand, remove, argv string
+	handErr, removeErr                 error
+}
+
+func tokenSteps(t *testing.T, mount, fs, umount string, stale int, handed bool) tokenRun {
+	t.Helper()
+
+	steps := map[string]guestBuildStep{}
+	for _, s := range guestBuildSteps(t) {
+		steps[s.Name] = s
+	}
+	root, fakes := t.TempDir(), t.TempDir()
+	r := tokenRun{root: root, dir: filepath.Join(root, "var", "lib", "billet-guest-api-token.x1y2z3"),
+		env: filepath.Join(root, "github_env"), argv: filepath.Join(root, "argv")}
+	if err := os.MkdirAll(filepath.Dir(r.dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.env, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mounts := filepath.Join(root, "mounts")
+	log := "echo \"$(basename \"$0\") $* API_TOKEN=${API_TOKEN-unset}\" >>" + r.argv + "\n"
+	for name, body := range map[string]string{
+		"sudo":   "#!/bin/sh\n" + log + "exec \"$@\"\n",
+		"mktemp": "#!/bin/sh\n" + log + "mkdir -p -m 0700 " + r.dir + " && echo " + r.dir + "\n",
+		"mount": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MOUNT\" = ok ] || exit 32\n" +
+			"for last; do :; done\necho \"$last\" >>" + mounts + "\n",
+		// UNMOUNTED, A tmpfs TAKES WHAT WAS ON IT; ONE STILL MOUNTED BELOW KEEPS ITS OWN.
+		"umount": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_UMOUNT\" = ok ] || { echo \"umount: $1: target is busy\" >&2; exit 32; }\n" +
+			"n=$(grep -cxF -- \"$1\" " + mounts + ")\n[ \"$n\" -gt 0 ] || exit 32\n" +
+			"awk -v d=\"$1\" -v n=\"$n\" '$0 == d && ++seen == n { next } { print }' " + mounts + " >" + mounts + ".new && mv " + mounts + ".new " + mounts + "\n" +
+			"[ \"$n\" -gt 1 ] || find \"$1\" -mindepth 1 -delete\n",
+		"mountpoint": "#!/bin/sh\n" + log + "grep -qxF -- \"$2\" " + mounts + "\n",
+		"stat":       "#!/bin/sh\n" + log + "echo \"$BILLET_TEST_FS\"\n",
+	} {
+		writeExecutable(t, filepath.Join(fakes, name), body)
+	}
+	table := ""
+	for range stale {
+		table += r.dir + "\n"
+	}
+	if err := os.WriteFile(mounts, []byte(table), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := append(os.Environ(), "PATH="+fakes+":"+os.Getenv("PATH"), "GITHUB_ENV="+r.env,
+		"BILLET_TEST_MOUNT="+mount, "BILLET_TEST_FS="+fs, "BILLET_TEST_UMOUNT="+umount)
+	run := func(script string, extra ...string) (string, error) {
+		cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script)
+		cmd.Env = append(append([]string{}, env...), extra...)
+		out, err := cmd.CombinedOutput()
+
+		return string(out), err
+	}
+	if handed {
+		if stale > 0 {
+			if err := os.MkdirAll(r.dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.hand, r.handErr = run(steps["Hand the build GitHub's API token"].Run, "API_TOKEN="+aToken)
+	}
+	written, err := os.ReadFile(r.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.remove, r.removeErr = run(steps["Remove the GitHub API token"].Run, strings.Fields(string(written))...)
+
+	return r
+}
+
+// THE TOKEN'S STEPS, RUN (#993): on a tmpfs the token is written to a fresh
+// directory through stdin, the build is told its path and the removal its
+// directory, no command the step runs is handed the token, and the removal
+// unmounts it, every layer of it, and removes the directory; a builder that cannot
+// mount builds anonymously and says so; a directory not shown to be a tmpfs gets no
+// token and fails the step; a removal whose token step never ran touches nothing;
+// and one that cannot unmount fails rather than leave the token unsaid.
+func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
+	t.Parallel()
+
+	r := tokenSteps(t, "ok", "tmpfs", "ok", 0, true)
+	env, err := os.ReadFile(r.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.handErr != nil || !strings.Contains(string(env), "BILLET_GITHUB_API_TOKEN_DIR="+r.dir+"\n") ||
+		!strings.Contains(string(env), "BILLET_GITHUB_API_TOKEN_FILE="+r.dir+"/token\n") {
+		t.Fatalf("the token step answered %v and told later steps:\n%s\n%s", r.handErr, env, r.hand)
+	}
+	argv, err := os.ReadFile(r.argv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(argv), aToken[:20]) || strings.Contains(string(argv), "API_TOKEN=ghs_") {
+		t.Errorf("a command the step ran was handed the token:\n%s", argv)
+	}
+	if r.removeErr != nil {
+		t.Errorf("the removal failed: %v\n%s", r.removeErr, r.remove)
+	}
+	if _, err := os.Stat(r.dir); !os.IsNotExist(err) {
+		t.Errorf("the token's directory is still there after the removal (%v)", err)
+	}
+
+	// THE TOKEN IS WRITTEN WHERE THE BUILD IS TOLD IT IS, before the removal runs.
+	r = tokenSteps(t, "ok", "tmpfs", "busy", 0, true)
+	if got, err := os.ReadFile(filepath.Join(r.dir, "token")); err != nil || string(got) != aToken+"\n" {
+		t.Errorf("the token file holds %d bytes (%v), not the token", len(got), err)
+	}
+	if r.removeErr == nil || !strings.Contains(r.remove, "could not unmount") {
+		t.Errorf("a removal that could not unmount answered %v:\n%s", r.removeErr, r.remove)
+	}
+
+	r = tokenSteps(t, "ok", "tmpfs", "ok", 2, true)
+	if r.removeErr != nil {
+		t.Errorf("a removal under two stale mounts failed: %v\n%s", r.removeErr, r.remove)
+	}
+	if _, err := os.Stat(r.dir); !os.IsNotExist(err) {
+		t.Errorf("a directory with stale mounts below is still there after the removal (%v)", err)
+	}
+
+	r = tokenSteps(t, "fail", "tmpfs", "ok", 0, true)
+	env, err = os.ReadFile(r.env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.handErr != nil || !strings.Contains(r.hand, "asks GitHub's API anonymously") ||
+		strings.Contains(string(env), "BILLET_GITHUB_API_TOKEN_FILE") || r.removeErr != nil {
+		t.Errorf("a builder that cannot mount: the step answered %v, told %q, and the removal %v:\n%s",
+			r.handErr, env, r.removeErr, r.hand)
+	}
+
+	r = tokenSteps(t, "ok", "ext2/ext3", "ok", 0, true)
+	if r.handErr == nil || !strings.Contains(r.hand, "not a tmpfs") {
+		t.Errorf("a directory not shown to be a tmpfs answered %v:\n%s", r.handErr, r.hand)
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, "token")); !os.IsNotExist(err) {
+		t.Errorf("the token was written to a directory not shown to be a tmpfs (%v)", err)
+	}
+
+	r = tokenSteps(t, "ok", "tmpfs", "ok", 0, false)
+	if r.removeErr != nil {
+		t.Errorf("a removal whose token step never ran failed: %v\n%s", r.removeErr, r.remove)
+	}
+	if argv, err := os.ReadFile(r.argv); err == nil {
+		t.Errorf("a removal whose token step never ran ran commands:\n%s", argv)
 	}
 }

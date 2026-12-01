@@ -1053,6 +1053,48 @@ func TestTheSourceFetchFailsAtItsDeadlineNamingWhatItWasFetching(t *testing.T) {
 	}
 }
 
+// THE FETCH ENDS EVEN WHEN NOTHING READS WHAT IT SAYS: its output is a pipe already
+// full that nobody drains, so its deadline's printout blocks, and the hard stop a
+// grace past the deadline ends it all the same.
+func TestTheSourceFetchEndsWhenItsOutputIsHeld(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	fx.srv.hold("/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz", 5)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	// FULL BEFORE THE FETCHER STARTS: write until the pipe takes no more.
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config,
+		filepath.Join(t.TempDir(), "sources"))
+	cmd.Env = append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed, "BILLET_SOURCES_DEADLINE=2", "BILLET_SOURCES_GRACE=2",
+		"BILLET_SOURCES_PROGRESS=3600", "BILLET_SOURCES_TIMEOUT=60")
+	cmd.Stdout, cmd.Stderr = w, w
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("the fetch was still running a minute in, its output held")
+	}
+	exit := (*exec.ExitError)(nil)
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Errorf("the fetch ended %v, want status 1", err)
+	}
+}
+
 // A SILENT ANSWER FAILS ITS ATTEMPT BY THE SOCKET'S TIMEOUT, AND IS ASKED AGAIN: a
 // server that answers nothing the first time a file is asked for costs one
 // timeout and a retry, and the fetch completes.
@@ -1099,13 +1141,14 @@ func TestTheSourceFetchSaysWhatItIsFetching(t *testing.T) {
 	fx := newSourceFixture(t)
 	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
 	fx.srv.hold(path, 5)
-	_, output, _ := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
-		"BILLET_SOURCES_DEADLINE=3", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=0.5")
+	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_DEADLINE=5", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=0.5")
 	progress := strings.Index(output, "sources done after 0 minutes; fetching:")
 	named := strings.Index(output, "hello 2.10-3: "+fx.srv.URL+path+", 5 bytes in")
 	deadline := strings.Index(output, "passed its deadline")
-	if progress < 0 || named < progress || deadline >= 0 && named > deadline {
-		t.Errorf("no progress line named the transfer in flight before the deadline:\n%s", output)
+	// ENDED BY ITS OWN DEADLINE, after a progress line had named the transfer.
+	if ok || deadline < 0 || progress < 0 || named < progress || named > deadline {
+		t.Errorf("no progress line named the transfer in flight before the deadline ended the run:\n%s", output)
 	}
 }
 
@@ -1128,33 +1171,56 @@ func TestABrokenChunkedAnswerIsAskedForAgain(t *testing.T) {
 	}
 }
 
-// A DESCRIPTION THAT IS NOT WHOLE IS ASKED FOR AGAIN, HOWEVER EXACT ITS FRAMING: a
-// signed .dsc that ends before its signature does, though its length was declared
-// exactly, and a 206 answering a request that asked for no range, are each a
-// failed attempt, and the fetch takes the whole .dsc and both its files.
+// A DESCRIPTION THAT IS NOT WHOLE IS ASKED FOR AGAIN, HOWEVER EXACT ITS FRAMING, AND
+// ONE THAT IS WHOLE IS TAKEN: a 206 of the whole unsigned description, a signed one
+// missing only its closing armor line, and a signed one cut at a checksum row after
+// a blank first line are each a failed attempt, and the fetch takes the whole .dsc
+// and both its files on the second; a whole signed one with CRLF line endings is
+// taken on the first. Each first answer declares its length exactly.
 func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 	t.Parallel()
 
-	for name, cut := range map[string]bool{"a signed .dsc cut at a line": true, "a 206": false} {
+	const armor = "-----BEGIN PGP SIGNATURE-----\n\niQIzBAEBCgAdFiEE\n-----END PGP SIGNATURE-----\n"
+	for name, tc := range map[string]struct {
+		first  func(unsigned, signed string) (int, string)
+		served func(unsigned, signed string) string
+		asked  int
+	}{
+		"a 206 of the whole description": {
+			first:  func(unsigned, _ string) (int, string) { return http.StatusPartialContent, unsigned },
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a signed .dsc missing its closing armor line": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.TrimSuffix(signed, "-----END PGP SIGNATURE-----\n")
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a signed .dsc after a blank line, cut at a row": {
+			first: func(_, signed string) (int, string) {
+				rows := strings.Index(signed, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				return http.StatusOK, "\n" + signed[:rows+strings.Index(signed[rows:], "\n")+1]
+			},
+			served: func(_, signed string) string { return signed },
+			asked:  2,
+		},
+		"a whole signed .dsc with CRLF endings": {
+			served: func(_, signed string) string { return strings.ReplaceAll(signed, "\n", "\r\n") },
+			asked:  1,
+		},
+	} {
 		fx := newSourceFixture(t)
 		dsc := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10-3.dsc"
 		fx.srv.mu.Lock()
-		body := fx.srv.files[dsc]
+		unsigned := fx.srv.files[dsc]
 		fx.srv.mu.Unlock()
-		signed := "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + body +
-			"-----BEGIN PGP SIGNATURE-----\n\niQIzBAEBCgAdFiEE\n-----END PGP SIGNATURE-----\n"
-		// THE 206 IS OF AN UNSIGNED .dsc, so only its status can say it is a part.
-		whole := body
-		if cut {
-			whole = signed
-		}
-		fx.srv.serve(dsc, whole)
-		rows := strings.Index(whole, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
-		first := rows + strings.Index(whole[rows:], "\n") + 1
-		if cut {
-			fx.srv.answerOnce(dsc, http.StatusOK, whole[:first])
-		} else {
-			fx.srv.answerOnce(dsc, http.StatusPartialContent, whole[:first])
+		signed := "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + unsigned + armor
+		fx.srv.serve(dsc, tc.served(unsigned, signed))
+		if tc.first != nil {
+			status, body := tc.first(unsigned, signed)
+			fx.srv.answerOnce(dsc, status, body)
 		}
 
 		out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
@@ -1168,8 +1234,12 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 				t.Errorf("%s: %s was not fetched: %v", name, file, err)
 			}
 		}
-		if asked := fx.srv.timesAsked(dsc); asked != 2 {
-			t.Errorf("%s: the .dsc was asked for %d times, want 2", name, asked)
+		if asked := fx.srv.timesAsked(dsc); asked != tc.asked {
+			t.Errorf("%s: the .dsc was asked for %d times, want %d", name, asked, tc.asked)
+		}
+		kept, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10-3.dsc"))
+		if err != nil || string(kept) != tc.served(unsigned, signed) {
+			t.Errorf("%s: the .dsc kept is not the whole one served (%v)", name, err)
 		}
 	}
 }

@@ -550,11 +550,17 @@ trial_completion() {
 		for sub in proc sys dev dev/pts run; do
 			mount --bind "/$sub" "$dir/merged/$sub"
 		done
+		# THE CREDENTIAL, AND ONLY IT, where the completer is told it is: it lives
+		# beside the token, on a mount nothing else bound here reaches.
+		if [ -n "$GITHUB_CREDENTIALS" ]; then
+			mkdir -p "$dir/merged$GITHUB_CREDENTIALS"
+			mount --bind "$GITHUB_CREDENTIALS" "$dir/merged$GITHUB_CREDENTIALS"
+		fi
 		rm -f "$report"
 
 		# THE INSTALLERS ASK GITHUB'S API TOO (geckodriver, CodeQL's bundle), on this
-		# builder's address: through the token's configuration on this builder's
-		# /run, which the copy has bound in, never through a file in the copy.
+		# builder's address: through the token's configuration, which the copy has
+		# bound in, never through a file in the copy.
 		trial_env=(PATH="$TRIAL_PATH" BILLET_COMPLETION_REPORT="$report")
 		[ -z "$GITHUB_CREDENTIALS" ] || trial_env+=(CURL_HOME="$GITHUB_CREDENTIALS")
 
@@ -720,7 +726,7 @@ unmount_rootfs() {
 on_signal() {
 	local signal="$1"
 
-	forget_github_credentials
+	forget_github_credentials || true
 	stop_runner_images
 	unmount_trial
 	unmount_rootfs
@@ -732,14 +738,14 @@ on_signal() {
 # GITHUB_CREDENTIALS is the directory holding the GitHub API token and the curl
 # configuration that sends it to api.github.com alone, or empty; the traps read it.
 GITHUB_CREDENTIALS=""
-# The tmpfs it is made on: the builder's /run, a variable so a test can stand one up.
-GITHUB_CREDENTIALS_RUN=/run
 
-# prepare_github_credentials writes the token into GITHUB_CREDENTIALS, on this
-# builder's /run, proved a tmpfs: the runner copies it into the booted image's own
-# /run for the template, and the trial completion's chroot sees this /run bound
-# in, so neither writes it into the image or its trial copy. No token is a build
-# that asks GitHub's API anonymously, and says so.
+# prepare_github_credentials copies the token into GITHUB_CREDENTIALS, a fresh
+# directory beside the token file, on the tmpfs its giver keeps it on, proved one:
+# so whoever made that tmpfs ends every copy by unmounting it (the workflow does,
+# whatever the build did), and nothing else a chroot of the image is given holds
+# one. The runner copies it into the booted image's own /run for the template, and
+# the trial completion binds this directory alone into its copy. No token is a
+# build that asks GitHub's API anonymously, and says so.
 prepare_github_credentials() {
 	if [ -z "$GITHUB_API_TOKEN_FILE" ]; then
 		echo "no BILLET_GITHUB_API_TOKEN_FILE: the template and the trial completion ask GitHub's API anonymously, 60 times an hour per address"
@@ -757,18 +763,23 @@ prepare_github_credentials() {
 		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which is not a regular file of a token's size" >&2
 		return 1
 	fi
-	local fs
-	if ! fs=$(stat -f -c %T -- "$GITHUB_CREDENTIALS_RUN"); then
-		echo "could not tell what filesystem $GITHUB_CREDENTIALS_RUN is on, so the GitHub API token is not written there" >&2
+	local parent fs
+	if ! parent=$(dirname -- "$GITHUB_API_TOKEN_FILE") || [ -z "$parent" ]; then
+		echo "could not tell which directory holds $GITHUB_API_TOKEN_FILE" >&2
+		return 1
+	fi
+	if ! fs=$(stat -f -c %T -- "$parent"); then
+		echo "could not tell what filesystem $parent is on, so the GitHub API token is not copied there" >&2
 		return 1
 	fi
 	if [ "$fs" != tmpfs ]; then
-		echo "$GITHUB_CREDENTIALS_RUN is on ${fs:-an unnamed filesystem}, not a tmpfs; refusing to write the GitHub API token to this builder's disk" >&2
+		echo "$parent, which holds the GitHub API token, is on ${fs:-an unnamed filesystem}, not a tmpfs; refusing to write copies of it to a disk" >&2
 		return 1
 	fi
-	GITHUB_CREDENTIALS=$(mktemp -d "$GITHUB_CREDENTIALS_RUN/billet-guest-github.XXXXXX") || return 1
-	# COPIED, NEVER READ INTO THE SHELL: an expansion is what xtrace prints.
-	(umask 077 && cp -- "$GITHUB_API_TOKEN_FILE" "$GITHUB_CREDENTIALS/token" &&
+	GITHUB_CREDENTIALS=$(mktemp -d "$parent/build.XXXXXX") || return 1
+	# COPIED, NEVER READ INTO THE SHELL (an expansion is what xtrace prints), and no
+	# more than a token's size of it whatever the file became since it was measured.
+	(umask 077 && head -c 4098 -- "$GITHUB_API_TOKEN_FILE" >"$GITHUB_CREDENTIALS/token" &&
 		chmod 0600 "$GITHUB_CREDENTIALS/token") || return 1
 	"$SCRIPT_DIR/github-api-credentials.sh" "$GITHUB_CREDENTIALS/token" "$GITHUB_CREDENTIALS" "$GITHUB_CREDENTIALS"
 }
@@ -777,11 +788,9 @@ prepare_github_credentials() {
 # left asks GitHub's API, and from the traps.
 forget_github_credentials() {
 	[ -n "$GITHUB_CREDENTIALS" ] || return 0
-	# NEVER THE END OF A TRAP: errexit holds in one, and what follows this in the
-	# traps stops the machine and unmounts the image.
 	if ! rm -rf -- "$GITHUB_CREDENTIALS"; then
 		echo "could not remove the GitHub API credential at $GITHUB_CREDENTIALS" >&2
-		return 0
+		return 1
 	fi
 	GITHUB_CREDENTIALS=""
 }
@@ -842,7 +851,7 @@ unmount_under() {
 # completion mounts the finished image, never the rootfs, after both.
 # THE TOKEN GOES FIRST: errexit holds in a trap, so a stop or an unmount that fails
 # ends it, and whatever came after would be left behind.
-trap 'forget_github_credentials; stop_runner_images; unmount_trial; unmount_rootfs' EXIT
+trap 'forget_github_credentials || true; stop_runner_images; unmount_trial; unmount_rootfs' EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
@@ -2918,8 +2927,9 @@ NET
 		trial_completion "$img"
 	fi
 
-	# NOTHING AFTER THE TRIAL ASKS GITHUB'S API.
-	forget_github_credentials
+	# NOTHING AFTER THE TRIAL ASKS GITHUB'S API, and nothing is published while a copy
+	# of the token remains: a publication replaces the trap that would retry this.
+	forget_github_credentials || exit 1
 
 	# WHAT WAS ACTUALLY BUILT, WRITTEN WHERE SOMETHING ELSE CAN READ IT.
 	#

@@ -108,6 +108,15 @@ esac
 
 github_token_file=${BILLET_RI_GITHUB_TOKEN_FILE:-}
 github_parent=${BILLET_RI_GITHUB_DIR:-/run/billet-ri}
+# A NAME THE TARGET'S ANSWER CAN CARRY WHOLE: what is made under it is recognised
+# by its name, a line of that answer.
+case "$github_parent" in
+/*) ;;
+*) fail "BILLET_RI_GITHUB_DIR is '$github_parent', which is not an absolute path" ;;
+esac
+case "$github_parent" in
+*[!A-Za-z0-9/._-]*) fail "BILLET_RI_GITHUB_DIR holds a character the target's answer could not carry" ;;
+esac
 # THE CREDENTIAL'S OWN DIRECTORY, made fresh in the target and named here once it
 # is: only what this run made is ever removed.
 github_dir=""
@@ -254,7 +263,12 @@ prepare_github_api_credentials() {
 		echo "no GitHub API token was given: the template asks GitHub's API anonymously, 60 times an hour per address"
 		return 0
 	fi
-	local made status first fs answer code body verdict limit remaining reset value
+	local made status first fs parent answer code body verdict limit remaining reset value
+	# ONCE: a second would make a second directory, and only one is ever removed.
+	if [ -n "$github_staged" ]; then
+		echo "the GitHub API credential is already staged; it is prepared once, on the plan's first step" >&2
+		return 1
+	fi
 	# A FRESH DIRECTORY, ITS NAME AND THEN ITS FILESYSTEM, from one command: the
 	# directory is this run's from the moment its name is printed, even when what
 	# follows fails, so the exit removes it whatever is said of it next, and
@@ -264,8 +278,9 @@ prepare_github_api_credentials() {
 		stat -f -c %T -- "$d"' sh "$github_parent") || status=$?
 	first=${made%%$'\n'*}
 	case "$first" in
-	"$github_parent"/github.*/*) ;;
-	"$github_parent"/github.?*)
+	# EXACTLY WHAT mktemp MAKES OF github.XXXXXX, so a name cut short in the answer
+	# is no name, and nothing shorter beside it is ever taken for this run's.
+	"$github_parent"/github.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9])
 		github_dir=$first
 		github_staged=1
 		;;
@@ -285,7 +300,8 @@ prepare_github_api_credentials() {
 	fi
 	# STAGED BESIDE THE TOKEN, on the tmpfs its giver keeps it on: this machine's
 	# /tmp may be a disk, which would keep what was removed from it.
-	if ! github_stage=$(mktemp -d "$(dirname -- "$github_token_file")/runner.XXXXXX"); then
+	if ! parent=$(dirname -- "$github_token_file") || [ -z "$parent" ] ||
+		! github_stage=$(mktemp -d "$parent/runner.XXXXXX"); then
 		echo "could not make a directory beside the token file to stage its configuration in" >&2
 		return 1
 	fi
@@ -312,10 +328,11 @@ prepare_github_api_credentials() {
 	# JUDGED IN jq, where any number compares: the shell's test errs on one too large,
 	# and an error in a condition reads as false. AN ANONYMOUS CALLER'S LIMIT IS 60,
 	# so an answer of that is a token curl did not send.
-	verdict=$(jq -r '.resources.core as $c
-		| if ($c.limit | type) != "number" then "unknown"
+	# ONE DOCUMENT, slurped: a stream of two would be judged by its first.
+	verdict=$(jq -rs 'if length != 1 then "unknown" else .[0].resources.core as $c
+		| if ($c.limit | type) != "number" or ($c.limit | floor) != $c.limit then "unknown"
 		elif $c.limit <= 60 then "anonymous \($c.limit)"
-		else "sent \($c.limit) \($c.remaining) \($c.reset)" end' <<<"$body" 2>/dev/null) || verdict=unknown
+		else "sent \($c.limit) \($c.remaining) \($c.reset)" end end' <<<"$body" 2>/dev/null) || verdict=unknown
 	read -r verdict limit remaining reset <<<"$verdict"
 	# WHAT IS PRINTED IS DIGITS, or a question mark: the answer is GitHub's text.
 	for value in limit remaining reset; do
@@ -335,6 +352,18 @@ prepare_github_api_credentials() {
 		;;
 	esac
 	echo "GitHub's API answers the template with the token given: $limit an hour, $remaining left, resetting at $reset"
+}
+
+# environment_digest prints cksum's answer for the target's /etc/environment, and
+# fails on an answer that is not one: two empty answers would compare equal and
+# prove nothing.
+environment_digest() {
+	local digest
+	digest=$(target exec cksum /etc/environment) || return 1
+	case "$digest" in
+	[0-9]*' '[0-9]*) printf '%s\n' "$digest" ;;
+	*) return 1 ;;
+	esac
 }
 
 # forget_github_credentials removes the credential from the target, before the
@@ -745,7 +774,7 @@ while IFS= read -r step <&3; do
 		attempt=1
 		baseline=""
 		if [ "$attempts" -gt 1 ]; then
-			baseline=$(target exec cksum /etc/environment) ||
+			baseline=$(environment_digest) ||
 				fail "step $n $id: could not read /etc/environment before an attempt it may retry"
 		fi
 		while :; do
@@ -755,13 +784,13 @@ while IFS= read -r step <&3; do
 			[ "$attempts" -gt 1 ] || fail "step $n $id failed with status $status"
 			[ "$attempt" -lt "$attempts" ] ||
 				fail "step $n $id failed with status $status on each of its $attempts attempts"
-			now=$(target exec cksum /etc/environment) ||
+			now=$(environment_digest) ||
 				fail "step $n $id failed with status $status, and /etc/environment could not be read to tell whether a retry starts where it did"
 			[ "$now" = "$baseline" ] ||
 				fail "step $n $id failed with status $status after changing /etc/environment, so a retry would not start where this attempt did"
 			echo "step $n $id failed with status $status on attempt $attempt of $attempts; retrying"
 			sleep "$retry_wait"
-			now=$(target exec cksum /etc/environment) ||
+			now=$(environment_digest) ||
 				fail "step $n $id: /etc/environment could not be read before its retry"
 			[ "$now" = "$baseline" ] ||
 				fail "step $n $id: /etc/environment changed while its retry waited, so an attempt may still be running"

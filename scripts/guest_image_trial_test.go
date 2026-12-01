@@ -41,7 +41,7 @@ func newTrialFixture(t *testing.T) trialFixture {
 	for file, body := range map[string]string{
 		// A TARGET ALREADY MOUNTED IS REFUSED, so a copy left mounted under the next
 		// one is seen rather than stacked over.
-		"mount":   "#!/bin/sh\nfor last; do :; done\ngrep -qxF -- \"$last\" " + fx.mounts + " 2>/dev/null && { echo \"already mounted: $last\" >&2; exit 32; }\necho \"$last\" >>" + fx.mounts + "\n",
+		"mount":   "#!/bin/sh\nfor last; do :; done\necho \"$last\" >>" + dir + "/mount.log\ngrep -qxF -- \"$last\" " + fx.mounts + " 2>/dev/null && { echo \"already mounted: $last\" >&2; exit 32; }\necho \"$last\" >>" + fx.mounts + "\n",
 		"umount":  "#!/bin/sh\nfor target; do :; done\n[ -e " + dir + "/stuck ] && grep -qxF -- \"$target\" " + dir + "/stuck && exit 1\ngrep -vxF -- \"$target\" " + fx.mounts + " >" + fx.mounts + ".new || true\nmv " + fx.mounts + ".new " + fx.mounts + "\n",
 		"findmnt": "#!/bin/sh\ncat " + fx.mounts + " 2>/dev/null || true\n",
 		"df":      "#!/bin/sh\necho Used\ncat " + fx.used + "\n",
@@ -152,17 +152,27 @@ func TestATrialCompletionMeasuresEachComponentOnItsOwnCopy(t *testing.T) {
 }
 
 // THE TRIAL'S INSTALLERS ASK GITHUB'S API WITH THE BUILD'S TOKEN, WHEN IT HAS ONE
-// (#993): each completer is handed CURL_HOME naming the credential directory on
-// the builder's /run, which the copy has bound in; a build without one hands
+// (#993): the credential directory, beside the token and on no path the copy is
+// otherwise given, is bound into each copy where the completer is told it is, and
+// the completer is handed CURL_HOME naming it; a build without one binds and hands
 // nothing, and every installer asks anonymously, as before.
 func TestATrialCompletionHandsTheGitHubCredentialToItsInstallers(t *testing.T) {
 	t.Parallel()
 
-	for _, credentials := range []string{"/run/billet-guest-github.abc123", ""} {
+	for _, credentials := range []string{"/var/lib/billet-guest-api-token.x1y2z3/build.abc123", ""} {
 		fx := newTrialFixture(t)
 		fx.env = []string{"BILLET_TEST_CREDENTIALS=" + credentials}
 		if out, err := fx.run(t); err != nil {
 			t.Fatalf("the trial failed: %v\n%s", err, out)
+		}
+		mounts, err := os.ReadFile(filepath.Join(fx.dir, "mount.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound := strings.Count(string(mounts), filepath.Join(fx.dir, "work", "trial", "merged")+credentials+"\n")
+		if credentials != "" && bound != 2 || credentials == "" && strings.Contains(string(mounts), "billet-guest-api-token") {
+			t.Errorf("with credentials %q, the credential directory was bound into %d copies, want one each:\n%s",
+				credentials, bound, mounts)
 		}
 		want := credentials
 		if want == "" {

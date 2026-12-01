@@ -37,6 +37,7 @@ Environment, for tests only:
   BILLET_SOURCES_DEADLINE    5400 (seconds for the whole fetch)
   BILLET_SOURCES_TIMEOUT     60 (seconds for one socket operation)
   BILLET_SOURCES_PROGRESS    300 (seconds between progress lines)
+  BILLET_SOURCES_GRACE       60 (seconds past the deadline before the hard stop)
   BILLET_SOURCES_LAUNCHPAD   https://launchpad.net
   BILLET_SOURCES_PGDG        https://apt-archive.postgresql.org/pub/repos/apt
   BILLET_SOURCES_ADOPTIUM    https://github.com
@@ -51,6 +52,7 @@ import http.client
 import os
 import re
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -80,6 +82,7 @@ ATTEMPTS = 5
 DEADLINE = float(os.environ.get("BILLET_SOURCES_DEADLINE", "5400"))
 TIMEOUT = float(os.environ.get("BILLET_SOURCES_TIMEOUT", "60"))
 PROGRESS = float(os.environ.get("BILLET_SOURCES_PROGRESS", "300"))
+GRACE = int(os.environ.get("BILLET_SOURCES_GRACE", "60"))
 
 
 class Failure(Exception):
@@ -144,14 +147,17 @@ def retried(url, read):
     raise Failure(f"{url}: no answer")
 
 
-def whole_body(r):
-    """Refuse a body that is not the whole of what was asked for: an answer other
-    than 200 (a 206 is a part, however exact its length), or one that ended before
-    the length it declared, since read1 answers with an empty read at the end of
-    what arrived where read would have refused. A .dsc cut between its checksum rows
-    still parses, naming fewer files."""
+def whole_answer(r):
+    """Refuse, before any of its body is read, an answer other than 200: a 206 is a
+    part, however exact its length."""
     if r.status != 200:
         raise ConnectionError(f"answered {r.status}, not the whole file")
+
+
+def whole_body(r):
+    """Refuse a body that ended before the length it declared: read1 answers with an
+    empty read at the end of what arrived, where read would have refused, and a .dsc
+    cut between its checksum rows still parses, naming fewer files."""
     if r.length:
         raise ConnectionError(f"the answer ended {r.length} bytes short of its declared length")
 
@@ -161,6 +167,7 @@ def get(url, complete=None):
     COMPLETE, when given, says it is whole."""
 
     def whole(r):
+        whole_answer(r)
         body = bytearray()
         while chunk := r.read1(1 << 16):
             body += chunk
@@ -175,10 +182,15 @@ def get(url, complete=None):
 
 def signed_whole(body):
     """A .dsc signed in line is whole only through its signature's end: Launchpad's
-    are (measured 2026-11-30, hello 2.10-3), and a cut one parses all the same."""
-    if body.startswith(b"-----BEGIN PGP SIGNED MESSAGE-----"):
-        return b"-----END PGP SIGNATURE-----" in body
-    return True
+    are (measured 2026-11-30, hello 2.10-3), and a cut one parses all the same.
+    Judged by whole lines, whatever their endings and blank lines around them: one
+    is signed when any line opens a signed message, and whole only when its last
+    line ends a signature that a line before it opened."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if b"-----BEGIN PGP SIGNED MESSAGE-----" not in lines:
+        return True
+    return (len(lines) >= 2 and lines[-1] == b"-----END PGP SIGNATURE-----"
+            and b"-----BEGIN PGP SIGNATURE-----" in lines[:-1])
 
 
 def save(directory, name, url, sha256, size=None):
@@ -189,6 +201,7 @@ def save(directory, name, url, sha256, size=None):
     path = os.path.join(directory, name)
 
     def stream(r):
+        whole_answer(r)
         digest, length = hashlib.sha256(), 0
         with open(path + ".part", "wb") as f:
             # read1, WHICH ANSWERS WITH WHAT HAS ARRIVED: read waits for its whole
@@ -368,6 +381,11 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
 
     failures, fetched = [], []
+    # A HARD STOP NOTHING CAN HOLD, a minute past the deadline: the watch below
+    # prints before it exits, and a print into a pipe nobody drains blocks, where a
+    # signal still ends the process.
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(1))
+    signal.alarm(int(DEADLINE) + GRACE)
     # NO `with`: leaving one joins every worker, and a worker blocked on a socket
     # would hold the deadline's exit for as long as it is blocked.
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
@@ -411,6 +429,8 @@ def main(argv):
             # the deadline's watch, and the exit would then wait on the other workers.
             except Exception as e:  # noqa: BLE001
                 failures.append(f"{'linux' if source == 'guest-kernel' else source} {version}: {e}")
+    # THE NETWORK IS DONE: what follows reads only the disk.
+    signal.alarm(0)
     pool.shutdown(wait=False)
     if failures:
         for failure in sorted(failures):

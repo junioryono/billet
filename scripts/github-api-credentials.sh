@@ -67,7 +67,8 @@ if [ ! -f "$token_file" ] || ! size=$(wc -c <"$token_file") || [ "$size" -gt 409
 fi
 # NEVER EXPORTED, whatever the caller exported under the same name.
 declare +x token
-token=$(cat -- "$token_file") || fail "cannot read the token file"
+# NO MORE THAN A TOKEN'S SIZE, whatever the file became since it was measured.
+token=$(head -c 4098 -- "$token_file") || fail "cannot read the token file"
 # NEVER QUOTED: what is wrong with it is said by its length and its alphabet alone.
 case "$token" in
 '') fail "the token file is empty" ;;

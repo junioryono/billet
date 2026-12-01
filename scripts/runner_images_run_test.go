@@ -45,15 +45,27 @@ exec)
 				echo '#!/bin/sh'
 				echo 'for last; do :; done'
 				echo 'echo "$last" >>"$BILLET_TEST_ROOT/stat.args"'
+				echo '[ -d "$last" ] || { echo "stat: $last: no such directory" >&2; exit 1; }'
 				echo '[ "${BILLET_TEST_RUN_FS-tmpfs}" != fail ] || exit 1'
 				echo 'echo "${BILLET_TEST_RUN_FS-tmpfs}"'
 			} >"$bin/stat"
 			chmod 0755 "$bin/stat"
-			PATH=$bin:$PATH exec "$@"
+			# BILLET_TEST_CUT_NAME cuts the answer to that many bytes, as a driver that
+			# lost the rest of it would.
+			[ -n "${BILLET_TEST_CUT_NAME:-}" ] || PATH=$bin:$PATH exec "$@"
+			status=0
+			out=$(PATH=$bin:$PATH "$@") || status=$?
+			printf '%s' "$out" | head -c "$BILLET_TEST_CUT_NAME"
+			exit "$status"
 			;;
 		esac
 	fi
-	if [ "$1" = cksum ] && [ "$2" = /etc/environment ]; then exec cksum <"$BILLET_TEST_ROOT/etc/environment"; fi
+	if [ "$1" = cksum ] && [ "$2" = /etc/environment ]; then
+		# BILLET_TEST_CKSUM=empty answers success with nothing, as a driver that lost
+		# the answer would.
+		[ "${BILLET_TEST_CKSUM:-}" != empty ] || exit 0
+		exec cksum <"$BILLET_TEST_ROOT/etc/environment"
+	fi
 	if [ "$1" = rm ]; then
 		case "$4" in "$BILLET_TEST_ROOT"/*) exec rm -rf -- "$4" ;; esac
 	fi

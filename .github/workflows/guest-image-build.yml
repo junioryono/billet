@@ -240,25 +240,35 @@ jobs:
       # is this job's own, `contents: read` on a public repository, so it reads only
       # public data, at 1,000 requests an hour for the repository.
       #
-      # A FILE ON A tmpfs OF ITS OWN, ROOT'S ALONE, AND NO ENVIRONMENT BUT THIS STEP'S:
-      # the build is handed its path, never the token, so a release tree from before
-      # #993, which ignores the path, never reads it and asks anonymously as it always
-      # did. Its own mount, outside /run and /dev, which the trial completion binds
-      # into a chroot of the image, and a tmpfs by construction, proved before a byte
-      # is written. Written through stdin, so the token is in no argv; GitHub masks it
-      # in this log.
+      # A FILE ON A tmpfs OF THIS JOB'S OWN, ROOT'S ALONE, AND NO ENVIRONMENT BUT THIS
+      # SHELL'S: the build is handed its path, never the token, so a release tree from
+      # before #993, which ignores the path, never reads it and asks anonymously as it
+      # always did. Every copy the build and the template's runner make lives beside
+      # it, on the same mount, which nothing binds into a chroot of the image, so
+      # unmounting it ends them all. A tmpfs proved before a byte is written; written
+      # through stdin, so the token is in no argv; GitHub masks it in this log. A
+      # builder that cannot mount one builds anonymously, as before, and says so.
       - name: Hand the build GitHub's API token
         run: |
           set -euo pipefail
+          # THIS SHELL'S ALONE: nothing it runs inherits the token.
+          export -n API_TOKEN
 
-          sudo install -d -m 0700 /var/lib/billet-guest-api-token
-          sudo mount -t tmpfs -o size=64k,mode=0700 billet-guest-api-token /var/lib/billet-guest-api-token
-          if [ "$(stat -f -c %T /var/lib/billet-guest-api-token)" != tmpfs ]; then
-            echo "/var/lib/billet-guest-api-token is not a tmpfs; refusing to write the token there" >&2
+          dir=$(sudo mktemp -d /var/lib/billet-guest-api-token.XXXXXX)
+          # NAMED TO THE CLEANUP BEFORE ANYTHING IS MOUNTED ON IT, so what this step
+          # made is removed whatever happens next, and nothing else ever is.
+          echo "BILLET_GITHUB_API_TOKEN_DIR=$dir" >>"$GITHUB_ENV"
+          if ! sudo mount -t tmpfs -o size=1m,mode=0700 billet-guest-api-token "$dir"; then
+            echo "::warning::could not mount a tmpfs for GitHub's API token; the template asks GitHub's API anonymously"
+            exit 0
+          fi
+          fs=$(stat -f -c %T "$dir")
+          if [ "$fs" != tmpfs ]; then
+            echo "$dir is on $fs, not a tmpfs; refusing to write GitHub's API token there" >&2
             exit 1
           fi
-          printf '%s\n' "$API_TOKEN" |
-            sudo sh -c 'umask 077 && cat >/var/lib/billet-guest-api-token/token'
+          printf '%s\n' "$API_TOKEN" | sudo sh -c 'umask 077 && cat >"$1/token"' sh "$dir"
+          echo "BILLET_GITHUB_API_TOKEN_FILE=$dir/token" >>"$GITHUB_ENV"
         env:
           API_TOKEN: ${{ github.token }}
 
@@ -270,16 +280,25 @@ jobs:
             scripts/build-guest-image.sh
         env:
           RUNNER_VERSION: ${{ inputs.runner_version }}
-          BILLET_GITHUB_API_TOKEN_FILE: /var/lib/billet-guest-api-token/token
 
-      # WHATEVER THE BUILD DID, the token leaves the builder with this step: the
-      # mount and what is on it, and the build's own copy on /run, which a build
-      # killed before its traps ran leaves behind.
+      # WHATEVER THE BUILD DID, the token leaves the builder with this step: the mount
+      # this job made, and with it every copy beside the token, unmounted for as long
+      # as it is still one, and then its directory. Nothing this job did not make.
       - name: Remove the GitHub API token
         if: always()
         run: |
-          sudo umount /var/lib/billet-guest-api-token 2>/dev/null || true
-          sudo rm -rf /var/lib/billet-guest-api-token /run/billet-guest-github.*
+          set -euo pipefail
+
+          dir=${BILLET_GITHUB_API_TOKEN_DIR:-}
+          [ -n "$dir" ] || exit 0
+          while mountpoint -q "$dir"; do
+            sudo umount "$dir" || break
+          done
+          if mountpoint -q "$dir"; then
+            echo "could not unmount $dir, which holds GitHub's API token" >&2
+            exit 1
+          fi
+          sudo rmdir "$dir"
 
       # COMPRESSED AFTER THE BUILD, NOT DURING. The digest a consumer checks is of
       # the published bytes, so the compressed file is the artifact and its hash is
