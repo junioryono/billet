@@ -564,7 +564,7 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return tokenAnswer{}, fmt.Errorf("reach %s: %w", origin, err)
+		return tokenAnswer{}, unreached(origin, err, req.Header)
 	}
 
 	var d deviceAnswer
@@ -723,11 +723,11 @@ func (c *client) revoke(ctx context.Context) error {
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return unreached(c.creds.Server, err, nil)
+		return unreached(c.creds.Server, err, req.Header, token.Reveal())
 	}
 	// BILLET'S EDGE ANSWERS A REVOCATION WITH AN EMPTY 200: a page a proxy served
-	// with a 200 is no word that the grant ended.
-	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+	// with a 200, blank or not, is no word that the grant ended, and one byte says so.
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 1))
 	_ = resp.Body.Close()
 
 	switch {
@@ -735,7 +735,7 @@ func (c *client) revoke(ctx context.Context) error {
 		return errBehindAccess
 	case resp.StatusCode != http.StatusOK:
 		return fmt.Errorf("it answered %d", resp.StatusCode)
-	case readErr != nil || strings.TrimSpace(string(raw)) != "":
+	case readErr != nil || len(raw) != 0:
 		return errors.New("it answered with a page that is not the control plane's")
 	}
 

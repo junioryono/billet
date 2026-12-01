@@ -172,7 +172,7 @@ func discover(ctx context.Context, hc *http.Client, access *accessCredential, se
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return metadata{}, fmt.Errorf("reach %s: %w", server, err)
+		return metadata{}, unreached(server, err, req.Header)
 	}
 	defer resp.Body.Close()
 
@@ -269,7 +269,8 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return tokenAnswer{}, fmt.Errorf("reach %s: %w", server, err)
+		return tokenAnswer{}, unreached(server, err, req.Header, form.Get("refresh_token"), form.Get("code"),
+			form.Get("code_verifier"), form.Get("device_code"))
 	}
 	defer resp.Body.Close()
 
@@ -428,9 +429,13 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 		return errBehindAccess
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxAnswer+1))
 	if err != nil {
 		return fmt.Errorf("read %s's answer: %w", c.creds.Server, err)
+	}
+	if len(raw) > maxAnswer {
+		return fmt.Errorf("%s's answer exceeds %d bytes; whether anything was recorded is not known", c.creds.Server,
+			maxAnswer)
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -486,13 +491,18 @@ func refusalFrom(status int, raw []byte, sent http.Header) error {
 
 // echoes says words repeat a credential the request carried: its bearer or an
 // Access credential.
-func echoes(words string, sent http.Header) bool {
+func echoes(words string, sent http.Header, body ...string) bool {
 	for _, name := range []string{"Authorization", "Cf-Access-Token", "Cf-Access-Client-Secret"} {
 		for _, v := range sent.Values(name) {
 			v = strings.TrimPrefix(v, "Bearer ")
 			if v != "" && strings.Contains(words, v) {
 				return true
 			}
+		}
+	}
+	for _, v := range body {
+		if v != "" && strings.Contains(words, v) {
+			return true
 		}
 	}
 
@@ -502,8 +512,8 @@ func echoes(words string, sent http.Header) bool {
 // unreached is a request that got no answer, its error shown unless it repeats a
 // credential the request carried (a malformed redirect's address, a handshake's
 // key), when only that it failed is.
-func unreached(server string, err error, sent http.Header) error {
-	if echoes(err.Error(), sent) {
+func unreached(server string, err error, sent http.Header, body ...string) error {
+	if echoes(err.Error(), sent, body...) {
 		return fmt.Errorf("reach %s: the connection failed", server)
 	}
 

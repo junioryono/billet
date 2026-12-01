@@ -263,7 +263,7 @@ type ReadOps interface {
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
 	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
-	// The edge's tokens (migration 90).
+	// The edge's tokens (migration 92).
 	ReadEdgeToken(ctx context.Context, tokenID string) (ledgerdb.ReadEdgeTokenRow, error)
 	ReadEdgeTokenByAccess(ctx context.Context, accessHash string) (ledgerdb.ReadEdgeTokenByAccessRow, error)
 	ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string) (ledgerdb.ReadEdgeTokenByRefreshRow, error)

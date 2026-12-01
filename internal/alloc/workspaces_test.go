@@ -38,7 +38,7 @@ func newWorkspaceAllocator(t *testing.T, opts ...Option) (*Allocator, int64) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 	epoch, err := a.RegisterNode(t.Context(), reg)
@@ -283,7 +283,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// says nothing now.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 		if _, err := a.RegisterNode(t.Context(), reg); err != nil {
@@ -306,7 +306,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
 
 		next, err := a.RegisterNode(t.Context(), reg)
@@ -338,7 +338,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// THE HOST HOLDING THE COPY NO LONGER RUNS WORKSPACES.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
 
 		if _, err := a.RegisterNode(ctx, reg); err != nil {
@@ -347,7 +347,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		other := testRegistration("ws-other", config.ProviderFirecracker)
 		other.VCPU, other.Memory = 8, 16*config.GiB
-		other.WireMax, other.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		other.WireMax, other.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
 
 		otherEpoch, err := a.RegisterNode(ctx, other)
@@ -418,7 +418,7 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 	// THE HOST RESTARTS: its fingerprint was asked under the registration before.
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 	next, err := a.RegisterNode(ctx, reg)
@@ -1000,6 +1000,85 @@ func TestADestroyRecordedMidStartSurvivesTheStart(t *testing.T) {
 	if got := wsOf(t, a, ws.ID); got.State != workspace.StateRunning || got.Request != workspace.RequestDestroy {
 		t.Fatalf("finishing the start left the workspace %s with request %q, want running with the destroy kept",
 			got.State, got.Request)
+	}
+}
+
+// A WORKSPACE IS PLACED ONLY ON A HOST THAT READS ITS NETWORK: one registered between
+// the workspace wire and the network's would start it with no list, so it is no
+// candidate, while the same host at the network's wire is.
+func TestAWorkspaceIsPlacedOnlyWhereItsNetworkIsRead(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	at := func(wire int) {
+		t.Helper()
+
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = wire, wire
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+		e, err := a.RegisterNode(ctx, reg)
+		if err != nil {
+			t.Fatalf("RegisterNode at %d: %v", wire, err)
+		}
+
+		if err := a.RecordNodeFingerprint(ctx, wsHost, e, wsImage, wsFingerprint); err != nil {
+			t.Fatalf("RecordNodeFingerprint: %v", err)
+		}
+	}
+
+	req := CreateRequest{
+		Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, RepositoryID: 7777,
+		Repository: "acme/test", Name: "networked", GoldenID: g.ID, CreatedBy: "test",
+	}
+
+	at(WorkspacesWireVersion)
+
+	if _, _, err := a.CreateWorkspace(ctx, req); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("a create on a host below the network's wire answered %v, want ErrNoCapacity", err)
+	}
+
+	at(WorkspaceNetworkWireVersion)
+
+	if _, _, err := a.CreateWorkspace(ctx, req); err != nil {
+		t.Fatalf("a create on a host at the network's wire answered %v", err)
+	}
+}
+
+// A WORKSPACE IS RECORDED WITH ITS NETWORK, which reads back as it was asked; one a node
+// could not apply is refused before anything is placed. (A fork records its source's:
+// TestAForkIsRecordedOnlyForTheSourcesProvedOwner.)
+func TestAWorkspaceIsRecordedWithItsNetwork(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	req := CreateRequest{
+		Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, RepositoryID: 7777,
+		Repository: "acme/test", Name: "listed", GoldenID: g.ID, CreatedBy: "test",
+		Network: workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}},
+	}
+
+	ws, _, err := a.CreateWorkspace(ctx, req)
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	got, err := workspace.ParseNetwork(wsOf(t, a, ws.ID).Network)
+	if err != nil || len(got.Allow) != 1 || got.Allow[0] != "registry.npmjs.org" || len(got.PreviewPorts) != 1 ||
+		got.PreviewPorts[0] != 3000 {
+		t.Fatalf("the recorded network reads %+v, %v", got, err)
+	}
+
+	bad := req
+	bad.Name, bad.Network = "unreadable", workspace.Network{Allow: []string{"not a name!"}}
+
+	if _, _, err := a.CreateWorkspace(ctx, bad); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("a create with a list no node could apply answered %v, want ErrWorkspaceRefused", err)
 	}
 }
 

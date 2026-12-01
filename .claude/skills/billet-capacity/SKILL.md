@@ -83,6 +83,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A generation is eligible only once its source is proved gone, and runs at most once: a claim is never undone.**
 - **A golden's evidence is accepted only from the node process that took its build, and it is published only once its builder is proved gone.**
 - **A workspace is its owner's by GitHub's id, and what grants new access is proved again (#517, ADR-041).**
+- **A workspace's network is recorded on it, within the configured one, and no VMM of it starts without it (#976).**
+- **A failed workspace start is answered nothing started only on the checkout's proof that no guest was ever given it (#976).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

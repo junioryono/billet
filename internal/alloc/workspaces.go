@@ -108,6 +108,10 @@ type CreateRequest struct {
 	ForkedFrom string
 	View       string
 	Branch     string
+	// Network is the workspace's egress list and preview ports, recorded with it and
+	// carried to every node that runs it; the caller resolved it against the
+	// configured one.
+	Network workspace.Network
 }
 
 // CreateWorkspace places and charges a workspace's first compute and records the
@@ -136,6 +140,10 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 
 	if err := workspace.CheckID(req.GoldenID); err != nil {
 		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: the golden: %w", ErrWorkspaceRefused, err)
+	}
+
+	if err := req.Network.Check(); err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
 	}
 
 	var ws workspace.Workspace
@@ -232,8 +240,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
-					(golden.Shared || present[n.name])
+				return c.runs && n.wire >= WorkspaceNetworkWireVersion && n.provider == golden.Provider &&
+					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name])
 			})
 		if err != nil {
 			return err
@@ -257,10 +265,15 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		now := ts(a.now())
 
+		network, err := req.Network.Encode()
+		if err != nil {
+			return err
+		}
+
 		ws = workspace.Workspace{
 			ID: wsID, Owner: req.Owner, Organisation: req.Organisation, OwnerID: req.OwnerID,
 			OrganisationID: req.OrganisationID, Repository: req.Repository, RepositoryID: req.RepositoryID,
-			Name: req.Name, GoldenID: golden.ID, Volume: workspace.VolumeName(wsID),
+			Name: req.Name, GoldenID: golden.ID, Volume: workspace.VolumeName(wsID), Network: network,
 			VolumeHolder: computeID, State: workspace.StateCreating, CurrentCompute: computeID,
 			ForkedFrom: req.ForkedFrom, ForkView: req.View, Branch: req.Branch,
 			CreatedBy: req.CreatedBy, CreatedAt: now, UpdatedAt: now,
@@ -272,6 +285,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			State: string(ws.State), CurrentCompute: ws.CurrentCompute, ForkedFrom: ws.ForkedFrom,
 			ForkView: ws.ForkView, Branch: ws.Branch, CreatedBy: ws.CreatedBy, CreatedAt: now, UpdatedAt: now,
 			OwnerID: ws.OwnerID, OrganisationID: ws.OrganisationID, RepositoryID: ws.RepositoryID,
+			Network: ws.Network,
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s: %w", ws.Name, err)
 		}
@@ -362,6 +376,13 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 				proved.Repository)
 		}
 
+		// A FORK REACHES WHAT ITS SOURCE DOES, AND NO MORE: its network is the source's,
+		// and a source recorded with none has nothing a fork could be given.
+		network, err := workspace.ParseNetwork(source.Network)
+		if err != nil {
+			return fmt.Errorf("%w: workspace %s: %w", ErrWorkspaceRefused, source.ID, err)
+		}
+
 		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)
 		if err != nil {
 			return err
@@ -376,7 +397,7 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 			Owner: source.Owner, Organisation: source.Organisation, OwnerID: source.OwnerID,
 			OrganisationID: source.OrganisationID, Repository: source.Repository, RepositoryID: source.RepositoryID,
 			Name: name, GoldenID: source.GoldenID, CreatedBy: by, MaxPerOwner: maxPerOwner,
-			ForkedFrom: source.ID, View: viewID, Branch: branch,
+			ForkedFrom: source.ID, View: viewID, Branch: branch, Network: network,
 		})
 		if err != nil {
 			return err
@@ -1139,8 +1160,8 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && n.name == gen.Node && n.provider == golden.Provider &&
-					c.store == gen.StoreID
+				return matches && c.runs && n.wire >= WorkspaceNetworkWireVersion && n.name == gen.Node &&
+					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {
 			return err
@@ -1727,7 +1748,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 	return workspace.Workspace{
 		ID: r.ID, Owner: r.Owner, Organisation: r.Organisation, OwnerID: r.OwnerID,
 		OrganisationID: r.OrganisationID, Repository: r.Repository, RepositoryID: r.RepositoryID, Name: r.Name,
-		GoldenID: r.GoldenID, Volume: r.Volume, VolumeHolder: r.VolumeHolder, State: workspace.State(r.State),
+		GoldenID: r.GoldenID, Volume: r.Volume, VolumeHolder: r.VolumeHolder, Network: r.Network,
+		State: workspace.State(r.State),
 		Epoch: r.Epoch, CurrentCompute: r.CurrentCompute, Request: workspace.Request(r.Request),
 		RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt, ForkedFrom: r.ForkedFrom,
 		ForkView: r.ForkView, Branch: r.Branch, Recovery: r.Recovery, LastActivityAt: r.LastActivityAt,

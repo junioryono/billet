@@ -955,10 +955,19 @@ func passOf(left []string, pass map[string]bool, again bool, inflight []string) 
 	// BEGUN AGAIN, what it left unread still goes first: only what it read is taken
 	// up once more, after.
 	if left == nil || again {
-		pass = map[string]bool{}
-		for _, id := range left {
-			pass[id] = true
+		live := make(map[string]bool, len(inflight))
+		for _, id := range inflight {
+			live[id] = true
 		}
+		pass = map[string]bool{}
+		var still []string
+		for _, id := range left {
+			if live[id] {
+				pass[id] = true
+				still = append(still, id)
+			}
+		}
+		left = still
 	}
 
 	ids := left

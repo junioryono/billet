@@ -87,6 +87,8 @@ type fakeEdge struct {
 	createAnswer   *apiwire.WorkspaceResponse
 	trailing       bool
 	revokePage     bool
+	revokeBlank    bool
+	padRead        bool
 	reads, creates int
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
@@ -173,9 +175,14 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		e.revoked = append(e.revoked, r.PostForm.Get("token"))
-		page := e.revokePage
+		page, blank := e.revokePage, e.revokeBlank
 		e.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
+		if blank {
+			if _, err := io.WriteString(w, strings.Repeat(" ", 2048)+"<html>sign in</html>"); err != nil {
+				return
+			}
+		}
 		if page {
 			if _, err := io.WriteString(w, "<html>sign in to the proxy</html>"); err != nil {
 				return
@@ -202,9 +209,18 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			return
 		}
 		e.mu.Lock()
-		id, poll := e.answerID, e.pollID
+		id, poll, pad := e.answerID, e.pollID, e.padRead
 		e.reads++
 		e.mu.Unlock()
+		if pad {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := io.WriteString(w, `{"id":"`+r.PathValue("id")+`","name":"x","state":"suspended"}`+
+				strings.Repeat(" ", maxAnswer)+"{}"); err != nil {
+				return
+			}
+
+			return
+		}
 		state := "running"
 		switch {
 		case poll != "":
@@ -2354,8 +2370,19 @@ func TestANewWorkspaceAnsweredWithNoneIsNotRecorded(t *testing.T) {
 		e.mu.Unlock()
 		out.Reset()
 		err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature"})
-		if ok := err == nil && strings.Contains(out.String(), "Recorded"); ok != (name == "the one asked for") {
-			t.Errorf("a new workspace answered with %s: %v, %q", name, err, out.String())
+		recorded := strings.Contains(out.String(), "Recorded")
+		if name == "the one asked for" {
+			if err != nil || !recorded {
+				t.Errorf("a new workspace answered with %s: %v, %q", name, err, out.String())
+			}
+
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), "not the workspace asked for") {
+			t.Errorf("a new workspace answered with %s: %v", name, err)
+		}
+		if recorded {
+			t.Errorf("a new workspace answered with %s said it was recorded: %q", name, out.String())
 		}
 	}
 }
@@ -2446,8 +2473,51 @@ func TestAnUnreachedRequestRepeatsNoCredential(t *testing.T) {
 			t.Errorf("an error %q rendered %v", words, err)
 		}
 	}
+	// A CREDENTIAL THE REQUEST'S BODY CARRIED, a refresh token, is one too.
+	if err := unreached("https://billet.example.com", errors.New("redirect to brt_s3cret refused"), nil,
+		"brt_s3cret"); strings.Contains(err.Error(), "brt_s3cret") {
+		t.Errorf("an error repeating a body's credential rendered %v", err)
+	}
 	plain := errors.New("connection refused")
 	if err := unreached("https://billet.example.com", plain, sent); !errors.Is(err, plain) {
 		t.Errorf("a plain connection error lost its cause: %v", err)
+	}
+}
+
+// A REVOCATION ANSWERED WITH A BLANK-LED PAGE is no empty answer either.
+func TestARevocationAnsweredWithABlankLedPageIsNotTaken(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.revokeBlank = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), env, []string{"logout"}); err != nil {
+		t.Fatalf("logout: %v", err)
+	}
+	if !strings.Contains(out.String(), "could not be told") {
+		t.Errorf("a revocation answered with a blank-led page was taken: %q", out.String())
+	}
+}
+
+// AN ANSWER PAST ITS BOUND is not read from its first part.
+func TestAnAnswerPastItsBoundIsNotRead(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.padRead = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), env, []string{"show", strings.Repeat("1", 32)}); err == nil ||
+		!strings.Contains(err.Error(), "exceeds") || strings.Contains(out.String(), "suspended") {
+		t.Errorf("an answer past its bound: %v, %q", err, out.String())
 	}
 }

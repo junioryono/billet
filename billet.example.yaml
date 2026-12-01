@@ -302,15 +302,22 @@ server:
   # plane runs none. idle_warning warns the owner (through the alert destinations
   # above) and recommends a suspension; it never stops a workspace. A golden boots
   # only an image named here, at most max_vcpu and max_memory, and every workspace
-  # restored from it runs at that shape. NO BACKEND RUNS WORKSPACES YET, so this
-  # block is REFUSED until Firecracker's side lands (#976); it is shown for
-  # what it will be (docs/operating/workspaces.md).
+  # restored from it runs at that shape. network is REQUIRED: a workspace's egress
+  # is always an allowlist, in a tier's grammar, and this one is every workspace's
+  # unless its request names a narrower one; preview_ports are the guest's ports the
+  # relay may reach. Firecracker runs workspaces (#976), but a fork is not yet made
+  # unique before it runs, so this block is REFUSED until #938 lands; it is shown
+  # for what it will be (docs/operating/workspaces.md).
   # workspaces:
   #   idle_warning: 4h
   #   max_per_owner: 5
   #   golden_images: [acme-web@verified]
   #   max_vcpu: 8
   #   max_memory: 16GiB
+  #   network:
+  #     egress:
+  #       allow: [registry.npmjs.org, "*.pypi.org"]
+  #     preview_ports: [3000]
 
   # A workspace agent's Bedrock credential, for an owner who brings no
   # subscription login (#513): the control plane assumes the role the owner names,
@@ -852,6 +859,13 @@ node:
     #   metadata: /dev/disk/by-partlabel/billet-thin-metadata
     #   data: /dev/disk/by-partlabel/billet-thin-data
     #   fill_limit_percent: 85
+
+    # A WORKSPACE'S CHECKOUT VOLUME (ADR-017, #976): the size its own volume in the
+    # site's Ceph cache pool is created at on the workspace's first launch, 1 GiB to
+    # 16 TiB. RBD allocates only what is written, so this is a ceiling; a volume
+    # that exists keeps its size.
+    #
+    # workspace_volume: 32GiB
 
     # WHERE THE BINARIES ARE, defaulted to where their own instructions put them
     # and where the reference host has them. The reference host installs them as

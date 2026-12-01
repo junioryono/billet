@@ -1,4 +1,4 @@
--- migration 91: edge_tokens
+-- migration 92: edge_tokens
 --
 -- THE TOKENS THE EDGE'S AUTHORISATION SERVER MINTED (#517): a person signed in
 -- through the sign-in App approved a client (billet's command line, or an MCP

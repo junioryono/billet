@@ -65,7 +65,9 @@ func newOwnerStack(t *testing.T) *ownerStack {
 	opts := append(workspaceStackOpts(host, gate), withEdgeGitHub(gh.srv.URL), withEdgeListener(ln),
 		withConfigure(func(c *config.Config) {
 			c.Server.Workspaces = &config.WorkspacesConfig{GoldenImages: []string{workspaceImage},
-				MaxVCPU: workspaceVCPU, MaxMemory: workspaceMemory}
+				MaxVCPU: workspaceVCPU, MaxMemory: workspaceMemory,
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: workspaceAllow},
+					PreviewPorts: workspacePorts}}
 			c.GitHub = &config.GitHubConfig{Org: "acme", AppID: 12345, InstallationID: 67890}
 			c.Server.Edge = &config.EdgeConfig{Listen: addr, PublicURL: origin,
 				TLS:    &config.EdgeTLSConfig{CertFile: certPath, KeyFile: keyPath},

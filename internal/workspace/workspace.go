@@ -221,7 +221,10 @@ type Workspace struct {
 	// compute or generation that may attach it.
 	Volume       string
 	VolumeHolder string
-	State        State
+	// Network is the workspace's egress list and preview ports as the ledger records
+	// them (ParseNetwork reads it); empty is a row from before they were recorded.
+	Network string
+	State   State
 	// Epoch fences every write: a writer that read an older one is refused.
 	Epoch          int64
 	CurrentCompute string
@@ -442,7 +445,43 @@ func CheckOwner(owner, organisation, repository string) error {
 		return fmt.Errorf("workspace: repository %q is not in organisation %q", repository, organisation)
 	}
 
+	// REFUSED HERE AS IT WOULD BE AT EVERY LAUNCH: a repository whose checkout has no
+	// path is never created.
+	if _, err := CheckoutDir(repository); err != nil {
+		return fmt.Errorf("workspace: %w", err)
+	}
+
 	return nil
+}
+
+// CheckoutRoot is where every workspace's checkouts are mounted in its guest.
+const CheckoutRoot = "/work"
+
+// checkoutSegment is one half of a repository as a path segment: GitHub's characters,
+// matched before the half is lower-cased, so no rune outside them folds into one; "."
+// and ".." are refused apart.
+var checkoutSegment = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+
+// CheckoutDir is where a workspace's checkout is mounted in its guest:
+// /work/<owner>/<name>, lower-cased, one path per repository and the same in every
+// workspace of it, never one naming the workspace (decided 2026-12-01, #517). The
+// agent in the guest keys its conversations and memory by the working directory, so a
+// repository's build up across its workspaces, and a conversation resumes in any of
+// them; GitHub's names are case-insensitive, so a repository written two ways is one
+// path. A half of "." or "..", or outside GitHub's characters, has no path and is
+// refused, at a create (CheckOwner) as at every launch. The full path begins with the
+// root, so a half beginning with "." or "-" is a plain name in it.
+func CheckoutDir(repository string) (string, error) {
+	owner, name, found := strings.Cut(repository, "/")
+
+	for _, half := range []string{owner, name} {
+		if !found || !checkoutSegment.MatchString(half) || half == "." || half == ".." {
+			return "", fmt.Errorf("the repository %q is not owner/name in GitHub's characters, so its "+
+				"checkout has no path", repository)
+		}
+	}
+
+	return CheckoutRoot + "/" + strings.ToLower(owner) + "/" + strings.ToLower(name), nil
 }
 
 // VolumeName is the block image a workspace's checkout lives on, derived from its

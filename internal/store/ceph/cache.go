@@ -1523,7 +1523,7 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 
 	for _, image := range images {
 		if kind, _, ok := cacheImageName(image.Name); !strings.HasPrefix(image.Name, "billet-") &&
-			!goldenTrashName(image.Name) && (!ok || kind != "v") {
+			!goldenTrashName(image.Name) && !workspaceTrashName(image.Name) && (!ok || kind != "v") {
 			continue
 		}
 
@@ -1536,6 +1536,18 @@ func (c *Client) purgeTrashEntries(ctx context.Context, budget *yieldBudget) (in
 		}
 
 		handle := c.cfg.CachePool + "/" + image.ID
+
+		// A DISCARDED CHECKOUT THIS HOST STILL MAPS IS LET GO OF FIRST, by the image's id:
+		// a map the kernel finished after the discard's own unmap and watcher check leaves
+		// a mapping that keeps the image from being deleted for ever, and nothing else
+		// lets go of a workspace's (the kernel-mapping sweep never takes one).
+		if workspaceTrashName(image.Name) {
+			if err := c.releaseTrashedWorkspace(ctx, image.Name, image.ID); err != nil {
+				failures = append(failures, err)
+
+				continue
+			}
+		}
 
 		if hold, ok := held[handle]; ok && !c.trashHeldDue(hold, now) {
 			c.holdTrash(handle, hold)

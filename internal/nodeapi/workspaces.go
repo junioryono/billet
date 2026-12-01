@@ -141,6 +141,42 @@ type WorkspaceCommand struct {
 	Generations []string `json:"generations,omitempty"`
 	// Builders are the golden families a reclaim removes.
 	Builders []string `json:"builders,omitempty"`
+	// Network is a workspace's egress list and preview ports, which every launch,
+	// fork and resume carries from VersionWorkspaceNetwork and a node refuses one
+	// without (#976).
+	Network *WorkspaceNetwork `json:"network,omitempty"`
+	// Deliveries are what is handed to a workspace's guest at its delivery stage, the
+	// one place a credential or a secret reaches it (#976): a credential home and model
+	// credentials (#513), a repository token (#1001), workspace secrets (#1008). Each
+	// kind's issue adds its own fields to WorkspaceDelivery. A node refuses a start
+	// naming any until a fork is made unique before it runs (#938), since what one fork
+	// is given every fork of its golden could read; the controller sends none.
+	Deliveries []WorkspaceDelivery `json:"deliveries,omitempty"`
+}
+
+// WorkspaceDelivery is one thing handed to a workspace's guest at its delivery stage:
+// its kind, which says how the guest receives it and which issue defines it.
+type WorkspaceDelivery struct {
+	Kind string `json:"kind"`
+}
+
+// WorkspaceNetwork is a workspace's network on the wire: what its guest may reach, in
+// a tier's egress grammar, and the ports the relay may open a connection to. Both are
+// always present, an empty list being one that reaches only GitHub's runner endpoints.
+type WorkspaceNetwork struct {
+	Allow        []string `json:"allow"`
+	PreviewPorts []uint16 `json:"preview_ports"`
+}
+
+// LaunchesWorkspace reports whether kind starts a workspace's VMM, and so must carry
+// its network.
+func LaunchesWorkspace(kind CommandKind) bool {
+	switch kind {
+	case CommandWorkspaceLaunch, CommandWorkspaceFork, CommandWorkspaceResume:
+		return true
+	default:
+		return false
+	}
 }
 
 // GoldenDisk is one golden family a store holds, on the wire.
@@ -158,7 +194,9 @@ type GoldenDisk struct {
 // an outcome read out of prose is how a reworded error releases capacity a VMM is
 // still using.
 type WorkspaceResult struct {
-	// Stopped says a destroy or a suspend proved the VMM gone (provider.TeardownStopped).
+	// Stopped says a destroy or a suspend proved the VMM gone (provider.TeardownStopped),
+	// or a failed workspace start proved it left no instance while its checkout may hold
+	// a guest's writes (provider.WorkspaceHost.CheckoutMayHoldData, #976).
 	// Absent, a stop was only requested and the compute stays charged.
 	Stopped bool `json:"stopped,omitempty"`
 	// NothingStarted says a failed launch, resume or fork proved no VMM exists for

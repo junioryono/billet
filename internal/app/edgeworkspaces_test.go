@@ -32,7 +32,8 @@ func (r refusingAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) e
 func edgeOver(t *testing.T, a *alloc.Allocator, access workspacectl.WriteAccess) *edgeWorkspaces {
 	t.Helper()
 
-	req, err := workspacectl.NewRequests(a, &config.WorkspacesConfig{GoldenImages: []string{"img"}},
+	req, err := workspacectl.NewRequests(a, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
 		workspacectl.WithWriteAccess(access))
 	if err != nil {
 		t.Fatal(err)

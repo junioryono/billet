@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2294,8 +2293,8 @@ func TestAPassGoesOnWithWhatItLeftAndWhatIsNew(t *testing.T) {
 
 	// CUT SHORT TOO OFTEN (two rows that keep running long): it begins again, so a
 	// row it read once is read again.
-	if ids, _ = passOf([]string{"c", "d"}, pass, true, []string{"a", "c", "d"}); strings.Join(ids, ",") != "c,d,a" {
-		t.Errorf("a pass begun again reads %v; want c,d,a: what it left first", ids)
+	if ids, _ = passOf([]string{"c", "d", "x"}, pass, true, []string{"a", "c", "d"}); strings.Join(ids, ",") != "c,d,a" {
+		t.Errorf("a pass begun again reads %v; want c,d,a: what it left and is in flight first", ids)
 	}
 }
 
@@ -2375,35 +2374,35 @@ func TestACallbackWithAnErrorAndACodeIsNoAnswer(t *testing.T) {
 	}
 }
 
-// A PASS CUT SHORT EVERY TICK BY TWO SLOW ROWS reads a row it read once again by the
-// tick after its third cut, and one that ends forgets what it read.
+// A PASS CUT SHORT EVERY TICK BY TWO SLOW ROWS reads them first each tick and, on the
+// tick after its maxCuts-th cut, begins again: what it left first, what is still in
+// flight, then the row it read once; a row that left flight is dropped.
 func TestATokenPassCutShortTooOftenBeginsAgain(t *testing.T) {
 	t.Parallel()
 
 	var p tokenPass
-	inflight := []string{"h", "a", "b"}
-	if got := strings.Join(p.next(inflight), ","); got != "h,a,b" {
+	if got := strings.Join(p.next([]string{"h", "a", "b", "gone"}), ","); got != "h,a,b,gone" {
 		t.Fatalf("the first tick reads %s", got)
 	}
 
-	// H IS READ; A AND B RUN LONG, tick after tick.
-	reread := false
-	for tick := range maxCuts + 1 {
-		if p.after([]string{"b", "a"}) {
+	// H IS READ; A, B AND GONE RUN LONG; GONE THEN LEAVES FLIGHT.
+	inflight := []string{"h", "a", "b"}
+	left := []string{"a", "b", "gone"}
+	for cut := 1; cut <= maxCuts; cut++ {
+		if p.after(left) {
 			t.Fatal("a pass cut short ended")
 		}
-		ids := p.next(inflight)
-		if slices.Contains(ids, "h") {
-			reread = true
-			if tick < maxCuts-1 {
-				t.Errorf("h was read again after only %d cuts", tick+1)
+		got := p.next(inflight)
+		if cut < maxCuts {
+			if strings.Join(got, ",") != strings.Join(left, ",") {
+				t.Fatalf("after cut %d the pass reads %v; want what it left, %v", cut, got, left)
 			}
 
-			break
+			continue
 		}
-	}
-	if !reread {
-		t.Error("a row read once was never read again while two rows kept running long")
+		if strings.Join(got, ",") != "a,b,h" {
+			t.Errorf("after cut %d the pass reads %v; want a,b,h", cut, got)
+		}
 	}
 
 	if !p.after(nil) || p.underway() || p.read != nil {
