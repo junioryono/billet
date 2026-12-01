@@ -51,9 +51,13 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		chownFails bool
 		// cmp is what comparing the device's first MiB with zeros exits with: 0 for a
 		// blank device, 1 for one holding something, 2 for one that could not be read.
-		cmp  int
-		want []string
-		exit int
+		cmp int
+		// unique is a fork its hold marked unique (/run/billet/unique); billet is billet's
+		// own binary in the guest, which git is told to ask; gitFails is a git config
+		// that exits 1.
+		unique, billet, gitFails bool
+		want                     []string
+		exit                     int
 	}{
 		{name: "a job's guest", want: []string{"fetch workload", "after"}},
 		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
@@ -103,8 +107,8 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		{name: "a filesystem that is not ext4", workload: "workspace", bytes: size, sectors: "67108864",
 			fs: "xfs", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid"}, exit: 1},
 		// THE DELIVERY STAGE, FIRST IN THE WORKSPACE'S BRANCH: an empty list delivers
-		// nothing and the checkout follows; any delivery is refused before the checkout is
-		// asked about, since no kind is defined yet.
+		// nothing and the checkout follows; a delivery the guest does not receive is refused
+		// before the checkout is asked about.
 		{name: "an empty delivery list", workload: "workspace", deliveries: "[]", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner", "fetch previews"}},
@@ -132,6 +136,31 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		{name: "a delivery before the fork is unique", workload: "workspace",
 			deliveries: `[{"kind":"repository-token"}]`, bytes: size, sectors: "67108864", fs: "ext4",
 			want: []string{"fetch workload", "fetch deliveries"}, exit: 1},
+		// A REPOSITORY TOKEN (#1001), RECEIVED ONLY ON A FORK MADE UNIQUE: the checkout
+		// follows; a kind this guest does not receive is refused even there.
+		{name: "a repository token on a fork made unique", workload: "workspace", unique: true,
+			deliveries: `[{"kind":"repository-token"}]`, bytes: size, sectors: "67108864", fs: "ext4",
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid",
+				"mount /dev/vdb", "chown runner:runner", "fetch previews"}},
+		{name: "a kind this guest does not receive", workload: "workspace", unique: true,
+			deliveries: `[{"kind":"model-credential"}]`, bytes: size, sectors: "67108864", fs: "ext4",
+			want: []string{"fetch workload", "fetch deliveries"}, exit: 1},
+		{name: "a token and another kind", workload: "workspace", unique: true,
+			deliveries: `[{"kind":"repository-token"},{"kind":"model-credential"}]`, bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries"}, exit: 1},
+		// GIT ASKS THE GUEST'S BILLET FOR THE TOKEN, in every workspace, before the checkout
+		// is mounted; a git that cannot be told is said and passed over.
+		{name: "git told to ask billet", workload: "workspace", billet: true, bytes: size, sectors: "67108864",
+			fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"git config --system --replace-all credential.https://github.com.helper",
+				"git config --system --replace-all credential.https://github.com.useHttpPath",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch guest-browser", "fetch guest-attach", "fetch previews"}},
+		{name: "a git that cannot be told", workload: "workspace", billet: true, gitFails: true, bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"git config --system --replace-all credential.https://github.com.helper",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner",
+				"fetch guest-browser", "fetch guest-attach", "fetch previews"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -150,6 +179,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"mount":     "echo \"mount $3\" >>\"$CALLS\"\necho \"$4\" >>\"$MOUNTED_AT\"\n",
 				"cmp":       "echo \"cmp $*\" >>\"$CALLS\"\nexit \"$CMP\"\n",
 				"chown":     "echo \"chown $1\" >>\"$CALLS\"\necho \"$2\" >>\"$CHOWNED_AT\"\nexit \"$CHOWN\"\n",
+				"git":       "echo \"git $1 $2 $3 $4\" >>\"$CALLS\"\necho \"$5\" >>\"$GIT_VALUES\"\nexit \"$GIT\"\n",
 			} {
 				if err := forkSafeWriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
 					t.Fatal(err)
@@ -173,7 +203,7 @@ checkout_size="` + sectors + `"
 checkout_root="` + filepath.Join(dir, "root") + `"
 checkout_within=$WITHIN
 checkout_settle=1
-GUEST_BILLET="` + filepath.Join(dir, "no-billet") + `"
+GUEST_BILLET=$GUEST_BILLET_PATH
 asked="` + filepath.Join(dir, "asked") + `"
 fetch() {
 	echo "fetch $1" >>"$CALLS"
@@ -235,6 +265,21 @@ echo after >>"$CALLS"
 				within = "3"
 			}
 
+			guestBillet := filepath.Join(dir, "no-billet")
+			if tc.billet {
+				guestBillet = filepath.Join(dir, "billet")
+				if err := forkSafeWriteFile(guestBillet, []byte("#!/bin/bash\nexit 0\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			uniqueMark := filepath.Join(dir, "unique")
+			if tc.unique {
+				if err := os.WriteFile(uniqueMark, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
 			// ANOTHER WORKSPACE'S PREVIEW URLS, as a fork restored from its snapshot holds them.
 			previewsDir := filepath.Join(dir, "run", "billet")
@@ -254,7 +299,9 @@ echo after >>"$CALLS"
 				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
 				"MOUNTED_AT="+filepath.Join(dir, "mounted-at"), "CHOWNED_AT="+filepath.Join(dir, "chowned-at"),
 				"CHOWN="+map[bool]string{false: "0", true: "1"}[tc.chownFails],
-				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp])
+				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp],
+				"GUEST_BILLET_PATH="+guestBillet, "BILLET_UNIQUE_MARK="+uniqueMark,
+				"GIT="+map[bool]string{false: "0", true: "1"}[tc.gitFails], "GIT_VALUES="+filepath.Join(dir, "git-values"))
 
 			out, err := cmd.CombinedOutput()
 
@@ -296,6 +343,23 @@ echo after >>"$CALLS"
 
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("the block asked %v, want %v\n%s", got, tc.want, out)
+			}
+
+			// GIT ASKS THE GUEST'S OWN BILLET, AND ONLY FOR ITS PATH, whenever it was told to.
+			if slices.Contains(tc.want, "git config --system --replace-all credential.https://github.com.helper") {
+				values, err := os.ReadFile(filepath.Join(dir, "git-values"))
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				wantValues := []string{"!" + guestBillet + " guest repository-token"}
+				if !tc.gitFails {
+					wantValues = append(wantValues, "true")
+				}
+
+				if got := strings.Split(strings.TrimSpace(string(values)), "\n"); !slices.Equal(got, wantValues) {
+					t.Errorf("git was told %q, want %q", got, wantValues)
+				}
 			}
 
 			// WHERE IT MOUNTS, AND WHAT IT GIVES THE RUNNER: the host's path under the test's

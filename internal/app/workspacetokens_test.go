@@ -512,10 +512,20 @@ func TestANewControllerMintsEveryRunningWorkspaceAFreshToken(t *testing.T) {
 func publishedGoldenThrough(t *testing.T, ctl *workspacectl.Controller, a *alloc.Allocator) workspace.Golden {
 	t.Helper()
 
+	return publishedGoldenOf(t, ctl, a, "acme/web", 7777)
+}
+
+// publishedGoldenOf publishes a golden of repository, GitHub's repository id, and
+// fingerprints the host.
+func publishedGoldenOf(t *testing.T, ctl *workspacectl.Controller, a *alloc.Allocator, repository string,
+	id int64,
+) workspace.Golden {
+	t.Helper()
+
 	ctx := t.Context()
 
 	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
-		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+		Scope: repository, RepositoryID: id, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
 	})
 	if err != nil {
 		t.Fatalf("RequestGoldenBuild: %v", err)

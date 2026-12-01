@@ -1188,6 +1188,7 @@ var notWire = map[string]string{
 	"CommandKind":  "a string the Command struct carries",
 	"StreamKind":   "a string the StreamOpen struct carries",
 	"ChannelClass": "a path segment of the channel route, never a body",
+	"Credential":   "a string WorkspaceDelivery carries, pinned in its bytes",
 }
 
 // EVERY EXPORTED TYPE IS CLASSIFIED, AND EVERY PINNED ENTRY IS THE TYPE ITS NAME
