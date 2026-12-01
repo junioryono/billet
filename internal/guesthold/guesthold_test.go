@@ -531,6 +531,7 @@ func TestAProofThatIsNotOneIsAskedAgain(t *testing.T) {
 		"unique " + digests + barrier + "\nclock -1",
 		"unique " + digests + barrier + "\ntime " + strconv.FormatInt(time.Now().UnixNano(), 10),
 		"unique " + digests + barrier,
+		"unique " + digests + " barrier next\n" + clock,
 	} {
 		_, err := ProveUnique(struct {
 			io.Reader
@@ -558,7 +559,6 @@ func TestABarrierThatProvesLessIsRefused(t *testing.T) {
 		"unique " + digests + " clock " + strconv.FormatInt(time.Now().UnixNano(), 10),
 		"unique " + digests,
 		"unique " + digests + " barrier " + strconv.Itoa(MinBarrierRevision-1),
-		"unique " + digests + " barrier next",
 	} {
 		_, err := ProveUnique(struct {
 			io.Reader

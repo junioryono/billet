@@ -311,9 +311,19 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 	case word == Unique:
 		// A BARRIER THAT PROVES LESS THAN THIS NODE REQUIRES is not one, whatever else the
 		// proof says: the golden runs the barrier of the billet that captured it, which
-		// nothing else can tell. A proof that names none is an older barrier's.
-		digests, revision, _ := strings.Cut(rest, " barrier ")
-		if n, err := strconv.Atoi(revision); err != nil || n < MinBarrierRevision {
+		// nothing else can tell. A proof that names none is an older barrier's; one whose
+		// revision cannot be read is not a proof, and is asked again.
+		digests, revision, named := strings.Cut(rest, " barrier ")
+		if !named {
+			return Identity{}, refusalOf(ErrNotUnique, RefusedUnsupported)
+		}
+
+		n, err := strconv.Atoi(revision)
+		if err != nil {
+			return Identity{}, fmt.Errorf("%w: a barrier's revision that is not a number", ErrNotHeld)
+		}
+
+		if n < MinBarrierRevision {
 			return Identity{}, refusalOf(ErrNotUnique, RefusedUnsupported)
 		}
 

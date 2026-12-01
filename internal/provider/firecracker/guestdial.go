@@ -55,7 +55,15 @@ func (p *Provider) DialGuest(ctx context.Context, instance string, port int) (io
 		return nil, fmt.Errorf("firecracker: reach %s's vsock: %w", instance, err)
 	}
 
+	// THE HANDSHAKE ENDS WITH ITS CALLER, not only at its own deadline.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	stream, err := handshakeVsock(conn, res.UID, port)
+	stop()
+
+	if err == nil {
+		err = ctx.Err()
+	}
+
 	if err != nil {
 		_ = conn.Close()
 

@@ -676,6 +676,42 @@ func TestAReleaseAbandonedBeforeItsWriteIsNeverWritten(t *testing.T) {
 	}
 }
 
+// A RELEASE WRITTEN WHOLE IS CONFIRMED HOWEVER ITS CALLER ENDS: the guest may have it,
+// so a caller that gives up then, and an answer lost with it, leave the node asking
+// again until the guest says it was released, never unwinding a fork that may run a
+// lease.
+func TestAReleaseWrittenWholeIsConfirmedAfterItsCallerGaveUp(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// THE GUEST HAS THE RELEASE; the caller gives up then, and the guest's answer is lost.
+	h.hold.mu.Lock()
+	h.hold.loseReleased = true
+	h.hold.beforeRelease = func(string) { cancel() }
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); err != nil {
+		t.Fatalf("Restore whose release was written whole before its caller gave up = %v, want it confirmed", err)
+	}
+
+	if !slices.Contains(h.hold.events(), "released again "+theInstance) {
+		t.Errorf("the release was never confirmed: %v", h.hold.events())
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); err != nil {
+		t.Errorf("a fork that may run a lease was unwound: %v", err)
+	}
+}
+
 // A FORK'S PROOF IS RECORDED BEFORE ITS RELEASE, so a fork found released and running
 // is one this node proved, and its record names the identity it proved.
 func TestAForksProofIsRecordedBeforeItsRelease(t *testing.T) {

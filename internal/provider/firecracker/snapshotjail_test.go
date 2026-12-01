@@ -206,7 +206,7 @@ func (h *harness) restoreExpecting(
 func TestARestoreLeavesTheClockToItsBarrier(t *testing.T) {
 	t.Parallel()
 
-	for goarch, want := range map[string]bool{"amd64": false, "arm64": false} {
+	for _, goarch := range []string{"amd64", "arm64"} {
 		h := newHarness(t)
 		h.p.goarch = goarch
 		publish(t, h, "gold-1", 0o444)
@@ -215,9 +215,14 @@ func TestARestoreLeavesTheClockToItsBarrier(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Restore on %s: %v", goarch, err)
 		}
-		load, _ := vmm.bodyPut("/snapshot/load")
-		if got := load["clock_realtime"] == true; got != want {
-			t.Errorf("on %s clock_realtime = %v, want %v", goarch, load["clock_realtime"], want)
+
+		load, sent := vmm.bodyPut("/snapshot/load")
+		if !sent {
+			t.Fatalf("on %s no snapshot was loaded", goarch)
+		}
+
+		if value, named := load["clock_realtime"]; named {
+			t.Errorf("on %s the load names clock_realtime (%v), want it left to the barrier", goarch, value)
 		}
 	}
 }

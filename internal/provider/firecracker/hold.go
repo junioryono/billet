@@ -111,21 +111,11 @@ func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.
 // then, a caller that gave up is a fork never released (errAbandoned).
 func (p *Provider) releaseHold(ctx context.Context, instance string) error {
 	// WRITTEN WHOLE ONCE, the release's delivery is unknown and the caller's ending
-	// decides nothing more; until then, a caller that gave up is a fork never released,
-	// and the dial and the greeting end with it.
+	// decides nothing more: it is confirmed to its own bound. Until then, a caller that
+	// gave up interrupts the exchange it is in and is a fork never released.
 	var written atomic.Bool
 
-	release, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancel()
-
-	stop := context.AfterFunc(ctx, func() {
-		if !written.Load() {
-			cancel()
-		}
-	})
-	defer stop()
-
-	proceed := func() error {
+	abandoned := func() error {
 		if err := ctx.Err(); err != nil && !written.Load() {
 			return fmt.Errorf("%w: %w", errAbandoned, err)
 		}
@@ -133,13 +123,27 @@ func (p *Provider) releaseHold(ctx context.Context, instance string) error {
 		return nil
 	}
 
-	if err := p.askHold(release, instance, p.releaseBound, holdExchange, func(stream io.Reader) error {
-		rw, ok := stream.(io.ReadWriter)
+	if err := p.askHold(context.WithoutCancel(ctx), instance, p.releaseBound, holdExchange, func(stream io.Reader) error {
+		if err := abandoned(); err != nil {
+			return err
+		}
+
+		rw, ok := stream.(io.ReadWriteCloser)
 		if !ok {
 			return errors.New("the guest's stream cannot be written")
 		}
 
-		return guesthold.ReleaseHeldIf(rw, proceed, func() { written.Store(true) })
+		// THE CALLER'S ENDING INTERRUPTS THIS EXCHANGE, whatever it is waiting on; whether
+		// it then goes on is the write's to decide, by whether it was whole.
+		stop := context.AfterFunc(ctx, func() { _ = rw.Close() })
+		defer stop()
+
+		err := guesthold.ReleaseHeldIf(rw, abandoned, func() { written.Store(true) })
+		if err != nil && !written.Load() && ctx.Err() != nil {
+			return fmt.Errorf("%w: %w", errAbandoned, ctx.Err())
+		}
+
+		return err
 	}); err != nil {
 		return fmt.Errorf("firecracker: %s was restored and its agent was not released from its hold: %w",
 			instance, err)

@@ -136,6 +136,7 @@ func newGuest(t *testing.T) *aGuest {
 		"/etc/ssh/ssh_host_ecdsa_key":       "ecdsa-sha2-nistp256 GOLDEN-EC",
 		"/etc/ssh/ssh_host_ecdsa_key.pub":   "ecdsa-sha2-nistp256 GOLDEN-EC root@billet-guest",
 		"/var/lib/docker/engine-id":         "d52c27d7-5785-4951-b241-bc877981adea",
+		"/usr/sbin/sshd":                    "",
 		"/proc/uptime":                      "1000.00 3900.00\n",
 		"/etc/docker/daemon.json":           "{}",
 	} {
@@ -304,12 +305,42 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 	case line == "systemctl is-system-running --wait":
 		return g.state, g.stateErr
 	case name == "systemctl" && args[0] == "show" && args[1] == "--property=ControlGroup":
-		return "/system.slice/" + args[len(args)-1] + "\n", nil
+		unit := args[len(args)-1]
+
+		g.mu.Lock()
+		defer g.mu.Unlock()
+
+		for _, p := range g.appear {
+			if filepath.Base(p) == unit {
+				return "/" + p + "\n", nil
+			}
+		}
+
+		return "/system.slice/" + unit + "\n", nil
 	case line == "systemctl show --property=ExecStart --value docker.service":
 		return "{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd -H fd:// " +
 			"--containerd=/run/containerd/containerd.sock ; ignore_errors=no }\n", nil
 	case line == "systemctl show --property=ExecStart --value ssh.service":
 		return "{ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; ignore_errors=no }\n", nil
+	case line == "systemctl show --property=EnvironmentFiles --value ssh.service":
+		return "/etc/default/ssh (ignore_errors=yes)\n", nil
+	case name == "systemctl" && args[0] == "show" && args[1] == "--property=ActiveState":
+		return "active\n", nil
+	case line == "/usr/sbin/sshd -T":
+		// THE KEYS IT WOULD LOAD, its defaults: those under /etc/ssh, as the guest names
+		// them.
+		keys, err := filepath.Glob(g.b.path("/etc/ssh/ssh_host_*_key"))
+		if err != nil {
+			return "", err
+		}
+
+		var shown strings.Builder
+
+		for _, key := range keys {
+			shown.WriteString("hostkey " + strings.TrimPrefix(key, g.b.root) + "\n")
+		}
+
+		return "port 22\n" + shown.String(), nil
 	case line == "systemctl show --property=TriggeredBy --value snapd.service":
 		return "snapd.socket\n", nil
 	case name == "systemctl" && args[0] == "show" && args[1] == "--property=InactiveExitTimestampMonotonic":
@@ -488,26 +519,42 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 
 	// IN THIS ORDER: the SSH server's and Docker engine's units judged, the golden's keys
 	// read, the new ones made and proved; the bus and systemd before the clock; the clock;
-	// the rest, each killed whole first, and snapd ended and its socket started again;
-	// every one still running, each on its own; systemd's machine id and the keys proved
-	// again.
+	// the on-demand sockets stopped; the rest, each killed whole first, and snapd ended;
+	// the sockets opened again; every one still running, each on its own; the layouts,
+	// the keys the SSH server would load, systemd's machine id and the keys proved again.
 	busctl := "busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer GetMachineId"
 	execStart := func(unit string) string { return "systemctl show --property=ExecStart --value " + unit }
 	active := func(unit string) string { return "systemctl is-active --quiet " + unit }
 
+	layouts := []string{
+		execStart("ssh.service"), "systemctl show --property=Environment --value ssh.service",
+		"systemctl show --property=EnvironmentFiles --value ssh.service",
+		execStart("sshd.service"), "systemctl show --property=Environment --value sshd.service",
+		"systemctl show --property=EnvironmentFiles --value sshd.service",
+		"/usr/sbin/sshd -T", execStart("docker.service"),
+	}
+	socket := func(socket string) []string {
+		return []string{"systemctl show --property=ActiveState --value " + socket, "systemctl stop --no-block " + socket}
+	}
+	reopen := func(socket string) []string {
+		return []string{"systemctl stop " + socket, "systemctl start " + socket, active(socket)}
+	}
+
 	wantRan := slices.Concat(
-		[]string{execStart("ssh.service"), execStart("sshd.service"), execStart("docker.service"),
-			keygen("ecdsa"), keygen("ed25519"), "ssh-keygen -A", keygen("ecdsa"), keygen("ed25519")},
+		layouts,
+		[]string{keygen("ecdsa"), keygen("ed25519"), "ssh-keygen -A", keygen("ecdsa"), keygen("ed25519")},
 		again("dbus.service"),
 		[]string{"systemctl daemon-reexec", busctl, "set the clock"},
+		socket("podman.socket"), socket("snapd.socket"),
 		again("cron.service"), again("rsyslog.service"),
 		[]string{"systemctl stop --no-block snapd.service", show("snapd.service"), "systemctl stop snapd.service",
-			"systemctl reset-failed snapd.service", "systemctl show --property=TriggeredBy --value snapd.service",
-			"systemctl restart snapd.socket", active("snapd.socket")},
+			"systemctl reset-failed snapd.service"},
 		again("systemd-journald.service"), again("systemd-networkd.service"), again("systemd-timesyncd.service"),
+		reopen("podman.socket"), reopen("snapd.socket"),
 		[]string{active("cron.service"), active("dbus.service"), active("rsyslog.service"),
-			active("systemd-journald.service"), active("systemd-networkd.service"), active("systemd-timesyncd.service"),
-			busctl, keygen("ecdsa"), keygen("ed25519")},
+			active("systemd-journald.service"), active("systemd-networkd.service"), active("systemd-timesyncd.service")},
+		layouts,
+		[]string{"/usr/sbin/sshd -T", busctl, keygen("ecdsa"), keygen("ed25519")},
 	)
 	if !slices.Equal(g.ran, wantRan) {
 		t.Errorf("ran\n%s\nwant\n%s", strings.Join(g.ran, "\n"), strings.Join(wantRan, "\n"))
@@ -648,7 +695,7 @@ func TestTheBarrierSeesTheGuestOrRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if units, err := Units(g.b.root); err != nil || !slices.Contains(units, systemdScope) {
+	if units, err := Units(t.Context(), g.b.root); err != nil || !slices.Contains(units, systemdScope) {
 		t.Fatalf("a hierarchy that says what it holds: Units = %v, %v", units, err)
 	}
 
@@ -656,7 +703,7 @@ func TestTheBarrierSeesTheGuestOrRefuses(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if units, err := Units(g.b.root); err == nil {
+	if units, err := Units(t.Context(), g.b.root); err == nil {
 		t.Errorf("a cgroup that says neither 0 nor 1: Units = %v, want it refused", units)
 	}
 }
@@ -751,6 +798,9 @@ func TestAUnitThatCameWhileTheBarrierRanIsDated(t *testing.T) {
 		"before them":               {"system.slice/apt-daily.service", 1_000_000_000, guesthold.RefusedServices},
 		"when systemd cannot say":   {"system.slice/apt-daily.service", 0, guesthold.RefusedServices},
 		"in a cgroup no unit names": {"a-container", 1_000_500_000, guesthold.RefusedServices},
+		"a scope":                   {"user.slice/user-1000.slice/session-9.scope", 1_000_500_000, guesthold.RefusedServices},
+		// THE SECOND MARK'S OWN TICK, 1000.01 s to 1000.02 s: in it is not after it.
+		"in the second mark's tick": {"system.slice/apt-daily.service", 1_000_015_000, guesthold.RefusedServices},
 	} {
 		g := newGuest(t)
 		g.appear = []string{c.unit}
@@ -759,6 +809,56 @@ func TestAUnitThatCameWhileTheBarrierRanIsDated(t *testing.T) {
 		if refusal := g.prove(t); refusal != c.want {
 			t.Errorf("a unit that came %s: Prove = %q, want %q", name, refusal, c.want)
 		}
+	}
+
+	// ONE SYSTEMD PLACES ELSEWHERE is not the unit the barrier found.
+	g := newGuest(t)
+	g.appear = []string{"system.slice/apt-daily.service"}
+	g.startedAt = map[string]uint64{"apt-daily.service": 1_000_500_000}
+
+	output := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if strings.Join(append([]string{cmd}, args...), " ") == "systemctl show --property=ControlGroup --value apt-daily.service" {
+			return "/other.slice/apt-daily.service\n", nil
+		}
+
+		return output(ctx, bound, cmd, args...)
+	}
+
+	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
+		t.Errorf("a unit that came whose cgroup systemd places elsewhere: Prove = %q, want %q", refusal,
+			guesthold.RefusedServices)
+	}
+}
+
+// AN ON-DEMAND SOCKET THAT IS NOT LISTENING IS LEFT ALONE: only one that is is stopped
+// and opened again.
+func TestAnOnDemandSocketNotListeningIsLeftAlone(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+
+	output := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if strings.Join(append([]string{cmd}, args...), " ") == "systemctl show --property=ActiveState --value podman.socket" {
+			return "inactive\n", nil
+		}
+
+		return output(ctx, bound, cmd, args...)
+	}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("Prove refused %q", refusal)
+	}
+
+	for _, line := range g.ran {
+		if strings.HasSuffix(line, " podman.socket") && !strings.HasPrefix(line, "systemctl show") {
+			t.Errorf("a socket not listening was touched: %s", line)
+		}
+	}
+
+	if !slices.Contains(g.ran, "systemctl start snapd.socket") {
+		t.Error("a listening socket was not opened again")
 	}
 }
 
@@ -826,6 +926,92 @@ func TestTheConfigurationIsReadAsTheServerReadsIt(t *testing.T) {
 
 	if refusal := g.prove(t); refusal != "" {
 		t.Errorf("Ubuntu's own configuration: Prove refused %q", refusal)
+	}
+}
+
+// WHAT THE SSH SERVER AND DOCKER ENGINE WOULD LOAD IS ACCOUNTED FOR, as each would load
+// it and as their units start them: a quoted directive, a program other than the one
+// its arguments name, options from the unit or another file or in another form, a host
+// key sshd itself would load from elsewhere, a start that cannot be read; and, last, a
+// layout a service changed while it started again, or a key the barrier did not make.
+func TestWhatTheDaemonsWouldLoadIsAccountedFor(t *testing.T) {
+	t.Parallel()
+
+	answer := func(g *aGuest, line, out string) {
+		output := g.b.output
+		g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+			if strings.Join(append([]string{cmd}, args...), " ") == line {
+				return out, nil
+			}
+
+			return output(ctx, bound, cmd, args...)
+		}
+	}
+
+	write := func(g *aGuest, file, content string) {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(g.b.path(file)), 0o755),
+			os.WriteFile(g.b.path(file), []byte(content), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	during := func(g *aGuest, do func()) {
+		output := g.b.output
+		g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+			if strings.Join(append([]string{cmd}, args...), " ") == "systemctl restart cron.service" {
+				do()
+			}
+
+			return output(ctx, bound, cmd, args...)
+		}
+	}
+
+	for name, c := range map[string]struct {
+		change func(g *aGuest)
+		want   string
+	}{
+		"a quoted keyword": {func(g *aGuest) { write(g, "/etc/ssh/sshd_config", "\"HostKey\" /srv/key\n") }, guesthold.RefusedIdentity},
+		"a quoted argument": {func(g *aGuest) {
+			write(g, "/etc/ssh/sshd_config", "Include \"/srv/more.conf\"\n")
+		}, guesthold.RefusedIdentity},
+		"a program other than its argv[0]": {func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value ssh.service",
+				"{ path=/srv/wrapper ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; }\n")
+		}, guesthold.RefusedIdentity},
+		"a Docker program other than its argv[0]": {func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value docker.service",
+				"{ path=/srv/wrapper ; argv[]=/usr/bin/dockerd -H fd:// ; }\n")
+		}, guesthold.RefusedIdentity},
+		"a start that cannot be read": {func(g *aGuest) {
+			answer(g, "systemctl show --property=ExecStart --value docker.service", "{ argv[]=/usr/bin/dockerd ; }\n")
+		}, guesthold.RefusedIdentity},
+		"options in the unit": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Environment --value ssh.service", "SSHD_OPTS=-h/srv/key\n")
+		}, guesthold.RefusedIdentity},
+		"options from another file": {func(g *aGuest) {
+			answer(g, "systemctl show --property=EnvironmentFiles --value ssh.service",
+				"/etc/default/ssh (ignore_errors=yes)\n/srv/ssh.env (ignore_errors=no)\n")
+		}, guesthold.RefusedIdentity},
+		"options given with a space": {func(g *aGuest) { write(g, sshdOptions, "SSHD_OPTS =\"-h /srv/key\"\n") }, guesthold.RefusedIdentity},
+		"a key sshd would load from elsewhere": {func(g *aGuest) {
+			answer(g, "/usr/sbin/sshd -T", "hostkey /srv/key\n")
+		}, guesthold.RefusedIdentity},
+		"a layout changed while the services started": {func(g *aGuest) {
+			during(g, func() { write(g, "/etc/ssh/sshd_config", "HostKey /srv/key\n") })
+		}, guesthold.RefusedIdentity},
+		"a key the barrier did not make": {func(g *aGuest) {
+			during(g, func() { write(g, "/etc/ssh/ssh_host_dsa_key", "ssh-dss GOLDEN-DSA") })
+		}, guesthold.RefusedIdentity},
+		"an empty option and a comment": {func(g *aGuest) {
+			write(g, sshdOptions, "# SSHD_OPTS=-h /srv/key\nSSHD_OPTS=\"\"\n")
+		}, ""},
+	} {
+		g := newGuest(t)
+		c.change(g)
+
+		if refusal := g.prove(t); refusal != c.want {
+			t.Errorf("%s: Prove = %q, want %q", name, refusal, c.want)
+		}
 	}
 }
 
@@ -1048,11 +1234,11 @@ func TestAnIdentityKeptElsewhereIsRefused(t *testing.T) {
 		},
 		"a Docker root in its unit": func(g *aGuest) {
 			answer(g, "systemctl show --property=ExecStart --value docker.service",
-				"{ argv[]=/usr/bin/dockerd --data-root=/srv/docker ; }\n", nil)
+				"{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd --data-root=/srv/docker ; }\n", nil)
 		},
 		"a Docker configuration in its unit": func(g *aGuest) {
 			answer(g, "systemctl show --property=ExecStart --value docker.service",
-				"{ argv[]=/usr/bin/dockerd --config-file /srv/daemon.json ; }\n", nil)
+				"{ path=/usr/bin/dockerd ; argv[]=/usr/bin/dockerd --config-file /srv/daemon.json ; }\n", nil)
 		},
 		"a unit systemd places elsewhere": func(g *aGuest) {
 			answer(g, "systemctl show --property=ControlGroup --value cron.service", "/other.slice/cron.service\n", nil)
@@ -1769,7 +1955,7 @@ func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 		group(slice, "1", "")
 	}
 
-	got, err := Units(guest)
+	got, err := Units(t.Context(), guest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1783,7 +1969,7 @@ func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 
 	group("system.slice", "1", "42\n")
 
-	if got, err := Units(guest); err != nil || !slices.Contains(got, "system.slice") {
+	if got, err := Units(t.Context(), guest); err != nil || !slices.Contains(got, "system.slice") {
 		t.Errorf("a process in a slice itself: Units = %v, %v; want the slice reported", got, err)
 	}
 
@@ -1792,7 +1978,7 @@ func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if got, err := Units(guest); err != nil || !slices.Contains(got, "/") {
+	if got, err := Units(t.Context(), guest); err != nil || !slices.Contains(got, "/") {
 		t.Errorf("a process in the root cgroup: Units = %v, %v; want the root reported", got, err)
 	}
 
@@ -1800,7 +1986,7 @@ func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := Units(guest); err == nil {
+	if _, err := Units(t.Context(), guest); err == nil {
 		t.Error("a unit whose cgroup cannot be read was left out, want the list refused")
 	}
 }

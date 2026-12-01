@@ -302,13 +302,26 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedClock
 	}
 
+	stopped, err := b.quiesce(ctx)
+	if err != nil {
+		b.logger.Warn("could not stop what starts a service on demand", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedServices
+	}
+
 	if err := b.restart(ctx, rest); err != nil {
 		b.logger.Warn("a service did not come back on the fork's identity", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
-	if err := b.sweep(mark, settled, names); err != nil {
+	if err := b.reopen(ctx, stopped); err != nil {
+		b.logger.Warn("what starts a service on demand did not come back", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedServices
+	}
+
+	if err := b.sweep(ctx, mark, settled, names); err != nil {
 		b.logger.Warn("a process the golden started is still running", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedServices
@@ -800,6 +813,23 @@ func (b *Barrier) reprove(ctx context.Context) error {
 		return err
 	}
 
+	// THE LAYOUTS AS THE SERVICES LEFT THEM, and every key the SSH server would load one
+	// the barrier made and proves below.
+	if err := b.layouts(ctx); err != nil {
+		return err
+	}
+
+	loaded, err := b.sshdHostKeys(ctx)
+	if err != nil {
+		return err
+	}
+
+	for _, key := range loaded {
+		if _, err := os.Lstat(b.path(key)); err == nil && !slices.Contains(b.made.keys, b.path(key)) {
+			return fmt.Errorf("the SSH server would load %s, which the barrier did not make", filepath.Base(key))
+		}
+	}
+
 	if err := b.systemdHolds(ctx); err != nil {
 		return err
 	}
@@ -1014,12 +1044,12 @@ func (b *Barrier) layouts(ctx context.Context) error {
 
 	// A DIRECT START, every argument accounted for: a variable systemd expands, a wrapper
 	// or a flag the barrier does not know could put the engine's root anywhere.
-	for _, argv := range starts {
-		if argv[0] != "/usr/bin/dockerd" {
+	for _, start := range starts {
+		if start.path != dockerd || start.argv[0] != dockerd {
 			return errors.New("the Docker engine's unit starts something the barrier does not know")
 		}
 
-		for _, arg := range argv[1:] {
+		for _, arg := range start.argv[1:] {
 			if !slices.Contains(dockerdArgs, arg) {
 				return errors.New("the Docker engine's unit passes it an argument the barrier does not know")
 			}
@@ -1028,6 +1058,13 @@ func (b *Barrier) layouts(ctx context.Context) error {
 
 	return nil
 }
+
+// dockerd and sshd are the daemons whose units the barrier reads, by the executable
+// systemd runs.
+const (
+	dockerd = "/usr/bin/dockerd"
+	sshd    = "/usr/sbin/sshd"
+)
 
 // dockerdArgs is every argument the barrier accounts for in the Docker engine's unit:
 // the reference image's, none of which moves its root or its configuration.
@@ -1065,6 +1102,9 @@ func (b *Barrier) sshdLayout(ctx context.Context) error {
 			keyword, args := sshdDirective(line)
 
 			switch keyword {
+			case "":
+			case quoted:
+				return errors.New("the SSH server's configuration quotes what the barrier does not read")
 			case "hostkey", "hostcertificate":
 				for _, arg := range args {
 					if !defaultHostKey(arg) {
@@ -1081,40 +1121,127 @@ func (b *Barrier) sshdLayout(ctx context.Context) error {
 		}
 	}
 
-	// ITS OPTIONS, which Ubuntu's unit passes it from /etc/default/ssh: none, or the
-	// barrier cannot tell what they name.
-	options, err := readRegular(b.path("/etc/default/ssh"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("read the SSH server's options: %w", err)
+	if err := b.sshdStart(ctx); err != nil {
+		return err
 	}
 
-	for _, line := range strings.Split(options, "\n") {
-		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "SSHD_OPTS="); ok && strings.Trim(value, `"' `) != "" {
-			return errors.New("the SSH server is given options the barrier does not read")
-		}
+	// THE KEYS IT WOULD LOAD, as sshd itself reads its configuration.
+	keys, err := b.sshdHostKeys(ctx)
+	if err != nil {
+		return err
 	}
 
-	for _, unit := range []string{"ssh.service", "sshd.service"} {
-		starts, err := b.execStarts(ctx, unit)
-		if err != nil {
-			return err
-		}
-
-		for _, argv := range starts {
-			for _, arg := range argv[1:] {
-				if !slices.Contains(sshdArgs, arg) {
-					return errors.New("the SSH server's unit passes it an argument the barrier does not know")
-				}
-			}
+	for _, key := range keys {
+		if !defaultHostKey(key) {
+			return errors.New("the SSH server would load a host key the barrier does not make new")
 		}
 	}
 
 	return nil
 }
 
+// sshdStart refuses an SSH server started any way but Ubuntu's: its own executable,
+// with only -D, -i and $SSHD_OPTS, the variable from /etc/default/ssh alone and empty
+// there.
+func (b *Barrier) sshdStart(ctx context.Context) error {
+	for _, unit := range []string{"ssh.service", "sshd.service"} {
+		starts, err := b.execStarts(ctx, unit)
+		if err != nil {
+			return err
+		}
+
+		for _, start := range starts {
+			if start.path != sshd || start.argv[0] != sshd {
+				return errors.New("the SSH server's unit starts something the barrier does not know")
+			}
+
+			for _, arg := range start.argv[1:] {
+				if !slices.Contains(sshdArgs, arg) {
+					return errors.New("the SSH server's unit passes it an argument the barrier does not know")
+				}
+			}
+		}
+
+		environment, err := b.output(ctx, commandBound, "systemctl", "show", "--property=Environment", "--value", unit)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", unit, err)
+		}
+
+		if strings.Contains(environment, "SSHD_OPTS") {
+			return errors.New("the SSH server's unit sets its options itself")
+		}
+
+		files, err := b.output(ctx, commandBound, "systemctl", "show", "--property=EnvironmentFiles", "--value", unit)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", unit, err)
+		}
+
+		for _, line := range strings.Split(strings.TrimSpace(files), "\n") {
+			if file, _, _ := strings.Cut(strings.TrimSpace(line), " "); file != "" && file != sshdOptions {
+				return errors.New("the SSH server's unit reads its environment from a file the barrier does not")
+			}
+		}
+	}
+
+	// ITS OPTIONS EMPTY, in the one form the barrier reads: anything else naming them, a
+	// space before the "=" among it, is refused rather than read.
+	options, err := readRegular(b.path(sshdOptions))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("read the SSH server's options: %w", err)
+	}
+
+	for _, line := range strings.Split(options, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.Contains(line, "SSHD_OPTS") || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		if line != "SSHD_OPTS=" && line != `SSHD_OPTS=""` && line != "SSHD_OPTS=''" {
+			return errors.New("the SSH server is given options the barrier does not read")
+		}
+	}
+
+	return nil
+}
+
+// sshdOptions is the file Ubuntu's unit reads the SSH server's options from.
+const sshdOptions = "/etc/default/ssh"
+
+// sshdHostKeys is every host key the SSH server would load, as `sshd -T` reads its
+// configuration, or none where the guest has no SSH server.
+func (b *Barrier) sshdHostKeys(ctx context.Context) ([]string, error) {
+	if _, err := os.Lstat(b.path(sshd)); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+
+	// ITS PRIVILEGE-SEPARATION DIRECTORY, which `sshd -T` requires and the unit's start
+	// makes: the barrier makes it first.
+	if err := os.MkdirAll(b.path("/run/sshd"), 0o755); err != nil {
+		return nil, fmt.Errorf("make the SSH server's directory: %w", err)
+	}
+
+	shown, err := b.output(ctx, commandBound, sshd, "-T")
+	if err != nil {
+		return nil, fmt.Errorf("ask the SSH server for its configuration: %w", err)
+	}
+
+	var keys []string
+
+	for _, line := range strings.Split(shown, "\n") {
+		if keyword, args := sshdDirective(line); (keyword == "hostkey" || keyword == "hostcertificate") && len(args) > 0 {
+			keys = append(keys, args...)
+		}
+	}
+
+	return keys, nil
+}
+
 // sshdArgs is every argument the barrier accounts for in the SSH server's unit:
 // Ubuntu's, and its options, which /etc/default/ssh must leave empty.
 var sshdArgs = []string{"-D", "-i", "$SSHD_OPTS"}
+
+// quoted is a directive the barrier does not read: one with a quote in it.
+const quoted = "\x00quoted"
 
 // sshdDirective is a line of the SSH server's configuration as OpenSSH reads it: its
 // keyword, lowercased, ended by whitespace or "=", and its arguments. A comment or an
@@ -1123,6 +1250,11 @@ func sshdDirective(line string) (string, []string) {
 	line = strings.TrimSpace(line)
 	if line == "" || strings.HasPrefix(line, "#") {
 		return "", nil
+	}
+
+	// A QUOTE, in a keyword or an argument, OpenSSH reads and the barrier does not.
+	if strings.Contains(line, `"`) {
+		return quoted, nil
 	}
 
 	end := strings.IndexAny(line, " \t=")
@@ -1138,27 +1270,45 @@ func sshdDirective(line string) (string, []string) {
 
 // execStarts is each command a unit starts, as systemd shows it: argv[]= of every
 // ExecStart. A unit that is not loaded starts nothing.
-func (b *Barrier) execStarts(ctx context.Context, unit string) ([][]string, error) {
+func (b *Barrier) execStarts(ctx context.Context, unit string) ([]execStart, error) {
 	shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=ExecStart", "--value", unit)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", unit, err)
 	}
 
-	var starts [][]string
+	var starts []execStart
 
 	for rest := shown; ; {
-		_, after, ok := strings.Cut(rest, "argv[]=")
+		_, after, ok := strings.Cut(rest, "path=")
 		if !ok {
+			// EVERY START READ, or the unit starts something the barrier cannot see.
+			if strings.Count(shown, "argv[]=") != len(starts) {
+				return nil, fmt.Errorf("%s starts a command the barrier cannot read", unit)
+			}
+
 			return starts, nil
 		}
 
+		executable, after, _ := strings.Cut(after, " ;")
+		_, after, _ = strings.Cut(after, "argv[]=")
 		argv, tail, _ := strings.Cut(after, " ;")
-		if fields := strings.Fields(argv); len(fields) > 0 {
-			starts = append(starts, fields)
+
+		// A START WHOSE PROGRAM OR ARGUMENTS CANNOT BE READ is not one the barrier knows.
+		fields := strings.Fields(argv)
+		if strings.TrimSpace(executable) == "" || len(fields) == 0 {
+			return nil, fmt.Errorf("%s starts a command the barrier cannot read", unit)
 		}
 
+		starts = append(starts, execStart{path: strings.TrimSpace(executable), argv: fields})
 		rest = tail
 	}
+}
+
+// execStart is one command a unit starts: the executable systemd runs, which need not
+// be its argv[0], and the arguments it passes.
+type execStart struct {
+	path string
+	argv []string
 }
 
 // sshdConfigDir is where the SSH server's configuration includes more of it from.
@@ -1388,21 +1538,47 @@ func (b *Barrier) end(ctx context.Context, p string) error {
 		}
 	}
 
-	// ITS SOCKETS STARTED AGAIN: a connection the golden left queued on one would start
-	// the service again to serve the golden's request.
-	triggers, err := b.output(ctx, commandBound, "systemctl", "show", "--property=TriggeredBy", "--value", name)
-	if err != nil {
-		return fmt.Errorf("end %s: %w", name, err)
-	}
+	return nil
+}
 
-	for _, trigger := range strings.Fields(triggers) {
-		if !strings.HasSuffix(trigger, ".socket") {
+// onDemandSockets is the socket each service started on demand is started from: what
+// the golden left queued on one would start the service again to serve the golden's
+// request, whether or not the service was running.
+var onDemandSockets = []string{"podman.socket", "snapd.socket"}
+
+// quiesce stops every on-demand socket that is listening, asked for without waiting,
+// since its stop stops the service it starts too, which a graceful stop waits on (end),
+// and answers those it stopped.
+func (b *Barrier) quiesce(ctx context.Context) ([]string, error) {
+	var stopped []string
+
+	for _, socket := range onDemandSockets {
+		state, err := b.output(ctx, commandBound, "systemctl", "show", "--property=ActiveState", "--value", socket)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", socket, err)
+		}
+
+		if strings.TrimSpace(state) != "active" {
 			continue
 		}
 
-		for _, step := range [][]string{{"restart", trigger}, {"is-active", "--quiet", trigger}} {
+		if err := b.run(ctx, "systemctl", "stop", "--no-block", socket); err != nil {
+			return nil, fmt.Errorf("stop %s: %w", socket, err)
+		}
+
+		stopped = append(stopped, socket)
+	}
+
+	return stopped, nil
+}
+
+// reopen waits for each socket quiesce stopped to be stopped, which discards what was
+// queued on it, and starts it again, proved listening.
+func (b *Barrier) reopen(ctx context.Context, sockets []string) error {
+	for _, socket := range sockets {
+		for _, step := range [][]string{{"stop", socket}, {"start", socket}, {"is-active", "--quiet", socket}} {
 			if err := b.run(ctx, "systemctl", step...); err != nil {
-				return fmt.Errorf("end %s: %w", name, err)
+				return fmt.Errorf("open %s again: %w", socket, err)
 			}
 		}
 	}
@@ -1590,7 +1766,7 @@ func sweptAside(group string) bool {
 
 // survivors is every process in the guest's cgroups that started before mark, but those
 // swept aside.
-func (b *Barrier) survivors(mark uint64) ([]survivor, error) {
+func (b *Barrier) survivors(ctx context.Context, mark uint64) ([]survivor, error) {
 	root := b.path(cgroupRoot)
 
 	var found []survivor
@@ -1603,6 +1779,10 @@ func (b *Barrier) survivors(mark uint64) ([]survivor, error) {
 		}
 
 		if err != nil {
+			return err
+		}
+
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 
@@ -1668,11 +1848,11 @@ func unitOf(group string) string {
 // the barrier started again it does not know, and is refused, not killed. A unit
 // started while the barrier ran, by a timer the clock's step fired among them, holds
 // only processes started after the mark, which are the fork's.
-func (b *Barrier) sweep(mark, settled uint64, restarted []string) error {
+func (b *Barrier) sweep(ctx context.Context, mark, settled uint64, restarted []string) error {
 	begun := time.Now()
 
 	for waited := time.Duration(0); ; waited += sweepPoll {
-		found, err := b.survivors(settled)
+		found, err := b.survivors(ctx, settled)
 		if err != nil {
 			return err
 		}
@@ -1769,7 +1949,19 @@ func (b *Barrier) newcomers(ctx context.Context, names []string, settled uint64)
 			return fmt.Errorf("a process runs in %s, which no unit names", p)
 		}
 
+		// A SCOPE IS PROCESSES SOMETHING ELSE STARTED and handed to systemd: a child of a
+		// service of the golden's, forked before that service was started again, among
+		// them, which its start says nothing about.
+		if strings.HasSuffix(p, ".scope") {
+			return fmt.Errorf("a scope, %s, came while the barrier ran", p)
+		}
+
 		name := filepath.Base(p)
+
+		group, err := b.output(ctx, commandBound, "systemctl", "show", "--property=ControlGroup", "--value", name)
+		if err != nil || strings.TrimSpace(group) != "/"+p {
+			return fmt.Errorf("systemd's cgroup for %s is not the one the barrier found", name)
+		}
 
 		shown, err := b.output(ctx, commandBound, "systemctl", "show", "--property=InactiveExitTimestampMonotonic",
 			"--value", name)
@@ -1777,9 +1969,10 @@ func (b *Barrier) newcomers(ctx context.Context, names []string, settled uint64)
 			return fmt.Errorf("ask when %s was started: %w", name, err)
 		}
 
-		// MICROSECONDS SINCE BOOT, beside the mark's ticks.
+		// MICROSECONDS SINCE BOOT, beside the mark's ticks: from the tick after the mark's,
+		// since the mark says only which tick the bus and systemd became the fork's in.
 		started, err := strconv.ParseUint(strings.TrimSpace(shown), 10, 64)
-		if err != nil || started == 0 || started <= settled*uint64(tick/time.Microsecond) {
+		if err != nil || started == 0 || started < (settled+1)*uint64(tick/time.Microsecond) {
 			return fmt.Errorf("%s was started before the bus and systemd were the fork's, or when cannot be told", name)
 		}
 	}
@@ -1853,7 +2046,7 @@ func parseRecord(raw []byte) (Record, bool) {
 // else, in a cgroup no unit names, in a slice itself or in the root cgroup but for the
 // kernel's own threads, is reported by its cgroup's path, "/" for the root, which no
 // table knows, so a guest running one is refused rather than judged by what it is not.
-func Units(guest string) ([]string, error) {
+func Units(ctx context.Context, guest string) ([]string, error) {
 	b := &Barrier{root: guest}
 	dir := b.path(cgroupRoot)
 
@@ -1870,6 +2063,10 @@ func Units(guest string) ([]string, error) {
 
 	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 

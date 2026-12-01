@@ -36,7 +36,7 @@ func New(logger *slog.Logger) (*Barrier, error) {
 		setHost:  func(name string) error { return unix.Sethostname([]byte(name)) },
 		random:   fromRandom,
 		output:   output,
-		running:  func(context.Context) ([]string, error) { return Units("/") },
+		running:  func(ctx context.Context) ([]string, error) { return Units(ctx, "/") },
 		kill:     kill,
 		sleep:    time.Sleep,
 		logger:   logger,
