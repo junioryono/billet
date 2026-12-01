@@ -34,7 +34,7 @@ jobs:
     # so no token is minted and no certificate exists to present. The other half
     # of the guard pins the source repository extension in the verifier, including
     # when an older tagged copy of this workflow lacks the caller guard.
-    if: github.repository == 'junioryono/billet'
+    if: github.repository == 'billet-dev/billet'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

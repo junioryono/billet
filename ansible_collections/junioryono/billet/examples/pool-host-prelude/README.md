@@ -62,9 +62,9 @@ The exports:
 ```bash
 # A release's archive (or a bare binary); its sha256 is the archive's line in the
 # release's checksums.txt. v0.36.0 is the first release whose role has this mode's fixes.
-export BILLET_URL='https://github.com/junioryono/billet/releases/download/v0.36.0/billet_0.36.0_linux_amd64.tar.gz'
+export BILLET_URL='https://github.com/billet-dev/billet/releases/download/v0.36.0/billet_0.36.0_linux_amd64.tar.gz'
 export BILLET_SHA256='…'
-export COLLECTION_URL='https://github.com/junioryono/billet/archive/refs/tags/v0.36.0.tar.gz'
+export COLLECTION_URL='https://github.com/billet-dev/billet/archive/refs/tags/v0.36.0.tar.gz'
 export COLLECTION_SHA256='…'
 export PRELUDE_JOIN_SERVER='10.0.0.5:7717'   # server.pool.join_server
 ```
@@ -74,7 +74,7 @@ export PRELUDE_JOIN_SERVER='10.0.0.5:7717'   # server.pool.join_server
 A pool of both architectures also names arm64's binary, which an aarch64 host fetches in place of the one above. Without them an aarch64 host fetches `BILLET_URL`'s, and an amd64 binary stops its boot at the first run:
 
 ```bash
-export BILLET_URL_ARM64='https://github.com/junioryono/billet/releases/download/v0.36.0/billet_0.36.0_linux_arm64.tar.gz'
+export BILLET_URL_ARM64='https://github.com/billet-dev/billet/releases/download/v0.36.0/billet_0.36.0_linux_arm64.tar.gz'
 export BILLET_SHA256_ARM64='…'
 ```
 

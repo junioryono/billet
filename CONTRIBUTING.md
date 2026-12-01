@@ -13,7 +13,7 @@ Requirements:
 Clone the repository, install the pinned tools, and run the same gate CI runs:
 
 ```bash
-git clone https://github.com/junioryono/billet && cd billet
+git clone https://github.com/billet-dev/billet && cd billet
 scripts/gates/tools.sh     # golangci-lint, goreleaser, sqlc, tflint and trivy at the versions .github/tool-versions.env pins
 scripts/gates/check.sh     # the full gate, as CI runs its steps
 ```

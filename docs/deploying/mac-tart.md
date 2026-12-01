@@ -45,7 +45,7 @@ sudo mkdir -p /usr/local/bin /usr/local/etc/billet /usr/local/var/log/billet \
               /usr/local/var/lib/billet /usr/local/var/run/billet/locks
 sudo chown "$(id -un)" /usr/local/bin /usr/local/etc/billet /usr/local/var/log/billet \
               /usr/local/var/lib/billet /usr/local/var/run/billet/locks
-curl -fsSL https://raw.githubusercontent.com/junioryono/billet/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/billet-dev/billet/main/scripts/install.sh | sh
 
 billet init --profile local-service --provider tart --node-name mac-mini-1
 billet github-app create --org <your-org> --config "$CFG"

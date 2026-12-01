@@ -34,7 +34,7 @@ jobs:
     runs-on: ${{ inputs.runs_on }}
     timeout-minutes: 20
     steps:
-      - uses: junioryono/billet/actions/stickydisk@main
+      - uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-fails-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -50,7 +50,7 @@ jobs:
       wrote: ${{ steps.write.outputs.wrote }}
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-fails-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -76,7 +76,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-fails-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
