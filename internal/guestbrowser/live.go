@@ -194,7 +194,9 @@ type hub struct {
 	// input is a lock of one slot, a channel so that a wait on it is one a test's bubble
 	// can see.
 	input chan struct{}
-	// acks are the screencast's frame acknowledgements under way.
+	// acks are the screencast's frame acknowledgements under way, added only by the
+	// events loop that hands the hub its frames and waited for by that loop when it ends:
+	// a WaitGroup added to while it is waited on panics.
 	acks sync.WaitGroup
 
 	mu       sync.Mutex
@@ -300,7 +302,6 @@ func (h *hub) forgetDocumentLocked() {
 func (h *hub) run(ctx context.Context) {
 	var focus sync.WaitGroup
 	defer focus.Wait()
-	defer h.acks.Wait()
 
 	focus.Go(func() { h.watchFocus(ctx) })
 

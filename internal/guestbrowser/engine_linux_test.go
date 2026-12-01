@@ -532,6 +532,23 @@ func TestAProfileKeptAfterAFailedSaveIsPackedWhenAskedAgain(t *testing.T) {
 		t.Errorf("Status = %+v after the save, want idle", got)
 	}
 
+	// THE KEPT PACK IS A SAVE THE STOP ASKED FOR: a stop asked again without one is
+	// refused, and the pack, the node's only copy, is answered still to one with it.
+	if _, err := e.Stop(t.Context(), testLaunch, false); !errors.Is(err, ErrRequestInvalid) {
+		t.Errorf("a stop without a save of a launch whose pack is kept: %v, want ErrRequestInvalid", err)
+	}
+
+	again, err := e.Stop(t.Context(), testLaunch, true)
+	if err != nil {
+		t.Fatalf("the kept pack asked for again: %v", err)
+	}
+
+	_ = again.Body.Close()
+
+	if again.Size != saved.Size {
+		t.Errorf("the kept pack asked for again is %d bytes, want the %d first answered", again.Size, saved.Size)
+	}
+
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the packed profile's directory: %v, want it gone", err)
 	}
@@ -754,23 +771,15 @@ func TestDevToolsActivePortIsReadStrictly(t *testing.T) {
 }
 
 // A COMMIT OF A PAGE'S MAIN FRAME, AS CHROME WRITES IT INTO THE ENGINE'S PIPE, IS A NEW
-// DOCUMENT; a subframe's is not.
+// DOCUMENT AS SOON AS IT IS READ, before the events queued ahead of it are handled and
+// with no events loop running at all; a subframe's is not.
 func TestAMainFrameCommitInThePipeMakesANewDocument(t *testing.T) {
 	f := newFakeChrome(t)
 
 	b := &browser{cdp: f.conn, hub: newHub(&fakeCaller{}, quiet()), attached: map[string]string{},
 		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
 	b.hub.addPage("S1", "T1", "https://a.example/", "")
-
-	e := NewEngine(Config{})
-
-	done := make(chan struct{})
-
-	go func() {
-		defer close(done)
-
-		e.events(t.Context(), b)
-	}()
+	b.watchCommits()
 
 	doc := func() uint64 {
 		b.hub.mu.Lock()
@@ -779,43 +788,20 @@ func TestAMainFrameCommitInThePipeMakesANewDocument(t *testing.T) {
 		return b.hub.pages[0].doc
 	}
 
-	// A MARK AFTER EACH, read once the events before it have been: the events loop
-	// handles them in order.
-	mark := func(n int) {
-		f.write(t, fmt.Sprintf(`{"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":"T1",`+
-			`"type":"page","url":"https://a.example/","title":"%d"}}}`, n))
+	// WHAT IS READ BEFORE IT IS NEVER HANDLED: no events loop drains the queue, so only
+	// the reader's own telling can move the document.
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F2","parentId":"F1","url":"https://ads.example/"}}}`)
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://b.example/"}}}`)
 
-		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-			b.hub.mu.Lock()
-			title := b.hub.pages[0].title
-			b.hub.mu.Unlock()
-
-			if title == fmt.Sprint(n) {
-				return
-			}
-
-			if time.Now().After(deadline) {
-				t.Fatal("the events loop did not read the mark")
-			}
+	for deadline := time.Now().Add(10 * time.Second); doc() == 1; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a commit of the main frame, written into the pipe, made no new document as it was read")
 		}
 	}
 
-	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F2","parentId":"F1","url":"https://ads.example/"}}}`)
-	mark(1)
-
-	if got := doc(); got != 1 {
-		t.Errorf("a subframe's commit made document %d, want 1 still", got)
+	if got := doc(); got != 2 {
+		t.Errorf("the page is document %d, want 2: the subframe's commit made one too", got)
 	}
-
-	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://b.example/"}}}`)
-	mark(2)
-
-	if got := doc(); got == 1 {
-		t.Error("a commit of the main frame, written into the pipe, made no new document")
-	}
-
-	_ = f.out.Close()
-	<-done
 }
 
 // testAccount is the browser account a unit test's launches name: never the test's own,

@@ -606,7 +606,7 @@ func readReply(br *bufio.Reader, want expect) (controlReply, error) {
 
 	if !onlyOf(seen, successNames) || !want.carries(seen) || !slices.Contains(states, r.State) ||
 		(r.Product != "" && !productShape.MatchString(r.Product)) ||
-		(r.Launch != "" && !launchShape.MatchString(r.Launch)) || r.Profile < 0 || r.Profile > MaxPack {
+		(seen["launch"] && !launchShape.MatchString(r.Launch)) || r.Profile < 0 || r.Profile > MaxPack {
 		return controlReply{}, ErrUnknown
 	}
 

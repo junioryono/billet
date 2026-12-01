@@ -167,6 +167,11 @@ type browser struct {
 	// that was lost.
 	reaped     chan struct{}
 	reapedOnce sync.Once
+	// waitOnce, waited and waitErr are a lost watch's recovery: the one wait on Chrome's
+	// own handle, and its answer.
+	waitOnce sync.Once
+	waited   chan struct{}
+	waitErr  error
 }
 
 // child watches cmd's process without reaping it, and closes the returned channel once
@@ -289,7 +294,28 @@ func executable(path string) (bool, error) {
 		return false, err
 	}
 
-	return info.Mode().IsRegular() && info.Mode()&0o111 != 0, nil
+	if !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return false, nil
+	}
+
+	// A PROGRAM THAT GRANTS ITSELF MORE, by a set-ID bit or a file capability, would run as
+	// more than the account its credentials name: the kernel applies either at exec,
+	// after the engine has dropped to the account.
+	if info.Mode()&(fs.ModeSetuid|fs.ModeSetgid) != 0 {
+		return false, errors.New("guestbrowser: " + path + " is set-ID")
+	}
+
+	if _, err := unix.Getxattr(path, "security.capability", nil); !errors.Is(err, unix.ENODATA) {
+		if err == nil {
+			return false, errors.New("guestbrowser: " + path + " carries file capabilities")
+		}
+
+		if !errors.Is(err, unix.ENOTSUP) {
+			return false, err
+		}
+	}
+
+	return true, nil
 }
 
 // passable answers whether the account uid:gid may search every directory from / to
@@ -402,7 +428,17 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 
 	started, err := e.launch(ctx, b, add)
 	if err != nil {
-		_ = e.stopProcesses(b)
+		// A LAUNCH THAT FAILED IS REMOVED ONLY ONCE NOTHING OF IT RUNS. One whose processes
+		// could not be proved ended is kept, its handles with it, for the next start to end
+		// before it starts anything: a launch forgotten could not be reaped.
+		if !e.stopProcesses(b) {
+			b.closedClean, b.saveAsked = false, false
+			e.keepPending(b)
+			e.cfg.Log.Warn("a launch that failed could not be proved ended, so it is kept")
+
+			return Started{}, ErrInternal
+		}
+
 		e.removeDir(b)
 
 		return Started{}, err
@@ -529,6 +565,12 @@ func (e *Engine) prepare(b *browser, pack io.Reader) error {
 		return ErrInternal
 	}
 
+	// A KEPT LAUNCH GOES ONLY ONCE ITS OWN PROCESSES ARE PROVED ENDED, by its own handles
+	// and its own account, whatever the account is now.
+	if e.pending != nil && !e.processesEnded(e.pending) {
+		return ErrInternal
+	}
+
 	e.dropPending()
 
 	// NOTHING OF AN EARLIER LAUNCH IS LEFT FOR THIS ONE TO FIND: its Chrome runs as the
@@ -613,6 +655,8 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition) (Started,
 	loops, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	b.cancel = cancel
 	b.hub = newHub(b.cdp, e.cfg.Log)
+
+	b.watchCommits()
 
 	b.loops.Go(func() { b.hub.run(loops) })
 	b.loops.Go(func() { e.events(loops, b) })
@@ -868,6 +912,10 @@ func (t targetInfo) clipped() targetInfo {
 // lifetime is (attached, gone) is recorded here, in the order Chrome said it, so a
 // page's preparation, which runs apart, never publishes a page already gone.
 func (e *Engine) events(ctx context.Context, b *browser) {
+	// THE FRAMES' ACKNOWLEDGEMENTS THIS LOOP STARTED END BEFORE IT DOES: it alone adds
+	// them, so it alone waits for them.
+	defer b.hub.acks.Wait()
+
 	for ev := range b.cdp.Events() {
 		switch ev.Method {
 		case "Target.attachedToTarget":
@@ -919,18 +967,6 @@ func (e *Engine) events(ctx context.Context, b *browser) {
 			if json.Unmarshal(ev.Params, &p) == nil && p.TargetInfo.Type == "page" {
 				b.changed(p.TargetInfo)
 			}
-		case "Page.frameNavigated":
-			var p struct {
-				Frame struct {
-					ParentID string `json:"parentId"`
-				} `json:"frame"`
-			}
-
-			// A COMMIT OF THE PAGE'S MAIN FRAME IS A NEW DOCUMENT, whatever its address:
-			// what was sent for the last one is dropped.
-			if json.Unmarshal(ev.Params, &p) == nil && p.Frame.ParentID == "" && ev.Session != "" {
-				b.hub.navigated(ev.Session)
-			}
 		case "Page.screencastFrame":
 			b.hub.onFrame(ctx, ev.Session, ev.Params)
 		}
@@ -949,6 +985,27 @@ func (b *browser) changed(info targetInfo) {
 	}
 
 	b.hub.updatePage(info.TargetID, info.URL, info.Title)
+}
+
+// watchCommits makes a commit of a page's main frame a new document, whatever its
+// address, from the moment the reader reads it: input for the last document is dropped
+// from then, not from when the events loop reaches it.
+func (b *browser) watchCommits() {
+	b.cdp.tellOnRead(func(ev cdpEvent) {
+		if ev.Method != "Page.frameNavigated" || ev.Session == "" {
+			return
+		}
+
+		var p struct {
+			Frame struct {
+				ParentID string `json:"parentId"`
+			} `json:"frame"`
+		}
+
+		if json.Unmarshal(ev.Params, &p) == nil && p.Frame.ParentID == "" {
+			b.hub.navigated(ev.Session)
+		}
+	})
 }
 
 // reap says the launch's Chrome is reaped, once however often it is said: a wait that
@@ -1256,10 +1313,10 @@ func (e *Engine) Stop(ctx context.Context, launch string, save bool) (*Saved, er
 	case e.pending != nil && e.pending.launch == launch:
 		return e.retryPending(save)
 	case e.kept != nil && e.kept.launch == launch:
+		// A KEPT PACK IS A SAVE THE FIRST STOP ASKED FOR: a stop asked again without one is
+		// not the same stop, and the pack, the node's only copy, stays.
 		if !save {
-			e.dropKept()
-
-			return nil, nil //nolint:nilnil // a stop without a save answers no pack and no refusal
+			return nil, ErrRequestInvalid
 		}
 
 		return e.openKept()
@@ -1417,8 +1474,37 @@ func reapChrome(b *browser) (bool, error) {
 		return true, nil
 	}
 
+	if b.waited != nil {
+		select {
+		case <-b.waited:
+			return true, b.waitErr
+		default:
+		}
+	}
+
 	killGroup(b.chrome, b.lost, syscall.SIGKILL)
 	_ = b.chrome.Process.Kill() //nolint:errcheck // a process already gone
+
+	// A WATCH THAT WAS LOST closes nothing: the process is waited on by its own handle
+	// instead, by one goroutine whose answer is kept for every attempt after.
+	if b.lost != nil && b.lost.Load() {
+		b.waitOnce.Do(func() {
+			b.waited = make(chan struct{})
+
+			go func() {
+				b.waitErr = b.chrome.Wait()
+				close(b.waited)
+			}()
+		})
+
+		if !within(b.waited, killBound) {
+			return false, nil
+		}
+
+		b.reap()
+
+		return true, b.waitErr
+	}
 
 	if !within(b.exited, killBound) {
 		return false, nil
@@ -1717,7 +1803,7 @@ func (e *Engine) Shutdown(ctx context.Context) {
 
 	// A KEPT PROFILE GOES ONLY ONCE NOTHING OF THE ACCOUNT RUNS; otherwise the next
 	// engine's reclaim, which asks the same, removes it.
-	if e.pending != nil && e.accountEnded(e.pending.uid) == nil {
+	if e.pending != nil && e.processesEnded(e.pending) {
 		e.dropPending()
 	}
 

@@ -888,10 +888,11 @@ func TestUnpackRefusesAHeaderPackNeverWrites(t *testing.T) {
 	t.Parallel()
 
 	for name, hdr := range map[string]tar.Header{
-		"a file naming a link":   {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Linkname: "/etc/shadow"},
-		"a file with an owner":   {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Uid: 1000},
-		"a file of another mode": {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o755},
-		"a file of GNU's format": {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Format: tar.FormatGNU},
+		"a file naming a link":        {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Linkname: "/etc/shadow"},
+		"a file with an owner":        {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Uid: 1000},
+		"a file of another mode":      {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o755},
+		"a file of GNU's format":      {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Format: tar.FormatGNU},
+		"a file with a device number": {Typeflag: tar.TypeReg, Name: "Default/Cookies", Mode: 0o600, Devmajor: 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

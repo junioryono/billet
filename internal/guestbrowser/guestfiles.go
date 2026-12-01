@@ -220,19 +220,20 @@ func noConflictingPolicy(dir string, owner, uid, gid uint32) error {
 			return fmt.Errorf("guestbrowser: read another policy file: %w", err)
 		}
 
-		// ONE CHROME'S ACCOUNT CANNOT READ, CHROME CANNOT APPLY.
-		if !permits(info, uid, gid, 0o004) {
-			_ = f.Close()
-
-			continue
-		}
-
-		// ONE THAT ANOTHER ACCOUNT COULD CHANGE, after it is read, is no policy to rely on.
+		// ONE THAT ANOTHER ACCOUNT COULD CHANGE is no policy to rely on, read or not: its
+		// owner could make it one Chrome reads.
 		st, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || (st.Uid != 0 && st.Uid != owner) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxPolicyFile {
 			_ = f.Close()
 
 			return errors.New("guestbrowser: another policy file may be written by another account")
+		}
+
+		// ONE CHROME'S ACCOUNT CANNOT READ, CHROME CANNOT APPLY.
+		if !permits(info, uid, gid, 0o004) {
+			_ = f.Close()
+
+			continue
 		}
 
 		data, err := io.ReadAll(io.LimitReader(f, maxPolicyFile+1))
@@ -363,7 +364,17 @@ func linkDigest(path string, dirs []string) (string, error) {
 
 	switch {
 	case info.Mode().IsRegular():
-		return fileDigest(resolved)
+		sum, err := fileDigest(resolved)
+		if err != nil {
+			return "", err
+		}
+
+		// AND WHO MAY READ IT, as for a font the walk reads itself.
+		if st, ok := info.Sys().(*syscall.Stat_t); ok {
+			return fmt.Sprintf("%s %o %d %d", sum, info.Mode(), st.Uid, st.Gid), nil
+		}
+
+		return sum, nil
 	case info.IsDir() && slices.ContainsFunc(dirs, func(d string) bool {
 		rel, err := filepath.Rel(d, resolved)
 

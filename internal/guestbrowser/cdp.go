@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -79,7 +80,15 @@ type cdpConn struct {
 
 	events chan cdpEvent
 	done   chan struct{}
+
+	// onRead, when set, is told each event the engine reads as the reader reads it,
+	// before anything read after it: what must take effect before input is checked
+	// again (a page's commit) cannot wait its turn in the queue.
+	onRead atomic.Pointer[func(cdpEvent)]
 }
+
+// tellOnRead has f told each event as it is read.
+func (c *cdpConn) tellOnRead(f func(cdpEvent)) { c.onRead.Store(&f) }
 
 type cdpReply struct {
 	result json.RawMessage
@@ -147,7 +156,13 @@ func (c *cdpConn) read(r io.Reader) {
 		}
 
 		if engineEvents[m.Method] {
-			c.events <- cdpEvent{Session: m.SessionID, Method: m.Method, Params: m.Params}
+			ev := cdpEvent{Session: m.SessionID, Method: m.Method, Params: m.Params}
+
+			if f := c.onRead.Load(); f != nil {
+				(*f)(ev)
+			}
+
+			c.events <- ev
 		}
 	}
 }

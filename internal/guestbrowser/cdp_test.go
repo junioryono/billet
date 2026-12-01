@@ -395,3 +395,30 @@ func TestACommandIsWrittenOnlyIfItsCheckHoldsInTheWritersTurn(t *testing.T) {
 		t.Errorf("CallIf with a check that held = %v", err)
 	}
 }
+
+// WHAT THE ENGINE IS TOLD AS AN EVENT IS READ, IT IS TOLD BEFORE THE EVENT WAITS ITS TURN:
+// with nothing taking the queue, each is still told, in order, and an event the engine
+// does not act on is not.
+func TestAnEventIsToldAsItIsRead(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+
+	told := make(chan string, 4)
+	f.conn.tellOnRead(func(ev cdpEvent) { told <- ev.Method })
+
+	f.write(t, `{"method":"Runtime.consoleAPICalled","params":{}}`)
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1"}}}`)
+	f.write(t, `{"method":"Target.targetInfoChanged","params":{"targetInfo":{"targetId":"T1"}}}`)
+
+	for _, want := range []string{"Page.frameNavigated", "Target.targetInfoChanged"} {
+		select {
+		case got := <-told:
+			if got != want {
+				t.Errorf("told %s, want %s", got, want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s was not told as it was read", want)
+		}
+	}
+}

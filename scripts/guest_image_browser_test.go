@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -35,12 +36,14 @@ func browserUnit(t *testing.T) string {
 type browserRoot struct {
 	unit    string // "" for none
 	passwd  string
-	linkAt  string            // a directory, from the root, holding a link to the unit, or ""
-	alias   string            // a path, from the root, of a link to the unit by another name, or ""
-	links   map[string]string // other links, by their path from the root, to what they say
-	unitAt  string            // where the unit is linked from, from the root, instead of written, or ""
-	binMode os.FileMode       // the billet program's mode, or 0 for the build's
-	files   map[string]string // other files, by their path from the root
+	linkAt  string                 // a directory, from the root, holding a link to the unit, or ""
+	alias   string                 // a path, from the root, of a link to the unit by another name, or ""
+	links   map[string]string      // other links, by their path from the root, to what they say
+	unitAt  string                 // where the unit is linked from, from the root, instead of written, or ""
+	binMode os.FileMode            // the billet program's mode, or 0 for the build's
+	asRoot  bool                   // the gate expects root to own the image, as in production
+	modes   map[string]os.FileMode // directories, from the root, given a mode of their own
+	files   map[string]string      // other files, by their path from the root
 }
 
 // runBrowserCheck runs check_browser_engine, as the gate carries it, against r, and
@@ -146,14 +149,32 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 	script := "#!/usr/bin/env bash\nset -euo pipefail\nFAILED=0\n" +
 		"pass() { echo \"ok $*\"; }\nfail() { echo \"FAIL $*\"; FAILED=1; }\n" +
 		checkImageFunction(t, "resolve_in_image") + "\n" + checkImageFunction(t, "check_browser_engine") + "\n" +
-		"check_browser_engine \"$1\"\necho \"FAILED=$FAILED\"\n"
+		"check_browser_engine \"$1\" \"$2\"\necho \"FAILED=$FAILED\"\n"
 
 	path := filepath.Join(t.TempDir(), "gate.sh")
 	if err := forkSafeWriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	out, err := exec.CommandContext(t.Context(), "bash", path, root).CombinedOutput()
+	for rel, mode := range r.modes {
+		dir := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(dir, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// THE TEST'S OWN UID STANDS FOR ROOT'S: its files are its own, not root's; a case
+	// that asks for root is run as the image check runs, expecting root.
+	owner := strconv.Itoa(os.Getuid())
+	if r.asRoot {
+		owner = ""
+	}
+
+	out, err := exec.CommandContext(t.Context(), "bash", path, root, owner).CombinedOutput()
 	if err != nil {
 		t.Fatalf("the check did not run to its verdict: %v\n%s", err, out)
 	}
@@ -199,6 +220,16 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		}}
 	if failed, out := runBrowserCheck(t, benign); failed {
 		t.Fatalf("links to nothing of the engine's failed the gate:\n%s", out)
+	}
+
+	// A HELPER LINKED TO A PROGRAM, AND /lib A LINK TO /usr/lib, as Ubuntu has them, pass:
+	// a link is parsed only under a unit's or a rule's name, and a root is read once,
+	// where it leads.
+	helpers := browserRoot{unit: built, passwd: browserAccount,
+		files: map[string]string{"usr/bin/helper": "\x7fELF\x00\x00binary", "usr/lib/udev/rules.d/50-x.rules": "KERNEL==\"x\"\n"},
+		links: map[string]string{"usr/lib/udev/helper": "/usr/bin/helper", "lib": "usr/lib"}}
+	if failed, out := runBrowserCheck(t, helpers); failed {
+		t.Fatalf("a helper linked to a program, or /lib linked to /usr/lib, failed the gate:\n%s", out)
 	}
 
 	// A UNIT THAT ONLY ORDERS ITSELF AFTER THE ENGINE STARTS NOTHING, and passes.
@@ -325,6 +356,10 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		"a comment inside a continued command": {unit: built, passwd: browserAccount,
 			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/usr/bin/billet guest \\\n" +
 				"# a comment systemd skips\n  browser serve\n"}},
+		"an image root does not own": {unit: built, passwd: browserAccount, asRoot: true},
+		"a unit directory another account may write": {unit: built, passwd: browserAccount,
+			modes: map[string]os.FileMode{"usr/lib/systemd/system": 0o777}},
+		"a key of the unit missing": {unit: strings.Replace(built, "Restart=no\n", "", 1), passwd: browserAccount},
 		"links that do not end": {unit: built, passwd: browserAccount,
 			links: map[string]string{"etc/systemd/system/x.service": "/opt/a.service", "opt/a.service": "/opt/b.service",
 				"opt/b.service": "/opt/a.service"}},

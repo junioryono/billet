@@ -509,7 +509,9 @@ func FuzzReadReply(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		r, err := readReply(bufio.NewReader(bytes.NewReader(data)), expect{refusals: startRefusals})
+		// A START'S EXPECTATION, as Start reads its reply, so a good seed is a success.
+		r, err := readReply(bufio.NewReader(bytes.NewReader(data)), expect{refusals: startRefusals,
+			members: []string{"ok", "state", "product", "launch"}})
 		if err != nil {
 			e, ok := errors.AsType[*Error](err)
 			if !ok || (e.Code != CodeUnknown && !known(e.Code)) {
@@ -572,6 +574,8 @@ func TestReadReplyAcceptsWhatAGuestShouldSay(t *testing.T) {
 			members: []string{"ok", "state"}, optional: []string{"launch"}},
 		`{"ok":true,"state":"idle"}`:                         {refusals: saveRefusals, members: []string{"ok", "state", "profile"}},
 		`{"ok":false,"error":"identity_invalid","field":""}`: {refusals: startRefusals},
+		`{"ok":true,"state":"idle","launch":""}`: {refusals: statusRefusals, members: []string{"ok", "state"},
+			optional: []string{"launch"}},
 	} {
 		if _, err := readReply(bufio.NewReader(strings.NewReader(bad+"\n")), want); !errors.Is(err, ErrUnknown) {
 			t.Errorf("%s: %v, want ErrUnknown", bad, err)

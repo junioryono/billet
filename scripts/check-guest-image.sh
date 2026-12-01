@@ -427,8 +427,10 @@ resolve_in_image() {
 # sandbox is then its own) and cannot log in. Chrome itself is the licensed
 # google-chrome component (#584), which only a deployment that accepts it installs.
 check_browser_engine() {
-	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
-	local verdict offending link resolved owner
+	# THE OWNER OF EVERYTHING SYSTEMD RUNS AS ROOT IS ROOT, never whoever the image says
+	# owns its own root; only a test of the gate, unprivileged, names another.
+	local root=$1 owner=${2:-0} unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
+	local verdict offending link resolved
 	local -a dirs=() linked=() files=()
 
 	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
@@ -472,6 +474,8 @@ check_browser_engine() {
 		END {
 			if (bad != "") print bad
 			else if (count["[Service]/ExecStart"] != 1) print "commands " count["[Service]/ExecStart"] + 0
+			else if (count["[Service]/Type"] != 1 || count["[Service]/Restart"] != 1 ||
+				count["[Service]/StandardOutput"] != 1 || count["[Service]/StandardError"] != 1) print "a key missing"
 			else print "ok"
 		}' "$unit"); then
 		verdict="unreadable"
@@ -483,16 +487,18 @@ check_browser_engine() {
 		return 0
 	fi
 
-	# NO ONE BUT THE IMAGE'S OWNER MAY CHANGE IT, nor the directories it is opened through,
-	# the image's own root among them, and none of them is a link the gate would follow on
-	# the host: a unit another account could rewrite runs as root whatever the gate read.
-	if ! owner=$(ls -nd "$root" | awk '{ print $3 }') || [ -z "$owner" ]; then
-		fail "could not read who owns the image"
-		return 0
-	fi
-	# AND SO OF THE PROGRAM IT RUNS AS ROOT, and every directory it is reached through.
-	if ! wanted=$(find "$unit" "$root/etc/systemd/system" "$root/etc/systemd" "$root/etc" "$root" \
-		"$root/opt/billet/bin/billet" "$root/opt/billet/bin" "$root/opt/billet" "$root/opt" -maxdepth 0 \
+	# NO ONE BUT ROOT MAY CHANGE IT, nor the directories it is opened through, the image's
+	# own root among them, nor the program it runs as root and every directory that is
+	# reached through, nor any directory systemd loads a unit from, where a drop-in could
+	# be added after the gate read it; and none of them is a link the gate would follow
+	# on the host.
+	local -a guarded=("$unit" "$root/etc/systemd/system" "$root/etc/systemd" "$root/etc" "$root"
+		"$root/opt/billet/bin/billet" "$root/opt/billet/bin" "$root/opt/billet" "$root/opt")
+	for d in "$root/usr/local/lib/systemd/system" "$root/usr/local/lib/systemd" "$root/usr/local/lib" \
+		"$root/usr/local" "$root/usr/lib/systemd/system" "$root/usr/lib/systemd" "$root/usr/lib" "$root/usr"; do
+		{ [ -e "$d" ] || [ -L "$d" ]; } && guarded+=("$d")
+	done
+	if ! wanted=$(find "${guarded[@]}" -maxdepth 0 \
 		\( -type l -o ! -uid "$owner" -o -perm -020 -o -perm -002 \) -print); then
 		fail "could not read who may change billet-guest-browser.service"
 		return 0
@@ -504,17 +510,18 @@ check_browser_engine() {
 	fi
 
 	# EVERY PLACE A UNIT IS PULLED IN FROM: the administrator's, the local and the
-	# vendor's, /lib where it is a directory of its own rather than a link to /usr/lib,
-	# and udev's rules, whose SYSTEMD_WANTS starts a unit.
-	for d in "$root/etc/systemd" "$root/usr/local/lib/systemd" "$root/usr/lib/systemd" "$root/etc/udev" \
-		"$root/usr/local/lib/udev" "$root/usr/lib/udev"; do
-		[ -d "$d" ] && dirs+=("$d")
+	# vendor's, /lib's, and udev's rules, whose SYSTEMD_WANTS starts a unit; each resolved
+	# in the image, never on the host, so /lib that is a link to /usr/lib is read once,
+	# as where it leads. One absent is no place; one that cannot be resolved is an image
+	# the gate cannot judge.
+	for d in /etc/systemd /usr/local/lib/systemd /usr/lib/systemd /lib/systemd /etc/udev /usr/local/lib/udev \
+		/usr/lib/udev /lib/udev; do
+		if ! resolved=$(resolve_in_image "$root" "$d"); then
+			fail "could not resolve $d within the image"
+			return 0
+		fi
+		[ -d "$root$resolved" ] && [ ! -L "$root$resolved" ] && dirs+=("$root$resolved")
 	done
-	if [ -d "$root/lib" ] && [ ! -L "$root/lib" ]; then
-		for d in "$root/lib/systemd" "$root/lib/udev"; do
-			[ -d "$d" ] && dirs+=("$d")
-		done
-	fi
 
 	# A LINK IS READ WHERE IT LEADS IN THE IMAGE, every component resolved there and
 	# never on the host running the gate: a linked unit is read as a unit, a linked
@@ -550,7 +557,12 @@ check_browser_engine() {
 				;;
 			esac
 			if [ -f "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
-				linked+=("$root$resolved")
+				# PARSED ONLY UNDER A NAME SYSTEMD OR UDEV READS AS A UNIT OR A RULE: a link to
+				# a helper program is no unit.
+				case "${link##*/}" in
+				*.service | *.socket | *.timer | *.path | *.target | *.mount | *.automount | *.swap | *.slice | \
+					*.scope | *.conf | *.rules | *.link) linked+=("$root$resolved") ;;
+				esac
 			elif [ -d "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
 				dirs+=("$root$resolved")
 			fi

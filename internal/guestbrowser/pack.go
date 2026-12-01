@@ -417,7 +417,8 @@ func packHeader(hdr *tar.Header) bool {
 		mode = 0o700
 	}
 
-	if hdr.Linkname != "" || hdr.Uid != 0 || hdr.Gid != 0 || hdr.Uname != "" || hdr.Gname != "" || hdr.Mode != mode {
+	if hdr.Linkname != "" || hdr.Uid != 0 || hdr.Gid != 0 || hdr.Uname != "" || hdr.Gname != "" || hdr.Mode != mode ||
+		hdr.Devmajor != 0 || hdr.Devminor != 0 {
 		return false
 	}
 
