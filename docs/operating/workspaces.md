@@ -49,6 +49,26 @@ A suspension writes one generation (the VM's memory and state, and snapshots of 
 
 A fork is a new workspace for the same owner, restored from the source's golden, with the files of an immutable view of the source's checkout copied in and a fresh branch (`billet/<name>` unless one is named). The source keeps running.
 
+## Your own workspaces: `billet ws`
+
+A workspace's owner reaches it from their own terminal with `billet ws`, and from their agent's tools through the edge's MCP endpoint ([ADR-041](../reference/decisions/adr-041-workspaces-for-their-owners.md)). Both need the edge with `server.edge.tokens` ([Tokens for programs, and MCP](edge.md#tokens-for-programs-and-mcp)), and act for a person signed in with GitHub, on that person's workspaces alone:
+
+```bash
+billet ws login --server https://billet.example.com           # a browser on this machine approves it
+billet ws login --server https://billet.example.com --device  # or a code entered in a browser anywhere
+billet ws new --repository acme/web --name fix-login --wait   # from acme/web's newest golden
+billet ws ls
+billet ws fork <workspace> --name fix-login-2
+billet ws suspend <workspace>
+billet ws resume <workspace>
+billet ws rm <workspace> --wait                               # refused while its checkout holds unsaved work
+billet ws rm <workspace> --discard --wait                     # removes it whatever its checkout holds
+billet ws attach <workspace>                                  # once the edge's relay serves it (#511)
+billet ws logout
+```
+
+A workspace is its owner's by GitHub's id for them, so another person's is answered as one that does not exist, and so is one created before owners' ids were recorded, which only an operator reaches. A create, a fork and a resume are each checked with GitHub, through the repository's workspaces App, that the owner may still write to the repository; a suspend and a removal are not, so an owner who lost access, or a GitHub that does not answer, never keeps anybody from stopping their own workspace. A removal is refused while the workspace's checkout holds changes not committed or commits not on the remote, naming them as its guest reports them (the guest's claim, bounded and quoted), and while what it holds cannot be read, since a removed workspace's disks are gone and only its conversation survives; `--discard` (MCP's `discard`) removes it anyway, and a suspend keeps everything. Nothing yet asks a workspace's guest what its checkout holds (the guest's side is [#976](https://github.com/billet-dev/billet/issues/976)'s, its relay [#511](https://github.com/billet-dev/billet/issues/511)'s), so until it does (the control plane's question is [#1039](https://github.com/billet-dev/billet/issues/1039)) every removal without `--discard` is refused as could-not-tell. A request asked again while the workspace carries it out is the one already asked; asked of a workspace that needs recovery, which only a removal ends, it is refused. An MCP client has the same seven operations as tools: `list_workspaces`, `get_workspace`, `create_workspace`, `fork_workspace`, `suspend_workspace`, `resume_workspace` and `remove_workspace`.
+
 ## Goldens
 
 A golden is built from one of `golden_images`, captured once its builder runs, and recorded in the ledger with the evidence its builder's node reported: the digests of its memory, VM state and published record, its system disk, the host's compatibility fingerprint, the deployment and its scope (the repository). The evidence is accepted only from the node process that took the build, and every restore carries it back for the node to compare before anything is loaded. A golden is published once its builder is proved gone, and restored only on a host of the same store whose fingerprint is identical; until its share through the store succeeds (asked again every pass), only a host holding a copy restores it.

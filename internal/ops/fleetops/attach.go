@@ -5,21 +5,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
-	"os"
-	"os/signal"
 	"slices"
-	"sync"
-	"syscall"
 	"time"
-
-	"golang.org/x/term"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
-	"github.com/junioryono/billet/internal/relay"
+	"github.com/junioryono/billet/internal/relayterm"
 )
 
 // JobsAttach is `billet jobs attach`: a terminal in a job's VM. WHAT IT SHOWS IS THE GUEST'S: the
@@ -72,7 +65,7 @@ func JobsAttach(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer stream.Close()
 
-	status, err := operatorTerminal(ctx, env, stream)
+	status, err := relayterm.Run(ctx, env.Stdin, env.Stdout, stream)
 	if err != nil {
 		return fmt.Errorf("billet jobs attach: %w", err)
 	}
@@ -126,115 +119,6 @@ func leaseOfRunJob(ctx context.Context, cfgPath string, run int64, name string) 
 	default:
 		return "", fmt.Errorf("billet jobs attach: run %d has %d jobs named %q; name one by its lease: %v",
 			run, len(found), name, found)
-	}
-}
-
-// operatorTerminal runs a session on this process's terminal: raw while it lasts, with the window
-// sent as it changes, and answers the shell's status.
-func operatorTerminal(ctx context.Context, env cli.Env, stream io.ReadWriteCloser) (int, error) {
-	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
-	defer stop()
-
-	var resizes chan [2]uint16
-
-	if in, ok := env.Stdin.(*os.File); ok && term.IsTerminal(int(in.Fd())) {
-		fd := int(in.Fd())
-
-		previous, err := term.MakeRaw(fd)
-		if err != nil {
-			return 0, fmt.Errorf("put this terminal in raw mode: %w", err)
-		}
-		// RESTORED ON EVERY PATH, or the shell this was run from is left with no echo.
-		defer term.Restore(fd, previous) //nolint:errcheck // nothing can be done, and nothing to say it on
-
-		resizes = make(chan [2]uint16, 1)
-
-		winch := make(chan os.Signal, 1)
-		signal.Notify(winch, syscall.SIGWINCH)
-		defer signal.Stop(winch)
-
-		send := func() {
-			if cols, rows, err := term.GetSize(fd); err == nil {
-				select {
-				case resizes <- [2]uint16{uint16(rows), uint16(cols)}:
-				default:
-				}
-			}
-		}
-		send()
-
-		done := make(chan struct{})
-		defer close(done)
-
-		go func() {
-			for {
-				select {
-				case <-winch:
-					send()
-				case <-done:
-					return
-				}
-			}
-		}()
-	}
-
-	return runSession(stream, env.Stdin, env.Stdout, resizes)
-}
-
-// runSession speaks the guest's frames: what in holds and each window go out, what comes back goes
-// to out, until the shell's status arrives. A STREAM THAT ENDS WITHOUT ONE IS AN ERROR, never a
-// status of zero: the job's VM may have been destroyed under it.
-func runSession(stream io.ReadWriter, in io.Reader, out io.Writer, resizes <-chan [2]uint16) (int, error) {
-	var writing sync.Mutex
-
-	write := func(kind byte, payload []byte) error {
-		writing.Lock()
-		defer writing.Unlock()
-
-		return relay.WriteFrame(stream, kind, payload)
-	}
-
-	// NEITHER IS WAITED FOR: a read of a terminal cannot be interrupted, and the process ends
-	// when the session does.
-	go func() {
-		buf := make([]byte, 4096)
-
-		for {
-			n, err := in.Read(buf)
-			if n > 0 && write(relay.KindData, buf[:n]) != nil {
-				return
-			}
-
-			if err != nil {
-				return
-			}
-		}
-	}()
-
-	if resizes != nil {
-		go func() {
-			for size := range resizes {
-				if write(relay.KindResize, relay.ResizePayload(size[0], size[1])) != nil {
-					return
-				}
-			}
-		}()
-	}
-
-	for {
-		frame, err := relay.ReadFrame(stream)
-		if err != nil {
-			return 0, errors.New("the session ended without its shell's status; the job's VM may be gone")
-		}
-
-		switch frame.Kind {
-		case relay.KindData:
-			if _, err := out.Write(frame.Payload); err != nil {
-				return 0, err
-			}
-		case relay.KindExit:
-			return relay.ParseExit(frame.Payload)
-		}
 	}
 }
 

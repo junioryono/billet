@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -22,7 +24,17 @@ type signInGitHub struct {
 	repos int
 	// claimTotal, when set, is the total GitHub states in place of repos.
 	claimTotal int
-	tokenBody  string
+	// names, when set, is the one page of names GitHub lists in place of repos.
+	names []string
+	// listJSON, when set, is the repositories' answer in place of what the others
+	// make; installationsJSON the installations' answer; secondRepos, when set, is
+	// installation 78's repositories, listed beside 77's.
+	listJSON          string
+	installationsJSON string
+	// userJSON, when set, is the person's record in place of octocat's.
+	userJSON    string
+	secondRepos []string
+	tokenBody   string
 	// tokenStatus, when set, is the token answer's status in place of 200.
 	tokenStatus int
 	userStatus  int
@@ -56,6 +68,11 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 			w.WriteHeader(max(g.userStatus, http.StatusUnauthorized))
 			return
 		}
+		if g.userJSON != "" {
+			answer(w, []byte(g.userJSON))
+
+			return
+		}
 		answer(w, []byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
 	})
 	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, r *http.Request) {
@@ -64,7 +81,24 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		answer(w, []byte(`{"total_count":1,"installations":[{"id":77}]}`))
+		switch {
+		case g.installationsJSON != "":
+			answer(w, []byte(g.installationsJSON))
+		case g.secondRepos != nil:
+			answer(w, []byte(`{"total_count":2,"installations":[{"id":77},{"id":78}]}`))
+		default:
+			answer(w, []byte(`{"total_count":1,"installations":[{"id":77}]}`))
+		}
+	})
+	mux.HandleFunc("GET /user/installations/78/repositories", func(w http.ResponseWriter, r *http.Request) {
+		g.asked.Add(1)
+		var names []map[string]string
+		for _, n := range g.secondRepos {
+			names = append(names, map[string]string{"full_name": n})
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"total_count": len(names), "repositories": names}); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+		}
 	})
 	mux.HandleFunc("GET /user/installations/77/repositories", func(w http.ResponseWriter, r *http.Request) {
 		g.asked.Add(1)
@@ -82,7 +116,20 @@ func newSignInGitHub(t *testing.T) *signInGitHub {
 		for i := (page - 1) * signInPage; i < min(page*signInPage, g.repos); i++ {
 			names = append(names, map[string]string{"full_name": fmt.Sprintf("acme/repo-%d", i)})
 		}
+		if g.listJSON != "" {
+			if _, err := io.WriteString(w, g.listJSON); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+
+			return
+		}
 		total := g.repos
+		if g.names != nil {
+			names, total = nil, len(g.names)
+			for _, n := range g.names {
+				names = append(names, map[string]string{"full_name": n})
+			}
+		}
 		if g.claimTotal > 0 {
 			total = g.claimTotal
 		}
@@ -163,14 +210,18 @@ func TestAnExchangeTellsARefusalFromSilence(t *testing.T) {
 		body    string
 		refused bool
 	}{
-		"a spent code": {0, `{"error":"bad_verification_code","error_description":"ghu_secret_echo"}`, true},
+		// NOT MEASURED, so could-not-tell: GitHub's documented word for a spent code.
+		"a spent code":               {0, `{"error":"bad_verification_code","error_description":"ghu_secret_echo"}`, false},
+		"the measured word on a 200": {0, `{"error":"invalid_grant"}`, false},
 		"a wrong verifier": {http.StatusBadRequest,
 			`{"error":"invalid_grant","error_description":"ghu_secret_echo"}`, true},
 		"a 400 naming nothing": {http.StatusBadRequest, `{"message":"ghu_secret_echo"}`, false},
-		"a 502":                {http.StatusBadGateway, `{"error":"ghu_secret_echo"}`, false},
-		"not json":             {0, `<html>`, false},
-		"no token":             {0, `{"token_type":"bearer"}`, false},
-		"another type":         {0, `{"access_token":"x","token_type":"mac"}`, false},
+		"a refusal beside a token": {http.StatusBadRequest,
+			`{"error":"invalid_grant","access_token":"ghu_x","token_type":"bearer"}`, false},
+		"a 502":        {http.StatusBadGateway, `{"error":"ghu_secret_echo"}`, false},
+		"not json":     {0, `<html>`, false},
+		"no token":     {0, `{"token_type":"bearer"}`, false},
+		"another type": {0, `{"access_token":"x","token_type":"mac"}`, false},
 	} {
 		g := newSignInGitHub(t)
 		g.tokenStatus, g.tokenBody = tc.status, tc.body
@@ -248,13 +299,39 @@ func TestASpentRefreshTokenMeansSignInAgain(t *testing.T) {
 	}
 }
 
+// A REFRESH REFUSED FOR THE APP IS NOT THE PERSON REFUSED: only the refusals
+// measured to be the person's end their sign-in, since that ends every grant they
+// approved; an App's credentials GitHub does not take are could-not-tell.
+func TestARefreshRefusedForTheAppIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for _, word := range []string{"incorrect_client_credentials", "unsupported_grant_type", "invalid_grant",
+		"ghu_secret_echo_in_the_word"} {
+		g := newSignInGitHub(t)
+		g.tokenBody = `{"error":"` + word + `","error_description":"ghu_secret_echo"}`
+		_, err := g.auth().Refresh(t.Context(), UserToken{Access: "x", Refresh: "ghr_live"}, time.Now())
+		if err == nil || errors.Is(err, ErrSignInAgain) || strings.Contains(err.Error(), "ghu_secret_echo") ||
+			strings.Contains(err.Error(), word) {
+			t.Errorf("a refresh refused with %s: %v; want could-not-tell, quoting nothing", word, err)
+		}
+	}
+
+	// AN EXCHANGE REFUSED FOR THE APP is could-not-tell too, never the person
+	// declining.
+	g := newSignInGitHub(t)
+	g.tokenBody = `{"error":"incorrect_client_credentials"}`
+	if _, err := g.auth().Exchange(t.Context(), "c", "r", "v", time.Now()); err == nil || errors.Is(err, ErrSignInRefused) {
+		t.Errorf("an exchange refused for the App: %v; want could-not-tell", err)
+	}
+}
+
 // A REFRESH WITH NO REFRESH TOKEN ASKS NOBODY.
 func TestARefreshWithoutARefreshTokenAsksNobody(t *testing.T) {
 	t.Parallel()
 
 	g := newSignInGitHub(t)
-	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x"}, time.Now()); !errors.Is(err, ErrSignInAgain) ||
-		g.asked.Load() != 0 {
+	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x"}, time.Now()); !errors.Is(err, ErrNoRefreshToken) ||
+		errors.Is(err, ErrSignInAgain) || g.asked.Load() != 0 {
 		t.Errorf("Refresh = %v after %d requests", err, g.asked.Load())
 	}
 }
@@ -273,6 +350,224 @@ func TestAPersonsTokensNeverRender(t *testing.T) {
 		if strings.Contains(out, "ghu_person") || strings.Contains(out, "ghr_person") ||
 			strings.Contains(out, "the-client-secret") || !strings.Contains(out, "[redacted]") {
 			t.Errorf("%s rendered %q", name, out)
+		}
+	}
+}
+
+// A LIST OF REPOSITORIES THAT REPEATS ONE, OR NAMES ONE BADLY, IS COULD-NOT-TELL:
+// a count that reaches the total may still have missed one, and an answer GitHub
+// did not give whole is never a shorter scope.
+func TestAListThatRepeatsOrMisnamesIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for name, names := range map[string][]string{
+		"a repeat":        {"acme/web", "acme/api", "ACME/web"},
+		"an owner alone":  {"acme/web", "acme/"},
+		"a name alone":    {"acme/web", "/web"},
+		"a path":          {"acme/web", "acme/web/extra"},
+		"a space":         {"acme/web", "acme/ "},
+		"a leading space": {"acme/web", " acme/api"},
+		"a dot":           {"acme/web", "acme/."},
+		"two dots":        {"acme/web", "acme/.."},
+		"a next line":     {"acme/web", "acme/app\u0085"},
+		"a no-break":      {"acme/web", "acme/app\u00a0"},
+		"a kelvin sign":   {"acme/web", "\u212acme/app"},
+	} {
+		g := newSignInGitHub(t)
+		g.names = names
+		got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"})
+		if err == nil || errors.Is(err, ErrSignInAgain) {
+			t.Errorf("%s: %v, %v; want could-not-tell", name, got, err)
+		}
+	}
+
+	g := newSignInGitHub(t)
+	g.names = []string{"acme/web", "acme/api"}
+	if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err != nil ||
+		len(got) != 2 {
+		t.Errorf("a whole list: %v, %v", got, err)
+	}
+}
+
+// A SPENT REFRESH TOKEN ON ANY OTHER STATUS, OR BESIDE A TOKEN, IS NOT THE REFUSAL
+// MEASURED, and is could-not-tell.
+func TestARefreshRefusalIsTheMeasuredStatusAndWord(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		status int
+		body   string
+	}{
+		"on a 400":         {http.StatusBadRequest, `{"error":"bad_refresh_token"}`},
+		"beside a token":   {0, `{"error":"bad_refresh_token","access_token":"ghu_x","token_type":"bearer"}`},
+		"beside a refresh": {0, `{"error":"bad_refresh_token","refresh_token":"ghr_x"}`},
+	} {
+		g := newSignInGitHub(t)
+		g.tokenStatus, g.tokenBody = tc.status, tc.body
+		_, err := g.auth().Refresh(t.Context(), UserToken{Access: "x", Refresh: "ghr_live"}, time.Now())
+		if err == nil || errors.Is(err, ErrSignInAgain) {
+			t.Errorf("a spent refresh token %s: %v; want could-not-tell", name, err)
+		}
+	}
+}
+
+// A LIST WITHOUT ITS ARRAY IS NO LIST, however its count reads: could-not-tell,
+// never an empty scope.
+func TestAListWithoutItsArrayIsNoList(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{`{"total_count":0}`, `{"total_count":0,"repositories":null}`} {
+		g := newSignInGitHub(t)
+		g.listJSON = body
+		if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+			t.Errorf("a list answered %s: %v; want could-not-tell", body, got)
+		}
+	}
+
+	g := newSignInGitHub(t)
+	g.listJSON = `{"total_count":0,"repositories":[]}`
+	if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err != nil ||
+		len(got) != 0 {
+		t.Errorf("an empty list: %v, %v", got, err)
+	}
+}
+
+// THE AUTHORISER AND A TOKEN ANSWER RENDER NOTHING OF THEIR SECRETS.
+func TestTheAuthoriserAndItsAnswersRenderNoSecret(t *testing.T) {
+	t.Parallel()
+
+	u := NewUserAuth("Iv23li", ClientSecret("s3cret-client"))
+	a := tokenAnswer{AccessToken: "s3cret-access", RefreshToken: "s3cret-refresh"}
+	for _, rendered := range []string{fmt.Sprintf("%+v", u), fmt.Sprintf("%#v", *u), fmt.Sprintf("%d", *u),
+		fmt.Sprintf("%+v", a), fmt.Sprintf("%#v", a), fmt.Sprintf("%d", a)} {
+		if strings.Contains(rendered, "s3cret") {
+			t.Errorf("a secret rendered: %s", rendered)
+		}
+	}
+}
+
+// A NAME OF AN UNUSUAL BUT REAL SHAPE IS TAKEN: a managed user's owner with an
+// underscore, a repository with dots.
+func TestAnUnusualButRealNameIsTaken(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.names = []string{"mona_acme/web", "acme/web.github.io", "acme/.github"}
+	if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err != nil ||
+		len(got) != 3 {
+		t.Errorf("names of real shapes: %v, %v", got, err)
+	}
+}
+
+// A REPOSITORY LISTED BY TWO INSTALLATIONS, OR INSTALLATIONS WITHOUT THEIR ARRAY,
+// IS COULD-NOT-TELL.
+func TestInstallationsThatOverlapOrLackTheirArrayAreCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.names = []string{"acme/web"}
+	g.secondRepos = []string{"ACME/web"}
+	if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+		t.Errorf("a repository two installations list: %v; want could-not-tell", got)
+	}
+
+	for _, body := range []string{`{"total_count":0}`, `{"total_count":1,"installations":[{"id":78}],` +
+		`"installations":[{"id":77}]}`} {
+		g := newSignInGitHub(t)
+		g.installationsJSON = body
+		if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+			t.Errorf("installations answered %s: %v; want could-not-tell", body, got)
+		}
+	}
+}
+
+// A TOKEN ANSWER THAT NAMES A MEMBER TWICE IS CONTRADICTORY: a spent refresh token
+// beside a token named and then emptied refuses nobody.
+func TestATokenAnswerThatNamesAMemberTwiceIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	g := newSignInGitHub(t)
+	g.tokenBody = `{"access_token":"ghu_x","error":"bad_refresh_token","ACCESS_TOKEN":""}`
+	if _, err := g.auth().Refresh(t.Context(), UserToken{Access: "x", Refresh: "ghr_live"}, time.Now()); err == nil ||
+		errors.Is(err, ErrSignInAgain) {
+		t.Errorf("a contradictory refresh answer: %v; want could-not-tell", err)
+	}
+}
+
+// A TOKEN ANSWER SERIALISED OR LOGGED RENDERS NOTHING OF ITS TOKENS.
+func TestATokenAnswerSerialisedRendersNoSecret(t *testing.T) {
+	t.Parallel()
+
+	a := tokenAnswer{AccessToken: "s3cret-access", RefreshToken: "s3cret-refresh"}
+	body, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logged strings.Builder
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "answer", a)
+	if strings.Contains(string(body), "s3cret") || strings.Contains(logged.String(), "s3cret") {
+		t.Errorf("a token answer rendered its tokens: %s %s", body, logged.String())
+	}
+}
+
+// AN ANSWER THAT NAMES A MEMBER TWICE AT ANY DEPTH, OR BY A NAME GO'S DECODER
+// FOLDS, IS COULD-NOT-TELL, the person's own record included.
+func TestAnAnswerNamingAMemberTwiceAnywhereIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	for _, body := range []string{
+		`{"total_count":1,"repositories":[{"full_name":"acme/a","FULL_NAME":"acme/b"}]}`,
+		`{"total_count":1,"repositories":[{"full_name":"acme/a","full_n\u0061me":"acme/b"}]}`,
+		`{"total_count":1,"repositories":[{"full_name":"acme/a"}],"repo\u017fitories":[{"full_name":"acme/b"}]}`,
+	} {
+		g := newSignInGitHub(t)
+		g.listJSON = body
+		if got, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+			t.Errorf("a list %s: %v; want could-not-tell", body, got)
+		}
+	}
+
+	g := newSignInGitHub(t)
+	g.userJSON = `{"login":"octocat","id":1001,"LOGIN":"hubot"}`
+	if got, err := g.auth().User(t.Context(), UserToken{Access: "ghu_person"}); err == nil {
+		t.Errorf("a person's record naming its login twice was read as %v", got)
+	}
+	if uniqueKeys([]byte(`{"a":` + strings.Repeat("[", maxAnswerDepth+1) + strings.Repeat("]", maxAnswerDepth+1) + `}`)) {
+		t.Error("an answer deeper than any of GitHub's was followed")
+	}
+	if !uniqueKeys([]byte(`{"login":"octocat","id":1001,"extension":1e400}`)) {
+		t.Error("a number past float64 in a member billet does not read refused the answer")
+	}
+	if !uniqueKeys([]byte(`{"login":"octocat","id":1001,"plan":{"name":"free"},"orgs":[{"login":"a"},{"login":"b"}]}`)) {
+		t.Error("a person's record with the same member in two objects was refused")
+	}
+}
+
+// A REPOSITORY A PAGE REPEATS is could-not-tell at once, never the definite answer
+// that the person sees more than billet reads.
+func TestARepeatedPageIsCouldNotTellBeforeThePageBound(t *testing.T) {
+	t.Parallel()
+
+	// A WHOLE PAGE, so the read goes on to the next, which repeats it.
+	g := newSignInGitHub(t)
+	for i := range signInPage {
+		g.names = append(g.names, fmt.Sprintf("acme/web-%d", i))
+	}
+	g.claimTotal = 1 << 30
+	_, err := g.auth().VisibleRepositories(t.Context(), UserToken{Access: "ghu_person"})
+	if err == nil || errors.Is(err, ErrTooManyRepositories) {
+		t.Errorf("pages that repeat one repository: %v; want could-not-tell", err)
+	}
+}
+
+// A USER CREDENTIAL RENDERS NOTHING under any verb, a mismatched one included.
+func TestAUserCredentialRendersNothingUnderAnyVerb(t *testing.T) {
+	t.Parallel()
+
+	for _, verb := range []string{"%d", "%x", "%q", "%v", "%s", "%#v"} {
+		if got := fmt.Sprintf(verb, UserCredential("s3cret-user")); strings.Contains(got, "s3cret") ||
+			strings.Contains(got, "73336372") {
+			t.Errorf("%s rendered %q", verb, got)
 		}
 	}
 }

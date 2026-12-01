@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -130,7 +131,12 @@ func (s *Server) returned(w http.ResponseWriter, r *http.Request, flow string) (
 	http.SetCookie(w, s.cookies.ClearSignIn())
 
 	st, ok := s.unseal(r, flow)
-	q := r.URL.Query()
+	// A QUERY THAT DOES NOT PARSE is read as none: nothing is decided from the part
+	// of it that did.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		q = url.Values{}
+	}
 
 	switch {
 	case !ok:
@@ -138,8 +144,16 @@ func (s *Server) returned(w http.ResponseWriter, r *http.Request, flow string) (
 			"this sign-in was not begun here, or took too long; begin it again")
 	case len(q["state"]) != 1 || !webauth.SameHash(webauth.HashOf(q.Get("state")), webauth.HashOf(st.State)):
 		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the sign-in's state does not match; begin it again")
-	case q.Get("error") != "":
+	case len(q["error"]) > 1 || (q.Has("error") && q.Has("code")):
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the sign-in could not be finished just now; try again")
+	case q.Get("error") == "access_denied":
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, "the sign-in was declined")
+	case q.Get("error") != "":
+		// ANY OTHER ERROR IS THE PROVIDER'S, not the person's answer: could-not-tell,
+		// and nothing it wrote is quoted.
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the sign-in could not be finished just now; try again")
 	case len(q["code"]) != 1 || q.Get("code") == "":
 		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the sign-in came back with no code")
 	default:
@@ -207,6 +221,12 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 
 	repos, err := gh.VisibleRepositories(ctx, token)
 	if err != nil {
+		// GITHUB REFUSING THE PERSON, once it has named them, is what a recheck ends
+		// their grants on; could-not-tell, or too many repositories, is not.
+		if errors.Is(err, github.ErrSignInAgain) {
+			id := strconv.FormatInt(user.ID, 10)
+			s.endTokensOf(ctx, id, s.fenceTokensOf(id), "github: the person's token was refused")
+		}
 		s.refuseSignIn(w, "what you may see could not be read from GitHub", err, github.ErrSignInAgain,
 			github.ErrTooManyRepositories)
 
@@ -215,6 +235,10 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 
 	scope := webauth.NewScope(nil, repos).Within(s.opts.Served)
 	if scope.Empty() {
+		// WHAT A RECHECK WOULD HAVE FOUND, found at a sign-in: a person whose grants
+		// are all they hold has no session to be asked again.
+		id := strconv.FormatInt(user.ID, 10)
+		s.endTokensOf(ctx, id, s.fenceTokensOf(id), "github: the person sees no served repository")
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
 			"GitHub says you can see none of the repositories this deployment serves")
 
@@ -226,7 +250,9 @@ func (s *Server) githubCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindGitHub, Issuer: "github", Subject: strings.ToLower(user.Login),
 		SubjectID: strconv.FormatInt(user.ID, 10), DisplayName: user.Name}
 
-	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return)
+	// PROVED AS OF BEFORE GITHUB WAS ASKED: an end another session learnt of while
+	// this one was being read must not be outrun by a later stamp.
+	s.startSession(w, r, p, scope, now.Add(s.opts.Lifetime), token, st.Return, now)
 }
 
 // oidcStart sends a browser to a configured issuer to sign in.
@@ -313,7 +339,7 @@ func (s *Server) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
 		DisplayName: claims.Name}
 
-	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return)
+	s.startSession(w, r, p, scope, expires, github.UserToken{}, st.Return, now)
 }
 
 // oidcCallbackURL is where an issuer sends a browser back to.
@@ -336,7 +362,7 @@ func (s *Server) issuerRoute(name string) (Issuer, bool) {
 // cookies and sends the browser on. A session that cannot be written is refused
 // as could-not-tell; nobody is signed in without a row.
 func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.Principal, scope webauth.Scope,
-	expires time.Time, token github.UserToken, back string,
+	expires time.Time, token github.UserToken, back string, proved time.Time,
 ) {
 	now := s.opts.Now()
 
@@ -349,6 +375,12 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 		return
 	}
 
+	if p.Kind == webauth.KindGitHub && s.lostSince(p.SubjectID, proved) {
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
+			"GitHub ended your access while you were signing in; sign in again")
+
+		return
+	}
 	if err := s.opts.Store.Create(r.Context(), NewSession{ID: id, TokenHash: secret.Hash(), CSRFHash: csrf.Hash(),
 		Kind: p.Kind, Issuer: p.Issuer, Subject: p.Subject, SubjectID: p.SubjectID, DisplayName: p.DisplayName,
 		CreatedAt: now, ExpiresAt: expires}); err != nil {
@@ -360,7 +392,18 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	}
 
 	p.SessionID = id
-	s.hold(id, &live{grant: webauth.NewGrant(s.base, p, scope, expires), token: token, checkedAt: now}) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
+	s.hold(id, &live{grant: webauth.NewGrant(s.base, p, scope, expires), token: token, checkedAt: proved}) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
+
+	// PROVED BEFORE GITHUB ENDED THE PERSON'S ACCESS, which another session learnt
+	// while this one was being read: asked once held, so a fence set at any time
+	// before now is seen, the session is ended, and no cookie is sent.
+	if p.Kind == webauth.KindGitHub && s.lostSince(p.SubjectID, proved) {
+		s.revoke(r.Context(), &Session{ID: id}, "github: the person's access ended as they signed in")
+		api.WriteError(w, http.StatusForbidden, api.CodeForbidden,
+			"GitHub ended your access while you were signing in; sign in again")
+
+		return
+	}
 
 	http.SetCookie(w, s.cookies.Session(secret, now, expires))
 	http.SetCookie(w, s.cookies.CSRF(csrf, now, expires))

@@ -3,6 +3,7 @@ package webauth
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,35 @@ type Principal struct {
 	DisplayName string
 	// SessionID is the session the request presented, empty for a bearer token.
 	SessionID string
+	// TokenID is the grant a billet-minted token names, empty for anything else.
+	// A token acts for the GitHub person who approved it, so Kind is KindGitHub.
+	TokenID string
+}
+
+// GitHubID is GitHub's numeric id for a GitHub person, false for anybody else:
+// an issuer's subject, or a session from before ids were kept.
+func (p Principal) GitHubID() (int64, bool) {
+	if p.Kind != KindGitHub || p.SubjectID == "" {
+		return 0, false
+	}
+
+	n, err := strconv.ParseInt(p.SubjectID, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != p.SubjectID {
+		return 0, false
+	}
+
+	return n, true
+}
+
+// GitHubLogin is the GitHub login the principal acts as, beside GitHubID: a
+// GitHub sign-in's subject. Read it rather than Subject, which is an issuer's own
+// name for anyone else.
+func (p Principal) GitHubLogin() (string, bool) {
+	if _, ok := p.GitHubID(); !ok || p.Kind != KindGitHub || p.Subject == "" {
+		return "", false
+	}
+
+	return p.Subject, true
 }
 
 // Scope is what a principal may see: whole organisations and single
@@ -117,6 +147,11 @@ func sortedKeys(m map[string]bool) []string {
 type Grant struct {
 	Principal Principal
 	ExpiresAt time.Time
+	// Resource is the one resource a billet-minted token was approved for (an
+	// origin's /mcp or /api/v1), and Scopes what it was approved to do there; both
+	// empty for a session or an issuer's token, which is the person themselves.
+	Resource string
+	Scopes   []string
 
 	mu     sync.Mutex
 	scope  Scope
@@ -130,6 +165,30 @@ func NewGrant(ctx context.Context, p Principal, scope Scope, expiresAt time.Time
 	done, cancel := context.WithDeadline(ctx, expiresAt)
 
 	return &Grant{Principal: p, ExpiresAt: expiresAt, scope: scope, done: done, cancel: cancel}
+}
+
+// NewTokenGrant is a grant for a billet-minted token: NewGrant, bound to the
+// resource and scopes the person approved.
+func NewTokenGrant(ctx context.Context, p Principal, resource string, scopes []string, expiresAt time.Time,
+) *Grant {
+	g := NewGrant(ctx, p, Scope{}, expiresAt)
+	g.Resource, g.Scopes = resource, slices.Clone(scopes)
+
+	return g
+}
+
+// IsToken says the grant is a billet-minted token's.
+func (g *Grant) IsToken() bool { return g.Principal.TokenID != "" }
+
+// Permits says the grant may do what scope names: a session or an issuer's
+// token is its person, and may do whatever the route allows that person; a
+// billet-minted token only what it was approved for.
+func (g *Grant) Permits(scope string) bool {
+	if !g.IsToken() {
+		return true
+	}
+
+	return slices.Contains(g.Scopes, scope)
 }
 
 // Scope is what the grant sees now.

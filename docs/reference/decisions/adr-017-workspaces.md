@@ -210,7 +210,7 @@ Everything else stays where it is. A team that wants all five private puts the c
 
 **A Bedrock credential is minted by assuming the owner's own role.** The control plane assumes the role an owner names, for an hour at most (STS's ceiling when the caller is itself a role), with an external id billet derives from the deployment and the owner and the caller cannot choose. The owner's role requires that id, so an owner who names another owner's role is refused by that role: the confused-deputy guard AWS describes for a third party acting for many principals with one credential. A node replaces a running workspace's credential before it expires with a merge into its metadata, and the guest's key helper reads it fresh on every call.
 
-**Agents reach billet through MCP.** The control plane's MCP endpoint offers tools to create, list, fork, inspect, suspend and remove the caller's own workspaces, each call authorised as above.
+**Agents reach billet through MCP.** The control plane's MCP endpoint offers tools to create, list, fork, inspect, suspend and remove the caller's own workspaces, each call authorised as above. (2026-11-30: built as [ADR-041](adr-041-workspaces-for-their-owners.md) records, with `billet ws` beside it.)
 
 ## Measure before accepting
 

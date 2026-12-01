@@ -205,6 +205,83 @@ linters:
             - pkg: "github.com/actions/scaleset"
               desc: "Consume GitHub's scale-set API through internal/scaleset, which adapts it to server.Session. The upstream module is a public preview."
 
+        # One MCP SDK, imported in one place (#517). internal/mcp serves the tools;
+        # the SDK's types stop there, and every call is authorised by the edge's
+        # grant, never by an SDK session or its own auth middleware. internal/mcp's
+        # own tests and the end-to-end suite drive the SDK's client against it.
+        mcpsdk:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/mcp/**"
+            - "!${config-path}/internal/e2e/*_test.go"
+          deny:
+            - pkg: "github.com/modelcontextprotocol/go-sdk"
+              desc: "Serve MCP through internal/mcp, the SDK's only importer, which builds a server per request over the edge's grant (#517)."
+
+        # One WebSocket implementation, imported in one place: the edge's relay
+        # endpoints (#511) and the clients that reach them (`billet ws attach`, #517)
+        # speak through internal/websocket.
+        websocketlib:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/websocket/**"
+          deny:
+            - pkg: "github.com/coder/websocket"
+              desc: "Speak WebSocket through internal/websocket, the library's only importer (#511, #517)."
+
+        # THE OWNER'S COMMAND IS A CLIENT OF THE EDGE (#517). `billet ws` holds only
+        # its person's own tokens and reaches the control plane over HTTP: it opens
+        # no ledger, builds no role and links no server, so the API's bodies come
+        # from apiwire and nothing of internal/app, internal/state or internal/alloc
+        # is reachable from it. Measured at zero violations when it went in.
+        opsws:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/ops/ws/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/api/apiwire$
+            - github.com/junioryono/billet/internal/cli$
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
+            - github.com/junioryono/billet/internal/relayterm$
+            - github.com/junioryono/billet/internal/webauth$
+            - github.com/junioryono/billet/internal/websocket$
+            - github.com/junioryono/billet/internal/workspace$
+
+        # THE API'S BODIES BOTH ENDS READ ARE A LEAF, so the command line that reads
+        # them links nothing of the server.
+        apiwire:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/api/apiwire/**"
+          allow:
+            - $gostd
+
+        # THE WEBSOCKET PACKAGE IS THE LIBRARY AND NOTHING ELSE, and the terminal's
+        # end of a relayed session reaches only its terminal and the relay's frames.
+        websocket:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/websocket/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/coder/websocket$
+        relayterm:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/relayterm/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/term$
+            - github.com/junioryono/billet/internal/relay$
+
         # NOTHING OUTSIDE ee/ IMPORTS IT. Everything else is Apache-2.0 and must
         # build without the enterprise code (ee/LICENSE): an enterprise feature is
         # an addition to the open build, never a dependency of it. Held here while
@@ -1019,9 +1096,11 @@ linters:
             - golang.org/x/sync/singleflight$
             - github.com/golang-jwt/jwt/v4$
 
-        # THE API READS AND DECIDES NOTHING ELSE. It serves the jobs the allocator
-        # lists and the record jobrecord builds, to whom the request's grant says may
-        # see them; it opens no ledger, reaches no network and writes nothing.
+        # THE API DECIDES WHO MAY, AND ACTS ONLY THROUGH WHAT IT IS HANDED. It serves
+        # the jobs the allocator lists and the record jobrecord builds, to whom the
+        # request's grant says may see them, and a person's own workspaces through
+        # the backend the assembly gives it (#517); it opens no ledger, reaches no
+        # network and writes nothing itself.
         api:
           list-mode: strict
           files:
@@ -1030,7 +1109,23 @@ linters:
           allow:
             - $gostd
             - github.com/junioryono/billet/internal/alloc$
+            - github.com/junioryono/billet/internal/api/apiwire$
             - github.com/junioryono/billet/internal/jobrecord$
+            - github.com/junioryono/billet/internal/webauth$
+            - github.com/junioryono/billet/internal/workspace$
+
+        # MCP'S TOOLS ARE THE API'S OPERATIONS (#517). internal/mcp turns a tool call
+        # into a call of the API's WorkspaceOps for the request's grant, through the
+        # SDK, and reaches nothing else: no ledger, no network of its own.
+        mcp:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/mcp/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - github.com/modelcontextprotocol/go-sdk/mcp$
+            - github.com/junioryono/billet/internal/api$
             - github.com/junioryono/billet/internal/webauth$
 
         # THE EDGE IS HANDED WHAT IT REACHES. It authenticates through the sign-in
@@ -1306,7 +1401,7 @@ linters:
           msg: "Build the node client and its loop through internal/app (ADR-015)."
         - pattern: '^rollout\.NewCoordinator$'
           msg: "Build the rollout coordinator through internal/app (ADR-015)."
-        - pattern: '^workspacectl\.New$'
+        - pattern: '^workspacectl\.(New|NewRequests)$'
           msg: "Build the workspace controller through internal/app (ADR-015)."
         - pattern: '^sshattach\.New$'
           msg: "Build the SSH gateway through internal/app, which gives it the authority that decides who may attach (ADR-015, ADR-038)."

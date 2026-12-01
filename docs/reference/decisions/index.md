@@ -45,6 +45,7 @@ adr-037-docker-tier-runs-the-guest-image
 adr-038-ssh-attach
 adr-039-sealing
 adr-040-relay-channel-and-preview-edge
+adr-041-workspaces-for-their-owners
 ```
 
 | Record | Decides |
@@ -89,3 +90,4 @@ adr-040-relay-channel-and-preview-edge
 | [ADR-038](adr-038-ssh-attach.md) | why the user who triggered a job reaches its VM over SSH with a key their GitHub account lists, through a gateway on the controller and the stream the node dials back; who may, read from GitHub's record of the run attempt the job ran in and their write access now; and why the gateway is an end of the terminal's frames |
 | [ADR-039](adr-039-sealing.md) | how billet seals what it keeps at rest on someone's behalf: one envelope encryption shared by workspace secrets and browser contexts, keys the ledger names and never holds, rotation, crypto-shredding, and the keys' custody across backup, restore, a standby and a retirement |
 | [ADR-040](adr-040-relay-channel-and-preview-edge.md) | proposed: why a node dials one relay channel and the plane opens every terminal and preview stream on it, why a refusal is billet's own words, why previews are served on a domain of their own at an origin per workspace and port, how a preview session is handed off from a control-plane session and ends with it, and what the edge strips before anything reaches a guest |
+| [ADR-041](adr-041-workspaces-for-their-owners.md) | how a workspace's owner reaches it from their own terminal and their agent's tools: an authorisation server on the edge whose tokens are hashes acting for a GitHub person by id, consent bound to its request, the device grant for billet's command line alone, an MCP endpoint over the official SDK authorised by the edge's grant alone, `billet ws`, and what a remote connector needs exposed |
