@@ -19,6 +19,9 @@ import (
 // completer that reports what each component's marker says.
 type trialFixture struct {
 	dir, fakes, mounts, used, report, script string
+	// env is added to the trial's environment: BILLET_TEST_CREDENTIALS stands for the
+	// build's GitHub API credential directory.
+	env []string
 }
 
 func newTrialFixture(t *testing.T) trialFixture {
@@ -38,12 +41,15 @@ func newTrialFixture(t *testing.T) trialFixture {
 	for file, body := range map[string]string{
 		// A TARGET ALREADY MOUNTED IS REFUSED, so a copy left mounted under the next
 		// one is seen rather than stacked over.
-		"mount":   "#!/bin/sh\nfor last; do :; done\ngrep -qxF -- \"$last\" " + fx.mounts + " 2>/dev/null && { echo \"already mounted: $last\" >&2; exit 32; }\necho \"$last\" >>" + fx.mounts + "\n",
+		"mount":   "#!/bin/sh\nfor last; do :; done\necho \"$*\" >>" + dir + "/mount.log\ngrep -qxF -- \"$last\" " + fx.mounts + " 2>/dev/null && { echo \"already mounted: $last\" >&2; exit 32; }\necho \"$last\" >>" + fx.mounts + "\n",
 		"umount":  "#!/bin/sh\nfor target; do :; done\n[ -e " + dir + "/stuck ] && grep -qxF -- \"$target\" " + dir + "/stuck && exit 1\ngrep -vxF -- \"$target\" " + fx.mounts + " >" + fx.mounts + ".new || true\nmv " + fx.mounts + ".new " + fx.mounts + "\n",
 		"findmnt": "#!/bin/sh\ncat " + fx.mounts + " 2>/dev/null || true\n",
 		"df":      "#!/bin/sh\necho Used\ncat " + fx.used + "\n",
 		"timeout": "#!/bin/sh\nshift 3\nexec \"$@\"\n",
-		"chroot":  "#!/bin/sh\nshift 2\nexec " + filepath.Join(dir, "completer") + " \"$@\"\n",
+		// THE CREDENTIAL IS BOUND WHEN EACH COMPLETER STARTS, not only at some time:
+		// the copy's mounts are read as the chroot is entered.
+		"chroot": "#!/bin/sh\nif grep -qxF -- \"$1/var/lib/billet-github-api\" " + fx.mounts + "; then bound=bound; else bound=unbound; fi\n" +
+			"echo \"$bound\" >" + dir + "/bound-$3\nshift 2\nexec " + filepath.Join(dir, "completer") + " \"$@\"\n",
 		// THE COMPLETER GROWS THE DISK by the component's size, then reports.
 		"completer-body": "",
 	} {
@@ -54,7 +60,10 @@ func newTrialFixture(t *testing.T) trialFixture {
 	}
 	// THE DISK IS REWRITTEN AT ONCE, never truncated and refilled, as a real df
 	// never answers with nothing while the sampler reads it.
+	// THE COMPLETER SAYS WHAT CURL_HOME IT WAS HANDED, which is how its installers'
+	// curl finds the build's GitHub API credential.
 	writeExecutable(t, filepath.Join(dir, "completer"), "#!/bin/sh\nname=$1\n"+
+		"echo \"${CURL_HOME-unset}\" >"+dir+"/curl-home-$name\n"+
 		"grow=$(cat "+dir+"/grow-$name 2>/dev/null || echo 100000000)\n"+
 		"echo $(( $(cat "+fx.used+") + grow )) >"+fx.used+".new && mv "+fx.used+".new "+fx.used+"\n"+
 		// HELD LONG ENOUGH FOR THE SAMPLER, as a real install's minutes are.
@@ -78,6 +87,7 @@ func newTrialFixture(t *testing.T) trialFixture {
 	fx.script = "#!/usr/bin/env bash\nset -euo pipefail\n" +
 		"SCRIPT_DIR=" + scriptDir + "\nWORK=" + filepath.Join(dir, "work") + "\n" +
 		"COMPONENTS='android-sdk codeql '\nTRIAL_DIR=''\nTRIAL_PID=''\n" +
+		"GITHUB_CREDENTIALS=${BILLET_TEST_CREDENTIALS:-}\nTRIAL_GITHUB_DIR=/var/lib/billet-github-api\n" +
 		"TRIAL_TIMEOUT=1m\nTRIAL_POLL=0\nTRIAL_REPORT=" + fx.report + "\nTRIAL_PATH=" + fx.fakes + ":/usr/bin:/bin\n" +
 		guestImageFunction(t, "fs_used") + "\n" +
 		guestImageFunction(t, "unmount_under") + "\n" +
@@ -96,6 +106,7 @@ func (fx trialFixture) run(t *testing.T) (string, error) {
 	}
 	cmd := exec.CommandContext(t.Context(), "bash", path)
 	cmd.Env = append(os.Environ(), "PATH="+fx.fakes+":"+os.Getenv("PATH"))
+	cmd.Env = append(cmd.Env, fx.env...)
 	out, err := cmd.CombinedOutput()
 
 	return string(out), err
@@ -140,6 +151,55 @@ func TestATrialCompletionMeasuresEachComponentOnItsOwnCopy(t *testing.T) {
 
 	if mounts, err := os.ReadFile(fx.mounts); err != nil || len(bytes.TrimSpace(mounts)) != 0 {
 		t.Fatalf("the trial left mounts behind (%v): %q", err, mounts)
+	}
+}
+
+// THE TRIAL'S INSTALLERS ASK GITHUB'S API WITH THE BUILD'S TOKEN, WHEN IT HAS ONE
+// (#993): the credential directory, beside the token and on no path the copy is
+// otherwise given, is bound into each copy where the completer is told it is, and
+// the completer is handed CURL_HOME naming it; a build without one binds and hands
+// nothing, and every installer asks anonymously, as before.
+func TestATrialCompletionHandsTheGitHubCredentialToItsInstallers(t *testing.T) {
+	t.Parallel()
+
+	for _, credentials := range []string{"/var/lib/billet-guest-api-token.x1y2z3/build.abc123", ""} {
+		fx := newTrialFixture(t)
+		fx.env = []string{"BILLET_TEST_CREDENTIALS=" + credentials}
+		if out, err := fx.run(t); err != nil {
+			t.Fatalf("the trial failed: %v\n%s", err, out)
+		}
+		mounts, err := os.ReadFile(filepath.Join(fx.dir, "mount.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// THE CREDENTIAL DIRECTORY ITSELF, AT THE COPY'S OWN FIXED PATH, in each copy.
+		bind := "--bind " + credentials + " " + filepath.Join(fx.dir, "work", "trial", "merged") + "/var/lib/billet-github-api\n"
+		bound := strings.Count(string(mounts), bind)
+		if credentials != "" && bound != 2 || credentials == "" && strings.Contains(string(mounts), "billet-github-api") {
+			t.Errorf("with credentials %q, the credential directory was bound into %d copies, want one each:\n%s",
+				credentials, bound, mounts)
+		}
+		want, live := "/var/lib/billet-github-api", "bound"
+		if credentials == "" {
+			want, live = "unset", "unbound"
+		}
+		for _, component := range []string{"android-sdk", "codeql"} {
+			got, err := os.ReadFile(filepath.Join(fx.dir, "bound-"+component))
+			if err != nil || strings.TrimSpace(string(got)) != live {
+				t.Errorf("with credentials %q, the copy for %s was %q when its completer started (%v), want %s",
+					credentials, component, got, err, live)
+			}
+		}
+		for _, component := range []string{"android-sdk", "codeql"} {
+			got, err := os.ReadFile(filepath.Join(fx.dir, "curl-home-"+component))
+			if err != nil {
+				t.Fatalf("the completer for %s never ran: %v", component, err)
+			}
+			if strings.TrimSpace(string(got)) != want {
+				t.Errorf("with credentials %q, the completer for %s saw CURL_HOME %q, want %q",
+					credentials, component, strings.TrimSpace(string(got)), want)
+			}
+		}
 	}
 }
 

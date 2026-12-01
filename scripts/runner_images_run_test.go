@@ -18,9 +18,14 @@ import (
 // per call with the argv joined by `|`, and does the file work inside $ROOT.
 // It EXECUTES only what the runner runs as a step (argv starting with the
 // environment wrapper, or runuser and then it), with target paths moved under
-// $ROOT and the target's /etc/environment at $ROOT/etc/environment; anything
-// else, the prepares included, is logged and never run on the machine running
-// the test.
+// $ROOT and the target's /etc/environment at $ROOT/etc/environment, and the few
+// commands it runs for the runner itself: the fragment that makes the GitHub
+// credential's directory, run as it is with only stat stood in for (answering
+// BILLET_TEST_RUN_FS, or failing for `fail`, and recording what it was asked
+// about in $ROOT/stat.args), the credential's removal from under $ROOT, and the
+// digest of /etc/environment a retry compares. Anything else, the prepares included, is
+// logged and never run on the machine running the test. A destination already
+// under $ROOT, as a test's BILLET_RI_GITHUB_DIR is, is not moved again.
 const fakeTargetDriver = `#!/bin/sh
 set -eu
 log=$BILLET_TEST_ROOT/driver.log
@@ -31,7 +36,45 @@ exec)
 	# The final check for a leftover update-grub stand-in: absent (1) unless a
 	# test stages another answer.
 	if [ "$1" = sh ] && [ "$2" = -c ]; then
-		case "$3" in *billet-update-grub-stand-in*) exit "${BILLET_TEST_STANDIN_STATUS:-1}" ;; esac
+		case "$3" in
+		*billet-update-grub-stand-in*) exit "${BILLET_TEST_STANDIN_STATUS:-1}" ;;
+		*"stat -f -c %T"*)
+			bin=$BILLET_TEST_ROOT/.fake-stat
+			mkdir -p "$bin"
+			{
+				echo '#!/bin/sh'
+				echo 'for last; do :; done'
+				echo 'echo "$last" >>"$BILLET_TEST_ROOT/stat.args"'
+				echo '[ -d "$last" ] || { echo "stat: $last: no such directory" >&2; exit 1; }'
+				echo '[ "${BILLET_TEST_RUN_FS-tmpfs}" != fail ] || exit 1'
+				echo 'echo "${BILLET_TEST_RUN_FS-tmpfs}"'
+			} >"$bin/stat"
+			chmod 0755 "$bin/stat"
+			# BILLET_TEST_CUT_NAME cuts the answer to that many bytes, as a driver that
+			# lost the rest of it would.
+			[ -n "${BILLET_TEST_CUT_NAME:-}" ] || PATH=$bin:$PATH exec "$@"
+			status=0
+			out=$(PATH=$bin:$PATH "$@") || status=$?
+			printf '%s' "$out" | head -c "$BILLET_TEST_CUT_NAME"
+			exit "$status"
+			;;
+		esac
+	fi
+	if [ "$1" = cksum ] && [ "$2" = /etc/environment ]; then
+		# BILLET_TEST_CKSUM=empty answers success with nothing, as a driver that lost
+		# the answer would.
+		[ "${BILLET_TEST_CKSUM:-}" != empty ] || exit 0
+		# AS cksum ANSWERS FOR A FILE IT IS NAMED: the checksum, the length, the name;
+		# cut short after the length's first digit under BILLET_TEST_CKSUM=cut.
+		set -- $(cksum <"$BILLET_TEST_ROOT/etc/environment")
+		if [ "${BILLET_TEST_CKSUM:-}" = cut ]; then echo "$1 $(printf %s "$2" | head -c 1)"; exit 0; fi
+		# AND TWICE, as an answer one line of which is whole.
+		[ "${BILLET_TEST_CKSUM:-}" != twice ] || echo "$1 $2 /etc/environment"
+		echo "$1 $2 /etc/environment"
+		exit 0
+	fi
+	if [ "$1" = rm ]; then
+		case "$4" in "$BILLET_TEST_ROOT"/*) exec rm -rf -- "$4" ;; esac
 	fi
 	if [ "$1" = runuser ]; then shift 4; fi
 	[ "$1" = /var/tmp/billet-ri/with-environment ] || exit 0
@@ -41,8 +84,12 @@ exec)
 	;;
 copy-in)
 	if [ -z "$2" ] && [ "${BILLET_TEST_PERMISSIVE_COPY:-}" = 1 ]; then exit 0; fi
-	mkdir -p "$(dirname "$BILLET_TEST_ROOT$3")"
-	cp -R "$2" "$BILLET_TEST_ROOT$3"
+	case "$3" in
+	"$BILLET_TEST_ROOT"/*) dest=$3 ;;
+	*) dest=$BILLET_TEST_ROOT$3 ;;
+	esac
+	mkdir -p "$(dirname "$dest")"
+	cp -R "$2" "$dest"
 	;;
 copy-out) cp -R "$BILLET_TEST_ROOT$2" "$3" ;;
 reboot) printf 'next=%s\n' "${BILLET_RI_NEXT_STEP:-}" >>"$log" ;;

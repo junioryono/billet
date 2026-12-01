@@ -17,7 +17,7 @@ import (
 
 // amiBuild is every file the EC2 builder runs, at its path under scripts/.
 //
-//go:embed run-runner-images.sh check-guest-component.sh
+//go:embed run-runner-images.sh check-guest-component.sh github-api-credentials.sh
 //go:embed ami/build-ami.sh ami/ami-target.sh ami/billet-ami-build.service
 //go:embed runner-images/upstream/helpers runner-images/upstream/images/ubuntu runner-images/completer
 //go:embed runner-images/plan.json runner-images/plan-arm64.json runner-images/differences.tsv
@@ -55,6 +55,7 @@ var amiBuildExecutables = []string{
 	"ami/ami-target.sh",
 	"ami/build-ami.sh",
 	"check-guest-component.sh",
+	"github-api-credentials.sh",
 	"run-runner-images.sh",
 	"runner-images/completer/run",
 	"runner-images/install-completer.sh",

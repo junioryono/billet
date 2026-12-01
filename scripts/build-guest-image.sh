@@ -33,6 +33,14 @@ set -euo pipefail
 export HOME=/root
 unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME XDG_STATE_HOME XDG_RUNTIME_DIR
 
+# A FILE HOLDING A TOKEN GITHUB'S API ACCEPTS, READING PUBLIC DATA (optional;
+# #993). GitHub's template resolves releases through the API, 60 calls an hour per
+# address when anonymous, and a builder sharing its address was refused at step 60.
+# A PATH, NEVER THE TOKEN: chroot keeps the environment, and a process's first
+# environment stays readable in /proc whatever the shell unsets, so the token is
+# only ever in files, the image's never.
+GITHUB_API_TOKEN_FILE=${BILLET_GITHUB_API_TOKEN_FILE:-}
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 # ONE PIN FOR EVERY IMAGE BILLET BUILDS, read from the file the Go code embeds.
@@ -521,7 +529,7 @@ fs_used() {
 # and the checks after it do.
 trial_completion() {
 	local img=$1 dir="$WORK/trial" report="$TRIAL_REPORT" sub
-	local component before peak used line status space components="[]"
+	local component before peak used line status space components="[]" trial_env
 
 	TRIAL_DIR=$dir
 	mkdir -p "$dir/lower"
@@ -542,11 +550,24 @@ trial_completion() {
 		for sub in proc sys dev dev/pts run; do
 			mount --bind "/$sub" "$dir/merged/$sub"
 		done
+		# THE CREDENTIAL, AND ONLY IT, where the completer is told it is: it lives
+		# beside the token, on a mount nothing else bound here reaches, and is seen at
+		# a fixed path of the copy's own.
+		if [ -n "$GITHUB_CREDENTIALS" ]; then
+			mkdir -p "$dir/merged$TRIAL_GITHUB_DIR"
+			mount --bind "$GITHUB_CREDENTIALS" "$dir/merged$TRIAL_GITHUB_DIR"
+		fi
 		rm -f "$report"
+
+		# THE INSTALLERS ASK GITHUB'S API TOO (geckodriver, CodeQL's bundle), on this
+		# builder's address: through the token's configuration, which the copy has
+		# bound in, never through a file in the copy.
+		trial_env=(PATH="$TRIAL_PATH" BILLET_COMPLETION_REPORT="$report")
+		[ -z "$GITHUB_CREDENTIALS" ] || trial_env+=(CURL_HOME="$TRIAL_GITHUB_DIR")
 
 		before=$(fs_used "$dir")
 		peak=$before
-		env -i PATH="$TRIAL_PATH" BILLET_COMPLETION_REPORT="$report" \
+		env -i "${trial_env[@]}" \
 			timeout -k 60 "$TRIAL_TIMEOUT" chroot "$dir/merged" /opt/billet/complete/run "$component" &
 		TRIAL_PID=$!
 		while kill -0 "$TRIAL_PID" 2>/dev/null; do
@@ -706,12 +727,103 @@ unmount_rootfs() {
 on_signal() {
 	local signal="$1"
 
+	forget_github_credentials || true
 	stop_runner_images
 	unmount_trial
 	unmount_rootfs
 
 	trap - "$signal"
 	kill -s "$signal" $$
+}
+
+# GITHUB_CREDENTIALS is the directory holding the GitHub API token and the curl
+# configuration that sends it to api.github.com alone, or empty; the traps read it.
+GITHUB_CREDENTIALS=""
+# Where a trial completion's copy sees that directory: a fixed path of the copy's
+# own, outside anything the completer cleans and whatever the token's own path is.
+TRIAL_GITHUB_DIR=/var/lib/billet-github-api
+
+# prepare_github_credentials copies the token into GITHUB_CREDENTIALS, a fresh
+# directory beside the token file, on the tmpfs its giver keeps it on, proved one:
+# so whoever made that tmpfs ends every copy by unmounting it (the workflow does,
+# whatever the build did), and nothing else a chroot of the image is given holds
+# one. The runner copies it into the booted image's own /run for the template, and
+# the trial completion binds this directory alone into its copy. No token is a
+# build that asks GitHub's API anonymously, and says so.
+prepare_github_credentials() {
+	if [ -z "$GITHUB_API_TOKEN_FILE" ]; then
+		echo "no BILLET_GITHUB_API_TOKEN_FILE: the template and the trial completion ask GitHub's API anonymously, 60 times an hour per address"
+		return 0
+	fi
+	if [ ! -r "$GITHUB_API_TOKEN_FILE" ]; then
+		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which cannot be read" >&2
+		return 1
+	fi
+	# THE FILE ITSELF, never a link: the tmpfs proved below is its directory's.
+	if [ -L "$GITHUB_API_TOKEN_FILE" ]; then
+		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which is a symbolic link" >&2
+		return 1
+	fi
+	# A REGULAR FILE OF A TOKEN'S SIZE, before anything copies it: a FIFO would hold
+	# the build, and a device or a large file would fill the tmpfs it is copied to.
+	local size
+	if [ ! -f "$GITHUB_API_TOKEN_FILE" ] || ! size=$(wc -c <"$GITHUB_API_TOKEN_FILE") ||
+		[ "$size" -gt 4097 ]; then
+		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which is not a regular file of a token's size" >&2
+		return 1
+	fi
+	local parent fs
+	# THE DIRECTORY AS IT IS, NOT AS IT IS SPELLED: a link to it, inside WORK say,
+	# goes when WORK is cleared, and the copy made through it would be left behind.
+	if ! parent=$(dirname -- "$GITHUB_API_TOKEN_FILE") || [ -z "$parent" ] ||
+		! parent=$(realpath -- "$parent") || [ -z "$parent" ]; then
+		echo "could not tell which directory holds $GITHUB_API_TOKEN_FILE" >&2
+		return 1
+	fi
+	if ! fs=$(stat -f -c %T -- "$parent"); then
+		echo "could not tell what filesystem $parent is on, so the GitHub API token is not copied there" >&2
+		return 1
+	fi
+	if [ "$fs" != tmpfs ]; then
+		echo "$parent, which holds the GitHub API token, is on ${fs:-an unnamed filesystem}, not a tmpfs; refusing to write copies of it to a disk" >&2
+		return 1
+	fi
+	GITHUB_CREDENTIALS=$(mktemp -d "$parent/build.XXXXXX") || return 1
+	# COPIED, NEVER READ INTO THE SHELL (an expansion is what xtrace prints), and no
+	# more than a token's size of it whatever the file became since it was measured.
+	(umask 077 && head -c 4098 -- "$GITHUB_API_TOKEN_FILE" >"$GITHUB_CREDENTIALS/token" &&
+		chmod 0600 "$GITHUB_CREDENTIALS/token") || return 1
+	# WRITTEN FOR WHERE THE TRIAL'S COPY SEES IT; the runner writes the template's own.
+	"$SCRIPT_DIR/github-api-credentials.sh" "$GITHUB_CREDENTIALS/token" "$GITHUB_CREDENTIALS" "$TRIAL_GITHUB_DIR"
+}
+
+# credentials_outside_work fails when the token's copy, and so the token it was
+# copied beside, is at or under WORK, which the build unmounts and deletes as it
+# starts, the caller's token with it.
+credentials_outside_work() {
+	[ -n "$GITHUB_CREDENTIALS" ] || return 0
+	local credentials
+	if ! credentials=$(realpath -- "$GITHUB_CREDENTIALS"); then
+		echo "could not tell where the GitHub API token's copy is" >&2
+		return 1
+	fi
+	case "$credentials/" in
+		"$WORK"/*)
+			echo "BILLET_GITHUB_API_TOKEN_FILE is under WORK=$WORK, which this build clears; keep it on a tmpfs of its own" >&2
+			return 1
+			;;
+	esac
+}
+
+# forget_github_credentials removes the token and its configuration once nothing
+# left asks GitHub's API, and from the traps.
+forget_github_credentials() {
+	[ -n "$GITHUB_CREDENTIALS" ] || return 0
+	if ! rm -rf -- "$GITHUB_CREDENTIALS"; then
+		echo "could not remove the GitHub API credential at $GITHUB_CREDENTIALS" >&2
+		return 1
+	fi
+	GITHUB_CREDENTIALS=""
 }
 
 # TRIAL_DIR is the directory a trial completion has mounts under, or empty, and
@@ -768,7 +880,9 @@ unmount_under() {
 # rootfs is stopped before the rootfs is unmounted, and unmount_rootfs refuses when
 # that stop could not be proved; the sequence is stated once, here. A trial
 # completion mounts the finished image, never the rootfs, after both.
-trap 'stop_runner_images; unmount_trial; unmount_rootfs' EXIT
+# THE TOKEN GOES FIRST: errexit holds in a trap, so a stop or an unmount that fails
+# ends it, and whatever came after would be left behind.
+trap 'forget_github_credentials || true; stop_runner_images; unmount_trial; unmount_rootfs' EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
@@ -962,6 +1076,7 @@ run_runner_images_build() {
 		BILLET_RI_SCOPE="$SCOPE" \
 		BILLET_RI_IMAGE_VERSION="$(date -u +%Y%m%d).billet" \
 		BILLET_RI_OUT="$WORK/runner-images" \
+		BILLET_RI_GITHUB_TOKEN_FILE="${GITHUB_CREDENTIALS:+$GITHUB_CREDENTIALS/token}" \
 		"$SCRIPT_DIR/run-runner-images.sh"
 
 	# WHAT THE GUEST MECHANISM NEEDS THAT GITHUB'S IMAGE DOES NOT CARRY: dnsmasq-base
@@ -1072,10 +1187,15 @@ main() {
 	# BEFORE ANYTHING IS BUILT, because this file decides what goes in.
 	verify_toolset
 
+	prepare_github_credentials
+
 	# ONE SPELLING PER DIRECTORY, before anything is derived from it: a trailing
 	# slash or a `..` would otherwise give one workspace two locks and two machine
 	# names, and a second build would clear the first one's workspace under it.
 	WORK=$(realpath -m -- "$WORK")
+
+	# THE TOKEN OUTSIDE THE WORKSPACE, before the workspace is cleared.
+	credentials_outside_work || exit 1
 
 	local rootfs="$WORK/rootfs" img="$WORK/$IMAGE_NAME.ext4"
 
@@ -3186,6 +3306,10 @@ NET
 		echo "=== trial completion of what the image leaves out ==="
 		trial_completion "$img"
 	fi
+
+	# NOTHING AFTER THE TRIAL ASKS GITHUB'S API, and nothing is published while a copy
+	# of the token remains: a publication replaces the trap that would retry this.
+	forget_github_credentials || exit 1
 
 	# WHAT WAS ACTUALLY BUILT, WRITTEN WHERE SOMETHING ELSE CAN READ IT.
 	#
