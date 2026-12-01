@@ -469,6 +469,11 @@ func TestTwoHandlesOnOneLedgerShareItsLockKey(t *testing.T) {
 	}
 }
 
+// scenarioBound bounds one isolation scenario from its open to its last
+// assertion, so a stalled server fails the test rather than the package's
+// timeout.
+const scenarioBound = time.Minute
+
 // isolationDefaults are the session defaults a write must not inherit: the two
 // whose snapshot is taken at a transaction's first statement.
 var isolationDefaults = []struct{ name, level string }{
@@ -482,8 +487,8 @@ var isolationDefaults = []struct{ name, level string }{
 //
 // A STARTUP PARAMETER IN THE TEST'S OWN DSN, never ALTER ROLE: the role is the
 // CI server's shared one, and a transaction inherits the session's default
-// whichever of the two set it.
-func openPostgresAtDefault(t *testing.T, level string) *DB {
+// whichever of the two set it. ctx bounds the open, the claim and the read.
+func openPostgresAtDefault(ctx context.Context, t *testing.T, level string) *DB {
 	t.Helper()
 
 	u, err := url.Parse(string(requirePostgres(t)))
@@ -495,19 +500,19 @@ func openPostgresAtDefault(t *testing.T, level string) *DB {
 	q.Set("default_transaction_isolation", level)
 	u.RawQuery = q.Encode()
 
-	db, err := OpenPostgres(t.Context(), t.TempDir(), DSN(u.String()))
+	db, err := OpenPostgres(ctx, t.TempDir(), DSN(u.String()))
 	if err != nil {
 		t.Fatalf("OpenPostgres under a %s default: %v", level, err)
 	}
 
 	t.Cleanup(func() { _ = db.Close() })
 
-	if _, err := db.ClaimController(t.Context(), "host-a", testDeployment); err != nil {
+	if _, err := db.ClaimController(ctx, "host-a", testDeployment); err != nil {
 		t.Fatalf("ClaimController under a %s default: %v", level, err)
 	}
 
 	var got string
-	if err := db.w.QueryRowContext(t.Context(), `SHOW default_transaction_isolation`).Scan(&got); err != nil {
+	if err := db.w.QueryRowContext(ctx, `SHOW default_transaction_isolation`).Scan(&got); err != nil {
 		t.Fatalf("read the writer's default isolation: %v", err)
 	}
 
@@ -527,11 +532,14 @@ func TestAPostgresWriteRunsAtReadCommittedWhateverTheDefault(t *testing.T) {
 	for _, d := range append([]struct{ name, level string }{{"read_committed", "read committed"}},
 		isolationDefaults...) {
 		t.Run(d.name, func(t *testing.T) {
-			db := openPostgresAtDefault(t, d.level)
+			ctx, cancel := context.WithTimeout(t.Context(), scenarioBound)
+			t.Cleanup(cancel)
+
+			db := openPostgresAtDefault(ctx, t, d.level)
 
 			var got string
-			if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-				return tx.QueryRowContext(t.Context(), `SHOW transaction_isolation`).Scan(&got)
+			if err := db.Tx(ctx, func(tx *sql.Tx) error {
+				return tx.QueryRowContext(ctx, `SHOW transaction_isolation`).Scan(&got)
 			}); err != nil {
 				t.Fatalf("Tx: %v", err)
 			}
@@ -562,14 +570,14 @@ func TestAPostgresWriteRunsAtReadCommittedWhateverTheDefault(t *testing.T) {
 func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
 	for _, d := range isolationDefaults {
 		t.Run(d.name, func(t *testing.T) {
-			plane := openPostgresAtDefault(t, d.level)
-
-			// ONE BOUND FOR THE SCENARIO, so a stalled server fails the test
-			// rather than the package's timeout.
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), scenarioBound)
 			t.Cleanup(cancel)
 
-			if _, err := plane.w.ExecContext(ctx, `SET lock_timeout = '60s'`); err != nil {
+			plane := openPostgresAtDefault(ctx, t, d.level)
+
+			// LONGER THAN THE SCENARIO, so within it the observed wait can only
+			// end in the lock.
+			if _, err := plane.w.ExecContext(ctx, `SET lock_timeout = '120s'`); err != nil {
 				t.Fatalf("widen the writer's lock_timeout: %v", err)
 			}
 
@@ -592,7 +600,7 @@ func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
 			// is cancelled, and database/sql binds a transaction to the context
 			// it began on. Bounded all the same; database/sql rolls the
 			// transaction back when this one ends.
-			holderCtx, cancelHolder := context.WithTimeout(context.WithoutCancel(t.Context()), time.Minute)
+			holderCtx, cancelHolder := context.WithTimeout(context.WithoutCancel(t.Context()), scenarioBound)
 			t.Cleanup(cancelHolder)
 
 			claim, err := successor.BeginTx(holderCtx, nil)
@@ -674,8 +682,8 @@ func TestAPostgresWriteSeesTheClaimItWaitedBehind(t *testing.T) {
 			}
 
 			if _, _, retries := obs.snapshot(); retries != 0 {
-				t.Fatalf("the write retried its BEGIN %d times, so the attempt that won the lock "+
-					"was not the one observed waiting and the test proved nothing", retries)
+				t.Fatalf("the write retried its BEGIN %d times, so the test cannot establish that "+
+					"the attempt observed waiting is the one that won the lock", retries)
 			}
 		})
 	}
