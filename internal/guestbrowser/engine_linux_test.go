@@ -3,10 +3,12 @@
 package guestbrowser
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -368,6 +370,11 @@ func TestTheAccountMustPassAndReadAsTheKernelWouldJudgeIt(t *testing.T) {
 		t.Error("a relative path was taken as passable")
 	}
 
+	// A DIRECTORY OTHERS MAY LIST, so only the file's own mode is asked below.
+	if err := os.Chmod(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.WriteFile(filepath.Join(state, policyFile), policyBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -391,11 +398,22 @@ func TestTheAccountMustPassAndReadAsTheKernelWouldJudgeIt(t *testing.T) {
 func runningBrowser(t *testing.T, launch, dir string) *browser {
 	t.Helper()
 
-	cmd := exec.Command("/bin/sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done") //nolint:noctx // ended by the test's close
+	// READY ONLY ONCE ITS TRAP IS SET, which it says: a TERM before would end it
+	// uncleanly.
+	cmd := exec.Command("/bin/sh", "-c", "trap 'exit 0' TERM; echo ready; while :; do sleep 0.1; done") //nolint:noctx // ended by the test's close
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
+	}
+
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "ready\n" {
+		t.Fatalf("the stand-in for Chrome did not say it was ready: %q, %v", line, err)
 	}
 
 	f := newFakeChrome(t)
@@ -414,7 +432,7 @@ func runningBrowser(t *testing.T, launch, dir string) *browser {
 		}
 	}()
 
-	b := &browser{launch: launch, dir: dir, profile: filepath.Join(dir, "profile"), chrome: cmd, cdp: f.conn,
+	b := &browser{launch: launch, uid: testAccount, dir: dir, profile: filepath.Join(dir, "profile"), chrome: cmd, cdp: f.conn,
 		exited: make(chan struct{}), reaped: make(chan struct{}), attached: map[string]string{},
 		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
 
@@ -448,6 +466,7 @@ func TestAProfileKeptAfterAFailedSaveIsPackedWhenAskedAgain(t *testing.T) {
 
 	e := NewEngine(Config{State: state})
 	e.stateOwner = uint32(os.Getuid())
+	e.accountEnded = func(uint32) error { return nil }
 
 	dir := filepath.Join(state, launchPrefix+"1")
 	b := runningBrowser(t, testLaunch, dir)
@@ -618,8 +637,22 @@ func TestALeftoverThatCannotBeRemovedRefusesToServe(t *testing.T) {
 	e := NewEngine(Config{State: state})
 	e.stateOwner = uint32(os.Getuid())
 
-	if err := e.reclaim(); err == nil {
-		t.Error("an engine served with an earlier launch it could not remove")
+	// THE STATE DIRECTORY ITSELF IS ONE THE ENGINE TAKES, so only the leftover refuses.
+	if err := e.stateDir(); err != nil {
+		t.Fatalf("the test's state directory was refused: %v", err)
+	}
+
+	ls := Listeners{Control: listen(t), CDP: listen(t), View: listen(t), Input: listen(t)}
+
+	err := ServeOn(t.Context(), e, ls)
+	if err == nil || !strings.Contains(err.Error(), "could not be removed") {
+		t.Fatalf("ServeOn = %v, want a refusal for the leftover", err)
+	}
+
+	for name, l := range map[string]net.Listener{"control": ls.Control, "cdp": ls.CDP, "view": ls.View, "input": ls.Input} {
+		if _, err := l.Accept(); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("the %s listener was left open: %v", name, err)
+		}
 	}
 }
 
@@ -783,4 +816,65 @@ func TestAMainFrameCommitInThePipeMakesANewDocument(t *testing.T) {
 
 	_ = f.out.Close()
 	<-done
+}
+
+// testAccount is the browser account a unit test's launches name: never the test's own,
+// and never ended for real, since the engine's seam stands in.
+const testAccount = 4242
+
+// A STOP IS CLEAN ONLY ONCE NOTHING OF THE ACCOUNT RUNS, and a launch starts only then:
+// a helper of Chrome's that outlived its launch could be writing the profile being
+// packed, or reach the next.
+func TestNothingOfTheAccountMayOutliveALaunch(t *testing.T) {
+	state := t.TempDir()
+
+	e := NewEngine(Config{State: state})
+	e.stateOwner = uint32(os.Getuid())
+
+	var asked []uint32
+
+	e.accountEnded = func(uid uint32) error {
+		asked = append(asked, uid)
+
+		return errAccountNotEnded
+	}
+
+	dir := filepath.Join(state, launchPrefix+"1")
+	b := runningBrowser(t, testLaunch, dir)
+
+	if err := os.MkdirAll(filepath.Join(b.profile, "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	e.cur = b
+
+	if _, err := e.Stop(t.Context(), testLaunch, true); !errors.Is(err, ErrUncleanExit) {
+		t.Errorf("a stop whose account still ran a process: %v, want ErrUncleanExit", err)
+	}
+
+	if !slices.Equal(asked, []uint32{testAccount}) {
+		t.Errorf("the account asked to end was %v, want the launch's", asked)
+	}
+
+	pb := &browser{uid: testAccount}
+	if err := e.prepare(pb, nil); !errors.Is(err, ErrInternal) {
+		t.Errorf("a launch while the account still ran a process: %v, want ErrInternal", err)
+	}
+}
+
+// THE ACCOUNT ENDED IS NEVER ROOT'S OR THE ENGINE'S OWN.
+func TestEndingAnAccountRefusesRootsAndItsOwn(t *testing.T) {
+	for _, uid := range []uint32{0, uint32(os.Getuid())} {
+		if err := endAccount(uid); err == nil {
+			t.Errorf("endAccount(%d) was not refused", uid)
+		}
+	}
+}
+
+// A PROCESS'S OWNER IS READ AS THE KERNEL HAS IT: this test's own.
+func TestAProcesssOwnerIsReadFromItsStatus(t *testing.T) {
+	uid, live, err := processOwner(os.Getpid())
+	if err != nil || uid != uint32(os.Getuid()) || !live {
+		t.Errorf("processOwner(self) = %d, %v, %v; want %d, live", uid, live, err, os.Getuid())
+	}
 }

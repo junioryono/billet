@@ -353,7 +353,7 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile, expand int
 		dir, file := packKind(name)
 
 		switch {
-		case hdr.Typeflag == tar.TypeDir && dir:
+		case hdr.Typeflag == tar.TypeDir && dir && hdr.Size == 0:
 			if err := root.Mkdir(name, 0o700); err != nil {
 				if shapeError(err) {
 					return ErrPackInvalid

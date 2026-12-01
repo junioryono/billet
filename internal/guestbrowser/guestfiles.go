@@ -79,6 +79,39 @@ func trusted(dir string, owner uint32) error {
 	}
 }
 
+// provedDir proves dir trusted, making it with mode if it is absent: the nearest of it
+// and its ancestors that exists is proved before anything is made under it.
+func provedDir(dir string, owner uint32, mode os.FileMode) error {
+	if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+		return errors.New("guestbrowser: " + dir + " is not a clean absolute path")
+	}
+
+	existing := dir
+
+	for {
+		_, err := os.Lstat(existing)
+		if err == nil {
+			break
+		}
+
+		if !errors.Is(err, fs.ErrNotExist) || existing == "/" {
+			return err
+		}
+
+		existing = filepath.Dir(existing)
+	}
+
+	if err := trusted(existing, owner); err != nil {
+		return err
+	}
+
+	if err := os.MkdirAll(dir, mode); err != nil {
+		return err
+	}
+
+	return trusted(dir, owner)
+}
+
 // THE POLICY THE ENGINE INSTALLS BEFORE EVERY LAUNCH, where Chrome on Linux reads its
 // mandatory policy (chromeenterprise.google, read 2026-12-01). Saving passwords and
 // autofill addresses and cards are off, so nothing is stored to begin with: without
@@ -112,9 +145,13 @@ const (
 // unless it is what was written, or if another file there sets one of its policies
 // otherwise, or might: Chrome merges every file in the directory, and which of two
 // conflicting files wins is not the engine's to know.
-func installPolicy(dir string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("guestbrowser: make the policy directory: %w", err)
+//
+// THE DIRECTORY IS PROVED FIRST, as the state directory is: Chrome watches it and reads
+// whatever is there, so one another account could write is one whose policy anyone
+// could replace. owner is root but in tests.
+func installPolicy(dir string, owner uint32) error {
+	if err := provedDir(dir, owner, 0o755); err != nil {
+		return fmt.Errorf("guestbrowser: the policy directory: %w", err)
 	}
 
 	if _, err := (durablefile.Installer{}).Install(dir, policyFile, 0o644, func(w io.Writer) error {
@@ -134,7 +171,7 @@ func installPolicy(dir string) error {
 		return errors.New("guestbrowser: the policy read back is not the one written")
 	}
 
-	return noConflictingPolicy(dir)
+	return noConflictingPolicy(dir, owner)
 }
 
 // noConflictingPolicy refuses a policy directory holding another file that sets one of
@@ -142,7 +179,7 @@ func installPolicy(dir string) error {
 // regular file, one it could not read, or one it cannot read as a JSON object. Chrome
 // reads every file there, whatever its name, and is laxer than Go's JSON (a trailing
 // comma, a byte-order mark), so what Go cannot read may be a policy Chrome applies.
-func noConflictingPolicy(dir string) error {
+func noConflictingPolicy(dir string, owner uint32) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("guestbrowser: list the policy directory: %w", err)
@@ -157,8 +194,22 @@ func noConflictingPolicy(dir string) error {
 			continue
 		}
 
-		data, err := regularfile.ReadFile(filepath.Join(dir, entry.Name()), maxPolicyFile,
-			regularfile.Options{NoFollow: true})
+		f, info, err := regularfile.Open(filepath.Join(dir, entry.Name()), regularfile.Options{NoFollow: true})
+		if err != nil {
+			return fmt.Errorf("guestbrowser: read another policy file: %w", err)
+		}
+
+		// ONE THAT ANOTHER ACCOUNT COULD CHANGE, after it is read, is no policy to rely on.
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || (st.Uid != 0 && st.Uid != owner) || info.Mode().Perm()&0o022 != 0 || info.Size() > maxPolicyFile {
+			_ = f.Close()
+
+			return errors.New("guestbrowser: another policy file may be written by another account")
+		}
+
+		data, err := io.ReadAll(io.LimitReader(f, maxPolicyFile+1))
+		_ = f.Close()
+
 		if err != nil {
 			return fmt.Errorf("guestbrowser: read another policy file: %w", err)
 		}

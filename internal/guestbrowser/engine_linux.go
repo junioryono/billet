@@ -85,6 +85,10 @@ type Engine struct {
 	// a profile after its browser exited cleanly and before it is packed.
 	observedBy func(version, observed, string)
 	exitedBy   func(profile string)
+	// accountEnded ends every process of the browser account and says none remains: an
+	// error is one that would not end, or could not be told. A unit test stands in for
+	// it, since its own account is no browser's.
+	accountEnded func(uid uint32) error
 
 	op       sync.Mutex
 	kept     *kept
@@ -112,7 +116,7 @@ func NewEngine(cfg Config) *Engine {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
 
-	return &Engine{cfg: cfg, marker: UniqueMarker}
+	return &Engine{cfg: cfg, marker: UniqueMarker, accountEnded: endAccount}
 }
 
 // browser is one launch.
@@ -145,6 +149,9 @@ type browser struct {
 	// info is each attached target's latest address and title, as Chrome last said
 	// them, which its page is published with once it is prepared.
 	info map[string]targetInfo
+	// order is each attached target's place, by when it attached.
+	order    map[string]uint64
+	attaches uint64
 	// reaped is closed once the launch's Chrome is reaped, so nothing waits on a watch
 	// that was lost.
 	reaped     chan struct{}
@@ -397,7 +404,7 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 
 	started, err := e.launch(ctx, b, add)
 	if err != nil {
-		e.stopProcesses(b)
+		_ = e.stopProcesses(b)
 		e.removeDir(b)
 
 		return Started{}, err
@@ -470,7 +477,7 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 		}
 	}
 
-	if err := installPolicy(e.cfg.PolicyDir); err != nil {
+	if err := installPolicy(e.cfg.PolicyDir, e.stateOwner); err != nil {
 		e.cfg.Log.Warn("could not install the browser policy", "error", err)
 
 		return nil, Addition{}, ErrInternal
@@ -495,7 +502,7 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 
 	return &browser{id: id, uid: uid, gid: gid, launch: launch, exited: make(chan struct{}),
 		reaped: make(chan struct{}), attached: map[string]string{}, ready: map[string]bool{},
-		waiting: map[string]chan string{}, info: map[string]targetInfo{}}, add, nil
+		waiting: map[string]chan string{}, info: map[string]targetInfo{}, order: map[string]uint64{}}, add, nil
 }
 
 // prepare makes the launch's directory, its profile and a home of its own, and restores
@@ -511,6 +518,13 @@ func (e *Engine) prepare(b *browser, pack io.Reader) error {
 
 	if err := passable(e.cfg.State, "", uid, gid); err != nil {
 		e.cfg.Log.Warn("the browser account cannot reach the browser state directory", "error", err)
+
+		return ErrInternal
+	}
+
+	// NOTHING OF AN EARLIER LAUNCH RUNS ON BESIDE THIS ONE, as the same account.
+	if err := e.accountEnded(uid); err != nil {
+		e.cfg.Log.Warn("a process of the browser account is still running, so none starts", "error", err)
 
 		return ErrInternal
 	}
@@ -840,6 +854,14 @@ type targetInfo struct {
 	Title    string `json:"title"`
 }
 
+// clipped is t with its address and title clipped as the live view shows them, so a
+// page's text is held at its bound wherever it is kept.
+func (t targetInfo) clipped() targetInfo {
+	t.URL, t.Title = clip(t.URL), clip(t.Title)
+
+	return t
+}
+
 // events handles the browser's events until its connection ends. What a page's
 // lifetime is (attached, gone) is recorded here, in the order Chrome said it, so a
 // page's preparation, which runs apart, never publishes a page already gone.
@@ -858,8 +880,10 @@ func (e *Engine) events(ctx context.Context, b *browser) {
 			}
 
 			b.attachMu.Lock()
+			b.attaches++
 			b.attached[p.TargetInfo.TargetID] = p.SessionID
-			b.info[p.TargetInfo.TargetID] = p.TargetInfo
+			b.info[p.TargetInfo.TargetID] = p.TargetInfo.clipped()
+			b.order[p.TargetInfo.TargetID] = b.attaches
 			b.attachMu.Unlock()
 
 			// NOTHING NEW ONCE THE LAUNCH IS ENDING: its loops are being joined.
@@ -919,7 +943,7 @@ func (b *browser) changed(info targetInfo) {
 	defer b.attachMu.Unlock()
 
 	if _, ok := b.attached[info.TargetID]; ok {
-		b.info[info.TargetID] = info
+		b.info[info.TargetID] = info.clipped()
 	}
 
 	b.hub.updatePage(info.TargetID, info.URL, info.Title)
@@ -948,6 +972,7 @@ func (b *browser) forget(target, session string) {
 		delete(b.attached, target)
 		delete(b.ready, target)
 		delete(b.info, target)
+		delete(b.order, target)
 	}
 
 	if session != "" {
@@ -1026,9 +1051,10 @@ func (e *Engine) setupPage(ctx context.Context, b *browser, session string, info
 		delete(b.waiting, info.TargetID)
 	}
 
-	// PUBLISHED AS CHROME LAST SAID IT IS, not as it was when it attached.
+	// PUBLISHED AS CHROME LAST SAID IT IS, not as it was when it attached, and in its
+	// place by when it attached, not when its preparation ended.
 	latest := b.info[info.TargetID]
-	b.hub.addPage(session, info.TargetID, latest.URL, latest.Title)
+	b.hub.addPageAt(b.order[info.TargetID], session, info.TargetID, latest.URL, latest.Title)
 }
 
 // unprepared ends a page that could not be prepared. A page that might run without its
@@ -1251,7 +1277,12 @@ func (e *Engine) stopRunning(ctx context.Context, b *browser, save bool) (*Saved
 	}()
 
 	clean := e.end(ctx, b)
-	e.stopProcesses(b)
+
+	// CLEAN ONLY ONCE NOTHING OF THE LAUNCH RUNS: a helper of Chrome's still running
+	// could be writing to the profile being packed.
+	if !e.stopProcesses(b) {
+		clean = false
+	}
 
 	if !save {
 		e.removeDir(b)
@@ -1356,8 +1387,9 @@ func (e *Engine) end(ctx context.Context, b *browser) bool {
 }
 
 // stopProcesses ends what a launch runs and reaps it: its viewers, its loops, Chrome if
-// it is still there, and its display.
-func (e *Engine) stopProcesses(b *browser) {
+// it is still there, its display, and every other process of the browser account. It
+// answers whether none of the account's remains.
+func (e *Engine) stopProcesses(b *browser) bool {
 	if b.hub != nil {
 		b.hub.close()
 	}
@@ -1388,8 +1420,21 @@ func (e *Engine) stopProcesses(b *browser) {
 
 		within(exited, xvfbExitBound)
 		killGroup(b.xvfb, lost, syscall.SIGKILL)
-		_ = b.xvfb.Wait() //nolint:errcheck // reaped, whatever its status
+		_ = b.xvfb.Process.Kill() //nolint:errcheck // a process already gone
+		_ = b.xvfb.Wait()         //nolint:errcheck // reaped, whatever its status
 	}
+
+	if b.uid == 0 {
+		return false
+	}
+
+	if err := e.accountEnded(b.uid); err != nil {
+		e.cfg.Log.Warn("a process of the browser account outlived its launch", "error", err)
+
+		return false
+	}
+
+	return true
 }
 
 // removeDir removes a launch's directory, its profile and home with it.
@@ -1499,32 +1544,7 @@ func (e *Engine) dropKept() {
 // stateDir proves the state directory one the engine trusts, making it if it is absent:
 // the nearest of it and its ancestors that exists is proved before anything is made
 // under it, so nothing is made through a link or in another account's directory.
-func (e *Engine) stateDir() error {
-	existing := filepath.Clean(e.cfg.State)
-
-	for {
-		_, err := os.Lstat(existing)
-		if err == nil {
-			break
-		}
-
-		if !errors.Is(err, fs.ErrNotExist) || existing == "/" {
-			return err
-		}
-
-		existing = filepath.Dir(existing)
-	}
-
-	if err := trusted(existing, e.stateOwner); err != nil {
-		return err
-	}
-
-	if err := os.MkdirAll(e.cfg.State, stateDirMode); err != nil {
-		return err
-	}
-
-	return trusted(e.cfg.State, e.stateOwner)
-}
+func (e *Engine) stateDir() error { return provedDir(e.cfg.State, e.stateOwner, stateDirMode) }
 
 // engineName says name is one the engine makes in its state directory: a launch's
 // directory or a saved pack, by its exact shape.

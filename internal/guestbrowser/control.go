@@ -14,6 +14,7 @@ import (
 	"net"
 	"regexp"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -467,14 +468,20 @@ var (
 // replyNames are a reply's members, by the one spelling each has.
 var replyNames = []string{"ok", "error", "field", "state", "product", "profile", "launch"}
 
-// replyMembers says line is one JSON object naming each of its members once and by its
-// own spelling (the decoder would take another case as the same member), ok among them
-// and a boolean.
-func replyMembers(line []byte) bool {
+// The members a refusal may carry, and a success; ok is both's.
+var (
+	refusalNames = []string{"ok", "error", "field"}
+	successNames = []string{"ok", "state", "product", "profile", "launch"}
+)
+
+// replyMembers answers the members line names, if it is one JSON object naming each of
+// them once, by its own spelling (the decoder would take another case as the same
+// member) and of its own type (null would decode as its zero), ok among them.
+func replyMembers(line []byte) (map[string]bool, bool) {
 	dec := json.NewDecoder(bytes.NewReader(line))
 
 	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
-		return false
+		return nil, false
 	}
 
 	seen := map[string]bool{}
@@ -482,36 +489,64 @@ func replyMembers(line []byte) bool {
 	for dec.More() {
 		t, err := dec.Token()
 		if err != nil {
-			return false
+			return nil, false
 		}
 
 		key, ok := t.(string)
 		if !ok || seen[key] || !slices.Contains(replyNames, key) {
-			return false
+			return nil, false
 		}
 
 		seen[key] = true
 
 		var value json.RawMessage
-		if dec.Decode(&value) != nil {
-			return false
+		if dec.Decode(&value) != nil || len(value) == 0 {
+			return nil, false
 		}
 
-		if key == "ok" && string(value) != "true" && string(value) != "false" {
+		switch key {
+		case "ok":
+			ok = string(value) == "true" || string(value) == "false"
+		case "profile":
+			ok = value[0] == '-' || (value[0] >= '0' && value[0] <= '9')
+		default:
+			ok = value[0] == '"'
+		}
+
+		if !ok {
+			return nil, false
+		}
+	}
+
+	return seen, seen["ok"]
+}
+
+// onlyOf says every member in seen is one of names.
+func onlyOf(seen map[string]bool, names []string) bool {
+	for name := range seen {
+		if !slices.Contains(names, name) {
 			return false
 		}
 	}
 
-	return seen["ok"]
+	return true
 }
 
-// endsHere says br holds nothing more: the guest wrote its reply and hung up, by an end
-// or by a reset of a guest that hung up on what it did not read. A deadline, or a
-// connection the node itself closed, cannot tell, and is not an end.
-func endsHere(br *bufio.Reader) bool {
+// expect is what a request may be answered: the refusals it can meet, and whether a
+// reset after the reply ends it, as it does for a start whose guest hung up on the
+// rest of a pack.
+type expect struct {
+	refusals  []Code
+	resetEnds bool
+}
+
+// endsHere says br holds nothing more: the guest wrote its reply and hung up, by an end,
+// or where resetEnds by a reset of a guest that hung up on what it did not read. A
+// deadline, or a connection the node itself closed, cannot tell, and is not an end.
+func endsHere(br *bufio.Reader, resetEnds bool) bool {
 	_, err := br.ReadByte()
 
-	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET)
+	return errors.Is(err, io.EOF) || (resetEnds && errors.Is(err, syscall.ECONNRESET))
 }
 
 // readReply reads the guest's one reply line and holds it to the vocabulary and to its
@@ -519,27 +554,33 @@ func endsHere(br *bufio.Reader) bool {
 // success carries; a success carries no refusal. A refusal is its code's sentinel;
 // anything else the node cannot read is ErrUnknown. Nothing of what the guest wrote is
 // quoted.
-func readReply(br *bufio.Reader, refusals []Code) (controlReply, error) {
+func readReply(br *bufio.Reader, want expect) (controlReply, error) {
 	line, err := readLine(br, maxReplyLine)
 	if err != nil {
 		return controlReply{}, fmt.Errorf("%w: the guest's reply did not arrive whole", ErrUnknown)
 	}
 
 	var r controlReply
-	if !replyMembers(line) || decodeStrict(line, &r) != nil {
+
+	seen, ok := replyMembers(line)
+	if !ok || decodeStrict(line, &r) != nil {
 		return controlReply{}, ErrUnknown
 	}
 
 	if !r.OK {
-		if !slices.Contains(refusals, r.Error) || !endsHere(br) || r.State != "" || r.Product != "" || r.Profile != 0 || r.Launch != "" ||
-			(r.Field != "" && (!slices.Contains(identityFields, r.Error) || !slices.Contains(Fields, r.Field))) {
+		// A REFUSAL IS ITS CODE, ONE ITS REQUEST CAN MEET, a field where its code names
+		// one (a mismatch always does), nothing a success carries, and then the end.
+		if !onlyOf(seen, refusalNames) || !slices.Contains(want.refusals, r.Error) ||
+			(r.Error == CodeIdentityMismatch && r.Field == "") ||
+			(r.Field != "" && (!slices.Contains(identityFields, r.Error) || !slices.Contains(Fields, r.Field))) ||
+			!endsHere(br, want.resetEnds) {
 			return controlReply{}, ErrUnknown
 		}
 
 		return controlReply{}, &Error{Code: r.Error, Field: r.Field}
 	}
 
-	if r.Error != "" || r.Field != "" || !slices.Contains(states, r.State) ||
+	if !onlyOf(seen, successNames) || !slices.Contains(states, r.State) ||
 		(r.Product != "" && !productShape.MatchString(r.Product)) ||
 		(r.Launch != "" && !launchShape.MatchString(r.Launch)) || r.Profile < 0 || r.Profile > MaxPack {
 		return controlReply{}, ErrUnknown
@@ -599,6 +640,7 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 	// the reply's reading. A pack whose source ended early or failed closes it, so the
 	// guest is not left waiting for the rest and never takes a part for the whole.
 	written := make(chan error, 1)
+	src := &sourceReader{r: pack}
 
 	go func() {
 		if size == 0 {
@@ -607,34 +649,49 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 			return
 		}
 
-		src := &sourceReader{r: pack}
-
 		_, err := io.CopyN(conn, src, size)
-		if err != nil && (src.err != nil || errors.Is(err, io.EOF)) {
+		if err != nil && (src.failed() || errors.Is(err, io.EOF)) {
 			_ = conn.Close()
 		}
 
 		written <- err
 	}()
 
+	// A START WITHOUT A PACK CANNOT BE REFUSED FOR ONE.
+	refusals := startRefusals
+	if size == 0 {
+		refusals = slices.DeleteFunc(slices.Clone(refusals), func(c Code) bool {
+			return c == CodePackInvalid || c == CodePackTooLarge
+		})
+	}
+
 	br := bufio.NewReader(conn)
 
-	r, err := readReply(br, startRefusals)
+	r, err := readReply(br, expect{refusals: refusals, resetEnds: true})
 	if err != nil {
 		_ = conn.Close()
 		<-written
 
-		// WHAT THE GUEST ANSWERED, or could not be read, is the answer: a write the close
-		// cut short says nothing more.
+		// THE NODE'S OWN PACK FAILING IS SAID AS ITS OWN; otherwise what the guest
+		// answered, or could not be read, is the answer, and a write the close cut short
+		// says nothing more.
+		if err := src.failure(); err != nil {
+			return Started{}, fmt.Errorf("guestbrowser: read the pack to send: %w", err)
+		}
+
 		return Started{}, err
 	}
 
 	if err := <-written; err != nil {
+		if serr := src.failure(); serr != nil {
+			return Started{}, fmt.Errorf("guestbrowser: read the pack to send: %w", serr)
+		}
+
 		return Started{}, err
 	}
 
 	if r.State != StateRunning || r.Product != id.withDefaults().product() || !launchShape.MatchString(r.Launch) ||
-		r.Profile != 0 || !endsHere(br) {
+		r.Profile != 0 || !endsHere(br, false) {
 		return Started{}, ErrUnknown
 	}
 
@@ -667,7 +724,7 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 		refusals = saveRefusals
 	}
 
-	r, err := readReply(br, refusals)
+	r, err := readReply(br, expect{refusals: refusals})
 	if err != nil {
 		return 0, err
 	}
@@ -677,7 +734,7 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 	}
 
 	if r.Profile == 0 {
-		if !endsHere(br) {
+		if !endsHere(br, false) {
 			return 0, ErrUnknown
 		}
 
@@ -697,27 +754,44 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 		return n, fmt.Errorf("%w: the saved profile did not arrive whole", ErrUnknown)
 	}
 
-	if !endsHere(br) {
+	if !endsHere(br, false) {
 		return n, fmt.Errorf("%w: the saved profile did not end where it said", ErrUnknown)
 	}
 
 	return n, nil
 }
 
-// sourceReader is the node's pack for a start, remembering its own failure.
+// sourceReader is the node's pack for a start, remembering its own failure. The bytes
+// a failing read handed back with its error are withheld: sent, they could complete the
+// pack the guest is counting, and a pack the node could not read whole would be taken
+// as one.
 type sourceReader struct {
 	r   io.Reader
+	mu  sync.Mutex
 	err error
 }
 
 func (s *sourceReader) Read(p []byte) (int, error) {
 	n, err := s.r.Read(p)
 	if err != nil && !errors.Is(err, io.EOF) {
+		s.mu.Lock()
 		s.err = err
+		s.mu.Unlock()
+
+		return 0, err
 	}
 
 	return n, err
 }
+
+func (s *sourceReader) failure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.err
+}
+
+func (s *sourceReader) failed() bool { return s.failure() != nil }
 
 // destination is the node's writer for a saved pack, remembering its own failure.
 type destination struct {
@@ -752,12 +826,12 @@ func Status(ctx context.Context, conn net.Conn) (Report, error) {
 
 	br := bufio.NewReader(conn)
 
-	r, err := readReply(br, statusRefusals)
+	r, err := readReply(br, expect{refusals: statusRefusals})
 	if err != nil {
 		return Report{}, err
 	}
 
-	if r.Product != "" || r.Profile != 0 || launchless(r.State) != (r.Launch == "") || !endsHere(br) {
+	if r.Product != "" || r.Profile != 0 || launchless(r.State) != (r.Launch == "") || !endsHere(br, false) {
 		return Report{}, ErrUnknown
 	}
 

@@ -398,7 +398,13 @@ check_browser_engine() {
 
 	# ONE COMMAND, AS ROOT, AND NOTHING BEFORE OR AFTER IT: the engine drops to the
 	# browser account itself, and a second ExecStart or a User= would run something else.
-	if ! starts=$(grep -c '^[[:space:]]*ExecStart[[:space:]]*=' "$unit"); then
+	# The command counts only in [Service], where systemd reads it, and a line continued
+	# onto the next is refused, since what it continues is not what the gate reads.
+	if ! starts=$(awk '
+		/^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]/, "", section); next }
+		/\\[[:space:]]*$/ { continued = 1 }
+		/^[[:space:]]*ExecStart[[:space:]]*=/ { if (section == "[Service]") n++; else outside++ }
+		END { if (continued) print "continued"; else if (outside) print "outside"; else print n + 0 }' "$unit"); then
 		starts=0
 	fi
 	status=0
@@ -424,7 +430,7 @@ check_browser_engine() {
 	# vendor's, /lib where it is a directory of its own rather than a link to /usr/lib,
 	# and udev's rules, whose SYSTEMD_WANTS starts a unit.
 	for d in "$root/etc/systemd" "$root/usr/local/lib/systemd" "$root/usr/lib/systemd" "$root/etc/udev" \
-		"$root/usr/lib/udev"; do
+		"$root/usr/local/lib/udev" "$root/usr/lib/udev"; do
 		[ -d "$d" ] && dirs+=("$d")
 	done
 	if [ -d "$root/lib" ] && [ ! -L "$root/lib" ]; then
@@ -473,24 +479,32 @@ check_browser_engine() {
 	fi
 	while IFS= read -r link; do
 		[ -n "$link" ] || continue
-		# A CHAIN OF LINKS IS FOLLOWED, each within the image, to the file it ends at.
+		# A CHAIN OF LINKS IS FOLLOWED, each within the image, to what it ends at: a file
+		# is read, nothing at all starts nothing, and a link that cannot be read or a
+		# chain that does not end is an image the gate cannot judge.
 		target=$link
 		for _ in 1 2 3 4 5 6 7 8; do
 			[ -L "$target" ] || break
-			next=$(readlink "$target") || next=""
+			if ! next=$(readlink "$target") || [ -z "$next" ]; then
+				fail "could not read the link ${target#"$root"}"
+				return 0
+			fi
 			case "$next" in
 			/*) target="$root$next" ;;
-			"") break ;;
 			*) target="$(dirname "$target")/$next" ;;
 			esac
 		done
-		[ -f "$target" ] && [ ! -L "$target" ] && linked+=("$target")
+		if [ -L "$target" ]; then
+			fail "the links to ${target#"$root"} do not end"
+			return 0
+		fi
+		[ -f "$target" ] && linked+=("$target")
 	done <<<"$wanted"
 
 	# THE ENGINE IS NAMED BY ITS UNIT, OR RUN BY ITS COMMAND: either, anywhere else, could
 	# start a browser.
 	status=0
-	mentions=$(grep -rIEn 'billet-guest-browser|guest browser serve' "${dirs[@]}" ${linked[@]+"${linked[@]}"}) ||
+	mentions=$(grep -rIEn 'billet-guest-browser|guest[[:space:]]+browser[[:space:]]+serve' "${dirs[@]}" ${linked[@]+"${linked[@]}"}) ||
 		status=$?
 	if [ "$status" -gt 1 ]; then
 		fail "could not read the image's units"
@@ -502,7 +516,7 @@ check_browser_engine() {
 		"" | "$unit":*) continue ;;
 		esac
 		if [[ "${line#*:*:}" =~ ^[[:space:]]*(After|Before)= ]] && [[ "${line#*:*:}" != *\\ ]] &&
-			[[ "${line#*:*:}" != *"guest browser serve"* ]]; then
+			! [[ "${line#*:*:}" =~ guest[[:space:]]+browser[[:space:]]+serve ]]; then
 			continue
 		fi
 		offending+="${line%%:*} "

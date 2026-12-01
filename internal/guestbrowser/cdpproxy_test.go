@@ -2,6 +2,7 @@ package guestbrowser
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -343,52 +344,57 @@ func syncAccepted(t *testing.T, _ *fakeDevTools, l net.Listener) {
 	_ = resp.Body.Close()
 }
 
-// THE PROXY HOLDS AT MOST ITS SLOTS OF CONNECTIONS: one past them is closed at once, and
-// a slot comes back when its connection closes.
+// THE PROXY HOLDS AT MOST maxCDPConns CONNECTIONS: one past them is closed at once,
+// before the header bound would close it.
 func TestTheProxyHoldsABoundedNumberOfConnections(t *testing.T) {
 	t.Parallel()
 
-	inner := listen(t)
-	l := &limitListener{Listener: inner, slots: make(chan struct{}, 2)}
+	l := listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
 
-	accepted := make(chan net.Conn, 4)
+	go func() { served <- serveCDP(ctx, l, func() (endpoint, bool) { return endpoint{}, false }, quiet()) }()
 
-	go func() {
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-
-			accepted <- c
-		}
+	defer func() {
+		cancel()
+		<-served
 	}()
 
-	var held []net.Conn
-
-	for range 2 {
-		dial(t, inner.Addr().String())
-		held = append(held, <-accepted)
+	// HELD OPEN BY THE TEST, each closed at its end by dial.
+	for range maxCDPConns {
+		dial(t, l.Addr().String())
 	}
 
-	past := dial(t, inner.Addr().String())
+	// EACH HELD SAYS NOTHING, so each keeps its slot until the header bound; the proxy
+	// accepts in order, so the next is past them all.
+	past := dial(t, l.Addr().String())
 
-	if err := past.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err := past.SetReadDeadline(time.Now().Add(cdpHeaderBound / 2)); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := past.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
-		t.Errorf("a connection past the slots read %v, want it closed", err)
+		t.Errorf("a connection past the bound read %v, want it closed at once", err)
+	}
+}
+
+// A REFUSED REQUEST WHOSE BODY STALLS DOES NOT HOLD ITS CONNECTION: it is read for no
+// longer than the header bound, and closed.
+func TestARefusedRequestWithAStalledBodyIsClosed(t *testing.T) {
+	t.Parallel()
+
+	addr := proxyFor(t, nil)
+	conn := dial(t, addr)
+
+	if _, err := io.WriteString(conn, "POST /devtools/browser HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"); err != nil {
+		t.Fatal(err)
 	}
 
-	_ = held[0].Close()
+	if err := conn.SetReadDeadline(time.Now().Add(3 * cdpHeaderBound)); err != nil {
+		t.Fatal(err)
+	}
 
-	dial(t, inner.Addr().String())
-
-	select {
-	case c := <-accepted:
-		_ = c.Close()
-	case <-time.After(10 * time.Second):
-		t.Error("a slot did not come back when its connection closed")
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Errorf("a refused request whose body stalled was held: %v", err)
 	}
 }

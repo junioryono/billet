@@ -1,6 +1,7 @@
 package guestbrowser
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -11,7 +12,9 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -121,6 +124,7 @@ func frameBytes(kind byte, payload []byte) []byte {
 type livePage struct {
 	session string
 	target  string
+	order   uint64
 	doc     uint64
 	shown   bool
 	url     string
@@ -133,6 +137,9 @@ type livePage struct {
 type viewer struct {
 	input bool
 	seq   uint64
+	// endBy is when an ended viewer's last writes must be done, as Unix nanoseconds, or
+	// zero while it lasts.
+	endBy atomic.Int64
 	frame chan []byte
 	pages chan []byte
 	focus chan []byte
@@ -196,11 +203,18 @@ type hub struct {
 	casting  string
 	last     []byte
 	world    int64
-	retry    time.Duration
-	viewers  map[*viewer]struct{}
-	inputs   int
-	holder   *viewer
-	focus    Focus
+	// retry is the backoff of the screencast that did not start on retrySession, not to
+	// be tried again before nextTry; retryTimer is the one timer that pokes then.
+	retry        time.Duration
+	retrySession string
+	nextTry      time.Time
+	retryTimer   *time.Timer
+	// order is the next page's place, for pages added without one of their own.
+	order   uint64
+	viewers map[*viewer]struct{}
+	inputs  int
+	holder  *viewer
+	focus   Focus
 }
 
 func newHub(cdp cdpCaller, log *slog.Logger) *hub {
@@ -286,6 +300,14 @@ func (h *hub) run(ctx context.Context) {
 
 	focus.Go(func() { h.watchFocus(ctx) })
 
+	defer func() {
+		h.mu.Lock()
+		if h.retryTimer != nil {
+			h.retryTimer.Stop()
+		}
+		h.mu.Unlock()
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -303,6 +325,14 @@ func (h *hub) run(ctx context.Context) {
 		}
 
 		have := h.casting
+
+		// A PAGE WHOSE SCREENCAST DID NOT START IS NOT TRIED AGAIN BEFORE ITS TIME, however
+		// often the loop is woken; another page wanted starts the backoff over.
+		if want != h.retrySession {
+			h.retry, h.retrySession = 0, ""
+		} else if want != "" && time.Now().Before(h.nextTry) {
+			want = have
+		}
 
 		// CAST BEFORE IT IS STARTED: Chrome's first frame can arrive before the start's
 		// answer, and a static page sends no second.
@@ -334,7 +364,7 @@ func (h *hub) run(ctx context.Context) {
 		h.mu.Lock()
 
 		if err == nil {
-			h.retry = 0
+			h.retry, h.retrySession = 0, ""
 		} else if h.casting == want {
 			// TRIED AGAIN, later each time, while the page is still watched: a page that
 			// does not change gives no other reason to.
@@ -342,19 +372,16 @@ func (h *hub) run(ctx context.Context) {
 			h.castLocked("")
 
 			h.retry = min(max(2*h.retry, castRetry), castRetryMax)
-			context.AfterFunc(retryContext(ctx, h.retry), h.poke)
+			h.retrySession, h.nextTry = want, time.Now().Add(h.retry)
+
+			if h.retryTimer == nil {
+				h.retryTimer = time.AfterFunc(h.retry, h.poke)
+			} else {
+				h.retryTimer.Reset(h.retry)
+			}
 		}
 		h.mu.Unlock()
 	}
-}
-
-// retryContext is a context that ends after d or with ctx, whichever is first; its end
-// pokes the loop, and with ctx ended the loop is gone and the poke changes nothing.
-func retryContext(ctx context.Context, d time.Duration) context.Context {
-	retry, cancel := context.WithTimeout(ctx, d)
-	context.AfterFunc(retry, cancel)
-
-	return retry
 }
 
 // watchFocus reads the watched page's focused field every focusEvery until ctx ends,
@@ -414,7 +441,8 @@ func clip(s string) string {
 		n--
 	}
 
-	return s[:n]
+	// A COPY, so the page's whole string is not kept alive by its first 2 KiB.
+	return strings.Clone(s[:n])
 }
 
 func (h *hub) pagesJSONLocked() []byte {
@@ -455,8 +483,19 @@ func (h *hub) tellFocusLocked() {
 	}
 }
 
-// addPage is a page attached and prepared.
+// addPage is a page attached and prepared, after every page added before it.
 func (h *hub) addPage(session, target, address, title string) {
+	h.mu.Lock()
+	order := h.order + 1
+	h.mu.Unlock()
+
+	h.addPageAt(order, session, target, address, title)
+}
+
+// addPageAt is a page attached and prepared, in its place among the pages by order,
+// which is when it attached: a page prepared sooner than one that attached before it is
+// still the newer.
+func (h *hub) addPageAt(order uint64, session, target, address, title string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -464,8 +503,11 @@ func (h *hub) addPage(session, target, address, title string) {
 		return
 	}
 
+	h.order = max(h.order, order)
 	h.docs++
-	h.pages = append(h.pages, livePage{session: session, target: target, doc: h.docs,
+
+	at, _ := slices.BinarySearchFunc(h.pages, order, func(p livePage, o uint64) int { return cmp.Compare(p.order, o) })
+	h.pages = slices.Insert(h.pages, at, livePage{session: session, target: target, doc: h.docs, order: order,
 		url: clip(address), title: clip(title)})
 	h.tellPagesLocked()
 	h.poke()
@@ -482,15 +524,9 @@ func (h *hub) removePage(session, target string) {
 	})
 
 	if h.casting != "" && !slices.ContainsFunc(h.pages, func(p livePage) bool { return p.session == h.casting }) {
-		// GONE WITH ITS PAGE: nothing to stop.
+		// GONE WITH ITS PAGE, its waiting frames among it: nothing to stop.
 		h.casting = ""
-		h.world = 0
-		h.last = nil
-
-		if h.focus != (Focus{}) {
-			h.focus = Focus{}
-			h.tellFocusLocked()
-		}
+		h.forgetDocumentLocked()
 	}
 
 	h.tellPagesLocked()
@@ -928,7 +964,12 @@ func turnAway(conn net.Conn, kind byte, log *slog.Logger) {
 // writeViewer writes what v is sent until it ends or a write fails.
 func writeViewer(conn net.Conn, v *viewer) {
 	write := func(b []byte, bound time.Duration) bool {
-		_ = conn.SetWriteDeadline(time.Now().Add(bound)) //nolint:errcheck // a failed write ends it
+		deadline := time.Now().Add(bound)
+		if end := v.endBy.Load(); end != 0 && time.Unix(0, end).Before(deadline) {
+			deadline = time.Unix(0, end)
+		}
+
+		_ = conn.SetWriteDeadline(deadline) //nolint:errcheck // a failed write ends it
 
 		_, err := conn.Write(b)
 
@@ -984,7 +1025,14 @@ func writeViewer(conn net.Conn, v *viewer) {
 func readViewer(ctx context.Context, conn net.Conn, h *hub, v *viewer) {
 	go func() {
 		<-v.done
-		_ = conn.SetReadDeadline(time.Now()) //nolint:errcheck // a connection that takes none is closed by its writer
+
+		// ONE END FOR WHAT IS LEFT TO WRITE, the write under way among it, so an ended
+		// viewer's room comes back within endedWriteBound.
+		end := time.Now().Add(endedWriteBound)
+		v.endBy.Store(end.UnixNano())
+
+		_ = conn.SetWriteDeadline(end)       //nolint:errcheck // a connection that takes none is closed by its writer
+		_ = conn.SetReadDeadline(time.Now()) //nolint:errcheck // as above
 	}()
 
 	for {

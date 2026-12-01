@@ -418,7 +418,7 @@ func TestTheGuestRefusesARequestItDoesNotKnow(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := readReply(bufio.NewReader(conn), startRefusals); !errors.Is(err, c.want) {
+			if _, err := readReply(bufio.NewReader(conn), expect{refusals: startRefusals}); !errors.Is(err, c.want) {
 				t.Errorf("the guest answered %v, want %v", err, c.want)
 			}
 
@@ -508,7 +508,7 @@ func FuzzReadReply(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		r, err := readReply(bufio.NewReader(bytes.NewReader(data)), startRefusals)
+		r, err := readReply(bufio.NewReader(bytes.NewReader(data)), expect{refusals: startRefusals})
 		if err != nil {
 			e, ok := errors.AsType[*Error](err)
 			if !ok || (e.Code != CodeUnknown && !known(e.Code)) {
@@ -555,13 +555,13 @@ func TestReadReplyAcceptsWhatAGuestShouldSay(t *testing.T) {
 	t.Parallel()
 
 	for _, good := range []string{okStart, `{"ok":true,"state":"idle","profile":30067}`} {
-		if _, err := readReply(bufio.NewReader(strings.NewReader(good+"\n")), startRefusals); err != nil {
+		if _, err := readReply(bufio.NewReader(strings.NewReader(good+"\n")), expect{refusals: startRefusals}); err != nil {
 			t.Errorf("%s was refused: %v", good, err)
 		}
 	}
 
 	_, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"identity_mismatch","field":"timezone"}`+"\n")),
-		startRefusals)
+		expect{refusals: startRefusals})
 	if e, ok := errors.AsType[*Error](err); !ok || e.Code != CodeIdentityMismatch || e.Field != "timezone" {
 		t.Errorf("a refusal on a field: %v", err)
 	}
@@ -590,18 +590,27 @@ func TestAReplyIsHeldToItsMembersAndItsRequest(t *testing.T) {
 		"an unclean exit to a stop that saves nothing": {`{"ok":false,"error":"unclean_exit"}`, stopRefusals},
 		"a pack refused to a stop that saves nothing":  {`{"ok":false,"error":"pack_invalid"}`, stopRefusals},
 		"a refusal with bytes after it":                {`{"ok":false,"error":"busy"}` + "\nmore", startRefusals},
+		"a refusal carrying a state":                   {`{"ok":false,"error":"busy","state":"running"}`, startRefusals},
+		"a refusal carrying a null state":              {`{"ok":false,"error":"busy","state":null}`, startRefusals},
+		"a refusal carrying a profile of none":         {`{"ok":false,"error":"busy","profile":0}`, startRefusals},
+		"a mismatch naming no field":                   {`{"ok":false,"error":"identity_mismatch"}`, startRefusals},
+		"a success carrying a field":                   {`{"ok":true,"state":"idle","field":"cpus"}`, statusRefusals},
+		"a success with a null state":                  {`{"ok":true,"state":null}`, statusRefusals},
+		"a profile that is a string":                   {`{"ok":true,"state":"idle","profile":"1"}`, statusRefusals},
+		"a refusal with a null field":                  {`{"ok":false,"error":"busy","field":null}`, startRefusals},
+		"a status with a null launch":                  {`{"ok":true,"state":"idle","launch":null}`, statusRefusals},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := readReply(bufio.NewReader(strings.NewReader(c.line+"\n")), c.refusals)
+			_, err := readReply(bufio.NewReader(strings.NewReader(c.line+"\n")), expect{refusals: c.refusals})
 			if !errors.Is(err, ErrUnknown) {
 				t.Errorf("readReply = %v, want ErrUnknown", err)
 			}
 		})
 	}
 
-	if _, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"busy"}`+"\n")), stopRefusals); !errors.Is(err, ErrBusy) {
+	if _, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"busy"}`+"\n")), expect{refusals: stopRefusals}); !errors.Is(err, ErrBusy) {
 		t.Errorf("a refusal its request can meet: %v, want ErrBusy", err)
 	}
 }
@@ -798,7 +807,7 @@ func TestAGuestThatRefusedReadsPastTheRestOfThePack(t *testing.T) {
 		written <- write{n, err}
 	}()
 
-	if _, err := readReply(bufio.NewReader(conn), startRefusals); !errors.Is(err, ErrBusy) {
+	if _, err := readReply(bufio.NewReader(conn), expect{refusals: startRefusals}); !errors.Is(err, ErrBusy) {
 		t.Fatalf("the guest answered %v, want ErrBusy", err)
 	}
 
@@ -831,5 +840,48 @@ func TestAReplyCutOffByItsDeadlineIsRefused(t *testing.T) {
 
 	if _, err := Status(ctx, node); !errors.Is(err, ErrUnknown) {
 		t.Errorf("a reply whose guest stayed silent past the deadline: %v, want ErrUnknown", err)
+	}
+}
+
+// failingSource hands back its last bytes with an error, as a reader may.
+type failingSource struct{ sent bool }
+
+func (f *failingSource) Read(p []byte) (int, error) {
+	if f.sent {
+		return 0, io.EOF
+	}
+
+	f.sent = true
+
+	return copy(p, "pack"), errors.New("the disk under the pack failed")
+}
+
+// THE NODE'S OWN PACK FAILING IS SAID AS ITS OWN, and the guest is never given what it
+// read as a whole pack: the bytes the failing read handed back are withheld.
+func TestAPackWhoseSourceFailedIsNeverSentWhole(t *testing.T) {
+	t.Parallel()
+
+	f := &fakeBrowsers{readPack: true}
+
+	_, err := Start(t.Context(), answering(t, f), validIdentity(), &failingSource{}, 4)
+	if err == nil || !strings.Contains(err.Error(), "read the pack to send") {
+		t.Errorf("Start = %v, want the pack's own failure", err)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if len(f.started) != 0 || f.pack != nil {
+		t.Errorf("the guest started with %q from a pack whose source failed", f.pack)
+	}
+}
+
+// A START WITHOUT A PACK REFUSED FOR ONE IS A GUEST THAT DOES NOT FOLLOW THE PROTOCOL.
+func TestAStartWithoutAPackIsNotRefusedForOne(t *testing.T) {
+	t.Parallel()
+
+	_, err := Start(t.Context(), replyFrom(t, `{"ok":false,"error":"pack_invalid"}`+"\n"), validIdentity(), nil, 0)
+	if !errors.Is(err, ErrUnknown) {
+		t.Errorf("Start = %v, want ErrUnknown", err)
 	}
 }

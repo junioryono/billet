@@ -754,3 +754,85 @@ func TestUnpackRefusesANameAPackCouldNotWalk(t *testing.T) {
 
 	assertNothingOutside(t, into)
 }
+
+// A DIRECTORY HEADER DECLARING A SIZE IS NOT ONE PACK WRITES.
+func TestUnpackRefusesADirectoryWithASize(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+
+	zw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(zw)
+
+	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: "Default/", Mode: 0o700, Size: 0}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE SIZE FIELD WRITTEN BY HAND into the gzip's tar, since the writer refuses one.
+	raw := gunzip(t, buf.Bytes())
+	copy(raw[124:136], fmt.Sprintf("%011o\x00", 512))
+	fixChecksum(raw[:512])
+
+	into := intoWithCanary(t)
+
+	if err := Unpack(bytes.NewReader(gzipped(t, raw)), openRoot(t, into), -1, -1); !errors.Is(err, ErrPackInvalid) {
+		t.Errorf("Unpack = %v, want ErrPackInvalid", err)
+	}
+}
+
+func gunzip(t *testing.T, data []byte) []byte {
+	t.Helper()
+
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return out
+}
+
+func gzipped(t *testing.T, data []byte) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
+// fixChecksum writes a tar header block's checksum for what it now holds.
+func fixChecksum(block []byte) {
+	copy(block[148:156], "        ")
+
+	sum := 0
+	for _, c := range block {
+		sum += int(c)
+	}
+
+	copy(block[148:156], fmt.Sprintf("%06o\x00 ", sum))
+}

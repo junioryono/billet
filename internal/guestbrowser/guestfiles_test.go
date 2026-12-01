@@ -78,9 +78,15 @@ func TestOnlyARegularMarkerOfItsOwnerProvesTheBarrier(t *testing.T) {
 func TestThePolicyIsInstalledAndReadBack(t *testing.T) {
 	t.Parallel()
 
-	dir := filepath.Join(t.TempDir(), "policies", "managed")
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	if err := installPolicy(dir); err != nil {
+	me := uint32(os.Getuid())
+	dir := filepath.Join(base, "policies", "managed")
+
+	if err := installPolicy(dir, me); err != nil {
 		t.Fatalf("installPolicy: %v", err)
 	}
 
@@ -105,8 +111,34 @@ func TestThePolicyIsInstalledAndReadBack(t *testing.T) {
 	}
 
 	// INSTALLED AGAIN OVER ITSELF, as every launch does.
-	if err := installPolicy(dir); err != nil {
+	if err := installPolicy(dir, me); err != nil {
 		t.Errorf("a second install: %v", err)
+	}
+
+	// A DIRECTORY ANOTHER ACCOUNT COULD WRITE, OR A POLICY FILE IT COULD, IS NO PLACE FOR
+	// THE POLICY.
+	if err := os.Chmod(dir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installPolicy(dir, me); err == nil {
+		t.Error("the policy was installed in a directory another account may write")
+	}
+
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, "other"), []byte(`{}`), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(filepath.Join(dir, "other"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := installPolicy(dir, me); err == nil {
+		t.Error("the policy was relied on beside a policy file another account may write")
 	}
 }
 
@@ -299,12 +331,16 @@ func TestAnotherPolicyFileSettingAPolicyOtherwiseIsRefused(t *testing.T) {
 			t.Parallel()
 
 			// NO .json: Chrome reads every file in the directory, whatever its name.
-			dir := t.TempDir()
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+
 			if err := os.WriteFile(filepath.Join(dir, "zz-local-policy"), []byte(c.body), 0o644); err != nil {
 				t.Fatal(err)
 			}
 
-			if err := installPolicy(dir); (err == nil) != c.ok {
+			if err := installPolicy(dir, uint32(os.Getuid())); (err == nil) != c.ok {
 				t.Errorf("installPolicy = %v, want accepted %v", err, c.ok)
 			}
 		})

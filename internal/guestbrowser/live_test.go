@@ -1206,3 +1206,75 @@ func TestAPageLeftOffTheListComesOntoItWhenAnotherGoes(t *testing.T) {
 		t.Errorf("the page left off the list did not come onto it when another went: %s", listed)
 	}
 }
+
+// A PAGE'S PLACE IS WHEN IT ATTACHED, NOT WHEN ITS PREPARATION ENDED: one prepared
+// sooner than an older one is still the newer, and the one watched.
+func TestPagesAreKeptInTheOrderTheyAttached(t *testing.T) {
+	t.Parallel()
+
+	h := newHub(&fakeCaller{}, quiet())
+
+	h.addPageAt(2, "S2", "T2", "", "")
+	h.addPageAt(1, "S1", "T1", "", "")
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if p, ok := h.currentLocked(); !ok || p.target != "T2" {
+		t.Errorf("the page watched is %q, want T2, which attached last", p.target)
+	}
+}
+
+// A SCREENCAST THAT DID NOT START IS NOT TRIED AGAIN BEFORE ITS TIME, however often the
+// loop is woken meanwhile.
+func TestAFailedScreencastWaitsOutItsBackoff(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeCaller{fail: map[string]error{"Page.startScreencast": errors.New("not yet")}}
+		h, _ := startedHub(t, f)
+
+		h.addPage("S1", "T1", "", "")
+
+		_, _ = h.join(false)
+		synctest.Wait()
+
+		for range 5 {
+			_, _ = h.join(false)
+			synctest.Wait()
+		}
+
+		if got := len(f.of("Page.startScreencast")); got != 1 {
+			t.Errorf("the screencast was started %d times before its backoff, want once", got)
+		}
+
+		time.Sleep(castRetry)
+		synctest.Wait()
+
+		if got := len(f.of("Page.startScreencast")); got != 2 {
+			t.Errorf("the screencast was started %d times once its backoff passed, want twice", got)
+		}
+	})
+}
+
+// A PAGE GONE TAKES ITS FRAMES WITH IT: none still waiting is sent after it.
+func TestAPageGoneLeavesNoFrameWaiting(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeCaller{}
+		h, ctx := startedHub(t, f)
+
+		h.addPage("S1", "T1", "", "")
+
+		v, _ := h.join(false)
+		synctest.Wait()
+
+		h.onFrame(ctx, "S1", frameParams(t, []byte("gone"), 1))
+		h.removePage("S1", "")
+
+		if _, ok := frameOf(v); ok {
+			t.Error("a frame of a page gone was left waiting for its viewer")
+		}
+	})
+}

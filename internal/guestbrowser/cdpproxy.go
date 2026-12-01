@@ -67,13 +67,13 @@ func cdpHandler(src devtools) http.Handler {
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
-			http.Error(w, "only a WebSocket upgrade is served", http.StatusMethodNotAllowed)
+			refuse(w, "only a WebSocket upgrade is served", http.StatusMethodNotAllowed)
 
 			return
 		}
 
 		if _, ok := r.Header["Origin"]; ok {
-			http.Error(w, "a request with an Origin is refused", http.StatusForbidden)
+			refuse(w, "a request with an Origin is refused", http.StatusForbidden)
 
 			return
 		}
@@ -82,14 +82,14 @@ func cdpHandler(src devtools) http.Handler {
 		// proxy would pass an ordinary request on to Chrome, and a body is no part of one.
 		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || !headerHasToken(r.Header, "Connection", "upgrade") ||
 			r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
-			http.Error(w, "only a WebSocket upgrade is served", http.StatusBadRequest)
+			refuse(w, "only a WebSocket upgrade is served", http.StatusBadRequest)
 
 			return
 		}
 
 		ep, ok := src()
 		if accepted, bound := launchOf(r); !ok || (bound && accepted != ep.launch) {
-			http.Error(w, "no browser is running", http.StatusServiceUnavailable)
+			refuse(w, "no browser is running", http.StatusServiceUnavailable)
 
 			return
 		}
@@ -104,7 +104,7 @@ func cdpHandler(src devtools) http.Handler {
 		case pagePath.MatchString(r.URL.Path):
 			target = r.URL.Path
 		default:
-			http.Error(w, "not found", http.StatusNotFound)
+			refuse(w, "not found", http.StatusNotFound)
 
 			return
 		}
@@ -123,7 +123,7 @@ func cdpHandler(src devtools) http.Handler {
 			},
 			ErrorLog: log.New(io.Discard, "", 0),
 			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
-				http.Error(w, "the browser did not answer", http.StatusBadGateway)
+				refuse(w, "the browser did not answer", http.StatusBadGateway)
 			},
 		}
 
@@ -161,6 +161,15 @@ func serveCDP(ctx context.Context, l net.Listener, src devtools, _ *slog.Logger)
 	}
 
 	return err
+}
+
+// refuse answers a request the proxy will not carry, with a bound on reading what is
+// left of it: a body the server drains as it ends the request would otherwise hold the
+// connection, and its slot, for as long as the client stalls it.
+func refuse(w http.ResponseWriter, msg string, code int) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cdpHeaderBound)) //nolint:errcheck // the connection closes regardless
+
+	http.Error(w, msg, code)
 }
 
 // headerHasToken says one of h's name fields lists token, as a comma-separated list
