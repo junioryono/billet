@@ -570,6 +570,49 @@ func TestAForkWhoseRestoreWasAbandonedIsNeverReleased(t *testing.T) {
 	}
 }
 
+// A PROOF THE NODE STOPPED WAITING FOR IS NOT WAITED FOR: a context that ends closes
+// the exchange, so a fork whose restore was abandoned while it said nothing is unwound
+// at once rather than when its exchange's own bound runs out.
+func TestAnAbandonedProofIsNotWaitedFor(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) { cancel() }
+	h.hold.silentUntilClosed = true
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	began := time.Now()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore abandoned while its fork said nothing = %v, want the caller's cancellation", err)
+	}
+
+	// A FAILURE GUARD, not the condition: the exchange's own bound is minutes.
+	if took := time.Since(began); took > 30*time.Second {
+		t.Errorf("an abandoned proof was waited for %s", took)
+	}
+
+	if !slices.Contains(h.hold.events(), "unique cut "+theInstance) {
+		t.Errorf("the guest's proof was never cut off: %v", h.hold.events())
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a fork whose restore was abandoned was asked to release: %v", h.hold.events())
+		}
+	}
+}
+
 // A FORK'S PROOF IS RECORDED BEFORE ITS RELEASE, so a fork found released and running
 // is one this node proved, and its record names the identity it proved.
 func TestAForksProofIsRecordedBeforeItsRelease(t *testing.T) {

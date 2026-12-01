@@ -36,7 +36,7 @@ func New(logger *slog.Logger) (*Barrier, error) {
 		setHost:  func(name string) error { return unix.Sethostname([]byte(name)) },
 		random:   fromRandom,
 		output:   output,
-		running:  func(context.Context) ([]string, error) { return Units(cgroupRoot) },
+		running:  func(context.Context) ([]string, error) { return Units("/") },
 		kill:     kill,
 		sleep:    time.Sleep,
 		logger:   logger,
@@ -87,6 +87,12 @@ func readKernelLog() ([]Record, error) {
 		if r, ok := parseRecord(buf[:n]); ok {
 			records = append(records, r)
 		}
+
+		// A LOG THAT DOES NOT END is not read to its end: the kernel keeps a bounded
+		// buffer, and one written as fast as it is read would hold the barrier.
+		if len(records) > maxRecords {
+			return records, errors.New("the kernel's log did not end")
+		}
 	}
 }
 
@@ -114,6 +120,9 @@ func kill(pid int, same func() bool) error {
 
 	return nil
 }
+
+// maxRecords bounds one read of the kernel's log: its buffer holds far fewer.
+const maxRecords = 1 << 20
 
 // setClock sets the wall clock.
 func setClock(t time.Time) error {

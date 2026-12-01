@@ -21,6 +21,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -291,6 +292,14 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		return guesthold.Identity{}, guesthold.RefusedIdentity
 	}
 
+	// THE IDENTITY AS IT NOW IS, after every service started again: what is recorded is
+	// what the fork holds.
+	if now, err := b.identity(); err != nil || now != id {
+		b.logger.Warn("the fork's identity changed while its services started again", "error", err)
+
+		return guesthold.Identity{}, guesthold.RefusedIdentity
+	}
+
 	if err := ctx.Err(); err != nil {
 		b.logger.Warn("the barrier ran past its bound", "error", err)
 
@@ -301,6 +310,13 @@ func (b *Barrier) Prove(ctx context.Context, host, received time.Time) (guesthol
 		b.logger.Warn("could not mark this fork unique", "error", err)
 
 		return guesthold.Identity{}, guesthold.RefusedIdentity
+	}
+
+	// A MARKER WRITTEN PAST THE BOUND is taken back: the node has stopped waiting.
+	if err := ctx.Err(); err != nil {
+		b.logger.Warn("the barrier ran past its bound", "error", errors.Join(err, os.Remove(b.path(MarkerPath))))
+
+		return guesthold.Identity{}, guesthold.RefusedServices
 	}
 
 	return id, ""
@@ -572,8 +588,8 @@ func (b *Barrier) machineID(id string) error {
 	}
 
 	for _, path := range written {
-		raw, err := os.ReadFile(b.path(path))
-		if err != nil || strings.TrimSpace(string(raw)) != id {
+		raw, err := readRegular(b.path(path))
+		if err != nil || strings.TrimSpace(raw) != id {
 			return fmt.Errorf("%s is not the fork's machine id", path)
 		}
 	}
@@ -592,6 +608,19 @@ func (b *Barrier) hostKeys(ctx context.Context) error {
 
 	if len(keys) == 0 {
 		return nil
+	}
+
+	// A KEY WITH ONE NAME, a regular file: a link, or a second name for it, would keep
+	// the golden's key on the fork's disk when this one is removed.
+	for _, private := range keys {
+		info, err := os.Lstat(private)
+		if err != nil {
+			return fmt.Errorf("read the SSH host key %s: %w", filepath.Base(private), err)
+		}
+
+		if !info.Mode().IsRegular() || !oneName(info) {
+			return fmt.Errorf("the SSH host key %s is not a file of its own", filepath.Base(private))
+		}
 	}
 
 	// THE GOLDEN'S KEY MATERIAL, each derived from its private key, which no key of the
@@ -620,7 +649,7 @@ func (b *Barrier) hostKeys(ctx context.Context) error {
 	}
 
 	for _, private := range keys {
-		pub, err := os.ReadFile(private + ".pub")
+		pub, err := readRegular(private + ".pub")
 		if err != nil {
 			return fmt.Errorf("the SSH host key %s did not come back: %w", filepath.Base(private), err)
 		}
@@ -630,7 +659,7 @@ func (b *Barrier) hostKeys(ctx context.Context) error {
 			return fmt.Errorf("the SSH host key %s did not come back whole: %w", filepath.Base(private), err)
 		}
 
-		if keyOf(derived) == "" || keyOf(derived) != keyOf(string(pub)) {
+		if keyOf(derived) == "" || keyOf(derived) != keyOf(pub) {
 			return fmt.Errorf("the SSH host key %s is not the one beside it", filepath.Base(private))
 		}
 
@@ -674,6 +703,13 @@ func (b *Barrier) sshFiles() ([]string, []string, error) {
 	return keys, all, nil
 }
 
+// oneName reports whether a file has one name and no other, where the platform says.
+func oneName(info fs.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+
+	return ok && st.Nlink == 1
+}
+
 // keyOf is a public key's type and data, without its comment.
 func keyOf(line string) string {
 	fields := strings.Fields(line)
@@ -702,7 +738,7 @@ func (b *Barrier) rename(machineID string) error {
 		return fmt.Errorf("write /etc/hostname: %w", err)
 	}
 
-	hosts, err := os.ReadFile(b.path("/etc/hosts"))
+	hosts, err := readRegular(b.path("/etc/hosts"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -711,7 +747,7 @@ func (b *Barrier) rename(machineID string) error {
 		return fmt.Errorf("read /etc/hosts: %w", err)
 	}
 
-	lines := strings.Split(string(hosts), "\n")
+	lines := strings.Split(hosts, "\n")
 	for i, line := range lines {
 		fields := strings.Fields(line)
 		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") || !slices.Contains(fields[1:], old) {
@@ -743,7 +779,12 @@ func (b *Barrier) dockerIdentity() error {
 		return fmt.Errorf("remove Docker's key: %w", err)
 	}
 
-	if _, err := os.Stat(b.path("/var/lib/docker")); errors.Is(err, fs.ErrNotExist) {
+	root, err := b.dockerRoot()
+	if err != nil {
+		return err
+	}
+
+	if _, err := os.Stat(b.path(root)); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return fmt.Errorf("look for Docker's root: %w", err)
@@ -760,11 +801,51 @@ func (b *Barrier) dockerIdentity() error {
 	h := hex.EncodeToString(raw)
 	uuid := h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 
-	if err := writeFile(b.path("/var/lib/docker/engine-id"), uuid, 0o600); err != nil {
+	if err := writeFile(b.path(root+"/engine-id"), uuid, 0o600); err != nil {
 		return fmt.Errorf("write Docker's engine id: %w", err)
 	}
 
 	return nil
+}
+
+// dockerConfig is where the Docker engine's configuration names its root.
+const dockerConfig = "/etc/docker/daemon.json"
+
+// dockerRoot is the Docker engine's root, where it keeps its engine-id: its
+// configuration's data-root (graph in older engines), or its default. A configuration
+// that cannot be read is not one that names none.
+func (b *Barrier) dockerRoot() (string, error) {
+	raw, err := readRegular(b.path(dockerConfig))
+	if errors.Is(err, fs.ErrNotExist) {
+		return "/var/lib/docker", nil
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("read Docker's configuration: %w", err)
+	}
+
+	var config struct {
+		DataRoot string `json:"data-root"`
+		Graph    string `json:"graph"`
+	}
+
+	if err := json.Unmarshal([]byte(raw), &config); err != nil {
+		return "", fmt.Errorf("read Docker's configuration: %w", err)
+	}
+
+	for _, root := range []string{config.DataRoot, config.Graph} {
+		if root == "" {
+			continue
+		}
+
+		if !filepath.IsAbs(root) {
+			return "", errors.New("the root Docker's configuration names is not absolute")
+		}
+
+		return filepath.Clean(root), nil
+	}
+
+	return "/var/lib/docker", nil
 }
 
 // identity is the digests of what makes this guest itself.
@@ -788,12 +869,12 @@ func (b *Barrier) identity() (guesthold.Identity, error) {
 		h := sha256.New()
 
 		for _, k := range private {
-			raw, err := os.ReadFile(k + ".pub")
+			raw, err := readRegular(k + ".pub")
 			if err != nil {
 				return guesthold.Identity{}, err
 			}
 
-			h.Write([]byte(keyOf(string(raw)) + "\n"))
+			h.Write([]byte(keyOf(raw) + "\n"))
 		}
 
 		keys = hex.EncodeToString(h.Sum(nil))[:16]
@@ -804,7 +885,12 @@ func (b *Barrier) identity() (guesthold.Identity, error) {
 		return guesthold.Identity{}, err
 	}
 
-	docker, err := b.digestOf(b.path("/var/lib/docker/engine-id"))
+	root, err := b.dockerRoot()
+	if err != nil {
+		return guesthold.Identity{}, err
+	}
+
+	docker, err := b.digestOf(b.path(root + "/engine-id"))
 	if err != nil {
 		return guesthold.Identity{}, err
 	}
@@ -856,8 +942,8 @@ func (b *Barrier) restart(ctx context.Context, running []string) error {
 		case agentService:
 			continue
 		case systemdScope:
-			if err := b.run(ctx, "systemctl", "daemon-reexec"); err != nil {
-				return fmt.Errorf("re-execute systemd: %w", err)
+			if err := b.reexec(ctx); err != nil {
+				return err
 			}
 
 			continue
@@ -871,6 +957,14 @@ func (b *Barrier) restart(ctx context.Context, running []string) error {
 			continue
 		}
 
+		// THE WHOLE UNIT KILLED BEFORE IT STARTS AGAIN: a restart signals only the main
+		// process where the unit says so (cron's and containerd's KillMode=process), and
+		// what is left can fork children that start after any mark and hold what it held.
+		// A cgroup's kill takes every process in it at once, children among them.
+		if err := b.killUnit(ctx, name); err != nil {
+			return err
+		}
+
 		if err := b.run(ctx, "systemctl", "restart", name); err != nil {
 			return fmt.Errorf("restart %s: %w", name, err)
 		}
@@ -878,6 +972,53 @@ func (b *Barrier) restart(ctx context.Context, running []string) error {
 		if err := b.run(ctx, "systemctl", "is-active", "--quiet", name); err != nil {
 			return fmt.Errorf("%s is not running after its restart: %w", name, err)
 		}
+	}
+
+	return nil
+}
+
+// reexec re-executes systemd and proves it holds the fork's machine id: `systemctl
+// daemon-reexec` succeeds on a bus connection it lost to the re-execution, which is not
+// a re-execution proved, so systemd is asked over the bus, as any client would.
+func (b *Barrier) reexec(ctx context.Context) error {
+	if err := b.run(ctx, "systemctl", "daemon-reexec"); err != nil {
+		return fmt.Errorf("re-execute systemd: %w", err)
+	}
+
+	answer, err := b.output(ctx, commandBound, "busctl", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+		"org.freedesktop.DBus.Peer", "GetMachineId")
+	if err != nil {
+		return fmt.Errorf("ask systemd for its machine id: %w", err)
+	}
+
+	want, err := readRegular(b.path("/etc/machine-id"))
+	if err != nil {
+		return fmt.Errorf("read the machine id: %w", err)
+	}
+
+	// `s "<id>"`, measured on the reference guest's busctl.
+	fields := strings.Fields(answer)
+	if len(fields) != 2 || fields[0] != "s" || strings.Trim(fields[1], `"`) != strings.TrimSpace(want) {
+		return errors.New("systemd does not hold the fork's machine id after it was re-executed")
+	}
+
+	return nil
+}
+
+// killUnit kills every process in a unit's cgroup at once. A unit with no cgroup holds
+// none.
+func (b *Barrier) killUnit(ctx context.Context, name string) error {
+	group, err := b.output(ctx, commandBound, "systemctl", "show", "--property=ControlGroup", "--value", name)
+	if err != nil {
+		return fmt.Errorf("find %s's cgroup: %w", name, err)
+	}
+
+	if group = strings.TrimSpace(group); group == "" {
+		return nil
+	}
+
+	if err := killGroup(b.path(filepath.Join(cgroupRoot, group))); err != nil {
+		return fmt.Errorf("kill %s: %w", name, err)
 	}
 
 	return nil
@@ -895,16 +1036,8 @@ func (b *Barrier) end(ctx context.Context, name string) error {
 		return fmt.Errorf("end %s: %w", name, err)
 	}
 
-	group, err := b.output(ctx, commandBound, "systemctl", "show", "--property=ControlGroup", "--value", name)
-	if err != nil {
+	if err := b.killUnit(ctx, name); err != nil {
 		return fmt.Errorf("end %s: %w", name, err)
-	}
-
-	// A UNIT WITH NO CGROUP has no process left to kill: its stop already ended it.
-	if group = strings.TrimSpace(group); group != "" {
-		if err := killGroup(b.path(filepath.Join(cgroupRoot, group))); err != nil {
-			return fmt.Errorf("end %s: %w", name, err)
-		}
 	}
 
 	for _, step := range [][]string{{"stop", name}, {"reset-failed", name}} {
@@ -977,33 +1110,84 @@ func (b *Barrier) uptimeTicks() (uint64, error) {
 // startOf is when process pid started, in ticks since boot, and whether it is there to
 // say: a process that ended has no start.
 func (b *Barrier) startOf(pid int) (uint64, bool, error) {
+	p, ok, err := b.statOf(pid)
+
+	return p.start, ok, err
+}
+
+// kernelThread is PF_KTHREAD among a process's flags: a thread of the kernel's own,
+// which no userspace program is.
+const kernelThread = 0x00200000
+
+// proc is what the barrier reads of a process: when it started, in ticks since boot,
+// and its flags.
+type proc struct {
+	start uint64
+	flags uint64
+}
+
+// statOf is process pid's start and flags, and whether it is there to say: a process
+// that ended has none.
+func (b *Barrier) statOf(pid int) (proc, bool, error) {
 	raw, err := os.ReadFile(b.path("/proc/" + strconv.Itoa(pid) + "/stat"))
 	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-		return 0, false, nil
+		return proc{}, false, nil
 	}
 
 	if err != nil {
-		return 0, false, err
+		return proc{}, false, err
 	}
 
 	// THE NAME IS THE PROCESS'S OWN, between the first '(' and the last ')', and may hold
-	// either; the start is the 22nd field, the 20th after it.
+	// either: the flags are the 9th field and the start the 22nd, the 7th and the 20th
+	// after it.
 	end := bytes.LastIndexByte(raw, ')')
 	if end < 0 {
-		return 0, false, fmt.Errorf("process %d's stat has no name", pid)
+		return proc{}, false, fmt.Errorf("process %d's stat has no name", pid)
 	}
 
 	fields := strings.Fields(string(raw[end+1:]))
 	if len(fields) < 20 {
-		return 0, false, fmt.Errorf("process %d's stat is short", pid)
+		return proc{}, false, fmt.Errorf("process %d's stat is short", pid)
 	}
 
-	start, err := strconv.ParseUint(fields[19], 10, 64)
+	flags, ferr := strconv.ParseUint(fields[6], 10, 64)
+	start, serr := strconv.ParseUint(fields[19], 10, 64)
+
+	if err := errors.Join(ferr, serr); err != nil {
+		return proc{}, false, fmt.Errorf("process %d's stat: %w", pid, err)
+	}
+
+	return proc{start: start, flags: flags}, true, nil
+}
+
+// userProcesses is every process in a cgroup's own cgroup.procs that is not a thread of
+// the kernel's.
+func (b *Barrier) userProcesses(group string) ([]int, error) {
+	procs, err := os.ReadFile(filepath.Join(group, "cgroup.procs"))
 	if err != nil {
-		return 0, false, fmt.Errorf("process %d's start: %w", pid, err)
+		return nil, err
 	}
 
-	return start, true, nil
+	var user []int
+
+	for _, line := range strings.Fields(string(procs)) {
+		pid, err := strconv.Atoi(line)
+		if err != nil {
+			return nil, errors.New("a cgroup holds a process that is not a number")
+		}
+
+		p, ok, err := b.statOf(pid)
+		if err != nil {
+			return nil, err
+		}
+
+		if ok && p.flags&kernelThread == 0 {
+			user = append(user, pid)
+		}
+	}
+
+	return user, nil
 }
 
 // survivor is a process the golden started, found in a cgroup, named by its path below
@@ -1016,7 +1200,7 @@ type survivor struct {
 
 // sweptAside is what may go on running from the golden: systemd itself, re-executed in
 // place with the pid it booted with, and the agent this barrier runs under, which is
-// blocked on it. The root cgroup's own processes are the kernel's threads.
+// blocked on it.
 func sweptAside(group string) bool {
 	return group == systemdScope || group == "system.slice/"+agentService ||
 		strings.HasPrefix(group, "system.slice/"+agentService+"/")
@@ -1030,8 +1214,9 @@ func (b *Barrier) survivors(mark uint64) ([]survivor, error) {
 	var found []survivor
 
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		// A CGROUP REMOVED WHILE IT IS WALKED held nothing by then.
-		if errors.Is(err, fs.ErrNotExist) {
+		// A CGROUP REMOVED WHILE IT IS WALKED held nothing by then; the hierarchy itself
+		// gone is a guest whose processes cannot be told.
+		if errors.Is(err, fs.ErrNotExist) && path != root {
 			return nil
 		}
 
@@ -1039,36 +1224,38 @@ func (b *Barrier) survivors(mark uint64) ([]survivor, error) {
 			return err
 		}
 
-		if !d.IsDir() || path == root {
+		if !d.IsDir() {
 			return nil
 		}
 
-		group := strings.TrimPrefix(path, root+string(filepath.Separator))
+		group := ""
+		if path != root {
+			group = strings.TrimPrefix(path, root+string(filepath.Separator))
+		}
+
 		if sweptAside(group) {
 			return fs.SkipDir
 		}
 
-		procs, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
-		if errors.Is(err, fs.ErrNotExist) {
+		// THE ROOT'S OWN are the kernel's threads, and any userspace process put there.
+		pids, err := b.userProcesses(path)
+		if errors.Is(err, fs.ErrNotExist) && path != root {
 			return nil
 		}
 
 		if err != nil {
-			return fmt.Errorf("read %s's processes: %w", group, err)
+			return fmt.Errorf("read the processes of %q: %w", group, err)
 		}
 
-		for _, line := range strings.Fields(string(procs)) {
-			pid, err := strconv.Atoi(line)
-			if err != nil {
-				return fmt.Errorf("%s holds a process that is not a number", group)
-			}
-
+		for _, pid := range pids {
 			start, ok, err := b.startOf(pid)
 			if err != nil {
 				return err
 			}
 
-			if ok && start < mark {
+			// THE MARK'S OWN TICK IS THE GOLDEN'S: /proc counts in ticks, so a process
+			// that started in it may have started before it.
+			if ok && start <= mark {
 				found = append(found, survivor{group: group, pid: pid, start: start})
 			}
 		}
@@ -1179,17 +1366,29 @@ func parseRecord(raw []byte) (Record, bool) {
 	return Record{Seq: seq, Message: message}, true
 }
 
-// Units is every unit with a process in it, by name, read from the cgroup hierarchy
-// mounted at dir: what runs, whatever state systemd gives its unit, a oneshot that left
-// a daemon behind and a unit still starting among them. A unit's own cgroups below it
-// are its own, and a slice is only the units in it. A process anywhere else, in a
-// cgroup no unit names or in a slice itself, is reported by its cgroup's path, which no
+// Units is every unit with a process in it, by name, read from the cgroup hierarchy of
+// the guest whose root is guest: what runs, whatever state systemd gives its unit, a
+// oneshot that left a daemon behind and a unit still starting among them. A unit's own
+// cgroups below it are its own, and a slice is only the units in it. A process anywhere
+// else, in a cgroup no unit names, in a slice itself or in the root cgroup but for the
+// kernel's own threads, is reported by its cgroup's path, "/" for the root, which no
 // table knows, so a guest running one is refused rather than judged by what it is not.
-// The root cgroup's own processes are the kernel's threads, and are not reported.
-func Units(dir string) ([]string, error) {
+func Units(guest string) ([]string, error) {
+	b := &Barrier{root: guest}
+	dir := b.path(cgroupRoot)
+
+	root, err := b.userProcesses(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read the root cgroup's processes: %w", err)
+	}
+
 	var units []string
 
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	if len(root) > 0 {
+		units = append(units, "/")
+	}
+
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -1274,6 +1473,23 @@ func cgroupField(content, key string) (string, bool) {
 	}
 
 	return "", false
+}
+
+// readRegular reads a file that must be a regular file: a FIFO, a device
+// or a link would hold the read or answer for another file.
+func readRegular(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+
+	raw, err := os.ReadFile(path)
+
+	return string(raw), err
 }
 
 // path is p under the guest's root.

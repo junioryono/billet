@@ -94,7 +94,7 @@ func accepting(ctx context.Context, fd int, log *slog.Logger, answer func(*os.Fi
 		}
 
 		// NON-BLOCKING, so the stream's deadline applies to its reads and writes.
-		conn, _, err := unix.Accept4(fd, unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
+		conn, peer, err := unix.Accept4(fd, unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK)
 		if err != nil {
 			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.ECONNABORTED) || errors.Is(err, unix.EAGAIN) {
 				continue
@@ -114,12 +114,29 @@ func accepting(ctx context.Context, fd int, log *slog.Logger, answer func(*os.Fi
 			continue
 		}
 
+		// ONLY THE HOST SPEAKS FOR THE NODE: a process in the guest reaching the hold over
+		// vsock's loopback could otherwise release a fork its node had not recorded.
+		if !fromHost(peer) {
+			log.Warn("a connection at the hold came from inside the guest, not its host; closing it")
+
+			_ = unix.Close(conn)
+
+			continue
+		}
+
 		if answer(os.NewFile(uintptr(conn), "vsock-hold-connection")) {
 			return true, nil
 		}
 	}
 
 	return false, ctx.Err()
+}
+
+// fromHost reports whether a connection's peer is the host.
+func fromHost(peer unix.Sockaddr) bool {
+	vm, ok := peer.(*unix.SockaddrVM)
+
+	return ok && vm.CID == unix.VMADDR_CID_HOST
 }
 
 // answerOne answers one connection, bounded, and reports whether it released the guest.

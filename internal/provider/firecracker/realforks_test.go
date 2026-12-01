@@ -90,6 +90,10 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 
 	_, generation, _ := strings.Cut(evidence.Disk, "@")
 
+	// EVERY FORK OF THIS GOLDEN, across the batches: an identity one fork proved is never
+	// another's, whether or not the first is still running.
+	identities := map[string]string{}
+
 	for _, n := range []int{1, 5, 10} {
 		t.Run(fmt.Sprintf("%d forks", n), func(t *testing.T) {
 			names := make([]string, n)
@@ -152,7 +156,6 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 
 			uids := map[int]string{}
 			taps := map[string]string{}
-			identities := map[string]string{}
 
 			for _, name := range names {
 				j := p.jailFor(name)

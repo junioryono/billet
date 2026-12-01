@@ -786,8 +786,10 @@ type fakeHold struct {
 	neverProves bool
 	proved      map[string]bool
 	hosts       []time.Time
-	// whileProving runs as a guest has proved itself, before it answers.
-	whileProving func(instance string)
+	// whileProving runs as a guest has proved itself, before it answers, and
+	// silentUntilClosed makes it answer nothing until the node hangs up.
+	whileProving      func(instance string)
+	silentUntilClosed bool
 }
 
 // provedIdentity is the identity a fake guest proves: its own, from its name.
@@ -847,11 +849,12 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		vanish := f.vanishOnRelease
 		f.mu.Unlock()
 
-		line, err := guesthold.ReadLine(bufio.NewReader(guest))
+		r := bufio.NewReader(guest)
+		line, err := guesthold.ReadLine(r)
 
 		// THE PROOF, which leaves the guest held, as the real one does.
 		if word, rest, _ := strings.Cut(line, " "); err == nil && word == guesthold.Unique {
-			f.prove(guest, instance, rest)
+			f.prove(r, guest, instance, rest)
 
 			return
 		}
@@ -912,9 +915,9 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 	return node, nil
 }
 
-// prove answers a node's "unique" as a guest does: with its own identity and its clock,
-// the refusal a test set, or nothing at all.
-func (f *fakeHold) prove(guest io.Writer, instance, host string) {
+// prove answers a node's "unique" as a guest does: with its own identity and the barrier
+// it ran, then its clock when asked; the refusal a test set; or nothing at all.
+func (f *fakeHold) prove(r *bufio.Reader, guest io.Writer, instance, host string) {
 	ns, err := strconv.ParseInt(host, 10, 64)
 	if err != nil {
 		f.record("unique unreadable " + instance)
@@ -933,8 +936,8 @@ func (f *fakeHold) prove(guest io.Writer, instance, host string) {
 		return
 	}
 
-	answer := guesthold.Unique + " " + provedIdentity(instance).String() + " clock " +
-		strconv.FormatInt(time.Now().UnixNano(), 10)
+	answer := guesthold.Unique + " " + provedIdentity(instance).String() + " barrier " +
+		strconv.Itoa(guesthold.BarrierRevision)
 	if reason != "" {
 		answer = guesthold.NotUnique + " " + reason
 	}
@@ -952,14 +955,40 @@ func (f *fakeHold) prove(guest io.Writer, instance, host string) {
 	}
 
 	f.mu.Lock()
-	hook := f.whileProving
+	hook, hush := f.whileProving, f.silentUntilClosed
 	f.mu.Unlock()
 
 	if hook != nil {
 		hook(instance)
 	}
 
+	// SILENT UNTIL THE NODE HANGS UP: nothing is answered while the node still listens.
+	if hush {
+		if _, err := io.Copy(io.Discard, r); err != nil {
+			f.record("unique unread " + instance)
+		}
+
+		f.record("unique cut " + instance)
+
+		return
+	}
+
 	if _, err := io.WriteString(guest, answer+"\n"); err != nil {
+		f.record("unanswered " + instance)
+
+		return
+	}
+
+	if reason != "" {
+		return
+	}
+
+	// THE CLOCK AS IT IS ASKED FOR (guesthold.Answer).
+	if line, err := guesthold.ReadLine(r); err != nil || line != guesthold.Clock {
+		return
+	}
+
+	if _, err := io.WriteString(guest, guesthold.Clock+" "+strconv.FormatInt(time.Now().UnixNano(), 10)+"\n"); err != nil {
 		f.record("unanswered " + instance)
 	}
 }

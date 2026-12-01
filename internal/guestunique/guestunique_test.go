@@ -46,11 +46,17 @@ type aGuest struct {
 // stat is a process's /proc stat with the start given, its name holding the ')' and
 // spaces a real one may.
 func stat(pid int, start uint64) string {
+	return statWith(pid, start, 0x400040)
+}
+
+// statWith is a process's /proc stat with its start and flags.
+func statWith(pid int, start, flags uint64) string {
 	fields := []string{strconv.Itoa(pid), "(a) (b c)", "S"}
 	for i := 4; i <= 52; i++ {
 		fields = append(fields, "0")
 	}
 
+	fields[8] = strconv.FormatUint(flags, 10)
 	fields[21] = strconv.FormatUint(start, 10)
 
 	return strings.Join(fields, " ") + "\n"
@@ -113,13 +119,24 @@ func newGuest(t *testing.T) *aGuest {
 		}
 	}
 
-	// snapd's cgroup, which the barrier kills by writing its cgroup.kill.
-	if err := os.MkdirAll(filepath.Join(root, cgroupRoot, "system.slice", "snapd.service"), 0o755); err != nil {
-		t.Fatal(err)
+	// EVERY UNIT'S CGROUP, which the barrier kills by writing its cgroup.kill, and the
+	// root's, which holds a thread of the kernel's.
+	for _, unit := range goldenUnits {
+		if unit == systemdScope || unit == agentService {
+			continue
+		}
+
+		dir := filepath.Join(root, cgroupRoot, "system.slice", unit)
+		if err := errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, "cgroup.kill"), nil, 0o644)); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	if err := os.WriteFile(filepath.Join(root, cgroupRoot, "system.slice", "snapd.service", "cgroup.kill"), nil,
-		0o644); err != nil {
+	if err := errors.Join(
+		os.WriteFile(filepath.Join(root, cgroupRoot, "cgroup.procs"), []byte("2\n"), 0o644),
+		os.MkdirAll(filepath.Join(root, "proc", "2"), 0o755),
+		os.WriteFile(filepath.Join(root, "proc", "2", "stat"), []byte(statWith(2, 0, kernelThread|0x8040)), 0o644),
+	); err != nil {
 		t.Fatal(err)
 	}
 
@@ -240,8 +257,18 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 		return string(raw) + "\n", nil
 	case line == "systemctl is-system-running --wait":
 		return g.state, g.stateErr
-	case line == "systemctl show --property=ControlGroup --value snapd.service":
-		return "/system.slice/snapd.service\n", nil
+	case name == "systemctl" && args[0] == "show":
+		return "/system.slice/" + args[len(args)-1] + "\n", nil
+	case name == "systemctl" && args[0] == "restart":
+		// A UNIT IS KILLED WHOLE BEFORE IT STARTS AGAIN.
+		killed, err := os.ReadFile(g.b.path(cgroupRoot + "/system.slice/" + args[1] + "/cgroup.kill"))
+		if err == nil && string(killed) != "1" {
+			return "", errors.New("restarted before it was killed")
+		}
+	case name == "busctl":
+		id, err := os.ReadFile(g.b.path("/etc/machine-id"))
+
+		return `s "` + strings.TrimSpace(string(id)) + `"` + "\n", err
 	case line == "systemctl stop snapd.service":
 		// THE WAITED STOP IS WHAT HANGS on the golden's work, so the kill comes first.
 		killed, err := os.ReadFile(g.b.path(cgroupRoot + "/system.slice/snapd.service/cgroup.kill"))
@@ -376,23 +403,32 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 		"ssh-keygen -y -f " + g.b.path("/etc/ssh/ssh_host_ecdsa_key"),
 		"ssh-keygen -y -f " + g.b.path("/etc/ssh/ssh_host_ed25519_key"),
 		"set the clock",
+		"systemctl show --property=ControlGroup --value dbus.service",
 		"systemctl restart dbus.service", "systemctl is-active --quiet dbus.service",
 		"systemctl daemon-reexec",
+		"busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.DBus.Peer GetMachineId",
+		"systemctl show --property=ControlGroup --value cron.service",
 		"systemctl restart cron.service", "systemctl is-active --quiet cron.service",
+		"systemctl show --property=ControlGroup --value rsyslog.service",
 		"systemctl restart rsyslog.service", "systemctl is-active --quiet rsyslog.service",
 		"systemctl stop --no-block snapd.service",
 		"systemctl show --property=ControlGroup --value snapd.service",
 		"systemctl stop snapd.service", "systemctl reset-failed snapd.service",
+		"systemctl show --property=ControlGroup --value systemd-journald.service",
 		"systemctl restart systemd-journald.service", "systemctl is-active --quiet systemd-journald.service",
+		"systemctl show --property=ControlGroup --value systemd-networkd.service",
 		"systemctl restart systemd-networkd.service", "systemctl is-active --quiet systemd-networkd.service",
+		"systemctl show --property=ControlGroup --value systemd-timesyncd.service",
 		"systemctl restart systemd-timesyncd.service", "systemctl is-active --quiet systemd-timesyncd.service",
 	}
 	if !slices.Equal(g.ran, wantRan) {
 		t.Errorf("ran\n%s\nwant\n%s", strings.Join(g.ran, "\n"), strings.Join(wantRan, "\n"))
 	}
 
-	if killed := g.read(t, cgroupRoot+"/system.slice/snapd.service/cgroup.kill"); killed != "1" {
-		t.Errorf("snapd's cgroup.kill holds %q, want it written, every process in it killed", killed)
+	for _, unit := range []string{"cron.service", "dbus.service", "snapd.service", "systemd-journald.service"} {
+		if killed := g.read(t, cgroupRoot+"/system.slice/"+unit+"/cgroup.kill"); killed != "1" {
+			t.Errorf("%s's cgroup.kill holds %q, want it written, every process in it killed", unit, killed)
+		}
 	}
 
 	if marker := g.read(t, MarkerPath); marker != id.String()+"\n" {
@@ -555,6 +591,105 @@ func TestTheMarkIsTakenOnceTheIdentityIsTheForks(t *testing.T) {
 
 	if !slices.Equal(g.killed, []int{700}) {
 		t.Errorf("killed %v, want the process started while the identity was the golden's", g.killed)
+	}
+}
+
+// WHAT THE BARRIER CANNOT MAKE NEW IT REFUSES, and what it records is what the fork
+// holds once its services ran: an SSH key with a second name, a Docker root its
+// configuration names that is not absolute or a configuration it cannot read, systemd
+// still holding the golden's machine id after its re-execution, and an identity that
+// changed while the services started again.
+func TestWhatTheBarrierCannotMakeNewItRefuses(t *testing.T) {
+	t.Parallel()
+
+	for name, change := range map[string]func(g *aGuest){
+		"an SSH key with a second name": func(g *aGuest) {
+			if err := os.Link(g.b.path("/etc/ssh/ssh_host_ed25519_key"), g.b.path("/etc/ed25519-copy")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"an SSH key that is a link": func(g *aGuest) {
+			if err := errors.Join(os.Rename(g.b.path("/etc/ssh/ssh_host_ed25519_key"), g.b.path("/etc/ed25519")),
+				os.Symlink(g.b.path("/etc/ed25519"), g.b.path("/etc/ssh/ssh_host_ed25519_key"))); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a Docker root that is not absolute": func(g *aGuest) {
+			if err := os.WriteFile(g.b.path(dockerConfig), []byte(`{"data-root": "docker"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a Docker configuration that cannot be read": func(g *aGuest) {
+			if err := os.WriteFile(g.b.path(dockerConfig), []byte(`{"data-root": `), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"systemd still holding the golden's machine id": func(g *aGuest) {
+			output := g.b.output
+			g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+				if cmd == "busctl" {
+					return `s "` + goldenMachineID + `"` + "\n", nil
+				}
+
+				return output(ctx, bound, cmd, args...)
+			}
+		},
+		"an identity changed while the services started": func(g *aGuest) {
+			output := g.b.output
+			g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+				if strings.Join(append([]string{cmd}, args...), " ") == "systemctl restart cron.service" {
+					g.mu.Lock()
+					g.hostname = "billet-guest"
+					g.mu.Unlock()
+				}
+
+				return output(ctx, bound, cmd, args...)
+			}
+		},
+	} {
+		g := newGuest(t)
+		change(g)
+
+		if refusal := g.prove(t); refusal == "" {
+			t.Errorf("%s: Prove passed", name)
+		}
+
+		if _, err := os.Stat(g.b.path(MarkerPath)); err == nil {
+			t.Errorf("%s: the fork was marked unique", name)
+		}
+	}
+}
+
+// DOCKER'S IDENTITY IS WHERE ITS CONFIGURATION PUTS ITS ROOT, made new there.
+func TestDockersIdentityIsWhereItsRootIs(t *testing.T) {
+	t.Parallel()
+
+	g := newGuest(t)
+
+	if err := errors.Join(
+		os.WriteFile(g.b.path(dockerConfig), []byte(`{"data-root": "/srv/docker"}`), 0o644),
+		os.MkdirAll(g.b.path("/srv/docker"), 0o755),
+		os.WriteFile(g.b.path("/srv/docker/engine-id"), []byte("d52c27d7-5785-4951-b241-bc877981adea"), 0o600),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := g.b.identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	id, refusal := g.b.Prove(t.Context(), g.clock, time.Now())
+	if refusal != "" {
+		t.Fatalf("Prove refused %q", refusal)
+	}
+
+	if id.Docker == before.Docker || id.Docker == absent {
+		t.Errorf("Docker's identity %s, before %s: want it made new under its configured root", id.Docker, before.Docker)
+	}
+
+	if engine := g.read(t, "/srv/docker/engine-id"); engine == "d52c27d7-5785-4951-b241-bc877981adea" {
+		t.Error("the engine id under the configured root is still the golden's")
 	}
 }
 
@@ -1024,11 +1159,25 @@ func TestARecordOfTheKernelsLogIsItsSequenceAndMessage(t *testing.T) {
 // WHAT RUNS IS EVERY UNIT WITH A PROCESS IN ITS CGROUP, whatever systemd calls its
 // state: a oneshot's daemon left behind among them, an empty unit not, a unit's own
 // cgroups below it its own, and a slice only what is in it. A process in a cgroup no
-// unit names, or in a slice itself, is reported by its path, which no table knows.
+// unit names, in a slice itself or in the root cgroup but for the kernel's threads, is
+// reported by its path, which no table knows.
 func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
+	guest := t.TempDir()
+	root := filepath.Join(guest, cgroupRoot)
+
+	// THE ROOT CGROUP holds a thread of the kernel's, which is not reported.
+	if err := errors.Join(
+		os.MkdirAll(root, 0o755),
+		os.WriteFile(filepath.Join(root, "cgroup.procs"), []byte("2\n"), 0o644),
+		os.MkdirAll(filepath.Join(guest, "proc", "2"), 0o755),
+		os.WriteFile(filepath.Join(guest, "proc", "2", "stat"), []byte(statWith(2, 0, kernelThread)), 0o644),
+		os.MkdirAll(filepath.Join(guest, "proc", "77"), 0o755),
+		os.WriteFile(filepath.Join(guest, "proc", "77", "stat"), []byte(stat(77, 900)), 0o644),
+	); err != nil {
+		t.Fatal(err)
+	}
 
 	group := func(dir, populated, procs string) {
 		t.Helper()
@@ -1066,7 +1215,7 @@ func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 		group(slice, "1", "")
 	}
 
-	got, err := Units(root)
+	got, err := Units(guest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1079,15 +1228,24 @@ func TestWhatRunsIsEveryUnitWithAProcess(t *testing.T) {
 
 	group("system.slice", "1", "42\n")
 
-	if got, err := Units(root); err != nil || !slices.Contains(got, "system.slice") {
+	if got, err := Units(guest); err != nil || !slices.Contains(got, "system.slice") {
 		t.Errorf("a process in a slice itself: Units = %v, %v; want the slice reported", got, err)
+	}
+
+	// A USERSPACE PROCESS IN THE ROOT CGROUP is reported, as "/".
+	if err := os.WriteFile(filepath.Join(root, "cgroup.procs"), []byte("2\n77\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := Units(guest); err != nil || !slices.Contains(got, "/") {
+		t.Errorf("a process in the root cgroup: Units = %v, %v; want the root reported", got, err)
 	}
 
 	if err := os.Remove(filepath.Join(root, "system.slice", "dbus.service", "cgroup.events")); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := Units(root); err == nil {
+	if _, err := Units(guest); err == nil {
 		t.Error("a unit whose cgroup cannot be read was left out, want the list refused")
 	}
 }
@@ -1107,13 +1265,15 @@ func TestWhatTheGoldenStartedDoesNotRunInAFork(t *testing.T) {
 	g.process(t, "init.scope", 1, 10)
 	g.process(t, "system.slice/billet-agent.service", 650, 4_000)
 	g.process(t, "system.slice/apt-daily.service", 950, 100_700)
+	// THE MARK'S OWN TICK, which may have come before it.
+	g.process(t, "system.slice/rsyslog.service", 960, 100_000)
 
 	if refusal := g.prove(t); refusal != "" {
 		t.Fatalf("Prove refused %q", refusal)
 	}
 
-	if !slices.Equal(g.killed, []int{700}) {
-		t.Errorf("killed %v, want only cron's process the golden started", g.killed)
+	if !slices.Equal(g.killed, []int{700, 960}) {
+		t.Errorf("killed %v, want cron's process the golden started and rsyslog's in the mark's tick", g.killed)
 	}
 
 	for name, place := range map[string]func(g *aGuest){
@@ -1129,6 +1289,7 @@ func TestWhatTheGoldenStartedDoesNotRunInAFork(t *testing.T) {
 			g.process(t, "system.slice/cron.service", 830, 6_000)
 			g.kill = func(int, func() bool) error { return errors.New("EPERM") }
 		},
+		"a userspace process in the root cgroup": func(g *aGuest) { g.process(t, "", 840, 6_000) },
 		"an unreadable uptime": func(g *aGuest) {
 			if err := os.Remove(g.b.path("/proc/uptime")); err != nil {
 				t.Fatal(err)
@@ -1190,7 +1351,7 @@ func TestAHostKeysDigestIsItsMaterial(t *testing.T) {
 	}
 }
 
-// A PROCESS IS KILLED ONLY WHILE IT IS THE ONE FOUND: the kill is asked whether the pid
+// A PROCESS IS KILLED ONLY WHILE IT IS THE ONE FOUND: the kill asks whether the pid
 // still started when it did, and a pid that now names another process is not signalled.
 func TestAProcessIsKilledOnlyWhileItIsTheOneFound(t *testing.T) {
 	t.Parallel()
@@ -1201,26 +1362,22 @@ func TestAProcessIsKilledOnlyWhileItIsTheOneFound(t *testing.T) {
 	var asked []bool
 
 	g.b.kill = func(pid int, same func() bool) error {
+		// THE PID REUSED between the finding and the kill: another process, with a start
+		// of its own, which the barrier's own question must tell apart.
+		if err := os.WriteFile(g.b.path("/proc/700/stat"), []byte(stat(700, 100_900)), 0o644); err != nil {
+			return err
+		}
+
 		asked = append(asked, same())
 
-		// THE PID REUSED: another process with a start of its own.
-		return os.WriteFile(g.b.path("/proc/700/stat"), []byte(stat(700, 100_900)), 0o644)
+		return nil
 	}
 
 	if refusal := g.prove(t); refusal != "" {
 		t.Fatalf("Prove refused %q", refusal)
 	}
 
-	if !slices.Equal(asked, []bool{true}) {
-		t.Errorf("same answered %v, want true for the process found", asked)
-	}
-
-	if err := os.WriteFile(g.b.path("/proc/700/stat"), []byte(stat(700, 100_900)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	same := func() bool { start, ok, err := g.b.startOf(700); return err == nil && ok && start == 5_000 }
-	if same() {
-		t.Error("a pid that now names another process was taken for the one found")
+	if !slices.Equal(asked, []bool{false}) {
+		t.Errorf("same answered %v for a pid that now names another process, want false", asked)
 	}
 }

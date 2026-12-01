@@ -51,6 +51,8 @@ const (
 	Unique    = "unique"
 	NotUnique = "not-unique"
 	Unfit     = "unfit"
+	// Clock asks a fork that proved itself for its clock, and answers with it.
+	Clock = "clock"
 )
 
 // Why a guest is not unique, or cannot be a golden: a closed set, so a node names one
@@ -80,7 +82,7 @@ var refusals = map[string]bool{
 }
 
 // maxLine bounds a line either end reads: the other end is not trusted to stop. A
-// fork's proof is its longest, a word, four digests and its clock.
+// fork's proof is its longest, a word, four digests and its barrier's revision.
 const maxLine = 128
 
 // ClockTolerance is how far a fork's clock may be from its node's when its proof
@@ -88,6 +90,16 @@ const maxLine = 128
 // passage, microseconds over vsock, plus whatever delayed it, which only makes a
 // correct clock look slow, and a refusal is the safe side of that.
 const ClockTolerance = time.Second
+
+// BarrierRevision is what the barrier this guest runs proves, carried in every proof: a
+// golden runs the barrier of the billet it was captured with, in its memory, so a node
+// tells a barrier that proves less than it requires (MinBarrierRevision) only by what
+// the guest says. Raised whenever the barrier comes to prove more.
+const BarrierRevision = 1
+
+// MinBarrierRevision is the least a node accepts: a fork whose barrier proves less is
+// refused for good (RefusedUnsupported), and its golden must be captured again.
+const MinBarrierRevision = 1
 
 // ProveBound is the most a fork's barrier may take: the guest gives a connection that
 // asked for a proof this long to answer it, rather than a line's bound, and a node
@@ -249,10 +261,12 @@ func AwaitHeld(stream io.Reader) error {
 }
 
 // ProveUnique asks a fork held at its hold to make itself unique against now, the
-// node's time read just before it is written, and answers the identity it proved. A
-// fork that says it cannot is refused for good (ErrNotUnique), and so is one already
-// released (ErrReleasedUnproved), which no node did before reading a proof; anything
-// else unreadable is asked again by the caller, since it proves nothing either way.
+// node's time read just before it is written, judges the barrier it ran and its clock
+// (judgeClock), and answers the identity it proved. A fork that says it cannot is
+// refused for good (ErrNotUnique), and so are one whose barrier proves less than
+// MinBarrierRevision, one whose clock is not this node's, and one already released
+// (ErrReleasedUnproved), which no node did before reading a proof; anything else
+// unreadable is asked again by the caller, since it proves nothing either way.
 func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 	r := bufio.NewReader(stream)
 
@@ -281,8 +295,6 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 		return Identity{}, fmt.Errorf("guesthold: read the fork's proof: %w", err)
 	}
 
-	arrived := now()
-
 	if err := refusalIn(answer); err != nil {
 		return Identity{}, err
 	}
@@ -293,23 +305,21 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 	case answer == Released:
 		return Identity{}, ErrReleasedUnproved
 	case word == Unique:
-		digests, clock, _ := strings.Cut(rest, " clock ")
+		// A BARRIER THAT PROVES LESS THAN THIS NODE REQUIRES is not one, whatever else the
+		// proof says: the golden runs the barrier of the billet that captured it, which
+		// nothing else can tell. A proof that names none is an older barrier's.
+		digests, revision, _ := strings.Cut(rest, " barrier ")
+		if n, err := strconv.Atoi(revision); err != nil || n < MinBarrierRevision {
+			return Identity{}, refusalOf(ErrNotUnique, RefusedUnsupported)
+		}
 
 		id, err := ParseIdentity(digests)
 		if err != nil {
 			return Identity{}, fmt.Errorf("%w: %w", ErrNotHeld, err)
 		}
 
-		// THE FORK'S CLOCK, JUDGED HERE AS IT ARRIVES: the guest set it from a time this
-		// node wrote before the barrier ran, which a delay before the guest read it would
-		// leave stale; read as it answered, it is wrong now or it is right.
-		guest, ok := nodeTime(clock)
-		if !ok {
-			return Identity{}, fmt.Errorf("%w: a proof carries the fork's clock", ErrNotHeld)
-		}
-
-		if d := arrived.Sub(guest); d > ClockTolerance || d < -ClockTolerance {
-			return Identity{}, refusalOf(ErrNotUnique, RefusedClock)
+		if err := judgeClock(r, stream, now); err != nil {
+			return Identity{}, err
 		}
 
 		return id, nil
@@ -374,8 +384,51 @@ func AnswerReleased(stream io.Writer) error {
 	return nil
 }
 
+// judgeClock asks a fork that proved itself for its clock and refuses one more than
+// ClockTolerance from this node's: the question and the answer are timed here, after
+// the barrier, so the fork's time is known to lie between them, and an exchange that
+// took longer than the tolerance tells nothing and is asked again.
+//
+// BRACKETED, NOT SAMPLED ONCE: a proof's clock read as it was written and judged as it
+// arrived passes a fork as fast as the proof was slow to arrive.
+func judgeClock(r *bufio.Reader, stream io.Writer, now func() time.Time) error {
+	asked := now()
+
+	if _, err := io.WriteString(stream, Clock+"\n"); err != nil {
+		return fmt.Errorf("guesthold: write %q: %w", Clock, err)
+	}
+
+	answer, err := ReadLine(r)
+	if err != nil {
+		return fmt.Errorf("guesthold: read the fork's clock: %w", err)
+	}
+
+	answered := now()
+
+	word, rest, _ := strings.Cut(answer, " ")
+	if word != Clock {
+		// NEVER QUOTED: the line is the guest's.
+		return fmt.Errorf("%w: expected %q", ErrNotHeld, Clock)
+	}
+
+	guest, ok := nodeTime(rest)
+	if !ok {
+		return fmt.Errorf("%w: a clock that is not a time", ErrNotHeld)
+	}
+
+	if answered.Sub(asked) > ClockTolerance {
+		return fmt.Errorf("%w: the fork took %s to say its clock", ErrNotHeld, answered.Sub(asked))
+	}
+
+	if guest.Before(asked.Add(-ClockTolerance)) || guest.After(answered.Add(ClockTolerance)) {
+		return refusalOf(ErrNotUnique, RefusedClock)
+	}
+
+	return nil
+}
+
 // nodeTime reads a time as a line carries it, in nanoseconds since the epoch: the
-// node's in its question, the fork's in its proof.
+// node's in its question, the fork's in its answer about its clock.
 func nodeTime(s string) (time.Time, bool) {
 	ns, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || ns <= 0 {
@@ -438,9 +491,10 @@ func (f *Fork) proven() bool {
 }
 
 // Answer is the guest's half of one connection: it writes "held" (or "unfit"), then
-// reads one line. "unique" and a time runs the barrier and answers its proof, and the
-// guest stays held; "release" releases it, after writing "released", only once it has
-// proved itself unique. Anything else, or a connection cut, leaves the guest held.
+// reads one line. "unique" and a time runs the barrier and answers its proof, and then
+// its clock when asked, and the guest stays held; "release" releases it, after writing
+// "released", only once it has proved itself unique. Anything else, or a connection
+// cut, leaves the guest held.
 func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
 	// FIT IS A GOLDEN'S QUESTION: a fork that proved itself is judged by its proof, and
 	// what starts in it after is the fork's own.
@@ -458,7 +512,9 @@ func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
 		return false, fmt.Errorf("guesthold: write %q: %w", Held, err)
 	}
 
-	got, err := ReadLine(bufio.NewReader(stream))
+	r := bufio.NewReader(stream)
+
+	got, err := ReadLine(r)
 	if err != nil {
 		return false, err
 	}
@@ -484,14 +540,28 @@ func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
 
 		id, refusal := fork.prove(host, received)
 
-		// THE CLOCK READ AS THE PROOF IS WRITTEN, which the node judges as it arrives.
-		answer := Unique + " " + id.String() + " clock " + strconv.FormatInt(time.Now().UnixNano(), 10)
+		answer := Unique + " " + id.String() + " barrier " + strconv.Itoa(BarrierRevision)
 		if refusal != "" {
 			answer = NotUnique + " " + refusal
 		}
 
 		if _, err := io.WriteString(stream, answer+"\n"); err != nil {
 			return false, fmt.Errorf("guesthold: write the proof: %w", err)
+		}
+
+		if refusal != "" {
+			return false, nil
+		}
+
+		// THE CLOCK AS IT IS ASKED FOR, read the moment the question arrives, so the node
+		// knows it lies between its asking and this answer.
+		asked, err := ReadLine(r)
+		if err != nil || asked != Clock {
+			return false, err
+		}
+
+		if _, err := io.WriteString(stream, Clock+" "+strconv.FormatInt(time.Now().UnixNano(), 10)+"\n"); err != nil {
+			return false, fmt.Errorf("guesthold: write %q: %w", Clock, err)
 		}
 
 		return false, nil

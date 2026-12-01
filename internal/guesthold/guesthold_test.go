@@ -263,29 +263,32 @@ func TestTheFirstOutcomeIsKept(t *testing.T) {
 	}
 }
 
-// THE FORK'S CLOCK IS JUDGED AS ITS PROOF ARRIVES, not as the question left: one within
-// ClockTolerance of the node's arrival time passes however long the barrier took, and
-// one that was right only when the node asked is a final refusal.
-func TestAForksClockIsJudgedAsItsProofArrives(t *testing.T) {
+// THE FORK'S CLOCK IS BRACKETED BY THE NODE'S: asked for after the barrier, it must lie
+// between the asking and the answer, within ClockTolerance, however long the barrier
+// took; an exchange that took longer than the tolerance tells nothing, and is asked
+// again.
+func TestAForksClockIsBracketedByTheNodes(t *testing.T) {
 	t.Parallel()
 
-	asked := time.Now()
-	arrived := asked.Add(10 * time.Second)
+	sent := time.Now()
+	asked := sent.Add(10 * time.Second)
 
 	for name, c := range map[string]struct {
-		guest time.Time
-		ok    bool
+		guest    time.Time
+		answered time.Time
+		want     error
 	}{
-		"right at arrival":             {arrived, true},
-		"within the tolerance, slow":   {arrived.Add(-900 * time.Millisecond), true},
-		"within the tolerance, fast":   {arrived.Add(900 * time.Millisecond), true},
-		"right only when asked":        {asked, false},
-		"past the tolerance, fast":     {arrived.Add(5 * time.Second), false},
-		"past the tolerance, slow too": {arrived.Add(-2 * time.Second), false},
+		"between the two":               {asked.Add(100 * time.Millisecond), asked.Add(200 * time.Millisecond), nil},
+		"slow, within the tolerance":    {asked.Add(-900 * time.Millisecond), asked.Add(200 * time.Millisecond), nil},
+		"fast, within the tolerance":    {asked.Add(1100 * time.Millisecond), asked.Add(200 * time.Millisecond), nil},
+		"right only when the node sent": {sent, asked.Add(200 * time.Millisecond), ErrNotUnique},
+		"fast past the tolerance":       {asked.Add(2 * time.Second), asked.Add(200 * time.Millisecond), ErrNotUnique},
+		"an exchange that took long":    {asked.Add(2 * time.Second), asked.Add(3 * time.Second), ErrNotHeld},
 	} {
-		proof := "held\nunique " + anIdentity.String() + " clock " + strconv.FormatInt(c.guest.UnixNano(), 10) + "\n"
+		said := "held\nunique " + anIdentity.String() + " barrier " + strconv.Itoa(BarrierRevision) + "\nclock " +
+			strconv.FormatInt(c.guest.UnixNano(), 10) + "\n"
 
-		times := []time.Time{asked, arrived}
+		times := []time.Time{sent, asked, c.answered}
 		now := func() time.Time {
 			at := times[0]
 			times = times[1:]
@@ -296,16 +299,17 @@ func TestAForksClockIsJudgedAsItsProofArrives(t *testing.T) {
 		_, err := ProveUnique(struct {
 			io.Reader
 			io.Writer
-		}{strings.NewReader(proof), io.Discard}, now)
+		}{strings.NewReader(said), io.Discard}, now)
 
-		var refusal *RefusalError
-		if c.ok && err != nil {
+		switch {
+		case c.want == nil && err != nil:
 			t.Errorf("%s: %v, want it accepted", name, err)
-		}
-
-		if !c.ok && (!errors.Is(err, ErrNotUnique) || !Final(err) || !errors.As(err, &refusal) ||
-			refusal.Reason != RefusedClock) {
+		case c.want != nil && !errors.Is(err, c.want):
+			t.Errorf("%s: %v, want %v", name, err, c.want)
+		case errors.Is(c.want, ErrNotUnique) && !Final(err):
 			t.Errorf("%s: %v, want a final refusal for the clock", name, err)
+		case errors.Is(c.want, ErrNotHeld) && Final(err):
+			t.Errorf("%s: %v, want it asked again", name, err)
 		}
 	}
 }
@@ -488,33 +492,123 @@ func TestAForkAlreadyReleasedCannotBeProved(t *testing.T) {
 	}
 }
 
-// AN IDENTITY IS FOUR DIGESTS, and anything else in a proof is not a proof: asked
-// again, never final.
+// AN IDENTITY IS FOUR DIGESTS, and a clock is a time: anything else in a proof is not a
+// proof, asked again, never final.
 func TestAProofThatIsNotOneIsAskedAgain(t *testing.T) {
 	t.Parallel()
 
-	clock := " clock " + strconv.FormatInt(time.Now().UnixNano(), 10)
+	barrier := " barrier " + strconv.Itoa(BarrierRevision)
+	clock := "clock " + strconv.FormatInt(time.Now().UnixNano(), 10)
+	digests := "0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef"
 
-	for _, proof := range []string{
-		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef" + clock,
-		"unique 0123456789ABCDEF 1123456789abcdef 2123456789abcdef 3123456789abcdef" + clock,
-		"unique 0123456789abcde 1123456789abcdef 2123456789abcdef 3123456789abcdef" + clock,
-		"unique  0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef" + clock,
-		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef",
-		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef clock soon",
-		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef 3123456789abcdef clock -1",
+	for _, said := range []string{
+		"unique 0123456789abcdef 1123456789abcdef 2123456789abcdef" + barrier + "\n" + clock,
+		"unique 0123456789ABCDEF 1123456789abcdef 2123456789abcdef 3123456789abcdef" + barrier + "\n" + clock,
+		"unique 0123456789abcde 1123456789abcdef 2123456789abcdef 3123456789abcdef" + barrier + "\n" + clock,
+		"unique  " + digests + barrier + "\n" + clock,
+		"unique " + digests + barrier + "\nclock soon",
+		"unique " + digests + barrier + "\nclock -1",
+		"unique " + digests + barrier + "\ntime " + strconv.FormatInt(time.Now().UnixNano(), 10),
+		"unique " + digests + barrier,
 	} {
 		_, err := ProveUnique(struct {
 			io.Reader
 			io.Writer
-		}{strings.NewReader("held\n" + proof + "\n"), io.Discard}, time.Now)
+		}{strings.NewReader("held\n" + said + "\n"), io.Discard}, time.Now)
 		if err == nil || Final(err) {
-			t.Errorf("a proof %q = %v, want one asked again", proof, err)
+			t.Errorf("a proof %q = %v, want one asked again", said, err)
 		}
 	}
 
 	if id, err := ParseIdentity(anIdentity.String()); err != nil || id != anIdentity {
 		t.Errorf("ParseIdentity(String) = %+v, %v", id, err)
+	}
+}
+
+// A BARRIER THAT PROVES LESS THAN THE NODE REQUIRES IS REFUSED FOR GOOD: a proof that
+// names no revision, or one below MinBarrierRevision, is a golden captured by a billet
+// whose barrier this node does not accept, and asking again cannot change it.
+func TestABarrierThatProvesLessIsRefused(t *testing.T) {
+	t.Parallel()
+
+	digests := anIdentity.String()
+
+	for _, said := range []string{
+		"unique " + digests + " clock " + strconv.FormatInt(time.Now().UnixNano(), 10),
+		"unique " + digests,
+		"unique " + digests + " barrier " + strconv.Itoa(MinBarrierRevision-1),
+		"unique " + digests + " barrier next",
+	} {
+		_, err := ProveUnique(struct {
+			io.Reader
+			io.Writer
+		}{strings.NewReader("held\n" + said + "\n"), io.Discard}, time.Now)
+
+		var refusal *RefusalError
+		if !errors.Is(err, ErrNotUnique) || !Final(err) || !errors.As(err, &refusal) ||
+			refusal.Reason != RefusedUnsupported {
+			t.Errorf("a proof %q = %v, want a final refusal of its barrier", said, err)
+		}
+	}
+}
+
+// A PROOF CUT OFF WHILE ITS BARRIER RAN IS ANSWERED FROM WHAT THAT BARRIER ENDED IN:
+// the node asks again and hears the outcome of the one run, never a second.
+func TestAProofCutOffIsAnsweredFromItsOneRun(t *testing.T) {
+	t.Parallel()
+
+	var runs atomic.Int32
+
+	proceed := make(chan struct{})
+	fork := &Fork{Prove: func(time.Time, time.Time) (Identity, string) {
+		runs.Add(1)
+		<-proceed
+
+		return anIdentity, ""
+	}}
+
+	node, guest := net.Pipe()
+	done := make(chan error, 1)
+
+	go func() {
+		defer guest.Close()
+
+		_, err := Answer(guest, fork)
+		done <- err
+	}()
+
+	r := bufio.NewReader(node)
+	if err := Expect(r, Held); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.WriteString(node, Unique+" "+strconv.FormatInt(time.Now().UnixNano(), 10)+"\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE NODE HANGS UP while the barrier runs, then the barrier ends.
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	close(proceed)
+
+	if err := <-done; err == nil {
+		t.Error("a proof written to a node that hung up was taken as written")
+	}
+
+	node, _ = answer(t, fork)
+
+	if id, err := ProveUnique(node, time.Now); err != nil || id != anIdentity {
+		t.Errorf("asked again: ProveUnique = %+v, %v; want the one run's proof", id, err)
+	}
+
+	if err := node.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if runs.Load() != 1 {
+		t.Errorf("the barrier ran %d times, want once", runs.Load())
 	}
 }
 
