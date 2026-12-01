@@ -394,8 +394,10 @@ func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
 			says: []string{"not on the remote", `"abc1234 fix it"`}},
 		{name: "many", checkout: api.Checkout{Uncommitted: many}, status: http.StatusConflict,
 			says: []string{`"file-9.go"`, "and 5 more"}},
-		{name: "could not tell", err: errors.New("the guest did not answer"), status: http.StatusConflict,
+		{name: "could not tell", err: errors.New("the guest did not answer"), status: http.StatusServiceUnavailable,
 			says: []string{"could not be read", "discard"}},
+		{name: "bounded and quoted", checkout: api.Checkout{Uncommitted: []string{strings.Repeat("x", 300) + "TAIL",
+			"line\nbreak\x1b[31m"}}, status: http.StatusConflict, says: []string{`line\\nbreak\\x1b[31m`}},
 		{name: "discarded", err: errors.New("the guest did not answer"), discard: true, status: http.StatusAccepted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -419,7 +421,7 @@ func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
 					t.Errorf("the refusal does not say %q: %s", words, body)
 				}
 			}
-			if strings.Contains(body, "file-10.go") {
+			if strings.Contains(body, "file-10.go") || strings.Contains(body, "TAIL") {
 				t.Errorf("the refusal names more than its bound: %s", body)
 			}
 			if wantRequests := tc.status == http.StatusAccepted; (len(ws.requests) == 1) != wantRequests {
@@ -429,5 +431,34 @@ func TestARemovalWaitsOnTheCheckoutUnlessDiscarded(t *testing.T) {
 				t.Errorf("a discarding removal read the checkout %d times", ws.checkouts)
 			}
 		})
+	}
+}
+
+// DISCARD IS ONE UNAMBIGUOUS TRUE: named twice, or in a query that does not parse,
+// the removal is refused before anything is recorded; a workspace already being
+// removed is not asked about its checkout again.
+func TestDiscardIsOneUnambiguousTrue(t *testing.T) {
+	t.Parallel()
+
+	for _, query := range []string{"?discard=true&discard=false", "?discard=false&discard=true", "?discard=%zz"} {
+		ws := backend()
+		ws.checkoutErr = errors.New("the guest did not answer")
+		code, raw := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+			"/api/v1/workspaces/"+wsID(1)+query, "")
+		if code != http.StatusBadRequest || len(ws.requests) != 0 {
+			t.Errorf("a removal with %s answered %d (%s), requests %v", query, code, raw, ws.requests)
+		}
+	}
+
+	ws := backend()
+	ws.checkoutErr = errors.New("the guest did not answer")
+	row := ws.rows[wsID(1)]
+	row.State = workspace.StateDestroying
+	ws.rows[wsID(1)] = row
+	code, raw := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+		"/api/v1/workspaces/"+wsID(1), "")
+	if code != http.StatusAccepted || ws.checkouts != 0 {
+		t.Errorf("a removal of a workspace already being removed answered %d (%s) after %d reads", code, raw,
+			ws.checkouts)
 	}
 }

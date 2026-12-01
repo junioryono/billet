@@ -557,6 +557,26 @@ func (s *Server) lose(ctx context.Context, row *Session, by string) {
 	s.endTokensOf(ctx, row.SubjectID, madeBy, by)
 }
 
+// dropPerson drops every GitHub session of a person this process holds: GitHub
+// ended their access, which no session of theirs outlives here, each signing in
+// again to be proved afresh.
+func (s *Server) dropPerson(subjectID string) {
+	s.mu.Lock()
+	var ids []string
+	for id, l := range s.live {
+		l.mu.Lock()
+		if l.grant != nil && l.grant.Principal.Kind == webauth.KindGitHub && l.grant.Principal.SubjectID == subjectID {
+			ids = append(ids, id)
+		}
+		l.mu.Unlock()
+	}
+	s.mu.Unlock()
+
+	for _, id := range ids {
+		s.drop(id)
+	}
+}
+
 // provedAt is when GitHub last said a session's person may see what they see:
 // its sign-in, or its last recheck that GitHub answered.
 func (s *Server) provedAt(id string) (time.Time, bool) {
@@ -696,7 +716,7 @@ func (s *Server) Watch(ctx context.Context) {
 			s.retryEnds(tick)
 
 			if len(s.inflight.ids()) == 0 {
-				tSince, tAfter = now.Add(-watchOverlap), ""
+				tSince, tAfter, tLeft = now.Add(-watchOverlap), "", nil
 			} else {
 				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
 				if tLeft != nil || now.Sub(tReconciled) >= reconcileEvery {
@@ -747,7 +767,15 @@ func (s *Server) Watch(ctx context.Context) {
 // past which it reads nothing.
 type reconciliation struct {
 	after, last string
+	// cuts is how many passes in a row the phase's budget ended at this page: past
+	// maxCuts the pass is begun again, so a page that keeps running long never
+	// keeps the ranges before it from being read again.
+	cuts int
 }
+
+// maxCuts is how many times in a row a reconciliation's page may be cut short by
+// its phase's budget before the pass starts over.
+const maxCuts = 3
 
 // newReconciliation is a pass over the range of ids this process holds grants
 // for: from just below the lowest, since a prefix of an id sorts before it, to
@@ -808,8 +836,14 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 		ids, err := s.opts.Store.Standing(ctx, now, pass.after, watchBatch)
 		if err != nil {
 			// THE PHASE'S BUDGET, NOT THE LEDGER: the pages already read stand, and
-			// the next pass goes on from the last of them.
+			// the next pass goes on from the last of them, a few times; a page that
+			// keeps running long fails the pass, which then starts over.
 			if ctx.Err() != nil {
+				pass.cuts++
+				if pass.cuts > maxCuts {
+					return reconcileFailed
+				}
+
 				return reconcileGoesOn
 			}
 			s.opts.Log.Warn("which sessions stand could not be read", "error", err)
@@ -836,6 +870,7 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 			}
 		}
 
+		pass.cuts = 0
 		if !full || upTo >= pass.last {
 			return reconcileDone
 		}

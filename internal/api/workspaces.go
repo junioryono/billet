@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -71,8 +72,8 @@ type Checkout struct {
 const maxNamed = 10
 
 // Refusal is an answer that is not the success asked for: its status, its code
-// and billet's words, which never quote GitHub, a guest or the request beyond what
-// it named.
+// and billet's words, which never quote GitHub or the request beyond what it named,
+// and quote a guest only labelled as its claim, bounded and quoted.
 type Refusal struct {
 	Status        int
 	Code, Message string
@@ -283,7 +284,6 @@ func (o *WorkspaceOps) Resume(ctx context.Context, g *webauth.Grant, id string) 
 	return o.request(ctx, g, id, workspace.RequestResume)
 }
 
-// Remove records a destroy of one of the grant's person's workspaces.
 // Remove records a destroy of one of the person's workspaces. Unless discard, it is
 // refused while the checkout holds work that is nowhere else, or while what it
 // holds cannot be read: a removed workspace's disks are gone (the owner's decision
@@ -313,15 +313,18 @@ func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, 
 // nowhere else, naming it as the guest reports it, or whose checkout cannot be
 // read.
 func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Refusal {
-	if ws.State == workspace.StateDestroyed || ws.State == workspace.StateFailed {
+	// ALREADY BEING REMOVED, OR GONE: asking again loses nothing more, so a removal
+	// asked twice answers as the first did.
+	if ws.State == workspace.StateDestroying || ws.State == workspace.StateDestroyed ||
+		ws.State == workspace.StateFailed {
 		return nil
 	}
 
 	c, err := o.ws.Checkout(ctx, *ws)
 	if err != nil {
-		return &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: "whether workspace " + ws.ID +
-			"'s checkout holds work that is nowhere else could not be read, so it was not removed: remove it " +
-			"with discard to lose whatever it holds, or suspend it to keep everything"}
+		return &Refusal{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: "whether workspace " +
+			ws.ID + "'s checkout holds work that is nowhere else could not be read, so it was not removed: remove " +
+			"it with discard to lose whatever it holds, or suspend it to keep everything"}
 	}
 	if len(c.Uncommitted) == 0 && len(c.Unpushed) == 0 {
 		return nil
@@ -500,7 +503,17 @@ func (a *API) forkWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.G
 // removeWorkspace records a destroy, discarding the checkout's unsaved work only
 // when ?discard=true says to.
 func (a *API) removeWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
-	ws, refused := a.workspaces.Remove(r.Context(), g, r.PathValue("id"), r.URL.Query().Get("discard") == "true")
+	// DISCARD IS ONE UNAMBIGUOUS TRUE, OR NOTHING: a query that does not parse, or
+	// names discard twice, is refused before anything is recorded.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["discard"]) > 1 {
+		a.writeRefusal(w, &Refusal{Status: http.StatusBadRequest, Code: CodeBadRequest,
+			Message: "discard is given once, as true, or not at all"})
+
+		return
+	}
+
+	ws, refused := a.workspaces.Remove(r.Context(), g, r.PathValue("id"), q.Get("discard") == "true")
 	if refused != nil {
 		a.writeRefusal(w, refused)
 

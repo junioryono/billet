@@ -358,7 +358,15 @@ func (s *Server) reconcileTokens(ctx context.Context, now time.Time, ids []strin
 			return ids[i:]
 		}
 
-		t, err := s.opts.Tokens.Store.ByID(ctx, id)
+		// EACH ROW BOUNDED, so one that keeps running long is moved behind the rows
+		// not yet read rather than read first on every pass.
+		row, cancel := context.WithTimeout(ctx, retryCallBudget)
+		t, err := s.opts.Tokens.Store.ByID(row, id)
+		cancel()
+		if err != nil && !errors.Is(err, ErrNoToken) && row.Err() != nil && ctx.Err() == nil {
+			return append(append([]string(nil), ids[i+1:]...), id)
+		}
+
 		switch {
 		case errors.Is(err, ErrNoToken):
 			s.inflight.end(id)
@@ -388,6 +396,7 @@ func (s *Server) fenceTokensOf(subjectID string) time.Time {
 
 	s.loseAccess(subjectID, at)
 	s.inflight.endPerson(subjectID)
+	s.dropPerson(subjectID)
 
 	return at
 }

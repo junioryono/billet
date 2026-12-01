@@ -38,8 +38,10 @@ type memTokens struct {
 	// transaction asks before it writes a grant; ends records each end's reason.
 	stands func(id, subjectID string, at time.Time) bool
 	ends   []string
-	// personEnds counts the person-wide ends asked of the store.
+	// personEnds counts the person-wide ends asked of the store; onByID, when set,
+	// runs as each grant is read by its id, outside the lock.
 	personEnds int
+	onByID     func(ctx context.Context, id string)
 }
 
 type tokenRow struct {
@@ -110,7 +112,17 @@ func (m *memTokens) ByRefresh(_ context.Context, h string) (Token, bool, error) 
 	return r.Token, r.refresh == h, nil
 }
 
-func (m *memTokens) ByID(_ context.Context, id string) (Token, error) {
+func (m *memTokens) ByID(ctx context.Context, id string) (Token, error) {
+	m.mu.Lock()
+	hook := m.onByID
+	m.mu.Unlock()
+	if hook != nil {
+		hook(ctx, id)
+		if ctx.Err() != nil {
+			return Token{}, ctx.Err()
+		}
+	}
+
 	r, err := m.find(func(r *tokenRow) bool { return r.ID == id })
 	if err != nil {
 		return Token{}, err
@@ -2051,8 +2063,8 @@ func TestAProvidersFailureAtSignInIsCouldNotTell(t *testing.T) {
 
 // THE QUEUE OF ENDS IS BOUNDED FOR GRANTS, NEVER FOR PEOPLE: past the bound a
 // grant's end is left to the fence, and a person's still waits. Each pass asks the
-// store a bounded batch, people's and grants' going first in turn, so neither
-// waits on the other for ever.
+// store a bounded batch, people's and grants' going first in turn, so a queue of
+// people longer than a batch never keeps a grant's end waiting for ever.
 func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 	t.Parallel()
 
@@ -2061,10 +2073,12 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 		r.srv.pend(pendingEnd{id: fmt.Sprintf("%032x", i), why: EndTokenRevoked, by: "test"})
 	}
 	r.srv.pend(pendingEnd{id: fmt.Sprintf("%032x", maxPendingEnds), why: EndTokenRevoked, by: "test"})
-	r.srv.pend(pendingEnd{subjectID: "1001", madeBy: r.clock.Now(), by: "test"})
+	for i := range 3 * retryBatch {
+		r.srv.pend(pendingEnd{subjectID: fmt.Sprint(5000 + i), madeBy: r.clock.Now(), by: "test"})
+	}
 
-	if people, grants := r.srv.waitingEnds(); people != 1 || grants != maxPendingEnds {
-		t.Fatalf("%d people's and %d grants' ends wait; want the person's and %d grants'", people, grants,
+	if people, grants := r.srv.waitingEnds(); people != 3*retryBatch || grants != maxPendingEnds {
+		t.Fatalf("%d people's and %d grants' ends wait; want %d and %d", people, grants, 3*retryBatch,
 			maxPendingEnds)
 	}
 
@@ -2075,33 +2089,59 @@ func TestTheQueueOfEndsBoundsGrantsNotPeople(t *testing.T) {
 		return len(r.tokens.ends), r.tokens.personEnds
 	}
 
-	r.srv.retryEnds(t.Context())
-	r.srv.retryEnds(t.Context())
-
-	grantCalls, personCalls := calls()
-	if grantCalls+personCalls != 2*retryBatch || personCalls != 1 {
-		t.Errorf("two passes asked the store %d grants' and %d people's ends; want %d in all, the person's once",
-			grantCalls, personCalls, 2*retryBatch)
+	for pass := 1; pass <= 2; pass++ {
+		r.srv.retryEnds(t.Context())
+		grantCalls, personCalls := calls()
+		if grantCalls+personCalls != pass*retryBatch {
+			t.Fatalf("after %d passes the store was asked %d ends; want %d", pass, grantCalls+personCalls,
+				pass*retryBatch)
+		}
 	}
-	if people, grants := r.srv.waitingEnds(); people != 0 || grants != maxPendingEnds-grantCalls {
-		t.Errorf("after two passes %d people's and %d grants' ends wait; want none and %d", people, grants,
-			maxPendingEnds-grantCalls)
+	if grantCalls, personCalls := calls(); grantCalls == 0 || personCalls == 0 {
+		t.Errorf("two passes asked %d grants' and %d people's ends; each kind should have had a turn", grantCalls,
+			personCalls)
 	}
 }
 
 // A TOKEN RECONCILIATION ITS BUDGET CUT SHORT ANSWERS WHAT IT DID NOT READ, which
-// the next pass reads first; one that read everything answers nothing left.
+// the next pass reads first; a row that keeps running long goes behind the rows
+// not yet read; one that read everything answers nothing left.
 func TestATokenReconciliationCutShortKeepsWhatItDidNotRead(t *testing.T) {
 	t.Parallel()
 
 	r := newTokenRig(t, nil)
 	ids := []string{"a", "b", "c"}
 
-	done, cancel := context.WithCancel(t.Context())
-	cancel()
-	if left := r.srv.reconcileTokens(done, r.clock.Now(), ids); len(left) != len(ids) {
-		t.Errorf("a pass whose budget had ended left %v; want all of %v", left, ids)
+	// CUT AFTER THE FIRST ROW: the rest is what is left.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.tokens.mu.Lock()
+	r.tokens.onByID = func(_ context.Context, id string) {
+		if id == "a" {
+			cancel()
+		}
 	}
+	r.tokens.mu.Unlock()
+	if left := r.srv.reconcileTokens(ctx, r.clock.Now(), ids); strings.Join(left, ",") != "a,b,c" &&
+		strings.Join(left, ",") != "b,c" {
+		t.Errorf("a pass cut at its first row left %v", left)
+	}
+
+	// A ROW THAT RUNS PAST ITS OWN BUDGET goes behind the others.
+	r.tokens.mu.Lock()
+	r.tokens.onByID = func(row context.Context, id string) {
+		if id == "a" {
+			<-row.Done()
+		}
+	}
+	r.tokens.mu.Unlock()
+	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); strings.Join(left, ",") != "b,c,a" {
+		t.Errorf("a pass whose first row ran long left %v; want b,c,a", left)
+	}
+
+	r.tokens.mu.Lock()
+	r.tokens.onByID = nil
+	r.tokens.mu.Unlock()
 	if left := r.srv.reconcileTokens(t.Context(), r.clock.Now(), ids); left != nil {
 		t.Errorf("a whole pass left %v", left)
 	}
@@ -2127,5 +2167,37 @@ func TestASessionWithoutARefreshTokenEndsAlone(t *testing.T) {
 	if r.tokens.endedInStore() || r.srv.fenced(&Token{ID: r.tokens.only().ID, SubjectID: "1001",
 		CreatedAt: r.clock.Now().Add(-time.Hour)}) {
 		t.Error("the person's grant was ended or fenced though GitHub said nothing of them")
+	}
+	if _, held := r.srv.provedAt(r.sessionOf(b)); held {
+		t.Error("the session that cannot be refreshed is still held")
+	}
+	id := r.sessionOf(b)
+	r.store.mu.Lock()
+	ended := !r.store.byID[id].EndedAt.IsZero()
+	r.store.mu.Unlock()
+	if !ended {
+		t.Error("the session that cannot be refreshed was not ended in the store")
+	}
+}
+
+// GITHUB ENDING A PERSON'S ACCESS ENDS EVERY SESSION OF THEIRS HELD HERE, not only
+// the one whose recheck learnt it: another, not yet due to be asked, serves
+// nothing more.
+func TestLostAccessReachesEverySessionOfThePerson(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	first := r.signIn()
+	r.clock.advance(2 * time.Minute)
+	second := r.signIn()
+
+	r.clock.advance(4 * time.Minute)
+	r.gh.set(func(f *fakeGitHub) { f.repos = []string{"globex/x"} })
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", first.send); rec.Code != http.StatusForbidden {
+		t.Fatalf("the first session, asked again, answered %d", rec.Code)
+	}
+
+	if rec := r.do(http.MethodGet, "/api/v1/jobs", second.send); rec.Code == http.StatusOK {
+		t.Error("another session of the person's was served after GitHub ended their access")
 	}
 }

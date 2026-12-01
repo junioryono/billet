@@ -140,6 +140,12 @@ func loadCredentials(dir string) (credentials, error) {
 		expires = time.Time{}
 	}
 
+	// A SIGN-IN IS ITS SERVER AND BOTH TOKENS: a file without them is not one this
+	// command wrote whole, and nothing is decided from it.
+	if s.Server == "" || s.AccessToken == "" || s.RefreshToken == "" {
+		return credentials{}, fmt.Errorf("%s is not a sign-in this billet wrote; run `billet ws login` again", path)
+	}
+
 	return credentials{Server: s.Server, LoginID: s.LoginID, CAFile: s.CAFile, AccessToken: webauth.Secret(s.AccessToken),
 		AccessExpiresAt: expires, RefreshToken: webauth.Secret(s.RefreshToken), Access: s.Access,
 		AccessClientID: s.AccessClientID, AccessSecretFile: s.AccessSecretFile}, nil

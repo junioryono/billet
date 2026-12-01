@@ -140,7 +140,7 @@ func login(ctx context.Context, env cli.Env, args []string) error {
 		// a rename done and a sync failed leaves this sign-in in place.
 		kept, kerr := loadCredentials(dir)
 		switch {
-		case kerr == nil && kept.LoginID == creds.LoginID:
+		case kerr == nil && kept.LoginID == creds.LoginID && kept.RefreshToken.Reveal() == creds.RefreshToken.Reveal():
 			// IN PLACE BUT NOT PROVED DURABLE: kept, and the sign-in it replaced is
 			// left standing too, since a crash could bring its file back.
 			fmt.Fprintf(env.Stdout, "Signed in to %s as %s.\n", origin, a.Login)
@@ -405,6 +405,16 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 	return a, nil
 }
 
+// oauthWord is an error word a command may repeat: one billet's edge answers, or
+// nothing of what the server wrote.
+func oauthWord(w string) string {
+	if oauthWords[w] {
+		return w
+	}
+
+	return "an error this command does not know"
+}
+
 // revokeAnswer ends the grant a token answer holds, through the client and Access
 // credential that just got it and under a deadline of its own, since the login's
 // may be what ended; one it could not end is said, for an operator to.
@@ -549,9 +559,9 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in without saying why", origin,
 			resp.StatusCode)
 	case resp.StatusCode != http.StatusOK:
-		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s): %s", d.Error, d.Description)
+		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s)", oauthWord(d.Error))
 	case d.Error != "":
-		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s): %s", d.Error, d.Description)
+		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s)", oauthWord(d.Error))
 	case d.DeviceCode == "" || d.UserCode == "" || !strings.HasPrefix(d.VerificationURI, origin+"/"):
 		return tokenAnswer{}, fmt.Errorf("%s's device sign-in answered without a code or on another origin", origin)
 	}

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -90,12 +91,22 @@ const (
 
 // UserAuth is the sign-in App's user authorisation, on an HTTP client of its
 // own that follows no redirect.
-type UserAuth struct {
+type UserAuth struct { //nolint:recvcheck // the redacting renderers are value receivers so a UserAuth formatted by value redacts too; its other methods are the client's
 	clientID string
 	secret   ClientSecret
 	web, api string
 	client   *http.Client
 	request  time.Duration
+}
+
+// String, GoString and Format render nothing of the App's client secret: fmt
+// does not call the secret's own renderers through an unexported field.
+func (UserAuth) String() string   { return "[redacted]" }
+func (UserAuth) GoString() string { return "[redacted]" }
+func (UserAuth) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "[redacted]"); err != nil {
+		return
+	}
 }
 
 // NewUserAuth is the sign-in App's user authorisation on github.com.
@@ -170,6 +181,15 @@ type tokenAnswer struct {
 	Error                 string `json:"error"`
 }
 
+// String, GoString and Format render nothing of an answer's tokens.
+func (tokenAnswer) String() string   { return "[redacted]" }
+func (tokenAnswer) GoString() string { return "[redacted]" }
+func (tokenAnswer) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, "[redacted]"); err != nil {
+		return
+	}
+}
+
 // token posts one token request. refused is what an answer naming an error is.
 func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, refused error) (UserToken, error) {
 	ctx, cancel := context.WithTimeout(ctx, u.request)
@@ -215,7 +235,8 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 	}
 
 	switch {
-	case a.Error != "" && refusals(refused)[a.Error]:
+	case a.Error != "" && refusals(refused)[a.Error] == resp.StatusCode && a.AccessToken == "" &&
+		a.RefreshToken == "":
 		// THE ERROR WORD ALONE, one of the few named below; its description is not
 		// repeated.
 		return UserToken{}, fmt.Errorf("%w: %s", refused, strconv.Quote(a.Error))
@@ -242,20 +263,22 @@ func (u *UserAuth) token(ctx context.Context, form url.Values, now time.Time, re
 }
 
 // refreshRefusals are the refresh errors that refuse the person, as measured on
-// 2026-11-29 (the sign-in record): bad_refresh_token, whose description reads
-// "incorrect or expired". What a refresh answers after the person revoked the
-// App's authorisation is not measured yet; until it is, any other word is
+// 2026-11-29 (the sign-in record): bad_refresh_token on a 200, whose description
+// reads "incorrect or expired". What a refresh answers after the person revoked
+// the App's authorisation is not measured yet; until it is, any other answer is
 // could-not-tell, since a refresh refused ends the person's sessions and every
-// grant they approved. exchangeRefusals are the exchange's: invalid_grant,
-// measured for a wrong PKCE verifier, and bad_verification_code, GitHub's word for
-// a code that is wrong or spent, which refuses that sign-in alone.
+// grant they approved. exchangeRefusals are the exchange's: invalid_grant on a
+// 400, measured for a wrong PKCE verifier. Any other word an exchange gets is
+// could-not-tell too, until it is measured.
 var (
-	refreshRefusals  = map[string]bool{"bad_refresh_token": true}
-	exchangeRefusals = map[string]bool{"invalid_grant": true, "bad_verification_code": true}
+	refreshRefusals  = map[string]int{"bad_refresh_token": http.StatusOK}
+	exchangeRefusals = map[string]int{"invalid_grant": http.StatusBadRequest}
 )
 
-// refusals is the words that refuse a token request answered with refused.
-func refusals(refused error) map[string]bool {
+// refusals is the words that refuse a token request answered with refused, each
+// with the status GitHub was measured to give it: a word on another status, or
+// beside a token, is not the refusal measured.
+func refusals(refused error) map[string]int {
 	if errors.Is(refused, ErrSignInAgain) {
 		return refreshRefusals
 	}
@@ -290,6 +313,8 @@ func (u *UserAuth) User(ctx context.Context, t UserToken) (SignInUser, error) {
 func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]string, error) {
 	var installations []int64
 
+	total := -1
+
 	for page := 1; ; page++ {
 		if page > maxInstallationPages {
 			return nil, ErrTooManyRepositories
@@ -302,14 +327,18 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 
 		var got struct {
 			TotalCount    *int `json:"total_count"`
-			Installations []struct {
+			Installations *[]struct {
 				ID int64 `json:"id"`
 			} `json:"installations"`
 		}
-		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil {
+		// AN ANSWER WITHOUT ITS LIST, or whose total moved between pages, is not a
+		// list GitHub gave whole: could-not-tell, never an empty one.
+		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil || got.Installations == nil ||
+			(total >= 0 && *got.TotalCount != total) {
 			return nil, fmt.Errorf("%w: GitHub's list of the person's installations is not one", errNoAnswer)
 		}
-		for _, i := range got.Installations {
+		total = *got.TotalCount
+		for _, i := range *got.Installations {
 			if i.ID <= 0 {
 				return nil, fmt.Errorf("%w: GitHub listed an installation with no id", errNoAnswer)
 			}
@@ -320,7 +349,7 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 			}
 			installations = append(installations, i.ID)
 		}
-		if done, err := listEnded(len(got.Installations), len(installations), *got.TotalCount); done {
+		if done, err := listEnded(len(*got.Installations), len(installations), total); done {
 			if err != nil {
 				return nil, err
 			}
@@ -331,21 +360,39 @@ func (u *UserAuth) VisibleRepositories(ctx context.Context, t UserToken) ([]stri
 
 	var repos []string
 
+	// ONE REPOSITORY ONCE across the whole read, without regard to case, as GitHub
+	// compares names: listed twice, the pages or the installations overlap, and a
+	// count that reaches its total may still have missed one.
+	seen := map[string]bool{}
 	for _, id := range installations {
-		seen, err := u.installationRepositories(ctx, t, id)
+		listed, err := u.installationRepositories(ctx, t, id)
 		if err != nil {
 			return nil, err
 		}
-		repos = append(repos, seen...)
+		for _, r := range listed {
+			key := strings.ToLower(r)
+			if seen[key] {
+				return nil, fmt.Errorf("%w: GitHub listed one repository twice", errNoAnswer)
+			}
+			seen[key] = true
+		}
+		repos = append(repos, listed...)
 	}
 
 	return repos, nil
 }
 
+// repositoryName is a repository's full name as GitHub writes one: an owner and a
+// name of letters, digits and -_. alone, so nothing a later step trims or folds
+// can make a malformed answer read as a served repository.
+var repositoryName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$`)
+
 // installationRepositories is the repositories of one installation the person
 // may see, whole.
 func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id int64) ([]string, error) {
 	var repos []string
+
+	total := -1
 
 	for page := 1; ; page++ {
 		if page > maxRepositoryPages {
@@ -360,24 +407,22 @@ func (u *UserAuth) installationRepositories(ctx context.Context, t UserToken, id
 
 		var got struct {
 			TotalCount   *int `json:"total_count"`
-			Repositories []struct {
+			Repositories *[]struct {
 				FullName string `json:"full_name"`
 			} `json:"repositories"`
 		}
-		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil {
+		if err := json.Unmarshal(body, &got); err != nil || got.TotalCount == nil || got.Repositories == nil ||
+			(total >= 0 && *got.TotalCount != total) {
 			return nil, fmt.Errorf("%w: GitHub's list of an installation's repositories is not one", errNoAnswer)
 		}
-		for _, r := range got.Repositories {
-			owner, name, ok := strings.Cut(r.FullName, "/")
-			if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
+		total = *got.TotalCount
+		for _, r := range *got.Repositories {
+			if !repositoryName.MatchString(r.FullName) {
 				return nil, fmt.Errorf("%w: GitHub listed a repository that is not owner/name", errNoAnswer)
-			}
-			if slices.ContainsFunc(repos, func(seen string) bool { return strings.EqualFold(seen, r.FullName) }) {
-				return nil, fmt.Errorf("%w: GitHub listed one repository twice", errNoAnswer)
 			}
 			repos = append(repos, r.FullName)
 		}
-		if done, err := listEnded(len(got.Repositories), len(repos), *got.TotalCount); done {
+		if done, err := listEnded(len(*got.Repositories), len(repos), total); done {
 			return repos, err
 		}
 	}

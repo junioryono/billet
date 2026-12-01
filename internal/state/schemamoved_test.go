@@ -157,7 +157,7 @@ func ledgerAt78(t *testing.T) string {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range append(slices.Concat(undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
+		for _, stmt := range append(slices.Concat(undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
 			`ALTER TABLE pool_orders DROP COLUMN release_contradicted`,
 			`ALTER TABLE pool_orders DROP COLUMN release_reason`,
 			`ALTER TABLE pool_orders DROP COLUMN release_requested_at`,
@@ -166,6 +166,16 @@ func ledgerAt78(t *testing.T) string {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}
+		}
+
+		// THE FIXTURE IS AT 78, or it stands for a ledger that never existed: a
+		// migration left unrewound would be skipped by the open under test.
+		var newest int
+		if err := tx.QueryRowContext(t.Context(), `SELECT MAX(version) FROM schema_migrations`).Scan(&newest); err != nil {
+			return err
+		}
+		if newest != 78 {
+			return fmt.Errorf("the rewound ledger's newest migration is %d, not 78", newest)
 		}
 
 		return nil

@@ -289,12 +289,23 @@ func postToken(ctx context.Context, hc *http.Client, access *accessCredential, s
 		// WHATEVER IT SAYS: a server that failed, or a proxy in front of one, has not
 		// refused anything, however its body reads.
 		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d; try again", server, resp.StatusCode)
-	case resp.StatusCode != http.StatusOK && a.Error == "":
-		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d without saying why; try again", server,
-			resp.StatusCode)
+	case resp.StatusCode != http.StatusOK && (!oauthWords[a.Error] ||
+		(resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnauthorized)):
+		// ONLY A REFUSAL THE EDGE GIVES: an OAuth error word on a 400 or 401. A rate
+		// limit, a proxy's word or anything else is could-not-tell, and its words are
+		// not repeated.
+		return tokenAnswer{}, fmt.Errorf("%s's token endpoint answered %d; try again", server, resp.StatusCode)
 	}
 
 	return a, nil
+}
+
+// oauthWords are the token endpoint's errors billet's edge answers (RFC 6749 5.2,
+// RFC 8628 3.5), the only ones a command reads as a refusal or repeats.
+var oauthWords = map[string]bool{
+	"invalid_request": true, "invalid_client": true, "invalid_grant": true, "unauthorized_client": true,
+	"unsupported_grant_type": true, "invalid_scope": true, "invalid_target": true, "access_denied": true,
+	"authorization_pending": true, "slow_down": true, "expired_token": true,
 }
 
 // token is an access token good for the next request: the one held, or a fresh

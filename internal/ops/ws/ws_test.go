@@ -69,6 +69,9 @@ type fakeEdge struct {
 	namesNobody   bool
 	loginValue    any
 	callbackError string
+	// limited, when set, answers every refresh 429 naming invalid_grant all the
+	// same; deviceRefused refuses a device sign-in with a description that echoes.
+	limited, deviceRefused bool
 }
 
 func newFakeEdge(t *testing.T) *fakeEdge {
@@ -117,8 +120,14 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			return
 		}
 		e.mu.Lock()
-		interval, failing := e.interval, e.deviceFailing
+		interval, failing, refused := e.interval, e.deviceFailing, e.deviceRefused
 		e.mu.Unlock()
+		if refused {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "made_up_word",
+				"error_description": "echoed-sekrit"})
+
+			return
+		}
 		if failing {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "access_denied",
 				"device_code": "bdc_x", "user_code": "BCDF-GHJK", "verification_uri": e.srv.URL + "/oauth/device"})
@@ -265,6 +274,11 @@ func (e *fakeEdge) token(w http.ResponseWriter, r *http.Request) {
 		}
 		if e.failing {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "invalid_grant"})
+
+			return
+		}
+		if e.limited {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "invalid_grant"})
 
 			return
 		}
@@ -1820,5 +1834,52 @@ func TestASignInTheServerCouldNotFinishIsNotDeclined(t *testing.T) {
 		if err := loginWith(t, e, env, out); err == nil || !strings.Contains(err.Error(), says) {
 			t.Errorf("a sign-in that came back with %s: %v", word, err)
 		}
+	}
+}
+
+// A SIGN-IN FILE WITHOUT ITS TOKENS IS NOT ONE: nothing is decided from it.
+func TestASignInFileWithoutItsTokensIsNotOne(t *testing.T) {
+	t.Parallel()
+
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(`{"server":"https://billet.example.com",`+
+		`"login_id":"one"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCredentials(dir); err == nil || errors.Is(err, errNotSignedIn) {
+		t.Errorf("a sign-in file without its tokens read as %v", err)
+	}
+}
+
+// A REFUSAL ON ANOTHER STATUS IS NO REFUSAL: a rate limit naming invalid_grant says
+// to try again, never that the sign-in has ended.
+func TestARefusalOnAnotherStatusIsNoRefusal(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.limited = true
+	env := testEnv(t, io.Discard, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(-time.Minute), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(t.Context(), env, []string{"ls"})
+	if err == nil || !strings.Contains(err.Error(), "try again") || strings.Contains(err.Error(), "ended") {
+		t.Errorf("a refresh a rate limit answered: %v", err)
+	}
+}
+
+// A DEVICE REFUSAL REPEATS NOTHING THE SERVER WROTE but a word billet's edge uses.
+func TestADeviceRefusalRepeatsNothingOfTheServers(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.deviceRefused = true
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"})
+	if err == nil || strings.Contains(err.Error(), "echoed-sekrit") || strings.Contains(err.Error(), "made_up_word") {
+		t.Errorf("a device refusal: %v", err)
 	}
 }

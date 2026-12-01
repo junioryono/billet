@@ -97,7 +97,8 @@ func Routes() []Route {
 			PathParameter: "id", Status: http.StatusAccepted,
 			Parameters: []Parameter{{Name: "discard", Description: "true removes it whatever its checkout holds " +
 				"that is nowhere else; without it, a checkout with such work, or one that cannot be read, refuses"}},
-			Refusals: []int{http.StatusNotFound, http.StatusConflict, http.StatusNotImplemented}},
+			Refusals: []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict,
+				http.StatusNotImplemented, http.StatusServiceUnavailable}},
 		{Method: http.MethodPost, Pattern: "/api/v1/workspaces/{id}/fork", OperationID: "forkWorkspace",
 			Summary: "Record a fork of one of the caller's running workspaces", Response: WorkspaceResponse{},
 			PathParameter: "id", Status: http.StatusAccepted, Request: ForkWorkspaceRequest{},
