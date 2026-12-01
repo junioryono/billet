@@ -17,7 +17,7 @@ func TestOnlyARegularMarkerOfItsOwnerProvesTheBarrier(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	me := uint32(os.Getuid()) //nolint:gosec // a uid
+	me := uint32(os.Getuid())
 
 	marker := filepath.Join(dir, "unique")
 	if err := os.WriteFile(marker, []byte("digests\n"), 0o644); err != nil {

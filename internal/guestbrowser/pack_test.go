@@ -315,12 +315,20 @@ func TestUnpackRefusesWhatAPackWouldNotHold(t *testing.T) {
 func assertNothingOutside(t *testing.T, dir string) {
 	t.Helper()
 
-	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || path == dir {
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if path == dir {
 			return nil
 		}
 
-		rel, _ := filepath.Rel(dir, path)
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+
 		rel = filepath.ToSlash(rel)
 
 		if d.Type()&fs.ModeSymlink != 0 || (!packAllowed(rel) && !packAncestor(rel)) {
@@ -329,6 +337,9 @@ func assertNothingOutside(t *testing.T, dir string) {
 
 		return nil
 	})
+	if err != nil {
+		t.Fatalf("could not read what the unpack left: %v", err)
+	}
 }
 
 func TestUnpackRefusesBytesAfterThePack(t *testing.T) {
@@ -425,7 +436,8 @@ func FuzzUnpack(f *testing.F) {
 		}
 		defer r.Close()
 
-		_ = Unpack(bytes.NewReader(data), r, -1, -1)
+		// WHATEVER IT ANSWERS, the property is about what it left.
+		_ = Unpack(bytes.NewReader(data), r, -1, -1) //nolint:errcheck // the property is what it left
 		assertNothingOutside(t, into)
 	})
 }

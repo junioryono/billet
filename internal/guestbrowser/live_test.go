@@ -77,19 +77,6 @@ func (f *fakeCaller) of(method string) []string {
 	return sessions
 }
 
-func (f *fakeCaller) last(method string) (recordedCall, bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	for i := len(f.calls) - 1; i >= 0; i-- {
-		if f.calls[i].method == method {
-			return f.calls[i], true
-		}
-	}
-
-	return recordedCall{}, false
-}
-
 func quiet() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
 // THE ONE SCREENCAST RUNS ON THE PAGE BEING WATCHED, AND ONLY WHILE ANYONE WATCHES: the
@@ -424,7 +411,7 @@ func TestTheWatchedPagesFocusIsToldToViewers(t *testing.T) {
 		}
 
 		kinds, payloads = ctrlKinds(v)
-		if len(kinds) != 1 || string(payloads[0]) != string(mustMarshal(t, Focus{})) {
+		if len(kinds) != 1 || !bytes.Equal(payloads[0], mustMarshal(t, Focus{})) {
 			t.Errorf("after focus left the field the viewer was told %q %q", kinds, payloads)
 		}
 

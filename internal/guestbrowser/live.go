@@ -213,12 +213,12 @@ func (h *hub) run(ctx context.Context) {
 		}
 
 		if have != "" {
-			callBounded(ctx, h.cdp, have, "Page.stopScreencast", nil, castCallBound)
+			callBounded(ctx, h.cdp, have, "Page.stopScreencast", nil)
 		}
 
 		if want != "" {
 			// IN FRONT, since a tab behind another draws nothing to cast.
-			callBounded(ctx, h.cdp, want, "Page.bringToFront", nil, castCallBound)
+			callBounded(ctx, h.cdp, want, "Page.bringToFront", nil)
 
 			params := map[string]any{"format": "jpeg", "quality": castQuality, "maxWidth": castMaxSide,
 				"maxHeight": castMaxSide, "everyNthFrame": 1}
@@ -239,8 +239,10 @@ func (h *hub) run(ctx context.Context) {
 	}
 }
 
-func callBounded(ctx context.Context, c cdpCaller, session, method string, params any, d time.Duration) {
-	_ = callBoundedErr(ctx, c, session, method, params, d) //nolint:errcheck // a stop of a page already gone
+// callBounded sends a command whose refusal changes nothing: a stop, a bring to front
+// or an acknowledgement of a page already gone.
+func callBounded(ctx context.Context, c cdpCaller, session, method string, params any) {
+	_ = callBoundedErr(ctx, c, session, method, params, castCallBound) //nolint:errcheck // see above
 }
 
 func callBoundedErr(ctx context.Context, c cdpCaller, session, method string, params any, d time.Duration) error {
@@ -284,11 +286,9 @@ func (h *hub) pagesJSONLocked() []byte {
 		Pages []entry `json:"pages"`
 	}{Pages: []entry{}}
 
-	cur, _ := h.currentLocked()
-
 	for _, p := range h.pages {
 		out.Pages = append(out.Pages, entry{ID: p.target, URL: clip(p.url, maxPageText),
-			Title: clip(p.title, maxPageText), Watched: p.session == cur.session && p.session == h.casting})
+			Title: clip(p.title, maxPageText), Watched: h.casting != "" && p.session == h.casting})
 	}
 
 	return mustJSON(out)
@@ -303,7 +303,7 @@ func (h *hub) broadcastLocked(kind byte, payload []byte) {
 func frameBytes(kind byte, payload []byte) []byte {
 	buf := make([]byte, 5+len(payload))
 	buf[0] = kind
-	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload))) //nolint:gosec // bounded by maxEngineFrame
+	binary.BigEndian.PutUint32(buf[1:5], uint32(len(payload)))
 	copy(buf[5:], payload)
 
 	return buf
@@ -379,8 +379,7 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 	}
 
 	// ACKED WHATEVER BECOMES OF IT: Chrome sends nothing more until it is.
-	go callBounded(ctx, h.cdp, session, "Page.screencastFrameAck", map[string]any{"sessionId": f.Session},
-		castCallBound)
+	go callBounded(ctx, h.cdp, session, "Page.screencastFrameAck", map[string]any{"sessionId": f.Session})
 
 	jpeg, err := base64.StdEncoding.DecodeString(f.Data)
 	if err != nil {
@@ -399,7 +398,7 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 	}
 
 	payload := make([]byte, 4, 4+len(meta)+len(jpeg))
-	binary.BigEndian.PutUint32(payload, uint32(len(meta))) //nolint:gosec // a few hundred bytes
+	binary.BigEndian.PutUint32(payload, uint32(len(meta)))
 	payload = append(payload, meta...)
 	payload = append(payload, jpeg...)
 	frame := frameBytes(kindFrame, payload)
@@ -628,16 +627,14 @@ func serveLive(ctx context.Context, l net.Listener, source func() *hub, input bo
 // serveViewer is one viewer's connection, until either end goes.
 func serveViewer(ctx context.Context, conn net.Conn, h *hub, input bool, log *slog.Logger) {
 	if h == nil {
-		_ = conn.SetWriteDeadline(time.Now().Add(viewerWriteBound)) //nolint:errcheck // the close ends it
-		_ = writeLiveFrame(conn, kindEnded, nil)
+		turnAway(conn, kindEnded, log)
 
 		return
 	}
 
 	v, ok := h.join(input)
 	if !ok {
-		_ = conn.SetWriteDeadline(time.Now().Add(viewerWriteBound)) //nolint:errcheck // the close ends it
-		_ = writeLiveFrame(conn, kindRefused, nil)
+		turnAway(conn, kindRefused, log)
 
 		return
 	}
@@ -652,10 +649,21 @@ func serveViewer(ctx context.Context, conn net.Conn, h *hub, input bool, log *sl
 		writeViewer(conn, v)
 	}()
 
-	readViewer(ctx, conn, h, v, log)
+	readViewer(ctx, conn, h, v)
 	v.end()
 	_ = conn.Close()
 	<-written
+}
+
+// turnAway tells a viewer there is nothing to watch, or no room, and nothing more.
+func turnAway(conn net.Conn, kind byte, log *slog.Logger) {
+	if err := conn.SetWriteDeadline(time.Now().Add(viewerWriteBound)); err != nil {
+		return
+	}
+
+	if err := writeLiveFrame(conn, kind, nil); err != nil {
+		log.Info("a viewer was not told why it was turned away", "error", err)
+	}
 }
 
 // writeViewer writes what v is sent until it ends or a write fails.
@@ -699,7 +707,7 @@ func writeViewer(conn net.Conn, v *viewer) {
 }
 
 // readViewer reads v's frames until the connection ends, acting on each.
-func readViewer(ctx context.Context, conn net.Conn, h *hub, v *viewer, log *slog.Logger) {
+func readViewer(ctx context.Context, conn net.Conn, h *hub, v *viewer) {
 	go func() {
 		<-v.done
 		_ = conn.Close()

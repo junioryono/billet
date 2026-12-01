@@ -45,7 +45,7 @@ func TestAStartWithoutTheBarriersProofRunsNothing(t *testing.T) {
 
 	e := NewEngine(Config{Chrome: bin, Xvfb: bin, User: "nobody", State: t.TempDir(),
 		PolicyDir: t.TempDir(), FontDirs: []string{}})
-	e.cfg.marker, e.cfg.markerOwner = marker, uint32(os.Getuid()) //nolint:gosec // a uid
+	e.marker, e.markerOwner = marker, uint32(os.Getuid())
 
 	pack := &countingPack{}
 

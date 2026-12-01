@@ -143,10 +143,14 @@ func awaitReady(ctx context.Context, c cdpCaller, session, url string) error {
 			}
 		}
 
+		wait := time.NewTimer(verifyPoll)
+
 		select {
 		case <-ctx.Done():
+			wait.Stop()
+
 			return ctx.Err()
-		case <-time.After(verifyPoll):
+		case <-wait.C:
 		}
 	}
 }

@@ -42,7 +42,7 @@ func loopbackListener(t *testing.T) (net.Listener, uint32) {
 	t.Helper()
 
 	for range 8 {
-		port := 40000 + rand.Uint32N(20000) //nolint:gosec // a port, not a secret
+		port := 40000 + rand.Uint32N(20000)
 
 		l, err := listenVsock(unix.VMADDR_CID_LOCAL, port)
 		if errors.Is(err, unix.EADDRINUSE) {
@@ -114,7 +114,12 @@ func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := client.(*vsockConn).CloseWrite(); err != nil {
+	vc, ok := client.(*vsockConn)
+	if !ok {
+		t.Fatalf("a vsock connection is a %T", client)
+	}
+
+	if err := vc.CloseWrite(); err != nil {
 		t.Fatalf("CloseWrite: %v", err)
 	}
 

@@ -116,7 +116,7 @@ const (
 )
 
 var (
-	chromeBuild = regexp.MustCompile(`^[0-9]{1,4}(\.[0-9]{1,6}){3}$`)
+	chromeBuild = regexp.MustCompile(`^\d{1,4}(\.\d{1,6}){3}$`)
 	localeTag   = regexp.MustCompile(`^[a-z]{2,3}(-[A-Za-z0-9]{1,8}){0,3}$`)
 	zoneName    = regexp.MustCompile(`^(UTC|[A-Z][A-Za-z_]*(/[A-Za-z0-9_+-]+){1,2})$`)
 	fontsDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)

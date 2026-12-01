@@ -22,12 +22,4 @@ type Config struct {
 	Hook LaunchHook
 	// Log receives fixed words only.
 	Log *slog.Logger
-
-	// marker and markerOwner are the barrier's proof; empty is UniqueMarker and root.
-	marker      string
-	markerOwner uint32
-	// observedBy and exitedBy are the real tests' views: what a verification read, and
-	// a profile after its browser exited cleanly and before it is packed.
-	observedBy func(version, observed)
-	exitedBy   func(profile string)
 }

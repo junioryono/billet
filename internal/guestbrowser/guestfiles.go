@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -55,19 +54,8 @@ const PolicyDir = "/etc/opt/chrome/policies/managed"
 const policyFile = "billet-browser.json"
 
 // policyBytes is the policy, exactly as it is written and read back.
-var policyBytes = func() []byte {
-	b, err := json.Marshal(map[string]any{
-		"PasswordManagerEnabled":    false,
-		"AutofillAddressEnabled":    false,
-		"AutofillCreditCardEnabled": false,
-		"RestoreOnStartup":          1,
-	})
-	if err != nil {
-		panic(err)
-	}
-
-	return append(b, '\n')
-}()
+var policyBytes = []byte(`{"AutofillAddressEnabled":false,"AutofillCreditCardEnabled":false,` +
+	`"PasswordManagerEnabled":false,"RestoreOnStartup":1}` + "\n")
 
 // installPolicy writes the policy into dir durably, then reads it back and refuses
 // unless it is what was written.
@@ -195,7 +183,7 @@ func xauthority() ([]byte, error) {
 	var b bytes.Buffer
 
 	field := func(data []byte) {
-		_ = binary.Write(&b, binary.BigEndian, uint16(len(data))) //nolint:gosec,errcheck // a few bytes into a buffer
+		_ = binary.Write(&b, binary.BigEndian, uint16(len(data))) //nolint:errcheck // a few bytes into a buffer
 		b.Write(data)
 	}
 

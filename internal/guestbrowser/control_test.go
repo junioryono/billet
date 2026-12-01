@@ -201,9 +201,12 @@ func scripted(t *testing.T, reply string) net.Conn {
 			return
 		}
 
-		go func() { _, _ = io.Copy(io.Discard, br) }()
+		// WHAT FOLLOWS THE REQUEST IS READ AND DROPPED, so the node's writes finish.
+		go func() {
+			_, _ = io.Copy(io.Discard, br) //nolint:errcheck // a pipe the test closes
+		}()
 
-		_, _ = io.WriteString(guest, reply)
+		_, _ = io.WriteString(guest, reply) //nolint:errcheck // a node that hung up has its answer
 	}()
 
 	t.Cleanup(func() { _ = node.Close() })
@@ -298,20 +301,14 @@ func TestTheGuestRefusesARequestItDoesNotKnow(t *testing.T) {
 func TestServeControlAnswersUntilItsContextEnds(t *testing.T) {
 	t.Parallel()
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := listen(t)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan error, 1)
 
 	go func() { served <- ServeControl(ctx, l, &fakeBrowsers{state: StateIdle}, slog.New(slog.DiscardHandler)) }()
 
-	conn, err := net.Dial("tcp", l.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := dial(t, l.Addr().String())
 
 	if state, err := Status(t.Context(), conn); err != nil || state != StateIdle {
 		t.Errorf("Status = %q, %v", state, err)

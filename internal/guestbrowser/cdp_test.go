@@ -126,7 +126,10 @@ func TestCallsAreAnsweredByTheirOwnReplies(t *testing.T) {
 }
 
 func jsonNum(v any) string {
-	b, _ := json.Marshal(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "null"
+	}
 
 	return string(b)
 }

@@ -108,8 +108,8 @@ func newRealEngine(t *testing.T) *realEngine {
 		Chrome: chrome, Xvfb: xvfb, User: account, State: filepath.Join(state, "browser"),
 		Log: slog.New(slog.NewTextHandler(lockedWriter{r.log, r.logMu}, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
-	e.cfg.marker = marker
-	e.cfg.observedBy = func(_ version, o observed) {
+	e.marker = marker
+	e.observedBy = func(_ version, o observed) {
 		select {
 		case r.observed <- o:
 		default:
@@ -118,7 +118,8 @@ func newRealEngine(t *testing.T) *realEngine {
 
 	r.Engine = e
 
-	t.Cleanup(func() { e.Shutdown(context.Background()) })
+	ending := context.WithoutCancel(t.Context())
+	t.Cleanup(func() { e.Shutdown(ending) })
 
 	return r
 }
@@ -146,7 +147,7 @@ func (r *realEngine) logged() string {
 func chromeVersion(t *testing.T) string {
 	t.Helper()
 
-	out, err := exec.Command(os.Getenv(envChrome), "--version").Output() //nolint:gosec // the test's own Chrome
+	out, err := exec.CommandContext(t.Context(), os.Getenv(envChrome), "--version").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,19 +233,19 @@ func startSite(t *testing.T) *site {
 		s.acceptLanguage = r.Header.Get("Accept-Language")
 		s.mu.Unlock()
 
-		_, _ = io.WriteString(w, "<!doctype html><title>report</title>")
+		writeBody(w, "<!doctype html><title>report</title>")
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		persist, err1 := r.Cookie("persist")
 		session, err2 := r.Cookie("session")
 
 		if err1 == nil && err2 == nil && persist.Value == "ok" && session.Value == "ok" {
-			_, _ = io.WriteString(w, "<!doctype html><title>in</title><body>SIGNED-IN</body>")
+			writeBody(w, "<!doctype html><title>in</title><body>SIGNED-IN</body>")
 
 			return
 		}
 
-		_, _ = io.WriteString(w, "<!doctype html><title>out</title><body>SIGNED-OUT</body>")
+		writeBody(w, "<!doctype html><title>out</title><body>SIGNED-OUT</body>")
 	})
 	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
@@ -255,43 +256,52 @@ func startSite(t *testing.T) *site {
 			return
 		}
 
-		_, _ = io.WriteString(w, `<!doctype html><body><form method=post action=/login>
+		writeBody(w, `<!doctype html><body><form method=post action=/login>
 <input id=u name=username autocomplete=username>
 <input id=p name=password type=password autocomplete=current-password>
 <button type=submit>Sign in</button></form></body>`)
 	})
 	mux.HandleFunc("/address", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			_, _ = io.WriteString(w, "<!doctype html><body>saved</body>")
+			writeBody(w, "<!doctype html><body>saved</body>")
 
 			return
 		}
 
-		_, _ = io.WriteString(w, `<!doctype html><body><form method=post action=/address>
+		writeBody(w, `<!doctype html><body><form method=post action=/address>
 <input id=n name=name autocomplete=name><input id=a name=address autocomplete=street-address>
 <input id=c name=city autocomplete=address-level2><input id=z name=zip autocomplete=postal-code>
 <input id=e name=email autocomplete=email><input id=q name=freeform>
 <button type=submit>Save</button></form></body>`)
 	})
 	mux.HandleFunc("/field", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, `<!doctype html><body><input id=f type=email inputmode=email autocomplete=username autofocus></body>`)
+		writeBody(w, `<!doctype html><body><input id=f type=email inputmode=email autocomplete=username autofocus></body>`)
 	})
 	mux.HandleFunc("/state", func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, "<!doctype html><title>state</title>")
+		writeBody(w, "<!doctype html><title>state</title>")
 	})
 
-	l, err := net.Listen("tcp", siteAddr)
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", siteAddr)
 	if err != nil {
 		t.Fatalf("the test site's address: %v", err)
 	}
 
 	s.server = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 
-	go func() { _ = s.server.Serve(l) }()
+	go func() {
+		if err := s.server.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("the test site: %v", err)
+		}
+	}()
 
 	t.Cleanup(func() { _ = s.server.Close() })
 
 	return s
+}
+
+// writeBody writes a test page's body; a client that went away has its answer.
+func writeBody(w io.Writer, body string) {
+	_, _ = io.WriteString(w, body) //nolint:errcheck // a client that went away
 }
 
 // page opens url in the running browser and answers its session, once it has loaded.
@@ -477,12 +487,7 @@ func TestRealChromeAppliesTheIdentityAPageReads(t *testing.T) {
 func wsDial(t *testing.T, addr, path string) (net.Conn, *bufio.Reader) {
 	t.Helper()
 
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dial(t, addr)
 
 	key := make([]byte, 16)
 	_, _ = rand.Read(key)
@@ -498,6 +503,10 @@ func wsDial(t *testing.T, addr, path string) (net.Conn, *bufio.Reader) {
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("the upgrade: %v, %v", resp, err)
+	}
+
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	return conn, br
@@ -576,16 +585,12 @@ func serveReal(t *testing.T, r *realEngine) map[string]string {
 
 	for name, into := range map[string]*net.Listener{"control": &ls.Control, "cdp": &ls.CDP, "view": &ls.View,
 		"input": &ls.Input} {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-
+		l := listen(t)
 		*into = l
 		addrs[name] = l.Addr().String()
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	served := make(chan error, 1)
 
 	go func() { served <- ServeOn(ctx, r.Engine, ls) }()
@@ -612,22 +617,13 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	id := r.learned(t, desktopIdentity())
 
-	dial := func(name string) net.Conn {
-		conn, err := net.Dial("tcp", addrs[name])
-		if err != nil {
-			t.Fatal(err)
-		}
+	to := func(name string) net.Conn { return dial(t, addrs[name]) }
 
-		t.Cleanup(func() { _ = conn.Close() })
-
-		return conn
-	}
-
-	if _, err := Start(t.Context(), dial("control"), id, nil, 0); err != nil {
+	if _, err := Start(t.Context(), to("control"), id, nil, 0); err != nil {
 		t.Fatalf("the node's Start: %v", err)
 	}
 
-	if state, err := Status(t.Context(), dial("control")); err != nil || state != StateRunning {
+	if state, err := Status(t.Context(), to("control")); err != nil || state != StateRunning {
 		t.Fatalf("Status = %q, %v", state, err)
 	}
 
@@ -648,8 +644,8 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	session := r.page(t, "http://"+siteAddr+"/field")
 
-	view := dial("view")
-	input := dial("input")
+	view := to("view")
+	input := to("input")
 
 	var (
 		gotFrame bool
@@ -659,7 +655,9 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 	deadline := time.Now().Add(30 * time.Second)
 
 	for (!gotFrame || focus.Tag == "") && time.Now().Before(deadline) {
-		_ = view.SetReadDeadline(deadline)
+		if err := view.SetReadDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
 
 		kind, payload, err := readLiveFrame(view, maxEngineFrame)
 		if err != nil {
@@ -675,7 +673,9 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 				gotFrame = true
 			}
 		case kindFocus:
-			_ = json.Unmarshal(payload, &focus)
+			if err := json.Unmarshal(payload, &focus); err != nil {
+				t.Fatalf("a focus that is not JSON: %v", err)
+			}
 		}
 	}
 
@@ -727,11 +727,11 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 		t.Errorf("the engine's log carries what was typed: %s", r.logged())
 	}
 
-	if n, err := Stop(t.Context(), dial("control"), false, io.Discard); err != nil || n != 0 {
+	if n, err := Stop(t.Context(), to("control"), false, io.Discard); err != nil || n != 0 {
 		t.Errorf("the node's Stop = %d, %v", n, err)
 	}
 
-	if state, err := Status(t.Context(), dial("control")); err != nil || state != StateIdle {
+	if state, err := Status(t.Context(), to("control")); err != nil || state != StateIdle {
 		t.Errorf("Status after a stop = %q, %v", state, err)
 	}
 }
@@ -777,7 +777,7 @@ func (r *realEngine) signIn(t *testing.T) {
 func sqliteCount(t *testing.T, path, table string) string {
 	t.Helper()
 
-	out, err := exec.Command("sqlite3", "file:"+path+"?mode=ro", "select count(*) from "+table).CombinedOutput() //nolint:gosec // the test's own query
+	out, err := exec.CommandContext(t.Context(), "sqlite3", "file:"+path+"?mode=ro", "select count(*) from "+table).CombinedOutput()
 	if err != nil {
 		t.Fatalf("sqlite3 %s %s: %v: %s", filepath.Base(path), table, err, out)
 	}
@@ -800,7 +800,7 @@ func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 
 	r.signIn(t)
 
-	r.cfg.exitedBy = func(profile string) {
+	r.exitedBy = func(profile string) {
 		for db, tables := range map[string][]string{"Login Data": {"logins"}, "Web Data": {"autofill", "addresses"}} {
 			for _, table := range tables {
 				if got := sqliteCount(t, filepath.Join(profile, "Default", db), table); got != "0" {
@@ -844,8 +844,12 @@ func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 		t.Fatalf("a second save: %v", err)
 	}
 
-	second, _ := io.ReadAll(again.Body)
+	second, err := io.ReadAll(again.Body)
 	_ = again.Body.Close()
+
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if !bytes.Equal(second, pack) {
 		t.Error("a second save answered another pack")

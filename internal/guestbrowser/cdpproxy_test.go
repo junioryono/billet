@@ -41,8 +41,13 @@ func newFakeDevTools(t *testing.T) *fakeDevTools {
 		}
 		defer conn.Close()
 
-		_, _ = io.WriteString(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
-		_ = rw.Flush()
+		if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+			return
+		}
+
+		if rw.Flush() != nil {
+			return
+		}
 
 		buf := make([]byte, 64)
 
@@ -51,7 +56,9 @@ func newFakeDevTools(t *testing.T) *fakeDevTools {
 			return
 		}
 
-		_, _ = conn.Write(buf[:n])
+		if _, err := conn.Write(buf[:n]); err != nil {
+			t.Errorf("the fake could not echo: %v", err)
+		}
 	}))
 
 	t.Cleanup(f.server.Close)
@@ -95,12 +102,7 @@ func proxyFor(t *testing.T, f *fakeDevTools) string {
 func request(t *testing.T, addr, raw string) (int, *bufio.Reader, net.Conn) {
 	t.Helper()
 
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	t.Cleanup(func() { _ = conn.Close() })
+	conn := dial(t, addr)
 
 	if _, err := io.WriteString(conn, raw); err != nil {
 		t.Fatal(err)
@@ -111,6 +113,17 @@ func request(t *testing.T, addr, raw string) (int, *bufio.Reader, net.Conn) {
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
 		t.Fatalf("no answer: %v", err)
+	}
+
+	// AN UPGRADE'S BODY IS EMPTY: what follows is the stream, read from br.
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
 	}
 
 	return resp.StatusCode, br, conn

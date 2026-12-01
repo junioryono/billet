@@ -291,8 +291,9 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile int64) erro
 		}
 	}
 
-	// NOTHING AFTER THE ONE STREAM: a pack is exactly what a Pack wrote.
-	if n, err := io.Copy(io.Discard, zr); err != nil || n != 0 {
+	// NOTHING AFTER THE ONE STREAM: a pack is exactly what a Pack wrote. One byte is
+	// enough to tell, and all that is read.
+	if n, err := io.CopyN(io.Discard, zr, 1); !errors.Is(err, io.EOF) || n != 0 {
 		return ErrPackInvalid
 	}
 

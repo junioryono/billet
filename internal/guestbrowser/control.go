@@ -94,7 +94,7 @@ type controlReply struct {
 }
 
 // productShape is what a product may look like on the node's side.
-var productShape = regexp.MustCompile(`^Chrome/[0-9]{1,4}(\.[0-9]{1,6}){3}$`)
+var productShape = regexp.MustCompile(`^Chrome/\d{1,4}(\.\d{1,6}){3}$`)
 
 // readLine reads one line of at most limit bytes, without its newline.
 func readLine(r *bufio.Reader, limit int) ([]byte, error) {
@@ -198,9 +198,9 @@ func ServeControl(ctx context.Context, l net.Listener, b Browsers, log *slog.Log
 	}
 }
 
-// answerControl answers one request on conn.
+// answerControl answers one request on conn: one reply, and a saved pack after it.
 func answerControl(ctx context.Context, conn net.Conn, b Browsers, log *slog.Logger) {
-	if conn.SetDeadline(time.Now().Add(requestBound)) != nil {
+	if err := conn.SetDeadline(time.Now().Add(requestBound)); err != nil {
 		return
 	}
 
@@ -211,51 +211,66 @@ func answerControl(ctx context.Context, conn net.Conn, b Browsers, log *slog.Log
 		return
 	}
 
-	var req controlRequest
-	if decodeStrict(line, &req) != nil {
-		_ = writeReply(conn, refused(ErrRequestInvalid))
+	var (
+		req   controlRequest
+		reply controlReply
+		saved *Saved
+	)
+
+	switch {
+	case decodeStrict(line, &req) != nil:
+		reply = refused(ErrRequestInvalid)
+	case req.Op == opStatus:
+		reply = controlReply{OK: true, State: b.Status()}
+	case req.Op == opStart:
+		reply = answerStart(ctx, conn, br, req, b, log)
+	case req.Op == opStop:
+		reply, saved = answerStop(ctx, conn, req, b, log)
+	default:
+		reply = refused(ErrRequestInvalid)
+	}
+
+	if saved != nil {
+		defer saved.Body.Close()
+	}
+
+	if err := writeReply(conn, reply); err != nil {
+		log.Info("a reply did not reach the node", "error", err)
 
 		return
 	}
 
-	switch req.Op {
-	case opStatus:
-		_ = writeReply(conn, controlReply{OK: true, State: b.Status()})
-	case opStart:
-		answerStart(ctx, conn, br, req, b, log)
-	case opStop:
-		answerStop(ctx, conn, req, b, log)
-	default:
-		_ = writeReply(conn, refused(ErrRequestInvalid))
+	if saved == nil {
+		return
+	}
+
+	if _, err := io.CopyN(conn, saved.Body, saved.Size); err != nil {
+		log.Info("a saved profile did not reach the node", "error", err)
+	}
+}
+
+// extend moves conn's deadline to d from now; the one already set still bounds it if
+// this fails.
+func extend(conn net.Conn, d time.Duration, log *slog.Logger) {
+	if err := conn.SetDeadline(time.Now().Add(d)); err != nil {
+		log.Info("could not extend a control connection's deadline", "error", err)
 	}
 }
 
 func answerStart(ctx context.Context, conn net.Conn, br *bufio.Reader, req controlRequest, b Browsers,
 	log *slog.Logger,
-) {
-	if req.Save {
-		_ = writeReply(conn, refused(ErrRequestInvalid))
-
-		return
+) controlReply {
+	if req.Save || req.Profile < 0 {
+		return refused(ErrRequestInvalid)
 	}
 
 	id, err := DecodeIdentity(req.Identity)
 	if err != nil {
-		_ = writeReply(conn, refused(err))
-
-		return
-	}
-
-	if req.Profile < 0 {
-		_ = writeReply(conn, refused(ErrRequestInvalid))
-
-		return
+		return refused(err)
 	}
 
 	if req.Profile > MaxPack {
-		_ = writeReply(conn, refused(ErrPackTooLarge))
-
-		return
+		return refused(ErrPackTooLarge)
 	}
 
 	var pack io.Reader
@@ -263,53 +278,41 @@ func answerStart(ctx context.Context, conn net.Conn, br *bufio.Reader, req contr
 		pack = io.LimitReader(br, req.Profile)
 	}
 
-	_ = conn.SetDeadline(time.Now().Add(transferBound + startBound)) //nolint:errcheck // the deadline set above still bounds it
+	extend(conn, transferBound+startBound, log)
 
 	started, err := b.Start(ctx, id, pack)
 	if err != nil {
 		log.Info("a start was refused", "code", string(firstCode(err)))
-		_ = writeReply(conn, refused(err))
 
-		return
+		return refused(err)
 	}
 
-	_ = writeReply(conn, controlReply{OK: true, State: StateRunning, Product: started.Product})
+	return controlReply{OK: true, State: StateRunning, Product: started.Product}
 }
 
-func answerStop(ctx context.Context, conn net.Conn, req controlRequest, b Browsers, log *slog.Logger) {
+func answerStop(ctx context.Context, conn net.Conn, req controlRequest, b Browsers,
+	log *slog.Logger,
+) (controlReply, *Saved) {
 	if len(req.Identity) != 0 || req.Profile != 0 {
-		_ = writeReply(conn, refused(ErrRequestInvalid))
-
-		return
+		return refused(ErrRequestInvalid), nil
 	}
 
-	_ = conn.SetDeadline(time.Now().Add(stopBound)) //nolint:errcheck // the deadline set above still bounds it
+	extend(conn, stopBound, log)
 
 	saved, err := b.Stop(ctx, req.Save)
 	if err != nil {
 		log.Info("a stop was refused", "code", string(firstCode(err)))
-		_ = writeReply(conn, refused(err))
 
-		return
+		return refused(err), nil
 	}
 
 	if saved == nil {
-		_ = writeReply(conn, controlReply{OK: true, State: StateIdle})
-
-		return
+		return controlReply{OK: true, State: StateIdle}, nil
 	}
 
-	defer saved.Body.Close()
+	extend(conn, transferBound, log)
 
-	_ = conn.SetDeadline(time.Now().Add(transferBound)) //nolint:errcheck // the deadline set above still bounds it
-
-	if writeReply(conn, controlReply{OK: true, State: StateIdle, Profile: saved.Size}) != nil {
-		return
-	}
-
-	if _, err := io.CopyN(conn, saved.Body, saved.Size); err != nil {
-		log.Info("a saved profile did not reach the node", "error", err)
-	}
+	return controlReply{OK: true, State: StateIdle, Profile: saved.Size}, saved
 }
 
 // firstCode is err's code, for a log line that carries nothing else of it.
@@ -394,7 +397,8 @@ func sendRequest(conn net.Conn, req controlRequest) error {
 // first when pack is not nil, and answers with what Chrome reported. conn carries this
 // one request.
 func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size int64) (Started, error) {
-	defer bound(ctx, conn)()
+	unbind := bound(ctx, conn)
+	defer unbind()
 
 	if pack == nil {
 		size = 0
@@ -451,7 +455,8 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 // Stop asks the engine on conn to stop its browser, and when save to write its packed
 // profile to w; it answers with the pack's size, which is zero without a save.
 func Stop(ctx context.Context, conn net.Conn, save bool, w io.Writer) (int64, error) {
-	defer bound(ctx, conn)()
+	unbind := bound(ctx, conn)
+	defer unbind()
 
 	if err := sendRequest(conn, controlRequest{Op: opStop, Save: save}); err != nil {
 		return 0, err
@@ -482,7 +487,8 @@ func Stop(ctx context.Context, conn net.Conn, save bool, w io.Writer) (int64, er
 
 // Status asks the engine on conn what it is doing.
 func Status(ctx context.Context, conn net.Conn) (State, error) {
-	defer bound(ctx, conn)()
+	unbind := bound(ctx, conn)
+	defer unbind()
 
 	if err := sendRequest(conn, controlRequest{Op: opStatus}); err != nil {
 		return "", err

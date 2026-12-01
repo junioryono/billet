@@ -56,6 +56,14 @@ const (
 type Engine struct {
 	cfg Config
 
+	// marker and markerOwner are the barrier's proof: UniqueMarker and root.
+	marker      string
+	markerOwner uint32
+	// observedBy and exitedBy are the real tests' views: what a verification read, and
+	// a profile after its browser exited cleanly and before it is packed.
+	observedBy func(version, observed)
+	exitedBy   func(profile string)
+
 	op       sync.Mutex
 	kept     string
 	keptSize int64
@@ -76,15 +84,11 @@ func NewEngine(cfg Config) *Engine {
 		cfg.FontDirs = FontDirs
 	}
 
-	if cfg.marker == "" {
-		cfg.marker = UniqueMarker
-	}
-
 	if cfg.Log == nil {
 		cfg.Log = slog.New(slog.DiscardHandler)
 	}
 
-	return &Engine{cfg: cfg}
+	return &Engine{cfg: cfg, marker: UniqueMarker}
 }
 
 // browser is one launch.
@@ -127,6 +131,19 @@ func child(cmd *exec.Cmd) <-chan struct{} {
 	}()
 
 	return done
+}
+
+// within waits up to d for ch to close, and says whether it did.
+func within(ch <-chan struct{}, d time.Duration) bool {
+	wait := time.NewTimer(d)
+	defer wait.Stop()
+
+	select {
+	case <-ch:
+		return true
+	case <-wait.C:
+		return false
+	}
 }
 
 // killGroup signals cmd's process group, which is its pid while it is unreaped.
@@ -209,7 +226,7 @@ func (e *Engine) Start(ctx context.Context, id Identity, pack io.Reader) (Starte
 	}()
 
 	// NOTHING STARTS BEFORE THE BARRIER: not even the pack is read.
-	if err := proveUnique(e.cfg.marker, e.cfg.markerOwner); err != nil {
+	if err := proveUnique(e.marker, e.markerOwner); err != nil {
 		return Started{}, err
 	}
 
@@ -298,7 +315,7 @@ func (e *Engine) prepare(id Identity, pack io.Reader, uid, gid int) (*browser, e
 	dir := filepath.Join(e.cfg.State, "launch-"+strconv.Itoa(e.launches))
 
 	// A LEFTOVER OF AN EARLIER ENGINE is not this launch's: gone before it is made.
-	_ = os.RemoveAll(dir) //nolint:errcheck // the Mkdir below refuses one that stayed
+	_ = os.RemoveAll(dir)
 
 	if err := os.Mkdir(dir, stateDirMode); err != nil {
 		e.cfg.Log.Warn("could not make a launch directory", "error", err)
@@ -310,7 +327,7 @@ func (e *Engine) prepare(id Identity, pack io.Reader, uid, gid int) (*browser, e
 		attached: map[string]string{}, waiting: map[string]chan string{}}
 
 	if err := os.Mkdir(b.profile, profileDirMode); err != nil || os.Chown(b.profile, uid, gid) != nil {
-		_ = os.RemoveAll(dir) //nolint:errcheck // best effort on a failed start
+		_ = os.RemoveAll(dir)
 
 		return nil, ErrInternal
 	}
@@ -318,7 +335,7 @@ func (e *Engine) prepare(id Identity, pack io.Reader, uid, gid int) (*browser, e
 	if pack != nil {
 		root, err := os.OpenRoot(b.profile)
 		if err != nil {
-			_ = os.RemoveAll(dir) //nolint:errcheck // best effort on a failed start
+			_ = os.RemoveAll(dir)
 
 			return nil, ErrInternal
 		}
@@ -327,7 +344,7 @@ func (e *Engine) prepare(id Identity, pack io.Reader, uid, gid int) (*browser, e
 		_ = root.Close()
 
 		if err != nil {
-			_ = os.RemoveAll(dir) //nolint:errcheck // best effort on a failed start
+			_ = os.RemoveAll(dir)
 
 			return nil, packErr(err)
 		}
@@ -338,20 +355,20 @@ func (e *Engine) prepare(id Identity, pack io.Reader, uid, gid int) (*browser, e
 
 // launch starts the display and Chrome, prepares every page, and verifies the identity.
 func (e *Engine) launch(ctx context.Context, b *browser, add Addition, uid, gid int, home string) (Started, error) {
-	cred := &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}} //nolint:gosec // uids from the account
+	cred := &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}
 
 	display, xauth := "", ""
 
 	if b.id.Mode == ModeHeadful {
 		var err error
-		if display, xauth, err = e.startDisplay(b, cred); err != nil {
+		if display, xauth, err = e.startDisplay(ctx, b, cred); err != nil {
 			e.cfg.Log.Warn("could not start the virtual display", "error", err)
 
 			return Started{}, ErrStartFailed
 		}
 	}
 
-	if err := e.startChrome(b, add, cred, home, display, xauth); err != nil {
+	if err := e.startChrome(ctx, b, add, cred, home, display, xauth); err != nil {
 		e.cfg.Log.Warn("could not start the browser", "error", err)
 
 		return Started{}, ErrStartFailed
@@ -406,17 +423,20 @@ func (e *Engine) launch(ctx context.Context, b *browser, add Addition, uid, gid 
 
 // startDisplay starts Xvfb as the account on a display it chooses, admitting only the
 // holder of the cookie, and answers its DISPLAY and the cookie's file.
-func (e *Engine) startDisplay(b *browser, cred *syscall.Credential) (string, string, error) {
+func (e *Engine) startDisplay(ctx context.Context, b *browser, cred *syscall.Credential) (string, string, error) {
 	cookie, err := xauthority()
 	if err != nil {
 		return "", "", err
 	}
 
 	xauth := filepath.Join(b.dir, "Xauthority")
+
+	//nolint:gosec // G703: the launch's own directory, which the engine made under its state root
 	if err := os.WriteFile(xauth, cookie, xauthorityMode); err != nil {
 		return "", "", err
 	}
 
+	//nolint:gosec // G703: the file just written there
 	if err := os.Chown(xauth, int(cred.Uid), int(cred.Gid)); err != nil {
 		return "", "", err
 	}
@@ -429,8 +449,9 @@ func (e *Engine) startDisplay(b *browser, cred *syscall.Credential) (string, str
 
 	size := b.id.displaySize()
 
+	// ITS LIFE IS THE LAUNCH'S, not the request's that started it: teardown ends it.
 	//nolint:gosec // G204: the configured Xvfb, with the engine's own arguments
-	cmd := exec.Command(e.cfg.Xvfb, "-displayfd", "3", "-auth", xauth, "-nolisten", "tcp",
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), e.cfg.Xvfb, "-displayfd", "3", "-auth", xauth, "-nolisten", "tcp",
 		"-screen", "0", strconv.Itoa(size.Width)+"x"+strconv.Itoa(size.Height)+"x24")
 	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin"}
 	cmd.ExtraFiles = []*os.File{w}
@@ -448,9 +469,16 @@ func (e *Engine) startDisplay(b *browser, cred *syscall.Credential) (string, str
 	line := make(chan string, 1)
 
 	go func() {
-		s, _ := bufio.NewReader(io.LimitReader(r, maxDisplayLine)).ReadString('\n')
+		s, err := bufio.NewReader(io.LimitReader(r, maxDisplayLine)).ReadString('\n')
+		if err != nil {
+			s = ""
+		}
+
 		line <- s
 	}()
+
+	wait := time.NewTimer(displayBound)
+	defer wait.Stop()
 
 	select {
 	case s := <-line:
@@ -460,13 +488,15 @@ func (e *Engine) startDisplay(b *browser, cred *syscall.Credential) (string, str
 		}
 
 		return ":" + strconv.Itoa(n), xauth, nil
-	case <-time.After(displayBound):
+	case <-wait.C:
 		return "", "", errors.New("guestbrowser: the display did not start in time")
 	}
 }
 
 // startChrome starts Chrome as the account with its CDP pipe on fds 3 and 4.
-func (e *Engine) startChrome(b *browser, add Addition, cred *syscall.Credential, home, display, xauth string) error {
+func (e *Engine) startChrome(ctx context.Context, b *browser, add Addition, cred *syscall.Credential, home, display,
+	xauth string,
+) error {
 	toChrome, ours, err := os.Pipe()
 	if err != nil {
 		return err
@@ -483,8 +513,9 @@ func (e *Engine) startChrome(b *browser, add Addition, cred *syscall.Credential,
 	args := append(b.id.chromeArgs(b.profile), add.Args...)
 	args = append(args, "about:blank")
 
+	// ITS LIFE IS THE LAUNCH'S, not the request's that started it: a stop ends it.
 	//nolint:gosec // G204: the configured Chrome, with the engine's own arguments and the hook's checked ones
-	cmd := exec.Command(e.cfg.Chrome, args...)
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), e.cfg.Chrome, args...)
 	cmd.Env = append(b.id.chromeEnv(home, display, xauth), add.Env...)
 	cmd.Dir = home
 	cmd.ExtraFiles = []*os.File{toChrome, fromChrome}
@@ -534,10 +565,14 @@ func (e *Engine) readPortFile(ctx context.Context, b *browser) error {
 			return err
 		}
 
+		wait := time.NewTimer(verifyPoll)
+
 		select {
 		case <-ctx.Done():
+			wait.Stop()
+
 			return ctx.Err()
-		case <-time.After(verifyPoll):
+		case <-wait.C:
 		}
 	}
 }
@@ -703,7 +738,7 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 	ctx, cancel := context.WithTimeout(ctx, verifyBound)
 	defer cancel()
 
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", err
 	}
@@ -711,12 +746,19 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = io.WriteString(w, "<!doctype html><title>"+verifyPageTitle+"</title>")
+
+			if _, err := io.WriteString(w, "<!doctype html><title>"+verifyPageTitle+"</title>"); err != nil {
+				return
+			}
 		}),
 		ReadHeaderTimeout: cdpHeaderBound,
 	}
 
-	go func() { _ = srv.Serve(l) }()
+	go func() {
+		if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			e.cfg.Log.Info("the verification page stopped serving", "error", err)
+		}
+	}()
 	defer srv.Close()
 
 	url := "http://" + l.Addr().String() + "/"
@@ -730,7 +772,7 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 	}
 
 	defer callBounded(context.WithoutCancel(ctx), b.cdp, "", "Target.closeTarget",
-		map[string]any{"targetId": created.TargetID}, setupBound)
+		map[string]any{"targetId": created.TargetID})
 
 	session, err := b.sessionFor(ctx, created.TargetID)
 	if err != nil {
@@ -746,8 +788,8 @@ func (e *Engine) verify(ctx context.Context, b *browser, v version) (string, err
 		return "", err
 	}
 
-	if e.cfg.observedBy != nil {
-		e.cfg.observedBy(v, o)
+	if e.observedBy != nil {
+		e.observedBy(v, o)
 	}
 
 	return b.id.mismatch(v, o), nil
@@ -772,7 +814,7 @@ func (e *Engine) stopLocked(ctx context.Context, save bool) (*Saved, error) {
 
 	if b == nil {
 		if !save {
-			return nil, nil
+			return nil, nil //nolint:nilnil // a stop without a save answers no pack and no refusal
 		}
 
 		if e.kept == "" {
@@ -789,7 +831,7 @@ func (e *Engine) stopLocked(ctx context.Context, save bool) (*Saved, error) {
 	if !save {
 		e.cfg.Log.Info("a browser stopped")
 
-		return nil, nil
+		return nil, nil //nolint:nilnil // a stop without a save answers no pack and no refusal
 	}
 
 	if !clean {
@@ -798,8 +840,8 @@ func (e *Engine) stopLocked(ctx context.Context, save bool) (*Saved, error) {
 		return nil, ErrUncleanExit
 	}
 
-	if e.cfg.exitedBy != nil {
-		e.cfg.exitedBy(b.profile)
+	if e.exitedBy != nil {
+		e.exitedBy(b.profile)
 	}
 
 	if err := e.save(b); err != nil {
@@ -831,9 +873,7 @@ func (e *Engine) end(ctx context.Context, b *browser) bool {
 		cancel()
 	}
 
-	select {
-	case <-b.exited:
-	case <-time.After(exitBound):
+	if !within(b.exited, exitBound) {
 		asked = false
 	}
 
@@ -868,15 +908,12 @@ func (e *Engine) teardown(b *browser) {
 		exited := child(b.xvfb)
 		killGroup(b.xvfb, syscall.SIGTERM)
 
-		select {
-		case <-exited:
-		case <-time.After(xvfbExitBound):
-		}
-
+		within(exited, xvfbExitBound)
 		killGroup(b.xvfb, syscall.SIGKILL)
 		_ = b.xvfb.Wait() //nolint:errcheck // reaped, whatever its status
 	}
 
+	//nolint:gosec // G703: the launch's own directory, which the engine made under its state root
 	if err := os.RemoveAll(b.dir); err != nil {
 		e.cfg.Log.Warn("a launch directory was not removed", "error", err)
 	}

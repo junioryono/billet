@@ -9,7 +9,7 @@ import (
 // ee/) implements it, and the engine has no stealth of its own. It is asked once per
 // start, with the identity being launched, before Chrome is.
 type LaunchHook interface {
-	Launch(Identity) (Addition, error)
+	Launch(id Identity) (Addition, error)
 }
 
 // Addition is what a hook adds to a launch.
