@@ -37,6 +37,10 @@ ALTER TABLE edge_sessions ADD COLUMN link_version bigint NOT NULL DEFAULT 0 CHEC
 -- +billet:end
 
 -- +billet:statement
+DELETE FROM edge_sessions WHERE length(subject) > 255;
+-- +billet:end
+
+-- +billet:statement
 CREATE INDEX edge_sessions_subject_idx ON edge_sessions(issuer, subject, ended_at, expires_at);
 -- +billet:end
 

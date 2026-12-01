@@ -252,7 +252,16 @@ type Server struct {
 	// its end reached the ledger. A restart forgets them, and reads a row whose
 	// write has long since resolved.
 	barred map[string]time.Time
-	sf     singleflight.Group
+	// seen names, under mu, the ended sessions this process has already observed,
+	// and when, so an end is recorded the first time it is seen and never again.
+	seen map[string]time.Time
+	// unsettled names, under mu, the people (subjectKey) a link of whose outcome is
+	// unknown left unsettled: none of their sessions is served until a write the
+	// ledger orders behind it succeeds. settleEvery is how often that write is
+	// tried again.
+	unsettled   map[string]bool
+	settleEvery time.Duration
+	sf          singleflight.Group
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.
@@ -276,7 +285,8 @@ func New(base context.Context, o Options) (*Server, error) {
 	}
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
-		live: map[string]*live{}}, nil
+		settleEvery: 2 * time.Second,
+		live:        map[string]*live{}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.

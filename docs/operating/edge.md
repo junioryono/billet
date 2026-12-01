@@ -90,7 +90,7 @@ $ billet sessions links
 $ billet sessions unlink --subject <sub> --issuer https://<team>.cloudflareaccess.com
 ```
 
-One GitHub account is linked to one identity at an issuer: a second identity claiming it is refused. Linking again replaces the link and signs out the person's other sessions. Unlinking, by the person or by `billet sessions unlink`, removes the link and ends every session of theirs. A link holds no GitHub credential, so a linked person cannot approve a token for a program, which still needs a GitHub sign-in.
+One GitHub account is linked to one identity at an issuer: a second identity claiming it is refused. Linking another account replaces the link and signs out the person's other sessions; re-proving the same account (under a new GitHub login, say) leaves their sessions standing and renames the account on each, so to end them as well, revoke them with `billet sessions revoke`. Unlinking, by the person or by `billet sessions unlink`, removes the link and ends every session of theirs. A link holds no GitHub credential, so a linked person cannot approve a token for a program, which still needs a GitHub sign-in.
 
 ## Sessions and revoking them
 

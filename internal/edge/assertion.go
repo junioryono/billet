@@ -130,7 +130,8 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 
 			return
 		}
-		if err == nil && row.standsAt(now) && row.Kind == webauth.KindOIDC && row.ByAssertion &&
+		if err == nil && row.standsAt(now) && !s.isBarred(row.ID, now) && row.Kind == webauth.KindOIDC &&
+			row.ByAssertion &&
 			row.Issuer == issuer.Verifier.Name() && row.Subject == claims.Subject &&
 			webauth.SameHash(csrf.Hash(), row.CSRFHash) {
 			http.Redirect(w, r, s.opts.Origin+back, http.StatusSeeOther) //nolint:gosec // G710: the target is this origin, the path one returnPath admitted, never another host

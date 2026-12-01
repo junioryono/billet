@@ -510,12 +510,19 @@ func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	if _, err := s.opts.Store.End(ctx, row.ID, EndSignedOut, row.Subject); err != nil {
+	endedNow, err := s.opts.Store.End(ctx, row.ID, EndSignedOut, row.Subject)
+	if err != nil {
 		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable, "the session could not be ended; try again")
 
 		return
 	}
-	s.ended(row.ID)
+	// AN END THIS REQUEST WROTE is recorded; a sign-out of a session already over
+	// only observes it, so repeating one records nothing more.
+	if endedNow {
+		s.ended(row.ID)
+	} else {
+		s.drop(row.ID)
+	}
 
 	http.SetCookie(w, s.cookies.ClearSession())
 	http.SetCookie(w, s.cookies.ClearCSRF())

@@ -252,8 +252,14 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	if len(challenge) != 1 || challenge[0] == "" || location.Query().Get("code_challenge_method") != "S256" {
 		t.Fatalf("the link's start asked GitHub for no S256 challenge: %s", location)
 	}
-	gh.issuedFor(challenge[0])
-	back := b.call(http.MethodGet, "/auth/github/callback?code=a-code&state="+
+	// THE CALLBACK THE SIGN-IN APP REGISTERED, as the start named it to GitHub:
+	// the browser comes back to it, and the exchange must name it too.
+	callback, err := url.Parse(location.Query().Get("redirect_uri"))
+	if err != nil || callback.String() != origin+"/auth/github/callback" {
+		t.Fatalf("the link's start named the callback %q; want the sign-in App's", location.Query().Get("redirect_uri"))
+	}
+	gh.issuedFor(challenge[0], callback.String())
+	back := b.call(http.MethodGet, callback.Path+"?code=a-code&state="+
 		url.QueryEscape(location.Query().Get("state")), through, nil, session,
 		cookieNamed(begin, "__Host-billet-signin"))
 	if back.StatusCode != http.StatusSeeOther || back.Header.Get("Location") != origin+"/jobs/after-link" {

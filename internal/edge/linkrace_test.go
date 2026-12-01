@@ -2,6 +2,8 @@ package edge
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -41,6 +43,18 @@ func (r *rig) linkAs(id string, account GitHubLink) {
 		SessionID: id}); err != nil {
 		r.t.Fatalf("Link: %v", err)
 	}
+}
+
+// signedInAs is the browser a test recorded for session id.
+func (r *rig) signedInAs(id string) signedIn {
+	r.t.Helper()
+
+	b, ok := r.browsers[id]
+	if !ok {
+		r.t.Fatalf("no browser recorded for session %s", id)
+	}
+
+	return b
 }
 
 // grantOf is the grant this process holds for session id, nil for none.
@@ -186,6 +200,16 @@ func TestARowReadBeforeARevocationBuildsNothing(t *testing.T) {
 			}
 			r.srv.ended(id)
 		},
+		"a sign-out": func(r *rig, id string) {
+			b := r.signedInAs(id)
+			if rec := r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
+				both(b, "tok-ursula")(req)
+				req.Header.Set("Origin", origin)
+				req.Header.Set(webauth.CSRFHeader, b.csrf)
+			}); rec.Code != http.StatusNoContent {
+				r.t.Errorf("signing out: %d %s", rec.Code, rec.Body)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -193,6 +217,7 @@ func TestARowReadBeforeARevocationBuildsNothing(t *testing.T) {
 			r := newProxyRig(t)
 			b := r.proxySignIn("tok-ursula")
 			id := r.sessionIDOf(b)
+			r.browsers[id] = b
 			r.linkInLedger(id) // which leaves no grant held: the next request builds one
 
 			r.store.mu.Lock()
@@ -336,12 +361,15 @@ func TestALinkWhoseWriteWasNotConfirmedEndsTheSession(t *testing.T) {
 }
 
 // A SESSION WHOSE LINK COULD NOT BE CONFIRMED IS NOT SERVED AGAIN even when its
-// end could not be written either, and what the person's other sessions ran
-// under the account before ends with it.
+// end could not be written either; what the person's other sessions ran ends
+// with it, none of them is served until a write ordered behind the link's
+// succeeds, and then each is rebuilt from its row; and a sign-in from the same
+// browser is given a new session, never sent back to the barred one.
 func TestAnUnconfirmedLinkWhoseEndFailedServesNothing(t *testing.T) {
 	t.Parallel()
 
 	r := newProxyRig(t)
+	r.srv.settleEvery = 20 * time.Millisecond
 	b := r.proxySignIn("tok-ursula")
 	r.linkInLedger(r.sessionIDOf(b))
 	other := r.proxySignIn("tok-ursula")
@@ -368,9 +396,36 @@ func TestAnUnconfirmedLinkWhoseEndFailedServesNothing(t *testing.T) {
 		t.Errorf("the barred session's next request: %d %s; want it refused though its row stands", rec.Code,
 			rec.Body)
 	}
-	if rec := r.do(http.MethodGet, "/api/v1/who", both(other, "tok-ursula")); rec.Code != http.StatusOK {
-		t.Errorf("the person's other session's next request: %d %s; want it rebuilt from its row", rec.Code,
-			rec.Body)
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(other, "tok-ursula")); rec.Code !=
+		http.StatusServiceUnavailable || len(cookiesOf(rec)) != 0 {
+		t.Errorf("the person's other session while the link is unsettled: %d %s; want 503, the cookies kept",
+			rec.Code, rec.Body)
+	}
+
+	before := r.store.created
+	again := r.do(http.MethodGet, "/auth/oidc/access/start", func(req *http.Request) {
+		both(b, "tok-ursula")(req)
+		req.AddCookie(&http.Cookie{Name: "__Host-billet-csrf", Value: b.csrf})
+	})
+	if again.Code != http.StatusSeeOther || r.store.created != before+1 {
+		t.Errorf("a sign-in from the barred session's browser: %d, %d written; want a new session", again.Code,
+			r.store.created-before)
+	}
+
+	r.store.mu.Lock()
+	r.store.endErr = nil
+	r.store.mu.Unlock()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		rec := r.do(http.MethodGet, "/api/v1/who", both(other, "tok-ursula"))
+		if rec.Code == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the person's other session after the end could be written: %d %s; want it rebuilt",
+				rec.Code, rec.Body)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -401,9 +456,10 @@ func TestAGitHubReadCutShortByTheProxysTokenIsTheTokens(t *testing.T) {
 	}
 }
 
-// AN UNLINK GIVES AUTHORITY UP, so it needs no proxy token beside the session, as
-// a sign-out needs none; another person's token still refuses it.
-func TestAnUnlinkNeedsNoProxyToken(t *testing.T) {
+// AN UNLINK IS HELD TO THE PROXY LIKE ANY REQUEST: it changes the person's account
+// and reaches every session of theirs, so a request past the proxy, one the
+// issuer cannot vouch for just now, and another person's token are each refused.
+func TestAnUnlinkIsHeldToTheProxyLikeAnyRequest(t *testing.T) {
 	t.Parallel()
 
 	r := newProxyRig(t)
@@ -423,17 +479,165 @@ func TestAnUnlinkNeedsNoProxyToken(t *testing.T) {
 		t.Fatal("another person's token removed the link")
 	}
 
-	rec := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+	past := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
 		b.send(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set(webauth.CSRFHeader, b.csrf)
 	})
-	if rec.Code != http.StatusNoContent {
-		t.Errorf("an unlink with no proxy token: %d %s; want it done", rec.Code, rec.Body)
+	if past.Code != http.StatusUnauthorized || !strings.Contains(past.Body.String(), "come through it") {
+		t.Errorf("an unlink past the proxy: %d %s; want it refused", past.Code, past.Body)
+	}
+	if _, ok := r.linkOf("u-1"); !ok {
+		t.Fatal("a request past the proxy removed the link")
+	}
+
+	unlink := func(req *http.Request) {
+		both(b, "tok-ursula")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	}
+	r.proxy.set(func(f *tokenIssuer) { f.err = oidc.ErrUnavailable })
+	if rec := r.do(http.MethodPost, "/auth/link/github/remove", unlink); rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("an unlink while the issuer cannot be asked: %d %s; want 503", rec.Code, rec.Body)
+	}
+	if _, ok := r.linkOf("u-1"); !ok {
+		t.Fatal("an unlink the issuer could not vouch for removed the link")
+	}
+
+	r.proxy.set(func(f *tokenIssuer) { f.err = nil })
+	if rec := r.do(http.MethodPost, "/auth/link/github/remove", unlink); rec.Code != http.StatusNoContent {
+		t.Errorf("an unlink through the proxy: %d %s; want it done", rec.Code, rec.Body)
 	}
 	if _, ok := r.linkOf("u-1"); ok {
 		t.Error("the link is still there")
 	}
+}
+
+// AN UNLINK WHOSE OUTCOME IS NOT KNOWN ends what every session of the person was
+// running, and says it could not be confirmed.
+func TestAnUnconfirmedUnlinkEndsWhatThePersonRan(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	first := r.proxySignIn("tok-ursula")
+	r.linkInLedger(r.sessionIDOf(first))
+	second := r.proxySignIn("tok-ursula")
+	waiting := r.holdOpen(second)
+
+	r.store.mu.Lock()
+	r.store.unlinkAppliedErr = errors.New("the commit's answer was lost")
+	r.store.mu.Unlock()
+
+	rec := r.doForm("/auth/link/github/remove", nil, csrfOf(first))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "could not be confirmed") {
+		t.Errorf("an unlink whose outcome is unknown: %d %s", rec.Code, rec.Body)
+	}
+	select {
+	case <-waiting:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a request on another session of the person went on after an unlink that may have committed")
+	}
+}
+
+// AN END SEEN FOR THE FIRST TIME, with no grant held, still keeps a request that
+// read the row before it from building one: the watch's first sight of an end
+// another process wrote is recorded.
+func TestTheFirstSightOfAnEndIsRecorded(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	id := r.sessionIDOf(b)
+	r.srv.drop(id) // no grant held: the next request builds one
+	r.srv.mu.Lock()
+	delete(r.srv.seen, id)
+	r.srv.mu.Unlock()
+
+	r.store.mu.Lock()
+	r.store.afterRead = func() {
+		if _, err := r.store.End(t.Context(), id, EndRevoked, "root"); err != nil {
+			t.Errorf("End: %v", err)
+		}
+		r.srv.drop(id) // as the watch does on seeing an end another process wrote
+	}
+	r.store.mu.Unlock()
+
+	rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula"))
+	if rec.Code != http.StatusUnauthorized || r.grantOf(id) != nil {
+		t.Errorf("a request that read the row before the end was first seen: %d %s; want it refused, nothing held",
+			rec.Code, rec.Body)
+	}
+}
+
+// AN END SEEN AGAIN RECORDS NOTHING: signing an ended session out again, or the
+// watch seeing an end again, moves no one's generation.
+func TestAnEndSeenAgainRecordsNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	signOut := func(req *http.Request) {
+		both(b, "tok-ursula")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	}
+	if rec := r.do(http.MethodPost, "/auth/sign-out", signOut); rec.Code != http.StatusNoContent {
+		t.Fatalf("signing out: %d %s", rec.Code, rec.Body)
+	}
+
+	before := r.srv.generation()
+	for range 3 {
+		if rec := r.do(http.MethodPost, "/auth/sign-out", signOut); rec.Code != http.StatusNoContent {
+			t.Fatalf("signing out again: %d %s", rec.Code, rec.Body)
+		}
+		r.srv.drop(r.sessionIDOf(b))
+	}
+	if after := r.srv.generation(); after != before {
+		t.Errorf("signing out again moved the generation from %d to %d; want it unmoved", before, after)
+	}
+}
+
+// A LINK IS NOT BEGUN ONCE THE PROXY'S TOKEN LAPSED WHILE ITS FORM WAS READ: a
+// slow body cannot stretch a token past its expiry into a GitHub flow.
+func TestALinkIsNotBegunPastItsTokenAfterTheForm(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.proxy.set(func(f *tokenIssuer) {
+		f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: r.clock.Now().Add(time.Minute)}
+	})
+
+	rec := r.do(http.MethodPost, "/auth/link/github", func(req *http.Request) {
+		both(b, "tok-brief")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.formToken(r.sessionIDOf(b))),
+			before: func() { r.clock.advance(2 * time.Minute) }})
+	})
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "not one its issuer vouches for") {
+		t.Errorf("a link start whose token lapsed while its form was read: %d %s; want it refused", rec.Code,
+			rec.Body)
+	}
+	if loc := rec.Header().Get("Location"); loc != "" {
+		t.Errorf("a GitHub flow was begun: %s", loc)
+	}
+}
+
+// slowBody runs before once, as its first read begins: what passes while a
+// request's body is read.
+type slowBody struct {
+	r      io.Reader
+	before func()
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if b.before != nil {
+		b.before()
+		b.before = nil
+	}
+
+	return b.r.Read(p)
 }
 
 // A LINK REACHING THE LEDGER AFTER THE PROXY'S TOKEN IT CAME THROUGH EXPIRED
@@ -636,5 +840,27 @@ func TestAnUnlinkEndsWhatEverySessionOfThePersonRan(t *testing.T) {
 	case <-waiting:
 	case <-time.After(10 * time.Second):
 		t.Fatal("a request on another session of the person went on after the unlink")
+	}
+}
+
+// AN ORDINARY BROWSER SIGN-IN THROUGH AN ISSUER THAT LETS ITS PEOPLE LINK carries
+// the link its subject made, read with the session's write, and keeps seeing
+// the issuer's grant alone.
+func TestAnOrdinaryIssuerSignInCarriesTheLink(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.srv.opts.Issuers[0].LinkGitHub = true
+	first := r.signInOIDC()
+	if _, err := r.store.Link(t.Context(), NewLink{Issuer: "https://idp.example.com", Subject: "u-1",
+		GitHub: GitHubLink{ID: 1001, Login: "octocat"}, SessionID: r.sessionIDOf(first)}); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	second := r.signInOIDC()
+	who := whoIs(t, r.do(http.MethodGet, "/api/v1/who", second.send).Result())
+	if who["github"] != "octocat" || fmt.Sprint(who["repositories"]) != "[acme/infra]" {
+		t.Errorf("a later ordinary sign-in of the linked person is %v; want octocat, seeing the issuer's grant alone",
+			who)
 	}
 }

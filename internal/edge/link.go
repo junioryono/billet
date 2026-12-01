@@ -167,7 +167,7 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	g, csrf, _, refused := s.linkSession(r)
+	g, csrf, until, refused := s.linkSession(r)
 	if refused != nil {
 		refused.write(w, s.cookies)
 
@@ -175,6 +175,14 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.checkLinkMutation(r, g.Principal.SessionID, csrf); err != nil {
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, err.Error())
+
+		return
+	}
+
+	// AGAIN AFTER THE FORM WAS READ, which a slow body can stretch: no flow is begun
+	// for a grant that ended, or a proxy token that expired, meanwhile.
+	if !g.Holds() || (!until.IsZero() && !until.After(s.opts.Now())) {
+		refuseProxyToken.write(w, s.cookies)
 
 		return
 	}
@@ -285,7 +293,7 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 
 		return
 	case err != nil:
-		s.unconfirmed(r.Context(), w, p, err)
+		s.unconfirmed(r.Context(), w, g, err)
 
 		return
 	}
@@ -312,21 +320,30 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 // or ended their other sessions, and each is rebuilt from a row read after. The
 // browser's cookies go, and the person signs in again to a session whose row says
 // which.
-func (s *Server) unconfirmed(ctx context.Context, w http.ResponseWriter, p webauth.Principal, cause error) {
+func (s *Server) unconfirmed(ctx context.Context, w http.ResponseWriter, g *webauth.Grant, cause error) {
+	p := g.Principal
 	id := p.SessionID
 	s.opts.Log.Warn("a GitHub link could not be confirmed", "session", id, "error", cause)
-	s.bar(id, s.opts.Now().Add(s.opts.Lifetime))
+
+	// AT ONCE, BEFORE ANY WRITE IS TRIED: the session is barred for as long as its
+	// row could stand, and every grant of the person ends, with what it ran.
+	s.bar(id, g.ExpiresAt)
+	s.ended(id)
+	s.unlinked(p.Issuer, p.Subject)
 
 	// A BUDGET OF ITS OWN: the link's ran out, most likely, which is why its
-	// outcome is unknown, and the end must still be written.
+	// outcome is unknown. Until a write ordered behind the link's succeeds, none of
+	// the person's sessions is served: a row read beside the writer could be the
+	// one before a commit that lands later.
 	end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	if _, err := s.opts.Store.End(end, id, EndLinkUnconfirmed, ""); err != nil {
 		s.opts.Log.Warn("a session whose link could not be confirmed could not be ended", "session", id,
 			"error", err)
+		s.settle(id, p.Issuer, p.Subject) //nolint:contextcheck // the end is retried on the edge's own life, past the request that found the link unconfirmed
+	} else {
+		s.unlinked(p.Issuer, p.Subject)
 	}
-	s.ended(id)
-	s.unlinked(p.Issuer, p.Subject)
 
 	http.SetCookie(w, s.cookies.ClearSession())
 	http.SetCookie(w, s.cookies.ClearCSRF())
@@ -334,55 +351,13 @@ func (s *Server) unconfirmed(ctx context.Context, w http.ResponseWriter, p webau
 		"the link could not be confirmed just now; sign in again to see whether it was kept")
 }
 
-// unlinkSession is the standing session an unlink presents: a browser's, of a
-// person an issuer that allows linking signed in.
-//
-// UNLINKING GIVES AUTHORITY UP, so as for a sign-out, of the proxy's checks only
-// one holds: a token naming another person says the cookie is not this
-// requester's. A missing token, or an issuer that cannot be asked, does not keep
-// a person from ending what they hold, as could-not-tell never grants anything
-// and an unlink grants nothing.
-func (s *Server) unlinkSession(r *http.Request) (*Session, *refusal) {
-	if len(r.Header.Values("Authorization")) > 0 {
-		return nil, &refusal{http.StatusBadRequest, api.CodeBadRequest,
-			"a GitHub account is unlinked from a browser's session, never with a bearer token", false}
-	}
-
-	token, ok := s.cookies.SessionToken(r)
-	switch {
-	case !ok && s.cookies.SessionPresented(r):
-		return nil, refuseNoSession
-	case !ok:
-		return nil, refuseNoCredential
-	}
-
-	row, err := s.opts.Store.Read(r.Context(), token.Hash())
-	switch {
-	case errors.Is(err, ErrNoSession):
-		return nil, refuseNoSession
-	case err != nil:
-		s.opts.Log.Warn("a session could not be read", "error", err)
-
-		return nil, refuseUnavailable
-	case !row.standsAt(s.opts.Now()):
-		return nil, refuseNoSession
-	case row.Kind != webauth.KindOIDC:
-		return nil, &refusal{http.StatusForbidden, api.CodeForbidden,
-			"a GitHub person is themselves; only a person an issuer signed in has a GitHub account linked", false}
-	}
-	if issuer, ok := s.issuerNamed(row.Issuer); !ok || !issuer.LinkGitHub {
-		return nil, &refusal{http.StatusForbidden, api.CodeForbidden,
-			"the issuer that signed you in does not let its people link a GitHub account here", false}
-	}
-	if _, refused := s.holdsAssertion(r, &row); refused == refuseAnotherPerson {
-		return nil, refused
-	}
-
-	return &row, nil
-}
-
 // unlink removes the link of the person the request's session is, which ends
 // every session of theirs, this one included.
+//
+// HELD TO THE PROXY LIKE ANY REQUEST, unlike a sign-out: an unlink changes the
+// person's account in the ledger and reaches every session of theirs, so a
+// stolen cookie pair used past the proxy, or while the issuer cannot vouch for
+// the token, does not do it. A sign-out gives up one session alone.
 func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 	if !webauth.OriginIs(r, s.opts.Origin) {
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, webauth.ErrWrongOrigin.Error())
@@ -390,13 +365,14 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	row, refused := s.unlinkSession(r)
+	g, csrf, _, refused := s.linkSession(r)
 	if refused != nil {
 		refused.write(w, s.cookies)
 
 		return
 	}
-	if err := s.checkLinkMutation(r, row.ID, row.CSRFHash); err != nil {
+	row := g.Principal
+	if err := s.checkLinkMutation(r, row.SessionID, csrf); err != nil {
 		api.WriteError(w, http.StatusForbidden, api.CodeForbidden, err.Error())
 
 		return
@@ -405,15 +381,21 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	removed, _, err := s.opts.Store.Unlink(ctx, row.Issuer, row.Subject, row.ID)
+	removed, _, err := s.opts.Store.Unlink(ctx, row.Issuer, row.Subject, row.SessionID)
 	switch {
 	case errors.Is(err, ErrNoSession):
-		s.ended(row.ID)
+		s.ended(row.SessionID)
 		refuseNoSession.write(w, s.cookies)
 
 		return
 	case err != nil:
-		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable, "the link could not be removed; try again")
+		// THE OUTCOME IS NOT KNOWN: the removal may have committed, ending every
+		// session of the person, so what their grants run ends now, and each is
+		// rebuilt, or refused, from a row read after.
+		s.unlinked(row.Issuer, row.Subject)
+		s.opts.Log.Warn("a GitHub unlink could not be confirmed", "session", row.SessionID, "error", err)
+		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
+			"the removal could not be confirmed just now; reload to see whether the link is still there")
 
 		return
 	case !removed:

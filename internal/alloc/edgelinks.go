@@ -150,7 +150,13 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 	var superseded int64
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		// A DEADLINE ALREADY PAST WHEN THE WRITER IS REACHED refuses before anything is
+		// read, so a late request learns nothing, not even whether another identity
+		// holds the account; it is judged again, last, before the commit.
 		at := a.now()
+		if !l.NotAfter.IsZero() && !at.Before(l.NotAfter) {
+			return ErrLinkTooLate
+		}
 
 		holder, err := state.ReadQueries(tx).ReadEdgeGitHubLinkSubject(ctx, ledgerdb.ReadEdgeGitHubLinkSubjectParams{
 			Issuer: l.Issuer, GithubID: l.GitHubID,
@@ -202,11 +208,20 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 		}
 
 		// JUDGED INSIDE THE WRITER, LAST, before the commit, by a clock read after the
-		// one the writes were stamped with: a request whose proxy token expired while
-		// it waited for the writer, or while the writes ran, rolls them back, so no
-		// link is committed after its request stopped being vouched for.
-		if !l.NotAfter.IsZero() && !a.now().Before(l.NotAfter) {
+		// one the writes were stamped with: a request whose proxy token expired, or
+		// whose session expired, while the writes ran rolls them back, so no link is
+		// committed after its request stopped being vouched for, nor for a session
+		// that no longer stands.
+		last := a.now()
+		if !l.NotAfter.IsZero() && !last.Before(l.NotAfter) {
 			return ErrLinkTooLate
+		}
+		if _, err := state.ReadQueries(tx).ReadStandingIssuerSession(ctx, ledgerdb.ReadStandingIssuerSessionParams{
+			SessionID: l.SessionID, Issuer: l.Issuer, Subject: l.Subject, Now: ts(last),
+		}); errors.Is(err, sql.ErrNoRows) {
+			return ErrEdgeSessionNotFound
+		} else if err != nil {
+			return fmt.Errorf("alloc: read session %s again: %w", l.SessionID, err)
 		}
 
 		return nil

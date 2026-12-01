@@ -316,6 +316,9 @@ func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
 	if s.isBarred(row.ID, now) {
 		return nil, "", time.Time{}, refuseSignInAgain, false
 	}
+	if row.Kind == webauth.KindOIDC && s.isUnsettled(row.Issuer, row.Subject) {
+		return nil, "", time.Time{}, refuseUnavailable, false
+	}
 
 	l, ok, stale := s.liveFor(&row, gen)
 	switch {
@@ -427,6 +430,98 @@ func (s *Server) bar(id string, until time.Time) {
 	}
 	s.barred[id] = until
 }
+
+// isUnsettled says whether a link of unknown outcome left a person unsettled.
+func (s *Server) isUnsettled(issuer, subject string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.unsettled[subjectKey(issuer, subject)]
+}
+
+// settle tries, every settleEvery until it succeeds or the edge stops, the write
+// that orders a session's end behind a link whose outcome is unknown, keeping the
+// session's person unsettled meanwhile: once it succeeds, every row of theirs
+// read after says how the link went, and what was read before is invalidated.
+func (s *Server) settle(id, issuer, subject string) {
+	key := subjectKey(issuer, subject)
+
+	s.mu.Lock()
+	if s.unsettled == nil {
+		s.unsettled = make(map[string]bool)
+	}
+	already := s.unsettled[key]
+	s.unsettled[key] = true
+	every := s.settleEvery
+	s.mu.Unlock()
+	if already {
+		return
+	}
+
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+
+		for {
+			select {
+			case <-s.base.Done():
+				return
+			case <-t.C:
+			}
+
+			ctx, cancel := context.WithTimeout(s.base, 10*time.Second)
+			_, err := s.opts.Store.End(ctx, id, EndLinkUnconfirmed, "")
+			cancel()
+			if err != nil {
+				s.opts.Log.Warn("a session whose link could not be confirmed could still not be ended", "session",
+					id, "error", err)
+
+				continue
+			}
+
+			s.mu.Lock()
+			delete(s.unsettled, key)
+			s.mu.Unlock()
+			s.unlinked(issuer, subject)
+
+			return
+		}
+	}()
+}
+
+// sawEnd records, under s.mu, that this process observed session id's end, and
+// says whether it had already; the record is kept a while, and forgotten whole
+// if ends arrive faster than it can keep them, which only records one again.
+func (s *Server) sawEnd(id string) bool {
+	if _, ok := s.seen[id]; ok {
+		return true
+	}
+
+	now := s.opts.Now()
+	if s.seen == nil {
+		s.seen = make(map[string]time.Time)
+	}
+	if len(s.seen) >= endsSeenKept {
+		for k, t := range s.seen {
+			if now.Sub(t) > endsSeenFor {
+				delete(s.seen, k)
+			}
+		}
+		if len(s.seen) >= endsSeenKept {
+			s.seen = make(map[string]time.Time)
+		}
+	}
+	s.seen[id] = now
+
+	return false
+}
+
+// How many observed ends are kept, and for how long: well past the watch's
+// overlap, which sees an end again for 30 s after it.
+const (
+	endsSeenKept = 4096
+	endsSeenFor  = 10 * time.Minute
+)
 
 // isBarred says whether session id is barred at now.
 func (s *Server) isBarred(id string, now time.Time) bool {
@@ -774,16 +869,17 @@ func (s *Server) revoke(ctx context.Context, row *Session, by string) {
 }
 
 // drop ends the grant this process holds for a session that ended and forgets
-// it, recording an invalidation only when there was one to end: a request's
-// cleanup of a row it found ended, and the watch seeing again an end it already
-// saw, invalidate nothing.
+// it, recording an invalidation when there was a grant to end or this is the
+// first time this process sees the end (a request that read the row before it
+// then builds nothing from it): a request's cleanup of a row it found ended, and
+// the watch seeing again an end it already saw, invalidate nothing more.
 func (s *Server) drop(id string) {
 	s.mu.Lock()
 	l, ok := s.live[id]
-	if ok {
+	if first := !s.sawEnd(id); ok || first {
 		s.invalidate(id, "")
-		delete(s.live, id)
 	}
+	delete(s.live, id)
 	s.mu.Unlock()
 
 	if ok {
@@ -796,6 +892,7 @@ func (s *Server) drop(id string) {
 // request that read the session's row before the end builds nothing from it.
 func (s *Server) ended(id string) {
 	s.mu.Lock()
+	s.sawEnd(id)
 	s.invalidate(id, "")
 	l, ok := s.live[id]
 	delete(s.live, id)

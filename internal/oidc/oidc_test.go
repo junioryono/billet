@@ -296,6 +296,17 @@ func TestATokenWithAnEmptySubjectIsRefused(t *testing.T) {
 	if _, err := i.Verify(t.Context(), raw, now); !errors.Is(err, ErrRefused) || errors.Is(err, ErrUnavailable) {
 		t.Fatalf("a service token's empty subject: %v, want ErrRefused alone", err)
 	}
+
+	// THE LONGEST SUBJECT AN ISSUER MAY MAKE is 255 characters: one is accepted,
+	// one longer refused.
+	for n, want := range map[int]bool{255: true, 256: false} {
+		raw := sign(t, jwt.SigningMethodRS256, "r1", jwt.MapClaims{"iss": f.srv.URL, "aud": []string{"the-aud-tag"},
+			"sub": strings.Repeat("s", n), "exp": now.Add(time.Hour).Unix(), "iat": now.Unix()}, key)
+		_, err := i.Verify(t.Context(), raw, now)
+		if (err == nil) != want || (err != nil && !errors.Is(err, ErrRefused)) {
+			t.Errorf("a subject of %d characters: %v; want accepted %v", n, err, want)
+		}
+	}
 }
 
 // AN ISSUER IS TRUSTED UNDER THE ROOTS IT IS GIVEN, AND ONLY THOSE: the client

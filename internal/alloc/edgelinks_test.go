@@ -545,3 +545,60 @@ func TestALinkWhoseDeadlinePassesMidTransactionIsRolledBack(t *testing.T) {
 		t.Errorf("the session after the rolled-back link = %+v; want it untouched", s)
 	}
 }
+
+// A LATE LINK LEARNS NOTHING: one whose deadline passed before it reached the
+// writer is refused as too late even for an account another identity holds, so
+// a request no longer vouched for cannot ask who has linked what.
+func TestALateLinkLearnsNothing(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	for _, s := range []NewEdgeSession{issuerSessionFor(sessionA, accessIssuer, "s-1", now),
+		issuerSessionFor(sessionB, accessIssuer, "s-2", now)} {
+		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA}); err != nil {
+		t.Fatalf("LinkGitHub: %v", err)
+	}
+
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-2", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionB, NotAfter: now}); !errors.Is(err, ErrLinkTooLate) {
+		t.Errorf("a late link of an account another identity holds = %v; want ErrLinkTooLate", err)
+	}
+}
+
+// A SESSION THAT EXPIRES WHILE ITS LINK IS WRITTEN writes nothing: the session is
+// judged again, last, as the deadline is, though its proxy token still holds.
+func TestALinkWhoseSessionExpiresMidTransactionIsRolledBack(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	s := issuerSessionFor(sessionA, accessIssuer, "s-1", now)
+	s.ExpiresAt = now.Add(time.Minute)
+	if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+
+	asked := 0
+	a.now = func() time.Time {
+		asked++
+		if asked == 1 {
+			return now
+		}
+
+		return now.Add(2 * time.Minute)
+	}
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA, NotAfter: now.Add(time.Hour)}); !errors.Is(err,
+		ErrEdgeSessionNotFound) {
+		t.Fatalf("a link whose session expired mid-transaction = %v; want ErrEdgeSessionNotFound", err)
+	}
+
+	a.now = func() time.Time { return now }
+	if _, err := a.GitHubLink(t.Context(), accessIssuer, "s-1"); !errors.Is(err, ErrNoGitHubLink) {
+		t.Errorf("after the rolled-back link, the link = %v; want none", err)
+	}
+}

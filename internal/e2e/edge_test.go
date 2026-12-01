@@ -40,17 +40,18 @@ type signInGitHub struct {
 	srv   *httptest.Server
 	mu    sync.Mutex
 	repos []string
-	// challenge, when set, is the PKCE challenge the code was issued for: the
-	// exchange is refused unless its verifier answers it.
-	challenge string
+	// challenge and redirect, when set, are the PKCE challenge and the callback
+	// the code was issued for: the exchange is refused unless its verifier answers
+	// the one and it names the other.
+	challenge, redirect string
 }
 
-// issuedFor binds the code the stand-in hands out to a PKCE challenge, as
-// GitHub's authorisation does.
-func (g *signInGitHub) issuedFor(challenge string) {
+// issuedFor binds the code the stand-in hands out to a PKCE challenge and a
+// callback, as GitHub's authorisation does.
+func (g *signInGitHub) issuedFor(challenge, redirect string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.challenge = challenge
+	g.challenge, g.redirect = challenge, redirect
 }
 
 func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
@@ -65,10 +66,11 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 			return
 		}
 		g.mu.Lock()
-		challenge := g.challenge
+		challenge, redirect := g.challenge, g.redirect
 		g.mu.Unlock()
 		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
-		if challenge != "" && base64.RawURLEncoding.EncodeToString(sum[:]) != challenge {
+		if (challenge != "" && base64.RawURLEncoding.EncodeToString(sum[:]) != challenge) ||
+			(redirect != "" && r.PostForm.Get("redirect_uri") != redirect) {
 			w.WriteHeader(http.StatusBadRequest)
 			answerWith(w, []byte(`{"error":"invalid_grant"}`))
 			return

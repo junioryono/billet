@@ -74,6 +74,8 @@ type memStore struct {
 	linkAppliedErr error
 	// endErr, when set, is answered by every End.
 	endErr error
+	// unlinkAppliedErr, when set, is answered by an unlink after it was applied.
+	unlinkAppliedErr error
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -174,6 +176,10 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string) 
 			s.EndedAt = m.now()
 			ended++
 		}
+	}
+
+	if m.unlinkAppliedErr != nil {
+		return false, 0, m.unlinkAppliedErr
 	}
 
 	return true, ended, nil
@@ -533,6 +539,8 @@ type rig struct {
 	api    *whoAPI
 	srv    *Server
 	h      http.Handler
+	// browsers are the browsers a test recorded by their session's id.
+	browsers map[string]signedIn
 	// proxy, when set, is an identity-aware proxy's issuer the edge also trusts,
 	// "access", whose people may link GitHub and so whose cookie is never read;
 	// elsewhere is a second, whose grant covers nothing served; plain a third,
@@ -543,7 +551,7 @@ type rig struct {
 func newRig(t *testing.T, now func() time.Time) *rig {
 	t.Helper()
 
-	r := &rig{t: t, gh: &fakeGitHub{repos: []string{"acme/api", "globex/x"}},
+	r := &rig{t: t, browsers: map[string]signedIn{}, gh: &fakeGitHub{repos: []string{"acme/api", "globex/x"}},
 		issuer: &fakeIssuer{name: "https://idp.example.com", claims: oidc.Claims{Subject: "u-1", Name: "Ursula"}},
 		api:    newWhoAPI()}
 	if now == nil {
@@ -1591,7 +1599,7 @@ func TestARestartAsksAGitHubPersonToSignInAgain(t *testing.T) {
 	}
 
 	o := newRig(t, nil)
-	ob := o.signInOIDC(time.Hour)
+	ob := o.signInOIDC()
 	o.restart(t.Context(), o.clock.Now)
 	if rec := o.do(http.MethodGet, "/api/v1/x", ob.send); rec.Code != http.StatusOK ||
 		!strings.Contains(rec.Body.String(), `"acme/infra"`) {
@@ -1599,11 +1607,11 @@ func TestARestartAsksAGitHubPersonToSignInAgain(t *testing.T) {
 	}
 }
 
-func (r *rig) signInOIDC(tokenLife time.Duration) signedIn {
+func (r *rig) signInOIDC() signedIn {
 	r.t.Helper()
 
 	r.issuer.mu.Lock()
-	r.issuer.claims.Expiry = r.clock.Now().Add(tokenLife)
+	r.issuer.claims.Expiry = r.clock.Now().Add(time.Hour)
 	r.issuer.mu.Unlock()
 
 	start := r.do(http.MethodGet, "/auth/oidc/corp/start", nil)
@@ -1627,7 +1635,7 @@ func TestAnIssuersSessionEndsWithItsToken(t *testing.T) {
 	t.Parallel()
 
 	r := newRig(t, nil)
-	b := r.signInOIDC(time.Hour)
+	b := r.signInOIDC()
 	if s := r.store.only(); s.Kind != webauth.KindOIDC || s.Subject != "u-1" || s.Issuer != "https://idp.example.com" ||
 		!s.ExpiresAt.Equal(r.clock.Now().Add(time.Hour)) {
 		t.Errorf("session = %+v; want one ending with the token, in an hour", s)
