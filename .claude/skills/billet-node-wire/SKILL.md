@@ -33,7 +33,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Commands are a queue with a ten-minute timeout that starts when queued; launches, and on Firecracker from VersionDestroysBeside the destroys, run beside the loop.**
 - **Placement reads do not hold the shared plane mutex.**
 - **A stream is a connection a node dials back on a command's single-use token, and neither end of the wire reads it (ADR-032).**
-- **From wire 54 a node dials one relay channel after it registers, and the plane opens every stream on it; the node reaches only what it holds, and refuses by a closed code (#511).**
+- **From wire 55 a node dials one relay channel after it registers, and the plane opens every stream on it; the node reaches only what it holds, and refuses by a closed code (#511).**
 
 ### Listeners, enrollment and renewal: [references/listeners-and-enrollment.md](references/listeners-and-enrollment.md)
 

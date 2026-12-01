@@ -317,6 +317,22 @@ server:
   #   bedrock:
   #     region: us-west-2
 
+  # THE SSH GATEWAY: the user who triggered a job on a tier with debug.ssh reaches
+  # its VM with a key their GitHub account lists, `ssh -p 2222 <lease>@<address>`,
+  # which the job's log prints with the gateway's host key. A public listener on
+  # the controller, off unless set; nodes stay outbound-only. Who is let in is
+  # read from GitHub: the triggering user of the run attempt the job ran in, with
+  # write access to the repository now, never a fork's pull request. Open the
+  # port in the firewall. Absent host_key, one is made under identity_dir; name
+  # one file on every controller to keep it across a failover. See
+  # docs/operating/attaching.md and ADR-038.
+  #
+  # ssh_gateway:
+  #   listen: 0.0.0.0:2222
+  #   address: ci.example.com:2222
+  #   host_key: /etc/billet/ssh_host_ed25519_key
+  #   max_sessions: 32
+
   # Hard ceiling on what the allocator will hand out across every tier combined.
   # Capacity is escrowed before each scale-set listener advertises to GitHub, so
   # this is what stops concurrent tiers from collectively overcommitting the box.
@@ -562,6 +578,10 @@ node:
   #
   # A node whose file has NO server section (the ordinary multi-machine case)
   # gets its identity from its certificate instead.
+  #
+  # The node holds node.lock in this directory for its whole life, so two node
+  # processes on one state_dir are refused whatever lock_dir or HOME each was
+  # started with.
   state_dir: /var/lib/billet/node
 
   # Where this host takes the deployment lock, which stops two processes managing
@@ -1471,6 +1491,7 @@ tiers:
     # debug:
     #   attach: true                   # `billet jobs attach`; a trusted Linux Firecracker tier only
     #   hold_on_failure: 5m            # keep a failed job's VM for this long, at most 1h
+    #   ssh: true                      # its triggering user over server.ssh_gateway, with their GitHub key
 
   - label: billet-8vcpu-ubuntu-2404
     provider: firecracker

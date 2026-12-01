@@ -1,7 +1,9 @@
 package egress
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -43,8 +45,9 @@ type fakeNft struct {
 	// storageSet answers its storage_v4 set, which is absent when it is empty.
 	guardForward string
 	storageSet   string
-	// guardTable answers a listing of the guard's whole table, which is absent when it
-	// is empty, as nft answers for a missing table.
+	// guardTable answers a listing of the guard's whole table; "-" is a table that is not
+	// there, and empty composes one from guard, guardForward and storageSet
+	// (composedGuard).
 	guardTable string
 	guests     string
 	// routedGuests answers a listing of the routed table's guests map, when set.
@@ -70,6 +73,69 @@ const anEmptyMap = `{"nftables":[{"map":{"elem":[]}}]}`
 func newFakeNft() *fakeNft {
 	return &fakeNft{guard: `{"nftables":[{"rule":{"comment":"` + GuardRuleComment + `"}}]}`,
 		guests: anEmptyMap, jobs: anEmptyMap}
+}
+
+// composedGuard is a listing of the guard's whole table as nft 1.0.9 writes one: the
+// table, its input and forward chains each of type filter on its own hook, as the role
+// writes them, each chain's rules from its answer (guard, or guardForward for forward)
+// named with their chain, and the set from storageSet when there is one.
+func (f *fakeNft) composedGuard() ([]byte, error) {
+	entries := []json.RawMessage{json.RawMessage(`{"table":{"family":"inet","name":"billet_guard","handle":3}}`)}
+
+	for _, chain := range []string{"input", "forward"} {
+		entries = append(entries, json.RawMessage(`{"chain":{"family":"inet","table":"billet_guard","name":"`+
+			chain+`","type":"filter","hook":"`+chain+`","prio":0,"policy":"accept"}}`))
+	}
+
+	for _, c := range []struct{ chain, listing string }{
+		{"input", f.guard}, {"forward", cmp.Or(f.guardForward, f.guard)},
+	} {
+		var doc nftDocument
+		if err := json.Unmarshal([]byte(c.listing), &doc); err != nil {
+			return nil, err
+		}
+
+		for _, entry := range doc.Nftables {
+			raw, ok := entry["rule"]
+			if !ok {
+				continue
+			}
+
+			var rule map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &rule); err != nil {
+				return nil, err
+			}
+
+			rule["chain"] = json.RawMessage(strconv.Quote(c.chain))
+
+			named, err := json.Marshal(map[string]any{"rule": rule})
+			if err != nil {
+				return nil, err
+			}
+
+			entries = append(entries, named)
+		}
+	}
+
+	if f.storageSet != "" {
+		var doc nftDocument
+		if err := json.Unmarshal([]byte(f.storageSet), &doc); err != nil {
+			return nil, err
+		}
+
+		for _, entry := range doc.Nftables {
+			if raw, ok := entry["set"]; ok {
+				set, err := json.Marshal(map[string]json.RawMessage{"set": raw})
+				if err != nil {
+					return nil, err
+				}
+
+				entries = append(entries, set)
+			}
+		}
+	}
+
+	return json.Marshal(map[string]any{"nftables": entries})
 }
 
 func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte, error) {
@@ -102,12 +168,12 @@ func (f *fakeNft) run(_ context.Context, script string, args ...string) ([]byte,
 		return []byte(f.guardForward), nil
 	case strings.Contains(call, "chain inet billet_guard input"), strings.Contains(call, "chain inet billet_guard forward"):
 		return []byte(f.guard), nil
-	case strings.Contains(call, "list table inet billet_guard"):
-		if f.guardTable == "" {
-			return nil, errors.New("Error: No such file or directory")
-		}
-
+	case strings.Contains(call, "list table inet billet_guard") && f.guardTable == "-":
+		return nil, errors.New("Error: No such file or directory")
+	case strings.Contains(call, "list table inet billet_guard") && f.guardTable != "":
 		return []byte(f.guardTable), nil
+	case strings.Contains(call, "list table inet billet_guard"):
+		return f.composedGuard()
 	case strings.Contains(call, "set inet billet_guard storage_v4"):
 		if f.storageSet == "" {
 			return nil, errors.New("Error: No such file or directory")

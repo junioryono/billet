@@ -1,5 +1,5 @@
 // Package mux carries many streams over one connection: the relay channel a node
-// dials to its control plane (#511, ADR-038), on which the plane opens a stream to a
+// dials to its control plane (#511, ADR-039), on which the plane opens a stream to a
 // guest's terminal or a workspace's preview port without asking the node over the
 // long-poll for each one.
 //

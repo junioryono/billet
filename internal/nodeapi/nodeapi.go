@@ -23,6 +23,7 @@ package nodeapi
 import (
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/lease"
@@ -185,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 54
+	Version = 55
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -709,12 +710,21 @@ const (
 	// (alloc.DockerVerifiedWireVersion, which a test holds equal), and such a tier is
 	// refused to one at dispatch and again at delivery. MinVersion does not move.
 	VersionDockerVerified = 53
+	// VersionSSHAttach is the version from which a launch's tier may name where its
+	// job's triggering user reaches the VM over SSH (TierSpec.SSH), which the job's log
+	// prints (#744, ADR-038).
+	//
+	// REPORTED, NOT REFUSED, and CHECKED WHERE IT IS SENT: the plane sends it only to a
+	// node at this version, and an older node, which would ignore it anyway, starts a guest
+	// whose log names the operator's way in and not the user's. The gateway works the same
+	// either way; only the line in the log is missing. MinVersion does not move.
+	VersionSSHAttach = 54
 
 	// VersionRelayChannel is the version from which a node dials a relay channel
 	// (POST /v1/nodes/{node}/channels/{class}, upgraded to ChannelProtocol) after it
 	// registers, on which the plane opens a stream to a guest with no command for each
 	// one (StreamOpen, internal/relay/mux): a job's terminal, a workspace's terminal or
-	// a workspace's preview port (#511, ADR-017 "Access").
+	// a workspace's preview port (#511, ADR-039).
 	//
 	// A FEATURE AN OLDER PEER CANNOT OFFER, reported rather than refused. GATED BY THE
 	// NODE, which dials only at this version, because an older plane answers the route
@@ -722,7 +732,7 @@ const (
 	// channel, so a job's terminal goes on through CommandAttach and a workspace's
 	// terminal and previews answer that they are not offered. Nothing is added to any
 	// body the older peers exchange. MinVersion does not move.
-	VersionRelayChannel = 54
+	VersionRelayChannel = 55
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -1250,6 +1260,52 @@ type TierSpec struct {
 	// Egress is the tier's allowlist, nil for an open tier (VersionEgress). A node
 	// that cannot apply it refuses the launch.
 	Egress *config.TierEgress `json:"egress,omitempty"`
+	// SSH is where the job's triggering user reaches its VM, as the job's log prints it,
+	// nil for a tier that does not let them (VersionSSHAttach). The plane fills it in
+	// from its gateway; TierSpecOf leaves it nil.
+	SSH *SSHAttachSpec `json:"ssh,omitempty"`
+}
+
+// SSHAttachSpec is the SSH gateway a job's triggering user dials, as the job's log prints
+// it: the host and port, and the gateway's host key by its SHA256 fingerprint, which the
+// user checks the key their client is shown against.
+type SSHAttachSpec struct {
+	Host    string `json:"host"`
+	Port    int    `json:"port"`
+	HostKey string `json:"host_key"`
+}
+
+// Valid reports whether the spec is one a guest may be given: a host of a name's or an
+// address's characters, a port, and an OpenSSH SHA256 fingerprint. Each lands in the
+// guest's metadata and a line of its log, so nothing else is passed on.
+func (s *SSHAttachSpec) Valid() bool {
+	if s == nil || s.Port < 1 || s.Port > 65535 || s.Host == "" || len(s.Host) > 253 {
+		return false
+	}
+
+	for _, c := range []byte(s.Host) {
+		if !alphanumeric(c) && c != '.' && c != '-' && c != ':' {
+			return false
+		}
+	}
+
+	key, ok := strings.CutPrefix(s.HostKey, "SHA256:")
+	if !ok || len(key) != 43 {
+		return false
+	}
+
+	for _, c := range []byte(key) {
+		if !alphanumeric(c) && c != '+' && c != '/' {
+			return false
+		}
+	}
+
+	return true
+}
+
+// alphanumeric reports whether c is an ASCII letter or digit.
+func alphanumeric(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // TierSpecOf renders the parts of a tier that travel to the selected provider's

@@ -186,6 +186,10 @@ type Spec struct {
 	// it. A backend whose guest is never told ignores both: config refuses the tier first.
 	GuestAttach bool
 	GuestHold   string
+	// GuestSSH is where the job's triggering user reaches the VM over SSH, as the job's
+	// log prints it, nil for a tier that does not let them (#744). Meaningful only with
+	// GuestAttach.
+	GuestSSH *GuestSSH
 	// ActionsProxy and NpmProxy opt this guest into the node's interception of
 	// the Actions results origin and of the npm registry (ADR-020), each through
 	// the same authenticated tunnel, and ActionsCAPEM is the authority the guest
@@ -342,6 +346,14 @@ type StagedCredentialReaper interface {
 // is purged here is storage no job can reach.
 type TrashPurger interface {
 	PurgeDiscarded(ctx context.Context) (int, error)
+}
+
+// GuestSSH is an SSH gateway as a job's log prints it: the host and port a user dials, and
+// the host key's SHA256 fingerprint.
+type GuestSSH struct {
+	Host    string
+	Port    int
+	HostKey string
 }
 
 // InstanceName is billet's handle for the compute backing a lease.

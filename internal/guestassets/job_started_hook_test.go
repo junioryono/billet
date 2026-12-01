@@ -65,6 +65,34 @@ func TestTheJobStartedHookSaysTheHold(t *testing.T) {
 	}
 }
 
+// AND THE TRIGGERING USER'S WAY IN, only with all three of host, port and host key (#744), an IPv6
+// host unbracketed since OpenSSH resolves brackets in user@[host] as part of the name, and the
+// operator's line still there.
+func TestTheJobStartedHookSaysTheTriggeringUsersWayIn(t *testing.T) {
+	t.Parallel()
+
+	const key = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+
+	out, status := runJobStartedHook(t, "RUNNER_NAME=billet-0123abcd", "BILLET_ATTACH_SSH_HOST=ci.example.com",
+		"BILLET_ATTACH_SSH_PORT=2222", "BILLET_ATTACH_SSH_HOST_KEY="+key)
+	if status != 0 || !strings.Contains(out, ": ssh -p 2222 0123abcd@ci.example.com\n") ||
+		!strings.Contains(out, "host key is "+key+"\n") || !strings.Contains(out, "billet jobs attach 0123abcd\n") {
+		t.Errorf("status %d, log %q", status, out)
+	}
+
+	out, _ = runJobStartedHook(t, "RUNNER_NAME=billet-0123abcd", "BILLET_ATTACH_SSH_HOST=2001:db8::1",
+		"BILLET_ATTACH_SSH_PORT=2222", "BILLET_ATTACH_SSH_HOST_KEY="+key)
+	if !strings.Contains(out, ": ssh -p 2222 0123abcd@2001:db8::1\n") {
+		t.Errorf("an IPv6 gateway's command is %q", out)
+	}
+
+	out, _ = runJobStartedHook(t, "RUNNER_NAME=billet-0123abcd", "BILLET_ATTACH_SSH_HOST=ci.example.com",
+		"BILLET_ATTACH_SSH_PORT=2222")
+	if strings.Contains(out, "ssh -p") {
+		t.Errorf("a command with no host key to check it by was printed: %q", out)
+	}
+}
+
 // IT STANDS IN FRONT OF THE HOOK IT REPLACED: that one still runs, its status is the answer, as it
 // was before, and this one adds no failure of its own.
 func TestTheJobStartedHookRunsTheOneBehindIt(t *testing.T) {

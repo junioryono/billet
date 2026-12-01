@@ -1,6 +1,6 @@
-# ADR-038: A relay channel the node dials, and a preview edge in front of it
+# ADR-039: A relay channel the node dials, and a preview edge in front of it
 
-Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in three parts. The relay channel (wire 54) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge and the OAuth callback broker with attach over the edge follow, each in a pull request of its own, and each part's paragraphs below say whether it is built.
+Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in three parts. The relay channel (wire 55) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge and the OAuth callback broker with attach over the edge follow, each in a pull request of its own, and each part's paragraphs below say whether it is built.
 
 ## Context
 
@@ -13,7 +13,7 @@ That shape does not carry a preview. A page is dozens of requests, each a connec
 ### The relay channel (built)
 
 **The node dials one channel, and the plane opens streams on it.**
-- After each accepted registration at wire 54 or later, a node dials `POST /v1/nodes/{node}/channels/interactive` on its own identity, with `Upgrade: billet-channel`, and keeps it for as long as that registration stands. When the channel drops, the node dials again: at once, then with backoff to 30 s while dials fail.
+- After each accepted registration at wire 55 or later, a node dials `POST /v1/nodes/{node}/channels/interactive` on its own identity, with `Upgrade: billet-channel`, and keeps it for as long as that registration stands. When the channel drops, the node dials again: at once, then with backoff to 30 s while dials fail.
 - The plane takes the connection and opens streams on it. No command is sent through the long-poll for any of them, and no connection is made per stream.
 - The node never opens a stream. A registration proves who a node is, and only what the plane asks proves what the node may do; an open is that asking.
 
@@ -45,7 +45,7 @@ The vocabulary is closed. A kind the node does not know is refused by its own co
 **Classes are connections of their own.** The `interactive` class carries terminals and previews. A `bulk` class is reserved for streams of megabits each (#1010's screens), so that they never sit in front of a person's keystrokes or share a connection with commands.
 
 **Compatibility.** The channel is reported, not refused, and nothing is added to any body older peers exchange:
-- A node below 54 dials none. A job's terminal there still goes by `CommandAttach`, and a workspace's terminal or preview answers that it is not offered.
+- A node below 55 dials none. A job's terminal there still goes by `CommandAttach`, and a workspace's terminal or preview answers that it is not offered.
 - An older plane answers the route with a bare 404, so a node dials only at the version it negotiated.
 
 ### The preview edge (proposed)
