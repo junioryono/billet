@@ -240,6 +240,15 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		t.Fatalf("a helper linked to a program, or /lib linked to /usr/lib, failed the gate:\n%s", out)
 	}
 
+	// MASKS, AS THE BUILD WRITES THEM: a unit and a udev rule linked to /dev/null, which the
+	// image carries no node for until the gate makes one, pass.
+	masked := browserRoot{unit: built, passwd: browserAccount,
+		links: map[string]string{"etc/systemd/system/getty@tty1.service": "/dev/null",
+			"etc/systemd/system/serial-getty@ttyS0.service": "/dev/null", "etc/udev/rules.d/80-net-setup-link.rules": "/dev/null"}}
+	if failed, out := runBrowserCheck(t, masked); failed {
+		t.Fatalf("units and rules masked to /dev/null failed the gate:\n%s", out)
+	}
+
 	// A UNIT THAT ONLY ORDERS ITSELF AFTER THE ENGINE STARTS NOTHING, and passes.
 	ordered := browserRoot{unit: built, passwd: browserAccount,
 		files: map[string]string{"etc/systemd/system/other.service": "[Unit]\nAfter=billet-guest-browser.service\n"}}
@@ -376,6 +385,17 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 			files: map[string]string{"opt/tools/gen": "\x7fELF\x00\x00binary"},
 			links: map[string]string{"usr/lib/systemd/system-generators/gen": "/opt/tools/gen"},
 			modes: map[string]os.FileMode{"opt/tools": 0o777}},
+		"a unit linked into shared memory": {unit: built, passwd: browserAccount,
+			links: map[string]string{"etc/systemd/system/x.service": "/dev/shm/x.service"}},
+		"a unit linked into /run": {unit: built, passwd: browserAccount,
+			links: map[string]string{"etc/systemd/system/x.service": "/run/x.service"}},
+		"a drop-in linked into /tmp through /var/tmp's parent": {unit: built, passwd: browserAccount,
+			links: map[string]string{"etc/systemd/system/x.service.d/y.conf": "../../../../tmp/y.conf"}},
+		"a unit whose name holds a newline": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x\n.service": "[Unit]\nDescription=x\n"}},
+		"a link whose target ends in a newline": {unit: built, passwd: browserAccount,
+			files: map[string]string{"opt/y.service": "[Unit]\nDescription=y\n"},
+			links: map[string]string{"etc/systemd/system/y.service": "/opt/y.service\n"}},
 		"a .wants directory another account may write": {unit: built, passwd: browserAccount,
 			modes: map[string]os.FileMode{"etc/systemd/system/multi-user.target.wants": 0o777}},
 		"a device unit that wants the engine": {unit: built, passwd: browserAccount,

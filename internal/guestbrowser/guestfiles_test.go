@@ -465,3 +465,39 @@ func TestTheFontDigestChangesWithWhoMayReadAFont(t *testing.T) {
 		t.Error("a font the account can no longer read left the digest as it was")
 	}
 }
+
+// A PATH IS RESOLVED AS THE KERNEL RESOLVES IT: only a directory is followed by a name, a
+// "." or a trailing "/", and every name passed through is a step, links among them.
+func TestWalkPathResolvesAsTheKernelDoes(t *testing.T) {
+	t.Parallel()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink("file", filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, steps, err := walkPath(filepath.Join(dir, "link"))
+	if err != nil || resolved != file {
+		t.Fatalf("walkPath through a link = %q, %v; want %q", resolved, err, file)
+	}
+
+	if last := steps[len(steps)-1]; last.path != file || len(steps) < 3 ||
+		steps[len(steps)-2].path != filepath.Join(dir, "link") {
+		t.Errorf("the steps end %v; want the link, then the file", steps[len(steps)-2:])
+	}
+
+	for _, path := range []string{file + "/", file + "/.", file + "/x", filepath.Join(dir, "link") + "/"} {
+		if _, _, err := walkPath(path); !errors.Is(err, syscall.ENOTDIR) {
+			t.Errorf("walkPath(%q) = %v; want ENOTDIR", path, err)
+		}
+	}
+}

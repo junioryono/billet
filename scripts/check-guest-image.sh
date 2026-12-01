@@ -407,8 +407,13 @@ resolve_in_image() {
 		if [ -L "$root$out/$comp" ]; then
 			hops=$((hops + 1))
 			[ "$hops" -le 40 ] || return 1
-			link=$(readlink "$root$out/$comp") || return 1
+			link=$(readlink "$root$out/$comp" && printf x) || return 1
+			link=${link%x}
+			link=${link%$'\n'}
 			[ -n "$link" ] || return 1
+			case "$link" in
+			*$'\n'*) return 1 ;;
+			esac
 			case "$link" in
 			/*) out="" ;;
 			esac
@@ -553,6 +558,17 @@ check_browser_engine() {
 		*" $d "*) continue ;;
 		esac
 		seen+="$d "
+		# NO NAME HOLDING A NEWLINE, which every list here would split into two names, and
+		# so read a different file from the one systemd reads.
+		if ! wanted=$(find "$d" \( -name "*"$'\n'"*" -o -lname "*"$'\n'"*" \) -print -quit); then
+			fail "could not read what systemd starts"
+			return 0
+		fi
+		if [ -n "$wanted" ]; then
+			fail "a name or a link's target under ${d#"$root"} holds a newline; the gate cannot read it as
+        systemd does"
+			return 0
+		fi
 		if ! wanted=$(find "$d" -type l -print); then
 			fail "could not read what systemd starts"
 			return 0
@@ -573,6 +589,15 @@ check_browser_engine() {
 			/etc/systemd/system/billet-guest-browser.service | /etc/systemd/system)
 				fail "the link ${link#"$root"} leads to the engine's unit, or to where it is; a golden
         could start a browser before its capture"
+				return 0
+				;;
+			# A MASK, the one link into /dev systemd and udev mean: nothing is started.
+			/dev/null) ;;
+			# NOR INTO WHAT A BOOTED GUEST MOUNTS OVER THE IMAGE, which the image cannot show
+			# and another account may write once it is mounted (/dev/shm, /run/user, /tmp).
+			/dev | /dev/* | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /tmp | /tmp/* | /var/tmp | /var/tmp/*)
+				fail "the link ${link#"$root"} leads into $resolved, which a booted guest mounts and
+        another account may write"
 				return 0
 				;;
 			esac
@@ -607,8 +632,8 @@ check_browser_engine() {
 	# leads to, and that, whatever its name, a helper program among them. Each is judged
 	# alone, not what is under it.
 	if [ -z "$wanted" ] && [ "${#traversed[@]}" -gt 0 ] &&
-		! wanted=$(find "${traversed[@]}" -maxdepth 0 \( ! -uid "$owner" -o \( ! -type l \( -perm -020 -o \
-			-perm -002 \) \) \) -print); then
+		! wanted=$(find "${traversed[@]}" -maxdepth 0 ! \( -path "$root/dev/null" -type c \) \( ! -uid "$owner" -o \
+			\( ! -type l \( -perm -020 -o -perm -002 \) \) \) -print); then
 		fail "could not read who may change what systemd starts"
 		return 0
 	fi

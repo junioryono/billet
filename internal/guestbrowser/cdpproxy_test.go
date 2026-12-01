@@ -517,42 +517,79 @@ func TestARequestThatStallsInItsBodyIsEnded(t *testing.T) {
 	}
 }
 
-// A CLIENT THAT STOPS READING IS GIVEN UP ON: a write to it ends within the bound, so its
-// connection, and the slot it holds, end with it. Not parallel, as it shortens the bound.
+// A CLIENT THAT STOPS READING IS GIVEN UP ON: behind a real upgrade through serveCDP,
+// with Chrome's side writing without end, the proxy's write to it ends within the bound
+// and the proxy closes the connection itself, which is what gives its slot back. Not
+// parallel, as it shortens the bound.
 func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 	defer func(was time.Duration) { clientWriteBound = was }(clientWriteBound)
 
-	clientWriteBound = 200 * time.Millisecond
+	clientWriteBound = 300 * time.Millisecond
 
-	client, guest := net.Pipe()
-	defer client.Close()
-
-	freed := make(chan struct{})
-	c := &slotConn{Conn: guest, free: func() { close(freed) }}
-
-	written := make(chan error, 1)
-
-	go func() {
-		_, err := c.Write([]byte("output nobody reads"))
-		written <- err
-	}()
-
-	select {
-	case err := <-written:
-		if !isTimeout(err) {
-			t.Errorf("a write nobody read ended with %v, want its deadline", err)
+	flood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("a write to a client that does not read never ended")
-	}
+		defer conn.Close()
 
-	if err := c.Close(); err != nil {
+		if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+			return
+		}
+
+		if rw.Flush() != nil {
+			return
+		}
+
+		chunk := make([]byte, 64<<10)
+
+		for {
+			if _, err := conn.Write(chunk); err != nil {
+				return
+			}
+		}
+	}))
+	defer flood.Close()
+
+	_, port, err := net.SplitHostPort(flood.Listener.Addr().String())
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	select {
-	case <-freed:
-	default:
-		t.Error("the slot was not given back")
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	l := listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+
+	go func() {
+		served <- serveCDP(ctx, l, func() (endpoint, bool) {
+			return endpoint{port: n, path: testBrowserPath, launch: testLaunch}, true
+		}, quiet())
+	}()
+
+	defer func() {
+		cancel()
+		<-served
+	}()
+
+	code, br, conn := request(t, l.Addr().String(), upgrade("/devtools/browser", ""))
+	if code != http.StatusSwitchingProtocols {
+		t.Fatalf("the upgrade was answered %d", code)
+	}
+
+	// THE CLIENT READS NOTHING for well past the bound, then drains what was buffered: the
+	// proxy must have ended the connection, so the drain ends.
+	time.Sleep(10 * clientWriteBound)
+
+	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.Copy(io.Discard, br); err != nil {
+		t.Errorf("the stalled client's connection was never ended by the proxy: %v", err)
 	}
 }

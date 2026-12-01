@@ -103,12 +103,18 @@ func walkPath(path string) (string, []pathStep, error) {
 	}
 
 	steps := []pathStep{{"/", info}}
-	resolved, links := "/", 0
+	resolved, links, dir := "/", 0, true
 	rest := strings.Split(path, "/")
 
 	for len(rest) > 0 {
 		name := rest[0]
 		rest = rest[1:]
+
+		// ONLY A DIRECTORY IS FOLLOWED BY A NAME, a ".", a ".." or a trailing "/", as the
+		// kernel holds it: a program named "chrome/" is no program.
+		if !dir {
+			return "", nil, syscall.ENOTDIR
+		}
 
 		switch name {
 		case "", ".":
@@ -129,7 +135,7 @@ func walkPath(path string) (string, []pathStep, error) {
 		steps = append(steps, pathStep{next, info})
 
 		if info.Mode()&fs.ModeSymlink == 0 {
-			resolved = next
+			resolved, dir = next, info.IsDir()
 
 			continue
 		}
@@ -386,7 +392,12 @@ func FontDigest(dirs []string) (string, error) {
 			}
 
 			if st, ok := info.Sys().(*syscall.Stat_t); ok {
-				fmt.Fprintf(h, "mode %q %o %d %d\n", path, info.Mode(), st.Uid, st.Gid)
+				acl, err := accessList(path, info)
+				if err != nil {
+					return err
+				}
+
+				fmt.Fprintf(h, "mode %q %o %d %d %x\n", path, info.Mode(), st.Uid, st.Gid, acl)
 			}
 
 			switch {
@@ -466,7 +477,13 @@ func linkDigest(path string, dirs []string) (string, error) {
 
 		return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 	}):
-		return "dir", nil
+		// WHAT IT LEADS TO IS READ BY THE WALK; HOW IT IS REACHED, here.
+		path, err := reach(path)
+		if err != nil {
+			return "", err
+		}
+
+		return "dir" + path, nil
 	default:
 		return "", errors.New("guestbrowser: a font link leads where the digest does not read")
 	}

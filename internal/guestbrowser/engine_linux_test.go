@@ -441,7 +441,7 @@ func runningBrowser(t *testing.T, launch, dir string) *browser {
 		exited: make(chan struct{}), reaped: make(chan struct{}), attached: map[string]string{},
 		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
 
-	exited, lost := child(cmd)
+	exited, lost, _ := child(cmd)
 	b.lost = lost
 
 	go func() {
@@ -1079,25 +1079,7 @@ func TestAPolicyFileAnAccessListLetsTheAccountReadIsJudged(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// user::rw-, user:<account>:r--, group::---, mask::r--, other::---, as the kernel's
-	// system.posix_acl_access holds it: version 2, then tag, permission and id each.
-	acl := binary.LittleEndian.AppendUint32(nil, 2)
-	for _, e := range []struct {
-		tag, perm uint16
-		id        uint32
-	}{{0x01, 6, 0xffffffff}, {0x02, 4, browserAccountID}, {0x04, 0, 0xffffffff}, {0x10, 4, 0xffffffff}, {0x20, 0, 0xffffffff}} {
-		acl = binary.LittleEndian.AppendUint16(acl, e.tag)
-		acl = binary.LittleEndian.AppendUint16(acl, e.perm)
-		acl = binary.LittleEndian.AppendUint32(acl, e.id)
-	}
-
-	if err := unix.Setxattr(other, "system.posix_acl_access", acl, 0); err != nil {
-		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
-			t.Skip("this file system keeps no access lists")
-		}
-
-		t.Fatal(err)
-	}
+	grantRead(t, other, browserAccountID)
 
 	if err := installPolicy(dir, uint32(os.Getuid()), browserAccountID, browserAccountID); err == nil {
 		t.Error("a policy file an access list lets the account read was skipped as unreadable")
@@ -1160,12 +1142,16 @@ func TestALostWatchIsAnsweredByOneWaitOnTheProcess(t *testing.T) {
 }
 
 // A FRAME CHROME WROTE BEFORE A COMMIT IS STAMPED WITH THE LAST DOCUMENT AS IT IS READ:
-// handled after the commit, it is dropped, never counted as showing the new document.
+// the engine's own events loop, reaching it after the commit, hands the hub that stamp,
+// and the frame is acknowledged and never counted as showing the new document. A frame
+// written after the commit shows it.
 func TestAFrameReadBeforeACommitNeverShowsTheNewDocument(t *testing.T) {
 	f := newFakeChrome(t)
+	caller := &fakeCaller{}
 
-	b := &browser{cdp: f.conn, hub: newHub(&fakeCaller{}, quiet()), attached: map[string]string{},
-		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
+	b := &browser{cdp: f.conn, hub: newHub(caller, quiet()), attached: map[string]string{},
+		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{},
+		order: map[string]uint64{}}
 	b.hub.addPage("S1", "T1", "https://a.example/", "")
 	b.watchCommits()
 
@@ -1178,6 +1164,16 @@ func TestAFrameReadBeforeACommitNeverShowsTheNewDocument(t *testing.T) {
 		t.Fatal("no viewer joined")
 	}
 
+	waitUntil := func(what string, cond func() bool) {
+		t.Helper()
+
+		for deadline := time.Now().Add(10 * time.Second); !cond(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+
 	shown := func() bool {
 		b.hub.mu.Lock()
 		defer b.hub.mu.Unlock()
@@ -1187,48 +1183,33 @@ func TestAFrameReadBeforeACommitNeverShowsTheNewDocument(t *testing.T) {
 		return ok && p.shown
 	}
 
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+	waitUntil("the page was never cast", func() bool {
 		b.hub.mu.Lock()
-		casting := b.hub.casting
-		b.hub.mu.Unlock()
+		defer b.hub.mu.Unlock()
 
-		if casting == "S1" {
-			break
-		}
-
-		if time.Now().After(deadline) {
-			t.Fatal("the page was never cast")
-		}
-	}
+		return b.hub.casting == "S1"
+	})
 
 	before := b.hub.docOf("S1")
+	frame := `{"method":"Page.screencastFrame","sessionId":"S1","params":{"data":"cGl4ZWxz","sessionId":%d,"metadata":{}}}`
 
-	f.write(t, `{"method":"Page.screencastFrame","sessionId":"S1","params":{"data":"cGl4ZWxz","sessionId":1,"metadata":{}}}`)
+	// BOTH ARE READ BEFORE ANYTHING HANDLES EITHER: no events loop runs yet.
+	f.write(t, fmt.Sprintf(frame, 1))
 	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://b.example/"}}}`)
+	waitUntil("the commit was not taken as it was read", func() bool { return b.hub.docOf("S1") != before })
 
-	var frame cdpEvent
+	go NewEngine(Config{}).events(ctx, b)
 
-	select {
-	case frame = <-f.conn.Events():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the frame was not read")
-	}
-
-	for deadline := time.Now().Add(10 * time.Second); b.hub.docOf("S1") == before; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the commit was not taken as it was read")
-		}
-	}
-
-	if frame.Method != "Page.screencastFrame" || frame.Doc != before {
-		t.Fatalf("the frame was read as %s stamped %d, want the screencast frame stamped %d", frame.Method, frame.Doc, before)
-	}
-
-	b.hub.onFrame(ctx, frame.Session, frame.Params, frame.Doc)
+	waitUntil("the frame read before the commit was never acknowledged", func() bool {
+		return len(caller.of("Page.screencastFrameAck")) >= 1
+	})
 
 	if shown() {
-		t.Error("a frame read before the commit showed the new document")
+		t.Fatal("a frame read before the commit showed the new document")
 	}
+
+	f.write(t, fmt.Sprintf(frame, 2))
+	waitUntil("a frame of the new document did not show it", shown)
 }
 
 // A PROGRAM REACHED THROUGH A DIRECTORY ANOTHER ACCOUNT MAY WRITE IS REFUSED: whoever may
@@ -1323,5 +1304,141 @@ func TestACleanExitWhoseWatchWasLostIsClean(t *testing.T) {
 	case <-b.reaped:
 	default:
 		t.Error("the launch was not told its Chrome was reaped")
+	}
+}
+
+// A CHROME THAT WILL NOT EXIT, ITS WATCH LOST, IS STILL KILLED: a reap kills it through its
+// handle before it joins the wait on it, and a stop asked again finds it reaped.
+func TestAChromeWhoseWatchWasLostIsKilledByAReap(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.CommandContext(t.Context(), "sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	lost := new(atomic.Bool)
+	lost.Store(true)
+
+	b := &browser{chrome: cmd, exited: make(chan struct{}), lost: lost, reaped: make(chan struct{})}
+
+	if chromeExited(b, 200*time.Millisecond) {
+		t.Fatal("a Chrome still running was taken for one that exited")
+	}
+
+	//nolint:errcheck // the wait's error is the kill's
+	if reaped, _ := reapChrome(b); !reaped {
+		t.Error("a Chrome whose watch was lost was not killed and reaped")
+	}
+
+	if cmd.ProcessState == nil {
+		t.Error("the process was not reaped")
+	}
+}
+
+// A CHROME THAT EXITS BY ITSELF, ITS WATCH LOST, IS TOLD AS EXITED: the wait on its handle
+// answers for the watch, and the launch's exit is closed.
+func TestAChromeThatExitsAfterItsWatchWasLostIsToldExited(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.CommandContext(t.Context(), "true")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &browser{chrome: cmd, exited: make(chan struct{}), reaped: make(chan struct{})}
+	watchLost := make(chan struct{})
+	close(watchLost)
+
+	go b.observe(make(chan struct{}), watchLost)
+
+	if !within(b.exited, 10*time.Second) {
+		t.Fatal("a Chrome that exited after its watch was lost was never told as exited")
+	}
+
+	if reaped, err := b.chromeWait.result(); !reaped || err != nil {
+		t.Errorf("the wait on its handle found %v, %v; want reaped cleanly", reaped, err)
+	}
+}
+
+// grantRead gives the account uid read of path by an access list: user::rw-,
+// user:<uid>:r--, group::---, mask::r--, other::---, as the kernel's
+// system.posix_acl_access holds it (version 2, then tag, permission and id each). A file
+// system that keeps none skips the test.
+func grantRead(t *testing.T, path string, uid uint32) {
+	t.Helper()
+
+	acl := binary.LittleEndian.AppendUint32(nil, 2)
+	for _, e := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{{0x01, 6, 0xffffffff}, {0x02, 4, uid}, {0x04, 0, 0xffffffff}, {0x10, 4, 0xffffffff}, {0x20, 0, 0xffffffff}} {
+		acl = binary.LittleEndian.AppendUint16(acl, e.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, e.perm)
+		acl = binary.LittleEndian.AppendUint32(acl, e.id)
+	}
+
+	if err := unix.Setxattr(path, "system.posix_acl_access", acl, 0); err != nil {
+		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("this file system keeps no access lists")
+		}
+
+		t.Fatal(err)
+	}
+}
+
+// AN ACCESS LIST ON A FONT IS PART OF THE DIGEST: the same bytes, mode and owner that
+// another account may now read, or not, are another set of fonts.
+func TestAFontsAccessListIsPartOfTheDigest(t *testing.T) {
+	t.Parallel()
+
+	fonts := t.TempDir()
+	font := filepath.Join(fonts, "font.ttf")
+
+	if err := os.WriteFile(font, []byte("glyphs"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	grantRead(t, font, browserAccountID)
+
+	after, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if before == after {
+		t.Error("an access list on a font left the digest as it was")
+	}
+}
+
+// A PROGRAM NAMED AS A DIRECTORY IS NO PROGRAM: a link to it with a trailing "/", which
+// exec would refuse, is refused before anything is discarded for the launch.
+func TestAProgramNamedAsADirectoryIsRefused(t *testing.T) {
+	t.Parallel()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	program := filepath.Join(dir, "chrome")
+	if err := forkSafeWriteFile(program, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	link := filepath.Join(dir, "linked")
+	if err := os.Symlink(program+"/", link); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := executable(link, uint32(os.Getuid())); ok || err == nil {
+		t.Errorf("executable of a link to %s/ = %v, %v; want a refusal", program, ok, err)
 	}
 }
