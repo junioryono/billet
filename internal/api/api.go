@@ -203,13 +203,13 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return func(w http.ResponseWriter, r *http.Request) { h(w, r, grant) }
 	}
 	ops := a.workspaces
-	mux.HandleFunc("GET /api/v1/workspaces", on(a.listWorkspaces))
-	mux.HandleFunc("POST /api/v1/workspaces", on(a.createWorkspace))
-	mux.HandleFunc("GET /api/v1/workspaces/{id}", on(a.getWorkspace))
-	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", on(a.removeWorkspace))
-	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", on(a.forkWorkspace))
-	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", on(a.requestWorkspace(ops.Suspend)))
-	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", on(a.requestWorkspace(ops.Resume)))
+	mux.HandleFunc("GET /api/v1/workspaces", person(on(a.listWorkspaces)))
+	mux.HandleFunc("POST /api/v1/workspaces", person(on(a.createWorkspace)))
+	mux.HandleFunc("GET /api/v1/workspaces/{id}", person(on(a.getWorkspace)))
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", person(on(a.removeWorkspace)))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/fork", person(on(a.forkWorkspace)))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", person(on(a.requestWorkspace(ops.Suspend))))
+	mux.HandleFunc("POST /api/v1/workspaces/{id}/resume", person(on(a.requestWorkspace(ops.Resume))))
 	mux.HandleFunc("GET /api/v1/application", on(a.application))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		WriteError(w, http.StatusNotFound, CodeNotFound, apiwire.NoSuchRoute)

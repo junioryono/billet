@@ -342,6 +342,14 @@ func TestAStandingKeyIsListedFirst(t *testing.T) {
 		}
 	}
 
+	// AND A NEWER KEY THAT EXPIRED, never revoked, is history too.
+	expiring := keyFor(app, "expired0")
+	expiring.ExpiresAt = now.Add(time.Minute)
+	if _, err := a.CreateApplicationKey(ctx, expiring); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Minute)
+
 	if keys := mustRead[[]ApplicationKey](t)(a.ApplicationKeys(ctx, app.ID, 1)); len(keys) != 1 ||
 		keys[0].ID != old.ID {
 		t.Errorf("a list of one holds %+v; want the standing key", keys)

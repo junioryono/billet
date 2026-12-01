@@ -200,12 +200,14 @@ SELECT k.key_id, k.application_id, k.display_prefix, k.label, k.scopes, k.create
   FROM application_keys k
   JOIN applications a ON a.application_id = k.application_id
  WHERE k.application_id = $1
- ORDER BY CASE WHEN k.revoked_at = '' THEN 0 ELSE 1 END, k.created_at DESC, k.key_id DESC
- LIMIT CAST($2 AS BIGINT)
+ ORDER BY CASE WHEN k.revoked_at = '' AND (k.expires_at = '' OR k.expires_at > CAST($2 AS TEXT)) THEN 0 ELSE 1 END,
+          k.created_at DESC, k.key_id DESC
+ LIMIT CAST($3 AS BIGINT)
 `
 
 type ListApplicationKeysParams struct {
 	ApplicationID string
+	Now           string
 	MaxRows       int64
 }
 
@@ -226,11 +228,11 @@ type ListApplicationKeysRow struct {
 	ApplicationRemovedAt string
 }
 
-// One application's keys, ended or not, those not revoked first (at most twenty
-// stand at once, so none hides behind the history of rotations), then newest
-// first, bounded.
+// One application's keys, ended or not, those standing at @now first (not revoked,
+// not expired: at most twenty at once, so none hides behind the history of
+// rotations), then newest first, bounded.
 func (q *Queries) ListApplicationKeys(ctx context.Context, arg ListApplicationKeysParams) ([]ListApplicationKeysRow, error) {
-	rows, err := q.db.QueryContext(ctx, listApplicationKeys, arg.ApplicationID, arg.MaxRows)
+	rows, err := q.db.QueryContext(ctx, listApplicationKeys, arg.ApplicationID, arg.Now, arg.MaxRows)
 	if err != nil {
 		return nil, err
 	}

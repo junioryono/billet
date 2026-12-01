@@ -252,7 +252,9 @@ func printJSON(env cli.Env, what string, v any) error {
 	if err != nil {
 		return fmt.Errorf("encode the %s: %w", what, err)
 	}
-	fmt.Fprintf(env.Stdout, "%s\n", body)
+	if _, err := env.Stdout.Write(append(body, '\n')); err != nil {
+		return fmt.Errorf("write the %s: %w", what, err)
+	}
 
 	return nil
 }
@@ -403,7 +405,11 @@ func cmdApplicationsCreate(ctx context.Context, env cli.Env, args []string, reso
 	}
 
 	if *asJSON {
-		return printJSON(env, "application", applicationOut(&created))
+		if err := printJSON(env, "application", applicationOut(&created)); err != nil {
+			return fmt.Errorf("application %s was registered: %w", created.ID, err)
+		}
+
+		return nil
 	}
 
 	fmt.Fprintf(env.Stdout, "Registered application %s, %s, owned by %s (%d). Make it a key with `billet "+
@@ -763,12 +769,23 @@ const keyListedChars = 8
 const maxKeyRead = 1024
 
 func cmdKeysRevoke(ctx context.Context, env cli.Env, args []string) error {
-	fs := cli.NewFlagSet("billet applications keys revoke", env.Stdout)
+	// THE PARSER SAYS NOTHING OF WHAT IT WAS GIVEN: an argument it cannot place may be
+	// a key pasted without its prefix (one beginning with a dash reads as a flag), and
+	// its own diagnostic would quote it to the terminal and any log around it.
+	fs := cli.NewFlagSet("billet applications keys revoke", io.Discard)
 	cfgPath := cli.AddConfigFlag(fs)
 	fromStdin := fs.Bool("stdin", false, "read the key itself from stdin, as for a key that leaked")
 	named, err := cli.ParseWithName(fs, args)
-	if err != nil {
+	switch {
+	case errors.Is(err, flag.ErrHelp):
+		// A REQUEST FOR HELP quotes nothing, and is answered as every command answers it.
+		fs.SetOutput(env.Stdout)
+		fs.Usage()
+
 		return err
+	case err != nil:
+		return errors.New("usage: billet applications keys revoke <key id or prefix> | --stdin " +
+			"[--config <path>]: a key's id, eight or more of its id's first digits, or its listed prefix, alone")
 	}
 
 	// A WHOLE KEY AS AN ARGUMENT was refused before anything was parsed
@@ -832,8 +849,8 @@ func cmdKeysRevoke(ctx context.Context, env cli.Env, args []string) error {
 func keyNamed(name string) (string, error) {
 	// NOTHING GIVEN HERE IS QUOTED BACK unless it is a name's shape: what is not could
 	// be a key pasted without its prefix, which a log would then keep.
-	if strings.HasPrefix(name, webauth.ApplicationKeyPrefix) {
-		if len(name) != len(webauth.ApplicationKeyPrefix)+keyListedChars {
+	if rest, ok := strings.CutPrefix(name, webauth.ApplicationKeyPrefix); ok {
+		if len(rest) != keyListedChars || strings.IndexFunc(rest, func(c rune) bool { return !isKeyChar(c) }) >= 0 {
 			return "", errors.New("billet applications keys revoke: a name beginning bak_ is a key's listed prefix, " +
 				"bak_ and eight characters; `billet applications keys list` shows them")
 		}

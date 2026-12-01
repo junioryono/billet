@@ -621,7 +621,15 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 		"a trusted issuer's token folded after the application's own": {
 			[]string{"Bearer app-token-123, Bearer " + issuerToken}, false},
 		"the application's own, naming bak_ inside a word": {[]string{"Bearer mybak_abcdef"}, true},
-		"a billet token in a second field":                 {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
+		"an application's key as a Basic password": {
+			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte("app:bak_abcdef"))}, false},
+		"an application's key as a Basic user": {
+			[]string{"basic " + base64.StdEncoding.EncodeToString([]byte("bak_abcdef:x"))}, false},
+		"a Digest username beginning bak_":               {[]string{`Digest username="bak_admin", realm="app", nonce="n"`}, true},
+		"a whole key as a quoted parameter":              {[]string{`Digest username="bak_` + strings.Repeat("A", 43) + `"`}, false},
+		"a trusted issuer's token under another scheme":  {[]string{"DPoP " + issuerToken}, false},
+		"a trusted issuer's token folded with no scheme": {[]string{"Bearer app-token-123, " + issuerToken}, false},
+		"a billet token in a second field":               {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

@@ -1066,7 +1066,8 @@ func TestOneAddressHoldsAFewDeviceCodes(t *testing.T) {
 // A TOKEN PHASE WHOSE RETRIES AND LOOK BOTH STALL STILL RECONCILES: with an end
 // waiting to be asked again and the ledger answering neither it nor the look,
 // the row of the token in use is still read and a revoked one's request ended,
-// within a reconciliation's interval and a few passes.
+// within a reconciliation's interval and half a phase: a reconciliation falling
+// due within a phase has its time kept in that phase.
 func TestAStalledTokenPhaseStillReconciles(t *testing.T) {
 	t.Parallel()
 
@@ -1103,7 +1104,7 @@ func TestAStalledTokenPhaseStillReconciles(t *testing.T) {
 		r.tokens.onByID = func(context.Context, string) { time.Sleep(100 * time.Millisecond) }
 		r.tokens.mu.Unlock()
 
-		time.Sleep(reconcileEvery + 2*(watchEvery+2*watchPhaseBudget))
+		time.Sleep(reconcileEvery + watchPhaseBudget/2)
 		synctest.Wait()
 
 		select {

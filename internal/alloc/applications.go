@@ -648,7 +648,7 @@ func (a *Allocator) ApplicationKey(ctx context.Context, id string) (ApplicationK
 	return out, err
 }
 
-// ApplicationKeys is one application's keys, ended or not, those not revoked
+// ApplicationKeys is one application's keys, ended or not, those standing now
 // first, then newest first, at most limit.
 func (a *Allocator) ApplicationKeys(ctx context.Context, applicationID string, limit int) ([]ApplicationKey, error) {
 	if limit <= 0 {
@@ -659,7 +659,7 @@ func (a *Allocator) ApplicationKeys(ctx context.Context, applicationID string, l
 
 	err := a.db.View(ctx, func(q querier) error {
 		rows, err := state.ReadQueries(q).ListApplicationKeys(ctx, ledgerdb.ListApplicationKeysParams{
-			ApplicationID: applicationID, MaxRows: int64(limit),
+			ApplicationID: applicationID, Now: ts(a.now()), MaxRows: int64(limit),
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: list application %s's keys: %w", applicationID, err)

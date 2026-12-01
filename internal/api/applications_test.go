@@ -145,6 +145,11 @@ func TestAKeyIsNobodyOnAPersonsRoutes(t *testing.T) {
 		{http.MethodGet, "/api/v1/workspaces/{id}", "/api/v1/workspaces/" + wsID(1), ""},
 		{http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces", `{"repository":"acme/api","name":"n"}`},
 		{http.MethodDelete, "/api/v1/workspaces/{id}", "/api/v1/workspaces/" + wsID(1), ""},
+		// A BODY THAT DOES NOT PARSE is never read for an application: the refusal is
+		// the principal's, not the body's.
+		{http.MethodPost, "/api/v1/workspaces", "/api/v1/workspaces", `{`},
+		{http.MethodPost, "/api/v1/workspaces/{id}/fork", "/api/v1/workspaces/" + wsID(1) + "/fork", `{`},
+		{http.MethodPost, "/api/v1/workspaces/{id}/suspend", "/api/v1/workspaces/" + wsID(1) + "/suspend", ""},
 	} {
 		code, body := send(t, a, g, c.method, c.pattern, c.target, c.body)
 		if code != http.StatusForbidden || !strings.Contains(string(body), "an application's key acts for its") {

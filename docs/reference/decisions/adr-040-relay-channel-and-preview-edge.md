@@ -192,4 +192,4 @@ Three of ADR-017's five public endpoints are described here: the preview edge, a
 
 ## Amendment, 2026-12-01: applications' keys
 
-An application's key (`bak_…`, [ADR-044](adr-044-applications.md), #1025) is billet's credential too, and is stripped with the others: every `Authorization` header is deleted when any of them carries one, under any scheme or none.
+An application's key (`bak_…`, [ADR-044](adr-044-applications.md), #1025) is billet's credential too, and is stripped with the others: every `Authorization` header is deleted when any of them carries one, under any scheme or none. Review of #1025 widened what is read for all of billet's credentials alike: a field a hop folded from two (joined by a comma) is read as each credential it holds; a Basic credential is read decoded, its user and its password each; a trusted issuer's token is billet's under any scheme or none, as a billet token is; and a whole minted token (its prefix and 43 characters) is billet's wherever it sits in a value, a quoted parameter included, while a shorter run that only begins with a prefix (a Digest username of `bak_admin`) is the application's and is forwarded.

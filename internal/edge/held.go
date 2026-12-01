@@ -201,7 +201,10 @@ func (s *Server) tick(ctx context.Context, src heldSource, p *heldPhase, now tim
 	// reconciliation the rest: a look that keeps stalling would otherwise spend the
 	// whole budget every pass, and the one check that does not depend on it would
 	// never run. A pass with no reconciliation due gives the look all of it.
-	due := p.pass.underway() || now.Sub(p.reconciled) >= reconcileEvery
+	// DUE BY THE CLOCK NOW, after whatever this phase spent before it, and counting
+	// what is left of the phase: one that falls due before the phase ends has its
+	// time kept too.
+	due := p.pass.underway() || s.opts.Now().Add(2*halfLeft(ctx)).Sub(p.reconciled) >= reconcileEvery
 	look, endLook := ctx, context.CancelFunc(func() {})
 	if due {
 		look, endLook = context.WithTimeout(ctx, halfLeft(ctx))

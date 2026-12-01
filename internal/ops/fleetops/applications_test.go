@@ -222,6 +222,36 @@ func TestAnOperatorRevokesAKeyWithoutNamingItInArgv(t *testing.T) {
 	}
 }
 
+// A REVOKE'S PARSER QUOTES NOTHING IT WAS GIVEN, on stdout, on stderr or in its
+// error: a key pasted without its prefix can begin with a dash and read as a flag,
+// or follow an id as a second argument; and a listed prefix holding anything but a
+// key's characters is no name.
+func TestARevokeQuotesNothingItCannotPlace(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	const bare = "-QmZp3xK9vT2wLr8NcY5hJd7Gs1Fa4Eo6Ui0Wb2Xq9Rk" // a key's 43 characters, without bak_
+
+	for _, args := range [][]string{
+		{"keys", "revoke", bare},
+		{"keys", "revoke", "0123abcd", bare[1:]},
+		{"keys", "revoke", "--stdin", bare[1:]},
+		{"keys", "revoke", "bak_ab\ncdefg"},
+		{"keys", "revoke", "bak_ab\x1b[0mfg"},
+	} {
+		env, out, errs := appsEnv("")
+		err := runApplications(t.Context(), env, append(args, "--config", cfg), acmeOwner)
+		said := out.String() + errs.String()
+		if err != nil {
+			said += err.Error()
+		}
+		switch {
+		case err == nil:
+			t.Errorf("%q: taken", args[2:])
+		case strings.Contains(said, bare[1:]), strings.Contains(said, "\n"+"cdefg"), strings.Contains(said, "\x1b"):
+			t.Errorf("%q: quoted back: %q", args[2:], said)
+		}
+	}
+}
+
 // A NAME SHAPED AS AN ID IS REFUSED BEFORE GITHUB IS ASKED ANYTHING.
 func TestAnIDShapedNameAsksGitHubNothing(t *testing.T) {
 	cfg := writeJobsConfig(t, t.TempDir())

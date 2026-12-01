@@ -3,6 +3,7 @@ package edge
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"log/slog"
@@ -1058,8 +1059,15 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 	h.Set("X-Forwarded-Proto", proto)
 }
 
-// holdsBilletToken says v holds a billet token anywhere a credential could begin:
-// its start, or after a space, a tab, a comma, an equals sign or a quote.
+// mintedTokenChars is how many characters follow a billet token's prefix: 256 bits
+// in base64url. An occurrence inside a value that is not a credential's start is
+// taken for billet's only at that length, so an application's own parameter that
+// happens to begin with a prefix (a Digest username of bak_admin) is forwarded.
+const mintedTokenChars = 43
+
+// holdsBilletToken says v holds a whole billet token anywhere: after a space, a
+// tab, a comma, an equals sign, a quote or a colon, as a parameter or a folded
+// field would carry one.
 func holdsBilletToken(v string) bool {
 	for _, prefix := range billetTokenPrefixes {
 		for i := 0; ; {
@@ -1068,7 +1076,8 @@ func holdsBilletToken(v string) bool {
 				break
 			}
 			at += i
-			if at == 0 || strings.ContainsRune(" \t,=\"'", rune(v[at-1])) {
+			if (at == 0 || strings.ContainsRune(" \t,=\"':", rune(v[at-1]))) &&
+				tokenRun(v[at+len(prefix):]) >= mintedTokenChars {
 				return true
 			}
 			i = at + 1
@@ -1078,14 +1087,37 @@ func holdsBilletToken(v string) bool {
 	return false
 }
 
+// tokenRun is how many base64url characters s begins with.
+func tokenRun(s string) int {
+	n := 0
+	for _, c := range s {
+		if !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c) {
+			break
+		}
+		n++
+	}
+
+	return n
+}
+
+// startsBilletToken says a credential begins with one of billet's prefixes.
+func startsBilletToken(credential string) bool {
+	for _, prefix := range billetTokenPrefixes {
+		if strings.HasPrefix(credential, prefix) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // billetCredential says an Authorization header carries a credential of billet's own: a
-// billet token, or a bearer token from an issuer this control plane trusts. The scheme is
-// read as RFC 9110 writes it, in any case and after any space or tab, so no spelling of it
-// carries a billet token through. Anything else is the application's, and is forwarded.
+// billet token, or a token from an issuer this control plane trusts. The scheme is read
+// as RFC 9110 writes it, in any case and after any space or tab, so no spelling of it
+// carries a billet token through; a Basic credential is read decoded, its user and its
+// password each; and a value a hop folded from two fields is read as each. Anything else
+// is the application's, and is forwarded.
 func (s *Server) billetCredential(values []string) bool {
-	// A VALUE IS READ AS EVERY CREDENTIAL IT COULD HOLD: a hop that folds two
-	// Authorization fields into one joins them with a comma, and a billet token after
-	// the application's own is still billet's.
 	var parts []string
 	for _, v := range values {
 		if holdsBilletToken(v) {
@@ -1104,25 +1136,40 @@ func (s *Server) billetCredential(values []string) bool {
 		}
 
 		// A BILLET TOKEN IS BILLET'S UNDER ANY SCHEME, or none: the edge accepts it only as a
-		// bearer token, and a guest is sent it under no other either.
-		for _, prefix := range billetTokenPrefixes {
-			if strings.HasPrefix(credential, prefix) {
-				return true
+		// bearer token, and a guest is sent it under no other either. So is a trusted
+		// issuer's token, which the edge accepts as a bearer token and a guest could replay.
+		if startsBilletToken(credential) || s.trustedIssuerToken(credential) {
+			return true
+		}
+
+		// A BASIC CREDENTIAL IS READ AS WHAT IT ENCODES: a key given as its password is
+		// still the key.
+		if strings.EqualFold(scheme, "Basic") {
+			decoded, err := base64.StdEncoding.DecodeString(credential)
+			if err != nil {
+				continue
 			}
-		}
-
-		if !strings.EqualFold(scheme, "Bearer") {
-			continue
-		}
-
-		if iss, ok := oidc.IssuerOf(credential); ok {
-			if _, trusted := s.issuerNamed(iss); trusted {
+			user, password, _ := strings.Cut(string(decoded), ":")
+			if startsBilletToken(user) || startsBilletToken(password) || holdsBilletToken(string(decoded)) ||
+				s.trustedIssuerToken(password) {
 				return true
 			}
 		}
 	}
 
 	return false
+}
+
+// trustedIssuerToken says a credential is a token naming an issuer this control
+// plane trusts.
+func (s *Server) trustedIssuerToken(credential string) bool {
+	iss, ok := oidc.IssuerOf(credential)
+	if !ok {
+		return false
+	}
+	_, trusted := s.issuerNamed(iss)
+
+	return trusted
 }
 
 // modifyPreviewResponse is a guest's answer as a browser is sent it: kept out of every
