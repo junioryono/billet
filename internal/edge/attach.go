@@ -65,6 +65,9 @@ type attaches struct {
 	running sync.WaitGroup
 	// recheckWait is attachRecheckWait, which a test shortens before it attaches.
 	recheckWait time.Duration
+	// onDrain, a test's, runs as a terminal whose relay ended waits for the guest's last
+	// frames.
+	onDrain func()
 }
 
 // WaitAttaches waits, until ctx ends, for every terminal being served to close: the
@@ -260,8 +263,11 @@ func (s *Server) takeAttach(g *webauth.Grant) (func(), bool) {
 type attachEnd struct {
 	mu     sync.Mutex
 	exited bool
-	// exitBy is the one bound an Exit's delivery and the close after it share.
+	// exitBy is the one bound an Exit's delivery and the close after it share, and
+	// closeBy the close's bound once the closer set it: an Exit that arrives after it
+	// takes the earlier of the two.
 	exitBy     time.Time
+	closeBy    time.Time
 	notFrame   bool
 	authEnded  bool
 	moved      bool
@@ -326,7 +332,13 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 			if f.Kind == relay.KindExit {
 				by := time.Now().Add(websocket.CloseWait())
 
-				end.set(func(e *attachEnd) { e.exited, e.exitBy = true, by })
+				end.set(func(e *attachEnd) {
+					if !e.closeBy.IsZero() && e.closeBy.Before(by) {
+						by = e.closeBy
+					}
+
+					e.exited, e.exitBy = true, by
+				})
 				cancel()
 
 				last, stop := context.WithDeadline(wire, by)
@@ -408,16 +420,27 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 	code, reason := s.attachClose(g, att, &end)
 	closeBy := time.Now().Add(websocket.CloseWait())
 
+	end.set(func(e *attachEnd) { e.closeBy = closeBy })
+
 	// A RELAY THAT ENDED MAY STILL HOLD THE GUEST'S LAST FRAMES, its Exit among them, which
 	// the guest's reader reads before the relay's end: it is let finish, within the
 	// close's bound, and the cause asked again, so a shell that exited is never reported
 	// as a relay lost (and joined again) because the client's input saw the end first.
+	// The authorisation's end, the binding's or the edge's stopping cuts it short: nothing
+	// more is forwarded to a person who may no longer see it.
 	if code == websocket.CloseRelayLost {
+		if s.attaches.onDrain != nil {
+			s.attaches.onDrain()
+		}
+
 		wait := time.NewTimer(time.Until(closeBy))
 
 		select {
 		case <-guestDone:
 		case <-wait.C:
+		case <-g.Done():
+		case <-att.Life.Done():
+		case <-s.base.Done():
 		}
 
 		wait.Stop()
@@ -425,12 +448,13 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 		code, reason = s.attachClose(g, att, &end)
 	}
 
-	// AN EXIT IS DELIVERED BEFORE THE CLOSE THAT FOLLOWS IT, both within the bound its
-	// arrival set.
-
+	// AN EXIT IS DELIVERED BEFORE THE CLOSE THAT FOLLOWS IT, both within the earlier of
+	// its own bound and the close's.
 	if code == websocket.CloseNormal {
 		end.mu.Lock()
-		closeBy = end.exitBy
+		if end.exitBy.Before(closeBy) {
+			closeBy = end.exitBy
+		}
 		end.mu.Unlock()
 
 		wait := time.NewTimer(time.Until(closeBy))

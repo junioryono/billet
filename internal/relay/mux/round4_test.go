@@ -578,15 +578,18 @@ func TestDataWaitingAtAResetIsNeverSent(t *testing.T) {
 	}
 }
 
-// A HALF-CLOSE WAITS BEHIND DATA ALREADY ADMITTED: the data reaches the far end, and then
-// the end of what this side sends.
+// A HALF-CLOSE WAITS BEHIND DATA ALREADY ADMITTED: data a Write took credit for before the
+// half-close reaches the far end, and then the end of what this side sends, never the end
+// first (which the peer would answer by dropping the data while the Write said it was
+// sent). The writer is held just after its admission, while the half-close either sends its
+// end or waits behind it.
 func TestAHalfCloseKeepsTheDataBeforeIt(t *testing.T) {
 	t.Parallel()
 
 	got := make(chan string, 1)
 
 	opener, _ := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
-		near, far := net.Pipe()
+		near, far := halfClosingPipe()
 
 		go func() {
 			defer far.Close()
@@ -598,53 +601,62 @@ func TestAHalfCloseKeepsTheDataBeforeIt(t *testing.T) {
 		return near, nil
 	})
 
-	st, err := opener.Open(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	opener.wlock <- struct{}{}
-
-	wrote := make(chan error, 1)
-
-	go func() {
-		_, err := st.Write([]byte("admitted"))
-		wrote <- err
-	}()
-
-	waitForTheConnection(t, "TestAHalfCloseKeepsTheDataBeforeIt")
-
-	closed := make(chan error, 1)
-
-	go func() { closed <- st.CloseWrite() }()
-
-	waitFor(t, func() bool {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-
-		return st.localClosedWrite
-	})
-
-	<-opener.wlock
-
-	if err := <-wrote; err != nil {
-		t.Errorf("data admitted before a half-close was refused: %v", err)
-	}
-
-	if err := <-closed; err != nil {
-		t.Errorf("the half-close: %v", err)
-	}
-
-	// THE WHOLE STREAM, which a pipe needs to read its end: it has no half of its own.
-	_ = st.Close()
-
-	select {
-	case s := <-got:
-		if s != "admitted" {
-			t.Errorf("the far end read %q, want the data written before the half-close", s)
+	for range 3 {
+		st, err := opener.Open(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the far end never read the end")
+
+		// THE WRITER HELD JUST AFTER ITS ADMISSION, before it asks for its turn.
+		admitted, proceed := make(chan struct{}), make(chan struct{})
+
+		st.mu.Lock()
+		st.afterAdmit = func() {
+			close(admitted)
+			<-proceed
+		}
+		st.mu.Unlock()
+
+		wrote := make(chan error, 1)
+
+		go func() {
+			_, err := st.Write([]byte("admitted"))
+			wrote <- err
+		}()
+
+		<-admitted
+
+		// THE HALF-CLOSE, which either sends its end at once or waits for the admitted data.
+		closed := make(chan error, 1)
+
+		go func() { closed <- st.CloseWrite() }()
+
+		waitFor(t, func() bool {
+			return len(closed) == 1 || goroutineIn("TestAHalfCloseKeepsTheDataBeforeIt", "(*Stream).CloseWrite",
+				"sync.(*Cond).Wait")
+		})
+
+		close(proceed)
+		if err := <-wrote; err != nil {
+			t.Fatalf("data admitted before a half-close was refused: %v", err)
+		}
+
+		if err := <-closed; err != nil {
+			t.Fatalf("the half-close: %v", err)
+		}
+
+		// THE FAR END READS THE DATA AND THEN THE HALF-CLOSE'S END, with the stream still
+		// open the other way.
+		select {
+		case s := <-got:
+			if s != "admitted" {
+				t.Fatalf("the far end read %q before the half-close's end, want the data written first", s)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the far end never read the half-close's end")
+		}
+
+		_ = st.Close()
 	}
 }
 
@@ -653,16 +665,29 @@ func TestAHalfCloseKeepsTheDataBeforeIt(t *testing.T) {
 func waitForTheConnection(t *testing.T, test string) {
 	t.Helper()
 
-	waitFor(t, func() bool {
-		buf := make([]byte, 1<<20)
-		buf = buf[:runtime.Stack(buf, true)]
+	waitFor(t, func() bool { return goroutineIn(test, "(*Session).writeFrameThen") })
+}
 
-		for g := range strings.SplitSeq(string(buf), "\n\n") {
-			if strings.Contains(g, "(*Session).writeFrameThen") && strings.Contains(g, test) {
-				return true
-			}
+// goroutineIn says a goroutine the named test started is in every one of frames.
+func goroutineIn(test string, frames ...string) bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
+		if !strings.Contains(g, test) {
+			continue
 		}
 
-		return false
-	})
+		in := true
+
+		for _, f := range frames {
+			in = in && strings.Contains(g, f)
+		}
+
+		if in {
+			return true
+		}
+	}
+
+	return false
 }

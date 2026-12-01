@@ -33,8 +33,9 @@ type fakeAttach struct {
 	endAtOpen bool
 	onRecheck func()
 	// lostAfterExit, when set, opens a terminal whose relay refuses the client's input as
-	// lost before it gives up the guest's Exit it already holds.
+	// lost, and gives up the guest's Exit it already holds only once release is closed.
 	lostAfterExit bool
+	release       chan struct{}
 	opened        int
 	ended         int
 	aborted       int
@@ -54,7 +55,7 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 	f.opened++
 
 	if f.lostAfterExit {
-		lost := &lostAfterExit{failed: make(chan struct{})}
+		lost := &lostAfterExit{release: f.release, closed: make(chan struct{})}
 
 		return &Attachment{Stream: lost, Life: context.Background(), End: func() {}, Abort: func() { _ = lost.Close() }}, nil
 	}
@@ -714,25 +715,26 @@ func TestAPersonsTerminalsAreCountedByTheirID(t *testing.T) {
 	}
 }
 
-// lostAfterExit is a relay that ended after the guest's Exit reached it: the client's next
-// input is refused as lost, and only then is the Exit read.
+// lostAfterExit is a relay that ended after the guest's Exit reached it: the client's
+// input is refused as lost, and the Exit is read only once release is closed.
 type lostAfterExit struct {
-	failed chan struct{}
-	once   sync.Once
-	mu     sync.Mutex
-	exit   *bytes.Reader
+	release chan struct{}
+	closed  chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	exit    *bytes.Reader
 }
 
-func (l *lostAfterExit) fail() { l.once.Do(func() { close(l.failed) }) }
-
 func (l *lostAfterExit) Write([]byte) (int, error) {
-	l.fail()
-
 	return 0, errors.New("the relay was reset as lost")
 }
 
 func (l *lostAfterExit) Read(p []byte) (int, error) {
-	<-l.failed
+	select {
+	case <-l.release:
+	case <-l.closed:
+		return 0, errors.New("the relay was reset as lost")
+	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -754,18 +756,24 @@ func (l *lostAfterExit) Read(p []byte) (int, error) {
 }
 
 func (l *lostAfterExit) Close() error {
-	l.fail()
+	l.once.Do(func() { close(l.closed) })
 
 	return nil
 }
 
-// A SHELL'S EXIT HELD WHEN THE RELAY ENDED IS STILL DELIVERED, and the stream closed as an
-// exit: the client's input seeing the relay's end first does not make it a relay lost.
+// A SHELL'S EXIT HELD WHEN THE RELAY ENDS IS STILL DELIVERED, and the stream closed as an
+// exit: the client's input saw the relay's end first, the closer chose a relay lost, and
+// only then does the guest's reader reach the Exit.
 func TestAnExitHeldWhenTheRelayEndsIsDelivered(t *testing.T) {
 	t.Parallel()
 
 	ar := newAttachRig(t, 5*time.Minute)
-	ar.source.lostAfterExit = true
+	release := make(chan struct{})
+	ar.source.lostAfterExit, ar.source.release = true, release
+
+	var drained sync.Once
+
+	ar.srv.attaches.onDrain = func() { drained.Do(func() { close(release) }) }
 
 	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
 	if err != nil {
@@ -777,30 +785,86 @@ func TestAnExitHeldWhenTheRelayEndsIsDelivered(t *testing.T) {
 		t.Fatalf("the client's input: %v", err)
 	}
 
-	ended := make(chan error, 1)
-	exited := make(chan bool, 1)
+	type ending struct {
+		status []byte
+		err    error
+	}
+
+	ended := make(chan ending, 1)
 
 	go func() {
-		saw := false
+		var status []byte
 
 		for {
 			f, err := relay.ReadFrame(stream)
 			if err != nil {
-				exited <- saw
-				ended <- err
+				ended <- ending{status: status, err: err}
 
 				return
 			}
 
-			saw = saw || f.Kind == relay.KindExit
+			if f.Kind == relay.KindExit {
+				status = f.Payload
+			}
 		}
 	}()
 
 	select {
-	case saw := <-exited:
-		if err := <-ended; !saw || !errors.Is(err, io.EOF) {
-			t.Errorf("the client read an exit %t and an end %v (close %d), want the exit and a clean end", saw, err,
-				websocket.CloseCode(err))
+	case got := <-ended:
+		if !bytes.Equal(got.status, []byte{0, 0, 0, 7}) || !errors.Is(got.err, io.EOF) {
+			t.Errorf("the client read the exit %v and an end %v (close %d), want status 7 and a clean end",
+				got.status, got.err, websocket.CloseCode(got.err))
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stream never ended")
+	}
+}
+
+// A REVOCATION WHILE A LOST RELAY DRAINS ENDS THE DRAIN AT ONCE: nothing more is forwarded
+// to a person whose authorisation ended, and the close says so, long before the close's
+// own five seconds would have.
+func TestARevocationCutsALostRelaysDrainShort(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 5*time.Minute)
+	ar.source.lostAfterExit, ar.source.release = true, make(chan struct{})
+
+	var revoked sync.Once
+
+	ar.srv.attaches.onDrain = func() { revoked.Do(func() { ar.srv.drop(ar.store.only().ID) }) }
+
+	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	began := time.Now()
+
+	if err := relay.WriteFrame(stream, relay.KindData, []byte("ls\n")); err != nil {
+		t.Fatalf("the client's input: %v", err)
+	}
+
+	ended := make(chan error, 1)
+
+	go func() {
+		for {
+			if _, err := relay.ReadFrame(stream); err != nil {
+				ended <- err
+
+				return
+			}
+		}
+	}()
+
+	select {
+	case err := <-ended:
+		if code := websocket.CloseCode(err); code != websocket.CloseAuthorisationEnded {
+			t.Errorf("a drain cut short by a revocation closed %d (%v), want 4401", code, err)
+		}
+
+		if took := time.Since(began); took > 2*time.Second {
+			t.Errorf("a revocation during a lost relay's drain closed after %v, want at once", took)
 		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("the stream never ended")

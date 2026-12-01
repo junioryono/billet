@@ -1163,9 +1163,13 @@ type Stream struct {
 	sendWindow uint32
 	recvWindow uint32
 	consumed   uint32
-	// remoteDone is the peer's half-close; localClosedWrite this side's.
+	// remoteDone is the peer's half-close; localClosedWrite this side's. admitted is the
+	// data a Write admitted and has not yet sent, which a half-close waits behind.
 	remoteDone       bool
 	localClosedWrite bool
+	admitted         int
+	// afterAdmit, a test's, runs as a Write's data is admitted and before it is sent.
+	afterAdmit func()
 	// err ends both directions: io.EOF for a normal reset, else why.
 	err           error
 	answered      bool
@@ -1414,9 +1418,22 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 		n := min(len(p)-written, chunk, int(st.sendWindow))
 		st.sendWindow -= uint32(n)
+		st.admitted++
+		afterAdmit := st.afterAdmit
 		st.mu.Unlock()
 
-		if err := st.send(typeData, p[written:written+n]); err != nil {
+		if afterAdmit != nil {
+			afterAdmit()
+		}
+
+		err := st.send(typeData, p[written:written+n])
+
+		st.mu.Lock()
+		st.admitted--
+		st.cond.Broadcast()
+		st.mu.Unlock()
+
+		if err != nil {
 			return written, err
 		}
 
@@ -1502,6 +1519,12 @@ func (st *Stream) CloseWrite() error {
 	if !over {
 		st.localClosedWrite = true
 		st.cond.Broadcast()
+
+		// BEHIND WHAT WAS ALREADY ADMITTED: data a Write took credit for before the
+		// half-close goes first, so the peer never drops it as sent after the end.
+		for st.admitted > 0 && st.err == nil {
+			st.cond.Wait()
+		}
 	}
 	st.mu.Unlock()
 
