@@ -212,7 +212,7 @@ func NewGrant(ctx context.Context, p Principal, scope Scope, expiresAt time.Time
 // grant holds until it is ended (a revocation, the edge stopping).
 func NewApplicationGrant(ctx context.Context, p Principal, scopes []string, expiresAt time.Time) *Grant {
 	var (
-		done   context.Context //nolint:containedctx // the authorisation's life, which every request it allows derives from (ADR-017)
+		done   context.Context
 		cancel context.CancelFunc
 	)
 	if expiresAt.IsZero() {

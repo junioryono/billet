@@ -40,12 +40,12 @@ func (m *memKeys) add(key string, k ApplicationKey) {
 	m.byID[k.ID] = &k
 }
 
-// edit changes the key id names.
-func (m *memKeys) edit(id string, f func(*ApplicationKey)) {
+// edit changes the rig's key.
+func (m *memKeys) edit(f func(*ApplicationKey)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	f(m.byID[id])
+	f(m.byID[keyID])
 }
 
 func (m *memKeys) ByHash(_ context.Context, hash string) (ApplicationKey, error) {
@@ -219,7 +219,7 @@ func TestAnApplicationsKeyIsRefusedUnlessItStands(t *testing.T) {
 
 			r := newKeyRig(t, nil, true)
 			if tc.edit != nil {
-				r.keys.edit(keyID, tc.edit)
+				r.keys.edit(tc.edit)
 			}
 			if tc.fail {
 				r.keys.mu.Lock()
@@ -287,7 +287,7 @@ func TestARevocationEndsAKeysRequestInFlight(t *testing.T) {
 		default:
 		}
 
-		r.keys.edit(keyID, func(k *ApplicationKey) { k.RevokedAt = time.Now() })
+		r.keys.edit(func(k *ApplicationKey) { k.RevokedAt = time.Now() })
 		time.Sleep(2 * watchEvery)
 		synctest.Wait()
 
@@ -320,7 +320,7 @@ func TestAKeysEndTheLookMissedIsReconciled(t *testing.T) {
 		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
 		<-r.api.entered
 
-		r.keys.edit(keyID, func(k *ApplicationKey) { k.RevokedAt = time.Now().Add(-time.Hour) })
+		r.keys.edit(func(k *ApplicationKey) { k.RevokedAt = time.Now().Add(-time.Hour) })
 		time.Sleep(2 * watchEvery)
 		synctest.Wait()
 		select {
@@ -374,7 +374,7 @@ func TestAKeysUseIsRecordedAtMostOnceAMinute(t *testing.T) {
 		// A ROW SAYING IT WAS USED A MOMENT AGO, by another controller before a
 		// handover say, is not written again.
 		fresh := newKeyRig(t, time.Now, false)
-		fresh.keys.edit(keyID, func(k *ApplicationKey) { k.LastUsedAt = time.Now() })
+		fresh.keys.edit(func(k *ApplicationKey) { k.LastUsedAt = time.Now() })
 		fresh.do(http.MethodGet, "/api/v1/who", bearer(appKey))
 		synctest.Wait()
 		if n := fresh.keys.touched(); n != 0 {

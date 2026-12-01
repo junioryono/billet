@@ -19,15 +19,30 @@ var (
 	appCeilings = application.Quotas{Contexts: 100_000, ConcurrentSessions: 1000, SessionsPerMinute: 600}
 )
 
-// newApp registers an application named name for the organisation acme.
-func newApp(t *testing.T, a *Allocator, name string) Application {
+// mustRead is a read's answer, the test failing at once on a read that failed: an
+// empty answer from a failed read would otherwise pass for one that found nothing.
+func mustRead[T any](t *testing.T) func(T, error) T {
 	t.Helper()
 
-	app, err := a.CreateApplication(t.Context(), NewApplication{Name: name,
+	return func(v T, err error) T {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+
+		return v
+	}
+}
+
+// newApp registers an application named backend for the organisation acme.
+func newApp(t *testing.T, a *Allocator) Application {
+	t.Helper()
+
+	app, err := a.CreateApplication(t.Context(), NewApplication{Name: "backend",
 		Owner:  ApplicationOwner{ID: 4242, Login: "acme", Type: "Organization"},
 		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"})
 	if err != nil {
-		t.Fatalf("CreateApplication %s: %v", name, err)
+		t.Fatalf("CreateApplication: %v", err)
 	}
 
 	return app
@@ -57,7 +72,7 @@ func TestAnApplicationIsRegisteredOnceAndRemovedForGood(t *testing.T) {
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
 
-	app := newApp(t, a, "backend")
+	app := newApp(t, a)
 	if _, err := a.CreateApplication(ctx, NewApplication{Name: "backend",
 		Owner:  ApplicationOwner{ID: 7, Login: "other", Type: "User"},
 		Quotas: appQuotas, Ceilings: appCeilings, By: "operator ops"}); !errors.Is(err, ErrApplicationNameTaken) {
@@ -93,7 +108,7 @@ func TestAnApplicationIsRegisteredOnceAndRemovedForGood(t *testing.T) {
 	if err != nil || revoked != 2 {
 		t.Fatalf("RemoveApplication revoked %d, %v; want both keys", revoked, err)
 	}
-	if got, _ := a.Application(ctx, app.ID); got.Stands() || !got.RemovedAt.Equal(now) || got.RemovedBy != "operator ops" {
+	if got := mustRead[Application](t)(a.Application(ctx, app.ID)); got.Stands() || !got.RemovedAt.Equal(now) || got.RemovedBy != "operator ops" {
 		t.Errorf("a removed application reads as %+v", got)
 	}
 	keys, err := a.ApplicationKeys(ctx, app.ID, 10)
@@ -121,7 +136,7 @@ func TestAnApplicationIsRegisteredOnceAndRemovedForGood(t *testing.T) {
 	if _, err := a.ApplicationNamed(ctx, "backend"); !errors.Is(err, ErrApplicationNotFound) {
 		t.Errorf("a removed application is still named: %v", err)
 	}
-	again := newApp(t, a, "backend")
+	again := newApp(t, a)
 	if again.ID == app.ID {
 		t.Error("the name's second application is the first")
 	}
@@ -152,7 +167,7 @@ func TestAKeyIsKeptAsItsHashAndRevokedOnce(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
-	app := newApp(t, a, "backend")
+	app := newApp(t, a)
 
 	n := keyFor(app, "one", "browser:sessions", "events:read")
 	n.Prefix = prefixOf("one")
@@ -182,7 +197,7 @@ func TestAKeyIsKeptAsItsHashAndRevokedOnce(t *testing.T) {
 	if err := a.TouchApplicationKey(ctx, made.ID, now); err != nil {
 		t.Fatal(err)
 	}
-	if k, _ := a.ApplicationKey(ctx, made.ID); !k.LastUsedAt.Equal(used) {
+	if k := mustRead[ApplicationKey](t)(a.ApplicationKey(ctx, made.ID)); !k.LastUsedAt.Equal(used) {
 		t.Errorf("last used %v after a later and an earlier touch; want the later", k.LastUsedAt)
 	}
 
@@ -193,14 +208,14 @@ func TestAKeyIsKeptAsItsHashAndRevokedOnce(t *testing.T) {
 	if ok, err := a.RevokeApplicationKey(ctx, made.ID, ApplicationKeyRevoked, "someone else"); ok || err != nil {
 		t.Errorf("a second revocation: %v, %v", ok, err)
 	}
-	k, _ = a.ApplicationKey(ctx, made.ID)
+	k = mustRead[ApplicationKey](t)(a.ApplicationKey(ctx, made.ID))
 	if k.StandsAt(now) || !k.RevokedAt.Equal(now) || k.RevokedBy != "operator ops" {
 		t.Errorf("a revoked key reads as %+v", k)
 	}
 	if err := a.TouchApplicationKey(ctx, made.ID, now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if k, _ := a.ApplicationKey(ctx, made.ID); !k.LastUsedAt.Equal(used) {
+	if k := mustRead[ApplicationKey](t)(a.ApplicationKey(ctx, made.ID)); !k.LastUsedAt.Equal(used) {
 		t.Errorf("a revoked key's use was recorded: %v", k.LastUsedAt)
 	}
 
@@ -208,7 +223,7 @@ func TestAKeyIsKeptAsItsHashAndRevokedOnce(t *testing.T) {
 	if err != nil || len(ended) != 1 || ended[0].ID != made.ID || !ended[0].RevokedAt.Equal(now) {
 		t.Errorf("ended since: %+v, %v", ended, err)
 	}
-	if ended, _ := a.ApplicationKeysEndedSince(ctx, now, made.ID, 10); len(ended) != 0 {
+	if ended := mustRead[[]EndedApplicationKey](t)(a.ApplicationKeysEndedSince(ctx, now, made.ID, 10)); len(ended) != 0 {
 		t.Errorf("past the cursor: %+v", ended)
 	}
 
@@ -230,7 +245,7 @@ func TestAKeyIsKeptAsItsHashAndRevokedOnce(t *testing.T) {
 	if n, err := a.ForgetApplicationKeysBefore(ctx, now.Add(2*time.Hour)); err != nil || n != 2 {
 		t.Errorf("a sweep past the revocation and the expiry forgot %d, %v; want 2", n, err)
 	}
-	if keys, _ := a.ApplicationKeys(ctx, app.ID, 10); len(keys) != 1 || keys[0].Prefix != prefixOf("two") {
+	if keys := mustRead[[]ApplicationKey](t)(a.ApplicationKeys(ctx, app.ID, 10)); len(keys) != 1 || keys[0].Prefix != prefixOf("two") {
 		t.Errorf("after the sweep: %+v", keys)
 	}
 }
@@ -241,7 +256,7 @@ func TestAnApplicationHoldsABoundedNumberOfKeys(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
-	app := newApp(t, a, "backend")
+	app := newApp(t, a)
 
 	const tries = application.MaxStandingKeys + 6
 	var (
@@ -291,14 +306,14 @@ func TestAnApplicationsQuotasAreHeldToTheirCeiling(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
-	app := newApp(t, a, "backend")
+	app := newApp(t, a)
 
 	now = now.Add(time.Second)
 	raised := application.Quotas{Contexts: 5000, ConcurrentSessions: 50, SessionsPerMinute: 120}
 	if err := a.SetApplicationQuotas(ctx, app.ID, raised, appCeilings, "operator ops"); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := a.Application(ctx, app.ID); got.Quotas != raised {
+	if got := mustRead[Application](t)(a.Application(ctx, app.ID)); got.Quotas != raised {
 		t.Errorf("quotas read as %+v", got.Quotas)
 	}
 
@@ -307,7 +322,7 @@ func TestAnApplicationsQuotasAreHeldToTheirCeiling(t *testing.T) {
 	if err := a.SetApplicationQuotas(ctx, app.ID, past, appCeilings, "operator ops"); err == nil {
 		t.Error("quotas past the ceiling were written")
 	}
-	if got, _ := a.Application(ctx, app.ID); got.Quotas != raised {
+	if got := mustRead[Application](t)(a.Application(ctx, app.ID)); got.Quotas != raised {
 		t.Errorf("a refused change wrote %+v", got.Quotas)
 	}
 	if _, err := a.CreateApplication(ctx, NewApplication{Name: "greedy",
@@ -316,7 +331,7 @@ func TestAnApplicationsQuotasAreHeldToTheirCeiling(t *testing.T) {
 		t.Error("an application past the ceiling was registered")
 	}
 
-	events, _ := a.ApplicationEvents(ctx, app.ID, 1)
+	events := mustRead[[]ApplicationEvent](t)(a.ApplicationEvents(ctx, app.ID, 1))
 	if len(events) != 1 || events[0].Kind != application.EventQuotasChanged ||
 		!strings.Contains(events[0].Detail, "concurrent sessions 50") {
 		t.Errorf("the change recorded %+v", events)
@@ -328,7 +343,7 @@ func TestAKeyIsNamedByItsIDOrItsPrefix(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
-	app := newApp(t, a, "backend")
+	app := newApp(t, a)
 
 	n := keyFor(app, "one")
 	n.Prefix = prefixOf("one")
@@ -342,13 +357,13 @@ func TestAKeyIsNamedByItsIDOrItsPrefix(t *testing.T) {
 			t.Errorf("%s names %v, %v", name, ids, err)
 		}
 	}
-	if ids, _ := a.ApplicationKeysNamed(ctx, "bak_nothing"); len(ids) != 0 {
+	if ids := mustRead[[]string](t)(a.ApplicationKeysNamed(ctx, "bak_nothing")); len(ids) != 0 {
 		t.Errorf("an unknown prefix names %v", ids)
 	}
 	if _, err := a.RevokeApplicationKey(ctx, k.ID, ApplicationKeyRevoked, "operator ops"); err != nil {
 		t.Fatal(err)
 	}
-	if ids, _ := a.ApplicationKeysNamed(ctx, k.ID); len(ids) != 0 {
+	if ids := mustRead[[]string](t)(a.ApplicationKeysNamed(ctx, k.ID)); len(ids) != 0 {
 		t.Errorf("a revoked key is still named: %v", ids)
 	}
 }
@@ -358,7 +373,7 @@ func TestAnApplicationsWritesRefuseWhatTheyCannotKeep(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
-	app := newApp(t, a, "backend")
+	app := newApp(t, a)
 
 	owner := ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"}
 	for name, n := range map[string]NewApplication{
@@ -392,7 +407,7 @@ func TestAnApplicationsWritesRefuseWhatTheyCannotKeep(t *testing.T) {
 			t.Errorf("%s: made", name)
 		}
 	}
-	if keys, _ := a.ApplicationKeys(ctx, app.ID, 10); len(keys) != 0 {
+	if keys := mustRead[[]ApplicationKey](t)(a.ApplicationKeys(ctx, app.ID, 10)); len(keys) != 0 {
 		t.Errorf("refused keys were written: %+v", keys)
 	}
 	if _, err := a.CreateApplicationKey(ctx, good); err != nil {

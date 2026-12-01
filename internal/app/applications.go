@@ -15,12 +15,14 @@ import (
 // the deployment serves, by GitHub's id for it, read through the installation
 // that serves it. A login no target serves is refused, naming those it does.
 func ResolveServedOwner(ctx context.Context, cfg *config.Config, login string) (github.Account, error) {
+	targets := cfg.GitHubTargets()
+
 	var (
 		target config.GitHubTarget
 		found  bool
-		served []string
 	)
-	for _, t := range cfg.GitHubTargets() {
+	served := make([]string, 0, len(targets))
+	for _, t := range targets {
 		owner := t.Owner()
 		served = append(served, owner)
 		if !found && strings.EqualFold(owner, login) {

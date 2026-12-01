@@ -125,16 +125,16 @@ func applicationNamed(ctx context.Context, a *alloc.Allocator, name string) (all
 		return alloc.Application{}, errors.New("name an application by its id or its name")
 	}
 
-	app, err := a.Application(ctx, name)
+	found, err := a.Application(ctx, name)
 	if errors.Is(err, alloc.ErrApplicationNotFound) {
-		app, err = a.ApplicationNamed(ctx, name)
+		found, err = a.ApplicationNamed(ctx, name)
 	}
 	if errors.Is(err, alloc.ErrApplicationNotFound) {
 		return alloc.Application{}, fmt.Errorf("no application has the id or the name %s; `billet applications "+
 			"list` shows them", strconv.Quote(name))
 	}
 
-	return app, err
+	return found, err
 }
 
 // applicationJSON is one application in a --json answer.

@@ -118,7 +118,7 @@ func (s *Server) applicationBearer(ctx context.Context, raw string) (*webauth.Gr
 
 	g := webauth.NewApplicationGrant(s.base, p, scopes, k.ExpiresAt) //nolint:contextcheck // a grant lives as long as the edge, not the request that made it
 	release := s.holdForKey(k.ID, g)
-	s.touchKey(k.ID, k.LastUsedAt, now)
+	s.touchKey(k.ID, k.LastUsedAt, now) //nolint:contextcheck // the write outlives the request that set it off, and ends with the edge
 
 	return g, release, nil
 }
