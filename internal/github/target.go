@@ -230,8 +230,18 @@ var ErrNoAccount = errors.New("github: GitHub knows no account by that login")
 // without a positive id or of another type, and anything GitHub does not answer
 // in full, are could-not-tell, which quote nothing GitHub wrote but its error's
 // message.
+// An empty base is api.github.com, as every client here takes it.
 func ReadAccount(ctx context.Context, base string, tokens TokenSource, login string) (Account, error) {
-	return readAccount(ctx, nil, base, tokens, login)
+	return readAccount(ctx, nil, orAPIBase(base), tokens, login)
+}
+
+// orAPIBase is base, or api.github.com for none.
+func orAPIBase(base string) string {
+	if base == "" {
+		return apiBase
+	}
+
+	return base
 }
 
 func readAccount(ctx context.Context, client *http.Client, base string, tokens TokenSource, login string,

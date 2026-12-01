@@ -387,6 +387,15 @@ func TestAnAccountIsReadByItsLoginWithTheInstallationsToken(t *testing.T) {
 	if _, err := readAccount(t.Context(), nil, "http://127.0.0.1:1", accountTokens{}, "a/b"); err == nil {
 		t.Error("a login with a slash was asked about")
 	}
+
+	// NO BASE IS GITHUB'S OWN, as the command line passes it (app.GitHubAPIBase is
+	// empty outside a test): a first version asked "/users/<login>" of no host.
+	if got := orAPIBase(""); got != "https://api.github.com" {
+		t.Errorf("no base reads %q", got)
+	}
+	if got := orAPIBase("http://ghe.test/api/v3"); got != "http://ghe.test/api/v3" {
+		t.Errorf("a base reads %q", got)
+	}
 }
 
 // TestOnboardingARepositoryFollowsItsOwner drives the whole flow for a
