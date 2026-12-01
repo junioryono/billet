@@ -104,5 +104,5 @@ Default/TransportSecurity
 ## Not established
 
 - Chrome in a real Firecracker guest, its sandbox under billet's guest kernel, and CDP over a real guest's vsock through a node: #1022.
-- That no browser process exists in a golden, on a real golden: the image gate holds that nothing but the agent starts the unit, and the engine refuses a start without the barrier's proof, but no golden carrying the engine has been captured yet (#976, #938).
+- That no browser process exists in a golden, on a real golden: the image gate holds that nothing but the agent starts the unit, the agent starts it only in a workspace's branch after its checkout, and the engine refuses a start without the barrier's proof, but no golden carrying the engine has been captured yet, and the barrier that writes the proof (#938) is not on main, so until it is every start is refused.
 - The time from a warm golden to a usable CDP endpoint: #1022's to record.

@@ -173,6 +173,7 @@ checkout_size="` + sectors + `"
 checkout_root="` + filepath.Join(dir, "root") + `"
 checkout_within=$WITHIN
 checkout_settle=1
+GUEST_BILLET="` + filepath.Join(dir, "no-billet") + `"
 asked="` + filepath.Join(dir, "asked") + `"
 fetch() {
 	echo "fetch $1" >>"$CALLS"
@@ -430,5 +431,117 @@ func TestTheAgentsRemintReplacesTheTokenOnlyWithAFreshOne(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// THE BROWSER ENGINE STARTS ONLY WHEN THE HOST ASKS (#1021): guest-browser=1 starts its
+// unit without waiting on it, anything else, an absent key or one that could not be read
+// starts nothing, a guest without billet asks nothing, and an engine that does not start
+// leaves the workspace's branch to finish. The block is executed against a fetch and a
+// systemctl that record what they were asked.
+func TestTheWorkspaceAgentStartsTheBrowserOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_GUEST_BROWSER_START")
+
+	for _, tc := range []struct {
+		name string
+		// value is what the metadata says for guest-browser, "" for no such key and "?" for
+		// a read that got no answer.
+		value      string
+		noBillet   bool
+		startFails bool
+		want       []string
+	}{
+		{name: "asked", value: "1", want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+		{name: "not asked", want: []string{"fetch guest-browser"}},
+		{name: "asked otherwise", value: "true", want: []string{"fetch guest-browser"}},
+		{name: "a read that got no answer", value: "?", want: []string{"fetch guest-browser"}},
+		{name: "no billet in the guest", value: "1", noBillet: true},
+		{name: "an engine that does not start", value: "1", startFails: true,
+			want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			bin := filepath.Join(dir, "bin")
+
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := os.WriteFile(filepath.Join(bin, "systemctl"),
+				[]byte("#!/bin/bash\necho \"systemctl $*\" >>\"$CALLS\"\nexit \"$START\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			billet := filepath.Join(dir, "billet")
+			if !tc.noBillet {
+				if err := os.WriteFile(billet, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			script := `set -euo pipefail
+log() { echo "billet-agent: $*" >&2; }
+fetch() {
+	echo "fetch $1" >>"$CALLS"
+	case "$1:$VALUE" in
+	guest-browser:) return 3 ;;
+	guest-browser:'?') return 1 ;;
+	guest-browser:*) printf '%s' "$VALUE" ;;
+	*) return 3 ;;
+	esac
+}
+` + block + `
+echo after >>"$CALLS"
+`
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls, "VALUE="+tc.value,
+				"GUEST_BILLET="+billet, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
+
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if want := append(slices.Clone(tc.want), "after"); !slices.Equal(got, want) {
+				t.Errorf("the block asked %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// THE ENGINE STARTS ONLY IN A WORKSPACE'S BRANCH, after its checkout is mounted and before
+// the branch ends: never in a job's guest, and never for a fork whose checkout failed.
+func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckout(t *testing.T) {
+	t.Parallel()
+
+	workspace := agentBlock(t, "BILLET_AGENT_WORKSPACE")
+
+	raw, err := os.ReadFile("build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n := strings.Count(string(raw), "systemctl start --no-block billet-guest-browser.service"); n != 1 {
+		t.Fatalf("the build starts the browser engine %d times, want once", n)
+	}
+
+	mounted := strings.Index(workspace, "if ! mount_checkout; then")
+	started := strings.Index(workspace, "systemctl start --no-block billet-guest-browser.service")
+	ended := strings.LastIndex(workspace, "exit 0")
+
+	if mounted < 0 || started < 0 || ended < 0 || mounted >= started || started >= ended {
+		t.Errorf("the engine is started at %d of the workspace's branch, want after its checkout (%d) and before it ends (%d)",
+			started, mounted, ended)
 	}
 }

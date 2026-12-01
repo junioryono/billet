@@ -1815,6 +1815,22 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
+	# BILLET_GUEST_BROWSER_START_BEGIN
+	# THE BROWSER ENGINE (#1021, ADR-041), when the host asks for it with guest-browser=1,
+	# starts here: on a workspace's fork, after its deliveries and its checkout, so never
+	# in a job's guest nor before a golden's capture, and the engine itself starts no
+	# Chrome until the fork's hold made it unique. --no-block, because nothing here waits
+	# on it, and a workspace whose engine did not start is still a workspace; the node
+	# finds out by asking the engine.
+	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ] && guest_browser=$(fetch guest-browser 2>/dev/null) &&
+		[ "$guest_browser" = 1 ]; then
+		if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
+			log "started the browser engine"
+		else
+			log "the browser engine did not start"
+		fi
+	fi
+	# BILLET_GUEST_BROWSER_START_END
 	exit 0
 fi
 # BILLET_AGENT_WORKSPACE_END
