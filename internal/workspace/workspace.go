@@ -244,6 +244,52 @@ type Workspace struct {
 	// DestroyProof is what a destroyed workspace's storage was settled on, empty for
 	// one destroyed before it was recorded (migration 96).
 	DestroyProof DestroyProof
+	// TokenRefusal is why its running VMM has no repository token, empty when none was
+	// refused (migration 97, #1001).
+	TokenRefusal TokenRefusal
+}
+
+// TokenRefusal is why a running workspace was given no repository token (#1001): a
+// closed set of reasons, never a token and never GitHub's words. The zero value is no
+// refusal.
+type TokenRefusal string
+
+const (
+	// TokenNoWriteAccess is GitHub saying the owner may not write to the repository.
+	TokenNoWriteAccess TokenRefusal = "no_write_access"
+	// TokenNotCovered is the workspaces App's installation not reaching the repository.
+	TokenNotCovered TokenRefusal = "not_covered"
+	// TokenOutsideTarget is the repository no longer inside the workspaces App's target.
+	TokenOutsideTarget TokenRefusal = "outside_target"
+	// TokenIDsUnrecorded is a workspace whose owner was never recorded by GitHub's ids
+	// (a row from before migration 88), whom nothing can prove.
+	TokenIDsUnrecorded TokenRefusal = "ids_unrecorded"
+)
+
+// Valid reports whether r is one of the reasons.
+func (r TokenRefusal) Valid() bool {
+	switch r {
+	case TokenNoWriteAccess, TokenNotCovered, TokenOutsideTarget, TokenIDsUnrecorded:
+		return true
+	default:
+		return false
+	}
+}
+
+// Describe is how a refusal is shown to the owner and an operator, or "" for none.
+func (r TokenRefusal) Describe() string {
+	switch r {
+	case TokenNoWriteAccess:
+		return "GitHub says its owner may not write to the repository"
+	case TokenNotCovered:
+		return "the workspaces App's installation does not reach the repository"
+	case TokenOutsideTarget:
+		return "the repository is not inside the workspaces App's target"
+	case TokenIDsUnrecorded:
+		return "its owner was never recorded by GitHub's ids, so nothing can prove they may write"
+	}
+
+	return ""
 }
 
 // DestroyProof is what a destroyed workspace's storage was settled on (#1085). The zero

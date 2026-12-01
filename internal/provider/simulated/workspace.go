@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -329,6 +330,7 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 	if spec.Workspace != nil {
 		r.previews = slices.Clone(spec.Workspace.PreviewPorts)
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
+		r.token = deliveredToken(spec)
 	}
 	p.host.instances[spec.Name] = r
 
@@ -361,6 +363,11 @@ func (p *Provider) LaunchWorkspace(
 		if ok && existing.owner == p.owner && existing.workload == spec.Workload &&
 			existing.workspace == spec.Workspace.WorkspaceID && existing.volume == spec.Workspace.Volume {
 			defer p.host.mu.Unlock()
+
+			// AND HANDED ITS TOKEN AGAIN, as a launch asked again delivers it (#1001).
+			if tok := deliveredToken(spec); tok != nil {
+				existing.token = tok
+			}
 
 			return p.render(existing), nil
 		}
@@ -474,6 +481,10 @@ func (p *Provider) ResumeWorkspace(
 	}
 
 	if existing, running := p.host.instances[spec.Name]; running && existing.owner == p.owner {
+		if tok := deliveredToken(spec); tok != nil {
+			existing.token = tok
+		}
+
 		return p.render(existing), nil
 	}
 
@@ -657,16 +668,69 @@ func (h *Host) HasVolume(volume string) bool {
 // The capabilities a workspace node assembles from, asserted where they are
 // declared so a change to either side fails the build here.
 var (
-	_ provider.GoldenCapturer     = (*Provider)(nil)
-	_ provider.GoldenSharer       = (*Provider)(nil)
-	_ provider.GoldenFetcher      = (*Provider)(nil)
-	_ provider.GoldenRemover      = (*Provider)(nil)
-	_ provider.GoldenReclaimer    = (*Provider)(nil)
-	_ provider.HostFingerprinter  = (*Provider)(nil)
-	_ provider.GoldenStore        = (*Provider)(nil)
-	_ provider.WorkspaceHost      = (*Provider)(nil)
-	_ provider.WorkspaceSuspender = (*Provider)(nil)
+	_ provider.GoldenCapturer        = (*Provider)(nil)
+	_ provider.GoldenSharer          = (*Provider)(nil)
+	_ provider.GoldenFetcher         = (*Provider)(nil)
+	_ provider.GoldenRemover         = (*Provider)(nil)
+	_ provider.GoldenReclaimer       = (*Provider)(nil)
+	_ provider.HostFingerprinter     = (*Provider)(nil)
+	_ provider.GoldenStore           = (*Provider)(nil)
+	_ provider.WorkspaceHost         = (*Provider)(nil)
+	_ provider.WorkspaceSuspender    = (*Provider)(nil)
+	_ provider.RepositoryTokenHolder = (*Provider)(nil)
 )
+
+// deliveredToken is the repository token a spec's delivery stage hands its guest, a
+// copy, or nil.
+func deliveredToken(spec provider.Spec) *agentauth.RepositoryToken {
+	if spec.Workspace == nil || spec.Workspace.Deliveries.RepositoryToken == nil {
+		return nil
+	}
+
+	tok := *spec.Workspace.Deliveries.RepositoryToken
+
+	return &tok
+}
+
+// UpdateRepositoryToken replaces a running workspace's repository token, refusing an
+// instance that is not this deployment's workspace and a token the guest's document
+// refuses, as Firecracker's does.
+func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance string, tok agentauth.RepositoryToken) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := tok.Validate(); err != nil {
+		return fmt.Errorf("simulated: %w", err)
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace {
+		return fmt.Errorf("simulated: there is no workspace VMM %s to give a repository token", instance)
+	}
+
+	r.token = &tok
+
+	return nil
+}
+
+// RepositoryToken is the repository token the guest of the running VMM of workspace
+// was last handed, and whether one runs and was handed one.
+func (h *Host) RepositoryToken(workspace string) (agentauth.RepositoryToken, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	for _, r := range h.instances {
+		if r.workload == provider.WorkloadWorkspace && r.workspace == workspace && r.token != nil {
+			return *r.token, true
+		}
+	}
+
+	return agentauth.RepositoryToken{}, false
+}
 
 // RestoredReleased reports a resumed instance released once it runs: the simulated
 // backend restores no guest, so nothing in it waits to be proved unique.

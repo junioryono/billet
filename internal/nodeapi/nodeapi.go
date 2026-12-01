@@ -21,6 +21,7 @@
 package nodeapi
 
 import (
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -186,7 +187,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 63
+	Version = 64
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -834,6 +835,20 @@ const (
 	// the field, and its guest is told no URLs, which an application learns from its own
 	// requests instead. Nothing else on the wire changes shape. MinVersion does not move.
 	VersionPreviewURLs = 63
+
+	// VersionRepositoryToken is the version from which a workspace's launch, fork and
+	// resume may carry its repository token as a delivery (WorkspaceDelivery of kind
+	// DeliveryRepositoryToken, #1001), which the node merges into the guest's metadata
+	// only once the fork is recorded proved unique and released, and from which the plane
+	// sends CommandWorkspaceDeliver, the renewal of that token in a running workspace.
+	//
+	// REFUSED, NEVER REPORTED: an older node refuses every delivery when it takes the
+	// command, so a workspace started there would never be given a token, and could never
+	// be given one later. So every launch, fork, resume and deliver of a workspace goes
+	// only to a process at this version (the pending command's minWire), token or not,
+	// and a workspace is placed only on a host registered at it (alloc.WorkspaceWireVersion,
+	// which a test holds equal). MinVersion does not move.
+	VersionRepositoryToken = 64
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.
@@ -1236,6 +1251,13 @@ type Command struct {
 
 	// Workspace is what a workspace or golden command asks (VersionWorkspaces).
 	Workspace *WorkspaceCommand `json:"workspace,omitempty"`
+}
+
+// LogValue renders a command by its id and kind alone: slog's JSON handler encodes a
+// struct with encoding/json, which writes every credential a command carries (an
+// attach's stream token, a workspace's repository token) as the wire does.
+func (c Command) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("id", c.ID), slog.String("kind", string(c.Kind)))
 }
 
 // AttachSpec names a lease's guest, and the stream to carry it on: a name and a single-use token,

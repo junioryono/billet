@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
@@ -216,14 +215,6 @@ func (a *WorkspaceAccess) tokensFor(repository string) (github.WorkspaceTokens, 
 	a.apps[target.Name] = keptApp{keyDigest: digest, tokens: tokens}
 
 	return tokens, nil
-}
-
-// GuestRepositoryToken is a minted token as the guest's metadata carries it: the one
-// place a github.RepositoryToken becomes agentauth's, so internal/github stays free
-// of the guest's words and nothing else hand-rolls the conversion.
-func GuestRepositoryToken(tok github.RepositoryToken) agentauth.RepositoryToken {
-	return agentauth.RepositoryToken{Repository: tok.Repository, Token: agentauth.Secret(tok.Bearer()),
-		Expiration: tok.ExpiresAt()}
 }
 
 // anyWorkspacesApp reports whether some target declares a workspaces App.

@@ -19,6 +19,7 @@ import (
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
 	"github.com/junioryono/billet/internal/workspace"
@@ -57,6 +58,13 @@ type WriteAccess interface {
 	// ProveOwner proves, by the ids recorded when the workspace was created, that
 	// its owner may still write to its repository, named as it was then.
 	ProveOwner(ctx context.Context, repository string, owner alloc.ProvedOwner) error
+	// Mint proves, by the ids the workspace recorded, that its owner may still write,
+	// and mints its repository token for that one repository (#1001). GitHub's refusal
+	// is github.ErrNoWriteAccess, ErrNotCovered or ErrOutsideTarget; a grant other than
+	// the one asked is github.ErrScopeMismatch; anything else is could-not-tell.
+	Mint(ctx context.Context, ws workspace.Workspace) (github.RepositoryToken, error)
+	// Revoke ends a repository token at GitHub.
+	Revoke(ctx context.Context, tok github.RepositoryToken) error
 }
 
 // ErrNoWriteProof is a create or a fork asked of a controller that can prove
@@ -126,6 +134,12 @@ type Controller struct {
 
 	// previewOrigin is each preview port's URL, nil when the edge serves no previews.
 	previewOrigin func(port uint16, workspace string) string
+
+	// tokens is every workspace compute's repository tokens, by compute id, and
+	// revoking the tokens whose revocation GitHub did not confirm (tokens.go). Only the
+	// pass reads or writes them, and passes are serial.
+	tokens   map[string]*computeTokens
+	revoking []github.RepositoryToken
 }
 
 // Option configures a Controller.
@@ -184,6 +198,7 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 		every: 5 * time.Second, sweepEvery: 10 * time.Minute,
 		findEvery: 30 * time.Second, absenceGrace: 2 * time.Minute,
 		absentSince: map[string]time.Time{}, lastFind: map[string]time.Time{},
+		tokens: map[string]*computeTokens{},
 	}
 
 	for _, opt := range opts {
@@ -555,7 +570,8 @@ func (c *Controller) Pass(ctx context.Context) error {
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.
 	errs := []error{
-		c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx), c.views(ctx), c.idle(ctx),
+		c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx), c.renewTokens(ctx), c.views(ctx),
+		c.idle(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a

@@ -48,6 +48,8 @@ type scriptedWire struct {
 	badSuspend bool
 	// shareFails and fetchFails answer every share and every fetch with a failure.
 	shareFails, fetchFails bool
+	// deliverFails answers every deliver as one whose answer cannot be told.
+	deliverFails bool
 
 	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
 	// newest where it says none; a command whose floor is above it is not delivered.
@@ -70,8 +72,13 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 		return nodeplane.WorkspaceTarget{}, false
 	}
 
+	wire, said := w.wires[name]
+	if !said {
+		wire = nodeapi.VersionRepositoryToken
+	}
+
 	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
-		Wire: nodeapi.VersionWorkspaceStore, Provider: config.ProviderFirecracker}, true
+		Wire: wire, Provider: config.ProviderFirecracker}, true
 }
 
 func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nodeapi.CommandKind,
@@ -120,6 +127,10 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	if w.goldenAbsent && kind == nodeapi.CommandWorkspaceLaunch {
 		return nodeapi.CommandResult{Error: "the golden is not on this host",
 			Workspace: &nodeapi.WorkspaceResult{NothingStarted: true, Absent: true}}, incarnation, nil
+	}
+
+	if w.deliverFails && kind == nodeapi.CommandWorkspaceDeliver {
+		return nodeapi.CommandResult{Error: "whether it took its repository token could not be told"}, incarnation, nil
 	}
 
 	if (w.shareFails && kind == nodeapi.CommandGoldenShare) || (w.fetchFails && kind == nodeapi.CommandGoldenFetch) {
@@ -230,7 +241,7 @@ func controllerWith(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceStore, WireVersion: nodeapi.VersionWorkspaceStore,
+		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionRepositoryToken, WireVersion: nodeapi.VersionRepositoryToken,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {

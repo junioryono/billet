@@ -206,9 +206,13 @@ func (p *Provider) launchWorkspaceOnce(
 	if !found {
 		// THE RESTORE ATTACHES NOTHING: its VMM's slots are the golden's empty
 		// placeholders, and the checkout replaces one below.
+		// NOR IS IT HANDED A CREDENTIAL: it runs before the fork is proved unique, and its
+		// metadata names what is delivered by kind alone (#1001); the token is merged once
+		// the fork is recorded proved and released, below.
 		restore := spec
 		ws := *spec.Workspace
 		ws.Volume = ""
+		ws.Deliveries = ws.Deliveries.Withheld()
 		restore.Workspace = &ws
 
 		if inst, err = p.Restore(ctx, restore, snapshot, want); err != nil {
@@ -250,7 +254,7 @@ func (p *Provider) launchWorkspaceOnce(
 		}
 	}
 
-	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume); err != nil {
+	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume, spec.Workspace.Deliveries); err != nil {
 		unproved := errors.Is(err, errNeverReleased) || errors.Is(err, errNeverProved)
 
 		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name, unproved); derr != nil {
@@ -372,11 +376,14 @@ func (p *Provider) vmmNeverStartedOrExited(j jail) bool {
 //     attachment (CheckoutDevice), unless that record and the slot both already say
 //     so: the device node is renamed into the slot before the PATCH, so a slot that
 //     holds the device proves nothing about what the VMM has open;
+//   - its deliveries handed over (#1001), the fork proved unique and released;
 //   - and only then the guest told.
 //
 // AN ATTACHED CHECKOUT IS FINISHED WITHOUT THE STORE: a re-asked launch of a fork whose
-// recorded attachment the slot still holds only tells the guest again.
-func (p *Provider) attachCheckout(ctx context.Context, name, volume string) error {
+// recorded attachment the slot still holds only delivers and tells the guest again.
+func (p *Provider) attachCheckout(ctx context.Context, name, volume string,
+	deliveries provider.WorkspaceDeliveries,
+) error {
 	volumes, err := p.workspaceVolumes()
 	if err != nil {
 		return err
@@ -456,6 +463,18 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		res.CheckoutMarked = true
 
 		if err := p.writeResources(j, res); err != nil {
+			return err
+		}
+	}
+
+	// THE DELIVERY STAGE'S CREDENTIALS, BEFORE THE GUEST IS TOLD ITS CHECKOUT (#1001): the
+	// fork was checked proved unique and released above, under this hold of the lease's
+	// lock, and its agent touches nothing of the workspace until checkout-bytes, so a token
+	// is in place before anything could ask for it. A merge that fails is could-not-tell:
+	// the checkout is marked, so the fork is left running, and the launch asked again
+	// delivers it again.
+	if tok := deliveries.RepositoryToken; tok != nil {
+		if err := p.repositoryTokenLocked(ctx, j, res, *tok); err != nil {
 			return err
 		}
 	}

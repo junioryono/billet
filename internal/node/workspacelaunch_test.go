@@ -7,7 +7,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
@@ -154,7 +156,7 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 	r, host := launchingRunner(t, nil)
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), &out); err != nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, aLaunch(), provider.WorkspaceDeliveries{}, &out); err != nil {
 		t.Fatalf("workspaceLaunch: %v", err)
 	}
 
@@ -195,7 +197,7 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		change(&cmd)
 
 		var out nodeapi.WorkspaceResult
-		if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+		if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
 			t.Errorf("%s: the launch succeeded", name)
 		}
 
@@ -217,7 +219,7 @@ func TestALaunchOfARunningWorkspaceIsAskedToFinish(t *testing.T) {
 	r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err != nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err != nil {
 		t.Fatalf("workspaceLaunch: %v", err)
 	}
 
@@ -239,7 +241,7 @@ func TestALaunchOfAStoppedWorkspaceIsReconciledByTheBackend(t *testing.T) {
 	host.tearsDown = true
 
 	var out nodeapi.WorkspaceResult
-	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+	if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
 		t.Fatal("the launch of a stopped workspace succeeded")
 	}
 
@@ -295,7 +297,7 @@ func TestAFailedStartSaysNothingStartedOnlyOnTheCheckoutsProof(t *testing.T) {
 			host.tearsDown, host.held, host.heldErr = true, tc.held, tc.heldErr
 
 			var out nodeapi.WorkspaceResult
-			if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out); err == nil {
+			if err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out); err == nil {
 				t.Fatal("the failed start succeeded")
 			}
 
@@ -344,32 +346,169 @@ func TestAStartForAnotherBackendIsAnsweredNeither(t *testing.T) {
 	}
 }
 
-// A DELIVERY OF A KIND NOTHING DEFINES (none is yet; each is delivered only to a fork
-// recorded proved unique and released, #938): a start naming any delivery is refused
-// when the command is taken, the launch, the fork and a resume of a compute
-// already running alike, before the backend is asked anything and before any answer a
-// start gives itself.
+// aDelivered is a repository token's delivery for aLaunch's repository.
+func aDelivered() nodeapi.WorkspaceDelivery {
+	return nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryRepositoryToken, Repository: "acme/web",
+		Token: "ghs_delivered", ExpiresAt: time.Now().Add(time.Hour).Truncate(time.Second)}
+}
+
+// A DELIVERY THIS NODE DOES NOT DEFINE, OR NOT WHOLE (each is delivered only to a fork
+// recorded proved unique and released, #938): a start naming one is refused when the
+// command is taken, the launch, the fork and a resume of a compute already running
+// alike, before the backend is asked anything and before any answer a start gives
+// itself, and the refusal quotes no token.
 func TestADeliveryIsRefusedBeforeAnyStartAnswers(t *testing.T) {
 	t.Parallel()
 
+	unknown := aDelivered()
+	unknown.Kind = "model-credential"
+	another := aDelivered()
+	another.Repository = "acme/other"
+	unprintable := aDelivered()
+	unprintable.Token = "ghs delivered"
+
+	for why, deliveries := range map[string][]nodeapi.WorkspaceDelivery{
+		"a kind nothing defines":         {unknown},
+		"another repository's token":     {another},
+		"a token git could not be given": {unprintable},
+		"two tokens":                     {aDelivered(), aDelivered()},
+	} {
+		cmd := aLaunch()
+		cmd.Repository = "acme/web"
+		name := provider.InstanceName(cmd.Compute)
+		cmd.Deliveries = deliveries
+
+		for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
+			nodeapi.CommandWorkspaceResume} {
+			r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
+
+			res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
+			if res.OK || !strings.Contains(res.Error, "deliver") || res.Workspace == nil ||
+				res.Workspace.NothingStarted || res.Workspace.Stopped {
+				t.Errorf("%s naming %s = %+v (%s), want it refused, answered neither", kind, why, res.Workspace,
+					res.Error)
+			}
+
+			if strings.Contains(res.Error, "ghs") {
+				t.Errorf("%s naming %s quoted the token: %s", kind, why, res.Error)
+			}
+
+			if len(host.specs()) != 0 {
+				t.Errorf("%s naming %s asked the backend %d times", kind, why, len(host.specs()))
+			}
+		}
+	}
+}
+
+// A WORKSPACE'S TOKEN REACHES ITS BACKEND WITH ITS START, AS THE GUEST'S DOCUMENT CARRIES
+// IT (#1001), and a delivery to anything but a workspace's start is refused unasked.
+func TestATokenReachesTheBackendWithTheStart(t *testing.T) {
+	t.Parallel()
+
 	cmd := aLaunch()
-	name := provider.InstanceName(cmd.Compute)
-	cmd.Deliveries = []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}
+	cmd.Repository = "acme/web"
+	cmd.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
 
-	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
-		nodeapi.CommandWorkspaceResume} {
-		r, host := launchingRunner(t, map[string]*provider.Instance{name: {ID: name, Name: name, Running: true}})
+	r, host := launchingRunner(t, nil)
 
-		res := r.WorkspaceCommand(t.Context(), kind, cmd, false)
-		if res.OK || !strings.Contains(res.Error, "no delivery is") || res.Workspace == nil || res.Workspace.NothingStarted ||
-			res.Workspace.Stopped {
-			t.Errorf("%s naming a delivery = %+v (%s), want it refused, answered neither", kind, res.Workspace,
-				res.Error)
-		}
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, false); !res.OK {
+		t.Fatalf("a launch with a token = %+v (%s)", res.Workspace, res.Error)
+	}
 
-		if len(host.specs()) != 0 {
-			t.Errorf("%s naming a delivery asked the backend %d times", kind, len(host.specs()))
-		}
+	specs := host.specs()
+	if len(specs) != 1 || specs[0].Workspace == nil || specs[0].Workspace.Deliveries.RepositoryToken == nil {
+		t.Fatalf("the backend was asked %d starts, and the token reached none of them", len(specs))
+	}
+
+	got := *specs[0].Workspace.Deliveries.RepositoryToken
+	want := aDelivered()
+
+	if got.Repository != "acme/web" || got.Token.Reveal() != "ghs_delivered" || !got.Expiration.Equal(want.ExpiresAt) {
+		t.Errorf("the backend was given %s", got)
+	}
+
+	// THE ONE CONVERSION IS THE GUEST'S DOCUMENT, WHOLE: what the backend merges reads back.
+	doc, err := got.Document()
+	if err != nil {
+		t.Fatalf("Document: %v", err)
+	}
+
+	if back, err := agentauth.ParseRepositoryToken(doc); err != nil || back.Token.Reveal() != "ghs_delivered" {
+		t.Errorf("the guest would read %s, %v", back, err)
+	}
+
+	build := aLaunch()
+	build.Deliveries = []nodeapi.WorkspaceDelivery{aDelivered()}
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandGoldenBuild, build, false); res.OK ||
+		!strings.Contains(res.Error, "only a workspace's start") {
+		t.Errorf("a golden build carrying a token = %+v (%s), want it refused", res.Workspace, res.Error)
+	}
+
+	if n := len(host.specs()); n != 1 {
+		t.Errorf("a refused golden build asked the backend; %d starts in all", n)
+	}
+}
+
+// tokenHost is a launching host that also renews a running workspace's token.
+type tokenHost struct {
+	*launchingHost
+
+	renewed []string
+	err     error
+}
+
+func (h *tokenHost) UpdateRepositoryToken(_ context.Context, instance string, tok agentauth.RepositoryToken) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.renewed = append(h.renewed, instance+" "+tok.Token.Reveal())
+
+	return h.err
+}
+
+// A DELIVER RENEWS THE TOKEN THROUGH THE BACKEND, and only one that can (#1001): it is
+// answered by the backend's word, and a backend that cannot renew is refused by name.
+func TestADeliverRenewsTheTokenThroughTheBackend(t *testing.T) {
+	t.Parallel()
+
+	cmd := nodeapi.WorkspaceCommand{Compute: strings.Repeat("b", workspace.IDLength), Repository: "acme/web",
+		Provider: config.ProviderFirecracker, Deliveries: []nodeapi.WorkspaceDelivery{aDelivered()}}
+
+	r, host := launchingRunner(t, nil)
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, true); res.OK ||
+		!strings.Contains(res.Error, "cannot renew") {
+		t.Errorf("a deliver to a backend that cannot renew = %+v (%s), want it refused", res.Workspace, res.Error)
+	}
+
+	renewing := &tokenHost{launchingHost: host}
+	a, node := newAllocatorWithHost(t)
+	r = New(workspaceLedger{Allocator: a}, node, &fakeJIT{setID: 7}, renewing, nil)
+
+	// ON A DRAINING NODE TOO: a renewal starts nothing.
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, true); !res.OK {
+		t.Fatalf("a deliver = %+v (%s)", res.Workspace, res.Error)
+	}
+
+	if want := provider.InstanceName(cmd.Compute) + " ghs_delivered"; len(renewing.renewed) != 1 ||
+		renewing.renewed[0] != want {
+		t.Errorf("the backend renewed %q, want %q", renewing.renewed, want)
+	}
+
+	renewing.err = errors.New("whether it took its repository token could not be told")
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, cmd, false); res.OK ||
+		!strings.Contains(res.Error, "could not be told") {
+		t.Errorf("a deliver the backend could not prove = %+v (%s), want its error", res.Workspace, res.Error)
+	}
+
+	empty := cmd
+	empty.Deliveries = nil
+
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandWorkspaceDeliver, empty, false); res.OK ||
+		!strings.Contains(res.Error, "nothing to deliver") {
+		t.Errorf("a deliver of nothing = %+v (%s), want it refused", res.Workspace, res.Error)
 	}
 }
 
@@ -574,7 +713,7 @@ func TestAWorkspaceIsStartedOnlyOnTheStoreItNames(t *testing.T) {
 
 		var out nodeapi.WorkspaceResult
 
-		err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, &out)
+		err := r.workspaceLaunch(t.Context(), nodeapi.CommandWorkspaceLaunch, cmd, provider.WorkspaceDeliveries{}, &out)
 
 		switch {
 		case c.starts && (err != nil || len(host.specs()) != 1):

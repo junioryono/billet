@@ -584,46 +584,49 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		answer func(map[string]any)
+		// scope says the grant is other than the one asked (ErrScopeMismatch), the
+		// installation's configuration rather than a passing fault.
+		scope bool
 	}{
 		{"two repositories", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID, "full_name": "acme/widgets"},
 				map[string]any{"id": 99, "full_name": "acme/other"}}
-		}},
+		}, true},
 		{"another repository", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": 99, "full_name": "acme/widgets"}}
-		}},
-		{"no repository named", func(a map[string]any) { delete(a, "repositories") }},
-		{"every repository", func(a map[string]any) { a["repository_selection"] = "all" }},
-		{"no selection said", func(a map[string]any) { delete(a, "repository_selection") }},
-		{"a selection echoing the token", func(a map[string]any) { a["repository_selection"] = mintedTok }},
+		}, true},
+		{"no repository named", func(a map[string]any) { delete(a, "repositories") }, true},
+		{"every repository", func(a map[string]any) { a["repository_selection"] = "all" }, true},
+		{"no selection said", func(a map[string]any) { delete(a, "repository_selection") }, true},
+		{"a selection echoing the token", func(a map[string]any) { a["repository_selection"] = mintedTok }, true},
 		{"administration", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "write", "pull_requests": "write", "administration": "write"}
-		}},
+		}, true},
 		{"a permission named as the token", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "write", "pull_requests": "write", mintedTok: mintedTok}
-		}},
+		}, true},
 		{"read where write was asked", func(a map[string]any) {
 			a["permissions"] = map[string]any{"contents": "read", "pull_requests": "write"}
-		}},
-		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }},
+		}, true},
+		{"a field of the wrong type", func(a map[string]any) { a["permissions"] = "everything" }, false},
 		{"no repository name", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID}}
-		}},
+		}, false},
 		{"the repository renamed since the proof", func(a map[string]any) {
 			a["repositories"] = []any{map[string]any{"id": fakeRepoID, "full_name": "acme/gadgets"}}
-		}},
+		}, false},
 		{"a day's life", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 		{"already expired", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 		{"just past the hour and its skew", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(66 * time.Minute).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 		{"already past its renewal", func(a map[string]any) {
 			a["expires_at"] = time.Now().Add(RepositoryTokenRenewal - time.Minute).UTC().Format(time.RFC3339)
-		}},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -649,6 +652,10 @@ func TestAMintedTokenReachingMoreThanAskedIsRevokedAndRefused(t *testing.T) {
 			// THE OWNER'S ACCESS WAS JUST PROVED: a refused answer is could-not-tell.
 			if !Undecided(err) || errors.Is(err, ErrNoWriteAccess) {
 				t.Errorf("a refused answer reads as a verdict: %v", err)
+			}
+
+			if got := errors.Is(err, ErrScopeMismatch); got != tc.scope {
+				t.Errorf("the refusal is a scope mismatch: %t, want %t: %v", got, tc.scope, err)
 			}
 
 			if n := f.revocations.Load(); n != 1 {
@@ -950,6 +957,11 @@ func TestAMintAnswerThatBreaksOffIsRefused(t *testing.T) {
 	_, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
 	if err == nil || !strings.Contains(err.Error(), "GitHub confirmed it revoked") || f.revocations.Load() != 1 {
 		t.Errorf("a mint broken off after its token: %v, %d revocations", err, f.revocations.Load())
+	}
+
+	// A PASSING FAULT, NOT THE INSTALLATION'S SCOPE: asked again at once.
+	if errors.Is(err, ErrScopeMismatch) {
+		t.Errorf("a mint broken off reads as a scope mismatch: %v", err)
 	}
 
 	before := newWorkspacesFake(t)

@@ -48,6 +48,10 @@ type WorkspaceResponse struct {
 	ForkedFrom string `json:"forked_from"`
 	// Recovery says why a workspace needs recovery, which only an operator gives it.
 	Recovery string `json:"recovery"`
+	// TokenRefusal says why its running VMM has no repository token, so a push from it
+	// fails: GitHub refused its owner, or nothing can prove them (#1001). Empty when none
+	// was refused.
+	TokenRefusal string `json:"token_refusal"`
 	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
 	// recommended, and nothing is stopped.
 	IdleWarnedAt string `json:"idle_warned_at"`

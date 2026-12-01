@@ -356,6 +356,7 @@ type Workspace struct {
 	OrganisationID int64
 	RepositoryID   int64
 	Network        string
+	TokenRefusal   string
 }
 
 type WorkspaceCompute struct {

@@ -27,6 +27,12 @@ func (r refusingAccess) ProveNewOwner(context.Context, string, string, string) (
 
 func (r refusingAccess) ProveOwner(context.Context, string, alloc.ProvedOwner) error { return r.err }
 
+func (r refusingAccess) Mint(context.Context, workspace.Workspace) (github.RepositoryToken, error) {
+	return github.RepositoryToken{}, r.err
+}
+
+func (r refusingAccess) Revoke(context.Context, github.RepositoryToken) error { return nil }
+
 // edgeOver is the edge's workspaces over the same ledger a controller runs, proving
 // owners with access.
 func edgeOver(t *testing.T, a *alloc.Allocator, access workspacectl.WriteAccess) *edgeWorkspaces {

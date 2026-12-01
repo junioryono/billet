@@ -1,29 +1,73 @@
 package firecracker
 
 import (
+	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/agentauth"
+	"github.com/junioryono/billet/internal/provider"
 )
 
-const renewedToken = "ghs_RENEWED-TOKEN-DO-NOT-LEAK"
+const (
+	renewedToken   = "ghs_RENEWED-TOKEN-DO-NOT-LEAK"
+	deliveredToken = "ghs_DELIVERED-TOKEN-DO-NOT-LEAK"
+)
 
 func aRenewedToken() agentauth.RepositoryToken {
 	return agentauth.RepositoryToken{Repository: "acme/widgets", Token: agentauth.Secret(renewedToken),
 		Expiration: time.Date(2026, 11, 30, 6, 0, 0, 0, time.UTC)}
 }
 
-// A RUNNING GUEST'S REPOSITORY TOKEN IS REPLACED BY ONE PATCH OF ITS ONE KEY, asked
+// aTokenSpec is a workspace launch with its own checkout whose delivery stage is
+// handed a repository token.
+func aTokenSpec(t *testing.T) provider.Spec {
+	t.Helper()
+
+	spec := aCheckoutSpec(t)
+	tok := agentauth.RepositoryToken{Repository: "acme/widgets", Token: agentauth.Secret(deliveredToken),
+		Expiration: time.Date(2026, 11, 30, 7, 0, 0, 0, time.UTC)}
+	spec.Workspace.Deliveries = provider.WorkspaceDeliveries{RepositoryToken: &tok}
+
+	return spec
+}
+
+// launchedFork is a workspace fork launched, proved unique, released and given its
+// checkout, and its VMM.
+func launchedFork(t *testing.T) (*harness, *fakeVMM) {
+	t.Helper()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	return h, vmm
+}
+
+// tokenIn is the repository token a metadata body carries under its one key, "" for
+// none.
+func tokenIn(body map[string]any) string {
+	latest, _ := body["latest"].(map[string]any)
+	meta, _ := latest["meta-data"].(map[string]any)
+	billet, _ := meta["billet"].(map[string]any)
+	doc, _ := billet[agentauth.MetadataRepositoryToken].(string)
+
+	return doc
+}
+
+// A RUNNING WORKSPACE'S REPOSITORY TOKEN IS REPLACED BY ONE PATCH OF ITS ONE KEY, asked
 // of the VMM that says it is the jail's, as its model credential is.
 func TestARunningGuestsRepositoryTokenIsReplacedAndNothingElse(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
-	_, vmm := h.launch(t)
-
+	h, vmm := launchedFork(t)
 	before := len(vmm.calls())
 
 	if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken()); err != nil {
@@ -31,11 +75,12 @@ func TestARunningGuestsRepositoryTokenIsReplacedAndNothingElse(t *testing.T) {
 	}
 
 	vmm.mu.Lock()
-	puts := vmm.puts[before:]
+	puts := slices.Clone(vmm.puts[len(vmm.puts)-1:])
 	vmm.mu.Unlock()
 
-	if len(puts) != 1 || puts[0].method != "PATCH" || puts[0].path != "/mmds" {
-		t.Fatalf("calls after the launch: %v", vmm.calls()[before:])
+	if got := vmm.calls()[before:]; len(got) != 1 || len(puts) != 1 || puts[0].method != "PATCH" ||
+		puts[0].path != "/mmds" {
+		t.Fatalf("calls after the launch: %v", got)
 	}
 
 	// THE WHOLE PATCH IS ONE KEY DEEP AT EVERY LEVEL: a sibling anywhere in it would
@@ -58,14 +103,60 @@ func TestARunningGuestsRepositoryTokenIsReplacedAndNothingElse(t *testing.T) {
 		t.Errorf("the patch names more than the token, so it could overwrite what the guest has: %v", node)
 	}
 
-	doc, ok := node[agentauth.MetadataRepositoryToken].(string)
-	if !ok {
-		t.Fatalf("the patch carries no repository token: %v", node)
-	}
-
-	got, err := agentauth.ParseRepositoryToken(doc)
+	got, err := agentauth.ParseRepositoryToken(tokenIn(puts[0].body))
 	if err != nil || got.Token.Reveal() != renewedToken || got.Repository != "acme/widgets" {
 		t.Errorf("the guest would read %v, %v", got, err)
+	}
+}
+
+// ONLY A WORKSPACE'S FORK RECORDED PROVED UNIQUE AND RELEASED IS GIVEN A TOKEN (#1001): a
+// job's guest, a fork whose proof was never recorded and one never recorded released are
+// each refused before the VMM is asked anything, and the refusal quotes no token.
+func TestARepositoryTokenReachesOnlyAProvedReleasedWorkspace(t *testing.T) {
+	t.Parallel()
+
+	job := newHarness(t)
+	_, jobVMM := job.launch(t)
+	before := len(jobVMM.calls())
+
+	if err := job.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken()); err == nil ||
+		!strings.Contains(err.Error(), "not a workspace") || strings.Contains(err.Error(), renewedToken) {
+		t.Errorf("a job's guest was given a token: %v", err)
+	}
+
+	if got := jobVMM.calls()[before:]; len(got) != 0 {
+		t.Errorf("a job's VMM was asked %v", got)
+	}
+
+	for name, change := range map[string]func(*resources){
+		"never recorded proved":   func(res *resources) { res.Unique = nil },
+		"an empty proof":          func(res *resources) { res.Unique = &uniqueRecord{} },
+		"never recorded released": func(res *resources) { res.Released = false },
+	} {
+		h, vmm := launchedFork(t)
+		j := h.p.jailFor(theInstance)
+
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		change(&res)
+
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Fatal(err)
+		}
+
+		before := len(vmm.calls())
+
+		if err := h.p.UpdateRepositoryToken(t.Context(), theInstance, aRenewedToken()); err == nil ||
+			!strings.Contains(err.Error(), "proved unique and released") {
+			t.Errorf("a fork %s was given a token: %v", name, err)
+		}
+
+		if got := vmm.calls()[before:]; len(got) != 0 {
+			t.Errorf("the VMM of a fork %s was asked %v", name, got)
+		}
 	}
 }
 
@@ -75,8 +166,7 @@ func TestARunningGuestsRepositoryTokenIsReplacedAndNothingElse(t *testing.T) {
 func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
-	_, vmm := h.launch(t)
+	h, vmm := launchedFork(t)
 
 	vmm.mu.Lock()
 	vmm.id = "someone-else"
@@ -94,8 +184,7 @@ func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 	}
 
 	// A TOKEN A GUEST COULD NOT USE IS NEVER SENT, asked of a VMM that would take it.
-	healthy := newHarness(t)
-	_, good := healthy.launch(t)
+	healthy, good := launchedFork(t)
 	before = len(good.calls())
 
 	if err := healthy.p.UpdateRepositoryToken(t.Context(), theInstance, agentauth.RepositoryToken{}); err == nil ||
@@ -107,8 +196,7 @@ func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 		t.Errorf("an empty token reached the VMM: %v", got)
 	}
 
-	h2 := newHarness(t)
-	_, vmm2 := h2.launch(t)
+	h2, vmm2 := launchedFork(t)
 	before = len(vmm2.calls())
 	peers := &refusingPeers{}
 	h2.p.apiAs = peers.client
@@ -125,8 +213,7 @@ func TestARepositoryTokenReachesOnlyTheJailsOwnVMM(t *testing.T) {
 func TestAVMMsRefusalOfARepositoryTokenIsNotQuoted(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t)
-	_, vmm := h.launch(t)
+	h, vmm := launchedFork(t)
 
 	vmm.mu.Lock()
 	vmm.refuse["/mmds"] = "refused " + renewedToken
@@ -139,5 +226,156 @@ func TestAVMMsRefusalOfARepositoryTokenIsNotQuoted(t *testing.T) {
 
 	if strings.Contains(err.Error(), renewedToken) {
 		t.Errorf("the VMM's answer is in the error: %v", err)
+	}
+}
+
+// A WORKSPACE'S TOKEN IS HANDED OVER ONLY AFTER ITS FORK IS PROVED AND RELEASED, AND
+// BEFORE ITS GUEST IS TOLD ITS CHECKOUT (#1001): the restore's metadata names the
+// delivery by kind alone and carries no token, and the token is merged after the slot
+// holds the checkout and before checkout-bytes, the first thing the guest's agent waits
+// for once its delivery stage has passed.
+func TestAWorkspacesTokenIsMergedAfterItsProofAndBeforeItsCheckout(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := launchWorkspace(t, h, aTokenSpec(t), want)
+	if err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	body, ok := vmm.bodyPut("/mmds")
+	if !ok {
+		t.Fatal("the restore placed no metadata")
+	}
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if strings.Contains(string(raw), deliveredToken) {
+		t.Fatal("the restore's metadata, installed before the fork is proved unique, carries the token")
+	}
+
+	latest, _ := body["latest"].(map[string]any)
+	meta, _ := latest["meta-data"].(map[string]any)
+	billet, _ := meta["billet"].(map[string]any)
+
+	if got := billet["deliveries"]; got != `[{"kind":"repository-token"}]` {
+		t.Errorf("the restore's metadata names deliveries %v, want the token's kind alone", got)
+	}
+
+	var order []string
+
+	for _, p := range patched(vmm) {
+		switch {
+		case p.path == "/vm" && p.body["state"] == "Resumed":
+			order = append(order, "resumed")
+		case p.path == "/drives/cache0":
+			order = append(order, "cache0")
+		case p.path == "/mmds" && tokenIn(p.body) != "":
+			got, err := agentauth.ParseRepositoryToken(tokenIn(p.body))
+			if err != nil || got.Token.Reveal() != deliveredToken {
+				t.Errorf("the guest would read %v, %v", got, err)
+			}
+
+			order = append(order, "token")
+		case p.path == "/mmds" && checkoutSignal(p) != "":
+			order = append(order, "signal")
+		}
+	}
+
+	if want := []string{"resumed", "cache0", "token", "signal"}; !slices.Equal(order, want) {
+		t.Errorf("the fork was given %q, want %q", order, want)
+	}
+
+	// A WORKSPACE GIVEN NO TOKEN IS TOLD SO, and is merged none.
+	bare, _ := checkoutHarness(t)
+	bareVMM, err := launchWorkspace(t, bare, aCheckoutSpec(t), publishWorkspaceGolden(t, bare))
+	if err != nil {
+		t.Fatalf("LaunchWorkspace without a token: %v", err)
+	}
+
+	bareBody, _ := bareVMM.bodyPut("/mmds")
+	bareLatest, _ := bareBody["latest"].(map[string]any)
+	bareMeta, _ := bareLatest["meta-data"].(map[string]any)
+	bareBillet, _ := bareMeta["billet"].(map[string]any)
+
+	if got := bareBillet["deliveries"]; got != "[]" {
+		t.Errorf("a workspace given nothing names deliveries %v, want []", got)
+	}
+
+	for _, p := range patched(bareVMM) {
+		if p.path == "/mmds" && tokenIn(p.body) != "" {
+			t.Error("a workspace given no token was merged one")
+		}
+	}
+}
+
+// A TOKEN WHOSE MERGE FAILS LEAVES THE FORK RUNNING, ITS GUEST NOT YET TOLD ITS CHECKOUT,
+// AND THE LAUNCH ASKED AGAIN DELIVERS IT: the checkout is marked by then, so the fork may
+// hold its guest's writes and is never ended for it, and the failure quotes no token.
+func TestATokenWhoseMergeFailedIsDeliveredByTheReask(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	var vmm *fakeVMM
+
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		vmm = h.serveVMM(t, id)
+		vmm.mu.Lock()
+		vmm.failMetadataKey = agentauth.MetadataRepositoryToken
+		vmm.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	_, err := h.p.LaunchWorkspace(t.Context(), aTokenSpec(t), "gold-1", want)
+	if err == nil || !strings.Contains(err.Error(), "repository token could not be told") ||
+		strings.Contains(err.Error(), deliveredToken) {
+		t.Fatalf("a launch whose token merge failed = %v, want could-not-tell, quoting no token", err)
+	}
+
+	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
+		t.Fatalf("the fork whose token merge failed is found %t (%v), want it left running", found, err)
+	}
+
+	for _, p := range patched(vmm) {
+		if p.path == "/mmds" && checkoutSignal(p) != "" {
+			t.Fatal("the guest was told its checkout though its token was never merged")
+		}
+	}
+
+	vmm.mu.Lock()
+	vmm.failMetadataKey = ""
+	vmm.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(string) { t.Error("a launch asked again started a jailer") }
+	h.mu.Unlock()
+
+	asked := len(patched(vmm))
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aTokenSpec(t), "gold-1", want); err != nil {
+		t.Fatalf("the launch asked again: %v", err)
+	}
+
+	var tokens, signals int
+
+	for _, p := range patched(vmm)[asked:] {
+		switch {
+		case p.path == "/mmds" && tokenIn(p.body) != "":
+			tokens++
+		case p.path == "/mmds" && checkoutSignal(p) != "":
+			signals++
+		}
+	}
+
+	if tokens != 1 || signals != 1 {
+		t.Errorf("the re-ask merged %d tokens and told the guest %d times, want 1 and 1", tokens, signals)
 	}
 }

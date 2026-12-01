@@ -1635,6 +1635,27 @@ func (a *Allocator) RecordWorkspaceActivity(ctx context.Context, id string, at t
 	})
 }
 
+// SetWorkspaceTokenRefusal records why a workspace's running VMM was given no repository
+// token (#1001), or clears it with the zero refusal once one is delivered. An
+// observation: it moves no epoch, so it never fences a decision another writer read the
+// row for, and a value the ledger already holds writes nothing. A reason outside the
+// closed set is refused, so nothing but a reason is ever kept.
+func (a *Allocator) SetWorkspaceTokenRefusal(ctx context.Context, id string, why workspace.TokenRefusal) error {
+	if why != "" && !why.Valid() {
+		return fmt.Errorf("alloc: %q is not a reason a workspace's token is refused", why)
+	}
+
+	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if _, err := state.WriteQueries(tx).SetWorkspaceTokenRefusal(ctx, ledgerdb.SetWorkspaceTokenRefusalParams{
+			ID: id, TokenRefusal: string(why),
+		}); err != nil {
+			return fmt.Errorf("alloc: record why workspace %s has no repository token: %w", id, err)
+		}
+
+		return nil
+	})
+}
+
 // IdleWorkspace is a running workspace nothing has been seen to use.
 type IdleWorkspace struct {
 	ID, Owner, Organisation, Repository, Name string
@@ -2046,6 +2067,7 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 		ForkView: r.ForkView, Branch: r.Branch, Recovery: r.Recovery, LastActivityAt: r.LastActivityAt,
 		IdleWarnedAt: r.IdleWarnedAt, CreatedBy: r.CreatedBy, CreatedAt: r.CreatedAt,
 		UpdatedAt: r.UpdatedAt, DestroyedAt: r.DestroyedAt,
+		TokenRefusal: workspace.TokenRefusal(r.TokenRefusal),
 	}
 }
 

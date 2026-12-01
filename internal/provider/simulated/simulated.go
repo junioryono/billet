@@ -33,6 +33,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -132,6 +133,8 @@ type record struct {
 	// and previewURLs what its guest was told each one's URL is.
 	previews    []uint16
 	previewURLs []provider.PreviewURL
+	// token is the repository token its guest was last handed (#1001), nil for none.
+	token *agentauth.RepositoryToken
 }
 
 // Provider is the simulated backend for one deployment.

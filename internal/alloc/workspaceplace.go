@@ -14,13 +14,23 @@ import (
 const WorkspacesWireVersion = 52
 
 // WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node claims its checkout only in the store it names and accounts for every
-// jail of its deployment (nodeapi.VersionWorkspaceStore, mirrored for the same reason
-// and held equal by the same test), above the first that holds a fork's network (61),
-// proves it (59) and carries its network (58). An older node would claim a checkout in
-// a store the ledger does not name, let a fork reach the network before its proof, or
+// whose node takes the workspace's repository token, at its start and renewed
+// (nodeapi.VersionRepositoryToken, mirrored for the same reason and held equal by the
+// same test), above the first that claims its checkout only in the store it names (62),
+// holds a fork's network (61), proves it (59) and carries its network (58). An older
+// node would start a workspace that could never be given a token, claim a checkout in a
+// store the ledger does not name, let a fork reach the network before its proof, or
 // release it unproved. A golden build boots, and is placed from WorkspacesWireVersion.
-const WorkspaceWireVersion = 62
+const WorkspaceWireVersion = 64
+
+// WorkspaceRecoveryWireVersion is the oldest wire a node may register at on a host
+// holding a workspace's VMM: the first that recovers one as the ledger says, its
+// checkout in the store it names and its fork's network held until its proof
+// (nodeapi.VersionWorkspaceStore, mirrored and held equal by the same test). It is below
+// WorkspaceWireVersion on purpose: a node a version short of the token's wire recovers a
+// running workspace correctly and only goes without its token's renewal, and refusing
+// it would stop every such node a server-first upgrade meets.
+const WorkspaceRecoveryWireVersion = 62
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the

@@ -43,6 +43,13 @@ var (
 	// ErrOutsideTarget is a repository the target does not serve: another owner,
 	// or for a repository target any repository but its own.
 	ErrOutsideTarget = errors.New("github: the repository is not inside the workspaces App's target")
+	// ErrScopeMismatch is a mint GitHub answered with a token whose grant is not the one
+	// asked: another repository or more than one, a selection other than selected, or
+	// permissions other than the two asked. It is could-not-tell too (Undecided), since
+	// the owner's access was just proved; but it is the installation's configuration, not
+	// a passing fault, so a caller backs off rather than asking again at once (#1001).
+	ErrScopeMismatch = errors.New("github: GitHub minted a token reaching other than the one repository and " +
+		"two permissions asked (check the workspaces App installation's repository selection)")
 )
 
 // RepositoryTokenRenewal is how long before its expiry a repository token is
@@ -111,6 +118,13 @@ type RepositoryToken struct {
 	RepositoryID int64
 	// Repository is the canonical owner/name the token reaches.
 	Repository string
+}
+
+// NewRepositoryToken is a repository token from its parts, for a stand-in of the mint:
+// Mint is the one way a deployment comes by one.
+func NewRepositoryToken(bearer string, expiresAt time.Time, repositoryID int64, repository string) RepositoryToken {
+	return RepositoryToken{token: NewToken(bearer, expiresAt, mintedPermissions),
+		RepositoryID: repositoryID, Repository: repository}
 }
 
 // Bearer is the credential, for the guest's metadata alone.
@@ -372,6 +386,15 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 			errNoAnswer, proof.Repository, problem, revoke())
 	}
 
+	// A GRANT OTHER THAN THE ONE ASKED is refused the same way, and says it is the
+	// installation's configuration (ErrScopeMismatch), which asking again at once will not
+	// change.
+	refuseScope := func(problem string) (RepositoryToken, error) {
+		tok, err := refuse(problem)
+
+		return tok, fmt.Errorf("%w: %w", ErrScopeMismatch, err)
+	}
+
 	switch {
 	case exchanged != nil && status == http.StatusCreated && len(candidates) == 0:
 		// A 201 WHOSE TOKEN NEVER ARRIVED cannot be revoked by anyone: said, never
@@ -444,15 +467,15 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 		// replace it at once.
 		return refuse("its expiry is not within the hour a token lasts, past its renewal")
 	case out.Repositories == nil || len(*out.Repositories) != 1 || (*out.Repositories)[0].ID != proof.RepositoryID:
-		return refuse("it does not reach exactly the one repository asked for")
+		return refuseScope("it does not reach exactly the one repository asked for")
 	case !strings.EqualFold((*out.Repositories)[0].FullName, proof.Repository):
 		// RENAMED SINCE THE PROOF: the grant is still the one repository, and the
 		// workspace's checkout names it otherwise.
 		return refuse("the repository it reaches has been renamed since the proof")
 	case out.Selection == nil || *out.Selection != "selected":
-		return refuse("its repository selection is not selected")
+		return refuseScope("its repository selection is not selected")
 	case !exactlyMinted(out.Permissions):
-		return refuse("its permissions are not exactly contents and pull requests write")
+		return refuseScope("its permissions are not exactly contents and pull requests write")
 	}
 
 	return tok, nil

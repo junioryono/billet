@@ -446,6 +446,10 @@
             "description": "Storage says what a destroyed workspace's checkout was settled on: discarded, none ever made, or the discard not performed because its store was acknowledged lost; empty for one not destroyed, or destroyed before it was recorded.",
             "type": "string"
           },
+          "token_refusal": {
+            "description": "TokenRefusal says why its running VMM has no repository token, so a push from it fails: GitHub refused its owner, or nothing can prove them (#1001). Empty when none was refused.",
+            "type": "string"
+          },
           "updated_at": {
             "type": "string"
           }
@@ -468,6 +472,7 @@
           "requested_by",
           "state",
           "storage",
+          "token_refusal",
           "updated_at"
         ],
         "type": "object"
