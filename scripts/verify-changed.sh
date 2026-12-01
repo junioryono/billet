@@ -33,9 +33,9 @@
 #     single file is type-checked without the rest of its package (22 bogus
 #     `undefined` errors on one file, measured 2026-10-15);
 #   - billetlint's forksafe on the same packages, for darwin/arm64 and
-#     linux/amd64 as lint-custom.sh does, built once into a cache keyed by
-#     tools/lint's sources and the Go version: every session admin-merges, and a
-#     bare executable write in a test is a flake nothing else here would name.
+#     linux/amd64 as lint-custom.sh does, built from this checkout's tools/lint
+#     through Go's build cache: every session admin-merges, and a bare executable
+#     write in a test is a flake nothing else here would name.
 # A changed docs/ file runs scripts/gates/docs.sh when sphinx-build is on PATH (15 s and
 # 150 MB, measured 2026-10-15) and otherwise says CI's docs job runs it. A
 # changed .tf file runs `terraform fmt -check` on it when terraform is on PATH
@@ -72,7 +72,11 @@ if ! list=$(mktemp "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
 	cannot_tell "could not make a temporary file"
 fi
 sorted=$list.sorted
-trap 'rm -f "$list" "$sorted"' EXIT
+if ! work=$(mktemp -d "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
+	rm -f "$list"
+	cannot_tell "could not make a temporary directory"
+fi
+trap 'rm -f "$list" "$sorted"; rm -rf "$work"' EXIT
 
 # --no-renames lists both sides of a rename, so a file moved out of a package
 # still selects the package it left.
@@ -154,60 +158,30 @@ module_of() {
 	done
 }
 
-# billetlint_binary prints the path of a billetlint built from this checkout's
-# tools/lint, building it first unless the cache holds one built from the same
-# sources with the same Go.
+# billetlint_binary builds billetlint from this checkout's tools/lint into the
+# run's own directory and prints its path, and only its path: everything it says
+# goes to stderr.
 #
-# KEYED BY CONTENT, not by commit: an uncommitted edit to an analyzer is a
-# different binary. The key is git's hash of every file under tools/lint outside
-# testdata, which the build never reads, and of `go version`. The binary is built
-# beside its final name and renamed into place, so a run that stops halfway
-# leaves nothing a later run would take for a binary.
-#
-# ITS STDOUT IS THE PATH AND NOTHING ELSE; everything it says goes to stderr.
+# EVERY RUN, THROUGH GO'S BUILD CACHE. That cache keys a build by every input it
+# reads (sources, the toolchain, GOFLAGS), so an unchanged analyzer is a link of
+# about two seconds (measured 2026-12-01) and an edited one, committed or not, is
+# never answered with a stale binary. A cache of our own keyed by a hash of the
+# file list missed inputs four ways in review. Built for this host, whatever
+# GOOS the caller exported, and from tools/lint by its absolute path, never
+# through CDPATH.
 billetlint_binary() {
-	local cache listed files="" path sum key
-	cache=${VERIFY_BILLETLINT_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/billet/billetlint}
-
-	if [ ! -f tools/lint/go.mod ]; then
+	if [ ! -f "$root/tools/lint/go.mod" ]; then
 		say "tools/lint/go.mod is missing, so billetlint cannot be built" >&2
 		return 1
 	fi
-	if ! listed=$(git ls-files --cached --others --exclude-standard -- tools/lint); then
-		say "could not list tools/lint's files" >&2
-		return 1
-	fi
-	# A file the index holds and the worktree deleted is not a source any more.
-	while IFS= read -r path; do
-		case "$path" in
-		*/testdata/*) continue ;;
-		esac
-		[ -f "$path" ] && files="$files$path"$'\n'
-	done <<<"$listed"
-	if [ -z "$files" ]; then
-		say "tools/lint holds no file to build billetlint from" >&2
-		return 1
-	fi
-	if ! files=$(printf '%s' "$files" | LC_ALL=C sort) ||
-		! sum=$(printf '%s\n' "$files" | git hash-object --stdin-paths); then
-		say "could not hash tools/lint's files" >&2
-		return 1
-	fi
-	if ! key=$({ printf '%s\n' "$files" "$sum" && go version; } | git hash-object --stdin); then
-		say "could not key the billetlint cache" >&2
+
+	say "building billetlint from tools/lint" >&2
+	if ! (CDPATH='' cd -- "$root/tools/lint" &&
+		env -u GOOS -u GOARCH go build -o "$work/billetlint" ./cmd/billetlint) >&2; then
 		return 1
 	fi
 
-	if [ ! -x "$cache/$key/billetlint" ]; then
-		say "building billetlint from tools/lint into $cache/$key" >&2
-		if ! mkdir -p "$cache/$key" ||
-			! (cd tools/lint && go build -o "$cache/$key/billetlint.partial" ./cmd/billetlint) >&2 ||
-			! mv -f "$cache/$key/billetlint.partial" "$cache/$key/billetlint"; then
-			return 1
-		fi
-	fi
-
-	printf '%s' "$cache/$key/billetlint"
+	printf '%s' "$work/billetlint"
 }
 
 go_files=()
