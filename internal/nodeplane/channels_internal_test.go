@@ -297,6 +297,12 @@ func TestAReplacedChannelIsClosedWithItsStreams(t *testing.T) {
 	}
 
 	// INSTALL RETURNS ONCE THE OLD CHANNEL IS CLOSED, not merely asked to close.
+	select {
+	case <-old.session.Done():
+	default:
+		t.Fatal("install returned before the replaced channel had closed")
+	}
+
 	if err := old.session.Err(); !errors.Is(err, mux.ErrClosed) {
 		t.Fatalf("the replaced channel answers %v once the redial is taken, want mux.ErrClosed", err)
 	}
@@ -307,6 +313,27 @@ func TestAReplacedChannelIsClosedWithItsStreams(t *testing.T) {
 
 	if got, err := b.current(t.Context(), interactive, reg.get); err != nil || got != fresh {
 		t.Fatalf("a new open went to %v, %v; want the new channel", got, err)
+	}
+
+	stopsBounded(t, &b)
+}
+
+// stopsBounded stops b and fails if the stop never returns: a channel counted closing and
+// never marked closed would hold it for ever.
+func stopsBounded(t *testing.T, b *channelBook) {
+	t.Helper()
+
+	stopped := make(chan struct{})
+
+	go func() {
+		b.closeAll()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the plane's stop never returned")
 	}
 }
 
@@ -683,11 +710,21 @@ func TestARevocationReachesAChannelNobodyOpensOn(t *testing.T) {
 		)
 
 		c, _ := dialled(t, "incarnation-1")
-		c.admit = func(context.Context) error {
+		c.admit = func(ctx context.Context) error {
 			mu.Lock()
 			defer mu.Unlock()
 
 			askings++
+
+			// THE ASKING'S CONTEXT IS LIVE AND BOUNDED BY readmitEvery, as a ledger read
+			// under it needs: an ended one would make every asking could-not-tell.
+			if err := ctx.Err(); err != nil {
+				t.Errorf("the certificate was asked about under an ended context: %v", err)
+			}
+
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) != readmitEvery {
+				t.Errorf("the asking's deadline is %v away (set %t), want %v", time.Until(deadline), ok, readmitEvery)
+			}
 
 			return answer
 		}
@@ -769,6 +806,8 @@ func TestARegistrationClosesTheSupersededProcesssChannel(t *testing.T) {
 	if err := other.session.Err(); err != nil {
 		t.Fatalf("another node's channel was closed by n1's registration: %v", err)
 	}
+
+	stopsBounded(t, &b)
 }
 
 // REGISTERING AGAIN IS WHAT CLOSES IT: the plane's own registration drops the superseded
@@ -797,6 +836,19 @@ func TestASuccessorsRegistrationIsWhatClosesTheOldChannel(t *testing.T) {
 func TestAStreamTheNodeResetBeforeAnsweringIsUnavailable(t *testing.T) {
 	t.Parallel()
 
+	for name, code := range map[string]byte{"lost": mux.ResetLost, "normal": mux.ResetNormal} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			resetBeforeAnswering(t, code)
+		})
+	}
+}
+
+// resetBeforeAnswering opens a stream on a node that resets it with code before answering.
+func resetBeforeAnswering(t *testing.T, code byte) {
+	t.Helper()
+
 	p := aPlaneWithNode()
 
 	planeEnd, nodeEnd := net.Pipe()
@@ -818,7 +870,7 @@ func TestAStreamTheNodeResetBeforeAnsweringIsUnavailable(t *testing.T) {
 			return
 		}
 
-		reset := []byte{7, head[1], head[2], head[3], head[4], 0, 0, 0, 1, mux.ResetLost}
+		reset := []byte{7, head[1], head[2], head[3], head[4], 0, 0, 0, 1, code}
 		if _, err := nodeEnd.Write(reset); err != nil {
 			return
 		}
@@ -839,4 +891,182 @@ func TestAStreamTheNodeResetBeforeAnsweringIsUnavailable(t *testing.T) {
 	if err := session.Err(); err != nil {
 		t.Fatalf("a stream's reset ended its channel: %v", err)
 	}
+}
+
+// A DIAL WHOSE UPGRADE WAS SLOW NEVER REPLACES A LATER ONE: the node let it go and dialled
+// again, and the later dial's channel, with the terminal on it, is the one kept.
+func TestASlowDialNeverReplacesALaterOne(t *testing.T) {
+	t.Parallel()
+
+	var b channelBook
+
+	slow, _ := dialled(t, "incarnation-1")
+	slow.seq = b.sequence()
+
+	later, _ := dialled(t, "incarnation-1")
+	later.seq = b.sequence()
+
+	if !b.install(t.Context(), interactive, later, registeredOne) {
+		t.Fatal("the later dial was not taken")
+	}
+
+	held, err := later.session.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	if b.install(t.Context(), interactive, slow, registeredOne) {
+		t.Fatal("a dial older than the channel taken replaced it")
+	}
+
+	roundTrips(t, held, "the later dial's terminal still answers")
+
+	// NOR ONCE THE LATER ONE HAS ENDED: the slow dial is no newer for it.
+	_ = later.session.Close()
+
+	waitUntil(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+
+		return b.channels[interactive] == nil
+	})
+
+	if b.install(t.Context(), interactive, slow, registeredOne) {
+		t.Error("a dial older than an ended channel was taken")
+	}
+}
+
+// slowClose is a connection whose Close waits for release.
+type slowClose struct {
+	net.Conn
+
+	release chan struct{}
+}
+
+func (c slowClose) Close() error {
+	<-c.release
+
+	return c.Conn.Close()
+}
+
+// A SECOND STOP WAITS FOR THE FIRST'S CLOSES: a plane told to stop twice returns from
+// neither while a channel the first took out of the book is still closing.
+func TestASecondStopWaitsForTheFirstsCloses(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var b channelBook
+
+		a, n := net.Pipe()
+		release := make(chan struct{})
+		session := mux.Open(t.Context(), slowClose{Conn: a, release: release}, mux.Options{})
+		node := mux.Accept(t.Context(), n, mux.Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+			return nil, &mux.Refusal{Code: nodeapi.StreamNotFound}
+		})
+
+		c := &channel{incarnation: "incarnation-1", session: session, admit: func(context.Context) error { return nil }}
+		b.install(t.Context(), interactive, c, registeredOne)
+
+		first := make(chan struct{})
+
+		go func() {
+			b.closeAll()
+			close(first)
+		}()
+
+		synctest.Wait()
+
+		second := make(chan struct{})
+
+		go func() {
+			b.closeAll()
+			close(second)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-second:
+			t.Fatal("a second stop returned while the first's channel was still closing")
+		default:
+		}
+
+		close(release)
+		synctest.Wait()
+
+		for name, done := range map[string]chan struct{}{"the first stop": first, "the second stop": second} {
+			select {
+			case <-done:
+			default:
+				t.Errorf("%s never returned once the channel closed", name)
+			}
+		}
+
+		_ = node.Close()
+	})
+}
+
+// AN ASKING IN PROGRESS ENDS WITH ITS CHANNEL, and a stopped plane waits for it: a stop
+// never returns with a watcher still asking the ledger about a channel it closed. The
+// asking lingers after it is told to end, as a read finishing would, and the stop waits
+// out the linger.
+func TestAStoppedPlaneLeavesNoAskingBehind(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var b channelBook
+
+		asking := make(chan struct{})
+		toldToEnd := make(chan error, 1)
+		finish := make(chan struct{})
+
+		c, _ := dialled(t, "incarnation-1")
+		c.admit = func(ctx context.Context) error {
+			close(asking)
+			<-ctx.Done()
+			toldToEnd <- ctx.Err()
+			<-finish
+
+			return errors.New("the asking was given up")
+		}
+
+		b.install(t.Context(), interactive, c, registeredOne)
+
+		time.Sleep(readmitEvery + time.Second)
+		<-asking
+
+		stopped := make(chan struct{})
+
+		go func() {
+			b.closeAll()
+			close(stopped)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case err := <-toldToEnd:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("the asking was told to end by %v, want context.Canceled from its channel's close", err)
+			}
+		default:
+			t.Fatal("the channel's close did not tell the asking in progress to end")
+		}
+
+		select {
+		case <-stopped:
+			t.Fatal("a stop returned with the asking still in progress")
+		default:
+		}
+
+		close(finish)
+		synctest.Wait()
+
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("the stop never returned once the asking ended")
+		}
+	})
 }

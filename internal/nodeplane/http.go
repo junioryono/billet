@@ -1438,6 +1438,10 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	res, err := h.plane.register(r.Context(), req, intent, negotiated, nodeWire)
+	if err == nil {
+		h.plane.registered(req.Node)
+	}
+
 	if err != nil {
 		// TWO KINDS OF NO, and conflating them was the bug. A verdict — wrong
 		// protocol version, foreign deployment — cannot be fixed by retrying, and

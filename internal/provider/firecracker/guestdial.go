@@ -75,6 +75,10 @@ type vsockStream struct {
 // Read reads the buffer's bytes first.
 func (s *vsockStream) Read(p []byte) (int, error) { return s.Reader.Read(p) }
 
+// errVsockUnreadable is an answer from the VMM that is neither `OK <port>` nor a close:
+// could-not-tell, never that nothing listens, and never quoted.
+var errVsockUnreadable = errors.New("firecracker: the VMM's answer on the guest's vsock could not be read")
+
 // errNoHalfClose is a connection under a vsock stream that cannot say it will send
 // nothing more.
 var errNoHalfClose = errors.New("firecracker: this vsock connection cannot be half-closed")
@@ -141,8 +145,8 @@ func handshakeVsock(ctx context.Context, conn net.Conn, uid, port int) (io.ReadW
 		return failed(err)
 	}
 
-	if !strings.HasPrefix(line, "OK ") {
-		return failed(provider.ErrNoGuestListener)
+	if !vsockAccepted(line) {
+		return failed(errVsockUnreadable)
 	}
 
 	// HANDED OVER ONLY IF ctx DID NOT END: once stop answers false the deadline was, or is
@@ -158,16 +162,33 @@ func handshakeVsock(ctx context.Context, conn net.Conn, uid, port int) (io.ReadW
 	return &vsockStream{Reader: reader, Conn: conn}, nil
 }
 
+// vsockAccepted says line is Firecracker's acceptance, `OK ` and the host side's port.
+func vsockAccepted(line string) bool {
+	port, ok := strings.CutPrefix(line, "OK ")
+	if !ok {
+		return false
+	}
+
+	n, err := strconv.ParseUint(port, 10, 32)
+
+	return err == nil && n > 0
+}
+
 // readVsockAnswer reads one bounded line. It does not quote what it read: a VMM that has been taken
-// over can answer anything. THE VMM CLOSING IS ITS ANSWER, that nothing listens; a read that failed
-// any other way, a deadline among them, says nothing of the guest and is not that answer.
+// over can answer anything. THE VMM CLOSING BEFORE IT SAID ANYTHING IS ITS ANSWER, that nothing
+// listens. A partial line, a line past the bound, and a read that failed any other way, a deadline
+// among them, say nothing of the guest and are not that answer.
 func readVsockAnswer(r *bufio.Reader) (string, error) {
 	var b strings.Builder
 
 	for b.Len() < vsockAnswerLimit {
 		c, err := r.ReadByte()
-		if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) && b.Len() == 0 {
 			return "", provider.ErrNoGuestListener
+		}
+
+		if errors.Is(err, io.EOF) {
+			return "", errVsockUnreadable
 		}
 
 		if err != nil {
@@ -181,5 +202,5 @@ func readVsockAnswer(r *bufio.Reader) (string, error) {
 		b.WriteByte(c)
 	}
 
-	return "", provider.ErrNoGuestListener
+	return "", errVsockUnreadable
 }

@@ -163,12 +163,20 @@ func TestAVsockWithNothingListeningSaysSo(t *testing.T) {
 		t.Skip("uid 0 is refused as a microVM's, so this needs another account")
 	}
 
-	for name, answer := range map[string]string{
-		"closed":      "",
-		"another":     "HOSTILE words\n",
-		"past bound":  strings.Repeat("HOSTILE", 20),
-		"no line end": "HOSTILE",
+	for name, tc := range map[string]struct {
+		answer string
+		want   error
+	}{
+		// ONLY A CLOSE BEFORE ANY ANSWER SAYS NOTHING LISTENS; anything else unreadable is
+		// could-not-tell.
+		"closed":         {"", provider.ErrNoGuestListener},
+		"another":        {"HOSTILE words\n", errVsockUnreadable},
+		"past bound":     {strings.Repeat("HOSTILE", 20), errVsockUnreadable},
+		"no line end":    {"HOSTILE", errVsockUnreadable},
+		"OK and words":   {"OK HOSTILE\n", errVsockUnreadable},
+		"OK and no port": {"OK \n", errVsockUnreadable},
 	} {
+		answer := tc.answer
 		near, far := vmmEnd(t)
 
 		go func() {
@@ -178,8 +186,8 @@ func TestAVsockWithNothingListeningSaysSo(t *testing.T) {
 		}()
 
 		_, err := handshakeVsock(t.Context(), near, os.Geteuid(), 5151)
-		if !errors.Is(err, provider.ErrNoGuestListener) {
-			t.Errorf("%s: %v", name, err)
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 
 		if err != nil && strings.Contains(err.Error(), "HOSTILE") {
@@ -233,7 +241,14 @@ func TestAVsockHandshakeEndsWithItsContext(t *testing.T) {
 	}()
 
 	// THE VMM HAS THE QUESTION AND SAYS NOTHING, so the handshake is waiting on its read.
-	<-asked
+	select {
+	case <-asked:
+	case err := <-answered:
+		t.Fatalf("the handshake answered %v before the VMM was asked anything", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the VMM was never asked")
+	}
+
 	cancel()
 
 	select {

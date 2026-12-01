@@ -244,9 +244,14 @@ type Session struct {
 	writing time.Time
 
 	handlers sync.WaitGroup
-	// openWritten is told each open that was written, before its answer is waited for. Set
-	// only by this package's tests, to put a session's end and an answer before the wait.
+	// ended is closed once the teardown that won has ended every stream: done waits for
+	// it, so a session seen done has no stream a reader is still blocked on.
+	ended chan struct{}
+	// openWritten is told each open that was written, before its answer is waited for, and
+	// acceptTurn each accept as it holds the connection, before it decides. Set only by
+	// this package's tests, to put an event at exactly that point.
 	openWritten func()
+	acceptTurn  func()
 	done        chan struct{}
 }
 
@@ -267,7 +272,7 @@ func start(ctx context.Context, conn io.ReadWriteCloser, opts Options, opener bo
 		conn: conn, opts: opts.withDefaults(), opener: opener, handler: handler,
 		cancel: cancel, streams: map[uint32]*Stream{}, nextID: 1, heard: time.Now(),
 		openLock: make(chan struct{}, 1), wlock: make(chan struct{}, 1),
-		control: make(chan outFrame, controlQueue), done: make(chan struct{}),
+		control: make(chan outFrame, controlQueue), done: make(chan struct{}), ended: make(chan struct{}),
 	}
 
 	go s.read(ctx)
@@ -337,6 +342,8 @@ func (s *Session) fail(err error) {
 	for _, st := range streams {
 		st.end(err)
 	}
+
+	close(s.ended)
 }
 
 // Open opens a stream naming open, and answers it once the accepting side accepted
@@ -576,30 +583,25 @@ func (s *Session) writeControl() {
 			// connection still counts, so a writer kept waiting gathers no more of either.
 			// A pong answers the latest ping read by the time it is taken; which ping a pong
 			// answers decides nothing, since any frame heard keeps a session alive.
-			if f.kind == typePing || f.kind == typePong {
+			if f.kind == typePong {
 				s.mu.Lock()
-				if f.kind == typePong {
-					f.payload = s.pongPayload
-				}
+				f.payload = s.pongPayload
 				s.mu.Unlock()
-
-				kind := f.kind
-				before = func() error {
-					s.mu.Lock()
-					defer s.mu.Unlock()
-
-					if kind == typePing {
-						s.pingQueued = false
-					} else {
-						s.pongQueued = false
-					}
-
-					return nil
-				}
 			}
 
 			if err := s.writeFrameThen(nil, f.kind, f.id, f.payload, before); err != nil {
 				return
+			}
+
+			// PENDING UNTIL WRITTEN, a write that blocks included.
+			if f.kind == typePing || f.kind == typePong {
+				s.mu.Lock()
+				if f.kind == typePing {
+					s.pingQueued = false
+				} else {
+					s.pongQueued = false
+				}
+				s.mu.Unlock()
 			}
 		case <-s.done:
 			return
@@ -684,7 +686,13 @@ func readFrame(r io.Reader) (frame, error) {
 // read is the session's one reader. It never writes and never waits on a stream: no
 // stream is sent more than it granted, and what it answers goes to the control queue.
 func (s *Session) read(ctx context.Context) {
-	defer close(s.done)
+	// DONE ONLY ONCE EVERY STREAM HAS ENDED, whichever teardown ended them: one that lost
+	// the race to fail must not let a Close return while a stream's reader still waits.
+	defer func() {
+		s.fail(ErrClosed)
+		<-s.ended
+		close(s.done)
+	}()
 
 	for {
 		f, err := readFrame(heardReader{s})
@@ -880,6 +888,10 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 	// opener that writes and closes the moment it hears the accept finds a stream whose
 	// last bytes are delivered, and one that reset it before then stops the reach.
 	if err := s.writeFrameThen(ctx.Done(), typeAccept, st.id, nil, func() error {
+		if s.acceptTurn != nil {
+			s.acceptTurn()
+		}
+
 		st.mu.Lock()
 		defer st.mu.Unlock()
 

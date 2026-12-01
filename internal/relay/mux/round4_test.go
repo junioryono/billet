@@ -54,26 +54,30 @@ func TestARefusalReadBeforeTheChannelClosedIsTheAnswer(t *testing.T) {
 }
 
 // A STREAM RESET BEFORE ITS ACCEPT IS WRITTEN IS NEVER ACCEPTED: whether it is established is
-// decided as the accept takes the connection, so a normal close that came first is a close
+// decided as the accept holds the connection, so a normal close that came first is a close
 // of a stream never established. No accept is sent for it, the far end is let go, and the
-// session goes on.
+// session goes on. The reset is read at exactly that point, with the accept holding the
+// connection and not yet decided.
 func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 	t.Parallel()
 
 	a, b := net.Pipe()
 
-	reached := make(chan struct{})
 	far := &closeRecorder{closed: make(chan struct{})}
+	turn := make(chan struct{})
+	decide := make(chan struct{})
 
 	acceptor := Accept(t.Context(), b, Options{PingEvery: time.Hour, DeadAfter: time.Hour},
 		func(context.Context, []byte) (io.ReadWriteCloser, error) {
 			near, _ := net.Pipe()
 			far.ReadWriteCloser = near
 
-			close(reached)
-
 			return far, nil
 		})
+	acceptor.acceptTurn = func() {
+		close(turn)
+		<-decide
+	}
 
 	t.Cleanup(func() {
 		_ = a.Close()
@@ -95,14 +99,12 @@ func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 		}
 	}()
 
-	// THE CONNECTION IS HELD, so the accept waits for its turn whatever the handler does.
-	acceptor.wlock <- struct{}{}
-
 	writeRaw(a, typeOpen, 1, nil)
-	<-reached
-	writeRaw(a, typeReset, 1, []byte{ResetNormal})
 
-	// THE RESET HAS BEEN READ before the accept may take the connection.
+	// THE ACCEPT HOLDS THE CONNECTION, undecided, and the reset arrives now.
+	<-turn
+
+	writeRaw(a, typeReset, 1, []byte{ResetNormal})
 	waitFor(t, func() bool {
 		st := acceptor.stream(1)
 		if st == nil {
@@ -115,7 +117,7 @@ func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 		return st.err != nil
 	})
 
-	<-acceptor.wlock
+	close(decide)
 
 	select {
 	case <-far.closed:
@@ -143,67 +145,194 @@ func TestAStreamResetBeforeItsAcceptIsNeverAccepted(t *testing.T) {
 	}
 }
 
-// PINGS AND PONGS ON THEIR WAY ARE ONE EACH: a session whose writer is held has one ping
-// on its way however often its ticker fires, and one pong however many pings it is sent,
-// counting the one the writer holds waiting for the connection.
-func TestPingsAndPongsWaitingAreOneEach(t *testing.T) {
+// gatedConn is a connection whose writes wait until open is closed: a write that blocks on
+// the wire, not one waiting for its turn.
+type gatedConn struct {
+	net.Conn
+
+	open chan struct{}
+}
+
+func (c gatedConn) Write(p []byte) (int, error) {
+	<-c.open
+
+	return c.Conn.Write(p)
+}
+
+// PINGS AND PONGS ON THEIR WAY ARE ONE EACH, a write that blocks on the wire included: a
+// session whose writer is stuck mid-write has one ping on its way however often its ticker
+// fires, and one pong however many pings it is sent. Whichever the writer is stuck on, and
+// once both are written the next ping is answered again.
+func TestPingsAndPongsOnTheirWayAreOneEach(t *testing.T) {
+	t.Parallel()
+
+	for name, tickFirst := range map[string]bool{"stuck on a pong": false, "stuck on a ping": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				a, b := net.Pipe()
+				open := make(chan struct{})
+				s := Open(t.Context(), gatedConn{Conn: a, open: open}, Options{PingEvery: time.Second, DeadAfter: time.Hour})
+
+				if tickFirst {
+					time.Sleep(time.Second)
+					synctest.Wait()
+				}
+
+				// THE FIRST FRAME IS TAKEN, and its write blocks, before the rest arrive.
+				writeRaw(b, typePing, 0, make([]byte, 8))
+				synctest.Wait()
+
+				for range 4 {
+					writeRaw(b, typePing, 0, make([]byte, 8))
+				}
+
+				time.Sleep(5 * time.Second)
+				synctest.Wait()
+
+				if n := len(s.control); n != 1 {
+					t.Fatalf("with a write stuck, %d frames are queued behind it, want one", n)
+				}
+
+				frames := make(chan frame, 16)
+
+				go func() {
+					defer close(frames)
+
+					for {
+						f, err := readFrame(b)
+						if err != nil {
+							return
+						}
+
+						frames <- f
+					}
+				}()
+
+				close(open)
+				synctest.Wait()
+
+				count := func() (pings, pongs int) {
+					for len(frames) > 0 {
+						switch (<-frames).kind {
+						case typePing:
+							pings++
+						case typePong:
+							pongs++
+						}
+					}
+
+					return pings, pongs
+				}
+
+				if pings, pongs := count(); pings != 1 || pongs != 1 {
+					t.Fatalf("the stuck writer wrote %d pings and %d pongs, want one of each", pings, pongs)
+				}
+
+				// ONCE WRITTEN, the next ping is answered.
+				writeRaw(b, typePing, 0, make([]byte, 8))
+				synctest.Wait()
+
+				if _, pongs := count(); pongs != 1 {
+					t.Errorf("a ping after the pong was written was answered %d times, want once", pongs)
+				}
+
+				_ = s.Close()
+				_ = b.Close()
+			})
+		})
+	}
+}
+
+// closeThenWait is a connection whose Close closes it and then waits for release: the
+// teardown that closed it is held between the close, which wakes the reader, and ending
+// the streams.
+type closeThenWait struct {
+	net.Conn
+
+	release chan struct{}
+}
+
+func (c closeThenWait) Close() error {
+	err := c.Conn.Close()
+	<-c.release
+
+	return err
+}
+
+// A CLOSED SESSION HAS ENDED EVERY STREAM: Close returns only once the teardown that won
+// has ended each of them, so nothing reading a stream is left waiting after it. The
+// teardown that wins is another's, the watchdog's here, held after it closed the
+// connection and woke the reader, and before it ended the streams.
+func TestACloseReturnsOnceEveryStreamHasEnded(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
 		a, b := net.Pipe()
-		s := Open(t.Context(), a, Options{PingEvery: time.Second, DeadAfter: time.Hour})
+		release := make(chan struct{})
 
-		// THE WRITER IS HELD, so everything it is given waits.
-		s.wlock <- struct{}{}
+		opener := Open(t.Context(), closeThenWait{Conn: a, release: release}, Options{})
+		acceptor := Accept(t.Context(), b, Options{}, echoHandler)
 
-		for i := range byte(5) {
-			writeRaw(b, typePing, 0, []byte{0, 0, 0, 0, 0, 0, 0, i})
+		streams := make([]*Stream, 0, 8)
+
+		for range 8 {
+			st, err := opener.Open(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			streams = append(streams, st)
 		}
 
-		time.Sleep(5 * time.Second)
+		go opener.fail(ErrDead)
 		synctest.Wait()
 
-		// THE WRITER HOLDS ONE, waiting for the connection, and the other waits for it.
-		if n := len(s.control); n != 1 {
-			t.Fatalf("five pings sent and five ticks left %d frames queued, want one behind the writer's", n)
-		}
-
-		frames := make(chan frame, 8)
+		closed := make(chan struct{})
 
 		go func() {
-			for {
-				f, err := readFrame(b)
-				if err != nil {
-					close(frames)
-
-					return
-				}
-
-				frames <- f
-			}
+			_ = opener.Close()
+			close(closed)
 		}()
 
-		<-s.wlock
 		synctest.Wait()
 
-		var pings, pongs int
+		ended := func() bool {
+			for _, st := range streams {
+				st.mu.Lock()
+				err := st.err
+				st.mu.Unlock()
 
-		for len(frames) > 0 {
-			f := <-frames
-
-			switch f.kind {
-			case typePing:
-				pings++
-			case typePong:
-				pongs++
+				if err == nil {
+					return false
+				}
 			}
+
+			return true
 		}
 
-		if pings != 1 || pongs != 1 {
-			t.Errorf("the held writer wrote %d pings and %d pongs, want one of each", pings, pongs)
+		select {
+		case <-closed:
+			if !ended() {
+				t.Fatal("Close returned while the teardown that won had not ended every stream")
+			}
+		default:
 		}
 
-		_ = s.Close()
-		_ = b.Close()
+		close(release)
+		synctest.Wait()
+
+		select {
+		case <-closed:
+		default:
+			t.Fatal("Close never returned once the teardown finished")
+		}
+
+		if !ended() {
+			t.Error("a stream had not ended once its session closed")
+		}
+
+		_ = acceptor.Close()
 	})
 }
