@@ -1132,6 +1132,10 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
 		for _, stmt := range []string{
 			`ALTER TABLE nodes DROP COLUMN suspends_workspaces`,
+			`DROP INDEX edge_github_links_github_idx`,
+			`DROP TABLE edge_github_links`,
+			`DROP INDEX edge_sessions_subject_created_idx`,
+			`DROP INDEX edge_sessions_subject_idx`,
 			`DROP INDEX edge_token_retired_token_idx`,
 			`DROP TABLE edge_token_retired`,
 			`DROP INDEX edge_tokens_expires_idx`,

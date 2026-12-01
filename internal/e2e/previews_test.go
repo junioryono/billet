@@ -73,6 +73,7 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	addr := ln.Addr().String()
 	_, port, _ := net.SplitHostPort(addr) //nolint:errcheck // a listener's own address splits
 	origin := "https://" + addr
+	gh.registers(origin + "/auth/github/callback")
 
 	host := simulated.NewHost()
 	gate := &gatedProvider{}

@@ -173,6 +173,8 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 			"issuer must be an https URL"},
 		{"an issuer with a query", "issuer: https://idp.example.com/realms/ci",
 			"issuer: https://idp.example.com/?x", "issuer must be an https URL"},
+		{"an issuer past 255 characters", "issuer: https://idp.example.com",
+			"issuer: https://idp.example.com/" + strings.Repeat("r", 232), "is longer than 255 characters"},
 		{"no audience", "    audience: billet\n", "", "audience is required"},
 		{"an audience that is the client id", "    audience: billet\n", "    audience: billet-web\n", "must differ"},
 		{"a secret without a client", "    client_id: billet-web\n", "", "without a client_id"},
@@ -204,6 +206,129 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 		}
 
 		_, err := Load(writeConfig(t, edgeYAML(strings.Replace(goodEdge, tc.from, tc.to, 1))))
+		switch {
+		case tc.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", tc.name, err)
+		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
+			t.Errorf("%s: err = %v; want one saying %q", tc.name, err, tc.want)
+		}
+	}
+}
+
+// assertionEdge is an edge whose issuer signs people in from an identity-aware
+// proxy's assertion, and lets them link their GitHub account.
+const assertionEdge = `listen: 127.0.0.1:8443
+public_url: https://billet.example.com
+github:
+  client_id: Iv23liExample
+  client_secret_file: /etc/billet/signin-client-secret
+oidc:
+  - name: access
+    issuer: https://acme.cloudflareaccess.com
+    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2
+    assertion:
+      header: Cf-Access-Jwt-Assertion
+    link_github: true
+    grant:
+      owners: [acme]
+  - name: plain
+    issuer: https://plain.cloudflareaccess.com
+    audience: 0d3e9cf2a07c6bb5d93e2a61d9cc3d8f3a3ee10a5f9b5ce26a6bc01e8e2a04ad
+    assertion:
+      header: Cf-Access-Jwt-Assertion
+      cookie: CF_Authorization
+    grant:
+      owners: [acme]
+`
+
+func TestAnIssuerSigningInFromAProxysAssertionLoads(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(writeConfig(t, edgeYAML(assertionEdge)))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+
+	o, plain := cfg.Server.Edge.OIDC[0], cfg.Server.Edge.OIDC[1]
+	if o.Assertion == nil || o.Assertion.Header != "Cf-Access-Jwt-Assertion" || o.Assertion.Cookie != "" ||
+		!o.LinkGitHub {
+		t.Errorf("issuer = %+v, assertion %+v", o, o.Assertion)
+	}
+	if plain.Assertion == nil || plain.Assertion.Cookie != "CF_Authorization" || plain.LinkGitHub {
+		t.Errorf("the plain issuer = %+v, assertion %+v", plain, plain.Assertion)
+	}
+}
+
+// AN ASSERTION IS READ FROM A HEADER THE PROXY ADDS, never one the edge reads for
+// itself or one of its own cookies; an issuer signs people in one way; and a
+// link needs the sign-in App a GitHub account is proved through. Each rule is
+// held in both directions.
+func TestTheEdgeRefusesAnAssertionItCouldConfuse(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, from, to, want string
+	}{
+		{"no header", "      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization",
+			"      cookie: CF_Authorization", "assertion.header must be the name"},
+		{"a header with a space", "header: Cf-Access-Jwt-Assertion", "header: \"Cf Access\"",
+			"assertion.header must be the name"},
+		{"the Authorization header", "header: Cf-Access-Jwt-Assertion", "header: authorization",
+			"is a header the edge reads for itself"},
+		{"the CSRF header", "header: Cf-Access-Jwt-Assertion", "header: X-Billet-Csrf",
+			"is a header the edge reads for itself"},
+		{"the Cookie header", "header: Cf-Access-Jwt-Assertion", "header: Cookie",
+			"is a header the edge reads for itself"},
+		{"the Content-Type header", "header: Cf-Access-Jwt-Assertion", "header: content-type",
+			"is a header the edge reads for itself"},
+		{"the Transfer-Encoding header", "header: Cf-Access-Jwt-Assertion", "header: Transfer-Encoding",
+			"is a header the edge reads for itself"},
+		{"the Expect header", "header: Cf-Access-Jwt-Assertion", "header: expect",
+			"is a header the edge reads for itself"},
+		{"a proxy's own credential header", "header: Cf-Access-Jwt-Assertion", "header: proxy-AUTHORIZATION",
+			"is a header the edge reads for itself"},
+		{"the MCP session header", "header: Cf-Access-Jwt-Assertion", "header: mcp-SESSION-id",
+			"is a header the edge reads for itself"},
+		{"an MCP header named nowhere else", "header: Cf-Access-Jwt-Assertion", "header: Mcp-Method",
+			"is a header the edge reads for itself"},
+		{"an MCP parameter header", "header: Cf-Access-Jwt-Assertion", "header: MCP-Param-Name",
+			"is a header the edge reads for itself"},
+		{"the event stream's resume header", "header: Cf-Access-Jwt-Assertion", "header: last-event-id",
+			"is a header the edge reads for itself"},
+		{"a header that only begins like MCP's", "header: Cf-Access-Jwt-Assertion", "header: Mcpx-Assertion", ""},
+		{"a cookie for an issuer whose people link", "      header: Cf-Access-Jwt-Assertion\n    link_github",
+			"      header: Cf-Access-Jwt-Assertion\n      cookie: CF_Authorization\n    link_github",
+			"assertion.cookie and link_github are both set"},
+		{"another header", "header: Cf-Access-Jwt-Assertion", "header: X-Goog-Iap-Jwt-Assertion", ""},
+		{"no cookie", "      cookie: CF_Authorization\n", "", ""},
+		{"a cookie that is not a name", "cookie: CF_Authorization", "cookie: \"CF;Authorization\"",
+			"assertion.cookie must be a cookie's name"},
+		{"the session cookie", "cookie: CF_Authorization", "cookie: billet-session",
+			"is a name the edge's own cookies use"},
+		{"the session cookie's secure name", "cookie: CF_Authorization", "cookie: __Host-Billet-Session",
+			"is a name the edge's own cookies use"},
+		{"a client beside the assertion", "    link_github: true\n",
+			"    link_github: true\n    client_id: billet-web\n    client_secret_env: BILLET_OIDC_SECRET\n",
+			"assertion and client_id are both set"},
+		{"a link without the sign-in App",
+			"github:\n  client_id: Iv23liExample\n  client_secret_file: /etc/billet/signin-client-secret\n", "",
+			"link_github needs server.edge.github"},
+		{"no link without the sign-in App",
+			"github:\n  client_id: Iv23liExample\n  client_secret_file: /etc/billet/signin-client-secret\n" +
+				"oidc:\n  - name: access\n    issuer: https://acme.cloudflareaccess.com\n" +
+				"    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2\n" +
+				"    assertion:\n      header: Cf-Access-Jwt-Assertion\n    link_github: true\n",
+			"oidc:\n  - name: access\n    issuer: https://acme.cloudflareaccess.com\n" +
+				"    audience: 4714c1358e65fe4b408ad6d432a5f878f08194bdb4752441fd56faefa9b2b6f2\n" +
+				"    assertion:\n      header: Cf-Access-Jwt-Assertion\n", ""},
+		{"a link from an issuer with no assertion",
+			"    assertion:\n      header: Cf-Access-Jwt-Assertion\n    link_github", "    link_github", ""},
+	} {
+		if !strings.Contains(assertionEdge, tc.from) {
+			t.Fatalf("%s: the good block has changed, so this edit tests nothing", tc.name)
+		}
+
+		_, err := Load(writeConfig(t, edgeYAML(strings.Replace(assertionEdge, tc.from, tc.to, 1))))
 		switch {
 		case tc.want == "" && err != nil:
 			t.Errorf("%s: refused: %v", tc.name, err)

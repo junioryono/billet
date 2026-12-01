@@ -1,4 +1,4 @@
--- migration 93: workspace_suspends
+-- migration 94: workspace_suspends
 --
 -- WHAT A NODE SAYS ABOUT SUSPENDING A WORKSPACE (#1070): whether its backend suspends
 -- and resumes a workspace, takes a view of its checkout and forks one, which a node
