@@ -3,7 +3,7 @@
 // key, under an encryption context that binds each data key to where it belongs.
 //
 // THREE OPERATIONS AND NO OTHER. A deployment's role may be granted exactly these on
-// one key (Actions), so nothing here describes, lists, enables or schedules a key:
+// one key (IAMActions), so nothing here describes, lists, enables or schedules a key:
 // what a key is, billet proves by using it (GenerateDataKey, then Decrypt of what it
 // answered), never by asking about it.
 //
@@ -44,9 +44,10 @@ const (
 	DataKeyLen = 32
 )
 
-// Actions is every KMS action billet calls, and so the whole of the grant a key held
-// in KMS needs; the IAM billet renders for it is built from this list.
-var Actions = []string{"kms:Encrypt", "kms:Decrypt", "kms:GenerateDataKey"}
+// IAMActions is every KMS action billet calls, and so the whole of the grant a key
+// held in KMS needs; the IAM billet renders for it (awspolicy's Sealing) is built from
+// this list.
+func IAMActions() []string { return []string{"kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"} }
 
 var (
 	// ErrWrongCiphertext means KMS refused a ciphertext as not one the key sealed

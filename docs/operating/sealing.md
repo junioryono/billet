@@ -28,6 +28,33 @@ billet sealing key import --from /somewhere/else/sealing-keys-<digest>
 
 `key init`, `rotate`, `retire` and `import` take the identity directory's exclusion, as `billet ca rotate` does, and run as root give each file they wrote to the service account, named and never walked. `key status` and `key export` only read: they take no lock and create nothing in the identity directory. `key init` and `key rotate` make a key on the host they run on, which may be a standby, and each says that until the key is exported and imported on every other controller, this host holds its only copy.
 
+## Keys held in AWS KMS
+
+A key can be held in AWS KMS instead of a file. billet then never holds its bytes, so nothing about the key travels with a backup, and every controller uses it with its own AWS credentials:
+
+```bash
+billet sealing key init --kms arn:aws:kms:<region>:<account>:key/<id> --by alice   # the first key, in KMS
+billet sealing key rotate --kms arn:aws:kms:<region>:<account>:key/<id> --by alice # rotate to a key in KMS
+billet sealing key rotate --by alice                                                # rotate back to a key file
+```
+
+- **Give the control plane's AWS credentials exactly three actions on exactly that key**, and nothing else: billet never describes, disables or deletes a key, so its credentials never need to. This is the statement billet's own IAM generator renders for it (`awspolicy.Sealing`), and the one the live run's role carried:
+
+  ```json
+  {"Sid": "BilletSealingKeys", "Effect": "Allow",
+   "Action": ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"],
+   "Resource": ["arn:aws:kms:<region>:<account>:key/<id>"]}
+  ```
+
+  The key must be symmetric (`SYMMETRIC_DEFAULT`, `ENCRYPT_DECRYPT`), and is named by its full ARN, never an alias.
+- **A key is named only once it answers.** `key init --kms` and `key rotate --kms` ask KMS for a data key and open it again before the ledger names the key; `key status` and `billet check` ask the same way, and say what KMS answered.
+- **Every open asks KMS,** so the moment KMS refuses the key (you disable it, or schedule its deletion), nothing sealed under it opens anywhere. That is also a KMS call for every open.
+- **The binding is not secret.** KMS logs each data key's encryption context in CloudTrail in the clear, and billet puts only names and ids there (the deployment, the domain, the owner, the data key's and the key's ids), never a value.
+- **Retiring a key in KMS** is the ledger's proof that it wraps nothing; the key itself is yours to disable, or to schedule for deletion, in AWS. A key pending deletion is refused at once, and destroyed when its waiting period ends; until then its deletion can still be cancelled.
+- **Under the store identity backend** (`server.identity.backend: aws-ssm`), where key files are refused, a key in KMS is the answer.
+
+What was measured against a real key is in [the record](../reference/records/sealing-kms.md).
+
 ## Backups: the ledger and its keys never travel together
 
 `billet local backup` writes the ledger's archive as it always has, with no key in it, and an archive of the keys to a directory of its own:

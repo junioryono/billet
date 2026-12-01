@@ -16,6 +16,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 ### Shared by both backends: [references/shared.md](references/shared.md)
 
 - **billet signs its own requests, pinned to AWS's own signer.**
+- **A sealing key in KMS is used through three operations and never described (#1024).**
 - **A 404 from S3 is two different facts, and only `NoSuchKey` is absence.**
 - **The credential chain lives in `internal/awscreds`, not in a backend.**
 - **A fake proves the shape of a request, never the values a real service refuses.**
