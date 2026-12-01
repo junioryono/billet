@@ -1,0 +1,8 @@
+SnapshotEvidence.deployment string
+SnapshotEvidence.builder string
+SnapshotEvidence.scope string
+SnapshotEvidence.disk string
+SnapshotEvidence.fingerprint string
+SnapshotEvidence.record string
+SnapshotEvidence.state string
+SnapshotEvidence.memory string

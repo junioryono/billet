@@ -74,6 +74,29 @@ func (q *Queries) DeleteEdgeSessionsBefore(ctx context.Context, before string) (
 	return result.RowsAffected()
 }
 
+const edgeSessionStands = `-- name: EdgeSessionStands :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM edge_sessions
+ WHERE session_id = $1 AND kind = 'github' AND subject_id = $2 AND ended_at = ''
+   AND expires_at > CAST($3 AS TEXT)
+`
+
+type EdgeSessionStandsParams struct {
+	SessionID string
+	SubjectID string
+	Now       string
+}
+
+// Whether a session by its id stands at @now as a GitHub sign-in of the person
+// @subject_id names: what a grant its approval led to is written beside, so an
+// approval outlives neither its session's end nor its expiry, whatever the process
+// that took it held in memory, and a grant acts only for the person who approved.
+func (q *Queries) EdgeSessionStands(ctx context.Context, arg EdgeSessionStandsParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, edgeSessionStands, arg.SessionID, arg.SubjectID, arg.Now)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const endAllEdgeSessions = `-- name: EndAllEdgeSessions :execrows
 UPDATE edge_sessions
    SET ended_at = CAST($1 AS TEXT), ended_reason = CAST($2 AS TEXT),

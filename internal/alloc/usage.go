@@ -196,12 +196,19 @@ func (a *Allocator) LeaseUsageSeries(ctx context.Context, leaseID string) (Usage
 		if err != nil {
 			return fmt.Errorf("alloc: read the usage series of lease %s: %w", leaseID, err)
 		}
-		data, err := base64.StdEncoding.DecodeString(row.Series)
-		if err != nil {
-			return fmt.Errorf("alloc: the usage series of lease %s is not base64: %w", leaseID, err)
-		}
-		out = UsageSeries{Codec: int(row.Codec), Data: data}
-		return nil
+		out, err = usageSeriesOf(leaseID, row.Codec, row.Series)
+		return err
 	})
 	return out, err
+}
+
+// usageSeriesOf is a series row as the ledger kept it, read back: every reader
+// of the table reads it here.
+func usageSeriesOf(leaseID string, codec int64, series string) (UsageSeries, error) {
+	data, err := base64.StdEncoding.DecodeString(series)
+	if err != nil {
+		return UsageSeries{}, fmt.Errorf("alloc: the usage series of lease %s is not base64: %w", leaseID, err)
+	}
+
+	return UsageSeries{Codec: int(codec), Data: data}, nil
 }

@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -23,7 +22,9 @@ import (
 	"github.com/junioryono/billet/internal/edge"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/jobrecord"
+	"github.com/junioryono/billet/internal/mcp"
 	"github.com/junioryono/billet/internal/oidc"
+	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/webauth"
 )
 
@@ -69,9 +70,7 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 		return &ServingEdge{}, nil
 	}
 
-	served, err := serveEdge(ctx, cp.cfg, cp.allocator, edgeSteering{github: cp.steering.EdgeGitHub,
-		issuerRoots: cp.steering.EdgeIssuerRoots}, cp.steering.EdgeListener, os.Getenv, slog.Default(),
-		c.loops.Background)
+	served, err := serveEdge(ctx, cp.cfg, cp.allocator, cp.steering, os.Getenv, slog.Default(), c.loops.Background)
 	if err != nil {
 		slog.Error("the edge is not served: sign-in and the API are unavailable until it is fixed and the "+
 			"control plane restarted", "error", err)
@@ -82,22 +81,15 @@ func (c *Controller) ServeEdge(ctx context.Context) (*ServingEdge, error) {
 	return served, nil
 }
 
-// edgeSteering is what a harness points the edge at instead of the world: the
-// base the sign-in App asks GitHub at, and the only roots an issuer's
-// certificate is trusted under. Both are zero in a deployment.
-type edgeSteering struct {
-	github      string
-	issuerRoots *x509.CertPool
-}
-
 // serveEdge builds the edge from cfg over the allocator, binds it, and runs it
 // and its loops through background until their context ends.
-func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, steer edgeSteering,
-	bound net.Listener, getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
+func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, steering Steering,
+	getenv func(string) string, log *slog.Logger, background func(string, func(context.Context)),
 ) (*ServingEdge, error) {
 	e := cfg.Server.Edge
+	bound := steering.EdgeListener
 
-	opts, err := edgeOptions(cfg, a, steer, getenv, log)
+	opts, err := edgeOptions(cfg, a, steering, getenv, log)
 	if err != nil {
 		return nil, err
 	}
@@ -164,14 +156,22 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, stee
 // edgeOptions is the edge's options from the configuration: the served scope,
 // the session store over the ledger, the API over the allocator, the sign-in App
 // and the issuers, with every secret read from where the configuration names.
-func edgeOptions(cfg *config.Config, a *alloc.Allocator, steer edgeSteering, getenv func(string) string,
+func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, getenv func(string) string,
 	log *slog.Logger,
 ) (edge.Options, error) {
-	githubBase := steer.github
 	e := cfg.Server.Edge
 	owners, repos := cfg.ServedScope()
+	githubBase := steering.EdgeGitHub
 
-	jobsAPI, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, time.Now)
+	// A PERSON'S OWN WORKSPACES, through a request side of the edge's own: the edge
+	// is served before scheduling, and a request is a ledger write the controller's
+	// reconciler carries out (#517).
+	workspaces, err := newEdgeWorkspaces(cfg, a, steering.Workspaces)
+	if err != nil {
+		return edge.Options{}, err
+	}
+
+	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, time.Now)
 	if err != nil {
 		return edge.Options{}, err
 	}
@@ -179,7 +179,14 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steer edgeSteering, get
 	opts := edge.Options{
 		Origin: e.Origin(), Secure: e.Secure(), Lifetime: e.Lifetime(), Recheck: e.Recheck(),
 		Served: webauth.NewScope(owners, repos), Store: edgeSessions{a: a},
-		API: jobsAPI, Schema: api.Schema, Now: time.Now, Log: log,
+		API: served, Schema: api.Schema, Now: time.Now, Log: log,
+	}
+
+	// THE AUTHORISATION SERVER AND MCP ONLY WHEN server.edge.tokens ASKS FOR THEM:
+	// their anonymous routes never appear on an edge an upgrade reached.
+	if t := e.Tokens; t != nil {
+		opts.Tokens = &edge.TokenOptions{Store: edgeTokens{a: a}, RefreshLifetime: t.Lifetime(),
+			MCP: mcp.Handler(served.Workspaces(), version.Version())}
 	}
 
 	if g := e.GitHub; g != nil {
@@ -197,7 +204,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steer edgeSteering, get
 		o := &e.OIDC[i]
 		where := fmt.Sprintf("server.edge.oidc[%d]", i)
 
-		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID, RootCAs: steer.issuerRoots}
+		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID, RootCAs: steering.EdgeIssuerRoots}
 		if o.RequiredClaim != nil {
 			oc.ClaimName, oc.ClaimValue = o.RequiredClaim.Name, o.RequiredClaim.Value
 		}

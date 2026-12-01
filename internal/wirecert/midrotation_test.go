@@ -46,10 +46,16 @@ func readFile(t *testing.T, path string) []byte {
 	return body
 }
 
-// putFile replaces one authority file, keeping the mode wirecert requires.
+// putFile replaces one authority file, keeping the mode wirecert requires. A key
+// or a certificate is never executable, and a mode that would make one is refused.
 func putFile(t *testing.T, path string, body []byte, mode os.FileMode) {
 	t.Helper()
 
+	if mode&0o111 != 0 {
+		t.Fatalf("write %s: mode %#o is executable, and no authority file is", path, mode)
+	}
+
+	//billet:ignore forksafe // the mode is refused above when it has an execute bit, so this writes data only
 	if err := os.WriteFile(path, body, mode); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}

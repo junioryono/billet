@@ -1,7 +1,6 @@
 package uplink
 
 import (
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,31 +67,21 @@ const helperEnv = "BILLET_UPLINK_EXE_HELPER"
 // which is a shaper starting while an upgrade has the path empty, and then sees
 // a new file appear there. Reading the identity from the path records nothing in
 // that window and never notices the new file; /proc/self/exe still names the
-// running file. NOT PARALLEL: it writes an executable and runs it, and a fork
-// from a parallel test holding the write open makes that exec fail.
+// running file. NOT PARALLEL, and the copy written through forkSafeWriteFile: a
+// fork from another test holding the write open makes that exec fail.
 func TestTheRecordedIdentityIsTheRunningFileWithItsPathGone(t *testing.T) {
 	if _, err := os.Stat("/proc/self/exe"); err != nil {
 		t.Skip("no /proc/self/exe on this platform")
 	}
 
-	self, err := os.Open("/proc/self/exe")
+	self, err := os.ReadFile("/proc/self/exe")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer self.Close()
 
 	path := filepath.Join(t.TempDir(), "billet")
 
-	out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o700)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := io.Copy(out, self); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := out.Close(); err != nil {
+	if err := forkSafeWriteFile(path, self, 0o700); err != nil {
 		t.Fatal(err)
 	}
 

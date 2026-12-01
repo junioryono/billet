@@ -48,6 +48,9 @@ type placer struct {
 	// committed is what every open lease in the deployment holds, from the
 	// fleet this placer was made from (fleet.committedVCPU).
 	committed Usage
+	// guardRooms is each guarded host's room and what held it (#754), from the
+	// fleet this placer was made from, for a refusal to name.
+	guardRooms map[string]guardRoom
 }
 
 // fleet is what every machine has left, measured once.
@@ -77,6 +80,9 @@ type fleet struct {
 	// that read no leases.
 	committedVCPU   int
 	committedMemory config.ByteSize
+	// guardRooms is each guarded host's room and what held it (#754), measured with
+	// the fleet, for a refusal to name without reading the guards again.
+	guardRooms map[string]guardRoom
 }
 
 type placementCost struct {
@@ -137,7 +143,7 @@ func (n nodeRow) cost(t config.Tier) (placementCost, bool) {
 // escrow. Measuring outside it would be a read followed by a hopeful write, the
 // 7x overcommit this package exists to prevent.
 func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, error) {
-	nodes, err := a.liveNodes(ctx, tx)
+	nodes, guards, err := a.liveNodesGuarded(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
@@ -163,6 +169,11 @@ func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, err
 
 	f.heldOn = held
 
+	rooms, err := a.guardRooms(ctx, tx, guards)
+	if err != nil {
+		return nil, err
+	}
+
 	// EVERY HOLDER'S, not only the placeable hosts': a lease on a host that is
 	// gone, or aimed at none, is charged to the deployment all the same.
 	for _, u := range used {
@@ -176,7 +187,16 @@ func (a *Allocator) fleetResources(ctx context.Context, tx querier) (*fleet, err
 		f.vcpu[n.name] = n.vcpu - u.VCPU
 		f.memory[n.name] = n.memory - u.Memory
 		f.macOS[n.name] = a.macOSLimit(n.name) - u.MacOS
+
+		// A GUARDED HOST IS ALSO HELD TO WHAT IT HAS AVAILABLE NOW (#754), here
+		// where every purchase, floor, hold and explanation measures it, so none of
+		// them can sell memory the host reports it does not have.
+		if room, ok := rooms[n.name]; ok {
+			f.memory[n.name] = min(f.memory[n.name], room.room)
+		}
 	}
+
+	f.guardRooms = rooms
 
 	return f, nil
 }
@@ -302,6 +322,7 @@ func (f *fleet) forTier(a *Allocator, t config.Tier) *placer {
 		rank:             make(map[string]int, len(nodes)),
 		policy:           a.placement.Or(),
 		committed:        Usage{VCPU: f.committedVCPU, Memory: f.committedMemory},
+		guardRooms:       f.guardRooms,
 	}
 
 	for _, n := range nodes {

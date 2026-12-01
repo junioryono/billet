@@ -47,7 +47,7 @@ func TestDebugfsReadsTheMachineOfARealRootFilesystem(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := os.WriteFile(filepath.Join(root, "usr", "bin", "env"), env, 0o755); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(root, "usr", "bin", "env"), env, 0o755); err != nil {
 		t.Fatal(err)
 	}
 

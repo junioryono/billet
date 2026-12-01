@@ -76,8 +76,13 @@ const mapRequestTimeout = 5 * time.Minute
 type Client struct {
 	cfg config.CephConfig
 	// sysfs is where the kernel's tables are read, "" meaning /sys; only a test sets
-	// it (withSysfs).
-	sysfs string
+	// it (withSysfs), and readSysfs how an attribute there is read, nil meaning
+	// os.ReadFile (withSysfsReader), for the answers kernfs gives a node it removes.
+	sysfs     string
+	readSysfs func(path string) ([]byte, error)
+	// workspaceLock is the host-wide lock of one workspace's checkout, nil for none
+	// (WithWorkspaceVolumeLock).
+	workspaceLock func(ctx context.Context, name string) (func(), error)
 	// openDevice holds a device open, nil meaning os.Open; only a test sets it
 	// (withDeviceOpener).
 	openDevice func(path string) (io.Closer, error)
@@ -260,6 +265,19 @@ func withRunner(r runner) Option {
 // withSysfs reads the kernel's tables under dir instead of /sys.
 func withSysfs(dir string) Option {
 	return func(c *Client) { c.sysfs = dir }
+}
+
+// WithWorkspaceVolumeLock takes lock, the host-wide lock of one workspace's checkout
+// that its provider takes around every map, unmap and discard of it, before the purge
+// lets go of a trashed checkout's mapping. A client without one leaves such a mapping
+// to one that has it, rather than unmap it beside a discard asked again.
+func WithWorkspaceVolumeLock(lock func(ctx context.Context, name string) (func(), error)) Option {
+	return func(c *Client) { c.workspaceLock = lock }
+}
+
+// withSysfsReader reads the kernel's attributes through read instead of os.ReadFile.
+func withSysfsReader(read func(path string) ([]byte, error)) Option {
+	return func(c *Client) { c.readSysfs = read }
 }
 
 // withDeviceOpener holds devices open through open instead of os.Open.

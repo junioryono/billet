@@ -69,27 +69,41 @@ var (
 		"the bearer token has expired", false}
 )
 
-// authenticated is next behind authentication: the request's grant in its
-// context, and the request's context ending when the grant stops holding.
-func (s *Server) authenticated(next http.Handler) http.Handler {
+// authenticated is next behind authentication for one of the edge's resources
+// (its path below the origin): the request's grant in its context, and the
+// request's context ending when the grant stops holding.
+func (s *Server) authenticated(next http.Handler, resource string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a := s.authenticate(r)
+		// MCP IS NEVER A BROWSER'S TO CALL: a request a page made carries its origin,
+		// and one that is not this control plane's is refused before anything is
+		// read (DNS rebinding, and a page borrowing a token it should not hold).
+		if resource == resourceMCP && len(r.Header.Values("Origin")) > 0 && !webauth.OriginIs(r, s.opts.Origin) {
+			api.WriteError(w, http.StatusForbidden, api.CodeForbidden, webauth.ErrWrongOrigin.Error())
+
+			return
+		}
+
+		a := s.authenticate(r, resource)
 		s.afterAuthenticating()
 		// A SESSION'S GRANT ENDED WHILE IT WAS AUTHENTICATED is asked about once more:
 		// a recheck that narrowed the session's scope ends the grant this request
 		// held and installs another, and the session itself still stands. What the
 		// second asking finds decides, an ended session's refusal included.
 		if a.refused == nil && !a.perRequest && !a.grant.Holds() {
-			a = s.authenticate(r)
+			a = s.authenticate(r, resource)
 			s.afterAuthenticating()
 		}
 		if a.refused != nil {
+			s.challenge(w, a, resource)
 			a.refused.write(w, s.cookies)
 
 			return
 		}
 		if a.perRequest {
 			defer a.grant.End()
+		}
+		if a.grant.IsToken() {
+			defer s.inflight.remove(a.grant.Principal.TokenID, a.grant)
 		}
 
 		// A BROWSER CANNOT BE MADE TO SEND A COMMAND (ADR-017): any request a
@@ -140,6 +154,7 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 			if a.perRequest {
 				over = refuseExpired
 			}
+			s.challenge(w, authentication{refused: over, bearer: a.bearer}, resource)
 			over.write(w, s.cookies)
 
 			return
@@ -172,10 +187,15 @@ type authentication struct {
 	// until, when set, is when the proxy's token this request came through
 	// expires: the request ends then, though its session goes on.
 	until time.Time
+	// bearer says a bearer token was presented, which a refusal's challenge
+	// names as invalid.
+	bearer bool
 }
 
-// authenticate is the request's authentication.
-func (s *Server) authenticate(r *http.Request) authentication {
+// authenticate is the request's authentication for one of the edge's resources.
+// MCP takes only a token this control plane minted for it; the API takes a
+// session, an issuer's token or a token minted for the API.
+func (s *Server) authenticate(r *http.Request, resource string) authentication {
 	token, hasSession := s.cookies.SessionToken(r)
 	presented := s.cookies.SessionPresented(r)
 	bearer := r.Header.Values("Authorization")
@@ -183,14 +203,16 @@ func (s *Server) authenticate(r *http.Request) authentication {
 	switch {
 	case presented && len(bearer) > 0:
 		return authentication{refused: refuseBoth}
+	case presented && resource == resourceMCP:
+		return authentication{refused: refuseCookieAtMCP}
 	case presented && !hasSession:
 		// TWO SESSION COOKIES, OR AN EMPTY ONE, is what one planted beside the real
 		// one looks like: nothing is read for it.
 		return authentication{refused: refuseNoSession}
 	case len(bearer) > 0:
-		g, refused := s.bearer(r.Context(), bearer)
+		g, refused := s.bearer(r.Context(), bearer, resource)
 
-		return authentication{grant: g, perRequest: true, refused: refused}
+		return authentication{grant: g, perRequest: true, refused: refused, bearer: true}
 	case hasSession:
 		g, csrf, until, refused := s.session(r, token)
 
@@ -200,12 +222,39 @@ func (s *Server) authenticate(r *http.Request) authentication {
 	return authentication{refused: refuseNoCredential}
 }
 
+// challenge names, on a refusal that asks for authentication, where a client
+// learns how to get a token for this resource (RFC 9728 5.1), when the edge
+// mints them.
+func (s *Server) challenge(w http.ResponseWriter, a authentication, resource string) {
+	if !s.tokensOn() || a.refused == nil || a.refused.status != http.StatusUnauthorized {
+		return
+	}
+	if resource == resourceMCP && s.opts.Tokens.MCP == nil {
+		return
+	}
+
+	v := `Bearer resource_metadata="` + s.metadataURL(resource) + `", scope="` + webauth.ScopeWorkspaces + `"`
+	if a.bearer {
+		v += `, error="invalid_token"`
+	}
+	w.Header().Set("WWW-Authenticate", v)
+}
+
 // bearer is a bearer token's grant. A token naming an issuer this edge does not
 // trust is refused before anything is asked of anyone.
-func (s *Server) bearer(ctx context.Context, header []string) (*webauth.Grant, *refusal) {
+func (s *Server) bearer(ctx context.Context, header []string, resource string) (*webauth.Grant, *refusal) {
 	raw, ok := strings.CutPrefix(header[0], "Bearer ")
 	if len(header) != 1 || !ok || raw == "" {
 		return nil, refuseBearer
+	}
+
+	// A TOKEN THIS CONTROL PLANE MINTED is read from the ledger by its hash, never
+	// parsed as an issuer's; and MCP takes nothing else.
+	if strings.HasPrefix(raw, webauth.AccessTokenPrefix) {
+		return s.tokenBearer(ctx, raw, s.resource(resource))
+	}
+	if resource == resourceMCP {
+		return nil, refuseNotBilletToken
 	}
 
 	iss, ok := oidc.IssuerOf(raw)
@@ -939,8 +988,14 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	if !token.ExpiresAt.IsZero() && !now.Before(token.ExpiresAt.Add(-time.Minute)) {
 		fresh, err := gh.Refresh(ctx, token, now)
 		switch {
+		case errors.Is(err, github.ErrNoRefreshToken):
+			// THIS SESSION CANNOT GO ON, and GitHub said nothing of the person: the
+			// session alone ends, and nothing of theirs is fenced.
+			s.revoke(ctx, row, "edge: the session holds no refresh token")
+
+			return refuseSignInAgain
 		case errors.Is(err, github.ErrSignInAgain):
-			s.revoke(ctx, row, "github: the person's token was refused")
+			s.lose(ctx, row, "github: the person's token was refused")
 
 			return refuseSignInAgain
 		case err != nil:
@@ -962,7 +1017,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	repos, err := gh.VisibleRepositories(ctx, token)
 	switch {
 	case errors.Is(err, github.ErrSignInAgain):
-		s.revoke(ctx, row, "github: the person's token was refused")
+		s.lose(ctx, row, "github: the person's token was refused")
 
 		return refuseSignInAgain
 	case errors.Is(err, github.ErrTooManyRepositories):
@@ -978,7 +1033,7 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 
 	scope := webauth.NewScope(nil, repos).Within(s.opts.Served)
 	if scope.Empty() {
-		s.revoke(ctx, row, "github: the person sees no served repository")
+		s.lose(ctx, row, "github: the person sees no served repository")
 
 		return refuseNoAccess
 	}
@@ -1008,6 +1063,58 @@ func (s *Server) reread(ctx context.Context, row *Session, l *live, now time.Tim
 	return nil
 }
 
+// lose ends a session GitHub no longer signs in, and every grant of its person.
+//
+// NOTHING IS WRITTEN UNTIL EVERYTHING IS REFUSED HERE: the fence on the person's
+// grants and approvals and the session's own grant are ended first, so a write
+// that waits, or fails, leaves nothing of theirs served by this process meanwhile.
+func (s *Server) lose(ctx context.Context, row *Session, by string) {
+	madeBy := s.fenceTokensOf(row.SubjectID)
+	s.revoke(ctx, row, by)
+	s.endTokensOf(ctx, row.SubjectID, madeBy, by)
+}
+
+// dropPerson drops every GitHub session of a person this process holds: GitHub
+// ended their access, which no session of theirs outlives here, each signing in
+// again to be proved afresh.
+func (s *Server) dropPerson(subjectID string) {
+	s.mu.Lock()
+	var ids []string
+	for id, l := range s.live {
+		l.mu.Lock()
+		if l.grant != nil && l.grant.Principal.Kind == webauth.KindGitHub && l.grant.Principal.SubjectID == subjectID {
+			ids = append(ids, id)
+		}
+		l.mu.Unlock()
+	}
+	s.mu.Unlock()
+
+	for _, id := range ids {
+		s.drop(id)
+	}
+}
+
+// provedAt is when GitHub last said a session's person may see what they see:
+// its sign-in, or its last recheck that GitHub answered.
+func (s *Server) provedAt(id string) (time.Time, bool) {
+	s.mu.Lock()
+	l, ok := s.live[id]
+	s.mu.Unlock()
+	if !ok {
+		return time.Time{}, false
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// A SESSION PAST ITS END PROVES NOTHING, though the sweep has not forgotten it.
+	if l.grant == nil || !l.grant.Holds() {
+		return time.Time{}, false
+	}
+
+	return l.checkedAt, true
+}
+
 // failed records a recheck GitHub did not answer, which the next requests back
 // off from.
 //
@@ -1029,6 +1136,9 @@ func (s *Server) revoke(ctx context.Context, row *Session, by string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
+	// DROPPED BEFORE THE WRITE, which can wait: nothing the session authorised, an
+	// approval waiting to be exchanged included, outlives this call's start.
+	s.drop(row.ID)
 	if _, err := s.opts.Store.End(ctx, row.ID, EndRevoked, by); err != nil {
 		s.opts.Log.Warn("a session could not be ended in the ledger", "session", row.ID, "error", err)
 	}
@@ -1104,6 +1214,10 @@ const (
 	sessionsKept   = 30 * 24 * time.Hour
 )
 
+// watchPhaseBudget bounds one phase of a watch pass, the sessions' or the
+// tokens', every read in it together.
+const watchPhaseBudget = 10 * time.Second
+
 // Watch ends the grant of every session the store says ended, so the requests
 // and streams it authorised end too, until ctx ends. It reads the store only
 // while this process holds a grant: an idle edge reads nothing.
@@ -1115,6 +1229,13 @@ func (s *Server) Watch(ctx context.Context) {
 	reconciled := s.opts.Now()
 	pruned := reconciled
 	var pass *reconciliation
+
+	// THE TOKENS' OWN CURSOR AND RECONCILIATION, never the sessions': a token's
+	// grant is no session, and the sessions' reconciliation ends every held id
+	// that is not a standing session.
+	tSince, tAfter := since, ""
+	tReconciled := reconciled
+	var tPass tokenPass
 
 	for {
 		select {
@@ -1132,21 +1253,47 @@ func (s *Server) Watch(ctx context.Context) {
 			pruned = now
 		}
 
+		// ONE PASS'S READS ARE BOUNDED TOGETHER: a ledger that stalls one read makes
+		// the pass end and the next one try, the cursors kept, rather than hold every
+		// revocation behind it.
+		// EACH PHASE ITS OWN BUDGET, the tokens' and then the sessions': a ledger that
+		// stalls one read ends that phase, its cursors kept, and holds the other back
+		// by no more than its own budget.
+		if s.tokensOn() {
+			tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
+			s.retryEnds(tick)
+
+			if len(s.inflight.ids()) == 0 {
+				tSince, tAfter, tPass = now.Add(-watchOverlap), "", tokenPass{}
+			} else {
+				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
+				if tPass.underway() || now.Sub(tReconciled) >= reconcileEvery {
+					if tPass.after(s.reconcileTokens(tick, now, tPass.next(s.inflight.ids()))) {
+						tReconciled = s.opts.Now()
+					}
+				}
+			}
+			endTick()
+		}
+
+		tick, endTick := context.WithTimeout(ctx, watchPhaseBudget)
+
 		if !s.prune() {
 			// NOTHING HELD, NOTHING TO RECONCILE: a pass begun over grants that have
 			// all gone is dropped, and the next begins over what is held then.
 			since, after, pass = now.Add(-watchOverlap), "", nil
+			endTick()
 
 			continue
 		}
 
-		since, after = s.look(ctx, since, after, now)
+		since, after = s.look(tick, since, after, now)
 
 		if pass == nil && now.Sub(reconciled) >= reconcileEvery {
 			pass = s.newReconciliation()
 		}
 		if pass != nil {
-			switch s.reconcile(ctx, now, pass) {
+			switch s.reconcile(tick, now, pass) {
 			case reconcileDone, reconcileFailed:
 				// STAMPED WHEN IT ENDED, not when the look began: a pass whose reads
 				// were slow to fail would otherwise have spent the interval before
@@ -1155,6 +1302,7 @@ func (s *Server) Watch(ctx context.Context) {
 			case reconcileGoesOn:
 			}
 		}
+		endTick()
 	}
 }
 
@@ -1163,7 +1311,15 @@ func (s *Server) Watch(ctx context.Context) {
 // past which it reads nothing.
 type reconciliation struct {
 	after, last string
+	// cuts is how many passes in a row the phase's budget ended at this page: at
+	// maxCuts the pass is begun again, so a page that keeps running long never
+	// keeps the ranges before it from being read again.
+	cuts int
 }
+
+// maxCuts is how many times in a row a reconciliation's page may be cut short by
+// its phase's budget before the pass starts over.
+const maxCuts = 3
 
 // newReconciliation is a pass over the range of ids this process holds grants
 // for: from just below the lowest, since a prefix of an id sorts before it, to
@@ -1223,6 +1379,17 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 
 		ids, err := s.opts.Store.Standing(ctx, now, pass.after, watchBatch)
 		if err != nil {
+			// THE PHASE'S BUDGET, NOT THE LEDGER: the pages already read stand, and
+			// the next pass goes on from the last of them, a few times; a page that
+			// keeps running long fails the pass, which then starts over.
+			if ctx.Err() != nil {
+				pass.cuts++
+				if pass.cuts >= maxCuts {
+					return reconcileFailed
+				}
+
+				return reconcileGoesOn
+			}
 			s.opts.Log.Warn("which sessions stand could not be read", "error", err)
 
 			return reconcileFailed
@@ -1247,6 +1414,7 @@ func (s *Server) reconcile(ctx context.Context, now time.Time, pass *reconciliat
 			}
 		}
 
+		pass.cuts = 0
 		if !full || upTo >= pass.last {
 			return reconcileDone
 		}
@@ -1318,5 +1486,87 @@ func (s *Server) Sweep(ctx context.Context) {
 		} else if n > 0 {
 			s.opts.Log.Info("forgot old sessions", "count", n)
 		}
+
+		if s.tokensOn() {
+			if n, err := s.opts.Tokens.Store.Forget(ctx, s.opts.Now().Add(-sessionsKept)); err != nil {
+				s.opts.Log.Warn("old tokens could not be forgotten", "error", err)
+			} else if n > 0 {
+				s.opts.Log.Info("forgot old tokens", "count", n)
+			}
+		}
 	}
+}
+
+// passOf is what a token reconciliation reads next: what the pass left unread, then
+// whatever in flight the pass has not taken up, which it now has. A pass with
+// nothing left, or told to begin again (it was cut short too often), begins again
+// with everything in flight.
+func passOf(left []string, pass map[string]bool, again bool, inflight []string) ([]string, map[string]bool) {
+	// BEGUN AGAIN, what it left unread still goes first: only what it read is taken
+	// up once more, after.
+	if left == nil || again {
+		live := make(map[string]bool, len(inflight))
+		for _, id := range inflight {
+			live[id] = true
+		}
+		pass = map[string]bool{}
+		var still []string
+		for _, id := range left {
+			if live[id] {
+				pass[id] = true
+				still = append(still, id)
+			}
+		}
+		left = still
+	}
+
+	ids := left
+	for _, id := range inflight {
+		if !pass[id] {
+			pass[id] = true
+			ids = append(ids, id)
+		}
+	}
+
+	return ids, pass
+}
+
+// tokenPass is a token reconciliation across the watch's ticks: what its budget
+// left unread, read first on the next tick; every row it took up, read or not, so
+// it goes on with only what came into flight since; and how many times in a row it
+// was cut short, at maxCuts beginning again with everything in flight, so rows that
+// keep running long never keep a row it read once from being read again.
+type tokenPass struct {
+	left []string
+	read map[string]bool
+	cuts int
+}
+
+// underway says a pass was cut short and goes on.
+func (p *tokenPass) underway() bool { return p.left != nil }
+
+// next is what the pass reads on this tick.
+func (p *tokenPass) next(inflight []string) []string {
+	again := p.cuts >= maxCuts
+	if again {
+		p.cuts = 0
+	}
+
+	var ids []string
+	ids, p.read = passOf(p.left, p.read, again, inflight)
+
+	return ids
+}
+
+// after takes what this tick left unread, and says the pass ended.
+func (p *tokenPass) after(left []string) bool {
+	if left == nil {
+		*p = tokenPass{}
+
+		return true
+	}
+	p.left = left
+	p.cuts++
+
+	return false
 }

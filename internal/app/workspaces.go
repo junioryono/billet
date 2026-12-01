@@ -111,7 +111,7 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 	c.Builds = captures && fingerprints
 
 	if host, ok := p.(provider.WorkspaceHost); ok {
-		if err := host.WorkspaceReady(); err != nil {
+		if err := host.WorkspaceReady(ctx); err != nil {
 			log.Info("this node runs no workspace yet", "reason", err)
 		} else {
 			c.Runs = fingerprints

@@ -1173,6 +1173,7 @@ func (r *Runner) Superseded() {
 		delete(r.runningLease, requestID)
 		delete(r.stoppedSince, inst.Name)
 		delete(r.stoppedProved, inst.Name)
+		delete(r.everStopped, inst.Name)
 		r.forgetMonitoring(inst.Name)
 
 		if _, held := r.custody[lease.ID]; held {

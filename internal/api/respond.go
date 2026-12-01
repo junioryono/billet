@@ -25,7 +25,6 @@ const (
 	CodeSignInAgain      = "sign_in_again"
 	CodeForbidden        = "forbidden"
 	CodeNotFound         = "not_found"
-	CodeConflict         = "conflict"
 	CodeTooManySessions  = "too_many_sessions"
 	CodeUnavailable      = "unavailable"
 	CodeMethodNotAllowed = "method_not_allowed"
@@ -54,7 +53,6 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 // A WRITE THAT FAILS IS A CONNECTION THAT IS GONE. The status line is already
 // out, so there is no second way to report it and nobody left to report it to.
 func WriteBody(w http.ResponseWriter, body []byte) {
-	//nolint:gosec // G705: JSON or plain text, sent with its content type and nosniff, never HTML
 	if _, err := w.Write(body); err != nil {
 		_ = err
 	}

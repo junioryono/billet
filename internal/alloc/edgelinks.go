@@ -25,7 +25,7 @@ var (
 )
 
 // EdgeGitHubLink is the GitHub account one subject of one issuer linked
-// (migration 89, ADR-036): written only after GitHub proved the id in the same
+// (migration 93, ADR-036): written only after GitHub proved the id in the same
 // flow, from the session named here.
 type EdgeGitHubLink struct {
 	Issuer        string

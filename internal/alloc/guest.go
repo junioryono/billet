@@ -83,29 +83,38 @@ func (a *Allocator) LeaseGuestReport(ctx context.Context, leaseID string) (Recor
 		if err != nil {
 			return fmt.Errorf("alloc: read the guest report of lease %s: %w", leaseID, err)
 		}
-		data, err := base64.StdEncoding.DecodeString(row.Data)
-		if err != nil {
-			return fmt.Errorf("alloc: the guest report of lease %s is not base64: %w", leaseID, err)
-		}
-		first, err := arrivalOf(row.FirstReceivedAt)
-		if err != nil {
-			return fmt.Errorf("alloc: the guest report of lease %s: %w", leaseID, err)
-		}
-		last, err := arrivalOf(row.LastReceivedAt)
-		if err != nil {
-			return fmt.Errorf("alloc: the guest report of lease %s: %w", leaseID, err)
-		}
-		out = RecordedGuestReport{Node: row.Node, RecordedAt: row.RecordedAt, GuestReport: GuestReport{
-			AgentVersion: row.AgentVersion, Schema: int(row.AgentSchema), Codec: int(row.Codec), Data: data,
-			Accepted: row.Accepted, Refused: row.Refused, DroppedBytes: row.DroppedBytes,
-			Hello: row.Hello == 1, FinalSeen: row.FinalSeen == 1, NodeRestarted: row.NodeRestarted == 1,
-			FirstReceived: first, LastReceived: last,
-		}}
+		out, err = guestReportOf(&row)
 
-		return nil
+		return err
 	})
 
 	return out, err
+}
+
+// guestReportOf is a guest report row as the ledger kept it, read back: every
+// reader of the table reads it here, so one row reads the same whichever query
+// found it.
+func guestReportOf(row *ledgerdb.JobGuestReport) (RecordedGuestReport, error) {
+	data, err := base64.StdEncoding.DecodeString(row.Data)
+	if err != nil {
+		return RecordedGuestReport{}, fmt.Errorf("alloc: the guest report of lease %s is not base64: %w",
+			row.LeaseID, err)
+	}
+	first, err := arrivalOf(row.FirstReceivedAt)
+	if err != nil {
+		return RecordedGuestReport{}, fmt.Errorf("alloc: the guest report of lease %s: %w", row.LeaseID, err)
+	}
+	last, err := arrivalOf(row.LastReceivedAt)
+	if err != nil {
+		return RecordedGuestReport{}, fmt.Errorf("alloc: the guest report of lease %s: %w", row.LeaseID, err)
+	}
+
+	return RecordedGuestReport{Node: row.Node, RecordedAt: row.RecordedAt, GuestReport: GuestReport{
+		AgentVersion: row.AgentVersion, Schema: int(row.AgentSchema), Codec: int(row.Codec), Data: data,
+		Accepted: row.Accepted, Refused: row.Refused, DroppedBytes: row.DroppedBytes,
+		Hello: row.Hello == 1, FinalSeen: row.FinalSeen == 1, NodeRestarted: row.NodeRestarted == 1,
+		FirstReceived: first, LastReceived: last,
+	}}, nil
 }
 
 // flag is a boolean as a 0-or-1 column holds it.

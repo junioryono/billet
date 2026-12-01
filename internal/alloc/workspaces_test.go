@@ -38,7 +38,7 @@ func newWorkspaceAllocator(t *testing.T, opts ...Option) (*Allocator, int64) {
 
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 	epoch, err := a.RegisterNode(t.Context(), reg)
@@ -283,7 +283,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// says nothing now.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 		if _, err := a.RegisterNode(t.Context(), reg); err != nil {
@@ -306,7 +306,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
 
 		next, err := a.RegisterNode(t.Context(), reg)
@@ -338,7 +338,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 		// THE HOST HOLDING THE COPY NO LONGER RUNS WORKSPACES.
 		reg := testRegistration(wsHost, config.ProviderFirecracker)
 		reg.VCPU, reg.Memory = 8, 16*config.GiB
-		reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		reg.BuildsGoldens, reg.GoldenStore = true, wsStore
 
 		if _, err := a.RegisterNode(ctx, reg); err != nil {
@@ -347,7 +347,7 @@ func TestAWorkspaceIsPlacedOnlyWhereItCanBeRestored(t *testing.T) {
 
 		other := testRegistration("ws-other", config.ProviderFirecracker)
 		other.VCPU, other.Memory = 8, 16*config.GiB
-		other.WireMax, other.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+		other.WireMax, other.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 		other.RunsWorkspaces, other.BuildsGoldens, other.GoldenStore = true, true, wsStore
 
 		otherEpoch, err := a.RegisterNode(ctx, other)
@@ -418,7 +418,7 @@ func TestAResumeChecksItsHostBeforeClaimingItsGeneration(t *testing.T) {
 	// THE HOST RESTARTS: its fingerprint was asked under the registration before.
 	reg := testRegistration(wsHost, config.ProviderFirecracker)
 	reg.VCPU, reg.Memory = 8, 16*config.GiB
-	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.WireMax, reg.WireVersion = WorkspaceNetworkWireVersion, WorkspaceNetworkWireVersion
 	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
 
 	next, err := a.RegisterNode(ctx, reg)
@@ -1000,5 +1000,177 @@ func TestADestroyRecordedMidStartSurvivesTheStart(t *testing.T) {
 	if got := wsOf(t, a, ws.ID); got.State != workspace.StateRunning || got.Request != workspace.RequestDestroy {
 		t.Fatalf("finishing the start left the workspace %s with request %q, want running with the destroy kept",
 			got.State, got.Request)
+	}
+}
+
+// A WORKSPACE IS PLACED ONLY ON A HOST THAT READS ITS NETWORK: one registered between
+// the workspace wire and the network's would start it with no list, so it is no
+// candidate, while the same host at the network's wire is.
+func TestAWorkspaceIsPlacedOnlyWhereItsNetworkIsRead(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	at := func(wire int) {
+		t.Helper()
+
+		reg := testRegistration(wsHost, config.ProviderFirecracker)
+		reg.VCPU, reg.Memory = 8, 16*config.GiB
+		reg.WireMax, reg.WireVersion = wire, wire
+		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+
+		e, err := a.RegisterNode(ctx, reg)
+		if err != nil {
+			t.Fatalf("RegisterNode at %d: %v", wire, err)
+		}
+
+		if err := a.RecordNodeFingerprint(ctx, wsHost, e, wsImage, wsFingerprint); err != nil {
+			t.Fatalf("RecordNodeFingerprint: %v", err)
+		}
+	}
+
+	req := CreateRequest{
+		Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, RepositoryID: 7777,
+		Repository: "acme/test", Name: "networked", GoldenID: g.ID, CreatedBy: "test",
+	}
+
+	at(WorkspacesWireVersion)
+
+	if _, _, err := a.CreateWorkspace(ctx, req); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("a create on a host below the network's wire answered %v, want ErrNoCapacity", err)
+	}
+
+	at(WorkspaceNetworkWireVersion)
+
+	if _, _, err := a.CreateWorkspace(ctx, req); err != nil {
+		t.Fatalf("a create on a host at the network's wire answered %v", err)
+	}
+}
+
+// A WORKSPACE IS RECORDED WITH ITS NETWORK, which reads back as it was asked; one a node
+// could not apply is refused before anything is placed. (A fork records its source's:
+// TestAForkIsRecordedOnlyForTheSourcesProvedOwner.)
+func TestAWorkspaceIsRecordedWithItsNetwork(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+
+	req := CreateRequest{
+		Owner: "octocat", Organisation: "acme", OwnerID: 583231, OrganisationID: 9919, RepositoryID: 7777,
+		Repository: "acme/test", Name: "listed", GoldenID: g.ID, CreatedBy: "test",
+		Network: workspace.Network{Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000}},
+	}
+
+	ws, _, err := a.CreateWorkspace(ctx, req)
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	got, err := workspace.ParseNetwork(wsOf(t, a, ws.ID).Network)
+	if err != nil || len(got.Allow) != 1 || got.Allow[0] != "registry.npmjs.org" || len(got.PreviewPorts) != 1 ||
+		got.PreviewPorts[0] != 3000 {
+		t.Fatalf("the recorded network reads %+v, %v", got, err)
+	}
+
+	bad := req
+	bad.Name, bad.Network = "unreadable", workspace.Network{Allow: []string{"not a name!"}}
+
+	if _, _, err := a.CreateWorkspace(ctx, bad); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Fatalf("a create with a list no node could apply answered %v, want ErrWorkspaceRefused", err)
+	}
+}
+
+// THE SAME REQUEST AGAIN IS THE SAME ACT: who asked first, and the epoch, stand, so
+// two removals racing record one.
+func TestTheSameRequestAgainRecordsNothingMore(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := runningWorkspace(t, a, g, "again")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+	first := wsOf(t, a, ws.ID)
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "hubot"); err != nil {
+		t.Fatalf("the same request again: %v", err)
+	}
+	again := wsOf(t, a, ws.ID)
+
+	if again.Epoch != first.Epoch || again.RequestedBy != "octocat" || again.RequestedAt != first.RequestedAt {
+		t.Errorf("the same request again moved the record: epoch %d to %d, by %q, at %q to %q", first.Epoch,
+			again.Epoch, again.RequestedBy, first.RequestedAt, again.RequestedAt)
+	}
+}
+
+// A DESTROY ASKED OF A WORKSPACE ALREADY BEING DESTROYED, with no request of its
+// own (a restore that never started), records nothing either.
+func TestADestroyOfAWorkspaceBeingDestroyedRecordsNothing(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := createWorkspace(t, a, g, "never-started")
+
+	if err := a.MarkComputeRefused(ctx, c.ID, c.Epoch, "the restore never started", false); err != nil {
+		t.Fatalf("MarkComputeRefused: %v", err)
+	}
+	before := wsOf(t, a, ws.ID)
+	if before.State != workspace.StateDestroying || before.Request != workspace.RequestNone {
+		t.Fatalf("a restore that never started left the workspace %s with request %q", before.State, before.Request)
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("a destroy of a workspace being destroyed: %v", err)
+	}
+	after := wsOf(t, a, ws.ID)
+
+	if after.Epoch != before.Epoch || after.Request != workspace.RequestNone || after.RequestedBy != "" {
+		t.Errorf("a destroy of a workspace being destroyed was recorded: epoch %d to %d, request %q by %q",
+			before.Epoch, after.Epoch, after.Request, after.RequestedBy)
+	}
+}
+
+// A SUSPEND ASKED AGAIN WHILE IT IS CARRIED OUT is the one already asked; one left on
+// a workspace that needs recovery is no act, and asking again is refused.
+func TestASuspendAskedAgainIsTheSameActOnlyWhileCarriedOut(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, _ := runningWorkspace(t, a, g, "suspending")
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
+		t.Fatalf("RequestWorkspace: %v", err)
+	}
+	cur := wsOf(t, a, ws.ID)
+	gen, err := a.BeginSuspend(ctx, ws.ID, cur.Epoch)
+	if err != nil {
+		t.Fatalf("BeginSuspend: %v", err)
+	}
+	before := wsOf(t, a, ws.ID)
+	if before.State != workspace.StateSuspending {
+		t.Fatalf("a begun suspend left the workspace %s", before.State)
+	}
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "hubot"); err != nil {
+		t.Errorf("a suspend asked again while suspending: %v", err)
+	}
+	if after := wsOf(t, a, ws.ID); after.Epoch != before.Epoch || after.RequestedBy != "octocat" {
+		t.Errorf("a suspend asked again while suspending moved the record: epoch %d to %d, by %q", before.Epoch,
+			after.Epoch, after.RequestedBy)
+	}
+
+	if err := a.AbortSuspend(ctx, ws.ID, before.Epoch, gen.ID, false, "the VMM ended"); err != nil {
+		t.Fatalf("AbortSuspend: %v", err)
+	}
+	if cur := wsOf(t, a, ws.ID); cur.State != workspace.StateNeedsRecovery || cur.Request != workspace.RequestSuspend {
+		t.Fatalf("an aborted suspend left %s with request %q", cur.State, cur.Request)
+	}
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestSuspend, "octocat"); !errors.Is(err, ErrWorkspaceRefused) {
+		t.Errorf("a suspend of a workspace that needs recovery answered %v; want a refusal", err)
 	}
 }

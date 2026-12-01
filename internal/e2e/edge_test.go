@@ -13,6 +13,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -40,6 +41,9 @@ type signInGitHub struct {
 	srv   *httptest.Server
 	mu    sync.Mutex
 	repos []string
+	// login and id are who signs in, octocat (1001) unless a test says otherwise.
+	login string
+	id    int64
 	// callback is the sign-in App's registered callback, which an authorisation
 	// must name exactly; codes are the codes authorisations issued and no exchange
 	// has yet spent, each with the challenge and callback it was issued for.
@@ -67,7 +71,7 @@ func oneOf(q url.Values, key string) (string, bool) {
 func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 	t.Helper()
 
-	g := &signInGitHub{repos: repos}
+	g := &signInGitHub{repos: repos, login: "octocat", id: 1001}
 	mux := http.NewServeMux()
 	// THE AUTHORISATION A BROWSER IS SENT TO, at GitHub's own path: the sign-in
 	// App's client, a state, an S256 challenge and the App's callback, or no code;
@@ -138,9 +142,12 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 		return true
 	}
 	mux.HandleFunc("GET /user", func(w http.ResponseWriter, r *http.Request) {
-		if issued(w, r) {
-			answerWith(w, []byte(`{"login":"octocat","id":1001,"name":"Mona"}`))
+		if !issued(w, r) {
+			return
 		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		answerWith(w, fmt.Appendf(nil, `{"login":%q,"id":%d,"name":"Mona"}`, g.login, g.id))
 	})
 	mux.HandleFunc("GET /user/installations", func(w http.ResponseWriter, r *http.Request) {
 		if issued(w, r) {
@@ -165,6 +172,13 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 	t.Cleanup(g.srv.Close)
 
 	return g
+}
+
+// as makes the next sign-in another person's.
+func (g *signInGitHub) as(login string, id int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.login, g.id = login, id
 }
 
 func (g *signInGitHub) sees(repos ...string) {

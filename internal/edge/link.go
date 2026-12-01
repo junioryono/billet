@@ -80,10 +80,10 @@ func (s *Server) linkSession(r *http.Request) (*webauth.Grant, string, time.Time
 	return g, csrf, until, nil
 }
 
-// formToken is the token a link page's form carries for one session: an HMAC
+// linkFormToken is the token a link page's form carries for one session: an HMAC
 // under this process's key, so a form only this process showed that session
 // posts, and a restart, which forgets the key, asks for the page again.
-func (s *Server) formToken(session string) string {
+func (s *Server) linkFormToken(session string) string {
 	mac := hmac.New(sha256.New, s.sealKey)
 	mac.Write([]byte("billet link form\x00" + session))
 
@@ -106,7 +106,7 @@ func (s *Server) checkLinkMutation(r *http.Request, session, csrfHash string) er
 		return webauth.ErrNoCSRF
 	}
 	got := r.PostForm[linkFormField]
-	if len(got) != 1 || !hmac.Equal([]byte(got[0]), []byte(s.formToken(session))) {
+	if len(got) != 1 || !hmac.Equal([]byte(got[0]), []byte(s.linkFormToken(session))) {
 		return webauth.ErrWrongCSRF
 	}
 
@@ -151,7 +151,7 @@ func (s *Server) linkPage(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := linkPageHTML.Execute(w, map[string]any{"Name": p.DisplayName, "Issuer": p.Issuer,
-		"Linked": p.LinkedLogin, "Token": s.formToken(p.SessionID), "Return": template.URL(back)}); err != nil {
+		"Linked": p.LinkedLogin, "Token": s.linkFormToken(p.SessionID), "Return": template.URL(back)}); err != nil {
 		s.opts.Log.Warn("the link page could not be written", "error", err)
 	}
 }

@@ -86,6 +86,10 @@ type memStore struct {
 	duringCreate func()
 	// unlinks and linksAsked count the unlinks and links asked of the store.
 	unlinks, linksAsked int
+	// endHook, when set, runs as an end begins, outside the lock: where a test
+	// holds a ledger write open; createHook runs as a create returns, outside it.
+	endHook    func()
+	createHook func()
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -207,7 +211,21 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, 
 	return true, ended, nil
 }
 
-func (m *memStore) Create(_ context.Context, n NewSession) error {
+func (m *memStore) Create(ctx context.Context, n NewSession) error {
+	m.mu.Lock()
+	hook := m.createHook
+	m.mu.Unlock()
+	if err := m.create(ctx, n); err != nil {
+		return err
+	}
+	if hook != nil {
+		hook()
+	}
+
+	return nil
+}
+
+func (m *memStore) create(_ context.Context, n NewSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -267,9 +285,13 @@ func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
 	m.mu.Lock()
 	before := m.beforeEnd
 	m.beforeEnd = nil
+	hook := m.endHook
 	m.mu.Unlock()
 	if before != nil {
 		before()
+	}
+	if hook != nil {
+		hook()
 	}
 
 	m.mu.Lock()

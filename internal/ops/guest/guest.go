@@ -16,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -310,6 +311,11 @@ const (
 	formatToken         = "token"
 )
 
+// errNoRepositoryToken is a guest its node gave no repository token: a workspace
+// launched before its token is delivered (#1001), which pushes nothing.
+var errNoRepositoryToken = errors.New("this guest was given no repository token, so nothing is offered for " +
+	"the repository")
+
 // repositoryToken is `billet guest repository-token`: git's credential helper for
 // the workspace's repository, configured as
 //
@@ -376,7 +382,20 @@ func repositoryToken(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	doc, err := agentguest.MMDS{Base: *metadata}.Read(ctx, agentauth.MetadataRepositoryToken)
-	if err != nil {
+
+	switch {
+	case errors.Is(err, agentguest.ErrNotSent):
+		// A GUEST GIVEN NO TOKEN IS REFUSED, NEVER PASSED ON: git skips a helper that
+		// fails and asks its next one or the terminal, so it is told to quit, and no
+		// other credential answers for this repository (#976, #1001).
+		if *format == formatGitCredential {
+			if _, werr := io.WriteString(env.Stdout, "quit=1\n"); werr != nil {
+				return werr
+			}
+		}
+
+		return errNoRepositoryToken
+	case err != nil:
 		return fmt.Errorf("read this guest's repository token: %w", err)
 	}
 

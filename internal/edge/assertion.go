@@ -164,7 +164,7 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
 		DisplayName: claims.Name}
 
-	s.startSession(w, r, p, scope, expires, github.UserToken{}, back,
+	s.startSession(w, r, p, scope, expires, github.UserToken{}, back, now,
 		making{carryLink: issuer.LinkGitHub, byAssertion: true})
 }
 

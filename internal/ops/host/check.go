@@ -17,11 +17,13 @@ import (
 	opsimages "github.com/junioryono/billet/internal/ops/images"
 
 	"github.com/junioryono/billet/deploy"
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/hostauthority"
+	"github.com/junioryono/billet/internal/sealing"
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/version"
 	"github.com/junioryono/billet/internal/wirecert"
@@ -371,6 +373,9 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		if err != nil {
 			return report, fmt.Errorf("capacity allocator: %w", err)
 		}
+
+		reportSealingKeys(ctx, env, cfg, a)
+
 		// NOT ON THE UPGRADE'S QUIESCENT PROBE, whose stopped-service window pays for
 		// every read, and which decides nothing from this.
 		if !opts.maintenanceProbe {
@@ -512,6 +517,16 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 				return report, errors.Join(cacheFailure, fmt.Errorf("node memory: %w", err))
 			}
 			printNodeMemory(env, cfg, contribution)
+
+			// AND WHAT ITS MEMORY GUARD READS NOW (#754), refused here as the node's
+			// start refuses a host that cannot read it.
+			guard, err := app.NodeMemoryGuardLine(cfg)
+			if err != nil {
+				return report, errors.Join(cacheFailure, fmt.Errorf("node memory guard: %w", err))
+			}
+			if guard != "" {
+				fmt.Fprintln(env.Stdout, guard)
+			}
 		}
 
 		// Config validation proves the ec2 block is COHERENT. It cannot prove this
@@ -1022,10 +1037,89 @@ func reportTimer(ctx context.Context, env cli.Env, label, timer, consequence str
 	}
 }
 
+// reportSealingKeys says whether this host holds every sealing key its
+// ledger names (#1024): a promoted standby or a restore without its keys runs on,
+// and opens no value sealed under a key it lacks. ADVISORY, as the backups are: a
+// control plane runs without its keys, and only the values wait for them.
+func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *alloc.Allocator) {
+	keys, err := a.SealingKeys(ctx)
+
+	switch {
+	case err != nil:
+		fmt.Fprintf(env.Stdout, "secrets  could not read the sealing keys from the ledger: %v\n", err)
+
+		return
+	case len(keys) == 0:
+		return
+	}
+
+	if err := app.SealingKeysHere(cfg); err != nil {
+		fmt.Fprintf(env.Stdout, "secrets  WARN the ledger names %d sealing keys, and none opens here: %v\n",
+			len(keys), err)
+
+		return
+	}
+
+	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
+	if err != nil || !found {
+		fmt.Fprintf(env.Stdout, "secrets  the ledger names %d sealing keys, and this host's identity "+
+			"could not be read to open them (%v)\n", len(keys), err)
+
+		return
+	}
+
+	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
+	// listing only finds files the ledger does not name.
+	report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment)
+	if err != nil {
+		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
+	}
+
+	missing := report.Missing()
+	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
+
+	if len(missing) == 0 && len(foreign) == 0 && len(report.Keys) > 0 {
+		fmt.Fprintf(env.Stdout, "secrets  this host holds every one of the ledger's %d sealing keys\n",
+			len(report.Keys))
+	}
+
+	for _, id := range foreign {
+		fmt.Fprintf(env.Stdout, "secrets  WARN key %s's file is owned by another account than its directory, so the "+
+			"control plane may not read it: give it to the directory's owner\n", id)
+	}
+
+	for i := range missing {
+		k := &missing[i]
+		why := "unreadable: " + k.Held.Error()
+
+		switch {
+		case errors.Is(k.Held, sealing.ErrKeyAbsent):
+			why = "absent"
+		case errors.Is(k.Held, sealing.ErrKeyMismatch):
+			why = "not the key the ledger recorded (its file holds another)"
+		}
+
+		if k.Key.State == alloc.SealingKeyRetired {
+			fmt.Fprintf(env.Stdout, "secrets  retired key %s is %s here; it wraps nothing, so nothing waits on it\n",
+				k.Key.ID, why)
+
+			continue
+		}
+
+		fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) is %s here: no value sealed under it opens on this "+
+			"host until `billet sealing key import --from <archive>`\n", k.Key.ID, k.Key.State, why)
+	}
+}
+
 // localBackupDir is where the packaged backup unit writes, one directory per
 // run; the unit's ExecStart is the one spelling of it. A variable so a test can
 // stand a directory in for it.
-var localBackupDir = "/var/lib/billet/backups"
+var localBackupDir = app.PackagedBackupDir
+
+// localSealingKeyBackupDir is where the packaged backup unit writes the archive of
+// sealing keys (#1024): beside the ledger's archives and never among them,
+// so no copy of that directory carries a ledger and its keys together.
+var localSealingKeyBackupDir = app.PackagedSealingKeyBackupDir
 
 // localBackupStale is two missed daily runs.
 const localBackupStale = 48 * time.Hour

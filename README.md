@@ -1,6 +1,6 @@
 # billet
 
-[![CI](https://github.com/billet-dev/billet/actions/workflows/ci.yml/badge.svg)](https://github.com/billet-dev/billet/actions/workflows/ci.yml) [![Coverage](https://codecov.io/gh/junioryono/billet/branch/main/graph/badge.svg)](https://codecov.io/gh/junioryono/billet) [![Go Reference](https://pkg.go.dev/badge/github.com/junioryono/billet.svg)](https://pkg.go.dev/github.com/junioryono/billet) [![Docs](https://img.shields.io/badge/docs-billet.readthedocs.io-2980B9)](https://billet.readthedocs.io/en/latest/) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/billet-dev/billet/actions/workflows/ci.yml/badge.svg)](https://github.com/billet-dev/billet/actions/workflows/ci.yml) [![Coverage](https://codecov.io/gh/billet-dev/billet/branch/main/graph/badge.svg)](https://codecov.io/gh/billet-dev/billet) [![Go Reference](https://pkg.go.dev/badge/github.com/junioryono/billet.svg)](https://pkg.go.dev/github.com/junioryono/billet) [![Docs](https://img.shields.io/badge/docs-billet.readthedocs.io-2980B9)](https://billet.readthedocs.io/en/latest/) [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 **Fast GitHub Actions runners on machines you own, with the cloud as fallback and caches beside the jobs.**
 

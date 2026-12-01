@@ -40,7 +40,7 @@ func TestASecretRendersAsRedactedOnEveryPath(t *testing.T) {
 
 	for name, out := range map[string]string{
 		"%v":            fmt.Sprintf("%v", s), //nolint:gocritic // the fmt verbs are what is under test
-		"%s":            fmt.Sprintf("%s", s), //nolint:gocritic,staticcheck // the fmt verbs are what is under test
+		"%s":            fmt.Sprintf("%s", s), //nolint:gocritic // the fmt verbs are what is under test
 		"%+v":           fmt.Sprintf("%+v", s),
 		"%#v":           fmt.Sprintf("%#v", s),
 		"%v pointer":    fmt.Sprintf("%v", &s), //nolint:gocritic // the fmt verbs are what is under test
@@ -442,6 +442,84 @@ func secretFor(t *testing.T) Secret {
 	}
 
 	return s
+}
+
+// A GITHUB ID IS A GITHUB PERSON'S, WRITTEN AS GITHUB WRITES IT: an issuer's
+// subject that looks like a number is nobody's GitHub id, and neither is a padded
+// or signed one.
+func TestAGitHubIDIsAGitHubPersons(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		p    Principal
+		want int64
+	}{
+		{Principal{Kind: KindGitHub, SubjectID: "1001"}, 1001},
+		{Principal{Kind: KindOIDC, SubjectID: "1001"}, 0},
+		{Principal{Kind: KindGitHub, SubjectID: ""}, 0},
+		{Principal{Kind: KindGitHub, SubjectID: "01001"}, 0},
+		{Principal{Kind: KindGitHub, SubjectID: "+1001"}, 0},
+		{Principal{Kind: KindGitHub, SubjectID: "0"}, 0},
+		{Principal{Kind: KindGitHub, SubjectID: "-5"}, 0},
+	} {
+		got, ok := tc.p.GitHubID()
+		if got != tc.want || ok != (tc.want > 0) {
+			t.Errorf("%+v: GitHubID = %d, %v; want %d", tc.p, got, ok, tc.want)
+		}
+	}
+}
+
+// A GITHUB LOGIN IS A GITHUB SIGN-IN'S SUBJECT, never an issuer's own name for
+// someone, and only beside a GitHub id.
+func TestAGitHubLoginIsAGitHubSignInsSubject(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		p    Principal
+		want string
+	}{
+		{Principal{Kind: KindGitHub, Subject: "octocat", SubjectID: "1001"}, "octocat"},
+		{Principal{Kind: KindOIDC, Subject: "octocat", SubjectID: "1001"}, ""},
+		{Principal{Kind: KindGitHub, Subject: "octocat"}, ""},
+		{Principal{Kind: KindGitHub, SubjectID: "1001"}, ""},
+	} {
+		got, ok := tc.p.GitHubLogin()
+		if got != tc.want || ok != (tc.want != "") {
+			t.Errorf("%+v: GitHubLogin = %q, %v; want %q", tc.p, got, ok, tc.want)
+		}
+	}
+}
+
+// A TOKEN'S GRANT PERMITS ONLY WHAT IT WAS APPROVED FOR, and a session's is its
+// person's whole.
+func TestATokenPermitsOnlyItsScopes(t *testing.T) {
+	t.Parallel()
+
+	session := NewGrant(t.Context(), Principal{Kind: KindGitHub, SessionID: "s"}, Scope{}, time.Now().Add(time.Hour))
+	defer session.End()
+	if session.IsToken() || !session.Permits(ScopeWorkspaces) {
+		t.Error("a session's grant is not its person's")
+	}
+
+	scopes := []string{ScopeWorkspaces}
+	tok := NewTokenGrant(t.Context(), Principal{Kind: KindGitHub, TokenID: "t"}, "https://b.test/mcp", scopes,
+		time.Now().Add(time.Hour))
+	defer tok.End()
+	scopes[0] = "jobs"
+	if !tok.IsToken() || !tok.Permits(ScopeWorkspaces) || tok.Permits("jobs") || tok.Resource != "https://b.test/mcp" {
+		t.Errorf("a token's grant permits %v at %s", tok.Scopes, tok.Resource)
+	}
+
+	none := NewTokenGrant(t.Context(), Principal{Kind: KindGitHub, TokenID: "t"}, "r", nil, time.Now().Add(time.Hour))
+	defer none.End()
+	if none.Permits(ScopeWorkspaces) {
+		t.Error("a token approved for nothing permits workspaces")
+	}
+
+	if tok, err := NewToken(AccessTokenPrefix); err != nil || !strings.HasPrefix(tok.Reveal(), AccessTokenPrefix) ||
+		tok.String() != "[redacted]" || fmt.Sprintf("%#v", tok) != "[redacted]" {
+		t.Errorf("NewToken renders %v, %v", tok, err)
+	}
 }
 
 // contextWithCancel is a context of the test's own that the test ends early.

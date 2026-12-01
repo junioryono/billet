@@ -457,6 +457,20 @@ func TestEachGuestRowHasItsVerdict(t *testing.T) {
 		if strings.Contains(g.Why, "carried by no batch") {
 			t.Errorf("%s: a report with every batch says some are missing: %q", tc.name, g.Why)
 		}
+		// THE HEAD IS JUDGED AS THE WHOLE IS, and reads the same head.
+		head := jobrecord.JudgeGuestHead(recorded(&tc.row))
+		if head.Verdict != g.Verdict || head.Why != g.Why || head.FinalKept != g.FinalKept ||
+			(head.Report != nil) != (g.Report != nil) {
+			t.Errorf("%s: the head judged %s, %q, final kept %v; the whole %s, %q, %v", tc.name, head.Verdict, head.Why,
+				head.FinalKept, g.Verdict, g.Why, g.FinalKept)
+		}
+		if head.Report != nil && g.Report != nil {
+			want := *g.Report
+			want.Processes, want.Steps, want.Tests = nil, nil, nil
+			if !reflect.DeepEqual(*head.Report, want) {
+				t.Errorf("%s: the head read %+v, want the whole's head %+v", tc.name, *head.Report, want)
+			}
+		}
 		v := guestViewOf(g, nil, jobSteps{none: "none"})
 		if v.HasReport != tc.report || (v.Banner != "") != tc.report {
 			t.Errorf("%s: the view has a report %v and a banner %q", tc.name, v.HasReport, v.Banner)

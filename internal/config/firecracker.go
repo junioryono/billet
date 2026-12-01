@@ -88,11 +88,38 @@ type FirecrackerConfig struct {
 	// that overlaps an address the host holds is refused when the provider starts.
 	WorkspaceNetwork string `yaml:"workspace_network,omitempty"`
 
+	// FreePageReporting attaches a balloon device to every guest this node boots,
+	// left deflated, with the guest's free page reporting on, so memory a guest frees
+	// is given back to the host rather than staying resident until the VMM ends
+	// (#753). Off by default until its cost to a job is measured. It needs
+	// Firecracker v1.14 or later, which the node proves at its start; a guest
+	// restored from a golden captured without the device has none, since a restore
+	// takes its devices from the snapshot. Nothing billet decides reads the device:
+	// the guest's driver is the guest's, and the host's own reading is what counts.
+	FreePageReporting bool `yaml:"free_page_reporting,omitempty"`
+
 	// RootPool puts the node's root disks on a dm-thin pool it owns, on a drive of
 	// its own, instead of RBD clones in the cache pool (ADR-033). Absent, the
 	// default, a root disk is an RBD clone as it always was.
 	RootPool *RootPoolConfig `yaml:"root_pool,omitempty"`
+
+	// WorkspaceVolume is the size a workspace's checkout volume is created at on its
+	// first launch (ADR-017, #976), in the site's Ceph cache pool; a volume that exists
+	// keeps the size it has. Zero is DefaultWorkspaceVolume.
+	WorkspaceVolume ByteSize `yaml:"workspace_volume,omitempty"`
 }
+
+// DefaultWorkspaceVolume is the checkout volume a workspace gets when the node names
+// none: room for a large repository, its dependencies and its build output. RBD
+// allocates what is written, so the size is a ceiling, not a charge.
+const DefaultWorkspaceVolume ByteSize = 32 << 30
+
+// The bounds of node.firecracker.workspace_volume: below a gibibyte no checkout of
+// note fits, and past 16 TiB is a typo, not a workspace.
+const (
+	minWorkspaceVolume ByteSize = 1 << 30
+	maxWorkspaceVolume ByteSize = 16 << 40
+)
 
 // RootPoolConfig is a node's thin pool for its guests' root disks.
 //
@@ -210,6 +237,10 @@ func (f *FirecrackerConfig) Normalize() {
 		f.ImageVerifyPort = DefaultImageVerifyPort
 	}
 
+	if f.WorkspaceVolume == 0 {
+		f.WorkspaceVolume = DefaultWorkspaceVolume
+	}
+
 	if f.RootPool != nil {
 		f.RootPool.Metadata = strings.TrimSpace(f.RootPool.Metadata)
 		f.RootPool.Data = strings.TrimSpace(f.RootPool.Data)
@@ -292,6 +323,11 @@ func CheckFirecracker(f FirecrackerConfig) []error {
 
 	if f.RootPool != nil {
 		errs = append(errs, checkRootPool(*f.RootPool)...)
+	}
+
+	if f.WorkspaceVolume < minWorkspaceVolume || f.WorkspaceVolume > maxWorkspaceVolume {
+		errs = append(errs, fmt.Errorf("node.firecracker.workspace_volume is %s; expected %s to %s, or "+
+			"nothing for %s", f.WorkspaceVolume, minWorkspaceVolume, maxWorkspaceVolume, DefaultWorkspaceVolume))
 	}
 
 	return errs

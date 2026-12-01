@@ -1,0 +1,544 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/junioryono/billet/internal/api/apiwire"
+	"github.com/junioryono/billet/internal/webauth"
+	"github.com/junioryono/billet/internal/workspace"
+)
+
+// A person's own workspaces (ADR-017, #517): what `billet ws`, an MCP client and
+// the app list, create, fork, suspend, resume and remove. One place decides who may
+// do what (WorkspaceOps), and the HTTP routes here and the MCP tools both call it.
+//
+// A WORKSPACE IS ITS OWNER'S BY GITHUB'S ID FOR THEM, never by a login, which can be
+// renamed and taken. Another person's workspace, an unknown one and one from before
+// owners' ids were recorded answer exactly alike: there is none. What grants new
+// access (a create, a fork, a resume, each of which mints a repository token into a
+// guest) is proved again through the repository's workspaces App by the backend;
+// what reads or stops one's own is ownership alone, so an owner who lost access, or
+// a GitHub that does not answer, never keeps anybody from stopping their workspace.
+
+// ErrNoWorkspace is a workspace the backend has no row for.
+var ErrNoWorkspace = errors.New("api: no such workspace")
+
+// WorkspaceOwner is the person a request acts for: their GitHub login and id.
+type WorkspaceOwner struct {
+	Login string
+	ID    int64
+}
+
+// Workspaces is where the API acts on workspaces: the ledger and the workspace
+// controller's requests, in a deployment. A method's error is ErrNoWorkspace, a
+// *Refusal the backend worded, or anything else, which is could-not-tell.
+type Workspaces interface {
+	// OfOwner is one person's workspaces, newest first: the open ones, and the
+	// ended ones when asked.
+	OfOwner(ctx context.Context, ownerID int64, ended bool, limit int) ([]workspace.Workspace, error)
+	// Get is one workspace, whoever's.
+	Get(ctx context.Context, id string) (workspace.Workspace, error)
+	// Create records a workspace of repository for owner, from golden or, empty,
+	// the newest published golden of the repository, once the owner is proved able
+	// to write to it.
+	Create(ctx context.Context, owner WorkspaceOwner, repository, name, golden string) (workspace.Workspace, error)
+	// Fork records a fork of the source for its owner, once proved.
+	Fork(ctx context.Context, owner WorkspaceOwner, sourceID, name, branch string) (workspace.Workspace, error)
+	// Resume records a resume, once the owner is proved.
+	Resume(ctx context.Context, id, by string) error
+	// Request records a suspend or a destroy.
+	Request(ctx context.Context, id string, req workspace.Request, by string) error
+	// Checkout is what a workspace's checkout holds that a removal would lose, as
+	// its guest reports it; an error is could-not-tell.
+	Checkout(ctx context.Context, ws workspace.Workspace) (Checkout, error)
+}
+
+// Checkout is the work a workspace's checkout holds that is nowhere else: changes
+// not committed and commits not on the remote, as the guest reports them.
+type Checkout struct {
+	Uncommitted []string
+	Unpushed    []string
+}
+
+// maxNamed bounds how much of a guest's report one refusal names.
+const maxNamed = 10
+
+// Refusal is an answer that is not the success asked for: its status, its code
+// and billet's words, which never quote GitHub or the request beyond what it named,
+// and quote a guest only labelled as its claim, bounded and quoted.
+type Refusal struct {
+	Status        int
+	Code, Message string
+}
+
+func (r *Refusal) Error() string { return r.Message }
+
+// The codes the workspace routes answer with; a GitHub link the edge refuses as
+// held elsewhere answers CodeConflict too.
+const (
+	CodeConflict   = apiwire.CodeConflict
+	CodeNotOffered = apiwire.CodeNotOffered
+)
+
+// workspacesListed bounds a list of one person's workspaces.
+const workspacesListed = 500
+
+// The workspace routes' bodies are apiwire's, a leaf billet's command line reads
+// too without linking the server.
+type (
+	WorkspaceResponse      = apiwire.WorkspaceResponse
+	WorkspaceList          = apiwire.WorkspaceList
+	CreateWorkspaceRequest = apiwire.CreateWorkspaceRequest
+	ForkWorkspaceRequest   = apiwire.ForkWorkspaceRequest
+)
+
+// WorkspaceOps decides who may act on which workspace, and acts through the
+// backend. The HTTP routes and the MCP tools both call it, so there is one place
+// that decides.
+type WorkspaceOps struct {
+	ws Workspaces
+}
+
+// NewWorkspaceOps is the operations over ws; nil ws is a control plane whose edge
+// serves no workspaces, and every operation answers not_offered.
+func NewWorkspaceOps(ws Workspaces) *WorkspaceOps { return &WorkspaceOps{ws: ws} }
+
+var (
+	refuseNotOffered = &Refusal{http.StatusNotImplemented, CodeNotOffered,
+		"this control plane's edge offers no workspaces"}
+	refuseNotGitHub = &Refusal{http.StatusForbidden, CodeForbidden,
+		"a workspace belongs to a GitHub user; sign in with GitHub"}
+	refuseNoScope = &Refusal{http.StatusForbidden, CodeForbidden,
+		"this token was not approved for workspaces"}
+	refuseNoWorkspace = &Refusal{http.StatusNotFound, CodeNotFound, "no such workspace"}
+	refuseUnreadable  = &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
+		"the workspace could not be read just now; try again"}
+)
+
+// owner is the person a grant acts for, or why it may not act on workspaces at all.
+func (o *WorkspaceOps) owner(g *webauth.Grant) (WorkspaceOwner, *Refusal) {
+	if o == nil || o.ws == nil {
+		return WorkspaceOwner{}, refuseNotOffered
+	}
+
+	if !g.Permits(webauth.ScopeWorkspaces) {
+		return WorkspaceOwner{}, refuseNoScope
+	}
+
+	id, ok := g.Principal.GitHubID()
+	login, named := g.Principal.GitHubLogin()
+	if !ok || !named {
+		return WorkspaceOwner{}, refuseNotGitHub
+	}
+
+	return WorkspaceOwner{Login: login, ID: id}, nil
+}
+
+// asRefusal is a backend's error as an answer: its own words when it worded one,
+// not_found for none, and could-not-tell for anything else.
+func asRefusal(err error) *Refusal {
+	if r, ok := errors.AsType[*Refusal](err); ok {
+		return r
+	}
+
+	if errors.Is(err, ErrNoWorkspace) {
+		return refuseNoWorkspace
+	}
+
+	return &Refusal{http.StatusServiceUnavailable, CodeUnavailable,
+		"the workspace could not be read or recorded just now; try again"}
+}
+
+// own is a workspace the grant's person owns. Another's, an unknown one and one
+// whose owner was never recorded by id all answer as none, and a read that failed
+// as could-not-tell, which says nothing of whose it is.
+func (o *WorkspaceOps) own(ctx context.Context, owner WorkspaceOwner, id string) (workspace.Workspace, *Refusal) {
+	if workspace.CheckID(id) != nil {
+		return workspace.Workspace{}, refuseNoWorkspace
+	}
+
+	ws, err := o.ws.Get(ctx, id)
+	switch {
+	case errors.Is(err, ErrNoWorkspace):
+		return workspace.Workspace{}, refuseNoWorkspace
+	case err != nil:
+		return workspace.Workspace{}, refuseUnreadable
+	case ws.OwnerID <= 0 || ws.OwnerID != owner.ID:
+		return workspace.Workspace{}, refuseNoWorkspace
+	}
+
+	return ws, nil
+}
+
+// List is the grant's person's workspaces.
+func (o *WorkspaceOps) List(ctx context.Context, g *webauth.Grant, ended bool) (WorkspaceList, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return WorkspaceList{}, refused
+	}
+
+	list, err := o.ws.OfOwner(ctx, owner.ID, ended, workspacesListed)
+	if err != nil {
+		return WorkspaceList{}, refuseUnreadable
+	}
+
+	out := WorkspaceList{Workspaces: make([]WorkspaceResponse, 0, len(list))}
+	for i := range list {
+		// THE ROW'S OWN ID DECIDES, whatever the backend was asked: a list is only
+		// ever the person's own.
+		if list[i].OwnerID == owner.ID {
+			out.Workspaces = append(out.Workspaces, workspaceResponse(&list[i]))
+		}
+	}
+
+	return out, nil
+}
+
+// Get is one of the grant's person's workspaces.
+func (o *WorkspaceOps) Get(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	ws, refused := o.own(ctx, owner, id)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	return workspaceResponse(&ws), nil
+}
+
+// Create records a workspace for the grant's person.
+func (o *WorkspaceOps) Create(ctx context.Context, g *webauth.Grant, req CreateWorkspaceRequest,
+) (WorkspaceResponse, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	if req.Golden != "" && workspace.CheckID(req.Golden) != nil {
+		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"golden is a golden's id, 32 lowercase hexadecimal digits"}
+	}
+	if err := workspace.CheckName(req.Name); err != nil {
+		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"name is a lowercase DNS label of 1 to 63 letters, digits and inner hyphens"}
+	}
+	if owner, name, ok := strings.Cut(req.Repository, "/"); !ok || owner == "" || name == "" ||
+		strings.Contains(name, "/") || len(req.Repository) > 140 {
+		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"repository is owner/name"}
+	}
+
+	ws, err := o.ws.Create(ctx, owner, req.Repository, req.Name, req.Golden)
+	if err != nil {
+		return WorkspaceResponse{}, asRefusal(err)
+	}
+
+	return workspaceResponse(&ws), nil
+}
+
+// Fork records a fork of one of the grant's person's workspaces.
+func (o *WorkspaceOps) Fork(ctx context.Context, g *webauth.Grant, id string, req ForkWorkspaceRequest,
+) (WorkspaceResponse, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	if _, refused := o.own(ctx, owner, id); refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	if err := workspace.CheckName(req.Name); err != nil {
+		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest,
+			"name is a lowercase DNS label of 1 to 63 letters, digits and inner hyphens"}
+	}
+	if len(req.Branch) > 200 {
+		return WorkspaceResponse{}, &Refusal{http.StatusBadRequest, CodeBadRequest, "branch is too long"}
+	}
+
+	ws, err := o.ws.Fork(ctx, owner, id, req.Name, req.Branch)
+	if err != nil {
+		return WorkspaceResponse{}, asRefusal(err)
+	}
+
+	return workspaceResponse(&ws), nil
+}
+
+// Suspend records a suspend of one of the grant's person's workspaces.
+func (o *WorkspaceOps) Suspend(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
+	return o.request(ctx, g, id, workspace.RequestSuspend)
+}
+
+// Resume records a resume of one of the grant's person's workspaces.
+func (o *WorkspaceOps) Resume(ctx context.Context, g *webauth.Grant, id string) (WorkspaceResponse, *Refusal) {
+	return o.request(ctx, g, id, workspace.RequestResume)
+}
+
+// Remove records a destroy of one of the person's workspaces. Unless discard, it is
+// refused while the checkout holds work that is nowhere else, or while what it
+// holds cannot be read: a removed workspace's disks are gone (the owner's decision
+// of 2026-12-01 on #517), and suspend keeps everything.
+func (o *WorkspaceOps) Remove(ctx context.Context, g *webauth.Grant, id string, discard bool,
+) (WorkspaceResponse, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	ws, refused := o.own(ctx, owner, id)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	// ALREADY ASKED FOR, OR UNDER WAY: the removal stands as it was accepted, and
+	// asking again neither reads the checkout nor records anything.
+	if !ws.State.Terminal() && (ws.Request == workspace.RequestDestroy || ws.State == workspace.StateDestroying) {
+		return workspaceResponse(&ws), nil
+	}
+
+	if !discard {
+		if refused := o.unsaved(ctx, &ws); refused != nil {
+			return WorkspaceResponse{}, refused
+		}
+	}
+
+	return o.request(ctx, g, id, workspace.RequestDestroy)
+}
+
+// unsaved refuses the removal of a workspace whose checkout holds work that is
+// nowhere else, naming it as the guest reports it, or whose checkout cannot be
+// read.
+func (o *WorkspaceOps) unsaved(ctx context.Context, ws *workspace.Workspace) *Refusal {
+	// GONE: nothing is left to lose.
+	if ws.State == workspace.StateDestroyed || ws.State == workspace.StateFailed {
+		return nil
+	}
+
+	c, err := o.ws.Checkout(ctx, *ws)
+	if err != nil {
+		return &Refusal{Status: http.StatusServiceUnavailable, Code: CodeUnavailable, Message: "whether workspace " +
+			ws.ID + "'s checkout holds work that is nowhere else could not be read, so it was not removed: remove " +
+			"it with discard to lose whatever it holds, or suspend it to keep everything"}
+	}
+	if len(c.Uncommitted) == 0 && len(c.Unpushed) == 0 {
+		return nil
+	}
+
+	words := "workspace " + ws.ID + "'s checkout holds work that is nowhere else, so it was not removed. As " +
+		"its guest reports it:"
+	if len(c.Uncommitted) > 0 {
+		words += " changes not committed: " + named(c.Uncommitted) + "."
+	}
+	if len(c.Unpushed) > 0 {
+		words += " commits not on the remote: " + named(c.Unpushed) + "."
+	}
+
+	return &Refusal{Status: http.StatusConflict, Code: CodeConflict, Message: words + " Push or commit it, " +
+		"remove the workspace with discard to lose it, or suspend it to keep everything"}
+}
+
+// named is some of a guest's names, each quoted and bounded, and how many more.
+func named(names []string) string {
+	shown := make([]string, 0, min(len(names), maxNamed))
+	for _, n := range names[:min(len(names), maxNamed)] {
+		if len(n) > 200 {
+			n = n[:200]
+		}
+		shown = append(shown, strconv.Quote(n))
+	}
+	words := strings.Join(shown, ", ")
+	if more := len(names) - len(shown); more > 0 {
+		words += fmt.Sprintf(" and %d more", more)
+	}
+
+	return words
+}
+
+// request records one explicit request for a workspace the person owns, and
+// answers the workspace as it then stands.
+func (o *WorkspaceOps) request(ctx context.Context, g *webauth.Grant, id string, req workspace.Request,
+) (WorkspaceResponse, *Refusal) {
+	owner, refused := o.owner(g)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	if _, refused := o.own(ctx, owner, id); refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	var err error
+	if req == workspace.RequestResume {
+		err = o.ws.Resume(ctx, id, owner.Login)
+	} else {
+		err = o.ws.Request(ctx, id, req, owner.Login)
+	}
+	if err != nil {
+		return WorkspaceResponse{}, asRefusal(err)
+	}
+
+	ws, refused := o.own(ctx, owner, id)
+	if refused != nil {
+		return WorkspaceResponse{}, refused
+	}
+
+	return workspaceResponse(&ws), nil
+}
+
+func workspaceResponse(ws *workspace.Workspace) WorkspaceResponse {
+	return WorkspaceResponse{ID: ws.ID, Name: ws.Name, Repository: ws.Repository, Organisation: ws.Organisation,
+		Owner: ws.Owner, Golden: ws.GoldenID, State: string(ws.State), Request: string(ws.Request),
+		RequestedBy: ws.RequestedBy, RequestedAt: stamp(ws.RequestedAt), Branch: ws.Branch,
+		ForkedFrom: ws.ForkedFrom, Recovery: ws.Recovery, IdleWarnedAt: stamp(ws.IdleWarnedAt),
+		CreatedAt: stamp(ws.CreatedAt), UpdatedAt: stamp(ws.UpdatedAt), DestroyedAt: stamp(ws.DestroyedAt)}
+}
+
+// stamp is a ledger time as RFC 3339 in UTC, or as the ledger wrote it when it does
+// not parse, or empty.
+func stamp(s string) string {
+	if s == "" {
+		return ""
+	}
+
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return s
+	}
+
+	return t.UTC().Format(time.RFC3339)
+}
+
+// The workspace routes' handlers.
+
+func (a *API) writeRefusal(w http.ResponseWriter, r *Refusal) {
+	WriteError(w, r.Status, r.Code, r.Message)
+}
+
+func (a *API) listWorkspaces(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	all := r.URL.Query().Get("all")
+	if all != "" && all != "true" && all != "false" {
+		WriteError(w, http.StatusBadRequest, CodeBadRequest, "all is true or false")
+
+		return
+	}
+
+	list, refused := a.workspaces.List(r.Context(), g, all == "true")
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusOK, list)
+}
+
+func (a *API) getWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	ws, refused := a.workspaces.Get(r.Context(), g, r.PathValue("id"))
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusOK, ws)
+}
+
+// readBody reads a request's one JSON object, refusing a member it does not name.
+func readBody(r *http.Request, into any) *Refusal {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(into); err != nil {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body is not the JSON object this route reads"}
+	}
+	if dec.More() {
+		return &Refusal{http.StatusBadRequest, CodeBadRequest, "the body holds more than one JSON value"}
+	}
+
+	return nil
+}
+
+func (a *API) createWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	var req CreateWorkspaceRequest
+	if refused := readBody(r, &req); refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	ws, refused := a.workspaces.Create(r.Context(), g, req)
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusAccepted, ws)
+}
+
+func (a *API) forkWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	var req ForkWorkspaceRequest
+	if refused := readBody(r, &req); refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	ws, refused := a.workspaces.Fork(r.Context(), g, r.PathValue("id"), req)
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusAccepted, ws)
+}
+
+// removeWorkspace records a destroy, discarding the checkout's unsaved work only
+// when ?discard=true says to.
+func (a *API) removeWorkspace(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+	// DISCARD IS ONE UNAMBIGUOUS TRUE, OR NOTHING: a query that does not parse, or
+	// names discard twice, is refused before anything is recorded.
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil || len(q["discard"]) > 1 {
+		a.writeRefusal(w, &Refusal{Status: http.StatusBadRequest, Code: CodeBadRequest,
+			Message: "discard is given once, as true, or not at all"})
+
+		return
+	}
+
+	ws, refused := a.workspaces.Remove(r.Context(), g, r.PathValue("id"), q.Get("discard") == "true")
+	if refused != nil {
+		a.writeRefusal(w, refused)
+
+		return
+	}
+
+	WriteJSON(w, http.StatusAccepted, ws)
+}
+
+func (a *API) requestWorkspace(
+	act func(context.Context, *webauth.Grant, string) (WorkspaceResponse, *Refusal),
+) func(http.ResponseWriter, *http.Request, *webauth.Grant) {
+	return func(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
+		ws, refused := act(r.Context(), g, r.PathValue("id"))
+		if refused != nil {
+			a.writeRefusal(w, refused)
+
+			return
+		}
+
+		WriteJSON(w, http.StatusAccepted, ws)
+	}
+}

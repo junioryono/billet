@@ -307,6 +307,58 @@ func (q *Queries) ListContributingNodes(ctx context.Context) ([]ListContributing
 	return items, nil
 }
 
+const listGuardedCharges = `-- name: ListGuardedCharges :many
+SELECT COALESCE(l.node, l.target_node, '') AS host, l.id, l.memory, CAST(0 AS BIGINT) AS workspace
+  FROM leases l
+  JOIN nodes n ON n.name = COALESCE(l.node, l.target_node, '')
+ WHERE l.phase NOT IN ('done','failed') AND n.memory_guard_min_available > 0
+UNION ALL
+SELECT w.node AS host, w.id, w.memory, CAST(1 AS BIGINT) AS workspace
+  FROM workspace_computes w
+  JOIN nodes n ON n.name = w.node
+ WHERE w.phase NOT IN ('gone','refused') AND n.memory_guard_min_available > 0
+`
+
+type ListGuardedChargesRow struct {
+	Host      string
+	ID        string
+	Memory    int64
+	Workspace int64
+}
+
+// Every open lease and workspace compute charged to a host whose memory guard holds
+// it to its readings (#754), with its id: what a reading may not include unless the
+// node names it as a guest it had running when it measured. Joined to the guarded
+// hosts, so a fleet with none reads no row. One statement for the whole fleet, inside
+// the caller's transaction, never one per host.
+func (q *Queries) ListGuardedCharges(ctx context.Context) ([]ListGuardedChargesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listGuardedCharges)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListGuardedChargesRow
+	for rows.Next() {
+		var i ListGuardedChargesRow
+		if err := rows.Scan(
+			&i.Host,
+			&i.ID,
+			&i.Memory,
+			&i.Workspace,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listLiveNodeNames = `-- name: ListLiveNodeNames :many
 SELECT name FROM nodes WHERE live = 1 ORDER BY name
 `
@@ -496,21 +548,25 @@ func (q *Queries) ListOutstandingRemoteShapes(ctx context.Context) ([]ListOutsta
 }
 
 const listPlaceableNodes = `-- name: ListPlaceableNodes :many
-SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures
+SELECT name, provider, site, total_vcpu, total_memory, ec2_shapes, wire_version, architectures,
+       incarnation, memory_guard_min_available, memory_guard_max_full_centi
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
 `
 
 type ListPlaceableNodesRow struct {
-	Name          string
-	Provider      string
-	Site          string
-	TotalVcpu     int64
-	TotalMemory   int64
-	Ec2Shapes     string
-	WireVersion   int64
-	Architectures string
+	Name                    string
+	Provider                string
+	Site                    string
+	TotalVcpu               int64
+	TotalMemory             int64
+	Ec2Shapes               string
+	WireVersion             int64
+	Architectures           string
+	Incarnation             string
+	MemoryGuardMinAvailable int64
+	MemoryGuardMaxFullCenti int64
 }
 
 // The hosts a lease may be placed on at all.
@@ -548,6 +604,9 @@ func (q *Queries) ListPlaceableNodes(ctx context.Context) ([]ListPlaceableNodesR
 			&i.Ec2Shapes,
 			&i.WireVersion,
 			&i.Architectures,
+			&i.Incarnation,
+			&i.MemoryGuardMinAvailable,
+			&i.MemoryGuardMaxFullCenti,
 		); err != nil {
 			return nil, err
 		}
@@ -982,11 +1041,12 @@ const upsertNodeRegistration = `-- name: UpsertNodeRegistration :one
 INSERT INTO nodes
    (name, provider, site, total_vcpu, total_memory, ec2_shapes, last_seen_at, live,
     node_release, wire_min, wire_max, wire_version, node_digest, codebuild_fleet,
-    codebuild_jit_path, codebuild_region, incarnation, highest_release, architectures, epoch, drained)
+    codebuild_jit_path, codebuild_region, incarnation, highest_release, architectures,
+    memory_guard_min_available, memory_guard_max_full_centi, epoch, drained)
 VALUES ($1, $2, $3, $4, $5, $6, $7, 1,
         $8, $9, $10, $11, $12,
         $13, $14, $15, $16,
-        $17, $18, 1,
+        $17, $18, $19, $20, 1,
         CASE WHEN EXISTS (
             SELECT 1 FROM pool_orders p
              WHERE (p.node_name = $1 OR 'pool-' || p.order_id = $1)
@@ -1010,6 +1070,8 @@ ON CONFLICT (name) DO UPDATE SET
    incarnation  = excluded.incarnation,
    highest_release = excluded.highest_release,
    architectures   = excluded.architectures,
+   memory_guard_min_available  = excluded.memory_guard_min_available,
+   memory_guard_max_full_centi = excluded.memory_guard_max_full_centi,
    epoch        = nodes.epoch + 1,
    decommissioned_at   = '',
    decommission_proven = 0,
@@ -1022,24 +1084,26 @@ RETURNING epoch
 `
 
 type UpsertNodeRegistrationParams struct {
-	Name             string
-	Provider         string
-	Site             string
-	TotalVcpu        int64
-	TotalMemory      int64
-	Ec2Shapes        string
-	LastSeenAt       string
-	NodeRelease      string
-	WireMin          int64
-	WireMax          int64
-	WireVersion      int64
-	NodeDigest       string
-	CodebuildFleet   string
-	CodebuildJitPath string
-	CodebuildRegion  string
-	Incarnation      string
-	HighestRelease   string
-	Architectures    string
+	Name                    string
+	Provider                string
+	Site                    string
+	TotalVcpu               int64
+	TotalMemory             int64
+	Ec2Shapes               string
+	LastSeenAt              string
+	NodeRelease             string
+	WireMin                 int64
+	WireMax                 int64
+	WireVersion             int64
+	NodeDigest              string
+	CodebuildFleet          string
+	CodebuildJitPath        string
+	CodebuildRegion         string
+	Incarnation             string
+	HighestRelease          string
+	Architectures           string
+	MemoryGuardMinAvailable int64
+	MemoryGuardMaxFullCenti int64
 }
 
 // Register a host, or re-register one, and return its new fence.
@@ -1078,6 +1142,8 @@ func (q *Queries) UpsertNodeRegistration(ctx context.Context, arg UpsertNodeRegi
 		arg.Incarnation,
 		arg.HighestRelease,
 		arg.Architectures,
+		arg.MemoryGuardMinAvailable,
+		arg.MemoryGuardMaxFullCenti,
 	)
 	var epoch int64
 	err := row.Scan(&epoch)

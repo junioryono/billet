@@ -43,6 +43,9 @@ adr-035-control-plane-api
 adr-036-sign-in
 adr-037-docker-tier-runs-the-guest-image
 adr-038-ssh-attach
+adr-039-sealing
+adr-040-relay-channel-and-preview-edge
+adr-041-workspaces-for-their-owners
 ```
 
 | Record | Decides |
@@ -85,3 +88,6 @@ adr-038-ssh-attach
 | [ADR-036](adr-036-sign-in.md) | why a person signs in with a sign-in GitHub App of the deployment's own rather than the runner App or an OAuth App, why sessions are kept as hashes and the person's GitHub token only in memory, how a revocation ends what a session authorised, how a configured issuer is trusted, how an identity-aware proxy's token signs a person in and holds their session, and how a person an issuer signed in links their GitHub account |
 | [ADR-037](adr-037-docker-tier-runs-the-guest-image.md) | why a Docker node makes its runner container from billet's signed guest image itself rather than billet publishing one, why it carries the whole toolset under the name a Firecracker tier uses, why `@verified` resolves by image id and never pulls, and why what a deployment accepts is completed in a container and flattened |
 | [ADR-038](adr-038-ssh-attach.md) | why the user who triggered a job reaches its VM over SSH with a key their GitHub account lists, through a gateway on the controller and the stream the node dials back; who may, read from GitHub's record of the run attempt the job ran in and their write access now; and why the gateway is an end of the terminal's frames |
+| [ADR-039](adr-039-sealing.md) | how billet seals what it keeps at rest on someone's behalf: one envelope encryption shared by workspace secrets and browser contexts, keys the ledger names and never holds, rotation, crypto-shredding, and the keys' custody across backup, restore, a standby and a retirement |
+| [ADR-040](adr-040-relay-channel-and-preview-edge.md) | proposed: why a node dials one relay channel and the plane opens every terminal and preview stream on it, why a refusal is billet's own words, why previews are served on a domain of their own at an origin per workspace and port, how a preview session is handed off from a control-plane session and ends with it, and what the edge strips before anything reaches a guest |
+| [ADR-041](adr-041-workspaces-for-their-owners.md) | how a workspace's owner reaches it from their own terminal and their agent's tools: an authorisation server on the edge whose tokens are hashes acting for a GitHub person by id, consent bound to its request, the device grant for billet's command line alone, an MCP endpoint over the official SDK authorised by the edge's grant alone, `billet ws`, and what a remote connector needs exposed |

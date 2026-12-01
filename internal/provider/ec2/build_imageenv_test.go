@@ -221,7 +221,7 @@ func newLaunchFixture(t *testing.T, imageEnv string) launchFixture {
 		"  case \"$1\" in --*) shift ;; *) break ;; esac\n" +
 		"done\n" +
 		"exec \"$@\"\n"
-	if err := forkSafeWriteFile(filepath.Join(bin, "setpriv"), []byte(stub)); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(bin, "setpriv"), []byte(stub), 0o755); err != nil {
 		t.Fatalf("write the setpriv stub: %v", err)
 	}
 

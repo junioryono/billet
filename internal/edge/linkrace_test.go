@@ -616,7 +616,7 @@ func TestALinkIsNotBegunPastItsTokenAfterTheForm(t *testing.T) {
 		both(b, "tok-brief")(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.formToken(r.sessionIDOf(b))),
+		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.linkFormToken(r.sessionIDOf(b))),
 			before: func() { r.clock.advance(2 * time.Minute) }})
 	})
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "not one its issuer vouches for") {
@@ -963,7 +963,7 @@ func TestAnUnlinkPastItsProxyTokenRemovesNothing(t *testing.T) {
 			req.Header.Del(webauth.CSRFHeader)
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			session := r.store.byHash[webauth.Secret(cookieValue(req, "__Host-billet-session")).Hash()].ID
-			req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.formToken(session)),
+			req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.linkFormToken(session)),
 				before: func() { r.clock.advance(2 * time.Minute) }})
 		},
 		"while it waited for the writer": func(r *rig, _ *http.Request) {
@@ -1183,7 +1183,7 @@ func TestAGrantEndedDuringAFormKeepsTheCookies(t *testing.T) {
 		both(b, "tok-ursula")(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.formToken(r.sessionIDOf(b))),
+		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.linkFormToken(r.sessionIDOf(b))),
 			before: func() { r.srv.relinked(accessIssuer, "u-1", GitHubLink{ID: 1001, Login: "mona"}) }})
 	})
 	if rec.Code != http.StatusServiceUnavailable || len(cookiesOf(rec)) != 0 {
@@ -1308,7 +1308,7 @@ func TestAnUnlinkIsNotAdmittedForAPersonUnsettled(t *testing.T) {
 		both(b, "tok-ursula")(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.formToken(r.sessionIDOf(b))),
+		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.linkFormToken(r.sessionIDOf(b))),
 			before: func() {
 				r.srv.mu.Lock()
 				r.srv.unsettled = map[string]map[string]bool{subjectKey(accessIssuer, "u-1"): {"another": true}}
@@ -1462,7 +1462,7 @@ func TestASignInExpiredAtItsWriteIsToldSo(t *testing.T) {
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/auth/oidc/access/start", http.NoBody)
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: accessIssuer, Subject: "u-1"}
 	r.srv.startSession(rec, req, p, webauth.NewScope(nil, []string{"acme/infra"}), r.clock.Now(),
-		github.UserToken{}, "/", making{carryLink: true, byAssertion: true})
+		github.UserToken{}, "/", r.clock.Now(), making{carryLink: true, byAssertion: true})
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "sign in again") ||
 		r.store.created != 0 {
 		t.Errorf("a sign-in whose expiry has come: %d %s, %d written; want 401, nothing written", rec.Code, rec.Body,

@@ -8,7 +8,7 @@ import (
 
 // edgeGitHubLinksVersion is the migration that indexes a person's sessions by
 // their issuer and subject.
-const edgeGitHubLinksVersion = 89
+const edgeGitHubLinksVersion = 93
 
 // A SESSION WHOSE SUBJECT OR ISSUER IS LONGER THAN 255 CHARACTERS IS GONE once the
 // ledger moves to the migration that indexes them, so the indexes can be built
