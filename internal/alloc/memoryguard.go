@@ -45,10 +45,19 @@ type MemoryReadings interface {
 // purchase is counted as one the reading may not have seen: a node reports every
 // MemoryReportEvery, and a report in flight for up to its call's bound may have
 // been measured before a purchase the plane wrote while it travelled.
+//
+// A LAUNCH REACHES FURTHER BACK than a purchase: a lease enters launching before
+// the node registers its runner and asks the provider for the guest, which then
+// boots and starts touching memory, and nothing in the ledger says when the guest
+// began. A Firecracker launch measured about 2 s on the reference node, so a reading
+// taken two minutes after a launch is trusted to have seen it; one slower than that
+// is read as started, and the guard's reserve and pressure are what stand behind
+// it. Too long a reach only sells a host less for a while.
 const (
 	MemoryReportEvery   = 5 * time.Second
 	memoryReadingStale  = 6 * MemoryReportEvery
 	memoryReadingReach  = 10 * time.Second
+	memoryLaunchReach   = 2 * time.Minute
 	memoryPressureScale = 100
 )
 
@@ -113,7 +122,7 @@ func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[strin
 		return rooms, nil
 	}
 
-	rows, err := state.ReadQueries(tx).ListMemoryNotYetSeen(ctx, ts(now.Add(-memoryReadingStale-memoryReadingReach)))
+	rows, err := state.ReadQueries(tx).ListMemoryNotYetSeen(ctx, ts(now.Add(-memoryReadingStale-memoryLaunchReach)))
 	if err != nil {
 		return nil, fmt.Errorf("alloc: read what the hosts' memory readings may not have seen: %w", err)
 	}
@@ -125,8 +134,8 @@ func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[strin
 		if !guarded {
 			continue
 		}
-		cut := ts(reading.At.Add(-memoryReadingReach))
-		if row.Pending != 0 || row.CreatedAt > cut || row.LaunchedAt > cut {
+		if row.Pending != 0 || row.CreatedAt > ts(reading.At.Add(-memoryReadingReach)) ||
+			row.LaunchedAt > ts(reading.At.Add(-memoryLaunchReach)) {
 			unseen[row.Host] += config.ByteSize(row.Memory)
 		}
 	}

@@ -126,7 +126,7 @@ func TestAGuardedHostBuysOnlyWhatItHasAvailable(t *testing.T) {
 
 	// A NEW READING TAKEN ONCE THEIR GUESTS RUN starts from what the host then has.
 	launch(t, a, first)
-	*now = now.Add(time.Minute)
+	*now = now.Add(memoryLaunchReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 32 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 2 {
 		t.Fatalf("bought %d with 16 GiB to spare on a newer reading, want 2", got)
@@ -241,8 +241,8 @@ func TestAReadingJustAfterAPurchaseStillCountsIt(t *testing.T) {
 		t.Fatalf("a reading 2 s after three purchases, still showing their memory free, sold %d more", got)
 	}
 
-	// PAST THE REACH, the reading is trusted to have seen them.
-	*now = now.Add(memoryReadingReach + time.Second)
+	// PAST THE LAUNCH'S REACH, the reading is trusted to have seen them.
+	*now = now.Add(memoryLaunchReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 3 {
 		t.Fatalf("a reading past the reach sold %d, want 3", got)
@@ -260,10 +260,10 @@ func TestAPurchaseNotLaunchedCountsAgainstEveryReading(t *testing.T) {
 		t.Fatalf("bought %d, want 3", got)
 	}
 
-	*now = now.Add(time.Minute)
+	*now = now.Add(time.Hour)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 0 {
-		t.Fatalf("a reading a minute later, with three purchases still unlaunched, sold %d more", got)
+		t.Fatalf("a reading an hour later, with three purchases still unlaunched, sold %d more", got)
 	}
 }
 
@@ -373,7 +373,7 @@ func TestTheAdmissionModelKeepsAReserveDeficit(t *testing.T) {
 	}
 	launch(t, a, others)
 
-	*now = now.Add(time.Minute)
+	*now = now.Add(memoryLaunchReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 8 * config.GiB, At: *now})
 	view, err := a.AdmissionView(t.Context())
 	if err != nil {
@@ -400,7 +400,7 @@ func TestARunningPoolJobIsSeenWhileItsLeaseIsLaunching(t *testing.T) {
 	}
 	launch(t, a, others)
 
-	*now = now.Add(time.Minute)
+	*now = now.Add(memoryLaunchReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 16 * config.GiB, At: *now})
 	view, err := a.AdmissionView(t.Context())
 	if err != nil {
@@ -408,5 +408,69 @@ func TestARunningPoolJobIsSeenWhileItsLeaseIsLaunching(t *testing.T) {
 	}
 	if !view["big"].CanGrow {
 		t.Fatalf("with 24 GiB of running work to free, an 8 GiB tier could not grow: %+v", view["big"])
+	}
+}
+
+// A SLOW LAUNCH STILL COUNTS: a lease launched a minute before the reading may have
+// no guest yet, since the node registers its runner and asks the provider after the
+// lease enters launching.
+func TestASlowLaunchStillCountsAgainstAReading(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	launch(t, a, buy(t, a, 3))
+
+	*now = now.Add(time.Minute)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 0 {
+		t.Fatalf("a reading a minute after three launches, still showing their memory free, sold %d", got)
+	}
+}
+
+// A WORKSPACE COMPUTE COUNTS UNTIL IT RUNS: its launching is stamped before its start
+// is even sent, and it has a phase of its own for running, so however long it has been
+// launching, a reading cannot have seen it.
+func TestAWorkspaceComputeCountsUntilItRuns(t *testing.T) {
+	t.Parallel()
+
+	readings := &guardReadings{}
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	a := newBareAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 16 * config.GiB},
+		[]config.Tier{tier("small", 1, 4*config.GiB)},
+		WithMemoryReadings(readings), WithClock(func() time.Time { return now }))
+
+	reg := testRegistration(wsHost, config.ProviderFirecracker)
+	reg.VCPU, reg.Memory = 8, 16*config.GiB
+	reg.WireMax, reg.WireVersion = WorkspacesWireVersion, WorkspacesWireVersion
+	reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = true, true, wsStore
+	reg.Incarnation, reg.MemoryGuard = "inc-1", NodeMemoryGuard{MinAvailable: 4 * config.GiB, MaxFullPressure: 5}
+	nodeEpoch, err := a.RegisterNode(t.Context(), reg)
+	if err != nil {
+		t.Fatalf("RegisterNode: %v", err)
+	}
+
+	readings.mu.Lock()
+	readings.readings = map[string]MemoryReading{wsHost + "\x00inc-1": {Available: 16 * config.GiB, At: now}}
+	readings.mu.Unlock()
+	g := publishedGolden(t, a, nodeEpoch)
+	_, c := createWorkspace(t, a, g, "ws-guarded")
+	if _, err := a.MarkComputeLaunching(t.Context(), c.ID, c.Epoch, wsHolder); err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	// THREE MINUTES LAUNCHING, past any launch's reach, and still not running.
+	now = now.Add(3 * time.Minute)
+	readings.mu.Lock()
+	readings.readings[wsHost+"\x00inc-1"] = MemoryReading{Available: 12 * config.GiB, At: now}
+	readings.mu.Unlock()
+
+	leases, err := a.Escrow(t.Context(), "small", 5)
+	if err != nil {
+		t.Fatalf("Escrow: %v", err)
+	}
+	if len(leases) != 1 {
+		t.Fatalf("with 12 GiB available, 4 kept and a 4 GiB workspace still launching, sold %d 4 GiB leases, "+
+			"want 1", len(leases))
 	}
 }

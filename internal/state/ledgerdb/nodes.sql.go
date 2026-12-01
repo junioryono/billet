@@ -389,10 +389,10 @@ SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at, l.la
    AND (l.phase IN ('capacity','assigned') OR l.created_at > $1 OR l.launched_at > $1)
 UNION ALL
 SELECT w.node AS host, w.memory, w.created_at, w.launched_at,
-       CAST(CASE WHEN w.phase = 'placed' THEN 1 ELSE 0 END AS BIGINT) AS pending
+       CAST(CASE WHEN w.phase IN ('placed','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
   FROM workspace_computes w
  WHERE w.phase NOT IN ('gone','refused')
-   AND (w.phase = 'placed' OR w.created_at > $1 OR w.launched_at > $1)
+   AND (w.phase IN ('placed','launching') OR w.created_at > $1 OR w.launched_at > $1)
 `
 
 type ListMemoryNotYetSeenRow struct {
@@ -406,9 +406,10 @@ type ListMemoryNotYetSeenRow struct {
 // Every open lease and workspace compute a host's memory reading may not have seen
 // (#754): one not launched yet, whose guest has touched nothing however long ago it
 // was bought, or one bought or launched after @since, which the allocator narrows to
-// each guarded host's own reading. LAUNCHING IS NOT "NOT LAUNCHED": a pool runner's
-// lease stays in launching through its whole job, so a launched lease is judged by
-// when it launched, never by its phase. One statement for the whole fleet, inside the
+// each guarded host's own reading. A LEASE'S LAUNCHING IS NOT "NOT LAUNCHED": a pool
+// runner's lease stays in launching through its whole job, so a launched lease is
+// judged by when it launched, never by its phase. A workspace compute has a phase of
+// its own for running, so its launching is pending until it runs. One statement for the whole fleet, inside the
 // purchase's transaction, never one per host. Text order is time order, because
 // every created_at and launched_at is written in one fixed-width UTC layout, and an
 // empty launched_at sorts before every time.
