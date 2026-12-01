@@ -334,9 +334,11 @@ func (p *edgePreviews) readOpen(ctx context.Context) ([]workspace.Workspace, err
 
 	select {
 	case a := <-got:
-		// AN ANSWER AT THE BOUND IS NOT ONE WITHIN IT: both may be ready at once.
-		if err := read.Err(); err != nil && a.err == nil {
-			return nil, fmt.Errorf("the open workspaces were read only at the bound of %s: %w", previewBindRead, err)
+		// AN ANSWER AT THE BOUND IS NOT ONE WITHIN IT: both may be ready at once, and the
+		// deadline's timer may not have run yet, so the clock is asked too.
+		deadline, _ := read.Deadline()
+		if a.err == nil && (read.Err() != nil || !time.Now().Before(deadline)) {
+			return nil, fmt.Errorf("the open workspaces were read only at the bound of %s", previewBindRead)
 		}
 
 		return a.open, a.err

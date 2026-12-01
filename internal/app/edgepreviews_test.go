@@ -43,6 +43,9 @@ type previewLedgerFake struct {
 	stuck chan struct{}
 	// late answers a read of the open workspaces, in full, only once its context ended.
 	late bool
+	// after answers a read of the open workspaces, in full, after this long, whatever its
+	// context.
+	after time.Duration
 }
 
 func (l *previewLedgerFake) Workspace(context.Context, string) (workspace.Workspace, error) {
@@ -63,8 +66,17 @@ func (l *previewLedgerFake) Workspace(context.Context, string) (workspace.Worksp
 
 func (l *previewLedgerFake) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {
 	l.mu.Lock()
-	hang, during, stuck, late := l.hang, l.during, l.stuck, l.late
+	hang, during, stuck, late, after := l.hang, l.during, l.stuck, l.late, l.after
 	l.mu.Unlock()
+
+	if after > 0 {
+		time.Sleep(after)
+
+		l.mu.Lock()
+		defer l.mu.Unlock()
+
+		return []workspace.Workspace{l.ws}, nil
+	}
 
 	if late {
 		<-ctx.Done()
@@ -500,5 +512,22 @@ func TestTheBindingLoopReturnsAfterItsRead(t *testing.T) {
 		default:
 			t.Fatal("the binding loop never returned after its read did")
 		}
+	})
+}
+
+// AN ANSWER AT THE VERY BOUND IS NOT ONE WITHIN IT, whichever of it and the deadline's timer
+// runs first: the clock is asked.
+func TestAnAnswerAtTheBoundIsNotOneWithinIt(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ledger := &previewLedgerFake{ws: aRunningPreviewWorkspace(), found: true, after: previewBindRead}
+		p := newEdgePreviews(ledger, &previewStreamsFake{}, previewsConfigured(3000), discard())
+
+		if _, err := p.readOpen(t.Context()); err == nil {
+			t.Fatal("an answer at the read's bound was taken")
+		}
+
+		synctest.Wait()
 	})
 }

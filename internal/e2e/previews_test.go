@@ -110,8 +110,9 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 	ws = awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
 	// THE GUEST'S DEV SERVER, on the workspace's listed port, answering with its path, and on
-	// /events streaming a line each time the test pokes it, until its connection ends.
-	poke := make(chan struct{})
+	// /events?stream=N streaming a line each time the test pokes stream N, until its
+	// connection ends: each stream its own, so one that ended takes no other's poke.
+	pokes := map[string]chan struct{}{"1": make(chan struct{}), "2": make(chan struct{})}
 	host.ServeGuest(ws.ID, int(workspacePorts[0]), serveHTTP(http.HandlerFunc(func(w http.ResponseWriter,
 		r *http.Request,
 	) {
@@ -128,7 +129,7 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 				}
 
 				select {
-				case <-poke:
+				case <-pokes[r.URL.Query().Get("stream")]:
 				case <-r.Context().Done():
 					return
 				}
@@ -207,8 +208,8 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 
 	// A STREAM ENDS WITH ITS COMPUTE: suspended, the workspace's preview stream ends, and the
 	// next request is told it is not running.
-	stream := openStream(t, client, previewOrigin+"/events", preview)
-	ended := stream.aliveThenWatch(t, poke)
+	stream := openStream(t, client, previewOrigin+"/events?stream=1", preview)
+	ended := stream.aliveThenWatch(t, pokes["1"])
 
 	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestSuspend, "octocat"); err != nil {
 		t.Fatalf("suspend: %v", err)
@@ -234,8 +235,8 @@ func TestAWorkspacesPreviewReachesItsGuestOverTheRelay(t *testing.T) {
 
 	awaitWorkspace(t, s, ws.ID, workspace.StateRunning)
 
-	stream = openStream(t, client, previewOrigin+"/events", preview)
-	ended = stream.aliveThenWatch(t, poke)
+	stream = openStream(t, client, previewOrigin+"/events?stream=2", preview)
+	ended = stream.aliveThenWatch(t, pokes["2"])
 
 	var out bytes.Buffer
 
@@ -266,28 +267,29 @@ type previewStream struct {
 func openStream(t *testing.T, client *http.Client, target string, preview *http.Cookie) *previewStream {
 	t.Helper()
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, http.NoBody)
+	// THE WHOLE OPEN WITHIN A BOUND, the connection and its handshake included, and the
+	// body for as long as it streams: the timer is disarmed once the headers came.
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	opening := time.AfterFunc(30*time.Second, cancel)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	req.AddCookie(preview)
 
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok {
-		t.Fatalf("the client's transport is a %T", client.Transport)
-	}
-
-	// THE HEADERS WITHIN A BOUND, the body for as long as it streams.
-	bounded := transport.Clone()
-	bounded.ResponseHeaderTimeout = 30 * time.Second
-	t.Cleanup(bounded.CloseIdleConnections)
-
-	resp, err := (&http.Client{Transport: bounded, CheckRedirect: client.CheckRedirect}).Do(req)
+	resp, err := (&http.Client{Transport: client.Transport, CheckRedirect: client.CheckRedirect}).Do(req)
 	if err != nil {
 		t.Fatalf("open the stream: %v", err)
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
+
+	if !opening.Stop() {
+		t.Fatal("the stream took more than its bound to open")
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("the stream answered %d", resp.StatusCode)

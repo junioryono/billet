@@ -81,24 +81,25 @@ type fakeSource struct {
 
 func (f *fakeSource) Target(_ context.Context, ws string) (PreviewTarget, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	f.reads++
 
-	if f.onTarget != nil {
-		f.onTarget()
-	}
-
-	if err := f.errs[ws]; err != nil {
-		return f.targets[ws], err
-	}
-
 	t, ok := f.targets[ws]
-	if !ok {
-		return PreviewTarget{}, ErrNoWorkspace
+	err := f.errs[ws]
+
+	if err == nil && !ok {
+		err = ErrNoWorkspace
 	}
 
-	return t, nil
+	hook := f.onTarget
+	f.mu.Unlock()
+
+	// MEANWHILE: what the hook does happens after this read was taken.
+	if hook != nil {
+		hook()
+	}
+
+	return t, err
 }
 
 func (f *fakeSource) Bind(ctx context.Context, t PreviewTarget) (context.Context, context.CancelFunc) {
@@ -931,7 +932,7 @@ func TestAPreviewIsNeverStoredByACache(t *testing.T) {
 		}
 	}
 
-	if cc := pr.at(http.MethodGet, host, "/", nil).Header().Get("Cache-Control"); cc != "no-store" {
+	if cc := pr.at(http.MethodGet, host, "/", nil).Header().Get("Cache-Control"); cc != "private, no-store" {
 		t.Errorf("the edge's redirect on a preview origin went out with Cache-Control %q", cc)
 	}
 }
@@ -1250,6 +1251,9 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 		"two protocols":           "Upgrade: websocket\r\nUpgrade: other\r\n",
 		"a list of protocols":     "Upgrade: websocket, other\r\n",
 		"not a token, both sides": "Upgrade: web\"socket\r\n",
+		"an empty version":        "Upgrade: websocket/\r\n",
+		"two slashes":             "Upgrade: websocket//13\r\n",
+		"a slash alone":           "Upgrade: /\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1276,9 +1280,12 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 				_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // held until the edge closes it
 			}))
 
+			// BOTH SIDES NAME THE MALFORMED ONE where the test is of its grammar alone.
 			asked := "websocket"
-			if strings.Contains(upgrade, `"`) {
-				asked = `web"socket`
+			for _, same := range []string{`web"socket`, "websocket/", "websocket//13", "/"} {
+				if strings.Contains(upgrade, "Upgrade: "+same+"\r\n") {
+					asked = same
+				}
 			}
 
 			got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/ws", func(req *http.Request) {
@@ -1597,6 +1604,14 @@ func TestAHandOffAtItsLimitReadsNothing(t *testing.T) {
 				pr.srv.previews.authorizing <- struct{}{}
 			}
 		},
+		"the store's": func(pr *previewRig, _ signedIn) {
+			pr.srv.previews.mu.Lock()
+			defer pr.srv.previews.mu.Unlock()
+
+			for i := range previewHeld {
+				pr.srv.previews.codes[strconv.Itoa(i)] = &previewCode{parentHash: "another " + strconv.Itoa(i)}
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1711,6 +1726,7 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 				for range tc.hints {
 					w.Header().Set("Link", "</style.css>; rel=preload")
 					w.Header().Set("CDN-Cache-Control", "max-age=31536000")
+					w.Header().Set("Cache-Control", "public, max-age=31536000")
 					w.WriteHeader(http.StatusEarlyHints)
 				}
 
@@ -1736,7 +1752,7 @@ func TestAGuestsInformationalAnswersAreBounded(t *testing.T) {
 				Got1xxResponse: func(_ int, h textproto.MIMEHeader) error {
 					reached.Add(1)
 
-					if h.Get("CDN-Cache-Control") != "" {
+					if h.Get("CDN-Cache-Control") != "" || h.Get("Cache-Control") != "" {
 						cached.Add(1)
 					}
 
@@ -1780,6 +1796,7 @@ func TestAGuestsTrailersSetNoneOfBilletsCookies(t *testing.T) {
 		w.Header().Set("Set-Cookie", "__Host-billet-preview=planted")
 		w.Header().Set(http.TrailerPrefix+"Set-Cookie", "billet-session=planted")
 		w.Header().Set(http.TrailerPrefix+"Surrogate-Control", "max-age=31536000")
+		w.Header().Set(http.TrailerPrefix+"Cache-Control", "public, max-age=31536000")
 	}))
 
 	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
@@ -1797,8 +1814,10 @@ func TestAGuestsTrailersSetNoneOfBilletsCookies(t *testing.T) {
 		}
 	}
 
-	if v := res.Trailer.Get("Surrogate-Control"); v != "" {
-		t.Errorf("a guest's trailer told a shared cache %q", v)
+	for _, name := range []string{"Surrogate-Control", "Cache-Control"} {
+		if v := res.Trailer.Get(name); v != "" {
+			t.Errorf("a guest's trailer told a cache %s: %q", name, v)
+		}
 	}
 
 	// NOT EVEN ANNOUNCED: the browser is told of no cookie trailer to come.
@@ -1863,6 +1882,11 @@ func TestTheReaperNeverWaitsOnALedgerRead(t *testing.T) {
 	cookie := pr.openPreview(pr.signIn())
 
 	reading, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+
+	free := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(free)
+
 	pr.source.mu.Lock()
 	pr.source.onTarget = func() {
 		close(reading)
@@ -1892,16 +1916,13 @@ func TestTheReaperNeverWaitsOnALedgerRead(t *testing.T) {
 	}
 	pr.srv.previews.mu.Unlock()
 
-	ps.mu.Lock()
-	ps.expires = pr.clock.Now()
-	ps.mu.Unlock()
-
+	// EXPIRED BY THE CLOCK THE REAPER IS GIVEN, touching no lock of the session's.
 	reaped := make(chan struct{})
 
 	go func() {
 		defer close(reaped)
 
-		pr.srv.reapPreviews(pr.clock.Now())
+		pr.srv.reapPreviews(pr.clock.Now().Add(24 * time.Hour))
 	}()
 
 	select {
@@ -1910,7 +1931,7 @@ func TestTheReaperNeverWaitsOnALedgerRead(t *testing.T) {
 		t.Fatal("the reaper waited on a request's ledger read")
 	}
 
-	close(release)
+	free()
 
 	if code := <-answered; code != http.StatusSeeOther || pr.source.dialCount() != 0 {
 		t.Fatalf("a request whose session ended while it read answered %d having dialled %d times", code,
@@ -1979,8 +2000,8 @@ func issueCode(s *Server, hash string, c *previewCode) bool {
 	return s.reserveHandOff(c.parentHash) && s.publishHandOff(hash, c)
 }
 
-// A REDEMPTION FROM ANOTHER ORIGIN IS REFUSED BEFORE ITS CODE IS READ, so the browser that
-// began the hand-off still redeems it.
+// A REDEMPTION FROM ANOTHER ORIGIN IS REFUSED, AND SPENDS ITS CODE as any attempt does: a
+// document commits at its URL.
 func TestAForeignOriginRedeemsNothing(t *testing.T) {
 	t.Parallel()
 
@@ -1996,8 +2017,20 @@ func TestAForeignOriginRedeemsNothing(t *testing.T) {
 		t.Fatalf("a redemption from another workspace's preview answered %d", foreign.Code)
 	}
 
-	if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) }); got.Code != http.StatusSeeOther {
-		t.Errorf("after a foreign attempt the browser's own redemption answered %d", got.Code)
+	if got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) }); got.Code != http.StatusForbidden {
+		t.Errorf("a code a foreign attempt carried redeemed afterwards: %d", got.Code)
+	}
+
+	// THE CONTROL PLANE MINTS NONE FOR ANOTHER ORIGIN either, before reading anything.
+	reads := pr.source.readCount()
+
+	minted := pr.do(http.MethodGet, "/previews/authorize?"+url.Values{"host": {host}, "proof": {aProof}}.Encode(),
+		func(req *http.Request) {
+			pr.signIn().send(req)
+			req.Header.Set("Origin", "https://elsewhere.example")
+		})
+	if minted.Code != http.StatusForbidden || pr.source.readCount() != reads {
+		t.Errorf("a hand-off asked for from another origin answered %d", minted.Code)
 	}
 }
 
@@ -2057,11 +2090,16 @@ func TestABindingsStreamsAreBounded(t *testing.T) {
 		t.Fatalf("the first stream: %v", err)
 	}
 
-	waiting, cancel := context.WithCancel(t.Context())
-	cancel()
+	// REFUSED AT ONCE, never waited for: a dial outlives its request. The bound below is a
+	// guard against a wait, which would take a place's lifetime, never a condition.
+	began := time.Now()
 
-	if _, err := pr.srv.dialPreview(waiting, b, 3000); err == nil || pr.source.dialCount() != 1 {
+	if _, err := pr.srv.dialPreview(t.Context(), b, 3000); err == nil || pr.source.dialCount() != 1 {
 		t.Fatalf("a stream past the bound was dialled: %v, %d dials", err, pr.source.dialCount())
+	}
+
+	if took := time.Since(began); took > 500*time.Millisecond {
+		t.Errorf("a stream past the bound was refused only after %s, want at once", took)
 	}
 
 	if err := held.Close(); err != nil {
@@ -2076,4 +2114,157 @@ func TestABindingsStreamsAreBounded(t *testing.T) {
 	if err := again.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A READ RACED BY ANOTHER BINDING IS NEVER INSTALLED: when another request bound the session
+// while this one read, and a move then ended that binding, this read's snapshot is stale
+// and the workspace is read again.
+func TestARacedReadIsNeverInstalledStale(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+
+	// ONCE, BY A FLAG: the hook makes a request whose own read runs the hook again.
+	var raced atomic.Bool
+
+	pr.source.mu.Lock()
+	pr.source.onTarget = func() {
+		if raced.Swap(true) {
+			return
+		}
+
+		func() {
+			// MEANWHILE: the workspace moves to c2, another request binds it there, and the
+			// move after that ends that binding.
+			pr.source.mu.Lock()
+			pr.source.targets[aWorkspace] = PreviewTarget{Workspace: aWorkspace, Repository: "acme/api",
+				OwnerID: 1001, Compute: "c2", Ports: []uint16{3000}}
+			pr.source.mu.Unlock()
+
+			if got := pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(cookie) }); got.Code != http.StatusOK {
+				t.Errorf("the other request answered %d", got.Code)
+			}
+
+			pr.source.moved()
+		}()
+	}
+	pr.source.mu.Unlock()
+
+	if got := pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(cookie) }); got.Code != http.StatusOK {
+		t.Fatalf("the raced request answered %d", got.Code)
+	}
+
+	var ps *previewSession
+
+	pr.srv.previews.mu.Lock()
+	for _, held := range pr.srv.previews.sessions {
+		ps = held
+	}
+	pr.srv.previews.mu.Unlock()
+
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+
+	if ps.binding == nil || ps.binding.target.Compute != "c2" {
+		t.Fatalf("the binding installed is %+v, want the workspace on c2 as read again", ps.binding)
+	}
+}
+
+// A STREAM'S PLACE IS GIVEN BACK ONCE, ONLY AFTER IT IS CLOSED, whether its binding ended it
+// or its holder closed it; the binding's end alone gives it back, and a holder's close after
+// it gives back nothing more.
+func TestAStreamsPlaceIsGivenBackAfterItCloses(t *testing.T) {
+	t.Parallel()
+
+	for name, byBinding := range map[string]bool{"closed by its holder": false, "ended with its binding": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pr := newPreviewRig(t)
+
+			life, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			b := &previewBinding{target: PreviewTarget{Workspace: aWorkspace}, life: life, conns: make(chan struct{}, 1)}
+
+			first, err := pr.srv.dialPreview(t.Context(), b, 3000)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if byBinding {
+				cancel()
+
+				// THE PLACE COMES BACK WITH NOTHING CLOSED BY ITS HOLDER, and only once the
+				// stream is closed.
+				for deadline := time.Now().Add(10 * time.Second); len(b.conns) != 0; time.Sleep(time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatalf("%s: the binding's end gave back no place", name)
+					}
+				}
+
+				if pr.source.closes() != 1 {
+					t.Fatalf("%s: the place came back with %d streams closed", name, pr.source.closes())
+				}
+			}
+
+			if err := first.Close(); err != nil && !byBinding {
+				t.Fatal(err)
+			}
+
+			if pr.source.closes() != 1 || len(b.conns) != 0 {
+				t.Fatalf("%s: %d closes and %d places held, want one close and every place back", name,
+					pr.source.closes(), len(b.conns))
+			}
+
+			// ONCE: the one place is free for exactly one stream more.
+			b.life = t.Context()
+
+			again, err := pr.srv.dialPreview(t.Context(), b, 3000)
+			if err != nil {
+				t.Fatalf("%s: the place given back was not there: %v", name, err)
+			}
+			t.Cleanup(func() { _ = again.Close() })
+
+			if _, err := pr.srv.dialPreview(t.Context(), b, 3000); err == nil {
+				t.Errorf("%s: a place was given back twice", name)
+			}
+		})
+	}
+}
+
+// A STREAM IS CLOSED BEFORE ITS PLACE IS GIVEN BACK, so no dial enters while it is still
+// open.
+func TestAStreamIsClosedBeforeItsPlaceIsGivenBack(t *testing.T) {
+	t.Parallel()
+
+	var events []string
+
+	near, far := net.Pipe()
+	t.Cleanup(func() { _ = far.Close() })
+
+	c := &boundConn{Conn: &notingConn{Conn: near, note: func(e string) { events = append(events, e) }},
+		release: func() { events = append(events, "released") }, stop: func() bool { return true }}
+
+	_ = c.Close()
+	_ = c.Close()
+
+	if !slices.Equal(events, []string{"closed", "released"}) {
+		t.Fatalf("%v, want the stream closed and then its place given back, once", events)
+	}
+}
+
+// notingConn notes its close.
+type notingConn struct {
+	net.Conn
+
+	note func(string)
+}
+
+func (c *notingConn) Close() error {
+	c.note("closed")
+
+	return c.Conn.Close()
 }
