@@ -413,6 +413,13 @@ func wipe(dir string) error {
 			return err
 		}
 
+		// WRITABLE FIRST: a value is read-only to its owner, and the store only runs as root
+		// in a guest, where that is no bar; the directory is root's, so nothing swaps the
+		// file the walk found.
+		if err := os.Chmod(path, 0o600); err != nil {
+			return err
+		}
+
 		f, err := os.OpenFile(path, os.O_WRONLY|unix.O_NOFOLLOW, 0)
 		if err != nil {
 			return err
