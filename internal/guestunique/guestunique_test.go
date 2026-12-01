@@ -2680,3 +2680,94 @@ func TestAProcessIsKilledOnlyWhileItIsTheOneFound(t *testing.T) {
 		t.Errorf("same answered %v for a pid that now names another process, want false", asked)
 	}
 }
+
+// A TIME SPAN IS READ AS SYSTEMCTL SHOW PRINTS IT, and one it does not print is refused,
+// never read as no time at all.
+func TestATimeSpanIsReadAsSystemctlPrintsIt(t *testing.T) {
+	t.Parallel()
+
+	for span, want := range map[string]time.Duration{
+		"1min 30s": 90 * time.Second, "90s": 90 * time.Second, "100ms": 100 * time.Millisecond,
+		"500us": 500 * time.Microsecond, "2d 3h": 51 * time.Hour, "0": 0, "1w": 7 * 24 * time.Hour,
+	} {
+		if got, bounded, err := systemdSpan(span); err != nil || !bounded || got != want {
+			t.Errorf("systemdSpan(%q) = %s, %t, %v; want %s", span, got, bounded, err, want)
+		}
+	}
+
+	if _, bounded, err := systemdSpan("infinity"); err != nil || bounded {
+		t.Errorf("systemdSpan(infinity) = %t, %v; want unbounded", bounded, err)
+	}
+
+	for _, bad := range []string{"", "abc", "5x", "1min x", "-3s"} {
+		if _, _, err := systemdSpan(bad); err == nil {
+			t.Errorf("systemdSpan(%q) read as a time span", bad)
+		}
+	}
+}
+
+// A SOCKET'S STOP IS GIVEN WHAT SYSTEMD ITSELF GUARANTEES OF WHAT IT STARTS (#1110): twice
+// the stop timeout of every unit it triggers, which systemd ends by its kill signal once
+// that passes, so a stop slowed by load is waited for rather than refused at a bound of
+// its own; a unit systemd never ends is given what is left of the quiet's bound, and one
+// whose timeout cannot be read, or a stop that does not end in its bound, leaves the
+// golden unfit, never assumed quiet.
+func TestASocketsStopIsGivenWhatSystemdGuaranteesOfWhatItStarts(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		timeout   string
+		timeoutOK bool
+		stopFails bool
+		bound     time.Duration
+		fit       bool
+	}{
+		"ninety seconds":    {"1min 30s", true, false, commandBound + 3*time.Minute, true},
+		"never ended":       {"infinity", true, false, quietBound, true},
+		"unread":            {"", false, false, 0, false},
+		"a stop that hangs": {"1min 30s", true, true, commandBound + 3*time.Minute, false},
+	} {
+		g := newGuest(t)
+		g.b.settled = false
+		g.sockets = map[string]string{"snapd.socket": "active"}
+
+		var stopBound time.Duration
+
+		inner := g.b.output
+		g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+			switch strings.Join(append([]string{cmd}, args...), " ") {
+			case "systemctl show --property=Triggers --value snapd.socket":
+				return "snapd.service\n", nil
+			case "systemctl show --property=TimeoutStopUSec --value snapd.service":
+				if !c.timeoutOK {
+					return "", errors.New("the bus did not answer")
+				}
+
+				return c.timeout + "\n", nil
+			case "systemctl stop snapd.socket":
+				stopBound = bound
+
+				if c.stopFails {
+					return "", errors.New("signal: killed")
+				}
+			}
+
+			return inner(ctx, bound, cmd, args...)
+		}
+
+		g.b.Settle(t.Context())
+
+		why := g.b.Unfit(t.Context())
+
+		switch {
+		case c.fit && why != "":
+			t.Errorf("%s: Unfit = %q, want fit", name, why)
+		case !c.fit && why != guesthold.RefusedServices:
+			t.Errorf("%s: Unfit = %q, want %q", name, why, guesthold.RefusedServices)
+		}
+
+		if stopBound != c.bound {
+			t.Errorf("%s: the stop was given %s, want %s", name, stopBound, c.bound)
+		}
+	}
+}
