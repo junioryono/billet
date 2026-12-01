@@ -266,7 +266,9 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 	//nolint:gosec // G204: an absolute path the operator named, with billet's own arguments over a reference its grammar admitted.
 	cmd := exec.CommandContext(ctx, r.Path, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// A SESSION OF ITS OWN, so op leads its group and cannot move itself into another
+	// one of billet's session, out of the kill's reach.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	// THE GROUP IS KILLED ONCE, AND ONLY WHILE OP IS UNREAPED: its id is then still
 	// its own and no other group's. os/exec's watcher calls Cancel when the read's
@@ -353,23 +355,33 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 		<-copied
 	}
 
+	// ONE BOUND FOR ALL OF THE CLEANUP, however its steps divide it.
+	cleanup := time.Now().Add(reapGrace)
+
 	// NOTHING OP STARTED IS LEFT BUT OP, unreaped: what one kill missed is killed
-	// again while op's being unreaped keeps the group's id its own.
-	alone := killUntilAlone(cmd.Process.Pid, time.Now().Add(reapGrace))
+	// again while op's being unreaped keeps the group's id its own. A group not left
+	// with op alone is not reaped here, which would free its id with a member in it:
+	// a supervisor of its own goes on killing it, and reaps op only once it is alone.
+	if !killUntilAlone(cmd.Process.Pid, cleanup) {
+		go supervise(cmd)
+		out.clear()
+
+		return nil, ErrUnread
+	}
 
 	// OP EXITED 0 OF ITS OWN ACCORD: it closed its output by exiting, so the kill
 	// above found its status already decided, and one it ended reports the signal.
 	// The reap is bounded: an op no kill reached is never waited on past the read.
-	waitErr := reap(cmd)
+	waitErr := reap(cmd, cleanup)
 
 	// NOTHING OP STARTED IS LEFT, proved by a signal that sends nothing: macOS reports
 	// a group's kill done when it signalled any one member, so the kill's answer is
 	// no proof the group is gone. A group whose id another took since is refused
-	// too, without signalling it.
-	gone := groupGone(cmd.Process.Pid)
+	// too, without signalling it. Not asked of an op the reap did not see end.
+	gone := waitErr == nil && groupGone(cmd.Process.Pid, cleanup)
 
 	switch {
-	case waitErr != nil || killErr != nil || !alone || !gone || !settled || copyErr != nil || ctx.Err() != nil:
+	case waitErr != nil || killErr != nil || !gone || !settled || copyErr != nil || ctx.Err() != nil:
 		out.clear()
 
 		return nil, ErrUnread
@@ -389,22 +401,35 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 // maxRead bounds any runner's Max, well past the largest a secret holds.
 const maxRead = 64 << 20
 
-// reapGrace bounds the reap and the proof that the group is gone, after the kill:
-// what was killed is gone at once, and a member that outlasts it is one the kill
-// did not reach.
+// reapGrace bounds the cleanup after the kill, every step of it together: what was
+// killed is gone at once, and a member that outlasts it is one the kill did not
+// reach.
 const reapGrace = 10 * time.Second
+
+// superviseFor bounds a supervisor's killing of a group not left with op alone, after
+// which it reaps op whatever the group holds: a member a kill has not reached in
+// that long is beyond it.
+const superviseFor = 10 * time.Minute
+
+// supervise goes on killing op's group until op is alone in it, or superviseFor has
+// passed, and then reaps op: the only waiter op has once a read gave up on it.
+func supervise(cmd *exec.Cmd) {
+	killUntilAlone(cmd.Process.Pid, time.Now().Add(superviseFor))
+
+	_ = cmd.Wait() //nolint:errcheck // nothing waits on this answer; the read already withheld its value.
+}
 
 // errUnreaped is an op the reap did not see end.
 var errUnreaped = errors.New("onepassword: op did not end once it was killed")
 
-// reap waits for op, at most reapGrace. One it does not see end is left to a reaper
-// of its own, which is the only waiter op then has.
-func reap(cmd *exec.Cmd) error {
+// reap waits for op, at most until deadline. One it does not see end is left to the
+// reaper it started, which is the only waiter op then has.
+func reap(cmd *exec.Cmd, deadline time.Time) error {
 	done := make(chan error, 1)
 
 	go func() { done <- cmd.Wait() }()
 
-	timer := time.NewTimer(reapGrace)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
 
 	select {
@@ -416,11 +441,9 @@ func reap(cmd *exec.Cmd) error {
 }
 
 // groupGone reports whether group pgid has no member left, by a signal that sends
-// nothing, within reapGrace: ESRCH, and nothing else, is gone. A member being reaped
-// by its new parent answers otherwise for a moment, so it is asked again.
-func groupGone(pgid int) bool {
-	deadline := time.Now().Add(reapGrace)
-
+// nothing, by deadline: ESRCH, and nothing else, is gone. A member being reaped by
+// its new parent answers otherwise for a moment, so it is asked again.
+func groupGone(pgid int, deadline time.Time) bool {
 	for {
 		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
 			return true
