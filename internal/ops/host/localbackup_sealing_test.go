@@ -432,6 +432,35 @@ func TestAKeyArchivePathIsResolvedAsItIsSpelt(t *testing.T) {
 	if got, err := physicalPath(base + "/absent/../archive"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a path through a directory that is not there = %q, %v; want it refused", got, err)
 	}
+
+	// A spelling the kernel refuses is refused: leaving a link's target by ".."
+	// needs search permission on it. Root has it everywhere.
+	if os.Geteuid() == 0 {
+		return
+	}
+
+	locked := filepath.Join(base, "vault", "locked")
+	if err := os.Mkdir(locked, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.Symlink(locked, filepath.Join(base, "into-locked")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := os.Chmod(locked, 0o000); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if err := os.Chmod(locked, 0o700); err != nil {
+			t.Errorf("restore the directory's mode: %v", err)
+		}
+	})
+
+	if got, err := physicalPath("into-locked/../archive"); !errors.Is(err, fs.ErrPermission) {
+		t.Errorf("a path the kernel refuses = %q, %v; want it refused", got, err)
+	}
 }
 
 // A COLLECTION NOT MADE YET HOLDS NOTHING: the first backup of a restored host, whose

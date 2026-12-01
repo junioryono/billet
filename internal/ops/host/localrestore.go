@@ -137,8 +137,9 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	// THE KEY ARCHIVE IS NAMED ONCE, BY WHERE IT REALLY IS: the fetch is placed against
 	// it and it is read from it, so a link switched between the two, or a relative path
 	// a logical working directory would spell elsewhere, never puts one archive in the
-	// rule and another in the restore.
-	if o.sealingKeys != "" {
+	// rule and another in the restore. An abandon reads no key archive, so one gone
+	// since never keeps its fence standing.
+	if o.sealingKeys != "" && !o.abandon {
 		if o.sealingKeys, err = physicalPath(o.sealingKeys); err != nil {
 			return fmt.Errorf("--sealing-keys: %w", err)
 		}
@@ -1023,6 +1024,12 @@ func runRestoreAbandon(ctx context.Context, env cli.Env, a *deployarchive.Archiv
 // relative path made absolute against the working directory's real path, never the
 // one $PWD spells. A path that does not resolve is refused, never guessed at.
 func physicalPath(p string) (string, error) {
+	// THE SPELLING ITSELF FIRST: leaving a link's target by ".." needs search
+	// permission on it, which the kernel checks and EvalSymlinks does not.
+	if _, err := os.Stat(p); err != nil {
+		return "", err
+	}
+
 	resolved, err := filepath.EvalSymlinks(p)
 	if err != nil {
 		return "", err
