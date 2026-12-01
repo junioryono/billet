@@ -3,6 +3,8 @@ package firecracker
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,6 +64,8 @@ type fakeVMM struct {
 	ignoreResumeFlag bool
 	// stayPausedOnResume makes a resume answer success and leave the guest paused.
 	stayPausedOnResume bool
+	// onLoad runs as a snapshot is loaded, holding mu: the guest it loads is at its hold.
+	onLoad func()
 	// createTakes is how long writing a snapshot holds its call open.
 	createTakes time.Duration
 	// root is the jail root the VMM is chrooted in, where a snapshot it is asked to
@@ -73,6 +77,9 @@ type fakeVMM struct {
 	// many PATCHes of a drive still to come fail.
 	onPatch          func()
 	failDrivePatches int
+	// beforeInfo runs as GET / is asked, before it is answered, holding mu, so a test
+	// can choose the state each question is answered with.
+	beforeInfo func()
 	// vcpus and memMiB are the guest shape it reports, as a loaded snapshot set it.
 	vcpus  int
 	memMiB int64
@@ -148,6 +155,10 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodGet && r.URL.Path == "/" {
+		if v.beforeInfo != nil {
+			v.beforeInfo()
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		writeJSON(w, map[string]string{
 			"id": v.id, "state": v.state, "vmm_version": "1.16.1", "app_name": "Firecracker",
@@ -198,6 +209,10 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case r.Method == http.MethodPut && r.URL.Path == "/snapshot/load":
+		if v.onLoad != nil {
+			v.onLoad()
+		}
+
 		if resume, isBool := body["resume_vm"].(bool); (isBool && resume) || v.ignoreResumeFlag {
 			v.state = "Running"
 		} else {
@@ -359,6 +374,26 @@ type fakeDisk struct {
 	onShare  func()
 	// fetchErr fails FetchGoldenFiles after it is recorded.
 	fetchErr error
+
+	// volumeCalls records every workspace volume call as "verb name [deployment size]";
+	// claimErr, mapErr, unmapErr and discardVolumeErr fail them, and onClaim, onMap and
+	// onUnmap run inside one, so a test can see what the host held at that moment.
+	volumeCalls      []string
+	claimErr         error
+	mapErr           error
+	unmapErr         error
+	discardVolumeErr error
+	onClaim          func()
+	onMap            func()
+	onUnmap          func()
+	onDiscardVolume  func()
+	// attached is the checkout's attachment mark, markErr fails a mark and
+	// attachedErr a read of it.
+	attached    bool
+	markErr     error
+	attachedErr error
+	// mapAnswers are the devices successive maps answer, theCheckoutDevice once spent.
+	mapAnswers []string
 }
 
 // fakeShare is one golden's files in the fake store.
@@ -756,7 +791,8 @@ type harness struct {
 }
 
 // fakeHold is every guest's hold (guesthold), answered over a pipe: "held" to every
-// connection, and released by "release", unless silent says no guest listens.
+// connection, a proof of a unique identity to "unique", and released by "release" once
+// it proved one, unless silent says no guest listens.
 type fakeHold struct {
 	mu sync.Mutex
 	// silent makes every dial find nothing listening, as a guest whose agent cannot
@@ -774,16 +810,71 @@ type fakeHold struct {
 	// up without acting on it and listen no more, so nothing ever says it was released.
 	loseReleased    bool
 	vanishOnRelease bool
-	released        bool
-	vanished        bool
+	// released and vanished are each fork's, by instance, since its last restore, and
+	// slowReleased delays a guest's first "released".
+	released     map[string]bool
+	vanished     map[string]bool
+	slowReleased time.Duration
+	// notUnique is the reason a guest gives that it cannot make itself unique, and
+	// neverProves makes it hang up on the question without an answer; proved is every
+	// guest that proved itself, and hosts the node's time each was given.
+	notUnique   string
+	neverProves bool
+	proved      map[string]bool
+	hosts       []time.Time
+	// blockDials makes every dial wait until its context ends, after running; onUnreachable
+	// runs at a dial that finds nothing listening, and slowReleasedAgain delays a
+	// released guest's answer to a later connection.
+	blockDials        func(instance string)
+	onUnreachable     func(instance string)
+	slowReleasedAgain time.Duration
+	// whileProving runs as a guest has proved itself, before it answers, and
+	// silentUntilClosed makes it answer nothing until the node hangs up.
+	whileProving      func(instance string)
+	silentUntilClosed bool
 }
 
-func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser, error) {
+// restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
+// and unproved, whatever a guest before it said.
+func (f *fakeHold) restored(instance string) {
 	f.mu.Lock()
-	silent, released := f.silent || f.vanished, f.released
+	defer f.mu.Unlock()
+
+	delete(f.released, instance)
+	delete(f.vanished, instance)
+	delete(f.proved, instance)
+}
+
+// provedIdentity is the identity a fake guest proves: its own, from its name.
+func provedIdentity(instance string) guesthold.Identity {
+	sum := sha256.Sum256([]byte(instance))
+	h := hex.EncodeToString(sum[:])
+
+	return guesthold.Identity{MachineID: h[0:16], HostKeys: h[16:32], Hostname: h[32:48], Docker: h[48:64]}
+}
+
+func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteCloser, error) {
+	f.mu.Lock()
+	blocked := f.blockDials
+	f.mu.Unlock()
+
+	// A DIAL THAT NEVER ANSWERS, until its caller gives up.
+	if blocked != nil {
+		blocked(instance)
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	f.mu.Lock()
+	silent, released, unreachable := f.silent || f.vanished[instance], f.released[instance], f.onUnreachable
 	f.mu.Unlock()
 
 	if silent {
+		if unreachable != nil {
+			unreachable(instance)
+		}
+
 		return nil, provider.ErrNoGuestListener
 	}
 
@@ -797,6 +888,12 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 			// RECORDED BEFORE THE ANSWER, so a node that has read it has also been seen
 			// asking.
 			f.record("released again " + instance)
+
+			f.mu.Lock()
+			slow := f.slowReleasedAgain
+			f.mu.Unlock()
+
+			time.Sleep(slow)
 
 			if err := guesthold.AnswerReleased(guest); err != nil {
 				f.record("unanswered " + instance)
@@ -827,7 +924,15 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		vanish := f.vanishOnRelease
 		f.mu.Unlock()
 
-		line, err := guesthold.ReadLine(bufio.NewReader(guest))
+		r := bufio.NewReader(guest)
+		line, err := guesthold.ReadLine(r)
+
+		// THE PROOF, which leaves the guest held, as the real one does.
+		if word, rest, _ := strings.Cut(line, " "); err == nil && word == guesthold.Unique {
+			f.prove(r, guest, instance, rest)
+
+			return
+		}
 
 		// THE RELEASE WRITTEN AND READ, AND NEVER ACTED ON: the guest hangs up without
 		// an answer and listens no more, so nothing ever says it was released.
@@ -837,13 +942,28 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 			}
 
 			f.mu.Lock()
-			f.vanished = true
+			if f.vanished == nil {
+				f.vanished = map[string]bool{}
+			}
+
+			f.vanished[instance] = true
 			f.mu.Unlock()
 
 			return
 		}
 
 		if err != nil || line != guesthold.Release {
+			return
+		}
+
+		// NO RELEASE BEFORE A PROOF: the guest stays held (guesthold.Answer).
+		f.mu.Lock()
+		proved := f.proved[instance]
+		f.mu.Unlock()
+
+		if !proved {
+			f.record("release refused " + instance)
+
 			return
 		}
 
@@ -858,13 +978,19 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 		f.record("released " + instance)
 
 		f.mu.Lock()
-		f.released = true
-		lose := f.loseReleased
+		if f.released == nil {
+			f.released = map[string]bool{}
+		}
+
+		f.released[instance] = true
+		lose, slow := f.loseReleased, f.slowReleased
 		f.mu.Unlock()
 
 		if lose {
 			return
 		}
+
+		time.Sleep(slow)
 
 		if _, err := io.WriteString(guest, guesthold.Released+"\n"); err != nil {
 			f.record("unanswered " + instance)
@@ -872,6 +998,84 @@ func (f *fakeHold) dial(_ context.Context, instance string) (io.ReadWriteCloser,
 	}()
 
 	return node, nil
+}
+
+// prove answers a node's "unique" as a guest does: with its own identity and the
+// barrier it ran, then its clock when asked; the refusal a test set; or nothing at all.
+func (f *fakeHold) prove(r *bufio.Reader, guest io.Writer, instance, host string) {
+	ns, err := strconv.ParseInt(host, 10, 64)
+	if err != nil {
+		f.record("unique unreadable " + instance)
+
+		return
+	}
+
+	f.mu.Lock()
+	reason, silent := f.notUnique, f.neverProves
+	f.hosts = append(f.hosts, time.Unix(0, ns))
+	f.mu.Unlock()
+
+	if silent {
+		f.record("unique unanswered " + instance)
+
+		return
+	}
+
+	answer := guesthold.Unique + " " + provedIdentity(instance).String() + " barrier " +
+		strconv.Itoa(guesthold.BarrierRevision)
+	if reason != "" {
+		answer = guesthold.NotUnique + " " + reason
+	}
+
+	f.record("unique " + instance)
+
+	if reason == "" {
+		f.mu.Lock()
+		if f.proved == nil {
+			f.proved = map[string]bool{}
+		}
+
+		f.proved[instance] = true
+		f.mu.Unlock()
+	}
+
+	f.mu.Lock()
+	hook, hush := f.whileProving, f.silentUntilClosed
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook(instance)
+	}
+
+	// SILENT UNTIL THE NODE HANGS UP: nothing is answered while the node still listens.
+	if hush {
+		if _, err := io.Copy(io.Discard, r); err != nil {
+			f.record("unique unread " + instance)
+		}
+
+		f.record("unique cut " + instance)
+
+		return
+	}
+
+	if _, err := io.WriteString(guest, answer+"\n"); err != nil {
+		f.record("unanswered " + instance)
+
+		return
+	}
+
+	if reason != "" {
+		return
+	}
+
+	// THE CLOCK AS IT IS ASKED FOR (guesthold.Answer).
+	if line, err := guesthold.ReadLine(r); err != nil || line != guesthold.Clock {
+		return
+	}
+
+	if _, err := io.WriteString(guest, guesthold.Clock+" "+strconv.FormatInt(time.Now().UnixNano(), 10)+"\n"); err != nil {
+		f.record("unanswered " + instance)
+	}
 }
 
 func (f *fakeHold) record(event string) {
@@ -1280,6 +1484,7 @@ func (h *harness) serveVMM(t *testing.T, id string) *fakeVMM {
 
 	v.mu.Lock()
 	v.root = h.p.jailFor(id).root()
+	v.onLoad = func() { h.hold.restored(id) }
 	v.mu.Unlock()
 
 	return v

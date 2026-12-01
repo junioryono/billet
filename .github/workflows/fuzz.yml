@@ -48,6 +48,8 @@ jobs:
           - { package: ./internal/workspacenet, fuzz: FuzzParseMessage }
           - { package: ./internal/relay/mux, fuzz: FuzzReadFrame }
           - { package: ./internal/relay/mux, fuzz: FuzzAcceptAPeer }
+          - { package: ./internal/guestbrowser, fuzz: FuzzUnpack }
+          - { package: ./internal/guestbrowser, fuzz: FuzzReadReply }
     steps:
       - uses: actions/checkout@v6
 

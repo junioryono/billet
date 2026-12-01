@@ -1,0 +1,555 @@
+package scripts_test
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// A WORKSPACE'S AGENT MOUNTS ITS CHECKOUT ONLY AFTER THE HOST PROVED THE SWAP (#976):
+// it waits for checkout-bytes, then for /dev/vdb to have exactly that size, formats it
+// only when blkid finds nothing on it, and mounts it at /workspace. A guest that is not
+// a workspace goes on to the runner; anything it cannot prove mounts nothing. The block
+// is executed against a fetch, a size file and a blkid, mkfs.ext4, mount and chown that
+// record what they were asked.
+func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_AGENT_WORKSPACE")
+
+	const size = "34359738368" // 32 GiB
+
+	for _, tc := range []struct {
+		name string
+		// workload is what the metadata says, "" for no such key and "?" for a read
+		// that got no answer; bytes the same for checkout-bytes, "-" for a host that
+		// says it after one 404.
+		workload, bytes string
+		// sectors is what /sys/block/vdb/size reads.
+		sectors string
+		// blkid is what blkid exits with, and what it prints on 0.
+		blkid int
+		fs    string
+		// never is a host that never writes checkout-bytes, waited for a second; every other
+		// case waits as production does, without a bound. Within the second the key is
+		// asked as often as the clock allows, so that case's asks are compared as the
+		// distinct calls in the order each was first made.
+		never bool
+		// deliveries is what the metadata says for deliveries, "" for no such key.
+		deliveries string
+		// checkoutDir is what the metadata says for checkout-dir, "/work/acme/web" when
+		// empty and "-" for no such key.
+		checkoutDir string
+		// bounded waits three seconds where production waits without a bound, for a case
+		// whose wait a broken agent would otherwise never end.
+		bounded bool
+		// chownFails is a chown that exits 1.
+		chownFails bool
+		// cmp is what comparing the device's first MiB with zeros exits with: 0 for a
+		// blank device, 1 for one holding something, 2 for one that could not be read.
+		cmp  int
+		want []string
+		exit int
+	}{
+		{name: "a job's guest", want: []string{"fetch workload", "after"}},
+		{name: "another workload", workload: "job", want: []string{"fetch workload", "after"}},
+		{name: "a workload read that got no answer, then a job's", workload: "?-job",
+			want: []string{"fetch workload", "remint", "fetch workload", "after"}},
+		{name: "a workload read that got no answer, then a workspace's", workload: "?-workspace", bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "remint", "fetch workload",
+				"fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+		{name: "a new checkout", workload: "workspace", bytes: size, sectors: "67108864", blkid: 2,
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero", "mkfs.ext4 /dev/vdb",
+				"mount /dev/vdb", "chown runner:runner"}},
+		// BLKID'S 2 IS ALSO A DEVICE IT COULD NOT READ: a checkout is formatted only on a
+		// whole read of zeros.
+		{name: "a checkout blkid could not read", workload: "workspace", bytes: size, sectors: "67108864",
+			blkid: 2, cmp: 2, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"},
+			exit: 1},
+		{name: "a checkout holding what blkid does not name", workload: "workspace", bytes: size,
+			sectors: "67108864", blkid: 2, cmp: 1,
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "cmp -s -n 1048576 /dev/vdb /dev/zero"}, exit: 1},
+		{name: "a checkout from an earlier VMM", workload: "workspace", bytes: size, sectors: "67108864",
+			fs: "ext4", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner"}},
+		{name: "a host that says it later", workload: "workspace", bytes: "-", sectors: "67108864", fs: "ext4",
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "fetch checkout-bytes", "blkid",
+				"mount /dev/vdb", "chown runner:runner"}},
+		{name: "a host that never says it", workload: "workspace", sectors: "67108864", blkid: 2, never: true,
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
+		// A READ THAT GOT NO ANSWER IS ASKED AGAIN, AFTER A FRESH TOKEN, and the answer that
+		// follows is taken: what a wait that outlived its token gets.
+		{name: "a read that got no answer, then one", workload: "workspace", bytes: "?-", sectors: "67108864",
+			fs: "ext4", bounded: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint", "fetch checkout-bytes",
+				"blkid", "mount /dev/vdb", "chown runner:runner"}},
+		// AND WAITED OUT, as production does without a bound.
+		{name: "a checkout-bytes that could not be read", workload: "workspace", bytes: "?", sectors: "67108864",
+			never: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "remint"}, exit: 1},
+		{name: "a size that is not one", workload: "workspace", bytes: "0", sectors: "0",
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
+		{name: "the placeholder still in the slot", workload: "workspace", bytes: size, sectors: "0", blkid: 2,
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
+		{name: "another size in the slot", workload: "workspace", bytes: size, sectors: "2097152", blkid: 2,
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes"}, exit: 1},
+		{name: "a probe that could not tell", workload: "workspace", bytes: size, sectors: "67108864", blkid: 8,
+			want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid"}, exit: 1},
+		{name: "a chown that fails", workload: "workspace", bytes: size, sectors: "67108864", fs: "ext4",
+			chownFails: true, want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner"}, exit: 1},
+		{name: "a filesystem that is not ext4", workload: "workspace", bytes: size, sectors: "67108864",
+			fs: "xfs", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid"}, exit: 1},
+		// THE DELIVERY STAGE, FIRST IN THE WORKSPACE'S BRANCH: an empty list delivers
+		// nothing and the checkout follows; any delivery is refused before the checkout is
+		// asked about, until a fork is made unique (#938).
+		{name: "an empty delivery list", workload: "workspace", deliveries: "[]", bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+		{name: "a deliveries read that got no answer, then none", workload: "workspace", deliveries: "?-[]",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"remint", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb",
+				"chown runner:runner"}},
+		// WHERE THE HOST SAYS, AND ONLY A PATH OF THE SHAPE IT MAKES: none, or one outside
+		// /work/<owner>/<name>, mounts nothing and touches no device.
+		{name: "no checkout directory", workload: "workspace", checkoutDir: "-", bytes: size,
+			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
+		{name: "a checkout directory that climbs out", workload: "workspace", checkoutDir: "/work/../etc",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
+		{name: "a checkout directory with a dot half", workload: "workspace", checkoutDir: "/work/acme/..",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
+		{name: "a dotted repository's checkout", workload: "workspace", checkoutDir: "/work/acme/.github",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
+		{name: "a checkout directory naming the workspace", workload: "workspace", checkoutDir: "/workspace",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
+		{name: "a delivery before the fork is unique", workload: "workspace",
+			deliveries: `[{"kind":"repository-token"}]`, bytes: size, sectors: "67108864", fs: "ext4",
+			want: []string{"fetch workload", "fetch deliveries"}, exit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			bin := filepath.Join(dir, "bin")
+
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			for name, body := range map[string]string{
+				"blkid":     "echo blkid >>\"$CALLS\"\nif [ \"$BLKID\" -eq 0 ]; then echo \"$FS\"; fi\nexit \"$BLKID\"\n",
+				"mkfs.ext4": "echo \"mkfs.ext4 ${*: -1}\" >>\"$CALLS\"\n",
+				"mount":     "echo \"mount $3\" >>\"$CALLS\"\necho \"$4\" >>\"$MOUNTED_AT\"\n",
+				"cmp":       "echo \"cmp $*\" >>\"$CALLS\"\nexit \"$CMP\"\n",
+				"chown":     "echo \"chown $1\" >>\"$CALLS\"\necho \"$2\" >>\"$CHOWNED_AT\"\nexit \"$CHOWN\"\n",
+			} {
+				if err := forkSafeWriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			sectors := filepath.Join(dir, "size")
+			if err := os.WriteFile(sectors, []byte(tc.sectors+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			script := `set -euo pipefail
+log() { echo "billet-agent: $*" >&2; }
+remint() {
+	echo remint >>"$CALLS"
+	: >"` + filepath.Join(dir, "reminted") + `"
+}
+sleep() { command sleep 0.1; }
+checkout_dev=/dev/vdb
+checkout_size="` + sectors + `"
+checkout_root="` + filepath.Join(dir, "root") + `"
+checkout_within=$WITHIN
+checkout_settle=1
+GUEST_BILLET="` + filepath.Join(dir, "no-billet") + `"
+asked="` + filepath.Join(dir, "asked") + `"
+fetch() {
+	echo "fetch $1" >>"$CALLS"
+	local value
+	case "$1" in
+	workload) value=$WORKLOAD ;;
+	checkout-bytes) value=$BYTES ;;
+	deliveries) value=$DELIVERIES ;;
+	checkout-dir) value=$CHECKOUT_DIR ;;
+	*) return 3 ;;
+	esac
+	if [ "$value" = "?" ]; then
+		return 1
+	fi
+	case "$value" in
+	'?-'*)
+		# REFUSED UNTIL A FRESH TOKEN IS ASKED FOR, as an expired one is, and then what
+		# follows the "?-", or the size.
+		if [ ! -e "` + filepath.Join(dir, "reminted") + `" ]; then
+			return 1
+		fi
+		value=${value#'?-'}
+		if [ -z "$value" ]; then
+			value=` + size + `
+		fi
+		;;
+	esac
+	if [ "$value" = "-" ]; then
+		if [ ! -e "$asked" ]; then
+			: >"$asked"
+			return 3
+		fi
+		value=` + size + `
+	fi
+	if [ -z "$value" ]; then
+		return 3
+	fi
+	printf '%s' "$value"
+}
+` + block + `
+echo after >>"$CALLS"
+`
+
+			checkoutDir := tc.checkoutDir
+
+			switch checkoutDir {
+			case "":
+				checkoutDir = "/work/acme/web"
+			case "-":
+				checkoutDir = ""
+			}
+
+			within := "0"
+
+			switch {
+			case tc.never:
+				within = "1"
+			case tc.bounded:
+				within = "3"
+			}
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
+				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
+				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
+				"MOUNTED_AT="+filepath.Join(dir, "mounted-at"), "CHOWNED_AT="+filepath.Join(dir, "chowned-at"),
+				"CHOWN="+map[bool]string{false: "0", true: "1"}[tc.chownFails],
+				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp])
+
+			out, err := cmd.CombinedOutput()
+
+			exit := 0
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				exit = exitErr.ExitCode()
+			} else if err != nil {
+				t.Fatalf("run the workspace block: %v\n%s", err, out)
+			}
+
+			if exit != tc.exit {
+				t.Errorf("the block exited %d, want %d\n%s", exit, tc.exit, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if tc.never {
+				var distinct []string
+				for _, call := range got {
+					if !slices.Contains(distinct, call) {
+						distinct = append(distinct, call)
+					}
+				}
+
+				got = distinct
+			}
+
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("the block asked %v, want %v\n%s", got, tc.want, out)
+			}
+
+			// WHERE IT MOUNTS, AND WHAT IT GIVES THE RUNNER: the host's path under the test's
+			// root, and nowhere else.
+			wantAt := filepath.Join(dir, "root") + checkoutDir
+
+			for _, step := range []struct{ call, file string }{{"mount ", "mounted-at"}, {"chown ", "chowned-at"}} {
+				if !slices.ContainsFunc(tc.want, func(c string) bool { return strings.HasPrefix(c, step.call) }) {
+					continue
+				}
+
+				at, err := os.ReadFile(filepath.Join(dir, step.file))
+				if err != nil || strings.TrimSpace(string(at)) != wantAt {
+					t.Errorf("the checkout's %s was at %q (%v), want %q", strings.TrimSpace(step.call),
+						strings.TrimSpace(string(at)), err, wantAt)
+				}
+			}
+		})
+	}
+}
+
+// A WORKSPACE READS NO REGISTRATION: its block comes after the hold, so what it reads is
+// the fork's own, and before the runner's registration and anything else per-job, which
+// it leaves by exiting.
+func TestTheWorkspaceBranchComesBeforeAnythingOfAJob(t *testing.T) {
+	t.Parallel()
+
+	body := guestAgentBody(t)
+
+	hold := strings.Index(body, "BILLET_AGENT_HOLD_END")
+	begin := strings.Index(body, "BILLET_AGENT_WORKSPACE_BEGIN")
+	end := strings.Index(body, "BILLET_AGENT_WORKSPACE_END")
+	jit := strings.Index(body, "jit=$(fetch jit-config)")
+
+	if hold < 0 || begin < 0 || end < 0 || jit < 0 {
+		t.Fatal("the agent no longer marks its hold, its workspace block or its registration")
+	}
+
+	if hold >= begin || end >= jit {
+		t.Error("the workspace block is not between the hold and the registration")
+	}
+
+	// AND THE PUBLICATION GATE REFUSES AN IMAGE WITHOUT IT.
+	gate, err := os.ReadFile("check-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !strings.Contains(string(gate), "grep -Fq 'if ! receive_deliveries; then' \"$AGENT\"") {
+		t.Error("check-guest-image.sh no longer refuses an image whose agent has no delivery stage")
+	}
+
+	// THE DELIVERY STAGE SITS WHERE #938'S BARRIER GOES: after the hold's release and
+	// the workload check, before the checkout, and before anything of a job.
+	agent := guestAgentBody(t)
+	last := -1
+
+	for _, marker := range []string{"BILLET_AGENT_HOLD_END", "workload=$(fetch workload)",
+		"if ! receive_deliveries; then", "if ! mount_checkout; then", "jit=$(fetch jit-config)"} {
+		at := strings.Index(agent, marker)
+		if at < 0 || at < last {
+			t.Errorf("%q is not in its place in the agent's order (at %d, after %d)", marker, at, last)
+		}
+
+		last = at
+	}
+
+	// PRODUCTION WAITS FOR THE HOST WITHOUT A BOUND, which the executed test above sets
+	// for itself: a node may attach after any time.
+	if !strings.Contains(body, "\ncheckout_within=0\n") {
+		t.Error("the agent no longer waits for the host without a bound (checkout_within=0)")
+	}
+
+	for _, key := range []string{"jit-config", "command", "cache-token", "registry-mirrors"} {
+		if strings.Contains(body[begin:end], key) {
+			t.Errorf("the workspace block reads %s, which is a job's", key)
+		}
+	}
+}
+
+// THE AGENT'S OWN remint, EXECUTED: a fresh token is asked for with a PUT carrying the
+// 21600 s lifetime, and it replaces the one every later fetch sends; a service that does
+// not answer leaves the old token and the agent running, since a wait must outlive it.
+func TestTheAgentsRemintReplacesTheTokenOnlyWithAFreshOne(t *testing.T) {
+	t.Parallel()
+
+	body := guestAgentBody(t)
+
+	_, rest, found := strings.Cut(body, "\nremint() {\n")
+	if !found {
+		t.Fatal("the agent no longer defines remint")
+	}
+
+	fn, _, found := strings.Cut(rest, "\n}\n")
+	if !found {
+		t.Fatal("remint has no end")
+	}
+
+	for _, tc := range []struct {
+		name      string
+		answers   bool
+		wantToken string
+	}{
+		{name: "the service answers", answers: true, wantToken: "fresh-token"},
+		{name: "the service does not answer", wantToken: "old-token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "bin")
+			asked := filepath.Join(dir, "asked")
+
+			if err := os.Mkdir(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			curl := "#!/bin/bash\nprintf '%s\\n' \"$@\" >\"$ASKED\"\n" +
+				"if [ \"$ANSWERS\" = 1 ]; then printf fresh-token; exit 0; fi\nexit 7\n"
+			if err := forkSafeWriteFile(filepath.Join(bin, "curl"), []byte(curl), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			script := "set -euo pipefail\nMMDS=169.254.169.254\ntoken=old-token\nremint() {\n" + fn +
+				"\n}\nremint\nprintf '%s' \"$token\"\n"
+
+			answers := "0"
+			if tc.answers {
+				answers = "1"
+			}
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "ASKED="+asked, "ANSWERS="+answers)
+
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("remint ended the agent: %v", err)
+			}
+
+			if string(out) != tc.wantToken {
+				t.Errorf("after remint the token is %q, want %q", out, tc.wantToken)
+			}
+
+			raw, err := os.ReadFile(asked)
+			if err != nil {
+				t.Fatalf("remint never asked the service: %v", err)
+			}
+
+			args := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			for _, want := range []string{"PUT", "http://169.254.169.254/latest/api/token",
+				"X-metadata-token-ttl-seconds: 21600"} {
+				if !slices.Contains(args, want) {
+					t.Errorf("remint asked curl %q, which lacks %q", args, want)
+				}
+			}
+		})
+	}
+}
+
+// THE BROWSER ENGINE STARTS ONLY WHEN THE HOST ASKS (#1021): guest-browser=1 starts its
+// unit without waiting on it, anything else, an absent key or one that could not be read
+// starts nothing, a guest without billet asks nothing, and an engine that does not start
+// leaves the workspace's branch to finish. The block is executed against a fetch and a
+// systemctl that record what they were asked.
+func TestTheWorkspaceAgentStartsTheBrowserOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_GUEST_BROWSER_START")
+
+	for _, tc := range []struct {
+		name string
+		// value is what the metadata says for guest-browser, "" for no such key and "?" for
+		// a read that got no answer.
+		value      string
+		noBillet   bool
+		startFails bool
+		want       []string
+	}{
+		{name: "asked", value: "1", want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+		{name: "not asked", want: []string{"fetch guest-browser"}},
+		{name: "asked otherwise", value: "true", want: []string{"fetch guest-browser"}},
+		{name: "a read that got no answer, then the answer", value: "?-1", want: []string{"fetch guest-browser",
+			"remint", "fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+		{name: "a read that got no answer, then none", value: "?-", want: []string{"fetch guest-browser",
+			"remint", "fetch guest-browser"}},
+		{name: "no billet in the guest", value: "1", noBillet: true},
+		{name: "an engine that does not start", value: "1", startFails: true,
+			want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+
+			billet := filepath.Join(dir, "billet")
+			if !tc.noBillet {
+				if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// systemctl IS A FUNCTION, so no program the test writes is run while others fork.
+			script := `set -euo pipefail
+log() { echo "billet-agent: $*" >&2; }
+systemctl() {
+	echo "systemctl $*" >>"$CALLS"
+	return "$START"
+}
+remint() {
+	echo remint >>"$CALLS"
+	: >"$REMINTED"
+}
+sleep() { :; }
+fetch() {
+	echo "fetch $1" >>"$CALLS"
+	[ "$1" = guest-browser ] || return 3
+	local value=$VALUE
+	case "$value" in
+	'?-'*)
+		# REFUSED UNTIL A FRESH TOKEN IS ASKED FOR, then what follows.
+		[ -e "$REMINTED" ] || return 1
+		value=${value#'?-'}
+		;;
+	esac
+	[ -n "$value" ] || return 3
+	printf '%s' "$value"
+}
+` + block + `
+echo after >>"$CALLS"
+`
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "VALUE="+tc.value, "REMINTED="+filepath.Join(dir, "reminted"),
+				"GUEST_BILLET="+billet, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
+
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if want := append(slices.Clone(tc.want), "after"); !slices.Equal(got, want) {
+				t.Errorf("the block asked %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// THE ENGINE STARTS ONLY IN A WORKSPACE'S BRANCH, after its checkout is mounted and before
+// the branch ends: never in a job's guest, and never for a fork whose checkout failed.
+func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckout(t *testing.T) {
+	t.Parallel()
+
+	workspace := agentBlock(t, "BILLET_AGENT_WORKSPACE")
+
+	raw, err := os.ReadFile("build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n := strings.Count(string(raw), "systemctl start --no-block billet-guest-browser.service"); n != 1 {
+		t.Fatalf("the build starts the browser engine %d times, want once", n)
+	}
+
+	mounted := strings.Index(workspace, "if ! mount_checkout; then")
+	started := strings.Index(workspace, "systemctl start --no-block billet-guest-browser.service")
+	ended := strings.LastIndex(workspace, "exit 0")
+
+	if mounted < 0 || started < 0 || ended < 0 || mounted >= started || started >= ended {
+		t.Errorf("the engine is started at %d of the workspace's branch, want after its checkout (%d) and before it ends (%d)",
+			started, mounted, ended)
+	}
+}

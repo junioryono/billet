@@ -16,6 +16,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 ### Privilege, trust and destruction: [references/privilege-and-trust.md](references/privilege-and-trust.md)
 
 - **A terminal in a job's VM is offered only on a trusted tier, and whatever passes through it is the guest's.**
+- **A browser starts only on a fork made unique, as an account of its own with its sandbox on, and nothing it shows or is typed into it is logged (#1021, ADR-042).**
 - **The SSH gateway admits the triggering user of the attempt a job ran in, with write access now, by a key their GitHub account lists, and carries that identity only in the proved key's Permissions (#744, ADR-038).**
 - **The server is unprivileged; the node is a root custodian.**
 - **Trust belongs to a pool, not to the assignment that scaled it up.**
@@ -73,6 +74,11 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
+- **The edge's own tokens are hashes, act for a GitHub person by id, and are bound to one resource (#517, ADR-041).**
+- **A registration writes nothing, and consent is bound to its session and its exact request; nothing is redirected before the person decides, and the approval pages send their origin.**
+- **The device grant is the command line's alone, behind a confirmation naming what asked.**
+- **MCP takes only a token minted for it, and the SDK decides nothing.**
+- **In-flight token grants are held apart from sessions.**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 

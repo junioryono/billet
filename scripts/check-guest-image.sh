@@ -375,6 +375,438 @@ check_github_cli() {
 	fi
 }
 
+# resolve_in_image prints where path, a path inside the image mounted at root, leads in
+# the image: every component resolved there, an absolute link from the image's own /,
+# and .. never above it, as the guest's kernel would resolve it. It fails on a link it
+# cannot read and on a chain longer than the kernel follows.
+resolve_in_image() {
+	local root=$1 rest=$2 trace=${3:-} out="" comp link hops=0 missing=""
+
+	while [ -n "$rest" ]; do
+		rest=${rest#/}
+		comp=${rest%%/*}
+		if [ "$comp" = "$rest" ]; then
+			rest=""
+		else
+			rest=${rest#*/}
+		fi
+
+		# NOTHING FOLLOWS A NAME THAT IS THERE AND IS NOT A DIRECTORY, as the kernel holds it:
+		# "file/../helper" leads nowhere in a guest, whatever it leads to here.
+		if [ -n "$out" ] && [ -e "$root$out" ] && [ ! -d "$root$out" ]; then
+			return 1
+		fi
+
+		case "$comp" in
+		"" | .) continue ;;
+		..)
+			# NOT PAST A NAME THAT IS NOT THERE, which the kernel refuses: one that a booted
+			# guest's mounts make, a link among them, would lead it elsewhere.
+			[ -z "$missing" ] || return 1
+			out=${out%/*}
+			continue
+			;;
+		esac
+
+		# WITH trace, EVERY NAME RESOLVED THROUGH THAT EXISTS is printed, image root
+		# included, before the answer on the last line: what could change where it leads.
+		if [ -n "$trace" ] && { [ -e "$root$out/$comp" ] || [ -L "$root$out/$comp" ]; }; then
+			printf '%s\n' "$root$out/$comp"
+		fi
+		if [ -L "$root$out/$comp" ]; then
+			hops=$((hops + 1))
+			[ "$hops" -le 40 ] || return 1
+			link=$(readlink "$root$out/$comp" && printf x) || return 1
+			link=${link%x}
+			link=${link%$'\n'}
+			[ -n "$link" ] || return 1
+			case "$link" in
+			*$'\n'*) return 1 ;;
+			esac
+			case "$link" in
+			/*) out="" ;;
+			esac
+			rest="$link${rest:+/$rest}"
+		else
+			[ -e "$root$out/$comp" ] || missing=1
+			out="$out/$comp"
+		fi
+	done
+
+	printf '%s\n' "${out:-/}"
+}
+
+# check_browser_engine passes or fails the gate on whether the image carries the
+# browser engine's unit and account (ADR-042, #1021).
+#
+# INSTALLED, AND STARTED ONLY BY THE AGENT. No browser may run in a golden, since a
+# userspace random seed captured with it is every fork's (ADR-017), so nothing but the
+# agent starts the engine: its unit is wanted by no target, here or by a link under
+# /etc/systemd, and the engine refuses a start besides until the hold's barrier proof
+# is there. It runs Chrome as an account of its own, which is not root (Chrome's
+# sandbox is then its own) and cannot log in. Chrome itself is the licensed
+# google-chrome component (#584), which only a deployment that accepts it installs.
+check_browser_engine() {
+	# THE OWNER OF EVERYTHING SYSTEMD RUNS AS ROOT IS ROOT, never whoever the image says
+	# owns its own root; only a test of the gate, unprivileged, names another.
+	local root=$1 owner=${2:-0} unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
+	local verdict offending link resolved suffix traced
+	local -a traversed=()
+	# mounted_on_route names the first place on a route (the names it was resolved through,
+	# then where it ended, as resolve_in_image traces them) that a booted guest mounts over
+	# the image and another account may write there (/dev/shm, /run/user, /tmp), and the
+	# image cannot show: what an image passes there is not what a guest reads. A mask, a
+	# route that ends at /dev/null, passes through /dev alone.
+	mounted_on_route() {
+		local route=$1 end=$2 name
+		while IFS= read -r name; do
+			name=${name#"$root"}
+			case "$name" in
+			/dev | /dev/null) [ "$end" = /dev/null ] && continue ;;
+			/dev/* | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /tmp | /tmp/* | /var/tmp | /var/tmp/*) ;;
+			*) continue ;;
+			esac
+			printf '%s' "$name"
+			return 0
+		done <<<"$route"
+		return 1
+	}
+	# EVERY NAME SYSTEMD OR UDEV PARSES AS A UNIT, A DROP-IN OR A RULE, one list for the
+	# files found and the links followed alike.
+	local -a suffixes=(service socket timer path target mount automount swap slice scope device conf rules link)
+	local -a named=()
+	for suffix in "${suffixes[@]}"; do
+		[ "${#named[@]}" -eq 0 ] || named+=(-o)
+		named+=(-name "*.$suffix")
+	done
+	local -a dirs=() linked=() files=()
+
+	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
+		fail "no billet-guest-browser.service of its own running billet guest browser serve; a guest
+        asked for a browser could not start one"
+		return 0
+	fi
+
+	# THE UNIT SAYS WHAT THE BUILD WRITES AND NOTHING ELSE: its two sections, the keys
+	# the build gives each, each once and with the value the build gives it, and its one
+	# command, in [Service], where systemd reads it. Anything more (a User=, a command
+	# before or after, a root directory, a bind mount, an environment, an output to a
+	# file, which systemd would open as root and could make the barrier's marker with,
+	# an [Install]) could run something other than the engine, or start it. Keys are read
+	# as systemd reads them, with space about the =, sections by their exact names,
+	# comments skipped, and a line continued onto the next refused.
+	if ! verdict=$(awk '
+		/^[[:space:]]*([#;]|$)/ { next }
+		/\\[[:space:]]*$/ { bad = "continued" }
+		/^[[:space:]]*\[/ {
+			section = $0
+			sub(/^[[:space:]]+/, "", section)
+			sub(/[[:space:]]+$/, "", section)
+			if (section != "[Unit]" && section != "[Service]") bad = "section " section
+			next
+		}
+		{
+			key = $0
+			sub(/^[[:space:]]+/, "", key)
+			sub(/[[:space:]]*=.*$/, "", key)
+			value = $0
+			sub(/^[^=]*=[[:space:]]*/, "", value)
+			sub(/[[:space:]]+$/, "", value)
+			if (++count[section "/" key] > 1) { bad = "twice " key; next }
+			if (section == "[Unit]" && key == "Description") next
+			if (section == "[Service]" && ((key == "Type" && value == "exec") || (key == "Restart" && value == "no") ||
+				(key == "StandardOutput" && value == "journal") || (key == "StandardError" && value == "journal") ||
+				(key == "ExecStart" && value == "/opt/billet/bin/billet guest browser serve"))) next
+			bad = "key " key
+		}
+		END {
+			if (bad != "") print bad
+			else if (count["[Service]/ExecStart"] != 1) print "commands " count["[Service]/ExecStart"] + 0
+			else if (count["[Service]/Type"] != 1 || count["[Service]/Restart"] != 1 ||
+				count["[Service]/StandardOutput"] != 1 || count["[Service]/StandardError"] != 1) print "a key missing"
+			else print "ok"
+		}' "$unit"); then
+		verdict="unreadable"
+	fi
+
+	if [ "$verdict" != ok ]; then
+		fail "billet-guest-browser.service says more than the build writes ($verdict); it could run
+        something other than the engine, or start it"
+		return 0
+	fi
+
+	# NO ONE BUT ROOT MAY CHANGE IT, nor the directories it is opened through, the image's
+	# own root among them, nor the program it runs as root and every directory that is
+	# reached through, nor any directory systemd loads a unit from, where a drop-in could
+	# be added after the gate read it; and none of them is a link the gate would follow
+	# on the host.
+	local -a guarded=("$unit" "$root/etc/systemd/system" "$root/etc/systemd" "$root/etc" "$root"
+		"$root/opt/billet/bin/billet" "$root/opt/billet/bin" "$root/opt/billet" "$root/opt")
+	for d in "$root/usr/local/lib/systemd/system" "$root/usr/local/lib/systemd" "$root/usr/local/lib" \
+		"$root/usr/local" "$root/usr/lib/systemd/system" "$root/usr/lib/systemd" "$root/usr/lib" "$root/usr"; do
+		{ [ -e "$d" ] || [ -L "$d" ]; } && guarded+=("$d")
+	done
+	if ! wanted=$(find "${guarded[@]}" -maxdepth 0 \
+		\( -type l -o ! -uid "$owner" -o -perm -020 -o -perm -002 \) -print); then
+		fail "could not read who may change billet-guest-browser.service"
+		return 0
+	fi
+
+	if [ -n "$wanted" ]; then
+		fail "billet-guest-browser.service may be changed by another account (${wanted//"$root"/})"
+		return 0
+	fi
+
+	# EVERY PLACE A UNIT IS PULLED IN FROM: the administrator's, the local and the
+	# vendor's, /lib's, and udev's rules, whose SYSTEMD_WANTS starts a unit; each resolved
+	# in the image, never on the host, so /lib that is a link to /usr/lib is read once,
+	# as where it leads. One absent is no place; one that cannot be resolved is an image
+	# the gate cannot judge.
+	for d in /etc/systemd /usr/local/lib/systemd /usr/lib/systemd /lib/systemd /etc/udev /usr/local/lib/udev \
+		/usr/lib/udev /lib/udev; do
+		if ! traced=$(resolve_in_image "$root" "$d" trace); then
+			fail "could not resolve $d within the image"
+			return 0
+		fi
+		resolved=${traced##*$'\n'}
+		if offending=$(mounted_on_route "$traced" "$resolved"); then
+			fail "$d leads through $offending, which a booted guest mounts and another account may write"
+			return 0
+		fi
+		[ "$traced" = "$resolved" ] || while IFS= read -r link; do traversed+=("$link"); done <<<"${traced%$'\n'*}"
+		[ -d "$root$resolved" ] && [ ! -L "$root$resolved" ] && dirs+=("$root$resolved")
+	done
+
+	# A LINK IS READ WHERE IT LEADS IN THE IMAGE, every component resolved there and
+	# never on the host running the gate: a linked unit is read as a unit, a linked
+	# directory (a .wants elsewhere) is searched as one, and a link that cannot be
+	# resolved is an image the gate cannot judge. Nothing there starts nothing.
+	# EVERY DIRECTORY A LINK LEADS TO IS SEARCHED TOO, its own links among what is
+	# searched, each directory once.
+	local i=0 seen=" "
+	while [ "$i" -lt "${#dirs[@]}" ]; do
+		d=${dirs[$i]}
+		i=$((i + 1))
+		case "$seen" in
+		*" $d "*) continue ;;
+		esac
+		seen+="$d "
+		# NO NAME HOLDING A NEWLINE, which every list here would split into two names, and
+		# so read a different file from the one systemd reads.
+		if ! wanted=$(find "$d" \( -name "*"$'\n'"*" -o -lname "*"$'\n'"*" \) -print -quit); then
+			fail "could not read what systemd starts"
+			return 0
+		fi
+		if [ -n "$wanted" ]; then
+			fail "a name or a link's target under ${d#"$root"} holds a newline; the gate cannot read it as
+        systemd does"
+			return 0
+		fi
+		if ! wanted=$(find "$d" -type l -print); then
+			fail "could not read what systemd starts"
+			return 0
+		fi
+		while IFS= read -r link; do
+			[ -n "$link" ] || continue
+			if ! traced=$(resolve_in_image "$root" "${link#"$root"}" trace); then
+				fail "could not resolve the link ${link#"$root"} within the image"
+				return 0
+			fi
+			resolved=${traced##*$'\n'}
+			if offending=$(mounted_on_route "$traced" "$resolved"); then
+				fail "the link ${link#"$root"} leads through $offending, which a booted guest mounts and
+        another account may write"
+				return 0
+			fi
+			if [ "$traced" != "$resolved" ]; then
+				while IFS= read -r d; do traversed+=("$d"); done <<<"${traced%$'\n'*}"
+			fi
+			# NO LINK LEADS TO THE ENGINE'S UNIT OR ITS DIRECTORY: one would load the unit under
+			# another name, or make a .wants of the directory it lives in.
+			case "$resolved" in
+			/etc/systemd/system/billet-guest-browser.service | /etc/systemd/system)
+				fail "the link ${link#"$root"} leads to the engine's unit, or to where it is; a golden
+        could start a browser before its capture"
+				return 0
+				;;
+			esac
+			if [ -f "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
+				# PARSED ONLY UNDER A NAME SYSTEMD OR UDEV READS AS A UNIT OR A RULE: a link to
+				# a helper program is no unit.
+				for suffix in "${suffixes[@]}"; do
+					case "${link##*/}" in
+					*."$suffix")
+						linked+=("$root$resolved")
+						break
+						;;
+					esac
+				done
+			elif [ -d "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
+				dirs+=("$root$resolved")
+			fi
+		done <<<"$wanted"
+	done
+
+	# NOTHING THERE MAY BE CHANGED BUT BY ROOT: a .wants directory another account could
+	# write is a unit enabled after the gate read it empty, and a unit or rule another
+	# account could rewrite names the engine after it was read. Links are judged where
+	# they lead, which is searched too.
+	if ! wanted=$(find "${dirs[@]}" ${linked[@]+"${linked[@]}"} ! -type l \( ! -uid "$owner" -o -perm -020 -o \
+		-perm -002 \) -print); then
+		fail "could not read who may change what systemd starts"
+		return 0
+	fi
+
+	# AND NOTHING A LINK IS RESOLVED THROUGH: every directory and link on the way to what it
+	# leads to, and that, whatever its name, a helper program among them. Each is judged
+	# alone, not what is under it.
+	if [ -z "$wanted" ] && [ "${#traversed[@]}" -gt 0 ] &&
+		! wanted=$(find "${traversed[@]}" -maxdepth 0 ! \( -path "$root/dev/null" -type c \) \( ! -uid "$owner" -o \
+			\( ! -type l \( -perm -020 -o -perm -002 \) \) \) -print); then
+		fail "could not read who may change what systemd starts"
+		return 0
+	fi
+
+	if [ -n "$wanted" ]; then
+		fail "what systemd starts may be changed by another account (${wanted//"$root"/})"
+		return 0
+	fi
+
+	if ! wanted=$(find "${dirs[@]}" \( -path '*.wants/billet-guest-browser.service' -o \
+		-path '*.requires/billet-guest-browser.service' -o -path '*.upholds/billet-guest-browser.service' \) -print); then
+		fail "could not read what systemd starts"
+		return 0
+	fi
+
+	if [ -n "$wanted" ]; then
+		fail "billet-guest-browser.service is enabled at ${wanted#"$root"}; a golden would start a
+        browser before its capture"
+		return 0
+	fi
+
+	# NOTHING ELSE OF THE UNIT'S NAME: no drop-in that could change what it runs, its own
+	# or one systemd applies to every unit its name begins with (service.d, billet-.service.d,
+	# billet-guest-.service.d), no timer, path or socket of the same name that would start
+	# it, and no link to it under another name, which systemd reads as an alias.
+	if ! wanted=$(find "${dirs[@]}" \( -name 'billet-guest-browser*' -o -lname '*billet-guest-browser*' -o \
+		-name 'service.d' -o -name 'billet-.service.d' -o -name 'billet-guest-.service.d' \) ! -path "$unit" -print); then
+		fail "could not read what systemd starts"
+		return 0
+	fi
+
+	if [ -n "$wanted" ]; then
+		fail "something else is named for billet-guest-browser.service (${wanted//"$root"/}); a
+        golden could start a browser before its capture"
+		return 0
+	fi
+
+	# NO OTHER UNIT OR RULE NAMES THE ENGINE but to order itself against it: whatever else
+	# names its unit (Wants, OnFailure, a timer's Unit, Also, udev's SYSTEMD_WANTS) or runs
+	# billet's browser could start it. What is read is what systemd and udev parse, by
+	# their files' suffixes, linked ones read where they lead, and each is read as they
+	# read it: a CR or a NUL, which end a line for systemd and not for this reading, refuses
+	# the image; a line continues only on an odd run of backslashes at its very end; every
+	# physical line is judged, and so is every logical one, a continued line at a file's
+	# end among them. A line fails the image if it names the unit, or both billet and a
+	# browser, or a guest browser serving, unless all it does is order a unit After= or
+	# Before= the engine. Only these literal words are read: a command spelled through a
+	# link to the binary or C escapes is the marker's to refuse.
+	if ! wanted=$(find "${dirs[@]}" -type f ! -path "$unit" \( "${named[@]}" \) -print); then
+		fail "could not read the image's units"
+		return 0
+	fi
+	while IFS= read -r d; do
+		[ -n "$d" ] && files+=("$d")
+	done <<<"$wanted"
+	files+=(${linked[@]+"${linked[@]}"})
+
+	# A CR OR A NUL, the engine's own unit among those read: a file that deleting both
+	# changes holds one, and one that cannot be read refuses the image too.
+	offending=""
+	for d in "$unit" ${files[@]+"${files[@]}"}; do
+		status=0
+		LC_ALL=C tr -d '\000\r' <"$d" | cmp -s - "$d" || status=$?
+		if [ "$status" -ne 0 ]; then
+			offending+="$d "
+		fi
+	done
+	if [ -n "$offending" ]; then
+		fail "a unit or rule holds a CR or a NUL, which end a line where the gate's reading does not
+        (${offending//"$root"/})"
+		return 0
+	fi
+
+	offending=""
+	if [ "${#files[@]}" -gt 0 ]; then
+		if ! offending=$(awk '
+			function names(text, low) {
+				low = tolower(text)
+				if (low ~ /^[[:space:]]*(after|before)[[:space:]]*=/) return 0
+				return index(low, "billet-guest-browser") || (index(low, "billet") && index(low, "browser")) ||
+					(index(low, "guest") && index(low, "browser") && index(low, "serve"))
+			}
+			function hit(f) { if (!(f in seen)) { seen[f] = 1; printf "%s ", f } }
+			function flush() { if (pending != "" && names(pending)) hit(pendingFile); pending = "" }
+			FNR == 1 { flush() }
+			{
+				l = $0
+				# A COMMENT IS SKIPPED WHEREVER IT IS, a continuation going on past it, as
+				# systemd skips it.
+				if (l ~ /^[[:space:]]*[#;]/) next
+				if (names(l)) hit(FILENAME)
+				t = l
+				n = 0
+				while (sub(/\\$/, "", t)) n++
+				pendingFile = FILENAME
+				if (n % 2 == 1) { pending = pending t " "; next }
+				pending = pending l
+				flush()
+			}
+			END { flush() }' "${files[@]}"); then
+			fail "could not read the image's units"
+			return 0
+		fi
+	fi
+
+	if [ -n "$offending" ]; then
+		fail "another unit or rule names billet's browser (${offending//"$root"/}); a golden could
+        start a browser before its capture"
+		return 0
+	fi
+
+	# EXACTLY ONE ACCOUNT, with a uid and a gid the engine accepts (1 to 4294967294, no
+	# leading zero), and a uid and a primary group no other account has, which would
+	# reach its profile.
+	if ! account=$(awk -F: '{ uids[$3 + 0]++; gids[$4 + 0]++ }
+		$1 == "billet-browser" { n++; uid = $3; gid = $4; shell = $7 }
+		END {
+			if (n > 1) print "several"
+			else if (n == 0) print ""
+			else if (uid !~ /^[1-9][0-9]*$/ || gid !~ /^[1-9][0-9]*$/ || length(uid) > 10 || length(gid) > 10 ||
+				uid + 0 > 4294967294 || gid + 0 > 4294967294) print "odd"
+			else if (uids[uid + 0] > 1 || gids[gid + 0] > 1) print "shared"
+			else print uid ":" shell
+		}' "$root/etc/passwd"); then
+		fail "could not read the image's accounts"
+		return 0
+	fi
+
+	case "$account" in
+	"" | several | odd | shared)
+		fail "no billet-browser account, more than one, one that is root or whose uid or gid the
+        engine refuses, or one whose uid another account shares; Chrome would run without a
+        sandbox of its own"
+		;;
+	*:/usr/sbin/nologin | *:/sbin/nologin | *:/bin/false)
+		pass "the browser engine is a unit only the agent starts, running Chrome as an account that
+        is not root"
+		;;
+	*)
+		fail "the billet-browser account can log in"
+		;;
+	esac
+}
+
 # check_filesystem_ready passes or fails the gate on whether the image's ext4 can
 # be grown at launch without a check first.
 #
@@ -1274,6 +1706,28 @@ else
         guest to hold it; no golden could be captured from this image"
 fi
 
+# A WORKSPACE MOUNTS ITS CHECKOUT ONLY AFTER THE HOST HAS SWAPPED IT IN (ADR-017, #976).
+# An agent without the branch reads a workspace's metadata as a job's, finds no
+# registration and stops, leaving a workspace that runs with no checkout.
+if grep -Fq 'workload=$(fetch workload)' "$AGENT" && grep -Fq 'bytes=$(fetch checkout-bytes)' "$AGENT" &&
+	grep -Fq 'dir=$(fetch checkout-dir)' "$AGENT" &&
+	grep -Fq 'mkfs.ext4 -q -E nodiscard -L billet-checkout "$checkout_dev"' "$AGENT"; then
+	pass "the agent mounts a workspace's checkout once the host has attached it"
+else
+	fail "the agent does not mount a workspace's checkout; a workspace launched from this image would
+        have none"
+fi
+
+# NOTHING REACHES A WORKSPACE BUT THROUGH ITS DELIVERY STAGE (#976), first in its branch:
+# an agent without it would mount the checkout and leave what was delivered unread in the
+# metadata, with nothing to refuse it before the fork is made unique (#938).
+if grep -Fq 'if ! receive_deliveries; then' "$AGENT" && grep -Fq 'deliveries=$(fetch deliveries)' "$AGENT"; then
+	pass "the agent receives what is delivered to a workspace at its one stage"
+else
+	fail "the agent has no delivery stage; what is delivered to a workspace launched from this image would be
+        left unread"
+fi
+
 buildx_plugin=""
 for candidate in \
 	usr/local/lib/docker/cli-plugins/docker-buildx \
@@ -1345,6 +1799,7 @@ done
 check_filesystem_ready "$IMAGE"
 check_image_machine "$MNT"
 check_github_cli "$MNT"
+check_browser_engine "$MNT"
 check_components_left_out "$MNT"
 check_completer "$MNT"
 check_manifest_components

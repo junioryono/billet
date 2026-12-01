@@ -19,6 +19,7 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/node"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/provider/firecracker"
 	storecontract "github.com/junioryono/billet/internal/store"
 	"github.com/junioryono/billet/internal/store/ceph"
 	"github.com/junioryono/billet/internal/store/ebss3"
@@ -50,6 +51,17 @@ func GenerationMapLock(cfg *config.Config) []ceph.Option {
 	}
 
 	return []ceph.Option{ceph.WithGenerationMapLock(path)}
+}
+
+// WorkspaceVolumeLock is the option that has a node's ceph client purge a trashed
+// checkout only under the host-wide lock its Firecracker provider takes around every
+// map, unmap and discard of it (#976); none for a node that runs no Firecracker.
+func WorkspaceVolumeLock(cfg *config.Config) []ceph.Option {
+	if cfg.Node == nil || cfg.Node.Firecracker == nil {
+		return nil
+	}
+
+	return []ceph.Option{ceph.WithWorkspaceVolumeLock(firecracker.CheckoutLock(cfg.Node.Firecracker.ChrootBase))}
 }
 
 // GenerationMapLockPath is the file GenerationMapLock holds a client's maps under,
@@ -189,6 +201,8 @@ func nodeCacheStore(
 		if path := GenerationMapLockPath(cfg); path != "" {
 			options = append(options, ceph.WithGenerationMapLock(path))
 		}
+
+		options = append(options, WorkspaceVolumeLock(cfg)...)
 
 		return ceph.New(*cfg.Node.Ceph, options...)
 	case config.ProviderEC2:

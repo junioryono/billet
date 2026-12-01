@@ -456,6 +456,22 @@ func resourcesOf(j jail) (resources, error) {
 	return res, nil
 }
 
+// claimedResources reads a running jail's record again, refusing one that is not the
+// claim given: resourcesOf answers an absent record as nothing claimed, which a
+// teardown needs and a write that adds to the claim must not take as a record to write.
+func claimedResources(j jail, claimed resources) (resources, error) {
+	res, err := resourcesOf(j)
+	if err != nil {
+		return resources{}, err
+	}
+
+	if res.UID != claimed.UID || res.Tap != claimed.Tap || res.UID <= 0 || res.Tap == "" {
+		return resources{}, fmt.Errorf("firecracker: %s's record is not the one its claim wrote", j.id)
+	}
+
+	return res, nil
+}
+
 // ownerOf reads the deployment a jail belongs to.
 //
 // THREE ANSWERS, NOT TWO, because the caller destroys. A marker that says another

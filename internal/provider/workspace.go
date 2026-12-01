@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"slices"
+
+	"github.com/junioryono/billet/internal/config"
 )
 
 // WorkloadWorkspace is a workspace's VMM (ADR-017): restored from a golden or from
@@ -33,8 +35,9 @@ type WorkspaceSpec struct {
 	PreviewPorts []uint16
 }
 
-// maxPreviewPorts bounds a workspace's preview ports, which are rendered into a rule.
-const maxPreviewPorts = 64
+// maxPreviewPorts bounds a workspace's preview ports, which are rendered into a rule:
+// config's bound, so the control plane refuses what a node would.
+const maxPreviewPorts = config.MaxPreviewPorts
 
 // CheckPreviewPorts refuses preview ports a rule could not hold: port zero, a repeat,
 // or more than 64 of them.
@@ -125,7 +128,7 @@ var (
 type WorkspaceHost interface {
 	// WorkspaceReady is nil when this host can start a workspace now, and otherwise
 	// wraps ErrWorkspaceNotReady with what is missing.
-	WorkspaceReady() error
+	WorkspaceReady(ctx context.Context) error
 
 	// LaunchWorkspace restores the golden want names into a new VMM for spec, and
 	// attaches the workspace's volume, created if this is its first VMM, before
@@ -165,6 +168,14 @@ type WorkspaceHost interface {
 	// volume and the generations named. Called only once every VMM that could
 	// reach them is proved gone. Idempotent.
 	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
+
+	// CheckoutMayHoldData answers whether a workspace's volume may hold what a guest
+	// wrote, from any attempt on any host: false only on proof no guest was ever told it,
+	// an error for could-not-tell. A start that failed and left no instance is answered
+	// as one that started nothing only on that proof, since the plane then destroys the
+	// workspace and discards the volume; a launch whose answer was lost after its guest
+	// ran, and whose VMM then ended, leaves nothing else that remembers it (#976).
+	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
 }
 
 // CheckJobOnly refuses a spec that is not a job, for a backend that runs nothing

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/provider"
 	"github.com/junioryono/billet/internal/workspace"
@@ -67,9 +69,25 @@ func (r *Runner) WorkspaceCommand(
 		return res
 	}
 
+	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938): every fork of a golden
+	// resumes the same memory, so what one is given before it is made unique another
+	// could read. Refused when the command is taken, before any answer a start gives
+	// itself (a resume or a launch found running), and answered neither, since nothing
+	// was asked of the backend to say what is there. The guest's delivery stage refuses
+	// too.
+	if len(cmd.Deliveries) > 0 {
+		res.Error = fmt.Sprintf("the command delivers %d things to the workspace, and nothing is delivered "+
+			"until a fork is made unique before it runs (#938)", len(cmd.Deliveries))
+
+		return res
+	}
+
 	if cmd.Provider != "" && cmd.Provider != r.provider.Kind() {
 		res.Error = fmt.Sprintf("this node runs %s, and the command is for %s", r.provider.Kind(), cmd.Provider)
-		res.Workspace.NothingStarted = starts
+		// A WORKSPACE'S START IS ANSWERED NEITHER: a backend of another kind cannot say
+		// what the one the command names left of it, its checkout included (#976). A
+		// golden build has no checkout, and nothing it left is anyone's data.
+		res.Workspace.NothingStarted = starts && kind == nodeapi.CommandGoldenBuild
 
 		return res
 	}
@@ -174,6 +192,40 @@ func (r *Runner) alreadyStarted(ctx context.Context, name string) (bool, error) 
 		return true, nil
 	default:
 		return false, fmt.Errorf("%s exists and is not running, so it is neither started nor absent", name)
+	}
+}
+
+// answerFailedStart says what a failed start of a workspace proves, once the provider
+// positively finds no instance of it: nothing started only when its checkout proves no
+// guest was ever given it, and stopped (its compute gone, its checkout kept) when one
+// may have been. A CHECKOUT THAT MAY HOLD WHAT A GUEST WROTE IS NEVER NOTHING STARTED,
+// whatever is absent now: the plane destroys a creating workspace whose start started
+// nothing, and discards its checkout with it, while a compute proved gone leaves the
+// workspace for a person to recover. Anything unread answers neither, and the start is
+// asked again.
+func (r *Runner) answerFailedStart(ctx context.Context, host provider.WorkspaceHost, name, volume string,
+	out *nodeapi.WorkspaceResult,
+) {
+	if !r.nothingStarted(ctx, name) {
+		return
+	}
+
+	if volume == "" {
+		out.NothingStarted = true
+
+		return
+	}
+
+	held, err := host.CheckoutMayHoldData(ctx, volume)
+
+	switch {
+	case err != nil:
+		r.log.Warn("a failed start left no instance, and whether its checkout holds a guest's writes "+
+			"could not be read", "instance", name, "error", err)
+	case held:
+		out.Stopped = true
+	default:
+		out.NothingStarted = true
 	}
 }
 
@@ -360,25 +412,43 @@ func (r *Runner) fingerprint(ctx context.Context, cmd nodeapi.WorkspaceCommand, 
 }
 
 // workspaceSpec is the spec a workspace's VMM is started from.
-func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) provider.Spec {
+//
+// ITS NETWORK OR NOTHING: a workspace's egress is always a list (ADR-017), so a command
+// that names none, or one whose list does not compile, starts nothing.
+func workspaceSpec(name string, cmd nodeapi.WorkspaceCommand) (provider.Spec, error) {
+	if cmd.Network == nil {
+		return provider.Spec{}, errors.New("a workspace's command names its network, and this one names none")
+	}
+
+	policy, err := egress.Compile(cmd.Network.Allow)
+	if err != nil {
+		return provider.Spec{}, fmt.Errorf("the workspace's egress list: %w", err)
+	}
+
+	ws := &provider.WorkspaceSpec{
+		WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
+		Organisation: cmd.Organisation, Repository: cmd.Repository,
+		PreviewPorts: slices.Clone(cmd.Network.PreviewPorts),
+	}
+
+	if err := ws.CheckPreviewPorts(); err != nil {
+		return provider.Spec{}, fmt.Errorf("the workspace's preview ports: %w", err)
+	}
+
 	return provider.Spec{
 		Name: name, Image: cmd.Image, VCPU: cmd.VCPU, Memory: cmd.Memory, Trust: provider.TrustTrusted,
-		Workload: provider.WorkloadWorkspace,
-		Workspace: &provider.WorkspaceSpec{
-			WorkspaceID: cmd.Workspace, Volume: cmd.Volume, Owner: cmd.Owner,
-			Organisation: cmd.Organisation, Repository: cmd.Repository,
-		},
-	}
+		Workload: provider.WorkloadWorkspace, Egress: policy, Workspace: ws,
+	}, nil
 }
 
 // workspaceHost is the provider as a WorkspaceHost that can start a workspace now.
-func (r *Runner) workspaceHost() (provider.WorkspaceHost, error) {
+func (r *Runner) workspaceHost(ctx context.Context) (provider.WorkspaceHost, error) {
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
 	if err != nil {
 		return nil, err
 	}
 
-	if err := host.WorkspaceReady(); err != nil {
+	if err := host.WorkspaceReady(ctx); err != nil {
 		return nil, err
 	}
 
@@ -395,22 +465,28 @@ func (r *Runner) workspaceLaunch(
 		return err
 	}
 
-	// WHETHER IT ALREADY RUNS IS ASKED FIRST: a refusal below may claim nothing
-	// started only for a compute the provider finds no instance of.
-	started, err := r.alreadyStarted(ctx, name)
+	// WHETHER AN INSTANCE IS THERE IS ASKED FIRST: a refusal below may claim nothing
+	// started only for a compute the provider finds no instance of. One there and not
+	// running is not refused here: the provider reconciles it (a fork whose VMM ended
+	// is torn down on proof, its checkout kept), and only then can nothing started be
+	// said of it.
+	inst, started, err := r.provider.Find(ctx, name)
 	if err != nil {
-		return err
+		return fmt.Errorf("find %s: %w", name, err)
 	}
+
+	running := started && inst != nil && inst.Running
 
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
 	if err != nil {
+		// NO WORKSPACE EVER RAN ON A BACKEND THAT CANNOT RUN ONE, so absence is enough.
 		out.NothingStarted = !started
 
 		return err
 	}
 
 	if !started {
-		if err := host.WorkspaceReady(); err != nil {
+		if err := host.WorkspaceReady(ctx); err != nil {
 			out.NothingStarted, out.NotAttempted = true, true
 
 			return err
@@ -418,23 +494,33 @@ func (r *Runner) workspaceLaunch(
 	}
 
 	if cmd.Golden == nil {
-		out.NothingStarted = !started
+		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
 		return errors.New("a workspace starts from a golden, and the command names none")
 	}
 
-	if !started {
-		if r.power != nil {
-			r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
-		}
+	// WHENEVER IT IS NOT FOUND RUNNING, since the provider may restore afresh (a fork it
+	// tears down, or one gone since this Find); asking again costs nothing.
+	if !running && r.power != nil {
+		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
+	}
 
-		if _, err := host.LaunchWorkspace(ctx, workspaceSpec(name, cmd), cmd.Snapshot,
-			providerSnapshotEvidence(*cmd.Golden)); err != nil {
-			out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
-			out.NothingStarted = r.nothingStarted(ctx, name)
+	// ASKED EVEN OF ONE THAT RUNS, because a launch is idempotent by its instance name
+	// and finishes what an earlier one did not: a restore whose checkout was never
+	// attached runs, and is no workspace until it is (#976).
+	spec, err := workspaceSpec(name, cmd)
+	if err != nil {
+		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
-			return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
-		}
+		return err
+	}
+
+	if _, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot,
+		providerSnapshotEvidence(*cmd.Golden)); err != nil {
+		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
+
+		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
 	}
 
 	if kind != nodeapi.CommandWorkspaceFork {
@@ -465,7 +551,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
-	host, err := r.workspaceHost()
+	host, err := r.workspaceHost(ctx)
 	if err != nil {
 		out.NothingStarted, out.NotAttempted = true, true
 
@@ -482,7 +568,14 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		r.power.RestoreBeforeLaunch(ctx, cmd.Compute)
 	}
 
-	if _, err := host.ResumeWorkspace(ctx, workspaceSpec(name, cmd),
+	spec, err := workspaceSpec(name, cmd)
+	if err != nil {
+		out.NothingStarted = true
+
+		return err
+	}
+
+	if _, err := host.ResumeWorkspace(ctx, spec,
 		providerGenerationEvidence(*cmd.GenerationEvidence)); err != nil {
 		out.NothingStarted = r.nothingStarted(ctx, name)
 

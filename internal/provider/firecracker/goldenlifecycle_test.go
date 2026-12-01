@@ -10,8 +10,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/junioryono/billet/internal/guesthold"
 
 	"golang.org/x/sys/unix"
 
@@ -244,8 +247,11 @@ func TestAForkIsReleasedOnlyOnceItRunsWithItsOwnMetadata(t *testing.T) {
 		t.Fatalf("Restore: %v", err)
 	}
 
-	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance, "released " + theInstance}) {
-		t.Fatalf("the restore asked the hold %v, want the fork released once", events)
+	// PROVED UNIQUE, THEN RELEASED ONCE (#938): the proof leaves the guest held, and the
+	// release is a connection of its own.
+	if events := h.hold.events(); !slices.Equal(events, []string{"held " + theInstance, "unique " + theInstance,
+		"held " + theInstance, "released " + theInstance}) {
+		t.Fatalf("the restore asked the hold %v, want the fork proved unique and then released once", events)
 	}
 
 	if stateAtRelease != stateRunning || !slices.ContainsFunc(atRelease, func(c string) bool {
@@ -490,6 +496,410 @@ func TestARemovalSweepsWhatAKilledFetchLeft(t *testing.T) {
 	}
 }
 
+// A FORK THAT CANNOT BE MADE UNIQUE IS NEVER RELEASED, and its refusal is final: the
+// node stops asking at once rather than at its bound, and unwinds the fork (#938).
+func TestAForkThatCannotBeMadeUniqueIsNeverReleased(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+	h.hold.mu.Lock()
+	h.hold.notUnique = guesthold.RefusedReseed
+	h.hold.mu.Unlock()
+	h.p.proveBound = time.Minute
+
+	_, _, err := h.restoreWith(t, "gold-1")
+	if !errors.Is(err, errNeverUnique) || !errors.Is(err, guesthold.ErrNotUnique) {
+		t.Fatalf("Restore of a fork that cannot be made unique = %v, want it refused as not unique", err)
+	}
+
+	asked := 0
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "unique ") {
+			asked++
+		}
+	}
+
+	if asked != 1 {
+		t.Errorf("a final refusal was asked for %d times, want once: %v", asked, h.hold.events())
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a fork that is not unique was asked to release: %v", h.hold.events())
+		}
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a fork that is not unique left its jail: %v", err)
+	}
+}
+
+// A FORK WHOSE RESTORE WAS ABANDONED WHILE IT PROVED ITSELF IS NEVER RELEASED: the
+// proof that arrives after its caller gave up releases nothing, and the fork is
+// unwound.
+func TestAForkWhoseRestoreWasAbandonedIsNeverReleased(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) { cancel() }
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore abandoned while it proved its fork = %v, want the caller's cancellation", err)
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a fork whose restore was abandoned was asked to release: %v", h.hold.events())
+		}
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a fork whose restore was abandoned left its jail: %v", err)
+	}
+}
+
+// A PROOF THE NODE STOPPED WAITING FOR IS NOT WAITED FOR: a context that ends closes
+// the exchange, so a fork whose restore was abandoned while it said nothing is unwound
+// at once rather than when its exchange's own bound runs out.
+func TestAnAbandonedProofIsNotWaitedFor(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) { cancel() }
+	h.hold.silentUntilClosed = true
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	began := time.Now()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore abandoned while its fork said nothing = %v, want the caller's cancellation", err)
+	}
+
+	// A FAILURE GUARD, not the condition: the exchange's own bound is minutes.
+	if took := time.Since(began); took > 30*time.Second {
+		t.Errorf("an abandoned proof was waited for %s", took)
+	}
+
+	// THE GUEST RECORDS ITS END after the node's: waited for, under a failure guard.
+	for deadline := time.Now().Add(10 * time.Second); !slices.Contains(h.hold.events(), "unique cut "+theInstance); {
+		if time.Now().After(deadline) {
+			t.Fatalf("the guest's proof was never cut off: %v", h.hold.events())
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a fork whose restore was abandoned was asked to release: %v", h.hold.events())
+		}
+	}
+}
+
+// A RELEASE WHOSE CALLER GAVE UP BEFORE ITS WRITE IS NEVER WRITTEN: a fork proved,
+// whose restore is abandoned while its release waits on the guest's greeting, is asked
+// for no release and is unwound.
+func TestAReleaseAbandonedBeforeItsWriteIsNeverWritten(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// THE RELEASE'S GREETING, the first held after the fork proved itself: the caller
+	// gives up then, and the greeting stalls until the test is done, so only a release
+	// that ends with its caller returns.
+	var gaveUp atomic.Bool
+
+	stalled := make(chan struct{})
+	t.Cleanup(func() { close(stalled) })
+
+	h.hold.mu.Lock()
+	h.hold.beforeHeld = func(instance string) {
+		h.hold.mu.Lock()
+		proved := h.hold.proved[instance]
+		h.hold.mu.Unlock()
+
+		if proved {
+			gaveUp.Store(true)
+			cancel()
+			<-stalled
+		}
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore abandoned at its release's greeting = %v, want the caller's cancellation", err)
+	}
+
+	if !gaveUp.Load() {
+		t.Fatal("the caller never gave up at the release's greeting: the restore ended before it")
+	}
+
+	for _, event := range h.hold.events() {
+		if strings.HasPrefix(event, "released") || strings.HasPrefix(event, "release ") {
+			t.Errorf("a release abandoned before its write was written: %v", h.hold.events())
+		}
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a fork whose release was abandoned left its jail: %v", err)
+	}
+}
+
+// A RELEASE WRITTEN WHOLE IS CONFIRMED HOWEVER ITS CALLER ENDS: the guest may have it,
+// so a caller that gives up then, and an answer lost with it, leave the node asking
+// again until the guest says it was released, never unwinding a fork that may run a
+// lease.
+func TestAReleaseWrittenWholeIsConfirmedAfterItsCallerGaveUp(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// THE GUEST HAS THE RELEASE; the caller gives up then, and the guest's answer is lost.
+	// Its answer to the next connection comes after the node is reading, so a confirmation
+	// the caller's ending cut short would never hear it.
+	h.hold.mu.Lock()
+	h.hold.loseReleased = true
+	h.hold.slowReleasedAgain = 200 * time.Millisecond
+	h.hold.beforeRelease = func(string) { cancel() }
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); err != nil {
+		t.Fatalf("Restore whose release was written whole before its caller gave up = %v, want it confirmed", err)
+	}
+
+	if !slices.Contains(h.hold.events(), "released again "+theInstance) {
+		t.Errorf("the release was never confirmed: %v", h.hold.events())
+	}
+
+	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); err != nil {
+		t.Errorf("a fork that may run a lease was unwound: %v", err)
+	}
+}
+
+// A RELEASE WRITTEN WHOLE IS HEARD ON ITS OWN CONNECTION after its caller gave up: the
+// caller's ending stops at the write, so the guest's first answer is read rather than
+// cut off and asked for again.
+func TestAReleaseWrittenWholeIsHeardOnItsOwnConnection(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// THE CALLER GIVES UP AFTER THE GUEST HAS READ THE WHOLE RELEASE, before it answers.
+	h.hold.mu.Lock()
+	h.hold.slowReleased = 300 * time.Millisecond
+	h.hold.beforeRelease = func(string) {
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); err != nil {
+		t.Fatalf("Restore whose caller gave up after its release was written = %v, want it confirmed", err)
+	}
+
+	if events := h.hold.events(); slices.Contains(events, "released again "+theInstance) {
+		t.Errorf("the guest's first answer was cut off and asked for again: %v", events)
+	}
+}
+
+// A FORK IS RECORDED RELEASED ONLY ON THE RECORD ITS CLAIM WROTE: one gone from under
+// the restore is not written back as a release with nothing claimed in it.
+func TestARecordGoneFromUnderARestoreIsNotWrittenBack(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) {
+		if err := os.Remove(h.p.jailFor(theInstance).resourceFile()); err != nil {
+			t.Error(err)
+		}
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(t.Context(), aRestoreSpec(), "gold-1", h.theEvidence(t)); err == nil {
+		t.Fatal("a restore whose record went from under it succeeded")
+	}
+
+	for _, e := range h.hold.events() {
+		if strings.HasPrefix(e, "released ") {
+			t.Errorf("a fork whose record went from under it was released: %v", h.hold.events())
+		}
+	}
+}
+
+// A RECORD THAT SAYS A FORK WAS RELEASED BEFORE ITS RESTORE RELEASED IT is not this
+// restore's: its proof is not written into it, and the fork is never released.
+func TestARecordReleasedBeforeTheRestoreIsNotItsOwn(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) {
+		j := h.p.jailFor(theInstance)
+
+		res, err := resourcesOf(j)
+		if err != nil {
+			t.Error(err)
+
+			return
+		}
+
+		res.Released = true
+		if err := h.p.writeResources(j, res); err != nil {
+			t.Error(err)
+		}
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(t.Context(), aRestoreSpec(), "gold-1", h.theEvidence(t)); err == nil {
+		t.Fatal("a restore whose record already said released succeeded")
+	}
+
+	for _, e := range h.hold.events() {
+		if strings.HasPrefix(e, "released ") {
+			t.Errorf("a fork whose record already said released was released: %v", h.hold.events())
+		}
+	}
+}
+
+// A RELEASE WHOSE GUEST CANNOT BE REACHED ENDS WITH ITS CALLER: nothing was written, so
+// a caller that gave up while every dial failed is a fork never released, and is not
+// waited on for the release's own bound.
+func TestAReleaseThatCannotReachItsGuestEndsWithItsCaller(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+	h.p.releaseBound = time.Minute
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// PROVED, THEN UNREACHABLE: the release's dial never answers, and the caller gives up
+	// while it waits.
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) {
+		h.hold.mu.Lock()
+		h.hold.blockDials = func(string) { cancel() }
+		h.hold.mu.Unlock()
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	began := time.Now()
+
+	_, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore whose guest could not be reached when its caller gave up = %v, want the cancellation", err)
+	}
+
+	// A FAILURE GUARD, not the condition: the release's own bound is a minute.
+	if took := time.Since(began); took > 20*time.Second {
+		t.Errorf("a release abandoned while its guest was unreachable was waited on for %s", took)
+	}
+}
+
+// A FORK'S PROOF IS RECORDED BEFORE ITS RELEASE, so a fork found released and running
+// is one this node proved, and its record names the identity it proved.
+func TestAForksProofIsRecordedBeforeItsRelease(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	var atRelease *uniqueRecord
+
+	h.hold.mu.Lock()
+	h.hold.beforeRelease = func(instance string) {
+		if res, err := resourcesOf(h.p.jailFor(instance)); err == nil {
+			atRelease = res.Unique
+		}
+	}
+	h.hold.mu.Unlock()
+
+	if _, _, err := h.restoreWith(t, "gold-1"); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	want := provedIdentity(theInstance)
+	if atRelease == nil || *atRelease != (uniqueRecord{MachineID: want.MachineID, HostKeys: want.HostKeys,
+		Hostname: want.Hostname, Docker: want.Docker}) {
+		t.Errorf("at its release the fork's record held %+v, want the identity it proved %+v", atRelease, want)
+	}
+
+	h.hold.mu.Lock()
+	hosts := slices.Clone(h.hold.hosts)
+	h.hold.mu.Unlock()
+
+	if len(hosts) != 1 || time.Since(hosts[0]) > time.Minute || time.Since(hosts[0]) < 0 {
+		t.Errorf("the fork was given the node's time %v, want the time it was asked", hosts)
+	}
+}
+
 // A FORK THAT IS NEVER RELEASED IS UNWOUND: it would run nothing, holding a jail, a
 // clone and a tap.
 func TestAForkThatIsNeverReleasedIsUnwound(t *testing.T) {
@@ -500,11 +910,12 @@ func TestAForkThatIsNeverReleasedIsUnwound(t *testing.T) {
 	h.hold.mu.Lock()
 	h.hold.silent = true
 	h.hold.mu.Unlock()
-	h.p.releaseBound = 300 * time.Millisecond
+	h.p.proveBound, h.p.releaseBound = 300*time.Millisecond, 300*time.Millisecond
 
+	// A GUEST THAT NEVER ANSWERS IS NEVER PROVED UNIQUE, so it is never released.
 	_, _, err := h.restoreWith(t, "gold-1")
-	if err == nil || !strings.Contains(err.Error(), "not released from its hold") {
-		t.Fatalf("Restore of a fork that is never released = %v, want it refused", err)
+	if !errors.Is(err, errNeverUnique) {
+		t.Fatalf("Restore of a fork that never answers = %v, want it refused as never proved unique", err)
 	}
 
 	if _, err := os.Lstat(h.p.jailFor(theInstance).dir()); !errors.Is(err, os.ErrNotExist) {

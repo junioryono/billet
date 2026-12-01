@@ -263,6 +263,18 @@ type ReadOps interface {
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
 	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
+	// The edge's tokens (migration 92).
+	ReadEdgeToken(ctx context.Context, tokenID string) (ledgerdb.ReadEdgeTokenRow, error)
+	ReadEdgeTokenByAccess(ctx context.Context, accessHash string) (ledgerdb.ReadEdgeTokenByAccessRow, error)
+	ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string) (ledgerdb.ReadEdgeTokenByRefreshRow, error)
+	ReadRetiredEdgeToken(ctx context.Context, refreshHash string) (string, error)
+	CountStandingEdgeTokensOf(ctx context.Context, arg ledgerdb.CountStandingEdgeTokensOfParams) (int64, error)
+	CountRetiredEdgeTokensOf(ctx context.Context, tokenID string) (int64, error)
+	EdgeSessionStands(ctx context.Context, arg ledgerdb.EdgeSessionStandsParams) (int64, error)
+	ListEdgeTokens(ctx context.Context, arg ledgerdb.ListEdgeTokensParams) ([]ledgerdb.ListEdgeTokensRow, error)
+	ListEdgeTokensEndedSince(ctx context.Context,
+		arg ledgerdb.ListEdgeTokensEndedSinceParams) ([]ledgerdb.ListEdgeTokensEndedSinceRow, error)
+	ListEdgeTokensWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeTokensWithPrefixParams) ([]string, error)
 	// Workspaces and goldens (migration 86).
 	CountChargedComputesOfWorkspace(ctx context.Context, workspaceID string) (int64, error)
 	CountGoldenHolders(ctx context.Context, goldenID string) (ledgerdb.CountGoldenHoldersRow, error)
@@ -282,6 +294,7 @@ type ReadOps interface {
 	ListWorkspaceGenerations(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceGeneration, error)
 	ListWorkspaceNodes(ctx context.Context) ([]ledgerdb.ListWorkspaceNodesRow, error)
 	ListWorkspaces(ctx context.Context, arg ledgerdb.ListWorkspacesParams) ([]ledgerdb.Workspace, error)
+	ListWorkspacesOfOwner(ctx context.Context, arg ledgerdb.ListWorkspacesOfOwnerParams) ([]ledgerdb.Workspace, error)
 	ReadGolden(ctx context.Context, id string) (ledgerdb.Golden, error)
 	ReadNodeDecommissionedAt(ctx context.Context, name string) (string, error)
 	ReadWorkspace(ctx context.Context, id string) (ledgerdb.Workspace, error)
@@ -495,6 +508,15 @@ type WriteOps interface {
 	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)
 	EndAllEdgeSessions(ctx context.Context, arg ledgerdb.EndAllEdgeSessionsParams) (int64, error)
 	DeleteEdgeSessionsBefore(ctx context.Context, before string) (int64, error)
+	CreateEdgeToken(ctx context.Context, arg ledgerdb.CreateEdgeTokenParams) error
+	RotateEdgeToken(ctx context.Context, arg ledgerdb.RotateEdgeTokenParams) (int64, error)
+	EndEdgeToken(ctx context.Context, arg ledgerdb.EndEdgeTokenParams) (int64, error)
+	EndEdgeTokensOfSubject(ctx context.Context, arg ledgerdb.EndEdgeTokensOfSubjectParams) (int64, error)
+	EndEdgeTokensOfSubjectID(ctx context.Context, arg ledgerdb.EndEdgeTokensOfSubjectIDParams) (int64, error)
+	EndAllEdgeTokens(ctx context.Context, arg ledgerdb.EndAllEdgeTokensParams) (int64, error)
+	DeleteEdgeTokensBefore(ctx context.Context, before string) (int64, error)
+	RetireEdgeToken(ctx context.Context, arg ledgerdb.RetireEdgeTokenParams) error
+	DeleteRetiredEdgeTokensOfNoGrant(ctx context.Context) (int64, error)
 
 	// Workspaces and goldens (migration 86).
 	ClaimWorkspaceGeneration(ctx context.Context, arg ledgerdb.ClaimWorkspaceGenerationParams) (int64, error)

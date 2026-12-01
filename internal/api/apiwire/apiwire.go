@@ -1,0 +1,75 @@
+// Package apiwire is the bodies of the API's workspace routes (#517), as both ends
+// read them: the control plane's API, which answers with them, and billet's own
+// command line, which reads them without linking the server, its ledger or its
+// drivers. A leaf: the standard library alone.
+package apiwire
+
+// The codes only the workspace routes answer with, beside the API's own.
+const (
+	CodeConflict   = "conflict"
+	CodeNotOffered = "not_offered"
+)
+
+// NoSuchRoute is the API's words for a path it serves nothing at: a client tells
+// an edge that offers no route for what it asked (an edge from before attach) from
+// a workspace that does not exist by these words and its 404.
+const NoSuchRoute = "no such route"
+
+// WorkspaceResponse is a workspace as its owner is shown it. Every empty string is
+// "not recorded"; the times are the ledger's, RFC 3339 in UTC. Where it runs (its
+// host, its volume, its compute leases) is the operator's and is not shown.
+type WorkspaceResponse struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// Repository is owner/name, and Organisation its owner.
+	Repository   string `json:"repository"`
+	Organisation string `json:"organisation"`
+	// Owner is the owner's GitHub login when the workspace was created.
+	Owner string `json:"owner"`
+	// Golden is the golden snapshot it was restored from.
+	Golden string `json:"golden"`
+	// State is creating, running, suspending, suspended, resuming, destroying,
+	// destroyed, failed or needs_recovery.
+	State string `json:"state"`
+	// Request is an explicit request not yet carried out: suspend, resume, destroy
+	// or empty; RequestedBy and RequestedAt say who asked and when.
+	Request     string `json:"request"`
+	RequestedBy string `json:"requested_by"`
+	RequestedAt string `json:"requested_at"`
+	// Branch is the branch a fork was given, and ForkedFrom the workspace it was
+	// forked from.
+	Branch     string `json:"branch"`
+	ForkedFrom string `json:"forked_from"`
+	// Recovery says why a workspace needs recovery, which only an operator gives it.
+	Recovery string `json:"recovery"`
+	// IdleWarnedAt is when its owner was warned it had been idle; a suspension is
+	// recommended, and nothing is stopped.
+	IdleWarnedAt string `json:"idle_warned_at"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+	DestroyedAt  string `json:"destroyed_at"`
+}
+
+// WorkspaceList is one person's workspaces.
+type WorkspaceList struct {
+	Workspaces []WorkspaceResponse `json:"workspaces"`
+}
+
+// CreateWorkspaceRequest asks for a workspace.
+type CreateWorkspaceRequest struct {
+	// Repository is owner/name, a repository the deployment serves and its owner's
+	// workspaces App reaches.
+	Repository string `json:"repository"`
+	// Name is a lowercase DNS label, unique among the owner's open workspaces.
+	Name string `json:"name"`
+	// Golden is the golden to restore from; empty is the newest published golden of
+	// the repository.
+	Golden string `json:"golden,omitempty"`
+}
+
+// ForkWorkspaceRequest asks for a fork of a running workspace.
+type ForkWorkspaceRequest struct {
+	Name string `json:"name"`
+	// Branch is the fork's new branch; empty is billet/<name>.
+	Branch string `json:"branch,omitempty"`
+}

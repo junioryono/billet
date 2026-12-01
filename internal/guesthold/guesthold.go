@@ -1,13 +1,20 @@
 // Package guesthold is the hold a golden's guest waits at for its capture, and the
-// release a restored fork waits for (ADR-017): `billet guest hold`, run by the guest's
-// agent before it reads anything per-lease, and the node's half that asks.
+// barrier and release a restored fork waits for (ADR-017): `billet guest hold`, run by
+// the guest's agent before it reads anything per-lease, and the node's half that asks.
 //
-// THE PROTOCOL IS THREE LINES ON VSOCK, which a node reaches through the VMM's own
-// socket and nothing on any network can. The guest answers every connection "held";
-// the node, holding a capture, reads that and pauses the guest; a restore of the golden
-// reads it again from the fork, writes "release" and reads "released", and the agent
-// goes on to read the fork's own metadata. A connection the snapshot cut is the guest
-// back at accept, so a fork always answers a new one.
+// THE PROTOCOL IS LINES ON VSOCK, which a node reaches through the VMM's own socket and
+// nothing on any network can. The guest answers every connection "held"; the node,
+// holding a capture, reads that and pauses the guest. A restore of the golden reads it
+// again from the fork and writes "unique" and its own time; the fork, still held, makes
+// itself unique (#938) and answers "unique" and the digests of its new identity, or
+// "not-unique" and why; only then does the node write "release" and read "released",
+// and the agent goes on to read the fork's own metadata. A connection the snapshot cut
+// is the guest back at accept, so a fork always answers a new one.
+//
+// NO FORK IS RELEASED UNPROVED: a guest told "release" before it proved itself unique
+// stays held, so a node that never asks, an older one among them, never runs a fork
+// that holds the golden's identity. A golden running a service the guest cannot
+// classify answers "unfit" instead of "held", and is never captured.
 //
 // A RELEASE IS ANSWERED POSITIVELY, EVEN WHEN ITS ANSWER IS LOST. Once released, the
 // guest hands its listener to a process of its own that answers every connection
@@ -27,23 +34,166 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
 // Port is the vsock port the guest's hold listens on, beside the terminal's 5151.
 const Port = 5152
 
-// The words of the protocol, each one line.
+// The words of the protocol, each one line, the first word of it where it carries more.
 const (
-	Held     = "held"
-	Release  = "release"
-	Released = "released"
+	Held      = "held"
+	Release   = "release"
+	Released  = "released"
+	Unique    = "unique"
+	NotUnique = "not-unique"
+	Unfit     = "unfit"
+	// Clock asks a fork that proved itself for its clock, and answers with it.
+	Clock = "clock"
 )
 
-// maxLine bounds a line either end reads: the other end is not trusted to stop.
-const maxLine = 64
+// Why a guest is not unique, or cannot be a golden: a closed set, so a node names one
+// without quoting the guest.
+const (
+	// RefusedReseed: the kernel's reseed from the VMGenID notification was not seen.
+	RefusedReseed = "reseed"
+	// RefusedClock: the clock could not be made current against the node's time.
+	RefusedClock = "clock"
+	// RefusedIdentity: a per-fork identity could not be regenerated, or came back the
+	// golden's.
+	RefusedIdentity = "identity"
+	// RefusedServices: a service is running that the guest cannot classify as clone-safe
+	// or reinitialise, or one that it reinitialises did not come back.
+	RefusedServices = "services"
+	// RefusedUnsupported: the guest's platform cannot make a fork unique at all.
+	RefusedUnsupported = "unsupported"
+	// RefusedUnsettled: the guest's boot could not be proved finished, so what it runs
+	// cannot be judged.
+	RefusedUnsettled = "unsettled"
+)
 
-// ErrNotHeld is a guest that answered with anything but the word expected.
-var ErrNotHeld = errors.New("the guest did not answer as a guest at its hold")
+// refusals is the closed set a node reads.
+var refusals = map[string]bool{
+	RefusedReseed: true, RefusedClock: true, RefusedIdentity: true, RefusedServices: true,
+	RefusedUnsupported: true, RefusedUnsettled: true,
+}
+
+// maxLine bounds a line either end reads: the other end is not trusted to stop. A
+// fork's proof is its longest, a word, four digests and its barrier's revision.
+const maxLine = 128
+
+// ClockTolerance is how far a fork's clock may be from its node's when its proof
+// arrives: the guest reads its clock as it writes the proof, so the gap is the line's
+// passage, microseconds over vsock, plus whatever delayed it, which only makes a
+// correct clock look slow, and a refusal is the safe side of that.
+const ClockTolerance = time.Second
+
+// BarrierRevision is what the barrier this guest runs proves, carried in every proof: a
+// golden runs the barrier of the billet it was captured with, in its memory, so a node
+// tells a barrier that proves less than it requires (MinBarrierRevision) only by what
+// the guest says. Raised whenever the barrier comes to prove more.
+const BarrierRevision = 1
+
+// MinBarrierRevision is the least a node accepts: a fork whose barrier proves less is
+// refused for good (RefusedUnsupported), and its golden must be captured again.
+const MinBarrierRevision = 1
+
+// clockStep is how far this node's wall clock may move apart from the time that passed
+// during a clock exchange before the exchange is taken to bracket nothing.
+const clockStep = 100 * time.Millisecond
+
+// ProveBound is the most a fork's barrier may take: the guest gives a connection that
+// asked for a proof this long to answer it, rather than a line's bound, and a node
+// waits a little longer for it. Measured on ubuntu-01, the reference image's barrier
+// took seconds (#938); the rest is a slow guest's margin.
+const ProveBound = 2 * time.Minute
+
+// digestLen is the length of each identity digest, in lowercase hexadecimal.
+const digestLen = 16
+
+var (
+	// ErrNotHeld is a guest that answered with anything but the word expected.
+	ErrNotHeld = errors.New("the guest did not answer as a guest at its hold")
+	// ErrNotUnique is a fork that said it could not make itself unique. It is final: the
+	// fork stays held, and is never released.
+	ErrNotUnique = errors.New("the fork could not make itself unique")
+	// ErrUnfit is a golden build that said it runs what no fork of it could be made
+	// unique from. It is final: it is never captured.
+	ErrUnfit = errors.New("the guest cannot be a golden")
+	// ErrReleasedUnproved is a fork asked to prove itself that was already released,
+	// which this node never did before reading a proof. It is final.
+	ErrReleasedUnproved = errors.New("the fork was released before it proved itself unique")
+)
+
+// RefusalError is a final answer from a guest, with the closed reason it gave.
+type RefusalError struct {
+	err    error
+	Reason string
+}
+
+func (e *RefusalError) Error() string { return fmt.Sprintf("%s (%s)", e.err, e.Reason) }
+
+func (e *RefusalError) Unwrap() error { return e.err }
+
+// Final reports whether err is an answer that asking again cannot change.
+func Final(err error) bool {
+	return errors.Is(err, ErrNotUnique) || errors.Is(err, ErrUnfit) || errors.Is(err, ErrReleasedUnproved)
+}
+
+// Identity is what a fork proved it holds of its own: the first 16 hexadecimal digits
+// of the sha256 of its machine id, its SSH host keys, its hostname and its Docker
+// engine's identity. Each differs from the golden's, which the guest checked; the node
+// records them beside the fork, which is how a test tells forks apart.
+type Identity struct {
+	MachineID, HostKeys, Hostname, Docker string
+}
+
+// String is the identity as it is written after "unique".
+func (id Identity) String() string {
+	return id.MachineID + " " + id.HostKeys + " " + id.Hostname + " " + id.Docker
+}
+
+// ParseIdentity reads an identity as String writes it, refusing anything else.
+func ParseIdentity(s string) (Identity, error) {
+	fields := strings.Split(s, " ")
+	if len(fields) != 4 {
+		return Identity{}, errors.New("guesthold: an identity is four digests")
+	}
+
+	for _, f := range fields {
+		if !isDigest(f) {
+			return Identity{}, errors.New("guesthold: an identity's digest is 16 lowercase hexadecimal digits")
+		}
+	}
+
+	return Identity{MachineID: fields[0], HostKeys: fields[1], Hostname: fields[2], Docker: fields[3]}, nil
+}
+
+func isDigest(s string) bool {
+	if len(s) != digestLen {
+		return false
+	}
+
+	for _, c := range []byte(s) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+
+	return true
+}
+
+// refusalOf is a final answer's reason, one of the closed set, or "unknown".
+func refusalOf(err error, reason string) error {
+	if !refusals[reason] {
+		reason = "unknown"
+	}
+
+	return &RefusalError{err: err, Reason: reason}
+}
 
 // ReadLine reads one line of at most maxLine bytes, without its newline.
 func ReadLine(r *bufio.Reader) (string, error) {
@@ -80,15 +230,131 @@ func Expect(r *bufio.Reader, want string) error {
 	return nil
 }
 
-// AwaitHeld reads a guest's "held" from stream: the guest is at its hold.
+// refusalIn is the final refusal a line of the guest's says, wherever in an exchange it
+// is read: "unfit" (ErrUnfit) or "not-unique" (ErrNotUnique), with its closed reason.
+// Nil for any other line.
+func refusalIn(line string) error {
+	switch word, reason, _ := strings.Cut(line, " "); word {
+	case Unfit:
+		return refusalOf(ErrUnfit, reason)
+	case NotUnique:
+		return refusalOf(ErrNotUnique, reason)
+	default:
+		return nil
+	}
+}
+
+// AwaitHeld reads a guest's "held" from stream: the guest is at its hold. A guest that
+// answers a refusal is refused for good.
 func AwaitHeld(stream io.Reader) error {
-	return Expect(bufio.NewReader(stream), Held)
+	first, err := ReadLine(bufio.NewReader(stream))
+	if err != nil {
+		return fmt.Errorf("guesthold: read %q: %w", Held, err)
+	}
+
+	if err := refusalIn(first); err != nil {
+		return err
+	}
+
+	if first != Held {
+		// NEVER QUOTED: the line is the guest's.
+		return fmt.Errorf("%w: expected %q", ErrNotHeld, Held)
+	}
+
+	return nil
+}
+
+// ProveUnique asks a fork held at its hold to make itself unique against now, the
+// node's time read just before it is written, judges the barrier it ran and its clock
+// (judgeClock), and answers the identity it proved. A fork that says it cannot is
+// refused for good (ErrNotUnique), and so are one whose barrier proves less than
+// MinBarrierRevision, one whose clock is not this node's, and one already released
+// (ErrReleasedUnproved), which no node did before reading a proof; anything else
+// unreadable is asked again by the caller, since it proves nothing either way.
+func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
+	r := bufio.NewReader(stream)
+
+	first, err := ReadLine(r)
+	if err != nil {
+		return Identity{}, fmt.Errorf("guesthold: read %q: %w", Held, err)
+	}
+
+	if err := refusalIn(first); err != nil {
+		return Identity{}, err
+	}
+
+	switch {
+	case first == Released:
+		return Identity{}, ErrReleasedUnproved
+	case first != Held:
+		return Identity{}, fmt.Errorf("%w: expected %q", ErrNotHeld, Held)
+	}
+
+	if _, err := io.WriteString(stream, Unique+" "+strconv.FormatInt(now().UnixNano(), 10)+"\n"); err != nil {
+		return Identity{}, fmt.Errorf("guesthold: write %q: %w", Unique, err)
+	}
+
+	answer, err := ReadLine(r)
+	if err != nil {
+		return Identity{}, fmt.Errorf("guesthold: read the fork's proof: %w", err)
+	}
+
+	if err := refusalIn(answer); err != nil {
+		return Identity{}, err
+	}
+
+	word, rest, _ := strings.Cut(answer, " ")
+
+	switch {
+	case answer == Released:
+		return Identity{}, ErrReleasedUnproved
+	case word == Unique:
+		// A BARRIER THAT PROVES LESS THAN THIS NODE REQUIRES is not one, whatever else the
+		// proof says: the golden runs the barrier of the billet that captured it, which
+		// nothing else can tell. A proof that names none is an older barrier's; one whose
+		// revision cannot be read is not a proof, and is asked again.
+		digests, revision, named := strings.Cut(rest, " barrier ")
+		if !named {
+			return Identity{}, refusalOf(ErrNotUnique, RefusedUnsupported)
+		}
+
+		n, err := strconv.Atoi(revision)
+		if err != nil {
+			return Identity{}, fmt.Errorf("%w: a barrier's revision that is not a number", ErrNotHeld)
+		}
+
+		if n < MinBarrierRevision {
+			return Identity{}, refusalOf(ErrNotUnique, RefusedUnsupported)
+		}
+
+		id, err := ParseIdentity(digests)
+		if err != nil {
+			return Identity{}, fmt.Errorf("%w: %w", ErrNotHeld, err)
+		}
+
+		if err := judgeClock(r, stream, now); err != nil {
+			return Identity{}, err
+		}
+
+		return id, nil
+	default:
+		// NEVER QUOTED: the line is the guest's.
+		return Identity{}, fmt.Errorf("%w: expected %q or %q", ErrNotHeld, Unique, NotUnique)
+	}
 }
 
 // ReleaseHeld releases a fork from its hold: a fork already released answers
 // "released" at once; one still held answers "held", is written "release" and answers
 // "released". Anything else is not a fork at its hold.
 func ReleaseHeld(stream io.ReadWriter) error {
+	return ReleaseHeldIf(stream, nil, nil)
+}
+
+// ReleaseHeldIf is ReleaseHeld that asks proceed, once the fork has said it is held and
+// before "release" is written, whether to write it: an error from proceed is answered,
+// and nothing is written. It calls wrote once the whole line is written, the first
+// moment the guest could have it. Either may be nil.
+func ReleaseHeldIf(stream io.ReadWriter, proceed func() error, wrote func()) error {
 	r := bufio.NewReader(stream)
 
 	first, err := ReadLine(r)
@@ -100,16 +366,46 @@ func ReleaseHeld(stream io.ReadWriter) error {
 		return nil
 	}
 
+	if err := refusalIn(first); err != nil {
+		return err
+	}
+
 	if first != Held {
 		// NEVER QUOTED: the line is the guest's.
 		return fmt.Errorf("%w: expected %q or %q", ErrNotHeld, Held, Released)
 	}
 
-	if _, err := io.WriteString(stream, Release+"\n"); err != nil {
+	if proceed != nil {
+		if err := proceed(); err != nil {
+			return err
+		}
+	}
+
+	// A LINE WRITTEN WHOLE is one the guest could have; a part of one, or none, is not.
+	n, err := io.WriteString(stream, Release+"\n")
+	if n == len(Release)+1 && wrote != nil {
+		wrote()
+	}
+
+	if err != nil {
 		return fmt.Errorf("guesthold: write %q: %w", Release, err)
 	}
 
-	return Expect(r, Released)
+	answer, err := ReadLine(r)
+	if err != nil {
+		return fmt.Errorf("guesthold: read %q: %w", Released, err)
+	}
+
+	if err := refusalIn(answer); err != nil {
+		return err
+	}
+
+	if answer != Released {
+		// NEVER QUOTED: the line is the guest's.
+		return fmt.Errorf("%w: expected %q", ErrNotHeld, Released)
+	}
+
+	return nil
 }
 
 // AnswerReleased is a released guest's half of one connection: "released", and nothing
@@ -122,26 +418,212 @@ func AnswerReleased(stream io.Writer) error {
 	return nil
 }
 
-// Answer is the guest's half of one connection: it writes "held", then reads one line,
-// and answers whether that was "release", after writing "released" for it. Anything
-// else, or a connection cut, leaves the guest held.
-func Answer(stream io.ReadWriter) (bool, error) {
+// judgeClock asks a fork that proved itself for its clock and refuses one more than
+// ClockTolerance from this node's: the question and the answer are timed here, after
+// the barrier, so the fork's time is known to lie between them, and an exchange that
+// took longer than the tolerance tells nothing and is asked again.
+//
+// BRACKETED, NOT SAMPLED ONCE: a proof's clock read as it was written and judged as it
+// arrived passes a fork as fast as the proof was slow to arrive.
+func judgeClock(r *bufio.Reader, stream io.Writer, now func() time.Time) error {
+	asked := now()
+
+	if _, err := io.WriteString(stream, Clock+"\n"); err != nil {
+		return fmt.Errorf("guesthold: write %q: %w", Clock, err)
+	}
+
+	answer, err := ReadLine(r)
+	if err != nil {
+		return fmt.Errorf("guesthold: read the fork's clock: %w", err)
+	}
+
+	answered := now()
+
+	if err := refusalIn(answer); err != nil {
+		return err
+	}
+
+	if answer == Released {
+		return ErrReleasedUnproved
+	}
+
+	word, rest, _ := strings.Cut(answer, " ")
+	if word != Clock {
+		// NEVER QUOTED: the line is the guest's.
+		return fmt.Errorf("%w: expected %q", ErrNotHeld, Clock)
+	}
+
+	guest, ok := nodeTime(rest)
+	if !ok {
+		return fmt.Errorf("%w: a clock that is not a time", ErrNotHeld)
+	}
+
+	if answered.Sub(asked) > ClockTolerance {
+		return fmt.Errorf("%w: the fork took %s to say its clock", ErrNotHeld, answered.Sub(asked))
+	}
+
+	// A NODE CLOCK THAT STEPPED while it was asked brackets nothing: its wall clock moved
+	// apart from the time that passed, and the bracket is of wall times.
+	if drift := answered.Round(0).Sub(asked.Round(0)) - answered.Sub(asked); drift > clockStep || drift < -clockStep {
+		return fmt.Errorf("%w: this node's clock stepped while the fork said its own", ErrNotHeld)
+	}
+
+	if guest.Before(asked.Add(-ClockTolerance)) || guest.After(answered.Add(ClockTolerance)) {
+		return refusalOf(ErrNotUnique, RefusedClock)
+	}
+
+	return nil
+}
+
+// nodeTime reads a time as a line carries it, in nanoseconds since the epoch: the
+// node's in its question, the fork's in its answer about its clock.
+func nodeTime(s string) (time.Time, bool) {
+	ns, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || ns <= 0 {
+		return time.Time{}, false
+	}
+
+	return time.Unix(0, ns), true
+}
+
+// Fork is what a guest at its hold knows of being made unique: whether it could be a
+// golden at all, and the barrier that makes a fork of it unique, run the first time a
+// node asks and answered the same every time after.
+type Fork struct {
+	// Unfit, asked on every connection until the fork has proved itself, says why this
+	// guest cannot be a golden, one of the closed set, or nothing: an unfit guest
+	// answers "unfit" rather than "held", and is never captured or released. Asked each
+	// time, so what runs when a node asks is what is judged. Nil is a guest with nothing
+	// to judge.
+	Unfit func() string
+	// Prove makes the fork unique against the node's time, received at the instant
+	// given, and answers its identity, or why it could not.
+	Prove func(host time.Time, received time.Time) (Identity, string)
+	// Stopping reports whether the guest's hold is ending: a release then is refused, so
+	// nothing starts in a guest that is stopping. Nil never stops.
+	Stopping func() bool
+
+	mu      sync.Mutex
+	asked   bool
+	passed  bool
+	id      Identity
+	refusal string
+}
+
+// prove runs the barrier the first time it is asked, and answers what that run ended in
+// every time after.
+//
+// THE FIRST OUTCOME IS KEPT, A REFUSAL'S TOO: a barrier that refused may have changed
+// the guest before it did (removed the golden's host keys, stopped a service), and run
+// again it would start from what it changed, not from the golden, and could pass on it.
+// A node whose answer was lost asks again and hears the same refusal. Only a restored
+// fork is asked (a capture asks only whether the guest is held), so nothing a golden
+// keeps reaches its forks.
+func (f *Fork) prove(host, received time.Time) (Identity, string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if !f.asked {
+		f.asked = true
+
+		id, refusal := f.Prove(host, received)
+		f.passed, f.id, f.refusal = refusal == "", id, refusal
+	}
+
+	return f.id, f.refusal
+}
+
+// proven reports whether the barrier ran and passed.
+func (f *Fork) proven() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.passed
+}
+
+// Answer is the guest's half of one connection: it writes "held" (or "unfit"), then
+// reads one line. "unique" and a time runs the barrier and answers its proof, and then
+// its clock when asked, and the guest stays held; "release" releases it, after writing
+// "released", only once it has proved itself unique. Anything else, or a connection
+// cut, leaves the guest held.
+func Answer(stream io.ReadWriter, fork *Fork) (bool, error) {
+	// FIT IS A GOLDEN'S QUESTION: a fork that proved itself is judged by its proof, and
+	// what starts in it after is the fork's own.
+	if fork.Unfit != nil && !fork.proven() {
+		if why := fork.Unfit(); why != "" {
+			if _, err := io.WriteString(stream, Unfit+" "+why+"\n"); err != nil {
+				return false, fmt.Errorf("guesthold: write %q: %w", Unfit, err)
+			}
+
+			return false, nil
+		}
+	}
+
 	if _, err := io.WriteString(stream, Held+"\n"); err != nil {
 		return false, fmt.Errorf("guesthold: write %q: %w", Held, err)
 	}
 
-	got, err := ReadLine(bufio.NewReader(stream))
+	r := bufio.NewReader(stream)
+
+	got, err := ReadLine(r)
 	if err != nil {
 		return false, err
 	}
 
-	if got != Release {
+	received := time.Now()
+
+	word, rest, _ := strings.Cut(got, " ")
+
+	switch {
+	case word == Unique:
+		// A TIME THAT IS NOT ONE proves nothing and is not answered: the guest stays held.
+		host, ok := nodeTime(rest)
+		if !ok {
+			return false, nil
+		}
+
+		// THE BARRIER'S BOUND, not a line's: a stream that can be given a deadline is.
+		if d, ok := stream.(interface{ SetDeadline(t time.Time) error }); ok {
+			if err := d.SetDeadline(time.Now().Add(ProveBound)); err != nil {
+				return false, fmt.Errorf("guesthold: bound the proof: %w", err)
+			}
+		}
+
+		id, refusal := fork.prove(host, received)
+
+		answer := Unique + " " + id.String() + " barrier " + strconv.Itoa(BarrierRevision)
+		if refusal != "" {
+			answer = NotUnique + " " + refusal
+		}
+
+		if _, err := io.WriteString(stream, answer+"\n"); err != nil {
+			return false, fmt.Errorf("guesthold: write the proof: %w", err)
+		}
+
+		if refusal != "" {
+			return false, nil
+		}
+
+		// THE CLOCK AS IT IS ASKED FOR, read the moment the question arrives, so the node
+		// knows it lies between its asking and this answer.
+		asked, err := ReadLine(r)
+		if err != nil || asked != Clock {
+			return false, err
+		}
+
+		if _, err := io.WriteString(stream, Clock+" "+strconv.FormatInt(time.Now().UnixNano(), 10)+"\n"); err != nil {
+			return false, fmt.Errorf("guesthold: write %q: %w", Clock, err)
+		}
+
+		return false, nil
+	case got == Release && fork.proven() && (fork.Stopping == nil || !fork.Stopping()):
+		if _, err := io.WriteString(stream, Released+"\n"); err != nil {
+			return false, fmt.Errorf("guesthold: write %q: %w", Released, err)
+		}
+
+		return true, nil
+	default:
+		// A RELEASE BEFORE A PROOF, or any other word: still held.
 		return false, nil
 	}
-
-	if _, err := io.WriteString(stream, Released+"\n"); err != nil {
-		return false, fmt.Errorf("guesthold: write %q: %w", Released, err)
-	}
-
-	return true, nil
 }

@@ -188,6 +188,11 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionWorkspaces = %d, alloc.WorkspacesWireVersion = %d: a host between the two "+
 			"would be placed a workspace it is never sent", VersionWorkspaces, alloc.WorkspacesWireVersion)
 	}
+	if VersionWorkspaceNetwork != alloc.WorkspaceNetworkWireVersion {
+		t.Errorf("nodeapi.VersionWorkspaceNetwork = %d, alloc.WorkspaceNetworkWireVersion = %d: a host between the "+
+			"two would be placed a workspace whose network it is never sent", VersionWorkspaceNetwork,
+			alloc.WorkspaceNetworkWireVersion)
+	}
 	if VersionComputeBarrier != alloc.BarrierWireVersion {
 		t.Errorf("nodeapi says a host can answer a barrier from wire %d and alloc says %d; "+
 			"a host between the two is neither asked nor reported",
