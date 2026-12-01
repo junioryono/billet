@@ -145,15 +145,20 @@ def retried(url, read):
 
 
 def whole_body(r):
-    """Refuse a body that ended before the length its answer declared: read1 answers
-    with an empty read at the end of what arrived, where read would have refused,
-    and a .dsc cut between its checksum rows still parses, naming fewer files."""
+    """Refuse a body that is not the whole of what was asked for: an answer other
+    than 200 (a 206 is a part, however exact its length), or one that ended before
+    the length it declared, since read1 answers with an empty read at the end of
+    what arrived where read would have refused. A .dsc cut between its checksum rows
+    still parses, naming fewer files."""
+    if r.status != 200:
+        raise ConnectionError(f"answered {r.status}, not the whole file")
     if r.length:
         raise ConnectionError(f"the answer ended {r.length} bytes short of its declared length")
 
 
-def get(url):
-    """The body at URL, for a description small enough to hold."""
+def get(url, complete=None):
+    """The body at URL, for a description small enough to hold, retried unless
+    COMPLETE, when given, says it is whole."""
 
     def whole(r):
         body = bytearray()
@@ -161,9 +166,19 @@ def get(url):
             body += chunk
             IN_FLIGHT.received(len(chunk))
         whole_body(r)
+        if complete is not None and not complete(bytes(body)):
+            raise ConnectionError("the answer ended before what it describes did")
         return bytes(body)
 
     return retried(url, whole)
+
+
+def signed_whole(body):
+    """A .dsc signed in line is whole only through its signature's end: Launchpad's
+    are (measured 2026-11-30, hello 2.10-3), and a cut one parses all the same."""
+    if body.startswith(b"-----BEGIN PGP SIGNED MESSAGE-----"):
+        return b"-----END PGP SIGNATURE-----" in body
+    return True
 
 
 def save(directory, name, url, sha256, size=None):
@@ -225,7 +240,7 @@ def debian_source(directory, base, source, version):
     """Fetch SOURCE at VERSION as its .dsc describes it, from the directory BASE."""
     upstream = version.split(":", 1)[-1]
     dsc_name = f"{source}_{upstream}.dsc"
-    dsc = get(base + urllib.parse.quote(dsc_name))
+    dsc = get(base + urllib.parse.quote(dsc_name), signed_whole)
     with open(os.path.join(directory, dsc_name), "wb") as f:
         f.write(dsc)
     for sha, size, name in dsc_files(dsc.decode("utf-8", "replace")):
@@ -365,19 +380,26 @@ def main(argv):
         now = time.monotonic()
         if now >= deadline:
             # A HARD EXIT, because a blocked worker cannot be stopped and the pool's
-            # threads would keep the process alive past any return from here.
-            print(f"fetch-image-sources: passed its deadline of {DEADLINE / 60:.0f} minutes with "
-                  f"{len(jobs) - len(pending)} of {len(jobs)} sources done; still fetching:", file=sys.stderr)
-            for line in IN_FLIGHT.describe() or ["nothing in flight: a source is between its retries"]:
-                print(f"fetch-image-sources:   {line}", file=sys.stderr)
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os._exit(1)
+            # threads would keep the process alive past any return from here; and
+            # whatever saying so raises, a closed pipe say, it still happens.
+            try:
+                print(f"fetch-image-sources: passed its deadline of {DEADLINE / 60:.0f} minutes with "
+                      f"{len(jobs) - len(pending)} of {len(jobs)} sources done; still fetching:", file=sys.stderr)
+                for line in IN_FLIGHT.describe() or ["nothing in flight: a source is between its retries"]:
+                    print(f"fetch-image-sources:   {line}", file=sys.stderr)
+                sys.stdout.flush()
+                sys.stderr.flush()
+            finally:
+                os._exit(1)
         if now >= report:
-            print(f"fetch-image-sources: {len(jobs) - len(pending)} of {len(jobs)} sources done after "
-                  f"{(now - began) / 60:.0f} minutes; fetching:", flush=True)
-            for line in IN_FLIGHT.describe():
-                print(f"fetch-image-sources:   {line}", flush=True)
+            # PROGRESS IS SAID IF IT CAN BE: an output that fails ends no watch.
+            try:
+                print(f"fetch-image-sources: {len(jobs) - len(pending)} of {len(jobs)} sources done after "
+                      f"{(now - began) / 60:.0f} minutes; fetching:", flush=True)
+                for line in IN_FLIGHT.describe():
+                    print(f"fetch-image-sources:   {line}", flush=True)
+            except OSError:
+                pass
             report = now + PROGRESS
         done, pending = concurrent.futures.wait(pending, timeout=max(0.0, min(deadline, report) - now),
                                                 return_when=concurrent.futures.FIRST_COMPLETED)

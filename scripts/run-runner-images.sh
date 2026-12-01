@@ -48,8 +48,11 @@
 #                            template asks anonymously, 60 times an hour per address);
 #                            its directory must be private and on a tmpfs, because the
 #                            curl configuration is staged beside it
-#   BILLET_RI_GITHUB_DIR     where in the target that credential lives (default
-#                            /run/billet-ri/github; tests only)
+#   BILLET_RI_GITHUB_DIR     the directory in the target the credential is made a
+#                            fresh directory of its own in (default /run/billet-ri;
+#                            tests only)
+#   BILLET_RI_RETRY_WAIT     seconds a retried step waits before its next attempt
+#                            (default 30, or 0 under BILLET_RI_NO_PAUSE=1; tests only)
 #   BILLET_GITHUB_API        the API's base URL (default https://api.github.com;
 #                            tests only)
 #   BILLET_RI_NO_PAUSE=1     skip the template's pause_before sleeps and a retry's
@@ -97,8 +100,17 @@ esac
 [ -f "$differences" ] || fail "no difference list at $differences"
 command -v jq >/dev/null || fail "jq is required to read the plan"
 
+retry_wait=${BILLET_RI_RETRY_WAIT:-30}
+[ "${BILLET_RI_NO_PAUSE:-}" != 1 ] || retry_wait=${BILLET_RI_RETRY_WAIT:-0}
+case "$retry_wait" in
+'' | *[!0-9]*) fail "BILLET_RI_RETRY_WAIT is '$retry_wait', which is not a number of seconds" ;;
+esac
+
 github_token_file=${BILLET_RI_GITHUB_TOKEN_FILE:-}
-github_dir=${BILLET_RI_GITHUB_DIR:-/run/billet-ri/github}
+github_parent=${BILLET_RI_GITHUB_DIR:-/run/billet-ri}
+# THE CREDENTIAL'S OWN DIRECTORY, made fresh in the target and named here once it
+# is: only what this run made is ever removed.
+github_dir=""
 github_api=${BILLET_GITHUB_API:-https://api.github.com}
 github_staged=""
 github_stage=""
@@ -242,11 +254,31 @@ prepare_github_api_credentials() {
 		echo "no GitHub API token was given: the template asks GitHub's API anonymously, 60 times an hour per address"
 		return 0
 	fi
-	local fs answer code body verdict limit remaining reset value
-	if ! fs=$(target exec sh -c 'mkdir -p -m 0700 -- "$1" && stat -f -c %T -- "$1"' sh "$github_dir"); then
-		echo "could not tell what filesystem $github_dir is on in the target, so the token is not written there" >&2
+	local made status first fs answer code body verdict limit remaining reset value
+	# A FRESH DIRECTORY, ITS NAME AND THEN ITS FILESYSTEM, from one command: the
+	# directory is this run's from the moment its name is printed, even when what
+	# follows fails, so the exit removes it whatever is said of it next, and
+	# nothing that was there before is ever in scope.
+	status=0
+	made=$(target exec sh -c 'mkdir -p -- "$1" && d=$(mktemp -d "$1/github.XXXXXX") && printf "%s\n" "$d" &&
+		stat -f -c %T -- "$d"' sh "$github_parent") || status=$?
+	first=${made%%$'\n'*}
+	case "$first" in
+	"$github_parent"/github.*/*) ;;
+	"$github_parent"/github.?*)
+		github_dir=$first
+		github_staged=1
+		;;
+	esac
+	if [ "$status" -ne 0 ]; then
+		echo "could not make the credential's directory under $github_parent in the target and tell what filesystem it is on, so the token is not written there" >&2
 		return 1
 	fi
+	if [ -z "$github_staged" ] || [ "$made" = "$first" ]; then
+		echo "the target answered for the credential's directory with something other than a new one under $github_parent and its filesystem" >&2
+		return 1
+	fi
+	fs=${made#*$'\n'}
 	if [ "$fs" != tmpfs ]; then
 		echo "$github_dir is on ${fs:-an unnamed filesystem} in the target, not a tmpfs, and the token would be written into the image" >&2
 		return 1
@@ -258,12 +290,11 @@ prepare_github_api_credentials() {
 		return 1
 	fi
 	"$here/github-api-credentials.sh" "$github_token_file" "$github_stage" "$github_dir" || return 1
-	# OWNED BEFORE THE FIRST COPY, so the exit removes a half-made credential too.
-	github_staged=1
 	target copy-in "$github_stage/netrc" "$github_dir/netrc" &&
 		target copy-in "$github_stage/.curlrc" "$github_dir/.curlrc" &&
 		target exec chmod 0600 -- "$github_dir/netrc" "$github_dir/.curlrc" || return 1
-	rm -rf -- "$github_stage"
+	# FORGOTTEN ONLY ONCE GONE: a failed removal stays the exit's to retry.
+	rm -rf -- "$github_stage" || return 1
 	github_stage=""
 
 	if ! answer=$(target exec "$with_environment" "--curl-home=$github_dir" \
@@ -414,10 +445,13 @@ staging=$(mktemp -d)
 # THE CREDENTIAL GOES WHATEVER HAPPENED: a refused prepare, a failed step or a
 # signal leaves neither its staged copy nor the target's.
 on_exit() {
-	[ -z "$github_stage" ] || rm -rf -- "$github_stage"
+	# EVERY REMOVAL IS ATTEMPTED: errexit holds in a trap, so one that failed would
+	# otherwise end it before the next.
+	[ -z "$github_stage" ] || rm -rf -- "$github_stage" ||
+		echo "run-runner-images: could not remove the GitHub API credential staged at $github_stage" >&2
 	[ -z "$github_staged" ] || target exec rm -rf -- "$github_dir" ||
 		echo "run-runner-images: could not remove the GitHub API credential from $github_dir in the target" >&2
-	rm -rf "$staging"
+	rm -rf "$staging" || echo "run-runner-images: could not remove $staging" >&2
 }
 trap on_exit EXIT
 
@@ -726,7 +760,7 @@ while IFS= read -r step <&3; do
 			[ "$now" = "$baseline" ] ||
 				fail "step $n $id failed with status $status after changing /etc/environment, so a retry would not start where this attempt did"
 			echo "step $n $id failed with status $status on attempt $attempt of $attempts; retrying"
-			[ "${BILLET_RI_NO_PAUSE:-}" = 1 ] || sleep 30
+			sleep "$retry_wait"
 			now=$(target exec cksum /etc/environment) ||
 				fail "step $n $id: /etc/environment could not be read before its retry"
 			[ "$now" = "$baseline" ] ||

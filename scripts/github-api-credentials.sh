@@ -26,8 +26,9 @@
 #                       http://127.0.0.1:PORT for a test's stand-in. Nothing else is
 #                       accepted, so no setting can name another recipient.
 set -euo pipefail
-# NO TRACE: an inherited xtrace would print the token's expansion.
-set +x
+# NO TRACE AND NO EXPORT: an inherited xtrace would print the token's expansion,
+# and an inherited allexport would hand it to every command run after it is read.
+set +x +a
 
 fail() {
 	echo "github-api-credentials: $*" >&2
@@ -58,6 +59,12 @@ case "$seen_as" in
 esac
 
 [ -r "$token_file" ] || fail "cannot read the token file"
+# A REGULAR FILE OF A TOKEN'S SIZE, before it is read whole: a FIFO would hold the
+# writer, and a device would never end.
+size=0
+if [ ! -f "$token_file" ] || ! size=$(wc -c <"$token_file") || [ "$size" -gt 4097 ]; then
+	fail "the token file is not a regular file of a token's size"
+fi
 # NEVER EXPORTED, whatever the caller exported under the same name.
 declare +x token
 token=$(cat -- "$token_file") || fail "cannot read the token file"

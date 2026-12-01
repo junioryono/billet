@@ -749,8 +749,16 @@ prepare_github_credentials() {
 		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which cannot be read" >&2
 		return 1
 	fi
+	# A REGULAR FILE OF A TOKEN'S SIZE, before anything copies it: a FIFO would hold
+	# the build, and a device or a large file would fill the tmpfs it is copied to.
+	local size
+	if [ ! -f "$GITHUB_API_TOKEN_FILE" ] || ! size=$(wc -c <"$GITHUB_API_TOKEN_FILE") ||
+		[ "$size" -gt 4097 ]; then
+		echo "BILLET_GITHUB_API_TOKEN_FILE names $GITHUB_API_TOKEN_FILE, which is not a regular file of a token's size" >&2
+		return 1
+	fi
 	local fs
-	if ! fs=$(stat -f -c %T "$GITHUB_CREDENTIALS_RUN"); then
+	if ! fs=$(stat -f -c %T -- "$GITHUB_CREDENTIALS_RUN"); then
 		echo "could not tell what filesystem $GITHUB_CREDENTIALS_RUN is on, so the GitHub API token is not written there" >&2
 		return 1
 	fi
@@ -769,7 +777,12 @@ prepare_github_credentials() {
 # left asks GitHub's API, and from the traps.
 forget_github_credentials() {
 	[ -n "$GITHUB_CREDENTIALS" ] || return 0
-	rm -rf -- "$GITHUB_CREDENTIALS"
+	# NEVER THE END OF A TRAP: errexit holds in one, and what follows this in the
+	# traps stops the machine and unmounts the image.
+	if ! rm -rf -- "$GITHUB_CREDENTIALS"; then
+		echo "could not remove the GitHub API credential at $GITHUB_CREDENTIALS" >&2
+		return 0
+	fi
 	GITHUB_CREDENTIALS=""
 }
 

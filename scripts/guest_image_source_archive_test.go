@@ -38,12 +38,20 @@ type sourceServer struct {
 	silent map[string]int
 	cut    map[string][2]int
 	broken map[string]int
+	// once answers a path's next request with a status and a body of its own, each
+	// framed exactly.
+	once map[string]onceAnswer
+}
+
+type onceAnswer struct {
+	status int
+	body   string
 }
 
 func newSourceServer(t *testing.T) *sourceServer {
 	t.Helper()
 
-	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}, cut: map[string][2]int{}, broken: map[string]int{}}
+	s := &sourceServer{files: map[string]string{}, held: map[string]int{}, silent: map[string]int{}, cut: map[string][2]int{}, broken: map[string]int{}, once: map[string]onceAnswer{}}
 	// RELEASED BEFORE THE SERVER CLOSES, which waits for every handler.
 	release := make(chan struct{})
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,6 +63,8 @@ func newSourceServer(t *testing.T) *sourceServer {
 		if quiet {
 			s.silent[r.URL.Path]--
 		}
+		first, answered := s.once[r.URL.Path]
+		delete(s.once, r.URL.Path)
 		broken := s.broken[r.URL.Path] > 0
 		if broken {
 			s.broken[r.URL.Path]--
@@ -79,6 +89,13 @@ func newSourceServer(t *testing.T) *sourceServer {
 		}
 		if !ok {
 			http.NotFound(w, r)
+
+			return
+		}
+		if answered {
+			w.Header().Set("Content-Length", strconv.Itoa(len(first.body)))
+			w.WriteHeader(first.status)
+			fmt.Fprint(w, first.body)
 
 			return
 		}
@@ -142,6 +159,27 @@ func (s *sourceServer) breakChunks(path string, n int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.broken[path] = n
+}
+
+// answerOnce makes PATH's next answer STATUS with BODY, its length declared exactly.
+func (s *sourceServer) answerOnce(path string, status int, body string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.once[path] = onceAnswer{status, body}
+}
+
+// timesAsked is how many times PATH was asked for.
+func (s *sourceServer) timesAsked(path string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, p := range s.asked {
+		if p == path {
+			n++
+		}
+	}
+
+	return n
 }
 
 // quiet makes PATH answer nothing to its next N requests.
@@ -1026,7 +1064,7 @@ func TestASilentAnswerIsAskedAgainAfterItsTimeout(t *testing.T) {
 	fx.srv.quiet(path, 1)
 	began := time.Now()
 	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
-		"BILLET_SOURCES_TIMEOUT=1", "BILLET_SOURCES_DEADLINE=120", "BILLET_SOURCES_PROGRESS=0.4")
+		"BILLET_SOURCES_TIMEOUT=1", "BILLET_SOURCES_DEADLINE=120")
 	// A GUARD, NOT THE CONDITION: a fetcher that ignored its timeout would wait on the
 	// silent answer for as long as the server held it.
 	if took := time.Since(began); took > 60*time.Second {
@@ -1050,10 +1088,24 @@ func TestASilentAnswerIsAskedAgainAfterItsTimeout(t *testing.T) {
 	if asked != 2 {
 		t.Errorf("the silent file was asked for %d times, want 2", asked)
 	}
-	// THE PROGRESS LINE NAMES WHAT IS IN FLIGHT, the silent transfer among it.
-	if !strings.Contains(output, "sources done after 0 minutes; fetching:") ||
-		!strings.Contains(output, "hello 2.10-3: "+fx.srv.URL+path+", 0 bytes in") {
-		t.Errorf("no progress line named the silent transfer:\n%s", output)
+}
+
+// THE FETCH SAYS AS IT GOES WHAT IT IS FETCHING: a progress line names each transfer
+// in flight with what it has received, here one held for as long as the run lasts,
+// so a line cannot fall between its start and its end.
+func TestTheSourceFetchSaysWhatItIsFetching(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.hold(path, 5)
+	_, output, _ := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_DEADLINE=3", "BILLET_SOURCES_TIMEOUT=60", "BILLET_SOURCES_PROGRESS=0.5")
+	progress := strings.Index(output, "sources done after 0 minutes; fetching:")
+	named := strings.Index(output, "hello 2.10-3: "+fx.srv.URL+path+", 5 bytes in")
+	deadline := strings.Index(output, "passed its deadline")
+	if progress < 0 || named < progress || deadline >= 0 && named > deadline {
+		t.Errorf("no progress line named the transfer in flight before the deadline:\n%s", output)
 	}
 }
 
@@ -1073,6 +1125,52 @@ func TestABrokenChunkedAnswerIsAskedForAgain(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(out, "hello_2.10-3", "hello_2.10.orig.tar.gz"))
 	if err != nil || string(got) != "hello upstream" {
 		t.Fatalf("the retried file holds %q (%v)", got, err)
+	}
+}
+
+// A DESCRIPTION THAT IS NOT WHOLE IS ASKED FOR AGAIN, HOWEVER EXACT ITS FRAMING: a
+// signed .dsc that ends before its signature does, though its length was declared
+// exactly, and a 206 answering a request that asked for no range, are each a
+// failed attempt, and the fetch takes the whole .dsc and both its files.
+func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+
+	for name, cut := range map[string]bool{"a signed .dsc cut at a line": true, "a 206": false} {
+		fx := newSourceFixture(t)
+		dsc := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10-3.dsc"
+		fx.srv.mu.Lock()
+		body := fx.srv.files[dsc]
+		fx.srv.mu.Unlock()
+		signed := "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n" + body +
+			"-----BEGIN PGP SIGNATURE-----\n\niQIzBAEBCgAdFiEE\n-----END PGP SIGNATURE-----\n"
+		// THE 206 IS OF AN UNSIGNED .dsc, so only its status can say it is a part.
+		whole := body
+		if cut {
+			whole = signed
+		}
+		fx.srv.serve(dsc, whole)
+		rows := strings.Index(whole, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+		first := rows + strings.Index(whole[rows:], "\n") + 1
+		if cut {
+			fx.srv.answerOnce(dsc, http.StatusOK, whole[:first])
+		} else {
+			fx.srv.answerOnce(dsc, http.StatusPartialContent, whole[:first])
+		}
+
+		out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
+		if !ok {
+			t.Errorf("%s: the fetch failed:\n%s", name, output)
+
+			continue
+		}
+		for _, file := range []string{"hello_2.10-3.debian.tar.xz", "hello_2.10.orig.tar.gz"} {
+			if _, err := os.Stat(filepath.Join(out, "hello_2.10-3", file)); err != nil {
+				t.Errorf("%s: %s was not fetched: %v", name, file, err)
+			}
+		}
+		if asked := fx.srv.timesAsked(dsc); asked != 2 {
+			t.Errorf("%s: the .dsc was asked for %d times, want 2", name, asked)
+		}
 	}
 }
 

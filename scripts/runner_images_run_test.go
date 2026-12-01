@@ -19,9 +19,11 @@ import (
 // It EXECUTES only what the runner runs as a step (argv starting with the
 // environment wrapper, or runuser and then it), with target paths moved under
 // $ROOT and the target's /etc/environment at $ROOT/etc/environment, and the few
-// commands it answers for the runner itself: the GitHub credential's filesystem
-// (BILLET_TEST_RUN_FS, or `fail`), its removal from under $ROOT, and the digest of
-// /etc/environment a retry compares. Anything else, the prepares included, is
+// commands it runs for the runner itself: the fragment that makes the GitHub
+// credential's directory, run as it is with only stat stood in for (answering
+// BILLET_TEST_RUN_FS, or failing for `fail`, and recording what it was asked
+// about in $ROOT/stat.args), the credential's removal from under $ROOT, and the
+// digest of /etc/environment a retry compares. Anything else, the prepares included, is
 // logged and never run on the machine running the test. A destination already
 // under $ROOT, as a test's BILLET_RI_GITHUB_DIR is, is not moved again.
 const fakeTargetDriver = `#!/bin/sh
@@ -37,10 +39,17 @@ exec)
 		case "$3" in
 		*billet-update-grub-stand-in*) exit "${BILLET_TEST_STANDIN_STATUS:-1}" ;;
 		*"stat -f -c %T"*)
-			[ "${BILLET_TEST_RUN_FS-tmpfs}" != fail ] || exit 1
-			mkdir -p "$5"
-			echo "${BILLET_TEST_RUN_FS-tmpfs}"
-			exit 0
+			bin=$BILLET_TEST_ROOT/.fake-stat
+			mkdir -p "$bin"
+			{
+				echo '#!/bin/sh'
+				echo 'for last; do :; done'
+				echo 'echo "$last" >>"$BILLET_TEST_ROOT/stat.args"'
+				echo '[ "${BILLET_TEST_RUN_FS-tmpfs}" != fail ] || exit 1'
+				echo 'echo "${BILLET_TEST_RUN_FS-tmpfs}"'
+			} >"$bin/stat"
+			chmod 0755 "$bin/stat"
+			PATH=$bin:$PATH exec "$@"
 			;;
 		esac
 	fi
