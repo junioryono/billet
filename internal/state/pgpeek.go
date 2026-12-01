@@ -233,6 +233,13 @@ type LedgerSnapshot struct {
 	ServerVersion int
 	Migrations    []AppliedMigration
 	Binding       string
+	// SealingKeys and SealingDangling are the ledger's sealing-key registry, each key
+	// with its use, and the ids its data keys name and it does not register, read in
+	// the snapshot (SealingRead), so what a backup requires of its keys is what its
+	// dump holds. A ledger older than the registry has none to read.
+	SealingKeys     []SealingKeyRecord
+	SealingDangling []string
+	SealingRead     bool
 }
 
 // ExportPostgresSnapshot exports a snapshot of a PostgreSQL ledger and calls fn
@@ -252,6 +259,22 @@ type LedgerSnapshot struct {
 //
 // fn MUST NOT OUTLIVE THIS CALL: the snapshot is gone when the transaction ends.
 func ExportPostgresSnapshot(ctx context.Context, dsn DSN, fenceDir string,
+	fn func(LedgerSnapshot) error,
+) error {
+	return exportPostgresSnapshot(ctx, dsn, fenceDir, false, fn)
+}
+
+// ExportPostgresSnapshotWithSealingKeys is ExportPostgresSnapshot for a backup,
+// which also reads the sealing-key registry and each key's use in the snapshot
+// (LedgerSnapshot.SealingKeys). ONLY A BACKUP ASKS: a recovery's copy of the ledger it
+// replaces must not depend on tables a damaged ledger may have lost.
+func ExportPostgresSnapshotWithSealingKeys(ctx context.Context, dsn DSN, fenceDir string,
+	fn func(LedgerSnapshot) error,
+) error {
+	return exportPostgresSnapshot(ctx, dsn, fenceDir, true, fn)
+}
+
+func exportPostgresSnapshot(ctx context.Context, dsn DSN, fenceDir string, sealingKeys bool,
 	fn func(LedgerSnapshot) error,
 ) error {
 	if fenceDir != "" {
@@ -290,6 +313,14 @@ func ExportPostgresSnapshot(ctx context.Context, dsn DSN, fenceDir string,
 
 		if snap.Migrations, err = appliedIn(ctx, tx); err != nil {
 			return err
+		}
+
+		if sealingKeys && slices.Contains(tables, "sealing_keys") {
+			if snap.SealingKeys, snap.SealingDangling, err = listSealingKeys(ctx, tx); err != nil {
+				return err
+			}
+
+			snap.SealingRead = true
 		}
 
 		row, err := ReadQueries(tx).ReadDeploymentBinding(ctx)

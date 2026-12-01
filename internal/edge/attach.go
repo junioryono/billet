@@ -341,7 +341,7 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 
 			// NOTHING MORE IS FORWARDED once the authority, the binding or the edge has
 			// ended, an Exit included: a frame the guest sent after them reaches nobody.
-			if s.forwardingEnded(g, att, &end) {
+			if s.forwardingEnded(authority, g, att, &end) {
 				return
 			}
 
@@ -438,6 +438,12 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 
 	<-ctx.Done()
 
+	// THE PROXY'S TOKEN THE REQUEST CAME THROUGH, whose expiry ends the request's context
+	// and the terminal with it: an authorisation's end, as a token's is.
+	if errors.Is(context.Cause(req), errProxyTokenOver) {
+		end.set(func(e *attachEnd) { e.authEnded = true })
+	}
+
 	code, reason := s.attachClose(g, att, &end)
 	closeBy := time.Now().Add(s.closeWait())
 
@@ -461,13 +467,15 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 		select {
 		case <-guestDone:
 		case <-wait.C:
-		case <-g.Done():
-		case <-att.Life.Done():
-		case <-s.base.Done():
+		case <-authority.Done():
 		case <-refused:
 		}
 
 		wait.Stop()
+
+		if errors.Is(context.Cause(req), errProxyTokenOver) {
+			end.set(func(e *attachEnd) { e.authEnded = true })
+		}
 
 		code, reason = s.attachClose(g, att, &end)
 	}
@@ -522,13 +530,16 @@ func (s *Server) closeWait() time.Duration {
 }
 
 // forwardingEnded says nothing more of the guest's may reach the client: the grant, the
-// binding or the edge ended, or a recheck refused.
-func (s *Server) forwardingEnded(g *webauth.Grant, att *Attachment, end *attachEnd) bool {
+// binding or the edge ended, a recheck refused, or the authority's life ended (which
+// also carries the proxy's token the request came through). The grant, the binding and
+// the edge are asked themselves: the authority hears of their ends on a goroutine of its
+// own, a moment later.
+func (s *Server) forwardingEnded(authority context.Context, g *webauth.Grant, att *Attachment, end *attachEnd) bool {
 	end.mu.Lock()
 	refused := end.authEnded || end.moved
 	end.mu.Unlock()
 
-	return refused || !g.Holds() || att.Life.Err() != nil || s.base.Err() != nil
+	return refused || !g.Holds() || att.Life.Err() != nil || s.base.Err() != nil || authority.Err() != nil
 }
 
 // askWithin is ask's answer within recheckWait, whether or not ask honours its context:
@@ -572,7 +583,7 @@ func (s *Server) recheckAttach(ctx context.Context, g *webauth.Grant, session we
 		// THE SESSION FIRST, whose recheck asks GitHub whether the person's sign-in still
 		// stands; a bearer token's revocation reaches the grant itself.
 		if session != "" {
-			if _, _, refused := s.session(check, session); refused != nil {
+			if _, _, refused := s.sessionByHash(check, session.Hash()); refused != nil {
 				got <- answer{ended: true}
 
 				return

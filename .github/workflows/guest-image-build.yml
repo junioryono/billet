@@ -233,14 +233,126 @@ jobs:
 
           scripts/check-guest-kernel-config.sh out/vmlinux-billet.config
 
+      # THE TEMPLATE'S RELEASE LOOKUPS CARRY THIS JOB'S TOKEN (#993). GitHub's
+      # runner-images scripts resolve releases through api.github.com, which answers
+      # an anonymous caller 60 times an hour per address, and this builder shares its
+      # address: a scheduled build was refused at step 60 of the template. The token
+      # is this job's own, `contents: read` on a public repository, so it reads only
+      # public data, at the limit GitHub's /rate_limit gives it, which the build
+      # prints before the template starts (5,000 an hour on run 46570371497,
+      # 2026-12-01 UTC).
+      #
+      # A FILE ON A tmpfs OF THIS JOB'S OWN, ROOT'S ALONE, AND NO ENVIRONMENT BUT THIS
+      # SHELL'S: the build is handed its path, never the token, so a release tree from
+      # before #993, which ignores the path, never reads it and asks anonymously as it
+      # always did. Every copy the build and the template's runner make lives beside
+      # it, on the same mount, which nothing binds into a chroot of the image, so
+      # unmounting it ends them all. The tmpfs is named for this job, so its cleanup
+      # finds it wherever a build bound it. A tmpfs proved before a byte is written;
+      # written through stdin, so the token is in no argv; GitHub masks it in this
+      # log. A builder that cannot make or mount one builds anonymously, as before,
+      # and says so.
+      - name: Hand the build GitHub's API token
+        id: token
+        run: |
+          set -euo pipefail
+          # THIS SHELL'S ALONE, AND UNTRACED: nothing it runs inherits the token, and
+          # no trace prints the expansion that writes it.
+          set +x
+          export -n API_TOKEN
+
+          if ! dir=$(sudo mktemp -d /var/lib/billet-guest-api-token.XXXXXX); then
+            echo "::warning::could not make a directory for GitHub's API token; the template asks GitHub's API anonymously"
+            exit 0
+          fi
+          # NAMED TO THE CLEANUP BEFORE ANYTHING IS MOUNTED ON IT, so what this step
+          # made is removed whatever happens next, and nothing else ever is: as this
+          # step's own output, which nothing a job inherits can stand in for.
+          echo "dir=$dir" >>"$GITHUB_OUTPUT"
+          if ! sudo mount -t tmpfs -o size=1m,mode=0700 "billet-guest-api-token-${dir##*.}" "$dir"; then
+            echo "::warning::could not mount a tmpfs for GitHub's API token; the template asks GitHub's API anonymously"
+            exit 0
+          fi
+          fs=$(stat -f -c %T "$dir")
+          if [ "$fs" != tmpfs ]; then
+            echo "$dir is on $fs, not a tmpfs; refusing to write GitHub's API token there" >&2
+            exit 1
+          fi
+          printf '%s\n' "$API_TOKEN" | sudo sh -c 'umask 077 && cat >"$1/token"' sh "$dir"
+          echo "file=$dir/token" >>"$GITHUB_OUTPUT"
+        env:
+          API_TOKEN: ${{ github.token }}
+
       - name: Build the root filesystem
         run: |
           set -euo pipefail
 
-          sudo --preserve-env=IMAGE_NAME,WORK,PUBLISH,RUNNER_VERSION \
+          sudo --preserve-env=IMAGE_NAME,WORK,PUBLISH,RUNNER_VERSION,BILLET_GITHUB_API_TOKEN_FILE \
             scripts/build-guest-image.sh
         env:
           RUNNER_VERSION: ${{ inputs.runner_version }}
+          BILLET_GITHUB_API_TOKEN_FILE: ${{ steps.token.outputs.file }}
+
+      # WHATEVER THE BUILD DID, the token leaves the builder with this step: every
+      # mount of the tmpfs this job made, wherever a build bound it (a trial killed
+      # before its traps leaves its bind, which outlives the mount it came from),
+      # deepest first, and then its directory. Nothing this job did not make. What
+      # cannot be unmounted, or cannot be told to be, fails the step: the mount table
+      # is read whole, and a read or a filter that fails is could-not-tell, never
+      # "none left". As JSON, which carries a path as it is, where findmnt -r escapes
+      # some bytes and not others; the targets pass on separated by NULs. With
+      # --nofsroot findmnt names a bind of a directory of the tmpfs by the tmpfs's own
+      # source, so the match is exact, and mountpoint answers 32 for a directory that
+      # is not one (util-linux and jq 1.7, ubuntu:24.04, 2026-11-30).
+      - name: Remove the GitHub API token
+        if: always()
+        run: |
+          set -euo pipefail
+          set +x
+
+          dir=${TOKEN_DIR:-}
+          [ -n "$dir" ] || exit 0
+          src=billet-guest-api-token-${dir##*.}
+          # theirs prints the targets of SRC's mounts in TABLE, each ended by a NUL, and
+          # fails on a TABLE that is not one: anything but one document listing mounts,
+          # each an absolute target and a source, a string or null (a mount with none),
+          # is no evidence that nothing is left.
+          theirs() {
+            jq -sj --arg s "$src" '
+              if length != 1 or (.[0].filesystems | type) != "array" or (.[0].filesystems | length) == 0
+                or (.[0].filesystems | all(.[]; (.target | type) == "string" and (.target | startswith("/"))
+                  and has("source") and ((.source | type) == "string" or .source == null)) | not)
+              then error("not a mount table")
+              else .[0].filesystems[] | select(.source == $s) | .target + "\u0000" end' <<<"$1"
+          }
+          if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
+            echo "could not read the mount table, so whether GitHub's API token is still mounted is not known" >&2
+            exit 1
+          fi
+          theirs "$table" | sort -rz | while IFS= read -r -d '' target; do
+            sudo umount -- "$target" || true
+          done
+          if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
+            echo "could not read the mount table again, so whether GitHub's API token is still mounted is not known" >&2
+            exit 1
+          fi
+          if ! left=$(theirs "$table" | wc -c); then
+            echo "could not read the mount table's mounts of $src, so whether GitHub's API token is still mounted is not known" >&2
+            exit 1
+          fi
+          if [ "$left" -ne 0 ]; then
+            echo "could not unmount every mount of $src, which hold GitHub's API token" >&2
+            exit 1
+          fi
+          status=0
+          mountpoint -q "$dir" || status=$?
+          if [ "$status" -ne 32 ]; then
+            echo "$dir is still a mountpoint, or could not be told not to be (mountpoint answered $status)" >&2
+            exit 1
+          fi
+          sudo rmdir "$dir"
+        env:
+          TOKEN_DIR: ${{ steps.token.outputs.dir }}
 
       # COMPRESSED AFTER THE BUILD, NOT DURING. The digest a consumer checks is of
       # the published bytes, so the compressed file is the artifact and its hash is
@@ -341,7 +453,13 @@ jobs:
       # prevents. One tar, split as the image is, because a release holds a thousand
       # assets and the sources are more files than that; the parts list carries each
       # part's digest for the publisher to check.
+      #
+      # A DEADLINE, ON MAIN, so it holds for every release tree this builds: the fetch
+      # has taken 4 to 45 minutes, and an aarch64 one sat silent for two and a half
+      # hours holding the builder (2026-11-30, #993). The fetcher's own deadline, in a
+      # tree that has one, fires first and names what it was still fetching.
       - name: Fetch the corresponding source
+        timeout-minutes: 120
         run: |
           set -euo pipefail
 

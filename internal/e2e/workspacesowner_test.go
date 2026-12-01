@@ -61,6 +61,7 @@ func newOwnerStack(t *testing.T) *ownerStack {
 	t.Cleanup(func() { _ = ln.Close() })
 	addr := ln.Addr().String()
 	origin := "https://" + addr
+	gh.registers(origin + "/auth/github/callback")
 
 	host := simulated.NewHost()
 	gate := &gatedProvider{}

@@ -898,3 +898,39 @@ func TestARestoreNamesTheDatabaseItProved(t *testing.T) {
 		t.Errorf("pg_restore was not pointed at the proved database: %q", argv)
 	}
 }
+
+// A RECOVERY'S COPY OF THE LEDGER IT REPLACES READS NO SEALING TABLE, so a ledger that
+// lost one is still copied, while a backup's dump, which reads them, says so.
+func TestARecoveryCopiesALedgerMissingASealingTable(t *testing.T) {
+	const schema = "billet_damaged"
+
+	dsn := requireDatabase(t, "damaged", schema)
+
+	db, err := state.OpenPostgres(t.Context(), t.TempDir(), state.DSN(dsn))
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DROP TABLE sealing_data_keys`)
+
+		return err
+	}); err != nil {
+		t.Fatalf("damage the ledger: %v", err)
+	}
+
+	_ = db.Close()
+
+	dir := t.TempDir()
+	fakeProgram(t, dir, "pg_dump", 99)
+
+	c, _ := clientWithFakes(t, dsn, dir)
+
+	if _, err := (Archive{Client: c}).Dump(t.Context(), filepath.Join(dir, "recovery.pgdump")); err != nil {
+		t.Errorf("a recovery's copy of a ledger missing a sealing table: %v", err)
+	}
+
+	if _, err := c.DumpWithSealingKeys(t.Context(), "", filepath.Join(dir, "backup.pgdump")); err == nil {
+		t.Error("a backup's dump of a ledger missing a sealing table read its keys")
+	}
+}

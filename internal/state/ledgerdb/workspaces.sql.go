@@ -697,23 +697,24 @@ func (q *Queries) ListWorkspaceGenerations(ctx context.Context, workspaceID stri
 
 const listWorkspaceNodes = `-- name: ListWorkspaceNodes :many
 SELECT name, provider, site, total_vcpu, total_memory, wire_version, architectures,
-       runs_workspaces, builds_goldens, golden_store
+       runs_workspaces, builds_goldens, golden_store, suspends_workspaces
   FROM nodes
  WHERE live = 1 AND drained = 0
  ORDER BY name
 `
 
 type ListWorkspaceNodesRow struct {
-	Name           string
-	Provider       string
-	Site           string
-	TotalVcpu      int64
-	TotalMemory    int64
-	WireVersion    int64
-	Architectures  string
-	RunsWorkspaces int64
-	BuildsGoldens  int64
-	GoldenStore    string
+	Name               string
+	Provider           string
+	Site               string
+	TotalVcpu          int64
+	TotalMemory        int64
+	WireVersion        int64
+	Architectures      string
+	RunsWorkspaces     int64
+	BuildsGoldens      int64
+	GoldenStore        string
+	SuspendsWorkspaces int64
 }
 
 // The hosts a workspace or a golden build may be placed on: in contact, taking
@@ -738,6 +739,7 @@ func (q *Queries) ListWorkspaceNodes(ctx context.Context) ([]ListWorkspaceNodesR
 			&i.RunsWorkspaces,
 			&i.BuildsGoldens,
 			&i.GoldenStore,
+			&i.SuspendsWorkspaces,
 		); err != nil {
 			return nil, err
 		}
@@ -1064,15 +1066,16 @@ func (q *Queries) ReadWorkspaceView(ctx context.Context, id string) (WorkspaceVi
 const recordNodeWorkspaceCapability = `-- name: RecordNodeWorkspaceCapability :exec
 UPDATE nodes
    SET runs_workspaces = $1, builds_goldens = $2,
-       golden_store = $3
- WHERE name = $4
+       golden_store = $3, suspends_workspaces = $4
+ WHERE name = $5
 `
 
 type RecordNodeWorkspaceCapabilityParams struct {
-	RunsWorkspaces int64
-	BuildsGoldens  int64
-	GoldenStore    string
-	Name           string
+	RunsWorkspaces     int64
+	BuildsGoldens      int64
+	GoldenStore        string
+	SuspendsWorkspaces int64
+	Name               string
 }
 
 // What a registration said it can do with workspaces, written in the registration's
@@ -1082,6 +1085,7 @@ func (q *Queries) RecordNodeWorkspaceCapability(ctx context.Context, arg RecordN
 		arg.RunsWorkspaces,
 		arg.BuildsGoldens,
 		arg.GoldenStore,
+		arg.SuspendsWorkspaces,
 		arg.Name,
 	)
 	return err

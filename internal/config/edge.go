@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // EdgeConfig is the control plane's edge (ADR-035): the one listener a browser
@@ -96,8 +98,24 @@ type EdgeOIDCIssuer struct {
 	// RequiredClaim, when set, is a claim a token must carry with this value: a
 	// string equal to it, or a list holding it.
 	RequiredClaim *EdgeClaim `yaml:"required_claim,omitempty"`
+	// Assertion, when set, signs a person in from the token an identity-aware
+	// proxy in front of the edge puts on every request it lets through, rather
+	// than through the issuer's own sign-in page; a session it starts is held to
+	// a matching token on every later request. It and a client are exclusive.
+	Assertion *EdgeAssertion `yaml:"assertion,omitempty"`
+	// LinkGitHub lets a person this issuer signed in link their GitHub account
+	// through the sign-in App, once, so they count as that GitHub person where
+	// billet decides by GitHub identity. Needs server.edge.github.
+	LinkGitHub bool `yaml:"link_github,omitempty"`
 	// Grant is what every subject this issuer vouches for may see.
 	Grant EdgeGrant `yaml:"grant"`
+}
+
+// EdgeAssertion is where an identity-aware proxy puts its token: a request
+// header, and optionally a cookie read when the header is absent.
+type EdgeAssertion struct {
+	Header string `yaml:"header"`
+	Cookie string `yaml:"cookie,omitempty"`
 }
 
 // EdgeClaim is one claim and the value it must carry.
@@ -241,7 +259,7 @@ func (c *Config) validateEdge() []error {
 		errs = append(errs, secretSourceErrors("server.edge.github", g.ClientSecretEnv, g.ClientSecretFile)...)
 	}
 
-	errs = append(errs, c.oidcErrors(e.OIDC)...)
+	errs = append(errs, c.oidcErrors(e.OIDC, e.GitHub != nil)...)
 	errs = append(errs, e.previewErrors()...)
 	errs = append(errs, e.tokensErrors()...)
 
@@ -426,8 +444,11 @@ func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
 }
 
 // oidcErrors checks each issuer and its grant against what the deployment
-// serves.
-func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer) []error {
+// serves; withGitHub says the sign-in App is configured, which a link needs.
+// maxIssuer is the longest issuer URL the edge trusts, in characters.
+const maxIssuer = 255
+
+func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer, withGitHub bool) []error {
 	var errs []error
 
 	names, ids := map[string]bool{}, map[string]bool{}
@@ -449,8 +470,14 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer) []error {
 		// drops (an empty query or fragment) is refused rather than normalised: it
 		// would name an issuer no token can match. Not quoted, for the same reason
 		// public_url is not when it may hold a user.
+		//
+		// AT MOST 255 CHARACTERS: the ledger indexes a person's sessions by their
+		// issuer and subject, and PostgreSQL bounds an index entry; an issuer's URL
+		// is far shorter in practice.
 		u, err := url.Parse(o.Issuer)
 		switch {
+		case utf8.RuneCountInString(o.Issuer) > maxIssuer:
+			errs = append(errs, fmt.Errorf("%s: issuer is longer than %d characters", where, maxIssuer))
 		case err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 			strings.ContainsAny(o.Issuer, "?#@") || strings.Contains(u.Hostname(), "%") || !validPort(u.Port()):
 			errs = append(errs, fmt.Errorf("%s: issuer must be an https URL with a host, an optional port and "+
@@ -481,7 +508,81 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer) []error {
 			errs = append(errs, fmt.Errorf("%s: required_claim needs both a name and a value", where))
 		}
 
+		if a := o.Assertion; a != nil {
+			errs = append(errs, assertionErrors(where, a)...)
+			if o.ClientID != "" {
+				errs = append(errs, fmt.Errorf("%s: assertion and client_id are both set; an issuer signs people "+
+					"in from the proxy's assertion or through its own sign-in page, never both", where))
+			}
+			// THE HEADER ALONE FOR AN ISSUER WHOSE PEOPLE LINK GITHUB: a cookie is
+			// whatever the browser holds, a sibling host's planted one included, and one
+			// naming its planter, on a request that did not come through the proxy, would
+			// sign the browser's person in as the planter, whose link they then made.
+			if a.Cookie != "" && o.LinkGitHub {
+				errs = append(errs, fmt.Errorf("%s: assertion.cookie and link_github are both set; an issuer whose "+
+					"people link GitHub reads the proxy's token from the header alone, which only the proxy sets, "+
+					"so remove assertion.cookie", where))
+			}
+		}
+
+		if o.LinkGitHub && !withGitHub {
+			errs = append(errs, fmt.Errorf("%s: link_github needs server.edge.github, the sign-in App a person "+
+				"proves their GitHub account through", where))
+		}
+
 		errs = append(errs, grantErrors(where, o.Grant, servedOwners, servedRepos)...)
+	}
+
+	return errs
+}
+
+// httpToken is a header or cookie name as RFC 9110 and RFC 6265 write one.
+var httpToken = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+
+// headersBilletReads are the headers the edge reads for itself, or that frame or
+// hop the request (Go's server answers an Expect it does not know with 417
+// before any handler runs), which a proxy's assertion must not be named as: one
+// header cannot be two things, and a form a person posts needs its Content-Type.
+var headersBilletReads = []string{"Authorization", "Connection", "Content-Length", "Content-Type", "Cookie",
+	"Expect", "Host", "Keep-Alive", "Origin", "Proxy-Authenticate", "Proxy-Authorization", "Proxy-Connection", "TE",
+	"Trailer", "Transfer-Encoding", "Upgrade", "X-Billet-CSRF",
+	// WHAT THE MCP ENDPOINT READS, which would otherwise be handed the token, and
+	// quote it in a refusal, or be refused for want of the media types it needs;
+	// every Mcp- header besides, by reservedHeaderPrefixes.
+	"Accept", "Last-Event-ID"}
+
+// reservedHeaderPrefixes are the prefixes of every header a proxy's assertion may
+// not be named as, compared without case: the MCP endpoint reads, and quotes in
+// its refusals, any header of its own protocol.
+var reservedHeaderPrefixes = []string{"mcp-"}
+
+// assertionErrors checks where a proxy's assertion is read from: a header that
+// is a token and none the edge reads for itself, and a cookie, if named, that is
+// a token and none of the edge's own.
+func assertionErrors(where string, a *EdgeAssertion) []error {
+	var errs []error
+
+	switch {
+	case !httpToken.MatchString(a.Header):
+		errs = append(errs, fmt.Errorf("%s: assertion.header must be the name of the request header the proxy "+
+			"puts its token in, such as Cf-Access-Jwt-Assertion", where))
+	case slices.ContainsFunc(headersBilletReads, func(h string) bool { return strings.EqualFold(h, a.Header) }),
+		slices.ContainsFunc(reservedHeaderPrefixes, func(p string) bool {
+			return strings.HasPrefix(strings.ToLower(a.Header), p)
+		}):
+		errs = append(errs, fmt.Errorf("%s: assertion.header %s is a header the edge reads for itself; name the "+
+			"header the proxy adds", where, a.Header))
+	}
+
+	if a.Cookie != "" {
+		lower := strings.ToLower(a.Cookie)
+		switch {
+		case !httpToken.MatchString(a.Cookie):
+			errs = append(errs, fmt.Errorf("%s: assertion.cookie must be a cookie's name", where))
+		case strings.HasPrefix(lower, "billet-") || strings.HasPrefix(lower, "__host-billet-"):
+			errs = append(errs, fmt.Errorf("%s: assertion.cookie %s is a name the edge's own cookies use", where,
+				a.Cookie))
+		}
 	}
 
 	return errs

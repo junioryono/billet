@@ -1,0 +1,12 @@
+-- migration 94: workspace_suspends
+--
+-- WHAT A NODE SAYS ABOUT SUSPENDING A WORKSPACE (#1070): whether its backend suspends
+-- and resumes a workspace, takes a view of its checkout and forks one, which a node
+-- says only from wire 60 (nodeapi.VersionWorkspaceSuspends) and only when its provider
+-- implements all of it, the readiness a resume needs among it
+-- (provider.WorkspaceSuspender). A request the backend cannot carry out is refused
+-- before a generation, a view or a compute is recorded for it, so nothing is left that
+-- a destroy cannot discard. Zero, every node until it says otherwise, suspends nothing.
+-- +billet:statement
+ALTER TABLE nodes ADD COLUMN suspends_workspaces INTEGER NOT NULL DEFAULT 0 CHECK (suspends_workspaces IN (0, 1))
+-- +billet:end

@@ -81,7 +81,8 @@ type Refusal struct {
 
 func (r *Refusal) Error() string { return r.Message }
 
-// The codes only the workspace routes answer with.
+// The codes the workspace routes answer with; a GitHub link the edge refuses as
+// held elsewhere answers CodeConflict too.
 const (
 	CodeConflict   = apiwire.CodeConflict
 	CodeNotOffered = apiwire.CodeNotOffered

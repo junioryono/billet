@@ -104,7 +104,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			fs: "xfs", want: []string{"fetch workload", "fetch deliveries", "fetch checkout-dir", "fetch checkout-bytes", "blkid"}, exit: 1},
 		// THE DELIVERY STAGE, FIRST IN THE WORKSPACE'S BRANCH: an empty list delivers
 		// nothing and the checkout follows; any delivery is refused before the checkout is
-		// asked about, until a fork is made unique (#938).
+		// asked about, since no kind is defined yet.
 		{name: "an empty delivery list", workload: "workspace", deliveries: "[]", bytes: size,
 			sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},

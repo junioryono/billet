@@ -77,14 +77,16 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
 	}
 
-	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938), refused before anything is
-	// queued, as the node refuses it when it is taken.
+	// A DELIVERY OF A KIND NOTHING DEFINES is refused before anything is queued, as the
+	// node refuses it when it is taken: each kind's issue (#513, #1001, #1008) defines its
+	// own, delivered only to a fork recorded proved unique and released (#938), and none
+	// is defined yet.
 	if len(body.Deliveries) > 0 {
 		// ANSWERED, NOT AN ERROR: nothing acted on it, which the controller records as a
 		// start not attempted rather than leave the compute launching for ever.
 		return nodeapi.CommandResult{
-			Error: fmt.Sprintf("nodeplane: a %s delivers %d things to a workspace, and nothing is delivered until "+
-				"a fork is made unique before it runs (#938)", kind, len(body.Deliveries)),
+			Error: fmt.Sprintf("nodeplane: a %s delivers %d things to a workspace, of a kind no delivery is defined "+
+				"for yet", kind, len(body.Deliveries)),
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
 		}, "", nil
 	}
@@ -126,6 +128,22 @@ func (p *Plane) WorkspaceCommand(
 	// without its list (VersionWorkspaceNetwork).
 	if body.Network != nil {
 		pend.minWire = nodeapi.VersionWorkspaceNetwork
+	}
+
+	// A RESTORE OF A GOLDEN ONLY TO A PROCESS THAT PROVES ITS FORK UNIQUE before it
+	// releases it (VersionRestoreBarrier, #938): an older one would release a fork that
+	// still holds its golden's machine id, keys and random state.
+	if nodeapi.LaunchesWorkspace(kind) {
+		pend.minWire = max(pend.minWire, nodeapi.VersionRestoreBarrier)
+	}
+
+	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
+	// (VersionWorkspaceSuspends, #1070): one placed there and taken by an older
+	// replacement would be asked of a backend that never said it can.
+	switch kind {
+	case nodeapi.CommandWorkspaceSuspend, nodeapi.CommandWorkspaceResume, nodeapi.CommandWorkspaceFork,
+		nodeapi.CommandWorkspaceView, nodeapi.CommandWorkspaceReleaseView:
+		pend.minWire = max(pend.minWire, nodeapi.VersionWorkspaceSuspends)
 	}
 
 	if fence.MinWire > pend.minWire {
@@ -220,5 +238,13 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		return nodeapi.WorkspaceCapability{}
 	}
 
-	return *capability
+	out := *capability
+
+	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT (VersionWorkspaceSuspends): below it, a
+	// node is taken to suspend nothing.
+	if negotiated < nodeapi.VersionWorkspaceSuspends {
+		out.Suspends = false
+	}
+
+	return out
 }

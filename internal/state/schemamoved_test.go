@@ -13,7 +13,27 @@ import (
 )
 
 // newestMigration is the version rewindNewest takes back off a ledger.
-const newestMigration = 92
+const newestMigration = 94
+
+// undoWorkspaceSuspends is what migration 94 added, taken back with its record.
+var undoWorkspaceSuspends = []string{
+	`ALTER TABLE nodes DROP COLUMN suspends_workspaces`,
+	`DELETE FROM schema_migrations WHERE version = 94`,
+}
+
+// undoEdgeGitHubLinks is what migration 93 added, taken back with its record: the
+// index first, since it names the table.
+var undoEdgeGitHubLinks = []string{
+	`DROP INDEX edge_github_links_github_idx`,
+	`DROP TABLE edge_github_links`,
+	`DROP INDEX edge_sessions_subject_created_idx`,
+	`DROP INDEX edge_sessions_subject_idx`,
+	`ALTER TABLE edge_sessions DROP COLUMN link_version`,
+	`ALTER TABLE edge_sessions DROP COLUMN by_assertion`,
+	`ALTER TABLE edge_sessions DROP COLUMN linked_login`,
+	`ALTER TABLE edge_sessions DROP COLUMN linked_id`,
+	`DELETE FROM schema_migrations WHERE version = 93`,
+}
 
 // undoWorkspaceNetwork is what migration 91 added, taken back with its record.
 var undoWorkspaceNetwork = []string{
@@ -131,7 +151,7 @@ var undoPoolClearance = []string{
 // next migration has exactly one version to apply.
 //
 // IT KNOWS THAT MIGRATION'S STATEMENTS, the way the version tests beside it do:
-// the table and indexes migration 92 added, and its record. It refuses
+// the table and columns migration 93 added, and its record. It refuses
 // to run once a newer one exists, so the ledger it leaves is always the schema
 // just before this binary's newest and, when a move is reported, its endpoints
 // are {newest-1, newest}; rewinding 61 under a 62 would leave a ledger at 62 with
@@ -145,7 +165,7 @@ func rewindNewest(t *testing.T, db *DB) {
 	}
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range undoEdgeTokens {
+		for _, stmt := range undoWorkspaceSuspends {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}
@@ -172,7 +192,7 @@ func ledgerAt78(t *testing.T) string {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range append(slices.Concat(undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
+		for _, stmt := range append(slices.Concat(undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
 			`ALTER TABLE pool_orders DROP COLUMN release_contradicted`,
 			`ALTER TABLE pool_orders DROP COLUMN release_reason`,
 			`ALTER TABLE pool_orders DROP COLUMN release_requested_at`,

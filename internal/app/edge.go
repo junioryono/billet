@@ -262,7 +262,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		o := &e.OIDC[i]
 		where := fmt.Sprintf("server.edge.oidc[%d]", i)
 
-		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID}
+		oc := oidc.Config{Issuer: o.Issuer, Audience: o.Audience, ClientID: o.ClientID, RootCAs: steering.EdgeIssuerRoots}
 		if o.RequiredClaim != nil {
 			oc.ClaimName, oc.ClaimValue = o.RequiredClaim.Name, o.RequiredClaim.Value
 		}
@@ -274,8 +274,12 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 			oc.Secret = oidc.Secret(secret)
 		}
 
-		opts.Issuers = append(opts.Issuers, edge.Issuer{Route: o.Name, Verifier: oidc.New(oc),
-			Grant: webauth.NewScope(o.Grant.Owners, o.Grant.Repositories)})
+		issuer := edge.Issuer{Route: o.Name, Verifier: oidc.New(oc),
+			Grant: webauth.NewScope(o.Grant.Owners, o.Grant.Repositories), LinkGitHub: o.LinkGitHub}
+		if a := o.Assertion; a != nil {
+			issuer.Assertion = &edge.AssertionSource{Header: a.Header, Cookie: a.Cookie}
+		}
+		opts.Issuers = append(opts.Issuers, issuer)
 	}
 
 	return opts, served, workspaces, nil
@@ -368,9 +372,22 @@ func loadEdgeCertificate(where string, t *config.EdgeTLSConfig) (tls.Certificate
 type edgeSessions struct{ a *alloc.Allocator }
 
 func (s edgeSessions) Create(ctx context.Context, n edge.NewSession) error {
-	return s.a.CreateEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash, CSRFHash: n.CSRFHash,
+	return tooMany(s.a.CreateEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash, CSRFHash: n.CSRFHash,
 		Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject, SubjectID: n.SubjectID,
-		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt})
+		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt, ByAssertion: n.ByAssertion}))
+}
+
+// tooMany is err with the ledger's bound on a person's sessions in the edge's
+// words.
+func tooMany(err error) error {
+	switch {
+	case errors.Is(err, alloc.ErrTooManyEdgeSessions):
+		return edge.ErrTooManySessions
+	case errors.Is(err, alloc.ErrEdgeSessionExpired):
+		return edge.ErrSessionExpired
+	}
+
+	return err
 }
 
 func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session, error) {
@@ -384,7 +401,52 @@ func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session,
 
 	return edge.Session{ID: r.ID, CSRFHash: r.CSRFHash, Kind: webauth.Kind(r.Kind), Issuer: r.Issuer,
 		Subject: r.Subject, SubjectID: r.SubjectID, DisplayName: r.DisplayName, CreatedAt: r.CreatedAt,
-		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt}, nil
+		ExpiresAt: r.ExpiresAt, EndedAt: r.EndedAt,
+		Linked: edge.GitHubLink{ID: r.LinkedID, Login: r.LinkedLogin}, ByAssertion: r.ByAssertion,
+		LinkVersion: r.LinkVersion}, nil
+}
+
+func (s edgeSessions) CreateLinked(ctx context.Context, n edge.NewSession) (edge.GitHubLink, error) {
+	link, found, err := s.a.CreateLinkedEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash,
+		CSRFHash: n.CSRFHash, Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject,
+		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt,
+		ByAssertion: n.ByAssertion})
+	if err != nil || !found {
+		return edge.GitHubLink{}, tooMany(err)
+	}
+
+	return edge.GitHubLink{ID: link.GitHubID, Login: link.GitHubLogin}, nil
+}
+
+func (s edgeSessions) Link(ctx context.Context, l edge.NewLink) (int64, error) {
+	n, err := s.a.LinkGitHub(ctx, alloc.NewGitHubLink{Issuer: l.Issuer, Subject: l.Subject, GitHubID: l.GitHub.ID,
+		GitHubLogin: l.GitHub.Login, SessionID: l.SessionID, NotAfter: l.NotAfter})
+	switch {
+	case errors.Is(err, alloc.ErrGitHubLinkedElsewhere):
+		return 0, edge.ErrLinkedElsewhere
+	case errors.Is(err, alloc.ErrLinkTooLate):
+		return 0, edge.ErrLinkTooLate
+	case errors.Is(err, alloc.ErrEdgeSessionNotFound):
+		return 0, edge.ErrNoSession
+	}
+
+	return n, err
+}
+
+func (s edgeSessions) Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time,
+	expect int64,
+) (bool, int64, error) {
+	removed, ended, err := s.a.UnlinkGitHubFrom(ctx, issuer, subject, sessionID, notAfter, expect)
+	switch {
+	case errors.Is(err, alloc.ErrGitHubLinkChanged):
+		return false, 0, edge.ErrLinkChanged
+	case errors.Is(err, alloc.ErrEdgeSessionNotFound):
+		return false, 0, edge.ErrNoSession
+	case errors.Is(err, alloc.ErrLinkTooLate):
+		return false, 0, edge.ErrLinkTooLate
+	}
+
+	return removed, ended, err
 }
 
 func (s edgeSessions) End(ctx context.Context, id, why, by string) (bool, error) {

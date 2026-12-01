@@ -474,6 +474,56 @@ func aPlaneWithNode() *Plane {
 	return p
 }
 
+// A WORKSPACE'S STREAM GOES ONLY TO A PROCESS THAT PROVES ITS FORKS (VersionRestoreBarrier):
+// one below it is refused before a channel is chosen, and so is one whose registration
+// fell below it while its channel was admitted; a job's terminal is unchanged.
+func TestAWorkspacesStreamGoesOnlyToAProcessThatProvesItsForks(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []nodeapi.StreamKind{nodeapi.StreamWorkspaceTerminal, nodeapi.StreamWorkspacePort} {
+		p := aPlaneWithNode()
+		p.nodes["n1"].wireVersion = nodeapi.VersionRestoreBarrier - 1
+		p.publishRegistration(p.nodes["n1"])
+
+		c, _ := dialled(t, "incarnation-1")
+		p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+		open := nodeapi.StreamOpen{Kind: kind, Compute: "compute-1", Port: 3000}
+		if _, err := p.OpenNodeStream(t.Context(), "n1", open); !errors.Is(err, ErrChannelTooOld) {
+			t.Errorf("a %s to a process below the restore barrier answered %v, want ErrChannelTooOld", kind, err)
+		}
+
+		stream, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
+			Lease: "lease-1"})
+		if err != nil {
+			t.Fatalf("a job's terminal on the same process: %v", err)
+		}
+
+		_ = stream.Close()
+
+		// AT THE BARRIER WHEN ASKED, BELOW IT ONCE ITS CHANNEL WAS ADMITTED.
+		p = aPlaneWithNode()
+		p.nodes["n1"].wireVersion = nodeapi.VersionRestoreBarrier
+		p.publishRegistration(p.nodes["n1"])
+
+		c, _ = dialled(t, "incarnation-1")
+		c.admit = func(context.Context) error {
+			p.mu.Lock()
+			p.nodes["n1"].wireVersion = nodeapi.VersionRestoreBarrier - 1
+			p.mu.Unlock()
+			p.publishRegistration(p.nodes["n1"])
+
+			return nil
+		}
+		p.channels.install(t.Context(), interactive, c, p.registrationOf("n1"))
+
+		if _, err := p.OpenNodeStream(t.Context(), "n1", open); !errors.Is(err, ErrChannelTooOld) {
+			t.Errorf("a %s to a process that fell below the restore barrier answered %v, want ErrChannelTooOld",
+				kind, err)
+		}
+	}
+}
+
 // A CHANNEL'S CERTIFICATE IS ASKED ABOUT AT EVERY OPEN: one revoked since the channel was
 // dialled closes it and opens nothing, and a revocation list that cannot be read opens
 // nothing as could-not-tell, leaving the channel for the next open.

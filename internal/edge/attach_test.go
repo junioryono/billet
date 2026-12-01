@@ -989,3 +989,49 @@ func TestARefusalWhileALostRelayDrainsIsHeard(t *testing.T) {
 		t.Fatal("a refusal during a lost relay's drain was never heard")
 	}
 }
+
+// A TERMINAL ENDS WITH THE PROXY'S TOKEN ITS REQUEST CAME THROUGH, as an authorisation's
+// end: the request's context ends at the token's expiry with errProxyTokenOver, as
+// authenticated sets it, and the client reads 4401, never a relay lost it would join again.
+func TestATerminalEndsWithItsProxysToken(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 5*time.Minute)
+
+	// THE REQUEST'S DEADLINE AS A PROXY'S TOKEN SETS IT, a moment after the terminal opens.
+	ar.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithDeadlineCause(r.Context(), time.Now().Add(300*time.Millisecond), errProxyTokenOver)
+		defer cancel()
+
+		ar.h.ServeHTTP(w, r.WithContext(ctx))
+	})
+
+	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	go func() { _, _ = io.Copy(io.Discard, ar.source.theGuest()) }() //nolint:errcheck // the guest drains until its end closes
+
+	ended := make(chan error, 1)
+
+	go func() {
+		for {
+			if _, err := relay.ReadFrame(stream); err != nil {
+				ended <- err
+
+				return
+			}
+		}
+	}()
+
+	select {
+	case err := <-ended:
+		if code := websocket.CloseCode(err); code != websocket.CloseAuthorisationEnded {
+			t.Errorf("a terminal whose proxy token expired closed %d (%v), want 4401", code, err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("a terminal outlived its proxy's token")
+	}
+}

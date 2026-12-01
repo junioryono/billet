@@ -675,6 +675,9 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 		return nil, fmt.Errorf("%w: node %s is not registered", ErrNoNode, nodeName)
 	case version < nodeapi.VersionRelayChannel:
 		return nil, fmt.Errorf("node %s: %w", nodeName, ErrChannelTooOld)
+	case workspaceStream(open.Kind) && version < nodeapi.VersionRestoreBarrier:
+		return nil, fmt.Errorf("node %s: %w: a workspace's stream goes only to a process at wire %d", nodeName,
+			ErrChannelTooOld, nodeapi.VersionRestoreBarrier)
 	}
 
 	payload, err := json.Marshal(open)
@@ -688,6 +691,17 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 	c, err := p.admittedChannel(ctx, key, registered)
 	if err != nil {
 		return nil, fmt.Errorf("node %s: %w", nodeName, err)
+	}
+
+	// A WORKSPACE'S STREAM ONLY TO A PROCESS THAT PROVES ITS FORKS (VersionRestoreBarrier),
+	// asked of the process whose channel was chosen, which may have registered since the
+	// version above was read: an older one reaches a fork whether or not it was proved.
+	if workspaceStream(open.Kind) {
+		incarnation, now, known := p.registeredFor(nodeName)
+		if !known || incarnation != c.incarnation || now < nodeapi.VersionRestoreBarrier {
+			return nil, fmt.Errorf("node %s: %w: a workspace's stream goes only to a process at wire %d", nodeName,
+				ErrChannelTooOld, nodeapi.VersionRestoreBarrier)
+		}
 	}
 
 	stream, err := c.session.Open(ctx, payload)
@@ -708,6 +722,12 @@ func (p *Plane) OpenNodeStream(ctx context.Context, nodeName string, open nodeap
 	}
 
 	return stream, nil
+}
+
+// workspaceStream says kind reaches a workspace's guest, which only a process that
+// proves its forks unique may be asked (VersionRestoreBarrier).
+func workspaceStream(kind nodeapi.StreamKind) bool {
+	return kind == nodeapi.StreamWorkspaceTerminal || kind == nodeapi.StreamWorkspacePort
 }
 
 // isReset says err is the stream's reset by the node.

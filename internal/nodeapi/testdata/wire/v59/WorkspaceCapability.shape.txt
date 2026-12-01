@@ -1,0 +1,6 @@
+WorkspaceCapability.runs tag omitempty
+WorkspaceCapability.runs bool
+WorkspaceCapability.builds tag omitempty
+WorkspaceCapability.builds bool
+WorkspaceCapability.store tag omitempty
+WorkspaceCapability.store string

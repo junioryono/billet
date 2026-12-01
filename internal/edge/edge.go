@@ -48,7 +48,54 @@ type Session struct {
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	EndedAt     time.Time
+	// Linked is the GitHub account an issuer's subject linked, which the session
+	// carries; zero for none.
+	Linked GitHubLink
+	// ByAssertion says an identity-aware proxy's token made the session, which
+	// is then held to one on every request.
+	ByAssertion bool
+	// LinkVersion counts the changes to the session's link, so of two reads of one
+	// session the newer can be told.
+	LinkVersion int64
 }
+
+// GitHubLink is a GitHub account by GitHub's id and login; the zero value is
+// none.
+type GitHubLink struct {
+	ID    int64
+	Login string
+}
+
+// NewLink is a link to write: the subject of an issuer, the GitHub account
+// GitHub just proved is theirs, and the standing session the proof began from.
+type NewLink struct {
+	Issuer    string
+	Subject   string
+	GitHub    GitHubLink
+	SessionID string
+	// NotAfter, when set, is when the request asking for the link stops being
+	// vouched for: the store refuses, ErrLinkTooLate, a write it would make then or
+	// later.
+	NotAfter time.Time
+}
+
+// ErrLinkChanged is an unlink of an account no longer the one linked.
+var ErrLinkChanged = errors.New("edge: the linked GitHub account is not the one the request names")
+
+// ErrLinkTooLate is a link the store would have written after its request
+// stopped being vouched for.
+var ErrLinkTooLate = errors.New("edge: the request asking for this link is no longer vouched for")
+
+// ErrSessionExpired is a session whose own expiry passed before the store
+// reached it to write it: nothing was written, and the person signs in again.
+var ErrSessionExpired = errors.New("edge: the session would have expired before it was written")
+
+// ErrTooManySessions is a person already holding as many sessions from a proxy's
+// assertion as one may.
+var ErrTooManySessions = errors.New("edge: this person holds as many sessions as one may")
+
+// ErrLinkedElsewhere is a GitHub account another subject of the issuer linked.
+var ErrLinkedElsewhere = errors.New("edge: that GitHub account is linked to another identity at this issuer")
 
 // standsAt says the session authorises requests at now.
 func (s *Session) standsAt(now time.Time) bool {
@@ -68,6 +115,7 @@ type NewSession struct {
 	DisplayName string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
+	ByAssertion bool
 }
 
 // EndedSession is a session that ended, and when.
@@ -80,6 +128,10 @@ type EndedSession struct {
 const (
 	EndSignedOut = "signed_out"
 	EndRevoked   = "revoked"
+	// EndLinkUnconfirmed is a session whose link write may or may not have
+	// committed: it is ended, and the person signs in again to a session whose row
+	// says which.
+	EndLinkUnconfirmed = "link_unconfirmed"
 )
 
 // SessionStore is where sessions are kept: the ledger, in a deployment.
@@ -100,6 +152,23 @@ type SessionStore interface {
 	Standing(ctx context.Context, now time.Time, afterID string, limit int) ([]string, error)
 	// Forget deletes the sessions that expired or ended before before.
 	Forget(ctx context.Context, before time.Time) (int64, error)
+
+	// CreateLinked writes a session an issuer signed in, carrying the GitHub
+	// account its subject linked, read in the same transaction, which it answers
+	// (the zero GitHubLink for none).
+	CreateLinked(ctx context.Context, s NewSession) (GitHubLink, error)
+	// Link links a subject to a GitHub account from the standing session that
+	// proved it, ending the subject's other sessions not carrying it, and
+	// answers how many. ErrLinkedElsewhere for an account another subject holds,
+	// ErrNoSession for a session that no longer stands; nothing is written for
+	// either.
+	Link(ctx context.Context, l NewLink) (int64, error)
+	// Unlink removes a subject's link from their own session and ends every
+	// session of theirs, answering whether there was one and how many sessions
+	// ended; ErrNoSession, with nothing removed, for a session that no longer
+	// stands when the store runs it.
+	Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time, expect int64,
+	) (bool, int64, error)
 }
 
 // GitHub is the sign-in App's user authorisation (*github.UserAuth).
@@ -126,6 +195,19 @@ type Issuer struct {
 	Route    string
 	Verifier Verifier
 	Grant    webauth.Scope
+	// Assertion, when set, is where an identity-aware proxy in front of the edge
+	// puts this issuer's token: the issuer signs people in from it, and holds
+	// each session it made to it on every request (ADR-036).
+	Assertion *AssertionSource
+	// LinkGitHub lets a person this issuer signed in link their GitHub account.
+	LinkGitHub bool
+}
+
+// AssertionSource is the request header a proxy puts its token in, and the
+// cookie read when the header is absent, empty for none.
+type AssertionSource struct {
+	Header string
+	Cookie string
 }
 
 // Options is what the edge is built from.
@@ -176,7 +258,32 @@ type Server struct {
 
 	mu   sync.Mutex
 	live map[string]*live
-	sf   singleflight.Group
+	// gen counts what this process has invalidated for a session's or a person's
+	// sake (a link, an unlink, a revocation, an end), under mu, and invalidations
+	// names the newest of them: a request that read its session's row before one
+	// that concerns it builds no grant from it.
+	gen           uint64
+	invalidated   map[string]invalidation
+	prunedThrough uint64
+	// invalidatedPruneAt and seenPruneAt are the sizes at which each map is next
+	// pruned: twice what it held after the last prune.
+	invalidatedPruneAt, seenPruneAt int
+	// barred names, under mu, the sessions whose link this process could not
+	// confirm, until when: none is served again by this process, whether or not
+	// its end reached the ledger. A restart forgets them, and reads a row whose
+	// write has long since resolved.
+	barred map[string]time.Time
+	// seen names, under mu, the ended sessions this process has already observed,
+	// and when, so an end is recorded the first time it is seen and never again.
+	seen map[string]time.Time
+	// unsettled names, under mu, the people (subjectKey) a link of whose outcome is
+	// unknown left unsettled, with the sessions whose end is still to be written:
+	// none of their sessions is served until each write the ledger orders behind
+	// such a link succeeds. settleEvery is how often that write is
+	// tried again.
+	unsettled   map[string]map[string]bool
+	settleEvery time.Duration
+	sf          singleflight.Group
 
 	previews previews
 	attaches attaches
@@ -188,9 +295,15 @@ type Server struct {
 	// lost is when GitHub last ended each person's access, by GitHub's id: a grant
 	// made, or an approval given, before it is refused, whether or not the ledger
 	// could be written then.
-	lostMu    sync.Mutex
-	lost      map[string]time.Time
-	endedHere map[string]time.Time
+	lostMu sync.Mutex
+	// accountGates are the locks a link of a GitHub account holds from its loss
+	// check through its ledger write, which recording the account's loss takes
+	// too: a loss is recorded before a link's check or after its commit, never
+	// between. A fixed stripe chosen by the id's hash, so they cost nothing per
+	// account; two accounts sharing one only wait on each other.
+	accountGates [64]sync.Mutex
+	lost         map[string]time.Time
+	endedHere    map[string]time.Time
 
 	pendMu        sync.Mutex
 	pendingPeople map[string]pendingEnd
@@ -224,7 +337,8 @@ func New(base context.Context, o Options) (*Server, error) {
 	}
 
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
-		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
+		settleEvery: 2 * time.Second,
+		live:        map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
 			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
 			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{}},
 		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll),
@@ -257,6 +371,14 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /auth/oidc/{name}/start", approval(s.oidcStart))
 	mux.Handle("GET /auth/oidc/{name}/callback", approval(s.oidcCallback))
 	mux.HandleFunc("POST /auth/sign-out", s.signOut)
+
+	// LINKING ONLY WHERE IT CAN HAPPEN: the sign-in App proves the account, and an
+	// issuer must allow it.
+	if s.linksOn() {
+		mux.Handle("GET /auth/link/github", postsItself(s.linkPage))
+		mux.Handle("POST /auth/link/github", postsItself(s.linkStart))
+		mux.Handle("POST /auth/link/github/remove", postsItself(s.unlink))
+	}
 
 	// THE AUTHORISATION SERVER AND MCP ONLY WHEN ASKED FOR (server.edge.tokens):
 	// their anonymous routes never appear on an edge that did not configure them.
@@ -342,9 +464,19 @@ func (s *Server) guarded(next http.Handler) http.Handler {
 // keeps its handle on it.
 func approval(next http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		h := w.Header()
-		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Cross-Origin-Opener-Policy", "unsafe-none")
+		w.Header().Set("Cross-Origin-Opener-Policy", "unsafe-none")
+
+		postsItself(next).ServeHTTP(w, r)
+	})
+}
+
+// postsItself is a page whose own form posts back to the edge, and the post: it
+// sends its own origin, as approval does, but keeps the edge's opener policy,
+// since no client opens it in a popup to keep a handle on (a GitHub link's pages,
+// whose removal is person-wide).
+func postsItself(next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Referrer-Policy", "same-origin")
 
 		next(w, r)
 	})

@@ -263,6 +263,16 @@ type ReadOps interface {
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
 	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
+	// The GitHub accounts people an issuer signed in have linked (migration 93).
+	ReadEdgeGitHubLink(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkParams) (ledgerdb.ReadEdgeGitHubLinkRow, error)
+	ReadEdgeGitHubLinkSubject(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkSubjectParams) (string, error)
+	ListEdgeGitHubLinks(ctx context.Context,
+		arg ledgerdb.ListEdgeGitHubLinksParams) ([]ledgerdb.EdgeGithubLink, error)
+	ReadStandingIssuerSession(ctx context.Context, arg ledgerdb.ReadStandingIssuerSessionParams) (string, error)
+	CountStandingAssertionSessionsOf(ctx context.Context,
+		arg ledgerdb.CountStandingAssertionSessionsOfParams) (int64, error)
+	CountRecentAssertionSessionsOf(ctx context.Context,
+		arg ledgerdb.CountRecentAssertionSessionsOfParams) (int64, error)
 	// The edge's tokens (migration 92).
 	ReadEdgeToken(ctx context.Context, tokenID string) (ledgerdb.ReadEdgeTokenRow, error)
 	ReadEdgeTokenByAccess(ctx context.Context, accessHash string) (ledgerdb.ReadEdgeTokenByAccessRow, error)
@@ -303,6 +313,7 @@ type ReadOps interface {
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
+	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
 	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
 	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
 	ListSealingEvents(ctx context.Context, maxRows int64) ([]ledgerdb.SealingEvent, error)
@@ -507,6 +518,13 @@ type WriteOps interface {
 	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)
 	EndAllEdgeSessions(ctx context.Context, arg ledgerdb.EndAllEdgeSessionsParams) (int64, error)
 	DeleteEdgeSessionsBefore(ctx context.Context, before string) (int64, error)
+	// The GitHub accounts people an issuer signed in have linked (migration 93).
+	UpsertEdgeGitHubLink(ctx context.Context, arg ledgerdb.UpsertEdgeGitHubLinkParams) error
+	DeleteEdgeGitHubLink(ctx context.Context, arg ledgerdb.DeleteEdgeGitHubLinkParams) (int64, error)
+	SetEdgeSessionLink(ctx context.Context, arg ledgerdb.SetEdgeSessionLinkParams) (int64, error)
+	EndEdgeSessionsNotLinkedTo(ctx context.Context, arg ledgerdb.EndEdgeSessionsNotLinkedToParams) (int64, error)
+	EndStandingEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndStandingEdgeSessionsOfParams) (int64, error)
+	RenameEdgeSessionsLinkedTo(ctx context.Context, arg ledgerdb.RenameEdgeSessionsLinkedToParams) (int64, error)
 	CreateEdgeToken(ctx context.Context, arg ledgerdb.CreateEdgeTokenParams) error
 	RotateEdgeToken(ctx context.Context, arg ledgerdb.RotateEdgeTokenParams) (int64, error)
 	EndEdgeToken(ctx context.Context, arg ledgerdb.EndEdgeTokenParams) (int64, error)

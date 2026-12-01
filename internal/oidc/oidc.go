@@ -19,6 +19,8 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,6 +35,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v4"
 	"golang.org/x/sync/singleflight"
@@ -102,13 +105,22 @@ type Config struct {
 	// string equal to the value, or a list holding it.
 	ClaimName  string
 	ClaimValue string
+	// RootCAs, when set, is the only authority the issuer's certificate is
+	// trusted under. Nil is the system's roots, which is every deployment's; a
+	// harness sets it to trust an issuer it stands up itself.
+	RootCAs *x509.CertPool
 }
 
 // Claims is what a verified token says of its subject.
 type Claims struct {
 	Subject string
-	Name    string
-	Expiry  time.Time
+	// Name is how the subject is shown: the token's name, else its
+	// preferred_username, else its email.
+	Name string
+	// Email is the token's email claim as the issuer wrote it, empty for none.
+	// It names nobody to billet: the subject does.
+	Email  string
+	Expiry time.Time
 	// Nonce is the token's nonce, which a browser sign-in compares with its own,
 	// and AuthorizedParty its azp, the client an ID token was issued to.
 	Nonce           string
@@ -155,6 +167,7 @@ func New(cfg Config) *Issuer {
 			IdleConnTimeout:       90 * time.Second,
 			MaxIdleConns:          4,
 			ForceAttemptHTTP2:     true,
+			TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: cfg.RootCAs},
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
@@ -243,6 +256,12 @@ func (i *Issuer) verify(ctx context.Context, raw string, now time.Time, audience
 }
 
 // judge checks a verified token's claims, for audience.
+// maxSubject is the longest subject a token may carry, in characters, as SQL's
+// length counts them: OpenID Connect Core says a subject must not exceed 255
+// ASCII characters, and the ledger indexes the sessions of a subject by it, which
+// PostgreSQL bounds per index entry.
+const maxSubject = 255
+
 func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims, error) {
 	iss := stringOf(c["iss"])
 	sub := stringOf(c["sub"])
@@ -254,6 +273,11 @@ func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims,
 		return Claims{}, fmt.Errorf("%w: it is not for this audience", ErrRefused)
 	case sub == "":
 		return Claims{}, fmt.Errorf("%w: it names no subject", ErrRefused)
+	case utf8.RuneCountInString(sub) > maxSubject:
+		return Claims{}, fmt.Errorf("%w: its subject is longer than an issuer may make one", ErrRefused)
+	case strings.ContainsRune(sub, 0):
+		return Claims{}, fmt.Errorf("%w: its subject holds a NUL, which no ledger keeps and no command line carries",
+			ErrRefused)
 	}
 
 	exp, ok := numericTime(c["exp"])
@@ -276,14 +300,18 @@ func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims,
 		return Claims{}, fmt.Errorf("%w: it does not carry the required claim", ErrRefused)
 	}
 
+	email := stringOf(c["email"])
 	name := stringOf(c["name"])
 	if name == "" {
 		name = stringOf(c["preferred_username"])
 	}
+	if name == "" {
+		name = email
+	}
 	nonce := stringOf(c["nonce"])
 	azp := stringOf(c["azp"])
 
-	return Claims{Subject: sub, Name: name, Expiry: exp, Nonce: nonce, AuthorizedParty: azp}, nil
+	return Claims{Subject: sub, Name: name, Email: email, Expiry: exp, Nonce: nonce, AuthorizedParty: azp}, nil
 }
 
 // numericTime is a JSON number of seconds since the epoch.
