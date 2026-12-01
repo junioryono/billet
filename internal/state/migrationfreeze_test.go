@@ -114,7 +114,8 @@ var migrationsAreFrozen = map[int]struct{ Name, Sum string }{
 	87: {"edge_sessions", "457599680851e1367f94ff76e5d09b86309f6e4224d0488d490ff08113e6f39b"},
 	88: {"workspace_owner_ids", "131fec35558f97841cd2b88b7871fb26bc208e428fab82242d2c289adc305603"},
 	89: {"node_memory_guard", "c45d0ca2df5ce6c4072427af3cd202201a3a4694b5b483282fb7f3fff98d51cf"},
-	90: {"edge_tokens", "8425b3101a5a23d62fd4bdc696c7c356bafe22a9bdde9e3372986438b034b73e"},
+	90: {"sealing", "949f9cc6968d3d9ab9f983a3dd1d7d7c8db63aafca0a2baa48372ab19cee83d9"},
+	91: {"edge_tokens", "8425b3101a5a23d62fd4bdc696c7c356bafe22a9bdde9e3372986438b034b73e"},
 }
 
 func TestNoShippedMigrationHasBeenEdited(t *testing.T) {

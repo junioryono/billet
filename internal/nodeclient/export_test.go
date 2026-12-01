@@ -90,3 +90,7 @@ func SetInLineHookForTest(opts *LoopOptions, f func(kind string)) {
 // SetWaitsBehindHookForTest has the loop tell f of each launch, by request, as it
 // begins to wait for a destroy of its request the node holds.
 func SetWaitsBehindHookForTest(opts *LoopOptions, f func(request int64)) { opts.waitsBehind = f }
+
+// SetChannelDecidedHookForTest has the loop tell f, at each registration's serve, whether
+// it dials a relay channel: the decision a test reads a count of dials after.
+func SetChannelDecidedHookForTest(opts *LoopOptions, f func(dials bool)) { opts.channelDecided = f }

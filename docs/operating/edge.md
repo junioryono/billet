@@ -77,7 +77,7 @@ A revoked session is refused on its next request, wherever it was revoked. The r
 
 ## Tokens for programs, and MCP
 
-`server.edge.tokens` turns on the edge's own authorisation server, so a person signed in with GitHub can approve a program to act on their own workspaces: `billet ws` on their terminal, or an MCP client such as an agent's tools or a hosted assistant's connector ([ADR-039](../reference/decisions/adr-039-workspaces-for-their-owners.md)). It needs `github`, because a token acts for a person by GitHub's id for them.
+`server.edge.tokens` turns on the edge's own authorisation server, so a person signed in with GitHub can approve a program to act on their own workspaces: `billet ws` on their terminal, or an MCP client such as an agent's tools or a hosted assistant's connector ([ADR-041](../reference/decisions/adr-041-workspaces-for-their-owners.md)). It needs `github`, because a token acts for a person by GitHub's id for them.
 
 ```yaml
     tokens:

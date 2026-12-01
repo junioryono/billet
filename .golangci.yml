@@ -446,6 +446,67 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
+        # SEALING IS ONE PACKAGE, and its keys are files (#1024): it reaches nothing but
+        # the file primitives it installs and reads them through. A ledger writer is
+        # handed a sealer, never this.
+        sealing:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/sealing/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
+            - github.com/junioryono/billet/internal/sealing$
+          deny:
+            - pkg: "net"
+              desc: "internal/sealing reads and writes key files and reaches no network (#1024)."
+            - pkg: "os/exec"
+              desc: "internal/sealing reads and writes key files and runs no program (#1024)."
+
+        # THE KEYS ARE OPENED BY THE ASSEMBLY AND THE COMMANDS THAT KEEP THEM, never by
+        # a runtime package (#1024): the control plane is handed a ring by
+        # internal/app, and `billet sealing key *` and the backup, restore and check
+        # commands of internal/ops/host keep the files. A feature that seals (#1008,
+        # #1023) is added here by name. Measured at zero violations when it went in.
+        sealingconsumers:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/app/**"
+            - "!${config-path}/internal/ops/sealingops/**"
+            - "!${config-path}/internal/ops/host/check.go"
+            - "!${config-path}/internal/ops/host/localrestore.go"
+            - "!${config-path}/internal/sealing/**"
+            - "!$test"
+          deny:
+            - pkg: "github.com/junioryono/billet/internal/sealing$"
+              desc: "internal/sealing holds the keys that seal what billet keeps at rest; only internal/app, the commands that keep them and the features #1024 names import it."
+            - pkg: "github.com/junioryono/billet/internal/sealing/"
+              desc: "internal/sealing holds the keys that seal what billet keeps at rest; only internal/app, the commands that keep them and the features #1024 names import it, or anything beneath it."
+
+        # ONE SEALING, NO SECOND ONE (#1024): AES-GCM, and every other authenticated
+        # cipher the module could reach, is used only by internal/sealing, so nothing
+        # kept at rest is sealed any other way. internal/api's cursors are
+        # sealed under a key that lives as long as the process and is never kept, which
+        # is not at rest. Measured at zero violations when it went in.
+        atrestcrypto:
+          list-mode: lax
+          files:
+            - "$all"
+            - "!${config-path}/internal/sealing/**"
+            - "!${config-path}/internal/api/api.go"
+            - "!$test"
+          deny:
+            - pkg: "crypto/cipher"
+              desc: "What billet keeps sealed at rest is sealed through internal/sealing (#1024), never a second implementation."
+            - pkg: "crypto/hpke"
+              desc: "What billet keeps sealed at rest is sealed through internal/sealing (#1024), never a second implementation."
+            - pkg: "golang.org/x/crypto/chacha20poly1305"
+              desc: "What billet keeps sealed at rest is sealed through internal/sealing (#1024), never a second implementation."
+            - pkg: "golang.org/x/crypto/nacl/secretbox"
+              desc: "What billet keeps sealed at rest is sealed through internal/sealing (#1024), never a second implementation."
+
         # THE WORKLOAD FORMAT IS A FORMAT, NOT A LAYER (#526). `billet jobs export`
         # writes it from the ledger and the replay harness reads it, so whatever it
         # imported both sides would; it may use the standard library and
@@ -645,6 +706,18 @@ linters:
             - $gostd
             - golang.org/x/sys/unix$
             - github.com/junioryono/billet/internal/config$
+
+        # THE RELAY CHANNEL'S MULTIPLEXER IS A LEAF (#511). Every terminal and
+        # preview a person opens crosses it, and NEITHER END READS A STREAM, so
+        # nothing it imports may be a place a stream's bytes could be decoded,
+        # logged or decided from: the standard library and the frames' own package.
+        relaymux:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/relay/mux/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/relay$
 
         # THE IDLE POWER POLICY IS A LEAF. It writes a host's cpufreq ceiling as
         # root, so what it imports is what can reach that write: the standard
@@ -1232,6 +1305,8 @@ linters:
               desc: "The ledger is a lower layer than a node's root disks; an rbd or dmsetup call inside a transaction holds the single writer slot."
             - pkg: "github.com/junioryono/billet/internal/tokenbroker"
               desc: "The ledger is a lower layer than the token broker; a token asked for inside a transaction holds the writer slot across a network round trip."
+            - pkg: "github.com/junioryono/billet/internal/sealing"
+              desc: "The ledger never holds a sealing key: a writer is handed an alloc.Sealer, and the key files stay the identity directory's (#1024)."
             - pkg: "github.com/junioryono/billet/internal/github"
               desc: "The ledger is a lower layer than the GitHub client; a token mint inside a transaction holds the single writer slot across a network round trip."
             - pkg: "github.com/junioryono/billet/internal/scaleset"

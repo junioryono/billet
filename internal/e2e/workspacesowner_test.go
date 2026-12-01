@@ -356,6 +356,25 @@ func TestAWorkspaceIsCreatedListedAndRemovedFromTheCLIAndMCP(t *testing.T) {
 		!strings.Contains(err.Error(), "401") && !strings.Contains(strings.ToLower(err.Error()), "unauthorized") {
 		t.Errorf("a revoked token's call answered %v; want the edge's 401", err)
 	}
+
+	// LOGOUT ENDS THE COMMAND LINE'S GRANT AT THE REAL EDGE, which the command takes
+	// as ended: the edge's own answer to a revocation is one it reads as that.
+	printed, err = wsRun(t, env, "logout")
+	if err != nil || strings.Contains(printed, "could not be told") || strings.Contains(printed, "not known") {
+		t.Fatalf("ws logout: %v\n%s", err, printed)
+	}
+	standing, err := o.alloc.EdgeTokens(t.Context(), time.Now(), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range standing {
+		if standing[i].Resource == o.origin+"/api/v1" && standing[i].SubjectID == "1001" {
+			t.Errorf("the command line's grant %s still stands after logout", standing[i].ID)
+		}
+	}
+	if _, err := wsRun(t, env, "ls"); err == nil {
+		t.Error("ws ls answered after logout")
+	}
 }
 
 // mcpToken registers an MCP client, has the signed-in person approve it, and

@@ -15,7 +15,7 @@ func TestAnUncleanFilesystemIsRefusedInE2fscksWords(t *testing.T) {
 		"blkid":  "#!/bin/sh\necho TYPE=ext4\necho UUID=0f0e0d0c-0b0a-0908-0706-050403020100\n",
 		"e2fsck": "#!/bin/sh\necho 'e2fsck 1.47.2 (1-Jan-2025)'\necho 'Journal superblock is corrupt.' >&2\nexit 12\n",
 	} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
+		if err := forkSafeWriteFile(filepath.Join(bin, name), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}

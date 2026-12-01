@@ -316,6 +316,9 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 		vcpu: spec.VCPU, memory: spec.Memory, workload: spec.Workload, workspace: ws, volume: volume,
 		image: spec.Image,
 	}
+	if spec.Workspace != nil {
+		r.previews = slices.Clone(spec.Workspace.PreviewPorts)
+	}
 	p.host.instances[spec.Name] = r
 
 	return p.render(r), nil

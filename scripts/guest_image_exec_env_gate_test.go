@@ -80,7 +80,7 @@ func TestThePublicationGateRefusesAnAgentOrHelperThatIsNotThisTrees(t *testing.T
 				t.Fatal(err)
 			}
 			if tc.helper != nil {
-				if err := os.WriteFile(filepath.Join(bin, "billet-exec-env"), tc.helper, tc.mode); err != nil {
+				if err := forkSafeWriteFile(filepath.Join(bin, "billet-exec-env"), tc.helper, tc.mode); err != nil {
 					t.Fatal(err)
 				}
 			}

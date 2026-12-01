@@ -290,7 +290,7 @@ server:
   #       client_secret_env: BILLET_OIDC_SECRET
   #       required_claim: {name: groups, value: ci-readers}
   #       grant: {owners: [acme], repositories: []}
-  #   # The edge's own authorisation server and MCP endpoint (ADR-039): a person
+  #   # The edge's own authorisation server and MCP endpoint (ADR-041): a person
   #   # signed in with GitHub approves `billet ws` or an MCP client, which then acts
   #   # on that person's own workspaces. Absent, none of its routes exist. Needs
   #   # github above.

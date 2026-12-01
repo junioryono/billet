@@ -42,6 +42,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **`tools/lint` is a nested module on purpose.**
 - **`parallelshared` reports state a parallel subtest writes and its parent test owns.**
 - **`rawsql` reports SQL executed from Go rather than named in a query file.**
+- **`forksafe` reports a test that writes an executable without holding `syscall.ForkLock` (#995).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 
@@ -58,6 +59,7 @@ Measured facts for this area, dated: [references/measured-facts.md](references/m
 ## Where the tests are
 
 - `tools/lint/analyzer/parallelshared`, `tools/lint/analyzer/rawsql` and `tools/lint/suppress` carry their own testdata; `TestABareDirectiveIsReported` covers the case testdata cannot express.
+- `tools/lint/analyzer/forksafe` carries its own testdata too: `TestForkSafeFindsBareExecutableWritesAndStaysQuietOtherwise` plants every bare write it must refuse beside the locked writes it must accept.
 - `internal/state/rawsqlallowlist_test.go`: `TestTheAllowlistTableNamesEveryRawStatement`.
 - `scripts/onelinerblock_test.go`: `TestNoGoBodyIsWrittenOnOneLine`; `scripts/golangci_exclusions_test.go` pins the exclusion anchoring.
 - `internal/state/queryset_test.go`: the query-file rules.
