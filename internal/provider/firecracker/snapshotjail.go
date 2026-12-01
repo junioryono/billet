@@ -321,12 +321,11 @@ func (p *Provider) restoreInto(
 		// Metadata is this lease's, never the golden's: the data store is empty after
 		// a load, so nothing of the golden's survives into it.
 		Metadata: md,
-		// EVERY x86 LOAD ADVANCES THE GUEST'S CLOCK by the time since capture, which
-		// a golden on kvm-clock takes and one on tsc ignores (ADR-017): a fork's
-		// clock otherwise starts where its golden's stopped, and its runner's first
-		// TLS and token checks run in the past. Firecracker refuses the option on
-		// aarch64 (v1.16.1, UnsupportedClockRealtime), so an arm64 load leaves it.
-		ClockRealtime: p.goarch != "arm64",
+		// THE CLOCK IS THE BARRIER'S TO SET (#938), never the load's: clock_realtime would
+		// advance a kvm-clock golden's clock before the fork is unique, so every timer that
+		// came due fired on the golden's identity, before the barrier began. The barrier
+		// steps it once the identity, the bus and systemd are the fork's.
+		ClockRealtime: false,
 		VCPUs:         spec.VCPU,
 		MemoryMiB:     int64(spec.Memory) >> 20,
 	}); err != nil {

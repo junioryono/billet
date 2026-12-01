@@ -337,13 +337,14 @@ func ProveUnique(stream io.ReadWriter, now func() time.Time) (Identity, error) {
 // "released" at once; one still held answers "held", is written "release" and answers
 // "released". Anything else is not a fork at its hold.
 func ReleaseHeld(stream io.ReadWriter) error {
-	return ReleaseHeldIf(stream, nil)
+	return ReleaseHeldIf(stream, nil, nil)
 }
 
 // ReleaseHeldIf is ReleaseHeld that asks proceed, once the fork has said it is held and
 // before "release" is written, whether to write it: an error from proceed is answered,
-// and nothing is written. Nil proceeds.
-func ReleaseHeldIf(stream io.ReadWriter, proceed func() error) error {
+// and nothing is written. It calls wrote once the whole line is written, the first
+// moment the guest could have it. Either may be nil.
+func ReleaseHeldIf(stream io.ReadWriter, proceed func() error, wrote func()) error {
 	r := bufio.NewReader(stream)
 
 	first, err := ReadLine(r)
@@ -370,7 +371,13 @@ func ReleaseHeldIf(stream io.ReadWriter, proceed func() error) error {
 		}
 	}
 
-	if _, err := io.WriteString(stream, Release+"\n"); err != nil {
+	// A LINE WRITTEN WHOLE is one the guest could have; a part of one, or none, is not.
+	n, err := io.WriteString(stream, Release+"\n")
+	if n == len(Release)+1 && wrote != nil {
+		wrote()
+	}
+
+	if err != nil {
 		return fmt.Errorf("guesthold: write %q: %w", Release, err)
 	}
 

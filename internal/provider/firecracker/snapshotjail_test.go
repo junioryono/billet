@@ -200,13 +200,13 @@ func (h *harness) restoreExpecting(
 	return inst, vmm, err
 }
 
-// AN x86 RESTORE ADVANCES THE GUEST'S CLOCK, so a fork does not start where its
-// golden's clock stopped; an arm64 one does not ask, since Firecracker refuses the
-// option there.
-func TestARestoreAdvancesTheClockWhereFirecrackerCan(t *testing.T) {
+// A RESTORE LEAVES THE GUEST'S CLOCK TO ITS BARRIER: a load that advanced it would fire
+// every timer that came due on the golden's identity, before the fork was made unique
+// (#938), so neither machine asks the load to.
+func TestARestoreLeavesTheClockToItsBarrier(t *testing.T) {
 	t.Parallel()
 
-	for goarch, want := range map[string]bool{"amd64": true, "arm64": false} {
+	for goarch, want := range map[string]bool{"amd64": false, "arm64": false} {
 		h := newHarness(t)
 		h.p.goarch = goarch
 		publish(t, h, "gold-1", 0o444)

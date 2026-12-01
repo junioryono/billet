@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -631,7 +632,13 @@ func TestAReleaseAbandonedBeforeItsWriteIsNeverWritten(t *testing.T) {
 	defer cancel()
 
 	// THE RELEASE'S GREETING, the first held after the fork proved itself: the caller
-	// gives up then.
+	// gives up then, and the greeting stalls until the test is done, so only a release
+	// that ends with its caller returns.
+	var gaveUp atomic.Bool
+
+	stalled := make(chan struct{})
+	t.Cleanup(func() { close(stalled) })
+
 	h.hold.mu.Lock()
 	h.hold.beforeHeld = func(instance string) {
 		h.hold.mu.Lock()
@@ -639,7 +646,9 @@ func TestAReleaseAbandonedBeforeItsWriteIsNeverWritten(t *testing.T) {
 		h.hold.mu.Unlock()
 
 		if proved {
+			gaveUp.Store(true)
 			cancel()
+			<-stalled
 		}
 	}
 	h.hold.mu.Unlock()
@@ -648,8 +657,12 @@ func TestAReleaseAbandonedBeforeItsWriteIsNeverWritten(t *testing.T) {
 	h.onJailer = func(id string) { h.serveVMM(t, id) }
 	h.mu.Unlock()
 
-	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); err == nil {
-		t.Fatal("Restore abandoned at its release's greeting succeeded")
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Restore abandoned at its release's greeting = %v, want the caller's cancellation", err)
+	}
+
+	if !gaveUp.Load() {
+		t.Fatal("the caller never gave up at the release's greeting: the restore ended before it")
 	}
 
 	for _, event := range h.hold.events() {

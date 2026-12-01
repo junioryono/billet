@@ -105,34 +105,41 @@ func (p *Provider) proveUnique(ctx context.Context, instance string) (guesthold.
 // is always heard; a guest with nothing listening proves nothing and is asked again
 // until the bound, then unwound, since a fork never released runs nothing.
 //
-// ON A CONTEXT OF ITS OWN, bounded by releaseBound, once "release" may have been
-// written: the caller's ending then says nothing about whether the fork was released,
-// and unwinding a released fork would destroy a runner that may have registered. Until
+// ON A CONTEXT OF ITS OWN, bounded by releaseBound, once "release" was written whole:
+// the caller's ending then says nothing about whether the fork was released, and
+// unwinding a released fork would destroy a runner that may have registered. Until
 // then, a caller that gave up is a fork never released (errAbandoned).
 func (p *Provider) releaseHold(ctx context.Context, instance string) error {
-	// WRITTEN ONCE, the release's delivery is unknown and the caller's ending decides
-	// nothing more; before that, a caller that gave up is a fork never released.
+	// WRITTEN WHOLE ONCE, the release's delivery is unknown and the caller's ending
+	// decides nothing more; until then, a caller that gave up is a fork never released,
+	// and the dial and the greeting end with it.
 	var written atomic.Bool
 
-	proceed := func() error {
-		if !written.Load() {
-			if err := ctx.Err(); err != nil {
-				return fmt.Errorf("%w: %w", errAbandoned, err)
-			}
-		}
+	release, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
 
-		written.Store(true)
+	stop := context.AfterFunc(ctx, func() {
+		if !written.Load() {
+			cancel()
+		}
+	})
+	defer stop()
+
+	proceed := func() error {
+		if err := ctx.Err(); err != nil && !written.Load() {
+			return fmt.Errorf("%w: %w", errAbandoned, err)
+		}
 
 		return nil
 	}
 
-	if err := p.askHold(context.WithoutCancel(ctx), instance, p.releaseBound, holdExchange, func(stream io.Reader) error {
+	if err := p.askHold(release, instance, p.releaseBound, holdExchange, func(stream io.Reader) error {
 		rw, ok := stream.(io.ReadWriter)
 		if !ok {
 			return errors.New("the guest's stream cannot be written")
 		}
 
-		return guesthold.ReleaseHeldIf(rw, proceed)
+		return guesthold.ReleaseHeldIf(rw, proceed, func() { written.Store(true) })
 	}); err != nil {
 		return fmt.Errorf("firecracker: %s was restored and its agent was not released from its hold: %w",
 			instance, err)

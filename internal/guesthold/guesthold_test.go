@@ -747,7 +747,7 @@ func TestAReleaseItsCallerWithdrawsIsNeverWritten(t *testing.T) {
 	node, released := answer(t, fork)
 	withdrawn := errors.New("withdrawn")
 
-	if err := ReleaseHeldIf(node, func() error { return withdrawn }); !errors.Is(err, withdrawn) {
+	if err := ReleaseHeldIf(node, func() error { return withdrawn }, nil); !errors.Is(err, withdrawn) {
 		t.Errorf("a withdrawn release = %v, want the caller's refusal", err)
 	}
 
@@ -758,6 +758,48 @@ func TestAReleaseItsCallerWithdrawsIsNeverWritten(t *testing.T) {
 	if <-released {
 		t.Error("a withdrawn release released the guest")
 	}
+}
+
+// A RELEASE IS WRITTEN ONLY WHEN ITS WHOLE LINE IS: a write that failed having written
+// nothing, or a part, is not one the guest could have.
+func TestAReleaseIsWrittenOnlyWhole(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		accept int
+		wrote  bool
+	}{
+		"none of it": {0, false},
+		"a part":     {3, false},
+		"all of it":  {len(Release) + 1, true},
+	} {
+		var wrote bool
+
+		err := ReleaseHeldIf(&shortWriter{Reader: strings.NewReader(Held + "\n" + Released + "\n"), accept: c.accept}, nil,
+			func() { wrote = true })
+		if (err == nil) != c.wrote {
+			t.Errorf("a write of %s = %v, want it to fail only when cut short", name, err)
+		}
+
+		if wrote != c.wrote {
+			t.Errorf("a write of %s: wrote = %v, want %v", name, wrote, c.wrote)
+		}
+	}
+}
+
+// shortWriter accepts at most accept bytes of a write, and fails one it cut short.
+type shortWriter struct {
+	io.Reader
+
+	accept int
+}
+
+func (w *shortWriter) Write(p []byte) (int, error) {
+	if len(p) <= w.accept {
+		return len(p), nil
+	}
+
+	return w.accept, errors.New("short write")
 }
 
 // A FORK ALREADY RELEASED IS RELEASED: its "released" at once is the answer, and it is
