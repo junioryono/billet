@@ -135,6 +135,33 @@ type WorkspaceHost interface {
 	// anything in the guest may use it.
 	LaunchWorkspace(ctx context.Context, spec Spec, snapshot string, want SnapshotEvidence) (*Instance, error)
 
+	// DiscardWorkspace removes a destroyed workspace's storage on this host: its
+	// volume and the generations named. Called only once every VMM that could
+	// reach them is proved gone. Idempotent.
+	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
+
+	// CheckoutMayHoldData answers whether a workspace's volume may hold what a guest
+	// wrote, from any attempt on any host: false only on proof no guest was ever told it,
+	// an error for could-not-tell. A start that failed and left no instance is answered
+	// as one that started nothing only on that proof, since the plane then destroys the
+	// workspace and discards the volume; a launch whose answer was lost after its guest
+	// ran, and whose VMM then ended, leaves nothing else that remembers it (#976).
+	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
+}
+
+// WorkspaceSuspender is a WorkspaceHost that also suspends and resumes a workspace,
+// takes views of its checkout and forks one: what a node says it can do with its
+// `suspends` capability (nodeapi.VersionWorkspaceSuspends), computed from this
+// interface and nothing else, so a backend without it is never sent one and a
+// workspace on it can never be stranded by a suspend or a fork it cannot do (#1070).
+//
+// A RESUME IS A RESTORE, and a restored fork runs nothing of a lease until it is proved
+// unique and released (#938): RestoredReleased is how a node asked again for a resume
+// finds out whether the one it started finished, never from the VMM running alone. It
+// is part of this interface so no backend can suspend without answering it.
+type WorkspaceSuspender interface {
+	WorkspaceHost
+
 	// SuspendWorkspace captures one generation of a running workspace behind the
 	// guest's barrier, records it durably, and only then stops the VMM, keeping
 	// its disks. It answers the generation's evidence and how far the stop got;
@@ -164,18 +191,10 @@ type WorkspaceHost interface {
 	// published.
 	ForkCheckout(ctx context.Context, instance string, from CheckoutView, branch string) error
 
-	// DiscardWorkspace removes a destroyed workspace's storage on this host: its
-	// volume and the generations named. Called only once every VMM that could
-	// reach them is proved gone. Idempotent.
-	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
-
-	// CheckoutMayHoldData answers whether a workspace's volume may hold what a guest
-	// wrote, from any attempt on any host: false only on proof no guest was ever told it,
-	// an error for could-not-tell. A start that failed and left no instance is answered
-	// as one that started nothing only on that proof, since the plane then destroys the
-	// workspace and discards the volume; a launch whose answer was lost after its guest
-	// ran, and whose VMM then ended, leaves nothing else that remembers it (#976).
-	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
+	// RestoredReleased reports whether instance, a VMM this backend restored for a
+	// resume, was proved unique and released from its hold: false while it is still
+	// proving, or was never released; an error for could-not-tell.
+	RestoredReleased(ctx context.Context, instance string) (bool, error)
 }
 
 // CheckJobOnly refuses a spec that is not a job, for a backend that runs nothing

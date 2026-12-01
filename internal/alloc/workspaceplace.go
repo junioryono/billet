@@ -23,9 +23,10 @@ const WorkspaceWireVersion = 59
 
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {
-	runs   bool
-	builds bool
-	store  string
+	runs     bool
+	builds   bool
+	store    string
+	suspends bool
 }
 
 // readWorkspaceCaps reads every placeable host's workspace capability.
@@ -39,10 +40,29 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 	for _, row := range rows {
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
+			suspends: row.SuspendsWorkspaces == 1,
 		}
 	}
 
 	return out, nil
+}
+
+// hostSuspends refuses unless node is a host in contact that said it suspends a
+// workspace, takes views and forks one (#1070), read in the caller's transaction: a
+// host that did not, or that cannot be read, is never given a suspend, a view or a
+// fork, which would leave a generation, a view or a compute nothing can discard.
+func hostSuspends(ctx context.Context, tx querier, node, what string) error {
+	caps, err := readWorkspaceCaps(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	if c, ok := caps[node]; !ok || !c.suspends {
+		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
+			what)
+	}
+
+	return nil
 }
 
 // workspaceShape is the synthetic tier a workspace compute is placed as: its shape,

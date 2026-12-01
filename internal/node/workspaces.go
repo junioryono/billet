@@ -196,6 +196,27 @@ func (r *Runner) alreadyStarted(ctx context.Context, name string) (bool, error) 
 	}
 }
 
+// resumeStarted reports whether a resume asked again finds the fork it started
+// released: running and released is started; absent is not; running and not yet
+// released, or not running, is neither, and the resume is asked again.
+func (r *Runner) resumeStarted(ctx context.Context, host provider.WorkspaceSuspender, name string) (bool, error) {
+	started, err := r.alreadyStarted(ctx, name)
+	if err != nil || !started {
+		return false, err
+	}
+
+	released, err := host.RestoredReleased(ctx, name)
+
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("ask whether %s was released: %w", name, err)
+	case !released:
+		return false, fmt.Errorf("%s runs and is not yet proved unique and released", name)
+	default:
+		return true, nil
+	}
+}
+
 // answerFailedStart says what a failed start of a workspace proves, once the provider
 // positively finds no instance of it: nothing started only when its checkout proves no
 // guest was ever given it, and stopped (its compute gone, its checkout kept) when one
@@ -494,6 +515,18 @@ func (r *Runner) workspaceLaunch(
 		}
 	}
 
+	// A FORK ONLY WHERE ITS COPY CAN BE MADE, refused before anything is restored: a
+	// backend that cannot fork would restore a VMM that is never a workspace (#1070).
+	var copier provider.WorkspaceSuspender
+
+	if kind == nodeapi.CommandWorkspaceFork {
+		if copier, err = capability[provider.WorkspaceSuspender](r.provider, "fork a workspace"); err != nil {
+			out.NothingStarted, out.NotAttempted = !started, !started
+
+			return err
+		}
+	}
+
 	if cmd.Golden == nil {
 		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
@@ -536,7 +569,7 @@ func (r *Runner) workspaceLaunch(
 		return errors.New("a fork names its view, the view's snapshot and its branch")
 	}
 
-	return host.ForkCheckout(ctx, name,
+	return copier.ForkCheckout(ctx, name,
 		provider.CheckoutView{ID: cmd.View, Workspace: cmd.ViewWorkspace, Snap: cmd.ViewSnap}, cmd.Branch)
 }
 
@@ -548,12 +581,22 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 		return err
 	}
 
-	if started, err := r.alreadyStarted(ctx, name); err != nil || started {
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "resume a workspace")
+	if err != nil {
+		// NO GENERATION EVER RAN ON A BACKEND THAT CANNOT RESUME ONE.
+		out.NothingStarted, out.NotAttempted = true, true
+
 		return err
 	}
 
-	host, err := r.workspaceHost(ctx)
-	if err != nil {
+	// A RESUME ASKED AGAIN IS STARTED ONLY ONCE ITS FORK WAS RELEASED, never because its
+	// VMM runs: a restored fork runs before it is proved unique, and one that is never
+	// proved is never released (#938).
+	if started, err := r.resumeStarted(ctx, host, name); err != nil || started {
+		return err
+	}
+
+	if err := host.WorkspaceReady(ctx); err != nil {
 		out.NothingStarted, out.NotAttempted = true, true
 
 		return err
@@ -587,7 +630,7 @@ func (r *Runner) workspaceResume(ctx context.Context, cmd nodeapi.WorkspaceComma
 }
 
 func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
-	host, err := capability[provider.WorkspaceHost](r.provider, "suspend a workspace")
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "suspend a workspace")
 	if err != nil {
 		return err
 	}
@@ -620,7 +663,7 @@ func (r *Runner) workspaceSuspend(ctx context.Context, cmd nodeapi.WorkspaceComm
 }
 
 func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand, out *nodeapi.WorkspaceResult) error {
-	host, err := capability[provider.WorkspaceHost](r.provider, "take a view of a workspace")
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "take a view of a workspace")
 	if err != nil {
 		return err
 	}
@@ -641,7 +684,7 @@ func (r *Runner) workspaceView(ctx context.Context, cmd nodeapi.WorkspaceCommand
 }
 
 func (r *Runner) workspaceReleaseView(ctx context.Context, cmd nodeapi.WorkspaceCommand) error {
-	host, err := capability[provider.WorkspaceHost](r.provider, "release a view")
+	host, err := capability[provider.WorkspaceSuspender](r.provider, "release a view")
 	if err != nil {
 		return err
 	}

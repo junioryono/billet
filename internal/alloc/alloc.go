@@ -2290,6 +2290,10 @@ type NodeRegistration struct {
 	RunsWorkspaces bool
 	BuildsGoldens  bool
 	GoldenStore    string
+	// SuspendsWorkspaces is what the node said about suspending a workspace, taking a
+	// view of one and forking one (nodeapi.VersionWorkspaceSuspends): a suspend, a fork or
+	// a resume is placed only on a host that said it.
+	SuspendsWorkspaces bool
 }
 
 // droppedArchitectures is what a non-empty report leaves out of the recorded list,
@@ -2828,7 +2832,7 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		// is held to it at once, and every one says it again.
 		if err := q.RecordNodeWorkspaceCapability(ctx, ledgerdb.RecordNodeWorkspaceCapabilityParams{
 			Name: name, RunsWorkspaces: boolInt(reg.RunsWorkspaces), BuildsGoldens: boolInt(reg.BuildsGoldens),
-			GoldenStore: strings.TrimSpace(reg.GoldenStore),
+			GoldenStore: strings.TrimSpace(reg.GoldenStore), SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
 		}

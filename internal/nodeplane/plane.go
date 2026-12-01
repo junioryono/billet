@@ -1544,6 +1544,7 @@ func (p *Plane) register(
 		// node the plane will never send one.
 		capability := negotiatedWorkspaces(req.Workspaces, negotiated)
 		reg.RunsWorkspaces, reg.BuildsGoldens, reg.GoldenStore = capability.Runs, capability.Builds, capability.Store
+		reg.SuspendsWorkspaces = capability.Suspends
 
 		var err error
 

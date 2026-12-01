@@ -229,5 +229,13 @@ func negotiatedWorkspaces(capability *nodeapi.WorkspaceCapability, negotiated in
 		return nodeapi.WorkspaceCapability{}
 	}
 
-	return *capability
+	out := *capability
+
+	// SUSPENDING ONLY AT THE WIRE THAT SAYS IT (VersionWorkspaceSuspends): below it, a
+	// node is taken to suspend nothing.
+	if negotiated < nodeapi.VersionWorkspaceSuspends {
+		out.Suspends = false
+	}
+
+	return out
 }
