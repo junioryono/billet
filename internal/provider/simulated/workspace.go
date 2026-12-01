@@ -562,6 +562,20 @@ func (p *Provider) ForkCheckout(ctx context.Context, instance string, from provi
 	return nil
 }
 
+// CheckoutMayHoldData answers whether a launch ever made the volume, which is when a
+// guest is given it here; another deployment's is could-not-tell.
+func (p *Provider) CheckoutMayHoldData(_ context.Context, volume string) (bool, error) {
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	v, ok := p.host.volumes[volume]
+	if ok && v.owner != p.owner {
+		return false, fmt.Errorf("simulated: volume %s belongs to another deployment", volume)
+	}
+
+	return ok, nil
+}
+
 // DiscardWorkspace removes a destroyed workspace's volume and generations.
 func (p *Provider) DiscardWorkspace(_ context.Context, _, volume string, generations []string) error {
 	p.host.mu.Lock()

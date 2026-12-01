@@ -205,7 +205,7 @@ func (c *Client) MapWorkspaceVolume(ctx context.Context, name, deployment string
 		return "", err
 	}
 
-	mapped, err := c.kernelMappings(name)
+	mapped, err := c.mappingsOfThisImage(ctx, handle, name)
 	if err != nil {
 		return "", err
 	}
@@ -267,10 +267,37 @@ func (c *Client) workspaceVolumeWatchedOnlyBy(ctx context.Context, handle string
 }
 
 // kernelMapping is one of this host's kernel mappings of an image's head: its device
-// id (/dev/rbd<id>) and the id of the kernel client that holds it.
+// id (/dev/rbd<id>), the id of the kernel client that holds it, and the image's own
+// id as the kernel recorded it at the map.
 type kernelMapping struct {
-	id     string
-	client int64
+	id      string
+	client  int64
+	imageID string
+}
+
+// mappingsOfThisImage reads this host's mappings of name and refuses any that is not
+// of the image handle names now, by the image's immutable id: the kernel keeps the
+// name an image was mapped under through a rename, so a mapping of a renamed image and
+// one of a new image given its name read the same but for the id.
+func (c *Client) mappingsOfThisImage(ctx context.Context, handle, name string) ([]kernelMapping, error) {
+	info, err := c.originInfo(ctx, handle)
+	if err != nil {
+		return nil, err
+	}
+
+	mapped, err := c.kernelMappings(name)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, m := range mapped {
+		if m.imageID != info.ID {
+			return nil, fmt.Errorf("ceph: rbd device %s is mapped from an image named %s whose id is %s, and %s is "+
+				"now %s, so it is not this volume's mapping", m.id, handle, bounded(m.imageID), handle, info.ID)
+		}
+	}
+
+	return mapped, nil
 }
 
 // kernelMappings reads this host's kernel mappings of name's head in the cache pool's
@@ -311,7 +338,7 @@ func (c *Client) kernelMappings(name string) ([]kernelMapping, error) {
 		attrs := map[string]string{}
 		gone := false
 
-		for _, attr := range []string{"pool", "pool_ns", "name", "current_snap", "client_id"} {
+		for _, attr := range []string{"pool", "pool_ns", "name", "current_snap", "client_id", "image_id"} {
 			raw, err := read(filepath.Join(device, attr))
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
 				if _, statErr := os.Stat(device); errors.Is(statErr, os.ErrNotExist) {
@@ -338,7 +365,7 @@ func (c *Client) kernelMappings(name string) ([]kernelMapping, error) {
 			return nil, fmt.Errorf("ceph: the kernel names no client for rbd device %s", bounded(e.Name()))
 		}
 
-		found = append(found, kernelMapping{id: e.Name(), client: client})
+		found = append(found, kernelMapping{id: e.Name(), client: client, imageID: attrs["image_id"]})
 	}
 
 	return found, nil
@@ -359,16 +386,20 @@ func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name, deployment stri
 	// for the claim's reason.
 	owner, err := c.workspaceOwner(ctx, handle)
 
+	var mapped []kernelMapping
+
 	switch {
 	case errors.Is(err, ErrNoSuchGolden):
+		mapped, err = c.kernelMappings(name)
 	case err != nil:
 		return err
 	case owner != "" && owner != deployment:
 		return fmt.Errorf("ceph: %s is labelled for deployment %s, not %s, so this deployment does not unmap it",
 			handle, bounded(owner), bounded(deployment))
+	default:
+		mapped, err = c.mappingsOfThisImage(ctx, handle, name)
 	}
 
-	mapped, err := c.kernelMappings(name)
 	if err != nil {
 		return err
 	}

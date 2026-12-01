@@ -2,6 +2,7 @@ package firecracker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -1303,36 +1304,54 @@ func TestAJailNoVMMEverStartedInIsTornDown(t *testing.T) {
 	}
 }
 
-// A FAILED LAUNCH OF A CHECKOUT EVER ATTACHED SAYS ITS CHECKOUT MAY HOLD DATA, whatever
-// is left on the host: a launch whose answer was lost and whose VMM then stopped is
-// torn down by the next ask, and nothing on the host remembers the guest ran with it.
-// One never attached, and proved so, says nothing of the kind; one that cannot be read
-// says it too.
-func TestAFailedLaunchOfACheckoutEverAttachedSaysItMayHoldData(t *testing.T) {
+// A CHECKOUT EVER ATTACHED MAY HOLD DATA, whatever is left on the host: its volume is
+// marked before the VMM is asked to open it, so a fork torn down after its answer was
+// lost is still known by the volume. One never attached says it holds nothing, and one
+// whose mark cannot be read, or a name that is not a workspace's, answers an error.
+func TestACheckoutEverAttachedMayHoldData(t *testing.T) {
 	t.Parallel()
 
-	t.Run("attached, then stopped", func(t *testing.T) {
+	t.Run("attached, then torn down", func(t *testing.T) {
 		t.Parallel()
 
 		h, _ := checkoutHarness(t)
 		want := publishWorkspaceGolden(t, h)
 
-		vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
-		if err != nil {
+		var markedAtPatch, patched bool
+
+		h.mu.Lock()
+		h.onJailer = func(id string) {
+			vmm := h.serveVMM(t, id)
+
+			vmm.mu.Lock()
+			vmm.onPatch = func() {
+				h.disk.mu.Lock()
+				defer h.disk.mu.Unlock()
+
+				// THE FIRST PATCH OF A DRIVE, the checkout's, FINDS IT MARKED ALREADY; onPatch
+				// runs holding the VMM's lock, after the request was recorded.
+				if last := vmm.puts[len(vmm.puts)-1]; !patched && strings.HasPrefix(last.path, "/drives/") {
+					patched, markedAtPatch = true, h.disk.attached
+				}
+			}
+			vmm.mu.Unlock()
+		}
+		h.mu.Unlock()
+
+		if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err != nil {
 			t.Fatalf("LaunchWorkspace: %v", err)
 		}
 
-		if calls := h.disk.calledVolumes(); !slices.ContainsFunc(calls, func(c string) bool {
-			return strings.HasPrefix(c, "mark ")
-		}) {
-			t.Fatalf("the checkout was attached without its mark: %q", calls)
+		if !patched || !markedAtPatch {
+			t.Fatalf("the VMM was asked to open the checkout (%t) before it was marked attached", patched)
 		}
 
-		vmm.stop()
+		if _, err := h.p.Destroy(t.Context(), theInstance); err != nil {
+			t.Fatalf("Destroy: %v", err)
+		}
 
-		_, err = h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want)
-		if !errors.Is(err, provider.ErrCheckoutMayHoldData) {
-			t.Fatalf("the re-ask that tore down an attached fork = %v, want ErrCheckoutMayHoldData", err)
+		if held, err := h.p.CheckoutMayHoldData(t.Context(), theCheckout); err != nil || !held {
+			t.Fatalf("a checkout attached and then torn down may hold data %t (%v), want true", held, err)
 		}
 	})
 
@@ -1346,9 +1365,12 @@ func TestAFailedLaunchOfACheckoutEverAttachedSaysItMayHoldData(t *testing.T) {
 		h.disk.claimErr = errors.New("ceph: the pool did not answer")
 		h.disk.mu.Unlock()
 
-		_, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
-		if err == nil || errors.Is(err, provider.ErrCheckoutMayHoldData) {
-			t.Fatalf("a launch whose checkout was never attached = %v, want an error that does not say so", err)
+		if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err == nil {
+			t.Fatal("a launch whose claim failed succeeded")
+		}
+
+		if held, err := h.p.CheckoutMayHoldData(t.Context(), theCheckout); err != nil || held {
+			t.Fatalf("a checkout never attached may hold data %t (%v), want false", held, err)
 		}
 	})
 
@@ -1356,15 +1378,48 @@ func TestAFailedLaunchOfACheckoutEverAttachedSaysItMayHoldData(t *testing.T) {
 		t.Parallel()
 
 		h, _ := checkoutHarness(t)
-		want := publishWorkspaceGolden(t, h)
 
 		h.disk.mu.Lock()
-		h.disk.claimErr = errors.New("ceph: the pool did not answer")
 		h.disk.attachedErr = errors.New("ceph: the metadata did not answer")
 		h.disk.mu.Unlock()
 
-		if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); !errors.Is(err, provider.ErrCheckoutMayHoldData) {
-			t.Fatalf("a failed launch whose mark could not be read = %v, want ErrCheckoutMayHoldData", err)
+		if _, err := h.p.CheckoutMayHoldData(t.Context(), theCheckout); err == nil {
+			t.Fatal("a mark that could not be read was answered")
+		}
+
+		if _, err := h.p.CheckoutMayHoldData(t.Context(), "golden-"+theWorkspaceID); err == nil {
+			t.Fatal("a volume that is not a workspace's was answered for")
 		}
 	})
+}
+
+// A CHECKOUT WHOSE MARK FAILED IS NEVER ASKED OF THE VMM, nor its size told the guest:
+// unmarked, a guest's writes to it would be invisible to every later question.
+func TestACheckoutWhoseMarkFailedIsNeverAttached(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	h.disk.mu.Lock()
+	h.disk.markErr = errors.New("ceph: the metadata write did not answer")
+	h.disk.mu.Unlock()
+
+	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	if err == nil {
+		t.Fatal("a launch whose mark failed succeeded")
+	}
+
+	vmm.mu.Lock()
+	defer vmm.mu.Unlock()
+
+	for _, put := range vmm.puts {
+		if strings.HasPrefix(put.path, "/drives/") {
+			t.Errorf("the VMM was asked %s %s after the mark failed", put.method, put.path)
+		}
+
+		if body, err := json.Marshal(put.body); err != nil || strings.Contains(string(body), checkoutBytesKey) {
+			t.Errorf("the guest was told the checkout's size after the mark failed: %s %s", put.method, put.path)
+		}
+	}
 }

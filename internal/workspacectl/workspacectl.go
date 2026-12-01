@@ -604,6 +604,15 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		defer cancel()
 
 		return false, c.alloc.MarkComputeUnattempted(recordCtx, cmp.ID, epoch)
+	case res.Workspace.Stopped:
+		// NO VMM, AND A CHECKOUT THAT MAY HOLD A GUEST'S WRITES (#976): a start whose
+		// answer was lost after its guest ran, and whose VMM then ended. The compute is
+		// gone on the node's proof, and the workspace goes to recovery, its checkout
+		// kept, rather than destroyed as one that never ran.
+		c.log.Warn("a start left no VMM and a checkout that may hold a guest's writes; the workspace needs "+
+			"recovery", "compute", cmp.ID, "node", cmp.Node, "reason", res.Error)
+
+		return false, c.alloc.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
 	case res.Workspace.NothingStarted:
 		// A HOST THAT NO LONGER HOLDS THE GOLDEN is recorded so, in the transaction that
 		// refuses the start, so that no later create of an unshared golden is placed

@@ -41,6 +41,9 @@ type scriptedWire struct {
 	incarnation string
 	// goldenAbsent answers every launch as a host that no longer holds the golden.
 	goldenAbsent bool
+	// launchStopped answers every launch as one that left no VMM and a checkout that
+	// may hold a guest's writes.
+	launchStopped bool
 	// badSuspend answers every suspend stopped, with evidence naming another generation.
 	badSuspend bool
 	// shareFails and fetchFails answer every share and every fetch with a failure.
@@ -81,6 +84,11 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeap
 	if (w.loseResume && kind == nodeapi.CommandWorkspaceResume) ||
 		(w.loseLaunch && kind == nodeapi.CommandWorkspaceLaunch) {
 		return nodeapi.CommandResult{}, "", context.DeadlineExceeded
+	}
+
+	if w.launchStopped && kind == nodeapi.CommandWorkspaceLaunch {
+		return nodeapi.CommandResult{Error: "the fork was not executing, and was torn down, its checkout kept",
+			Workspace: &nodeapi.WorkspaceResult{Stopped: true}}, incarnation, nil
 	}
 
 	if w.goldenAbsent && kind == nodeapi.CommandWorkspaceLaunch {
@@ -893,5 +901,62 @@ func TestAResumeTheConfigurationNoLongerAllowsWaitsWithItsGenerationEligible(t *
 
 	if n := wire.count(nodeapi.CommandWorkspaceResume); n != 1 {
 		t.Errorf("once the configuration covered the workspace again the resume was sent %d times, want once", n)
+	}
+}
+
+// A START WHOSE ANSWER WAS LOST, AND WHICH THEN LEFT NO VMM AND A CHECKOUT THAT MAY HOLD
+// A GUEST'S WRITES, IS RECOVERED BY A PERSON, NEVER DESTROYED (#976): its compute is
+// gone on the node's proof, the workspace needs recovery, and no discard of its
+// checkout is ever sent.
+func TestAStartThatLeftACheckoutWithDataGoesToRecoveryNeverDestroyed(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+
+	// A RUNNING WORKSPACE PUBLISHES A GOLDEN AND FINGERPRINTS THE HOST.
+	running := runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "kept", GoldenID: running.GoldenID,
+		By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass whose launch answer was lost reported: %v", err)
+	}
+
+	wire.mu.Lock()
+	wire.loseLaunch, wire.launchStopped = false, true
+	wire.mu.Unlock()
+
+	for range 4 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	got, err := a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+
+	if got.State != workspace.StateNeedsRecovery {
+		t.Errorf("the workspace is %s, want needs_recovery", got.State)
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, ws.CurrentCompute); err != nil || c.Phase != workspace.PhaseGone {
+		t.Errorf("its compute is %s (%v), want gone", c.Phase, err)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDiscard); n != 0 {
+		t.Errorf("the checkout of a workspace that may hold data was discarded %d times", n)
 	}
 }

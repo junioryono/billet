@@ -74,3 +74,59 @@ func TestALaunchAskedAgainIsTheSameInstanceWhateverItsGoldenBecame(t *testing.T)
 		t.Fatal("a new launch on a host not ready, of a golden it no longer holds, succeeded")
 	}
 }
+
+// A CHECKOUT A LAUNCH GAVE A GUEST MAY HOLD DATA, past a restart that took its instance
+// and a golden removed since (#976): the node then answers a failed start stopped,
+// never nothing started, so the plane keeps the volume. One never given a guest holds
+// nothing, and another deployment's is could-not-tell.
+func TestACheckoutALaunchGaveAGuestMayHoldDataPastARestart(t *testing.T) {
+	t.Parallel()
+
+	p, _ := newProvider(t)
+	host := p.host
+	ctx := t.Context()
+	volume := "workspace-" + strings.Repeat("c", 32)
+
+	if held, err := p.CheckoutMayHoldData(ctx, volume); err != nil || held {
+		t.Fatalf("a checkout no launch made may hold data %t (%v), want false", held, err)
+	}
+
+	builder := provider.InstanceName(strings.Repeat("a", 32))
+	if _, err := p.Launch(ctx, provider.Spec{
+		Name: builder, Image: "img", VCPU: 2, Memory: config.GiB, Trust: provider.TrustTrusted,
+		Workload: provider.WorkloadGoldenBuild,
+	}); err != nil {
+		t.Fatalf("Launch the builder: %v", err)
+	}
+
+	ev, err := p.Capture(ctx, builder, "gold-1", "acme/web")
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+
+	if _, err := p.LaunchWorkspace(ctx, provider.Spec{
+		Name: provider.InstanceName(strings.Repeat("b", 32)), Image: "img", VCPU: 2, Memory: config.GiB,
+		Trust: provider.TrustTrusted, Workload: provider.WorkloadWorkspace,
+		Workspace: &provider.WorkspaceSpec{WorkspaceID: strings.Repeat("c", 32), Volume: volume},
+	}, "gold-1", ev); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	host.Restart()
+
+	if err := p.RemoveGolden(ctx, "gold-1", ev); err != nil {
+		t.Fatalf("RemoveGolden: %v", err)
+	}
+
+	if held, err := p.CheckoutMayHoldData(ctx, volume); err != nil || !held {
+		t.Fatalf("a checkout a launch gave a guest may hold data %t (%v) after a restart, want true", held, err)
+	}
+
+	host.mu.Lock()
+	host.volumes[volume].owner = "another"
+	host.mu.Unlock()
+
+	if _, err := p.CheckoutMayHoldData(ctx, volume); err == nil {
+		t.Error("another deployment's volume was answered for")
+	}
+}

@@ -181,7 +181,9 @@ type GoldenDisk struct {
 // an outcome read out of prose is how a reworded error releases capacity a VMM is
 // still using.
 type WorkspaceResult struct {
-	// Stopped says a destroy or a suspend proved the VMM gone (provider.TeardownStopped).
+	// Stopped says a destroy or a suspend proved the VMM gone (provider.TeardownStopped),
+	// or a failed workspace start proved it left no instance while its checkout may hold
+	// a guest's writes (provider.WorkspaceHost.CheckoutMayHoldData, #976).
 	// Absent, a stop was only requested and the compute stays charged.
 	Stopped bool `json:"stopped,omitempty"`
 	// NothingStarted says a failed launch, resume or fork proved no VMM exists for

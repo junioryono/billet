@@ -179,6 +179,40 @@ func (r *Runner) alreadyStarted(ctx context.Context, name string) (bool, error) 
 	}
 }
 
+// answerFailedStart says what a failed start of a workspace proves, once the provider
+// positively finds no instance of it: nothing started only when its checkout proves no
+// guest was ever given it, and stopped (its compute gone, its checkout kept) when one
+// may have been. A CHECKOUT THAT MAY HOLD WHAT A GUEST WROTE IS NEVER NOTHING STARTED,
+// whatever is absent now: the plane destroys a creating workspace whose start started
+// nothing, and discards its checkout with it, while a compute proved gone leaves the
+// workspace for a person to recover. Anything unread answers neither, and the start is
+// asked again.
+func (r *Runner) answerFailedStart(ctx context.Context, host provider.WorkspaceHost, name, volume string,
+	out *nodeapi.WorkspaceResult,
+) {
+	if !r.nothingStarted(ctx, name) {
+		return
+	}
+
+	if volume == "" {
+		out.NothingStarted = true
+
+		return
+	}
+
+	held, err := host.CheckoutMayHoldData(ctx, volume)
+
+	switch {
+	case err != nil:
+		r.log.Warn("a failed start left no instance, and whether its checkout holds a guest's writes "+
+			"could not be read", "instance", name, "error", err)
+	case held:
+		out.Stopped = true
+	default:
+		out.NothingStarted = true
+	}
+}
+
 // nothingStarted asks the provider whether a start that failed left an instance,
 // and reports true only when it positively did not: a failed start does not prove
 // nothing started (Provider.Find).
@@ -429,6 +463,7 @@ func (r *Runner) workspaceLaunch(
 
 	host, err := capability[provider.WorkspaceHost](r.provider, "run a workspace")
 	if err != nil {
+		// NO WORKSPACE EVER RAN ON A BACKEND THAT CANNOT RUN ONE, so absence is enough.
 		out.NothingStarted = !started
 
 		return err
@@ -443,7 +478,7 @@ func (r *Runner) workspaceLaunch(
 	}
 
 	if cmd.Golden == nil {
-		out.NothingStarted = !started
+		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
 		return errors.New("a workspace starts from a golden, and the command names none")
 	}
@@ -459,7 +494,7 @@ func (r *Runner) workspaceLaunch(
 	// attached runs, and is no workspace until it is (#976).
 	spec, err := workspaceSpec(name, cmd)
 	if err != nil {
-		out.NothingStarted = !started
+		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
 		return err
 	}
@@ -467,10 +502,7 @@ func (r *Runner) workspaceLaunch(
 	if _, err := host.LaunchWorkspace(ctx, spec, cmd.Snapshot,
 		providerSnapshotEvidence(*cmd.Golden)); err != nil {
 		out.Absent = errors.Is(err, provider.ErrGoldenAbsent)
-		// A CHECKOUT THAT MAY HOLD WHAT A GUEST WROTE IS NEVER NOTHING STARTED, whatever is
-		// absent now: the plane destroys a creating workspace whose start started nothing,
-		// and discards its checkout with it.
-		out.NothingStarted = !errors.Is(err, provider.ErrCheckoutMayHoldData) && r.nothingStarted(ctx, name)
+		r.answerFailedStart(ctx, host, name, cmd.Volume, out)
 
 		return fmt.Errorf("start workspace %s: %w", cmd.Workspace, err)
 	}

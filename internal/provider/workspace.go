@@ -105,11 +105,6 @@ type CheckoutView struct {
 }
 
 var (
-	// ErrCheckoutMayHoldData marks a failed workspace launch whose checkout may hold
-	// what a guest wrote, from this attempt or an earlier one whose answer was lost:
-	// whatever is absent now, a caller never answers such a launch as one that started
-	// nothing, which would destroy the workspace and discard the checkout.
-	ErrCheckoutMayHoldData = errors.New("the workspace's checkout may hold what its guest wrote")
 	// ErrWorkspaceNotReady is a host that cannot start a workspace now, and
 	// says why: a missing network namespace or restore barrier refuses the launch
 	// (ADR-017, "missing or unproved enforcement refuses the launch").
@@ -173,6 +168,14 @@ type WorkspaceHost interface {
 	// volume and the generations named. Called only once every VMM that could
 	// reach them is proved gone. Idempotent.
 	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
+
+	// CheckoutMayHoldData answers whether a workspace's volume may hold what a guest
+	// wrote, from any attempt on any host: false only on proof no VMM was ever given it,
+	// an error for could-not-tell. A start that failed and left no instance is answered
+	// as one that started nothing only on that proof, since the plane then destroys the
+	// workspace and discards the volume; a launch whose answer was lost after its guest
+	// ran, and whose VMM then ended, leaves nothing else that remembers it (#976).
+	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
 }
 
 // CheckJobOnly refuses a spec that is not a job, for a backend that runs nothing

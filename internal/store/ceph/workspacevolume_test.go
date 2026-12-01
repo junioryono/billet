@@ -48,6 +48,8 @@ type wsFake struct {
 	created  string // the size the create asked for
 	// stuck is an unmap the kernel answers and does not carry out.
 	stuck bool
+	// imageID is the volume's immutable id, which a map records in the kernel's table.
+	imageID string
 }
 
 func newWSFake(t *testing.T) *wsFake {
@@ -58,13 +60,18 @@ func newWSFake(t *testing.T) *wsFake {
 		t.Fatal(err)
 	}
 
-	return &wsFake{t: t, sysfs: sysfs, next: 7}
+	return &wsFake{t: t, sysfs: sysfs, next: 7, imageID: "5f1e2d3c4b5a"}
 }
 
 var errWSTimeout = errors.New("rbd: (110) Connection timed out")
 
 // mapDevice records a kernel mapping of name as device id, as the kernel would.
 func (f *wsFake) mapDevice(id, name string) {
+	f.mapDeviceOf(id, name, f.imageID)
+}
+
+// mapDeviceOf records a kernel mapping of name as device id, of the image imageID.
+func (f *wsFake) mapDeviceOf(id, name, imageID string) {
 	dir := filepath.Join(f.sysfs, "bus", "rbd", "devices", id)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		f.t.Errorf("record the mapping %s: %v", id, err)
@@ -72,7 +79,7 @@ func (f *wsFake) mapDevice(id, name string) {
 
 	for attr, value := range map[string]string{
 		"pool": "billet-cache", "pool_ns": "", "name": name, "current_snap": "-",
-		"client_id": fmt.Sprintf("client%d", testKernelClient),
+		"client_id": fmt.Sprintf("client%d", testKernelClient), "image_id": imageID,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, attr), []byte(value+"\n"), 0o644); err != nil {
 			f.t.Errorf("record the mapping %s's %s: %v", id, attr, err)
@@ -156,6 +163,12 @@ func (f *wsFake) run(_ context.Context, _ string, args []string) ([]byte, error)
 		}
 
 		return nil, nil
+	case words[0] == "info":
+		if !f.exists || !f.opens {
+			return nil, enoent
+		}
+
+		return fmt.Appendf(nil, `{"id":%q,"size":34359738368}`, f.imageID), nil
 	case words[0] == "ls":
 		if f.exists {
 			return fmt.Appendf(nil, `[%q]`, testWorkspaceVolume), nil
@@ -576,5 +589,32 @@ func TestAWorkspaceVolumesAttachmentIsMarkedOnTheVolume(t *testing.T) {
 	unread.exists, unread.opens, unread.failVerb = true, true, "image-meta"
 	if _, err := wsClient(t, unread).WorkspaceVolumeAttached(t.Context(), testWorkspaceVolume, "dep-1"); err == nil {
 		t.Error("a volume whose metadata would not read was answered as never attached")
+	}
+}
+
+// A MAPPING OF ANOTHER IMAGE GIVEN THE VOLUME'S NAME IS NEVER THE VOLUME'S: the kernel
+// keeps the name an image was mapped under through a rename, so the map and the unmap
+// judge a mapping by the image's immutable id, and refuse one that is not this image's.
+func TestAMappingOfAnotherImageOfTheVolumesNameIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newWSFake(t)
+	f.exists, f.opens, f.label = true, true, "dep-1"
+	f.mapDeviceOf("3", testWorkspaceVolume, "0ld1mage")
+	c := wsClient(t, f)
+
+	if device, err := c.MapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1"); err == nil ||
+		!strings.Contains(err.Error(), "not this volume's mapping") {
+		t.Errorf("a map beside another image's mapping of the name = %q, %v; want it refused", device, err)
+	}
+
+	if err := c.UnmapWorkspaceVolume(t.Context(), testWorkspaceVolume, "dep-1"); err == nil ||
+		!strings.Contains(err.Error(), "not this volume's mapping") {
+		t.Errorf("an unmap beside another image's mapping of the name = %v, want it refused", err)
+	}
+
+	if len(f.mappedHere()) != 1 || f.ran("device") {
+		t.Errorf("the other image's mapping was touched: %v mapped, device commands run %t", f.mappedHere(),
+			f.ran("device"))
 	}
 }
