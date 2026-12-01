@@ -1,8 +1,4 @@
 {
-  "WorkspaceCapability.browsers": {
-    "store": "WorkspaceCapability.store",
-    "browsers": true
-  },
   "WorkspaceCapability.builds": {
     "builds": true,
     "store": "WorkspaceCapability.store"

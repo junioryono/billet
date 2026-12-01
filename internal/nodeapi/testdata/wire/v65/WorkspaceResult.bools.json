@@ -34,14 +34,7 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   },
   "WorkspaceResult.absent": {
     "absent": true,
@@ -78,14 +71,7 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   },
   "WorkspaceResult.disks[0].shared": {
     "evidence": {
@@ -122,14 +108,7 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   },
   "WorkspaceResult.found": {
     "found": true,
@@ -166,14 +145,7 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   },
   "WorkspaceResult.not_attempted": {
     "not_attempted": true,
@@ -210,14 +182,7 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   },
   "WorkspaceResult.nothing_started": {
     "nothing_started": true,
@@ -254,14 +219,7 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   },
   "WorkspaceResult.running": {
     "running": true,
@@ -298,14 +256,7 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   },
   "WorkspaceResult.stopped": {
     "stopped": true,
@@ -342,13 +293,6 @@
     ],
     "reclaimed": [
       "WorkspaceResult.reclaimed[0]"
-    ],
-    "browser": {
-      "launch": "WorkspaceResult.browser.launch",
-      "product": "WorkspaceResult.browser.product",
-      "identity": "WorkspaceResult.browser.identity",
-      "restore_ms": 104586563,
-      "start_ms": 744841421
-    }
+    ]
   }
 }

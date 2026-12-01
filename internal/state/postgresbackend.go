@@ -410,6 +410,34 @@ func isPGState(err error, states ...string) bool {
 	return false
 }
 
+// writeTxOptions begins every write at READ COMMITTED, stated in the BEGIN and
+// never inherited from default_transaction_isolation (#1052).
+//
+// THE SNAPSHOT MUST BE TAKEN AFTER THE WRITER'S LOCK IS GRANTED. At REPEATABLE
+// READ or SERIALIZABLE a transaction's snapshot is taken at its first statement,
+// which is beginWrite's pg_advisory_xact_lock itself, before the lock is granted,
+// so the writer would decide against rows older than the commit it waited behind
+// (measured 2026-12-01 on PostgreSQL 16.15 and 18.6: under either default the
+// row read after the lock was the value before the previous writer's commit, and
+// an UPDATE of it failed with 40001). Every check-then-write in a ledger
+// transaction relies on the opposite: escrow's headroom, the lease fences,
+// sealing's key checks, and the controller epoch fence, which would let a
+// replaced controller pass checkLeadership and write.
+//
+// READ COMMITTED AND NOTHING STRICTER, because the advisory lock already admits
+// one billet writer at a time: once it is granted nothing of billet's commits
+// until this transaction ends, so a snapshot per statement is SQLite's BEGIN
+// IMMEDIATE (the lock first, every read after it current). A stricter level
+// is the stale snapshot above: a decision made from it can commit without any
+// error (a fenced controller's write to another row does), a serialization
+// failure cannot be relied on to catch it, and a 40001 it does raise comes from
+// inside the closure, which Tx cannot retry (see beginWrite). In the BEGIN
+// rather than a startup parameter, so no role, database or session setting can
+// change it.
+func (*postgresBackend) writeTxOptions() *sql.TxOptions {
+	return &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+}
+
 // beginWrite takes a transaction-scoped advisory lock, and it is what makes this
 // backend's transactions mean what SQLite's mean.
 //

@@ -60,6 +60,55 @@ func TestAWorkspaceCommandRunsOnlyOnTheWireThatCarriesIt(t *testing.T) {
 	}
 }
 
+// A TOKEN IS TAKEN ONLY ON THE WIRE THAT CARRIES IT (#1001): a deliver, or a start
+// carrying a delivery, from a pairing that negotiated below VersionRepositoryToken is
+// refused by name and never reaches the runtime, while a start with nothing to deliver
+// still runs there, as an older plane sends it.
+func TestATokenIsTakenOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	delivery := nodeapi.WorkspaceDelivery{Kind: nodeapi.DeliveryRepositoryToken, Repository: "acme/web",
+		Token: nodeapi.NewCredential("ghs_delivered"), ExpiresAt: time.Now().Add(time.Hour)}
+	carrying := func() *nodeapi.WorkspaceCommand {
+		return &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32),
+			Deliveries: nodeapi.WorkspaceDeliveries{delivery}}
+	}
+	deliver := nodeapi.Command{ID: "d1", Kind: nodeapi.CommandWorkspaceDeliver, Workspace: carrying()}
+	start := nodeapi.Command{ID: "s1", Kind: nodeapi.CommandWorkspaceLaunch, Workspace: carrying()}
+	bare := nodeapi.Command{ID: "b1", Kind: nodeapi.CommandWorkspaceLaunch,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	older := &workspaceCompute{}
+
+	for _, cmd := range []nodeapi.Command{deliver, start} {
+		res := execute(t.Context(), older, cmd, false, nodeapi.VersionRepositoryToken-1)
+		if res.OK || !strings.Contains(res.Error, "needs protocol") || strings.Contains(res.Error, "ghs_") {
+			t.Errorf("on wire %d a %s carrying a token answered %+v", nodeapi.VersionRepositoryToken-1, cmd.Kind, res)
+		}
+	}
+
+	if len(older.asked) != 0 {
+		t.Fatalf("on wire %d the runtime was asked %v", nodeapi.VersionRepositoryToken-1, older.asked)
+	}
+
+	if res := execute(t.Context(), older, bare, false, nodeapi.VersionRepositoryToken-1); !res.OK ||
+		len(older.asked) != 1 {
+		t.Errorf("on wire %d a start with nothing to deliver answered %+v", nodeapi.VersionRepositoryToken-1, res)
+	}
+
+	current := &workspaceCompute{}
+
+	for _, cmd := range []nodeapi.Command{deliver, start} {
+		if res := execute(t.Context(), current, cmd, false, nodeapi.VersionRepositoryToken); !res.OK {
+			t.Errorf("on wire %d a %s carrying a token answered %+v", nodeapi.VersionRepositoryToken, cmd.Kind, res)
+		}
+	}
+
+	if len(current.asked) != 2 {
+		t.Errorf("on wire %d the runtime was asked %v, want both", nodeapi.VersionRepositoryToken, current.asked)
+	}
+}
+
 // A NODE WHOSE RUNTIME RUNS NO WORKSPACES REFUSES ONE, and so does a command that
 // arrived without what it asks.
 func TestAWorkspaceCommandIsRefusedWhereNothingCanRunIt(t *testing.T) {

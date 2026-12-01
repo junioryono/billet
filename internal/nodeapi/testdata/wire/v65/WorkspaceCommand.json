@@ -60,13 +60,10 @@
   },
   "deliveries": [
     {
-      "kind": "WorkspaceCommand.deliveries[0].kind"
+      "kind": "WorkspaceCommand.deliveries[0].kind",
+      "repository": "WorkspaceCommand.deliveries[0].repository",
+      "token": "WorkspaceCommand.deliveries[0].token",
+      "expires_at": "2028-12-19T02:35:47Z"
     }
-  ],
-  "browser": {
-    "session": "WorkspaceCommand.browser.session",
-    "identity": "WorkspaceCommand.browser.identity",
-    "learn": true,
-    "open": true
-  }
+  ]
 }

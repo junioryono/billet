@@ -215,14 +215,11 @@
     },
     "deliveries": [
       {
-        "kind": "Command.workspace.deliveries[0].kind"
+        "kind": "Command.workspace.deliveries[0].kind",
+        "repository": "Command.workspace.deliveries[0].repository",
+        "token": "Command.workspace.deliveries[0].token",
+        "expires_at": "2053-11-06T19:43:09Z"
       }
-    ],
-    "browser": {
-      "session": "Command.workspace.browser.session",
-      "identity": "Command.workspace.browser.identity",
-      "learn": true,
-      "open": true
-    }
+    ]
   }
 }

@@ -2048,6 +2048,13 @@ func execute(
 			res.Error = fmt.Sprintf("this node runs no workspaces, so it cannot %s", cmd.Kind)
 		case cmd.Workspace == nil:
 			res.Error = fmt.Sprintf("command %q arrived without what it asks", cmd.Kind)
+		case (cmd.Kind == nodeapi.CommandWorkspaceDeliver || len(cmd.Workspace.Deliveries) > 0) &&
+			negotiated < nodeapi.VersionRepositoryToken:
+			// A TOKEN ONLY ON THE WIRE THAT CARRIES IT (#1001): a plane that negotiated below
+			// it never sends one, and one that does is refused rather than believed. A start
+			// with nothing to deliver goes on as an older plane sends it.
+			res.Error = fmt.Sprintf("command %q delivers to a workspace, which needs protocol %d, and this "+
+				"registration negotiated %d", cmd.Kind, nodeapi.VersionRepositoryToken, negotiated)
 		default:
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID

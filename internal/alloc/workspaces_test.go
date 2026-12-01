@@ -1454,7 +1454,7 @@ func TestANodeThatDoesNotHoldAForksNetworkIsRefusedWhereOneRuns(t *testing.T) {
 
 	older := testRegistration(wsHost, config.ProviderFirecracker)
 	older.VCPU, older.Memory = 8, 16*config.GiB
-	older.WireMax, older.WireVersion = WorkspaceWireVersion-1, WorkspaceWireVersion-1
+	older.WireMax, older.WireVersion = WorkspaceRecoveryWireVersion-1, WorkspaceRecoveryWireVersion-1
 
 	building, _ := newWorkspaceAllocator(t)
 
@@ -1480,9 +1480,19 @@ func TestANodeThatDoesNotHoldAForksNetworkIsRefusedWhereOneRuns(t *testing.T) {
 	runningWorkspace(t, running, publishedGolden(t, running, epoch), "held")
 
 	if _, err := running.RegisterNode(ctx, older); !errors.Is(err, ErrWorkspacesHeld) ||
-		!strings.Contains(err.Error(), fmt.Sprintf("below %d", WorkspaceWireVersion)) {
+		!strings.Contains(err.Error(), fmt.Sprintf("below %d", WorkspaceRecoveryWireVersion)) {
 		t.Errorf("a node at wire %d on a host running a workspace registered: %v, want ErrWorkspacesHeld below %d",
-			older.WireVersion, err, WorkspaceWireVersion)
+			older.WireVersion, err, WorkspaceRecoveryWireVersion)
+	}
+
+	// A NODE BETWEEN THE RECOVERY FLOOR AND THE TOKEN'S WIRE RECOVERS IT AS THE LEDGER SAYS
+	// (#1001), and only goes without the token's renewal, so a server-first upgrade does
+	// not stop it.
+	short := older
+	short.WireMax, short.WireVersion = WorkspaceWireVersion-1, WorkspaceWireVersion-1
+
+	if _, err := running.RegisterNode(ctx, short); err != nil {
+		t.Errorf("a node at wire %d on a host running a workspace was refused: %v", short.WireVersion, err)
 	}
 }
 
@@ -1511,12 +1521,14 @@ func TestASuspendIsAskedOnlyWhereItsResumeCanRun(t *testing.T) {
 			t.Fatalf("%s: RegisterNode: %v", name, err)
 		}
 
-		err := a.db.View(ctx, func(tx querier) error { return hostSuspends(ctx, tx, wsHost, "suspend a workspace") })
+		err := a.db.View(ctx, func(tx querier) error {
+			return hostSuspends(ctx, tx, wsHost, "suspend a workspace", WorkspaceWireVersion)
+		})
 
 		switch {
 		case c.ok && err != nil:
 			t.Errorf("%s: refused: %v", name, err)
-		case !c.ok && (!errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), "resumes at")):
+		case !c.ok && (!errors.Is(err, ErrWorkspaceRefused) || !strings.Contains(err.Error(), fmt.Sprintf("below the %d", WorkspaceWireVersion))):
 			t.Errorf("%s: answered %v, want a refusal naming the resume's wire", name, err)
 		}
 	}
@@ -1626,7 +1638,7 @@ func TestADestroyIsSettledWithoutADiscardOnlyOnTheLedgersProof(t *testing.T) {
 
 	// A START HANDED TO A HOST BEFORE THE STORE'S WIRE, as migration 96 records one.
 	if err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE workspace_dispatches SET store_checked = 0 WHERE workspace_id = ?`,
+		_, err := tx.ExecContext(ctx, `UPDATE workspace_dispatches SET store_checked = 0 WHERE workspace_id = $1`,
 			unchecked)
 
 		return err
@@ -1786,6 +1798,46 @@ func registerOnStore(t *testing.T, a *Allocator, store string) int64 {
 	}
 
 	return epoch
+}
+
+// WHY A RUNNING WORKSPACE HAS NO REPOSITORY TOKEN IS AN OBSERVATION (#1001): recorded and
+// cleared without moving the workspace's epoch, so it fences no decision a controller
+// read the row for, and only a reason from the closed set is kept, never anything else.
+func TestATokenRefusalIsRecordedWithoutMovingTheEpoch(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	a, epoch := newWorkspaceAllocator(t)
+	ws, _ := runningWorkspace(t, a, publishedGolden(t, a, epoch), "refused")
+	before := wsOf(t, a, ws.ID)
+
+	if err := a.SetWorkspaceTokenRefusal(ctx, ws.ID, workspace.TokenNoWriteAccess); err != nil {
+		t.Fatalf("SetWorkspaceTokenRefusal: %v", err)
+	}
+
+	got := wsOf(t, a, ws.ID)
+	if got.TokenRefusal != workspace.TokenNoWriteAccess || got.Epoch != before.Epoch ||
+		got.UpdatedAt != before.UpdatedAt {
+		t.Errorf("after the refusal the workspace says %q at epoch %d (updated %s), want %q at %d (%s)",
+			got.TokenRefusal, got.Epoch, got.UpdatedAt, workspace.TokenNoWriteAccess, before.Epoch, before.UpdatedAt)
+	}
+
+	if err := a.SetWorkspaceTokenRefusal(ctx, ws.ID, "ghs_not-a-reason"); err == nil ||
+		strings.Contains(err.Error(), "ghs_") {
+		t.Errorf("a value outside the reasons was recorded, or echoed: %v", err)
+	}
+
+	if got := wsOf(t, a, ws.ID); got.TokenRefusal != workspace.TokenNoWriteAccess {
+		t.Errorf("a refused value replaced the reason: %q", got.TokenRefusal)
+	}
+
+	if err := a.SetWorkspaceTokenRefusal(ctx, ws.ID, ""); err != nil {
+		t.Fatalf("clear the refusal: %v", err)
+	}
+
+	if got := wsOf(t, a, ws.ID); got.TokenRefusal != "" || got.Epoch != before.Epoch {
+		t.Errorf("after the clear the workspace says %q at epoch %d", got.TokenRefusal, got.Epoch)
+	}
 }
 
 // A HOST THAT SAYS IT IS ON ANOTHER STORE HAS LEFT THIS ONE (#1085): its acknowledgement

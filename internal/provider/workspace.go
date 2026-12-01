@@ -2,13 +2,18 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/config"
 )
 
@@ -38,6 +43,103 @@ type WorkspaceSpec struct {
 	// PreviewURLs is each preview port's URL as a browser opens it, which the guest is
 	// told so its application can name its own origin; empty tells it none.
 	PreviewURLs []PreviewURL
+	// Deliveries are what the guest's delivery stage receives (#976): handed to it only
+	// once its fork is proved unique and released, never in what a restore installs.
+	Deliveries WorkspaceDeliveries
+}
+
+// WorkspaceDeliveries is what a workspace's guest is handed at its delivery stage: a
+// repository token (#1001), and nothing else yet. Each is a credential, so the guest is
+// given it only after its fork is recorded proved unique and released (#938); what the
+// guest may read before then names its kinds alone (KindsDocument).
+type WorkspaceDeliveries struct {
+	RepositoryToken *agentauth.RepositoryToken
+}
+
+// The delivery stage's kinds, as the guest's agent reads them.
+const deliveryRepositoryToken = "repository-token"
+
+// Kinds are the kinds delivered, in a fixed order.
+func (d WorkspaceDeliveries) Kinds() []string {
+	var kinds []string
+	if d.RepositoryToken != nil {
+		kinds = append(kinds, deliveryRepositoryToken)
+	}
+
+	return kinds
+}
+
+// KindsDocument is the kinds delivered as the guest's agent reads them before anything is
+// handed over, a JSON list of {"kind": ...} with nothing secret in it: "[]" for none, and
+// `[{"kind":"repository-token"}]` for a token, byte for byte, which the agent compares.
+func (d WorkspaceDeliveries) KindsDocument() string {
+	type entry struct {
+		Kind string `json:"kind"`
+	}
+
+	kinds := d.Kinds()
+	entries := make([]entry, 0, len(kinds))
+
+	for _, k := range kinds {
+		entries = append(entries, entry{Kind: k})
+	}
+
+	out, err := json.Marshal(entries)
+	if err != nil {
+		// A list of fixed strings always encodes.
+		return "[]"
+	}
+
+	return string(out)
+}
+
+// Withheld is the deliveries with every credential taken out, their kinds kept: what a
+// restore is handed, since it runs before the fork is proved unique and needs to name
+// the kinds alone.
+func (d WorkspaceDeliveries) Withheld() WorkspaceDeliveries {
+	if d.RepositoryToken != nil {
+		tok := *d.RepositoryToken
+		tok.Token = ""
+		d.RepositoryToken = &tok
+	}
+
+	return d
+}
+
+func (d WorkspaceDeliveries) redacted() string {
+	return "provider.WorkspaceDeliveries{kinds:" + strings.Join(d.Kinds(), ",") + "}"
+}
+
+// String covers %v and %s, naming the kinds alone.
+func (d WorkspaceDeliveries) String() string { return d.redacted() }
+
+// GoString covers %#v.
+func (d WorkspaceDeliveries) GoString() string { return d.redacted() }
+
+// Format catches every other verb.
+func (d WorkspaceDeliveries) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, d.redacted()); err != nil {
+		return
+	}
+}
+
+// MarshalJSON keeps a structural serializer from writing a credential.
+func (d WorkspaceDeliveries) MarshalJSON() ([]byte, error) { return json.Marshal(d.redacted()) }
+
+// LogValue is the slog-safe rendering.
+func (d WorkspaceDeliveries) LogValue() slog.Value { return slog.StringValue(d.redacted()) }
+
+// RepositoryTokenHolder is a WorkspaceHost that replaces the repository token in a
+// running workspace's guest, and nothing else of it: the renewal of the token its
+// delivery stage received (#1001). It refuses an instance that is not a workspace whose
+// fork was recorded proved unique and released, before the token reaches it.
+//
+// AN OPTIONAL CAPABILITY THAT CARRIES NO SAFETY INVARIANT by its absence: a backend
+// without it is never sent a renewal, and its workspace's token runs out.
+type RepositoryTokenHolder interface {
+	// UpdateRepositoryToken replaces the token in instance's guest, refusing an instance
+	// the backend has not recorded as workspace's, for the token's repository.
+	UpdateRepositoryToken(ctx context.Context, instance, workspace string, tok agentauth.RepositoryToken) error
 }
 
 // PreviewURL is one preview port's URL.

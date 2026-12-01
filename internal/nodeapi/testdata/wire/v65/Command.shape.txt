@@ -244,11 +244,10 @@ Command.workspace.network.previews[].url string
 Command.workspace.deliveries tag omitempty
 Command.workspace.deliveries slice
 Command.workspace.deliveries[].kind string
-Command.workspace.browser tag omitempty
-Command.workspace.browser pointer
-Command.workspace.browser.session string
-Command.workspace.browser.identity string
-Command.workspace.browser.learn tag omitempty
-Command.workspace.browser.learn bool
-Command.workspace.browser.open tag omitempty
-Command.workspace.browser.open bool
+Command.workspace.deliveries[].repository tag omitempty
+Command.workspace.deliveries[].repository string
+Command.workspace.deliveries[].token tag omitempty
+Command.workspace.deliveries[].token pointer
+Command.workspace.deliveries[].token string
+Command.workspace.deliveries[].expires_at tag omitzero
+Command.workspace.deliveries[].expires_at time

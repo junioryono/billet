@@ -79,12 +79,3 @@ CommandResult.workspace.disks[].shared bool
 CommandResult.workspace.reclaimed tag omitempty
 CommandResult.workspace.reclaimed slice
 CommandResult.workspace.reclaimed[] string
-CommandResult.workspace.browser tag omitempty
-CommandResult.workspace.browser pointer
-CommandResult.workspace.browser.launch string
-CommandResult.workspace.browser.product string
-CommandResult.workspace.browser.identity string
-CommandResult.workspace.browser.restore_ms tag omitempty
-CommandResult.workspace.browser.restore_ms int64
-CommandResult.workspace.browser.start_ms tag omitempty
-CommandResult.workspace.browser.start_ms int64

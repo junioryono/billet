@@ -53,14 +53,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.draining": {
@@ -117,14 +110,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.log.cut": {
@@ -181,14 +167,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.log.held": {
@@ -244,14 +223,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.ok": {
@@ -307,14 +279,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.aborted": {
@@ -371,14 +336,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.absent": {
@@ -435,14 +393,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.disks[0].shared": {
@@ -499,14 +450,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.found": {
@@ -563,14 +507,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.not_attempted": {
@@ -627,14 +564,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.nothing_started": {
@@ -691,14 +621,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.running": {
@@ -755,14 +678,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   },
   "CommandResult.workspace.stopped": {
@@ -819,14 +735,7 @@
       ],
       "reclaimed": [
         "CommandResult.workspace.reclaimed[0]"
-      ],
-      "browser": {
-        "launch": "CommandResult.workspace.browser.launch",
-        "product": "CommandResult.workspace.browser.product",
-        "identity": "CommandResult.workspace.browser.identity",
-        "restore_ms": 1763809836,
-        "start_ms": 1652642483
-      }
+      ]
     }
   }
 }

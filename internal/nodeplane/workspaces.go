@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
@@ -77,16 +78,15 @@ func (p *Plane) WorkspaceCommand(
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
 	}
 
-	// A DELIVERY OF A KIND NOTHING DEFINES is refused before anything is queued, as the
-	// node refuses it when it is taken: each kind's issue (#513, #1001, #1008) defines its
-	// own, delivered only to a fork recorded proved unique and released (#938), and none
-	// is defined yet.
-	if len(body.Deliveries) > 0 {
-		// ANSWERED, NOT AN ERROR: nothing acted on it, which the controller records as a
-		// start not attempted rather than leave the compute launching for ever.
+	// A DELIVERY OF A KIND NOTHING DEFINES, OR ONE TO A COMMAND THAT DELIVERS NOTHING, is
+	// refused before anything is queued, as the node refuses it when it is taken: each
+	// kind's issue (#513, #1001, #1008) defines its own, delivered only to a fork recorded
+	// proved unique and released (#938). ANSWERED, NOT AN ERROR: nothing acted on it,
+	// which the controller records as a start not attempted rather than leave the compute
+	// launching for ever.
+	if why := refusedDeliveries(kind, body); why != "" {
 		return nodeapi.CommandResult{
-			Error: fmt.Sprintf("nodeplane: a %s delivers %d things to a workspace, of a kind no delivery is defined "+
-				"for yet", kind, len(body.Deliveries)),
+			Error:     fmt.Sprintf("nodeplane: a %s %s", kind, why),
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
 		}, "", nil
 	}
@@ -143,6 +143,14 @@ func (p *Plane) WorkspaceCommand(
 	// (VersionStartOnStore).
 	if nodeapi.LaunchesWorkspace(kind) {
 		pend.minWire = max(pend.minWire, nodeapi.VersionStartOnStore)
+	}
+
+	// A WORKSPACE'S START, TOKEN OR NOT, AND ITS TOKEN'S RENEWAL, only to a process that
+	// takes the token (VersionRepositoryToken, #1001): an older one refuses every delivery,
+	// so a start carrying one would never run, and one started without could never be
+	// given one later.
+	if nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver {
+		pend.minWire = max(pend.minWire, nodeapi.VersionRepositoryToken)
 	}
 
 	// WHAT ONLY A NODE THAT SUSPENDS DOES, only to a process at the wire that says it
@@ -229,6 +237,40 @@ func checkBrowserStart(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) 
 	}
 
 	return nil
+}
+
+// refusedDeliveries says why a command's deliveries are refused, or "" when they are
+// not: only a workspace's start and a deliver carry any, a deliver carries at least one,
+// and each must be of a kind defined, whole (nodeapi.WorkspaceDelivery.Check).
+func refusedDeliveries(kind nodeapi.CommandKind, body nodeapi.WorkspaceCommand) string {
+	deliveries := body.Deliveries
+	carries := nodeapi.LaunchesWorkspace(kind) || kind == nodeapi.CommandWorkspaceDeliver
+
+	switch {
+	case kind == nodeapi.CommandWorkspaceDeliver && len(deliveries) == 0:
+		return "delivers nothing"
+	case !carries && len(deliveries) > 0:
+		return fmt.Sprintf("carries %d deliveries, and only a workspace's start or a deliver carries any",
+			len(deliveries))
+	}
+
+	for i, d := range deliveries {
+		if err := d.Check(); err != nil {
+			return fmt.Sprintf("carries a delivery (%d) that is refused: %v", i, err)
+		}
+
+		// AS THE NODE JUDGES IT, so nothing is queued that the node would refuse unanswered:
+		// one token, for the workspace's own repository.
+		if i > 0 {
+			return "carries more than one repository token"
+		}
+
+		if !strings.EqualFold(d.Repository, body.Repository) {
+			return fmt.Sprintf("carries a token for %s to a workspace of %s", d.Repository, body.Repository)
+		}
+	}
+
+	return ""
 }
 
 // WorkspaceComputeStore answers which workspace computes the ledger charges to a

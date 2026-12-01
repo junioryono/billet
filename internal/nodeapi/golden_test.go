@@ -1187,9 +1187,11 @@ func TestMissingNamesWhatALaterEncodingLost(t *testing.T) {
 // wire encodes, with why. A declaration that is neither here nor in wireTypes
 // fails, so a new body cannot travel unpinned by being declared some other way.
 var notWire = map[string]string{
-	"CommandKind":  "a string the Command struct carries",
-	"StreamKind":   "a string the StreamOpen struct carries",
-	"ChannelClass": "a path segment of the channel route, never a body",
+	"CommandKind":         "a string the Command struct carries",
+	"StreamKind":          "a string the StreamOpen struct carries",
+	"ChannelClass":        "a path segment of the channel route, never a body",
+	"Credential":          "a string WorkspaceDelivery carries by pointer, pinned in its bytes",
+	"WorkspaceDeliveries": "the list WorkspaceCommand carries, pinned in its bytes",
 }
 
 // EVERY EXPORTED TYPE IS CLASSIFIED, AND EVERY PINNED ENTRY IS THE TYPE ITS NAME

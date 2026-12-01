@@ -2,6 +2,5 @@
   "runs": true,
   "builds": true,
   "store": "WorkspaceCapability.store",
-  "suspends": true,
-  "browsers": true
+  "suspends": true
 }

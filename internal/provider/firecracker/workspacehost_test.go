@@ -1014,6 +1014,45 @@ func TestAForkFoundNotExecutingBeforeItsCheckoutIsRestoredAfresh(t *testing.T) {
 	}
 }
 
+// A RESTORE CUT OFF BEFORE IT RECORDED ITS WORKSPACE IS ITS OWN, NOT ANOTHER GUEST'S
+// (#1001): a node killed between claiming the jail's uid and tap and recording the
+// workspace's network leaves a jail whose record names no workspace and no VMM, and the
+// launch asked again tears it down and restores afresh rather than refusing it for ever.
+func TestARestoreCutOffBeforeItsWorkspaceWasRecordedIsRestoredAfresh(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	vmm, err := restoreWorkspace(t, h, aWorkspaceSpec(t), want)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+
+	vmm.stop()
+
+	j := h.p.jailFor(theInstance)
+
+	res, err := resourcesOf(j)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// WHAT claimResources HAS WRITTEN BY THEN, and nothing after it.
+	if err := h.p.writeResources(j, resources{UID: res.UID, GID: res.GID, Tap: res.Tap}); err != nil {
+		t.Fatal(err)
+	}
+
+	if inst, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil || inst == nil {
+		t.Fatalf("a launch over a restore cut off before its workspace was recorded = %v, want it restored afresh",
+			err)
+	}
+
+	if found, ok, err := h.p.Find(t.Context(), theInstance); err != nil || !ok || !found.Running {
+		t.Fatalf("after the launch the fork is found %t (%v), want it running", ok, err)
+	}
+}
+
 // A FORK FOUND NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT, rather than asked to launch
 // for ever: its end is proved, so the next ask finds nothing and nothing started.
 func TestAForkFoundNotExecutingIsTornDown(t *testing.T) {

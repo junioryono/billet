@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/junioryono/billet/internal/agentauth"
 	"github.com/junioryono/billet/internal/provider"
 )
 
@@ -319,6 +320,13 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 			spec.Name, existing.id)
 	}
 
+	// A TOKEN FOR ANOTHER REPOSITORY THAN THE WORKSPACE'S IS REFUSED BEFORE ANYTHING
+	// STARTS, as the guest's document refuses it.
+	if tok := deliveredToken(spec); tok != nil && !strings.EqualFold(tok.Repository, spec.Workspace.Repository) {
+		return nil, fmt.Errorf("simulated: %s is workspace %s's, for %s, and was handed a token for %s", spec.Name,
+			spec.Workspace.WorkspaceID, spec.Workspace.Repository, tok.Repository)
+	}
+
 	p.host.next++
 
 	r := &record{
@@ -329,6 +337,11 @@ func (p *Provider) recordLocked(spec provider.Spec, ws, volume string) (*provide
 	if spec.Workspace != nil {
 		r.previews = slices.Clone(spec.Workspace.PreviewPorts)
 		r.previewURLs = slices.Clone(spec.Workspace.PreviewURLs)
+		r.repository = spec.Workspace.Repository
+
+		if tok := deliveredToken(spec); tok != nil {
+			p.host.installLocked(r, tok, tokenByStart)
+		}
 	}
 	p.host.instances[spec.Name] = r
 
@@ -361,6 +374,17 @@ func (p *Provider) LaunchWorkspace(
 		if ok && existing.owner == p.owner && existing.workload == spec.Workload &&
 			existing.workspace == spec.Workspace.WorkspaceID && existing.volume == spec.Workspace.Volume {
 			defer p.host.mu.Unlock()
+
+			// AND HANDED ITS TOKEN AGAIN, as a launch asked again delivers it (#1001), only
+			// for the repository it was started for.
+			if tok := deliveredToken(spec); tok != nil {
+				if !strings.EqualFold(tok.Repository, existing.repository) {
+					return nil, fmt.Errorf("simulated: %s is %s's, and was handed a token for %s", spec.Name,
+						existing.repository, tok.Repository)
+				}
+
+				p.host.installLocked(existing, tok, tokenByStart)
+			}
 
 			return p.render(existing), nil
 		}
@@ -474,11 +498,30 @@ func (p *Provider) ResumeWorkspace(
 	}
 
 	if existing, running := p.host.instances[spec.Name]; running && existing.owner == p.owner {
+		// THE SAME CHECKS AS A RENEWAL'S, before a token is handed over: this workspace's
+		// VMM, for its own repository.
+		if tok := deliveredToken(spec); tok != nil {
+			if existing.workload != provider.WorkloadWorkspace || existing.workspace != spec.Workspace.WorkspaceID ||
+				!strings.EqualFold(tok.Repository, existing.repository) {
+				return nil, fmt.Errorf("simulated: %s is not workspace %s's VMM for %s", spec.Name,
+					spec.Workspace.WorkspaceID, tok.Repository)
+			}
+
+			p.host.installLocked(existing, tok, tokenByStart)
+		}
+
 		return p.render(existing), nil
 	}
 
 	if g.ran {
 		return nil, fmt.Errorf("simulated: generation %s already ran once and never runs again", want.Generation)
+	}
+
+	// A TOKEN FOR ANOTHER REPOSITORY IS REFUSED BEFORE THE GENERATION IS SPENT OR THE CHECKOUT
+	// REPLACED, so a corrected start can still resume it.
+	if tok := deliveredToken(spec); tok != nil && !strings.EqualFold(tok.Repository, spec.Workspace.Repository) {
+		return nil, fmt.Errorf("simulated: %s is workspace %s's, for %s, and was handed a token for %s", spec.Name,
+			spec.Workspace.WorkspaceID, spec.Workspace.Repository, tok.Repository)
 	}
 
 	g.ran = true
@@ -657,16 +700,81 @@ func (h *Host) HasVolume(volume string) bool {
 // The capabilities a workspace node assembles from, asserted where they are
 // declared so a change to either side fails the build here.
 var (
-	_ provider.GoldenCapturer     = (*Provider)(nil)
-	_ provider.GoldenSharer       = (*Provider)(nil)
-	_ provider.GoldenFetcher      = (*Provider)(nil)
-	_ provider.GoldenRemover      = (*Provider)(nil)
-	_ provider.GoldenReclaimer    = (*Provider)(nil)
-	_ provider.HostFingerprinter  = (*Provider)(nil)
-	_ provider.GoldenStore        = (*Provider)(nil)
-	_ provider.WorkspaceHost      = (*Provider)(nil)
-	_ provider.WorkspaceSuspender = (*Provider)(nil)
+	_ provider.GoldenCapturer        = (*Provider)(nil)
+	_ provider.GoldenSharer          = (*Provider)(nil)
+	_ provider.GoldenFetcher         = (*Provider)(nil)
+	_ provider.GoldenRemover         = (*Provider)(nil)
+	_ provider.GoldenReclaimer       = (*Provider)(nil)
+	_ provider.HostFingerprinter     = (*Provider)(nil)
+	_ provider.GoldenStore           = (*Provider)(nil)
+	_ provider.WorkspaceHost         = (*Provider)(nil)
+	_ provider.WorkspaceSuspender    = (*Provider)(nil)
+	_ provider.RepositoryTokenHolder = (*Provider)(nil)
 )
+
+// deliveredToken is the repository token a spec's delivery stage hands its guest, a
+// copy, or nil.
+func deliveredToken(spec provider.Spec) *agentauth.RepositoryToken {
+	if spec.Workspace == nil || spec.Workspace.Deliveries.RepositoryToken == nil {
+		return nil
+	}
+
+	tok := *spec.Workspace.Deliveries.RepositoryToken
+
+	return &tok
+}
+
+// UpdateRepositoryToken replaces a running workspace's repository token, refusing an
+// instance that is not this deployment's workspace and a token the guest's document
+// refuses, as Firecracker's does.
+func (p *Provider) UpdateRepositoryToken(ctx context.Context, instance, workspace string,
+	tok agentauth.RepositoryToken,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if err := tok.Validate(); err != nil {
+		return fmt.Errorf("simulated: %w", err)
+	}
+
+	p.host.mu.Lock()
+	defer p.host.mu.Unlock()
+
+	r, ok := p.host.instances[instance]
+	if !ok || r.owner != p.owner || r.workload != provider.WorkloadWorkspace || r.workspace != workspace ||
+		!strings.EqualFold(r.repository, tok.Repository) {
+		return fmt.Errorf("simulated: there is no VMM %s of workspace %s, for %s, to give a repository token",
+			instance, workspace, tok.Repository)
+	}
+
+	p.host.installLocked(r, &tok, tokenByRenewal)
+
+	return nil
+}
+
+// installLocked hands r's guest tok, as via says, and keeps it in the host's history.
+func (h *Host) installLocked(r *record, tok *agentauth.RepositoryToken, via string) {
+	r.token, r.tokenVia = tok, via
+	h.installed = append(h.installed, InstalledToken{Workspace: r.workspace, Token: *tok, ByStart: via == tokenByStart})
+}
+
+// RepositoryTokensOf is every repository token a guest of workspace was handed, oldest
+// first.
+func (h *Host) RepositoryTokensOf(workspace string) []InstalledToken {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	var out []InstalledToken
+
+	for _, it := range h.installed {
+		if it.Workspace == workspace {
+			out = append(out, it)
+		}
+	}
+
+	return out
+}
 
 // RestoredReleased reports a resumed instance released once it runs: the simulated
 // backend restores no guest, so nothing in it waits to be proved unique.

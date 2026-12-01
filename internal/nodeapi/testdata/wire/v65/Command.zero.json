@@ -166,12 +166,9 @@
     },
     "deliveries": [
       {
-        "kind": ""
+        "kind": "",
+        "token": ""
       }
-    ],
-    "browser": {
-      "session": "",
-      "identity": ""
-    }
+    ]
   }
 }

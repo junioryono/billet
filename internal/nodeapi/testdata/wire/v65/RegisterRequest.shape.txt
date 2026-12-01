@@ -50,7 +50,5 @@ RegisterRequest.workspaces.store tag omitempty
 RegisterRequest.workspaces.store string
 RegisterRequest.workspaces.suspends tag omitempty
 RegisterRequest.workspaces.suspends bool
-RegisterRequest.workspaces.browsers tag omitempty
-RegisterRequest.workspaces.browsers bool
 RegisterRequest.deployment string
 RegisterRequest.incarnation string

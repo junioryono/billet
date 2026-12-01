@@ -39,8 +39,7 @@
     "runs": true,
     "builds": true,
     "store": "RegisterRequest.workspaces.store",
-    "suspends": true,
-    "browsers": true
+    "suspends": true
   },
   "deployment": "RegisterRequest.deployment",
   "incarnation": "RegisterRequest.incarnation"

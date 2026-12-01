@@ -40,12 +40,5 @@
   ],
   "reclaimed": [
     "WorkspaceResult.reclaimed[0]"
-  ],
-  "browser": {
-    "launch": "WorkspaceResult.browser.launch",
-    "product": "WorkspaceResult.browser.product",
-    "identity": "WorkspaceResult.browser.identity",
-    "restore_ms": 104586563,
-    "start_ms": 744841421
-  }
+  ]
 }

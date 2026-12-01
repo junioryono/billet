@@ -132,10 +132,6 @@
     "network": {
       "allow": [],
       "preview_ports": []
-    },
-    "browser": {
-      "session": "",
-      "identity": ""
     }
   }
 }

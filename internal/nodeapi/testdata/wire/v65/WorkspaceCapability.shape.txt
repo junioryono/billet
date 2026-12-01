@@ -6,5 +6,3 @@ WorkspaceCapability.store tag omitempty
 WorkspaceCapability.store string
 WorkspaceCapability.suspends tag omitempty
 WorkspaceCapability.suspends bool
-WorkspaceCapability.browsers tag omitempty
-WorkspaceCapability.browsers bool

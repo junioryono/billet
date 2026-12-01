@@ -1883,9 +1883,16 @@ mount_checkout() {
 # after the hold's release, which comes only once the fork's barrier made it unique
 # (#938, /run/billet/unique), and the workload check, before the checkout or anything of
 # the workspace runs. Each kind's issue adds its own here, received only on a fork its
-# hold marked unique; none is defined yet, so any delivery is refused, and no key, or an
+# hold marked unique; a kind this guest does not receive is refused, and no key, or an
 # empty list, delivers nothing. A read that got no answer is asked again, for the
 # workload's reason.
+#
+# THE KINDS ARE NAMED BY THE HOST, BYTE FOR BYTE (provider.WorkspaceDeliveries'
+# KindsDocument), and compared whole, so nothing here parses what the host wrote. The
+# repository token (#1001) is the one kind: the host merges the token itself into
+# repository-token only once it has recorded the fork proved unique and released, and
+# git reads it fresh through `billet guest repository-token` (configure_git), so
+# receiving it is knowing it comes, on a fork made unique.
 receive_deliveries() {
 	local deliveries deliveries_read unread=0
 	while :; do
@@ -1908,7 +1915,15 @@ receive_deliveries() {
 	if [ "$deliveries_read" -eq 3 ] || [ "$deliveries" = "[]" ]; then
 		return 0
 	fi
-	log "this workspace was sent deliveries of a kind this guest does not receive; none is defined yet"
+	if [ "$deliveries" = '[{"kind":"repository-token"}]' ]; then
+		if [ ! -e "${BILLET_UNIQUE_MARK:-/run/billet/unique}" ]; then
+			log "this workspace was sent its repository token on a fork not marked unique, so it is not received"
+			return 1
+		fi
+		log "this workspace receives its repository token from its host"
+		return 0
+	fi
+	log "this workspace was sent deliveries of a kind this guest does not receive"
 	return 1
 }
 
@@ -1955,6 +1970,27 @@ start_browser_engine() {
 }
 # BILLET_GUEST_BROWSER_START_END
 
+# GIT ASKS BILLET FOR GITHUB'S CREDENTIALS IN EVERY WORKSPACE (#1001): the helper answers
+# only for the workspace's own repository, from the token its host keeps in the metadata
+# and replaces before it expires, and answers nothing while there is none, so a token
+# given later by a renewal is used as one given at the start is. useHttpPath, because
+# without the path git asks the helper alike for every github.com repository. A failure
+# is said and passed over: the checkout must still mount, and the owner can set the two
+# keys by hand.
+configure_git() {
+	local billet=${GUEST_BILLET:-/opt/billet/bin/billet}
+	if [ ! -x "$billet" ]; then
+		log "billet is not in this guest, so git is not told to ask it for the repository's token"
+		return 0
+	fi
+	if git config --system --replace-all credential.https://github.com.helper "!$billet guest repository-token" &&
+		git config --system --replace-all credential.https://github.com.useHttpPath true; then
+		log "git asks billet for the repository's token"
+	else
+		log "git could not be told to ask billet for the repository's token; set it by hand"
+	fi
+}
+
 # NO PREVIEW URLS BUT THIS WORKSPACE'S, before the first read of the metadata, which may
 # wait: a fork restored from another workspace's snapshot holds that workspace's in /run,
 # which its application must never read as its own, and a guest that turns out to be no
@@ -1994,6 +2030,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! receive_deliveries; then
 		exit 1
 	fi
+	configure_git
 	if ! mount_checkout; then
 		exit 1
 	fi

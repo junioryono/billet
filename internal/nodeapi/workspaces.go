@@ -1,6 +1,12 @@
 package nodeapi
 
 import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"time"
+
 	"github.com/junioryono/billet/internal/config"
 )
 
@@ -50,6 +56,9 @@ const (
 	// and does nothing to it: the question a host that rebooted under a workspace
 	// answers with its absence.
 	CommandWorkspaceFind CommandKind = "workspace_find"
+	// CommandWorkspaceDeliver hands a running workspace's guest what its delivery stage
+	// received again, renewed: the next repository token (VersionRepositoryToken, #1001).
+	CommandWorkspaceDeliver CommandKind = "workspace_deliver"
 	// CommandBrowserLaunch restores a browser golden into a browser session's new VMM and
 	// starts its guest engine (#1022, VersionBrowserSessions). A session's VMM is stopped
 	// and found by CommandWorkspaceDestroy and CommandWorkspaceFind, which name a compute
@@ -65,7 +74,7 @@ func IsWorkspaceCommand(k CommandKind) bool {
 		CommandWorkspaceReleaseView, CommandWorkspaceFork, CommandWorkspaceDestroy, CommandWorkspaceDiscard,
 		CommandGoldenBuild, CommandGoldenCapture, CommandGoldenShare, CommandGoldenFetch,
 		CommandGoldenRemove, CommandGoldenDisks, CommandGoldenReclaim, CommandNodeFingerprint,
-		CommandWorkspaceFind, CommandBrowserLaunch:
+		CommandWorkspaceFind, CommandWorkspaceDeliver, CommandBrowserLaunch:
 		return true
 	default:
 		return false
@@ -168,10 +177,11 @@ type WorkspaceCommand struct {
 	// credentials (#513), a repository token (#1001), workspace secrets (#1008). Each
 	// kind's issue adds its own fields to WorkspaceDelivery, and its delivery to the
 	// guest only after the fork is recorded proved unique and released (#938), since what
-	// a fork is given before then every fork of its golden could read. No kind is defined
-	// yet: the plane, the node and the guest each refuse any, and the controller sends
-	// none.
-	Deliveries []WorkspaceDelivery `json:"deliveries,omitempty"`
+	// a fork is given before then every fork of its golden could read. A launch, a fork, a
+	// resume and a deliver carry them; the plane, the node and the guest each refuse a
+	// kind they do not define (WorkspaceDelivery.Check). The repository token is the one
+	// kind defined (VersionRepositoryToken).
+	Deliveries WorkspaceDeliveries `json:"deliveries,omitempty"`
 	// Browser is what a browser session's launch starts in its guest
 	// (CommandBrowserLaunch, VersionBrowserSessions): its engine's identity, and whether
 	// the engine learns the guest's own fields.
@@ -214,11 +224,156 @@ type BrowserStarted struct {
 	StartMillis   int64 `json:"start_ms,omitempty"`
 }
 
+// WorkspaceDeliveries are a command's deliveries. A named list so a list logged whole
+// renders by its kinds (LogValue): slog's JSON handler encodes a plain slice with
+// encoding/json, which writes each delivery's credential as the wire does.
+type WorkspaceDeliveries []WorkspaceDelivery
+
+// Kinds are the deliveries' kinds, in order.
+func (ds WorkspaceDeliveries) Kinds() []string {
+	kinds := make([]string, 0, len(ds))
+	for _, d := range ds {
+		kinds = append(kinds, d.Kind)
+	}
+
+	return kinds
+}
+
+// LogValue renders the deliveries by their kinds alone.
+func (ds WorkspaceDeliveries) LogValue() slog.Value { return slog.AnyValue(ds.Kinds()) }
+
+// LogValue renders a workspace command by the ids it names and the kinds it delivers,
+// never what it delivers: slog's JSON handler encodes a struct with encoding/json, which
+// writes a delivery's credential as the wire does.
+func (c WorkspaceCommand) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("compute", c.Compute), slog.String("workspace", c.Workspace),
+		slog.Any("deliveries", c.Deliveries.Kinds()))
+}
+
+// DeliveryRepositoryToken is a workspace's repository token (#1001, ADR-017): an
+// installation token of its target's workspaces App for its one repository, which the
+// guest's credential helper hands git. Repository, Token and ExpiresAt carry it.
+const DeliveryRepositoryToken = "repository-token"
+
 // WorkspaceDelivery is one thing handed to a workspace's guest at its delivery stage:
-// its kind, which says how the guest receives it and which issue defines it.
+// its kind, which says how the guest receives it and which issue defines it, and the
+// fields that kind reads.
 type WorkspaceDelivery struct {
 	Kind string `json:"kind"`
+	// Repository, Token and ExpiresAt are a repository token's (DeliveryRepositoryToken):
+	// the owner/name it reaches, the token, and when GitHub stops accepting it.
+	Repository string      `json:"repository,omitempty"`
+	Token      *Credential `json:"token,omitempty"`
+	ExpiresAt  time.Time   `json:"expires_at,omitzero"`
 }
+
+// maxDeliveredToken bounds a delivered token, as the guest's document does.
+const maxDeliveredToken = 4096
+
+// Check refuses a delivery of a kind nothing defines, or one missing what its kind
+// reads. It judges the shape alone (the guest's document checks the credential where
+// it is made) and its words quote none of it.
+func (d WorkspaceDelivery) Check() error {
+	switch d.Kind {
+	case DeliveryRepositoryToken:
+		switch {
+		case d.Repository == "":
+			return errors.New("a repository token's delivery names no repository")
+		case d.Token == nil || *d.Token == "" || len(*d.Token) > maxDeliveredToken:
+			return errors.New("a repository token's delivery carries no token, or one longer than GitHub mints")
+		case !printableToken(string(*d.Token)):
+			return errors.New("a repository token's delivery carries a token with a space, a control character " +
+				"or a byte outside ASCII, which git could not be given")
+		case d.ExpiresAt.IsZero():
+			return errors.New("a repository token's delivery does not say when it expires")
+		}
+
+		return nil
+	default:
+		return fmt.Errorf("a delivery of kind %q, which nothing defines", boundedKind(d.Kind))
+	}
+}
+
+// LogValue renders a delivery by its kind, repository and expiry, never its credential.
+func (d WorkspaceDelivery) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("kind", d.Kind), slog.String("repository", d.Repository),
+		slog.Time("expires_at", d.ExpiresAt))
+}
+
+// printableToken says a token is printable ASCII with no space, as git's credential
+// protocol carries one on a line of its own.
+func printableToken(tok string) bool {
+	for i := range len(tok) {
+		if tok[i] <= ' ' || tok[i] >= 0x7f {
+			return false
+		}
+	}
+
+	return true
+}
+
+// boundedKind is a kind as an error may name it: short, since it is the sender's.
+func boundedKind(kind string) string {
+	const most = 40
+	if len(kind) > most {
+		return kind[:most] + "..."
+	}
+
+	return kind
+}
+
+// Credential is a secret the wire carries to a node: a workspace's repository token.
+//
+// EVERY RENDERING BUT THE WIRE'S IS REDACTED: String, GoString, Format and LogValue, on
+// value receivers, so a credential reached through any field of a command prints
+// "[redacted]". AND IT IS HELD BY POINTER (WorkspaceDelivery.Token), never as a value: a
+// verb fmt refuses (%p, %w, %t) turns every method off and prints what it was given as
+// it is, which for a string is the secret (measured 2026-12-01: a named string printed
+// `%!p(nodeapi.Credential=<the token>)`), and for a pointer, at any depth, an address.
+// encoding/json writes the string the pointer holds, because it is the wire's encoding
+// and the node needs the value, as JITResponse.Config does; so Command,
+// WorkspaceCommand, WorkspaceDelivery and WorkspaceDeliveries each render themselves to
+// slog without it, since slog's JSON handler encodes what has no LogValue with
+// encoding/json.
+type Credential string
+
+// NewCredential is secret as the wire carries it, nil for none.
+func NewCredential(secret string) *Credential {
+	if secret == "" {
+		return nil
+	}
+
+	c := Credential(secret)
+
+	return &c
+}
+
+// Reveal is the credential, for the one conversion into what the guest reads.
+func (c Credential) Reveal() string { return string(c) }
+
+func (c Credential) redacted() string {
+	if c == "" {
+		return ""
+	}
+
+	return "[redacted]"
+}
+
+// String covers %v and %s.
+func (c Credential) String() string { return c.redacted() }
+
+// GoString covers %#v.
+func (c Credential) GoString() string { return c.redacted() }
+
+// Format catches every other verb fmt consults a method for.
+func (c Credential) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, c.redacted()); err != nil {
+		return
+	}
+}
+
+// LogValue is the slog-safe rendering.
+func (c Credential) LogValue() slog.Value { return slog.StringValue(c.redacted()) }
 
 // WorkspaceNetwork is a workspace's network on the wire: what its guest may reach, in
 // a tier's egress grammar, and the ports the relay may open a connection to. Both are

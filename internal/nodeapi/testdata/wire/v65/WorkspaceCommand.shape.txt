@@ -74,11 +74,10 @@ WorkspaceCommand.network.previews[].url string
 WorkspaceCommand.deliveries tag omitempty
 WorkspaceCommand.deliveries slice
 WorkspaceCommand.deliveries[].kind string
-WorkspaceCommand.browser tag omitempty
-WorkspaceCommand.browser pointer
-WorkspaceCommand.browser.session string
-WorkspaceCommand.browser.identity string
-WorkspaceCommand.browser.learn tag omitempty
-WorkspaceCommand.browser.learn bool
-WorkspaceCommand.browser.open tag omitempty
-WorkspaceCommand.browser.open bool
+WorkspaceCommand.deliveries[].repository tag omitempty
+WorkspaceCommand.deliveries[].repository string
+WorkspaceCommand.deliveries[].token tag omitempty
+WorkspaceCommand.deliveries[].token pointer
+WorkspaceCommand.deliveries[].token string
+WorkspaceCommand.deliveries[].expires_at tag omitzero
+WorkspaceCommand.deliveries[].expires_at time
