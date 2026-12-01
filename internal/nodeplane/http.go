@@ -424,6 +424,9 @@ func Handler(log *slog.Logger, p *Plane, store LeaseStore, jit JITSource, opts .
 	mux.HandleFunc("POST /v1/nodes/{node}/renew", h.forNode(h.renew))
 	mux.HandleFunc("POST /v1/nodes/{node}/logs", h.forNode(h.logChunk))
 	mux.HandleFunc("POST /v1/nodes/{node}/streams/{stream}", h.forNode(h.stream))
+	// A RELAY CHANNEL IS NEW WORK: only the process registered now may dial one, since
+	// every stream opened on it reaches what that process holds.
+	mux.HandleFunc("POST /v1/nodes/{node}/channels/{class}", h.forNewWork(h.channel))
 	// forNode, BECAUSE THE PROCESS THAT ASKS HAS LOST THE NAME: it is a superseded
 	// process saying what it already holds, and this route gives it no name and no work.
 	mux.HandleFunc("POST /v1/nodes/{node}/custody", h.forNode(h.claimCustody))
@@ -431,6 +434,7 @@ func Handler(log *slog.Logger, p *Plane, store LeaseStore, jit JITSource, opts .
 	// forNewWork, BECAUSE THE ROW IS READ UNDER THE REGISTRATION IN FORCE: a superseded
 	// process's word on its store would be taken as its replacement's.
 	mux.HandleFunc("POST /v1/nodes/{node}/cache-store", h.forNewWork(h.cacheStore))
+	mux.HandleFunc("POST /v1/nodes/{node}/memory", h.forNewWork(h.nodeMemory))
 
 	return mux
 }
@@ -505,6 +509,9 @@ type handler struct {
 	// egress keeps egress reports; nil when the lease store keeps none, and the
 	// route refuses.
 	egress EgressReportStore
+	// early remembers what GitHub's record of a named run said about a lease not
+	// yet bound, and bounds how often it is asked (#948).
+	early earlyAuthorities
 	// authorities remembers what GitHub's record said about a running job, so a
 	// job whose cache calls cannot be proved does not ask GitHub on every call.
 	authorities authorityMemory
@@ -1435,6 +1442,10 @@ func (h *handler) register(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	res, err := h.plane.register(r.Context(), req, intent, negotiated, nodeWire)
+	if err == nil {
+		h.plane.registered(req.Node)
+	}
+
 	if err != nil {
 		// TWO KINDS OF NO, and conflating them was the bug. A verdict — wrong
 		// protocol version, foreign deployment — cannot be fixed by retrying, and
@@ -2592,7 +2603,11 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 			Authority: *nodeapiAuthority(server.ScopedCacheAuthority(spec, a)),
 		})
 	}
-	if spec.Publish != config.CachePublishDefaultBranch || bindingErr != nil {
+	// BOUND MEANS A JOB, NOT A ROW: the runner's row is written when its
+	// registration is minted, and names a job only once JobStarted has.
+	jobBound := bindingErr == nil && binding.JobID != ""
+	runHint := cacheRunHint(r)
+	if spec.Publish != config.CachePublishDefaultBranch || (!jobBound && runHint <= 0) {
 		answer(unproven)
 		return
 	}
@@ -2604,6 +2619,22 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 	evidence, ok := src.(server.RunEvidence)
 	if !ok {
 		answer(unproven)
+		return
+	}
+	// NOT BOUND YET, AND THE NODE NAMED A RUN: GitHub's record of that run may prove
+	// the job before JobStarted does, for reads only (server.DecideEarlyCacheAuthority).
+	if !jobBound {
+		runners, ok := src.(server.RunRunners)
+		if !ok {
+			answer(unproven)
+			return
+		}
+		answer(h.early.resolve(r.Context(), leaseID, runHint, time.Now(), func(
+			ctx context.Context,
+		) (dispatch.CacheAuthority, error) {
+			return server.EarlyCacheAuthority(ctx, evidence, runners, leaseID,
+				provider.InstanceName(leaseID), runHint, spec.Owner, spec.Repository)
+		}, h.log))
 		return
 	}
 	authority := h.authorities.resolve(r.Context(), leaseID, binding, time.Now(), func(
@@ -2618,6 +2649,119 @@ func (h *handler) cacheAuthority(w http.ResponseWriter, r *http.Request) {
 		return authority, err == nil
 	})
 	answer(authority)
+}
+
+// cacheRunHint is the run a cache-authority request names, or zero for none or
+// for one that is not a positive number. It is the guest's, and only says where
+// to look.
+func cacheRunHint(r *http.Request) int64 {
+	run, err := strconv.ParseInt(r.URL.Query().Get(nodeapi.CacheAuthorityRunParam), 10, 64)
+	if err != nil || run <= 0 {
+		return 0
+	}
+
+	return run
+}
+
+// How often a lease not yet bound may have a named run read, and how many times
+// in all. The record names a job's runner a median of 2 s and at most 4 s after
+// GitHub starts it (#948, 2026-11-29), so a few reads a few seconds apart find
+// it, and a run that never names this lease's runner stops costing reads.
+const (
+	earlyRetryAfter = 3 * time.Second
+	earlyMaxReads   = 8
+)
+
+// earlyMaxLeases bounds how many leases the early answers are kept for at once,
+// far past a fleet's running jobs; a lease past it is answered unbound and
+// waits for its binding as before.
+const earlyMaxLeases = 4096
+
+// earlyAuthorities keeps, per lease, the run its node first named, the early
+// answer once one is proved, and when the record may next be read. One read at a
+// time per lease: a call that finds one in flight, or comes before the next read
+// is due, or after the last, or names another run than the lease's first, is
+// answered unbound and waits as it would have. The zero value is ready.
+type earlyAuthorities struct {
+	mu      sync.Mutex
+	entries map[string]*earlyAuthority
+}
+
+type earlyAuthority struct {
+	run     int64
+	proved  *dispatch.CacheAuthority
+	reads   int
+	next    time.Time
+	asking  bool
+	touched time.Time
+}
+
+func (m *earlyAuthorities) resolve(
+	ctx context.Context, leaseID string, runID int64, now time.Time,
+	read func(context.Context) (dispatch.CacheAuthority, error), log *slog.Logger,
+) dispatch.CacheAuthority {
+	unbound := dispatch.CacheAuthority{LeaseID: leaseID}
+
+	m.mu.Lock()
+	if m.entries == nil {
+		m.entries = make(map[string]*earlyAuthority)
+	}
+	entry := m.entries[leaseID]
+	if entry == nil {
+		// PRUNED ONLY WHEN A LEASE IS ADDED, so an ask about a known lease costs no
+		// walk of the map.
+		for k, old := range m.entries {
+			if !old.asking && now.Sub(old.touched) > authorityDecidedFor {
+				delete(m.entries, k)
+			}
+		}
+		if len(m.entries) >= earlyMaxLeases {
+			m.mu.Unlock()
+
+			return unbound
+		}
+		entry = &earlyAuthority{run: runID}
+		m.entries[leaseID] = entry
+	}
+	entry.touched = now
+	switch {
+	case entry.run != runID:
+		// A LEASE NAMES ONE RUN: another is not read, so naming a new run is never
+		// a new budget.
+		m.mu.Unlock()
+
+		return unbound
+	case entry.proved != nil:
+		answer := *entry.proved
+		m.mu.Unlock()
+
+		return answer
+	case entry.asking, now.Before(entry.next), entry.reads >= earlyMaxReads:
+		m.mu.Unlock()
+
+		return unbound
+	}
+	entry.asking = true
+	entry.reads++
+	m.mu.Unlock()
+
+	authority, err := read(ctx)
+	if err != nil {
+		log.Warn("could not read GitHub's record of the run a job named; its first cache call waits for "+
+			"the job to be bound", "lease", leaseID, "run", runID, "error", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry.asking = false
+	entry.next = now.Add(earlyRetryAfter)
+	if err == nil && authority.Proven && authority.Provisional && authority.JobID != "" {
+		entry.proved = &authority
+
+		return authority
+	}
+
+	return unbound
 }
 
 // How long an answer about a running job stands. A decided one describes a

@@ -448,5 +448,7 @@ func backupPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need 
 	}
 
 	return append(needs, unitpath.Need{Path: localBackupDir, Access: unitpath.Write,
-		Why: "where the packaged unit writes each archive"})
+		Why: "where the packaged unit writes each archive"},
+		unitpath.Need{Path: localSealingKeyBackupDir, Access: unitpath.Write,
+			Why: "where the packaged unit writes the sealing key archive, apart from the ledger's"})
 }

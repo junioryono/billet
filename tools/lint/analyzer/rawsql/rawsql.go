@@ -116,7 +116,7 @@ var sqlResults = map[string]bool{
 
 func run(pass *analysis.Pass) (any, error) {
 	for _, file := range pass.Files {
-		name := pass.Fset.Position(file.Pos()).Filename
+		name := pass.Fset.PositionFor(file.Pos(), false).Filename
 
 		// GENERATED CODE IS THE COMPILED QUERY SET, not a hand-written statement,
 		// and test files are exempt for the reason in the package comment.

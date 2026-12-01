@@ -379,7 +379,7 @@ func bareTokenHelper(t *testing.T, helper string) string {
 	t.Helper()
 
 	script := filepath.Join(t.TempDir(), "helper.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\n[ \"$1\" = get ] || exit 0\n"+
+	if err := forkSafeWriteFile(script, []byte("#!/bin/sh\n[ \"$1\" = get ] || exit 0\n"+
 		"token=$("+strings.TrimPrefix(helper, "!")+" --format token) || exit 1\n"+
 		"printf 'username=x-access-token\\npassword=%s\\n' \"$token\"\n"), 0o700); err != nil {
 		t.Fatal(err)

@@ -1,0 +1,4 @@
+WorkspaceNetwork.allow slice
+WorkspaceNetwork.allow[] string
+WorkspaceNetwork.preview_ports slice
+WorkspaceNetwork.preview_ports[] uint16

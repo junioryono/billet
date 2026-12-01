@@ -286,6 +286,28 @@ type Rollout struct {
 	TerminalReason  string
 }
 
+type SealingEvent struct {
+	ID     string
+	At     string
+	Kind   string
+	KeyID  string
+	Domain string
+	Owner  string
+	Actor  string
+	Detail string
+}
+
+type SealingKey struct {
+	ID          string
+	Provider    string
+	Ref         string
+	Fingerprint string
+	State       string
+	CreatedBy   string
+	CreatedAt   string
+	RetiredAt   string
+}
+
 type StrandedTier struct {
 	Tier       string
 	AskedSince string
@@ -324,6 +346,7 @@ type Workspace struct {
 	OwnerID        int64
 	OrganisationID int64
 	RepositoryID   int64
+	Network        string
 }
 
 type WorkspaceCompute struct {

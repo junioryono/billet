@@ -155,6 +155,71 @@ func New(a *alloc.Allocator, wire Wire, cfg *config.WorkspacesConfig, deployment
 // CreateRequest asks for a workspace.
 type CreateRequest struct {
 	Owner, Organisation, Repository, Name, GoldenID, By string
+	// Network is the egress list and preview ports the workspace asks for, which the
+	// configured server.workspaces.network must cover; nil is the configured one.
+	Network *workspace.Network
+}
+
+// configuredNetwork is server.workspaces.network as a workspace's: the most any
+// workspace may reach, now.
+func (c *Controller) configuredNetwork() (workspace.Network, error) {
+	// A CONTROLLER WITH NO CONFIGURATION ONLY SETTLES WHAT IS OUTSTANDING, and starts
+	// nothing.
+	if c.cfg == nil {
+		return workspace.Network{}, ErrNotConfigured
+	}
+
+	if c.cfg.Network == nil || c.cfg.Network.Egress == nil {
+		return workspace.Network{}, errors.New("server.workspaces.network names no egress list, and a " +
+			"workspace's egress is always one")
+	}
+
+	return workspace.Network{Allow: c.cfg.Network.Egress.Allow, PreviewPorts: c.cfg.Network.PreviewPorts}, nil
+}
+
+// withinConfigured refuses a recorded network wider than the configured one is now: a
+// narrowed configuration reaches every VMM started after it, a fork's included, never
+// only the workspaces created after it.
+func (c *Controller) withinConfigured(raw string) (workspace.Network, error) {
+	recorded, err := workspace.ParseNetwork(raw)
+	if err != nil {
+		return workspace.Network{}, err
+	}
+
+	configured, err := c.configuredNetwork()
+	if err != nil {
+		return workspace.Network{}, err
+	}
+
+	if err := recorded.Within(configured); err != nil {
+		return workspace.Network{}, fmt.Errorf("its recorded network is wider than server.workspaces.network now: "+
+			"%w", err)
+	}
+
+	return recorded, nil
+}
+
+// resolveNetwork is the network a workspace is recorded with: the configured one when
+// the request names none, and the request's only when the configured one covers it.
+func (c *Controller) resolveNetwork(requested *workspace.Network) (workspace.Network, error) {
+	configured, err := c.configuredNetwork()
+	if err != nil {
+		return workspace.Network{}, err
+	}
+
+	if requested == nil {
+		return configured, nil
+	}
+
+	if err := requested.Check(); err != nil {
+		return workspace.Network{}, err
+	}
+
+	if err := requested.Within(configured); err != nil {
+		return workspace.Network{}, err
+	}
+
+	return *requested, nil
 }
 
 // Create records a workspace from a published golden, its first compute placed and
@@ -169,8 +234,13 @@ func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.W
 	}
 
 	// THE SHAPE FIRST, so a request GitHub could not name is refused before GitHub is
-	// asked about it.
+	// asked about it, and so is a network the configuration does not allow.
 	if err := workspace.CheckOwner(req.Owner, req.Organisation, req.Repository); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
+	}
+
+	network, err := c.resolveNetwork(req.Network)
+	if err != nil {
 		return workspace.Workspace{}, fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, err)
 	}
 
@@ -186,7 +256,7 @@ func (c *Controller) Create(ctx context.Context, req CreateRequest) (workspace.W
 	ws, _, err := c.alloc.CreateWorkspace(ctx, alloc.CreateRequest{
 		Owner: req.Owner, Organisation: req.Organisation, OwnerID: proved.User, OrganisationID: proved.Organisation,
 		Repository: req.Repository, RepositoryID: proved.Repository, Name: req.Name, GoldenID: req.GoldenID,
-		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner,
+		CreatedBy: req.By, MaxPerOwner: c.cfg.MaxPerOwner, Network: network,
 	})
 
 	return ws, err
@@ -206,6 +276,12 @@ func (c *Controller) Fork(ctx context.Context, sourceID, name, branch, by string
 	source, err := c.alloc.Workspace(ctx, sourceID)
 	if err != nil {
 		return workspace.Workspace{}, err
+	}
+
+	// A FORK REACHES WHAT ITS SOURCE DOES, and only while the configuration still allows
+	// it: refused before GitHub is asked.
+	if _, err := c.withinConfigured(source.Network); err != nil {
+		return workspace.Workspace{}, fmt.Errorf("%w: a fork of %s: %w", alloc.ErrWorkspaceRefused, source.ID, err)
 	}
 
 	proved := alloc.ProvedOwner{User: source.OwnerID, Organisation: source.OrganisationID,
@@ -528,6 +604,15 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 		defer cancel()
 
 		return false, c.alloc.MarkComputeUnattempted(recordCtx, cmp.ID, epoch)
+	case res.Workspace.Stopped:
+		// NO VMM, AND A CHECKOUT THAT MAY HOLD A GUEST'S WRITES (#976): a start whose
+		// answer was lost after its guest ran, and whose VMM then ended. The compute is
+		// gone on the node's proof, and the workspace goes to recovery, its checkout
+		// kept, rather than destroyed as one that never ran.
+		c.log.Warn("a start left no VMM and a checkout that may hold a guest's writes; the workspace needs "+
+			"recovery", "compute", cmp.ID, "node", cmp.Node, "reason", res.Error)
+
+		return false, c.alloc.MarkComputeGone(ctx, cmp.ID, epoch, workspace.ProofTeardownStopped, "")
 	case res.Workspace.NothingStarted:
 		// A HOST THAT NO LONGER HOLDS THE GOLDEN is recorded so, in the transaction that
 		// refuses the start, so that no later create of an unshared golden is placed
@@ -559,8 +644,16 @@ func (c *Controller) stop(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
+	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT: an
+	// older one, a host downgraded under it, would stop the VMM, answer stopped and leave
+	// the checkout mapped, so the stop waits, charged, until the host speaks it.
+	dispatch := nodeplane.WorkspaceDispatch{}
+	if cmp.Kind == workspace.KindWorkspace {
+		dispatch.MinWire = nodeapi.VersionWorkspaceNetwork
+	}
+
 	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,
-		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, nodeplane.WorkspaceDispatch{})
+		nodeapi.WorkspaceCommand{Compute: cmp.ID, Provider: cmp.Provider}, dispatch)
 	if err != nil {
 		return err
 	}

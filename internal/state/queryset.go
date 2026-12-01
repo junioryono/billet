@@ -186,6 +186,8 @@ type ReadOps interface {
 	ReadJobWait(ctx context.Context, leaseID string) (ledgerdb.ReadJobWaitRow, error)
 	ListJobWaits(ctx context.Context, arg ledgerdb.ListJobWaitsParams) ([]ledgerdb.ListJobWaitsRow, error)
 	ListJobFacts(ctx context.Context, arg ledgerdb.ListJobFactsParams) ([]ledgerdb.ListJobFactsRow, error)
+	ListJobDetailPage(ctx context.Context,
+		arg ledgerdb.ListJobDetailPageParams) ([]ledgerdb.ListJobDetailPageRow, error)
 	ListPoolOrders(ctx context.Context) ([]ledgerdb.PoolOrder, error)
 	ListJobRuntimes(ctx context.Context, arg ledgerdb.ListJobRuntimesParams) ([]ledgerdb.ListJobRuntimesRow, error)
 	ListJobsForExport(ctx context.Context,
@@ -251,6 +253,7 @@ type ReadOps interface {
 	ReadRolloutNodeProgress(ctx context.Context, arg ledgerdb.ReadRolloutNodeProgressParams) (ledgerdb.ReadRolloutNodeProgressRow, error)
 	TotalUsage(ctx context.Context) (ledgerdb.TotalUsageRow, error)
 	UsageByNode(ctx context.Context) ([]ledgerdb.UsageByNodeRow, error)
+	ListGuardedCharges(ctx context.Context) ([]ledgerdb.ListGuardedChargesRow, error)
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
@@ -285,6 +288,14 @@ type ReadOps interface {
 	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
+	// Sealing (migration 90).
+	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
+	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
+	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
+	ListSealingEvents(ctx context.Context, maxRows int64) ([]ledgerdb.SealingEvent, error)
+	ListSealingKeys(ctx context.Context) ([]ledgerdb.SealingKey, error)
+	ReadSealingDataKey(ctx context.Context, arg ledgerdb.ReadSealingDataKeyParams) (ledgerdb.ReadSealingDataKeyRow,
+		error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -507,6 +518,14 @@ type WriteOps interface {
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)
 	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
 	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
+
+	// Sealing (migration 90).
+	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
+	InsertSealingEvent(ctx context.Context, arg ledgerdb.InsertSealingEventParams) error
+	InsertSealingKey(ctx context.Context, arg ledgerdb.InsertSealingKeyParams) error
+	RewrapSealingDataKey(ctx context.Context, arg ledgerdb.RewrapSealingDataKeyParams) (int64, error)
+	SetSealingKeyState(ctx context.Context, arg ledgerdb.SetSealingKeyStateParams) (int64, error)
+	ShredSealingDataKey(ctx context.Context, arg ledgerdb.ShredSealingDataKeyParams) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

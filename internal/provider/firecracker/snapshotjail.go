@@ -341,10 +341,17 @@ func (p *Provider) restoreInto(
 		return nil, err
 	}
 
-	res.Unique = &uniqueRecord{MachineID: id.MachineID, HostKeys: id.HostKeys, Hostname: id.Hostname,
+	// READ AGAIN rather than taken from res, under the lease's lock the start holds, so
+	// nothing recorded since the claim is written back over.
+	recorded, err := resourcesOf(j)
+	if err != nil {
+		return nil, err
+	}
+
+	recorded.Unique = &uniqueRecord{MachineID: id.MachineID, HostKeys: id.HostKeys, Hostname: id.Hostname,
 		Docker: id.Docker}
 
-	if err := p.writeResources(j, res); err != nil {
+	if err := p.writeResources(j, recorded); err != nil {
 		return nil, err
 	}
 

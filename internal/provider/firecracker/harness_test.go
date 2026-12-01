@@ -64,6 +64,8 @@ type fakeVMM struct {
 	ignoreResumeFlag bool
 	// stayPausedOnResume makes a resume answer success and leave the guest paused.
 	stayPausedOnResume bool
+	// onLoad runs as a snapshot is loaded, holding mu: the guest it loads is at its hold.
+	onLoad func()
 	// createTakes is how long writing a snapshot holds its call open.
 	createTakes time.Duration
 	// root is the jail root the VMM is chrooted in, where a snapshot it is asked to
@@ -75,6 +77,9 @@ type fakeVMM struct {
 	// many PATCHes of a drive still to come fail.
 	onPatch          func()
 	failDrivePatches int
+	// beforeInfo runs as GET / is asked, before it is answered, holding mu, so a test
+	// can choose the state each question is answered with.
+	beforeInfo func()
 	// vcpus and memMiB are the guest shape it reports, as a loaded snapshot set it.
 	vcpus  int
 	memMiB int64
@@ -150,6 +155,10 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method == http.MethodGet && r.URL.Path == "/" {
+		if v.beforeInfo != nil {
+			v.beforeInfo()
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		writeJSON(w, map[string]string{
 			"id": v.id, "state": v.state, "vmm_version": "1.16.1", "app_name": "Firecracker",
@@ -200,6 +209,10 @@ func (v *fakeVMM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case r.Method == http.MethodPut && r.URL.Path == "/snapshot/load":
+		if v.onLoad != nil {
+			v.onLoad()
+		}
+
 		if resume, isBool := body["resume_vm"].(bool); (isBool && resume) || v.ignoreResumeFlag {
 			v.state = "Running"
 		} else {
@@ -361,6 +374,26 @@ type fakeDisk struct {
 	onShare  func()
 	// fetchErr fails FetchGoldenFiles after it is recorded.
 	fetchErr error
+
+	// volumeCalls records every workspace volume call as "verb name [deployment size]";
+	// claimErr, mapErr, unmapErr and discardVolumeErr fail them, and onClaim, onMap and
+	// onUnmap run inside one, so a test can see what the host held at that moment.
+	volumeCalls      []string
+	claimErr         error
+	mapErr           error
+	unmapErr         error
+	discardVolumeErr error
+	onClaim          func()
+	onMap            func()
+	onUnmap          func()
+	onDiscardVolume  func()
+	// attached is the checkout's attachment mark, markErr fails a mark and
+	// attachedErr a read of it.
+	attached    bool
+	markErr     error
+	attachedErr error
+	// mapAnswers are the devices successive maps answer, theCheckoutDevice once spent.
+	mapAnswers []string
 }
 
 // fakeShare is one golden's files in the fake store.
@@ -796,6 +829,16 @@ type fakeHold struct {
 	// silentUntilClosed makes it answer nothing until the node hangs up.
 	whileProving      func(instance string)
 	silentUntilClosed bool
+}
+
+// restored is a snapshot loaded into instance's VMM: a guest at its hold again, held
+// and unproved, whatever a guest before it said.
+func (f *fakeHold) restored(instance string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.released, f.vanished = false, false
+	delete(f.proved, instance)
 }
 
 // provedIdentity is the identity a fake guest proves: its own, from its name.
@@ -1427,6 +1470,7 @@ func (h *harness) serveVMM(t *testing.T, id string) *fakeVMM {
 
 	v.mu.Lock()
 	v.root = h.p.jailFor(id).root()
+	v.onLoad = func() { h.hold.restored(id) }
 	v.mu.Unlock()
 
 	return v

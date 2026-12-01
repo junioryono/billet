@@ -1,0 +1,3 @@
+SSHAttachSpec.host string
+SSHAttachSpec.port int
+SSHAttachSpec.host_key string

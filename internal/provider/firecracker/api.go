@@ -138,6 +138,10 @@ type instanceInfo struct {
 // will never run anything, because whatever would have started it is gone.
 const stateRunning = "Running"
 
+// stateNotStarted is the state a VMM answers before its guest is started or loaded
+// (measured on v1.16.1).
+const stateNotStarted = "Not started"
+
 // info reads the VMM's own account of itself.
 //
 // The ONLY authority for whether a microVM is running, and it is authoritative in

@@ -732,15 +732,15 @@ func valueAfter(args []string, key string) string {
 	return ""
 }
 
-func cacheClient(t *testing.T, f *cacheFake) *Client {
+func cacheClient(t *testing.T, f *cacheFake, opts ...Option) *Client {
 	t.Helper()
 
-	c, err := New(valid(), WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"),
+	c, err := New(valid(), append([]Option{WithBinary("/usr/bin/rbd"), WithCephBinary("/usr/bin/ceph"),
 		withRunner(f.run), withFilesystemVerifier(func(context.Context, string) (storecontract.Filesystem, error) {
 			return storecontract.Filesystem{
 				Type: "ext4", UUID: "dcab7af5-4ae7-4cc1-8ddb-1db18956c389", Clean: true,
 			}, nil
-		}), WithCacheSessions(f.readSessions))
+		}), WithCacheSessions(f.readSessions)}, opts...)...)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

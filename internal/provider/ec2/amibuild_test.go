@@ -370,7 +370,7 @@ func TestTheRunnerAcceptsThePayloadsTree(t *testing.T) {
 					t.Fatal(err)
 				}
 
-				if err := forkSafeWriteFile(path, bodies[name]); err != nil {
+				if err := forkSafeWriteFile(path, bodies[name], 0o755); err != nil {
 					t.Fatal(err)
 				}
 
