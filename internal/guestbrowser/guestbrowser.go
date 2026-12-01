@@ -1,5 +1,5 @@
 // Package guestbrowser is the browser engine in a guest, `billet guest browser serve`
-// (ADR-040, #1021): one Chrome that an application or an agent drives over CDP, that a
+// (ADR-041, #1021): one Chrome that an application or an agent drives over CDP, that a
 // person can watch and take over, and whose state is packed by an allowlist and
 // restored, shared by application browser sessions (#1022) and workspace browser
 // sessions (#1019). It holds both halves of the protocol its node speaks, the guest's

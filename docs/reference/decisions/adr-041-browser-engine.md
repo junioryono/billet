@@ -1,4 +1,4 @@
-# ADR-040: A browser engine in the guest
+# ADR-041: A browser engine in the guest
 
 Accepted, 2026-12-01. Issue #1021.
 
