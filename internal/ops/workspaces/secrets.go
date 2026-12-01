@@ -530,8 +530,10 @@ func quietParser(fs *flag.FlagSet, usage string) func(args []string) error {
 	return func(args []string) error {
 		err := fs.Parse(args)
 		if errors.Is(err, flag.ErrHelp) {
+			// THE FLAG PACKAGE'S OWN HEADER, which the CLI reference's test reads to
+			// prove a documented command reached its own flag set.
 			fs.SetOutput(out)
-			fmt.Fprintf(out, "usage: %s\n", usage)
+			fmt.Fprintf(out, "Usage of %s:\n  %s\n", fs.Name(), usage)
 			fs.PrintDefaults()
 
 			return err
