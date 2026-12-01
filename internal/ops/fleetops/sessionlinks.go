@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"strconv"
 	"time"
 
@@ -13,28 +14,42 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 )
 
-// linksPage is how many links `billet sessions links` reads at a time.
-const linksPage = 1000
+// linksListed bounds the links `billet sessions links` lists.
+const linksListed = 100_000
 
-// allLinks is every link, read page by page of the given size until a short
-// one, so an operator auditing the links is shown all of them.
-func allLinks(ctx context.Context, a *alloc.Allocator, page int) ([]alloc.EdgeGitHubLink, error) {
-	var (
-		out                       []alloc.EdgeGitHubLink
-		afterIssuer, afterSubject string
-	)
-	for {
-		links, err := a.GitHubLinks(ctx, afterIssuer, afterSubject, page)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, links...)
-		if len(links) < page {
-			return out, nil
-		}
-		last := links[len(links)-1]
-		afterIssuer, afterSubject = last.Issuer, last.Subject
+// allLinks is every link, read in one statement, so the list is one moment's:
+// an account moving from one subject to another while it is read appears under
+// one of them. More than most is refused, never listed in part as though it
+// were all.
+func allLinks(ctx context.Context, a *alloc.Allocator, most int) ([]alloc.EdgeGitHubLink, error) {
+	links, err := a.GitHubLinks(ctx, "", "", most+1)
+	switch {
+	case err != nil:
+		return nil, err
+	case len(links) > most:
+		return nil, fmt.Errorf("there are more than %d links, more than this command lists; read them from the "+
+			"ledger's edge_github_links table", most)
 	}
+
+	return links, nil
+}
+
+// firstError is a writer that keeps the first error a write answered, so a list
+// cut short by its destination fails the command rather than ending as though
+// whole.
+type firstError struct {
+	w   io.Writer
+	err error
+}
+
+func (f *firstError) Write(p []byte) (int, error) {
+	if f.err != nil {
+		return 0, f.err
+	}
+	n, err := f.w.Write(p)
+	f.err = err
+
+	return n, err
 }
 
 // githubOf is the GitHub person a session's row records, quoted, as the list
@@ -79,10 +94,11 @@ func cmdSessionsLinks(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	links, err := allLinks(ctx, a, linksPage)
+	links, err := allLinks(ctx, a, linksListed)
 	if err != nil {
 		return err
 	}
+	dst := &firstError{w: env.Stdout}
 
 	if *asJSON {
 		out := make([]linkJSON, 0, len(links))
@@ -96,28 +112,28 @@ func cmdSessionsLinks(ctx context.Context, env cli.Env, args []string) error {
 		if err != nil {
 			return fmt.Errorf("encode the links: %w", err)
 		}
-		fmt.Fprintf(env.Stdout, "%s\n", body)
+		fmt.Fprintf(dst, "%s\n", body)
 
-		return nil
+		return dst.err
 	}
 
 	if len(links) == 0 {
-		fmt.Fprintln(env.Stdout, "Nobody has linked a GitHub account.")
+		fmt.Fprintln(dst, "Nobody has linked a GitHub account.")
 
-		return nil
+		return dst.err
 	}
 
 	// EVERY NAME A PERSON, THEIR ISSUER OR GITHUB CHOSE IS QUOTED, so none can forge
 	// a line of this list.
-	fmt.Fprintf(env.Stdout, "%-38s  %-24s  %-20s  %s\n", "SUBJECT", "GITHUB", "LINKED", "ISSUER")
+	fmt.Fprintf(dst, "%-38s  %-24s  %-20s  %s\n", "SUBJECT", "GITHUB", "LINKED", "ISSUER")
 	for i := range links {
 		l := &links[i]
-		fmt.Fprintf(env.Stdout, "%-38s  %-24s  %-20s  %s\n", strconv.Quote(l.Subject),
+		fmt.Fprintf(dst, "%-38s  %-24s  %-20s  %s\n", strconv.Quote(l.Subject),
 			strconv.Quote(l.GitHubLogin)+" ("+strconv.FormatInt(l.GitHubID, 10)+")",
 			l.LinkedAt.UTC().Format(time.RFC3339), strconv.Quote(l.Issuer))
 	}
 
-	return nil
+	return dst.err
 }
 
 // cmdSessionsUnlink removes the GitHub account a subject of an issuer linked and

@@ -106,6 +106,10 @@ func (a *Allocator) CreateLinkedEdgeSession(ctx context.Context, s NewEdgeSessio
 	)
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if !s.ExpiresAt.After(a.now()) {
+			return ErrEdgeSessionExpired
+		}
+
 		got, err := readGitHubLink(ctx, state.ReadQueries(tx), s.Issuer, s.Subject)
 		switch {
 		case errors.Is(err, ErrNoGitHubLink):
@@ -173,6 +177,11 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 		case err != nil:
 			return fmt.Errorf("alloc: read who has linked GitHub account %d: %w", l.GitHubID, err)
 		case holder != l.Subject:
+			// EVEN A CONFLICT IS ANSWERED ONLY TO A REQUEST STILL VOUCHED FOR.
+			if err := stillVouched(a.now(), l.NotAfter, expires); err != nil {
+				return err
+			}
+
 			return ErrGitHubLinkedElsewhere
 		}
 
@@ -320,6 +329,11 @@ func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID
 		case err != nil:
 			return fmt.Errorf("alloc: remove the GitHub link of %s: %w", subject, err)
 		case n == 0:
+			// NOTHING TO REMOVE is answered only to a request still vouched for.
+			if sessionID != "" {
+				return stillVouched(a.now(), notAfter, expires)
+			}
+
 			return nil
 		}
 		removed = true

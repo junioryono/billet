@@ -866,7 +866,8 @@ func TestAnOrdinaryIssuerSignInCarriesTheLink(t *testing.T) {
 }
 
 // A PERSON WITH SEVERAL SESSIONS WHOSE LINK COULD NOT BE CONFIRMED is settled only
-// once the end of every one of them is written, never on the first alone.
+// once the end of every one of them is written: with one written and the other
+// not, they stay unsettled and their sessions unserved; with both, they settle.
 func TestAPersonIsSettledOnlyOnceEverySessionIsEnded(t *testing.T) {
 	t.Parallel()
 
@@ -875,29 +876,43 @@ func TestAPersonIsSettledOnlyOnceEverySessionIsEnded(t *testing.T) {
 	first, second := r.proxySignIn("tok-ursula"), r.proxySignIn("tok-ursula")
 	a, b := r.sessionIDOf(first), r.sessionIDOf(second)
 
-	expires := r.clock.Now().Add(time.Hour)
 	r.store.mu.Lock()
-	r.store.endErr = errors.New("the ledger is away")
+	r.store.endFails = map[string]bool{a: true, b: true}
 	r.store.mu.Unlock()
+	expires := r.clock.Now().Add(time.Hour)
 	r.srv.unknownOutcome(a, accessIssuer, "u-1", expires)
 	r.srv.unknownOutcome(b, accessIssuer, "u-1", expires)
-	r.store.mu.Lock()
-	r.store.endErr = nil
-	r.store.mu.Unlock()
 
-	deadline := time.Now().Add(10 * time.Second)
-	for r.srv.isUnsettled(accessIssuer, "u-1") {
-		if time.Now().After(deadline) {
-			t.Fatal("the person was never settled")
-		}
-		time.Sleep(5 * time.Millisecond)
+	endedOf := func(id string) bool {
+		r.store.mu.Lock()
+		defer r.store.mu.Unlock()
+
+		return !r.store.byID[id].EndedAt.IsZero()
 	}
-	r.store.mu.Lock()
-	defer r.store.mu.Unlock()
-	for _, id := range []string{a, b} {
-		if r.store.byID[id].EndedAt.IsZero() {
-			t.Errorf("the person was settled with session %s's end never written", id)
+	waitFor := func(what string, cond func() bool) {
+		deadline := time.Now().Add(10 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("never: %s", what)
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
+	}
+
+	r.store.mu.Lock()
+	delete(r.store.endFails, a)
+	r.store.mu.Unlock()
+	waitFor("the first session's end written", func() bool { return endedOf(a) })
+	if !r.srv.isUnsettled(accessIssuer, "u-1") {
+		t.Fatal("the person was settled with their second session's end still unwritten")
+	}
+
+	r.store.mu.Lock()
+	delete(r.store.endFails, b)
+	r.store.mu.Unlock()
+	waitFor("the person settled", func() bool { return !r.srv.isUnsettled(accessIssuer, "u-1") })
+	if !endedOf(b) {
+		t.Error("the person was settled with the second session's end never written")
 	}
 }
 
@@ -923,8 +938,13 @@ func TestASiblingIsNotServedWhileTheFirstEndIsWritten(t *testing.T) {
 	if rec := r.finishLink(b, "tok-ursula", signin, state); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a link whose outcome is unknown: %d %s", rec.Code, rec.Body)
 	}
-	if code := <-asked; code != http.StatusServiceUnavailable {
-		t.Errorf("a sibling asking while the first end was written: %d; want 503", code)
+	select {
+	case code := <-asked:
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("a sibling asking while the first end was written: %d; want 503", code)
+		}
+	default:
+		t.Error("no end was tried before the answer")
 	}
 }
 
@@ -1051,4 +1071,125 @@ func cookieValue(req *http.Request, name string) string {
 	}
 
 	return c.Value
+}
+
+// A LINK IS NOT WRITTEN FOR A PERSON UNSETTLED WHILE GITHUB WAS ASKED: the write
+// is admitted under the edge's lock, against the person's state then, not only as
+// the callback began.
+func TestALinkIsNotWrittenForAPersonUnsettledMeanwhile(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	other := r.proxySignIn("tok-ursula")
+	signin, state := r.beginLink(b)
+
+	gate, listing := make(chan struct{}), make(chan struct{}, 1)
+	r.gh.mu.Lock()
+	r.gh.gate, r.gh.listing = gate, listing
+	r.gh.mu.Unlock()
+	r.store.mu.Lock()
+	r.store.endErr = errors.New("the ledger is away")
+	r.store.mu.Unlock()
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- r.finishLink(b, "tok-ursula", signin, state) }()
+	select {
+	case <-listing:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the callback never asked GitHub")
+	}
+	r.srv.unknownOutcome(r.sessionIDOf(other), accessIssuer, "u-1", r.clock.Now().Add(time.Hour))
+	close(gate)
+
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the callback never answered")
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("a callback for a person unsettled meanwhile: %d %s; want 503", rec.Code, rec.Body)
+	}
+	if _, ok := r.linkOf("u-1"); ok {
+		t.Error("a link was written for a person unsettled while GitHub was asked")
+	}
+}
+
+// A GRANT ENDED WHILE A FORM WAS READ IS A REQUEST TO MAKE AGAIN: a rename on
+// another session ends it while the session stands, so the browser keeps its
+// cookies.
+func TestAGrantEndedDuringAFormKeepsTheCookies(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.linkInLedger(r.sessionIDOf(b))
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
+		t.Fatalf("the session before: %d %s", rec.Code, rec.Body)
+	}
+
+	rec := r.do(http.MethodPost, "/auth/link/github", func(req *http.Request) {
+		both(b, "tok-ursula")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.formToken(r.sessionIDOf(b))),
+			before: func() { r.srv.relinked(accessIssuer, "u-1", GitHubLink{ID: 1001, Login: "mona"}) }})
+	})
+	if rec.Code != http.StatusServiceUnavailable || len(cookiesOf(rec)) != 0 {
+		t.Errorf("a link start whose grant ended while its form was read: %d %s, cookies %v; want 503, the "+
+			"cookies kept", rec.Code, rec.Body, cookiesOf(rec))
+	}
+}
+
+// A SESSION THAT EXPIRED WHILE ITS ROW WAS READ IS NOT THE ONE A PROXY'S SIGN-IN
+// SENDS A BROWSER BACK TO: reuse is judged by a clock read after the row.
+func TestAStartReusesNoSessionThatExpiredWhileRead(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.proxy.set(func(f *tokenIssuer) {
+		f.tokens["tok-later"] = oidc.Claims{Subject: "u-1", Expiry: r.clock.Now().Add(48 * time.Hour)}
+	})
+	r.store.mu.Lock()
+	r.store.onRead.hash = webauth.Secret(b.session).Hash()
+	r.store.onRead.run = func() { r.clock.advance(24 * time.Hour) }
+	r.store.mu.Unlock()
+
+	before := r.store.created
+	rec := r.do(http.MethodGet, "/auth/oidc/access/start", func(req *http.Request) {
+		both(b, "tok-later")(req)
+		req.AddCookie(&http.Cookie{Name: "__Host-billet-csrf", Value: b.csrf})
+	})
+	if rec.Code != http.StatusSeeOther || r.store.created != before+1 {
+		t.Errorf("a start whose session expired while its row was read: %d, %d written; want a new session",
+			rec.Code, r.store.created-before)
+	}
+}
+
+// THE RECORDS OF INVALIDATIONS AND OBSERVED ENDS ARE PRUNED BY TIME, whatever
+// their sizes, and what is pruned still marks an older reading stale.
+func TestTheRecordsArePrunedByTime(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	r.srv.mu.Lock()
+	gen := r.srv.gen
+	r.srv.invalidate("old", "")
+	r.srv.sawEnd("old")
+	r.srv.mu.Unlock()
+
+	r.clock.advance(endsSeenFor + time.Minute)
+	r.srv.pruneRecords()
+
+	r.srv.mu.Lock()
+	defer r.srv.mu.Unlock()
+	if len(r.srv.invalidated) != 0 || len(r.srv.seen) != 0 {
+		t.Errorf("after the windows passed, %d invalidations and %d ends are kept; want none",
+			len(r.srv.invalidated), len(r.srv.seen))
+	}
+	if !r.srv.invalidatedSince(gen, &Session{ID: "old"}) {
+		t.Error("a reading older than a pruned invalidation is treated as untouched")
+	}
 }

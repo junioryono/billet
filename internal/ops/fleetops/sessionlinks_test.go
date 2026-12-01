@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -154,9 +155,10 @@ func lineWith(s, needle string) string {
 	return ""
 }
 
-// EVERY LINK IS LISTED, page after page: an operator auditing the links is never
-// handed the first page as though it were all of them.
-func TestEveryLinkIsReadPageByPage(t *testing.T) {
+// EVERY LINK IS LISTED, in one reading, and more than the command lists is
+// refused, never listed in part as though it were all; a list its destination
+// cut short fails the command.
+func TestEveryLinkIsListedOrNoneIs(t *testing.T) {
 	cfg := writeJobsConfig(t, t.TempDir())
 	for n := range 5 {
 		seedLinkedSession(t, cfg, fmt.Sprintf("%032x", n+1), fmt.Sprintf("s-%d", n), int64(2000+n),
@@ -167,12 +169,25 @@ func TestEveryLinkIsReadPageByPage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open the ledger: %v", err)
 	}
-	defer closeDB()
+	links, err := allLinks(t.Context(), a, 5)
+	if err != nil || len(links) != 5 {
+		t.Errorf("every link, at most 5 = %d, %v; want all 5", len(links), err)
+	}
+	if links, err := allLinks(t.Context(), a, 4); err == nil || !strings.Contains(err.Error(), "more than 4 links") {
+		t.Errorf("every link, at most 4 = %d, %v; want refused as more than it lists", len(links), err)
+	}
+	closeDB()
 
-	for _, page := range []int{1, 2, 5, 6} {
-		links, err := allLinks(t.Context(), a, page)
-		if err != nil || len(links) != 5 {
-			t.Errorf("every link, %d a page = %d, %v; want all 5", page, len(links), err)
+	for _, args := range [][]string{{"links", "--config", cfg}, {"links", "--config", cfg, "--json"}} {
+		env, _ := bufferedEnv()
+		env.Stdout = brokenWriter{}
+		if err := Sessions(t.Context(), env, args); err == nil {
+			t.Errorf("billet sessions %v to a destination that refuses every write succeeded", args)
 		}
 	}
 }
+
+// brokenWriter refuses every write, as a full disk does.
+type brokenWriter struct{}
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }

@@ -40,18 +40,28 @@ type signInGitHub struct {
 	srv   *httptest.Server
 	mu    sync.Mutex
 	repos []string
-	// challenge and redirect, when set, are the PKCE challenge and the callback
-	// the code was issued for: the exchange is refused unless its verifier answers
-	// the one and it names the other.
-	challenge, redirect string
+	// callback is the sign-in App's registered callback, which an authorisation
+	// must name exactly; codes are the codes authorisations issued and no exchange
+	// has yet spent, each with the challenge and callback it was issued for.
+	callback string
+	codes    map[string]issued
 }
 
-// issuedFor binds the code the stand-in hands out to a PKCE challenge and a
-// callback, as GitHub's authorisation does.
-func (g *signInGitHub) issuedFor(challenge, redirect string) {
+// issued is what one code was issued for.
+type issued struct{ challenge, redirect string }
+
+// registers names the sign-in App's callback, as GitHub holds it.
+func (g *signInGitHub) registers(callback string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.challenge, g.redirect = challenge, redirect
+	g.callback = callback
+}
+
+// oneOf is the query's one value for key, false for none or several.
+func oneOf(q url.Values, key string) (string, bool) {
+	v := q[key]
+
+	return strings.Join(v, ""), len(v) == 1 && v[0] != ""
 }
 
 func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
@@ -64,32 +74,51 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 	// the code is then issued for that challenge and that callback.
 	mux.HandleFunc("GET /login/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		redirect, err := url.Parse(q.Get("redirect_uri"))
-		if q.Get("client_id") != "Iv23liE2E" || q.Get("state") == "" || q.Get("code_challenge") == "" ||
-			q.Get("code_challenge_method") != "S256" || err != nil || redirect.Path != "/auth/github/callback" {
+		client, okClient := oneOf(q, "client_id")
+		state, okState := oneOf(q, "state")
+		challenge, okChallenge := oneOf(q, "code_challenge")
+		method, okMethod := oneOf(q, "code_challenge_method")
+		redirect, okRedirect := oneOf(q, "redirect_uri")
+		g.mu.Lock()
+		callback := g.callback
+		g.mu.Unlock()
+		if !okClient || !okState || !okChallenge || !okMethod || !okRedirect || client != "Iv23liE2E" ||
+			method != "S256" || redirect != callback {
 			w.WriteHeader(http.StatusBadRequest)
 
 			return
 		}
-		g.issuedFor(q.Get("code_challenge"), redirect.String())
-		back := redirect.Query()
-		back.Set("code", "a-code")
-		back.Set("state", q.Get("state"))
-		redirect.RawQuery = back.Encode()
-		http.Redirect(w, r, redirect.String(), http.StatusFound)
+
+		code := rand.Text()
+		g.mu.Lock()
+		if g.codes == nil {
+			g.codes = make(map[string]issued)
+		}
+		g.codes[code] = issued{challenge: challenge, redirect: redirect}
+		g.mu.Unlock()
+
+		back := url.Values{"code": {code}, "state": {state}}
+		http.Redirect(w, r, redirect+"?"+back.Encode(), http.StatusFound)
 	})
 	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseForm(); err != nil || r.PostForm.Get("code") != "a-code" ||
-			r.PostForm.Get("client_secret") != "the-sign-in-secret" || r.PostForm.Get("code_verifier") == "" {
+		// A CODE AN AUTHORISATION ISSUED, SPENT ONCE, for the challenge and callback
+		// it was issued for.
+		if err := r.ParseForm(); err != nil || r.PostForm.Get("client_secret") != "the-sign-in-secret" ||
+			r.PostForm.Get("code_verifier") == "" {
 			answerWith(w, []byte(`{"error":"bad_verification_code"}`))
 			return
 		}
 		g.mu.Lock()
-		challenge, redirect := g.challenge, g.redirect
+		grant, ok := g.codes[r.PostForm.Get("code")]
+		delete(g.codes, r.PostForm.Get("code"))
 		g.mu.Unlock()
+		if !ok {
+			answerWith(w, []byte(`{"error":"bad_verification_code"}`))
+			return
+		}
 		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
-		if (challenge != "" && base64.RawURLEncoding.EncodeToString(sum[:]) != challenge) ||
-			(redirect != "" && r.PostForm.Get("redirect_uri") != redirect) {
+		if base64.RawURLEncoding.EncodeToString(sum[:]) != grant.challenge ||
+			r.PostForm.Get("redirect_uri") != grant.redirect {
 			w.WriteHeader(http.StatusBadRequest)
 			answerWith(w, []byte(`{"error":"invalid_grant"}`))
 			return
@@ -255,14 +284,37 @@ func (b *browser) signIn() (int, *http.Cookie) {
 	if start.StatusCode != http.StatusFound {
 		b.t.Fatalf("start: %d", start.StatusCode)
 	}
-	loc, err := url.Parse(start.Header.Get("Location"))
-	if err != nil {
-		b.t.Fatal(err)
-	}
-	cb := b.get("/auth/github/callback?code=a-code&state="+url.QueryEscape(loc.Query().Get("state")),
-		cookieNamed(start, "__Host-billet-signin"))
+	callback := authorise(b.t, start.Header.Get("Location"))
+	cb := b.get(callback.Path+"?"+callback.RawQuery, cookieNamed(start, "__Host-billet-signin"))
 
 	return cb.StatusCode, cookieNamed(cb, "__Host-billet-session")
+}
+
+// authorise takes a browser to the GitHub authorisation the edge sent it to,
+// which checks what it is asked and sends the browser back, and answers where:
+// the sign-in App's callback, with the code issued and the state.
+func authorise(t *testing.T, location string) *url.URL {
+	t.Helper()
+
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, location, http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := noFollow.Do(req)
+	if err != nil {
+		t.Fatalf("GitHub's authorisation: %v", err)
+	}
+	_ = resp.Body.Close()
+	back, err := url.Parse(resp.Header.Get("Location"))
+	if resp.StatusCode != http.StatusFound || err != nil || back.Path != "/auth/github/callback" {
+		t.Fatalf("GitHub's authorisation answered %d to %q; want the sign-in App's callback", resp.StatusCode,
+			resp.Header.Get("Location"))
+	}
+
+	return back
 }
 
 // readAll is a reply's body.
@@ -301,6 +353,7 @@ func TestAMemberSignedInAtTheEdgeListsAndOpensAJobTheStackRan(t *testing.T) {
 	})
 	addr := ln.Addr().String()
 	origin := "https://" + addr
+	gh.registers(origin + "/auth/github/callback")
 
 	s, _, _ := simulatedStack(t, overTheWire, withEdgeGitHub(gh.srv.URL), withEdgeListener(ln), withConfigure(func(cfg *config.Config) {
 		cfg.GitHub = &config.GitHubConfig{Org: "acme", AppID: 12345, InstallationID: 67890}

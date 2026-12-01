@@ -174,6 +174,7 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	})
 	addr := ln.Addr().String()
 	origin := "https://" + addr
+	gh.registers(origin + "/auth/github/callback")
 
 	s, _, _ := simulatedStack(t, overTheWire, withEdgeGitHub(gh.srv.URL), withEdgeListener(ln),
 		withEdgeIssuerRoots(issuerRoots), withConfigure(func(cfg *config.Config) {
@@ -249,24 +250,7 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	// THE BROWSER GOES WHERE THE START SENT IT, GitHub's authorisation, which
 	// issues a code only for the sign-in App's client, a state, an S256 challenge
 	// and the App's callback, and sends the browser back to that callback.
-	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
-	authorize, err := http.NewRequestWithContext(t.Context(), http.MethodGet, location.String(), http.NoBody)
-	if err != nil {
-		t.Fatal(err)
-	}
-	authorised, err := noFollow.Do(authorize)
-	if err != nil {
-		t.Fatalf("GitHub's authorisation: %v", err)
-	}
-	_ = authorised.Body.Close()
-	callback, err := url.Parse(authorised.Header.Get("Location"))
-	if authorised.StatusCode != http.StatusFound || err != nil ||
-		!strings.HasPrefix(callback.String(), origin+"/auth/github/callback?") {
-		t.Fatalf("GitHub's authorisation answered %d to %q; want the sign-in App's callback", authorised.StatusCode,
-			authorised.Header.Get("Location"))
-	}
+	callback := authorise(t, location.String())
 	back := b.call(http.MethodGet, callback.Path+"?"+callback.RawQuery, through, nil, session,
 		cookieNamed(begin, "__Host-billet-signin"))
 	if back.StatusCode != http.StatusSeeOther || back.Header.Get("Location") != origin+"/jobs/after-link" {

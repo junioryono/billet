@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/state"
@@ -115,9 +116,17 @@ func (a *Allocator) CreateEdgeSession(ctx context.Context, s NewEdgeSession) err
 	}
 
 	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+		if !s.ExpiresAt.After(a.now()) {
+			return ErrEdgeSessionExpired
+		}
+
 		return createEdgeSession(ctx, tx, s, EdgeGitHubLink{})
 	})
 }
+
+// ErrEdgeSessionExpired is a session the writer reached at or after the time it
+// would have expired: nothing is written, and no bound is spent on it.
+var ErrEdgeSessionExpired = errors.New("alloc: the session would have expired before it was written")
 
 // checkNewEdgeSession refuses a session the ledger should not keep, before
 // anything is written.
@@ -131,6 +140,8 @@ func checkNewEdgeSession(s *NewEdgeSession) error {
 		return fmt.Errorf("alloc: a session is signed in through github or oidc, not %q", s.Kind)
 	case s.Issuer == "" || s.Subject == "":
 		return errors.New("alloc: a session names its issuer and its subject")
+	case strings.ContainsRune(s.Issuer, 0) || strings.ContainsRune(s.Subject, 0):
+		return errors.New("alloc: a session's issuer and subject hold no NUL, which PostgreSQL cannot store")
 	case s.CreatedAt.IsZero() || !s.ExpiresAt.After(s.CreatedAt):
 		return errors.New("alloc: a session expires after it was created")
 	case s.ByAssertion && s.Kind != EdgeSessionOIDC:

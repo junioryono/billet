@@ -183,7 +183,9 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 	// for a grant that ended, or a proxy token that expired, meanwhile.
 	switch {
 	case !g.Holds():
-		refuseNoSession.write(w, s.cookies)
+		// THE GRANT ENDED, which a link or a rename does to a session that still
+		// stands: the request is refused as one to make again, and the cookies stay.
+		refuseUnavailable.write(w, s.cookies)
 
 		return
 	case !until.IsZero() && !until.After(s.opts.Now()):
@@ -228,6 +230,8 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	// being away.
 	ctx, cancel := context.WithTimeout(r.Context(), signInBudget)
 	defer cancel()
+	ctx, cancelGrant := g.Bind(ctx)
+	defer cancelGrant()
 	if !until.IsZero() {
 		var cancelUntil context.CancelFunc
 		ctx, cancelUntil = context.WithDeadlineCause(ctx, until, errProxyTokenOver)
@@ -272,6 +276,16 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 
 	// THE LOGIN LOWER-CASED, as a GitHub person's subject is.
 	linked := GitHubLink{ID: user.ID, Login: strings.ToLower(user.Login)}
+
+	// ADMITTED UNDER THE EDGE'S LOCK: no write for a grant that ended, a session
+	// this process barred, or a person it holds unsettled while GitHub was asked.
+	// What a write already admitted meets, the ledger orders: an unknown unlink of
+	// the same session concurrent with it resolves as the unlink, then the link.
+	if !s.admitsLink(g) {
+		refuseUnavailable.write(w, s.cookies)
+
+		return
+	}
 
 	// NOT CANCELLED WITH THE REQUEST: GitHub has proved the account, and the write
 	// is decided by the ledger, which refuses it for a session that ended meanwhile.
@@ -361,7 +375,9 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 	// is made for a grant that ended, or a proxy token that expired, meanwhile.
 	switch {
 	case !g.Holds():
-		refuseNoSession.write(w, s.cookies)
+		// THE GRANT ENDED, which a link or a rename does to a session that still
+		// stands: the request is refused as one to make again, and the cookies stay.
+		refuseUnavailable.write(w, s.cookies)
 
 		return
 	case !until.IsZero() && !until.After(s.opts.Now()):

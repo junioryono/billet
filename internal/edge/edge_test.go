@@ -72,8 +72,10 @@ type memStore struct {
 	// linkAppliedErr, when set, is answered by a link after it was applied, as a
 	// commit whose answer was lost is.
 	linkAppliedErr error
-	// endErr, when set, is answered by every End.
-	endErr error
+	// endErr, when set, is answered by every End, and endFails by an End of the
+	// sessions it names.
+	endErr   error
+	endFails map[string]bool
 	// beforeEnd, when set, runs once as the next End begins, outside the lock: what
 	// lands while an end is being written.
 	beforeEnd func()
@@ -120,14 +122,16 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 	if !l.NotAfter.IsZero() && !m.now().Before(l.NotAfter) {
 		return 0, ErrLinkTooLate
 	}
+	// THE SESSION BEFORE THE HOLDER, as the ledger reads them: a session that no
+	// longer stands learns nothing of who holds the account.
+	s, ok := m.byID[l.SessionID]
+	if !ok || s.Kind != webauth.KindOIDC || s.Issuer != l.Issuer || s.Subject != l.Subject || !s.standsAt(m.now()) {
+		return 0, ErrNoSession
+	}
 	for k, v := range m.links {
 		if k[0] == l.Issuer && k[1] != l.Subject && v.ID == l.GitHub.ID {
 			return 0, ErrLinkedElsewhere
 		}
-	}
-	s, ok := m.byID[l.SessionID]
-	if !ok || s.Kind != webauth.KindOIDC || s.Issuer != l.Issuer || s.Subject != l.Subject || !s.standsAt(m.now()) {
-		return 0, ErrNoSession
 	}
 	s.Linked = l.GitHub
 	s.LinkVersion++
@@ -259,6 +263,9 @@ func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
 	defer m.mu.Unlock()
 	if m.endErr != nil {
 		return false, m.endErr
+	}
+	if m.endFails[id] {
+		return false, errors.New("the ledger is away for this session")
 	}
 	s, ok := m.byID[id]
 	if !ok || !s.EndedAt.IsZero() {

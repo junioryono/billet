@@ -303,6 +303,7 @@ func TestATokenWithAnEmptySubjectIsRefused(t *testing.T) {
 	for sub, want := range map[string]bool{
 		strings.Repeat("s", 255): true, strings.Repeat("s", 256): false,
 		strings.Repeat("é", 255): true, strings.Repeat("é", 256): false,
+		"u-1\x00u-2": false,
 	} {
 		raw := sign(t, jwt.SigningMethodRS256, "r1", jwt.MapClaims{"iss": f.srv.URL, "aud": []string{"the-aud-tag"},
 			"sub": sub, "exp": now.Add(time.Hour).Unix(), "iat": now.Unix()}, key)

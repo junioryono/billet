@@ -275,6 +275,9 @@ func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims,
 		return Claims{}, fmt.Errorf("%w: it names no subject", ErrRefused)
 	case utf8.RuneCountInString(sub) > maxSubject:
 		return Claims{}, fmt.Errorf("%w: its subject is longer than an issuer may make one", ErrRefused)
+	case strings.ContainsRune(sub, 0):
+		return Claims{}, fmt.Errorf("%w: its subject holds a NUL, which no ledger keeps and no command line carries",
+			ErrRefused)
 	}
 
 	exp, ok := numericTime(c["exp"])

@@ -130,7 +130,9 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 
 			return
 		}
-		if err == nil && row.standsAt(now) && !s.isBarred(row.ID, now) && row.Kind == webauth.KindOIDC &&
+		// JUDGED BY A CLOCK READ AFTER THE ROW, which a slow read may have outlived.
+		after := s.opts.Now()
+		if err == nil && row.standsAt(after) && !s.isBarred(row.ID, after) && row.Kind == webauth.KindOIDC &&
 			row.ByAssertion &&
 			row.Issuer == issuer.Verifier.Name() && row.Subject == claims.Subject &&
 			webauth.SameHash(csrf.Hash(), row.CSRFHash) {

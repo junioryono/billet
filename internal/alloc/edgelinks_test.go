@@ -3,6 +3,7 @@ package alloc
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -98,7 +99,8 @@ func TestALinkFromASessionThatCannotProveItWritesNothing(t *testing.T) {
 	github := issuerSessionFor(sessionD, accessIssuer, "s-1", now)
 	github.Kind = EdgeSessionGitHub
 
-	for _, s := range []NewEdgeSession{ended, expired, another, github} {
+	writtenAt(t, a, &now, expired)
+	for _, s := range []NewEdgeSession{ended, another, github} {
 		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
 			t.Fatalf("CreateEdgeSession %s: %v", s.ID, err)
 		}
@@ -304,11 +306,11 @@ func TestAnExpiredSessionIsNeitherEndedNorCounted(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 
+	// WRITTEN WHILE IT STOOD, two hours ago, and expired since.
 	expired := issuerSessionFor(sessionC, accessIssuer, "s-1", now.Add(-2*time.Hour))
-	for _, s := range []NewEdgeSession{issuerSessionFor(sessionA, accessIssuer, "s-1", now), expired} {
-		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
-			t.Fatalf("CreateEdgeSession %s: %v", s.ID, err)
-		}
+	writtenAt(t, a, &now, expired)
+	if err := a.CreateEdgeSession(t.Context(), issuerSessionFor(sessionA, accessIssuer, "s-1", now)); err != nil {
+		t.Fatalf("CreateEdgeSession %s: %v", sessionA, err)
 	}
 
 	superseded, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
@@ -574,10 +576,7 @@ func TestALateLinkLearnsNothing(t *testing.T) {
 	if ok, err := a.EndEdgeSession(t.Context(), sessionB, EdgeRevoked, "root"); err != nil || !ok {
 		t.Fatalf("EndEdgeSession = %v, %v", ok, err)
 	}
-	expired := issuerSessionFor(sessionC, accessIssuer, "s-3", now.Add(-2*time.Hour))
-	if err := a.CreateEdgeSession(t.Context(), expired); err != nil {
-		t.Fatal(err)
-	}
+	writtenAt(t, a, &now, issuerSessionFor(sessionC, accessIssuer, "s-3", now.Add(-2*time.Hour)))
 	for id, subject := range map[string]string{sessionB: "s-2", sessionC: "s-3"} {
 		if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: subject, GitHubID: 1001,
 			GitHubLogin: "octocat", SessionID: id}); !errors.Is(err, ErrEdgeSessionNotFound) {
@@ -617,5 +616,115 @@ func TestALinkWhoseSessionExpiresMidTransactionIsRolledBack(t *testing.T) {
 	a.now = func() time.Time { return now }
 	if _, err := a.GitHubLink(t.Context(), accessIssuer, "s-1"); !errors.Is(err, ErrNoGitHubLink) {
 		t.Errorf("after the rolled-back link, the link = %v; want none", err)
+	}
+}
+
+// EVERY ANSWER TO A BROWSER IS JUDGED AGAINST ITS DEADLINE LAST: a conflict, an
+// unlink that found nothing, and an unlink that removed something are each too
+// late once the request's deadline passed while the transaction ran, and the
+// removal is rolled back with the sessions it ended.
+func TestEveryBrowserAnswerIsJudgedLast(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	for _, s := range []NewEdgeSession{issuerSessionFor(sessionA, accessIssuer, "s-1", now),
+		issuerSessionFor(sessionB, accessIssuer, "s-2", now)} {
+		if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA}); err != nil {
+		t.Fatalf("LinkGitHub: %v", err)
+	}
+
+	lapsing := func() {
+		asked := 0
+		a.now = func() time.Time {
+			asked++
+			if asked == 1 {
+				return now
+			}
+
+			return now.Add(time.Hour)
+		}
+	}
+	deadline := now.Add(time.Minute)
+
+	lapsing()
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-2", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionB, NotAfter: deadline}); !errors.Is(err, ErrLinkTooLate) {
+		t.Errorf("a conflict found after the deadline passed = %v; want ErrLinkTooLate", err)
+	}
+
+	lapsing()
+	if _, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-2", sessionB, deadline); !errors.Is(err,
+		ErrLinkTooLate) {
+		t.Errorf("an unlink that found nothing after the deadline passed = %v; want ErrLinkTooLate", err)
+	}
+
+	lapsing()
+	if _, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, deadline); !errors.Is(err,
+		ErrLinkTooLate) {
+		t.Errorf("an unlink that removed the link after the deadline passed = %v; want ErrLinkTooLate", err)
+	}
+
+	a.now = func() time.Time { return now }
+	if _, err := a.GitHubLink(t.Context(), accessIssuer, "s-1"); err != nil {
+		t.Errorf("after the late unlink was rolled back, the link = %v; want it kept", err)
+	}
+	if s := sessionRow(t, a, sessionA); !s.StandsAt(now) {
+		t.Error("the late unlink's end of the session was not rolled back")
+	}
+}
+
+// A SESSION THE WRITER REACHES ONCE IT WOULD HAVE EXPIRED IS NOT WRITTEN, by
+// either writer, and spends nothing.
+func TestASessionExpiredByTheTimeItIsWrittenIsNot(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	s := issuerSessionFor(sessionA, accessIssuer, "s-1", now)
+	s.ExpiresAt = now.Add(time.Minute)
+	now = now.Add(2 * time.Minute)
+	if err := a.CreateEdgeSession(t.Context(), s); !errors.Is(err, ErrEdgeSessionExpired) {
+		t.Errorf("CreateEdgeSession of a session already expired = %v; want ErrEdgeSessionExpired", err)
+	}
+	if _, _, err := a.CreateLinkedEdgeSession(t.Context(), s); !errors.Is(err, ErrEdgeSessionExpired) {
+		t.Errorf("CreateLinkedEdgeSession of a session already expired = %v; want ErrEdgeSessionExpired", err)
+	}
+	if _, err := a.EdgeSession(t.Context(), hashOf("token-"+sessionA)); !errors.Is(err, ErrEdgeSessionNotFound) {
+		t.Errorf("the session expired before its write = %v; want none written", err)
+	}
+}
+
+// writtenAt writes s with the allocator's clock at s.CreatedAt, as it was written
+// then, and puts the clock back.
+func writtenAt(t *testing.T, a *Allocator, now *time.Time, s NewEdgeSession) {
+	t.Helper()
+
+	saved := *now
+	*now = s.CreatedAt
+	defer func() { *now = saved }()
+	if err := a.CreateEdgeSession(t.Context(), s); err != nil {
+		t.Fatalf("CreateEdgeSession %s: %v", s.ID, err)
+	}
+}
+
+// A SESSION WHOSE ISSUER OR SUBJECT HOLDS A NUL IS NOT WRITTEN: PostgreSQL cannot
+// store one, and no command line carries one to unlink it.
+func TestASessionWithANulIsNotWritten(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	for name, edit := range map[string]func(*NewEdgeSession){
+		"subject": func(s *NewEdgeSession) { s.Subject = "u-1\x00u-2" },
+		"issuer":  func(s *NewEdgeSession) { s.Issuer = accessIssuer + "\x00" },
+	} {
+		s := issuerSessionFor(sessionA, accessIssuer, "u-1", now)
+		edit(&s)
+		if err := a.CreateEdgeSession(t.Context(), s); err == nil || !strings.Contains(err.Error(), "NUL") {
+			t.Errorf("a session whose %s holds a NUL = %v; want it refused", name, err)
+		}
 	}
 }

@@ -445,6 +445,57 @@ func (s *Server) barLocked(id string, until time.Time) {
 	s.barred[id] = until
 }
 
+// admitsLink says, under s.mu, whether a link may still be written for grant g:
+// it holds, its session is not barred, and its person is not unsettled. The bar
+// and the unsettled mark cover the moment after unknownOutcome marks them and
+// before the grants it took are ended, which happens outside the lock.
+func (s *Server) admitsLink(g *webauth.Grant) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p := g.Principal
+	until, barred := s.barred[p.SessionID]
+	_, unsettled := s.unsettled[subjectKey(p.Issuer, p.Subject)]
+
+	return g.Holds() && (!barred || !until.After(s.opts.Now())) && !unsettled
+}
+
+// pruneRecords forgets, under s.mu, the invalidations and observed ends older than
+// their windows, whatever the maps' sizes, and rebuilds a map left far smaller
+// than it was, so a burst's storage is given back; the watch runs it now and
+// then.
+func (s *Server) pruneRecords() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := s.opts.Now()
+	before := len(s.invalidated)
+	kept := make(map[string]invalidation, len(s.invalidated))
+	for k, v := range s.invalidated {
+		if now.Sub(v.at) > invalidationsFor {
+			s.prunedThrough = max(s.prunedThrough, v.gen)
+
+			continue
+		}
+		kept[k] = v
+	}
+	if len(kept) < before {
+		s.invalidated = kept
+	}
+	s.invalidatedPruneAt = 2 * len(s.invalidated)
+
+	seen := make(map[string]time.Time, len(s.seen))
+	for k, t := range s.seen {
+		if now.Sub(t) <= endsSeenFor {
+			seen[k] = t
+		}
+	}
+	if len(seen) < len(s.seen) {
+		s.seen = seen
+	}
+	s.seenPruneAt = 2 * len(s.seen)
+}
+
 // isUnsettled says whether a link of unknown outcome left a person unsettled.
 func (s *Server) isUnsettled(issuer, subject string) bool {
 	s.mu.Lock()
@@ -1002,6 +1053,9 @@ const (
 	// committed later than the overlap, or stamped by a clock further behind, is
 	// not missed until the grant's own expiry.
 	reconcileEvery = 30 * time.Second
+	// pruneEvery is how often the watch forgets what is past its window in the
+	// records of invalidations and observed ends.
+	pruneEvery = time.Minute
 	// reconcilePages bounds what one look reads of a reconciliation; a pass with
 	// more to read goes on at the next look.
 	reconcilePages = 20
@@ -1018,6 +1072,7 @@ func (s *Server) Watch(ctx context.Context) {
 
 	since, after := s.opts.Now().Add(-watchOverlap), ""
 	reconciled := s.opts.Now()
+	pruned := reconciled
 	var pass *reconciliation
 
 	for {
@@ -1038,6 +1093,10 @@ func (s *Server) Watch(ctx context.Context) {
 		}
 
 		since, after = s.look(ctx, since, after, now)
+		if now.Sub(pruned) >= pruneEvery {
+			s.pruneRecords()
+			pruned = now
+		}
 
 		if pass == nil && now.Sub(reconciled) >= reconcileEvery {
 			pass = s.newReconciliation()
