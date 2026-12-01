@@ -255,8 +255,8 @@ func jumpsOverTheLock(path string, skip bool) error {
 		goto write
 	}
 
-	syscall.ForkLock.Lock()
-	defer syscall.ForkLock.Unlock()
+	syscall.ForkLock.Lock()         // want `syscall.ForkLock used other than as a top-level`
+	defer syscall.ForkLock.Unlock() // want `syscall.ForkLock used other than as a top-level`
 
 write:
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
@@ -395,6 +395,59 @@ func releasedByAClosureDefinedFirst(path string) error {
 	release()
 
 	return os.WriteFile(path, nil, 0o755)
+}
+
+// A CLOSURE THAT JUMPS OVER ITS OWN LOCK to an Unlock releases its caller's, so a
+// function with a goto has no plain lock statement at all.
+func jumpsOverItsOwnLock(path string) error {
+	finish := func(alreadyLocked bool) {
+		if alreadyLocked {
+			goto release
+		}
+
+		syscall.ForkLock.Lock() // want `syscall.ForkLock used other than as a top-level`
+
+	release:
+		syscall.ForkLock.Unlock() // want `syscall.ForkLock used other than as a top-level`
+	}
+
+	syscall.ForkLock.Lock()
+	finish(true)
+
+	return os.WriteFile(path, nil, 0o755)
+}
+
+// ONE LOCK RELEASED TWICE, by a deferred Unlock and a plain one, releases whoever
+// holds the lock when the defer runs; and a second Lock before an Unlock
+// deadlocks. Only the first release, and only the first Lock, is plain.
+func releasedTwice(ready chan<- struct{}) {
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+	syscall.ForkLock.Unlock() // want `syscall.ForkLock used other than as a top-level`
+
+	ready <- struct{}{}
+}
+
+func lockedTwice() {
+	syscall.ForkLock.Lock()
+	syscall.ForkLock.Lock() // want `syscall.ForkLock used other than as a top-level`
+	syscall.ForkLock.Unlock()
+}
+
+// LOCK, RELEASE, LOCK AGAIN AND RELEASE AGAIN is two plain holds.
+func twoHolds(path string) error {
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(path, nil, 0o755)
+	syscall.ForkLock.Unlock()
+
+	if err != nil {
+		return err
+	}
+
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
+
+	return os.WriteFile(path, nil, 0o700)
 }
 
 // A CLOSURE INVOKED ON THE SPOT INSIDE THE SAME STATEMENT AS THE WRITE ends the

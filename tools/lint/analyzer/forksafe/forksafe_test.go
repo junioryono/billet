@@ -26,8 +26,10 @@ import (
 // Each rule was broken once and this went red (#995): the //line file name; the
 // goto check and its stop at a closure; a mention that ends the hold, before the
 // write is judged, and a deferred Unlock that does not; a plain Unlock; an Unlock
-// taken as plain without its function's Lock; the report of every unplain mention
-// and a deferred Unlock counted as one; a lock matched by its name alone; the
+// taken as plain without its function's Lock, or as a second release, a second
+// Lock taken as plain, and a goto's lock statements taken as plain; the report of
+// every unplain mention and a deferred Unlock counted as one; a lock matched by
+// its name alone; the
 // generated-file and test-file filters; go and defer, and a write they judge
 // twice; the read-only open both ways, its access mask narrowed to write-only,
 // its flags read unsigned or judged by sign, and unknown flags taken as

@@ -51,8 +51,9 @@
 // (`unlock := syscall.ForkLock.Unlock`, captured by a closure that locks
 // plainly), every mention of syscall.ForkLock in a test file that is not one of
 // the plain statements is itself reported, where it is; an Unlock is plain only
-// after its own function's Lock, since one in a closure that took none releases
-// its caller's.
+// as the one release of its own function's Lock, since one in a closure that took
+// none releases its caller's, and a second release of one Lock releases whoever
+// holds it by then.
 //
 // WHEN THE WRITE RUNS, NOT WHERE IT IS WRITTEN. A function literal is its own
 // function and starts unlocked, because a closure handed to t.Cleanup or a
@@ -435,8 +436,8 @@ func (c *checker) isDeferredUnlock(stmt ast.Stmt) bool {
 }
 
 // reportUnplainLockUse reports every mention of syscall.ForkLock in file that is
-// not one of the plain statements: a top-level Lock of a function's body, or a
-// top-level Unlock or deferred Unlock after one.
+// not one of the plain statements: a top-level Lock of a function's body with no
+// goto, and one top-level Unlock or deferred Unlock after it.
 //
 // AT THE MENTION, WHEREVER IT IS. An alias of the lock taken in one function and
 // used in another, `unlock := syscall.ForkLock.Unlock` or `var l sync.Locker =
@@ -461,11 +462,19 @@ func (c *checker) reportUnplainLockUse(file *ast.File) {
 			return true
 		}
 
-		// AN UNLOCK IS PLAIN ONLY AFTER ITS OWN FUNCTION'S LOCK. One in a function
-		// that took no lock releases its caller's: `release := func() {
-		// syscall.ForkLock.Unlock() }`, defined before the Lock and called after
-		// it, would otherwise end a hold walkBody cannot see end.
-		locked := false
+		// AN UNLOCK IS PLAIN ONLY AS THE ONE RELEASE OF ITS OWN FUNCTION'S LOCK.
+		// One in a function that took no lock releases its caller's: `release :=
+		// func() { syscall.ForkLock.Unlock() }`, defined before the Lock and called
+		// after it, would otherwise end a hold walkBody cannot see end. A second
+		// release of one Lock, a deferred Unlock and a plain one, releases whoever
+		// holds the lock by then; and a Lock taken twice deadlocks. In a function
+		// with a goto of its own a jump can skip the Lock, so none of its lock
+		// statements is plain.
+		if c.hasGoto(body) {
+			return true
+		}
+
+		locked, released := false, false
 
 		for _, stmt := range body.List {
 			var call *ast.CallExpr
@@ -474,15 +483,15 @@ func (c *checker) reportUnplainLockUse(file *ast.File) {
 			case *ast.ExprStmt:
 				if x, ok := s.X.(*ast.CallExpr); ok {
 					switch {
-					case c.isForkLockCall(x, "Lock"):
-						call, locked = x, true
-					case locked && c.isForkLockCall(x, "Unlock"):
-						call = x
+					case !locked && c.isForkLockCall(x, "Lock"):
+						call, locked, released = x, true, false
+					case locked && !released && c.isForkLockCall(x, "Unlock"):
+						call, locked = x, false
 					}
 				}
 			case *ast.DeferStmt:
-				if locked && c.isForkLockCall(s.Call, "Unlock") {
-					call = s.Call
+				if locked && !released && c.isForkLockCall(s.Call, "Unlock") {
+					call, released = s.Call, true
 				}
 			}
 
