@@ -36,6 +36,15 @@ SELECT COUNT(*)
   FROM sealing_data_keys
  WHERE key_id = @key_id;
 
+-- name: CountDataKeysByKey :many
+-- How many data keys each key id wraps, every id a data key names, registered or not:
+-- what a report or a backup judges which keys values wait on from, without reading a
+-- wrapped data key.
+SELECT key_id, CAST(COUNT(*) AS BIGINT) AS wraps
+  FROM sealing_data_keys
+ GROUP BY key_id
+ ORDER BY key_id;
+
 -- name: ReadSealingDataKey :one
 -- An owner's data key within a domain. sql.ErrNoRows is an owner nothing has been
 -- sealed for yet, or one whose data key was shredded.

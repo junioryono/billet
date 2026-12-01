@@ -5,9 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awssig"
 )
 
@@ -123,4 +128,97 @@ func marshal(t *testing.T, v any) string {
 	}
 
 	return string(body)
+}
+
+// A VERB THAT DOES NOT FIT turns every method off, and fmt's refusal prints the value it
+// refused following one pointer to a struct: a client held in an unexported field, or
+// by pointer there, shows no credential, because the source is two pointers deep.
+func TestARefusedVerbShowsNoCredential(t *testing.T) {
+	c := New("codebuild", "us-west-2", storedCreds{secret: theSecret, token: theToken})
+
+	hidden := struct {
+		v Client
+		p *Client
+	}{*c, c}
+
+	for _, bad := range []string{"%t", "%p", "%w", "%z"} {
+		for name, got := range map[string]string{
+			"value": fmt.Sprintf(bad, *c), "pointer": fmt.Sprintf(bad, c), "unexported fields": fmt.Sprintf(bad, hidden),
+			"error": fmt.Errorf(bad, hidden).Error(),
+		} {
+			for _, secret := range []string{theSecret, theToken} {
+				if strings.Contains(got, secret) {
+					t.Errorf("%s of the %s leaked a credential: %s", bad, name, got)
+				}
+			}
+		}
+	}
+
+	if src, ok := c.CredentialSource().(storedCreds); !ok || src.secret != theSecret {
+		t.Errorf("the client no longer holds its source: %#v", c.CredentialSource())
+	}
+}
+
+// AN ANSWER THAT DOES NOT DECODE CHANGES NOTHING: a field set before a later one fails
+// is never left behind for a retry's answer to complete.
+func TestAnAnswerThatDoesNotDecodeChangesNothing(t *testing.T) {
+	var out struct {
+		KeyID     string `json:"KeyId"`
+		Plaintext []byte `json:"Plaintext"`
+	}
+
+	if err := decodeFresh([]byte(`{"KeyId":"from-a-broken-answer","Plaintext":42}`), &out); err == nil {
+		t.Fatal("an answer with a field of the wrong type decoded")
+	}
+
+	if out.KeyID != "" {
+		t.Errorf("a broken answer left KeyId %q behind", out.KeyID)
+	}
+
+	if err := decodeFresh([]byte(`{"Plaintext":"YQ=="}`), &out); err != nil || out.KeyID != "" ||
+		string(out.Plaintext) != "a" {
+		t.Errorf("the next answer: %+v, %v; want only its own fields", out, err)
+	}
+}
+
+// A RETRY'S ANSWER IS ITS OWN: an attempt whose answer did not decode leaves nothing
+// behind for the next attempt's answer to be combined with.
+func TestARetrysAnswerIsItsOwn(t *testing.T) {
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			if _, err := w.Write([]byte(`{"KeyId":"from-a-broken-answer","Plaintext":42}`)); err != nil {
+				t.Errorf("answer: %v", err)
+			}
+
+			return
+		}
+
+		if _, err := w.Write([]byte(`{"Plaintext":"YQ=="}`)); err != nil {
+			t.Errorf("answer: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New("test", "us-west-2", awscreds.Static{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "s"})
+	c.Sleep = func(context.Context, time.Duration) error { return nil }
+
+	var out struct {
+		KeyID     string `json:"KeyId"`
+		Plaintext []byte `json:"Plaintext"`
+	}
+
+	if err := c.Invoke(t.Context(), srv.URL+"/", "kms", "TrentService.Decrypt", "Decrypt", map[string]string{},
+		&out, func(error) bool { return true }); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("Invoke asked %d times, want twice: the test proves nothing", n)
+	}
+
+	if out.KeyID != "" || string(out.Plaintext) != "a" {
+		t.Errorf("the retried answer: %+v; want only its own fields", out)
+	}
 }

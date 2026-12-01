@@ -9,6 +9,44 @@ import (
 	"context"
 )
 
+const countDataKeysByKey = `-- name: CountDataKeysByKey :many
+SELECT key_id, CAST(COUNT(*) AS BIGINT) AS wraps
+  FROM sealing_data_keys
+ GROUP BY key_id
+ ORDER BY key_id
+`
+
+type CountDataKeysByKeyRow struct {
+	KeyID string
+	Wraps int64
+}
+
+// How many data keys each key id wraps, every id a data key names, registered or not:
+// what a report or a backup judges which keys values wait on from, without reading a
+// wrapped data key.
+func (q *Queries) CountDataKeysByKey(ctx context.Context) ([]CountDataKeysByKeyRow, error) {
+	rows, err := q.db.QueryContext(ctx, countDataKeysByKey)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []CountDataKeysByKeyRow
+	for rows.Next() {
+		var i CountDataKeysByKeyRow
+		if err := rows.Scan(&i.KeyID, &i.Wraps); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countDataKeysUnder = `-- name: CountDataKeysUnder :one
 SELECT COUNT(*)
   FROM sealing_data_keys

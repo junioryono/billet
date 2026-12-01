@@ -313,6 +313,7 @@ type ReadOps interface {
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
+	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
 	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
 	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
 	ListSealingEvents(ctx context.Context, maxRows int64) ([]ledgerdb.SealingEvent, error)
