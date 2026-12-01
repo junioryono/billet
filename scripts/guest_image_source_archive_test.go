@@ -1123,6 +1123,55 @@ func TestTheSourceFetchFailsAtItsDeadlineNamingWhatItWasFetching(t *testing.T) {
 	}
 }
 
+// A CLOCK THAT CANNOT RUN IS REFUSED BEFORE ANYTHING IS FETCHED: a progress
+// interval of nothing would say progress in a tight loop, and a deadline of nothing
+// would end the run before it began.
+func TestTheFetchRefusesAClockThatCannotRun(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	for _, setting := range []string{"BILLET_SOURCES_PROGRESS=0", "BILLET_SOURCES_PROGRESS=-1", "BILLET_SOURCES_DEADLINE=0",
+		"BILLET_SOURCES_GRACE=-1"} {
+		said, err := os.CreateTemp(t.TempDir(), "said")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "sources")
+		err = fx.runFetchTo(t, out, said, setting)
+		exit := (*exec.ExitError)(nil)
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 {
+			t.Errorf("%s: the fetch ended %v, want status 2", setting, err)
+		}
+		if output, err := os.ReadFile(said.Name()); err != nil ||
+			!strings.Contains(string(output), "the deadline and the progress interval must be positive") {
+			t.Errorf("%s: the fetch said %q (%v), not why", setting, output, err)
+		}
+		if _, err := os.Stat(out); !os.IsNotExist(err) {
+			t.Errorf("%s: the fetch made its output directory before refusing (%v)", setting, err)
+		}
+		said.Close()
+	}
+}
+
+// A SOURCE BETWEEN ITS RETRIES IS NAMED AT THE DEADLINE TOO: its first answer
+// failed and it waits two seconds to ask again, with nothing in flight, when a
+// one-second deadline passes.
+func TestTheDeadlineNamesASourceBetweenItsRetries(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	path := "/ubuntu/+archive/primary/+sourcefiles/hello/2.10-3/hello_2.10.orig.tar.gz"
+	fx.srv.answerOnce(path, http.StatusInternalServerError, "")
+	_, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"),
+		"BILLET_SOURCES_DEADLINE=1", "BILLET_SOURCES_PROGRESS=3600")
+	if ok || !strings.Contains(output, "passed its deadline") {
+		t.Fatalf("a fetch past its deadline did not say so:\n%s", output)
+	}
+	if !strings.Contains(output, "fetch-image-sources:   hello 2.10-3: between its retries") {
+		t.Errorf("the deadline did not name the source between its retries:\n%s", output)
+	}
+}
+
 // THE FETCH ENDS EVEN WHEN NOTHING READS WHAT IT SAYS: its output is a pipe already
 // full that nobody drains, so its deadline's printout blocks, and the hard stop a
 // grace past the deadline ends it all the same.
@@ -1654,6 +1703,18 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 			},
 			asked: 1,
 		},
+		"a description with the same blank line in both lists": {
+			first: func(unsigned, _ string) (int, string) {
+				for _, field := range []string{"Checksums-Sha256:\n", "Files:\n"} {
+					rows := strings.Index(unsigned, field) + len(field)
+					second := rows + strings.Index(unsigned[rows:], "\n") + 1
+					unsigned = unsigned[:second] + "\n" + unsigned[second:]
+				}
+				return http.StatusOK, unsigned
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
 		"a description with a blank line between its checksums": {
 			first: func(unsigned, _ string) (int, string) {
 				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
@@ -1714,12 +1775,12 @@ func TestADescriptionCutShortIsAskedForAgain(t *testing.T) {
 	fx.srv.mu.Lock()
 	body := fx.srv.files[dsc]
 	fx.srv.mu.Unlock()
-	rows := strings.Index(body, "Checksums-Sha256:\n")
-	first := strings.Index(body[rows+len("Checksums-Sha256:\n"):], "\n")
-	if rows < 0 || first < 0 {
-		t.Fatalf("the fixture's .dsc has no checksum rows:\n%s", body)
+	// CUT BY ITS LAST BYTE ALONE: both file lists are whole and agree, so only the
+	// answer's own length says it is short.
+	if !strings.HasSuffix(body, "\n") || !strings.Contains(body, "Files:\n ") {
+		t.Fatalf("the fixture's .dsc is not one whose last byte its lists can lose:\n%s", body)
 	}
-	fx.srv.shorten(dsc, 1, rows+len("Checksums-Sha256:\n")+first+1)
+	fx.srv.shorten(dsc, 1, len(body)-1)
 
 	out, output, ok := fx.runInto(t, "6.1.155", filepath.Join(t.TempDir(), "sources"))
 	if !ok {

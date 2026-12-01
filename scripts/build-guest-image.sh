@@ -794,6 +794,24 @@ prepare_github_credentials() {
 	"$SCRIPT_DIR/github-api-credentials.sh" "$GITHUB_CREDENTIALS/token" "$GITHUB_CREDENTIALS" "$TRIAL_GITHUB_DIR"
 }
 
+# credentials_outside_work fails when the token's copy, and so the token it was
+# copied beside, is at or under WORK, which the build unmounts and deletes as it
+# starts, the caller's token with it.
+credentials_outside_work() {
+	[ -n "$GITHUB_CREDENTIALS" ] || return 0
+	local credentials
+	if ! credentials=$(realpath -- "$GITHUB_CREDENTIALS"); then
+		echo "could not tell where the GitHub API token's copy is" >&2
+		return 1
+	fi
+	case "$credentials/" in
+		"$WORK"/*)
+			echo "BILLET_GITHUB_API_TOKEN_FILE is under WORK=$WORK, which this build clears; keep it on a tmpfs of its own" >&2
+			return 1
+			;;
+	esac
+}
+
 # forget_github_credentials removes the token and its configuration once nothing
 # left asks GitHub's API, and from the traps.
 forget_github_credentials() {
@@ -1172,6 +1190,9 @@ main() {
 	# slash or a `..` would otherwise give one workspace two locks and two machine
 	# names, and a second build would clear the first one's workspace under it.
 	WORK=$(realpath -m -- "$WORK")
+
+	# THE TOKEN OUTSIDE THE WORKSPACE, before the workspace is cleared.
+	credentials_outside_work || exit 1
 
 	local rootfs="$WORK/rootfs" img="$WORK/$IMAGE_NAME.ext4"
 

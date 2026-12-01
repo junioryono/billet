@@ -319,17 +319,27 @@ jobs:
             jq -sj --arg s "$src" '
               if length != 1 or (.[0].filesystems | type) != "array" or (.[0].filesystems | length) == 0
                 or (.[0].filesystems | all(.[]; (.target | type) == "string" and (.target | startswith("/"))
+                  and (.target | explode | any(. == 0) | not)
                   and has("source") and ((.source | type) == "string" or .source == null)) | not)
               then error("not a mount table")
               else .[0].filesystems[] | select(.source == $s) | .target + "\u0000" end' <<<"$1"
           }
+          # THE FILES GO FIRST, through the tmpfs itself: a bind the trial could only
+          # detach lazily still reaches the tmpfs, and finds nothing there.
+          emptied=0
+          sudo find -P "$dir" -xdev -mindepth 1 -delete || emptied=$?
           if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
           fi
-          theirs "$table" | sort -rz | while IFS= read -r -d '' target; do
+          # THE WHOLE LIST BEFORE THE FIRST UNMOUNT: a pipeline that failed partway
+          # could have handed on part of a path.
+          list=$(mktemp)
+          theirs "$table" | sort -rz >"$list"
+          while IFS= read -r -d '' target; do
             sudo umount -- "$target" || true
-          done
+          done <"$list"
+          rm -f -- "$list"
           if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table again, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
@@ -346,6 +356,10 @@ jobs:
           mountpoint -q "$dir" || status=$?
           if [ "$status" -ne 32 ]; then
             echo "$dir is still a mountpoint, or could not be told not to be (mountpoint answered $status)" >&2
+            exit 1
+          fi
+          if [ "$emptied" -ne 0 ]; then
+            echo "could not remove what $dir held (find answered $emptied)" >&2
             exit 1
           fi
           sudo rmdir "$dir"

@@ -839,6 +839,74 @@ func TestTheGuestBuildKeepsItsTokenOnATmpfs(t *testing.T) {
 	}
 }
 
+// A TOKEN UNDER THE WORKSPACE IS REFUSED BEFORE THE WORKSPACE IS CLEARED: the build
+// unmounts and deletes what is under WORK as it starts, the caller's token with it;
+// a token beside the workspace, or one whose name merely begins with it, is not
+// under it, and main asks before anything is cleared.
+func TestATokenUnderTheWorkspaceIsRefused(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	for name, tc := range map[string]struct {
+		credentials string
+		refused     bool
+	}{
+		"under it":        {credentials: "work/tok/build.abc123", refused: true},
+		"the workspace":   {credentials: "work", refused: true},
+		"beside it":       {credentials: "tok/build.abc123"},
+		"a longer name":   {credentials: "work2/build.abc123"},
+		"no token":        {},
+		"through a link":  {credentials: "link/build.abc123", refused: true},
+		"that is not one": {credentials: "gone/build.abc123", refused: true},
+	} {
+		dir := filepath.Join(root, strings.ReplaceAll(name, " ", "-"))
+		for _, d := range []string{"work/tok/build.abc123", "tok/build.abc123", "work2/build.abc123"} {
+			if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(filepath.Join(dir, "work"), filepath.Join(dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		credentials := ""
+		if tc.credentials != "" {
+			credentials = filepath.Join(dir, tc.credentials)
+		}
+		work, err := filepath.EvalSymlinks(filepath.Join(dir, "work"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		script := "set -euo pipefail\nGITHUB_CREDENTIALS=$BILLET_TEST_CREDENTIALS\nWORK=$BILLET_TEST_WORK\n" +
+			guestImageFunction(t, "credentials_outside_work") + "\nstatus=0\ncredentials_outside_work || status=$?\necho \"status=$status\"\n"
+		cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+		cmd.Env = append(os.Environ(), "BILLET_TEST_CREDENTIALS="+credentials, "BILLET_TEST_WORK="+work)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: the harness failed: %v\n%s", name, err, out)
+		}
+		if refused := !strings.Contains(string(out), "status=0"); refused != tc.refused {
+			t.Errorf("%s: refused %v, want %v:\n%s", name, refused, tc.refused, out)
+		}
+	}
+
+	raw, err := os.ReadFile("build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := string(raw)
+	start := strings.Index(build, "\nmain() {")
+	if start < 0 {
+		t.Fatal("build-guest-image.sh has no main")
+	}
+	main := build[start:]
+	asked, resolved := strings.Index(main, "credentials_outside_work || exit 1"), strings.Index(main, `WORK=$(realpath -m -- "$WORK")`)
+	cleared := strings.Index(main, `clear_stale_mount "$rootfs"`)
+	if asked < 0 || resolved < 0 || cleared < 0 || asked < resolved || asked > cleared {
+		t.Errorf("main asks where the token is at %d, after WORK is resolved at %d and before it is cleared at %d: want all three in that order",
+			asked, resolved, cleared)
+	}
+}
+
 // THE BUILD HANDS THE RUNNER THE TOKEN IT HOLDS, AND NOTHING WITHOUT ONE: the
 // production call names the credential directory's token file to
 // run-runner-images.sh, and an empty name when the build holds no token.
@@ -1059,7 +1127,7 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 		"sudo": "#!/bin/sh\n" + log + "exec \"$@\"\n",
 		// THE TEMPLATE ASKED FOR, or nothing: a stand-in that ignored it would pass a
 		// step that asked for something else.
-		"mktemp": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
+		"mktemp": "#!/bin/sh\n" + log + "[ \"$#\" -ne 0 ] || exec /usr/bin/mktemp\n[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
 			"[ \"$#\" -eq 2 ] && [ \"$1\" = -d ] && [ \"$2\" = /var/lib/billet-guest-api-token.XXXXXX ] || { echo \"mktemp $*\" >&2; exit 1; }\n" +
 			"mkdir -m 0700 " + r.dir + " && echo " + r.dir + "\n",
 		// THE TABLE IS A TARGET AND A SOURCE A LINE, TAB-SEPARATED, each path whole.
@@ -1070,7 +1138,10 @@ printf '%s\t%s\n' "$6" "$5" >>` + r.mounts + "\n",
 		// THE LAST MOUNT ON A TARGET GOES; THE tmpfs, AND WHAT WAS ON IT, ONLY WITH ITS
 		// LAST MOUNT. The path is matched whole, through ENVIRON, never awk -v, which
 		// would decode it.
-		"umount": "#!/bin/sh\n" + log + `[ "$#" -eq 2 ] && [ "$1" = -- ] || { echo "umount $*" >&2; exit 1; }
+		// AND SAYS WHAT THE tmpfs STILL HELD when it was asked: a bind detached
+		// lazily would go on reaching it.
+		"umount": "#!/bin/sh\n" + log + "echo \"held $(find " + r.dir + " -mindepth 1 | wc -l | tr -d ' ')\" >>" + r.argv + "\n" +
+			`[ "$#" -eq 2 ] && [ "$1" = -- ] || { echo "umount $*" >&2; exit 1; }
 shift
 [ "$BILLET_TEST_UMOUNT" = ok ] || { echo "umount: $1: target is busy" >&2; exit 32; }
 d=$1 awk -F '\t' '{ line[NR] = $0; if ($1 == ENVIRON["d"]) last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; exit last ? 0 : 1 }' ` +
@@ -1186,8 +1257,17 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 		if table, err := os.ReadFile(r.mounts); err != nil || string(table) != othersMounts {
 			t.Errorf("%s: the mounts left are not exactly those the steps did not make (%v):\n%s", name, err, table)
 		}
-		if argv, err := os.ReadFile(r.argv); err == nil && strings.Contains(string(argv), "umount -- /srv/") {
+		argv, err := os.ReadFile(r.argv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(argv), "umount -- /srv/") {
 			t.Errorf("%s: a mount the steps did not make was unmounted:\n%s", name, argv)
+		}
+		// EMPTIED BEFORE ANY UNMOUNT, through the tmpfs itself.
+		if strings.Contains(string(argv), "umount --") && !strings.Contains(string(argv), "held 0\n") ||
+			regexp.MustCompile(`held [1-9]`).Match(argv) {
+			t.Errorf("%s: something was unmounted while the tmpfs still held files:\n%s", name, argv)
 		}
 		if strings.Contains(r.hand, aToken[:20]) || strings.Contains(r.remove, aToken[:20]) {
 			t.Errorf("%s: a step's trace holds the token", name)
@@ -1213,13 +1293,16 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 	}
 	gone("a tmpfs", r)
 
-	// THE TOKEN IS WRITTEN WHERE THE BUILD IS TOLD IT IS, before the removal runs;
-	// and a removal that cannot unmount fails.
+	// A REMOVAL THAT CANNOT UNMOUNT FAILS, and has still taken the token out of the
+	// tmpfs, which whatever holds a mount of it goes on reaching.
 	busy := ok
 	busy.umount = "busy"
 	r = tokenSteps(t, busy)
-	if got, err := os.ReadFile(filepath.Join(r.dir, "token")); err != nil || string(got) != aToken+"\n" {
-		t.Errorf("the token file holds %d bytes (%v), not the token", len(got), err)
+	if !r.tokenBefore {
+		t.Errorf("the token step did not write the token where it said:\n%s", r.hand)
+	}
+	if left, err := os.ReadDir(r.dir); err != nil || len(left) != 0 {
+		t.Errorf("a tmpfs that could not be unmounted still holds %d files (%v)", len(left), err)
 	}
 	if r.removeErr == nil || !strings.Contains(r.remove, "could not unmount every mount of "+r.src) {
 		t.Errorf("a removal that could not unmount answered %v:\n%s", r.removeErr, r.remove)
@@ -1243,6 +1326,8 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 	sorted.sort = "fail"
 	if r = tokenSteps(t, sorted); r.removeErr == nil {
 		t.Errorf("a removal whose sweep failed succeeded:\n%s", r.remove)
+	} else if argv, err := os.ReadFile(r.argv); err != nil || strings.Contains(string(argv), "umount --") {
+		t.Errorf("a sweep whose list could not be made unmounted from it anyway (%v):\n%s", err, argv)
 	}
 
 	// A MOUNT TABLE THAT CANNOT BE READ IS NOT ONE WITH NOTHING LEFT IN IT, before the

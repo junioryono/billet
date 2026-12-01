@@ -332,6 +332,12 @@ def dsc_files(text):
     AND THE SAME FILES AS ITS Files FIELD, which every .dsc carries: a field cut short
     (a blank line between its rows, say, which ends a field) names fewer files than
     the other, and two fields that agree are one source's, whole."""
+    # A ROW AFTER A BLANK LINE BELONGS TO NO FIELD: a break in both lists at the same
+    # place would otherwise leave two prefixes that agree.
+    lines = text.splitlines()
+    for before, line in zip(lines, lines[1:]):
+        if not before.strip() and line[:1] in (" ", "\t") and line.strip():
+            raise Failure(f"the .dsc has a row that follows a blank line: {line.strip()[:80]!r}")
     sha256 = field_rows(text, "Checksums-Sha256", SHA256_ROW)
     if not sha256:
         raise Failure("the .dsc names no file under Checksums-Sha256")
@@ -459,18 +465,24 @@ def read_reviewed():
 
 
 def main(argv):
-    if len(argv) != 5:
-        print(__doc__.split("\n\n")[1], file=sys.stderr)
+    # A HARD STOP NOTHING CAN HOLD, from the run's start: whatever it says, a usage
+    # or a refusal before a transfer included, goes to an output nobody may drain,
+    # and a print there blocks, where a signal still ends the run.
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(HARD_STOP))
+    if len(argv) != 5 or DEADLINE <= 0 or GRACE < 0 or PROGRESS <= 0:
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        if len(argv) != 5:
+            print(__doc__.split("\n\n")[1], file=sys.stderr)
+        else:
+            print("fetch-image-sources: the deadline and the progress interval must be positive and the grace not "
+                  "negative", file=sys.stderr)
         return 2
     manifest, kernel_version, kernel_config, out = argv[1:]
-    # A HARD STOP NOTHING CAN HOLD, a grace past the deadline, from the run's start:
-    # whatever it says, a refusal before a transfer included, goes to an output
-    # nobody may drain, and a print there blocks, where a signal still ends the run.
-    if DEADLINE <= 0 or GRACE < 0:
-        print("fetch-image-sources: the deadline must be positive and its grace not negative", file=sys.stderr)
-        return 2
-    signal.signal(signal.SIGALRM, lambda *_: os._exit(HARD_STOP))
+    # ONE CLOCK FOR BOTH: the deadline that names what is fetching and the hard stop
+    # a grace after it start together, so however long the setup takes, the first
+    # always falls due before the second.
     signal.setitimer(signal.ITIMER_REAL, DEADLINE + GRACE)
+    began = time.monotonic()
     try:
         pairs, reviewed = needed(manifest, read_reviewed())
     except (Failure, OSError) as e:
@@ -489,7 +501,6 @@ def main(argv):
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
     jobs = {pool.submit(fetch, out, s, v): (s, v) for s, v in pairs}
     jobs[pool.submit(kernel, out, kernel_version, kernel_config)] = ("guest-kernel", kernel_version)
-    began = time.monotonic()
     deadline, report = began + DEADLINE, began + PROGRESS
     pending = set(jobs)
     while pending:
@@ -501,7 +512,9 @@ def main(argv):
             try:
                 print(f"fetch-image-sources: passed its deadline of {DEADLINE / 60:.0f} minutes with "
                       f"{len(jobs) - len(pending)} of {len(jobs)} sources done; still fetching:", file=sys.stderr)
-                for line in IN_FLIGHT.describe() or ["nothing in flight: a source is between its retries"]:
+                # A SOURCE BETWEEN ITS RETRIES HAS NOTHING IN FLIGHT, and is named by its job.
+                for line in IN_FLIGHT.describe() or [f"{jobs[job][0]} {jobs[job][1]}: between its retries"
+                                                     for job in sorted(pending, key=lambda j: jobs[j])]:
                     print(f"fetch-image-sources:   {line}", file=sys.stderr)
                 sys.stdout.flush()
                 sys.stderr.flush()
@@ -537,17 +550,23 @@ def main(argv):
 
     total, files = 0, 0
     rows = [(s, v, "reviewed", "-", "-", "-") for s, v in reviewed]
-    for source, version, directory in fetched:
-        for name in sorted(os.listdir(directory)):
-            path = os.path.join(directory, name)
-            size = os.path.getsize(path)
-            total += size
-            files += 1
-            rows.append((source, version, "fetched", os.path.relpath(path, out), file_sha256(path), size))
-    with open(os.path.join(out, "index.tsv"), "w", encoding="utf-8") as f:
-        f.write("source\tversion\tstatus\tfile\tsha256\tsize\n")
-        for row in sorted(rows):
-            f.write("\t".join(str(c) for c in row) + "\n")
+    try:
+        for source, version, directory in fetched:
+            for name in sorted(os.listdir(directory)):
+                path = os.path.join(directory, name)
+                size = os.path.getsize(path)
+                total += size
+                files += 1
+                rows.append((source, version, "fetched", os.path.relpath(path, out), file_sha256(path), size))
+        with open(os.path.join(out, "index.tsv"), "w", encoding="utf-8") as f:
+            f.write("source\tversion\tstatus\tfile\tsha256\tsize\n")
+            for row in sorted(rows):
+                f.write("\t".join(str(c) for c in row) + "\n")
+    except OSError as e:
+        # A FAILURE SAID UNDER THE HARD STOP AGAIN, as every other one is.
+        signal.setitimer(signal.ITIMER_REAL, GRACE or 60)
+        print(f"fetch-image-sources: could not index what was fetched: {e}", file=sys.stderr)
+        return 1
     # THE WORK IS DONE AND WRITTEN: saying so is best-effort, and an output nobody
     # drains ends it as a success rather than holding it.
     signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
