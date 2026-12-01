@@ -1,6 +1,6 @@
 # ADR-040: A relay channel the node dials, and a preview edge in front of it
 
-Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, over #976's per-workspace network. Attach over the edge is built: `billet ws attach` reaches a terminal in its owner's running workspace. The OAuth callback broker is built, and a workspace's guest is told its previews' URLs (wire 62). Every part below is built.
+Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, over #976's per-workspace network. Attach over the edge is built: `billet ws attach` reaches a terminal in its owner's running workspace. The OAuth callback broker is built, and a workspace's guest is told its previews' URLs (wire 63). Every part below is built.
 
 ## Context
 
@@ -98,7 +98,7 @@ A later front end is added to that list deliberately. The application's own cook
 - At every start the guest agent writes them to `/run/billet/previews.json` (the list) and `/run/billet/previews.env` (`BILLET_PREVIEW_URL_<port>=<url>`), so an application can set its own redirect URLs and CORS origins.
   - It removes both files at the top of the workspace's branch, before anything there can end it or wait: a fork restored from another workspace's snapshot holds that workspace's files in `/run` until then.
   - It judges exactly one JSON value whole, and writes both files from that value: jq's status is its last value's. A list that is not ports and origins alone is written nowhere.
-- A node below 62 ignores the field (reported, never refused), and its guest is told nothing.
+- A node below 63 ignores the field (reported, never refused), and its guest is told nothing.
 
 **On a loopback edge**, which serves plain HTTP for a browser on the same machine, the preview, hand-off and session cookies are set without `Secure` and without the `__Host-` prefix, as every edge cookie is there; everything else above holds.
 

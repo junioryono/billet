@@ -56,6 +56,8 @@ WorkspaceCommand.branch string
 WorkspaceCommand.generations tag omitempty
 WorkspaceCommand.generations slice
 WorkspaceCommand.generations[] string
+WorkspaceCommand.store tag omitempty
+WorkspaceCommand.store string
 WorkspaceCommand.builders tag omitempty
 WorkspaceCommand.builders slice
 WorkspaceCommand.builders[] string
@@ -65,10 +67,6 @@ WorkspaceCommand.network.allow slice
 WorkspaceCommand.network.allow[] string
 WorkspaceCommand.network.preview_ports slice
 WorkspaceCommand.network.preview_ports[] uint16
-WorkspaceCommand.network.previews tag omitempty
-WorkspaceCommand.network.previews slice
-WorkspaceCommand.network.previews[].port uint16
-WorkspaceCommand.network.previews[].url string
 WorkspaceCommand.deliveries tag omitempty
 WorkspaceCommand.deliveries slice
 WorkspaceCommand.deliveries[].kind string

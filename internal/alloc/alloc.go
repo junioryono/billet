@@ -2519,7 +2519,10 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 			needs, floor := 0, WorkspacesWireVersion
 
 			for i := range held {
-				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace
+				// A PLACED ONE WAS NEVER ASKED OF THIS HOST, and its start goes only to a
+				// process at the floor, so there is nothing of it to recover.
+				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace &&
+					workspace.Phase(held[i].Phase) != workspace.PhasePlaced
 				if workspaceVMM {
 					floor = WorkspaceWireVersion
 				}

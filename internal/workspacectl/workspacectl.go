@@ -824,12 +824,14 @@ func (c *Controller) stop(ctx context.Context, cmp workspace.Compute) error {
 		return nil
 	}
 
-	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT: an
-	// older one, a host downgraded under it, would stop the VMM, answer stopped and leave
-	// the checkout mapped, so the stop waits, charged, until the host speaks it.
+	// A WORKSPACE'S VMM IS TORN DOWN ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND
+	// WHOSE "GONE" IS A PROOF: an older one, a host downgraded under it, would stop the
+	// VMM, answer stopped and leave the checkout mapped, or answer absent a VMM under a
+	// chroot base it no longer searches (#1085), so the stop waits, charged, until the
+	// host speaks the store's wire.
 	dispatch := nodeplane.WorkspaceDispatch{}
 	if cmp.Kind == workspace.KindWorkspace {
-		dispatch.MinWire = nodeapi.VersionWorkspaceNetwork
+		dispatch.MinWire = nodeapi.VersionWorkspaceStore
 	}
 
 	res, _, err := c.ask(ctx, cmp.Node, nodeapi.CommandWorkspaceDestroy,

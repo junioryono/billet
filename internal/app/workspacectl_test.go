@@ -49,29 +49,37 @@ type scriptedWire struct {
 	// shareFails and fetchFails answer every share and every fetch with a failure.
 	shareFails, fetchFails bool
 
+	// others are hosts besides ctlNode the wire reaches, and wires what each speaks, the
+	// newest where it says none; a command whose floor is above it is not delivered.
+	others []string
+	wires  map[string]int
+
 	mu    sync.Mutex
 	asked []nodeapi.Command
+	// to is the host each command in asked went to.
+	to []string
 	// floors is the dispatch's MinWire of each command asked, by kind, last asked.
 	floors map[nodeapi.CommandKind]int
 }
 
 func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bool) {
-	if name != ctlNode {
-		return nodeplane.WorkspaceTarget{}, false
-	}
-
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	return nodeplane.WorkspaceTarget{Node: ctlNode, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
-		Wire: nodeapi.VersionHeldNetwork, Provider: config.ProviderFirecracker}, true
+	if name != ctlNode && !slices.Contains(w.others, name) {
+		return nodeplane.WorkspaceTarget{}, false
+	}
+
+	return nodeplane.WorkspaceTarget{Node: name, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
+		Wire: nodeapi.VersionWorkspaceStore, Provider: config.ProviderFirecracker}, true
 }
 
-func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeapi.CommandKind,
+func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nodeapi.CommandKind,
 	body nodeapi.WorkspaceCommand, dispatch nodeplane.WorkspaceDispatch,
 ) (nodeapi.CommandResult, string, error) {
 	w.mu.Lock()
 	w.asked = append(w.asked, nodeapi.Command{Kind: kind, Workspace: &body})
+	w.to = append(w.to, node)
 
 	if w.floors == nil {
 		w.floors = map[nodeapi.CommandKind]int{}
@@ -79,7 +87,17 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeap
 
 	w.floors[kind] = dispatch.MinWire
 	incarnation := w.incarnation
+
+	speaks, said := w.wires[node]
+	if !said {
+		speaks = nodeapi.Version
+	}
 	w.mu.Unlock()
+
+	if dispatch.MinWire > speaks {
+		return nodeapi.CommandResult{Error: "was not delivered: the host is below the command's wire",
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true}}, "", nil
+	}
 
 	res := nodeapi.CommandResult{OK: true, Workspace: &nodeapi.WorkspaceResult{}}
 
@@ -212,7 +230,7 @@ func controllerWith(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionHeldNetwork, WireVersion: nodeapi.VersionHeldNetwork,
+		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceStore, WireVersion: nodeapi.VersionWorkspaceStore,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore, SuspendsWorkspaces: true,
 	})
 	if err != nil {
@@ -969,9 +987,9 @@ func TestAStartThatLeftACheckoutWithDataGoesToRecoveryNeverDestroyed(t *testing.
 	}
 }
 
-// A WORKSPACE'S VMM IS STOPPED ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT: its
-// destroy names VersionWorkspaceNetwork as its dispatch's floor, so a host downgraded
-// under it is never handed one, and the stop waits, charged.
+// A WORKSPACE'S VMM IS STOPPED ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT, AND WHOSE
+// "GONE" IS A PROOF (#1085): its destroy names VersionWorkspaceStore as its dispatch's
+// floor, so a host downgraded under it is never handed one, and the stop waits, charged.
 func TestAWorkspacesStopNamesTheCheckoutsWire(t *testing.T) {
 	t.Parallel()
 
@@ -993,9 +1011,9 @@ func TestAWorkspacesStopNamesTheCheckoutsWire(t *testing.T) {
 	floor, asked := wire.floors[nodeapi.CommandWorkspaceDestroy]
 	wire.mu.Unlock()
 
-	if !asked || floor != nodeapi.VersionWorkspaceNetwork {
+	if !asked || floor != nodeapi.VersionWorkspaceStore {
 		t.Errorf("the workspace's destroy was asked %t with the floor %d, want %d", asked, floor,
-			nodeapi.VersionWorkspaceNetwork)
+			nodeapi.VersionWorkspaceStore)
 	}
 }
 
@@ -1044,5 +1062,115 @@ func TestAGoldenBuildersStopNamesNoFloor(t *testing.T) {
 
 	if !asked || floor != 0 {
 		t.Errorf("the builder's destroy was asked %t with the floor %d, want 0", asked, floor)
+	}
+}
+
+// A CHECKOUT IS DISCARDED BY A HOST OF THE STORE IT IS IN, AND THE DISCARD NAMES IT
+// (#1085): the host that last ran the workspace, now registered on another store, would
+// answer the volume gone from its own pool while it survives in the one it was made
+// in, so a host of that store is asked, at the wire that reads the store's name.
+func TestACheckoutIsDiscardedByAHostOfItsStore(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("request a destroy: %v", err)
+	}
+
+	// THE STOP, the discard waiting for a later pass.
+	for range 5 {
+		if c, err := a.WorkspaceCompute(ctx, ws.CurrentCompute); err == nil && c.Phase == workspace.PhaseGone {
+			break
+		}
+
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, ws.CurrentCompute); err != nil || c.Phase != workspace.PhaseGone ||
+		wire.count(nodeapi.CommandWorkspaceDiscard) != 0 {
+		t.Fatalf("after the stop the compute is %s (%v) and %d discards were asked; want it gone and none yet",
+			c.Phase, err, wire.count(nodeapi.CommandWorkspaceDiscard))
+	}
+
+	// THE HOST THAT RAN IT NOW REGISTERS ANOTHER STORE, and another host is on its own.
+	for _, reg := range []alloc.NodeRegistration{
+		{Name: ctlNode, GoldenStore: "ceph:moved/pool"},
+		{Name: "ctl-other", GoldenStore: ctlStore},
+	} {
+		reg.Provider, reg.VCPU, reg.Memory = config.ProviderFirecracker, 16, 64*config.GiB
+		reg.WireMin, reg.WireMax, reg.WireVersion = nodeapi.MinVersion, nodeapi.Version, nodeapi.Version
+		reg.RunsWorkspaces, reg.BuildsGoldens = true, true
+
+		if _, err := a.RegisterNode(ctx, reg); err != nil {
+			t.Fatalf("RegisterNode %s: %v", reg.Name, err)
+		}
+	}
+
+	// AND A THIRD ON IT TOO, BELOW THE STORE'S WIRE, which sorts first and is never chosen.
+	reg := alloc.NodeRegistration{Name: "ctl-older", GoldenStore: ctlStore, Provider: config.ProviderFirecracker,
+		VCPU: 16, Memory: 64 * config.GiB, WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceStore - 1,
+		WireVersion: nodeapi.VersionWorkspaceStore - 1, RunsWorkspaces: true, BuildsGoldens: true}
+	if _, err := a.RegisterNode(ctx, reg); err != nil {
+		t.Fatalf("RegisterNode %s: %v", reg.Name, err)
+	}
+
+	wire.mu.Lock()
+	wire.others = []string{"ctl-older", "ctl-other"}
+	wire.wires = map[string]int{"ctl-older": nodeapi.VersionWorkspaceStore - 1}
+	wire.mu.Unlock()
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	wire.mu.Lock()
+	var to []string
+	var stores []string
+	for idx := range wire.asked {
+		if c := &wire.asked[idx]; c.Kind == nodeapi.CommandWorkspaceDiscard {
+			to, stores = append(to, wire.to[idx]), append(stores, c.Workspace.Store)
+		}
+	}
+	floor := wire.floors[nodeapi.CommandWorkspaceDiscard]
+	wire.mu.Unlock()
+
+	if len(to) != 1 || to[0] != "ctl-other" || stores[0] != ctlStore || floor != nodeapi.VersionWorkspaceStore {
+		t.Errorf("the discard was asked of %v naming %v at the floor %d, want once of ctl-other naming %s at %d", to,
+			stores, floor, ctlStore, nodeapi.VersionWorkspaceStore)
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateDestroyed {
+		t.Errorf("the workspace is %s (%v), want destroyed", got.State, err)
+	}
+}
+
+// A WORKSPACE'S START NAMES THE STORE ITS CHECKOUT IS IN (#1085), the one its compute was
+// placed on, so a node on another refuses it rather than claim the checkout there.
+func TestAWorkspacesStartNamesItsStore(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire := controllerOver(t)
+	runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	defer wire.mu.Unlock()
+
+	var stores []string
+
+	for idx := range wire.asked {
+		if c := &wire.asked[idx]; c.Kind == nodeapi.CommandWorkspaceLaunch {
+			stores = append(stores, c.Workspace.Store)
+		}
+	}
+
+	if len(stores) == 0 || slices.ContainsFunc(stores, func(s string) bool { return s != ctlStore }) {
+		t.Errorf("the workspace's starts named the stores %v, want each %s", stores, ctlStore)
 	}
 }

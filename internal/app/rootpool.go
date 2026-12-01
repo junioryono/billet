@@ -27,6 +27,13 @@ const rootPoolOpenTimeout = 5 * time.Minute
 // probes keep RBD clones, so nothing but the node makes or reclaims volumes in the
 // node's pool.
 func nodeProvider(ctx context.Context, cfg *config.Config, deployment string) (provider.Provider, error) {
+	// EVERY JAIL UNDER THE BASE IT NAMES, whichever disk it boots from (#1085).
+	if cfg.Node.Provider == config.ProviderFirecracker && cfg.Node.Firecracker != nil {
+		if err := holdJailRoot(cfg.Node.StateDir, cfg.Node.Firecracker.ChrootBase, deployment); err != nil {
+			return nil, err
+		}
+	}
+
 	if cfg.Node.Provider != config.ProviderFirecracker || cfg.Node.Firecracker == nil ||
 		cfg.Node.Firecracker.RootPool == nil {
 		return NewProvider(cfg, deployment)
