@@ -223,7 +223,7 @@ func TestAReleasedGuestAsksForItsTokenAndContractUntilAnswered(t *testing.T) {
 [ "$n" -gt "$SILENT" ]`
 			curl := "#!/bin/bash\n" + answered + " || exit 7\nprintf fresh\n"
 
-			if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(curl), 0o755); err != nil {
+			if err := forkSafeWriteFile(filepath.Join(bin, "curl"), []byte(curl), 0o755); err != nil {
 				t.Fatal(err)
 			}
 

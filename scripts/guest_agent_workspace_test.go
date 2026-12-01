@@ -151,7 +151,7 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 				"cmp":       "echo \"cmp $*\" >>\"$CALLS\"\nexit \"$CMP\"\n",
 				"chown":     "echo \"chown $1\" >>\"$CALLS\"\necho \"$2\" >>\"$CHOWNED_AT\"\nexit \"$CHOWN\"\n",
 			} {
-				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
+				if err := forkSafeWriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -394,7 +394,7 @@ func TestTheAgentsRemintReplacesTheTokenOnlyWithAFreshOne(t *testing.T) {
 
 			curl := "#!/bin/bash\nprintf '%s\\n' \"$@\" >\"$ASKED\"\n" +
 				"if [ \"$ANSWERS\" = 1 ]; then printf fresh-token; exit 0; fi\nexit 7\n"
-			if err := os.WriteFile(filepath.Join(bin, "curl"), []byte(curl), 0o755); err != nil {
+			if err := forkSafeWriteFile(filepath.Join(bin, "curl"), []byte(curl), 0o755); err != nil {
 				t.Fatal(err)
 			}
 
