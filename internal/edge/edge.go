@@ -188,8 +188,9 @@ func New(base context.Context, o Options) (*Server, error) {
 		return nil, errors.New("edge: a session lifetime and a recheck are required")
 	case o.GitHub == nil && len(o.Issuers) == 0:
 		return nil, errors.New("edge: nothing to sign anybody in with")
-	case o.Previews != nil && (o.Previews.Parse == nil || o.Previews.Origin == nil || o.Previews.Source == nil):
-		return nil, errors.New("edge: previews need a parse, an origin and a source")
+	case o.Previews != nil && (o.Previews.Domain == "" || o.Previews.Parse == nil || o.Previews.Origin == nil ||
+		o.Previews.Source == nil):
+		return nil, errors.New("edge: previews need a domain, a parse, an origin and a source")
 	}
 
 	key := make([]byte, 32)
@@ -235,10 +236,7 @@ func (s *Server) Handler() http.Handler {
 	// headers and bounds, which are the control plane's own. Every other request is the
 	// control plane's whatever its Host says.
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := hostOf(r)
-		if port, workspace, ok := s.opts.Previews.Parse(host); ok {
-			s.handlePreview(w, r, host, port, workspace)
-
+		if s.routePreview(w, r) {
 			return
 		}
 

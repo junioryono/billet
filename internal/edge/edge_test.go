@@ -52,6 +52,15 @@ type memStore struct {
 	readErr   error
 	createErr error
 	created   int
+	readCount int
+}
+
+// reads is how many times a session was read.
+func (m *memStore) reads() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.readCount
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -75,6 +84,8 @@ func (m *memStore) Create(_ context.Context, n NewSession) error {
 func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	m.readCount++
 	if m.readErr != nil {
 		return Session{}, m.readErr
 	}

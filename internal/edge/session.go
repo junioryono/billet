@@ -589,6 +589,10 @@ func (s *Server) Watch(ctx context.Context) {
 
 		now := s.opts.Now()
 
+		if s.opts.Previews != nil {
+			s.reapPreviews(now)
+		}
+
 		if !s.prune() {
 			// NOTHING HELD, NOTHING TO RECONCILE: a pass begun over grants that have
 			// all gone is dropped, and the next begins over what is held then.

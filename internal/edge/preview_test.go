@@ -11,9 +11,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,8 @@ import (
 const (
 	previewDomain = "previews.example-preview.net"
 	aWorkspace    = "0123456789abcdef0123456789abcdef"
+	// aProof is a hand-off proof as a preview writes one, for a test that needs only its shape.
+	aProof = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 )
 
 func previewHostOf(port uint16, ws string) string {
@@ -64,6 +68,10 @@ type fakeSource struct {
 	reads   int
 	guest   http.Handler
 	dials   int
+	used    int
+	closed  int
+	// onTarget runs at each read of a workspace, as what else happens meanwhile.
+	onTarget func()
 }
 
 func (f *fakeSource) Target(_ context.Context, ws string) (PreviewTarget, error) {
@@ -71,6 +79,10 @@ func (f *fakeSource) Target(_ context.Context, ws string) (PreviewTarget, error)
 	defer f.mu.Unlock()
 
 	f.reads++
+
+	if f.onTarget != nil {
+		f.onTarget()
+	}
 
 	if err := f.errs[ws]; err != nil {
 		return f.targets[ws], err
@@ -102,10 +114,60 @@ func (f *fakeSource) Dial(context.Context, PreviewTarget, uint16) (net.Conn, err
 	guest := f.guest
 	f.mu.Unlock()
 
-	srv := &http.Server{Handler: guest, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = srv.Serve(&oneConn{conn: far}) }() //nolint:errcheck // the guest ends when its one connection does
+	l := &oneConn{}
+	l.conn = &endsListener{Conn: far, l: l}
 
-	return near, nil
+	srv := &http.Server{Handler: guest, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(l) }() //nolint:errcheck // the guest ends when its one connection does
+
+	return &countedClose{Conn: near, f: f}, nil
+}
+
+func (f *fakeSource) Used(PreviewTarget) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.used++
+}
+
+// countedClose counts the edge's closes of the connections it dialled.
+type countedClose struct {
+	net.Conn
+
+	f    *fakeSource
+	once sync.Once
+}
+
+func (c *countedClose) Close() error {
+	c.once.Do(func() {
+		c.f.mu.Lock()
+		c.f.closed++
+		c.f.mu.Unlock()
+	})
+
+	return c.Conn.Close()
+}
+
+// closes is how many dialled connections the edge has closed.
+func (f *fakeSource) closes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.closed
+}
+
+// endsListener is the guest's end of a dial, which closes its listener when the guest's
+// server closes it, so the server's accept loop ends with it.
+type endsListener struct {
+	net.Conn
+
+	l *oneConn
+}
+
+func (c *endsListener) Close() error {
+	_ = c.l.Close() //nolint:errcheck // the listener's close answers nil
+
+	return c.Conn.Close()
 }
 
 // moved ends every binding, as the workspace moving to another compute does.
@@ -194,6 +256,13 @@ type previewRig struct {
 func newPreviewRig(t *testing.T) *previewRig {
 	t.Helper()
 
+	return newPreviewRigRechecking(t, 5*time.Minute)
+}
+
+// newPreviewRigRechecking is the rig with its sessions rechecked every recheck.
+func newPreviewRigRechecking(t *testing.T, recheck time.Duration) *previewRig {
+	t.Helper()
+
 	r := newRig(t, nil)
 	pr := &previewRig{rig: r, guest: &seen{}}
 	pr.source = &fakeSource{
@@ -213,10 +282,10 @@ func newPreviewRig(t *testing.T) *previewRig {
 	}
 
 	srv, err := New(t.Context(), Options{Origin: origin, Secure: true, Lifetime: 12 * time.Hour,
-		Recheck: 5 * time.Minute, Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
+		Recheck: recheck, Served: webauth.NewScope([]string{"acme"}, nil), Store: r.store, GitHub: r.gh,
 		Issuers: []Issuer{{Route: "corp", Verifier: r.issuer, Grant: webauth.NewScope(nil, []string{"acme/infra"})}},
 		API:     r.api, Schema: []byte(`{}`), Now: r.clock.Now, Log: slog.New(slog.DiscardHandler),
-		Previews: &PreviewOptions{Parse: parsePreview, Source: pr.source,
+		Previews: &PreviewOptions{Domain: previewDomain, Parse: parsePreview, Source: pr.source,
 			Origin: func(port uint16, ws string) string { return "https://" + previewHostOf(port, ws) }}})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -257,17 +326,14 @@ func (pr *previewRig) openPreview(b signedIn) *http.Cookie {
 		pr.t.Fatalf("the preview sent the browser to %q, want the control plane's /previews/authorize", to)
 	}
 
-	auth := pr.do(http.MethodGet, to.RequestURI(), b.send)
-	if auth.Code != http.StatusSeeOther {
-		pr.t.Fatalf("authorize answered %d: %s", auth.Code, auth.Body)
+	handoff := cookiesOf(first)["__Host-billet-preview-handoff"]
+	if handoff == nil || !handoff.HttpOnly || !handoff.Secure {
+		pr.t.Fatalf("the preview set the hand-off cookie %+v", handoff)
 	}
 
-	back, err := url.Parse(auth.Header().Get("Location"))
-	if err != nil || back.Host != host || back.Path != previewSessionPath {
-		pr.t.Fatalf("authorize sent the browser to %q, want the preview's hand-off", back)
-	}
+	back := pr.authorize(b, to.RequestURI())
 
-	redeem := pr.at(http.MethodGet, host, back.RequestURI(), nil)
+	redeem := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) })
 	if redeem.Code != http.StatusSeeOther || redeem.Header().Get("Location") != "/page?x=1" {
 		pr.t.Fatalf("the hand-off answered %d to %q", redeem.Code, redeem.Header().Get("Location"))
 	}
@@ -278,6 +344,39 @@ func (pr *previewRig) openPreview(b signedIn) *http.Cookie {
 	}
 
 	return c
+}
+
+// authorize asks the control plane to hand b's session off, and answers where it sent the
+// browser.
+func (pr *previewRig) authorize(b signedIn, target string) *url.URL {
+	pr.t.Helper()
+
+	auth := pr.do(http.MethodGet, target, b.send)
+	if auth.Code != http.StatusSeeOther {
+		pr.t.Fatalf("authorize answered %d: %s", auth.Code, auth.Body)
+	}
+
+	back, err := url.Parse(auth.Header().Get("Location"))
+	if err != nil || back.Path != previewSessionPath {
+		pr.t.Fatalf("authorize sent the browser to %q, want a preview's hand-off", back)
+	}
+
+	return back
+}
+
+// handOff begins a hand-off to host as a browser does, and answers the hand-off cookie
+// the preview set and where the control plane then sent the browser.
+func (pr *previewRig) handOff(b signedIn, host string) (*http.Cookie, *url.URL) {
+	pr.t.Helper()
+
+	first := pr.at(http.MethodGet, host, "/", nil)
+
+	to, err := url.Parse(first.Header().Get("Location"))
+	if err != nil {
+		pr.t.Fatal(err)
+	}
+
+	return cookiesOf(first)["__Host-billet-preview-handoff"], pr.authorize(b, to.RequestURI())
 }
 
 // AN OWNER'S PREVIEW IS HANDED OFF FROM THEIR SESSION AND REACHES ITS GUEST, on the
@@ -332,22 +431,18 @@ func TestAHandOffCodeIsRedeemedOnceOnItsHostInTime(t *testing.T) {
 			b := pr.signIn()
 			host := previewHostOf(3000, aWorkspace)
 
-			auth := pr.do(http.MethodGet, "/previews/authorize?"+url.Values{"host": {host}, "return": {"/"}}.Encode(),
-				b.send)
-			if auth.Code != http.StatusSeeOther {
-				t.Fatalf("authorize answered %d: %s", auth.Code, auth.Body)
-			}
-
-			back, _ := url.Parse(auth.Header().Get("Location")) //nolint:errcheck // a bad location fails below
+			handoff, back := pr.handOff(b, host)
 			pr.clock.advance(tc.advance)
 
 			if tc.twice {
-				if first := pr.at(http.MethodGet, host, back.RequestURI(), nil); first.Code != http.StatusSeeOther {
+				first := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) { req.AddCookie(handoff) })
+				if first.Code != http.StatusSeeOther {
 					t.Fatalf("the first redemption answered %d", first.Code)
 				}
 			}
 
-			again := pr.at(http.MethodGet, tc.host(host), back.RequestURI(), nil)
+			again := pr.at(http.MethodGet, tc.host(host), back.RequestURI(),
+				func(req *http.Request) { req.AddCookie(handoff) })
 			if again.Code != http.StatusForbidden || cookiesOf(again)["__Host-billet-preview"] != nil {
 				t.Fatalf("%s: the redemption answered %d and set %v, want a refusal and no cookie", name,
 					again.Code, cookiesOf(again))
@@ -386,7 +481,8 @@ func TestAPreviewIsOnlyItsOwnersOnAListedPort(t *testing.T) {
 			pr.source.errs[aWorkspace] = tc.err
 
 			host := previewHostOf(tc.port, aWorkspace)
-			got := pr.do(http.MethodGet, "/previews/authorize?"+url.Values{"host": {host}}.Encode(), pr.signIn().send)
+			got := pr.do(http.MethodGet, "/previews/authorize?"+url.Values{"host": {host}, "proof": {aProof}}.Encode(),
+				pr.signIn().send)
 
 			if got.Code != tc.want {
 				t.Fatalf("%s: authorize answered %d %q, want %d", name, got.Code, got.Body, tc.want)
@@ -433,13 +529,17 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 	issuerToken := unsignedToken(`{"iss":"https://idp.example.com","sub":"u-1"}`)
 
 	for name, tc := range map[string]struct {
-		authorization string
+		authorization []string
 		forwarded     bool
 	}{
-		"the application's bearer token": {"Bearer app-token-123", true},
-		"the application's basic auth":   {"Basic dXNlcjpwYXNz", true},
-		"a billet API token":             {"Bearer bat_abcdef", false},
-		"a trusted issuer's token":       {"Bearer " + issuerToken, false},
+		"the application's bearer token":   {[]string{"Bearer app-token-123"}, true},
+		"the application's basic auth":     {[]string{"Basic dXNlcjpwYXNz"}, true},
+		"a billet API token":               {[]string{"Bearer bat_abcdef"}, false},
+		"a billet refresh token":           {[]string{"Bearer brt_abcdef"}, false},
+		"a trusted issuer's token":         {[]string{"Bearer " + issuerToken}, false},
+		"the scheme in another case":       {[]string{"bEaReR bat_abcdef"}, false},
+		"a tab after the scheme":           {[]string{"Bearer\tbat_abcdef"}, false},
+		"a billet token in a second field": {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -455,11 +555,21 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				req.AddCookie(&http.Cookie{Name: "billet-signin", Value: "x"})
 				req.AddCookie(&http.Cookie{Name: "CF_Authorization", Value: "cf"})
 				req.AddCookie(&http.Cookie{Name: "app", Value: "mine"})
+				req.AddCookie(&http.Cookie{Name: "CF_AppSession", Value: "cf"})
+				req.AddCookie(&http.Cookie{Name: "__Host-billet-preview-handoff", Value: "h"})
 				req.Header.Set("Cf-Access-Jwt-Assertion", "jwt")
 				req.Header.Set("Cf-Access-Client-Id", "id")
 				req.Header.Set("Cf-Access-Client-Secret", "secret")
-				req.Header.Set("Authorization", tc.authorization)
-				req.Header.Set("X-Forwarded-For", "6.6.6.6")
+				req.Header.Set("Cf-Access-Token", "token")
+				req.Header.Set("X-Billet-CSRF", b.csrf)
+				req.Header.Set("X-Forwarded-User", "someone-else")
+				req.Header.Set("X-Forwarded-Proto", "http")
+				req.Header.Set("Forwarded", "for=6.6.6.6")
+				req.RemoteAddr = "192.0.2.7:4321"
+
+				for _, v := range tc.authorization {
+					req.Header.Add("Authorization", v)
+				}
 			})
 			if got.Code != http.StatusOK {
 				t.Fatalf("the preview answered %d %q", got.Code, got.Body)
@@ -471,18 +581,25 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 				t.Errorf("the guest was sent the cookies %q, want the application's alone", c)
 			}
 
-			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret"} {
+			for _, h := range []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
+				"Cf-Access-Token", "X-Billet-Csrf", "X-Forwarded-User", "Forwarded"} {
 				if sent.Header.Get(h) != "" {
 					t.Errorf("the guest was sent %s", h)
 				}
 			}
 
-			if got := sent.Header.Get("Authorization"); (got == tc.authorization) != tc.forwarded {
-				t.Errorf("the guest was sent Authorization %q; forwarded should be %t", got, tc.forwarded)
+			auth := sent.Header.Values("Authorization")
+			if tc.forwarded != (strings.Join(auth, "|") == strings.Join(tc.authorization, "|")) ||
+				(!tc.forwarded && len(auth) != 0) {
+				t.Errorf("the guest was sent Authorization %q; forwarded should be %t", auth, tc.forwarded)
 			}
 
-			if xff := sent.Header.Get("X-Forwarded-For"); strings.Contains(xff, "6.6.6.6") {
-				t.Errorf("the guest was sent the browser's own X-Forwarded-For %q, not one written fresh", xff)
+			if xff := sent.Header.Get("X-Forwarded-For"); xff != "192.0.2.7" {
+				t.Errorf("the guest was sent X-Forwarded-For %q, want the browser's address alone", xff)
+			}
+
+			if proto := sent.Header.Get("X-Forwarded-Proto"); proto != "https" {
+				t.Errorf("the guest was sent X-Forwarded-Proto %q, want the preview origin's https", proto)
 			}
 
 			if sent.Header.Get("X-Forwarded-Host") != previewHostOf(3000, aWorkspace) {
@@ -603,7 +720,7 @@ func TestAPreviewIsOpenedOnlyByASignedInNavigation(t *testing.T) {
 		t.Errorf("a POST with no preview session answered %d, want 401", got.Code)
 	}
 
-	authorize := "/previews/authorize?" + url.Values{"host": {host}}.Encode()
+	authorize := "/previews/authorize?" + url.Values{"host": {host}, "proof": {aProof}}.Encode()
 
 	bearer := pr.do(http.MethodGet, authorize, func(req *http.Request) { req.Header.Set("Authorization", "Bearer x") })
 	if bearer.Code != http.StatusUnauthorized {
@@ -616,8 +733,21 @@ func TestAPreviewIsOpenedOnlyByASignedInNavigation(t *testing.T) {
 		t.Errorf("authorize with no session answered %d to %q, want sign-in returning to it", anon.Code, loc)
 	}
 
-	if got := pr.do(http.MethodGet, "/previews/authorize?host=billet.example.com", nil); got.Code != http.StatusBadRequest {
+	if got := pr.do(http.MethodGet, "/previews/authorize?host=billet.example.com&proof="+aProof, nil); got.Code != http.StatusBadRequest {
 		t.Errorf("authorize for a host that is no preview's answered %d, want 400", got.Code)
+	}
+
+	// A HAND-OFF NO BROWSER BEGAN IS NONE: without the hash of a secret the preview set, the
+	// control plane mints no code.
+	for _, proof := range []string{"", "x", strings.Repeat("A", 64)} {
+		q := url.Values{"host": {host}}
+		if proof != "" {
+			q.Set("proof", proof)
+		}
+
+		if got := pr.do(http.MethodGet, "/previews/authorize?"+q.Encode(), pr.signIn().send); got.Code != http.StatusBadRequest {
+			t.Errorf("authorize with the proof %q answered %d, want 400", proof, got.Code)
+		}
 	}
 }
 
@@ -658,5 +788,607 @@ func TestAPreviewHostIsNeverTheControlPlanes(t *testing.T) {
 	api := pr.do(http.MethodGet, "/api/v1/whoami", func(req *http.Request) { req.AddCookie(cookie) })
 	if api.Code != http.StatusUnauthorized {
 		t.Errorf("the preview cookie on the control plane's origin answered %d, want 401", api.Code)
+	}
+}
+
+// A HAND-OFF CODE IS REDEEMED ONLY BY THE BROWSER THAT BEGAN IT: a code a guest's script
+// or service worker saw in the URL redeems nothing in a browser without the hand-off
+// secret the preview set, or with another hand-off's.
+func TestAHandOffCodeIsRedeemedOnlyByTheBrowserThatAskedForIt(t *testing.T) {
+	t.Parallel()
+
+	for name, cookie := range map[string]func(own *http.Cookie) *http.Cookie{
+		"no hand-off cookie":      func(*http.Cookie) *http.Cookie { return nil },
+		"another hand-off's":      func(own *http.Cookie) *http.Cookie { return &http.Cookie{Name: own.Name, Value: "x" + own.Value[1:]} },
+		"the session's, not hers": func(*http.Cookie) *http.Cookie { return &http.Cookie{Name: "__Host-billet-session", Value: "s"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pr := newPreviewRig(t)
+			host := previewHostOf(3000, aWorkspace)
+			own, back := pr.handOff(pr.signIn(), host)
+
+			got := pr.at(http.MethodGet, host, back.RequestURI(), func(req *http.Request) {
+				if c := cookie(own); c != nil {
+					req.AddCookie(c)
+				}
+			})
+			if got.Code != http.StatusForbidden || cookiesOf(got)["__Host-billet-preview"] != nil {
+				t.Fatalf("%s: the redemption answered %d and set %v, want a refusal and no session", name, got.Code,
+					cookiesOf(got))
+			}
+
+			// SPENT: the browser that began it cannot redeem it after another tried.
+			if again := pr.at(http.MethodGet, host, back.RequestURI(),
+				func(req *http.Request) { req.AddCookie(own) }); again.Code != http.StatusForbidden {
+				t.Errorf("%s: the code was redeemed after a refused attempt: %d", name, again.Code)
+			}
+		})
+	}
+}
+
+// A PREVIEW COOKIE IS ITS HOST'S ALONE: presented on another preview's host it opens
+// nothing there, and the browser is sent to be authorised for that one.
+func TestAPreviewCookieOpensOnlyItsOwnHost(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	pr.source.targets[aWorkspace] = PreviewTarget{Workspace: aWorkspace, Repository: "acme/api", OwnerID: 1001,
+		Compute: "c1", Ports: []uint16{3000, 3001}}
+	cookie := pr.openPreview(pr.signIn())
+
+	got := pr.at(http.MethodGet, previewHostOf(3001, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
+	if got.Code != http.StatusSeeOther || !strings.HasPrefix(got.Header().Get("Location"), origin+"/previews/authorize") ||
+		pr.guest.last() != nil {
+		t.Fatalf("another port's preview with this cookie answered %d to %q, want to be authorised", got.Code,
+			got.Header().Get("Location"))
+	}
+}
+
+// NO PREVIEW IS KEPT IN A SHARED CACHE: the guest's answer and the edge's own on a preview
+// origin each forbid storing it.
+func TestAPreviewIsNeverStoredByACache(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+	host := previewHostOf(3000, aWorkspace)
+
+	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=31536000")
+		_, _ = io.WriteString(w, "cacheable") //nolint:errcheck // the test reads what came back
+	})
+
+	got := pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(cookie) })
+	if cc := got.Header().Get("Cache-Control"); got.Code != http.StatusOK || cc != "private, no-store" {
+		t.Errorf("the guest's answer went out %d with Cache-Control %q", got.Code, cc)
+	}
+
+	if cc := pr.at(http.MethodGet, host, "/", nil).Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("the edge's redirect on a preview origin went out with Cache-Control %q", cc)
+	}
+}
+
+// A PREVIEW IS DRIVEN ONLY FROM ITS OWN WORKSPACE: another workspace's preview, a sibling on
+// one site, is refused for anything it sends, and a WebSocket only from its own workspace.
+func TestAPreviewIsNotDrivenFromAnotherWorkspace(t *testing.T) {
+	t.Parallel()
+
+	other := strings.Repeat("b", 32)
+
+	for name, tc := range map[string]struct {
+		origins []string
+		upgrade bool
+		served  bool
+	}{
+		"no origin":                      {served: true},
+		"its own origin":                 {origins: []string{"https://" + previewHostOf(3000, aWorkspace)}, upgrade: true, served: true},
+		"its workspace's other port":     {origins: []string{"https://" + previewHostOf(5173, aWorkspace)}, upgrade: true, served: true},
+		"another workspace's preview":    {origins: []string{"https://" + previewHostOf(3000, other)}},
+		"a name under the domain":        {origins: []string{"https://evil." + previewDomain}},
+		"its own host on another scheme": {origins: []string{"http://" + previewHostOf(3000, aWorkspace)}, upgrade: true},
+		"another site's form":            {origins: []string{"https://elsewhere.example"}, served: true},
+		"another site's WebSocket":       {origins: []string{"https://elsewhere.example"}, upgrade: true},
+		"an opaque origin's WebSocket":   {origins: []string{"null"}, upgrade: true},
+		"two origins":                    {origins: []string{"https://" + previewHostOf(3000, aWorkspace), "https://elsewhere.example"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pr := newPreviewRig(t)
+			cookie := pr.openPreview(pr.signIn())
+
+			got := pr.at(http.MethodPost, previewHostOf(3000, aWorkspace), "/act", func(req *http.Request) {
+				req.AddCookie(cookie)
+
+				for _, o := range tc.origins {
+					req.Header.Add("Origin", o)
+				}
+
+				if tc.upgrade {
+					req.Header.Set("Connection", "Upgrade")
+					req.Header.Set("Upgrade", "websocket")
+				}
+			})
+
+			if reached := pr.guest.last() != nil; reached != tc.served {
+				t.Fatalf("%s: the guest was reached %t, want %t (answered %d)", name, reached, tc.served, got.Code)
+			}
+
+			if !tc.served && got.Code != http.StatusForbidden {
+				t.Errorf("%s: answered %d, want 403", name, got.Code)
+			}
+		})
+	}
+}
+
+// THE PREVIEW DOMAIN IS RESERVED WHOLE: a name under it that is no preview's, or a
+// connection made for a preview carrying the control plane's host, never reaches the
+// control plane's routes.
+func TestThePreviewDomainServesNothingButPreviews(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+
+	for _, host := range []string{"evil." + previewDomain, previewDomain, "p03000-" + aWorkspace + "." + previewDomain} {
+		got := pr.at(http.MethodGet, host, "/auth/github/start", nil)
+		if got.Code != http.StatusNotFound {
+			t.Errorf("%s answered %d for the control plane's route, want 404", host, got.Code)
+		}
+	}
+
+	got := pr.at(http.MethodGet, "billet.example.com", "/healthz", func(req *http.Request) {
+		req.TLS = &tls.ConnectionState{ServerName: previewHostOf(3000, aWorkspace)}
+	})
+	if got.Code != http.StatusMisdirectedRequest {
+		t.Errorf("the control plane's host on a preview's connection answered %d, want 421", got.Code)
+	}
+}
+
+// A PREVIEW AT ITS LIMIT ASKS NOTHING: a session with as many requests open as it may, and
+// an edge serving as many as it may, each refuse before the parent session or the
+// workspace is read.
+func TestAPreviewAtItsLimitReadsNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		fill func(pr *previewRig)
+		want int
+	}{
+		"its session's": {func(pr *previewRig) {
+			for _, ps := range pr.srv.previews.sessions {
+				for range previewStreams {
+					ps.slots <- struct{}{}
+				}
+			}
+		}, http.StatusTooManyRequests},
+		"every preview's": {func(pr *previewRig) {
+			for range previewStreamsAll {
+				pr.srv.previews.slots <- struct{}{}
+			}
+		}, http.StatusServiceUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			pr := newPreviewRig(t)
+			cookie := pr.openPreview(pr.signIn())
+			tc.fill(pr)
+
+			reads, sessionReads := pr.source.reads, pr.store.reads()
+
+			got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
+			if got.Code != tc.want || pr.source.reads != reads || pr.store.reads() != sessionReads {
+				t.Fatalf("%s: answered %d having read the workspace %d and the session %d more times, want %d and none",
+					name, got.Code, pr.source.reads-reads, pr.store.reads()-sessionReads, tc.want)
+			}
+		})
+	}
+}
+
+// AN OPEN STREAM ENDS WHEN ITS PARENT SESSION DOES, at the next recheck, with no request
+// and no watch to say so.
+func TestAnOpenPreviewIsAuthorisedAgainWhileItStreams(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRigRechecking(t, 20*time.Millisecond)
+	cookie := pr.openPreview(pr.signIn())
+
+	streaming := make(chan struct{})
+	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(http.StatusOK)
+
+		if err := http.NewResponseController(w).Flush(); err != nil {
+			return
+		}
+
+		close(streaming)
+		<-req.Context().Done()
+	})
+
+	served := make(chan struct{})
+
+	go func() {
+		defer close(served)
+
+		pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/events", func(req *http.Request) { req.AddCookie(cookie) })
+	}()
+
+	select {
+	case <-streaming:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the guest never began streaming")
+	}
+
+	// THE LEDGER ALONE SAYS IT ENDED: the edge's own record of it is left standing.
+	if _, err := pr.store.End(t.Context(), pr.store.only().ID, EndRevoked, "a test"); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a preview's stream outlived its parent session")
+	}
+}
+
+// A REVOCATION ENDS A RESPONSE TO A BROWSER THAT STOPPED READING: the write blocked on
+// the browser is interrupted, so the request gives back what it held.
+func TestARevokedPreviewEndsAWriteToABrowserThatStoppedReading(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+
+	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		chunk := make([]byte, 64<<10)
+
+		for {
+			if _, err := w.Write(chunk); err != nil {
+				return
+			}
+		}
+	})
+
+	returned := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(returned)
+
+		pr.h.ServeHTTP(w, req)
+	}))
+	stalls := &stallingListener{Listener: srv.Listener, blocked: make(chan struct{})}
+	srv.Listener = stalls
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // the test's own end
+
+	if _, err := io.WriteString(conn, "GET /flood HTTP/1.1\r\nHost: "+previewHostOf(3000, aWorkspace)+"\r\nCookie: "+
+		cookie.Name+"="+cookie.Value+"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-stalls.blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the response never reached the browser that stopped reading")
+	}
+
+	pr.srv.drop(pr.store.only().ID)
+
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a revoked preview went on writing to a browser that stopped reading")
+	}
+}
+
+// stallingListener's connections stand for a browser that stops reading: past
+// stallAfter bytes a write blocks as a full socket's does, until a deadline already past
+// or a close ends it.
+type stallingListener struct {
+	net.Listener
+
+	blocked chan struct{}
+	once    sync.Once
+}
+
+const stallAfter = 256 << 10
+
+func (l *stallingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+
+	return &stallingConn{Conn: c, l: l, expired: make(chan struct{})}, nil
+}
+
+type stallingConn struct {
+	net.Conn
+
+	l       *stallingListener
+	written atomic.Int64
+	expired chan struct{}
+	once    sync.Once
+}
+
+func (c *stallingConn) Write(p []byte) (int, error) {
+	if c.written.Load() < stallAfter {
+		n, err := c.Conn.Write(p)
+		c.written.Add(int64(n))
+
+		return n, err
+	}
+
+	c.l.once.Do(func() { close(c.l.blocked) })
+	<-c.expired
+
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (c *stallingConn) expire(t time.Time) {
+	if !t.IsZero() && !t.After(time.Now()) {
+		c.once.Do(func() { close(c.expired) })
+	}
+}
+
+func (c *stallingConn) SetWriteDeadline(t time.Time) error {
+	c.expire(t)
+
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *stallingConn) SetDeadline(t time.Time) error {
+	c.expire(t)
+
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *stallingConn) Close() error {
+	c.once.Do(func() { close(c.expired) })
+
+	return c.Conn.Close()
+}
+
+// A GUEST THAT SWITCHES TO A PROTOCOL NOBODY ASKED FOR IS REFUSED, and the stream it was
+// reached on closed rather than kept until the binding ends.
+func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+
+	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }() //nolint:errcheck // the guest's own end
+
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n") //nolint:errcheck // the edge's answer is what is judged
+		_ = rw.Flush()                                                                                             //nolint:errcheck // the edge's answer is what is judged
+
+		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // held until the edge closes it
+	})
+
+	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/ws", func(req *http.Request) {
+		req.AddCookie(cookie)
+		req.Header.Set("Connection", "Upgrade")
+		req.Header.Set("Upgrade", "websocket")
+	})
+	if got.Code != http.StatusBadGateway {
+		t.Fatalf("an unasked protocol switch answered %d, want 502", got.Code)
+	}
+
+	if pr.source.closes() != pr.source.dials {
+		t.Errorf("the edge closed %d of the %d streams it opened", pr.source.closes(), pr.source.dials)
+	}
+}
+
+// A GUEST'S HEADERS ARE BOUNDED: an answer whose headers are larger than the edge reads
+// is refused, not held.
+func TestAGuestsHeadersAreBounded(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+
+	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Huge", strings.Repeat("a", previewHeaderBytes+1))
+		w.WriteHeader(http.StatusOK)
+	})
+
+	if got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) {
+		req.AddCookie(cookie)
+	}); got.Code != http.StatusBadGateway {
+		t.Fatalf("a guest's oversized headers answered %d, want 502", got.Code)
+	}
+}
+
+// EVERY PREVIEW REQUEST MARKS ITS WORKSPACE USED, connections reused or not.
+func TestEveryPreviewRequestMarksItsWorkspaceUsed(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+
+	for range 3 {
+		pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
+	}
+
+	if pr.source.used != 3 || pr.source.dials != 1 {
+		t.Fatalf("three requests over %d connections marked the workspace used %d times", pr.source.dials,
+			pr.source.used)
+	}
+}
+
+// WHAT A PREVIEW HOLDS IS BOUNDED AND REAPED: a parent session holds one preview session
+// per host, opening it again replaces and ends the last; codes and sessions past their life
+// are forgotten and their streams ended; an idle binding is closed and bound again on use;
+// and a session ended for good binds nothing again.
+func TestWhatAPreviewHoldsIsBoundedAndReaped(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	b := pr.signIn()
+	first := pr.openPreview(b)
+	host := previewHostOf(3000, aWorkspace)
+
+	pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(first) })
+
+	var old *previewSession
+	for _, ps := range pr.srv.previews.sessions {
+		old = ps
+	}
+
+	second := pr.openPreview(b)
+
+	if len(pr.srv.previews.sessions) != 1 || !old.ended {
+		t.Fatalf("opening a preview again left %d sessions, the first ended %t", len(pr.srv.previews.sessions), old.ended)
+	}
+
+	if got := pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(first) }); got.Code != http.StatusSeeOther {
+		t.Errorf("a replaced preview cookie answered %d, want to be authorised again", got.Code)
+	}
+
+	// IDLE: the binding is closed, and bound again on the next request.
+	pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(second) })
+
+	var ps *previewSession
+	for _, held := range pr.srv.previews.sessions {
+		ps = held
+	}
+
+	pr.clock.advance(previewIdle)
+	pr.srv.reapPreviews(pr.clock.Now())
+
+	if ps.binding != nil {
+		t.Fatal("a binding nothing used for previewIdle was kept")
+	}
+
+	reads := pr.source.reads
+	if got := pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(second) }); got.Code != http.StatusOK ||
+		pr.source.reads == reads {
+		t.Fatalf("after its binding idled, the preview answered %d without reading the workspace again", got.Code)
+	}
+
+	// EXPIRED: forgotten, and its binding ended.
+	ps.expires = pr.clock.Now()
+	pr.srv.reapPreviews(pr.clock.Now())
+
+	if len(pr.srv.previews.sessions) != 0 || ps.binding != nil || !ps.ended {
+		t.Fatalf("an expired preview session was kept: %d held, ended %t", len(pr.srv.previews.sessions), ps.ended)
+	}
+
+	if b, status := pr.srv.bindPreview(t.Context(), ps, nil, 3000, aWorkspace); b != nil ||
+		status != http.StatusUnauthorized {
+		t.Errorf("an ended preview session was bound again: %v, %d", b, status)
+	}
+
+	// A PARENT'S CODES ARE BOUNDED.
+	for i := range previewPerParent {
+		if !pr.srv.holdCode(strconv.Itoa(i), &previewCode{parentHash: "p", expires: pr.clock.Now().Add(time.Minute)}) {
+			t.Fatalf("code %d of a parent's %d was refused", i, previewPerParent)
+		}
+	}
+
+	if pr.srv.holdCode("one more", &previewCode{parentHash: "p", expires: pr.clock.Now().Add(time.Minute)}) {
+		t.Error("a parent held more hand-off codes than it may")
+	}
+
+	if !pr.srv.holdCode("another's", &previewCode{parentHash: "q", expires: pr.clock.Now().Add(time.Minute)}) {
+		t.Error("one parent's codes refused another's")
+	}
+}
+
+// A GRANT THAT ENDS WHILE ITS PREVIEW IS BEING BOUND SENDS THE GUEST NOTHING: the request
+// is refused, never sent and then cancelled.
+func TestAGrantEndedWhileBindingSendsTheGuestNothing(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+
+	pr.source.onTarget = func() { pr.srv.drop(pr.store.only().ID) }
+
+	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
+	if got.Code != http.StatusUnauthorized || pr.guest.last() != nil || pr.source.dials != 0 {
+		t.Fatalf("a grant ended while binding answered %d having dialled the guest %d times", got.Code, pr.source.dials)
+	}
+}
+
+// A REVOCATION ENDS A WEBSOCKET WHOSE BROWSER STOPPED READING: the connection the upgrade
+// took over is closed, so the copy blocked on it ends.
+func TestARevokedPreviewEndsAWebSocketWhoseBrowserStoppedReading(t *testing.T) {
+	t.Parallel()
+
+	pr := newPreviewRig(t)
+	cookie := pr.openPreview(pr.signIn())
+
+	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }() //nolint:errcheck // the guest's own end
+
+		if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" +
+			"Upgrade: websocket\r\n\r\n"); err != nil {
+			return
+		}
+
+		chunk := make([]byte, 64<<10)
+
+		for {
+			if _, err := rw.Write(chunk); err != nil {
+				return
+			}
+
+			if err := rw.Flush(); err != nil {
+				return
+			}
+		}
+	})
+
+	returned := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(returned)
+
+		pr.h.ServeHTTP(w, req)
+	}))
+	stalls := &stallingListener{Listener: srv.Listener, blocked: make(chan struct{})}
+	srv.Listener = stalls
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() }) //nolint:errcheck // the test's own end
+
+	if _, err := io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: "+previewHostOf(3000, aWorkspace)+
+		"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nCookie: "+cookie.Name+"="+cookie.Value+"\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-stalls.blocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the WebSocket never reached the browser that stopped reading")
+	}
+
+	pr.srv.drop(pr.store.only().ID)
+
+	select {
+	case <-returned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a revoked preview's WebSocket went on writing to a browser that stopped reading")
 	}
 }

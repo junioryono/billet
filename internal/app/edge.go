@@ -109,7 +109,8 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 		}
 
 		previews = newEdgePreviews(a, plane, log)
-		opts.Previews = &edge.PreviewOptions{Parse: e.ParsePreviewHost, Origin: e.PreviewOrigin, Source: previews}
+		opts.Previews = &edge.PreviewOptions{Domain: e.Previews.Domain, Parse: e.ParsePreviewHost,
+			Origin: e.PreviewOrigin, Source: previews}
 	}
 
 	tlsConfig, err := edgeTLS(e)

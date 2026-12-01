@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -75,7 +76,15 @@ func (e *EdgeConfig) previewErrors() []error {
 
 	var errs []error
 
-	host := strings.ToLower(u.Hostname())
+	// THE HOST AS A BROWSER COMPARES IT: an internationalised name in its ASCII form, so
+	// a preview domain written in one form is never taken for another site than a public
+	// host written in the other.
+	host, err := idna.Lookup.ToASCII(strings.ToLower(u.Hostname()))
+	if err != nil {
+		return []error{fmt.Errorf("%s: the public origin's host is not a name a browser can compare sites by, so "+
+			"no preview domain can be proved apart from it", field)}
+	}
+
 	ip := net.ParseIP(host)
 	loopbackOrigin := u.Scheme == "http"
 
@@ -142,6 +151,9 @@ func previewDomainError(domain string) error {
 			"the domain is at most %d", field, len(domain), previewLabelMax+1, previewDomainMax)
 	case net.ParseIP(domain) != nil:
 		return fmt.Errorf("%s %q is an address; previews need a name each, under a domain", field, domain)
+	case !strings.Contains(domain, ".") && domain != "localhost":
+		return fmt.Errorf("%s %q is a single label, which no browser separates sites by; use a domain such as "+
+			"previews-acme.net", field, domain)
 	}
 
 	for label := range strings.SplitSeq(domain, ".") {
@@ -170,7 +182,9 @@ func dnsLabel(label string) bool {
 }
 
 // sameSite says a browser treats a and b as one site: the same registrable domain,
-// unless b is itself a public suffix, whose names no other name can share a site with.
+// unless b is itself a public suffix, whose names no other name can share a site with. A
+// name the list cannot place is taken for the same site: what cannot be proved apart is
+// refused, never granted separation.
 func sameSite(a, b string) bool {
 	if suffix, _ := publicsuffix.PublicSuffix(b); suffix == b {
 		return false
@@ -179,23 +193,11 @@ func sameSite(a, b string) bool {
 	ra, errA := publicsuffix.EffectiveTLDPlusOne(a)
 	rb, errB := publicsuffix.EffectiveTLDPlusOne(b)
 
-	// A NAME THE LIST CANNOT PLACE IS NOT TAKEN FOR ANOTHER SITE: the two are compared
-	// by their last two labels instead, which is what a browser falls back to.
 	if errA != nil || errB != nil {
-		return lastLabels(a, 2) == lastLabels(b, 2)
+		return true
 	}
 
 	return ra == rb
-}
-
-// lastLabels is the last n labels of name.
-func lastLabels(name string, n int) string {
-	labels := strings.Split(name, ".")
-	if len(labels) <= n {
-		return name
-	}
-
-	return strings.Join(labels[len(labels)-n:], ".")
 }
 
 // ParsePreviewHost is the port and workspace a preview host names, under the configured

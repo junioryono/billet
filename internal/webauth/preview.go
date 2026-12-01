@@ -6,18 +6,25 @@ import (
 	"time"
 )
 
-// previewCookie is the cookie a preview origin's session is held in. It is set on the
-// preview's own host, never on the control plane's, and the control plane's cookies never
-// reach a preview: they are on another site, and the edge strips any a request carries.
-const previewCookie = "billet-preview"
+// The cookies a preview origin holds. The session's is set on the preview's own host,
+// never on the control plane's, and the control plane's cookies never reach a preview:
+// they are on another site, and the edge strips any a request carries. The hand-off's is
+// the proof that the browser redeeming a hand-off code is the one that asked for it.
+const (
+	previewCookie = "billet-preview"
+	handoffCookie = "billet-preview-handoff"
+)
+
+// HandoffLife is how long a browser has to finish a hand-off it began.
+const HandoffLife = 2 * time.Minute
 
 // FrontDoorCookies are cookies a front end before the edge sets for itself, which reach
 // no guest. One list, so another front end is added to it deliberately (ADR-040).
-var FrontDoorCookies = []string{"CF_Authorization"}
+var FrontDoorCookies = []string{"CF_Authorization", "CF_AppSession"}
 
-// FrontDoorHeaders are request headers a front end before the edge attaches as its own
-// credentials, which reach no guest (ADR-040).
-var FrontDoorHeaders = []string{"Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret"}
+// FrontDoorHeaderPrefixes are the prefixes of request headers a front end before the edge
+// attaches, its credentials and what it says of the person, which reach no guest (ADR-040).
+var FrontDoorHeaderPrefixes = []string{"Cf-Access-"}
 
 // Preview is the cookie that holds a preview session's token on its preview origin,
 // lasting until expires. HttpOnly, so the preview's own script cannot read it.
@@ -32,17 +39,36 @@ func (c Cookies) ClearPreview() *http.Cookie {
 		HttpOnly: true, SameSite: http.SameSiteLaxMode}
 }
 
-// PreviewToken is the preview session token a request presents, false for none, and
-// for one that is not exactly one well-formed cookie.
+// PreviewToken is the preview session token a request presents, false for none, and for
+// one that is not exactly one well-formed cookie.
 func (c Cookies) PreviewToken(r *http.Request) (Secret, bool) {
 	return c.read(r, previewCookie)
+}
+
+// Handoff is the cookie a preview origin sets on a browser it sends to be authorised,
+// holding a secret whose hash the hand-off code is bound to. HttpOnly, so a guest's script
+// or service worker, which can see the code in a URL, cannot read it.
+func (c Cookies) Handoff(secret Secret) *http.Cookie {
+	return &http.Cookie{Name: c.name(handoffCookie), Value: secret.Reveal(), Path: "/", //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
+		MaxAge: int(HandoffLife.Seconds()), Secure: c.Secure, HttpOnly: true, SameSite: http.SameSiteLaxMode}
+}
+
+// ClearHandoff is the hand-off cookie, cleared.
+func (c Cookies) ClearHandoff() *http.Cookie {
+	return &http.Cookie{Name: c.name(handoffCookie), Value: "", Path: "/", MaxAge: -1, Secure: c.Secure, //nolint:gosec // G124: Secure follows the public origin, http only on loopback, which config allows nowhere else
+		HttpOnly: true, SameSite: http.SameSiteLaxMode}
+}
+
+// HandoffSecret is the hand-off secret a request presents, false for none.
+func (c Cookies) HandoffSecret(r *http.Request) (Secret, bool) {
+	return c.read(r, handoffCookie)
 }
 
 // BilletCookie says name is a cookie of billet's own, in either form, or a front
 // end's: what a preview strips before a request reaches a guest, and drops from what a
 // guest answers.
 func BilletCookie(name string) bool {
-	for _, base := range []string{sessionCookie, csrfCookie, signInCookie, previewCookie} {
+	for _, base := range []string{sessionCookie, csrfCookie, signInCookie, previewCookie, handoffCookie} {
 		if name == base || name == hostPrefix+base {
 			return true
 		}
@@ -83,5 +109,42 @@ func StripCookies(h http.Header) {
 
 	if len(kept) > 0 {
 		h.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+// StripFrontDoor deletes every header a front end before the edge attaches, and the
+// session's CSRF header, which carries the parent session's secret.
+func StripFrontDoor(h http.Header) {
+	for name := range h {
+		for _, prefix := range FrontDoorHeaderPrefixes {
+			if strings.HasPrefix(http.CanonicalHeaderKey(name), prefix) {
+				delete(h, name)
+			}
+		}
+	}
+
+	h.Del(CSRFHeader)
+}
+
+// SetCookieName is the name a Set-Cookie value sets.
+func SetCookieName(v string) string {
+	name, _, _ := strings.Cut(v, "=")
+
+	return strings.TrimSpace(name)
+}
+
+// FilterSetCookies drops every Set-Cookie in h that sets one of billet's names.
+func FilterSetCookies(h http.Header) {
+	values := h.Values("Set-Cookie")
+	if len(values) == 0 {
+		return
+	}
+
+	h.Del("Set-Cookie")
+
+	for _, v := range values {
+		if !BilletCookie(SetCookieName(v)) {
+			h.Add("Set-Cookie", v)
+		}
 	}
 }

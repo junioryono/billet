@@ -60,7 +60,11 @@ func TestCheckReportsThePreviewsCertificateAndDomain(t *testing.T) {
 			names: []string{"*.previews.example-preview.net"},
 			want:  []string{"serves *.previews.example-preview.net", "not on the Public Suffix List"}, warn: true},
 		"a certificate for another name": {domain: "previews.example-preview.net",
-			names: []string{"billet.example.com"}, want: []string{"does not serve the preview hosts"}, warn: true},
+			names: []string{"billet.example.com"}, want: []string{"does not name *.previews.example-preview.net"},
+			warn: true},
+		"a certificate for one preview host alone": {domain: "previews.example-preview.net",
+			names: []string{"p1-00000000000000000000000000000000.previews.example-preview.net"},
+			want: []string{"does not name *.previews.example-preview.net"}, warn: true},
 		"a domain on the list": {domain: "github.io", names: []string{"*.github.io"},
 			want: []string{"github.io is on the Public Suffix List", "serves *.github.io"}},
 	} {
@@ -85,5 +89,24 @@ func TestCheckReportsThePreviewsCertificateAndDomain(t *testing.T) {
 				t.Errorf("%s: check warned %t, want %t: %q", name, got, tc.warn, out.String())
 			}
 		})
+	}
+}
+
+// A CERTIFICATE THAT CANNOT BE READ IS COULD-NOT-TELL, never a certificate that does not
+// serve the previews.
+func TestAnUnreadablePreviewsCertificateIsCouldNotTell(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Server: &config.ServerConfig{Edge: &config.EdgeConfig{
+		Previews: &config.EdgePreviewsConfig{Domain: "previews.example-preview.net",
+			TLS: &config.EdgeTLSConfig{CertFile: filepath.Join(t.TempDir(), "missing.crt"), KeyFile: "/unused"}},
+	}}}
+
+	var out bytes.Buffer
+	reportEdgePreviews(cli.Env{Stdout: &out, Stderr: &out}, cfg)
+
+	if !strings.Contains(out.String(), "could not tell whether the certificate") ||
+		strings.Contains(out.String(), "does not name") {
+		t.Errorf("an unreadable certificate was reported as %q", out.String())
 	}
 }

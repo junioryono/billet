@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,19 +33,25 @@ type edgePreviews struct {
 	mu      sync.Mutex
 	bound   map[*previewBound]struct{}
 	touched map[string]time.Time
+	// writes is the activity writes running beside their requests, which Run joins.
+	writes sync.WaitGroup
 }
 
-// previewBound is one binding: the workspace and the compute it was authorised on, and
-// what ends it.
+// previewBound is one binding: the workspace, the compute and the ports it was authorised
+// on, and what ends it.
 type previewBound struct {
 	workspace, compute string
+	ports              []uint16
 	cancel             context.CancelFunc
 }
 
-// The binding loop's cadence, and how often a preview marks its workspace active.
+// The binding loop's cadence and how long one read of it may take, how often a preview
+// marks its workspace active, and how long that write may take.
 const (
-	previewBindEvery  = 2 * time.Second
-	previewTouchEvery = time.Minute
+	previewBindEvery   = 2 * time.Second
+	previewBindRead    = 10 * time.Second
+	previewTouchEvery  = time.Minute
+	previewTouchBudget = 10 * time.Second
 )
 
 // previewLedger is what a preview reads and writes of the ledger (*alloc.Allocator).
@@ -104,7 +111,7 @@ func (p *edgePreviews) Target(ctx context.Context, id string) (edge.PreviewTarge
 // stops forwarding).
 func (p *edgePreviews) Bind(ctx context.Context, t edge.PreviewTarget) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
-	b := &previewBound{workspace: t.Workspace, compute: t.Compute, cancel: cancel}
+	b := &previewBound{workspace: t.Workspace, compute: t.Compute, ports: slices.Clone(t.Ports), cancel: cancel}
 
 	p.mu.Lock()
 	p.bound[b] = struct{}{}
@@ -139,21 +146,28 @@ func (p *edgePreviews) Dial(ctx context.Context, t edge.PreviewTarget, port uint
 		return nil, err
 	}
 
-	p.touch(ctx, t.Workspace)
-
 	return &streamConn{ReadWriteCloser: stream}, nil
 }
 
-// touch marks a workspace active at most once every previewTouchEvery, so idle warnings
-// see a preview in use. A write that fails is logged: it decides nothing.
-func (p *edgePreviews) touch(ctx context.Context, id string) {
+// Used marks a workspace active at most once every previewTouchEvery, so idle warnings see
+// a preview in use, from every request it serves rather than every connection it dials.
+// The write runs beside the request, bounded, and one that fails is logged: it decides
+// nothing.
+func (p *edgePreviews) Used(t edge.PreviewTarget) {
 	now := p.now()
 
 	p.mu.Lock()
-	last := p.touched[id]
-	due := now.Sub(last) >= previewTouchEvery
+
+	// FORGOTTEN WHEN STALE, so the record holds only workspaces a preview used lately.
+	for id, at := range p.touched {
+		if now.Sub(at) >= 2*previewTouchEvery {
+			delete(p.touched, id)
+		}
+	}
+
+	due := now.Sub(p.touched[t.Workspace]) >= previewTouchEvery
 	if due {
-		p.touched[id] = now
+		p.touched[t.Workspace] = now
 	}
 	p.mu.Unlock()
 
@@ -161,15 +175,22 @@ func (p *edgePreviews) touch(ctx context.Context, id string) {
 		return
 	}
 
-	if err := p.a.RecordWorkspaceActivity(context.WithoutCancel(ctx), id, now); err != nil {
-		p.log.Warn("a preview could not mark its workspace active", "workspace", id, "error", err)
-	}
+	p.writes.Go(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), previewTouchBudget)
+		defer cancel()
+
+		if err := p.a.RecordWorkspaceActivity(ctx, t.Workspace, now); err != nil {
+			p.log.Warn("a preview could not mark its workspace active", "workspace", t.Workspace, "error", err)
+		}
+	})
 }
 
 // Run ends every binding whose workspace moved or stopped, reading the open workspaces
 // every previewBindEvery while any binding is held, until ctx ends. A read that fails
 // ends every binding: could-not-tell stops forwarding.
 func (p *edgePreviews) Run(ctx context.Context) {
+	defer p.writes.Wait()
+
 	tick := time.NewTicker(previewBindEvery)
 	defer tick.Stop()
 
@@ -191,30 +212,53 @@ func (p *edgePreviews) Run(ctx context.Context) {
 			continue
 		}
 
-		open, err := p.a.OpenWorkspaces(ctx)
+		// BOUNDED, so a ledger that stops answering stops forwarding rather than leaving
+		// every stream running unwatched.
+		read, cancel := context.WithTimeout(ctx, previewBindRead)
+		open, err := p.a.OpenWorkspaces(read)
+
+		cancel()
+
 		if err != nil {
 			p.log.Warn("the open workspaces could not be read; every preview stream ends", "error", err)
 
-			for _, b := range held {
+			// EVERY BINDING, those made while the read ran among them: none was watched.
+			p.mu.Lock()
+			for b := range p.bound {
 				b.cancel()
 			}
+			p.mu.Unlock()
 
 			continue
 		}
 
-		running := make(map[string]string, len(open))
+		running := make(map[string]*workspace.Workspace, len(open))
 		for i := range open {
 			if ws := &open[i]; ws.State == workspace.StateRunning {
-				running[ws.ID] = ws.CurrentCompute
+				running[ws.ID] = ws
 			}
 		}
 
+		// A BINDING ENDS WHEN ITS WORKSPACE MOVES OR STOPS, and when a port it was
+		// authorised on is no longer one the workspace lists.
 		for _, b := range held {
-			if compute, ok := running[b.workspace]; !ok || compute != b.compute {
+			ws, ok := running[b.workspace]
+			if !ok || ws.CurrentCompute != b.compute || !portsStill(b.ports, p.ports(*ws)) {
 				b.cancel()
 			}
 		}
 	}
+}
+
+// portsStill says every port a binding was authorised on is still listed.
+func portsStill(authorised, listed []uint16) bool {
+	for _, port := range authorised {
+		if !slices.Contains(listed, port) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // streamConn is a relay stream as a connection: what the edge's proxy dials. It has no

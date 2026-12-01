@@ -106,12 +106,33 @@ func TestPreviewsRefuseWhatWouldShareASiteWithTheControlPlane(t *testing.T) {
 func TestAPublicSuffixDomainIsItsOwnSite(t *testing.T) {
 	t.Parallel()
 
+	// github.io IS A SUFFIX, which the list cannot give a registrable domain: only the
+	// exception keeps it apart, since a name the list cannot place is the same site.
 	if sameSite("billet.example.com", "github.io") {
 		t.Error("a domain on the Public Suffix List was taken for the same site as another")
 	}
 
 	if !sameSite("billet.example.com", "previews.example.com") {
 		t.Error("two names under one registrable domain were taken for two sites")
+	}
+
+	if sameSite("billet.example.com", "previews.example-preview.net") {
+		t.Error("two registrable domains were taken for one site")
+	}
+}
+
+// AN INTERNATIONALISED PUBLIC HOST IS COMPARED IN ITS ASCII FORM: a preview domain under
+// the same registrable domain written as punycode is the same site.
+func TestAnInternationalisedPublicHostIsComparedAsABrowserDoes(t *testing.T) {
+	t.Parallel()
+
+	block := strings.Replace(previewEdge("previews:\n  domain: previews.xn--bcher-kva.example\n"+
+		"  tls: {cert_file: /a, key_file: /b}\n"), "public_url: https://Billet.Example.com\n",
+		"public_url: https://billet.bücher.example\n", 1)
+
+	_, err := Load(writeConfig(t, edgeYAML(block)))
+	if err == nil || !strings.Contains(err.Error(), "server.edge.previews") {
+		t.Fatalf("a preview domain on the public host's site in another spelling loaded: %v", err)
 	}
 }
 
