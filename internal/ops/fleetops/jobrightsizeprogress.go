@@ -5,18 +5,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"sync"
 	"sync/atomic"
 	"time"
 )
 
 // rightsizeProgressEvery is how often a rightsize run says on stderr how far it has
-// read. A week of the reference deployment's jobs reads in a few seconds, so a run
-// that says nothing finishes without a word.
+// read. A week of the reference deployment's jobs reads in a few seconds on a warm
+// page cache, so a run that says nothing finishes without a word.
 const rightsizeProgressEvery = 5 * time.Second
+
+// rightsizeProgressStopWait is how long stopping the reporter waits for a line it is
+// writing. A stderr nobody reads can hold a write for ever, and the report or the
+// reason the run stopped is not held behind it.
+const rightsizeProgressStopWait = time.Second
 
 // What a rightsize run is doing, in the words its progress and its stop say.
 const (
+	rightsizeOpening  = "opening the ledger"
 	rightsizeListing  = "listing the window's jobs"
 	rightsizeReading  = "reading the runs' detail from the ledger"
 	rightsizeDecoding = "decoding a run's detail"
@@ -33,7 +38,7 @@ type rightsizeProgress struct {
 
 func newRightsizeProgress(started time.Time) *rightsizeProgress {
 	p := &rightsizeProgress{started: started}
-	p.enter(rightsizeListing)
+	p.enter(rightsizeOpening)
 
 	return p
 }
@@ -48,7 +53,7 @@ func (p *rightsizeProgress) readOne() { p.read.Add(1) }
 func (p *rightsizeProgress) line(now time.Time) string {
 	elapsed := now.Sub(p.started).Round(time.Second)
 	phase := *p.phase.Load()
-	if phase == rightsizeListing {
+	if phase == rightsizeOpening || phase == rightsizeListing {
 		return fmt.Sprintf("%s in, %s", elapsed, phase)
 	}
 
@@ -58,13 +63,15 @@ func (p *rightsizeProgress) line(now time.Time) string {
 }
 
 // report writes the run's line to w every interval until the returned function is
-// called, which returns once nothing more will be written.
+// called. That returns once nothing more will be written, or after
+// rightsizeProgressStopWait with a line still being written, which is then the
+// last.
 func (p *rightsizeProgress) report(w io.Writer, interval time.Duration) func() {
-	done := make(chan struct{})
+	done, finished := make(chan struct{}), make(chan struct{})
 
-	var wg sync.WaitGroup
+	go func() {
+		defer close(finished)
 
-	wg.Go(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
@@ -76,11 +83,18 @@ func (p *rightsizeProgress) report(w io.Writer, interval time.Duration) func() {
 				fmt.Fprintf(w, "billet jobs rightsize: %s\n", p.line(now))
 			}
 		}
-	})
+	}()
 
 	return func() {
 		close(done)
-		wg.Wait()
+
+		wait := time.NewTimer(rightsizeProgressStopWait)
+		defer wait.Stop()
+
+		select {
+		case <-finished:
+		case <-wait.C:
+		}
 	}
 }
 

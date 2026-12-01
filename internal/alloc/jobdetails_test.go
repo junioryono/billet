@@ -2,6 +2,7 @@ package alloc
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -100,15 +101,23 @@ func TestJobDetailsVisitsTheWindowOnceAcrossPages(t *testing.T) {
 		if err := a.jobDetails(t.Context(), from, until, page, func(d *JobDetail) error {
 			got = append(got, d.LeaseID)
 			r := rows[slices.IndexFunc(rows, func(r detailRow) bool { return r.lease == d.LeaseID })]
-			if (d.Series != nil) != r.series || (d.Guest != nil) != r.guest {
-				t.Errorf("page %d: %s read series %t and guest %t, want %t and %t", page, d.LeaseID, d.Series != nil,
-					d.Guest != nil, r.series, r.guest)
+			series, err := d.Series()
+			if err != nil {
+				return err
 			}
-			if d.Series != nil && (d.Series.Codec != 3 || string(d.Series.Data) != "series of "+d.LeaseID) {
-				t.Errorf("page %d: %s's series read back %d %q", page, d.LeaseID, d.Series.Codec, d.Series.Data)
+			guest, err := d.Guest()
+			if err != nil {
+				return err
 			}
-			if d.Guest != nil {
-				g := d.Guest
+			if (series != nil) != r.series || (guest != nil) != r.guest {
+				t.Errorf("page %d: %s read series %t and guest %t, want %t and %t", page, d.LeaseID, series != nil,
+					guest != nil, r.series, r.guest)
+			}
+			if series != nil && (series.Codec != 3 || string(series.Data) != "series of "+d.LeaseID) {
+				t.Errorf("page %d: %s's series read back %d %q", page, d.LeaseID, series.Codec, series.Data)
+			}
+			if guest != nil {
+				g := guest
 				if !bytes.Equal(g.Data, []byte("report of "+d.LeaseID)) || g.Node != "epyc-1" || g.RecordedAt != "r" ||
 					g.AgentVersion != "billet-agent/0.1.0" || g.Schema != 2 || g.Codec != 1 || g.Accepted != 5 ||
 					g.Refused != 1 || g.DroppedBytes != 7 || !g.Hello || !g.FinalSeen || g.NodeRestarted ||
@@ -137,38 +146,78 @@ func TestJobDetailsVisitsTheWindowOnceAcrossPages(t *testing.T) {
 	}
 }
 
-// A ROW THE LEDGER CANNOT READ BACK STOPS THE WALK AND NAMES ITS LEASE, never a job
-// read as having no report; and a visitor's error stops it where it was returned.
-func TestJobDetailsStopsOnARowItCannotReadAndOnTheVisitorsError(t *testing.T) {
+// A ROW THE LEDGER CANNOT READ BACK IS AN ERROR NAMING ITS LEASE WHEN IT IS ASKED
+// FOR, never a job read as having no report and never an error for a caller that
+// does not ask for it; and a visitor's error stops the walk where it was returned.
+func TestJobDetailsReadsARowOnlyWhenAskedAndStopsOnTheVisitorsError(t *testing.T) {
 	a := newAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 32 * config.GiB}, []config.Tier{tier("small", 2, 8*config.GiB)})
 	base := time.Date(2026, 11, 30, 7, 0, 0, 0, time.UTC)
 	writeDetailRows(t, a, []detailRow{
 		{lease: "good", started: base, series: true},
-		{lease: "broken", started: base.Add(-time.Minute), guest: true, notBase64Guest: true},
+		{lease: "broken", started: base.Add(-time.Minute), series: true, guest: true, notBase64Guest: true},
 		{lease: "never", started: base.Add(-2 * time.Minute), series: true},
 	})
+	from, until := base.Add(-time.Hour), base.Add(time.Hour)
 
+	// Asked only for its series, the broken row reads.
 	var visited []string
-	err := a.JobDetails(t.Context(), base.Add(-time.Hour), base.Add(time.Hour), func(d *JobDetail) error {
+	if err := a.JobDetails(t.Context(), from, until, func(d *JobDetail) error {
 		visited = append(visited, d.LeaseID)
+		_, err := d.Series()
 
-		return nil
+		return err
+	}); err != nil || !slices.Equal(visited, []string{"good", "broken", "never"}) {
+		t.Errorf("asking for series visited %v (%v), want all three", visited, err)
+	}
+
+	visited = nil
+	err := a.JobDetails(t.Context(), from, until, func(d *JobDetail) error {
+		visited = append(visited, d.LeaseID)
+		_, err := d.Guest()
+
+		return err
 	})
 	if err == nil || !strings.Contains(err.Error(), "guest report of lease broken is not base64") {
 		t.Errorf("JobDetails = %v, want the broken row named", err)
 	}
-	if !slices.Equal(visited, []string{"good"}) {
-		t.Errorf("visited %v before the broken row, want good alone", visited)
+	if !slices.Equal(visited, []string{"good", "broken"}) {
+		t.Errorf("visited %v, want the walk stopped at the broken row", visited)
 	}
 
 	stop := errors.New("enough")
 	visited = nil
-	err = a.JobDetails(t.Context(), base.Add(-time.Hour), base.Add(time.Hour), func(d *JobDetail) error {
+	err = a.JobDetails(t.Context(), from, until, func(d *JobDetail) error {
 		visited = append(visited, d.LeaseID)
 
 		return stop
 	})
 	if !errors.Is(err, stop) || !slices.Equal(visited, []string{"good"}) {
 		t.Errorf("JobDetails = %v after %v, want the visitor's error after good alone", err, visited)
+	}
+}
+
+// A WALK CANCELLED MID-PAGE STOPS THERE, even on a window's last page, which reads
+// nothing more from the ledger that would notice: a caller stopped by a signal is
+// never handed the rest of the window as though it had finished.
+func TestJobDetailsStopsWhenCancelledMidPage(t *testing.T) {
+	a := newAllocator(t, Limits{MaxVCPU: 8, MaxMemory: 32 * config.GiB}, []config.Tier{tier("small", 2, 8*config.GiB)})
+	base := time.Date(2026, 11, 30, 7, 0, 0, 0, time.UTC)
+	writeDetailRows(t, a, []detailRow{
+		{lease: "first", started: base, series: true},
+		{lease: "second", started: base.Add(-time.Minute), series: true},
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	var visited []string
+	err := a.JobDetails(ctx, base.Add(-time.Hour), base.Add(time.Hour), func(d *JobDetail) error {
+		visited = append(visited, d.LeaseID)
+		cancel()
+
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || !slices.Equal(visited, []string{"first"}) {
+		t.Errorf("JobDetails = %v after %v, want it cancelled after the first", err, visited)
 	}
 }

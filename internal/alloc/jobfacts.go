@@ -192,12 +192,51 @@ func Percentile[T any](sorted []T, perTenThousand int) T {
 // most about 64 MiB however large its jobs ran.
 const jobDetailPage = 64
 
-// JobDetail is one started job's per-sample detail: its series and its guest
-// report, each nil where none is kept.
+// JobDetail is one started job's per-sample detail as the ledger keeps it. Its
+// series and its guest report are read back only when asked for, so a caller that
+// needs neither, or one only after the other, reads no more than it uses.
 type JobDetail struct {
 	LeaseID string
-	Series  *UsageSeries
-	Guest   *RecordedGuestReport
+	row     *ledgerdb.ListJobDetailPageRow
+}
+
+// Series is the job's series, nil where none is kept. A row the ledger cannot read
+// back is an error naming the lease, never no series.
+func (d *JobDetail) Series() (*UsageSeries, error) {
+	r := d.row
+	if r.HasSeries != 1 {
+		return nil, nil //nolint:nilnil // no series kept is a state, not an error
+	}
+
+	series, err := usageSeriesOf(r.LeaseID, r.SeriesCodec, r.Series)
+	if err != nil {
+		return nil, err
+	}
+
+	return &series, nil
+}
+
+// Guest is the job's guest report, nil where none is kept. A row the ledger cannot
+// read back is an error naming the lease, never no report.
+func (d *JobDetail) Guest() (*RecordedGuestReport, error) {
+	r := d.row
+	if r.HasGuest != 1 {
+		return nil, nil //nolint:nilnil // no report kept is a state, not an error
+	}
+
+	guest, err := guestReportOf(&ledgerdb.JobGuestReport{
+		LeaseID: r.LeaseID, Node: r.GuestNode, RecordedAt: r.GuestRecordedAt,
+		AgentVersion: r.GuestAgentVersion, AgentSchema: r.GuestAgentSchema, Codec: r.GuestCodec,
+		Data: r.GuestData, Accepted: r.GuestAccepted, Refused: r.GuestRefused,
+		DroppedBytes: r.GuestDroppedBytes, Hello: r.GuestHello, FinalSeen: r.GuestFinalSeen,
+		NodeRestarted: r.GuestNodeRestarted, FirstReceivedAt: r.GuestFirstReceivedAt,
+		LastReceivedAt: r.GuestLastReceivedAt,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &guest, nil
 }
 
 // JobDetails visits the detail of every job that started in [from, until) and
@@ -205,9 +244,9 @@ type JobDetail struct {
 // never sent, is not visited.
 //
 // A READ TRANSACTION A PAGE, NEVER ONE A JOB, AND NONE WHILE visit RUNS. Each
-// page's rows are copied out and its transaction ended before they are decoded
-// and visited, so no snapshot is held while a caller works through a page: on
-// SQLite a held snapshot is a WAL the control plane's checkpoints cannot reset.
+// page's rows are copied out and its transaction ended before they are visited,
+// so no snapshot is held while a caller decodes a page: on SQLite a held snapshot
+// is a WAL the control plane's checkpoints cannot reset.
 //
 // THE PAGES ARE NOT ONE SNAPSHOT: a job whose detail the control plane retires
 // between two pages is not visited, which is what a reader that came a moment
@@ -238,12 +277,14 @@ func (a *Allocator) jobDetails(ctx context.Context, from, until time.Time, page 
 		}
 
 		for i := range rows {
-			detail, err := jobDetailOf(&rows[i])
-			if err != nil {
+			// A CALLER STOPPED MID-PAGE IS STOPPED, not handed the rest of a page it
+			// would take for a whole window: the last page reads nothing more that
+			// could notice.
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 
-			if err := visit(&detail); err != nil {
+			if err := visit(&JobDetail{LeaseID: rows[i].LeaseID, row: &rows[i]}); err != nil {
 				return err
 			}
 		}
@@ -255,35 +296,4 @@ func (a *Allocator) jobDetails(ctx context.Context, from, until time.Time, page 
 		last := &rows[len(rows)-1]
 		params.BeforeAt, params.BeforeLease = last.StartedAt, last.LeaseID
 	}
-}
-
-func jobDetailOf(r *ledgerdb.ListJobDetailPageRow) (JobDetail, error) {
-	out := JobDetail{LeaseID: r.LeaseID}
-
-	if r.HasSeries == 1 {
-		series, err := usageSeriesOf(r.LeaseID, r.SeriesCodec, r.Series)
-		if err != nil {
-			return JobDetail{}, err
-		}
-
-		out.Series = &series
-	}
-
-	if r.HasGuest == 1 {
-		guest, err := guestReportOf(&ledgerdb.JobGuestReport{
-			LeaseID: r.LeaseID, Node: r.GuestNode, RecordedAt: r.GuestRecordedAt,
-			AgentVersion: r.GuestAgentVersion, AgentSchema: r.GuestAgentSchema, Codec: r.GuestCodec,
-			Data: r.GuestData, Accepted: r.GuestAccepted, Refused: r.GuestRefused,
-			DroppedBytes: r.GuestDroppedBytes, Hello: r.GuestHello, FinalSeen: r.GuestFinalSeen,
-			NodeRestarted: r.GuestNodeRestarted, FirstReceivedAt: r.GuestFirstReceivedAt,
-			LastReceivedAt: r.GuestLastReceivedAt,
-		})
-		if err != nil {
-			return JobDetail{}, err
-		}
-
-		out.Guest = &guest
-	}
-
-	return out, nil
 }

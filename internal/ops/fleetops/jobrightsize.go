@@ -122,20 +122,17 @@ func cmdJobsRightsize(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	a, closeDB, err := ControlPlaneAllocator(ctx, *cfgPath)
-	if err != nil {
-		return err
-	}
-	defer closeDB()
-
-	// WHAT IS READ IS SAID ON STDERR WHILE IT IS READ, and stdout holds the whole
-	// report or nothing: `billet migrate workflows --rightsize` reads the JSON back,
-	// and a report cut short is not one a workflow may be moved on.
-	now := time.Now()
-	progress := newRightsizeProgress(now)
+	// WHAT IS READ IS SAID ON STDERR WHILE IT IS READ, from opening the ledger on,
+	// and stdout holds the whole report or nothing: `billet migrate workflows
+	// --rightsize` reads the JSON back, and a report cut short is not one a workflow
+	// may be moved on. A run interrupted after its last read is cut short too.
+	progress := newRightsizeProgress(time.Now())
 	stopReporting := progress.report(env.Stderr, rightsizeProgressEvery)
-	report, err := buildRightsize(ctx, a, cfg.Tiers, now.Add(-since), now, progress)
+	report, err := readRightsize(ctx, *cfgPath, cfg.Tiers, since, progress)
 	stopReporting()
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		return progress.stopped(time.Now(), err)
 	}
@@ -146,6 +143,21 @@ func cmdJobsRightsize(ctx context.Context, env cli.Env, args []string) error {
 	renderRightsize(env.Stdout, report)
 
 	return nil
+}
+
+// readRightsize opens the ledger and builds the report over the window since ago.
+func readRightsize(ctx context.Context, cfgPath string, tiers []config.Tier, since time.Duration,
+	progress *rightsizeProgress,
+) (rightsizeReport, error) {
+	a, closeDB, err := ControlPlaneAllocator(ctx, cfgPath)
+	if err != nil {
+		return rightsizeReport{}, err
+	}
+	defer closeDB()
+
+	now := time.Now()
+
+	return buildRightsize(ctx, a, tiers, now.Add(-since), now, progress)
 }
 
 // rightsizeReport is one report over one window.
@@ -259,7 +271,7 @@ func buildRightsize(ctx context.Context, a *alloc.Allocator, tiers []config.Tier
 	}
 
 	// Only the runs on a job's current tier and shape that say something about it
-	// are read in detail, so a job's history elsewhere costs nothing.
+	// are read in detail; a job's history elsewhere costs only its rows' read.
 	newest := map[jobKey]*alloc.JobFact{}
 	wanted := map[string]*alloc.JobFact{}
 	for k, runs := range grouped {
@@ -283,7 +295,10 @@ func buildRightsize(ctx context.Context, a *alloc.Allocator, tiers []config.Tier
 				return nil
 			}
 			progress.enter(rightsizeDecoding)
-			run, why := rightsizeRunOf(f, d)
+			run, why, err := rightsizeRunOf(f, d)
+			if err != nil {
+				return err
+			}
 			read[d.LeaseID] = rightsizeRead{run: run, why: why}
 			progress.readOne()
 			progress.enter(rightsizeReading)
@@ -395,21 +410,26 @@ func rightsizeRunReported(f *alloc.JobFact) bool {
 }
 
 // rightsizeRunOf is one reported run's figures from its detail: its host series over
-// the job's window, and the report from its own VM.
-func rightsizeRunOf(f *alloc.JobFact, d *alloc.JobDetail) (rightsizeRun, int) {
-	if d.Series == nil {
-		return rightsizeRun{}, runNoSeries
+// the job's window, and the report from its own VM, read only once the series has
+// measured the run. A row the ledger cannot read back stops the report.
+func rightsizeRunOf(f *alloc.JobFact, d *alloc.JobDetail) (rightsizeRun, int, error) {
+	series, err := d.Series()
+	switch {
+	case err != nil:
+		return rightsizeRun{}, 0, err
+	case series == nil:
+		return rightsizeRun{}, runNoSeries, nil
 	}
 	// A SERIES THIS BINARY CANNOT PLACE ON THE HOST'S CLOCK IS NONE: an older node's,
 	// or one that does not decode, has no window to integrate, and the run is counted
 	// as not measured rather than failing the report of every other job.
-	tl, err := usage.TimelineOf(d.Series.Codec, d.Series.Data)
+	tl, err := usage.TimelineOf(series.Codec, series.Data)
 	if err != nil {
-		return rightsizeRun{}, runNoSeries
+		return rightsizeRun{}, runNoSeries, nil //nolint:nilerr // A series that cannot be read is a run not measured, counted as such.
 	}
 	w := tl.Window(f.StartedAt, f.ResultAt)
 	if w.Span <= 0 || float64(w.Covered) < rightsizeCoverage*float64(w.Span) {
-		return rightsizeRun{}, runUncovered
+		return rightsizeRun{}, runUncovered, nil
 	}
 	u := f.Usage
 
@@ -425,11 +445,15 @@ func rightsizeRunOf(f *alloc.JobFact, d *alloc.JobDetail) (rightsizeRun, int) {
 		run.pressure, run.stalled = true, float64(u.CPUSomeMicros)/float64(u.WindowMillis*1000)
 	}
 
-	if d.Guest != nil {
-		run.guestFrac, run.guestNeed, run.guest = guestMemoryOf(f, d.Guest)
+	guest, err := d.Guest()
+	if err != nil {
+		return rightsizeRun{}, 0, err
+	}
+	if guest != nil {
+		run.guestFrac, run.guestNeed, run.guest = guestMemoryOf(f, guest)
 	}
 
-	return run, runMeasured
+	return run, runMeasured, nil
 }
 
 // guestMemoryOf is the most of its memory the job's own VM said it used, as a

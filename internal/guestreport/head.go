@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -27,33 +28,44 @@ import (
 // hand, in one pass over the stream, rather than through encoding/json.
 //
 // WHAT IT READS IT HOLDS TO DECODE'S RULES: the same bounds compressed and
-// inflated, UTF-8 in every byte it inflates, the head's keys exactly as the
-// encoder spells them and in its order, every sample exactly as the encoder
-// spells it, and the whole of validateReport over the head. So a report Decode
-// accepts, DecodeHead accepts, and reads the same head from
-// (FuzzDecodeHeadAgreesWithDecode). The reverse does not hold, by construction: a
-// report whose fault lies after its samples, or that is a spelling the encoder
-// would not write inside the head's own small objects (a repeated or differently
-// cased key in what was dropped or in a gap), is refused by Decode and read here.
-// That is the cost of not reading it; a reader of the samples reads values the
+// inflated, UTF-8 in every byte it inflates, the head before the samples exactly as
+// the encoder writes it (compared byte for byte with the encoding of what it read),
+// every sample exactly as the encoder spells it, and the whole of validateReport
+// over the head. A report it cannot read that way it hands to Decode, and answers
+// with Decode's refusal, or with the head of what Decode read. So a report Decode
+// accepts, DecodeHead accepts and reads the same head from, and a report DecodeHead
+// refuses is refused for Decode's reason (FuzzDecodeHeadAgreesWithDecode). What it
+// admits that Decode refuses is a fault after the samples, which it does not read:
+// that is the cost of not reading it, and a reader of the samples reads values the
 // guest chose either way.
 func DecodeHead(data []byte) (Report, error) {
+	r, err := readHead(data)
+	if err == nil {
+		return r, nil
+	}
+
+	whole, err := Decode(data)
+	if err != nil {
+		return Report{}, err
+	}
+
+	whole.Processes, whole.Steps, whole.Tests = nil, nil, nil
+
+	return whole, nil
+}
+
+// readHead is DecodeHead without the fallback: any refusal says only that the head
+// could not be read this way.
+func readHead(data []byte) (Report, error) {
 	if len(data) > MaxReportBytes {
 		return Report{}, refuse(ErrTooLarge, "")
 	}
 
-	in := &checkedInflate{r: flate.NewReader(bytes.NewReader(data)), limit: MaxReportInflatedBytes}
+	in := &checkedInflate{r: flate.NewReader(bytes.NewReader(data)), limit: MaxReportInflatedBytes, record: true}
 
 	var r Report
 	if err := decodeHead(in, &r); err != nil {
-		// A STREAM THAT DOES NOT INFLATE IS REFUSED AS THAT, as Decode refuses it
-		// before it reads anything else: an inflater hands over bytes before it
-		// finds its stream broken, and those can read as anything.
-		if _, inflateErr := inflate(data, MaxReportBytes, MaxReportInflatedBytes); inflateErr != nil {
-			return Report{}, inflateErr
-		}
-
-		return Report{}, headRefusal(err)
+		return Report{}, err
 	}
 
 	if err := validateReport(&r); err != nil {
@@ -62,6 +74,11 @@ func DecodeHead(data []byte) (Report, error) {
 
 	return r, nil
 }
+
+// maxHeadField is more than the encoder writes for any field of the head before
+// the samples (MaxReportGaps gaps are under 4 KiB), so a field past it is refused
+// before it is decoded into anything.
+const maxHeadField = 16 << 10
 
 // headField is one field of a Report's head: its JSON name and its index.
 type headField struct {
@@ -127,7 +144,7 @@ func headDecoder(in io.Reader) *json.Decoder {
 	return dec
 }
 
-func decodeHead(in io.Reader, r *Report) error {
+func decodeHead(in *checkedInflate, r *Report) error {
 	dec := headDecoder(in)
 	if tok, err := dec.Token(); err != nil {
 		return err
@@ -146,7 +163,7 @@ func decodeHead(in io.Reader, r *Report) error {
 
 		// A report with nothing after its head ends here.
 		if tok == json.Delim('}') {
-			return nil
+			return canonicalHead(in, dec, r, "")
 		}
 
 		key, ok := tok.(string)
@@ -157,9 +174,9 @@ func decodeHead(in io.Reader, r *Report) error {
 		i := indexOfHead(key)
 
 		switch {
-		case i < 0 && slicesContains(reportNames, key):
+		case i < 0 && slices.Contains(reportNames, key):
 			// The first field after the head: nothing more is read.
-			return nil
+			return canonicalHead(in, dec, r, key)
 		case i < 0 && foldsTo(key, reportNames):
 			return refuse(ErrNotCanonical, "")
 		case i < 0:
@@ -174,6 +191,10 @@ func decodeHead(in io.Reader, r *Report) error {
 		// THE SAMPLES ARE THE LAST OF THE HEAD AND MOST OF IT, so they are read by
 		// hand from where the decoder stopped, and nothing after them is read.
 		if key == "samples" {
+			if err := canonicalHead(in, dec, r, key); err != nil {
+				return err
+			}
+
 			return readSamples(&byteSource{r: io.MultiReader(dec.Buffered(), in), buf: make([]byte, 0, 32<<10)},
 				&r.Samples)
 		}
@@ -181,6 +202,10 @@ func decodeHead(in io.Reader, r *Report) error {
 		var raw json.RawMessage
 		if err := dec.Decode(&raw); err != nil {
 			return err
+		}
+
+		if len(raw) > maxHeadField {
+			return refuse(ErrTooLarge, headFields[i].name)
 		}
 
 		// The encoder writes no null: a list it leaves out, a number it writes.
@@ -195,6 +220,40 @@ func decodeHead(in io.Reader, r *Report) error {
 			return err
 		}
 	}
+}
+
+// canonicalHead holds what the stream held before the samples (or before the field
+// the head ended at, or the report's end) to exactly what the encoder writes for
+// the head read from it: every field the encoder always writes present, each key
+// and value spelled its way, and no space. The bytes are what in recorded, up to
+// where the decoder stopped; nothing is recorded after.
+func canonicalHead(in *checkedInflate, dec *json.Decoder, r *Report, next string) error {
+	end := dec.InputOffset()
+	if !in.record || end > int64(len(in.seen)) {
+		return refuse(ErrMalformed, "")
+	}
+
+	read := in.seen[:end]
+	in.record, in.seen = false, nil
+
+	head := *r
+	head.Samples, head.Processes, head.Steps, head.Tests = nil, nil, nil, nil
+
+	want, err := json.Marshal(head)
+	if err != nil {
+		return refuse(ErrMalformed, "")
+	}
+
+	if next != "" {
+		want = append(append(want[:len(want)-1], `,"`...), next...)
+		want = append(want, '"')
+	}
+
+	if !bytes.Equal(read, want) {
+		return refuse(ErrNotCanonical, "")
+	}
+
+	return nil
 }
 
 // readSamples reads the samples list from just after its key, exactly as the
@@ -337,9 +396,10 @@ func misplacedKey(key string) error {
 // maxSampleKey is longer than any key a sample has.
 const maxSampleKey = 64
 
-// readKey reads a quoted key into r's own buffer, valid until the next. One holding an escape is not what the encoder writes
-// for any key of a sample, which are plain lower-case words, and one longer than
-// any of them is a field the schema does not have.
+// readKey reads a quoted key into r's own buffer, valid until the next. One holding
+// an escape is not what the encoder writes for any key of a sample, which are plain
+// lower-case words, and one longer than any of them is a field the schema does not
+// have.
 func readKey(r *byteSource) ([]byte, error) {
 	if err := expect(r, '"'); err != nil {
 		return nil, err
@@ -517,16 +577,6 @@ func indexOfHead(key string) int {
 	return -1
 }
 
-func slicesContains(names []string, key string) bool {
-	for _, name := range names {
-		if name == key {
-			return true
-		}
-	}
-
-	return false
-}
-
 // foldsTo says key is one of names in another case, which encoding/json would fill
 // a field from and the encoder never writes.
 func foldsTo(key string, names []string) bool {
@@ -539,21 +589,6 @@ func foldsTo(key string, names []string) bool {
 	return false
 }
 
-// headRefusal is err as a refusal. A refusal is passed on; anything else is the
-// decoder's or the inflater's, whose messages quote the guest's bytes, so only
-// its kind is.
-func headRefusal(err error) error {
-	if refusal, ok := errors.AsType[*Error](err); ok {
-		return refusal
-	}
-
-	if strings.HasPrefix(err.Error(), "json: unknown field") {
-		return refuse(ErrUnknownField, "")
-	}
-
-	return refuse(ErrMalformed, "")
-}
-
 // checkedInflate is the inflated stream as far as it is read: refused past limit,
 // and refused at the first byte that is not UTF-8, as Decode refuses the whole.
 type checkedInflate struct {
@@ -562,6 +597,9 @@ type checkedInflate struct {
 	read  int
 	// tail is the start of a rune the next read completes.
 	tail []byte
+	// seen is every byte read while record is set, which canonicalHead compares.
+	record bool
+	seen   []byte
 }
 
 func (c *checkedInflate) Read(p []byte) (int, error) {
@@ -595,6 +633,10 @@ func (c *checkedInflate) Read(p []byte) (int, error) {
 	}
 
 	c.tail = append([]byte(nil), data[cut:]...)
+
+	if c.record {
+		c.seen = append(c.seen, p[:n]...)
+	}
 
 	if errors.Is(err, io.EOF) && len(c.tail) > 0 {
 		return 0, refuse(ErrInvalidUTF8, "")

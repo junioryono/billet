@@ -131,8 +131,9 @@ func writeReferenceWeek(t *testing.T, db *state.DB, now time.Time, scale int) in
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
 		for i := range weekJobs {
-			// The newest first, evenly over the week.
-			started := now.Add(-time.Duration(i+1) * 7 * 24 * time.Hour / time.Duration(weekJobs+1))
+			// The newest first, evenly over six and a half days, so the oldest is still
+			// in a week's window when the command reads it however long this takes.
+			started := now.Add(-time.Duration(i+1) * (156 * time.Hour / time.Duration(weekJobs+1)))
 			ran := time.Duration(2+rng.IntN(15)) * time.Minute
 			lease := fmt.Sprintf("lease-%05d", i)
 			if _, err := tx.ExecContext(t.Context(), `INSERT INTO job_history
@@ -230,19 +231,21 @@ func TestRightsizeReadsTheReferenceWeekWithinItsGuard(t *testing.T) {
 		Jobs []struct {
 			Runs      int `json:"runs"`
 			GuestRuns int `json:"guest_reported_runs"`
+			NoSeries  int `json:"runs_no_series"`
 		} `json:"jobs"`
 	}
 	if err := json.Unmarshal(stdout.Bytes(), &report); err != nil {
 		t.Fatalf("the report is not JSON: %v", err)
 	}
-	measured, guest := 0, 0
+	measured, guest, noSeries := 0, 0, 0
 	for _, j := range report.Jobs {
 		measured += j.Runs
 		guest += j.GuestRuns
+		noSeries += j.NoSeries
 	}
-	if measured != detail || guest != detail {
-		t.Errorf("measured %d runs with %d VM reports, want every one of the %d that kept its detail", measured, guest,
-			detail)
+	if measured != detail || guest != detail || noSeries != referenceWeekJobs/scale-detail {
+		t.Errorf("measured %d runs with %d VM reports and %d with no series kept, want every one of the %d that "+
+			"kept its detail and the other %d", measured, guest, noSeries, detail, referenceWeekJobs/scale-detail)
 	}
 	t.Logf("rightsize read %d runs' detail of %d jobs in %s (guard %s)", detail, referenceWeekJobs/scale,
 		took.Round(time.Millisecond), guard)

@@ -2,6 +2,7 @@ package guestreport
 
 import (
 	"bytes"
+	"compress/flate"
 	"errors"
 	"io"
 	"reflect"
@@ -61,6 +62,12 @@ func TestDecodeHeadReadsTheHeadDecodeReads(t *testing.T) {
 			t.Fatalf("%s: DecodeHead: %v", name, err)
 		}
 
+		// READ BY THE HEAD'S OWN READER, not by the fallback to Decode, which would
+		// read the same head at the cost this exists to avoid.
+		if fast, err := readHead(data); err != nil || !reflect.DeepEqual(fast, head) {
+			t.Errorf("%s: the head's reader read %+v (%v), want the head without a fallback", name, fast, err)
+		}
+
 		if !reflect.DeepEqual(head, headOf(whole)) {
 			t.Errorf("%s: DecodeHead read\n%+v\nwant Decode's head\n%+v", name, head, headOf(whole))
 		}
@@ -72,8 +79,9 @@ func TestDecodeHeadReadsTheHeadDecodeReads(t *testing.T) {
 }
 
 // DECODEHEAD STOPS AT THE FIRST FIELD AFTER THE SAMPLES: it inflates no further, so
-// a report whose process rows are not even DEFLATE is read for its head. Counted at
-// the reader, so a head that read on would be seen to.
+// a report whose DEFLATE stream breaks after them is read for its head, through the
+// public call, while Decode refuses it. A head that read on would meet the break,
+// fall back to Decode, and be refused.
 func TestDecodeHeadInflatesOnlyTheHead(t *testing.T) {
 	t.Parallel()
 
@@ -84,16 +92,32 @@ func TestDecodeHeadInflatesOnlyTheHead(t *testing.T) {
 		t.Fatalf("the report's process rows are not most of it (%d of %d bytes from them)", len(raw)-at, len(raw))
 	}
 
-	in := &checkedInflate{r: bytes.NewReader(raw), limit: MaxReportInflatedBytes}
+	// The readers read ahead by their buffers, so the stream stays whole a little
+	// past the samples, and then breaks.
+	whole := at + 64<<10
+	var out bytes.Buffer
+	w, err := flate.NewWriter(&out, flate.BestCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(raw[:whole]); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	broken := append(out.Bytes(), bytes.Repeat([]byte{0xff}, 64)...)
 
-	var head Report
-	if err := decodeHead(in, &head); err != nil {
-		t.Fatalf("decodeHead: %v", err)
+	if _, err := Decode(broken); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("Decode = %v, want the broken stream refused", err)
 	}
 
-	// The readers read ahead by their buffers, never by the process rows.
-	if in.read > at+96<<10 {
-		t.Errorf("the head read %d of %d bytes, past the %d before the process rows", in.read, len(raw), at)
+	head, err := DecodeHead(broken)
+	if err != nil {
+		t.Fatalf("DecodeHead read past the samples into the break: %v", err)
+	}
+	if !reflect.DeepEqual(head, headOf(r)) {
+		t.Errorf("DecodeHead read %+v, want %+v", head, headOf(r))
 	}
 }
 
@@ -144,6 +168,11 @@ func TestDecodeHeadRefusesWhatDecodeRefusesInTheHead(t *testing.T) {
 		{name: "a null object", from: `"dropped":{"steps":0,"suites":0,"failed_names":0}`, to: `"dropped":null`,
 			err: ErrNotCanonical},
 		{name: "null samples", from: `"samples":[`, to: `"samples":null,"x":[`, err: ErrNotCanonical},
+		{name: "a head field left out", from: `"refused":0,`, to: ``, err: ErrNotCanonical},
+		{name: "an escaped head key", from: `"stride":1`, to: `"str` + "\\" + `u0069de":1`, err: ErrNotCanonical},
+		{name: "space before the samples key", from: `,"samples":`, to: `, "samples":`, err: ErrNotCanonical},
+		{name: "a gap list past its bound", from: `"gaps":[`, to: `"gaps":[` + strings.Repeat(`{},`, 100_000),
+			err: ErrTooMany, where: "gaps"},
 		{name: "a fraction", from: `"stride":1`, to: `"stride":1.5`, err: ErrMalformed},
 		{name: "a string for a number", from: `"stride":1`, to: `"stride":"` + marker + `"`, err: ErrMalformed},
 		{name: "too many samples", json: func(raw []byte) []byte {
@@ -285,8 +314,11 @@ func TestTheHeadsInflatedStreamIsUTF8AcrossReads(t *testing.T) {
 }
 
 // FuzzDecodeHeadAgreesWithDecode holds DecodeHead to Decode: what Decode accepts,
-// DecodeHead accepts and reads the same head from, and what DecodeHead refuses it
-// refuses as Decode would, typed and quoting nothing.
+// DecodeHead accepts and reads the same head from, and what DecodeHead refuses
+// Decode refuses with the same error, typed and quoting nothing. The head's own
+// reader (readHead), which DecodeHead tries first, is held to the same: what Decode
+// accepts it reads without falling back, and what it reads is Decode's head
+// wherever Decode accepts.
 func FuzzDecodeHeadAgreesWithDecode(f *testing.F) {
 	reports := reportsForHead(f)
 	for name := range reports {
@@ -315,13 +347,27 @@ func FuzzDecodeHeadAgreesWithDecode(f *testing.F) {
 			refusedAsDesigned(t, err)
 		}
 
+		fast, fastErr := readHead(data)
+
 		whole, wholeErr := Decode(data)
 		if wholeErr != nil {
+			if err != nil && err.Error() != wholeErr.Error() {
+				t.Fatalf("DecodeHead refused with %q, Decode with %q", err, wholeErr)
+			}
+
 			return
 		}
 
 		if err != nil {
 			t.Fatalf("DecodeHead refused a report Decode accepts: %v", err)
+		}
+
+		if fastErr != nil {
+			t.Fatalf("the head's reader refused a report Decode accepts: %v", fastErr)
+		}
+
+		if !reflect.DeepEqual(fast, headOf(whole)) {
+			t.Fatalf("the head's reader read %+v, Decode's head is %+v", fast, headOf(whole))
 		}
 
 		if !reflect.DeepEqual(head, headOf(whole)) {
