@@ -165,6 +165,177 @@ func TestABackupWritesTheSealingKeysApartFromTheLedger(t *testing.T) {
 	}
 }
 
+// A SHREDDED DATA KEY IS IN NO ARCHIVE TAKEN AFTER THE SHRED. The live ledger file
+// can still hold the deleted row's bytes in its free space (SQLite does not zero a
+// deleted cell by default, measured 2026-12-01 with the pinned driver), so what a
+// shred promises beyond billet never opening the key again is that the ledger's
+// archive, a fresh copy of the live rows, does not carry it.
+func TestAShreddedDataKeyIsInNoArchiveTakenAfterTheShred(t *testing.T) {
+	f := newBackupFixture(t, true)
+	_, v := sealedSecret(t, f, "JWT_SECRET_KEY=x\n")
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
+	domain := string(sealing.DomainWorkspaceSecrets)
+
+	dk, err := a.ExistingDataKey(t.Context(), domain, v.Owner)
+	if err != nil {
+		t.Fatalf("ExistingDataKey: %v", err)
+	}
+
+	if err := a.ShredDataKey(t.Context(), domain, v.Owner, "operator test"); err != nil {
+		t.Fatalf("ShredDataKey: %v", err)
+	}
+
+	closeDB()
+
+	if live, err := os.ReadFile(state.LedgerPath(f.stateDir)); err == nil {
+		t.Logf("the live ledger file still holds the shredded row's bytes: %v",
+			bytes.Contains(live, []byte(dk.Wrapped)))
+	}
+
+	dest := filepath.Join(t.TempDir(), "backup")
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "keys")}); err != nil {
+		t.Fatalf("billet local backup: %v", err)
+	}
+
+	members := 0
+
+	if err := filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+
+		body, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+
+		members++
+
+		if bytes.Contains(body, []byte(dk.Wrapped)) {
+			t.Errorf("the archive member %s carries the shredded data key", p)
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+
+	if members == 0 {
+		t.Fatal("the archive has no member to look in")
+	}
+}
+
+// A LEDGER'S ARCHIVE NEVER LANDS IN THE IDENTITY DIRECTORY, which holds the keys,
+// however the destination is spelt: through a link to it as well.
+func TestABackupNeverWritesTheLedgerIntoTheIdentityDirectoryThroughALink(t *testing.T) {
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(f.stateDir, alias); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+		filepath.Join(alias, "nightly"), "--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "keys")})
+	if !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("a backup into the identity directory through a link: %v, want the refusal", err)
+	}
+
+	if _, err := os.Lstat(filepath.Join(f.stateDir, "nightly")); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused backup wrote into the identity directory: %v", err)
+	}
+}
+
+// A RESTORE THAT BRINGS ITS KEYS NEVER FETCHES THE LEDGER'S ARCHIVE INTO THEIRS, not
+// even for a dry run, which keeps what it fetched.
+func TestARestoreNeverFetchesTheLedgerIntoItsKeyArchive(t *testing.T) {
+	stubLifecycleLock(t)
+
+	withArchiveStore(t, newFakeArchiveStore())
+
+	src := newBackupFixture(t, true)
+	sealedSecret(t, src, "v")
+
+	keys := filepath.Join(t.TempDir(), "keys")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", src.configPath, "--out",
+		filepath.Join(t.TempDir(), "backup"), "--sealing-keys-to", keys}); err != nil {
+		t.Fatalf("billet local backup: %v", err)
+	}
+
+	entries, err := os.ReadDir(keys)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("the key archives: %d, %v", len(entries), err)
+	}
+
+	keyArchive := filepath.Join(keys, entries[0].Name())
+	into := filepath.Join(keyArchive, "download")
+
+	tgt := newBackupFixture(t, false)
+
+	err = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from-backup", "latest",
+		"--into", into, "--sealing-keys", keyArchive, "--old-controller-fenced", "--dry-run"})
+	if !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("a fetch into the key archive: %v, want the refusal", err)
+	}
+
+	if _, err := os.Lstat(into); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused fetch wrote %s: %v", into, err)
+	}
+}
+
+// THE KEYS' PLACEMENT IS JUDGED AGAIN FOR THE KEYS THE ARCHIVED LEDGER NAMES, before
+// they are written: a PostgreSQL ledger whose first key was made between the check
+// before the dump and the dump was never judged by the first check, which saw none.
+// Here the ledger names a key, and the keys' destination sits beside the ledger's
+// archive, as that first check would have refused.
+func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	db, err := openStateAdmin(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	defer func() { _ = db.Close() }()
+
+	collection := t.TempDir()
+	dest := filepath.Join(collection, "2026-12-01")
+
+	if err := os.Mkdir(dest, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	keysTo := filepath.Join(collection, "keys")
+
+	err = backupSealingKeys(t.Context(), processEnv(), cfg, db, f.deployment, dest, keysTo)
+	if !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("keys beside the ledger's archive, never judged before: %v, want the refusal", err)
+	}
+
+	if _, err := os.Lstat(keysTo); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused keys were written to %s: %v", keysTo, err)
+	}
+}
+
 // A LEDGER THAT NAMES A KEY, BACKED UP WITH NOWHERE FOR THE KEY, FAILS: after its
 // archive is written, so the ledger is still safe, and naming the flag.
 func TestABackupOfALedgerNamingKeysFailsWithoutSomewhereForThem(t *testing.T) {
@@ -934,7 +1105,12 @@ func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 
-	// A DEPLOYMENT WITH KEYS, beside entries the look cannot read.
+	// A DEPLOYMENT WITH KEYS, beside entries the look cannot read: root reads them all,
+	// and would rightly refuse the key archive it then identifies.
+	if os.Geteuid() == 0 {
+		return
+	}
+
 	keyed := newBackupFixture(t, true)
 	sealedSecret(t, keyed, "v")
 

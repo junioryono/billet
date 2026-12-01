@@ -464,6 +464,10 @@ func printImport(out io.Writer, got sealing.ImportResult) {
 	for _, id := range got.Already {
 		fmt.Fprintf(out, "sealing key %s was already here, byte for byte\n", id)
 	}
+
+	for _, id := range got.Unrecorded {
+		fmt.Fprintf(out, "sealing key %s is not imported: the ledger names no such key\n", id)
+	}
 }
 
 // operatorName is who an operator's key command is recorded as.

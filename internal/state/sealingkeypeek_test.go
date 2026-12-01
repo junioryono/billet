@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -101,6 +102,16 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 
 	if _, err := PeekSealingKeys(t.Context(), LedgerPath(t.TempDir())); err == nil {
 		t.Error("a peek of a ledger that is not there answered")
+	}
+
+	// NOT THROUGH A LINK: a peek reads only the file it was given.
+	linked := filepath.Join(t.TempDir(), "linked.db")
+	if err := os.Symlink(LedgerPath(dir), linked); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := PeekSealingKeys(t.Context(), linked); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("a peek through a link: %v, want it refused", err)
 	}
 }
 

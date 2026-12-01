@@ -82,23 +82,28 @@ type ValuePlace struct {
 //
 // IT REDACTS ITSELF ON EVERY RENDERING, on a value receiver, so a Value in any struct,
 // slice, log attribute or error renders as "[redacted sealed value]". Reveal is the
-// one way to its bytes. ITS BYTES ARE BEHIND A PRIVATE POINTER: fmt prints a value
+// one way to its bytes. ITS BYTES ARE TWO PRIVATE POINTERS DEEP: fmt prints a value
 // with its methods turned off for a verb that does not fit it (%p on a struct, %w on
-// what is no error) and for an unexported field, and then shows a pointer, never what
-// it points at.
-type Value struct{ p *valueBytes }
+// what is no error) and for an unexported field, and its refusal of the verb follows
+// one pointer to a struct, slice, array or map, never a second, so it shows an
+// address and never the bytes (Key says what was measured).
+type Value struct{ p **valueBytes }
 
 type valueBytes struct{ b []byte }
 
 // NewValue holds a copy of b.
-func NewValue(b []byte) Value { return Value{p: &valueBytes{b: slices.Clone(b)}} }
+func NewValue(b []byte) Value {
+	p := &valueBytes{b: slices.Clone(b)}
+
+	return Value{p: &p}
+}
 
 func (v Value) bytes() []byte {
-	if v.p == nil {
+	if v.p == nil || *v.p == nil {
 		return nil
 	}
 
-	return v.p.b
+	return (*v.p).b
 }
 
 // Reveal is a copy of the value's bytes.

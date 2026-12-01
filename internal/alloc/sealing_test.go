@@ -181,8 +181,8 @@ func TestNoDataKeyIsMadeBeforeAKeyAndOnlyOneKeyIsCurrent(t *testing.T) {
 		t.Errorf("the registry holds %+v, %v; want %s alone, local, by its own id", keys, err, first)
 	}
 
-	if got := sealFor(t, a, ring, secretsDomain, "repository:7777", "v"); got == nil {
-		t.Fatal("no opener")
+	if got, err := sealFor(t, a, ring, secretsDomain, "repository:7777", "v")(); err != nil || got != "v" {
+		t.Errorf("the value sealed under the first key opened as %q, %v", got, err)
 	}
 }
 
@@ -423,6 +423,7 @@ func TestAShreddedDataKeyOpensNothing(t *testing.T) {
 
 	shredded := sealFor(t, a, ring, contextsDomain, "context:1", "signed-in")
 	kept := sealFor(t, a, ring, contextsDomain, "context:2", "kept")
+	namesake := sealFor(t, a, ring, secretsDomain, "context:1", "another domain's")
 
 	if err := a.ShredDataKey(t.Context(), contextsDomain, "context:1", "operator test"); err != nil {
 		t.Fatalf("ShredDataKey: %v", err)
@@ -434,6 +435,10 @@ func TestAShreddedDataKeyOpensNothing(t *testing.T) {
 
 	if got, err := kept(); err != nil || got != "kept" {
 		t.Errorf("another owner's value after the shred: %q, %v", got, err)
+	}
+
+	if got, err := namesake(); err != nil || got != "another domain's" {
+		t.Errorf("the same owner's value in another domain after the shred: %q, %v", got, err)
 	}
 
 	if err := a.ShredDataKey(t.Context(), contextsDomain, "context:1", "operator test"); !errors.Is(err,
@@ -451,7 +456,8 @@ func TestAShreddedDataKeyOpensNothing(t *testing.T) {
 	}
 
 	if !slices.ContainsFunc(events, func(e SealingEvent) bool {
-		return e.Kind == SealingEventShred && e.Owner == "context:1" && e.Actor == "operator test"
+		return e.Kind == SealingEventShred && e.Domain == contextsDomain && e.Owner == "context:1" &&
+			e.Actor == "operator test"
 	}) {
 		t.Errorf("the shred is not in the audit record: %+v", events)
 	}

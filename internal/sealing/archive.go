@@ -75,28 +75,32 @@ type ArchiveKey struct {
 // hexadecimal. Its files are behind a private pointer, so a rendering with its
 // methods turned off (an Archive's unexported field, a verb that does not fit) shows a
 // pointer and never a file.
-type KeyFiles struct{ p *keyFiles }
+type KeyFiles struct{ p **keyFiles } // two pointers deep, as Key says
 
 type keyFiles struct{ files map[string][]byte }
 
-func newKeyFiles(files map[string][]byte) KeyFiles { return KeyFiles{p: &keyFiles{files: files}} }
+func newKeyFiles(files map[string][]byte) KeyFiles {
+	p := &keyFiles{files: files}
+
+	return KeyFiles{p: &p}
+}
 
 // body is one key file's bytes, or nil.
 func (f KeyFiles) body(id string) []byte {
-	if f.p == nil {
+	if f.p == nil || *f.p == nil {
 		return nil
 	}
 
-	return f.p.files[id]
+	return (*f.p).files[id]
 }
 
 // Len is how many key files it holds.
 func (f KeyFiles) Len() int {
-	if f.p == nil {
+	if f.p == nil || *f.p == nil {
 		return 0
 	}
 
-	return len(f.p.files)
+	return len((*f.p).files)
 }
 
 func (f KeyFiles) redacted() string { return fmt.Sprintf("[%d redacted key files]", f.Len()) }
@@ -617,6 +621,9 @@ type ImportResult struct {
 	// Already are the keys the directory, or its retired keys, already held, byte
 	// for byte.
 	Already []string
+	// Unrecorded are the archive's keys the destination's ledger names nothing of,
+	// which are left out: a key is installed only to be held to what a ledger recorded.
+	Unrecorded []string
 }
 
 // Touched is every key the import installed or found already here, which a
@@ -633,7 +640,8 @@ type LedgerKey struct {
 // Import installs every key of a verified archive that dir does not hold. ledger is
 // what the destination's ledger recorded of each key it names (nil when no ledger can
 // be asked): a key whose file is not the key the ledger fingerprinted refuses the
-// import, and a key the ledger retired is installed among the retired keys. Every key
+// import, a key the ledger retired is installed among the retired keys, and a key it
+// names nothing of is left out and answered as unrecorded. Every key
 // is judged before any is written: a key dir already holds with other bytes, or
 // cannot read, refuses the whole import, because billet never writes over a key and
 // never reads a key it cannot read as absent. The caller holds the identity
@@ -659,10 +667,16 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 			return ImportResult{}, fmt.Errorf("sealing: the archive's key %s: %w", k.ID, err)
 		}
 
-		if want, named := ledger[k.ID]; named && !hmac.Equal([]byte(want.Fingerprint),
-			[]byte(Fingerprint(deployment, k.ID, key))) {
+		want, named := ledger[k.ID]
+		if named && !hmac.Equal([]byte(want.Fingerprint), []byte(Fingerprint(deployment, k.ID, key))) {
 			return ImportResult{}, fmt.Errorf("%w: the archive's key %s is not the key this ledger names; "+
 				"nothing is imported", ErrKeyMismatch, k.ID)
+		}
+
+		if ledger != nil && !named {
+			out.Unrecorded = append(out.Unrecorded, k.ID)
+
+			continue
 		}
 
 		_, held, err := readFile(dir, deployment, k.ID)

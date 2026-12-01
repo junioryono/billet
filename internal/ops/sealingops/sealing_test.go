@@ -299,7 +299,7 @@ func TestARotatedKeyIsRetiredAsideAndTheValueStillOpens(t *testing.T) {
 
 	// THE CURRENT KEY IS NOT RETIRED.
 	if out, err := runKeys(t, "key", "retire", current[0], "--config", cfgPath); !errors.Is(err,
-		alloc.ErrSealingKeyRefused) {
+		alloc.ErrSealingKeyRefused) || !strings.Contains(err.Error(), "is current") {
 		t.Errorf("retiring the current key: %v\n%s", err, out)
 	}
 }

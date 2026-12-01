@@ -408,15 +408,44 @@ func TestASealedValueOpensOnlyForThePlaceItWasSealedFor(t *testing.T) {
 		}
 	}
 
+	// A FIELD'S NAME AND VALUE KEEP THEIR BOUNDARY: "a" and "bc" are not "ab" and "c",
+	// though the two read alike run together.
+	joined := place
+	joined.Fields = []sealing.Field{{Name: "a", Value: "bc"}}
+
+	split := place
+	split.Fields = []sealing.Field{{Name: "ab", Value: "c"}}
+
+	sealedJoined, err := ring.SealValue(dk, wrapped, joined, value)
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+
+	if _, err := ring.OpenValue(dk, wrapped, split, sealedJoined); !errors.Is(err, sealing.ErrWrongKey) {
+		t.Errorf("a field's boundary moved: %v, want ErrWrongKey", err)
+	}
+
 	// ANOTHER OWNER, DOMAIN OR DATA KEY IS ANOTHER DATA KEY'S PLACE, refused before any
 	// key is used.
 	otherOwner, otherDomain := place, place
 	otherOwner.Owner = "repository:43"
 	otherDomain.Domain = sealing.DomainBrowserContexts
 
+	keyless := sealing.NewRing(t.TempDir(), deployment, nil)
+
 	for name, p := range map[string]sealing.ValuePlace{"another owner": otherOwner, "another domain": otherDomain} {
 		if _, err := ring.OpenValue(dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
 			t.Errorf("%s: %v, want ErrWrongKey", name, err)
+		}
+
+		// Before any key is used: a ring holding no key answers the same.
+		if _, err := keyless.OpenValue(dk, wrapped, p, sealed); !errors.Is(err, sealing.ErrWrongKey) {
+			t.Errorf("%s, by a ring holding no key: %v, want ErrWrongKey", name, err)
+		}
+
+		if got, err := ring.SealValue(dk, wrapped, p, value); err == nil ||
+			!strings.Contains(err.Error(), "own owner's data key") {
+			t.Errorf("sealing for %s under this data key: %q, %v, want it refused", name, got, err)
 		}
 	}
 
@@ -634,9 +663,19 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 		t.Fatalf("the ring did not read the key written after it was made: %v", err)
 	}
 
+	wrappedBefore, err := ring.WrapNewDataKey(dataKeyOf(id))
+	if err != nil {
+		t.Fatalf("wrap: %v", err)
+	}
+
+	sealedBefore, err := ring.SealValue(dataKeyOf(id), wrappedBefore, place, sealing.NewValue([]byte("before")))
+	if err != nil {
+		t.Fatalf("seal: %v", err)
+	}
+
 	// HELD NOW: removing the file does not take it from the ring, so what is sealed
-	// under it still opens; but no NEW data key is wrapped under a key whose file has
-	// gone, because its only copy may have gone with it.
+	// under it still opens; but no NEW data key, and no new value, is sealed under a
+	// key whose file has gone, because its only copy may have gone with it.
 	if err := os.Remove(filepath.Join(sealing.Dir(identity), sealing.FileName(id))); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
@@ -647,6 +686,15 @@ func TestARingFindsAKeyWrittenAfterItWasMade(t *testing.T) {
 
 	if _, err := ring.WrapNewDataKey(dataKeyOf(id)); !errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Errorf("a new data key under a key whose file has gone: %v, want ErrKeyAbsent", err)
+	}
+
+	if _, err := ring.OpenValue(dataKeyOf(id), wrappedBefore, place, sealedBefore); err != nil {
+		t.Errorf("a value sealed before the file went: %v, want it opened", err)
+	}
+
+	if _, err := ring.SealValue(dataKeyOf(id), wrappedBefore, place,
+		sealing.NewValue([]byte("after"))); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a new value under a key whose file has gone: %v, want ErrKeyAbsent", err)
 	}
 }
 
@@ -680,8 +728,9 @@ func TestARingRefusesAKeyFileTheLedgerDidNotRecord(t *testing.T) {
 		return "", errors.New("the ledger cannot be read")
 	})
 
-	if _, err := unasked.Key(id); err == nil || errors.Is(err, sealing.ErrKeyAbsent) {
-		t.Errorf("a ledger that could not be asked: %v, want a refusal that is not absence", err)
+	if _, err := unasked.Key(id); err == nil || errors.Is(err, sealing.ErrKeyAbsent) ||
+		errors.Is(err, sealing.ErrKeyMismatch) {
+		t.Errorf("a ledger that could not be asked: %v, want a refusal that is neither absence nor a wrong key", err)
 	}
 
 	// NO PROOF, NO KEY: a ring with no ledger to ask and nothing stated holds no file
@@ -764,9 +813,15 @@ func TestNoKeyIsRendered(t *testing.T) {
 
 	// A VERB THAT DOES NOT FIT turns the key's methods off, and fmt prints it as it is:
 	// a pointer, never the bytes. (The formats are variables, or vet refuses them.)
-	for _, bad := range []string{"%p", "%w", "%t"} {
+	hidden := struct {
+		k sealing.Key
+		r sealing.Ring
+	}{k, ring}
+
+	for _, bad := range []string{"%p", "%w", "%t", "%z"} {
 		for name, rendered := range map[string]string{
 			"key": fmt.Sprintf(bad, k), "holder": fmt.Sprintf(bad, holder), "error": fmt.Errorf(bad, k).Error(),
+			"unexported fields": fmt.Sprintf(bad, hidden), "unexported fields, %v": fmt.Sprintf("%v", hidden),
 		} {
 			if strings.Contains(rendered, hexKey) || strings.Contains(rendered, decimal) ||
 				strings.Contains(rendered, fmt.Sprintf("%#v", raw)[8:]) {
@@ -933,5 +988,135 @@ func TestAListingAndAReadHoldToWhatBilletWrites(t *testing.T) {
 
 	if _, err := sealing.Read(other, deployment, oid); err == nil || errors.Is(err, sealing.ErrKeyAbsent) {
 		t.Errorf("a key file its owner cannot read: %v, want it refused, not absent", err)
+	}
+}
+
+// AN OWNER IS A NAME BILLET CAN BIND: never empty, never longer than 512 bytes, UTF-8,
+// and no control character; and a domain is one billet seals for.
+func TestAPlaceBilletDoesNotSealForIsRefused(t *testing.T) {
+	t.Parallel()
+
+	if err := sealing.CheckPlace(sealing.DomainWorkspaceSecrets, strings.Repeat("o", 512)); err != nil {
+		t.Errorf("an owner of 512 bytes: %v", err)
+	}
+
+	for name, c := range map[string]struct {
+		domain sealing.Domain
+		owner  string
+		clause string
+	}{
+		"no domain":           {"", "repository:1", "is no domain"},
+		"another domain":      {"workspace-secret", "repository:1", "is no domain"},
+		"no owner":            {sealing.DomainWorkspaceSecrets, "", "1 to 512 bytes"},
+		"a long owner":        {sealing.DomainWorkspaceSecrets, strings.Repeat("o", 513), "1 to 512 bytes"},
+		"an owner not UTF-8":  {sealing.DomainWorkspaceSecrets, "repository:\xff", "1 to 512 bytes"},
+		"a control character": {sealing.DomainBrowserContexts, "context:1\n", "control character"},
+	} {
+		err := sealing.CheckPlace(c.domain, c.owner)
+		if !errors.Is(err, sealing.ErrBadPlace) || !strings.Contains(err.Error(), c.clause) {
+			t.Errorf("%s: %v, want ErrBadPlace naming %q", name, err, c.clause)
+		}
+	}
+}
+
+// A PLACE BILLET DOES NOT SEAL FOR IS REFUSED BY EVERY OPERATION THAT TAKES ONE, not
+// only by the ring's: a wrapping or a value made for an invented domain is never made,
+// and one a ledger writer put there is never opened.
+func TestEveryOperationRefusesAPlaceBilletDoesNotSealFor(t *testing.T) {
+	t.Parallel()
+
+	_, kek := newKey(t)
+	_, dek := newKey(t)
+
+	good := sealing.DataKeyPlace{Domain: sealing.DomainBrowserContexts, Owner: "context:1",
+		DataKeyID: strings.Repeat("d", 32), KeyID: strings.Repeat("k", 32)}
+	invented := good
+	invented.Domain = "made-up"
+
+	if _, err := sealing.WrapDataKey(kek, deployment, invented, dek); !errors.Is(err, sealing.ErrBadPlace) {
+		t.Errorf("WrapDataKey for an invented domain: %v, want ErrBadPlace", err)
+	}
+
+	wrapped, err := sealing.WrapDataKey(kek, deployment, good, dek)
+	if err != nil {
+		t.Fatalf("WrapDataKey: %v", err)
+	}
+
+	if _, err := sealing.UnwrapDataKey(kek, deployment, invented, wrapped); !errors.Is(err, sealing.ErrBadPlace) {
+		t.Errorf("UnwrapDataKey for an invented domain: %v, want ErrBadPlace", err)
+	}
+
+	goodValue := sealing.ValuePlace{Domain: good.Domain, Owner: good.Owner, DataKeyID: good.DataKeyID}
+	inventedValue := goodValue
+	inventedValue.Owner = ""
+
+	if _, err := sealing.SealValue(dek, deployment, inventedValue, sealing.NewValue([]byte("v"))); !errors.Is(err,
+		sealing.ErrBadPlace) {
+		t.Errorf("SealValue for no owner: %v, want ErrBadPlace", err)
+	}
+
+	sealed, err := sealing.SealValue(dek, deployment, goodValue, sealing.NewValue([]byte("v")))
+	if err != nil {
+		t.Fatalf("SealValue: %v", err)
+	}
+
+	if _, err := sealing.OpenValue(dek, deployment, inventedValue, sealed); !errors.Is(err, sealing.ErrBadPlace) {
+		t.Errorf("OpenValue for no owner: %v, want ErrBadPlace", err)
+	}
+}
+
+// A VALUE IS NEVER RENDERED, on any path: a verb, a struct holding it, JSON, text,
+// slog, and a verb that does not fit, which turns its methods off.
+func TestAValueIsNeverRendered(t *testing.T) {
+	t.Parallel()
+
+	const secret = "JWT_SECRET_KEY=do-not-print"
+
+	v := sealing.NewValue([]byte(secret))
+	holder := struct {
+		V     sealing.Value
+		inner sealing.Value
+	}{v, v}
+
+	var logged bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logged, nil)).Info("x", "value", v, "holder", holder)
+
+	marshalled, err := json.Marshal(holder)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	text, err := v.MarshalText()
+	if err != nil {
+		t.Fatalf("MarshalText: %v", err)
+	}
+
+	raw := []byte(secret)
+	decimal := fmt.Sprintf("%v", raw)
+
+	rendered := map[string]string{
+		"%v": fmt.Sprintf("[%v]", v), "%s": fmt.Sprintf("[%s]", v), "%q": fmt.Sprintf("%q", v),
+		"%x": fmt.Sprintf("%x", v), "%d": fmt.Sprintf("%d", v), "%#v": fmt.Sprintf("%#v", v),
+		"%+v holder": fmt.Sprintf("%+v", holder), "%#v holder": fmt.Sprintf("%#v", holder),
+		"json": string(marshalled), "text": string(text), "slog": logged.String(),
+	}
+
+	for name, out := range rendered {
+		if !strings.Contains(out, "redacted") {
+			t.Errorf("%s rendered %q, not the redaction", name, out)
+		}
+	}
+
+	for _, bad := range []string{"%p", "%w", "%t", "%z"} {
+		rendered[bad+" value"] = fmt.Sprintf(bad, v)
+		rendered[bad+" holder"] = fmt.Sprintf(bad, holder)
+		rendered[bad+" error"] = fmt.Errorf(bad, v).Error()
+	}
+
+	for name, out := range rendered {
+		if strings.Contains(out, secret) || strings.Contains(out, fmt.Sprintf("%x", raw)) ||
+			strings.Contains(out, decimal[1:len(decimal)-1]) {
+			t.Errorf("%s rendered the value: %s", name, out)
+		}
 	}
 }

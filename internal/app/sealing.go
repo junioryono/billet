@@ -53,7 +53,17 @@ func SealingKeysHere(cfg *config.Config) error {
 
 // SealingRing is the ring of this deployment's keys, read from its identity
 // directory and each held to the fingerprint the ledger recorded for it.
+//
+// UNDER THE STORE IDENTITY BACKEND IT HOLDS NO KEY: every key it is asked for is
+// refused with ErrSealingKeysNotHere, so a key file left behind by a deployment that
+// moved its identity into a store is never sealed under.
 func SealingRing(ctx context.Context, cfg *config.Config, deployment string, a *alloc.Allocator) sealing.Ring {
+	if err := SealingKeysHere(cfg); err != nil {
+		return sealing.NewRing(cfg.Server.IdentityDir, deployment, func(string) (string, error) {
+			return "", err
+		})
+	}
+
 	return sealing.NewRing(cfg.Server.IdentityDir, deployment, func(id string) (string, error) {
 		fingerprints, err := LedgerFingerprints(ctx, a)
 		if err != nil {
@@ -131,7 +141,8 @@ func PeekArchivedSealingKeys(ctx context.Context, dir string) ([]alloc.SealingKe
 func keysOf(records []state.SealingKeyRecord) []alloc.SealingKey {
 	keys := make([]alloc.SealingKey, 0, len(records))
 	for _, r := range records {
-		keys = append(keys, alloc.SealingKey{ID: r.ID, Fingerprint: r.Fingerprint, State: alloc.SealingKeyState(r.State)})
+		keys = append(keys, alloc.SealingKey{ID: r.ID, Provider: alloc.SealingProvider(r.Provider), Ref: r.Ref,
+			Fingerprint: r.Fingerprint, State: alloc.SealingKeyState(r.State)})
 	}
 
 	return keys
@@ -545,9 +556,11 @@ func SealingKeyArtefacts(identityDir string, ids []string) ([]string, []string) 
 	retired := filepath.Join(sealing.DirName, sealing.RetiredName)
 
 	for _, under := range []string{sealing.DirName, retired} {
+		// NOTHING BENEATH A KEY DIRECTORY THAT IS NOT A REAL ONE: a link there would
+		// lead the retired keys' directory, looked up through it, somewhere else.
 		info, err := os.Lstat(filepath.Join(identityDir, under))
 		if err != nil || !info.IsDir() {
-			continue
+			break
 		}
 
 		dirs = append(dirs, under)

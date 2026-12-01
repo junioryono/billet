@@ -58,15 +58,19 @@ const KeyLen = 32
 // Key is a key's bytes: a key-encryption key or a data key.
 //
 // IT REDACTS ITSELF ON EVERY RENDERING, on a value receiver, like every type here
-// that holds a credential, and its bytes are behind a private pointer, as
-// Value's are, so a rendering with its methods turned off shows a
-// pointer and never the key.
-type Key struct{ b *[KeyLen]byte }
+// that holds a credential, and its bytes are two private pointers deep, as Value's
+// are, so a rendering with its methods turned off shows a pointer and never the key:
+// fmt's refusal of a verb that does not fit prints the value it refused, following
+// one pointer to an array, slice, struct or map, and never a second (measured
+// 2026-12-01, the pinned toolchain).
+type Key struct{ b **[KeyLen]byte }
 
 // NewKey draws a key from the system's random source.
 func NewKey() (Key, error) {
-	k := Key{b: new([KeyLen]byte)}
-	if _, err := rand.Read(k.b[:]); err != nil {
+	b := new([KeyLen]byte)
+	k := Key{b: &b}
+
+	if _, err := rand.Read(b[:]); err != nil {
 		return Key{}, fmt.Errorf("sealing: draw a key: %w", err)
 	}
 
@@ -75,23 +79,24 @@ func NewKey() (Key, error) {
 
 // keyFrom is a key holding a copy of raw, which is KeyLen bytes.
 func keyFrom(raw []byte) Key {
-	k := Key{b: new([KeyLen]byte)}
-	copy(k.b[:], raw)
+	b := new([KeyLen]byte)
+	k := Key{b: &b}
+	copy(b[:], raw)
 
 	return k
 }
 
 // bytes is the key's bytes; a zero Key's are zeros.
 func (k Key) bytes() []byte {
-	if k.b == nil {
+	if k.b == nil || *k.b == nil {
 		return make([]byte, KeyLen)
 	}
 
-	return k.b[:]
+	return (*k.b)[:]
 }
 
 // zero reports whether k was never set: a zero key seals nothing.
-func (k Key) zero() bool { return k.b == nil || *k.b == [KeyLen]byte{} }
+func (k Key) zero() bool { return k.b == nil || *k.b == nil || **k.b == [KeyLen]byte{} }
 
 const redactedKey = "[redacted sealing key]"
 
@@ -616,6 +621,10 @@ func open(k Key, ad []byte, sealed string) ([]byte, error) {
 // WrapDataKey wraps a data key under a key-encryption key, for the deployment and
 // the place it names.
 func WrapDataKey(kek Key, deployment string, place DataKeyPlace, dek Key) (string, error) {
+	if err := CheckPlace(place.Domain, place.Owner); err != nil {
+		return "", err
+	}
+
 	if dek.zero() {
 		return "", errors.New("sealing: a zero data key is no key")
 	}
@@ -626,6 +635,10 @@ func WrapDataKey(kek Key, deployment string, place DataKeyPlace, dek Key) (strin
 // UnwrapDataKey opens a wrapped data key, refusing one wrapped for another place or
 // another deployment.
 func UnwrapDataKey(kek Key, deployment string, place DataKeyPlace, wrapped string) (Key, error) {
+	if err := CheckPlace(place.Domain, place.Owner); err != nil {
+		return Key{}, err
+	}
+
 	raw, err := open(kek, dataKeyAD(deployment, place), wrapped)
 	if err != nil {
 		return Key{}, err
@@ -643,6 +656,10 @@ func UnwrapDataKey(kek Key, deployment string, place DataKeyPlace, wrapped strin
 func SealValue(dek Key, deployment string, place ValuePlace, v Value) (string,
 	error,
 ) {
+	if err := CheckPlace(place.Domain, place.Owner); err != nil {
+		return "", err
+	}
+
 	return seal(dek, valueAD(deployment, place), v.Reveal())
 }
 
@@ -651,6 +668,10 @@ func SealValue(dek Key, deployment string, place ValuePlace, v Value) (string,
 func OpenValue(dek Key, deployment string, place ValuePlace, sealed string) (Value,
 	error,
 ) {
+	if err := CheckPlace(place.Domain, place.Owner); err != nil {
+		return Value{}, err
+	}
+
 	raw, err := open(dek, valueAD(deployment, place), sealed)
 	if err != nil {
 		return Value{}, err

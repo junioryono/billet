@@ -388,6 +388,14 @@ func TestAKeyArchiveThatIsNotThisDeploymentsOrIsAlteredIsRefused(t *testing.T) {
 				m["keys"] = keys
 			})
 		},
+		"a key's member spelt in another case": func(dup string) {
+			rewriteManifest(t, dup, func(m map[string]any) {
+				keys := manifestKeys(t, m)
+				keys[0]["ID"] = keys[0]["id"]
+				delete(keys[0], "id")
+				m["keys"] = keys
+			})
+		},
 		"one key's fingerprint, and nothing else, changed": func(dup string) {
 			rewriteManifest(t, dup, func(m map[string]any) {
 				keys := manifestKeys(t, m)
@@ -606,6 +614,28 @@ func TestAnImportOfAKeyTheLedgerRecordedDifferentlyRefuses(t *testing.T) {
 		t.Errorf("an import placed %v current and %v retired (%v); want %s current and %s retired", current, retired,
 			err, ids[1], ids[0])
 	}
+
+	// A KEY THE LEDGER NAMES NOTHING OF IS LEFT OUT, and said to be: a ledger that
+	// names one key of the archive's two, or none, installs that one, or none.
+	for name, ledger := range map[string]map[string]sealing.LedgerKey{
+		"one":  {ids[1]: {Fingerprint: want[1].Fingerprint}},
+		"none": {},
+	} {
+		dir := sealing.Dir(t.TempDir())
+
+		got, err := sealing.Import(durablefile.Installer{}, dir, deployment, a, ledger)
+		if err != nil {
+			t.Fatalf("an import into a ledger naming %s: %v", name, err)
+		}
+
+		if _, err := sealing.Read(dir, deployment, ids[0]); !errors.Is(err, sealing.ErrKeyAbsent) {
+			t.Errorf("a ledger naming %s: the unrecorded key %s was installed (%v)", name, ids[0], err)
+		}
+
+		if !slices.Contains(got.Unrecorded, ids[0]) || slices.Contains(got.Installed, ids[0]) {
+			t.Errorf("a ledger naming %s: the import answered %+v; want %s unrecorded", name, got, ids[0])
+		}
+	}
 }
 
 func TestAnArchiveRendersNoKey(t *testing.T) {
@@ -658,9 +688,12 @@ func TestAnArchiveRendersNoKey(t *testing.T) {
 	// A VERB THAT DOES NOT FIT turns every method off, the key files' inside the
 	// archive included: a pointer is printed, never a file. (The formats are variables,
 	// or vet refuses them.)
-	for _, bad := range []string{"%p", "%w", "%t"} {
+	hidden := struct{ a sealing.Archive }{a}
+
+	for _, bad := range []string{"%p", "%w", "%t", "%z"} {
 		for name, rendered := range map[string]string{
 			"archive": fmt.Sprintf(bad, a), "error": fmt.Errorf(bad, a).Error(),
+			"an unexported field": fmt.Sprintf(bad, hidden), "an unexported field, %v": fmt.Sprintf("%v", hidden),
 		} {
 			for _, form := range forms {
 				if strings.Contains(rendered, form) {

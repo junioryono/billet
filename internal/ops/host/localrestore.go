@@ -384,6 +384,10 @@ func importRestored(env cli.Env, acc *hostauthority.Access, stateDir, deployment
 		fmt.Fprintf(env.Stdout, "keys     sealing key %s was already here\n", id)
 	}
 
+	for _, id := range got.Unrecorded {
+		fmt.Fprintf(env.Stdout, "keys     sealing key %s is not imported: the restored ledger names no such key\n", id)
+	}
+
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "WARN     the restore is COMPLETE; the sealing keys were not all imported: "+
 			"%v. Run `billet sealing key import --from %s` once the cause is fixed\n", err, archive.Path)

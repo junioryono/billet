@@ -398,7 +398,8 @@ linters:
             - "$all"
             - "!${config-path}/internal/app/**"
             - "!${config-path}/internal/ops/sealingops/**"
-            - "!${config-path}/internal/ops/host/**"
+            - "!${config-path}/internal/ops/host/check.go"
+            - "!${config-path}/internal/ops/host/localrestore.go"
             - "!${config-path}/internal/sealing/**"
             - "!$test"
           deny:

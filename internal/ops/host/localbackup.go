@@ -289,21 +289,7 @@ func runLocalBackup(ctx context.Context, env cli.Env, o backupOptions) error {
 	// THE KEYS BESIDE THE LEDGER, NEVER IN ITS ARCHIVE, under the exclusion this
 	// backup already holds. A failure here is reported after the ledger's archive is
 	// safe and sent, as a missing ledger is.
-	//
-	// CHECKED AGAIN NOW THE LEDGER'S ARCHIVE EXISTS: it is a directory with an identity
-	// of its own, and whatever led toward it before it was made (a link, a second
-	// spelling of a directory) is compared with it as it is.
-	keysErr := error(nil)
-
-	if namesKeys && keysTo != "" {
-		if _, err := sealingKeysDestination(keysTo, dest, cfg.Server.IdentityDir); err != nil {
-			keysErr = err
-		}
-	}
-
-	if keysErr == nil {
-		keysErr = backupSealingKeys(ctx, env, cfg, db, deployment, dest, keysTo)
-	}
+	keysErr := backupSealingKeys(ctx, env, cfg, db, deployment, dest, keysTo)
 
 	// AFTER THE LOCAL ARCHIVE IS WRITTEN AND VERIFIED, and never instead of it.
 	// A backup nobody can see is not one, so the directory is always there before
@@ -344,7 +330,7 @@ func archivePlacement(dest, keysTo, identityDir string) error {
 		}
 	}
 
-	if err := app.CheckLedgerArchiveDestination(dest, localSealingKeyBackupDir, keysTo); err != nil {
+	if err := app.CheckLedgerArchiveDestination(dest, localSealingKeyBackupDir, keysTo, identityDir); err != nil {
 		return fmt.Errorf("--out: %w", err)
 	}
 
@@ -383,7 +369,8 @@ func sealingKeysDestination(given, dest, identityDir string) (string, error) {
 // file, so a key made after the snapshot is never required of it. A PostgreSQL ledger
 // travels as a dump nothing here reads, so its registry is read live, after the dump:
 // a registry only gains keys, so that set holds every key the dump names, and a key
-// retired since wraps nothing, by the rotation that re-wrapped every data key at once.
+// retired since is archived from among the retired keys, where its retirement moved
+// it; ADR-039 names the one left out, whose retired file was removed by hand.
 func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment, dest,
 	keysTo string,
 ) error {
@@ -416,6 +403,15 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 		return fmt.Errorf("the ledger names %d sealing keys and this backup did not archive them: pass "+
 			"--sealing-keys-to <dir>, apart from the ledger's archives, or run `billet sealing key "+
 			"export`", len(keys))
+	}
+
+	// JUDGED AGAIN NOW THE LEDGER'S ARCHIVE EXISTS, for the keys it names: the archive
+	// is a directory with an identity of its own, which whatever led toward it before
+	// it was made (a link, a second spelling of a directory) is compared with as it
+	// is; and a PostgreSQL ledger whose first key was made after the check before the
+	// dump was never judged at all.
+	if err := archivePlacement(dest, keysTo, cfg.Server.IdentityDir); err != nil {
+		return err
 	}
 
 	path, written, missing, err := app.ArchiveSealingKeys(keys, cfg.Server.IdentityDir, deployment, keysTo,

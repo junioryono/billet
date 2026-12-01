@@ -15,6 +15,7 @@ import (
 
 	"github.com/junioryono/billet/internal/cli"
 
+	"github.com/junioryono/billet/internal/app"
 	"github.com/junioryono/billet/internal/archivestore"
 	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/config"
@@ -304,7 +305,15 @@ func fetchFromBackup(ctx context.Context, env cli.Env, cfg *config.Config, o res
 		return "", err
 	}
 
-	dir, err := fetchBackup(ctx, env, store, chosen, o.into, cfg.Server.IdentityDir)
+	// A RESTORE THAT BRINGS ITS KEYS fetches the ledger's archive only where a backup
+	// would write one: never into, or holding, the key archive or where key archives
+	// are kept.
+	var keyCollections []string
+	if o.sealingKeys != "" {
+		keyCollections = []string{localSealingKeyBackupDir, o.sealingKeys}
+	}
+
+	dir, err := fetchBackup(ctx, env, store, chosen, o.into, cfg.Server.IdentityDir, keyCollections...)
 	if err != nil {
 		return "", err
 	}
@@ -324,6 +333,7 @@ func fetchFromBackup(ctx context.Context, env cli.Env, cfg *config.Config, o res
 // they are least able to fetch it again.
 func fetchBackup(
 	ctx context.Context, env cli.Env, store archiveStore, chosen archivestore.Archive, dest, stateDir string,
+	keyCollections ...string,
 ) (string, error) {
 	if dest == "" {
 		// A SIBLING OF THE STATE DIRECTORY, not a temporary: this holds two
@@ -342,6 +352,12 @@ func fetchBackup(
 	// only the emptiness rule is negotiable, and only for a proven duplicate.
 	if err := deployarchive.CheckDestinationPlace(abs, stateDir); err != nil {
 		return "", err
+	}
+
+	if len(keyCollections) > 0 {
+		if err := app.CheckLedgerArchiveDestination(abs, keyCollections...); err != nil {
+			return "", fmt.Errorf("--into: %w", err)
+		}
 	}
 
 	prefix := store.Prefix(chosen.Deployment) + chosen.Name

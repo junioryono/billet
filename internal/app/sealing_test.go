@@ -9,7 +9,10 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/junioryono/billet/internal/config"
+	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/sealing"
+	"github.com/junioryono/billet/internal/state"
 )
 
 // A KEY ARCHIVE'S DESTINATION IS JUDGED AS THE FILESYSTEM RESOLVES IT: a second
@@ -82,8 +85,15 @@ func TestThePlacementLookRefusesOnlyWhatItIdentifies(t *testing.T) {
 
 	odd := t.TempDir()
 
+	// What a link leads to is not looked at: one leading to a deployment archive's
+	// manifest is passed over like any entry the look does not identify.
+	linkedTo := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(linkedTo, []byte(`{"kind":"billet-deployment-backup"}`), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
 	for name, write := range map[string]func(manifest string) error{
-		"a link":           func(m string) error { return os.Symlink(filepath.Join(odd, "elsewhere"), m) },
+		"a link":           func(m string) error { return os.Symlink(linkedTo, m) },
 		"no JSON":          func(m string) error { return os.WriteFile(m, []byte("not json"), 0o600) },
 		"a key archive's":  func(m string) error { return os.WriteFile(m, []byte(`{"kind":"`+sealing.ArchiveKind+`"}`), 0o600) },
 		"unreadable":       func(m string) error { return os.WriteFile(m, []byte(`{"kind":"billet-deployment-backup"}`), 0o000) },
@@ -150,5 +160,101 @@ func TestAHandBackNamesOnlyWhatBilletMade(t *testing.T) {
 	if !slices.Equal(dirs, []string{sealing.DirName}) ||
 		!slices.Equal(files, []string{filepath.Join(sealing.DirName, sealing.FileName(id))}) {
 		t.Errorf("named %v and %v; want the key directory and the one key file there", dirs, files)
+	}
+}
+
+// A PEEKED REGISTRY CARRIES WHERE EACH KEY IS HELD: a key a key-management service
+// holds, read back as a local one, would be looked for in a file that never exists.
+func TestAPeekedKeyKeepsItsProviderAndReference(t *testing.T) {
+	t.Parallel()
+
+	records := []state.SealingKeyRecord{
+		{ID: "11111111111111111111111111111111", Provider: "local", Ref: "11111111111111111111111111111111",
+			Fingerprint: "ab", State: "previous"},
+		{ID: "22222222222222222222222222222222", Provider: "aws-kms", Ref: "arn:aws:kms:eu-west-1:0:key/x",
+			State: "current"},
+	}
+
+	got := keysOf(records)
+	if len(got) != len(records) {
+		t.Fatalf("keysOf = %d keys, want %d", len(got), len(records))
+	}
+
+	for i, r := range records {
+		k := got[i]
+		if k.ID != r.ID || string(k.Provider) != r.Provider || k.Ref != r.Ref || k.Fingerprint != r.Fingerprint ||
+			string(k.State) != r.State {
+			t.Errorf("keysOf[%d] = %+v, want the record %+v", i, k, r)
+		}
+	}
+}
+
+// A NAME THAT BEGINS WITH TWO DOTS IS NOT A PARENT, judged by name where the
+// directory does not exist yet: a child called ..keys is inside it, a sibling is not.
+func TestATwoDotNameIsInsideItsDirectory(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "absent", "collection")
+
+	if !inside(filepath.Join(dir, "..keys"), dir) {
+		t.Errorf("%s/..keys is not inside it", dir)
+	}
+
+	if inside(filepath.Join(dir, "..", "..keys"), dir) {
+		t.Errorf("a sibling of %s is inside it", dir)
+	}
+
+	if !inside(dir, dir) {
+		t.Errorf("%s is not inside itself", dir)
+	}
+}
+
+// A KEY DIRECTORY THAT IS A LINK NAMES NOTHING BENEATH IT for a hand-back, though
+// what it leads to holds a real retired keys' directory.
+func TestAHandBackNamesNothingThroughALinkedKeyDirectory(t *testing.T) {
+	t.Parallel()
+
+	identity := t.TempDir()
+	elsewhere := filepath.Join(identity, "elsewhere")
+
+	if err := os.MkdirAll(filepath.Join(elsewhere, sealing.RetiredName), 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.Symlink(elsewhere, sealing.Dir(identity)); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if dirs, files := SealingKeyArtefacts(identity, nil); len(dirs)+len(files) != 0 {
+		t.Errorf("a linked key directory named %v %v; want nothing", dirs, files)
+	}
+}
+
+// A RING UNDER THE STORE IDENTITY BACKEND HOLDS NO KEY: a key file left behind under
+// the identity directory is never sealed under once the identity lives in a store.
+func TestARingUnderTheStoreIdentityBackendHoldsNoKey(t *testing.T) {
+	t.Parallel()
+
+	const deployment = "0123456789abcdef0123456789abcdef"
+
+	identity := t.TempDir()
+	id := strings.Repeat("a", 32)
+
+	k, err := sealing.NewKey()
+	if err != nil {
+		t.Fatalf("NewKey: %v", err)
+	}
+
+	if err := sealing.Install(durablefile.Installer{}, sealing.Dir(identity), deployment, id, k); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+
+	cfg := &config.Config{Server: &config.ServerConfig{IdentityDir: identity,
+		Identity: &config.IdentityConfig{Backend: config.IdentitySSM}}}
+
+	ring := SealingRing(t.Context(), cfg, deployment, nil)
+
+	if _, err := ring.Key(id); !errors.Is(err, ErrSealingKeysNotHere) {
+		t.Errorf("a key under the store identity backend: %v, want ErrSealingKeysNotHere", err)
 	}
 }
