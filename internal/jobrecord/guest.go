@@ -86,10 +86,12 @@ func readGuest(ctx context.Context, a *alloc.Allocator, leaseID string) (*Guest,
 // never an empty report: each says why there is nothing to show.
 func JudgeGuest(row alloc.RecordedGuestReport) *Guest { return judgeGuest(row, guestreport.Decode) }
 
-// JudgeGuestHead is JudgeGuest from the report's head alone (guestreport.DecodeHead):
-// the same verdict, which reads only the head, and a Report holding the head and
-// its samples, with no process samples, steps or tests. What reads a job's samples
-// for many jobs reads them here, never the whole report each time (#1016).
+// JudgeGuestHead is JudgeGuest from the report's head alone (guestreport.DecodeHead),
+// and a Report holding the head and its samples, with no process samples, steps or
+// tests. Its verdict is JudgeGuest's, which reads only the head, for every report
+// but one whose only fault lies after its samples: that DecodeHead reads, so this
+// judges it on its head where JudgeGuest calls it undecodable. What reads a job's
+// samples for many jobs reads them here, never the whole report each time (#1016).
 func JudgeGuestHead(row alloc.RecordedGuestReport) *Guest {
 	return judgeGuest(row, guestreport.DecodeHead)
 }

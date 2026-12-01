@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"compress/flate"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 // headOf is what DecodeHead should read of r: r without what follows its samples.
@@ -45,6 +47,15 @@ func reportsForHead(tb testing.TB) map[string]Report {
 	escaped := merge(batchesThrough(3))
 	escaped.AgentVersion = "v<0>&  é"
 
+	// THE LARGEST HEAD THE ENCODER WRITES: every gap the report keeps, and the
+	// longest agent version, escaped to six bytes a character.
+	var gapped []Batch
+	for seq := uint64(1); seq <= 2*MaxReportGaps+1; seq += 2 {
+		b := batchAt(seq)
+		b.AgentVersion = strings.Repeat("<", MaxNameBytes)
+		gapped = append(gapped, b)
+	}
+
 	return map[string]Report{
 		"gaps":          merge(append(batchesThrough(4), batchAt(7), batchAt(9))),
 		"busy":          merge(busyBatches(30)),
@@ -52,6 +63,7 @@ func reportsForHead(tb testing.TB) map[string]Report {
 		"no samples":    noSamples,
 		"head only":     headOnly,
 		"escaped agent": escaped,
+		"largest head":  merge(gapped),
 	}
 }
 
@@ -309,41 +321,63 @@ func TestDecodeHeadRefusesWhatDecodeRefusesInTheHead(t *testing.T) {
 	}
 }
 
-// oneByte hands its reader's bytes over one at a time, so a rune is split across
-// every read it can be.
-type oneByte struct{ r io.Reader }
-
-func (o oneByte) Read(p []byte) (int, error) { return o.r.Read(p[:min(len(p), 1)]) }
-
 // A RUNE SPLIT ACROSS TWO READS IS ONE RUNE, and a stream that ends inside one, or
-// holds a byte that begins none, is not UTF-8.
+// holds a byte that begins none, is not UTF-8; what is handed over before the fault
+// is the stream up to it, however the reads fall.
 func TestTheHeadsInflatedStreamIsUTF8AcrossReads(t *testing.T) {
 	t.Parallel()
 
+	// most is the most a reader may hand over before the fault: the bytes before it,
+	// and the start of a rune only a later read shows unfinished.
 	for _, c := range []struct {
 		in   string
-		want error
+		most int
 	}{
-		{"héllo ☃ \U0001F600", nil},
-		{"h\xffllo", ErrInvalidUTF8},
-		{"ends inside a rune \xe2\x98", ErrInvalidUTF8},
+		{"h\xe2\x98\x83llo", -1},
+		{"h\xffllo", 1},
+		{"\xe2\x98\x83\xffxx", 3},
+		{"\xe2\x98\x83\xe2\x98x\xff", 5},
+		{"\xf0\x9f\x98\x80\xc3", 5},
+		{"ends inside a rune \xe2\x98", len("ends inside a rune \xe2\x98")},
 	} {
-		in := &checkedInflate{r: oneByte{strings.NewReader(c.in)}, limit: 1 << 10}
+		for _, size := range []int{1, 2, 3, 7} {
+			for _, eofWithData := range []bool{false, true} {
+				var r io.Reader = chunked{strings.NewReader(c.in), size}
+				if eofWithData {
+					r = iotest.DataErrReader(r)
+				}
+				in := &checkedInflate{r: r, limit: 1 << 10}
 
-		got, err := io.ReadAll(in)
-		switch {
-		case c.want == nil && (err != nil || string(got) != c.in):
-			t.Errorf("%q read back %q, %v", c.in, got, err)
-		case c.want != nil && !errors.Is(err, c.want):
-			t.Errorf("%q read with %v, want %v", c.in, err, c.want)
+				got, err := io.ReadAll(in)
+				where := fmt.Sprintf("%q in reads of %d (EOF with data %t)", c.in, size, eofWithData)
+				switch {
+				case c.most < 0 && (err != nil || string(got) != c.in):
+					t.Errorf("%s read back %q, %v", where, got, err)
+				case c.most >= 0 && !errors.Is(err, ErrInvalidUTF8):
+					t.Errorf("%s read with %v, want ErrInvalidUTF8", where, err)
+				case c.most >= 0 && (!strings.HasPrefix(c.in, string(got)) || len(got) > c.most):
+					t.Errorf("%s handed over %q, want a prefix of at most %d bytes", where, got, c.most)
+				case in.read != len(got):
+					t.Errorf("%s counted %d bytes read and handed over %d", where, in.read, len(got))
+				}
+			}
 		}
 	}
 
 	in := &checkedInflate{r: strings.NewReader(strings.Repeat("x", 11)), limit: 10}
-	if _, err := io.ReadAll(in); !errors.Is(err, ErrTooLarge) {
-		t.Errorf("a stream past its limit read with %v, want ErrTooLarge", err)
+	if got, err := io.ReadAll(in); !errors.Is(err, ErrTooLarge) || len(got) != 10 {
+		t.Errorf("a stream past its limit handed over %d bytes and read with %v, want 10 and ErrTooLarge", len(got),
+			err)
 	}
 }
+
+// chunked hands its reader's bytes over at most size at a time.
+type chunked struct {
+	r    io.Reader
+	size int
+}
+
+func (c chunked) Read(p []byte) (int, error) { return c.r.Read(p[:min(len(p), c.size)]) }
 
 // FuzzDecodeHeadAgreesWithDecode holds DecodeHead to Decode: what Decode accepts,
 // DecodeHead accepts and reads the same head from, and what DecodeHead refuses
@@ -411,6 +445,31 @@ func FuzzDecodeHeadAgreesWithDecode(f *testing.F) {
 			t.Fatalf("the head's reader read %+v, Decode's head is %+v", fast, headOf(whole))
 		}
 	})
+}
+
+// THE HEAD'S BUDGET LOSES NO BYTE: a reader that reads exactly maxHeadPrefix while
+// recording, and then stops recording, reads on from the next byte.
+func TestTheHeadsBudgetLosesNoByte(t *testing.T) {
+	t.Parallel()
+
+	stream := append(bytes.Repeat([]byte("a"), maxHeadPrefix), "rest"...)
+	in := &checkedInflate{r: bytes.NewReader(stream), limit: MaxReportInflatedBytes, record: true}
+
+	head := make([]byte, 0, maxHeadPrefix)
+	buf := make([]byte, 2*maxHeadPrefix)
+	for len(head) < maxHeadPrefix {
+		n, err := in.Read(buf)
+		if err != nil {
+			t.Fatalf("reading the head: %v after %d bytes", err, len(head))
+		}
+		head = append(head, buf[:n]...)
+	}
+
+	in.record = false
+	rest, err := io.ReadAll(in)
+	if err != nil || string(rest) != "rest" || len(head) != maxHeadPrefix {
+		t.Errorf("after a head of %d bytes the rest read %q (%v), want \"rest\"", len(head), rest, err)
+	}
 }
 
 // THE HEAD'S READER READS NO MORE THAN maxHeadPrefix BEFORE THE SAMPLES, so a head

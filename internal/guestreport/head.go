@@ -76,9 +76,10 @@ func readHead(data []byte) (Report, error) {
 }
 
 // maxHeadPrefix is how much of the stream the head's reader reads before the
-// samples: more than the encoder writes for the head (MaxReportGaps gaps are under
-// 4 KiB) and the decoder's read-ahead past it, so a head past it is refused before
-// any field of it is decoded into anything, and handed to Decode.
+// samples: more than the encoder writes for the head (MaxReportGaps gaps and the
+// longest agent version come to under 5 KiB) and the decoder's read-ahead past it.
+// No more than this of a head is buffered or decoded; a head that runs past it is
+// refused, and handed to Decode.
 const maxHeadPrefix = 64 << 10
 
 // headField is one field of a Report's head: its JSON name and its index.
@@ -582,7 +583,9 @@ func foldsTo(key string, names []string) bool {
 }
 
 // checkedInflate is the inflated stream as far as it is read: refused past limit,
-// and refused at the first byte that is not UTF-8, as Decode refuses the whole.
+// and refused where it stops being UTF-8, as Decode refuses the whole. The start
+// of a rune a read leaves unfinished is handed over and judged with the next read,
+// so the bytes handed over before a fault may end in up to three of one.
 type checkedInflate struct {
 	r     io.Reader
 	limit int
@@ -602,12 +605,29 @@ func (c *checkedInflate) Read(p []byte) (int, error) {
 		return 0, c.err
 	}
 
+	// THE HEAD'S BUDGET IS ASKED OF THE INFLATER, not cut from what it handed over:
+	// a read that ran past it would lose bytes a reader done with the head still
+	// wants.
+	if c.record {
+		room := maxHeadPrefix - c.read
+		if room <= 0 {
+			c.err = refuse(ErrTooLarge, "")
+
+			return 0, c.err
+		}
+
+		if len(p) > room {
+			p = p[:room]
+		}
+	}
+
 	n, err := c.r.Read(p)
 
 	// A FAULT IS RAISED AT ITS BYTE, NOT AT THE READ THAT HOLDS IT: the bytes before
 	// it are handed over and the fault comes with the next read, so a reader that
 	// stops short of it, as the head's reader stops at the end of the samples, never
-	// meets it.
+	// meets it. Nothing past a fault is handed over but the start of a rune it
+	// leaves unfinished, which no reader here takes for JSON's punctuation.
 	good := n
 
 	var fault error
