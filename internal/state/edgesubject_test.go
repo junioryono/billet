@@ -23,9 +23,9 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	// workspace_token_refusal, 96, workspace_destroy_proofs, 95, workspace_secrets, 94,
 	// workspace_suspends, and 93
 	// itself), and must be taught any migration after those.
-	if newestMigration != edgeGitHubLinksVersion+5 {
+	if newestMigration != edgeGitHubLinksVersion+6 {
 		t.Fatalf("the newest migration is %d, not %d which this test rewinds across; teach it the migrations "+
-			"after", newestMigration, edgeGitHubLinksVersion+5)
+			"after", newestMigration, edgeGitHubLinksVersion+6)
 	}
 
 	dir := t.TempDir()
@@ -36,7 +36,7 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range slices.Concat(undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks) {
+		for _, stmt := range slices.Concat(undoApplications, undoWorkspaceTokenRefusal, undoWorkspaceDestroyProofs, undoWorkspaceSecrets, undoWorkspaceSuspends, undoEdgeGitHubLinks) {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}

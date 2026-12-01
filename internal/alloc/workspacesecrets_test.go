@@ -263,7 +263,7 @@ func TestADeclarationIsRefusedWhereTheRulesRefuseIt(t *testing.T) {
 		"everything and a list": {Scope: orgScope, Target: env, Name: "X", Policy: PolicyAll,
 			Repositories: []SecretRepository{otherRepo}},
 		"a reference without a source": {Scope: repoScope, Target: env, Name: "X", Source: SecretFromReference,
-			Reference: "op://vault/item/field"},
+			Reference: opReference("field")},
 		"billet's value with a reference": {Scope: repoScope, Target: env, Name: "X", Reference: "op://v/i/f"},
 		"a repository named twice": {Scope: ownerScope, Target: env, Name: "X",
 			Repositories: []SecretRepository{thisRepository, thisRepository}},
@@ -338,8 +338,7 @@ func TestAReferencesValueIsNotWritten(t *testing.T) {
 	a, _ := newWorkspaceAllocator(t)
 	ring, _, _ := keyed(t, a)
 
-	s := declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv, Name: "API_KEY",
-		Source: SecretFromReference, SourceID: "source-1", Reference: "op://vault/item/credential"})
+	s := reference(t, a, registerSource(t, a, ring, repoScope, "vault"), "API_KEY")
 
 	if err := a.PutSecretValue(t.Context(), sealNext(t, a, ring, s, "v"), "test"); !errors.Is(err,
 		ErrSecretRefused) {

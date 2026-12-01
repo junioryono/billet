@@ -7,9 +7,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"text/tabwriter"
+
+	"golang.org/x/term"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
@@ -68,9 +71,14 @@ func dispatchSecrets(ctx context.Context, env cli.Env, args []string) error {
 		return accessSecret(ctx, env, args[1:])
 	case "audit":
 		return auditSecrets(ctx, env, args[1:])
+	case "source":
+		return sourceCommand(ctx, env, args[1:])
+	case "sync":
+		return syncSource(ctx, env, args[1:])
 	}
 
-	return errors.New("unknown workspaces secrets command; try ls, show, declare, set, remove, access or audit")
+	return errors.New("unknown workspaces secrets command; try ls, show, declare, set, remove, access, audit, " +
+		"source or sync")
 }
 
 // ErrOrganisationScope is a declaration at an organisation's scope, which nothing the
@@ -236,6 +244,10 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 	file := fs.String("file", "", "the path the value becomes: in the checkout (api/.env) or under ~/.billet/secrets/")
 	confirm := fs.Bool("confirm", false, "confirm a path a tool executes or reads on entry (.envrc, a Makefile, a "+
 		"hook directory)")
+	source := fs.String("source", "", "a source of the same scope the value is read from (`source ls`); billet "+
+		"holds the value when omitted")
+	reference := fs.String("reference", "", "with --source, what the value is read from there: "+
+		"op://<vault id>/<item id>/<field>, or op://<vault id>/<item id> for a document")
 	by := fs.String("by", "", "who is asking, recorded in the audit record")
 
 	var repos repositoriesFlag
@@ -262,9 +274,24 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 		target, name = workspacesecret.TargetFile, *file
 	}
 
+	// A SOURCE IS NAMED BY ITS ID, held to that shape before the ledger is opened: what
+	// was given may be a credential pasted in its place. A flag given empty is still
+	// given, and never read as billet's own value.
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+
+	switch {
+	case given["source"] != given["reference"] || (given["reference"] && *reference == ""):
+		return errors.New("usage: billet workspaces secrets declare: --source and --reference come together, " +
+			"the reference not empty")
+	case given["source"] && !isSecretID(*source):
+		return errors.New("usage: billet workspaces secrets declare: --source is a source's id, 32 lowercase " +
+			"hexadecimal digits (`billet workspaces secrets source ls`)")
+	}
+
 	if (*envName == "") == (*file == "") {
-		return errors.New("usage: billet workspaces secrets declare --scope S (--env NAME | --file PATH) [--repo " +
-			"ID:OWNER/NAME ...] [--confirm] [--by NAME]")
+		return errors.New("usage: billet workspaces secrets declare --scope S (--env NAME | --file PATH) [--source " +
+			"ID --reference REF] [--repo ID:OWNER/NAME ...] [--confirm] [--by NAME]")
 	}
 
 	a, _, closeDB, err := app.OpenOperator(ctx, *cfgPath)
@@ -273,10 +300,33 @@ func declareSecret(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	s, err := a.DeclareSecret(ctx, alloc.DeclareSecretRequest{
+	req := alloc.DeclareSecretRequest{
 		Scope: scope, ScopeName: *scopeName, Target: target, Name: name, Confirmed: *confirm,
 		Policy: alloc.PolicySelected, Repositories: repos, By: operatorName(*by),
-	})
+	}
+
+	if given["source"] {
+		req.SourceID, req.Reference = *source, *reference
+
+		s, err := app.DeclareSecretReference(ctx, a, req)
+		if errors.Is(err, alloc.ErrSourceNotFound) {
+			// WHATEVER SPELLING GAVE IT, the source's id is never quoted back, not even
+			// to a caller that unwraps: the error keeps only what it is.
+			return fmt.Errorf("no standing source has that id: %w", alloc.ErrSourceNotFound)
+		}
+
+		if err != nil {
+			return withoutID(err, *source)
+		}
+
+		fmt.Fprintf(env.Stdout, "Declared %s %s at %s as secret %s, read from source %s, recorded as made by %s, "+
+			"unproved by GitHub. It has no value until `billet workspaces secrets sync %s`.\n", s.Target, s.Name,
+			s.Scope, s.ID, s.SourceID, s.DeclaredBy, s.SourceID)
+
+		return nil
+	}
+
+	s, err := a.DeclareSecret(ctx, req)
 	if err != nil {
 		return err
 	}
@@ -363,33 +413,62 @@ func valueFor(target workspacesecret.TargetKind, raw []byte) []byte {
 	return bytes.TrimSuffix(raw, []byte("\n"))
 }
 
-// readSecretValue reads a value from a regular file, or from standard input, never
-// from an argument. The caller clears what it answers.
+// ErrTypedSecret is a value or a token on standard input when standard input is a
+// terminal, where typing or pasting it would show it on the screen and in whatever
+// records the session.
+var ErrTypedSecret = errors.New("a value or a token is never typed at a terminal, where it would be shown: " +
+	"give it in a file, or on standard input from a pipe")
+
+// isTerminal reports whether f is a terminal.
+var isTerminal = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+
+// readSecretValue reads a value from a regular file, or from standard input when it
+// is not a terminal, never from an argument. The caller clears what it answers.
+//
+// NOTHING GIVEN IS QUOTED BACK: a credential pasted where the file's name belongs
+// would be the name, and every error opening or reading a file names it.
 func readSecretValue(env cli.Env, path string) ([]byte, error) {
 	r := env.Stdin
 
 	if path != "" {
 		f, _, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
 		if err != nil {
-			return nil, fmt.Errorf("open %s: %w", path, err)
+			return nil, fileError("the file given could not be opened as a regular file", err)
 		}
 		defer func() { _ = f.Close() }()
 
 		r = f
+	} else if f, ok := r.(*os.File); ok && isTerminal(f) {
+		return nil, ErrTypedSecret
 	}
 
 	if r == nil {
-		return nil, errors.New("no value: give --from-file, or the value on standard input")
+		return nil, errors.New("no value: give it in a file, or on standard input")
 	}
 
 	b, err := io.ReadAll(io.LimitReader(r, maxSecretInput))
 	if err != nil {
 		clear(b)
 
-		return nil, fmt.Errorf("read the value: %w", err)
+		return nil, fileError("the value could not be read", err)
 	}
 
 	return b, nil
+}
+
+// fileError is words for a file that could not be opened or read, keeping only
+// whether it was absent or refused: the error a file's operations answer carries
+// its name, and the name may be a credential pasted in its place, so no part of it
+// is kept, not even for a caller that unwraps.
+func fileError(words string, err error) error {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%s: %w", words, os.ErrNotExist)
+	case errors.Is(err, os.ErrPermission):
+		return fmt.Errorf("%s: %w", words, os.ErrPermission)
+	}
+
+	return errors.New(words)
 }
 
 func removeSecret(ctx context.Context, env cli.Env, args []string) error {
@@ -551,7 +630,10 @@ type unquoted struct {
 }
 
 func (u *unquoted) Error() string { return u.words }
-func (u *unquoted) Unwrap() error { return u.err }
+
+// Is answers for what the error wraps, which is not unwrapped: errors.As would
+// otherwise reach an error still quoting what was typed.
+func (u *unquoted) Is(target error) bool { return errors.Is(u.err, target) }
 
 // oneSecretID is a command's one declaration id, before or among its flags.
 func oneSecretID(fs *flag.FlagSet, args []string, usage string) (string, error) {

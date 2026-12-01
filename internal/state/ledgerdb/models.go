@@ -443,6 +443,25 @@ type WorkspaceSecretEvent struct {
 	Detail      string
 }
 
+type WorkspaceSecretSource struct {
+	ID           string
+	ScopeKind    string
+	ScopeID      string
+	Kind         string
+	Name         string
+	DataKeyID    string
+	SealedToken  string
+	TokenVersion int64
+	Revision     int64
+	SyncState    string
+	SyncReason   string
+	SyncedAt     string
+	CreatedBy    string
+	CreatedAt    string
+	RemovedBy    string
+	RemovedAt    string
+}
+
 type WorkspaceView struct {
 	ID           string
 	WorkspaceID  string

@@ -395,3 +395,25 @@ func TestTheRulesHoldAtTheirEdges(t *testing.T) {
 		t.Errorf("an empty value someone made: %v", err)
 	}
 }
+
+// A TOKEN'S FIELDS SHARE NO NAME WITH A VALUE'S, so neither is ever sealed for the
+// other's place, whatever its id and version.
+func TestATokensSealedFieldsShareNoNameWithAValues(t *testing.T) {
+	t.Parallel()
+
+	value := map[string]bool{}
+	for _, f := range workspacesecret.SealedFields("s", workspacesecret.TargetEnv, "N", 1) {
+		value[f.Name] = true
+	}
+
+	token := workspacesecret.SourceTokenFields("s", 1)
+	if len(token) != 2 || token[0].Value != "s" || token[1].Value != "1" {
+		t.Fatalf("a token is sealed for %+v, want its source and its version", token)
+	}
+
+	for _, f := range token {
+		if value[f.Name] {
+			t.Errorf("a token's field %q is also a value's", f.Name)
+		}
+	}
+}

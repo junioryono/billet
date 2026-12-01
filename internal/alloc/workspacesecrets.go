@@ -88,6 +88,10 @@ const (
 	SecretEventRemove   SecretEventKind = "remove"
 	SecretEventAccess   SecretEventKind = "access"
 	SecretEventRefuse   SecretEventKind = "refuse"
+	// SecretEventSource is a source registered or removed; SecretEventSync a sync's
+	// end, read whole or stale.
+	SecretEventSource SecretEventKind = "source"
+	SecretEventSync   SecretEventKind = "sync"
 )
 
 // SecretRepository is one repository an access list names, by GitHub's id, with the
@@ -182,6 +186,14 @@ func (a *Allocator) DeclareSecret(ctx context.Context, req DeclareSecretRequest)
 	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 		now := ts(a.now())
+
+		// A REFERENCE NAMES A STANDING SOURCE OF ITS OWN SCOPE: a repository's admin
+		// cannot point a reference at a token another scope registered.
+		if req.Source == SecretFromReference {
+			if err := sourceOfScopeTx(ctx, q, req.SourceID, req.Scope); err != nil {
+				return err
+			}
+		}
 
 		existing, err := q.FindWorkspaceSecret(ctx, ledgerdb.FindWorkspaceSecretParams{
 			ScopeKind: string(req.Scope.Kind), ScopeID: req.Scope.ID(), TargetKind: string(req.Target), Name: req.Name,
@@ -517,6 +529,24 @@ func (a *Allocator) RemovedSecret(ctx context.Context, id, by string) (Workspace
 
 		if err := q.DeleteWorkspaceSecretRepositories(ctx, s.ID); err != nil {
 			return fmt.Errorf("alloc: forget %s's repositories: %w", s.Name, err)
+		}
+
+		// A SOURCE'S DECLARATIONS CHANGED: a sync that read it with this one is not
+		// recorded.
+		// A REFERENCE WHOSE SOURCE IS GONE IS STILL REMOVED: removal is an explicit act
+		// nothing may refuse, and a source no longer standing has no sync to move.
+		if s.Source == SecretFromReference {
+			src, err := readStandingSourceTx(ctx, q, s.SourceID)
+
+			switch {
+			case errors.Is(err, ErrSourceNotFound):
+			case err != nil:
+				return err
+			default:
+				if err := bumpSourceTx(ctx, q, src); err != nil {
+					return err
+				}
+			}
 		}
 
 		if err := a.recordSecretEventTx(ctx, q, secretEvent{Kind: SecretEventRemove, Scope: s.Scope, SecretID: s.ID,
