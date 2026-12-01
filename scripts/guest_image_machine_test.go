@@ -906,17 +906,17 @@ func TestTheGateRefusesAnImageOfAnotherMachine(t *testing.T) {
 		"the runner's":              {guest: "aarch64", elf: arm, image: arm, manifest: "aarch64", edit: rewriteBinary("home/runner/runner/bin/Runner.Listener", x86), failed: "1", says: "Runner.Listener has e_machine 62"},
 		"a binary that is gone": {guest: "x86_64", elf: x86, image: x86, manifest: "x86_64", edit: func(t *testing.T, root string) {
 			t.Helper()
-			removeAll(t, filepath.Join(root, "opt", "billet", "bin", "billet"))
+			removeAll(t, filepath.Join(root, "usr", "libexec", "billet", "billet"))
 		}, failed: "1", says: "/usr/libexec/billet/billet is not a file in the image"},
 		"a script, not a binary": {guest: "x86_64", elf: x86, image: x86, manifest: "x86_64", edit: func(t *testing.T, root string) {
 			t.Helper()
-			writeFile(t, filepath.Join(root, "opt", "billet", "bin", "billet"), "#!/bin/sh\n# long enough to have an offset 18\nexit 0\n", 0o755)
+			writeFile(t, filepath.Join(root, "usr", "libexec", "billet", "billet"), "#!/bin/sh\n# long enough to have an offset 18\nexit 0\n", 0o755)
 		}, failed: "1", says: "/usr/libexec/billet/billet is not a 64-bit little-endian ELF"},
 		// TOO SHORT FOR OFFSET 18, which od cannot skip to, and with no manifest named: a
 		// read that failed names the file, and the gate goes on to the next one.
 		"a file too short to say": {guest: "x86_64", elf: x86, image: x86, edit: func(t *testing.T, root string) {
 			t.Helper()
-			writeFile(t, filepath.Join(root, "opt", "billet", "bin", "billet"), "#!/bin/sh\n", 0o755)
+			writeFile(t, filepath.Join(root, "usr", "libexec", "billet", "billet"), "#!/bin/sh\n", 0o755)
 		}, failed: "1", says: "could not read /usr/libexec/billet/billet"},
 		// THE RIGHT TWO BYTES AT OFFSET 18 IN WHAT IS NO BINARY: only the header says so.
 		"the machine's bytes in no ELF": {guest: "x86_64", elf: x86, image: x86, manifest: "x86_64", edit: func(t *testing.T, root string) {

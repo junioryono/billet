@@ -2240,6 +2240,11 @@ fi
 # DESCRIPTOR 3. Defaulted variables, so a test executes the blocks that use them
 # against fixtures.
 GUEST_BILLET="${GUEST_BILLET:-/usr/libexec/billet/billet}"
+# THE SAME PROGRAM BY THE NAME A JOB SEES IT UNDER, for what the job's own account
+# runs: the link in /opt/billet/bin, which the container hook mounts at that same
+# path in a job's container, so GOCACHEPROG names a program there too. Root never
+# runs billet by this name; /opt is every account's.
+JOB_BILLET="${JOB_BILLET:-/opt/billet/bin/billet}"
 EXEC_ENV="${EXEC_ENV:-/usr/local/bin/billet-exec-env}"
 
 # THE GUEST MONITOR, `billet guest monitor`, only when the node asks for it with
@@ -3038,7 +3043,7 @@ fi
 if [ -n "$guest_go" ]; then
 	# THE ONLY WAY OUT IS GOCACHEPROG= (EMPTY) IN A WORKFLOW: the go command
 	# prefers GOCACHEPROG to GOCACHE, so setting GOCACHE alone changes nothing.
-	runner_env+=("GOCACHEPROG=$GUEST_BILLET cache gocacheprog")
+	runner_env+=("GOCACHEPROG=$JOB_BILLET cache gocacheprog")
 	# TEST RESULTS ARE SHARED ONLY WHEN THE TIER SAYS SO. Without it every go
 	# test runs; GOFLAGS applies -count=1 to the commands that know it and no
 	# other.

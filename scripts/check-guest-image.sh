@@ -541,7 +541,7 @@ check_browser_engine() {
 	# be added after the gate read it; and none of them is a link the gate would follow
 	# on the host.
 	local -a guarded=("$unit" "$root/etc/systemd/system" "$root/etc/systemd" "$root/etc" "$root"
-		"$root/usr/libexec/billet/billet" "$root/usr/libexec/billet" "$root/usr/libexec" "$root/usr")
+		"$root/usr/libexec/billet/billet" "$root/usr/libexec/billet" "$root/usr/libexec")
 	for d in "$root/usr/local/lib/systemd/system" "$root/usr/local/lib/systemd" "$root/usr/local/lib" \
 		"$root/usr/local" "$root/usr/lib/systemd/system" "$root/usr/lib/systemd" "$root/usr/lib" "$root/usr"; do
 		{ [ -e "$d" ] || [ -L "$d" ]; } && guarded+=("$d")
@@ -1697,7 +1697,7 @@ if [ -x "$GUEST_BILLET" ] && [ -s "$GUEST_BILLET" ] && [ ! -L "$GUEST_BILLET" ] 
 		"$MNT/usr/libexec/billet/bazel-credential-helper" &&
 	[ "$(readlink "$MNT/opt/billet/bin/billet")" = /usr/libexec/billet/billet ] &&
 	[ "$(readlink "$MNT/opt/billet/bin/bazel-credential-helper")" = /usr/libexec/billet/bazel-credential-helper ] &&
-	grep -Fq 'runner_env+=("GOCACHEPROG=$GUEST_BILLET cache gocacheprog")' "$AGENT" &&
+	grep -Fq 'runner_env+=("GOCACHEPROG=$JOB_BILLET cache gocacheprog")' "$AGENT" &&
 	grep -Fq 'build --credential_helper=' "$AGENT" &&
 	grep -Fq 'helper = $GUEST_BILLET cache git-credential' "$AGENT"; then
 	pass "billet is in the guest for the go, bazel and git caches"

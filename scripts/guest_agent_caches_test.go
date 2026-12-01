@@ -4,10 +4,38 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 )
+
+// GOCACHEPROG NAMES A PROGRAM INSIDE A JOB'S CONTAINER TOO: the container hook mounts
+// billet at one path and copies GOCACHEPROG in unchanged, so the agent's default for
+// what a job runs is that path, and the build links it to the binary root runs.
+func TestTheGoCacheProgramIsThePathTheContainerHookMounts(t *testing.T) {
+	t.Parallel()
+
+	hook, err := os.ReadFile(filepath.Join("..", "internal", "guestassets", "container-hook.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounted := regexp.MustCompile(`(?m)^const BILLET = '([^']+)';$`).FindSubmatch(hook)
+	if mounted == nil {
+		t.Fatal("container-hook.js names no BILLET it mounts")
+	}
+
+	build := readScriptFile(t, "build-guest-image.sh")
+	for _, want := range []string{
+		`JOB_BILLET="${JOB_BILLET:-` + string(mounted[1]) + `}"`,
+		`runner_env+=("GOCACHEPROG=$JOB_BILLET cache gocacheprog")`,
+		`ln -sfn /usr/libexec/billet/billet "$rootfs` + string(mounted[1]) + `"`,
+	} {
+		if !strings.Contains(build, want) {
+			t.Errorf("build-guest-image.sh does not say %s", want)
+		}
+	}
+}
 
 // THE AGENT'S BUILD-CACHE BLOCK IS RUN HERE, not grepped for. What a job gets is
 // its environment and the system bazelrc, and both are decided by this block from
@@ -21,7 +49,9 @@ func TestTheAgentConfiguresOnlyTheBuildCachesTheNodeOffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	const endpoint = "http://172.31.0.1:7718"
-	helper := billet + " cache gocacheprog"
+	// WHAT THE JOB RUNS, BY THE NAME A JOB SEES: never the root-run path.
+	jobBillet := filepath.Join(t.TempDir(), "job-billet")
+	helper := jobBillet + " cache gocacheprog"
 
 	for _, tc := range []struct {
 		name        string
@@ -91,6 +121,7 @@ func TestTheAgentConfiguresOnlyTheBuildCachesTheNodeOffers(t *testing.T) {
 				"cache_token=" + shellQuote(tc.token),
 				"guest_caches=" + shellQuote(tc.caches),
 				"GUEST_BILLET=" + shellQuote(tc.binary),
+				"JOB_BILLET=" + shellQuote(jobBillet),
 				"BAZELRC_FILE=" + shellQuote(bazelrc),
 				"GITCONFIG_FILE=" + shellQuote(gitconfig),
 				"runner_env=()",

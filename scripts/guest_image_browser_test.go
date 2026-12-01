@@ -234,8 +234,10 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 	}
 
 	// /opt AS GITHUB'S TEMPLATE LEAVES IT, every account's (`chmod -R 777 /opt`): the
-	// program the unit runs as root is reached through none of it.
+	// program the unit runs as root is reached through none of it, and the link a job
+	// finds it by there is the build's.
 	if failed, out := runBrowserCheck(t, browserRoot{unit: built, passwd: browserAccount,
+		links: map[string]string{"opt/billet/bin/billet": "/usr/libexec/billet/billet"},
 		modes: map[string]os.FileMode{"opt": 0o777, "opt/billet/bin": 0o777}}); failed {
 		t.Fatalf("an image whose /opt every account may write failed the gate:\n%s", out)
 	}
