@@ -220,3 +220,5 @@ d340aa161466 ADR-029 (#541): a tier can now ask for a re-run, on GitHub's proof 
 a62b8641abb2 #978 made the App key one per App rather than per target (a target sharing another's App reads its holder's parameter and file); billet-identity-and-ca's github-app reference states it.
 a9129e0fe04f #978 added `app:` to a targets entry; billet-config's blocks table states the targets row with it.
 d38275055b4b #978 made the archive carry one key per App and leave a target sharing another's App unlisted; billet-backup-restore's archive reference states it.
+87dcff7d6439 The guest's billet moved to /usr/libexec/billet, root's alone, because GitHub's template makes /opt every account's; the sentence now names the new path.
+a550c70db81a The guest's billet moved to /usr/libexec/billet, root's alone, because GitHub's template makes /opt every account's; the sentence now names the new path and links from /opt/billet/bin.

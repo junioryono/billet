@@ -387,7 +387,7 @@ func TestTheJobCompletedHookIsBoundedSilentAndNeverFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const installed = "/opt/billet/bin/billet"
+	const installed = "/usr/libexec/billet/billet"
 	if strings.Count(string(raw), installed) != 1 {
 		t.Fatalf("the hook names %s %d times; this test replaces it once", installed,
 			strings.Count(string(raw), installed))

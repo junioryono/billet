@@ -134,7 +134,7 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 	}
 
 	// THE PROGRAM THE UNIT RUNS, as the build installs it, unless the case says otherwise.
-	bin := filepath.Join(root, "opt", "billet", "bin", "billet")
+	bin := filepath.Join(root, "usr", "libexec", "billet", "billet")
 	if err := os.MkdirAll(filepath.Dir(bin), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -231,6 +231,13 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 
 	if failed, out := runBrowserCheck(t, browserRoot{unit: built, passwd: browserAccount}); failed {
 		t.Fatalf("the unit the build writes, with its account, failed the gate:\n%s", out)
+	}
+
+	// /opt AS GITHUB'S TEMPLATE LEAVES IT, every account's (`chmod -R 777 /opt`): the
+	// program the unit runs as root is reached through none of it.
+	if failed, out := runBrowserCheck(t, browserRoot{unit: built, passwd: browserAccount,
+		modes: map[string]os.FileMode{"opt": 0o777, "opt/billet/bin": 0o777}}); failed {
+		t.Fatalf("an image whose /opt every account may write failed the gate:\n%s", out)
 	}
 
 	// LINKS THAT LEAD TO NOTHING OF THE ENGINE'S, read where they lead in the image,
@@ -331,7 +338,7 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		"a udev rule that wants it": {unit: built, passwd: browserAccount,
 			files: map[string]string{"etc/udev/rules.d/99-x.rules": `ACTION=="add", ENV{SYSTEMD_WANTS}+="billet-guest-browser.service"` + "\n"}},
 		"another unit running the engine": {unit: built, passwd: browserAccount,
-			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/opt/billet/bin/billet guest browser serve\n" +
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/usr/libexec/billet/billet guest browser serve\n" +
 				"[Install]\nWantedBy=multi-user.target\n"}},
 		"a unit run as another account, spaced": {unit: strings.Replace(built, "[Service]\n", "[Service]\nUser = nobody\n", 1),
 			passwd: browserAccount},
@@ -346,8 +353,8 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		"a chain of links to a unit that wants it": {unit: built, passwd: browserAccount,
 			files: map[string]string{"opt/units/x.service": "[Unit]\nWants=billet-guest-browser.service\n"},
 			links: map[string]string{"etc/systemd/system/x.service": "/opt/link.service", "opt/link.service": "/opt/units/x.service"}},
-		"its command outside [Service]": {unit: strings.Replace(built, "ExecStart=/opt/billet/bin/billet guest browser serve\n", "", 1) +
-			"[Unit]\nExecStart=/opt/billet/bin/billet guest browser serve\n", passwd: browserAccount},
+		"its command outside [Service]": {unit: strings.Replace(built, "ExecStart=/usr/libexec/billet/billet guest browser serve\n", "", 1) +
+			"[Unit]\nExecStart=/usr/libexec/billet/billet guest browser serve\n", passwd: browserAccount},
 		"a line continued": {unit: strings.Replace(built, "[Service]\n", "[Service]\nEnvironment=A=1 \\\n", 1),
 			passwd: browserAccount},
 		"a local udev rule that wants it": {unit: built, passwd: browserAccount,
@@ -361,10 +368,10 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 			files: map[string]string{"opt/units/x.service": "[Unit]\nWants=billet-guest-browser.service\n"},
 			links: map[string]string{"etc/systemd/system/x.service": "../../../../../../opt/units/x.service"}},
 		"the engine run by a quoted command": {unit: built, passwd: browserAccount,
-			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/opt/billet/bin/billet \"guest\" \"browser\" serve\n"}},
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/usr/libexec/billet/billet \"guest\" \"browser\" serve\n"}},
 		"the engine run by a continued command": {unit: built, passwd: browserAccount,
-			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/opt/billet/bin/billet guest \\\n  browser serve\n"}},
-		"a unit with a bind mount": {unit: strings.Replace(built, "[Service]\n", "[Service]\nBindReadOnlyPaths=/tmp/x:/opt/billet/bin/billet\n", 1),
+			files: map[string]string{"etc/systemd/system/x.service": "[Service]\nExecStart=/usr/libexec/billet/billet guest \\\n  browser serve\n"}},
+		"a unit with a bind mount": {unit: strings.Replace(built, "[Service]\n", "[Service]\nBindReadOnlyPaths=/tmp/x:/usr/libexec/billet/billet\n", 1),
 			passwd: browserAccount},
 		"a section systemd does not know": {unit: strings.Replace(built, "[Service]\n", "[Serv ice]\n", 1), passwd: browserAccount},
 		"an ordering line whose backslash is followed by a space": {unit: built, passwd: browserAccount,
@@ -385,6 +392,8 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		"a key given twice": {unit: strings.Replace(built, "Type=exec\n", "Type=exec\nType=exec\n", 1),
 			passwd: browserAccount},
 		"a program another account may write": {unit: built, passwd: browserAccount, binMode: 0o775},
+		"a program in a directory another account may write": {unit: built, passwd: browserAccount,
+			modes: map[string]os.FileMode{"usr/libexec/billet": 0o777}},
 		"a link inside a linked directory": {unit: built, passwd: browserAccount,
 			files: map[string]string{"opt/units/x.service": "[Unit]\nWants=billet-guest-browser.service\n"},
 			links: map[string]string{"etc/systemd/system/extra": "/opt/linked",

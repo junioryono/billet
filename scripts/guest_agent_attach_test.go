@@ -188,7 +188,7 @@ func TestTheImageInstallsTheTerminalServer(t *testing.T) {
 	}
 
 	for _, want := range []string{
-		"ExecStart=/opt/billet/bin/billet guest attach-serve",
+		"ExecStart=/usr/libexec/billet/billet guest attach-serve",
 		"/etc/systemd/system/billet-guest-attach.service",
 		"internal/guestassets/job-started-hook.sh",
 		"/etc/systemd/system/billet-guest-attach-workspace.service",
@@ -221,4 +221,4 @@ func TestTheImageInstallsTheTerminalServer(t *testing.T) {
 }
 
 // workspaceAttachExec is a workspace's terminal unit's ExecStart, as the build writes it.
-const workspaceAttachExec = "ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout"
+const workspaceAttachExec = "ExecStart=/usr/libexec/billet/billet guest attach-serve --dir /run/billet/checkout"

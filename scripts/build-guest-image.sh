@@ -382,19 +382,27 @@ install_guest_billet() {
 		echo "  build caches need billet inside the guest" >&2
 		exit 1
 	fi
-	install -d -m 0755 "$rootfs/opt/billet/bin"
+	# UNDER /usr/libexec, ROOT'S ALONE, because root runs it: the agent, the terminal
+	# and the browser engine. GitHub's template makes /opt writable by every account
+	# (`chmod -R 777 /opt`, configure-system.sh), so a binary reached through /opt
+	# could be swapped by any job for the next thing root runs. /opt/billet/bin keeps
+	# links to it, for a job's PATH and for the container hook's mount, which
+	# follows a link to what it names.
+	install -d -m 0755 "$rootfs/usr/libexec/billet" "$rootfs/opt/billet/bin"
 	CGO_ENABLED=0 GOOS=linux GOARCH="$GUEST_GOARCH" GOFLAGS=-mod=readonly \
 		GOPATH="$WORK/go" GOCACHE="$WORK/go-build" \
-		"$go" -C "$SCRIPT_DIR/.." build -trimpath -o "$rootfs/opt/billet/bin/billet" ./cmd/billet
-	chmod 0755 "$rootfs/opt/billet/bin/billet"
+		"$go" -C "$SCRIPT_DIR/.." build -trimpath -o "$rootfs/usr/libexec/billet/billet" ./cmd/billet
+	chmod 0755 "$rootfs/usr/libexec/billet/billet"
 	# The image redistributes billet, so it carries billet's notices too: the
 	# binary embeds them (`billet version --notices`) and this is the same file.
 	install -m 0644 "$SCRIPT_DIR/../internal/notices/THIRD_PARTY_NOTICES" \
 		"$rootfs/opt/billet/THIRD_PARTY_NOTICES"
-	install -m 0755 /dev/stdin "$rootfs/opt/billet/bin/bazel-credential-helper" <<'HELPER'
+	install -m 0755 /dev/stdin "$rootfs/usr/libexec/billet/bazel-credential-helper" <<'HELPER'
 #!/bin/sh
-exec /opt/billet/bin/billet cache credential-helper "$@"
+exec /usr/libexec/billet/billet cache credential-helper "$@"
 HELPER
+	ln -sfn /usr/libexec/billet/billet "$rootfs/opt/billet/bin/billet"
+	ln -sfn /usr/libexec/billet/bazel-credential-helper "$rootfs/opt/billet/bin/bazel-credential-helper"
 	install_cache_sudoers "$rootfs"
 	echo "guest billet: built with go $newest"
 }
@@ -1686,7 +1694,7 @@ if [ "$hold_read" -ne 0 ] && [ "$hold_read" -ne 3 ]; then
 fi
 if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 	log "holding for a capture; nothing of a lease is read until this guest is released"
-	if ! "${GUEST_BILLET:-/opt/billet/bin/billet}" guest hold; then
+	if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest hold; then
 		log "the hold ended without a release, so this guest runs nothing"
 		exit 1
 	fi
@@ -1940,7 +1948,7 @@ receive_deliveries() {
 # guest that asked for its browser without one.
 start_browser_engine() {
 	local guest_browser guest_browser_read
-	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ]; then
+	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ]; then
 		while :; do
 			guest_browser_read=0
 			guest_browser=$(fetch guest-browser 2>/dev/null) || guest_browser_read=$?
@@ -1957,7 +1965,7 @@ start_browser_engine() {
 			# had it since. The engine starts either way: a path that could not be taken is
 			# one its own check refuses Chrome on, which it answers as no Chrome, so its node
 			# ends the fork rather than waiting on an engine that never listens.
-			if ! "${GUEST_BILLET:-/opt/billet/bin/billet}" guest browser harden; then
+			if ! "${GUEST_BILLET:-/usr/libexec/billet/billet}" guest browser harden; then
 				log "Chrome's path could not be taken, so the browser engine will run no Chrome"
 			fi
 			if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
@@ -1978,7 +1986,7 @@ start_browser_engine() {
 # is said and passed over: the checkout must still mount, and the owner can set the two
 # keys by hand.
 configure_git() {
-	local billet=${GUEST_BILLET:-/opt/billet/bin/billet}
+	local billet=${GUEST_BILLET:-/usr/libexec/billet/billet}
 	if [ ! -x "$billet" ]; then
 		log "billet is not in this guest, so git is not told to ask it for the repository's token"
 		return 0
@@ -2044,7 +2052,7 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# serves no terminal, and never before a golden's capture, which is no workspace.
 	# --no-block, because nothing here waits on it; the node finds out by asking.
 	# A READ THAT GOT NO ANSWER IS ASKED AGAIN after a fresh token, as the browser's is.
-	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ] && [ -n "$workspace_checkout" ]; then
+	if [ -x "${GUEST_BILLET:-/usr/libexec/billet/billet}" ] && [ -n "$workspace_checkout" ]; then
 		while :; do
 			guest_attach_read=0
 			guest_attach=$(fetch guest-attach 2>/dev/null) || guest_attach_read=$?
@@ -2231,7 +2239,7 @@ fi
 # BILLET IN THE GUEST AND THE HELPER THAT LAUNCHES WITH AN ENVIRONMENT FROM
 # DESCRIPTOR 3. Defaulted variables, so a test executes the blocks that use them
 # against fixtures.
-GUEST_BILLET="${GUEST_BILLET:-/opt/billet/bin/billet}"
+GUEST_BILLET="${GUEST_BILLET:-/usr/libexec/billet/billet}"
 EXEC_ENV="${EXEC_ENV:-/usr/local/bin/billet-exec-env}"
 
 # THE GUEST MONITOR, `billet guest monitor`, only when the node asks for it with
@@ -3259,7 +3267,7 @@ Description=billet: serve a terminal in this job's VM over vsock
 
 [Service]
 Type=exec
-ExecStart=/opt/billet/bin/billet guest attach-serve
+ExecStart=/usr/libexec/billet/billet guest attach-serve
 Restart=no
 StandardOutput=journal
 StandardError=journal
@@ -3274,7 +3282,7 @@ Description=billet: serve a terminal in this workspace's VM over vsock
 
 [Service]
 Type=exec
-ExecStart=/opt/billet/bin/billet guest attach-serve --dir /run/billet/checkout
+ExecStart=/usr/libexec/billet/billet guest attach-serve --dir /run/billet/checkout
 Restart=on-failure
 StandardOutput=journal
 StandardError=journal
@@ -3294,7 +3302,7 @@ Description=billet: run the browser engine in this guest over vsock
 
 [Service]
 Type=exec
-ExecStart=/opt/billet/bin/billet guest browser serve
+ExecStart=/usr/libexec/billet/billet guest browser serve
 Restart=no
 StandardOutput=journal
 StandardError=journal
