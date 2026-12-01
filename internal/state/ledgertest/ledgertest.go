@@ -102,12 +102,18 @@ func DirOneBehind(tb testing.TB) string {
 	tb.Helper()
 
 	dir := tb.TempDir()
+	SeedOneBehind(tb, dir)
+
+	return dir
+}
+
+// SeedOneBehind is Seed with DirOneBehind's ledger, for a dir the test made.
+func SeedOneBehind(tb testing.TB, dir string) {
+	tb.Helper()
 
 	if err := seedFrom(tb, dir, &behind, state.LatestSchemaVersion()-1); err != nil {
 		tb.Fatalf("ledgertest: %v", err)
 	}
-
-	return dir
 }
 
 func seed(tb testing.TB, dir string) error {

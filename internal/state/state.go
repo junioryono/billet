@@ -294,9 +294,6 @@ func (m openMode) budget() time.Duration {
 	return startupTimeout
 }
 
-// through is the newest migration this open applies, zero meaning all of them.
-func (m openMode) through() int { return m.schemaThrough }
-
 // records reports whether a handle opened in this mode is the one that moves the
 // release watermark forward, which it does in ClaimController and never at open.
 //
@@ -493,7 +490,7 @@ func openDir(
 		runningRelease:    mode.release,
 		recordsRelease:    mode.records(),
 		startupBudget:     mode.budget(),
-		schemaThrough:     mode.through(),
+		schemaThrough:     mode.schemaThrough,
 		fencedCh:          make(chan struct{}),
 	}
 
@@ -763,12 +760,13 @@ func WithStartupBudget(d time.Duration) OpenOption {
 // leaves is the schema a binary one or more migrations older would have made,
 // for a test's throwaway ledger and nothing else.
 //
-// A TEST OF WHAT AN OPEN MIGRATED NEEDS A LEDGER BEHIND THE BINARY, and the only
-// other way to get one is to migrate it from empty, the whole set inside the
-// production startup budget, which a loaded race run missed (#1130). Only
-// internal/state/ledgertest may pass it, which
-// TestOnlyTheTestLedgerMigratesShortOfTheSchema holds, so no billet process can
-// leave a production ledger behind the binary serving it.
+// A TEST OF WHAT AN OPEN MIGRATED NEEDS A LEDGER BEHIND THE BINARY, and outside
+// this package the only other way to get one is to migrate it from empty, the
+// whole set inside the production startup budget, which a loaded race run
+// missed (#1130). Of the non-test files, only internal/state/ledgertest may
+// pass it, which TestOnlyTheTestLedgerMigratesShortOfTheSchema holds, so no
+// billet process can leave a production ledger behind the binary serving it.
+// An open with it still verifies the checksum of every migration it finds.
 func WithSchemaThrough(version int) OpenOption {
 	return func(m *openMode) { m.schemaThrough = version }
 }
@@ -2100,12 +2098,6 @@ func (db *DB) migrate(ctx context.Context) (*SchemaMoved, error) {
 		}
 
 		for _, m := range db.backend.timeline().migrations {
-			// The timeline is in version order, so nothing after this one is
-			// applied either. See WithSchemaThrough.
-			if db.schemaThrough > 0 && m.Version > db.schemaThrough {
-				break
-			}
-
 			if rec, ok := seen[m.Version]; ok {
 				if rec.checksum != m.checksum() {
 					return fmt.Errorf(
@@ -2114,6 +2106,14 @@ func (db *DB) migrate(ctx context.Context) (*SchemaMoved, error) {
 						m.Version, m.Name)
 				}
 				continue
+			}
+
+			// AFTER THE CHECKSUM, so a bounded open still verifies what is already
+			// applied; the timeline is in version order, so nothing after the first
+			// unapplied version past the bound is applied either. See
+			// WithSchemaThrough.
+			if db.schemaThrough > 0 && m.Version > db.schemaThrough {
+				break
 			}
 			// THE ONE PLACE THIS PACKAGE STILL EXECUTES SQL IT DID NOT NAME, and it
 			// cannot be otherwise: these are the published statement bytes, read from

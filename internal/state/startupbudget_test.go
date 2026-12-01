@@ -118,7 +118,7 @@ func WithSchemaThrough(version int) OpenOption {
 	return func(m *openMode) { m.schemaThrough = version }
 }
 
-func openDir() { db := &DB{schemaThrough: mode.through()} }
+func openDir() { db := &DB{schemaThrough: mode.schemaThrough} }
 `)
 
 	if writes := fieldWrites(t, map[string][]byte{budgetDeclaration: permitted}, throughField); len(writes) != 0 {
@@ -139,8 +139,22 @@ func openDir() { db := &DB{schemaThrough: mode.through()} }
 		"a handle literal in openDir": "package state\n\nfunc openDir() { _ = &DB{schemaThrough: 3} }\n",
 		"the budget's method":         "package state\n\nfunc openDir() { _ = &DB{schemaThrough: mode.budget()} }\n",
 		"an increment":                "package state\n\nfunc grow(db *DB) { db.schemaThrough++ }\n",
+		"another field of the mode":   "package state\n\nfunc openDir() { _ = &DB{schemaThrough: mode.startupBudget} }\n",
+		"the field's address":         "package state\n\nfunc open(m *openMode) { p := &m.schemaThrough; *p = 3 }\n",
+		"a parenthesised increment":   "package state\n\nfunc grow(m *openMode) { (m.schemaThrough)++ }\n",
+		"a parenthesised address":     "package state\n\nfunc open(m *openMode) { p := &(m.schemaThrough); *p = 3 }\n",
+		"a range target":              "package state\n\nfunc open(m *openMode) { for _, m.schemaThrough = range []int{3} {} }\n",
+		"an unkeyed mode literal":     "package state\n\nfunc open(m *openMode) { *m = openMode{false, 3} }\n",
+		"an unkeyed handle literal":   "package state\n\nfunc open() { _ = &DB{nil, 3} }\n",
+		"an alias of the mode":        "package state\n\ntype mode2 = openMode\n",
+		"a package-level option": "package state\n\n" +
+			"var Behind OpenOption = func(m *openMode) { m.schemaThrough = 3 }\n",
 		"an element of a slice literal": "package state\n\ntype openMode struct {\n\tadmin bool\n\tschemaThrough int\n}\n\n" +
 			"func open(m *openMode) { *m = []openMode{{false, 3}}[0] }\n",
+		"a converted shadow struct": "package state\n\ntype shadow struct {\n\tadmin bool\n\tschemaThrough int\n}\n\n" +
+			"func open(m *openMode) { *m = openMode(shadow{false, 3}) }\n",
+		"a converted anonymous struct": "package state\n\n" +
+			"func open(m *openMode) { *m = openMode(struct {\n\tadmin bool\n\tschemaThrough int\n}{false, 3}) }\n",
 		"the option's assignment, elsewhere": "package state\n\n" +
 			"func WithStartupBudget(d time.Duration) OpenOption { return func(m *openMode) { m.schemaThrough = 3 } }\n",
 	} {
@@ -322,15 +336,26 @@ var budgetTypes = []string{"openMode", "DB"}
 
 // guardedField is a field of openMode and DB that one test-only option sets:
 // the option whose body may assign it, and the openMode method openDir's handle
-// literal may take it from.
+// literal may take it from, or, with no method, the mode's own field of that
+// name.
 type guardedField struct {
 	field, option, modeMethod string
 }
 
 var (
 	budgetField  = guardedField{field: "startupBudget", option: "WithStartupBudget", modeMethod: "budget"}
-	throughField = guardedField{field: "schemaThrough", option: "WithSchemaThrough", modeMethod: "through"}
+	throughField = guardedField{field: "schemaThrough", option: "WithSchemaThrough"}
 )
+
+// fromMode reports whether expr is what openDir's handle literal may set g's
+// field from.
+func (g guardedField) fromMode(expr ast.Expr) bool {
+	if g.modeMethod == "" {
+		return isSelector(expr, "mode", g.field)
+	}
+
+	return isMethodCall(expr, "mode", g.modeMethod)
+}
 
 // startupBudgetWrites is fieldWrites for the startup budget.
 func startupBudgetWrites(t *testing.T, sources map[string][]byte) []string {
@@ -373,6 +398,7 @@ func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []stri
 	// literal with that many elements and no type of its own is refused, since an
 	// element of a slice literal names no type at all.
 	widths := budgetTypeWidths(files)
+	own := budgetStructs(files)
 
 	for _, file := range files {
 		for _, decl := range file.Decls {
@@ -404,8 +430,7 @@ func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []stri
 					}
 				case *ast.KeyValueExpr:
 					key, ok := node.Key.(*ast.Ident)
-					if ok && key.Name == g.field &&
-						(within != "openDir" || !isMethodCall(node.Value, "mode", g.modeMethod)) {
+					if ok && key.Name == g.field && (within != "openDir" || !g.fromMode(node.Value)) {
 						write(node)
 					}
 				case *ast.CompositeLit:
@@ -431,6 +456,14 @@ func fieldWrites(t *testing.T, sources map[string][]byte, g guardedField) []stri
 					}
 				case *ast.TypeSpec:
 					if id, ok := node.Type.(*ast.Ident); ok && slices.Contains(budgetTypes, id.Name) {
+						write(node)
+					}
+				case *ast.StructType:
+					// ANOTHER STRUCT DECLARING THE FIELD, named or anonymous, is
+					// how an unkeyed literal of a type the rules above cannot name
+					// converts into the mode or the handle: a conversion needs the
+					// field names to match.
+					if !own[node] && declaresField(node, g.field) {
 						write(node)
 					}
 				}
@@ -478,6 +511,42 @@ func budgetTypeWidths(files []*ast.File) []int {
 	}
 
 	return widths
+}
+
+// budgetStructs is the struct type of each budget type's own declaration in
+// files.
+func budgetStructs(files []*ast.File) map[*ast.StructType]bool {
+	own := map[*ast.StructType]bool{}
+
+	for _, file := range files {
+		ast.Inspect(file, func(n ast.Node) bool {
+			spec, ok := n.(*ast.TypeSpec)
+			if !ok || !slices.Contains(budgetTypes, spec.Name.Name) {
+				return true
+			}
+
+			if st, ok := spec.Type.(*ast.StructType); ok {
+				own[st] = true
+			}
+
+			return true
+		})
+	}
+
+	return own
+}
+
+// declaresField reports whether st has a field named name.
+func declaresField(st *ast.StructType, name string) bool {
+	for _, field := range st.Fields.List {
+		for _, id := range field.Names {
+			if id.Name == name {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 // isMethodCall reports whether expr is recv.name() with no arguments.

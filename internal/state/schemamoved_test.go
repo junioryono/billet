@@ -321,6 +321,46 @@ func TestAnOpenThroughAVersionStopsThere(t *testing.T) {
 	}
 }
 
+// AND A BOUNDED OPEN STILL VERIFIES WHAT IT FINDS: a ledger past the bound whose
+// newest migration was recorded with other SQL is refused, as an open without
+// the bound refuses it.
+func TestAnOpenThroughAVersionVerifiesWhatIsPastIt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	latest := LatestSchemaVersion()
+
+	db, err := Open(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE schema_migrations SET checksum = 'edited' WHERE version = ?`,
+			latest)
+
+		return err
+	}); err != nil {
+		t.Fatalf("record migration %d with other SQL: %v", latest, err)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	bounded, err := Open(t.Context(), dir, WithSchemaThrough(latest-1))
+	if err == nil {
+		_ = bounded.Close()
+
+		t.Fatalf("an open through %d accepted a ledger whose migration %d was recorded with other SQL",
+			latest-1, latest)
+	}
+
+	if !strings.Contains(err.Error(), "applied with different SQL") {
+		t.Fatalf("the bounded open's refusal = %v, want the checksum's", err)
+	}
+}
+
 // rewoundLedger is a SQLite ledger in a fresh directory, migrated and then one
 // version behind this binary.
 func rewoundLedger(t *testing.T) string {
