@@ -1274,6 +1274,23 @@ func TestAProgramAnotherAccountCouldReplaceIsRefused(t *testing.T) {
 	if ok, err := executable(link, owner); ok || err == nil {
 		t.Error("a program reached by a link through a directory any account may write was taken")
 	}
+
+	// A PROGRAM ANOTHER ACCOUNT OWNS, which its owner may change: only root can give one.
+	if os.Getuid() != 0 {
+		return
+	}
+
+	if err := os.Chmod(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chown(program, browserAccountID, browserAccountID); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := executable(program, owner); ok || err == nil {
+		t.Error("a program another account owns was taken")
+	}
 }
 
 // A CLEAN EXIT WHOSE WATCH WAS LOST IS STILL A CLEAN EXIT: the wait on Chrome's own handle
