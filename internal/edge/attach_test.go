@@ -28,12 +28,14 @@ type fakeAttach struct {
 	refused *api.Refusal
 	recheck *api.Refusal
 	hang    chan struct{}
-	opened  int
-	ended   int
-	aborted int
-	guest   net.Conn
-	life    context.Context
-	move    context.CancelFunc
+	// endAtOpen ends the terminal's binding as it is handed over.
+	endAtOpen bool
+	opened    int
+	ended     int
+	aborted   int
+	guest     net.Conn
+	life      context.Context
+	move      context.CancelFunc
 }
 
 func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment, *api.Refusal) {
@@ -51,6 +53,10 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 
 	life, move := context.WithCancel(context.Background())
 	f.life, f.move = life, move
+
+	if f.endAtOpen {
+		move()
+	}
 
 	return &Attachment{Stream: near, Life: life, End: func() {
 		f.mu.Lock()
@@ -200,6 +206,14 @@ func TestAnAttachIsRefusedBeforeItIsUpgraded(t *testing.T) {
 			ar.source.refused = &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict,
 				Message: "the workspace is not running"}
 		}, status: http.StatusConflict, code: api.CodeConflict},
+		"a binding that ended as the terminal opened": {prepare: func(ar *attachRig) {
+			ar.source.endAtOpen = true
+		}, status: http.StatusConflict, code: api.CodeConflict},
+		"a binding that ended, and a ledger that could not tell": {prepare: func(ar *attachRig) {
+			ar.source.endAtOpen = true
+			ar.source.recheck = &api.Refusal{Status: http.StatusServiceUnavailable, Code: api.CodeUnavailable,
+				Message: "the ledger could not be read"}
+		}, status: http.StatusServiceUnavailable, code: api.CodeUnavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -219,7 +233,16 @@ func TestAnAttachIsRefusedBeforeItIsUpgraded(t *testing.T) {
 				t.Errorf("%s: refused %d %q, want %d %q", name, status, code, tc.status, tc.code)
 			}
 
-			if opened, _ := ar.source.counts(); opened != 0 && name != "the source's refusal" {
+			opened, _ := ar.source.counts()
+
+			switch {
+			case strings.HasPrefix(name, "a binding"):
+				// OPENED, AND ABORTED AT THE HANDOVER.
+				if opened != 1 || ar.source.abortedCount() != 1 {
+					t.Errorf("%s: %d terminals opened, %d aborted, want one of each", name, opened,
+						ar.source.abortedCount())
+				}
+			case opened != 0 && name != "the source's refusal":
 				t.Errorf("%s: a terminal was opened for a refused attach", name)
 			}
 		})
@@ -420,9 +443,14 @@ func TestAnAttachEndsWithTheCodeThatSaysWhy(t *testing.T) {
 
 			// ABORTED FOR EVERY CAUSE BUT THE SHELL'S EXIT, so no input queued at the node reaches
 			// a guest whose terminal ended for its authority or its compute.
-			if aborted := ar.source.abortedCount(); (aborted == 1) == (tc.code == websocket.CloseNormal) {
-				t.Errorf("%s: the terminal was aborted %d times; it is aborted for any cause but the exit", name,
-					aborted)
+			wantAborted := 1
+			if tc.code == websocket.CloseNormal {
+				wantAborted = 0
+			}
+
+			if aborted := ar.source.abortedCount(); aborted != wantAborted {
+				t.Errorf("%s: the terminal was aborted %d times, want %d: once for any cause but the exit", name,
+					aborted, wantAborted)
 			}
 
 			// LET GO, ONCE: the binding ended, and the guest's end of the terminal reads its close.

@@ -183,6 +183,19 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 	case att.Life.Err() != nil:
 		att.Abort()
 
+		// WHY THE BINDING ENDED, as the source answers it within its bound: a ledger that
+		// could not tell is 503, a workspace that stopped 409, and moved otherwise.
+		why, cancel := context.WithTimeout(r.Context(), s.attaches.recheckWait)
+		refused := s.opts.Attach.Recheck(why, grant, id)
+
+		cancel()
+
+		if refused != nil {
+			api.WriteError(w, refused.Status, refused.Code, refused.Message)
+
+			return
+		}
+
 		api.WriteError(w, http.StatusConflict, api.CodeConflict, "the workspace moved while its terminal opened; try again")
 
 		return
@@ -305,11 +318,21 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 				return
 			}
 
+			// AN EXIT ENDS THE STREAM AT ONCE, so the closer's bound starts now, and its
+			// write has the same bound: a client that stopped reading holds nothing past it.
 			if f.Kind == relay.KindExit {
 				end.set(func(e *attachEnd) { e.exited = true })
+				cancel()
+
+				last, stop := context.WithTimeout(wire, websocket.CloseWait())
+				_ = conn.WriteMessage(last, msg.Bytes()) //nolint:errcheck // the close that follows says how it ended
+
+				stop()
+
+				return
 			}
 
-			if err := conn.WriteMessage(wire, msg.Bytes()); err != nil || f.Kind == relay.KindExit {
+			if err := conn.WriteMessage(wire, msg.Bytes()); err != nil {
 				return
 			}
 		}
@@ -447,8 +470,9 @@ func (s *Server) recheckAttach(ctx context.Context, g *webauth.Grant, session we
 
 	select {
 	case a := <-got:
-		// AN ANSWER AT THE BOUND IS NOT ONE WITHIN IT: both may be ready at once.
-		if check.Err() != nil && !a.moved && !a.ended {
+		// AN ANSWER AT THE BOUND IS NOT ONE WITHIN IT, whatever it says: both may be ready
+		// at once, and the bound's own cancellation may not have run yet.
+		if deadline, _ := check.Deadline(); check.Err() != nil || !time.Now().Before(deadline) {
 			return false, true
 		}
 

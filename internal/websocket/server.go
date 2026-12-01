@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ws "github.com/coder/websocket"
@@ -24,7 +25,9 @@ const MessageLimit = 64<<10 + 5
 
 // closeWait bounds a close's handshake: a peer that does not answer it has its
 // connection closed under it. A variable so a test may shorten it.
-var closeWait = 5 * time.Second
+var closeWait atomic.Int64 // a time.Duration; a test shortens it while another's close reads it
+
+func init() { closeWait.Store(int64(5 * time.Second)) }
 
 // ErrText is a text message, which no billet stream carries.
 var ErrText = errors.New("websocket: a text message, where billet's streams carry only binary ones")
@@ -186,7 +189,7 @@ func (c *Conn) Close(code int, reason string) {
 		_ = c.conn.Close(ws.StatusCode(code), reason)
 	}()
 
-	wait := time.NewTimer(closeWait)
+	wait := time.NewTimer(CloseWait())
 	defer wait.Stop()
 
 	select {
@@ -211,4 +214,4 @@ func (c *Conn) Close(code int, reason string) {
 
 // CloseWait is how long a close's handshake may take before the connection is closed
 // under it.
-func CloseWait() time.Duration { return closeWait }
+func CloseWait() time.Duration { return time.Duration(closeWait.Load()) }

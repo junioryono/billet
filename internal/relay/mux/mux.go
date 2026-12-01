@@ -1292,9 +1292,12 @@ func (st *Stream) end(err error) {
 		}
 	}
 
-	// WHAT THIS SIDE CLOSED IT WILL NOT READ; what a peer sent before its reset is
-	// still read, up to the end of the stream.
-	if errors.Is(err, ErrStreamClosed) {
+	// WHAT THIS SIDE CLOSED IT WILL NOT READ, nor what a peer sent before it reset the
+	// stream as lost or cancelled, which is an abort: input queued for a guest whose
+	// terminal ended for its authority is never delivered. What a peer sent before a
+	// normal reset is still read, up to the end of the stream.
+	if reset, ok := errors.AsType[*ResetError](err); (ok && reset.Code != ResetNormal) ||
+		errors.Is(err, ErrStreamClosed) {
 		st.buf, st.off = nil, 0
 	}
 

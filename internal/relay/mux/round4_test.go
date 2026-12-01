@@ -503,3 +503,33 @@ func TestTheControlQueueFollowsTheStreamLimit(t *testing.T) {
 		t.Errorf("a session holding up to %d streams queues %d control frames, want %d", 4*DefaultMaxStreams, got, want)
 	}
 }
+
+// A STREAM RESET AS LOST DELIVERS NOTHING IT HAD NOT DELIVERED: input queued for a guest
+// whose terminal was aborted never reaches it, where a normal reset still delivers what
+// came before it.
+func TestAStreamResetAsLostDeliversNothingQueued(t *testing.T) {
+	t.Parallel()
+
+	_, acceptor := pair(t, echoHandler)
+
+	for _, tc := range []struct {
+		end  error
+		want string
+	}{
+		{&ResetError{Code: ResetLost}, ""},
+		{&ResetError{Code: ResetCancelled}, ""},
+		{io.EOF, "queued keys"},
+	} {
+		st := newStream(acceptor, 1<<20)
+		if err := st.received([]byte("queued keys")); err != nil {
+			t.Fatal(err)
+		}
+
+		st.end(tc.end)
+
+		got, err := io.ReadAll(st)
+		if string(got) != tc.want {
+			t.Errorf("a stream ended by %v read %q (%v), want %q", tc.end, got, err, tc.want)
+		}
+	}
+}

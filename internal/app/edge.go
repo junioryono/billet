@@ -40,7 +40,10 @@ const (
 	edgeMaxHeaderBytes    = 64 << 10
 	edgeMaxConnections    = 1024
 	edgeShutdown          = 10 * time.Second
-	maxEdgeSecretBytes    = 4096
+	// edgeTerminalsClose bounds the wait for terminals to close once the edge stops: a
+	// close's own five seconds, and as long again for the guest's stream to end.
+	edgeTerminalsClose = 10 * time.Second
+	maxEdgeSecretBytes = 4096
 )
 
 // ServingEdge is the edge a controller serves: its address, or none when the
@@ -180,9 +183,14 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 			}
 
 			// THE TERMINALS TOO, which a shutdown does not wait for: the edge's life ends, so
-			// each is closed with 1001, and they are waited for within the same bound.
+			// each is closed with 1001, and they are waited for within a bound of their own,
+			// which a slow request's drain above cannot spend.
 			stop()
-			srv.WaitAttaches(shut)
+
+			closing, cancelClosing := context.WithTimeout(context.WithoutCancel(loop), edgeTerminalsClose)
+			defer cancelClosing()
+
+			srv.WaitAttaches(closing)
 		}()
 
 		if err := httpServer.Serve(limited); err != nil && !errors.Is(err, http.ErrServerClosed) {

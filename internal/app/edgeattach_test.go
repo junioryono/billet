@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeplane"
+	"github.com/junioryono/billet/internal/relay/mux"
 	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
@@ -40,6 +42,8 @@ func (p attachProver) ProveOwner(context.Context, workspace.Workspace, string) e
 type attachStreams struct {
 	err   error
 	opens []nodeapi.StreamOpen
+	// resets is each reset the streams it opened were ended with.
+	resets []byte
 }
 
 func (s *attachStreams) OpenNodeStream(_ context.Context, _ string, open nodeapi.StreamOpen,
@@ -52,7 +56,19 @@ func (s *attachStreams) OpenNodeStream(_ context.Context, _ string, open nodeapi
 
 	near, _ := net.Pipe()
 
-	return near, nil
+	return &resetRecorder{Conn: near, s: s}, nil
+}
+
+// resetRecorder is a relay stream that records the reset it is ended with.
+type resetRecorder struct {
+	net.Conn
+
+	s *attachStreams
+}
+
+func (r *resetRecorder) Reset(code byte) {
+	r.s.resets = append(r.s.resets, code)
+	_ = r.Close()
 }
 
 // anAttach is the attach source over user 1001's running workspace on its compute.
@@ -286,7 +302,7 @@ func TestAStopWhileATerminalOpensRefusesIt(t *testing.T) {
 	t.Parallel()
 
 	streams := &attachStreams{}
-	a, _ := anAttach(attachProver{}, streams)
+	a, bindings := anAttach(attachProver{}, streams)
 
 	running := aRunningPreviewWorkspace()
 	stopped := running
@@ -301,6 +317,19 @@ func TestAStopWhileATerminalOpensRefusesIt(t *testing.T) {
 
 	if len(streams.opens) != 1 {
 		t.Fatalf("the terminal was opened %d times", len(streams.opens))
+	}
+
+	// ABORTED, NOT CLOSED, and its binding let go.
+	if !bytes.Equal(streams.resets, []byte{mux.ResetLost}) {
+		t.Errorf("the refused terminal's stream was reset %v, want once as lost", streams.resets)
+	}
+
+	bindings.mu.Lock()
+	held := len(bindings.bound)
+	bindings.mu.Unlock()
+
+	if held != 0 {
+		t.Errorf("a refused terminal left %d bindings held", held)
 	}
 }
 

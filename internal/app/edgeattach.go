@@ -74,6 +74,9 @@ var (
 // waits for its answer as long as its context lives.
 const attachOpenWait = 30 * time.Second
 
+// attachWhyWait bounds the read that says why a terminal's binding ended while it opened.
+const attachWhyWait = 5 * time.Second
+
 // Open is a terminal of workspace id for g, once the API decided g may attach to it
 // and the owner is proved again.
 func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*edge.Attachment, *api.Refusal) {
@@ -129,22 +132,23 @@ func (e *edgeAttach) Open(ctx context.Context, g *webauth.Grant, id string) (*ed
 	abort := abortOf(stream)
 
 	// ONE THAT OPENED LATE, or across a stop the binding has not seen yet, is no
-	// terminal: the workspace is read again, and must still run on the compute it opened
-	// on.
-	switch {
-	case open.Err() != nil && life.Err() == nil:
-		abort()
-		end()
+	// terminal: the workspace is read again within the open's own bound, and must still
+	// run on the compute it opened on, with its binding standing and its bound unspent
+	// once the read has answered.
+	refused = e.stillOn(open, g, id, ws.CurrentCompute)
 
-		return nil, refuseAttachUnreached
+	switch {
 	case life.Err() != nil:
 		abort()
 		end()
 
 		return nil, e.whyMoved(ctx, g, id, ws.CurrentCompute)
-	}
+	case open.Err() != nil:
+		abort()
+		end()
 
-	if refused := e.stillOn(ctx, g, id, ws.CurrentCompute); refused != nil {
+		return nil, refuseAttachUnreached
+	case refused != nil:
 		abort()
 		end()
 
@@ -176,7 +180,10 @@ func (e *edgeAttach) stillOn(ctx context.Context, g *webauth.Grant, id, compute 
 // whyMoved is the refusal for an open whose binding ended: the ledger's own answer when it
 // has one (could-not-tell included), and moved otherwise.
 func (e *edgeAttach) whyMoved(ctx context.Context, g *webauth.Grant, id, compute string) *api.Refusal {
-	if refused := e.stillOn(ctx, g, id, compute); refused != nil {
+	why, cancel := context.WithTimeout(ctx, attachWhyWait)
+	defer cancel()
+
+	if refused := e.stillOn(why, g, id, compute); refused != nil {
 		return refused
 	}
 

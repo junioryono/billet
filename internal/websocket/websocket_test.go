@@ -176,8 +176,11 @@ func TestTheSubprotocolTakenIsBilletsSpelling(t *testing.T) {
 	t.Parallel()
 
 	accepted := make(chan error, 1)
+	handled := make(chan struct{})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handled)
+
 		conn, err := websocket.Accept(w, r, "billet.test")
 		accepted <- err
 
@@ -202,7 +205,18 @@ func TestTheSubprotocolTakenIsBilletsSpelling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+
+	// THE HANDLER ENDS BEFORE THE TEST DOES: the server stops tracking a hijacked
+	// connection, so its close is waited for here, once the connection is let go.
+	defer func() {
+		_ = resp.Body.Close()
+
+		select {
+		case <-handled:
+		case <-time.After(30 * time.Second):
+			t.Error("the handler never returned")
+		}
+	}()
 
 	select {
 	case err := <-accepted:
