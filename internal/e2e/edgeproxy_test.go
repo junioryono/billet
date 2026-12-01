@@ -229,17 +229,24 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 
 	// THE LINK: the page's form, GitHub's authorisation, and the callback back at
 	// the session that began it.
-	page := b.call(http.MethodGet, "/auth/link/github", through, nil, session)
-	form := regexp.MustCompile(`name="form_token" value="([^"]+)"`).FindSubmatch(page.Body)
-	if page.StatusCode != http.StatusOK || form == nil {
-		t.Fatalf("the link page: %d %s", page.StatusCode, page.Body)
+	// THE PAGE AS A BROWSER SUBMITS IT: its own form's action and token, posted
+	// with the Origin a browser writes under the page's referrer policy, which must
+	// let it send one at all.
+	page := b.call(http.MethodGet, "/auth/link/github?return=/", through, nil, session)
+	form := regexp.MustCompile(`<form method="post" action="([^"]+)">\s*<input type="hidden" name="form_token" ` +
+		`value="([^"]+)">`).FindSubmatch(page.Body)
+	if page.StatusCode != http.StatusOK || form == nil || page.Header.Get("Referrer-Policy") != "same-origin" {
+		t.Fatalf("the link page: %d, referrer policy %q, %s", page.StatusCode, page.Header.Get("Referrer-Policy"),
+			page.Body)
 	}
-	begin := b.call(http.MethodPost, "/auth/link/github", map[string]string{proxyHeader: ursula, "Origin": origin},
-		url.Values{"form_token": {string(form[1])}}, session)
+	action := strings.ReplaceAll(string(form[1]), "&amp;", "&")
+	begin := b.call(http.MethodPost, action, map[string]string{proxyHeader: ursula, "Origin": origin},
+		url.Values{"form_token": {string(form[2])}}, session)
 	location, err := url.Parse(begin.Header.Get("Location"))
 	if begin.StatusCode != http.StatusSeeOther || err != nil || !strings.HasPrefix(location.String(), gh.srv.URL) {
 		t.Fatalf("the link's start: %d %s %s", begin.StatusCode, begin.Header.Get("Location"), begin.Body)
 	}
+	gh.issuedFor(location.Query().Get("code_challenge"))
 	back := b.call(http.MethodGet, "/auth/github/callback?code=a-code&state="+
 		url.QueryEscape(location.Query().Get("state")), through, nil, session,
 		cookieNamed(begin, "__Host-billet-signin"))

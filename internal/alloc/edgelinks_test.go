@@ -2,6 +2,7 @@ package alloc
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -322,6 +323,78 @@ func TestAnExpiredSessionIsNeitherEndedNorCounted(t *testing.T) {
 	}
 	if s := sessionRow(t, a, sessionC); !s.EndedAt.IsZero() {
 		t.Errorf("the expired session = %+v; want it left as it was", s)
+	}
+}
+
+// THE SAME ACCOUNT RE-PROVED UNDER A NEW LOGIN renames it on every standing
+// session carrying its id, and supersedes none of them: GitHub keeps an id across
+// a rename, and no session goes on naming the person by a login they gave up.
+func TestARelinkUnderANewLoginRenamesTheSessionsCarryingIt(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	if err := a.CreateEdgeSession(t.Context(), issuerSessionFor(sessionA, accessIssuer, "s-1", now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "octocat", SessionID: sessionA}); err != nil {
+		t.Fatalf("LinkGitHub: %v", err)
+	}
+	if _, _, err := a.CreateLinkedEdgeSession(t.Context(), issuerSessionFor(sessionB, accessIssuer, "s-1", now)); err != nil {
+		t.Fatalf("CreateLinkedEdgeSession: %v", err)
+	}
+
+	superseded, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-1", GitHubID: 1001,
+		GitHubLogin: "mona", SessionID: sessionA})
+	if err != nil || superseded != 0 {
+		t.Fatalf("a relink of the same account = %d, %v; want nothing superseded", superseded, err)
+	}
+	for _, id := range []string{sessionA, sessionB} {
+		if s := sessionRow(t, a, id); !s.StandsAt(now) || s.LinkedID != 1001 || s.LinkedLogin != "mona" {
+			t.Errorf("session %s after the rename = %+v; want it standing, carrying 1001 as mona", id, s)
+		}
+	}
+}
+
+// A PROXY'S SESSIONS OF ONE PERSON ARE BOUNDED: such a sign-in costs a request,
+// so past MaxAssertionSessions standing the next is refused; another person's,
+// another kind of sign-in, and a slot an ended session gave back are not.
+func TestAProxysSessionsOfOnePersonAreBounded(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	a := quarantineFleet(t, &now)
+
+	byProxy := func(n int, subject string) NewEdgeSession {
+		s := issuerSessionFor(fmt.Sprintf("%032x", n), accessIssuer, subject, now)
+		s.ByAssertion = true
+
+		return s
+	}
+
+	for n := range MaxAssertionSessions {
+		if err := a.CreateEdgeSession(t.Context(), byProxy(n+1, "s-1")); err != nil {
+			t.Fatalf("session %d: %v", n+1, err)
+		}
+	}
+	if err := a.CreateEdgeSession(t.Context(), byProxy(100, "s-1")); !errors.Is(err, ErrTooManyEdgeSessions) {
+		t.Fatalf("one past the bound = %v; want ErrTooManyEdgeSessions", err)
+	}
+	if _, _, err := a.CreateLinkedEdgeSession(t.Context(), byProxy(101, "s-1")); !errors.Is(err,
+		ErrTooManyEdgeSessions) {
+		t.Errorf("one past the bound through the linked writer = %v; want ErrTooManyEdgeSessions", err)
+	}
+
+	if err := a.CreateEdgeSession(t.Context(), byProxy(102, "s-2")); err != nil {
+		t.Errorf("another person's: %v", err)
+	}
+	if err := a.CreateEdgeSession(t.Context(), issuerSessionFor(fmt.Sprintf("%032x", 103), accessIssuer, "s-1",
+		now)); err != nil {
+		t.Errorf("a sign-in of another kind: %v", err)
+	}
+	if ok, err := a.EndEdgeSession(t.Context(), fmt.Sprintf("%032x", 1), EdgeSignedOut, "s-1"); err != nil || !ok {
+		t.Fatalf("EndEdgeSession = %v, %v", ok, err)
+	}
+	if err := a.CreateEdgeSession(t.Context(), byProxy(104, "s-1")); err != nil {
+		t.Errorf("after one ended: %v", err)
 	}
 }
 

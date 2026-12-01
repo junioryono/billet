@@ -72,6 +72,10 @@ type NewLink struct {
 	SessionID string
 }
 
+// ErrTooManySessions is a person already holding as many sessions from a proxy's
+// assertion as one may.
+var ErrTooManySessions = errors.New("edge: this person holds as many sessions as one may")
+
 // ErrLinkedElsewhere is a GitHub account another subject of the issuer linked.
 var ErrLinkedElsewhere = errors.New("edge: that GitHub account is linked to another identity at this issuer")
 
@@ -222,7 +226,10 @@ type Server struct {
 
 	mu   sync.Mutex
 	live map[string]*live
-	sf   singleflight.Group
+	// linkGen counts the links this process has seen through, under mu: a request
+	// that read its session's row before one builds no grant from it.
+	linkGen uint64
+	sf      singleflight.Group
 
 	// authenticatedHook, nil outside a test, runs after each authentication of a
 	// request, where a test stages a grant ending before the request is served.

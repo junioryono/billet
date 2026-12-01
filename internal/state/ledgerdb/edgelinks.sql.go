@@ -9,6 +9,29 @@ import (
 	"context"
 )
 
+const countStandingAssertionSessionsOf = `-- name: CountStandingAssertionSessionsOf :one
+SELECT CAST(COUNT(*) AS BIGINT)
+  FROM edge_sessions
+ WHERE issuer = $1 AND subject = $2 AND by_assertion = 1 AND ended_at = ''
+   AND expires_at > CAST($3 AS TEXT)
+`
+
+type CountStandingAssertionSessionsOfParams struct {
+	Issuer  string
+	Subject string
+	Now     string
+}
+
+// How many sessions a proxy's assertion made for one subject of one issuer still
+// stand: a sign-in from a proxy's token costs nothing to repeat, so the ledger
+// bounds what one person's can hold.
+func (q *Queries) CountStandingAssertionSessionsOf(ctx context.Context, arg CountStandingAssertionSessionsOfParams) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countStandingAssertionSessionsOf, arg.Issuer, arg.Subject, arg.Now)
+	var column_1 int64
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const deleteEdgeGitHubLink = `-- name: DeleteEdgeGitHubLink :execrows
 DELETE FROM edge_github_links
  WHERE issuer = $1 AND subject = $2
@@ -217,6 +240,38 @@ func (q *Queries) ReadStandingIssuerSession(ctx context.Context, arg ReadStandin
 	var session_id string
 	err := row.Scan(&session_id)
 	return session_id, err
+}
+
+const renameEdgeSessionsLinkedTo = `-- name: RenameEdgeSessionsLinkedTo :execrows
+UPDATE edge_sessions
+   SET linked_login = CAST($1 AS TEXT)
+ WHERE issuer = $2 AND subject = $3 AND linked_id = CAST($4 AS BIGINT)
+   AND linked_login <> CAST($1 AS TEXT) AND ended_at = '' AND expires_at > CAST($5 AS TEXT)
+`
+
+type RenameEdgeSessionsLinkedToParams struct {
+	LinkedLogin string
+	Issuer      string
+	Subject     string
+	LinkedID    int64
+	Now         string
+}
+
+// Puts a re-proved account's current login on every standing session of the
+// subject that carries its id: GitHub logins can be renamed, the id cannot, and a
+// session must not go on naming the person by a login that is no longer theirs.
+func (q *Queries) RenameEdgeSessionsLinkedTo(ctx context.Context, arg RenameEdgeSessionsLinkedToParams) (int64, error) {
+	result, err := q.db.ExecContext(ctx, renameEdgeSessionsLinkedTo,
+		arg.LinkedLogin,
+		arg.Issuer,
+		arg.Subject,
+		arg.LinkedID,
+		arg.Now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 const setEdgeSessionLink = `-- name: SetEdgeSessionLink :execrows

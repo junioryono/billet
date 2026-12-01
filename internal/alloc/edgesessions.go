@@ -134,13 +134,31 @@ func checkNewEdgeSession(s *NewEdgeSession) error {
 	return nil
 }
 
+// MaxAssertionSessions bounds the sessions a proxy's assertion made for one
+// subject of one issuer that may stand at once: such a sign-in costs a request
+// and nothing else, so without a bound one token could fill the ledger.
+const MaxAssertionSessions = 32
+
+// ErrTooManyEdgeSessions is a subject already holding MaxAssertionSessions.
+var ErrTooManyEdgeSessions = errors.New("alloc: this person holds as many sessions as one may")
+
 // createEdgeSession writes one session inside tx, carrying link, which is the
 // zero link or one this transaction read from the ledger, and nothing a caller
-// said.
+// said. A session a proxy's assertion made is refused, ErrTooManyEdgeSessions,
+// once its subject holds MaxAssertionSessions standing, counted in tx.
 func createEdgeSession(ctx context.Context, tx *sql.Tx, s NewEdgeSession, link EdgeGitHubLink) error {
 	byAssertion := int64(0)
 	if s.ByAssertion {
 		byAssertion = 1
+
+		n, err := state.ReadQueries(tx).CountStandingAssertionSessionsOf(ctx,
+			ledgerdb.CountStandingAssertionSessionsOfParams{Issuer: s.Issuer, Subject: s.Subject, Now: ts(s.CreatedAt)})
+		switch {
+		case err != nil:
+			return fmt.Errorf("alloc: count the sessions of %s: %w", s.Subject, err)
+		case n >= MaxAssertionSessions:
+			return ErrTooManyEdgeSessions
+		}
 	}
 
 	if err := state.WriteQueries(tx).CreateEdgeSession(ctx, ledgerdb.CreateEdgeSessionParams{

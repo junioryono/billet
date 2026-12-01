@@ -286,6 +286,27 @@ func TestALinkThatCannotBeProvedWritesNothing(t *testing.T) {
 		})
 	}
 
+	t.Run("its callback under another session of the same person", func(t *testing.T) {
+		t.Parallel()
+
+		r := newProxyRig(t)
+		first := r.proxySignIn("tok-ursula")
+		second := r.proxySignIn("tok-ursula")
+		signin, state := r.beginLink(first)
+		before := r.gh.asked()
+
+		rec := r.finishLink(second, "tok-ursula", signin, state)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "another session") {
+			t.Errorf("a callback under the person's other session: %d %s", rec.Code, rec.Body)
+		}
+		if r.gh.asked() != before {
+			t.Errorf("GitHub was asked %d times about a callback under another session", r.gh.asked()-before)
+		}
+		if _, ok := r.linkOf("u-1"); ok {
+			t.Error("a link was written")
+		}
+	})
+
 	t.Run("its callback under another session", func(t *testing.T) {
 		t.Parallel()
 
@@ -405,15 +426,22 @@ func TestUnlinkingEndsEverySessionOfThePerson(t *testing.T) {
 		t.Fatal("an unlink from a session revoked meanwhile removed the link")
 	}
 
+	// A THIRD SESSION OF THE PERSON, standing and working until the unlink, which
+	// must end it too.
+	third := r.proxySignIn("tok-ursula")
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(third, "tok-ursula")); rec.Code != http.StatusOK {
+		t.Fatalf("the person's third session before the unlink: %d %s", rec.Code, rec.Body)
+	}
+
 	rec := r.doForm("/auth/link/github/remove", url.Values{"form_token": {r.linkForm(b)}},
 		originOf(b, origin))
-	if rec.Code != http.StatusNoContent || cookiesOf(rec)["__Host-billet-session"] == nil {
-		t.Fatalf("unlinking: %d %s; want 204 and the cookies cleared", rec.Code, rec.Body)
+	if rec.Code != http.StatusNoContent || !cleared(rec) {
+		t.Fatalf("unlinking: %d %s; want 204 and both cookies cleared", rec.Code, rec.Body)
 	}
 	if _, ok := r.linkOf("u-1"); ok {
 		t.Error("the link is still kept")
 	}
-	for name, s := range map[string]signedIn{"the session that unlinked": b, "another of the person's": other} {
+	for name, s := range map[string]signedIn{"the session that unlinked": b, "another of the person's": third} {
 		if rec := r.do(http.MethodGet, "/api/v1/who", both(s, "tok-ursula")); rec.Code != http.StatusUnauthorized {
 			t.Errorf("%s after the unlink: %d %s; want it ended", name, rec.Code, rec.Body)
 		}

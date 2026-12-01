@@ -5,10 +5,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
@@ -38,6 +40,17 @@ type signInGitHub struct {
 	srv   *httptest.Server
 	mu    sync.Mutex
 	repos []string
+	// challenge, when set, is the PKCE challenge the code was issued for: the
+	// exchange is refused unless its verifier answers it.
+	challenge string
+}
+
+// issuedFor binds the code the stand-in hands out to a PKCE challenge, as
+// GitHub's authorisation does.
+func (g *signInGitHub) issuedFor(challenge string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.challenge = challenge
 }
 
 func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
@@ -49,6 +62,15 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 		if err := r.ParseForm(); err != nil || r.PostForm.Get("code") != "a-code" ||
 			r.PostForm.Get("client_secret") != "the-sign-in-secret" || r.PostForm.Get("code_verifier") == "" {
 			answerWith(w, []byte(`{"error":"bad_verification_code"}`))
+			return
+		}
+		g.mu.Lock()
+		challenge := g.challenge
+		g.mu.Unlock()
+		sum := sha256.Sum256([]byte(r.PostForm.Get("code_verifier")))
+		if challenge != "" && base64.RawURLEncoding.EncodeToString(sum[:]) != challenge {
+			w.WriteHeader(http.StatusBadRequest)
+			answerWith(w, []byte(`{"error":"invalid_grant"}`))
 			return
 		}
 		answerWith(w, []byte(`{"access_token":"ghu_person","expires_in":28800,"token_type":"bearer"}`))

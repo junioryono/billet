@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/github"
@@ -105,10 +106,27 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 		return
 	}
 
+	back := returnPath(r.URL.Query().Get("return"))
+
+	// A BROWSER ALREADY SIGNED IN AS THIS PERSON THROUGH THIS PROXY is sent on, and
+	// nothing is written: a sign-in from a proxy's token costs a request, and one
+	// retried, or a page that sends people here, must not fill the ledger. A row
+	// that cannot be read is treated as none, which only writes a session the token
+	// proves anyway, and the ledger bounds how many.
+	if token, ok := s.cookies.SessionToken(r); ok {
+		row, err := s.opts.Store.Read(ctx, token.Hash())
+		if err == nil && row.standsAt(now) && row.Kind == webauth.KindOIDC && row.ByAssertion &&
+			row.Issuer == issuer.Verifier.Name() && row.Subject == claims.Subject {
+			http.Redirect(w, r, s.opts.Origin+back, http.StatusSeeOther) //nolint:gosec // G710: the target is this origin, the path one returnPath admitted, never another host
+
+			return
+		}
+	}
+
 	p := webauth.Principal{Kind: webauth.KindOIDC, Issuer: issuer.Verifier.Name(), Subject: claims.Subject,
 		DisplayName: claims.Name}
 
-	s.startSession(w, r, p, scope, expires, github.UserToken{}, returnPath(r.URL.Query().Get("return")),
+	s.startSession(w, r, p, scope, expires, github.UserToken{}, back,
 		making{carryLink: issuer.LinkGitHub, byAssertion: true})
 }
 
@@ -121,24 +139,24 @@ func (s *Server) assertionSignIn(w http.ResponseWriter, r *http.Request, issuer 
 // A SESSION AN ASSERTION MADE IS HELD BY WHAT ITS ROW SAYS, not only by the
 // configuration: once its issuer names no assertion, or is gone, it is asked to
 // sign in again, never released from the proxy it was signed in behind.
-func (s *Server) holdsAssertion(r *http.Request, row *Session) *refusal {
+func (s *Server) holdsAssertion(r *http.Request, row *Session) (time.Time, *refusal) {
 	if row.Kind != webauth.KindOIDC {
-		return nil
+		return time.Time{}, nil
 	}
 
 	issuer, ok := s.issuerNamed(row.Issuer)
 	switch {
 	case !ok:
-		return refuseSignInAgain
+		return time.Time{}, refuseSignInAgain
 	case issuer.Assertion == nil && row.ByAssertion:
-		return refuseSignInAgain
+		return time.Time{}, refuseSignInAgain
 	case issuer.Assertion == nil:
-		return nil
+		return time.Time{}, nil
 	}
 
 	raw, found := assertionOf(r, issuer)
 	if found != webauth.AssertionOne {
-		return refuseThroughProxy
+		return time.Time{}, refuseThroughProxy
 	}
 
 	claims, err := issuer.Verifier.Verify(r.Context(), raw, s.opts.Now())
@@ -147,18 +165,19 @@ func (s *Server) holdsAssertion(r *http.Request, row *Session) *refusal {
 		s.opts.Log.Warn("an issuer could not be asked about a session's proxy token", "issuer", issuer.Route,
 			"error", err)
 
-		return refuseUnavailable
+		return time.Time{}, refuseUnavailable
 	case err != nil:
-		return refuseProxyToken
+		return time.Time{}, refuseProxyToken
+	case !claims.Expiry.After(s.opts.Now()):
+		// PAST ITS EXPIRY, whatever leeway the verifier gives a clock, read after the
+		// issuer was asked, as a sign-in reads it; and judged BEFORE ITS SUBJECT, so
+		// a token no longer good says nothing of whose the cookie is.
+		return time.Time{}, refuseProxyToken
 	case claims.Subject != row.Subject:
 		// THE COOKIE IS SOMEBODY ELSE'S, as far as the proxy can tell: a browser the
 		// proxy now says is another person holds this session, which is cleared.
-		return refuseAnotherPerson
-	case !claims.Expiry.After(s.opts.Now()):
-		// PAST ITS EXPIRY, whatever leeway the verifier gives a clock: read after the
-		// issuer was asked, as a sign-in reads it.
-		return refuseProxyToken
+		return time.Time{}, refuseAnotherPerson
 	}
 
-	return nil
+	return claims.Expiry, nil
 }

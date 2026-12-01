@@ -32,12 +32,23 @@ type tokenIssuer struct {
 	tokens   map[string]oidc.Claims
 	err      error
 	verified int
+	// during, when set, runs once inside the next Verify, outside the lock: what
+	// lands while the issuer is being asked.
+	during func()
 }
 
 func (f *tokenIssuer) Name() string    { return f.name }
 func (f *tokenIssuer) CanSignIn() bool { return false }
 
 func (f *tokenIssuer) Verify(_ context.Context, raw string, _ time.Time) (oidc.Claims, error) {
+	f.mu.Lock()
+	during := f.during
+	f.during = nil
+	f.mu.Unlock()
+	if during != nil {
+		during()
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.verified++
@@ -285,6 +296,9 @@ func TestASessionMadeFromAProxysTokenIsHeldToIt(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the held-open request never reached the API")
 	}
+	r.srv.mu.Lock()
+	held := r.srv.live[r.sessionIDOf(b)].grant
+	r.srv.mu.Unlock()
 
 	for name, tc := range map[string]struct {
 		edit    func(*http.Request)
@@ -323,6 +337,10 @@ func TestASessionMadeFromAProxysTokenIsHeldToIt(t *testing.T) {
 				cookiesOf(rec), tc.status, tc.message, tc.clears)
 		}
 
+		if !held.Holds() {
+			t.Fatalf("%s ended the grant the held-open request runs on", name)
+		}
+
 		r.proxy.set(func(f *tokenIssuer) { f.err = nil })
 		if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
 			t.Fatalf("after %s, the session's own request: %d %s; want it standing", name, rec.Code, rec.Body)
@@ -338,23 +356,25 @@ func TestASessionMadeFromAProxysTokenIsHeldToIt(t *testing.T) {
 		t.Error("a refused request ended the session")
 	}
 
-	// AND SIGNING OUT IS HELD TOO: without the proxy's token it ends nothing.
+	// SIGNING OUT IS REFUSED ONLY FOR ANOTHER PERSON'S TOKEN: the cookie is then not
+	// this requester's to end. Without the proxy's token it ends the session, since
+	// ending grants nothing, and with it whatever the session's grant was running.
 	out := r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
+		both(b, "tok-victor")(req)
+		req.Header.Set("Origin", origin)
+		req.Header.Set(webauth.CSRFHeader, b.csrf)
+	})
+	if out.Code != http.StatusUnauthorized || !cleared(out) || !r.store.only().EndedAt.IsZero() {
+		t.Errorf("signing out with another person's token: %d %s; want it refused and the session standing",
+			out.Code, out.Body)
+	}
+	out = r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
 		b.send(req)
 		req.Header.Set("Origin", origin)
 		req.Header.Set(webauth.CSRFHeader, b.csrf)
 	})
-	if out.Code != http.StatusUnauthorized || !r.store.only().EndedAt.IsZero() {
-		t.Errorf("signing out without the proxy's token: %d %s; want it refused and the session standing",
-			out.Code, out.Body)
-	}
-	out = r.do(http.MethodPost, "/auth/sign-out", func(req *http.Request) {
-		both(b, "tok-ursula")(req)
-		req.Header.Set("Origin", origin)
-		req.Header.Set(webauth.CSRFHeader, b.csrf)
-	})
 	if out.Code != http.StatusNoContent || r.store.only().EndedAt.IsZero() {
-		t.Errorf("signing out through the proxy: %d %s; want the session ended", out.Code, out.Body)
+		t.Errorf("signing out without the proxy's token: %d %s; want the session ended", out.Code, out.Body)
 	}
 	select {
 	case <-waiting:

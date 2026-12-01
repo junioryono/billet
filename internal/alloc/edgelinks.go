@@ -175,6 +175,15 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 			return fmt.Errorf("alloc: write the GitHub link of %s: %w", l.Subject, err)
 		}
 
+		// THE SAME ACCOUNT UNDER A NEW LOGIN goes on every standing session carrying
+		// its id: a rename keeps the id, and no session names the person by a login
+		// GitHub has since given up.
+		if _, err := w.RenameEdgeSessionsLinkedTo(ctx, ledgerdb.RenameEdgeSessionsLinkedToParams{
+			LinkedLogin: l.GitHubLogin, Issuer: l.Issuer, Subject: l.Subject, LinkedID: l.GitHubID, Now: now,
+		}); err != nil {
+			return fmt.Errorf("alloc: put the current login on the sessions of %s: %w", l.Subject, err)
+		}
+
 		superseded, err = w.EndEdgeSessionsNotLinkedTo(ctx, ledgerdb.EndEdgeSessionsNotLinkedToParams{
 			EndedAt: now, EndedReason: string(EdgeSuperseded), EndedBy: l.Subject, Issuer: l.Issuer,
 			Subject: l.Subject, ExceptSession: l.SessionID, LinkedID: l.GitHubID,

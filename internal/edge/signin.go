@@ -394,6 +394,12 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, p webauth.
 	} else {
 		err = s.opts.Store.Create(r.Context(), row)
 	}
+	if errors.Is(err, ErrTooManySessions) {
+		api.WriteError(w, http.StatusTooManyRequests, api.CodeTooManySessions,
+			"you hold as many sessions as one person may; sign out of one, or wait for one to expire")
+
+		return
+	}
 	if err != nil {
 		s.opts.Log.Warn("a session could not be written", "error", err)
 		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
@@ -487,11 +493,13 @@ func (s *Server) signOut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A SESSION HELD TO A PROXY'S TOKEN IS HELD TO IT HERE TOO: its cookie carried
-	// past the proxy ends nothing, as it reads nothing. One already over has nothing
-	// to hold.
+	// ENDING GIVES AUTHORITY UP, so of the proxy's checks only one holds here: a
+	// token naming another person says the cookie is not this requester's, and that
+	// person's session is not theirs to end. A missing token, or an issuer that
+	// cannot be asked, does not keep a person from signing out, as could-not-tell
+	// never grants anything and ending grants nothing.
 	if row.standsAt(s.opts.Now()) {
-		if refused := s.holdsAssertion(r, &row); refused != nil {
+		if _, refused := s.holdsAssertion(r, &row); refused == refuseAnotherPerson {
 			refused.write(w, s.cookies)
 
 			return

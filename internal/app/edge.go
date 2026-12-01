@@ -274,9 +274,19 @@ func loadEdgeCertificate(t *config.EdgeTLSConfig) (tls.Certificate, error) {
 type edgeSessions struct{ a *alloc.Allocator }
 
 func (s edgeSessions) Create(ctx context.Context, n edge.NewSession) error {
-	return s.a.CreateEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash, CSRFHash: n.CSRFHash,
+	return tooMany(s.a.CreateEdgeSession(ctx, alloc.NewEdgeSession{ID: n.ID, TokenHash: n.TokenHash, CSRFHash: n.CSRFHash,
 		Kind: alloc.EdgeSessionKind(n.Kind), Issuer: n.Issuer, Subject: n.Subject, SubjectID: n.SubjectID,
-		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt, ByAssertion: n.ByAssertion})
+		DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt, ByAssertion: n.ByAssertion}))
+}
+
+// tooMany is err with the ledger's bound on a person's sessions in the edge's
+// words.
+func tooMany(err error) error {
+	if errors.Is(err, alloc.ErrTooManyEdgeSessions) {
+		return edge.ErrTooManySessions
+	}
+
+	return err
 }
 
 func (s edgeSessions) Read(ctx context.Context, tokenHash string) (edge.Session, error) {
@@ -300,7 +310,7 @@ func (s edgeSessions) CreateLinked(ctx context.Context, n edge.NewSession) (edge
 		SubjectID: n.SubjectID, DisplayName: n.DisplayName, CreatedAt: n.CreatedAt, ExpiresAt: n.ExpiresAt,
 		ByAssertion: n.ByAssertion})
 	if err != nil || !found {
-		return edge.GitHubLink{}, err
+		return edge.GitHubLink{}, tooMany(err)
 	}
 
 	return edge.GitHubLink{ID: link.GitHubID, Login: link.GitHubLogin}, nil

@@ -56,6 +56,24 @@ UPDATE edge_sessions
  WHERE issuer = @issuer AND subject = @subject AND ended_at = '' AND expires_at > CAST(@ended_at AS TEXT)
    AND session_id <> CAST(@except_session AS TEXT) AND linked_id <> CAST(@linked_id AS BIGINT);
 
+-- name: RenameEdgeSessionsLinkedTo :execrows
+-- Puts a re-proved account's current login on every standing session of the
+-- subject that carries its id: GitHub logins can be renamed, the id cannot, and a
+-- session must not go on naming the person by a login that is no longer theirs.
+UPDATE edge_sessions
+   SET linked_login = CAST(@linked_login AS TEXT)
+ WHERE issuer = @issuer AND subject = @subject AND linked_id = CAST(@linked_id AS BIGINT)
+   AND linked_login <> CAST(@linked_login AS TEXT) AND ended_at = '' AND expires_at > CAST(@now AS TEXT);
+
+-- name: CountStandingAssertionSessionsOf :one
+-- How many sessions a proxy's assertion made for one subject of one issuer still
+-- stand: a sign-in from a proxy's token costs nothing to repeat, so the ledger
+-- bounds what one person's can hold.
+SELECT CAST(COUNT(*) AS BIGINT)
+  FROM edge_sessions
+ WHERE issuer = @issuer AND subject = @subject AND by_assertion = 1 AND ended_at = ''
+   AND expires_at > CAST(@now AS TEXT);
+
 -- name: EndStandingEdgeSessionsOf :execrows
 -- Ends every session of one subject of one issuer standing at @ended_at: an
 -- unlink's, which counts what it ended. One already expired is left as it is.

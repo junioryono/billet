@@ -60,6 +60,12 @@ type memStore struct {
 	// beforeWrite, when set, runs as a link or an unlink reaches the store, before
 	// it judges anything: what lands between the edge's checks and the ledger's.
 	beforeWrite func()
+	// afterRead, when set, runs once as the next read of a session returns: what
+	// lands between a request reading its row and building its grant.
+	afterRead func()
+	// linkAppliedErr, when set, is answered by a link after it was applied, as a
+	// commit whose answer was lost is.
+	linkAppliedErr error
 }
 
 func newMemStore(now func() time.Time) *memStore {
@@ -108,13 +114,20 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 	s.Linked = l.GitHub
 	m.links[[2]string{l.Issuer, l.Subject}] = l.GitHub
 
+	now := m.now()
 	var ended int64
 	for _, o := range m.byID {
-		if o.ID != s.ID && o.Issuer == l.Issuer && o.Subject == l.Subject && o.EndedAt.IsZero() &&
+		if o.ID != s.ID && o.Issuer == l.Issuer && o.Subject == l.Subject && o.standsAt(now) &&
 			o.Linked.ID != l.GitHub.ID {
-			o.EndedAt = m.now()
+			o.EndedAt = now
 			ended++
 		}
+		if o.Issuer == l.Issuer && o.Subject == l.Subject && o.standsAt(now) && o.Linked.ID == l.GitHub.ID {
+			o.Linked.Login = l.GitHub.Login
+		}
+	}
+	if m.linkAppliedErr != nil {
+		return 0, m.linkAppliedErr
 	}
 
 	return ended, nil
@@ -175,16 +188,28 @@ func (m *memStore) createLocked(n NewSession) error {
 
 func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.readErr != nil {
+		m.mu.Unlock()
+
 		return Session{}, m.readErr
 	}
 	s, ok := m.byHash[hash]
+	var row Session
+	if ok {
+		row = *s
+	}
+	after := m.afterRead
+	m.afterRead = nil
+	m.mu.Unlock()
+
+	if after != nil {
+		after()
+	}
 	if !ok {
 		return Session{}, ErrNoSession
 	}
 
-	return *s, nil
+	return row, nil
 }
 
 func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {

@@ -60,7 +60,7 @@ func (s *Server) linkSession(r *http.Request) (*webauth.Grant, string, *refusal)
 		return nil, "", refuseNoCredential
 	}
 
-	g, csrf, refused := s.session(r, token)
+	g, csrf, _, refused := s.session(r, token)
 	if refused != nil {
 		return nil, "", refused
 	}
@@ -259,9 +259,13 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 
 		return
 	case err != nil:
-		s.opts.Log.Warn("a GitHub link could not be written", "session", p.SessionID, "error", err)
+		// A WRITE WHOSE OUTCOME IS NOT KNOWN MAY HAVE COMMITTED (a commit's answer
+		// lost): what the session's grant was running ends as for a link made, and
+		// its next request reads the row to learn which.
+		s.relinked(p.SessionID)
+		s.opts.Log.Warn("a GitHub link could not be confirmed", "session", p.SessionID, "error", err)
 		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
-			"the link could not be kept just now; begin it again")
+			"the link could not be confirmed just now; reload to see whether it was kept, or begin it again")
 
 		return
 	}
@@ -269,9 +273,9 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	// THE GRANT THE UNLINKED IDENTITY HELD ENDS, with whatever it authorised, and
 	// nothing is installed in its place: the session's next request rebuilds its
 	// grant from the row, which now carries the link, as liveFor rebuilds every
-	// issuer's session. Installing one here could overwrite, and so strand beyond
-	// every revocation, a grant a concurrent request rebuilt in between.
-	s.drop(p.SessionID)
+	// issuer's session, and the link generation moves, so a request that read the
+	// row before the link builds nothing from it.
+	s.relinked(p.SessionID)
 
 	s.opts.Log.Info("linked a GitHub account", "session", p.SessionID, "issuer", p.Issuer, "github", linked.Login,
 		"superseded", superseded)

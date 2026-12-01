@@ -105,6 +105,15 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 		ctx, cancel := a.grant.Bind(r.Context())
 		defer cancel()
 
+		// NO LONGER THAN THE PROXY'S TOKEN IT CAME THROUGH: a later token can expire
+		// sooner than the one that made the session, and the request it admitted ends
+		// with it, while the session and other requests go on.
+		if !a.until.IsZero() {
+			var cancelUntil context.CancelFunc
+			ctx, cancelUntil = context.WithDeadline(ctx, a.until)
+			defer cancelUntil()
+		}
+
 		// NO HANDLER RUNS UNDER A GRANT ALREADY OVER. A bearer token's is over when
 		// the token expired; a session's, asked about twice, is over only when it
 		// ended again in between, which says nothing of whether the session stands,
@@ -143,6 +152,9 @@ type authentication struct {
 	perRequest bool
 	csrfHash   string
 	refused    *refusal
+	// until, when set, is when the proxy's token this request came through
+	// expires: the request ends then, though its session goes on.
+	until time.Time
 }
 
 // authenticate is the request's authentication.
@@ -163,9 +175,9 @@ func (s *Server) authenticate(r *http.Request) authentication {
 
 		return authentication{grant: g, perRequest: true, refused: refused}
 	case hasSession:
-		g, csrf, refused := s.session(r, token)
+		g, csrf, until, refused := s.session(r, token)
 
-		return authentication{grant: g, csrfHash: csrf, refused: refused}
+		return authentication{grant: g, csrfHash: csrf, refused: refused, until: until}
 	}
 
 	return authentication{refused: refuseNoCredential}
@@ -240,105 +252,173 @@ func (s *Server) issuerNamed(iss string) (Issuer, bool) {
 	return Issuer{}, false
 }
 
+// sessionReads bounds how many times one request reads its session's row: a
+// grant that ended while the request was being authenticated, or a link that
+// moved on after the row was read, is read again, and a session that keeps
+// changing under its request is answered could-not-tell.
+const sessionReads = 3
+
 // session is a session token's grant: the row read at every request, so a
 // session ended anywhere is refused on its next request, and the grant this
 // process holds for it, read again from GitHub once it is older than the
 // recheck. A session an issuer with an assertion made is held to a matching
-// assertion on the request.
-func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant, string, *refusal) {
+// assertion on the request, whose expiry it also answers, zero for none.
+func (s *Server) session(r *http.Request, token webauth.Secret) (*webauth.Grant, string, time.Time, *refusal) {
+	for range sessionReads {
+		g, csrf, until, refused, again := s.sessionOnce(r, token)
+		if !again {
+			return g, csrf, until, refused
+		}
+	}
+
+	return nil, "", time.Time{}, refuseUnavailable
+}
+
+// sessionOnce is one reading of a session for a request; again says the reading
+// went stale before it was done and the row is to be read again.
+func (s *Server) sessionOnce(r *http.Request, token webauth.Secret,
+) (*webauth.Grant, string, time.Time, *refusal, bool) {
 	ctx := r.Context()
+
+	// THE LINK GENERATION BEFORE THE ROW IS READ: a link that commits after this
+	// read moves it, and liveFor then builds nothing from the older row.
+	gen := s.linkGeneration()
 
 	row, err := s.opts.Store.Read(ctx, token.Hash())
 	switch {
 	case errors.Is(err, ErrNoSession):
-		return nil, "", refuseNoSession
+		return nil, "", time.Time{}, refuseNoSession, false
 	case err != nil:
 		s.opts.Log.Warn("a session could not be read", "error", err)
 
-		return nil, "", refuseUnavailable
+		return nil, "", time.Time{}, refuseUnavailable, false
 	}
 
 	now := s.opts.Now()
 	if !row.standsAt(now) {
 		s.drop(row.ID)
 
-		return nil, "", refuseNoSession
+		return nil, "", time.Time{}, refuseNoSession, false
 	}
 
-	l, ok := s.liveFor(&row)
-	if !ok {
-		return nil, "", refuseSignInAgain
+	l, ok, stale := s.liveFor(&row, gen)
+	switch {
+	case stale:
+		return nil, "", time.Time{}, nil, true
+	case !ok:
+		return nil, "", time.Time{}, refuseSignInAgain, false
 	}
 
-	if refused := s.holdsAssertion(r, &row); refused != nil {
-		return nil, "", refused
+	until, refused := s.holdsAssertion(r, &row)
+	if refused != nil {
+		return nil, "", time.Time{}, refused, false
 	}
 
 	if row.Kind == webauth.KindGitHub {
 		if refused := s.recheck(ctx, &row, l, now); refused != nil {
-			return nil, "", refused
+			return nil, "", time.Time{}, refused, false
 		}
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	// A GRANT THAT ENDED WHILE THE REQUEST WAS AUTHENTICATED says nothing of the
+	// session by itself (a link, or a narrower recheck, replaces it): the row is
+	// read again, and only a row that no longer stands refuses the session.
 	if !l.grant.Holds() {
-		return nil, "", refuseNoSession
+		return nil, "", time.Time{}, nil, true
 	}
 
-	return l.grant, row.CSRFHash, nil
+	return l.grant, row.CSRFHash, until, nil, false
+}
+
+// linkGeneration is how many links this process has seen through.
+func (s *Server) linkGeneration() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.linkGen
+}
+
+// relinked ends the grant this process holds for a session whose link a callback
+// just wrote, or may have written, and moves the link generation, so a request
+// that read the session's row before the write builds nothing from it.
+func (s *Server) relinked(id string) {
+	s.mu.Lock()
+	s.linkGen++
+	l, ok := s.live[id]
+	delete(s.live, id)
+	s.mu.Unlock()
+
+	if ok {
+		l.mu.Lock()
+		l.grant.End()
+		l.mu.Unlock()
+	}
 }
 
 // liveFor is the live entry for a standing session. An issuer's session is
 // rebuilt from the issuer's grant, which the configuration holds; a GitHub
-// person's cannot be, since only this process held their token.
+// person's cannot be, since only this process held their token. stale says the
+// row was read before a link this process saw through, and nothing was built.
 //
 // AN ISSUER'S SESSION'S GRANT FOLLOWS ITS ROW, under s.mu: a held grant naming
 // another GitHub person than the row and the configuration now give (a link made,
 // replaced or removed, or linking turned off) is ended, with whatever it
-// authorised, and rebuilt from the row. So the edge never needs to install a
-// grant beside one a request may be rebuilding, and two links finishing in
-// either order leave what the ledger holds.
-func (s *Server) liveFor(row *Session) (*live, bool) {
+// authorised, and rebuilt from the row. A ROW READ BEFORE A LINK IS NOT ONE TO
+// BUILD FROM: once the link generation has moved since gen, taken before the
+// row was read, an issuer's grant is neither built nor replaced from it, so a
+// request that read the old link cannot install it after the new one, nor end a
+// grant built from the newer row; it reads the row again.
+func (s *Server) liveFor(row *Session, gen uint64) (*live, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	issuer, known := s.issuerNamed(row.Issuer)
+	movedOn := row.Kind == webauth.KindOIDC && s.linkGen != gen
 
 	if l, ok := s.live[row.ID]; ok {
 		l.mu.Lock()
 		holds := l.grant.Holds()
 		same := row.Kind != webauth.KindOIDC || sameGitHub(l.grant.Principal, principalOf(row, issuer.LinkGitHub))
+		if holds && !same && movedOn {
+			l.mu.Unlock()
+
+			return nil, false, true
+		}
 		if holds && !same {
 			l.grant.End()
 		}
 		l.mu.Unlock()
 
 		if holds && same {
-			return l, true
+			return l, true, false
 		}
 
 		delete(s.live, row.ID)
 		if row.Kind == webauth.KindGitHub {
-			return nil, false
+			return nil, false, false
 		}
 	}
 
-	if row.Kind != webauth.KindOIDC || !known {
-		return nil, false
+	switch {
+	case row.Kind != webauth.KindOIDC || !known:
+		return nil, false, false
+	case movedOn:
+		return nil, false, true
 	}
 
 	scope := issuer.Grant.Within(s.opts.Served)
 	if scope.Empty() {
-		return nil, false
+		return nil, false, false
 	}
 
 	l := &live{grant: webauth.NewGrant(s.base, principalOf(row, issuer.LinkGitHub), scope, row.ExpiresAt),
 		checkedAt: s.opts.Now()}
 	s.live[row.ID] = l
 
-	return l, true
+	return l, true, false
 }
 
 // sameGitHub says two principals count as the same GitHub person, or both as
