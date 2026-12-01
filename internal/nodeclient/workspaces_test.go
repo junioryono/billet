@@ -163,3 +163,27 @@ func TestABegunWorkspaceStartRunsUnderTheLaunchContext(t *testing.T) {
 		}
 	}
 }
+
+// A BROWSER SESSION IS STARTED ONLY ON THE WIRE THAT CARRIES IT (#1022): a browser
+// launch from a pairing that negotiated below VersionBrowserSessions is refused by name
+// and never reaches the runtime, and one at it does.
+func TestABrowserSessionIsStartedOnlyOnTheWireThatCarriesIt(t *testing.T) {
+	t.Parallel()
+
+	launch := nodeapi.Command{ID: "b1", Kind: nodeapi.CommandBrowserLaunch,
+		Workspace: &nodeapi.WorkspaceCommand{Compute: strings.Repeat("a", 32)}}
+
+	older := &workspaceCompute{}
+	if res := execute(t.Context(), older, launch, false, nodeapi.VersionBrowserSessions-1); res.OK ||
+		!strings.Contains(res.Error, "needs protocol") || len(older.asked) != 0 {
+		t.Errorf("on wire %d a browser launch answered %+v after asking the runtime %v",
+			nodeapi.VersionBrowserSessions-1, res, older.asked)
+	}
+
+	current := &workspaceCompute{}
+	if res := execute(t.Context(), current, launch, false, nodeapi.VersionBrowserSessions); !res.OK ||
+		len(current.asked) != 1 {
+		t.Errorf("on wire %d a browser launch answered %+v after asking the runtime %v",
+			nodeapi.VersionBrowserSessions, res, current.asked)
+	}
+}

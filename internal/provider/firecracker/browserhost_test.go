@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -387,5 +388,29 @@ func TestABrowserSessionsForkIsNeverGivenACheckout(t *testing.T) {
 
 	if inst, found, err := h.p.Find(t.Context(), theInstance); err != nil || !found || !inst.Running {
 		t.Errorf("the session's fork is found %t (%v), want it left running", found, err)
+	}
+}
+
+// A RECORD OF TWO OWNERS IS NO SESSION'S: a browser record whose namespace names another
+// workspace, or which holds a checkout, is acted on by no session.
+func TestARecordOfTwoOwnersIsNoSessions(t *testing.T) {
+	t.Parallel()
+
+	session := strings.Repeat("a", 32)
+	ok := resources{Browser: session, Workspace: &workspaceRecord{WorkspaceID: session}}
+
+	if !sessionsFork(ok, session) {
+		t.Fatal("a session's own record is refused")
+	}
+
+	for name, res := range map[string]resources{
+		"another session":          {Browser: strings.Repeat("b", 32), Workspace: &workspaceRecord{WorkspaceID: session}},
+		"a namespace of another's": {Browser: session, Workspace: &workspaceRecord{WorkspaceID: strings.Repeat("b", 32)}},
+		"no namespace":             {Browser: session},
+		"a checkout":               {Browser: session, Workspace: &workspaceRecord{WorkspaceID: session}, Checkout: "vol"},
+	} {
+		if sessionsFork(res, session) {
+			t.Errorf("a record with %s is taken as the session's", name)
+		}
 	}
 }

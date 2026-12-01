@@ -1596,3 +1596,49 @@ func TestAProofIsJudgedThreeWays(t *testing.T) {
 		})
 	}
 }
+
+// THE BARRIER'S PROOF THAT COULD NOT BE READ IS COULD-NOT-TELL: both proofs live in one
+// directory, and a read of it that failed is an internal failure the node retries, never
+// a fork that will not be made unique, which it would end.
+func TestABarrierProofThatCouldNotBeReadIsCouldNotTell(t *testing.T) {
+	e, _, ran := testEngine(t)
+
+	// A NAME TOO LONG FOR THE KERNEL is a read that failed, never an absence.
+	unreadable := filepath.Join(t.TempDir(), strings.Repeat("d", 300))
+	e.marker, e.hardened = filepath.Join(unreadable, "unique"), filepath.Join(unreadable, "browser-path")
+
+	if _, err := e.Start(t.Context(), validIdentity(), false, nil); !errors.Is(err, ErrInternal) {
+		t.Errorf("Start with the proofs' directory unreadable = %v, want ErrInternal", err)
+	}
+
+	notRun(t, ran, "with the proofs' directory unreadable")
+}
+
+// A PROOF EXACTLY AS LONG AS ITS BOUND IS READ WHOLE, AND ONE BYTE MORE IS NONE: a reader
+// that stopped at the bound would take the longer one for the shorter.
+func TestAProofIsReadToItsBoundAndNoFurther(t *testing.T) {
+	dir := t.TempDir()
+	proof := filepath.Join(dir, "browser-path")
+	owner := uint32(os.Getuid())
+
+	chrome := "/" + strings.Repeat("c", maxProof-2)
+	if len(proofOf(chrome)) != maxProof {
+		t.Fatalf("the proof is %d bytes, want %d", len(proofOf(chrome)), maxProof)
+	}
+
+	if err := os.WriteFile(proof, proofOf(chrome), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if taken, err := pathTaken(proof, owner, chrome); err != nil || !taken {
+		t.Errorf("a proof of exactly its bound is taken %t (%v), want it taken", taken, err)
+	}
+
+	if err := os.WriteFile(proof, append(proofOf(chrome), 'x'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if taken, err := pathTaken(proof, owner, chrome); err != nil || taken {
+		t.Errorf("a proof one byte past its bound is taken %t (%v), want it not taken", taken, err)
+	}
+}

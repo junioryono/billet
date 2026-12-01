@@ -417,7 +417,7 @@ func pathTaken(marker string, owner uint32, chrome string) (bool, error) {
 	f, info, err := regularfile.Open(marker, regularfile.Options{NoFollow: true})
 
 	switch {
-	case errors.Is(err, os.ErrNotExist), errors.Is(err, regularfile.ErrNotRegular), errors.Is(err, syscall.ELOOP):
+	case shownNoProof(err):
 		return false, nil
 	case err != nil:
 		return false, err

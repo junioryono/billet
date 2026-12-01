@@ -283,7 +283,8 @@ func (p *Provider) browserConn(ctx context.Context, instance, session string) (n
 // sessionsFork is whether res records a fork of session, in a namespace of its own and
 // given no checkout: the one record a browser session's launch, finish, end or dial acts on.
 func sessionsFork(res resources, session string) bool {
-	return res.Workspace != nil && res.Browser == session && res.Checkout == ""
+	return res.Workspace != nil && res.Browser == session && res.Checkout == "" &&
+		(res.Workspace.WorkspaceID == "" || res.Workspace.WorkspaceID == session)
 }
 
 // judgeBrowser is nil when res is a fork of session, with no checkout, proved unique and

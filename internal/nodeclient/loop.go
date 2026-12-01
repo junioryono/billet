@@ -2055,6 +2055,11 @@ func execute(
 			// with nothing to deliver goes on as an older plane sends it.
 			res.Error = fmt.Sprintf("command %q delivers to a workspace, which needs protocol %d, and this "+
 				"registration negotiated %d", cmd.Kind, nodeapi.VersionRepositoryToken, negotiated)
+		case cmd.Kind == nodeapi.CommandBrowserLaunch && negotiated < nodeapi.VersionBrowserSessions:
+			// A BROWSER SESSION ONLY ON THE WIRE THAT CARRIES IT (#1022): a plane below it
+			// never sends one, and its answer would carry what that plane cannot read.
+			res.Error = fmt.Sprintf("command %q needs protocol %d, and this registration negotiated %d",
+				cmd.Kind, nodeapi.VersionBrowserSessions, negotiated)
 		default:
 			out := runner.WorkspaceCommand(ctx, cmd.Kind, *cmd.Workspace, draining)
 			out.ID = cmd.ID

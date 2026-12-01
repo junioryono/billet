@@ -730,8 +730,15 @@ func TestAReplayIsMatchedByWhatItAsks(t *testing.T) {
 	other.Browser.Identity = string(changed)
 
 	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, other, false); res.OK ||
-		len(engine.started) != 1 || len(engine.stopped) != 0 {
-		t.Errorf("a start with another timezone answered ok %t, started %d and stopped %v; want it refused, "+
-			"one start and no stop", res.OK, len(engine.started), engine.stopped)
+		!strings.Contains(res.Error, "not this one") || len(engine.started) != 1 || len(engine.stopped) != 0 {
+		t.Errorf("a start with another timezone answered ok %t (%s), started %d and stopped %v; want it refused "+
+			"as another start, one start and no stop", res.OK, res.Error, len(engine.started), engine.stopped)
+	}
+
+	// THE FIRST START IS STILL ANSWERED, unchanged by the refusal.
+	if res := r.WorkspaceCommand(t.Context(), nodeapi.CommandBrowserLaunch, aBrowserLaunch(t), false); !res.OK ||
+		res.Workspace.Browser == nil || *res.Workspace.Browser != *first.Workspace.Browser {
+		t.Errorf("the first start asked again answered %+v (%s), want %+v", res.Workspace.Browser, res.Error,
+			first.Workspace.Browser)
 	}
 }

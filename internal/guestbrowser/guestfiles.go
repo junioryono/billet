@@ -24,17 +24,26 @@ import (
 // THE BARRIER'S PROOF. proveUnique answers whether the marker at path is a regular file
 // owner owns, opened without following a link and without waiting on a FIFO, in a
 // directory every directory to which owner or root owns and no other account may write,
-// so no one but the barrier could have put it there. Absent, anything else, another
-// owner, or a read that failed: ErrNotUnique, since a guest that cannot show it passed
-// the barrier may be a golden, or a fork not yet made unique.
+// so no one but the barrier could have put it there. Absent, anything else or another
+// owner's: ErrNotUnique, since a guest that cannot show it passed the barrier may be a
+// golden, or a fork not yet made unique. A read that failed is could-not-tell, ErrInternal,
+// and refuses the start as surely, but is never answered as a fork that will not be made
+// unique, which its node would end.
 func proveUnique(path string, owner uint32) error {
-	if trusted(filepath.Dir(path), owner) != nil {
+	switch err := trusted(filepath.Dir(path), owner); {
+	case errors.Is(err, errUntrustedDir), errors.Is(err, fs.ErrNotExist):
 		return ErrNotUnique
+	case err != nil:
+		return ErrInternal
 	}
 
 	f, info, err := regularfile.Open(path, regularfile.Options{NoFollow: true})
-	if err != nil {
+
+	switch {
+	case shownNoProof(err):
 		return ErrNotUnique
+	case err != nil:
+		return ErrInternal
 	}
 
 	_ = f.Close()
@@ -53,6 +62,13 @@ func proveUnique(path string, owner uint32) error {
 // root, would believe, remove or give away on its say. A world-writable directory with
 // its sticky bit set, as /tmp, may be on the way, since no one may replace another's
 // names in it, but never dir itself.
+// shownNoProof is whether a proof's open failed on what the name is, not on reading it:
+// nothing there, not a regular file, a link, or a pseudo-filesystem's.
+func shownNoProof(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, regularfile.ErrNotRegular) ||
+		errors.Is(err, syscall.ELOOP) || errors.Is(err, regularfile.ErrUnsupportedFilesystem)
+}
+
 // errUntrustedDir is trusted's refusal of what it read, apart from a read that failed.
 var errUntrustedDir = errors.New("not a directory the engine trusts")
 
