@@ -602,17 +602,18 @@ func (p *Plane) CloseChannels() { p.channels.closeAll() }
 // test cannot cut one from outside.
 func (p *Plane) DropChannelsForTest() { p.channels.end(false) }
 
-// registeredFor is the node's registered process, read under the plane's mutex.
+// registeredFor is the node's registered process, as the relay channels read it: under
+// regMu, a leaf, never under the plane's mutex, which may be held across a ledger write.
 func (p *Plane) registeredFor(nodeName string) (string, int, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+	p.regMu.Lock()
+	defer p.regMu.Unlock()
 
-	n, ok := p.nodes[nodeName]
+	r, ok := p.regs[nodeName]
 	if !ok {
 		return "", 0, false
 	}
 
-	return n.incarnation, n.wireVersion, true
+	return r.incarnation, r.version, true
 }
 
 // registrationOf is a node's registration as the book reads it.

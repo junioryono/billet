@@ -392,6 +392,7 @@ func TestANodeBelowTheChannelsWireHasNone(t *testing.T) {
 
 	p.mu.Lock()
 	p.nodes["n1"].wireVersion = nodeapi.VersionRelayChannel - 1
+	p.publishRegistration(p.nodes["n1"])
 	p.mu.Unlock()
 
 	h := &handler{plane: p}
@@ -468,6 +469,7 @@ func registeredOne() (string, int, bool) { return "incarnation-1", nodeapi.Versi
 func aPlaneWithNode() *Plane {
 	p := New(slog.New(slog.DiscardHandler), "deployment", time.Minute)
 	p.nodes["n1"] = &node{name: "n1", incarnation: "incarnation-1", wireVersion: nodeapi.VersionRelayChannel}
+	p.publishRegistration(p.nodes["n1"])
 
 	return p
 }
@@ -581,6 +583,7 @@ func TestAnAdmissionCrossingARegistrationChoosesAgain(t *testing.T) {
 
 			p.mu.Lock()
 			p.nodes["n1"].incarnation = "incarnation-2"
+			p.publishRegistration(p.nodes["n1"])
 			p.mu.Unlock()
 
 			close(release)
@@ -1377,6 +1380,7 @@ func TestADropBelowTheChannelsWireEndsTheChannel(t *testing.T) {
 
 	p.mu.Lock()
 	p.nodes["n1"].wireVersion = nodeapi.VersionRelayChannel - 1
+	p.publishRegistration(p.nodes["n1"])
 	p.mu.Unlock()
 
 	if p.claimDial("n1", "incarnation-1", dials.Add(1)) {
@@ -1658,4 +1662,128 @@ func TestAStoppedBookAsksNothingOfALateOpenOrRegistration(t *testing.T) {
 	}
 
 	b.dropSuperseded("n1", asked)
+}
+
+// THE RELAY CHANNELS NEVER WAIT FOR THE PLANE'S MUTEX, which a registration may hold across
+// a ledger write: with it held, a terminal is opened and answers, and the plane's stop
+// closes every channel and returns.
+func TestTheRelayChannelsNeverWaitForThePlanesMutex(t *testing.T) {
+	t.Parallel()
+
+	p := aPlaneWithNode()
+
+	c, _ := dialled(t, "incarnation-1")
+	if !p.channels.install(t.Context(), interactive, c, p.registrationOf("n1")) {
+		t.Fatal("the channel was not taken")
+	}
+
+	// A REGISTRATION'S LEDGER WRITE, holding the plane's mutex throughout.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	done := make(chan error, 1)
+
+	go func() {
+		stream, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
+			Lease: "lease-1"})
+		if err == nil {
+			_ = stream.Close()
+			p.CloseChannels()
+		}
+
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("an open with the plane's mutex held answered %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("an open or a stop waited for the plane's mutex")
+	}
+}
+
+// A STOPPED PLANE'S REGISTRATION WAITS FOR ITS OWN NODE'S CHANNEL STILL CLOSING, and only
+// for that: another node's registration returns at once.
+func TestAStoppedPlanesRegistrationWaitsForItsOwnNodesClose(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var b channelBook
+
+		a, n := net.Pipe()
+		gate := make(chan struct{})
+
+		var once sync.Once
+
+		release := func() { once.Do(func() { close(gate) }) }
+		t.Cleanup(release)
+
+		session := mux.Open(t.Context(), slowClose{Conn: a, release: gate}, mux.Options{})
+		node := mux.Accept(t.Context(), n, mux.Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+			return nil, &mux.Refusal{Code: nodeapi.StreamNotFound}
+		})
+
+		held := &channel{incarnation: "incarnation-1", session: session,
+			admit: func(context.Context) error { return nil }, dial: dials.Add(1)}
+		b.install(t.Context(), interactive, held, registeredOne)
+
+		// THE STOP IS UNDER WAY, its close of n1's channel held.
+		stopped := make(chan struct{})
+
+		go func() {
+			b.closeAll()
+			close(stopped)
+		}()
+
+		synctest.Wait()
+
+		asked := func() (string, int, bool) {
+			t.Error("a stopped book asked who is registered")
+
+			return "", 0, false
+		}
+
+		own := make(chan struct{})
+
+		go func() {
+			b.dropSuperseded("n1", asked)
+			close(own)
+		}()
+
+		other := make(chan struct{})
+
+		go func() {
+			b.dropSuperseded("n2", asked)
+			close(other)
+		}()
+
+		synctest.Wait()
+
+		select {
+		case <-other:
+		default:
+			t.Error("another node's registration waited for n1's channel")
+		}
+
+		select {
+		case <-own:
+			t.Fatal("n1's registration returned while its channel was still closing")
+		default:
+		}
+
+		release()
+		synctest.Wait()
+
+		for name, done := range map[string]chan struct{}{"n1's registration": own, "the stop": stopped} {
+			select {
+			case <-done:
+			default:
+				t.Errorf("%s never returned once the channel closed", name)
+			}
+		}
+
+		_ = node.Close()
+	})
 }

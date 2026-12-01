@@ -168,6 +168,9 @@ type Plane struct {
 	streams streamBook
 	// channels are the relay channels nodes dial after they register (VersionRelayChannel).
 	channels channelBook
+	// regMu guards regs, each node's registration as the relay channels read it.
+	regMu sync.Mutex
+	regs  map[string]*registered
 	// macOSLimit is the macOS guests the deployment places on a named node, which a
 	// registration's answer carries; nil answers none, as a plane in a test does.
 	macOSLimit func(node string) int
@@ -270,10 +273,6 @@ type node struct {
 	// process keeps talking. Only the second produces requests carrying an
 	// incarnation that is no longer current, and those are refused.
 	incarnation string
-	// channelDial is the newest relay channel dial this incarnation's process numbered
-	// that the plane took, zero for none; it goes with the record and starts again with
-	// each incarnation, as the process's numbering does.
-	channelDial uint64
 	provider    config.ProviderKind
 	guestOS     []config.GuestOS
 	// wireVersion is the version registration settled on with this incarnation.
@@ -506,6 +505,7 @@ func (p *Plane) ForgetForTest(name string) {
 	defer p.mu.Unlock()
 
 	delete(p.nodes, name)
+	p.unpublishRegistration(name)
 }
 
 // RegistrationSettledForTest reports whether the named node is installed and no
@@ -657,23 +657,58 @@ func New(log *slog.Logger, deployment string, leaseTTL time.Duration, opts ...Op
 	return p
 }
 
-// claimDial records dial as the newest relay channel dial of node's process incarnation,
-// and says whether it is: false for another process, and for a dial no newer than one
-// already taken. Called under the book's lock, which comes before the plane's.
-func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
+// registered is what the relay channels read of a node's registration, kept apart from the
+// node's record: the channel book reads it under its own lock, and the plane's mutex may be
+// held across a ledger write. regMu is a leaf, never held across anything.
+type registered struct {
+	incarnation string
+	version     int
+	// dial is the newest relay channel dial this incarnation's process numbered that the
+	// plane took, zero for none; it starts again with each incarnation, as the process's
+	// numbering does, and goes with the registration.
+	dial uint64
+}
 
-	// THE WIRE TOO, in the same critical section that takes the number: a registration
-	// that kept the incarnation and dropped below the channel's wire since the book read
-	// it would otherwise have a channel taken that may not be opened on.
-	n, ok := p.nodes[nodeName]
-	if !ok || n.incarnation != incarnation || n.wireVersion < nodeapi.VersionRelayChannel ||
-		dial <= n.channelDial {
+// publishRegistration records n's registration for the relay channels. Caller holds p.mu,
+// so the record changes in the order the registrations do.
+func (p *Plane) publishRegistration(n *node) {
+	p.regMu.Lock()
+	defer p.regMu.Unlock()
+
+	if p.regs == nil {
+		p.regs = map[string]*registered{}
+	}
+
+	r, ok := p.regs[n.name]
+	if !ok || r.incarnation != n.incarnation {
+		r = &registered{}
+		p.regs[n.name] = r
+	}
+
+	r.incarnation, r.version = n.incarnation, n.wireVersion
+}
+
+// unpublishRegistration forgets a node's registration for the relay channels.
+func (p *Plane) unpublishRegistration(name string) {
+	p.regMu.Lock()
+	defer p.regMu.Unlock()
+
+	delete(p.regs, name)
+}
+
+// claimDial records dial as the newest relay channel dial of node's process incarnation,
+// and says whether it is: false for another process, for a wire below the channel's, and
+// for a dial no newer than one already taken, all read in the one critical section.
+func (p *Plane) claimDial(nodeName, incarnation string, dial uint64) bool {
+	p.regMu.Lock()
+	defer p.regMu.Unlock()
+
+	r, ok := p.regs[nodeName]
+	if !ok || r.incarnation != incarnation || r.version < nodeapi.VersionRelayChannel || dial <= r.dial {
 		return false
 	}
 
-	n.channelDial = dial
+	r.dial = dial
 
 	return true
 }
@@ -1595,10 +1630,6 @@ func (p *Plane) register(
 	// process passes the check and the fence is gone — the same bypass as an
 	// absent header, arriving through registration instead.
 	if req.Incarnation != "" {
-		if n.incarnation != req.Incarnation {
-			n.channelDial = 0
-		}
-
 		n.incarnation = req.Incarnation
 	}
 	// THE NEGOTIATED VERSION IS KEPT IN BOTH PLACES, and they answer different
@@ -1606,6 +1637,7 @@ func (p *Plane) register(
 	// in a separate process with no view of this map; this copy is what dispatch
 	// consults before sending a command a host's wire may not have.
 	n.wireVersion = negotiated
+	p.publishRegistration(n)
 	// NOR DOES IT SAY WHAT THE NAME'S PROCESS LAUNCHES, which a registration
 	// claiming no incarnation does not replace. Below VersionArchitectures it
 	// still clears the list, the direction that refuses rather than misplaces.
@@ -3195,6 +3227,7 @@ func (p *Plane) forgetNodeLocked(n *node) {
 	}
 
 	delete(p.nodes, n.name)
+	p.unpublishRegistration(n.name)
 }
 
 // rememberLateLocked keeps one tombstone past its node record, within the

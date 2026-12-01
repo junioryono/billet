@@ -247,12 +247,14 @@ type Session struct {
 	// ended is closed once the teardown that won has ended every stream: done waits for
 	// it, so a session seen done has no stream a reader is still blocked on.
 	ended chan struct{}
-	// openWritten is told each open that was written, before its answer is waited for, and
-	// acceptTurn each accept as it holds the connection, before it decides. Set only by
+	// openWritten is told each open that was written, before its answer is waited for,
+	// acceptTurn each accept as it holds the connection, before it decides, and openReserved
+	// each open given its id, before it waits for the connection. Set only by
 	// this package's tests, to put an event at exactly that point.
-	openWritten func()
-	acceptTurn  func()
-	done        chan struct{}
+	openWritten  func()
+	acceptTurn   func()
+	openReserved func()
+	done         chan struct{}
 }
 
 // Open runs the opening side of a session over conn until it, or ctx, ends.
@@ -375,7 +377,14 @@ func (s *Session) Open(ctx context.Context, open []byte) (*Stream, error) {
 		return nil, err
 	}
 
-	err = s.writeFrame(ctx.Done(), typeOpen, st.id, open)
+	if s.openReserved != nil {
+		s.openReserved()
+	}
+
+	// AN OPEN GIVEN UP BEFORE ITS FIRST BYTE IS NOT WRITTEN, whichever the wait for the
+	// connection chose: one already cancelled never holds the connection, or the opens
+	// behind it.
+	err = s.writeFrameThen(ctx.Done(), typeOpen, st.id, open, ctx.Err)
 	<-s.openLock
 
 	if err != nil {
@@ -474,15 +483,16 @@ func (s *Session) stream(id uint32) *Stream {
 	return s.streams[id]
 }
 
-// writeFrame writes one frame whole, waiting its turn on the connection until stop is
-// closed. A failed write ends the session.
-func (s *Session) writeFrame(stop <-chan struct{}, kind byte, id uint32, payload []byte) error {
-	return s.writeFrameThen(stop, kind, id, payload, nil)
+// writeFrame writes one frame whole, waiting its turn on the connection for as long as the
+// session lasts. A failed write ends the session.
+func (s *Session) writeFrame(kind byte, id uint32, payload []byte) error {
+	return s.writeFrameThen(nil, kind, id, payload, nil)
 }
 
-// writeFrameThen is writeFrame running before, if any, once the connection is this frame's
-// and before its first byte goes: the last moment nothing of it can have reached the peer.
-// An error from before leaves the frame unsent and is answered.
+// writeFrameThen writes one frame whole, waiting its turn until stop is closed. It runs
+// before, if any, once the connection is this frame's and before its first byte goes: the
+// last moment nothing of it can have reached the peer. An error from before leaves the
+// frame unsent and is answered.
 func (s *Session) writeFrameThen(stop <-chan struct{}, kind byte, id uint32, payload []byte,
 	before func() error,
 ) error {
@@ -1423,7 +1433,7 @@ func (st *Stream) send(kind byte, payload []byte) error {
 		}
 	}
 
-	return st.s.writeFrame(nil, kind, st.id, payload)
+	return st.s.writeFrame(kind, st.id, payload)
 }
 
 func (st *Stream) writeErr() error {
@@ -1462,7 +1472,7 @@ func (st *Stream) CloseWrite() error {
 	}
 	defer func() { <-st.sendLock }()
 
-	return st.s.writeFrame(nil, typeClose, st.id, nil)
+	return st.s.writeFrame(typeClose, st.id, nil)
 }
 
 // Close ends the stream both ways.

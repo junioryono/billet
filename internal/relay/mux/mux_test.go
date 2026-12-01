@@ -972,7 +972,7 @@ func TestTheFrameLayoutIsPinned(t *testing.T) {
 		_ = b.Close()
 	})
 
-	go func() { ignore(0, s.writeFrame(nil, typeData, 0x01020304, []byte("hi"))) }()
+	go func() { ignore(0, s.writeFrame(typeData, 0x01020304, []byte("hi"))) }()
 
 	got := make([]byte, 11)
 	if _, err := io.ReadFull(b, got); err != nil {

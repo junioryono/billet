@@ -404,3 +404,75 @@ func TestAnOpenReadDuringTeardownStartsNothing(t *testing.T) {
 		}
 	})
 }
+
+// AN OPEN GIVEN UP BEFORE ITS FIRST BYTE IS NEVER WRITTEN: cancelled while it waits for the
+// connection, it is not sent when the connection comes free, whichever the wait chose.
+// Several times, since which of two ready cases a wait takes is not ordered.
+func TestAnOpenGivenUpBeforeItsFirstByteIsNeverWritten(t *testing.T) {
+	t.Parallel()
+
+	for range 20 {
+		a, b := net.Pipe()
+		s := Open(t.Context(), a, Options{PingEvery: time.Hour, DeadAfter: time.Hour})
+
+		frames := make(chan frame, 16)
+
+		go func() {
+			defer close(frames)
+
+			for {
+				f, err := readFrame(b)
+				if err != nil {
+					return
+				}
+
+				frames <- f
+			}
+		}()
+
+		// THE CONNECTION IS HELD, and the open is stopped once it has its id, before it
+		// waits for the connection: both the cancellation and the connection are ready
+		// when it does.
+		s.wlock <- struct{}{}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		reserved := make(chan struct{})
+		proceed := make(chan struct{})
+
+		s.openReserved = func() {
+			close(reserved)
+			<-proceed
+		}
+
+		answered := make(chan error, 1)
+
+		go func() {
+			_, err := s.Open(ctx, nil)
+			answered <- err
+		}()
+
+		<-reserved
+		cancel()
+		<-s.wlock
+		close(proceed)
+
+		if err := <-answered; !errors.Is(err, context.Canceled) {
+			t.Fatalf("an open given up answered %v, want context.Canceled", err)
+		}
+
+		writeRaw(b, typePing, 0, make([]byte, 8))
+
+		for f := range frames {
+			if f.kind == typeOpen {
+				t.Fatal("an open given up before its first byte was written")
+			}
+
+			if f.kind == typePong {
+				break
+			}
+		}
+
+		_ = s.Close()
+		_ = b.Close()
+	}
+}

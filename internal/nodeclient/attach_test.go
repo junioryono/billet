@@ -421,3 +421,42 @@ func TestASupersededProcessCannotDialAChannel(t *testing.T) {
 var _ nodeclient.StreamOpener = (*guestTerminal)(nil)
 
 func containsText(err error, text string) bool { return strings.Contains(err.Error(), text) }
+
+// A NODE WHOSE HTTP CLIENT HAS A TIMEOUT STILL DIALS ITS CHANNEL, and keeps its timeout: the
+// upgrade is bounded by its own handshake, and a client Timeout would otherwise hand back a
+// channel that cannot be written to.
+func TestAClientWithATimeoutStillDialsItsChannel(t *testing.T) {
+	t.Parallel()
+
+	_, c := harnessWithCommandTimeout(t, 30*time.Second)
+
+	client := &http.Client{Timeout: time.Minute}
+
+	timed, err := nodeclient.New(nodeclient.Options{Base: c.BaseForTest(), Node: "n1", HTTP: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := timed.Register(t.Context(), nodeclient.Registration{
+		Provider: config.ProviderDocker, Deployment: deployment, VCPU: testNodeVCPU, Memory: testNodeMemory,
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	conn, err := timed.DialChannel(t.Context(), nodeapi.ChannelInteractive)
+	if err != nil {
+		t.Fatalf("a client with a Timeout could not dial its channel: %v", err)
+	}
+
+	// THE CHANNEL CARRIES BYTES: the plane's side writes a frame of its own once it is
+	// taken, a ping, within its keepalive; a write from this side is what was refused before.
+	if _, err := conn.Write([]byte{8, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 1}); err != nil {
+		t.Errorf("the channel could not be written to: %v", err)
+	}
+
+	_ = conn.Close()
+
+	if client.Timeout != time.Minute {
+		t.Errorf("dialling changed the node's client's Timeout to %v", client.Timeout)
+	}
+}

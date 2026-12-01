@@ -223,7 +223,7 @@ func TestASlowWriteThatMovesKeepsTheSession(t *testing.T) {
 		}()
 
 		// SIXTEEN PIECES A SECOND EACH: sixteen seconds against a three-second bound.
-		if err := s.writeFrame(nil, typeData, 1, make([]byte, MaxPayload)); err != nil {
+		if err := s.writeFrame(typeData, 1, make([]byte, MaxPayload)); err != nil {
 			t.Fatalf("a slow write that moved failed: %v", err)
 		}
 
