@@ -370,7 +370,10 @@ func TestTheNodesHalfHasADeadlineOfItsOwn(t *testing.T) {
 
 	go func() { _, _ = io.Copy(io.Discard, guest) }() //nolint:errcheck // a guest that never answers
 
-	unbind := bound(context.Background(), node, 50*time.Millisecond) //nolint:usetesting // a context with no deadline is the case
+	unbind, err := bound(context.Background(), node, 50*time.Millisecond) //nolint:usetesting // a context with no deadline is the case
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer unbind()
 
 	if _, err := node.Read(make([]byte, 1)); err == nil || !errors.Is(err, context.DeadlineExceeded) && !isTimeout(err) {
@@ -415,7 +418,7 @@ func TestTheGuestRefusesARequestItDoesNotKnow(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := readReply(bufio.NewReader(conn)); !errors.Is(err, c.want) {
+			if _, err := readReply(bufio.NewReader(conn), startRefusals); !errors.Is(err, c.want) {
 				t.Errorf("the guest answered %v, want %v", err, c.want)
 			}
 
@@ -505,7 +508,7 @@ func FuzzReadReply(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		r, err := readReply(bufio.NewReader(bytes.NewReader(data)))
+		r, err := readReply(bufio.NewReader(bytes.NewReader(data)), startRefusals)
 		if err != nil {
 			e, ok := errors.AsType[*Error](err)
 			if !ok || (e.Code != CodeUnknown && !known(e.Code)) {
@@ -552,13 +555,169 @@ func TestReadReplyAcceptsWhatAGuestShouldSay(t *testing.T) {
 	t.Parallel()
 
 	for _, good := range []string{okStart, `{"ok":true,"state":"idle","profile":30067}`} {
-		if _, err := readReply(bufio.NewReader(strings.NewReader(good + "\n"))); err != nil {
+		if _, err := readReply(bufio.NewReader(strings.NewReader(good+"\n")), startRefusals); err != nil {
 			t.Errorf("%s was refused: %v", good, err)
 		}
 	}
 
-	_, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"identity_mismatch","field":"timezone"}` + "\n")))
+	_, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"identity_mismatch","field":"timezone"}`+"\n")),
+		startRefusals)
 	if e, ok := errors.AsType[*Error](err); !ok || e.Code != CodeIdentityMismatch || e.Field != "timezone" {
 		t.Errorf("a refusal on a field: %v", err)
 	}
+}
+
+// A REPLY NAMES EACH MEMBER ONCE, ok AMONG THEM, AND A REFUSAL IS ONE ITS REQUEST CAN
+// MEET: anything else is a guest that does not follow the protocol.
+func TestAReplyIsHeldToItsMembersAndItsRequest(t *testing.T) {
+	t.Parallel()
+
+	for name, c := range map[string]struct {
+		line     string
+		refusals []Code
+	}{
+		"a refusal without ok":         {`{"error":"busy"}`, startRefusals},
+		"ok twice":                     {`{"ok":false,"ok":true,"state":"running","launch":"` + testLaunch + `"}`, startRefusals},
+		"a state twice":                {`{"ok":true,"state":"running","state":"idle"}`, statusRefusals},
+		"an unclean exit to a status":  {`{"ok":false,"error":"unclean_exit"}`, statusRefusals},
+		"not unique to a stop":         {`{"ok":false,"error":"not_unique"}`, stopRefusals},
+		"not an object":                {`["ok"]`, startRefusals},
+		"an identity mismatch to stop": {`{"ok":false,"error":"identity_mismatch","field":"cpus"}`, stopRefusals},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := readReply(bufio.NewReader(strings.NewReader(c.line+"\n")), c.refusals)
+			if !errors.Is(err, ErrUnknown) {
+				t.Errorf("readReply = %v, want ErrUnknown", err)
+			}
+		})
+	}
+
+	if _, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"busy"}`+"\n")), stopRefusals); !errors.Is(err, ErrBusy) {
+		t.Errorf("a refusal its request can meet: %v, want ErrBusy", err)
+	}
+}
+
+// replyFrom is a guest that answers one request with reply and closes.
+func replyFrom(t *testing.T, reply string) net.Conn {
+	t.Helper()
+
+	node, guest := net.Pipe()
+	t.Cleanup(func() {
+		_ = node.Close()
+		_ = guest.Close()
+	})
+
+	go func() {
+		defer guest.Close()
+
+		if _, err := bufio.NewReader(guest).ReadString('\n'); err != nil {
+			return
+		}
+
+		_, _ = io.WriteString(guest, reply) //nolint:errcheck // a node that hung up
+	}()
+
+	return node
+}
+
+// EVERY STATE THE ENGINE SAYS REACHES THE NODE: idle and starting with no launch, and
+// every other with one; never the other way round.
+func TestStatusCarriesEveryStateTheEngineSays(t *testing.T) {
+	t.Parallel()
+
+	for _, state := range states {
+		for _, launch := range []string{"", testLaunch} {
+			t.Run(string(state)+"/"+map[bool]string{true: "with", false: "without"}[launch != ""], func(t *testing.T) {
+				t.Parallel()
+
+				f := &fakeBrowsers{report: Report{State: state, Launch: launch}}
+
+				report, err := Status(t.Context(), answering(t, f))
+
+				// WRITTEN OUT, not asked of the code under test: idle and starting name no
+				// launch, and every other state names one.
+				ok := (state == StateIdle || state == StateStarting) == (launch == "")
+
+				switch {
+				case ok && (err != nil || report != f.report):
+					t.Errorf("Status = %+v, %v; want %+v", report, err, f.report)
+				case !ok && !errors.Is(err, ErrUnknown):
+					t.Errorf("Status = %+v, %v; want ErrUnknown", report, err)
+				}
+			})
+		}
+	}
+}
+
+// A REPLY WITH ANYTHING AFTER IT IS NOT A REPLY, with a body or without.
+func TestAReplyWithBytesAfterItIsRefused(t *testing.T) {
+	t.Parallel()
+
+	if _, err := Status(t.Context(), replyFrom(t, `{"ok":true,"state":"idle"}`+"\nmore")); !errors.Is(err, ErrUnknown) {
+		t.Errorf("a status with bytes after it: %v, want ErrUnknown", err)
+	}
+
+	if _, err := Stop(t.Context(), replyFrom(t, `{"ok":true,"state":"idle"}`+"\nmore"), testLaunch, false,
+		io.Discard); !errors.Is(err, ErrUnknown) {
+		t.Errorf("a stop with bytes after it: %v, want ErrUnknown", err)
+	}
+
+	if report, err := Status(t.Context(), replyFrom(t, `{"ok":true,"state":"idle"}`+"\n")); err != nil ||
+		report.State != StateIdle {
+		t.Errorf("a status that ends where it should: %+v, %v", report, err)
+	}
+}
+
+// failingWriter is a destination that cannot be written.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+// THE NODE'S OWN FAILURE IS SAID AS ITS OWN: a full disk is not a guest that sent too
+// little.
+func TestAStopSaysItsOwnWriteFailed(t *testing.T) {
+	t.Parallel()
+
+	_, err := Stop(t.Context(), replyFrom(t, `{"ok":true,"state":"idle","profile":4}`+"\nPACK"), testLaunch, true,
+		failingWriter{})
+	if !errors.Is(err, syscall.ENOSPC) || errors.Is(err, ErrUnknown) {
+		t.Errorf("Stop = %v, want the destination's own failure", err)
+	}
+
+	if _, err := Stop(t.Context(), replyFrom(t, ""), testLaunch, true, nil); !errors.Is(err, ErrRequestInvalid) {
+		t.Errorf("a save with nowhere to write it: %v, want ErrRequestInvalid", err)
+	}
+}
+
+// noDeadline is a connection that takes no deadline.
+type noDeadline struct{ net.Conn }
+
+func (noDeadline) SetDeadline(time.Time) error { return errors.New("no deadline here") }
+
+// A CONNECTION THAT TAKES NO DEADLINE IS REFUSED BEFORE ANYTHING IS SENT ON IT.
+func TestAConnectionWithoutADeadlineIsRefused(t *testing.T) {
+	t.Parallel()
+
+	node, guest := net.Pipe()
+	t.Cleanup(func() {
+		_ = node.Close()
+		_ = guest.Close()
+	})
+
+	sent := make(chan struct{})
+
+	go func() {
+		defer close(sent)
+
+		_, _ = guest.Read(make([]byte, 1)) //nolint:errcheck // whether anything came is what close says
+	}()
+
+	if _, err := Status(t.Context(), noDeadline{node}); err == nil {
+		t.Fatal("a status on a connection without a deadline was asked")
+	}
+
+	_ = node.Close()
+	<-sent
 }

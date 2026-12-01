@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/url"
 	"slices"
 	"sync"
 	"time"
@@ -21,11 +22,12 @@ import (
 // screencast, the focused field, the pages there are and whether this viewer holds
 // input. On ViewPort nothing a viewer sends is acted on. On InputPort the viewer that
 // joined last holds input: it may choose the page to watch and send pointer, touch, key
-// and text events, each naming the page it was watching, so an event meant for one page
-// never reaches another. One screencast runs, on the page being watched, and every
-// viewer is sent its latest frame and its latest list of pages and focus: one that
-// cannot keep up misses some rather than holding the others back. Input is dispatched
-// and never recorded, and nothing a page shows or a person types reaches a log.
+// and text events, each naming the page and the document it was watching, as a frame
+// names them, so an event meant for one site is dropped once its page has gone or gone
+// to another site. One screencast runs, on the page being watched, and every viewer is
+// sent its latest frame and its latest list of pages and focus: one that cannot keep up
+// misses some rather than holding the others back. Input is dispatched and never
+// recorded, and nothing a page shows or a person types reaches a log.
 
 // The frame kinds.
 const (
@@ -60,9 +62,12 @@ const (
 	inputCallBound   = 5 * time.Second
 	castCallBound    = 10 * time.Second
 	viewerControl    = 8
-	focusEvery       = 250 * time.Millisecond
-	castQuality      = 70
-	castMaxSide      = 1920
+	// pendingViewers is how many connections a port holds beyond its viewers, joined or
+	// turned away; one more is closed at once.
+	pendingViewers = 2
+	focusEvery     = 250 * time.Millisecond
+	castQuality    = 70
+	castMaxSide    = 1920
 )
 
 // errViewerFrame is a viewer's frame past the bound.
@@ -104,12 +109,26 @@ func frameBytes(kind byte, payload []byte) []byte {
 	return buf
 }
 
-// livePage is one page there is to watch.
+// livePage is one page there is to watch. doc is its document's number, never reused
+// in a browser: a page's target outlives a navigation, so an event bound to the target
+// alone would follow the tab to the next site.
 type livePage struct {
 	session string
 	target  string
+	doc     uint64
 	url     string
 	title   string
+}
+
+// origin is the site a page's address is on: its scheme and host, or the whole address
+// when it has no host (about:blank, data:).
+func origin(address string) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Host == "" {
+		return address
+	}
+
+	return u.Scheme + "://" + u.Host
 }
 
 // viewer is one connection watching. What changes often waits in a slot of one, the
@@ -117,6 +136,7 @@ type livePage struct {
 // each arrive (whether it holds input, that the browser ended).
 type viewer struct {
 	input bool
+	seq   uint64
 	frame chan []byte
 	pages chan []byte
 	focus chan []byte
@@ -167,13 +187,18 @@ type hub struct {
 	log  *slog.Logger
 	kick chan struct{}
 
-	input sync.Mutex
+	// input is a lock of one slot, a channel so that a wait on it is one a test's bubble
+	// can see.
+	input chan struct{}
 
 	mu       sync.Mutex
 	closed   bool
 	pages    []livePage
+	docs     uint64
+	joined   uint64
 	selected string
 	casting  string
+	last     []byte
 	world    int64
 	viewers  map[*viewer]struct{}
 	inputs   int
@@ -182,8 +207,12 @@ type hub struct {
 }
 
 func newHub(cdp cdpCaller, log *slog.Logger) *hub {
-	return &hub{cdp: cdp, log: log, kick: make(chan struct{}, 1), viewers: map[*viewer]struct{}{}}
+	return &hub{cdp: cdp, log: log, kick: make(chan struct{}, 1), input: make(chan struct{}, 1),
+		viewers: map[*viewer]struct{}{}}
 }
+
+func (h *hub) lockInput()   { h.input <- struct{}{} }
+func (h *hub) unlockInput() { <-h.input }
 
 func (h *hub) poke() {
 	select {
@@ -208,34 +237,43 @@ func (h *hub) currentLocked() (livePage, bool) {
 	return h.pages[len(h.pages)-1], true
 }
 
-// castingTargetLocked is the target of the page being cast, or "".
-func (h *hub) castingTargetLocked() string {
+// castingLocked is the page being cast.
+func (h *hub) castingLocked() (livePage, bool) {
 	if h.casting == "" {
-		return ""
+		return livePage{}, false
 	}
 
 	if i := slices.IndexFunc(h.pages, func(p livePage) bool { return p.session == h.casting }); i >= 0 {
-		return h.pages[i].target
+		return h.pages[i], true
 	}
 
-	return ""
+	return livePage{}, false
+}
+
+// castLocked makes session the one cast, with nothing yet of it: no world, no focus,
+// no frame.
+func (h *hub) castLocked(session string) {
+	h.casting = session
+	h.world = 0
+	h.last = nil
+	h.focus = Focus{}
+	h.tellFocusLocked()
+	h.tellPagesLocked()
 }
 
 // run keeps the one screencast on the page being watched while anyone watches, and
-// reads its focused field, until ctx ends. It is the only caller of start and stop, so
-// they never interleave.
+// reads its focused field on a loop of its own, until ctx ends. It is the only caller
+// of start and stop, so they never interleave.
 func (h *hub) run(ctx context.Context) {
-	look := time.NewTicker(focusEvery)
-	defer look.Stop()
+	var focus sync.WaitGroup
+	defer focus.Wait()
+
+	focus.Go(func() { h.watchFocus(ctx) })
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-look.C:
-			h.pollFocus(ctx)
-
-			continue
 		case <-h.kick:
 		}
 
@@ -249,6 +287,12 @@ func (h *hub) run(ctx context.Context) {
 		}
 
 		have := h.casting
+
+		// CAST BEFORE IT IS STARTED: Chrome's first frame can arrive before the start's
+		// answer, and a static page sends no second.
+		if want != have {
+			h.castLocked(want)
+		}
 		h.mu.Unlock()
 
 		if want == have {
@@ -259,26 +303,40 @@ func (h *hub) run(ctx context.Context) {
 			callBounded(ctx, h.cdp, have, "Page.stopScreencast", nil)
 		}
 
-		if want != "" {
-			// IN FRONT, since a tab behind another draws nothing to cast.
-			callBounded(ctx, h.cdp, want, "Page.bringToFront", nil)
-
-			params := map[string]any{"format": "jpeg", "quality": castQuality, "maxWidth": castMaxSide,
-				"maxHeight": castMaxSide, "everyNthFrame": 1}
-			if err := callBoundedErr(ctx, h.cdp, want, "Page.startScreencast", params, castCallBound); err != nil {
-				h.log.Info("could not start the screencast of the watched page")
-
-				want = ""
-			}
+		if want == "" {
+			continue
 		}
 
-		h.mu.Lock()
-		h.casting = want
-		h.world = 0
-		h.focus = Focus{}
-		h.tellFocusLocked()
-		h.tellPagesLocked()
-		h.mu.Unlock()
+		// IN FRONT, since a tab behind another draws nothing to cast.
+		callBounded(ctx, h.cdp, want, "Page.bringToFront", nil)
+
+		params := map[string]any{"format": "jpeg", "quality": castQuality, "maxWidth": castMaxSide,
+			"maxHeight": castMaxSide, "everyNthFrame": 1}
+		if err := callBoundedErr(ctx, h.cdp, want, "Page.startScreencast", params, castCallBound); err != nil {
+			h.log.Info("could not start the screencast of the watched page")
+
+			h.mu.Lock()
+			if h.casting == want {
+				h.castLocked("")
+			}
+			h.mu.Unlock()
+		}
+	}
+}
+
+// watchFocus reads the watched page's focused field every focusEvery until ctx ends,
+// apart from the screencast's loop, so a slow page never delays a change of page.
+func (h *hub) watchFocus(ctx context.Context) {
+	look := time.NewTicker(focusEvery)
+	defer look.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-look.C:
+			h.pollFocus(ctx)
+		}
 	}
 }
 
@@ -311,8 +369,10 @@ func mustJSON(v any) []byte {
 	return b
 }
 
-// clip is s cut to at most n bytes, on a rune boundary.
-func clip(s string, n int) string {
+// clip is s cut to at most maxPageText bytes, on a rune boundary.
+func clip(s string) string {
+	n := maxPageText
+
 	if len(s) <= n {
 		return s
 	}
@@ -337,8 +397,8 @@ func (h *hub) pagesJSONLocked() []byte {
 	}{Pages: []entry{}}
 
 	for _, p := range h.pages {
-		out.Pages = append(out.Pages, entry{ID: p.target, URL: clip(p.url, maxPageText),
-			Title: clip(p.title, maxPageText), Watched: h.casting != "" && p.session == h.casting})
+		out.Pages = append(out.Pages, entry{ID: p.target, URL: clip(p.url),
+			Title: clip(p.title), Watched: h.casting != "" && p.session == h.casting})
 	}
 
 	return mustJSON(out)
@@ -361,7 +421,7 @@ func (h *hub) tellFocusLocked() {
 }
 
 // addPage is a page attached and prepared.
-func (h *hub) addPage(session, target, url, title string) {
+func (h *hub) addPage(session, target, address, title string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -369,7 +429,9 @@ func (h *hub) addPage(session, target, url, title string) {
 		return
 	}
 
-	h.pages = append(h.pages, livePage{session: session, target: target, url: url, title: title})
+	h.docs++
+	h.pages = append(h.pages, livePage{session: session, target: target, doc: h.docs,
+		url: clip(address), title: clip(title)})
 	h.tellPagesLocked()
 	h.poke()
 }
@@ -388,6 +450,7 @@ func (h *hub) removePage(session, target string) {
 		// GONE WITH ITS PAGE: nothing to stop.
 		h.casting = ""
 		h.world = 0
+		h.last = nil
 
 		if h.focus != (Focus{}) {
 			h.focus = Focus{}
@@ -399,17 +462,29 @@ func (h *hub) removePage(session, target string) {
 	h.poke()
 }
 
-// updatePage is a page's new address or title.
-func (h *hub) updatePage(target, url, title string) {
+// updatePage is a page's new address or title. A page gone to another site is a new
+// document: what was sent for the last one is dropped, and so is its frame.
+func (h *hub) updatePage(target, address, title string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	address, title = clip(address), clip(title)
+
 	i := slices.IndexFunc(h.pages, func(p livePage) bool { return p.target == target })
-	if i < 0 || (h.pages[i].url == url && h.pages[i].title == title) {
+	if i < 0 || (h.pages[i].url == address && h.pages[i].title == title) {
 		return
 	}
 
-	h.pages[i].url, h.pages[i].title = url, title
+	if origin(h.pages[i].url) != origin(address) {
+		h.docs++
+		h.pages[i].doc = h.docs
+
+		if h.pages[i].session == h.casting {
+			h.last = nil
+		}
+	}
+
+	h.pages[i].url, h.pages[i].title = address, title
 	h.tellPagesLocked()
 }
 
@@ -428,10 +503,11 @@ type screencastFrame struct {
 	} `json:"metadata"`
 }
 
-// frameMeta is what a viewer is told of a frame: the page it shows, which an input
-// event names back, and how it maps onto the page.
+// frameMeta is what a viewer is told of a frame: the page and the document it shows,
+// which an input event names back, and how it maps onto the page.
 type frameMeta struct {
 	Page      string  `json:"page"`
+	Doc       uint64  `json:"doc"`
 	OffsetTop float64 `json:"offset_top"`
 	PageScale float64 `json:"page_scale"`
 	Width     float64 `json:"width"`
@@ -460,11 +536,12 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	if session != h.casting {
+	page, ok := h.castingLocked()
+	if !ok || session != h.casting {
 		return
 	}
 
-	meta := mustJSON(frameMeta{Page: h.castingTargetLocked(), OffsetTop: f.Metadata.OffsetTop,
+	meta := mustJSON(frameMeta{Page: page.target, Doc: page.doc, OffsetTop: f.Metadata.OffsetTop,
 		PageScale: f.Metadata.PageScaleFactor, Width: f.Metadata.DeviceWidth, Height: f.Metadata.DeviceHeight,
 		ScrollX: f.Metadata.ScrollOffsetX, ScrollY: f.Metadata.ScrollOffsetY, Timestamp: f.Metadata.Timestamp})
 
@@ -477,6 +554,9 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 	payload = append(payload, meta...)
 	payload = append(payload, jpeg...)
 	frame := frameBytes(kindFrame, payload)
+
+	// KEPT FOR WHOEVER JOINS NEXT: a page that does not change sends no other.
+	h.last = frame
 
 	for v := range h.viewers {
 		latest(v.frame, frame)
@@ -553,21 +633,48 @@ func (h *hub) pollFocus(ctx context.Context) {
 	}
 }
 
-// join adds a viewer, on InputPort taking input from whoever held it, in room of its
-// own port's.
-func (h *hub) join(input bool) (*viewer, bool) {
-	h.input.Lock()
-	defer h.input.Unlock()
+// join adds a viewer in room of its own port's, answering it or why it was turned away
+// (kindEnded, kindRefused). On InputPort it takes input from whoever held it: the
+// newest joiner holds input, so where the port is full the oldest input viewer that
+// does not hold it is ended to make room. A view never waits on input.
+func (h *hub) join(input bool) (*viewer, byte) {
+	if input {
+		h.lockInput()
+		defer h.unlockInput()
+	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	views := len(h.viewers) - h.inputs
-	if h.closed || (input && h.inputs >= maxInputViewers) || (!input && views >= maxViewers) {
-		return nil, false
+	if h.closed {
+		return nil, kindEnded
 	}
 
+	if !input && len(h.viewers)-h.inputs >= maxViewers {
+		return nil, kindRefused
+	}
+
+	if input && h.inputs >= maxInputViewers {
+		var oldest *viewer
+
+		for v := range h.viewers {
+			if v.input && v != h.holder && (oldest == nil || v.seq < oldest.seq) {
+				oldest = v
+			}
+		}
+
+		if oldest == nil {
+			return nil, kindRefused
+		}
+
+		oldest.sendCtrl(frameBytes(kindEnded, nil))
+		h.removeLocked(oldest)
+	}
+
+	h.joined++
+
 	v := newViewer(input)
+	v.seq = h.joined
 	h.viewers[v] = struct{}{}
 
 	if input {
@@ -583,19 +690,18 @@ func (h *hub) join(input bool) (*viewer, bool) {
 	v.sendCtrl(frameBytes(kindInput, mustJSON(map[string]bool{"held": input})))
 	latest(v.pages, frameBytes(kindPages, h.pagesJSONLocked()))
 	latest(v.focus, frameBytes(kindFocus, mustJSON(h.focus)))
+
+	if h.last != nil {
+		latest(v.frame, h.last)
+	}
+
 	h.poke()
 
-	return v, true
+	return v, 0
 }
 
-// leave removes a viewer.
-func (h *hub) leave(v *viewer) {
-	h.input.Lock()
-	defer h.input.Unlock()
-
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
+// removeLocked takes v out of the hub and ends it.
+func (h *hub) removeLocked(v *viewer) {
 	if _, ok := h.viewers[v]; ok {
 		delete(h.viewers, v)
 
@@ -609,6 +715,20 @@ func (h *hub) leave(v *viewer) {
 	}
 
 	v.end()
+}
+
+// leave removes a viewer. An input viewer's leaving waits for an event in flight, as a
+// change of holder does.
+func (h *hub) leave(v *viewer) {
+	if v.input {
+		h.lockInput()
+		defer h.unlockInput()
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	h.removeLocked(v)
 	h.poke()
 }
 
@@ -646,17 +766,17 @@ func (h *hub) choose(v *viewer, target string) {
 	}
 }
 
-// dispatch sends one input event from v to page, if v holds input and page is the one
-// being watched. The input lock is held throughout, so no change of holder can come
-// between the check and the event.
-func (h *hub) dispatch(ctx context.Context, v *viewer, page, method string, params any) {
-	h.input.Lock()
-	defer h.input.Unlock()
+// dispatch sends one input event from v to the page and document it names, if v holds
+// input and that document is the one being watched. The input lock is held throughout,
+// so no change of holder can come between the check and the event.
+func (h *hub) dispatch(ctx context.Context, v *viewer, ev inputTarget, method string, params any) {
+	h.lockInput()
+	defer h.unlockInput()
 
 	h.mu.Lock()
 	session := ""
 
-	if v.input && h.holder == v && page != "" && page == h.castingTargetLocked() {
+	if p, ok := h.castingLocked(); ok && v.input && h.holder == v && ev.page == p.target && ev.doc == p.doc {
 		session = h.casting
 	}
 	h.mu.Unlock()
@@ -678,6 +798,11 @@ func serveLive(ctx context.Context, l net.Listener, source func() *hub, input bo
 	conns := newConnSet(ctx, l)
 	defer conns.wait()
 
+	limit := maxViewers + pendingViewers
+	if input {
+		limit = maxInputViewers + pendingViewers
+	}
+
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -695,7 +820,7 @@ func serveLive(ctx context.Context, l net.Listener, source func() *hub, input bo
 			continue
 		}
 
-		conns.serve(conn, func() { serveViewer(ctx, conn, source(), input, log) })
+		conns.serveUpTo(conn, limit, func() { serveViewer(ctx, conn, source(), input, log) })
 	}
 }
 
@@ -707,9 +832,9 @@ func serveViewer(ctx context.Context, conn net.Conn, h *hub, input bool, log *sl
 		return
 	}
 
-	v, ok := h.join(input)
-	if !ok {
-		turnAway(conn, kindRefused, log)
+	v, why := h.join(input)
+	if v == nil {
+		turnAway(conn, why, log)
 
 		return
 	}
@@ -717,6 +842,8 @@ func serveViewer(ctx context.Context, conn net.Conn, h *hub, input bool, log *sl
 
 	written := make(chan struct{})
 
+	// THE WRITER CLOSES THE CONNECTION, once what must arrive (the ended frame among it)
+	// has gone, so nothing closes it under that last write.
 	go func() {
 		defer close(written)
 		defer conn.Close()
@@ -726,7 +853,6 @@ func serveViewer(ctx context.Context, conn net.Conn, h *hub, input bool, log *sl
 
 	readViewer(ctx, conn, h, v)
 	v.end()
-	_ = conn.Close()
 	<-written
 }
 
@@ -794,11 +920,13 @@ func writeViewer(conn net.Conn, v *viewer) {
 	}
 }
 
-// readViewer reads v's frames until the connection ends, acting on what v may send.
+// readViewer reads v's frames until the connection ends or v does, acting on what v may
+// send. An ended v's reader is woken by a deadline, never a close, so its writer can
+// still send what must arrive.
 func readViewer(ctx context.Context, conn net.Conn, h *hub, v *viewer) {
 	go func() {
 		<-v.done
-		_ = conn.Close()
+		_ = conn.SetReadDeadline(time.Now()) //nolint:errcheck // a connection that takes none is closed by its writer
 	}()
 
 	for {
@@ -825,12 +953,12 @@ func readViewer(ctx context.Context, conn net.Conn, h *hub, v *viewer) {
 			continue
 		}
 
-		page, method, params, ok := inputEvent(kind, payload)
+		target, method, params, ok := inputEvent(kind, payload)
 		if !ok {
 			continue
 		}
 
-		h.dispatch(ctx, v, page, method, params)
+		h.dispatch(ctx, v, target, method, params)
 	}
 }
 
@@ -867,9 +995,13 @@ func (s *connSet) closeAll() {
 
 // serve runs f for conn in a goroutine of its own, closing conn when f returns; a
 // connection accepted after the end is closed at once.
-func (s *connSet) serve(conn net.Conn, f func()) {
+func (s *connSet) serve(conn net.Conn, f func()) { s.serveUpTo(conn, math.MaxInt, f) }
+
+// serveUpTo is serve while the set holds fewer than limit connections; one past it is
+// closed at once, before anything is spent on it.
+func (s *connSet) serveUpTo(conn net.Conn, limit int, f func()) {
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || len(s.conns) >= limit {
 		s.mu.Unlock()
 
 		_ = conn.Close()
@@ -893,11 +1025,11 @@ func (s *connSet) serve(conn net.Conn, f func()) {
 	})
 }
 
-// wait stops tying the set to its context, closes the listener and waits for every
-// connection's work to end.
+// wait closes the listener and every connection, whatever ended the server, and waits
+// for every connection's work to end: a server that failed leaves no client waiting.
 func (s *connSet) wait() {
 	s.stop()
-	_ = s.l.Close()
+	s.closeAll()
 	s.wg.Wait()
 }
 
@@ -917,6 +1049,7 @@ var (
 
 type pointerEvent struct {
 	Page      string  `json:"page"`
+	Doc       uint64  `json:"doc"`
 	Type      string  `json:"type"`
 	X         float64 `json:"x"`
 	Y         float64 `json:"y"`
@@ -936,6 +1069,7 @@ type touchPoint struct {
 
 type touchEvent struct {
 	Page      string       `json:"page"`
+	Doc       uint64       `json:"doc"`
 	Type      string       `json:"type"`
 	Points    []touchPoint `json:"points"`
 	Modifiers int          `json:"modifiers"`
@@ -943,6 +1077,7 @@ type touchEvent struct {
 
 type keyEvent struct {
 	Page      string `json:"page"`
+	Doc       uint64 `json:"doc"`
 	Type      string `json:"type"`
 	Key       string `json:"key"`
 	Code      string `json:"code"`
@@ -954,18 +1089,27 @@ type keyEvent struct {
 
 type textEvent struct {
 	Page string `json:"page"`
+	Doc  uint64 `json:"doc"`
 	Text string `json:"text"`
 }
 
-// inputEvent is a viewer's input frame as the page it names and the CDP command it
-// becomes, held to bounds a person's pointer, finger or keyboard keeps to. Anything
-// else, an event that names no page among it, is dropped.
-func inputEvent(kind byte, payload []byte) (string, string, any, bool) {
+// inputTarget is the page and document an input event names.
+type inputTarget struct {
+	page string
+	doc  uint64
+}
+
+func (t inputTarget) named() bool { return t.page != "" && t.doc != 0 }
+
+// inputEvent is a viewer's input frame as the page and document it names and the CDP
+// command it becomes, held to bounds a person's pointer, finger or keyboard keeps to.
+// Anything else, an event that names no page or document among it, is dropped.
+func inputEvent(kind byte, payload []byte) (inputTarget, string, any, bool) {
 	switch kind {
 	case kindPointer:
 		var e pointerEvent
 		if decodeStrict(payload, &e) != nil {
-			return "", "", nil, false
+			return inputTarget{}, "", nil, false
 		}
 
 		t, ok := mouseTypes[e.Type]
@@ -973,52 +1117,52 @@ func inputEvent(kind byte, payload []byte) (string, string, any, bool) {
 			e.Button = "none"
 		}
 
-		if !ok || e.Page == "" || !finite(e.X) || !finite(e.Y) || !finite(e.DeltaX) || !finite(e.DeltaY) ||
+		if !ok || !(inputTarget{e.Page, e.Doc}).named() || !finite(e.X) || !finite(e.Y) || !finite(e.DeltaX) || !finite(e.DeltaY) ||
 			e.X < 0 || e.Y < 0 || !slices.Contains(mouseButtons, e.Button) || e.Buttons < 0 || e.Buttons > 31 ||
 			e.Clicks < 0 || e.Clicks > 3 || e.Modifiers < 0 || e.Modifiers > 15 {
-			return "", "", nil, false
+			return inputTarget{}, "", nil, false
 		}
 
-		return e.Page, "Input.dispatchMouseEvent", map[string]any{"type": t, "x": e.X, "y": e.Y,
+		return inputTarget{e.Page, e.Doc}, "Input.dispatchMouseEvent", map[string]any{"type": t, "x": e.X, "y": e.Y,
 			"button": e.Button, "buttons": e.Buttons, "clickCount": e.Clicks, "deltaX": e.DeltaX,
 			"deltaY": e.DeltaY, "modifiers": e.Modifiers}, true
 	case kindTouch:
 		var e touchEvent
 		if decodeStrict(payload, &e) != nil {
-			return "", "", nil, false
+			return inputTarget{}, "", nil, false
 		}
 
 		t, ok := touchTypes[e.Type]
 		ending := e.Type == "end" || e.Type == "cancel"
 
-		if !ok || e.Page == "" || len(e.Points) > maxTouchPoints || (ending && len(e.Points) != 0) ||
+		if !ok || !(inputTarget{e.Page, e.Doc}).named() || len(e.Points) > maxTouchPoints || (ending && len(e.Points) != 0) ||
 			(!ending && len(e.Points) == 0) || e.Modifiers < 0 || e.Modifiers > 15 {
-			return "", "", nil, false
+			return inputTarget{}, "", nil, false
 		}
 
 		points := make([]map[string]any, 0, len(e.Points))
 
 		for _, p := range e.Points {
 			if !finite(p.X) || !finite(p.Y) || p.X < 0 || p.Y < 0 || p.ID < 0 || p.ID > 1<<20 {
-				return "", "", nil, false
+				return inputTarget{}, "", nil, false
 			}
 
 			points = append(points, map[string]any{"x": p.X, "y": p.Y, "id": p.ID})
 		}
 
-		return e.Page, "Input.dispatchTouchEvent", map[string]any{"type": t, "touchPoints": points,
+		return inputTarget{e.Page, e.Doc}, "Input.dispatchTouchEvent", map[string]any{"type": t, "touchPoints": points,
 			"modifiers": e.Modifiers}, true
 	case kindKey:
 		var e keyEvent
 		if decodeStrict(payload, &e) != nil {
-			return "", "", nil, false
+			return inputTarget{}, "", nil, false
 		}
 
 		t, ok := keyTypes[e.Type]
-		if !ok || e.Page == "" || len(e.Key) > maxKeyText || len(e.Code) > maxKeyText || len(e.Text) > maxKeyText ||
+		if !ok || !(inputTarget{e.Page, e.Doc}).named() || len(e.Key) > maxKeyText || len(e.Code) > maxKeyText || len(e.Text) > maxKeyText ||
 			!utf8.ValidString(e.Key+e.Code+e.Text) || e.KeyCode < 0 || e.KeyCode > 255 || e.Location < 0 ||
 			e.Location > 3 || e.Modifiers < 0 || e.Modifiers > 15 {
-			return "", "", nil, false
+			return inputTarget{}, "", nil, false
 		}
 
 		params := map[string]any{"type": t, "key": e.Key, "code": e.Code, "windowsVirtualKeyCode": e.KeyCode,
@@ -1027,16 +1171,16 @@ func inputEvent(kind byte, payload []byte) (string, string, any, bool) {
 			params["text"] = e.Text
 		}
 
-		return e.Page, "Input.dispatchKeyEvent", params, true
+		return inputTarget{e.Page, e.Doc}, "Input.dispatchKeyEvent", params, true
 	case kindText:
 		var e textEvent
-		if decodeStrict(payload, &e) != nil || e.Page == "" || e.Text == "" || len(e.Text) > maxInsertText ||
+		if decodeStrict(payload, &e) != nil || !(inputTarget{e.Page, e.Doc}).named() || e.Text == "" || len(e.Text) > maxInsertText ||
 			!utf8.ValidString(e.Text) {
-			return "", "", nil, false
+			return inputTarget{}, "", nil, false
 		}
 
-		return e.Page, "Input.insertText", map[string]any{"text": e.Text}, true
+		return inputTarget{e.Page, e.Doc}, "Input.insertText", map[string]any{"text": e.Text}, true
 	}
 
-	return "", "", nil, false
+	return inputTarget{}, "", nil, false
 }

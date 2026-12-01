@@ -26,9 +26,22 @@ import (
 // Host is rewritten to the loopback address Chrome requires (it answered a foreign Host
 // with a 500, measured).
 
-// devtools is where Chrome's DevTools endpoint is: its loopback port and the browser
-// target's path, or ok false when no browser runs.
-type devtools func() (port int, browserPath string, ok bool)
+// endpoint is a running browser's DevTools endpoint: its loopback port, the browser
+// target's path, and the launch it belongs to.
+type endpoint struct {
+	port   int
+	path   string
+	launch string
+}
+
+// devtools is the running browser's endpoint, or ok false when none runs.
+type devtools func() (endpoint, bool)
+
+// A CONNECTION IS ONE LAUNCH'S. It carries one request, never kept alive for another,
+// and that request reaches the browser that was running when the connection was
+// accepted or none: a client connected to one launch never finds itself talking to the
+// next.
+type connLaunch struct{}
 
 // The proxy's bounds.
 const (
@@ -43,6 +56,12 @@ var (
 
 // cdpHandler is the proxy's one handler.
 func cdpHandler(src devtools) http.Handler {
+	launchOf := func(r *http.Request) (string, bool) {
+		l, ok := r.Context().Value(connLaunch{}).(string)
+
+		return l, ok
+	}
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "only a WebSocket upgrade is served", http.StatusMethodNotAllowed)
@@ -62,12 +81,14 @@ func cdpHandler(src devtools) http.Handler {
 			return
 		}
 
-		port, browser, ok := src()
-		if !ok {
+		ep, ok := src()
+		if accepted, bound := launchOf(r); !ok || (bound && accepted != ep.launch) {
 			http.Error(w, "no browser is running", http.StatusServiceUnavailable)
 
 			return
 		}
+
+		port, browser := ep.port, ep.path
 
 		target := ""
 
@@ -113,7 +134,17 @@ func serveCDP(ctx context.Context, l net.Listener, src devtools, _ *slog.Logger)
 		MaxHeaderBytes:    cdpHeaderBytes,
 		ErrorLog:          log.New(io.Discard, "", 0),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
+			ep, ok := src()
+			if !ok {
+				ep.launch = ""
+			}
+
+			return context.WithValue(ctx, connLaunch{}, ep.launch)
+		},
 	}
+
+	srv.SetKeepAlivesEnabled(false)
 
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()

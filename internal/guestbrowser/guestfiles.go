@@ -12,6 +12,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/junioryono/billet/internal/durablefile"
@@ -128,7 +130,14 @@ func FontDigest(dirs []string) (string, error) {
 					return err
 				}
 
-				fmt.Fprintf(h, "link %q %q\n", path, target)
+				// A LINK IS WHAT IT LEADS TO, a file by its contents wherever it is, so a
+				// font changed behind an unchanged link changes the digest.
+				sum, err := linkDigest(path, dirs)
+				if err != nil {
+					return err
+				}
+
+				fmt.Fprintf(h, "link %q %q %s\n", path, target, sum)
 			case d.Type().IsRegular():
 				sum, err := fileDigest(path)
 				if err != nil {
@@ -148,6 +157,39 @@ func FontDigest(dirs []string) (string, error) {
 	}
 
 	return "sha256:" + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// linkDigest is what the link at path leads to: a regular file's contents, "dangling"
+// for nothing, and "dir" for a directory under dirs, which the digest reads anyway. A
+// directory anywhere else, or anything else, is no answer: fontconfig would read what
+// the digest does not.
+func linkDigest(path string, dirs []string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "dangling", nil
+	}
+
+	if err != nil {
+		return "", err
+	}
+
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+
+	switch {
+	case info.Mode().IsRegular():
+		return fileDigest(resolved)
+	case info.IsDir() && slices.ContainsFunc(dirs, func(d string) bool {
+		rel, err := filepath.Rel(d, resolved)
+
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+	}):
+		return "dir", nil
+	default:
+		return "", errors.New("guestbrowser: a font link leads where the digest does not read")
+	}
 }
 
 func fileDigest(path string) (string, error) {

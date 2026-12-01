@@ -46,6 +46,10 @@ var reservedSwitches = []string{
 	"load-extension", "disable-extensions-except", "enable-logging", "log-file", "v", "vmodule",
 	"log-net-log", "net-log-capture-mode", "net-log-max-size-mb", "log-level", "enable-crash-reporter",
 	"disk-cache-dir", "remote-debugging-socket-name",
+	// WHAT RUNS A CHILD PROCESS SOME OTHER WAY undoes the sandbox as surely as turning it
+	// off, and a profile kept in memory alone undoes the pack.
+	"browser-subprocess-path", "renderer-cmd-prefix", "gpu-launcher", "utility-cmd-prefix", "plugin-launcher",
+	"ppapi-plugin-launcher", "zygote-cmd-prefix", "incognito", "guest", "bwsi",
 }
 
 // reservedEnv are the environment names a hook may not set.

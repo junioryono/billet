@@ -13,16 +13,31 @@ import (
 )
 
 // The bounds of the engine's own CDP connection. A screencast frame is the largest
-// thing on it, a JPEG in base64.
+// thing on it, a JPEG of at most maxEngineFrame bytes in base64. The queue is short:
+// an event past it waits in Chrome's pipe, not in the engine's memory.
 const (
-	maxCDPMessage = 64 << 20
-	cdpEventQueue = 1024
+	maxCDPMessage = 24 << 20
+	cdpEventQueue = 32
 	// cdpWriteBound bounds a command's write when its context has no deadline.
 	cdpWriteBound = 10 * time.Second
 )
 
 // errCDPClosed is a call on a connection whose Chrome has gone.
 var errCDPClosed = errors.New("guestbrowser: the browser's CDP connection has closed")
+
+// errCDPResult is a result that did not decode. It says nothing of the result, which a
+// page wrote.
+var errCDPResult = errors.New("guestbrowser: a CDP result did not decode")
+
+// engineEvents are the events the engine acts on; every other is dropped as it is
+// read, so what a page makes Chrome say about it costs the engine nothing.
+var engineEvents = map[string]bool{
+	"Target.attachedToTarget":   true,
+	"Target.detachedFromTarget": true,
+	"Target.targetDestroyed":    true,
+	"Target.targetInfoChanged":  true,
+	"Page.screencastFrame":      true,
+}
 
 // cdpCaller is what the engine asks Chrome through: a command in a session ("" is the
 // browser's), decoded into result.
@@ -124,7 +139,7 @@ func (c *cdpConn) read(r io.Reader) {
 			continue
 		}
 
-		if m.Method != "" {
+		if engineEvents[m.Method] {
 			c.events <- cdpEvent{Session: m.SessionID, Method: m.Method, Params: m.Params}
 		}
 	}
@@ -268,7 +283,11 @@ func (c *cdpConn) Call(ctx context.Context, session, method string, params, resu
 			return nil
 		}
 
-		return json.Unmarshal(r.result, result)
+		if json.Unmarshal(r.result, result) != nil {
+			return fmt.Errorf("%w: %s", errCDPResult, method)
+		}
+
+		return nil
 	case <-ctx.Done():
 		c.forget(id)
 

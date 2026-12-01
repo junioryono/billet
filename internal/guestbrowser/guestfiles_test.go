@@ -226,3 +226,46 @@ func TestTheDisplayCookieIsOneWildEntry(t *testing.T) {
 		t.Errorf("%d bytes after the entry", r.Len())
 	}
 }
+
+// A FONT LINK IS WHAT IT LEADS TO: a font changed behind an unchanged link changes the
+// digest, and a link to a directory the digest does not read is no digest.
+func TestAFontLinkIsDigestedByWhatItLeadsTo(t *testing.T) {
+	t.Parallel()
+
+	fonts, elsewhere := t.TempDir(), t.TempDir()
+	target := filepath.Join(elsewhere, "font.ttf")
+
+	if err := os.WriteFile(target, []byte("one"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(target, filepath.Join(fonts, "font.ttf")); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(target, []byte("two"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if before == after {
+		t.Error("a font changed behind its link left the digest as it was")
+	}
+
+	if err := os.Symlink(elsewhere, filepath.Join(fonts, "more")); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := FontDigest([]string{fonts}); err == nil {
+		t.Error("a link to a directory the digest does not read was digested")
+	}
+}

@@ -319,3 +319,19 @@ func TestTheEnvironmentNamesTheZoneAndOnlyAHeadfulDisplay(t *testing.T) {
 		}
 	}
 }
+
+// A CLONE SHARES NOTHING: what is done to it is never done to the identity it came from.
+func TestACloneSharesNothingWithItsIdentity(t *testing.T) {
+	t.Parallel()
+
+	id := validIdentity()
+	id.Viewport = &Size{Width: 390, Height: 700}
+
+	c := id.clone()
+	c.Languages[0] = "xx"
+	c.Viewport.Width = 1
+
+	if id.Languages[0] == "xx" || id.Viewport.Width == 1 {
+		t.Errorf("a change to the clone reached the identity: %v, %+v", id.Languages, id.Viewport)
+	}
+}

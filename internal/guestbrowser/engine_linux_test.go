@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,7 +25,9 @@ func (c *countingPack) Read(p []byte) (int, error) {
 	return 0, io.EOF
 }
 
-// tripwire is an executable that leaves a file behind if it is ever run. The tests that
+// tripwire is an executable that leaves a file behind if it is ever run, by anyone: it
+// and its directory are open to every account, and it is run once here, so that the
+// file's absence later means nothing ran rather than that nothing could. The tests that
 // write one are not parallel: a file being written while another test forks can be
 // held open in the child, and then refuses to run (ETXTBSY), which would read as
 // nothing having run.
@@ -34,11 +38,36 @@ func tripwire(t *testing.T) (string, string) {
 	ran := filepath.Join(dir, "ran")
 	bin := filepath.Join(dir, "chrome")
 
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if err := os.Chmod(d, 0o777|os.ModeSticky); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
+	// THE POSITIVE CONTROL: run, it leaves its file.
+	if err := exec.CommandContext(t.Context(), bin).Run(); err != nil {
+		t.Fatalf("the tripwire does not run: %v", err)
+	}
+
+	if err := os.Remove(ran); err != nil {
+		t.Fatalf("the tripwire ran and left nothing: %v", err)
+	}
+
 	return bin, ran
+}
+
+// notRun fails unless ran is absent, and only absent: a file that cannot be read is no
+// proof nothing ran.
+func notRun(t *testing.T, ran, what string) {
+	t.Helper()
+
+	if _, err := os.Stat(ran); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("%s: the tripwire's file: %v", what, err)
+	}
 }
 
 // testEngine is an engine whose browser and display are tripwires, with the barrier's
@@ -51,7 +80,7 @@ func testEngine(t *testing.T) (*Engine, string, string) {
 
 	e := NewEngine(Config{Chrome: bin, Xvfb: bin, User: "nobody", State: t.TempDir(),
 		PolicyDir: t.TempDir(), FontDirs: []string{}})
-	e.marker, e.markerOwner = marker, uint32(os.Getuid())
+	e.marker, e.markerOwner, e.stateOwner = marker, uint32(os.Getuid()), uint32(os.Getuid())
 
 	return e, marker, ran
 }
@@ -70,9 +99,7 @@ func TestAStartWithoutTheBarriersProofRunsNothing(t *testing.T) {
 		t.Error("the pack was read before the barrier was proved")
 	}
 
-	if _, err := os.Stat(ran); err == nil {
-		t.Error("the browser was run before the barrier was proved")
-	}
+	notRun(t, ran, "before the barrier was proved")
 
 	if got := e.Status(); got != (Report{State: StateIdle}) {
 		t.Errorf("Status = %+v after a refused start", got)
@@ -87,9 +114,7 @@ func TestAStartWithoutTheBarriersProofRunsNothing(t *testing.T) {
 		t.Errorf("with the proof, Start = %v, want the fonts' mismatch", err)
 	}
 
-	if _, err := os.Stat(ran); err == nil {
-		t.Error("the browser was run for an identity whose fonts differ")
-	}
+	notRun(t, ran, "for an identity whose fonts differ")
 }
 
 // recordingHook adds what it is given and records that it was asked.
@@ -131,9 +156,7 @@ func TestTheEngineRefusesAHookThatUndoesTheSandbox(t *testing.T) {
 		t.Errorf("the hook was asked %d times, want once", hook.called)
 	}
 
-	if _, err := os.Stat(ran); err == nil {
-		t.Error("the browser was run with an addition that undoes its sandbox")
-	}
+	notRun(t, ran, "with an addition that undoes its sandbox")
 
 	if entries, err := os.ReadDir(e.cfg.PolicyDir); err != nil || len(entries) != 0 {
 		t.Errorf("the policy was installed for a refused launch: %v, %v", entries, err)
@@ -151,24 +174,30 @@ func TestAStopOfAnotherLaunchIsNotRunning(t *testing.T) {
 	}
 }
 
-// AN EARLIER ENGINE'S LAUNCHES AND PACKS ARE REMOVED BEFORE THIS ONE SERVES, and
-// nothing else in the state directory is.
+// AN EARLIER ENGINE'S LAUNCHES AND PACKS ARE REMOVED BEFORE THIS ONE SERVES, by the
+// exact names the engine makes, and nothing else in the state directory is.
 func TestAnEarlierEnginesLeftoversAreReclaimed(t *testing.T) {
 	state := t.TempDir()
 
-	for _, d := range []string{"launch-10/profile/Default", "launch-1"} {
+	for _, d := range []string{"launch-10/profile/Default", "launch-1", "launch-notes", "launch-01"} {
 		if err := os.MkdirAll(filepath.Join(state, d), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	for _, f := range []string{"launch-10/profile/Default/Cookies", "saved-" + testLaunch, "keep"} {
+	for _, f := range []string{"launch-10/profile/Default/Cookies", "saved-" + testLaunch, "keep", "saved-notes",
+		"saved-" + strings.ToUpper(testLaunch)} {
 		if err := os.WriteFile(filepath.Join(state, f), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	NewEngine(Config{State: state}).reclaim()
+	e := NewEngine(Config{State: state})
+	e.stateOwner = uint32(os.Getuid())
+
+	if err := e.reclaim(); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
 
 	entries, err := os.ReadDir(state)
 	if err != nil {
@@ -180,8 +209,88 @@ func TestAnEarlierEnginesLeftoversAreReclaimed(t *testing.T) {
 		names = append(names, e.Name())
 	}
 
-	if !slices.Equal(names, []string{"keep"}) {
-		t.Errorf("the state directory holds %q after a reclaim, want keep alone", names)
+	want := []string{"keep", "launch-01", "launch-notes", "saved-" + strings.ToUpper(testLaunch), "saved-notes"}
+	if !slices.Equal(names, want) {
+		t.Errorf("the state directory holds %q after a reclaim, want %q", names, want)
+	}
+}
+
+// A STATE DIRECTORY ANOTHER ACCOUNT COULD WRITE, OR REACHED THROUGH A LINK, IS NOT
+// SERVED FROM: the engine, as root, removes and gives away names there.
+func TestTheStateDirectoryMustBeTrusted(t *testing.T) {
+	me := uint32(os.Getuid())
+	base := t.TempDir()
+
+	good := filepath.Join(base, "good")
+	if err := os.Mkdir(good, 0o711); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := trusted(good, me); err != nil {
+		t.Fatalf("a state directory only root and its owner write was refused: %v", err)
+	}
+
+	sticky := filepath.Join(base, "sticky")
+	if err := os.Mkdir(sticky, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+
+	under := filepath.Join(sticky, "state")
+	if err := os.Mkdir(under, 0o711); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := trusted(under, me); err != nil {
+		t.Errorf("a state directory under a sticky world-writable one, as /tmp, was refused: %v", err)
+	}
+
+	if err := trusted(sticky, me); err == nil {
+		t.Error("a world-writable state directory was trusted")
+	}
+
+	writable := filepath.Join(base, "writable")
+	if err := os.Mkdir(writable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(writable, 0o771); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := trusted(writable, me); err == nil {
+		t.Error("a state directory its group may write was trusted")
+	}
+
+	inner := filepath.Join(writable, "state")
+	if err := os.Mkdir(inner, 0o711); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := trusted(inner, me); err == nil {
+		t.Error("a state directory under one another account may write was trusted")
+	}
+
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(good, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := trusted(link, me); err == nil {
+		t.Error("a state directory reached through a link was trusted")
+	}
+
+	for _, p := range []string{"state", good + "/../good"} {
+		if err := trusted(p, me); err == nil {
+			t.Errorf("%q was trusted", p)
+		}
+	}
+
+	if err := trusted(good, me+1); err == nil && me != 0 {
+		t.Error("a state directory of another account's was trusted")
 	}
 }
 
@@ -200,8 +309,9 @@ func TestTheBrowserAccountsIDsAreNeverRoots(t *testing.T) {
 	}
 }
 
-// THE ACCOUNT MUST PASS EVERY DIRECTORY ON THE WAY TO ITS PROFILE.
-func TestTheStateDirectoryMustBeReachable(t *testing.T) {
+// THE ACCOUNT MUST PASS EVERY DIRECTORY ON THE WAY TO ITS PROFILE, and read its policy,
+// by the class the kernel judges it by: owner, group or other, never a laxer one.
+func TestTheAccountMustPassAndReadAsTheKernelWouldJudgeIt(t *testing.T) {
 	parent := t.TempDir()
 	state := filepath.Join(parent, "state")
 
@@ -209,24 +319,148 @@ func TestTheStateDirectoryMustBeReachable(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := os.Chmod(parent, 0o700); err != nil {
+	// THE TEST'S OWN DIRECTORIES, above state, are made passable by anyone, so what is
+	// asserted is the test's to decide.
+	for _, d := range []string{filepath.Dir(parent), parent} {
+		if err := os.Chmod(d, 0o711); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const other = 65534 // no account the test's files belong to
+
+	if err := passable(state, "", other, other); err != nil {
+		t.Fatalf("a state directory others may pass was refused: %v", err)
+	}
+
+	if err := os.Chmod(parent, 0o710); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := traversable(state); err == nil {
+	if err := passable(state, "", other, other); err == nil {
 		t.Error("a state directory under one others cannot pass was taken as reachable")
+	}
+
+	// OTHERS MAY PASS, AND ITS GROUP MAY NOT: an account of that group may not.
+	if err := os.Chmod(parent, 0o701); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := passable(state, "", other, uint32(os.Getgid())); err == nil && os.Getuid() != 0 {
+		t.Error("an account of a group that may not pass was taken as passing, by the other class's bit")
+	}
+
+	// THE OWNER IS JUDGED BY THE OWNER'S BITS ALONE.
+	if err := os.Chmod(parent, 0o011); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := passable(state, "", uint32(os.Getuid()), other); err == nil {
+		t.Error("an owner who may not pass was taken as passing, by the others' bit")
 	}
 
 	if err := os.Chmod(parent, 0o711); err != nil {
 		t.Fatal(err)
 	}
 
-	// THE TEST'S OWN TEMPORARY DIRECTORIES, above parent, decide the rest; only the
-	// refusal above is the test's to assert unless they are passable too.
-	if err := traversable(parent); err == nil {
-		if err := traversable(state); err != nil {
-			t.Errorf("a reachable state directory was refused: %v", err)
-		}
+	if err := passable("relative/state", "", other, other); err == nil {
+		t.Error("a relative path was taken as passable")
+	}
+
+	if err := os.WriteFile(filepath.Join(state, policyFile), policyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := passable(state, policyFile, other, other); err == nil {
+		t.Error("a policy others cannot read was taken as readable")
+	}
+
+	if err := os.Chmod(filepath.Join(state, policyFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := passable(state, policyFile, other, other); err != nil {
+		t.Errorf("a policy others can read was refused: %v", err)
+	}
+}
+
+// A SAVE THAT FAILED KEEPS THE CLOSED PROFILE FOR A SAVE ASKED AGAIN, of its launch
+// alone: a stop naming another launch touches nothing of it, a stop of its launch
+// packs it once the profile can be packed, and a new start's sweep spares nothing.
+func TestAProfileKeptAfterAFailedSaveIsPackedWhenAskedAgain(t *testing.T) {
+	state := t.TempDir()
+
+	e := NewEngine(Config{State: state})
+	e.stateOwner = uint32(os.Getuid())
+
+	dir := filepath.Join(state, launchPrefix+"1")
+	profile := filepath.Join(dir, "profile")
+
+	if err := os.MkdirAll(filepath.Join(profile, "Default"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cookies := filepath.Join(profile, "Default", "Cookies")
+	if err := os.WriteFile(cookies, []byte("signed in"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A SECOND NAME FOR THE COOKIES, which Pack refuses.
+	second := filepath.Join(dir, "second-name")
+	if err := os.Link(cookies, second); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &browser{launch: testLaunch, dir: dir, profile: profile}
+
+	if err := e.save(b); !errors.Is(err, ErrPackInvalid) {
+		t.Fatalf("save = %v, want the pack refused", err)
+	}
+
+	e.keepPending(b)
+
+	if got := e.Status(); got != (Report{State: StateUnsaved, Launch: testLaunch}) {
+		t.Errorf("Status = %+v, want the profile kept unsaved", got)
+	}
+
+	other := strings.Repeat("f", 32)
+	if _, err := e.Stop(t.Context(), other, true); !errors.Is(err, ErrNotRunning) {
+		t.Errorf("a stop of another launch: %v, want ErrNotRunning", err)
+	}
+
+	if err := e.sweep(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(cookies); err != nil {
+		t.Fatalf("the kept profile did not survive a stop of another launch and a sweep: %v", err)
+	}
+
+	if err := os.Remove(second); err != nil {
+		t.Fatal(err)
+	}
+
+	saved, err := e.Stop(t.Context(), testLaunch, true)
+	if err != nil {
+		t.Fatalf("the save asked again: %v", err)
+	}
+	defer saved.Body.Close()
+
+	into := t.TempDir()
+	if err := Unpack(io.LimitReader(saved.Body, saved.Size), openRoot(t, into), -1, -1); err != nil {
+		t.Fatalf("the pack the save asked again answered does not restore: %v", err)
+	}
+
+	if got, err := os.ReadFile(filepath.Join(into, "Default", "Cookies")); err != nil || string(got) != "signed in" {
+		t.Errorf("the restored cookies are %q, %v", got, err)
+	}
+
+	if got := e.Status(); got != (Report{State: StateIdle}) {
+		t.Errorf("Status = %+v after the save, want idle", got)
+	}
+
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the packed profile's directory: %v, want it gone", err)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -70,7 +71,7 @@ func TestTheCDPServerEndsWithItsContext(t *testing.T) {
 	served := make(chan error, 1)
 
 	go func() {
-		served <- serveCDP(ctx, l, func() (int, string, bool) { return 0, "", false }, quiet())
+		served <- serveCDP(ctx, l, func() (endpoint, bool) { return endpoint{}, false }, quiet())
 	}()
 
 	if code, _, _ := request(t, l.Addr().String(), upgrade("/devtools/browser", "")); code != 503 {
@@ -222,7 +223,7 @@ func TestTheFourPortsAreWiredAsTheySay(t *testing.T) {
 	served := make(chan error, 1)
 
 	go func() {
-		served <- serveAll(ctx, b, func() (int, string, bool) { return 0, "", false }, func() *hub { return h },
+		served <- serveAll(ctx, b, func() (endpoint, bool) { return endpoint{}, false }, func() *hub { return h },
 			ls, quiet(), func(context.Context) { close(ended) })
 	}()
 
@@ -230,25 +231,55 @@ func TestTheFourPortsAreWiredAsTheySay(t *testing.T) {
 		t.Errorf("the control listener answered %+v, %v", report, err)
 	}
 
-	for _, port := range []struct {
-		l    net.Listener
-		text string
-	}{{ls.View, "from-the-view"}, {ls.Input, "from-the-input"}} {
-		conn := dial(t, port.l.Addr().String())
-		readUntil(t, conn, kindInput, func([]byte) bool { return true })
+	viewers := func() int {
+		h.mu.Lock()
+		defer h.mu.Unlock()
 
-		if err := writeLiveFrame(conn, kindText, []byte(`{"page":"T1","text":"`+port.text+`"}`)); err != nil {
-			t.Fatal(err)
-		}
-
-		// A CHOICE OF PAGE THAT IS ANSWERED marks every frame before it read.
-		if err := writeLiveFrame(conn, kindSelect, []byte(`{"id":"T1"}`)); err != nil {
-			t.Fatal(err)
-		}
+		return len(h.viewers)
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
-	for !slices.Contains(f.texts(), "from-the-input") && time.Now().Before(deadline) {
+	// THE VIEW FIRST, AND TO ITS END: it is told it does not hold input, sends text, and
+	// hangs up its side, and its leaving the hub proves every frame it sent was read,
+	// since its frames are read in order. Only then does anyone hold input.
+	view := dial(t, ls.View.Addr().String())
+	if held := untilHeld(t, view); string(held) != `{"held":false}` {
+		t.Fatalf("the view port told its viewer %s", held)
+	}
+
+	if err := writeLiveFrame(view, kindText, []byte(`{"page":"T1","doc":1,"text":"from-the-view"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := closeWrite(t, view); err != nil {
+		t.Fatal(err)
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); viewers() != 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("the view did not leave once it hung up")
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	input := dial(t, ls.Input.Addr().String())
+	if held := untilHeld(t, input); string(held) != `{"held":true}` {
+		t.Fatalf("the input port told its viewer %s", held)
+	}
+
+	if err := writeLiveFrame(input, kindText, []byte(`{"page":"T1","doc":1,"text":"from-the-input"}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := closeWrite(t, input); err != nil {
+		t.Fatal(err)
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); viewers() != 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("the input viewer did not leave once it hung up")
+		}
+
 		time.Sleep(10 * time.Millisecond)
 	}
 
@@ -276,4 +307,53 @@ func TestTheFourPortsAreWiredAsTheySay(t *testing.T) {
 	default:
 		t.Error("the engine was not ended")
 	}
+}
+
+// A LISTENER THAT FAILS ENDS ITS SERVER, and with it every viewer it was serving: none
+// is left waiting on a client that says nothing.
+func TestALiveServerWhoseListenerFailsLeavesNoViewer(t *testing.T) {
+	t.Parallel()
+
+	h := newHub(&fakeCaller{}, quiet())
+	l := listen(t)
+	served := make(chan error, 1)
+
+	go func() { served <- serveLive(t.Context(), l, func() *hub { return h }, false, quiet()) }()
+
+	viewer := dial(t, l.Addr().String())
+	untilHeld(t, viewer)
+
+	_ = l.Close()
+
+	select {
+	case <-served:
+	case <-time.After(30 * time.Second):
+		t.Fatal("a live server whose listener failed waited on an idle viewer")
+	}
+
+	if err := viewer.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	for {
+		if _, _, err := readLiveFrame(viewer, maxEngineFrame); err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Error("the idle viewer's connection was left open")
+			}
+
+			break
+		}
+	}
+}
+
+// closeWrite hangs up conn's sending side.
+func closeWrite(t *testing.T, conn net.Conn) error {
+	t.Helper()
+
+	tcp, ok := conn.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("%T is not a TCP connection", conn)
+	}
+
+	return tcp.CloseWrite()
 }

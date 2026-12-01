@@ -404,39 +404,92 @@ func sleepCtx(ctx context.Context, d time.Duration) {
 // THE NODE'S HALF.
 
 // bound ties conn to ctx, and to d from now whatever ctx says: the earlier deadline,
-// and a close when ctx ends first.
-func bound(ctx context.Context, conn net.Conn, d time.Duration) func() bool {
+// and a close when ctx ends first. A connection that takes no deadline is refused
+// before anything is sent on it: the node's own bound is not the guest's to remove.
+func bound(ctx context.Context, conn net.Conn, d time.Duration) (func() bool, error) {
 	deadline := time.Now().Add(d)
 	if set, ok := ctx.Deadline(); ok && set.Before(deadline) {
 		deadline = set
 	}
 
-	_ = conn.SetDeadline(deadline) //nolint:errcheck // the close below still ends it
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, fmt.Errorf("guestbrowser: the connection takes no deadline: %w", err)
+	}
 
-	return context.AfterFunc(ctx, func() { _ = conn.Close() })
+	return context.AfterFunc(ctx, func() { _ = conn.Close() }), nil
 }
 
 // identityFields are the codes a refusal may name a field with.
 var identityFields = []Code{CodeIdentityInvalid, CodeIdentityMismatch}
+
+// The refusals each request may meet; any other is a guest that does not follow the
+// protocol.
+var (
+	startRefusals = []Code{CodeNotUnique, CodeIdentityInvalid, CodeIdentityMismatch, CodeChromeAbsent,
+		CodeStartFailed, CodeBusy, CodePackInvalid, CodePackTooLarge, CodeRequestInvalid, CodeInternal}
+	stopRefusals = []Code{CodeBusy, CodeNotRunning, CodeUncleanExit, CodePackInvalid, CodePackTooLarge,
+		CodeRequestInvalid, CodeInternal}
+	statusRefusals = []Code{CodeRequestInvalid, CodeInternal}
+)
+
+// replyMembers says line is one JSON object naming each of its members once, ok among
+// them.
+func replyMembers(line []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(line))
+
+	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+		return false
+	}
+
+	seen := map[string]bool{}
+
+	for dec.More() {
+		t, err := dec.Token()
+		if err != nil {
+			return false
+		}
+
+		key, ok := t.(string)
+		if !ok || seen[key] {
+			return false
+		}
+
+		seen[key] = true
+
+		var skip json.RawMessage
+		if dec.Decode(&skip) != nil {
+			return false
+		}
+	}
+
+	return seen["ok"]
+}
+
+// endsHere says br holds nothing more: the guest wrote its reply and nothing after it.
+func endsHere(br *bufio.Reader) bool {
+	_, err := br.ReadByte()
+
+	return errors.Is(err, io.EOF)
+}
 
 // readReply reads the guest's one reply line and holds it to the vocabulary and to its
 // shape: a refusal carries a code and, for an identity, one of Fields, and nothing a
 // success carries; a success carries no refusal. A refusal is its code's sentinel;
 // anything else the node cannot read is ErrUnknown. Nothing of what the guest wrote is
 // quoted.
-func readReply(br *bufio.Reader) (controlReply, error) {
+func readReply(br *bufio.Reader, refusals []Code) (controlReply, error) {
 	line, err := readLine(br, maxReplyLine)
 	if err != nil {
 		return controlReply{}, fmt.Errorf("%w: the guest's reply did not arrive whole", ErrUnknown)
 	}
 
 	var r controlReply
-	if decodeStrict(line, &r) != nil {
+	if !replyMembers(line) || decodeStrict(line, &r) != nil {
 		return controlReply{}, ErrUnknown
 	}
 
 	if !r.OK {
-		if !known(r.Error) || r.State != "" || r.Product != "" || r.Profile != 0 || r.Launch != "" ||
+		if !slices.Contains(refusals, r.Error) || r.State != "" || r.Product != "" || r.Profile != 0 || r.Launch != "" ||
 			(r.Field != "" && (!slices.Contains(identityFields, r.Error) || !slices.Contains(Fields, r.Field))) {
 			return controlReply{}, ErrUnknown
 		}
@@ -471,8 +524,14 @@ func sendRequest(conn net.Conn, req controlRequest) error {
 // Start asks the engine on conn to start from id, with the size bytes of pack restored
 // first when pack is not nil, and answers with the launch, whose product is id's build.
 // conn carries this one request.
+//
+// THE PACK'S SOURCE IS THE NODE'S OWN, and must not stall: a refusal or the deadline
+// closes the connection, which ends a write, but a read of the source is the source's.
 func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size int64) (Started, error) {
-	unbind := bound(ctx, conn, requestBound+transferBound+startBound)
+	unbind, err := bound(ctx, conn, requestBound+transferBound+startBound)
+	if err != nil {
+		return Started{}, err
+	}
 	defer unbind()
 
 	if pack == nil {
@@ -513,14 +572,15 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 		written <- err
 	}()
 
-	r, err := readReply(bufio.NewReader(conn))
+	br := bufio.NewReader(conn)
+
+	r, err := readReply(br, startRefusals)
 	if err != nil {
 		_ = conn.Close()
+		<-written
 
-		if werr := <-written; werr != nil && errors.Is(err, ErrUnknown) {
-			return Started{}, fmt.Errorf("guestbrowser: the pack was not sent whole: %w", werr)
-		}
-
+		// WHAT THE GUEST ANSWERED, or could not be read, is the answer: a write the close
+		// cut short says nothing more.
 		return Started{}, err
 	}
 
@@ -529,7 +589,7 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 	}
 
 	if r.State != StateRunning || r.Product != id.withDefaults().product() || !launchShape.MatchString(r.Launch) ||
-		r.Profile != 0 {
+		r.Profile != 0 || !endsHere(br) {
 		return Started{}, ErrUnknown
 	}
 
@@ -541,12 +601,15 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 // What w was written is a pack only when Stop returns nil: one that arrived whole, with
 // nothing after it. On an error the caller discards it.
 func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Writer) (int64, error) {
-	unbind := bound(ctx, conn, requestBound+stopBound+transferBound)
-	defer unbind()
-
-	if !launchShape.MatchString(launch) {
+	if !launchShape.MatchString(launch) || (save && w == nil) {
 		return 0, ErrRequestInvalid
 	}
+
+	unbind, err := bound(ctx, conn, requestBound+stopBound+transferBound)
+	if err != nil {
+		return 0, err
+	}
+	defer unbind()
 
 	if err := sendRequest(conn, controlRequest{Op: opStop, Save: save, Launch: launch}); err != nil {
 		return 0, err
@@ -554,7 +617,7 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 
 	br := bufio.NewReader(conn)
 
-	r, err := readReply(br)
+	r, err := readReply(br, stopRefusals)
 	if err != nil {
 		return 0, err
 	}
@@ -564,36 +627,72 @@ func Stop(ctx context.Context, conn net.Conn, launch string, save bool, w io.Wri
 	}
 
 	if r.Profile == 0 {
+		if !endsHere(br) {
+			return 0, ErrUnknown
+		}
+
 		return 0, nil
 	}
 
-	n, err := io.CopyN(w, br, r.Profile)
+	// THE NODE'S OWN FAILURE IS ITS OWN: a destination that could not be written (a full
+	// disk) is said as that, never as a guest that sent too little.
+	dst := &destination{w: w}
+
+	n, err := io.CopyN(dst, br, r.Profile)
+	if dst.err != nil {
+		return n, fmt.Errorf("guestbrowser: write the saved profile: %w", dst.err)
+	}
+
 	if err != nil {
 		return n, fmt.Errorf("%w: the saved profile did not arrive whole", ErrUnknown)
 	}
 
-	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+	if !endsHere(br) {
 		return n, fmt.Errorf("%w: the saved profile did not end where it said", ErrUnknown)
 	}
 
 	return n, nil
 }
 
+// destination is the node's writer for a saved pack, remembering its own failure.
+type destination struct {
+	w   io.Writer
+	err error
+}
+
+func (d *destination) Write(p []byte) (int, error) {
+	n, err := d.w.Write(p)
+	if err != nil {
+		d.err = err
+	}
+
+	return n, err
+}
+
+// launchless says state is one with no launch to name: idle, and starting, whose launch
+// is not yet made.
+func launchless(state State) bool { return state == StateIdle || state == StateStarting }
+
 // Status asks the engine on conn what it is doing.
 func Status(ctx context.Context, conn net.Conn) (Report, error) {
-	unbind := bound(ctx, conn, requestBound)
+	unbind, err := bound(ctx, conn, requestBound)
+	if err != nil {
+		return Report{}, err
+	}
 	defer unbind()
 
 	if err := sendRequest(conn, controlRequest{Op: opStatus}); err != nil {
 		return Report{}, err
 	}
 
-	r, err := readReply(bufio.NewReader(conn))
+	br := bufio.NewReader(conn)
+
+	r, err := readReply(br, statusRefusals)
 	if err != nil {
 		return Report{}, err
 	}
 
-	if r.Product != "" || r.Profile != 0 || (r.State == StateIdle) != (r.Launch == "") {
+	if r.Product != "" || r.Profile != 0 || launchless(r.State) != (r.Launch == "") || !endsHere(br) {
 		return Report{}, ErrUnknown
 	}
 

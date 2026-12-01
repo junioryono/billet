@@ -36,6 +36,7 @@ type browserRoot struct {
 	unit   string // "" for none
 	passwd string
 	linkAt string            // a directory, from the root, holding a link to the unit, or ""
+	alias  string            // a path, from the root, of a link to the unit by another name, or ""
 	files  map[string]string // other files, by their path from the root
 }
 
@@ -65,6 +66,17 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 
 		if err := os.Symlink("/etc/systemd/system/billet-guest-browser.service",
 			filepath.Join(at, "billet-guest-browser.service")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if r.alias != "" {
+		at := filepath.Join(root, filepath.FromSlash(r.alias))
+		if err := os.MkdirAll(filepath.Dir(at), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Symlink("/etc/systemd/system/billet-guest-browser.service", at); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -153,6 +165,27 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 			files: map[string]string{"etc/systemd/system/billet-agent.service": "[Unit]\nWants=billet-guest-browser.service\n"}},
 		"a unit a vendor unit requires": {unit: built, passwd: browserAccount,
 			files: map[string]string{"usr/lib/systemd/system/x.service": "[Unit]\nRequires=a.service billet-guest-browser.service\n"}},
+		"a unit started when another fails": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Unit]\nOnFailure=billet-guest-browser.service\n"}},
+		"a timer that starts it": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.timer": "[Timer]\nUnit=billet-guest-browser.service\n"}},
+		"a dependency continued onto a second line": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/x.service": "[Unit]\nAfter=a.service \\\n" +
+				"  billet-guest-browser.service\nWants=a.service \\\n  billet-guest-browser.service\n"}},
+		"a timer of the same name": {unit: built, passwd: browserAccount,
+			files: map[string]string{"usr/lib/systemd/system/billet-guest-browser.timer": "[Timer]\nOnBootSec=1\n"}},
+		"a drop-in": {unit: built, passwd: browserAccount,
+			files: map[string]string{"etc/systemd/system/billet-guest-browser.service.d/x.conf": "[Service]\nExecStart=\n"}},
+		"a link to it under another name": {unit: built, passwd: browserAccount,
+			alias: "etc/systemd/system/multi-user.target.wants/browser.service"},
+		"an account whose gid is root's": {unit: built,
+			passwd: "billet-browser:x:998:0::/var/lib/billet-browser:/usr/sbin/nologin\n"},
+		"an account whose uid is root's with a leading zero": {unit: built,
+			passwd: "billet-browser:x:00:998::/var/lib/billet-browser:/usr/sbin/nologin\n"},
+		"an account whose uid is past 32 bits": {unit: built,
+			passwd: "billet-browser:x:4294967296:998::/var/lib/billet-browser:/usr/sbin/nologin\n"},
+		"an account whose uid another shares": {unit: built,
+			passwd: browserAccount + "other:x:998:100::/home/other:/bin/bash\n"},
 		"two accounts": {unit: built, passwd: browserAccount + "billet-browser:x:999:999::/x:/bin/bash\n"},
 		"an account with no number for a uid": {unit: built,
 			passwd: "billet-browser:x:x:998::/var/lib/billet-browser:/usr/sbin/nologin\n"},

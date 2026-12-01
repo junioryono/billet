@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -316,5 +317,47 @@ func TestAMessagePastTheBoundEndsTheConnection(t *testing.T) {
 
 	if msg, err := readNUL(br, 50); err != nil || string(msg) != "next" {
 		t.Errorf("the next message: %q, %v", msg, err)
+	}
+}
+
+// WHAT THE ENGINE DOES NOT ACT ON IS DROPPED AS IT IS READ, and a result that does not
+// decode is said without a word of it.
+func TestUnreadEventsAreDroppedAndBadResultsNotQuoted(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeChrome(t)
+
+	f.write(t, `{"method":"Runtime.consoleAPICalled","params":{"args":["page says hunter2"]}}`)
+	f.write(t, `{"method":"Target.targetInfoChanged","params":{"n":1}}`)
+
+	select {
+	case ev := <-f.conn.Events():
+		if ev.Method != "Target.targetInfoChanged" {
+			t.Errorf("the first event delivered was %s, which the engine never reads", ev.Method)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("no event was delivered")
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		var out struct {
+			N int8 `json:"n"`
+		}
+
+		done <- f.conn.Call(t.Context(), "", "Runtime.evaluate", nil, &out)
+	}()
+
+	cmd := f.next(t)
+	f.write(t, `{"id":`+fmt.Sprint(cmd["id"])+`,"result":{"n":1234567}}`)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, errCDPResult) || strings.Contains(err.Error(), "1234567") {
+			t.Errorf("Call = %v, want errCDPResult without the value", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call was never answered")
 	}
 }

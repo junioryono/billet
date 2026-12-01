@@ -22,6 +22,7 @@ The shared Linux test host (Ubuntu 24.04, kernel 7.0, 16 vCPU, 32 GiB), in `ubun
 | A headful window as large as its Xvfb screen | one device pixel smaller each way (1920x1080 became 1919x1079) at scale 1, and the same rounded away at 1.25; headless was exact. So a headful window is held to less than its screen, and a compact device's display has a margin round its window |
 | A compact page by `Emulation.setDeviceMetricsOverride` and `setTouchEmulationEnabled` | the viewport, screen and scale asked for, `maxTouchPoints` 5, `ontouchstart`, `pointer: coarse` |
 | Timezone and languages | `TZ` sets Intl's zone; `--lang` and `--accept-lang=de-DE,de,en` give `navigator.languages` `[de-DE, de, en]` and `Accept-Language: de-DE,de;q=0.9,en;q=0.8` |
+| Regions without their language | `navigator.languages` is the list as given, and the header adds each base after its last region: `en-US,fr-FR` is sent as `en-US,en;q=0.9,fr-FR;q=0.8,fr;q=0.7`, and `en-US,en-GB` as `en-US,en-GB;q=0.9,en;q=0.8` |
 | The WebGL renderer under SwiftShader | `ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)` |
 | `deviceMemory` on a 32 GiB host | 32 |
 | Xvfb without `/tmp/.X11-unix` writable | it listens on an abstract socket |
@@ -53,9 +54,10 @@ After signing in to a site on `127.0.0.1`, storing local storage, IndexedDB and 
 
 `internal/guestbrowser/realchrome_test.go`, run in that container as root with `BILLET_TEST_CHROME=/opt/google/chrome/chrome`, all passing on 2026-12-01:
 
-- **The identity is what a page reads.** Headful desktop (scale 1.25), headless desktop and headful compact (scale 2.625, five touch points) each start, are verified by the engine's own page, and then read the same values on the test's own page, whose server was sent `Accept-Language: de-DE,de;q=0.9,en;q=0.8`. A launch with a CPU count the guest has not is stopped and refused on `cpus`, and leaves nothing running.
+- **The identity is what a page reads.** Headful desktop (scale 1.25), headless desktop, headful compact (scale 2.625, five touch points), and two identities of regions alone (`en-US, fr-FR` and `en-US, en-GB`) each start, are verified by the engine's own page, and then read the same values on the test's own page, whose server was sent the header the engine expects. A launch with a CPU count the guest has not is stopped and refused on `cpus`, and leaves nothing running.
+- **A stale stop.** A stop naming a launch already stopped, with a save or without, answers `not_running` while a newer launch runs on and answers.
 - **CDP, a screencast and input over the engine's ports.** The node's half starts the engine over its control port; a raw WebSocket through the proxy is answered `Browser.getVersion`; a viewer is sent JPEG frames and the focused field (`input`, `email`, `email`, `username`); text sent on the input port is in the field and text sent on the view port is not; the engine's log does not contain it; the node's half stops it.
-- **A pack.** After a sign-in, a password offer and an address offer, Login Data's `logins` and Web Data's `autofill` and `addresses` hold no rows; the pack, 30 KB of 34 entries, holds only allowlisted files and no Login Data or Web Data; a second save answers the same pack; and a new engine restores it, signed in with both cookies, local storage and IndexedDB back.
+- **A pack.** After a sign-in, a password offer and an address offer whose answer the site recorded, Login Data's `logins` and Web Data's `autofill` and `addresses` hold no rows, read before the pack is made; the pack, 29 KB of 34 entries, holds only allowlisted files and no Login Data or Web Data; a second save answers the same pack; and a new engine restores it, signed in with both cookies, local storage and IndexedDB back.
 - **On another host.** The same pack, written to a file by one container and restored by a second with another host name, is signed in with its stores back.
 
 The engine's other tests run on every platform in CI, and its vsock listener's on the shared host's loopback transport (`vsock_loopback`).

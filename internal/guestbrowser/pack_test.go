@@ -350,16 +350,28 @@ func intoWithCanary(t *testing.T) string {
 func assertNothingOutside(t *testing.T, dir string) {
 	t.Helper()
 
-	if siblings, err := os.ReadDir(filepath.Dir(dir)); err == nil {
-		for _, e := range siblings {
-			if e.Name() != filepath.Base(dir) && e.Name() != "canary" {
-				t.Errorf("the unpack left %s beside the profile", e.Name())
-			}
+	// ONLY A PROFILE MADE WITH ITS CANARY is judged beside itself; a read that failed is a
+	// failure, never a pass.
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(dir), "canary")); err == nil {
+		siblings, err := os.ReadDir(filepath.Dir(dir))
+		if err != nil {
+			t.Fatalf("could not read beside the profile: %v", err)
 		}
 
-		if data, err := os.ReadFile(filepath.Join(filepath.Dir(dir), "canary")); err == nil && string(data) != "canary" {
-			t.Error("the unpack wrote over the canary beside the profile")
+		var names []string
+		for _, e := range siblings {
+			names = append(names, e.Name())
 		}
+
+		if want := []string{"canary", filepath.Base(dir)}; !slices.Equal(names, want) {
+			t.Errorf("beside the profile are %q, want %q", names, want)
+		}
+
+		if data, err := os.ReadFile(filepath.Join(filepath.Dir(dir), "canary")); err != nil || string(data) != "canary" {
+			t.Errorf("the canary beside the profile is %q, %v", data, err)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("could not tell whether the profile has a canary: %v", err)
 	}
 
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
@@ -618,4 +630,116 @@ func FuzzUnpack(f *testing.F) {
 		_ = Unpack(bytes.NewReader(data), r, -1, -1) //nolint:errcheck // the property is what it left
 		assertNothingOutside(t, into)
 	})
+}
+
+// A PACK IS HELD AS IT IS MADE TO THE BOUND ITS RESTORE HOLDS IT TO, HEADERS AND ALL, so
+// no save answers a pack its restore would refuse; and one within it restores within it.
+func TestAPackIsHeldToTheBoundItsRestoreHolds(t *testing.T) {
+	t.Parallel()
+
+	dir := makeProfile(t)
+
+	var whole bytes.Buffer
+	if err := pack(openRoot(t, dir), &whole, maxProfile+tarOverhead); err != nil {
+		t.Fatal(err)
+	}
+
+	zr, err := gzip.NewReader(bytes.NewReader(whole.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	expanded, err := io.Copy(io.Discard, zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := pack(openRoot(t, dir), io.Discard, expanded-1); !errors.Is(err, ErrPackTooLarge) {
+		t.Errorf("a pack one byte past its bound: %v, want ErrPackTooLarge", err)
+	}
+
+	var exact bytes.Buffer
+	if err := pack(openRoot(t, dir), &exact, expanded); err != nil {
+		t.Fatalf("a pack exactly at its bound: %v", err)
+	}
+
+	if err := unpack(bytes.NewReader(exact.Bytes()), openRoot(t, t.TempDir()), -1, -1, MaxPack, maxProfile,
+		expanded); err != nil {
+		t.Errorf("a pack made within a bound was refused under the same bound: %v", err)
+	}
+}
+
+// overflowing hands back more than it is asked for: what a bounded reader must never
+// pass on.
+type overflowing struct{}
+
+func (overflowing) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'x'
+	}
+
+	return len(p), nil
+}
+
+// A BOUNDED STREAM HANDS ON NO BYTE PAST ITS BOUND, AND REFUSES EVERY READ AFTER IT,
+// so a reader that forgives an error on a full read meets one on its next.
+func TestABoundedStreamHandsOnNothingPastItsBound(t *testing.T) {
+	t.Parallel()
+
+	c := &countingReader{r: overflowing{}, limit: 10}
+
+	buf := make([]byte, 64)
+
+	n, err := c.Read(buf)
+	if n > 10 || !errors.Is(err, ErrPackTooLarge) {
+		t.Errorf("the read past the bound: %d bytes, %v; want at most 10 and ErrPackTooLarge", n, err)
+	}
+
+	if n, err := c.Read(buf); n != 0 || !errors.Is(err, ErrPackTooLarge) {
+		t.Errorf("the read after: %d bytes, %v; want none and ErrPackTooLarge", n, err)
+	}
+
+	// A STREAM ONE BYTE PAST ITS BOUND, THEN AT ITS END: the read that crossed the bound
+	// filled its buffer, which a tar reader forgives, so the read after must refuse too,
+	// not answer the end.
+	past := &countingReader{r: strings.NewReader("01234567890"), limit: 10}
+
+	if n, err := past.Read(make([]byte, 10)); n != 10 || err != nil {
+		t.Errorf("a full read to the bound: %d bytes, %v", n, err)
+	}
+
+	if n, err := past.Read(buf); n != 0 || !errors.Is(err, ErrPackTooLarge) {
+		t.Errorf("the read that went past the bound: %d bytes, %v; want ErrPackTooLarge", n, err)
+	}
+
+	if n, err := past.Read(buf); n != 0 || !errors.Is(err, ErrPackTooLarge) {
+		t.Errorf("the read after a stream went past its bound and ended: %d bytes, %v; want ErrPackTooLarge", n, err)
+	}
+
+	exact := &countingReader{r: strings.NewReader("0123456789"), limit: 10}
+	if got, err := io.ReadAll(exact); err != nil || string(got) != "0123456789" {
+		t.Errorf("a stream exactly at its bound: %q, %v", got, err)
+	}
+}
+
+// A PACK WHOSE NAMES CANNOT BE WHAT THEY SAY IS A BAD PACK, NOT A BAD DISK: a file
+// named as a directory's parent, a name too long for any filesystem.
+func TestAPacksImpossibleNamesAreNotTheGuestsFault(t *testing.T) {
+	t.Parallel()
+
+	for name, entries := range map[string][]tarEntry{
+		"a file under a file": {dirs[0], dirs[1], {name: "Default/Session Storage/a", typeflag: tar.TypeReg, body: "x"},
+			{name: "Default/Session Storage/a/b", typeflag: tar.TypeReg, body: "x"}},
+		"a name too long": {dirs[0], dirs[1],
+			{name: "Default/Session Storage/" + strings.Repeat("n", 300), typeflag: tar.TypeReg, body: "x"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			err := Unpack(bytes.NewReader(handPack(t, entries)), openRoot(t, t.TempDir()), -1, -1)
+			if !errors.Is(err, ErrPackInvalid) {
+				t.Errorf("Unpack = %v, want ErrPackInvalid", err)
+			}
+		})
+	}
 }

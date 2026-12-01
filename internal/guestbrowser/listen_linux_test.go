@@ -14,14 +14,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// dialVsock connects to port at cid over a real vsock socket.
-func dialVsock(cid, port uint32) (net.Conn, error) {
+// dialVsock connects to port on the guest's own loopback over a real vsock socket.
+func dialVsock(port uint32) (net.Conn, error) {
 	fd, err := unix.Socket(unix.AF_VSOCK, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := unix.Connect(fd, &unix.SockaddrVM{CID: cid, Port: port}); err != nil {
+	if err := unix.Connect(fd, &unix.SockaddrVM{CID: unix.VMADDR_CID_LOCAL, Port: port}); err != nil {
 		_ = unix.Close(fd)
 
 		return nil, err
@@ -33,7 +33,7 @@ func dialVsock(cid, port uint32) (net.Conn, error) {
 		return nil, err
 	}
 
-	return newVsockConn(fd, vsockAddr{}, vsockAddr{cid: cid, port: port}), nil
+	return newVsockConn(fd, vsockAddr{}, vsockAddr{cid: unix.VMADDR_CID_LOCAL, port: port}), nil
 }
 
 // unavailable says err is a host without vsock's loopback transport, which skips; any
@@ -103,7 +103,7 @@ func TestTheVsockListenerCarriesAStreamAndEndsOnClose(t *testing.T) {
 	l, port := loopbackListener(t, unix.VMADDR_CID_LOCAL)
 	accepted := acceptOne(t, l)
 
-	client, err := dialVsock(unix.VMADDR_CID_LOCAL, port)
+	client, err := dialVsock(port)
 	if err != nil {
 		if unavailable(err) {
 			t.Skipf("no vsock loopback on this host: %v", err)
@@ -178,7 +178,7 @@ func TestTheVsockListenerAdmitsOnlyItsPeer(t *testing.T) {
 	l, port := loopbackListener(t, unix.VMADDR_CID_HOST)
 	accepted := acceptOne(t, l)
 
-	client, err := dialVsock(unix.VMADDR_CID_LOCAL, port)
+	client, err := dialVsock(port)
 	if err != nil {
 		if unavailable(err) {
 			t.Skipf("no vsock loopback on this host: %v", err)
@@ -214,7 +214,7 @@ func TestAVsockConnectionHonoursItsDeadline(t *testing.T) {
 	l, port := loopbackListener(t, unix.VMADDR_CID_LOCAL)
 	accepted := acceptOne(t, l)
 
-	client, err := dialVsock(unix.VMADDR_CID_LOCAL, port)
+	client, err := dialVsock(port)
 	if err != nil {
 		if unavailable(err) {
 			t.Skipf("no vsock loopback on this host: %v", err)
@@ -235,5 +235,92 @@ func TestAVsockConnectionHonoursItsDeadline(t *testing.T) {
 
 	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Errorf("a read past its deadline: %v, want os.ErrDeadlineExceeded", err)
+	}
+}
+
+// THE PORTS' LISTENER, AS Serve MAKES IT, ADMITS THE HOST ALONE: a connection from the
+// guest's own loopback is closed, and the listener goes on accepting after it.
+func TestThePortsListenerAdmitsTheHostAlone(t *testing.T) {
+	t.Parallel()
+
+	var (
+		l    net.Listener
+		port uint32
+	)
+
+	for range 8 {
+		port = 40000 + rand.Uint32N(20000)
+
+		var err error
+
+		l, err = ListenVsock(port)
+		if errors.Is(err, unix.EADDRINUSE) {
+			continue
+		}
+
+		if err != nil {
+			if unavailable(err) {
+				t.Skipf("no vsock on this host: %v", err)
+			}
+
+			t.Fatal(err)
+		}
+
+		break
+	}
+
+	if l == nil {
+		t.Skip("no free vsock port")
+	}
+
+	accepted := make(chan error, 1)
+
+	go func() {
+		c, err := l.Accept()
+		if err == nil {
+			_ = c.Close()
+		}
+
+		accepted <- err
+	}()
+
+	for range 2 {
+		client, err := dialVsock(port)
+		if err != nil {
+			if unavailable(err) {
+				_ = l.Close()
+
+				t.Skipf("no vsock loopback on this host: %v", err)
+			}
+
+			t.Fatal(err)
+		}
+
+		if err := client.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) && !errors.Is(err, unix.ECONNRESET) {
+			t.Errorf("the guest's own connection read %v, want it closed", err)
+		}
+
+		_ = client.Close()
+	}
+
+	select {
+	case err := <-accepted:
+		t.Fatalf("the accept ended (%v) on a connection it should have closed and passed over", err)
+	default:
+	}
+
+	_ = l.Close()
+
+	select {
+	case err := <-accepted:
+		if !errors.Is(err, net.ErrClosed) {
+			t.Errorf("the accept ended with %v, want net.ErrClosed", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("closing the listener did not end its accept")
 	}
 }

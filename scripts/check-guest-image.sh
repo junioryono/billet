@@ -386,7 +386,8 @@ check_github_cli() {
 # sandbox is then its own) and cannot log in. Chrome itself is the licensed
 # google-chrome component (#584), which only a deployment that accepts it installs.
 check_browser_engine() {
-	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
+	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d line
+	local mentions offending=""
 	local -a dirs=()
 
 	if [ ! -f "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
@@ -425,28 +426,69 @@ check_browser_engine() {
 		return 0
 	fi
 
-	status=0
-	wanted=$(grep -rlE '^[[:space:]]*(Wants|Requires|Requisite|BindsTo|PartOf|Upholds)=.*billet-guest-browser[.]service' \
-		"${dirs[@]}") || status=$?
-	if [ "$status" -ne 1 ]; then
-		fail "another unit pulls in billet-guest-browser.service (${wanted:-or the units could not be
-        read}); a golden would start a browser before its capture"
+	# NOTHING ELSE OF THE UNIT'S NAME: no drop-in that could change what it runs, no
+	# timer, path or socket of the same name that would start it, and no link to it
+	# under another name, which systemd reads as an alias.
+	if ! wanted=$(find "${dirs[@]}" \( -name 'billet-guest-browser*' -o -lname '*billet-guest-browser*' \) \
+		! -path "$unit" -print); then
+		fail "could not read what systemd starts"
 		return 0
 	fi
 
-	# EXACTLY ONE ACCOUNT, with a number for a uid: two would be read as one by the
-	# patterns below, whose * matches across a line.
-	if ! account=$(awk -F: '$1 == "billet-browser" { n++; line = $3 ":" $7 }
-		END { if (n > 1) print "several"; else if (n == 1 && line ~ /^[0-9]+:/) print line; else if (n == 1) print "odd" }' \
-		"$root/etc/passwd"); then
+	if [ -n "$wanted" ]; then
+		fail "something else is named for billet-guest-browser.service (${wanted//"$root"/}); a
+        golden could start a browser before its capture"
+		return 0
+	fi
+
+	# NO OTHER UNIT NAMES IT but to order itself against it: whatever else names it
+	# (Wants, OnFailure, a timer's Unit, Also, a line continued from any of them) could
+	# start it. THREE ANSWERS from grep: 1 is no mention at all, 2 is units that could not
+	# be read.
+	status=0
+	mentions=$(grep -rIn 'billet-guest-browser' "${dirs[@]}") || status=$?
+	if [ "$status" -gt 1 ]; then
+		fail "could not read the image's units"
+		return 0
+	fi
+
+	while IFS= read -r line; do
+		case "$line" in
+		"" | "$unit":*) continue ;;
+		esac
+		if [[ "${line#*:*:}" =~ ^[[:space:]]*(After|Before)= ]] && [[ "${line#*:*:}" != *\\ ]]; then
+			continue
+		fi
+		offending+="${line%%:*} "
+	done <<<"$mentions"
+
+	if [ -n "$offending" ]; then
+		fail "another unit names billet-guest-browser.service (${offending//"$root"/}); a golden
+        could start a browser before its capture"
+		return 0
+	fi
+
+	# EXACTLY ONE ACCOUNT, with a uid and a gid the engine accepts (1 to 4294967294, no
+	# leading zero) and a uid no other account has, which would reach its profile.
+	if ! account=$(awk -F: '{ uids[$3 + 0]++ }
+		$1 == "billet-browser" { n++; uid = $3; gid = $4; shell = $7 }
+		END {
+			if (n > 1) print "several"
+			else if (n == 0) print ""
+			else if (uid !~ /^[1-9][0-9]*$/ || gid !~ /^[1-9][0-9]*$/ || length(uid) > 10 || length(gid) > 10 ||
+				uid + 0 > 4294967294 || gid + 0 > 4294967294) print "odd"
+			else if (uids[uid + 0] > 1) print "shared"
+			else print uid ":" shell
+		}' "$root/etc/passwd"); then
 		fail "could not read the image's accounts"
 		return 0
 	fi
 
 	case "$account" in
-	"" | several | odd | 0:*)
-		fail "no billet-browser account, more than one, or one that is root or has no number for
-        a uid; Chrome would run without a sandbox of its own"
+	"" | several | odd | shared)
+		fail "no billet-browser account, more than one, one that is root or whose uid or gid the
+        engine refuses, or one whose uid another account shares; Chrome would run without a
+        sandbox of its own"
 		;;
 	*:/usr/sbin/nologin | *:/sbin/nologin | *:/bin/false)
 		pass "the browser engine is a unit only the agent starts, running Chrome as an account that

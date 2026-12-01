@@ -149,6 +149,18 @@ func DecodeIdentity(data []byte) (Identity, error) {
 	return id, id.Validate()
 }
 
+// clone is id with nothing shared: its languages and its viewport are copies.
+func (id Identity) clone() Identity {
+	id.Languages = slices.Clone(id.Languages)
+
+	if id.Viewport != nil {
+		v := *id.Viewport
+		id.Viewport = &v
+	}
+
+	return id
+}
+
 // withDefaults is id with the defaults an omitted mode, device and rendering mean.
 func (id Identity) withDefaults() Identity {
 	if id.Mode == "" {

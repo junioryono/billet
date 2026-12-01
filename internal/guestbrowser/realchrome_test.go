@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -58,6 +59,8 @@ type realEngine struct {
 	log      *bytes.Buffer
 	logMu    *sync.Mutex
 	observed chan observed
+	// lastHeader is the Accept-Language header Chrome sent for the last verification.
+	lastHeader string
 }
 
 func newRealEngine(t *testing.T) *realEngine {
@@ -70,6 +73,13 @@ func newRealEngine(t *testing.T) *realEngine {
 
 	if os.Geteuid() != 0 {
 		t.Skip("the real Chrome tests run as root, which starts Chrome as the browser account")
+	}
+
+	// A DISPOSABLE MACHINE ONLY: every launch writes the machine's own Chrome policy,
+	// which a test on a shared host would change for every Chrome there.
+	if _, err := os.Stat("/.dockerenv"); err != nil {
+		t.Fatalf("%s is set outside a container: the real Chrome tests replace the machine's Chrome "+
+			"policy, so they run in a disposable container", envChrome)
 	}
 
 	xvfb := os.Getenv(envXvfb)
@@ -110,11 +120,15 @@ func newRealEngine(t *testing.T) *realEngine {
 		Log: slog.New(slog.NewTextHandler(lockedWriter{r.log, r.logMu}, &slog.HandlerOptions{Level: slog.LevelDebug})),
 	})
 	e.marker = marker
-	e.observedBy = func(_ version, o observed) {
+	e.observedBy = func(_ version, o observed, header string) {
 		select {
 		case r.observed <- o:
 		default:
 		}
+
+		r.logMu.Lock()
+		r.lastHeader = header
+		r.logMu.Unlock()
 	}
 
 	r.Engine = e
@@ -425,6 +439,14 @@ func (r *realEngine) submit(t *testing.T, session, next string) {
 	}
 }
 
+// withLanguages is id speaking languages, the first its locale.
+func withLanguages(id Identity, languages ...string) Identity {
+	id.Locale = languages[0]
+	id.Languages = languages
+
+	return id
+}
+
 func desktopIdentity() Identity {
 	id := validIdentity()
 	id.Scale = 1.25
@@ -440,6 +462,10 @@ func TestRealChromeAppliesTheIdentityAPageReads(t *testing.T) {
 		"headful desktop":  desktopIdentity(),
 		"headless desktop": headless(desktopIdentity()),
 		"headful compact":  compactIdentity(),
+		// REGIONS WITHOUT THEIR LANGUAGE: whatever Chrome sends for them is what the
+		// engine must expect.
+		"regions alone": withLanguages(desktopIdentity(), "en-US", "fr-FR"),
+		"two regions":   withLanguages(desktopIdentity(), "en-US", "en-GB"),
 	}
 
 	r := newRealEngine(t)
@@ -451,7 +477,12 @@ func TestRealChromeAppliesTheIdentityAPageReads(t *testing.T) {
 
 			started, err := r.Start(t.Context(), id, nil)
 			if err != nil {
-				t.Fatalf("Start: %v", err)
+				r.logMu.Lock()
+				header := r.lastHeader
+				r.logMu.Unlock()
+
+				t.Fatalf("Start: %v (Chrome sent Accept-Language %q, the engine expected %q)", err, header,
+					acceptLanguage(id.Languages))
 			}
 
 			if want := id.product(); started.Product != want {
@@ -472,8 +503,8 @@ func TestRealChromeAppliesTheIdentityAPageReads(t *testing.T) {
 			header := s.acceptLanguage
 			s.mu.Unlock()
 
-			if header != "de-DE,de;q=0.9,en;q=0.8" {
-				t.Errorf("the site was sent Accept-Language %q", header)
+			if header != acceptLanguage(id.Languages) {
+				t.Errorf("the site was sent Accept-Language %q, want %q", header, acceptLanguage(id.Languages))
 			}
 
 			if _, err := r.Stop(t.Context(), started.Launch, false); err != nil {
@@ -661,6 +692,7 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 	var (
 		gotFrame bool
 		page     string
+		doc      uint64
 		focus    Focus
 	)
 
@@ -688,7 +720,7 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 			}
 
 			if img := payload[4+n:]; len(img) > 2 && img[0] == 0xff && img[1] == 0xd8 && meta.Page != "" {
-				gotFrame, page = true, meta.Page
+				gotFrame, page, doc = true, meta.Page, meta.Doc
 			}
 		case kindFocus:
 			if err := json.Unmarshal(payload, &focus); err != nil {
@@ -719,11 +751,11 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	// THE VIEW'S FIRST, so that by the time the input's has arrived, the view's, sent on
 	// a connection read in order, has had every chance to.
-	if err := writeLiveFrame(view, kindText, mustMarshal(t, map[string]string{"page": page, "text": "from-the-view"})); err != nil {
+	if err := writeLiveFrame(view, kindText, mustMarshal(t, map[string]any{"page": page, "doc": doc, "text": "from-the-view"})); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := writeLiveFrame(input, kindText, mustMarshal(t, map[string]string{"page": page, "text": secret})); err != nil {
+	if err := writeLiveFrame(input, kindText, mustMarshal(t, map[string]any{"page": page, "doc": doc, "text": secret})); err != nil {
 		t.Fatal(err)
 	}
 
@@ -796,10 +828,20 @@ func (r *realEngine) signIn(t *testing.T) {
 
 	r.submit(t, session, "http://"+siteAddr+"/address")
 
-	r.eval(t, session, "document.body.innerText", &body)
+	// THE ANSWER IS AT THE FORM'S OWN ADDRESS, so its loading is no sign the answer came:
+	// the page's text is.
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		r.eval(t, session, "document.body.innerText", &body)
 
-	if body != "saved" {
-		t.Fatalf("the address form left %q, not its answer", body)
+		if body == "saved" {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the address form left %q, not its answer", body)
+		}
+
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -839,7 +881,11 @@ func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 		t.Fatalf("the site was sent %d address forms whole, want the one", posted)
 	}
 
+	var checked atomic.Bool
+
 	r.exitedBy = func(profile string) {
+		checked.Store(true)
+
 		for db, tables := range map[string][]string{"Login Data": {"logins"}, "Web Data": {"autofill", "addresses"}} {
 			for _, table := range tables {
 				if got := sqliteCount(t, filepath.Join(profile, "Default", db), table); got != "0" {
@@ -852,6 +898,11 @@ func TestRealChromePacksASignInAndRestoresIt(t *testing.T) {
 	saved, err := r.Stop(t.Context(), started.Launch, true)
 	if err != nil {
 		t.Fatalf("Stop with a save: %v", err)
+	}
+
+	// THE CHECK OF WHAT CHROME STORED RAN, or the assertions in it were never made.
+	if !checked.Load() {
+		t.Fatal("the profile was packed without its databases being read")
 	}
 
 	pack, err := io.ReadAll(saved.Body)
@@ -937,6 +988,52 @@ func restoreAndCheck(t *testing.T, r *realEngine, base Identity, pack []byte) {
 
 	if state.Local != "local-value" || state.IDB != "idb-value" {
 		t.Errorf("the restored stores hold %+v", state)
+	}
+}
+
+// A STOP NAMING AN EARLIER LAUNCH TOUCHES NOTHING OF A NEWER ONE, with a save or
+// without: the newer runs on, its profile its own.
+func TestRealChromeAStaleStopTouchesNoNewerLaunch(t *testing.T) {
+	r := newRealEngine(t)
+	_ = startSite(t)
+
+	id := r.learned(t, desktopIdentity())
+
+	first, err := r.Start(t.Context(), id, nil)
+	if err != nil {
+		t.Fatalf("the first Start: %v", err)
+	}
+
+	if _, err := r.Stop(t.Context(), first.Launch, false); err != nil {
+		t.Fatalf("the first Stop: %v", err)
+	}
+
+	second, err := r.Start(t.Context(), id, nil)
+	if err != nil {
+		t.Fatalf("the second Start: %v", err)
+	}
+
+	for _, save := range []bool{true, false} {
+		if _, err := r.Stop(t.Context(), first.Launch, save); !errors.Is(err, ErrNotRunning) {
+			t.Errorf("a stale stop (save %v): %v, want ErrNotRunning", save, err)
+		}
+	}
+
+	if got := r.Status(); got != (Report{State: StateRunning, Launch: second.Launch}) {
+		t.Errorf("Status = %+v after stale stops, want the newer launch running", got)
+	}
+
+	session := r.page(t, "http://"+siteAddr+"/")
+
+	var body string
+	r.eval(t, session, "document.body.innerText", &body)
+
+	if body == "" {
+		t.Error("the newer launch's browser does not answer")
+	}
+
+	if _, err := r.Stop(t.Context(), second.Launch, false); err != nil {
+		t.Errorf("the newer launch's own Stop: %v", err)
 	}
 }
 

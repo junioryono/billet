@@ -2,6 +2,7 @@ package guestbrowser
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const testBrowserPath = "/devtools/browser/294a507a-4842-4196-9536-7c06ad20d1dc"
@@ -86,10 +88,10 @@ func (f *fakeDevTools) port(t *testing.T) int {
 func proxyFor(t *testing.T, f *fakeDevTools) string {
 	t.Helper()
 
-	src := func() (int, string, bool) { return 0, "", false }
+	src := func() (endpoint, bool) { return endpoint{}, false }
 	if f != nil {
 		port := f.port(t)
-		src = func() (int, string, bool) { return port, testBrowserPath, true }
+		src = func() (endpoint, bool) { return endpoint{port: port, path: testBrowserPath, launch: testLaunch}, true }
 	}
 
 	proxy := httptest.NewServer(cdpHandler(src))
@@ -213,4 +215,125 @@ func TestTheProxyRefusesEverythingElse(t *testing.T) {
 	if code, _, _ := request(t, proxyFor(t, nil), upgrade("/devtools/browser", "")); code != http.StatusServiceUnavailable {
 		t.Errorf("with no browser: %d, want 503", code)
 	}
+}
+
+// A CONNECTION IS ONE LAUNCH'S: one accepted while a launch ran never reaches the next,
+// one accepted with none running reaches no later one, and none carries a second
+// request.
+func TestAProxiedConnectionIsBoundToItsLaunch(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeDevTools(t)
+	port := f.port(t)
+
+	var (
+		mu     sync.Mutex
+		launch = testLaunch
+		up     = true
+	)
+
+	src := func() (endpoint, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		return endpoint{port: port, path: testBrowserPath, launch: launch}, up
+	}
+
+	l := listen(t)
+
+	go func() { _ = serveCDP(t.Context(), l, src, quiet()) }() //nolint:errcheck // ends with the test
+
+	set := func(l string, running bool) {
+		mu.Lock()
+		launch, up = l, running
+		mu.Unlock()
+	}
+
+	send := func(conn net.Conn) int {
+		if _, err := io.WriteString(conn, upgrade("/devtools/browser", "")); err != nil {
+			t.Fatal(err)
+		}
+
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("no answer: %v", err)
+		}
+
+		_ = resp.Body.Close()
+
+		return resp.StatusCode
+	}
+
+	// ACCEPTED UNDER ONE LAUNCH, ASKED UNDER THE NEXT.
+	early := dial(t, l.Addr().String())
+	syncAccepted(t, f, l)
+	set(strings.Repeat("e", 32), true)
+
+	if code := send(early); code != http.StatusServiceUnavailable {
+		t.Errorf("a connection of the last launch reached the next: %d, want 503", code)
+	}
+
+	// ACCEPTED WITH NONE RUNNING, ASKED ONCE ONE RUNS.
+	set("", false)
+
+	idle := dial(t, l.Addr().String())
+	syncAccepted(t, f, l)
+	set(testLaunch, true)
+
+	if code := send(idle); code != http.StatusServiceUnavailable {
+		t.Errorf("a connection made while nothing ran reached a later launch: %d, want 503", code)
+	}
+
+	// ONE REQUEST A CONNECTION: a refused one is closed after its answer.
+	refused := dial(t, l.Addr().String())
+
+	if _, err := io.WriteString(refused, upgrade("/json/version", "")); err != nil {
+		t.Fatal(err)
+	}
+
+	br := bufio.NewReader(refused)
+
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _ = io.Copy(io.Discard, resp.Body) //nolint:errcheck // the answer's status is what is read
+	_ = resp.Body.Close()
+
+	if err := refused.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := br.ReadByte(); !errors.Is(err, io.EOF) {
+		t.Errorf("a refused connection was kept for another request: %v", err)
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if len(f.paths) != 0 {
+		t.Errorf("Chrome was reached by %v", f.paths)
+	}
+}
+
+// syncAccepted waits until the proxy has accepted the connection just dialled, by a
+// request of its own that the proxy answers only once it has accepted every connection
+// before it, in order.
+func syncAccepted(t *testing.T, _ *fakeDevTools, l net.Listener) {
+	t.Helper()
+
+	probe := dial(t, l.Addr().String())
+	defer probe.Close()
+
+	if _, err := io.WriteString(probe, "GET / HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(probe), nil)
+	if err != nil {
+		t.Fatalf("the proxy did not answer: %v", err)
+	}
+
+	_ = resp.Body.Close()
 }

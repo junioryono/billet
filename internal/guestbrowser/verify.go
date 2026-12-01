@@ -131,7 +131,12 @@ func evaluate(ctx context.Context, c cdpCaller, session, expr string, out any) e
 		return errors.New("guestbrowser: the verification page answered too much")
 	}
 
-	return json.Unmarshal(raw.Result.Value, out)
+	// WHAT DID NOT DECODE IS NOT QUOTED: the error would carry the page's value.
+	if json.Unmarshal(raw.Result.Value, out) != nil {
+		return errors.New("guestbrowser: the verification page answered something else")
+	}
+
+	return nil
 }
 
 // awaitReady waits until the page in session has loaded url.
@@ -156,20 +161,45 @@ func awaitReady(ctx context.Context, c cdpCaller, session, url string) error {
 	}
 }
 
-// acceptLanguage is the Accept-Language header Chrome sends for languages: each in
-// order, the first unweighted and each after it a tenth less (measured with three,
-// 2026-12-01).
+// acceptLanguage is the Accept-Language header Chrome sends for languages. Chrome
+// expands the list first: after a language whose next is not of its own base language,
+// the base follows it, unless the base is already there (en-US,fr-FR is sent as
+// en-US,en,fr-FR,fr, and de-DE,de,en as it is); then the first is unweighted and each
+// after it a tenth less, never less than a tenth (measured 2026-12-01, and asserted by
+// the real tests on every run of them).
 func acceptLanguage(languages []string) string {
-	parts := make([]string, 0, len(languages))
+	base := func(l string) string {
+		b, _, _ := strings.Cut(l, "-")
+
+		return b
+	}
+
+	var expanded []string
+
+	add := func(l string) {
+		if !slices.Contains(expanded, l) {
+			expanded = append(expanded, l)
+		}
+	}
 
 	for i, l := range languages {
+		add(l)
+
+		if i+1 >= len(languages) || base(languages[i+1]) != base(l) {
+			add(base(l))
+		}
+	}
+
+	parts := make([]string, 0, len(expanded))
+
+	for i, l := range expanded {
 		if i == 0 {
 			parts = append(parts, l)
 
 			continue
 		}
 
-		parts = append(parts, l+";q=0."+strconv.Itoa(10-i))
+		parts = append(parts, l+";q=0."+strconv.Itoa(max(10-i, 1)))
 	}
 
 	return strings.Join(parts, ",")

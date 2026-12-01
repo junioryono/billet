@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -153,6 +152,16 @@ func drain(v *viewer) drained {
 	take(v.focus)
 
 	return d
+}
+
+// frameOf is the frame waiting for v, if one is.
+func frameOf(v *viewer) ([]byte, bool) {
+	select {
+	case m := <-v.frame:
+		return m, true
+	default:
+		return nil, false
+	}
 }
 
 // startedHub is a hub whose loop runs until the test ends.
@@ -359,15 +368,15 @@ func TestOnlyTheInputHolderReachesThePage(t *testing.T) {
 
 		text := func(s string) map[string]any { return map[string]any{"text": s} }
 
-		h.dispatch(ctx, view, "T1", "Input.insertText", text("from-the-view"))
-		h.dispatch(ctx, first, "T9", "Input.insertText", text("to-another-page"))
-		h.dispatch(ctx, first, "T1", "Input.insertText", text("one"))
+		h.dispatch(ctx, view, inputTarget{"T1", 1}, "Input.insertText", text("from-the-view"))
+		h.dispatch(ctx, first, inputTarget{"T9", 9}, "Input.insertText", text("to-another-page"))
+		h.dispatch(ctx, first, inputTarget{"T1", 1}, "Input.insertText", text("one"))
 
 		second, _ := h.join(true)
 		synctest.Wait()
 
-		h.dispatch(ctx, first, "T1", "Input.insertText", text("stale"))
-		h.dispatch(ctx, second, "T1", "Input.insertText", text("two"))
+		h.dispatch(ctx, first, inputTarget{"T1", 1}, "Input.insertText", text("stale"))
+		h.dispatch(ctx, second, inputTarget{"T1", 1}, "Input.insertText", text("two"))
 
 		if got := f.texts(); !slices.Equal(got, []string{"one", "two"}) {
 			t.Errorf("the page was typed %q, want the first holder's then the second's", got)
@@ -390,55 +399,67 @@ func TestOnlyTheInputHolderReachesThePage(t *testing.T) {
 func TestATakeoverWaitsForTheEventInFlight(t *testing.T) {
 	t.Parallel()
 
-	gate := make(chan struct{})
-	f := &fakeCaller{hold: map[string]chan struct{}{"Input.insertText": gate}, started: make(chan string, 1)}
-	h, ctx := startedHub(t, f)
+	synctest.Test(t, func(t *testing.T) {
+		gate := make(chan struct{})
+		f := &fakeCaller{hold: map[string]chan struct{}{"Input.insertText": gate}, started: make(chan string, 1)}
+		h, ctx := startedHub(t, f)
 
-	h.addPage("S1", "T1", "", "")
+		h.addPage("S1", "T1", "", "")
 
-	h.mu.Lock()
-	h.casting = "S1"
-	h.mu.Unlock()
+		first, _ := h.join(true)
+		synctest.Wait()
 
-	first, _ := h.join(true)
+		dispatched := make(chan struct{})
 
-	go h.dispatch(ctx, first, "T1", "Input.insertText", map[string]any{"text": "one"})
+		go func() {
+			defer close(dispatched)
 
-	<-f.started
+			h.dispatch(ctx, first, inputTarget{"T1", 1}, "Input.insertText", map[string]any{"text": "one"})
+		}()
 
-	var released atomic.Bool
+		<-f.started
 
-	joined := make(chan bool, 1)
+		joined := make(chan *viewer, 1)
 
-	go func() {
-		_, _ = h.join(true)
-		joined <- released.Load()
-	}()
+		go func() {
+			v, _ := h.join(true)
+			joined <- v
+		}()
 
-	// THE EVENT IS HELD IN ITS CALL A WHILE: a takeover that did not wait for it would
-	// finish in that while, before the release.
-	time.Sleep(50 * time.Millisecond)
-	released.Store(true)
-	close(gate)
+		// EVERYTHING THAT CAN RUN HAS RUN: the event is held in its call, and the takeover
+		// is waiting for it, or has wrongly finished.
+		synctest.Wait()
 
-	select {
-	case afterRelease := <-joined:
-		if !afterRelease {
+		select {
+		case <-joined:
 			t.Fatal("the takeover came while the event in flight was still being dispatched")
+		default:
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the takeover never happened")
-	}
 
-	f.mu.Lock()
-	f.hold = nil
-	f.mu.Unlock()
+		close(gate)
+		synctest.Wait()
 
-	h.dispatch(ctx, first, "T1", "Input.insertText", map[string]any{"text": "stale"})
+		select {
+		case v := <-joined:
+			if v == nil {
+				t.Fatal("the takeover was refused")
+			}
+		default:
+			t.Fatal("the takeover never happened once the event was dispatched")
+		}
 
-	if got := f.texts(); !slices.Equal(got, []string{"one"}) {
-		t.Errorf("the page was typed %q, want the event in flight alone", got)
-	}
+		<-dispatched
+
+		f.mu.Lock()
+		f.hold = nil
+		f.mu.Unlock()
+
+		h.dispatch(ctx, first, inputTarget{"T1", 1}, "Input.insertText", map[string]any{"text": "stale"})
+
+		if got := f.texts(); !slices.Equal(got, []string{"one"}) {
+			t.Errorf("the page was typed %q, want the event in flight alone", got)
+		}
+	})
 }
 
 // THE WATCHED PAGE'S FOCUSED FIELD IS READ IN THE ENGINE'S OWN WORLD AND TOLD TO EVERY
@@ -570,8 +591,8 @@ func TestTheBrowsersEndEndsEveryViewer(t *testing.T) {
 		t.Error("the viewer was not told that the browser ended")
 	}
 
-	if _, ok := h.join(true); ok {
-		t.Error("a viewer joined an ended browser")
+	if v, why := h.join(true); v != nil || why != kindEnded {
+		t.Errorf("a viewer joining an ended browser was answered %q, not that it ended", why)
 	}
 }
 
@@ -601,55 +622,175 @@ func TestAPageCannotFloodAViewerOff(t *testing.T) {
 	}
 }
 
-// VIEWS CANNOT TAKE THE INPUT PORT'S ROOM, nor inputs the views'.
+// VIEWS CANNOT TAKE THE INPUT PORT'S ROOM, nor inputs the views'; and the newest to
+// join the input port always takes input, the oldest that does not hold it ended to
+// make room.
 func TestViewsAndInputsAreCountedApart(t *testing.T) {
 	t.Parallel()
 
 	h := newHub(&fakeCaller{}, quiet())
 
 	for range maxViewers {
-		if _, ok := h.join(false); !ok {
+		if v, _ := h.join(false); v == nil {
 			t.Fatal("a view within the bound was refused")
 		}
 	}
 
-	if _, ok := h.join(false); ok {
-		t.Error("a view past the bound joined")
+	if v, why := h.join(false); v != nil || why != kindRefused {
+		t.Errorf("a view past the bound was answered %q, not refused", why)
 	}
 
 	var inputs []*viewer
 
 	for range maxInputViewers {
-		v, ok := h.join(true)
-		if !ok {
+		v, _ := h.join(true)
+		if v == nil {
 			t.Fatal("views took the input port's room")
 		}
 
 		inputs = append(inputs, v)
 	}
 
-	if _, ok := h.join(true); ok {
-		t.Error("an input past its bound joined")
+	third, _ := h.join(true)
+	if third == nil {
+		t.Fatal("a third person was kept from taking input")
 	}
 
-	h.leave(inputs[0])
+	select {
+	case <-inputs[0].done:
+	default:
+		t.Error("the oldest input viewer, which no longer held input, was not ended to make room")
+	}
 
-	if _, ok := h.join(true); !ok {
-		t.Error("an input's room was not given back when it left")
+	if !slices.Contains(drain(inputs[0]).kinds, kindEnded) {
+		t.Error("the input viewer ended to make room was not told")
+	}
+
+	select {
+	case <-inputs[1].done:
+		t.Error("the input viewer that held input until now was ended")
+	default:
+	}
+
+	h.mu.Lock()
+	holder, inputCount := h.holder, h.inputs
+	h.mu.Unlock()
+
+	if holder != third || inputCount != maxInputViewers {
+		t.Errorf("holder is the newest: %v, inputs %d; want true and %d", holder == third, inputCount, maxInputViewers)
 	}
 }
 
-// readUntil reads frames from conn until one of kind whose payload satisfies ok.
-func readUntil(t *testing.T, conn net.Conn, kind byte, ok func([]byte) bool) []byte {
+// A VIEW NEVER WAITS ON INPUT: an event in flight holds the input port, not the view's.
+func TestAViewJoinsWhileInputIsDispatched(t *testing.T) {
+	t.Parallel()
+
+	h := newHub(&fakeCaller{}, quiet())
+
+	h.lockInput()
+	defer h.unlockInput()
+
+	joined := make(chan *viewer, 1)
+
+	go func() {
+		v, _ := h.join(false)
+		joined <- v
+	}()
+
+	select {
+	case v := <-joined:
+		if v == nil {
+			t.Error("a view was refused")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a view waited on the input lock")
+	}
+}
+
+// A NEW VIEWER OF A PAGE THAT DOES NOT CHANGE IS SHOWN IT: the latest frame is kept for
+// whoever joins, until the page goes to another site.
+func TestAViewerJoiningLateIsShownTheLatestFrame(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeCaller{}
+		h, ctx := startedHub(t, f)
+
+		h.addPage("S1", "T1", "https://a.example/", "")
+
+		first, _ := h.join(false)
+		synctest.Wait()
+
+		h.onFrame(ctx, "S1", frameParams(t, []byte("still"), 1))
+		synctest.Wait()
+
+		if _, ok := frameOf(first); !ok {
+			t.Fatal("the first viewer was shown no frame")
+		}
+
+		late, _ := h.join(false)
+
+		frame, ok := frameOf(late)
+		if !ok {
+			t.Fatal("a viewer joining a page that did not change was shown nothing")
+		}
+
+		if meta, img := parseFrame(t, frame); string(img) != "still" || meta.Page != "T1" || meta.Doc != 1 {
+			t.Errorf("the late viewer was shown %q of %+v", img, meta)
+		}
+
+		h.updatePage("T1", "https://b.example/", "")
+
+		gone, _ := h.join(false)
+		if _, ok := frameOf(gone); ok {
+			t.Error("a frame of the last site was kept for a viewer of the next")
+		}
+	})
+}
+
+// A PAGE GONE TO ANOTHER SITE IS ANOTHER DOCUMENT: what was typed for the last one is
+// dropped, and what names the new one lands. A move within the site keeps it.
+func TestInputForASiteThePageLeftIsDropped(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeCaller{}
+		h, ctx := startedHub(t, f)
+
+		h.addPage("S1", "T1", "https://a.example/login", "")
+
+		holder, _ := h.join(true)
+		synctest.Wait()
+
+		text := func(s string) map[string]any { return map[string]any{"text": s} }
+
+		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("a"))
+
+		h.updatePage("T1", "https://a.example/next", "")
+		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("same-site"))
+
+		h.updatePage("T1", "https://b.example/", "")
+		h.dispatch(ctx, holder, inputTarget{"T1", 1}, "Input.insertText", text("for-the-last-site"))
+		h.dispatch(ctx, holder, inputTarget{"T1", 2}, "Input.insertText", text("b"))
+
+		if got := f.texts(); !slices.Equal(got, []string{"a", "same-site", "b"}) {
+			t.Errorf("the page was typed %q, want nothing meant for the site it left", got)
+		}
+	})
+}
+
+// untilHeld reads frames from conn until it is told whether it holds input, and answers
+// what it was told.
+func untilHeld(t *testing.T, conn net.Conn) []byte {
 	t.Helper()
 
 	for {
 		k, payload, err := readLiveFrame(conn, maxEngineFrame)
 		if err != nil {
-			t.Fatalf("waiting for %q: %v", kind, err)
+			t.Fatalf("waiting to be told whether it holds input: %v", err)
 		}
 
-		if k == kind && ok(payload) {
+		if k == kindInput {
 			return payload
 		}
 	}
@@ -706,9 +847,9 @@ func TestAViewerSpeaksFramesOverItsConnection(t *testing.T) {
 				kind byte
 				body string
 			}{
-				{kindText, `{"page":"T2","text":"hello"}`},
-				{kindPointer, `{"page":"T2","type":"down","x":10,"y":20,"button":"left","clicks":1}`},
-				{kindText, `{"page":"T1","text":"to a page not watched"}`},
+				{kindText, `{"page":"T2","doc":2,"text":"hello"}`},
+				{kindPointer, `{"page":"T2","doc":2,"type":"down","x":10,"y":20,"button":"left","clicks":1}`},
+				{kindText, `{"page":"T1","doc":7,"text":"to a page not watched"}`},
 				{kindSelect, `{"id":"T1"}`},
 			} {
 				if err := writeLiveFrame(node, frame.kind, []byte(frame.body)); err != nil {
@@ -753,7 +894,7 @@ func TestTheLiveServerEndsWithAViewerConnected(t *testing.T) {
 	go func() { served <- serveLive(ctx, l, func() *hub { return h }, false, quiet()) }()
 
 	conn := dial(t, l.Addr().String())
-	readUntil(t, conn, kindInput, func([]byte) bool { return true })
+	untilHeld(t, conn)
 
 	cancel()
 
@@ -784,7 +925,7 @@ func TestTypedTextNeverReachesTheLog(t *testing.T) {
 
 	v, _ := h.join(true)
 
-	page, method, params, ok := inputEvent(kindText, []byte(`{"page":"T1","text":"hunter2-secret"}`))
+	page, method, params, ok := inputEvent(kindText, []byte(`{"page":"T1","doc":1,"text":"hunter2-secret"}`))
 	if !ok {
 		t.Fatal("a text event was refused")
 	}
@@ -811,27 +952,27 @@ func TestInputEventsAreHeldToTheirBounds(t *testing.T) {
 		method string
 		params map[string]any
 	}{
-		"a click": {kindPointer, `{"page":"T1","type":"down","x":1.5,"y":2,"button":"left","buttons":1,"clicks":1,"modifiers":8}`,
+		"a click": {kindPointer, `{"page":"T1","doc":7,"type":"down","x":1.5,"y":2,"button":"left","buttons":1,"clicks":1,"modifiers":8}`,
 			"Input.dispatchMouseEvent", map[string]any{"type": "mousePressed", "x": 1.5, "y": 2.0, "button": "left",
 				"buttons": 1, "clickCount": 1, "deltaX": 0.0, "deltaY": 0.0, "modifiers": 8}},
-		"a wheel": {kindPointer, `{"page":"T1","type":"wheel","x":1,"y":2,"dy":-120}`, "Input.dispatchMouseEvent",
+		"a wheel": {kindPointer, `{"page":"T1","doc":7,"type":"wheel","x":1,"y":2,"dy":-120}`, "Input.dispatchMouseEvent",
 			map[string]any{"type": "mouseWheel", "x": 1.0, "y": 2.0, "button": "none", "buttons": 0,
 				"clickCount": 0, "deltaX": 0.0, "deltaY": -120.0, "modifiers": 0}},
-		"a touch": {kindTouch, `{"page":"T1","type":"start","points":[{"x":1,"y":2,"id":3}]}`, "Input.dispatchTouchEvent",
+		"a touch": {kindTouch, `{"page":"T1","doc":7,"type":"start","points":[{"x":1,"y":2,"id":3}]}`, "Input.dispatchTouchEvent",
 			map[string]any{"type": "touchStart", "touchPoints": []map[string]any{{"x": 1.0, "y": 2.0, "id": 3}},
 				"modifiers": 0}},
-		"a touch's end": {kindTouch, `{"page":"T1","type":"end","points":[]}`, "Input.dispatchTouchEvent",
+		"a touch's end": {kindTouch, `{"page":"T1","doc":7,"type":"end","points":[]}`, "Input.dispatchTouchEvent",
 			map[string]any{"type": "touchEnd", "touchPoints": []map[string]any{}, "modifiers": 0}},
-		"a key": {kindKey, `{"page":"T1","type":"down","key":"Enter","code":"Enter","key_code":13,"location":0,"text":"\r"}`,
+		"a key": {kindKey, `{"page":"T1","doc":7,"type":"down","key":"Enter","code":"Enter","key_code":13,"location":0,"text":"\r"}`,
 			"Input.dispatchKeyEvent", map[string]any{"type": "keyDown", "key": "Enter", "code": "Enter",
 				"windowsVirtualKeyCode": 13, "location": 0, "modifiers": 0, "text": "\r"}},
-		"text": {kindText, `{"page":"T1","text":"héllo"}`, "Input.insertText", map[string]any{"text": "héllo"}},
+		"text": {kindText, `{"page":"T1","doc":7,"text":"héllo"}`, "Input.insertText", map[string]any{"text": "héllo"}},
 	}
 
 	for name, c := range good {
-		page, method, params, ok := inputEvent(c.kind, []byte(c.body))
-		if !ok || page != "T1" || method != c.method || fmt.Sprint(params) != fmt.Sprint(c.params) {
-			t.Errorf("%s: %q %q %v, %v; want T1, %s and %v", name, page, method, params, ok, c.method, c.params)
+		target, method, params, ok := inputEvent(c.kind, []byte(c.body))
+		if !ok || target != (inputTarget{"T1", 7}) || method != c.method || fmt.Sprint(params) != fmt.Sprint(c.params) {
+			t.Errorf("%s: %+v %q %v, %v; want T1 of 7, %s and %v", name, target, method, params, ok, c.method, c.params)
 		}
 	}
 
@@ -840,24 +981,26 @@ func TestInputEventsAreHeldToTheirBounds(t *testing.T) {
 		body string
 	}{
 		"a pointer for no page":         {kindPointer, `{"type":"move","x":1,"y":2}`},
+		"a pointer for no document":     {kindPointer, `{"page":"T1","type":"move","x":1,"y":2}`},
+		"text for no document":          {kindText, `{"page":"T1","text":"a"}`},
 		"text for no page":              {kindText, `{"text":"a"}`},
-		"a pointer type there is not":   {kindPointer, `{"page":"T1","type":"teleport","x":1,"y":2}`},
-		"a coordinate past the bound":   {kindPointer, `{"page":"T1","type":"move","x":1e9,"y":2}`},
-		"a negative coordinate":         {kindPointer, `{"page":"T1","type":"move","x":-1,"y":2}`},
-		"a button there is not":         {kindPointer, `{"page":"T1","type":"down","x":1,"y":2,"button":"thumb"}`},
-		"buttons past the bound":        {kindPointer, `{"page":"T1","type":"down","x":1,"y":2,"buttons":32}`},
-		"clicks past the bound":         {kindPointer, `{"page":"T1","type":"down","x":1,"y":2,"clicks":4}`},
-		"modifiers past the bound":      {kindPointer, `{"page":"T1","type":"down","x":1,"y":2,"modifiers":16}`},
-		"an unknown field":              {kindPointer, `{"page":"T1","type":"move","x":1,"y":2,"script":"x"}`},
-		"a touch start with no point":   {kindTouch, `{"page":"T1","type":"start","points":[]}`},
-		"a touch end with a point":      {kindTouch, `{"page":"T1","type":"end","points":[{"x":1,"y":1,"id":0}]}`},
-		"eleven fingers":                {kindTouch, `{"page":"T1","type":"move","points":[` + strings.Repeat(`{"x":1,"y":1,"id":0},`, 10) + `{"x":1,"y":1,"id":0}]}`},
-		"a key name past the bound":     {kindKey, `{"page":"T1","type":"down","key":"` + strings.Repeat("a", maxKeyText+1) + `"}`},
-		"a key type there is not":       {kindKey, `{"page":"T1","type":"press","key":"a"}`},
-		"a key code past the bound":     {kindKey, `{"page":"T1","type":"down","key":"a","key_code":256}`},
-		"a key location past the bound": {kindKey, `{"page":"T1","type":"down","key":"a","location":4}`},
-		"no text":                       {kindText, `{"page":"T1","text":""}`},
-		"text past the bound":           {kindText, `{"page":"T1","text":"` + strings.Repeat("a", maxInsertText+1) + `"}`},
+		"a pointer type there is not":   {kindPointer, `{"page":"T1","doc":7,"type":"teleport","x":1,"y":2}`},
+		"a coordinate past the bound":   {kindPointer, `{"page":"T1","doc":7,"type":"move","x":1e9,"y":2}`},
+		"a negative coordinate":         {kindPointer, `{"page":"T1","doc":7,"type":"move","x":-1,"y":2}`},
+		"a button there is not":         {kindPointer, `{"page":"T1","doc":7,"type":"down","x":1,"y":2,"button":"thumb"}`},
+		"buttons past the bound":        {kindPointer, `{"page":"T1","doc":7,"type":"down","x":1,"y":2,"buttons":32}`},
+		"clicks past the bound":         {kindPointer, `{"page":"T1","doc":7,"type":"down","x":1,"y":2,"clicks":4}`},
+		"modifiers past the bound":      {kindPointer, `{"page":"T1","doc":7,"type":"down","x":1,"y":2,"modifiers":16}`},
+		"an unknown field":              {kindPointer, `{"page":"T1","doc":7,"type":"move","x":1,"y":2,"script":"x"}`},
+		"a touch start with no point":   {kindTouch, `{"page":"T1","doc":7,"type":"start","points":[]}`},
+		"a touch end with a point":      {kindTouch, `{"page":"T1","doc":7,"type":"end","points":[{"x":1,"y":1,"id":0}]}`},
+		"eleven fingers":                {kindTouch, `{"page":"T1","doc":7,"type":"move","points":[` + strings.Repeat(`{"x":1,"y":1,"id":0},`, 10) + `{"x":1,"y":1,"id":0}]}`},
+		"a key name past the bound":     {kindKey, `{"page":"T1","doc":7,"type":"down","key":"` + strings.Repeat("a", maxKeyText+1) + `"}`},
+		"a key type there is not":       {kindKey, `{"page":"T1","doc":7,"type":"press","key":"a"}`},
+		"a key code past the bound":     {kindKey, `{"page":"T1","doc":7,"type":"down","key":"a","key_code":256}`},
+		"a key location past the bound": {kindKey, `{"page":"T1","doc":7,"type":"down","key":"a","location":4}`},
+		"no text":                       {kindText, `{"page":"T1","doc":7,"text":""}`},
+		"text past the bound":           {kindText, `{"page":"T1","doc":7,"text":"` + strings.Repeat("a", maxInsertText+1) + `"}`},
 		"a kind there is not":           {'z', `{"page":"T1"}`},
 	}
 
@@ -883,5 +1026,42 @@ func TestALiveFrameIsHeldToItsBound(t *testing.T) {
 	kind, payload, err := readLiveFrame(bytes.NewReader(buf.Bytes()), 100)
 	if err != nil || kind != kindText || len(payload) != 100 {
 		t.Errorf("a frame at the bound: %q, %d bytes, %v", kind, len(payload), err)
+	}
+}
+
+// THE ENDED FRAME REACHES A CONNECTED VIEWER BEFORE ITS CONNECTION CLOSES.
+func TestAViewerIsToldTheBrowserEndedBeforeItsConnectionCloses(t *testing.T) {
+	t.Parallel()
+
+	for range 20 {
+		h := newHub(&fakeCaller{}, quiet())
+		node, guest := net.Pipe()
+		served := make(chan struct{})
+
+		go func() {
+			defer close(served)
+
+			serveViewer(t.Context(), guest, h, false, quiet())
+		}()
+
+		untilHeld(t, node)
+		h.close()
+
+		ended := false
+
+		for {
+			kind, _, err := readLiveFrame(node, maxEngineFrame)
+			if err != nil {
+				break
+			}
+
+			ended = ended || kind == kindEnded
+		}
+
+		<-served
+
+		if !ended {
+			t.Fatal("the connection closed before the viewer was told the browser ended")
+		}
 	}
 }

@@ -124,8 +124,14 @@ func (l *limitWriter) Write(p []byte) (int, error) {
 // Anything else in a saved place refuses the pack, since what it stands for would be
 // missing from it or would not restore.
 func Pack(root *os.Root, w io.Writer) error {
+	return pack(root, w, maxProfile+tarOverhead)
+}
+
+// pack is Pack with the bound on the tar it writes, headers and all: the bound Unpack
+// holds a pack to as it decompresses, so no pack is made that its restore would refuse.
+func pack(root *os.Root, w io.Writer, expand int64) error {
 	zw := gzip.NewWriter(&limitWriter{w: w, n: MaxPack})
-	tw := tar.NewWriter(zw)
+	tw := tar.NewWriter(&limitWriter{w: zw, n: expand})
 
 	var total int64
 
@@ -161,7 +167,7 @@ func Pack(root *os.Root, w io.Writer) error {
 			}
 
 			return tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: name + "/", Mode: 0o700,
-				ModTime: modTime(d), Format: tar.FormatPAX})
+				ModTime: modTime(d)})
 		case d.Type().IsRegular() && file:
 			if _, ok := packName(name, tar.TypeReg); !ok {
 				return ErrPackInvalid
@@ -211,8 +217,10 @@ func packFile(root *os.Root, tw *tar.Writer, name string, budget int64) (int64, 
 		return 0, ErrPackTooLarge
 	}
 
+	// NO FORMAT NAMED: the writer chooses USTAR, its time to the second (Chrome reads no
+	// file's time), and an extended header only for a name USTAR cannot hold.
 	if err := tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: name, Mode: 0o600, Size: info.Size(),
-		ModTime: info.ModTime(), Format: tar.FormatPAX}); err != nil {
+		ModTime: info.ModTime()}); err != nil {
 		return 0, err
 	}
 
@@ -229,28 +237,47 @@ func modTime(d fs.DirEntry) time.Time {
 	return time.Time{}
 }
 
-// countingReader counts what has been read through it, to bound a stream.
+// countingReader bounds a stream at limit bytes: it hands on no byte past the bound,
+// and once the stream has gone past it, every read after is refused, so a reader that
+// forgives an error on a full read still meets one on its next.
 type countingReader struct {
 	r     io.Reader
 	n     int64
 	limit int64
+	over  bool
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
+	if c.over {
+		return 0, ErrPackTooLarge
+	}
 
-	if c.n > c.limit {
+	// ONE BYTE PAST THE BOUND IS ASKED FOR, to tell a stream that ends at the bound from
+	// one that goes on.
+	if room := c.limit - c.n + 1; int64(len(p)) > room {
+		p = p[:room]
+	}
+
+	n, err := c.r.Read(p)
+
+	if c.n+int64(n) > c.limit {
+		c.over = true
+		n = int(c.limit - c.n)
+		c.n = c.limit
+
 		return n, ErrPackTooLarge
 	}
+
+	c.n += int64(n)
 
 	return n, err
 }
 
 // tarOverhead is what a pack's headers and padding may add to its files' bytes once
-// decompressed: a block of header and one of padding for each of its entries at most,
-// and room for its extended headers.
-const tarOverhead = maxPackEntries*1024 + 16<<20
+// decompressed: for each entry a header block, at most one of padding, and for a name
+// USTAR cannot hold an extended header of a block and its record of a block more, with
+// the end's blocks besides. Pack is held to the same bound as Unpack.
+const tarOverhead = maxPackEntries*2048 + 1<<20
 
 // errLocal marks a failure of the guest's own filesystem while restoring, which says
 // nothing of the pack; errArchive marks a failure reading the pack.
@@ -328,7 +355,7 @@ func unpack(r io.Reader, root *os.Root, uid, gid int, limit, profile, expand int
 		switch {
 		case hdr.Typeflag == tar.TypeDir && dir:
 			if err := root.Mkdir(name, 0o700); err != nil {
-				if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
+				if shapeError(err) {
 					return ErrPackInvalid
 				}
 
@@ -396,7 +423,7 @@ func packName(name string, typ byte) (string, bool) {
 func unpackFile(root *os.Root, name string, r io.Reader, size int64) error {
 	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) {
+		if shapeError(err) {
 			return ErrPackInvalid
 		}
 
@@ -419,6 +446,13 @@ func unpackFile(root *os.Root, name string, r io.Reader, size int64) error {
 	}
 
 	return nil
+}
+
+// shapeError says err is what the pack's own names caused, not the guest's disk: a name
+// twice, one under a name that is not a directory or not there, one too long.
+func shapeError(err error) bool {
+	return errors.Is(err, fs.ErrExist) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) ||
+		errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.ELOOP)
 }
 
 // packErr is err as a refusal: a bound's own, the guest's filesystem's as internal,

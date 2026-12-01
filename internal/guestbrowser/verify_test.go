@@ -32,10 +32,14 @@ func TestTheAcceptLanguageHeaderIsWeighedAsChromeWeighsIt(t *testing.T) {
 	t.Parallel()
 
 	for languages, want := range map[string]string{
-		"de-DE":       "de-DE",
+		"de-DE":       "de-DE,de;q=0.9",
 		"de-DE,de,en": "de-DE,de;q=0.9,en;q=0.8",
+		"en-US,fr-FR": "en-US,en;q=0.9,fr-FR;q=0.8,fr;q=0.7",
+		"en-US,en-GB": "en-US,en-GB;q=0.9,en;q=0.8",
 		"en-US,en,de,fr,it,es,nl,pl,pt,sv": "en-US,en;q=0.9,de;q=0.8,fr;q=0.7,it;q=0.6,es;q=0.5,nl;q=0.4,pl;q=0.3," +
 			"pt;q=0.2,sv;q=0.1",
+		"en-US,de-DE,fr-FR,it-IT,es-ES,nl-NL": "en-US,en;q=0.9,de-DE;q=0.8,de;q=0.7,fr-FR;q=0.6,fr;q=0.5,it-IT;q=0.4," +
+			"it;q=0.3,es-ES;q=0.2,es;q=0.1,nl-NL;q=0.1,nl;q=0.1",
 	} {
 		if got := acceptLanguage(strings.Split(languages, ",")); got != want {
 			t.Errorf("acceptLanguage(%s) = %q, want %q", languages, got, want)
