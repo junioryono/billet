@@ -1713,3 +1713,150 @@ func TestABackupOfAKeyHeldElsewhereIsRefused(t *testing.T) {
 		t.Errorf("the refused backup wrote %s: %v", dest, err)
 	}
 }
+
+// stageKeys runs one statement against the ledger of the host at f, as a ledger writer
+// would.
+func stageKeys(t *testing.T, cfg *config.Config, query string, args ...any) {
+	t.Helper()
+
+	db, err := openStateAdmin(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("openStateAdmin: %v", err)
+	}
+
+	defer func() { _ = db.Close() }()
+
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), query, args...)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage %q: %v", query, err)
+	}
+}
+
+// A RETIRED KEY A DATA KEY WAS PUT BACK UNDER IS WAITED ON: `billet check` says so,
+// never that it wraps nothing, and a backup without its file fails, judged from the
+// archived ledger's own data keys.
+func TestARetiredKeyStillWrappingADataKeyIsWaitedOn(t *testing.T) {
+	f := newBackupFixture(t, true)
+	keyID, _ := sealedSecret(t, f, "v")
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	stageKeys(t, cfg, `UPDATE sealing_keys SET state = 'retired', retired_at = '2026-12-01T00:00:00Z' WHERE id = $1`,
+		keyID)
+
+	if err := os.Remove(filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID))); err != nil {
+		t.Fatalf("remove the key file: %v", err)
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	var said bytes.Buffer
+
+	reportSealingKeys(t.Context(), cli.Env{Stdout: &said, Stderr: &said}, cfg, a)
+	closeDB()
+
+	if !strings.Contains(said.String(), "WARN key "+keyID+" (retired) is absent here") ||
+		strings.Contains(said.String(), "wraps nothing") {
+		t.Errorf("check of a retired key a data key was put back under said:\n%s", said.String())
+	}
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+		filepath.Join(t.TempDir(), "backup"), "--sealing-keys-to", filepath.Join(t.TempDir(), "keys"),
+		"--no-upload"}); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a backup without the file of a key a data key still names: %v, want ErrKeyAbsent", err)
+	}
+}
+
+// A DEPLOYMENT THAT MOVED INTO KMS AND DESTROYED ITS KEY FILE BACKS UP with no key
+// archive, under either identity backend: the retired key file wraps nothing.
+func TestAKeyFileShreddedAfterAMoveIntoKMSNeedsNoArchive(t *testing.T) {
+	f := newBackupFixture(t, true)
+	keyID, _ := sealedSecret(t, f, "v")
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	const inKMS = "cccccccccccccccccccccccccccccccc"
+
+	stageKeys(t, cfg, `UPDATE sealing_keys SET state = 'retired', retired_at = '2026-12-01T00:00:00Z' WHERE id = $1`,
+		keyID)
+	stageKeys(t, cfg, `INSERT INTO sealing_keys (id, provider, ref, fingerprint, state, created_by, created_at,
+		retired_at) VALUES ($1, 'aws-kms', 'arn:aws:kms:us-west-2:000000000000:key/1234abcd', '', 'current', 'test',
+		'2026-12-01T00:00:00Z', '')`, inKMS)
+	stageKeys(t, cfg, `UPDATE sealing_data_keys SET key_id = $1`, inKMS)
+
+	if err := os.Remove(filepath.Join(sealing.Dir(f.stateDir), sealing.FileName(keyID))); err != nil {
+		t.Fatalf("remove the key file: %v", err)
+	}
+
+	keys := filepath.Join(t.TempDir(), "keys")
+	dest := filepath.Join(t.TempDir(), "backup")
+
+	var out bytes.Buffer
+
+	env := processEnv()
+	env.Stdout = &out
+
+	if err := cmdLocalBackup(t.Context(), env, []string{"--config", f.configPath, "--out", dest,
+		"--sealing-keys-to", keys, "--no-upload"}); err != nil {
+		t.Fatalf("a backup after the key file was shredded: %v\n%s", err, out.String())
+	}
+
+	if !strings.Contains(out.String(), "retired key "+keyID+" wraps nothing; no key archive is needed") {
+		t.Errorf("the backup said:\n%s", out.String())
+	}
+
+	if entries, err := os.ReadDir(keys); err == nil && len(entries) != 0 {
+		t.Errorf("a key archive was written for keys that wrap nothing: %v", entries)
+	}
+
+	stored := *cfg
+	server := *cfg.Server
+	server.Identity = &config.IdentityConfig{Backend: config.IdentitySSM}
+	stored.Server = &server
+
+	db, err := openStateAdmin(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("openStateAdmin: %v", err)
+	}
+
+	defer func() { _ = db.Close() }()
+
+	if err := backupSealingKeys(t.Context(), processEnv(), &stored, db, f.deployment, dest,
+		filepath.Join(t.TempDir(), "keys")); err != nil {
+		t.Errorf("the same backup under the store identity backend: %v", err)
+	}
+}
+
+// A BACKUP OF A LEDGER WHOSE DATA KEY NAMES A KEY IT DOES NOT REGISTER IS REFUSED, as
+// `key status` is: no key archive can hold what opens it.
+func TestABackupRefusesDangling(t *testing.T) {
+	f := newBackupFixture(t, true)
+	sealedSecret(t, f, "v")
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	stageKeys(t, cfg, `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped, created_at) VALUES
+		('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:9', 'ffffffffffffffffffffffffffffffff',
+		'x', '2026-12-01T00:00:00Z')`)
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out",
+		filepath.Join(t.TempDir(), "backup"), "--sealing-keys-to", filepath.Join(t.TempDir(), "keys"),
+		"--no-upload"}); err == nil || !strings.Contains(err.Error(), "ffffffffffffffffffffffffffffffff") {
+		t.Errorf("a backup of a ledger with a data key under an unregistered key: %v, want it refused", err)
+	}
+}

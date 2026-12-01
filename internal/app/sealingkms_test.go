@@ -684,8 +684,8 @@ func TestAReportSaysWhatItAsked(t *testing.T) {
 	serviceKMS(t, failingKMS{err: errors.New("AccessDeniedException")})
 	ProbeRemoteSealingKeys(t.Context(), kmsDeployment, &report)
 
-	if got := report.Inconclusive(); len(got) != 1 || got[0].Key.ID != report.Keys[1].Key.ID {
-		t.Errorf("a key KMS could not be asked about: inconclusive %+v", got)
+	if remote := report.Keys[1]; remote.Held == nil || ProvedUnusable(remote.Held) {
+		t.Errorf("a key KMS could not be asked about: %v, want could not tell, never proved unusable", remote.Held)
 	}
 }
 
@@ -875,5 +875,37 @@ func TestAFirstKMSKeyThatLosesItsRaceAnswersTheWinner(t *testing.T) {
 	if err != nil || minted || id != winner {
 		t.Errorf("a first key in KMS that lost its race: %s, minted %v, %v; want the winner %s", id, minted, err,
 			winner)
+	}
+}
+
+// A WINNER THIS HOST CANNOT USE IS SAID, never answered as made.
+func TestAFirstKMSKeyThatLosesToAnUnusableWinnerSaysSo(t *testing.T) {
+	kms := withFakeKMS(t)
+	a, cfg := sealingLedger(t)
+
+	winner, err := sealing.NewID()
+	if err != nil {
+		t.Fatalf("NewID: %v", err)
+	}
+
+	const winnersKey = "arn:aws:kms:us-west-2:000000000000:key/ffffffff-12ab-34cd-56ef-1234567890ab"
+
+	kms.unusable[winnersKey] = true
+
+	var once sync.Once
+
+	serviceKMS(t, racingKMS{fakeKMS: kms, once: func() {
+		once.Do(func() {
+			if err := a.RegisterKMSSealingKey(t.Context(), winner, winnersKey, "another run"); err != nil {
+				t.Errorf("stage the winner: %v", err)
+			}
+		})
+	}})
+
+	id, minted, err := MintKMSSealingKey(t.Context(), a, cfg.Server.IdentityDir, kmsDeployment, kmsKeyARN, "test",
+		nil)
+	if id != winner || minted || !errors.Is(err, sealing.ErrKeyUnusable) || !errors.Is(err, ErrSealingKeyNotHeld) {
+		t.Errorf("a race lost to a key KMS refuses: %s, minted %v, %v; want the winner and its refusal", id, minted,
+			err)
 	}
 }

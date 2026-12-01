@@ -297,3 +297,23 @@ func (f funcService) Wrap(context.Context, string, sealing.Key, map[string]strin
 func (f funcService) Unwrap(context.Context, string, string, map[string]string) (sealing.Key, error) {
 	return f(), nil
 }
+
+// A KEY FILE NAMING ANOTHER KEY IS PROVED ANOTHER KEY'S, never read as unreadable.
+func TestAKeyFileNamingAnotherKeyIsAMismatch(t *testing.T) {
+	t.Parallel()
+
+	k, err := sealing.NewKey()
+	if err != nil {
+		t.Fatalf("NewKey: %v", err)
+	}
+
+	body, err := sealing.Encode(deployment, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", k)
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	if _, err := sealing.Decode(body, deployment, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"); !errors.Is(err,
+		sealing.ErrKeyMismatch) {
+		t.Errorf("a file naming another key: %v, want ErrKeyMismatch", err)
+	}
+}

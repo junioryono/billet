@@ -11,6 +11,9 @@ import (
 	"github.com/junioryono/billet/internal/state/ledgerdb"
 )
 
+// unregisteredKey is an id a data key names and the registry does not.
+const unregisteredKey = "ffffffffffffffffffffffffffffffff"
+
 // recordSealingKeys writes two keys into the registry of db, as a rotation leaves it.
 func recordSealingKeys(t *testing.T, db *DB) []SealingKeyRecord {
 	t.Helper()
@@ -32,11 +35,15 @@ func recordSealingKeys(t *testing.T, db *DB) []SealingKeyRecord {
 			}
 		}
 
-		// TWO DATA KEYS UNDER THE PREVIOUS KEY, which a peek counts.
-		for _, id := range []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"} {
+		// TWO DATA KEYS UNDER THE PREVIOUS KEY, which a peek counts, and one under a key
+		// the registry does not register, which it names.
+		for id, under := range map[string]string{
+			"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": want[0].ID, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": want[0].ID,
+			"cccccccccccccccccccccccccccccccc": unregisteredKey,
+		} {
 			if _, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id,
 				wrapped, created_at) VALUES ($1, 'workspace-secrets', $2, $3, 'x', '2026-11-30')`, id,
-				"repository:"+id[:1], want[0].ID); err != nil {
+				"repository:"+id[:1], under); err != nil {
 				return err
 			}
 		}
@@ -81,7 +88,7 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 
 	noSidecar("before the peek")
 
-	if _, err := PeekSealingKeys(t.Context(), LedgerPath(dir)); err == nil ||
+	if _, _, err := PeekSealingKeys(t.Context(), LedgerPath(dir)); err == nil ||
 		!strings.Contains(err.Error(), "WAL mode") {
 		t.Errorf("a peek of a ledger in WAL mode: %v, want it refused", err)
 	}
@@ -102,14 +109,14 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	got, err := PeekSealingKeys(t.Context(), LedgerPath(dir))
-	if err != nil || !slices.Equal(got, want) {
-		t.Errorf("PeekSealingKeys = %+v, %v; want %+v", got, err, want)
+	got, dangling, err := PeekSealingKeys(t.Context(), LedgerPath(dir))
+	if err != nil || !slices.Equal(got, want) || !slices.Equal(dangling, []string{unregisteredKey}) {
+		t.Errorf("PeekSealingKeys = %+v, %v, %v; want %+v and %s", got, dangling, err, want, unregisteredKey)
 	}
 
 	noSidecar("after the peek")
 
-	if _, err := PeekSealingKeys(t.Context(), LedgerPath(t.TempDir())); err == nil {
+	if _, _, err := PeekSealingKeys(t.Context(), LedgerPath(t.TempDir())); err == nil {
 		t.Error("a peek of a ledger that is not there answered")
 	}
 
@@ -119,7 +126,7 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	if _, err := PeekSealingKeys(t.Context(), linked); err == nil ||
+	if _, _, err := PeekSealingKeys(t.Context(), linked); err == nil ||
 		!strings.Contains(err.Error(), "billet reads a ledger only from the path it was given") {
 		t.Errorf("a peek through a link: %v, want it refused", err)
 	}
@@ -140,7 +147,7 @@ func TestAPeekOfAPostgresKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 
 	want := recordSealingKeys(t, db)
 
-	got, err := PeekPostgresSealingKeys(t.Context(), dsn)
+	got, _, err := PeekPostgresSealingKeys(t.Context(), dsn)
 	if err != nil || !slices.Equal(got, want) {
 		t.Errorf("PeekPostgresSealingKeys = %+v, %v; want %+v", got, err, want)
 	}

@@ -137,9 +137,10 @@ type SealingKey struct {
 	CreatedBy   string
 	CreatedAt   string
 	RetiredAt   string
-	// Wraps is how many data keys the ledger holds wrapped under the key, read in the
-	// same view as the key: what decides whether values wait on it, whatever its state
-	// says, since a ledger writer can put a data key back under a retired key.
+	// Wraps is how many data keys the ledger holds wrapped under the key, read by
+	// SealingKeysInUse with the registry (SealingKeys leaves it zero): what decides
+	// whether values wait on it, whatever its state says, since a ledger writer can
+	// put a data key back under a retired key.
 	Wraps int
 }
 
@@ -180,15 +181,44 @@ type SealingEvent struct {
 
 // SealingKeys is every key the ledger has named, oldest first.
 func (a *Allocator) SealingKeys(ctx context.Context) ([]SealingKey, error) {
-	keys, _, err := a.SealingKeysInUse(ctx)
+	var out []SealingKey
 
-	return keys, err
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListSealingKeys(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: list the sealing keys: %w", err)
+		}
+
+		out = sealingKeysOf(rows, nil)
+
+		return nil
+	})
+
+	return out, err
+}
+
+func sealingKeysOf(rows []ledgerdb.SealingKey, wraps map[string]int) []SealingKey {
+	out := make([]SealingKey, 0, len(rows))
+
+	for i := range rows {
+		r := &rows[i]
+
+		out = append(out, SealingKey{ID: r.ID, Provider: SealingProvider(r.Provider), Ref: r.Ref,
+			Fingerprint: r.Fingerprint, State: SealingKeyState(r.State), CreatedBy: r.CreatedBy,
+			CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt, Wraps: wraps[r.ID]})
+	}
+
+	return out
 }
 
 // SealingKeysInUse is the registry with each key's Wraps, and the ids that data keys
-// name and the registry does not, all read in one view: what a report judges which
-// keys values wait on from, so a rotation between two reads never shows it a key
-// counted under one and missing from the other.
+// name and the registry does not: what a report or a backup judges which keys values
+// wait on from.
+//
+// THE COUNTS ARE READ BEFORE THE REGISTRY, so even at READ COMMITTED (an operator's
+// PostgreSQL handle) the two reads err only the safe way: a registry only gains keys,
+// so an id a counted data key names is in the registry read after it, and a key
+// rotated away from or retired between them still shows the use it had.
 func (a *Allocator) SealingKeysInUse(ctx context.Context) ([]SealingKey, []string, error) {
 	var (
 		out      []SealingKey
@@ -196,38 +226,24 @@ func (a *Allocator) SealingKeysInUse(ctx context.Context) ([]SealingKey, []strin
 	)
 
 	err := a.db.View(ctx, func(tx querier) error {
+		var err error
+
 		q := state.ReadQueries(tx)
+
+		counts, err := q.CountDataKeysByKey(ctx)
+		if err != nil {
+			return fmt.Errorf("alloc: count the data keys: %w", err)
+		}
 
 		rows, err := q.ListSealingKeys(ctx)
 		if err != nil {
 			return fmt.Errorf("alloc: list the sealing keys: %w", err)
 		}
 
-		dataKeys, err := q.ListSealingDataKeys(ctx)
-		if err != nil {
-			return fmt.Errorf("alloc: list the data keys: %w", err)
-		}
+		var wraps map[string]int
 
-		wraps := map[string]int{}
-		for i := range dataKeys {
-			wraps[dataKeys[i].KeyID]++
-		}
-
-		for i := range rows {
-			r := &rows[i]
-
-			out = append(out, SealingKey{ID: r.ID, Provider: SealingProvider(r.Provider), Ref: r.Ref,
-				Fingerprint: r.Fingerprint, State: SealingKeyState(r.State), CreatedBy: r.CreatedBy,
-				CreatedAt: r.CreatedAt, RetiredAt: r.RetiredAt, Wraps: wraps[r.ID]})
-
-			delete(wraps, r.ID)
-		}
-
-		for id := range wraps {
-			dangling = append(dangling, id)
-		}
-
-		slices.Sort(dangling)
+		wraps, dangling = state.UseOf(rows, counts)
+		out = sealingKeysOf(rows, wraps)
 
 		return nil
 	})

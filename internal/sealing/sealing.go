@@ -261,7 +261,7 @@ func Decode(body []byte, deployment, id string) (Key, error) {
 	}
 
 	if lines[2] != id {
-		return Key{}, errors.New("sealing: the key file holds another key than its name says")
+		return Key{}, fmt.Errorf("%w: the key file holds another key than its name says", ErrKeyMismatch)
 	}
 
 	raw, err := hex.DecodeString(lines[3])

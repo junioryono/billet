@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/app"
@@ -380,7 +382,7 @@ func sealingKeysDestination(given, dest, identityDir string) (string, error) {
 func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db *state.DB, deployment, dest,
 	keysTo string,
 ) error {
-	keys, archived, err := app.PeekArchivedSealingKeys(ctx, dest)
+	keys, dangling, archived, err := app.PeekArchivedSealingKeys(ctx, dest)
 	if err != nil {
 		return fmt.Errorf("read the archived ledger's sealing keys: %w", err)
 	}
@@ -398,9 +400,16 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 			return fmt.Errorf("read the sealing keys: %w", err)
 		}
 
-		if keys, err = a.SealingKeys(ctx); err != nil {
+		if keys, dangling, err = a.SealingKeysInUse(ctx); err != nil {
 			return fmt.Errorf("read the sealing keys: %w", err)
 		}
+	}
+
+	// A DATA KEY UNDER A KEY THE LEDGER DOES NOT REGISTER is never backed up as though
+	// nothing waited on it.
+	if len(dangling) > 0 {
+		return fmt.Errorf("the ledger wraps data keys under %d keys it does not register (%s): no key archive can "+
+			"hold what opens them", len(dangling), strings.Join(dangling, ", "))
 	}
 
 	if len(keys) == 0 {
@@ -422,7 +431,15 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 		return err
 	}
 
-	if len(keys) == 0 {
+	// ONLY A KEY VALUES WAIT ON NEEDS AN ARCHIVE: a deployment that moved into KMS,
+	// retired its key file and destroyed it (the shred procedure) has nothing left to
+	// carry, under either identity backend.
+	if !slices.ContainsFunc(keys, app.WaitedOn) {
+		for i := range keys {
+			fmt.Fprintf(env.Stdout, "note     retired key %s wraps nothing; no key archive is needed for it\n",
+				keys[i].ID)
+		}
+
 		return nil
 	}
 

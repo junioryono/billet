@@ -1073,6 +1073,11 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 
 	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
+	if len(report.Dangling) > 0 {
+		fmt.Fprintf(env.Stdout, "secrets  WARN the ledger wraps data keys under %d keys it does not register (%s): "+
+			"nothing sealed under them opens anywhere\n", len(report.Dangling), strings.Join(report.Dangling, ", "))
+	}
+
 	missing := report.Missing()
 	foreign := app.ForeignOwnedKeys(cfg.Server.IdentityDir, report.Keys)
 
@@ -1117,7 +1122,7 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 			why = "not the key the ledger recorded (its file holds another)"
 		}
 
-		if k.Key.State == alloc.SealingKeyRetired {
+		if !app.WaitedOn(k.Key) {
 			fmt.Fprintf(env.Stdout, "secrets  retired key %s is %s here; it wraps nothing, so nothing waits on it\n",
 				k.Key.ID, why)
 

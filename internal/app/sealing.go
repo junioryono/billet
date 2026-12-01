@@ -161,19 +161,29 @@ func LedgerKeysOf(keys []alloc.SealingKey) map[string]sealing.LedgerKey {
 // PeekArchivedSealingKeys reads the key registry of the SQLite ledger a deployment
 // archive at dir carries, found false when the archive carries none (a PostgreSQL
 // ledger travels as a dump, which is read by no one but pg_restore).
-func PeekArchivedSealingKeys(ctx context.Context, dir string) ([]alloc.SealingKey, bool, error) {
+//
+// It answers too the ids the archived ledger's data keys name and its registry does
+// not register.
+func PeekArchivedSealingKeys(ctx context.Context, dir string) ([]alloc.SealingKey, []string, bool, error) {
 	path := filepath.Join(dir, filepath.FromSlash(deployarchive.EntryLedger))
 
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 
-	records, err := state.PeekSealingKeys(ctx, path)
+	records, dangling, err := state.PeekSealingKeys(ctx, path)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 
-	return keysOf(records), true, nil
+	return keysOf(records), dangling, true, nil
+}
+
+// WaitedOn reports whether values wait on k: it is current or previous, or a data key
+// is still wrapped under it, whatever its state says. A retired key nothing is wrapped
+// under is the only one a backup or a report may pass over.
+func WaitedOn(k alloc.SealingKey) bool {
+	return k.State != alloc.SealingKeyRetired || k.Wraps > 0
 }
 
 func keysOf(records []state.SealingKeyRecord) []alloc.SealingKey {
@@ -190,49 +200,51 @@ func keysOf(records []state.SealingKeyRecord) []alloc.SealingKey {
 // anything that creates, locks, claims, migrates or writes, for a restore that has just
 // put a ledger back and must not change it before its first start. behind is a ledger
 // of an older schema, which the control plane migrates at that start and whose
-// registry is not read here.
-func PeekSealingKeys(ctx context.Context, cfg *config.Config) ([]alloc.SealingKey, bool, error) {
+// registry is not read here. dangling is the ids its data keys name and its registry
+// does not register.
+func PeekSealingKeys(ctx context.Context, cfg *config.Config) ([]alloc.SealingKey, []string, bool, error) {
 	var (
-		applied []state.AppliedMigration
-		records []state.SealingKeyRecord
+		applied  []state.AppliedMigration
+		records  []state.SealingKeyRecord
+		dangling []string
 	)
 
 	if cfg.Server.LedgerBackend() == config.StatePostgres {
 		dsn, err := LedgerDSN(cfg)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 
 		peeked, err := state.PeekPostgresLedger(ctx, dsn)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 
 		if applied = peeked.Migrations; !atSchema(applied) {
-			return nil, true, nil
+			return nil, nil, true, nil
 		}
 
-		if records, err = state.PeekPostgresSealingKeys(ctx, dsn); err != nil {
-			return nil, false, err
+		if records, dangling, err = state.PeekPostgresSealingKeys(ctx, dsn); err != nil {
+			return nil, nil, false, err
 		}
 	} else {
 		path := state.LedgerPath(cfg.Server.IdentityDir)
 
 		peeked, err := state.PeekMigrations(ctx, path)
 		if err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 
 		if applied = peeked; !atSchema(applied) {
-			return nil, true, nil
+			return nil, nil, true, nil
 		}
 
-		if records, err = state.PeekSealingKeys(ctx, path); err != nil {
-			return nil, false, err
+		if records, dangling, err = state.PeekSealingKeys(ctx, path); err != nil {
+			return nil, nil, false, err
 		}
 	}
 
-	return keysOf(records), false, nil
+	return keysOf(records), dangling, false, nil
 }
 
 // atSchema reports whether applied reaches this billet's schema.
@@ -689,6 +701,9 @@ type SealingKeysReport struct {
 	// Unnamed are key files the ledger names in no row: a mint that lost its race,
 	// or a key imported for another ledger.
 	Unnamed []string
+	// Dangling are ids the ledger's data keys name and its registry does not
+	// register: nothing sealed under them opens anywhere.
+	Dangling []string
 }
 
 // Missing is the registered keys this host cannot open as recorded. A retired key
@@ -705,21 +720,6 @@ func (r SealingKeysReport) Missing() []SealingKeyFile {
 	return out
 }
 
-// Inconclusive is the keys whose check could not tell whether this host can use
-// them: a key file that could not be read, a key in KMS denied, throttled or
-// unanswered. Never a refusal (ProvedUnusable).
-func (r SealingKeysReport) Inconclusive() []SealingKeyFile {
-	var out []SealingKeyFile
-
-	for i := range r.Keys {
-		if k := r.Keys[i]; k.Held != nil && !ProvedUnusable(k.Held) {
-			out = append(out, k)
-		}
-	}
-
-	return out
-}
-
 // Blocking is the missing keys that are current or still wrap a data key, whatever
 // their state says: the ones values wait on.
 func (r SealingKeysReport) Blocking() []SealingKeyFile {
@@ -727,6 +727,8 @@ func (r SealingKeysReport) Blocking() []SealingKeyFile {
 
 	missing := r.Missing()
 	for i := range missing {
+		// NARROWER THAN WaitedOn, which a backup applies to what it may not leave out: a
+		// missing previous key that wraps nothing blocks no value.
 		if missing[i].Key.State == alloc.SealingKeyCurrent || missing[i].Key.Wraps > 0 {
 			out = append(out, missing[i])
 		}
@@ -743,12 +745,15 @@ func (r SealingKeysReport) Blocking() []SealingKeyFile {
 func ReadSealingKeys(ctx context.Context, a *alloc.Allocator, identityDir, deployment string, files error) (
 	SealingKeysReport, error,
 ) {
-	keys, err := a.SealingKeys(ctx)
+	keys, dangling, err := a.SealingKeysInUse(ctx)
 	if err != nil {
 		return SealingKeysReport{}, err
 	}
 
-	return CompareSealingKeys(keys, identityDir, deployment, files)
+	report, err := CompareSealingKeys(keys, identityDir, deployment, files)
+	report.Dangling = dangling
+
+	return report, err
 }
 
 // CompareSealingKeys is ReadSealingKeys over a registry already read.
@@ -892,8 +897,7 @@ func ArchiveSealingKeys(keys []alloc.SealingKey, identityDir, deployment, parent
 		k := &keys[i]
 		// A RETIRED KEY IS REQUIRED WHILE THE ARCHIVED LEDGER STILL WRAPS A DATA KEY UNDER
 		// IT: a ledger writer can have put one back.
-		want = append(want, sealing.Want{ID: k.ID, Fingerprint: k.Fingerprint,
-			Required: k.State != alloc.SealingKeyRetired || k.Wraps > 0})
+		want = append(want, sealing.Want{ID: k.ID, Fingerprint: k.Fingerprint, Required: WaitedOn(*k)})
 	}
 
 	return sealing.WriteArchive(durablefile.Installer{}, sealing.Dir(identityDir), deployment, want, parent, now)

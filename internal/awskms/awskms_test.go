@@ -459,11 +459,17 @@ func TestACredentialFailureIsNeverAKMSRefusal(t *testing.T) {
 	t.Parallel()
 
 	_, c := newFake(t)
-	c.api.SetCredentials(failingCreds{err: &awsjson.APIError{Service: "sts", Code: "KMSInvalidStateException",
-		Status: http.StatusBadRequest}})
+	const marker = "credential-source-marker"
+
+	c.api.SetCredentials(failingCreds{err: fmt.Errorf("%w: %w", ErrKeyUnusable, &awsjson.APIError{Service: "sts",
+		Code: "KMSInvalidStateException", Message: marker, Status: http.StatusBadRequest})})
 
 	_, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding)
 	if !errors.Is(err, awsjson.ErrCredentials) || errors.Is(err, ErrKeyUnusable) || errors.Is(err, ErrWrongCiphertext) {
 		t.Errorf("a credential source that failed: %v, want ErrCredentials and never a KMS refusal", err)
+	}
+
+	if code, ok := awsjson.CodeOf(err); ok || strings.Contains(err.Error(), marker) {
+		t.Errorf("a credential source's code %q or message came through: %v", code, err)
 	}
 }

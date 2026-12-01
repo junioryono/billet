@@ -147,6 +147,21 @@ func withoutAnswer(err error) error {
 	}
 }
 
+// credentialFailure is a failure to resolve credentials in fixed words, keeping only
+// cancellation and an elapsed deadline: what the credential source said is its own, and
+// nothing of it (a message, a code, a sentinel it wrapped) is read as KMS's.
+func credentialFailure(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%w: %w", awsjson.ErrCredentials, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%w: %w", awsjson.ErrCredentials, context.DeadlineExceeded)
+	default:
+		return fmt.Errorf("%w; check this host's AWS credentials (its environment or instance profile)",
+			awsjson.ErrCredentials)
+	}
+}
+
 // inTransport reports whether err is the HTTP client's: a request that failed before
 // any answer, or an answer it could not follow.
 func inTransport(err error) bool {
@@ -326,7 +341,7 @@ func (c *Client) call(ctx context.Context, action, keyARN string, in, out any) e
 	// NOTHING WAS SENT: the credential source failed, and nothing it said is a KMS
 	// answer, a refusal code least of all.
 	if errors.Is(err, awsjson.ErrCredentials) {
-		return fmt.Errorf("awskms: %s under %s: %w", action, keyARN, err)
+		return fmt.Errorf("awskms: %s under %s: %w", action, keyARN, credentialFailure(err))
 	}
 
 	cause := redactedCause(err)

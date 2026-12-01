@@ -332,7 +332,12 @@ func restoredSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a
 		later = "`billet sealing key import --from " + archive.Path + "`"
 	}
 
-	keys, behind, err := app.PeekSealingKeys(ctx, cfg)
+	keys, dangling, behind, err := app.PeekSealingKeys(ctx, cfg)
+
+	if err == nil && len(dangling) > 0 {
+		fmt.Fprintf(env.Stdout, "\nWARN     the restored ledger wraps data keys under %d keys it does not register "+
+			"(%s): nothing sealed under them opens anywhere\n", len(dangling), strings.Join(dangling, ", "))
+	}
 
 	switch {
 	case err != nil:

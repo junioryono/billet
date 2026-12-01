@@ -812,15 +812,15 @@ func TestKeyStatusTellsAProvedRefusalFromAnUnaskedKey(t *testing.T) {
 			"cannot be opened"},
 		"a current key KMS was not asked": {[]app.SealingKeyFile{key(alloc.SealingKeyCurrent, 0, denied)}, nil,
 			"is not known"},
-		"a current key file that could not be read": {[]app.SealingKeyFile{key(alloc.SealingKeyCurrent, 0,
-			unreadable)}, nil, "is not known"},
+		"a current key file that could not be read": {[]app.SealingKeyFile{{Key: alloc.SealingKey{ID: "a",
+			State: alloc.SealingKeyCurrent, Provider: alloc.SealingLocal}, Held: unreadable}}, nil, "is not known"},
 		"a retired key a data key was put back under": {[]app.SealingKeyFile{key(alloc.SealingKeyRetired, 1,
 			unusable)}, nil, "cannot be opened"},
 		"a data key under a key the ledger does not register": {nil, []string{"b"}, "does not register"},
 		"a previous key wrapping nothing": {[]app.SealingKeyFile{key(alloc.SealingKeyPrevious, 0, unusable)}, nil,
 			""},
 	} {
-		err := keyVerdict(app.SealingKeysReport{Keys: c.keys}, c.dangling)
+		err := keyVerdict(app.SealingKeysReport{Keys: c.keys, Dangling: c.dangling})
 
 		switch {
 		case c.want == "" && err != nil:

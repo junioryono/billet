@@ -183,9 +183,14 @@ func TestAKeyFileIsReadOnlyAsBilletWroteIt(t *testing.T) {
 	} {
 		// EACH REFUSED BY ITS OWN RULE, never by the fingerprint check behind it, which
 		// a file that is no key's at all must not need.
+		// A FILE NAMING ANOTHER KEY IS A MISMATCH, proved by its own rule before the
+		// fingerprint is looked at.
+		ownRule := name == "another id" && strings.Contains(fmt.Sprint(err0(sealing.Decode([]byte(mutated),
+			deployment, id))), "holds another key than its name says")
+
 		if _, err := sealing.Decode([]byte(mutated), deployment, id); err == nil {
 			t.Errorf("%s was decoded", name)
-		} else if errors.Is(err, sealing.ErrKeyMismatch) {
+		} else if errors.Is(err, sealing.ErrKeyMismatch) && !ownRule {
 			t.Errorf("%s was refused only by its fingerprint: %v", name, err)
 		} else if strings.Contains(err.Error(), lines[3]) {
 			t.Errorf("%s: the refusal quoted the key: %v", name, err)
@@ -1144,3 +1149,6 @@ func TestARefusedRingHoldsNoKey(t *testing.T) {
 		}
 	}
 }
+
+// err0 is the error of a call answering a value and an error.
+func err0(_ sealing.Key, err error) error { return err }

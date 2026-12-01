@@ -189,6 +189,7 @@ func keyStatus(ctx context.Context, env cli.Env, args []string) error {
 	// listing only finds files the ledger does not name, so it is said and decides
 	// nothing.
 	report, listErr := app.CompareSealingKeys(keys, cfg.Server.IdentityDir, deployment, app.SealingKeysHere(cfg))
+	report.Dangling = dangling
 	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
 	printKeyReport(env.Stdout, report, sealing.Dir(cfg.Server.IdentityDir))
@@ -197,17 +198,17 @@ func keyStatus(ctx context.Context, env cli.Env, args []string) error {
 		fmt.Fprintf(env.Stdout, "could not list this host's key files beside the ledger's: %v\n", listErr)
 	}
 
-	return keyVerdict(report, dangling)
+	return keyVerdict(report)
 }
 
 // keyVerdict fails a report in which a key values wait on (the current key, or one a
 // data key is wrapped under, whatever its state) is proved unusable here or could not
 // be checked, and says which; and one whose data keys name a key the ledger does not
 // register at all.
-func keyVerdict(report app.SealingKeysReport, dangling []string) error {
-	if len(dangling) > 0 {
+func keyVerdict(report app.SealingKeysReport) error {
+	if len(report.Dangling) > 0 {
 		return fmt.Errorf("the ledger wraps data keys under %d keys it does not register (%s): nothing sealed under "+
-			"them opens anywhere", len(dangling), strings.Join(dangling, ", "))
+			"them opens anywhere", len(report.Dangling), strings.Join(report.Dangling, ", "))
 	}
 
 	var proved, unknown int
