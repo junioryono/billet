@@ -37,6 +37,10 @@ func declare(t *testing.T, a *Allocator, req DeclareSecretRequest) WorkspaceSecr
 		req.By = "operator test"
 	}
 
+	if req.Scope.Kind == workspacesecret.ScopeRepository && req.ScopeName == "" {
+		req.ScopeName = "acme/test"
+	}
+
 	s, err := a.DeclareSecret(t.Context(), req)
 	if err != nil {
 		t.Fatalf("DeclareSecret %s %s: %v", req.Scope, req.Name, err)
@@ -283,13 +287,23 @@ func TestADeclarationIsRefusedWhereTheRulesRefuseIt(t *testing.T) {
 			req.By = "test"
 		}
 
-		if _, err := a.DeclareSecret(t.Context(), req); !errors.Is(err, ErrSecretRefused) {
+		// NAMED AS GITHUB WRITES IT, so each is refused by the rule it is about.
+		if req.Scope.Kind == workspacesecret.ScopeRepository && req.ScopeName == "" {
+			req.ScopeName = "acme/test"
+		}
+
+		_, err := a.DeclareSecret(t.Context(), req)
+		if !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("%s: %v, want ErrSecretRefused", name, err)
+		}
+
+		if err != nil && strings.Contains(err.Error(), "names its repository as owner/name") {
+			t.Errorf("%s: refused for its repository's name, not its own rule: %v", name, err)
 		}
 	}
 
-	if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, Target: env,
-		Name: "NOBODY"}); !errors.Is(err, ErrSecretRefused) {
+	if _, err := a.DeclareSecret(t.Context(), DeclareSecretRequest{Scope: repoScope, ScopeName: "acme/test",
+		Target: env, Name: "NOBODY"}); !errors.Is(err, ErrSecretRefused) || !strings.Contains(err.Error(), "who made it") {
 		t.Errorf("a declaration naming nobody: %v, want ErrSecretRefused", err)
 	}
 
@@ -995,8 +1009,12 @@ func TestAnAccessListRefusesANameOutsideGitHubsLetters(t *testing.T) {
 		Repositories: []SecretRepository{thisRepository}})
 
 	// A NAME PAST GITHUB'S LONGEST, ENDING IN A DIGIT, would spill into the next
-	// record's id; a name at the bound is read back exactly beside the next.
-	long := "acme/" + strings.Repeat("r", secretRepositoryWidth-len("acme/")-1) + "7"
+	// record's id; a name at the bound, GitHub's longest owner and repository, is
+	// read back exactly beside the next.
+	long := strings.Repeat("o", 39) + "/" + strings.Repeat("r", 99) + "7"
+	if len(long) != secretRepositoryWidth {
+		t.Fatalf("the name at the bound is %d characters, not %d", len(long), secretRepositoryWidth)
+	}
 
 	if err := a.SetSecretRepositories(t.Context(), s.ID, PolicySelected,
 		[]SecretRepository{{ID: 4242, Name: long + "1"}, {ID: 4343, Name: "acme/next"}}, "test"); !errors.Is(err,
@@ -1013,7 +1031,8 @@ func TestAnAccessListRefusesANameOutsideGitHubsLetters(t *testing.T) {
 		t.Errorf("the list at the bound read back %+v, %v; want %+v", repos, err, atBound)
 	}
 
-	for _, name := range []string{"acme/caf\xc3\xa9", "acme/a\xc3\x80\x80\x80", "acme", "/x", "acme/a b", "acme/"} {
+	for _, name := range []string{"acme/caf\xc3\xa9", "acme/a\xc3\x80\x80\x80", "acme", "/x", "acme/a b", "acme/",
+		"acme/" + strings.Repeat("r", 101), "acme/..", "ac_me/x"} {
 		if err := a.SetSecretRepositories(t.Context(), s.ID, PolicySelected,
 			[]SecretRepository{{ID: 4242, Name: name}}, "test"); !errors.Is(err, ErrSecretRefused) {
 			t.Errorf("repository name %q: %v, want ErrSecretRefused", name, err)

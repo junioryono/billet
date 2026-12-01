@@ -459,6 +459,95 @@ func (q *Queries) ReadWorkspaceSecret(ctx context.Context, id string) (ReadWorks
 	return i, err
 }
 
+const readWorkspaceSecretAndReach = `-- name: ReadWorkspaceSecretAndReach :many
+SELECT s.id, s.scope_kind, s.scope_id, s.scope_name, s.target_kind, s.name, s.confirmed, s.source, s.source_id,
+       s.reference, s.repository_policy, s.version, s.data_key_id, s.value_state, s.stale_reason, s.value_at,
+       s.declared_by, s.declared_at, s.updated_by, s.updated_at, s.removed_by, s.removed_at,
+       CAST(COALESCE(r.repository_id, 0) AS BIGINT) AS repository_id, COALESCE(r.repository, '') AS repository
+  FROM workspace_secrets s
+  LEFT JOIN workspace_secret_repositories r ON r.secret_id = s.id
+ WHERE s.id = $1
+ ORDER BY repository_id
+`
+
+type ReadWorkspaceSecretAndReachRow struct {
+	ID               string
+	ScopeKind        string
+	ScopeID          string
+	ScopeName        string
+	TargetKind       string
+	Name             string
+	Confirmed        int64
+	Source           string
+	SourceID         string
+	Reference        string
+	RepositoryPolicy string
+	Version          int64
+	DataKeyID        string
+	ValueState       string
+	StaleReason      string
+	ValueAt          string
+	DeclaredBy       string
+	DeclaredAt       string
+	UpdatedBy        string
+	UpdatedAt        string
+	RemovedBy        string
+	RemovedAt        string
+	RepositoryID     int64
+	Repository       string
+}
+
+// One declaration by its id, removed or not, without its value, a row for each
+// repository it reaches (one with id 0 when it reaches none): ONE STATEMENT, so one
+// snapshot even where a read transaction is READ COMMITTED.
+func (q *Queries) ReadWorkspaceSecretAndReach(ctx context.Context, id string) ([]ReadWorkspaceSecretAndReachRow, error) {
+	rows, err := q.db.QueryContext(ctx, readWorkspaceSecretAndReach, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ReadWorkspaceSecretAndReachRow
+	for rows.Next() {
+		var i ReadWorkspaceSecretAndReachRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ScopeKind,
+			&i.ScopeID,
+			&i.ScopeName,
+			&i.TargetKind,
+			&i.Name,
+			&i.Confirmed,
+			&i.Source,
+			&i.SourceID,
+			&i.Reference,
+			&i.RepositoryPolicy,
+			&i.Version,
+			&i.DataKeyID,
+			&i.ValueState,
+			&i.StaleReason,
+			&i.ValueAt,
+			&i.DeclaredBy,
+			&i.DeclaredAt,
+			&i.UpdatedBy,
+			&i.UpdatedAt,
+			&i.RemovedBy,
+			&i.RemovedAt,
+			&i.RepositoryID,
+			&i.Repository,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const removeWorkspaceSecret = `-- name: RemoveWorkspaceSecret :execrows
 UPDATE workspace_secrets
    SET removed_at = CAST($1 AS TEXT), removed_by = CAST($2 AS TEXT), sealed = '',

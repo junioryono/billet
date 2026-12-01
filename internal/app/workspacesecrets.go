@@ -76,8 +76,12 @@ func SealSecretValue(ctx context.Context, a *alloc.Allocator, ring sealing.Ring,
 
 		next := s.Version + 1
 
+		plain := v.Reveal()
+		held := sealing.NewValue(plain)
+		clear(plain)
+
 		sealed, err := ring.SealValue(ctx, dataKeyPlace(dk), dk.Wrapped,
-			SecretValuePlace(s.ID, s.Scope, s.Target, s.Name, next, dk.ID), sealing.NewValue(v.Reveal()))
+			SecretValuePlace(s.ID, s.Scope, s.Target, s.Name, next, dk.ID), held)
 		if err != nil {
 			return 0, fmt.Errorf("seal %s's value: %w", s.Name, err)
 		}

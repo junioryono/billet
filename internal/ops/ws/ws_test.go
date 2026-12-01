@@ -93,8 +93,11 @@ type fakeEdge struct {
 	padRead        bool
 	reads, creates int
 	// readState and readStorage, when set, are what a read answers a workspace's state
-	// and storage with.
+	// and storage with; readStates, when set, the states successive reads answer, the
+	// last kept, each with readRequest.
 	readState, readStorage string
+	readStates             []string
+	readRequest            string
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
 	deviceStatus int
@@ -215,7 +218,13 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		id, poll, pad := e.answerID, e.pollID, e.padRead
-		readState, readStorage := e.readState, e.readStorage
+		readState, readStorage, readRequest := e.readState, e.readStorage, e.readRequest
+		if len(e.readStates) > 0 {
+			readState = e.readStates[0]
+			if len(e.readStates) > 1 {
+				e.readStates = e.readStates[1:]
+			}
+		}
 		e.reads++
 		e.mu.Unlock()
 		if pad {
@@ -238,7 +247,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			state = readState
 		}
 		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
-			Storage: readStorage})
+			Storage: readStorage, Request: readRequest})
 	})
 	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -2578,5 +2587,26 @@ func TestARemovalEndedOnALostStoreIsShownAsWhatItIs(t *testing.T) {
 		!strings.Contains(out.String(), "discard not performed: store acknowledged lost") ||
 		strings.Contains(out.String(), "destroyed") {
 		t.Errorf("a removal that ended on a lost store: %v, %q", err, out.String())
+	}
+}
+
+// A WAIT FOR A REMOVAL GOES ON THROUGH NEEDS_RECOVERY WHILE THE REMOVAL IS RECORDED: the
+// controller ends one that needs recovery, and the wait reports what it ended as.
+func TestAWaitForARemovalGoesOnWhileItIsPending(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.readStates = []string{string(workspace.StateNeedsRecovery), string(workspace.StateDestroyed)}
+	e.readRequest = string(workspace.RequestDestroy)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32), "--wait", "--timeout", "10s"}); err != nil ||
+		!strings.Contains(out.String(), "destroyed") {
+		t.Errorf("a wait for a pending removal of one needing recovery: %v, %q", err, out.String())
 	}
 }

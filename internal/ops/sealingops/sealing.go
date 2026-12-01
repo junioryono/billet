@@ -16,7 +16,6 @@ import (
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/hostauthority"
 	"github.com/junioryono/billet/internal/sealing"
-	"github.com/junioryono/billet/internal/state"
 )
 
 // Package sealingops is `billet sealing`: the custody of the keys that seal what
@@ -82,19 +81,7 @@ func keyConfig(cfgPath string, files bool) (*config.Config, error) {
 
 // keyDeployment is the deployment whose identity directory this is, peeked and
 // never minted: a key command does not commission a host.
-func keyDeployment(cfg *config.Config) (string, error) {
-	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
-	if err != nil {
-		return "", err
-	}
-
-	if !found {
-		return "", fmt.Errorf("%s holds no deployment identity yet; a control plane mints one the first time it starts",
-			cfg.Server.IdentityDir)
-	}
-
-	return deployment, nil
-}
+func keyDeployment(cfg *config.Config) (string, error) { return app.SealingDeployment(cfg) }
 
 // withKeys runs fn under the identity directory's exclusion, taken before the
 // directory is first read, with the deployment read and the ledger opened under it,
