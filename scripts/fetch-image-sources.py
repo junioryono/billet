@@ -132,14 +132,25 @@ IN_FLIGHT = InFlight()
 PROGRESS_LINES = queue.Queue()
 
 
+# THE OUTPUT, AS IT WAS WHEN THE RUN BEGAN: a duplicate of descriptor 1 of the
+# run's own, or none when 1 was closed, so a file a worker opens later and is given
+# descriptor 1 is never written to as the output.
+try:
+    OUT = os.dup(1)
+except OSError:
+    OUT = None
+
+
 def say(line):
     """Write LINE to the output's own descriptor, whole. Never through sys.stdout: a
     write blocked there holds the stream's lock in C, where no signal handler can
     run, so a second writer would wait out every timer; a write to the descriptor is
     one the timer's signal interrupts."""
+    if OUT is None:
+        return
     data = (line + "\n").encode()
     while data:
-        data = data[os.write(1, data):]
+        data = data[os.write(OUT, data):]
 
 
 def say_progress():
@@ -285,40 +296,49 @@ def file_sha256(path):
 
 
 SHA256_ROW = re.compile(r"^[ \t]+([0-9a-f]{64})[ \t]+([0-9]+)[ \t]+(\S+)[ \t]*$")
+MD5_ROW = re.compile(r"^[ \t]+([0-9a-f]{32})[ \t]+([0-9]+)[ \t]+(\S+)[ \t]*$")
 # WHAT MAY END A FIELD: the next field's name, as Debian Policy 5.1 spells one
 # (printable ASCII but space and colon, not opening with # or -), a blank line, or
 # the opening of the signature itself, whole.
 FIELD_END = re.compile(r"^((?![#-])[!-9;-~]+:|\s*$|-----BEGIN PGP SIGNATURE-----\s*$)")
 
 
+def field_rows(text, name, row_re):
+    """The rows of the field NAME, each matched by ROW_RE, or a Failure for a row it
+    does not match or a field that ends where no field can."""
+    rows, inside = [], False
+    for line in text.splitlines():
+        if line.rstrip() == name + ":":
+            inside = True
+            continue
+        if inside and line[:1] in (" ", "\t"):
+            row = row_re.match(line)
+            if not row or not SAFE.match(row.group(3)):
+                raise Failure(f"the .dsc has a {name} row this cannot read: {line.strip()[:80]!r}")
+            rows.append((row.group(1), int(row.group(2)), row.group(3)))
+            continue
+        if inside and not FIELD_END.match(line):
+            raise Failure(f"the .dsc's {name} field ends at a line that ends no field: {line.strip()[:80]!r}")
+        inside = False
+    return rows
+
+
 def dsc_files(text):
     """The (sha256, size, name) of each file a .dsc's Checksums-Sha256 names. A
     field's continuation line starts with a space or a tab, as Debian's own parser
     reads one, and each row is a digest, a length and a name, or the .dsc is not
-    one this can trust to say what its source is."""
-    files, inside = [], False
-    for line in text.splitlines():
-        # THE FIELD'S NAME AND NOTHING AFTER IT: a header that ran into its first row
-        # would hide that row.
-        if line.rstrip() == "Checksums-Sha256:":
-            inside = True
-            continue
-        if inside and line[:1] in (" ", "\t"):
-            row = SHA256_ROW.match(line)
-            # A NAME THAT CAN BE SAVED, judged here where the .dsc is still asked for
-            # again, rather than once the file is to be saved.
-            if not row or not SAFE.match(row.group(3)):
-                raise Failure(f"the .dsc has a Checksums-Sha256 row this cannot read: {line.strip()[:80]!r}")
-            files.append((row.group(1), int(row.group(2)), row.group(3)))
-            continue
-        # A ROW THAT LOST ITS INDENT IS NOT THE FIELD'S END: the field would name the
-        # files before it and none after.
-        if inside and not FIELD_END.match(line):
-            raise Failure(f"the .dsc's Checksums-Sha256 field ends at a line that ends no field: {line.strip()[:80]!r}")
-        inside = False
-    if not files:
+    one this can trust to say what its source is.
+
+    AND THE SAME FILES AS ITS Files FIELD, which every .dsc carries: a field cut short
+    (a blank line between its rows, say, which ends a field) names fewer files than
+    the other, and two fields that agree are one source's, whole."""
+    sha256 = field_rows(text, "Checksums-Sha256", SHA256_ROW)
+    if not sha256:
         raise Failure("the .dsc names no file under Checksums-Sha256")
-    return files
+    md5 = field_rows(text, "Files", MD5_ROW)
+    if sorted((size, name) for _, size, name in sha256) != sorted((size, name) for _, size, name in md5):
+        raise Failure("the .dsc's Checksums-Sha256 and Files fields do not name the same files")
+    return sha256
 
 
 def debian_source(directory, base, source, version):
@@ -355,7 +375,10 @@ def temurin(directory, major, version):
         tag = f"jdk-{release}+{build}"
         asset = f"OpenJDK{major}U-jdk-sources_{release}_{build}.tar.gz"
     base = f"{ADOPTIUM}/adoptium/temurin{major}-binaries/releases/download/{urllib.parse.quote(tag)}/"
-    sums = get(base + asset + ".sha256.txt").decode("utf-8", "replace").split()
+    # A WHOLE DIGEST, or the answer is asked for again: one cut inside the digest
+    # would be refused once, outside the retries.
+    sums = get(base + asset + ".sha256.txt",
+               lambda body: re.match(rb"^\s*[0-9a-f]{64}(\s|$)", body) is not None).decode("utf-8", "replace").split()
     if len(sums) < 1 or not re.match(r"^[0-9a-f]{64}$", sums[0]):
         raise Failure(f"{asset}.sha256.txt names no sha256")
     save(directory, asset, base + asset, sums[0])
@@ -440,6 +463,14 @@ def main(argv):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
     manifest, kernel_version, kernel_config, out = argv[1:]
+    # A HARD STOP NOTHING CAN HOLD, a grace past the deadline, from the run's start:
+    # whatever it says, a refusal before a transfer included, goes to an output
+    # nobody may drain, and a print there blocks, where a signal still ends the run.
+    if DEADLINE <= 0 or GRACE < 0:
+        print("fetch-image-sources: the deadline must be positive and its grace not negative", file=sys.stderr)
+        return 2
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(HARD_STOP))
+    signal.setitimer(signal.ITIMER_REAL, DEADLINE + GRACE)
     try:
         pairs, reviewed = needed(manifest, read_reviewed())
     except (Failure, OSError) as e:
@@ -453,14 +484,6 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
 
     failures, fetched = [], []
-    # A HARD STOP NOTHING CAN HOLD, a minute past the deadline: the watch below
-    # prints before it exits, and a print into a pipe nobody drains blocks, where a
-    # signal still ends the process.
-    if DEADLINE <= 0 or GRACE < 0:
-        print("fetch-image-sources: the deadline must be positive and its grace not negative", file=sys.stderr)
-        return 2
-    signal.signal(signal.SIGALRM, lambda *_: os._exit(HARD_STOP))
-    signal.setitimer(signal.ITIMER_REAL, DEADLINE + GRACE)
     # NO `with`: leaving one joins every worker, and a worker blocked on a socket
     # would hold the deadline's exit for as long as it is blocked.
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)

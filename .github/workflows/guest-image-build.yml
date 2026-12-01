@@ -298,10 +298,10 @@ jobs:
       # cannot be unmounted, or cannot be told to be, fails the step: the mount table
       # is read whole, and a read or a filter that fails is could-not-tell, never
       # "none left". As JSON, which carries a path as it is, where findmnt -r escapes
-      # some bytes and not others; the targets pass on separated by NULs. findmnt
-      # lists a bind of a directory of the tmpfs under its source, and mountpoint
-      # answers 32 for a directory that is not one (util-linux and jq 1.7,
-      # ubuntu:24.04, 2026-11-30).
+      # some bytes and not others; the targets pass on separated by NULs. With
+      # --nofsroot findmnt names a bind of a directory of the tmpfs by the tmpfs's own
+      # source, so the match is exact, and mountpoint answers 32 for a directory that
+      # is not one (util-linux and jq 1.7, ubuntu:24.04, 2026-11-30).
       - name: Remove the GitHub API token
         if: always()
         run: |
@@ -312,22 +312,25 @@ jobs:
           [ -n "$dir" ] || exit 0
           src=billet-guest-api-token-${dir##*.}
           # theirs prints the targets of SRC's mounts in TABLE, each ended by a NUL, and
-          # fails on a TABLE that is not one: no document, or one listing no mount, is
-          # no evidence that nothing is left. A mount with no source is no one's.
+          # fails on a TABLE that is not one: anything but one document listing mounts,
+          # each an absolute target and a source, a string or null (a mount with none),
+          # is no evidence that nothing is left.
           theirs() {
-            jq -nj --arg s "$src" 'input
-              | if (.filesystems | type) != "array" or (.filesystems | length) == 0 then error("no mount table")
-                else .filesystems[] | (.source // "") as $x | select($x == $s or ($x | startswith($s + "[")))
-                  | .target + "\u0000" end' <<<"$1"
+            jq -sj --arg s "$src" '
+              if length != 1 or (.[0].filesystems | type) != "array" or (.[0].filesystems | length) == 0
+                or (.[0].filesystems | all(.[]; (.target | type) == "string" and (.target | startswith("/"))
+                  and has("source") and ((.source | type) == "string" or .source == null)) | not)
+              then error("not a mount table")
+              else .[0].filesystems[] | select(.source == $s) | .target + "\u0000" end' <<<"$1"
           }
-          if ! table=$(findmnt -J -l -o TARGET,SOURCE); then
+          if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
           fi
           theirs "$table" | sort -rz | while IFS= read -r -d '' target; do
             sudo umount -- "$target" || true
           done
-          if ! table=$(findmnt -J -l -o TARGET,SOURCE); then
+          if ! table=$(findmnt --nofsroot -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table again, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
           fi

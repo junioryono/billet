@@ -189,6 +189,11 @@ func TestTheTemplatesGitHubLookupsCarryTheTokenToTheAPIAlone(t *testing.T) {
 	got := map[string]string{}
 	paths := []string{}
 	for _, r := range api.seen() {
+		// EVERY REQUEST, NOT THE LAST TO EACH PATH: a credential goes to the API's own
+		// host and the API's own paths, and is the token's whenever it goes.
+		if r.auth != "" && (r.auth != basic || !strings.HasPrefix(r.host, "127.0.0.1:") || want[r.path] == "") {
+			t.Errorf("%s on %s carried credentials, the token's: %v", r.path, r.host, r.auth == basic)
+		}
 		got[r.path] = r.auth
 		paths = append(paths, r.path)
 	}
@@ -1000,8 +1005,8 @@ func TestTheGuestBuildIsGivenItsTokenAndTheFetchADeadline(t *testing.T) {
 // build's copy mounted, as a build killed before its traps does; handed false runs
 // the removal as a job whose token step never ran.
 type tokenOptions struct {
-	mktemp, mount, fs, umount, mountpoint, findmnt string
-	stray, handed                                  bool
+	mktemp, mount, fs, umount, mountpoint, findmnt, sort string
+	stray, handed                                        bool
 	// strayAt is where the stray bind is, under the job's root: work/trial/merged
 	// when empty.
 	strayAt string
@@ -1018,7 +1023,8 @@ type tokenRun struct {
 }
 
 // othersMounts are mounts the token's steps did not make, in the stand-ins' table.
-const othersMounts = "/srv/other\tother-source\n/srv/prefixed\tbillet-guest-api-token-x1y2z3extra\n/srv/sourceless\t\n"
+const othersMounts = "/srv/other\tother-source\n/srv/prefixed\tbillet-guest-api-token-x1y2z3extra\n" +
+	"/srv/bracketed\tbillet-guest-api-token-x1y2z3[x\n/srv/sourceless\t\n"
 
 // tokenSteps runs the workflow's token step, and then its removal, as GitHub's
 // runner runs a step (bash -eo pipefail), against stand-ins for sudo, mktemp,
@@ -1071,7 +1077,7 @@ d=$1 awk -F '\t' '{ line[NR] = $0; if ($1 == ENVIRON["d"]) last = NR } END { for
 			r.mounts + " >" + r.mounts + ".new || { rm -f " + r.mounts + ".new; exit 32; }\nmv " + r.mounts + ".new " + r.mounts + "\n" +
 			// GONE WITH THE LAST MOUNT OF ITS OWN SOURCE, judged by the source whole: a
 			// name the job's opens is another tmpfs.
-			"s=" + r.src + " awk -F '\\t' '$2 == ENVIRON[\"s\"] || index($2, ENVIRON[\"s\"] \"[\") == 1 { f = 1 } END { exit f ? 0 : 1 }' " +
+			"s=" + r.src + " awk -F '\\t' '$2 == ENVIRON[\"s\"] { f = 1 } END { exit f ? 0 : 1 }' " +
 			r.mounts + " || find " + r.dir + " -mindepth 1 -delete\n",
 		"mountpoint": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_MOUNTPOINT" != error ] || exit 1
 [ "$#" -eq 2 ] && [ "$1" = -q ] || { echo "mountpoint $*" >&2; exit 1; }
@@ -1083,9 +1089,12 @@ d=$2 awk -F '\t' '$1 == ENVIRON["d"] { f = 1 } END { exit f ? 0 : 32 }' ` + r.mo
 echo read >>` + r.mounts + `.reads
 [ "$BILLET_TEST_FINDMNT" != second ] || [ "$(wc -l <` + r.mounts + `.reads)" -lt 2 ] || exit 1
 [ "$BILLET_TEST_FINDMNT" != empty ] || [ "$(wc -l <` + r.mounts + `.reads)" -lt 2 ] || exit 0
-[ "$#" -eq 4 ] && [ "$1" = -J ] && [ "$2" = -l ] && [ "$3" = -o ] && [ "$4" = TARGET,SOURCE ] ||
+[ "$#" -eq 5 ] && [ "$1" = --nofsroot ] && [ "$2" = -J ] && [ "$3" = -l ] && [ "$4" = -o ] && [ "$5" = TARGET,SOURCE ] ||
 	{ echo "findmnt $*" >&2; exit 1; }
 jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] == "" then null else .[1] end)}]}' <` + r.mounts + "\n",
+		// sort SORTS, AND THEN FAILS under BILLET_TEST_SORT=fail: every target is
+		// unmounted, and the sweep is still could-not-tell.
+		"sort": "#!/bin/sh\n/usr/bin/sort \"$@\" || exit\n[ \"$BILLET_TEST_SORT\" != fail ] || exit 2\n",
 		"stat": "#!/bin/sh\n" + log + "[ \"$#\" -eq 4 ] && [ \"$1 $2 $3\" = \"-f -c %T\" ] && [ \"$4\" = \"" + r.dir + "\" ] || { echo \"stat $*\" >&2; exit 1; }\n" +
 			"[ \"$BILLET_TEST_FS\" != fail ] || exit 1\necho \"$BILLET_TEST_FS\"\n",
 	} {
@@ -1098,11 +1107,13 @@ jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] ==
 	}
 	env := append(os.Environ(), "PATH="+fakes+":"+os.Getenv("PATH"), "GITHUB_OUTPUT="+r.env,
 		"BILLET_TEST_MKTEMP="+o.mktemp, "BILLET_TEST_MOUNT="+o.mount, "BILLET_TEST_FS="+o.fs, "BILLET_TEST_UMOUNT="+o.umount,
-		"BILLET_TEST_MOUNTPOINT="+o.mountpoint, "BILLET_TEST_FINDMNT="+o.findmnt)
+		"BILLET_TEST_MOUNTPOINT="+o.mountpoint, "BILLET_TEST_FINDMNT="+o.findmnt, "BILLET_TEST_SORT="+o.sort)
 	// TRACED FROM THE START, as a runner with ACTIONS_STEP_DEBUG or a shell option
 	// could run a step: each step must turn it off before it reads anything secret.
 	run := func(script string, extra ...string) (string, error) {
-		cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-x", "-eo", "pipefail", "-c", script)
+		// AS GITHUB RUNS A STEP WITH NO shell: (bash -e), so the step's own pipefail is
+		// what the tests see.
+		cmd := exec.CommandContext(t.Context(), "bash", "--noprofile", "--norc", "-x", "-e", "-c", script)
 		cmd.Env = append(append([]string{}, env...), extra...)
 		out, err := cmd.CombinedOutput()
 
@@ -1116,7 +1127,8 @@ jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: (if .[1] ==
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := fmt.Fprintf(f, "%s\t%s[/build.abc123]\n", r.bind, r.src); err != nil {
+		// AS findmnt --nofsroot NAMES A BIND: by the tmpfs's own source.
+		if _, err := fmt.Fprintf(f, "%s\t%s\n", r.bind, r.src); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.Close(); err != nil {
@@ -1224,6 +1236,13 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 		spaced := stray
 		spaced.strayAt = filepath.Join(at, "trial", "merged")
 		gone("a stray bind under "+at, tokenSteps(t, spaced))
+	}
+
+	// A SWEEP THAT FAILED IS NOT ONE THAT FINISHED, though every unmount in it did.
+	sorted := stray
+	sorted.sort = "fail"
+	if r = tokenSteps(t, sorted); r.removeErr == nil {
+		t.Errorf("a removal whose sweep failed succeeded:\n%s", r.remove)
 	}
 
 	// A MOUNT TABLE THAT CANNOT BE READ IS NOT ONE WITH NOTHING LEFT IN IT, before the
