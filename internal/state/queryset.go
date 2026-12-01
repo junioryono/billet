@@ -504,6 +504,7 @@ type WriteOps interface {
 	RequestWorkspace(ctx context.Context, arg ledgerdb.RequestWorkspaceParams) (int64, error)
 	SetGoldenState(ctx context.Context, arg ledgerdb.SetGoldenStateParams) (int64, error)
 	SetWorkspaceComputePhase(ctx context.Context, arg ledgerdb.SetWorkspaceComputePhaseParams) (int64, error)
+	StampWorkspaceComputeRunning(ctx context.Context, arg ledgerdb.StampWorkspaceComputeRunningParams) error
 	SetWorkspaceGenerationState(ctx context.Context, arg ledgerdb.SetWorkspaceGenerationStateParams) (int64, error)
 	SetWorkspaceState(ctx context.Context, arg ledgerdb.SetWorkspaceStateParams) (int64, error)
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)

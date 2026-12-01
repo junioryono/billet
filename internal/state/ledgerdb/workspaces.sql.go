@@ -431,7 +431,7 @@ func (q *Queries) ListOpenWorkspaceComputeIDsOn(ctx context.Context, node string
 const listOpenWorkspaceComputes = `-- name: ListOpenWorkspaceComputes :many
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
-       gone_at, gone_proof, operator, detail
+       gone_at, gone_proof, operator, detail, running_at
   FROM workspace_computes
  WHERE phase NOT IN ('gone', 'refused')
  ORDER BY created_at, id
@@ -469,6 +469,7 @@ func (q *Queries) ListOpenWorkspaceComputes(ctx context.Context) ([]WorkspaceCom
 			&i.GoneProof,
 			&i.Operator,
 			&i.Detail,
+			&i.RunningAt,
 		); err != nil {
 			return nil, err
 		}
@@ -590,7 +591,7 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 const listWorkspaceComputesOf = `-- name: ListWorkspaceComputesOf :many
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
-       gone_at, gone_proof, operator, detail
+       gone_at, gone_proof, operator, detail, running_at
   FROM workspace_computes
  WHERE workspace_id = $1
  ORDER BY created_at, id
@@ -628,6 +629,7 @@ func (q *Queries) ListWorkspaceComputesOf(ctx context.Context, workspaceID strin
 			&i.GoneProof,
 			&i.Operator,
 			&i.Detail,
+			&i.RunningAt,
 		); err != nil {
 			return nil, err
 		}
@@ -895,7 +897,7 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 const readWorkspaceCompute = `-- name: ReadWorkspaceCompute :one
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
-       gone_at, gone_proof, operator, detail
+       gone_at, gone_proof, operator, detail, running_at
   FROM workspace_computes WHERE id = $1
 `
 
@@ -924,6 +926,7 @@ func (q *Queries) ReadWorkspaceCompute(ctx context.Context, id string) (Workspac
 		&i.GoneProof,
 		&i.Operator,
 		&i.Detail,
+		&i.RunningAt,
 	)
 	return i, err
 }
@@ -1194,6 +1197,22 @@ func (q *Queries) SetWorkspaceViewState(ctx context.Context, arg SetWorkspaceVie
 		return 0, err
 	}
 	return result.RowsAffected()
+}
+
+const stampWorkspaceComputeRunning = `-- name: StampWorkspaceComputeRunning :exec
+UPDATE workspace_computes SET running_at = $1 WHERE id = $2 AND running_at = ''
+`
+
+type StampWorkspaceComputeRunningParams struct {
+	RunningAt string
+	ID        string
+}
+
+// Record when a compute first turned running (migration 89), once, in the move's own
+// transaction: what a host's memory reading must postdate to have seen its guest.
+func (q *Queries) StampWorkspaceComputeRunning(ctx context.Context, arg StampWorkspaceComputeRunningParams) error {
+	_, err := q.db.ExecContext(ctx, stampWorkspaceComputeRunning, arg.RunningAt, arg.ID)
+	return err
 }
 
 const upsertNodeFingerprint = `-- name: UpsertNodeFingerprint :exec

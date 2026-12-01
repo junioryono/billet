@@ -20,6 +20,11 @@
 -- the lease counts against it until a reading postdates the launch. Empty for a
 -- lease that has not launched, and for every lease from before this migration.
 --
+-- workspace_computes.running_at is when a compute turned running, written once by
+-- the move: a workspace's launching is stamped before its start is sent, so the
+-- running stamp is what says its guest exists. Empty until then, and for every
+-- compute from before this migration.
+--
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
 
@@ -33,4 +38,8 @@ ALTER TABLE nodes ADD COLUMN memory_guard_max_full_centi bigint NOT NULL DEFAULT
 
 -- +billet:statement
 ALTER TABLE leases ADD COLUMN launched_at text NOT NULL DEFAULT '';
+-- +billet:end
+
+-- +billet:statement
+ALTER TABLE workspace_computes ADD COLUMN running_at text NOT NULL DEFAULT '';
 -- +billet:end

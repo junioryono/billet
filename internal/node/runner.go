@@ -129,6 +129,10 @@ type LeaseStore interface {
 
 // Runner starts and stops the compute for assigned leases.
 type Runner struct {
+	// launchMemory is the memory each lease's launch holds from the moment the lease
+	// says launching until the provider returns its guest (#754): what a guarded
+	// host's memory reading cannot include yet. Read by LaunchingMemory.
+	launchMemory launchingMemory
 	// purging is set while a background purge of discarded storage runs, so a
 	// sweep starts at most one.
 	purging atomic.Bool
@@ -482,6 +486,12 @@ func (r *Runner) Launch(
 	if err := r.alloc.Bind(ctx, lease.ID, lease.Epoch, r.node); err != nil {
 		return fmt.Errorf("node: place lease %s on %s: %w", lease.ID, r.node, err)
 	}
+
+	// IN PROGRESS FROM BEFORE THE LEASE SAYS LAUNCHING until the provider has
+	// answered, success or not, for a guarded host's reading to name (#754). Before,
+	// so a reading never falls between the ledger's word and the node's.
+	r.launchMemory.begin(lease.ID, lease.Memory)
+	defer r.launchMemory.end(lease.ID)
 
 	if err := r.alloc.Advance(ctx, lease.ID, lease.Epoch, alloc.PhaseLaunching); err != nil {
 		return fmt.Errorf("node: mark lease %s launching: %w", lease.ID, err)

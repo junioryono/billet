@@ -107,7 +107,7 @@ VALUES (@id, @kind, @workspace_id, @golden_id, @generation_id, @node, @site, @pr
 -- name: ReadWorkspaceCompute :one
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
-       gone_at, gone_proof, operator, detail
+       gone_at, gone_proof, operator, detail, running_at
   FROM workspace_computes WHERE id = @id;
 
 -- name: SetWorkspaceComputePhase :execrows
@@ -123,7 +123,7 @@ UPDATE workspace_computes
 -- Every compute lease still charged, oldest first.
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
-       gone_at, gone_proof, operator, detail
+       gone_at, gone_proof, operator, detail, running_at
   FROM workspace_computes
  WHERE phase NOT IN ('gone', 'refused')
  ORDER BY created_at, id;
@@ -139,7 +139,7 @@ SELECT id, kind, phase FROM workspace_computes
 -- Every compute lease a workspace has had, oldest first.
 SELECT id, kind, workspace_id, golden_id, generation_id, node, site, provider, store_id,
        vcpu, memory, phase, epoch, holder_incarnation, created_at, launched_at, stopping_at,
-       gone_at, gone_proof, operator, detail
+       gone_at, gone_proof, operator, detail, running_at
   FROM workspace_computes
  WHERE workspace_id = @workspace_id
  ORDER BY created_at, id;
@@ -246,3 +246,8 @@ SELECT f.node, f.fingerprint
 -- When an operator took one host out of the fleet, or '' while it is a member: the
 -- one case an operator may assert a workspace compute there is gone.
 SELECT decommissioned_at FROM nodes WHERE name = @name;
+
+-- name: StampWorkspaceComputeRunning :exec
+-- Record when a compute first turned running (migration 89), once, in the move's own
+-- transaction: what a host's memory reading must postdate to have seen its guest.
+UPDATE workspace_computes SET running_at = @running_at WHERE id = @id AND running_at = '';

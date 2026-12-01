@@ -126,7 +126,7 @@ func TestAGuardedHostBuysOnlyWhatItHasAvailable(t *testing.T) {
 
 	// A NEW READING TAKEN ONCE THEIR GUESTS RUN starts from what the host then has.
 	launch(t, a, first)
-	*now = now.Add(memoryLaunchReach + time.Second)
+	*now = now.Add(memoryReadingReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 32 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 2 {
 		t.Fatalf("bought %d with 16 GiB to spare on a newer reading, want 2", got)
@@ -242,7 +242,7 @@ func TestAReadingJustAfterAPurchaseStillCountsIt(t *testing.T) {
 	}
 
 	// PAST THE LAUNCH'S REACH, the reading is trusted to have seen them.
-	*now = now.Add(memoryLaunchReach + time.Second)
+	*now = now.Add(memoryReadingReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 3 {
 		t.Fatalf("a reading past the reach sold %d, want 3", got)
@@ -373,7 +373,7 @@ func TestTheAdmissionModelKeepsAReserveDeficit(t *testing.T) {
 	}
 	launch(t, a, others)
 
-	*now = now.Add(memoryLaunchReach + time.Second)
+	*now = now.Add(memoryReadingReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 8 * config.GiB, At: *now})
 	view, err := a.AdmissionView(t.Context())
 	if err != nil {
@@ -400,7 +400,7 @@ func TestARunningPoolJobIsSeenWhileItsLeaseIsLaunching(t *testing.T) {
 	}
 	launch(t, a, others)
 
-	*now = now.Add(memoryLaunchReach + time.Second)
+	*now = now.Add(memoryReadingReach + time.Second)
 	readings.set("inc-1", MemoryReading{Available: 16 * config.GiB, At: *now})
 	view, err := a.AdmissionView(t.Context())
 	if err != nil {
@@ -411,20 +411,25 @@ func TestARunningPoolJobIsSeenWhileItsLeaseIsLaunching(t *testing.T) {
 	}
 }
 
-// A SLOW LAUNCH STILL COUNTS: a lease launched a minute before the reading may have
-// no guest yet, since the node registers its runner and asks the provider after the
-// lease enters launching.
-func TestASlowLaunchStillCountsAgainstAReading(t *testing.T) {
+// A LAUNCH STILL IN PROGRESS COUNTS FOR AS LONG AS THE NODE SAYS SO, however long ago
+// it began: the lease said launching before the node registered its runner and asked
+// the provider, and only the node knows when the guest came back.
+func TestALaunchInProgressCountsForAsLongAsTheNodeSaysSo(t *testing.T) {
 	t.Parallel()
 
 	a, readings, now := guardedFleet(t, guard16)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
 	launch(t, a, buy(t, a, 3))
 
-	*now = now.Add(time.Minute)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	*now = now.Add(time.Hour)
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, Launching: 24 * config.GiB, At: *now})
 	if got := bought(t, a, 10); got != 0 {
-		t.Fatalf("a reading a minute after three launches, still showing their memory free, sold %d", got)
+		t.Fatalf("an hour into three launches the node still calls in progress, sold %d", got)
+	}
+
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
+	if got := bought(t, a, 10); got != 3 {
+		t.Fatalf("once the node says they are done and its reading has them, sold %d, want 3", got)
 	}
 }
 
@@ -455,22 +460,40 @@ func TestAWorkspaceComputeCountsUntilItRuns(t *testing.T) {
 	readings.mu.Unlock()
 	g := publishedGolden(t, a, nodeEpoch)
 	_, c := createWorkspace(t, a, g, "ws-guarded")
-	if _, err := a.MarkComputeLaunching(t.Context(), c.ID, c.Epoch, wsHolder); err != nil {
+	launched, err := a.MarkComputeLaunching(t.Context(), c.ID, c.Epoch, wsHolder)
+	if err != nil {
 		t.Fatalf("MarkComputeLaunching: %v", err)
 	}
 
-	// THREE MINUTES LAUNCHING, past any launch's reach, and still not running.
+	// THREE MINUTES LAUNCHING, and still not running: counted.
 	now = now.Add(3 * time.Minute)
 	readings.mu.Lock()
 	readings.readings[wsHost+"\x00inc-1"] = MemoryReading{Available: 12 * config.GiB, At: now}
 	readings.mu.Unlock()
+	if got := len(buyWs(t, a, 5)); got != 1 {
+		t.Fatalf("with 12 GiB available, 4 kept and a 4 GiB workspace still launching, sold %d, want 1", got)
+	}
 
-	leases, err := a.Escrow(t.Context(), "small", 5)
+	// RUNNING, but the reading taken a second after it turned: still counted.
+	if _, err := a.MarkComputeRunning(t.Context(), c.ID, launched); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+	now = now.Add(time.Second)
+	readings.mu.Lock()
+	readings.readings[wsHost+"\x00inc-1"] = MemoryReading{Available: 12 * config.GiB, At: now}
+	readings.mu.Unlock()
+	if got := len(buyWs(t, a, 5)); got != 0 {
+		t.Fatalf("a reading a second after the workspace ran, with it and the earlier lease still unseen, sold %d", got)
+	}
+}
+
+func buyWs(t *testing.T, a *Allocator, want int) []*Lease {
+	t.Helper()
+
+	leases, err := a.Escrow(t.Context(), "small", want)
 	if err != nil {
 		t.Fatalf("Escrow: %v", err)
 	}
-	if len(leases) != 1 {
-		t.Fatalf("with 12 GiB available, 4 kept and a 4 GiB workspace still launching, sold %d 4 GiB leases, "+
-			"want 1", len(leases))
-	}
+
+	return leases
 }

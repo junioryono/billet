@@ -86,28 +86,38 @@ func TestAGuardedNodesPurchasesFollowItsReadings(t *testing.T) {
 		t.Fatalf("a guarded node with no reading yet bought %d", got)
 	}
 
-	if err := c.ReportMemory(t.Context(), int64(40*config.GiB), 0.2); err != nil {
+	if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{AvailableBytes: int64(40 * config.GiB), FullPressure: 0.2}); err != nil {
 		t.Fatalf("ReportMemory: %v", err)
 	}
 	if got := buy(10); got != 3 {
 		t.Fatalf("with 24 GiB above the reserve bought %d 8 GiB guests, want 3", got)
 	}
 
-	if err := c.ReportMemory(t.Context(), int64(20*config.GiB), 0.2); err != nil {
+	if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{AvailableBytes: int64(20 * config.GiB), FullPressure: 0.2}); err != nil {
 		t.Fatalf("ReportMemory: %v", err)
 	}
 	if got := buy(10); got != 0 {
 		t.Fatalf("reporting 20 GiB available, with three bought since, bought %d more", got)
 	}
 
-	if err := c.ReportMemory(t.Context(), int64(200*config.GiB), 9); err != nil {
+	if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{AvailableBytes: int64(200 * config.GiB), FullPressure: 9}); err != nil {
 		t.Fatalf("ReportMemory: %v", err)
 	}
 	if got := buy(10); got != 0 {
 		t.Fatalf("under memory pressure above the guard bought %d", got)
 	}
 
-	if err := c.ReportMemory(t.Context(), int64(200*config.GiB), 0.1); err != nil {
+	// LAUNCHES THE NODE SAYS ARE STILL IN PROGRESS are not in its MemAvailable yet.
+	if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{
+		AvailableBytes: int64(200 * config.GiB), FullPressure: 0.1, LaunchingBytes: int64(160 * config.GiB),
+	}); err != nil {
+		t.Fatalf("ReportMemory: %v", err)
+	}
+	if got := buy(10); got != 0 {
+		t.Fatalf("with 160 GiB of launches in progress the host sold %d", got)
+	}
+
+	if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{AvailableBytes: int64(200 * config.GiB), FullPressure: 0.1}); err != nil {
 		t.Fatalf("ReportMemory: %v", err)
 	}
 	if got := buy(10); got != 10 {

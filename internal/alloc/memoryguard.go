@@ -28,6 +28,11 @@ type MemoryReading struct {
 	// `full avg10` in percent.
 	Available    config.ByteSize
 	FullPressure float64
+	// Launching is the memory of the launches the node had in progress when it
+	// measured: leases past launching whose guest the provider had not yet returned,
+	// which MemAvailable cannot include. The node's own word, read before the
+	// measurement, so a launch that finished between the two is counted, not missed.
+	Launching config.ByteSize
 	// At is when the plane received it, on the plane's own clock, the clock lease
 	// purchases are written on.
 	At time.Time
@@ -45,19 +50,11 @@ type MemoryReadings interface {
 // purchase is counted as one the reading may not have seen: a node reports every
 // MemoryReportEvery, and a report in flight for up to its call's bound may have
 // been measured before a purchase the plane wrote while it travelled.
-//
-// A LAUNCH REACHES FURTHER BACK than a purchase: a lease enters launching before
-// the node registers its runner and asks the provider for the guest, which then
-// boots and starts touching memory, and nothing in the ledger says when the guest
-// began. A Firecracker launch measured about 2 s on the reference node, so a reading
-// taken two minutes after a launch is trusted to have seen it; one slower than that
-// is read as started, and the guard's reserve and pressure are what stand behind
-// it. Too long a reach only sells a host less for a while.
+
 const (
 	MemoryReportEvery   = 5 * time.Second
 	memoryReadingStale  = 6 * MemoryReportEvery
 	memoryReadingReach  = 10 * time.Second
-	memoryLaunchReach   = 2 * time.Minute
 	memoryPressureScale = 100
 )
 
@@ -84,11 +81,14 @@ type guardRoom struct {
 // not have seen. Zero for a host with no recent reading from its current process,
 // or one past its pressure, which is how could-not-tell refuses.
 //
-// WHAT A READING MAY NOT HAVE SEEN is every open purchase on the host not launched
-// yet, whose guest has touched nothing however long ago it was bought, and every one
-// bought or launched in the reach before the reading arrived, whose guest may have
-// started after the node measured. A launched lease is judged by when it launched,
-// not by its phase: a pool runner's stays in launching through its whole job. Read in one statement for the whole fleet, INSIDE THE CALLER'S
+// WHAT A READING MAY NOT HAVE SEEN is every open purchase on the host not started
+// yet, whose guest has touched nothing however long ago it was bought; every launch
+// the node said was still in progress when it measured; and every purchase bought
+// or started in the reach before the reading arrived, whose guest may have started
+// after the node measured. Started is a lease's launch and a workspace compute's
+// turn to running. A lease is never judged by its phase: a pool runner's stays in
+// launching through its whole job, and a launch still in progress is the node's to
+// say, which it does in the reading. Read in one statement for the whole fleet, INSIDE THE CALLER'S
 // TRANSACTION, as the rest of the fleet's measurement is: a purchase reads it under
 // the same writer slot that will write it.
 func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[string]nodeGuard,
@@ -122,7 +122,7 @@ func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[strin
 		return rooms, nil
 	}
 
-	rows, err := state.ReadQueries(tx).ListMemoryNotYetSeen(ctx, ts(now.Add(-memoryReadingStale-memoryLaunchReach)))
+	rows, err := state.ReadQueries(tx).ListMemoryNotYetSeen(ctx, ts(now.Add(-memoryReadingStale-memoryReadingReach)))
 	if err != nil {
 		return nil, fmt.Errorf("alloc: read what the hosts' memory readings may not have seen: %w", err)
 	}
@@ -134,14 +134,15 @@ func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[strin
 		if !guarded {
 			continue
 		}
-		if row.Pending != 0 || row.CreatedAt > ts(reading.At.Add(-memoryReadingReach)) ||
-			row.LaunchedAt > ts(reading.At.Add(-memoryLaunchReach)) {
+		cut := ts(reading.At.Add(-memoryReadingReach))
+		if row.Pending != 0 || row.CreatedAt > cut || row.StartedAt > cut {
 			unseen[row.Host] += config.ByteSize(row.Memory)
 		}
 	}
 
 	for host, reading := range readings {
 		g := guards[host]
+		unseen[host] += reading.Launching
 		net := reading.Available - g.minAvailable - unseen[host]
 		room := max(net, 0)
 		rooms[host] = guardRoom{room: room, net: net, fresh: true, why: fmt.Sprintf(

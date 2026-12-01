@@ -25,6 +25,7 @@ import (
 	"github.com/junioryono/billet/internal/durablefile"
 	"github.com/junioryono/billet/internal/macoslimit"
 	"github.com/junioryono/billet/internal/node"
+	"github.com/junioryono/billet/internal/nodeapi"
 	"github.com/junioryono/billet/internal/nodeclient"
 	"github.com/junioryono/billet/internal/nodeending"
 	"github.com/junioryono/billet/internal/power"
@@ -469,8 +470,8 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		// WHAT ITS MEMORY GUARD HOLDS IT TO, and how it reads its host (#754); none for
 		// a node that is not guarded.
 		MemoryGuard: NodeMemoryGuard(cfg),
-		ReadMemory: func() (int64, float64, bool) {
-			return readHostMemory(hostMeminfoPath, psi.MemoryPath)
+		ReadMemory: func() (nodeapi.MemoryReportRequest, bool) {
+			return nodeMemoryReading(runner, hostMeminfoPath, psi.MemoryPath)
 		},
 		MemoryEvery: alloc.MemoryReportEvery,
 		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend

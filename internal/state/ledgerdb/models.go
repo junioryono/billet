@@ -348,6 +348,7 @@ type WorkspaceCompute struct {
 	GoneProof         string
 	Operator          string
 	Detail            string
+	RunningAt         string
 }
 
 type WorkspaceGeneration struct {

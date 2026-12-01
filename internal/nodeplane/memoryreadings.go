@@ -64,15 +64,17 @@ func (h *handler) nodeMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.AvailableBytes < 0 || math.IsNaN(req.FullPressure) || req.FullPressure < 0 || req.FullPressure > 100 {
+	if req.AvailableBytes < 0 || req.LaunchingBytes < 0 || math.IsNaN(req.FullPressure) ||
+		req.FullPressure < 0 || req.FullPressure > 100 {
 		writeErr(w, http.StatusBadRequest, nodeapi.CodeRefused,
-			"a memory reading needs a non-negative MemAvailable and a pressure from 0 to 100")
+			"a memory reading needs a non-negative MemAvailable and launching memory, and a pressure from 0 to 100")
 
 		return
 	}
 
 	h.plane.memory.record(r.PathValue("node"), r.Header.Get(nodeapi.HeaderIncarnation), alloc.MemoryReading{
-		Available: config.ByteSize(req.AvailableBytes), FullPressure: req.FullPressure, At: time.Now(),
+		Available: config.ByteSize(req.AvailableBytes), FullPressure: req.FullPressure,
+		Launching: config.ByteSize(req.LaunchingBytes), At: time.Now(),
 	})
 
 	w.WriteHeader(http.StatusNoContent)

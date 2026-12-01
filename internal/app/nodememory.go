@@ -117,3 +117,25 @@ func nodeMemoryGuardLine(cfg *config.Config, meminfo, pressure string) (string, 
 		config.ByteSize(available).Approx(), g.EffectiveMinAvailable(), full, g.EffectiveMaxFullPressure(),
 		verdict), nil
 }
+
+// launchingSource is what says the memory of the launches in progress on this node;
+// the node runtime's runner is one.
+type launchingSource interface {
+	LaunchingMemory() config.ByteSize
+}
+
+// nodeMemoryReading is one reading of this guarded node's host: the launches in
+// progress, read FIRST, so a launch that finishes before MemAvailable is read is
+// counted twice rather than not at all, then MemAvailable and memory pressure.
+func nodeMemoryReading(launches launchingSource, meminfo, pressure string) (nodeapi.MemoryReportRequest, bool) {
+	launching := launches.LaunchingMemory()
+
+	available, full, ok := readHostMemory(meminfo, pressure)
+	if !ok {
+		return nodeapi.MemoryReportRequest{}, false
+	}
+
+	return nodeapi.MemoryReportRequest{
+		AvailableBytes: available, FullPressure: full, LaunchingBytes: int64(launching),
+	}, true
+}

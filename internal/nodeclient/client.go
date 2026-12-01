@@ -1458,7 +1458,7 @@ func (c *Client) ReportCacheStore(ctx context.Context, report alloc.CacheStoreRe
 // ReportMemory tells the control plane what this guarded node's host has available
 // now (#754). A plane below VersionMemoryGuard has no such route, and is not asked;
 // before a registration there is no wire to ask, so it is the next report's to say.
-func (c *Client) ReportMemory(ctx context.Context, availableBytes int64, fullPressure float64) error {
+func (c *Client) ReportMemory(ctx context.Context, reading nodeapi.MemoryReportRequest) error {
 	switch wire := c.WireVersion(); {
 	case wire == 0:
 		return errUnregistered
@@ -1466,9 +1466,7 @@ func (c *Client) ReportMemory(ctx context.Context, availableBytes int64, fullPre
 		return nil
 	}
 
-	return c.do(ctx, http.MethodPost, c.nodePath("/memory"), nodeapi.MemoryReportRequest{
-		AvailableBytes: availableBytes, FullPressure: fullPressure,
-	}, nil)
+	return c.do(ctx, http.MethodPost, c.nodePath("/memory"), reading, nil)
 }
 
 // errUnregistered says the client has not negotiated a wire with the control

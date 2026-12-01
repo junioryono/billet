@@ -124,3 +124,24 @@ func TestTheCheckSaysWhatTheGuardReads(t *testing.T) {
 		t.Fatalf("an unguarded node's check said %q, %v", line, err)
 	}
 }
+
+type fixedLaunches config.ByteSize
+
+func (f fixedLaunches) LaunchingMemory() config.ByteSize { return config.ByteSize(f) }
+
+// A NODE'S READING NAMES THE LAUNCHES IT HAS IN PROGRESS, beside MemAvailable and
+// pressure, and none when it cannot read its memory.
+func TestANodesReadingNamesItsLaunchesInProgress(t *testing.T) {
+	t.Parallel()
+
+	info, pressure := procFiles(t, meminfo, memoryPressure)
+	r, ok := nodeMemoryReading(fixedLaunches(8*config.GiB), info, pressure)
+	if !ok || r.LaunchingBytes != int64(8*config.GiB) || r.AvailableBytes != 297828744*1024 || r.FullPressure != 0.12 {
+		t.Fatalf("read %+v, %v", r, ok)
+	}
+
+	info, pressure = procFiles(t, meminfo, "")
+	if _, ok := nodeMemoryReading(fixedLaunches(0), info, pressure); ok {
+		t.Fatal("a host that cannot read its pressure sent a reading")
+	}
+}

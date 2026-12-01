@@ -896,8 +896,15 @@ func (a *Allocator) moveCompute(ctx context.Context, id string, epoch int64, to 
 		edit(&c)
 
 		next, err = setComputeTx(ctx, q, c)
+		if err != nil || to != workspace.PhaseRunning {
+			return err
+		}
 
-		return err
+		// WHEN ITS GUEST EXISTS, for a guarded host's memory reading to postdate
+		// (#754), in the move's own transaction.
+		return q.StampWorkspaceComputeRunning(ctx, ledgerdb.StampWorkspaceComputeRunningParams{
+			ID: id, RunningAt: ts(a.now()),
+		})
 	})
 
 	return next, err

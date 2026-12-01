@@ -173,10 +173,10 @@ type LoopOptions struct {
 	// nothing, reported on every registration.
 	Workspaces *nodeapi.WorkspaceCapability
 	// MemoryGuard is what this node's memory guard holds its purchases to (#754), and
-	// ReadMemory what reads its host's MemAvailable and memory `full avg10`, false
-	// when it cannot tell; both nil for a node that is not guarded.
+	// ReadMemory what reads its host's memory and the launches it has in progress,
+	// false when it cannot tell; both nil for a node that is not guarded.
 	MemoryGuard *nodeapi.MemoryGuard
-	ReadMemory  func() (availableBytes int64, fullPressure float64, ok bool)
+	ReadMemory  func() (nodeapi.MemoryReportRequest, bool)
 	// MemoryEvery is how often a guarded node reports its memory.
 	MemoryEvery time.Duration
 	Log         *slog.Logger
@@ -2257,7 +2257,7 @@ func ServerCacheAuthority(a *nodeapi.CacheAuthority) dispatch.CacheAuthority {
 
 // memoryReporter is where a reading is sent; the Client is one.
 type memoryReporter interface {
-	ReportMemory(ctx context.Context, availableBytes int64, fullPressure float64) error
+	ReportMemory(ctx context.Context, reading nodeapi.MemoryReportRequest) error
 }
 
 // reportMemory reads and reports the host's memory every opts.MemoryEvery until ctx
@@ -2274,7 +2274,7 @@ func reportMemory(ctx context.Context, c memoryReporter, log *slog.Logger, opts 
 
 	unreadable := false
 	for {
-		available, pressure, ok := opts.ReadMemory()
+		reading, ok := opts.ReadMemory()
 		switch {
 		case !ok && !unreadable:
 			unreadable = true
@@ -2282,7 +2282,7 @@ func reportMemory(ctx context.Context, c memoryReporter, log *slog.Logger, opts 
 		case ok:
 			unreadable = false
 			reportCtx, cancel := context.WithTimeout(ctx, every)
-			if err := c.ReportMemory(reportCtx, available, pressure); err != nil && !errors.Is(err, errUnregistered) {
+			if err := c.ReportMemory(reportCtx, reading); err != nil && !errors.Is(err, errUnregistered) {
 				log.Debug("could not report this host's memory; the next reading is sent", "error", err)
 			}
 			cancel()

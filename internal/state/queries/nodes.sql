@@ -495,23 +495,22 @@ DELETE FROM node_inventory;
 
 -- name: ListMemoryNotYetSeen :many
 -- Every open lease and workspace compute a host's memory reading may not have seen
--- (#754): one not launched yet, whose guest has touched nothing however long ago it
--- was bought, or one bought or launched after @since, which the allocator narrows to
--- each guarded host's own reading. A LEASE'S LAUNCHING IS NOT "NOT LAUNCHED": a pool
--- runner's lease stays in launching through its whole job, so a launched lease is
--- judged by when it launched, never by its phase. A workspace compute has a phase of
--- its own for running, so its launching is pending until it runs. One statement for the whole fleet, inside the
--- purchase's transaction, never one per host. Text order is time order, because
--- every created_at and launched_at is written in one fixed-width UTC layout, and an
--- empty launched_at sorts before every time.
-SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at, l.launched_at,
+-- (#754): one not started yet, whose guest has touched nothing however long ago it
+-- was bought, or one bought or started after @since, which the allocator narrows to
+-- each guarded host's own reading. started_at is a lease's launch (a pool runner's
+-- lease stays in launching through its whole job, so its phase says nothing; a launch
+-- still in progress is what the node's reading itself names) and a compute's turn to
+-- running. One statement for the whole fleet, inside the purchase's transaction,
+-- never one per host. Text order is time order, because every time here is written
+-- in one fixed-width UTC layout, and an empty one sorts before every time.
+SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at, l.launched_at AS started_at,
        CAST(CASE WHEN l.phase IN ('capacity','assigned') THEN 1 ELSE 0 END AS BIGINT) AS pending
   FROM leases l
  WHERE l.phase NOT IN ('done','failed')
    AND (l.phase IN ('capacity','assigned') OR l.created_at > @since OR l.launched_at > @since)
 UNION ALL
-SELECT w.node AS host, w.memory, w.created_at, w.launched_at,
+SELECT w.node AS host, w.memory, w.created_at, w.running_at AS started_at,
        CAST(CASE WHEN w.phase IN ('placed','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
   FROM workspace_computes w
  WHERE w.phase NOT IN ('gone','refused')
-   AND (w.phase IN ('placed','launching') OR w.created_at > @since OR w.launched_at > @since);
+   AND (w.phase IN ('placed','launching') OR w.created_at > @since OR w.running_at > @since);

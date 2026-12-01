@@ -78,13 +78,13 @@ func TestAMemoryReadingGoesOnlyToAPlaneWithTheRoute(t *testing.T) {
 
 	for version, want := range map[int]int{nodeapi.VersionMemoryGuard - 1: 0, nodeapi.VersionMemoryGuard: 1} {
 		c, plane := memoryClient(t, version)
-		if err := c.ReportMemory(t.Context(), 1<<30, 0.5); !errors.Is(err, errUnregistered) {
+		if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{AvailableBytes: 1 << 30, FullPressure: 0.5}); !errors.Is(err, errUnregistered) {
 			t.Fatalf("v%d: before registering: %v", version, err)
 		}
 		if err := c.Register(t.Context(), Registration{}); err != nil {
 			t.Fatalf("register: %v", err)
 		}
-		if err := c.ReportMemory(t.Context(), 1<<30, 0.5); err != nil {
+		if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{AvailableBytes: 1 << 30, FullPressure: 0.5}); err != nil {
 			t.Fatalf("v%d: ReportMemory: %v", version, err)
 		}
 		if got := plane.sent(); len(got) != want {
@@ -99,11 +99,11 @@ type recordedReports struct {
 	reports []nodeapi.MemoryReportRequest
 }
 
-func (r *recordedReports) ReportMemory(_ context.Context, available int64, pressure float64) error {
+func (r *recordedReports) ReportMemory(_ context.Context, reading nodeapi.MemoryReportRequest) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	r.reports = append(r.reports, nodeapi.MemoryReportRequest{AvailableBytes: available, FullPressure: pressure})
+	r.reports = append(r.reports, reading)
 
 	return nil
 }
@@ -130,8 +130,10 @@ func TestTheLoopReportsEachReadingItCanTake(t *testing.T) {
 			defer close(done)
 			reportMemory(ctx, plane, slog.New(slog.DiscardHandler), LoopOptions{
 				MemoryEvery: 5 * time.Second,
-				ReadMemory: func() (int64, float64, bool) {
-					return 8 << 30, 1.5, readable.Load()
+				ReadMemory: func() (nodeapi.MemoryReportRequest, bool) {
+					return nodeapi.MemoryReportRequest{
+						AvailableBytes: 8 << 30, FullPressure: 1.5, LaunchingBytes: 4 << 30,
+					}, readable.Load()
 				},
 			})
 		}()
@@ -151,7 +153,7 @@ func TestTheLoopReportsEachReadingItCanTake(t *testing.T) {
 		cancel()
 		<-done
 
-		if r := plane.sent()[0]; r.AvailableBytes != 8<<30 || r.FullPressure != 1.5 {
+		if r := plane.sent()[0]; r.AvailableBytes != 8<<30 || r.FullPressure != 1.5 || r.LaunchingBytes != 4<<30 {
 			t.Fatalf("sent %+v", r)
 		}
 	})
