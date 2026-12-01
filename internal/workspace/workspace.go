@@ -458,8 +458,9 @@ func CheckOwner(owner, organisation, repository string) error {
 const CheckoutRoot = "/work"
 
 // checkoutSegment is one half of a repository as a path segment: GitHub's characters,
-// lower-cased; "." and ".." are refused apart.
-var checkoutSegment = regexp.MustCompile(`^[a-z0-9._-]{1,100}$`)
+// matched before the half is lower-cased, so no rune outside them folds into one; "."
+// and ".." are refused apart.
+var checkoutSegment = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
 
 // CheckoutDir is where a workspace's checkout is mounted in its guest:
 // /work/<owner>/<name>, lower-cased, one path per repository and the same in every
@@ -471,7 +472,7 @@ var checkoutSegment = regexp.MustCompile(`^[a-z0-9._-]{1,100}$`)
 // refused, at a create (CheckOwner) as at every launch. The full path begins with the
 // root, so a half beginning with "." or "-" is a plain name in it.
 func CheckoutDir(repository string) (string, error) {
-	owner, name, found := strings.Cut(strings.ToLower(repository), "/")
+	owner, name, found := strings.Cut(repository, "/")
 
 	for _, half := range []string{owner, name} {
 		if !found || !checkoutSegment.MatchString(half) || half == "." || half == ".." {
@@ -480,7 +481,7 @@ func CheckoutDir(repository string) (string, error) {
 		}
 	}
 
-	return CheckoutRoot + "/" + owner + "/" + name, nil
+	return CheckoutRoot + "/" + strings.ToLower(owner) + "/" + strings.ToLower(name), nil
 }
 
 // VolumeName is the block image a workspace's checkout lives on, derived from its

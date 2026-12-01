@@ -23,7 +23,10 @@ func TestACheckoutHasOnePathPerRepository(t *testing.T) {
 	}
 
 	for _, repository := range []string{"", "acme", "acme/", "/web", "acme/web/x", "../web", "acme/..",
-		"acme/.", "./web", "acme/web space", "acme/wéb", "acme/a+b"} {
+		"acme/.", "./web", "acme/web space", "acme/wéb", "acme/a+b",
+		// A RUNE THAT FOLDS INTO GITHUB'S CHARACTERS IS NOT ONE OF THEM: the Kelvin sign
+		// lower-cases to "k".
+		"acme/\u212Aey"} {
 		if got, err := CheckoutDir(repository); err == nil {
 			t.Errorf("CheckoutDir(%q) = %q, want it refused", repository, got)
 		}
