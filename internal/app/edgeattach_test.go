@@ -103,9 +103,14 @@ func TestAnAttachIsOpenedOnlyForAProvedOwner(t *testing.T) {
 	// IN USE: the workspace is marked active, as a preview's request marks it.
 	bindings.writes.Wait()
 
-	bindings.a.(*previewLedgerFake).mu.Lock()
-	touched := bindings.a.(*previewLedgerFake).touched
-	bindings.a.(*previewLedgerFake).mu.Unlock()
+	ledger, ok := bindings.a.(*previewLedgerFake)
+	if !ok {
+		t.Fatalf("the bindings read %T", bindings.a)
+	}
+
+	ledger.mu.Lock()
+	touched := ledger.touched
+	ledger.mu.Unlock()
 
 	if touched != 1 {
 		t.Errorf("an open terminal marked its workspace in use %d times, want once", touched)
