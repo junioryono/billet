@@ -1,6 +1,11 @@
 package onepassword
 
-import "golang.org/x/sys/unix"
+import (
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
 
 // szomb is a process that has exited and not been reaped (macOS's sys/proc.h).
 const szomb = 5
@@ -17,4 +22,26 @@ func onlyZombieLeader(pgid int) bool {
 	p := procs[0].Proc
 
 	return int(p.P_pid) == pgid && p.P_stat == szomb
+}
+
+// killUntilAlone kills group pgid again until it holds its leader alone, exited and
+// unreaped, at most until deadline. On macOS a group's kill can miss a process
+// forked as it is delivered: a sleep a killed shell had just started was left
+// running in the group, its parent launchd (2026-12-01, macOS 27, under -race). The
+// leader, unreaped, keeps the group's id its own, so killing it again reaches no
+// other group.
+func killUntilAlone(pgid int, deadline time.Time) bool {
+	for !onlyZombieLeader(pgid) {
+		if time.Now().After(deadline) {
+			return false
+		}
+
+		// THE LISTING DECIDES, not the kill's answer, which is EPERM for the leader
+		// alone and success for any one member reached.
+		_ = syscall.Kill(-pgid, syscall.SIGKILL) //nolint:errcheck // the listing above, asked again, is the answer.
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	return true
 }

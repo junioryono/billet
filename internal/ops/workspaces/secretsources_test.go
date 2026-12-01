@@ -295,6 +295,19 @@ func TestASourceRefusesWhatIsNotOneBeforeAnythingRuns(t *testing.T) {
 		}
 	}
 
+	// AN ID NO DECLARATION HAS, scrubbed by the wrapper every secrets command's errors
+	// pass through: no layer a caller can unwrap to quotes it.
+	_, err := quiet(t, "", "show", unknown, "--config", cfgPath)
+	if !errors.Is(err, alloc.ErrSecretNotFound) {
+		t.Errorf("show of an unknown id: %v, want ErrSecretNotFound", err)
+	}
+
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if strings.Contains(e.Error(), unknown) {
+			t.Errorf("a layer of show's error quotes the id: %v", e)
+		}
+	}
+
 	if _, err := quiet(t, "not a token\n", "source", "add", "--config", cfgPath, "--scope", "repository:7777",
 		"--name", "other"); !errors.Is(err, onepassword.ErrBadToken) {
 		t.Errorf("a token with spaces: %v, want ErrBadToken", err)

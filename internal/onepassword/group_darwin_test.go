@@ -6,6 +6,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // MACOS ANSWERS A KILL OF A GROUP WHOSE ONE MEMBER IS ITS LEADER, EXITED AND UNREAPED,
@@ -36,6 +38,52 @@ func TestOnMacOSTheOnlyZombieLeaderIsSeen(t *testing.T) {
 
 	if err := cmd.Wait(); err != nil {
 		t.Errorf("the leader exited %v, want 0", err)
+	}
+
+	// A ZOMBIE LEADER WITH A LIVE MEMBER BESIDE IT IS NOT THAT GROUP: "alone" is
+	// the listing's whole membership, not its leader's state.
+	pair := exec.CommandContext(t.Context(), "/bin/sh", "-c", "/bin/sleep 30 & exit 0")
+	pair.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := pair.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	leaderExited := func() bool {
+		procs, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pair.Process.Pid)
+		if err != nil {
+			return false
+		}
+
+		exited, members := false, 0
+
+		for i := range procs {
+			members++
+			exited = exited || (int(procs[i].Proc.P_pid) == pair.Process.Pid && procs[i].Proc.P_stat == szomb)
+		}
+
+		return exited && members == 2
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for !leaderExited() {
+		if time.Now().After(deadline) {
+			t.Fatalf("group %d never held its leader exited beside a live member", pair.Process.Pid)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if onlyZombieLeader(pair.Process.Pid) {
+		t.Errorf("a zombie leader with a live member beside it was taken for the leader alone")
+	}
+
+	if err := syscall.Kill(-pair.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Errorf("kill the pair's group: %v", err)
+	}
+
+	if err := pair.Wait(); err != nil {
+		t.Errorf("the pair's leader exited %v, want 0", err)
 	}
 
 	// A GROUP WITH A LIVE MEMBER IS NOT THAT GROUP.

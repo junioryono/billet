@@ -353,7 +353,9 @@ func TestOpExitingWhileItsOutputIsHeldIsUnread(t *testing.T) {
 }
 
 // WHAT OP LEFT THAT HOLDS NO OUTPUT ENDS WITH THE READ, and the value op wrote is
-// answered whole.
+// answered whole. The helper forks its sleeper just as op exits, so on macOS a kill
+// of the group can miss it, as it once did here; the runner kills again until op is
+// alone, and only then answers.
 func TestWhatOpLeftBehindEndsWithIt(t *testing.T) {
 	path, dir := fakeOp(t, `(exec >&- 2>&-; /bin/sleep 300) & echo $! > '$DIR/child'; printf value; exit 0`)
 

@@ -353,12 +353,23 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 		<-copied
 	}
 
+	// NOTHING OP STARTED IS LEFT BUT OP, unreaped: what one kill missed is killed
+	// again while op's being unreaped keeps the group's id its own.
+	alone := killUntilAlone(cmd.Process.Pid, time.Now().Add(reapGrace))
+
 	// OP EXITED 0 OF ITS OWN ACCORD: it closed its output by exiting, so the kill
 	// above found its status already decided, and one it ended reports the signal.
-	waitErr := cmd.Wait()
+	// The reap is bounded: an op no kill reached is never waited on past the read.
+	waitErr := reap(cmd)
+
+	// NOTHING OP STARTED IS LEFT, proved by a signal that sends nothing: macOS reports
+	// a group's kill done when it signalled any one member, so the kill's answer is
+	// no proof the group is gone. A group whose id another took since is refused
+	// too, without signalling it.
+	gone := groupGone(cmd.Process.Pid)
 
 	switch {
-	case waitErr != nil || killErr != nil || !settled || copyErr != nil || ctx.Err() != nil:
+	case waitErr != nil || killErr != nil || !alone || !gone || !settled || copyErr != nil || ctx.Err() != nil:
 		out.clear()
 
 		return nil, ErrUnread
@@ -377,6 +388,51 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 
 // maxRead bounds any runner's Max, well past the largest a secret holds.
 const maxRead = 64 << 20
+
+// reapGrace bounds the reap and the proof that the group is gone, after the kill:
+// what was killed is gone at once, and a member that outlasts it is one the kill
+// did not reach.
+const reapGrace = 10 * time.Second
+
+// errUnreaped is an op the reap did not see end.
+var errUnreaped = errors.New("onepassword: op did not end once it was killed")
+
+// reap waits for op, at most reapGrace. One it does not see end is left to a reaper
+// of its own, which is the only waiter op then has.
+func reap(cmd *exec.Cmd) error {
+	done := make(chan error, 1)
+
+	go func() { done <- cmd.Wait() }()
+
+	timer := time.NewTimer(reapGrace)
+	defer timer.Stop()
+
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return errUnreaped
+	}
+}
+
+// groupGone reports whether group pgid has no member left, by a signal that sends
+// nothing, within reapGrace: ESRCH, and nothing else, is gone. A member being reaped
+// by its new parent answers otherwise for a moment, so it is asked again.
+func groupGone(pgid int) bool {
+	deadline := time.Now().Add(reapGrace)
+
+	for {
+		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+			return true
+		}
+
+		if time.Now().After(deadline) {
+			return false
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
 
 // privateHome is op's home for one read: a directory of its own, under an absolute
 // parent, removed after only if it is still the directory that was made.
