@@ -2,6 +2,7 @@ package regularfile
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -9,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,7 +94,7 @@ func TestForkScanHelper(t *testing.T) {
 			continue
 		}
 
-		if strconv.FormatUint(uint64(st.Dev), 10)+":"+strconv.FormatUint(st.Ino, 10) == want {
+		if fmt.Sprintf("%d:%d", st.Dev, st.Ino) == want {
 			_, _ = os.Stdout.WriteString(forkScanHeld + "\n")
 
 			return
@@ -136,7 +136,7 @@ func TestAForkBesideAnOpenInheritsNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	identity := strconv.FormatUint(uint64(st.Dev), 10) + ":" + strconv.FormatUint(st.Ino, 10)
+	identity := fmt.Sprintf("%d:%d", st.Dev, st.Ino)
 
 	var (
 		stop    atomic.Bool

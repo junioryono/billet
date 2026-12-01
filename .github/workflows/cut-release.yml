@@ -157,8 +157,8 @@ jobs:
           # pinning the outer action would otherwise still execute mutable code.
           # Rewrite only Billet's three internal references, commit that generated
           # release surface on the minor branch, and tag the resulting commit.
-          sed -E -i "s#junioryono/billet/actions/setup-docker-builder@(main|v[0-9]+\\.[0-9]+\\.[0-9]+)#junioryono/billet/actions/setup-docker-builder@${TAG}#" actions/build-push-action/action.yml
-          sed -E -i "s#junioryono/billet/actions/(stickydisk|stop-docker-builder)@(main|v[0-9]+\\.[0-9]+\\.[0-9]+)#junioryono/billet/actions/\\1@${TAG}#" actions/setup-docker-builder/action.yml
+          sed -E -i "s#billet-dev/billet/actions/setup-docker-builder@(main|v[0-9]+\\.[0-9]+\\.[0-9]+)#billet-dev/billet/actions/setup-docker-builder@${TAG}#" actions/build-push-action/action.yml
+          sed -E -i "s#billet-dev/billet/actions/(stickydisk|stop-docker-builder)@(main|v[0-9]+\\.[0-9]+\\.[0-9]+)#billet-dev/billet/actions/\\1@${TAG}#" actions/setup-docker-builder/action.yml
 
           # AND THE TERRAFORM MODULE SOURCES, for the same reason and in the
           # same place. A consumer pins the module the way they pin the binary
@@ -171,7 +171,7 @@ jobs:
           # against stdin and hangs the job. The list is captured, an empty one is
           # named, and each file is rewritten and staged in turn.
           set +e
-          module_sources=$(grep -rlE '"github\.com/junioryono/billet//terraform/[^"]*\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)"' --include='*.md' docs terraform)
+          module_sources=$(grep -rlE '"github\.com/billet-dev/billet//terraform/[^"]*\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)"' --include='*.md' docs terraform)
           grep_status=$?
           set -e
           if [ "${grep_status}" -gt 1 ] || [ -z "${module_sources}" ]; then
@@ -179,7 +179,7 @@ jobs:
             exit 1
           fi
           while IFS= read -r module_source_file; do
-            sed -E -i "s#(\"github\.com/junioryono/billet//terraform/[^\"]*)\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)\"#\\1?ref=${TAG}\"#g" "${module_source_file}"
+            sed -E -i "s#(\"github\.com/billet-dev/billet//terraform/[^\"]*)\?ref=(main|v[0-9]+\.[0-9]+\.[0-9]+)\"#\\1?ref=${TAG}\"#g" "${module_source_file}"
             git add "${module_source_file}"
           done <<< "${module_sources}"
 
@@ -188,7 +188,7 @@ jobs:
           # block a consumer copies out of a release has to name that release.
           # Same shape as the module sweep, for the same reasons.
           set +e
-          fleet_refs=$(grep -rlE 'uses: *["'"'"']?junioryono/billet/actions/converge-fleet@(main|v[0-9]+\.[0-9]+\.[0-9]+)' --include='*.md' docs actions)
+          fleet_refs=$(grep -rlE 'uses: *["'"'"']?billet-dev/billet/actions/converge-fleet@(main|v[0-9]+\.[0-9]+\.[0-9]+)' --include='*.md' docs actions)
           grep_status=$?
           set -e
           if [ "${grep_status}" -gt 1 ] || [ -z "${fleet_refs}" ]; then
@@ -196,7 +196,7 @@ jobs:
             exit 1
           fi
           while IFS= read -r fleet_ref_file; do
-            sed -E -i "s#(uses: *[\"']?junioryono/billet/actions/converge-fleet)@(main|v[0-9]+\.[0-9]+\.[0-9]+)#\\1@${TAG}#g" "${fleet_ref_file}"
+            sed -E -i "s#(uses: *[\"']?billet-dev/billet/actions/converge-fleet)@(main|v[0-9]+\.[0-9]+\.[0-9]+)#\\1@${TAG}#g" "${fleet_ref_file}"
             git add "${fleet_ref_file}"
           done <<< "${fleet_refs}"
 

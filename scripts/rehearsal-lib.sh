@@ -118,7 +118,7 @@ rehearsal_github_block() {
 # binary gets installed by a script that printed the failure.
 rehearsal_fetch_release() {
     local tag=$1 dir=$2
-    local base="https://github.com/junioryono/billet/releases/download/${tag}"
+    local base="https://github.com/billet-dev/billet/releases/download/${tag}"
     local version=${tag#v}
     local deb="billet_${version}_linux_${REHEARSAL_ARCH}.deb"
 

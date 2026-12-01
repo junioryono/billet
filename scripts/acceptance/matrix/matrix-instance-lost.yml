@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-lost-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-lost-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
@@ -78,7 +78,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - id: disk
-        uses: junioryono/billet/actions/stickydisk@main
+        uses: billet-dev/billet/actions/stickydisk@main
         with:
           key: ${{ github.repository }}-matrix-lost-${{ inputs.runs_on }}-${{ inputs.tag }}
           path: /mnt/matrix
