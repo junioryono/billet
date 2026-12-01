@@ -186,7 +186,16 @@ func TestAPassPastItsStartAllowanceMintsNoMoreStarts(t *testing.T) {
 			len(deliveries), ready, access.mints)
 	}
 
-	c.startMints = tokenStartBudget - time.Second
+	// LESS THAN THE MINIMUM LEFT IS AS GOOD AS NONE: a mint cut short by the pass would read
+	// as GitHub's failure.
+	c.startMints = tokenStartBudget - tokenStartMinimum + time.Second
+
+	if _, ready := c.startToken(t.Context(), ws, cmp, target); ready || access.mints != 0 {
+		t.Errorf("a start with less than the minimum left = ready %t, %d mints; want it to wait unasked", ready,
+			access.mints)
+	}
+
+	c.startMints = tokenStartBudget - tokenStartMinimum
 
 	if _, ready := c.startToken(t.Context(), ws, cmp, target); ready || access.mints != 1 {
 		t.Errorf("a start within the allowance = ready %t, %d mints; want it asked, and waiting on the answer",
@@ -335,14 +344,15 @@ func (s *stallingAccess) Revoke(ctx context.Context, tok github.RepositoryToken)
 	return s.revokingAccess.Revoke(ctx, tok)
 }
 
-// A STOPPING CONTROLLER'S DRAIN SHARES ITS BOUND ACROSS EVERY WAVE OF THE QUEUE, with no
-// floor: waves that stall to their bound leave the last its live requests, where a bound
-// of ten seconds each would spend the whole fifteen on the first two, and a floor of a
-// second on the first fifteen of a queue past sixty.
+// A STOPPING CONTROLLER'S DRAIN SHARES ITS BOUND ACROSS EVERY WAVE OF THE QUEUE, down to a
+// second each: waves that stall to their bound leave the last its live requests, where a
+// bound of ten seconds each would spend the whole fifteen on the first two. (Below a
+// second a healthy GitHub's round trip would fail every attempt, so a queue of more than
+// sixty that all stall leaves its tail unasked.)
 func TestADrainLeavesEveryWaveARequest(t *testing.T) {
 	t.Parallel()
 
-	for _, waves := range []int{3, 16} {
+	for _, waves := range []int{3, 8} {
 		t.Run(fmt.Sprintf("%d waves", waves), func(t *testing.T) {
 			t.Parallel()
 

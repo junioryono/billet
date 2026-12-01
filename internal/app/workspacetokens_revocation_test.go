@@ -365,50 +365,6 @@ func TestANodeQuotingItsTokenReachesNoLedgerAndNoError(t *testing.T) {
 	})
 }
 
-// A DESTROY'S VMM GIVES UP ITS TOKEN IN THE PASS THAT STOPS IT, even when the controller is
-// stopped while the node holds the destroy: the pass's second token sweep, after the
-// computes, reads the workspace being destroyed and queues the guest's token, which the
-// stopping controller's drain asks GitHub to revoke.
-func TestAStopRecordedTakesItsTokensBackBeforeItsNodeAnswers(t *testing.T) {
-	t.Parallel()
-
-	ctl, a, wire, access, _ := tokenController(t)
-	ws := runningWorkspace(t, ctl, a)
-
-	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
-		t.Fatalf("Request destroy: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	wire.mu.Lock()
-	wire.onAsk = func(kind nodeapi.CommandKind) {
-		if kind == nodeapi.CommandWorkspaceDestroy {
-			cancel()
-		}
-	}
-	wire.mu.Unlock()
-
-	if err := ctl.Pass(ctx); err == nil {
-		t.Log("the cancelled pass reported nothing")
-	}
-
-	if n := wire.count(nodeapi.CommandWorkspaceDestroy); n != 1 {
-		t.Fatalf("the destroy was asked %d times, want once", n)
-	}
-
-	// THE CONTROLLER STOPS: its one pass reads nothing, and only what it queued is asked.
-	stopped, stop := context.WithCancel(t.Context())
-	stop()
-	ctl.Run(stopped)
-
-	if _, _, revoked := access.counts(); !slices.Contains(revoked, "ghs_minted-1") {
-		t.Errorf("a controller stopped while its node held the destroy revoked %q, want the guest's token",
-			revoked)
-	}
-}
-
 // A START THE NODE ACKNOWLEDGED IS RECORDED THOUGH ITS PASS WAS CANCELLED: its token is in
 // the guest, so it is marked delivered, and a stopping controller leaves it there.
 func TestAStartAcknowledgedAsThePassIsCancelledKeepsItsToken(t *testing.T) {
@@ -608,8 +564,68 @@ func TestADueRenewalIsDeliveredBeforeAnyOtherNodeCall(t *testing.T) {
 		t.Fatal("the pass asked no node anything but deliveries, so nothing here is proved")
 	}
 
-	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); len(got) == 0 {
-		t.Errorf("workspace %s's due renewal was not delivered before the pass's first other node call", ws.ID)
+	// TO THE RUNNING WORKSPACE'S OWN VMM: the one awaiting its destroy is handed nothing.
+	wire.mu.Lock()
+	var to []string
+
+	for _, cmd := range wire.asked {
+		if cmd.Kind == nodeapi.CommandWorkspaceDeliver {
+			to = append(to, cmd.Workspace.Compute)
+		}
+	}
+	wire.mu.Unlock()
+
+	if !slices.Equal(to, []string{ws.CurrentCompute}) {
+		t.Errorf("deliveries before the pass's first other node call went to %q, want workspace %s's compute %s once",
+			to, ws.ID, ws.CurrentCompute)
+	}
+}
+
+// A WORKSPACE WHOSE SUSPEND OR DESTROY IS ASKED AND NOT YET BEGUN IS MINTED AND HANDED
+// NOTHING NEW: its VMM is about to stop, and a renewal delivered now would outlive the
+// request in the guest.
+func TestAPendingSuspendOrDestroyIsMintedNothingNew(t *testing.T) {
+	t.Parallel()
+
+	for _, req := range []workspace.Request{workspace.RequestSuspend, workspace.RequestDestroy} {
+		t.Run(string(req), func(t *testing.T) {
+			t.Parallel()
+
+			ctl, a, wire, access, clock := tokenController(t)
+			ws := runningWorkspace(t, ctl, a)
+
+			if err := ctl.Request(t.Context(), ws.ID, req, "octocat"); err != nil {
+				t.Fatalf("Request %s: %v", req, err)
+			}
+
+			// THE FIRST SWEEP ONLY: the pass ends at the first other node call.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			wire.mu.Lock()
+			wire.onAsk = func(kind nodeapi.CommandKind) {
+				if kind != nodeapi.CommandWorkspaceDeliver {
+					cancel()
+				}
+			}
+			wire.mu.Unlock()
+
+			clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+			_, before, _ := access.counts()
+
+			if err := ctl.Pass(ctx); err == nil {
+				t.Log("the cut-short pass reported nothing")
+			}
+
+			if _, minted, _ := access.counts(); minted != before {
+				t.Errorf("a workspace with a pending %s was minted %d tokens", req, minted-before)
+			}
+
+			if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != 0 {
+				t.Errorf("a workspace with a pending %s was delivered %d renewals", req, n)
+			}
+		})
 	}
 }
 

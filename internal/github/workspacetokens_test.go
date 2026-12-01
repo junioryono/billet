@@ -42,6 +42,9 @@ type workspacesFake struct {
 	// does a token it no longer accepts; readBearers is every bearer a read of the
 	// repository by id carried.
 	refusedProof string
+	// proofPad is appended to every proof token the fake answers, as a header carries
+	// it trimmed: the token GitHub accepts is the one without it.
+	proofPad string
 	// brokenAfter, when positive, cuts a raw mint answer off after that many bytes
 	// with a longer length promised, so the client's read of it breaks.
 	brokenAfter int
@@ -165,7 +168,7 @@ func (f *workspacesFake) handler() http.Handler {
 			f.proofJWTs = append(f.proofJWTs, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 			f.mu.Unlock()
 
-			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok + strconv.Itoa(int(n)),
+			f.answer(w, http.StatusCreated, map[string]any{"token": proofTok + strconv.Itoa(int(n)) + f.proofPad,
 				"expires_at":  time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 				"permissions": map[string]any{"metadata": "read"}})
 
@@ -1368,6 +1371,37 @@ func TestAMintAnswerEchoingTheProofTokenIsRefused(t *testing.T) {
 				t.Errorf("the proof's token was sent to be revoked")
 			}
 		})
+	}
+}
+
+// A PROOF TOKEN ANSWERED PADDED IS STILL THE PROOF'S AS GITHUB ACCEPTS IT: a header sends it
+// trimmed, so a mint answer echoing it unpadded is neither handed out nor sent to be
+// revoked.
+func TestAMintAnswerEchoingAPaddedProofTokenIsRefused(t *testing.T) {
+	t.Parallel()
+
+	f := newWorkspacesFake(t)
+	f.proofPad = " "
+
+	base := f.minted
+	f.minted = func(id int64) map[string]any {
+		a := base(id)
+		a["token"] = proofTok + "1"
+
+		return a
+	}
+
+	tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+	if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), proofTok) {
+		t.Fatalf("an answer whose token is the padded proof's, unpadded: %s, %v", tok, err)
+	}
+
+	f.mu.Lock()
+	revoked := slices.Clone(f.revokedBearers)
+	f.mu.Unlock()
+
+	if len(revoked) != 0 {
+		t.Errorf("the proof's token was sent to be revoked")
 	}
 }
 

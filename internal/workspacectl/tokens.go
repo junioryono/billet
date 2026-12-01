@@ -47,11 +47,14 @@ const (
 	// one delivery, which a lost answer leaves to be delivered again.
 	tokenMintBound    = 90 * time.Second
 	tokenDeliverBound = time.Minute
-	// tokenRenewBudget bounds the renewals one pass starts, by the wall clock: what is
-	// left is taken first on the next pass. tokenStartBudget bounds the mints one pass's
+	// tokenRenewBudget bounds the renewals one pass starts, by the wall clock, across both
+	// of its sweeps: what is left is taken first on the next pass. tokenStartBudget bounds the mints one pass's
 	// starts wait on, the same way: a start past it waits for the next pass.
 	tokenRenewBudget = 2 * time.Minute
 	tokenStartBudget = 2 * time.Minute
+	// tokenStartMinimum is the least of the allowance a start's mint is begun on: one cut
+	// short by the pass rather than by GitHub would read as GitHub's failure.
+	tokenStartMinimum = 10 * time.Second
 	// tokenRevokeBound is how long one revocation billet starts itself is given, on a
 	// context the pass's cancellation does not reach, and tokenRevokesAPass how many are
 	// asked in one pass. tokenDrainBound bounds a stopping controller's last revocations,
@@ -346,7 +349,7 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 		// THE INSTALLATION'S CONFIGURATION, NOT A PASSING FAULT: asked again at once it
 		// answers the same, so it backs off, and says so where an operator looks. The
 		// owner was just proved, so the token the guest holds is kept.
-		wait := st.capped(now, tokenRefusedRetry)
+		wait := max(st.capped(now, tokenRefusedRetry), tokenRetry)
 
 		c.log.Error("GitHub minted a workspace's token with a grant other than the one repository and two "+
 			"permissions asked; GitHub was asked to revoke it, the token the guest holds is kept, and the mint is "+
@@ -456,7 +459,9 @@ func (c *Controller) drainRevocations(ctx context.Context) {
 	defer cancel()
 
 	// THE BOUND IS SHARED BY EVERY WAVE OF THE QUEUE, so revocations that stall at its head
-	// leave each later one a request of its own rather than none.
+	// leave each later one a request of its own, down to a second each: below that a
+	// healthy GitHub's round trip would fail every attempt. A queue of more than sixty that
+	// all stall leaves its tail unasked (#1120).
 	asked := 0
 
 	for _, p := range c.revoking {
@@ -467,7 +472,7 @@ func (c *Controller) drainRevocations(ctx context.Context) {
 
 	attemptBound := tokenRevokeBound
 	if waves := (asked + tokenDrainWorkers - 1) / tokenDrainWorkers; waves > 1 {
-		attemptBound = min(attemptBound, tokenDrainBound/time.Duration(waves))
+		attemptBound = min(attemptBound, max(tokenDrainBound/time.Duration(waves), time.Second))
 	}
 
 	work := make(chan github.RepositoryToken)
@@ -617,7 +622,7 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 
 	// A PASS THAT HAS WAITED ITS WHOLE ALLOWANCE ON STARTS' MINTS ASKS NO MORE: this start
 	// waits for the next pass, and the renewals after it run on time.
-	if c.startMints >= tokenStartBudget {
+	if tokenStartBudget-c.startMints < tokenStartMinimum {
 		return nil, false
 	}
 
@@ -706,11 +711,11 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 	var errs []error
 
 	if c.access != nil && len(running) > 0 {
-		started := time.Now()
 		first := c.renewNext % len(running)
 
 		for i := range running {
-			if time.Since(started) > tokenRenewBudget {
+			// ONE ALLOWANCE A PASS, shared by both of its sweeps.
+			if c.renewSpent > tokenRenewBudget {
 				// WHAT IS LEFT IS TAKEN FIRST ON THE NEXT PASS.
 				c.renewNext = (first + i) % len(running)
 
@@ -718,7 +723,11 @@ func (c *Controller) renewTokens(ctx context.Context) error {
 			}
 
 			cmp := running[(first+i)%len(running)]
-			if err := c.renewToken(ctx, cmp); err != nil {
+			began := time.Now()
+			err := c.renewToken(ctx, cmp)
+			c.renewSpent += time.Since(began)
+
+			if err != nil {
 				errs = append(errs, fmt.Errorf("compute %s: %w", cmp.ID, err))
 			}
 		}
@@ -750,6 +759,10 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 
 		return nil
 	case ws.State != workspace.StateRunning:
+		return nil
+	case ws.Request == workspace.RequestSuspend || ws.Request == workspace.RequestDestroy:
+		// A SUSPEND OR A DESTROY ASKED FOR AND NOT YET BEGUN: the VMM is about to stop, and
+		// is minted and handed nothing new; its tokens go when the request begins.
 		return nil
 	}
 

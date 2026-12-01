@@ -149,6 +149,7 @@ type Controller struct {
 	// allowance, so neither a backlog of starts nor two sweeps of the queue take the time
 	// a running guest's renewal needs.
 	startMints  time.Duration
+	renewSpent  time.Duration
 	revokesLeft int
 }
 
@@ -602,7 +603,7 @@ func (c *Controller) LogValue() slog.Value {
 // Pass carries every workspace and golden one step further, and answers every
 // failure it met.
 func (c *Controller) Pass(ctx context.Context) error {
-	c.startMints, c.revokesLeft = 0, tokenRevokesAPass
+	c.startMints, c.renewSpent, c.revokesLeft = 0, 0, tokenRevokesAPass
 
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.

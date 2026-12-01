@@ -366,7 +366,9 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	// whitespace trimmed, so a candidate that is a protected credential padded with it
 	// would otherwise authenticate a revocation as that credential.
 	candidates := slices.DeleteFunc(found, func(c string) bool {
-		return isJWT(c) || slices.Contains(sent, c) || slices.Contains(sent, strings.TrimSpace(c))
+		return isJWT(c) || slices.ContainsFunc(sent, func(s string) bool {
+			return s == c || strings.TrimSpace(s) == strings.TrimSpace(c)
+		})
 	})
 	credentialEcho := carriesAny(answer, sent)
 
