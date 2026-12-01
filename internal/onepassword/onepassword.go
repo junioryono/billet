@@ -362,7 +362,7 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	// again while op's being unreaped keeps the group's id its own. A group not left
 	// with op alone is not reaped here, which would free its id with a member in it:
 	// a supervisor of its own goes on killing it, and reaps op only once it is alone.
-	if !killUntilAlone(cmd.Process.Pid, cleanup) {
+	if !untilAlone(cmd.Process.Pid, cleanup) {
 		go supervise(cmd)
 		out.clear()
 
@@ -372,13 +372,15 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	// OP EXITED 0 OF ITS OWN ACCORD: it closed its output by exiting, so the kill
 	// above found its status already decided, and one it ended reports the signal.
 	// The reap is bounded: an op no kill reached is never waited on past the read.
-	waitErr := reap(cmd, cleanup)
+	reaped, waitErr := reap(cmd, cleanup)
 
 	// NOTHING OP STARTED IS LEFT, proved by a signal that sends nothing: macOS reports
 	// a group's kill done when it signalled any one member, so the kill's answer is
 	// no proof the group is gone. A group whose id another took since is refused
-	// too, without signalling it. Not asked of an op the reap did not see end.
-	gone := waitErr == nil && groupGone(cmd.Process.Pid, cleanup)
+	// too, without signalling it. Asked whenever op was reaped, whatever it exited
+	// with, so nothing it started is still ending as the home is removed; not asked
+	// of an op the reap did not see end.
+	gone := reaped && groupGone(cmd.Process.Pid, cleanup)
 
 	switch {
 	case waitErr != nil || killErr != nil || !gone || !settled || copyErr != nil || ctx.Err() != nil:
@@ -419,12 +421,17 @@ func supervise(cmd *exec.Cmd) {
 	_ = cmd.Wait() //nolint:errcheck // nothing waits on this answer; the read already withheld its value.
 }
 
+// untilAlone is killUntilAlone, as the read calls it before the reap; a test makes
+// it give up, to prove the supervisor then owns op.
+var untilAlone = killUntilAlone
+
 // errUnreaped is an op the reap did not see end.
 var errUnreaped = errors.New("onepassword: op did not end once it was killed")
 
-// reap waits for op, at most until deadline. One it does not see end is left to the
-// reaper it started, which is the only waiter op then has.
-func reap(cmd *exec.Cmd, deadline time.Time) error {
+// reap waits for op, at most until deadline, answering whether it was reaped at all
+// and how it exited. One it does not see end is left to the reaper it started, which
+// is the only waiter op then has.
+func reap(cmd *exec.Cmd, deadline time.Time) (bool, error) {
 	done := make(chan error, 1)
 
 	go func() { done <- cmd.Wait() }()
@@ -434,9 +441,9 @@ func reap(cmd *exec.Cmd, deadline time.Time) error {
 
 	select {
 	case err := <-done:
-		return err
+		return true, err
 	case <-timer.C:
-		return errUnreaped
+		return false, errUnreaped
 	}
 }
 

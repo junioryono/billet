@@ -12,9 +12,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -365,6 +368,94 @@ func TestWhatOpLeftBehindEndsWithIt(t *testing.T) {
 	}
 
 	gone(t, childPid(t, dir))
+}
+
+// waitForPid reads the pid op wrote to path, waiting for it to be written.
+func waitForPid(t *testing.T, path string) int {
+	t.Helper()
+
+	deadline := time.Now().Add(10 * time.Second)
+
+	for {
+		if b, err := os.ReadFile(path); err == nil && strings.HasSuffix(string(b), "\n") {
+			pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			return pid
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("op never wrote its pid to %s", path)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// OP LEADS A SESSION AND A GROUP OF ITS OWN: it cannot move itself into another group
+// of billet's session, out of the group kill's reach.
+func TestOpLeadsASessionOfItsOwn(t *testing.T) {
+	path, dir := fakeOp(t, `echo $$ > '$DIR/pid'; /bin/sleep 1; printf value`)
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
+		done <- err
+	}()
+
+	pid := waitForPid(t, dir+"/pid")
+
+	sid, sidErr := unix.Getsid(pid)
+	pgid, pgidErr := unix.Getpgid(pid)
+
+	if err := <-done; err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+
+	if sidErr != nil || pgidErr != nil || sid != pid || pgid != pid {
+		t.Errorf("op %d is in session %d (%v) and group %d (%v), want its own of both", pid, sid, sidErr, pgid,
+			pgidErr)
+	}
+}
+
+// A READ THAT GIVES UP ON OP'S GROUP LEAVES OP TO A SUPERVISOR, which reaps it once
+// it is alone: the read answers nothing, and op is never left unreaped.
+func TestAGroupTheReadGivesUpOnIsLeftToASupervisor(t *testing.T) {
+	path, dir := fakeOp(t, `echo $$ > '$DIR/pid'; printf value`)
+
+	var calls atomic.Int32
+
+	was := untilAlone
+	untilAlone = func(pgid int, deadline time.Time) bool {
+		if calls.Add(1) == 1 {
+			return false
+		}
+
+		return was(pgid, deadline)
+	}
+
+	t.Cleanup(func() { untilAlone = was })
+
+	got, err := Runner{Path: path, Max: 64}.Read(t.Context(), tok(t), field)
+	if !errors.Is(err, ErrUnread) || got != nil {
+		t.Fatalf("a read that gave up on op's group: %q, %v; want ErrUnread", got, err)
+	}
+
+	// REAPED, not merely killed: a zombie still answers a signal that sends nothing,
+	// and only its reap makes it ESRCH.
+	pid := waitForPid(t, dir+"/pid")
+	deadline := time.Now().Add(10 * time.Second)
+
+	for !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
+		if time.Now().After(deadline) {
+			t.Fatalf("op %d was never reaped after the read gave up on it", pid)
+		}
+
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // A HOME REPLACED WHILE OP RAN IS NOT THE ONE BILLET MADE: it is left where it is,
