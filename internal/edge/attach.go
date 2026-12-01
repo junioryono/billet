@@ -163,8 +163,9 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 	att, refused := s.opts.Attach.Open(r.Context(), grant, id)
 	if refused != nil {
 		// A GRANT THAT ENDED WHILE THE TERMINAL OPENED is why it was refused, whatever the
-		// open that it cancelled answered.
-		if !grant.Holds() {
+		// open that it cancelled answered, and so is the proxy's token the request came
+		// through.
+		if authorisationEnded(r, grant) {
 			api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated, "the authorisation ended; sign in again")
 
 			return
@@ -179,7 +180,7 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 	// ASKED AGAIN AT THE HANDOVER: a grant or a binding that ended while the terminal
 	// opened refuses here, before the upgrade, and the stream opened for it is closed.
 	switch {
-	case !grant.Holds():
+	case authorisationEnded(r, grant):
 		att.Abort()
 
 		api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated, "the authorisation ended; sign in again")
@@ -196,7 +197,7 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 		})
 
 		switch {
-		case !grant.Holds():
+		case authorisationEnded(r, grant):
 			api.WriteError(w, http.StatusUnauthorized, api.CodeUnauthenticated, "the authorisation ended; sign in again")
 		case refused != nil:
 			api.WriteError(w, refused.Status, refused.Code, refused.Message)
@@ -398,6 +399,13 @@ func (s *Server) relayAttach(req context.Context, conn *websocket.Conn, g *webau
 				return
 			}
 
+			// NOTHING MORE OF THE CLIENT'S REACHES THE GUEST once the authority, the
+			// binding or the edge has ended or a recheck refused; the connection itself
+			// stays for the close that says why.
+			if s.forwardingEnded(authority, g, att, &end) {
+				return
+			}
+
 			if _, err := att.Stream.Write(msg); err != nil {
 				return
 			}
@@ -527,6 +535,13 @@ func (s *Server) closeWait() time.Duration {
 	}
 
 	return websocket.CloseWait()
+}
+
+// authorisationEnded says the request's authorisation ended: its grant, or the proxy's
+// token it came through, which ends the request's context with errProxyTokenOver while the
+// session's grant goes on.
+func authorisationEnded(r *http.Request, g *webauth.Grant) bool {
+	return !g.Holds() || errors.Is(context.Cause(r.Context()), errProxyTokenOver)
 }
 
 // forwardingEnded says nothing more of the guest's may reach the client: the grant, the

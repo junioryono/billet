@@ -32,6 +32,8 @@ type fakeAttach struct {
 	// runs as a recheck is asked.
 	endAtOpen bool
 	onRecheck func()
+	// onOpen, when set, runs as a terminal opens.
+	onOpen func()
 	// lostAfterExit, when set, opens a terminal whose relay refuses the client's input as
 	// lost, and gives up the guest's Exit it already holds only once release is closed.
 	lostAfterExit bool
@@ -53,6 +55,10 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 	}
 
 	f.opened++
+
+	if f.onOpen != nil {
+		f.onOpen()
+	}
 
 	if f.lostAfterExit {
 		lost := &lostAfterExit{release: f.release, closed: make(chan struct{})}
@@ -1033,5 +1039,42 @@ func TestATerminalEndsWithItsProxysToken(t *testing.T) {
 		}
 	case <-time.After(20 * time.Second):
 		t.Fatal("a terminal outlived its proxy's token")
+	}
+}
+
+// A PROXY'S TOKEN THAT EXPIRES WHILE THE TERMINAL OPENS REFUSES IT BEFORE THE UPGRADE: the
+// session's grant goes on, but the request's authorisation ended, so the handover answers
+// 401 and the stream opened for it is aborted.
+func TestAProxysTokenThatExpiresAsATerminalOpensRefusesIt(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 5*time.Minute)
+
+	expire := make(chan context.CancelCauseFunc, 1)
+
+	ar.server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancelCause(r.Context())
+		defer cancel(nil)
+
+		expire <- cancel
+
+		ar.h.ServeHTTP(w, r.WithContext(ctx))
+	})
+
+	ar.source.mu.Lock()
+	ar.source.onOpen = func() { (<-expire)(errProxyTokenOver) }
+	ar.source.mu.Unlock()
+
+	_, resp, err := ar.dial(nil) //nolint:bodyclose // attachRefusal closes a refusal's body
+	if err == nil {
+		t.Fatal("a terminal whose proxy token expired as it opened was upgraded")
+	}
+
+	if status, _ := attachRefusal(t, resp); status != http.StatusUnauthorized {
+		t.Errorf("a terminal whose proxy token expired as it opened was refused %d, want 401", status)
+	}
+
+	if opened, _ := ar.source.counts(); opened != 1 || ar.source.abortedCount() != 1 {
+		t.Errorf("%d terminals opened, %d aborted, want one of each", opened, ar.source.abortedCount())
 	}
 }
