@@ -72,7 +72,10 @@ if ! list=$(mktemp "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
 	cannot_tell "could not make a temporary file"
 fi
 sorted=$list.sorted
-if ! work=$(mktemp -d "${TMPDIR:-/tmp}/verify-changed.XXXXXX"); then
+# ABSOLUTE, because billetlint is built from inside tools/lint: a relative TMPDIR
+# would put the binary in the checkout, where the trap below never looks.
+if ! work=$(mktemp -d "${TMPDIR:-/tmp}/verify-changed.XXXXXX") ||
+	! work=$(CDPATH='' cd -- "$work" && pwd -P); then
 	rm -f "$list"
 	cannot_tell "could not make a temporary directory"
 fi

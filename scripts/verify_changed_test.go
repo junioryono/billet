@@ -297,10 +297,16 @@ func TestVerifyChecksTheChangedPackagesAndNothingElse(t *testing.T) {
 	t.Run("billetlint that does not build fails the run, and the rest still runs", func(t *testing.T) {
 		t.Parallel()
 
+		// THE BROKEN ANALYZER IS IN THE BASE, so tools/lint is no changed module
+		// and its own build, vet and test never run: billetlint's build is the one
+		// step here that can fail.
 		dir, bin := verifyFixture(t)
+		hookWrite(t, dir, "tools/lint/cmd/billetlint/broken.go", "package main\n\nfunc broken() { undefined() }\n")
+		hookGit(t, dir, "add", ".")
+		hookGit(t, dir, "commit", "-q", "-m", "a broken analyzer")
+		hookGit(t, dir, "update-ref", "refs/remotes/origin/main", "HEAD")
 		hookWrite(t, dir, "e/e.go", "package e\n\nfunc E() int { return 2 }\n")
 		hookWrite(t, dir, "docs/index.rst", "Fixture\n=======\n\nMore.\n")
-		hookWrite(t, dir, "tools/lint/cmd/billetlint/broken.go", "package main\n\nfunc broken() { undefined() }\n")
 
 		code, out := runVerify(t, dir, bin)
 		wantVerify(t, out, code, 1, "FAILED: billetlint (could not build tools/lint)", "fixture docs built")
