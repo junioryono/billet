@@ -43,6 +43,7 @@ adr-035-control-plane-api
 adr-036-sign-in
 adr-037-docker-tier-runs-the-guest-image
 adr-038-ssh-attach
+adr-040-browser-engine
 ```
 
 | Record | Decides |
@@ -85,3 +86,4 @@ adr-038-ssh-attach
 | [ADR-036](adr-036-sign-in.md) | why a person signs in with a sign-in GitHub App of the deployment's own rather than the runner App or an OAuth App, why sessions are kept as hashes and the person's GitHub token only in memory, how a revocation ends what a session authorised, and how a configured issuer is trusted |
 | [ADR-037](adr-037-docker-tier-runs-the-guest-image.md) | why a Docker node makes its runner container from billet's signed guest image itself rather than billet publishing one, why it carries the whole toolset under the name a Firecracker tier uses, why `@verified` resolves by image id and never pulls, and why what a deployment accepts is completed in a container and flattened |
 | [ADR-038](adr-038-ssh-attach.md) | why the user who triggered a job reaches its VM over SSH with a key their GitHub account lists, through a gateway on the controller and the stream the node dials back; who may, read from GitHub's record of the run attempt the job ran in and their write access now; and why the gateway is an end of the terminal's frames |
+| [ADR-040](adr-040-browser-engine.md) | why every browser feature runs one engine in the guest, reached over four vsock ports and started only on a fork made unique; why its identity is applied by Chrome's own switches and verified from a page, never emulated, headful on Xvfb so the user agent is Chrome's own; why CDP is Chrome's own port behind the engine's proxy; and why a profile is packed by allowlist under a policy that stores no password or autofill entry |

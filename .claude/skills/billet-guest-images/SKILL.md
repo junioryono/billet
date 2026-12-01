@@ -23,6 +23,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The build legs check out the release the stable channel names, never `main`.**
 - **The agent trusts a registry mirror's authority for that mirror alone (#543).**
 - **The guest carries billet itself, for the build caches (#226).**
+- **The browser engine's unit is in every image, wanted by nothing, and its Chrome is the licensed component (#1021, ADR-040).**
 
 ### The kernel and the gates: [references/kernel-and-gates.md](references/kernel-and-gates.md)
 
