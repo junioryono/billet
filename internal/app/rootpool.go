@@ -37,7 +37,7 @@ func nodeProvider(ctx context.Context, cfg *config.Config, deployment string) (p
 			"images in the site's cluster")
 	}
 
-	store, err := ceph.New(*cfg.Node.Ceph)
+	store, err := ceph.New(*cfg.Node.Ceph, WorkspaceVolumeLock(cfg)...)
 	if err != nil {
 		return nil, err
 	}

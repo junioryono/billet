@@ -57,6 +57,10 @@ func (p *Plane) WorkspaceTargetOf(name string) (WorkspaceTarget, bool) {
 type WorkspaceDispatch struct {
 	Incarnation string
 	Provider    config.ProviderKind
+	// MinWire is the lowest wire a process taking the command must speak, above
+	// VersionWorkspaces: what the command asks of the process, where its body cannot
+	// say (a workspace's teardown, whose checkout an older process would not let go of).
+	MinWire int
 }
 
 // WorkspaceCommand asks one host a workspace or golden command and waits for its
@@ -71,6 +75,25 @@ func (p *Plane) WorkspaceCommand(
 ) (nodeapi.CommandResult, string, error) {
 	if !nodeapi.IsWorkspaceCommand(kind) {
 		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: %s is not a workspace command", kind)
+	}
+
+	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938), refused before anything is
+	// queued, as the node refuses it when it is taken.
+	if len(body.Deliveries) > 0 {
+		// ANSWERED, NOT AN ERROR: nothing acted on it, which the controller records as a
+		// start not attempted rather than leave the compute launching for ever.
+		return nodeapi.CommandResult{
+			Error: fmt.Sprintf("nodeplane: a %s delivers %d things to a workspace, and nothing is delivered until "+
+				"a fork is made unique before it runs (#938)", kind, len(body.Deliveries)),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
+	}
+
+	// A WORKSPACE'S VMM IS NEVER STARTED WITHOUT ITS NETWORK: refused here, before
+	// anything is queued, as a command nothing acted on.
+	if nodeapi.LaunchesWorkspace(kind) && body.Network == nil {
+		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: a %s names the workspace's network, and this "+
+			"one names none", kind)
 	}
 
 	id, err := commandID()
@@ -97,6 +120,16 @@ func (p *Plane) WorkspaceCommand(
 		minWire:             nodeapi.VersionWorkspaces,
 		expectedIncarnation: fence.Incarnation,
 		expectedProvider:    fence.Provider,
+	}
+
+	// AND ONLY TO A PROCESS THAT READS IT: an older one would start the workspace
+	// without its list (VersionWorkspaceNetwork).
+	if body.Network != nil {
+		pend.minWire = nodeapi.VersionWorkspaceNetwork
+	}
+
+	if fence.MinWire > pend.minWire {
+		pend.minWire = fence.MinWire
 	}
 
 	res, err := p.dispatch(ctx, n, pend)

@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -138,6 +139,37 @@ func TestAnExpiredTokenIsNeverHandedToGit(t *testing.T) {
 	stdout, _, err = runHelper(t, "", "--metadata-url", url, "--format", "token")
 	if err == nil || stdout != "" {
 		t.Errorf("an expired token printed bare: %q, %v", stdout, err)
+	}
+}
+
+// A GUEST GIVEN NO TOKEN (a workspace before #1001) TELLS GIT TO QUIT, so neither
+// another helper nor the terminal answers for the repository, and prints no bare token.
+// A metadata service that could not be asked is not "no token": it tells git nothing.
+func TestAGuestGivenNoTokenRefusesRatherThanPassesOn(t *testing.T) {
+	t.Parallel()
+
+	url := metadataServing(t, map[string]string{})
+
+	stdout, _, err := runHelper(t, "protocol=https\nhost=github.com\npath=acme/widgets.git\n", "--metadata-url",
+		url, "get")
+	if !errors.Is(err, errNoRepositoryToken) || stdout != "quit=1\n" {
+		t.Errorf("get with no token: %q, %v; want quit=1 and errNoRepositoryToken", stdout, err)
+	}
+
+	stdout, _, err = runHelper(t, "", "--metadata-url", url, "--format", "token")
+	if !errors.Is(err, errNoRepositoryToken) || stdout != "" {
+		t.Errorf("a bare token with none: %q, %v; want nothing and errNoRepositoryToken", stdout, err)
+	}
+
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(broken.Close)
+
+	stdout, _, err = runHelper(t, "protocol=https\nhost=github.com\npath=acme/widgets.git\n", "--metadata-url",
+		broken.URL, "get")
+	if err == nil || errors.Is(err, errNoRepositoryToken) || stdout != "" {
+		t.Errorf("get from a service that could not answer: %q, %v; want an error and nothing", stdout, err)
 	}
 }
 

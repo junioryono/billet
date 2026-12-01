@@ -169,3 +169,20 @@ The test captures a golden build at its hold, then restores a fork of it with a 
 **What it means for the relay.** A snapshot resets an established vsock connection, as the 2026-10-16 sample found. But the host's side learns of it only when it next writes, not by reading. A terminal a person types into therefore ends on the next keystroke, and the client reconnects (attach's close code 4502). A session nobody types into stays open on the host until its stream is closed some other way: its grant ending, the workspace moving to another compute, or the person leaving. A suspension that runs (#514) destroys the VMM, which closes the host's side outright.
 
 **What this does not establish.** The snapshot was taken of a fork running a job's agent, not of a workspace behind #514's suspension barrier. A preview's TCP connection through the workspace's namespace was not snapshotted.
+
+## A workspace's checkout swapped into a restored fork, 2026-11-30
+
+ADR-017 made the guest mounting a workspace's checkout after a restore conditional on a dated probe of the drive swap. Measured for #976 on the same node (`ubuntu-01`, Firecracker v1.16.1, host kernel 7.0.0-38, guest kernel 6.1.155, Ceph 20.2.0), with a session clone of `ubuntu-2404-x64@g20261117014811` carrying #976's guest billet and an agent that took its workspace branch for every guest, so a job's fork exercised it. Every image, volume, snapshot and jail was named for the session and removed afterwards.
+
+**The swap:**
+- A golden build, its every cache slot a zero-length placeholder, held and was captured; a fork restored from it was released in 424 to 486 ms.
+- Cache slot 0 of the fork was replaced with a freshly created 1 GiB RBD image mapped on the host (`AttachVolume`, 1 ms), and about 2 s after the restore the volume's size was merged into the fork's metadata.
+- The guest kernel announced the new capacity with no rescan: `virtio_blk virtio1: [vdb] new size: 2097152 512-byte logical blocks (1.07 GB/1.00 GiB)` and `vdb: detected capacity change from 0 to 2097152`. The other slots stayed at 0.
+- The agent formatted it and mounted it at `/workspace`; the guest's kernel logged the mount about 1.2 s after the capacity change.
+- The detach took 91 to 109 ms. On the host, `blkid -p` then read the agent's filesystem (`LABEL="billet-checkout"`, ext4, 262,144 blocks of 4 KiB, mount count 1), and `rbd du` 72 MiB used of 1 GiB.
+
+Three runs, the same each time.
+
+**Two traps for whoever measures this next.** The VMM's writes sit in the host's page cache of the RBD device until the detach writes them back, so the volume read from the host before the detach shows nothing of the guest's. And krbd refused `dd iflag=direct bs=4096` on the device with EINVAL, so `blkid` after the detach is the read to trust.
+
+**What this does not establish.** One restore of one fresh volume: a volume carried across a detach and attached to a second VMM, and cached reads and writes across that, are still to measure, with #514's suspend and resume, which are what move a checkout from one VMM to another.
