@@ -11,8 +11,11 @@
 -- was handed to a host (written where a compute becomes launching). A start a later
 -- attempt answered unattempted clears the compute's launched_at, but an earlier attempt
 -- whose answer was lost may have claimed the checkout, so only this row, which nothing
--- clears, proves that nothing was ever dispatched. Every workspace that exists before
--- this migration is recorded dispatched, since nothing tells which were.
+-- clears, proves that nothing was ever dispatched. store_checked says the start went
+-- only to a node that claims a checkout in the store its start names (wire 62), so the
+-- checkout is in the store the ledger records; zero is a start that may have claimed it
+-- elsewhere, which a store's loss never settles. Every workspace that exists before
+-- this migration is recorded dispatched and unchecked, since nothing tells which were.
 --
 -- lost_workspace_stores is an operator's acknowledgement that a store is gone for good,
 -- with who, when and why: a log, not a flag. A registration naming the store ends its
@@ -25,7 +28,8 @@
 -- +billet:statement
 CREATE TABLE workspace_dispatches (
     workspace_id TEXT PRIMARY KEY NOT NULL,
-    first_at TEXT NOT NULL
+    first_at TEXT NOT NULL,
+    store_checked INTEGER NOT NULL DEFAULT 0 CHECK (store_checked IN (0, 1))
 ) STRICT
 -- +billet:end
 

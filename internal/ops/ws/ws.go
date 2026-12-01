@@ -329,6 +329,12 @@ func (c *client) await(ctx context.Context, id string, want workspace.State, tim
 		switch {
 		case state == want:
 			return ws, nil
+		case ws.State == workspace.StoreLostState && want == workspace.StateDestroyed:
+			// REMOVED WITHOUT ITS DISCARD, its store acknowledged lost (#1085): the removal
+			// is over, and is shown as what it is, never as destroyed.
+			return ws, nil
+		case ws.State == workspace.StoreLostState:
+			return ws, fmt.Errorf("workspace %s is %s (%s), not %s", id, ws.State, ws.Storage, want)
 		case state == workspace.StateNeedsRecovery:
 			return ws, fmt.Errorf("workspace %s needs recovery (%s); an operator recovers it", id, dash(ws.Recovery))
 		case state.Terminal():

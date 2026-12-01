@@ -4,7 +4,8 @@
 -- +billet:statement
 CREATE TABLE workspace_dispatches (
     workspace_id text PRIMARY KEY NOT NULL,
-    first_at text NOT NULL
+    first_at text NOT NULL,
+    store_checked bigint NOT NULL DEFAULT 0 CHECK (store_checked IN (0, 1))
 );
 -- +billet:end
 

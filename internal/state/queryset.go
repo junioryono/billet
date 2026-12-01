@@ -312,11 +312,11 @@ type ReadOps interface {
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
 	// How a destroyed workspace's storage was settled (migration 96, #1085).
-	CountWorkspaceDispatches(ctx context.Context, workspaceID string) (int64, error)
+	ReadWorkspaceDispatch(ctx context.Context, workspaceID string) (ledgerdb.ReadWorkspaceDispatchRow, error)
 	ReadWorkspaceDestroyProof(ctx context.Context, workspaceID string) (ledgerdb.ReadWorkspaceDestroyProofRow, error)
 	ListWorkspaceComputeStores(ctx context.Context, workspaceID string) ([]string, error)
 	ReadOpenLostWorkspaceStore(ctx context.Context, storeID string) (ledgerdb.ReadOpenLostWorkspaceStoreRow, error)
-	CountNodesRegisteringStore(ctx context.Context, storeID string) (int64, error)
+	CountStoreMembers(ctx context.Context, storeID string) (int64, error)
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)

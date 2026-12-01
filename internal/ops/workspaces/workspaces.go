@@ -160,12 +160,12 @@ func printWorkspace(out io.Writer, ws workspace.Workspace, computes []workspace.
 		fmt.Fprintln(out, "\nCompute leases:")
 
 		w := tabwriter.NewWriter(out, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(w, "  COMPUTE\tNODE\tVCPU\tMEMORY\tPHASE\tPROOF\tCREATED")
+		fmt.Fprintln(w, "  COMPUTE\tNODE\tSTORE\tVCPU\tMEMORY\tPHASE\tPROOF\tCREATED")
 
 		for idx := range computes {
 			c := &computes[idx]
-			fmt.Fprintf(w, "  %s\t%s\t%d\t%s\t%s\t%s\t%s\n", c.ID, c.Node, c.VCPU, c.Memory, c.Phase,
-				dash(string(c.GoneProof)), c.CreatedAt)
+			fmt.Fprintf(w, "  %s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n", c.ID, c.Node, dash(c.StoreID), c.VCPU, c.Memory,
+				c.Phase, dash(string(c.GoneProof)), c.CreatedAt)
 		}
 
 		_ = w.Flush()

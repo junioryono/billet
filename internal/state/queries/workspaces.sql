@@ -263,14 +263,17 @@ SELECT decommissioned_at FROM nodes WHERE name = @name;
 
 -- name: RecordWorkspaceDispatch :exec
 -- That a start of a workspace's VMM was handed to a host, recorded once and never
--- cleared (migration 96): only its absence proves no checkout was ever claimed.
-INSERT INTO workspace_dispatches (workspace_id, first_at)
-VALUES (@workspace_id, @first_at)
+-- cleared (migration 96): only its absence proves no checkout was ever claimed. A start
+-- is handed over only at the store's wire, so it is store-checked; an earlier row,
+-- unchecked, is kept.
+INSERT INTO workspace_dispatches (workspace_id, first_at, store_checked)
+VALUES (@workspace_id, @first_at, 1)
 ON CONFLICT (workspace_id) DO NOTHING;
 
--- name: CountWorkspaceDispatches :one
--- Whether a start of a workspace's VMM was ever handed to a host.
-SELECT CAST(COUNT(*) AS BIGINT) FROM workspace_dispatches WHERE workspace_id = @workspace_id;
+-- name: ReadWorkspaceDispatch :one
+-- Whether a start of a workspace's VMM was ever handed to a host, and whether every
+-- one was store-checked.
+SELECT first_at, store_checked FROM workspace_dispatches WHERE workspace_id = @workspace_id;
 
 -- name: InsertWorkspaceDestroyProof :exec
 -- The proof a workspace's destroy was settled on, written in the transaction that ends
@@ -304,7 +307,11 @@ SELECT id, store_id, reason, acknowledged_by, acknowledged_at FROM lost_workspac
 UPDATE lost_workspace_stores SET ended_at = @ended_at, ended_by = @ended_by
  WHERE store_id = @store_id AND ended_at = '';
 
--- name: CountNodesRegisteringStore :one
--- How many hosts not decommissioned say they are on a store, live or not, drained or
--- not.
-SELECT CAST(COUNT(*) AS BIGINT) FROM nodes WHERE golden_store = @store_id AND decommissioned_at = '';
+-- name: CountStoreMembers :one
+-- How many hosts not decommissioned, live or not, drained or not, are on a store: one
+-- that says so, or one a workspace's VMM was ever placed on there, whatever it says now
+-- (a failed probe of its store registers none).
+SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
+ WHERE n.decommissioned_at = ''
+   AND (n.golden_store = @store_id
+        OR EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = @store_id));

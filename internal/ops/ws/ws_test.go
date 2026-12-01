@@ -29,6 +29,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/webauth"
 	"github.com/junioryono/billet/internal/websocket"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // fakeEdge is the control plane's edge as the command reaches it: its
@@ -91,6 +92,9 @@ type fakeEdge struct {
 	revokeBlank    bool
 	padRead        bool
 	reads, creates int
+	// readState and readStorage, when set, are what a read answers a workspace's state
+	// and storage with.
+	readState, readStorage string
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
 	deviceStatus int
@@ -211,6 +215,7 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		}
 		e.mu.Lock()
 		id, poll, pad := e.answerID, e.pollID, e.padRead
+		readState, readStorage := e.readState, e.readStorage
 		e.reads++
 		e.mu.Unlock()
 		if pad {
@@ -229,7 +234,18 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		case id == "":
 			id = r.PathValue("id")
 		}
-		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state})
+		if readState != "" {
+			state = readState
+		}
+		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state,
+			Storage: readStorage})
+	})
+	mux.HandleFunc("DELETE /api/v1/workspaces/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: r.PathValue("id"), Name: "feature-one",
+			State: "destroying", Request: "destroy"})
 	})
 	mux.HandleFunc("POST /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -2540,5 +2556,27 @@ func TestARefusalThatTheWorkspaceStoppedIsAMove(t *testing.T) {
 		if got := endedBy(tc.err) == websocket.CloseMoved; got != tc.moved {
 			t.Errorf("an attach ended by %v reads as a move: %v, want %v", tc.err, got, tc.moved)
 		}
+	}
+}
+
+// A REMOVAL THAT ENDED ON ITS STORE'S LOSS IS OVER, AND SHOWN AS WHAT IT IS (#1085): a
+// wait for it to be destroyed ends at store_lost and prints why, never destroyed.
+func TestARemovalEndedOnALostStoreIsShownAsWhatItIs(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.readState, e.readStorage = workspace.StoreLostState, "discard not performed: store acknowledged lost"
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Run(t.Context(), env, []string{"rm", strings.Repeat("1", 32), "--wait", "--timeout", "5s"})
+	if err != nil || !strings.Contains(out.String(), "store_lost") ||
+		!strings.Contains(out.String(), "discard not performed: store acknowledged lost") ||
+		strings.Contains(out.String(), "destroyed") {
+		t.Errorf("a removal that ended on a lost store: %v, %q", err, out.String())
 	}
 }

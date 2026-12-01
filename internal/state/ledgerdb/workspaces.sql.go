@@ -91,19 +91,6 @@ func (q *Queries) CountChargedComputesOfWorkspace(ctx context.Context, workspace
 	return column_1, err
 }
 
-const countNodesRegisteringStore = `-- name: CountNodesRegisteringStore :one
-SELECT CAST(COUNT(*) AS BIGINT) FROM nodes WHERE golden_store = $1 AND decommissioned_at = ''
-`
-
-// How many hosts not decommissioned say they are on a store, live or not, drained or
-// not.
-func (q *Queries) CountNodesRegisteringStore(ctx context.Context, storeID string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countNodesRegisteringStore, storeID)
-	var column_1 int64
-	err := row.Scan(&column_1)
-	return column_1, err
-}
-
 const countOpenWorkspacesOfOwner = `-- name: CountOpenWorkspacesOfOwner :one
 SELECT CAST(COUNT(*) AS BIGINT) FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
@@ -135,13 +122,18 @@ func (q *Queries) CountOpenWorkspacesOfOwner(ctx context.Context, arg CountOpenW
 	return column_1, err
 }
 
-const countWorkspaceDispatches = `-- name: CountWorkspaceDispatches :one
-SELECT CAST(COUNT(*) AS BIGINT) FROM workspace_dispatches WHERE workspace_id = $1
+const countStoreMembers = `-- name: CountStoreMembers :one
+SELECT CAST(COUNT(*) AS BIGINT) FROM nodes n
+ WHERE n.decommissioned_at = ''
+   AND (n.golden_store = $1
+        OR EXISTS (SELECT 1 FROM workspace_computes c WHERE c.node = n.name AND c.store_id = $1))
 `
 
-// Whether a start of a workspace's VMM was ever handed to a host.
-func (q *Queries) CountWorkspaceDispatches(ctx context.Context, workspaceID string) (int64, error) {
-	row := q.db.QueryRowContext(ctx, countWorkspaceDispatches, workspaceID)
+// How many hosts not decommissioned, live or not, drained or not, are on a store: one
+// that says so, or one a workspace's VMM was ever placed on there, whatever it says now
+// (a failed probe of its store registers none).
+func (q *Queries) CountStoreMembers(ctx context.Context, storeID string) (int64, error) {
+	row := q.db.QueryRowContext(ctx, countStoreMembers, storeID)
 	var column_1 int64
 	err := row.Scan(&column_1)
 	return column_1, err
@@ -1178,6 +1170,24 @@ func (q *Queries) ReadWorkspaceDestroyProof(ctx context.Context, workspaceID str
 	return i, err
 }
 
+const readWorkspaceDispatch = `-- name: ReadWorkspaceDispatch :one
+SELECT first_at, store_checked FROM workspace_dispatches WHERE workspace_id = $1
+`
+
+type ReadWorkspaceDispatchRow struct {
+	FirstAt      string
+	StoreChecked int64
+}
+
+// Whether a start of a workspace's VMM was ever handed to a host, and whether every
+// one was store-checked.
+func (q *Queries) ReadWorkspaceDispatch(ctx context.Context, workspaceID string) (ReadWorkspaceDispatchRow, error) {
+	row := q.db.QueryRowContext(ctx, readWorkspaceDispatch, workspaceID)
+	var i ReadWorkspaceDispatchRow
+	err := row.Scan(&i.FirstAt, &i.StoreChecked)
+	return i, err
+}
+
 const readWorkspaceGeneration = `-- name: ReadWorkspaceGeneration :one
 SELECT id, workspace_id, source_compute, node, store_id, fingerprint, record_digest,
        state_digest, memory_digest, system_snap, volume_snap, state, claimed_by, created_at,
@@ -1282,8 +1292,8 @@ func (q *Queries) RecordWorkspaceActivity(ctx context.Context, arg RecordWorkspa
 }
 
 const recordWorkspaceDispatch = `-- name: RecordWorkspaceDispatch :exec
-INSERT INTO workspace_dispatches (workspace_id, first_at)
-VALUES ($1, $2)
+INSERT INTO workspace_dispatches (workspace_id, first_at, store_checked)
+VALUES ($1, $2, 1)
 ON CONFLICT (workspace_id) DO NOTHING
 `
 
@@ -1293,7 +1303,9 @@ type RecordWorkspaceDispatchParams struct {
 }
 
 // That a start of a workspace's VMM was handed to a host, recorded once and never
-// cleared (migration 96): only its absence proves no checkout was ever claimed.
+// cleared (migration 96): only its absence proves no checkout was ever claimed. A start
+// is handed over only at the store's wire, so it is store-checked; an earlier row,
+// unchecked, is kept.
 func (q *Queries) RecordWorkspaceDispatch(ctx context.Context, arg RecordWorkspaceDispatchParams) error {
 	_, err := q.db.ExecContext(ctx, recordWorkspaceDispatch, arg.WorkspaceID, arg.FirstAt)
 	return err

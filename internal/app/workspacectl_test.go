@@ -1190,10 +1190,11 @@ func passUntil(t *testing.T, ctl *workspacectl.Controller, n int, done func() bo
 	}
 }
 
-// A DESTROY IS SETTLED WITHOUT A DISCARD WHERE THE LEDGER PROVES THERE IS NONE TO MAKE OR
-// NONE CAN BE (#1085): a workspace no start of which was ever handed to a host has no
-// checkout, and one whose store an operator acknowledged lost ends store_lost, never
-// destroyed; neither asks any host for a discard.
+// A DESTROY IS SETTLED WITHOUT A DISCARD ONLY WHERE THE LEDGER PROVES THERE IS NONE TO
+// MAKE OR NONE CAN BE, AND NO HOST OF ITS STORE REMAINS TO MAKE IT (#1085): a workspace no
+// start of which was handed to a host is discarded by a host of its store while one is
+// there, and one whose store an operator acknowledged lost once its host was
+// decommissioned ends store_lost, never destroyed, without a discard.
 func TestADestroyIsSettledWithoutADiscardOnTheLedgersProof(t *testing.T) {
 	t.Parallel()
 
@@ -1201,7 +1202,8 @@ func TestADestroyIsSettledWithoutADiscardOnTheLedgersProof(t *testing.T) {
 	ctl, a, wire := controllerOver(t)
 	running := runningWorkspace(t, ctl, a)
 
-	// NEVER STARTED: created and destroyed before any pass handed its start over.
+	// NEVER STARTED, created and destroyed before any pass handed its start over, while
+	// its host is on its store: that host discards.
 	never, err := ctl.Create(ctx, workspacectl.CreateRequest{
 		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "never", GoldenID: running.GoldenID,
 		By: "test",
@@ -1224,17 +1226,18 @@ func TestADestroyIsSettledWithoutADiscardOnTheLedgersProof(t *testing.T) {
 
 	passUntil(t, ctl, 6, destroyed(never.ID))
 
-	if got, err := a.Workspace(ctx, never.ID); err != nil || got.DestroyProof != workspace.DestroyNeverDispatched {
-		t.Errorf("the never-started workspace is %s on %q (%v), want destroyed on never_dispatched", got.State,
+	if got, err := a.Workspace(ctx, never.ID); err != nil || got.DestroyProof != workspace.DestroyDiscarded {
+		t.Errorf("the never-started workspace is %s on %q (%v), want destroyed on its host's discard", got.State,
 			got.DestroyProof, err)
 	}
 
-	if n := wire.count(nodeapi.CommandWorkspaceDiscard); n != 0 {
-		t.Errorf("a discard was asked %d times for a workspace that never had a checkout", n)
+	discards := wire.count(nodeapi.CommandWorkspaceDiscard)
+	if discards != 1 {
+		t.Errorf("a discard was asked %d times of the host of a never-started workspace's store, want once", discards)
 	}
 
-	// STORE LOST: the running one's compute stopped, its host now on another store, and
-	// its store acknowledged lost.
+	// STORE LOST: the running one's compute stopped, its host decommissioned, and its
+	// store acknowledged lost.
 	if err := ctl.Request(ctx, running.ID, workspace.RequestDestroy, "test"); err != nil {
 		t.Fatalf("request a destroy: %v", err)
 	}
@@ -1245,16 +1248,8 @@ func TestADestroyIsSettledWithoutADiscardOnTheLedgersProof(t *testing.T) {
 		return err == nil && c.Phase == workspace.PhaseGone
 	})
 
-	if n := wire.count(nodeapi.CommandWorkspaceDiscard); n != 0 {
-		t.Fatalf("a discard was asked %d times before the store was lost, want none yet", n)
-	}
-
-	if _, err := a.RegisterNode(ctx, alloc.NodeRegistration{
-		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.Version, WireVersion: nodeapi.Version,
-		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: "ceph:moved/pool",
-	}); err != nil {
-		t.Fatalf("RegisterNode: %v", err)
+	if _, err := a.Decommission(ctx, alloc.DecommissionRequest{Node: ctlNode, Actor: "ops", Force: true}); err != nil {
+		t.Fatalf("Decommission: %v", err)
 	}
 
 	if _, err := a.AcknowledgeLostStore(ctx, ctlStore, "operator ops", "the host burned"); err != nil {
@@ -1269,7 +1264,7 @@ func TestADestroyIsSettledWithoutADiscardOnTheLedgersProof(t *testing.T) {
 			got.DestroyProof, err)
 	}
 
-	if n := wire.count(nodeapi.CommandWorkspaceDiscard); n != 0 {
+	if n := wire.count(nodeapi.CommandWorkspaceDiscard) - discards; n != 0 {
 		t.Errorf("a discard was asked %d times of a store acknowledged lost", n)
 	}
 }

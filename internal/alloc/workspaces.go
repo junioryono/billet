@@ -359,7 +359,7 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 
 		if source.State != workspace.StateRunning || source.CurrentCompute == "" {
 			return fmt.Errorf("%w: workspace %s is %s, and only a running workspace has a checkout to fork",
-				ErrWorkspaceRefused, source.ID, source.State)
+				ErrWorkspaceRefused, source.ID, source.ShownState())
 		}
 
 		// THE FORK BELONGS TO THE SOURCE'S OWNER, BY THE IDS THE CALLER PROVED: a
@@ -487,7 +487,7 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 
 		if !allowed {
 			return fmt.Errorf("%w: workspace %s is %s, which does not take a %s request",
-				ErrWorkspaceRefused, ws.ID, ws.State, req)
+				ErrWorkspaceRefused, ws.ID, ws.ShownState(), req)
 		}
 
 		// A DESTROY OUTRANKS ANY OTHER REQUEST: deleting is always allowed, and an
@@ -1347,7 +1347,10 @@ func (a *Allocator) BeginDestroy(ctx context.Context, id string, epoch int64) er
 // records: discarded, which the caller saw a host of its store do; never dispatched,
 // which the ledger proves by no start of it ever handed to a host, no generation and no
 // fork; or its store acknowledged lost, by an acknowledgement no registration has ended
-// since, for every store its VMMs were placed on.
+// since, for the one store its VMMs were placed on, every start of it store-checked. A
+// proof without a discard is refused while any host not decommissioned is a member of
+// the store: that host can discard, and a ledger restored from before a start would
+// otherwise read as one that never had one.
 func (a *Allocator) FinishDestroy(ctx context.Context, id string, epoch int64, proof workspace.DestroyProof) error {
 	if !proof.Valid() {
 		return fmt.Errorf("%w: %q proves nothing about workspace %s's storage", ErrWorkspaceRefused, proof, id)
@@ -1404,30 +1407,51 @@ func settledTx(ctx context.Context, q state.WriteOps, id string, proof workspace
 		return "", fmt.Errorf("alloc: list the generations of %s: %w", id, err)
 	}
 
-	// A GENERATION IS A HOST'S FILES AND A FORK'S CHECKOUT A COPY MADE BEFORE ITS START:
-	// neither is settled by anything but a discard.
-	if len(gens) > 0 || ws.ForkedFrom != "" {
-		return "", fmt.Errorf("%w: workspace %s holds %d generations or is a fork, so only a discard settles it",
+	// A GENERATION IS A HOST'S FILES, settled by nothing but a discard.
+	if len(gens) > 0 {
+		return "", fmt.Errorf("%w: workspace %s holds %d generations, so only a discard settles it",
 			ErrWorkspaceRefused, id, len(gens))
-	}
-
-	if proof == workspace.DestroyNeverDispatched {
-		n, err := q.CountWorkspaceDispatches(ctx, id)
-		if err != nil {
-			return "", fmt.Errorf("alloc: read whether a start of %s was ever handed to a host: %w", id, err)
-		}
-
-		if n > 0 {
-			return "", fmt.Errorf("%w: a start of workspace %s was handed to a host, so a checkout of it may exist",
-				ErrWorkspaceRefused, id)
-		}
-
-		return "", nil
 	}
 
 	stores, err := q.ListWorkspaceComputeStores(ctx, id)
 	if err != nil {
 		return "", fmt.Errorf("alloc: list the stores workspace %s was placed on: %w", id, err)
+	}
+
+	// A HOST OF ITS STORE CAN DISCARD, and is asked to.
+	for _, store := range stores {
+		n, err := q.CountStoreMembers(ctx, store)
+		if err != nil {
+			return "", fmt.Errorf("alloc: count the hosts on store %s: %w", store, err)
+		}
+
+		if n > 0 {
+			return "", fmt.Errorf("%w: %d hosts not decommissioned are on store %s, so a discard settles workspace %s",
+				ErrWorkspaceRefused, n, store, id)
+		}
+	}
+
+	dispatch, err := q.ReadWorkspaceDispatch(ctx, id)
+	dispatched := err == nil
+
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", fmt.Errorf("alloc: read whether a start of %s was ever handed to a host: %w", id, err)
+	}
+
+	if proof == workspace.DestroyNeverDispatched {
+		// A FORK'S CHECKOUT IS A COPY MADE BEFORE ITS START.
+		if dispatched || ws.ForkedFrom != "" {
+			return "", fmt.Errorf("%w: a start of workspace %s was handed to a host, or it is a fork, so a checkout "+
+				"of it may exist", ErrWorkspaceRefused, id)
+		}
+
+		return "", nil
+	}
+
+	// A START NOT STORE-CHECKED MAY HAVE CLAIMED ITS CHECKOUT IN ANOTHER STORE.
+	if dispatched && dispatch.StoreChecked != 1 {
+		return "", fmt.Errorf("%w: a start of workspace %s was handed to a host that did not check its store, so "+
+			"its checkout may be in another", ErrWorkspaceRefused, id)
 	}
 
 	if len(stores) != 1 {
@@ -1473,13 +1497,13 @@ func (a *Allocator) AcknowledgeLostStore(ctx context.Context, store, by, reason 
 	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 
-		n, err := q.CountNodesRegisteringStore(ctx, store)
+		n, err := q.CountStoreMembers(ctx, store)
 		if err != nil {
 			return fmt.Errorf("alloc: count the hosts on store %s: %w", store, err)
 		}
 
 		if n > 0 {
-			return fmt.Errorf("%w: %d hosts not decommissioned still register store %s, so it is not lost",
+			return fmt.Errorf("%w: %d hosts not decommissioned are still on store %s, so it is not lost",
 				ErrWorkspaceRefused, n, store)
 		}
 
@@ -1531,20 +1555,24 @@ func (a *Allocator) StoreAcknowledgedLost(ctx context.Context, store string) (bo
 // WorkspaceDispatched reports whether a start of a VMM of workspace id was ever handed
 // to a host.
 func (a *Allocator) WorkspaceDispatched(ctx context.Context, id string) (bool, error) {
-	var n int64
+	var dispatched bool
 
 	err := a.db.View(ctx, func(tx querier) error {
-		var err error
+		_, err := state.ReadQueries(tx).ReadWorkspaceDispatch(ctx, id)
 
-		n, err = state.ReadQueries(tx).CountWorkspaceDispatches(ctx, id)
-		if err != nil {
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return nil
+		case err != nil:
 			return fmt.Errorf("alloc: read whether a start of %s was ever handed to a host: %w", id, err)
 		}
+
+		dispatched = true
 
 		return nil
 	})
 
-	return n > 0, err
+	return dispatched, err
 }
 
 // MarkViewReady records the snapshot a fork's view is, or invalidates the view.

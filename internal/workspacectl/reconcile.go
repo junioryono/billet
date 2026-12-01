@@ -259,6 +259,44 @@ func (c *Controller) storeNode(ctx context.Context, store string, runs bool, min
 	return "", false
 }
 
+// settleWithoutDiscard finishes a destroy on a proof that needs no discard, when the
+// ledger holds one, and answers whether it did; a refusal leaves it to the discard.
+func (c *Controller) settleWithoutDiscard(ctx context.Context, ws workspace.Workspace, store string) (bool, error) {
+	var proof workspace.DestroyProof
+
+	dispatched, err := c.alloc.WorkspaceDispatched(ctx, ws.ID)
+	if err != nil {
+		return false, err
+	}
+
+	switch {
+	case !dispatched && ws.ForkedFrom == "":
+		proof = workspace.DestroyNeverDispatched
+	case store != "":
+		lost, err := c.alloc.StoreAcknowledgedLost(ctx, store)
+		if err != nil || !lost {
+			return false, err
+		}
+
+		proof = workspace.DestroyStoreLost
+	default:
+		return false, nil
+	}
+
+	err = c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, proof)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, alloc.ErrWorkspaceRefused):
+		// A HOST OF ITS STORE REMAINS, or a start of it was not store-checked: the
+		// discard settles it.
+		return false, nil
+	}
+
+	return false, err
+}
+
 // nodeOnOtherStore says whether node, placeable now, registers a store other than
 // store; false with ok false when it is not placeable, which the discard's own check
 // answers for.
@@ -471,28 +509,13 @@ func (c *Controller) destroy(ctx context.Context, ws workspace.Workspace) error 
 	}
 
 	// SETTLED WITHOUT A DISCARD ONLY ON A PROOF THE LEDGER HOLDS (#1085), which
-	// FinishDestroy reads again in its own transaction: no start of it was ever handed to
-	// a host, so it has no checkout; or its store is acknowledged lost, and the discard is
-	// never performed. A generation or a fork is settled by a discard alone.
-	if len(gens) == 0 && ws.ForkedFrom == "" {
-		dispatched, err := c.alloc.WorkspaceDispatched(ctx, ws.ID)
-		if err != nil {
+	// FinishDestroy reads in its own transaction and refuses while a host of the store
+	// remains, which is then asked to discard: no start of it was ever handed to a host,
+	// so it has no checkout; or its store is acknowledged lost, and the discard is never
+	// performed. A generation is settled by a discard alone.
+	if len(gens) == 0 {
+		if settled, err := c.settleWithoutDiscard(ctx, ws, store); settled || err != nil {
 			return err
-		}
-
-		if !dispatched {
-			return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, workspace.DestroyNeverDispatched)
-		}
-
-		if store != "" {
-			lost, err := c.alloc.StoreAcknowledgedLost(ctx, store)
-			if err != nil {
-				return err
-			}
-
-			if lost {
-				return c.alloc.FinishDestroy(ctx, ws.ID, ws.Epoch, workspace.DestroyStoreLost)
-			}
 		}
 	}
 
