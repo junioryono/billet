@@ -427,9 +427,9 @@ func (a *Allocator) PlaceableContribution(ctx context.Context) (int, config.Byte
 			return fmt.Errorf("alloc: list placeable nodes: %w", err)
 		}
 
-		for _, row := range rows {
-			vcpu += int(row.TotalVcpu)
-			memory += config.ByteSize(row.TotalMemory)
+		for i := range rows {
+			vcpu += int(rows[i].TotalVcpu)
+			memory += config.ByteSize(rows[i].TotalMemory)
 			hosts++
 		}
 
