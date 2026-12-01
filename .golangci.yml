@@ -1662,6 +1662,18 @@ linters:
           - gosec
         text: G703
 
+      # A JAIL'S FILES ARE NAMED BY BILLET. resourcesOf reads billet-resources
+      # under node.firecracker.chroot_base, joined with the jailer's executable name
+      # and a provider.InstanceName billet generated for the lease, never a name
+      # from a request. gosec began reporting the os.ReadFile on main on 2026-12-01,
+      # with jail.go unchanged since #1068 (12:10Z) passed lint, once the package's
+      # call graph grew again; the same instability the cache files show above, so
+      # a nolint directive cannot hold it either. Excluded by file and rule.
+      - path: (^|/)internal/provider/firecracker/jail\.go$
+        linters:
+          - gosec
+        text: G703
+
       # THE SAME REACH, IN THE HOST FAMILY. reportNeedrestart stats fixed names
       # under the root `billet check` inspects (`/` in production, a test's
       # directory otherwise), and observeRetireAuthority stats the authority's
