@@ -405,7 +405,7 @@ func TestAnEventIsToldAsItIsRead(t *testing.T) {
 	f := newFakeChrome(t)
 
 	told := make(chan string, 4)
-	f.conn.tellOnRead(func(ev cdpEvent) { told <- ev.Method })
+	f.conn.tellOnRead(func(ev *cdpEvent) { told <- ev.Method })
 
 	f.write(t, `{"method":"Runtime.consoleAPICalled","params":{}}`)
 	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1"}}}`)

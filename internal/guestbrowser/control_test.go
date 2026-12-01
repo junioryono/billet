@@ -594,46 +594,65 @@ func TestReadReplyAcceptsWhatAGuestShouldSay(t *testing.T) {
 func TestAReplyIsHeldToItsMembersAndItsRequest(t *testing.T) {
 	t.Parallel()
 
-	for name, c := range map[string]struct {
-		line     string
-		refusals []Code
+	// EACH REQUEST'S OWN EXPECTATION, as Start, Status and Stop read their replies, each
+	// taking its own success: a case below is refused for what it breaks.
+	startExpect := expect{refusals: startRefusals, members: []string{"ok", "state", "product", "launch"}}
+	statusExpect := expect{refusals: statusRefusals, members: []string{"ok", "state"}, optional: []string{"launch"}}
+	stopExpect := expect{refusals: stopRefusals, members: []string{"ok", "state"}}
+
+	for _, c := range []struct {
+		good string
+		want expect
 	}{
-		"a refusal without ok":         {`{"error":"busy"}`, startRefusals},
-		"ok twice":                     {`{"ok":false,"ok":true,"state":"running","launch":"` + testLaunch + `"}`, startRefusals},
-		"a state twice":                {`{"ok":true,"state":"running","state":"idle"}`, statusRefusals},
-		"an unclean exit to a status":  {`{"ok":false,"error":"unclean_exit"}`, statusRefusals},
-		"not unique to a stop":         {`{"ok":false,"error":"not_unique"}`, stopRefusals},
-		"not an object":                {`["ok"]`, startRefusals},
-		"an identity mismatch to stop": {`{"ok":false,"error":"identity_mismatch","field":"cpus"}`, stopRefusals},
-		"ok in another case":           {`{"ok":false,"OK":true,"state":"running","launch":"` + testLaunch + `"}`, startRefusals},
-		"a member of no reply":         {`{"ok":true,"state":"idle","extra":1}`, statusRefusals},
-		"ok null":                      {`{"ok":null,"error":"busy"}`, startRefusals},
-		"ok a string":                  {`{"ok":"false","error":"busy"}`, startRefusals},
-		"an unclean exit to a stop that saves nothing": {`{"ok":false,"error":"unclean_exit"}`, stopRefusals},
-		"a pack refused to a stop that saves nothing":  {`{"ok":false,"error":"pack_invalid"}`, stopRefusals},
-		"a refusal with bytes after it":                {`{"ok":false,"error":"busy"}` + "\nmore", startRefusals},
-		"a refusal carrying a state":                   {`{"ok":false,"error":"busy","state":"running"}`, startRefusals},
-		"a refusal carrying a null state":              {`{"ok":false,"error":"busy","state":null}`, startRefusals},
-		"a refusal carrying a profile of none":         {`{"ok":false,"error":"busy","profile":0}`, startRefusals},
-		"a mismatch naming no field":                   {`{"ok":false,"error":"identity_mismatch"}`, startRefusals},
-		"a success carrying a field":                   {`{"ok":true,"state":"idle","field":"cpus"}`, statusRefusals},
-		"a success with a null state":                  {`{"ok":true,"state":null}`, statusRefusals},
-		"a profile that is a string":                   {`{"ok":true,"state":"idle","profile":"1"}`, statusRefusals},
-		"a refusal with a null field":                  {`{"ok":false,"error":"busy","field":null}`, startRefusals},
-		"a refusal with an empty field it cannot name": {`{"ok":false,"error":"busy","field":""}`, startRefusals},
-		"a status with a null launch":                  {`{"ok":true,"state":"idle","launch":null}`, statusRefusals},
+		{okStart, startExpect},
+		{`{"ok":true,"state":"idle"}`, statusExpect},
+		{`{"ok":true,"state":"idle"}`, stopExpect},
+	} {
+		if _, err := readReply(bufio.NewReader(strings.NewReader(c.good+"\n")), c.want); err != nil {
+			t.Fatalf("%s, a good reply, was refused: %v", c.good, err)
+		}
+	}
+
+	for name, c := range map[string]struct {
+		line string
+		want expect
+	}{
+		"a refusal without ok":         {`{"error":"busy"}`, startExpect},
+		"ok twice":                     {`{"ok":false,"ok":true,"state":"running","launch":"` + testLaunch + `"}`, startExpect},
+		"a state twice":                {`{"ok":true,"state":"running","state":"idle"}`, statusExpect},
+		"an unclean exit to a status":  {`{"ok":false,"error":"unclean_exit"}`, statusExpect},
+		"not unique to a stop":         {`{"ok":false,"error":"not_unique"}`, stopExpect},
+		"not an object":                {`["ok"]`, startExpect},
+		"an identity mismatch to stop": {`{"ok":false,"error":"identity_mismatch","field":"cpus"}`, stopExpect},
+		"ok in another case":           {`{"ok":false,"OK":true,"state":"running","launch":"` + testLaunch + `"}`, startExpect},
+		"a member of no reply":         {`{"ok":true,"state":"idle","extra":1}`, statusExpect},
+		"ok null":                      {`{"ok":null,"error":"busy"}`, startExpect},
+		"ok a string":                  {`{"ok":"false","error":"busy"}`, startExpect},
+		"an unclean exit to a stop that saves nothing": {`{"ok":false,"error":"unclean_exit"}`, stopExpect},
+		"a pack refused to a stop that saves nothing":  {`{"ok":false,"error":"pack_invalid"}`, stopExpect},
+		"a refusal with bytes after it":                {`{"ok":false,"error":"busy"}` + "\nmore", startExpect},
+		"a refusal carrying a state":                   {`{"ok":false,"error":"busy","state":"running"}`, startExpect},
+		"a refusal carrying a null state":              {`{"ok":false,"error":"busy","state":null}`, startExpect},
+		"a refusal carrying a profile of none":         {`{"ok":false,"error":"busy","profile":0}`, startExpect},
+		"a mismatch naming no field":                   {`{"ok":false,"error":"identity_mismatch"}`, startExpect},
+		"a success carrying a field":                   {`{"ok":true,"state":"idle","field":"cpus"}`, statusExpect},
+		"a success with a null state":                  {`{"ok":true,"state":null}`, statusExpect},
+		"a profile that is a string":                   {`{"ok":true,"state":"idle","profile":"1"}`, statusExpect},
+		"a refusal with a null field":                  {`{"ok":false,"error":"busy","field":null}`, startExpect},
+		"a refusal with an empty field it cannot name": {`{"ok":false,"error":"busy","field":""}`, startExpect},
+		"a status with a null launch":                  {`{"ok":true,"state":"idle","launch":null}`, statusExpect},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			_, err := readReply(bufio.NewReader(strings.NewReader(c.line+"\n")), expect{refusals: c.refusals})
+			_, err := readReply(bufio.NewReader(strings.NewReader(c.line+"\n")), c.want)
 			if !errors.Is(err, ErrUnknown) {
 				t.Errorf("readReply = %v, want ErrUnknown", err)
 			}
 		})
 	}
 
-	if _, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"busy"}`+"\n")), expect{refusals: stopRefusals}); !errors.Is(err, ErrBusy) {
+	if _, err := readReply(bufio.NewReader(strings.NewReader(`{"ok":false,"error":"busy"}`+"\n")), stopExpect); !errors.Is(err, ErrBusy) {
 		t.Errorf("a refusal its request can meet: %v, want ErrBusy", err)
 	}
 }
@@ -979,5 +998,40 @@ func TestAShortPackIsTheNodesOwn(t *testing.T) {
 
 	if string(f.pack) != "four" {
 		t.Errorf("the guest was given %q, want the whole pack", f.pack)
+	}
+}
+
+// A PACK OF NO BYTES IS REFUSED BY THE NODE ITSELF: the guest would take it for none and
+// answer a fresh profile as the saved one. Nothing is sent.
+func TestAPackOfNoBytesIsNeverSentAsARestore(t *testing.T) {
+	t.Parallel()
+
+	node, guest := net.Pipe()
+	defer node.Close()
+	defer guest.Close()
+
+	sent := make(chan int, 1)
+
+	go func() {
+		if err := guest.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			sent <- -1
+
+			return
+		}
+
+		n, err := guest.Read(make([]byte, 1))
+		if err != nil && !isTimeout(err) {
+			n = -1
+		}
+
+		sent <- n
+	}()
+
+	if _, err := Start(t.Context(), node, validIdentity(), strings.NewReader(""), 0); !errors.Is(err, ErrPackInvalid) {
+		t.Errorf("a restore of no bytes: %v, want ErrPackInvalid", err)
+	}
+
+	if n := <-sent; n != 0 {
+		t.Error("a restore of no bytes was sent to the guest")
 	}
 }

@@ -196,3 +196,18 @@ func processOwner(pid int) (uint32, error) {
 
 	return 0, errors.New("guestbrowser: a process's status names no uid")
 }
+
+// extendedAccess says f carries a POSIX access list, which may grant what its mode bits
+// deny; a file system without them has none.
+func extendedAccess(f *os.File) (bool, error) {
+	_, err := unix.Fgetxattr(int(f.Fd()), "system.posix_acl_access", nil)
+
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, unix.ENODATA), errors.Is(err, unix.ENOTSUP):
+		return false, nil
+	default:
+		return false, err
+	}
+}

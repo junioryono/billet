@@ -300,6 +300,21 @@ func TestAFontLinkIsDigestedByWhatItLeadsTo(t *testing.T) {
 		t.Error("a font changed behind its link left the digest as it was")
 	}
 
+	// A DIRECTORY THE TARGET IS REACHED THROUGH, closed to the account, is a font Chrome
+	// cannot load: the digest says so.
+	if err := os.Chmod(elsewhere, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	closed, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if closed == after {
+		t.Error("the directory a linked font is reached through was closed and the digest stayed as it was")
+	}
+
 	if err := os.Symlink(elsewhere, filepath.Join(fonts, "more")); err != nil {
 		t.Fatal(err)
 	}

@@ -143,15 +143,24 @@ func cdpHandler(src devtools) http.Handler {
 	})
 }
 
+// cdpRequestBound is how long a request may take to arrive, from its first byte to its
+// handler's hijack: longer than the dial and Chrome's answer it waits on, or a
+// slow Chrome would cancel an upgrade. A variable for its test alone.
+var cdpRequestBound = 3 * cdpHeaderBound
+
 // serveCDP proxies CDP on l until ctx ends, and closes l when it returns. A WebSocket
 // already proxied ends with its browser or its client.
 func serveCDP(ctx context.Context, l net.Listener, src devtools, _ *slog.Logger) error {
 	srv := &http.Server{
 		Handler:           cdpHandler(src),
 		ReadHeaderTimeout: cdpHeaderBound,
-		MaxHeaderBytes:    cdpHeaderBytes,
-		ErrorLog:          log.New(io.Discard, "", 0),
-		BaseContext:       func(net.Listener) context.Context { return ctx },
+		// THE WHOLE REQUEST IS BOUNDED, its body too, which Go reads on its own for a
+		// request it answers itself (an Expect it does not know): a slot is never held by
+		// a client that stalls there. A hijacked upgrade's deadline is cleared by Go.
+		ReadTimeout:    cdpRequestBound,
+		MaxHeaderBytes: cdpHeaderBytes,
+		ErrorLog:       log.New(io.Discard, "", 0),
+		BaseContext:    func(net.Listener) context.Context { return ctx },
 		// OPTIONS * TOO REACHES THE PROXY'S HANDLER, which refuses it with a bound on what
 		// is left of it: Go's own answer to it reads a body with none.
 		DisableGeneralOptionsHandler: true,

@@ -478,3 +478,41 @@ func TestOptionsReachesTheProxysOwnHandler(t *testing.T) {
 		t.Errorf("OPTIONS * was answered %d, want the proxy's own 405", code)
 	}
 }
+
+// A REQUEST GO ANSWERS ITSELF (an Expect it does not know) READS ITS BODY UNDER THE
+// PROXY'S BOUND: a client that stalls there loses its connection, never holds its slot.
+func TestARequestThatStallsInItsBodyIsEnded(t *testing.T) {
+	defer func(was time.Duration) { cdpRequestBound = was }(cdpRequestBound)
+
+	cdpRequestBound = 300 * time.Millisecond
+
+	l := listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+
+	go func() { served <- serveCDP(ctx, l, func() (endpoint, bool) { return endpoint{}, false }, quiet()) }()
+
+	defer func() {
+		cancel()
+		<-served
+	}()
+
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), l.Addr().Network(), l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	if _, err := io.WriteString(conn, "GET /json/version HTTP/1.1\r\nHost: x\r\nExpect: later\r\nContent-Length: 100\r\n\r\nsome"); err != nil {
+		t.Fatal(err)
+	}
+
+	// THE CONNECTION ENDS within the bound, whatever was answered on it first.
+	if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Errorf("the stalled request's connection was held: %v", err)
+	}
+}

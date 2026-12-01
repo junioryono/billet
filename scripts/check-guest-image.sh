@@ -430,7 +430,15 @@ check_browser_engine() {
 	# THE OWNER OF EVERYTHING SYSTEMD RUNS AS ROOT IS ROOT, never whoever the image says
 	# owns its own root; only a test of the gate, unprivileged, names another.
 	local root=$1 owner=${2:-0} unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
-	local verdict offending link resolved
+	local verdict offending link resolved suffix
+	# EVERY NAME SYSTEMD OR UDEV PARSES AS A UNIT, A DROP-IN OR A RULE, one list for the
+	# files found and the links followed alike.
+	local -a suffixes=(service socket timer path target mount automount swap slice scope device conf rules link)
+	local -a named=()
+	for suffix in "${suffixes[@]}"; do
+		[ "${#named[@]}" -eq 0 ] || named+=(-o)
+		named+=(-name "*.$suffix")
+	done
 	local -a dirs=() linked=() files=()
 
 	if [ ! -f "$unit" ] || [ -L "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
@@ -559,15 +567,34 @@ check_browser_engine() {
 			if [ -f "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
 				# PARSED ONLY UNDER A NAME SYSTEMD OR UDEV READS AS A UNIT OR A RULE: a link to
 				# a helper program is no unit.
-				case "${link##*/}" in
-				*.service | *.socket | *.timer | *.path | *.target | *.mount | *.automount | *.swap | *.slice | \
-					*.scope | *.conf | *.rules | *.link) linked+=("$root$resolved") ;;
-				esac
+				for suffix in "${suffixes[@]}"; do
+					case "${link##*/}" in
+					*."$suffix")
+						linked+=("$root$resolved")
+						break
+						;;
+					esac
+				done
 			elif [ -d "$root$resolved" ] && [ ! -L "$root$resolved" ]; then
 				dirs+=("$root$resolved")
 			fi
 		done <<<"$wanted"
 	done
+
+	# NOTHING THERE MAY BE CHANGED BUT BY ROOT: a .wants directory another account could
+	# write is a unit enabled after the gate read it empty, and a unit or rule another
+	# account could rewrite names the engine after it was read. Links are judged where
+	# they lead, which is searched too.
+	if ! wanted=$(find "${dirs[@]}" ${linked[@]+"${linked[@]}"} ! -type l \( ! -uid "$owner" -o -perm -020 -o \
+		-perm -002 \) -print); then
+		fail "could not read who may change what systemd starts"
+		return 0
+	fi
+
+	if [ -n "$wanted" ]; then
+		fail "what systemd starts may be changed by another account (${wanted//"$root"/})"
+		return 0
+	fi
 
 	if ! wanted=$(find "${dirs[@]}" \( -path '*.wants/billet-guest-browser.service' -o \
 		-path '*.requires/billet-guest-browser.service' -o -path '*.upholds/billet-guest-browser.service' \) -print); then
@@ -608,10 +635,7 @@ check_browser_engine() {
 	# browser, or a guest browser serving, unless all it does is order a unit After= or
 	# Before= the engine. Only these literal words are read: a command spelled through a
 	# link to the binary or C escapes is the marker's to refuse.
-	if ! wanted=$(find "${dirs[@]}" -type f ! -path "$unit" \( -name '*.service' -o -name '*.socket' -o \
-		-name '*.timer' -o -name '*.path' -o -name '*.target' -o -name '*.mount' -o -name '*.automount' -o \
-		-name '*.swap' -o -name '*.slice' -o -name '*.scope' -o -name '*.conf' -o -name '*.rules' -o \
-		-name '*.link' \) -print); then
+	if ! wanted=$(find "${dirs[@]}" -type f ! -path "$unit" \( "${named[@]}" \) -print); then
 		fail "could not read the image's units"
 		return 0
 	fi

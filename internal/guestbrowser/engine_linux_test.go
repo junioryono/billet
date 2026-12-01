@@ -4,6 +4,7 @@ package guestbrowser
 
 import (
 	"bufio"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -14,9 +15,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // countingPack counts what is read of it.
@@ -771,37 +775,54 @@ func TestDevToolsActivePortIsReadStrictly(t *testing.T) {
 }
 
 // A COMMIT OF A PAGE'S MAIN FRAME, AS CHROME WRITES IT INTO THE ENGINE'S PIPE, IS A NEW
-// DOCUMENT AS SOON AS IT IS READ, before the events queued ahead of it are handled and
-// with no events loop running at all; a subframe's is not.
+// DOCUMENT AS SOON AS IT IS READ, with no events loop running at all; a subframe's is not.
+// Each commit is judged on its own: the reader reads in order, so another page's commit
+// read after a subframe's proves the subframe's was read.
 func TestAMainFrameCommitInThePipeMakesANewDocument(t *testing.T) {
 	f := newFakeChrome(t)
 
 	b := &browser{cdp: f.conn, hub: newHub(&fakeCaller{}, quiet()), attached: map[string]string{},
 		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
 	b.hub.addPage("S1", "T1", "https://a.example/", "")
+	b.hub.addPage("S2", "T2", "https://b.example/", "")
 	b.watchCommits()
 
-	doc := func() uint64 {
+	doc := func(session string) uint64 {
 		b.hub.mu.Lock()
 		defer b.hub.mu.Unlock()
 
-		return b.hub.pages[0].doc
+		for _, p := range b.hub.pages {
+			if p.session == session {
+				return p.doc
+			}
+		}
+
+		t.Fatalf("no page %s", session)
+
+		return 0
 	}
 
-	// WHAT IS READ BEFORE IT IS NEVER HANDLED: no events loop drains the queue, so only
-	// the reader's own telling can move the document.
-	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F2","parentId":"F1","url":"https://ads.example/"}}}`)
-	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://b.example/"}}}`)
+	waitFor := func(session string, want uint64) {
+		t.Helper()
 
-	for deadline := time.Now().Add(10 * time.Second); doc() == 1; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("a commit of the main frame, written into the pipe, made no new document as it was read")
+		for deadline := time.Now().Add(10 * time.Second); doc(session) != want; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s is document %d, want %d: a commit of its main frame was not taken as it was read",
+					session, doc(session), want)
+			}
 		}
 	}
 
-	if got := doc(); got != 2 {
-		t.Errorf("the page is document %d, want 2: the subframe's commit made one too", got)
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F2","parentId":"F1","url":"https://ads.example/"}}}`)
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S2","params":{"frame":{"id":"G1","url":"https://c.example/"}}}`)
+	waitFor("S2", 2)
+
+	if got := doc("S1"); got != 1 {
+		t.Errorf("a subframe's commit made %s document %d, want 1", "S1", got)
 	}
+
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://d.example/"}}}`)
+	waitFor("S1", 2)
 }
 
 // testAccount is the browser account a unit test's launches name: never the test's own,
@@ -1036,5 +1057,100 @@ func TestAProfileThatDidNotCloseCleanlyIsNeverSaved(t *testing.T) {
 
 	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the profile that could not be saved was left: %v", err)
+	}
+}
+
+// AN ACCESS LIST THAT GRANTS THE ACCOUNT WHAT THE BITS DENY makes a policy file one
+// Chrome reads: it is judged, not skipped as unreadable.
+func TestAPolicyFileAnAccessListLetsTheAccountReadIsJudged(t *testing.T) {
+	t.Parallel()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	other := filepath.Join(dir, "other.json")
+	if err := os.WriteFile(other, []byte(`{"PasswordManagerEnabled": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// user::rw-, user:<account>:r--, group::---, mask::r--, other::---, as the kernel's
+	// system.posix_acl_access holds it: version 2, then tag, permission and id each.
+	acl := binary.LittleEndian.AppendUint32(nil, 2)
+	for _, e := range []struct {
+		tag, perm uint16
+		id        uint32
+	}{{0x01, 6, 0xffffffff}, {0x02, 4, browserAccountID}, {0x04, 0, 0xffffffff}, {0x10, 4, 0xffffffff}, {0x20, 0, 0xffffffff}} {
+		acl = binary.LittleEndian.AppendUint16(acl, e.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, e.perm)
+		acl = binary.LittleEndian.AppendUint32(acl, e.id)
+	}
+
+	if err := unix.Setxattr(other, "system.posix_acl_access", acl, 0); err != nil {
+		if errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+			t.Skip("this file system keeps no access lists")
+		}
+
+		t.Fatal(err)
+	}
+
+	if err := installPolicy(dir, uint32(os.Getuid()), browserAccountID, browserAccountID); err == nil {
+		t.Error("a policy file an access list lets the account read was skipped as unreadable")
+	}
+}
+
+// THE FILE CHECKED IS THE FILE RUN: a program named by a bare or relative name, which exec
+// would look up elsewhere, is refused before anything is checked.
+func TestAProgramNotNamedByAnAbsolutePathIsRefused(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"sh", "bin/sh", "/bin/../bin/sh", "/bin//sh"} {
+		if ok, err := executable(path); ok || err == nil {
+			t.Errorf("executable(%q) = %v, %v; want a refusal", path, ok, err)
+		}
+	}
+
+	if ok, err := executable("/bin/sh"); !ok || err != nil {
+		t.Errorf("executable(/bin/sh) = %v, %v", ok, err)
+	}
+}
+
+// A LOST WATCH IS ANSWERED BY ONE WAIT ON THE PROCESS'S OWN HANDLE, and from then that
+// wait alone: a reap asked again finds it, and what follows a reap is done once.
+func TestALostWatchIsAnsweredByOneWaitOnTheProcess(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.CommandContext(t.Context(), "sleep", "60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	var lost atomic.Bool
+
+	lost.Store(true)
+
+	var (
+		fb    fallbackWait
+		after atomic.Int32
+	)
+
+	never := make(chan struct{})
+
+	for range 2 {
+		//nolint:errcheck // the wait's error is the kill's, whatever it reads
+		if ok, _ := reapProcess(cmd, never, &lost, &fb, func() { after.Add(1) }); !ok {
+			t.Fatal("a process whose watch was lost was not reaped")
+		}
+	}
+
+	if cmd.ProcessState == nil {
+		t.Error("the process was answered reaped and was not")
+	}
+
+	if n := after.Load(); n != 1 {
+		t.Errorf("what follows a reap was done %d times, want once", n)
 	}
 }

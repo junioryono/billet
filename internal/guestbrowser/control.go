@@ -649,6 +649,12 @@ func Start(ctx context.Context, conn net.Conn, id Identity, pack io.Reader, size
 		return Started{}, ErrPackTooLarge
 	}
 
+	// A PACK OF NO BYTES IS NONE AT ALL to the guest, which would start a fresh profile
+	// and answer success for a saved one: a restore of one is refused here.
+	if pack != nil && size == 0 {
+		return Started{}, ErrPackInvalid
+	}
+
 	ident, err := json.Marshal(id)
 	if err != nil {
 		return Started{}, err

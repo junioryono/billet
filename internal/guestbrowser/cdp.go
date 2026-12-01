@@ -59,6 +59,9 @@ type cdpEvent struct {
 	Session string
 	Method  string
 	Params  json.RawMessage
+	// Doc is what the engine stamped the event with as it was read: for a screencast
+	// frame, the document its page was then.
+	Doc uint64
 }
 
 // cdpConn is the engine's CDP connection over Chrome's --remote-debugging-pipe:
@@ -84,11 +87,11 @@ type cdpConn struct {
 	// onRead, when set, is told each event the engine reads as the reader reads it,
 	// before anything read after it: what must take effect before input is checked
 	// again (a page's commit) cannot wait its turn in the queue.
-	onRead atomic.Pointer[func(cdpEvent)]
+	onRead atomic.Pointer[func(*cdpEvent)]
 }
 
-// tellOnRead has f told each event as it is read.
-func (c *cdpConn) tellOnRead(f func(cdpEvent)) { c.onRead.Store(&f) }
+// tellOnRead has f told each event as it is read, and stamp it.
+func (c *cdpConn) tellOnRead(f func(*cdpEvent)) { c.onRead.Store(&f) }
 
 type cdpReply struct {
 	result json.RawMessage
@@ -159,7 +162,7 @@ func (c *cdpConn) read(r io.Reader) {
 			ev := cdpEvent{Session: m.SessionID, Method: m.Method, Params: m.Params}
 
 			if f := c.onRead.Load(); f != nil {
-				(*f)(ev)
+				(*f)(&ev)
 			}
 
 			c.events <- ev

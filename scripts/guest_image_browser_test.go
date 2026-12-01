@@ -172,6 +172,14 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 	owner := strconv.Itoa(os.Getuid())
 	if r.asRoot {
 		owner = ""
+
+		// RUN AS ROOT, THE TEST'S FILES ARE ROOT'S: the image's root is given to another
+		// account, so the case is still one root does not own.
+		if os.Getuid() == 0 {
+			if err := os.Chown(root, 65534, 65534); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 
 	out, err := exec.CommandContext(t.Context(), "bash", path, root, owner).CombinedOutput()
@@ -360,6 +368,13 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 		"a unit directory another account may write": {unit: built, passwd: browserAccount,
 			modes: map[string]os.FileMode{"usr/lib/systemd/system": 0o777}},
 		"a key of the unit missing": {unit: strings.Replace(built, "Restart=no\n", "", 1), passwd: browserAccount},
+		"a .wants directory another account may write": {unit: built, passwd: browserAccount,
+			modes: map[string]os.FileMode{"etc/systemd/system/multi-user.target.wants": 0o777}},
+		"a device unit that wants the engine": {unit: built, passwd: browserAccount,
+			files: map[string]string{"usr/lib/systemd/system/dev-x.device": "[Unit]\nWants=billet-guest-browser.service\n"}},
+		"a linked device unit that wants the engine": {unit: built, passwd: browserAccount,
+			files: map[string]string{"opt/x": "[Unit]\nWants=billet-guest-browser.service\n"},
+			links: map[string]string{"etc/systemd/system/dev-x.device": "/opt/x"}},
 		"links that do not end": {unit: built, passwd: browserAccount,
 			links: map[string]string{"etc/systemd/system/x.service": "/opt/a.service", "opt/a.service": "/opt/b.service",
 				"opt/b.service": "/opt/a.service"}},

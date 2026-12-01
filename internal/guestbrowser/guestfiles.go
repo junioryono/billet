@@ -229,8 +229,17 @@ func noConflictingPolicy(dir string, owner, uid, gid uint32) error {
 			return errors.New("guestbrowser: another policy file may be written by another account")
 		}
 
-		// ONE CHROME'S ACCOUNT CANNOT READ, CHROME CANNOT APPLY.
-		if !permits(info, uid, gid, 0o004) {
+		// ONE CHROME'S ACCOUNT CANNOT READ, CHROME CANNOT APPLY; but an access list may
+		// grant it what the bits deny, so a file that carries one, or that cannot be
+		// told not to, is read as Chrome might.
+		extended, err := extendedAccess(f)
+		if err != nil {
+			_ = f.Close()
+
+			return fmt.Errorf("guestbrowser: read another policy file's access list: %w", err)
+		}
+
+		if !extended && !permits(info, uid, gid, 0o004) {
 			_ = f.Close()
 
 			continue
@@ -369,12 +378,19 @@ func linkDigest(path string, dirs []string) (string, error) {
 			return "", err
 		}
 
-		// AND WHO MAY READ IT, as for a font the walk reads itself.
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			return fmt.Sprintf("%s %o %d %d", sum, info.Mode(), st.Uid, st.Gid), nil
+		// AND WHO MAY READ IT, as for a font the walk reads itself, and reach it: every
+		// directory it is reached through, which the walk does not read.
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return "", errors.New("guestbrowser: a font link's target has no owner")
 		}
 
-		return sum, nil
+		path, err := ancestry(resolved)
+		if err != nil {
+			return "", err
+		}
+
+		return fmt.Sprintf("%s %o %d %d%s", sum, info.Mode(), st.Uid, st.Gid, path), nil
 	case info.IsDir() && slices.ContainsFunc(dirs, func(d string) bool {
 		rel, err := filepath.Rel(d, resolved)
 
@@ -383,6 +399,30 @@ func linkDigest(path string, dirs []string) (string, error) {
 		return "dir", nil
 	default:
 		return "", errors.New("guestbrowser: a font link leads where the digest does not read")
+	}
+}
+
+// ancestry is the mode, owner and group of every directory from path's own up to /, which
+// decide whether Chrome's account may reach path.
+func ancestry(path string) (string, error) {
+	var b strings.Builder
+
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return "", err
+		}
+
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return "", errors.New("guestbrowser: a font link's directory has no owner")
+		}
+
+		fmt.Fprintf(&b, " %o:%d:%d", info.Mode(), st.Uid, st.Gid)
+
+		if dir == filepath.Dir(dir) {
+			return b.String(), nil
+		}
 	}
 }
 

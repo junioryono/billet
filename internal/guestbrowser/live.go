@@ -555,6 +555,13 @@ func (h *hub) updatePage(target, address, title string) {
 	h.tellPagesLocked()
 }
 
+// unstampedDoc is a frame nothing stamped with its document: a test's, handed to the hub
+// directly. noDoc is one read for a page the hub did not then have, which matches none.
+const (
+	unstampedDoc uint64 = 0
+	noDoc        uint64 = math.MaxUint64
+)
+
 // navigated is a commit of the main frame of session's page: a new document, whatever
 // its address. What was sent for the last one is dropped, no input is taken until a
 // frame of the new one is shown, and nothing of the last is shown or kept.
@@ -607,7 +614,11 @@ type frameMeta struct {
 
 // onFrame acknowledges a screencast frame and, from the page being watched, gives it to
 // every viewer.
-func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessage) {
+//
+// doc is the document the frame was stamped with as it was read, or unstampedDoc where
+// nothing stamped it: a frame of a document the page has since left is acknowledged and
+// dropped, never labelled the new one's.
+func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessage, doc uint64) {
 	var f screencastFrame
 	if json.Unmarshal(params, &f) != nil {
 		return
@@ -628,7 +639,7 @@ func (h *hub) onFrame(ctx context.Context, session string, params json.RawMessag
 	defer h.mu.Unlock()
 
 	i := slices.IndexFunc(h.pages, func(p livePage) bool { return p.session == session })
-	if i < 0 || session != h.casting {
+	if i < 0 || session != h.casting || (doc != unstampedDoc && doc != h.pages[i].doc) {
 		return
 	}
 
