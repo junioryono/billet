@@ -1198,6 +1198,9 @@ func (r *Runner) handleInterruption(ctx context.Context, notice *provider.Interr
 		r.mu.Lock()
 		delete(r.running, requestID)
 		delete(r.runningLease, requestID)
+		// ITS STOPPED MARK GOES WITH THE ENTRY, as everywhere a running entry goes: a
+		// mark left here would never be cleared.
+		delete(r.everStopped, inst.Name)
 		entry := &custody{
 			leaseID:  lease.ID,
 			name:     inst.Name,

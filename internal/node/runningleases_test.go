@@ -88,3 +88,32 @@ func TestAGuestSeenStoppedIsNotNamedRunning(t *testing.T) {
 		t.Fatalf("a guest seen stopped and then gone was named %v", got)
 	}
 }
+
+// A STOPPED MARK GOES WITH ITS ENTRY on every path that removes one, an interruption
+// included, so none outlives the guest it was about.
+func TestAStoppedMarkGoesWithItsEntryOnAnInterruption(t *testing.T) {
+	p := &fakeProvider{kind: config.ProviderDocker}
+	a, host := newAllocatorWithHost(t)
+	r := New(a, host, &fakeJIT{setID: 7}, p, nil)
+	lease := assignedLease(t, a)
+
+	if err := r.Launch(t.Context(), lease, dockerSpec(), Job{RequestID: 11, Event: "push"}); err != nil {
+		t.Fatalf("Launch: %v", err)
+	}
+	r.mu.Lock()
+	name := r.running[11].Name
+	r.mu.Unlock()
+	r.noteStopped([]*provider.Instance{{ID: name, Name: name, Ended: true}})
+
+	notice := &provider.InterruptionNotice{InstanceID: "instance-" + provider.InstanceName(lease.ID), Action: "terminate"}
+	if err := r.handleInterruption(t.Context(), notice); err != nil {
+		t.Fatalf("handleInterruption: %v", err)
+	}
+
+	r.mu.Lock()
+	marks := len(r.everStopped)
+	r.mu.Unlock()
+	if marks != 0 {
+		t.Fatalf("an interrupted guest left %d stopped marks", marks)
+	}
+}
