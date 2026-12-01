@@ -152,6 +152,9 @@ func serveCDP(ctx context.Context, l net.Listener, src devtools, _ *slog.Logger)
 		MaxHeaderBytes:    cdpHeaderBytes,
 		ErrorLog:          log.New(io.Discard, "", 0),
 		BaseContext:       func(net.Listener) context.Context { return ctx },
+		// OPTIONS * TOO REACHES THE PROXY'S HANDLER, which refuses it with a bound on what
+		// is left of it: Go's own answer to it reads a body with none.
+		DisableGeneralOptionsHandler: true,
 		ConnContext: func(ctx context.Context, _ net.Conn) context.Context {
 			ep, ok := src()
 			if !ok {

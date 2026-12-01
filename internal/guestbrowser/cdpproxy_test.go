@@ -457,3 +457,24 @@ func TestAnAnswerThatIsNotTheUpgradeIsNotCarried(t *testing.T) {
 		t.Errorf("the proxy answered %d, want 502", resp.StatusCode)
 	}
 }
+
+// OPTIONS * REACHES THE PROXY'S OWN HANDLER, which refuses it as it refuses every request
+// but the upgrade, never Go's, which would read its body without a bound.
+func TestOptionsReachesTheProxysOwnHandler(t *testing.T) {
+	t.Parallel()
+
+	l := listen(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	served := make(chan error, 1)
+
+	go func() { served <- serveCDP(ctx, l, func() (endpoint, bool) { return endpoint{}, false }, quiet()) }()
+
+	defer func() {
+		cancel()
+		<-served
+	}()
+
+	if code, _, _ := request(t, l.Addr().String(), "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n"); code != http.StatusMethodNotAllowed {
+		t.Errorf("OPTIONS * was answered %d, want the proxy's own 405", code)
+	}
+}
