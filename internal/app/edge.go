@@ -234,7 +234,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	// application.
 	var apps api.Applications
 	if e.Applications != nil {
-		apps = edgeApplications{a: a}
+		apps = edgeApplications{a: a, now: time.Now}
 	}
 
 	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, apps, time.Now)
@@ -256,7 +256,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	}
 
 	if e.Applications != nil {
-		opts.Applications = &edge.ApplicationOptions{Store: edgeApplications{a: a}}
+		opts.Applications = &edge.ApplicationOptions{Store: edgeApplications{a: a, now: time.Now}}
 	}
 
 	if g := e.GitHub; g != nil {

@@ -124,8 +124,9 @@ func TestAnApplicationIsRegisteredOnceAndRemovedForGood(t *testing.T) {
 	if _, err := a.RemoveApplication(ctx, app.ID, "operator ops"); !errors.Is(err, ErrApplicationRemoved) {
 		t.Errorf("a second removal: %v", err)
 	}
-	if err := a.SetApplicationQuotas(ctx, app.ID, appQuotas, appCeilings, "operator ops"); !errors.Is(err,
-		ErrApplicationRemoved) {
+	five := 5
+	if _, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{Contexts: &five}, appCeilings,
+		"operator ops"); !errors.Is(err, ErrApplicationRemoved) {
 		t.Errorf("quotas of a removed application: %v", err)
 	}
 	k3 := keyFor(app, "three")
@@ -299,35 +300,68 @@ func TestAnApplicationHoldsABoundedNumberOfKeys(t *testing.T) {
 	if _, err := a.CreateApplicationKey(ctx, keyFor(app, "full0000")); !errors.Is(err, ErrTooManyApplicationKeys) {
 		t.Errorf("a key past the bound again: %v", err)
 	}
+
+	// AN EXPIRED KEY FREES ITS PLACE TOO, once its expiry has passed and not before.
+	if _, err := a.RevokeApplicationKey(ctx, made[1], ApplicationKeyRevoked, "operator ops"); err != nil {
+		t.Fatal(err)
+	}
+	expiring := keyFor(app, "expiring")
+	expiring.ExpiresAt = now.Add(time.Minute)
+	if _, err := a.CreateApplicationKey(ctx, expiring); err != nil {
+		t.Fatalf("a key that expires: %v", err)
+	}
+	if _, err := a.CreateApplicationKey(ctx, keyFor(app, "early000")); !errors.Is(err, ErrTooManyApplicationKeys) {
+		t.Errorf("a key before the other's expiry: %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if _, err := a.CreateApplicationKey(ctx, keyFor(app, "after000")); err != nil {
+		t.Errorf("a key once the other expired: %v", err)
+	}
 }
 
-// QUOTAS ARE HELD TO THEIR CEILING, and a change is recorded.
+// QUOTAS ARE HELD TO THEIR CEILING, a change leaves the quotas it does not name as
+// they stand in the ledger when it writes, so two operators' changes of different
+// quotas both land, and each change is recorded.
 func TestAnApplicationsQuotasAreHeldToTheirCeiling(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	a := quarantineFleet(t, &now)
 	ctx := t.Context()
 	app := newApp(t, a)
 
+	// TWO CHANGES OF DIFFERENT QUOTAS, each made from what its operator read before
+	// the other's landed: neither undoes the other.
 	now = now.Add(time.Second)
-	raised := application.Quotas{Contexts: 5000, ConcurrentSessions: 50, SessionsPerMinute: 120}
-	if err := a.SetApplicationQuotas(ctx, app.ID, raised, appCeilings, "operator ops"); err != nil {
+	sessions, perMinute := 50, 120
+	if _, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{ConcurrentSessions: &sessions}, appCeilings,
+		"operator one"); err != nil {
 		t.Fatal(err)
 	}
+	now = now.Add(time.Second)
+	got, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{SessionsPerMinute: &perMinute}, appCeilings,
+		"operator two")
+	raised := application.Quotas{Contexts: appQuotas.Contexts, ConcurrentSessions: 50, SessionsPerMinute: 120}
+	if err != nil || got != raised {
+		t.Fatalf("the second change answered %+v, %v; want %+v", got, err, raised)
+	}
 	if got := mustRead[Application](t)(a.Application(ctx, app.ID)); got.Quotas != raised {
-		t.Errorf("quotas read as %+v", got.Quotas)
+		t.Errorf("quotas read as %+v; want both changes", got.Quotas)
 	}
 
-	past := raised
-	past.ConcurrentSessions = appCeilings.ConcurrentSessions + 1
-	if err := a.SetApplicationQuotas(ctx, app.ID, past, appCeilings, "operator ops"); err == nil {
+	past := appCeilings.ConcurrentSessions + 1
+	if _, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{ConcurrentSessions: &past}, appCeilings,
+		"operator ops"); err == nil {
 		t.Error("quotas past the ceiling were written")
+	}
+	if _, err := a.SetApplicationQuotas(ctx, app.ID, QuotaChange{}, appCeilings, "operator ops"); err == nil {
+		t.Error("a change naming no quota was taken")
 	}
 	if got := mustRead[Application](t)(a.Application(ctx, app.ID)); got.Quotas != raised {
 		t.Errorf("a refused change wrote %+v", got.Quotas)
 	}
 	if _, err := a.CreateApplication(ctx, NewApplication{Name: "greedy",
 		Owner:  ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"},
-		Quotas: past, Ceilings: appCeilings, By: "operator ops"}); err == nil {
+		Quotas: application.Quotas{Contexts: 1, ConcurrentSessions: past, SessionsPerMinute: 1}, Ceilings: appCeilings,
+		By: "operator ops"}); err == nil {
 		t.Error("an application past the ceiling was registered")
 	}
 
@@ -375,36 +409,59 @@ func TestAnApplicationsWritesRefuseWhatTheyCannotKeep(t *testing.T) {
 	ctx := t.Context()
 	app := newApp(t, a)
 
+	// EACH REFUSAL IN ITS OWN WORDS, so the migration's CHECKs, which refuse a zero
+	// owner id or quota too, can never stand in for the rule they back.
 	owner := ApplicationOwner{ID: 1, Login: "acme", Type: "Organization"}
-	for name, n := range map[string]NewApplication{
-		"no name":        {Owner: owner, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
-		"a control name": {Name: "a\nb", Owner: owner, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
-		"no owner id":    {Name: "n", Owner: ApplicationOwner{Login: "acme", Type: "User"}, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
-		"an owner type":  {Name: "n", Owner: ApplicationOwner{ID: 1, Login: "acme", Type: "Bot"}, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
-		"no actor":       {Name: "n", Owner: owner, Quotas: appQuotas, Ceilings: appCeilings},
-		"a zero quota":   {Name: "n", Owner: owner, Quotas: application.Quotas{Contexts: 1}, Ceilings: appCeilings, By: "x"},
+	for name, c := range map[string]struct {
+		n    NewApplication
+		want string
+	}{
+		"no name": {NewApplication{Owner: owner, Quotas: appQuotas, Ceilings: appCeilings, By: "x"},
+			"a name is required"},
+		"a control name": {NewApplication{Name: "a\nb", Owner: owner, Quotas: appQuotas, Ceilings: appCeilings,
+			By: "x"}, "printable"},
+		"no owner id": {NewApplication{Name: "n", Owner: ApplicationOwner{Login: "acme", Type: "User"},
+			Quotas: appQuotas, Ceilings: appCeilings, By: "x"}, "owner is a GitHub account by its numeric id"},
+		"an owner type": {NewApplication{Name: "n", Owner: ApplicationOwner{ID: 1, Login: "acme", Type: "Bot"},
+			Quotas: appQuotas, Ceilings: appCeilings, By: "x"}, "owner is a GitHub account by its numeric id"},
+		"no actor": {NewApplication{Name: "n", Owner: owner, Quotas: appQuotas, Ceilings: appCeilings},
+			"names who made it"},
+		"a zero quota": {NewApplication{Name: "n", Owner: owner, Quotas: application.Quotas{Contexts: 1},
+			Ceilings: appCeilings, By: "x"}, "quota is 0; it is at least 1"},
+		"an id for a name": {NewApplication{Name: strings.Repeat("ab", 16), Owner: owner, Quotas: appQuotas,
+			Ceilings: appCeilings, By: "x"}, "not 32 hexadecimal digits"},
+		"an id in capitals": {NewApplication{Name: strings.Repeat("AB", 16), Owner: owner, Quotas: appQuotas,
+			Ceilings: appCeilings, By: "x"}, "not 32 hexadecimal digits"},
 	} {
-		if _, err := a.CreateApplication(ctx, n); err == nil {
-			t.Errorf("%s: registered", name)
+		if _, err := a.CreateApplication(ctx, c.n); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v; want a refusal saying %q", name, err, c.want)
 		}
 	}
 
 	good := keyFor(app, "good0000")
-	for name, mutate := range map[string]func(*NewApplicationKey){
-		"no hash":         func(k *NewApplicationKey) { k.Hash = "" },
-		"a prefix":        func(k *NewApplicationKey) { k.Prefix = "bat_abcdefgh" },
-		"no scope":        func(k *NewApplicationKey) { k.Scopes = nil },
-		"unsorted scopes": func(k *NewApplicationKey) { k.Scopes = []string{"events:read", "browser:sessions"} },
-		"a scope twice":   func(k *NewApplicationKey) { k.Scopes = []string{"browser:sessions", "browser:sessions"} },
-		"a spaced scope":  func(k *NewApplicationKey) { k.Scopes = []string{"browser:sessions events:read"} },
-		"a control label": func(k *NewApplicationKey) { k.Label = "a\tb" },
-		"an expiry past":  func(k *NewApplicationKey) { k.ExpiresAt = now },
-		"an unknown app":  func(k *NewApplicationKey) { k.ApplicationID = strings.Repeat("1", 32) },
+	for name, c := range map[string]struct {
+		mutate func(*NewApplicationKey)
+		want   string
+		is     error
+	}{
+		"no hash":         {func(k *NewApplicationKey) { k.Hash = "" }, "kept as its SHA-256", nil},
+		"a prefix":        {func(k *NewApplicationKey) { k.Prefix = "bat_abcdefgh" }, "listed by bak_", nil},
+		"no scope":        {func(k *NewApplicationKey) { k.Scopes = nil }, "between one and sixteen scopes", nil},
+		"unsorted scopes": {func(k *NewApplicationKey) { k.Scopes = []string{"events:read", "browser:sessions"} }, "sorted, each once", nil},
+		"a scope twice":   {func(k *NewApplicationKey) { k.Scopes = []string{"browser:sessions", "browser:sessions"} }, "sorted, each once", nil},
+		"a spaced scope":  {func(k *NewApplicationKey) { k.Scopes = []string{"browser:sessions events:read"} }, "not spelled as a scope", nil},
+		"a control label": {func(k *NewApplicationKey) { k.Label = "a\tb" }, "a key's label", nil},
+		"an expiry past":  {func(k *NewApplicationKey) { k.ExpiresAt = now }, "expires after it is made", nil},
+		"an unknown app":  {func(k *NewApplicationKey) { k.ApplicationID = strings.Repeat("1", 32) }, "", ErrApplicationNotFound},
 	} {
 		k := good
-		mutate(&k)
-		if _, err := a.CreateApplicationKey(ctx, k); err == nil {
-			t.Errorf("%s: made", name)
+		c.mutate(&k)
+		_, err := a.CreateApplicationKey(ctx, k)
+		switch {
+		case c.is != nil && !errors.Is(err, c.is):
+			t.Errorf("%s: %v; want %v", name, err, c.is)
+		case c.is == nil && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: %v; want a refusal saying %q", name, err, c.want)
 		}
 	}
 	if keys := mustRead[[]ApplicationKey](t)(a.ApplicationKeys(ctx, app.ID, 10)); len(keys) != 0 {

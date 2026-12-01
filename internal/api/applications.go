@@ -118,7 +118,8 @@ func RequireApplication(g *webauth.Grant, scope string) *Refusal {
 
 // WriteQuotaRefusal answers a request an application's quota refused: 429, the
 // quota named in the body's quota member, and for a rate a Retry-After in whole
-// seconds.
+// seconds, rounded up. The routes that admit against a quota (#1022, #1023) answer
+// with it.
 func WriteQuotaRefusal(w http.ResponseWriter, e *application.Exceeded) {
 	if e.RetryAfter > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(int((e.RetryAfter+time.Second-1)/time.Second)))
@@ -129,13 +130,15 @@ func WriteQuotaRefusal(w http.ResponseWriter, e *application.Exceeded) {
 }
 
 func (a *API) application(w http.ResponseWriter, r *http.Request, g *webauth.Grant) {
-	if refused := RequireApplication(g, ""); refused != nil {
-		a.writeRefusal(w, refused)
+	// NOT OFFERED, TO EVERYONE ALIKE, where the edge takes no application's key: a
+	// person learns nothing more of a route that is not there for anybody.
+	if a.applications == nil {
+		a.writeRefusal(w, refuseApplicationsNotOffered)
 
 		return
 	}
-	if a.applications == nil {
-		a.writeRefusal(w, refuseApplicationsNotOffered)
+	if refused := RequireApplication(g, ""); refused != nil {
+		a.writeRefusal(w, refused)
 
 		return
 	}

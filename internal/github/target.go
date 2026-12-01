@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -181,11 +182,16 @@ func resolveOwnerTypeAt(ctx context.Context, client *http.Client, base, owner st
 // status and at most a MiB of the body; a redirect is answered as its own status,
 // never followed, so a bearer never travels further than the URL it was sent to.
 func readAccountAt(ctx context.Context, client *http.Client, base, owner, bearer string) (int, []byte, error) {
-	endpoint := fmt.Sprintf("%s/users/%s", base, url.PathEscape(owner))
+	return readAt(ctx, client, fmt.Sprintf("%s/users/%s", base, url.PathEscape(owner)), "owner "+strconv.Quote(owner),
+		bearer)
+}
 
+// readAt is one GET of endpoint, as readAccountAt describes; what names it in an
+// error.
+func readAt(ctx context.Context, client *http.Client, endpoint, what, bearer string) (int, []byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
-		return 0, nil, fmt.Errorf("github: build owner lookup: %w", err)
+		return 0, nil, fmt.Errorf("github: build the read of %s: %w", what, err)
 	}
 
 	setAPIHeaders(req)
@@ -201,13 +207,13 @@ func readAccountAt(ctx context.Context, client *http.Client, base, owner, bearer
 
 	resp, err := doWithTimeout(client, req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("github: look up owner %q: %w", owner, err)
+		return 0, nil, fmt.Errorf("github: look up %s: %w", what, err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return 0, nil, fmt.Errorf("github: read owner %q: %w", owner, err)
+		return 0, nil, fmt.Errorf("github: read %s: %w", what, err)
 	}
 
 	return resp.StatusCode, body, nil
@@ -262,7 +268,7 @@ func readAccount(ctx context.Context, client *http.Client, base string, tokens T
 	case status == http.StatusNotFound:
 		return Account{}, fmt.Errorf("%w: %s", ErrNoAccount, boundedText(login))
 	case status != http.StatusOK:
-		return Account{}, notAnswered("read account "+boundedText(login), status, body)
+		return Account{}, notAnsweredWith("read account "+boundedText(login), status, body, tok.Bearer())
 	}
 
 	var account struct {
@@ -277,5 +283,63 @@ func readAccount(ctx context.Context, client *http.Client, base string, tokens T
 			boundedText(login))
 	}
 
+	// THE ACCOUNT AT THE LOGIN IS THE ONE THE INSTALLATION SERVES, proved by the
+	// owner of a repository the installation reaches: a login renamed and taken by
+	// another account would otherwise record the newcomer as the owner.
+	served, err := installationAccount(ctx, client, base, tok.Bearer())
+	if err != nil {
+		return Account{}, err
+	}
+	if served != account.ID {
+		return Account{}, fmt.Errorf("%w: GitHub names account %d at %s, and the installation serves account %d; "+
+			"the login may have been renamed and taken, so the configuration's owner needs checking",
+			ErrNotInstallationAccount, account.ID, boundedText(login), served)
+	}
+
 	return Account{ID: account.ID, Login: account.Login, Type: OwnerType(account.Type)}, nil
+}
+
+// ErrNotInstallationAccount is an account at a login that is not the one the
+// installation serves.
+var ErrNotInstallationAccount = errors.New("github: that login is not the account the installation serves")
+
+// installationAccount is GitHub's id for the account an installation token's
+// installation serves, read as the owner of the first repository it reaches. An
+// installation that reaches none cannot be told, and is could-not-tell.
+func installationAccount(ctx context.Context, client *http.Client, base, bearer string) (int64, error) {
+	status, body, err := readAt(ctx, client, base+"/installation/repositories?per_page=1",
+		"the installation's repositories", bearer)
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf("%w: %w", errNoAnswer, err)
+	case status != http.StatusOK:
+		return 0, notAnsweredWith("read the installation's repositories", status, body, bearer)
+	}
+
+	var page struct {
+		Repositories []struct {
+			Owner struct {
+				ID int64 `json:"id"`
+			} `json:"owner"`
+		} `json:"repositories"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil || page.Repositories == nil {
+		return 0, fmt.Errorf("%w: GitHub's list of the installation's repositories was not one", errNoAnswer)
+	}
+	if len(page.Repositories) == 0 || page.Repositories[0].Owner.ID <= 0 {
+		return 0, fmt.Errorf("%w: the installation reaches no repository, so the account it serves cannot be "+
+			"told", errNoAnswer)
+	}
+
+	return page.Repositories[0].Owner.ID, nil
+}
+
+// notAnsweredWith is notAnswered for a read made with bearer, whose words GitHub
+// may repeat: they are taken out of whatever is quoted.
+func notAnsweredWith(operation string, status int, body []byte, bearer string) error {
+	if status < http.StatusBadRequest {
+		return notAnswered(operation, status, nil)
+	}
+
+	return fmt.Errorf("github: %s: %w", operation, apiErrorWithout(status, body, bearer))
 }

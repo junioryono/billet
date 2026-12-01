@@ -170,6 +170,11 @@ func (a *Allocator) CreateApplication(ctx context.Context, n NewApplication) (Ap
 	switch {
 	case application.CheckName(n.Name, true) != nil:
 		return Application{}, fmt.Errorf("alloc: %w", application.CheckName(n.Name, true))
+	case edgeSessionID.MatchString(strings.ToLower(n.Name)):
+		// AN ID'S SHAPE IS NO NAME: the commands take an application by its id or its
+		// name, and a name another's id could be would name that other one.
+		return Application{}, errors.New("alloc: an application's name is not 32 hexadecimal digits, which is " +
+			"how an application's id is written")
 	case n.Owner.ID <= 0 || n.Owner.Login == "" || len(n.Owner.Login) > 39 || !slices.Contains(ownerTypes, n.Owner.Type):
 		return Application{}, errors.New("alloc: an application's owner is a GitHub account by its numeric id, " +
 			"its login and its type")
@@ -330,22 +335,67 @@ func (a *Allocator) Applications(ctx context.Context, limit int) ([]Application,
 	return out, err
 }
 
-// SetApplicationQuotas sets a standing application's quotas, held to ceilings,
-// and records the change, in one transaction.
-func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, quotas, ceilings application.Quotas,
-	by string,
-) error {
-	switch {
-	case !edgeSessionID.MatchString(id):
-		return ErrApplicationNotFound
-	case quotas.Validate(ceilings) != nil:
-		return fmt.Errorf("alloc: %w", quotas.Validate(ceilings))
-	case checkActor(by) != nil:
-		return checkActor(by)
+// QuotaChange is the quotas a change names, each nil when it leaves that one as
+// it stands.
+type QuotaChange struct {
+	Contexts, ConcurrentSessions, SessionsPerMinute *int
+}
+
+// empty says the change names no quota.
+func (c QuotaChange) empty() bool {
+	return c.Contexts == nil && c.ConcurrentSessions == nil && c.SessionsPerMinute == nil
+}
+
+// over is q with the change's quotas in place of its own.
+func (c QuotaChange) over(q application.Quotas) application.Quotas {
+	if c.Contexts != nil {
+		q.Contexts = *c.Contexts
+	}
+	if c.ConcurrentSessions != nil {
+		q.ConcurrentSessions = *c.ConcurrentSessions
+	}
+	if c.SessionsPerMinute != nil {
+		q.SessionsPerMinute = *c.SessionsPerMinute
 	}
 
-	return a.db.Tx(ctx, func(tx *sql.Tx) error {
+	return q
+}
+
+// SetApplicationQuotas changes the quotas a change names of a standing
+// application, held to ceilings, and records the change, and answers the quotas
+// it now has. The change is laid over the row read in the transaction that writes
+// it, so two changes of different quotas at once never undo each other.
+func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, change QuotaChange,
+	ceilings application.Quotas, by string,
+) (application.Quotas, error) {
+	switch {
+	case !edgeSessionID.MatchString(id):
+		return application.Quotas{}, ErrApplicationNotFound
+	case change.empty():
+		return application.Quotas{}, errors.New("alloc: a change of quotas names at least one")
+	case checkActor(by) != nil:
+		return application.Quotas{}, checkActor(by)
+	}
+
+	var quotas application.Quotas
+
+	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
+
+		r, err := q.ReadApplication(ctx, id)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			return ErrApplicationNotFound
+		case err != nil:
+			return fmt.Errorf("alloc: read application %s: %w", id, err)
+		case r.RemovedAt != "":
+			return fmt.Errorf("%w: %s", ErrApplicationRemoved, id)
+		}
+
+		quotas = change.over(applicationFrom(&r).Quotas)
+		if err := quotas.Validate(ceilings); err != nil {
+			return fmt.Errorf("alloc: %w", err)
+		}
 
 		n, err := q.SetApplicationQuotas(ctx, ledgerdb.SetApplicationQuotasParams{
 			MaxContexts: int64(quotas.Contexts), MaxConcurrentSessions: int64(quotas.ConcurrentSessions),
@@ -360,6 +410,8 @@ func (a *Allocator) SetApplicationQuotas(ctx context.Context, id string, quotas,
 
 		return a.recordApplicationEventTx(ctx, q, id, application.EventQuotasChanged, "", by, quotasDetail(quotas))
 	})
+
+	return quotas, err
 }
 
 // standingOrWhy is why a write that matched no standing row of application id

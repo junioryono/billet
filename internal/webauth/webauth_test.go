@@ -577,10 +577,17 @@ func TestAKeysScopesAreReadStrictly(t *testing.T) {
 	}
 
 	for _, bad := range []string{"", " , ", "browser:session", "workspaces", "browser:sessions browser:sessions",
-		"BROWSER:SESSIONS", strings.Repeat("a", 300)} {
+		"BROWSER:SESSIONS"} {
 		if got, err := ParseApplicationScopes(bad); err == nil {
 			t.Errorf("scopes %q were read as %v", bad, got)
 		}
+	}
+
+	// TOO LONG, whatever it holds: scopes that would otherwise read are refused for
+	// their length alone.
+	long := strings.Repeat(",", 300) + ScopeBrowserSessions
+	if got, err := ParseApplicationScopes(long); err == nil || !strings.Contains(err.Error(), "at most 256 bytes") {
+		t.Errorf("%d bytes of scopes read as %v, %v", len(long), got, err)
 	}
 }
 

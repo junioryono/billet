@@ -35,12 +35,12 @@ Registration is the operator's alone for now: an organisation's admin cannot reg
 ## Keys
 
 ```console
-$ billet applications keys create backend --scopes browser:sessions,browser:live-view --label production > backend.key
+$ (umask 077; billet applications keys create backend --scopes browser:sessions,browser:live-view --label production > backend.key)
 Made key 0e9a… (bak_Xq3v9LmP) of application "backend", carrying browser:live-view, browser:sessions.
 WARNING: this key is shown once and never again; billet keeps only its hash. Store it now where the application reads it.
 ```
 
-The key is printed once, alone on stdout, so it can go straight to where the application reads it; billet keeps only its SHA-256 and cannot show it again. A key carries one or more of these scopes, fixed when it is made:
+The key is printed once, alone on stdout, so it can go straight to where the application reads it (the `umask` keeps a file the shell makes for it readable by you alone); billet keeps only its SHA-256 and cannot show it again. If stdout cannot be written, the command fails and names the key it made, for you to revoke. `--expires-in`, when given, is a positive duration; leave it out for a key that lasts until revoked. A key carries one or more of these scopes, fixed when it is made:
 
 | Scope | Lets the application |
 |---|---|

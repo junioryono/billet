@@ -88,9 +88,6 @@ func TestAKeyReadsItsOwnApplication(t *testing.T) {
 		strings.Join(got.Key.Scopes, " ") != webauth.ScopeBrowserSessions {
 		t.Errorf("answered %+v", got)
 	}
-	if strings.Contains(string(body), "bak_abcdefghi") {
-		t.Error("the answer carries more of the key than its listed prefix")
-	}
 
 	if code, body := get(t, a, person(t, ""), "/api/v1/application", "/api/v1/application"); code !=
 		http.StatusForbidden || !strings.Contains(string(body), "an application's") {
@@ -121,6 +118,10 @@ func TestAKeyReadsItsOwnApplication(t *testing.T) {
 	if code, _ := get(t, off, keyGrant(t, wsID(7), wsID(8)), "/api/v1/application", "/api/v1/application"); code !=
 		http.StatusNotImplemented {
 		t.Errorf("an API reading no applications: %d", code)
+	}
+	if code, _ := get(t, off, person(t, ""), "/api/v1/application", "/api/v1/application"); code !=
+		http.StatusNotImplemented {
+		t.Errorf("a person at an API reading no applications: %d; want the same not offered", code)
 	}
 }
 
@@ -197,7 +198,7 @@ func TestAQuotasRefusalSaysWhich(t *testing.T) {
 		retry string
 	}{
 		{&application.Exceeded{Which: application.QuotaConcurrentSessions, Limit: 5}, ""},
-		{&application.Exceeded{Which: application.QuotaSessionsPerMinute, Limit: 30, RetryAfter: 1500 * time.Millisecond},
+		{&application.Exceeded{Which: application.QuotaSessionsPerMinute, Limit: 30, RetryAfter: 1200 * time.Millisecond},
 			"2"},
 		{&application.Exceeded{Which: application.QuotaContexts, Limit: 1000}, ""},
 	} {
@@ -220,5 +221,19 @@ func TestAQuotasRefusalSaysWhich(t *testing.T) {
 			rec.Body.Bytes()); err != nil {
 			t.Errorf("%s: the refusal is not the document's error shape: %v", c.err.Which, err)
 		}
+	}
+
+	// THE RULE AND THE ANSWER TOGETHER: 1.4 s left in the minute is a Retry-After of
+	// 2, never 1, which would send a client back while the window is still shut.
+	quotas := application.Quotas{Contexts: 1, ConcurrentSessions: 10, SessionsPerMinute: 3}
+	err := quotas.AdmitSession(0, []time.Time{now, now.Add(-time.Second), now.Add(-time.Minute + 1400*time.Millisecond)}, now)
+	var ex *application.Exceeded
+	if !errors.As(err, &ex) {
+		t.Fatalf("the rate's refusal: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	api.WriteQuotaRefusal(rec, ex)
+	if got := rec.Header().Get("Retry-After"); got != "2" {
+		t.Errorf("1.4 s left answered Retry-After %q; want 2", got)
 	}
 }

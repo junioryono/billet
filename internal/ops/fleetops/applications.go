@@ -54,6 +54,16 @@ func runApplications(ctx context.Context, env cli.Env, args []string, resolve ow
 		return errors.New(applicationsUsage)
 	}
 
+	// A WHOLE KEY IS NEVER AN ARGUMENT, which every process on the host can read, and
+	// is refused before any parser can quote it back or a label keep it: a key goes
+	// to `keys revoke --stdin`, and nowhere else on the command line.
+	for _, arg := range args {
+		if holdsWholeKey(arg) {
+			return errors.New("billet applications: an argument holds a whole application key, which is never " +
+				"given as an argument; name a key by its id or its listed prefix, or pipe it to `keys revoke --stdin`")
+		}
+	}
+
 	switch args[0] {
 	case "list":
 		return cmdApplicationsList(ctx, env, args[1:])
@@ -81,16 +91,35 @@ func operatorBy() string {
 	return "operator"
 }
 
-// openApplications opens the configuration and the ledger for an applications
-// command, and says when the edge does not yet take keys.
-func openApplications(ctx context.Context, env cli.Env, cfgPath string,
+// The ways an applications command opens the ledger.
+const (
+	// forReading is a report's open, which never creates or migrates a ledger.
+	forReading = false
+	// forWriting is an operator's open, under the deployment's lock.
+	forWriting = true
+)
+
+// openApplications opens the configuration and, from that one reading of it, the
+// ledger for an applications command, and says when the edge does not yet take
+// keys: what the command decides from the configuration (an owner, a ceiling) and
+// the ledger it writes are then one deployment's, never two reads of one path a
+// replacement could fall between.
+func openApplications(ctx context.Context, env cli.Env, cfgPath string, writes bool,
 ) (*config.Config, *alloc.Allocator, func(), error) {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	a, closeDB, err := ControlPlaneAllocator(ctx, cfgPath)
+	var (
+		a       *alloc.Allocator
+		closeDB func()
+	)
+	if writes {
+		a, _, closeDB, err = app.OpenOperatorWith(ctx, cfg)
+	} else {
+		a, closeDB, err = app.OpenReportWith(ctx, cfg)
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -236,7 +265,7 @@ func cmdApplicationsList(ctx context.Context, env cli.Env, args []string) error 
 		return err
 	}
 
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forReading)
 	if err != nil {
 		return err
 	}
@@ -294,22 +323,40 @@ func addQuotaFlags(fs *flag.FlagSet, what string) quotaFlags {
 	}
 }
 
-// over is base with each quota flag given replacing its member.
-func (q quotaFlags) over(fs *flag.FlagSet, base application.Quotas) (application.Quotas, bool) {
+// change is the quotas the flags given name, each nil when its flag was not
+// given.
+func (q quotaFlags) change(fs *flag.FlagSet) alloc.QuotaChange {
 	given := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
 
+	var c alloc.QuotaChange
 	if given["contexts"] {
-		base.Contexts = *q.contexts
+		c.Contexts = q.contexts
 	}
 	if given["concurrent-sessions"] {
-		base.ConcurrentSessions = *q.concurrent
+		c.ConcurrentSessions = q.concurrent
 	}
 	if given["sessions-per-minute"] {
-		base.SessionsPerMinute = *q.perMinute
+		c.SessionsPerMinute = q.perMinute
 	}
 
-	return base, given["contexts"] || given["concurrent-sessions"] || given["sessions-per-minute"]
+	return c
+}
+
+// over is base with each quota flag given replacing its member.
+func (q quotaFlags) over(fs *flag.FlagSet, base application.Quotas) application.Quotas {
+	c := q.change(fs)
+	if c.Contexts != nil {
+		base.Contexts = *c.Contexts
+	}
+	if c.ConcurrentSessions != nil {
+		base.ConcurrentSessions = *c.ConcurrentSessions
+	}
+	if c.SessionsPerMinute != nil {
+		base.SessionsPerMinute = *c.SessionsPerMinute
+	}
+
+	return base
 }
 
 func cmdApplicationsCreate(ctx context.Context, env cli.Env, args []string, resolve ownerResolver) error {
@@ -332,14 +379,14 @@ func cmdApplicationsCreate(ctx context.Context, env cli.Env, args []string, reso
 		return errors.New("billet applications create needs --owner, the account this deployment serves that owns it")
 	}
 
-	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
 	}
 	defer closeDB()
 
 	block := applicationsBlock(cfg)
-	q, _ := quotas.over(fs, quotasOf(block.EffectiveDefaults()))
+	q := quotas.over(fs, quotasOf(block.EffectiveDefaults()))
 
 	// THE OWNER BY GITHUB'S ID, read through the installation that serves it, before
 	// anything is written.
@@ -375,7 +422,7 @@ func cmdApplicationsShow(ctx context.Context, env cli.Env, args []string) error 
 		return err
 	}
 
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forReading)
 	if err != nil {
 		return err
 	}
@@ -470,7 +517,7 @@ func cmdApplicationsQuota(ctx context.Context, env cli.Env, args []string) error
 		return err
 	}
 
-	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	cfg, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
 	}
@@ -481,14 +528,17 @@ func cmdApplicationsQuota(ctx context.Context, env cli.Env, args []string) error
 		return err
 	}
 
-	q, changed := quotas.over(fs, ap.Quotas)
-	if !changed {
+	// ONLY THE QUOTAS NAMED, laid over the row in the transaction that writes them,
+	// so another operator's change of another quota meanwhile stands.
+	change := quotas.change(fs)
+	if change == (alloc.QuotaChange{}) {
 		return errors.New("billet applications quota: give --contexts, --concurrent-sessions or " +
 			"--sessions-per-minute")
 	}
 
-	if err := a.SetApplicationQuotas(ctx, ap.ID, q, quotasOf(applicationsBlock(cfg).EffectiveCeilings()),
-		operatorBy()); err != nil {
+	q, err := a.SetApplicationQuotas(ctx, ap.ID, change, quotasOf(applicationsBlock(cfg).EffectiveCeilings()),
+		operatorBy())
+	if err != nil {
 		return err
 	}
 
@@ -506,7 +556,7 @@ func cmdApplicationsRemove(ctx context.Context, env cli.Env, args []string) erro
 		return err
 	}
 
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
 	}
@@ -565,12 +615,16 @@ func cmdKeysCreate(ctx context.Context, env cli.Env, args []string) error {
 	if err := application.CheckName(*label, false); err != nil {
 		return fmt.Errorf("billet applications keys create --label: %w", err)
 	}
-	if *expiresIn < 0 || *expiresIn > maxKeyExpiry {
-		return fmt.Errorf("billet applications keys create --expires-in is %s; it is at most %s", *expiresIn,
-			maxKeyExpiry)
+	// A GIVEN EXPIRY IS A REAL ONE: zero, or a computed lifetime that reached it, is
+	// refused, never taken as a key that lasts until revoked.
+	expiryGiven := false
+	fs.Visit(func(f *flag.Flag) { expiryGiven = expiryGiven || f.Name == "expires-in" })
+	if expiryGiven && (*expiresIn <= 0 || *expiresIn > maxKeyExpiry) {
+		return fmt.Errorf("billet applications keys create --expires-in is %s; it is more than 0 and at most %s; "+
+			"leave it out for a key that lasts until revoked", *expiresIn, maxKeyExpiry)
 	}
 
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
 	}
@@ -587,7 +641,7 @@ func cmdKeysCreate(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	var expires time.Time
-	if *expiresIn > 0 {
+	if expiryGiven {
 		expires = time.Now().Add(*expiresIn)
 	}
 
@@ -598,17 +652,28 @@ func cmdKeysCreate(ctx context.Context, env cli.Env, args []string) error {
 	}
 
 	// THE KEY ONCE, ON STDOUT ALONE, so it can be piped where it goes; what it is,
-	// and that it is never shown again, on stderr.
+	// and that it is never shown again, on stderr. A write that fails lost the only
+	// copy there is, so the key is named for its revocation and the command fails.
+	var shown []byte
 	if *asJSON {
 		out := struct {
 			keyJSON
 			Key string `json:"key"`
 		}{keyJSON: keyOut(&made, time.Now()), Key: key.Reveal()}
-		if err := printJSON(env, "key", out); err != nil {
-			return err
+		body, err := json.MarshalIndent(out, "", "  ")
+		if err != nil {
+			return fmt.Errorf("encode key %s: revoke it with `billet applications keys revoke %s`: %w", made.ID,
+				made.ID, err)
 		}
+		body = append(body, '\n')
+		shown = body
 	} else {
-		fmt.Fprintln(env.Stdout, key.Reveal())
+		shown = []byte(key.Reveal() + "\n")
+	}
+	if _, err := env.Stdout.Write(shown); err != nil {
+		return fmt.Errorf("billet applications keys create: key %s was made, but it could not be written out, and "+
+			"billet keeps no copy; revoke it with `billet applications keys revoke %s` and make another: %w",
+			made.ID, made.ID, err)
 	}
 
 	fmt.Fprintf(env.Stderr, "Made key %s (%s) of application %s, carrying %s.\n", made.ID, made.Prefix,
@@ -628,7 +693,7 @@ func cmdKeysList(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forReading)
 	if err != nil {
 		return err
 	}
@@ -658,6 +723,35 @@ func cmdKeysList(ctx context.Context, env cli.Env, args []string) error {
 	return nil
 }
 
+// holdsWholeKey says an argument carries more of an application's key than its
+// listed prefix, anywhere in it (a flag's value included), so it may be the key.
+func holdsWholeKey(arg string) bool {
+	i := strings.Index(arg, webauth.ApplicationKeyPrefix)
+	if i < 0 {
+		return false
+	}
+
+	// THE LISTED PREFIX IS bak_ AND EIGHT CHARACTERS: a run of key characters past
+	// that is more of a key than an operator is ever shown.
+	run := 0
+	for _, c := range arg[i+len(webauth.ApplicationKeyPrefix):] {
+		if !isKeyChar(c) {
+			break
+		}
+		run++
+	}
+
+	return run > keyListedChars || holdsWholeKey(arg[i+len(webauth.ApplicationKeyPrefix):])
+}
+
+// isKeyChar says c is one of the base64url characters a key is written in.
+func isKeyChar(c rune) bool {
+	return strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_", c)
+}
+
+// keyListedChars is how many of a key's characters its listed prefix shows.
+const keyListedChars = 8
+
 // maxKeyRead bounds what a revoke reads from stdin for a key.
 const maxKeyRead = 1024
 
@@ -670,20 +764,16 @@ func cmdKeysRevoke(ctx context.Context, env cli.Env, args []string) error {
 		return err
 	}
 
-	// A WHOLE KEY IS NEVER AN ARGUMENT, which every process on the host can read: one
-	// given there is refused, unread, and the operator is told how to give it.
+	// A WHOLE KEY AS AN ARGUMENT was refused before anything was parsed
+	// (runApplications).
 	switch {
 	case *fromStdin && named != "":
 		return errors.New("billet applications keys revoke: give a key's id or prefix, or --stdin, not both")
 	case !*fromStdin && named == "":
 		return errors.New("usage: billet applications keys revoke <key id or prefix> | --stdin")
-	case strings.HasPrefix(named, webauth.ApplicationKeyPrefix) &&
-		len(named) > len(webauth.ApplicationKeyPrefix)+len("12345678"):
-		return errors.New("billet applications keys revoke: that is a whole key, which is never given as an " +
-			"argument; give its id or its listed prefix, or pipe the key to --stdin")
 	}
 
-	_, a, closeDB, err := openApplications(ctx, env, *cfgPath)
+	_, a, closeDB, err := openApplications(ctx, env, *cfgPath, forWriting)
 	if err != nil {
 		return err
 	}

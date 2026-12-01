@@ -12,7 +12,11 @@ import (
 
 // edgeApplications is the edge's store of applications' keys, and the API's
 // reader of an application, over the ledger (#1025).
-type edgeApplications struct{ a *alloc.Allocator }
+type edgeApplications struct {
+	a *alloc.Allocator
+	// now is the clock a key is judged by, the edge's own.
+	now func() time.Time
+}
 
 func edgeKeyFrom(k *alloc.ApplicationKey) edge.ApplicationKey {
 	return edge.ApplicationKey{ID: k.ID, ApplicationID: k.ApplicationID, ApplicationName: k.ApplicationName,
@@ -77,7 +81,7 @@ func (s edgeApplications) Application(ctx context.Context, id, keyID string) (ap
 		return api.ApplicationView{}, api.ErrNoApplication
 	case err != nil:
 		return api.ApplicationView{}, err
-	case k.ApplicationID != id || !k.StandsAt(time.Now()):
+	case k.ApplicationID != id || !k.StandsAt(s.now()):
 		return api.ApplicationView{}, api.ErrNoApplication
 	}
 

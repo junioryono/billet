@@ -154,7 +154,7 @@ func (s *Server) authenticated(next http.Handler, resource string) http.Handler 
 			if a.perRequest {
 				over = refuseExpired
 			}
-			s.challenge(w, authentication{refused: over, bearer: a.bearer}, resource)
+			s.challenge(w, authentication{refused: over, bearer: a.bearer, applicationKey: a.applicationKey}, resource)
 			over.write(w, s.cookies)
 
 			return

@@ -121,18 +121,33 @@ func TestAnApplicationsKeyReachesTheAssembledEdgeUntilItIsRevoked(t *testing.T) 
 	code, body := call("/api/v1/application", key)
 	var got struct {
 		ID, Name string
-		Key      struct{ Scopes []string }
+		Key      struct {
+			Prefix string
+			Scopes []string
+		}
 	}
 	if code != http.StatusOK || json.Unmarshal(body, &got) != nil || got.ID != app.ID || got.Name != "backend" ||
 		strings.Join(got.Key.Scopes, " ") != "browser:sessions" {
 		t.Fatalf("the key at its application's route: %d %s", code, body)
 	}
-	if code, body := call("/api/v1/jobs", key); code != http.StatusForbidden {
+	// THE ANSWER LISTS THE KEY BY ITS PREFIX, the key's own first characters, and
+	// never carries the key.
+	if !strings.HasPrefix(key, got.Key.Prefix) || len(got.Key.Prefix) != len("bak_")+8 ||
+		strings.Contains(string(body), key) {
+		t.Errorf("the answer shows the key as %q: %s", got.Key.Prefix, body)
+	}
+	if code, body := call("/api/v1/jobs", key); code != http.StatusForbidden ||
+		!strings.Contains(string(body), "an application's key acts for its application") {
 		t.Errorf("the key at a person's route: %d %s", code, body)
 	}
 
 	run(key+"\n", "keys", "revoke", "--stdin")
 	if code, body := call("/api/v1/application", key); code != http.StatusUnauthorized {
 		t.Errorf("a revoked key's next request: %d %s", code, body)
+	}
+	// THE EDGE REFUSES IT, NOT ONLY THE ROUTE: a key that got past the edge would be
+	// answered 403 at a person's route, never 401.
+	if code, body := call("/api/v1/jobs", key); code != http.StatusUnauthorized {
+		t.Errorf("a revoked key at a person's route: %d %s", code, body)
 	}
 }

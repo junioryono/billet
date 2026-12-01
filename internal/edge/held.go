@@ -196,7 +196,12 @@ func (s *Server) tick(ctx context.Context, src heldSource, p *heldPhase, now tim
 		return
 	}
 
-	p.since, p.after = s.lookHeld(ctx, src, p.since, p.after, now)
+	// THE LOOK HAS HALF THE PHASE, the reconciliation what is left: a look that keeps
+	// stalling would otherwise spend the whole budget every pass, and the one check
+	// that does not depend on it would never run.
+	look, endLook := context.WithTimeout(ctx, watchPhaseBudget/2)
+	p.since, p.after = s.lookHeld(look, src, p.since, p.after, now)
+	endLook()
 	if p.pass.underway() || now.Sub(p.reconciled) >= reconcileEvery {
 		if p.pass.after(s.reconcileHeld(ctx, src, now, p.pass.next(src.set.ids()))) {
 			p.reconciled = s.opts.Now()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,11 @@ type memKeys struct {
 	// unrecorded leaves a use off the key's row, as a write that has not landed
 	// does, so only the edge's own memory holds the next request back.
 	unrecorded bool
+	// stallEnded makes the ended-since read wait out its caller's budget, as a
+	// ledger that does not answer it does.
+	stallEnded bool
+	// forgot is the bound of each sweep asked of it.
+	forgot []time.Time
 }
 
 func newMemKeys() *memKeys {
@@ -78,7 +84,16 @@ func (m *memKeys) ByID(_ context.Context, id string) (ApplicationKey, error) {
 	return *k, nil
 }
 
-func (m *memKeys) EndedSince(_ context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error) {
+func (m *memKeys) EndedSince(ctx context.Context, since time.Time, afterID string, limit int) ([]EndedSession, error) {
+	m.mu.Lock()
+	stalled := m.stallEnded
+	m.mu.Unlock()
+	if stalled {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -108,7 +123,14 @@ func (m *memKeys) Touch(_ context.Context, id string, at time.Time) error {
 	return nil
 }
 
-func (m *memKeys) Forget(context.Context, time.Time) (int64, error) { return 0, nil }
+func (m *memKeys) Forget(_ context.Context, before time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.forgot = append(m.forgot, before)
+
+	return 0, nil
+}
 
 // touched is how many uses were recorded.
 func (m *memKeys) touched() int {
@@ -209,7 +231,7 @@ func TestAnApplicationsKeyIsRefusedUnlessItStands(t *testing.T) {
 		"an unknown key":      {key: otherKey, status: http.StatusUnauthorized, words: "not one this control plane holds"},
 		"a revoked key":       {edit: func(k *ApplicationKey) { k.RevokedAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "revoked"},
 		"a removed app":       {edit: func(k *ApplicationKey) { k.ApplicationRemovedAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "revoked"},
-		"an expired key":      {edit: func(k *ApplicationKey) { k.ExpiresAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "expired"},
+		"an expired key":      {edit: func(k *ApplicationKey) { k.ExpiresAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "ask the operator for another"},
 		"an unknown scope":    {edit: func(k *ApplicationKey) { k.Scopes = []string{"browser:everything"} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
 		"no scope at all":     {edit: func(k *ApplicationKey) { k.Scopes = nil }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
 		"a ledger that fails": {fail: true, status: http.StatusServiceUnavailable, words: "could not be checked"},
@@ -341,6 +363,104 @@ func TestAKeysEndTheLookMissedIsReconciled(t *testing.T) {
 	})
 }
 
+// A LOOK THAT NEVER ANSWERS DOES NOT STARVE THE RECONCILIATION: with the ended-since
+// read stalling every pass, the row of each key in use is still read, and a
+// revoked one's request ended.
+func TestAStalledLookStillLetsAKeysEndBeReconciled(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		r.keys.mu.Lock()
+		r.keys.stallEnded = true
+		r.keys.mu.Unlock()
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Watch(ctx)
+
+		done := make(chan int, 1)
+		go func() { done <- r.do(http.MethodGet, "/api/v1/wait", bearer(appKey)).Code }()
+		<-r.api.entered
+
+		r.keys.edit(func(k *ApplicationKey) { k.RevokedAt = time.Now() })
+		time.Sleep(reconcileEvery + 2*watchPhaseBudget + 2*watchEvery)
+		synctest.Wait()
+
+		select {
+		case <-r.api.ended:
+		default:
+			t.Fatal("a stalled look kept the reconciliation from ending a revoked key's request")
+		}
+		<-done
+		stop()
+	})
+}
+
+// THE SWEEP FORGETS KEYS THAT ENDED A RETENTION AGO, every hour, on an edge that
+// mints no tokens.
+func TestTheSweepForgetsOldApplicationKeys(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		r := newKeyRig(t, time.Now, false)
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		go r.srv.Sweep(ctx)
+
+		time.Sleep(sweepEvery + time.Second)
+		synctest.Wait()
+
+		r.keys.mu.Lock()
+		forgot := slices.Clone(r.keys.forgot)
+		r.keys.mu.Unlock()
+		if len(forgot) != 1 || !forgot[0].Equal(time.Now().Add(-time.Second).Add(-sessionsKept)) {
+			t.Errorf("an hour's sweep asked the keys to forget before %v; want once, %s ago", forgot, sessionsKept)
+		}
+		stop()
+	})
+}
+
+// A KEY'S STAMP OF USE IS FORGOTTEN ONCE IT IS TWO MINUTES OLD, so the edge's
+// memory of keys holds only those used lately.
+func TestAKeysStampOfUseIsForgottenOnceOld(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, false)
+	now := r.clock.Now()
+	r.srv.touchMu.Lock()
+	r.srv.touched["old"] = now.Add(-touchKept)
+	r.srv.touched["recent"] = now.Add(-touchKept + time.Second)
+	r.srv.touchMu.Unlock()
+
+	r.srv.pruneTouches(now)
+
+	r.srv.touchMu.Lock()
+	defer r.srv.touchMu.Unlock()
+	if _, ok := r.srv.touched["old"]; ok {
+		t.Error("a stamp two minutes old was kept")
+	}
+	if _, ok := r.srv.touched["recent"]; !ok {
+		t.Error("a stamp under two minutes old was forgotten")
+	}
+}
+
+// A KEY'S GRANT THAT ENDS BETWEEN ITS AUTHENTICATION AND ITS DISPATCH is refused as
+// a key's, with no OAuth challenge, on an edge that mints tokens too.
+func TestAKeyEndedBeforeDispatchIsNotChallenged(t *testing.T) {
+	t.Parallel()
+
+	r := newKeyRig(t, nil, true)
+	r.srv.authenticatedHook = func() { r.srv.keys.end(keyID) }
+
+	rec := r.do(http.MethodGet, "/api/v1/who", bearer(appKey))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("a key whose grant ended before dispatch: %d %s", rec.Code, rec.Body)
+	}
+	if c := rec.Header().Get("WWW-Authenticate"); c != "" {
+		t.Errorf("a key's late refusal challenged it with %q", c)
+	}
+}
+
 // A KEY'S USE IS RECORDED AT MOST ONCE A MINUTE, off the request's path, and not
 // at all while the row says it was used within the minute.
 func TestAKeysUseIsRecordedAtMostOnceAMinute(t *testing.T) {
@@ -375,7 +495,9 @@ func TestAKeysUseIsRecordedAtMostOnceAMinute(t *testing.T) {
 		// handover say, is not written again.
 		fresh := newKeyRig(t, time.Now, false)
 		fresh.keys.edit(func(k *ApplicationKey) { k.LastUsedAt = time.Now() })
-		fresh.do(http.MethodGet, "/api/v1/who", bearer(appKey))
+		if rec := fresh.do(http.MethodGet, "/api/v1/who", bearer(appKey)); rec.Code != http.StatusOK {
+			t.Fatalf("a key used a moment ago: %d %s", rec.Code, rec.Body)
+		}
 		synctest.Wait()
 		if n := fresh.keys.touched(); n != 0 {
 			t.Errorf("a key used a moment ago was recorded %d times", n)

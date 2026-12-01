@@ -23,7 +23,7 @@ func TestTheApplicationsStoreTranslatesTheLedgersAnswers(t *testing.T) {
 	t.Parallel()
 
 	a := bareAllocator(t)
-	store := edgeApplications{a: a}
+	store := edgeApplications{a: a, now: time.Now}
 	ctx := t.Context()
 
 	newApp := func(name string) alloc.Application {

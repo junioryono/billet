@@ -12,7 +12,9 @@ package application
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -90,27 +92,37 @@ const window = time.Minute
 
 // AdmitSession is the one rule a new browser session is admitted by: open is how
 // many of the application's sessions still count (not yet proved gone), and
-// started how many it started in the minute up to now, the oldest of them at
-// oldest. Nil admits; an *Exceeded refuses, the concurrency quota asked first.
-func (q Quotas) AdmitSession(open, started int, oldest, now time.Time) error {
+// starts when each session it started in the minute up to now started, in any
+// order. Nil admits; an *Exceeded refuses, the concurrency quota asked first.
+// Its caller is #1022's session start, in the transaction that records it.
+func (q Quotas) AdmitSession(open int, starts []time.Time, now time.Time) error {
 	if open >= q.ConcurrentSessions {
 		return &Exceeded{Which: QuotaConcurrentSessions, Limit: q.ConcurrentSessions}
 	}
 
-	if started >= q.SessionsPerMinute {
-		// NEVER LESS THAN A SECOND: an oldest start the caller read a moment ago
-		// can leave the window between the count and the answer, and Retry-After
-		// counts whole seconds.
-		wait := max(oldest.Add(window).Sub(now), time.Second)
-
-		return &Exceeded{Which: QuotaSessionsPerMinute, Limit: q.SessionsPerMinute, RetryAfter: wait.Round(time.Second)}
+	if len(starts) < q.SessionsPerMinute {
+		return nil
 	}
 
-	return nil
+	// THE START WHOSE LEAVING THE MINUTE ADMITS ONE MORE, which is the oldest only
+	// while the quota is what it was: after an operator lowers it, more starts than
+	// it allows are in the minute, and as many of the oldest must leave first.
+	sorted := slices.Clone(starts)
+	slices.SortFunc(sorted, func(a, b time.Time) int { return a.Compare(b) })
+	freeing := sorted[len(sorted)-q.SessionsPerMinute]
+
+	// NEVER LESS THAN A SECOND, since Retry-After counts whole seconds and a start
+	// read a moment ago can leave between the count and the answer; and UNROUNDED,
+	// since the answer rounds it up once, so a client that waits as told is never
+	// early.
+	wait := max(freeing.Add(window).Sub(now), time.Second)
+
+	return &Exceeded{Which: QuotaSessionsPerMinute, Limit: q.SessionsPerMinute, RetryAfter: wait}
 }
 
 // AdmitContext is the rule a new browser context is admitted by: held is how many
-// the application keeps now.
+// the application keeps now. Its caller is #1023's context creation, in the
+// transaction that records it.
 func (q Quotas) AdmitContext(held int) error {
 	if held >= q.Contexts {
 		return &Exceeded{Which: QuotaContexts, Limit: q.Contexts}
@@ -137,7 +149,7 @@ func CheckName(name string, required bool) error {
 		return fmt.Errorf("application: a name is at most %d bytes", maxNameBytes)
 	case !utf8.ValidString(name):
 		return errors.New("application: a name is UTF-8")
-	case name != "" && (unicode.IsSpace(rune(name[0])) || unicode.IsSpace(rune(name[len(name)-1]))):
+	case strings.TrimSpace(name) != name:
 		return errors.New("application: a name has no space at either end")
 	}
 

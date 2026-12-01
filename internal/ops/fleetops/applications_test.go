@@ -121,7 +121,8 @@ func TestAnOperatorRegistersAnApplicationAndMakesItAKey(t *testing.T) {
 		t.Errorf("show printed:\n%s", shown)
 	}
 
-	if err := appsErr(t, cfg, "", "keys", "create", "backend", "--scopes", "workspaces"); err == nil {
+	if err := appsErr(t, cfg, "", "keys", "create", "backend", "--scopes", "workspaces"); err == nil ||
+		!strings.Contains(err.Error(), "not a scope a key may carry") {
 		t.Error("a key with a scope no application's key carries was made")
 	}
 }
@@ -158,7 +159,8 @@ func TestAnOperatorRevokesAKeyWithoutNamingItInArgv(t *testing.T) {
 	if !revoked(whole) {
 		t.Error("the key piped to --stdin was not revoked")
 	}
-	if err := appsErr(t, cfg, whole+"\n", "keys", "revoke", "--stdin"); err == nil {
+	if err := appsErr(t, cfg, whole+"\n", "keys", "revoke", "--stdin"); err == nil ||
+		!strings.Contains(err.Error(), "had already been revoked") {
 		t.Error("a second revocation of one key succeeded")
 	}
 
@@ -178,9 +180,128 @@ func TestAnOperatorRevokesAKeyWithoutNamingItInArgv(t *testing.T) {
 		t.Error("the key named by its id's start was not revoked")
 	}
 
-	if err := appsErr(t, cfg, "", "keys", "revoke", "short"); err == nil {
-		t.Error("a name too short to be a key's id was taken")
+	// A NAME TOO SHORT TO BE AN ID'S PREFIX names nothing, though a standing key's id
+	// starts with it.
+	short := newKey()
+	sk, err := a.ApplicationKeyByHash(t.Context(), webauth.Secret(short).Hash())
+	if err != nil {
+		t.Fatal(err)
 	}
+	if err := appsErr(t, cfg, "", "keys", "revoke", sk.ID[:4]); err == nil ||
+		!strings.Contains(err.Error(), "is not a key's id, a prefix of") || revoked(short) {
+		t.Errorf("four digits of an id: %v, revoked %v", err, revoked(short))
+	}
+
+	// A WHOLE KEY ANYWHERE IN THE ARGUMENTS is refused before anything is parsed,
+	// quoted or kept: as a stray argument, and as a label.
+	for _, args := range [][]string{
+		{"keys", "revoke", sk.ID, short},
+		{"keys", "create", "backend", "--scopes", "browser:sessions", "--label", "the key is " + short},
+	} {
+		err := appsErr(t, cfg, "", args...)
+		if err == nil || strings.Contains(err.Error(), short) ||
+			!strings.Contains(err.Error(), "never given as an argument") {
+			t.Errorf("%v: %v", args[:2], err)
+		}
+	}
+	if revoked(short) {
+		t.Error("a command refused for a whole key in its arguments revoked it")
+	}
+}
+
+// failingWriter is a stdout whose every write fails, as a full disk's does.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("no space left on device") }
+
+// A KEY THAT COULD NOT BE WRITTEN OUT IS NAMED FOR ITS REVOCATION, and the command
+// fails: billet keeps no copy of it. A given expiry is a real one.
+func TestAKeyIsNeverMadeSilentlyLostOrForever(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	apps(t, cfg, "", "create", "--name", "backend", "--owner", "acme")
+
+	var errs bytes.Buffer
+	env := cli.Env{Stdout: failingWriter{}, Stderr: &errs, Stdin: strings.NewReader(""), Getenv: os.Getenv}
+	err := runApplications(t.Context(), env, []string{"keys", "create", "backend", "--scopes", "browser:sessions",
+		"--config", cfg}, acmeOwner)
+	if err == nil || !strings.Contains(err.Error(), "could not be written out") {
+		t.Fatalf("a key whose write failed: %v", err)
+	}
+	keys := mustKeys(t, cfg)
+	if len(keys) != 1 || !strings.Contains(err.Error(), "keys revoke "+keys[0].ID) {
+		t.Errorf("the failure %v does not name the one key made, %v", err, keys)
+	}
+
+	for _, bad := range []string{"0s", "-1h", "43801h"} {
+		if err := appsErr(t, cfg, "", "keys", "create", "backend", "--scopes", "browser:sessions", "--expires-in",
+			bad); err == nil || !strings.Contains(err.Error(), "more than 0") {
+			t.Errorf("--expires-in %s: %v", bad, err)
+		}
+	}
+	if n := len(mustKeys(t, cfg)); n != 1 {
+		t.Errorf("refused expiries made keys: %d in all", n)
+	}
+}
+
+// mustKeys is the keys of the application named backend.
+func mustKeys(t *testing.T, cfg string) []alloc.ApplicationKey {
+	t.Helper()
+
+	a := ledgerOf(t, cfg)
+	app, err := a.ApplicationNamed(t.Context(), "backend")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := a.ApplicationKeys(t.Context(), app.ID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return keys
+}
+
+// THE CONFIGURATION'S DEFAULTS AND CEILINGS ARE WHAT THE COMMANDS HOLD QUOTAS TO,
+// and an edge taking keys is not told it takes none.
+func TestTheCommandsHoldQuotasToTheConfiguration(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	body, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const anchor = "  max_memory: 32GiB\n"
+	if !bytes.Contains(body, []byte(anchor)) {
+		t.Fatal("the jobs config has changed, so this edit tests nothing")
+	}
+	edge := anchor + `  edge:
+    listen: 127.0.0.1:18443
+    public_url: http://127.0.0.1:18443
+    oidc:
+      - name: corp
+        issuer: https://idp.example.com
+        audience: billet
+        grant: {owners: [acme]}
+    applications:
+      defaults: {concurrent_sessions: 3}
+      ceilings: {concurrent_sessions: 4}
+`
+	if err := os.WriteFile(cfg, bytes.Replace(body, []byte(anchor), []byte(edge), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, notes := apps(t, cfg, "", "create", "--name", "backend", "--owner", "acme")
+	if strings.Contains(notes, "takes no application") {
+		t.Errorf("an edge taking keys was said to take none: %q", notes)
+	}
+	app, err := ledgerOf(t, cfg).ApplicationNamed(t.Context(), "backend")
+	if err != nil || app.Quotas.ConcurrentSessions != 3 {
+		t.Fatalf("registered with %+v, %v; want the configured default of 3", app.Quotas, err)
+	}
+
+	if err := appsErr(t, cfg, "", "quota", "backend", "--concurrent-sessions", "5"); err == nil ||
+		!strings.Contains(err.Error(), "ceiling of 4") {
+		t.Errorf("past the configured ceiling: %v", err)
+	}
+	apps(t, cfg, "", "quota", "backend", "--concurrent-sessions", "4")
 }
 
 // QUOTAS ARE RAISED WITHIN THE CEILING, and a removal ends the application and
@@ -198,10 +319,11 @@ func TestAnOperatorSetsQuotasAndRemovesAnApplication(t *testing.T) {
 		app.Quotas.ConcurrentSessions != config.DefaultApplicationQuotas.ConcurrentSessions {
 		t.Fatalf("after the change: %+v, %v", app.Quotas, err)
 	}
-	if err := appsErr(t, cfg, "", "quota", "backend"); err == nil {
+	if err := appsErr(t, cfg, "", "quota", "backend"); err == nil || !strings.Contains(err.Error(), "give --contexts") {
 		t.Error("a quota change naming no quota succeeded")
 	}
-	if err := appsErr(t, cfg, "", "quota", "backend", "--sessions-per-minute", "601"); err == nil {
+	if err := appsErr(t, cfg, "", "quota", "backend", "--sessions-per-minute", "601"); err == nil ||
+		!strings.Contains(err.Error(), "ceiling") {
 		t.Error("a quota past its ceiling was set")
 	}
 
@@ -213,7 +335,8 @@ func TestAnOperatorSetsQuotasAndRemovesAnApplication(t *testing.T) {
 	if err != nil || k.RevokedAt.IsZero() || k.RevokedReason != alloc.ApplicationKeyApplicationRemoved {
 		t.Errorf("the key after its application's removal: %+v, %v", k, err)
 	}
-	if err := appsErr(t, cfg, "", "keys", "create", app.ID, "--scopes", "browser:sessions"); err == nil {
+	if err := appsErr(t, cfg, "", "keys", "create", app.ID, "--scopes", "browser:sessions"); !errors.Is(err,
+		alloc.ErrApplicationRemoved) {
 		t.Error("a removed application was made a key")
 	}
 }

@@ -7,36 +7,57 @@ import (
 	"time"
 )
 
+// startsAgo is a start ago before now for each of agos, newest first.
+func startsAgo(now time.Time, agos ...time.Duration) []time.Time {
+	out := make([]time.Time, 0, len(agos))
+	for _, ago := range agos {
+		out = append(out, now.Add(-ago))
+	}
+
+	return out
+}
+
 // EACH QUOTA REFUSES AT ITS LIMIT AND NOT BELOW, names itself, and the rate says
-// how long until the oldest start leaves the minute.
+// how long until the start whose leaving admits one more leaves the minute.
 func TestEachQuotaRefusesAtItsLimitAndSaysWhich(t *testing.T) {
 	t.Parallel()
 
 	q := Quotas{Contexts: 3, ConcurrentSessions: 2, SessionsPerMinute: 5}
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	s := time.Second
 
-	if err := q.AdmitSession(1, 4, now.Add(-30*time.Second), now); err != nil {
+	if err := q.AdmitSession(1, startsAgo(now, s, 2*s, 3*s, 30*s), now); err != nil {
 		t.Errorf("below both limits: %v", err)
 	}
 
 	var ex *Exceeded
-	if err := q.AdmitSession(2, 0, time.Time{}, now); !errors.As(err, &ex) || ex.Which != QuotaConcurrentSessions ||
+	if err := q.AdmitSession(2, nil, now); !errors.As(err, &ex) || ex.Which != QuotaConcurrentSessions ||
 		ex.Limit != 2 || ex.RetryAfter != 0 {
 		t.Errorf("at the concurrency limit: %#v", err)
 	}
 
 	// THE CONCURRENCY QUOTA IS ASKED FIRST: a session over both says it holds too
 	// many, which no wait cures.
-	if err := q.AdmitSession(2, 5, now.Add(-10*time.Second), now); !errors.As(err, &ex) ||
+	if err := q.AdmitSession(2, startsAgo(now, s, s, s, s, 10*s), now); !errors.As(err, &ex) ||
 		ex.Which != QuotaConcurrentSessions {
 		t.Errorf("over both: %#v", err)
 	}
 
-	if err := q.AdmitSession(0, 5, now.Add(-40*time.Second), now); !errors.As(err, &ex) ||
+	// THE OLDEST, in any order given, at the quota.
+	if err := q.AdmitSession(0, startsAgo(now, 5*s, 40*s, s, 2*s, 3*s), now); !errors.As(err, &ex) ||
 		ex.Which != QuotaSessionsPerMinute || ex.RetryAfter != 20*time.Second {
 		t.Errorf("at the rate limit: %#v", err)
 	}
-	if err := q.AdmitSession(0, 5, now.Add(-2*time.Minute), now); !errors.As(err, &ex) || ex.RetryAfter != time.Second {
+
+	// PAST THE QUOTA, as after an operator lowered it from 7 to 5: the two oldest
+	// leaving frees nothing, and the third oldest (30 s ago) is the one waited for.
+	if err := q.AdmitSession(0, startsAgo(now, 50*s, 45*s, 30*s, 3*s, 2*s, s, s), now); !errors.As(err, &ex) ||
+		ex.RetryAfter != 30*time.Second {
+		t.Errorf("past a lowered quota: %#v; want 30s", err)
+	}
+
+	if err := q.AdmitSession(0, startsAgo(now, 2*time.Minute, s, s, s, s), now); !errors.As(err, &ex) ||
+		ex.RetryAfter != time.Second {
 		t.Errorf("a stale oldest start waits %v, want a second at least", ex.RetryAfter)
 	}
 
@@ -78,7 +99,7 @@ func TestQuotasAreWithinTheirCeiling(t *testing.T) {
 func TestANameIsOneBilletKeeps(t *testing.T) {
 	t.Parallel()
 
-	for _, ok := range []string{"backend", "Production backend", "ünïcode-ok", strings.Repeat("a", 64)} {
+	for _, ok := range []string{"backend", "Production backend", "ünïcode-ok", "déjà", strings.Repeat("a", 64)} {
 		if err := CheckName(ok, true); err != nil {
 			t.Errorf("%q refused: %v", ok, err)
 		}
