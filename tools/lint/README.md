@@ -32,6 +32,8 @@ results[name] = out
 
 **An unused directive is reported too**, which is the rule `.golangci.yml` already sets for `nolintlint` (`allow-unused: false`). A directive that suppresses nothing today is a standing licence for whatever lands on that line next, carrying a reason written for something else. Deleting a stale one costs nothing; keeping it costs the guarantee.
 
+**A directive is placed by its physical line.** A `//line` directive does not move it: the line a directive covers is the one it is written on or above in the file, never the line a directive remaps it to.
+
 **A trailing directive covers only its own line.** The "line below" rule applies to a directive alone on its line, where the intent is unambiguous — reaching further would silence a finding nobody wrote a reason for, which is the exact failure the mandatory reason exists to prevent.
 
 ## Analyzers
@@ -67,7 +69,7 @@ In `_test.go` files (by the file's own name, not a `//line` directive's), it rep
 - its mode is **not a constant**, or not an argument of its own (`os.WriteFile(args())`), because a helper that takes the mode as a parameter is how a bare executable write hides (46 `0o755` writes in `internal/ops/host` and `scripts/` did), and could-not-tell is never safe;
 - either function is **taken as a value**, because its mode is then chosen wherever it is called.
 
-An `os.OpenFile` whose constant flags are read-only makes no write descriptor and is not reported, whatever its mode.
+An `os.OpenFile` whose constant flags are read-only makes no write descriptor and is not reported, whatever its mode. A method expression, `(*os.Root).OpenFile(root, …)`, passes the receiver first, and the flags and the mode are read one argument along.
 
 **The exemption is the lock, not a name.** A write passes when its innermost enclosing function has called `syscall.ForkLock.Lock()` in an earlier top-level statement with no top-level `syscall.ForkLock.Unlock()` since (a deferred Unlock leaves it held). So `forkSafeWriteFile` passes because it locks, a helper of that name that forgot to lock is reported, and a stub writer of another name that locks, writes and unlocks passes.
 
@@ -84,6 +86,7 @@ In a package with a `forkSafeWriteFile`, a helper that takes the mode from its c
 - Files other than `_test.go` ones, and generated files.
 - A data-mode write over a file already made executable, such as `os.WriteFile(path, body, 0o600)` over a stub: the mode applies only when the file is created, so the descriptor is open on an executable all the same. Telling that apart means following a path from one call to another; a test that rewrites a stub writes it through `forkSafeWriteFile` again.
 - `os.Create` followed by `os.Chmod`, and `os.CopyFS` of an executable. The same race holds, nothing in billet's tests does it, and following a path from the write to the chmod is not this analyzer.
+- A lock released by a helper the locking function calls. The analyzer reads one function at a time, and no billet helper unlocks for its caller.
 - Whether an `os.OpenFile` under the lock keeps it until `Close`. The fix it points to is `forkSafeWriteFile`, which cannot get that wrong.
 - A raw or native fork that does not take `syscall.ForkLock`.
 

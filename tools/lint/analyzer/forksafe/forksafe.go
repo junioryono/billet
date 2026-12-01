@@ -74,6 +74,9 @@
 //   - Whether an os.OpenFile under the lock keeps it until Close. The descriptor
 //     is open until then, so a lock released earlier protects nothing; the fix
 //     this analyzer points to is forkSafeWriteFile, which cannot get that wrong.
+//   - A lock released by another function the locking one calls, a helper that
+//     unlocks it. The analyzer reads one function at a time, and no billet helper
+//     does that.
 //   - A raw or native fork that does not take syscall.ForkLock. Nothing in billet
 //     makes one.
 package forksafe
@@ -224,7 +227,7 @@ func (c *checker) inspect(n ast.Node, held bool) {
 			c.called[ident] = true
 
 			if !held && !c.judged[n] {
-				c.judgeCall(ident, n, at)
+				c.judgeCall(ident, n, at+c.receiverArgs(n.Fun))
 			}
 
 		case *ast.Ident:
@@ -263,7 +266,7 @@ func (c *checker) judgeLater(call *ast.CallExpr) {
 
 	c.called[ident] = true
 	c.judged[call] = true
-	c.judgeCall(ident, call, at)
+	c.judgeCall(ident, call, at+c.receiverArgs(call.Fun))
 }
 
 // judgeCall reports a write made outside the lock whose mode has, or may have, an
@@ -277,7 +280,8 @@ func (c *checker) judgeCall(ident *ast.Ident, call *ast.CallExpr, at int) {
 		return
 	}
 
-	if ident.Name == "OpenFile" && c.readOnly(call.Args[1]) {
+	// The flags sit just before the mode, wherever a receiver moved both.
+	if ident.Name == "OpenFile" && c.readOnly(call.Args[at-1]) {
 		return
 	}
 
@@ -297,7 +301,8 @@ func (c *checker) judgeCall(ident *ast.Ident, call *ast.CallExpr, at int) {
 			"fork by a parallel test inherits the open write descriptor, and exec of the "+
 			"file fails with ETXTBSY until that child execs (Go issue 22315). Write it "+
 			"through this package's forkSafeWriteFile (forksafe_test.go or "+
-			"forksafe_ext_test.go), which holds syscall.ForkLock across the write",
+			"forksafe_ext_test.go), which holds syscall.ForkLock across the write, or hold "+
+			"syscall.ForkLock across this call as that helper does",
 		ident.Name, mode)
 }
 
@@ -324,6 +329,22 @@ func (c *checker) report(ident *ast.Ident, format string, args ...any) {
 	}
 
 	c.pass.Reportf(ident.Pos(), format, args...)
+}
+
+// receiverArgs is 1 when fun is a method expression, (*os.Root).WriteFile, whose
+// call passes the receiver as its first argument and so moves every other one
+// along by one; 0 otherwise.
+func (c *checker) receiverArgs(fun ast.Expr) int {
+	sel, ok := ast.Unparen(fun).(*ast.SelectorExpr)
+	if !ok {
+		return 0
+	}
+
+	if s, ok := c.pass.TypesInfo.Selections[sel]; ok && s.Kind() == types.MethodExpr {
+		return 1
+	}
+
+	return 0
 }
 
 // writer reports whether ident uses os.WriteFile or os.OpenFile, or os.Root's

@@ -97,6 +97,37 @@ func throughARoot(dir string) error {
 	return f.Close()
 }
 
+// A METHOD EXPRESSION PASSES THE RECEIVER FIRST, so every other argument moves
+// along by one: read from the old indices, OpenFile's flags would be its mode and
+// WriteFile's data would be one it cannot read.
+func throughAMethodExpression(root *os.Root) error {
+	if err := (*os.Root).WriteFile(root, "run.sh", nil, 0o755); err != nil { // want `os.WriteFile writes an executable \(mode 0o755\)`
+		return err
+	}
+
+	if err := (*os.Root).WriteFile(root, "data", nil, 0o644); err != nil {
+		return err
+	}
+
+	f, err := (*os.Root).OpenFile(root, "other.sh", os.O_CREATE|os.O_RDWR, 0o755) // want `os.OpenFile writes an executable \(mode 0o755\)`
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
+// AN OPEN FOR READING AND WRITING makes a write descriptor as surely as one for
+// writing only.
+func readWrite(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o755) // want `os.OpenFile writes an executable \(mode 0o755\)`
+	if err != nil {
+		return err
+	}
+
+	return f.Close()
+}
+
 // TAKEN AS A VALUE, its mode is chosen wherever it is called.
 func asAValue() func(string, []byte, os.FileMode) error {
 	return os.WriteFile // want `os.WriteFile taken as a value`
@@ -187,7 +218,20 @@ func throughAnAlias(path string) error {
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
 }
 
-// A READ LOCK excludes no fork: forkExec takes the read side itself.
+// AN UNLOCK THROUGH AN ALIAS after a plain Lock is a mention of the lock that is
+// not the plain shape, so the plain Lock above it is credited nothing.
+func lockedThenReleasedThroughAnAlias(path string) error {
+	syscall.ForkLock.Lock()
+
+	l := &syscall.ForkLock
+	l.Unlock()
+
+	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+}
+
+// A READ LOCK is not the shape billet's helpers take. forkExec takes the write
+// side, so a read lock would exclude it too, but the convention is Lock and the
+// analyzer credits nothing else.
 func readLocked(path string) error {
 	syscall.ForkLock.RLock()
 	defer syscall.ForkLock.RUnlock()

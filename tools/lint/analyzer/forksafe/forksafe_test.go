@@ -24,9 +24,13 @@ import (
 // writes an executable bare, and must stay quiet too.
 //
 // Each rule was broken once and this went red (#995): the //line file name, the
-// plain-shape and goto checks, go and defer, the read-only open both ways, the
-// spread call, the execute bits narrowed to the owner's, os.Root's methods, the
-// closure's own lock, the function value and a plain Unlock.
+// plain-shape and goto checks, an alias's mention of the lock, go and defer, the
+// read-only open both ways and its access mask narrowed to write-only, the spread
+// call, the execute bits narrowed to the owner's, os.Root's methods and a method
+// expression's shifted arguments, the closure's own lock, the function value, a
+// plain Unlock, and suppress's physical positions for indexing and for lookup
+// (package b maps its lines to 100 and up, so a lookup by the remapped line finds
+// no directive).
 func TestForkSafeFindsBareExecutableWritesAndStaysQuietOtherwise(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), forksafe.Analyzer, "a", "b")
 }
