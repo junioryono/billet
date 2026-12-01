@@ -148,6 +148,26 @@ func (c *countedClose) Close() error {
 	return c.Conn.Close()
 }
 
+// count is one of the fake's counters, read under its lock.
+func (f *fakeSource) count(of func(*fakeSource) int) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return of(f)
+}
+
+func (f *fakeSource) readCount() int { return f.count(func(f *fakeSource) int { return f.reads }) }
+func (f *fakeSource) dialCount() int { return f.count(func(f *fakeSource) int { return f.dials }) }
+func (f *fakeSource) useCount() int  { return f.count(func(f *fakeSource) int { return f.used }) }
+
+// setGuest replaces the guest's handler for the dials after it.
+func (f *fakeSource) setGuest(h http.Handler) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	f.guest = h
+}
+
 // closes is how many dialled connections the edge has closed.
 func (f *fakeSource) closes() int {
 	f.mu.Lock()
@@ -634,7 +654,7 @@ func TestAPreviewsStreamEndsWithItsSessionAndItsBinding(t *testing.T) {
 			cookie := pr.openPreview(pr.signIn())
 
 			streaming := make(chan struct{})
-			pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				w.WriteHeader(http.StatusOK)
 
 				if err := http.NewResponseController(w).Flush(); err != nil {
@@ -643,7 +663,7 @@ func TestAPreviewsStreamEndsWithItsSessionAndItsBinding(t *testing.T) {
 
 				close(streaming)
 				<-req.Context().Done()
-			})
+			}))
 
 			served := make(chan int, 1)
 
@@ -671,16 +691,16 @@ func TestAPreviewsStreamEndsWithItsSessionAndItsBinding(t *testing.T) {
 			}
 
 			// BOUND AGAIN: the next request reads the workspace again.
-			before := pr.source.reads
-			pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			before := pr.source.readCount()
+			pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, "after the move") //nolint:errcheck // the test reads what came back
-			})
+			}))
 
 			got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/",
 				func(req *http.Request) { req.AddCookie(cookie) })
-			if got.Code != http.StatusOK || got.Body.String() != "after the move" || pr.source.reads == before {
+			if got.Code != http.StatusOK || got.Body.String() != "after the move" || pr.source.readCount() == before {
 				t.Fatalf("after a move the preview answered %d %q having read the workspace %d more times",
-					got.Code, got.Body, pr.source.reads-before)
+					got.Code, got.Body, pr.source.readCount()-before)
 			}
 		})
 	}
@@ -765,7 +785,7 @@ func TestAPreviewOnAConnectionForAnotherNameIsRefused(t *testing.T) {
 		t.Fatalf("a preview on another name's connection answered %d, want 421", got.Code)
 	}
 
-	if pr.source.reads != 0 {
+	if pr.source.readCount() != 0 {
 		t.Error("the workspace was read for a misdirected request")
 	}
 }
@@ -855,10 +875,10 @@ func TestAPreviewIsNeverStoredByACache(t *testing.T) {
 	cookie := pr.openPreview(pr.signIn())
 	host := previewHostOf(3000, aWorkspace)
 
-	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000")
 		_, _ = io.WriteString(w, "cacheable") //nolint:errcheck // the test reads what came back
-	})
+	}))
 
 	got := pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(cookie) })
 	if cc := got.Header().Get("Cache-Control"); got.Code != http.StatusOK || cc != "private, no-store" {
@@ -976,12 +996,12 @@ func TestAPreviewAtItsLimitReadsNothing(t *testing.T) {
 			cookie := pr.openPreview(pr.signIn())
 			tc.fill(pr)
 
-			reads, sessionReads := pr.source.reads, pr.store.reads()
+			reads, sessionReads := pr.source.readCount(), pr.store.reads()
 
 			got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
-			if got.Code != tc.want || pr.source.reads != reads || pr.store.reads() != sessionReads {
+			if got.Code != tc.want || pr.source.readCount() != reads || pr.store.reads() != sessionReads {
 				t.Fatalf("%s: answered %d having read the workspace %d and the session %d more times, want %d and none",
-					name, got.Code, pr.source.reads-reads, pr.store.reads()-sessionReads, tc.want)
+					name, got.Code, pr.source.readCount()-reads, pr.store.reads()-sessionReads, tc.want)
 			}
 		})
 	}
@@ -996,7 +1016,7 @@ func TestAnOpenPreviewIsAuthorisedAgainWhileItStreams(t *testing.T) {
 	cookie := pr.openPreview(pr.signIn())
 
 	streaming := make(chan struct{})
-	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusOK)
 
 		if err := http.NewResponseController(w).Flush(); err != nil {
@@ -1005,7 +1025,7 @@ func TestAnOpenPreviewIsAuthorisedAgainWhileItStreams(t *testing.T) {
 
 		close(streaming)
 		<-req.Context().Done()
-	})
+	}))
 
 	served := make(chan struct{})
 
@@ -1041,7 +1061,7 @@ func TestARevokedPreviewEndsAWriteToABrowserThatStoppedReading(t *testing.T) {
 	pr := newPreviewRig(t)
 	cookie := pr.openPreview(pr.signIn())
 
-	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		chunk := make([]byte, 64<<10)
 
 		for {
@@ -1049,7 +1069,7 @@ func TestARevokedPreviewEndsAWriteToABrowserThatStoppedReading(t *testing.T) {
 				return
 			}
 		}
-	})
+	}))
 
 	returned := make(chan struct{})
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -1164,7 +1184,7 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 	pr := newPreviewRig(t)
 	cookie := pr.openPreview(pr.signIn())
 
-	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			return
@@ -1175,7 +1195,7 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 		_ = rw.Flush()                                                                                             //nolint:errcheck // the edge's answer is what is judged
 
 		_, _ = io.Copy(io.Discard, conn) //nolint:errcheck // held until the edge closes it
-	})
+	}))
 
 	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/ws", func(req *http.Request) {
 		req.AddCookie(cookie)
@@ -1186,8 +1206,8 @@ func TestAGuestsUnaskedProtocolSwitchIsRefused(t *testing.T) {
 		t.Fatalf("an unasked protocol switch answered %d, want 502", got.Code)
 	}
 
-	if pr.source.closes() != pr.source.dials {
-		t.Errorf("the edge closed %d of the %d streams it opened", pr.source.closes(), pr.source.dials)
+	if pr.source.closes() != pr.source.dialCount() {
+		t.Errorf("the edge closed %d of the %d streams it opened", pr.source.closes(), pr.source.dialCount())
 	}
 }
 
@@ -1199,10 +1219,10 @@ func TestAGuestsHeadersAreBounded(t *testing.T) {
 	pr := newPreviewRig(t)
 	cookie := pr.openPreview(pr.signIn())
 
-	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("X-Huge", strings.Repeat("a", previewHeaderBytes+1))
 		w.WriteHeader(http.StatusOK)
-	})
+	}))
 
 	if got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) {
 		req.AddCookie(cookie)
@@ -1222,9 +1242,9 @@ func TestEveryPreviewRequestMarksItsWorkspaceUsed(t *testing.T) {
 		pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
 	}
 
-	if pr.source.used != 3 || pr.source.dials != 1 {
-		t.Fatalf("three requests over %d connections marked the workspace used %d times", pr.source.dials,
-			pr.source.used)
+	if pr.source.useCount() != 3 || pr.source.dialCount() != 1 {
+		t.Fatalf("three requests over %d connections marked the workspace used %d times", pr.source.dialCount(),
+			pr.source.useCount())
 	}
 }
 
@@ -1272,9 +1292,9 @@ func TestWhatAPreviewHoldsIsBoundedAndReaped(t *testing.T) {
 		t.Fatal("a binding nothing used for previewIdle was kept")
 	}
 
-	reads := pr.source.reads
+	reads := pr.source.readCount()
 	if got := pr.at(http.MethodGet, host, "/", func(req *http.Request) { req.AddCookie(second) }); got.Code != http.StatusOK ||
-		pr.source.reads == reads {
+		pr.source.readCount() == reads {
 		t.Fatalf("after its binding idled, the preview answered %d without reading the workspace again", got.Code)
 	}
 
@@ -1318,8 +1338,8 @@ func TestAGrantEndedWhileBindingSendsTheGuestNothing(t *testing.T) {
 	pr.source.onTarget = func() { pr.srv.drop(pr.store.only().ID) }
 
 	got := pr.at(http.MethodGet, previewHostOf(3000, aWorkspace), "/", func(req *http.Request) { req.AddCookie(cookie) })
-	if got.Code != http.StatusUnauthorized || pr.guest.last() != nil || pr.source.dials != 0 {
-		t.Fatalf("a grant ended while binding answered %d having dialled the guest %d times", got.Code, pr.source.dials)
+	if got.Code != http.StatusUnauthorized || pr.guest.last() != nil || pr.source.dialCount() != 0 {
+		t.Fatalf("a grant ended while binding answered %d having dialled the guest %d times", got.Code, pr.source.dialCount())
 	}
 }
 
@@ -1331,7 +1351,7 @@ func TestARevokedPreviewEndsAWebSocketWhoseBrowserStoppedReading(t *testing.T) {
 	pr := newPreviewRig(t)
 	cookie := pr.openPreview(pr.signIn())
 
-	pr.source.guest = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	pr.source.setGuest(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		conn, rw, err := http.NewResponseController(w).Hijack()
 		if err != nil {
 			return
@@ -1354,7 +1374,7 @@ func TestARevokedPreviewEndsAWebSocketWhoseBrowserStoppedReading(t *testing.T) {
 				return
 			}
 		}
-	})
+	}))
 
 	returned := make(chan struct{})
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
