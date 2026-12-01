@@ -724,3 +724,55 @@ func TestAPIDFileLongerThanAnyPIDIsRefused(t *testing.T) {
 		t.Errorf("a padded pid file read as pid %d", pid)
 	}
 }
+
+// TWO OPENERS OF A FRESH STORE'S LOCK BOTH GET IT (#1065). On APFS two openat(O_CREAT)
+// calls racing on one new name fail one of them with ENOENT (measured 2026-12-01: about
+// half of 2,000 fresh directories), which is what two fetches of one golden did to each
+// other. Each round gives the pair a directory with no lock file yet, so every round is
+// that race; on Linux it passes either way, and on darwin a plain O_CREAT fails it.
+func TestTwoOpenersOfAFreshStoresLockBothOpenIt(t *testing.T) {
+	t.Parallel()
+
+	for round := range 200 {
+		storeFD, err := unix.Open(t.TempDir(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var start, done sync.WaitGroup
+
+		errs := make([]error, 2)
+
+		start.Add(1)
+
+		for i := range errs {
+			done.Add(1)
+
+			go func() {
+				defer done.Done()
+
+				start.Wait()
+
+				fd, err := openPublishLock(storeFD)
+				if err == nil {
+					_ = unix.Close(fd)
+				}
+
+				errs[i] = err
+			}()
+		}
+
+		start.Done()
+		done.Wait()
+
+		if err := unix.Close(storeFD); err != nil {
+			t.Fatal(err)
+		}
+
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d: opener %d could not open the fresh store's lock: %v", round, i, err)
+			}
+		}
+	}
+}

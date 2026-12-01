@@ -76,6 +76,11 @@ type WorkspaceCapability struct {
 	Builds bool `json:"builds,omitempty"`
 	// Store is the store its goldens share through, ceph:<fsid>/<pool>.
 	Store string `json:"store,omitempty"`
+	// Suspends says its provider suspends and resumes a workspace, takes a view of its
+	// checkout and forks one, the readiness a resume needs among it
+	// (provider.WorkspaceSuspender), from VersionWorkspaceSuspends (#1070). Absent, a
+	// suspend or a fork of a workspace on it is refused before anything is recorded.
+	Suspends bool `json:"suspends,omitempty"`
 }
 
 // SnapshotEvidence is a golden's manifest on the wire: what its capture published,

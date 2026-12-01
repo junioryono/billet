@@ -186,7 +186,7 @@ const (
 	MinVersion = 12
 
 	// Version is the newest wire this build speaks, and the one it prefers.
-	Version = 59
+	Version = 60
 
 	// VersionNodeRelease is the version from which a registration names the
 	// node's release.
@@ -788,6 +788,18 @@ const (
 	// shape; what changes is what a node does with a restore. A golden build, which
 	// boots, is unchanged. MinVersion does not move.
 	VersionRestoreBarrier = 59
+
+	// VersionWorkspaceSuspends is the version from which a registration says whether its
+	// node suspends a workspace (WorkspaceCapability.Suspends, #1070): a provider that
+	// suspends, resumes, takes views and forks, and answers whether a resumed fork was
+	// released (provider.WorkspaceSuspender).
+	//
+	// REFUSED BY ITS ABSENCE, NEVER GUESSED: a capability from a pairing below it says
+	// nothing of suspending, so the plane drops the field and the node is taken to
+	// suspend nothing, and a suspend, a fork or a resume is placed on no such host
+	// (alloc). An older plane refuses a registration naming the field (strict decoding),
+	// so a fleet upgrades its server first. MinVersion does not move.
+	VersionWorkspaceSuspends = 60
 )
 
 // Range is the span of wire versions a build speaks, inclusive at both ends.

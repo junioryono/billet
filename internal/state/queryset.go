@@ -314,7 +314,7 @@ type ReadOps interface {
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
-	// Workspace secrets (migration 94, #1008).
+	// Workspace secrets (migration 95, #1008).
 	FindWorkspaceSecret(ctx context.Context, arg ledgerdb.FindWorkspaceSecretParams) (string, error)
 	ListWorkspaceSecretEvents(ctx context.Context,
 		arg ledgerdb.ListWorkspaceSecretEventsParams) ([]ledgerdb.WorkspaceSecretEvent, error)
@@ -575,7 +575,7 @@ type WriteOps interface {
 	// Sealing (migration 90).
 	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
 	InsertSealingEvent(ctx context.Context, arg ledgerdb.InsertSealingEventParams) error
-	// Workspace secrets (migration 94, #1008).
+	// Workspace secrets (migration 95, #1008).
 	DeleteWorkspaceSecretRepositories(ctx context.Context, secretID string) error
 	InsertWorkspaceSecret(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretParams) error
 	InsertWorkspaceSecretEvent(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretEventParams) error

@@ -1134,6 +1134,7 @@ func TestADatabaseWrittenByAnEarlierBilletUpgrades(t *testing.T) {
 			`DROP TABLE workspace_secrets`,
 			`DROP TABLE workspace_secret_repositories`,
 			`DROP TABLE workspace_secret_events`,
+			`ALTER TABLE nodes DROP COLUMN suspends_workspaces`,
 			`DROP INDEX edge_github_links_github_idx`,
 			`DROP TABLE edge_github_links`,
 			`DROP INDEX edge_sessions_subject_created_idx`,

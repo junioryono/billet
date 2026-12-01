@@ -150,6 +150,12 @@ var (
 	// ErrPoolHostReleased means a node registered under a pool order whose host is sealed,
 	// released or gone (ADR-030). Nothing on the node resolves it, so it is a refusal.
 	ErrPoolHostReleased = errors.New("alloc: that pool host was released")
+	// ErrWorkspacesHeld means a node registered below the wire that knows workspaces
+	// (WorkspacesWireVersion) on a host the ledger charges workspace computes to (#1070):
+	// such a node knows no workspace VMM from an orphan, and would sweep it. Nothing on
+	// that node resolves it, so it is a refusal; upgrading it, or ending the workspaces
+	// there first, does.
+	ErrWorkspacesHeld = errors.New("alloc: the host holds workspaces, and this node's billet does not know them")
 )
 
 // Limits is the global ceiling the allocator escrows against.
@@ -2290,6 +2296,10 @@ type NodeRegistration struct {
 	RunsWorkspaces bool
 	BuildsGoldens  bool
 	GoldenStore    string
+	// SuspendsWorkspaces is what the node said about suspending a workspace, taking a
+	// view of one and forking one (nodeapi.VersionWorkspaceSuspends): a suspend, a fork or
+	// a resume is placed only on a host that said it.
+	SuspendsWorkspaces bool
 }
 
 // droppedArchitectures is what a non-empty report leaves out of the recorded list,
@@ -2494,6 +2504,21 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		// THE ZERO ROW IS THE FIRST-REGISTRATION CASE, and reading the fields
 		// unconditionally is safe for exactly that reason: on sql.ErrNoRows every
 		// one of them is empty, which is what "nothing to contradict" looks like.
+		// A NODE BELOW THE WIRE THAT KNOWS WORKSPACES, on a host holding any, is refused
+		// before anything is written: it would recover their VMMs as orphans (#1070).
+		if reg.WireVersion < WorkspacesWireVersion {
+			held, err := q.ListOpenWorkspaceComputeIDsOn(ctx, name)
+			if err != nil {
+				return fmt.Errorf("alloc: list the workspace computes on %s: %w", name, err)
+			}
+
+			if len(held) > 0 {
+				return fmt.Errorf("%w: node %s registers at wire %d, below %d, and its host holds %d workspace "+
+					"computes; upgrade its billet, or end the workspaces there first", ErrWorkspacesHeld, name,
+					reg.WireVersion, WorkspacesWireVersion, len(held))
+			}
+		}
+
 		existing, err := q.ReadNodeRegistration(ctx, name)
 		current, currentSite := existing.Provider, existing.Site
 		currentShapes, currentFleet := existing.Ec2Shapes, existing.CodebuildFleet
@@ -2829,6 +2854,8 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		if err := q.RecordNodeWorkspaceCapability(ctx, ledgerdb.RecordNodeWorkspaceCapabilityParams{
 			Name: name, RunsWorkspaces: boolInt(reg.RunsWorkspaces), BuildsGoldens: boolInt(reg.BuildsGoldens),
 			GoldenStore: strings.TrimSpace(reg.GoldenStore),
+			SuspendsWorkspaces: boolInt(reg.SuspendsWorkspaces && reg.RunsWorkspaces &&
+				reg.WireVersion >= SuspendsWireVersion),
 		}); err != nil {
 			return fmt.Errorf("alloc: record what node %s does with workspaces: %w", name, err)
 		}

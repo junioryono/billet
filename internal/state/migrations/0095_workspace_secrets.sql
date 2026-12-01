@@ -1,4 +1,4 @@
--- migration 94: workspace_secrets
+-- migration 95: workspace_secrets
 --
 -- WORKSPACE SECRETS (#1008): what an owner, a repository or an organisation gives
 -- its workspaces, stored sealed. The mapping is billet's: which names and paths

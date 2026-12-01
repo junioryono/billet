@@ -13,14 +13,20 @@ import (
 )
 
 // newestMigration is the version rewindNewest takes back off a ledger.
-const newestMigration = 94
+const newestMigration = 95
 
-// undoWorkspaceSecrets is what migration 94 added, taken back with its record.
+// undoWorkspaceSecrets is what migration 95 added, taken back with its record.
 // Dropping a table drops its indexes.
 var undoWorkspaceSecrets = []string{
 	`DROP TABLE workspace_secrets`,
 	`DROP TABLE workspace_secret_repositories`,
 	`DROP TABLE workspace_secret_events`,
+	`DELETE FROM schema_migrations WHERE version = 95`,
+}
+
+// undoWorkspaceSuspends is what migration 94 added, taken back with its record.
+var undoWorkspaceSuspends = []string{
+	`ALTER TABLE nodes DROP COLUMN suspends_workspaces`,
 	`DELETE FROM schema_migrations WHERE version = 94`,
 }
 
@@ -195,7 +201,7 @@ func ledgerAt78(t *testing.T) string {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range append(slices.Concat(undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
+		for _, stmt := range append(slices.Concat(undoWorkspaceSuspends, undoEdgeGitHubLinks, undoEdgeTokens, undoWorkspaceNetwork, undoSealing, undoNodeMemoryGuard, undoWorkspaceOwnerIDs, undoEdgeSessions, undoWorkspaces, undoStrandedRecoveries, undoJobStranded, undoJobDestinationOpenings, undoNodeCacheStores, undoJobHistoryNode, undoPoolClearance),
 			`ALTER TABLE pool_orders DROP COLUMN release_contradicted`,
 			`ALTER TABLE pool_orders DROP COLUMN release_reason`,
 			`ALTER TABLE pool_orders DROP COLUMN release_requested_at`,

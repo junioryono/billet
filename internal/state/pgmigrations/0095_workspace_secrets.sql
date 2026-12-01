@@ -1,6 +1,6 @@
--- migration 94: workspace_secrets
+-- migration 95: workspace_secrets
 --
--- The twin of internal/state/migrations/0094_workspace_secrets.sql; the reasoning is there.
+-- The twin of internal/state/migrations/0095_workspace_secrets.sql; the reasoning is there.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 

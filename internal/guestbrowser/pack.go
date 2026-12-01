@@ -209,7 +209,7 @@ func packFile(root *os.Root, tw *tar.Writer, name string, budget int64) (int64, 
 	}
 
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !info.Mode().IsRegular() || !ok || uint64(st.Nlink) != 1 {
+	if !info.Mode().IsRegular() || !ok || st.Nlink != 1 {
 		return 0, ErrPackInvalid
 	}
 

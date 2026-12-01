@@ -172,6 +172,32 @@ func (p *Provider) LaunchWorkspace(
 		return nil, err
 	}
 
+	// RESTORED AFRESH, ONCE, IN THIS CALL, when the fork found was ended on proof no guest
+	// was ever given its checkout (#1070): answered as an error, the node would say
+	// nothing started and the plane would destroy a workspace still being created.
+	inst, err := p.launchWorkspaceOnce(ctx, spec, snapshot, want)
+	if errors.Is(err, errEndedAfresh) && ctx.Err() == nil {
+		p.log.Info("a workspace's fork was ended before any guest was given its checkout; restoring it afresh",
+			"runner", spec.Name, "reason", err)
+
+		inst, err = p.launchWorkspaceOnce(ctx, spec, snapshot, want)
+		if errors.Is(err, errEndedAfresh) {
+			return nil, fmt.Errorf("firecracker: %s was restored afresh and ended again: %w", spec.Name, err)
+		}
+	}
+
+	return inst, err
+}
+
+// errEndedAfresh is a fork ended on proof no guest was ever given its checkout, which a
+// launch restores afresh rather than answer.
+var errEndedAfresh = errors.New("its fork was ended before any guest was given its checkout")
+
+// launchWorkspaceOnce is one attempt of LaunchWorkspace, answering errEndedAfresh for a
+// fork it ended on proof no guest was given its checkout.
+func (p *Provider) launchWorkspaceOnce(
+	ctx context.Context, spec provider.Spec, snapshot string, want provider.SnapshotEvidence,
+) (*Instance, error) {
 	inst, found, err := p.Find(ctx, spec.Name)
 	if err != nil {
 		return nil, err
@@ -189,6 +215,15 @@ func (p *Provider) LaunchWorkspace(
 			return nil, err
 		}
 	} else if !inst.Running {
+		// WHETHER A GUEST WAS EVER GIVEN ITS CHECKOUT, read before anything is torn down:
+		// a read that fails tears nothing down, and the start is asked again, so a fork
+		// a guest may have written to is never answered as one that started nothing.
+		held, herr := p.CheckoutMayHoldData(ctx, spec.Workspace.Volume)
+		if herr != nil {
+			return nil, fmt.Errorf("firecracker: %s is not running, and whether a guest was given its checkout "+
+				"cannot be told: %w", spec.Name, herr)
+		}
+
 		// A FORK THAT IS NOT EXECUTING IS TORN DOWN, ITS CHECKOUT KEPT, rather than asked
 		// to launch for ever, but only on what its VMM answers under the teardown's own
 		// hold of the lease's lock (destroyNotExecuting): Find's "not running" was read
@@ -203,15 +238,30 @@ func (p *Provider) LaunchWorkspace(
 			return nil, fmt.Errorf("firecracker: %s exists and is not running, and could not be torn down: %w",
 				spec.Name, err)
 		default:
+			// A CHECKOUT NO GUEST WAS EVER GIVEN is restored afresh; one a guest may have
+			// written to is answered, and the workspace goes to recovery.
+			if !held {
+				return nil, fmt.Errorf("firecracker: %s was not executing, and was torn down: %w", spec.Name,
+					errEndedAfresh)
+			}
+
 			return nil, fmt.Errorf("firecracker: %s was not executing, and was torn down, its checkout kept",
 				spec.Name)
 		}
 	}
 
 	if err := p.attachCheckout(ctx, spec.Name, spec.Workspace.Volume); err != nil {
-		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name); derr != nil {
+		unproved := errors.Is(err, errNeverReleased) || errors.Is(err, errNeverProved)
+
+		if derr := p.destroyNeverAttached(context.WithoutCancel(ctx), spec.Name, unproved); derr != nil {
 			return nil, errors.Join(err, fmt.Errorf("firecracker: %s may have its checkout attached, and "+
 				"finishing its launch failed, so it is left running: %w", spec.Name, derr))
+		}
+
+		// A FORK NEVER RELEASED OR NEVER PROVED, ended on proof its checkout was never
+		// attached, is restored afresh (#938, #1070).
+		if unproved {
+			return nil, fmt.Errorf("firecracker: %s was ended: %w: %w", spec.Name, err, errEndedAfresh)
 		}
 
 		return nil, fmt.Errorf("firecracker: %s was ended, because its checkout could not be attached: %w",
@@ -236,7 +286,7 @@ var errAttachedSince = errors.New("its guest may have been told its checkout, so
 // destroyNeverAttached ends a fork only while its record, read under the same hold of
 // the lease's lock as the teardown, still says its checkout was never attached: a
 // launch asked twice at once may attach in one while the other fails.
-func (p *Provider) destroyNeverAttached(ctx context.Context, name string) error {
+func (p *Provider) destroyNeverAttached(ctx context.Context, name string, unproved bool) error {
 	return p.destroyGuarded(ctx, name, func(j jail) error {
 		res, err := resourcesOf(j)
 		if err != nil {
@@ -247,9 +297,20 @@ func (p *Provider) destroyNeverAttached(ctx context.Context, name string) error 
 			return errAttachedSince
 		}
 
+		// ENDED FOR ITS MISSING PROOF ONLY WHILE IT STILL LACKS ONE, read under the same
+		// hold of the lease's lock: a launch beside this one may have ended that fork and
+		// restored a proved, released one under the same name since (#1070).
+		if unproved && res.Released && res.Unique.proved() {
+			return errProvedSince
+		}
+
 		return nil
 	})
 }
+
+// errProvedSince refuses to end, for a missing proof, a fork recorded proved and released
+// since that was read.
+var errProvedSince = errors.New("it was proved unique and released since, so it is not ended")
 
 // errExecutingNow refuses the teardown of a fork whose VMM answers that it runs its guest.
 var errExecutingNow = errors.New("its VMM runs its guest now, so it is not torn down")
@@ -660,35 +721,7 @@ func (p *Provider) DiscardWorkspace(ctx context.Context, workspace, volume strin
 	return nil
 }
 
-// errNotYet is a workspace operation this backend does not carry out yet.
-var errNotYet = errors.New("firecracker: not yet carried out by this backend")
-
-// SuspendWorkspace is #514's.
-func (p *Provider) SuspendWorkspace(context.Context, string, string) (provider.GenerationEvidence,
-	provider.Teardown, error,
-) {
-	return provider.GenerationEvidence{}, provider.TeardownRequested,
-		fmt.Errorf("%w: suspending a workspace is #514", errNotYet)
-}
-
-// ResumeWorkspace is #514's.
-func (p *Provider) ResumeWorkspace(context.Context, provider.Spec, provider.GenerationEvidence) (*Instance,
-	error,
-) {
-	return nil, fmt.Errorf("%w: resuming a workspace is #514", errNotYet)
-}
-
-// TakeView is #515's.
-func (p *Provider) TakeView(context.Context, string, string) (string, error) {
-	return "", fmt.Errorf("%w: a view of a checkout is #515", errNotYet)
-}
-
-// ReleaseView is #515's.
-func (p *Provider) ReleaseView(context.Context, provider.CheckoutView) error {
-	return fmt.Errorf("%w: a view of a checkout is #515", errNotYet)
-}
-
-// ForkCheckout is #515's.
-func (p *Provider) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
-	return fmt.Errorf("%w: forking a checkout is #515", errNotYet)
-}
+// NO SUSPEND, RESUME, VIEW OR FORK YET (#514, #515): this backend is no
+// provider.WorkspaceSuspender, so its node never says it suspends and none is ever
+// placed here. Suspending will mean answering RestoredReleased from the jail's record,
+// as a launch's restore is proved and released (#938).

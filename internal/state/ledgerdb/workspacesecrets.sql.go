@@ -72,7 +72,7 @@ type InsertWorkspaceSecretParams struct {
 	DeclaredAt       string
 }
 
-// Workspace secrets (migration 94, #1008): the declarations with their sealed values,
+// Workspace secrets (migration 95, #1008): the declarations with their sealed values,
 // an owner's or an organisation's repositories, and the audit record. Nothing here is
 // a key: a value is sealed through internal/sealing under its scope's data key in the
 // workspace-secrets domain (sealing_data_keys, migration 90), whose owner there is

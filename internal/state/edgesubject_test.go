@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -17,12 +18,12 @@ const edgeGitHubLinksVersion = 93
 func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	t.Parallel()
 
-	// THE FIXTURE IS WRITTEN JUST BEFORE THAT MIGRATION, never after: once another
-	// follows it, rewindNewest takes that one back instead, and this test must be
-	// taught to take both.
-	if newestMigration != edgeGitHubLinksVersion+1 {
-		t.Fatalf("the newest migration is %d, not %d, the one after %d which this test rewinds across; teach it "+
-			"the migrations after", newestMigration, edgeGitHubLinksVersion+1, edgeGitHubLinksVersion)
+	// THE FIXTURE IS WRITTEN JUST BEFORE THAT MIGRATION, never after: rewindNewest takes
+	// back the newest (95, workspace_secrets), and this test takes back the rest (94,
+	// workspace_suspends, and 93 itself), and must be taught any migration after those.
+	if newestMigration != edgeGitHubLinksVersion+2 {
+		t.Fatalf("the newest migration is %d, not %d which this test rewinds across; teach it the migrations "+
+			"after", newestMigration, edgeGitHubLinksVersion+2)
 	}
 
 	dir := t.TempDir()
@@ -32,9 +33,8 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	}
 	rewindNewest(t, db)
 
-	// AND MIGRATION 93 ITSELF, which rewindNewest no longer takes back.
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range undoEdgeGitHubLinks {
+		for _, stmt := range slices.Concat(undoWorkspaceSuspends, undoEdgeGitHubLinks) {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}
