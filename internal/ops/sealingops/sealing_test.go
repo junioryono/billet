@@ -905,3 +905,38 @@ func TestAnExportRequiresWhatValuesWaitOn(t *testing.T) {
 		t.Errorf("an export of retired key files that wrap nothing and are held by no file: %v\n%s", err, out)
 	}
 }
+
+// AN EXPORT OF A LEDGER WHOSE KEYS ARE ALL IN KMS NEEDS NO ARCHIVE, and says so: every
+// controller uses those keys with its own AWS credentials.
+func TestAnExportOfKeysAllInKMSNeedsNoArchive(t *testing.T) {
+	cfgPath, _ := keyHostConfig(t, "")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	_, db, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+
+	err = db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_keys (id, provider, ref, fingerprint, state,
+			created_by, created_at, retired_at) VALUES ('cccccccccccccccccccccccccccccccc', 'aws-kms',
+			'arn:aws:kms:us-west-2:000000000000:key/1234abcd', '', 'current', 'test', '2026-12-01T00:00:00Z', '')`)
+
+		return err
+	})
+
+	closeDB()
+
+	if err != nil {
+		t.Fatalf("stage a key in KMS: %v", err)
+	}
+
+	if out, err := runKeys(t, "key", "export", "--config", cfgPath, "--to", t.TempDir()); err != nil ||
+		!strings.Contains(out, "every key the ledger names is held in AWS KMS") {
+		t.Errorf("an export of a ledger whose keys are all in KMS: %v\n%s", err, out)
+	}
+}

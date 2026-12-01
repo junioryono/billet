@@ -1135,8 +1135,8 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		}
 
 		// A FILE THAT COULD NOT BE READ PROVES NOTHING of the key, and an import does
-		// not mend a read.
-		if !app.ProvedUnusable(k.Held) {
+		// not mend a read; a retired key nothing is wrapped under is said as one, below.
+		if !app.ProvedUnusable(k.Held) && app.WaitedOn(k.Key) {
 			fmt.Fprintf(env.Stdout, "secrets  WARN key %s (%s) could not be read here, so whether what is sealed "+
 				"under it opens is not known: %v\n", k.Key.ID, k.Key.State, k.Held)
 

@@ -532,6 +532,11 @@ func keyExport(ctx context.Context, env cli.Env, args []string) error {
 	switch {
 	case err != nil:
 		return err
+	case path == "" && len(keys) > 0 && len(missing) == 0:
+		fmt.Fprintf(env.Stdout, "No key archive is needed: every key the ledger names is held in AWS KMS, which every "+
+			"controller uses with its own AWS credentials.\n")
+
+		return nil
 	case path == "" && len(missing) > 0:
 		fmt.Fprintf(env.Stdout, "No key archive is needed: every key file the ledger names is retired, wraps nothing, "+
 			"and is held by no file here (%s).\n", strings.Join(missing, ", "))

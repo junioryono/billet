@@ -371,9 +371,16 @@ func restoredSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a
 	for i := range blocking {
 		k := &blocking[i]
 
-		if !app.ProvedUnusable(k.Held) {
+		switch {
+		case !app.ProvedUnusable(k.Held):
 			fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), which could not be read here "+
 				"(%v): whether what is sealed under it opens is not known\n", k.Key.ID, k.Key.State, k.Held)
+
+			continue
+		case errors.Is(k.Held, app.ErrSealingKeysNotHere):
+			fmt.Fprintf(env.Stdout, "WARN     the restored ledger names key %s (%s), a key file, which the store "+
+				"identity backend refuses: what is sealed under it opens only on a host of the file identity backend "+
+				"holding that key\n", k.Key.ID, k.Key.State)
 
 			continue
 		}

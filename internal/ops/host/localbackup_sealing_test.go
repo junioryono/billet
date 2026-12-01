@@ -2036,3 +2036,26 @@ func TestAPostgresBackupCarriesItsDumpsKeysToTheKeyArchive(t *testing.T) {
 		t.Errorf("a key the dump still needs, retired and gone since: %v, want ErrKeyAbsent", err)
 	}
 }
+
+// THE CALLERS PASS WHAT THE FUNCTIONS DECIDE FROM: check passes its skip of network
+// probes to the sealing report, so a host upgrade's maintenance probe asks KMS nothing,
+// and a backup passes what its dump read to the key archive, so a PostgreSQL backup is
+// judged from its dump's snapshot. Neither caller can be driven past the point a test
+// would observe it, so the call sites are held here.
+func TestTheSealingCallersPassWhatTheyDecideFrom(t *testing.T) {
+	t.Parallel()
+
+	for file, call := range map[string]string{
+		"check.go":       "reportSealingKeys(ctx, env, cfg, a, skipNetworkProbes)",
+		"localbackup.go": "backupSealingKeys(ctx, env, cfg, db, deployment, dest, keysTo, src.dumped)",
+	} {
+		body, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("read %s: %v", file, err)
+		}
+
+		if strings.Count(string(body), call) != 1 {
+			t.Errorf("%s does not call %s exactly once", file, call)
+		}
+	}
+}
