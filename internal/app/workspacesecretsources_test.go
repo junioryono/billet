@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -483,6 +484,39 @@ func TestAnOpThatNeverRanRecordsNothing(t *testing.T) {
 		if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != alloc.SecretUnset {
 			t.Errorf("%v: the value moved: %+v, %v", want, back, err)
 		}
+	}
+}
+
+// A SYNC WHOSE READ COULD NOT SET ITSELF UP, through the real runner, records nothing:
+// a host with no room for op's home says nothing of the source.
+func TestASyncThatCouldNotSetUpRecordsNothing(t *testing.T) {
+	a, ring, db, src := sourceLedger(t)
+	s := declareReference(t, a, src, "API_KEY", opRef("credential"))
+
+	op := filepath.Join(t.TempDir(), "op")
+	if err := forkSafeWriteFile(op, []byte("#!/bin/sh\nprintf v1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := onepassword.Runner{Path: op, Max: workspacesecret.MaxFileValue}
+
+	if _, err := SyncSecretSource(t.Context(), a, ring, runner, src.ID, "test"); err != nil {
+		t.Fatalf("the first sync: %v", err)
+	}
+
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "absent"))
+
+	if _, err := SyncSecretSource(t.Context(), a, ring, runner, src.ID, "test"); !errors.Is(err,
+		onepassword.ErrOpNotRun) || errors.Is(err, ErrSyncFailed) {
+		t.Fatalf("a sync whose read could not set up: %v, want ErrOpNotRun and nothing recorded", err)
+	}
+
+	if back, err := a.WorkspaceSecret(t.Context(), s.ID); err != nil || back.ValueState != alloc.SecretCurrent {
+		t.Errorf("the value after a read that never ran: %+v, %v; want current", back, err)
+	}
+
+	if got, v := openRow(t, a, ring, db, s); got != "v1" || v != 1 {
+		t.Errorf("the value is %q at version %d, want v1 at 1", got, v)
 	}
 }
 

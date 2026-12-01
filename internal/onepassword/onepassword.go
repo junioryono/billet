@@ -252,30 +252,42 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 		return nil, ErrBadReference
 	}
 
-	// THE TOKEN GOES ONLY TO AN OP NO OTHER USER COULD HAVE PUT THERE.
-	if err := checkOp(r.Path); err != nil {
-		return nil, err
-	}
-
 	timeout := r.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
 
+	// THE READ'S TIME RUNS FROM HERE, its checks included.
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// THE TOKEN GOES ONLY TO AN OP NO OTHER USER COULD HAVE PUT THERE, and it is that
+	// file, by the path its links resolved to when it was checked, that is run: a
+	// link followed again at the start could lead elsewhere.
+	op, err := checkOp(r.Path)
+	if err != nil {
+		return nil, err
+	}
+
+	if ctx.Err() != nil {
+		return nil, ErrUnread
+	}
 
 	home, err := newHome()
 	if err != nil {
 		return nil, err
 	}
 
-	value, err := r.run(ctx, tok, ref, home.path)
+	value, err := r.run(ctx, op, tok, ref, home.path)
 
 	// A HOME THAT CANNOT BE PUT AWAY WITHHOLDS THE VALUE: op could have left the token
-	// in it, and nothing read beside that is trusted.
+	// in it, and nothing read beside that is trusted. An op that never ran stays one.
 	if cerr := home.remove(); cerr != nil {
 		clear(value)
+
+		if errors.Is(err, ErrOpNotRun) {
+			return nil, errors.Join(ErrOpNotRun, cerr)
+		}
 
 		return nil, cerr
 	}
@@ -293,7 +305,7 @@ func (r Runner) Read(ctx context.Context, tok Token, ref Reference) ([]byte, err
 
 // run runs op once in home, answering what it wrote only when it, and everything it
 // started, ended before the read's time, and it exited 0 having written a value.
-func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) ([]byte, error) {
+func (r Runner) run(ctx context.Context, op string, tok Token, ref Reference, home string) ([]byte, error) {
 	args := []string{"read", "--no-newline", ref.String()}
 	if ref.Document() {
 		args = []string{"document", "get", ref.Item, "--vault", ref.Vault}
@@ -303,12 +315,11 @@ func (r Runner) run(ctx context.Context, tok Token, ref Reference, home string) 
 	// copied would be waited on only after the child it watched was reaped.
 	pr, pw, err := os.Pipe()
 	if err != nil {
-		return nil, fmt.Errorf("%w: a pipe for op", ErrUnread)
+		return nil, fmt.Errorf("%w: a pipe for op", ErrOpNotRun)
 	}
 	defer func() { _ = pr.Close() }()
 
-	//nolint:gosec // G204: an absolute path the operator named, with billet's own arguments over a reference its grammar admitted.
-	cmd := exec.CommandContext(ctx, r.Path, args...)
+	cmd := exec.CommandContext(ctx, op, args...)
 	// A SESSION OF ITS OWN, so op leads its group and cannot move itself into another
 	// one of billet's session, out of the kill's reach.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -514,17 +525,17 @@ type privateHome struct {
 func newHome() (*privateHome, error) {
 	parent, err := filepath.Abs(os.TempDir())
 	if err != nil {
-		return nil, fmt.Errorf("%w: a home for op", ErrUnread)
+		return nil, fmt.Errorf("%w: a home for op", ErrOpNotRun)
 	}
 
 	path, err := os.MkdirTemp(parent, "billet-op-")
 	if err != nil {
-		return nil, fmt.Errorf("%w: a home for op", ErrUnread)
+		return nil, fmt.Errorf("%w: a home for op", ErrOpNotRun)
 	}
 
 	made, err := os.Lstat(path)
 	if err != nil {
-		return nil, fmt.Errorf("%w: a home for op", ErrUnread)
+		return nil, fmt.Errorf("%w: a home for op", ErrOpNotRun)
 	}
 
 	return &privateHome{path: path, made: made}, nil
@@ -569,22 +580,27 @@ func (b *bounded) clear() {
 // or by this process's user and writable by no other, a directory writable by others
 // only when it is sticky (as /tmp is), where no other user can rename an entry it
 // does not own. Anything it cannot read is refused.
-func checkOp(path string) error {
+//
+// It answers the path its links resolved to, every directory of which it checked,
+// so no other user can change what that path names: the path to run. macOS's ACLs
+// are not read (they are not readable without cgo), so a write an administrator
+// granted another user by an ACL is not seen.
+func checkOp(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return ErrUntrustedOp
+		return "", ErrUntrustedOp
 	}
 
 	fi, err := os.Stat(resolved)
 	if err != nil || !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) {
-		return ErrUntrustedOp
+		return "", ErrUntrustedOp
 	}
 
 	for _, p := range []string{path, resolved} {
 		for dir := filepath.Dir(p); ; dir = filepath.Dir(dir) {
 			di, err := os.Stat(dir)
 			if err != nil || !di.IsDir() || !trustedEntry(di, true) {
-				return ErrUntrustedOp
+				return "", ErrUntrustedOp
 			}
 
 			if dir == filepath.Dir(dir) {
@@ -593,7 +609,7 @@ func checkOp(path string) error {
 		}
 	}
 
-	return nil
+	return resolved, nil
 }
 
 // trustedEntry is a file or a directory owned by root or by this process's user

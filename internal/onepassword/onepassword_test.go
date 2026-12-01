@@ -627,8 +627,12 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// EVERY OP HERE MARKS THAT IT RAN: a refused one must never have started.
+	ran := filepath.Join(t.TempDir(), "ran")
+	marking := []byte("#!/bin/sh\necho ran >> '" + ran + "'\nprintf v\n")
+
 	inWritable := filepath.Join(writable, "op")
-	if err := forkSafeWriteFile(inWritable, []byte("#!/bin/sh\nprintf v\n"), 0o700); err != nil {
+	if err := forkSafeWriteFile(inWritable, marking, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
@@ -647,7 +651,7 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 	}
 
 	notExecutable := filepath.Join(t.TempDir(), "op")
-	if err := os.WriteFile(notExecutable, []byte("#!/bin/sh\nprintf v\n"), 0o600); err != nil {
+	if err := os.WriteFile(notExecutable, marking, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -676,7 +680,54 @@ func TestAnOpAnotherUserCouldReplaceIsNeverRun(t *testing.T) {
 		t.Errorf("an op others can write: %v, want ErrUntrustedOp", err)
 	}
 
+	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a refused op was started: %v", err)
+	}
+
+	if _, err := os.Stat(filepath.Join(dir, "args")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the op others could write was started: %v", err)
+	}
+
 	if got, err := (Runner{Path: inSticky, Max: 64}).Read(t.Context(), tok(t), field); err != nil || string(got) != "v" {
 		t.Errorf("an op in a sticky directory: %q, %v; want it run", got, err)
+	}
+}
+
+// WHAT RUNS IS THE FILE THAT WAS CHECKED: a link is resolved once, for the check, and
+// the path it resolved to is what is started, never the link followed again.
+func TestTheOpCheckedIsTheOpRun(t *testing.T) {
+	path, dir := fakeOp(t, `printf '%s' "$0" > '$DIR/zero'; printf v`)
+
+	link := filepath.Join(t.TempDir(), "op")
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := (Runner{Path: link, Max: 64}).Read(t.Context(), tok(t), field); err != nil {
+		t.Fatalf("Read through a link: %v", err)
+	}
+
+	want, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := lines(t, dir+"/zero")[0]; got != want {
+		t.Errorf("op was started as %q, want the path its link resolved to, %q", got, want)
+	}
+}
+
+// A READ THAT CANNOT SET ITSELF UP NEVER RAN OP: no home for it is ErrOpNotRun,
+// never a read 1Password answered without a value.
+func TestAReadThatCannotSetUpNeverRanOp(t *testing.T) {
+	path, dir := fakeOp(t, `printf v`)
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "absent"))
+
+	if _, err := (Runner{Path: path, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrOpNotRun) {
+		t.Errorf("a read with no home for op: %v, want ErrOpNotRun", err)
+	}
+
+	if _, err := os.Stat(dir + "/args"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("op ran for a read that could not set up: %v", err)
 	}
 }
