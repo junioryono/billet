@@ -57,6 +57,10 @@ func (p *Plane) WorkspaceTargetOf(name string) (WorkspaceTarget, bool) {
 type WorkspaceDispatch struct {
 	Incarnation string
 	Provider    config.ProviderKind
+	// MinWire is the lowest wire a process taking the command must speak, above
+	// VersionWorkspaces: what the command asks of the process, where its body cannot
+	// say (a workspace's teardown, whose checkout an older process would not let go of).
+	MinWire int
 }
 
 // WorkspaceCommand asks one host a workspace or golden command and waits for its
@@ -110,6 +114,10 @@ func (p *Plane) WorkspaceCommand(
 	// without its list (VersionWorkspaceNetwork).
 	if body.Network != nil {
 		pend.minWire = nodeapi.VersionWorkspaceNetwork
+	}
+
+	if fence.MinWire > pend.minWire {
+		pend.minWire = fence.MinWire
 	}
 
 	res, err := p.dispatch(ctx, n, pend)

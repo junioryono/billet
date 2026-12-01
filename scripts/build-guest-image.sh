@@ -1391,17 +1391,28 @@ token=""
 # A FUNCTION, because a guest released from its hold (below) is a fork restored from
 # a snapshot, whose metadata service is a new VMM's: the token minted before the
 # capture belongs to the golden's.
+# mint_token gives up after a minute, unless asked until-answered: a guest released from
+# its hold is never started again, so one that gave up would leave a workspace running
+# with its checkout never mounted. Then it says so once and asks every five seconds.
 mint_token() {
-	local attempt
-	for attempt in $(seq 1 120); do
+	local attempt=0
+	while :; do
+		attempt=$((attempt + 1))
 		if token=$(curl -sf --connect-timeout 2 --max-time 5 -X PUT "http://$MMDS/latest/api/token" \
 			-H "X-metadata-token-ttl-seconds: 21600" 2>/dev/null); then
 			return 0
 		fi
 
 		if [ "$attempt" -ge 120 ]; then
-			log "the metadata service never answered"
-			exit 1
+			if [ "${1:-}" != until-answered ]; then
+				log "the metadata service never answered"
+				exit 1
+			fi
+			if [ "$attempt" -eq 120 ]; then
+				log "the metadata service has not answered; asking again"
+			fi
+			sleep 5
+			continue
 		fi
 
 		sleep 0.5
@@ -1488,9 +1499,28 @@ fetch() {
 # answer ("republish the image") is in the failure rather than in somebody's memory.
 WANT_CONTRACT=10
 
+# check_contract refuses a contract this image does not speak, or none, at once; one it
+# could not read it refuses too, unless asked until-read, as a released guest is (for
+# mint_token's reason), when it asks again after a fresh token, saying so once.
 check_contract() {
-	local contract contract_read=0
-	contract=$(fetch contract) || contract_read=$?
+	local contract contract_read unread=0
+	while :; do
+		contract_read=0
+		if [ "$unread" -eq 0 ]; then
+			contract=$(fetch contract) || contract_read=$?
+		else
+			contract=$(fetch contract 2>/dev/null) || contract_read=$?
+		fi
+		if [ "$contract_read" -eq 0 ] || [ "$contract_read" -eq 3 ] || [ "${1:-}" != until-read ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read the metadata contract; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
 
 	if [ "$contract_read" -eq 3 ]; then
 		log "this billet did not say which metadata contract it speaks; it is older than this image"
@@ -1542,8 +1572,8 @@ if [ "$hold_read" -eq 0 ] && [ "$hold" = 1 ]; then
 	fi
 	log "released from the hold; reading this guest's own metadata"
 	rm -f "$fetch_gave_up"
-	mint_token
-	check_contract
+	mint_token until-answered
+	check_contract until-read
 fi
 # BILLET_AGENT_HOLD_END
 
@@ -1575,7 +1605,12 @@ mount_checkout() {
 	while :; do
 		got=0
 		pause=1
-		bytes=$(fetch checkout-bytes) || got=$?
+		# QUIET AFTER THE FIRST READ THAT GOT NO ANSWER, for the workload loop's reason.
+		if [ "$unanswered" -eq 0 ]; then
+			bytes=$(fetch checkout-bytes) || got=$?
+		else
+			bytes=$(fetch checkout-bytes 2>/dev/null) || got=$?
+		fi
 		if [ "$got" -eq 0 ]; then
 			break
 		fi
@@ -1668,10 +1703,50 @@ mount_checkout() {
 # time: the agent is never started again, so a workspace's agent that gave up here would
 # leave its checkout unmounted for the workspace's whole life, and a job's that waits
 # runs nothing either way. Said once a run, and asked every five seconds.
+# THE DELIVERY STAGE: the one place anything is handed to a workspace's guest (#976), a
+# credential home and model credentials (#513), a repository token (#1001), workspace
+# secrets (#1008), each a kind of `deliveries`. It runs first in the workspace's branch,
+# after the hold's release and the workload check, where the barrier that makes a fork
+# unique goes (#938), and before the checkout or anything of the workspace runs. Until
+# that barrier is here it refuses any delivery, so nothing reaches a fork whose memory
+# every fork of its golden shares; no key, or an empty list, delivers nothing. A read
+# that got no answer is asked again, for the workload's reason.
+receive_deliveries() {
+	local deliveries deliveries_read unread=0
+	while :; do
+		deliveries_read=0
+		if [ "$unread" -eq 0 ]; then
+			deliveries=$(fetch deliveries) || deliveries_read=$?
+		else
+			deliveries=$(fetch deliveries 2>/dev/null) || deliveries_read=$?
+		fi
+		if [ "$deliveries_read" -eq 0 ] || [ "$deliveries_read" -eq 3 ]; then
+			break
+		fi
+		if [ "$unread" -eq 0 ]; then
+			log "could not read what is delivered to this workspace; asking again"
+		fi
+		unread=1
+		remint
+		sleep 5
+	done
+	if [ "$deliveries_read" -eq 3 ] || [ "$deliveries" = "[]" ]; then
+		return 0
+	fi
+	log "this workspace was sent deliveries, and nothing is received until its fork is made unique (#938)"
+	return 1
+}
+
 workload_unread=0
 while :; do
 	workload_read=0
-	workload=$(fetch workload) || workload_read=$?
+	# QUIET AFTER THE FIRST: fetch says its own failure, and the loop says once that it
+	# asks again.
+	if [ "$workload_unread" -eq 0 ]; then
+		workload=$(fetch workload) || workload_read=$?
+	else
+		workload=$(fetch workload 2>/dev/null) || workload_read=$?
+	fi
 	if [ "$workload_read" -eq 0 ] || [ "$workload_read" -eq 3 ]; then
 		break
 	fi
@@ -1683,6 +1758,9 @@ while :; do
 	sleep 5
 done
 if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
+	if ! receive_deliveries; then
+		exit 1
+	fi
 	if ! mount_checkout; then
 		exit 1
 	fi

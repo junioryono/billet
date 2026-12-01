@@ -228,3 +228,6 @@ Command.workspace.network.allow slice
 Command.workspace.network.allow[] string
 Command.workspace.network.preview_ports slice
 Command.workspace.network.preview_ports[] uint16
+Command.workspace.deliveries tag omitempty
+Command.workspace.deliveries slice
+Command.workspace.deliveries[].kind string

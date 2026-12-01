@@ -707,7 +707,10 @@ const (
 	// sends a command carrying one only to a process at this version (the pending
 	// command's minWire), and places a workspace only on a host registered at it
 	// (alloc.WorkspaceNetworkWireVersion, which a test holds equal). A golden build
-	// carries none and is unchanged. MinVersion does not move.
+	// carries none and is unchanged. MinVersion does not move. It is also the first a
+	// node lets go of a workspace's checkout at its teardown (#976), so a workspace
+	// compute's destroy goes only to a process at it (WorkspaceDispatch.MinWire): an
+	// older one would stop the VMM and leave the checkout mapped.
 	VersionWorkspaceNetwork = 53
 )
 

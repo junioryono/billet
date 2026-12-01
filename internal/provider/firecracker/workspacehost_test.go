@@ -311,7 +311,7 @@ func TestAWorkspaceGetsItsOwnCheckoutAfterTheRestore(t *testing.T) {
 		"map " + theCheckout + " " + h.p.owner,
 		// AGAIN, WITH THE DEVICE HELD OPEN, so the answer stays true through the swap.
 		"map " + theCheckout + " " + h.p.owner,
-		// MARKED BEFORE THE VMM IS ASKED to open it.
+		// MARKED, JUST BEFORE THE GUEST IS TOLD.
 		"mark " + theCheckout + " " + h.p.owner,
 	}; !slices.Equal(got, want) {
 		t.Errorf("the store was asked %q, want %q", got, want)
@@ -460,18 +460,39 @@ func TestAnAttachedForkWhoseGuestWasNotToldIsFinishedByTheReask(t *testing.T) {
 	h, _ := checkoutHarness(t)
 	want := publishWorkspaceGolden(t, h)
 
-	h.p.deviceBytes = func(string) (int64, error) { return 0, errors.New("no size") }
+	var vmm *fakeVMM
 
-	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
+	// THE SIGNAL IS REFUSED, once the guest runs: the checkout is attached and marked,
+	// and the guest may have been told, so the fork is left running.
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		vmm = h.serveVMM(t, id)
+
+		vmm.mu.Lock()
+		vmm.onPatch = func() {
+			if last := vmm.puts[len(vmm.puts)-1]; last.path == "/vm" {
+				vmm.refuse["/mmds"] = "the metadata store is busy"
+			}
+		}
+		vmm.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	_, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want)
 	if err == nil || !strings.Contains(err.Error(), "left running") {
-		t.Fatalf("a launch that attached and could not size the checkout = %v, want it left running", err)
+		t.Fatalf("a launch that attached, marked and could not tell the guest = %v, want it left running", err)
 	}
 
-	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || res.CheckoutDevice != theCheckoutDevice {
-		t.Fatalf("the attachment recorded is %q (%v), want %s", res.CheckoutDevice, err, theCheckoutDevice)
+	if res, err := resourcesOf(h.p.jailFor(theInstance)); err != nil || res.CheckoutDevice != theCheckoutDevice ||
+		!res.CheckoutMarked {
+		t.Fatalf("the attachment recorded is %q, marked %t (%v), want %s, marked", res.CheckoutDevice,
+			res.CheckoutMarked, err, theCheckoutDevice)
 	}
 
-	h.p.deviceBytes = func(string) (int64, error) { return theCheckoutBytes, nil }
+	vmm.mu.Lock()
+	delete(vmm.refuse, "/mmds")
+	vmm.onPatch = nil
+	vmm.mu.Unlock()
 
 	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err != nil {
 		t.Fatalf("the launch asked again: %v", err)
@@ -939,7 +960,7 @@ func TestAFailedLaunchNeverEndsAForkAnotherAttachedSince(t *testing.T) {
 			return
 		}
 
-		res.Checkout, res.CheckoutDevice = theCheckout, theCheckoutDevice
+		res.Checkout, res.CheckoutDevice, res.CheckoutMarked = theCheckout, theCheckoutDevice, true
 		if err := h.p.writeResources(j, res); err != nil {
 			t.Errorf("record the concurrent attachment: %v", err)
 		}
@@ -1194,7 +1215,7 @@ func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
 		t.Fatalf("a launched fork's record says released %t (%v), want it recorded", res.Released, err)
 	}
 
-	res.Released, res.CheckoutDevice = false, ""
+	res.Released, res.CheckoutDevice, res.CheckoutMarked = false, "", false
 	if err := h.p.writeResources(j, res); err != nil {
 		t.Fatal(err)
 	}
@@ -1428,8 +1449,14 @@ func TestACheckoutWhoseMarkFailedIsNeverAttached(t *testing.T) {
 	h.disk.mu.Unlock()
 
 	vmm, err := launchWorkspace(t, h, aCheckoutSpec(t), want)
-	if err == nil {
-		t.Fatal("a launch whose mark failed succeeded")
+	if err == nil || !strings.Contains(err.Error(), "was ended") {
+		t.Fatalf("a launch whose mark failed = %v, want the fork ended, its guest never told", err)
+	}
+
+	// ENDED THOUGH ITS DRIVE WAS ATTACHED: what says a guest may have written is the
+	// mark, never the device in the slot.
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Errorf("the fork whose mark failed is found %t (%v), want it ended", found, err)
 	}
 
 	vmm.mu.Lock()
@@ -1439,5 +1466,45 @@ func TestACheckoutWhoseMarkFailedIsNeverAttached(t *testing.T) {
 		if body, err := json.Marshal(put.body); err != nil || strings.Contains(string(body), checkoutBytesKey) {
 			t.Errorf("the guest was told the checkout's size after the mark failed: %s %s", put.method, put.path)
 		}
+	}
+}
+
+// A FORK WHOSE DRIVE WAS REFUSED IS ENDED, ITS CHECKOUT NEVER MARKED: the guest is told
+// nothing until the drive is attached, so nothing of it can be on the volume, which
+// answers that it holds nothing, and the workspace is asked again rather than sent to
+// recovery.
+func TestAForkWhoseDriveWasRefusedLeavesNoMark(t *testing.T) {
+	t.Parallel()
+
+	h, _ := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+
+	h.mu.Lock()
+	h.onJailer = func(id string) {
+		vmm := h.serveVMM(t, id)
+
+		vmm.mu.Lock()
+		vmm.refuse["/drives/"+provider.VolumeSlotID(checkoutSlot)] = "the drive is busy"
+		vmm.mu.Unlock()
+	}
+	h.mu.Unlock()
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "was ended") {
+		t.Fatalf("a launch whose drive was refused = %v, want the fork ended", err)
+	}
+
+	if calls := h.disk.calledVolumes(); slices.ContainsFunc(calls, func(c string) bool {
+		return strings.HasPrefix(c, "mark ")
+	}) {
+		t.Errorf("a checkout whose drive was refused was marked: %q", calls)
+	}
+
+	if held, err := h.p.CheckoutMayHoldData(t.Context(), theCheckout); err != nil || held {
+		t.Errorf("a checkout no guest was told may hold data %t (%v), want false", held, err)
+	}
+
+	if _, found, err := h.p.Find(t.Context(), theInstance); err != nil || found {
+		t.Errorf("the fork whose drive was refused is found %t (%v), want it ended", found, err)
 	}
 }

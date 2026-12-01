@@ -50,5 +50,10 @@
     "preview_ports": [
       43312
     ]
-  }
+  },
+  "deliveries": [
+    {
+      "kind": "WorkspaceCommand.deliveries[0].kind"
+    }
+  ]
 }

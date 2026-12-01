@@ -51,6 +51,8 @@ type scriptedWire struct {
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
+	// floors is the dispatch's MinWire of each command asked, by kind, last asked.
+	floors map[nodeapi.CommandKind]int
 }
 
 func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bool) {
@@ -66,10 +68,16 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 }
 
 func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeapi.CommandKind,
-	body nodeapi.WorkspaceCommand, _ nodeplane.WorkspaceDispatch,
+	body nodeapi.WorkspaceCommand, dispatch nodeplane.WorkspaceDispatch,
 ) (nodeapi.CommandResult, string, error) {
 	w.mu.Lock()
 	w.asked = append(w.asked, nodeapi.Command{Kind: kind, Workspace: &body})
+
+	if w.floors == nil {
+		w.floors = map[nodeapi.CommandKind]int{}
+	}
+
+	w.floors[kind] = dispatch.MinWire
 	incarnation := w.incarnation
 	w.mu.Unlock()
 
@@ -958,5 +966,35 @@ func TestAStartThatLeftACheckoutWithDataGoesToRecoveryNeverDestroyed(t *testing.
 
 	if n := wire.count(nodeapi.CommandWorkspaceDiscard); n != 0 {
 		t.Errorf("the checkout of a workspace that may hold data was discarded %d times", n)
+	}
+}
+
+// A WORKSPACE'S VMM IS STOPPED ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT: its
+// destroy names VersionWorkspaceNetwork as its dispatch's floor, so a host downgraded
+// under it is never handed one, and the stop waits, charged.
+func TestAWorkspacesStopNamesTheCheckoutsWire(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("request a destroy: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	wire.mu.Lock()
+	floor, asked := wire.floors[nodeapi.CommandWorkspaceDestroy]
+	wire.mu.Unlock()
+
+	if !asked || floor != nodeapi.VersionWorkspaceNetwork {
+		t.Errorf("the workspace's destroy was asked %t with the floor %d, want %d", asked, floor,
+			nodeapi.VersionWorkspaceNetwork)
 	}
 }

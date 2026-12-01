@@ -170,7 +170,7 @@ type WorkspaceHost interface {
 	DiscardWorkspace(ctx context.Context, workspace, volume string, generations []string) error
 
 	// CheckoutMayHoldData answers whether a workspace's volume may hold what a guest
-	// wrote, from any attempt on any host: false only on proof no VMM was ever given it,
+	// wrote, from any attempt on any host: false only on proof no guest was ever told it,
 	// an error for could-not-tell. A start that failed and left no instance is answered
 	// as one that started nothing only on that proof, since the plane then destroys the
 	// workspace and discards the volume; a launch whose answer was lost after its guest

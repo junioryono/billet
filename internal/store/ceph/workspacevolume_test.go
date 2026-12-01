@@ -530,8 +530,76 @@ func TestAWorkspaceVolumeIsPurgedButNeverSweptWhileMapped(t *testing.T) {
 	f := newCacheFake()
 	f.trash["id-ws"] = testWorkspaceVolume
 
-	if n, err := cacheClient(t, f).PurgeTrash(t.Context()); err != nil || n != 1 {
+	if n, err := cacheClient(t, f, withSysfs(t.TempDir())).PurgeTrash(t.Context()); err != nil || n != 1 {
 		t.Errorf("PurgeTrash of a discarded workspace volume = %d, %v, want it deleted", n, err)
+	}
+}
+
+// A DISCARDED CHECKOUT THIS HOST STILL MAPS IS LET GO OF BEFORE ITS PURGE, by its image's
+// id: a map the kernel finished after the discard leaves a mapping that would keep the
+// image for ever. One of another image of the name is left, and its purge waits.
+func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, imageID string
+		wantPurged    int
+		wantUnmapped  bool
+	}{
+		{name: "the trashed image's own mapping", imageID: "id-ws", wantPurged: 1, wantUnmapped: true},
+		{name: "another image's mapping of the name", imageID: "0ther", wantPurged: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ws := newWSFake(t)
+			ws.mapDeviceOf("12", testWorkspaceVolume, tc.imageID)
+			device := filepath.Join(ws.sysfs, "bus", "rbd", "devices", "12")
+
+			f := newCacheFake()
+			f.trash["id-ws"] = testWorkspaceVolume
+
+			var order []string
+
+			run := func(ctx context.Context, bin string, args []string) ([]byte, error) {
+				switch {
+				case slices.Contains(args, "device") && slices.Contains(args, "unmap"):
+					if !slices.Contains(args, "billet-cache/"+testWorkspaceVolume) {
+						return nil, fmt.Errorf("unmap of %v, which is not the trashed volume by name", args)
+					}
+
+					order = append(order, "unmap")
+
+					return nil, os.RemoveAll(device)
+				case slices.Contains(args, "trash") && slices.Contains(args, "rm"):
+					order = append(order, "purge")
+				}
+
+				return f.run(ctx, bin, args)
+			}
+
+			n, err := cacheClient(t, f, withSysfs(ws.sysfs), withRunner(run)).PurgeTrash(t.Context())
+			if n != tc.wantPurged {
+				t.Fatalf("PurgeTrash purged %d (%v), want %d", n, err, tc.wantPurged)
+			}
+
+			if tc.wantUnmapped {
+				if err != nil || !slices.Equal(order, []string{"unmap", "purge"}) {
+					t.Errorf("the purge asked %v (%v), want its mapping let go of first", order, err)
+				}
+
+				return
+			}
+
+			if err == nil || slices.Contains(order, "unmap") {
+				t.Errorf("another image's mapping of the name: %v asked, %v; want it left and the purge to wait",
+					order, err)
+			}
+
+			if _, statErr := os.Stat(device); statErr != nil {
+				t.Errorf("another image's mapping is gone: %v", statErr)
+			}
+		})
 	}
 }
 

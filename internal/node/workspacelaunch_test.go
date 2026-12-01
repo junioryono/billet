@@ -148,6 +148,10 @@ func TestAWorkspaceIsStartedWithItsNetworkOrNotAtAll(t *testing.T) {
 		"no network":         func(c *nodeapi.WorkspaceCommand) { c.Network = nil },
 		"an unread entry":    func(c *nodeapi.WorkspaceCommand) { c.Network.Allow = []string{"not a name!"} },
 		"a port named twice": func(c *nodeapi.WorkspaceCommand) { c.Network.PreviewPorts = []uint16{3000, 3000} },
+		// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938).
+		"a delivery": func(c *nodeapi.WorkspaceCommand) {
+			c.Deliveries = []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}
+		},
 	} {
 		r, host := launchingRunner(t, nil)
 
@@ -291,6 +295,7 @@ func TestAStartForAnotherBackendIsAnsweredNeither(t *testing.T) {
 	for kind, want := range map[nodeapi.CommandKind]bool{
 		nodeapi.CommandWorkspaceLaunch: false,
 		nodeapi.CommandWorkspaceFork:   false,
+		nodeapi.CommandWorkspaceResume: false,
 		nodeapi.CommandGoldenBuild:     true,
 	} {
 		cmd := aLaunch()

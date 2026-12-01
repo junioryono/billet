@@ -28,8 +28,8 @@ const WorkspaceVolumePrefix = "workspace-"
 // it.
 const workspaceDeploymentKey = "billet.workspace.deployment"
 
-// workspaceAttachedKey marks a workspace volume a VMM was ever asked to open as its
-// guest's checkout, so what the guest may have written outlives every record on the
+// workspaceAttachedKey marks a workspace volume whose guest was told it, or was about to
+// be, as its checkout, so what the guest may have written outlives every record on the
 // host that attached it (MarkWorkspaceVolumeAttached).
 const workspaceAttachedKey = "billet.workspace.attached"
 
@@ -404,17 +404,24 @@ func (c *Client) UnmapWorkspaceVolume(ctx context.Context, name, deployment stri
 		return err
 	}
 
-	// BY THE IMAGE'S NAME, NEVER A DEVICE NUMBER: between the table's read and an unmap
-	// (retries and their pauses included) another teardown could unmap a device and the
-	// kernel give its number to another image, whose mapping an unmap by number would
-	// take. rbd resolves a name itself, measured on ubuntu-01 on 2026-11-30: it reads
-	// /sys/bus/rbd/devices and writes the one id it found to remove_single_major, one
-	// mapping a call ("mapped more than once, unmapping /dev/rbdN only"), and exits 22
-	// when nothing is mapped. So the window is narrowed to rbd's own read and write, not
-	// closed; it is asked once a mapping read, and the table read after says what is left.
+	return c.unmapByName(ctx, handle, name, len(mapped))
+}
+
+// unmapByName asks the kernel to let go of n mappings of name, never forced, and answers
+// nil only once the kernel's table shows none left.
+//
+// BY THE IMAGE'S NAME, NEVER A DEVICE NUMBER: between the table's read and an unmap
+// (retries and their pauses included) another teardown could unmap a device and the
+// kernel give its number to another image, whose mapping an unmap by number would take.
+// rbd resolves a name itself, measured on ubuntu-01 on 2026-11-30: it reads
+// /sys/bus/rbd/devices and writes the one id it found to remove_single_major, one
+// mapping a call ("mapped more than once, unmapping /dev/rbdN only"), and exits 22 when
+// nothing is mapped. So the window is narrowed to rbd's own read and write, not closed;
+// it is asked once a mapping read, and the table read after says what is left.
+func (c *Client) unmapByName(ctx context.Context, handle, name string, n int) error {
 	var unmapErrs []error
 
-	for range mapped {
+	for range n {
 		if err := c.unmapDevice(ctx, handle, name); err != nil {
 			unmapErrs = append(unmapErrs, err)
 		}
@@ -478,10 +485,10 @@ func (c *Client) DiscardWorkspaceVolume(ctx context.Context, name, deployment st
 	return nil
 }
 
-// MarkWorkspaceVolumeAttached records on deployment's volume that a VMM is about to be
-// asked to open it as its guest's checkout, and reads the mark back. It is written
-// before the ask, so a crash after the VMM answered leaves it; a volume never marked
-// never held anything of a guest's.
+// MarkWorkspaceVolumeAttached records on deployment's volume that its guest is about to
+// be told it as its checkout, and reads the mark back. It is written before the guest
+// is told, so a crash after the guest was told leaves it; a volume never marked never
+// held anything of a guest's.
 func (c *Client) MarkWorkspaceVolumeAttached(ctx context.Context, name, deployment string) error {
 	if err := checkWorkspaceCall(name, deployment); err != nil {
 		return err
@@ -542,4 +549,32 @@ func (c *Client) WorkspaceVolumeAttached(ctx context.Context, name, deployment s
 	}
 
 	return meta[workspaceAttachedKey] != "", nil
+}
+
+// releaseTrashedWorkspace lets go of this host's mappings of a workspace volume in the
+// trash, never forced, and answers nil only once the kernel's table shows none left. A
+// mapping of the name is judged by the image's id, which sysfs keeps as the trash
+// entry's own (measured on ubuntu-01, 2026-12-01: the name stays the image's, the id is
+// the entry's, and an unmap by the name lets go of the trashed image's mapping); one of
+// another image is refused, never unmapped. Its workspace is destroyed and every VMM of
+// it proved gone, so a mapping left is a leftover; one a process still has open fails
+// the unmap, and the purge asks again.
+func (c *Client) releaseTrashedWorkspace(ctx context.Context, name, imageID string) error {
+	mapped, err := c.kernelMappings(name)
+	if err != nil {
+		return err
+	}
+
+	for _, m := range mapped {
+		if m.imageID != imageID {
+			return fmt.Errorf("ceph: rbd device %s maps an image named %s whose id is %s, not the trashed %s, "+
+				"so it is left", m.id, name, bounded(m.imageID), imageID)
+		}
+	}
+
+	if len(mapped) == 0 {
+		return nil
+	}
+
+	return c.unmapByName(ctx, c.cfg.CachePool+"/"+name, name, len(mapped))
 }

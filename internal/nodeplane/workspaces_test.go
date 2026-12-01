@@ -142,3 +142,71 @@ func TestAWorkspacesNetworkGoesOnlyToANodeThatReadsIt(t *testing.T) {
 		t.Fatalf("the delivered launch answered %+v", res)
 	}
 }
+
+// A COMMAND WHOSE DISPATCH NAMES A FLOOR GOES ONLY TO A PROCESS AT IT: a workspace's
+// teardown, whose checkout an older process would not let go of, says not delivered to
+// one below it, and is taken by one at it.
+func TestADispatchsFloorIsHeld(t *testing.T) {
+	t.Parallel()
+
+	p := New(slog.New(slog.DiscardHandler), deployment, time.Minute, WithRegistrar(&recordingRegistrar{}),
+		WithCommandTimeout(5*time.Second))
+	p.SetPollWindowForTest(50 * time.Millisecond)
+
+	register := func(version int, incarnation string) {
+		t.Helper()
+
+		node := releasedNode()
+		node.Provider = config.ProviderFirecracker
+		node.Version, node.MinVersion, node.Incarnation = version, nodeapi.MinVersion, incarnation
+
+		if _, err := p.Register(t.Context(), node); err != nil {
+			t.Fatalf("register at %d: %v", version, err)
+		}
+	}
+
+	send := func() chan nodeapi.CommandResult {
+		answered := make(chan nodeapi.CommandResult, 1)
+
+		go func() {
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceDestroy,
+				nodeapi.WorkspaceCommand{Compute: "c1"}, WorkspaceDispatch{MinWire: nodeapi.VersionWorkspaceNetwork})
+			if err != nil {
+				res.Error = err.Error()
+			}
+
+			answered <- res
+		}()
+
+		waitForQueued(t, p, "n1")
+
+		return answered
+	}
+
+	register(nodeapi.VersionWorkspaceNetwork-1, "older")
+	answered := send()
+
+	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
+		t.Fatalf("a process below the dispatch's floor was handed %s, %t, %v", cmd.Kind, took, err)
+	}
+
+	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") {
+		t.Fatalf("the destroy an older process was not handed answered %+v, want not delivered", res)
+	}
+
+	register(nodeapi.VersionWorkspaceNetwork, "current")
+	answered = send()
+
+	cmd, took, err := p.Poll(t.Context(), "n1", "current")
+	if err != nil || !took || cmd.Kind != nodeapi.CommandWorkspaceDestroy {
+		t.Fatalf("a process at the floor polled %+v, %t, %v, want the destroy", cmd, took, err)
+	}
+
+	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+		t.Fatalf("result: %v", err)
+	}
+
+	if res := <-answered; !res.OK {
+		t.Fatalf("the delivered destroy answered %+v", res)
+	}
+}

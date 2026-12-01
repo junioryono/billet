@@ -145,6 +145,19 @@ type WorkspaceCommand struct {
 	// fork and resume carries from VersionWorkspaceNetwork and a node refuses one
 	// without (#976).
 	Network *WorkspaceNetwork `json:"network,omitempty"`
+	// Deliveries are what is handed to a workspace's guest at its delivery stage, the
+	// one place a credential or a secret reaches it (#976): a credential home and model
+	// credentials (#513), a repository token (#1001), workspace secrets (#1008). Each
+	// kind's issue adds its own fields to WorkspaceDelivery. A node refuses a start
+	// naming any until a fork is made unique before it runs (#938), since what one fork
+	// is given every fork of its golden could read; the controller sends none.
+	Deliveries []WorkspaceDelivery `json:"deliveries,omitempty"`
+}
+
+// WorkspaceDelivery is one thing handed to a workspace's guest at its delivery stage:
+// its kind, which says how the guest receives it and which issue defines it.
+type WorkspaceDelivery struct {
+	Kind string `json:"kind"`
 }
 
 // WorkspaceNetwork is a workspace's network on the wire: what its guest may reach, in

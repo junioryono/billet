@@ -54,9 +54,9 @@ type WorkspaceVolumes interface {
 	// DiscardWorkspaceVolume removes deployment's volume, which nothing may have
 	// open; one already gone is success.
 	DiscardWorkspaceVolume(ctx context.Context, name, deployment string) error
-	// MarkWorkspaceVolumeAttached records on deployment's volume that a VMM is about
-	// to be asked to open it, and WorkspaceVolumeAttached whether it ever was: false
-	// only for one never marked or proved absent, an error for anything unread.
+	// MarkWorkspaceVolumeAttached records on deployment's volume that its guest is
+	// about to be told it, and WorkspaceVolumeAttached whether it ever was: false only
+	// for one never marked or proved absent, an error for anything unread.
 	MarkWorkspaceVolumeAttached(ctx context.Context, name, deployment string) error
 	WorkspaceVolumeAttached(ctx context.Context, name, deployment string) (bool, error)
 }
@@ -225,9 +225,9 @@ func (p *Provider) LaunchWorkspace(
 // recorded.
 var errNeverReleased = errors.New("its guest was never recorded released from its hold")
 
-// errAttachedSince refuses the end of a fork whose checkout a concurrent launch attached
-// after the failed one read its record.
-var errAttachedSince = errors.New("its checkout was attached by another launch since, so it is left running")
+// errAttachedSince refuses the end of a fork whose guest may have been told its checkout,
+// by this launch or a concurrent one.
+var errAttachedSince = errors.New("its guest may have been told its checkout, so it is left running")
 
 // destroyNeverAttached ends a fork only while its record, read under the same hold of
 // the lease's lock as the teardown, still says its checkout was never attached: a
@@ -239,7 +239,7 @@ func (p *Provider) destroyNeverAttached(ctx context.Context, name string) error 
 			return err
 		}
 
-		if res.CheckoutDevice != "" {
+		if res.CheckoutMarked {
 			return errAttachedSince
 		}
 

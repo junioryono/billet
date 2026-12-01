@@ -195,7 +195,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.cache_authority.publish_default": {
@@ -394,7 +399,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.cache_authority.write_own_ref": {
@@ -593,7 +603,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.lease.ForceRelease": {
@@ -792,7 +807,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.lease.MacOSSlot": {
@@ -991,7 +1011,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.attach": {
@@ -1191,7 +1216,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.actions.enabled": {
@@ -1390,7 +1420,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.bazel.enabled": {
@@ -1589,7 +1624,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.docker.enabled": {
@@ -1788,7 +1828,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.git.enabled": {
@@ -1987,7 +2032,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.go.enabled": {
@@ -2186,7 +2236,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.go_test_results": {
@@ -2386,7 +2441,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.keep_logs": {
@@ -2586,7 +2646,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.npm": {
@@ -2786,7 +2851,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.cache.sticky_disks.enabled": {
@@ -2985,7 +3055,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   },
   "Command.tier.intercept": {
@@ -3185,7 +3260,12 @@
         "preview_ports": [
           8746
         ]
-      }
+      },
+      "deliveries": [
+        {
+          "kind": "Command.workspace.deliveries[0].kind"
+        }
+      ]
     }
   }
 }
