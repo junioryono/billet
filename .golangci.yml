@@ -1234,6 +1234,22 @@ linters:
             - $gostd
             - golang.org/x/sys/unix$
 
+        # THE BROWSER ENGINE IN A GUEST IS SPOKEN BY THE GUEST AND BY THE NODE THAT DRIVES
+        # IT (#1021), so it carries nothing of either: the standard library, x/sys/unix
+        # for its vsock listener and the processes it waits on, and the two leaves that
+        # open a file without waiting on it and install one durably. Measured at zero
+        # violations when it went in.
+        guestbrowser:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/guestbrowser/**"
+            - "!$test"
+          allow:
+            - $gostd
+            - golang.org/x/sys/unix$
+            - github.com/junioryono/billet/internal/durablefile$
+            - github.com/junioryono/billet/internal/regularfile$
+
         # A CHUNK OF A JOB'S LOG IS READ BY THE AGENT, THE NODE, THE INDEX AND THE LOGS
         # COMMAND, and is the standard library's alone so none of them imports another
         # through it. Measured at zero violations when it went in.

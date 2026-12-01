@@ -1815,6 +1815,35 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	if ! mount_checkout; then
 		exit 1
 	fi
+	# BILLET_GUEST_BROWSER_START_BEGIN
+	# THE BROWSER ENGINE (#1021, ADR-042), when the host asks for it with guest-browser=1,
+	# starts here: on a workspace's fork, after its deliveries and its checkout, so never
+	# in a job's guest nor before a golden's capture, and the engine itself starts no
+	# Chrome until the fork's hold made it unique. --no-block, because nothing here waits
+	# on it, and a workspace whose engine did not start is still a workspace; the node
+	# finds out by asking the engine.
+	# A READ THAT GOT NO ANSWER IS ASKED AGAIN after a fresh token, as the workload is: only
+	# an answer, or the key's absence, ends the wait, so an expired token never leaves a
+	# workspace that asked for its browser without one.
+	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ]; then
+		while :; do
+			guest_browser_read=0
+			guest_browser=$(fetch guest-browser 2>/dev/null) || guest_browser_read=$?
+			if [ "$guest_browser_read" -eq 0 ] || [ "$guest_browser_read" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+		if [ "$guest_browser_read" -eq 0 ] && [ "$guest_browser" = 1 ]; then
+			if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
+				log "started the browser engine"
+			else
+				log "the browser engine did not start"
+			fi
+		fi
+	fi
+	# BILLET_GUEST_BROWSER_START_END
 	exit 0
 fi
 # BILLET_AGENT_WORKSPACE_END
@@ -2956,6 +2985,26 @@ Description=billet: serve a terminal in this job's VM over vsock
 [Service]
 Type=exec
 ExecStart=/opt/billet/bin/billet guest attach-serve
+Restart=no
+StandardOutput=journal
+StandardError=journal
+UNIT
+
+	# THE BROWSER ENGINE (#1021), NOT ENABLED EITHER: the agent starts it where the node
+	# asks, and only on a fork its hold has made unique, so no browser runs in a golden
+	# (ADR-017). Chrome runs as an account of its own, never root, so its sandbox is its
+	# own; Chrome itself is the licensed google-chrome component (#584).
+	chroot "$rootfs" /bin/bash -euxc "
+		id billet-browser >/dev/null 2>&1 ||
+			useradd --system --create-home --home-dir /var/lib/billet-browser --shell /usr/sbin/nologin billet-browser
+	"
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-browser.service" <<'UNIT'
+[Unit]
+Description=billet: run the browser engine in this guest over vsock
+
+[Service]
+Type=exec
+ExecStart=/opt/billet/bin/billet guest browser serve
 Restart=no
 StandardOutput=journal
 StandardError=journal

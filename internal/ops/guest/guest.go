@@ -5,6 +5,10 @@
 // exits 0 on every path the node's contract names, and the guest's agent ignores
 // their status besides.
 //
+// `billet guest browser serve` is the browser engine (#1021), which a unit of its own
+// runs on a guest its node asks for one; it fails like any server, since its node acts
+// on whether it answers.
+//
 // `billet guest home` mounts and unmounts a workspace owner's credential home,
 // `billet guest model-credential` is the key helper an agent runs for its model
 // credential (#513), and `billet guest repository-token` is git's credential helper
@@ -33,6 +37,7 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/guestagent"
 	"github.com/junioryono/billet/internal/guestattach"
+	"github.com/junioryono/billet/internal/guestbrowser"
 	"github.com/junioryono/billet/internal/guesthold"
 	"github.com/junioryono/billet/internal/version"
 )
@@ -54,6 +59,14 @@ const (
 	defaultAttachUser  = "runner"
 	defaultAttachShell = "/bin/bash"
 	defaultAttachDir   = "/home/runner/runner/_work"
+	// The browser engine's: Google Chrome's own binary rather than its wrapper script,
+	// the image's display server, the account the image makes for it, and a directory on
+	// the guest's own disk rather than its small tmpfs, which an engine clears of an
+	// earlier engine's launches when it starts.
+	defaultBrowserChrome = "/opt/google/chrome/chrome"
+	defaultBrowserXvfb   = "/usr/bin/Xvfb"
+	defaultBrowserUser   = "billet-browser"
+	defaultBrowserState  = "/var/lib/billet/browser"
 	// defaultNice is low enough that a job's own threads win the CPU, and high
 	// enough that the final flush still finishes inside its 3 s on a guest
 	// whose every CPU is busy.
@@ -70,6 +83,8 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 			return flush(ctx, env, args[1:])
 		case "attach-serve":
 			return attachServe(ctx, env, args[1:])
+		case "browser":
+			return browser(ctx, env, args[1:])
 		case "hold":
 			return hold(ctx, env, args[1:])
 		case "hold-released":
@@ -83,7 +98,7 @@ func Run(ctx context.Context, env cli.Env, args []string) error {
 		}
 	}
 
-	return errors.New("usage: billet guest <monitor|flush|attach-serve|hold|home|model-credential|" +
+	return errors.New("usage: billet guest <monitor|flush|attach-serve|browser|hold|home|model-credential|" +
 		"repository-token> [flags] (run inside a job's or a workspace's VM)")
 }
 
@@ -426,6 +441,41 @@ func attachServe(ctx context.Context, env cli.Env, args []string) error {
 
 	return guestattach.Serve(ctx, guestattach.Config{User: *user, Shell: *shell, Dir: *dir},
 		slog.New(slog.NewTextHandler(env.Stderr, nil)))
+}
+
+// browser is `billet guest browser serve`: the browser engine, on vsock, until it is
+// stopped, when it ends any browser without saving it. Its account is billet-browser and
+// no other: the engine ends every process of that account when a launch is over, so it
+// is the image's account made for it alone, which the image gate holds to that, never
+// one an operator names.
+func browser(ctx context.Context, env cli.Env, args []string) error {
+	if len(args) == 0 || args[0] != "serve" {
+		return errors.New("usage: billet guest browser serve [--chrome PATH] [--xvfb PATH] [--state DIR]")
+	}
+
+	fs := cli.NewFlagSet("billet guest browser serve", env.Stdout)
+	chrome := fs.String("chrome", defaultBrowserChrome, "the Chrome binary")
+	xvfb := fs.String("xvfb", defaultBrowserXvfb, "the virtual display a headful browser draws on")
+	state := fs.String("state", defaultBrowserState, "where each launch's profile is made, root's")
+
+	if err := cli.Parse(fs, args[1:]); err != nil {
+		return err
+	}
+
+	if *chrome == "" || *xvfb == "" || *state == "" {
+		return errors.New("--chrome, --xvfb and --state each name something")
+	}
+
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	return guestbrowser.Serve(ctx, guestbrowser.Config{
+		Chrome: *chrome,
+		Xvfb:   *xvfb,
+		User:   defaultBrowserUser,
+		State:  *state,
+		Log:    slog.New(slog.NewTextHandler(env.Stderr, nil)),
+	})
 }
 
 // monitor is `billet guest monitor`.
