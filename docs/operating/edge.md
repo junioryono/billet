@@ -89,6 +89,15 @@ Behind a proxy that terminates TLS for the edge, leave `previews.tls` out and ro
 - What reaches the application is the person's request without billet's credentials: its cookies, a billet token or a trusted issuer's bearer token, and a Cloudflare Access front end's headers and cookies. The application's own cookies and `Authorization` pass through, and so do requests from its other preview ports; a request from any other origin (another workspace's preview, another site) is refused, and a preview cannot register a service worker.
 - Every answer is sent `Cache-Control: private, no-store`, and a development server's CDN cache headers (`CDN-Cache-Control`, `Surrogate-Control`, `X-Accel-Expires` and the like) are dropped. Turn proxy caching off for the preview domain in any proxy in front of the edge.
 
+## A terminal in a workspace
+
+`billet ws attach <workspace>` opens a shell in one of the person's own running workspaces, as the runner account that owns its checkout and starting there, through the edge and the node's relay channel ([ADR-040](../reference/decisions/adr-040-relay-channel-and-preview-edge.md)): no node opens a port for it. It is `GET /api/v1/workspaces/{id}/attach`, a WebSocket speaking `billet.attach.v1`, and needs nothing configured beyond the edge, `server.edge.tokens` for the command line's sign-in, and a workspaces App the owner can be proved through.
+
+- **Only the owner**, by GitHub's id, and only while GitHub still lets them write to the repository: that is asked when the terminal opens and again at every `authorization_recheck`. A terminal is write access to the checkout.
+- **What ends it**, and the code the command line is told: the shell's exit (1000); the control plane stopping (1001); sign-out, a revocation, a token's expiry or GitHub refusing the owner (4401, after which the command refreshes its token once and attaches again); the workspace suspended, moved or stopped (4409, after which it reads the workspace again and attaches only if it runs); the relay to the guest ending, as a snapshot's restore ends it (4502, joined again after a backoff).
+- **A guest from before this release** serves no workspace terminal, and attach answers that it is not offered.
+- A person holds at most 8 terminals at once, and the control plane 128.
+
 ## Sessions and revoking them
 
 A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from the first request after the next recheck, so within that interval, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again; GitHub approves an App the person already authorised without asking, and asks again only if they revoked it ([the sign-in record](../reference/records/sign-in.md)).

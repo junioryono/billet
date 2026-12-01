@@ -56,9 +56,6 @@ func Dial(ctx context.Context, url, subprotocol string, header http.Header, clie
 		return nil, resp, err
 	}
 
-	// A WHOLE FRAME A MESSAGE, which the library's own default limit is smaller than.
-	conn.SetReadLimit(MessageLimit)
-
 	if conn.Subprotocol() != subprotocol {
 		_ = conn.Close(ws.StatusProtocolError, "the server did not take the subprotocol offered")
 
@@ -66,7 +63,9 @@ func Dial(ctx context.Context, url, subprotocol string, header http.Header, clie
 		return nil, nil, errors.New("websocket: the server did not take the subprotocol offered")
 	}
 
-	// THE STREAM OUTLIVES DIAL'S CONTEXT: a caller ends it by closing it.
+	// THE STREAM OUTLIVES DIAL'S CONTEXT: a caller ends it by closing it. It reads a
+	// message as a stream, never whole, so the library lifts its read limit for it, and a
+	// frame of any size the server sends arrives (MessageLimit bounds the server's reads).
 	return &Stream{conn: conn, ReadWriteCloser: ws.NetConn(context.WithoutCancel(ctx), conn, ws.MessageBinary)},
 		resp, nil
 }

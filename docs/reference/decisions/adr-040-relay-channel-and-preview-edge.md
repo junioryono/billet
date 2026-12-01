@@ -1,6 +1,6 @@
 # ADR-040: A relay channel the node dials, and a preview edge in front of it
 
-Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in three parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, over #976's per-workspace network. The OAuth callback broker with attach over the edge follows, and each part's paragraphs below say whether it is built.
+Proposed, 2026-11-30. Issue #511, building [ADR-017](adr-017-workspaces.md)'s "Access". It is built in parts. The relay channel (wire 57) is built: a node dials it after registering, and the plane opens a job's terminal, a workspace's terminal and a workspace's preview port on it. The preview edge is built, over #976's per-workspace network. Attach over the edge is built: `billet ws attach` reaches a terminal in its owner's running workspace. The OAuth callback broker follows, and each part's paragraphs below say whether it is built.
 
 ## Context
 
@@ -52,7 +52,7 @@ The vocabulary is closed. A kind the node does not know is refused by its own co
 - A node below 57 dials none. A job's terminal there still goes by `CommandAttach`, and a workspace's terminal or preview answers that it is not offered.
 - An older plane answers the route with a bare 404, so a node dials only at the version it negotiated.
 
-### The preview edge (built; its guest's URLs follow with attach)
+### The preview edge (built; its guest's URLs follow with the OAuth broker)
 
 **Previews are served by the control plane's edge (ADR-035), on a domain of their own.**
 - `server.edge.previews` names a domain that serves nothing but previews, and its wildcard certificate.
@@ -90,7 +90,7 @@ A later front end is added to that list deliberately. The application's own cook
 - A preview session runs at most 64 requests at once, and every preview together at most 512, taken before anything is read, so previews' long connections never take what sign-in and the API are served with; a binding holds at most 64 streams, each taking its place before it is dialled, refused at once when none is free, opening within 30 seconds (an open whose frame cannot be written to a stalled channel is bounded instead by the channel's own 45 seconds), and giving it back only once it is closed, since a dial outlives the request that asked for it and an upgraded connection leaves the transport's count. A preview's response is not bound by the edge's own read and write timeouts: its authorisation and its binding end it, and when either does, a write or read blocked on a browser that stopped reading is interrupted, a WebSocket's connection closed, and the interruption is over before the request returns.
 - Every request a preview serves marks its workspace in use at most once a minute, beside the request, so idle warnings see a preview in use however its connections are reused.
 
-**What an application learns of its own URLs** (follows with attach, which writes the guest's metadata beside it). Each preview's URL reaches the guest's metadata under `previews` with its port. The guest agent writes the URLs to `/run/billet/previews.json` and `/run/billet/previews.env`, so an application can set its own redirect URLs and CORS origins.
+**What an application learns of its own URLs** (follows with the OAuth broker, which an application's sign-in needs beside it). Each preview's URL reaches the guest's metadata under `previews` with its port. The guest agent writes the URLs to `/run/billet/previews.json` and `/run/billet/previews.env`, so an application can set its own redirect URLs and CORS origins.
 
 **On a loopback edge**, which serves plain HTTP for a browser on the same machine, the preview, hand-off and session cookies are set without `Secure` and without the `__Host-` prefix, as every edge cookie is there; everything else above holds.
 

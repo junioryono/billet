@@ -10,9 +10,10 @@ import (
 	ws "github.com/coder/websocket"
 )
 
-// MessageLimit is the most one message holds, read at either end: one relay frame
-// of 64 KiB and its five-byte header (relay.MaxFrame, which a test holds this to).
-// The library's own default, 32 KiB, is smaller than a frame a guest may send.
+// MessageLimit is the most one message a server reads holds: one relay frame of
+// 64 KiB and its five-byte header (relay.MaxFrame, which a test holds this to). The
+// library's own default, 32 KiB, is smaller than a frame a client may send; a
+// client's Stream reads a message as a stream, and needs no limit.
 const MessageLimit = 64<<10 + 5
 
 // closeWait bounds a close's handshake: a peer that does not answer it has its

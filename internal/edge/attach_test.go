@@ -433,3 +433,43 @@ func TestAnAttachsCauseIsAskedInOrder(t *testing.T) {
 		}
 	}
 }
+
+// A TERMINAL OUTLIVES THE EDGE'S OWN READ AND WRITE BOUNDS, which a hijacked connection
+// would otherwise keep: both ends are still heard after them.
+func TestAnAttachOutlivesTheEdgesBounds(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 5*time.Minute)
+
+	// THE EDGE'S BOUNDS, short: a request's whole read and write.
+	ar.server.Close()
+	bounded := httptest.NewUnstartedServer(ar.h)
+	bounded.Config.ReadTimeout = 200 * time.Millisecond
+	bounded.Config.WriteTimeout = 200 * time.Millisecond
+	bounded.Start()
+	t.Cleanup(bounded.Close)
+	ar.server = bounded
+
+	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	guest := ar.source.theGuest()
+
+	// PAST BOTH BOUNDS, by the wall clock the server's deadlines are set on.
+	time.Sleep(500 * time.Millisecond)
+
+	go func() { _ = relay.WriteFrame(stream, relay.KindData, []byte("late\n")) }() //nolint:errcheck // what the guest reads is what is judged
+
+	if f, err := relay.ReadFrame(guest); err != nil || string(f.Payload) != "late\n" {
+		t.Fatalf("after the edge's bounds the guest read %q, %v", f.Payload, err)
+	}
+
+	go func() { _ = relay.WriteFrame(guest, relay.KindData, []byte("still here\n")) }() //nolint:errcheck // what the client reads is what is judged
+
+	if f, err := relay.ReadFrame(stream); err != nil || string(f.Payload) != "still here\n" {
+		t.Fatalf("after the edge's bounds the client read %q, %v", f.Payload, err)
+	}
+}

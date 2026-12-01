@@ -588,6 +588,8 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 		"an issuer's after a tab":          {[]string{"Bearer\t " + issuerToken}, false},
 		"a billet token as another scheme": {[]string{"Token bat_abcdef"}, false},
 		"a billet token with no scheme":    {[]string{"brt_abcdef"}, false},
+		"a device code":                    {[]string{"Bearer bdc_abcdef"}, false},
+		"an authorisation code":            {[]string{"Bearer bac_abcdef"}, false},
 		"a billet token in a second field": {[]string{"Bearer app-token-123", "Bearer bat_abcdef"}, false},
 	} {
 		t.Run(name, func(t *testing.T) {

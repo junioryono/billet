@@ -113,7 +113,8 @@ func (s *Server) attach(w http.ResponseWriter, r *http.Request) {
 
 	// A TERMINAL IS LONG: the edge's read and write bounds are for its own small
 	// requests, and a hijacked connection keeps them, so they are lifted here. What ends
-	// a terminal is the causes relayAttach closes it for.
+	// a terminal is the causes relayAttach closes it for. (The library clears the write
+	// deadline on accept itself today; both are lifted here so no version decides.)
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Time{})  //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to lift
 	_ = rc.SetWriteDeadline(time.Time{}) //nolint:errcheck // a server without deadlines answers ErrNotSupported, and has none to lift
