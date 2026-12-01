@@ -381,18 +381,17 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 
 	// A REFUSED ANSWER SAYS NOTHING OF THE OWNER'S ACCESS, which was just proved:
 	// could-not-tell, so a renewal never reads it as a reason to end a workspace's.
-	refuse := func(problem string) (RepositoryToken, error) {
-		return RepositoryToken{}, fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s",
-			errNoAnswer, proof.Repository, problem, revoke())
+	refused := func(problem string) error {
+		return fmt.Errorf("%w: github: refused GitHub's answer to %s's mint: %s; %s", errNoAnswer,
+			proof.Repository, problem, revoke())
 	}
+	refuse := func(problem string) (RepositoryToken, error) { return RepositoryToken{}, refused(problem) }
 
 	// A GRANT OTHER THAN THE ONE ASKED is refused the same way, and says it is the
 	// installation's configuration (ErrScopeMismatch), which asking again at once will not
 	// change.
 	refuseScope := func(problem string) (RepositoryToken, error) {
-		tok, err := refuse(problem)
-
-		return tok, fmt.Errorf("%w: %w", ErrScopeMismatch, err)
+		return RepositoryToken{}, fmt.Errorf("%w: %w", ErrScopeMismatch, refused(problem))
 	}
 
 	switch {

@@ -77,8 +77,10 @@ func (d WorkspaceDeliveries) KindsDocument() string {
 		Kind string `json:"kind"`
 	}
 
-	entries := []entry{}
-	for _, k := range d.Kinds() {
+	kinds := d.Kinds()
+	entries := make([]entry, 0, len(kinds))
+
+	for _, k := range kinds {
 		entries = append(entries, entry{Kind: k})
 	}
 

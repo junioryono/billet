@@ -54,12 +54,7 @@ func launchedFork(t *testing.T) (*harness, *fakeVMM) {
 // tokenIn is the repository token a metadata body carries under its one key, "" for
 // none.
 func tokenIn(body map[string]any) string {
-	latest, _ := body["latest"].(map[string]any)
-	meta, _ := latest["meta-data"].(map[string]any)
-	billet, _ := meta["billet"].(map[string]any)
-	doc, _ := billet[agentauth.MetadataRepositoryToken].(string)
-
-	return doc
+	return metadataValue(body, agentauth.MetadataRepositoryToken)
 }
 
 // A RUNNING WORKSPACE'S REPOSITORY TOKEN IS REPLACED BY ONE PATCH OF ITS ONE KEY, asked
@@ -259,11 +254,7 @@ func TestAWorkspacesTokenIsMergedAfterItsProofAndBeforeItsCheckout(t *testing.T)
 		t.Fatal("the restore's metadata, installed before the fork is proved unique, carries the token")
 	}
 
-	latest, _ := body["latest"].(map[string]any)
-	meta, _ := latest["meta-data"].(map[string]any)
-	billet, _ := meta["billet"].(map[string]any)
-
-	if got := billet["deliveries"]; got != `[{"kind":"repository-token"}]` {
+	if got := metadataValue(body, "deliveries"); got != `[{"kind":"repository-token"}]` {
 		t.Errorf("the restore's metadata names deliveries %v, want the token's kind alone", got)
 	}
 
@@ -298,12 +289,12 @@ func TestAWorkspacesTokenIsMergedAfterItsProofAndBeforeItsCheckout(t *testing.T)
 		t.Fatalf("LaunchWorkspace without a token: %v", err)
 	}
 
-	bareBody, _ := bareVMM.bodyPut("/mmds")
-	bareLatest, _ := bareBody["latest"].(map[string]any)
-	bareMeta, _ := bareLatest["meta-data"].(map[string]any)
-	bareBillet, _ := bareMeta["billet"].(map[string]any)
+	bareBody, ok := bareVMM.bodyPut("/mmds")
+	if !ok {
+		t.Fatal("the restore without a token placed no metadata")
+	}
 
-	if got := bareBillet["deliveries"]; got != "[]" {
+	if got := metadataValue(bareBody, "deliveries"); got != "[]" {
 		t.Errorf("a workspace given nothing names deliveries %v, want []", got)
 	}
 

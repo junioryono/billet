@@ -131,14 +131,42 @@ func startFakeVMM(t *testing.T, socket, id string) *fakeVMM {
 	return v
 }
 
+// billetKeys is a metadata body's latest/meta-data/billet, nil for none.
+func billetKeys(body map[string]any) map[string]any {
+	latest, ok := body["latest"].(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	meta, ok := latest["meta-data"].(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	billet, ok := meta["billet"].(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	return billet
+}
+
 // namesMetadataKey reports whether a metadata body names key under latest/meta-data/billet.
 func namesMetadataKey(body map[string]any, key string) bool {
-	latest, _ := body["latest"].(map[string]any)
-	meta, _ := latest["meta-data"].(map[string]any)
-	billet, _ := meta["billet"].(map[string]any)
-	_, ok := billet[key]
+	_, ok := billetKeys(body)[key]
 
 	return ok
+}
+
+// metadataValue is the string a metadata body holds under latest/meta-data/billet/key,
+// "" for none.
+func metadataValue(body map[string]any, key string) string {
+	value, ok := billetKeys(body)[key].(string)
+	if !ok {
+		return ""
+	}
+
+	return value
 }
 
 func (v *fakeVMM) stop() {
