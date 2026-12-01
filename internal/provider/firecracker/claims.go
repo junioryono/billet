@@ -516,7 +516,9 @@ type uniqueRecord struct {
 
 // receivesSecrets reports whether the fork's proof says its guest runs the receiver of
 // a workspace's secrets.
-func (u *uniqueRecord) receivesSecrets() bool { return u != nil && guesthold.ReceivesSecrets(u.Barrier) }
+func (u *uniqueRecord) receivesSecrets() bool {
+	return u != nil && guesthold.ReceivesSecrets(u.Barrier)
+}
 
 // proved reports whether u is a whole proof: present, every digest in it as the hold
 // writes one.
