@@ -140,7 +140,13 @@ func runLocalRestore(ctx context.Context, env cli.Env, o restoreOptions) error {
 	// rule and another in the restore. An abandon reads no key archive, so one gone
 	// since never keeps its fence standing.
 	if o.sealingKeys != "" && !o.abandon {
-		if o.sealingKeys, err = physicalPath(o.sealingKeys); err != nil {
+		if o.sealingKeys, err = app.PhysicalPath(o.sealingKeys); err != nil {
+			return fmt.Errorf("--sealing-keys: %w", err)
+		}
+
+		// NOR IS THE IDENTITY DIRECTORY RESTORED INTO IT, or it into the identity
+		// directory: the two would then travel as one.
+		if err := app.CheckRestoreTarget(cfg.Server.IdentityDir, o.sealingKeys); err != nil {
 			return fmt.Errorf("--sealing-keys: %w", err)
 		}
 	}
@@ -1017,36 +1023,4 @@ func runRestoreAbandon(ctx context.Context, env cli.Env, a *deployarchive.Archiv
 	}
 
 	return nil
-}
-
-// physicalPath is p as the filesystem resolves it: every link followed as it is
-// spelt, so a ".." after a link leaves the link's target and never its name, and a
-// relative path made absolute against the working directory's real path, never the
-// one $PWD spells. A path that does not resolve is refused, never guessed at.
-func physicalPath(p string) (string, error) {
-	// THE SPELLING ITSELF FIRST: leaving a link's target by ".." needs search
-	// permission on it, which the kernel checks and EvalSymlinks does not.
-	if _, err := os.Stat(p); err != nil {
-		return "", err
-	}
-
-	resolved, err := filepath.EvalSymlinks(p)
-	if err != nil {
-		return "", err
-	}
-
-	if filepath.IsAbs(resolved) {
-		return resolved, nil
-	}
-
-	wd, err := os.Getwd()
-	if err != nil {
-		return "", err
-	}
-
-	if wd, err = filepath.EvalSymlinks(wd); err != nil {
-		return "", err
-	}
-
-	return filepath.Join(wd, resolved), nil
 }

@@ -638,8 +638,9 @@ type LedgerKey struct {
 }
 
 // Import installs every key of a verified archive that dir does not hold. ledger is
-// what the destination's ledger recorded of each key it names (nil when no ledger can
-// be asked): a key whose file is not the key the ledger fingerprinted refuses the
+// what the destination's ledger recorded of each key it names, and nil, a ledger that
+// could not be asked, refuses the import: a key is installed only to be held to what a
+// ledger recorded. A key whose file is not the key the ledger fingerprinted refuses the
 // import, a key the ledger retired is installed among the retired keys, and a key it
 // names nothing of is left out and answered as unrecorded. Every key
 // is judged before any is written: a key dir already holds with other bytes, or
@@ -651,6 +652,10 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 ) {
 	if a.deployment != deployment || len(a.keys) == 0 {
 		return ImportResult{}, fmt.Errorf("%w: the archive is not one read for this deployment", ErrNotThisDeployment)
+	}
+
+	if ledger == nil {
+		return ImportResult{}, errors.New("sealing: no ledger's record of its keys was given, so no key is imported")
 	}
 
 	var (
@@ -673,7 +678,7 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 				"nothing is imported", ErrKeyMismatch, k.ID)
 		}
 
-		if ledger != nil && !named {
+		if !named {
 			out.Unrecorded = append(out.Unrecorded, k.ID)
 
 			continue
@@ -689,13 +694,8 @@ func Import(inst durablefile.Installer, dir, deployment string, a Archive, ledge
 				"imported: %w", k.ID, err)
 		case !bytes.Equal(held, body):
 			// ANOTHER FILE UNDER A KEY THE LEDGER NAMES is a mismatch, said as one.
-			refusal := errors.New("sealing: refused")
-			if _, named := ledger[k.ID]; named {
-				refusal = ErrKeyMismatch
-			}
-
 			return ImportResult{}, fmt.Errorf("%w: key %s is here already with other bytes; nothing is imported, "+
-				"and neither is replaced", refusal, k.ID)
+				"and neither is replaced", ErrKeyMismatch, k.ID)
 		default:
 			out.Already = append(out.Already, k.ID)
 		}

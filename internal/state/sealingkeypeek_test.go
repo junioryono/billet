@@ -110,7 +110,8 @@ func TestAPeekOfTheKeyRegistryAnswersWhatTheLedgerRecorded(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	if _, err := PeekSealingKeys(t.Context(), linked); err == nil || !strings.Contains(err.Error(), "symlink") {
+	if _, err := PeekSealingKeys(t.Context(), linked); err == nil ||
+		!strings.Contains(err.Error(), "billet reads a ledger only from the path it was given") {
 		t.Errorf("a peek through a link: %v, want it refused", err)
 	}
 }

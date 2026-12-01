@@ -93,7 +93,6 @@ func TestThePlacementLookRefusesOnlyWhatItIdentifies(t *testing.T) {
 	}
 
 	for name, write := range map[string]func(manifest string) error{
-		"a link":           func(m string) error { return os.Symlink(linkedTo, m) },
 		"no JSON":          func(m string) error { return os.WriteFile(m, []byte("not json"), 0o600) },
 		"a key archive's":  func(m string) error { return os.WriteFile(m, []byte(`{"kind":"`+sealing.ArchiveKind+`"}`), 0o600) },
 		"unreadable":       func(m string) error { return os.WriteFile(m, []byte(`{"kind":"billet-deployment-backup"}`), 0o000) },
@@ -120,12 +119,123 @@ func TestThePlacementLookRefusesOnlyWhatItIdentifies(t *testing.T) {
 		}
 	})
 
-	if os.Geteuid() == 0 {
+	// A process that reads them anyway (root, or one the kernel lets read anything)
+	// identifies the unreadable ones and rightly refuses; the case is the one this
+	// process cannot read.
+	if _, err := os.ReadFile(filepath.Join(odd, "unreadable", "manifest.json")); err == nil {
 		return
 	}
 
 	if err := CheckKeyArchiveDestination(odd, t.TempDir()); err != nil {
 		t.Errorf("a destination beside entries the look cannot read: %v, want them passed over", err)
+	}
+}
+
+// A LINK WHERE A MANIFEST SHOULD BE IS PASSED OVER, whatever it leads to and whoever
+// looks: what it names is not the archive's.
+func TestThePlacementLookFollowsNoLink(t *testing.T) {
+	t.Parallel()
+
+	linkedTo := filepath.Join(t.TempDir(), "manifest.json")
+	if err := os.WriteFile(linkedTo, []byte(`{"kind":"billet-deployment-backup"}`), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	collection := t.TempDir()
+
+	archive := filepath.Join(collection, "linked")
+	if err := os.Mkdir(archive, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.Symlink(linkedTo, filepath.Join(archive, "manifest.json")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if err := CheckKeyArchiveDestination(collection, t.TempDir()); err != nil {
+		t.Errorf("a destination beside a manifest that is a link: %v, want it passed over", err)
+	}
+}
+
+// A MANIFEST IS BELIEVED BEFORE A NAME: a ledger's archive named like a staged key
+// archive is a ledger's archive, and keys are never put inside it.
+func TestAManifestIsBelievedBeforeAName(t *testing.T) {
+	t.Parallel()
+
+	archive := filepath.Join(t.TempDir(), stagedKeyArchive+"night")
+	if err := os.Mkdir(archive, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(archive, "manifest.json"), []byte(`{"kind":"billet-deployment-backup"}`),
+		0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	if err := CheckKeyArchiveDestination(filepath.Join(archive, "keys"), t.TempDir()); !errors.Is(err,
+		ErrKeyArchivePlacement) {
+		t.Errorf("keys inside a ledger's archive named like a staged key archive: %v, want ErrKeyArchivePlacement", err)
+	}
+}
+
+// A HAND-BACK NAMES ONE FILE AN ID, the one an import reads first: never a second, other
+// file under the same id among the retired keys.
+func TestAHandBackNamesOneFileAnID(t *testing.T) {
+	t.Parallel()
+
+	identity := t.TempDir()
+	id := strings.Repeat("a", 32)
+
+	for _, d := range []string{sealing.Dir(identity), filepath.Join(sealing.Dir(identity), sealing.RetiredName)} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+
+		if err := os.WriteFile(filepath.Join(d, sealing.FileName(id)), []byte(d), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+	}
+
+	if _, files := SealingKeyArtefacts(identity, []string{id}); !slices.Equal(files,
+		[]string{filepath.Join(sealing.DirName, sealing.FileName(id))}) {
+		t.Errorf("a hand-back named %v; want the current file alone", files)
+	}
+}
+
+// A RESTORE'S IDENTITY DIRECTORY IS NEVER INSIDE THE KEY ARCHIVE IT BRINGS, nor holds
+// it; one beside it is a restore.
+func TestARestoreTargetIsHeldApartFromItsKeyArchive(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	keys := filepath.Join(root, "sealing-keys-0123")
+
+	if err := os.Mkdir(keys, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	for name, identity := range map[string]string{
+		"inside it":  filepath.Join(keys, "server"),
+		"holding it": root,
+	} {
+		if err := CheckRestoreTarget(identity, keys); !errors.Is(err, ErrKeyArchivePlacement) {
+			t.Errorf("an identity directory %s: %v, want ErrKeyArchivePlacement", name, err)
+		}
+	}
+
+	if err := CheckRestoreTarget(filepath.Join(root, "server"), keys); err != nil {
+		t.Errorf("an identity directory beside the key archive: %v", err)
+	}
+}
+
+// A RING ASKED OF A CONFIG WITH NO CONTROL PLANE HOLDS NO KEY, and does not panic.
+func TestARingWithNoControlPlaneHoldsNoKey(t *testing.T) {
+	t.Parallel()
+
+	ring := SealingRing(t.Context(), &config.Config{}, "0123456789abcdef0123456789abcdef", nil)
+
+	if _, err := ring.Key(strings.Repeat("a", 32)); err == nil || !strings.Contains(err.Error(), "no server section") {
+		t.Errorf("a key with no control plane: %v, want the refusal", err)
 	}
 }
 

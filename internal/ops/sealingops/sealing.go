@@ -418,7 +418,7 @@ func keyImport(ctx context.Context, env cli.Env, args []string) error {
 	return withKeys(ctx, env, *cfgPath, func(cfg *config.Config, deployment string, a *alloc.Allocator) (
 		[]string, error,
 	) {
-		src, err := filepath.Abs(*from)
+		src, err := app.PhysicalPath(*from)
 		if err != nil {
 			return nil, err
 		}

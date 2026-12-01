@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -59,7 +60,12 @@ func SealingKeysHere(cfg *config.Config) error {
 // moved its identity into a store is never sealed under.
 func SealingRing(ctx context.Context, cfg *config.Config, deployment string, a *alloc.Allocator) sealing.Ring {
 	if err := SealingKeysHere(cfg); err != nil {
-		return sealing.NewRefusedRing(cfg.Server.IdentityDir, deployment, err)
+		identityDir := ""
+		if cfg.Server != nil {
+			identityDir = cfg.Server.IdentityDir
+		}
+
+		return sealing.NewRefusedRing(identityDir, deployment, err)
 	}
 
 	return sealing.NewRing(cfg.Server.IdentityDir, deployment, func(id string) (string, error) {
@@ -564,6 +570,12 @@ func SealingKeyArtefacts(identityDir string, ids []string) ([]string, []string) 
 		dirs = append(dirs, under)
 
 		for _, id := range ids {
+			// THE FIRST REGULAR FILE AN ID HAS, current before retired, which is the one
+			// an import reads and verifies; never a second it did not.
+			if slices.ContainsFunc(files, func(f string) bool { return filepath.Base(f) == sealing.FileName(id) }) {
+				continue
+			}
+
 			name := filepath.Join(under, sealing.FileName(id))
 			if fi, err := os.Lstat(filepath.Join(identityDir, name)); err == nil && fi.Mode().IsRegular() {
 				files = append(files, name)
@@ -784,23 +796,66 @@ const stagedKeyArchive = ".staging-sealing-keys-"
 // sealing.ArchiveKind (a staged one included), or empty for none, or for one whose
 // manifest cannot be read or is no JSON document, which a placement look passes over.
 func archiveKindOf(dir string) string {
+	body, err := regularfile.ReadFile(filepath.Join(dir, deployarchive.EntryManifest), 1<<20,
+		regularfile.Options{NoFollow: true})
+	if err == nil {
+		var head struct {
+			Kind string `json:"kind"`
+		}
+
+		if json.Unmarshal(body, &head) == nil && head.Kind != "" {
+			return head.Kind
+		}
+	}
+
+	// A STAGED KEY ARCHIVE HAS NO MANIFEST UNTIL IT IS PUBLISHED, so its name says what
+	// it is; a manifest that says otherwise is believed first.
 	if strings.HasPrefix(filepath.Base(dir), stagedKeyArchive) {
 		return sealing.ArchiveKind
 	}
 
-	body, err := regularfile.ReadFile(filepath.Join(dir, deployarchive.EntryManifest), 1<<20,
-		regularfile.Options{NoFollow: true})
+	return ""
+}
+
+// PhysicalPath is p as the filesystem resolves it: every link followed as it is
+// spelt, so a ".." after a link leaves the link's target and never its name, and a
+// relative path made absolute against the working directory's real path, never the
+// one $PWD spells. A path that does not resolve is refused, never guessed at.
+func PhysicalPath(p string) (string, error) {
+	// THE SPELLING ITSELF FIRST: leaving a link's target by ".." needs search
+	// permission on it, which the kernel checks and EvalSymlinks does not.
+	if _, err := os.Stat(p); err != nil {
+		return "", err
+	}
+
+	resolved, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return ""
+		return "", err
 	}
 
-	var head struct {
-		Kind string `json:"kind"`
+	if filepath.IsAbs(resolved) {
+		return resolved, nil
 	}
 
-	if json.Unmarshal(body, &head) != nil {
-		return ""
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
 	}
 
-	return head.Kind
+	if wd, err = filepath.EvalSymlinks(wd); err != nil {
+		return "", err
+	}
+
+	return filepath.Join(wd, resolved), nil
+}
+
+// CheckRestoreTarget refuses a restore whose identity directory would be inside the
+// key archive it brings, or hold it.
+func CheckRestoreTarget(identityDir, keyArchive string) error {
+	resolved, err := resolveExisting(identityDir)
+	if err != nil {
+		return err
+	}
+
+	return disjoint(identityDir, resolved, "the key archive the restore brings", []string{keyArchive})
 }

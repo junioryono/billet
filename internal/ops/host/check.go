@@ -1043,6 +1043,13 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 		return
 	}
 
+	if err := app.SealingKeysHere(cfg); err != nil {
+		fmt.Fprintf(env.Stdout, "secrets  WARN the ledger names %d sealing keys, and none opens here: %v\n",
+			len(keys), err)
+
+		return
+	}
+
 	deployment, found, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
 	if err != nil || !found {
 		fmt.Fprintf(env.Stdout, "secrets  the ledger names %d sealing keys, and this host's identity "+

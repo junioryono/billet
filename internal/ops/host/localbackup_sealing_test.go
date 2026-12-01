@@ -7,12 +7,14 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/app"
+	"github.com/junioryono/billet/internal/cli"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/deployarchive"
 	"github.com/junioryono/billet/internal/durablefile"
@@ -191,48 +193,60 @@ func TestAShreddedDataKeyIsInNoArchiveTakenAfterTheShred(t *testing.T) {
 		t.Fatalf("ExistingDataKey: %v", err)
 	}
 
+	closeDB()
+
+	// carrying answers which members of a fresh backup carry the wrapped data key.
+	carrying := func() []string {
+		t.Helper()
+
+		dest := filepath.Join(t.TempDir(), "backup")
+		if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
+			"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "keys")}); err != nil {
+			t.Fatalf("billet local backup: %v", err)
+		}
+
+		var found []string
+
+		if err := filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || !d.Type().IsRegular() {
+				return err
+			}
+
+			body, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+
+			if bytes.Contains(body, []byte(dk.Wrapped)) {
+				found = append(found, p)
+			}
+
+			return nil
+		}); err != nil {
+			t.Fatalf("walk: %v", err)
+		}
+
+		return found
+	}
+
+	// BEFORE THE SHRED a backup carries it, so the look below would find it.
+	if found := carrying(); len(found) == 0 {
+		t.Fatal("a backup before the shred carries no wrapped data key; the look cannot fail")
+	}
+
+	a, _, closeDB, err = app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenOperatorWith: %v", err)
+	}
+
 	if err := a.ShredDataKey(t.Context(), domain, v.Owner, "operator test"); err != nil {
 		t.Fatalf("ShredDataKey: %v", err)
 	}
 
 	closeDB()
 
-	if live, err := os.ReadFile(state.LedgerPath(f.stateDir)); err == nil {
-		t.Logf("the live ledger file still holds the shredded row's bytes: %v",
-			bytes.Contains(live, []byte(dk.Wrapped)))
-	}
-
-	dest := filepath.Join(t.TempDir(), "backup")
-	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
-		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "keys")}); err != nil {
-		t.Fatalf("billet local backup: %v", err)
-	}
-
-	members := 0
-
-	if err := filepath.WalkDir(dest, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return err
-		}
-
-		body, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-
-		members++
-
-		if bytes.Contains(body, []byte(dk.Wrapped)) {
-			t.Errorf("the archive member %s carries the shredded data key", p)
-		}
-
-		return nil
-	}); err != nil {
-		t.Fatalf("walk: %v", err)
-	}
-
-	if members == 0 {
-		t.Fatal("the archive has no member to look in")
+	if found := carrying(); len(found) != 0 {
+		t.Errorf("a backup after the shred carries the shredded data key in %v", found)
 	}
 }
 
@@ -323,6 +337,19 @@ func TestARestoreNeverFetchesTheLedgerIntoItsKeyArchive(t *testing.T) {
 
 	if _, err := os.Lstat(filepath.Join(keys, "incoming-linked", "night")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the refused fetch wrote into the key archive's collection: %v", err)
+	}
+
+	// WITHOUT --sealing-keys TOO: a fetch is never placed inside a key archive.
+	bare := filepath.Join(keyArchive, "bare")
+
+	err = cmdLocalRestore(t.Context(), processEnv(), []string{"--config", tgt.configPath, "--from-backup", "latest",
+		"--into", bare, "--old-controller-fenced", "--dry-run"})
+	if !errors.Is(err, app.ErrKeyArchivePlacement) {
+		t.Errorf("a fetch with no keys into a key archive: %v, want the refusal", err)
+	}
+
+	if _, err := os.Lstat(bare); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("the refused fetch wrote %s: %v", bare, err)
 	}
 
 	for name, into := range map[string]string{
@@ -419,17 +446,17 @@ func TestAKeyArchivePathIsResolvedAsItIsSpelt(t *testing.T) {
 
 	t.Chdir(base)
 
-	if got, err := physicalPath("link/../archive"); err != nil ||
+	if got, err := app.PhysicalPath("link/../archive"); err != nil ||
 		got != filepath.Join(physical, "vault", "archive") {
 		t.Errorf("link/../archive = %q, %v; want the archive beside the link's target", got, err)
 	}
 
-	if got, err := physicalPath(base + "/link/../archive"); err != nil ||
+	if got, err := app.PhysicalPath(base + "/link/../archive"); err != nil ||
 		got != filepath.Join(physical, "vault", "archive") {
 		t.Errorf("an absolute link/../archive = %q, %v; want the archive beside the link's target", got, err)
 	}
 
-	if got, err := physicalPath(base + "/absent/../archive"); !errors.Is(err, fs.ErrNotExist) {
+	if got, err := app.PhysicalPath(base + "/absent/../archive"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("a path through a directory that is not there = %q, %v; want it refused", got, err)
 	}
 
@@ -463,7 +490,7 @@ func TestAKeyArchivePathIsResolvedAsItIsSpelt(t *testing.T) {
 		return
 	}
 
-	if got, err := physicalPath("into-locked/../archive"); !errors.Is(err, fs.ErrPermission) {
+	if got, err := app.PhysicalPath("into-locked/../archive"); !errors.Is(err, fs.ErrPermission) {
 		t.Errorf("a path the kernel refuses = %q, %v; want it refused", got, err)
 	}
 }
@@ -503,6 +530,15 @@ func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
 	f := newBackupFixture(t, true)
 	sealedSecret(t, f, "v")
 
+	// A REAL ARCHIVE of the ledger, its keys put elsewhere.
+	collection := t.TempDir()
+	dest := filepath.Join(collection, "2026-12-01")
+
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
+		"--no-upload", "--sealing-keys-to", filepath.Join(t.TempDir(), "elsewhere")}); err != nil {
+		t.Fatalf("billet local backup: %v", err)
+	}
+
 	cfg, err := config.Load(f.configPath)
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -515,13 +551,6 @@ func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
 
 	defer func() { _ = db.Close() }()
 
-	collection := t.TempDir()
-	dest := filepath.Join(collection, "2026-12-01")
-
-	if err := os.Mkdir(dest, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-
 	keysTo := filepath.Join(collection, "keys")
 
 	err = backupSealingKeys(t.Context(), processEnv(), cfg, db, f.deployment, dest, keysTo)
@@ -531,6 +560,50 @@ func TestTheKeysArePlacedAgainBeforeTheyAreWritten(t *testing.T) {
 
 	if _, err := os.Lstat(keysTo); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the refused keys were written to %s: %v", keysTo, err)
+	}
+
+	// UNDER THE STORE IDENTITY BACKEND the key files left here are not keys this
+	// deployment holds: the backup refuses to archive them, and check says why none
+	// opens, never that this host holds them all.
+	stored := *cfg
+	server := *cfg.Server
+	server.Identity = &config.IdentityConfig{Backend: config.IdentitySSM}
+	stored.Server = &server
+
+	if err := backupSealingKeys(t.Context(), processEnv(), &stored, db, f.deployment, dest,
+		filepath.Join(t.TempDir(), "keys")); !errors.Is(err, app.ErrSealingKeysNotHere) {
+		t.Errorf("a backup's keys under the store identity backend: %v, want ErrSealingKeysNotHere", err)
+	}
+
+	a, err := app.NewAllocator(&stored, db)
+	if err != nil {
+		t.Fatalf("NewAllocator: %v", err)
+	}
+
+	var said bytes.Buffer
+
+	reportSealingKeys(t.Context(), cli.Env{Stdout: &said, Stderr: &said}, &stored, a)
+
+	if !strings.Contains(said.String(), "none opens here") || strings.Contains(said.String(), "holds every one") {
+		t.Errorf("check under the store identity backend said:\n%s", said.String())
+	}
+
+	// A SQLITE ARCHIVE WITH NO COPY OF ITS LEDGER is refused, never read from the live
+	// ledger, which may name a key the archive's ledger never did.
+	empty := filepath.Join(t.TempDir(), "empty")
+	if err := os.Mkdir(empty, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	elsewhere := filepath.Join(t.TempDir(), "keys")
+
+	if err := backupSealingKeys(t.Context(), processEnv(), cfg, db, f.deployment, empty,
+		elsewhere); err == nil || !strings.Contains(err.Error(), "holds no copy of the SQLite ledger") {
+		t.Errorf("a SQLite archive with no copy of its ledger: %v, want it refused", err)
+	}
+
+	if _, err := os.Lstat(elsewhere); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("keys were written for an archive with no ledger: %v", err)
 	}
 }
 
@@ -635,12 +708,16 @@ func TestThePackagedBackupUnitArchivesTheKeysApart(t *testing.T) {
 	oldBackups, oldKeys := localBackupDir, localSealingKeyBackupDir
 	t.Cleanup(func() { localBackupDir, localSealingKeyBackupDir = oldBackups, oldKeys })
 
+	// The packaged root moves under the test's directory, keeping every byte after
+	// it, and the date the shell would print becomes a fixed one.
+	date := regexp.MustCompile(`\$\([^)]*\)`)
+
 	for i, a := range args {
 		switch {
 		case a == "/etc/billet/billet.yaml":
 			args[i] = f.configPath
 		case strings.HasPrefix(a, oldBackups+"/"):
-			args[i] = filepath.Join(backups, "night")
+			args[i] = backups + date.ReplaceAllString(strings.TrimPrefix(a, oldBackups), "2026-12-01T00-00-00Z")
 		case a == oldKeys:
 			args[i] = keys
 		case strings.HasPrefix(a, "/"):
@@ -1491,9 +1568,10 @@ func TestABackupIsNeverStoppedByWhatItCannotReadBesideIt(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 
-	// A DEPLOYMENT WITH KEYS, beside entries the look cannot read: root reads them all,
-	// and would rightly refuse the key archive it then identifies.
-	if os.Geteuid() == 0 {
+	// A DEPLOYMENT WITH KEYS, beside entries the look cannot read: a process that reads
+	// them anyway (root, or one the kernel lets read anything) would rightly refuse the
+	// key archive it then identifies, so the case is the one this process cannot read.
+	if _, err := os.ReadFile(filepath.Join(collection, "unreadable", "manifest.json")); err == nil {
 		return
 	}
 

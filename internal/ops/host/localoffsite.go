@@ -305,20 +305,14 @@ func fetchFromBackup(ctx context.Context, env cli.Env, cfg *config.Config, o res
 		return "", err
 	}
 
-	// A RESTORE THAT BRINGS ITS KEYS fetches the ledger's archive only where a backup
-	// would write one: never into, or holding, the key archive, the collection it sits
-	// in, where key archives are kept, or the identity directory, however spelt.
-	var keyCollections []string
-
+	// A RESTORE FETCHES THE LEDGER'S ARCHIVE ONLY WHERE A BACKUP WOULD WRITE ONE:
+	// never into, or holding, the identity directory, where key archives are kept, or
+	// a key archive; and when it brings its keys, the collection their archive sits in,
+	// which holds the archive too. The key archive's path is its physical one already
+	// (runLocalRestore), so its directory is where it really sits, however it was named.
+	keyCollections := []string{localSealingKeyBackupDir, cfg.Server.IdentityDir}
 	if o.sealingKeys != "" {
-		keys, err := filepath.Abs(o.sealingKeys)
-		if err != nil {
-			return "", fmt.Errorf("resolve --sealing-keys %s: %w", o.sealingKeys, err)
-		}
-
-		// The key archive's path is its physical one already (runLocalRestore), so its
-		// directory is where it really sits, however it was named.
-		keyCollections = []string{localSealingKeyBackupDir, keys, filepath.Dir(keys), cfg.Server.IdentityDir}
+		keyCollections = append(keyCollections, filepath.Dir(o.sealingKeys))
 	}
 
 	dir, err := fetchBackup(ctx, env, store, chosen, o.into, cfg.Server.IdentityDir, keyCollections...)
@@ -362,10 +356,8 @@ func fetchBackup(
 		return "", err
 	}
 
-	if len(keyCollections) > 0 {
-		if err := app.CheckLedgerArchiveDestination(abs, keyCollections...); err != nil {
-			return "", fmt.Errorf("--into: %w", err)
-		}
+	if err := app.CheckLedgerArchiveDestination(abs, keyCollections...); err != nil {
+		return "", fmt.Errorf("--into: %w", err)
 	}
 
 	prefix := store.Prefix(chosen.Deployment) + chosen.Name

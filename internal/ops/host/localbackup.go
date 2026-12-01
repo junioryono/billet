@@ -379,6 +379,13 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 		return fmt.Errorf("read the archived ledger's sealing keys: %w", err)
 	}
 
+	// A SQLITE LEDGER'S KEYS ARE READ FROM ITS COPY IN THE ARCHIVE, never the live
+	// ledger's, which may name a key the copy does not.
+	if !archived && cfg.Server.LedgerBackend() != config.StatePostgres {
+		return fmt.Errorf("the ledger's archive at %s holds no copy of the SQLite ledger to read its sealing keys "+
+			"from", dest)
+	}
+
 	if !archived {
 		a, err := app.NewAllocator(cfg, db)
 		if err != nil {
@@ -392,6 +399,10 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 
 	if len(keys) == 0 {
 		return nil
+	}
+
+	if err := app.SealingKeysHere(cfg); err != nil {
+		return fmt.Errorf("the ledger names %d sealing keys: %w", len(keys), err)
 	}
 
 	fmt.Fprintln(env.Stdout)

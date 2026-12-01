@@ -492,7 +492,7 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 
 	standby := sealing.Dir(t.TempDir())
 
-	got, err := sealing.Import(durablefile.Installer{}, standby, deployment, a, nil)
+	got, err := sealing.Import(durablefile.Installer{}, standby, deployment, a, named(want))
 	if err != nil || len(got.Installed) != 2 || len(got.Already) != 0 {
 		t.Fatalf("the first import: %+v, %v", got, err)
 	}
@@ -503,7 +503,7 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 		}
 	}
 
-	again, err := sealing.Import(durablefile.Installer{}, standby, deployment, a, nil)
+	again, err := sealing.Import(durablefile.Installer{}, standby, deployment, a, named(want))
 	if err != nil || len(again.Installed) != 0 || !slices.Equal(again.Already, slices.Sorted(slices.Values(ids))) {
 		t.Errorf("a second import: %+v, %v", again, err)
 	}
@@ -523,8 +523,8 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 		t.Fatalf("read: %v", err)
 	}
 
-	if _, err := sealing.Import(durablefile.Installer{}, conflicted, deployment, a, nil); err == nil ||
-		!strings.Contains(err.Error(), "with other bytes") || errors.Is(err, sealing.ErrKeyMismatch) {
+	if _, err := sealing.Import(durablefile.Installer{}, conflicted, deployment, a, named(want)); err == nil ||
+		!strings.Contains(err.Error(), "with other bytes") || !errors.Is(err, sealing.ErrKeyMismatch) {
 		t.Fatalf("an import over another key of the same id: %v, want it refused as other bytes", err)
 	}
 
@@ -538,7 +538,7 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 		t.Fatalf("chmod: %v", err)
 	}
 
-	if _, err := sealing.Import(durablefile.Installer{}, unreadable, deployment, a, nil); err == nil ||
+	if _, err := sealing.Import(durablefile.Installer{}, unreadable, deployment, a, named(want)); err == nil ||
 		!strings.Contains(err.Error(), "could not be read") {
 		t.Errorf("an import beside a key file that cannot be read: %v, want it refused", err)
 	}
@@ -551,15 +551,15 @@ func TestAnImportInstallsWhatIsMissingAndNeverReplacesAKey(t *testing.T) {
 		archived[w.ID] = w.Fingerprint
 	}
 
-	named := map[string]sealing.LedgerKey{sorted[1]: {Fingerprint: archived[sorted[1]]}}
-	if _, err := sealing.Import(durablefile.Installer{}, conflicted, deployment, a, named); !errors.Is(err,
+	namedOne := map[string]sealing.LedgerKey{sorted[1]: {Fingerprint: archived[sorted[1]]}}
+	if _, err := sealing.Import(durablefile.Installer{}, conflicted, deployment, a, namedOne); !errors.Is(err,
 		sealing.ErrKeyMismatch) {
 		t.Errorf("another file under a key the ledger names: %v, want ErrKeyMismatch", err)
 	}
 
 	// AND AN ARCHIVE READ FOR ANOTHER DEPLOYMENT IS NOT IMPORTED INTO THIS ONE.
 	if _, err := sealing.Import(durablefile.Installer{}, sealing.Dir(t.TempDir()),
-		"fedcba9876543210fedcba9876543210", a, nil); !errors.Is(err, sealing.ErrNotThisDeployment) ||
+		"fedcba9876543210fedcba9876543210", a, named(want)); !errors.Is(err, sealing.ErrNotThisDeployment) ||
 		!strings.Contains(err.Error(), "not one read for this deployment") {
 		t.Errorf("an archive imported into another deployment: %v, want ErrNotThisDeployment", err)
 	}
@@ -759,7 +759,7 @@ func TestAnImportOfKeysAlreadyHereCommitsTheirDirectories(t *testing.T) {
 		return nil
 	}}
 
-	got, err := sealing.Import(counting, dir, deployment, a, nil)
+	got, err := sealing.Import(counting, dir, deployment, a, named(want))
 	if err != nil || len(got.Installed) != 0 || len(got.Already) != 2 {
 		t.Fatalf("an import of keys already here: %+v, %v", got, err)
 	}
@@ -768,5 +768,40 @@ func TestAnImportOfKeysAlreadyHereCommitsTheirDirectories(t *testing.T) {
 		if !slices.Contains(synced, d) {
 			t.Errorf("the import answered its keys held without committing %s (committed %v)", d, synced)
 		}
+	}
+}
+
+// named is a ledger's record of every key in want, none of them retired.
+func named(want []sealing.Want) map[string]sealing.LedgerKey {
+	out := make(map[string]sealing.LedgerKey, len(want))
+	for _, w := range want {
+		out[w.ID] = sealing.LedgerKey{Fingerprint: w.Fingerprint}
+	}
+
+	return out
+}
+
+// AN IMPORT GIVEN NO LEDGER'S RECORD INSTALLS NOTHING: a ledger that could not be
+// asked is never read as one that names every key.
+func TestAnImportWithNoLedgersRecordInstallsNothing(t *testing.T) {
+	t.Parallel()
+
+	dir, _, want := twoKeys(t)
+	path, _ := writeArchive(t, dir, want)
+
+	a, err := sealing.ReadArchive(path, deployment)
+	if err != nil {
+		t.Fatalf("ReadArchive: %v", err)
+	}
+
+	standby := sealing.Dir(t.TempDir())
+
+	if got, err := sealing.Import(durablefile.Installer{}, standby, deployment, a, nil); err == nil ||
+		len(got.Installed) != 0 {
+		t.Errorf("an import with no ledger's record: %+v, %v; want it refused", got, err)
+	}
+
+	if current, retired, err := sealing.Present(standby); err != nil || len(current)+len(retired) != 0 {
+		t.Errorf("the refused import wrote %v %v (%v)", current, retired, err)
 	}
 }
