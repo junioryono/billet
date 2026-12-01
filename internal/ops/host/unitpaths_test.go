@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -338,6 +339,12 @@ func TestUnitPathsReportsWhatTheCommandTouches(t *testing.T) {
 			t.Errorf("the backup's paths do not say %s:\n%s", want, out.String())
 		}
 	}
+
+	// THE KEY ARCHIVES ARE WRITTEN, so the unit's sandbox must let it write there.
+	keys := regexp.MustCompile(`"path": "` + regexp.QuoteMeta(localSealingKeyBackupDir) + `",\s*"access": "write"`)
+	if !keys.MatchString(out.String()) {
+		t.Errorf("the backup does not write %s:\n%s", localSealingKeyBackupDir, out.String())
+	}
 }
 
 // THE SERVER DECLARES THE SSH GATEWAY'S HOST KEY WHERE THE CONFIG NAMES ONE (#744), so the
@@ -367,5 +374,31 @@ func TestTheServerDeclaresANamedSSHHostKey(t *testing.T) {
 
 	if declares(made, "") {
 		t.Error("a gateway naming no key declared an empty path")
+	}
+}
+
+// THE PREVIEWS' CERTIFICATE IS A PATH THE UNIT READS, beside the edge's own: without it the
+// sandbox refuses the file and the edge serves no preview.
+func TestThePreviewsCertificateIsAPathTheUnitReads(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.Config{Server: &config.ServerConfig{Edge: &config.EdgeConfig{
+		TLS: &config.EdgeTLSConfig{CertFile: "/etc/billet/edge.crt", KeyFile: "/etc/billet/edge.key"},
+		Previews: &config.EdgePreviewsConfig{Domain: "previews.example-preview.net",
+			TLS: &config.EdgeTLSConfig{CertFile: "/etc/billet/previews.crt", KeyFile: "/etc/billet/previews.key"}},
+	}}}
+
+	// ASKED OF THE SERVER'S UNIT AS A WHOLE, so the edge's paths are proved to be among them.
+	read := map[string]bool{}
+	for _, n := range serverPaths(processEnv(), cfg, "/etc/billet/billet.yaml") {
+		if n.Access == unitpath.Read {
+			read[n.Path] = true
+		}
+	}
+
+	for _, want := range []string{"/etc/billet/previews.crt", "/etc/billet/previews.key"} {
+		if !read[want] {
+			t.Errorf("the unit does not read %s", want)
+		}
 	}
 }

@@ -127,10 +127,10 @@ const insertWorkspace = `-- name: InsertWorkspace :exec
 INSERT INTO workspaces
    (id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
     epoch, current_compute, forked_from, fork_view, branch, created_by, created_at, updated_at,
-    owner_id, organisation_id, repository_id)
+    owner_id, organisation_id, repository_id, network)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
         $9, 0, $10, $11, $12, $13, $14,
-        $15, $16, $17, $18, $19)
+        $15, $16, $17, $18, $19, $20)
 `
 
 type InsertWorkspaceParams struct {
@@ -153,6 +153,7 @@ type InsertWorkspaceParams struct {
 	OwnerID        int64
 	OrganisationID int64
 	RepositoryID   int64
+	Network        string
 }
 
 // Workspaces, their compute leases, generations and views (migration 86, ADR-017).
@@ -181,6 +182,7 @@ func (q *Queries) InsertWorkspace(ctx context.Context, arg InsertWorkspaceParams
 		arg.OwnerID,
 		arg.OrganisationID,
 		arg.RepositoryID,
+		arg.Network,
 	)
 	return err
 }
@@ -528,7 +530,7 @@ const listOpenWorkspaces = `-- name: ListOpenWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
   FROM workspaces
  WHERE state NOT IN ('destroyed', 'failed')
  ORDER BY created_at, id
@@ -573,6 +575,7 @@ func (q *Queries) ListOpenWorkspaces(ctx context.Context) ([]Workspace, error) {
 			&i.OwnerID,
 			&i.OrganisationID,
 			&i.RepositoryID,
+			&i.Network,
 		); err != nil {
 			return nil, err
 		}
@@ -753,7 +756,7 @@ const listWorkspaces = `-- name: ListWorkspaces :many
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
   FROM workspaces
  WHERE (CAST($1 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
  ORDER BY created_at DESC, id
@@ -804,6 +807,80 @@ func (q *Queries) ListWorkspaces(ctx context.Context, arg ListWorkspacesParams) 
 			&i.OwnerID,
 			&i.OrganisationID,
 			&i.RepositoryID,
+			&i.Network,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWorkspacesOfOwner = `-- name: ListWorkspacesOfOwner :many
+SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
+       epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
+       branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
+  FROM workspaces
+ WHERE owner_id = $1 AND owner_id > 0
+   AND (CAST($2 AS BIGINT) = 1 OR state NOT IN ('destroyed', 'failed'))
+ ORDER BY created_at DESC, id
+ LIMIT CAST($3 AS BIGINT)
+`
+
+type ListWorkspacesOfOwnerParams struct {
+	OwnerID      int64
+	IncludeEnded int64
+	MaxRows      int64
+}
+
+// One person's workspaces by GitHub's id for them, newest first, bounded: what the
+// edge shows its owner (#517). A row from before the ids were recorded (migration
+// 88) has owner_id 0, which no person's id is, so it is the operator's alone.
+func (q *Queries) ListWorkspacesOfOwner(ctx context.Context, arg ListWorkspacesOfOwnerParams) ([]Workspace, error) {
+	rows, err := q.db.QueryContext(ctx, listWorkspacesOfOwner, arg.OwnerID, arg.IncludeEnded, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Workspace
+	for rows.Next() {
+		var i Workspace
+		if err := rows.Scan(
+			&i.ID,
+			&i.Owner,
+			&i.Organisation,
+			&i.Repository,
+			&i.Name,
+			&i.GoldenID,
+			&i.Volume,
+			&i.VolumeHolder,
+			&i.State,
+			&i.Epoch,
+			&i.CurrentCompute,
+			&i.Request,
+			&i.RequestedBy,
+			&i.RequestedAt,
+			&i.ForkedFrom,
+			&i.ForkView,
+			&i.Branch,
+			&i.Recovery,
+			&i.LastActivityAt,
+			&i.IdleWarnedAt,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.DestroyedAt,
+			&i.OwnerID,
+			&i.OrganisationID,
+			&i.RepositoryID,
+			&i.Network,
 		); err != nil {
 			return nil, err
 		}
@@ -853,7 +930,7 @@ const readWorkspace = `-- name: ReadWorkspace :one
 SELECT id, owner, organisation, repository, name, golden_id, volume, volume_holder, state,
        epoch, current_compute, request, requested_by, requested_at, forked_from, fork_view,
        branch, recovery, last_activity_at, idle_warned_at, created_by, created_at,
-       updated_at, destroyed_at, owner_id, organisation_id, repository_id
+       updated_at, destroyed_at, owner_id, organisation_id, repository_id, network
   FROM workspaces WHERE id = $1
 `
 
@@ -888,6 +965,7 @@ func (q *Queries) ReadWorkspace(ctx context.Context, id string) (Workspace, erro
 		&i.OwnerID,
 		&i.OrganisationID,
 		&i.RepositoryID,
+		&i.Network,
 	)
 	return i, err
 }

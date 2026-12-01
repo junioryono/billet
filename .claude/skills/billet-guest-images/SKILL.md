@@ -23,6 +23,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The build legs check out the release the stable channel names, never `main`.**
 - **The agent trusts a registry mirror's authority for that mirror alone (#543).**
 - **The guest carries billet itself, for the build caches (#226).**
+- **The browser engine's unit is in every image, wanted by nothing, and its Chrome is the licensed component (#1021, ADR-042).**
 - **The template's GitHub API lookups carry the build's token, to api.github.com alone, from a tmpfs that never reaches the image (#993).**
 - **A step the PowerShell Gallery can fail is retried, and only from where it started (#993).**
 

@@ -3,7 +3,6 @@ package app
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -102,7 +101,7 @@ case "$*" in
 *) exit 0 ;;
 esac
 `
-	if err := os.WriteFile(rbd, []byte(script), 0o700); err != nil {
+	if err := forkSafeWriteFile(rbd, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 

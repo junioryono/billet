@@ -2345,7 +2345,7 @@ func TestOnlyEvidenceMakesAZombie(t *testing.T) {
 		fake := t.TempDir()
 
 		script := "#!/bin/sh\necho '" + c.answer + "'\nexit " + strconv.Itoa(c.exit) + "\n"
-		if err := os.WriteFile(filepath.Join(fake, "ps"), []byte(script), 0o700); err != nil {
+		if err := forkSafeWriteFile(filepath.Join(fake, "ps"), []byte(script), 0o700); err != nil {
 			t.Fatal(err)
 		}
 

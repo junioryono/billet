@@ -1,0 +1,180 @@
+// Package mcp is the control plane's MCP endpoint (ADR-017, #517): the tools an
+// agent uses to list, create, fork, inspect, suspend, resume and remove its
+// person's own workspaces, served at /mcp behind the edge.
+//
+// THE ONLY IMPORTER OF THE MCP SDK (github.com/modelcontextprotocol/go-sdk),
+// which depguard holds, as internal/scaleset is the only importer of the scale-set
+// client: the SDK's types stop here.
+//
+// EVERY CALL IS AUTHORISED BY THE EDGE'S GRANT, NEVER BY AN SDK SESSION. The
+// handler is stateless: no Mcp-Session-Id is issued or read, and a server is built
+// for each request, closed over the grant the edge put in that request's context,
+// so a tool never acts for anybody but the person whose token the request carried.
+// What a tool may do is decided by internal/api's WorkspaceOps, the same code the
+// HTTP routes call.
+package mcp
+
+import (
+	"context"
+	"net/http"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/junioryono/billet/internal/api"
+	"github.com/junioryono/billet/internal/webauth"
+)
+
+// maxBody bounds a request's body: a tool call names a workspace and a few words.
+const maxBody = 64 << 10
+
+// instructions is what a client is told the server is for.
+const instructions = "These tools act on your own billet workspaces: long-lived VMs, each holding a checkout of " +
+	"one repository with its application running. A workspace is created from a golden snapshot of its " +
+	"repository, and only you may see or change yours. Creating, forking and resuming a workspace each " +
+	"check with GitHub that you may write to its repository. Suspending and removing happen only when you " +
+	"ask; the control plane carries a request out and get_workspace says where it got."
+
+// Handler is the MCP endpoint over ops, for the edge to serve behind its
+// authentication. version names this billet to a client.
+//
+// DNS REBINDING IS THE EDGE'S TO REFUSE, by the request's Origin against the public
+// origin; the SDK's own check is off because it refuses every request on a loopback
+// listener whose Host is not loopback, which is every request through the
+// TLS-terminating proxy on the same host that ADR-035 recommends.
+func Handler(ops *api.WorkspaceOps, version string) http.Handler {
+	return sdk.NewStreamableHTTPHandler(func(r *http.Request) *sdk.Server {
+		g, ok := webauth.GrantFrom(r.Context())
+		if !ok {
+			return nil
+		}
+
+		return newServer(ops, g, version)
+	}, &sdk.StreamableHTTPOptions{Stateless: true, JSONResponse: true, DisableLocalhostProtection: true,
+		MaxRequestBodyBytes: maxBody})
+}
+
+// newServer is one request's server: every tool of the table, acting for g.
+func newServer(ops *api.WorkspaceOps, g *webauth.Grant, version string) *sdk.Server {
+	s := sdk.NewServer(&sdk.Implementation{Name: "billet", Title: "billet workspaces", Version: version},
+		&sdk.ServerOptions{Instructions: instructions})
+
+	for _, t := range tools(ops) {
+		t(s, g)
+	}
+
+	return s
+}
+
+// tool adds one tool to a request's server, acting for its grant.
+type tool func(*sdk.Server, *webauth.Grant)
+
+// add is one tool: its definition and the operation it calls, typed, with a
+// refusal answered as the tool's error in billet's words rather than as a protocol
+// error, and the call ending when the grant does.
+func add[In, Out any](def sdk.Tool, call func(context.Context, *webauth.Grant, In) (Out, *api.Refusal)) tool {
+	return func(s *sdk.Server, g *webauth.Grant) {
+		t := def
+		sdk.AddTool(s, &t, func(ctx context.Context, _ *sdk.CallToolRequest, in In) (*sdk.CallToolResult, Out, error) {
+			ctx, cancel := g.Bind(ctx)
+			defer cancel()
+
+			out, refused := call(ctx, g, in)
+			if refused != nil {
+				var none Out
+
+				return nil, none, refusal{refused}
+			}
+
+			return nil, out, nil
+		})
+	}
+}
+
+// refusal is a tool's error: billet's words, and the code a program reads.
+type refusal struct{ r *api.Refusal }
+
+func (e refusal) Error() string { return e.r.Code + ": " + e.r.Message }
+
+func boolPtr(b bool) *bool { return &b }
+
+// The tools' arguments.
+type (
+	listArgs struct {
+		All bool `json:"all,omitempty" jsonschema:"true includes destroyed and failed workspaces"`
+	}
+	idArgs struct {
+		ID string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
+	}
+	removeArgs struct {
+		ID      string `json:"id" jsonschema:"the workspace's id, 32 lowercase hexadecimal digits"`
+		Discard bool   `json:"discard,omitempty" jsonschema:"true removes it whatever its checkout holds that is nowhere else; without it, uncommitted changes, unpushed commits or a checkout that cannot be read refuse the removal"`
+	}
+	createArgs struct {
+		Repository string `json:"repository" jsonschema:"the repository, owner/name"`
+		Name       string `json:"name" jsonschema:"a lowercase DNS label naming the workspace"`
+		Golden     string `json:"golden,omitempty" jsonschema:"the golden to start from; empty is the newest of the repository"`
+	}
+	forkArgs struct {
+		ID     string `json:"id" jsonschema:"the id of the running workspace to fork"`
+		Name   string `json:"name" jsonschema:"a lowercase DNS label naming the fork"`
+		Branch string `json:"branch,omitempty" jsonschema:"the fork's new branch; empty is billet/<name>"`
+	}
+)
+
+// tools is the table of every tool, in the order a client lists them. A tool
+// that rides the relay (exec, sync, port-forward, screen) is a row like these,
+// added once the edge serves its stream (#511).
+func tools(ops *api.WorkspaceOps) []tool {
+	return []tool{
+		add(sdk.Tool{Name: "list_workspaces", Description: "List your own workspaces, newest first.",
+			Annotations: &sdk.ToolAnnotations{Title: "List workspaces", ReadOnlyHint: true,
+				OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in listArgs) (api.WorkspaceList, *api.Refusal) {
+				return ops.List(ctx, g, in.All)
+			}),
+		add(sdk.Tool{Name: "get_workspace", Description: "Show one of your workspaces: its state, and any " +
+			"request not yet carried out.",
+			Annotations: &sdk.ToolAnnotations{Title: "Inspect a workspace", ReadOnlyHint: true,
+				OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in idArgs) (api.WorkspaceResponse, *api.Refusal) {
+				return ops.Get(ctx, g, in.ID)
+			}),
+		add(sdk.Tool{Name: "create_workspace", Description: "Create a workspace of a repository you may write " +
+			"to, from its newest golden or the one named. The control plane starts it; get_workspace says when " +
+			"it runs.",
+			Annotations: &sdk.ToolAnnotations{Title: "Create a workspace", DestructiveHint: boolPtr(false),
+				OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in createArgs) (api.WorkspaceResponse, *api.Refusal) {
+				return ops.Create(ctx, g, api.CreateWorkspaceRequest{Repository: in.Repository, Name: in.Name,
+					Golden: in.Golden})
+			}),
+		add(sdk.Tool{Name: "fork_workspace", Description: "Fork one of your running workspaces: a new workspace " +
+			"with a copy of its checkout, on a branch of its own.",
+			Annotations: &sdk.ToolAnnotations{Title: "Fork a workspace", DestructiveHint: boolPtr(false),
+				OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in forkArgs) (api.WorkspaceResponse, *api.Refusal) {
+				return ops.Fork(ctx, g, in.ID, api.ForkWorkspaceRequest{Name: in.Name, Branch: in.Branch})
+			}),
+		add(sdk.Tool{Name: "suspend_workspace", Description: "Suspend one of your running workspaces: its " +
+			"memory and disks are kept and its compute released, until you resume it.",
+			Annotations: &sdk.ToolAnnotations{Title: "Suspend a workspace", DestructiveHint: boolPtr(false),
+				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in idArgs) (api.WorkspaceResponse, *api.Refusal) {
+				return ops.Suspend(ctx, g, in.ID)
+			}),
+		add(sdk.Tool{Name: "resume_workspace", Description: "Resume one of your suspended workspaces.",
+			Annotations: &sdk.ToolAnnotations{Title: "Resume a workspace", DestructiveHint: boolPtr(false),
+				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in idArgs) (api.WorkspaceResponse, *api.Refusal) {
+				return ops.Resume(ctx, g, in.ID)
+			}),
+		add(sdk.Tool{Name: "remove_workspace", Description: "Remove one of your workspaces for good: its VM and its " +
+			"checkout are destroyed. Refused while the checkout holds uncommitted changes or commits not on the " +
+			"remote, or while what it holds cannot be read, unless discard is true; suspend_workspace keeps everything.",
+			Annotations: &sdk.ToolAnnotations{Title: "Remove a workspace", DestructiveHint: boolPtr(true),
+				IdempotentHint: true, OpenWorldHint: boolPtr(false)}},
+			func(ctx context.Context, g *webauth.Grant, in removeArgs) (api.WorkspaceResponse, *api.Refusal) {
+				return ops.Remove(ctx, g, in.ID, in.Discard)
+			}),
+	}
+}

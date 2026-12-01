@@ -91,7 +91,10 @@ func Index(pass *analysis.Pass, f *ast.File, src []byte) Lines {
 				continue
 			}
 
-			pos := pass.Fset.Position(c.Pos())
+			// THE PHYSICAL POSITION, never one a //line directive adjusts: the
+			// column must index src, and two physical lines a directive maps to
+			// one logical line must not share a directive.
+			pos := pass.Fset.PositionFor(c.Pos(), false)
 			name, rest := m[1], strings.TrimSpace(m[2])
 
 			reason := strings.TrimSpace(strings.TrimPrefix(rest, "//"))
@@ -121,7 +124,7 @@ func Index(pass *analysis.Pass, f *ast.File, src []byte) Lines {
 // aloneOnItsLine reports whether only whitespace precedes the comment.
 func aloneOnItsLine(src []byte, pos token.Position) bool {
 	start := pos.Offset - (pos.Column - 1)
-	if start < 0 || pos.Offset > len(src) {
+	if start < 0 || start > pos.Offset || pos.Offset > len(src) {
 		return false
 	}
 
@@ -137,7 +140,8 @@ func aloneOnItsLine(src []byte, pos token.Position) bool {
 // Skip reports whether a diagnostic at pos is suppressed for this analyzer, and
 // records that the directive was needed.
 func (l Lines) Skip(pass *analysis.Pass, pos token.Pos, analyzer string) bool {
-	line := pass.Fset.Position(pos).Line
+	// Physical, as Index keys it.
+	line := pass.Fset.PositionFor(pos, false).Line
 
 	if e, ok := l.byLine[line][analyzer]; ok {
 		e.used = true

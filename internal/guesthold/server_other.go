@@ -11,7 +11,7 @@ import (
 )
 
 // Serve refuses: the hold runs inside a Linux guest, and this is not Linux.
-func Serve(context.Context, *slog.Logger) (*os.File, error) {
+func Serve(context.Context, *Fork, *slog.Logger) (*os.File, error) {
 	return nil, fmt.Errorf("billet guest hold runs inside a Linux guest, and this is %s", runtime.GOOS)
 }
 

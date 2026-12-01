@@ -222,7 +222,7 @@ func TestACancelledDamageCheckRunsNothing(t *testing.T) {
 	dir := t.TempDir()
 	e2fsck := filepath.Join(dir, "e2fsck")
 	marker := filepath.Join(dir, "ran")
-	if err := os.WriteFile(e2fsck, []byte("#!/bin/sh\n: > "+marker+"\nexit 0\n"), 0o700); err != nil {
+	if err := forkSafeWriteFile(e2fsck, []byte("#!/bin/sh\n: > "+marker+"\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -513,7 +513,7 @@ func TestTheBuiltClientsGenerationCheckRunsE2fsck(t *testing.T) {
 	dir := t.TempDir()
 	args := filepath.Join(dir, "args")
 	script := "#!/bin/sh\nprintf '%s ' \"$@\" > " + args + "\nexit 12\n"
-	if err := os.WriteFile(filepath.Join(dir, "e2fsck"), []byte(script), 0o700); err != nil {
+	if err := forkSafeWriteFile(filepath.Join(dir, "e2fsck"), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)

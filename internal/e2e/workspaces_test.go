@@ -24,6 +24,13 @@ const (
 	workspaceTTL = 2 * time.Second
 )
 
+// workspaceAllow and workspacePorts are the configured network every workspace in these
+// scenarios is recorded with and carried to its node with (#976).
+var (
+	workspaceAllow = []string{"registry.npmjs.org", "*.example.com"}
+	workspacePorts = []uint16{3000}
+)
+
 // workspaceStackOpts are a wire stack whose node runs the simulated backend over
 // host, behind gate, with server.workspaces configured.
 func workspaceStackOpts(host *simulated.Host, gate *gatedProvider) []stackOpt {
@@ -45,6 +52,8 @@ func workspaceStackOpts(host *simulated.Host, gate *gatedProvider) []stackOpt {
 		withConfigure(func(c *config.Config) {
 			c.Server.Workspaces = &config.WorkspacesConfig{
 				GoldenImages: []string{workspaceImage}, MaxVCPU: workspaceVCPU, MaxMemory: workspaceMemory,
+				Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: workspaceAllow},
+					PreviewPorts: workspacePorts},
 			}
 		}),
 	}

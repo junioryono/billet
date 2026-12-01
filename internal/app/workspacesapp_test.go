@@ -67,7 +67,9 @@ func writeTestKey(t *testing.T) string {
 
 func workspacesConfig(keyPath string) *config.Config {
 	cfg := &config.Config{
-		Server: &config.ServerConfig{Workspaces: &config.WorkspacesConfig{}},
+		Server: &config.ServerConfig{Workspaces: &config.WorkspacesConfig{
+			Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}},
+		}},
 		GitHub: &config.GitHubConfig{Org: "acme", AppID: 1, InstallationID: 2, PrivateKeyPath: "/etc/billet/app.pem"},
 	}
 
@@ -503,7 +505,7 @@ func TestAProofHoldsNoWriterSlot(t *testing.T) {
 	go func() {
 		_, err := a.RegisterNode(context.WithoutCancel(t.Context()), alloc.NodeRegistration{
 			Name: "beside", Provider: config.ProviderFirecracker, VCPU: 2, Memory: 4 * config.GiB,
-			WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaces, WireVersion: nodeapi.VersionWorkspaces,
+			WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceNetwork, WireVersion: nodeapi.VersionWorkspaceNetwork,
 		})
 		wrote <- err
 	}()

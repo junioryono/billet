@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -31,14 +32,18 @@ type scriptedWire struct {
 	disks []nodeapi.GoldenDisk
 	// unattempted answers every start as one nothing acted on.
 	unattempted bool
-	// loseResume loses every resume's answer after the node took it.
-	loseResume bool
+	// loseResume loses every resume's answer after the node took it, and loseLaunch
+	// every launch's.
+	loseResume, loseLaunch bool
 	// found and running are what a find answers.
 	found, running bool
 	// incarnation is the node process registered now.
 	incarnation string
 	// goldenAbsent answers every launch as a host that no longer holds the golden.
 	goldenAbsent bool
+	// launchStopped answers every launch as one that left no VMM and a checkout that
+	// may hold a guest's writes.
+	launchStopped bool
 	// badSuspend answers every suspend stopped, with evidence naming another generation.
 	badSuspend bool
 	// shareFails and fetchFails answer every share and every fetch with a failure.
@@ -46,6 +51,8 @@ type scriptedWire struct {
 
 	mu    sync.Mutex
 	asked []nodeapi.Command
+	// floors is the dispatch's MinWire of each command asked, by kind, last asked.
+	floors map[nodeapi.CommandKind]int
 }
 
 func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget, bool) {
@@ -57,14 +64,20 @@ func (w *scriptedWire) WorkspaceTargetOf(name string) (nodeplane.WorkspaceTarget
 	defer w.mu.Unlock()
 
 	return nodeplane.WorkspaceTarget{Node: ctlNode, Incarnation: w.incarnation, LedgerEpoch: w.epoch,
-		Wire: nodeapi.VersionWorkspaces, Provider: config.ProviderFirecracker}, true
+		Wire: nodeapi.VersionWorkspaceNetwork, Provider: config.ProviderFirecracker}, true
 }
 
 func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeapi.CommandKind,
-	body nodeapi.WorkspaceCommand, _ nodeplane.WorkspaceDispatch,
+	body nodeapi.WorkspaceCommand, dispatch nodeplane.WorkspaceDispatch,
 ) (nodeapi.CommandResult, string, error) {
 	w.mu.Lock()
 	w.asked = append(w.asked, nodeapi.Command{Kind: kind, Workspace: &body})
+
+	if w.floors == nil {
+		w.floors = map[nodeapi.CommandKind]int{}
+	}
+
+	w.floors[kind] = dispatch.MinWire
 	incarnation := w.incarnation
 	w.mu.Unlock()
 
@@ -76,8 +89,14 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, _ string, kind nodeap
 			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true}}, "", nil
 	}
 
-	if w.loseResume && kind == nodeapi.CommandWorkspaceResume {
+	if (w.loseResume && kind == nodeapi.CommandWorkspaceResume) ||
+		(w.loseLaunch && kind == nodeapi.CommandWorkspaceLaunch) {
 		return nodeapi.CommandResult{}, "", context.DeadlineExceeded
+	}
+
+	if w.launchStopped && kind == nodeapi.CommandWorkspaceLaunch {
+		return nodeapi.CommandResult{Error: "the fork was not executing, and was torn down, its checkout kept",
+			Workspace: &nodeapi.WorkspaceResult{Stopped: true}}, incarnation, nil
 	}
 
 	if w.goldenAbsent && kind == nodeapi.CommandWorkspaceLaunch {
@@ -169,6 +188,16 @@ func controllerOver(
 ) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire) {
 	t.Helper()
 
+	return controllerWith(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}}, opts...)
+}
+
+// controllerWith is controllerOver under a configuration the test keeps, and may change.
+func controllerWith(
+	t *testing.T, cfg *config.WorkspacesConfig, opts ...workspacectl.Option,
+) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire) {
+	t.Helper()
+
 	db, err := state.Open(t.Context(), ledgertest.Dir(t))
 	if err != nil {
 		t.Fatalf("open the ledger: %v", err)
@@ -183,7 +212,7 @@ func controllerOver(
 
 	epoch, err := a.RegisterNode(t.Context(), alloc.NodeRegistration{
 		Name: ctlNode, Provider: config.ProviderFirecracker, VCPU: 16, Memory: 64 * config.GiB,
-		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaces, WireVersion: nodeapi.VersionWorkspaces,
+		WireMin: nodeapi.MinVersion, WireMax: nodeapi.VersionWorkspaceNetwork, WireVersion: nodeapi.VersionWorkspaceNetwork,
 		RunsWorkspaces: true, BuildsGoldens: true, GoldenStore: ctlStore,
 	})
 	if err != nil {
@@ -195,9 +224,8 @@ func controllerOver(
 	// test of a running workspace a test of the absence grace.
 	wire := &scriptedWire{epoch: epoch, incarnation: "inc-1", found: true, running: true}
 
-	ctl, err := workspacectl.New(a, wire, &config.WorkspacesConfig{GoldenImages: []string{"img"}},
-		ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
-			workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
+	ctl, err := workspacectl.New(a, wire, cfg, ctlDeployment, nil, append([]workspacectl.Option{workspacectl.WithInterval(time.Hour, time.Nanosecond),
+		workspacectl.WithWriteAccess(grantedAccess{})}, opts...)...)
 	if err != nil {
 		t.Fatalf("workspacectl.New: %v", err)
 	}
@@ -629,5 +657,392 @@ func TestEveryCreateOfALostUnsharedGoldenIsRefused(t *testing.T) {
 
 	if n := wire.count(nodeapi.CommandGoldenFetch); n != 0 {
 		t.Fatalf("a golden no store shares was fetched %d times", n)
+	}
+}
+
+// A WORKSPACE IS RECORDED WITH ITS NETWORK AND LAUNCHED WITH IT (#976): one whose request
+// names none gets the configured one, which every launch command carries; one that asks
+// for more than the configured one, by an entry or a preview port, is refused before
+// anything is recorded.
+func TestAWorkspaceIsCreatedWithinTheConfiguredNetworkAndLaunchedWithIt(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	recorded, err := workspace.ParseNetwork(ws.Network)
+	if err != nil || len(recorded.Allow) != 0 || len(recorded.PreviewPorts) != 0 {
+		t.Fatalf("a workspace naming no network was recorded with %+v (%v), want the configured empty list",
+			recorded, err)
+	}
+
+	wire.mu.Lock()
+	var launches []nodeapi.WorkspaceCommand
+	for _, c := range wire.asked {
+		if c.Kind == nodeapi.CommandWorkspaceLaunch {
+			launches = append(launches, *c.Workspace)
+		}
+	}
+	wire.mu.Unlock()
+
+	if len(launches) == 0 {
+		t.Fatal("the workspace was never launched")
+	}
+
+	for _, l := range launches {
+		if l.Network == nil || l.Network.Allow == nil || len(l.Network.Allow) != 0 {
+			t.Errorf("a launch carried network %+v, want the recorded empty list", l.Network)
+		}
+	}
+
+	before, err := a.OpenWorkspaces(ctx)
+	if err != nil {
+		t.Fatalf("OpenWorkspaces: %v", err)
+	}
+
+	for name, network := range map[string]workspace.Network{
+		"an entry outside it": {Allow: []string{"example.com"}},
+		"a port outside it":   {PreviewPorts: []uint16{8080}},
+	} {
+		_, err := ctl.Create(ctx, workspacectl.CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "wider", GoldenID: ws.GoldenID,
+			By: "test", Network: &network,
+		})
+		if !errors.Is(err, alloc.ErrWorkspaceRefused) {
+			t.Errorf("%s: Create = %v, want ErrWorkspaceRefused", name, err)
+		}
+	}
+
+	if after, err := a.OpenWorkspaces(ctx); err != nil || len(after) != len(before) {
+		t.Errorf("a refused create recorded a workspace: %d open, was %d (%v)", len(after), len(before), err)
+	}
+}
+
+// A NARROWED CONFIGURATION REACHES EVERY VMM STARTED AFTER IT (#976): a start the
+// configuration no longer covers is ended rather than sent or left waiting (refused when
+// no host was asked, stopped on the host's proof when a launch whose answer was lost may
+// have started it), a workspace already running is left as it is, and no fork of one
+// is recorded.
+func TestANarrowedNetworkReachesEveryLaterLaunchAndFork(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}}}
+	ctl, a, wire := controllerWith(t, cfg)
+	running := runningWorkspace(t, ctl, a)
+
+	create := func(name string) workspace.Workspace {
+		t.Helper()
+
+		ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
+			Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: name, GoldenID: running.GoldenID,
+			By: "test",
+		})
+		if err != nil {
+			t.Fatalf("Create %s: %v", name, err)
+		}
+
+		return ws
+	}
+
+	// A START WHOSE LAUNCH WAS SENT AND ITS ANSWER LOST: launching, and possibly running.
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	sent := create("sent")
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass reported: %v", err)
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, sent.CurrentCompute); err != nil || c.Phase != workspace.PhaseLaunching {
+		t.Fatalf("the start whose answer was lost is %s (%v), want launching", c.Phase, err)
+	}
+
+	wire.mu.Lock()
+	wire.loseLaunch = false
+	wire.mu.Unlock()
+
+	waiting := create("waiting")
+	launchesBefore := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	cfg.Network.Egress.Allow = []string{}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != launchesBefore {
+		t.Errorf("a workspace the narrowed configuration no longer covers was launched %d times", n-launchesBefore)
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, waiting.CurrentCompute); err != nil || c.Phase != workspace.PhaseRefused {
+		t.Errorf("the start no host was asked for is %s (%v), want refused", c.Phase, err)
+	}
+
+	destroyed := false
+
+	wire.mu.Lock()
+	for _, c := range wire.asked {
+		if c.Kind == nodeapi.CommandWorkspaceDestroy && c.Workspace.Compute == sent.CurrentCompute {
+			destroyed = true
+		}
+	}
+	wire.mu.Unlock()
+
+	if c, err := a.WorkspaceCompute(ctx, sent.CurrentCompute); err != nil || !destroyed ||
+		c.Phase != workspace.PhaseGone || c.GoneProof != workspace.ProofTeardownStopped {
+		t.Errorf("the start whose answer was lost is %s on %q (%v, destroy asked %t), want stopped on the "+
+			"host's proof", c.Phase, c.GoneProof, err, destroyed)
+	}
+
+	if got, err := a.Workspace(ctx, running.ID); err != nil || got.State != workspace.StateRunning {
+		t.Errorf("the running workspace is %s (%v), want left running", got.State, err)
+	}
+
+	if _, err := ctl.Fork(ctx, running.ID, "wider", "", "test"); !errors.Is(err, alloc.ErrWorkspaceRefused) ||
+		!strings.Contains(err.Error(), "wider than server.workspaces.network") {
+		t.Errorf("a fork of a workspace wider than the configuration = %v, want it refused", err)
+	}
+}
+
+// A CONTROLLER WITH NO CONFIGURATION SETTLES WHAT IS OUTSTANDING AND STARTS NOTHING: with
+// server.workspaces removed, a start still placed is ended, never sent, and nothing
+// panics on the configuration's absence.
+func TestAControllerWithNoConfigurationStartsNothing(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	running := runningWorkspace(t, ctl, a)
+
+	waiting, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "waiting", GoldenID: running.GoldenID,
+		By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	unconfigured, err := workspacectl.New(a, wire, nil, ctlDeployment, nil,
+		workspacectl.WithInterval(time.Hour, time.Nanosecond), workspacectl.WithWriteAccess(grantedAccess{}))
+	if err != nil {
+		t.Fatalf("workspacectl.New with no configuration: %v", err)
+	}
+
+	launches := wire.count(nodeapi.CommandWorkspaceLaunch)
+
+	for range 3 {
+		if err := unconfigured.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != launches {
+		t.Errorf("a controller with no configuration sent %d launches", n-launches)
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, waiting.CurrentCompute); err != nil || c.Phase != workspace.PhaseRefused {
+		t.Errorf("the start no host was asked for is %s (%v), want refused", c.Phase, err)
+	}
+}
+
+// A RESUME THE CONFIGURATION NO LONGER ALLOWS IS NEVER BEGUN: the generation stays
+// eligible, since claiming it would spend a suspension no command was ever sent for,
+// and the resume goes ahead once the configuration covers the workspace again.
+func TestAResumeTheConfigurationNoLongerAllowsWaitsWithItsGenerationEligible(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	cfg := &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{"example.com"}}}}
+	ctl, a, wire := controllerWith(t, cfg)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestSuspend, "test"); err != nil {
+		t.Fatalf("request a suspend: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Fatalf("a pass failed: %v", err)
+		}
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateSuspended {
+		t.Fatalf("the workspace is %s (%v) after a suspend, want suspended", got.State, err)
+	}
+
+	cfg.Network.Egress.Allow = []string{}
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestResume, "test"); err != nil {
+		t.Fatalf("request a resume: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if got, err := a.Workspace(ctx, ws.ID); err != nil || got.State != workspace.StateSuspended {
+		t.Fatalf("a resume the configuration refuses left the workspace %s (%v), want suspended", got.State, err)
+	}
+
+	gens, err := a.Generations(ctx, ws.ID)
+	if err != nil || len(gens) != 1 || gens[0].State != workspace.GenerationEligible {
+		t.Fatalf("the generation is %+v (%v), want one, still eligible", gens, err)
+	}
+
+	cfg.Network.Egress.Allow = []string{"example.com"}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceResume); n != 1 {
+		t.Errorf("once the configuration covered the workspace again the resume was sent %d times, want once", n)
+	}
+}
+
+// A START WHOSE ANSWER WAS LOST, AND WHICH THEN LEFT NO VMM AND A CHECKOUT THAT MAY HOLD
+// A GUEST'S WRITES, IS RECOVERED BY A PERSON, NEVER DESTROYED (#976): its compute is
+// gone on the node's proof, the workspace needs recovery, and no discard of its
+// checkout is ever sent.
+func TestAStartThatLeftACheckoutWithDataGoesToRecoveryNeverDestroyed(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+
+	// A RUNNING WORKSPACE PUBLISHES A GOLDEN AND FINGERPRINTS THE HOST.
+	running := runningWorkspace(t, ctl, a)
+
+	wire.mu.Lock()
+	wire.loseLaunch = true
+	wire.mu.Unlock()
+
+	ws, err := ctl.Create(ctx, workspacectl.CreateRequest{
+		Owner: "octocat", Organisation: "acme", Repository: "acme/web", Name: "kept", GoldenID: running.GoldenID,
+		By: "test",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if err := ctl.Pass(ctx); err != nil {
+		t.Logf("the pass whose launch answer was lost reported: %v", err)
+	}
+
+	wire.mu.Lock()
+	wire.loseLaunch, wire.launchStopped = false, true
+	wire.mu.Unlock()
+
+	for range 4 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	got, err := a.Workspace(ctx, ws.ID)
+	if err != nil {
+		t.Fatalf("Workspace: %v", err)
+	}
+
+	if got.State != workspace.StateNeedsRecovery {
+		t.Errorf("the workspace is %s, want needs_recovery", got.State)
+	}
+
+	if c, err := a.WorkspaceCompute(ctx, ws.CurrentCompute); err != nil || c.Phase != workspace.PhaseGone {
+		t.Errorf("its compute is %s (%v), want gone", c.Phase, err)
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDiscard); n != 0 {
+		t.Errorf("the checkout of a workspace that may hold data was discarded %d times", n)
+	}
+}
+
+// A WORKSPACE'S VMM IS STOPPED ONLY BY A PROCESS THAT LETS GO OF ITS CHECKOUT: its
+// destroy names VersionWorkspaceNetwork as its dispatch's floor, so a host downgraded
+// under it is never handed one, and the stop waits, charged.
+func TestAWorkspacesStopNamesTheCheckoutsWire(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(ctx, ws.ID, workspace.RequestDestroy, "test"); err != nil {
+		t.Fatalf("request a destroy: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	wire.mu.Lock()
+	floor, asked := wire.floors[nodeapi.CommandWorkspaceDestroy]
+	wire.mu.Unlock()
+
+	if !asked || floor != nodeapi.VersionWorkspaceNetwork {
+		t.Errorf("the workspace's destroy was asked %t with the floor %d, want %d", asked, floor,
+			nodeapi.VersionWorkspaceNetwork)
+	}
+}
+
+// A GOLDEN BUILDER'S STOP HAS NO FLOOR: a builder holds no checkout, and is placed on
+// hosts below the checkout's wire, so a floor would leave its stop never delivered and
+// its compute charged for ever.
+func TestAGoldenBuildersStopNamesNoFloor(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	ctl, a, wire := controllerOver(t)
+
+	g, b, err := a.RequestGoldenBuild(ctx, alloc.GoldenBuildRequest{
+		Scope: "acme/web", RepositoryID: 7777, Image: "img", VCPU: 2, Memory: 4 * config.GiB, RequestedBy: "test",
+	})
+	if err != nil {
+		t.Fatalf("RequestGoldenBuild: %v", err)
+	}
+
+	epoch, err := a.MarkComputeLaunching(ctx, b.ID, b.Epoch, "inc-1")
+	if err != nil {
+		t.Fatalf("MarkComputeLaunching: %v", err)
+	}
+
+	if epoch, err = a.MarkComputeRunning(ctx, b.ID, epoch); err != nil {
+		t.Fatalf("MarkComputeRunning: %v", err)
+	}
+
+	// ITS EVIDENCE RECORDED, THE CONTROLLER STOPS THE BUILDER before it publishes.
+	if err := a.RecordGoldenEvidence(ctx, b.ID, epoch, "inc-1", ctlDeployment, workspace.GoldenEvidence{
+		Deployment: ctlDeployment, Builder: b.ID, Scope: g.Scope, Disk: "golden-" + b.ID + "@g1",
+		Fingerprint: "sha256:fp", Record: "sha256:r", State: "sha256:s", Memory: "sha256:m",
+	}); err != nil {
+		t.Fatalf("RecordGoldenEvidence: %v", err)
+	}
+
+	for range 3 {
+		if err := ctl.Pass(ctx); err != nil {
+			t.Logf("the pass reported: %v", err)
+		}
+	}
+
+	wire.mu.Lock()
+	floor, asked := wire.floors[nodeapi.CommandWorkspaceDestroy]
+	wire.mu.Unlock()
+
+	if !asked || floor != 0 {
+		t.Errorf("the builder's destroy was asked %t with the floor %d, want 0", asked, floor)
 	}
 }

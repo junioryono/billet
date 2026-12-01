@@ -1,4 +1,4 @@
-# The edge: sign-in and the API
+# The edge: sign-in, the API and MCP
 
 The edge is the control plane's listener for browsers and programs: people sign in on it, and the app and programs read the HTTP API through it ([ADR-035](../reference/decisions/adr-035-control-plane-api.md), [ADR-036](../reference/decisions/adr-036-sign-in.md)). It is off unless `server.edge` names it, it is served by the controller only, and it serves nothing else of billet's.
 
@@ -14,6 +14,9 @@ The edge is the control plane's listener for browsers and programs: people sign 
 | `GET /api/v1/jobs/<lease>` | a session or a bearer token | one job's record, as `billet jobs show --json` prints it, without what a repository reader is not shown |
 | `GET /api/v1/openapi.json` | anyone | the API's OpenAPI document, the one the repository commits |
 | `GET /healthz` | anyone | `ok` while this process serves the edge |
+| `GET`, `POST /api/v1/workspaces`, `GET`, `DELETE /api/v1/workspaces/<id>`, `POST /api/v1/workspaces/<id>/fork`, `/suspend`, `/resume` | a GitHub person's session, or a token approved for the API | the person's own workspaces, created, forked, suspended, resumed and removed ([Your own workspaces](workspaces.md#your-own-workspaces-billet-ws)) |
+
+With `server.edge.tokens`, the edge also serves its authorisation server and MCP ([Tokens for programs, and MCP](#tokens-for-programs-and-mcp)).
 
 A person sees the jobs of the repositories the deployment serves that they may see: through the sign-in App, the repositories GitHub lists for them; through an issuer, the issuer's grant. Everything else, a job whose repository was never recorded included, is answered as if it did not exist. A request GitHub, an issuer or the ledger could not answer is refused with 503, never answered with less.
 
@@ -59,6 +62,33 @@ An issuer under `server.edge.oidc` signs its subjects in, and programs present i
 
 A bearer token must be signed by the issuer (RS256, ES256 or EdDSA), name `audience` in `aud`, and be unexpired; an ID token from a browser sign-in names `client_id` instead. Leave `client_id` out for an issuer that only vouches for programs.
 
+## A workspace's previews
+
+The edge serves each preview port of each running workspace at an origin of its own, `https://p<port>-<workspace id>.<domain>`, on the same listener ([ADR-040](../reference/decisions/adr-040-relay-channel-and-preview-edge.md)). The bytes reach the workspace through the relay channel its node dialled, so no node opens a port for them. A preview is its owner's alone. Only a port the workspace's network lists, and `server.workspaces.network.preview_ports` still allows, is reachable.
+
+1. **Choose a domain that serves nothing but previews**, on a registrable domain of its own: `previews-acme.net`, not `previews.acme.com` beside `billet.acme.com`. The edge refuses a domain that is the public origin's host, around it, inside it, or shares its registrable domain, because a preview runs a workspace's code, and that code must reach no cookie of the control plane's.
+2. **Point a wildcard DNS record** (`*.previews-acme.net`) at the edge.
+3. **Get a wildcard certificate** for `*.<domain>`, and give its key the same mode as the edge's (`0600`, owned by the service account).
+4. **Add the domain to the Public Suffix List** (publicsuffix.org). Off the list, a browser treats every preview under the domain as one site, so one workspace's code can set a cookie the next workspace's preview receives. `billet check` says whether the list this billet carries has the domain.
+5. **Add the block** and restart the control plane:
+
+```yaml
+server:
+  edge:
+    # ... as above
+    previews:
+      domain: previews-acme.net
+      tls: {cert_file: /etc/billet/previews.crt, key_file: /etc/billet/previews.key}
+```
+
+Behind a proxy that terminates TLS for the edge, leave `previews.tls` out and route `*.<domain>` to the same edge port; the proxy must pass `Host` through unchanged. On a loopback `http` edge for a browser on the same machine, use a domain under `localhost` (`previews.localhost`), which browsers resolve to this machine.
+
+**How a person reaches a preview.**
+- They open its URL. The edge sends the browser to the control plane's origin, which checks the signed-in person against the workspace. The browser then comes back with a one-time code, which only that browser can redeem, and is given a cookie for that preview alone. A link holding a code works for nobody else.
+- The preview's session is bound to the person's control-plane session. Signing out, a revocation, a grant that no longer sees the workspace's repository, or the session's expiry ends it. The workspace being suspended, moved or destroyed ends every stream the preview has open; a preview session still authorised binds again when the workspace runs again.
+- What reaches the application is the person's request without billet's credentials: its cookies, a billet token or a trusted issuer's bearer token, and a Cloudflare Access front end's headers and cookies. The application's own cookies and `Authorization` pass through, and so do requests from its other preview ports; a request from any other origin (another workspace's preview, another site) is refused, and a preview cannot register a service worker.
+- Every answer is sent `Cache-Control: private, no-store`, and a development server's CDN cache headers (`CDN-Cache-Control`, `Surrogate-Control`, `X-Accel-Expires` and the like) are dropped. Turn proxy caching off for the preview domain in any proxy in front of the edge.
+
 ## Sessions and revoking them
 
 A session lasts at most `session_lifetime` (12 hours by default). What a GitHub person may see is read again from GitHub every `authorization_recheck` (5 minutes): a repository they lose is gone from the first request after the next recheck, so within that interval, and a person who sees nothing served, or whose GitHub token is revoked, is signed out. The control plane keeps only hashes of what a browser holds, and the person's GitHub token only in memory, so after a restart or a failover a GitHub person signs in again; GitHub approves an App the person already authorised without asking, and asks again only if they revoked it ([the sign-in record](../reference/records/sign-in.md)).
@@ -71,6 +101,47 @@ $ billet sessions revoke --all
 ```
 
 A revoked session is refused on its next request, wherever it was revoked. The requests it had open on the controller end within about two seconds, when the edge's watch reads the revocation; one stamped by a clock further behind, or committed late, is found when the edge next checks every session it holds against those still standing: a check that begins 30 seconds after the last one finished, reads a long list over several looks, and after a read that failed begins again from the start 30 seconds later, so while one page of that list keeps failing, the sessions after it are not checked and are still refused on their next request.
+
+## Tokens for programs, and MCP
+
+`server.edge.tokens` turns on the edge's own authorisation server, so a person signed in with GitHub can approve a program to act on their own workspaces: `billet ws` on their terminal, or an MCP client such as an agent's tools or a hosted assistant's connector ([ADR-041](../reference/decisions/adr-041-workspaces-for-their-owners.md)). It needs `github`, because a token acts for a person by GitHub's id for them.
+
+```yaml
+    tokens:
+      refresh_lifetime: 720h
+```
+
+| Route | Who | What |
+|---|---|---|
+| `GET /.well-known/oauth-authorization-server` | anyone | the authorisation server's metadata |
+| `GET /.well-known/oauth-protected-resource/mcp`, `/api/v1` | anyone | what each resource takes, where a client is sent by a 401's `WWW-Authenticate` |
+| `POST /oauth/register` | anyone | a public client registers itself; nothing is written |
+| `GET`, `POST /oauth/authorize` | a signed-in GitHub person's browser | the consent page: who is asking, where the approval goes, approve or deny |
+| `POST /oauth/token`, `POST /oauth/revoke` | a client | exchange an approval, refresh, or end a token |
+| `POST /oauth/device_authorization`, `GET`, `POST /oauth/device` | `billet ws login --device`, then the person's browser | a code the person enters and confirms |
+| `POST /mcp` | a token approved for MCP | the MCP tools: list, inspect, create, fork, suspend, resume and remove the person's own workspaces |
+
+A token is 256 random bits, kept in the ledger only as its hash. An access token lives an hour and is refreshed by the client; its approval lasts `refresh_lifetime`, after which the person approves the client again. A token works only for the resource it was approved for (`/mcp` or `/api/v1`) and never reads jobs. A refresh token used twice ends its approval. A token is refused on its next request once it is revoked, and what it had open ends within seconds:
+
+```console
+$ billet sessions list                                  # sessions, then the clients people approved
+$ billet sessions revoke 7c1e09ab                       # one token, by its id
+$ billet sessions revoke --subject octocat --issuer github   # every session and token of a person
+```
+
+GitHub ending a person's session (their GitHub token refused, or no served repository left) ends their tokens too, and an approval of theirs still waiting to be exchanged; so does revoking the session that gave an approval, once the watch has seen it. A grant refreshed 20,000 times ends, and its client asks its person to approve it again. Behind a proxy on the same host, every device sign-in comes from the proxy's address, so the eight a single address may hold at once are the whole deployment's, and the confirmation page names the proxy's address. Signing a browser out does not: it ends that browser's session alone.
+
+### Adding the endpoint to an MCP client
+
+Give the client the address `https://<your edge>/mcp`. A client that supports MCP's authorisation (a hosted assistant's custom connector, an agent's MCP configuration) finds the authorisation server from the first 401, registers itself, and sends you to the consent page, where you sign in with GitHub if you have not and approve it. The page names the client as it named itself, which anybody can claim, and the origin the approval is sent to, which is what to check.
+
+A client that registers itself is shown on the consent page by the name it gave and the origin its approval goes to; a redirect to an IPv6 literal is refused (use `127.0.0.1` for loopback). A request with anything wrong is refused on a page, never sent back to the client, so the edge is no open redirector.
+
+A hosted assistant connects from its own cloud, so it must reach these routes: `/mcp`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/token` and `/oauth/revoke`. `/oauth/authorize` and sign-in are reached by your own browser. An edge kept private (below) exposes exactly those six routes through its proxy, or admits the assistant's published address ranges for them.
+
+### Behind Cloudflare Access
+
+Access stops every request before billet sees it. A browser passes it with its own sign-in. `billet ws` passes it with `--access cloudflared` (the token your own `cloudflared access login <edge>` keeps) or `--access service-token` (a service token's id and secret, the secret from `BILLET_ACCESS_CLIENT_SECRET` or a file only you may read), beside billet's own token, never instead of it. A hosted assistant cannot carry an Access credential, so bypass Access for the six routes above, or keep `/mcp` and them out from behind it. Signing in to billet itself through Access is [#969](https://github.com/billet-dev/billet/issues/969)'s.
 
 ## Keeping it private
 

@@ -21,9 +21,10 @@ func (r *Runner) OpenGuestTerminal(ctx context.Context, leaseID string) (io.Read
 	}
 
 	stream, err := dialer.DialGuest(ctx, provider.InstanceName(leaseID), guestattach.Port)
+	// WRAPPED, so a relay stream can answer it by its sentinel as well as by these words.
 	if errors.Is(err, provider.ErrNoGuestListener) {
-		return nil, errors.New("node: nothing in this job's VM is serving a terminal: its image has no attach " +
-			"server, or the job stopped it")
+		return nil, fmt.Errorf("node: nothing in this job's VM is serving a terminal: its image has no attach "+
+			"server, or the job stopped it (%w)", provider.ErrNoGuestListener)
 	}
 
 	if err != nil {

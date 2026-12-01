@@ -48,6 +48,56 @@ Two jobs were recomputed by hand through another path: `billet jobs show --json 
 
 The first job's busy fraction differs by 0.2 points because `jobs show --window` aligns a window to the second. A busy fraction over 100% on 1 vCPU is the VMM's threads, which the cgroup counts.
 
+## Why a week did not finish, and what it takes now (#1016)
+
+On 2026-11-30 `billet jobs rightsize --since 7d` printed nothing for over 100 seconds on the reference controller, and `--since 3d --json` under `timeout 100` ended with `begin read tx: context canceled`. The cause was measured on 2026-12-01 against a consistent copy of that controller's live ledger (988 MB, taken with SQLite's backup API), on the shared Linux test host (16 vCPU amd64, NVMe-attached EBS, 4 KiB pages) under its heavy lock, with no names read out of it. The controller itself is a t4g.small: 2 Graviton2 vCPU, 1.8 GiB of memory with about 1.25 GiB available, and gp3 storage. Read on the same day without reading any content, about 47% of the ledger was resident in its page cache.
+
+The copy held 16,288 jobs started in the seven days. 7,780 of them, the last three days' (`server.job_detail_retention`'s 72 hours), still held a guest report, and 7,982 a series. The reports were 15 KB at the median compressed (60 KB at p90, 172 KB at most) and inflated to 248 KB of JSON at the median (1.0 MB at p90, 3.3 MB at most), 3.35 GB in all. They held 190 samples at the median (766 at p90, 2,580 at most), and most of each report was its process rows (1,900 at the median).
+
+| Before the fix, `--since 3d` | Time |
+|---|---|
+| The whole run | 282 s (7,604 runs measured) |
+| Each guest report decoded whole (`guestreport.Decode` through `JudgeGuest`) | 3 min 57 s of it: 17.6 ms at the median, 72 ms at p90, 244 ms at most |
+| Reading every run's series and guest report, a read transaction each | 2.7 s alone, 7.3 s beside a process holding the ledger's lock |
+| Decoding the series | 1.8 s |
+| `JobFacts`, the window's rows | 0.1 s |
+
+The cause was the decode: inflating, shape-checking, unmarshalling and re-marshalling every report whole to read two memory figures of each sample. An index was not missing (`EXPLAIN QUERY PLAN` shows the window read on `job_history_started_idx` and each detail row found by its primary key), and the writer was not in the way. A transaction a run cost more beside a lock holder, 216 µs a bare read transaction against 3 µs, because an operator handle that cannot take the directory lock re-verifies the schema in every transaction, but that came to about 4.6 s of the 282.
+
+The fix reads a window's detail a page of 64 jobs to a read transaction (`ListJobDetailPage`, `alloc.JobDetails`), decodes each report's head alone (`guestreport.DecodeHead`, through `jobrecord.JudgeGuestHead`), and stops inflating at the first field after the samples. It parses the samples by hand as the encoder spells them. What it reads it holds to `Decode`'s rules: the same bounds, UTF-8 in every byte it inflates, the head before the samples byte for byte as the encoder writes it, the samples as the encoder spells them, and `validateReport` over the head; a report it cannot read that way it hands to `Decode` and answers as `Decode` does. The one way it admits a report `Decode` refuses is a fault after the samples, which it does not read. Over all 7,860 of the copy's guest report rows (7,780 with a report, 2,570,300 samples, and every verdict among them: 7,730 complete, 28 partial, 22 after a node restart, 31 with nothing accepted, 49 never contacted), the head's verdict, reason and samples equalled the whole decode's, and it took 0.91 ms a report where the whole decode took 34 ms. The head's own reader read every one of the 7,780 reports itself, without handing any to `Decode`.
+
+| After the fix, `--since 7d` | Wall time | CPU |
+|---|---|---|
+| Warm page cache | 8.4 to 9.6 s | 9.7 to 11.0 s user |
+| Warm, beside a process holding the ledger's lock and writing every 20 ms | 9.3 s | 10.7 s |
+| Warm, two CPUs (`taskset`, on amd64) | 8.6 to 9.8 s | 9.4 to 10.6 s |
+| Cold page cache, all CPUs, first version | 92 s | 12.7 s |
+| Cold, two CPUs, first version | 134 s | 12.6 s |
+| Cold, two CPUs, beside the writer, first version | 130 s | 13.1 s |
+| Cold, two CPUs, after the first round of review | 187 s | 13.6 s |
+| Cold, two CPUs, as merged but for the inflater cap below | 186, 185 and 183 s | 11.8 to 12.0 s |
+
+The cold runs slowed over the day with the volume itself, not with the code: the same cold read of the week's `job_history` and `job_usage` rows took 14 s at first and 18 s beside the last of them, and the reads the versions make differ only in the rows outside the window's wanted runs. The warm ranges' lower ends (8.4 and 8.6 s) are the same version's. The one change after these runs caps the buffer the head's reader asks of the inflater while it reads the head, which a real head never fills.
+
+Every run measured the same 7,634 runs, and the process peaked at about 105 MB resident. The writer beside them, a process holding the ledger's lock and writing a row every 20 ms, took 3.8 to 4.1 ms at the median and 4.2 to 5.4 ms at p99 alone. Beside the warm runs it took 3.9 and 5.0 ms, and beside the old code's warm runs 3.7 and 5.1 ms, so a warm run does not delay the control plane's writes. A cold one does, for as long as it runs: beside the cold two-CPU run its transactions took 7.8 ms at the median, 13.4 ms at p99 and 102 ms at most, because the run's scattered reads share the volume with the writer's syncs. The old code read the same pages, and more slowly.
+
+So `billet jobs rightsize --since 7d` on a deployment of the reference one's size finishes in under 4 minutes on a cold page cache, measured at 92 to 187 s across the runs above, and in about 9 s on a warm one, saying how far it has read on stderr every 5 seconds. These were measured on the shared host, the page cache dropped for each cold run and two CPUs pinned for all but the first, and not on the controller: the two-CPU runs were pinned on amd64, not run on Graviton2. The time of the first `--since 7d` run on the reference controller itself, once a release carrying this is installed there, is recorded here then. The cold time is reading the detail, not deciding from it: about 80,000 scattered 4 KiB pages of series and guest reports, at roughly 700 a second at first and about 430 a second by the day's slowest runs. At first, cold, the guest reports alone took 95 s and the series 33 s even read in rowid order, and the week's `job_history` and `job_usage` rows that `billet jobs stats` reads took 14 s. The whole file read sequentially took 6.8 s, but the detail's pages are scattered through it, since the ledger's 11,055 free pages left by retiring detail are reused by later rows. A run that cannot finish says how far it had read and what it was doing, and writes no report. Storing each job's memory peak when its report is recorded, so the report reads small rows as `billet jobs stats` does, is #1043.
+
+### The reference deployment's CI tiers
+
+The copy's week, 2026-11-24 to 2026-12-01, for the nine tiers of billet's own CI target only, all `firecracker` at 4 GiB per vCPU. The memory is what each job's VM reported as its most used at p95, which the job could have changed and which only advises; "jobs judged" is those with at least 10 measured runs whose VM report was whole.
+
+| Tier | Jobs | Measured runs | Jobs judged | VM memory at p95, GiB per vCPU (min, median, max) | Recommendations |
+|---|---|---|---|---|---|
+| 1 vCPU, 4 GiB | 14 | 294 | 7 | 0.49, 0.56, 1.06 | 3 `larger` (CPU-bound), 1 `smaller`, 3 `keep`, 7 none |
+| 2 vCPU, 8 GiB | 64 | 1,078 | 25 | 0.36, 0.51, 0.84 | 25 `keep`, 39 none |
+| 8 vCPU, 32 GiB | 28 | 562 | 14 | 0.17, 0.24, 0.87 | 12 `smaller`, 2 `keep`, 14 none |
+| 16 vCPU, 64 GiB | 4 | 93 | 2 | 0.11, 0.29, 0.46 | 1 `smaller`, 1 `keep`, 2 none |
+| 32, 48 and 64 vCPU | none in the week | | | | |
+| The two image builders, 16 vCPU, 64 GiB | 4 | 1 | 0 | | 4 none |
+
+No job on these tiers was OOM killed. The most any judged job's VM reported was 1.06 GiB per vCPU, on the 1 vCPU tier, so every judged job fits 2 GiB per vCPU with room. The host's peak, which counts the page cache and the VMM, ran from 0.54 to 6.79 GiB per vCPU at p95 and says nothing against that. The 32, 48 and 64 vCPU tiers and the image builders ran too little in the week to say.
+
 ## GitHub's hosted labels
 
 `billet migrate workflows` maps a hosted label by the shape GitHub's hosted-runner reference gave on 2026-11-03: 2 vCPU and 8 GB on standard Linux, `-arm` included, in a private repository, and 4 and 16 in a public one; 1 and 5 on `ubuntu-slim`; 3 and 7 on arm64 macOS (`macos-latest`, `macos-15` and `macos-26`, and `xcode-27`, which the command reports rather than maps, since it names an Xcode and not a macOS); and 4 and 14 on `macos-15-intel` and `macos-26-intel`. `macos-13` and `macos-14` are no longer in it, and `macos-13` and older, which ran on Intel, are reported rather than mapped. The larger macOS shapes (`-large` 12 and 30 on x64, `-xlarge` 5 and 14 on arm64) need a paid plan and are documented, not measured.

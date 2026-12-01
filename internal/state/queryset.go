@@ -186,6 +186,8 @@ type ReadOps interface {
 	ReadJobWait(ctx context.Context, leaseID string) (ledgerdb.ReadJobWaitRow, error)
 	ListJobWaits(ctx context.Context, arg ledgerdb.ListJobWaitsParams) ([]ledgerdb.ListJobWaitsRow, error)
 	ListJobFacts(ctx context.Context, arg ledgerdb.ListJobFactsParams) ([]ledgerdb.ListJobFactsRow, error)
+	ListJobDetailPage(ctx context.Context,
+		arg ledgerdb.ListJobDetailPageParams) ([]ledgerdb.ListJobDetailPageRow, error)
 	ListPoolOrders(ctx context.Context) ([]ledgerdb.PoolOrder, error)
 	ListJobRuntimes(ctx context.Context, arg ledgerdb.ListJobRuntimesParams) ([]ledgerdb.ListJobRuntimesRow, error)
 	ListJobsForExport(ctx context.Context,
@@ -251,6 +253,7 @@ type ReadOps interface {
 	ReadRolloutNodeProgress(ctx context.Context, arg ledgerdb.ReadRolloutNodeProgressParams) (ledgerdb.ReadRolloutNodeProgressRow, error)
 	TotalUsage(ctx context.Context) (ledgerdb.TotalUsageRow, error)
 	UsageByNode(ctx context.Context) ([]ledgerdb.UsageByNodeRow, error)
+	ListGuardedCharges(ctx context.Context) ([]ledgerdb.ListGuardedChargesRow, error)
 	UsageByNodeAndTier(ctx context.Context) ([]ledgerdb.UsageByNodeAndTierRow, error)
 	UsageByTier(ctx context.Context) ([]ledgerdb.UsageByTierRow, error)
 	UsageOnNode(ctx context.Context, node string) (ledgerdb.UsageOnNodeRow, error)
@@ -260,6 +263,18 @@ type ReadOps interface {
 		arg ledgerdb.ListEdgeSessionsEndedSinceParams) ([]ledgerdb.ListEdgeSessionsEndedSinceRow, error)
 	ListEdgeSessionsWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeSessionsWithPrefixParams) ([]string, error)
 	ListStandingEdgeSessionIDs(ctx context.Context, arg ledgerdb.ListStandingEdgeSessionIDsParams) ([]string, error)
+	// The edge's tokens (migration 92).
+	ReadEdgeToken(ctx context.Context, tokenID string) (ledgerdb.ReadEdgeTokenRow, error)
+	ReadEdgeTokenByAccess(ctx context.Context, accessHash string) (ledgerdb.ReadEdgeTokenByAccessRow, error)
+	ReadEdgeTokenByRefresh(ctx context.Context, refreshHash string) (ledgerdb.ReadEdgeTokenByRefreshRow, error)
+	ReadRetiredEdgeToken(ctx context.Context, refreshHash string) (string, error)
+	CountStandingEdgeTokensOf(ctx context.Context, arg ledgerdb.CountStandingEdgeTokensOfParams) (int64, error)
+	CountRetiredEdgeTokensOf(ctx context.Context, tokenID string) (int64, error)
+	EdgeSessionStands(ctx context.Context, arg ledgerdb.EdgeSessionStandsParams) (int64, error)
+	ListEdgeTokens(ctx context.Context, arg ledgerdb.ListEdgeTokensParams) ([]ledgerdb.ListEdgeTokensRow, error)
+	ListEdgeTokensEndedSince(ctx context.Context,
+		arg ledgerdb.ListEdgeTokensEndedSinceParams) ([]ledgerdb.ListEdgeTokensEndedSinceRow, error)
+	ListEdgeTokensWithPrefix(ctx context.Context, arg ledgerdb.ListEdgeTokensWithPrefixParams) ([]string, error)
 	// Workspaces and goldens (migration 86).
 	CountChargedComputesOfWorkspace(ctx context.Context, workspaceID string) (int64, error)
 	CountGoldenHolders(ctx context.Context, goldenID string) (ledgerdb.CountGoldenHoldersRow, error)
@@ -279,12 +294,21 @@ type ReadOps interface {
 	ListWorkspaceGenerations(ctx context.Context, workspaceID string) ([]ledgerdb.WorkspaceGeneration, error)
 	ListWorkspaceNodes(ctx context.Context) ([]ledgerdb.ListWorkspaceNodesRow, error)
 	ListWorkspaces(ctx context.Context, arg ledgerdb.ListWorkspacesParams) ([]ledgerdb.Workspace, error)
+	ListWorkspacesOfOwner(ctx context.Context, arg ledgerdb.ListWorkspacesOfOwnerParams) ([]ledgerdb.Workspace, error)
 	ReadGolden(ctx context.Context, id string) (ledgerdb.Golden, error)
 	ReadNodeDecommissionedAt(ctx context.Context, name string) (string, error)
 	ReadWorkspace(ctx context.Context, id string) (ledgerdb.Workspace, error)
 	ReadWorkspaceCompute(ctx context.Context, id string) (ledgerdb.WorkspaceCompute, error)
 	ReadWorkspaceGeneration(ctx context.Context, id string) (ledgerdb.WorkspaceGeneration, error)
 	ReadWorkspaceView(ctx context.Context, id string) (ledgerdb.WorkspaceView, error)
+	// Sealing (migration 90).
+	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
+	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
+	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
+	ListSealingEvents(ctx context.Context, maxRows int64) ([]ledgerdb.SealingEvent, error)
+	ListSealingKeys(ctx context.Context) ([]ledgerdb.SealingKey, error)
+	ReadSealingDataKey(ctx context.Context, arg ledgerdb.ReadSealingDataKeyParams) (ledgerdb.ReadSealingDataKeyRow,
+		error)
 }
 
 // WriteOps is ReadOps plus every generated query that mutates.
@@ -483,6 +507,15 @@ type WriteOps interface {
 	EndEdgeSessionsOf(ctx context.Context, arg ledgerdb.EndEdgeSessionsOfParams) (int64, error)
 	EndAllEdgeSessions(ctx context.Context, arg ledgerdb.EndAllEdgeSessionsParams) (int64, error)
 	DeleteEdgeSessionsBefore(ctx context.Context, before string) (int64, error)
+	CreateEdgeToken(ctx context.Context, arg ledgerdb.CreateEdgeTokenParams) error
+	RotateEdgeToken(ctx context.Context, arg ledgerdb.RotateEdgeTokenParams) (int64, error)
+	EndEdgeToken(ctx context.Context, arg ledgerdb.EndEdgeTokenParams) (int64, error)
+	EndEdgeTokensOfSubject(ctx context.Context, arg ledgerdb.EndEdgeTokensOfSubjectParams) (int64, error)
+	EndEdgeTokensOfSubjectID(ctx context.Context, arg ledgerdb.EndEdgeTokensOfSubjectIDParams) (int64, error)
+	EndAllEdgeTokens(ctx context.Context, arg ledgerdb.EndAllEdgeTokensParams) (int64, error)
+	DeleteEdgeTokensBefore(ctx context.Context, before string) (int64, error)
+	RetireEdgeToken(ctx context.Context, arg ledgerdb.RetireEdgeTokenParams) error
+	DeleteRetiredEdgeTokensOfNoGrant(ctx context.Context) (int64, error)
 
 	// Workspaces and goldens (migration 86).
 	ClaimWorkspaceGeneration(ctx context.Context, arg ledgerdb.ClaimWorkspaceGenerationParams) (int64, error)
@@ -507,6 +540,14 @@ type WriteOps interface {
 	SetWorkspaceViewState(ctx context.Context, arg ledgerdb.SetWorkspaceViewStateParams) (int64, error)
 	UpsertGoldenCopy(ctx context.Context, arg ledgerdb.UpsertGoldenCopyParams) error
 	UpsertNodeFingerprint(ctx context.Context, arg ledgerdb.UpsertNodeFingerprintParams) error
+
+	// Sealing (migration 90).
+	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
+	InsertSealingEvent(ctx context.Context, arg ledgerdb.InsertSealingEventParams) error
+	InsertSealingKey(ctx context.Context, arg ledgerdb.InsertSealingKeyParams) error
+	RewrapSealingDataKey(ctx context.Context, arg ledgerdb.RewrapSealingDataKeyParams) (int64, error)
+	SetSealingKeyState(ctx context.Context, arg ledgerdb.SetSealingKeyStateParams) (int64, error)
+	ShredSealingDataKey(ctx context.Context, arg ledgerdb.ShredSealingDataKeyParams) (int64, error)
 }
 
 // The generated set must satisfy the whole contract. A query renamed or removed

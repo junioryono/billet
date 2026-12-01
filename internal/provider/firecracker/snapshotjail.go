@@ -297,14 +297,15 @@ func samePublished(src, dst string) error {
 }
 
 // restoreInto loads the snapshot placed in this jail into its freshly started VMM,
-// resumes it with this lease's metadata, and releases it from the hold its golden was
-// captured at, so its agent reads that metadata and nothing of the golden's.
+// resumes it with this lease's metadata, asks it to make itself unique and records what
+// it proved, and only then releases it from the hold its golden was captured at, so its
+// agent reads that metadata, as a guest of its own, and nothing of the golden's.
 //
 // THE VSOCK IS THE JAIL'S OWN, named again (vsock_override) rather than taken from the
 // state file: the golden carries the device its capture asked the hold over, and a
 // fork's is reached only through its own jail, by this node.
 func (p *Provider) restoreInto(
-	ctx context.Context, api *vmmAPI, spec provider.Spec, tap string,
+	ctx context.Context, api *vmmAPI, j jail, spec provider.Spec, res resources,
 ) (*Instance, error) {
 	md, err := metadata(spec)
 	if err != nil {
@@ -315,20 +316,55 @@ func (p *Provider) restoreInto(
 		ID: spec.Name,
 		// PATHS INSIDE THE CHROOT, where placeSnapshot linked them.
 		Files: snapshotFiles{State: "/" + snapshotStateFile, Memory: "/" + snapshotMemoryFile},
-		Tap:   tap,
+		Tap:   res.Tap,
 		Vsock: "/" + guestVsockSocket,
 		// Metadata is this lease's, never the golden's: the data store is empty after
 		// a load, so nothing of the golden's survives into it.
 		Metadata: md,
-		// EVERY x86 LOAD ADVANCES THE GUEST'S CLOCK by the time since capture, which
-		// a golden on kvm-clock takes and one on tsc ignores (ADR-017): a fork's
-		// clock otherwise starts where its golden's stopped, and its runner's first
-		// TLS and token checks run in the past. Firecracker refuses the option on
-		// aarch64 (v1.16.1, UnsupportedClockRealtime), so an arm64 load leaves it.
-		ClockRealtime: p.goarch != "arm64",
+		// THE CLOCK IS THE BARRIER'S TO SET (#938), never the load's: clock_realtime would
+		// advance a kvm-clock golden's clock before the fork is unique, so every timer that
+		// came due fired on the golden's identity, before the barrier began. The barrier
+		// steps it once the identity, the bus and systemd are the fork's.
+		ClockRealtime: false,
 		VCPUs:         spec.VCPU,
 		MemoryMiB:     int64(spec.Memory) >> 20,
 	}); err != nil {
+		return nil, err
+	}
+
+	// UNIQUE BEFORE IT IS RELEASED (#938): every fork comes back holding the golden's
+	// identity and random state, and one never proved unique is never released, so it
+	// runs nothing, and the unwind ends it. Recorded before the release, so a fork found
+	// released and running is one this node proved.
+	id, err := p.proveUnique(ctx, spec.Name)
+	if err != nil {
+		return nil, err
+	}
+
+	// READ AGAIN rather than taken from res, under the lease's lock the start holds, so
+	// nothing recorded since the claim is written back over.
+	recorded, err := claimedResources(j, res)
+	if err != nil {
+		return nil, err
+	}
+
+	// NOT YET RELEASED, as a record this restore claimed is until it releases: one that
+	// says otherwise is not this restore's.
+	if recorded.Released || recorded.Unique != nil {
+		return nil, fmt.Errorf("firecracker: %s's record says it was proved or released before this restore did", j.id)
+	}
+
+	recorded.Unique = &uniqueRecord{MachineID: id.MachineID, HostKeys: id.HostKeys, Hostname: id.Hostname,
+		Docker: id.Docker}
+
+	if err := p.writeResources(j, recorded); err != nil {
+		return nil, err
+	}
+
+	// NOT RELEASED FOR A CALLER THAT GAVE UP while it was proved: once a release begins
+	// it is carried through on a context of its own (releaseHold), so this is the last
+	// point at which the restore's own ending decides.
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 

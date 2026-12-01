@@ -108,6 +108,10 @@ type CreateRequest struct {
 	ForkedFrom string
 	View       string
 	Branch     string
+	// Network is the workspace's egress list and preview ports, recorded with it and
+	// carried to every node that runs it; the caller resolved it against the
+	// configured one.
+	Network workspace.Network
 }
 
 // CreateWorkspace places and charges a workspace's first compute and records the
@@ -136,6 +140,10 @@ func (a *Allocator) CreateWorkspace(ctx context.Context, req CreateRequest) (wor
 
 	if err := workspace.CheckID(req.GoldenID); err != nil {
 		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: the golden: %w", ErrWorkspaceRefused, err)
+	}
+
+	if err := req.Network.Check(); err != nil {
+		return workspace.Workspace{}, workspace.Compute{}, fmt.Errorf("%w: %w", ErrWorkspaceRefused, err)
 	}
 
 	var ws workspace.Workspace
@@ -232,8 +240,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return c.runs && n.provider == golden.Provider && c.store == golden.StoreID && matching[n.name] &&
-					(golden.Shared || present[n.name])
+				return c.runs && n.wire >= WorkspaceNetworkWireVersion && n.provider == golden.Provider &&
+					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name])
 			})
 		if err != nil {
 			return err
@@ -257,10 +265,15 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 
 		now := ts(a.now())
 
+		network, err := req.Network.Encode()
+		if err != nil {
+			return err
+		}
+
 		ws = workspace.Workspace{
 			ID: wsID, Owner: req.Owner, Organisation: req.Organisation, OwnerID: req.OwnerID,
 			OrganisationID: req.OrganisationID, Repository: req.Repository, RepositoryID: req.RepositoryID,
-			Name: req.Name, GoldenID: golden.ID, Volume: workspace.VolumeName(wsID),
+			Name: req.Name, GoldenID: golden.ID, Volume: workspace.VolumeName(wsID), Network: network,
 			VolumeHolder: computeID, State: workspace.StateCreating, CurrentCompute: computeID,
 			ForkedFrom: req.ForkedFrom, ForkView: req.View, Branch: req.Branch,
 			CreatedBy: req.CreatedBy, CreatedAt: now, UpdatedAt: now,
@@ -272,6 +285,7 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 			State: string(ws.State), CurrentCompute: ws.CurrentCompute, ForkedFrom: ws.ForkedFrom,
 			ForkView: ws.ForkView, Branch: ws.Branch, CreatedBy: ws.CreatedBy, CreatedAt: now, UpdatedAt: now,
 			OwnerID: ws.OwnerID, OrganisationID: ws.OrganisationID, RepositoryID: ws.RepositoryID,
+			Network: ws.Network,
 		}); err != nil {
 			return fmt.Errorf("alloc: record workspace %s: %w", ws.Name, err)
 		}
@@ -362,6 +376,13 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 				proved.Repository)
 		}
 
+		// A FORK REACHES WHAT ITS SOURCE DOES, AND NO MORE: its network is the source's,
+		// and a source recorded with none has nothing a fork could be given.
+		network, err := workspace.ParseNetwork(source.Network)
+		if err != nil {
+			return fmt.Errorf("%w: workspace %s: %w", ErrWorkspaceRefused, source.ID, err)
+		}
+
 		srcCompute, err := readComputeTx(ctx, q, source.CurrentCompute)
 		if err != nil {
 			return err
@@ -376,7 +397,7 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 			Owner: source.Owner, Organisation: source.Organisation, OwnerID: source.OwnerID,
 			OrganisationID: source.OrganisationID, Repository: source.Repository, RepositoryID: source.RepositoryID,
 			Name: name, GoldenID: source.GoldenID, CreatedBy: by, MaxPerOwner: maxPerOwner,
-			ForkedFrom: source.ID, View: viewID, Branch: branch,
+			ForkedFrom: source.ID, View: viewID, Branch: branch, Network: network,
 		})
 		if err != nil {
 			return err
@@ -422,6 +443,15 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 		ws, err := readWorkspaceTx(ctx, q, id)
 		if err != nil {
 			return err
+		}
+
+		// THE SAME REQUEST AGAIN IS THE SAME ACT while the workspace is carrying it
+		// out, and so is a destroy of a workspace already being destroyed: nothing
+		// more is recorded, so who asked first, and when, stands, and the epoch does
+		// not move. A request left on a workspace that can no longer carry it out (one
+		// that needs recovery) is no act, and asking again is refused below.
+		if carries(ws, req) {
+			return nil
 		}
 
 		allowed := false
@@ -1130,8 +1160,8 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && n.name == gen.Node && n.provider == golden.Provider &&
-					c.store == gen.StoreID
+				return matches && c.runs && n.wire >= WorkspaceNetworkWireVersion && n.name == gen.Node &&
+					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {
 			return err
@@ -1451,6 +1481,35 @@ func (a *Allocator) Workspaces(ctx context.Context, includeEnded bool, limit int
 	return out, err
 }
 
+// WorkspacesOfOwner lists one person's workspaces by GitHub's id for them, newest
+// first: the open ones, and the ended ones when asked, at most limit. An id that is
+// not positive is nobody's, and lists nothing.
+func (a *Allocator) WorkspacesOfOwner(ctx context.Context, ownerID int64, includeEnded bool, limit int,
+) ([]workspace.Workspace, error) {
+	if ownerID <= 0 {
+		return nil, nil
+	}
+
+	var out []workspace.Workspace
+
+	err := a.db.View(ctx, func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ListWorkspacesOfOwner(ctx, ledgerdb.ListWorkspacesOfOwnerParams{
+			OwnerID: ownerID, IncludeEnded: boolInt(includeEnded), MaxRows: int64(max(limit, 1)),
+		})
+		if err != nil {
+			return fmt.Errorf("alloc: list the workspaces of GitHub user %d: %w", ownerID, err)
+		}
+
+		for idx := range rows {
+			out = append(out, workspaceFrom(rows[idx]))
+		}
+
+		return nil
+	})
+
+	return out, err
+}
+
 // OpenWorkspaces is every open workspace, oldest first, unbounded: the controller's
 // work set.
 func (a *Allocator) OpenWorkspaces(ctx context.Context) ([]workspace.Workspace, error) {
@@ -1689,7 +1748,8 @@ func workspaceFrom(r ledgerdb.Workspace) workspace.Workspace {
 	return workspace.Workspace{
 		ID: r.ID, Owner: r.Owner, Organisation: r.Organisation, OwnerID: r.OwnerID,
 		OrganisationID: r.OrganisationID, Repository: r.Repository, RepositoryID: r.RepositoryID, Name: r.Name,
-		GoldenID: r.GoldenID, Volume: r.Volume, VolumeHolder: r.VolumeHolder, State: workspace.State(r.State),
+		GoldenID: r.GoldenID, Volume: r.Volume, VolumeHolder: r.VolumeHolder, Network: r.Network,
+		State: workspace.State(r.State),
 		Epoch: r.Epoch, CurrentCompute: r.CurrentCompute, Request: workspace.Request(r.Request),
 		RequestedBy: r.RequestedBy, RequestedAt: r.RequestedAt, ForkedFrom: r.ForkedFrom,
 		ForkView: r.ForkView, Branch: r.Branch, Recovery: r.Recovery, LastActivityAt: r.LastActivityAt,
@@ -1747,4 +1807,19 @@ func boundDetail(s string) string {
 	}
 
 	return s[:limit]
+}
+
+// carries says the workspace is carrying out req already: asked and in a state
+// that leads where req does, or, for a destroy, being destroyed.
+func carries(ws workspace.Workspace, req workspace.Request) bool {
+	switch req {
+	case workspace.RequestSuspend:
+		return ws.Request == req && (ws.State == workspace.StateRunning || ws.State == workspace.StateSuspending)
+	case workspace.RequestResume:
+		return ws.Request == req && (ws.State == workspace.StateSuspended || ws.State == workspace.StateResuming)
+	case workspace.RequestDestroy:
+		return !ws.State.Terminal() && (ws.Request == req || ws.State == workspace.StateDestroying)
+	default:
+		return false
+	}
 }

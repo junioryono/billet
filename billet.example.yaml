@@ -260,7 +260,7 @@ server:
   #       cooldown: 4h
   #       notify: [oncall]
 
-  # The edge: sign-in and the HTTP API for the app, programs and, later, MCP
+  # The edge: sign-in and the HTTP API for the app, programs and MCP
   # (ADR-035, ADR-036). Absent, nothing is served. Served by the controller only.
   # A literal loopback address unless allow_remote is true, and then only over
   # the TLS named here; on loopback, tls may be left out for a proxy on this host
@@ -290,21 +290,41 @@ server:
   #       client_secret_env: BILLET_OIDC_SECRET
   #       required_claim: {name: groups, value: ci-readers}
   #       grant: {owners: [acme], repositories: []}
+  #   # A workspace's previews (ADR-040): each preview port of each workspace at
+  #   # p<port>-<workspace id>.<domain>, its owner's alone, on a domain that shares
+  #   # no site with public_url and belongs on the Public Suffix List, with its
+  #   # wildcard certificate. See docs/operating/edge.md.
+  #   previews:
+  #     domain: previews-acme.net
+  #     tls: {cert_file: /etc/billet/previews.crt, key_file: /etc/billet/previews.key}
+  #   # The edge's own authorisation server and MCP endpoint (ADR-041): a person
+  #   # signed in with GitHub approves `billet ws` or an MCP client, which then acts
+  #   # on that person's own workspaces. Absent, none of its routes exist. Needs
+  #   # github above.
+  #   tokens:
+  #     refresh_lifetime: 720h
 
   # WORKSPACES (ADR-017): long-lived VMs restored from a golden snapshot, one per
   # task, which only an explicit request suspends or destroys. Absent, this control
   # plane runs none. idle_warning warns the owner (through the alert destinations
   # above) and recommends a suspension; it never stops a workspace. A golden boots
   # only an image named here, at most max_vcpu and max_memory, and every workspace
-  # restored from it runs at that shape. NO BACKEND RUNS WORKSPACES YET, so this
-  # block is REFUSED until Firecracker's side lands (#976); it is shown for
-  # what it will be (docs/operating/workspaces.md).
+  # restored from it runs at that shape. network is REQUIRED: a workspace's egress
+  # is always an allowlist, in a tier's grammar, and this one is every workspace's
+  # unless its request names a narrower one; preview_ports are the guest's ports the
+  # relay may reach. Firecracker runs workspaces (#976), but a fork is not yet made
+  # unique before it runs, so this block is REFUSED until #938 lands; it is shown
+  # for what it will be (docs/operating/workspaces.md).
   # workspaces:
   #   idle_warning: 4h
   #   max_per_owner: 5
   #   golden_images: [acme-web@verified]
   #   max_vcpu: 8
   #   max_memory: 16GiB
+  #   network:
+  #     egress:
+  #       allow: [registry.npmjs.org, "*.pypi.org"]
+  #     preview_ports: [3000]
 
   # A workspace agent's Bedrock credential, for an owner who brings no
   # subscription login (#513): the control plane assumes the role the owner names,
@@ -613,6 +633,19 @@ node:
   #
   # reserve_memory: 69GiB
 
+  # HOLD THIS HOST TO THE MEMORY IT HAS NOW (#754), beside what its leases charge:
+  # the node reports MemAvailable and memory pressure every few seconds, and the
+  # control plane sells it no more than it reported available less min_available
+  # (and every charge the reading does not name running), and nothing while the
+  # pressure (`full avg10`, percent) is above max_full_pressure or the reading is
+  # missing or old. Absent, the host buys as before. What makes a smaller tier
+  # memory, or a max_memory above the machine, safe; refused where the guests do
+  # not run on this host.
+  #
+  # memory_guard:
+  #   min_available: 16GiB
+  #   max_full_pressure: 5
+
   # WHERE THIS MACHINE IS, naming one of the control plane's declared sites
   # below. Optional, and only meaningful once a deployment has more than one
   # place. A node claiming a site the control plane does not declare is refused
@@ -809,6 +842,15 @@ node:
     #
     # workspace_network: 10.231.0.0/18
 
+    # GIVE A GUEST'S FREED MEMORY BACK TO THE HOST (#753). Every guest this node
+    # boots gets a balloon left deflated, with free page reporting on, so memory a
+    # guest frees stops being resident here instead of staying until its VMM ends.
+    # Off by default until its cost to a job is measured. Needs Firecracker v1.14
+    # or later, which the node proves at its start. A fork restored from a golden
+    # built without it has none.
+    #
+    # free_page_reporting: true
+
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on
     # this node's dm-thin pool over a read-only clone of its generation, so a
@@ -824,6 +866,13 @@ node:
     #   metadata: /dev/disk/by-partlabel/billet-thin-metadata
     #   data: /dev/disk/by-partlabel/billet-thin-data
     #   fill_limit_percent: 85
+
+    # A WORKSPACE'S CHECKOUT VOLUME (ADR-017, #976): the size its own volume in the
+    # site's Ceph cache pool is created at on the workspace's first launch, 1 GiB to
+    # 16 TiB. RBD allocates only what is written, so this is a ceiling; a volume
+    # that exists keeps its size.
+    #
+    # workspace_volume: 32GiB
 
     # WHERE THE BINARIES ARE, defaulted to where their own instructions put them
     # and where the reference host has them. The reference host installs them as

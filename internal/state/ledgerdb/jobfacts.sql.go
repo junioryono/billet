@@ -7,7 +7,133 @@ package ledgerdb
 
 import (
 	"context"
+	"database/sql"
 )
+
+const listJobDetailPage = `-- name: ListJobDetailPage :many
+SELECT h.lease_id, COALESCE(h.started_at, '') AS started_at,
+       CAST(CASE WHEN s.lease_id IS NULL THEN 0 ELSE 1 END AS BIGINT) AS has_series,
+       CAST(COALESCE(s.codec, 0) AS BIGINT) AS series_codec,
+       COALESCE(s.series, '') AS series,
+       CAST(CASE WHEN g.lease_id IS NULL THEN 0 ELSE 1 END AS BIGINT) AS has_guest,
+       COALESCE(g.node, '') AS guest_node, COALESCE(g.recorded_at, '') AS guest_recorded_at,
+       COALESCE(g.agent_version, '') AS guest_agent_version,
+       CAST(COALESCE(g.agent_schema, 0) AS BIGINT) AS guest_agent_schema,
+       CAST(COALESCE(g.codec, 0) AS BIGINT) AS guest_codec,
+       COALESCE(g.data, '') AS guest_data,
+       CAST(COALESCE(g.accepted, 0) AS BIGINT) AS guest_accepted,
+       CAST(COALESCE(g.refused, 0) AS BIGINT) AS guest_refused,
+       CAST(COALESCE(g.dropped_bytes, 0) AS BIGINT) AS guest_dropped_bytes,
+       CAST(COALESCE(g.hello, 0) AS BIGINT) AS guest_hello,
+       CAST(COALESCE(g.final_seen, 0) AS BIGINT) AS guest_final_seen,
+       CAST(COALESCE(g.node_restarted, 0) AS BIGINT) AS guest_node_restarted,
+       g.first_received_at AS guest_first_received_at, g.last_received_at AS guest_last_received_at
+  FROM job_history h
+  LEFT JOIN job_series s ON s.lease_id = h.lease_id
+  LEFT JOIN job_guest_reports g ON g.lease_id = h.lease_id
+ WHERE h.started_at IS NOT NULL
+   AND h.started_at >= CAST($1 AS TEXT)
+   AND h.started_at <= CAST($2 AS TEXT)
+   AND (h.started_at < CAST($2 AS TEXT) OR h.lease_id < CAST($3 AS TEXT))
+   AND (s.lease_id IS NOT NULL OR g.lease_id IS NOT NULL)
+ ORDER BY h.started_at DESC, h.lease_id DESC
+ LIMIT CAST($4 AS BIGINT)
+`
+
+type ListJobDetailPageParams struct {
+	Since       string
+	BeforeAt    string
+	BeforeLease string
+	MaxRows     int64
+}
+
+type ListJobDetailPageRow struct {
+	LeaseID              string
+	StartedAt            string
+	HasSeries            int64
+	SeriesCodec          int64
+	Series               string
+	HasGuest             int64
+	GuestNode            string
+	GuestRecordedAt      string
+	GuestAgentVersion    string
+	GuestAgentSchema     int64
+	GuestCodec           int64
+	GuestData            string
+	GuestAccepted        int64
+	GuestRefused         int64
+	GuestDroppedBytes    int64
+	GuestHello           int64
+	GuestFinalSeen       int64
+	GuestNodeRestarted   int64
+	GuestFirstReceivedAt sql.NullString
+	GuestLastReceivedAt  sql.NullString
+}
+
+// One page of the per-sample detail still kept for the jobs that started in
+// [@since, @before_at), newest start first: each job's series and its guest
+// report, a flag saying which of the two exists, and nothing for a job with
+// neither. What `billet jobs rightsize` reads in place of one transaction a run
+// for each (#1016).
+//
+// PAGED ON A KEYSET, (started_at, lease_id) DESC. The first page passes the
+// window's end as @before_at and an empty @before_lease; each next one passes
+// the last row's started_at and lease_id. @before_at IS THE RANGE'S ONLY UPPER
+// BOUND, so job_history_started_idx starts every page at its cursor. With the
+// window's end as a second bound beside it, a page could start its range there
+// and test the rows of every page before it again, reading each one's lease_id
+// from its row.
+//
+// has_series and has_guest SAY WHETHER A ROW EXISTS, because every column below
+// them is empty both for a row that holds nothing and for no row at all.
+func (q *Queries) ListJobDetailPage(ctx context.Context, arg ListJobDetailPageParams) ([]ListJobDetailPageRow, error) {
+	rows, err := q.db.QueryContext(ctx, listJobDetailPage,
+		arg.Since,
+		arg.BeforeAt,
+		arg.BeforeLease,
+		arg.MaxRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListJobDetailPageRow
+	for rows.Next() {
+		var i ListJobDetailPageRow
+		if err := rows.Scan(
+			&i.LeaseID,
+			&i.StartedAt,
+			&i.HasSeries,
+			&i.SeriesCodec,
+			&i.Series,
+			&i.HasGuest,
+			&i.GuestNode,
+			&i.GuestRecordedAt,
+			&i.GuestAgentVersion,
+			&i.GuestAgentSchema,
+			&i.GuestCodec,
+			&i.GuestData,
+			&i.GuestAccepted,
+			&i.GuestRefused,
+			&i.GuestDroppedBytes,
+			&i.GuestHello,
+			&i.GuestFinalSeen,
+			&i.GuestNodeRestarted,
+			&i.GuestFirstReceivedAt,
+			&i.GuestLastReceivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const listJobFacts = `-- name: ListJobFacts :many
 

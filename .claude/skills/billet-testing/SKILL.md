@@ -29,6 +29,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **Conventions.**
 - **`t.Parallel()` turns on the sharing, not the disk.**
 - **A parallel test that writes an executable and then execs it can exec something else.**
+- **billetlint refuses a test that writes an executable outside `syscall.ForkLock` (#995).**
 - **Concurrency tests use the scheduler under test.**
 - **A test about time runs in a `testing/synctest` bubble, and nothing in the bubble waits on a real socket.**
 - **Off the bubble, a wall-clock bound is a failure guard, never a condition.**

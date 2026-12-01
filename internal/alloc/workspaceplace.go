@@ -13,6 +13,12 @@ import (
 // because nodeapi imports this package. A test holds the two equal.
 const WorkspacesWireVersion = 52
 
+// WorkspaceNetworkWireVersion is the oldest wire a workspace's VMM is placed on, which
+// carries its network (nodeapi.VersionWorkspaceNetwork, mirrored for the same reason
+// and held equal by the same test): an older node would start it without its list. A
+// golden build carries none and is placed from WorkspacesWireVersion.
+const WorkspaceNetworkWireVersion = 58
+
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {
 	runs   bool
