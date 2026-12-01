@@ -559,3 +559,13 @@ func SealedFields(id string, target TargetKind, name string, version int64) []Se
 		{Name: "version", Value: strconv.FormatInt(version, 10)},
 	}
 }
+
+// SourceTokenFields are what a source's token is sealed for: the source's id and the
+// token's version, under names no value's fields use, so a token sealed under a
+// scope's data key never opens as one of its values, nor a value as a token.
+func SourceTokenFields(sourceID string, version int64) []SealedField {
+	return []SealedField{
+		{Name: "source", Value: sourceID},
+		{Name: "token-version", Value: strconv.FormatInt(version, 10)},
+	}
+}

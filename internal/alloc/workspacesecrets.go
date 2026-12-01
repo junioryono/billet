@@ -88,6 +88,10 @@ const (
 	SecretEventRemove   SecretEventKind = "remove"
 	SecretEventAccess   SecretEventKind = "access"
 	SecretEventRefuse   SecretEventKind = "refuse"
+	// SecretEventSource is a source registered or removed; SecretEventSync a sync's
+	// end, read whole or stale.
+	SecretEventSource SecretEventKind = "source"
+	SecretEventSync   SecretEventKind = "sync"
 )
 
 // SecretRepository is one repository an access list names, by GitHub's id, with the
@@ -182,6 +186,14 @@ func (a *Allocator) DeclareSecret(ctx context.Context, req DeclareSecretRequest)
 	err = a.db.Tx(ctx, func(tx *sql.Tx) error {
 		q := state.WriteQueries(tx)
 		now := ts(a.now())
+
+		// A REFERENCE NAMES A STANDING SOURCE OF ITS OWN SCOPE: a repository's admin
+		// cannot point a reference at a token another scope registered.
+		if req.Source == SecretFromReference {
+			if err := sourceOfScopeTx(ctx, q, req.SourceID, req.Scope); err != nil {
+				return err
+			}
+		}
 
 		existing, err := q.FindWorkspaceSecret(ctx, ledgerdb.FindWorkspaceSecretParams{
 			ScopeKind: string(req.Scope.Kind), ScopeID: req.Scope.ID(), TargetKind: string(req.Target), Name: req.Name,
