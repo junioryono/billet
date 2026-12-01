@@ -75,6 +75,20 @@ func (p *Provider) UsageTarget(_ context.Context, instanceID string) (provider.U
 		return provider.UsageTarget{}, err
 	}
 
+	// A WORKSPACE'S TAP IS IN ITS OWN NAMESPACE, where no read of the host's sees it, and
+	// on no bridge: its traffic is counted on the host's end of its veth, which carries
+	// all of it in the same orientation a tap does, and no lease names its address.
+	if res.Workspace != nil {
+		return provider.UsageTarget{
+			CgroupDir:        filepath.Join(root, j.execName, j.id),
+			PID:              pid,
+			PIDStart:         start,
+			VCPUThreadPrefix: vcpuThreadPrefix,
+			NetDevice:        res.Workspace.Link,
+			NetHostView:      true,
+		}, nil
+	}
+
 	// THE MAC THE LAUNCH GAVE THE GUEST, derived the same way, and THE BRIDGE
 	// ITS TAP IS ON, read from the host rather than re-derived: an address
 	// learned for any other MAC or bridge would be another guest's. Either

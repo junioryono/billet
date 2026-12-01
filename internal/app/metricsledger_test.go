@@ -579,15 +579,20 @@ func TestActionsAccessOfATarget(t *testing.T) {
 	rerun := config.Tier{Label: "rerun", Target: "writes", Retry: &config.TierRetry{Disrupted: 1}}
 	both := config.Tier{Label: "both", Target: "both", Retry: &config.TierRetry{Disrupted: 1},
 		Cache: &config.TierCache{Publish: config.CachePublishDefaultBranch}}
+	// AN SSH ATTACH READS WHO TRIGGERED A RUN'S ATTEMPT (#744), and an operator's attach
+	// alone reads nothing.
+	ssh := config.Tier{Label: "ssh", Target: "ssh", Debug: &config.TierDebug{Attach: true, SSH: true}}
+	operator := config.Tier{Label: "operator", Target: "neither", Debug: &config.TierDebug{Attach: true}}
 
 	cfg := &config.Config{
 		Targets: []config.GitHubConfig{{Name: "reads", Org: "a"}, {Name: "writes", Org: "b"}, {Name: "both", Org: "c"},
-			{Name: "neither", Org: "d"}},
-		Tiers: []config.Tier{published, rerun, both},
+			{Name: "neither", Org: "d"}, {Name: "ssh", Org: "e"}},
+		Tiers: []config.Tier{published, rerun, both, ssh, operator},
 	}
 
 	for name, want := range map[string]github.ActionsAccess{
 		"reads": github.ActionsRead, "writes": github.ActionsWrite, "both": github.ActionsWrite, "neither": github.ActionsNone,
+		"ssh": github.ActionsRead,
 	} {
 		if got := ActionsAccessOf(cfg, name); got != want {
 			t.Errorf("ActionsAccessOf(%q) = %d, want %d", name, got, want)

@@ -41,6 +41,8 @@ adr-033-root-disks-on-a-local-thin-pool
 adr-034-untrusted-docker-on-private-pools
 adr-035-control-plane-api
 adr-036-sign-in
+adr-037-docker-tier-runs-the-guest-image
+adr-038-ssh-attach
 ```
 
 | Record | Decides |
@@ -55,7 +57,7 @@ adr-036-sign-in
 | [ADR-008](adr-008-state-backends.md) | SQLite and PostgreSQL behind one contract, with one query set serving both engines |
 | [ADR-009](adr-009-controller-election.md) | the controller election: a session advisory lock plus an epoch fence, and no failure detector |
 | [ADR-010](adr-010-automatic-updates.md) | why a deployment updates itself by default, how the controller's own upgrade is carried out by a root timer on Linux and a launch agent on a Mac, what the transaction skips on a PostgreSQL ledger, and the release watermark that stops an unattended update going backwards |
-| [ADR-011](adr-011-targets-and-repository-scope.md) | one control plane serving several GitHub targets, organizations and repositories, each with its own App; why a repository target is untrusted-only and holds the wider `administration: write` grant; what the Actions service answered at repository scope |
+| [ADR-011](adr-011-targets-and-repository-scope.md) | one control plane serving several GitHub targets, organizations and repositories, each organization with its own App and an account's repositories with one (amended 2026-11-30, #978), each repository target's tokens narrowed to it; why a repository target is untrusted-only and holds the wider `administration: write` grant; what the Actions service answered at repository scope |
 | [ADR-012](adr-012-steady-advertisement.md) | why every tier advertises what it could run rather than what it holds, why capacity is bought when a runner starts, and what the two shipped designs that reserved before advertising cost |
 | [ADR-013](adr-013-branch-protected-caches.md) | how a pooled runner's caches publish: by the ref GitHub proves at the completion, in a namespace of the pool's static repository, with every cache on by default where a tier can have it |
 | [ADR-014](adr-014-guest-image-from-githubs-template.md) | why the Firecracker guest image is GitHub's own runner-images build, run under systemd-nspawn on Ubuntu's cloud root filesystem, with every difference in one reviewed file |
@@ -81,3 +83,5 @@ adr-036-sign-in
 | [ADR-034](adr-034-untrusted-docker-on-private-pools.md) | why a Docker node may run untrusted work when its operator accepts the shared kernel, and only for a pool GitHub proves private before every registration |
 | [ADR-035](adr-035-control-plane-api.md) | why the control plane's HTTP API sits behind an edge of its own, off by default and served by the controller only, what authenticates a request and what a repository reader is shown, and why the Go types are the schema |
 | [ADR-036](adr-036-sign-in.md) | why a person signs in with a sign-in GitHub App of the deployment's own rather than the runner App or an OAuth App, why sessions are kept as hashes and the person's GitHub token only in memory, how a revocation ends what a session authorised, and how a configured issuer is trusted |
+| [ADR-037](adr-037-docker-tier-runs-the-guest-image.md) | why a Docker node makes its runner container from billet's signed guest image itself rather than billet publishing one, why it carries the whole toolset under the name a Firecracker tier uses, why `@verified` resolves by image id and never pulls, and why what a deployment accepts is completed in a container and flattened |
+| [ADR-038](adr-038-ssh-attach.md) | why the user who triggered a job reaches its VM over SSH with a key their GitHub account lists, through a gateway on the controller and the stream the node dials back; who may, read from GitHub's record of the run attempt the job ran in and their write access now; and why the gateway is an end of the terminal's frames |

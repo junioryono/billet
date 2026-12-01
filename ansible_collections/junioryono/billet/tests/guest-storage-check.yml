@@ -1,5 +1,6 @@
 ---
-# A guest's storage network (#513), rendered from the role's own firewall template:
+# A guest's storage network (#513), and a workspace's drop beside it (#510), rendered from the
+# role's own firewall template:
 # with no node.ceph.homes the guard has no storage set and no storage rule; with one
 # it holds the set of public_network's prefixes and the one rule that admits
 # egress.StorageMark on Ceph's ports, ahead of the drop in input and after the
@@ -38,6 +39,11 @@
     billet_gate_unmarked: >-
       iifname @guest_ifaces meta mark != 0xb1e80000 ip daddr @storage_v4 ip daddr != { 192.0.2.1/24, 198.51.100.1/24 }
       tcp dport { 3300, 6789, 6800-7568 } counter drop comment "billet guest storage unmarked"
+    # A WORKSPACE'S VETH (#510), which no other rule of the guard judges, by the same set,
+    # and the pattern workspacenet.LinkPrefix names (TestTheRolesWorkspaceDropNamesTheVeths).
+    billet_gate_workspace_unmarked: >-
+      iifname "bw-*" meta mark != 0xb1e80000 ip daddr @storage_v4 tcp dport { 3300, 6789, 6800-7568 }
+      counter drop comment "billet workspace storage unmarked"
     billet_gate_set: |2
 
         set storage_v4 {
@@ -73,20 +79,24 @@
         first: "{{ billet_gate_on.index(billet_gate_rule) }}"
         second: "{{ billet_gate_on.rindex(billet_gate_rule) }}"
         unmarked: "{{ billet_gate_on.index(billet_gate_unmarked) }}"
+        workspace: "{{ billet_gate_on.index(billet_gate_workspace_unmarked) }}"
       ansible.builtin.assert:
         that:
           - billet_gate_on.count(billet_gate_rule) == 2
           - billet_gate_on.count(billet_gate_unmarked) == 1
+          - billet_gate_on.count(billet_gate_workspace_unmarked) == 1
+          - "'bw-*' not in billet_gate_off"
           - billet_gate_on.count(billet_gate_set) == 1
           - input_at | int < first | int < host_drop | int < forward_at | int
           - forward_at | int < unmarked | int < established | int < second | int < internal_drop | int
+          - forward_at | int < workspace | int < established | int
 
     - name: Require nothing else to differ
       ansible.builtin.assert:
         that:
           - >-
             billet_gate_on.replace('    ' + billet_gate_rule + '\n', '').replace('    ' + billet_gate_unmarked + '\n', '')
-            .replace(billet_gate_set, '') == billet_gate_off
+            .replace('    ' + billet_gate_workspace_unmarked + '\n', '').replace(billet_gate_set, '') == billet_gate_off
 
     - name: Find nft
       ansible.builtin.stat:

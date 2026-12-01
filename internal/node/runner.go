@@ -670,6 +670,7 @@ func (r *Runner) Launch(
 		GuestMonitor:            cacheToken != "" && r.cache.GuestMonitoring(),
 		GuestAttach:             tier.Attach,
 		GuestHold:               tier.HoldOnFailure,
+		GuestSSH:                guestSSH(tier),
 		ActionsProxy:            actionsProxy,
 		NpmProxy:                npmProxy,
 		ActionsCAPEM:            actionsCAPEM,
@@ -1375,8 +1376,9 @@ func (r *Runner) recoverLeftovers(ctx context.Context) error {
 	r.pruneCheckpoints(instances)
 
 	// AND SO ARE THE NETWORK RULES OF COMPUTE THE LIST NO LONGER SHOWS, while the
-	// ones it does show get a resolver again.
+	// ones it does show get a resolver again, and a workspace its DHCP.
 	r.reconcileEgress(ctx, instances)
+	r.keepWorkspaces(ctx, instances)
 
 	if len(instances) == 0 {
 		return nil
@@ -1768,8 +1770,10 @@ func (r *Runner) Sweep(ctx context.Context) error {
 	}
 
 	// A HEALTHY NODE MAY NOT REGISTER AGAIN FOR THE LENGTH OF A JOB, and something that
-	// took a list's rules away has left that job open until something looks.
+	// took a list's rules away has left that job open until something looks. A
+	// workspace whose DHCP stopped is served again on the same look.
 	r.reconcileEgress(ctx, instances)
+	r.keepWorkspaces(ctx, instances)
 
 	// REPORTED EVERY SWEEP, INCLUDING WHEN THERE IS NOTHING TO REPORT.
 	//
@@ -2105,4 +2109,15 @@ func (r *Runner) privatePoolMintable(label string) error {
 		return fmt.Errorf("node: tier %q runs untrusted work in a container, and nothing here can "+
 			"prove its pool private before a registration is minted", label)
 	}
+}
+
+// guestSSH is where a tier's triggering user reaches its job's VM, for the job's log, or
+// nil: only on a tier whose guest serves a terminal, and only what is a gateway's shape,
+// since it lands in the guest's metadata and a line of its log.
+func guestSSH(tier *nodeapi.TierSpec) *provider.GuestSSH {
+	if tier == nil || !tier.Attach || !tier.SSH.Valid() {
+		return nil
+	}
+
+	return &provider.GuestSSH{Host: tier.SSH.Host, Port: tier.SSH.Port, HostKey: tier.SSH.HostKey}
 }

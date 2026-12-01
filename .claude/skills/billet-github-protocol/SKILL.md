@@ -38,6 +38,8 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **billet is not actions-runner-controller without Kubernetes.**
 - **Two compatibility caveats are permanent until GitHub moves.**
 - **A cache's authority is proved from GitHub's record of the run, never from what the job says (#226).**
+- **A workspace's repository token is minted only after GitHub, asked through the target's workspaces App by the owner's numeric ids, says the owner may write, and reaches that one repository by id (#512).**
+- **Who may attach over SSH is read from the record of the attempt a job ran in, never the run's (#744, ADR-038).**
 
 Measured facts for this area, dated: [references/measured-facts.md](references/measured-facts.md).
 

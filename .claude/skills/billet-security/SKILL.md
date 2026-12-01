@@ -7,7 +7,7 @@ description: "Load when touching anything that reads or writes a key, token or c
 
 ## What this area is
 
-billet holds a GitHub App private key per target that can mint tokens for a whole organization, or for one repository through `administration: write`, the only permission GitHub offers for registering a repository's runners and a far wider grant than the organization one (used for registration and nothing else, disclosed at creation, and installed on the one repository rather than every one the owner has); a node-wire CA, per-job runner registrations (JIT configs), per-guest cache bearers, an optional TLS interception CA, and on cloud nodes AWS credentials that can create and destroy machines. The threat model is stated in the README: billet is not a sandbox for untrusted code, and a job can affect the host it runs on unless the backend is a real boundary and the network is its own. Everything here exists because a quiet mistake with one of those credentials is expensive and invisible.
+billet holds a GitHub App private key per organization target, and one for every repository target that does not share another's App with `app:` (so as few as one per account), that can mint tokens for a whole organization, or for the repositories an installation selects through `administration: write`, the only permission GitHub offers for registering a repository's runners and a far wider grant than the organization one (used for registration and nothing else, disclosed at creation, installed on the repositories billet serves rather than every one the owner has, and every token billet mints for a repository target narrowed to that one repository, #978); a node-wire CA, per-job runner registrations (JIT configs), per-guest cache bearers, an optional TLS interception CA, and on cloud nodes AWS credentials that can create and destroy machines. The threat model is stated in the README: billet is not a sandbox for untrusted code, and a job can affect the host it runs on unless the backend is a real boundary and the network is its own. Everything here exists because a quiet mistake with one of those credentials is expensive and invisible.
 
 Each invariant below is one line here and stated in full, with the incident or measurement behind it, in the reference file its group names. Read the reference before changing anything the invariant covers.
 
@@ -16,10 +16,12 @@ Each invariant below is one line here and stated in full, with the incident or m
 ### Privilege, trust and destruction: [references/privilege-and-trust.md](references/privilege-and-trust.md)
 
 - **A terminal in a job's VM is offered only on a trusted tier, and whatever passes through it is the guest's.**
+- **The SSH gateway admits the triggering user of the attempt a job ran in, with write access now, by a key their GitHub account lists, and carries that identity only in the proved key's Permissions (#744, ADR-038).**
 - **The server is unprivileged; the node is a root custodian.**
 - **Trust belongs to a pool, not to the assignment that scaled it up.**
 - **Untrusted work needs a real boundary and a network of its own, and each backend answers differently.**
 - **A guest's network policy is keyed by its interface and its own resolver socket, never by anything it wrote.**
+- **A workspace is reached only by a socket the node makes inside its namespace, to a preview port, and the host proves both refusals before the VMM starts (#510).**
 - **A guest reaches its storage network only by a mark its own rules set and the role's guard admits, and only a listed guest has one (#513).**
 - **A Bedrock role is assumed with an external id billet derives from the deployment and the owner, never one the caller chose (#513).**
 - **A registration proves who you are; only a command proves what you may do.**
@@ -46,6 +48,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **A flight-recorder snapshot is the service account's alone, and the recorder removes only names it writes.**
 - **An alert destination's address is a credential: the config names where to read it, and nothing billet writes quotes it or the destination's answer (#537).**
 - **A credential home's key and a model credential reach one guest's metadata and nowhere else, and only `Document` renders them (#513).**
+- **A repository token reaches one guest's metadata, one repository and an hour, and the guest's helper answers git for https://github.com alone (#512).**
 
 ### Cache credentials: [references/cache-credentials.md](references/cache-credentials.md)
 

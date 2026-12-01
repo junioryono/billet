@@ -246,9 +246,9 @@ func (s *Server) targetFor(t *config.Tier) (Target, bool) {
 		return Target{}, false
 	}
 
-	for _, target := range s.targets {
-		if target.Config.Name == t.Target {
-			return target, true
+	for i := range s.targets {
+		if s.targets[i].Config.Name == t.Target {
+			return s.targets[i], true
 		}
 	}
 

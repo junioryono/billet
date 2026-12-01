@@ -33,9 +33,12 @@
 #   4. Delete the `cache:` block. Docker guests cannot attach its block volumes,
 #      so it is refused on that provider rather than ignored.
 #   5. `image:` -> a Docker image that contains the GitHub runner, for example
-#      `ghcr.io/actions/actions-runner:latest`. The image name is passed
-#      straight to `docker run`, so `ubuntu-2404-x64@g1` below is a golden-image
-#      reference for Firecracker and is not pullable.
+#      `ghcr.io/actions/actions-runner:latest`, which is passed straight to
+#      `docker run`; or `ubuntu-2404-x64@verified` (with the tier's `arch:`),
+#      billet's guest image with the hosted runner's whole toolset, run as a
+#      container that `sudo billet images pull` makes on the node (ADR-037). Any
+#      other generation reference, such as `ubuntu-2404-x64@g1` below, is
+#      Firecracker's.
 #   6. Delete the `network:` block. Only a Firecracker guest's tap can carry an
 #      allowlist, and on Docker the job would run open, so it is refused.
 #
@@ -314,6 +317,22 @@ server:
   #   bedrock:
   #     region: us-west-2
 
+  # THE SSH GATEWAY: the user who triggered a job on a tier with debug.ssh reaches
+  # its VM with a key their GitHub account lists, `ssh -p 2222 <lease>@<address>`,
+  # which the job's log prints with the gateway's host key. A public listener on
+  # the controller, off unless set; nodes stay outbound-only. Who is let in is
+  # read from GitHub: the triggering user of the run attempt the job ran in, with
+  # write access to the repository now, never a fork's pull request. Open the
+  # port in the firewall. Absent host_key, one is made under identity_dir; name
+  # one file on every controller to keep it across a failover. See
+  # docs/operating/attaching.md and ADR-038.
+  #
+  # ssh_gateway:
+  #   listen: 0.0.0.0:2222
+  #   address: ci.example.com:2222
+  #   host_key: /etc/billet/ssh_host_ed25519_key
+  #   max_sessions: 32
+
   # Hard ceiling on what the allocator will hand out across every tier combined.
   # Capacity is escrowed before each scale-set listener advertises to GitHub, so
   # this is what stops concurrent tiers from collectively overcommitting the box.
@@ -394,7 +413,8 @@ server:
 #
 # This block is the target named `default`. A deployment serving several
 # organizations or repositories declares the rest under `targets:` below, each
-# with its own App, and every tier then names its target.
+# with its own App or, for a further repository of the same account, this
+# block's (`app: default`), and every tier then names its target.
 github:
   org: your-org
   # repository: your-account/your-repo
@@ -413,8 +433,20 @@ github:
   app_id: 0
   installation_id: 0
   private_key_path: /etc/billet/app-private-key.pem
+  # The target's workspaces App (ADR-017, #512): a SECOND App, with contents and
+  # pull requests write, that workspaces push their branch and open their pull
+  # request through, so the App above keeps no Contents permission. billet mints a
+  # workspace a token for its one repository, for an hour, and only after GitHub
+  # says the workspace's owner may write to it. `billet github-app create
+  # --workspaces --config <this file>` creates it and writes this block. File
+  # identity only, and not in backups yet (#991).
+  # workspaces_app:
+  #   app_id: 0
+  #   installation_id: 0
+  #   private_key_path: /etc/billet/workspaces-app-private-key.pem
 
-# Further targets, each an organization or a repository with its own App. One
+# Further targets, each an organization or a repository with its own App, or a
+# further repository served by the App another target holds for its owner. One
 # control plane, one fleet, one node-wire authority and one deployment identity
 # serve all of them; only the credential and the scale sets are per target.
 # Names are label-shaped and `default` is the github block above. Each tier
@@ -451,6 +483,14 @@ github:
 #     # one holding least per unit of weight buys first, so this one and a target
 #     # of weight 1 converge to 2:1. An idle target's weight claims nothing.
 #     weight: 2
+#   # A further repository of the same account, served by `personal`'s App:
+#   # one installation and one key, verified on each repository, and every
+#   # token billet mints for it reaches this repository alone. It writes no
+#   # app_id, installation_id or key of its own. `billet github-app create
+#   # --repository your-account/other --target other` writes it.
+#   - name: other
+#     repository: your-account/your-other-repo
+#     app: personal
 
 # Where `billet local backup` puts a copy that is NOT on the disk it protects.
 #
@@ -538,6 +578,10 @@ node:
   #
   # A node whose file has NO server section (the ordinary multi-machine case)
   # gets its identity from its certificate instead.
+  #
+  # The node holds node.lock in this directory for its whole life, so two node
+  # processes on one state_dir are refused whatever lock_dir or HOME each was
+  # started with.
   state_dir: /var/lib/billet/node
 
   # Where this host takes the deployment lock, which stops two processes managing
@@ -752,6 +796,18 @@ node:
     # unpinned rather than being refused.
     #
     # cpu_placement: spread
+
+    # THE RANGE A WORKSPACE'S VETH TAKES A /30 OF (ADR-017, #510): each workspace
+    # runs in a network namespace of its own with its golden's address, joined to
+    # the host by a veth named bw-<n>. A /18 or wider; no default, because any
+    # range a default named might be yours or an overlay this host is reached on.
+    # Absent, this node runs no workspace. One that overlaps an address on this
+    # host refuses the node, and so does a device named bw-* that is not one of
+    # billet's veths. A route that takes the range from the veths refuses each
+    # workspace; whatever its list names, a workspace never reaches a private,
+    # shared or link-local range.
+    #
+    # workspace_network: 10.231.0.0/18
 
     # ROOT DISKS ON A DRIVE OF THEIR OWN (ADR-033). Absent, each guest's root disk
     # is an RBD clone in the cache pool, as before. Present, it is a thin volume on
@@ -1435,6 +1491,7 @@ tiers:
     # debug:
     #   attach: true                   # `billet jobs attach`; a trusted Linux Firecracker tier only
     #   hold_on_failure: 5m            # keep a failed job's VM for this long, at most 1h
+    #   ssh: true                      # its triggering user over server.ssh_gateway, with their GitHub key
 
   - label: billet-8vcpu-ubuntu-2404
     provider: firecracker

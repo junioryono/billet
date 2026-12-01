@@ -209,6 +209,7 @@ func nodePaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need {
 
 	needs = append(needs,
 		nodeLockNeed(cfg),
+		nodeStateLockNeed(cfg),
 		unitpath.Need{Path: filepath.Dir(NodeRegistrationRecordPath("linux")), Access: unitpath.Write,
 			Why: "where the node publishes its registration record"})
 
@@ -218,6 +219,27 @@ func nodePaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need {
 	}
 
 	return unitpath.Unique(needs)
+}
+
+// nodeStateLockNeed is the node's own lock on its state directory (#982), which any two
+// node processes sharing the directory collide in whatever lock directory each was
+// given. A node already holding it is the running node, so the lock is reported as held
+// rather than refused.
+func nodeStateLockNeed(cfg *config.Config) unitpath.Need {
+	return unitpath.Need{Path: state.NodeStateLockPath(cfg.Node.StateDir), Access: unitpath.Lock,
+		Why: "the node's own lock on its state directory, which keeps two node processes off one directory",
+		Take: func(context.Context) (func() error, error) {
+			lock, err := state.LockNodeStateDir(cfg.Node.StateDir)
+			if errors.Is(err, state.ErrNodeStateLocked) {
+				return unitpath.NothingHeld, nil
+			}
+
+			if err != nil {
+				return nil, err
+			}
+
+			return nil, lock.Release()
+		}}
 }
 
 // nodeLockNeed is the host-wide lock on the node's identity, where
@@ -237,8 +259,10 @@ func nodeLockNeed(cfg *config.Config) unitpath.Need {
 				return nil, fmt.Errorf("the node would not load its certificate bundle: %w", err)
 			}
 
+			// THE CLAIM TAKES THE STATE DIRECTORY'S LOCK FIRST, so a running node is
+			// found holding either.
 			_, lock, err := app.ClaimNodeDeployment(cfg, bundle)
-			if errors.Is(err, state.ErrDeploymentLocked) {
+			if errors.Is(err, state.ErrDeploymentLocked) || errors.Is(err, state.ErrNodeStateLocked) {
 				return unitpath.NothingHeld, nil
 			}
 
@@ -293,6 +317,13 @@ func serverPaths(_ cli.Env, cfg *config.Config, cfgPath string) []unitpath.Need 
 	}
 
 	dir := cfg.Server.IdentityDir
+
+	// THE SSH GATEWAY'S HOST KEY WHERE THE CONFIG NAMES ONE (#744); the one made when it
+	// names none is under the identity directory, which is written below.
+	if g := cfg.Server.SSHGateway; g != nil && g.HostKey != "" {
+		needs = append(needs, unitpath.Need{Path: g.HostKey, Access: unitpath.Read,
+			Why: "the SSH gateway's host key"})
+	}
 
 	return append(append(needs,
 		unitpath.Need{Path: retirement.GlobalLockPath(), Access: unitpath.Lock, Admits: true,
@@ -365,13 +396,25 @@ func edgePaths(cfg *config.Config) []unitpath.Need {
 
 // configPaths is what the server and the backup both read: the configuration
 // and the App keys.
+//
+// NOT A WORKSPACES APP'S KEY: the backup never reads one, and the server reads it
+// per proof rather than at startup, so its absence (a restored host's state, #991)
+// refuses workspaces and must not read as a sandbox that cannot start. So `local
+// unit-paths` does not prove the sandbox can read it either: the server reads it
+// under the same read-only /etc/billet as the runner keys, and `billet check` reads
+// it as the service account.
 func configPaths(cfg *config.Config, cfgPath string) []unitpath.Need {
 	keys := app.KeyFilePaths(cfg)
+	workspaces := app.WorkspacesKeyFilePaths(cfg)
 
 	needs := make([]unitpath.Need, 0, 1+len(keys))
 	needs = append(needs, unitpath.Need{Path: cfgPath, Access: unitpath.Read, Why: "the configuration"})
 
 	for _, key := range keys {
+		if slices.Contains(workspaces, key) {
+			continue
+		}
+
 		needs = append(needs, unitpath.Need{Path: key, Access: unitpath.Read, Why: "a private key this service reads"})
 	}
 

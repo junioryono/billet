@@ -415,11 +415,17 @@ func (r *fakeResolver) names() []string {
 	return slices.Clone(r.asked)
 }
 
+// loopbackUpstream is a fake resolver's port on loopback, where the tests' forwarders bind.
+func loopbackUpstream(port uint16) netip.AddrPort {
+	return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
+}
+
 // servedForwarder is a forwarder on real sockets, in front of r.
 func servedForwarder(t *testing.T, r *fakeResolver, p *Policy, j *journal) *forwarder {
 	t.Helper()
 
-	f, err := newForwarder(p, newRecorder(p.Listed(), false), netip.MustParsePrefix("127.0.0.1/8"), r.port, slog.Default(),
+	f, err := newForwarder(p, newRecorder(p.Listed(), false), netip.MustParsePrefix("127.0.0.1/8"),
+		loopbackUpstream(r.port), slog.Default(),
 		func(_ context.Context, addrs []netip.Addr) error {
 			j.add("admit %v", addrs)
 
@@ -547,7 +553,7 @@ func TestAQueryFromOutsideTheSubnetIsNotAnswered(t *testing.T) {
 	r := startResolver(t)
 
 	outsideOf := func(clients string) *forwarder {
-		f, err := newForwarder(Observe(), newRecorder(false, false), netip.MustParsePrefix("127.0.0.1/8"), r.port,
+		f, err := newForwarder(Observe(), newRecorder(false, false), netip.MustParsePrefix("127.0.0.1/8"), loopbackUpstream(r.port),
 			slog.Default(), func(context.Context, []netip.Addr) error { return nil })
 		if err != nil {
 			t.Fatal(err)
@@ -723,7 +729,7 @@ func TestStoppingAResolverEndsAQuestionInFlight(t *testing.T) {
 				}
 			}()
 
-			f, err := newForwarder(Observe(), newRecorder(false, false), netip.MustParsePrefix("127.0.0.1/8"), port,
+			f, err := newForwarder(Observe(), newRecorder(false, false), netip.MustParsePrefix("127.0.0.1/8"), loopbackUpstream(port),
 				slog.Default(), nil)
 			if err != nil {
 				t.Fatal(err)

@@ -58,6 +58,30 @@ func GetInstallation(ctx context.Context, client *http.Client, appID int64, priv
 	return getInstallationAt(ctx, client, apiBase, appID, privateKeyPEM, target)
 }
 
+// GetInstallationAt is GetInstallation against the API at base, for a caller that
+// honours a configured base; empty means the real GitHub.
+func GetInstallationAt(ctx context.Context, client *http.Client, base string, appID int64, privateKeyPEM []byte,
+	target Target,
+) (*Installation, error) {
+	if base == "" {
+		base = apiBase
+	}
+
+	return getInstallationAt(ctx, client, base, appID, privateKeyPEM, target)
+}
+
+// WaitForInstallationAt is WaitForInstallation against the API at base; empty
+// means the real GitHub.
+func WaitForInstallationAt(ctx context.Context, client *http.Client, base string, appID int64,
+	privateKeyPEM []byte, target Target, every time.Duration,
+) (*Installation, error) {
+	if base == "" {
+		base = apiBase
+	}
+
+	return waitForInstallationAt(ctx, client, base, appID, privateKeyPEM, target, every)
+}
+
 // getInstallationAt is GetInstallation with an injectable base URL, so the
 // onboarding flow can be tested end to end without reaching GitHub.
 func getInstallationAt(ctx context.Context, client *http.Client, base string, appID int64, privateKeyPEM []byte, target Target) (*Installation, error) {
@@ -76,15 +100,18 @@ func getInstallationAt(ctx context.Context, client *http.Client, base string, ap
 	setAPIHeaders(req)
 	req.Header.Set("Authorization", "Bearer "+jwt)
 
+	// A TRANSPORT OR READ ERROR IS DESCRIBED BY ITS CLASS, never its text, which can
+	// carry what the server sent (a trailer, a redirect's Location) and so the JWT;
+	// the cause is kept beneath for classification.
 	resp, err := doWithTimeout(client, req)
 	if err != nil {
-		return nil, fmt.Errorf("github: get installation for %s: %w", target, err)
+		return nil, fmt.Errorf("github: get installation for %s: %w", target, withoutBearerText(err, jwt))
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errInstallationRead, err)
+		return nil, fmt.Errorf("%w: %w", errInstallationRead, withoutBearerText(err, jwt))
 	}
 
 	switch resp.StatusCode {
@@ -94,7 +121,17 @@ func getInstallationAt(ctx context.Context, client *http.Client, base string, ap
 		// the caller polls through rather than treating as an error.
 		return nil, ErrNotInstalled
 	default:
-		return nil, fmt.Errorf("github: get installation for %s: %w", target, apiError(resp.StatusCode, body))
+		// THE JWT IS SCRUBBED FROM GITHUB'S MESSAGE: an answer can echo what the
+		// request carried, and this error reaches an operator's terminal.
+		return nil, fmt.Errorf("github: get installation for %s: %w", target,
+			apiErrorWithout(resp.StatusCode, body, jwt))
+	}
+
+	// AN ANSWER THAT CARRIES THE JWT IS NOT READ: a field of it decoded into a time or
+	// a permission would put the credential in the error or the diagnostic.
+	if carries(body, jwt) {
+		return nil, fmt.Errorf("%w: the answer carried the App's JWT, or could not be checked for it",
+			errInstallationShape)
 	}
 
 	var inst Installation
@@ -277,6 +314,90 @@ func verifyAppAt(
 	ctx context.Context, client *http.Client, base string,
 	appID int64, privateKeyPEM []byte, target Target, installationID int64, actions ActionsAccess,
 ) (*Installation, error) {
+	inst, err := installedAt(ctx, client, base, appID, privateKeyPEM, target, installationID)
+	if err != nil {
+		return nil, err
+	}
+
+	if problems := inst.PermissionMismatches(target.Scope(), actions); len(problems) > 0 {
+		// THE OWNER'S KIND COMES FROM THE ANSWER. The installation names the
+		// account it is on, so the review page is the right one for a user's
+		// repository as well as an organization's.
+		return nil, fmt.Errorf("github: the installation's permissions differ from what billet "+
+			"requested; every mismatch matters — a missing one breaks runner registration "+
+			"later, an extra one falsifies billet's credential-isolation claim. Review them "+
+			"at %s:\n  %s",
+			SettingsURL(target.Owner, OwnerType(inst.Account.Type)), strings.Join(problems, "\n  "))
+	}
+
+	return inst, nil
+}
+
+// WorkspacesPermissionMismatches reports every way the installation's permissions
+// differ from the workspaces set, in both directions and exactly: a workspaces App
+// holding anything else, `actions` included, holds more than any workspace needs.
+func (i *Installation) WorkspacesPermissionMismatches() []string {
+	var problems []string
+
+	want := workspacesPermissionSet()
+
+	for name, level := range want {
+		got, ok := i.Permissions[name]
+
+		switch {
+		case !ok:
+			problems = append(problems, fmt.Sprintf("%s: want %s, not granted", name, level))
+		case got != level:
+			problems = append(problems, fmt.Sprintf("%s: want %s, granted %s", name, level, got))
+		}
+	}
+
+	for name, got := range i.Permissions {
+		if _, expected := want[name]; !expected {
+			problems = append(problems, fmt.Sprintf("%s: granted %s, but a workspaces App never needs it", name, got))
+		}
+	}
+
+	sort.Strings(problems)
+
+	return problems
+}
+
+// VerifyWorkspacesAppAt proves a target's workspaces App LIVE, the way VerifyAppAt
+// proves its runner App (#512): the key signs a JWT GitHub accepts, the App is
+// installed on the target's owner and not suspended, the installation is the one
+// the config names, and its permissions are exactly the workspaces set. A failure
+// that says nothing about the App wraps ErrAppUnverifiable. An empty base means the
+// real GitHub.
+func VerifyWorkspacesAppAt(ctx context.Context, client *http.Client, base string, appID int64,
+	privateKeyPEM []byte, target Target, installationID int64,
+) (*Installation, error) {
+	if base == "" {
+		base = apiBase
+	}
+
+	inst, err := installedAt(ctx, client, base, appID, privateKeyPEM, target, installationID)
+	if err != nil {
+		return nil, err
+	}
+
+	if problems := inst.WorkspacesPermissionMismatches(); len(problems) > 0 {
+		return nil, fmt.Errorf("github: the workspaces App's installation holds other permissions than a "+
+			"workspace needs; every mismatch matters — a missing one refuses every workspace token, an "+
+			"extra one is a grant no workspace uses. Review them at %s:\n  %s",
+			SettingsURL(target.Owner, OwnerType(inst.Account.Type)), strings.Join(problems, "\n  "))
+	}
+
+	return inst, nil
+}
+
+// installedAt is what both Apps' verifications prove before their permissions: the
+// installation answers, is not suspended, and is the one the config names. Its
+// failures are classified once, so could-not-tell stays could-not-tell for both.
+func installedAt(
+	ctx context.Context, client *http.Client, base string,
+	appID int64, privateKeyPEM []byte, target Target, installationID int64,
+) (*Installation, error) {
 	inst, err := getInstallationAt(ctx, client, base, appID, privateKeyPEM, target)
 	if err != nil {
 		// The CALLER cancelled: not a verdict and not "GitHub unreachable" — an
@@ -344,17 +465,6 @@ func verifyAppAt(
 		return nil, fmt.Errorf("github: the App is installed on %q as installation %d, but the "+
 			"config says installation_id %d — update the config to %d (or re-run "+
 			"`billet github-app create`, which fills it in)", target, inst.ID, installationID, inst.ID)
-	}
-
-	if problems := inst.PermissionMismatches(target.Scope(), actions); len(problems) > 0 {
-		// THE OWNER'S KIND COMES FROM THE ANSWER. The installation names the
-		// account it is on, so the review page is the right one for a user's
-		// repository as well as an organization's.
-		return nil, fmt.Errorf("github: the installation's permissions differ from what billet "+
-			"requested; every mismatch matters — a missing one breaks runner registration "+
-			"later, an extra one falsifies billet's credential-isolation claim. Review them "+
-			"at %s:\n  %s",
-			SettingsURL(target.Owner, OwnerType(inst.Account.Type)), strings.Join(problems, "\n  "))
 	}
 
 	return inst, nil

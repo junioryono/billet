@@ -35,6 +35,7 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **The forbidigo bans and why.**
 - **Exclusions are anchored with `(^|/)`, and that was measured.**
 - **One gRPC server, in one package.**
+- **One SSH server, in one package (#744, ADR-038).**
 
 ### billet's own analyzers: [references/analyzers.md](references/analyzers.md)
 

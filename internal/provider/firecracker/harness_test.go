@@ -735,6 +735,8 @@ type harness struct {
 	// fake VMM — the same ordering the real thing has.
 	onJailer func(id string)
 	refuse   func(bin string, args []string) error
+	// answer is what a command other than the jailer prints, when a test says.
+	answer func(bin string, args []string) []byte
 	// jailerErr makes the jailer fail.
 	jailerErr error
 	// chowned is every path billet asked to chown, in order.
@@ -1115,13 +1117,19 @@ flags		: avx2 avx sse2 sse pse de vme fpu
 `
 
 // record is the runner seam: it captures the argv and, for the jailer, lets the
-// test decide what the VMM does next.
-func (h *harness) record(_ context.Context, bin string, args []string) ([]byte, error) {
+// test decide what the VMM does next. A command on a context already done is not run, as
+// exec.CommandContext starts none.
+func (h *harness) record(ctx context.Context, bin string, args []string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	h.mu.Lock()
 	h.runs = append(h.runs, recordedRun{bin: bin, args: append([]string(nil), args...)})
 	jailer := h.onJailer
 	err := h.jailerErr
 	refuse := h.refuse
+	answer := h.answer
 	h.mu.Unlock()
 
 	// A SEAM FOR "THE HOST SAID NO". Several teardown properties are only about what
@@ -1155,6 +1163,12 @@ func (h *harness) record(_ context.Context, bin string, args []string) ([]byte, 
 		if jailer != nil {
 			jailer(idOf(args))
 		}
+
+		return nil, nil
+	}
+
+	if answer != nil {
+		return answer(bin, args), nil
 	}
 
 	return nil, nil

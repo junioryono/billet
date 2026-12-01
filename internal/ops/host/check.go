@@ -175,7 +175,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	// has reported: check is the command an operator reaches for when something
 	// is wrong, and a stale installation_id must not hide the local diagnostics.
 	// The node's cache verdict is deferred the same way and for the same reason.
-	var githubFailure, cacheFailure error
+	var githubFailure, cacheFailure, workspacesFailure error
 
 	// EVERY TARGET, EACH ON ITS OWN LINES. A deployment serving several owners
 	// holds one App per owner, and a check that verified one and reported "the
@@ -232,7 +232,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			fmt.Fprintf(env.Stdout, "github   (verification skipped during maintenance)\n")
 		default:
 			inst, err := github.VerifyAppAt(ctx, nil, app.GitHubAPIBase, target.AppID, key,
-				app.GitHubTargetOf(target), target.InstallationID, app.ActionsAccessOf(cfg, target.Name))
+				app.GitHubTargetOf(target), target.InstallationID, app.InstallationActionsAccessOf(cfg, target.Name))
 			switch {
 			case errors.Is(err, github.ErrAppUnverifiable):
 				verdict = githubUnverifiable
@@ -253,6 +253,14 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		// THE WORST VERDICT WINS across targets: a deployment is verified only
 		// when every credential it holds is.
 		report.github = worseGitHubVerdict(report.github, verdict)
+
+		// THE TARGET'S WORKSPACES APP, if it has one: a verdict fails the check as
+		// the runner App's does, and could-not-tell and a missing key are said.
+		// KEPT APART, so a runner-group check further down that reports only the first
+		// GitHub failure still reports its own.
+		if err := checkWorkspacesApp(ctx, env, cfg, target, skipNetworkProbes); err != nil {
+			workspacesFailure = errors.Join(workspacesFailure, err)
+		}
 	}
 
 	// The live hosts each tier's shape fits, read with the fleet below, and how
@@ -407,6 +415,10 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 		}
 
 		reportUnverifiedTartTiers(env, cfg)
+
+		// A VERIFIED DOCKER IMAGE IS SAID, not refused (ADR-037): placement passes over
+		// an older Docker host, and nothing on one reads the file's image as a name.
+		reportDockerVerifiedOlderHosts(env, cfg, hostWires)
 
 		// AN AMI'S ARCHITECTURE IS READ WHERE THE AWS CREDENTIALS ARE. A control
 		// plane whose file names no EC2 node cannot resolve its tiers' AMIs, so it
@@ -578,6 +590,12 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 			if !skipNetworkProbes {
 				opsimages.ReportChannelImage(ctx, env, cfg)
 			}
+		}
+
+		// A DOCKER TIER RUNNING BILLET'S IMAGE resolves it from this node's record
+		// (ADR-037). REPORTED: a tier with nothing to run refuses its own launches.
+		if cfg.Node.Provider == config.ProviderDocker {
+			opsimages.ReportDockerImages(ctx, env, cfg)
 		}
 
 		if cfg.Node.Provider == config.ProviderTart {
@@ -823,7 +841,7 @@ func runCheck(ctx context.Context, env cli.Env, opts checkOptions) (checkReport,
 	// broken App — or with a cache store nothing can reach — is still a failed
 	// check. JOINED rather than ordered, because neither of them is the other's
 	// consequence and an operator with both has both to fix.
-	return report, errors.Join(githubFailure, cacheFailure, dockerFailure)
+	return report, errors.Join(githubFailure, workspacesFailure, cacheFailure, dockerFailure)
 }
 
 // checkTierRunnerGroup reaches the verdict the server reaches at startup for a
