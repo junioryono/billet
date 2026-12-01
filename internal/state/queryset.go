@@ -314,6 +314,18 @@ type ReadOps interface {
 	// Sealing (migration 90).
 	CountDataKeysUnder(ctx context.Context, keyID string) (int64, error)
 	CountDataKeysByKey(ctx context.Context) ([]ledgerdb.CountDataKeysByKeyRow, error)
+	// Workspace secrets (migration 94, #1008).
+	FindWorkspaceSecret(ctx context.Context, arg ledgerdb.FindWorkspaceSecretParams) (string, error)
+	ListWorkspaceSecretEvents(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSecretEventsParams) ([]ledgerdb.WorkspaceSecretEvent, error)
+	ListWorkspaceSecretRepositories(ctx context.Context,
+		secretID string) ([]ledgerdb.ListWorkspaceSecretRepositoriesRow, error)
+	ListWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ListWorkspaceSecretsParams) ([]ledgerdb.ListWorkspaceSecretsRow, error)
+	ReadWorkspaceSecret(ctx context.Context, id string) (ledgerdb.ReadWorkspaceSecretRow, error)
+	ResolveWorkspaceSecrets(ctx context.Context, workspaceID string) ([]ledgerdb.ResolveWorkspaceSecretsRow, error)
+	ReadSealedWorkspaceSecrets(ctx context.Context,
+		arg ledgerdb.ReadSealedWorkspaceSecretsParams) ([]ledgerdb.ReadSealedWorkspaceSecretsRow, error)
 	CurrentSealingKey(ctx context.Context) (ledgerdb.CurrentSealingKeyRow, error)
 	ListSealingDataKeys(ctx context.Context) ([]ledgerdb.ListSealingDataKeysRow, error)
 	ListSealingEvents(ctx context.Context, maxRows int64) ([]ledgerdb.SealingEvent, error)
@@ -562,6 +574,14 @@ type WriteOps interface {
 	// Sealing (migration 90).
 	InsertSealingDataKey(ctx context.Context, arg ledgerdb.InsertSealingDataKeyParams) error
 	InsertSealingEvent(ctx context.Context, arg ledgerdb.InsertSealingEventParams) error
+	// Workspace secrets (migration 94, #1008).
+	DeleteWorkspaceSecretRepositories(ctx context.Context, secretID string) error
+	InsertWorkspaceSecret(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretParams) error
+	InsertWorkspaceSecretEvent(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretEventParams) error
+	InsertWorkspaceSecretRepositories(ctx context.Context, arg ledgerdb.InsertWorkspaceSecretRepositoriesParams) error
+	RemoveWorkspaceSecret(ctx context.Context, arg ledgerdb.RemoveWorkspaceSecretParams) (int64, error)
+	SetWorkspaceSecretPolicy(ctx context.Context, arg ledgerdb.SetWorkspaceSecretPolicyParams) (int64, error)
+	SetWorkspaceSecretValue(ctx context.Context, arg ledgerdb.SetWorkspaceSecretValueParams) (int64, error)
 	InsertSealingKey(ctx context.Context, arg ledgerdb.InsertSealingKeyParams) error
 	RewrapSealingDataKey(ctx context.Context, arg ledgerdb.RewrapSealingDataKeyParams) (int64, error)
 	SetSealingKeyState(ctx context.Context, arg ledgerdb.SetSealingKeyStateParams) (int64, error)

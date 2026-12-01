@@ -402,6 +402,21 @@ type WorkspaceGeneration struct {
 	Detail        string
 }
 
+type WorkspaceSecretEvent struct {
+	ID          string
+	At          string
+	Kind        string
+	ScopeKind   string
+	ScopeID     string
+	SecretID    string
+	TargetKind  string
+	Name        string
+	Actor       string
+	WorkspaceID string
+	ComputeID   string
+	Detail      string
+}
+
 type WorkspaceView struct {
 	ID           string
 	WorkspaceID  string
