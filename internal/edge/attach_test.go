@@ -32,12 +32,15 @@ type fakeAttach struct {
 	// runs as a recheck is asked.
 	endAtOpen bool
 	onRecheck func()
-	opened    int
-	ended     int
-	aborted   int
-	guest     net.Conn
-	life      context.Context
-	move      context.CancelFunc
+	// lostAfterExit, when set, opens a terminal whose relay refuses the client's input as
+	// lost before it gives up the guest's Exit it already holds.
+	lostAfterExit bool
+	opened        int
+	ended         int
+	aborted       int
+	guest         net.Conn
+	life          context.Context
+	move          context.CancelFunc
 }
 
 func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment, *api.Refusal) {
@@ -49,6 +52,12 @@ func (f *fakeAttach) Open(context.Context, *webauth.Grant, string) (*Attachment,
 	}
 
 	f.opened++
+
+	if f.lostAfterExit {
+		lost := &lostAfterExit{failed: make(chan struct{})}
+
+		return &Attachment{Stream: lost, Life: context.Background(), End: func() {}, Abort: func() { _ = lost.Close() }}, nil
+	}
 
 	near, far := net.Pipe()
 	f.guest = far
@@ -163,7 +172,12 @@ func (ar *attachRig) dial(edit func(http.Header)) (*websocket.Stream, *http.Resp
 		edit(header)
 	}
 
-	return websocket.Dial(ar.t.Context(), "ws"+strings.TrimPrefix(ar.server.URL, "http")+"/api/v1/workspaces/"+
+	// A DEADLINE OF ITS OWN, so a handler that waits on a source the test holds fails
+	// here rather than holding the test until its cleanup lets the source go.
+	ctx, cancel := context.WithTimeout(ar.t.Context(), 30*time.Second)
+	ar.t.Cleanup(cancel)
+
+	return websocket.Dial(ctx, "ws"+strings.TrimPrefix(ar.server.URL, "http")+"/api/v1/workspaces/"+
 		aWorkspace+"/attach", AttachProtocol, header, ar.server.Client())
 }
 
@@ -697,5 +711,98 @@ func TestAPersonsTerminalsAreCountedByTheirID(t *testing.T) {
 
 	if _, ok := s.takeAttach(grant("renamed-again")); ok {
 		t.Error("a renamed person held more terminals than they may")
+	}
+}
+
+// lostAfterExit is a relay that ended after the guest's Exit reached it: the client's next
+// input is refused as lost, and only then is the Exit read.
+type lostAfterExit struct {
+	failed chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	exit   *bytes.Reader
+}
+
+func (l *lostAfterExit) fail() { l.once.Do(func() { close(l.failed) }) }
+
+func (l *lostAfterExit) Write([]byte) (int, error) {
+	l.fail()
+
+	return 0, errors.New("the relay was reset as lost")
+}
+
+func (l *lostAfterExit) Read(p []byte) (int, error) {
+	<-l.failed
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if l.exit == nil {
+		var exit bytes.Buffer
+		if err := relay.WriteFrame(&exit, relay.KindExit, []byte{0, 0, 0, 7}); err != nil {
+			return 0, err
+		}
+
+		l.exit = bytes.NewReader(exit.Bytes())
+	}
+
+	if l.exit.Len() == 0 {
+		return 0, errors.New("the relay was reset as lost")
+	}
+
+	return l.exit.Read(p)
+}
+
+func (l *lostAfterExit) Close() error {
+	l.fail()
+
+	return nil
+}
+
+// A SHELL'S EXIT HELD WHEN THE RELAY ENDED IS STILL DELIVERED, and the stream closed as an
+// exit: the client's input seeing the relay's end first does not make it a relay lost.
+func TestAnExitHeldWhenTheRelayEndsIsDelivered(t *testing.T) {
+	t.Parallel()
+
+	ar := newAttachRig(t, 5*time.Minute)
+	ar.source.lostAfterExit = true
+
+	stream, _, err := ar.dial(nil) //nolint:bodyclose // an upgrade's body is the connection, which the stream's Close ends
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	if err := relay.WriteFrame(stream, relay.KindData, []byte("ls\n")); err != nil {
+		t.Fatalf("the client's input: %v", err)
+	}
+
+	ended := make(chan error, 1)
+	exited := make(chan bool, 1)
+
+	go func() {
+		saw := false
+
+		for {
+			f, err := relay.ReadFrame(stream)
+			if err != nil {
+				exited <- saw
+				ended <- err
+
+				return
+			}
+
+			saw = saw || f.Kind == relay.KindExit
+		}
+	}()
+
+	select {
+	case saw := <-exited:
+		if err := <-ended; !saw || !errors.Is(err, io.EOF) {
+			t.Errorf("the client read an exit %t and an end %v (close %d), want the exit and a clean end", saw, err,
+				websocket.CloseCode(err))
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the stream never ended")
 	}
 }

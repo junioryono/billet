@@ -1172,6 +1172,9 @@ type Stream struct {
 	cancelHandler context.CancelFunc
 	// peerGone is closed when the peer closes the whole stream normally.
 	peerGone chan struct{}
+	// ended is closed when the stream ends, whatever ended it, waking a writer still
+	// waiting for its turn on the connection.
+	ended chan struct{}
 	// established is an accepted stream whose join has begun.
 	established bool
 	// pendingGrant is credit read and not yet granted back, and grantQueued whether a
@@ -1182,7 +1185,7 @@ type Stream struct {
 
 func newStream(s *Session, id uint32) *Stream {
 	st := &Stream{s: s, id: id, answer: make(chan error, 1), sendLock: make(chan struct{}, 1),
-		sendWindow: Window, recvWindow: Window, peerGone: make(chan struct{})}
+		sendWindow: Window, recvWindow: Window, peerGone: make(chan struct{}), ended: make(chan struct{})}
 	st.cond = sync.NewCond(&st.mu)
 
 	return st
@@ -1286,6 +1289,7 @@ func (st *Stream) end(err error) {
 	st.mu.Lock()
 	if st.err == nil {
 		st.err = err
+		close(st.ended)
 
 		if errors.Is(err, io.EOF) {
 			close(st.peerGone)
@@ -1425,25 +1429,55 @@ func (st *Stream) Write(p []byte) (int, error) {
 // send writes one of this stream's frames in its turn, refusing data once this side has
 // said it sends nothing more.
 func (st *Stream) send(kind byte, payload []byte) error {
+	if kind != typeData {
+		select {
+		case st.sendLock <- struct{}{}:
+		case <-st.s.done:
+			return st.s.Err()
+		}
+		defer func() { <-st.sendLock }()
+
+		return st.s.writeFrame(kind, st.id, payload)
+	}
+
+	// DATA WAITS FOR ITS TURN ONLY WHILE ITS STREAM STANDS: a stream that ends while its
+	// data waits, for this stream's turn or the connection's, sends nothing after its end.
 	select {
 	case st.sendLock <- struct{}{}:
 	case <-st.s.done:
 		return st.s.Err()
+	case <-st.ended:
+		return st.endedErr()
 	}
 	defer func() { <-st.sendLock }()
 
-	if kind != typeData {
-		return st.s.writeFrame(kind, st.id, payload)
+	if err := st.endedErr(); err != nil {
+		return err
 	}
 
-	// ASKED AGAIN ONCE THE CONNECTION IS THIS FRAME'S, before its first byte: a stream
-	// reset while its data waited behind another stream's sends nothing after its reset.
-	return st.s.writeFrameThen(nil, kind, st.id, payload, func() error {
-		st.mu.Lock()
-		defer st.mu.Unlock()
+	// ASKED AGAIN ONCE THE CONNECTION IS THIS FRAME'S, before its first byte. Only the
+	// stream's end refuses it here: a half-close this side began waits behind data it
+	// had already admitted.
+	err := st.s.writeFrameThen(st.ended, kind, st.id, payload, st.endedErr)
+	if errors.Is(err, context.Canceled) {
+		if ended := st.endedErr(); ended != nil {
+			return ended
+		}
+	}
 
-		return st.writeErr()
-	})
+	return err
+}
+
+// endedErr is writeErr once the whole stream has ended, and nil before.
+func (st *Stream) endedErr() error {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.err == nil {
+		return nil
+	}
+
+	return st.writeErr()
 }
 
 func (st *Stream) writeErr() error {
