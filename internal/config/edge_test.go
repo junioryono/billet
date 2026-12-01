@@ -459,3 +459,64 @@ func TestEdgeTokensAreBoundedAndNeedGitHubSignIn(t *testing.T) {
 		t.Errorf("tokens without GitHub sign-in: %v", err)
 	}
 }
+
+// APPLICATIONS' QUOTAS TAKE THE BUILT-IN VALUES WHERE NONE IS WRITTEN, and a
+// written one is held below zero, past billet's bound and past its own ceiling,
+// each in both directions. An edge that names no applications has none.
+func TestEdgeApplicationsQuotasAreBounded(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(writeConfig(t, edgeYAML(goodEdge)))
+	if err != nil || cfg.Server.Edge.Applications != nil {
+		t.Fatalf("an edge that names no applications has %+v, %v", cfg.Server.Edge.Applications, err)
+	}
+	var none *EdgeApplicationsConfig
+	if none.EffectiveDefaults() != DefaultApplicationQuotas || none.EffectiveCeilings() != DefaultApplicationCeilings {
+		t.Error("no block does not take the built-in quotas")
+	}
+
+	cfg, err = Load(writeConfig(t, edgeYAML(goodEdge+"applications: {}\n")))
+	if err != nil || cfg.Server.Edge.Applications == nil {
+		t.Fatalf("an empty applications block read as %+v, %v; want one that turns keys on", cfg.Server.Edge.Applications, err)
+	}
+	if cfg.Server.Edge.Applications.EffectiveDefaults() != DefaultApplicationQuotas ||
+		cfg.Server.Edge.Applications.EffectiveCeilings() != DefaultApplicationCeilings {
+		t.Fatalf("an empty applications block: %+v, %v", cfg.Server.Edge.Applications, err)
+	}
+
+	cfg, err = Load(writeConfig(t, edgeYAML(goodEdge+
+		"applications:\n  defaults:\n    concurrent_sessions: 20\n  ceilings:\n    concurrent_sessions: 20\n")))
+	if err != nil {
+		t.Fatalf("a default at its ceiling: %v", err)
+	}
+	a := cfg.Server.Edge.Applications
+	if d := a.EffectiveDefaults(); d.ConcurrentSessions != 20 || d.Contexts != DefaultApplicationQuotas.Contexts {
+		t.Errorf("defaults read as %+v", d)
+	}
+	if c := a.EffectiveCeilings(); c.ConcurrentSessions != 20 || c.SessionsPerMinute != 600 {
+		t.Errorf("ceilings read as %+v", c)
+	}
+
+	if _, err := Load(writeConfig(t, edgeYAML(goodEdge+
+		"applications:\n  ceilings:\n    contexts: 10000000\n    sessions_per_minute: 60000\n"))); err != nil {
+		t.Errorf("ceilings at billet's bound: %v", err)
+	}
+
+	for _, tc := range []struct{ name, block, want string }{
+		{"a negative default", "applications:\n  defaults:\n    contexts: -1\n",
+			"defaults.contexts is -1; it must be positive"},
+		{"a negative ceiling", "applications:\n  ceilings:\n    sessions_per_minute: -5\n",
+			"ceilings.sessions_per_minute is -5"},
+		{"a ceiling past billet's bound", "applications:\n  ceilings:\n    concurrent_sessions: 100001\n",
+			"ceilings.concurrent_sessions is 100001; it may be at most 100000"},
+		{"a default past its written ceiling", "applications:\n  ceilings:\n    concurrent_sessions: 4\n",
+			"defaults.concurrent_sessions is 5, past its ceiling of 4"},
+		{"a default past the built-in ceiling", "applications:\n  defaults:\n    sessions_per_minute: 601\n",
+			"defaults.sessions_per_minute is 601, past its ceiling of 600"},
+	} {
+		_, err := Load(writeConfig(t, edgeYAML(goodEdge+tc.block)))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v; want one saying %q", tc.name, err, tc.want)
+		}
+	}
+}

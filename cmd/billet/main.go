@@ -87,6 +87,9 @@ func commands(lc *cli.Lifecycle) []cli.Command {
 			Run: fleetops.Alerts},
 		{Name: "sessions", Summary: "show who is signed in at the edge, or revoke a session",
 			Run: fleetops.Sessions},
+		{Name: "applications", Summary: "register the programs that call the API, make and revoke their keys, " +
+			"and set their quotas",
+			Run: fleetops.Applications},
 		{Name: "cache", Summary: "manage transparent Actions caching and install its conformance gate",
 			Run: cache.Run},
 		{Name: "check", Summary: "validate the config and state directory, then exit",

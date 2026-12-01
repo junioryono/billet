@@ -54,6 +54,75 @@ type EdgeConfig struct {
 	// line, or an MCP client), which then holds bearer tokens billet minted that act
 	// on that person's own workspaces. Absent, none of its routes exist.
 	Tokens *EdgeTokensConfig `yaml:"tokens,omitempty"`
+	// Applications turns on applications' keys at the edge (#1025, ADR-044): a
+	// program an operator registered with `billet applications` presents a key of
+	// its own as a bearer token. Absent, such a key is a bearer token nobody
+	// vouches for, and no route changes.
+	Applications *EdgeApplicationsConfig `yaml:"applications,omitempty"`
+}
+
+// EdgeApplicationsConfig is what an application's quotas start at and how far an
+// operator may raise them.
+type EdgeApplicationsConfig struct {
+	// Defaults are a new application's quotas; absent members take the built-in
+	// ones.
+	Defaults EdgeApplicationQuotas `yaml:"defaults,omitempty"`
+	// Ceilings are the most any application's quotas may be set to; absent members
+	// take the built-in ones.
+	Ceilings EdgeApplicationQuotas `yaml:"ceilings,omitempty"`
+}
+
+// EdgeApplicationQuotas are an application's three quotas, zero meaning the
+// built-in value.
+type EdgeApplicationQuotas struct {
+	Contexts           int `yaml:"contexts,omitempty"`
+	ConcurrentSessions int `yaml:"concurrent_sessions,omitempty"`
+	SessionsPerMinute  int `yaml:"sessions_per_minute,omitempty"`
+}
+
+// The built-in quotas of an application, the ceilings an operator may raise them
+// to, and the bounds no configuration may pass.
+var (
+	DefaultApplicationQuotas   = EdgeApplicationQuotas{Contexts: 1000, ConcurrentSessions: 5, SessionsPerMinute: 30}
+	DefaultApplicationCeilings = EdgeApplicationQuotas{Contexts: 100_000, ConcurrentSessions: 1000,
+		SessionsPerMinute: 600}
+	maxApplicationCeilings = EdgeApplicationQuotas{Contexts: 10_000_000, ConcurrentSessions: 100_000,
+		SessionsPerMinute: 60_000}
+)
+
+// or is q with each zero member taken from fallback.
+func (q EdgeApplicationQuotas) or(fallback EdgeApplicationQuotas) EdgeApplicationQuotas {
+	if q.Contexts == 0 {
+		q.Contexts = fallback.Contexts
+	}
+	if q.ConcurrentSessions == 0 {
+		q.ConcurrentSessions = fallback.ConcurrentSessions
+	}
+	if q.SessionsPerMinute == 0 {
+		q.SessionsPerMinute = fallback.SessionsPerMinute
+	}
+
+	return q
+}
+
+// EffectiveDefaults is a new application's quotas: the configured ones, the
+// built-in where none is written, and the built-in throughout on a nil block.
+func (a *EdgeApplicationsConfig) EffectiveDefaults() EdgeApplicationQuotas {
+	if a == nil {
+		return DefaultApplicationQuotas
+	}
+
+	return a.Defaults.or(DefaultApplicationQuotas)
+}
+
+// EffectiveCeilings is the most an application's quotas may be set to, as
+// EffectiveDefaults reads the defaults.
+func (a *EdgeApplicationsConfig) EffectiveCeilings() EdgeApplicationQuotas {
+	if a == nil {
+		return DefaultApplicationCeilings
+	}
+
+	return a.Ceilings.or(DefaultApplicationCeilings)
 }
 
 // EdgeTokensConfig is the edge's authorisation server.
@@ -262,6 +331,49 @@ func (c *Config) validateEdge() []error {
 	errs = append(errs, c.oidcErrors(e.OIDC, e.GitHub != nil)...)
 	errs = append(errs, e.previewErrors()...)
 	errs = append(errs, e.tokensErrors()...)
+	errs = append(errs, e.applicationsErrors()...)
+
+	return errs
+}
+
+// applicationsErrors checks server.edge.applications: no quota below zero, no
+// ceiling past what billet bounds, and no default past its ceiling.
+func (e *EdgeConfig) applicationsErrors() []error {
+	a := e.Applications
+	if a == nil {
+		return nil
+	}
+
+	defaults, ceilings := a.EffectiveDefaults(), a.EffectiveCeilings()
+
+	var errs []error
+	for _, q := range []struct {
+		name                string
+		writtenD, writtenC  int
+		def, ceil, mostCeil int
+	}{
+		{"contexts", a.Defaults.Contexts, a.Ceilings.Contexts, defaults.Contexts, ceilings.Contexts,
+			maxApplicationCeilings.Contexts},
+		{"concurrent_sessions", a.Defaults.ConcurrentSessions, a.Ceilings.ConcurrentSessions,
+			defaults.ConcurrentSessions, ceilings.ConcurrentSessions, maxApplicationCeilings.ConcurrentSessions},
+		{"sessions_per_minute", a.Defaults.SessionsPerMinute, a.Ceilings.SessionsPerMinute,
+			defaults.SessionsPerMinute, ceilings.SessionsPerMinute, maxApplicationCeilings.SessionsPerMinute},
+	} {
+		switch {
+		case q.writtenD < 0:
+			errs = append(errs, fmt.Errorf("server.edge.applications.defaults.%s is %d; it must be positive", q.name,
+				q.writtenD))
+		case q.writtenC < 0:
+			errs = append(errs, fmt.Errorf("server.edge.applications.ceilings.%s is %d; it must be positive", q.name,
+				q.writtenC))
+		case q.ceil > q.mostCeil:
+			errs = append(errs, fmt.Errorf("server.edge.applications.ceilings.%s is %d; it may be at most %d",
+				q.name, q.ceil, q.mostCeil))
+		case q.def > q.ceil:
+			errs = append(errs, fmt.Errorf("server.edge.applications.defaults.%s is %d, past its ceiling of %d; "+
+				"raise ceilings.%s or lower the default", q.name, q.def, q.ceil, q.name))
+		}
+	}
 
 	return errs
 }
