@@ -21,11 +21,18 @@ const WorkspacesWireVersion = 52
 // golden build boots, and is placed from WorkspacesWireVersion.
 const WorkspaceWireVersion = 59
 
+// SuspendsWireVersion is the oldest wire a registration says it suspends at
+// (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
+// same test): a claim from a pairing below it, or from a node that runs no workspace,
+// is recorded as suspending nothing.
+const SuspendsWireVersion = 60
+
 // workspaceCaps is what a host's registration said it can do with workspaces.
 type workspaceCaps struct {
-	runs   bool
-	builds bool
-	store  string
+	runs     bool
+	builds   bool
+	store    string
+	suspends bool
 }
 
 // readWorkspaceCaps reads every placeable host's workspace capability.
@@ -36,13 +43,33 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 	}
 
 	out := make(map[string]workspaceCaps, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
+			suspends: row.SuspendsWorkspaces == 1,
 		}
 	}
 
 	return out, nil
+}
+
+// hostSuspends refuses unless node is a host in contact that said it suspends a
+// workspace, takes views and forks one (#1070), read in the caller's transaction: a
+// host that did not, or that cannot be read, is never given a suspend, a view or a
+// fork, which would leave a generation, a view or a compute nothing can discard.
+func hostSuspends(ctx context.Context, tx querier, node, what string) error {
+	caps, err := readWorkspaceCaps(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	if c, ok := caps[node]; !ok || !c.suspends {
+		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
+			what)
+	}
+
+	return nil
 }
 
 // workspaceShape is the synthetic tier a workspace compute is placed as: its shape,

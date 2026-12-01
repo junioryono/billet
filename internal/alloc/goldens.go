@@ -556,7 +556,8 @@ func (a *Allocator) WorkspaceNodes(ctx context.Context) ([]WorkspaceNode, error)
 			return fmt.Errorf("alloc: list the hosts that run workspaces: %w", err)
 		}
 
-		for _, r := range rows {
+		for i := range rows {
+			r := &rows[i]
 			out = append(out, WorkspaceNode{
 				Name: r.Name, Provider: config.ProviderKind(r.Provider), Runs: r.RunsWorkspaces == 1,
 				Builds: r.BuildsGoldens == 1, Store: r.GoldenStore, Wire: int(r.WireVersion),

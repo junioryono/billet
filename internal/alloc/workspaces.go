@@ -241,7 +241,8 @@ func (a *Allocator) createWorkspaceTx(ctx context.Context, tx *sql.Tx, req Creat
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
 				return c.runs && n.wire >= WorkspaceWireVersion && n.provider == golden.Provider &&
-					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name])
+					c.store == golden.StoreID && matching[n.name] && (golden.Shared || present[n.name]) &&
+					(req.ForkedFrom == "" || c.suspends)
 			})
 		if err != nil {
 			return err
@@ -388,6 +389,12 @@ func (a *Allocator) ForkWorkspace(ctx context.Context, sourceID, name, branch, b
 			return err
 		}
 
+		// THE VIEW IS TAKEN ON THE SOURCE'S HOST, so only one that takes views is asked:
+		// refused before the fork or its view is recorded (#1070).
+		if err := hostSuspends(ctx, tx, srcCompute.Node, "take a view of a workspace's checkout"); err != nil {
+			return err
+		}
+
 		viewID, err := newLeaseID()
 		if err != nil {
 			return err
@@ -459,6 +466,19 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 		switch req {
 		case workspace.RequestSuspend:
 			allowed = ws.State == workspace.StateRunning
+
+			// ONLY WHERE A SUSPEND CAN BE CARRIED OUT, refused before it is recorded: a
+			// request on a host that cannot would be asked of it for ever (#1070).
+			if allowed {
+				c, err := readComputeTx(ctx, q, ws.CurrentCompute)
+				if err != nil {
+					return err
+				}
+
+				if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace"); err != nil {
+					return err
+				}
+			}
 		case workspace.RequestResume:
 			allowed = ws.State == workspace.StateSuspended
 		case workspace.RequestDestroy:
@@ -980,6 +1000,12 @@ func (a *Allocator) BeginSuspend(ctx context.Context, id string, epoch int64) (w
 			return fmt.Errorf("%w: workspace %s's compute is %s, not running", ErrWorkspaceRefused, ws.ID, c.Phase)
 		}
 
+		// AND AGAIN WHERE THE GENERATION WOULD BE MADE, in its transaction: a host that
+		// registered since the request saying it no longer suspends is asked nothing.
+		if err := hostSuspends(ctx, tx, c.Node, "suspend a workspace"); err != nil {
+			return err
+		}
+
 		genID, err := newLeaseID()
 		if err != nil {
 			return err
@@ -1160,7 +1186,7 @@ func (a *Allocator) BeginResume(ctx context.Context, id string, epoch int64) (wo
 
 		node, site, cost, ok, err := a.placeWorkspaceCompute(ctx, tx, golden.VCPU, golden.Memory,
 			func(n nodeRow, c workspaceCaps) bool {
-				return matches && c.runs && n.wire >= WorkspaceWireVersion && n.name == gen.Node &&
+				return matches && c.runs && c.suspends && n.wire >= WorkspaceWireVersion && n.name == gen.Node &&
 					n.provider == golden.Provider && c.store == gen.StoreID
 			})
 		if err != nil {

@@ -717,28 +717,17 @@ func TestAWorkspaceIsReadyOnlyWhereEverythingItNeedsIs(t *testing.T) {
 	}
 }
 
-// WHAT THIS BACKEND DOES NOT YET CARRY OUT IS REFUSED, NAMING THE ISSUE THAT WILL.
-func TestWhatIsNotYetCarriedOutIsRefused(t *testing.T) {
+// THIS BACKEND SUSPENDS, RESUMES, TAKES VIEWS AND FORKS NOTHING YET (#514, #515), so it
+// is no WorkspaceSuspender, its node never says it suspends, and none is ever placed
+// here (#1070). The day it is one, it answers RestoredReleased too, which that interface
+// carries, and this test changes with it.
+func TestThisBackendIsNoWorkspaceSuspender(t *testing.T) {
 	t.Parallel()
 
 	h, _ := checkoutHarness(t)
-	ctx := t.Context()
 
-	_, _, suspendErr := h.p.SuspendWorkspace(ctx, theInstance, "g")
-	_, resumeErr := h.p.ResumeWorkspace(ctx, aCheckoutSpec(t), provider.GenerationEvidence{})
-	_, viewErr := h.p.TakeView(ctx, theInstance, "v")
-
-	for name, tc := range map[string]struct {
-		err   error
-		issue string
-	}{
-		"suspend": {suspendErr, "#514"}, "resume": {resumeErr, "#514"}, "view": {viewErr, "#515"},
-		"release": {h.p.ReleaseView(ctx, provider.CheckoutView{}), "#515"},
-		"fork":    {h.p.ForkCheckout(ctx, theInstance, provider.CheckoutView{}, "b"), "#515"},
-	} {
-		if !errors.Is(tc.err, errNotYet) || !strings.Contains(tc.err.Error(), tc.issue) {
-			t.Errorf("%s = %v, want errNotYet naming %s", name, tc.err, tc.issue)
-		}
+	if _, suspends := any(h.p).(provider.WorkspaceSuspender); suspends {
+		t.Error("the Firecracker provider is a WorkspaceSuspender before it suspends anything (#514, #515)")
 	}
 }
 

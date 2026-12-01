@@ -660,35 +660,7 @@ func (p *Provider) DiscardWorkspace(ctx context.Context, workspace, volume strin
 	return nil
 }
 
-// errNotYet is a workspace operation this backend does not carry out yet.
-var errNotYet = errors.New("firecracker: not yet carried out by this backend")
-
-// SuspendWorkspace is #514's.
-func (p *Provider) SuspendWorkspace(context.Context, string, string) (provider.GenerationEvidence,
-	provider.Teardown, error,
-) {
-	return provider.GenerationEvidence{}, provider.TeardownRequested,
-		fmt.Errorf("%w: suspending a workspace is #514", errNotYet)
-}
-
-// ResumeWorkspace is #514's.
-func (p *Provider) ResumeWorkspace(context.Context, provider.Spec, provider.GenerationEvidence) (*Instance,
-	error,
-) {
-	return nil, fmt.Errorf("%w: resuming a workspace is #514", errNotYet)
-}
-
-// TakeView is #515's.
-func (p *Provider) TakeView(context.Context, string, string) (string, error) {
-	return "", fmt.Errorf("%w: a view of a checkout is #515", errNotYet)
-}
-
-// ReleaseView is #515's.
-func (p *Provider) ReleaseView(context.Context, provider.CheckoutView) error {
-	return fmt.Errorf("%w: a view of a checkout is #515", errNotYet)
-}
-
-// ForkCheckout is #515's.
-func (p *Provider) ForkCheckout(context.Context, string, provider.CheckoutView, string) error {
-	return fmt.Errorf("%w: forking a checkout is #515", errNotYet)
-}
+// NO SUSPEND, RESUME, VIEW OR FORK YET (#514, #515): this backend is no
+// provider.WorkspaceSuspender, so its node never says it suspends and none is ever
+// placed here. Suspending will mean answering RestoredReleased from the jail's record,
+// as a launch's restore is proved and released (#938).

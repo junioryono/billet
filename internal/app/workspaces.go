@@ -118,6 +118,12 @@ func NodeWorkspaceCapability(ctx context.Context, p provider.Provider, log *slog
 		}
 	}
 
+	// SUSPENDING IS THE INTERFACE, AND NOTHING ELSE SAYS IT (#1070): a provider that
+	// suspends answers whether a resumed fork was released too, which that interface
+	// carries, so no backend says it suspends without it.
+	_, suspends := p.(provider.WorkspaceSuspender)
+	c.Suspends = c.Runs && suspends
+
 	if !c.Builds && !c.Runs {
 		return nil
 	}

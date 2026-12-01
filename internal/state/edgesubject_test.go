@@ -2,6 +2,7 @@ package state
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -16,12 +17,12 @@ const edgeGitHubLinksVersion = 93
 func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	t.Parallel()
 
-	// THE FIXTURE IS WRITTEN JUST BEFORE THAT MIGRATION, never after: once another
-	// follows it, rewindNewest takes that one back instead, and this test must be
-	// taught to take both.
-	if newestMigration != edgeGitHubLinksVersion {
+	// THE FIXTURE IS WRITTEN JUST BEFORE THAT MIGRATION, never after: rewindNewest takes
+	// back the one that follows it (94, workspace_suspends), and this test takes back the
+	// rest, and must be taught any migration after those.
+	if newestMigration != edgeGitHubLinksVersion+1 {
 		t.Fatalf("the newest migration is %d, not %d which this test rewinds across; teach it the migrations "+
-			"after", newestMigration, edgeGitHubLinksVersion)
+			"after", newestMigration, edgeGitHubLinksVersion+1)
 	}
 
 	dir := t.TempDir()
@@ -30,6 +31,18 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 		t.Fatalf("Open: %v", err)
 	}
 	rewindNewest(t, db)
+
+	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
+		for _, stmt := range undoEdgeGitHubLinks {
+			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
+				return fmt.Errorf("%s: %w", stmt, err)
+			}
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatalf("rewind to version %d: %v", edgeGitHubLinksVersion-1, err)
+	}
 
 	for id, who := range map[string][2]string{
 		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {"https://issuer.example", strings.Repeat("é", 255)},
