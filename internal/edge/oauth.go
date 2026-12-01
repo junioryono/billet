@@ -567,6 +567,11 @@ func (s *Server) authorizePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !oneDecision(r.PostForm) {
+		api.WriteError(w, http.StatusBadRequest, api.CodeBadRequest, "the answer is neither one approval nor one denial")
+
+		return
+	}
 	if r.PostForm.Get("decision") != "approve" {
 		s.redirectWith(w, r, req.redirect, url.Values{"error": {"access_denied"}, "state": {req.state}})
 
@@ -1061,4 +1066,12 @@ func writeOAuthJSON(w http.ResponseWriter, status int, v any) {
 // writeOAuthError writes an error as RFC 6749 5.2 has one, in billet's words.
 func writeOAuthError(w http.ResponseWriter, status int, code, words string) {
 	writeOAuthJSON(w, status, map[string]string{"error": code, "error_description": words})
+}
+
+// oneDecision says a consent form carries exactly one answer, and one of the two
+// the page offers: anything else is neither, and approves nothing.
+func oneDecision(f url.Values) bool {
+	d := f["decision"]
+
+	return len(d) == 1 && (d[0] == "approve" || d[0] == "deny")
 }

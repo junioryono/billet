@@ -697,6 +697,10 @@ func (s *Server) Watch(ctx context.Context) {
 	// not, so it goes on with only what came into flight since.
 	var tLeft []string
 	var tPass map[string]bool
+	// tCuts is how many times in a row the pass was cut short: at maxCuts it starts
+	// over with everything in flight, so rows that keep running long never keep a
+	// row the pass read once from being read again.
+	var tCuts int
 
 	for {
 		select {
@@ -718,7 +722,7 @@ func (s *Server) Watch(ctx context.Context) {
 			s.retryEnds(tick)
 
 			if len(s.inflight.ids()) == 0 {
-				tSince, tAfter, tLeft, tPass = now.Add(-watchOverlap), "", nil, nil
+				tSince, tAfter, tLeft, tPass, tCuts = now.Add(-watchOverlap), "", nil, nil, 0
 			} else {
 				tSince, tAfter = s.lookTokens(tick, tSince, tAfter, now)
 				if tLeft != nil || now.Sub(tReconciled) >= reconcileEvery {
@@ -726,9 +730,15 @@ func (s *Server) Watch(ctx context.Context) {
 					// grant that came into flight is never kept unread behind a slow row,
 					// and a row this pass already read is not read again, so a pass ends.
 					var ids []string
-					ids, tPass = passOf(tLeft, tPass, s.inflight.ids())
+					again := tCuts >= maxCuts
+					if again {
+						tCuts = 0
+					}
+					ids, tPass = passOf(tLeft, tPass, again, s.inflight.ids())
 					if tLeft = s.reconcileTokens(tick, now, ids); tLeft == nil {
-						tReconciled, tPass = s.opts.Now(), nil
+						tReconciled, tPass, tCuts = s.opts.Now(), nil, 0
+					} else {
+						tCuts++
 					}
 				}
 			}
@@ -958,10 +968,11 @@ func (s *Server) Sweep(ctx context.Context) {
 
 // passOf is what a token reconciliation reads next: what the pass left unread, then
 // whatever in flight the pass has not taken up, which it now has. A pass with
-// nothing left begins again with everything in flight.
-func passOf(left []string, pass map[string]bool, inflight []string) ([]string, map[string]bool) {
-	if left == nil {
-		pass = map[string]bool{}
+// nothing left, or told to begin again (it was cut short too often), begins again
+// with everything in flight.
+func passOf(left []string, pass map[string]bool, again bool, inflight []string) ([]string, map[string]bool) {
+	if left == nil || again {
+		left, pass = nil, map[string]bool{}
 	}
 
 	ids := left

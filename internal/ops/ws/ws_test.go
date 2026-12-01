@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -78,6 +79,9 @@ type fakeEdge struct {
 	// answerID, when set, is the workspace a suspend or a read is answered with;
 	// deviceStatus and deviceBody, when set, are the device endpoint's answer.
 	answerID string
+	// pollID, when set, is the workspace a read is answered with, in the state
+	// suspended.
+	pollID string
 	// clientStatus, when set, is the status clientRefused answers with.
 	clientStatus int
 	deviceStatus int
@@ -186,12 +190,22 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 			return
 		}
 		e.mu.Lock()
-		id := e.answerID
+		id, poll := e.answerID, e.pollID
 		e.mu.Unlock()
-		if id == "" {
+		state := "running"
+		switch {
+		case poll != "":
+			id, state = poll, "suspended"
+		case id == "":
 			id = r.PathValue("id")
 		}
-		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: "running"})
+		writeJSON(w, http.StatusOK, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: state})
+	})
+	mux.HandleFunc("POST /api/v1/workspaces", func(w http.ResponseWriter, r *http.Request) {
+		if !e.authorised(w, r) {
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{})
 	})
 	mux.HandleFunc("POST /api/v1/workspaces/{id}/suspend", func(w http.ResponseWriter, r *http.Request) {
 		if !e.authorised(w, r) {
@@ -200,8 +214,11 @@ func newFakeEdge(t *testing.T) *fakeEdge {
 		e.mu.Lock()
 		id := e.answerID
 		e.mu.Unlock()
-		if id == "" {
+		switch id {
+		case "":
 			id = r.PathValue("id")
+		case "none":
+			id = ""
 		}
 		writeJSON(w, http.StatusAccepted, apiwire.WorkspaceResponse{ID: id, Name: "feature-one", State: "running",
 			Request: "suspend"})
@@ -1274,7 +1291,7 @@ func TestAnUpgradeWithoutARefusalIsItsDialsError(t *testing.T) {
 	dial := errors.New("websocket: the server did not take the subprotocol offered")
 	for _, resp := range []*http.Response{nil, {StatusCode: http.StatusSwitchingProtocols},
 		{StatusCode: http.StatusSwitchingProtocols, Body: io.NopCloser(strings.NewReader(""))}} {
-		if err := c.refusedUpgrade(resp, dial); !errors.Is(err, dial) {
+		if err := c.refusedUpgrade(resp, dial, nil); !errors.Is(err, dial) {
 			t.Errorf("an upgrade answered %+v: %v", resp, err)
 		}
 	}
@@ -2025,16 +2042,13 @@ func TestAListWithoutItsArrayIsNotEmpty(t *testing.T) {
 	}
 }
 
-// AN ANSWER NAMING ANOTHER WORKSPACE is not the request's: nothing is said to be
-// recorded.
+// AN ANSWER NAMING ANOTHER WORKSPACE, OR NONE, is not the request's: the command
+// fails and says nothing was recorded.
 func TestAMutationAnsweredForAnotherWorkspaceIsNotRecorded(t *testing.T) {
 	t.Parallel()
 
-	for name, answer := range map[string]string{"this one": "", "another": strings.Repeat("2", 32), "none": "-"} {
+	for name, answer := range map[string]string{"this one": "", "another": strings.Repeat("2", 32), "none": "none"} {
 		e := newFakeEdge(t)
-		if answer == "-" {
-			answer = " "
-		}
 		e.answerID = answer
 		out := &syncBuffer{}
 		env := testEnv(t, out, nil)
@@ -2043,9 +2057,39 @@ func TestAMutationAnsweredForAnotherWorkspaceIsNotRecorded(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := Run(t.Context(), env, []string{"suspend", strings.Repeat("1", 32)})
-		if recorded := strings.Contains(out.String(), "Recorded"); (name == "this one") != (err == nil && recorded) {
-			t.Errorf("a suspend answered for %s: %v, %q", name, err, out.String())
+		recorded := strings.Contains(out.String(), "Recorded")
+		if name == "this one" {
+			if err != nil || !recorded {
+				t.Errorf("a suspend answered for this workspace: %v, %q", err, out.String())
+			}
+
+			continue
 		}
+		if err == nil {
+			t.Errorf("a suspend answered for %s succeeded", name)
+		}
+		if recorded {
+			t.Errorf("a suspend answered for %s said it was recorded: %q", name, out.String())
+		}
+	}
+}
+
+// A WAIT WHOSE POLL IS ANSWERED FOR ANOTHER WORKSPACE, in the very state waited
+// for, does not end as though this one reached it.
+func TestAWaitAnsweredForAnotherWorkspaceDoesNotEnd(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	e.pollID = strings.Repeat("2", 32)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(t.Context(), env, []string{"suspend", strings.Repeat("1", 32), "--wait", "--timeout", "5s"})
+	if err == nil || strings.Contains(out.String(), "is suspended") {
+		t.Errorf("a wait answered for another workspace: %v, %q", err, out.String())
 	}
 }
 
@@ -2088,8 +2132,9 @@ func TestADeviceAnswerThatContradictsItselfIsCouldNotTell(t *testing.T) {
 	}{
 		"an error on a 200": {http.StatusOK, map[string]any{"error": "access_denied", "device_code": "bdc_x",
 			"user_code": "BCDF-GHJK"}},
-		"a refusal beside codes": {http.StatusBadRequest, map[string]any{"error": "access_denied",
+		"a refusal beside codes": {http.StatusBadRequest, map[string]any{"error": "invalid_scope",
 			"device_code": "bdc_x", "user_code": "BCDF-GHJK"}},
+		"a polling word at creation": {http.StatusBadRequest, map[string]any{"error": "authorization_pending"}},
 	} {
 		e := newFakeEdge(t)
 		e.deviceStatus, e.deviceBody = a.status, a.body
@@ -2101,7 +2146,7 @@ func TestADeviceAnswerThatContradictsItselfIsCouldNotTell(t *testing.T) {
 	}
 
 	e := newFakeEdge(t)
-	e.deviceStatus, e.deviceBody = http.StatusBadRequest, map[string]any{"error": "access_denied"}
+	e.deviceStatus, e.deviceBody = http.StatusBadRequest, map[string]any{"error": "invalid_scope"}
 	env := testEnv(t, io.Discard, nil)
 	if err := Run(t.Context(), env, []string{"login", "--server", e.srv.URL, "--device"}); err == nil ||
 		!strings.Contains(err.Error(), "refused") {
@@ -2133,7 +2178,8 @@ func TestLogoutRevokesWithTheAccessTokenWhenThatIsAllThatIsLeft(t *testing.T) {
 	t.Parallel()
 
 	e := newFakeEdge(t)
-	env := testEnv(t, io.Discard, nil)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
 	dir := configDir(t, env)
 	body := `{"server":"` + e.srv.URL + `","login_id":"one","access_token":"bat_left"}`
 	if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(body), 0o600); err != nil {
@@ -2145,6 +2191,11 @@ func TestLogoutRevokesWithTheAccessTokenWhenThatIsAllThatIsLeft(t *testing.T) {
 	}
 	if revoked := e.revokedTokens(); len(revoked) != 1 || revoked[0] != "bat_left" {
 		t.Errorf("the access token that was left was not revoked: %v", revoked)
+	}
+	// AN ACCESS TOKEN A REFRESH REPLACED IS REVOKED AS NOTHING, so the person is
+	// told what is not known.
+	if !strings.Contains(out.String(), "whether its grant ended is not known") {
+		t.Errorf("logout with only an access token said %q", out.String())
 	}
 }
 
@@ -2161,5 +2212,87 @@ func TestTheAnswersSerialisedRenderNoSecret(t *testing.T) {
 		if strings.Contains(string(body), "s3cret") {
 			t.Errorf("%T serialised its secret: %s", v, body)
 		}
+	}
+}
+
+// A SIGN-IN FILE IS THE PERSON'S BY ITS OWNER, and a stat that does not say whose
+// it is is nobody's.
+func TestASignInFileIsOnlyItsOwnersOwn(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ownedBy(info, os.Geteuid()) {
+		t.Error("a file this process made is not its own")
+	}
+	if ownedBy(info, os.Geteuid()+1) || ownedBy(info, -1) {
+		t.Error("a file was taken as another's own")
+	}
+	if ownedBy(statless{info}, os.Geteuid()) {
+		t.Error("a stat that does not say whose a file is was taken as yours")
+	}
+}
+
+// statless is a file's info whose stat says nothing of its owner.
+type statless struct{ fs.FileInfo }
+
+func (statless) Sys() any { return nil }
+
+// A SIGN-IN FILE HOLDING MORE THAN ONE DOCUMENT is not one this command wrote, and
+// is not half of one either.
+func TestASignInFileOfTwoDocumentsIsNotOne(t *testing.T) {
+	t.Parallel()
+
+	env := testEnv(t, io.Discard, nil)
+	dir := configDir(t, env)
+	one := `{"server":"https://billet.example.com","login_id":"one","refresh_token":"brt_x"}`
+	if err := os.WriteFile(filepath.Join(dir, credentialsFile), []byte(one+one), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCredentials(dir); err == nil || errors.Is(err, errPartialSignIn) {
+		t.Errorf("a file of two documents read as %v", err)
+	}
+}
+
+// A REFUSAL THAT REPEATS WHAT THE REQUEST SENT is its status alone.
+func TestARefusalEchoingACredentialIsItsStatusAlone(t *testing.T) {
+	t.Parallel()
+
+	sent := http.Header{}
+	sent.Set("Authorization", "Bearer bat_s3cret-bearer")
+	sent.Set("Cf-Access-Client-Secret", "s3cret-access-secret")
+	for _, message := range []string{"you sent bat_s3cret-bearer", "secret s3cret-access-secret refused"} {
+		raw := []byte(`{"error":{"code":"forbidden","message":"` + message + `"}}`)
+		if err := refusalFrom(http.StatusForbidden, raw, sent); strings.Contains(err.Error(), "s3cret") ||
+			!strings.Contains(err.Error(), "403") {
+			t.Errorf("a refusal echoing a credential: %v", err)
+		}
+	}
+	raw := []byte(`{"error":{"code":"forbidden","message":"not yours"}}`)
+	if err := refusalFrom(http.StatusForbidden, raw, sent); err.Error() != "not yours" {
+		t.Errorf("a plain refusal: %v", err)
+	}
+}
+
+// A NEW WORKSPACE ANSWERED WITH NONE is not recorded, as far as the command knows.
+func TestANewWorkspaceAnsweredWithNoneIsNotRecorded(t *testing.T) {
+	t.Parallel()
+
+	e := newFakeEdge(t)
+	out := &syncBuffer{}
+	env := testEnv(t, out, nil)
+	if err := saveCredentials(configDir(t, env), &credentials{Server: e.srv.URL, LoginID: "one",
+		AccessToken: "bat_first", AccessExpiresAt: time.Now().Add(time.Hour), RefreshToken: "brt_first"}); err != nil {
+		t.Fatal(err)
+	}
+	err := Run(t.Context(), env, []string{"new", "--repository", "acme/api", "--name", "feature"})
+	if err == nil || strings.Contains(out.String(), "Recorded") {
+		t.Errorf("a new workspace answered with none: %v, %q", err, out.String())
 	}
 }

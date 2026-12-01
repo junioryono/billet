@@ -151,7 +151,7 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 
 	stream, resp, err := websocket.Dial(ctx, target, attachProtocol, header, c.http)
 	if err != nil {
-		return 0, c.refusedUpgrade(resp, err)
+		return 0, c.refusedUpgrade(resp, err, header)
 	}
 	defer stream.Close()
 
@@ -167,7 +167,7 @@ func (c *client) attachOnce(ctx context.Context, id string, tty *os.File, pump *
 }
 
 // refusedUpgrade is an upgrade the edge, or Access, refused, in their words.
-func (c *client) refusedUpgrade(resp *http.Response, err error) error {
+func (c *client) refusedUpgrade(resp *http.Response, err error, sent http.Header) error {
 	// NO RESPONSE, OR ONE THAT UPGRADED, is no refusal to read: the dial's own
 	// error says what went wrong.
 	if resp == nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
@@ -184,7 +184,7 @@ func (c *client) refusedUpgrade(resp *http.Response, err error) error {
 	if err != nil {
 		raw = nil
 	}
-	refused := refusalFrom(resp.StatusCode, raw)
+	refused := refusalFrom(resp.StatusCode, raw, sent)
 
 	// NOT OFFERED: the edge's own answer, or an edge from before attach, which knows
 	// the workspace (it was just read) and no route to attach to it.

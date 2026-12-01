@@ -180,6 +180,9 @@ func create(ctx context.Context, env cli.Env, args []string) error {
 		apiwire.CreateWorkspaceRequest{Repository: *repository, Name: *name, Golden: *golden}, &ws); err != nil {
 		return err
 	}
+	if err := workspace.CheckID(ws.ID); err != nil {
+		return errors.New("the control plane's answer names no workspace; whether it was recorded is not known")
+	}
 
 	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded workspace %s (%s); the control plane "+
 		"starts it.")
@@ -210,6 +213,9 @@ func fork(ctx context.Context, env cli.Env, args []string) error {
 	if err := cl.do(ctx, http.MethodPost, "/api/v1/workspaces/"+id+"/fork",
 		apiwire.ForkWorkspaceRequest{Name: *name, Branch: *branch}, &ws); err != nil {
 		return err
+	}
+	if err := workspace.CheckID(ws.ID); err != nil || ws.ID == id {
+		return errors.New("the control plane's answer names no new workspace; whether it was recorded is not known")
 	}
 
 	return cl.settle(ctx, env, c, ws, workspace.StateRunning, "Recorded fork %s (%s); the control plane "+

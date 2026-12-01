@@ -2275,19 +2275,101 @@ func TestLostAccessReachesEverySessionWithoutTokens(t *testing.T) {
 func TestAPassGoesOnWithWhatItLeftAndWhatIsNew(t *testing.T) {
 	t.Parallel()
 
-	ids, pass := passOf(nil, nil, []string{"a", "b", "c", "d"})
+	ids, pass := passOf(nil, nil, false, []string{"a", "b", "c", "d"})
 	if strings.Join(ids, ",") != "a,b,c,d" {
 		t.Fatalf("a new pass reads %v", ids)
 	}
 
 	// A, B READ; C, D LEFT; E CAME INTO FLIGHT; A, B, C, D STILL IN FLIGHT.
-	ids, pass = passOf([]string{"c", "d"}, pass, []string{"a", "b", "c", "d", "e"})
+	ids, pass = passOf([]string{"c", "d"}, pass, false, []string{"a", "b", "c", "d", "e"})
 	if strings.Join(ids, ",") != "c,d,e" {
 		t.Errorf("a pass going on reads %v; want c,d,e", ids)
 	}
 
 	// THE PASS ENDED: the next begins with everything in flight.
-	if ids, _ = passOf(nil, pass, []string{"a", "e"}); strings.Join(ids, ",") != "a,e" {
+	if ids, _ = passOf(nil, pass, false, []string{"a", "e"}); strings.Join(ids, ",") != "a,e" {
 		t.Errorf("a pass after an ended one reads %v; want a,e", ids)
+	}
+
+	// CUT SHORT TOO OFTEN (two rows that keep running long): it begins again, so a
+	// row it read once is read again.
+	if ids, _ = passOf([]string{"c", "d"}, pass, true, []string{"a", "c", "d"}); strings.Join(ids, ",") != "a,c,d" {
+		t.Errorf("a pass begun again reads %v; want a,c,d", ids)
+	}
+}
+
+// A LOSS THAT OVERTAKES A SIGN-IN'S WRITE ends the session as soon as it is held:
+// no cookie is sent, and its row is ended.
+func TestALossDuringASignInsWriteEndsItsSession(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	r.store.mu.Lock()
+	r.store.createHook = func() {
+		r.clock.advance(time.Second)
+		r.srv.fenceTokensOf("1001")
+	}
+	r.store.mu.Unlock()
+
+	start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	signin := cookiesOf(start)["__Host-billet-signin"]
+	cb := r.do(http.MethodGet, "/auth/github/callback?code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(signin) })
+	if cb.Code != http.StatusForbidden || cookiesOf(cb)["__Host-billet-session"] != nil {
+		t.Fatalf("a sign-in the loss overtook answered %d with cookies %v", cb.Code, cookiesOf(cb))
+	}
+
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+	if len(r.store.byID) != 1 {
+		t.Fatalf("the sign-in wrote %d rows; want the one", len(r.store.byID))
+	}
+	for id, row := range r.store.byID {
+		if row.EndedAt.IsZero() {
+			t.Errorf("the session %s still stands", id)
+		}
+	}
+}
+
+// A CONSENT FORM WITH TWO ANSWERS, OR NONE, approves nothing.
+func TestAConsentWithoutOneDecisionApprovesNothing(t *testing.T) {
+	t.Parallel()
+
+	r := newTokenRig(t, nil)
+	b := r.signIn()
+	client := r.register("x", "https://good.test/cb")
+	for name, decisions := range map[string][]string{"both": {"approve", "deny"}, "none": nil,
+		"another word": {"yes"}} {
+		a := newAuthorization(t, client, "https://good.test/cb", "")
+		page := r.do(http.MethodGet, "/oauth/authorize?"+a.values().Encode(), b.send)
+		fields := consentFields(t, page.Body.String())
+		fields.Del("decision")
+		for _, d := range decisions {
+			fields.Add("decision", d)
+		}
+		rec := r.form("/oauth/authorize", fields, func(req *http.Request) {
+			b.send(req)
+			req.Header.Set("Origin", origin)
+		})
+		if rec.Code != http.StatusBadRequest || strings.Contains(rec.Header().Get("Location"), "code=") {
+			t.Errorf("a consent with %s answered %d %s", name, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+}
+
+// A CALLBACK CARRYING BOTH AN ERROR AND A CODE is no answer: could-not-tell, and no
+// session.
+func TestACallbackWithAnErrorAndACodeIsNoAnswer(t *testing.T) {
+	t.Parallel()
+
+	r := newRig(t, nil)
+	start := r.do(http.MethodGet, "/auth/github/start?return=/jobs", nil)
+	state := mustQuery(t, start.Header().Get("Location")).Get("state")
+	signin := cookiesOf(start)["__Host-billet-signin"]
+	cb := r.do(http.MethodGet, "/auth/github/callback?error=access_denied&code=the-code&state="+url.QueryEscape(state),
+		func(req *http.Request) { req.AddCookie(signin) })
+	if cb.Code != http.StatusServiceUnavailable || cookiesOf(cb)["__Host-billet-session"] != nil {
+		t.Errorf("a callback with an error and a code answered %d", cb.Code)
 	}
 }

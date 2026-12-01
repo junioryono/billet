@@ -418,6 +418,7 @@ func validName(full string) bool {
 // contradictory, and nothing is decided from it.
 func uniqueKeys(body []byte) bool {
 	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return false
 	}

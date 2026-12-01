@@ -354,6 +354,12 @@ func (s *Server) devicePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !oneDecision(f) {
+		s.page(w, http.StatusBadRequest, "", errorPage{Title: "This answer cannot be read",
+			Words: "it is neither one approval nor one denial; run the command again"})
+
+		return
+	}
 	if f.Get("decision") != "approve" {
 		d.state = deviceDenied
 		s.page(w, http.StatusOK, "", donePage{Title: "Declined", Words: "The command was not signed in."})

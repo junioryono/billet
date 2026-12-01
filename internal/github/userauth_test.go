@@ -518,7 +518,7 @@ func TestAnAnswerNamingAMemberTwiceAnywhereIsCouldNotTell(t *testing.T) {
 	for _, body := range []string{
 		`{"total_count":1,"repositories":[{"full_name":"acme/a","FULL_NAME":"acme/b"}]}`,
 		`{"total_count":1,"repositories":[{"full_name":"acme/a","full_n\u0061me":"acme/b"}]}`,
-		`{"total_count":1,"repositories":[{"full_name":"acme/a"}],"tot\u017fal_count":1}`,
+		`{"total_count":1,"repositories":[{"full_name":"acme/a"}],"repo\u017fitories":[{"full_name":"acme/b"}]}`,
 	} {
 		g := newSignInGitHub(t)
 		g.listJSON = body
@@ -534,6 +534,9 @@ func TestAnAnswerNamingAMemberTwiceAnywhereIsCouldNotTell(t *testing.T) {
 	}
 	if uniqueKeys([]byte(`{"a":` + strings.Repeat("[", maxAnswerDepth+1) + strings.Repeat("]", maxAnswerDepth+1) + `}`)) {
 		t.Error("an answer deeper than any of GitHub's was followed")
+	}
+	if !uniqueKeys([]byte(`{"login":"octocat","id":1001,"extension":1e400}`)) {
+		t.Error("a number past float64 in a member billet does not read refused the answer")
 	}
 	if !uniqueKeys([]byte(`{"login":"octocat","id":1001,"plan":{"name":"free"},"orgs":[{"login":"a"},{"login":"b"}]}`)) {
 		t.Error("a person's record with the same member in two objects was refused")

@@ -114,6 +114,10 @@ func (f *fakeWorkspaces) Request(_ context.Context, id string, req workspace.Req
 		return f.actErr
 	}
 	ws := f.rows[id]
+	// AS THE LEDGER DOES: a workspace that is over takes no request.
+	if ws.State.Terminal() {
+		return &api.Refusal{Status: http.StatusConflict, Code: api.CodeConflict, Message: "the workspace is over"}
+	}
 	ws.Request = req
 	f.rows[id] = ws
 
@@ -473,9 +477,10 @@ func TestDiscardIsOneUnambiguousTrue(t *testing.T) {
 	row := ws.rows[wsID(1)]
 	row.State, row.Request = workspace.StateFailed, workspace.RequestDestroy
 	ws.rows[wsID(1)] = row
-	send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
+	code, raw := send(t, workspacesAPI(t, ws), person(t, ""), http.MethodDelete, "/api/v1/workspaces/{id}",
 		"/api/v1/workspaces/"+wsID(1), "")
-	if len(ws.requests) != 1 {
-		t.Errorf("a removal of a failed workspace was answered as one under way: requests %v", ws.requests)
+	if len(ws.requests) != 1 || code != http.StatusConflict || !strings.Contains(string(raw), string(api.CodeConflict)) {
+		t.Errorf("a removal of a failed workspace answered %d (%s) after requests %v; want the ledger's conflict",
+			code, raw, ws.requests)
 	}
 }

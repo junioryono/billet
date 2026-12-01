@@ -53,15 +53,30 @@ type memStore struct {
 	createErr error
 	created   int
 	// endHook, when set, runs as an end begins, outside the lock: where a test
-	// holds a ledger write open.
-	endHook func()
+	// holds a ledger write open; createHook runs as a create returns, outside it.
+	endHook    func()
+	createHook func()
 }
 
 func newMemStore(now func() time.Time) *memStore {
 	return &memStore{byHash: map[string]*Session{}, byID: map[string]*Session{}, now: now}
 }
 
-func (m *memStore) Create(_ context.Context, n NewSession) error {
+func (m *memStore) Create(ctx context.Context, n NewSession) error {
+	m.mu.Lock()
+	hook := m.createHook
+	m.mu.Unlock()
+	if err := m.create(ctx, n); err != nil {
+		return err
+	}
+	if hook != nil {
+		hook()
+	}
+
+	return nil
+}
+
+func (m *memStore) create(_ context.Context, n NewSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.createErr != nil {

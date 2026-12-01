@@ -424,6 +424,14 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 			return err
 		}
 
+		// THE SAME REQUEST AGAIN IS THE SAME ACT, while the workspace is not over, and
+		// so is a destroy of a workspace already being destroyed: nothing more is
+		// recorded, so who asked first, and when, stands, and the epoch does not move.
+		if !ws.State.Terminal() && (ws.Request == req ||
+			(req == workspace.RequestDestroy && ws.State == workspace.StateDestroying)) {
+			return nil
+		}
+
 		allowed := false
 
 		switch req {
@@ -438,13 +446,6 @@ func (a *Allocator) RequestWorkspace(ctx context.Context, id string, req workspa
 		if !allowed {
 			return fmt.Errorf("%w: workspace %s is %s, which does not take a %s request",
 				ErrWorkspaceRefused, ws.ID, ws.State, req)
-		}
-
-		// THE SAME REQUEST AGAIN IS THE SAME ACT, and so is a destroy of a workspace
-		// already being destroyed: nothing more is recorded, so who asked first, and
-		// when, stands, and the epoch does not move.
-		if ws.Request == req || (req == workspace.RequestDestroy && ws.State == workspace.StateDestroying) {
-			return nil
 		}
 
 		// A DESTROY OUTRANKS ANY OTHER REQUEST: deleting is always allowed, and an

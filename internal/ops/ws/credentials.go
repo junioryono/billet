@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -128,9 +129,15 @@ func loadCredentials(dir string) (credentials, error) {
 		return credentials{}, fmt.Errorf("%s may be read by others than you (mode %#o); it holds your tokens, "+
 			"so it is not used: run `billet ws login` again", path, info.Mode().Perm())
 	}
+	if !ownedBy(info, os.Geteuid()) {
+		return credentials{}, fmt.Errorf("%s is not yours; it is not used: run `billet ws login` again", path)
+	}
 
+	// ONE DOCUMENT, WHOLE: a file past the bound, or holding more than one, is not
+	// a sign-in this command wrote.
+	raw, err := io.ReadAll(io.LimitReader(f, maxSignInFile+1))
 	var s stored
-	if err := json.NewDecoder(io.LimitReader(f, 64<<10)).Decode(&s); err != nil {
+	if err != nil || len(raw) > maxSignInFile || json.Unmarshal(raw, &s) != nil {
 		return credentials{}, fmt.Errorf("%s is not a sign-in this billet wrote; run `billet ws login` again", path)
 	}
 
@@ -156,6 +163,9 @@ func loadCredentials(dir string) (credentials, error) {
 
 	return creds, nil
 }
+
+// maxSignInFile bounds a sign-in file: what this command writes is under 2 KiB.
+const maxSignInFile = 64 << 10
 
 // errPartialSignIn is a sign-in file read whole, its own and private, that lacks
 // its server or a token.
@@ -262,4 +272,12 @@ func lockCredentials(ctx context.Context, dir string) (func(), error) {
 		}
 		_ = f.Close()
 	}, nil
+}
+
+// ownedBy says the file info describes is owned by uid, as its stat says; a stat
+// that does not say is not.
+func ownedBy(info fs.FileInfo, uid int) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+
+	return ok && uid >= 0 && uint64(st.Uid) == uint64(uid)
 }

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -313,6 +314,8 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 			switch {
 			case len(q["iss"]) != 1 || q.Get("iss") != origin:
 				c.err = errors.New("the sign-in came back from another server, or did not say which; begin it again")
+			case len(q["error"]) > 1 || len(q["code"]) > 1 || (q.Has("error") && q.Has("code")):
+				c.err = errors.New("the control plane could not finish the sign-in just now; begin it again")
 			case q.Get("error") == "access_denied":
 				c.err = errors.New("the sign-in was declined")
 			case q.Get("error") != "":
@@ -327,14 +330,20 @@ func loopbackLogin(ctx context.Context, env cli.Env, hc *http.Client, access *ac
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			words := "billet: the command has the sign-in's answer; your terminal says how it ended. You can " +
 				"close this page.\n"
+			status := http.StatusOK
 			if c.err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				words = "billet: " + c.err.Error() + "\n"
+				status, words = http.StatusBadRequest, "billet: "+c.err.Error()+"\n"
 			}
-			// A PAGE THE BROWSER DID NOT GET CHANGES NOTHING: the code, or the refusal,
-			// is the command's already.
+			// THE PAGE IS SENT WHOLE BEFORE THE COMMAND HEARS THE ANSWER, which may close
+			// this server at once. A page the browser did not get changes nothing: the
+			// code, or the refusal, is the command's already.
+			w.Header().Set("Content-Length", strconv.Itoa(len(words)))
+			w.WriteHeader(status)
 			if _, err := io.WriteString(w, words); err != nil {
 				_ = err
+			}
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
 			}
 
 			deliver(c)
@@ -499,6 +508,12 @@ var launch = func(ctx context.Context, name, target string) error {
 }
 
 // deviceAnswer is the device authorization endpoint's answer.
+// deviceWords are the refusals billet's edge gives a device authorization's
+// request, as distinct from its polling.
+var deviceWords = map[string]bool{
+	"invalid_request": true, "unauthorized_client": true, "invalid_scope": true, "invalid_target": true,
+}
+
 type deviceAnswer struct {
 	DeviceCode              string `json:"device_code"`
 	UserCode                string `json:"user_code"`
@@ -558,7 +573,7 @@ func deviceLogin(ctx context.Context, env cli.Env, hc *http.Client, access *acce
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in; try again", origin, resp.StatusCode)
 	case decodeErr != nil:
 		return tokenAnswer{}, fmt.Errorf("%s answered %d to a device sign-in, not as one", origin, resp.StatusCode)
-	case resp.StatusCode == http.StatusBadRequest && oauthWords[d.Error] && d.DeviceCode == "" && d.UserCode == "":
+	case resp.StatusCode == http.StatusBadRequest && deviceWords[d.Error] && d.DeviceCode == "" && d.UserCode == "":
 		return tokenAnswer{}, fmt.Errorf("the control plane refused a device sign-in (%s)", oauthWord(d.Error))
 	case resp.StatusCode != http.StatusOK || d.Error != "":
 		// ANYTHING ELSE THAT IS NOT A PLAIN ANSWER, an error on a 200 or a refusal
@@ -660,9 +675,15 @@ func logout(ctx context.Context, env cli.Env, args []string) error {
 	if err == nil {
 		err = c.revoke(ctx)
 	}
-	if err != nil {
+	switch {
+	case err != nil:
 		fmt.Fprintf(env.Stderr, "the control plane could not be told to end this sign-in (%v); an operator ends it "+
 			"with `billet sessions revoke`\n", err)
+	case creds.RefreshToken == "":
+		// AN ACCESS TOKEN A REFRESH REPLACED IS ONE THE CONTROL PLANE NO LONGER KNOWS,
+		// and its answer is the same either way.
+		fmt.Fprintln(env.Stderr, "only the sign-in's access token was left, so whether its grant ended is not "+
+			"known; an operator makes sure with `billet sessions revoke`")
 	}
 
 	if err := removeCredentials(dir); err != nil {

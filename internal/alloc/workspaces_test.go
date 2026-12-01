@@ -1027,3 +1027,31 @@ func TestTheSameRequestAgainRecordsNothingMore(t *testing.T) {
 			again.Epoch, again.RequestedBy, first.RequestedAt, again.RequestedAt)
 	}
 }
+
+// A DESTROY ASKED OF A WORKSPACE ALREADY BEING DESTROYED, with no request of its
+// own (a restore that never started), records nothing either.
+func TestADestroyOfAWorkspaceBeingDestroyedRecordsNothing(t *testing.T) {
+	ctx := t.Context()
+
+	a, epoch := newWorkspaceAllocator(t)
+	g := publishedGolden(t, a, epoch)
+	ws, c := createWorkspace(t, a, g, "never-started")
+
+	if err := a.MarkComputeRefused(ctx, c.ID, c.Epoch, "the restore never started", false); err != nil {
+		t.Fatalf("MarkComputeRefused: %v", err)
+	}
+	before := wsOf(t, a, ws.ID)
+	if before.State != workspace.StateDestroying || before.Request != workspace.RequestNone {
+		t.Fatalf("a restore that never started left the workspace %s with request %q", before.State, before.Request)
+	}
+
+	if err := a.RequestWorkspace(ctx, ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("a destroy of a workspace being destroyed: %v", err)
+	}
+	after := wsOf(t, a, ws.ID)
+
+	if after.Epoch != before.Epoch || after.Request != workspace.RequestNone || after.RequestedBy != "" {
+		t.Errorf("a destroy of a workspace being destroyed was recorded: epoch %d to %d, request %q by %q",
+			before.Epoch, after.Epoch, after.Request, after.RequestedBy)
+	}
+}

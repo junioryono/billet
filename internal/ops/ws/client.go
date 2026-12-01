@@ -434,7 +434,7 @@ func (c *client) do(ctx context.Context, method, path string, body, out any) err
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return refusalFrom(resp.StatusCode, raw)
+		return refusalFrom(resp.StatusCode, raw, req.Header)
 	}
 
 	if out == nil {
@@ -472,13 +472,29 @@ func (e *apiError) Error() string {
 }
 
 // refusalFrom is an answer that is not a success: the edge's error body, or its
-// status alone when the body is not one.
-func refusalFrom(status int, raw []byte) error {
+// status alone when the body is not one or repeats a credential the request sent.
+func refusalFrom(status int, raw []byte, sent http.Header) error {
 	var body errorBody
-	if json.Unmarshal(raw, &body) != nil || body.Error.Message == "" {
+	if json.Unmarshal(raw, &body) != nil || body.Error.Message == "" || echoes(body.Error.Message, sent) ||
+		echoes(body.Error.Code, sent) {
 		return &apiError{status: status, code: "", message: fmt.Sprintf("the control plane answered %d %s", status,
 			http.StatusText(status))}
 	}
 
 	return &apiError{status: status, code: body.Error.Code, message: body.Error.Message}
+}
+
+// echoes says words repeat a credential the request carried: its bearer or an
+// Access credential.
+func echoes(words string, sent http.Header) bool {
+	for _, name := range []string{"Authorization", "Cf-Access-Token", "Cf-Access-Client-Secret"} {
+		for _, v := range sent.Values(name) {
+			v = strings.TrimPrefix(v, "Bearer ")
+			if len(v) >= 8 && strings.Contains(words, v) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
