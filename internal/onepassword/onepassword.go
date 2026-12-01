@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -484,12 +485,20 @@ const reapGrace = 10 * time.Second
 const superviseFor = 10 * time.Minute
 
 // supervisors are the supervisors still running, which a process waits for before
-// it exits (Drain): one that died with it would leave what it was killing running.
-var supervisors sync.WaitGroup
+// it exits (Drain): one that died with it would leave what it was killing running;
+// and gaveUp counts those that ended with op's group still holding something. One
+// tracker for the process, as a CLI runs one sync: a long-lived caller (a scheduled
+// sync) gives each its own before it exists.
+var (
+	supervisors sync.WaitGroup
+	gaveUp      atomic.Int32
+)
 
 // Drain waits for every supervisor this process started to finish, at most until ctx
-// ends, and reports whether they all did. A process that ran a read calls it before
-// it exits: a supervisor is a goroutine, and dies with the process.
+// ends, and reports whether they all did and left op's group empty: false when one
+// is still running, or ended with something op started still alive, the token in its
+// environment. A process that ran a read calls it before it exits: a supervisor is a
+// goroutine, and dies with the process.
 func Drain(ctx context.Context) bool {
 	done := make(chan struct{})
 
@@ -500,7 +509,7 @@ func Drain(ctx context.Context) bool {
 
 	select {
 	case <-done:
-		return true
+		return gaveUp.Load() == 0
 	case <-ctx.Done():
 		return false
 	}
@@ -512,7 +521,9 @@ const SuperviseFor = superviseFor
 // supervise goes on killing op's group until op is alone in it, or superviseFor has
 // passed, and then reaps op: the only waiter op has once a read gave up on it.
 func supervise(cmd *exec.Cmd, untilAlone func(int, time.Time) bool) {
-	untilAlone(cmd.Process.Pid, time.Now().Add(superviseFor))
+	if !untilAlone(cmd.Process.Pid, time.Now().Add(superviseFor)) {
+		gaveUp.Add(1)
+	}
 
 	_ = cmd.Wait() //nolint:errcheck // nothing waits on this answer; the read already withheld its value.
 }
@@ -660,12 +671,24 @@ func checkOp(path string) error {
 			continue
 		}
 
-		if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) {
+		// ONE NAME FOR THE FILE: a hard link another user made, in a directory they
+		// could create entries in, would carry root's file under their name.
+		if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 || !trustedEntry(fi, false) || links(fi) != 1 {
 			return ErrUntrustedOp
 		}
 	}
 
 	return nil
+}
+
+// links is how many names fi has, zero when it cannot be read.
+func links(fi os.FileInfo) uint64 {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0
+	}
+
+	return uint64(st.Nlink)
 }
 
 // trustedEntry is a file or a directory owned by root or by this process's user

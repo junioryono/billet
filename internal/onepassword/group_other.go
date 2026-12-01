@@ -13,6 +13,7 @@ const epermProvedLater = false
 // proved after the reap.
 func killUntilAlone(int, time.Time) bool { return true }
 
-// ownershipHonoured is macOS's question alone: Linux has no mount that ignores the
-// owners its files record.
+// ownershipHonoured is macOS's question alone. On Linux a network or FUSE file
+// system reports owners another machine or a daemon chose, and is not refused here:
+// ADR-043 says so, and the operator names op on a local file system.
 func ownershipHonoured(string) bool { return true }

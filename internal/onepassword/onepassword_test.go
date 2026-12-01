@@ -786,3 +786,52 @@ func TestAReadThatCannotSetUpNeverRanOp(t *testing.T) {
 		t.Errorf("op ran for a read that could not set up: %v", err)
 	}
 }
+
+// A SUPERVISOR THAT ENDS WITH SOMETHING OP STARTED STILL ALIVE IS ONE DRAIN REPORTS:
+// the process that drains says so, rather than exiting as if op's group were empty.
+func TestDrainReportsASupervisorThatGaveUp(t *testing.T) {
+	path, _ := fakeOp(t, `printf value`)
+
+	t.Cleanup(func() { gaveUp.Store(0) })
+
+	var calls atomic.Int32
+
+	r := Runner{Path: path, Max: 64, hooks: &hooks{
+		untilAlone: func(int, time.Time) bool {
+			calls.Add(1)
+
+			return false
+		},
+		superviseUntilAlone: func(int, time.Time) bool { return false },
+	}}
+
+	if _, err := r.Read(t.Context(), tok(t), field); !errors.Is(err, ErrUnread) {
+		t.Fatalf("a read that gave up on op's group: %v, want ErrUnread", err)
+	}
+
+	ctx, stop := context.WithTimeout(t.Context(), 30*time.Second)
+	defer stop()
+
+	if Drain(ctx) {
+		t.Error("Drain reported everything gone after a supervisor gave up")
+	}
+}
+
+// AN OP WITH A SECOND NAME IS NEVER RUN: a hard link another user made would carry
+// root's file under their name.
+func TestAnOpWithASecondNameIsNeverRun(t *testing.T) {
+	path, dir := fakeOp(t, `printf v`)
+
+	if err := os.Link(path, filepath.Join(realTempDir(t), "second")); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := (Runner{Path: path, Max: 64}).Read(t.Context(), tok(t), field); !errors.Is(err, ErrUntrustedOp) ||
+		got != nil {
+		t.Errorf("an op with two names: %q, %v; want ErrUntrustedOp", got, err)
+	}
+
+	if _, err := os.Stat(dir + "/args"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("an op with two names was started: %v", err)
+	}
+}

@@ -275,11 +275,7 @@ func syncSource(ctx context.Context, env cli.Env, args []string) error {
 	// WHAT OP LEFT IS KILLED BEFORE THIS PROCESS EXITS: a read that could not prove
 	// op's group empty left it to a supervisor, a goroutine that would die with the
 	// process and leave the token in what it was killing.
-	drain, stop := context.WithTimeout(context.WithoutCancel(ctx), onepassword.SuperviseFor)
-	drained := onepassword.Drain(drain)
-
-	stop()
-
+	drained := drainSupervisors(ctx, env)
 	if !drained {
 		fmt.Fprintln(env.Stderr, "billet: op left processes that could not be killed; look for op still running "+
 			"as this user")
@@ -297,4 +293,26 @@ func syncSource(ctx context.Context, env cli.Env, args []string) error {
 		"its next delivery.\n", report.Source.Name, report.Read, report.Changed)
 
 	return nil
+}
+
+// drainSupervisors waits for what op left to be killed, saying so when it has to wait
+// at all, and reports whether everything op started is gone.
+func drainSupervisors(ctx context.Context, env cli.Env) bool {
+	base := context.WithoutCancel(ctx)
+
+	quick, stop := context.WithTimeout(base, 100*time.Millisecond)
+	drained := onepassword.Drain(quick)
+
+	stop()
+
+	if drained {
+		return true
+	}
+
+	fmt.Fprintf(env.Stderr, "billet: waiting up to %s for processes op left to be killed\n", onepassword.SuperviseFor)
+
+	rest, stop := context.WithTimeout(base, onepassword.SuperviseFor)
+	defer stop()
+
+	return onepassword.Drain(rest)
 }
