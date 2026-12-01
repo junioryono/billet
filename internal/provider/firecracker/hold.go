@@ -124,13 +124,13 @@ func (p *Provider) releaseHold(ctx context.Context, instance string) error {
 		return nil
 	}
 
-	exchange := func(stream io.Reader) error {
+	exchange := func(stream io.Reader, wrote func()) error {
 		rw, ok := stream.(io.ReadWriter)
 		if !ok {
 			return errors.New("the guest's stream cannot be written")
 		}
 
-		return guesthold.ReleaseHeldIf(rw, abandoned, func() { written.Store(true) })
+		return guesthold.ReleaseHeldIf(rw, abandoned, wrote)
 	}
 
 	bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.releaseBound)
@@ -178,13 +178,17 @@ func (p *Provider) releaseHold(ctx context.Context, instance string) error {
 
 // releaseOnce is one connection of a release: on the release's own bound, and, until
 // "release" is written whole, on its caller's too, so the caller's ending interrupts
-// the dial, the handshake or the exchange it is in, and once it is written the
+// the dial, the handshake or the exchange it is in. From the moment it is written whole
+// the caller's ending ends nothing, this exchange's answer among it, and the
 // confirmation goes on whatever the caller does.
 func (p *Provider) releaseOnce(
-	caller, bounded context.Context, written *atomic.Bool, instance string, exchange func(io.Reader) error,
+	caller, bounded context.Context, written *atomic.Bool, instance string,
+	exchange func(stream io.Reader, wrote func()) error,
 ) error {
 	if written.Load() {
-		return p.askOnce(bounded, instance, holdExchange, exchange)
+		return p.askOnce(bounded, instance, holdExchange, func(stream io.Reader) error {
+			return exchange(stream, func() { written.Store(true) })
+		})
 	}
 
 	once, cancel := context.WithCancel(bounded)
@@ -193,7 +197,12 @@ func (p *Provider) releaseOnce(
 	stop := context.AfterFunc(caller, cancel)
 	defer stop()
 
-	return p.askOnce(once, instance, holdExchange, exchange)
+	return p.askOnce(once, instance, holdExchange, func(stream io.Reader) error {
+		return exchange(stream, func() {
+			written.Store(true)
+			stop()
+		})
+	})
 }
 
 // errAbandoned is a release whose caller gave up before its "release" was written: the

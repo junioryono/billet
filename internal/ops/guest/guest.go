@@ -127,7 +127,12 @@ func hold(ctx context.Context, env cli.Env, args []string) error {
 				return guesthold.RefusedUnsupported
 			}
 
-			return barrier.Unfit(ctx)
+			// BOUNDED BELOW THE GREETING'S OWN DEADLINE: the hold answers one connection at a
+			// time, and an inventory that does not end would keep every other unanswered.
+			unfit, cancel := context.WithTimeout(ctx, guestunique.UnfitBound)
+			defer cancel()
+
+			return barrier.Unfit(unfit)
 		},
 		Prove: func(host, received time.Time) (guesthold.Identity, string) {
 			if barrier == nil {

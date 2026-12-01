@@ -195,6 +195,11 @@ func TestRealFirecrackerRestoresAGoldenAsManyForks(t *testing.T) {
 
 				uids[res.UID], taps[res.Tap] = name, name
 
+				// RELEASED, which the node records only on the guest's "released".
+				if !res.Released {
+					t.Errorf("%s is not recorded released", name)
+				}
+
 				// PROVED UNIQUE, AND NONE ANOTHER FORK'S.
 				if res.Unique == nil {
 					t.Errorf("%s was released with no proof it is unique", name)

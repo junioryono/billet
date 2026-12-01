@@ -42,16 +42,7 @@ func New(logger *slog.Logger) (*Barrier, error) {
 		logger:   logger,
 	}
 
-	records, err := readKernelLog()
-	if err != nil {
-		return nil, fmt.Errorf("guestunique: read the kernel's log: %w", err)
-	}
-
-	if len(records) > 0 {
-		b.heldSeq, b.held = records[len(records)-1].Seq, true
-	}
-
-	if err := b.Begin(); err != nil {
+	if err := b.start(readKernelLog); err != nil {
 		return nil, err
 	}
 

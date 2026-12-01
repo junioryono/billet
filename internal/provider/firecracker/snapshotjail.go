@@ -343,7 +343,7 @@ func (p *Provider) restoreInto(
 
 	// READ AGAIN rather than taken from res, under the lease's lock the start holds, so
 	// nothing recorded since the claim is written back over.
-	recorded, err := resourcesOf(j)
+	recorded, err := claimedResources(j, res)
 	if err != nil {
 		return nil, err
 	}

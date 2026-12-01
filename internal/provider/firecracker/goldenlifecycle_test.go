@@ -715,6 +715,73 @@ func TestAReleaseWrittenWholeIsConfirmedAfterItsCallerGaveUp(t *testing.T) {
 	}
 }
 
+// A RELEASE WRITTEN WHOLE IS HEARD ON ITS OWN CONNECTION after its caller gave up: the
+// caller's ending stops at the write, so the guest's first answer is read rather than
+// cut off and asked for again.
+func TestAReleaseWrittenWholeIsHeardOnItsOwnConnection(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// THE CALLER GIVES UP AFTER THE GUEST HAS READ THE WHOLE RELEASE, before it answers.
+	h.hold.mu.Lock()
+	h.hold.slowReleased = 300 * time.Millisecond
+	h.hold.beforeRelease = func(string) {
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+		}()
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(ctx, aRestoreSpec(), "gold-1", h.theEvidence(t)); err != nil {
+		t.Fatalf("Restore whose caller gave up after its release was written = %v, want it confirmed", err)
+	}
+
+	if events := h.hold.events(); slices.Contains(events, "released again "+theInstance) {
+		t.Errorf("the guest's first answer was cut off and asked for again: %v", events)
+	}
+}
+
+// A FORK IS RECORDED RELEASED ONLY ON THE RECORD ITS CLAIM WROTE: one gone from under
+// the restore is not written back as a release with nothing claimed in it.
+func TestARecordGoneFromUnderARestoreIsNotWrittenBack(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t)
+	publish(t, h, "gold-1", 0o444)
+
+	h.hold.mu.Lock()
+	h.hold.whileProving = func(string) {
+		if err := os.Remove(h.p.jailFor(theInstance).resourceFile()); err != nil {
+			t.Error(err)
+		}
+	}
+	h.hold.mu.Unlock()
+
+	h.mu.Lock()
+	h.onJailer = func(id string) { h.serveVMM(t, id) }
+	h.mu.Unlock()
+
+	if _, err := h.p.Restore(t.Context(), aRestoreSpec(), "gold-1", h.theEvidence(t)); err == nil {
+		t.Fatal("a restore whose record went from under it succeeded")
+	}
+
+	for _, e := range h.hold.events() {
+		if strings.HasPrefix(e, "released ") {
+			t.Errorf("a fork whose record went from under it was released: %v", h.hold.events())
+		}
+	}
+}
+
 // A RELEASE WHOSE GUEST CANNOT BE REACHED ENDS WITH ITS CALLER: nothing was written, so
 // a caller that gave up while every dial failed is a fork never released, and is not
 // waited on for the release's own bound.

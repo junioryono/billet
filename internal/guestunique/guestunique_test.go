@@ -38,11 +38,20 @@ type aGuest struct {
 	// state is what `systemctl is-system-running --wait` prints, and stateErr its error.
 	state    string
 	stateErr error
-	// appear is units that run once the barrier has judged what runs, and startedAt
-	// when systemd says each was started, in microseconds since boot.
+	// appear is units that run once the clock is read, after the second mark, and
+	// startedAt when systemd
+	// says each was started, in microseconds since boot; during is units that run once
+	// the barrier has judged what runs until each is stopped, unless endless.
 	appear    []string
 	startedAt map[string]uint64
+	during    []string
+	endless   bool
 	judged    bool
+	stepped   bool
+	// sockets is each on-demand socket's state, stopped unless named, and jobsLeft how
+	// many commands systemd's jobs go on for; a unit of during runs only once they end.
+	sockets  map[string]string
+	jobsLeft int
 	// killed is every pid the barrier killed, and kill a test's own kill, if it has one.
 	killed []int
 	kill   func(pid int, same func() bool) error
@@ -196,9 +205,12 @@ func newGuest(t *testing.T) *aGuest {
 			return []Record{{Seq: 372, Message: "earlier"}, {Seq: 373, Message: "at the hold"},
 				{Seq: 374, Message: reseedMessage}}, nil
 		},
+		// THE CLOCK IS READ ONLY ONCE THE SECOND MARK IS TAKEN (clockCurrent).
 		now: func() time.Time {
 			g.mu.Lock()
 			defer g.mu.Unlock()
+
+			g.stepped = true
 
 			return g.clock
 		},
@@ -239,7 +251,16 @@ func newGuest(t *testing.T) *aGuest {
 				return slices.Clone(goldenUnits), nil
 			}
 
-			return append(slices.Clone(goldenUnits), g.appear...), nil
+			now := slices.Clone(goldenUnits)
+			if g.jobsLeft == 0 {
+				now = append(now, g.during...)
+			}
+
+			if g.stepped {
+				now = append(now, g.appear...)
+			}
+
+			return now, nil
 		},
 		// A KILLED PROCESS IS GONE: its stat is removed, as the kernel's is.
 		kill: func(pid int, same func() bool) error {
@@ -274,6 +295,8 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 	g.mu.Lock()
 	g.ran = append(g.ran, line)
 	g.bounds[line] = bound
+	jobs := g.jobsLeft
+	g.jobsLeft = max(0, g.jobsLeft-1)
 	g.mu.Unlock()
 
 	switch {
@@ -310,7 +333,7 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 		g.mu.Lock()
 		defer g.mu.Unlock()
 
-		for _, p := range g.appear {
+		for _, p := range slices.Concat(g.appear, g.during) {
 			if filepath.Base(p) == unit {
 				return "/" + p + "\n", nil
 			}
@@ -325,7 +348,30 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 	case line == "systemctl show --property=EnvironmentFiles --value ssh.service":
 		return "/etc/default/ssh (ignore_errors=yes)\n", nil
 	case name == "systemctl" && args[0] == "show" && args[1] == "--property=ActiveState":
-		return "active\n", nil
+		g.mu.Lock()
+		defer g.mu.Unlock()
+
+		if state, ok := g.sockets[args[3]]; ok {
+			return state + "\n", nil
+		}
+
+		return "inactive\n", nil
+	case name == "systemctl" && len(args) == 2 && strings.HasSuffix(args[1], ".socket") &&
+		(args[0] == "stop" || args[0] == "start"):
+		g.mu.Lock()
+		defer g.mu.Unlock()
+
+		if g.sockets == nil {
+			g.sockets = map[string]string{}
+		}
+
+		g.sockets[args[1]] = map[string]string{"stop": "inactive", "start": "active"}[args[0]]
+	case line == "systemctl show --property=Accept --value ssh.socket":
+		return "no\n", nil
+	case line == "systemctl list-jobs --no-legend --no-pager":
+		if jobs > 0 {
+			return "7 systemd-networkd-wait-online.service start running\n", nil
+		}
 	case line == "/usr/sbin/sshd -T":
 		// THE KEYS IT WOULD LOAD, its defaults: those under /etc/ssh, as the guest names
 		// them.
@@ -361,9 +407,15 @@ func (g *aGuest) output(_ context.Context, bound time.Duration, name string, arg
 		id, err := os.ReadFile(g.b.path("/etc/machine-id"))
 
 		return `s "` + strings.TrimSpace(string(id)) + `"` + "\n", err
-	case line == "systemctl stop snapd.service":
+	case name == "systemctl" && args[0] == "stop" && len(args) == 2:
+		g.mu.Lock()
+		if !g.endless {
+			g.during = slices.DeleteFunc(g.during, func(p string) bool { return filepath.Base(p) == args[1] })
+		}
+		g.mu.Unlock()
+
 		// THE WAITED STOP IS WHAT HANGS on the golden's work, so the kill comes first.
-		killed, err := os.ReadFile(g.b.path(cgroupRoot + "/system.slice/snapd.service/cgroup.kill"))
+		killed, err := os.ReadFile(g.b.path(cgroupRoot + "/system.slice/" + args[1] + "/cgroup.kill"))
 		if err == nil && string(killed) != "1" {
 			return "", errors.New("the stop was waited for before the kill")
 		}
@@ -535,7 +587,8 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 			files(unit), "systemctl show --property=EnvironmentFiles --value " + unit}
 	}
 	layouts := slices.Concat(sshUnit("ssh.service"), sshUnit("sshd.service"),
-		[]string{"systemctl show-environment", "/usr/sbin/sshd -T", execStart("docker.service"), files("docker.service")})
+		[]string{"systemctl show-environment", "/usr/sbin/sshd -T", "systemctl show --property=Accept --value ssh.socket",
+			execStart("docker.service"), files("docker.service")})
 
 	wantRan := slices.Concat(
 		layouts,
@@ -546,6 +599,11 @@ func TestAForkThatPassesHoldsNothingOfItsGoldens(t *testing.T) {
 		[]string{"systemctl stop --no-block snapd.service", show("snapd.service"), "systemctl stop snapd.service",
 			"systemctl reset-failed snapd.service"},
 		again("systemd-journald.service"), again("systemd-networkd.service"), again("systemd-timesyncd.service"),
+		[]string{"systemctl list-jobs --no-legend --no-pager",
+			"systemctl show --property=RootDirectory --property=RootImage --property=BindPaths " +
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service " +
+				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service " +
+				"systemd-timesyncd.service"},
 		[]string{"set the clock", active("cron.service"), active("dbus.service"), active("rsyslog.service"),
 			active("systemd-journald.service"), active("systemd-networkd.service"), active("systemd-timesyncd.service")},
 		layouts,
@@ -842,6 +900,122 @@ func TestAUnitThatCameWhileTheBarrierRanIsDated(t *testing.T) {
 	}
 }
 
+// WHAT SYSTEMD STARTED WHILE THE SERVICES STARTED AGAIN IS ENDED WHOLE before the
+// second mark, round by round: it started before every service was the fork's. One the
+// barrier does not know, a scope, a cgroup no unit names and units that keep coming are
+// refused.
+func TestWhatCameWhileTheServicesStartedIsEnded(t *testing.T) {
+	t.Parallel()
+
+	const came = "system.slice/systemd-networkd-wait-online.service"
+
+	g := newGuest(t)
+	g.during = []string{came}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("a fork whose networkd brought its wait-online back: Prove refused %q", refusal)
+	}
+
+	ended := slices.Index(g.ran, "systemctl stop --no-block systemd-networkd-wait-online.service")
+	last := slices.Index(g.ran, "systemctl restart systemd-timesyncd.service")
+
+	if ended < 0 || ended < last || !slices.Contains(g.ran, "systemctl reset-failed systemd-networkd-wait-online.service") {
+		t.Errorf("the barrier ran %v, want what came ended after the last restart", g.ran)
+	}
+
+	killed, err := os.ReadFile(g.b.path(cgroupRoot + "/" + came + "/cgroup.kill"))
+	if err == nil && string(killed) != "1" {
+		t.Errorf("what came was not killed whole: cgroup.kill holds %q", killed)
+	}
+
+	for name, unit := range map[string]string{
+		"a unit the barrier does not know": "system.slice/apt-daily.service",
+		"a scope":                          "user.slice/user-1000.slice/session-9.scope",
+		"a cgroup no unit names":           "a-container",
+	} {
+		g := newGuest(t)
+		g.during = []string{unit}
+
+		if refusal := g.prove(t); refusal != guesthold.RefusedServices {
+			t.Errorf("%s came while the services started again: Prove = %q, want %q", name, refusal,
+				guesthold.RefusedServices)
+		}
+
+		if slices.ContainsFunc(g.ran, func(line string) bool {
+			return strings.HasPrefix(line, "systemctl stop --no-block "+filepath.Base(unit))
+		}) {
+			t.Errorf("%s was ended rather than refused", name)
+		}
+	}
+
+	// A UNIT SYSTEMD STARTS WITH A JOB IT GOES ON WITH after the restart that asked for it
+	// returned is waited for, and ended.
+	g = newGuest(t)
+	g.during = []string{came}
+
+	output := g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if strings.Join(append([]string{cmd}, args...), " ") == "systemctl restart systemd-timesyncd.service" {
+			g.mu.Lock()
+			g.jobsLeft = 3
+			g.mu.Unlock()
+		}
+
+		return output(ctx, bound, cmd, args...)
+	}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("a unit whose job ran on past its restart: Prove refused %q", refusal)
+	}
+
+	if !slices.Contains(g.ran, "systemctl stop --no-block systemd-networkd-wait-online.service") {
+		t.Errorf("a unit whose job ran on past its restart was not ended: the barrier ran %v", g.ran)
+	}
+
+	// JOBS THAT DO NOT END are a refusal at the wait's bound.
+	g = newGuest(t)
+
+	output = g.b.output
+	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
+		if strings.Join(append([]string{cmd}, args...), " ") == "systemctl list-jobs --no-legend --no-pager" {
+			return "7 apt-daily.service start waiting\n", nil
+		}
+
+		return output(ctx, bound, cmd, args...)
+	}
+
+	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
+		t.Errorf("jobs that do not end: Prove = %q, want %q", refusal, guesthold.RefusedServices)
+	}
+
+	if g.slept < jobsWait || g.slept > jobsWait+time.Second {
+		t.Errorf("jobs that do not end were waited on for %s, want %s", g.slept, jobsWait)
+	}
+
+	// STARTED AFTER THE SECOND MARK by systemd's account, so nothing but the rounds'
+	// bound refuses it.
+	g = newGuest(t)
+	g.during = []string{came}
+	g.endless = true
+	g.startedAt = map[string]uint64{filepath.Base(came): 1_000_500_000}
+
+	if refusal := g.prove(t); refusal != guesthold.RefusedServices {
+		t.Errorf("a unit that keeps coming: Prove = %q, want %q", refusal, guesthold.RefusedServices)
+	}
+
+	stops := 0
+
+	for _, line := range g.ran {
+		if line == "systemctl stop --no-block systemd-networkd-wait-online.service" {
+			stops++
+		}
+	}
+
+	if stops != cameRounds {
+		t.Errorf("a unit that keeps coming was ended %d times, want %d", stops, cameRounds)
+	}
+}
+
 // THE GOLDEN QUIETS THE ON-DEMAND SOCKETS ONCE IT SETTLES, and a fork opens them only
 // once it is proved: nothing the golden queued on one is served in a fork. A socket not
 // listening is left alone, and one in a state the barrier cannot tell makes the golden
@@ -851,23 +1025,26 @@ func TestTheGoldenQuietsTheOnDemandSockets(t *testing.T) {
 
 	g := newGuest(t)
 	g.b.settled = false
-
-	state := map[string]string{"podman.socket": "inactive\n", "snapd.socket": "active\n"}
-
-	output := g.b.output
-	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
-		if cmd == "systemctl" && args[0] == "show" && args[1] == "--property=ActiveState" {
-			return state[args[3]], nil
-		}
-
-		return output(ctx, bound, cmd, args...)
-	}
+	g.sockets = map[string]string{"podman.socket": "inactive", "snapd.socket": "active"}
 
 	g.b.Settle(t.Context())
 
 	if why := g.b.Unfit(t.Context()); why != "" {
 		t.Fatalf("a golden that quieted its sockets: Unfit = %q", why)
 	}
+
+	// STARTED AGAIN SINCE, by anything: a golden captured listening is unfit.
+	g.mu.Lock()
+	g.sockets["snapd.socket"] = "active"
+	g.mu.Unlock()
+
+	if why := g.b.Unfit(t.Context()); why != guesthold.RefusedServices {
+		t.Errorf("a golden whose quieted socket listens again: Unfit = %q, want %q", why, guesthold.RefusedServices)
+	}
+
+	g.mu.Lock()
+	g.sockets["snapd.socket"] = "inactive"
+	g.mu.Unlock()
 
 	if !slices.Contains(g.ran, "systemctl stop snapd.socket") || slices.Contains(g.ran, "systemctl stop podman.socket") {
 		t.Errorf("the golden stopped %v, want only the socket that was listening", g.ran)
@@ -895,15 +1072,7 @@ func TestTheGoldenQuietsTheOnDemandSockets(t *testing.T) {
 
 	g = newGuest(t)
 	g.b.settled = false
-
-	output = g.b.output
-	g.b.output = func(ctx context.Context, bound time.Duration, cmd string, args ...string) (string, error) {
-		if cmd == "systemctl" && args[0] == "show" && args[1] == "--property=ActiveState" {
-			return "deactivating\n", nil
-		}
-
-		return output(ctx, bound, cmd, args...)
-	}
+	g.sockets = map[string]string{"snapd.socket": "deactivating"}
 
 	g.b.Settle(t.Context())
 
@@ -1087,6 +1256,46 @@ func TestWhatTheDaemonsWouldLoadIsAccountedFor(t *testing.T) {
 		"the golden's name put back in /etc/hosts": {func(g *aGuest) {
 			during(g, func() { write(g, "/etc/hosts", "127.0.1.1 billet-guest\n") })
 		}, guesthold.RefusedIdentity},
+		"an SSH server started for each connection": {func(g *aGuest) {
+			answer(g, "systemctl show --property=Accept --value ssh.socket", "yes\n")
+		}, guesthold.RefusedIdentity},
+		"a unit started again with paths bound of its own": {func(g *aGuest) {
+			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
+				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
+				"systemd-timesyncd.service", "RootDirectory=\nBindPaths=\n\nRootDirectory=\n"+
+				"BindReadOnlyPaths=/srv/id:/etc/machine-id\n")
+		}, guesthold.RefusedIdentity},
+		"units started again, as systemd lists them": {func(g *aGuest) {
+			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
+				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
+				"systemd-timesyncd.service", "RootDirectory=\nBindPaths=\n\nRootDirectory=\nMountImages=\n")
+		}, ""},
+		"an answer the barrier cannot read": {func(g *aGuest) {
+			answer(g, "systemctl show --property=RootDirectory --property=RootImage --property=BindPaths "+
+				"--property=BindReadOnlyPaths --property=TemporaryFileSystem --property=MountImages cron.service "+
+				"dbus.service rsyslog.service snapd.service systemd-journald.service systemd-networkd.service "+
+				"systemd-timesyncd.service", "a line\n")
+		}, guesthold.RefusedIdentity},
+		"Docker's older key a link to another": {func(g *aGuest) {
+			write(g, "/srv/key.json", "{}")
+
+			if err := os.Symlink(g.b.path("/srv/key.json"), g.b.path(dockerKey)); err != nil {
+				t.Fatal(err)
+			}
+		}, guesthold.RefusedIdentity},
+		"Docker's older key one of two names": {func(g *aGuest) {
+			write(g, dockerKey, "{}")
+
+			if err := os.Link(g.b.path(dockerKey), g.b.path("/etc/docker/kept.json")); err != nil {
+				t.Fatal(err)
+			}
+		}, guesthold.RefusedIdentity},
+		"Docker's older key a file of its own": {func(g *aGuest) { write(g, dockerKey, "{}") }, ""},
+		"the golden's name in another case put back in /etc/hosts": {func(g *aGuest) {
+			during(g, func() { write(g, "/etc/hosts", "127.0.1.1 BILLET-GUEST\n") })
+		}, guesthold.RefusedIdentity},
 		"an empty option and a comment": {func(g *aGuest) {
 			write(g, sshdOptions, "# SSHD_OPTS=-h /srv/key\nSSHD_OPTS=\"\"\n")
 		}, ""},
@@ -1118,6 +1327,21 @@ func TestACommentInHostsIsTheCommentsOwn(t *testing.T) {
 	if hosts, want := g.read(t, "/etc/hosts"), "127.0.1.1 "+g.hostname+" #the guest\n"; hosts != want {
 		t.Errorf("/etc/hosts is %q, want %q", hosts, want)
 	}
+
+	// A NAME IN ANOTHER CASE IS THE NAME: a lookup in /etc/hosts ignores case.
+	g = newGuest(t)
+
+	if err := os.WriteFile(g.b.path("/etc/hosts"), []byte("127.0.1.1 Billet-Guest localhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if refusal := g.prove(t); refusal != "" {
+		t.Fatalf("Prove refused %q", refusal)
+	}
+
+	if hosts, want := g.read(t, "/etc/hosts"), "127.0.1.1 "+g.hostname+" localhost\n"; hosts != want {
+		t.Errorf("/etc/hosts is %q, want %q", hosts, want)
+	}
 }
 
 // THE LAST VIEW OF WHAT RUNS MUST BE THE GUEST'S TOO: one that shows neither systemd
@@ -1127,12 +1351,14 @@ func TestTheLastViewIsTheGuestsToo(t *testing.T) {
 
 	g := newGuest(t)
 	running := g.b.running
-	judged := false
 
+	// EMPTY ONLY ONCE THE CLOCK IS READ, after the second mark: the view newcomers reads.
 	g.b.running = func(ctx context.Context) ([]string, error) {
-		if !judged {
-			judged = true
+		g.mu.Lock()
+		last := g.stepped
+		g.mu.Unlock()
 
+		if !last {
 			return running(ctx)
 		}
 
@@ -1601,6 +1827,20 @@ func TestAMarkerFromBeforeIsGoneWhenTheHoldBegins(t *testing.T) {
 
 	if err := g.b.Begin(); err != nil {
 		t.Errorf("a hold with no marker to remove: %v", err)
+	}
+
+	// A HOLD THAT CANNOT READ THE KERNEL'S LOG has removed the marker all the same.
+	if err := writeFile(g.b.path(MarkerPath), "an earlier barrier's\n", 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := g.b.start(func() ([]Record, error) { return nil, errors.New("no /dev/kmsg") })
+	if err == nil {
+		t.Fatal("a hold that could not read the kernel's log began")
+	}
+
+	if _, err := os.Stat(g.b.path(MarkerPath)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the marker after a hold that could not read the kernel's log: %v, want it gone", err)
 	}
 }
 

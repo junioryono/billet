@@ -1242,6 +1242,23 @@ func TestAForkNeverRecordedReleasedIsRestoredAfresh(t *testing.T) {
 	if _, err := launchWorkspace(t, h, aCheckoutSpec(t), want); err != nil {
 		t.Fatalf("the launch after the fork was ended: %v", err)
 	}
+
+	// RECORDED RELEASED WITH NO PROOF IT IS UNIQUE, as a node before #938 recorded one:
+	// ended and restored afresh too, never given a checkout.
+	res, err = resourcesOf(j)
+	if err != nil || res.Unique == nil {
+		t.Fatalf("a launched fork's record holds proof %v (%v), want it recorded", res.Unique, err)
+	}
+
+	res.Unique, res.CheckoutDevice, res.CheckoutMarked = nil, "", false
+	if err := h.p.writeResources(j, res); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), aCheckoutSpec(t), "gold-1", want); err == nil ||
+		!strings.Contains(err.Error(), "never recorded released") {
+		t.Fatalf("a re-ask of a fork never recorded unique = %v, want it ended", err)
+	}
 }
 
 // EVERY MAP AND UNMAP OF A CHECKOUT IS MADE UNDER ITS HOST-WIDE LOCK, so two leases'

@@ -333,9 +333,10 @@ func (p *Provider) attachCheckout(ctx context.Context, name, volume string) erro
 		return fmt.Errorf("firecracker: %s is not a workspace's microVM", name)
 	case res.Checkout != "" && res.Checkout != volume:
 		return fmt.Errorf("firecracker: %s holds the checkout %s, not %s", name, bounded(res.Checkout), volume)
-	case res.CheckoutDevice == "" && !res.Released:
+	case res.CheckoutDevice == "" && (!res.Released || res.Unique == nil):
 		// A GUEST NEVER RECORDED RELEASED MAY WAIT AT ITS HOLD FOR EVER, and would never
-		// read what it is told; never attached, it is ended and restored afresh.
+		// read what it is told, and one never recorded proved unique may hold its golden's
+		// identity (#938); never attached, either is ended and restored afresh.
 		return errNeverReleased
 	}
 

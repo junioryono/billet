@@ -810,8 +810,11 @@ type fakeHold struct {
 	// up without acting on it and listen no more, so nothing ever says it was released.
 	loseReleased    bool
 	vanishOnRelease bool
-	released        bool
-	vanished        bool
+	// released and vanished are each fork's, by instance, since its last restore, and
+	// slowReleased delays a guest's first "released".
+	released     map[string]bool
+	vanished     map[string]bool
+	slowReleased time.Duration
 	// notUnique is the reason a guest gives that it cannot make itself unique, and
 	// neverProves makes it hang up on the question without an answer; proved is every
 	// guest that proved itself, and hosts the node's time each was given.
@@ -837,7 +840,8 @@ func (f *fakeHold) restored(instance string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	f.released, f.vanished = false, false
+	delete(f.released, instance)
+	delete(f.vanished, instance)
 	delete(f.proved, instance)
 }
 
@@ -863,7 +867,7 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 	}
 
 	f.mu.Lock()
-	silent, released, unreachable := f.silent || f.vanished, f.released, f.onUnreachable
+	silent, released, unreachable := f.silent || f.vanished[instance], f.released[instance], f.onUnreachable
 	f.mu.Unlock()
 
 	if silent {
@@ -938,7 +942,11 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 			}
 
 			f.mu.Lock()
-			f.vanished = true
+			if f.vanished == nil {
+				f.vanished = map[string]bool{}
+			}
+
+			f.vanished[instance] = true
 			f.mu.Unlock()
 
 			return
@@ -970,13 +978,19 @@ func (f *fakeHold) dial(ctx context.Context, instance string) (io.ReadWriteClose
 		f.record("released " + instance)
 
 		f.mu.Lock()
-		f.released = true
-		lose := f.loseReleased
+		if f.released == nil {
+			f.released = map[string]bool{}
+		}
+
+		f.released[instance] = true
+		lose, slow := f.loseReleased, f.slowReleased
 		f.mu.Unlock()
 
 		if lose {
 			return
 		}
+
+		time.Sleep(slow)
 
 		if _, err := io.WriteString(guest, guesthold.Released+"\n"); err != nil {
 			f.record("unanswered " + instance)

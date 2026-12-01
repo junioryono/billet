@@ -1807,10 +1807,16 @@ func (p *Provider) startAndRestore(ctx context.Context, j jail, spec provider.Sp
 		return nil, err
 	}
 
-	// UNDER THE LEASE'S LOCK THE START HOLDS, read again rather than taken from res.
-	recorded, err := resourcesOf(j)
+	// UNDER THE LEASE'S LOCK THE START HOLDS, read again rather than taken from res, and
+	// only the claim's record with this restore's proof in it: a fork is recorded released
+	// only as one proved unique (#938).
+	recorded, err := claimedResources(j, res)
 	if err != nil {
 		return nil, err
+	}
+
+	if recorded.Unique == nil {
+		return nil, fmt.Errorf("firecracker: %s's record holds no proof that it is unique", j.id)
 	}
 
 	recorded.Released = true
