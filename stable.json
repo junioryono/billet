@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "channel": "stable",
-  "tag": "v0.51.0",
-  "manifest_sha256": "b5fe60442edeb340687f4a141a9d23024d4533abd8b96437136112ceb823ee62",
-  "published_at": "2026-11-29T13:19:26.816013862Z",
-  "expires_at": "2026-12-09T13:19:26.816013862Z",
+  "tag": "v0.52.0",
+  "manifest_sha256": "725633b63479f8637df371d0c27a0d46eff92ea0bea7d2f988fd74924a5915b3",
+  "published_at": "2026-12-01T01:29:52.101699406Z",
+  "expires_at": "2026-12-11T01:29:52.101699406Z",
   "release_immutable": true
 }
