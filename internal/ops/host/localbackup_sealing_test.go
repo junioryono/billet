@@ -396,6 +396,44 @@ func TestARelativeKeyArchiveIsPlacedWhereItIsRead(t *testing.T) {
 	}
 }
 
+// A KEY ARCHIVE'S PATH IS RESOLVED AS IT IS SPELT: a ".." after a link leaves the
+// link's target, not its name, and a path that does not resolve is refused, never
+// taken for one that does.
+func TestAKeyArchivePathIsResolvedAsItIsSpelt(t *testing.T) {
+	base := t.TempDir()
+
+	for _, d := range []string{"vault/work", "vault/archive", "archive", "missing-parent"} {
+		if err := os.MkdirAll(filepath.Join(base, d), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+
+	if err := os.Symlink(filepath.Join(base, "vault", "work"), filepath.Join(base, "link")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	physical, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+
+	t.Chdir(base)
+
+	if got, err := physicalPath("link/../archive"); err != nil ||
+		got != filepath.Join(physical, "vault", "archive") {
+		t.Errorf("link/../archive = %q, %v; want the archive beside the link's target", got, err)
+	}
+
+	if got, err := physicalPath(base + "/link/../archive"); err != nil ||
+		got != filepath.Join(physical, "vault", "archive") {
+		t.Errorf("an absolute link/../archive = %q, %v; want the archive beside the link's target", got, err)
+	}
+
+	if got, err := physicalPath(base + "/absent/../archive"); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("a path through a directory that is not there = %q, %v; want it refused", got, err)
+	}
+}
+
 // A COLLECTION NOT MADE YET HOLDS NOTHING: the first backup of a restored host, whose
 // fetched archive sits beside the identity directory before the key collection is
 // made there, is not refused for what the collection's parent holds.

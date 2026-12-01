@@ -1018,26 +1018,28 @@ func runRestoreAbandon(ctx context.Context, env cli.Env, a *deployarchive.Archiv
 	return nil
 }
 
-// physicalPath is p as the filesystem resolves it: a relative path joined to the
-// working directory's real path, never to the one $PWD spells, then every link
-// followed; a path that does not resolve is answered cleaned, for the read to refuse.
+// physicalPath is p as the filesystem resolves it: every link followed as it is
+// spelt, so a ".." after a link leaves the link's target and never its name, and a
+// relative path made absolute against the working directory's real path, never the
+// one $PWD spells. A path that does not resolve is refused, never guessed at.
 func physicalPath(p string) (string, error) {
-	if !filepath.IsAbs(p) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-
-		if resolved, err := filepath.EvalSymlinks(wd); err == nil {
-			wd = resolved
-		}
-
-		p = filepath.Join(wd, p)
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
 	}
 
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+	if filepath.IsAbs(resolved) {
 		return resolved, nil
 	}
 
-	return filepath.Clean(p), nil
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+
+	if wd, err = filepath.EvalSymlinks(wd); err != nil {
+		return "", err
+	}
+
+	return filepath.Join(wd, resolved), nil
 }
