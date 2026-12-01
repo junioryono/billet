@@ -50,7 +50,9 @@
 // because an alias taken in one function can release the lock in another
 // (`unlock := syscall.ForkLock.Unlock`, captured by a closure that locks
 // plainly), every mention of syscall.ForkLock in a test file that is not one of
-// the plain statements is itself reported, where it is.
+// the plain statements is itself reported, where it is; an Unlock is plain only
+// after its own function's Lock, since one in a closure that took none releases
+// its caller's.
 //
 // WHEN THE WRITE RUNS, NOT WHERE IT IS WRITTEN. A function literal is its own
 // function and starts unlocked, because a closure handed to t.Cleanup or a
@@ -388,14 +390,20 @@ func (c *checker) writer(ident *ast.Ident) (int, bool) {
 	return at, ok
 }
 
-// hasGoto reports whether body has a goto, in closures too: walkBody follows the
-// lock by position, and a jump can skip the Lock.
+// hasGoto reports whether body has a goto of its own: walkBody follows the lock
+// by position, and a jump can skip the Lock. Not in a closure, whose labels a
+// jump cannot leave, and which walkBody judges as its own function.
 func (c *checker) hasGoto(body *ast.BlockStmt) bool {
 	found := false
 
 	ast.Inspect(body, func(n ast.Node) bool {
-		if b, ok := n.(*ast.BranchStmt); ok && b.Tok == token.GOTO {
-			found = true
+		switch n := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.BranchStmt:
+			if n.Tok == token.GOTO {
+				found = true
+			}
 		}
 
 		return !found
@@ -427,8 +435,8 @@ func (c *checker) isDeferredUnlock(stmt ast.Stmt) bool {
 }
 
 // reportUnplainLockUse reports every mention of syscall.ForkLock in file that is
-// not one of the plain statements: a top-level Lock, Unlock or deferred Unlock of
-// a function's body.
+// not one of the plain statements: a top-level Lock of a function's body, or a
+// top-level Unlock or deferred Unlock after one.
 //
 // AT THE MENTION, WHEREVER IT IS. An alias of the lock taken in one function and
 // used in another, `unlock := syscall.ForkLock.Unlock` or `var l sync.Locker =
@@ -453,17 +461,27 @@ func (c *checker) reportUnplainLockUse(file *ast.File) {
 			return true
 		}
 
+		// AN UNLOCK IS PLAIN ONLY AFTER ITS OWN FUNCTION'S LOCK. One in a function
+		// that took no lock releases its caller's: `release := func() {
+		// syscall.ForkLock.Unlock() }`, defined before the Lock and called after
+		// it, would otherwise end a hold walkBody cannot see end.
+		locked := false
+
 		for _, stmt := range body.List {
 			var call *ast.CallExpr
 
 			switch s := stmt.(type) {
 			case *ast.ExprStmt:
-				if x, ok := s.X.(*ast.CallExpr); ok &&
-					(c.isForkLockCall(x, "Lock") || c.isForkLockCall(x, "Unlock")) {
-					call = x
+				if x, ok := s.X.(*ast.CallExpr); ok {
+					switch {
+					case c.isForkLockCall(x, "Lock"):
+						call, locked = x, true
+					case locked && c.isForkLockCall(x, "Unlock"):
+						call = x
+					}
 				}
 			case *ast.DeferStmt:
-				if c.isForkLockCall(s.Call, "Unlock") {
+				if locked && c.isForkLockCall(s.Call, "Unlock") {
 					call = s.Call
 				}
 			}

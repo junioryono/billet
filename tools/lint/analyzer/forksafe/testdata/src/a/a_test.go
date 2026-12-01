@@ -356,17 +356,65 @@ func parentThenSubtest(path string, run func(func())) error {
 	syscall.ForkLock.Unlock()
 
 	run(func() {
+		_ = os.WriteFile(path, nil, 0o700) // want `writes an executable \(mode 0o700\)`
+
 		syscall.ForkLock.Lock()
 		defer syscall.ForkLock.Unlock()
+
+		_ = os.WriteFile(path, nil, 0o755)
 	})
 
 	return err
 }
 
+// A GOTO IN A SUBTEST cannot jump into its parent, so the parent's write keeps
+// the lock it held.
+func parentThenSubtestWithAGoto(path string, run func(func())) error {
+	syscall.ForkLock.Lock()
+	err := os.WriteFile(path, nil, 0o755)
+	syscall.ForkLock.Unlock()
+
+	run(func() {
+		tries := 0
+	retry:
+		tries++
+		if tries < 2 {
+			goto retry
+		}
+	})
+
+	return err
+}
+
+// A CLOSURE THAT ONLY RELEASES, defined before the Lock and called after it, ends
+// a hold no statement of the caller shows ending, so its Unlock is no plain one.
+func releasedByAClosureDefinedFirst(path string) error {
+	release := func() { syscall.ForkLock.Unlock() } // want `syscall.ForkLock used other than as a top-level`
+
+	syscall.ForkLock.Lock()
+	release()
+
+	return os.WriteFile(path, nil, 0o755)
+}
+
+// A CLOSURE INVOKED ON THE SPOT INSIDE THE SAME STATEMENT AS THE WRITE ends the
+// hold for that whole statement.
+func unlockedInsideAnIf(path string, ok bool) error {
+	syscall.ForkLock.Lock()
+
+	if ok {
+		func() { syscall.ForkLock.Unlock() }() // want `syscall.ForkLock used other than as a top-level`
+
+		return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
+	}
+
+	return nil
+}
+
 // A CLOSURE INVOKED ON THE SPOT THAT UNLOCKS ends the hold before the write.
 func unlockedByAnImmediateClosure(path string) error {
 	syscall.ForkLock.Lock()
-	func() { syscall.ForkLock.Unlock() }()
+	func() { syscall.ForkLock.Unlock() }() // want `syscall.ForkLock used other than as a top-level`
 
 	return os.WriteFile(path, nil, 0o755) // want `writes an executable \(mode 0o755\)`
 }

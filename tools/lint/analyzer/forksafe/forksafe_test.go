@@ -23,20 +23,20 @@ import (
 // reasoned suppression and a method of the same name. a.go is not a test file and
 // writes an executable bare, and must stay quiet too.
 //
-// Each rule was broken once and this went red (#995): the //line file name, the
-// goto check, a mention that ends the hold and a deferred Unlock that does not,
-// a go or defer write judged twice, an alias's mention of the lock, the report of
-// every unplain mention and a deferred Unlock counted as one, a lock matched by its
-// name alone, the generated-file filter, go and defer, the read-only open both
-// ways, its access mask narrowed to write-only, its flags read unsigned or judged
-// by sign, unknown flags taken as read-only, the package-level function value,
-// the spread call, the execute bits
-// narrowed to the owner's, os.Root's methods and a method expression's shifted
-// mode and flags on both paths, the closure's own lock, the function value, a
-// plain Unlock, the test-file filter, the non-constant report, and suppress's
-// physical positions for indexing, for lookup and for both (package b maps
-// lined_test.go's lines to 100 and up, and collide_test.go's two writes to one
-// logical line).
+// Each rule was broken once and this went red (#995): the //line file name; the
+// goto check and its stop at a closure; a mention that ends the hold, before the
+// write is judged, and a deferred Unlock that does not; a plain Unlock; an Unlock
+// taken as plain without its function's Lock; the report of every unplain mention
+// and a deferred Unlock counted as one; a lock matched by its name alone; the
+// generated-file and test-file filters; go and defer, and a write they judge
+// twice; the read-only open both ways, its access mask narrowed to write-only,
+// its flags read unsigned or judged by sign, and unknown flags taken as
+// read-only; the function value, at package level too; the spread call; the
+// non-constant report; the execute bits narrowed to the owner's; os.Root's
+// methods and a method expression's shifted mode and flags on both paths; the
+// closure's own lock; and suppress's physical positions for indexing, for lookup
+// and for both (package b maps lined_test.go's lines to 100 and up, and
+// collide_test.go's two writes to one logical line).
 func TestForkSafeFindsBareExecutableWritesAndStaysQuietOtherwise(t *testing.T) {
 	analysistest.Run(t, analysistest.TestData(), forksafe.Analyzer, "a", "b")
 }
