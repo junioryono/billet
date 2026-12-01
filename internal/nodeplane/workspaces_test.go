@@ -93,11 +93,11 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 		}
 	}
 
-	send := func() chan nodeapi.CommandResult {
+	send := func(kind nodeapi.CommandKind) chan nodeapi.CommandResult {
 		answered := make(chan nodeapi.CommandResult, 1)
 
 		go func() {
-			res, _, err := p.WorkspaceCommand(t.Context(), "n1", nodeapi.CommandWorkspaceLaunch,
+			res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind,
 				nodeapi.WorkspaceCommand{Compute: "c1", Network: &nodeapi.WorkspaceNetwork{
 					Allow: []string{"registry.npmjs.org"}, PreviewPorts: []uint16{3000},
 				}}, WorkspaceDispatch{})
@@ -113,36 +113,52 @@ func TestAWorkspaceStartGoesOnlyToANodeThatReadsItsNetworkAndProvesItsFork(t *te
 		return answered
 	}
 
-	// AT THE NETWORK'S WIRE AND BELOW THE RESTORE BARRIER'S: it reads the list, and would
-	// release a fork it never proved unique (#938).
-	register(nodeapi.VersionRestoreBarrier-1, "older")
-	answered := send()
+	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandWorkspaceFork,
+		nodeapi.CommandWorkspaceResume} {
+		// AT THE NETWORK'S WIRE AND BELOW THE RESTORE BARRIER'S: it reads the list, and
+		// would release a fork it never proved unique (#938).
+		register(nodeapi.VersionRestoreBarrier-1, "older-"+string(kind))
+		answered := send(kind)
 
-	if cmd, took, err := p.Poll(t.Context(), "n1", "older"); err != nil || took {
-		t.Fatalf("a process below the restore barrier's wire was handed %s, %t, %v", cmd.Kind, took, err)
-	}
+		if cmd, took, err := p.Poll(t.Context(), "n1", "older-"+string(kind)); err != nil || took {
+			t.Fatalf("a process below the restore barrier's wire was handed %s, %t, %v", cmd.Kind, took, err)
+		}
 
-	if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") || res.Workspace == nil ||
-		!res.Workspace.NotAttempted {
-		t.Fatalf("the launch an older process was not handed answered %+v, want not delivered", res)
-	}
+		if res := <-answered; res.OK || !strings.Contains(res.Error, "was not delivered") || res.Workspace == nil ||
+			!res.Workspace.NotAttempted {
+			t.Fatalf("the %s an older process was not handed answered %+v, want not delivered", kind, res)
+		}
 
-	register(nodeapi.VersionRestoreBarrier, "current")
-	answered = send()
+		// QUEUED UNDER A PROCESS AT THE BARRIER, polled by an older one that replaced it.
+		register(nodeapi.VersionRestoreBarrier, "current-"+string(kind))
+		answered = send(kind)
+		register(nodeapi.VersionRestoreBarrier-1, "replacement-"+string(kind))
 
-	cmd, took, err := p.Poll(t.Context(), "n1", "current")
-	if err != nil || !took || cmd.Workspace == nil || cmd.Workspace.Network == nil ||
-		cmd.Workspace.Network.Allow[0] != "registry.npmjs.org" {
-		t.Fatalf("a process at the restore barrier's wire polled %+v, %t, %v, want the launch with its network", cmd, took,
-			err)
-	}
+		if cmd, took, err := p.Poll(t.Context(), "n1", "replacement-"+string(kind)); err != nil || took {
+			t.Fatalf("an older process that replaced one at the barrier was handed %s, %t, %v", cmd.Kind, took, err)
+		}
 
-	if err := p.Result("n1", "current", nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
-		t.Fatalf("result: %v", err)
-	}
+		if res := <-answered; res.OK || res.Workspace == nil || !res.Workspace.NotAttempted {
+			t.Fatalf("the %s an older replacement was not handed answered %+v, want not attempted", kind, res)
+		}
 
-	if res := <-answered; !res.OK {
-		t.Fatalf("the delivered launch answered %+v", res)
+		register(nodeapi.VersionRestoreBarrier, "current-"+string(kind))
+		answered = send(kind)
+
+		cmd, took, err := p.Poll(t.Context(), "n1", "current-"+string(kind))
+		if err != nil || !took || cmd.Kind != kind || cmd.Workspace == nil || cmd.Workspace.Network == nil ||
+			cmd.Workspace.Network.Allow[0] != "registry.npmjs.org" {
+			t.Fatalf("a process at the restore barrier's wire polled %+v, %t, %v, want the %s with its network", cmd,
+				took, err, kind)
+		}
+
+		if err := p.Result("n1", "current-"+string(kind), nodeapi.CommandResult{ID: cmd.ID, OK: true}); err != nil {
+			t.Fatalf("result: %v", err)
+		}
+
+		if res := <-answered; !res.OK {
+			t.Fatalf("the delivered %s answered %+v", kind, res)
+		}
 	}
 }
 

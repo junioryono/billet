@@ -29,13 +29,19 @@ network:
   preview_ports: [3000, 8080]
 `
 
-// A GOOD BLOCK LOADS: a restored fork is made unique before it is released (#938), and
-// a workspace is placed only on a node that proves it (nodeapi.VersionRestoreBarrier).
-func TestAGoodWorkspacesBlockLoads(t *testing.T) {
+// A GOOD BLOCK IS REFUSED UNTIL A WORKSPACE CAN NEITHER BE STRANDED NOR REACHED BEFORE
+// ITS PROOF, naming where that is tracked, and nothing a user writes turns workspaces
+// on; the refusal is the only error a good block gets.
+func TestAWorkspacesBlockIsRefusedUntilItsOperationsAreSafe(t *testing.T) {
 	t.Parallel()
 
-	if _, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces))); err != nil {
-		t.Fatalf("a good workspaces block: %v", err)
+	_, err := Load(writeConfig(t, workspacesYAML(goodWorkspaces)))
+	if err == nil || !strings.Contains(err.Error(), "#1070") {
+		t.Fatalf("a good workspaces block loaded with %v, want a refusal naming #1070", err)
+	}
+
+	if strings.Count(err.Error(), "server.workspaces") != 1 {
+		t.Errorf("a good block was refused for more than #1070: %v", err)
 	}
 }
 
@@ -73,8 +79,8 @@ func TestAWorkspacesBlockNamesItsNetwork(t *testing.T) {
 		_, err := Load(writeConfig(t, workspacesYAML(tc.block)))
 
 		switch {
-		case tc.want == "" && err != nil:
-			t.Errorf("%s: Load = %v, want it loaded", name, err)
+		case tc.want == "" && (err == nil || strings.Count(err.Error(), "server.workspaces") != 1):
+			t.Errorf("%s: Load = %v, want only #1070's refusal", name, err)
 		case tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)):
 			t.Errorf("%s: Load = %v, want an error saying %q", name, err, tc.want)
 		}
