@@ -3,6 +3,7 @@ package state
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,11 +19,11 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	t.Parallel()
 
 	// THE FIXTURE IS WRITTEN JUST BEFORE THAT MIGRATION, never after: rewindNewest takes
-	// back the one that follows it (94, workspace_suspends), and this test takes back the
-	// rest, and must be taught any migration after those.
-	if newestMigration != edgeGitHubLinksVersion+1 {
+	// back the newest (95, workspace_secrets), and this test takes back the rest (94,
+	// workspace_suspends, and 93 itself), and must be taught any migration after those.
+	if newestMigration != edgeGitHubLinksVersion+2 {
 		t.Fatalf("the newest migration is %d, not %d which this test rewinds across; teach it the migrations "+
-			"after", newestMigration, edgeGitHubLinksVersion+1)
+			"after", newestMigration, edgeGitHubLinksVersion+2)
 	}
 
 	dir := t.TempDir()
@@ -33,7 +34,7 @@ func TestTheSubjectIndexesDropOnlyOverlongSubjects(t *testing.T) {
 	rewindNewest(t, db)
 
 	if err := db.Tx(t.Context(), func(tx *sql.Tx) error {
-		for _, stmt := range undoEdgeGitHubLinks {
+		for _, stmt := range slices.Concat(undoWorkspaceSuspends, undoEdgeGitHubLinks) {
 			if _, err := tx.ExecContext(t.Context(), stmt); err != nil {
 				return fmt.Errorf("%s: %w", stmt, err)
 			}

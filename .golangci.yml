@@ -446,6 +446,22 @@ linters:
             - $gostd
             - github.com/junioryono/billet/internal/config$
 
+        # A WORKSPACE SECRET'S WORDS AND RULES ARE A LEAF (#1008). The ledger writer
+        # checks a declaration by them, and the guest checks a delivery by the same
+        # ones, so whatever this imported both would; the standard library only.
+        workspacesecret:
+          list-mode: strict
+          files:
+            - "${config-path}/internal/workspacesecret/**"
+          allow:
+            - $gostd
+            - github.com/junioryono/billet/internal/workspacesecret$
+          deny:
+            - pkg: "net"
+              desc: "internal/workspacesecret is words and rules a ledger writer imports, and reaches no network (#1008)."
+            - pkg: "os/exec"
+              desc: "internal/workspacesecret is words and rules a ledger writer imports, and runs no program (#1008)."
+
         # SEALING IS ONE PACKAGE, and its keys are files (#1024): it reaches nothing but
         # the file primitives it installs and reads them through. A ledger writer is
         # handed a sealer, never this.

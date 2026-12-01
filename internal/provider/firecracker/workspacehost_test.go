@@ -1698,3 +1698,51 @@ func countEvents(events []string, want string) int {
 
 	return n
 }
+
+// A RELEASED FORK LEFT HELD IS OPENED BY THE LAUNCH ASKED AGAIN, before it is given its
+// checkout (#1070): a launch whose open failed after the release, and whose unwind could
+// not end the fork, left it running held, and nothing else opens it while its DHCP is
+// served.
+func TestALaunchAskedAgainOpensAReleasedForkLeftHeld(t *testing.T) {
+	t.Parallel()
+
+	h, host := checkoutHarness(t)
+	want := publishWorkspaceGolden(t, h)
+	spec := aCheckoutSpec(t)
+
+	if _, err := launchWorkspace(t, h, spec, want); err != nil {
+		t.Fatalf("LaunchWorkspace: %v", err)
+	}
+
+	j, res, n, err := h.p.workspaceJail(spec.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unreleased := res
+	unreleased.Released = false
+	ns := h.p.workspaces.get(spec.Name).ns
+
+	if err := h.p.applyNamespaceRules(t.Context(), j, unreleased, n, []string{"--net=" + ns.Path(), "--"}); err != nil {
+		t.Fatalf("hold the released fork's namespace: %v", err)
+	}
+
+	last := func() string {
+		host.mu.Lock()
+		defer host.mu.Unlock()
+
+		return host.insideScripts[len(host.insideScripts)-1]
+	}
+
+	if wayOut(last()) {
+		t.Fatal("the released fork was not left held")
+	}
+
+	if _, err := h.p.LaunchWorkspace(t.Context(), spec, "gold-1", want); err != nil {
+		t.Fatalf("LaunchWorkspace asked again: %v", err)
+	}
+
+	if !wayOut(last()) {
+		t.Error("the launch asked again left a released fork held")
+	}
+}

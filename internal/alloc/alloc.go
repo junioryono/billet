@@ -32,6 +32,7 @@ import (
 	"github.com/junioryono/billet/internal/state"
 	"github.com/junioryono/billet/internal/state/ledgerdb"
 	"github.com/junioryono/billet/internal/version"
+	"github.com/junioryono/billet/internal/workspace"
 )
 
 // querier is state.Querier under a local name.
@@ -2504,18 +2505,34 @@ func (a *Allocator) RegisterNode(ctx context.Context, reg NodeRegistration) (int
 		// THE ZERO ROW IS THE FIRST-REGISTRATION CASE, and reading the fields
 		// unconditionally is safe for exactly that reason: on sql.ErrNoRows every
 		// one of them is empty, which is what "nothing to contradict" looks like.
-		// A NODE BELOW THE WIRE THAT KNOWS WORKSPACES, on a host holding any, is refused
-		// before anything is written: it would recover their VMMs as orphans (#1070).
-		if reg.WireVersion < WorkspacesWireVersion {
+		// A NODE BELOW THE WIRE A COMPUTE ON ITS HOST NEEDS is refused before anything is
+		// written (#1070): below the wire that knows workspaces it would recover any of
+		// their VMMs as orphans, and below the held network's it would recover a
+		// workspace's unproved fork with its namespace open. A golden build boots, and
+		// holds its host only to the first.
+		if reg.WireVersion < WorkspaceWireVersion {
 			held, err := q.ListOpenWorkspaceComputeIDsOn(ctx, name)
 			if err != nil {
 				return fmt.Errorf("alloc: list the workspace computes on %s: %w", name, err)
 			}
 
-			if len(held) > 0 {
+			needs, floor := 0, WorkspacesWireVersion
+
+			for i := range held {
+				workspaceVMM := workspace.Kind(held[i].Kind) == workspace.KindWorkspace
+				if workspaceVMM {
+					floor = WorkspaceWireVersion
+				}
+
+				if reg.WireVersion < WorkspacesWireVersion || workspaceVMM {
+					needs++
+				}
+			}
+
+			if needs > 0 {
 				return fmt.Errorf("%w: node %s registers at wire %d, below %d, and its host holds %d workspace "+
-					"computes; upgrade its billet, or end the workspaces there first", ErrWorkspacesHeld, name,
-					reg.WireVersion, WorkspacesWireVersion, len(held))
+					"computes that need it; upgrade its billet, or end the workspaces there first", ErrWorkspacesHeld,
+					name, reg.WireVersion, floor, needs)
 			}
 		}
 

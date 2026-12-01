@@ -14,12 +14,13 @@ import (
 const WorkspacesWireVersion = 52
 
 // WorkspaceWireVersion is the oldest wire a workspace's VMM is placed on: the first
-// whose node proves a restored fork unique before it releases it
-// (nodeapi.VersionRestoreBarrier, mirrored for the same reason and held equal by the
-// same test), above the first that carries a workspace's network (58). An older node
-// would release a fork holding its golden's identity, or start it without its list. A
-// golden build boots, and is placed from WorkspacesWireVersion.
-const WorkspaceWireVersion = 59
+// whose node holds a restored fork's network until it is proved unique and released
+// (nodeapi.VersionHeldNetwork, mirrored for the same reason and held equal by the same
+// test), above the first that proves it (59) and the first that carries its network
+// (58). An older node would let a fork holding its golden's identity reach the
+// network, release it unproved, or start it without its list. A golden build boots,
+// and is placed from WorkspacesWireVersion.
+const WorkspaceWireVersion = 61
 
 // SuspendsWireVersion is the oldest wire a registration says it suspends at
 // (nodeapi.VersionWorkspaceSuspends, mirrored for the same reason and held equal by the
@@ -33,6 +34,7 @@ type workspaceCaps struct {
 	builds   bool
 	store    string
 	suspends bool
+	wire     int64
 }
 
 // readWorkspaceCaps reads every placeable host's workspace capability.
@@ -47,7 +49,7 @@ func readWorkspaceCaps(ctx context.Context, tx querier) (map[string]workspaceCap
 		row := &rows[i]
 		out[row.Name] = workspaceCaps{
 			runs: row.RunsWorkspaces == 1, builds: row.BuildsGoldens == 1, store: row.GoldenStore,
-			suspends: row.SuspendsWorkspaces == 1,
+			suspends: row.SuspendsWorkspaces == 1, wire: row.WireVersion,
 		}
 	}
 
@@ -67,6 +69,11 @@ func hostSuspends(ctx context.Context, tx querier, node, what string) error {
 	if c, ok := caps[node]; !ok || !c.suspends {
 		return fmt.Errorf("%w: host %s does not %s, or is not in contact to say it does", ErrWorkspaceRefused, node,
 			what)
+	} else if c.wire < WorkspaceWireVersion {
+		// AND ONLY AT THE WIRE ITS RESUME IS SENT AT: a generation is pinned to the host
+		// that made it, and one below would hold a suspension nothing can resume.
+		return fmt.Errorf("%w: host %s speaks wire %d, below the %d a workspace resumes at, so it is not asked "+
+			"to %s", ErrWorkspaceRefused, node, c.wire, WorkspaceWireVersion, what)
 	}
 
 	return nil

@@ -192,9 +192,9 @@ func TestBarrierVersionsAgree(t *testing.T) {
 		t.Errorf("nodeapi.VersionWorkspaceSuspends = %d, alloc.SuspendsWireVersion = %d: a host between the two "+
 			"would be placed a suspend it is never sent", VersionWorkspaceSuspends, alloc.SuspendsWireVersion)
 	}
-	if VersionRestoreBarrier != alloc.WorkspaceWireVersion {
-		t.Errorf("nodeapi.VersionRestoreBarrier = %d, alloc.WorkspaceWireVersion = %d: a host between the two "+
-			"would be placed a workspace it is never sent", VersionRestoreBarrier, alloc.WorkspaceWireVersion)
+	if VersionHeldNetwork != alloc.WorkspaceWireVersion {
+		t.Errorf("nodeapi.VersionHeldNetwork = %d, alloc.WorkspaceWireVersion = %d: a host between the two "+
+			"would be placed a workspace it is never sent", VersionHeldNetwork, alloc.WorkspaceWireVersion)
 	}
 	if VersionComputeBarrier != alloc.BarrierWireVersion {
 		t.Errorf("nodeapi says a host can answer a barrier from wire %d and alloc says %d; "+
