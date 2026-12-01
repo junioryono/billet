@@ -1175,6 +1175,47 @@ func TestAShortTarballIsAskedForAgain(t *testing.T) {
 	}
 }
 
+// A FETCH THAT IS DONE IS DONE, WHOEVER READS WHAT IT SAYS: every source fetched
+// and the index written, a final line into an output already full that nobody
+// drains ends the run as a success a grace later, rather than holding it.
+func TestAFetchThatIsDoneEndsWhenItsOutputIsHeld(t *testing.T) {
+	t.Parallel()
+
+	fx := newSourceFixture(t)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if err := w.SetWriteDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+		t.Skipf("this platform's pipes take no deadline: %v", err)
+	}
+	for {
+		if _, err := w.Write(make([]byte, 4096)); err != nil {
+			break
+		}
+	}
+	out := filepath.Join(t.TempDir(), "sources")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "fetch-image-sources.py", fx.manifest, "6.1.155", fx.config, out)
+	cmd.Env = append(os.Environ(), "BILLET_SOURCES_LAUNCHPAD="+fx.srv.URL, "BILLET_SOURCES_PGDG="+fx.srv.URL,
+		"BILLET_SOURCES_ADOPTIUM="+fx.srv.URL, "BILLET_SOURCES_KERNEL="+fx.srv.URL, "BILLET_SOURCES_PIN="+fx.pin,
+		"BILLET_SOURCES_REVIEWED="+fx.reviewed, "BILLET_SOURCES_GRACE=1", "BILLET_SOURCES_PROGRESS=3600")
+	cmd.Stdout, cmd.Stderr = w, w
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("a fetch that was done was still saying so a minute in, its output held")
+	}
+	if err != nil {
+		t.Errorf("a fetch that was done ended %v, want success", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "index.tsv")); err != nil {
+		t.Errorf("no index was written: %v", err)
+	}
+}
+
 // THE HARD STOP HOLDS THROUGH SAYING WHAT FAILED: every transfer ended, one source
 // failed at once, and its report goes to an output already full that nobody
 // drains; the run ends by the hard stop's own status all the same.
@@ -1363,6 +1404,22 @@ func TestADescriptionThatIsNotWholeIsAskedForAgain(t *testing.T) {
 				return http.StatusOK, strings.Replace(unsigned, "Checksums-Sha256:\n ", "Checksums-Sha256:\n not-a-digest ", 1)
 			},
 			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a description whose second row lost its indent": {
+			first: func(unsigned, _ string) (int, string) {
+				rows := strings.Index(unsigned, "Checksums-Sha256:\n") + len("Checksums-Sha256:\n")
+				second := rows + strings.Index(unsigned[rows:], "\n") + 1
+				return http.StatusOK, unsigned[:second] + unsigned[second+1:]
+			},
+			served: func(unsigned, _ string) string { return unsigned },
+			asked:  2,
+		},
+		"a signed .dsc that lost its opening": {
+			first: func(_, signed string) (int, string) {
+				return http.StatusOK, strings.TrimPrefix(signed, "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\n")
+			},
+			served: func(_, signed string) string { return signed },
 			asked:  2,
 		},
 		"an empty answer": {

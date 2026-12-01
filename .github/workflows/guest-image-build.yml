@@ -254,7 +254,9 @@ jobs:
         id: token
         run: |
           set -euo pipefail
-          # THIS SHELL'S ALONE: nothing it runs inherits the token.
+          # THIS SHELL'S ALONE, AND UNTRACED: nothing it runs inherits the token, and
+          # no trace prints the expansion that writes it.
+          set +x
           export -n API_TOKEN
 
           if ! dir=$(sudo mktemp -d /var/lib/billet-guest-api-token.XXXXXX); then
@@ -294,10 +296,12 @@ jobs:
       # before its traps leaves its bind, which outlives the mount it came from),
       # deepest first, and then its directory. Nothing this job did not make. What
       # cannot be unmounted, or cannot be told to be, fails the step: the mount table
-      # is read whole, and a read that fails is could-not-tell, never "none left".
-      # findmnt lists a bind of a directory of the tmpfs under its source, writes a
-      # space in a path as \x20, and mountpoint answers 32 for a directory that is not
-      # one (util-linux, ubuntu:24.04, 2026-11-30).
+      # is read whole, and a read or a filter that fails is could-not-tell, never
+      # "none left". As JSON, which carries a path as it is, where findmnt -r escapes
+      # some bytes and not others; the targets pass on separated by NULs. findmnt
+      # lists a bind of a directory of the tmpfs under its source, and mountpoint
+      # answers 32 for a directory that is not one (util-linux and jq 1.7,
+      # ubuntu:24.04, 2026-11-30).
       - name: Remove the GitHub API token
         if: always()
         run: |
@@ -306,20 +310,27 @@ jobs:
           dir=${TOKEN_DIR:-}
           [ -n "$dir" ] || exit 0
           src=billet-guest-api-token-${dir##*.}
-          # theirs prints the targets of SRC's mounts in TABLE, as findmnt -r wrote them.
-          theirs() { awk -v s="$src" '$2 == s || index($2, s "[") == 1 { print $1 }' <<<"$1"; }
-          if ! table=$(findmnt -rn -o TARGET,SOURCE); then
+          # theirs prints the targets of SRC's mounts in TABLE, each ended by a NUL.
+          theirs() {
+            jq -j --arg s "$src" '.filesystems[] | select(.source == $s or (.source | startswith($s + "[")))
+              | .target + "\u0000"' <<<"$1"
+          }
+          if ! table=$(findmnt -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
           fi
-          theirs "$table" | sort -r | while IFS= read -r target; do
-            sudo umount -- "$(printf '%b' "$target")" || true
+          theirs "$table" | sort -rz | while IFS= read -r -d '' target; do
+            sudo umount -- "$target" || true
           done
-          if ! table=$(findmnt -rn -o TARGET,SOURCE); then
+          if ! table=$(findmnt -J -l -o TARGET,SOURCE); then
             echo "could not read the mount table again, so whether GitHub's API token is still mounted is not known" >&2
             exit 1
           fi
-          if [ -n "$(theirs "$table")" ]; then
+          if ! left=$(theirs "$table" | wc -c); then
+            echo "could not read the mount table's mounts of $src, so whether GitHub's API token is still mounted is not known" >&2
+            exit 1
+          fi
+          if [ "$left" -ne 0 ]; then
             echo "could not unmount every mount of $src, which hold GitHub's API token" >&2
             exit 1
           fi

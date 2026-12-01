@@ -191,7 +191,9 @@ def signed_whole(body):
     after the message's opening opened."""
     lines = [line.rstrip() for line in body.splitlines() if line.strip()]
     if b"-----BEGIN PGP SIGNED MESSAGE-----" not in lines:
-        return True
+        # A SIGNATURE'S LINES WITHOUT ITS MESSAGE'S OPENING are a signed message that
+        # lost its start, not an unsigned one.
+        return not (b"-----BEGIN PGP SIGNATURE-----" in lines or b"-----END PGP SIGNATURE-----" in lines)
     opened = lines.index(b"-----BEGIN PGP SIGNED MESSAGE-----")
     return (lines[-1] == b"-----END PGP SIGNATURE-----"
             and b"-----BEGIN PGP SIGNATURE-----" in lines[opened + 1:-1])
@@ -203,11 +205,11 @@ def dsc_whole(body):
     again rather than refused once."""
     if not signed_whole(body):
         return False
-    # DECODED AS IT IS, never with replacements: a byte that is not UTF-8 in a .dsc
-    # is a cut or a corruption, asked for again.
+    # WITH REPLACEMENTS, as an older Maintainer line in Latin-1 is no cut: a row a
+    # replacement lands in is no digest, a length and a name, and is asked for again.
     try:
-        dsc_files(body.decode("utf-8"))
-    except (Failure, UnicodeDecodeError):
+        dsc_files(body.decode("utf-8", "replace"))
+    except Failure:
         return False
     return True
 
@@ -255,6 +257,8 @@ def file_sha256(path):
 
 
 SHA256_ROW = re.compile(r"^[ \t]+([0-9a-f]{64})[ \t]+([0-9]+)[ \t]+(\S+)[ \t]*$")
+# WHAT MAY END A FIELD: the next field's name, a blank line, or a signature's armor.
+FIELD_END = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]*:|\s*$|-----)")
 
 
 def dsc_files(text):
@@ -273,6 +277,10 @@ def dsc_files(text):
                 raise Failure(f"the .dsc has a Checksums-Sha256 row this cannot read: {line.strip()[:80]!r}")
             files.append((row.group(1), int(row.group(2)), row.group(3)))
             continue
+        # A ROW THAT LOST ITS INDENT IS NOT THE FIELD'S END: the field would name the
+        # files before it and none after.
+        if inside and not FIELD_END.match(line):
+            raise Failure(f"the .dsc's Checksums-Sha256 field ends at a line that ends no field: {line.strip()[:80]!r}")
         inside = False
     if not files:
         raise Failure("the .dsc names no file under Checksums-Sha256")
@@ -486,7 +494,12 @@ def main(argv):
         f.write("source\tversion\tstatus\tfile\tsha256\tsize\n")
         for row in sorted(rows):
             f.write("\t".join(str(c) for c in row) + "\n")
-    print(f"fetch-image-sources: {len(jobs)} sources, {files} files, {total} bytes; {len(reviewed)} reviewed as needing none")
+    # THE WORK IS DONE AND WRITTEN: saying so is best-effort, and an output nobody
+    # drains ends it as a success rather than holding it.
+    signal.signal(signal.SIGALRM, lambda *_: os._exit(0))
+    signal.setitimer(signal.ITIMER_REAL, GRACE or 60)
+    print(f"fetch-image-sources: {len(jobs)} sources, {files} files, {total} bytes; {len(reviewed)} reviewed as needing none",
+          flush=True)
     return 0
 
 

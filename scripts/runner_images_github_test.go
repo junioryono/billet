@@ -1053,29 +1053,31 @@ func tokenSteps(t *testing.T, o tokenOptions) tokenRun {
 		"mktemp": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MKTEMP\" = ok ] || exit 1\n" +
 			"[ \"$#\" -eq 2 ] && [ \"$1\" = -d ] && [ \"$2\" = /var/lib/billet-guest-api-token.XXXXXX ] || { echo \"mktemp $*\" >&2; exit 1; }\n" +
 			"mkdir -m 0700 " + r.dir + " && echo " + r.dir + "\n",
-		"mount": "#!/bin/sh\n" + log + "[ \"$BILLET_TEST_MOUNT\" = ok ] || exit 32\n" +
-			"prev=; last=; for a; do prev=$last; last=$a; done\necho \"$last $prev\" >>" + r.mounts + "\n",
+		// THE TABLE IS A TARGET AND A SOURCE A LINE, TAB-SEPARATED, each path whole.
+		"mount": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_MOUNT" = ok ] || exit 32
+[ "$#" -eq 6 ] && [ "$1" = -t ] && [ "$2" = tmpfs ] && [ "$3" = -o ] && [ "$4" = size=1m,mode=0700 ] ||
+	{ echo "mount $*" >&2; exit 1; }
+printf '%s\t%s\n' "$6" "$5" >>` + r.mounts + "\n",
 		// THE LAST MOUNT ON A TARGET GOES; THE tmpfs, AND WHAT WAS ON IT, ONLY WITH ITS
-		// LAST MOUNT. A path as umount is given it, decoded, is matched against the
-		// table as findmnt -r writes it, a space as \x20; ENVIRON, never awk -v, which
-		// would decode it again.
-		"umount": "#!/bin/sh\n" + log + `[ "$1" != -- ] || shift
-case $1 in *\\*) echo "umount: $1: no mount point specified" >&2; exit 32 ;; esac
+		// LAST MOUNT. The path is matched whole, through ENVIRON, never awk -v, which
+		// would decode it.
+		"umount": "#!/bin/sh\n" + log + `[ "$#" -eq 2 ] && [ "$1" = -- ] || { echo "umount $*" >&2; exit 1; }
+shift
 [ "$BILLET_TEST_UMOUNT" = ok ] || { echo "umount: $1: target is busy" >&2; exit 32; }
-d=$(printf '%s' "$1" | sed 's/ /\\x20/g')
-d=$d awk '{ line[NR] = $0; if ($1 == ENVIRON["d"]) last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; exit last ? 0 : 1 }' ` +
+d=$1 awk -F '\t' '{ line[NR] = $0; if ($1 == ENVIRON["d"]) last = NR } END { for (i = 1; i <= NR; i++) if (i != last) print line[i]; exit last ? 0 : 1 }' ` +
 			r.mounts + " >" + r.mounts + ".new || { rm -f " + r.mounts + ".new; exit 32; }\nmv " + r.mounts + ".new " + r.mounts + "\n" +
-			"grep -qF ' " + r.src + "' " + r.mounts + " || find " + r.dir + " -mindepth 1 -delete\n",
+			"grep -qF \"$(printf '\\t')" + r.src + "\" " + r.mounts + " || find " + r.dir + " -mindepth 1 -delete\n",
 		"mountpoint": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_MOUNTPOINT" != error ] || exit 1
 [ "$#" -eq 2 ] && [ "$1" = -q ] || { echo "mountpoint $*" >&2; exit 1; }
-d=$2 awk '$1 == ENVIRON["d"] { f = 1 } END { exit f ? 0 : 32 }' ` + r.mounts + "\n",
-		// THE WHOLE TABLE, target and source, as the removal reads it; or a failure.
-		// fail fails every read; second, the read after the sweep alone.
+d=$2 awk -F '\t' '$1 == ENVIRON["d"] { f = 1 } END { exit f ? 0 : 32 }' ` + r.mounts + "\n",
+		// THE WHOLE TABLE, as findmnt -J -l writes it, as the removal reads it; or a
+		// failure: fail fails every read, second the read after the sweep alone.
 		"findmnt": "#!/bin/sh\n" + log + `[ "$BILLET_TEST_FINDMNT" != fail ] || exit 1
 echo read >>` + r.mounts + `.reads
 [ "$BILLET_TEST_FINDMNT" != second ] || [ "$(wc -l <` + r.mounts + `.reads)" -lt 2 ] || exit 1
-[ "$*" = "-rn -o TARGET,SOURCE" ] || { echo "findmnt $*" >&2; exit 1; }
-cat ` + r.mounts + "\n",
+[ "$#" -eq 4 ] && [ "$1" = -J ] && [ "$2" = -l ] && [ "$3" = -o ] && [ "$4" = TARGET,SOURCE ] ||
+	{ echo "findmnt $*" >&2; exit 1; }
+jq -Rn '{filesystems: [inputs | split("\t") | {target: .[0], source: .[1]}]}' <` + r.mounts + "\n",
 		"stat": "#!/bin/sh\n" + log + "[ \"$#\" -eq 4 ] && [ \"$1 $2 $3\" = \"-f -c %T\" ] && [ \"$4\" = \"" + r.dir + "\" ] || { echo \"stat $*\" >&2; exit 1; }\n" +
 			"[ \"$BILLET_TEST_FS\" != fail ] || exit 1\necho \"$BILLET_TEST_FS\"\n",
 	} {
@@ -1102,8 +1104,7 @@ cat ` + r.mounts + "\n",
 		if err != nil {
 			t.Fatal(err)
 		}
-		// AS findmnt -r WRITES IT, a space as \x20.
-		if _, err := fmt.Fprintf(f, "%s %s[/build.abc123]\n", strings.ReplaceAll(r.bind, " ", `\x20`), r.src); err != nil {
+		if _, err := fmt.Fprintf(f, "%s\t%s[/build.abc123]\n", r.bind, r.src); err != nil {
 			t.Fatal(err)
 		}
 		if err := f.Close(); err != nil {
@@ -1114,10 +1115,16 @@ cat ` + r.mounts + "\n",
 	if err != nil {
 		t.Fatal(err)
 	}
-	// BY LINE, as the runner reads $GITHUB_OUTPUT: NAME=VALUE, the value the rest of it.
+	// BY LINE, as the runner reads $GITHUB_OUTPUT: NAME=VALUE, the value the rest of it;
+	// a line that is neither is one the runner would refuse.
 	r.outputs = map[string]string{}
 	for _, line := range strings.Split(strings.TrimSuffix(string(written), "\n"), "\n") {
-		if k, v, ok := strings.Cut(line, "="); ok {
+		k, v, ok := strings.Cut(line, "=")
+		switch {
+		case line == "":
+		case !ok || k == "":
+			t.Fatalf("the token step wrote an output line the runner would refuse: %q", line)
+		default:
 			r.outputs[k] = v
 		}
 	}
@@ -1194,9 +1201,12 @@ func TestTheGuestBuildsTokenStepsLeaveNothingBehind(t *testing.T) {
 	stray.stray = true
 	r = tokenSteps(t, stray)
 	gone("a stray bind", r)
-	spaced := stray
-	spaced.strayAt = filepath.Join("work dir", "trial", "merged")
-	gone("a stray bind under a path with a space", tokenSteps(t, spaced))
+	// A PATH IS UNMOUNTED AS IT IS, a space or a backslash in it included.
+	for _, at := range []string{"work dir", `work\cdir`} {
+		spaced := stray
+		spaced.strayAt = filepath.Join(at, "trial", "merged")
+		gone("a stray bind under "+at, tokenSteps(t, spaced))
+	}
 
 	// A MOUNT TABLE THAT CANNOT BE READ IS NOT ONE WITH NOTHING LEFT IN IT, before the
 	// sweep or after it.

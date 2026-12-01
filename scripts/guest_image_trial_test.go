@@ -46,7 +46,10 @@ func newTrialFixture(t *testing.T) trialFixture {
 		"findmnt": "#!/bin/sh\ncat " + fx.mounts + " 2>/dev/null || true\n",
 		"df":      "#!/bin/sh\necho Used\ncat " + fx.used + "\n",
 		"timeout": "#!/bin/sh\nshift 3\nexec \"$@\"\n",
-		"chroot":  "#!/bin/sh\nshift 2\nexec " + filepath.Join(dir, "completer") + " \"$@\"\n",
+		// THE CREDENTIAL IS BOUND WHEN EACH COMPLETER STARTS, not only at some time:
+		// the copy's mounts are read as the chroot is entered.
+		"chroot": "#!/bin/sh\nif grep -qxF -- \"$1/var/lib/billet-github-api\" " + fx.mounts + "; then bound=bound; else bound=unbound; fi\n" +
+			"echo \"$bound\" >" + dir + "/bound-$3\nshift 2\nexec " + filepath.Join(dir, "completer") + " \"$@\"\n",
 		// THE COMPLETER GROWS THE DISK by the component's size, then reports.
 		"completer-body": "",
 	} {
@@ -176,9 +179,16 @@ func TestATrialCompletionHandsTheGitHubCredentialToItsInstallers(t *testing.T) {
 			t.Errorf("with credentials %q, the credential directory was bound into %d copies, want one each:\n%s",
 				credentials, bound, mounts)
 		}
-		want := "/var/lib/billet-github-api"
+		want, live := "/var/lib/billet-github-api", "bound"
 		if credentials == "" {
-			want = "unset"
+			want, live = "unset", "unbound"
+		}
+		for _, component := range []string{"android-sdk", "codeql"} {
+			got, err := os.ReadFile(filepath.Join(fx.dir, "bound-"+component))
+			if err != nil || strings.TrimSpace(string(got)) != live {
+				t.Errorf("with credentials %q, the copy for %s was %q when its completer started (%v), want %s",
+					credentials, component, got, err, live)
+			}
 		}
 		for _, component := range []string{"android-sdk", "codeql"} {
 			got, err := os.ReadFile(filepath.Join(fx.dir, "curl-home-"+component))
