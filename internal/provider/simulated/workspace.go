@@ -517,6 +517,13 @@ func (p *Provider) ResumeWorkspace(
 		return nil, fmt.Errorf("simulated: generation %s already ran once and never runs again", want.Generation)
 	}
 
+	// A TOKEN FOR ANOTHER REPOSITORY IS REFUSED BEFORE THE GENERATION IS SPENT OR THE CHECKOUT
+	// REPLACED, so a corrected start can still resume it.
+	if tok := deliveredToken(spec); tok != nil && !strings.EqualFold(tok.Repository, spec.Workspace.Repository) {
+		return nil, fmt.Errorf("simulated: %s is workspace %s's, for %s, and was handed a token for %s", spec.Name,
+			spec.Workspace.WorkspaceID, spec.Workspace.Repository, tok.Repository)
+	}
+
 	g.ran = true
 
 	p.host.volumes[spec.Workspace.Volume] = &volumeRecord{owner: p.owner, files: maps.Clone(g.files), branch: g.branch}

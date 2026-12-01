@@ -2,14 +2,18 @@ package app
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/junioryono/billet/internal/alloc"
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/github"
 	"github.com/junioryono/billet/internal/nodeapi"
+	"github.com/junioryono/billet/internal/state"
+	"github.com/junioryono/billet/internal/state/ledgertest"
 	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacectl"
 )
@@ -234,7 +238,11 @@ func TestADeliveryAnsweredAsThePassIsCancelledIsKept(t *testing.T) {
 	defer cancel()
 
 	wire.mu.Lock()
-	wire.onDeliver = cancel
+	wire.onAsk = func(kind nodeapi.CommandKind) {
+		if kind == nodeapi.CommandWorkspaceDeliver {
+			cancel()
+		}
+	}
 	wire.mu.Unlock()
 
 	clock.advance(time.Hour - github.RepositoryTokenRenewal)
@@ -248,7 +256,7 @@ func TestADeliveryAnsweredAsThePassIsCancelledIsKept(t *testing.T) {
 	}
 
 	wire.mu.Lock()
-	wire.onDeliver = nil
+	wire.onAsk = nil
 	wire.mu.Unlock()
 
 	// A STOP NOW REVOKES NOTHING: the renewal was confirmed delivered, and the first token
@@ -357,6 +365,254 @@ func TestANodeQuotingItsTokenReachesNoLedgerAndNoError(t *testing.T) {
 	})
 }
 
+// A DESTROY'S VMM GIVES UP ITS TOKEN IN THE PASS THAT STOPS IT, even when the controller is
+// stopped while the node holds the destroy: the pass's second token sweep, after the
+// computes, reads the workspace being destroyed and queues the guest's token, which the
+// stopping controller's drain asks GitHub to revoke.
+func TestAStopRecordedTakesItsTokensBackBeforeItsNodeAnswers(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, _ := tokenController(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	if err := ctl.Request(t.Context(), ws.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("Request destroy: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	wire.mu.Lock()
+	wire.onAsk = func(kind nodeapi.CommandKind) {
+		if kind == nodeapi.CommandWorkspaceDestroy {
+			cancel()
+		}
+	}
+	wire.mu.Unlock()
+
+	if err := ctl.Pass(ctx); err == nil {
+		t.Log("the cancelled pass reported nothing")
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceDestroy); n != 1 {
+		t.Fatalf("the destroy was asked %d times, want once", n)
+	}
+
+	// THE CONTROLLER STOPS: its one pass reads nothing, and only what it queued is asked.
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	ctl.Run(stopped)
+
+	if _, _, revoked := access.counts(); !slices.Contains(revoked, "ghs_minted-1") {
+		t.Errorf("a controller stopped while its node held the destroy revoked %q, want the guest's token",
+			revoked)
+	}
+}
+
+// A START THE NODE ACKNOWLEDGED IS RECORDED THOUGH ITS PASS WAS CANCELLED: its token is in
+// the guest, so it is marked delivered, and a stopping controller leaves it there.
+func TestAStartAcknowledgedAsThePassIsCancelledKeepsItsToken(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, access, _ := tokenController(t)
+	g := publishedGoldenThrough(t, ctl, a)
+
+	if _, err := ctl.Create(t.Context(), workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+		Repository: "acme/web", Name: "acked", GoldenID: g.ID, By: "test"}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	wire.mu.Lock()
+	wire.onAsk = func(kind nodeapi.CommandKind) {
+		if kind == nodeapi.CommandWorkspaceLaunch {
+			cancel()
+		}
+	}
+	wire.mu.Unlock()
+
+	if err := ctl.Pass(ctx); err == nil {
+		t.Log("the cancelled pass reported nothing")
+	}
+
+	if n := wire.count(nodeapi.CommandWorkspaceLaunch); n != 1 {
+		t.Fatalf("the start was asked %d times, want once", n)
+	}
+
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	ctl.Run(stopped)
+
+	if _, _, revoked := access.counts(); len(revoked) != 0 {
+		t.Errorf("a start the node acknowledged as its pass was cancelled left %q revoked, want none", revoked)
+	}
+}
+
+// claimed is a token controller holding the controller's claim, and a stage that hands
+// the claim to a successor.
+type claimed struct {
+	ctl       *workspacectl.Controller
+	a         *alloc.Allocator
+	wire      *scriptedWire
+	access    *tokenAccess
+	clock     *tokenClock
+	successor func()
+}
+
+// claimedTokenController is tokenController with the controller's claim taken.
+func claimedTokenController(t *testing.T) claimed {
+	t.Helper()
+
+	clock := &tokenClock{t: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
+	access := &tokenAccess{clock: clock}
+	ctl, a, wire, db, dir := controllerOnLedger(t, &config.WorkspacesConfig{GoldenImages: []string{"img"},
+		Network: &config.WorkspaceNetwork{Egress: &config.TierEgress{Allow: []string{}}}},
+		workspacectl.WithWriteAccess(access), workspacectl.WithClock(clock.now))
+
+	if _, err := db.ClaimController(t.Context(), "incumbent", ctlDeployment); err != nil {
+		t.Fatalf("ClaimController: %v", err)
+	}
+
+	successor := func() {
+		other, err := state.OpenAdmin(t.Context(), dir)
+		if err != nil {
+			t.Errorf("open a second handle on the ledger: %v", err)
+
+			return
+		}
+
+		defer func() { _ = other.Close() }()
+
+		ledgertest.StageSuccessor(t, other, "successor")
+	}
+
+	return claimed{ctl: ctl, a: a, wire: wire, access: access, clock: clock, successor: successor}
+}
+
+// A CLAIM LOST AS A RENEWAL IS MINTED, OR AS ITS DELIVERY IS ANSWERED, REVOKES THE RENEWAL
+// AND ONLY IT: the token the guest holds was delivered under the claim, and lives out its
+// hour (#1104), where a compute that moved on would have every token revoked.
+func TestALostClaimRevokesTheRenewalAlone(t *testing.T) {
+	t.Parallel()
+
+	for _, during := range []string{"the mint", "the delivery", "a delivery asked again"} {
+		t.Run(during, func(t *testing.T) {
+			t.Parallel()
+
+			c := claimedTokenController(t)
+			ctl, a, wire, access, clock, successor := c.ctl, c.a, c.wire, c.access, c.clock, c.successor
+			runningWorkspace(t, ctl, a)
+
+			wantDelivered := 0
+
+			switch during {
+			case "the mint":
+				access.setOnMint(successor)
+			case "the delivery":
+				wantDelivered = 1
+
+				wire.mu.Lock()
+				wire.onAsk = func(kind nodeapi.CommandKind) {
+					if kind == nodeapi.CommandWorkspaceDeliver {
+						successor()
+					}
+				}
+				wire.mu.Unlock()
+			default:
+				// MINTED ONE PASS, ITS DELIVERY NOT TOLD, AND THE CLAIM LOST BEFORE THE NEXT: the
+				// token at hand is the earlier pass's.
+				wantDelivered = 1
+
+				wire.mu.Lock()
+				wire.deliverFails = true
+				wire.mu.Unlock()
+
+				clock.advance(time.Hour - github.RepositoryTokenRenewal)
+				passes(t, ctl, 1)
+
+				wire.mu.Lock()
+				wire.deliverFails = false
+				wire.mu.Unlock()
+
+				successor()
+				clock.advance(time.Minute)
+			}
+
+			if during != "a delivery asked again" {
+				clock.advance(time.Hour - github.RepositoryTokenRenewal)
+			}
+
+			if err := ctl.Pass(t.Context()); !errors.Is(err, state.ErrLeadershipLost) {
+				t.Errorf("the replaced controller's pass = %v, want ErrLeadershipLost", err)
+			}
+
+			if n := wire.count(nodeapi.CommandWorkspaceDeliver); n != wantDelivered {
+				t.Errorf("the renewal was delivered %d times, want %d", n, wantDelivered)
+			}
+
+			if _, _, revoked := access.counts(); !slices.Equal(revoked, []string{"ghs_minted-2"}) {
+				t.Errorf("a claim lost during %s revoked %q, want the renewal alone", during, revoked)
+			}
+		})
+	}
+}
+
+// A DUE RENEWAL IS DELIVERED BEFORE ANY OTHER NODE IS ASKED ANYTHING IN A PASS: a host that
+// stalls another command to its timeout cannot hold a running guest past its token's
+// hour. The pass here ends at the first other command a node is asked.
+func TestADueRenewalIsDeliveredBeforeAnyOtherNodeCall(t *testing.T) {
+	t.Parallel()
+
+	ctl, a, wire, _, clock := tokenController(t)
+	ws := runningWorkspace(t, ctl, a)
+
+	// A SECOND WORKSPACE TO DESTROY, so the pass has another node call to make.
+	g := publishedGoldenThrough(t, ctl, a)
+
+	other, err := ctl.Create(t.Context(), workspacectl.CreateRequest{Owner: "octocat", Organisation: "acme",
+		Repository: "acme/web", Name: "other", GoldenID: g.ID, By: "test"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	passes(t, ctl, 2)
+
+	if err := ctl.Request(t.Context(), other.ID, workspace.RequestDestroy, "octocat"); err != nil {
+		t.Fatalf("Request destroy: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	asked := 0
+
+	wire.mu.Lock()
+	wire.onAsk = func(kind nodeapi.CommandKind) {
+		if kind != nodeapi.CommandWorkspaceDeliver {
+			asked++
+
+			cancel()
+		}
+	}
+	wire.mu.Unlock()
+
+	clock.advance(time.Hour - github.RepositoryTokenRenewal)
+
+	if err := ctl.Pass(ctx); err == nil {
+		t.Log("the cut-short pass reported nothing")
+	}
+
+	if asked == 0 {
+		t.Fatal("the pass asked no node anything but deliveries, so nothing here is proved")
+	}
+
+	if got := wire.tokensSent(nodeapi.CommandWorkspaceDeliver); len(got) == 0 {
+		t.Errorf("workspace %s's due renewal was not delivered before the pass's first other node call", ws.ID)
+	}
+}
+
 // A START WHOSE OWNER WAS RECORDED BY GITHUB'S IDS WAITS WHEN NO WORKSPACES APP IS LEFT TO
 // ASK, as it does when GitHub does not answer: it never starts without GitHub's word.
 func TestAStartWaitsWhenNoWorkspacesAppIsLeft(t *testing.T) {
@@ -394,7 +650,11 @@ func TestADeliveryAnsweredAfterItsComputeMovedOnIsRevoked(t *testing.T) {
 	ws := runningWorkspace(t, ctl, a)
 
 	wire.mu.Lock()
-	wire.onDeliver = func() {
+	wire.onAsk = func(kind nodeapi.CommandKind) {
+		if kind != nodeapi.CommandWorkspaceDeliver {
+			return
+		}
+
 		cmp, err := a.WorkspaceCompute(t.Context(), ws.CurrentCompute)
 		if err != nil {
 			t.Errorf("read the compute: %v", err)

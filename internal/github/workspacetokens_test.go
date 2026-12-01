@@ -1328,30 +1328,46 @@ func TestAMintAnswerWhoseTokenIsAnyJWTIsRefused(t *testing.T) {
 }
 
 // THE PROOF'S OWN TOKEN IS NEVER A WORKSPACE'S: installation-wide, it is neither
-// handed out nor revoked as though it were the mint's.
+// handed out nor revoked as though it were the mint's, padded with whitespace included,
+// which an Authorization header sends trimmed.
 func TestAMintAnswerEchoingTheProofTokenIsRefused(t *testing.T) {
 	t.Parallel()
 
-	f := newWorkspacesFake(t)
-	base := f.minted
-	f.minted = func(id int64) map[string]any {
-		a := base(id)
-		a["token"] = proofTok + "1"
+	for name, echoed := range map[string]string{
+		"as it was sent":        proofTok + "1",
+		"padded with a space":   proofTok + "1 ",
+		"padded with a tab":     "\t" + proofTok + "1",
+		"padded with a newline": proofTok + "1\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-		return a
-	}
+			f := newWorkspacesFake(t)
+			base := f.minted
+			f.minted = func(id int64) map[string]any {
+				a := base(id)
+				a["token"] = echoed
 
-	tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
-	if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), proofTok) {
-		t.Fatalf("an answer whose token is the proof's: %v", err)
-	}
+				return a
+			}
 
-	f.mu.Lock()
-	revoked := slices.Clone(f.revokedBearers)
-	f.mu.Unlock()
+			tok, err := f.tokens(t, OrganizationTarget("acme")).Mint(t.Context(), adaOnWidgets)
+			if err == nil || tok.Bearer() != "" || strings.Contains(err.Error(), proofTok) {
+				t.Fatalf("an answer whose token is the proof's: %v", err)
+			}
 
-	if len(revoked) != 0 {
-		t.Errorf("the proof's token was sent to be revoked")
+			if left, ok := errors.AsType[*UnrevokedTokens](err); ok && len(left.Tokens) != 0 {
+				t.Errorf("the proof's token was handed back to be revoked later")
+			}
+
+			f.mu.Lock()
+			revoked := slices.Clone(f.revokedBearers)
+			f.mu.Unlock()
+
+			if len(revoked) != 0 {
+				t.Errorf("the proof's token was sent to be revoked")
+			}
+		})
 	}
 }
 

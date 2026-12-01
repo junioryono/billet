@@ -3,6 +3,8 @@ package firecracker
 import (
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -188,20 +190,20 @@ func TestARepositoryTokenReachesOnlyItsOwnWorkspace(t *testing.T) {
 	}
 }
 
-// A LAUNCH NAMING A VMM THE HOST RECORDED AS ANOTHER GUEST'S TOUCHES NOTHING OF IT (#1001):
-// another workspace's, running or paused, or a guest on a bridge, a job's. The jail's own
-// record is read before anything is torn down, opened or attached, and the VMM is left
-// as it was, never ended: a paused one would otherwise be torn down as one not executing,
-// and a job's ended as a fork whose checkout was never attached.
-func TestALaunchNamingAnotherGuestsVMMTouchesNothingOfIt(t *testing.T) {
+// A LAUNCH NAMING A VMM THE HOST RECORDED AS ANOTHER WORKSPACE'S TOUCHES NOTHING OF IT
+// (#1001), running or paused, and under the binary it is running or an earlier one: the
+// jail's own record, where Find found it, is read before anything is torn down, opened or
+// attached, and the VMM is left as it was, never ended, where a paused one would
+// otherwise be torn down as one not executing.
+func TestALaunchNamingAnotherWorkspacesVMMTouchesNothingOfIt(t *testing.T) {
 	t.Parallel()
 
 	for name, tc := range map[string]struct {
-		paused, job bool
+		paused, earlier bool
 	}{
-		"another workspace's, running": {},
-		"another workspace's, paused":  {paused: true},
-		"a guest on a bridge":          {job: true},
+		"running":                         {},
+		"paused":                          {paused: true},
+		"paused, under an earlier binary": {paused: true, earlier: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -214,25 +216,25 @@ func TestALaunchNamingAnotherGuestsVMMTouchesNothingOfIt(t *testing.T) {
 				t.Fatalf("LaunchWorkspace: %v", err)
 			}
 
-			j := h.p.jailFor(theInstance)
-
-			res, err := resourcesOf(j)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if tc.job {
-				res.Workspace, res.Checkout, res.CheckoutDevice, res.CheckoutMarked = nil, "", "", false
-
-				if err := h.p.writeResources(j, res); err != nil {
-					t.Fatal(err)
-				}
-			}
-
 			if tc.paused {
 				vmm.mu.Lock()
 				vmm.state = "Paused"
 				vmm.mu.Unlock()
+			}
+
+			// A BINARY SINCE REPLACED: the jail is where the earlier one put it, and the path
+			// the current binary names holds nothing.
+			if tc.earlier {
+				now := h.p.jailFor(theInstance)
+				earlier := jail{base: now.base, execName: "firecracker-earlier", id: now.id}
+
+				if err := os.MkdirAll(filepath.Dir(earlier.dir()), 0o755); err != nil {
+					t.Fatal(err)
+				}
+
+				if err := os.Rename(now.dir(), earlier.dir()); err != nil {
+					t.Fatal(err)
+				}
 			}
 
 			before := len(patched(vmm))

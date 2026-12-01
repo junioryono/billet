@@ -362,7 +362,12 @@ func (w WorkspaceTokens) Mint(ctx context.Context, req WorkspaceRequest) (Reposi
 	sent := w.proof.sent()
 
 	found, complete := tokensOf(answer, jwt)
-	candidates := slices.DeleteFunc(found, func(c string) bool { return isJWT(c) || slices.Contains(sent, c) })
+	// COMPARED AS IT WOULD REACH GITHUB: a header value is sent with its surrounding
+	// whitespace trimmed, so a candidate that is a protected credential padded with it
+	// would otherwise authenticate a revocation as that credential.
+	candidates := slices.DeleteFunc(found, func(c string) bool {
+		return isJWT(c) || slices.Contains(sent, c) || slices.Contains(sent, strings.TrimSpace(c))
+	})
 	credentialEcho := carriesAny(answer, sent)
 
 	// AN ERROR PAGE THAT IS NOT JSON is read for a credential byte by byte alone:

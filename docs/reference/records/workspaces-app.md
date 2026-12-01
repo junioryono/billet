@@ -51,15 +51,16 @@ So a token minted for one workspace's repository cannot push to or write any oth
 
 ## A workspace token's renewal
 
-Measured 2026-12-01 by `TestLiveWorkspaceTokenRenewal` (`internal/app`), from the development Mac, against the same App and `ws-proof-a`, on the real clock: the production `workspacectl` controller, passing every five seconds, minting through `app.WorkspaceAccess` and delivering over a scripted node wire that records what each start and `workspace_deliver` carried. The run took 62 minutes.
+Measured 2026-12-01 by `TestLiveWorkspaceTokenRenewal` (`internal/app`), from the development Mac, against the same App and `ws-proof-a`, on the real clock: the production `workspacectl` controller, passing every five seconds, minting through `app.WorkspaceAccess` and delivering over a scripted node wire that records what each start and `workspace_deliver` carried. Two runs of 62 minutes each passed; the table is the first, and the second (from 19:24 UTC, on the controller as it stood after the second review round) measured the same, and the row it added.
 
 | What was measured | What happened |
 |---|---|
 | The first token, delivered with the workspace's start | delivered 18:21:53 UTC, GitHub's expiry 19:21:53 |
 | A branch created with the first token | 201 |
 | The renewal, minted with the owner proved again and delivered by `workspace_deliver` | delivered 19:02:10, 19 min 43 s before the first token's expiry: the renewal point (`github.RepositoryTokenRenewal`, twenty minutes) plus the five-second pass |
+| The first token, read once the renewal was in the guest and before its own hour was out (the second run) | 200 |
 | The first token, once its hour was out | 401 |
 | A branch created with the renewed token, after the first expired | 201 |
 | Revoking both at the end (`DELETE /installation/token`) | 401 for the expired first token, 204 for the renewed one |
 
-So a guest handed the renewal at its renewal point goes on writing past the first token's hour, and the first token is refused once its hour is out, as GitHub's documentation says ("Installation tokens expire one hour from the time you create them", <https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app>, read 2026-12-01). Both branches the run made were deleted afterwards.
+So a guest handed the renewal at its renewal point goes on writing past the first token's hour, a renewal revokes nothing, and the first token is refused once its hour is out, as GitHub's documentation says ("Installation tokens expire one hour from the time you create them", <https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app>, read 2026-12-01). Both branches the run made were deleted afterwards.

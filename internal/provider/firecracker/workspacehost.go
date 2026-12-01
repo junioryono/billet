@@ -291,29 +291,32 @@ func (p *Provider) launchWorkspaceOnce(
 }
 
 // errNotThisWorkspace refuses to finish, or end, a VMM the host recorded as another
-// workspace's, or as a guest on a bridge.
+// workspace's.
 var errNotThisWorkspace = errors.New("the microVM is recorded as another workspace's")
 
-// ownedByWorkspace refuses a jail its own record names as another workspace's, or as a
-// guest on a bridge (a job's: a tap and no workspace network). A jail with no record, or
-// one naming no workspace yet, is not refused here: what its record cannot say is
-// judged by the launch's own checks.
+// ownedByWorkspace refuses a jail its own record names as another workspace's. Only a
+// record that names one is judged: a jail with no record, or one whose restore has not
+// yet recorded its workspace (claimResources writes the uid and tap first), is this
+// launch's own half-made restore as far as anything here can tell, and is torn down and
+// restored afresh as before. A job's jail is named by its lease, never a compute, so a
+// workspace's launch cannot name one.
 func (p *Provider) ownedByWorkspace(name, workspaceID string) error {
-	res, err := resourcesOf(p.jailFor(name))
+	j, err := p.jailOf(name)
 	if err != nil {
 		return err
 	}
 
-	switch {
-	case res.Workspace == nil && res.Tap != "":
-		return fmt.Errorf("firecracker: %s is recorded as a guest on a bridge, not workspace %s's microVM: %w",
-			name, bounded(workspaceID), errNotThisWorkspace)
-	case res.Workspace != nil && res.Workspace.WorkspaceID != "" && res.Workspace.WorkspaceID != workspaceID:
+	res, err := resourcesOf(j)
+	if err != nil {
+		return err
+	}
+
+	if res.Workspace != nil && res.Workspace.WorkspaceID != "" && res.Workspace.WorkspaceID != workspaceID {
 		return fmt.Errorf("firecracker: %s is recorded as workspace %s's microVM, not %s: %w", name,
 			bounded(res.Workspace.WorkspaceID), bounded(workspaceID), errNotThisWorkspace)
-	default:
-		return nil
 	}
+
+	return nil
 }
 
 // errNeverReleased refuses to finish a fork whose release from its hold was never

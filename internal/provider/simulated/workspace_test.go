@@ -62,6 +62,21 @@ func TestAFreshStartTakesOnlyItsOwnRepositorysToken(t *testing.T) {
 		got[0].Token.Token.Reveal() != "ghs_fresh" {
 		t.Errorf("the start installed %d tokens, want its own, by the start", len(got))
 	}
+
+	// AND A RESUME CARRYING ANOTHER REPOSITORY'S TOKEN IS REFUSED BEFORE ITS GENERATION IS
+	// SPENT: the corrected resume still runs it.
+	gen, _, err := p.SuspendWorkspace(ctx, spec("acme/web").Name, "gen-1")
+	if err != nil {
+		t.Fatalf("SuspendWorkspace: %v", err)
+	}
+
+	if _, err := p.ResumeWorkspace(ctx, spec("acme/other"), gen); err == nil {
+		t.Fatal("a resume carrying another repository's token was resumed")
+	}
+
+	if _, err := p.ResumeWorkspace(ctx, spec("acme/web"), gen); err != nil {
+		t.Errorf("the corrected resume after a refused one = %v, want its generation still there to run", err)
+	}
 }
 
 // A LAUNCH ASKED AGAIN IS THE SAME INSTANCE, WHATEVER HAS BECOME OF ITS GOLDEN OR THE

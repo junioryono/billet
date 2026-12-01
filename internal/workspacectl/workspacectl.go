@@ -606,9 +606,14 @@ func (c *Controller) Pass(ctx context.Context) error {
 
 	// GOLDENS FIRST, so a golden published in this pass has its hosts' fingerprints
 	// asked in this pass too, and a workspace can be created from it at once.
+	//
+	// TOKENS BEFORE ANYTHING ELSE, AND AGAIN AFTER THE COMPUTES: the first renews what is due
+	// before any other node is asked anything, so a host that stalls a command cannot hold a
+	// running guest past its token's hour; the second revokes, in this pass, the tokens of a
+	// compute proved gone or stopped by it.
 	errs := []error{
-		c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx), c.renewTokens(ctx), c.views(ctx),
-		c.idle(ctx),
+		c.renewTokens(ctx), c.goldens(ctx), c.fingerprints(ctx), c.workspaces(ctx), c.computes(ctx),
+		c.renewTokens(ctx), c.views(ctx), c.idle(ctx),
 	}
 
 	// THE SWEEP RUNS ON ITS OWN INTERVAL WHETHER OR NOT EVERY STORE ANSWERED, so a
@@ -815,7 +820,12 @@ func (c *Controller) launch(ctx context.Context, cmp workspace.Compute, kind nod
 
 	switch {
 	case res.OK:
-		if _, err := c.alloc.MarkComputeRunning(ctx, cmp.ID, epoch); err != nil {
+		// RECORDED THOUGH THE PASS WAS CANCELLED: the node took the start, and whatever it
+		// carried is in its guest; only the claim and the compute's epoch fence the write.
+		recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattemptedRecordBudget)
+		defer cancel()
+
+		if _, err := c.alloc.MarkComputeRunning(recordCtx, cmp.ID, epoch); err != nil {
 			return false, err
 		}
 

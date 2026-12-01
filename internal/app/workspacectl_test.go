@@ -52,8 +52,8 @@ type scriptedWire struct {
 	deliverFails bool
 	// stopUnproved answers every destroy as a stop only requested, its VMM not proved gone.
 	stopUnproved bool
-	// onDeliver runs while a deliver is held by the node, before it is answered.
-	onDeliver func()
+	// onAsk runs while a command is held by the node, before it is answered.
+	onAsk func(nodeapi.CommandKind)
 	// echoToken answers every deliver, and every start carrying a token, as a refusal
 	// whose text quotes the token it carried: a node or backend that leaks.
 	echoToken bool
@@ -108,11 +108,11 @@ func (w *scriptedWire) WorkspaceCommand(_ context.Context, node string, kind nod
 	if !said {
 		speaks = nodeapi.Version
 	}
-	onDeliver := w.onDeliver
+	onAsk := w.onAsk
 	w.mu.Unlock()
 
-	if onDeliver != nil && kind == nodeapi.CommandWorkspaceDeliver {
-		onDeliver()
+	if onAsk != nil {
+		onAsk(kind)
 	}
 
 	if dispatch.MinWire > speaks {
@@ -251,7 +251,21 @@ func controllerWith(
 ) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire) {
 	t.Helper()
 
-	db, err := state.Open(t.Context(), ledgertest.Dir(t))
+	ctl, a, wire, _, _ := controllerOnLedger(t, cfg, opts...)
+
+	return ctl, a, wire
+}
+
+// controllerOnLedger is controllerWith, and the ledger's handle and directory, for a test
+// that takes the controller's claim and stages a successor's.
+func controllerOnLedger(
+	t *testing.T, cfg *config.WorkspacesConfig, opts ...workspacectl.Option,
+) (*workspacectl.Controller, *alloc.Allocator, *scriptedWire, *state.DB, string) {
+	t.Helper()
+
+	dir := ledgertest.Dir(t)
+
+	db, err := state.Open(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("open the ledger: %v", err)
 	}
@@ -283,7 +297,7 @@ func controllerWith(
 		t.Fatalf("workspacectl.New: %v", err)
 	}
 
-	return ctl, a, wire
+	return ctl, a, wire, db, dir
 }
 
 // THE RECLAIM SWEEP REMOVES ONLY WHAT THIS DEPLOYMENT OWNS AND ITS LEDGER NAMES NO

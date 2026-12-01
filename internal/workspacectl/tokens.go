@@ -64,6 +64,10 @@ const (
 	tokenConfirmBound = 10 * time.Second
 	tokenDrainBound   = 15 * time.Second
 	tokenDrainWorkers = 4
+	// tokenUnknownCap bounds a failure's wait while no token is known delivered to the
+	// guest: one a previous controller delivered may have as little as its renewal point
+	// left.
+	tokenUnknownCap = 5 * time.Minute
 	// tokenSkew is how long past its expiry, by this clock, a token is still revoked
 	// rather than forgotten: GitHub's clock may be this far behind, as Mint allows.
 	tokenSkew = 5 * time.Minute
@@ -196,22 +200,24 @@ func (s *computeTokens) wait(now time.Time) time.Duration {
 }
 
 // capped is wait, never past a quarter of what the newest token the guest was proved to
-// hold has left (a renewal minted and not yet delivered is not the guest's), and never
-// less than tokenRetry: a fault that clears is noticed before the guest's token runs out.
+// hold has left (a renewal minted and not yet delivered is not the guest's), so a fault
+// that clears is noticed before the guest's token runs out, and never under a second.
+// With none known delivered (a controller that started since, whose guests hold tokens
+// it never saw), or the guest's already expired, it is never past tokenUnknownCap.
 func (s *computeTokens) capped(now time.Time, wait time.Duration) time.Duration {
 	for _, lt := range slices.Backward(s.live) {
 		if !lt.delivered {
 			continue
 		}
 
-		if left := lt.tok.ExpiresAt().Sub(now) / 4; left < wait {
-			wait = max(left, tokenRetry)
+		if left := lt.tok.ExpiresAt().Sub(now); left > 0 {
+			return min(wait, max(left/4, time.Second))
 		}
 
 		break
 	}
 
-	return wait
+	return min(wait, tokenUnknownCap)
 }
 
 // fenced says err is the ledger's word that the compute moved on or the claim was lost,
@@ -256,7 +262,7 @@ func tokenDelivery(tok github.RepositoryToken) nodeapi.WorkspaceDelivery {
 // scrubbed is a node's answer to a command that carried deliveries, every token they
 // carried replaced: the node is not to quote one, and a backend's diagnostic that did
 // would otherwise reach a log, an error or the ledger through the controller.
-func scrubbed(text string, deliveries []nodeapi.WorkspaceDelivery) string {
+func scrubbed(text string, deliveries nodeapi.WorkspaceDeliveries) string {
 	for _, d := range deliveries {
 		if d.Token == nil {
 			continue
@@ -340,13 +346,15 @@ func (c *Controller) mint(ctx context.Context, ws workspace.Workspace, cmp works
 		// THE INSTALLATION'S CONFIGURATION, NOT A PASSING FAULT: asked again at once it
 		// answers the same, so it backs off, and says so where an operator looks. The
 		// owner was just proved, so the token the guest holds is kept.
+		wait := st.capped(now, tokenRefusedRetry)
+
 		c.log.Error("GitHub minted a workspace's token with a grant other than the one repository and two "+
 			"permissions asked; GitHub was asked to revoke it, the token the guest holds is kept, and the mint is "+
 			"asked again later: check the workspaces App installation's repository selection",
-			"workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository, "asked_again_in", tokenRefusedRetry,
+			"workspace", ws.ID, "compute", cmp.ID, "repository", ws.Repository, "asked_again_in", wait,
 			"error", err)
 
-		st.refused, st.retryAt = false, now.Add(st.capped(now, tokenRefusedRetry))
+		st.refused, st.retryAt = false, now.Add(wait)
 
 		return github.RepositoryToken{}, mintUndecided
 	default:
@@ -459,7 +467,7 @@ func (c *Controller) drainRevocations(ctx context.Context) {
 
 	attemptBound := tokenRevokeBound
 	if waves := (asked + tokenDrainWorkers - 1) / tokenDrainWorkers; waves > 1 {
-		attemptBound = min(attemptBound, max(tokenDrainBound/time.Duration(waves), time.Second))
+		attemptBound = min(attemptBound, tokenDrainBound/time.Duration(waves))
 	}
 
 	work := make(chan github.RepositoryToken)
@@ -569,7 +577,7 @@ func hasIDs(ws workspace.Workspace) bool {
 // GitHub's ids, whom nothing can prove (#1001).
 func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
 	target nodeplane.WorkspaceTarget,
-) ([]nodeapi.WorkspaceDelivery, bool) {
+) (nodeapi.WorkspaceDeliveries, bool) {
 	// A PROCESS BELOW THE TOKEN'S WIRE IS SENT NO START, with a token or without: the plane
 	// refuses every workspace start below it, so none is recorded as dispatched, and
 	// nothing is minted that could not be delivered.
@@ -598,7 +606,7 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 	st.prune(now)
 
 	if lt, ok := st.newest(); ok && now.Before(lt.tok.RenewBy()) {
-		return []nodeapi.WorkspaceDelivery{tokenDelivery(lt.tok)}, true
+		return nodeapi.WorkspaceDeliveries{tokenDelivery(lt.tok)}, true
 	}
 
 	if now.Before(st.retryAt) {
@@ -613,13 +621,17 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 		return nil, false
 	}
 
+	// AND A MINT BEGUN NEAR ITS END IS BOUNDED BY WHAT IS LEFT OF IT.
+	allowed, cancel := context.WithTimeout(ctx, tokenStartBudget-c.startMints)
 	began := time.Now()
-	tok, outcome := c.mint(ctx, ws, cmp, st)
+	tok, outcome := c.mint(allowed, ws, cmp, st)
 	c.startMints += time.Since(began)
+
+	cancel()
 
 	switch outcome {
 	case mintMinted:
-		return []nodeapi.WorkspaceDelivery{tokenDelivery(tok)}, true
+		return nodeapi.WorkspaceDeliveries{tokenDelivery(tok)}, true
 	case mintRefused:
 		return nil, true
 	default:
@@ -630,7 +642,7 @@ func (c *Controller) startToken(ctx context.Context, ws workspace.Workspace, cmp
 // startedWithToken records that a start carrying deliveries was answered OK: its token
 // is in the guest, and its workspace runs with one.
 func (c *Controller) startedWithToken(ctx context.Context, ws workspace.Workspace, cmp workspace.Compute,
-	deliveries []nodeapi.WorkspaceDelivery,
+	deliveries nodeapi.WorkspaceDeliveries,
 ) {
 	if len(deliveries) == 0 {
 		return
@@ -771,7 +783,9 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		return nil
 	}
 
-	tok, minted := newest.tok, false
+	// THE TOKEN AT HAND IS NEVER ONE PROVED DELIVERED: one minted now, or the newest, minted
+	// and delivered whether or not it was taken, and still before its renewal point.
+	tok := newest.tok
 
 	if !has || !now.Before(newest.tok.RenewBy()) {
 		next, outcome := c.mint(ctx, ws, cmp, st)
@@ -779,7 +793,7 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 			return nil
 		}
 
-		tok, minted = next, true
+		tok = next
 	}
 
 	// UNDER THE CLAIM, AFTER THE MINT: a controller a successor replaced while GitHub was
@@ -790,7 +804,9 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		case errors.Is(err, alloc.ErrFenced):
 			// THE COMPUTE MOVED ON: no token of it is a running guest's any more.
 			c.revokeAll(st, c.now())
-		case minted && fenced(err):
+		case fenced(err):
+			// THE CLAIM LOST: the token at hand, never delivered, is revoked whichever pass
+			// minted it; one delivered before stays the guest's.
 			c.queueRevocation(tok, c.now())
 			st.dropNewest()
 		}
@@ -801,7 +817,7 @@ func (c *Controller) renewToken(ctx context.Context, cmp workspace.Compute) erro
 		return fmt.Errorf("deliver %s's repository token: %w", ws.ID, err)
 	}
 
-	deliveries := []nodeapi.WorkspaceDelivery{tokenDelivery(tok)}
+	deliveries := nodeapi.WorkspaceDeliveries{tokenDelivery(tok)}
 	deliverCtx, cancel := context.WithTimeout(ctx, tokenDeliverBound)
 	res, _, err := c.ask(deliverCtx, cmp.Node, nodeapi.CommandWorkspaceDeliver, nodeapi.WorkspaceCommand{
 		Compute: cmp.ID, Provider: cmp.Provider, Workspace: ws.ID, Repository: ws.Repository,

@@ -28,12 +28,20 @@ func TestARepeatedFaultWaitsNoLongerThanTheGuestsTokenAllows(t *testing.T) {
 
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 
+	// WITH NONE KNOWN DELIVERED, as after a restart, never past five minutes: the guest may
+	// hold a token another process delivered, with as little as its renewal point left.
 	for failures, want := range map[int]time.Duration{
-		1: 30 * time.Second, 2: time.Minute, 3: 2 * time.Minute, 5: 8 * time.Minute, 9: 20 * time.Minute,
+		1: 30 * time.Second, 2: time.Minute, 3: 2 * time.Minute, 4: 4 * time.Minute, 5: 5 * time.Minute,
+		9: 5 * time.Minute,
 	} {
 		if got := (&computeTokens{failures: failures}).wait(now); got != want {
-			t.Errorf("with no token in the guest, failure %d waits %s, want %s", failures, got, want)
+			t.Errorf("with no token known in the guest, failure %d waits %s, want %s", failures, got, want)
 		}
+	}
+
+	// THE DOUBLING ITSELF STILL REACHES THE RENEWAL'S LENGTH, where nothing caps it.
+	if got := backoff(9); got != 20*time.Minute {
+		t.Errorf("the ninth failure's back-off is %s, want 20m", got)
 	}
 
 	// TWENTY MINUTES LEFT, AT ITS RENEWAL POINT: no wait past five.
@@ -46,11 +54,18 @@ func TestARepeatedFaultWaitsNoLongerThanTheGuestsTokenAllows(t *testing.T) {
 		t.Errorf("with twenty minutes left on the guest's token, a ninth failure waits %s, want 5m", got)
 	}
 
-	// AND NEVER LESS THAN THE FIRST WAIT, however little is left.
+	// AND NEVER PAST WHAT IS LEFT, however little: a quarter of a minute is fifteen seconds.
 	held.live[0].tok = github.NewRepositoryToken("ghs_held", now.Add(time.Minute), 7777, "acme/web")
 
-	if got := held.wait(now); got != tokenRetry {
-		t.Errorf("with a minute left, a failure waits %s, want %s", got, tokenRetry)
+	if got := held.wait(now); got != 15*time.Second {
+		t.Errorf("with a minute left, a failure waits %s, want 15s", got)
+	}
+
+	// A GUEST'S TOKEN ALREADY EXPIRED is as good as none known.
+	held.live[0].tok = github.NewRepositoryToken("ghs_held", now.Add(-time.Minute), 7777, "acme/web")
+
+	if got := held.wait(now); got != tokenUnknownCap {
+		t.Errorf("with the guest's token expired, a ninth failure waits %s, want %s", got, tokenUnknownCap)
 	}
 
 	// A RENEWAL MINTED AND NOT DELIVERED IS NOT THE GUEST'S: the cap is what the token
@@ -179,6 +194,67 @@ func TestAPassPastItsStartAllowanceMintsNoMoreStarts(t *testing.T) {
 	}
 }
 
+// stallingMints holds every mint until its context ends, counting them.
+type stallingMints struct {
+	revokingAccess
+
+	mints int
+}
+
+func (s *stallingMints) Mint(ctx context.Context, _ workspace.Workspace) (github.RepositoryToken, error) {
+	s.mu.Lock()
+	s.mints++
+	s.mu.Unlock()
+
+	<-ctx.Done()
+
+	return github.RepositoryToken{}, ctx.Err()
+}
+
+// A PASS'S START ALLOWANCE IS SPENT BY THE MINTS IT WAITS ON, AND A MINT BEGUN NEAR ITS END
+// IS BOUNDED BY WHAT IS LEFT: two starts whose mints stall use the two minutes, ninety
+// seconds and then thirty, and a third waits for the next pass, which asks it.
+func TestAPassesStartAllowanceIsSpentByTheMintsItWaitsOn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+		access := &stallingMints{}
+		c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
+			now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
+
+		target := nodeplane.WorkspaceTarget{Wire: nodeapi.VersionRepositoryToken}
+		start := func(i int) {
+			ws := workspace.Workspace{ID: fmt.Sprintf("ws-%d", i), Repository: "acme/web", OwnerID: 1,
+				OrganisationID: 2, RepositoryID: 3}
+
+			if _, ready := c.startToken(t.Context(), ws, workspace.Compute{ID: fmt.Sprintf("c-%d", i)},
+				target); ready {
+				t.Errorf("start %d, its mint stalled, is ready", i)
+			}
+		}
+
+		began := time.Now()
+
+		for i := range 3 {
+			start(i)
+		}
+
+		if access.mints != 2 || time.Since(began) != tokenStartBudget {
+			t.Errorf("three starts asked %d mints in %s, want two in the pass's %s", access.mints,
+				time.Since(began), tokenStartBudget)
+		}
+
+		// THE NEXT PASS BEGINS WITH THE WHOLE ALLOWANCE, and the start that waited is asked.
+		c.startMints = 0
+		start(2)
+
+		if access.mints != 3 {
+			t.Errorf("the next pass asked %d mints in all, want the waiting start's", access.mints)
+		}
+	})
+}
+
 // THE TWO SWEEPS OF THE REVOCATION QUEUE IN A PASS SHARE ONE ALLOWANCE: a GitHub that
 // stalls on each costs the pass at most tokenRevokesAPass bounded asks, not twice that.
 func TestThePassesRevocationsShareOneAllowance(t *testing.T) {
@@ -251,33 +327,45 @@ func (s *stallingAccess) Revoke(ctx context.Context, tok github.RepositoryToken)
 		return ctx.Err()
 	}
 
+	// AN ATTEMPT ON A CONTEXT ALREADY ENDED NEVER REACHED GITHUB: it is not counted.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	return s.revokingAccess.Revoke(ctx, tok)
 }
 
-// A STOPPING CONTROLLER'S DRAIN SHARES ITS BOUND ACROSS EVERY WAVE OF THE QUEUE: two waves
-// that stall to their bound leave the third its requests, where a bound of ten seconds
-// each would spend the whole fifteen on the first two.
+// A STOPPING CONTROLLER'S DRAIN SHARES ITS BOUND ACROSS EVERY WAVE OF THE QUEUE, with no
+// floor: waves that stall to their bound leave the last its live requests, where a bound
+// of ten seconds each would spend the whole fifteen on the first two, and a floor of a
+// second on the first fifteen of a queue past sixty.
 func TestADrainLeavesEveryWaveARequest(t *testing.T) {
 	t.Parallel()
 
-	synctest.Test(t, func(t *testing.T) {
-		now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
-		access := &stallingAccess{stalls: 2 * tokenDrainWorkers}
-		c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
-			now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
+	for _, waves := range []int{3, 16} {
+		t.Run(fmt.Sprintf("%d waves", waves), func(t *testing.T) {
+			t.Parallel()
 
-		for i := range 3 * tokenDrainWorkers {
-			c.queueRevocation(github.NewRepositoryToken(fmt.Sprintf("ghs_%d", i), now.Add(time.Hour), 7777,
-				"acme/web"), now)
-		}
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+				access := &stallingAccess{stalls: (waves - 1) * tokenDrainWorkers}
+				c := &Controller{Requests: &Requests{access: access}, log: slog.New(slog.DiscardHandler),
+					now: func() time.Time { return now }, tokens: map[string]*computeTokens{}}
 
-		c.drainRevocations(t.Context())
+				for i := range waves * tokenDrainWorkers {
+					c.queueRevocation(github.NewRepositoryToken(fmt.Sprintf("ghs_%d", i), now.Add(time.Hour), 7777,
+						"acme/web"), now)
+				}
 
-		if len(access.revoked) != tokenDrainWorkers {
-			t.Errorf("the drain confirmed %d revocations after two stalled waves, want the third wave's %d",
-				len(access.revoked), tokenDrainWorkers)
-		}
-	})
+				c.drainRevocations(t.Context())
+
+				if len(access.revoked) != tokenDrainWorkers {
+					t.Errorf("the drain confirmed %d revocations after %d stalled waves, want the last wave's %d",
+						len(access.revoked), waves-1, tokenDrainWorkers)
+				}
+			})
+		})
+	}
 }
 
 // NO TOKEN THE CONTROLLER HOLDS IS RENDERED BY FMT OR SLOG: each type that holds one, and
