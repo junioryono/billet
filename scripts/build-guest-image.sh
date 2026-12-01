@@ -2678,6 +2678,26 @@ StandardOutput=journal
 StandardError=journal
 UNIT
 
+	# THE BROWSER ENGINE (#1021), NOT ENABLED EITHER: the agent starts it where the node
+	# asks, and only on a fork its hold has made unique, so no browser runs in a golden
+	# (ADR-017). Chrome runs as an account of its own, never root, so its sandbox is its
+	# own; Chrome itself is the licensed google-chrome component (#584).
+	chroot "$rootfs" /bin/bash -euxc "
+		id billet-browser >/dev/null 2>&1 ||
+			useradd --system --create-home --home-dir /var/lib/billet-browser --shell /usr/sbin/nologin billet-browser
+	"
+	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-guest-browser.service" <<'UNIT'
+[Unit]
+Description=billet: run the browser engine in this guest over vsock
+
+[Service]
+Type=exec
+ExecStart=/opt/billet/bin/billet guest browser serve
+Restart=no
+StandardOutput=journal
+StandardError=journal
+UNIT
+
 	install -m 0644 /dev/stdin "$rootfs/etc/systemd/system/billet-agent.service" <<'UNIT'
 [Unit]
 Description=billet: start the GitHub Actions runner from the metadata service

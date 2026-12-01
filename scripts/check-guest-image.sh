@@ -375,6 +375,64 @@ check_github_cli() {
 	fi
 }
 
+# check_browser_engine passes or fails the gate on the browser engine (#1021) in the
+# image mounted at $1.
+#
+# INSTALLED, AND STARTED ONLY BY THE AGENT. No browser may run in a golden, since a
+# userspace random seed captured with it is every fork's (ADR-017), so nothing but the
+# agent starts the engine: its unit is wanted by no target, here or by a link under
+# /etc/systemd, and the engine refuses a start besides until the hold's barrier proof
+# is there. It runs Chrome as an account of its own, which is not root (Chrome's
+# sandbox is then its own) and cannot log in. Chrome itself is the licensed
+# google-chrome component (#584), which only a deployment that accepts it installs.
+check_browser_engine() {
+	local root=$1 unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account
+
+	if [ ! -f "$unit" ] || ! grep -Fxq 'ExecStart=/opt/billet/bin/billet guest browser serve' "$unit"; then
+		fail "no billet-guest-browser.service running billet guest browser serve; a guest asked for
+        a browser could not start one"
+		return 0
+	fi
+
+	# THREE ANSWERS: 1 is no WantedBy, 0 is one, 2 is a unit the gate could not read.
+	grep -q '^WantedBy=' "$unit" || status=$?
+	if [ "$status" -ne 1 ]; then
+		fail "billet-guest-browser.service is wanted by a target, or could not be read; a golden
+        would start a browser before its capture"
+		return 0
+	fi
+
+	if ! wanted=$(find "$root/etc/systemd" -path '*.wants/billet-guest-browser.service' -print); then
+		fail "could not read what /etc/systemd starts"
+		return 0
+	fi
+
+	if [ -n "$wanted" ]; then
+		fail "billet-guest-browser.service is enabled at ${wanted#"$root"}; a golden would start a
+        browser before its capture"
+		return 0
+	fi
+
+	if ! account=$(awk -F: '$1 == "billet-browser" {print $3 ":" $7}' "$root/etc/passwd"); then
+		fail "could not read the image's accounts"
+		return 0
+	fi
+
+	case "$account" in
+	"" | 0:*)
+		fail "no billet-browser account, or one that is root; Chrome would run without a sandbox
+        of its own"
+		;;
+	*:/usr/sbin/nologin | *:/sbin/nologin | *:/bin/false)
+		pass "the browser engine is a unit only the agent starts, running Chrome as an account that
+        is not root"
+		;;
+	*)
+		fail "the billet-browser account can log in"
+		;;
+	esac
+}
+
 # check_filesystem_ready passes or fails the gate on whether the image's ext4 can
 # be grown at launch without a check first.
 #
@@ -1345,6 +1403,7 @@ done
 check_filesystem_ready "$IMAGE"
 check_image_machine "$MNT"
 check_github_cli "$MNT"
+check_browser_engine "$MNT"
 check_components_left_out "$MNT"
 check_completer "$MNT"
 check_manifest_components
