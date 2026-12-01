@@ -56,14 +56,14 @@ func TestAReadingAnswersOnlyForItsProcess(t *testing.T) {
 
 	before := time.Now()
 	if code := post("inc-1", nodeapi.MemoryReportRequest{
-		AvailableBytes: 40 << 30, FullPressure: 0.5, LaunchingBytes: 8 << 30,
+		AvailableBytes: 40 << 30, FullPressure: 0.5, RunningLeases: []string{"l1", "l2"},
 	}); code !=
 		http.StatusNoContent {
 		t.Fatalf("a reading was answered %d", code)
 	}
 	r, ok := p.MemoryReading("host-1", "inc-1")
-	if !ok || r.Available != 40*config.GiB || r.FullPressure != 0.5 || r.Launching != 8*config.GiB ||
-		r.At.Before(before) {
+	if !ok || r.Available != 40*config.GiB || r.FullPressure != 0.5 || !r.Running["l1"] || !r.Running["l2"] ||
+		len(r.Running) != 2 || r.At.Before(before) {
 		t.Fatalf("read back %+v, %v", r, ok)
 	}
 	if _, ok := p.MemoryReading("host-1", "inc-2"); ok {
@@ -71,7 +71,8 @@ func TestAReadingAnswersOnlyForItsProcess(t *testing.T) {
 	}
 
 	for _, bad := range []nodeapi.MemoryReportRequest{
-		{AvailableBytes: -1}, {FullPressure: -0.1}, {FullPressure: 100.5}, {LaunchingBytes: -1},
+		{AvailableBytes: -1}, {FullPressure: -0.1}, {FullPressure: 100.5},
+		{RunningLeases: make([]string, nodeapi.MaxRunningLeases+1)},
 	} {
 		if code := post("inc-1", bad); code != http.StatusBadRequest {
 			t.Fatalf("%+v was answered %d, want 400", bad, code)

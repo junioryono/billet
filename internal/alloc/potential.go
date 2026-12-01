@@ -20,8 +20,13 @@ func (a *Allocator) PotentialCapacity(ctx context.Context) (map[string]int, erro
 			return err
 		}
 
+		bounds, err := a.guardBounds(ctx, tx)
+		if err != nil {
+			return err
+		}
+
 		for _, label := range a.sortedLabels() {
-			p, err := a.potentialIn(ctx, tx, label, nodes)
+			p, err := a.potentialIn(ctx, tx, label, nodes, bounds)
 			if err != nil {
 				return err
 			}
@@ -121,10 +126,15 @@ func (a *Allocator) AdmissionView(ctx context.Context) (map[string]TierAdmission
 			return err
 		}
 
+		bounds, err := a.guardBounds(ctx, tx)
+		if err != nil {
+			return err
+		}
+
 		for _, label := range a.sortedLabels() {
 			t := a.tiers[label]
 
-			entry, err := a.admissionIn(ctx, tx, t, nodes, held)
+			entry, err := a.admissionIn(ctx, tx, t, nodes, held, bounds)
 			if err != nil {
 				return err
 			}
@@ -162,7 +172,12 @@ func (a *Allocator) AdmissionFor(ctx context.Context, tier string) (TierAdmissio
 			return err
 		}
 
-		out, err = a.admissionIn(ctx, tx, t, nodes, held)
+		bounds, err := a.guardBounds(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		out, err = a.admissionIn(ctx, tx, t, nodes, held, bounds)
 		out.TargetRank = ranks
 		out.BelowFloor = ranks != nil && t.Reserved > floors[t.Label]
 
@@ -212,9 +227,9 @@ func (a *Allocator) rankReads(ctx context.Context, tx querier) (map[string]float
 
 // admissionIn is one tier's TierAdmission inside the caller's snapshot.
 func (a *Allocator) admissionIn(ctx context.Context, tx querier, t config.Tier, nodes []nodeRow,
-	held map[string]int,
+	held map[string]int, bounds map[string]config.ByteSize,
 ) (TierAdmission, error) {
-	p, err := a.potentialIn(ctx, tx, t.Label, nodes)
+	p, err := a.potentialIn(ctx, tx, t.Label, nodes, bounds)
 	if err != nil {
 		return TierAdmission{}, err
 	}
@@ -311,7 +326,7 @@ func (a *Allocator) sortedLabels() []string {
 
 // potentialIn computes one tier's potential inside an open ledger view.
 func (a *Allocator) potentialIn(ctx context.Context, tx querier, label string,
-	nodes []nodeRow,
+	nodes []nodeRow, bounds map[string]config.ByteSize,
 ) (potential, error) {
 	free := &fleet{
 		vcpu: make(map[string]int), memory: make(map[string]config.ByteSize),
@@ -322,12 +337,13 @@ func (a *Allocator) potentialIn(ctx context.Context, tx querier, label string,
 		free.macOS[n.name] = a.macOSLimit(n.name)
 	}
 
-	// A GUARDED HOST COULD HOLD NO MORE ONCE ITS WORK ENDS THAN IT HAS AVAILABLE NOW,
-	// less what it must keep, plus what that work is charged (#754): a host the guard
-	// will never let buy a shape must not keep a waiter in line for it, holding back
-	// tiers that fit elsewhere.
-	if err := a.boundByGuards(ctx, tx, free); err != nil {
-		return potential{}, err
+	// A GUARDED HOST COULD HOLD NO MORE ONCE ITS WORK ENDS THAN ITS READING ALLOWS
+	// (#754, guardBounds): a host the guard will never let buy a shape must not keep a
+	// waiter in line for it, holding back tiers that fit elsewhere.
+	for host, bound := range bounds {
+		if _, placed := free.memory[host]; placed {
+			free.memory[host] = min(free.memory[host], bound)
+		}
 	}
 
 	// FLOORS ARE CHARGED HERE THE WAY THE ALLOCATOR CHARGES THEM, through the one

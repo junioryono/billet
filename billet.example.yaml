@@ -596,10 +596,11 @@ node:
   # HOLD THIS HOST TO THE MEMORY IT HAS NOW (#754), beside what its leases charge:
   # the node reports MemAvailable and memory pressure every few seconds, and the
   # control plane sells it no more than it reported available less min_available
-  # (and what it sold since), and nothing while the pressure (`full avg10`, percent)
-  # is above max_full_pressure or the reading is missing or old. Absent, the host
-  # buys as before. What makes a smaller tier memory, or a max_memory above the
-  # machine, safe; refused where the guests do not run on this host.
+  # (and every charge the reading does not name running), and nothing while the
+  # pressure (`full avg10`, percent) is above max_full_pressure or the reading is
+  # missing or old. Absent, the host buys as before. What makes a smaller tier
+  # memory, or a max_memory above the machine, safe; refused where the guests do
+  # not run on this host.
   #
   # memory_guard:
   #   min_available: 16GiB

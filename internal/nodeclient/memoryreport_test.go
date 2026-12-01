@@ -132,7 +132,7 @@ func TestTheLoopReportsEachReadingItCanTake(t *testing.T) {
 				MemoryEvery: 5 * time.Second,
 				ReadMemory: func() (nodeapi.MemoryReportRequest, bool) {
 					return nodeapi.MemoryReportRequest{
-						AvailableBytes: 8 << 30, FullPressure: 1.5, LaunchingBytes: 4 << 30,
+						AvailableBytes: 8 << 30, FullPressure: 1.5, RunningLeases: []string{"l1"},
 					}, readable.Load()
 				},
 			})
@@ -153,7 +153,7 @@ func TestTheLoopReportsEachReadingItCanTake(t *testing.T) {
 		cancel()
 		<-done
 
-		if r := plane.sent()[0]; r.AvailableBytes != 8<<30 || r.FullPressure != 1.5 || r.LaunchingBytes != 4<<30 {
+		if r := plane.sent()[0]; r.AvailableBytes != 8<<30 || r.FullPressure != 1.5 || len(r.RunningLeases) != 1 {
 			t.Fatalf("sent %+v", r)
 		}
 	})

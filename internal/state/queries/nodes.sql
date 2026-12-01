@@ -493,24 +493,18 @@ UPDATE nodes SET live = 0;
 -- it.
 DELETE FROM node_inventory;
 
--- name: ListMemoryNotYetSeen :many
--- Every open lease and workspace compute a host's memory reading may not have seen
--- (#754): one not started yet, whose guest has touched nothing however long ago it
--- was bought, or one bought or started after @since, which the allocator narrows to
--- each guarded host's own reading. started_at is a lease's launch (a pool runner's
--- lease stays in launching through its whole job, so its phase says nothing; a launch
--- still in progress is what the node's reading itself names) and a compute's turn to
--- running. One statement for the whole fleet, inside the purchase's transaction,
--- never one per host. Text order is time order, because every time here is written
--- in one fixed-width UTC layout, and an empty one sorts before every time.
-SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at, l.launched_at AS started_at,
-       CAST(CASE WHEN l.phase IN ('capacity','assigned') THEN 1 ELSE 0 END AS BIGINT) AS pending
+-- name: ListGuardedCharges :many
+-- Every open lease and workspace compute charged to a host whose memory guard holds
+-- it to its readings (#754), with its id: what a reading may not include unless the
+-- node names it as a guest it had running when it measured. Joined to the guarded
+-- hosts, so a fleet with none reads no row. One statement for the whole fleet, inside
+-- the caller's transaction, never one per host.
+SELECT COALESCE(l.node, l.target_node, '') AS host, l.id, l.memory, CAST(0 AS BIGINT) AS workspace
   FROM leases l
- WHERE l.phase NOT IN ('done','failed')
-   AND (l.phase IN ('capacity','assigned') OR l.created_at > @since OR l.launched_at > @since)
+  JOIN nodes n ON n.name = COALESCE(l.node, l.target_node, '')
+ WHERE l.phase NOT IN ('done','failed') AND n.memory_guard_min_available > 0
 UNION ALL
-SELECT w.node AS host, w.memory, w.created_at, w.running_at AS started_at,
-       CAST(CASE WHEN w.phase IN ('placed','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
+SELECT w.node AS host, w.id, w.memory, CAST(1 AS BIGINT) AS workspace
   FROM workspace_computes w
- WHERE w.phase NOT IN ('gone','refused')
-   AND (w.phase IN ('placed','launching') OR w.created_at > @since OR w.running_at > @since);
+  JOIN nodes n ON n.name = w.node
+ WHERE w.phase NOT IN ('gone','refused') AND n.memory_guard_min_available > 0;

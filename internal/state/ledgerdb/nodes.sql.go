@@ -307,6 +307,58 @@ func (q *Queries) ListContributingNodes(ctx context.Context) ([]ListContributing
 	return items, nil
 }
 
+const listGuardedCharges = `-- name: ListGuardedCharges :many
+SELECT COALESCE(l.node, l.target_node, '') AS host, l.id, l.memory, CAST(0 AS BIGINT) AS workspace
+  FROM leases l
+  JOIN nodes n ON n.name = COALESCE(l.node, l.target_node, '')
+ WHERE l.phase NOT IN ('done','failed') AND n.memory_guard_min_available > 0
+UNION ALL
+SELECT w.node AS host, w.id, w.memory, CAST(1 AS BIGINT) AS workspace
+  FROM workspace_computes w
+  JOIN nodes n ON n.name = w.node
+ WHERE w.phase NOT IN ('gone','refused') AND n.memory_guard_min_available > 0
+`
+
+type ListGuardedChargesRow struct {
+	Host      string
+	ID        string
+	Memory    int64
+	Workspace int64
+}
+
+// Every open lease and workspace compute charged to a host whose memory guard holds
+// it to its readings (#754), with its id: what a reading may not include unless the
+// node names it as a guest it had running when it measured. Joined to the guarded
+// hosts, so a fleet with none reads no row. One statement for the whole fleet, inside
+// the caller's transaction, never one per host.
+func (q *Queries) ListGuardedCharges(ctx context.Context) ([]ListGuardedChargesRow, error) {
+	rows, err := q.db.QueryContext(ctx, listGuardedCharges)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListGuardedChargesRow
+	for rows.Next() {
+		var i ListGuardedChargesRow
+		if err := rows.Scan(
+			&i.Host,
+			&i.ID,
+			&i.Memory,
+			&i.Workspace,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listGuardedNodes = `-- name: ListGuardedNodes :many
 SELECT name, incarnation, memory_guard_min_available, memory_guard_max_full_centi
   FROM nodes
@@ -371,66 +423,6 @@ func (q *Queries) ListLiveNodeNames(ctx context.Context) ([]string, error) {
 			return nil, err
 		}
 		items = append(items, name)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listMemoryNotYetSeen = `-- name: ListMemoryNotYetSeen :many
-SELECT COALESCE(l.node, l.target_node, '') AS host, l.memory, l.created_at, l.launched_at AS started_at,
-       CAST(CASE WHEN l.phase IN ('capacity','assigned') THEN 1 ELSE 0 END AS BIGINT) AS pending
-  FROM leases l
- WHERE l.phase NOT IN ('done','failed')
-   AND (l.phase IN ('capacity','assigned') OR l.created_at > $1 OR l.launched_at > $1)
-UNION ALL
-SELECT w.node AS host, w.memory, w.created_at, w.running_at AS started_at,
-       CAST(CASE WHEN w.phase IN ('placed','launching') THEN 1 ELSE 0 END AS BIGINT) AS pending
-  FROM workspace_computes w
- WHERE w.phase NOT IN ('gone','refused')
-   AND (w.phase IN ('placed','launching') OR w.created_at > $1 OR w.running_at > $1)
-`
-
-type ListMemoryNotYetSeenRow struct {
-	Host      string
-	Memory    int64
-	CreatedAt string
-	StartedAt string
-	Pending   int64
-}
-
-// Every open lease and workspace compute a host's memory reading may not have seen
-// (#754): one not started yet, whose guest has touched nothing however long ago it
-// was bought, or one bought or started after @since, which the allocator narrows to
-// each guarded host's own reading. started_at is a lease's launch (a pool runner's
-// lease stays in launching through its whole job, so its phase says nothing; a launch
-// still in progress is what the node's reading itself names) and a compute's turn to
-// running. One statement for the whole fleet, inside the purchase's transaction,
-// never one per host. Text order is time order, because every time here is written
-// in one fixed-width UTC layout, and an empty one sorts before every time.
-func (q *Queries) ListMemoryNotYetSeen(ctx context.Context, since string) ([]ListMemoryNotYetSeenRow, error) {
-	rows, err := q.db.QueryContext(ctx, listMemoryNotYetSeen, since)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []ListMemoryNotYetSeenRow
-	for rows.Next() {
-		var i ListMemoryNotYetSeenRow
-		if err := rows.Scan(
-			&i.Host,
-			&i.Memory,
-			&i.CreatedAt,
-			&i.StartedAt,
-			&i.Pending,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err

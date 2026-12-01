@@ -85,8 +85,7 @@ func buy(t *testing.T, a *Allocator, want int) []*Lease {
 var nextRequest atomic.Int64
 
 // launch takes leases into launching on host-1, where a pool runner's lease stays
-// through its whole job: their guests are running, so a reading taken past the
-// reach of their launch has seen them.
+// through its whole job.
 func launch(t *testing.T, a *Allocator, leases []*Lease) {
 	t.Helper()
 
@@ -106,30 +105,100 @@ func launch(t *testing.T, a *Allocator, leases []*Lease) {
 
 var guard16 = NodeMemoryGuard{MinAvailable: 16 * config.GiB, MaxFullPressure: 5}
 
+// ids are the leases' ids, which a node's reading names as running.
+func ids(leases ...*Lease) map[string]bool {
+	out := map[string]bool{}
+	for _, l := range leases {
+		out[l.ID] = true
+	}
+
+	return out
+}
+
+// EVERY OPEN CHARGE ON A GUARDED HOST COUNTS AGAINST ITS READING UNLESS THE NODE
+// NAMES IT AS A GUEST IT HAD RUNNING (#754). One 8 GiB lease in each state, a reading
+// of 40 GiB available with 16 kept: counted, it leaves two more 8 GiB guests to sell;
+// named, three.
+func TestEveryChargeIsCountedUnlessTheNodeNamesItRunning(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		phase Phase
+		named bool
+		want  int
+	}{
+		{"bought, not launched", PhaseCapacity, false, 2},
+		{"assigned", PhaseAssigned, false, 2},
+		{"launching, the provider not answered", PhaseLaunching, false, 2},
+		{"launching, the guest running (a pool runner's job)", PhaseLaunching, true, 3},
+		{"online and running", PhaseOnline, true, 3},
+		{"online, not named (a node restarted, not yet adopted)", PhaseOnline, false, 2},
+		{"in custody", PhaseCustody, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			a, readings, now := guardedFleet(t, guard16)
+			readings.set("inc-1", MemoryReading{Available: 400 * config.GiB, At: *now})
+			l := buy(t, a, 1)[0]
+			switch tc.phase {
+			case PhaseCapacity:
+			case PhaseAssigned:
+				request := nextRequest.Add(1)
+				if err := a.Assign(t.Context(), l.ID, l.Epoch, request, request); err != nil {
+					t.Fatalf("Assign: %v", err)
+				}
+			default:
+				launch(t, a, []*Lease{l})
+				for _, phase := range []Phase{PhaseOnline, PhaseCustody} {
+					if tc.phase == PhaseLaunching {
+						break
+					}
+					if err := a.Advance(t.Context(), l.ID, l.Epoch, phase); err != nil {
+						t.Fatalf("Advance %s: %v", phase, err)
+					}
+					if phase == tc.phase {
+						break
+					}
+				}
+			}
+
+			running := map[string]bool{}
+			if tc.named {
+				running = ids(l)
+			}
+			readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, Running: running, At: *now})
+			if got := bought(t, a, 10); got != tc.want {
+				t.Fatalf("sold %d more 8 GiB guests, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // A GUARDED HOST SELLS ONLY WHAT IT HAS AVAILABLE, LESS WHAT IT MUST KEEP, whatever
 // its charges leave: 40 GiB available with 16 kept is three 8 GiB guests on a host
-// whose charges would take sixty. And what was bought since the reading counts
-// against it, so the next purchase on the same reading gets nothing.
+// whose charges would take sixty. What it sold counts against the same reading, and
+// a reading that names them running starts from what the host then has.
 func TestAGuardedHostBuysOnlyWhatItHasAvailable(t *testing.T) {
 	t.Parallel()
 
 	a, readings, now := guardedFleet(t, guard16)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, FullPressure: 0.5, At: *now})
+	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
 
 	first := buy(t, a, 10)
 	if len(first) != 3 {
 		t.Fatalf("bought %d with 24 GiB to spare above the reserve, want 3", len(first))
 	}
 	if got := bought(t, a, 10); got != 0 {
-		t.Fatalf("bought %d more on the same reading, want none: what was bought since counts", got)
+		t.Fatalf("bought %d more on the same reading, want none: what it sold counts", got)
 	}
 
-	// A NEW READING TAKEN ONCE THEIR GUESTS RUN starts from what the host then has.
 	launch(t, a, first)
-	*now = now.Add(memoryReadingReach + time.Second)
-	readings.set("inc-1", MemoryReading{Available: 32 * config.GiB, At: *now})
+	*now = now.Add(time.Minute)
+	readings.set("inc-1", MemoryReading{Available: 32 * config.GiB, Running: ids(first...), At: *now})
 	if got := bought(t, a, 10); got != 2 {
-		t.Fatalf("bought %d with 16 GiB to spare on a newer reading, want 2", got)
+		t.Fatalf("bought %d with 16 GiB to spare on a reading naming the three, want 2", got)
 	}
 }
 
@@ -173,8 +242,7 @@ func TestAGuardedHostWithoutAFreshCalmReadingBuysNothing(t *testing.T) {
 	}
 }
 
-// AN UNGUARDED HOST BUYS AS IT ALWAYS DID: its charges alone decide, and no reading
-// is asked for.
+// AN UNGUARDED HOST BUYS AS IT ALWAYS DID: its charges alone decide.
 func TestAnUnguardedHostIsHeldToItsChargesAlone(t *testing.T) {
 	t.Parallel()
 
@@ -215,92 +283,53 @@ func TestARefusalSaysWhatTheMemoryGuardHeld(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WhyNoRoom: %v", err)
 	}
-	want := "host-1: 20GiB available, 16GiB kept, 0B not yet seen by the reading, 4GiB to sell"
+	want := "host-1: 20GiB available, 16GiB kept, 0B charged that the reading does not include, 4GiB to sell"
 	if got := why.String(); !strings.Contains(got, want) {
 		t.Fatalf("with a reading short of the shape: %q", got)
 	}
 }
 
-// A READING THAT ARRIVES JUST AFTER A PURCHASE STILL COUNTS IT: the node may have
-// measured before the guests it was sold had touched any memory, so what was bought
-// in the reach before the reading's receipt is taken off it too.
-func TestAReadingJustAfterAPurchaseStillCountsIt(t *testing.T) {
-	t.Parallel()
+// guardAdmission is the admission model's view of tier, failing the test on an error.
+func guardAdmission(t *testing.T, a *Allocator, tier string) TierAdmission {
+	t.Helper()
 
-	a, readings, now := guardedFleet(t, guard16)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	first := buy(t, a, 10)
-	if len(first) != 3 {
-		t.Fatalf("bought %d, want 3", len(first))
-	}
-	launch(t, a, first)
-
-	*now = now.Add(2 * time.Second)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 0 {
-		t.Fatalf("a reading 2 s after three purchases, still showing their memory free, sold %d more", got)
-	}
-
-	// PAST THE LAUNCH'S REACH, the reading is trusted to have seen them.
-	*now = now.Add(memoryReadingReach + time.Second)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 3 {
-		t.Fatalf("a reading past the reach sold %d, want 3", got)
-	}
-}
-
-// A PURCHASE NOT LAUNCHED YET COUNTS AGAINST EVERY READING, however old it is: its
-// guest has touched nothing, so no reading can have seen it.
-func TestAPurchaseNotLaunchedCountsAgainstEveryReading(t *testing.T) {
-	t.Parallel()
-
-	a, readings, now := guardedFleet(t, guard16)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 3 {
-		t.Fatalf("bought %d, want 3", got)
-	}
-
-	*now = now.Add(time.Hour)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 0 {
-		t.Fatalf("a reading an hour later, with three purchases still unlaunched, sold %d more", got)
-	}
-}
-
-// THE ADMISSION MODEL DOES NOT HOLD A WAITER FOR A HOST THE GUARD WILL NEVER LET
-// BUY ITS SHAPE: an empty guarded host with 4 GiB to sell above its reserve could
-// never hold an 8 GiB guest, and one with no reading could hold nothing.
-func TestTheAdmissionModelBoundsAGuardedHostByItsReading(t *testing.T) {
-	t.Parallel()
-
-	a, readings, now := guardedFleet(t, guard16)
 	view, err := a.AdmissionView(t.Context())
 	if err != nil {
 		t.Fatalf("AdmissionView: %v", err)
 	}
-	if view["big"].CanGrow {
-		t.Fatalf("with no reading the tier could grow: %+v", view["big"])
+
+	return view[tier]
+}
+
+// THE ADMISSION MODEL DOES NOT HOLD A WAITER FOR A HOST THE GUARD WILL NEVER LET
+// BUY ITS SHAPE: with no reading it could hold nothing, with 4 GiB to sell above its
+// reserve never an 8 GiB guest, with 24 GiB three.
+func TestTheAdmissionModelBoundsAGuardedHostByItsReading(t *testing.T) {
+	t.Parallel()
+
+	a, readings, now := guardedFleet(t, guard16)
+	if guardAdmission(t, a, "big").CanGrow {
+		t.Fatal("with no reading the tier could grow")
 	}
 
 	readings.set("inc-1", MemoryReading{Available: 20 * config.GiB, At: *now})
-	if view, err = a.AdmissionView(t.Context()); err != nil || view["big"].CanGrow {
-		t.Fatalf("with 4 GiB to sell the tier could grow: %+v, %v", view["big"], err)
+	if guardAdmission(t, a, "big").CanGrow {
+		t.Fatal("with 4 GiB to sell the tier could grow")
 	}
 
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if view, err = a.AdmissionView(t.Context()); err != nil || !view["big"].CanGrow {
-		t.Fatalf("with 24 GiB to sell the tier could not grow: %+v, %v", view["big"], err)
+	if !guardAdmission(t, a, "big").CanGrow {
+		t.Fatal("with 24 GiB to sell the tier could not grow")
 	}
 }
 
-// A GUARDED HOST WHOSE READING STOPPED COULD HOLD NOTHING in the admission model,
-// whatever its work is charged: could-not-tell, not "what its work frees".
+// A HOST WHOSE READING STOPPED COULD HOLD NOTHING, whatever another tier's work there
+// would free: could-not-tell, not "what its work frees".
 func TestAGuardedHostWhoseReadingStoppedCouldHoldNothing(t *testing.T) {
 	t.Parallel()
 
 	a, readings, now := guardedFleet(t, guard16)
 	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	// ANOTHER TIER'S WORK, so what it frees would be room "big" does not hold now.
 	others, err := a.Escrow(t.Context(), "other", 3)
 	if err != nil || len(others) != 3 {
 		t.Fatalf("Escrow other: %d, %v", len(others), err)
@@ -308,37 +337,15 @@ func TestAGuardedHostWhoseReadingStoppedCouldHoldNothing(t *testing.T) {
 	launch(t, a, others)
 
 	*now = now.Add(memoryReadingStale + time.Second)
-	view, err := a.AdmissionView(t.Context())
-	if err != nil {
-		t.Fatalf("AdmissionView: %v", err)
-	}
-	if view["big"].CanGrow {
-		t.Fatalf("a host whose reading stopped, with 24 GiB of work charged, could grow: %+v", view["big"])
+	if guardAdmission(t, a, "big").CanGrow {
+		t.Fatal("a host whose reading stopped, with 24 GiB of another tier's work, could grow")
 	}
 }
 
-// A PURCHASE LAUNCHED JUST BEFORE A READING COUNTS AGAINST IT, however long ago it
-// was bought: its guest had touched nothing when the node measured.
-func TestAPurchaseLaunchedJustBeforeAReadingCountsAgainstIt(t *testing.T) {
-	t.Parallel()
-
-	a, readings, now := guardedFleet(t, guard16)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	first := buy(t, a, 3)
-
-	*now = now.Add(time.Minute)
-	launch(t, a, first)
-	*now = now.Add(time.Second)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 0 {
-		t.Fatalf("a reading a second after three launches, still showing their memory free, sold %d", got)
-	}
-}
-
-// THE ADMISSION MODEL COUNTS UNLAUNCHED WORK ONCE: its memory is still in the
+// THE MODEL COUNTS WORK THE READING DOES NOT INCLUDE ONCE: its memory is still in the
 // reading's available and is taken before it is freed, so 40 GiB available, 16 kept
-// and 24 unlaunched could hold 24 GiB once the work ends, never the 32 a waiter needs.
-func TestTheAdmissionModelCountsUnlaunchedWorkOnce(t *testing.T) {
+// and 24 unnamed could hold 24 GiB once the work ends, never the 32 a waiter needs.
+func TestTheAdmissionModelCountsUnnamedWorkOnce(t *testing.T) {
 	t.Parallel()
 
 	a, readings, now := guardedFleet(t, guard16)
@@ -347,21 +354,16 @@ func TestTheAdmissionModelCountsUnlaunchedWorkOnce(t *testing.T) {
 		t.Fatalf("Escrow other: %d, %v", len(others), err)
 	}
 
-	view, err := a.AdmissionView(t.Context())
-	if err != nil {
-		t.Fatalf("AdmissionView: %v", err)
+	if guardAdmission(t, a, "huge").CanGrow {
+		t.Fatal("a 32 GiB tier could grow on a host that will have 24 GiB")
 	}
-	if view["huge"].CanGrow {
-		t.Fatalf("a 32 GiB tier could grow on a host that will have 24 GiB: %+v", view["huge"])
-	}
-	if !view["big"].CanGrow {
-		t.Fatalf("an 8 GiB tier could not grow on a host that will have 24 GiB: %+v", view["big"])
+	if !guardAdmission(t, a, "big").CanGrow {
+		t.Fatal("an 8 GiB tier could not grow on a host that will have 24 GiB")
 	}
 }
 
 // A RESERVE DEFICIT IS NOT FORGIVEN: 8 GiB available under a 16 GiB reserve, with 8
-// GiB of running work, could hold nothing once that work ends; it only restores the
-// reserve.
+// GiB of named running work, could hold nothing once that work ends.
 func TestTheAdmissionModelKeepsAReserveDeficit(t *testing.T) {
 	t.Parallel()
 
@@ -373,23 +375,15 @@ func TestTheAdmissionModelKeepsAReserveDeficit(t *testing.T) {
 	}
 	launch(t, a, others)
 
-	*now = now.Add(memoryReadingReach + time.Second)
-	readings.set("inc-1", MemoryReading{Available: 8 * config.GiB, At: *now})
-	view, err := a.AdmissionView(t.Context())
-	if err != nil {
-		t.Fatalf("AdmissionView: %v", err)
-	}
-	if view["big"].CanGrow {
-		t.Fatalf("a host 8 GiB short of its reserve, with 8 GiB of work, could grow: %+v", view["big"])
+	readings.set("inc-1", MemoryReading{Available: 8 * config.GiB, Running: ids(others...), At: *now})
+	if guardAdmission(t, a, "big").CanGrow {
+		t.Fatal("a host 8 GiB short of its reserve, with 8 GiB of work, could grow")
 	}
 }
 
-// A LAUNCHED LEASE IS NOT UNSEEN FOR AS LONG AS IT STAYS IN LAUNCHING: a pool
-// runner's lease does through its whole job, and a reading taken past the reach of
-// its launch has seen it, so what it frees when it ends counts in the admission
-// model. Three running 8 GiB jobs, 16 GiB available and 16 kept still let an 8 GiB
-// waiter in line.
-func TestARunningPoolJobIsSeenWhileItsLeaseIsLaunching(t *testing.T) {
+// RUNNING WORK THE NODE NAMES IS WHAT IT FREES: three running 8 GiB jobs, 16 GiB
+// available and 16 kept still let an 8 GiB waiter in line.
+func TestNamedRunningWorkIsWhatTheModelFrees(t *testing.T) {
 	t.Parallel()
 
 	a, readings, now := guardedFleet(t, guard16)
@@ -400,43 +394,15 @@ func TestARunningPoolJobIsSeenWhileItsLeaseIsLaunching(t *testing.T) {
 	}
 	launch(t, a, others)
 
-	*now = now.Add(memoryReadingReach + time.Second)
-	readings.set("inc-1", MemoryReading{Available: 16 * config.GiB, At: *now})
-	view, err := a.AdmissionView(t.Context())
-	if err != nil {
-		t.Fatalf("AdmissionView: %v", err)
-	}
-	if !view["big"].CanGrow {
-		t.Fatalf("with 24 GiB of running work to free, an 8 GiB tier could not grow: %+v", view["big"])
+	readings.set("inc-1", MemoryReading{Available: 16 * config.GiB, Running: ids(others...), At: *now})
+	if !guardAdmission(t, a, "big").CanGrow {
+		t.Fatal("with 24 GiB of named running work to free, an 8 GiB tier could not grow")
 	}
 }
 
-// A LAUNCH STILL IN PROGRESS COUNTS FOR AS LONG AS THE NODE SAYS SO, however long ago
-// it began: the lease said launching before the node registered its runner and asked
-// the provider, and only the node knows when the guest came back.
-func TestALaunchInProgressCountsForAsLongAsTheNodeSaysSo(t *testing.T) {
-	t.Parallel()
-
-	a, readings, now := guardedFleet(t, guard16)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	launch(t, a, buy(t, a, 3))
-
-	*now = now.Add(time.Hour)
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, Launching: 24 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 0 {
-		t.Fatalf("an hour into three launches the node still calls in progress, sold %d", got)
-	}
-
-	readings.set("inc-1", MemoryReading{Available: 40 * config.GiB, At: *now})
-	if got := bought(t, a, 10); got != 3 {
-		t.Fatalf("once the node says they are done and its reading has them, sold %d, want 3", got)
-	}
-}
-
-// A WORKSPACE COMPUTE COUNTS UNTIL IT RUNS: its launching is stamped before its start
-// is even sent, and it has a phase of its own for running, so however long it has been
-// launching, a reading cannot have seen it.
-func TestAWorkspaceComputeCountsUntilItRuns(t *testing.T) {
+// A WORKSPACE COMPUTE IS ALWAYS COUNTED: the node does not name its workspaces, so a
+// guarded host running one is sold less than it could be, never more.
+func TestAWorkspaceComputeIsAlwaysCounted(t *testing.T) {
 	t.Parallel()
 
 	readings := &guardReadings{}
@@ -464,36 +430,21 @@ func TestAWorkspaceComputeCountsUntilItRuns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarkComputeLaunching: %v", err)
 	}
-
-	// THREE MINUTES LAUNCHING, and still not running: counted.
-	now = now.Add(3 * time.Minute)
-	readings.mu.Lock()
-	readings.readings[wsHost+"\x00inc-1"] = MemoryReading{Available: 12 * config.GiB, At: now}
-	readings.mu.Unlock()
-	if got := len(buyWs(t, a, 5)); got != 1 {
-		t.Fatalf("with 12 GiB available, 4 kept and a 4 GiB workspace still launching, sold %d, want 1", got)
-	}
-
-	// RUNNING, but the reading taken a second after it turned: still counted.
 	if _, err := a.MarkComputeRunning(t.Context(), c.ID, launched); err != nil {
 		t.Fatalf("MarkComputeRunning: %v", err)
 	}
-	now = now.Add(time.Second)
+
 	readings.mu.Lock()
-	readings.readings[wsHost+"\x00inc-1"] = MemoryReading{Available: 12 * config.GiB, At: now}
+	readings.readings[wsHost+"\x00inc-1"] = MemoryReading{Available: 12 * config.GiB, At: now.Add(time.Minute)}
 	readings.mu.Unlock()
-	if got := len(buyWs(t, a, 5)); got != 0 {
-		t.Fatalf("a reading a second after the workspace ran, with it and the earlier lease still unseen, sold %d", got)
-	}
-}
+	now = now.Add(time.Minute)
 
-func buyWs(t *testing.T, a *Allocator, want int) []*Lease {
-	t.Helper()
-
-	leases, err := a.Escrow(t.Context(), "small", want)
+	leases, err := a.Escrow(t.Context(), "small", 5)
 	if err != nil {
 		t.Fatalf("Escrow: %v", err)
 	}
-
-	return leases
+	if len(leases) != 1 {
+		t.Fatalf("with 12 GiB available, 4 kept and a 4 GiB workspace running, sold %d 4 GiB leases, want 1",
+			len(leases))
+	}
 }

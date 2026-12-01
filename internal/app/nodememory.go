@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 	"github.com/junioryono/billet/internal/nodeapi"
@@ -15,6 +16,11 @@ import (
 // hostMeminfoPath is the kernel's memory accounting, which MemAvailable is read
 // from.
 const hostMeminfoPath = "/proc/meminfo"
+
+// memorySampleBound is the longest one reading's sampling may take: the running
+// leases, MemAvailable and pressure describe one moment, and a sampling held up past
+// this is dropped for the next.
+const memorySampleBound = time.Second
 
 // NodeMemoryGuard is the node's memory guard as its registration states it (#754),
 // or nil for a node that is not guarded.
@@ -118,24 +124,26 @@ func nodeMemoryGuardLine(cfg *config.Config, meminfo, pressure string) (string, 
 		verdict), nil
 }
 
-// launchingSource is what says the memory of the launches in progress on this node;
-// the node runtime's runner is one.
-type launchingSource interface {
-	LaunchingMemory() config.ByteSize
+// runningSource is what names the leases whose guests this node has running; the
+// node runtime's runner is one.
+type runningSource interface {
+	RunningLeases() []string
 }
 
-// nodeMemoryReading is one reading of this guarded node's host: the launches in
-// progress, read FIRST, so a launch that finishes before MemAvailable is read is
-// counted twice rather than not at all, then MemAvailable and memory pressure.
-func nodeMemoryReading(launches launchingSource, meminfo, pressure string) (nodeapi.MemoryReportRequest, bool) {
-	launching := launches.LaunchingMemory()
+// nodeMemoryReading is one reading of this guarded node's host: the leases whose
+// guests it has running, read FIRST, so a guest that starts before MemAvailable is
+// read is counted against the reading rather than taken as included in it, then
+// MemAvailable and memory pressure. A sampling that took longer than bound is not
+// sent: a reading must describe one moment.
+func nodeMemoryReading(guests runningSource, meminfo, pressure string, bound time.Duration,
+) (nodeapi.MemoryReportRequest, bool) {
+	start := time.Now()
+	running := guests.RunningLeases()
 
 	available, full, ok := readHostMemory(meminfo, pressure)
-	if !ok {
+	if !ok || time.Since(start) > bound {
 		return nodeapi.MemoryReportRequest{}, false
 	}
 
-	return nodeapi.MemoryReportRequest{
-		AvailableBytes: available, FullPressure: full, LaunchingBytes: int64(launching),
-	}, true
+	return nodeapi.MemoryReportRequest{AvailableBytes: available, FullPressure: full, RunningLeases: running}, true
 }

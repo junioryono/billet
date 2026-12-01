@@ -199,14 +199,9 @@ UPDATE leases SET phase = @phase WHERE id = @id AND epoch = @epoch;
 -- the process taking the obligation may not be the one that launched the
 -- compute -- a restart adopts what it finds -- and the caller passes the value
 -- it read for every other phase so the column is never blanked.
---
--- launched_at IS WRITTEN ONCE, ON THE WAY INTO LAUNCHING (migration 89), at the
--- heartbeat's time, and kept through every phase after it.
 UPDATE leases
    SET phase = @phase, held_at = @held_at, heartbeat_at = @heartbeat_at,
-       expires_at = @expires_at, holder_incarnation = @holder_incarnation,
-       launched_at = CASE WHEN CAST(@phase AS TEXT) = 'launching' AND launched_at = ''
-                          THEN CAST(@heartbeat_at AS TEXT) ELSE launched_at END
+       expires_at = @expires_at, holder_incarnation = @holder_incarnation
  WHERE id = @id AND epoch = @epoch;
 
 -- name: RefreshLeaseHolder :exec

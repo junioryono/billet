@@ -28,13 +28,11 @@ type MemoryReading struct {
 	// `full avg10` in percent.
 	Available    config.ByteSize
 	FullPressure float64
-	// Launching is the memory of the launches the node had in progress when it
-	// measured: leases past launching whose guest the provider had not yet returned,
-	// which MemAvailable cannot include. The node's own word, read before the
-	// measurement, so a launch that finished between the two is counted, not missed.
-	Launching config.ByteSize
-	// At is when the plane received it, on the plane's own clock, the clock lease
-	// purchases are written on.
+	// Running is the leases whose guests the node had running when it measured,
+	// snapshotted before MemAvailable: the only open charges a reading is taken to
+	// include. Every other open charge on the host is counted against it.
+	Running map[string]bool
+	// At is when the plane received it, on the plane's own clock.
 	At time.Time
 }
 
@@ -46,15 +44,10 @@ type MemoryReadings interface {
 	MemoryReading(node, incarnation string) (MemoryReading, bool)
 }
 
-// How old a guarded host's reading may be, and how far before its receipt a
-// purchase is counted as one the reading may not have seen: a node reports every
-// MemoryReportEvery, and a report in flight for up to its call's bound may have
-// been measured before a purchase the plane wrote while it travelled.
-
+// How old a guarded host's reading may be: a node reports every MemoryReportEvery.
 const (
 	MemoryReportEvery   = 5 * time.Second
 	memoryReadingStale  = 6 * MemoryReportEvery
-	memoryReadingReach  = 10 * time.Second
 	memoryPressureScale = 100
 )
 
@@ -70,27 +63,32 @@ type guardRoom struct {
 	room config.ByteSize
 	why  string
 	// net is the reading's MemAvailable less what the host must keep and less what
-	// the reading has not seen, signed: a reserve deficit stays a deficit. fresh is
-	// whether there is such a reading at all.
+	// the reading does not include, signed: a reserve deficit stays a deficit. fresh
+	// is whether there is such a reading at all.
 	net   config.ByteSize
 	fresh bool
 }
 
 // guardRooms is what each guarded host may still be sold in memory, from its newest
-// reading: what it had available, less what it must keep, less what the reading may
-// not have seen. Zero for a host with no recent reading from its current process,
-// or one past its pressure, which is how could-not-tell refuses.
+// reading: what it had available, less what it must keep, less every open charge on
+// it the reading does not include. Zero for a host with no recent reading from its
+// current process, or one past its pressure, which is how could-not-tell refuses.
 //
-// WHAT A READING MAY NOT HAVE SEEN is every open purchase on the host not started
-// yet, whose guest has touched nothing however long ago it was bought; every launch
-// the node said was still in progress when it measured; and every purchase bought
-// or started in the reach before the reading arrived, whose guest may have started
-// after the node measured. Started is a lease's launch and a workspace compute's
-// turn to running. A lease is never judged by its phase: a pool runner's stays in
-// launching through its whole job, and a launch still in progress is the node's to
-// say, which it does in the reading. Read in one statement for the whole fleet, INSIDE THE CALLER'S
-// TRANSACTION, as the rest of the fleet's measurement is: a purchase reads it under
-// the same writer slot that will write it.
+// A READING INCLUDES ONLY WHAT THE NODE PROVES IT DOES. The node names the leases
+// whose guests it had running when it measured, snapshotted before MemAvailable;
+// every other open charge on the host counts against the reading: a purchase not
+// launched yet, a launch in progress, compute in custody or adopted after a restart
+// the node has not named, anything bought after the snapshot, and every workspace
+// compute, which the node does not name, so a guarded host running workspaces is
+// sold less than it could be rather than more.
+//
+// WHAT IT DOES NOT CLAIM: a named guest that later touches more of the memory it was
+// charged takes from the host after the reading. That is what min_available and the
+// pressure guard stand behind (#758: a smaller charge is safe only with the balloon,
+// #753, and this guard together).
+//
+// Read in one statement for the guarded hosts, INSIDE THE CALLER'S TRANSACTION, as
+// the rest of the fleet's measurement is.
 func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[string]nodeGuard,
 ) (map[string]guardRoom, error) {
 	rooms := make(map[string]guardRoom, len(guards))
@@ -122,31 +120,26 @@ func (a *Allocator) guardRooms(ctx context.Context, tx querier, guards map[strin
 		return rooms, nil
 	}
 
-	rows, err := state.ReadQueries(tx).ListMemoryNotYetSeen(ctx, ts(now.Add(-memoryReadingStale-memoryReadingReach)))
+	rows, err := state.ReadQueries(tx).ListGuardedCharges(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("alloc: read what the hosts' memory readings may not have seen: %w", err)
+		return nil, fmt.Errorf("alloc: read the open charges on the guarded hosts: %w", err)
 	}
 
 	unseen := make(map[string]config.ByteSize, len(readings))
 	for i := range rows {
 		row := &rows[i]
-		reading, guarded := readings[row.Host]
-		if !guarded {
-			continue
-		}
-		cut := ts(reading.At.Add(-memoryReadingReach))
-		if row.Pending != 0 || row.CreatedAt > cut || row.StartedAt > cut {
+		reading, fresh := readings[row.Host]
+		if fresh && (row.Workspace != 0 || !reading.Running[row.ID]) {
 			unseen[row.Host] += config.ByteSize(row.Memory)
 		}
 	}
 
 	for host, reading := range readings {
 		g := guards[host]
-		unseen[host] += reading.Launching
 		net := reading.Available - g.minAvailable - unseen[host]
 		room := max(net, 0)
 		rooms[host] = guardRoom{room: room, net: net, fresh: true, why: fmt.Sprintf(
-			"%s available, %s kept, %s not yet seen by the reading, %s to sell",
+			"%s available, %s kept, %s charged that the reading does not include, %s to sell",
 			reading.Available, g.minAvailable, unseen[host], room)}
 	}
 
@@ -185,39 +178,37 @@ type nodeGuard struct {
 	maxFullCenti int64
 }
 
-// boundByGuards caps each guarded host in an empty-fleet model at what it could hold
-// once its current work ends: its reading's available, less what it must keep, less
-// what the reading has not seen (which is in the available still and will be taken
-// before it is freed), plus what its open work is charged, clamped only after the
-// sum so a reserve deficit is not forgiven. A host with no fresh, calm reading could
-// hold nothing, which is could-not-tell.
-func (a *Allocator) boundByGuards(ctx context.Context, tx querier, free *fleet) error {
+// guardBounds is what each guarded host could hold in an empty-fleet model once its
+// current work ends: its reading's available, less what it must keep, less the
+// charges the reading does not include (taken before they are freed), plus what its
+// open work is charged, clamped only after the sum so a reserve deficit is not
+// forgiven; zero for a host with no fresh, calm reading. Nil when no host is guarded.
+// Read once per model, never once per tier.
+func (a *Allocator) guardBounds(ctx context.Context, tx querier) (map[string]config.ByteSize, error) {
 	guards, err := a.memoryGuards(ctx, tx)
 	if err != nil || len(guards) == 0 {
-		return err
+		return nil, err
 	}
 
 	rooms, err := a.guardRooms(ctx, tx, guards)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	used, _, err := a.usageByNode(ctx, tx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	bounds := make(map[string]config.ByteSize, len(rooms))
 	for host, room := range rooms {
-		if _, placed := free.memory[host]; !placed {
-			continue
-		}
 		if !room.fresh {
-			free.memory[host] = 0
+			bounds[host] = 0
 
 			continue
 		}
-		free.memory[host] = min(free.memory[host], max(room.net+used[host].Memory, 0))
+		bounds[host] = max(room.net+used[host].Memory, 0)
 	}
 
-	return nil
+	return bounds, nil
 }

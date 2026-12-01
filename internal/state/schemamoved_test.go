@@ -17,8 +17,6 @@ const newestMigration = 89
 
 // undoNodeMemoryGuard is what migration 89 added, taken back with its record.
 var undoNodeMemoryGuard = []string{
-	`ALTER TABLE workspace_computes DROP COLUMN running_at`,
-	`ALTER TABLE leases DROP COLUMN launched_at`,
 	`ALTER TABLE nodes DROP COLUMN memory_guard_max_full_centi`,
 	`ALTER TABLE nodes DROP COLUMN memory_guard_min_available`,
 	`DELETE FROM schema_migrations WHERE version = 89`,

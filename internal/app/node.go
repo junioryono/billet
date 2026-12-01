@@ -471,7 +471,7 @@ func (n *Node) Run(ctx context.Context, host NodeHost) error {
 		// a node that is not guarded.
 		MemoryGuard: NodeMemoryGuard(cfg),
 		ReadMemory: func() (nodeapi.MemoryReportRequest, bool) {
-			return nodeMemoryReading(runner, hostMeminfoPath, psi.MemoryPath)
+			return nodeMemoryReading(runner, hostMeminfoPath, psi.MemoryPath, memorySampleBound)
 		},
 		MemoryEvery: alloc.MemoryReportEvery,
 		// WHAT IT CAN DO WITH WORKSPACES, read from the provider it built: a backend

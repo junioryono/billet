@@ -3,6 +3,7 @@ package nodeplane
 import (
 	"math"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -64,17 +65,23 @@ func (h *handler) nodeMemory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.AvailableBytes < 0 || req.LaunchingBytes < 0 || math.IsNaN(req.FullPressure) ||
-		req.FullPressure < 0 || req.FullPressure > 100 {
+	if req.AvailableBytes < 0 || math.IsNaN(req.FullPressure) || req.FullPressure < 0 || req.FullPressure > 100 ||
+		len(req.RunningLeases) > nodeapi.MaxRunningLeases {
 		writeErr(w, http.StatusBadRequest, nodeapi.CodeRefused,
-			"a memory reading needs a non-negative MemAvailable and launching memory, and a pressure from 0 to 100")
+			"a memory reading needs a non-negative MemAvailable, a pressure from 0 to 100 and at most "+
+				strconv.Itoa(nodeapi.MaxRunningLeases)+" running leases")
 
 		return
 	}
 
+	running := make(map[string]bool, len(req.RunningLeases))
+	for _, lease := range req.RunningLeases {
+		running[lease] = true
+	}
+
 	h.plane.memory.record(r.PathValue("node"), r.Header.Get(nodeapi.HeaderIncarnation), alloc.MemoryReading{
 		Available: config.ByteSize(req.AvailableBytes), FullPressure: req.FullPressure,
-		Launching: config.ByteSize(req.LaunchingBytes), At: time.Now(),
+		Running: running, At: time.Now(),
 	})
 
 	w.WriteHeader(http.StatusNoContent)

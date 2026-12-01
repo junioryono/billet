@@ -1478,13 +1478,17 @@ type MemoryGuard struct {
 
 // MemoryReportRequest is one reading of a guarded node's host memory
 // (VersionMemoryGuard): the kernel's MemAvailable, its memory `full avg10` in
-// percent, and the launches it had in progress. The plane stamps it with its own
-// clock when it arrives.
+// percent, and the leases whose guests it had running. The plane stamps it with its
+// own clock when it arrives.
 type MemoryReportRequest struct {
 	AvailableBytes int64   `json:"available_bytes"`
 	FullPressure   float64 `json:"full_pressure"`
-	// LaunchingBytes is the memory of the launches the node had in progress when it
-	// measured, taken before MemAvailable: guests the provider had not returned yet,
-	// which MemAvailable cannot include.
-	LaunchingBytes int64 `json:"launching_bytes"`
+	// RunningLeases are the leases whose guests the node had running when it
+	// measured, snapshotted before MemAvailable: the only open charges the reading
+	// includes. Every other charge on the host counts against it.
+	RunningLeases []string `json:"running_leases,omitempty"`
 }
+
+// MaxRunningLeases bounds a memory report's running leases: far past what one host
+// runs at once.
+const MaxRunningLeases = 4096

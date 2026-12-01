@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/junioryono/billet/internal/config"
 )
@@ -125,23 +126,27 @@ func TestTheCheckSaysWhatTheGuardReads(t *testing.T) {
 	}
 }
 
-type fixedLaunches config.ByteSize
+type fixedRunning []string
 
-func (f fixedLaunches) LaunchingMemory() config.ByteSize { return config.ByteSize(f) }
+func (f fixedRunning) RunningLeases() []string { return f }
 
-// A NODE'S READING NAMES THE LAUNCHES IT HAS IN PROGRESS, beside MemAvailable and
-// pressure, and none when it cannot read its memory.
-func TestANodesReadingNamesItsLaunchesInProgress(t *testing.T) {
+// A NODE'S READING NAMES THE LEASES WHOSE GUESTS IT HAS RUNNING, beside MemAvailable
+// and pressure, and none when it cannot read its memory or took too long to.
+func TestANodesReadingNamesItsRunningGuests(t *testing.T) {
 	t.Parallel()
 
 	info, pressure := procFiles(t, meminfo, memoryPressure)
-	r, ok := nodeMemoryReading(fixedLaunches(8*config.GiB), info, pressure)
-	if !ok || r.LaunchingBytes != int64(8*config.GiB) || r.AvailableBytes != 297828744*1024 || r.FullPressure != 0.12 {
+	r, ok := nodeMemoryReading(fixedRunning{"l1", "l2"}, info, pressure, time.Minute)
+	if !ok || len(r.RunningLeases) != 2 || r.AvailableBytes != 297828744*1024 || r.FullPressure != 0.12 {
 		t.Fatalf("read %+v, %v", r, ok)
 	}
 
+	if _, ok := nodeMemoryReading(fixedRunning{}, info, pressure, -time.Nanosecond); ok {
+		t.Fatal("a sampling past its bound was sent")
+	}
+
 	info, pressure = procFiles(t, meminfo, "")
-	if _, ok := nodeMemoryReading(fixedLaunches(0), info, pressure); ok {
+	if _, ok := nodeMemoryReading(fixedRunning{}, info, pressure, time.Minute); ok {
 		t.Fatal("a host that cannot read its pressure sent a reading")
 	}
 }

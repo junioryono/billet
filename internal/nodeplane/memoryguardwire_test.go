@@ -107,14 +107,15 @@ func TestAGuardedNodesPurchasesFollowItsReadings(t *testing.T) {
 		t.Fatalf("under memory pressure above the guard bought %d", got)
 	}
 
-	// LAUNCHES THE NODE SAYS ARE STILL IN PROGRESS are not in its MemAvailable yet.
+	// THE THREE IT SOLD ARE NOT NAMED RUNNING, so a reading leaving 24 GiB above the
+	// reserve still has them to take: nothing more.
 	if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{
-		AvailableBytes: int64(200 * config.GiB), FullPressure: 0.1, LaunchingBytes: int64(160 * config.GiB),
+		AvailableBytes: int64(40 * config.GiB), FullPressure: 0.1,
 	}); err != nil {
 		t.Fatalf("ReportMemory: %v", err)
 	}
 	if got := buy(10); got != 0 {
-		t.Fatalf("with 160 GiB of launches in progress the host sold %d", got)
+		t.Fatalf("with three 8 GiB guests not yet named running, the host sold %d", got)
 	}
 
 	if err := c.ReportMemory(t.Context(), nodeapi.MemoryReportRequest{AvailableBytes: int64(200 * config.GiB), FullPressure: 0.1}); err != nil {
