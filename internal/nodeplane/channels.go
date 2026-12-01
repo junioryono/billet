@@ -121,32 +121,50 @@ const retireGrace = 30 * time.Second
 // node dialled again; ONE draining channel is kept per node and class, and an older one is
 // closed, so a node dialling again and again holds no more than two connections.
 func (b *channelBook) install(key channelKey, c *channel, registered registration) bool {
+	displaced, ok := b.take(key, c, registered)
+
+	// CLOSED WITH THE BOOK'S LOCK LET GO: a close waits for its session's reader, and one
+	// node's must not hold up every other node's opens and dials.
+	if displaced != nil {
+		_ = displaced.session.Close()
+	}
+
+	return ok
+}
+
+// take is install's decision, under the book's lock: whether the channel is taken, and a
+// draining channel it displaces, which the caller closes.
+func (b *channelBook) take(key channelKey, c *channel, registered registration) (*channel, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	incarnation, version, ok := registered()
 	if b.closed || !ok || incarnation == "" || incarnation != c.incarnation ||
 		version < nodeapi.VersionRelayChannel {
-		return false
+		return nil, false
 	}
 
 	if b.channels == nil {
 		b.channels, b.draining = map[channelKey]*channel{}, map[channelKey]*channel{}
 	}
 
-	old, older := b.channels[key], b.draining[key]
+	old := b.channels[key]
 	b.channels[key] = c
-	delete(b.draining, key)
+
+	// ONLY A CHANNEL MOVING INTO THE DRAINING PLACE DISPLACES THE ONE THERE: a node whose
+	// current channel dropped, dialling again, keeps the terminal still draining on the one
+	// before it.
+	var displaced *channel
 
 	if old != nil {
+		displaced = b.draining[key]
 		b.draining[key] = old
+
+		// STOPS TAKING OPENS NOW, under the lock: the retirement that waits for its streams
+		// runs after.
 		old.session.GoAway()
 
 		go b.retire(key, old)
-	}
-
-	if older != nil {
-		_ = older.session.Close()
 	}
 
 	if b.changed != nil {
@@ -160,7 +178,7 @@ func (b *channelBook) install(key channelKey, c *channel, registered registratio
 		b.forget(key, c)
 	}()
 
-	return true
+	return displaced, true
 }
 
 // retire closes a replaced channel once it carries nothing and the node, told to open
@@ -418,17 +436,28 @@ func (p *Plane) admittedChannel(ctx context.Context, key channelKey, registered 
 			return nil, err
 		}
 
-		if err := c.admit(ctx); errors.Is(err, ErrChannelRevoked) {
+		admitted := c.admit(ctx)
+		current := p.channels.stillCurrent(key, c, registered)
+
+		// A CHANNEL PROVED REVOKED IS CLOSED, whichever process it belonged to.
+		if errors.Is(admitted, ErrChannelRevoked) {
 			p.channels.remove(key, c)
-
-			return nil, err
-		} else if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrStreamUnavailable, err)
 		}
 
-		if p.channels.stillCurrent(key, c, registered) {
-			return c, nil
+		// WHAT WAS ASKED ABOUT A CHANNEL DISPLACED MEANWHILE IS NOT THE ANSWER: the channel
+		// of the process registered now is chosen and asked about instead.
+		if !current {
+			continue
 		}
+
+		switch {
+		case errors.Is(admitted, ErrChannelRevoked):
+			return nil, admitted
+		case admitted != nil:
+			return nil, fmt.Errorf("%w: %w", ErrStreamUnavailable, admitted)
+		}
+
+		return c, nil
 	}
 
 	return nil, fmt.Errorf("%w: the node registered again while its channel was being admitted", ErrNoChannel)

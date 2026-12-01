@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,9 +22,11 @@ import (
 	"github.com/junioryono/billet/internal/wirecert"
 )
 
-// nodeSide is a node's end of a relay channel: it accepts every stream with an echo.
+// nodeSide is a node's end of a relay channel: it accepts every stream with an echo, and
+// counts the opens it was asked.
 type nodeSide struct {
 	session *mux.Session
+	opens   atomic.Int64
 }
 
 func dialled(t *testing.T, incarnation string) (*channel, *nodeSide) {
@@ -32,6 +35,8 @@ func dialled(t *testing.T, incarnation string) (*channel, *nodeSide) {
 	a, b := net.Pipe()
 	n := &nodeSide{}
 	n.session = mux.Accept(t.Context(), b, mux.Options{}, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+		n.opens.Add(1)
+
 		near, far := net.Pipe()
 
 		go func() {
@@ -512,66 +517,130 @@ func TestAChannelsCertificateIsAskedAboutAtEveryOpen(t *testing.T) {
 	}
 }
 
-// AN OPEN NEVER REACHES A SUPERSEDED PROCESS BECAUSE ITS CERTIFICATE CHECK WAS SLOW: the
-// node registers again while the old channel is being admitted, and the open goes to the new
-// process's channel instead.
+// AN OPEN NEVER REACHES A SUPERSEDED PROCESS BECAUSE ITS CERTIFICATE CHECK WAS SLOW, whatever
+// the check answers: the node registers again while the old channel is being admitted, its
+// new process dials a moment later, and the open goes to the new process's node. What was
+// asked about the displaced channel is not the open's answer.
 func TestAnAdmissionCrossingARegistrationChoosesAgain(t *testing.T) {
 	t.Parallel()
 
-	p := aPlaneWithNode()
+	for name, answer := range map[string]error{
+		"an admitted certificate":               nil,
+		"a certificate revoked since":           ErrChannelRevoked,
+		"a revocation list that cannot be read": errors.New("the ledger did not answer"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	old, _ := dialled(t, "incarnation-1")
-	admitting := make(chan struct{})
-	release := make(chan struct{})
+			p := aPlaneWithNode()
 
-	old.admit = func(context.Context) error {
-		close(admitting)
-		<-release
+			old, oldNode := dialled(t, "incarnation-1")
+			admitting := make(chan struct{})
+			release := make(chan struct{})
 
-		return nil
+			old.admit = func(context.Context) error {
+				close(admitting)
+				<-release
+
+				return answer
+			}
+
+			p.channels.install(interactive, old, p.registrationOf("n1"))
+
+			type result struct {
+				stream io.ReadWriteCloser
+				err    error
+			}
+
+			opened := make(chan result, 1)
+
+			go func() {
+				st, err := p.OpenNodeStream(t.Context(), "n1", nodeapi.StreamOpen{Kind: nodeapi.StreamJobTerminal,
+					Lease: "lease-1"})
+				opened <- result{st, err}
+			}()
+
+			// THE REGISTRATION CHANGES FIRST, while the old channel is being admitted, and the
+			// successor has not dialled yet: only the registration says the old one is stale.
+			<-admitting
+
+			p.mu.Lock()
+			p.nodes["n1"].incarnation = "incarnation-2"
+			p.mu.Unlock()
+
+			close(release)
+
+			// THE OPEN CHOSE AGAIN before the successor dials: reading the registration anew,
+			// it found the old channel a superseded process's and closed it, so it is the
+			// registration, and nothing the successor did, that sent the open elsewhere.
+			select {
+			case <-old.session.Done():
+			case got := <-opened:
+				t.Fatalf("the open answered before the successor dialled: %v", got.err)
+			case <-time.After(channelWait):
+				t.Fatal("the open never chose its channel again after the node registered again")
+			}
+
+			successor, successorNode := dialled(t, "incarnation-2")
+			if !p.channels.install(interactive, successor, p.registrationOf("n1")) {
+				t.Fatal("the successor's channel was not taken")
+			}
+
+			got := <-opened
+			if got.err != nil {
+				t.Fatalf("the open across a registration answered %v", got.err)
+			}
+
+			_ = got.stream.Close()
+
+			if n := oldNode.opens.Load(); n != 0 {
+				t.Errorf("the superseded process was asked for %d streams", n)
+			}
+
+			if n := successorNode.opens.Load(); n != 1 {
+				t.Errorf("the registered process was asked for %d streams, want 1", n)
+			}
+		})
+	}
+}
+
+// A NODE DIALLING AGAIN AFTER ITS CURRENT CHANNEL DROPPED KEEPS THE ONE STILL DRAINING: there
+// is room for it, and a terminal on it must not be cut because the channel after it dropped.
+func TestARedialKeepsTheOnlyDrainingChannel(t *testing.T) {
+	t.Parallel()
+
+	var b channelBook
+
+	first, _ := dialled(t, "incarnation-1")
+	b.install(interactive, first, registeredOne)
+
+	held, err := first.session.Open(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+
+	second, secondNode := dialled(t, "incarnation-1")
+	b.install(interactive, second, registeredOne)
+
+	// THE CURRENT CHANNEL DROPS, and is forgotten.
+	_ = secondNode.session.Close()
+
+	waitUntil(t, func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+
+		return b.channels[interactive] == nil
+	})
+
+	third, _ := dialled(t, "incarnation-1")
+	b.install(interactive, third, registeredOne)
+
+	if err := first.session.Err(); err != nil {
+		t.Fatalf("a redial after a dropped channel closed the one still draining: %v", err)
 	}
 
-	p.channels.install(interactive, old, p.registrationOf("n1"))
-
-	chosen := make(chan *channel, 1)
-	failed := make(chan error, 1)
-
-	go func() {
-		c, err := p.admittedChannel(t.Context(), interactive, p.registrationOf("n1"))
-		if err != nil {
-			failed <- err
-
-			return
-		}
-
-		chosen <- c
-	}()
-
-	// THE NODE REGISTERS AGAIN while the old channel's certificate is being asked about,
-	// and its new process dials.
-	<-admitting
-
-	p.mu.Lock()
-	p.nodes["n1"].incarnation = "incarnation-2"
-	p.mu.Unlock()
-
-	successor, _ := dialled(t, "incarnation-2")
-	if !p.channels.install(interactive, successor, p.registrationOf("n1")) {
-		t.Fatal("the successor's channel was not taken")
-	}
-
-	close(release)
-
-	select {
-	case c := <-chosen:
-		if c != successor {
-			t.Fatal("an open admitted on a superseded process's channel went ahead on it")
-		}
-	case err := <-failed:
-		t.Fatalf("the open across a registration failed: %v", err)
-	case <-time.After(channelWait * 2):
-		t.Fatal("the open across a registration never answered")
-	}
+	roundTrips(t, held, "the terminal on the draining channel still answers")
 }
 
 // recordedRevocations answers whether a certificate is revoked, and records what it was

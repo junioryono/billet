@@ -208,6 +208,8 @@ type outFrame struct {
 	id      uint32
 	payload []byte
 	grant   *Stream
+	// closeAfter ends the session once everything queued before it has been written.
+	closeAfter bool
 }
 
 // Session is one connection carrying streams.
@@ -466,7 +468,7 @@ func (s *Session) forget(id uint32) {
 	s.mu.Unlock()
 
 	if done {
-		go s.Close()
+		s.queue(outFrame{closeAfter: true})
 	}
 }
 
@@ -480,6 +482,12 @@ func (s *Session) stream(id uint32) *Stream {
 // writeFrame writes one frame whole, waiting its turn on the connection until stop is
 // closed. A failed write ends the session.
 func (s *Session) writeFrame(stop <-chan struct{}, kind byte, id uint32, payload []byte) error {
+	return s.writeFrameThen(stop, kind, id, payload, nil)
+}
+
+// writeFrameThen is writeFrame running before, if any, once the connection is this frame's
+// and before its first byte goes: the last moment nothing of it can have reached the peer.
+func (s *Session) writeFrameThen(stop <-chan struct{}, kind byte, id uint32, payload []byte, before func()) error {
 	buf := make([]byte, headerSize+len(payload))
 	buf[0] = kind
 	binary.BigEndian.PutUint32(buf[1:], id)
@@ -504,6 +512,10 @@ func (s *Session) writeFrame(stop <-chan struct{}, kind byte, id uint32, payload
 	}
 
 	s.mu.Unlock()
+
+	if before != nil {
+		before()
+	}
 
 	// PIECE BY PIECE, each marking progress: the watchdog asks whether writes move, not
 	// whether a whole frame finished in time.
@@ -553,11 +565,23 @@ func (s *Session) writeControl() {
 	for {
 		select {
 		case f := <-s.control:
-			if f.grant != nil {
-				f.payload = f.grant.takeGrant()
+			if f.closeAfter {
+				s.fail(ErrClosed)
+
+				return
 			}
 
-			if err := s.writeFrame(nil, f.kind, f.id, f.payload); err != nil {
+			// A GRANT'S ALLOWANCE GROWS AS ITS FRAME GOES, never while it only waits: the
+			// peer may send against it only once it has read it, and not a byte before.
+			var before func()
+
+			if f.grant != nil {
+				f.payload = f.grant.takeGrant()
+				grant, n := f.grant, binary.BigEndian.Uint32(f.payload)
+				before = func() { grant.allow(n) }
+			}
+
+			if err := s.writeFrameThen(nil, f.kind, f.id, f.payload, before); err != nil {
 				return
 			}
 		case <-s.done:
@@ -680,9 +704,10 @@ func (s *Session) dispatch(ctx context.Context, f frame) error {
 		idle := !s.opener && len(s.streams) == 0
 		s.mu.Unlock()
 
-		// AN ACCEPTING SIDE CARRYING NOTHING ends at once: its opener has another channel.
+		// AN ACCEPTING SIDE CARRYING NOTHING ends, behind what it has queued: its opener has
+		// another channel.
 		if idle {
-			go s.Close()
+			s.queue(outFrame{closeAfter: true})
 		}
 
 		return nil
@@ -793,6 +818,11 @@ func (s *Session) opened(ctx context.Context, f frame) error {
 func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 	defer s.handlers.Done()
 
+	// THE STREAM KEEPS ITS PLACE UNTIL ITS ANSWER IS DONE: a refusal queued, or the join
+	// ended and the far end let go. Given up last, after what it queued, so a channel told
+	// to open nothing more ends only behind the stream's last frame.
+	defer s.forget(st.id)
+
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -821,8 +851,6 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 			_ = far.Close()
 		}
 
-		s.forget(st.id)
-
 		return
 	}
 
@@ -832,15 +860,19 @@ func (s *Session) answer(ctx context.Context, st *Stream, open []byte) {
 			r = refused
 		}
 
-		s.forget(st.id)
 		s.sendControl(typeRefuse, st.id, refusalPayload(r))
 
 		return
 	}
 
+	// ESTABLISHED BEFORE THE ACCEPT IS WRITTEN: an opener that writes and closes the moment
+	// it hears the accept must find a stream whose last bytes are delivered.
+	st.mu.Lock()
+	st.established = true
+	st.mu.Unlock()
+
 	if err := s.writeFrame(ctx.Done(), typeAccept, st.id, nil); err != nil {
 		_ = far.Close()
-		s.forget(st.id)
 
 		return
 	}
@@ -1077,6 +1109,8 @@ type Stream struct {
 	cancelHandler context.CancelFunc
 	// peerGone is closed when the peer closes the whole stream normally.
 	peerGone chan struct{}
+	// established is an accepted stream whose join has begun.
+	established bool
 	// pendingGrant is credit read and not yet granted back, and grantQueued whether a
 	// grant is already waiting for the writer, which carries all of it when its turn comes.
 	pendingGrant uint32
@@ -1201,13 +1235,15 @@ func (st *Stream) end(err error) {
 	}
 
 	cancel := st.cancelHandler
+	established := st.established
 	st.cond.Broadcast()
 	st.mu.Unlock()
 
-	// A PEER THAT CLOSED NORMALLY still has its last bytes delivered: the join drains
-	// what it sent and then closes the far end, so a person's last keystrokes, or a
-	// request followed by a close, are not lost. Anything else stops the far end at once.
-	if cancel != nil && !errors.Is(err, io.EOF) {
+	// A PEER THAT CLOSED NORMALLY still has its last bytes delivered on an established
+	// stream: the join drains what it sent and then closes the far end, so a person's last
+	// keystrokes, or a request followed by a close, are not lost. Anything else, and a normal
+	// close before the stream was established, stops the handler at once.
+	if cancel != nil && (!errors.Is(err, io.EOF) || !established) {
 		cancel()
 	}
 
@@ -1251,7 +1287,6 @@ func (st *Stream) Read(p []byte) (int, error) {
 	// writer's queue however fast it is read.
 	queue := false
 	if st.consumed >= grantAt && st.err == nil && !st.remoteDone {
-		st.recvWindow += st.consumed
 		st.pendingGrant += st.consumed
 		st.consumed = 0
 		queue = !st.grantQueued
@@ -1267,7 +1302,8 @@ func (st *Stream) Read(p []byte) (int, error) {
 }
 
 // takeGrant is everything this stream has granted and not yet sent, as a WINDOW
-// payload, and leaves nothing waiting.
+// payload, and leaves nothing waiting. The allowance it makes grows only once it is
+// written (allow).
 func (st *Stream) takeGrant() []byte {
 	st.mu.Lock()
 	n := st.pendingGrant
@@ -1278,6 +1314,13 @@ func (st *Stream) takeGrant() []byte {
 	binary.BigEndian.PutUint32(w, n)
 
 	return w
+}
+
+// allow lets the peer send n more, once a grant of n has been written.
+func (st *Stream) allow(n uint32) {
+	st.mu.Lock()
+	st.recvWindow += n
+	st.mu.Unlock()
 }
 
 // Write sends p, waiting for credit, a frame at a time so streams interleave.
@@ -1387,10 +1430,15 @@ func (st *Stream) reset(code byte) {
 	already := st.err != nil
 	st.mu.Unlock()
 
-	st.s.forget(st.id)
 	st.end(ErrStreamClosed)
 
 	if !already {
 		st.s.sendControl(typeReset, st.id, []byte{code})
+	}
+
+	// THE OPENER GIVES THE STREAM'S PLACE UP AT ONCE; an accepting side's answer gives it up
+	// once its join has ended.
+	if st.s.opener {
+		st.s.forget(st.id)
 	}
 }

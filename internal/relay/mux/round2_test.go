@@ -3,12 +3,36 @@ package mux
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+// closeRecorder is a far end whose Close the test sees.
+type closeRecorder struct {
+	io.ReadWriteCloser
+
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *closeRecorder) CloseWrite() error {
+	if h, ok := c.ReadWriteCloser.(halfCloser); ok {
+		return h.CloseWrite()
+	}
+
+	return nil
+}
+
+func (c *closeRecorder) Close() error {
+	c.once.Do(func() { close(c.closed) })
+
+	return c.ReadWriteCloser.Close()
+}
 
 // A HALF-CLOSE FOLLOWED BY A CLOSE LETS THE FAR END GO: the far end has been told it will
 // be sent nothing more and says nothing itself, and the close that follows must still close
@@ -16,28 +40,21 @@ import (
 func TestAHalfCloseThenACloseLetsTheFarEndGo(t *testing.T) {
 	t.Parallel()
 
-	gone := make(chan struct{})
+	sawEnd := make(chan struct{})
+	far := &closeRecorder{closed: make(chan struct{})}
 
 	opener, acceptor := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
-		near, far := halfClosingPipe()
+		near, guest := halfClosingPipe()
+		far.ReadWriteCloser = near
 
 		go func() {
-			defer close(gone)
-
-			ignore(io.Copy(io.Discard, far))
-
-			// SILENT AFTER THE HALF-CLOSE, until something closes its connection: each
-			// write is accepted only while the node's end still reads.
-			for {
-				if _, err := far.Write([]byte{0}); err != nil {
-					return
-				}
-
-				time.Sleep(5 * time.Millisecond)
-			}
+			// IT READS TO THE HALF-CLOSE, SAYS SO, AND THEN SAYS NOTHING: no write of its own
+			// can end the stream for the close under test.
+			ignore(io.Copy(io.Discard, guest))
+			close(sawEnd)
 		}()
 
-		return near, nil
+		return far, nil
 	})
 
 	st, err := opener.Open(t.Context(), nil)
@@ -49,12 +66,22 @@ func TestAHalfCloseThenACloseLetsTheFarEndGo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	go func() { ignore(io.Copy(io.Discard, st)) }()
+	select {
+	case <-sawEnd:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the far end never heard the half-close")
+	}
+
+	select {
+	case <-far.closed:
+		t.Fatal("a half-close alone closed the far end")
+	default:
+	}
 
 	_ = st.Close()
 
 	select {
-	case <-gone:
+	case <-far.closed:
 	case <-time.After(10 * time.Second):
 		t.Fatal("after a half-close and a close the far end was never let go")
 	}
@@ -63,11 +90,12 @@ func TestAHalfCloseThenACloseLetsTheFarEndGo(t *testing.T) {
 }
 
 // A REPLACED CHANNEL DELIVERS ITS LAST BYTES BEFORE IT ENDS: the opener writes, closes the
-// stream and tells the node to open nothing more, and the node ends the channel only once
-// the far end has what was written before the close, however slowly it reads.
+// stream and tells the node to open nothing more, and the node holds the stream, and the
+// channel, until the far end has what was written before the close.
 func TestAReplacedChannelDeliversItsLastBytesBeforeItEnds(t *testing.T) {
 	t.Parallel()
 
+	read := make(chan struct{})
 	got := make(chan string, 1)
 
 	opener, acceptor := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
@@ -76,8 +104,9 @@ func TestAReplacedChannelDeliversItsLastBytesBeforeItEnds(t *testing.T) {
 		go func() {
 			defer far.Close()
 
-			// A SLOW FAR END: it reads only after the opener has closed and gone away.
-			time.Sleep(300 * time.Millisecond)
+			// A FAR END THAT READS ONLY WHEN THE TEST SAYS, after the node was told to open
+			// nothing more.
+			<-read
 
 			all, _ := io.ReadAll(far) //nolint:errcheck // what came before the close is what is checked
 			got <- string(all)
@@ -98,9 +127,19 @@ func TestAReplacedChannelDeliversItsLastBytesBeforeItEnds(t *testing.T) {
 	_ = st.Close()
 	opener.GoAway()
 
+	waitFor(t, acceptor.Draining)
+
+	if n := acceptor.Streams(); n != 1 {
+		t.Fatalf("told to open nothing more, the node holds %d streams; want the one still delivering", n)
+	}
+
+	if err := acceptor.Err(); err != nil {
+		t.Fatalf("the node ended the channel before the far end had what was written: %v", err)
+	}
+
+	close(read)
+
 	select {
-	case <-acceptor.Done():
-		t.Fatal("the node ended the channel before the far end had what was written")
 	case s := <-got:
 		if s != "last words" {
 			t.Fatalf("the far end read %q, want the last bytes", s)
@@ -109,13 +148,143 @@ func TestAReplacedChannelDeliversItsLastBytesBeforeItEnds(t *testing.T) {
 		t.Fatal("the far end never read the last bytes")
 	}
 
-	// AND THEN THE NODE ENDS IT, having nothing left to carry, so the opener's retirement
-	// need not cut it.
 	select {
 	case <-acceptor.Done():
 	case <-time.After(10 * time.Second):
 		t.Fatal("a node told to open nothing more never ended a channel carrying nothing")
 	}
+}
+
+// A FAR END THAT NEVER READS THE LAST BYTES IS LET GO AFTER finalDrain: delivering them is
+// owed for a while, not for ever.
+func TestAFarEndThatNeverReadsIsLetGoAfterTheDrain(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		far := &closeRecorder{closed: make(chan struct{})}
+
+		a, b := net.Pipe()
+		opener := Open(t.Context(), a, Options{PingEvery: time.Hour, DeadAfter: 2 * time.Hour})
+		acceptor := Accept(t.Context(), b, Options{PingEvery: time.Hour, DeadAfter: 2 * time.Hour},
+			func(context.Context, []byte) (io.ReadWriteCloser, error) {
+				near, _ := net.Pipe()
+				far.ReadWriteCloser = near
+
+				return far, nil
+			})
+
+		st, err := opener.Open(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := st.Write([]byte("never read")); err != nil {
+			t.Fatal(err)
+		}
+
+		_ = st.Close()
+
+		time.Sleep(finalDrain - time.Second)
+		synctest.Wait()
+
+		select {
+		case <-far.closed:
+			t.Fatal("the far end was let go before the drain's bound")
+		default:
+		}
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		select {
+		case <-far.closed:
+		default:
+			t.Fatal("a far end that never read was held past the drain's bound")
+		}
+
+		_ = opener.Close()
+		_ = acceptor.Close()
+	})
+}
+
+// A STREAM'S LAST REFUSAL REACHES THE OPENER BEFORE A DRAINING CHANNEL ENDS: the node told to
+// open nothing more closes behind the frame, so the opener hears the refusal, not a closed
+// channel.
+func TestTheLastRefusalArrivesBeforeADrainingChannelEnds(t *testing.T) {
+	t.Parallel()
+
+	reached := make(chan struct{})
+	refuse := make(chan struct{})
+
+	opener, acceptor := pair(t, func(context.Context, []byte) (io.ReadWriteCloser, error) {
+		close(reached)
+		<-refuse
+
+		return nil, &Refusal{Code: "not_permitted"}
+	})
+
+	answered := make(chan error, 1)
+
+	go func() {
+		_, err := opener.Open(t.Context(), nil)
+		answered <- err
+	}()
+
+	<-reached
+	opener.GoAway()
+	waitFor(t, acceptor.Draining)
+	close(refuse)
+
+	err := <-answered
+
+	r, ok := errors.AsType[*Refusal](err)
+	if !ok || r.Code != "not_permitted" {
+		t.Fatalf("the last open on a draining channel answered %v, want its refusal", err)
+	}
+
+	select {
+	case <-acceptor.Done():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the draining node never ended once its last stream was answered")
+	}
+}
+
+// A NORMAL CLOSE BEFORE THE STREAM IS ESTABLISHED STOPS THE HANDLER: the drain is for what
+// an established stream was sent, never for a reach nobody waits for any longer.
+func TestANormalCloseBeforeTheStreamIsEstablishedStopsTheHandler(t *testing.T) {
+	t.Parallel()
+
+	a, b := net.Pipe()
+
+	stopped := make(chan struct{})
+	reached := make(chan struct{})
+
+	acceptor := Accept(t.Context(), b, Options{}, func(ctx context.Context, _ []byte) (io.ReadWriteCloser, error) {
+		close(reached)
+		<-ctx.Done()
+		close(stopped)
+
+		return nil, ctx.Err()
+	})
+
+	t.Cleanup(func() {
+		_ = a.Close()
+		_ = acceptor.Close()
+	})
+
+	go func() { ignore(io.Copy(io.Discard, a)) }()
+
+	writeRaw(a, typeOpen, 1, nil)
+	<-reached
+	writeRaw(a, typeReset, 1, []byte{ResetNormal})
+
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a normal close before the stream was established left its handler reaching")
+	}
+
+	waitFor(t, func() bool { return acceptor.Streams() == 0 })
 }
 
 // slowConn moves 4 KiB a second, as a slow link would: a write takes as long as what it
@@ -170,9 +339,9 @@ func TestASlowWriteThatMovesKeepsTheSession(t *testing.T) {
 	})
 }
 
-// A STREAM'S GRANTS JOIN ONE ANOTHER: however often it is read while its grant waits for the
-// writer, one grant is queued, and it carries everything read.
-func TestAStreamsGrantsJoinOneAnother(t *testing.T) {
+// A GRANT NOT YET WRITTEN ALLOWS THE PEER NOTHING: a peer that sends against credit it has
+// not been sent is refused, however much this side has read.
+func TestAGrantNotYetWrittenAllowsNothing(t *testing.T) {
 	t.Parallel()
 
 	a, b := net.Pipe()
@@ -181,7 +350,8 @@ func TestAStreamsGrantsJoinOneAnother(t *testing.T) {
 	s := Open(t.Context(), a, Options{PingEvery: time.Hour, DeadAfter: time.Hour})
 	defer s.Close()
 
-	// THE WRITER IS HELD on the connection, so grants wait in the queue.
+	// THE CONNECTION IS HELD, so the grant read below is taken by the writer and not
+	// written.
 	s.wlock <- struct{}{}
 	defer func() { <-s.wlock }()
 
@@ -195,34 +365,85 @@ func TestAStreamsGrantsJoinOneAnother(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := io.ReadFull(st, make([]byte, grantAt)); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+
+		return !st.grantQueued
+	})
+
+	if err := st.received([]byte{1}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("a byte sent against a grant not yet written answered %v, want ErrProtocol", err)
+	}
+}
+
+// A STREAM'S GRANTS JOIN ONE ANOTHER: while one grant is on its way to the peer, everything
+// read after it is granted as one more, so a stream queues at most one grant however often
+// it is read, and the grants written carry everything read.
+func TestAStreamsGrantsJoinOneAnother(t *testing.T) {
+	t.Parallel()
+
+	a, b := net.Pipe()
+	defer b.Close()
+
+	s := Open(t.Context(), a, Options{PingEvery: time.Hour, DeadAfter: time.Hour})
+	defer s.Close()
+
+	st := newStream(s, 1)
+
+	s.mu.Lock()
+	s.streams[1] = st
+	s.mu.Unlock()
+
+	if err := st.received(make([]byte, Window)); err != nil {
+		t.Fatal(err)
+	}
+
 	buf := make([]byte, grantAt)
-	for range 4 {
+
+	// THE FIRST GRANT IS IN FLIGHT: taken by the writer, which waits for a peer not yet
+	// reading.
+	if _, err := io.ReadFull(st, buf); err != nil {
+		t.Fatal(err)
+	}
+
+	waitFor(t, func() bool {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+
+		return !st.grantQueued && st.pendingGrant == 0
+	})
+
+	for range 3 {
 		if _, err := io.ReadFull(st, buf); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// THE WRITER TOOK THE FIRST GRANT and waits for the connection with it, so at most one
-	// more is queued: grants joined, not four of them.
-	waitFor(t, func() bool { return len(s.control) <= 1 })
+	// THE PEER READS NOW, and sees what was written.
+	var (
+		frames int
+		credit uint32
+	)
 
-	if n := len(s.control); n > 1 {
-		t.Fatalf("%d frames wait in the control queue after four grants of one stream", n)
+	for credit < Window {
+		f, err := readFrame(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if f.kind == typeWindow {
+			frames++
+			credit += binary.BigEndian.Uint32(f.payload)
+		}
 	}
 
-	st.mu.Lock()
-	pending, queued := st.pendingGrant, st.grantQueued
-	st.mu.Unlock()
-
-	if !queued || pending == 0 {
-		t.Fatalf("after four reads the stream holds %d of grant, queued %t", pending, queued)
-	}
-
-	if total := binary.BigEndian.Uint32(st.takeGrant()); total != pending {
-		t.Errorf("the grant written carries %d, want all %d read", total, pending)
-	}
-
-	if err := s.Err(); err != nil {
-		t.Errorf("the session ended: %v", err)
+	if frames != 2 || credit != Window {
+		t.Fatalf("four reads of a grant each were granted in %d frames for %d bytes, want 2 frames for %d",
+			frames, credit, Window)
 	}
 }

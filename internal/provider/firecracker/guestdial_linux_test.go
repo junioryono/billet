@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/junioryono/billet/internal/provider"
 )
@@ -104,6 +105,13 @@ func TestAVsockHandshakeReadsTheVMMsAnswer(t *testing.T) {
 		t.Fatalf("CloseWrite: %v", err)
 	}
 
+	// BOUNDED, so a half-close that never arrives fails here rather than at the package's
+	// timeout.
+	deadline := time.Now().Add(10 * time.Second)
+	if err := far.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
 	if rest, err := io.ReadAll(far); err != nil || len(rest) != 0 {
 		t.Errorf("after a half-close the VMM's end read %q, %v; want the end of the stream", rest, err)
 	}
@@ -112,8 +120,17 @@ func TestAVsockHandshakeReadsTheVMMsAnswer(t *testing.T) {
 		t.Fatalf("the VMM's end could not answer after a half-close: %v", err)
 	}
 
+	conn, ok := stream.(net.Conn)
+	if !ok {
+		t.Fatalf("the stream %T is not a connection", stream)
+	}
+
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
 	back := make([]byte, len("an answer after the end"))
-	if _, err := io.ReadFull(stream, back); err != nil {
+	if _, err := io.ReadFull(stream, back); err != nil || string(back) != "an answer after the end" {
 		t.Errorf("after a half-close the answer read %q, %v", back, err)
 	}
 }

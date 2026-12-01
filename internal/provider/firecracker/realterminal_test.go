@@ -171,12 +171,6 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 		}
 	})
 
-	defer func() {
-		close(observed)
-		_ = session.Close()
-		reader.Wait()
-	}()
-
 	idle := watch(reads, ended, 10*time.Second, "")
 	t.Logf("MEASURED: idle after the snapshot, the established session: %s", idle.said)
 
@@ -195,7 +189,11 @@ func TestRealFirecrackerTerminalAcrossARestoreAndASnapshot(t *testing.T) {
 		}
 	}
 
+	// THE OBSERVATION ENDS, its session closed and its reader joined, before the next
+	// session opens.
+	close(observed)
 	_ = session.Close()
+	reader.Wait()
 
 	// AND A NEW SESSION IS ANSWERED, which is what a person reconnecting gets.
 	again := awaitTerminal(t, p, forkName)

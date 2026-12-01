@@ -285,10 +285,27 @@ func TestANodeBelowTheChannelHasNone(t *testing.T) {
 				})
 			})
 			c.SetWireCeilingForTest(ceiling)
-			runLoopWith(t, c, &guestTerminal{fakeCompute: &fakeCompute{}}, 1)
+
+			// THE LOOP'S OWN DECISION, reported as it is made, so the count is read after
+			// the node decided whether to dial.
+			decided := make(chan bool, 1)
+
+			runLoopWithOptions(t, c, &guestTerminal{fakeCompute: &fakeCompute{}}, 1, func(o *nodeclient.LoopOptions) {
+				nodeclient.SetChannelDecidedHookForTest(o, func(d bool) {
+					select {
+					case decided <- d:
+					default:
+					}
+				})
+			})
 			waitFor(t, func() bool { return len(p.Nodes()) == 1 && c.WireVersion() != 0 })
 
-			if ceiling >= nodeapi.VersionRelayChannel {
+			dialling := <-decided
+			if want := ceiling >= nodeapi.VersionRelayChannel; dialling != want {
+				t.Fatalf("at wire %d the node decided to dial a channel: %t, want %t", ceiling, dialling, want)
+			}
+
+			if dialling {
 				// THE CONTROL: at the channel's version the node dials it, so the count
 				// below is a count that can move.
 				waitFor(t, func() bool { return dials.Load() > 0 })
@@ -307,12 +324,6 @@ func TestANodeBelowTheChannelHasNone(t *testing.T) {
 
 			if waited := time.Since(began); waited > 2*time.Second {
 				t.Errorf("the answer waited %s for a channel that version never dials", waited)
-			}
-
-			// THE LOOP IS SERVING by the time a command is answered, so whether it dials a
-			// channel has been decided before the count is read.
-			if err := p.NewRunner().Destroy(t.Context(), 42); err != nil {
-				t.Fatalf("the loop did not serve: %v", err)
 			}
 
 			if n := dials.Load(); n != 0 {
