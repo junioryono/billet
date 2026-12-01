@@ -260,12 +260,13 @@ func (c *checker) inspect(n ast.Node, held bool) {
 
 			if _, ok := c.writer(n); ok {
 				c.report(n,
-					"os.%s taken as a value writes with a mode chosen wherever it is called, "+
+					"%s taken as a value writes with a mode chosen wherever it is called, "+
 						"so this cannot be shown not to write an executable outside "+
-						"syscall.ForkLock. Hand over a function that writes through this "+
-						"package's forkSafeWriteFile, or refuse an executable mode where it "+
-						"is chosen and write `//billet:ignore %s // <why>`",
-					n.Name, analyzerName)
+						"syscall.ForkLock, even if the lock is held where the value is taken. "+
+						"Hand over a function that writes through this package's "+
+						"forkSafeWriteFile, or refuse an executable mode where it is chosen "+
+						"and write `//billet:ignore %s // <why>`",
+					c.writerName(n), analyzerName)
 			}
 		}
 
@@ -320,22 +321,66 @@ func (c *checker) judgeCall(ident *ast.Ident, call *ast.CallExpr, at int) {
 	}
 
 	c.report(ident,
-		"os.%s writes an executable (mode 0o%o) without holding syscall.ForkLock: a "+
+		"%s writes an executable (mode 0o%o) without holding syscall.ForkLock: a "+
 			"fork by a parallel test inherits the open write descriptor, and exec of the "+
-			"file fails with ETXTBSY until that child execs (Go issue 22315). Write it "+
-			"through this package's forkSafeWriteFile (forksafe_test.go or "+
-			"forksafe_ext_test.go), which holds syscall.ForkLock across the write, or hold "+
-			"syscall.ForkLock across this call as that helper does",
-		ident.Name, mode)
+			"file fails with ETXTBSY until that child execs (Go issue 22315). %s",
+		c.writerName(ident), mode, c.fix(ident))
+}
+
+// fix is the remedy a diagnostic names: this package's forkSafeWriteFile for a
+// path, and the lock around the call itself for an os.Root method, because a
+// path-based helper would write relative to the working directory instead of
+// inside the root.
+func (c *checker) fix(ident *ast.Ident) string {
+	if c.isMethod(ident) {
+		return "Hold syscall.ForkLock across this call, in the plain shape " +
+			"forkSafeWriteFile takes around os.WriteFile; a path-based helper would " +
+			"write outside the root"
+	}
+
+	return "Write it through this package's forkSafeWriteFile (forksafe_test.go or " +
+		"forksafe_ext_test.go), which holds syscall.ForkLock across the write"
+}
+
+// writerName is how a diagnostic names the writer: os.WriteFile, or
+// (*os.Root).WriteFile for the method.
+func (c *checker) writerName(ident *ast.Ident) string {
+	if c.isMethod(ident) {
+		return "(*os.Root)." + ident.Name
+	}
+
+	return "os." + ident.Name
+}
+
+// isMethod reports whether ident uses a method, os.Root's, rather than a
+// function of package os.
+func (c *checker) isMethod(ident *ast.Ident) bool {
+	fn, ok := c.pass.TypesInfo.Uses[ident].(*types.Func)
+	if !ok {
+		return false
+	}
+
+	sig, ok := fn.Type().(*types.Signature)
+
+	return ok && sig.Recv() != nil
 }
 
 func (c *checker) cannotTell(ident *ast.Ident) {
 	c.report(ident,
-		"os.%s's mode is not a constant here, so this cannot be shown not to write an "+
-			"executable outside syscall.ForkLock. Pass a constant mode, write through "+
-			"this package's forkSafeWriteFile, or refuse an executable mode where it "+
-			"is chosen and write `//billet:ignore %s // <why>`",
-		ident.Name, analyzerName)
+		"%s's mode is not a constant here, so this cannot be shown not to write an "+
+			"executable outside syscall.ForkLock. Pass a constant mode, hold the lock "+
+			"(%s), or refuse an executable mode where it is chosen and write "+
+			"`//billet:ignore %s // <why>`",
+		c.writerName(ident), lowerFirst(c.fix(ident)), analyzerName)
+}
+
+// lowerFirst lowers a remedy's first letter, to set it inside a sentence.
+func lowerFirst(s string) string {
+	if s == "" || s[0] < 'A' || s[0] > 'Z' {
+		return s
+	}
+
+	return string(s[0]+'a'-'A') + s[1:]
 }
 
 // readOnly reports whether an open's flags are a constant that asks for neither

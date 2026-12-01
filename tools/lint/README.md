@@ -69,7 +69,7 @@ In `_test.go` files (by the file's own name, not a `//line` directive's), it rep
 - its mode is **not a constant**, or not an argument of its own (`os.WriteFile(args())`), because a helper that takes the mode as a parameter is how a bare executable write hides (46 `0o755` writes in `internal/ops/host` and `scripts/` did), and could-not-tell is never safe;
 - either function is **taken as a value**, because its mode is then chosen wherever it is called.
 
-An `os.OpenFile` whose constant flags are read-only (no write access in `O_ACCMODE`, read as a signed int) makes no write descriptor and is not reported, whatever its mode. A method expression, `(*os.Root).OpenFile(root, …)`, passes the receiver first, and the flags and the mode are read one argument along.
+An `os.OpenFile` whose constant flags are read-only (no write access in `O_ACCMODE`, read as a signed int) makes no write descriptor and is not reported, whatever its mode. A method expression, `(*os.Root).OpenFile(root, …)`, passes the receiver first, and the flags and the mode are read one argument along. A diagnostic on an `os.Root` method names it as one and advises holding the lock around that call, because a path-based helper would write relative to the working directory instead of inside the root.
 
 **The exemption is the lock, not a name.** A write passes when its innermost enclosing function has called `syscall.ForkLock.Lock()` in an earlier top-level statement with no top-level `syscall.ForkLock.Unlock()` since (a deferred Unlock leaves it held). So `forkSafeWriteFile` passes because it locks, a helper of that name that forgot to lock is reported, and a stub writer of another name that locks, writes and unlocks passes.
 

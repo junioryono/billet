@@ -13,7 +13,7 @@ import (
 // clean tree.
 
 func bare(path string) error {
-	return os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755) // want `os.WriteFile writes an executable \(mode 0o755\) without holding syscall.ForkLock`
+	return os.WriteFile(path, []byte("#!/bin/sh\n"), 0o755) // want `os.WriteFile writes an executable \(mode 0o755\) without holding syscall.ForkLock.*through this package.s forkSafeWriteFile \(forksafe_test.go`
 }
 
 func ownerOnly(path string) error {
@@ -86,11 +86,11 @@ func throughARoot(dir string) error {
 		return err
 	}
 
-	if err := root.WriteFile("run.sh", nil, 0o755); err != nil { // want `os.WriteFile writes an executable \(mode 0o755\)`
+	if err := root.WriteFile("run.sh", nil, 0o755); err != nil { // want `\(\*os.Root\).WriteFile writes an executable \(mode 0o755\).*Hold syscall.ForkLock across this call.*write outside the root`
 		return err
 	}
 
-	f, err := root.OpenFile("other.sh", os.O_CREATE|os.O_WRONLY, 0o700) // want `os.OpenFile writes an executable \(mode 0o700\)`
+	f, err := root.OpenFile("other.sh", os.O_CREATE|os.O_WRONLY, 0o700) // want `\(\*os.Root\).OpenFile writes an executable \(mode 0o700\)`
 	if err != nil {
 		return err
 	}
@@ -102,7 +102,7 @@ func throughARoot(dir string) error {
 // along by one: read from the old indices, OpenFile's flags would be its mode and
 // WriteFile's data would be one it cannot read.
 func throughAMethodExpression(root *os.Root) error {
-	if err := (*os.Root).WriteFile(root, "run.sh", nil, 0o755); err != nil { // want `os.WriteFile writes an executable \(mode 0o755\)`
+	if err := (*os.Root).WriteFile(root, "run.sh", nil, 0o755); err != nil { // want `\(\*os.Root\).WriteFile writes an executable \(mode 0o755\)`
 		return err
 	}
 
@@ -110,7 +110,7 @@ func throughAMethodExpression(root *os.Root) error {
 		return err
 	}
 
-	f, err := (*os.Root).OpenFile(root, "other.sh", os.O_CREATE|os.O_RDWR, 0o755) // want `os.OpenFile writes an executable \(mode 0o755\)`
+	f, err := (*os.Root).OpenFile(root, "other.sh", os.O_CREATE|os.O_RDWR, 0o755) // want `\(\*os.Root\).OpenFile writes an executable \(mode 0o755\)`
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func methodExpressionInAGoroutine(root *os.Root, mode os.FileMode) {
 	syscall.ForkLock.Lock()
 	defer syscall.ForkLock.Unlock()
 
-	go (*os.Root).WriteFile(root, "run.sh", nil, 0o755) // want `os.WriteFile writes an executable \(mode 0o755\)`
+	go (*os.Root).WriteFile(root, "run.sh", nil, 0o755) // want `\(\*os.Root\).WriteFile writes an executable \(mode 0o755\)`
 	defer (*os.Root).OpenFile(root, "data", os.O_RDONLY, mode)
 }
 
@@ -478,7 +478,7 @@ func valueTakenUnderTheLock(root *os.Root) func(string, []byte, os.FileMode) err
 	syscall.ForkLock.Lock()
 	defer syscall.ForkLock.Unlock()
 
-	return root.WriteFile // want `os.WriteFile taken as a value`
+	return root.WriteFile // want `\(\*os.Root\).WriteFile taken as a value`
 }
 
 // AN UNLOCKED go OR defer WRITE is reported once, by its own path, and not again
