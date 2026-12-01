@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // EdgeConfig is the control plane's edge (ADR-035): the one listener a browser
@@ -383,6 +384,9 @@ func originHostErrors(field, shown string, u *url.URL, ip net.IP) []error {
 
 // oidcErrors checks each issuer and its grant against what the deployment
 // serves; withGitHub says the sign-in App is configured, which a link needs.
+// maxIssuer is the longest issuer URL the edge trusts, in characters.
+const maxIssuer = 255
+
 func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer, withGitHub bool) []error {
 	var errs []error
 
@@ -405,8 +409,14 @@ func (c *Config) oidcErrors(issuers []EdgeOIDCIssuer, withGitHub bool) []error {
 		// drops (an empty query or fragment) is refused rather than normalised: it
 		// would name an issuer no token can match. Not quoted, for the same reason
 		// public_url is not when it may hold a user.
+		//
+		// AT MOST 255 CHARACTERS: the ledger indexes a person's sessions by their
+		// issuer and subject, and PostgreSQL bounds an index entry; an issuer's URL
+		// is far shorter in practice.
 		u, err := url.Parse(o.Issuer)
 		switch {
+		case utf8.RuneCountInString(o.Issuer) > maxIssuer:
+			errs = append(errs, fmt.Errorf("%s: issuer is longer than %d characters", where, maxIssuer))
 		case err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
 			strings.ContainsAny(o.Issuer, "?#@") || strings.Contains(u.Hostname(), "%") || !validPort(u.Port()):
 			errs = append(errs, fmt.Errorf("%s: issuer must be an https URL with a host, an optional port and "+

@@ -189,7 +189,7 @@ func TestARowReadBeforeARevocationBuildsNothing(t *testing.T) {
 
 	for name, revoke := range map[string]func(r *rig, id string){
 		"an unlink": func(r *rig, id string) {
-			if _, _, err := r.store.Unlink(r.t.Context(), accessIssuer, "u-1", id); err != nil {
+			if _, _, err := r.store.Unlink(r.t.Context(), accessIssuer, "u-1", id, time.Time{}); err != nil {
 				r.t.Errorf("Unlink: %v", err)
 			}
 			r.srv.unlinked(accessIssuer, "u-1")
@@ -863,4 +863,153 @@ func TestAnOrdinaryIssuerSignInCarriesTheLink(t *testing.T) {
 		t.Errorf("a later ordinary sign-in of the linked person is %v; want octocat, seeing the issuer's grant alone",
 			who)
 	}
+}
+
+// A PERSON WITH SEVERAL SESSIONS WHOSE LINK COULD NOT BE CONFIRMED is settled only
+// once the end of every one of them is written, never on the first alone.
+func TestAPersonIsSettledOnlyOnceEverySessionIsEnded(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	r.srv.settleEvery = 10 * time.Millisecond
+	first, second := r.proxySignIn("tok-ursula"), r.proxySignIn("tok-ursula")
+	a, b := r.sessionIDOf(first), r.sessionIDOf(second)
+
+	expires := r.clock.Now().Add(time.Hour)
+	r.store.mu.Lock()
+	r.store.endErr = errors.New("the ledger is away")
+	r.store.mu.Unlock()
+	r.srv.unknownOutcome(a, accessIssuer, "u-1", expires)
+	r.srv.unknownOutcome(b, accessIssuer, "u-1", expires)
+	r.store.mu.Lock()
+	r.store.endErr = nil
+	r.store.mu.Unlock()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for r.srv.isUnsettled(accessIssuer, "u-1") {
+		if time.Now().After(deadline) {
+			t.Fatal("the person was never settled")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	r.store.mu.Lock()
+	defer r.store.mu.Unlock()
+	for _, id := range []string{a, b} {
+		if r.store.byID[id].EndedAt.IsZero() {
+			t.Errorf("the person was settled with session %s's end never written", id)
+		}
+	}
+}
+
+// A SIBLING ASKING WHILE THE FIRST END IS STILL BEING WRITTEN is not served: the
+// person is unsettled before any write is tried, not once one has failed.
+func TestASiblingIsNotServedWhileTheFirstEndIsWritten(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.linkInLedger(r.sessionIDOf(b))
+	other := r.proxySignIn("tok-ursula")
+
+	signin, state := r.beginLink(b)
+	asked := make(chan int, 1)
+	r.store.mu.Lock()
+	r.store.linkAppliedErr = errors.New("the commit's answer was lost")
+	r.store.beforeEnd = func() {
+		asked <- r.do(http.MethodGet, "/api/v1/who", both(other, "tok-ursula")).Code
+	}
+	r.store.mu.Unlock()
+
+	if rec := r.finishLink(b, "tok-ursula", signin, state); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a link whose outcome is unknown: %d %s", rec.Code, rec.Body)
+	}
+	if code := <-asked; code != http.StatusServiceUnavailable {
+		t.Errorf("a sibling asking while the first end was written: %d; want 503", code)
+	}
+}
+
+// AN UNLINK PAST ITS PROXY TOKEN REMOVES NOTHING, whether the token lapsed while
+// its form was read or while it waited for the writer.
+func TestAnUnlinkPastItsProxyTokenRemovesNothing(t *testing.T) {
+	t.Parallel()
+
+	for name, late := range map[string]func(r *rig, req *http.Request){
+		"while its form was read": func(r *rig, req *http.Request) {
+			// A FORM, which carries its token in the body the edge must read.
+			req.Header.Del(webauth.CSRFHeader)
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			session := r.store.byHash[webauth.Secret(cookieValue(req, "__Host-billet-session")).Hash()].ID
+			req.Body = io.NopCloser(&slowBody{r: strings.NewReader("form_token=" + r.srv.formToken(session)),
+				before: func() { r.clock.advance(2 * time.Minute) }})
+		},
+		"while it waited for the writer": func(r *rig, _ *http.Request) {
+			r.store.mu.Lock()
+			r.store.beforeWrite = func() { r.clock.advance(2 * time.Minute) }
+			r.store.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			r := newProxyRig(t)
+			b := r.proxySignIn("tok-ursula")
+			r.linkInLedger(r.sessionIDOf(b))
+			r.proxy.set(func(f *tokenIssuer) {
+				f.tokens["tok-brief"] = oidc.Claims{Subject: "u-1", Expiry: r.clock.Now().Add(time.Minute)}
+			})
+
+			rec := r.do(http.MethodPost, "/auth/link/github/remove", func(req *http.Request) {
+				both(b, "tok-brief")(req)
+				req.Header.Set("Origin", origin)
+				req.Header.Set(webauth.CSRFHeader, b.csrf)
+				late(r, req)
+			})
+			set := cookiesOf(rec)
+			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "not one its issuer vouches for") ||
+				set["__Host-billet-session"] != nil {
+				t.Errorf("an unlink past its token: %d %s, cookies %v; want it refused, the cookies kept", rec.Code,
+					rec.Body, set)
+			}
+			if _, ok := r.linkOf("u-1"); !ok {
+				t.Error("an unlink past its token removed the link")
+			}
+		})
+	}
+}
+
+// A LARGE REVOCATION KEEPS NO UNRELATED READER OUT: thousands of ends recorded
+// while another person's row is read, on every read of it, leave that person's
+// request served.
+func TestALargeRevocationKeepsNoUnrelatedReaderOut(t *testing.T) {
+	t.Parallel()
+
+	r := newProxyRig(t)
+	b := r.proxySignIn("tok-ursula")
+	r.srv.drop(r.sessionIDOf(b)) // the next request builds the grant
+
+	batch := 0
+	r.store.mu.Lock()
+	r.store.onRead.hash = webauth.Secret(b.session).Hash()
+	r.store.onRead.run = func() {
+		batch++
+		for n := range 5000 {
+			r.srv.ended(fmt.Sprintf("%08x%024x", batch, n))
+		}
+	}
+	r.store.mu.Unlock()
+
+	if rec := r.do(http.MethodGet, "/api/v1/who", both(b, "tok-ursula")); rec.Code != http.StatusOK {
+		t.Errorf("a person's request during a large revocation of others: %d %s; want it served", rec.Code,
+			rec.Body)
+	}
+}
+
+// cookieValue is the value of the request's cookie of that name, empty for none.
+func cookieValue(req *http.Request, name string) string {
+	c, err := req.Cookie(name)
+	if err != nil {
+		return ""
+	}
+
+	return c.Value
 }

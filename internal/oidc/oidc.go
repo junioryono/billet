@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/golang-jwt/jwt/v4"
 	"golang.org/x/sync/singleflight"
@@ -255,9 +256,10 @@ func (i *Issuer) verify(ctx context.Context, raw string, now time.Time, audience
 }
 
 // judge checks a verified token's claims, for audience.
-// maxSubject is the longest subject a token may carry: OpenID Connect Core says a
-// subject must not exceed 255 ASCII characters, and the ledger indexes the
-// sessions of a subject by it, which PostgreSQL bounds per index entry.
+// maxSubject is the longest subject a token may carry, in characters, as SQL's
+// length counts them: OpenID Connect Core says a subject must not exceed 255
+// ASCII characters, and the ledger indexes the sessions of a subject by it, which
+// PostgreSQL bounds per index entry.
 const maxSubject = 255
 
 func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims, error) {
@@ -271,7 +273,7 @@ func (i *Issuer) judge(c jwt.MapClaims, now time.Time, audience string) (Claims,
 		return Claims{}, fmt.Errorf("%w: it is not for this audience", ErrRefused)
 	case sub == "":
 		return Claims{}, fmt.Errorf("%w: it names no subject", ErrRefused)
-	case len(sub) > maxSubject:
+	case utf8.RuneCountInString(sub) > maxSubject:
 		return Claims{}, fmt.Errorf("%w: its subject is longer than an issuer may make one", ErrRefused)
 	}
 

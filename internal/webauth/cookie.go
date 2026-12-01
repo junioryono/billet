@@ -197,10 +197,11 @@ const (
 // every request it lets through, while a cookie is whatever the browser holds, a
 // sibling host's planted one included, so the cookie is read only when no header
 // came at all. Two of either is refused, never resolved by order, as the edge's
-// own cookies are.
+// own cookies are; and so is one value holding a comma, which is how an
+// intermediary folds two field lines into one (a token never holds one).
 func Assertion(r *http.Request, header, cookie string) (string, AssertionFound) {
 	if values := r.Header.Values(header); len(values) > 0 {
-		if len(values) != 1 || strings.TrimSpace(values[0]) == "" {
+		if len(values) != 1 || strings.TrimSpace(values[0]) == "" || strings.Contains(values[0], ",") {
 			return "", AssertionUnreadable
 		}
 

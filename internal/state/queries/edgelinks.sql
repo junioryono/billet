@@ -30,10 +30,14 @@ DELETE FROM edge_github_links
  WHERE issuer = @issuer AND subject = @subject;
 
 -- name: ListEdgeGitHubLinks :many
--- Every link, newest first, bounded: what `billet sessions links` prints.
+-- A page of the links, by issuer and subject, after a cursor (empty for the
+-- first): what `billet sessions links` prints, page after page, so none is left
+-- out.
 SELECT issuer, subject, github_id, github_login, linked_at, linked_session
   FROM edge_github_links
- ORDER BY linked_at DESC, issuer, subject
+ WHERE issuer > CAST(@after_issuer AS TEXT)
+    OR (issuer = CAST(@after_issuer AS TEXT) AND subject > CAST(@after_subject AS TEXT))
+ ORDER BY issuer, subject
  LIMIT CAST(@max_rows AS BIGINT);
 
 -- name: SetEdgeSessionLink :execrows
@@ -92,10 +96,11 @@ UPDATE edge_sessions
  WHERE issuer = @issuer AND subject = @subject AND ended_at = '' AND expires_at > CAST(@ended_at AS TEXT);
 
 -- name: ReadStandingIssuerSession :one
--- The session, by its id, while it stands at @now and is the subject's, signed in
--- by an issuer: sql.ErrNoRows is one that ended, expired, is another's or a GitHub
--- person's. A browser's unlink reads it in the transaction that removes the link.
-SELECT session_id
+-- When the session expires, by its id, while it stands at @now and is the
+-- subject's, signed in by an issuer: sql.ErrNoRows is one that ended, expired, is
+-- another's or a GitHub person's. A browser's link and unlink read it in the
+-- transaction that writes, and judge the expiry again, last, by a later clock.
+SELECT expires_at
   FROM edge_sessions
  WHERE session_id = @session_id AND issuer = @issuer AND subject = @subject AND kind = 'oidc'
    AND ended_at = '' AND expires_at > CAST(@now AS TEXT);

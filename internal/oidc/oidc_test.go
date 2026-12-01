@@ -297,14 +297,18 @@ func TestATokenWithAnEmptySubjectIsRefused(t *testing.T) {
 		t.Fatalf("a service token's empty subject: %v, want ErrRefused alone", err)
 	}
 
-	// THE LONGEST SUBJECT AN ISSUER MAY MAKE is 255 characters: one is accepted,
-	// one longer refused.
-	for n, want := range map[int]bool{255: true, 256: false} {
+	// THE LONGEST SUBJECT AN ISSUER MAY MAKE is 255 characters, counted as SQL's
+	// length counts them, so a subject of several-byte characters is judged as the
+	// ledger's migration judges it: 255 accepted, 256 refused.
+	for sub, want := range map[string]bool{
+		strings.Repeat("s", 255): true, strings.Repeat("s", 256): false,
+		strings.Repeat("é", 255): true, strings.Repeat("é", 256): false,
+	} {
 		raw := sign(t, jwt.SigningMethodRS256, "r1", jwt.MapClaims{"iss": f.srv.URL, "aud": []string{"the-aud-tag"},
-			"sub": strings.Repeat("s", n), "exp": now.Add(time.Hour).Unix(), "iat": now.Unix()}, key)
+			"sub": sub, "exp": now.Add(time.Hour).Unix(), "iat": now.Unix()}, key)
 		_, err := i.Verify(t.Context(), raw, now)
 		if (err == nil) != want || (err != nil && !errors.Is(err, ErrRefused)) {
-			t.Errorf("a subject of %d characters: %v; want accepted %v", n, err, want)
+			t.Errorf("a subject of %d bytes: %v; want accepted %v", len(sub), err, want)
 		}
 	}
 }

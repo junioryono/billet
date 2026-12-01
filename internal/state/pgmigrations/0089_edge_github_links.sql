@@ -37,7 +37,7 @@ ALTER TABLE edge_sessions ADD COLUMN link_version bigint NOT NULL DEFAULT 0 CHEC
 -- +billet:end
 
 -- +billet:statement
-DELETE FROM edge_sessions WHERE length(subject) > 255;
+DELETE FROM edge_sessions WHERE length(subject) > 255 OR length(issuer) > 255;
 -- +billet:end
 
 -- +billet:statement

@@ -74,6 +74,9 @@ type memStore struct {
 	linkAppliedErr error
 	// endErr, when set, is answered by every End.
 	endErr error
+	// beforeEnd, when set, runs once as the next End begins, outside the lock: what
+	// lands while an end is being written.
+	beforeEnd func()
 	// unlinkAppliedErr, when set, is answered by an unlink after it was applied.
 	unlinkAppliedErr error
 }
@@ -151,7 +154,8 @@ func (m *memStore) Link(_ context.Context, l NewLink) (int64, error) {
 
 // Unlink answers as the ledger does: the link gone and every session of the
 // subject ended, or nothing done for a subject with none.
-func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string) (bool, int64, error) {
+func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string, notAfter time.Time,
+) (bool, int64, error) {
 	if m.beforeWrite != nil {
 		m.beforeWrite()
 	}
@@ -159,6 +163,9 @@ func (m *memStore) Unlink(_ context.Context, issuer, subject, sessionID string) 
 	defer m.mu.Unlock()
 	if m.linkErr != nil {
 		return false, 0, m.linkErr
+	}
+	if !notAfter.IsZero() && !m.now().Before(notAfter) {
+		return false, 0, ErrLinkTooLate
 	}
 	from, ok := m.byID[sessionID]
 	if !ok || from.Kind != webauth.KindOIDC || from.Issuer != issuer || from.Subject != subject ||
@@ -237,6 +244,14 @@ func (m *memStore) Read(_ context.Context, hash string) (Session, error) {
 }
 
 func (m *memStore) End(_ context.Context, id, _, _ string) (bool, error) {
+	m.mu.Lock()
+	before := m.beforeEnd
+	m.beforeEnd = nil
+	m.mu.Unlock()
+	if before != nil {
+		before()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.endErr != nil {

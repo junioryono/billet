@@ -360,18 +360,23 @@ func (s *Server) generation() uint64 {
 	return s.gen
 }
 
-// invalidation is one thing this process ended for a session's sake, or for a
-// person's: a request that read a row of that session, or of that person, before
-// it builds no grant from the row.
+// invalidation is when this process last ended something for a session's sake,
+// or for a person's: a request that read a row of that session, or of that
+// person, before it builds no grant from the row.
 type invalidation struct {
-	gen     uint64
-	id      string
-	subject string
+	gen uint64
+	at  time.Time
 }
 
-// invalidationsKept bounds the invalidations named; a request that read its row
-// before the oldest kept is treated as concerned by one, which only reads it again.
-const invalidationsKept = 1024
+// How long an invalidation is kept, and past how many they are pruned: far past
+// any one request's reading of its row, which is all an invalidation is for. A
+// request whose reading began before the newest one pruned is treated as
+// concerned, which only reads its row again; time, never a count, decides what is
+// pruned, so a burst of ends cannot push out what a reading needs.
+const (
+	invalidationsFor  = time.Minute
+	invalidationsKept = 4096
+)
 
 // subjectKey names one subject of one issuer among the invalidations.
 func subjectKey(issuer, subject string) string {
@@ -382,43 +387,49 @@ func subjectKey(issuer, subject string) string {
 // under s.mu.
 //
 // ONLY WHAT ENDED SOMETHING IS RECORDED, never a request's own cleanup of a row
-// that already ended: the generation is shared, and a cookie of an ended session
-// replayed at request rate would otherwise keep every other session's grant from
-// being built (each such request reading its row again, then giving up).
+// that already ended, and each names what it concerns: the generation is shared,
+// and a cookie of an ended session replayed at request rate would otherwise keep
+// every other session's grant from being built.
 func (s *Server) invalidate(id, subject string) {
 	s.gen++
-	s.invalidations = append(s.invalidations, invalidation{gen: s.gen, id: id, subject: subject})
-	if len(s.invalidations) > 2*invalidationsKept {
-		s.invalidations = append([]invalidation(nil), s.invalidations[len(s.invalidations)-invalidationsKept:]...)
+	now := s.opts.Now()
+	if s.invalidated == nil {
+		s.invalidated = make(map[string]invalidation)
+	}
+	if len(s.invalidated) >= invalidationsKept {
+		for k, v := range s.invalidated {
+			if now.Sub(v.at) > invalidationsFor {
+				s.prunedThrough = max(s.prunedThrough, v.gen)
+				delete(s.invalidated, k)
+			}
+		}
+	}
+
+	if id != "" {
+		s.invalidated["session\x00"+id] = invalidation{gen: s.gen, at: now}
+	}
+	if subject != "" {
+		s.invalidated["subject\x00"+subject] = invalidation{gen: s.gen, at: now}
 	}
 }
 
 // invalidatedSince says, under s.mu, whether an invalidation recorded after gen
 // concerns the session of row or its subject.
 func (s *Server) invalidatedSince(gen uint64, row *Session) bool {
-	if s.gen == gen {
+	switch {
+	case s.gen == gen:
 		return false
-	}
-	if len(s.invalidations) == 0 || s.invalidations[0].gen > gen+1 {
+	case gen < s.prunedThrough:
 		return true
 	}
 
-	key := subjectKey(row.Issuer, row.Subject)
-	for i := len(s.invalidations) - 1; i >= 0 && s.invalidations[i].gen > gen; i-- {
-		if e := s.invalidations[i]; e.id == row.ID || e.subject == key {
-			return true
-		}
-	}
-
-	return false
+	return s.invalidated["session\x00"+row.ID].gen > gen ||
+		s.invalidated["subject\x00"+subjectKey(row.Issuer, row.Subject)].gen > gen
 }
 
-// bar keeps this process from serving session id again before until, and
-// forgets the bars that have run out.
-func (s *Server) bar(id string, until time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+// barLocked keeps this process from serving session id again before until, and
+// forgets the bars that have run out; under s.mu.
+func (s *Server) barLocked(id string, until time.Time) {
 	now := s.opts.Now()
 	if s.barred == nil {
 		s.barred = make(map[string]time.Time)
@@ -436,25 +447,50 @@ func (s *Server) isUnsettled(issuer, subject string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.unsettled[subjectKey(issuer, subject)]
+	_, ok := s.unsettled[subjectKey(issuer, subject)]
+
+	return ok
 }
 
-// settle tries, every settleEvery until it succeeds or the edge stops, the write
-// that orders a session's end behind a link whose outcome is unknown, keeping the
-// session's person unsettled meanwhile: once it succeeds, every row of theirs
-// read after says how the link went, and what was read before is invalidated.
-func (s *Server) settle(id, issuer, subject string) {
+// unknownOutcome answers a write of a person's link (made or removed) whose
+// outcome is not known: it may have committed with its answer lost, and a read
+// beside the writer could still see the rows before it, then the commit land.
+//
+// AT ONCE AND UNDER ONE LOCK, BEFORE ANY WRITE IS TRIED: session id is barred for
+// as long as its row could stand (until), the person is unsettled with id
+// pending, so none of their sessions is served, and every grant of theirs is
+// invalidated and ended. Then id's end, a write the ledger orders behind the
+// unknown one, is tried now and, until it succeeds, every settleEvery on the
+// edge's own life; the person is settled, under the lock that invalidates them
+// again, only once every session pending for them is ended, so every row of
+// theirs read after says how each write went.
+func (s *Server) unknownOutcome(id, issuer, subject string, until time.Time) {
 	key := subjectKey(issuer, subject)
 
 	s.mu.Lock()
+	s.barLocked(id, until)
 	if s.unsettled == nil {
-		s.unsettled = make(map[string]bool)
+		s.unsettled = make(map[string]map[string]bool)
 	}
-	already := s.unsettled[key]
-	s.unsettled[key] = true
+	pending, running := s.unsettled[key]
+	if !running {
+		pending = make(map[string]bool)
+		s.unsettled[key] = pending
+	}
+	pending[id] = true
+	// THE PERSON, NOT ONLY THE SESSION: a sibling's request that passed the
+	// unsettled check just before this lock, its row already read, finds the
+	// generation moved for its subject and reads again, meeting the check.
+	s.invalidate(id, key)
+	ending := s.heldFor(issuer, subject, func(webauth.Principal) bool { return false })
 	every := s.settleEvery
 	s.mu.Unlock()
-	if already {
+	endGrants(ending)
+
+	if running {
+		return
+	}
+	if s.settleOnce(key) && s.settled(key, issuer, subject) {
 		return
 	}
 
@@ -469,29 +505,67 @@ func (s *Server) settle(id, issuer, subject string) {
 			case <-t.C:
 			}
 
-			ctx, cancel := context.WithTimeout(s.base, 10*time.Second)
-			_, err := s.opts.Store.End(ctx, id, EndLinkUnconfirmed, "")
-			cancel()
-			if err != nil {
-				s.opts.Log.Warn("a session whose link could not be confirmed could still not be ended", "session",
-					id, "error", err)
-
-				continue
+			if s.settleOnce(key) && s.settled(key, issuer, subject) {
+				return
 			}
-
-			s.mu.Lock()
-			delete(s.unsettled, key)
-			s.mu.Unlock()
-			s.unlinked(issuer, subject)
-
-			return
 		}
 	}()
 }
 
+// settled clears a person no session of whose is pending, under the lock that
+// invalidates them and ends what their grants run, and says whether it did.
+func (s *Server) settled(key, issuer, subject string) bool {
+	s.mu.Lock()
+	if len(s.unsettled[key]) != 0 {
+		s.mu.Unlock()
+
+		return false
+	}
+	s.invalidate("", key)
+	ending := s.heldFor(issuer, subject, func(webauth.Principal) bool { return false })
+	delete(s.unsettled, key)
+	s.mu.Unlock()
+	endGrants(ending)
+
+	return true
+}
+
+// settleOnce tries to end each session pending for a person once, and says
+// whether none is left pending.
+func (s *Server) settleOnce(key string) bool {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.unsettled[key]))
+	for id := range s.unsettled[key] {
+		ids = append(ids, id)
+	}
+	s.mu.Unlock()
+
+	for _, id := range ids {
+		ctx, cancel := context.WithTimeout(s.base, 10*time.Second)
+		_, err := s.opts.Store.End(ctx, id, EndLinkUnconfirmed, "")
+		cancel()
+		if err != nil {
+			s.opts.Log.Warn("a session whose link could not be confirmed could not be ended", "session", id,
+				"error", err)
+
+			continue
+		}
+
+		s.mu.Lock()
+		delete(s.unsettled[key], id)
+		s.mu.Unlock()
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return len(s.unsettled[key]) == 0
+}
+
 // sawEnd records, under s.mu, that this process observed session id's end, and
-// says whether it had already; the record is kept a while, and forgotten whole
-// if ends arrive faster than it can keep them, which only records one again.
+// says whether it had already; each is kept for endsSeenFor, pruned by time once
+// there are many, never forgotten whole, so the watch seeing a large revocation
+// again within its overlap records none of it twice.
 func (s *Server) sawEnd(id string) bool {
 	if _, ok := s.seen[id]; ok {
 		return true
@@ -507,17 +581,14 @@ func (s *Server) sawEnd(id string) bool {
 				delete(s.seen, k)
 			}
 		}
-		if len(s.seen) >= endsSeenKept {
-			s.seen = make(map[string]time.Time)
-		}
 	}
 	s.seen[id] = now
 
 	return false
 }
 
-// How many observed ends are kept, and for how long: well past the watch's
-// overlap, which sees an end again for 30 s after it.
+// Past how many observed ends they are pruned, and how long each is kept: well
+// past the watch's overlap, which sees an end again for 30 s after it.
 const (
 	endsSeenKept = 4096
 	endsSeenFor  = 10 * time.Minute

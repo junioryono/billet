@@ -246,21 +246,28 @@ func TestAPersonAProxySignedInIsHeldToItAndLinksGitHub(t *testing.T) {
 	if begin.StatusCode != http.StatusSeeOther || err != nil || !strings.HasPrefix(location.String(), gh.srv.URL) {
 		t.Fatalf("the link's start: %d %s %s", begin.StatusCode, begin.Header.Get("Location"), begin.Body)
 	}
-	// THE CODE IS ISSUED FOR THE START'S CHALLENGE, which must be there, by S256:
-	// the stand-in then refuses an exchange whose verifier does not answer it.
-	challenge := location.Query()["code_challenge"]
-	if len(challenge) != 1 || challenge[0] == "" || location.Query().Get("code_challenge_method") != "S256" {
-		t.Fatalf("the link's start asked GitHub for no S256 challenge: %s", location)
+	// THE BROWSER GOES WHERE THE START SENT IT, GitHub's authorisation, which
+	// issues a code only for the sign-in App's client, a state, an S256 challenge
+	// and the App's callback, and sends the browser back to that callback.
+	noFollow := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	authorize, err := http.NewRequestWithContext(t.Context(), http.MethodGet, location.String(), http.NoBody)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// THE CALLBACK THE SIGN-IN APP REGISTERED, as the start named it to GitHub:
-	// the browser comes back to it, and the exchange must name it too.
-	callback, err := url.Parse(location.Query().Get("redirect_uri"))
-	if err != nil || callback.String() != origin+"/auth/github/callback" {
-		t.Fatalf("the link's start named the callback %q; want the sign-in App's", location.Query().Get("redirect_uri"))
+	authorised, err := noFollow.Do(authorize)
+	if err != nil {
+		t.Fatalf("GitHub's authorisation: %v", err)
 	}
-	gh.issuedFor(challenge[0], callback.String())
-	back := b.call(http.MethodGet, callback.Path+"?code=a-code&state="+
-		url.QueryEscape(location.Query().Get("state")), through, nil, session,
+	_ = authorised.Body.Close()
+	callback, err := url.Parse(authorised.Header.Get("Location"))
+	if authorised.StatusCode != http.StatusFound || err != nil ||
+		!strings.HasPrefix(callback.String(), origin+"/auth/github/callback?") {
+		t.Fatalf("GitHub's authorisation answered %d to %q; want the sign-in App's callback", authorised.StatusCode,
+			authorised.Header.Get("Location"))
+	}
+	back := b.call(http.MethodGet, callback.Path+"?"+callback.RawQuery, through, nil, session,
 		cookieNamed(begin, "__Host-billet-signin"))
 	if back.StatusCode != http.StatusSeeOther || back.Header.Get("Location") != origin+"/jobs/after-link" {
 		t.Fatalf("the link's callback: %d to %q %s; want it sent back where the page was asked from",

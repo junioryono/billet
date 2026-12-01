@@ -13,8 +13,29 @@ import (
 	"github.com/junioryono/billet/internal/cli"
 )
 
-// linksListed bounds what `billet sessions links` reads.
-const linksListed = 1000
+// linksPage is how many links `billet sessions links` reads at a time.
+const linksPage = 1000
+
+// allLinks is every link, read page by page of the given size until a short
+// one, so an operator auditing the links is shown all of them.
+func allLinks(ctx context.Context, a *alloc.Allocator, page int) ([]alloc.EdgeGitHubLink, error) {
+	var (
+		out                       []alloc.EdgeGitHubLink
+		afterIssuer, afterSubject string
+	)
+	for {
+		links, err := a.GitHubLinks(ctx, afterIssuer, afterSubject, page)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, links...)
+		if len(links) < page {
+			return out, nil
+		}
+		last := links[len(links)-1]
+		afterIssuer, afterSubject = last.Issuer, last.Subject
+	}
+}
 
 // githubOf is the GitHub person a session's row records, quoted, as the list
 // prints it: a GitHub person themselves, an issuer's subject by the account it
@@ -58,7 +79,7 @@ func cmdSessionsLinks(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	links, err := a.GitHubLinks(ctx, linksListed)
+	links, err := allLinks(ctx, a, linksPage)
 	if err != nil {
 		return err
 	}
@@ -94,9 +115,6 @@ func cmdSessionsLinks(ctx context.Context, env cli.Env, args []string) error {
 		fmt.Fprintf(env.Stdout, "%-38s  %-24s  %-20s  %s\n", strconv.Quote(l.Subject),
 			strconv.Quote(l.GitHubLogin)+" ("+strconv.FormatInt(l.GitHubID, 10)+")",
 			l.LinkedAt.UTC().Format(time.RFC3339), strconv.Quote(l.Issuer))
-	}
-	if len(links) == linksListed {
-		fmt.Fprintf(env.Stdout, "(the first %d; there may be more)\n", linksListed)
 	}
 
 	return nil

@@ -173,6 +173,8 @@ func TestTheEdgeRefusesWhatItCannotServeSafely(t *testing.T) {
 			"issuer must be an https URL"},
 		{"an issuer with a query", "issuer: https://idp.example.com/realms/ci",
 			"issuer: https://idp.example.com/?x", "issuer must be an https URL"},
+		{"an issuer past 255 characters", "issuer: https://idp.example.com",
+			"issuer: https://idp.example.com/" + strings.Repeat("r", 232), "is longer than 255 characters"},
 		{"no audience", "    audience: billet\n", "", "audience is required"},
 		{"an audience that is the client id", "    audience: billet\n", "    audience: billet-web\n", "must differ"},
 		{"a secret without a client", "    client_id: billet-web\n", "", "without a client_id"},

@@ -263,7 +263,8 @@ type ReadOps interface {
 	// The GitHub accounts people an issuer signed in have linked (migration 89).
 	ReadEdgeGitHubLink(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkParams) (ledgerdb.ReadEdgeGitHubLinkRow, error)
 	ReadEdgeGitHubLinkSubject(ctx context.Context, arg ledgerdb.ReadEdgeGitHubLinkSubjectParams) (string, error)
-	ListEdgeGitHubLinks(ctx context.Context, maxRows int64) ([]ledgerdb.EdgeGithubLink, error)
+	ListEdgeGitHubLinks(ctx context.Context,
+		arg ledgerdb.ListEdgeGitHubLinksParams) ([]ledgerdb.EdgeGithubLink, error)
 	ReadStandingIssuerSession(ctx context.Context, arg ledgerdb.ReadStandingIssuerSessionParams) (string, error)
 	CountStandingAssertionSessionsOf(ctx context.Context,
 		arg ledgerdb.CountStandingAssertionSessionsOfParams) (int64, error)

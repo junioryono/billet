@@ -43,12 +43,13 @@
 -- index (standing: ended_at empty, expires_at after now; recent: created_at after
 -- an hour ago), never every session the person ever held, which retention keeps.
 --
--- A SUBJECT IS AT MOST 255 CHARACTERS, as OpenID Connect Core says, and the
--- verifier now refuses a longer one; PostgreSQL bounds an index entry at about a
--- third of a page, which a subject the edge of v0.52.0 accepted unbounded could
--- pass. Sessions whose subject is longer are deleted before the indexes are made:
--- none could be signed in again, a session is not state anyone keeps, and
--- otherwise the index would refuse to build and the ledger to open.
+-- A SUBJECT AND AN ISSUER ARE AT MOST 255 CHARACTERS each, counted as length
+-- counts them: OpenID Connect Core bounds a subject so, the verifier now refuses a
+-- longer one, and the configuration a longer issuer. PostgreSQL bounds an index
+-- entry at about a third of a page, which what the edge of v0.52.0 accepted
+-- unbounded could pass. Sessions with either longer are deleted before the
+-- indexes are made: none could be signed in again, a session is not state anyone
+-- keeps, and otherwise the index would refuse to build and the ledger to open.
 --
 -- Everything between the markers below is PUBLISHED BYTES; the prose is not.
 -- Reformat one tab and every ledger that applied this migration refuses to open.
@@ -86,7 +87,7 @@ ALTER TABLE edge_sessions ADD COLUMN link_version INTEGER NOT NULL DEFAULT 0 CHE
 -- +billet:end
 
 -- +billet:statement
-DELETE FROM edge_sessions WHERE length(subject) > 255
+DELETE FROM edge_sessions WHERE length(subject) > 255 OR length(issuer) > 255
 -- +billet:end
 
 -- +billet:statement

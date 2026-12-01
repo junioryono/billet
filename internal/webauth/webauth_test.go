@@ -363,6 +363,7 @@ func TestAProxysAssertionIsOneHeaderElseOneCookie(t *testing.T) {
 		"the header, padded":            {[]string{" h.e.ader "}, "", cookie, "h.e.ader", AssertionOne},
 		"the header twice":              {[]string{"h.1", "h.2"}, "", cookie, "", AssertionUnreadable},
 		"the header empty":              {[]string{" "}, "", cookie, "", AssertionUnreadable},
+		"the header twice, folded":      {[]string{"h.1, h.2"}, "", cookie, "", AssertionUnreadable},
 		"the header beside a cookie":    {[]string{"h.e.ader"}, "CF_Authorization=c.oo.kie", cookie, "h.e.ader", AssertionOne},
 		"the header twice, a cookie":    {[]string{"h.1", "h.2"}, "CF_Authorization=c.oo.kie", cookie, "", AssertionUnreadable},
 		"the cookie":                    {nil, "CF_Authorization=c.oo.kie", cookie, "c.oo.kie", AssertionOne},

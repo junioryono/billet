@@ -158,6 +158,13 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 			return ErrLinkTooLate
 		}
 
+		// THE SESSION STANDS BEFORE ANYTHING ELSE IS READ: one revoked while GitHub
+		// answered learns nothing either.
+		expires, err := standingUntil(ctx, tx, l.SessionID, l.Issuer, l.Subject, at)
+		if err != nil {
+			return err
+		}
+
 		holder, err := state.ReadQueries(tx).ReadEdgeGitHubLinkSubject(ctx, ledgerdb.ReadEdgeGitHubLinkSubjectParams{
 			Issuer: l.Issuer, GithubID: l.GitHubID,
 		})
@@ -207,24 +214,7 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 			return fmt.Errorf("alloc: end the sessions of %s the link superseded: %w", l.Subject, err)
 		}
 
-		// JUDGED INSIDE THE WRITER, LAST, before the commit, by a clock read after the
-		// one the writes were stamped with: a request whose proxy token expired, or
-		// whose session expired, while the writes ran rolls them back, so no link is
-		// committed after its request stopped being vouched for, nor for a session
-		// that no longer stands.
-		last := a.now()
-		if !l.NotAfter.IsZero() && !last.Before(l.NotAfter) {
-			return ErrLinkTooLate
-		}
-		if _, err := state.ReadQueries(tx).ReadStandingIssuerSession(ctx, ledgerdb.ReadStandingIssuerSessionParams{
-			SessionID: l.SessionID, Issuer: l.Issuer, Subject: l.Subject, Now: ts(last),
-		}); errors.Is(err, sql.ErrNoRows) {
-			return ErrEdgeSessionNotFound
-		} else if err != nil {
-			return fmt.Errorf("alloc: read session %s again: %w", l.SessionID, err)
-		}
-
-		return nil
+		return stillVouched(a.now(), l.NotAfter, expires)
 	})
 	if err != nil {
 		return 0, err
@@ -238,7 +228,43 @@ func (a *Allocator) LinkGitHub(ctx context.Context, l NewGitHubLink) (int64, err
 // many sessions it ended. A subject with no link is left alone. It is the
 // operator's, and needs no session.
 func (a *Allocator) UnlinkGitHub(ctx context.Context, issuer, subject, by string) (bool, int64, error) {
-	return a.unlinkGitHub(ctx, issuer, subject, "", by)
+	return a.unlinkGitHub(ctx, issuer, subject, "", by, time.Time{})
+}
+
+// standingUntil is when session id expires, read in tx while it stands at at and
+// is the subject's, signed in by an issuer; ErrEdgeSessionNotFound otherwise.
+func standingUntil(ctx context.Context, tx *sql.Tx, id, issuer, subject string, at time.Time) (time.Time, error) {
+	raw, err := state.ReadQueries(tx).ReadStandingIssuerSession(ctx, ledgerdb.ReadStandingIssuerSessionParams{
+		SessionID: id, Issuer: issuer, Subject: subject, Now: ts(at),
+	})
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return time.Time{}, ErrEdgeSessionNotFound
+	case err != nil:
+		return time.Time{}, fmt.Errorf("alloc: read session %s: %w", id, err)
+	}
+
+	expires, err := time.Parse(timestampFormat, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("alloc: session %s's expiry %q: %w", id, raw, err)
+	}
+
+	return expires, nil
+}
+
+// stillVouched is the last judgement of a browser's link or unlink, made after
+// every read and write of its transaction by a clock read then: the request's
+// proxy token, when it came through one, and its session must both still hold,
+// or the transaction rolls back.
+func stillVouched(last, notAfter, expires time.Time) error {
+	switch {
+	case !notAfter.IsZero() && !last.Before(notAfter):
+		return ErrLinkTooLate
+	case !last.Before(expires):
+		return ErrEdgeSessionNotFound
+	}
+
+	return nil
 }
 
 // UnlinkGitHubFrom is UnlinkGitHub asked from a person's own session: refused,
@@ -246,15 +272,22 @@ func (a *Allocator) UnlinkGitHub(ctx context.Context, issuer, subject, by string
 // and is the subject's, an issuer's, when the transaction runs. A browser whose
 // session was revoked, or ended by a relink from another, must not remove the
 // link that relink made.
-func (a *Allocator) UnlinkGitHubFrom(ctx context.Context, issuer, subject, sessionID string) (bool, int64, error) {
+//
+// notAfter, when set, is when the request stops being vouched for, judged as a
+// link's is: on entry and last, ErrLinkTooLate.
+func (a *Allocator) UnlinkGitHubFrom(ctx context.Context, issuer, subject, sessionID string,
+	notAfter time.Time,
+) (bool, int64, error) {
 	if !edgeSessionID.MatchString(sessionID) {
 		return false, 0, ErrEdgeSessionNotFound
 	}
 
-	return a.unlinkGitHub(ctx, issuer, subject, sessionID, subject)
+	return a.unlinkGitHub(ctx, issuer, subject, sessionID, subject, notAfter)
 }
 
-func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID, by string) (bool, int64, error) {
+func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID, by string,
+	notAfter time.Time,
+) (bool, int64, error) {
 	if issuer == "" || subject == "" {
 		return false, 0, errors.New("alloc: unlinking names the issuer and the subject")
 	}
@@ -265,17 +298,18 @@ func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID
 	)
 
 	err := a.db.Tx(ctx, func(tx *sql.Tx) error {
-		now := ts(a.now())
+		at := a.now()
+		now := ts(at)
 
+		var expires time.Time
 		if sessionID != "" {
-			_, err := state.ReadQueries(tx).ReadStandingIssuerSession(ctx, ledgerdb.ReadStandingIssuerSessionParams{
-				SessionID: sessionID, Issuer: issuer, Subject: subject, Now: now,
-			})
-			switch {
-			case errors.Is(err, sql.ErrNoRows):
-				return ErrEdgeSessionNotFound
-			case err != nil:
-				return fmt.Errorf("alloc: read session %s: %w", sessionID, err)
+			if !notAfter.IsZero() && !at.Before(notAfter) {
+				return ErrLinkTooLate
+			}
+
+			var err error
+			if expires, err = standingUntil(ctx, tx, sessionID, issuer, subject, at); err != nil {
+				return err
 			}
 		}
 
@@ -297,6 +331,10 @@ func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID
 			return fmt.Errorf("alloc: end the sessions of %s: %w", subject, err)
 		}
 
+		if sessionID != "" {
+			return stillVouched(a.now(), notAfter, expires)
+		}
+
 		return nil
 	})
 	if err != nil {
@@ -306,8 +344,10 @@ func (a *Allocator) unlinkGitHub(ctx context.Context, issuer, subject, sessionID
 	return removed, ended, nil
 }
 
-// GitHubLinks is every link, newest first, at most limit.
-func (a *Allocator) GitHubLinks(ctx context.Context, limit int) ([]EdgeGitHubLink, error) {
+// GitHubLinks is a page of the links, by issuer and subject, after the link of
+// afterIssuer and afterSubject (both empty for the first page), at most limit.
+func (a *Allocator) GitHubLinks(ctx context.Context, afterIssuer, afterSubject string, limit int,
+) ([]EdgeGitHubLink, error) {
 	if limit <= 0 {
 		return nil, errors.New("alloc: a list of links holds at least one")
 	}
@@ -315,7 +355,9 @@ func (a *Allocator) GitHubLinks(ctx context.Context, limit int) ([]EdgeGitHubLin
 	var out []EdgeGitHubLink
 
 	err := a.db.View(ctx, func(q querier) error {
-		rows, err := state.ReadQueries(q).ListEdgeGitHubLinks(ctx, int64(limit))
+		rows, err := state.ReadQueries(q).ListEdgeGitHubLinks(ctx, ledgerdb.ListEdgeGitHubLinksParams{
+			AfterIssuer: afterIssuer, AfterSubject: afterSubject, MaxRows: int64(limit),
+		})
 		if err != nil {
 			return fmt.Errorf("alloc: list the GitHub links: %w", err)
 		}

@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -151,4 +152,27 @@ func lineWith(s, needle string) string {
 	}
 
 	return ""
+}
+
+// EVERY LINK IS LISTED, page after page: an operator auditing the links is never
+// handed the first page as though it were all of them.
+func TestEveryLinkIsReadPageByPage(t *testing.T) {
+	cfg := writeJobsConfig(t, t.TempDir())
+	for n := range 5 {
+		seedLinkedSession(t, cfg, fmt.Sprintf("%032x", n+1), fmt.Sprintf("s-%d", n), int64(2000+n),
+			fmt.Sprintf("person-%d", n))
+	}
+
+	a, closeDB, err := ControlPlaneAllocator(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open the ledger: %v", err)
+	}
+	defer closeDB()
+
+	for _, page := range []int{1, 2, 5, 6} {
+		links, err := allLinks(t.Context(), a, page)
+		if err != nil || len(links) != 5 {
+			t.Errorf("every link, %d a page = %d, %v; want all 5", page, len(links), err)
+		}
+	}
 }

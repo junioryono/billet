@@ -332,10 +332,14 @@ func (s edgeSessions) Link(ctx context.Context, l edge.NewLink) (int64, error) {
 	return n, err
 }
 
-func (s edgeSessions) Unlink(ctx context.Context, issuer, subject, sessionID string) (bool, int64, error) {
-	removed, ended, err := s.a.UnlinkGitHubFrom(ctx, issuer, subject, sessionID)
-	if errors.Is(err, alloc.ErrEdgeSessionNotFound) {
+func (s edgeSessions) Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time,
+) (bool, int64, error) {
+	removed, ended, err := s.a.UnlinkGitHubFrom(ctx, issuer, subject, sessionID, notAfter)
+	switch {
+	case errors.Is(err, alloc.ErrEdgeSessionNotFound):
 		return false, 0, edge.ErrNoSession
+	case errors.Is(err, alloc.ErrLinkTooLate):
+		return false, 0, edge.ErrLinkTooLate
 	}
 
 	return removed, ended, err

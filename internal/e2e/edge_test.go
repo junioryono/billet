@@ -59,6 +59,25 @@ func newSignInGitHub(t *testing.T, repos ...string) *signInGitHub {
 
 	g := &signInGitHub{repos: repos}
 	mux := http.NewServeMux()
+	// THE AUTHORISATION A BROWSER IS SENT TO, at GitHub's own path: the sign-in
+	// App's client, a state, an S256 challenge and the App's callback, or no code;
+	// the code is then issued for that challenge and that callback.
+	mux.HandleFunc("GET /login/oauth/authorize", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		redirect, err := url.Parse(q.Get("redirect_uri"))
+		if q.Get("client_id") != "Iv23liE2E" || q.Get("state") == "" || q.Get("code_challenge") == "" ||
+			q.Get("code_challenge_method") != "S256" || err != nil || redirect.Path != "/auth/github/callback" {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		g.issuedFor(q.Get("code_challenge"), redirect.String())
+		back := redirect.Query()
+		back.Set("code", "a-code")
+		back.Set("state", q.Get("state"))
+		redirect.RawQuery = back.Encode()
+		http.Redirect(w, r, redirect.String(), http.StatusFound)
+	})
 	mux.HandleFunc("POST /login/oauth/access_token", func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil || r.PostForm.Get("code") != "a-code" ||
 			r.PostForm.Get("client_secret") != "the-sign-in-secret" || r.PostForm.Get("code_verifier") == "" {

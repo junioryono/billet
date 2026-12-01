@@ -145,13 +145,23 @@ func (q *Queries) EndStandingEdgeSessionsOf(ctx context.Context, arg EndStanding
 const listEdgeGitHubLinks = `-- name: ListEdgeGitHubLinks :many
 SELECT issuer, subject, github_id, github_login, linked_at, linked_session
   FROM edge_github_links
- ORDER BY linked_at DESC, issuer, subject
- LIMIT CAST($1 AS BIGINT)
+ WHERE issuer > CAST($1 AS TEXT)
+    OR (issuer = CAST($1 AS TEXT) AND subject > CAST($2 AS TEXT))
+ ORDER BY issuer, subject
+ LIMIT CAST($3 AS BIGINT)
 `
 
-// Every link, newest first, bounded: what `billet sessions links` prints.
-func (q *Queries) ListEdgeGitHubLinks(ctx context.Context, maxRows int64) ([]EdgeGithubLink, error) {
-	rows, err := q.db.QueryContext(ctx, listEdgeGitHubLinks, maxRows)
+type ListEdgeGitHubLinksParams struct {
+	AfterIssuer  string
+	AfterSubject string
+	MaxRows      int64
+}
+
+// A page of the links, by issuer and subject, after a cursor (empty for the
+// first): what `billet sessions links` prints, page after page, so none is left
+// out.
+func (q *Queries) ListEdgeGitHubLinks(ctx context.Context, arg ListEdgeGitHubLinksParams) ([]EdgeGithubLink, error) {
+	rows, err := q.db.QueryContext(ctx, listEdgeGitHubLinks, arg.AfterIssuer, arg.AfterSubject, arg.MaxRows)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +246,7 @@ func (q *Queries) ReadEdgeGitHubLinkSubject(ctx context.Context, arg ReadEdgeGit
 }
 
 const readStandingIssuerSession = `-- name: ReadStandingIssuerSession :one
-SELECT session_id
+SELECT expires_at
   FROM edge_sessions
  WHERE session_id = $1 AND issuer = $2 AND subject = $3 AND kind = 'oidc'
    AND ended_at = '' AND expires_at > CAST($4 AS TEXT)
@@ -249,9 +259,10 @@ type ReadStandingIssuerSessionParams struct {
 	Now       string
 }
 
-// The session, by its id, while it stands at @now and is the subject's, signed in
-// by an issuer: sql.ErrNoRows is one that ended, expired, is another's or a GitHub
-// person's. A browser's unlink reads it in the transaction that removes the link.
+// When the session expires, by its id, while it stands at @now and is the
+// subject's, signed in by an issuer: sql.ErrNoRows is one that ended, expired, is
+// another's or a GitHub person's. A browser's link and unlink read it in the
+// transaction that writes, and judge the expiry again, last, by a later clock.
 func (q *Queries) ReadStandingIssuerSession(ctx context.Context, arg ReadStandingIssuerSessionParams) (string, error) {
 	row := q.db.QueryRowContext(ctx, readStandingIssuerSession,
 		arg.SessionID,
@@ -259,9 +270,9 @@ func (q *Queries) ReadStandingIssuerSession(ctx context.Context, arg ReadStandin
 		arg.Subject,
 		arg.Now,
 	)
-	var session_id string
-	err := row.Scan(&session_id)
-	return session_id, err
+	var expires_at string
+	err := row.Scan(&expires_at)
+	return expires_at, err
 }
 
 const renameEdgeSessionsLinkedTo = `-- name: RenameEdgeSessionsLinkedTo :execrows

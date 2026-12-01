@@ -160,7 +160,7 @@ type SessionStore interface {
 	// session of theirs, answering whether there was one and how many sessions
 	// ended; ErrNoSession, with nothing removed, for a session that no longer
 	// stands when the store runs it.
-	Unlink(ctx context.Context, issuer, subject, sessionID string) (bool, int64, error)
+	Unlink(ctx context.Context, issuer, subject, sessionID string, notAfter time.Time) (bool, int64, error)
 }
 
 // GitHub is the sign-in App's user authorisation (*github.UserAuth).
@@ -246,7 +246,8 @@ type Server struct {
 	// names the newest of them: a request that read its session's row before one
 	// that concerns it builds no grant from it.
 	gen           uint64
-	invalidations []invalidation
+	invalidated   map[string]invalidation
+	prunedThrough uint64
 	// barred names, under mu, the sessions whose link this process could not
 	// confirm, until when: none is served again by this process, whether or not
 	// its end reached the ledger. A restart forgets them, and reads a row whose
@@ -256,10 +257,11 @@ type Server struct {
 	// and when, so an end is recorded the first time it is seen and never again.
 	seen map[string]time.Time
 	// unsettled names, under mu, the people (subjectKey) a link of whose outcome is
-	// unknown left unsettled: none of their sessions is served until a write the
-	// ledger orders behind it succeeds. settleEvery is how often that write is
+	// unknown left unsettled, with the sessions whose end is still to be written:
+	// none of their sessions is served until each write the ledger orders behind
+	// such a link succeeds. settleEvery is how often that write is
 	// tried again.
-	unsettled   map[string]bool
+	unsettled   map[string]map[string]bool
 	settleEvery time.Duration
 	sf          singleflight.Group
 

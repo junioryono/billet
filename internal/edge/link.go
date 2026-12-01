@@ -181,7 +181,12 @@ func (s *Server) linkStart(w http.ResponseWriter, r *http.Request) {
 
 	// AGAIN AFTER THE FORM WAS READ, which a slow body can stretch: no flow is begun
 	// for a grant that ended, or a proxy token that expired, meanwhile.
-	if !g.Holds() || (!until.IsZero() && !until.After(s.opts.Now())) {
+	switch {
+	case !g.Holds():
+		refuseNoSession.write(w, s.cookies)
+
+		return
+	case !until.IsZero() && !until.After(s.opts.Now()):
 		refuseProxyToken.write(w, s.cookies)
 
 		return
@@ -293,7 +298,7 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 
 		return
 	case err != nil:
-		s.unconfirmed(r.Context(), w, g, err)
+		s.unconfirmed(w, g, err) //nolint:contextcheck // the end is written and retried on the edge's own life, past the request that found the outcome unknown
 
 		return
 	}
@@ -311,39 +316,13 @@ func (s *Server) linkCallback(w http.ResponseWriter, r *http.Request, st signInS
 	http.Redirect(w, r, s.opts.Origin+st.Return, http.StatusSeeOther)
 }
 
-// unconfirmed answers a link whose write's outcome is not known: it may have
-// committed (a commit's answer lost), and a read beside the writer could still
-// see the rows before it. The session is barred in this process, whether or not
-// its end below reaches the ledger, and ended there, a write the ledger orders
-// behind the link's, so whichever way the link went no grant of it is built
-// again; every other grant of the person ends too, since a committed link renamed
-// or ended their other sessions, and each is rebuilt from a row read after. The
-// browser's cookies go, and the person signs in again to a session whose row says
-// which.
-func (s *Server) unconfirmed(ctx context.Context, w http.ResponseWriter, g *webauth.Grant, cause error) {
+// unconfirmed answers a link whose write's outcome is not known: the person is
+// settled as unknownOutcome says, and the browser's cookies go, its session being
+// ended, so the person signs in again to a session whose row says which.
+func (s *Server) unconfirmed(w http.ResponseWriter, g *webauth.Grant, cause error) {
 	p := g.Principal
-	id := p.SessionID
-	s.opts.Log.Warn("a GitHub link could not be confirmed", "session", id, "error", cause)
-
-	// AT ONCE, BEFORE ANY WRITE IS TRIED: the session is barred for as long as its
-	// row could stand, and every grant of the person ends, with what it ran.
-	s.bar(id, g.ExpiresAt)
-	s.ended(id)
-	s.unlinked(p.Issuer, p.Subject)
-
-	// A BUDGET OF ITS OWN: the link's ran out, most likely, which is why its
-	// outcome is unknown. Until a write ordered behind the link's succeeds, none of
-	// the person's sessions is served: a row read beside the writer could be the
-	// one before a commit that lands later.
-	end, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if _, err := s.opts.Store.End(end, id, EndLinkUnconfirmed, ""); err != nil {
-		s.opts.Log.Warn("a session whose link could not be confirmed could not be ended", "session", id,
-			"error", err)
-		s.settle(id, p.Issuer, p.Subject) //nolint:contextcheck // the end is retried on the edge's own life, past the request that found the link unconfirmed
-	} else {
-		s.unlinked(p.Issuer, p.Subject)
-	}
+	s.opts.Log.Warn("a GitHub link could not be confirmed", "session", p.SessionID, "error", cause)
+	s.unknownOutcome(p.SessionID, p.Issuer, p.Subject, g.ExpiresAt)
 
 	http.SetCookie(w, s.cookies.ClearSession())
 	http.SetCookie(w, s.cookies.ClearCSRF())
@@ -365,7 +344,7 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	g, csrf, _, refused := s.linkSession(r)
+	g, csrf, until, refused := s.linkSession(r)
 	if refused != nil {
 		refused.write(w, s.cookies)
 
@@ -378,24 +357,44 @@ func (s *Server) unlink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// AGAIN AFTER THE FORM WAS READ, and by the ledger inside its writer: no removal
+	// is made for a grant that ended, or a proxy token that expired, meanwhile.
+	switch {
+	case !g.Holds():
+		refuseNoSession.write(w, s.cookies)
+
+		return
+	case !until.IsZero() && !until.After(s.opts.Now()):
+		refuseProxyToken.write(w, s.cookies)
+
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	removed, _, err := s.opts.Store.Unlink(ctx, row.Issuer, row.Subject, row.SessionID)
+	removed, _, err := s.opts.Store.Unlink(ctx, row.Issuer, row.Subject, row.SessionID, until)
 	switch {
 	case errors.Is(err, ErrNoSession):
 		s.ended(row.SessionID)
 		refuseNoSession.write(w, s.cookies)
 
 		return
+	case errors.Is(err, ErrLinkTooLate):
+		refuseProxyToken.write(w, s.cookies)
+
+		return
 	case err != nil:
 		// THE OUTCOME IS NOT KNOWN: the removal may have committed, ending every
-		// session of the person, so what their grants run ends now, and each is
-		// rebuilt, or refused, from a row read after.
-		s.unlinked(row.Issuer, row.Subject)
+		// session of the person, or not yet be visible beside the writer; the
+		// person is settled as for a link, this session ending in the ledger, the
+		// write ordered behind the removal's.
 		s.opts.Log.Warn("a GitHub unlink could not be confirmed", "session", row.SessionID, "error", err)
+		s.unknownOutcome(row.SessionID, row.Issuer, row.Subject, g.ExpiresAt) //nolint:contextcheck // the end is written and retried on the edge's own life, past the request that found the outcome unknown
+		http.SetCookie(w, s.cookies.ClearSession())
+		http.SetCookie(w, s.cookies.ClearCSRF())
 		api.WriteError(w, http.StatusServiceUnavailable, api.CodeUnavailable,
-			"the removal could not be confirmed just now; reload to see whether the link is still there")
+			"the removal could not be confirmed just now; sign in again to see whether the link is still there")
 
 		return
 	case !removed:

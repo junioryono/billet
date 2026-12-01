@@ -79,7 +79,7 @@ func TestALinkIsWrittenFromItsSessionAndCarriedByTheNext(t *testing.T) {
 		t.Errorf("an unlinked subject's session = %+v; want no link", s)
 	}
 
-	links, err := a.GitHubLinks(t.Context(), 10)
+	links, err := a.GitHubLinks(t.Context(), "", "", 10)
 	if err != nil || len(links) != 1 || links[0].Subject != "s-1" || links[0].Issuer != accessIssuer {
 		t.Errorf("GitHubLinks = %+v, %v; want the one", links, err)
 	}
@@ -493,7 +493,7 @@ func TestAPersonsUnlinkNeedsTheirSessionStanding(t *testing.T) {
 
 	for name, id := range map[string]string{"a revoked session": sessionB, "another subject's": sessionE,
 		"no session at all": "not-an-id"} {
-		if removed, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", id); !errors.Is(err,
+		if removed, _, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", id, time.Time{}); !errors.Is(err,
 			ErrEdgeSessionNotFound) || removed {
 			t.Errorf("an unlink from %s = %v, %v; want ErrEdgeSessionNotFound and nothing removed", name, removed, err)
 		}
@@ -502,7 +502,7 @@ func TestAPersonsUnlinkNeedsTheirSessionStanding(t *testing.T) {
 		t.Fatalf("the link after the refused unlinks = %v; want it kept", err)
 	}
 
-	removed, ended, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA)
+	removed, ended, err := a.UnlinkGitHubFrom(t.Context(), accessIssuer, "s-1", sessionA, time.Time{})
 	if err != nil || !removed || ended != 1 {
 		t.Errorf("an unlink from the person's standing session = %v, %d, %v; want it removed and that session ended",
 			removed, ended, err)
@@ -567,6 +567,23 @@ func TestALateLinkLearnsNothing(t *testing.T) {
 	if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: "s-2", GitHubID: 1001,
 		GitHubLogin: "octocat", SessionID: sessionB, NotAfter: now}); !errors.Is(err, ErrLinkTooLate) {
 		t.Errorf("a late link of an account another identity holds = %v; want ErrLinkTooLate", err)
+	}
+
+	// A SESSION THAT NO LONGER STANDS learns nothing either: revoked, or expired,
+	// it is refused as no session, never told who holds the account.
+	if ok, err := a.EndEdgeSession(t.Context(), sessionB, EdgeRevoked, "root"); err != nil || !ok {
+		t.Fatalf("EndEdgeSession = %v, %v", ok, err)
+	}
+	expired := issuerSessionFor(sessionC, accessIssuer, "s-3", now.Add(-2*time.Hour))
+	if err := a.CreateEdgeSession(t.Context(), expired); err != nil {
+		t.Fatal(err)
+	}
+	for id, subject := range map[string]string{sessionB: "s-2", sessionC: "s-3"} {
+		if _, err := a.LinkGitHub(t.Context(), NewGitHubLink{Issuer: accessIssuer, Subject: subject, GitHubID: 1001,
+			GitHubLogin: "octocat", SessionID: id}); !errors.Is(err, ErrEdgeSessionNotFound) {
+			t.Errorf("a link from %s, which no longer stands, of an account another identity holds = %v; want "+
+				"ErrEdgeSessionNotFound", subject, err)
+		}
 	}
 }
 
