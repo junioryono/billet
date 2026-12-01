@@ -208,7 +208,7 @@ var reservedEnvPrefixes = []string{
 // reservedEnvNames are single names of the same kind: a shell's search path, its
 // startup file, its prompt hook, its field separator.
 var reservedEnvNames = []string{
-	"PATH", "ENV", "HOME", "SHELL", "PROMPT_COMMAND", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS",
+	"PATH", "ENV", "HOME", "SHELL", "PROMPT_COMMAND", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS", "ZDOTDIR",
 }
 
 // ReservedByBillet are the names billet sets in a workspace itself, which a secret
@@ -281,7 +281,6 @@ const (
 // its declaration names that exact path and its scope's admin confirms it.
 var checkoutConfirmNames = []string{
 	".envrc", "Makefile", "makefile", "GNUmakefile", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs",
-	".devcontainer.json",
 	".bashrc", ".bash_profile", ".profile", ".zshrc",
 	"docker-compose.override.yml", "docker-compose.override.yaml",
 	"compose.override.yml", "compose.override.yaml",
@@ -289,6 +288,10 @@ var checkoutConfirmNames = []string{
 
 // checkoutConfirmDirs are directories, anywhere in a checkout, whose files a tool
 // runs as hooks or loads as configuration.
+// checkoutRootConfirmPaths are files a tool reads only at the checkout's root, as
+// configuration, so they need a confirmation there and nowhere else.
+var checkoutRootConfirmPaths = []string{".devcontainer.json"}
+
 var checkoutConfirmDirs = []string{".husky", ".githooks", ".vscode", ".devcontainer"}
 
 // HomeConfirmRequired are the paths in the home, outside SecretsDir, at which a
@@ -385,7 +388,8 @@ func ParsePath(declared string) (Path, error) {
 	}
 
 	base := components[len(components)-1]
-	if slices.Contains(checkoutConfirmNames, base) || isOneOf(components[:len(components)-1], checkoutConfirmDirs) {
+	if slices.Contains(checkoutConfirmNames, base) || isOneOf(components[:len(components)-1], checkoutConfirmDirs) ||
+		slices.Contains(checkoutRootConfirmPaths, rel) {
 		p.ConfirmRequired = true
 	}
 

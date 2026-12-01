@@ -790,6 +790,22 @@ func TestTheResolutionStatementsRefuseAWorkspaceThatIsNotOpen(t *testing.T) {
 
 	packed := packChosen(resolved.Secrets)
 
+	// THE STATEMENT'S OWN BOUND, whatever the caller then counts: two values, one row.
+	put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv,
+		Name: "SECOND"}), "w")
+
+	if err := a.db.View(t.Context(), func(tx querier) error {
+		rows, err := state.ReadQueries(tx).ResolveWorkspaceSecrets(t.Context(),
+			ledgerdb.ResolveWorkspaceSecretsParams{WorkspaceID: ws.ID, MaxRows: 1})
+		if err != nil || len(rows) != 1 {
+			t.Errorf("the statement bounded to one row answered %d, %v", len(rows), err)
+		}
+
+		return nil
+	}); err != nil {
+		t.Fatalf("View: %v", err)
+	}
+
 	for _, st := range []string{"destroyed", "failed", "mystery"} {
 		setWorkspaceState(t, a, ws.ID, st)
 
@@ -1265,13 +1281,89 @@ func TestAUnionPastItsCountIsRefused(t *testing.T) {
 	ring, _, _ := keyed(t, a)
 	ws, _ := createWorkspace(t, a, publishedGolden(t, a, epoch), "many")
 
-	for i := range maxUnionDeclarations + 1 {
+	for i := range maxUnionDeclarations {
 		put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv,
 			Name: fmt.Sprintf("V%d", i)}), "")
 	}
 
+	// AN OWNER'S OVERRIDE OF ONE NAME IS STILL 1,024 NAMES: the count is after precedence.
+	put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: ownerScope, Target: workspacesecret.TargetEnv,
+		Name: "V0", Repositories: []SecretRepository{thisRepository}}), "the owner's")
+
+	if got, err := a.ResolveWorkspaceSecrets(t.Context(), ws.ID); err != nil || len(got.Secrets) != maxUnionDeclarations {
+		t.Fatalf("%d names, one overridden: %d delivered, %v", maxUnionDeclarations, len(got.Secrets), err)
+	}
+
+	put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: workspacesecret.TargetEnv,
+		Name: "ONE_MORE"}), "")
+
 	if _, err := a.ResolveWorkspaceSecrets(t.Context(), ws.ID); !errors.Is(err, ErrSecretRefused) ||
 		!strings.Contains(err.Error(), "declarations") {
 		t.Errorf("a union of %d empty values: %v, want it refused by its count", maxUnionDeclarations+1, err)
+	}
+}
+
+// AN UNSET ROW CARRYING ANYTHING, A VALUE AT VERSION ZERO, AND A REPOSITORY'S SECRET
+// UNDER A POLICY BILLET DOES NOT WRITE each neither hides a wider value nor is delivered.
+func TestARowCarryingWhatBilletNeverWritesIsRefused(t *testing.T) {
+	a, epoch := newWorkspaceAllocator(t)
+	ring, _, _ := keyed(t, a)
+	ws, _ := createWorkspace(t, a, publishedGolden(t, a, epoch), "partial")
+
+	env := workspacesecret.TargetEnv
+
+	stage := func(query string, args ...any) {
+		t.Helper()
+
+		if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(t.Context(), query, args...)
+
+			return err
+		}); err != nil {
+			t.Fatalf("stage: %v", err)
+		}
+	}
+
+	for name, query := range map[string]string{
+		"VALUE_AT":     `UPDATE workspace_secrets SET value_at = '2026-12-01T00:00:00Z' WHERE id = $1`,
+		"STALE_REASON": `UPDATE workspace_secrets SET stale_reason = 'x' WHERE id = $1`,
+		// A REAL VALUE, ITS DATA KEY HELD, AT A VERSION BILLET NEVER WRITES.
+		"VERSION_ZERO": `UPDATE workspace_secrets SET version = 0 WHERE id = $1`,
+	} {
+		put(t, a, ring, declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: env, Name: name}),
+			"the repository's")
+
+		owners := declare(t, a, DeclareSecretRequest{Scope: ownerScope, Target: env, Name: name,
+			Repositories: []SecretRepository{thisRepository}})
+
+		if name == "VERSION_ZERO" {
+			put(t, a, ring, owners, "the owner's")
+		}
+
+		stage(query, owners.ID)
+	}
+
+	repos := declare(t, a, DeclareSecretRequest{Scope: repoScope, Target: env, Name: "POLICY"})
+	put(t, a, ring, repos, "under a policy billet does not write")
+	stage(`UPDATE workspace_secrets SET repository_policy = 'some' WHERE id = $1`, repos.ID)
+
+	got, err := a.ResolveWorkspaceSecrets(t.Context(), ws.ID)
+	if err != nil {
+		t.Fatalf("ResolveWorkspaceSecrets: %v", err)
+	}
+
+	if len(got.Secrets) != 0 {
+		t.Errorf("delivered %+v; want nothing", got.Secrets)
+	}
+
+	refused := map[string]bool{}
+	for _, r := range got.Refused {
+		refused[r.Name] = true
+	}
+
+	for _, name := range []string{"VALUE_AT", "STALE_REASON", "VERSION_ZERO"} {
+		if !refused[name] {
+			t.Errorf("%s: the owner's row was not refused for its name: refused %+v", name, got.Refused)
+		}
 	}
 }

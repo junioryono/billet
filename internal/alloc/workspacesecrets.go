@@ -436,9 +436,13 @@ func (a *Allocator) PutSecretValue(ctx context.Context, v SealedValue, by string
 	})
 }
 
-// maxUnionDeclarations bounds how many declarations one workspace's union may hold,
-// whatever their sizes.
-const maxUnionDeclarations = 1024
+// maxUnionDeclarations bounds how many names one workspace's union may hold, whatever
+// their sizes, counted after precedence; maxUnionCandidates the rows weighed for them,
+// at most an owner's, a repository's and an organisation's for each name.
+const (
+	maxUnionDeclarations = 1024
+	maxUnionCandidates   = 3 * maxUnionDeclarations
+)
 
 // sealingDomainWorkspaceSecrets is internal/sealing's workspace-secrets domain, as
 // the ledger spells it: alloc imports nothing that seals.
@@ -765,23 +769,30 @@ func (a *Allocator) ResolveWorkspaceSecrets(ctx context.Context, workspaceID str
 				"can be judged to reach it", ErrWorkspaceRefused, row.ID)
 		}
 
+		// A COUNT AS WELL AS A SIZE: empty values add nothing to MaxUnion and each still
+		// costs a row, a name and a key. The statement reads at most three candidates a
+		// name (an owner's, the repository's, the organisation's) past the bound, and the
+		// bound is on the names the workspace would receive, counted after precedence.
 		rows, err := q.ResolveWorkspaceSecrets(ctx, ledgerdb.ResolveWorkspaceSecretsParams{
-			WorkspaceID: row.ID, MaxRows: maxUnionDeclarations + 1,
+			WorkspaceID: row.ID, MaxRows: maxUnionCandidates + 1,
 		})
 		if err != nil {
 			return fmt.Errorf("alloc: resolve workspace %s's secrets: %w", row.ID, err)
 		}
 
-		// A COUNT AS WELL AS A SIZE: empty values add nothing to MaxUnion and each still
-		// costs a row, a name and a key, so past the count the union is refused whole.
-		if len(rows) > maxUnionDeclarations {
-			return fmt.Errorf("%w: the workspace would receive more than %d declarations", ErrSecretRefused,
-				maxUnionDeclarations)
+		if len(rows) > maxUnionCandidates {
+			return fmt.Errorf("%w: the workspace would weigh more than %d declarations", ErrSecretRefused,
+				maxUnionCandidates)
 		}
 
 		chosen, err := narrowest(rows)
 		if err != nil {
 			return err
+		}
+
+		if n := len(chosen.Secrets) + len(chosen.Refused); n > maxUnionDeclarations {
+			return fmt.Errorf("%w: the workspace would receive %d declarations, past %d", ErrSecretRefused, n,
+				maxUnionDeclarations)
 		}
 
 		if len(chosen.Secrets) == 0 {
@@ -955,6 +966,8 @@ func narrowest(rows []ledgerdb.ResolveWorkspaceSecretsRow) (WorkspaceSecrets, er
 			c.broken = err.Error()
 		case r.ValueState != string(SecretCurrent) && r.ValueState != string(SecretStale):
 			c.broken = "its value is in a state billet does not write"
+		case r.Version <= 0:
+			c.broken = "its value is at a version billet never writes"
 		case r.KeyID == "" || r.Wrapped == "" || r.SealedLength == 0:
 			c.broken = "its value or the data key it is sealed under is missing"
 		case !isSecretID(r.ID) || !sealedShape(r.SealedLength, r.SealedPadding, target):

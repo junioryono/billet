@@ -119,7 +119,8 @@ SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.ver
        COALESCE(d.key_id, '') AS key_id, COALESCE(d.wrapped, '') AS wrapped
   FROM workspaces w
   JOIN workspace_secrets s ON s.removed_at = ''
-   AND NOT (s.value_state = 'unset' AND s.version = 0 AND s.sealed = '' AND s.data_key_id = '')
+   AND NOT (s.value_state = 'unset' AND s.version = 0 AND s.sealed = '' AND s.data_key_id = ''
+            AND s.value_at = '' AND s.stale_reason = '')
   LEFT JOIN sealing_data_keys d ON d.id = s.data_key_id AND d.domain = 'workspace-secrets'
        AND d.owner = s.scope_kind || ':' || s.scope_id
  WHERE w.id = @workspace_id
@@ -129,7 +130,8 @@ SELECT s.id, s.scope_kind, s.scope_id, s.target_kind, s.name, s.confirmed, s.ver
          AND s.scope_id = CAST(w.organisation_id AS TEXT) || ':' || CAST(w.owner_id AS TEXT)
          AND EXISTS (SELECT 1 FROM workspace_secret_repositories r
                       WHERE r.secret_id = s.id AND r.repository_id = w.repository_id))
-     OR (s.scope_kind = 'repository' AND s.scope_id = CAST(w.repository_id AS TEXT))
+     OR (s.scope_kind = 'repository' AND s.repository_policy = 'selected'
+         AND s.scope_id = CAST(w.repository_id AS TEXT))
      OR (s.scope_kind = 'organisation' AND s.scope_id = CAST(w.organisation_id AS TEXT)
          AND (s.repository_policy = 'all'
               OR s.repository_policy = 'selected' AND EXISTS (SELECT 1 FROM workspace_secret_repositories r

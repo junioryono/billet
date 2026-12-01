@@ -6,6 +6,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -108,11 +109,15 @@ func TestLiveWorkspaceSecretsAdminProof(t *testing.T) {
 		}
 	}()
 
-	report.TokenPermissions = tok.Permissions()
-	if want := map[string]string{"metadata": "read"}; !maps.Equal(report.TokenPermissions, want) {
-		t.Fatalf("the probe's token holds %v, not %v alone, so its answers would not be the proof's", report.TokenPermissions,
-			want)
+	// COMPARED HERE AND NEVER PRINTED: the map is GitHub's answer, and only the
+	// expected literal is recorded once it is matched.
+	want := map[string]string{"metadata": "read"}
+	if !maps.Equal(tok.Permissions(), want) {
+		t.Fatal("the probe's token holds other permissions than metadata: read alone, so its answers would not be " +
+			"the proof's")
 	}
+
+	report.TokenPermissions = want
 
 	var repository struct {
 		ID int64 `json:"id"`
@@ -320,9 +325,23 @@ func classifyLocation(loc string) string {
 	switch {
 	case loc == "":
 		return ""
-	case strings.Contains(loc, "/public_members/"):
+	case isPublicMembersCheck(loc):
 		return "the organisation's public-membership check"
 	default:
 		return "another path"
 	}
+}
+
+// isPublicMembersCheck reports whether loc is GitHub's own public-membership check:
+// https, api.github.com, and a path of /organizations/<id>/public_members/<login>.
+func isPublicMembersCheck(loc string) bool {
+	u, err := url.Parse(loc)
+	if err != nil || u.Scheme != "https" || u.Host != "api.github.com" || u.RawQuery != "" {
+		return false
+	}
+
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+
+	return len(parts) == 4 && parts[0] == "organizations" && parts[1] != "" && parts[2] == "public_members" &&
+		parts[3] != ""
 }

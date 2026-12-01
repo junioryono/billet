@@ -264,6 +264,13 @@ func TestASecretValueIsRefusedWhenItsDeclarationKeepsMoving(t *testing.T) {
 
 	s := declareSecret(t, a, alloc.DeclareSecretRequest{Name: "API_KEY"})
 
+	// THE SCOPE'S DATA KEY MADE FIRST, so each attempt asks the service exactly once.
+	other := declareSecret(t, a, alloc.DeclareSecretRequest{Name: "OTHER"})
+	if _, err := SealSecretValue(t.Context(), a, SealingRing(t.Context(), cfg, kmsDeployment, a), other.ID,
+		workspacesecret.NewValue([]byte("o")), "test"); err != nil {
+		t.Fatalf("seal another value of the scope: %v", err)
+	}
+
 	moves := 0
 
 	serviceKMS(t, alwaysMoving{KeyService: kms, move: func() {
@@ -283,6 +290,10 @@ func TestASecretValueIsRefusedWhenItsDeclarationKeepsMoving(t *testing.T) {
 		workspacesecret.NewValue([]byte("v")), "test")
 	if !errors.Is(err, alloc.ErrSecretValueMoved) || version != 0 {
 		t.Errorf("a declaration that kept moving: version %d, %v; want 0 and ErrSecretValueMoved", version, err)
+	}
+
+	if moves != 3 {
+		t.Errorf("the declaration was sealed %d times, want every one of its 3 attempts", moves)
 	}
 
 	if sealed, _, stored := sealedRow(t, db, s.ID); sealed != "" || stored != int64(moves) {

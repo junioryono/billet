@@ -36,6 +36,7 @@ func TestAnEnvironmentNameIsRefusedOnlyWhenNoWorkspaceCouldNeedIt(t *testing.T) 
 		"GH_TOKEN": workspacesecret.ErrReservedName, "GITHUB_TOKEN": workspacesecret.ErrReservedName,
 		"gh_token": workspacesecret.ErrReservedName, "billet_x": workspacesecret.ErrReservedName,
 		"SHELLOPTS": workspacesecret.ErrReservedName, "BASHOPTS": workspacesecret.ErrReservedName,
+		"ZDOTDIR": workspacesecret.ErrReservedName, "zdotdir": workspacesecret.ErrReservedName,
 		"": nil, "1ABC": nil, "A-B": nil, "A B": nil, "A=B": nil, "Ä": nil, strings.Repeat("A", 257): nil,
 	}
 	for name, sentinel := range refused {
@@ -365,6 +366,11 @@ func TestTheRulesHoldAtTheirEdges(t *testing.T) {
 		if err := workspacesecret.CheckTarget(workspacesecret.TargetFile, name, true); err != nil {
 			t.Errorf("%s confirmed: %v", name, err)
 		}
+	}
+
+	// AT THE ROOT ONLY: a fixture of the same name deeper in the checkout is a file.
+	if err := workspacesecret.CheckTarget(workspacesecret.TargetFile, "fixtures/.devcontainer.json", false); err != nil {
+		t.Errorf("a nested .devcontainer.json: %v, want it declared unconfirmed", err)
 	}
 
 	atBound := strings.Repeat("a/", 511) + "bb"
