@@ -45,6 +45,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -777,6 +778,11 @@ func NewRing(identityDir, deployment string, expect Fingerprints) Ring {
 // says are remote. A key file the ring would refuse (NewRefusedRing) stays refused;
 // a remote key is not a file, and is the service's to answer.
 func (r Ring) WithService(service KeyService, locate Locator) Ring {
+	// A TYPED NIL IS NO SERVICE: it satisfies the interface and panics on use.
+	if v := reflect.ValueOf(service); service != nil && v.Kind() == reflect.Pointer && v.IsNil() {
+		service = nil
+	}
+
 	r.mu.Lock()
 	r.service, r.locate = service, locate
 	r.mu.Unlock()
@@ -802,12 +808,7 @@ func (r Ring) where(id string) (location, error) {
 	r.mu.Unlock()
 
 	if ok || locate == nil {
-		if at.remote && service == nil {
-			return location{}, fmt.Errorf("%w: key %s is held in a key-management service this ring was not given",
-				ErrKeyAbsent, id)
-		}
-
-		return at, nil
+		return at, servable(id, at, service)
 	}
 
 	ref, remote, err := locate(id)
@@ -817,9 +818,8 @@ func (r Ring) where(id string) (location, error) {
 
 	at = location{ref: ref, remote: remote}
 
-	if remote && (ref == "" || r.service == nil) {
-		return location{}, fmt.Errorf("%w: key %s is held in a key-management service this ring was not given",
-			ErrKeyAbsent, id)
+	if err := servable(id, at, service); err != nil {
+		return location{}, err
 	}
 
 	r.mu.Lock()
@@ -827,6 +827,17 @@ func (r Ring) where(id string) (location, error) {
 	r.mu.Unlock()
 
 	return at, nil
+}
+
+// servable refuses a remote location this ring cannot ask: one with no reference, or
+// on a ring given no service. It is the one rule for a location stated, cached or
+// located.
+func servable(id string, at location, service KeyService) error {
+	if at.remote && (at.ref == "" || service == nil) {
+		return fmt.Errorf("%w: key %s is held in a key-management service this ring was not given", ErrKeyAbsent, id)
+	}
+
+	return nil
 }
 
 // NewRefusedRing is a ring that holds no key: every key asked of it is answered with

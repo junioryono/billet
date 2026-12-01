@@ -403,6 +403,19 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 		}
 	}
 
+	if len(keys) == 0 {
+		return nil
+	}
+
+	// JUDGED AGAIN NOW THE LEDGER'S ARCHIVE EXISTS, FOR ANY KEY IT NAMES, a key in KMS
+	// included: the archive is a directory with an identity of its own, which whatever
+	// led toward it before it was made (a link, a second spelling of a directory) is
+	// compared with as it is; and a PostgreSQL ledger whose first key was made after the
+	// check before the dump was never judged at all.
+	if err := archivePlacement(dest, keysTo, cfg.Server.IdentityDir); err != nil {
+		return err
+	}
+
 	// A KEY HELD IN KMS IS NO FILE, and is archived nowhere: only key files travel.
 	keys, err = app.LocalSealingKeys(keys)
 	if err != nil {
@@ -426,15 +439,6 @@ func backupSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, db 
 		return fmt.Errorf("the ledger names %d sealing keys and this backup did not archive them: pass "+
 			"--sealing-keys-to <dir>, apart from the ledger's archives, or run `billet sealing key "+
 			"export`", len(keys))
-	}
-
-	// JUDGED AGAIN NOW THE LEDGER'S ARCHIVE EXISTS, for the keys it names: the archive
-	// is a directory with an identity of its own, which whatever led toward it before
-	// it was made (a link, a second spelling of a directory) is compared with as it
-	// is; and a PostgreSQL ledger whose first key was made after the check before the
-	// dump was never judged at all.
-	if err := archivePlacement(dest, keysTo, cfg.Server.IdentityDir); err != nil {
-		return err
 	}
 
 	path, written, missing, err := app.ArchiveSealingKeys(keys, cfg.Server.IdentityDir, deployment, keysTo,

@@ -360,7 +360,7 @@ func restoredSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a
 
 	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
 	// listing only finds files the ledger does not name.
-	report, err := app.CompareSealingKeys(keys, stateDir, deployment)
+	report, err := app.CompareSealingKeys(keys, stateDir, deployment, app.SealingKeysHere(cfg))
 
 	blocking := report.Blocking()
 	for i := range blocking {

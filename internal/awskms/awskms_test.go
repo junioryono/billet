@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/junioryono/billet/internal/awsjson"
@@ -299,55 +300,94 @@ func TestNoRenderingShowsADataKeyOrACredential(t *testing.T) {
 }
 
 // A REDIRECT IS REFUSED, NEVER FOLLOWED: Encrypt's body carries a data key, and a 307
-// would carry it to wherever the redirect pointed.
+// would carry it to wherever the redirect pointed. Where it pointed is never said, nor
+// a Location header that does not parse.
 func TestARedirectIsRefusedNotFollowed(t *testing.T) {
 	t.Parallel()
 
-	var hits int
+	var hits atomic.Int32
 
-	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hits++ }))
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) }))
 	t.Cleanup(elsewhere.Close)
 
-	redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, elsewhere.URL+"/", http.StatusTemporaryRedirect)
-	}))
-	t.Cleanup(redirecting.Close)
+	const marker = "redirect-marker"
 
-	c := New("us-west-2", storedCreds{secret: theSecret, token: theToken})
-	c.endpoint = redirecting.URL + "/"
+	for name, location := range map[string]string{
+		"a redirect":            elsewhere.URL + "/" + marker,
+		"an unparsable address": "http://[" + marker,
+	} {
+		redirecting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		}))
+		t.Cleanup(redirecting.Close)
 
-	if _, err := c.Encrypt(t.Context(), theKey, newPlaintext(theDataKey), binding); !errors.Is(err,
-		awsjson.ErrRedirected) {
-		t.Errorf("Encrypt answered with a redirect: %v, want ErrRedirected", err)
+		c := New("us-west-2", storedCreds{secret: theSecret, token: theToken})
+		c.endpoint = redirecting.URL + "/"
+
+		_, err := c.Encrypt(t.Context(), theKey, newPlaintext(theDataKey), binding)
+		if err == nil || strings.Contains(err.Error(), marker) {
+			t.Errorf("%s: %v, want a refusal that does not say where it pointed", name, err)
+		}
+
+		if name == "a redirect" && !errors.Is(err, awsjson.ErrRedirected) {
+			t.Errorf("%s: %v, want ErrRedirected", name, err)
+		}
 	}
 
-	if hits != 0 {
-		t.Errorf("the redirect was followed %d times", hits)
+	if n := hits.Load(); n != 0 {
+		t.Errorf("the redirect was followed %d times", n)
 	}
 }
 
-// AN ANSWER IS NEVER QUOTED: neither a key id KMS answered nor an error code it is not
-// known to send reaches an error.
+// AN ANSWER IS NEVER QUOTED: neither a key id KMS answered for another key, by any of
+// the three operations, nor an error code it is not known to send, nor an answer that
+// does not decode, reaches an error.
 func TestAnAnswerIsNeverQuoted(t *testing.T) {
 	t.Parallel()
 
-	marker := b64(theDataKey)
+	const marker = "answered-key-marker"
+
+	blob := b64([]byte("the-ciphertext"))
+
+	for op, c := range map[string]struct {
+		reply string
+		call  func(*Client) error
+	}{
+		"GenerateDataKey": {fmt.Sprintf(`{"CiphertextBlob":%q,"Plaintext":%q,"KeyId":%q}`, blob, b64(theDataKey), marker),
+			func(c *Client) error { _, _, err := c.GenerateDataKey(t.Context(), theKey, binding); return err }},
+		"Encrypt": {fmt.Sprintf(`{"CiphertextBlob":%q,"KeyId":%q}`, blob, marker),
+			func(c *Client) error {
+				_, err := c.Encrypt(t.Context(), theKey, newPlaintext(theDataKey), binding)
+				return err
+			}},
+		"Decrypt": {fmt.Sprintf(`{"Plaintext":%q,"KeyId":%q}`, b64(theDataKey), marker),
+			func(c *Client) error { _, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding); return err }},
+	} {
+		f, client := newFake(t)
+		f.reply = c.reply
+
+		if err := c.call(client); err == nil || strings.Contains(err.Error(), marker) ||
+			!strings.Contains(err.Error(), "answered for another key") {
+			t.Errorf("%s answered for another key: %v, want it refused without quoting it", op, err)
+		}
+	}
 
 	f, c := newFake(t)
-	f.reply = fmt.Sprintf(`{"Plaintext":%q,"KeyId":%q}`, b64(theDataKey), marker)
+	f.status = http.StatusBadRequest
+	f.reply = fmt.Sprintf(`{"__type":%q,"message":"x"}`, marker)
 
 	if _, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding); err == nil ||
 		strings.Contains(err.Error(), marker) {
-		t.Errorf("a key id answered for another key: %v, want it refused without quoting it", err)
+		t.Errorf("an error code KMS is not known to send: %v, want it never quoted", err)
 	}
 
-	f2, c2 := newFake(t)
-	f2.status = http.StatusBadRequest
-	f2.reply = fmt.Sprintf(`{"__type":%q,"message":"x"}`, marker)
+	f, c = newFake(t)
+	f.reply = `{"Plaintext":` + marker + `}`
 
-	if _, err := c2.Decrypt(t.Context(), theKey, []byte("x"), binding); err == nil ||
-		strings.Contains(err.Error(), marker) {
-		t.Errorf("an error code KMS is not known to send: %v, want it never quoted", err)
+	if _, err := c.Decrypt(t.Context(), theKey, []byte("x"), binding); !errors.Is(err, awsjson.ErrUndecodable) ||
+		strings.Contains(err.Error(), "'a'") || strings.Contains(err.Error(), marker) {
+		t.Errorf("an answer that does not decode: %v, want ErrUndecodable and nothing of the answer", err)
 	}
 }
 

@@ -244,6 +244,24 @@ func TestAServiceIsAskedForItsKeysAndOnlyThose(t *testing.T) {
 		t.Errorf("a key stated remote on a ring with no service: %v, want it refused", err)
 	}
 
+	// A TYPED NIL IS NO SERVICE, and is refused as none rather than called.
+	var none *fakeService
+
+	typedNil := sealing.NewRing(t.TempDir(), deployment, nil).WithService(none,
+		func(string) (string, bool, error) { return remoteRef, true, nil })
+
+	if _, err := typedNil.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a remote key on a ring given a typed nil service: %v, want ErrKeyAbsent", err)
+	}
+
+	// A KEY STATED REMOTE WITH NO REFERENCE is refused as one located with none is.
+	noRef := sealing.NewRing(t.TempDir(), deployment, nil).WithService(service, nil)
+	noRef.ExpectRemote(remoteID, "")
+
+	if _, err := noRef.WrapNewDataKey(t.Context(), dataKeyOf(remoteID)); !errors.Is(err, sealing.ErrKeyAbsent) {
+		t.Errorf("a key stated remote with no reference: %v, want ErrKeyAbsent", err)
+	}
+
 	cannotTell := errors.New("the service cannot tell")
 	service.refuse = cannotTell
 

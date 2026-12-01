@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/junioryono/billet/internal/awscreds"
@@ -32,41 +34,66 @@ type kmsAPI interface {
 // kmsService is the AWS KMS key provider (#1024): sealing.KeyService over billet's own
 // KMS client, one client a region, the region read from each key's ARN. It keeps no
 // data key: every unwrap asks KMS.
+//
+// IT RENDERS AS ITS NAME, on a value receiver, under every verb: it is built from a
+// credential source, and what it keeps is behind a pointer so a value copy shares it.
 type kmsService struct {
 	// clientFor is billet's KMS client for a region.
 	clientFor func(region string) kmsAPI
 
-	mu      sync.Mutex
-	clients map[string]kmsAPI
+	clients *kmsClients
 }
+
+// kmsClients is a service's clients, one a region.
+type kmsClients struct {
+	mu       sync.Mutex
+	byRegion map[string]kmsAPI
+}
+
+const kmsServiceName = "app.kmsService{AWS KMS}"
+
+// String covers %v and %s.
+func (kmsService) String() string { return kmsServiceName }
+
+// GoString covers %#v.
+func (kmsService) GoString() string { return kmsServiceName }
+
+// Format covers every other verb.
+func (kmsService) Format(f fmt.State, _ rune) { fmt.Fprint(f, kmsServiceName) }
+
+// MarshalJSON renders the name.
+func (kmsService) MarshalJSON() ([]byte, error) { return json.Marshal(kmsServiceName) }
+
+// LogValue renders the name.
+func (kmsService) LogValue() slog.Value { return slog.StringValue(kmsServiceName) }
 
 func newKMSService(creds awscreds.Source) *kmsService {
 	return &kmsService{
 		clientFor: func(region string) kmsAPI { return awskms.New(region, creds) },
-		clients:   map[string]kmsAPI{},
+		clients:   &kmsClients{byRegion: map[string]kmsAPI{}},
 	}
 }
 
-func (s *kmsService) client(ref string) (kmsAPI, error) {
+func (s kmsService) client(ref string) (kmsAPI, error) {
 	region, err := awskms.RegionOf(ref)
 	if err != nil {
 		return nil, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.clients.mu.Lock()
+	defer s.clients.mu.Unlock()
 
-	c, ok := s.clients[region]
+	c, ok := s.clients.byRegion[region]
 	if !ok {
 		c = s.clientFor(region)
-		s.clients[region] = c
+		s.clients.byRegion[region] = c
 	}
 
 	return c, nil
 }
 
 // NewDataKey asks KMS for a new data key under ref, bound to binding.
-func (s *kmsService) NewDataKey(ctx context.Context, ref string, binding map[string]string) (sealing.Key, string,
+func (s kmsService) NewDataKey(ctx context.Context, ref string, binding map[string]string) (sealing.Key, string,
 	error,
 ) {
 	c, err := s.client(ref)
@@ -91,7 +118,7 @@ func (s *kmsService) NewDataKey(ctx context.Context, ref string, binding map[str
 }
 
 // Wrap asks KMS to wrap dek under ref, bound to binding.
-func (s *kmsService) Wrap(ctx context.Context, ref string, dek sealing.Key, binding map[string]string) (string,
+func (s kmsService) Wrap(ctx context.Context, ref string, dek sealing.Key, binding map[string]string) (string,
 	error,
 ) {
 	c, err := s.client(ref)
@@ -111,7 +138,7 @@ func (s *kmsService) Wrap(ctx context.Context, ref string, dek sealing.Key, bind
 }
 
 // Unwrap asks KMS to open a data key wrapped under ref for binding.
-func (s *kmsService) Unwrap(ctx context.Context, ref, wrapped string, binding map[string]string) (sealing.Key,
+func (s kmsService) Unwrap(ctx context.Context, ref, wrapped string, binding map[string]string) (sealing.Key,
 	error,
 ) {
 	blob, err := base64.StdEncoding.Strict().DecodeString(wrapped)

@@ -1063,14 +1063,14 @@ func reportSealingKeys(ctx context.Context, env cli.Env, cfg *config.Config, a *
 
 	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
 	// listing only finds files the ledger does not name.
-	report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment)
+	// A KEY HELD IN KMS IS ASKED, never looked for as a file; under the store identity
+	// backend every key file is reported refused without being read, and a key in KMS is
+	// still asked.
+	report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment, app.SealingKeysHere(cfg))
 	if err != nil {
 		fmt.Fprintf(env.Stdout, "secrets  could not list this host's key files beside the ledger's: %v\n", err)
 	}
 
-	// A KEY HELD IN KMS IS ASKED, never looked for as a file; under the store identity
-	// backend every key file is refused, and a key in KMS is still asked.
-	app.RefuseKeyFiles(&report, app.SealingKeysHere(cfg))
 	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
 	missing := report.Missing()

@@ -367,9 +367,24 @@ func ValidKMSKeyARN(keyARN string) bool {
 	partition, region, account, resource := parts[1], parts[3], parts[4], parts[5]
 	id, ok := strings.CutPrefix(resource, "key/")
 
-	return partition != "" && strings.Trim(partition, "abcdefghijklmnopqrstuvwxyz-") == "" &&
-		AWSRegionLooksRight(region) && len(account) == 12 && strings.Trim(account, "0123456789") == "" &&
+	return partition == kmsPartitionOf(region) && AWSRegionLooksRight(region) && len(account) == 12 && strings.Trim(account, "0123456789") == "" &&
 		ok && id != "" && strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == ""
+}
+
+// kmsPartitionOf is the partition whose endpoint billet derives for region (AWSDNSSuffix
+// knows amazonaws.com and amazonaws.com.cn), and "" for a partition it does not: the
+// ISO partitions are under neither, so no key there is named.
+func kmsPartitionOf(region string) string {
+	switch {
+	case strings.Contains(region, "-iso"):
+		return ""
+	case strings.HasPrefix(region, "cn-"):
+		return "aws-cn"
+	case strings.HasPrefix(region, "us-gov-"):
+		return "aws-us-gov"
+	default:
+		return "aws"
+	}
 }
 
 // AWSRegionLooksRight reports whether region has an AWS region's shape, the rule

@@ -338,7 +338,7 @@ func (c *Client) Invoke(
 
 			// A TRUNCATED BODY IS WORTH RETRYING — it is a transfer that failed
 			// rather than an answer billet disagrees with.
-			err = fmt.Errorf("%s: parse the %s response: %w", c.name, action, err)
+			err = fmt.Errorf("%s: parse the %s response: %w: %w", c.name, action, ErrUndecodable, err)
 		}
 
 		lastErr = err
@@ -474,6 +474,10 @@ func ParseAPIError(service string, payload []byte, status int) error {
 		Status:  status,
 	}
 }
+
+// ErrUndecodable is an answer that did not decode into what its action answers. Its
+// cause is the decoder's, which can quote a character of the answer.
+var ErrUndecodable = errors.New("the answer did not decode")
 
 // decodeFresh decodes payload into a new value of out's type and, only once that
 // succeeded, copies it into out, which must be a non-nil pointer.

@@ -483,14 +483,25 @@ func (a *Allocator) RetireSealingKey(ctx context.Context, id, by string) error {
 			return fmt.Errorf("%w: key %s is in a state billet does not write", ErrSealingKeyRefused, id)
 		}
 
+		// A KEY HELD WHERE BILLET HOLDS NONE IS NEVER RETIRED: a retirement tells an
+		// operator what may be destroyed, and billet cannot say that of a provider it
+		// does not know.
+		switch SealingProvider(keys[i].Provider) {
+		case SealingLocal, SealingAWSKMS:
+		default:
+			return fmt.Errorf("%w: key %s is held by provider %q, which billet does not hold keys in",
+				ErrSealingKeyRefused, id, keys[i].Provider)
+		}
+
 		// A KEY IN KMS IS RETIRED ONLY WHEN NO OTHER KEY NAMING ITS ARN IS IN USE: a
 		// retirement is what tells an operator the key may be disabled or deleted in AWS,
 		// and the same key under another id (a rotation out of KMS and back in) may be
-		// current, or still wrap that id's data keys.
+		// current, or still wrap that id's data keys. A retired id is counted too: a
+		// ledger writer can have put a data key back under it.
 		if keys[i].Provider == string(SealingAWSKMS) {
 			for j := range keys {
 				k := &keys[j]
-				if k.ID == id || k.Ref != keys[i].Ref || k.State == string(SealingKeyRetired) {
+				if k.ID == id || k.Ref != keys[i].Ref {
 					continue
 				}
 

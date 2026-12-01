@@ -3,6 +3,7 @@ package host
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"io/fs"
 	"os"
@@ -1643,5 +1644,66 @@ func TestALedgerWhoseKeysAreInKMSNeedsNoKeyArchive(t *testing.T) {
 
 	if _, err := os.Lstat(inside); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the refused backup wrote %s: %v", inside, err)
+	}
+
+	// AND AFTER THE DUMP, for a ledger whose first key, in KMS, was named after the check
+	// before it: the archive that names it is judged where it was written.
+	if err := os.Rename(dest, inside); err != nil {
+		t.Fatalf("move the archive among the key archives: %v", err)
+	}
+
+	db, err := openStateAdmin(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("openStateAdmin: %v", err)
+	}
+
+	t.Cleanup(func() { _ = db.Close() })
+
+	deployment, _, err := state.PeekDeploymentID(cfg.Server.IdentityDir)
+	if err != nil {
+		t.Fatalf("PeekDeploymentID: %v", err)
+	}
+
+	if err := backupSealingKeys(t.Context(), processEnv(), cfg, db, deployment, inside, ""); !errors.Is(err,
+		app.ErrKeyArchivePlacement) {
+		t.Errorf("a KMS-only ledger's archive judged after the dump among the key archives: %v, want the refusal",
+			err)
+	}
+}
+
+// A LEDGER NAMING A KEY HELD WHERE BILLET HOLDS NONE IS NEVER BACKED UP AS THOUGH IT
+// NAMED NO KEY FILE: the backup says it cannot tell what to archive.
+func TestABackupOfAKeyHeldElsewhereIsRefused(t *testing.T) {
+	f := newBackupFixture(t, true)
+
+	cfg, err := config.Load(f.configPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	db, err := openStateAdmin(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("openStateAdmin: %v", err)
+	}
+
+	err = db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_keys (id, provider, ref, fingerprint, state,
+			created_by, created_at, retired_at) VALUES ('cccccccccccccccccccccccccccccccc', 'vault', 'secret/x', '',
+			'current', 'test', '2026-12-01T00:00:00Z', '')`)
+
+		return err
+	})
+
+	_ = db.Close()
+
+	if err != nil {
+		t.Fatalf("seed a key held elsewhere: %v", err)
+	}
+
+	dest := filepath.Join(t.TempDir(), "backup")
+	if err := cmdLocalBackup(t.Context(), processEnv(), []string{"--config", f.configPath, "--out", dest,
+		"--sealing-keys-to", filepath.Join(t.TempDir(), "keys"), "--no-upload"}); !errors.Is(err,
+		app.ErrUnknownProvider) {
+		t.Errorf("a backup of a ledger naming a key held elsewhere: %v, want ErrUnknownProvider", err)
 	}
 }

@@ -654,3 +654,178 @@ func TestKeyInitWritesNothingPastARegistryWithNoneCurrent(t *testing.T) {
 		t.Errorf("the refused init left key files %v (%v), not %v", after, err, before)
 	}
 }
+
+// toIdentityStore rewrites the file-backed config at cfgPath, beside it, as the same
+// host under the store identity backend: the same state and identity directory, and
+// the App key held in the store.
+func toIdentityStore(t *testing.T, cfgPath string) string {
+	t.Helper()
+
+	body, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+
+	var kept []string
+
+	for _, line := range strings.Split(string(body), "\n") {
+		if strings.Contains(line, "private_key_path") {
+			continue
+		}
+
+		kept = append(kept, line)
+
+		if strings.HasPrefix(line, "  max_memory:") {
+			kept = append(kept, "  identity:", "    backend: aws-ssm", "    aws_ssm:", "      region: us-east-1",
+				"      prefix: /billet/test")
+		}
+	}
+
+	ssm := filepath.Join(filepath.Dir(cfgPath), "billet-ssm.yaml")
+	if err := os.WriteFile(ssm, []byte(strings.Join(kept, "\n")), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	return ssm
+}
+
+// UNDER THE STORE IDENTITY BACKEND A KEY FILE THE LEDGER STILL NAMES IS NEVER ACTED
+// ON: a rotation away from it into KMS, a first key in KMS past it and its retirement
+// are each refused before anything changes, its file still matching; and `key status`
+// reports each refused without reading one or listing their directory.
+func TestAKeyFileIsNeverActedOnUnderAnIdentityStore(t *testing.T) {
+	cfgPath, _ := keyHostConfig(t, "")
+
+	if out, err := runKeys(t, "key", "init", "--config", cfgPath, "--by", "test"); err != nil {
+		t.Fatalf("key init: %v\n%s", err, out)
+	}
+
+	if out, err := runKeys(t, "key", "rotate", "--config", cfgPath, "--by", "test"); err != nil {
+		t.Fatalf("key rotate: %v\n%s", err, out)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	registry := func() ([]alloc.SealingKey, []alloc.SealingEvent) {
+		t.Helper()
+
+		a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("open: %v", err)
+		}
+		defer closeDB()
+
+		keys, err := a.SealingKeys(t.Context())
+		if err != nil {
+			t.Fatalf("SealingKeys: %v", err)
+		}
+
+		events, err := a.SealingEvents(t.Context(), 100)
+		if err != nil {
+			t.Fatalf("SealingEvents: %v", err)
+		}
+
+		return keys, events
+	}
+
+	keys, events := registry()
+	if len(keys) != 2 || keys[0].State != alloc.SealingKeyPrevious {
+		t.Fatalf("the staged registry: %+v", keys)
+	}
+
+	ssm := toIdentityStore(t, cfgPath)
+	arn := "arn:aws:kms:us-west-2:000000000000:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+
+	for name, args := range map[string][]string{
+		"rotate --kms": {"key", "rotate", "--config", ssm, "--kms", arn, "--by", "test"},
+		"init --kms":   {"key", "init", "--config", ssm, "--kms", arn, "--by", "test"},
+		"retire":       {"key", "retire", keys[0].ID, "--config", ssm, "--by", "test"},
+	} {
+		if out, err := runKeys(t, args...); !errors.Is(err, app.ErrSealingKeysNotHere) {
+			t.Errorf("%s under the store backend: %v, want ErrSealingKeysNotHere\n%s", name, err, out)
+		}
+	}
+
+	if after, afterEvents := registry(); !slices.EqualFunc(after, keys, func(x, y alloc.SealingKey) bool {
+		return x.ID == y.ID && x.State == y.State
+	}) || len(afterEvents) != len(events) {
+		t.Errorf("a refused act changed the registry or the audit: %+v, %d events against %d", after,
+			len(afterEvents), len(events))
+	}
+
+	// THE KEY DIRECTORY CANNOT EVEN BE LISTED, and status does not try.
+	dir := sealing.Dir(cfg.Server.IdentityDir)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	out, err := runKeys(t, "key", "status", "--config", ssm)
+	if err == nil || strings.Count(out, "REFUSED: the store identity backend keeps no key files") != 2 ||
+		strings.Contains(out, "could not list") {
+		t.Errorf("key status under the store backend: %v\n%s", err, out)
+	}
+}
+
+// A KEY IN KMS NOT ASKED IS SAID TO BE NOT ASKED, never to answer.
+func TestAnUnaskedKeyInKMSIsNotSaidToAnswer(t *testing.T) {
+	t.Parallel()
+
+	got := remoteWords(nil, false, "arn")
+	if !strings.Contains(got, "not asked here") || strings.Contains(got, "answers") {
+		t.Errorf("an unasked key in KMS: %q", got)
+	}
+
+	if got := remoteWords(nil, true, "arn"); !strings.Contains(got, "answers from this host") {
+		t.Errorf("an asked key in KMS that answered: %q", got)
+	}
+}
+
+// KEY STATUS FAILS ON WHAT VALUES WAIT ON AND SAYS WHICH: a key proved unusable, a key
+// that could not be asked, and a previous key that wraps nothing, which fails nothing.
+func TestKeyStatusTellsAProvedRefusalFromAnUnaskedKey(t *testing.T) {
+	cfgPath, _ := keyHostConfig(t, "")
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+
+	a, _, closeDB, err := app.OpenOperatorWith(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer closeDB()
+
+	key := func(id string, state alloc.SealingKeyState, held error) app.SealingKeyFile {
+		return app.SealingKeyFile{Key: alloc.SealingKey{ID: id, State: state, Provider: alloc.SealingAWSKMS},
+			Remote: true, Probed: true, Held: held}
+	}
+
+	unusable := fmt.Errorf("%w: disabled", sealing.ErrKeyUnusable)
+	denied := errors.New("AccessDeniedException")
+
+	for name, c := range map[string]struct {
+		keys []app.SealingKeyFile
+		want string
+	}{
+		"a current key KMS refuses":       {[]app.SealingKeyFile{key("a", alloc.SealingKeyCurrent, unusable)}, "cannot be opened"},
+		"a current key KMS was not asked": {[]app.SealingKeyFile{key("a", alloc.SealingKeyCurrent, denied)}, "is not known"},
+		"a previous key wrapping nothing": {[]app.SealingKeyFile{key("a", alloc.SealingKeyPrevious, unusable)}, ""},
+	} {
+		err := keyVerdict(t.Context(), a, app.SealingKeysReport{Keys: c.keys}, nil)
+
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: %v, want no failure", name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: %v, want %q", name, err, c.want)
+		}
+	}
+}

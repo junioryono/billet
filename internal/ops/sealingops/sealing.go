@@ -134,6 +134,12 @@ func withKeys(ctx context.Context, env cli.Env, cfgPath string, touchesKeyFiles 
 
 	touched, err := fn(cfg, deployment, a)
 
+	// WHERE KEY FILES ARE REFUSED NOTHING IS HANDED BACK: nothing here wrote one, and
+	// a key directory left behind is not this deployment's to give away.
+	if app.SealingKeysHere(cfg) != nil {
+		return err
+	}
+
 	dirs, files := app.SealingKeyArtefacts(cfg.Server.IdentityDir, touched)
 
 	switch herr := acc.HandBackNamed(dirs, files); {
@@ -171,23 +177,70 @@ func keyStatus(ctx context.Context, env cli.Env, args []string) error {
 	}
 	defer closeDB()
 
-	report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment)
-	if err != nil {
-		return err
+	// EACH KEY'S FINDING IS SAID EVEN WHEN THE KEY DIRECTORY COULD NOT BE LISTED: the
+	// listing only finds files the ledger does not name, and a key in KMS is still asked.
+	report, listErr := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment, app.SealingKeysHere(cfg))
+	if listErr != nil && len(report.Keys) == 0 {
+		return listErr
 	}
 
-	app.RefuseKeyFiles(&report, app.SealingKeysHere(cfg))
 	app.ProbeRemoteSealingKeys(ctx, deployment, &report)
 
 	printKeyReport(env.Stdout, report, sealing.Dir(cfg.Server.IdentityDir))
 
-	if blocking := report.Blocking(); len(blocking) > 0 {
-		return fmt.Errorf("%d of the ledger's keys that values are sealed under cannot be opened on this host as "+
-			"the ledger recorded them: import a key file with `billet sealing key import --from <archive>`, and give "+
-			"this host's AWS credentials the use of a key held in KMS", len(blocking))
+	if listErr != nil {
+		fmt.Fprintf(env.Stdout, "could not list this host's key files beside the ledger's: %v\n", listErr)
 	}
 
-	return nil
+	return keyVerdict(ctx, a, report, listErr)
+}
+
+// keyVerdict fails a report in which a key values wait on (the current key, or one
+// wrapping a data key) is proved unusable here, or could not be asked, and says which.
+func keyVerdict(ctx context.Context, a *alloc.Allocator, report app.SealingKeysReport, listErr error) error {
+	dataKeys, err := a.SealingDataKeys(ctx)
+	if err != nil {
+		return err
+	}
+
+	waited := map[string]bool{}
+	for i := range dataKeys {
+		waited[dataKeys[i].KeyID] = true
+	}
+
+	inconclusive := map[string]bool{}
+
+	asked := report.Inconclusive()
+	for i := range asked {
+		inconclusive[asked[i].Key.ID] = true
+	}
+
+	var proved, unknown int
+
+	blocking := report.Blocking()
+	for i := range blocking {
+		k := &blocking[i]
+
+		switch {
+		case k.Key.State != alloc.SealingKeyCurrent && !waited[k.Key.ID]:
+		case inconclusive[k.Key.ID]:
+			unknown++
+		default:
+			proved++
+		}
+	}
+
+	switch {
+	case proved > 0:
+		return fmt.Errorf("%d of the ledger's keys that values are sealed under cannot be opened on this host as "+
+			"the ledger recorded them (and %d could not be asked): import a key file with `billet sealing key import "+
+			"--from <archive>`, and give this host's AWS credentials the use of a key held in KMS", proved, unknown)
+	case unknown > 0:
+		return fmt.Errorf("whether %d of the ledger's keys that values are sealed under open on this host is not "+
+			"known: KMS could not be asked", unknown)
+	}
+
+	return listErr
 }
 
 // heldWords says what this host holds of a registered key.
@@ -241,7 +294,7 @@ func remoteWords(held error, probed bool, ref string) string {
 		return "held in AWS KMS as " + ref + ", which REFUSES to use it (disabled, pending deletion or gone): " +
 			held.Error()
 	case errors.Is(held, sealing.ErrWrongKey):
-		return "held in AWS KMS as " + ref + ", which opened another data key than it made: " + held.Error()
+		return "held in AWS KMS as " + ref + ", which did not open the data key it made: " + held.Error()
 	default:
 		return "held in AWS KMS as " + ref + ", and COULD NOT BE ASKED from this host, so whether it opens here is " +
 			"not known: " + held.Error()
@@ -262,7 +315,7 @@ func refuseKeyFile(ctx context.Context, cfg *config.Config, a *alloc.Allocator, 
 	}
 
 	for i := range keys {
-		if keys[i].ID == id && keys[i].Provider != alloc.SealingAWSKMS {
+		if keys[i].ID == id && keys[i].Provider == alloc.SealingLocal {
 			return fmt.Errorf("key %s is a key file: %w", id, why)
 		}
 	}
@@ -294,15 +347,9 @@ func keyInit(ctx context.Context, env cli.Env, args []string) error {
 		[]string, error,
 	) {
 		if *kms != "" {
-			// A CURRENT KEY FILE IS NOT ANSWERED UNDER THE STORE IDENTITY BACKEND.
-			if current, err := a.CurrentSealingKey(ctx); err == nil {
-				if err := refuseKeyFile(ctx, cfg, a, current); err != nil {
-					return nil, err
-				}
-			}
-
+			// A CURRENT KEY FILE IS NEVER READ UNDER THE STORE IDENTITY BACKEND.
 			id, minted, err := app.MintKMSSealingKey(ctx, a, cfg.Server.IdentityDir, deployment, *kms,
-				operatorName(*by))
+				operatorName(*by), app.SealingKeysHere(cfg))
 			if err != nil {
 				return nil, err
 			}
@@ -355,7 +402,7 @@ func keyRotate(ctx context.Context, env cli.Env, args []string) error {
 	) {
 		if *kms != "" {
 			id, n, err := app.RotateToKMSSealingKey(ctx, a, app.SealingRing(ctx, cfg, deployment, a),
-				cfg.Server.IdentityDir, *kms, operatorName(*by))
+				cfg.Server.IdentityDir, *kms, operatorName(*by), app.SealingKeysHere(cfg))
 			if err != nil {
 				return nil, err
 			}
@@ -549,7 +596,7 @@ func keyImport(ctx context.Context, env cli.Env, args []string) error {
 			return got.Touched(), err
 		}
 
-		report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment)
+		report, err := app.ReadSealingKeys(ctx, a, cfg.Server.IdentityDir, deployment, nil)
 		if err != nil {
 			return got.Touched(), err
 		}

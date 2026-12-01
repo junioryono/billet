@@ -773,6 +773,31 @@ func TestAKeyInKMSIsRetiredOnlyWhenNothingElseNamesItsARN(t *testing.T) {
 		}
 	}
 
+	// A DATA KEY PUT BACK UNDER ONE RETIRED ID keeps its sibling from being retired
+	// again: the KMS key still wraps it.
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `INSERT INTO sealing_data_keys (id, domain, owner, key_id, wrapped,
+			created_at) VALUES ('dddddddddddddddddddddddddddddddd', 'workspace-secrets', 'repository:1', $1, 'x',
+			'2026-12-01T00:00:00Z')`, first)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	if err := a.RetireSealingKey(t.Context(), again, "test"); !errors.Is(err, ErrSealingKeyRefused) ||
+		!strings.Contains(err.Error(), "is also key "+first) {
+		t.Errorf("retiring a KMS key whose retired sibling wraps a data key again: %v, want it refused", err)
+	}
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `DELETE FROM sealing_data_keys WHERE key_id = $1`, first)
+
+		return err
+	}); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+
 	reused, err := sealing.NewID()
 	if err != nil {
 		t.Fatalf("NewID: %v", err)
@@ -781,5 +806,47 @@ func TestAKeyInKMSIsRetiredOnlyWhenNothingElseNamesItsARN(t *testing.T) {
 	if _, err := a.RotateToKMSSealingKey(t.Context(), next, reused, kmsKeyARN, "test", nil,
 		map[string]string{}); !errors.Is(err, ErrSealingKeyRefused) || !strings.Contains(err.Error(), "never named again") {
 		t.Errorf("naming a retired KMS key again: %v, want it refused", err)
+	}
+}
+
+// A KEY HELD WHERE BILLET HOLDS NONE IS NEVER RETIRED, and its row and the audit are
+// left as they were.
+func TestAKeyOfAnUnknownProviderIsNeverRetired(t *testing.T) {
+	a, _ := newWorkspaceAllocator(t)
+	ring, identity, old := keyed(t, a)
+	rotate(t, a, ring, identity, "test")
+
+	if err := a.db.Tx(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), `UPDATE sealing_keys SET provider = 'vault' WHERE id = $1`, old)
+
+		return err
+	}); err != nil {
+		t.Fatalf("stage: %v", err)
+	}
+
+	before, err := a.SealingEvents(t.Context(), 100)
+	if err != nil {
+		t.Fatalf("SealingEvents: %v", err)
+	}
+
+	if err := a.RetireSealingKey(t.Context(), old, "test"); !errors.Is(err, ErrSealingKeyRefused) ||
+		!strings.Contains(err.Error(), `"vault"`) {
+		t.Errorf("retiring a key of an unknown provider: %v, want it refused", err)
+	}
+
+	keys, err := a.SealingKeys(t.Context())
+	if err != nil {
+		t.Fatalf("SealingKeys: %v", err)
+	}
+
+	for i := range keys {
+		if keys[i].ID == old && keys[i].State != SealingKeyPrevious {
+			t.Errorf("the refused retirement left key %s %s", old, keys[i].State)
+		}
+	}
+
+	if after, err := a.SealingEvents(t.Context(), 100); err != nil || len(after) != len(before) {
+		t.Errorf("the refused retirement wrote the audit: %d events before, %d after (%v)", len(before),
+			len(after), err)
 	}
 }

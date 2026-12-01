@@ -30,6 +30,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -80,8 +81,9 @@ type Client struct {
 // Encrypt's carries a data key. KMS does not redirect, so one is not KMS answering.
 func New(region string, creds awscreds.Source) *Client {
 	api := awsjson.New("awskms", region, creds)
-	api.HTTPClient().CheckRedirect = func(req *http.Request, _ []*http.Request) error {
-		return fmt.Errorf("%w to host %q", awsjson.ErrRedirected, req.URL.Hostname())
+	api.HTTPClient().CheckRedirect = func(*http.Request, []*http.Request) error {
+		// THE BARE SENTINEL: where it pointed is the answer's, and is never said.
+		return awsjson.ErrRedirected
 	}
 
 	return &Client{api: api, endpoint: awsjson.EndpointFor(service, region), region: region}
@@ -119,6 +121,37 @@ func RegionOf(keyARN string) (string, error) {
 // (config.ValidKMSKeyARN, the one rule the ledger, this client and the IAM billet
 // renders hold a key ARN to).
 func ValidKeyARN(keyARN string) bool { return config.ValidKMSKeyARN(keyARN) }
+
+// withoutAnswer reduces an error that is not an API refusal to fixed words where
+// whatever answered could have written any of it: a redirect's target, a transport
+// error quoting a header, an answer that did not decode. Cancellation and an elapsed
+// deadline keep their sentinels; an error billet composed itself (no credential
+// source, a signature it could not build) is kept whole.
+func withoutAnswer(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("awskms: the request was cancelled: %w", context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("awskms: the request ran out of time: %w", context.DeadlineExceeded)
+	case errors.Is(err, awsjson.ErrRedirected):
+		return fmt.Errorf("awskms: the endpoint answered with a redirect, which is refused: %w",
+			awsjson.ErrRedirected)
+	case errors.Is(err, awsjson.ErrUndecodable):
+		return fmt.Errorf("awskms: the answer could not be read: %w", awsjson.ErrUndecodable)
+	case inTransport(err):
+		return errors.New("awskms: the request failed before KMS answered")
+	default:
+		return err
+	}
+}
+
+// inTransport reports whether err is the HTTP client's: a request that failed before
+// any answer, or an answer it could not follow.
+func inTransport(err error) bool {
+	u, ok := errors.AsType[*url.Error](err)
+
+	return ok && u != nil
+}
 
 // knownCodes are the error codes KMS documents for these operations, and the common
 // ones every AWS API answers; another code is said as unrecognized, never quoted,
@@ -307,9 +340,7 @@ func (c *Client) call(ctx context.Context, action, keyARN string, in, out any) e
 func redactedCause(err error) error {
 	code, ok := awsjson.CodeOf(err)
 	if !ok {
-		// Not an API refusal: a transport failure, a refused redirect, a signature this
-		// client built. None is composed from the request body.
-		return err
+		return withoutAnswer(err)
 	}
 
 	status, _ := awsjson.StatusOf(err)

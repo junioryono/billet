@@ -60,11 +60,21 @@ func TestASealingKeyThatIsNotAKeysARNIsRefused(t *testing.T) {
 		"a wildcard":        {"arn:aws:kms:us-west-2:000000000000:key/*"},
 		"another service":   {"arn:aws:s3:us-west-2:000000000000:key/x"},
 		"another partition": {strings.Replace(sealingKey, "arn:aws:", "arn:aws-cn:", 1)},
-		"a policy variable": {"arn:aws:kms:us-west-2:000000000000:key/${aws:username}"},
 		"no account":        {"arn:aws:kms:us-west-2::key/1234abcd"},
 	} {
 		if _, err := (Inputs{NoCompute: true, Sealing: &Sealing{KMSKeyARNs: keys}}).Build(); err == nil {
 			t.Errorf("%s: built", name)
+		}
+	}
+
+	// WHAT ONLY THE LITERAL-ARN RULE REFUSES, and says so.
+	for name, key := range map[string]string{
+		"a policy variable":     "arn:aws:kms:us-west-2:000000000000:key/${aws:username}",
+		"an account of letters": "arn:aws:kms:us-west-2:00000000000a:key/1234abcd",
+	} {
+		if _, err := (Inputs{NoCompute: true, Sealing: &Sealing{KMSKeyARNs: []string{key}}}).Build(); err == nil ||
+			!strings.Contains(err.Error(), "not one key's literal ARN") {
+			t.Errorf("%s: %v, want it refused as not one key's literal ARN", name, err)
 		}
 	}
 }

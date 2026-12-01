@@ -5,9 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/junioryono/billet/internal/awscreds"
 	"github.com/junioryono/billet/internal/awssig"
 )
 
@@ -173,5 +178,47 @@ func TestAnAnswerThatDoesNotDecodeChangesNothing(t *testing.T) {
 	if err := decodeFresh([]byte(`{"Plaintext":"YQ=="}`), &out); err != nil || out.KeyID != "" ||
 		string(out.Plaintext) != "a" {
 		t.Errorf("the next answer: %+v, %v; want only its own fields", out, err)
+	}
+}
+
+// A RETRY'S ANSWER IS ITS OWN: an attempt whose answer did not decode leaves nothing
+// behind for the next attempt's answer to be combined with.
+func TestARetrysAnswerIsItsOwn(t *testing.T) {
+	var calls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			if _, err := w.Write([]byte(`{"KeyId":"from-a-broken-answer","Plaintext":42}`)); err != nil {
+				t.Errorf("answer: %v", err)
+			}
+
+			return
+		}
+
+		if _, err := w.Write([]byte(`{"Plaintext":"YQ=="}`)); err != nil {
+			t.Errorf("answer: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New("test", "us-west-2", awscreds.Static{AccessKeyID: "AKIDEXAMPLE", SecretAccessKey: "s"})
+	c.Sleep = func(context.Context, time.Duration) error { return nil }
+
+	var out struct {
+		KeyID     string `json:"KeyId"`
+		Plaintext []byte `json:"Plaintext"`
+	}
+
+	if err := c.Invoke(t.Context(), srv.URL+"/", "kms", "TrentService.Decrypt", "Decrypt", map[string]string{},
+		&out, func(error) bool { return true }); err != nil {
+		t.Fatalf("Invoke: %v", err)
+	}
+
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("Invoke asked %d times, want twice: the test proves nothing", n)
+	}
+
+	if out.KeyID != "" || string(out.Plaintext) != "a" {
+		t.Errorf("the retried answer: %+v; want only its own fields", out)
 	}
 }
