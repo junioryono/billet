@@ -445,18 +445,35 @@ func (c *Requests) Resume(ctx context.Context, id, by string) error {
 		return err
 	}
 
-	proved := alloc.ProvedOwner{User: ws.OwnerID, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
-	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
-		return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids; an operator resumes it",
-			alloc.ErrWorkspaceRefused, ws.ID)
-	}
-
-	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
-		return fmt.Errorf("%w: %w: %s may not resume %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner,
-			ws.ID, err)
+	if err := c.ProveOwner(ctx, ws, "resume"); err != nil {
+		return err
 	}
 
 	return c.alloc.RequestWorkspace(ctx, id, workspace.RequestResume, by)
+}
+
+// ProveOwner proves ws's owner, by the ids it recorded, still able to write to its
+// repository, before what is done to it: a resume, or a terminal in it (#511), which
+// is write access to its checkout. Nothing proves an owner whose ids were never
+// recorded, or a control plane with no workspaces App to ask; ErrNotProved is GitHub's
+// refusal, and any other error could-not-tell.
+func (c *Requests) ProveOwner(ctx context.Context, ws workspace.Workspace, what string) error {
+	if c.access == nil {
+		return fmt.Errorf("%w: %w", alloc.ErrWorkspaceRefused, ErrNoWriteProof)
+	}
+
+	proved := alloc.ProvedOwner{User: ws.OwnerID, Organisation: ws.OrganisationID, Repository: ws.RepositoryID}
+	if proved.User <= 0 || proved.Organisation <= 0 || proved.Repository <= 0 {
+		return fmt.Errorf("%w: workspace %s's owner was never recorded by GitHub's ids; an operator may %s it",
+			alloc.ErrWorkspaceRefused, ws.ID, what)
+	}
+
+	if err := c.access.ProveOwner(ctx, ws.Repository, proved); err != nil {
+		return fmt.Errorf("%w: %w: %s may not %s %s: %w", alloc.ErrWorkspaceRefused, ErrNotProved, ws.Owner, what,
+			ws.ID, err)
+	}
+
+	return nil
 }
 
 // Configured says this control plane runs workspaces.

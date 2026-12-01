@@ -1,11 +1,12 @@
 // Package websocket is billet's one WebSocket: the only importer of
 // github.com/coder/websocket, which depguard holds, so the edge's relay endpoints
 // (#511) and the clients that reach them (`billet ws attach`, #517) speak through
-// one implementation. This half is the client's; the edge's side is added beside it.
+// one implementation: Dial is the client's half, Accept and Conn the edge's.
 //
 // ONE RELAY FRAME IS ONE BINARY MESSAGE (the attach contract agreed between #511
 // and #517): a stream from Dial delivers each Write as one message, and relay's
-// WriteFrame writes a frame with one Write.
+// WriteFrame writes a frame with one Write; the server's Conn reads and writes a
+// message at a time.
 package websocket
 
 import (
@@ -54,6 +55,9 @@ func Dial(ctx context.Context, url, subprotocol string, header http.Header, clie
 	if err != nil {
 		return nil, resp, err
 	}
+
+	// A WHOLE FRAME A MESSAGE, which the library's own default limit is smaller than.
+	conn.SetReadLimit(MessageLimit)
 
 	if conn.Subprotocol() != subprotocol {
 		_ = conn.Close(ws.StatusProtocolError, "the server did not take the subprotocol offered")

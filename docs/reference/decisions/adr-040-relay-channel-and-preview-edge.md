@@ -94,16 +94,47 @@ A later front end is added to that list deliberately. The application's own cook
 
 **On a loopback edge**, which serves plain HTTP for a browser on the same machine, the preview, hand-off and session cookies are set without `Secure` and without the `__Host-` prefix, as every edge cookie is there; everything else above holds.
 
-### Attach over the edge, and the OAuth callback broker (proposed)
+### Attach over the edge (built)
 
-**Attach is a WebSocket on the public origin, and a preview can never open one.**
-- **The route.** `GET /api/v1/workspaces/{id}/attach`, upgraded with subprotocol `billet.attach.v1`.
-- **The credential.** It takes a GitHub session cookie, with an `Origin` equal to the public origin, or a bearer token for the API's resource, with no `Origin` or that one. An MCP-resource token and an issuer's token are refused.
-- **Who.** It is for the owner only, after a fresh proof by GitHub's ids that the owner may write. A request on a preview host is refused.
-- **What it carries.** Each binary message carries one ADR-032 frame.
-- **How it ends.** It closes with 4401 when authorisation ends, 4409 when the workspace moved, and 4502 when the relay was lost, a reset at a snapshot included.
+**Attach is a WebSocket on the public origin, and a preview can never open one.** `GET /api/v1/workspaces/{id}/attach`, upgraded with subprotocol `billet.attach.v1`, is served by the edge ahead of the API, behind the same authentication as `/api/v1`; `billet ws attach` (#517) is its client. The preview domain never reaches it, since a request there goes to `routePreview` and nothing else.
 
-The library is `github.com/coder/websocket`, behind one package, `internal/websocket`, which the edge and the CLI (#517) share.
+**Who may attach.** The owner alone, by GitHub's numeric id, on a grant that permits workspaces: a GitHub session cookie, or a bearer token billet minted for the API's resource. An MCP-resource token, an issuer's token and a person who is not the owner are refused, the last as a workspace that does not exist. `api.WorkspaceOps` decides it, as it decides every other workspace route. Then, before anything is opened, **the owner is proved again by GitHub's ids**, as a resume is (`Requests.ProveOwner`): a terminal is write access to the checkout, so a person who lost it since the workspace was created attaches to nothing. A workspace whose ids were never recorded, and a control plane with no workspaces App to ask, are refused.
+
+**Everything that can refuse does so before the upgrade**, so a client reads a refusal as the API's JSON error. In order:
+
+| Check | Refused as |
+|---|---|
+| Not a GET, or no `Upgrade: websocket` | 400 `bad_request` |
+| A browser's `Origin` other than the public origin (none, as a command line sends, is accepted) | 403 `forbidden` |
+| The subprotocol not offered | 400 `bad_request` |
+| The caller's attaches (8) or every attach (128) at their bound, taken before anything is read | 429 or 503 `unavailable` |
+| No grant, or one that is not the owner's | 401, or 404 `not_found` |
+| The workspace not running | 409 `conflict` |
+| The ledger could not tell | 503 `unavailable` |
+| GitHub refuses the owner now | 403 `forbidden` |
+| GitHub could not be asked | 503 `unavailable` |
+| No node wire served, a node below the relay channel, or a guest that runs no terminal | 501 `not_offered` |
+| The node could not be reached | 503 `unavailable` |
+
+**What it carries.** Each binary message carries exactly one ADR-032 frame of a kind the client may send (data or a window's size); a text message, a frame of another kind, or one that is not exactly one frame closes the stream with 1003. Each frame the guest sends is one message. A message holds at most one frame of `relay.MaxFrame` bytes and its header, in both directions, so the read limit of both ends is that.
+
+**How it ends**, each cause asked in this order when the stream ends, so one code says why:
+
+| Cause | Close code |
+|---|---|
+| The guest's shell exited (its Exit frame was sent on) | 1000 |
+| The authorisation ended: sign-out, revocation, a narrowed grant, a token's expiry | 4401 |
+| The workspace no longer runs where the stream reached it: suspended, resumed elsewhere, stopped, or the ledger could not say | 4409 |
+| The edge is stopping | 1001 |
+| The relay to the guest ended without an exit, a snapshot's restore included | 4502 |
+
+A close is sent within a bound, and a client that does not read it has its connection closed. A close's reason is billet's words, never the guest's. The stream is bound to the workspace's compute by the same binding the previews are (`edgePreviews.Bind`, with no port), so a suspend or a move ends it as it ends a preview.
+
+**The guest's terminal.** A workspace's guest starts the terminal server once its deliveries are received and its checkout mounted, when its metadata asks with `guest-attach`, which a workspace's always does: the same `billet guest attach-serve` a job's guest runs, as the workspace's user, starting in its checkout. It never starts before a golden's capture, since a golden's build is no workspace. A guest from before this answers that nothing listens, which is answered as not offered.
+
+The library is `github.com/coder/websocket`, behind one package, `internal/websocket`, which the edge and the command line share.
+
+### The OAuth callback broker (proposed)
 
 **An application's OAuth provider redirects to a fixed callback on the edge.**
 - The callback is `<public origin>/previews/oauth/callback`, registered with the provider once for every workspace.

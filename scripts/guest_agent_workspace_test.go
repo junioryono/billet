@@ -553,3 +553,158 @@ func TestTheBrowserStartsOnlyInAWorkspaceAfterItsCheckout(t *testing.T) {
 			started, mounted, ended)
 	}
 }
+
+// A WORKSPACE'S TERMINAL STARTS ONLY WHEN THE HOST ASKS, AND IN ITS CHECKOUT (#511):
+// guest-attach=1 points the unit's link at the mounted checkout and starts the unit
+// without waiting on it; anything else, an absent key, one that could not be read, a guest
+// without billet or a branch with no checkout mounted starts nothing; and a terminal that
+// does not start leaves the workspace's branch to finish. The block is executed against a
+// fetch and a systemctl that record what they were asked.
+func TestTheWorkspaceAgentStartsItsTerminalOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+
+	block := agentBlock(t, "BILLET_GUEST_WORKSPACE_ATTACH_START")
+
+	for _, tc := range []struct {
+		name string
+		// value is what the metadata says for guest-attach, "" for no such key and "?" for
+		// a read that got no answer.
+		value      string
+		noBillet   bool
+		noCheckout bool
+		startFails bool
+		want       []string
+		linked     bool
+	}{
+		{name: "asked", value: "1", linked: true,
+			want: []string{"fetch guest-attach", "systemctl start --no-block billet-guest-attach-workspace.service"}},
+		{name: "not asked", want: []string{"fetch guest-attach"}},
+		{name: "asked otherwise", value: "true", want: []string{"fetch guest-attach"}},
+		{name: "a read that got no answer, then the answer", value: "?-1", linked: true, want: []string{
+			"fetch guest-attach", "remint", "fetch guest-attach",
+			"systemctl start --no-block billet-guest-attach-workspace.service"}},
+		{name: "a read that got no answer, then none", value: "?-", want: []string{"fetch guest-attach",
+			"remint", "fetch guest-attach"}},
+		{name: "no billet in the guest", value: "1", noBillet: true},
+		{name: "no checkout mounted", value: "1", noCheckout: true},
+		{name: "a terminal that does not start", value: "1", startFails: true, linked: true,
+			want: []string{"fetch guest-attach", "systemctl start --no-block billet-guest-attach-workspace.service"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			calls := filepath.Join(dir, "calls")
+			checkout := filepath.Join(dir, "work", "acme", "web")
+			link := filepath.Join(dir, "run", "billet", "checkout")
+
+			if err := os.MkdirAll(checkout, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			billet := filepath.Join(dir, "billet")
+			if !tc.noBillet {
+				if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			mounted := checkout
+			if tc.noCheckout {
+				mounted = ""
+			}
+
+			// systemctl IS A FUNCTION, so no program the test writes is run while others fork.
+			script := `set -euo pipefail
+log() { echo "billet-agent: $*" >&2; }
+systemctl() {
+	echo "systemctl $*" >>"$CALLS"
+	return "$START"
+}
+remint() {
+	echo remint >>"$CALLS"
+	: >"$REMINTED"
+}
+sleep() { :; }
+fetch() {
+	echo "fetch $1" >>"$CALLS"
+	[ "$1" = guest-attach ] || return 3
+	local value=$VALUE
+	case "$value" in
+	'?-'*)
+		# REFUSED UNTIL A FRESH TOKEN IS ASKED FOR, then what follows.
+		[ -e "$REMINTED" ] || return 1
+		value=${value#'?-'}
+		;;
+	esac
+	[ -n "$value" ] || return 3
+	printf '%s' "$value"
+}
+workspace_checkout=$MOUNTED
+` + block + `
+echo after >>"$CALLS"
+`
+
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "VALUE="+tc.value, "REMINTED="+filepath.Join(dir, "reminted"),
+				"GUEST_BILLET="+billet, "MOUNTED="+mounted, "BILLET_ATTACH_LINK="+link,
+				"START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
+
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("the block failed the workspace's branch: %v\n%s", err, out)
+			}
+
+			raw, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := strings.Split(strings.TrimSpace(string(raw)), "\n")
+			if want := append(slices.Clone(tc.want), "after"); !slices.Equal(got, want) {
+				t.Errorf("the block asked %v, want %v", got, want)
+			}
+
+			target, err := os.Readlink(link)
+			switch {
+			case tc.linked && (err != nil || target != checkout):
+				t.Errorf("the terminal's link leads to %q (%v), want the checkout %q", target, err, checkout)
+			case !tc.linked && !errors.Is(err, os.ErrNotExist):
+				t.Errorf("a terminal not started left its link: %q, %v", target, err)
+			}
+		})
+	}
+}
+
+// THE TERMINAL STARTS ONLY IN A WORKSPACE'S BRANCH, after its checkout is mounted and before
+// the branch ends; mount_checkout says where it mounted it only once it has.
+func TestTheWorkspaceTerminalStartsOnlyAfterItsCheckout(t *testing.T) {
+	t.Parallel()
+
+	workspace := agentBlock(t, "BILLET_AGENT_WORKSPACE")
+
+	raw, err := os.ReadFile("build-guest-image.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n := strings.Count(string(raw), "systemctl start --no-block billet-guest-attach-workspace.service"); n != 1 {
+		t.Fatalf("the build starts a workspace's terminal %d times, want once", n)
+	}
+
+	mounted := strings.Index(workspace, "if ! mount_checkout; then")
+	started := strings.Index(workspace, "systemctl start --no-block billet-guest-attach-workspace.service")
+	ended := strings.LastIndex(workspace, "exit 0")
+
+	if mounted < 0 || started < 0 || ended < 0 || mounted >= started || started >= ended {
+		t.Errorf("the terminal is started at %d of the workspace's branch, want after its checkout (%d) and before "+
+			"it ends (%d)", started, mounted, ended)
+	}
+
+	body := string(raw)
+	said := strings.Index(body, `log "the checkout is mounted at $checkout_dir"`)
+	set := strings.Index(body, "\tworkspace_checkout=$checkout_dir\n")
+
+	if said < 0 || set < 0 || set < said {
+		t.Error("mount_checkout does not say where it mounted the checkout once it has")
+	}
+}

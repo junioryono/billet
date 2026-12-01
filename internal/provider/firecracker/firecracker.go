@@ -1584,6 +1584,11 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 						"organisation": spec.Workspace.Organisation,
 						"repository":   spec.Workspace.Repository,
 						"checkout-dir": checkoutDir,
+						// A WORKSPACE'S TERMINAL, always (#511): its owner reaches it through
+						// the edge, as the owner alone may. An optional key: an image older
+						// than this reads no such key and serves none, which attach answers
+						// as not offered.
+						"guest-attach": "1",
 					},
 				},
 			},

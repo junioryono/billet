@@ -151,6 +151,9 @@ type Options struct {
 	// Previews serves workspaces' previews on a domain of their own (ADR-040); nil
 	// serves none.
 	Previews *PreviewOptions
+	// Attach opens a terminal in a person's own running workspace over the edge
+	// (ADR-040); nil serves no attach, which the API answers as a route it has not.
+	Attach AttachSource
 	// Tokens, when set, is the edge's authorisation server and MCP endpoint
 	// (#517); nil serves neither.
 	Tokens *TokenOptions
@@ -176,6 +179,7 @@ type Server struct {
 	sf   singleflight.Group
 
 	previews previews
+	attaches attaches
 	// codes and devices are the authorisation server's approvals waiting to be
 	// exchanged, and inflight the token grants of requests being served.
 	codes    codeBook
@@ -222,7 +226,8 @@ func New(base context.Context, o Options) (*Server, error) {
 	return &Server{opts: o, cookies: webauth.Cookies{Secure: o.Secure}, base: base, sealKey: key,
 		live: map[string]*live{}, previews: previews{codes: map[string]*previewCode{},
 			sessions: map[string]*previewSession{}, slots: make(chan struct{}, previewStreamsAll),
-			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{}}}, nil
+			authorizing: make(chan struct{}, previewAuthorizing), inflight: map[string]int{}},
+		attaches: attaches{byOwner: map[string]int{}, slots: make(chan struct{}, attachAll)}}, nil
 }
 
 // Handler is the edge's routes, each behind the edge's headers and limits.
@@ -238,6 +243,12 @@ func (s *Server) Handler() http.Handler {
 		api.WriteBody(w, s.opts.Schema)
 	})
 	mux.Handle("/api/v1/", s.authenticated(s.opts.API, resourceAPI))
+
+	// ATTACH, AHEAD OF THE API, behind its authentication: an upgrade the API's
+	// document cannot describe, decided by the API's own rule (ADR-040).
+	if s.opts.Attach != nil {
+		mux.Handle("GET /api/v1/workspaces/{id}/attach", s.authenticated(http.HandlerFunc(s.attach), resourceAPI))
+	}
 
 	mux.Handle("GET /auth/github/start", approval(s.githubStart))
 	mux.Handle("GET /auth/github/callback", approval(s.githubCallback))

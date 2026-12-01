@@ -99,20 +99,28 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	e := cfg.Server.Edge
 	bound := steering.EdgeListener
 
-	opts, err := edgeOptions(cfg, a, steering, getenv, log)
+	opts, served, workspaces, err := edgeOptions(cfg, a, steering, getenv, log)
 	if err != nil {
 		return nil, err
 	}
 
-	var previews *edgePreviews
+	// A WORKSPACE IS REACHED ONLY OVER ITS NODE'S RELAY CHANNEL, and what reaches it is
+	// bound to the compute it runs on by one binding loop: a terminal always, wherever
+	// the node wire is served, and previews where they are configured.
+	var bindings *edgePreviews
+	if plane != nil {
+		bindings = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
+		opts.Attach = &edgeAttach{ops: served.Workspaces(), prover: workspaces.req, computes: a, plane: plane,
+			bindings: bindings, base: ctx}
+	}
+
 	if e.Previews != nil {
 		if plane == nil {
 			return nil, errors.New("server.edge.previews: no node wire is served to reach a workspace through")
 		}
 
-		previews = newEdgePreviews(a, plane, cfg.Server.Workspaces, log)
 		opts.Previews = &edge.PreviewOptions{Domain: e.Previews.Domain, Parse: e.ParsePreviewHost,
-			Origin: e.PreviewOrigin, Source: previews}
+			Origin: e.PreviewOrigin, Source: bindings}
 	}
 
 	tlsConfig, err := edgeTLS(e)
@@ -165,8 +173,8 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 	background("edge session watch", srv.Watch)
 	background("edge session sweep", srv.Sweep)
 
-	if previews != nil {
-		background("edge preview bindings", previews.Run)
+	if bindings != nil {
+		background("edge workspace bindings", bindings.Run)
 	}
 
 	log.Info("serving the edge", "listen", ln.Addr().String(), "origin", e.Origin(), "tls", tlsConfig != nil)
@@ -176,10 +184,11 @@ func serveEdge(ctx context.Context, cfg *config.Config, a *alloc.Allocator, plan
 
 // edgeOptions is the edge's options from the configuration: the served scope,
 // the session store over the ledger, the API over the allocator, the sign-in App
-// and the issuers, with every secret read from where the configuration names.
+// and the issuers, with every secret read from where the configuration names; and
+// the API and the workspaces' request side it built, which attach asks too.
 func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, getenv func(string) string,
 	log *slog.Logger,
-) (edge.Options, error) {
+) (edge.Options, *api.API, *edgeWorkspaces, error) {
 	e := cfg.Server.Edge
 	owners, repos := cfg.ServedScope()
 	githubBase := steering.EdgeGitHub
@@ -189,12 +198,12 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	// reconciler carries out (#517).
 	workspaces, err := newEdgeWorkspaces(cfg, a, steering.Workspaces)
 	if err != nil {
-		return edge.Options{}, err
+		return edge.Options{}, nil, nil, err
 	}
 
 	served, err := api.New(&edgeJobs{a: a, priors: newPriorsCache(a)}, workspaces, time.Now)
 	if err != nil {
-		return edge.Options{}, err
+		return edge.Options{}, nil, nil, err
 	}
 
 	opts := edge.Options{
@@ -213,7 +222,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 	if g := e.GitHub; g != nil {
 		secret, err := edgeSecret("server.edge.github", g.ClientSecretEnv, g.ClientSecretFile, getenv)
 		if err != nil {
-			return edge.Options{}, err
+			return edge.Options{}, nil, nil, err
 		}
 		opts.GitHub = github.NewUserAuth(g.ClientID, github.ClientSecret(secret))
 		if githubBase != "" {
@@ -232,7 +241,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 		if o.ClientID != "" {
 			secret, err := edgeSecret(where, o.ClientSecretEnv, o.ClientSecretFile, getenv)
 			if err != nil {
-				return edge.Options{}, err
+				return edge.Options{}, nil, nil, err
 			}
 			oc.Secret = oidc.Secret(secret)
 		}
@@ -241,7 +250,7 @@ func edgeOptions(cfg *config.Config, a *alloc.Allocator, steering Steering, gete
 			Grant: webauth.NewScope(o.Grant.Owners, o.Grant.Repositories)})
 	}
 
-	return opts, nil
+	return opts, served, workspaces, nil
 }
 
 // edgeSecret is a client secret from the environment variable or the file the
