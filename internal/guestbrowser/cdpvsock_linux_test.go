@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"testing"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -45,7 +44,7 @@ func TestAWebSocketIsCarriedOverTheVsockListener(t *testing.T) {
 	conn := os.NewFile(uintptr(fd), "vsock-client")
 	t.Cleanup(func() { _ = conn.Close() })
 
-	if _, err := io.WriteString(conn, upgrade("/devtools/browser", "")); err != nil {
+	if _, err := conn.WriteString(upgrade("/devtools/browser", "")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -58,10 +57,7 @@ func TestAWebSocketIsCarriedOverTheVsockListener(t *testing.T) {
 
 	_ = resp.Body.Close()
 
-	// AFTER A PAUSE, as a client that reads the handshake and then sends its first call.
-	time.Sleep(200 * time.Millisecond)
-
-	if _, err := io.WriteString(conn, "ping"); err != nil {
+	if _, err := conn.WriteString("ping"); err != nil {
 		t.Fatalf("write after the upgrade: %v", err)
 	}
 

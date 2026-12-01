@@ -129,6 +129,8 @@ func TestRealFirecrackerRunsABrowserSession(t *testing.T) {
 func runRealBrowserSession(t *testing.T, p *Provider, env realHost, snapshot string,
 	evidence provider.SnapshotEvidence,
 ) {
+	t.Helper()
+
 	session := freshLease(t)
 	name := provider.InstanceName(freshLease(t))
 

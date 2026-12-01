@@ -147,7 +147,8 @@ func unshare(fd int, owner uint32, left *int) error {
 		entries, err := f.ReadDir(256)
 
 		for _, e := range entries {
-			if *left--; *left < 0 {
+			*left--
+			if *left < 0 {
 				return errors.New("guestbrowser: Chrome's directory holds more than its bound")
 			}
 
