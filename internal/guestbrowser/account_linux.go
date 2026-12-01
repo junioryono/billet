@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
@@ -209,5 +210,26 @@ func extendedAccess(f *os.File) (bool, error) {
 		return false, nil
 	default:
 		return false, err
+	}
+}
+
+// accessList is the POSIX access list of the name at path, nil for one without, a link's
+// none: what may grant an account what its mode bits deny.
+func accessList(path string, info fs.FileInfo) ([]byte, error) {
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return nil, nil
+	}
+
+	buf := make([]byte, 4096)
+
+	n, err := unix.Lgetxattr(path, "system.posix_acl_access", buf)
+
+	switch {
+	case err == nil:
+		return buf[:n], nil
+	case errors.Is(err, unix.ENODATA), errors.Is(err, unix.ENOTSUP):
+		return nil, nil
+	default:
+		return nil, err
 	}
 }

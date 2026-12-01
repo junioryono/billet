@@ -283,14 +283,14 @@ func parseIDs(uidText, gidText string) (uint32, uint32, error) {
 
 // executable answers whether path is a regular file someone may run: false for one
 // absent, an error for one whose answer could not be read.
-func executable(path string) (bool, error) {
+func executable(path string, owner uint32) (bool, error) {
 	// THE FILE CHECKED IS THE FILE RUN: a bare name is found through PATH and a relative
 	// one from the launch's own directory, neither what is checked here.
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
 		return false, errors.New("guestbrowser: " + path + " is not an absolute, clean path")
 	}
 
-	info, err := os.Stat(path)
+	resolved, steps, err := walkPath(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -298,6 +298,25 @@ func executable(path string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+
+	// AND NO ONE BUT ROOT CAN CHANGE WHAT IT IS: every directory and link the path passes
+	// through, and the program, root's (or the engine's owner's, in tests) and written by
+	// no other account; a world-writable directory with its sticky bit may be passed, as
+	// no one may replace another's names in it. The path the launch runs then leads to
+	// this file whenever it is run.
+	for _, step := range steps {
+		st, ok := step.info.Sys().(*syscall.Stat_t)
+		if !ok || (st.Uid != 0 && st.Uid != owner) {
+			return false, errors.New("guestbrowser: " + path + " passes through a name another account owns")
+		}
+
+		if step.info.Mode()&fs.ModeSymlink == 0 && step.info.Mode().Perm()&0o022 != 0 &&
+			(!step.info.IsDir() || step.info.Mode()&fs.ModeSticky == 0) {
+			return false, errors.New("guestbrowser: " + path + " passes through a name another account may write")
+		}
+	}
+
+	info := steps[len(steps)-1].info
 
 	if !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
 		return false, nil
@@ -310,7 +329,7 @@ func executable(path string) (bool, error) {
 		return false, errors.New("guestbrowser: " + path + " is set-ID")
 	}
 
-	if _, err := unix.Getxattr(path, "security.capability", nil); !errors.Is(err, unix.ENODATA) {
+	if _, err := unix.Getxattr(resolved, "security.capability", nil); !errors.Is(err, unix.ENODATA) {
 		if err == nil {
 			return false, errors.New("guestbrowser: " + path + " carries file capabilities")
 		}
@@ -465,7 +484,7 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 		return nil, Addition{}, err
 	}
 
-	switch ok, err := executable(e.cfg.Chrome); {
+	switch ok, err := executable(e.cfg.Chrome, e.stateOwner); {
 	case err != nil:
 		e.cfg.Log.Warn("could not tell whether Chrome is installed", "error", ioClass(err))
 
@@ -475,7 +494,7 @@ func (e *Engine) admit(id Identity) (*browser, Addition, error) {
 	}
 
 	if id.Mode == ModeHeadful {
-		if ok, err := executable(e.cfg.Xvfb); err != nil || !ok {
+		if ok, err := executable(e.cfg.Xvfb, e.stateOwner); err != nil || !ok {
 			return nil, Addition{}, ErrStartFailed
 		}
 	}
@@ -992,18 +1011,6 @@ func (b *browser) changed(info targetInfo) {
 	b.hub.updatePage(info.TargetID, info.URL, info.Title)
 }
 
-// docOf is the document session's page is now, or noDoc.
-func (h *hub) docOf(session string) uint64 {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-
-	if i := slices.IndexFunc(h.pages, func(p livePage) bool { return p.session == session }); i >= 0 {
-		return h.pages[i].doc
-	}
-
-	return noDoc
-}
-
 // watchCommits makes a commit of a page's main frame a new document, whatever its
 // address, from the moment the reader reads it: input for the last document is dropped
 // from then, not from when the events loop reaches it.
@@ -1480,21 +1487,55 @@ func (e *Engine) end(ctx context.Context, b *browser) bool {
 		cancel()
 	}
 
-	if !within(b.exited, exitBound) {
+	if !chromeExited(b, exitBound) {
 		asked = false
 	}
 
-	_, err := reapChrome(b)
+	reaped, err := reapChrome(b)
 
-	return asked && err == nil
+	return asked && reaped && err == nil
 }
+
+// chromeExited waits up to d for Chrome to exit, by its watch or, once that is lost, by
+// the one wait on its own handle, which it starts then: a lost watch is never read as a
+// Chrome that went on running, so a clean exit is not taken for an unclean one.
+func chromeExited(b *browser, d time.Duration) bool {
+	deadline := time.Now().Add(d)
+
+	for {
+		if b.lost != nil && b.lost.Load() {
+			b.chromeWait.start(b.chrome, b.reap)
+
+			return within(b.chromeWait.done, max(time.Until(deadline), 0))
+		}
+
+		select {
+		case <-b.exited:
+			return true
+		default:
+		}
+
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+
+		if within(b.exited, min(left, exitPoll)) {
+			return true
+		}
+	}
+}
+
+// exitPoll is how often a wait for Chrome's exit looks again for its watch lost.
+const exitPoll = 100 * time.Millisecond
 
 // fallbackWait is a process's one wait by its own handle, for when its watch was lost:
 // started once, and from then the only answer to whether it was reaped.
 type fallbackWait struct {
-	once sync.Once
-	done chan struct{}
-	err  error
+	once   sync.Once
+	done   chan struct{}
+	err    error
+	reaped bool
 }
 
 // start begins the wait, calling after once the process is reaped and before done says so.
@@ -1505,7 +1546,10 @@ func (f *fallbackWait) start(cmd *exec.Cmd, after func()) {
 		go func() {
 			f.err = cmd.Wait()
 
-			if after != nil {
+			// REAPED ONLY ON A STATUS: a wait that failed proved nothing.
+			f.reaped = cmd.ProcessState != nil
+
+			if f.reaped && after != nil {
 				after()
 			}
 
@@ -1532,7 +1576,7 @@ func reapProcess(cmd *exec.Cmd, exited <-chan struct{}, lost *atomic.Bool, fb *f
 			return false, nil
 		}
 
-		return true, fb.err
+		return fb.reaped, fb.err
 	}
 
 	if cmd.ProcessState != nil {
@@ -1549,7 +1593,7 @@ func reapProcess(cmd *exec.Cmd, exited <-chan struct{}, lost *atomic.Bool, fb *f
 			return false, nil
 		}
 
-		return true, fb.err
+		return fb.reaped, fb.err
 	}
 
 	if !within(exited, killBound) {
@@ -1557,6 +1601,9 @@ func reapProcess(cmd *exec.Cmd, exited <-chan struct{}, lost *atomic.Bool, fb *f
 	}
 
 	err := cmd.Wait()
+	if cmd.ProcessState == nil {
+		return false, err
+	}
 
 	if after != nil {
 		after()

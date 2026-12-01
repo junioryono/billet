@@ -79,6 +79,81 @@ func trusted(dir string, owner uint32) error {
 	}
 }
 
+// pathStep is one name a path is resolved through: a directory, a link or what it ends at.
+type pathStep struct {
+	path string
+	info fs.FileInfo
+}
+
+// maxPathLinks is how many links a path may pass through, as the kernel's own bound.
+const maxPathLinks = 40
+
+// walkPath resolves path one name at a time, as the kernel does, answering where it leads
+// and every directory and link it passed on the way, / first and what it leads to last:
+// what decides whether another account could change what it leads to, and whether an
+// account may reach it. A name that is absent is fs.ErrNotExist.
+func walkPath(path string) (string, []pathStep, error) {
+	if !filepath.IsAbs(path) {
+		return "", nil, errors.New("guestbrowser: " + path + " is not an absolute path")
+	}
+
+	info, err := os.Lstat("/")
+	if err != nil {
+		return "", nil, err
+	}
+
+	steps := []pathStep{{"/", info}}
+	resolved, links := "/", 0
+	rest := strings.Split(path, "/")
+
+	for len(rest) > 0 {
+		name := rest[0]
+		rest = rest[1:]
+
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			resolved = filepath.Dir(resolved)
+
+			continue
+		}
+
+		next := filepath.Join(resolved, name)
+
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", nil, err
+		}
+
+		steps = append(steps, pathStep{next, info})
+
+		if info.Mode()&fs.ModeSymlink == 0 {
+			resolved = next
+
+			continue
+		}
+
+		links++
+		if links > maxPathLinks {
+			return "", nil, errors.New("guestbrowser: " + path + " passes through too many links")
+		}
+
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", nil, err
+		}
+
+		if filepath.IsAbs(target) {
+			resolved = "/"
+		}
+
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+
+	return resolved, steps, nil
+}
+
 // provedDir proves dir trusted, making it with mode if it is absent: the nearest of it
 // and its ancestors that exists is proved before anything is made under it.
 func provedDir(dir string, owner uint32, mode os.FileMode) error {
@@ -378,19 +453,14 @@ func linkDigest(path string, dirs []string) (string, error) {
 			return "", err
 		}
 
-		// AND WHO MAY READ IT, as for a font the walk reads itself, and reach it: every
-		// directory it is reached through, which the walk does not read.
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return "", errors.New("guestbrowser: a font link's target has no owner")
-		}
-
-		path, err := ancestry(resolved)
+		// AND WHO MAY REACH AND READ IT: every directory and link it is reached through,
+		// as the link is resolved, and the target itself, each with its access list.
+		path, err := reach(path)
 		if err != nil {
 			return "", err
 		}
 
-		return fmt.Sprintf("%s %o %d %d%s", sum, info.Mode(), st.Uid, st.Gid, path), nil
+		return sum + path, nil
 	case info.IsDir() && slices.ContainsFunc(dirs, func(d string) bool {
 		rel, err := filepath.Rel(d, resolved)
 
@@ -402,28 +472,32 @@ func linkDigest(path string, dirs []string) (string, error) {
 	}
 }
 
-// ancestry is the mode, owner and group of every directory from path's own up to /, which
-// decide whether Chrome's account may reach path.
-func ancestry(path string) (string, error) {
+// reach is the mode, owner, group and access list of every name path is resolved
+// through, / first and what it leads to last, which decide whether Chrome's account may
+// reach and read it.
+func reach(path string) (string, error) {
+	_, steps, err := walkPath(path)
+	if err != nil {
+		return "", err
+	}
+
 	var b strings.Builder
 
-	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-		info, err := os.Lstat(dir)
+	for _, step := range steps {
+		st, ok := step.info.Sys().(*syscall.Stat_t)
+		if !ok {
+			return "", errors.New("guestbrowser: a font's path has a name with no owner")
+		}
+
+		acl, err := accessList(step.path, step.info)
 		if err != nil {
 			return "", err
 		}
 
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return "", errors.New("guestbrowser: a font link's directory has no owner")
-		}
-
-		fmt.Fprintf(&b, " %o:%d:%d", info.Mode(), st.Uid, st.Gid)
-
-		if dir == filepath.Dir(dir) {
-			return b.String(), nil
-		}
+		fmt.Fprintf(&b, " %o:%d:%d:%x", step.info.Mode(), st.Uid, st.Gid, acl)
 	}
+
+	return b.String(), nil
 }
 
 func fileDigest(path string) (string, error) {

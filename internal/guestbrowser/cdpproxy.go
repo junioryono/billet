@@ -260,5 +260,21 @@ func (c *slotConn) Close() error {
 	return err
 }
 
+// Write gives up on a client that does not read within clientWriteBound: an upgraded
+// connection copies Chrome's output to its client until one end ends, and a client that
+// stopped reading would otherwise hold its slot past its browser, which Go's server
+// never closes once hijacked.
+func (c *slotConn) Write(p []byte) (int, error) {
+	if err := c.SetWriteDeadline(time.Now().Add(clientWriteBound)); err != nil {
+		return 0, err
+	}
+
+	return c.Conn.Write(p)
+}
+
+// clientWriteBound is how long one write to a client may wait for it to read. A variable for
+// its test alone.
+var clientWriteBound = 3 * cdpHeaderBound
+
 // validBrowserPath says p is a browser target's path as DevToolsActivePort names it.
 func validBrowserPath(p string) bool { return browserPath.MatchString(p) }

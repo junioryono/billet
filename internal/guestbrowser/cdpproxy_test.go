@@ -516,3 +516,43 @@ func TestARequestThatStallsInItsBodyIsEnded(t *testing.T) {
 		t.Errorf("the stalled request's connection was held: %v", err)
 	}
 }
+
+// A CLIENT THAT STOPS READING IS GIVEN UP ON: a write to it ends within the bound, so its
+// connection, and the slot it holds, end with it. Not parallel, as it shortens the bound.
+func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
+	defer func(was time.Duration) { clientWriteBound = was }(clientWriteBound)
+
+	clientWriteBound = 200 * time.Millisecond
+
+	client, guest := net.Pipe()
+	defer client.Close()
+
+	freed := make(chan struct{})
+	c := &slotConn{Conn: guest, free: func() { close(freed) }}
+
+	written := make(chan error, 1)
+
+	go func() {
+		_, err := c.Write([]byte("output nobody reads"))
+		written <- err
+	}()
+
+	select {
+	case err := <-written:
+		if !isTimeout(err) {
+			t.Errorf("a write nobody read ended with %v, want its deadline", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("a write to a client that does not read never ended")
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-freed:
+	default:
+		t.Error("the slot was not given back")
+	}
+}

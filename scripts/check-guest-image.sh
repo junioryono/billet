@@ -380,7 +380,7 @@ check_github_cli() {
 # and .. never above it, as the guest's kernel would resolve it. It fails on a link it
 # cannot read and on a chain longer than the kernel follows.
 resolve_in_image() {
-	local root=$1 rest=$2 out="" comp link hops=0
+	local root=$1 rest=$2 trace=${3:-} out="" comp link hops=0
 
 	while [ -n "$rest" ]; do
 		rest=${rest#/}
@@ -399,6 +399,11 @@ resolve_in_image() {
 			;;
 		esac
 
+		# WITH trace, EVERY NAME RESOLVED THROUGH THAT EXISTS is printed, image root
+		# included, before the answer on the last line: what could change where it leads.
+		if [ -n "$trace" ] && { [ -e "$root$out/$comp" ] || [ -L "$root$out/$comp" ]; }; then
+			printf '%s\n' "$root$out/$comp"
+		fi
 		if [ -L "$root$out/$comp" ]; then
 			hops=$((hops + 1))
 			[ "$hops" -le 40 ] || return 1
@@ -430,7 +435,8 @@ check_browser_engine() {
 	# THE OWNER OF EVERYTHING SYSTEMD RUNS AS ROOT IS ROOT, never whoever the image says
 	# owns its own root; only a test of the gate, unprivileged, names another.
 	local root=$1 owner=${2:-0} unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
-	local verdict offending link resolved suffix
+	local verdict offending link resolved suffix traced
+	local -a traversed=()
 	# EVERY NAME SYSTEMD OR UDEV PARSES AS A UNIT, A DROP-IN OR A RULE, one list for the
 	# files found and the links followed alike.
 	local -a suffixes=(service socket timer path target mount automount swap slice scope device conf rules link)
@@ -524,10 +530,12 @@ check_browser_engine() {
 	# the gate cannot judge.
 	for d in /etc/systemd /usr/local/lib/systemd /usr/lib/systemd /lib/systemd /etc/udev /usr/local/lib/udev \
 		/usr/lib/udev /lib/udev; do
-		if ! resolved=$(resolve_in_image "$root" "$d"); then
+		if ! traced=$(resolve_in_image "$root" "$d" trace); then
 			fail "could not resolve $d within the image"
 			return 0
 		fi
+		resolved=${traced##*$'\n'}
+		[ "$traced" = "$resolved" ] || while IFS= read -r link; do traversed+=("$link"); done <<<"${traced%$'\n'*}"
 		[ -d "$root$resolved" ] && [ ! -L "$root$resolved" ] && dirs+=("$root$resolved")
 	done
 
@@ -551,9 +559,13 @@ check_browser_engine() {
 		fi
 		while IFS= read -r link; do
 			[ -n "$link" ] || continue
-			if ! resolved=$(resolve_in_image "$root" "${link#"$root"}"); then
+			if ! traced=$(resolve_in_image "$root" "${link#"$root"}" trace); then
 				fail "could not resolve the link ${link#"$root"} within the image"
 				return 0
+			fi
+			resolved=${traced##*$'\n'}
+			if [ "$traced" != "$resolved" ]; then
+				while IFS= read -r d; do traversed+=("$d"); done <<<"${traced%$'\n'*}"
 			fi
 			# NO LINK LEADS TO THE ENGINE'S UNIT OR ITS DIRECTORY: one would load the unit under
 			# another name, or make a .wants of the directory it lives in.
@@ -587,6 +599,16 @@ check_browser_engine() {
 	# they lead, which is searched too.
 	if ! wanted=$(find "${dirs[@]}" ${linked[@]+"${linked[@]}"} ! -type l \( ! -uid "$owner" -o -perm -020 -o \
 		-perm -002 \) -print); then
+		fail "could not read who may change what systemd starts"
+		return 0
+	fi
+
+	# AND NOTHING A LINK IS RESOLVED THROUGH: every directory and link on the way to what it
+	# leads to, and that, whatever its name, a helper program among them. Each is judged
+	# alone, not what is under it.
+	if [ -z "$wanted" ] && [ "${#traversed[@]}" -gt 0 ] &&
+		! wanted=$(find "${traversed[@]}" -maxdepth 0 \( ! -uid "$owner" -o \( ! -type l \( -perm -020 -o \
+			-perm -002 \) \) \) -print); then
 		fail "could not read who may change what systemd starts"
 		return 0
 	fi

@@ -1822,12 +1822,25 @@ if [ "$workload_read" -eq 0 ] && [ "$workload" = workspace ]; then
 	# Chrome until the fork's hold made it unique. --no-block, because nothing here waits
 	# on it, and a workspace whose engine did not start is still a workspace; the node
 	# finds out by asking the engine.
-	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ] && guest_browser=$(fetch guest-browser 2>/dev/null) &&
-		[ "$guest_browser" = 1 ]; then
-		if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
-			log "started the browser engine"
-		else
-			log "the browser engine did not start"
+	# A READ THAT GOT NO ANSWER IS ASKED AGAIN after a fresh token, as the workload is: only
+	# an answer, or the key's absence, ends the wait, so an expired token never leaves a
+	# workspace that asked for its browser without one.
+	if [ -x "${GUEST_BILLET:-/opt/billet/bin/billet}" ]; then
+		while :; do
+			guest_browser_read=0
+			guest_browser=$(fetch guest-browser 2>/dev/null) || guest_browser_read=$?
+			if [ "$guest_browser_read" -eq 0 ] || [ "$guest_browser_read" -eq 3 ]; then
+				break
+			fi
+			remint
+			sleep 5
+		done
+		if [ "$guest_browser_read" -eq 0 ] && [ "$guest_browser" = 1 ]; then
+			if systemctl start --no-block billet-guest-browser.service 2>/dev/null; then
+				log "started the browser engine"
+			else
+				log "the browser engine did not start"
+			fi
 		fi
 	fi
 	# BILLET_GUEST_BROWSER_START_END

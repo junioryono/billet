@@ -5,6 +5,7 @@ package guestbrowser
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"runtime"
 )
@@ -17,3 +18,6 @@ func Serve(context.Context, Config) error {
 // extendedAccess reads no access list off Linux, where the engine never serves: the
 // policy check's mode bits alone are what its tests there exercise.
 func extendedAccess(*os.File) (bool, error) { return false, nil }
+
+// accessList reads no access list off Linux, where the engine never serves.
+func accessList(string, fs.FileInfo) ([]byte, error) { return nil, nil }

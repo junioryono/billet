@@ -315,6 +315,39 @@ func TestAFontLinkIsDigestedByWhatItLeadsTo(t *testing.T) {
 		t.Error("the directory a linked font is reached through was closed and the digest stayed as it was")
 	}
 
+	// AND A DIRECTORY HOLDING A LINK IT IS RESOLVED THROUGH, which the target's own
+	// ancestors do not name.
+	hop := t.TempDir()
+	if err := os.Symlink(elsewhere, filepath.Join(hop, "to")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(filepath.Join(fonts, "font.ttf")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(hop, "to", "font.ttf"), filepath.Join(fonts, "font.ttf")); err != nil {
+		t.Fatal(err)
+	}
+
+	through, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(hop, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	hidden, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if hidden == through {
+		t.Error("the directory of a link a font is reached through was closed and the digest stayed as it was")
+	}
+
 	if err := os.Symlink(elsewhere, filepath.Join(fonts, "more")); err != nil {
 		t.Fatal(err)
 	}

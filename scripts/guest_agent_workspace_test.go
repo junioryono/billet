@@ -456,7 +456,10 @@ func TestTheWorkspaceAgentStartsTheBrowserOnlyWhenAsked(t *testing.T) {
 		{name: "asked", value: "1", want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
 		{name: "not asked", want: []string{"fetch guest-browser"}},
 		{name: "asked otherwise", value: "true", want: []string{"fetch guest-browser"}},
-		{name: "a read that got no answer", value: "?", want: []string{"fetch guest-browser"}},
+		{name: "a read that got no answer, then the answer", value: "?-1", want: []string{"fetch guest-browser",
+			"remint", "fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
+		{name: "a read that got no answer, then none", value: "?-", want: []string{"fetch guest-browser",
+			"remint", "fetch guest-browser"}},
 		{name: "no billet in the guest", value: "1", noBillet: true},
 		{name: "an engine that does not start", value: "1", startFails: true,
 			want: []string{"fetch guest-browser", "systemctl start --no-block billet-guest-browser.service"}},
@@ -466,41 +469,46 @@ func TestTheWorkspaceAgentStartsTheBrowserOnlyWhenAsked(t *testing.T) {
 
 			dir := t.TempDir()
 			calls := filepath.Join(dir, "calls")
-			bin := filepath.Join(dir, "bin")
-
-			if err := os.Mkdir(bin, 0o755); err != nil {
-				t.Fatal(err)
-			}
-
-			if err := os.WriteFile(filepath.Join(bin, "systemctl"),
-				[]byte("#!/bin/bash\necho \"systemctl $*\" >>\"$CALLS\"\nexit \"$START\"\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
 
 			billet := filepath.Join(dir, "billet")
 			if !tc.noBillet {
-				if err := os.WriteFile(billet, []byte("#!/bin/sh\n"), 0o755); err != nil {
+				if err := forkSafeWriteFile(billet, []byte("#!/bin/sh\n"), 0o755); err != nil {
 					t.Fatal(err)
 				}
 			}
 
+			// systemctl IS A FUNCTION, so no program the test writes is run while others fork.
 			script := `set -euo pipefail
 log() { echo "billet-agent: $*" >&2; }
+systemctl() {
+	echo "systemctl $*" >>"$CALLS"
+	return "$START"
+}
+remint() {
+	echo remint >>"$CALLS"
+	: >"$REMINTED"
+}
+sleep() { :; }
 fetch() {
 	echo "fetch $1" >>"$CALLS"
-	case "$1:$VALUE" in
-	guest-browser:) return 3 ;;
-	guest-browser:'?') return 1 ;;
-	guest-browser:*) printf '%s' "$VALUE" ;;
-	*) return 3 ;;
+	[ "$1" = guest-browser ] || return 3
+	local value=$VALUE
+	case "$value" in
+	'?-'*)
+		# REFUSED UNTIL A FRESH TOKEN IS ASKED FOR, then what follows.
+		[ -e "$REMINTED" ] || return 1
+		value=${value#'?-'}
+		;;
 	esac
+	[ -n "$value" ] || return 3
+	printf '%s' "$value"
 }
 ` + block + `
 echo after >>"$CALLS"
 `
 
 			cmd := exec.CommandContext(t.Context(), "bash", "-c", script)
-			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls, "VALUE="+tc.value,
+			cmd.Env = append(os.Environ(), "CALLS="+calls, "VALUE="+tc.value, "REMINTED="+filepath.Join(dir, "reminted"),
 				"GUEST_BILLET="+billet, "START="+map[bool]string{false: "0", true: "1"}[tc.startFails])
 
 			if out, err := cmd.CombinedOutput(); err != nil {

@@ -4,6 +4,7 @@ package guestbrowser
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1109,12 +1110,12 @@ func TestAProgramNotNamedByAnAbsolutePathIsRefused(t *testing.T) {
 	t.Parallel()
 
 	for _, path := range []string{"sh", "bin/sh", "/bin/../bin/sh", "/bin//sh"} {
-		if ok, err := executable(path); ok || err == nil {
+		if ok, err := executable(path, 0); ok || err == nil {
 			t.Errorf("executable(%q) = %v, %v; want a refusal", path, ok, err)
 		}
 	}
 
-	if ok, err := executable("/bin/sh"); !ok || err != nil {
+	if ok, err := executable("/bin/sh", 0); !ok || err != nil {
 		t.Errorf("executable(/bin/sh) = %v, %v", ok, err)
 	}
 }
@@ -1155,5 +1156,155 @@ func TestALostWatchIsAnsweredByOneWaitOnTheProcess(t *testing.T) {
 
 	if n := after.Load(); n != 1 {
 		t.Errorf("what follows a reap was done %d times, want once", n)
+	}
+}
+
+// A FRAME CHROME WROTE BEFORE A COMMIT IS STAMPED WITH THE LAST DOCUMENT AS IT IS READ:
+// handled after the commit, it is dropped, never counted as showing the new document.
+func TestAFrameReadBeforeACommitNeverShowsTheNewDocument(t *testing.T) {
+	f := newFakeChrome(t)
+
+	b := &browser{cdp: f.conn, hub: newHub(&fakeCaller{}, quiet()), attached: map[string]string{},
+		ready: map[string]bool{}, waiting: map[string]chan string{}, info: map[string]targetInfo{}}
+	b.hub.addPage("S1", "T1", "https://a.example/", "")
+	b.watchCommits()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	go b.hub.run(ctx)
+
+	if v, _ := b.hub.join(false); v == nil {
+		t.Fatal("no viewer joined")
+	}
+
+	shown := func() bool {
+		b.hub.mu.Lock()
+		defer b.hub.mu.Unlock()
+
+		p, ok := b.hub.castingLocked()
+
+		return ok && p.shown
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		b.hub.mu.Lock()
+		casting := b.hub.casting
+		b.hub.mu.Unlock()
+
+		if casting == "S1" {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("the page was never cast")
+		}
+	}
+
+	before := b.hub.docOf("S1")
+
+	f.write(t, `{"method":"Page.screencastFrame","sessionId":"S1","params":{"data":"cGl4ZWxz","sessionId":1,"metadata":{}}}`)
+	f.write(t, `{"method":"Page.frameNavigated","sessionId":"S1","params":{"frame":{"id":"F1","url":"https://b.example/"}}}`)
+
+	var frame cdpEvent
+
+	select {
+	case frame = <-f.conn.Events():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the frame was not read")
+	}
+
+	for deadline := time.Now().Add(10 * time.Second); b.hub.docOf("S1") == before; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the commit was not taken as it was read")
+		}
+	}
+
+	if frame.Method != "Page.screencastFrame" || frame.Doc != before {
+		t.Fatalf("the frame was read as %s stamped %d, want the screencast frame stamped %d", frame.Method, frame.Doc, before)
+	}
+
+	b.hub.onFrame(ctx, frame.Session, frame.Params, frame.Doc)
+
+	if shown() {
+		t.Error("a frame read before the commit showed the new document")
+	}
+}
+
+// A PROGRAM REACHED THROUGH A DIRECTORY ANOTHER ACCOUNT MAY WRITE IS REFUSED: whoever may
+// write it could put another file there between the check and the run.
+func TestAProgramAnotherAccountCouldReplaceIsRefused(t *testing.T) {
+	t.Parallel()
+
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	open := filepath.Join(dir, "open")
+	if err := os.Mkdir(open, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	program := filepath.Join(open, "chrome")
+	if err := os.WriteFile(program, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := uint32(os.Getuid())
+
+	if ok, err := executable(program, owner); !ok || err != nil {
+		t.Fatalf("a program only its owner may change: %v, %v", ok, err)
+	}
+
+	if err := os.Chmod(open, 0o777); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := executable(program, owner); ok || err == nil {
+		t.Error("a program in a directory any account may write was taken")
+	}
+
+	// AND THROUGH A LINK, the directory it leads through judged as well.
+	link := filepath.Join(dir, "linked")
+	if err := os.Symlink(program, link); err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := executable(link, owner); ok || err == nil {
+		t.Error("a program reached by a link through a directory any account may write was taken")
+	}
+}
+
+// A CLEAN EXIT WHOSE WATCH WAS LOST IS STILL A CLEAN EXIT: the wait on Chrome's own handle
+// answers it, not the watch's silence.
+func TestACleanExitWhoseWatchWasLostIsClean(t *testing.T) {
+	t.Parallel()
+
+	cmd := exec.CommandContext(t.Context(), "true")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	lost := new(atomic.Bool)
+	lost.Store(true)
+
+	b := &browser{chrome: cmd, exited: make(chan struct{}), lost: lost, reaped: make(chan struct{})}
+
+	if !chromeExited(b, 10*time.Second) {
+		t.Fatal("a Chrome that exited, its watch lost, was taken for one still running")
+	}
+
+	reaped, err := reapChrome(b)
+	if !reaped || err != nil {
+		t.Errorf("reapChrome = %v, %v; want reaped with its clean status", reaped, err)
+	}
+
+	select {
+	case <-b.reaped:
+	default:
+		t.Error("the launch was not told its Chrome was reaped")
 	}
 }
