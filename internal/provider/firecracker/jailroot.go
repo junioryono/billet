@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/regularfile"
 )
 
 // JailsUnder counts deployment owner's microVM jails under a chroot base, in every
@@ -48,7 +49,16 @@ func JailsUnder(base, owner string) (int, error) {
 				continue
 			}
 
-			got, err := ownerOf(jail{base: base, execName: dir, id: j.Name()})
+			// THE OWNER'S MARKER, read as ownerOf reads it but never through a symlink: a
+			// base an earlier process ran under is read here only from the record.
+			raw, err := regularfile.ReadFile(filepath.Join(base, dir, j.Name(), "billet-owner"), 4096,
+				regularfile.Options{NoFollow: true})
+			if err != nil {
+				return 0, fmt.Errorf("firecracker: read which deployment owns %s: %w",
+					filepath.Join(base, dir, j.Name()), err)
+			}
+
+			got, err := parseOwnerRecord(raw)
 			if err != nil {
 				return 0, fmt.Errorf("firecracker: read which deployment owns %s: %w",
 					filepath.Join(base, dir, j.Name()), err)

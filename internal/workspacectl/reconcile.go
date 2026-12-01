@@ -262,7 +262,7 @@ func (c *Controller) storeNode(ctx context.Context, store string, runs bool) (st
 // nodeOnOtherStore says whether node, placeable now, registers a store other than
 // store; false with ok false when it is not placeable, which the discard's own check
 // answers for.
-func (c *Controller) nodeOnOtherStore(ctx context.Context, node, store string) (moved, ok bool) {
+func (c *Controller) nodeOnOtherStore(ctx context.Context, node, store string) (bool, bool) {
 	if node == "" || store == "" {
 		return false, false
 	}
