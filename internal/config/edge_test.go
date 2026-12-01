@@ -476,7 +476,10 @@ func TestEdgeApplicationsQuotasAreBounded(t *testing.T) {
 	}
 
 	cfg, err = Load(writeConfig(t, edgeYAML(goodEdge+"applications: {}\n")))
-	if err != nil || cfg.Server.Edge.Applications.EffectiveDefaults() != DefaultApplicationQuotas ||
+	if err != nil || cfg.Server.Edge.Applications == nil {
+		t.Fatalf("an empty applications block read as %+v, %v; want one that turns keys on", cfg.Server.Edge.Applications, err)
+	}
+	if cfg.Server.Edge.Applications.EffectiveDefaults() != DefaultApplicationQuotas ||
 		cfg.Server.Edge.Applications.EffectiveCeilings() != DefaultApplicationCeilings {
 		t.Fatalf("an empty applications block: %+v, %v", cfg.Server.Edge.Applications, err)
 	}

@@ -622,10 +622,19 @@ func TestBilletsCredentialsNeverReachAGuest(t *testing.T) {
 			[]string{"Bearer app-token-123, Bearer " + issuerToken}, false},
 		"the application's own, naming bak_ inside a word": {[]string{"Bearer mybak_abcdef"}, true},
 		"an application's key as a Basic password": {
-			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte("app:bak_abcdef"))}, false},
+			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte("app:bak_"+strings.Repeat("Q", 43)))}, false},
 		"an application's key as a Basic user": {
-			[]string{"basic " + base64.StdEncoding.EncodeToString([]byte("bak_abcdef:x"))}, false},
-		"a Digest username beginning bak_":               {[]string{`Digest username="bak_admin", realm="app", nonce="n"`}, true},
+			[]string{"basic " + base64.StdEncoding.EncodeToString([]byte("bak_"+strings.Repeat("Q", 43)+":x"))}, false},
+		"a Digest username beginning bak_": {[]string{`Digest username="bak_admin", realm="app", nonce="n"`}, true},
+		"an application's key in an unpadded Basic": {[]string{"Basic " +
+			base64.RawURLEncoding.EncodeToString([]byte("a:bak_"+strings.Repeat("A", 43)))}, false},
+		"a trusted issuer's token as a Basic user": {
+			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte(issuerToken+":x-oauth-basic"))}, false},
+		"a whole key after a semicolon":             {[]string{"Custom a;bak_" + strings.Repeat("A", 43)}, false},
+		"a whole key after a token's own character": {[]string{`Digest realm="x/abak_` + strings.Repeat("A", 43) + `"`}, false},
+		"a Basic user the application named bak_admin": {
+			[]string{"Basic " + base64.StdEncoding.EncodeToString([]byte("bak_admin:secret"))}, true},
+		"a trusted issuer's token folded before a space": {[]string{"Bearer app-token-123, " + issuerToken + " , Basic eA=="}, false},
 		"a whole key as a quoted parameter":              {[]string{`Digest username="bak_` + strings.Repeat("A", 43) + `"`}, false},
 		"a trusted issuer's token under another scheme":  {[]string{"DPoP " + issuerToken}, false},
 		"a trusted issuer's token folded with no scheme": {[]string{"Bearer app-token-123, " + issuerToken}, false},

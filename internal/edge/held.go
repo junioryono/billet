@@ -203,7 +203,9 @@ func (s *Server) tick(ctx context.Context, src heldSource, p *heldPhase, now tim
 	// never run. A pass with no reconciliation due gives the look all of it.
 	// DUE BY THE CLOCK NOW, after whatever this phase spent before it, and counting
 	// what is left of the phase: one that falls due before the phase ends has its
-	// time kept too.
+	// time kept too. So a held id's row is read every twenty to thirty seconds (the
+	// interval less what is left of a phase), which bounds an end the look missed
+	// by the interval itself and costs one read of a few rows.
 	due := p.pass.underway() || s.opts.Now().Add(2*halfLeft(ctx)).Sub(p.reconciled) >= reconcileEvery
 	look, endLook := ctx, context.CancelFunc(func() {})
 	if due {

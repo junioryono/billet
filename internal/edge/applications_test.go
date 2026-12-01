@@ -228,14 +228,15 @@ func TestAnApplicationsKeyIsRefusedUnlessItStands(t *testing.T) {
 		status int
 		words  string
 	}{
-		"an unknown key":      {key: otherKey, status: http.StatusUnauthorized, words: "not one this control plane holds"},
-		"a revoked key":       {edit: func(k *ApplicationKey) { k.RevokedAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "revoked"},
-		"a removed app":       {edit: func(k *ApplicationKey) { k.ApplicationRemovedAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "revoked"},
-		"an expired key":      {edit: func(k *ApplicationKey) { k.ExpiresAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "ask the operator for another"},
-		"an unknown scope":    {edit: func(k *ApplicationKey) { k.Scopes = []string{"browser:everything"} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
-		"no scope at all":     {edit: func(k *ApplicationKey) { k.Scopes = nil }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
-		"no time it was made": {edit: func(k *ApplicationKey) { k.CreatedAt = time.Time{} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
-		"a ledger that fails": {fail: true, status: http.StatusServiceUnavailable, words: "could not be checked"},
+		"an unknown key":           {key: otherKey, status: http.StatusUnauthorized, words: "not one this control plane holds"},
+		"a revoked key":            {edit: func(k *ApplicationKey) { k.RevokedAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "revoked"},
+		"a removed app":            {edit: func(k *ApplicationKey) { k.ApplicationRemovedAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "revoked"},
+		"an expired key":           {edit: func(k *ApplicationKey) { k.ExpiresAt = time.Unix(1, 0) }, status: http.StatusUnauthorized, words: "ask the operator for another"},
+		"an unknown scope":         {edit: func(k *ApplicationKey) { k.Scopes = []string{"browser:everything"} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
+		"two scopes joined in one": {edit: func(k *ApplicationKey) { k.Scopes = []string{"browser:contexts,events:read"} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
+		"no scope at all":          {edit: func(k *ApplicationKey) { k.Scopes = nil }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
+		"no time it was made":      {edit: func(k *ApplicationKey) { k.CreatedAt = time.Time{} }, status: http.StatusUnauthorized, words: "not one this control plane holds"},
+		"a ledger that fails":      {fail: true, status: http.StatusServiceUnavailable, words: "could not be checked"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

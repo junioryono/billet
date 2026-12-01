@@ -591,6 +591,23 @@ func TestAKeysScopesAreReadStrictly(t *testing.T) {
 	}
 }
 
+// A KEY'S STORED SCOPES ARE READ AS THEY ARE KEPT, each element one scope exactly:
+// two joined in one element grant neither.
+func TestStoredScopesAreReadElementByElement(t *testing.T) {
+	t.Parallel()
+
+	if got, ok := StoredApplicationScopes([]string{ScopeEventsRead, ScopeBrowserSessions}); !ok ||
+		strings.Join(got, " ") != "browser:sessions events:read" {
+		t.Errorf("two stored scopes read as %v, %v", got, ok)
+	}
+	for _, bad := range [][]string{nil, {}, {"browser:contexts,events:read"}, {"browser:contexts events:read"},
+		{ScopeEventsRead, ScopeEventsRead}, {"workspaces"}, {""}} {
+		if got, ok := StoredApplicationScopes(bad); ok {
+			t.Errorf("stored %q read as %v", bad, got)
+		}
+	}
+}
+
 // A KEY IS LISTED BY ITS PREFIX AND ITS FIRST CHARACTERS, never more, and a
 // secret that is no key is listed as nothing.
 func TestAKeyIsListedByItsPrefix(t *testing.T) {

@@ -58,7 +58,7 @@ func runApplications(ctx context.Context, env cli.Env, args []string, resolve ow
 	// is refused before any parser can quote it back or a label keep it: a key goes
 	// to `keys revoke --stdin`, and nowhere else on the command line.
 	for _, arg := range args {
-		if holdsWholeKey(arg) {
+		if holdsWholeKey(arg) || isBareKey(arg) {
 			return errors.New("billet applications: an argument holds a whole application key, which is never " +
 				"given as an argument; name a key by its id or its listed prefix, or pipe it to `keys revoke --stdin`")
 		}
@@ -751,6 +751,21 @@ func holdsWholeKey(arg string) bool {
 
 	return run >= wholeKeyChars || holdsWholeKey(arg[i+len(webauth.ApplicationKeyPrefix):])
 }
+
+// isBareKey says an argument, or a flag's value after its equals sign, is a key
+// pasted without its prefix: exactly a key's 43 characters and nothing else. A
+// parser or a config read that failed on it would quote it whole.
+func isBareKey(arg string) bool {
+	if _, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(arg, "-") {
+		arg = value
+	}
+
+	return len(arg) == bareKeyChars && strings.IndexFunc(arg, func(c rune) bool { return !isKeyChar(c) }) < 0
+}
+
+// bareKeyChars is how many characters follow a key's prefix: 256 bits in
+// base64url.
+const bareKeyChars = 43
 
 // isKeyChar says c is one of the base64url characters a key is written in.
 func isKeyChar(c rune) bool {

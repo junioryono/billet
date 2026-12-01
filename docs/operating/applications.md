@@ -81,4 +81,4 @@ $ billet applications remove backend
 Removed application "backend" and revoked its 2 keys not yet revoked. Each is refused on its next request, and the edge ends what it was running.
 ```
 
-A removal is for good. The application's record stays, with when and by whom, and its name may be used again. `billet applications show backend` lists its keys and what was done to it (registered, its quotas changed, keys made and revoked, removed), never a key and never what a key was used for.
+A removal is for good. The application's record stays, with when and by whom, and its name may be used again. `billet applications show <id>` (by its id: a removed application's name no longer names it, and may name a new one) lists its keys and what was done to it (registered, its quotas changed, keys made and revoked, removed), never a key and never what a key was used for.

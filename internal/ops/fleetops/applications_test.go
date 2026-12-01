@@ -234,6 +234,8 @@ func TestARevokeQuotesNothingItCannotPlace(t *testing.T) {
 		{"keys", "revoke", bare},
 		{"keys", "revoke", "0123abcd", bare[1:]},
 		{"keys", "revoke", "--stdin", bare[1:]},
+		{"keys", "revoke", "--stdin", "--config", bare},
+		{"keys", "revoke", "--stdin", "--config=" + bare},
 		{"keys", "revoke", "bak_ab\ncdefg"},
 		{"keys", "revoke", "bak_ab\x1b[0mfg"},
 	} {

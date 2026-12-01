@@ -1065,9 +1065,9 @@ func (s *Server) rewritePreview(pr *httputil.ProxyRequest) {
 // happens to begin with a prefix (a Digest username of bak_admin) is forwarded.
 const mintedTokenChars = 43
 
-// holdsBilletToken says v holds a whole billet token anywhere: after a space, a
-// tab, a comma, an equals sign, a quote or a colon, as a parameter or a folded
-// field would carry one.
+// holdsBilletToken says v holds a whole billet token anywhere, at its whole length
+// and whatever precedes it, as a parameter, a Basic credential or a folded field
+// would carry one.
 func holdsBilletToken(v string) bool {
 	for _, prefix := range billetTokenPrefixes {
 		for i := 0; ; {
@@ -1076,8 +1076,9 @@ func holdsBilletToken(v string) bool {
 				break
 			}
 			at += i
-			if (at == 0 || strings.ContainsRune(" \t,=\"':", rune(v[at-1]))) &&
-				tokenRun(v[at+len(prefix):]) >= mintedTokenChars {
+			// ANY OCCURRENCE AT ITS WHOLE LENGTH, whatever precedes it: a guest handed
+			// "x" and a key need only drop the "x".
+			if tokenRun(v[at+len(prefix):]) >= mintedTokenChars {
 				return true
 			}
 			i = at + 1
@@ -1098,6 +1099,20 @@ func tokenRun(s string) int {
 	}
 
 	return n
+}
+
+// decodeBasic is a Basic credential's user and password as it encodes them, read in
+// any of base64's alphabets, padded or not: a client that writes it unpadded or
+// URL-safe still sends what it encodes.
+func decodeBasic(credential string) (string, bool) {
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding,
+		base64.RawURLEncoding} {
+		if decoded, err := enc.DecodeString(credential); err == nil {
+			return string(decoded), true
+		}
+	}
+
+	return "", false
 }
 
 // startsBilletToken says a credential begins with one of billet's prefixes.
@@ -1127,7 +1142,7 @@ func (s *Server) billetCredential(values []string) bool {
 	}
 
 	for _, v := range parts {
-		v = strings.TrimLeft(v, " \t")
+		v = strings.Trim(v, " \t")
 
 		// THE SCHEME ENDS AT THE FIRST SPACE OR TAB; a value with none is a credential alone.
 		scheme, credential := "", v
@@ -1142,16 +1157,17 @@ func (s *Server) billetCredential(values []string) bool {
 			return true
 		}
 
-		// A BASIC CREDENTIAL IS READ AS WHAT IT ENCODES: a key given as its password is
-		// still the key.
+		// A BASIC CREDENTIAL IS READ AS WHAT IT ENCODES: a key given as its user or its
+		// password is still the key, held to the whole-length rule a parameter is, so an
+		// account the application named bak_admin is its own.
 		if strings.EqualFold(scheme, "Basic") {
-			decoded, err := base64.StdEncoding.DecodeString(credential)
-			if err != nil {
+			decoded, ok := decodeBasic(credential)
+			if !ok {
 				continue
 			}
-			user, password, _ := strings.Cut(string(decoded), ":")
-			if startsBilletToken(user) || startsBilletToken(password) || holdsBilletToken(string(decoded)) ||
-				s.trustedIssuerToken(password) {
+			user, password, _ := strings.Cut(decoded, ":")
+			if holdsBilletToken(decoded) ||
+				s.trustedIssuerToken(user) || s.trustedIssuerToken(password) {
 				return true
 			}
 		}

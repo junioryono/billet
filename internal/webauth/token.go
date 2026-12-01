@@ -173,6 +173,29 @@ func ParseApplicationScopes(text string) ([]string, error) {
 	return out, nil
 }
 
+// StoredApplicationScopes reads scopes as the ledger keeps them, each element one
+// scope ApplicationScopes names exactly, none twice, at least one: never parsed
+// again as text, so an element that is two scopes joined grants neither. It answers
+// them sorted.
+func StoredApplicationScopes(scopes []string) ([]string, bool) {
+	known := ApplicationScopes()
+	seen := map[string]bool{}
+	for _, s := range scopes {
+		if !slices.Contains(known, s) || seen[s] {
+			return nil, false
+		}
+		seen[s] = true
+	}
+	if len(seen) == 0 {
+		return nil, false
+	}
+
+	out := slices.Clone(scopes)
+	slices.Sort(out)
+
+	return out, true
+}
+
 // keyDisplayChars is how much of a key's random part its listed prefix shows: 48
 // of its 256 bits, enough to tell one key from another and to match a leaked key
 // to its row, and the other 208 still out of reach.

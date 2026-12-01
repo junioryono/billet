@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/junioryono/billet/internal/api"
@@ -110,8 +109,8 @@ func (s *Server) applicationBearer(ctx context.Context, raw string) (*webauth.Gr
 
 	// THE SCOPES ARE READ AGAIN HERE, not taken from the row on trust: a scope this
 	// billet does not know grants nothing, and a row carrying one is no key it made.
-	scopes, err := webauth.ParseApplicationScopes(strings.Join(k.Scopes, " "))
-	if err != nil {
+	scopes, ok := webauth.StoredApplicationScopes(k.Scopes)
+	if !ok {
 		s.opts.Log.Warn("an application key carries scopes this control plane does not grant", "key", k.ID)
 
 		return nil, nil, refuseApplicationKey
