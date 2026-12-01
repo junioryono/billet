@@ -827,6 +827,22 @@ func TestRealChromeServesCDPAndALiveView(t *testing.T) {
 
 	next := shownDoc.Load()
 
+	// THE NEW DOCUMENT'S FIELD HAS ITS FOCUS before anything is typed: a frame of it can
+	// come before autofocus is applied, and text inserted then lands nowhere.
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		var focused bool
+
+		r.eval(t, session, `document.activeElement && document.activeElement.id === 'f'`, &focused)
+
+		if focused {
+			break
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatal("the new document's field never took the focus")
+		}
+	}
+
 	for _, ev := range []map[string]any{{"page": page, "doc": doc, "text": "for-the-last-document"},
 		{"page": page, "doc": next, "text": "fresh"}} {
 		if err := writeLiveFrame(input, kindText, mustMarshal(t, ev)); err != nil {
