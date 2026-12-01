@@ -15,6 +15,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"log/slog"
 )
 
@@ -56,6 +57,14 @@ func (s Secret) GoString() string { return redacted }
 // LogValue is slog's.
 func (s Secret) LogValue() slog.Value { return slog.StringValue(redacted) }
 
+// Format renders a Secret [redacted] under every verb: fmt's diagnostic for a verb
+// that does not fit would otherwise print the string.
+func (s Secret) Format(f fmt.State, _ rune) {
+	if _, err := io.WriteString(f, redacted); err != nil {
+		return
+	}
+}
+
 // MarshalText is what encoding/json and every text encoder write.
 func (s Secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }
 
@@ -87,6 +96,30 @@ func NewSessionID() (string, error) {
 	}
 
 	return hex.EncodeToString(buf), nil
+}
+
+// The prefixes a billet-minted token carries, so the edge tells its own tokens
+// from an issuer's JWT without parsing either, and a token pasted somewhere it
+// should not be says what it is (#517).
+const (
+	AccessTokenPrefix  = "bat_"
+	RefreshTokenPrefix = "brt_"
+	DeviceCodePrefix   = "bdc_"
+	CodePrefix         = "bac_"
+)
+
+// ScopeWorkspaces is the one scope a billet-minted token is approved for: acting
+// on its person's own workspaces.
+const ScopeWorkspaces = "workspaces"
+
+// NewToken draws a fresh token with prefix, 256 bits after it.
+func NewToken(prefix string) (Secret, error) {
+	s, err := NewSecret()
+	if err != nil {
+		return "", err
+	}
+
+	return Secret(prefix + string(s)), nil
 }
 
 // Challenge is a PKCE verifier's S256 challenge.

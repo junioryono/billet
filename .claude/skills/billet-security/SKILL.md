@@ -74,6 +74,11 @@ Each invariant below is one line here and stated in full, with the incident or m
 - **An issuer is three answers, its keys expire, and nothing holds a lock across a request to it.**
 - **Every credential renders `[redacted]`.**
 - **A shared read recovers its own panic, and backs off from it.**
+- **The edge's own tokens are hashes, act for a GitHub person by id, and are bound to one resource (#517, ADR-041).**
+- **A registration writes nothing, and consent is bound to its session and its exact request; nothing is redirected before the person decides, and the approval pages send their origin.**
+- **The device grant is the command line's alone, behind a confirmation naming what asked.**
+- **MCP takes only a token minted for it, and the SDK decides nothing.**
+- **In-flight token grants are held apart from sessions.**
 
 ### Root-owned evidence: [references/host-evidence.md](references/host-evidence.md)
 
