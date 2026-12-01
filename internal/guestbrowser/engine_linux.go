@@ -219,16 +219,6 @@ func within(ch <-chan struct{}, d time.Duration) bool {
 	}
 }
 
-// killGroup signals cmd's process group, which is its pid while it is unreaped, unless
-// its watch was lost.
-func killGroup(cmd *exec.Cmd, lost *atomic.Bool, sig syscall.Signal) {
-	if lost.Load() {
-		return
-	}
-
-	_ = syscall.Kill(-cmd.Process.Pid, sig) //nolint:errcheck // a group already gone
-}
-
 // ioClass names what kind of failure err was, for a log line that must not carry a
 // profile's path: an IndexedDB directory is named for the site that made it.
 func ioClass(err error) string {
@@ -1022,7 +1012,11 @@ func (b *browser) observe(exited, watchLost <-chan struct{}) {
 		close(b.exited)
 	case <-watchLost:
 		<-b.chromeWait.start(b.chrome, b.reap)
-		close(b.exited)
+
+		// TOLD ONLY ON A STATUS: a wait that failed proved no exit.
+		if reaped, _ := b.chromeWait.result(); reaped { //nolint:errcheck // only whether it was reaped is told
+			close(b.exited)
+		}
 	case <-b.reaped:
 	}
 }
@@ -1586,6 +1580,39 @@ func (f *fallbackWait) start(cmd *exec.Cmd, after func()) <-chan struct{} {
 	return done
 }
 
+// signalGroup sends sig to cmd's process group, which is its pid while its leader is
+// unreaped, but only while no wait on its handle has begun and its watch was not lost:
+// UNDER THE LOCK THAT WAIT BEGINS UNDER, so no wait reaps the leader, and frees its
+// group's id for reuse, between the decision and the signal. It answers whether cmd was
+// reaped already, or whether the wait on its handle has begun instead.
+func (f *fallbackWait) signalGroup(cmd *exec.Cmd, lost *atomic.Bool, sig syscall.Signal) groupSignal {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	switch {
+	case f.done != nil:
+		return groupHanded
+	case cmd.ProcessState != nil:
+		return groupReaped
+	case lost != nil && lost.Load():
+		return groupUnsignalled
+	}
+
+	_ = syscall.Kill(-cmd.Process.Pid, sig) //nolint:errcheck // a group already gone
+
+	return groupSignalled
+}
+
+// groupSignal is what signalGroup found.
+type groupSignal int
+
+const (
+	groupSignalled groupSignal = iota
+	groupUnsignalled
+	groupReaped
+	groupHanded
+)
+
 // started is the wait's channel, nil before it began.
 func (f *fallbackWait) started() <-chan struct{} {
 	f.mu.Lock()
@@ -1616,15 +1643,14 @@ func reapProcess(cmd *exec.Cmd, exited <-chan struct{}, lost *atomic.Bool, fb *f
 		return true, nil
 	}
 
-	if done := fb.started(); done != nil {
-		return joinFallback(cmd, done, fb)
-	}
-
-	if cmd.ProcessState != nil {
+	switch fb.signalGroup(cmd, lost, syscall.SIGKILL) {
+	case groupHanded:
+		return joinFallback(cmd, fb.started(), fb)
+	case groupReaped:
 		return true, nil
+	case groupSignalled, groupUnsignalled:
 	}
 
-	killGroup(cmd, lost, syscall.SIGKILL)
 	_ = cmd.Process.Kill() //nolint:errcheck // a process already gone
 
 	if lost != nil && lost.Load() {
@@ -1686,7 +1712,7 @@ func reapDisplay(b *browser) bool {
 			b.xvfbExited, b.xvfbLost, _ = child(b.xvfb)
 		}
 
-		killGroup(b.xvfb, b.xvfbLost, syscall.SIGTERM)
+		b.xvfbWait.signalGroup(b.xvfb, b.xvfbLost, syscall.SIGTERM)
 
 		if within(b.xvfbExited, xvfbExitBound) {
 			// REAPED ONLY ON A STATUS, as everywhere: a wait that failed leaves the

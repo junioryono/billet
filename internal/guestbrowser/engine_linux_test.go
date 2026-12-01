@@ -4,6 +4,7 @@ package guestbrowser
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -1160,7 +1161,8 @@ func TestAFrameReadBeforeACommitNeverShowsTheNewDocument(t *testing.T) {
 
 	go b.hub.run(ctx)
 
-	if v, _ := b.hub.join(false); v == nil {
+	v, _ := b.hub.join(false)
+	if v == nil {
 		t.Fatal("no viewer joined")
 	}
 
@@ -1200,16 +1202,27 @@ func TestAFrameReadBeforeACommitNeverShowsTheNewDocument(t *testing.T) {
 
 	go NewEngine(Config{}).events(ctx, b)
 
-	waitUntil("the frame read before the commit was never acknowledged", func() bool {
-		return len(caller.of("Page.screencastFrameAck")) >= 1
+	// THE LOOP HANDLES ONE EVENT AT A TIME: a frame for no page, written after, is
+	// acknowledged only once the stale frame has been judged in full.
+	f.write(t, `{"method":"Page.screencastFrame","sessionId":"S9","params":{"data":"bm9uZQ==","sessionId":9,"metadata":{}}}`)
+	waitUntil("the frame written after was never acknowledged", func() bool {
+		return slices.Contains(caller.of("Page.screencastFrameAck"), "S9")
 	})
 
 	if shown() {
 		t.Fatal("a frame read before the commit showed the new document")
 	}
 
-	f.write(t, fmt.Sprintf(frame, 2))
+	if _, ok := frameOf(v); ok {
+		t.Fatal("a frame read before the commit was sent to a viewer")
+	}
+
+	f.write(t, `{"method":"Page.screencastFrame","sessionId":"S1","params":{"data":"ZnJlc2g=","sessionId":2,"metadata":{}}}`)
 	waitUntil("a frame of the new document did not show it", shown)
+
+	if got, ok := frameOf(v); !ok || !bytes.Contains(got, []byte("fresh")) {
+		t.Errorf("the viewer was sent %q, want the new document's frame", got)
+	}
 }
 
 // A PROGRAM REACHED THROUGH A DIRECTORY ANOTHER ACCOUNT MAY WRITE IS REFUSED: whoever may
@@ -1408,13 +1421,39 @@ func TestAFontsAccessListIsPartOfTheDigest(t *testing.T) {
 
 	grantRead(t, font, browserAccountID)
 
-	after, err := FontDigest([]string{fonts})
+	info, err := os.Stat(font)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if before == after {
+	one, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if before == one {
 		t.Error("an access list on a font left the digest as it was")
+	}
+
+	// THE SAME MASK, SO THE SAME MODE, FOR ANOTHER ACCOUNT: only the list itself differs.
+	grantRead(t, font, browserAccountID+1)
+
+	again, err := os.Stat(font)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if again.Mode() != info.Mode() {
+		t.Fatalf("the mode moved from %v to %v; the case needs it held", info.Mode(), again.Mode())
+	}
+
+	other, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if other == one {
+		t.Error("an access list granting another account left the digest as it was")
 	}
 }
 

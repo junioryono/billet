@@ -517,14 +517,16 @@ func TestARequestThatStallsInItsBodyIsEnded(t *testing.T) {
 	}
 }
 
-// A CLIENT THAT STOPS READING IS GIVEN UP ON: behind a real upgrade through serveCDP,
-// with Chrome's side writing without end, the proxy's write to it ends within the bound
-// and the proxy closes the connection itself, which is what gives its slot back. Not
-// parallel, as it shortens the bound.
+// A CLIENT THAT STOPS READING IS GIVEN UP ON, AND ITS SLOT GIVEN BACK: behind a real
+// upgrade through serveCDP, with Chrome's side writing without end, the proxy's write to
+// it ends within the bound and the proxy closes the connection itself. With the proxy
+// holding one connection, the stalled client's, another is admitted only once that slot
+// is back, while the stalled client never closes its end. Not parallel, as it shortens
+// the bound and the limit.
 func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
-	defer func(was time.Duration) { clientWriteBound = was }(clientWriteBound)
+	defer func(was time.Duration, limit int) { clientWriteBound, cdpConnLimit = was, limit }(clientWriteBound, cdpConnLimit)
 
-	clientWriteBound = 300 * time.Millisecond
+	clientWriteBound, cdpConnLimit = 300*time.Millisecond, 1
 
 	flood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		conn, rw, err := http.NewResponseController(w).Hijack()
@@ -576,20 +578,41 @@ func TestAClientThatStopsReadingIsGivenUpOn(t *testing.T) {
 		<-served
 	}()
 
-	code, br, conn := request(t, l.Addr().String(), upgrade("/devtools/browser", ""))
+	code, _, conn := request(t, l.Addr().String(), upgrade("/devtools/browser", ""))
 	if code != http.StatusSwitchingProtocols {
 		t.Fatalf("the upgrade was answered %d", code)
 	}
 
-	// THE CLIENT READS NOTHING for well past the bound, then drains what was buffered: the
-	// proxy must have ended the connection, so the drain ends.
-	time.Sleep(10 * clientWriteBound)
+	// THE STALLED CLIENT HOLDS ITS END OPEN, reading nothing, to the test's end.
+	defer conn.Close()
 
-	if err := conn.SetReadDeadline(time.Now().Add(20 * time.Second)); err != nil {
-		t.Fatal(err)
+	// ANOTHER IS ADMITTED ONLY ONCE THE ONE SLOT IS BACK: until then each is closed at
+	// accept, unanswered.
+	admitted := false
+
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		other, err := (&net.Dialer{}).DialContext(t.Context(), l.Addr().Network(), l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_ = other.SetDeadline(time.Now().Add(5 * time.Second)) //nolint:errcheck // judged by the answer read
+
+		if _, err := io.WriteString(other, "GET /json/version HTTP/1.1\r\nHost: x\r\n\r\n"); err == nil {
+			if resp, err := http.ReadResponse(bufio.NewReader(other), nil); err == nil {
+				_ = resp.Body.Close()
+				admitted = true
+			}
+		}
+
+		_ = other.Close()
+
+		if admitted {
+			break
+		}
 	}
 
-	if _, err := io.Copy(io.Discard, br); err != nil {
-		t.Errorf("the stalled client's connection was never ended by the proxy: %v", err)
+	if !admitted {
+		t.Error("the stalled client's slot was never given back: no other connection was admitted")
 	}
 }

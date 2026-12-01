@@ -143,6 +143,10 @@ func cdpHandler(src devtools) http.Handler {
 	})
 }
 
+// cdpConnLimit is how many connections the proxy holds at once: maxCDPConns, but in the
+// test that needs every slot held. A variable for its test alone.
+var cdpConnLimit = maxCDPConns
+
 // cdpRequestBound is how long a request may take to arrive, from its first byte to its
 // handler's hijack: longer than the dial and Chrome's answer it waits on, or a
 // slow Chrome would cancel an upgrade. A variable for its test alone.
@@ -179,7 +183,7 @@ func serveCDP(ctx context.Context, l net.Listener, src devtools, _ *slog.Logger)
 	stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stop()
 
-	err := srv.Serve(&limitListener{Listener: l, slots: make(chan struct{}, maxCDPConns)})
+	err := srv.Serve(&limitListener{Listener: l, slots: make(chan struct{}, cdpConnLimit)})
 	if errors.Is(err, http.ErrServerClosed) || ctx.Err() != nil {
 		return nil
 	}

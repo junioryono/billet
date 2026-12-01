@@ -4,8 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -44,6 +46,7 @@ type browserRoot struct {
 	asRoot  bool                   // the gate expects root to own the image, as in production
 	modes   map[string]os.FileMode // directories, from the root, given a mode of their own
 	files   map[string]string      // other files, by their path from the root
+	null    bool                   // a /dev/null as the gate makes it, mode 0666: root's alone to make
 }
 
 // runBrowserCheck runs check_browser_engine, as the gate carries it, against r, and
@@ -154,6 +157,22 @@ func runBrowserCheck(t *testing.T, r browserRoot) (bool, string) {
 	path := filepath.Join(t.TempDir(), "gate.sh")
 	if err := forkSafeWriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
+	}
+
+	if r.null {
+		dev := filepath.Join(root, "dev")
+		if err := os.MkdirAll(dev, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// THE GATE'S OWN: a character device 1:3 every account may write.
+		if err := syscall.Mknod(filepath.Join(dev, "null"), syscall.S_IFCHR|0o666, 1<<8|3); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := os.Chmod(filepath.Join(dev, "null"), 0o666); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	for rel, mode := range r.modes {
@@ -385,6 +404,11 @@ func TestTheGateRefusesABrowserEngineThatIsMissingOrEnabled(t *testing.T) {
 			files: map[string]string{"opt/tools/gen": "\x7fELF\x00\x00binary"},
 			links: map[string]string{"usr/lib/systemd/system-generators/gen": "/opt/tools/gen"},
 			modes: map[string]os.FileMode{"opt/tools": 0o777}},
+		"a udev search root linked into shared memory": {unit: built, passwd: browserAccount,
+			links: map[string]string{"usr/local/lib/udev": "/dev/shm/rules"}},
+		"a unit linked through a hop under /run": {unit: built, passwd: browserAccount,
+			files: map[string]string{"opt/x.service": "[Unit]\nDescription=x\n"},
+			links: map[string]string{"run/hop": "/opt", "etc/systemd/system/x.service": "/run/hop/x.service"}},
 		"a unit linked into shared memory": {unit: built, passwd: browserAccount,
 			links: map[string]string{"etc/systemd/system/x.service": "/dev/shm/x.service"}},
 		"a unit linked into /run": {unit: built, passwd: browserAccount,
@@ -452,5 +476,26 @@ func TestTheGuestBuildMakesTheBrowserAccountAndEnablesNothing(t *testing.T) {
 		if strings.Contains(line, "systemctl enable") && strings.Contains(line, "billet-guest-browser") {
 			t.Errorf("the build enables the browser engine: %s", strings.TrimSpace(line))
 		}
+	}
+}
+
+// A MASK OVER THE GATE'S OWN /dev/null PASSES: the null device the gate makes is one every
+// account may write, which the route a mask is resolved through must not fail on, as it
+// did every image the build published. Only root can make it, so the case runs as root
+// on Linux alone; docs/reference/records/browser-engine.md records it against a real root.
+func TestTheGatePassesAMaskToItsOwnNullDevice(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "linux" || os.Getuid() != 0 {
+		t.Skip("only root on Linux can make a null device")
+	}
+
+	built := browserUnit(t)
+	masked := browserRoot{unit: built, passwd: browserAccount, null: true,
+		links: map[string]string{"etc/systemd/system/getty@tty1.service": "/dev/null",
+			"etc/udev/rules.d/80-net-setup-link.rules": "/dev/null"}}
+
+	if failed, out := runBrowserCheck(t, masked); failed {
+		t.Fatalf("units and rules masked to the gate's own /dev/null failed the gate:\n%s", out)
 	}
 }

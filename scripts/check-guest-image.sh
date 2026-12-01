@@ -442,6 +442,25 @@ check_browser_engine() {
 	local root=$1 owner=${2:-0} unit="$1/etc/systemd/system/billet-guest-browser.service" status=0 wanted account d
 	local verdict offending link resolved suffix traced
 	local -a traversed=()
+	# mounted_on_route names the first place on a route (the names it was resolved through,
+	# then where it ended, as resolve_in_image traces them) that a booted guest mounts over
+	# the image and another account may write there (/dev/shm, /run/user, /tmp), and the
+	# image cannot show: what an image passes there is not what a guest reads. A mask, a
+	# route that ends at /dev/null, passes through /dev alone.
+	mounted_on_route() {
+		local route=$1 end=$2 name
+		while IFS= read -r name; do
+			name=${name#"$root"}
+			case "$name" in
+			/dev | /dev/null) [ "$end" = /dev/null ] && continue ;;
+			/dev/* | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /tmp | /tmp/* | /var/tmp | /var/tmp/*) ;;
+			*) continue ;;
+			esac
+			printf '%s' "$name"
+			return 0
+		done <<<"$route"
+		return 1
+	}
 	# EVERY NAME SYSTEMD OR UDEV PARSES AS A UNIT, A DROP-IN OR A RULE, one list for the
 	# files found and the links followed alike.
 	local -a suffixes=(service socket timer path target mount automount swap slice scope device conf rules link)
@@ -540,6 +559,10 @@ check_browser_engine() {
 			return 0
 		fi
 		resolved=${traced##*$'\n'}
+		if offending=$(mounted_on_route "$traced" "$resolved"); then
+			fail "$d leads through $offending, which a booted guest mounts and another account may write"
+			return 0
+		fi
 		[ "$traced" = "$resolved" ] || while IFS= read -r link; do traversed+=("$link"); done <<<"${traced%$'\n'*}"
 		[ -d "$root$resolved" ] && [ ! -L "$root$resolved" ] && dirs+=("$root$resolved")
 	done
@@ -580,6 +603,11 @@ check_browser_engine() {
 				return 0
 			fi
 			resolved=${traced##*$'\n'}
+			if offending=$(mounted_on_route "$traced" "$resolved"); then
+				fail "the link ${link#"$root"} leads through $offending, which a booted guest mounts and
+        another account may write"
+				return 0
+			fi
 			if [ "$traced" != "$resolved" ]; then
 				while IFS= read -r d; do traversed+=("$d"); done <<<"${traced%$'\n'*}"
 			fi
@@ -589,15 +617,6 @@ check_browser_engine() {
 			/etc/systemd/system/billet-guest-browser.service | /etc/systemd/system)
 				fail "the link ${link#"$root"} leads to the engine's unit, or to where it is; a golden
         could start a browser before its capture"
-				return 0
-				;;
-			# A MASK, the one link into /dev systemd and udev mean: nothing is started.
-			/dev/null) ;;
-			# NOR INTO WHAT A BOOTED GUEST MOUNTS OVER THE IMAGE, which the image cannot show
-			# and another account may write once it is mounted (/dev/shm, /run/user, /tmp).
-			/dev | /dev/* | /proc | /proc/* | /sys | /sys/* | /run | /run/* | /tmp | /tmp/* | /var/tmp | /var/tmp/*)
-				fail "the link ${link#"$root"} leads into $resolved, which a booted guest mounts and
-        another account may write"
 				return 0
 				;;
 			esac

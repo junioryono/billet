@@ -501,3 +501,88 @@ func TestWalkPathResolvesAsTheKernelDoes(t *testing.T) {
 		}
 	}
 }
+
+// A DIRECTORY ABOVE A FONT ROOT IS PART OF THE DIGEST: closed to the account, it hides
+// every font under the root, which the walk alone does not read.
+func TestTheRouteToAFontRootIsPartOfTheDigest(t *testing.T) {
+	t.Parallel()
+
+	above := filepath.Join(t.TempDir(), "share")
+	fonts := filepath.Join(above, "fonts")
+
+	if err := os.MkdirAll(fonts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(fonts, "font.ttf"), []byte("glyphs"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	open, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(above, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	closed, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if open == closed {
+		t.Error("the directory above a font root was closed and the digest stayed as it was")
+	}
+}
+
+// WHERE A DIRECTORY LINK LEADS IS PART OF THE DIGEST: a hop outside the walk, turned from
+// one walked directory to another just like it, changes which fonts are read.
+func TestWhereADirectoryLinkLeadsIsPartOfTheDigest(t *testing.T) {
+	t.Parallel()
+
+	fonts, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outside := t.TempDir()
+
+	for _, d := range []string{"a", "b"} {
+		if err := os.Mkdir(filepath.Join(fonts, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hop := filepath.Join(outside, "hop")
+	if err := os.Symlink(filepath.Join(fonts, "a"), hop); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(hop, filepath.Join(fonts, "conf")); err != nil {
+		t.Fatal(err)
+	}
+
+	toA, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(hop); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Symlink(filepath.Join(fonts, "b"), hop); err != nil {
+		t.Fatal(err)
+	}
+
+	toB, err := FontDigest([]string{fonts})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if toA == toB {
+		t.Error("a directory link turned to another directory left the digest as it was")
+	}
+}

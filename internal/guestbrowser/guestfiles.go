@@ -374,7 +374,16 @@ func FontDigest(dirs []string) (string, error) {
 			continue
 		}
 
-		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		// AND HOW EACH ROOT IS REACHED: a directory above it closed to the account hides
+		// every font under it, which the walk alone does not read.
+		route, err := reach(dir)
+		if err != nil {
+			return "", err
+		}
+
+		fmt.Fprintf(h, "root %q%s\n", dir, route)
+
+		err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -483,7 +492,7 @@ func linkDigest(path string, dirs []string) (string, error) {
 			return "", err
 		}
 
-		return "dir" + path, nil
+		return fmt.Sprintf("dir %q%s", resolved, path), nil
 	default:
 		return "", errors.New("guestbrowser: a font link leads where the digest does not read")
 	}
