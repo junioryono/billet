@@ -3,10 +3,12 @@ package api_test
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/junioryono/billet/internal/alloc"
+	"github.com/junioryono/billet/internal/api"
 	"github.com/junioryono/billet/internal/workspacesecret"
 )
 
@@ -196,5 +198,33 @@ func TestAKeptRepositoryAddedByNameIsAnsweredAsProved(t *testing.T) {
 		if got := f.reach[id]; len(got) != 1 || got[0].Name != "Acme/API" {
 			t.Errorf("held %v: stored %+v, want Acme/API", held, got)
 		}
+
+		// THE LEDGER IS TOLD THE REACH AS IT WAS READ, the old name included, so its
+		// own check finds it unchanged and records the new.
+		if len(f.priors) != 1 || !slices.Equal(f.priors[0], reach) {
+			t.Errorf("held %v: proved against %+v, want %+v", held, f.priors, reach)
+		}
+	}
+}
+
+// A REPOSITORY RENAMED BETWEEN TWO OF A REQUEST'S NAMES is proved again under the name
+// recorded, never recorded under a name no proof was asked about.
+func TestARepositoryRenamedWithinARequestIsProvedUnderItsNewName(t *testing.T) {
+	t.Parallel()
+
+	f := newFakeSecrets()
+	f.writers[me] = map[int64]bool{apiRepo: true}
+	f.repos["acme/old-api"] = f.repos["acme/api"]
+	f.repos["acme/api"] = api.SecretRepository{ID: apiRepo, OwnerID: acmeOrg, Name: "Acme/renamed-api"}
+	a := secretsAPI(t, f)
+
+	code, resp := send(t, a, seesAcme(t), http.MethodPost, "/api/v1/secrets", "/api/v1/secrets",
+		`{"scope":"owner","repositories":["acme/old-api","acme/api"],"env":"RENAMED"}`)
+	if code != http.StatusCreated {
+		t.Fatalf("a declaration: %d %s", code, resp)
+	}
+
+	if got := f.saw("writer"); len(got) != 2 {
+		t.Errorf("proved %v, want the repository proved under each name it was recorded as", got)
 	}
 }

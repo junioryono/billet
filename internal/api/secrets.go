@@ -690,7 +690,7 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 	defer func() { o.refund(res, reserved-asked) }()
 
 	repos := slices.Clone(kept)
-	seen, proved := map[int64]bool{}, map[int64]bool{}
+	seen, proved := map[int64]bool{}, map[int64]string{}
 
 	for _, r := range kept {
 		seen[r.ID] = true
@@ -715,9 +715,10 @@ func (o *SecretOps) add(ctx context.Context, p secretPerson, names []string, org
 
 		// EVERY NAME ADDED IS PROVED, whether or not the reach holds it already: an
 		// answer that depended on what it holds would tell which ids it holds. Once
-		// a repository, however often this request names it.
-		if !proved[ref.ID] {
-			proved[ref.ID] = true
+		// a repository and name, however often this request names it: one renamed
+		// between two of its names is proved again under the name recorded.
+		if name, ok := proved[ref.ID]; !ok || name != ref.Name {
+			proved[ref.ID] = ref.Name
 			asked += proofReads
 
 			if err := o.s.ProveWriter(ctx, ref, p.ID); err != nil {

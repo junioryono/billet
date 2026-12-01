@@ -47,6 +47,8 @@ type fakeSecrets struct {
 	values   map[string][]byte
 	refusals []string
 	next     int
+	// priors is the prior reach every reach change was proved against, whole.
+	priors [][]alloc.SecretRepository
 }
 
 func newFakeSecrets() *fakeSecrets {
@@ -217,6 +219,7 @@ func (f *fakeSecrets) SetRepositories(_ context.Context, id string, prior, repos
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked = append(f.asked, fmt.Sprintf("access %s from %v by %s", id, ids(prior), by))
+	f.priors = append(f.priors, slices.Clone(prior))
 	if f.actErr != nil {
 		return alloc.WorkspaceSecret{}, nil, f.actErr
 	}
