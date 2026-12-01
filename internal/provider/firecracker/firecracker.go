@@ -58,6 +58,7 @@ import (
 	"github.com/junioryono/billet/internal/deploymentid"
 	"github.com/junioryono/billet/internal/egress"
 	"github.com/junioryono/billet/internal/provider"
+	"github.com/junioryono/billet/internal/workspace"
 	"github.com/junioryono/billet/internal/workspacenet"
 )
 
@@ -1556,7 +1557,7 @@ func metadata(spec provider.Spec) (map[string]any, error) {
 	if spec.Workload == provider.WorkloadWorkspace && spec.Workspace != nil {
 		// THE CHECKOUT'S PATH IS THE REPOSITORY'S, and a repository with none is refused
 		// here, which the spec's check asks before anything is claimed or started.
-		checkoutDir, err := provider.CheckoutDir(spec.Workspace.Repository)
+		checkoutDir, err := workspace.CheckoutDir(spec.Workspace.Repository)
 		if err != nil {
 			return nil, fmt.Errorf("firecracker: %w", err)
 		}

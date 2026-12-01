@@ -120,6 +120,12 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 		{name: "a checkout directory that climbs out", workload: "workspace", checkoutDir: "/work/../etc",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"fetch checkout-dir"}, exit: 1},
+		{name: "a checkout directory with a dot half", workload: "workspace", checkoutDir: "/work/acme/..",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir"}, exit: 1},
+		{name: "a dotted repository's checkout", workload: "workspace", checkoutDir: "/work/acme/.github",
+			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
+				"fetch checkout-dir", "fetch checkout-bytes", "blkid", "mount /dev/vdb", "chown runner:runner"}},
 		{name: "a checkout directory naming the workspace", workload: "workspace", checkoutDir: "/workspace",
 			bytes: size, sectors: "67108864", fs: "ext4", want: []string{"fetch workload", "fetch deliveries",
 				"fetch checkout-dir"}, exit: 1},
@@ -141,9 +147,9 @@ func TestTheWorkspaceAgentMountsItsCheckoutOnlyAfterTheSwap(t *testing.T) {
 			for name, body := range map[string]string{
 				"blkid":     "echo blkid >>\"$CALLS\"\nif [ \"$BLKID\" -eq 0 ]; then echo \"$FS\"; fi\nexit \"$BLKID\"\n",
 				"mkfs.ext4": "echo \"mkfs.ext4 ${*: -1}\" >>\"$CALLS\"\n",
-				"mount":     "echo \"mount $3\" >>\"$CALLS\"\n",
+				"mount":     "echo \"mount $3\" >>\"$CALLS\"\necho \"$4\" >>\"$MOUNTED_AT\"\n",
 				"cmp":       "echo \"cmp $*\" >>\"$CALLS\"\nexit \"$CMP\"\n",
-				"chown":     "echo \"chown $1\" >>\"$CALLS\"\nexit \"$CHOWN\"\n",
+				"chown":     "echo \"chown $1\" >>\"$CALLS\"\necho \"$2\" >>\"$CHOWNED_AT\"\nexit \"$CHOWN\"\n",
 			} {
 				if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
 					t.Fatal(err)
@@ -232,6 +238,7 @@ echo after >>"$CALLS"
 			cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "CALLS="+calls,
 				"WORKLOAD="+tc.workload, "BYTES="+tc.bytes, "BLKID="+map[int]string{0: "0", 2: "2", 8: "8"}[tc.blkid],
 				"FS="+tc.fs, "WITHIN="+within, "DELIVERIES="+tc.deliveries, "CHECKOUT_DIR="+checkoutDir,
+				"MOUNTED_AT="+filepath.Join(dir, "mounted-at"), "CHOWNED_AT="+filepath.Join(dir, "chowned-at"),
 				"CHOWN="+map[bool]string{false: "0", true: "1"}[tc.chownFails],
 				"CMP="+map[int]string{0: "0", 1: "1", 2: "2"}[tc.cmp])
 
@@ -267,6 +274,22 @@ echo after >>"$CALLS"
 
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("the block asked %v, want %v\n%s", got, tc.want, out)
+			}
+
+			// WHERE IT MOUNTS, AND WHAT IT GIVES THE RUNNER: the host's path under the test's
+			// root, and nowhere else.
+			wantAt := filepath.Join(dir, "root") + checkoutDir
+
+			for _, step := range []struct{ call, file string }{{"mount ", "mounted-at"}, {"chown ", "chowned-at"}} {
+				if !slices.ContainsFunc(tc.want, func(c string) bool { return strings.HasPrefix(c, step.call) }) {
+					continue
+				}
+
+				at, err := os.ReadFile(filepath.Join(dir, step.file))
+				if err != nil || strings.TrimSpace(string(at)) != wantAt {
+					t.Errorf("the checkout's %s was at %q (%v), want %q", strings.TrimSpace(step.call),
+						strings.TrimSpace(string(at)), err, wantAt)
+				}
 			}
 		})
 	}

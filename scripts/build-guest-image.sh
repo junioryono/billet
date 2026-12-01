@@ -1604,8 +1604,8 @@ checkout_settle=30
 
 # BILLET_AGENT_WORKSPACE_BEGIN
 # read_checkout_dir asks the host where the checkout is mounted until it is answered,
-# after a fresh token each time, and refuses a path that is not
-# /work/<owner>/<name> in GitHub's characters, or none.
+# after a fresh token each time, and refuses a path that is not /work/<owner>/<name>
+# by the host's rule, or none.
 read_checkout_dir() {
 	local dir dir_read unread=0
 	while :; do
@@ -1629,10 +1629,18 @@ read_checkout_dir() {
 		log "the host named no directory for the checkout, so it is not mounted"
 		return 1
 	fi
-	if ! [[ "$dir" =~ ^/work/[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]]; then
+	# THE HOST'S RULE, workspace.CheckoutDir: lower-cased GitHub characters, and no
+	# half of "." or "..".
+	if ! [[ "$dir" =~ ^/work/[a-z0-9._-]{1,100}/[a-z0-9._-]{1,100}$ ]]; then
 		log "the host named a directory for the checkout that is not /work/<owner>/<name>, so it is not mounted"
 		return 1
 	fi
+	case "$dir/" in
+	*/./* | */../*)
+		log "the host named a directory for the checkout that climbs, so it is not mounted"
+		return 1
+		;;
+	esac
 	printf '%s' "$dir"
 }
 

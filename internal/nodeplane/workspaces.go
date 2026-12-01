@@ -80,8 +80,13 @@ func (p *Plane) WorkspaceCommand(
 	// NOTHING IS DELIVERED TO A FORK NOT MADE UNIQUE (#938), refused before anything is
 	// queued, as the node refuses it when it is taken.
 	if len(body.Deliveries) > 0 {
-		return nodeapi.CommandResult{}, "", fmt.Errorf("nodeplane: a %s delivers %d things to a workspace, and nothing is "+
-			"delivered until a fork is made unique before it runs (#938)", kind, len(body.Deliveries))
+		// ANSWERED, NOT AN ERROR: nothing acted on it, which the controller records as a
+		// start not attempted rather than leave the compute launching for ever.
+		return nodeapi.CommandResult{
+			Error: fmt.Sprintf("nodeplane: a %s delivers %d things to a workspace, and nothing is delivered until "+
+				"a fork is made unique before it runs (#938)", kind, len(body.Deliveries)),
+			Workspace: &nodeapi.WorkspaceResult{NotAttempted: true},
+		}, "", nil
 	}
 
 	// A WORKSPACE'S VMM IS NEVER STARTED WITHOUT ITS NETWORK: refused here, before

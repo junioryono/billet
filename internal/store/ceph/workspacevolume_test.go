@@ -543,14 +543,18 @@ func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
 
 	for _, tc := range []struct {
 		name, imageID string
-		// unlocked is a client given no checkout lock.
-		unlocked     bool
-		wantPurged   int
-		wantUnmapped bool
+		// unlocked is a client given no checkout lock, and goneUnderLock a mapping a
+		// discard asked again let go of while the purge waited for the lock.
+		unlocked      bool
+		goneUnderLock bool
+		wantPurged    int
+		wantUnmapped  bool
 	}{
 		{name: "the trashed image's own mapping", imageID: "id-ws", wantPurged: 1, wantUnmapped: true},
 		{name: "another image's mapping of the name", imageID: "0ther", wantPurged: 0},
 		{name: "a client without the checkout's lock", imageID: "id-ws", unlocked: true, wantPurged: 0},
+		{name: "a mapping let go of while the purge waited", imageID: "id-ws", goneUnderLock: true,
+			wantPurged: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -600,6 +604,12 @@ func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
 
 					held = true
 
+					if tc.goneUnderLock {
+						if err := os.RemoveAll(device); err != nil {
+							t.Errorf("let go of the mapping: %v", err)
+						}
+					}
+
 					return func() { held = false }, nil
 				}))
 			}
@@ -607,6 +617,15 @@ func TestATrashedCheckoutStillMappedHereIsLetGoOfBeforeItsPurge(t *testing.T) {
 			n, err := cacheClient(t, f, opts...).PurgeTrash(t.Context())
 			if n != tc.wantPurged {
 				t.Fatalf("PurgeTrash purged %d (%v), want %d", n, err, tc.wantPurged)
+			}
+
+			if tc.goneUnderLock {
+				if err != nil || attempts != 0 {
+					t.Errorf("a mapping already let go of: %d unmaps attempted (%v), want none and the purge", attempts,
+						err)
+				}
+
+				return
 			}
 
 			if tc.wantUnmapped {

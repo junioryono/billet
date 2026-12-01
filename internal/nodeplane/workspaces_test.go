@@ -221,11 +221,13 @@ func TestADeliveryIsRefusedBeforeAnythingIsQueued(t *testing.T) {
 
 	for _, kind := range []nodeapi.CommandKind{nodeapi.CommandWorkspaceLaunch, nodeapi.CommandGoldenBuild,
 		nodeapi.CommandWorkspaceResume} {
-		_, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
+		res, _, err := p.WorkspaceCommand(t.Context(), "n1", kind, nodeapi.WorkspaceCommand{Compute: "c1",
 			Network:    &nodeapi.WorkspaceNetwork{Allow: []string{}, PreviewPorts: []uint16{}},
 			Deliveries: []nodeapi.WorkspaceDelivery{{Kind: "repository-token"}}}, WorkspaceDispatch{})
-		if err == nil || !strings.Contains(err.Error(), "#938") {
-			t.Errorf("a %s naming a delivery = %v, want it refused before anything is queued", kind, err)
+		if err != nil || res.OK || !strings.Contains(res.Error, "#938") || res.Workspace == nil ||
+			!res.Workspace.NotAttempted {
+			t.Errorf("a %s naming a delivery = %+v, %v; want it answered not attempted, before anything is queued",
+				kind, res, err)
 		}
 	}
 }

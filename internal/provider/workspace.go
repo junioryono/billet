@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"regexp"
 	"slices"
-	"strings"
 
 	"github.com/junioryono/billet/internal/config"
 )
@@ -178,29 +176,6 @@ type WorkspaceHost interface {
 	// workspace and discards the volume; a launch whose answer was lost after its guest
 	// ran, and whose VMM then ended, leaves nothing else that remembers it (#976).
 	CheckoutMayHoldData(ctx context.Context, volume string) (bool, error)
-}
-
-// CheckoutRoot is where every workspace's checkouts are mounted in its guest.
-const CheckoutRoot = "/work"
-
-// checkoutSegment is one half of a repository as a path segment: GitHub's characters,
-// beginning with a letter or digit, so no half is "." or "..", hidden, or an option.
-var checkoutSegment = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
-
-// CheckoutDir is where a workspace's checkout is mounted in its guest:
-// /work/<owner>/<name>, one path per repository and the same in every workspace of it,
-// never one naming the workspace (decided 2026-12-01, #517). The agent in the guest
-// keys its conversations and memory by the working directory, so a repository's build
-// up across its workspaces, and a conversation resumes in any of them. A repository
-// that is not owner/name in GitHub's characters has no such path, and is refused.
-func CheckoutDir(repository string) (string, error) {
-	owner, name, found := strings.Cut(repository, "/")
-	if !found || !checkoutSegment.MatchString(owner) || !checkoutSegment.MatchString(name) {
-		return "", fmt.Errorf("the repository %q is not owner/name in GitHub's characters, so its checkout "+
-			"has no path", repository)
-	}
-
-	return CheckoutRoot + "/" + owner + "/" + name, nil
 }
 
 // CheckJobOnly refuses a spec that is not a job, for a backend that runs nothing
