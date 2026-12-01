@@ -194,28 +194,40 @@ func TestAFileIsALinkPlacedOnlyWhereNothingElseStands(t *testing.T) {
 	}
 }
 
-// A LINK IS NEVER PLACED THROUGH A LINK: a parent the owner made a link elsewhere is
-// refused, and nothing is written where it points.
+// A LINK IS NEVER PLACED THROUGH A LINK, one that leaves its root or one that stays in
+// it: the checkout's `x` made a link to its .git/hooks would otherwise turn a declared
+// x/pre-commit into a hook git runs.
 func TestALinkIsNeverPlacedThroughALink(t *testing.T) {
 	t.Parallel()
 
-	s, _ := testStore(t)
-	elsewhere := t.TempDir()
+	for name, target := range map[string]func(s *Store) string{
+		"out of the root": func(*Store) string { return t.TempDir() },
+		"within the root": func(s *Store) string { return filepath.Join(s.Home, "hooks") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	if err := os.MkdirAll(filepath.Join(s.Home, ".billet"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+			s, _ := testStore(t)
+			elsewhere := target(s)
 
-	if err := os.Symlink(elsewhere, filepath.Join(s.Home, ".billet/secrets")); err != nil {
-		t.Fatal(err)
-	}
+			for _, d := range []string{elsewhere, filepath.Join(s.Home, ".billet")} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	if a := s.Apply(set(1, 1, file("~/.billet/secrets/x", "v"))); a.Outcome != Applied || a.Unplaced != 1 {
-		t.Errorf("answered %+v, want applied with the file unplaced", a)
-	}
+			if err := os.Symlink(elsewhere, filepath.Join(s.Home, ".billet/secrets")); err != nil {
+				t.Fatal(err)
+			}
 
-	if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
-		t.Errorf("something was placed through the link: %v", entries)
+			if a := s.Apply(set(1, 1, file("~/.billet/secrets/x", "v"))); a.Outcome != Applied || a.Unplaced != 1 {
+				t.Errorf("answered %+v, want applied with the file unplaced", a)
+			}
+
+			if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+				t.Errorf("something was placed through the link: %v", entries)
+			}
+		})
 	}
 }
 
